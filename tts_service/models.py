@@ -1,8 +1,10 @@
 """TTS 引擎抽象与假引擎（测试/无 GPU 环境用）。"""
+import hashlib
 import math
 import os
 import threading
 import time
+from collections import OrderedDict
 
 SPEAKER_META = [
     {"name": "Vivian", "description": "Bright, slightly edgy young female voice.",
@@ -131,7 +133,9 @@ class QwenEngine(BaseEngine):
         self._custom = None
         self._design = None
         self._clone = None
-        self._clone_prompts = {}
+        self._clone_prompts = OrderedDict()
+        self._clone_cache_max = max(
+            1, int(os.environ.get("TTS_CLONE_CACHE_MAX", "16")))
 
     def load(self) -> None:
         import torch
@@ -185,24 +189,38 @@ class QwenEngine(BaseEngine):
             ref_text=ref_text, x_vector_only_mode=x_vector_only_mode)
         return self._first(wavs), sr
 
+    @staticmethod
+    def _file_sha256(path):
+        h = hashlib.sha256()
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                h.update(chunk)
+        return h.hexdigest()
+
     def _clone_prompt(self, ref_audio_path, ref_text, x_vector_only_mode):
-        """按参考音频缓存 clone prompt，批量时避免重复编码。"""
-        key = (os.path.abspath(ref_audio_path), ref_text or "",
+        """按参考音频内容哈希缓存 clone prompt；LRU 限制条数，避免内存膨胀。"""
+        ref_text = ref_text or ""
+        if len(ref_text) > 2000:
+            raise ValueError("ref_text 不能超过 2000 字")
+        key = (self._file_sha256(ref_audio_path), ref_text,
                bool(x_vector_only_mode))
         prompt = self._clone_prompts.get(key)
         if prompt is not None:
+            self._clone_prompts.move_to_end(key)
             return prompt
         import soundfile as sf
         audio, sr = sf.read(ref_audio_path)
         try:
             prompt = self._clone.create_voice_clone_prompt(
-                ref_audio=(audio, sr), ref_text=ref_text,
+                ref_audio=(audio, sr), ref_text=ref_text or None,
                 x_vector_only_mode=x_vector_only_mode)
         except TypeError:
             # 兼容不同 qwen-tts 版本的签名
             prompt = self._clone.create_voice_clone_prompt(
-                ref_audio=(audio, sr), ref_text=ref_text)
+                ref_audio=(audio, sr), ref_text=ref_text or None)
         self._clone_prompts[key] = prompt
+        while len(self._clone_prompts) > self._clone_cache_max:
+            self._clone_prompts.popitem(last=False)
         return prompt
 
     def speak_custom_batch(self, texts, language, speakers, instructs,

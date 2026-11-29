@@ -170,6 +170,8 @@ def create_app(engine: BaseEngine) -> FastAPI:
             if it.variant == "clone":
                 if not (it.ref_audio or "").strip():
                     raise HTTPException(400, f"{it.id}: clone 需要 ref_audio")
+                if len(it.ref_text or "") > 2000:
+                    raise HTTPException(400, f"{it.id}: ref_text 不能超过 2000 字")
                 real = os.path.realpath(it.ref_audio)
                 if not real.startswith(asset_root) or not os.path.isfile(real):
                     raise HTTPException(
@@ -228,7 +230,9 @@ def create_app(engine: BaseEngine) -> FastAPI:
                                 "duration": round(audio.wav_duration(path), 2),
                                 "error": None})
             except Exception as e:  # noqa: BLE001 - 单组失败不影响其它组
-                logger.exception("批量合成失败: %s", key)
+                # 只记录 variant/条数，避免把 ref_text/instruct 等用户文本写进日志
+                logger.exception("批量合成失败: variant=%s items=%d",
+                                 key[0], len(pairs))
                 for _, it in pairs:
                     out.append({"id": it.id, "file": None, "duration": 0,
                                 "error": str(e)[:500]})

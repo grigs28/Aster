@@ -3406,6 +3406,8 @@ def api_tts_clone_voice(request: Request,
     xv = (x_vector_only_mode or "").lower() in ("1", "true", "yes", "on")
     if not xv and not (ref_text or "").strip():
         raise HTTPException(400, "注册克隆音色需要 ref_text，或启用 x_vector_only_mode")
+    if len(ref_text or "") > 2000:
+        raise HTTPException(400, "ref_text 不能超过 2000 字")
     data = ref_audio.file.read(TTS_MAX_UPLOAD + 1)
     if len(data) > TTS_MAX_UPLOAD:
         raise HTTPException(400, f"参考音频超过 {TTS_MAX_UPLOAD // (1024 * 1024)}MB")
@@ -3429,8 +3431,16 @@ def api_tts_clone_voice(request: Request,
 
 
 @app.get("/api/tts/clone_voices")
-def api_tts_clone_voices():
-    return {"voices": _list_voices()}
+def api_tts_clone_voices(request: Request, apikey: Optional[str] = None):
+    if not _tts_authed(apikey, request):
+        raise HTTPException(401, "需要登录或 API Key")
+    # 只返回展示所需字段；ref_text / description / 路径不回传给调用方
+    voices = []
+    for v in _list_voices():
+        voices.append({k: v.get(k) for k in
+                       ("id", "name", "duration", "created",
+                        "x_vector_only_mode")})
+    return {"voices": voices}
 
 
 @app.get("/api/tts/clone_voices/{voice_id}/audio")
@@ -3470,6 +3480,8 @@ def api_tts_design_voice(req: TTSDesignReq, request: Request):
         raise HTTPException(400, "description 不能为空")
     if not (req.sample_text or "").strip():
         raise HTTPException(400, "sample_text 不能为空")
+    if len(req.sample_text) > 2000:
+        raise HTTPException(400, "sample_text 不能超过 2000 字")
     payload = {"variant": "design", "text": req.sample_text,
                "language": req.language, "speaker": None,
                "instruct": req.description}
