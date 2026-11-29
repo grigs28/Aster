@@ -9,7 +9,7 @@ ImageHub（v1.7.3）是一个单进程 FastAPI BFF + 单文件前端的统一文
 - 对外提供 OpenAI 兼容接口（`POST /v1/images/generations`、`POST /v1/audio/speech`）与设计类接口（`/v1/design/*`）
 - 内部统一调度 4 个基础图像模型（`h3` / `qwen` / `zimage` / `moss`）和图片编辑模型（`edit`）
 - 两条执行后端：**直连 diffusers 服务**（`services/`，适合文生图/编辑）和 **ComfyUI**（`/opt/ComfyUI`，设计类 ControlNet 唯一路径）
-- **TTS**：`tts_service/` 独立 FastAPI（127.0.0.1:5570），同时加载 Qwen3-TTS 1.7B 的 CustomVoice / VoiceDesign / Base 三个变体；原生页面，不使用 Gradio；与图像模型严格互斥、FIFO 排队
+- **TTS**：`tts_service/` 独立 FastAPI，**2 个 worker（127.0.0.1:5570/5571，各绑 GPU0/1）**，每个都加载 Qwen3-TTS 1.7B 的 CustomVoice / VoiceDesign / Base 三个变体；原生页面，不使用 Gradio；与图像模型严格互斥、FIFO 排队。支持 `POST /api/tts/batch`（动态 token 预算 + 2 worker 并行 + ZIP/manifest）和克隆音色库 `voice_id`
 - 附带网页工作台、图库/历史、API Key、SSO、管理后台、GPU 功耗控制；5569 默认 HTTPS（自签证书）
 
 代码与文档均为中文。改动功能后需同步更新 README/`docs/` 中对应说明。
@@ -74,7 +74,7 @@ python tools/full_stress.py ih-...                     # 全功能组合压测�
 | 组件 | 端口 | 说明 |
 |---|---|---|
 | ImageHub BFF | 5569 | 唯一入口（默认 HTTPS，自签证书） |
-| TTS 服务 | 127.0.0.1:5570 | Qwen3-TTS 1.7B × 3，仅本机，由 BFF 起停 |
+| TTS 服务 | 127.0.0.1:5570 / 5571 | Qwen3-TTS 1.7B × 3 × 2 workers，仅本机，由 BFF 起停 |
 | vLLM Qwen3.6 | 5563 | 对话服务，独立于图像调度 |
 | ComfyUI | 5568 | 设计/ControlNet 后端 |
 | `qwen` 直连 | 5566 | diffusers Qwen-Image-2.1-Turbo |
@@ -132,7 +132,16 @@ python tools/full_stress.py ih-...                     # 全功能组合压测�
 | `YZ_LOGIN_URL` / `YZ_APP_ID` / `YZ_APP_SECRET` | yz-login SSO；`YZ_APP_SECRET` 非空才启用 SSO |
 | `SESSION_SECRET` | 会话签名密钥 |
 
-常用运行时环境变量：`IMAGEHUB_OUTPUT`、`IMAGEHUB_PY`、`IMAGEHUB_ADMINS`、`IMAGEHUB_ADMIN_TOKEN`、`IMAGEHUB_PRELOAD`、`VLLM_METRICS`、`VLLM_CHAT`、`VLLM_MODEL`、`IMAGEHUB_TLS_CERT`、`IMAGEHUB_TLS_KEY`、`IMAGEHUB_TTS_PY`、`IMAGEHUB_TTS_PORT`。
+常用运行时环境变量：`IMAGEHUB_OUTPUT`、`IMAGEHUB_PY`、`IMAGEHUB_ADMINS`、`IMAGEHUB_ADMIN_TOKEN`、`IMAGEHUB_PRELOAD`、`VLLM_METRICS`、`VLLM_CHAT`、`VLLM_MODEL`、`IMAGEHUB_TLS_CERT`、`IMAGEHUB_TLS_KEY`、`IMAGEHUB_TTS_PY`、`IMAGEHUB_TTS_PORT`、`IMAGEHUB_TTS_PORTS`、`IMAGEHUB_TTS_OUT`、`IMAGEHUB_TTS_BATCH_ROOT`、`IMAGEHUB_TTS_VOICES`。
+
+### TTS 批量与克隆音色（1.8.0）
+
+- `TTS_WORKERS` 由 `IMAGEHUB_TTS_PORTS`（默认 `5570,5571`）生成，GPU 编号按顺序绑定；`_tts_start/_tts_stop/_tts_begin_request/_tts_release_for_image` 都按 worker 池处理
+- `POST /api/tts/batch`：`items[{id,variant,text,language,speaker,instruct,voice_id}]` + `max_batch_tokens`（默认 12000）+ `max_batch_items`（默认 3）；按 variant/speaker/voice 分组，按 token 预算打包，2 个 worker 并行，返回 ZIP（`manifest.json` + `audio/*.wav`）
+- 单条 `/api/tts/speak` 增加 `lane`（0/1，缺省轮询）
+- 克隆音色：`POST /api/tts/voices/clone`（multipart，返回 `voice_id`）、`GET /api/tts/clone_voices`、`GET /api/tts/clone_voices/{id}/audio?apikey=`、`DELETE`
+- 设计音色：`POST /api/tts/voices/design`（description + sample_text），内部 VoiceDesign 生成一次后保存为 Clone 音色，后续所有 lane 复用同一参考音频，避免音色漂移
+- 动态 token 估算：`min(8000, len(text)*3 + 256)`；200 字 batch=3、3000 字建议 batch=1–2，生产切块 ≤1500 字
 
 HTTPS：`tlsutil.build_uvicorn_cmd()` 只在证书和私钥都存在时追加 `--ssl-certfile/--ssl-keyfile`；`_tls_enabled()` 决定会话 cookie 的 `https_only`。自签证书放 `/etc/imagehub/tls/`，内部健康检查用 `--cacert`，不要关闭 TLS 校验。
 

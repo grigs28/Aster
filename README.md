@@ -79,6 +79,15 @@ CPU 推理，不占显存。
 - 历史查询改只读连接；建表/迁移只执行一次；`jobs(created)` 加索引
 - 对比任务保留首次 `created`，运行中不再跳到历史最前
 
+## 1.8.0 VoiceHub 批量 TTS（2 worker）
+
+- TTS 改为 **2 个 worker（GPU0/1，端口 5570/5571）**，每个 worker 加载 CustomVoice + VoiceDesign + Base 三个变体
+- 新增 `POST /api/tts/batch`：一次提交多个分段，按文本长度/显存动态分 batch，2 个 worker 并行，返回 ZIP + `manifest.json`
+- 新增克隆音色库：`POST /api/tts/voices/clone` 上传参考音频返回 `voice_id`；后续可用 `voice_id` 复用，不再重复上传
+- 新增 `POST /api/tts/voices/design`：VoiceDesign 生成一次 → 存为 Clone 音色，避免跨 lane 音色漂移
+- 单条 `POST /api/tts/speak` 增加可选 `lane`（0/1），不传则轮询
+- 默认动态 token 预算 12000；3000 字长文本建议 batch=1–2，生产切块 ≤1500 字
+
 ## 1.7.3 TTS 轮播只播勾选项
 
 - 「自动轮播」只播放当前勾选的语音，不再默认播放整页
@@ -193,7 +202,7 @@ CPU 推理，不占显存。
         │  ComfyUI HTTP API (/prompt /history /free)
         ▼
   ComfyUI (:5568)  ── MultiGPU 加载器 ──►  GPU0/1/2/3
-  TTS 服务 (:5570) ── Qwen3-TTS 1.7B × 3 ──►  GPU0/1
+  TTS 服务 (:5570/:5571) ── Qwen3-TTS 1.7B × 3 × 2 workers ──►  GPU0/1
         │
         └─ 模型权重（GGUF / safetensors）
 ```
@@ -223,7 +232,7 @@ CPU 推理，不占显存。
 | VoiceDesign | 声音设计 | 用自然语言描述音色 |
 | Base | 声音克隆 | 参考音频 + 可选参考文本 |
 
-三个 1.7B 模型同时常驻：CustomVoice + VoiceDesign 在 GPU0，Base 在 GPU1；与图像模型不共存。
+2 个 worker 同时常驻：每个 worker 加载 CustomVoice + VoiceDesign + Base，各绑 GPU0/1；与图像模型不共存。批量接口按 `max_batch_tokens` 动态分 batch，200 字可 3 条/批，3000 字建议 1 条/批。
 
 ---
 

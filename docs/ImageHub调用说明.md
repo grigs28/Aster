@@ -245,7 +245,7 @@ curl https://192.168.0.70:5569/api/status
 
 ## 九、语音合成（TTS）
 
-TTS 服务内部端口 `127.0.0.1:5570`，对外统一走 `5569`。与图像模型**互斥**：图像请求会先停 TTS，TTS 请求会先停图像；双方忙则 FIFO 排队。三个 1.7B 模型（CustomVoice / VoiceDesign / Base）同时常驻，首次加载约 4 秒。
+TTS 服务内部端口 `127.0.0.1:5570/5571`（2 个 worker，各绑 GPU0/1），对外统一走 `5569`。与图像模型**互斥**：图像请求会先停 TTS，TTS 请求会先停图像；双方忙则 FIFO 排队。每个 worker 都加载三个 1.7B 模型（CustomVoice / VoiceDesign / Base），首次加载约 8 秒。
 
 ### 鉴权
 
@@ -292,6 +292,47 @@ curl --cacert imagehub.crt -X POST https://192.168.0.70:5569/v1/audio/speech \
 | `language` | 否 | 默认 `Auto` |
 | `speaker` | custom 必填 | 预设音色名 |
 | `instruct` | design 必填 | 声音描述或语气指令 |
+| `lane` | 否 | `0` / `1`；不传则 2 个 worker 轮询 |
+
+### POST /api/tts/batch（批量合成，返回 ZIP）
+
+适合一次提交一章的多个分段；服务端按 variant/speaker/voice 分组，按 `max_batch_tokens` 动态分 batch，2 个 worker 并行，返回 `manifest.json` + `audio/*.wav`。
+
+```bash
+curl --cacert imagehub.crt -X POST https://192.168.0.70:5569/api/tts/batch \
+  -H "Content-Type: application/json" \
+  -d '{
+    "apikey":"ih-...",
+    "max_batch_tokens":12000,
+    "max_batch_items":3,
+    "items":[
+      {"id":"c1","variant":"custom","text":"第一段","language":"Chinese","speaker":"Serena","instruct":"平静叙述"},
+      {"id":"c2","variant":"clone","text":"第二段","language":"Chinese","voice_id":"v_xxx"}
+    ]
+  }' -o tts_batch.zip
+```
+
+- 单条文本 ≤8000 字；200 字可 batch=3，3000 字建议 batch=1–2
+- `variant=clone` 时用 `voice_id`（先通过 `/api/tts/voices/clone` 注册），不再重复上传参考音频
+- 返回 ZIP 内 `manifest.json` 的 `items[]` 带 `id/file/duration/error`；失败条目单独标错，不影响其它条目
+
+### 克隆音色库（voice_id 复用）
+
+```bash
+# 注册：上传参考音频（≤60s/≤20MB），返回 voice_id
+curl --cacert imagehub.crt -X POST https://192.168.0.70:5569/api/tts/voices/clone \
+  -F "apikey=ih-..." -F "name=旁白参考" -F "ref_text=参考音频里说的内容" \
+  -F "ref_audio=@ref.wav"
+
+# 列表 / 试听 / 删除
+curl --cacert imagehub.crt "https://192.168.0.70:5569/api/tts/clone_voices?apikey=ih-..."
+curl --cacert imagehub.crt "https://192.168.0.70:5569/api/tts/clone_voices/v_xxx/audio?apikey=ih-..." -o ref.wav
+curl --cacert imagehub.crt -X DELETE "https://192.168.0.70:5569/api/tts/clone_voices/v_xxx?apikey=ih-..."
+
+# Design 一次 → 存为 Clone 音色，避免跨 lane 漂移
+curl --cacert imagehub.crt -X POST https://192.168.0.70:5569/api/tts/voices/design \
+  -H "Content-Type: application/json" \
+  -d '{"apikey":"ih-...","description":"年轻女声，清亮，平静叙述","sample_text":"这是设计音色的参考文本。","name":"旁白"}'
 
 ### POST /api/tts/clone（声音克隆，multipart）
 
@@ -337,7 +378,7 @@ curl --cacert imagehub.crt -X POST -H "Content-Type: application/json" \
 
 ### TTS 注意事项
 
-- 文本 ≤2000 字；参考音频 ≤60 秒 / ≤20MB
-- 生成记录写入 TTS 专用语音库（`tts_audio` 表 + `output/tts/`），不写图像 `jobs`、不进图库
-- 图像与 TTS 不共存：图像请求会停 TTS 三个模型，TTS 请求会停图像服务
-- 首次加载约 4 秒；状态和排队可通过 `/api/tts/status` 查看
+- 单条文本 ≤2000 字；批量 ≤8000 字；参考音频 ≤60 秒 / ≤20MB
+- 生成记录写入 TTS 专用语音库（`tts_audio` 表 + `output/tts/`），不写图像 `jobs`、不进图库；批量任务结果在 `output/tts/jobs/<job_id>/` 并以 ZIP 返回
+- 图像与 TTS 不共存：图像请求会停 TTS 两个 worker，TTS 请求会停图像服务
+- 首次加载约 8 秒（2 个 worker 各加载三个模型）；状态和排队可通过 `/api/tts/status` 查看（含 `workers[]`）

@@ -42,8 +42,8 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.7.3"          # ImageHub 版本号（1.7.3：轮播只播勾选项）
-APP_BUILD = "2026-11-27"
+APP_VERSION = "1.8.0"          # ImageHub 版本号（1.8.0：2 worker + 批量 TTS + 克隆音色库）
+APP_BUILD = "2026-11-29"
 
 logger = logging.getLogger("imagehub")
 logging.basicConfig(level=logging.INFO)
@@ -64,22 +64,36 @@ COMFY = "http://127.0.0.1:5568"
 COMFY_OUTPUT = "/opt/ComfyUI/output"
 COMFY_INPUT = "/opt/ComfyUI/input"
 
-# TTS 服务（Qwen3-TTS 1.7B 三变体，内部 127.0.0.1:5570）
+# TTS 服务（Qwen3-TTS 1.7B 三变体；2 个 worker，各绑一张 GPU）
 TTS_PORT = int(os.environ.get("IMAGEHUB_TTS_PORT", "5570"))
+TTS_WORKER_PORTS = [int(x) for x in os.environ.get(
+    "IMAGEHUB_TTS_PORTS", f"{TTS_PORT},{TTS_PORT + 1}").split(",") if x.strip()]
+if not TTS_WORKER_PORTS:
+    TTS_WORKER_PORTS = [TTS_PORT]
+TTS_WORKERS = [{"port": p, "gpu": i} for i, p in enumerate(TTS_WORKER_PORTS)]
 TTS_PY = os.environ.get("IMAGEHUB_TTS_PY", "/opt/conda3/envs/qwen-tts/bin/python")
 TTS_MODELS = {
     "custom": os.environ.get("IMAGEHUB_TTS_CUSTOM", "/opt/models/Qwen3-TTS/CustomVoice"),
     "design": os.environ.get("IMAGEHUB_TTS_DESIGN", "/opt/models/Qwen3-TTS/VoiceDesign"),
     "clone": os.environ.get("IMAGEHUB_TTS_CLONE", "/opt/models/Qwen3-TTS/Base"),
 }
-_tts = {"proc": None, "state": "stopped", "error": None, "active": 0, "pending": 0}
+_tts = {"proc": None, "state": "stopped", "error": None, "active": 0,
+        "pending": 0, "workers": {}}
 _tts_lock = threading.RLock()
+_tts_rr = {"i": 0}
+_tts_rr_lock = threading.Lock()
 _arbiter_q = collections.deque()
 _arbiter_lock = threading.Lock()
 TTS_MAX_UPLOAD = int(os.environ.get("IMAGEHUB_TTS_MAX_UPLOAD",
                                     str(20 * 1024 * 1024)))
 TTS_OUT_DIR = os.environ.get("IMAGEHUB_TTS_OUT", os.path.join(OUTPUT_DIR, "tts"))
+TTS_BATCH_ROOT = os.environ.get(
+    "IMAGEHUB_TTS_BATCH_ROOT", os.path.join(TTS_OUT_DIR, "jobs"))
+TTS_VOICES_DIR = os.environ.get(
+    "IMAGEHUB_TTS_VOICES", os.path.join(TTS_OUT_DIR, "voices"))
 os.makedirs(TTS_OUT_DIR, exist_ok=True)
+os.makedirs(TTS_BATCH_ROOT, exist_ok=True)
+os.makedirs(TTS_VOICES_DIR, exist_ok=True)
 
 SETTINGS_FILE = os.path.join(BASE_DIR, "settings.json")
 _DEF_SETTINGS = {"backend": "direct", "gate": False, "clocks": False}
@@ -526,20 +540,21 @@ def _pid_on_port(port):
         return None
 
 
-def _tts_url(path):
-    return f"http://127.0.0.1:{TTS_PORT}{path}"
+def _tts_url(path, port=None):
+    return f"http://127.0.0.1:{port or TTS_WORKERS[0]['port']}{path}"
 
 
-def _tts_json(path, timeout=5):
+def _tts_json(path, timeout=5, port=None):
     """GET TTS 服务 JSON；不可达返回 None。"""
     try:
-        with urllib.request.urlopen(_tts_url(path), timeout=timeout) as r:
+        with urllib.request.urlopen(_tts_url(path, port), timeout=timeout) as r:
             return json.loads(r.read())
     except Exception:
         return None
 
 
-def _tts_call(method, path, body=None, data=None, content_type=None, timeout=600):
+def _tts_call(method, path, body=None, data=None, content_type=None,
+              timeout=600, port=None):
     """调用 TTS 服务，返回 (status, bytes, content_type)；不抛网络异常。"""
     headers = {}
     if body is not None:
@@ -547,7 +562,7 @@ def _tts_call(method, path, body=None, data=None, content_type=None, timeout=600
         headers["Content-Type"] = "application/json"
     elif content_type:
         headers["Content-Type"] = content_type
-    req = urllib.request.Request(_tts_url(path), data=data, headers=headers,
+    req = urllib.request.Request(_tts_url(path, port), data=data, headers=headers,
                                  method=method)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -565,70 +580,121 @@ def _tts_detail(body):
         return body.decode(errors="replace")[:200]
 
 
+def _tts_worker(port):
+    return _tts["workers"].setdefault(
+        port, {"proc": None, "state": "stopped", "error": None})
+
+
 def _tts_start(timeout=300):
-    """启动 TTS 子进程并等待三个模型就绪。"""
+    """启动 2 个 TTS worker（GPU0/1），每个都加载三个模型。"""
     with _tts_lock:
-        health = _tts_json("/health", timeout=2)
-        if health and health.get("state") == "ready":
+        # 1) 先看现有 worker
+        all_ready = True
+        for w in TTS_WORKERS:
+            st = _tts_worker(w["port"])
+            health = _tts_json("/health", timeout=2, port=w["port"])
+            if health and health.get("state") == "ready":
+                st["state"] = "ready"
+                st["error"] = None
+                continue
+            if health and health.get("state") == "error":
+                st["state"] = "error"
+                st["error"] = health.get("error") or "TTS 加载失败"
+                _tts["state"] = "error"
+                _tts["error"] = st["error"]
+                _tts_stop(reset_error=False)
+                return False
+            all_ready = False
+        if all_ready:
             _tts["state"] = "ready"
             _tts["error"] = None
             return True
-        if health and health.get("state") == "error":
+
+        if not os.path.exists(TTS_PY):
             _tts["state"] = "error"
-            _tts["error"] = health.get("error") or "TTS 加载失败"
-            _tts_stop(reset_error=False)
+            _tts["error"] = f"TTS Python 不存在: {TTS_PY}"
             return False
-        proc = _tts.get("proc")
-        if not proc or proc.poll() is not None:
-            if not os.path.exists(TTS_PY):
+        for path in TTS_MODELS.values():
+            if not os.path.isdir(path):
                 _tts["state"] = "error"
-                _tts["error"] = f"TTS Python 不存在: {TTS_PY}"
+                _tts["error"] = f"模型目录不存在: {path}"
                 return False
-            for path in TTS_MODELS.values():
-                if not os.path.isdir(path):
-                    _tts["state"] = "error"
-                    _tts["error"] = f"模型目录不存在: {path}"
-                    return False
+
+        # 2) 启动缺失的 worker
+        for w in TTS_WORKERS:
+            st = _tts_worker(w["port"])
+            proc = st.get("proc")
+            if proc and proc.poll() is None:
+                continue
             env = os.environ.copy()
-            env.update({"CUDA_VISIBLE_DEVICES": "0,1", "PYTHONPATH": BASE_DIR,
-                        "HF_HUB_OFFLINE": "1"})
+            env.update({
+                "CUDA_VISIBLE_DEVICES": str(w["gpu"]),
+                "PYTHONPATH": BASE_DIR,
+                "HF_HUB_OFFLINE": "1",
+                "TTS_BATCH_ROOT": TTS_BATCH_ROOT,
+                "TTS_ASSET_ROOT": TTS_OUT_DIR,
+            })
             cmd = [TTS_PY, "-m", "tts_service.app", "--host", "127.0.0.1",
-                   "--port", str(TTS_PORT),
+                   "--port", str(w["port"]),
                    "--custom", TTS_MODELS["custom"],
                    "--design", TTS_MODELS["design"],
                    "--clone", TTS_MODELS["clone"],
-                   "--devices", "cuda:0,cuda:0,cuda:1"]
-            log_path = os.environ.get("IMAGEHUB_TTS_LOG", "/var/log/imagehub_tts.log")
+                   "--devices", "cuda:0,cuda:0,cuda:0"]
+            log_path = os.environ.get(
+                "IMAGEHUB_TTS_LOG", f"/var/log/imagehub_tts_{w['port']}.log")
             try:
                 log = open(log_path, "ab")
             except OSError:
-                log = open(os.path.join(RUN_DIR, "imagehub_tts.log"), "ab")
+                log = open(os.path.join(
+                    RUN_DIR, f"imagehub_tts_{w['port']}.log"), "ab")
             try:
-                proc = subprocess.Popen(cmd, cwd=BASE_DIR, env=env,
-                                        stdout=log, stderr=subprocess.STDOUT)
+                proc = subprocess.Popen(
+                    cmd, cwd=BASE_DIR, env=env, stdout=log,
+                    stderr=subprocess.STDOUT, start_new_session=True)
             except Exception as e:  # noqa: BLE001
                 _tts["state"] = "error"
-                _tts["error"] = f"TTS 进程启动失败: {e}"
+                _tts["error"] = f"TTS worker {w['port']} 启动失败: {e}"
+                _tts_stop(reset_error=False)
                 return False
             finally:
                 log.close()
-            _tts["proc"] = proc
+            st["proc"] = proc
+            st["state"] = "loading"
+            st["error"] = None
+
+        _tts["proc"] = _tts_worker(TTS_WORKERS[0]["port"]).get("proc")
         _tts["state"] = "loading"
         _tts["error"] = None
+
+        # 3) 等所有 worker 就绪
         t0 = time.time()
         while time.time() - t0 < timeout:
-            health = _tts_json("/health", timeout=2)
-            if health and health.get("state") == "ready":
+            states = []
+            for w in TTS_WORKERS:
+                st = _tts_worker(w["port"])
+                health = _tts_json("/health", timeout=2, port=w["port"])
+                if health and health.get("state") == "ready":
+                    st["state"] = "ready"
+                    st["error"] = None
+                elif health and health.get("state") == "error":
+                    st["state"] = "error"
+                    st["error"] = health.get("error") or "TTS 加载失败"
+                else:
+                    proc = st.get("proc")
+                    if proc is not None and proc.poll() is not None:
+                        st["state"] = "error"
+                        st["error"] = f"TTS worker {w['port']} 退出（code={proc.returncode}）"
+                states.append(st["state"])
+            if all(s == "ready" for s in states):
                 _tts["state"] = "ready"
+                _tts["error"] = None
                 return True
-            if health and health.get("state") == "error":
+            if any(s == "error" for s in states):
+                bad = next(_tts_worker(w["port"]) for w in TTS_WORKERS
+                           if _tts_worker(w["port"])["state"] == "error")
                 _tts["state"] = "error"
-                _tts["error"] = health.get("error") or "TTS 加载失败"
+                _tts["error"] = bad.get("error") or "TTS 加载失败"
                 _tts_stop(reset_error=False)
-                return False
-            if proc.poll() is not None:
-                _tts["state"] = "error"
-                _tts["error"] = f"TTS 进程退出（code={proc.returncode}）"
                 return False
             time.sleep(2)
         _tts["state"] = "error"
@@ -638,11 +704,18 @@ def _tts_start(timeout=300):
 
 
 def _tts_stop(timeout=60, reset_error=True):
-    """停止 TTS 子进程，并清理仍占用端口的残留进程。"""
+    """停止所有 TTS worker，并清理仍占用端口的残留进程。"""
     with _tts_lock:
-        proc = _tts.get("proc")
-        if proc and proc.poll() is None:
-            proc.terminate()
+        procs = []
+        for w in TTS_WORKERS:
+            st = _tts_worker(w["port"])
+            proc = st.get("proc")
+            if proc and proc.poll() is None:
+                proc.terminate()
+                procs.append(proc)
+            st["proc"] = None
+            st["state"] = "stopped"
+        for proc in procs:
             try:
                 proc.wait(timeout)
             except subprocess.TimeoutExpired:
@@ -651,21 +724,22 @@ def _tts_stop(timeout=60, reset_error=True):
                     proc.wait(10)
                 except subprocess.TimeoutExpired:
                     pass
-        pid = _pid_on_port(TTS_PORT)
-        if pid:
-            try:
-                os.kill(pid, signal.SIGTERM)
-            except Exception:
-                pass
-            t0 = time.time()
-            while time.time() - t0 < timeout and _pid_on_port(TTS_PORT):
-                time.sleep(1)
-            pid = _pid_on_port(TTS_PORT)
+        for w in TTS_WORKERS:
+            pid = _pid_on_port(w["port"])
             if pid:
                 try:
-                    os.kill(pid, signal.SIGKILL)
+                    os.kill(pid, signal.SIGTERM)
                 except Exception:
                     pass
+                t0 = time.time()
+                while time.time() - t0 < timeout and _pid_on_port(w["port"]):
+                    time.sleep(1)
+                pid = _pid_on_port(w["port"])
+                if pid:
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except Exception:
+                        pass
         _tts["proc"] = None
         _tts["state"] = "stopped"
         if reset_error:
@@ -673,14 +747,27 @@ def _tts_stop(timeout=60, reset_error=True):
 
 
 def _tts_adopt():
-    """BFF 重启后接管仍在运行的 TTS 服务。"""
-    health = _tts_json("/health", timeout=2)
-    if health and health.get("ok"):
+    """BFF 重启后接管仍在运行的 TTS worker。"""
+    for w in TTS_WORKERS:
+        health = _tts_json("/health", timeout=2, port=w["port"])
+        st = _tts_worker(w["port"])
+        if health and health.get("ok"):
+            st["state"] = "ready"
+            st["error"] = None
+        elif health:
+            st["state"] = health.get("state", "error")
+            st["error"] = health.get("error")
+    states = [_tts_worker(w["port"])["state"] for w in TTS_WORKERS]
+    if all(s == "ready" for s in states):
         _tts["state"] = "ready"
         _tts["error"] = None
-    elif health:
-        _tts["state"] = health.get("state", "error")
-        _tts["error"] = health.get("error")
+    elif any(s == "error" for s in states):
+        _tts["state"] = "error"
+        _tts["error"] = next((_tts_worker(w["port"]).get("error")
+                              for w in TTS_WORKERS
+                              if _tts_worker(w["port"])["state"] == "error"), None)
+    elif any(s == "loading" for s in states):
+        _tts["state"] = "loading"
 
 
 def _wav_duration_bytes(data):
@@ -810,6 +897,29 @@ def _wait_image_idle(timeout):
     return True
 
 
+def _tts_all_ready():
+    for w in TTS_WORKERS:
+        h = _tts_json("/health", timeout=2, port=w["port"])
+        if not (h and h.get("state") == "ready"):
+            return False
+    return True
+
+
+def _tts_pick_worker(lane=None):
+    """选一个 TTS worker：lane 指定优先，否则轮询。"""
+    ports = [w["port"] for w in TTS_WORKERS]
+    try:
+        lane = int(lane) if lane is not None else None
+    except (TypeError, ValueError):
+        lane = None
+    if lane is not None and 0 <= lane < len(ports):
+        return ports[lane]
+    with _tts_rr_lock:
+        port = ports[_tts_rr["i"] % len(ports)]
+        _tts_rr["i"] += 1
+    return port
+
+
 def _tts_begin_request(timeout=600):
     """TTS 请求入口：确保 TTS 已加载；必要时等图像任务结束并停掉图像后端。
 
@@ -828,8 +938,7 @@ def _tts_begin_request(timeout=600):
             _tts["error"] = "等待 TTS 切换排队超时"
             return False
         try:
-            health = _tts_json("/health", timeout=2)
-            if health and health.get("state") == "ready":
+            if _tts_all_ready():
                 with _cond:
                     _tts["state"] = "ready"
                     _tts["active"] += 1
@@ -881,7 +990,9 @@ def _tts_release_for_image(timeout=900):
                 with _cond:
                     _cond.wait(min(left, 2))
                 continue
-            if state != "stopped" or _tts_json("/health", timeout=2):
+            if state != "stopped" or any(
+                    _tts_json("/health", timeout=2, port=w["port"])
+                    for w in TTS_WORKERS):
                 _tts_stop()
             with _cond:
                 _state["image_pending"] = _state.get("image_pending", 0) + 1
@@ -2633,7 +2744,9 @@ def _preload_default():
     """启动后自动加载默认模型（qwen）；等 3.6 就绪且空闲后再加载，避免并发分配显存"""
     if os.environ.get("IMAGEHUB_PRELOAD", "qwen").strip() in ("", "0", "off"):
         return
-    if _tts.get("state") in ("ready", "loading") or _tts_json("/health", timeout=2):
+    if _tts.get("state") in ("ready", "loading") or any(
+            _tts_json("/health", timeout=2, port=w["port"])
+            for w in TTS_WORKERS):
         logger.info("TTS 已加载/加载中，跳过图像预加载")
         return
     target = os.environ.get("IMAGEHUB_PRELOAD", "qwen").strip() or "qwen"
@@ -2873,6 +2986,7 @@ class TTSSpeakReq(BaseModel):
     language: str = "Auto"
     speaker: Optional[str] = None
     instruct: Optional[str] = None
+    lane: Optional[int] = None
     apikey: Optional[str] = None
 
 
@@ -2884,26 +2998,78 @@ class TTSSpeechReq(BaseModel):
     apikey: Optional[str] = None
 
 
+class TTSBatchItem(BaseModel):
+    id: str
+    variant: str = "custom"
+    text: str = ""
+    language: str = "Auto"
+    speaker: Optional[str] = None
+    instruct: Optional[str] = None
+    voice_id: Optional[str] = None
+    ref_audio: Optional[str] = None
+    ref_text: Optional[str] = None
+    x_vector_only_mode: bool = False
+
+
+class TTSBatchReq(BaseModel):
+    items: List[TTSBatchItem]
+    max_batch_tokens: int = 12000
+    max_batch_items: int = 3
+    apikey: Optional[str] = None
+
+
+class TTSDesignReq(BaseModel):
+    description: str = ""
+    sample_text: str = ""
+    name: str = ""
+    language: str = "Chinese"
+    apikey: Optional[str] = None
+
+
 @app.get("/api/tts/status")
 def api_tts_status():
-    remote = _tts_json("/api/status")
     with _cond:
         loaded = _state.get("loaded") or _state.get("comfy_loaded")
-    r = remote or {}
-    state = r.get("state") or _tts["state"]
-    if _tts["state"] in ("loading", "error"):
-        state = _tts["state"]
-    if remote and state == "ready":
-        # TTS 服务自己知道真实的生成/排队数；BFF 的 active 只是“已受理”
-        active = int(r.get("active", 0) or 0)
-        pending = int(r.get("pending", 0) or 0)
+    workers = []
+    states = []
+    total_active = 0
+    total_pending = 0
+    models = {}
+    error = None
+    for w in TTS_WORKERS:
+        r = _tts_json("/api/status", timeout=3, port=w["port"]) or {}
+        st = _tts_worker(w["port"]).get("state", "stopped")
+        if r:
+            st = r.get("state") or st
+            total_active += int(r.get("active", 0) or 0)
+            total_pending += int(r.get("pending", 0) or 0)
+            if not models:
+                models = r.get("models", {}) or {}
+            error = error or r.get("error")
+        states.append(st)
+        workers.append({"port": w["port"], "gpu": w["gpu"], "state": st,
+                        "active": int(r.get("active", 0) or 0),
+                        "pending": int(r.get("pending", 0) or 0),
+                        "models": r.get("models", {}) or {},
+                        "error": r.get("error")})
+    if any(s == "error" for s in states):
+        state = "error"
+    elif any(s == "loading" for s in states):
+        state = "loading"
+    elif states and all(s == "ready" for s in states):
+        state = "ready"
+    elif any(s == "stopped" for s in states):
+        state = "stopped"
     else:
-        active = int(_tts.get("active", 0) or 0)
-        pending = int(_tts.get("pending", 0) or 0)
-    return {"loaded": bool(remote) and state == "ready", "state": state,
+        state = _tts.get("state", "stopped")
+    if _tts.get("state") in ("loading", "error"):
+        state = _tts["state"]
+    active = total_active if state == "ready" else int(_tts.get("active", 0) or 0)
+    pending = total_pending if state == "ready" else int(_tts.get("pending", 0) or 0)
+    return {"loaded": state == "ready", "state": state,
             "active": active, "pending": pending,
-            "models": r.get("models", {}),
-            "error": r.get("error") or _tts.get("error"),
+            "models": models, "workers": workers,
+            "error": error or _tts.get("error"),
             "image": {"loaded": loaded, "busy": _image_busy()}}
 
 
@@ -2929,7 +3095,8 @@ def api_tts_unload(request: Request, apikey: Optional[str] = None):
 
 @app.get("/api/tts/voices")
 def api_tts_voices():
-    code, body, _ = _tts_call("GET", "/api/voices", timeout=10)
+    code, body, _ = _tts_call("GET", "/api/voices", timeout=10,
+                              port=TTS_WORKERS[0]["port"])
     if code != 200:
         raise HTTPException(code if code >= 400 else 503, _tts_detail(body))
     return JSONResponse(json.loads(body))
@@ -2977,6 +3144,363 @@ def _validate_tts_speak(variant, text, language, speaker, instruct):
         raise HTTPException(400, "design 需要 instruct")
 
 
+# ==================== Clone 音色库（voice_id 复用） ====================
+_VOICE_ID_RE = re.compile(r"^v_[A-Za-z0-9]{8,32}$")
+
+
+def _voice_paths(voice_id):
+    if not _VOICE_ID_RE.fullmatch(voice_id or ""):
+        return None, None
+    base = os.path.join(TTS_VOICES_DIR, voice_id)
+    return base + ".wav", base + ".json"
+
+
+def _load_voice(voice_id):
+    wav, meta = _voice_paths(voice_id)
+    if not wav or not os.path.isfile(wav) or not os.path.isfile(meta):
+        return None
+    try:
+        with open(meta, encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        return None
+    data["id"] = voice_id
+    data["ref_audio"] = wav
+    return data
+
+
+def _list_voices():
+    out = []
+    try:
+        names = sorted(os.listdir(TTS_VOICES_DIR))
+    except OSError:
+        return out
+    for name in names:
+        if not name.endswith(".json"):
+            continue
+        vid = name[:-5]
+        data = _load_voice(vid)
+        if data:
+            data.pop("ref_audio", None)
+            out.append(data)
+    return out
+
+
+def _save_voice(wav_path, ref_text, name="", description="",
+                x_vector_only_mode=False):
+    """把已转好的 24k 单声道 WAV 注册为可复用音色。"""
+    voice_id = "v_" + uuid.uuid4().hex[:16]
+    dst_wav, dst_meta = _voice_paths(voice_id)
+    os.makedirs(TTS_VOICES_DIR, exist_ok=True)
+    os.replace(wav_path, dst_wav)
+    try:
+        with wave.open(dst_wav, "rb") as w:
+            duration = round(w.getnframes() / float(w.getframerate()), 2)
+    except Exception:
+        duration = 0.0
+    meta = {"id": voice_id, "name": name or voice_id,
+            "ref_text": ref_text or "", "file": os.path.basename(dst_wav),
+            "duration": duration, "created": time.time(),
+            "x_vector_only_mode": bool(x_vector_only_mode),
+            "description": description or ""}
+    with open(dst_meta, "w", encoding="utf-8") as f:
+        json.dump(meta, f, ensure_ascii=False, indent=2)
+    return meta
+
+
+def _convert_ref_to_wav(src, dst):
+    """把上传的参考音频转成 24k 单声道 WAV，限制 60 秒。"""
+    cmd = ["ffmpeg", "-nostdin", "-y", "-loglevel", "error",
+           "-protocol_whitelist", "file", "-i", src,
+           "-t", "60", "-ac", "1", "-ar", "24000", "-f", "wav", dst]
+    try:
+        subprocess.run(cmd, check=True, capture_output=True, timeout=180)
+    except (subprocess.CalledProcessError, FileNotFoundError,
+            subprocess.TimeoutExpired):
+        raise HTTPException(400, "无法解析参考音频")
+    try:
+        with wave.open(dst, "rb") as w:
+            duration = w.getnframes() / float(w.getframerate())
+    except Exception:
+        raise HTTPException(400, "参考音频转换失败")
+    if duration <= 0 or duration > 60:
+        raise HTTPException(400, "参考音频时长需在 60 秒以内")
+    return duration
+
+
+# ==================== 批量合成（2 个 worker 动态分 batch） ====================
+def _batch_item_dict(item):
+    if hasattr(item, "model_dump"):
+        return item.model_dump()
+    return item.dict()
+
+
+def _estimate_tts_tokens(text):
+    """保守估算单条需要的 max_new_tokens；12Hz 约 2.5–3 帧/字。"""
+    return min(8000, max(256, int(len(text or "") * 3) + 256))
+
+
+def _resolve_batch_items(items):
+    out = []
+    voice_root = os.path.realpath(TTS_VOICES_DIR) + os.sep
+    for it in items:
+        if it.variant == "clone" and it.voice_id:
+            voice = _load_voice(it.voice_id)
+            if not voice:
+                raise HTTPException(400, f"{it.id}: voice_id 不存在")
+            it.ref_audio = voice["ref_audio"]
+            it.ref_text = voice.get("ref_text", "")
+            it.x_vector_only_mode = bool(voice.get("x_vector_only_mode"))
+        if it.variant == "clone":
+            if not (it.ref_audio or "").strip():
+                raise HTTPException(400, f"{it.id}: clone 需要 voice_id 或 ref_audio")
+            real = os.path.realpath(it.ref_audio)
+            if not real.startswith(voice_root) or not os.path.isfile(real):
+                raise HTTPException(400, f"{it.id}: ref_audio 不在音色库目录")
+        out.append(it)
+    return out
+
+
+def _pack_batch_groups(items, max_tokens, max_items):
+    """按 variant/speaker/voice 分组，再按 token 预算和条数打包。"""
+    groups = {}
+    for it in items:
+        if it.variant == "design":
+            key = ("design", it.id)
+        elif it.variant == "clone":
+            key = ("clone", os.path.realpath(it.ref_audio or ""),
+                   it.ref_text or "", bool(it.x_vector_only_mode))
+        else:
+            key = ("custom", it.speaker or "", it.language or "Auto")
+        groups.setdefault(key, []).append(it)
+    batches = []
+    for key, group in groups.items():
+        if key[0] == "design":
+            for it in group:
+                batches.append([it])
+            continue
+        cur, cur_tokens = [], 0
+        for it in group:
+            tokens = _estimate_tts_tokens(it.text)
+            if cur and (len(cur) >= max_items
+                        or cur_tokens + tokens > max_tokens):
+                batches.append(cur)
+                cur, cur_tokens = [], 0
+            cur.append(it)
+            cur_tokens += tokens
+        if cur:
+            batches.append(cur)
+    return batches
+
+
+def _run_tts_batch(req):
+    if not req.items:
+        raise HTTPException(400, "items 不能为空")
+    if len(req.items) > 200:
+        raise HTTPException(400, "items 不能超过 200 条")
+    ids = set()
+    for it in req.items:
+        if not (it.id or "").strip() or it.id in ids:
+            raise HTTPException(400, "item id 不能为空或重复")
+        ids.add(it.id)
+        if it.variant not in ("custom", "clone", "design"):
+            raise HTTPException(400, f"{it.id}: 未知 variant")
+        if not (it.text or "").strip():
+            raise HTTPException(400, f"{it.id}: text 不能为空")
+        if len(it.text) > 8000:
+            raise HTTPException(400, f"{it.id}: text 不能超过 8000 字")
+        if not (it.language or "").strip():
+            raise HTTPException(400, f"{it.id}: language 不能为空")
+        if it.variant == "custom" and not (it.speaker or "").strip():
+            raise HTTPException(400, f"{it.id}: custom 需要 speaker")
+        if it.variant == "design" and not (it.instruct or "").strip():
+            raise HTTPException(400, f"{it.id}: design 需要 instruct")
+    req.items = _resolve_batch_items(req.items)
+    max_tokens = max(512, min(30000, int(req.max_batch_tokens)))
+    max_items = max(1, min(16, int(req.max_batch_items)))
+    batches = _pack_batch_groups(req.items, max_tokens, max_items)
+
+    if not _tts_begin_request(timeout=600):
+        raise HTTPException(503, _tts.get("error") or "TTS 资源繁忙，请稍后重试")
+    try:
+        job_id = uuid.uuid4().hex
+        job_dir = os.path.join(TTS_BATCH_ROOT, job_id)
+        os.makedirs(job_dir, exist_ok=True)
+        q = queue.Queue()
+        for batch in batches:
+            q.put((batch, max(_estimate_tts_tokens(it.text) for it in batch)))
+        results = []
+        results_lock = threading.Lock()
+        errors = []
+
+        def _lane(port):
+            while True:
+                try:
+                    batch, max_new = q.get_nowait()
+                except queue.Empty:
+                    return
+                body = {"job_id": job_id,
+                        "items": [_batch_item_dict(it) for it in batch],
+                        "max_new_tokens": max_new}
+                code, resp, _ = _tts_call(
+                    "POST", "/api/tts/batch", body=body, timeout=7200,
+                    port=port)
+                if code == 200:
+                    try:
+                        data = json.loads(resp)
+                        with results_lock:
+                            results.extend(data.get("items") or [])
+                    except Exception as e:  # noqa: BLE001
+                        with results_lock:
+                            errors.append(str(e))
+                else:
+                    err = _tts_detail(resp)
+                    with results_lock:
+                        for it in batch:
+                            results.append({"id": it.id, "file": None,
+                                            "duration": 0, "error": err})
+
+        threads = [threading.Thread(target=_lane, args=(w["port"],), daemon=True)
+                   for w in TTS_WORKERS]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        manifest = {"job_id": job_id, "created": time.time(),
+                    "items": results, "errors": errors}
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+            z.writestr("manifest.json",
+                       json.dumps(manifest, ensure_ascii=False, indent=2))
+            for item in results:
+                name = item.get("file")
+                if not name:
+                    continue
+                path = os.path.join(job_dir, os.path.basename(name))
+                if os.path.isfile(path):
+                    z.write(path, arcname="audio/" + os.path.basename(name))
+        return Response(
+            content=buf.getvalue(), media_type="application/zip",
+            headers={"Content-Disposition":
+                     f'attachment; filename="tts_{job_id}.zip"'})
+    finally:
+        _tts_end_request()
+
+
+@app.post("/api/tts/batch")
+def api_tts_batch(req: TTSBatchReq, request: Request):
+    if not _tts_authed(req.apikey, request):
+        raise HTTPException(401, "需要登录或 API Key")
+    return _run_tts_batch(req)
+
+
+@app.post("/api/tts/voices/clone")
+def api_tts_clone_voice(request: Request,
+                        ref_text: str = Form(""),
+                        name: str = Form(""),
+                        x_vector_only_mode: str = Form("false"),
+                        apikey: str = Form(""),
+                        ref_audio: UploadFile = File(...)):
+    if not _tts_authed(apikey, request):
+        raise HTTPException(401, "需要登录或 API Key")
+    xv = (x_vector_only_mode or "").lower() in ("1", "true", "yes", "on")
+    if not xv and not (ref_text or "").strip():
+        raise HTTPException(400, "注册克隆音色需要 ref_text，或启用 x_vector_only_mode")
+    data = ref_audio.file.read(TTS_MAX_UPLOAD + 1)
+    if len(data) > TTS_MAX_UPLOAD:
+        raise HTTPException(400, f"参考音频超过 {TTS_MAX_UPLOAD // (1024 * 1024)}MB")
+    suffix = os.path.splitext(ref_audio.filename or "ref.wav")[1].lower()
+    if not re.fullmatch(r"\.[a-z0-9]{1,8}", suffix):
+        suffix = ".wav"
+    fd, tmp = tempfile.mkstemp(prefix="imagehub-voice-", suffix=suffix)
+    converted = tmp + ".wav"
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        _convert_ref_to_wav(tmp, converted)
+        meta = _save_voice(converted, ref_text, name, x_vector_only_mode=xv)
+        return JSONResponse({"ok": True, **meta})
+    finally:
+        for p in (tmp, converted):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+
+
+@app.get("/api/tts/clone_voices")
+def api_tts_clone_voices():
+    return {"voices": _list_voices()}
+
+
+@app.get("/api/tts/clone_voices/{voice_id}/audio")
+def api_tts_clone_voice_audio(voice_id: str, request: Request,
+                              apikey: Optional[str] = None):
+    if not _tts_authed(apikey, request):
+        raise HTTPException(401, "需要登录或 API Key")
+    wav, _ = _voice_paths(voice_id)
+    if not wav or not os.path.isfile(wav):
+        raise HTTPException(404, "音色不存在")
+    return FileResponse(wav, media_type="audio/wav",
+                        filename=f"{voice_id}.wav")
+
+
+@app.delete("/api/tts/clone_voices/{voice_id}")
+def api_tts_clone_voice_delete(voice_id: str, request: Request,
+                               apikey: Optional[str] = None):
+    if not _tts_authed(apikey, request):
+        raise HTTPException(401, "需要登录或 API Key")
+    wav, meta = _voice_paths(voice_id)
+    if not wav:
+        raise HTTPException(404, "音色不存在")
+    for p in (wav, meta):
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+    return {"ok": True}
+
+
+@app.post("/api/tts/voices/design")
+def api_tts_design_voice(req: TTSDesignReq, request: Request):
+    """Design 一次 → 存为 Clone 音色，后续所有 lane 复用同一参考音频。"""
+    if not _tts_authed(req.apikey, request):
+        raise HTTPException(401, "需要登录或 API Key")
+    if not (req.description or "").strip():
+        raise HTTPException(400, "description 不能为空")
+    if not (req.sample_text or "").strip():
+        raise HTTPException(400, "sample_text 不能为空")
+    payload = {"variant": "design", "text": req.sample_text,
+               "language": req.language, "speaker": None,
+               "instruct": req.description}
+    port = _tts_pick_worker(0)
+    t0 = time.time()
+    code, body, _ = _tts_generation(
+        lambda: _tts_call("POST", "/api/tts/speak", body=payload,
+                          timeout=1800, port=port))
+    elapsed = time.time() - t0
+    if code != 200:
+        raise HTTPException(code if code >= 400 else 503, _tts_detail(body))
+    voice_id = "v_" + uuid.uuid4().hex[:16]
+    wav, meta = _voice_paths(voice_id)
+    os.makedirs(TTS_VOICES_DIR, exist_ok=True)
+    with open(wav, "wb") as f:
+        f.write(body)
+    try:
+        with wave.open(wav, "rb") as w:
+            duration = round(w.getnframes() / float(w.getframerate()), 2)
+    except Exception:
+        duration = 0.0
+    data = {"id": voice_id, "name": req.name or voice_id,
+            "ref_text": req.sample_text, "file": os.path.basename(wav),
+            "duration": duration, "created": time.time(),
+            "x_vector_only_mode": False,
+            "description": req.description, "elapsed": round(elapsed, 1)}
+    with open(meta, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    return {"ok": True, **data}
+
+
 @app.post("/api/tts/speak")
 def api_tts_speak(req: TTSSpeakReq, request: Request):
     if not _tts_authed(req.apikey, request):
@@ -2984,9 +3508,11 @@ def api_tts_speak(req: TTSSpeakReq, request: Request):
     _validate_tts_speak(req.variant, req.text, req.language, req.speaker, req.instruct)
     payload = {"variant": req.variant, "text": req.text, "language": req.language,
                "speaker": req.speaker, "instruct": req.instruct}
+    port = _tts_pick_worker(req.lane)
     t0 = time.time()
     code, body, _ = _tts_generation(
-        lambda: _tts_call("POST", "/api/tts/speak", body=payload, timeout=1800))
+        lambda: _tts_call("POST", "/api/tts/speak", body=payload, timeout=1800,
+                          port=port))
     elapsed = time.time() - t0
     if code != 200:
         raise HTTPException(code if code >= 400 else 503, _tts_detail(body))
@@ -3024,9 +3550,10 @@ def api_tts_clone(request: Request,
         {"ref_audio": (ref_audio.filename or "ref.wav", data,
                        ref_audio.content_type or "application/octet-stream")})
     t0 = time.time()
+    port = _tts_pick_worker()
     code, resp, _ = _tts_generation(
         lambda: _tts_call("POST", "/api/tts/clone", data=body,
-                          content_type=ctype, timeout=1800))
+                          content_type=ctype, timeout=1800, port=port))
     elapsed = time.time() - t0
     if code != 200:
         raise HTTPException(code if code >= 400 else 503, _tts_detail(resp))
@@ -3050,8 +3577,10 @@ def v1_audio_speech(req: TTSSpeechReq, request: Request):
     payload = {"variant": "custom", "text": req.input,
                "language": req.language, "speaker": req.voice, "instruct": None}
     t0 = time.time()
+    port = _tts_pick_worker()
     code, body, _ = _tts_generation(
-        lambda: _tts_call("POST", "/api/tts/speak", body=payload, timeout=1800))
+        lambda: _tts_call("POST", "/api/tts/speak", body=payload, timeout=1800,
+                          port=port))
     elapsed = time.time() - t0
     if code != 200:
         raise HTTPException(code if code >= 400 else 503, _tts_detail(body))

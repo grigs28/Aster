@@ -1,5 +1,6 @@
 """TTS 引擎抽象与假引擎（测试/无 GPU 环境用）。"""
 import math
+import os
 import threading
 import time
 
@@ -52,6 +53,14 @@ class BaseEngine:
                     ref_text: str | None, x_vector_only_mode: bool):
         raise NotImplementedError
 
+    def speak_custom_batch(self, texts, language, speakers, instructs,
+                           max_new_tokens: int = 2048):
+        raise NotImplementedError
+
+    def speak_clone_batch(self, texts, language, ref_audio_path, ref_text,
+                          x_vector_only_mode, max_new_tokens: int = 2048):
+        raise NotImplementedError
+
 
 class FakeEngine(BaseEngine):
     """不占显存的假引擎：固定正弦波，用于接口/队列测试。"""
@@ -97,6 +106,16 @@ class FakeEngine(BaseEngine):
         self._work()
         return self._tone()
 
+    def speak_custom_batch(self, texts, language, speakers, instructs,
+                           max_new_tokens=2048):
+        self._work()
+        return [self._tone()[0] for _ in texts], 24000
+
+    def speak_clone_batch(self, texts, language, ref_audio_path, ref_text,
+                          x_vector_only_mode, max_new_tokens=2048):
+        self._work()
+        return [self._tone()[0] for _ in texts], 24000
+
 
 class QwenEngine(BaseEngine):
     """官方 qwen-tts 包装：三个 1.7B 变体分别加载到指定 GPU。"""
@@ -112,6 +131,7 @@ class QwenEngine(BaseEngine):
         self._custom = None
         self._design = None
         self._clone = None
+        self._clone_prompts = {}
 
     def load(self) -> None:
         import torch
@@ -164,6 +184,45 @@ class QwenEngine(BaseEngine):
             text=text, language=language, ref_audio=ref_audio_path,
             ref_text=ref_text, x_vector_only_mode=x_vector_only_mode)
         return self._first(wavs), sr
+
+    def _clone_prompt(self, ref_audio_path, ref_text, x_vector_only_mode):
+        """按参考音频缓存 clone prompt，批量时避免重复编码。"""
+        key = (os.path.abspath(ref_audio_path), ref_text or "",
+               bool(x_vector_only_mode))
+        prompt = self._clone_prompts.get(key)
+        if prompt is not None:
+            return prompt
+        import soundfile as sf
+        audio, sr = sf.read(ref_audio_path)
+        try:
+            prompt = self._clone.create_voice_clone_prompt(
+                ref_audio=(audio, sr), ref_text=ref_text,
+                x_vector_only_mode=x_vector_only_mode)
+        except TypeError:
+            # 兼容不同 qwen-tts 版本的签名
+            prompt = self._clone.create_voice_clone_prompt(
+                ref_audio=(audio, sr), ref_text=ref_text)
+        self._clone_prompts[key] = prompt
+        return prompt
+
+    def speak_custom_batch(self, texts, language, speakers, instructs,
+                           max_new_tokens=2048):
+        n = len(texts)
+        langs = language if isinstance(language, (list, tuple)) else [language] * n
+        wavs, sr = self._custom.generate_custom_voice(
+            text=list(texts), language=list(langs), speaker=list(speakers),
+            instruct=list(instructs), non_streaming_mode=True,
+            max_new_tokens=max_new_tokens)
+        return wavs, sr
+
+    def speak_clone_batch(self, texts, language, ref_audio_path, ref_text,
+                          x_vector_only_mode, max_new_tokens=2048):
+        prompt = self._clone_prompt(ref_audio_path, ref_text,
+                                    x_vector_only_mode)
+        wavs, sr = self._clone.generate_voice_clone(
+            text=list(texts), voice_clone_prompt=prompt,
+            non_streaming_mode=True, max_new_tokens=max_new_tokens)
+        return wavs, sr
 
 
 def create_engine(fake: bool, paths: dict,

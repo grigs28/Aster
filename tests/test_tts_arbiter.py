@@ -148,7 +148,7 @@ class TTSArbiterTests(unittest.TestCase):
     def test_tts_wait_does_not_block_image_switch(self):
         with imagehub._lock:
             imagehub._jobs["j1"] = {"status": "running"}
-        self.patch(_tts_json=lambda path, timeout=5: None,
+        self.patch(_tts_json=lambda path, timeout=5, port=None: None,
                    _tts_start=lambda timeout=300: True,
                    stop_service=lambda k: None,
                    _stop_comfy=lambda: None,
@@ -180,7 +180,7 @@ class TTSArbiterTests(unittest.TestCase):
         imagehub._tts["state"] = "ready"
         called = []
         self.patch(acquire_model=lambda k: called.append(k),
-                   _tts_json=lambda path, timeout=5: None)
+                   _tts_json=lambda path, timeout=5, port=None: None)
         with mock.patch.object(imagehub.time, "sleep",
                                side_effect=AssertionError("preload slept")):
             imagehub._preload_default()
@@ -195,7 +195,7 @@ class TTSArbiterTests(unittest.TestCase):
         imagehub._tts["error"] = None
 
     def test_start_error_keeps_message(self):
-        self.patch(_tts_json=lambda path, timeout=5:
+        self.patch(_tts_json=lambda path, timeout=5, port=None:
                    {"state": "error", "error": "CUDA OOM"})
         ok = imagehub._tts_start()
         self.assertFalse(ok)

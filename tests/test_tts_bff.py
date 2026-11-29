@@ -59,11 +59,17 @@ class TTSBFFTests(unittest.TestCase):
         cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
         cls.thread.start()
         cls.old_port = imagehub.TTS_PORT
+        cls.old_workers = imagehub.TTS_WORKERS
         imagehub.TTS_PORT = cls.server.server_address[1]
+        imagehub.TTS_WORKERS = [
+            {"port": cls.server.server_address[1], "gpu": 0},
+            {"port": cls.server.server_address[1], "gpu": 1},
+        ]
 
     @classmethod
     def tearDownClass(cls):
         imagehub.TTS_PORT = cls.old_port
+        imagehub.TTS_WORKERS = cls.old_workers
         cls.server.shutdown()
         cls.server.server_close()
 
@@ -163,7 +169,7 @@ class TTSBFFTests(unittest.TestCase):
                 "stop_service", "_stop_comfy")}
         called = []
         imagehub._tts_authed = lambda apikey, request: True
-        imagehub._tts_json = lambda path, timeout=5: None
+        imagehub._tts_json = lambda path, timeout=5, port=None: None
         imagehub._tts_start = lambda timeout=300: called.append("start") or True
         imagehub._tts_stop = lambda *a, **kw: called.append("stop")
         imagehub.stop_service = lambda k: None
@@ -182,7 +188,7 @@ class TTSBFFTests(unittest.TestCase):
                ("_tts_authed", "_tts_json", "_tts_start", "stop_service", "_stop_comfy")}
         calls = {"stop": [], "comfy": [], "start": []}
         imagehub._tts_authed = lambda apikey, request: True
-        imagehub._tts_json = lambda path, timeout=5: None
+        imagehub._tts_json = lambda path, timeout=5, port=None: None
         imagehub._tts_start = lambda timeout=300: calls["start"].append(1) or True
         imagehub.stop_service = lambda k: calls["stop"].append(k)
         imagehub._stop_comfy = lambda: calls["comfy"].append(1)
