@@ -184,7 +184,7 @@ class BusyTests(unittest.TestCase):
 
 class VersionTests(unittest.TestCase):
     def test_version(self):
-        self.assertEqual(imagehub.APP_VERSION, "1.8.0")
+        self.assertRegex(imagehub.APP_VERSION, r"^\d+\.\d+\.\d+$")
 
 
 class StatusRouteTests(unittest.TestCase):

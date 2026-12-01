@@ -4,12 +4,12 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## 项目概览
 
-ImageHub（v1.7.3）是一个单进程 FastAPI BFF + 单文件前端的统一文生图/图片编辑/TTS 平台：
+ImageHub（v1.9.0）是一个单进程 FastAPI BFF + 单文件前端的统一文生图/图片编辑/TTS 平台：
 
 - 对外提供 OpenAI 兼容接口（`POST /v1/images/generations`、`POST /v1/audio/speech`）与设计类接口（`/v1/design/*`）
 - 内部统一调度 4 个基础图像模型（`h3` / `qwen` / `zimage` / `moss`）和图片编辑模型（`edit`）
 - 两条执行后端：**直连 diffusers 服务**（`services/`，适合文生图/编辑）和 **ComfyUI**（`/opt/ComfyUI`，设计类 ControlNet 唯一路径）
-- **TTS**：`tts_service/` 独立 FastAPI，**2 个 worker（127.0.0.1:5570/5571，各绑 GPU0/1）**，每个都加载 Qwen3-TTS 1.7B 的 CustomVoice / VoiceDesign / Base 三个变体；原生页面，不使用 Gradio；与图像模型严格互斥、FIFO 排队。支持 `POST /api/tts/batch`（动态 token 预算 + 2 worker 并行 + ZIP/manifest）和克隆音色库 `voice_id`
+- **TTS**：`tts_service/` 独立 FastAPI，worker 数由 `settings.json` 的 `tts_gpu_workers` 配置（默认 2 个：127.0.0.1:5570/5571，GPU0/1），每个都加载 Qwen3-TTS 1.7B 的 CustomVoice / VoiceDesign / Base 三个变体；原生页面，不使用 Gradio；与图像模型严格互斥、FIFO 排队。支持 `POST /api/tts/batch`（动态 token 预算 + 多 worker 并行 + ZIP/manifest）和克隆音色库 `voice_id`
 - 附带网页工作台、图库/历史、API Key、SSO、管理后台、GPU 功耗控制；5569 默认 HTTPS（自签证书）
 
 代码与文档均为中文。改动功能后需同步更新 README/`docs/` 中对应说明。
