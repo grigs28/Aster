@@ -187,6 +187,7 @@
   .card.disabled{opacity:.58}
   .card.disabled:hover{border-color:var(--line)}
   #settings .row label.small{flex-direction:row;align-items:center;gap:6px}
+  label:has(> input[type="checkbox"]){display:flex;flex-direction:row;align-items:center;gap:6px}
   input[type=number],input[type=text],select{padding:7px 9px}
   @media (max-width:640px){
     main{padding:14px 12px 48px}
@@ -326,7 +327,7 @@
       <button class="mini" id="designBtn" onclick="runDesign()">生成效果图</button>
       <button class="mini" onclick="runViews()">多角度（2 个视角）</button>
       <button class="mini" onclick="runOutpaint()">扩图 +256</button>
-      <label class="small"><input type="checkbox" id="designAsync"> 异步</label>
+      <label class="small" style="flex-direction:row;align-items:center;gap:6px"><input type="checkbox" id="designAsync"> 异步</label>
       <span id="designStatus" class="sub"></span>
     </div>
     <div class="row" style="margin-top:8px;gap:12px;flex-wrap:wrap;align-items:center">
