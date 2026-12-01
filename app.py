@@ -3192,7 +3192,12 @@ def _save_voice(wav_path, ref_text, name="", description="",
     voice_id = "v_" + uuid.uuid4().hex[:16]
     dst_wav, dst_meta = _voice_paths(voice_id)
     os.makedirs(TTS_VOICES_DIR, exist_ok=True)
-    os.replace(wav_path, dst_wav)
+    try:
+        os.replace(wav_path, dst_wav)
+    except OSError:
+        # /tmp 与输出目录可能不在同一文件系统，跨设备时用 move 兜底
+        import shutil
+        shutil.move(wav_path, dst_wav)
     try:
         with wave.open(dst_wav, "rb") as w:
             duration = round(w.getnframes() / float(w.getframerate()), 2)

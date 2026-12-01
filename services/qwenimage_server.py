@@ -52,6 +52,12 @@ def get_pipe():
                 pipe.vae.enable_slicing()
             except Exception:
                 pass
+            if os.environ.get("QIMAGE_VAE_TILING", "0") == "1":
+                try:
+                    pipe.vae.enable_tiling()
+                    logger.info("VAE tiling 已开启")
+                except Exception as e:
+                    logger.warning(f"VAE tiling 开启失败: {e}")
             _pipe = pipe
             logger.info(f"模型加载完成，耗时 {time.time()-t0:.1f}s，模式={_mode}")
             return _pipe
