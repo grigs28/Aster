@@ -729,6 +729,17 @@ client = httpx.Client(verify="imagehub.crt")</pre>
     </div>
     <div id="presetRows" style="margin-top:8px;display:flex;flex-direction:column;gap:4px"></div>
   </div>
+  <div class="panel" id="power">
+    <h2>GPU 功耗控制</h2>
+    <div class="sub">调低可降低整机峰值（电源余量不足时保护）；恢复默认使用显卡出厂上限。修改立即生效，重启后回到开机默认值。</div>
+    <div id="powerRows" style="margin-top:10px;display:flex;flex-direction:column;gap:8px"></div>
+    <div class="row" style="margin-top:10px">
+      <label class="small">全部设为<input type="number" id="allPower" value="250" min="100" max="480"></label>
+      <button class="mini" onclick="applyPower('all', document.getElementById('allPower').value)">应用到全部</button>
+      <button class="mini" onclick="applyPower('all', null)">全部恢复默认</button>
+      <span id="powerStatus" class="sub"></span>
+    </div>
+  </div>
   <div class="panel" id="adminAudit">
     <h2>审计日志</h2>
     <div class="sub">配置变更与 Key 操作记录</div>
@@ -743,17 +754,6 @@ client = httpx.Client(verify="imagehub.crt")</pre>
       <button class="mini" id="s36start" onclick="startStress36()">开始压测</button>
       <button class="mini" id="s36stop" onclick="stopStress36()">停止</button>
       <span id="s36status" class="sub">未运行</span>
-    </div>
-  </div>
-  <div class="panel" id="power">
-    <h2>GPU 功耗控制</h2>
-    <div class="sub">调低可降低整机峰值（电源余量不足时保护）；恢复默认使用显卡出厂上限。修改立即生效，重启后回到开机默认值。</div>
-    <div id="powerRows" style="margin-top:10px;display:flex;flex-direction:column;gap:8px"></div>
-    <div class="row" style="margin-top:10px">
-      <label class="small">全部设为<input type="number" id="allPower" value="250" min="100" max="480"></label>
-      <button class="mini" onclick="applyPower('all', document.getElementById('allPower').value)">应用到全部</button>
-      <button class="mini" onclick="applyPower('all', null)">全部恢复默认</button>
-      <span id="powerStatus" class="sub"></span>
     </div>
   </div>
 </div>
