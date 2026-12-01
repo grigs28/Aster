@@ -656,7 +656,13 @@ client = httpx.Client(verify="imagehub.crt")</pre>
 </div>
 <div class="page" data-page="admin">
   <div class="panel" id="settings">
-    <h2>运行设置</h2>
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
+      <h2 style="margin:0">运行设置</h2>
+      <div style="display:flex;align-items:center;gap:10px">
+        <span id="setStatus" class="sub"></span>
+        <button class="mini" onclick="saveSettings()">保存设置</button>
+      </div>
+    </div>
     <div class="sub">保存到服务器 settings.json，重启后仍然生效。</div>
     <div class="row" style="margin-top:10px;gap:16px;flex-wrap:wrap;align-items:center">
       <label class="small">后端：
@@ -672,8 +678,6 @@ client = httpx.Client(verify="imagehub.crt")</pre>
       <label class="small">排队上限<input type="number" id="setQueueLimit" min="1" max="2000" step="10" style="width:90px"></label>
       <label class="small">排队超时(秒)<input type="number" id="setQueueTimeout" min="1" max="86400" step="10" style="width:90px"></label>
       <label class="small">切换防抖(ms)<input type="number" id="setDebounce" min="200" max="500" step="50" style="width:90px"></label>
-      <button class="mini" onclick="saveSettings()">保存设置</button>
-      <span id="setStatus" class="sub"></span>
     </div>
     <div class="row" style="margin-top:10px;gap:12px;flex-wrap:wrap;align-items:center">
       <span class="small">每模型并发：</span>
