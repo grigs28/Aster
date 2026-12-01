@@ -170,3 +170,4 @@ HTTPS：`tlsutil.build_uvicorn_cmd()` 只在证书和私钥都存在时追加 `-
 - `docs/ImageHub全功能压测记录.md`：16 项功能组合压测与历史问题修复
 - `docs/70服务器GPU归属调整.md`：3.6 与图像服务的 GPU 重新分配
 - `docs/ImageHub文生图平台.md`：平台概览、模型对比与踩坑记录
+- `docs/ImageHub-TTS量化实测-2026-12-01.md`：qwentts.cpp Q4/Q8 的显存、并发、RTF 实测与接入建议
