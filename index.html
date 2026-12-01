@@ -43,8 +43,10 @@
         padding:12px;cursor:pointer;transition:.15s;position:relative}
   .card:hover{border-color:#3a4a66}
   .card.on{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent) inset}
-  .card input{position:absolute;right:12px;top:12px;accent-color:var(--accent)}
-  .card b{display:block;font-size:16px;margin-bottom:4px;padding-right:24px}
+  .card input{accent-color:var(--accent)}
+  .card .cardhead{display:flex;align-items:flex-start;gap:8px}
+  .card .cardchk{flex:none;margin:2px 0 0}
+  .card b{display:block;font-size:16px;margin-bottom:4px}
   .card .note{color:var(--muted);font-size:14px;display:block;margin-bottom:8px}
   .card .acts{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
   .mini{font-size:14px;padding:4px 10px;border-radius:6px;border:1px solid var(--line);
@@ -184,6 +186,7 @@
   .api-table tbody tr:hover{background:#1a2030}
   .card.disabled{opacity:.58}
   .card.disabled:hover{border-color:var(--line)}
+  #settings .row label.small{flex-direction:row;align-items:center;gap:6px}
   input[type=number],input[type=text],select{padding:7px 9px}
   @media (max-width:640px){
     main{padding:14px 12px 48px}
@@ -831,8 +834,10 @@ async function loadModels(){
     d.dataset.key = m.key;
     d.dataset.ready = m.ready ? "1" : "0";
     d.dataset.enabled = disabled ? "0" : "1";
-    d.innerHTML = `<input type="checkbox" ${selected.has(m.key)?"checked":""} ${disabled?"disabled":""}>
+    d.innerHTML = `<div class="cardhead">
+      <input type="checkbox" class="cardchk" ${selected.has(m.key)?"checked":""} ${disabled?"disabled":""}>
       <b>${m.label}</b>
+    </div>
       <span class="note">${m.note} · 默认 ${m.default_size[0]}×${m.default_size[1]}${m.max_size ? ` · 最大 ${m.max_size}×${m.max_size}` : ""}</span>
       <span class="gpuTag">🖥 ${m.gpus || "GPU2+GPU3"}</span>
       ${disabled ? '<span class="gpuTag" style="color:#f5c451;border-color:#5a4a1e;background:#2a2410">已禁用</span>' : ''}
