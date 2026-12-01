@@ -216,7 +216,7 @@
     </svg>
   </span>
   <h1>ImageHub · 文生图</h1>
-  <span class="sub">文生图 · 图片编辑 · 多模型对比 · 可按需加载的 API 服务</span>
+  <span id="queueChip" class="gpuTag" style="margin-top:0" title="当前排队情况">队列：空闲</span>
   <span class="ver" id="appVersion"></span>
   <span class="gpubar" id="gpubar"></span>
   <span class="sub" style="display:inline-flex;gap:6px;align-items:center">
@@ -264,7 +264,6 @@
       <button class="mini" style="font-size:14px" onclick="selectAllModels(true)">全选</button>
       <button class="mini" style="font-size:14px" onclick="selectAllModels(false)">全不选</button>
       <span id="backendChip" class="gpuTag" title="当前生成后端，可在页面底部切换">后端：—</span>
-      <span id="queueChip" class="gpuTag" title="当前排队情况">队列：—</span>
     </div>
     <div class="models" id="models"></div>
 
@@ -992,8 +991,11 @@ async function refreshStatus(){
   const q = st.queue || {};
   const qc = document.getElementById("queueChip");
   if(qc){
-    const cur = q.current || "空闲";
-    qc.textContent = `队列：${q.waiting || 0} 等待 · 当前 ${cur}`;
+    const cur = q.current;
+    const waiting = q.waiting || 0;
+    qc.textContent = (!waiting && !cur)
+      ? "队列：空闲"
+      : `队列：${waiting} 等待 · 当前 ${cur || "空闲"}`;
   }
   const qi = document.getElementById("queueInfo");
   if(qi){
