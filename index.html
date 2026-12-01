@@ -7,7 +7,7 @@
 <style>
   :root{
     --bg:#0b0d12; --panel:#141821; --panel2:#1b2130; --line:#2d3445;
-    --text:#eef1f7; --muted:#a9b3c6; --accent:#5b8cff; --ok:#2ecc71; --err:#ff5c5c;
+    --text:#f7f9fd; --muted:#a9b3c6; --accent:#5b8cff; --ok:#2ecc71; --err:#ff5c5c;
   }
   *{box-sizing:border-box}
   body{margin:0;background:var(--bg);color:var(--text);
@@ -18,23 +18,23 @@
   .logo svg{filter:drop-shadow(0 0 6px rgba(150,140,255,.45))}
   header{padding:18px 24px;border-bottom:1px solid var(--line);display:flex;
          align-items:baseline;gap:12px;flex-wrap:wrap}
-  h1{font-size:22px;margin:0;font-weight:600}
+  h1{font-size:24px;margin:0;font-weight:600}
   .sub{color:var(--muted);font-size:14px}
   .nav{display:flex;gap:6px;padding:10px 24px;border-bottom:1px solid var(--line);
        background:#0f131b;position:sticky;top:0;z-index:20;flex-wrap:wrap}
-  .nav a{color:var(--muted);text-decoration:none;font-size:15px;padding:6px 14px;
+  .nav a{color:var(--text);text-decoration:none;font-size:16px;padding:6px 14px;
          border-radius:8px;border:1px solid transparent}
   .nav a:hover{color:var(--text);background:var(--panel2)}
   .nav a.on{color:#cfe0ff;background:#1a2540;border-color:#2b3a5e}
   .intro{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px;margin-top:10px}
   .intro .item{background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:10px 12px}
-  .intro .item b{display:block;font-size:15px;margin-bottom:3px}
+  .intro .item b{display:block;font-size:16px;margin-bottom:3px}
   .intro .item span{color:var(--muted);font-size:14px}
   .codebox{background:#0d1119;border:1px solid var(--line);border-radius:8px;padding:12px;
            font-family:ui-monospace,Consolas,monospace;font-size:14px;color:#9fe6b8;
            overflow-x:auto;white-space:pre;position:relative}
-  .copybtn{position:absolute;right:10px;top:8px;font-size:13px;padding:3px 10px;
-           border-radius:6px;background:#1b2a44;color:#cfe0ff;border:1px solid #2b3a5e;cursor:pointer}
+  .copybtn{position:absolute;right:10px;top:8px;font-size:14px;padding:3px 10px;
+           border-radius:6px;background:#1b2a44;color:var(--text);border:1px solid #2b3a5e;cursor:pointer}
   main{max-width:1500px;margin:0 auto;padding:20px 24px 60px}
   .panel{background:var(--panel);border:1px solid var(--line);border-radius:12px;
          padding:16px;margin-bottom:16px}
@@ -49,12 +49,12 @@
   .card b{display:block;font-size:16px;margin-bottom:4px}
   .card .note{color:var(--muted);font-size:14px;display:block;margin-bottom:8px}
   .card .acts{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
-  .mini{font-size:14px;padding:4px 10px;border-radius:6px;border:1px solid var(--line);
+  .mini{font-size:16px;padding:4px 10px;border-radius:6px;border:1px solid var(--line);
         background:#202839;color:var(--text);cursor:pointer}
   .mini:hover{border-color:var(--accent)}
   .tts-tab.on{border-color:var(--accent);color:var(--accent)}
   .apitab.on{border-color:var(--accent);color:var(--accent)}
-  .modelchips{margin-left:auto;display:flex;gap:8px;align-items:center;font-size:13px;color:var(--muted)}
+  .modelchips{margin-left:auto;display:flex;gap:8px;align-items:center;font-size:14px;color:var(--text)}
   .mchip{display:inline-flex;gap:6px;align-items:center;padding:3px 9px;border:1px solid var(--line);border-radius:999px;background:var(--panel2);white-space:nowrap}
   .mchip .dot{width:7px;height:7px;border-radius:50%;background:#6b7280}
   .mchip.live .dot{background:#22c55e}
@@ -64,39 +64,40 @@
   .tts-histitem.tts-playing{background:rgba(90,140,255,.10);border-left:3px solid var(--accent);padding-left:7px}
   .api-table{width:100%;border-collapse:collapse;margin-top:10px;font-size:14px}
   .api-table th,.api-table td{border-bottom:1px solid var(--line);padding:6px 8px;text-align:left;vertical-align:top}
-  .api-table th{color:var(--muted);font-weight:600}
+  .api-table th{color:var(--text);font-weight:600}
   .api-pane h3{margin-top:18px}
   .mini.link{text-decoration:none;display:inline-block}
   .dot{width:8px;height:8px;border-radius:50%;background:#4a5468;display:inline-block;margin-right:5px}
   .dot.live{background:var(--ok);box-shadow:0 0 6px var(--ok)}
   .dot.busy{background:#f5c451;box-shadow:0 0 6px #f5c451;animation:pulse 1s infinite}
   @keyframes pulse{0%,100%{opacity:1}50%{opacity:.35}}
-  .loadstate{font-size:14px;color:var(--muted)}
+  .loadstate{font-size:14px;color:var(--text)}
   textarea{width:100%;min-height:96px;background:var(--panel2);color:var(--text);
            border:1px solid var(--line);border-radius:8px;padding:10px;font:inherit;resize:vertical}
   .row{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-top:12px}
-  label.small{color:var(--muted);font-size:14px;display:flex;flex-direction:column;gap:4px}
+  label.small{color:var(--text);font-size:16px;display:flex;flex-direction:column;gap:4px}
+  .small{color:var(--text);font-size:16px}
   input[type=number]{width:110px;background:var(--panel2);color:var(--text);
                      border:1px solid var(--line);border-radius:6px;padding:6px 8px}
   button.primary{background:var(--accent);color:#fff;border:0;border-radius:8px;
          padding:10px 22px;font:inherit;font-weight:600;cursor:pointer}
   button.primary:disabled{opacity:.5;cursor:not-allowed}
-  #status{color:var(--muted);font-size:15px;margin-left:8px}
+  #status{color:var(--text);font-size:16px;margin-left:8px}
   .page{display:none}
   .page.active{display:block}
   .nav a.on{background:var(--accent);color:#0b0e14}
   .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,320px));gap:14px;justify-content:start}
   .res{background:var(--panel2);border:1px solid var(--line);border-radius:10px;overflow:hidden}
   .res .hd{display:flex;justify-content:space-between;align-items:center;
-           padding:8px 12px;font-size:15px;border-bottom:1px solid var(--line)}
+           padding:8px 12px;font-size:16px;border-bottom:1px solid var(--line)}
   .res img{display:block;width:100%;aspect-ratio:1/1;object-fit:cover;cursor:zoom-in}
   /* 缩略图统一定高，点击仍需看大图时进灯箱 */
   .res .ft{padding:8px 12px;color:var(--muted);font-size:14px;display:flex;
            justify-content:space-between}
-  .badge{font-size:13px;padding:2px 8px;border-radius:999px;background:#233}
-  .badge.run{background:#2b3a5e;color:#9fb6ff}
-  .badge.ok{background:#1e3d2c;color:#6fe3a2}
-  .badge.err{background:#4a2126;color:#ff9a9a}
+  .badge{font-size:14px;padding:2px 8px;border-radius:999px;background:#233}
+  .badge.run{background:#2b3a5e;color:var(--text)}
+  .badge.ok{background:#1e3d2c;color:var(--text)}
+  .badge.err{background:#4a2126;color:var(--text)}
   .hist{display:flex;flex-direction:column;gap:8px;max-height:540px;overflow-y:auto;
         padding-right:8px;scrollbar-width:thin;scrollbar-color:#3a4a66 transparent}
   .hist::-webkit-scrollbar{width:8px}
@@ -107,33 +108,33 @@
   .histitem:hover{border-color:#3a4a66}
   .histitem .row1{display:flex;justify-content:space-between;gap:10px;font-size:14px;
                   color:var(--muted);padding-right:110px}
-  .histitem .pp{color:var(--text);font-size:15px;margin:4px 0 8px}
+  .histitem .pp{color:var(--text);font-size:16px;margin:4px 0 8px}
   .thumbs{display:flex;gap:8px;flex-wrap:wrap}
   .thumbs img{width:92px;height:92px;object-fit:cover;border-radius:6px;
               border:1px solid var(--line);cursor:zoom-in}
   .thumbs img:hover{border-color:var(--accent)}
   .hthumb{display:flex;flex-direction:column;align-items:center;gap:3px}
-  .hmeta{font-size:12px;color:var(--muted);white-space:nowrap}
-  .histitem .load{margin-left:auto;font-size:13px;color:#9fb6ff;cursor:pointer}
+  .hmeta{font-size:14px;color:var(--muted);white-space:nowrap}
+  .histitem .load{margin-left:auto;font-size:14px;color:var(--text);cursor:pointer}
   .histitem{position:relative}
   .cb input{accent-color:var(--accent);cursor:pointer}
   .copy{position:absolute;right:60px;top:8px;padding:2px 8px;border-radius:6px;
-        font-size:13px;line-height:1.6;color:#a9b3c6;cursor:pointer;
+        font-size:14px;line-height:1.6;color:var(--text);cursor:pointer;
         border:1px solid var(--line);background:#202839}
   .copy:hover{background:#1b2a44;color:#cfe0ff;border-color:#2b3a5e}
   .del{position:absolute;right:8px;top:8px;padding:2px 8px;border-radius:6px;
-       font-size:13px;line-height:1.6;color:#a9b3c6;cursor:pointer;
+       font-size:14px;line-height:1.6;color:var(--text);cursor:pointer;
        border:1px solid var(--line);background:#202839}
   .del:hover{background:#4a2126;color:#ff9a9a;border-color:#7a2f36}
-  .ver{font-size:14px;color:#9fb6ff;background:#1a2540;border:1px solid #2b3a5e;
+  .ver{font-size:14px;color:var(--text);background:#1a2540;border:1px solid #2b3a5e;
         border-radius:999px;padding:3px 10px;margin-left:8px;font-weight:600}
   .foot{max-width:1500px;margin:0 auto;padding:16px 24px 40px;color:#96a1b5;
         font-size:14px;text-align:center;border-top:1px solid var(--line)}
-  .userchip{font-size:14px;color:#cfe0ff;background:#1a2540;border:1px solid #2b3a5e;
+  .userchip{font-size:14px;color:var(--text);background:#1a2540;border:1px solid #2b3a5e;
             border-radius:999px;padding:4px 12px;margin-left:12px}
-  .userchip a{color:#9fb6ff;text-decoration:none;margin-left:6px}
+  .userchip a{color:var(--text);text-decoration:none;margin-left:6px}
   .gpubar{margin-left:auto;display:flex;gap:8px;align-items:center}
-  .gpu{font-size:14px;color:var(--muted);background:var(--panel2);border:1px solid var(--line);
+  .gpu{font-size:14px;color:var(--text);background:var(--panel2);border:1px solid var(--line);
        border-radius:8px;padding:4px 10px}
   .gpu b{color:var(--text);font-weight:600}
   .gpu .bar{display:inline-block;width:46px;height:6px;background:#2a3244;border-radius:3px;
@@ -143,15 +144,15 @@
            background:#16281f;border:1px solid #24402f;border-radius:6px;padding:2px 8px;
            margin-top:6px;display:inline-block;cursor:pointer}
   .apiName:hover{border-color:#3f7bff}
-  .gpuTag{font-size:13px;color:#9fb6ff;background:#1d2740;border:1px solid #2b3a5e;
+  .gpuTag{font-size:14px;color:var(--text);background:#1d2740;border:1px solid #2b3a5e;
           border-radius:999px;padding:2px 8px;margin-top:6px;display:inline-block}
-  h2{font-size:17px;margin:0 0 10px;color:#d7deea;font-weight:600;letter-spacing:.2px}
+  h2{font-size:20px;margin:0 0 10px;color:var(--text);font-weight:600;letter-spacing:.2px}
 
   /* 灯箱 */
   #fp{position:fixed;right:18px;bottom:18px;width:330px;background:rgba(18,21,29,.97);
       border:1px solid #2a3040;border-radius:10px;padding:10px 12px;z-index:60;display:none;
       box-shadow:0 8px 26px rgba(0,0,0,.5)}
-  #fp .fp-hd{display:flex;align-items:center;gap:8px;margin-bottom:6px;font-size:15px}
+  #fp .fp-hd{display:flex;align-items:center;gap:8px;margin-bottom:6px;font-size:16px}
   #fp .fp-hd b{flex:1}
   #fp #fpTime{color:#a9b3c6;font-size:14px}
   #fp #fpClose{cursor:pointer;color:#a9b3c6;padding:0 4px}
@@ -170,7 +171,7 @@
   #lb img{position:absolute;left:50%;top:50%;transform-origin:center;
           max-width:none;user-select:none;-webkit-user-drag:none;will-change:transform}
   #lb .bar{position:absolute;top:0;left:0;right:0;display:flex;gap:14px;align-items:center;
-           padding:12px 18px;color:#cfd6e6;font-size:15px;background:linear-gradient(rgba(0,0,0,.6),transparent)}
+           padding:12px 18px;color:#cfd6e6;font-size:16px;background:linear-gradient(rgba(0,0,0,.6),transparent)}
   #lb .bar b{font-weight:600}
   #lb .hint{margin-left:auto;color:#a9b3c6;font-size:14px}
   #lb .close{position:absolute;top:10px;right:16px;font-size:32px;color:#e6e9ef;
@@ -182,7 +183,7 @@
     outline:2px solid var(--accent);outline-offset:2px}
   button:disabled{opacity:.55;cursor:not-allowed}
   ::placeholder{color:#8e99ad;opacity:1}
-  .api-table th{color:#c6cfdf}
+  .api-table th{color:var(--text)}
   .api-table tbody tr:hover{background:#1a2030}
   .card.disabled{opacity:.58}
   .card.disabled:hover{border-color:var(--line)}
@@ -192,8 +193,8 @@
   @media (max-width:640px){
     main{padding:14px 12px 48px}
     .panel{padding:14px}
-    h1{font-size:20px}
-    .card b{font-size:15px}
+    h1{font-size:24px}
+    .card b{font-size:16px}
   }
 </style>
 </head>
@@ -260,8 +261,8 @@
   <div class="panel" id="compare">
     <div style="display:flex;align-items:center;gap:10px">
       <h2 style="margin:0">选择模型（可多选）· 可单独预热加载</h2>
-      <button class="mini" style="font-size:13px" onclick="selectAllModels(true)">全选</button>
-      <button class="mini" style="font-size:13px" onclick="selectAllModels(false)">全不选</button>
+      <button class="mini" style="font-size:14px" onclick="selectAllModels(true)">全选</button>
+      <button class="mini" style="font-size:14px" onclick="selectAllModels(false)">全不选</button>
       <span id="backendChip" class="gpuTag" title="当前生成后端，可在页面底部切换">后端：—</span>
       <span id="queueChip" class="gpuTag" title="当前排队情况">队列：—</span>
     </div>
@@ -361,11 +362,11 @@
   <div class="panel" id="historyPanel">
     <div style="display:flex;align-items:center;gap:10px;margin-bottom:10px">
       <h2 id="history" style="margin:0">历史记录</h2>
-      <label class="cb" style="font-size:14px;color:var(--muted);display:flex;gap:5px;align-items:center">
+      <label class="cb" style="font-size:16px;color:var(--text);display:flex;gap:5px;align-items:center">
         <input type="checkbox" id="selAll" onchange="toggleAll(this.checked)"> 全选
       </label>
-      <button class="mini" onclick="deleteSelected()" style="font-size:13px">删除选中 <span id="selCount">0</span></button>
-      <button class="mini" onclick="clearHistory()" style="font-size:13px">清空全部</button>
+      <button class="mini" onclick="deleteSelected()" style="font-size:14px">删除选中 <span id="selCount">0</span></button>
+      <button class="mini" onclick="clearHistory()" style="font-size:14px">清空全部</button>
     </div>
     <div class="hist" id="historyList"></div>
     <div class="row" style="margin-top:10px;gap:10px;align-items:center">
@@ -436,7 +437,7 @@
     <div style="margin-top:18px;border-top:1px solid var(--line);padding-top:12px">
       <div class="row" style="align-items:center;gap:10px;flex-wrap:wrap">
         <h3 style="margin:0">生成记录</h3>
-        <label class="cb" style="font-size:14px;display:flex;gap:5px;align-items:center">
+        <label class="cb" style="font-size:16px;display:flex;gap:5px;align-items:center">
           <input type="checkbox" id="ttsSelAll" onchange="ttsToggleAll(this.checked)"> 全选
         </label>
         <button class="mini" id="ttsDeleteSel" onclick="ttsDeleteSelected()">删除选中 <span id="ttsSelCount">0</span></button>
@@ -666,6 +667,8 @@ client = httpx.Client(verify="imagehub.crt")</pre>
       </label>
       <label class="small"><input type="checkbox" id="setGate"> 门控（切换模型前等 3.6 空闲）</label>
       <label class="small"><input type="checkbox" id="setClocks"> 锁频（GPU 锁定 1410MHz）</label>
+    </div>
+    <div class="row" style="margin-top:10px;gap:16px;flex-wrap:wrap;align-items:center">
       <label class="small">排队上限<input type="number" id="setQueueLimit" min="1" max="2000" step="10" style="width:90px"></label>
       <label class="small">排队超时(秒)<input type="number" id="setQueueTimeout" min="1" max="86400" step="10" style="width:90px"></label>
       <label class="small">切换防抖(ms)<input type="number" id="setDebounce" min="200" max="500" step="50" style="width:90px"></label>
@@ -760,7 +763,7 @@ client = httpx.Client(verify="imagehub.crt")</pre>
 </main>
 <footer class="foot">ImageHub <b id="appVersion2" style="color:#9fb6ff">-</b> · 引擎 直连 diffusers · 192.168.0.70:5569</footer>
 
-<div id="toast" style="display:none;position:fixed;right:24px;bottom:24px;z-index:10000;max-width:460px;padding:12px 16px;border-radius:10px;background:#161b26;border:1px solid var(--line);box-shadow:0 10px 32px rgba(0,0,0,.4);font-size:15px;line-height:1.6">
+<div id="toast" style="display:none;position:fixed;right:24px;bottom:24px;z-index:10000;max-width:460px;padding:12px 16px;border-radius:10px;background:#161b26;border:1px solid var(--line);box-shadow:0 10px 32px rgba(0,0,0,.4);font-size:16px;line-height:1.6">
   <span id="toastText"></span>
 </div>
 
@@ -770,8 +773,8 @@ client = httpx.Client(verify="imagehub.crt")</pre>
 </div>
 <div id="lb">
   <div class="bar"><b id="lbTitle"></b><span id="lbInfo"></span>
-    <button class="mini" id="lbEdit" style="font-size:13px">✎ 编辑此图</button>
-    <button class="mini" id="lbOrig" style="font-size:13px;display:none">查看原图</button>
+    <button class="mini" id="lbEdit" style="font-size:14px">✎ 编辑此图</button>
+    <button class="mini" id="lbOrig" style="font-size:14px;display:none">查看原图</button>
     <span class="hint">滚轮缩放 · 拖动平移 · 双击复位 · Esc 关闭</span></div>
   <span class="close" id="lbClose">×</span>
   <img id="lbImg" alt="">
@@ -1198,8 +1201,8 @@ function buildHistoryItem(h){
            title="${esc(label)} · ${esc(meta)}"
            onclick="event.stopPropagation();openLightbox('/thumb/${im.image}?w=1024','${esc(label)}','${esc(meta)}','/image/${im.image}')">
       <span class="hmeta">${esc(meta)}</span>
-      <button class="mini" style="font-size:12px;padding:1px 6px" onclick="event.stopPropagation();useAsControl('/image/${im.image}')">→控制图</button>
-      <button class="mini" style="font-size:12px;padding:1px 6px" onclick="event.stopPropagation();useAsReference('/image/${im.image}')">→参考图</button></div>`;
+      <button class="mini" style="font-size:14px;padding:1px 6px" onclick="event.stopPropagation();useAsControl('/image/${im.image}')">→控制图</button>
+      <button class="mini" style="font-size:14px;padding:1px 6px" onclick="event.stopPropagation();useAsReference('/image/${im.image}')">→参考图</button></div>`;
   }).join("");
   el.innerHTML = `<div class="row1"><label class="cb" onclick="event.stopPropagation()">
       <input type="checkbox" class="selbox" data-id="${h.id}"
@@ -1322,7 +1325,7 @@ async function copyPrompt(id){
   }
   const tips = document.createElement("div");
   tips.textContent = "提示词已复制";
-  tips.style.cssText = "position:fixed;left:50%;top:20px;transform:translateX(-50%);background:#1e3d2c;color:#6fe3a2;padding:8px 16px;border-radius:8px;z-index:999;font-size:15px";
+  tips.style.cssText = "position:fixed;left:50%;top:20px;transform:translateX(-50%);background:#1e3d2c;color:#6fe3a2;padding:8px 16px;border-radius:8px;z-index:999;font-size:16px";
   document.body.appendChild(tips);
   setTimeout(()=>tips.remove(), 1200);
 }
@@ -1578,7 +1581,7 @@ async function loadKeys(){
     box.innerHTML = rows.map(k=>`<div class="row" style="justify-content:space-between;border-bottom:1px dashed #2a3040;padding:6px 0;gap:10px;flex-wrap:wrap">
       <span>#${k.id} <b>${k.name}</b> <span class="sub">${k.role}</span></span>
       <span style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-        <code style="font-size:13px;background:#12151d;padding:2px 6px;border-radius:4px;max-width:320px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${k.key||'(旧 Key 不可显示)'}</code>
+        <code style="font-size:14px;background:#12151d;padding:2px 6px;border-radius:4px;max-width:320px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${k.key||'(旧 Key 不可显示)'}</code>
         ${k.key?`<button class="mini" onclick="copyText('${k.key}',this)">复制</button>`:''}
         <span class="sub">${k.last_used? '最近使用 '+new Date(k.last_used*1000).toLocaleString() : '未使用'}</span>
         <button class="mini" onclick="delKey(${k.id})">删除</button></span></div>`).join("")
@@ -2347,8 +2350,8 @@ function renderTTSHistory(d){
         <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
           <audio controls preload="none" src="/api/tts/audio/${encodeURIComponent(h.file)}" style="height:32px"></audio>
           <span class="sub">${esc(meta)}</span>
-          <button class="mini" style="font-size:13px" onclick="ttsDeleteOne('${esc(h.id)}')">删除</button>
-          <a class="mini link" style="font-size:13px" href="/api/tts/audio/${encodeURIComponent(h.file)}" download="${esc(ttsDownloadName(h))}">下载</a>
+          <button class="mini" style="font-size:14px" onclick="ttsDeleteOne('${esc(h.id)}')">删除</button>
+          <a class="mini link" style="font-size:14px" href="/api/tts/audio/${encodeURIComponent(h.file)}" download="${esc(ttsDownloadName(h))}">下载</a>
         </div>
         <div class="sub" style="margin-top:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="${esc(h.text || "")}">${esc(snippet)}</div>
       </div>
