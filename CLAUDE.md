@@ -81,7 +81,7 @@ python tools/full_stress.py ih-...                     # 全功能组合压测�
 | `qwen` 直连 | 5566 | diffusers Qwen-Image-2.1-Turbo |
 | `zimage` 直连 | 5565 | diffusers Z-Image-Turbo |
 | `moss` 直连 | 5567 | diffusers MOSS-Image-SFT |
-| `edit` 直连 | 5564 | Qwen-Image-Edit-2511 |
+| `edit` 直连 | 5560 | Qwen-Image-Edit-2511 |
 | `h3` 直连 | 5568 | sd.cpp `sd-server`，**与 ComfyUI 同端口，天然互斥** |
 
 `SERVICES` 字典是直连服务的唯一事实来源（端口、cwd、启动命令、`CUDA_VISIBLE_DEVICES`、权重 `needs` 路径）；`MODELS` 是 API/前端可见的模型注册表。`flux2klein`（FLUX.2 Klein 4B）和 `nemotron`（Nemotron-30B-A3B）是 **ComfyUI-only**：`comfy_only: True`，`needs` 直接列权重路径，`WF_BUILDERS`/`MODEL_WORKFLOWS` 对应 `wf_flux2klein`/`wf_nemotron`；`_run_model_impl` 会强制 `backend=comfy`。

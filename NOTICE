@@ -1,6 +1,7 @@
 ImageHub
 
 变更记录：
+2026-12-01  v1.9.4 edit 直连服务端口 5564→5560：5564 已被 Docker 容器 hyperinkling（8000→5564 映射）占用，导致 BFF 误判 edit 已加载、edit 服务无法绑定端口。
 2026-12-01  v1.9.3 顶部条队列状态改进：有任务运行且无人排队时显示“队列：tts 运行中 N”，不再显示“0 等待”。
 2026-12-01  v1.9.2 文档：新增《ImageHub TTS 量化实测》，记录 qwentts.cpp Q4/Q8 显存、并发与 RTF，以及原版 PyTorch TTS 1/2/3 worker 基线；ImageHub 程序未改。
 2026-12-01  v1.9.2 顶部 GPU 状态显示全部 GPU（GPU0/1/2/3），不再只显示 GPU2/3。

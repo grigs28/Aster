@@ -12,7 +12,7 @@ ImageHub BFF：直连 diffusers 图像服务（不再经过 ComfyUI）
   qwen   5566  Qwen-Image-2.1-Turbo   (CUDA 2,3)
   zimage 5565  Z-Image-Turbo          (CUDA 2)
   moss   5567  MOSS-Image-SFT         (CUDA 2,3 split)
-  edit   5564  Qwen-Image-Edit-2511   (CUDA 2,3 split)
+  edit   5560  Qwen-Image-Edit-2511   (CUDA 2,3 split)
 """
 import base64
 import asyncio
@@ -44,7 +44,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.9.3"          # ImageHub 版本号（1.9.3：顶部队列条有运行任务时显示运行数）
+APP_VERSION = "1.9.4"          # ImageHub 版本号（1.9.4：edit 直连端口 5564→5560，避开 Docker 容器映射冲突）
 APP_BUILD = "2026-12-01"
 
 logger = logging.getLogger("imagehub")
@@ -431,7 +431,7 @@ SERVICES = {
         "needs": ["/opt/models/OpenMOSS/MOSS-Image-SFT/model_index.json"],
     },
     "edit": {
-        "port": 5564, "cwd": "/opt/models/Qwen/Qwen-Image-Edit-2511",
+        "port": 5560, "cwd": "/opt/models/Qwen/Qwen-Image-Edit-2511",
         "app": "qwen_edit_server:app",
         "env": {"CUDA_VISIBLE_DEVICES": "0,1", "EDIT_MODE": "split"},
         "needs": [
