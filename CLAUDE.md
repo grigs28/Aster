@@ -147,7 +147,7 @@ python tools/full_stress.py ih-...                     # 全功能组合压测�
 
 HTTPS：`tlsutil.build_uvicorn_cmd()` 只在证书和私钥都存在时追加 `--ssl-certfile/--ssl-keyfile`；`_tls_enabled()` 决定会话 cookie 的 `https_only`。自签证书放 `/etc/imagehub/tls/`，内部健康检查用 `--cacert`，不要关闭 TLS 校验。
 
-`settings.json`（BFF 自动创建）：`backend`（`direct|comfy`）、`gate`、`clocks`、`queue_limit`（默认 500）、`queue_timeout`（默认 600s）、`switch_debounce_ms`（默认 300）、`model_concurrency`（每模型并发；直连/ComfyUI 实际固定 1）、`model_enabled`（按模型启用/禁用；未配置默认启用）、`tts_gpus`（TTS 运行 GPU，自动探测本机 GPU；默认 `[0,1]`；GPU2/3 与 vLLM 3.6 共用，选用会争抢显存）、`tts_per_gpu`（每 GPU worker 数 1~2，默认 1）。
+`settings.json`（BFF 自动创建）：`backend`（`direct|comfy`）、`gate`、`clocks`、`queue_limit`（默认 500）、`queue_timeout`（默认 600s）、`switch_debounce_ms`（默认 300）、`model_concurrency`（每模型并发；直连/ComfyUI 实际固定 1）、`model_enabled`（按模型启用/禁用；未配置默认启用）、`tts_gpu_workers`（按 GPU 配置 worker 数，0=不用，1~2；默认 `{"0":1,"1":1}`；自动探测本机 GPU，GPU2/3 与 vLLM 3.6 共用）。
 
 ## 修改时的注意事项
 

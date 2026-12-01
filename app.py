@@ -109,8 +109,8 @@ _DEF_SETTINGS = {"backend": "direct", "gate": False, "clocks": False,
                  "queue_limit": 500, "queue_timeout": 600,
                  "switch_debounce_ms": 300, "model_concurrency": {},
                  "model_enabled": {},
-                 "tts_gpus": _tts_default_gpus,
-                 "tts_per_gpu": _tts_default_per_gpu}
+                 "tts_gpu_workers": {str(g): int(_tts_default_per_gpu)
+                                     for g in _tts_default_gpus}}
 
 
 def _load_settings():
@@ -121,6 +121,14 @@ def _load_settings():
         for k in _DEF_SETTINGS:
             if k in d:
                 out[k] = d[k]
+        # 兼容旧字段 tts_gpus / tts_per_gpu
+        if "tts_gpu_workers" not in d and ("tts_gpus" in d or "tts_per_gpu" in d):
+            gpus = d.get("tts_gpus") or _tts_default_gpus
+            try:
+                per = max(0, min(2, int(d.get("tts_per_gpu") or 1)))
+            except (TypeError, ValueError):
+                per = 1
+            out["tts_gpu_workers"] = {str(int(g)): per for g in gpus}
         return out
     except Exception:
         return dict(_DEF_SETTINGS)
@@ -148,66 +156,73 @@ def _clocks_set(on):
 _settings = _load_settings()
 
 _gpu_idx_cache = {"t": 0.0, "idx": [0, 1]}
+_gpu_idx_lock = threading.Lock()
 
 
 def _gpu_indices():
-    """探测本机 GPU 编号；失败时退回 [0,1]。缓存 60s。"""
+    """探测本机 GPU 编号；失败时退回 [0,1]。缓存 60s，单飞刷新。"""
     now = time.time()
-    if now - _gpu_idx_cache["t"] < 60 and _gpu_idx_cache["idx"]:
-        return list(_gpu_idx_cache["idx"])
-    try:
-        out = subprocess.run(
-            ["nvidia-smi", "--query-gpu=index", "--format=csv,noheader,nounits"],
-            capture_output=True, text=True, timeout=5).stdout
-        idx = [int(x.strip()) for x in out.splitlines() if x.strip().isdigit()]
-        if idx:
-            _gpu_idx_cache["t"] = now
-            _gpu_idx_cache["idx"] = idx
-            return idx
-    except Exception:
-        pass
-    return list(_gpu_idx_cache["idx"] or [0, 1])
-
-
-def _clean_tts_gpus(raw):
-    allowed = set(_gpu_indices())
-    gpus = []
-    for x in raw or []:
+    with _gpu_idx_lock:
+        if now - _gpu_idx_cache["t"] < 60 and _gpu_idx_cache["idx"]:
+            return list(_gpu_idx_cache["idx"])
+        # 无论成功失败都记录时间，避免失败时被并发请求反复打爆
+        _gpu_idx_cache["t"] = now
         try:
-            g = int(x)
+            out = subprocess.run(
+                ["nvidia-smi", "--query-gpu=index", "--format=csv,noheader,nounits"],
+                capture_output=True, text=True, timeout=5).stdout
+            idx = [int(x.strip()) for x in out.splitlines() if x.strip().isdigit()]
+            if idx:
+                _gpu_idx_cache["idx"] = idx
+                return idx
+        except Exception:
+            pass
+        return list(_gpu_idx_cache["idx"] or [0, 1])
+
+
+def _clean_tts_gpu_workers(raw):
+    """{gpu: worker数}；0 表示不用该 GPU，1~2 为并发 worker 数。"""
+    allowed = set(_gpu_indices())
+    out = {}
+    for k, v in (raw or {}).items():
+        try:
+            gpu = int(k)
         except (TypeError, ValueError):
             continue
-        if g in allowed and g not in gpus:
-            gpus.append(g)
-    if not gpus:
-        raise HTTPException(400, f"至少选择一个存在的 TTS GPU（{sorted(allowed)}）")
-    return sorted(gpus)
+        if gpu not in allowed:
+            continue
+        try:
+            n = int(v)
+        except (TypeError, ValueError):
+            n = 0
+        n = max(0, min(2, n))
+        if n > 0:
+            out[str(gpu)] = n
+    if not out:
+        raise HTTPException(
+            400, f"至少为一个 GPU 设置 1~2 个 worker（可用 {sorted(allowed)}）")
+    return {k: out[k] for k in sorted(out, key=int)}
 
 
-def _clean_tts_per_gpu(raw):
-    try:
-        n = int(raw)
-    except (TypeError, ValueError):
-        n = 1
-    if n < 1 or n > 2:
-        raise HTTPException(400, "每 GPU TTS worker 数必须在 1~2 之间")
-    return n
-
-
-def _tts_worker_specs(gpus, per_gpu):
+def _tts_worker_specs(gpu_workers):
     specs = []
     port = TTS_PORT
-    for gpu in gpus:
-        for _ in range(per_gpu):
-            specs.append({"port": port, "gpu": int(gpu)})
+    for key in sorted(gpu_workers, key=int):
+        n = max(0, min(2, int(gpu_workers[key])))
+        for _ in range(n):
+            specs.append({"port": port, "gpu": int(key)})
             port += 1
     return specs
 
 
 def _rebuild_tts_workers():
-    gpus = _settings.get("tts_gpus") or _tts_default_gpus
-    per = _settings.get("tts_per_gpu") or _tts_default_per_gpu
-    specs = _tts_worker_specs(gpus, per)
+    cfg = _settings.get("tts_gpu_workers") or {}
+    if not cfg:
+        cfg = {str(g): int(_tts_default_per_gpu) for g in _tts_default_gpus}
+    specs = _tts_worker_specs(cfg)
+    if not specs:
+        specs = [{"port": TTS_PORT + i, "gpu": g}
+                 for i, g in enumerate(_tts_default_gpus)]
     if specs != TTS_WORKERS:
         TTS_WORKERS[:] = specs
     with _tts_lock:
@@ -1776,7 +1791,7 @@ def _hot_target():
 
 def _target_concurrency(target):
     if target == "tts":
-        # TTS 并发 = worker 数，由 tts_gpus / tts_per_gpu 决定
+        # TTS 并发 = worker 数，由 tts_gpu_workers 每 GPU 的 worker 数决定
         return max(1, len(TTS_WORKERS))
     if target.startswith("comfy:") or target.startswith("direct:"):
         # 直连 pipeline 不是线程安全的、ComfyUI 全局串行，均固定 1
@@ -3043,8 +3058,7 @@ class SettingsReq(BaseModel):
     switch_debounce_ms: Optional[int] = None
     model_concurrency: Optional[dict] = None
     model_enabled: Optional[dict] = None
-    tts_gpus: Optional[List[int]] = None
-    tts_per_gpu: Optional[int] = None
+    tts_gpu_workers: Optional[dict] = None
 
 
 @app.get("/api/settings")
@@ -3091,16 +3105,13 @@ def api_set_settings(req: SettingsReq, request: Request):
             if k in MODELS:
                 clean[str(k)] = bool(v)
         _settings["model_enabled"] = clean
-    new_gpus = _clean_tts_gpus(
-        req.tts_gpus if req.tts_gpus is not None else _settings.get("tts_gpus"))
-    new_per = _clean_tts_per_gpu(
-        req.tts_per_gpu if req.tts_per_gpu is not None
-        else _settings.get("tts_per_gpu"))
-    new_specs = _tts_worker_specs(new_gpus, new_per)
+    new_map = _clean_tts_gpu_workers(
+        req.tts_gpu_workers if req.tts_gpu_workers is not None
+        else _settings.get("tts_gpu_workers"))
+    new_specs = _tts_worker_specs(new_map)
     if new_specs != TTS_WORKERS and _tts_config_busy():
         raise HTTPException(409, "TTS 正在加载/生成，请先释放 TTS 再修改 GPU 配置")
-    _settings["tts_gpus"] = new_gpus
-    _settings["tts_per_gpu"] = new_per
+    _settings["tts_gpu_workers"] = new_map
     _save_settings()
     _schedule_thread_limit()
     if new_specs != TTS_WORKERS:
