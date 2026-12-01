@@ -672,6 +672,16 @@ client = httpx.Client(verify="imagehub.crt")</pre>
       <label class="small">tts<input type="number" id="setConcTts" min="1" max="16" style="width:64px"></label>
       <span class="sub">直连/ComfyUI 实际最大 1，TTS 最多 2</span>
     </div>
+    <div class="row" style="margin-top:10px;gap:12px;flex-wrap:wrap;align-items:center">
+      <span class="small">启用模型：</span>
+      <label class="small"><input type="checkbox" id="setEnH3"> h3</label>
+      <label class="small"><input type="checkbox" id="setEnQwen"> qwen</label>
+      <label class="small"><input type="checkbox" id="setEnZimage"> zimage</label>
+      <label class="small"><input type="checkbox" id="setEnMoss"> moss</label>
+      <label class="small"><input type="checkbox" id="setEnFlux2klein"> flux2klein</label>
+      <label class="small"><input type="checkbox" id="setEnNemotron"> nemotron</label>
+      <label class="small"><input type="checkbox" id="setEnEdit"> edit</label>
+    </div>
     <div class="sub" id="queueInfo" style="margin-top:8px">队列：—</div>
 
   </div>
@@ -788,19 +798,23 @@ async function loadModels(){
     showToast("模型列表加载失败：" + e.message, "err");
     return;
   }
-  if(!selectedInit){ list.filter(m => m.ready !== false).forEach(m => selected.add(m.key)); selectedInit = true; }
+  list.filter(m => m.enabled === false).forEach(m => selected.delete(m.key));
+  if(!selectedInit){ list.filter(m => m.ready !== false && m.enabled !== false).forEach(m => selected.add(m.key)); selectedInit = true; }
   const box = document.getElementById("models");
   box.innerHTML = "";
   list.forEach(m => {
     LABEL[m.key] = m.label;
+    const disabled = m.enabled === false;
     const d = document.createElement("div");
-    d.className = "card" + (selected.has(m.key) ? " on" : "");
+    d.className = "card" + (selected.has(m.key) ? " on" : "") + (disabled ? " disabled" : "");
     d.dataset.key = m.key;
     d.dataset.ready = m.ready ? "1" : "0";
-    d.innerHTML = `<input type="checkbox" ${selected.has(m.key)?"checked":""}>
+    d.dataset.enabled = disabled ? "0" : "1";
+    d.innerHTML = `<input type="checkbox" ${selected.has(m.key)?"checked":""} ${disabled?"disabled":""}>
       <b>${m.label}</b>
       <span class="note">${m.note} · 默认 ${m.default_size[0]}×${m.default_size[1]}${m.max_size ? ` · 最大 ${m.max_size}×${m.max_size}` : ""}</span>
       <span class="gpuTag">🖥 ${m.gpus || "GPU2+GPU3"}</span>
+      ${disabled ? '<span class="gpuTag" style="color:#f5c451;border-color:#5a4a1e;background:#2a2410">已禁用</span>' : ''}
       ${m.ready === false ? '<span class="gpuTag" style="color:#f5c451;border-color:#5a4a1e;background:#2a2410">准备中（权重下载中）</span>' : ''}
       <span class="apiName" title="点击复制" onclick="event.stopPropagation();navigator.clipboard.writeText('${m.key}');this.textContent='✓ 已复制';setTimeout(()=>this.textContent='API model: ${m.key}',1200)">API model: ${m.key}</span>
       <div class="acts">
@@ -809,7 +823,12 @@ async function loadModels(){
         <a class="mini link comfyLink" href="${COMFY_URL}" target="_blank" rel="noopener">打开 ComfyUI</a>
         <span class="loadstate"><span class="dot"></span><span class="txt">未加载</span></span>
       </div>`;
+    if(disabled){ d.querySelectorAll("button").forEach(b => { b.disabled = true; }); }
     d.onclick = (e) => {
+      if(disabled){
+        showToast("该模型已在设置中禁用", "err");
+        return;
+      }
       if(m.ready === false){
         showToast("该模型权重还在下载中，暂不可用", "err");
         const cb0 = d.querySelector("input");
@@ -911,6 +930,12 @@ async function refreshStatus(){
     const dot = c.querySelector(".dot");
     const txt = c.querySelector(".loadstate .txt");
     const btn = c.querySelector('[data-act="warm"]');
+    if(c.dataset.enabled === "0"){
+      if(btn){ btn.disabled = true; btn.textContent = "已禁用"; }
+      if(txt) txt.textContent = "已禁用";
+      dot.classList.remove("live", "busy");
+      return;
+    }
     let live = false, busy = false, label = "未加载";
     if(st.loaded === k){
       live = true;
@@ -1570,6 +1595,11 @@ async function loadSettings(){
     const ids = {qwen:"setConcQwen", zimage:"setConcZimage", moss:"setConcMoss",
                  edit:"setConcEdit", h3:"setConcH3", tts:"setConcTts"};
     for(const k in ids){ document.getElementById(ids[k]).value = mc[k] || defaults[k]; }
+    const me = d.model_enabled || {};
+    const enIds = {h3:"setEnH3", qwen:"setEnQwen", zimage:"setEnZimage",
+                   moss:"setEnMoss", flux2klein:"setEnFlux2klein",
+                   nemotron:"setEnNemotron", edit:"setEnEdit"};
+    for(const k in enIds){ document.getElementById(enIds[k]).checked = me[k] !== false; }
     document.getElementById("setStatus").textContent =
       `当前：${d.backend === "comfy" ? "ComfyUI" : "直连"} · 门控${d.gate ? "开" : "关"} · 锁频${d.clocks ? "开" : "关"}`;
   }catch(e){ showToast("设置加载失败：" + e.message, "err"); }
@@ -1590,6 +1620,15 @@ async function saveSettings(){
       edit: parseInt(document.getElementById("setConcEdit").value) || 1,
       h3: parseInt(document.getElementById("setConcH3").value) || 1,
       tts: parseInt(document.getElementById("setConcTts").value) || 2
+    },
+    model_enabled: {
+      h3: document.getElementById("setEnH3").checked,
+      qwen: document.getElementById("setEnQwen").checked,
+      zimage: document.getElementById("setEnZimage").checked,
+      moss: document.getElementById("setEnMoss").checked,
+      flux2klein: document.getElementById("setEnFlux2klein").checked,
+      nemotron: document.getElementById("setEnNemotron").checked,
+      edit: document.getElementById("setEnEdit").checked
     }
   };
   document.getElementById("setStatus").textContent = "保存中…";
@@ -1599,6 +1638,7 @@ async function saveSettings(){
     const d = await r.json();
     applyBackendUI(d.backend || "direct");
     refreshStatus();
+    loadModels();
     document.getElementById("setStatus").textContent =
       `已保存：${d.backend === "comfy" ? "ComfyUI" : "直连"} · 门控${d.gate ? "开" : "关"} · 锁频${d.clocks ? "开" : "关"}`;
     showToast("设置已保存", "ok");
@@ -1795,8 +1835,8 @@ async function applyPower(gpu, limit){
     loadPower();
 fetch("/api/edit/model").then(r=>r.json()).then(d=>{
   const el = document.getElementById("editReady");
-  if(el) el.textContent = d.ready ? "" : "⚠ 编辑模型权重下载中，暂不可用";
-  if(!d.ready){ const b=document.getElementById("editGo"); if(b){ b.disabled = true; } }
+  if(el) el.textContent = d.enabled === false ? "⚠ 编辑模型已禁用" : (d.ready ? "" : "⚠ 编辑模型权重下载中，暂不可用");
+  if(d.enabled === false || !d.ready){ const b=document.getElementById("editGo"); if(b){ b.disabled = true; } }
 }).catch(()=>{}); refreshGpu();
   }catch(e){
     st.textContent = "失败: " + e.message;
@@ -2448,8 +2488,8 @@ pollWhenVisible(refreshModelChips, 5000);
 loadPower();
 fetch("/api/edit/model").then(r=>r.json()).then(d=>{
   const el = document.getElementById("editReady");
-  if(el) el.textContent = d.ready ? "" : "⚠ 编辑模型权重下载中，暂不可用";
-  if(!d.ready){ const b=document.getElementById("editGo"); if(b){ b.disabled = true; } }
+  if(el) el.textContent = d.enabled === false ? "⚠ 编辑模型已禁用" : (d.ready ? "" : "⚠ 编辑模型权重下载中，暂不可用");
+  if(d.enabled === false || !d.ready){ const b=document.getElementById("editGo"); if(b){ b.disabled = true; } }
 }).catch(()=>{});
 refreshGpu();
 pollWhenVisible(refreshGpu, 5000);

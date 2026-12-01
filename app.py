@@ -100,7 +100,8 @@ os.makedirs(TTS_VOICES_DIR, exist_ok=True)
 SETTINGS_FILE = os.path.join(BASE_DIR, "settings.json")
 _DEF_SETTINGS = {"backend": "direct", "gate": False, "clocks": False,
                  "queue_limit": 500, "queue_timeout": 600,
-                 "switch_debounce_ms": 300, "model_concurrency": {}}
+                 "switch_debounce_ms": 300, "model_concurrency": {},
+                 "model_enabled": {}}
 
 
 def _load_settings():
@@ -158,6 +159,19 @@ def _switch_debounce_s():
     except Exception:
         ms = 300.0
     return max(0.0, min(5.0, ms / 1000.0))
+
+
+def _model_enabled(model_key):
+    """未配置的模型默认启用；设置页可按模型关闭。"""
+    m = _settings.get("model_enabled") or {}
+    return bool(m.get(model_key, True))
+
+
+def _first_enabled_model():
+    for k, spec in MODELS.items():
+        if not spec.get("hidden") and _model_enabled(k):
+            return k
+    return None
 
 
 _MAIN_LOOP = None
@@ -1753,6 +1767,9 @@ def _run_comfy(model_key, prompt, w, h, seed):
 
 def _run_model_impl(model_key, prompt, width, height, seed, backend=None):
     spec = MODELS[model_key]
+    if not _model_enabled(model_key):
+        return {"model": model_key, "status": "error", "error": "模型已禁用",
+                "duration": 0}
     w, h = (width or spec["size"][0]), (height or spec["size"][1])
     cap = spec.get("max_size")
     if cap and max(w, h) > cap:
@@ -2056,7 +2073,8 @@ def v1_models():
                       "max_size": v.get("max_size"),
                       "capabilities": (["t2i", "edit"] if k == "edit" else
                                        (["t2i", "controlnet"] if k == "qwen" else ["t2i"]))}
-                     for k, v in MODELS.items() if not v.get("hidden")]}
+                     for k, v in MODELS.items() if not v.get("hidden")
+                     and _model_enabled(k)]}
 
 
 @app.post("/v1/images/generations")
@@ -2069,21 +2087,27 @@ def v1_generate(req: OAIImageRequest, request: Request):
     if lowered in ("auto", "loaded", "current"):
         with _cond:
             cur = _state["loaded"]
-        if cur:
-            key = cur                      # 有已加载模型 → 直接用
+        if cur and _model_enabled(cur):
+            key = cur                      # 有已加载且启用的模型 → 直接用
         elif req.only_loaded:
             raise HTTPException(503, {
-                "error": "当前没有已加载的模型（only_loaded=true 不加载）",
+                "error": ("当前已加载模型已禁用" if cur else
+                          "当前没有已加载的模型（only_loaded=true 不加载）"),
                 "hint": "去掉 only_loaded 或显式指定 model",
-                "loaded": None,
+                "loaded": cur,
             })
         else:
-            key = "qwen"                   # 无加载 → 默认用 qwen
-            logger.info("auto: 无已加载模型，回落到 qwen")
+            key = "qwen" if _model_enabled("qwen") else _first_enabled_model()
+            if not key:
+                raise HTTPException(503, {"error": "没有启用的模型"})
+            logger.info("auto: 无可用已加载模型，回落到 %s", key)
     else:
         key = MODEL_ALIASES.get(lowered, raw_key)
         if key not in MODELS:
             raise HTTPException(400, f"未知模型 {raw_key}，可用: {list(MODELS)} + auto")
+        if not _model_enabled(key):
+            raise HTTPException(403, {"error": f"模型 {key} 已禁用",
+                                      "hint": "管理员可在设置页重新启用"})
         if not _model_ready(key):
             raise HTTPException(503, {"error": f"模型 {key} 尚未就绪",
                                       "hint": "权重或服务配置未完成"})
@@ -2143,6 +2167,8 @@ class EditReq(BaseModel):
 
 
 def _api_edit_impl(req: EditReq):
+    if not _model_enabled("edit"):
+        raise HTTPException(403, {"error": "编辑模型已禁用"})
     if not all(os.path.exists(p) for p in EDIT_NEEDS):
         raise HTTPException(503, {"error": "编辑模型权重尚未就绪",
                                   "hint": "需要 diffusers 组件 + GGUF DiT"})
@@ -2217,7 +2243,8 @@ def api_edit(req: EditReq):
 def api_edit_model():
     return {"key": "edit", "label": EDIT_LABEL,
             "note": "上传图片 + 指令进行编辑（20 步）",
-            "ready": all(os.path.exists(p) for p in EDIT_NEEDS)}
+            "ready": all(os.path.exists(p) for p in EDIT_NEEDS),
+            "enabled": _model_enabled("edit")}
 
 
 @app.get("/api/edit/ready")
@@ -2243,19 +2270,23 @@ def api_models():
             continue
         out.append({"key": k, "label": v["label"], "default_size": list(v["size"]),
                     "max_size": v.get("max_size"), "note": v["note"],
-                    "gpus": v.get("gpus", "GPU2+GPU3"), "ready": _model_ready(k)})
+                    "gpus": v.get("gpus", "GPU2+GPU3"), "ready": _model_ready(k),
+                    "enabled": _model_enabled(k)})
     return out
 
 
 @app.post("/api/compare")
 def api_compare(req: CompareReq):
-    keys = [m for m in req.models if m in MODELS]
+    disabled = [m for m in req.models if m in MODELS and not _model_enabled(m)]
+    keys = [m for m in req.models if m in MODELS and _model_enabled(m)]
     if not keys:
-        raise HTTPException(400, "未选择有效模型")
+        raise HTTPException(403, {"error": "未选择启用中的模型",
+                                  "disabled": disabled})
     skipped = [k for k in keys if not _model_ready(k)]
     keys = [k for k in keys if k not in skipped]
     if not keys:
-        raise HTTPException(503, {"error": "所选模型均未就绪", "skipped": skipped})
+        raise HTTPException(503, {"error": "所选模型均未就绪", "skipped": skipped,
+                                  "disabled": disabled})
     job_id = uuid.uuid4().hex[:12]
     with _lock:
         _jobs[job_id] = {"id": job_id, "status": "running", "prompt": req.prompt,
@@ -2292,6 +2323,8 @@ class LaunchReq(BaseModel):
 def api_launch(req: LaunchReq):
     if req.model not in MODELS:
         raise HTTPException(400, "未知模型")
+    if not _model_enabled(req.model):
+        raise HTTPException(403, {"error": f"模型 {req.model} 已禁用"})
     if not _model_ready(req.model):
         raise HTTPException(503, {"error": f"模型 {req.model} 尚未就绪",
                                   "hint": "权重或服务配置未完成"})
@@ -2437,6 +2470,8 @@ def _save_b64(b64, prefix):
 def _design_generate_impl(prompt, control_b64, control_type, strength, w, h, seed,
                           mask_b64=None, model="qwen"):
     """ControlNet 结构化生成（ComfyUI），返回 (image, duration)"""
+    if not _model_enabled(model):
+        raise HTTPException(403, {"error": f"模型 {model} 已禁用"})
     if control_type not in ("canny", "lineart", "depth", "normal", "raw"):
         raise HTTPException(400, "control_type 仅支持 canny/lineart/depth/normal/raw")
     cap = MODELS.get(model, {}).get("max_size", 2048)
@@ -2892,6 +2927,7 @@ class SettingsReq(BaseModel):
     queue_timeout: Optional[int] = None
     switch_debounce_ms: Optional[int] = None
     model_concurrency: Optional[dict] = None
+    model_enabled: Optional[dict] = None
 
 
 @app.get("/api/settings")
@@ -2931,6 +2967,12 @@ def api_set_settings(req: SettingsReq, request: Request):
             except (TypeError, ValueError):
                 continue
         _settings["model_concurrency"] = clean
+    if req.model_enabled is not None:
+        clean = {}
+        for k, v in (req.model_enabled or {}).items():
+            if k in MODELS:
+                clean[str(k)] = bool(v)
+        _settings["model_enabled"] = clean
     _save_settings()
     _schedule_thread_limit()
     logger.info(f"设置已保存: {_settings}")
@@ -2957,6 +2999,9 @@ def _preload_default():
         logger.info("TTS 已加载/加载中，跳过图像预加载")
         return
     target = os.environ.get("IMAGEHUB_PRELOAD", "qwen").strip() or "qwen"
+    if not _model_enabled(target):
+        logger.info(f"预加载目标 {target} 已禁用，跳过预加载")
+        return
     time.sleep(10)
     try:
         t0 = time.time()

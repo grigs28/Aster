@@ -219,6 +219,7 @@ curl https://192.168.0.70:5569/api/status
 - 排队等待超过 `queue_timeout`（默认 600s）返回 **504**；全局等待数达到 `queue_limit`（默认 500）立即返回 **429**。
 - `GET /api/queue`：查看 `current`、`waiting`、`limit`、各目标 `active/waiting/concurrency/oldest_wait_s`。
 - `GET /api/status` 同样包含 `queue` 字段。
+- 管理员可在设置页关闭某个模型；关闭后该模型返回 **403**（`error=模型 X 已禁用`），`/v1/models` 不再列出。
 
 | 场景 | 行为 | 耗时 |
 |------|------|------|

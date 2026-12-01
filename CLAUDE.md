@@ -147,7 +147,7 @@ python tools/full_stress.py ih-...                     # 全功能组合压测�
 
 HTTPS：`tlsutil.build_uvicorn_cmd()` 只在证书和私钥都存在时追加 `--ssl-certfile/--ssl-keyfile`；`_tls_enabled()` 决定会话 cookie 的 `https_only`。自签证书放 `/etc/imagehub/tls/`，内部健康检查用 `--cacert`，不要关闭 TLS 校验。
 
-`settings.json`（BFF 自动创建）：`backend`（`direct|comfy`）、`gate`、`clocks`、`queue_limit`（默认 500）、`queue_timeout`（默认 600s）、`switch_debounce_ms`（默认 300）、`model_concurrency`（每模型并发；直连/ComfyUI 实际固定 1，TTS ≤2）。
+`settings.json`（BFF 自动创建）：`backend`（`direct|comfy`）、`gate`、`clocks`、`queue_limit`（默认 500）、`queue_timeout`（默认 600s）、`switch_debounce_ms`（默认 300）、`model_concurrency`（每模型并发；直连/ComfyUI 实际固定 1，TTS ≤2）、`model_enabled`（按模型启用/禁用；未配置默认启用）。
 
 ## 修改时的注意事项
 
