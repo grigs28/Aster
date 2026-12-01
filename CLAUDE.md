@@ -64,6 +64,7 @@ python tools/full_stress.py ih-...                     # 全功能组合压测�
 ### 代码结构
 
 - `app.py`：约 2400 行的单体 BFF，包含模型/服务注册表、调度、直连服务生命周期、ComfyUI 工作流、全部路由、鉴权、SQLite、设计接口、异步队列、压力测试
+- `queue_sched.py`：请求入队调度器（严格优先、当前目标可插队、按等待人数选下一个目标、防抖/超时/全局上限）；`app.py` 在 `run_model`、设计、编辑、TTS 入口调用它
 - `index.html`：无构建步骤的单页前端，由 `GET /` 直接读取并注入用户信息；页面分「编辑比较 / 设计 / 图库 / API / 管理」，状态存 `localStorage`
 - `services/*.py`：每个模型的独立 OpenAI 兼容 FastAPI 服务，由 `app.py` 以子进程方式启动/停止
 - `run.py`：uvicorn 包装器 + aiops 进程注册
@@ -91,6 +92,7 @@ python tools/full_stress.py ih-...                     # 全功能组合压测�
 - 当前驻留模型持久化到 `state.json`，BFF 重启时由 `_adopt_running_services()` 接管已在跑的服务
 - 启动后 `_preload_default()` 默认预热 `qwen`（`IMAGEHUB_PRELOAD=0` 可关闭），并等待 3.6 空闲
 - 可选门控 `settings.json` 的 `gate`：切换前读 vLLM 指标，等 `vllm:num_requests_running` 归零，避免加载瞬间整机风险
+- **请求队列（2026-12-01）**：所有图像/设计/编辑/TTS 请求先进入 `queue_sched`。当前已加载目标严格优先、可插队，允许饿死；当前目标 `active=0` 且无等待后，选等待人数最多的目标（平票取最早），切换前有 200~500ms 防抖。排队超时返回 504，全局上限（默认 500）返回 429，`GET /api/queue` 可观测。直连/ComfyUI 目标并发固定 1，TTS 最多 2；同步接口用线程等待，启动时把 anyio 线程池调到上限+64
 - **模型加载/切换是已知最高风险窗口**（大块显存分配/释放），前端在需要切换时弹确认，API 不弹
 - **图像 ↔ TTS 互斥**：`_arbiter_acquire/_arbiter_release` 用 FIFO 票号串行化切换。图像请求入口 `_tts_release_for_image()` 会先停整个 TTS 服务；TTS 请求入口 `_tts_begin_request()` 会先等图像空闲并停直连服务/ComfyUI。`run_model`、`api_edit`、`_design_generate` 都经 `_image_session()`；TTS 生成经 `_tts_generation()`。`/api/status` 的 `busy` 计入 TTS loading/active/pending
 
@@ -145,7 +147,7 @@ python tools/full_stress.py ih-...                     # 全功能组合压测�
 
 HTTPS：`tlsutil.build_uvicorn_cmd()` 只在证书和私钥都存在时追加 `--ssl-certfile/--ssl-keyfile`；`_tls_enabled()` 决定会话 cookie 的 `https_only`。自签证书放 `/etc/imagehub/tls/`，内部健康检查用 `--cacert`，不要关闭 TLS 校验。
 
-`settings.json`（BFF 自动创建）：`backend`（`direct|comfy`）、`gate`、`clocks`。
+`settings.json`（BFF 自动创建）：`backend`（`direct|comfy`）、`gate`、`clocks`、`queue_limit`（默认 500）、`queue_timeout`（默认 600s）、`switch_debounce_ms`（默认 300）、`model_concurrency`（每模型并发；直连/ComfyUI 实际固定 1，TTS ≤2）。
 
 ## 修改时的注意事项
 
