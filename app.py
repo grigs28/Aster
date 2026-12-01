@@ -147,18 +147,40 @@ def _clocks_set(on):
 
 _settings = _load_settings()
 
+_gpu_idx_cache = {"t": 0.0, "idx": [0, 1]}
+
+
+def _gpu_indices():
+    """探测本机 GPU 编号；失败时退回 [0,1]。缓存 60s。"""
+    now = time.time()
+    if now - _gpu_idx_cache["t"] < 60 and _gpu_idx_cache["idx"]:
+        return list(_gpu_idx_cache["idx"])
+    try:
+        out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=index", "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=5).stdout
+        idx = [int(x.strip()) for x in out.splitlines() if x.strip().isdigit()]
+        if idx:
+            _gpu_idx_cache["t"] = now
+            _gpu_idx_cache["idx"] = idx
+            return idx
+    except Exception:
+        pass
+    return list(_gpu_idx_cache["idx"] or [0, 1])
+
 
 def _clean_tts_gpus(raw):
+    allowed = set(_gpu_indices())
     gpus = []
     for x in raw or []:
         try:
             g = int(x)
         except (TypeError, ValueError):
             continue
-        if g in (0, 1) and g not in gpus:
+        if g in allowed and g not in gpus:
             gpus.append(g)
     if not gpus:
-        raise HTTPException(400, "至少选择一个 TTS GPU（0 或 1）")
+        raise HTTPException(400, f"至少选择一个存在的 TTS GPU（{sorted(allowed)}）")
     return sorted(gpus)
 
 
@@ -3029,6 +3051,7 @@ class SettingsReq(BaseModel):
 def api_get_settings():
     s = dict(_settings)
     s["clocks_now"] = _clocks_locked()
+    s["gpu_indices"] = _gpu_indices()
     return s
 
 
@@ -3083,7 +3106,8 @@ def api_set_settings(req: SettingsReq, request: Request):
     if new_specs != TTS_WORKERS:
         _apply_tts_worker_specs(new_specs)
     logger.info(f"设置已保存: {_settings}")
-    return {"ok": True, **_settings, "clocks_now": _clocks_locked()}
+    return {"ok": True, **_settings, "clocks_now": _clocks_locked(),
+            "gpu_indices": _gpu_indices()}
 
 
 def _clocks_locked():

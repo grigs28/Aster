@@ -662,10 +662,9 @@ client = httpx.Client(verify="imagehub.crt")</pre>
     </div>
     <div class="row" style="margin-top:10px;gap:12px;flex-wrap:wrap;align-items:center">
       <span class="small">TTS 运行 GPU：</span>
-      <label class="small"><input type="checkbox" id="setTtsGpu0"> GPU0</label>
-      <label class="small"><input type="checkbox" id="setTtsGpu1"> GPU1</label>
+      <span id="ttsGpuBox" style="display:flex;gap:12px;flex-wrap:wrap"></span>
       <label class="small">每 GPU worker<input type="number" id="setTtsPerGpu" min="1" max="2" style="width:64px"></label>
-      <span class="sub">每个 worker 约 12GB；每 GPU 2 个约 23GB/24GB，可能 OOM。TTS 与图像服务互斥；修改时若 TTS 空闲会自动释放，运行中需先释放 TTS。</span>
+      <span class="sub">每个 worker 约 12GB；每 GPU 2 个约 23GB/24GB，可能 OOM。GPU2/3 同时运行 vLLM 3.6，选用会争抢显存；默认 GPU0/1。修改时若 TTS 空闲会自动释放，运行中需先释放 TTS。</span>
     </div>
     <div class="row" style="margin-top:10px;gap:12px;flex-wrap:wrap;align-items:center">
       <span class="small">启用模型：</span>
@@ -1602,8 +1601,16 @@ async function loadSettings(){
                  edit:"setConcEdit", h3:"setConcH3"};
     for(const k in ids){ document.getElementById(ids[k]).value = mc[k] || defaults[k]; }
     const tg = d.tts_gpus || [0,1];
-    document.getElementById("setTtsGpu0").checked = tg.includes(0);
-    document.getElementById("setTtsGpu1").checked = tg.includes(1);
+    const gpuIdxs = d.gpu_indices || [0,1];
+    const gbox = document.getElementById("ttsGpuBox");
+    if(gbox){
+      gbox.innerHTML = gpuIdxs.map(i =>
+        `<label class="small"><input type="checkbox" class="ttsGpuChk" value="${i}"> GPU${i}${i >= 2 ? "（vLLM 3.6）" : ""}</label>`
+      ).join("");
+      gbox.querySelectorAll(".ttsGpuChk").forEach(cb => {
+        cb.checked = tg.includes(parseInt(cb.value));
+      });
+    }
     document.getElementById("setTtsPerGpu").value = d.tts_per_gpu || 1;
     const me = d.model_enabled || {};
     const enIds = {h3:"setEnH3", qwen:"setEnQwen", zimage:"setEnZimage",
@@ -1617,8 +1624,7 @@ async function loadSettings(){
 
 async function saveSettings(){
   const ttsGpus = [];
-  if(document.getElementById("setTtsGpu0").checked) ttsGpus.push(0);
-  if(document.getElementById("setTtsGpu1").checked) ttsGpus.push(1);
+  document.querySelectorAll(".ttsGpuChk:checked").forEach(cb => ttsGpus.push(parseInt(cb.value)));
   if(!ttsGpus.length){ showToast("TTS 至少选择一个 GPU", "err"); return; }
   const body = {
     backend: document.getElementById("setBackend").value,
