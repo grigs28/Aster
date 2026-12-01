@@ -44,7 +44,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.9.0"          # ImageHub 版本号（1.9.0：请求队列 + 模型启用 + TTS 独立 GPU 配置）
+APP_VERSION = "1.9.1"          # ImageHub 版本号（1.9.1：TTS 每 GPU worker 数取消单卡上限）
 APP_BUILD = "2026-12-01"
 
 logger = logging.getLogger("imagehub")
@@ -125,7 +125,7 @@ def _load_settings():
         if "tts_gpu_workers" not in d and ("tts_gpus" in d or "tts_per_gpu" in d):
             gpus = d.get("tts_gpus") or _tts_default_gpus
             try:
-                per = max(0, min(2, int(d.get("tts_per_gpu") or 1)))
+                per = max(0, int(d.get("tts_per_gpu") or 1))
             except (TypeError, ValueError):
                 per = 1
             out["tts_gpu_workers"] = {str(int(g)): per for g in gpus}
@@ -181,7 +181,7 @@ def _gpu_indices():
 
 
 def _clean_tts_gpu_workers(raw):
-    """{gpu: worker数}；0 表示不用该 GPU，1~2 为并发 worker 数。"""
+    """{gpu: worker数}；0 表示不用该 GPU，正数为并发 worker 数（不设单卡上限）。"""
     allowed = set(_gpu_indices())
     out = {}
     for k, v in (raw or {}).items():
@@ -195,12 +195,14 @@ def _clean_tts_gpu_workers(raw):
             n = int(v)
         except (TypeError, ValueError):
             n = 0
-        n = max(0, min(2, n))
+        n = max(0, n)
         if n > 0:
             out[str(gpu)] = n
     if not out:
         raise HTTPException(
-            400, f"至少为一个 GPU 设置 1~2 个 worker（可用 {sorted(allowed)}）")
+            400, f"至少为一个 GPU 设置 worker 数（可用 {sorted(allowed)}）")
+    if sum(out.values()) > 64:
+        raise HTTPException(400, "TTS worker 总数不能超过 64（防误操作）")
     return {k: out[k] for k in sorted(out, key=int)}
 
 
@@ -208,7 +210,7 @@ def _tts_worker_specs(gpu_workers):
     specs = []
     port = TTS_PORT
     for key in sorted(gpu_workers, key=int):
-        n = max(0, min(2, int(gpu_workers[key])))
+        n = max(0, int(gpu_workers[key]))
         for _ in range(n):
             specs.append({"port": port, "gpu": int(key)})
             port += 1

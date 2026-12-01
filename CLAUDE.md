@@ -92,7 +92,7 @@ python tools/full_stress.py ih-...                     # 全功能组合压测�
 - 当前驻留模型持久化到 `state.json`，BFF 重启时由 `_adopt_running_services()` 接管已在跑的服务
 - 启动后 `_preload_default()` 默认预热 `qwen`（`IMAGEHUB_PRELOAD=0` 可关闭），并等待 3.6 空闲
 - 可选门控 `settings.json` 的 `gate`：切换前读 vLLM 指标，等 `vllm:num_requests_running` 归零，避免加载瞬间整机风险
-- **请求队列（2026-12-01）**：所有图像/设计/编辑/TTS 请求先进入 `queue_sched`。当前已加载目标严格优先、可插队，允许饿死；当前目标 `active=0` 且无等待后，选等待人数最多的目标（平票取最早），切换前有 200~500ms 防抖。排队超时返回 504，全局上限（默认 500）返回 429，`GET /api/queue` 可观测。直连/ComfyUI 目标并发固定 1，TTS 并发 = worker 数（GPU 0/1 × 每 GPU 1~2，独立配置）；同步接口用线程等待，启动时把 anyio 线程池调到上限+64
+- **请求队列（2026-12-01）**：所有图像/设计/编辑/TTS 请求先进入 `queue_sched`。当前已加载目标严格优先、可插队，允许饿死；当前目标 `active=0` 且无等待后，选等待人数最多的目标（平票取最早），切换前有 200~500ms 防抖。排队超时返回 504，全局上限（默认 500）返回 429，`GET /api/queue` 可观测。直连/ComfyUI 目标并发固定 1，TTS 并发 = worker 数（按 `tts_gpu_workers` 配置，取消单卡上限）；同步接口用线程等待，启动时把 anyio 线程池调到上限+64
 - **模型加载/切换是已知最高风险窗口**（大块显存分配/释放），前端在需要切换时弹确认，API 不弹
 - **图像 ↔ TTS 互斥**：`_arbiter_acquire/_arbiter_release` 用 FIFO 票号串行化切换。图像请求入口 `_tts_release_for_image()` 会先停整个 TTS 服务；TTS 请求入口 `_tts_begin_request()` 会先等图像空闲并停直连服务/ComfyUI。`run_model`、`api_edit`、`_design_generate` 都经 `_image_session()`；TTS 生成经 `_tts_generation()`。`/api/status` 的 `busy` 计入 TTS loading/active/pending
 
@@ -147,7 +147,7 @@ python tools/full_stress.py ih-...                     # 全功能组合压测�
 
 HTTPS：`tlsutil.build_uvicorn_cmd()` 只在证书和私钥都存在时追加 `--ssl-certfile/--ssl-keyfile`；`_tls_enabled()` 决定会话 cookie 的 `https_only`。自签证书放 `/etc/imagehub/tls/`，内部健康检查用 `--cacert`，不要关闭 TLS 校验。
 
-`settings.json`（BFF 自动创建）：`backend`（`direct|comfy`）、`gate`、`clocks`、`queue_limit`（默认 500）、`queue_timeout`（默认 600s）、`switch_debounce_ms`（默认 300）、`model_concurrency`（每模型并发；直连/ComfyUI 实际固定 1）、`model_enabled`（按模型启用/禁用；未配置默认启用）、`tts_gpu_workers`（按 GPU 配置 worker 数，0=不用，1~2；默认 `{"0":1,"1":1}`；自动探测本机 GPU，GPU2/3 与 vLLM 3.6 共用）。
+`settings.json`（BFF 自动创建）：`backend`（`direct|comfy`）、`gate`、`clocks`、`queue_limit`（默认 500）、`queue_timeout`（默认 600s）、`switch_debounce_ms`（默认 300）、`model_concurrency`（每模型并发；直连/ComfyUI 实际固定 1）、`model_enabled`（按模型启用/禁用；未配置默认启用）、`tts_gpu_workers`（按 GPU 配置 worker 数，0=不用，正数不设单卡上限，总数 ≤64；默认 `{"0":1,"1":1}`；自动探测本机 GPU，GPU2/3 与 vLLM 3.6 共用）。
 
 ## 修改时的注意事项
 

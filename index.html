@@ -691,7 +691,7 @@ client = httpx.Client(verify="imagehub.crt")</pre>
     <div class="row" style="margin-top:10px;gap:12px;flex-wrap:wrap;align-items:center">
       <span class="small">TTS 运行 GPU：</span>
       <span id="ttsGpuBox" style="display:flex;gap:12px;flex-wrap:wrap"></span>
-      <span class="sub">勾选要用的 GPU，并填每个 GPU 的 worker 数（1~2）。每个 worker 约 12GB；每 GPU 2 个约 23GB/24GB，可能 OOM。修改时 TTS 空闲会自动释放，运行中需先释放 TTS。</span>
+      <span class="sub">勾选要用的 GPU，并填每个 GPU 的 worker 数（1 起，不设单卡上限）。每个 worker 约 12GB；单卡超过 1~2 个就可能 OOM，请按显存设置。修改时 TTS 空闲会自动释放，运行中需先释放 TTS。</span>
     </div>
     <div class="row" style="margin-top:10px;gap:12px;flex-wrap:wrap;align-items:center">
       <span class="small">启用模型：</span>
@@ -1641,7 +1641,7 @@ async function loadSettings(){
         return `<label class="small" style="flex-direction:row;align-items:center;gap:6px">
           <input type="checkbox" class="ttsGpuChk" value="${i}" ${n > 0 ? "checked" : ""}>
           GPU${i}
-          <input type="number" class="ttsGpuPer" data-gpu="${i}" min="0" max="2" value="${n > 0 ? n : 1}" style="width:56px">
+          <input type="number" class="ttsGpuPer" data-gpu="${i}" min="0" value="${n > 0 ? n : 1}" style="width:56px">
           并发</label>`;
       }).join("");
       gbox.querySelectorAll(".ttsGpuChk").forEach(cb => {
@@ -1673,7 +1673,6 @@ async function saveSettings(){
     const per = document.querySelector(`.ttsGpuPer[data-gpu="${cb.value}"]`);
     let n = parseInt(per ? per.value : "1");
     if(!(n >= 1)) n = 1;
-    if(n > 2) n = 2;
     ttsGpuWorkers[cb.value] = n;
   });
   if(!Object.keys(ttsGpuWorkers).length){ showToast("TTS 至少勾选一个 GPU", "err"); return; }
