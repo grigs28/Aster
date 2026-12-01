@@ -220,6 +220,7 @@ curl https://192.168.0.70:5569/api/status
 - `GET /api/queue`：查看 `current`、`waiting`、`limit`、各目标 `active/waiting/concurrency/oldest_wait_s`。
 - `GET /api/status` 同样包含 `queue` 字段。
 - 管理员可在设置页关闭某个模型；关闭后该模型返回 **403**（`error=模型 X 已禁用`），`/v1/models` 不再列出。
+- TTS 在设置页独立配置：`tts_gpus`（0/1）、`tts_per_gpu`（1~2）；TTS 并发 = worker 数，修改时 TTS 运行中会返回 409，需先释放 TTS。
 
 | 场景 | 行为 | 耗时 |
 |------|------|------|

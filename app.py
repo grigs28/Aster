@@ -73,6 +73,13 @@ TTS_WORKER_PORTS = [int(x) for x in os.environ.get(
 if not TTS_WORKER_PORTS:
     TTS_WORKER_PORTS = [TTS_PORT]
 TTS_WORKERS = [{"port": p, "gpu": i} for i, p in enumerate(TTS_WORKER_PORTS)]
+_tts_default_gpus = sorted({int(w["gpu"]) for w in TTS_WORKERS}) or [0, 1]
+_tts_default_per_gpu = 1
+_tts_gpu_counts = {}
+for _w in TTS_WORKERS:
+    _tts_gpu_counts[int(_w["gpu"])] = _tts_gpu_counts.get(int(_w["gpu"]), 0) + 1
+if _tts_gpu_counts:
+    _tts_default_per_gpu = max(_tts_gpu_counts.values())
 TTS_PY = os.environ.get("IMAGEHUB_TTS_PY", "/opt/conda3/envs/qwen-tts/bin/python")
 TTS_MODELS = {
     "custom": os.environ.get("IMAGEHUB_TTS_CUSTOM", "/opt/models/Qwen3-TTS/CustomVoice"),
@@ -101,7 +108,9 @@ SETTINGS_FILE = os.path.join(BASE_DIR, "settings.json")
 _DEF_SETTINGS = {"backend": "direct", "gate": False, "clocks": False,
                  "queue_limit": 500, "queue_timeout": 600,
                  "switch_debounce_ms": 300, "model_concurrency": {},
-                 "model_enabled": {}}
+                 "model_enabled": {},
+                 "tts_gpus": _tts_default_gpus,
+                 "tts_per_gpu": _tts_default_per_gpu}
 
 
 def _load_settings():
@@ -137,6 +146,56 @@ def _clocks_set(on):
 
 
 _settings = _load_settings()
+
+
+def _clean_tts_gpus(raw):
+    gpus = []
+    for x in raw or []:
+        try:
+            g = int(x)
+        except (TypeError, ValueError):
+            continue
+        if g in (0, 1) and g not in gpus:
+            gpus.append(g)
+    if not gpus:
+        raise HTTPException(400, "至少选择一个 TTS GPU（0 或 1）")
+    return sorted(gpus)
+
+
+def _clean_tts_per_gpu(raw):
+    try:
+        n = int(raw)
+    except (TypeError, ValueError):
+        n = 1
+    if n < 1 or n > 2:
+        raise HTTPException(400, "每 GPU TTS worker 数必须在 1~2 之间")
+    return n
+
+
+def _tts_worker_specs(gpus, per_gpu):
+    specs = []
+    port = TTS_PORT
+    for gpu in gpus:
+        for _ in range(per_gpu):
+            specs.append({"port": port, "gpu": int(gpu)})
+            port += 1
+    return specs
+
+
+def _rebuild_tts_workers():
+    gpus = _settings.get("tts_gpus") or _tts_default_gpus
+    per = _settings.get("tts_per_gpu") or _tts_default_per_gpu
+    specs = _tts_worker_specs(gpus, per)
+    if specs != TTS_WORKERS:
+        TTS_WORKERS[:] = specs
+    with _tts_lock:
+        _tts["workers"] = {
+            w["port"]: {"proc": None, "state": "stopped", "error": None}
+            for w in TTS_WORKERS
+        }
+
+
+_rebuild_tts_workers()
 
 
 def _queue_limit():
@@ -863,6 +922,44 @@ def _tts_stop(timeout=60, reset_error=True):
         _tts["state"] = "stopped"
         if reset_error:
             _tts["error"] = None
+
+
+def _tts_config_busy():
+    if (_tts.get("active", 0) > 0 or _tts.get("pending", 0) > 0
+            or _tts.get("state") == "loading"):
+        return True
+    try:
+        if _sched is not None:
+            t = _sched.snapshot().get("targets", {}).get("tts", {})
+            if t.get("active") or t.get("waiting"):
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def _apply_tts_worker_specs(specs):
+    """应用新的 TTS GPU/worker 配置；旧 worker 先停，空闲时自动释放。"""
+    if specs == TTS_WORKERS:
+        return False
+    if _tts_config_busy():
+        raise HTTPException(409, "TTS 正在加载/生成，请先释放 TTS 再修改 GPU 配置")
+    if _tts.get("state") != "stopped" or any(
+            _tts_worker(w["port"]).get("proc") for w in TTS_WORKERS):
+        _tts_stop()
+    TTS_WORKERS[:] = specs
+    with _tts_lock:
+        _tts["workers"] = {
+            w["port"]: {"proc": None, "state": "stopped", "error": None}
+            for w in specs
+        }
+        _tts["proc"] = None
+        _tts["state"] = "stopped"
+        _tts["active"] = 0
+        _tts["pending"] = 0
+        _tts["error"] = None
+    logger.info(f"TTS 配置更新: {TTS_WORKERS}")
+    return True
 
 
 def _tts_adopt():
@@ -1657,12 +1754,8 @@ def _hot_target():
 
 def _target_concurrency(target):
     if target == "tts":
-        try:
-            n = int((_settings.get("model_concurrency") or {}).get(
-                "tts", len(TTS_WORKERS)))
-        except Exception:
-            n = len(TTS_WORKERS)
-        return max(1, min(n, max(1, len(TTS_WORKERS))))
+        # TTS 并发 = worker 数，由 tts_gpus / tts_per_gpu 决定
+        return max(1, len(TTS_WORKERS))
     if target.startswith("comfy:") or target.startswith("direct:"):
         # 直连 pipeline 不是线程安全的、ComfyUI 全局串行，均固定 1
         return 1
@@ -2928,6 +3021,8 @@ class SettingsReq(BaseModel):
     switch_debounce_ms: Optional[int] = None
     model_concurrency: Optional[dict] = None
     model_enabled: Optional[dict] = None
+    tts_gpus: Optional[List[int]] = None
+    tts_per_gpu: Optional[int] = None
 
 
 @app.get("/api/settings")
@@ -2973,8 +3068,20 @@ def api_set_settings(req: SettingsReq, request: Request):
             if k in MODELS:
                 clean[str(k)] = bool(v)
         _settings["model_enabled"] = clean
+    new_gpus = _clean_tts_gpus(
+        req.tts_gpus if req.tts_gpus is not None else _settings.get("tts_gpus"))
+    new_per = _clean_tts_per_gpu(
+        req.tts_per_gpu if req.tts_per_gpu is not None
+        else _settings.get("tts_per_gpu"))
+    new_specs = _tts_worker_specs(new_gpus, new_per)
+    if new_specs != TTS_WORKERS and _tts_config_busy():
+        raise HTTPException(409, "TTS 正在加载/生成，请先释放 TTS 再修改 GPU 配置")
+    _settings["tts_gpus"] = new_gpus
+    _settings["tts_per_gpu"] = new_per
     _save_settings()
     _schedule_thread_limit()
+    if new_specs != TTS_WORKERS:
+        _apply_tts_worker_specs(new_specs)
     logger.info(f"设置已保存: {_settings}")
     return {"ok": True, **_settings, "clocks_now": _clocks_locked()}
 
