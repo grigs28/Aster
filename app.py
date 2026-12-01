@@ -15,26 +15,35 @@ ImageHub BFF：直连 diffusers 图像服务（不再经过 ComfyUI）
   edit   5564  Qwen-Image-Edit-2511   (CUDA 2,3 split)
 """
 import base64
+import collections
+import contextlib
+import io
 import json
 import logging
 import os
+import queue
 import re
+import signal
 import sqlite3
 import subprocess
+import tempfile
 import threading
 import time
 import uuid
+import urllib.error
 import urllib.request
+import wave
+import zipfile
 from typing import List, Optional
 
-from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi import FastAPI, File, Form, HTTPException, Request, Response, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, HTMLResponse, RedirectResponse
 from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.5.0"          # ImageHub 版本号（1.5.0：设计版，ControlNet/权限/设计工作流）
-APP_BUILD = "2026-11-20"
+APP_VERSION = "1.8.0"          # ImageHub 版本号（1.8.0：2 worker + 批量 TTS + 克隆音色库）
+APP_BUILD = "2026-11-29"
 
 logger = logging.getLogger("imagehub")
 logging.basicConfig(level=logging.INFO)
@@ -42,15 +51,49 @@ logging.basicConfig(level=logging.INFO)
 OUTPUT_DIR = os.environ.get("IMAGEHUB_OUTPUT", "/opt/vLLM/imagehub/output")
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DB_PATH = os.path.join(BASE_DIR, "imagehub.db")
-RUN_DIR = os.path.join(BASE_DIR, "run")
+DB_PATH = os.environ.get("IMAGEHUB_DB", os.path.join(BASE_DIR, "imagehub.db"))
+RUN_DIR = os.environ.get("IMAGEHUB_RUN", os.path.join(BASE_DIR, "run"))
 os.makedirs(RUN_DIR, exist_ok=True)
+LEGACY_DIRS = ["/opt/ComfyUI/output"]
+THUMB_DIR = os.environ.get("IMAGEHUB_THUMBS", os.path.join(BASE_DIR, "thumbs"))
+os.makedirs(THUMB_DIR, exist_ok=True)
 PY_BIN = os.environ.get("IMAGEHUB_PY", "/opt/conda3/envs/imagegen/bin/python")
 
 # ComfyUI 后端（可切换）
 COMFY = "http://127.0.0.1:5568"
 COMFY_OUTPUT = "/opt/ComfyUI/output"
 COMFY_INPUT = "/opt/ComfyUI/input"
+
+# TTS 服务（Qwen3-TTS 1.7B 三变体；2 个 worker，各绑一张 GPU）
+TTS_PORT = int(os.environ.get("IMAGEHUB_TTS_PORT", "5570"))
+TTS_WORKER_PORTS = [int(x) for x in os.environ.get(
+    "IMAGEHUB_TTS_PORTS", f"{TTS_PORT},{TTS_PORT + 1}").split(",") if x.strip()]
+if not TTS_WORKER_PORTS:
+    TTS_WORKER_PORTS = [TTS_PORT]
+TTS_WORKERS = [{"port": p, "gpu": i} for i, p in enumerate(TTS_WORKER_PORTS)]
+TTS_PY = os.environ.get("IMAGEHUB_TTS_PY", "/opt/conda3/envs/qwen-tts/bin/python")
+TTS_MODELS = {
+    "custom": os.environ.get("IMAGEHUB_TTS_CUSTOM", "/opt/models/Qwen3-TTS/CustomVoice"),
+    "design": os.environ.get("IMAGEHUB_TTS_DESIGN", "/opt/models/Qwen3-TTS/VoiceDesign"),
+    "clone": os.environ.get("IMAGEHUB_TTS_CLONE", "/opt/models/Qwen3-TTS/Base"),
+}
+_tts = {"proc": None, "state": "stopped", "error": None, "active": 0,
+        "pending": 0, "workers": {}}
+_tts_lock = threading.RLock()
+_tts_rr = {"i": 0}
+_tts_rr_lock = threading.Lock()
+_arbiter_q = collections.deque()
+_arbiter_lock = threading.Lock()
+TTS_MAX_UPLOAD = int(os.environ.get("IMAGEHUB_TTS_MAX_UPLOAD",
+                                    str(20 * 1024 * 1024)))
+TTS_OUT_DIR = os.environ.get("IMAGEHUB_TTS_OUT", os.path.join(OUTPUT_DIR, "tts"))
+TTS_BATCH_ROOT = os.environ.get(
+    "IMAGEHUB_TTS_BATCH_ROOT", os.path.join(TTS_OUT_DIR, "jobs"))
+TTS_VOICES_DIR = os.environ.get(
+    "IMAGEHUB_TTS_VOICES", os.path.join(TTS_OUT_DIR, "voices"))
+os.makedirs(TTS_OUT_DIR, exist_ok=True)
+os.makedirs(TTS_BATCH_ROOT, exist_ok=True)
+os.makedirs(TTS_VOICES_DIR, exist_ok=True)
 
 SETTINGS_FILE = os.path.join(BASE_DIR, "settings.json")
 _DEF_SETTINGS = {"backend": "direct", "gate": False, "clocks": False}
@@ -111,9 +154,17 @@ YZ_APP_SECRET = os.environ.get("YZ_APP_SECRET", "")
 SESSION_SECRET = os.environ.get("SESSION_SECRET", "imagehub-dev-secret-change-me")
 SSO_ENABLED = bool(YZ_APP_SECRET)
 
+
+def _tls_enabled():
+    cert = os.environ.get("IMAGEHUB_TLS_CERT")
+    key = os.environ.get("IMAGEHUB_TLS_KEY")
+    return bool(cert and key and os.path.isfile(cert) and os.path.isfile(key))
+
+
 app = FastAPI(title="ImageHub")
 app.add_middleware(SessionMiddleware, secret_key=SESSION_SECRET,
-                   session_cookie="imagehub_session", max_age=8 * 3600)
+                   session_cookie="imagehub_session", max_age=8 * 3600,
+                   https_only=_tls_enabled())
 _jobs = {}
 _lock = threading.Lock()
 _STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "state.json")
@@ -138,7 +189,8 @@ def _save_state(model_key):
         pass
 
 
-_state = {"loaded": None, "comfy_loaded": None, "active": 0, "switching": False, "target": None}
+_state = {"loaded": None, "comfy_loaded": None, "active": 0, "switching": False,
+          "target": None, "image_pending": 0}
 _cond = threading.Condition()
 
 
@@ -191,6 +243,8 @@ def _model_ready(model_key):
     spec = MODELS.get(model_key)
     if not spec:
         return False
+    if spec.get("comfy_only"):
+        return all(os.path.exists(p) for p in spec.get("needs", []))
     svc = SERVICES.get(spec["svc"], {})
     if svc.get("pending") or not (svc.get("app") or svc.get("cmd")):
         return False
@@ -214,6 +268,32 @@ MODELS = {
              "size": (1024, 1024), "max_size": 2048, "warm": (640, 640),
              "note": "布局/海报专精，25步",
              "gpus": "GPU2+GPU3 · 编码器@2 DiT@3"},
+    "flux2klein": {
+        "name": "flux2klein", "svc": "comfy", "label": "FLUX.2 Klein 4B",
+        "size": (1024, 1024), "max_size": 2048, "warm": (1024, 1024),
+        "note": "4 步蒸馏，速度最快，英文/写实强",
+        "gpus": "ComfyUI · GPU0/1",
+        "comfy_only": True,
+        "needs": [
+            "/opt/ComfyUI/models/diffusion_models/flux-2-klein-4b-fp8.safetensors",
+            "/opt/ComfyUI/models/text_encoders/qwen_3_4b.safetensors",
+            "/opt/ComfyUI/models/vae/flux2-vae.safetensors",
+        ],
+    },
+    "nemotron": {
+        "name": "nemotron", "svc": "comfy", "label": "Nemotron-30B-A3B",
+        "size": (1024, 1024), "max_size": 2048, "warm": (1024, 1024),
+        "note": "自回归 30B/3B W4A8，写实/长提示词强",
+        "gpus": "ComfyUI · GPU0/1",
+        "comfy_only": True,
+        "needs": [
+            "/opt/ComfyUI/models/diffusion_models/nemotron-image/"
+            "nemotron_labs_image_30b_a3b_w4a8.safetensors",
+            "/opt/ComfyUI/models/vae/nemotron-image/"
+            "nemotron_labs_image_tokenizer_bf16.safetensors",
+            "/opt/ComfyUI/models/text_encoders/qwen_3_4b.safetensors",
+        ],
+    },
 }
 
 
@@ -227,50 +307,195 @@ except Exception:
 
 
 # ==================== 工具函数 ====================
-def db():
-    conn = sqlite3.connect(DB_PATH)
-    conn.execute("""CREATE TABLE IF NOT EXISTS jobs(
-        id TEXT PRIMARY KEY, prompt TEXT, models TEXT, created REAL,
-        results TEXT)""")
-    conn.execute("""CREATE TABLE IF NOT EXISTS users(
-        id TEXT PRIMARY KEY, username TEXT, display_name TEXT,
-        is_admin INTEGER DEFAULT 0, source TEXT DEFAULT 'yz',
-        synced_at REAL, updated_at REAL)""")
-    conn.execute("""CREATE TABLE IF NOT EXISTS api_keys(
-        id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, key_hash TEXT UNIQUE,
-        role TEXT DEFAULT 'user', enabled INTEGER DEFAULT 1,
-        created REAL, last_used REAL, quota_json TEXT)""")
-    conn.execute("""CREATE TABLE IF NOT EXISTS audit(
-        id INTEGER PRIMARY KEY AUTOINCREMENT, actor TEXT, action TEXT,
-        detail TEXT, created REAL)""")
-    conn.execute("""CREATE TABLE IF NOT EXISTS presets(
-        id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, value TEXT, created REAL,
-        UNIQUE(kind, value))""")
-    conn.execute("""CREATE TABLE IF NOT EXISTS projects(
-        id TEXT PRIMARY KEY, name TEXT, owner TEXT, created REAL)""")
-    conn.execute("""CREATE TABLE IF NOT EXISTS assets(
-        id TEXT PRIMARY KEY, project_id TEXT, kind TEXT, path TEXT,
-        meta TEXT, created REAL)""")
-    conn.execute("PRAGMA journal_mode=WAL")
-    try:
-        conn.execute("ALTER TABLE jobs ADD COLUMN status TEXT DEFAULT 'done'")
-        conn.commit()
-    except Exception:
-        pass
-    try:
-        conn.execute("ALTER TABLE api_keys ADD COLUMN key_plain TEXT")
-        conn.commit()
-    except Exception:
-        pass
-    try:
-        conn.execute("ALTER TABLE jobs ADD COLUMN project TEXT")
-        conn.commit()
-    except Exception:
-        pass
-    # 启动时把上次未完成的任务标记为中断
-    conn.execute("UPDATE jobs SET status='interrupted' WHERE status='running'")
-    conn.commit()
+_schema_lock = threading.Lock()
+_schema_ready = False
+
+
+def _ensure_schema():
+    """建表、WAL、迁移、索引、启动中断标记，只执行一次。"""
+    global _schema_ready
+    if _schema_ready:
+        return
+    with _schema_lock:
+        if _schema_ready:
+            return
+        conn = sqlite3.connect(DB_PATH, timeout=5)
+        try:
+            conn.execute("""CREATE TABLE IF NOT EXISTS jobs(
+                id TEXT PRIMARY KEY, prompt TEXT, models TEXT, created REAL,
+                results TEXT)""")
+            conn.execute("""CREATE TABLE IF NOT EXISTS users(
+                id TEXT PRIMARY KEY, username TEXT, display_name TEXT,
+                is_admin INTEGER DEFAULT 0, source TEXT DEFAULT 'yz',
+                synced_at REAL, updated_at REAL)""")
+            conn.execute("""CREATE TABLE IF NOT EXISTS api_keys(
+                id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, key_hash TEXT UNIQUE,
+                role TEXT DEFAULT 'user', enabled INTEGER DEFAULT 1,
+                created REAL, last_used REAL, quota_json TEXT)""")
+            conn.execute("""CREATE TABLE IF NOT EXISTS audit(
+                id INTEGER PRIMARY KEY AUTOINCREMENT, actor TEXT, action TEXT,
+                detail TEXT, created REAL)""")
+            conn.execute("""CREATE TABLE IF NOT EXISTS presets(
+                id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, value TEXT, created REAL,
+                UNIQUE(kind, value))""")
+            conn.execute("""CREATE TABLE IF NOT EXISTS projects(
+                id TEXT PRIMARY KEY, name TEXT, owner TEXT, created REAL)""")
+            conn.execute("""CREATE TABLE IF NOT EXISTS assets(
+                id TEXT PRIMARY KEY, project_id TEXT, kind TEXT, path TEXT,
+                meta TEXT, created REAL)""")
+            conn.execute("""CREATE TABLE IF NOT EXISTS tts_audio(
+                id TEXT PRIMARY KEY, created REAL NOT NULL, variant TEXT, text TEXT,
+                language TEXT, speaker TEXT, instruct TEXT, file TEXT,
+                duration REAL, elapsed REAL, size INTEGER,
+                status TEXT DEFAULT 'ok', error TEXT)""")
+            conn.execute("PRAGMA journal_mode=WAL")
+            try:
+                conn.execute("ALTER TABLE jobs ADD COLUMN status TEXT DEFAULT 'done'")
+                conn.commit()
+            except Exception:
+                pass
+            try:
+                conn.execute("ALTER TABLE api_keys ADD COLUMN key_plain TEXT")
+                conn.commit()
+            except Exception:
+                pass
+            try:
+                conn.execute("ALTER TABLE jobs ADD COLUMN project TEXT")
+                conn.commit()
+            except Exception:
+                pass
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_created ON jobs(created DESC)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_project_created "
+                         "ON jobs(project, created DESC)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_tts_audio_created "
+                         "ON tts_audio(created DESC)")
+            conn.execute("UPDATE jobs SET status='interrupted' WHERE status='running'")
+            conn.commit()
+        finally:
+            conn.close()
+        _schema_ready = True
+
+
+def db(readonly=False):
+    _ensure_schema()
+    if readonly:
+        conn = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=5)
+    else:
+        conn = sqlite3.connect(DB_PATH, timeout=5)
+    conn.execute("PRAGMA busy_timeout=5000")
     return conn
+
+
+# ==================== 缩略图 ====================
+_thumb_locks = {}
+_thumb_locks_guard = threading.Lock()
+_thumb_q = queue.Queue(maxsize=2000)
+_thumb_workers_started = False
+_thumb_workers_lock = threading.Lock()
+
+
+def _thumb_path(filename, w):
+    name = os.path.basename(filename)
+    w = max(64, min(int(w), 1024))
+    return os.path.join(THUMB_DIR, f"{os.path.splitext(name)[0]}_{w}.jpg")
+
+
+def _find_source(filename):
+    name = os.path.basename(filename)
+    for d in [OUTPUT_DIR] + LEGACY_DIRS:
+        p = os.path.join(d, name)
+        if os.path.isfile(p):
+            return p
+    return None
+
+
+def _thumb_lock(out):
+    with _thumb_locks_guard:
+        return _thumb_locks.setdefault(out, threading.Lock())
+
+
+def _ensure_thumb(filename, w):
+    from PIL import Image
+    w = max(64, min(int(w), 1024))
+    name = os.path.basename(filename)
+    out = _thumb_path(name, w)
+    if os.path.isfile(out):
+        return out
+    with _thumb_lock(out):
+        if os.path.isfile(out):
+            return out
+        src = _find_source(name)
+        if not src:
+            return None
+        im = Image.open(src).convert("RGB")
+        im.thumbnail((w, w * 8))
+        fd, tmp = tempfile.mkstemp(prefix=".thumb_", suffix=".jpg", dir=THUMB_DIR)
+        os.close(fd)
+        try:
+            im.save(tmp, "JPEG", quality=82)
+            os.replace(tmp, out)
+        except Exception:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            raise
+    return out
+
+
+def _thumb_worker():
+    while True:
+        image, w = _thumb_q.get()
+        try:
+            _ensure_thumb(image, w)
+        except Exception as e:
+            logger.warning(f"缩略图预生成失败 {image} w={w}: {e}")
+        finally:
+            _thumb_q.task_done()
+
+
+def _start_thumb_workers():
+    global _thumb_workers_started
+    with _thumb_workers_lock:
+        if _thumb_workers_started:
+            return
+        _thumb_workers_started = True
+        for _ in range(2):
+            threading.Thread(target=_thumb_worker, daemon=True,
+                             name="thumb-worker").start()
+
+
+def _prewarm_thumbs(results):
+    _start_thumb_workers()
+    for r in results or []:
+        if not isinstance(r, dict) or r.get("status") != "ok":
+            continue
+        image = r.get("image")
+        if not image:
+            continue
+        for w in (160, 480, 1024):
+            try:
+                _thumb_q.put_nowait((image, w))
+            except queue.Full:
+                logger.warning("缩略图预生成队列已满，跳过剩余任务")
+                return
+
+
+def _prewarm_history_thumbs(limit=200):
+    try:
+        conn = db(readonly=True)
+        rows = conn.execute("SELECT results FROM jobs ORDER BY created DESC LIMIT ?",
+                            (limit,)).fetchall()
+        conn.close()
+    except Exception as e:
+        logger.warning(f"读取历史缩略图回填失败: {e}")
+        return
+    for (raw,) in rows:
+        try:
+            results = json.loads(raw or "[]")
+        except Exception:
+            continue
+        _prewarm_thumbs(results)
 
 
 def http_post(url, payload, timeout=1800):
@@ -313,6 +538,482 @@ def _pid_on_port(port):
         return int(m.group(1)) if m else None
     except Exception:
         return None
+
+
+def _tts_url(path, port=None):
+    return f"http://127.0.0.1:{port or TTS_WORKERS[0]['port']}{path}"
+
+
+def _tts_json(path, timeout=5, port=None):
+    """GET TTS 服务 JSON；不可达返回 None。"""
+    try:
+        with urllib.request.urlopen(_tts_url(path, port), timeout=timeout) as r:
+            return json.loads(r.read())
+    except Exception:
+        return None
+
+
+def _tts_call(method, path, body=None, data=None, content_type=None,
+              timeout=600, port=None):
+    """调用 TTS 服务，返回 (status, bytes, content_type)；不抛网络异常。"""
+    headers = {}
+    if body is not None:
+        data = json.dumps(body).encode()
+        headers["Content-Type"] = "application/json"
+    elif content_type:
+        headers["Content-Type"] = content_type
+    req = urllib.request.Request(_tts_url(path, port), data=data, headers=headers,
+                                 method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, r.read(), r.headers.get("content-type", "")
+    except urllib.error.HTTPError as e:
+        return e.code, e.read(), e.headers.get("content-type", "application/json")
+    except Exception as e:
+        return 503, json.dumps({"detail": f"TTS 服务不可用: {e}"}).encode(), "application/json"
+
+
+def _tts_detail(body):
+    try:
+        return json.loads(body).get("detail") or body.decode(errors="replace")[:200]
+    except Exception:
+        return body.decode(errors="replace")[:200]
+
+
+def _tts_worker(port):
+    return _tts["workers"].setdefault(
+        port, {"proc": None, "state": "stopped", "error": None})
+
+
+def _tts_start(timeout=300):
+    """启动 2 个 TTS worker（GPU0/1），每个都加载三个模型。"""
+    with _tts_lock:
+        # 1) 先看现有 worker
+        all_ready = True
+        for w in TTS_WORKERS:
+            st = _tts_worker(w["port"])
+            health = _tts_json("/health", timeout=2, port=w["port"])
+            if health and health.get("state") == "ready":
+                st["state"] = "ready"
+                st["error"] = None
+                continue
+            if health and health.get("state") == "error":
+                st["state"] = "error"
+                st["error"] = health.get("error") or "TTS 加载失败"
+                _tts["state"] = "error"
+                _tts["error"] = st["error"]
+                _tts_stop(reset_error=False)
+                return False
+            all_ready = False
+        if all_ready:
+            _tts["state"] = "ready"
+            _tts["error"] = None
+            return True
+
+        if not os.path.exists(TTS_PY):
+            _tts["state"] = "error"
+            _tts["error"] = f"TTS Python 不存在: {TTS_PY}"
+            return False
+        for path in TTS_MODELS.values():
+            if not os.path.isdir(path):
+                _tts["state"] = "error"
+                _tts["error"] = f"模型目录不存在: {path}"
+                return False
+
+        # 2) 启动缺失的 worker
+        for w in TTS_WORKERS:
+            st = _tts_worker(w["port"])
+            proc = st.get("proc")
+            if proc and proc.poll() is None:
+                continue
+            env = os.environ.copy()
+            env.update({
+                "CUDA_VISIBLE_DEVICES": str(w["gpu"]),
+                "PYTHONPATH": BASE_DIR,
+                "HF_HUB_OFFLINE": "1",
+                "TTS_BATCH_ROOT": TTS_BATCH_ROOT,
+                "TTS_ASSET_ROOT": TTS_OUT_DIR,
+            })
+            cmd = [TTS_PY, "-m", "tts_service.app", "--host", "127.0.0.1",
+                   "--port", str(w["port"]),
+                   "--custom", TTS_MODELS["custom"],
+                   "--design", TTS_MODELS["design"],
+                   "--clone", TTS_MODELS["clone"],
+                   "--devices", "cuda:0,cuda:0,cuda:0"]
+            log_path = os.environ.get(
+                "IMAGEHUB_TTS_LOG", f"/var/log/imagehub_tts_{w['port']}.log")
+            try:
+                log = open(log_path, "ab")
+            except OSError:
+                log = open(os.path.join(
+                    RUN_DIR, f"imagehub_tts_{w['port']}.log"), "ab")
+            try:
+                proc = subprocess.Popen(
+                    cmd, cwd=BASE_DIR, env=env, stdout=log,
+                    stderr=subprocess.STDOUT, start_new_session=True)
+            except Exception as e:  # noqa: BLE001
+                _tts["state"] = "error"
+                _tts["error"] = f"TTS worker {w['port']} 启动失败: {e}"
+                _tts_stop(reset_error=False)
+                return False
+            finally:
+                log.close()
+            st["proc"] = proc
+            st["state"] = "loading"
+            st["error"] = None
+
+        _tts["proc"] = _tts_worker(TTS_WORKERS[0]["port"]).get("proc")
+        _tts["state"] = "loading"
+        _tts["error"] = None
+
+        # 3) 等所有 worker 就绪
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            states = []
+            for w in TTS_WORKERS:
+                st = _tts_worker(w["port"])
+                health = _tts_json("/health", timeout=2, port=w["port"])
+                if health and health.get("state") == "ready":
+                    st["state"] = "ready"
+                    st["error"] = None
+                elif health and health.get("state") == "error":
+                    st["state"] = "error"
+                    st["error"] = health.get("error") or "TTS 加载失败"
+                else:
+                    proc = st.get("proc")
+                    if proc is not None and proc.poll() is not None:
+                        st["state"] = "error"
+                        st["error"] = f"TTS worker {w['port']} 退出（code={proc.returncode}）"
+                states.append(st["state"])
+            if all(s == "ready" for s in states):
+                _tts["state"] = "ready"
+                _tts["error"] = None
+                return True
+            if any(s == "error" for s in states):
+                bad = next(_tts_worker(w["port"]) for w in TTS_WORKERS
+                           if _tts_worker(w["port"])["state"] == "error")
+                _tts["state"] = "error"
+                _tts["error"] = bad.get("error") or "TTS 加载失败"
+                _tts_stop(reset_error=False)
+                return False
+            time.sleep(2)
+        _tts["state"] = "error"
+        _tts["error"] = "TTS 加载超时"
+        _tts_stop(reset_error=False)
+        return False
+
+
+def _tts_stop(timeout=60, reset_error=True):
+    """停止所有 TTS worker，并清理仍占用端口的残留进程。"""
+    with _tts_lock:
+        procs = []
+        for w in TTS_WORKERS:
+            st = _tts_worker(w["port"])
+            proc = st.get("proc")
+            if proc and proc.poll() is None:
+                proc.terminate()
+                procs.append(proc)
+            st["proc"] = None
+            st["state"] = "stopped"
+        for proc in procs:
+            try:
+                proc.wait(timeout)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                try:
+                    proc.wait(10)
+                except subprocess.TimeoutExpired:
+                    pass
+        for w in TTS_WORKERS:
+            pid = _pid_on_port(w["port"])
+            if pid:
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except Exception:
+                    pass
+                t0 = time.time()
+                while time.time() - t0 < timeout and _pid_on_port(w["port"]):
+                    time.sleep(1)
+                pid = _pid_on_port(w["port"])
+                if pid:
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except Exception:
+                        pass
+        _tts["proc"] = None
+        _tts["state"] = "stopped"
+        if reset_error:
+            _tts["error"] = None
+
+
+def _tts_adopt():
+    """BFF 重启后接管仍在运行的 TTS worker。"""
+    for w in TTS_WORKERS:
+        health = _tts_json("/health", timeout=2, port=w["port"])
+        st = _tts_worker(w["port"])
+        if health and health.get("ok"):
+            st["state"] = "ready"
+            st["error"] = None
+        elif health:
+            st["state"] = health.get("state", "error")
+            st["error"] = health.get("error")
+    states = [_tts_worker(w["port"])["state"] for w in TTS_WORKERS]
+    if all(s == "ready" for s in states):
+        _tts["state"] = "ready"
+        _tts["error"] = None
+    elif any(s == "error" for s in states):
+        _tts["state"] = "error"
+        _tts["error"] = next((_tts_worker(w["port"]).get("error")
+                              for w in TTS_WORKERS
+                              if _tts_worker(w["port"])["state"] == "error"), None)
+    elif any(s == "loading" for s in states):
+        _tts["state"] = "loading"
+
+
+def _wav_duration_bytes(data):
+    try:
+        with wave.open(io.BytesIO(data), "rb") as w:
+            return round(w.getnframes() / float(w.getframerate()), 2)
+    except Exception:
+        return 0.0
+
+
+def _tts_save_result(variant, text, language, speaker, instruct, data, elapsed):
+    """把合成结果写入 TTS 专用语音库（不写 jobs、不进图库）。"""
+    name = f"tts_{uuid.uuid4().hex}.wav"
+    path = os.path.join(TTS_OUT_DIR, name)
+    os.makedirs(TTS_OUT_DIR, exist_ok=True)
+    with open(path, "wb") as f:
+        f.write(data)
+    jid = uuid.uuid4().hex
+    conn = db()
+    try:
+        conn.execute(
+            "INSERT INTO tts_audio(id,created,variant,text,language,speaker,instruct,"
+            "file,duration,elapsed,size,status) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            (jid, time.time(), variant, text, language or "", speaker or "",
+             instruct or "", name, _wav_duration_bytes(data),
+             round(elapsed, 1), len(data), "ok"))
+        conn.commit()
+    finally:
+        conn.close()
+    return jid
+
+
+def _tts_history_audio(filename):
+    name = os.path.basename(filename or "")
+    if not name or name != filename:
+        return None
+    path = os.path.join(TTS_OUT_DIR, name)
+    return path if os.path.isfile(path) else None
+
+
+_MULTIPART_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_MULTIPART_ALLOWED_TYPES = {
+    "audio/wav", "audio/x-wav", "audio/wave", "audio/mpeg", "audio/mp3",
+    "audio/mp4", "audio/x-m4a", "audio/aac", "audio/flac", "audio/x-flac",
+    "audio/ogg", "audio/opus", "audio/webm", "audio/amr", "audio/x-ms-wma",
+    "application/octet-stream",
+}
+
+
+def _safe_multipart_filename(name):
+    """只保留基础名与安全字符，阻止 CRLF/引号注入与路径穿越。"""
+    base = os.path.basename((name or "").replace("\\", "/"))
+    base = base.replace("\r", "").replace("\n", "").replace('"', "")
+    base = _MULTIPART_FILENAME_RE.sub("_", base).strip("._")
+    return (base or "file")[:120]
+
+
+def _safe_multipart_ctype(ctype):
+    c = (ctype or "").split(";")[0].strip().lower()
+    return c if c in _MULTIPART_ALLOWED_TYPES else "application/octet-stream"
+
+
+def _multipart_encode(fields, files):
+    """构造 multipart/form-data，避免给 BFF 增加新依赖。"""
+    boundary = "----imagehub" + uuid.uuid4().hex
+    out = []
+    for key, value in fields.items():
+        out.append((f"--{boundary}\r\nContent-Disposition: form-data; "
+                    f"name=\"{key}\"\r\n\r\n{value}\r\n").encode())
+    for key, (filename, data, ctype) in files.items():
+        out.append((f"--{boundary}\r\nContent-Disposition: form-data; "
+                    f"name=\"{key}\"; filename=\"{_safe_multipart_filename(filename)}\"\r\n"
+                    f"Content-Type: {_safe_multipart_ctype(ctype)}\r\n\r\n").encode())
+        out.append(data + b"\r\n")
+    out.append(f"--{boundary}--\r\n".encode())
+    return b"".join(out), f"multipart/form-data; boundary={boundary}"
+
+
+# ==================== GPU 资源仲裁（图像 ↔ TTS 互斥） ====================
+def _arbiter_acquire(timeout: float = 600):
+    """FIFO 票号：所有后端切换按到达顺序串行，避免图像/TTS 同时抢显存。"""
+    ev = threading.Event()
+    with _arbiter_lock:
+        _arbiter_q.append(ev)
+        if _arbiter_q[0] is ev:
+            ev.set()
+    if ev.wait(timeout):
+        return True
+    with _arbiter_lock:
+        if ev in _arbiter_q:
+            was_head = _arbiter_q[0] is ev
+            _arbiter_q.remove(ev)
+            if was_head and _arbiter_q:
+                _arbiter_q[0].set()
+    return False
+
+
+def _arbiter_release():
+    with _arbiter_lock:
+        if _arbiter_q:
+            _arbiter_q.popleft()
+        if _arbiter_q:
+            _arbiter_q[0].set()
+
+
+def _image_busy():
+    """图像侧是否有正在运行或即将运行的请求（不含“已加载但空闲”）。"""
+    with _cond:
+        if (_state.get("active", 0) or _state.get("switching")
+                or _state.get("image_pending", 0)):
+            return True
+    with _lock:
+        running_job = any(j.get("status") == "running" for j in _jobs.values())
+    with _dq["lock"]:
+        dq = bool(_dq.get("running") or _dq.get("queue"))
+    return bool(running_job or dq or _comfy_lock.locked())
+
+
+def _wait_image_idle(timeout):
+    deadline = time.time() + timeout
+    while _image_busy():
+        left = deadline - time.time()
+        if left <= 0:
+            return False
+        with _cond:
+            _cond.wait(min(left, 2))
+    return True
+
+
+def _tts_all_ready():
+    for w in TTS_WORKERS:
+        h = _tts_json("/health", timeout=2, port=w["port"])
+        if not (h and h.get("state") == "ready"):
+            return False
+    return True
+
+
+def _tts_pick_worker(lane=None):
+    """选一个 TTS worker：lane 指定优先，否则轮询。"""
+    ports = [w["port"] for w in TTS_WORKERS]
+    try:
+        lane = int(lane) if lane is not None else None
+    except (TypeError, ValueError):
+        lane = None
+    if lane is not None and 0 <= lane < len(ports):
+        return ports[lane]
+    with _tts_rr_lock:
+        port = ports[_tts_rr["i"] % len(ports)]
+        _tts_rr["i"] += 1
+    return port
+
+
+def _tts_begin_request(timeout=600):
+    """TTS 请求入口：确保 TTS 已加载；必要时等图像任务结束并停掉图像后端。
+
+    等图像空闲时**不持有仲裁票**，否则多模型对比的下一张图会拿不到票而死锁。
+    """
+    deadline = time.time() + timeout
+    while True:
+        left = deadline - time.time()
+        if left <= 0 or not _wait_image_idle(left):
+            _tts["state"] = "error"
+            _tts["error"] = "等待图像任务结束超时"
+            return False
+        left = deadline - time.time()
+        if left <= 0 or not _arbiter_acquire(left):
+            _tts["state"] = "error"
+            _tts["error"] = "等待 TTS 切换排队超时"
+            return False
+        try:
+            if _tts_all_ready():
+                with _cond:
+                    _tts["state"] = "ready"
+                    _tts["active"] += 1
+                return True
+            if _image_busy():
+                continue
+            for k in SERVICES:
+                try:
+                    stop_service(k)
+                except Exception:
+                    pass
+            try:
+                _stop_comfy()
+            except Exception:
+                pass
+            with _cond:
+                _state["loaded"] = None
+                _state["comfy_loaded"] = None
+            _save_state(None)
+            if not _tts_start(timeout=300):
+                return False
+            with _cond:
+                _tts["active"] += 1
+            return True
+        finally:
+            _arbiter_release()
+
+
+def _tts_end_request():
+    with _cond:
+        _tts["active"] = max(0, _tts["active"] - 1)
+        _cond.notify_all()
+
+
+def _tts_release_for_image(timeout=900):
+    """图像请求入口：等 TTS 生成结束，停掉整个 TTS 服务，再让图像加载。"""
+    if not _arbiter_acquire(timeout):
+        raise RuntimeError("等待图像任务排队超时")
+    try:
+        deadline = time.time() + timeout
+        while True:
+            with _cond:
+                active = _tts["active"]
+                state = _tts["state"]
+            if active > 0:
+                left = deadline - time.time()
+                if left <= 0:
+                    raise RuntimeError("等待 TTS 生成结束超时")
+                with _cond:
+                    _cond.wait(min(left, 2))
+                continue
+            if state != "stopped" or any(
+                    _tts_json("/health", timeout=2, port=w["port"])
+                    for w in TTS_WORKERS):
+                _tts_stop()
+            with _cond:
+                _state["image_pending"] = _state.get("image_pending", 0) + 1
+            return
+    finally:
+        _arbiter_release()
+
+
+def _image_done():
+    with _cond:
+        _state["image_pending"] = max(0, _state.get("image_pending", 0) - 1)
+        _cond.notify_all()
+
+
+@contextlib.contextmanager
+def _image_session():
+    _tts_release_for_image()
+    try:
+        yield
+    finally:
+        _image_done()
 
 
 def stop_service(svc_key):
@@ -703,12 +1404,77 @@ def wf_qwen_cn(control_name, control_type, strength, prompt, w, h, seed, mask_na
 
 
 # 工作流注册表：同一模型可按功能选用不同工作流
-WF_BUILDERS = {"h3": wf_h3, "qwen": wf_qwen, "zimage": wf_zimage, "moss": wf_moss}
+def wf_flux2klein(prompt, w, h, seed):
+    """FLUX.2 Klein 4B（ComfyUI，4 步蒸馏）。"""
+    return {
+        "70": {"class_type": "UNETLoader",
+               "inputs": {"unet_name": "flux-2-klein-4b-fp8.safetensors",
+                          "weight_dtype": "default"}},
+        "71": {"class_type": "CLIPLoader",
+               "inputs": {"clip_name": "qwen_3_4b.safetensors",
+                          "type": "flux2", "device": "default"}},
+        "72": {"class_type": "VAELoader",
+               "inputs": {"vae_name": "flux2-vae.safetensors"}},
+        "74": {"class_type": "CLIPTextEncode",
+               "inputs": {"clip": ["71", 0], "text": prompt}},
+        "76": {"class_type": "ConditioningZeroOut",
+               "inputs": {"conditioning": ["74", 0]}},
+        "63": {"class_type": "CFGGuider",
+               "inputs": {"model": ["70", 0], "positive": ["74", 0],
+                          "negative": ["76", 0], "cfg": 1.0}},
+        "66": {"class_type": "EmptyFlux2LatentImage",
+               "inputs": {"width": w, "height": h, "batch_size": 1}},
+        "62": {"class_type": "Flux2Scheduler",
+               "inputs": {"steps": 4, "width": w, "height": h}},
+        "61": {"class_type": "KSamplerSelect",
+               "inputs": {"sampler_name": "euler"}},
+        "73": {"class_type": "RandomNoise",
+               "inputs": {"noise_seed": seed}},
+        "64": {"class_type": "SamplerCustomAdvanced",
+               "inputs": {"noise": ["73", 0], "guider": ["63", 0],
+                          "sampler": ["61", 0], "sigmas": ["62", 0],
+                          "latent_image": ["66", 0]}},
+        "65": {"class_type": "VAEDecode",
+               "inputs": {"samples": ["64", 0], "vae": ["72", 0]}},
+        "9": {"class_type": "SaveImage",
+              "inputs": {"images": ["65", 0],
+                         "filename_prefix": "hub_flux2klein"}},
+    }
+
+
+def wf_nemotron(prompt, w, h, seed):
+    """Nemotron-Labs-Image-30B-A3B（ComfyUI 自定义节点）。"""
+    return {
+        "1": {"class_type": "NemotronImageLoader",
+              "inputs": {
+                  "model_name": "nemotron-image/"
+                                "nemotron_labs_image_30b_a3b_w4a8.safetensors",
+                  "experts": "auto", "engine": "auto"}},
+        "2": {"class_type": "NemotronImageGenerate",
+              "inputs": {"model": ["1", 0], "prompt": prompt,
+                         "width": w, "height": h, "seed": seed,
+                         "batch_size": 1, "temperature": 0.9,
+                         "top_p": 1.0, "top_k": 0}},
+        "3": {"class_type": "NemotronImageDecoderLoader",
+              "inputs": {"vae_name": "nemotron-image/"
+                                    "nemotron_labs_image_tokenizer_bf16.safetensors"}},
+        "4": {"class_type": "VAEDecode",
+              "inputs": {"samples": ["2", 0], "vae": ["3", 0]}},
+        "5": {"class_type": "SaveImage",
+              "inputs": {"images": ["4", 0],
+                         "filename_prefix": "hub_nemotron"}},
+    }
+
+
+WF_BUILDERS = {"h3": wf_h3, "qwen": wf_qwen, "zimage": wf_zimage, "moss": wf_moss,
+               "flux2klein": wf_flux2klein, "nemotron": wf_nemotron}
 MODEL_WORKFLOWS = {
     "qwen": {"t2i": wf_qwen, "controlnet": wf_qwen_cn},
     "h3": {"t2i": wf_h3},
     "zimage": {"t2i": wf_zimage},
     "moss": {"t2i": wf_moss},
+    "flux2klein": {"t2i": wf_flux2klein},
+    "nemotron": {"t2i": wf_nemotron},
 }
 
 
@@ -813,7 +1579,7 @@ def _run_comfy(model_key, prompt, w, h, seed):
                 "duration": dur, "size": f"{w}x{h}", "seed": seed}
 
 
-def run_model(model_key, prompt, width, height, seed, backend=None):
+def _run_model_impl(model_key, prompt, width, height, seed, backend=None):
     spec = MODELS[model_key]
     w, h = (width or spec["size"][0]), (height or spec["size"][1])
     cap = spec.get("max_size")
@@ -821,6 +1587,8 @@ def run_model(model_key, prompt, width, height, seed, backend=None):
         return {"model": model_key, "status": "error",
                 "error": f"{model_key} 最大支持 {cap}×{cap}（当前 {w}×{h}）", "duration": 0}
     backend = backend or _settings.get("backend", "comfy")
+    if spec.get("comfy_only"):
+        backend = "comfy"
     if backend == "comfy":
         try:
             logger.info(f"[comfy][{model_key}] prompt={prompt[:60]!r} size={w}x{h}")
@@ -859,6 +1627,11 @@ def run_model(model_key, prompt, width, height, seed, backend=None):
                 "error": str(e)[:300], "duration": 0}
     finally:
         release_model()
+
+
+def run_model(model_key, prompt, width, height, seed, backend=None):
+    with _image_session():
+        return _run_model_impl(model_key, prompt, width, height, seed, backend)
 
 
 def _admin_seed():
@@ -917,7 +1690,7 @@ def _api_key_user(request):
         conn.close()
     except Exception:
         return None
-    if not row:
+    if not row or not row[2]:
         return None
     return {"name": row[0], "role": row[1], "is_admin": row[1] == "admin"}
 
@@ -971,6 +1744,21 @@ def _upsert_user(u):
     return is_admin
 
 
+def _upsert_job_result(job_id, prompt, models, created, results, status):
+    conn = db()
+    try:
+        conn.execute(
+            "INSERT INTO jobs(id,prompt,models,created,results,status) "
+            "VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET "
+            "results=excluded.results, status=excluded.status",
+            (job_id, prompt, json.dumps(models), created,
+             json.dumps(results), status),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def record_job(prompt, model_keys, results, status="done", project=None):
     """把单次生成写入历史（供 /v1 与 /api/edit 使用）"""
     jid = uuid.uuid4().hex[:12]
@@ -982,6 +1770,7 @@ def record_job(prompt, model_keys, results, status="done", project=None):
                       json.dumps(results), status, project))
         conn.commit()
         conn.close()
+        _prewarm_thumbs(results)
     except Exception as e:
         logger.warning(f"写入历史失败: {e}")
     return jid
@@ -989,6 +1778,7 @@ def record_job(prompt, model_keys, results, status="done", project=None):
 
 def run_job(job_id, prompt, model_keys, width, height, seed, backend=None):
     results = []
+    created = _jobs.get(job_id, {}).get("created", time.time())
     for mk in model_keys:
         try:
             results.append(run_model(mk, prompt, width, height, seed, backend=backend))
@@ -997,24 +1787,13 @@ def run_job(job_id, prompt, model_keys, width, height, seed, backend=None):
         with _lock:
             _jobs[job_id]["results"] = list(results)
         try:
-            conn = db()
-            conn.execute("INSERT OR REPLACE INTO jobs(id,prompt,models,created,results,status) "
-                         "VALUES (?,?,?,?,?,?)",
-                         (job_id, prompt, json.dumps(model_keys), time.time(),
-                          json.dumps(results), "running"))
-            conn.commit()
-            conn.close()
+            _upsert_job_result(job_id, prompt, model_keys, created, results, "running")
         except Exception:
             pass
     with _lock:
         _jobs[job_id]["status"] = "done"
-        conn = db()
-        conn.execute("INSERT OR REPLACE INTO jobs(id,prompt,models,created,results,status) "
-                     "VALUES (?,?,?,?,?,?)",
-                     (job_id, prompt, json.dumps(model_keys), time.time(),
-                      json.dumps(results), "done"))
-        conn.commit()
-        conn.close()
+    _upsert_job_result(job_id, prompt, model_keys, created, results, "done")
+    _prewarm_thumbs(results)
 
 
 
@@ -1071,6 +1850,11 @@ MODEL_ALIASES = {
     "qwen-image-2.1-turbo": "qwen",
     "zimage": "zimage", "z-image": "zimage", "z-image-turbo": "zimage",
     "moss": "moss", "moss-image": "moss",
+    "flux2klein": "flux2klein", "flux-2-klein": "flux2klein",
+    "flux2-klein": "flux2klein", "flux-klein": "flux2klein",
+    "flux": "flux2klein", "flux2": "flux2klein",
+    "nemotron": "nemotron", "nemotron-image": "nemotron",
+    "nemotron-labs-image": "nemotron", "nemotron-30b": "nemotron",
 }
 
 
@@ -1181,8 +1965,7 @@ class EditReq(BaseModel):
     steps: int = 20
 
 
-@app.post("/api/edit")
-def api_edit(req: EditReq):
+def _api_edit_impl(req: EditReq):
     if not all(os.path.exists(p) for p in EDIT_NEEDS):
         raise HTTPException(503, {"error": "编辑模型权重尚未就绪",
                                   "hint": "需要 diffusers 组件 + GGUF DiT"})
@@ -1244,6 +2027,12 @@ def api_edit(req: EditReq):
         release_model()
 
 
+@app.post("/api/edit")
+def api_edit(req: EditReq):
+    with _image_session():
+        return _api_edit_impl(req)
+
+
 @app.get("/api/edit/model")
 def api_edit_model():
     return {"key": "edit", "label": EDIT_LABEL,
@@ -1303,7 +2092,7 @@ def api_compare(req: CompareReq):
 def api_job(job_id: str):
     j = _jobs.get(job_id)
     if not j:
-        conn = db()
+        conn = db(readonly=True)
         row = conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
         conn.close()
         if not row:
@@ -1465,8 +2254,8 @@ def _save_b64(b64, prefix):
     return name
 
 
-def _design_generate(prompt, control_b64, control_type, strength, w, h, seed,
-                     mask_b64=None, model="qwen"):
+def _design_generate_impl(prompt, control_b64, control_type, strength, w, h, seed,
+                          mask_b64=None, model="qwen"):
     """ControlNet 结构化生成（ComfyUI），返回 (image, duration)"""
     if control_type not in ("canny", "lineart", "depth", "normal", "raw"):
         raise HTTPException(400, "control_type 仅支持 canny/lineart/depth/normal/raw")
@@ -1498,6 +2287,13 @@ def _design_generate(prompt, control_b64, control_type, strength, w, h, seed,
     if not ok:
         raise HTTPException(500, err)
     return (imgs[0] if imgs else None), dur
+
+
+def _design_generate(prompt, control_b64, control_type, strength, w, h, seed,
+                     mask_b64=None, model="qwen"):
+    with _image_session():
+        return _design_generate_impl(prompt, control_b64, control_type, strength,
+                                     w, h, seed, mask_b64, model)
 
 
 def _design_response(prompt, image, dur, w, h, seed, control_type, strength, workflow,
@@ -1643,7 +2439,7 @@ def api_design_presets(request: Request, apikey: Optional[str] = None):
         raise HTTPException(401, "需要 API Key")
     out = {k: list(v) for k, v in DESIGN_PRESETS.items()}
     try:
-        conn = db()
+        conn = db(readonly=True)
         for kind, value in conn.execute("SELECT kind,value FROM presets ORDER BY id").fetchall():
             if kind in out and value not in out[kind]:
                 out[kind].append(value)
@@ -1661,7 +2457,7 @@ class PresetReq(BaseModel):
 @app.get("/api/admin/presets")
 def admin_presets(request: Request):
     _require_admin(request)
-    conn = db()
+    conn = db(readonly=True)
     rows = conn.execute("SELECT id,kind,value FROM presets ORDER BY kind,id").fetchall()
     conn.close()
     return [{"id": r[0], "kind": r[1], "value": r[2]} for r in rows]
@@ -1811,6 +2607,7 @@ def _dq_worker():
             conn.commit()
             conn.close()
             logger.info(f"异步任务完成 {jid} -> {image}")
+            _prewarm_thumbs([{"status": "ok", "image": image}])
             if callback:
                 try:
                     http_post(callback, {"job_id": jid, "status": "done",
@@ -1947,6 +2744,11 @@ def _preload_default():
     """启动后自动加载默认模型（qwen）；等 3.6 就绪且空闲后再加载，避免并发分配显存"""
     if os.environ.get("IMAGEHUB_PRELOAD", "qwen").strip() in ("", "0", "off"):
         return
+    if _tts.get("state") in ("ready", "loading") or any(
+            _tts_json("/health", timeout=2, port=w["port"])
+            for w in TTS_WORKERS):
+        logger.info("TTS 已加载/加载中，跳过图像预加载")
+        return
     target = os.environ.get("IMAGEHUB_PRELOAD", "qwen").strip() or "qwen"
     time.sleep(10)
     try:
@@ -1964,8 +2766,9 @@ def _preload_default():
         if target not in MODELS:
             return
         if _settings.get("backend") == "direct":
-            acquire_model(target)
-            release_model()
+            with _image_session():
+                acquire_model(target)
+                release_model()
         else:
             # ComfyUI 后端：跑一次小尺寸预热
             ww, wh = MODELS[target].get("warm", (640, 640))
@@ -1973,6 +2776,12 @@ def _preload_default():
         logger.info(f"启动预加载完成: {target}")
     except Exception as e:
         logger.warning(f"启动预加载失败: {e}")
+
+
+@app.on_event("startup")
+def _on_startup_schema():
+    _ensure_schema()
+    threading.Thread(target=_prewarm_history_thumbs, daemon=True).start()
 
 
 @app.on_event("startup")
@@ -1985,9 +2794,21 @@ def _adopt_running_services():
                     _state["loaded"] = k
                 _save_state(k)
                 logger.info(f"接管已在运行的服务: {k}")
-                break
+                return
         except Exception:
             pass
+    # 没有服务在跑：清掉 state.json 里残留的“已驻留”，避免状态页谎报
+    with _cond:
+        _state["loaded"] = None
+    _save_state(None)
+
+
+@app.on_event("startup")
+def _adopt_tts_service():
+    try:
+        _tts_adopt()
+    except Exception:
+        pass
 
 
 @app.on_event("startup")
@@ -2008,7 +2829,7 @@ class KeyReq(BaseModel):
 @app.get("/api/admin/users")
 def admin_users(request: Request):
     _require_admin(request)
-    conn = db()
+    conn = db(readonly=True)
     rows = conn.execute("SELECT id,username,display_name,is_admin,source,synced_at "
                         "FROM users ORDER BY is_admin DESC, username").fetchall()
     conn.close()
@@ -2063,7 +2884,7 @@ def admin_set_user(uid: str, req: UserAdminReq, request: Request):
 @app.get("/api/admin/keys")
 def admin_keys(request: Request):
     _require_admin(request)
-    conn = db()
+    conn = db(readonly=True)
     rows = conn.execute("SELECT id,name,role,enabled,created,last_used,key_plain "
                         "FROM api_keys ORDER BY id DESC").fetchall()
     conn.close()
@@ -2103,7 +2924,7 @@ def admin_delete_key(kid: int, request: Request):
 @app.get("/api/admin/audit")
 def admin_audit(request: Request, limit: int = 100):
     _require_admin(request)
-    conn = db()
+    conn = db(readonly=True)
     rows = conn.execute("SELECT id,actor,action,detail,created FROM audit "
                         "ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
     conn.close()
@@ -2118,7 +2939,7 @@ class ProjectReq(BaseModel):
 
 @app.get("/api/projects")
 def api_projects():
-    conn = db()
+    conn = db(readonly=True)
     rows = conn.execute("SELECT id,name,owner,created FROM projects ORDER BY created DESC").fetchall()
     conn.close()
     return [{"id": r[0], "name": r[1], "owner": r[2], "created": r[3]} for r in rows]
@@ -2139,7 +2960,7 @@ def api_create_project(req: ProjectReq):
 
 @app.get("/api/projects/{pid}/assets")
 def api_project_assets(pid: str):
-    conn = db()
+    conn = db(readonly=True)
     rows = conn.execute("SELECT id,prompt,results,created FROM jobs WHERE project=? ORDER BY created DESC LIMIT 100",
                         (pid,)).fetchall()
     conn.close()
@@ -2154,9 +2975,798 @@ def api_project_assets(pid: str):
     return out
 
 
+# ==================== TTS 路由 ====================
+def _tts_authed(apikey, request):
+    return _api_authed(apikey, request) or bool(_api_key_user(request))
+
+
+class TTSSpeakReq(BaseModel):
+    variant: str = "custom"
+    text: str = ""
+    language: str = "Auto"
+    speaker: Optional[str] = None
+    instruct: Optional[str] = None
+    lane: Optional[int] = None
+    apikey: Optional[str] = None
+
+
+class TTSSpeechReq(BaseModel):
+    input: str = ""
+    voice: str = "Vivian"
+    language: str = "Auto"
+    response_format: str = "wav"
+    apikey: Optional[str] = None
+
+
+class TTSBatchItem(BaseModel):
+    id: str
+    variant: str = "custom"
+    text: str = ""
+    language: str = "Auto"
+    speaker: Optional[str] = None
+    instruct: Optional[str] = None
+    voice_id: Optional[str] = None
+    ref_audio: Optional[str] = None
+    ref_text: Optional[str] = None
+    x_vector_only_mode: bool = False
+
+
+class TTSBatchReq(BaseModel):
+    items: List[TTSBatchItem]
+    max_batch_tokens: int = 12000
+    max_batch_items: int = 3
+    apikey: Optional[str] = None
+
+
+class TTSDesignReq(BaseModel):
+    description: str = ""
+    sample_text: str = ""
+    name: str = ""
+    language: str = "Chinese"
+    apikey: Optional[str] = None
+
+
+@app.get("/api/tts/status")
+def api_tts_status():
+    with _cond:
+        loaded = _state.get("loaded") or _state.get("comfy_loaded")
+    workers = []
+    states = []
+    total_active = 0
+    total_pending = 0
+    models = {}
+    error = None
+    for w in TTS_WORKERS:
+        r = _tts_json("/api/status", timeout=3, port=w["port"]) or {}
+        st = _tts_worker(w["port"]).get("state", "stopped")
+        if r:
+            st = r.get("state") or st
+            total_active += int(r.get("active", 0) or 0)
+            total_pending += int(r.get("pending", 0) or 0)
+            if not models:
+                models = r.get("models", {}) or {}
+            error = error or r.get("error")
+        states.append(st)
+        workers.append({"port": w["port"], "gpu": w["gpu"], "state": st,
+                        "active": int(r.get("active", 0) or 0),
+                        "pending": int(r.get("pending", 0) or 0),
+                        "models": r.get("models", {}) or {},
+                        "error": r.get("error")})
+    if any(s == "error" for s in states):
+        state = "error"
+    elif any(s == "loading" for s in states):
+        state = "loading"
+    elif states and all(s == "ready" for s in states):
+        state = "ready"
+    elif any(s == "stopped" for s in states):
+        state = "stopped"
+    else:
+        state = _tts.get("state", "stopped")
+    if _tts.get("state") in ("loading", "error"):
+        state = _tts["state"]
+    active = total_active if state == "ready" else int(_tts.get("active", 0) or 0)
+    pending = total_pending if state == "ready" else int(_tts.get("pending", 0) or 0)
+    return {"loaded": state == "ready", "state": state,
+            "active": active, "pending": pending,
+            "models": models, "workers": workers,
+            "error": error or _tts.get("error"),
+            "image": {"loaded": loaded, "busy": _image_busy()}}
+
+
+@app.post("/api/tts/load")
+def api_tts_load(request: Request, apikey: Optional[str] = None):
+    if not _tts_authed(apikey, request):
+        raise HTTPException(401, "需要登录或 API Key")
+    ok = _tts_begin_request(timeout=600)
+    if ok:
+        _tts_end_request()
+    if not ok:
+        raise HTTPException(503, _tts.get("error") or "TTS 启动失败")
+    return {"ok": True, "state": _tts["state"]}
+
+
+@app.post("/api/tts/unload")
+def api_tts_unload(request: Request, apikey: Optional[str] = None):
+    if not _tts_authed(apikey, request):
+        raise HTTPException(401, "需要登录或 API Key")
+    _tts_stop()
+    return {"ok": True, "state": _tts["state"]}
+
+
+@app.get("/api/tts/voices")
+def api_tts_voices():
+    code, body, _ = _tts_call("GET", "/api/voices", timeout=10,
+                              port=TTS_WORKERS[0]["port"])
+    if code != 200:
+        raise HTTPException(code if code >= 400 else 503, _tts_detail(body))
+    return JSONResponse(json.loads(body))
+
+
+def _tts_audio_response(body):
+    return Response(content=body, media_type="audio/wav",
+                    headers={"Content-Disposition": 'attachment; filename="tts.wav"'})
+
+
+def _tts_generation(call):
+    """TTS 生成统一入口：pending 只统计“还在等待”的请求。"""
+    with _cond:
+        _tts["pending"] += 1
+    waiting = True
+    try:
+        if not _tts_begin_request(timeout=600):
+            raise HTTPException(503, _tts.get("error") or "TTS 资源繁忙，请稍后重试")
+        waiting = False
+        with _cond:
+            _tts["pending"] = max(0, _tts["pending"] - 1)
+        try:
+            return call()
+        finally:
+            _tts_end_request()
+    finally:
+        if waiting:
+            with _cond:
+                _tts["pending"] = max(0, _tts["pending"] - 1)
+
+
+def _validate_tts_speak(variant, text, language, speaker, instruct):
+    """BFF 侧先校验，避免非法请求触发停图像 + 加载 TTS 的 30~120s 切换。"""
+    if variant not in ("custom", "design"):
+        raise HTTPException(400, "variant 必须是 custom 或 design")
+    if not (text or "").strip():
+        raise HTTPException(400, "text 不能为空")
+    if len(text) > 2000:
+        raise HTTPException(400, "text 不能超过 2000 字")
+    if not (language or "").strip():
+        raise HTTPException(400, "language 不能为空")
+    if variant == "custom" and not (speaker or "").strip():
+        raise HTTPException(400, "custom 需要 speaker")
+    if variant == "design" and not (instruct or "").strip():
+        raise HTTPException(400, "design 需要 instruct")
+
+
+# ==================== Clone 音色库（voice_id 复用） ====================
+_VOICE_ID_RE = re.compile(r"^v_[A-Za-z0-9]{8,32}$")
+
+
+def _voice_paths(voice_id):
+    if not _VOICE_ID_RE.fullmatch(voice_id or ""):
+        return None, None
+    base = os.path.join(TTS_VOICES_DIR, voice_id)
+    return base + ".wav", base + ".json"
+
+
+def _load_voice(voice_id):
+    wav, meta = _voice_paths(voice_id)
+    if not wav or not os.path.isfile(wav) or not os.path.isfile(meta):
+        return None
+    try:
+        with open(meta, encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        return None
+    data["id"] = voice_id
+    data["ref_audio"] = wav
+    return data
+
+
+def _list_voices():
+    out = []
+    try:
+        names = sorted(os.listdir(TTS_VOICES_DIR))
+    except OSError:
+        return out
+    for name in names:
+        if not name.endswith(".json"):
+            continue
+        vid = name[:-5]
+        data = _load_voice(vid)
+        if data:
+            data.pop("ref_audio", None)
+            out.append(data)
+    return out
+
+
+def _save_voice(wav_path, ref_text, name="", description="",
+                x_vector_only_mode=False):
+    """把已转好的 24k 单声道 WAV 注册为可复用音色。"""
+    voice_id = "v_" + uuid.uuid4().hex[:16]
+    dst_wav, dst_meta = _voice_paths(voice_id)
+    os.makedirs(TTS_VOICES_DIR, exist_ok=True)
+    os.replace(wav_path, dst_wav)
+    try:
+        with wave.open(dst_wav, "rb") as w:
+            duration = round(w.getnframes() / float(w.getframerate()), 2)
+    except Exception:
+        duration = 0.0
+    meta = {"id": voice_id, "name": name or voice_id,
+            "ref_text": ref_text or "", "file": os.path.basename(dst_wav),
+            "duration": duration, "created": time.time(),
+            "x_vector_only_mode": bool(x_vector_only_mode),
+            "description": description or ""}
+    with open(dst_meta, "w", encoding="utf-8") as f:
+        json.dump(meta, f, ensure_ascii=False, indent=2)
+    return meta
+
+
+def _convert_ref_to_wav(src, dst):
+    """把上传的参考音频转成 24k 单声道 WAV，限制 60 秒。"""
+    cmd = ["ffmpeg", "-nostdin", "-y", "-loglevel", "error",
+           "-protocol_whitelist", "file", "-i", src,
+           "-t", "60", "-ac", "1", "-ar", "24000", "-f", "wav", dst]
+    try:
+        subprocess.run(cmd, check=True, capture_output=True, timeout=180)
+    except (subprocess.CalledProcessError, FileNotFoundError,
+            subprocess.TimeoutExpired):
+        raise HTTPException(400, "无法解析参考音频")
+    try:
+        with wave.open(dst, "rb") as w:
+            duration = w.getnframes() / float(w.getframerate())
+    except Exception:
+        raise HTTPException(400, "参考音频转换失败")
+    if duration <= 0 or duration > 60:
+        raise HTTPException(400, "参考音频时长需在 60 秒以内")
+    return duration
+
+
+# ==================== 批量合成（2 个 worker 动态分 batch） ====================
+def _batch_item_dict(item):
+    if hasattr(item, "model_dump"):
+        return item.model_dump()
+    return item.dict()
+
+
+def _estimate_tts_tokens(text):
+    """保守估算单条需要的 max_new_tokens；12Hz 约 2.5–3 帧/字。"""
+    return min(8000, max(256, int(len(text or "") * 3) + 256))
+
+
+def _resolve_batch_items(items):
+    out = []
+    voice_root = os.path.realpath(TTS_VOICES_DIR) + os.sep
+    for it in items:
+        if it.variant == "clone" and it.voice_id:
+            voice = _load_voice(it.voice_id)
+            if not voice:
+                raise HTTPException(400, f"{it.id}: voice_id 不存在")
+            it.ref_audio = voice["ref_audio"]
+            it.ref_text = voice.get("ref_text", "")
+            it.x_vector_only_mode = bool(voice.get("x_vector_only_mode"))
+        if it.variant == "clone":
+            if not (it.ref_audio or "").strip():
+                raise HTTPException(400, f"{it.id}: clone 需要 voice_id 或 ref_audio")
+            real = os.path.realpath(it.ref_audio)
+            if not real.startswith(voice_root) or not os.path.isfile(real):
+                raise HTTPException(400, f"{it.id}: ref_audio 不在音色库目录")
+        out.append(it)
+    return out
+
+
+def _pack_batch_groups(items, max_tokens, max_items):
+    """按 variant/speaker/voice 分组，再按 token 预算和条数打包。"""
+    groups = {}
+    for it in items:
+        if it.variant == "design":
+            key = ("design", it.id)
+        elif it.variant == "clone":
+            key = ("clone", os.path.realpath(it.ref_audio or ""),
+                   it.ref_text or "", bool(it.x_vector_only_mode))
+        else:
+            key = ("custom", it.speaker or "", it.language or "Auto")
+        groups.setdefault(key, []).append(it)
+    batches = []
+    for key, group in groups.items():
+        if key[0] == "design":
+            for it in group:
+                batches.append([it])
+            continue
+        cur, cur_tokens = [], 0
+        for it in group:
+            tokens = _estimate_tts_tokens(it.text)
+            if cur and (len(cur) >= max_items
+                        or cur_tokens + tokens > max_tokens):
+                batches.append(cur)
+                cur, cur_tokens = [], 0
+            cur.append(it)
+            cur_tokens += tokens
+        if cur:
+            batches.append(cur)
+    return batches
+
+
+def _run_tts_batch(req):
+    if not req.items:
+        raise HTTPException(400, "items 不能为空")
+    if len(req.items) > 200:
+        raise HTTPException(400, "items 不能超过 200 条")
+    ids = set()
+    for it in req.items:
+        if not (it.id or "").strip() or it.id in ids:
+            raise HTTPException(400, "item id 不能为空或重复")
+        ids.add(it.id)
+        if it.variant not in ("custom", "clone", "design"):
+            raise HTTPException(400, f"{it.id}: 未知 variant")
+        if not (it.text or "").strip():
+            raise HTTPException(400, f"{it.id}: text 不能为空")
+        if len(it.text) > 8000:
+            raise HTTPException(400, f"{it.id}: text 不能超过 8000 字")
+        if not (it.language or "").strip():
+            raise HTTPException(400, f"{it.id}: language 不能为空")
+        if it.variant == "custom" and not (it.speaker or "").strip():
+            raise HTTPException(400, f"{it.id}: custom 需要 speaker")
+        if it.variant == "design" and not (it.instruct or "").strip():
+            raise HTTPException(400, f"{it.id}: design 需要 instruct")
+    req.items = _resolve_batch_items(req.items)
+    max_tokens = max(512, min(30000, int(req.max_batch_tokens)))
+    max_items = max(1, min(16, int(req.max_batch_items)))
+    batches = _pack_batch_groups(req.items, max_tokens, max_items)
+
+    if not _tts_begin_request(timeout=600):
+        raise HTTPException(503, _tts.get("error") or "TTS 资源繁忙，请稍后重试")
+    try:
+        job_id = uuid.uuid4().hex
+        job_dir = os.path.join(TTS_BATCH_ROOT, job_id)
+        os.makedirs(job_dir, exist_ok=True)
+        q = queue.Queue()
+        for batch in batches:
+            q.put((batch, max(_estimate_tts_tokens(it.text) for it in batch)))
+        results = []
+        results_lock = threading.Lock()
+        errors = []
+
+        def _lane(port):
+            while True:
+                try:
+                    batch, max_new = q.get_nowait()
+                except queue.Empty:
+                    return
+                body = {"job_id": job_id,
+                        "items": [_batch_item_dict(it) for it in batch],
+                        "max_new_tokens": max_new}
+                code, resp, _ = _tts_call(
+                    "POST", "/api/tts/batch", body=body, timeout=7200,
+                    port=port)
+                if code == 200:
+                    try:
+                        data = json.loads(resp)
+                        with results_lock:
+                            results.extend(data.get("items") or [])
+                    except Exception as e:  # noqa: BLE001
+                        with results_lock:
+                            errors.append(str(e))
+                else:
+                    err = _tts_detail(resp)
+                    with results_lock:
+                        for it in batch:
+                            results.append({"id": it.id, "file": None,
+                                            "duration": 0, "error": err})
+
+        threads = [threading.Thread(target=_lane, args=(w["port"],), daemon=True)
+                   for w in TTS_WORKERS]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        manifest = {"job_id": job_id, "created": time.time(),
+                    "items": results, "errors": errors}
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+            z.writestr("manifest.json",
+                       json.dumps(manifest, ensure_ascii=False, indent=2))
+            for item in results:
+                name = item.get("file")
+                if not name:
+                    continue
+                path = os.path.join(job_dir, os.path.basename(name))
+                if os.path.isfile(path):
+                    z.write(path, arcname="audio/" + os.path.basename(name))
+        return Response(
+            content=buf.getvalue(), media_type="application/zip",
+            headers={"Content-Disposition":
+                     f'attachment; filename="tts_{job_id}.zip"'})
+    finally:
+        _tts_end_request()
+
+
+@app.post("/api/tts/batch")
+def api_tts_batch(req: TTSBatchReq, request: Request):
+    if not _tts_authed(req.apikey, request):
+        raise HTTPException(401, "需要登录或 API Key")
+    return _run_tts_batch(req)
+
+
+@app.post("/api/tts/voices/clone")
+def api_tts_clone_voice(request: Request,
+                        ref_text: str = Form(""),
+                        name: str = Form(""),
+                        x_vector_only_mode: str = Form("false"),
+                        apikey: str = Form(""),
+                        ref_audio: UploadFile = File(...)):
+    if not _tts_authed(apikey, request):
+        raise HTTPException(401, "需要登录或 API Key")
+    xv = (x_vector_only_mode or "").lower() in ("1", "true", "yes", "on")
+    if not xv and not (ref_text or "").strip():
+        raise HTTPException(400, "注册克隆音色需要 ref_text，或启用 x_vector_only_mode")
+    if len(ref_text or "") > 2000:
+        raise HTTPException(400, "ref_text 不能超过 2000 字")
+    data = ref_audio.file.read(TTS_MAX_UPLOAD + 1)
+    if len(data) > TTS_MAX_UPLOAD:
+        raise HTTPException(400, f"参考音频超过 {TTS_MAX_UPLOAD // (1024 * 1024)}MB")
+    suffix = os.path.splitext(ref_audio.filename or "ref.wav")[1].lower()
+    if not re.fullmatch(r"\.[a-z0-9]{1,8}", suffix):
+        suffix = ".wav"
+    fd, tmp = tempfile.mkstemp(prefix="imagehub-voice-", suffix=suffix)
+    converted = tmp + ".wav"
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        _convert_ref_to_wav(tmp, converted)
+        meta = _save_voice(converted, ref_text, name, x_vector_only_mode=xv)
+        return JSONResponse({"ok": True, **meta})
+    finally:
+        for p in (tmp, converted):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+
+
+@app.get("/api/tts/clone_voices")
+def api_tts_clone_voices(request: Request, apikey: Optional[str] = None):
+    if not _tts_authed(apikey, request):
+        raise HTTPException(401, "需要登录或 API Key")
+    # 只返回展示所需字段；ref_text / description / 路径不回传给调用方
+    voices = []
+    for v in _list_voices():
+        voices.append({k: v.get(k) for k in
+                       ("id", "name", "duration", "created",
+                        "x_vector_only_mode")})
+    return {"voices": voices}
+
+
+@app.get("/api/tts/clone_voices/{voice_id}/audio")
+def api_tts_clone_voice_audio(voice_id: str, request: Request,
+                              apikey: Optional[str] = None):
+    if not _tts_authed(apikey, request):
+        raise HTTPException(401, "需要登录或 API Key")
+    wav, _ = _voice_paths(voice_id)
+    if not wav or not os.path.isfile(wav):
+        raise HTTPException(404, "音色不存在")
+    return FileResponse(wav, media_type="audio/wav",
+                        filename=f"{voice_id}.wav")
+
+
+@app.delete("/api/tts/clone_voices/{voice_id}")
+def api_tts_clone_voice_delete(voice_id: str, request: Request,
+                               apikey: Optional[str] = None):
+    if not _tts_authed(apikey, request):
+        raise HTTPException(401, "需要登录或 API Key")
+    wav, meta = _voice_paths(voice_id)
+    if not wav:
+        raise HTTPException(404, "音色不存在")
+    for p in (wav, meta):
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+    return {"ok": True}
+
+
+@app.post("/api/tts/voices/design")
+def api_tts_design_voice(req: TTSDesignReq, request: Request):
+    """Design 一次 → 存为 Clone 音色，后续所有 lane 复用同一参考音频。"""
+    if not _tts_authed(req.apikey, request):
+        raise HTTPException(401, "需要登录或 API Key")
+    if not (req.description or "").strip():
+        raise HTTPException(400, "description 不能为空")
+    if not (req.sample_text or "").strip():
+        raise HTTPException(400, "sample_text 不能为空")
+    if len(req.sample_text) > 2000:
+        raise HTTPException(400, "sample_text 不能超过 2000 字")
+    payload = {"variant": "design", "text": req.sample_text,
+               "language": req.language, "speaker": None,
+               "instruct": req.description}
+    port = _tts_pick_worker(0)
+    t0 = time.time()
+    code, body, _ = _tts_generation(
+        lambda: _tts_call("POST", "/api/tts/speak", body=payload,
+                          timeout=1800, port=port))
+    elapsed = time.time() - t0
+    if code != 200:
+        raise HTTPException(code if code >= 400 else 503, _tts_detail(body))
+    voice_id = "v_" + uuid.uuid4().hex[:16]
+    wav, meta = _voice_paths(voice_id)
+    os.makedirs(TTS_VOICES_DIR, exist_ok=True)
+    with open(wav, "wb") as f:
+        f.write(body)
+    try:
+        with wave.open(wav, "rb") as w:
+            duration = round(w.getnframes() / float(w.getframerate()), 2)
+    except Exception:
+        duration = 0.0
+    data = {"id": voice_id, "name": req.name or voice_id,
+            "ref_text": req.sample_text, "file": os.path.basename(wav),
+            "duration": duration, "created": time.time(),
+            "x_vector_only_mode": False,
+            "description": req.description, "elapsed": round(elapsed, 1)}
+    with open(meta, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    return {"ok": True, **data}
+
+
+@app.post("/api/tts/speak")
+def api_tts_speak(req: TTSSpeakReq, request: Request):
+    if not _tts_authed(req.apikey, request):
+        raise HTTPException(401, "需要登录或 API Key")
+    _validate_tts_speak(req.variant, req.text, req.language, req.speaker, req.instruct)
+    payload = {"variant": req.variant, "text": req.text, "language": req.language,
+               "speaker": req.speaker, "instruct": req.instruct}
+    port = _tts_pick_worker(req.lane)
+    t0 = time.time()
+    code, body, _ = _tts_generation(
+        lambda: _tts_call("POST", "/api/tts/speak", body=payload, timeout=1800,
+                          port=port))
+    elapsed = time.time() - t0
+    if code != 200:
+        raise HTTPException(code if code >= 400 else 503, _tts_detail(body))
+    try:
+        _tts_save_result(req.variant, req.text, req.language, req.speaker or "",
+                         req.instruct or "", body, elapsed)
+    except Exception:
+        logger.warning("TTS 记录写入失败", exc_info=True)
+    return _tts_audio_response(body)
+
+
+@app.post("/api/tts/clone")
+def api_tts_clone(request: Request,
+                  text: str = Form(""), language: str = Form("Auto"),
+                  ref_text: str = Form(""), x_vector_only_mode: str = Form("false"),
+                  apikey: str = Form(""),
+                  ref_audio: UploadFile = File(...)):
+    if not _tts_authed(apikey, request):
+        raise HTTPException(401, "需要登录或 API Key")
+    if not (text or "").strip():
+        raise HTTPException(400, "text 不能为空")
+    if len(text) > 2000:
+        raise HTTPException(400, "text 不能超过 2000 字")
+    if not (language or "").strip():
+        raise HTTPException(400, "language 不能为空")
+    xv = (x_vector_only_mode or "").lower() in ("1", "true", "yes", "on")
+    if not xv and not (ref_text or "").strip():
+        raise HTTPException(400, "克隆需要 ref_text，或启用 x_vector_only_mode")
+    data = ref_audio.file.read(TTS_MAX_UPLOAD + 1)
+    if len(data) > TTS_MAX_UPLOAD:
+        raise HTTPException(400, f"参考音频超过 {TTS_MAX_UPLOAD // (1024 * 1024)}MB")
+    body, ctype = _multipart_encode(
+        {"text": text, "language": language, "ref_text": ref_text,
+         "x_vector_only_mode": x_vector_only_mode},
+        {"ref_audio": (ref_audio.filename or "ref.wav", data,
+                       ref_audio.content_type or "application/octet-stream")})
+    t0 = time.time()
+    port = _tts_pick_worker()
+    code, resp, _ = _tts_generation(
+        lambda: _tts_call("POST", "/api/tts/clone", data=body,
+                          content_type=ctype, timeout=1800, port=port))
+    elapsed = time.time() - t0
+    if code != 200:
+        raise HTTPException(code if code >= 400 else 503, _tts_detail(resp))
+    try:
+        _tts_save_result("clone", text, language, "", ref_text or "", resp, elapsed)
+    except Exception:
+        logger.warning("TTS 记录写入失败", exc_info=True)
+    return _tts_audio_response(resp)
+
+
+@app.post("/v1/audio/speech")
+def v1_audio_speech(req: TTSSpeechReq, request: Request):
+    if not _tts_authed(req.apikey, request):
+        raise HTTPException(401, "需要 API Key（网页登录状态可直接调用）")
+    if req.response_format not in ("wav",):
+        raise HTTPException(400, "只支持 response_format=wav")
+    if not (req.input or "").strip():
+        raise HTTPException(400, "input 不能为空")
+    if len(req.input) > 2000:
+        raise HTTPException(400, "input 不能超过 2000 字")
+    payload = {"variant": "custom", "text": req.input,
+               "language": req.language, "speaker": req.voice, "instruct": None}
+    t0 = time.time()
+    port = _tts_pick_worker()
+    code, body, _ = _tts_generation(
+        lambda: _tts_call("POST", "/api/tts/speak", body=payload, timeout=1800,
+                          port=port))
+    elapsed = time.time() - t0
+    if code != 200:
+        raise HTTPException(code if code >= 400 else 503, _tts_detail(body))
+    try:
+        _tts_save_result("custom", req.input, req.language, req.voice, "", body, elapsed)
+    except Exception:
+        logger.warning("TTS 记录写入失败", exc_info=True)
+    return _tts_audio_response(body)
+
+
+@app.get("/api/tts/history")
+def api_tts_history(request: Request, limit: int = 10, offset: int = 0,
+                    apikey: Optional[str] = None):
+    if not _tts_authed(apikey, request):
+        raise HTTPException(401, "需要登录或 API Key")
+    limit = max(1, min(int(limit), 50))
+    offset = max(0, int(offset))
+    conn = db(readonly=True)
+    try:
+        total = conn.execute("SELECT COUNT(*) FROM tts_audio").fetchone()[0]
+        rows = conn.execute(
+            "SELECT id,created,variant,text,language,speaker,instruct,file,"
+            "duration,elapsed,size FROM tts_audio ORDER BY created DESC "
+            "LIMIT ? OFFSET ?", (limit, offset)).fetchall()
+    finally:
+        conn.close()
+    keys = ["id", "created", "variant", "text", "language", "speaker", "instruct",
+            "file", "duration", "elapsed", "size"]
+    return {"rows": [dict(zip(keys, r)) for r in rows], "total": total,
+            "limit": limit, "offset": offset}
+
+
+@app.get("/api/tts/audio/{filename}")
+def api_tts_audio(filename: str, request: Request,
+                  apikey: Optional[str] = None):
+    if not _tts_authed(apikey, request):
+        raise HTTPException(401, "需要登录或 API Key")
+    path = _tts_history_audio(filename)
+    if not path:
+        raise HTTPException(404, "音频不存在")
+    return FileResponse(path, media_type="audio/wav")
+
+
+@app.delete("/api/tts/history/{jid}")
+def api_tts_history_delete(jid: str, request: Request,
+                           apikey: Optional[str] = None):
+    if not _tts_authed(apikey, request):
+        raise HTTPException(401, "需要登录或 API Key")
+    conn = db()
+    try:
+        row = conn.execute("SELECT file FROM tts_audio WHERE id=?", (jid,)).fetchone()
+        if not row:
+            raise HTTPException(404, "记录不存在")
+        conn.execute("DELETE FROM tts_audio WHERE id=?", (jid,))
+        conn.commit()
+    finally:
+        conn.close()
+    path = _tts_history_audio(row[0])
+    if path:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+    return {"ok": True}
+
+
+class TTSDeleteReq(BaseModel):
+    ids: List[str] = []
+    apikey: Optional[str] = None
+
+
+@app.post("/api/tts/history/batch-delete")
+def api_tts_history_batch_delete(req: TTSDeleteReq, request: Request):
+    if not _tts_authed(req.apikey, request):
+        raise HTTPException(401, "需要登录或 API Key")
+    ids = list(dict.fromkeys(req.ids or []))[:200]
+    if not ids:
+        return {"ok": True, "deleted": 0}
+    conn = db()
+    try:
+        q = ",".join("?" * len(ids))
+        rows = conn.execute(f"SELECT file FROM tts_audio WHERE id IN ({q})",
+                            ids).fetchall()
+        conn.execute(f"DELETE FROM tts_audio WHERE id IN ({q})", ids)
+        conn.commit()
+    finally:
+        conn.close()
+    for row in rows:
+        path = _tts_history_audio(row[0])
+        if path:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+    return {"ok": True, "deleted": len(rows)}
+
+
+@app.post("/api/tts/history/batch-download")
+def api_tts_history_batch_download(req: TTSDeleteReq, request: Request):
+    """把选中的语音打包成 zip；单条请直接用 /api/tts/audio/{file}。"""
+    if not _tts_authed(req.apikey, request):
+        raise HTTPException(401, "需要登录或 API Key")
+    ids = list(dict.fromkeys(req.ids or []))[:200]
+    if not ids:
+        raise HTTPException(400, "请选择要下载的记录")
+    conn = db(readonly=True)
+    try:
+        q = ",".join("?" * len(ids))
+        rows = conn.execute(
+            f"SELECT id,created,variant,file FROM tts_audio WHERE id IN ({q})",
+            ids).fetchall()
+    finally:
+        conn.close()
+    buf = io.BytesIO()
+    count = 0
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        for jid, created, variant, name in rows:
+            path = _tts_history_audio(name)
+            if not path:
+                continue
+            ts = time.strftime("%Y%m%d-%H%M%S", time.localtime(created or 0))
+            arc = f"{ts}_{variant or 'tts'}_{jid[:8]}.wav"
+            z.write(path, arcname=arc)
+            count += 1
+    if not count:
+        raise HTTPException(404, "没有可下载的音频")
+    fn = f"tts-audio-{time.strftime('%Y%m%d-%H%M%S')}.zip"
+    return Response(content=buf.getvalue(), media_type="application/zip",
+                    headers={"Content-Disposition": f'attachment; filename="{fn}"'})
+
+
+@app.get("/api/docs")
+def api_docs():
+    """下载完整的 API 调用说明（Markdown）。"""
+    path = os.path.join(BASE_DIR, "docs", "ImageHub调用说明.md")
+    if not os.path.isfile(path):
+        raise HTTPException(404, "说明文档不存在")
+    return FileResponse(path, media_type="text/markdown; charset=utf-8",
+                        filename="ImageHub-API.md")
+
+
+@app.get("/api/tls/cert")
+def api_tls_cert():
+    """下载 HTTPS 公钥证书；私钥永远不对外。"""
+    path = os.environ.get("IMAGEHUB_TLS_CERT") or "/etc/imagehub/tls/imagehub.crt"
+    if not os.path.isfile(path):
+        raise HTTPException(404, "证书不存在")
+    return FileResponse(path, media_type="application/x-x509-ca-cert",
+                        filename="imagehub.crt")
+
+
 @app.get("/api/version")
 def api_version():
     return {"name": "ImageHub", "version": APP_VERSION, "build": APP_BUILD}
+
+
+def _busy():
+    with _cond:
+        active = _state.get("active", 0)
+        switching = _state.get("switching", False)
+        image_pending = _state.get("image_pending", 0)
+    with _lock:
+        running_job = any(j.get("status") == "running" for j in _jobs.values())
+    with _dq["lock"]:
+        dq_running = _dq.get("running")
+        dq_queued = bool(_dq.get("queue"))
+    tts_busy = (_tts.get("state") == "loading" or _tts.get("active", 0) > 0
+                or _tts.get("pending", 0) > 0)
+    with _arbiter_lock:
+        switch_waiting = bool(_arbiter_q)
+    return bool(
+        active or switching or image_pending or running_job or dq_running or dq_queued
+        or _comfy_lock.locked() or tts_busy or switch_waiting
+    )
 
 
 @app.get("/api/status")
@@ -2176,14 +3786,19 @@ def api_status():
             backend_now = backend
         return {"loaded": loaded, "active": _state["active"],
                 "switching": _state["switching"], "target": _state["target"],
-                "backend": backend_now, "version": APP_VERSION}
+                "backend": backend_now, "version": APP_VERSION,
+                "tls": _tls_enabled(),
+                "tts": {"state": _tts["state"], "active": _tts["active"],
+                        "pending": _tts["pending"],
+                        "error": _tts.get("error")},
+                "busy": _busy()}
 
 
 @app.get("/api/history")
 def api_history(response: Response, limit: int = 30, offset: int = 0):
     limit = max(1, min(int(limit), 200))
     offset = max(0, int(offset))
-    conn = db()
+    conn = db(readonly=True)
     total = conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]
     rows = conn.execute("SELECT id,prompt,models,created,results,status FROM jobs "
                         "ORDER BY created DESC LIMIT ? OFFSET ?",
@@ -2228,7 +3843,8 @@ def api_clear_history():
                     removed += 1
                 except Exception:
                     pass
-    _jobs.clear()
+    with _lock:
+        _jobs.clear()
     logger.info(f"清空历史：{len(rows)} 条记录，{removed} 张图片")
     return {"ok": True, "deleted_jobs": len(rows), "deleted_images": removed}
 
@@ -2262,7 +3878,8 @@ def api_batch_delete(req: BatchDeleteReq):
                     removed += 1
                 except Exception:
                     pass
-        _jobs.pop(jid, None)
+        with _lock:
+            _jobs.pop(jid, None)
     conn.commit()
     conn.close()
     logger.info(f"批量删除：{deleted} 条记录，{removed} 张图片")
@@ -2294,38 +3911,21 @@ def api_delete_history(job_id: str):
                 removed += 1
             except Exception:
                 pass
-    _jobs.pop(job_id, None)
+    with _lock:
+        _jobs.pop(job_id, None)
     logger.info(f"删除记录 {job_id}，图片 {removed} 张")
     return {"ok": True, "deleted_images": removed}
-
-
-LEGACY_DIRS = ["/opt/ComfyUI/output"]
-THUMB_DIR = os.path.join(BASE_DIR, "thumbs")
-os.makedirs(THUMB_DIR, exist_ok=True)
 
 
 @app.get("/thumb/{filename}")
 def thumb(filename: str, w: int = 160):
     """缩略图：服务端缩放并缓存，避免浏览器解码几十 MB 原图"""
-    from PIL import Image as _Img
-    name = os.path.basename(filename)
-    w = max(64, min(int(w), 1024))
-    out = os.path.join(THUMB_DIR, f"{os.path.splitext(name)[0]}_{w}.jpg")
-    if not os.path.isfile(out):
-        src = None
-        for d in [OUTPUT_DIR] + LEGACY_DIRS:
-            cand = os.path.join(d, name)
-            if os.path.isfile(cand):
-                src = cand
-                break
-        if not src:
-            raise HTTPException(404, "not found")
-        try:
-            im = _Img.open(src).convert("RGB")
-            im.thumbnail((w, w * 8))
-            im.save(out, "JPEG", quality=82)
-        except Exception as e:
-            raise HTTPException(500, f"缩略图生成失败: {str(e)[:120]}")
+    try:
+        out = _ensure_thumb(filename, w)
+    except Exception as e:
+        raise HTTPException(500, f"缩略图生成失败: {str(e)[:120]}")
+    if not out:
+        raise HTTPException(404, "not found")
     return FileResponse(out, media_type="image/jpeg",
                         headers={"Cache-Control": "public, max-age=86400"})
 
