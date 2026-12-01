@@ -15,6 +15,7 @@ ImageHub BFF：直连 diffusers 图像服务（不再经过 ComfyUI）
   edit   5564  Qwen-Image-Edit-2511   (CUDA 2,3 split)
 """
 import base64
+import asyncio
 import collections
 import contextlib
 import io
@@ -22,6 +23,7 @@ import json
 import logging
 import os
 import queue
+import queue_sched
 import re
 import signal
 import sqlite3
@@ -43,7 +45,7 @@ from urllib.parse import quote
 from pydantic import BaseModel
 
 APP_VERSION = "1.8.0"          # ImageHub 版本号（1.8.0：2 worker + 批量 TTS + 克隆音色库）
-APP_BUILD = "2026-11-29"
+APP_BUILD = "2026-12-01"
 
 logger = logging.getLogger("imagehub")
 logging.basicConfig(level=logging.INFO)
@@ -96,7 +98,9 @@ os.makedirs(TTS_BATCH_ROOT, exist_ok=True)
 os.makedirs(TTS_VOICES_DIR, exist_ok=True)
 
 SETTINGS_FILE = os.path.join(BASE_DIR, "settings.json")
-_DEF_SETTINGS = {"backend": "direct", "gate": False, "clocks": False}
+_DEF_SETTINGS = {"backend": "direct", "gate": False, "clocks": False,
+                 "queue_limit": 500, "queue_timeout": 600,
+                 "switch_debounce_ms": 300, "model_concurrency": {}}
 
 
 def _load_settings():
@@ -133,6 +137,52 @@ def _clocks_set(on):
 
 _settings = _load_settings()
 
+
+def _queue_limit():
+    try:
+        return max(1, min(2000, int(_settings.get("queue_limit", 500))))
+    except Exception:
+        return 500
+
+
+def _queue_timeout():
+    try:
+        return max(1.0, float(_settings.get("queue_timeout", 600)))
+    except Exception:
+        return 600.0
+
+
+def _switch_debounce_s():
+    try:
+        ms = float(_settings.get("switch_debounce_ms", 300))
+    except Exception:
+        ms = 300.0
+    return max(0.0, min(5.0, ms / 1000.0))
+
+
+_MAIN_LOOP = None
+
+
+async def _apply_thread_limit_async():
+    """让同步接口的线程池能容纳大队列（默认 500 个等待 + 64 个机动）。"""
+    try:
+        from anyio.to_thread import current_default_thread_limiter
+        lim = current_default_thread_limiter()
+        limit = _queue_limit()
+        lim.total_tokens = max(64, (limit if limit > 0 else 500) + 64)
+    except Exception as e:
+        logger.warning(f"调整线程池上限失败: {e}")
+
+
+def _schedule_thread_limit():
+    loop = _MAIN_LOOP
+    if loop is None or not loop.is_running():
+        return
+    try:
+        asyncio.run_coroutine_threadsafe(_apply_thread_limit_async(), loop)
+    except Exception as e:
+        logger.warning(f"调度线程池上限更新失败: {e}")
+
 # ---- 读取 /opt/vLLM/imagehub/.env（不打印密钥）----
 def _load_env():
     path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
@@ -165,6 +215,26 @@ app = FastAPI(title="ImageHub")
 app.add_middleware(SessionMiddleware, secret_key=SESSION_SECRET,
                    session_cookie="imagehub_session", max_age=8 * 3600,
                    https_only=_tls_enabled())
+
+
+@app.exception_handler(queue_sched.QueueTimeout)
+async def _queue_timeout_handler(request, exc):
+    return JSONResponse(
+        status_code=504,
+        content={"error": "timeout", "message": str(exc),
+                 "target": exc.target, "waited_s": exc.waited_s,
+                 "position": exc.position},
+    )
+
+
+@app.exception_handler(queue_sched.QueueFull)
+async def _queue_full_handler(request, exc):
+    return JSONResponse(
+        status_code=429,
+        content={"error": "queue_full", "message": str(exc),
+                 "limit": exc.limit, "waiting": exc.waiting},
+        headers={"Retry-After": "5"},
+    )
 _jobs = {}
 _lock = threading.Lock()
 _STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "state.json")
@@ -192,6 +262,40 @@ def _save_state(model_key):
 _state = {"loaded": None, "comfy_loaded": None, "active": 0, "switching": False,
           "target": None, "image_pending": 0}
 _cond = threading.Condition()
+
+# ---- 健康快照（小黑板）：后台刷新，状态/调度只读内存，不再实时探测 ----
+_svc_health = {}
+_svc_health_ts = {}
+_svc_health_lock = threading.Lock()
+
+
+def _svc_health_set(svc_key, ok):
+    with _svc_health_lock:
+        _svc_health[svc_key] = bool(ok)
+        _svc_health_ts[svc_key] = time.monotonic()
+
+
+def _svc_alive_cached(svc_key):
+    with _svc_health_lock:
+        return bool(_svc_health.get(svc_key))
+
+
+def _health_refresh_once():
+    for k in SERVICES:
+        try:
+            ok = svc_alive(k)
+        except Exception:
+            ok = False
+        _svc_health_set(k, ok)
+
+
+def _health_loop():
+    while True:
+        try:
+            _health_refresh_once()
+        except Exception:
+            pass
+        time.sleep(5)
 
 
 # ==================== 直连后端服务 ====================
@@ -369,7 +473,8 @@ def _ensure_schema():
                          "ON jobs(project, created DESC)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_tts_audio_created "
                          "ON tts_audio(created DESC)")
-            conn.execute("UPDATE jobs SET status='interrupted' WHERE status='running'")
+            conn.execute("UPDATE jobs SET status='interrupted' "
+                         "WHERE status IN ('running','queued')")
             conn.commit()
         finally:
             conn.close()
@@ -1055,6 +1160,7 @@ def stop_service(svc_key):
         os.remove(_pidfile(svc_key))
     except Exception:
         pass
+    _svc_health_set(svc_key, False)
 
 
 def start_service(svc_key, timeout=600):
@@ -1063,6 +1169,7 @@ def start_service(svc_key, timeout=600):
     if svc.get("pending") or not (svc.get("app") or svc.get("cmd")):
         raise RuntimeError(f"服务 {svc_key} 尚未接入")
     if svc_alive(svc_key):
+        _svc_health_set(svc_key, True)
         return True
     env = os.environ.copy()
     env.update({k: str(v) for k, v in svc.get("env", {}).items()})
@@ -1082,11 +1189,14 @@ def start_service(svc_key, timeout=600):
     while time.time() - t0 < timeout:
         time.sleep(3)
         if svc_alive(svc_key):
+            _svc_health_set(svc_key, True)
             logger.info(f"服务 {svc_key} 就绪（{time.time()-t0:.0f}s）")
             return True
         if p.poll() is not None:
+            _svc_health_set(svc_key, False)
             raise RuntimeError(f"服务 {svc_key} 启动失败，退出码 {p.returncode}，"
                                f"详见 /var/log/imagehub_{svc_key}.log")
+    _svc_health_set(svc_key, False)
     raise RuntimeError(f"服务 {svc_key} 启动超时")
 
 
@@ -1131,7 +1241,7 @@ def acquire_model(model_key):
             if _state["switching"]:
                 _cond.wait(); continue
             if _state["loaded"] == svc_key:
-                if svc_alive(svc_key):
+                if _svc_alive_cached(svc_key):
                     _state["active"] += 1
                     return
                 # 状态残留但服务已不在：按未加载处理，走切换流程
@@ -1512,6 +1622,68 @@ def _sdcpp_generate(port, prompt, w, h, seed, timeout=1800):
 _comfy_lock = threading.Lock()
 _comfy_state = {"model": None}
 
+# ==================== 入队调度器（严格优先 + 人多优先） ====================
+_sched = None
+
+
+def _hot_target():
+    """当前已加载的目标；只读内存快照，不做网络探测。"""
+    if _tts.get("state") == "ready":
+        return "tts"
+    svc = _state.get("loaded")
+    if svc and _svc_alive_cached(svc):
+        for mk, spec in MODELS.items():
+            if spec.get("svc") == svc and not spec.get("comfy_only"):
+                return "direct:" + mk
+    cm = _comfy_state.get("model")
+    if cm:
+        return "comfy:" + cm
+    return None
+
+
+def _target_concurrency(target):
+    if target == "tts":
+        try:
+            n = int((_settings.get("model_concurrency") or {}).get(
+                "tts", len(TTS_WORKERS)))
+        except Exception:
+            n = len(TTS_WORKERS)
+        return max(1, min(n, max(1, len(TTS_WORKERS))))
+    if target.startswith("comfy:") or target.startswith("direct:"):
+        # 直连 pipeline 不是线程安全的、ComfyUI 全局串行，均固定 1
+        return 1
+    return 1
+
+
+def _ensure_scheduler():
+    global _sched
+    if _sched is None:
+        _sched = queue_sched.Scheduler(
+            limit_fn=_queue_limit,
+            timeout_fn=_queue_timeout,
+            debounce_fn=_switch_debounce_s,
+            hot_fn=_hot_target,
+            concurrency_fn=_target_concurrency,
+        )
+    return _sched
+
+
+def _target_for(model_key, backend=None):
+    be = (backend or _settings.get("backend", "comfy") or "comfy").lower()
+    spec = MODELS.get(model_key, {})
+    if be in ("comfy", "comfyui", "com") or spec.get("comfy_only"):
+        return "comfy:" + model_key
+    return "direct:" + model_key
+
+
+@contextlib.contextmanager
+def _admit(target, weight=1):
+    if _sched is None:
+        yield None
+        return
+    with _sched.admit(target, weight):
+        yield
+
 
 def _comfy_prepare(model_key):
     """仅在切换底座模型时卸载；同模型（含 ControlNet patch）直接复用"""
@@ -1630,8 +1802,13 @@ def _run_model_impl(model_key, prompt, width, height, seed, backend=None):
 
 
 def run_model(model_key, prompt, width, height, seed, backend=None):
-    with _image_session():
-        return _run_model_impl(model_key, prompt, width, height, seed, backend)
+    be = (backend or _settings.get("backend", "comfy") or "comfy").lower()
+    if MODELS.get(model_key, {}).get("comfy_only"):
+        be = "comfy"
+    with _admit(_target_for(model_key, be)):
+        with _image_session():
+            return _run_model_impl(model_key, prompt, width, height, seed,
+                                   backend=be)
 
 
 def _admin_seed():
@@ -2029,8 +2206,11 @@ def _api_edit_impl(req: EditReq):
 
 @app.post("/api/edit")
 def api_edit(req: EditReq):
-    with _image_session():
-        return _api_edit_impl(req)
+    be = (_settings.get("backend", "comfy") or "comfy").lower()
+    target = "comfy:qwen" if be == "comfy" else "direct:edit"
+    with _admit(target):
+        with _image_session():
+            return _api_edit_impl(req)
 
 
 @app.get("/api/edit/model")
@@ -2291,9 +2471,10 @@ def _design_generate_impl(prompt, control_b64, control_type, strength, w, h, see
 
 def _design_generate(prompt, control_b64, control_type, strength, w, h, seed,
                      mask_b64=None, model="qwen"):
-    with _image_session():
-        return _design_generate_impl(prompt, control_b64, control_type, strength,
-                                     w, h, seed, mask_b64, model)
+    with _admit("comfy:" + model):
+        with _image_session():
+            return _design_generate_impl(prompt, control_b64, control_type,
+                                         strength, w, h, seed, mask_b64, model)
 
 
 def _design_response(prompt, image, dur, w, h, seed, control_type, strength, workflow,
@@ -2645,6 +2826,12 @@ def api_design_async(req: AsyncReq, request: Request):
     conn.commit()
     conn.close()
     with _dq["lock"]:
+        if len(_dq["queue"]) >= max(1, _queue_limit()):
+            raise HTTPException(429, {
+                "error": "queue_full",
+                "hint": "异步任务队列已满，请稍后重试",
+                "limit": max(1, _queue_limit()),
+            })
         _dq["queue"].append((jid, req.dict(), req.callback_url))
         start = not _dq["running"]
         _dq["running"] = True
@@ -2701,6 +2888,10 @@ class SettingsReq(BaseModel):
     backend: Optional[str] = None
     gate: Optional[bool] = None
     clocks: Optional[bool] = None
+    queue_limit: Optional[int] = None
+    queue_timeout: Optional[int] = None
+    switch_debounce_ms: Optional[int] = None
+    model_concurrency: Optional[dict] = None
 
 
 @app.get("/api/settings")
@@ -2725,7 +2916,23 @@ def api_set_settings(req: SettingsReq, request: Request):
     if req.clocks is not None and bool(req.clocks) != _settings["clocks"]:
         _settings["clocks"] = bool(req.clocks)
         _clocks_set(_settings["clocks"])
+    if req.queue_limit is not None:
+        _settings["queue_limit"] = max(1, min(2000, int(req.queue_limit)))
+    if req.queue_timeout is not None:
+        _settings["queue_timeout"] = max(1, min(86400, int(req.queue_timeout)))
+    if req.switch_debounce_ms is not None:
+        _settings["switch_debounce_ms"] = max(
+            0, min(5000, int(req.switch_debounce_ms)))
+    if req.model_concurrency is not None:
+        clean = {}
+        for k, v in (req.model_concurrency or {}).items():
+            try:
+                clean[str(k)] = max(1, min(16, int(v)))
+            except (TypeError, ValueError):
+                continue
+        _settings["model_concurrency"] = clean
     _save_settings()
+    _schedule_thread_limit()
     logger.info(f"设置已保存: {_settings}")
     return {"ok": True, **_settings, "clocks_now": _clocks_locked()}
 
@@ -2781,7 +2988,18 @@ def _preload_default():
 @app.on_event("startup")
 def _on_startup_schema():
     _ensure_schema()
+    _health_refresh_once()
+    threading.Thread(target=_health_loop, daemon=True,
+                     name="svc-health").start()
+    _ensure_scheduler()
     threading.Thread(target=_prewarm_history_thumbs, daemon=True).start()
+
+
+@app.on_event("startup")
+async def _on_startup_event_loop():
+    global _MAIN_LOOP
+    _MAIN_LOOP = asyncio.get_running_loop()
+    await _apply_thread_limit_async()
 
 
 @app.on_event("startup")
@@ -2792,6 +3010,7 @@ def _adopt_running_services():
             if svc_alive(k):
                 with _cond:
                     _state["loaded"] = k
+                _svc_health_set(k, True)
                 _save_state(k)
                 logger.info(f"接管已在运行的服务: {k}")
                 return
@@ -3107,21 +3326,22 @@ def _tts_audio_response(body):
                     headers={"Content-Disposition": 'attachment; filename="tts.wav"'})
 
 
-def _tts_generation(call):
+def _tts_generation(call, weight=1):
     """TTS 生成统一入口：pending 只统计“还在等待”的请求。"""
     with _cond:
         _tts["pending"] += 1
     waiting = True
     try:
-        if not _tts_begin_request(timeout=600):
-            raise HTTPException(503, _tts.get("error") or "TTS 资源繁忙，请稍后重试")
-        waiting = False
-        with _cond:
-            _tts["pending"] = max(0, _tts["pending"] - 1)
-        try:
-            return call()
-        finally:
-            _tts_end_request()
+        with _admit("tts", weight):
+            if not _tts_begin_request(timeout=600):
+                raise HTTPException(503, _tts.get("error") or "TTS 资源繁忙，请稍后重试")
+            waiting = False
+            with _cond:
+                _tts["pending"] = max(0, _tts["pending"] - 1)
+            try:
+                return call()
+            finally:
+                _tts_end_request()
     finally:
         if waiting:
             with _cond:
@@ -3396,7 +3616,9 @@ def _run_tts_batch(req):
 def api_tts_batch(req: TTSBatchReq, request: Request):
     if not _tts_authed(req.apikey, request):
         raise HTTPException(401, "需要登录或 API Key")
-    return _run_tts_batch(req)
+    # 批量任务同时占用所有 TTS worker 槽位
+    with _admit("tts", weight=max(1, len(TTS_WORKERS))):
+        return _run_tts_batch(req)
 
 
 @app.post("/api/tts/voices/clone")
@@ -3766,21 +3988,35 @@ def _busy():
         dq_queued = bool(_dq.get("queue"))
     tts_busy = (_tts.get("state") == "loading" or _tts.get("active", 0) > 0
                 or _tts.get("pending", 0) > 0)
+    queue_waiting = 0
+    if _sched is not None:
+        try:
+            queue_waiting = int(_sched.snapshot().get("waiting", 0) or 0)
+        except Exception:
+            queue_waiting = 0
     with _arbiter_lock:
         switch_waiting = bool(_arbiter_q)
     return bool(
         active or switching or image_pending or running_job or dq_running or dq_queued
-        or _comfy_lock.locked() or tts_busy or switch_waiting
+        or _comfy_lock.locked() or tts_busy or switch_waiting or queue_waiting
     )
 
 
+@app.get("/api/queue")
+def api_queue():
+    if _sched is None:
+        return {"current": None, "hot": None, "waiting": 0, "limit": 0,
+                "debounce_ms": 0, "targets": {}}
+    return _sched.snapshot()
+
+
 @app.get("/api/status")
-def api_status():
+async def api_status():
     backend = _settings.get("backend", "comfy")
     with _cond:
         direct = _state["loaded"]
         comfy = _state["comfy_loaded"]
-        if direct and svc_alive(direct):
+        if direct and _svc_alive_cached(direct):
             loaded = direct          # 直连服务确实在跑，优先如实报告
             backend_now = "direct"
         elif comfy:
@@ -3789,14 +4025,16 @@ def api_status():
         else:
             loaded = None
             backend_now = backend
-        return {"loaded": loaded, "active": _state["active"],
-                "switching": _state["switching"], "target": _state["target"],
-                "backend": backend_now, "version": APP_VERSION,
-                "tls": _tls_enabled(),
-                "tts": {"state": _tts["state"], "active": _tts["active"],
-                        "pending": _tts["pending"],
-                        "error": _tts.get("error")},
-                "busy": _busy()}
+        payload = {"loaded": loaded, "active": _state["active"],
+                   "switching": _state["switching"], "target": _state["target"],
+                   "backend": backend_now, "version": APP_VERSION,
+                   "tls": _tls_enabled(),
+                   "tts": {"state": _tts["state"], "active": _tts["active"],
+                           "pending": _tts["pending"],
+                           "error": _tts.get("error")}}
+    payload["queue"] = _sched.snapshot() if _sched is not None else None
+    payload["busy"] = _busy()
+    return payload
 
 
 @app.get("/api/history")

@@ -1,4 +1,4 @@
-import json, os, shutil, sqlite3, tempfile, threading, time, unittest
+import asyncio, json, os, shutil, sqlite3, tempfile, threading, time, unittest
 
 from PIL import Image
 
@@ -205,8 +205,8 @@ class StatusRouteTests(unittest.TestCase):
         route = next(r for r in imagehub.app.routes
                      if getattr(r, "path", None) == "/api/status")
         self.assertIs(route.endpoint, imagehub.api_status)
-        body = route.endpoint()
+        body = asyncio.run(route.endpoint())
         self.assertIn("busy", body)
         self.assertFalse(body["busy"])
         imagehub._state["active"] = 1
-        self.assertTrue(route.endpoint()["busy"])
+        self.assertTrue(asyncio.run(route.endpoint())["busy"])

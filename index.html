@@ -242,6 +242,7 @@
       <button class="mini" style="font-size:11px" onclick="selectAllModels(true)">全选</button>
       <button class="mini" style="font-size:11px" onclick="selectAllModels(false)">全不选</button>
       <span id="backendChip" class="gpuTag" title="当前生成后端，可在页面底部切换">后端：—</span>
+      <span id="queueChip" class="gpuTag" title="当前排队情况">队列：—</span>
     </div>
     <div class="models" id="models"></div>
 
@@ -655,9 +656,23 @@ client = httpx.Client(verify="imagehub.crt")</pre>
       </label>
       <label class="small"><input type="checkbox" id="setGate"> 门控（切换模型前等 3.6 空闲）</label>
       <label class="small"><input type="checkbox" id="setClocks"> 锁频（GPU 锁定 1410MHz）</label>
+      <label class="small">排队上限<input type="number" id="setQueueLimit" min="1" max="2000" step="10" style="width:90px"></label>
+      <label class="small">排队超时(秒)<input type="number" id="setQueueTimeout" min="1" max="86400" step="10" style="width:90px"></label>
+      <label class="small">切换防抖(ms)<input type="number" id="setDebounce" min="200" max="500" step="50" style="width:90px"></label>
       <button class="mini" onclick="saveSettings()">保存设置</button>
       <span id="setStatus" class="sub"></span>
     </div>
+    <div class="row" style="margin-top:10px;gap:12px;flex-wrap:wrap;align-items:center">
+      <span class="small">每模型并发：</span>
+      <label class="small">qwen<input type="number" id="setConcQwen" min="1" max="16" style="width:64px"></label>
+      <label class="small">zimage<input type="number" id="setConcZimage" min="1" max="16" style="width:64px"></label>
+      <label class="small">moss<input type="number" id="setConcMoss" min="1" max="16" style="width:64px"></label>
+      <label class="small">edit<input type="number" id="setConcEdit" min="1" max="16" style="width:64px"></label>
+      <label class="small">h3<input type="number" id="setConcH3" min="1" max="16" style="width:64px"></label>
+      <label class="small">tts<input type="number" id="setConcTts" min="1" max="16" style="width:64px"></label>
+      <span class="sub">直连/ComfyUI 实际最大 1，TTS 最多 2</span>
+    </div>
+    <div class="sub" id="queueInfo" style="margin-top:8px">队列：—</div>
 
   </div>
   <div class="panel" id="adminUsers">
@@ -915,6 +930,20 @@ async function refreshStatus(){
   });
   const cb = document.getElementById("certBtn");
   if(cb) cb.style.display = st.tls ? "" : "none";
+  const q = st.queue || {};
+  const qc = document.getElementById("queueChip");
+  if(qc){
+    const cur = q.current || "空闲";
+    qc.textContent = `队列：${q.waiting || 0} 等待 · 当前 ${cur}`;
+  }
+  const qi = document.getElementById("queueInfo");
+  if(qi){
+    const parts = Object.entries(q.targets || {})
+      .filter(([k,v]) => (v.active || 0) > 0 || (v.waiting || 0) > 0)
+      .map(([k,v]) => `${k}：${v.active || 0} 运行 / ${v.waiting || 0} 等待` +
+           (v.waiting ? `（最久 ${v.oldest_wait_s || 0}s）` : ""));
+    qi.textContent = parts.length ? `队列：${parts.join(" · ")}` : "队列：空闲";
+  }
 }
 
 async function refreshModelChips(){
@@ -1533,6 +1562,14 @@ async function loadSettings(){
     applyBackendUI(d.backend || "direct");
     document.getElementById("setGate").checked = !!d.gate;
     document.getElementById("setClocks").checked = !!d.clocks;
+    document.getElementById("setQueueLimit").value = d.queue_limit || 500;
+    document.getElementById("setQueueTimeout").value = d.queue_timeout || 600;
+    document.getElementById("setDebounce").value = d.switch_debounce_ms ?? 300;
+    const mc = d.model_concurrency || {};
+    const defaults = {qwen:1, zimage:1, moss:1, edit:1, h3:1, tts:2};
+    const ids = {qwen:"setConcQwen", zimage:"setConcZimage", moss:"setConcMoss",
+                 edit:"setConcEdit", h3:"setConcH3", tts:"setConcTts"};
+    for(const k in ids){ document.getElementById(ids[k]).value = mc[k] || defaults[k]; }
     document.getElementById("setStatus").textContent =
       `当前：${d.backend === "comfy" ? "ComfyUI" : "直连"} · 门控${d.gate ? "开" : "关"} · 锁频${d.clocks ? "开" : "关"}`;
   }catch(e){ showToast("设置加载失败：" + e.message, "err"); }
@@ -1542,7 +1579,18 @@ async function saveSettings(){
   const body = {
     backend: document.getElementById("setBackend").value,
     gate: document.getElementById("setGate").checked,
-    clocks: document.getElementById("setClocks").checked
+    clocks: document.getElementById("setClocks").checked,
+    queue_limit: parseInt(document.getElementById("setQueueLimit").value) || 500,
+    queue_timeout: parseInt(document.getElementById("setQueueTimeout").value) || 600,
+    switch_debounce_ms: parseInt(document.getElementById("setDebounce").value) || 0,
+    model_concurrency: {
+      qwen: parseInt(document.getElementById("setConcQwen").value) || 1,
+      zimage: parseInt(document.getElementById("setConcZimage").value) || 1,
+      moss: parseInt(document.getElementById("setConcMoss").value) || 1,
+      edit: parseInt(document.getElementById("setConcEdit").value) || 1,
+      h3: parseInt(document.getElementById("setConcH3").value) || 1,
+      tts: parseInt(document.getElementById("setConcTts").value) || 2
+    }
   };
   document.getElementById("setStatus").textContent = "保存中…";
   try{
