@@ -5,8 +5,8 @@
 
 ## 1. 结论摘要
 
-- 当前 PyTorch TTS 每个 worker 加载 Custom/Design/Clone 三套 1.7B 模型，约 **12GB**；
-  24GB 卡放 2 个即 OOM，实测只能 1 个/GPU。
+- 原版 PyTorch TTS 每个 worker 加载 Custom/Design/Clone 三套 1.7B 模型，约 **12GB**；
+  1/2/3 个 worker 实测：1 个/GPU 成功，2/3 个直接 OOM（详见第 6 节）。
 - 改用 **qwentts.cpp + Q4_K_M / Q8_0 GGUF** 后，单个 `tts-server` 进程：
   - Q4：加载约 **3.4GB**，`--max-batch 4` 四路并发峰值约 **5.5GB**
   - Q8：加载约 **6.0–6.7GB**，`--max-batch 4` 四路并发峰值约 **6.5–6.9GB**
@@ -101,18 +101,63 @@ VoiceDesign 使用 `instructions` 字段；Base 可省略 `voice` 使用默认�
 
 所有 WAV 均为 24kHz 单声道，HTTP 200，文件正常生成。
 
-## 6. 与当前 PyTorch TTS 对比
+## 6. 原版 PyTorch TTS 基线（1/2/3 worker 实测）
+
+### 6.1 原版结构
+
+- 服务：`/opt/vLLM/imagehub/tts_service/`，FastAPI + `qwen_tts`（PyTorch/transformers）
+- 每个 worker 同时加载三套 1.7B 模型：CustomVoice + VoiceDesign + Base
+- 默认 2 个 worker：5570→GPU0、5571→GPU1
+- 与图像服务严格互斥：加载/使用 TTS 会停掉 ComfyUI 和直连图像服务
+- `TTS 并发 = worker 数`；每个 worker 内部 `gen_lock` 串行，没有 qwentts 那样的 `--max-batch`
+
+### 6.2 模型路径与来源
+
+| 变体 | 生产路径 | 大小 |
+|---|---|---:|
+| CustomVoice | `/opt/models/Qwen3-TTS/CustomVoice` | 6.8G |
+| VoiceDesign | `/opt/models/Qwen3-TTS/VoiceDesign` | 4.3G |
+| Base（Clone） | `/opt/models/Qwen3-TTS/Base` | 4.3G |
+
+- 下载来源：**HuggingFace Hub**（三个目录均含 `.cache/huggingface` 标记）
+- 对应 ModelScope 官方仓库：`Qwen/Qwen3-TTS-12Hz-1.7B-{CustomVoice,VoiceDesign,Base}`
+- 已核对 Base 权重与 ModelScope/HuggingFace 一致：
+  - `model.safetensors` SHA-256 `38fc7fc51c5e776e840414b6fd443962e9411b9654888fd7913e4da643cb857c`
+  - `speech_tokenizer/model.safetensors` SHA-256 `836b7b357f5ea43e889936a3709af68dfe3751881acefe4ecf0dbd30ba571258`
+
+### 6.3 1/2/3 worker 实测
+
+测试方式：设置 `tts_gpu_workers={"0":n,"1":n}`，调用 `/api/tts/load`，观察
+`/api/tts/status` 和 `nvidia-smi`，成功后用 `/api/tts/speak` 合成短文本。
+
+| 每 GPU worker | 总 worker | 加载结果 | 显存 / 说明 |
+|---|---:|---|---|
+| **1** | 2 | ✅ 10.1s | GPU0/1 约 12.4 / 12.6GB；合成 200，音频 6.08s |
+| **2** | 4 | ❌ 13.2s，503 OOM | 一个 worker 已占 11.90GB，第二个分配失败 |
+| **3** | 6 | ❌ 12.4s，503 OOM | 两个进程 8.09 / 7.92GB，第三个失败 |
+
+补充：之前用 3+3 跑小说 3000 字（规整空白后 2763 字，切 10 段）时，
+TTS 加载 11.9s 后 OOM，**并发/队列模拟没有开始**。
+
+### 6.4 原版限制
+
+- 24GB 卡实际可用约 23.8GB；两个全量 worker 约 24GB，必然 OOM
+- 想提高并发只能增加 worker，但内存不支持，所以单卡上限就是 1 个
+- 单条 `/api/tts/speak` 没有 max-batch；长文本或批量任务会长时间占用一个 worker
+- TTS ↔ 图像切换是整服务级别的，切换成本高
+
+## 7. 原版与量化版对比
 
 | 方案 | 每 GPU 1 个 | 每 GPU 2 个 | 每 GPU 4 并发 | 显存 |
 |---|---|---|---|---|
-| 当前 PyTorch worker | ✅ | ❌ OOM | ❌ | 约 12GB/worker |
+| 原版 PyTorch worker | ✅ | ❌ OOM | ❌ | 约 12GB/worker |
 | qwentts Q4 | ✅ | ✅ | ✅ | 3.4–5.5GB |
 | qwentts Q8 | ✅ | ✅ | ✅ | 6.1–6.9GB |
 
 PyTorch 实测：GPU0/1 各约 12.4/12.6GB，第二个 worker 加载到 11.9GB 时 OOM；
 3 个 worker 同样 OOM。量化方案是解决并发限制的直接路径。
 
-## 7. 接入建议
+## 8. 接入建议
 
 1. **优先采用 qwentts.cpp 的 `tts-server`**，而不是当前 `tts_service` 的 PyTorch worker：
    - 每个 GPU 跑一个 server，`--max-batch 2~4`
@@ -127,7 +172,7 @@ PyTorch 实测：GPU0/1 各约 12.4/12.6GB，第二个 worker 加载到 11.9GB �
    - 做听感 A/B（Q4 vs Q8 vs 当前 PyTorch）
    - 验证 3000 字长文本切块、batch 上限和显存峰值
 
-## 8. 测试产物
+## 9. 测试产物
 
 - 源码/构建：`/opt/vLLM/qwentts-test/qwentts.cpp/build/tts-server`
 - 模型：`/opt/vLLM/qwentts-test/models/`
