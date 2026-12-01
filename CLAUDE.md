@@ -153,7 +153,7 @@ HTTPS：`tlsutil.build_uvicorn_cmd()` 只在证书和私钥都存在时追加 `-
 
 - **部署路径是硬编码的**：`run.py` 的 `BASE_DIR`、`SERVICES` 的 cwd、`imagehub.service` 的 `WorkingDirectory` 都指向 `/opt/vLLM/imagehub`（小写），部署时 `run.py` 会以 `0_imagehub.py` 名称放置。本仓库签出目录为 `/opt/vLLM/ImageHub`，直接运行前需调整或建立同名路径
 - **默认后端以代码为准**：`_DEF_SETTINGS["backend"] = "direct"`。README 个别段落写「默认 comfyui」属于旧口径
-- **GPU 归属**：3.6 vLLM 使用宿主机 GPU2/3；图像服务通过 `CUDA_VISIBLE_DEVICES=0,1` 只看到 GPU0/1。`/api/gpu` 只上报宿主机 GPU2/3，改布局时注意这里
+- **GPU 归属**：3.6 vLLM 使用宿主机 GPU2/3；图像服务通过 `CUDA_VISIBLE_DEVICES=0,1` 只看到 GPU0/1。`/api/gpu` 上报宿主机全部 GPU0/1/2/3
 - **3090（sm_86）不支持 convrot 量化**（int8_convrot/w4a8），会触发 CUDA illegal memory access；只能用 GGUF/bf16
 - `qwen` 的 1536/2048 依赖 VAE tiling（服务默认 `QIMAGE_VAE_TILING=1`），否则 VAE 解码 OOM
 - 所有模型单边上限 2048，超限由服务端显式返回 400

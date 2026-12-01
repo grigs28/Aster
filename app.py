@@ -44,7 +44,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.9.1"          # ImageHub 版本号（1.9.1：TTS 每 GPU worker 数取消单卡上限）
+APP_VERSION = "1.9.2"          # ImageHub 版本号（1.9.2：GPU 状态显示全部 4 张卡）
 APP_BUILD = "2026-12-01"
 
 logger = logging.getLogger("imagehub")
@@ -2483,7 +2483,7 @@ def api_gpu():
         rows = []
         for line in out.split("\n"):
             parts = [x.strip() for x in line.split(",")]
-            if len(parts) >= 6 and int(parts[0]) in (2, 3):
+            if len(parts) >= 6:
                 rows.append({"index": int(parts[0]), "used": int(parts[1]), "total": int(parts[2]),
                              "power_draw": int(float(parts[3])), "power_limit": int(float(parts[4])),
                              "temp": int(parts[5])})
