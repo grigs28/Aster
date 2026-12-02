@@ -187,7 +187,35 @@ torchrun --nproc_per_node=1 cosyvoice/bin/train.py --train_engine torch_ddp \
 | `KeyError: 'instruct_token'` | 数据目录补 `instruct` 文件 |
 | parquet 相对路径找不到 | `examples/libritts/cosyvoice3/data` 软链到仓库 `data/` |
 
-### 3.8.1 实测验证结果
+### 3.8.1 MOSS-TTS 微调（实测跑通）
+
+```bash
+cd /opt/vLLM/moss-tts-test/MOSS-TTS   # 必须从仓库根运行
+# train_raw.jsonl 用绝对路径：{"audio":"/abs/path.wav","text":"...","language":"zh"}
+export MODEL_PATH=/opt/models/OpenMOSS/MOSS-TTS-Local-Transformer
+export CODEC_PATH=/opt/models/OpenMOSS/MOSS-Audio-Tokenizer   # ModelScope 下载到本地
+export RAW_JSONL=/abs/train_raw.jsonl
+export OUTPUT_DIR=/abs/output/test-sft
+export TRAIN_EXTRA_ARGS_STR="--per-device-batch-size 1 --gradient-accumulation-steps 1 \
+  --learning-rate 1e-5 --num-epochs 1 --mixed-precision bf16 \
+  --channelwise-loss-weight 1,32 --gradient-checkpointing"
+bash moss_tts_local/finetuning/run_train.sh
+```
+
+实测（3 条样本，1 epoch）：3 步 loss 4.99 → 4.81 → 4.96，产物 `output/test-sft/checkpoint-epoch-0`。
+
+踩坑：
+
+| 问题 | 修复 |
+|---|---|
+| HF 下载 audio tokenizer 卡住 | 改用 ModelScope `openmoss/MOSS-Audio-Tokenizer` 下到本地 |
+| jsonl 相对路径找不到文件 | 用绝对路径 |
+| AdamW 优化器状态 OOM | `sft.py` 改用 `transformers.optimization.Adafactor` |
+| 数据准备需从仓库根运行 | `cd MOSS-TTS` 后执行 `moss_tts_local/finetuning/run_train.sh` |
+
+IndexTTS2 仓库未提供训练/微调脚本（仅推理），微调需联系官方或自行实现。
+
+### 3.8.2 实测验证结果
 
 API 全流程自动化测试（`/tmp/test_tts_api.py`）：**20/20 通过**
 
