@@ -103,20 +103,25 @@ _load_lock = threading.Lock()
 
 
 def _ensure_loaded(model):
-    """单飞加载：确保只驻留一个模型，并发请求不会重复拉起 worker。"""
+    """单飞加载，且不驱逐其他驻留模型（切换模型需要 admin）。
+
+    返回 "ok" | "busy"（其他模型已驻留）| "fail"。
+    """
     if _alive(model):
-        return True
+        return "ok"
     with _load_lock:
         if _alive(model):
-            return True
-        _unload_all(except_model=model)
+            return "ok"
+        for m in WORKERS:
+            if m != model and _alive(m):
+                return "busy"
         if not _start_worker(model):
-            return False
+            return "fail"
         r = requests.post(_url(model, "/load"), timeout=TIMEOUT["load"])
         if r.status_code != 200:
-            return False
+            return "fail"
         _active["model"] = model
-        return True
+        return "ok"
 _active: dict = {"model": None}
 
 TIMEOUT = {"health": 5, "load": 900, "speak": 3600, "voices": 120, "train": 600}
@@ -240,7 +245,11 @@ def speak(req: dict):
     model = (req.get("model") or _active["model"] or "").strip()
     if model not in WORKERS:
         raise HTTPException(400, "请先 POST /api/load，或在请求里指定 model")
-    if not _ensure_loaded(model):
+    state = _ensure_loaded(model)
+    if state == "busy":
+        raise HTTPException(409, f"当前驻留的是 {_active['model']}，"
+                                 f"切换模型需要 admin 调用 /api/load")
+    if state != "ok":
         raise HTTPException(503, f"{model} 加载失败")
     try:
         r = requests.post(_url(model, "/speak"), json=req, timeout=TIMEOUT["speak"])
