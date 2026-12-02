@@ -1,0 +1,250 @@
+# TTS 多模型 API 调用说明
+
+> 网关：`http://127.0.0.1:5576`
+> 支持模型：CosyVoice3、IndexTTS2、MOSS-TTS（按参数 `model` 加载与调用）
+>
+> Qwen3-TTS 仍走旧 ImageHub 接口 `:5569`，不在此网关内。VoiceHub 的「Qwen3-TTS · ImageHub」模式即旧接口；「多模型网关」模式接本网关。
+
+## 1. 架构
+
+```
+客户端 → 网关 :5576
+            ├── cosyvoice3 worker :5580  (conda: cosyvoice)
+            ├── indextts2 worker :5581  (/opt/vLLM/indextts-test/.venv)
+            └── moss       worker :5582  (conda: moss-tts)
+```
+
+三个模型依赖不同的 torch 版本，各自跑在独立环境里；网关只做进程管理和转发。
+
+- 模型目录（按 `/opt/models/<厂商>/<模型>` 规范）：
+  - `/opt/models/FunAudioLLM/Fun-CosyVoice3-0.5B`
+  - `/opt/models/IndexTeam/IndexTTS-2`
+  - `/opt/models/OpenMOSS/MOSS-TTS-Local-Transformer`
+- 音色库：`/opt/vLLM/imagehub/tts_voices/<voice_id>/`（`ref.wav` + `meta.json`），三个模型共享
+
+## 2. 模型对比（RTX 3090 24GB 实测）
+
+| 模型 | 参数量 | 加载显存 | 280 字 RTF | 2841 字 RTF | 2841 字耗时 | 24G 可跑 |
+|---|---:|---:|---:|---:|---:|---:|
+| **cosyvoice3** | 0.5B | 3.8G | 0.371 | 0.379 | 239s | 5 个 |
+| **indextts2** | 1.5B | 8.1G | 0.713 | 0.696 | 377s | 2 个 |
+| **moss** | 1.7B | 13.4G | 1.314 | 1.393 | 1367s | 1 个 |
+| qwen3-tts（现用） | 1.7B×3 | 12.4G | — | 1.180 | 1158s | 1 个 |
+
+RTF = 生成耗时 / 音频时长，越低越快。
+
+## 3. 接口
+
+### 3.1 健康检查
+
+```bash
+curl http://127.0.0.1:5576/health
+# {"ok":true,"active":"cosyvoice3","workers":{"cosyvoice3":true,...}}
+```
+
+### 3.2 模型列表
+
+```bash
+curl http://127.0.0.1:5576/api/models
+```
+
+返回每个 worker 的运行/加载状态、显存占用。
+
+### 3.3 加载模型（按参数）
+
+```bash
+curl -X POST http://127.0.0.1:5576/api/load \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"cosyvoice3"}'
+```
+
+- `model`：`cosyvoice3` | `indextts2` | `moss`
+- 会先卸载其他已加载模型（24G 卡同时只驻留一个）
+- 返回 `load_s`（加载耗时）和 `mem`（显存）
+
+### 3.4 合成语音
+
+```bash
+curl -X POST http://127.0.0.1:5576/api/speak \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"cosyvoice3","text":"你好，这是测试。","language":"auto"}' \
+  -o out.wav
+```
+
+参数：
+
+| 字段 | 说明 | 适用模型 |
+|---|---|---|
+| `model` | 省略则用当前已加载模型 | 全部 |
+| `text` | 要合成的文本 | 全部 |
+| `language` | `auto` / `chinese` / `english` / `French` 等 | 全部 |
+| `voice_id` | 克隆音色 ID（/api/voices/clone 返回） | 全部 |
+| `speaker` | 预设音色（当前 worker 使用默认参考音色） | cosyvoice3 |
+| `instruct` | 风格/情绪指令，如“请用广东话表达” | cosyvoice3（instruct2）；indextts2（emo_text） |
+| `speed` | 语速 | cosyvoice3 |
+| `emo_audio` | 情感参考音频路径 | indextts2 |
+| `emo_alpha` | 情感强度 0~1 | indextts2 |
+| `max_text_tokens_per_segment` | 分段上限 | indextts2 |
+| `tokens` | 精确时长控制（预留） | moss |
+
+响应头携带：
+
+- `X-Audio-Seconds`：音频时长
+- `X-Elapsed`：生成耗时
+- `X-RTF`：实时率
+- `X-Sample-Rate`：采样率
+
+### 3.5 克隆音色
+
+```bash
+curl -X POST http://127.0.0.1:5576/api/voices/clone \
+  -F 'file=@ref.wav' -F 'name=我的音色' -F 'ref_text=参考音频的文字'
+# {"ok":true,"id":"v_xxx","duration":6.1,...}
+```
+
+之后在 `/api/speak` 里传 `"voice_id": "v_xxx"` 即可用该音色。
+
+### 3.6 设计音色（文字描述生成声音）
+
+```bash
+curl -X POST http://127.0.0.1:5576/api/voices/design \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"cosyvoice3","description":"年轻女性，温柔，语速偏慢","text":"你好，这是设计出来的声音。"}'
+```
+
+- 仅 **cosyvoice3** 支持（instruct2）
+- 返回 `voice_id`，后续可直接用
+- indextts2 / moss 返回 501（没有独立设计模型）
+
+### 3.7 音色列表 / 删除
+
+```bash
+curl http://127.0.0.1:5576/api/voices
+curl -X DELETE http://127.0.0.1:5576/api/voices/v_xxx
+```
+
+### 3.8 训练
+
+```bash
+curl -X POST http://127.0.0.1:5576/api/train \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"cosyvoice3","dataset_dir":"/path/to/data","name":"my-ft"}'
+```
+
+worker 的 `/train` 目前返回 501（训练不在常驻 worker 里跑）。CosyVoice3 微调已实测跑通，
+流程如下（测试目录 `/opt/vLLM/cosyvoice-test/CosyVoice`）：
+
+```bash
+# 1. 准备 Kaldi 风格数据：data/train-clean-100/
+#    wav.scp  text  utt2spk  spk2utt  instruct
+#    （instruct 是 CosyVoice3 必需字段，格式 "You are a helpful assistant. ...<|endofprompt|>"）
+# 2. 提取特征
+python tools/extract_embedding.py    --dir data/train-clean-100 --onnx_path $M/campplus.onnx
+python tools/extract_speech_token.py --dir data/train-clean-100 --onnx_path $M/speech_tokenizer_v3.onnx
+# 3. 生成 parquet
+mkdir -p data/train-clean-100/parquet
+python tools/make_parquet_list.py --src_dir data/train-clean-100 --des_dir data/train-clean-100/parquet
+# 4. 训练（conf/cosyvoice3.yaml 里 max_epoch 可改小便于验证）
+export PYTHONPATH=/opt/vLLM/cosyvoice-test/CosyVoice:/opt/vLLM/cosyvoice-test/CosyVoice/third_party/Matcha-TTS
+torchrun --nproc_per_node=1 cosyvoice/bin/train.py --train_engine torch_ddp \
+  --config conf/cosyvoice3.yaml \
+  --train_data data/train-clean-100/parquet/data.list \
+  --cv_data data/train-clean-100/parquet/data.list \
+  --qwen_pretrain_path $M/CosyVoice-BlankEN --onnx_path $M \
+  --checkpoint $M/llm.pt --model llm --model_dir exp/test-ft \
+  --use_amp --num_workers 2 --prefetch 4
+```
+
+实测（3 条 6 秒样本，1 epoch）：CV loss 2.84 / acc 0.278，产物 `exp/test-ft/epoch_0_whole.pt`（1.9G）。
+
+训练过程中处理的兼容问题（均已在生产修复）：
+
+| 问题 | 修复 |
+|---|---|
+| `ModuleNotFoundError: cosyvoice` | 设 `PYTHONPATH` 指向仓库根 |
+| `No module named 'deepspeed' / 'tensorboard'` | pip 安装 |
+| `matcha.utils.audio.mel_spectrogram` 不存在 | 新增兼容层 `matcha/utils/audio.py` |
+| `info_dict['tag']` KeyError | `train.py` 初始化时补 `tag` |
+| `librosa.filters.mel` 位置参数报错 | 改关键字参数调用 |
+| `KeyError: 'instruct_token'` | 数据目录补 `instruct` 文件 |
+| parquet 相对路径找不到 | `examples/libritts/cosyvoice3/data` 软链到仓库 `data/` |
+
+### 3.8.1 实测验证结果
+
+API 全流程自动化测试（`/tmp/test_tts_api.py`）：**20/20 通过**
+
+| 模型 | load | speak | clone | clone+speak | instruct/emo | voices | train |
+|---|---|---|---|---|---|---|---|
+| cosyvoice3 | ✅ 10.9s / 3771MiB | ✅ RTF 0.67 | ✅ | ✅ RTF 0.54 | ✅ design → speak RTF 0.53 | ✅ | 501（见上） |
+| indextts2 | ✅ 18.2s / 6092MiB | ✅ RTF 1.25 | ✅ | ✅ RTF 0.92 | ✅ RTF 1.95 | ✅ | 501（见上） |
+| moss | ✅ 9.0s / 14321MiB | ✅ RTF 1.57 | ✅ | ✅ RTF 1.44 | — | ✅ | 501（见上） |
+
+clone = 上传参考音频注册音色；design 仅 cosyvoice3 支持（instruct2 生成样本存为音色）。
+
+## 3.9 VoiceHub 客户端接入
+
+VoiceHub 的 TTS 模式：
+
+| 模式 | 地址 | 模型 | 说明 |
+|---|---|---|---|
+| `imagehub` | `VOICEHUB_IMAGEHUB_URL`（默认 `https://192.168.0.70:5569`） | Qwen3-TTS | 旧 ImageHub 接口，批量 `/api/tts/batch` |
+| `gateway` | 配置项 `tts.gateway_url`（默认 `http://192.168.0.70:5576`） | `cosyvoice3` / `indextts2` / `moss` | 本网关，单条 `/api/speak`，串行生成 |
+
+VoiceHub UI 中：
+
+- TTS Mode 选「多模型网关 · 70:5576」
+- TTS Gateway URL：默认 `http://192.168.0.70:5576`
+- TTS Model：CosyVoice3 / IndexTTS2 / MOSS-TTS
+
+网关模式说明：
+
+- 首次合成会调用 `/api/load`，按 `tts.model` 加载对应 worker
+- 同一时间只驻留一个模型；切换模型会卸载其他 worker
+- 克隆音色通过 `/api/voices/clone` 注册；设计音色仅 `cosyvoice3` 支持
+- 当前 VoiceHub 网关批量按分段串行调用 `/api/speak`，不使用旧 `/api/tts/batch`
+
+## 4. 启动方式
+
+```bash
+# 网关（常驻）
+cd /opt/vLLM/imagehub
+setsid nohup /opt/conda3/envs/imagegen/bin/python -m tts_multi.gateway --port 5576 \
+  > /tmp/tts_gateway.log 2>&1 &
+
+# worker 由网关按需拉起，日志：/tmp/tts_cosyvoice3.log 等
+```
+
+## 5. 错误码
+
+| 状态 | 含义 |
+|---|---|
+| 400 | 参数错误（model 不存在、缺 text 等） |
+| 501 | 该模型不支持该功能（如 design / train） |
+| 503 | worker 未运行或加载失败 |
+| 504 | 推理超时 |
+
+## 6. 调用示例（Python）
+
+```python
+import requests
+
+B = "http://127.0.0.1:5576"
+
+# 1. 加载
+requests.post(f"{B}/api/load", json={"model": "cosyvoice3"}).raise_for_status()
+
+# 2. 克隆音色
+with open("ref.wav", "rb") as f:
+    vid = requests.post(f"{B}/api/voices/clone",
+                        files={"file": f},
+                        data={"name": "旁白", "ref_text": "参考文字"}).json()["id"]
+
+# 3. 合成
+r = requests.post(f"{B}/api/speak", json={
+    "model": "cosyvoice3",
+    "text": "这是一段使用克隆音色合成的测试。",
+    "voice_id": vid,
+})
+open("out.wav", "wb").write(r.content)
+print(r.headers.get("X-RTF"))
+```
