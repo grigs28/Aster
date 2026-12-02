@@ -9,6 +9,7 @@ import hashlib
 import os
 import sqlite3
 import subprocess
+import threading
 import time
 
 import requests
@@ -98,6 +99,24 @@ def require_admin(request: Request):
 
 
 _procs = {}
+_load_lock = threading.Lock()
+
+
+def _ensure_loaded(model):
+    """单飞加载：确保只驻留一个模型，并发请求不会重复拉起 worker。"""
+    if _alive(model):
+        return True
+    with _load_lock:
+        if _alive(model):
+            return True
+        _unload_all(except_model=model)
+        if not _start_worker(model):
+            return False
+        r = requests.post(_url(model, "/load"), timeout=TIMEOUT["load"])
+        if r.status_code != 200:
+            return False
+        _active["model"] = model
+        return True
 _active: dict = {"model": None}
 
 TIMEOUT = {"health": 5, "load": 900, "speak": 3600, "voices": 120, "train": 600}
@@ -221,13 +240,8 @@ def speak(req: dict):
     model = (req.get("model") or _active["model"] or "").strip()
     if model not in WORKERS:
         raise HTTPException(400, "请先 POST /api/load，或在请求里指定 model")
-    if not _alive(model):
-        if not _start_worker(model):
-            raise HTTPException(503, f"{model} worker 启动失败")
-        r = requests.post(_url(model, "/load"), timeout=TIMEOUT["load"])
-        if r.status_code != 200:
-            raise HTTPException(503, r.text[:200])
-        _active["model"] = model
+    if not _ensure_loaded(model):
+        raise HTTPException(503, f"{model} 加载失败")
     try:
         r = requests.post(_url(model, "/speak"), json=req, timeout=TIMEOUT["speak"])
     except requests.Timeout:
