@@ -14,6 +14,9 @@ sys.path.append("/opt/vLLM/cosyvoice-test/CosyVoice")
 sys.path.append("/opt/vLLM/cosyvoice-test/CosyVoice/third_party/Matcha-TTS")
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
+import io
+
+import soundfile as sf
 import uvicorn
 from fastapi import FastAPI, HTTPException, UploadFile, File, Form
 from fastapi.responses import Response
@@ -45,6 +48,19 @@ def _get_model():
     if _state["model"] is None:
         raise HTTPException(503, "模型未加载，请先 POST /load")
     return _state["model"]
+
+
+def _validate_audio(data):
+    if len(data) > 20 * 1024 * 1024:
+        raise HTTPException(400, "音频文件超过 20MB")
+    try:
+        info = sf.info(io.BytesIO(data))
+    except Exception:
+        raise HTTPException(400, "无法解析音频文件")
+    if info.frames <= 0 or info.samplerate <= 0:
+        raise HTTPException(400, "无效音频文件")
+    if info.frames / info.samplerate > 60:
+        raise HTTPException(400, "参考音频不能超过 60 秒")
 
 
 def _synth(m, text, ref_wav, prompt_text, instruct, speed):
@@ -99,7 +115,10 @@ def speak(req: SpeakReq):
     m = _get_model()
     ref_wav, prompt_text = DEFAULT_REF, DEFAULT_PROMPT_TEXT
     if req.voice_id:
-        v = load_voice(req.voice_id)
+        try:
+            v = load_voice(req.voice_id)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
         ref_wav = v["ref_wav"]
         prompt_text = "You are a helpful assistant.<|endofprompt|>" + (v.get("ref_text") or "")
     with _lock:
@@ -121,6 +140,7 @@ def speak(req: SpeakReq):
 async def clone(file: UploadFile = File(...), name: str = Form(""),
                 ref_text: str = Form("")):
     data = await file.read()
+    _validate_audio(data)
     meta = save_voice(data, name=name, ref_text=ref_text, kind="clone")
     return {"ok": True, **meta}
 

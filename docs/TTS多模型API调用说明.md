@@ -35,6 +35,17 @@ RTF = 生成耗时 / 音频时长，越低越快。
 
 ## 3. 接口
 
+### 3.0 鉴权
+
+所有 `/api/*` 需要 API Key（`/health` 免鉴权）：
+
+```bash
+curl -H 'X-Api-Key: <key>' http://127.0.0.1:5576/api/models
+# 或 ?apikey=<key>
+```
+
+Key 通过 systemd 环境变量 `TTS_GATEWAY_KEY` 配置；未配置时网关拒绝所有 `/api/*`（503）。
+
 ### 3.1 健康检查
 
 ```bash
@@ -198,6 +209,7 @@ VoiceHub UI 中：
 
 网关模式说明：
 
+- 请求需带 `X-Api-Key`（或 `?apikey=`），Key 与 systemd 的 `TTS_GATEWAY_KEY` 一致；VoiceHub 侧需配置 `tts.gateway_key`
 - 首次合成会调用 `/api/load`，按 `tts.model` 加载对应 worker
 - 同一时间只驻留一个模型；切换模型会卸载其他 worker
 - 克隆音色通过 `/api/voices/clone` 注册；设计音色仅 `cosyvoice3` 支持
@@ -206,12 +218,30 @@ VoiceHub UI 中：
 ## 4. 启动方式
 
 ```bash
-# 网关（常驻）
-cd /opt/vLLM/imagehub
-setsid nohup /opt/conda3/envs/imagegen/bin/python -m tts_multi.gateway --port 5576 \
-  > /tmp/tts_gateway.log 2>&1 &
+# 网关（systemd，开机自启）
+systemctl enable --now tts-multi
+# 查看状态/日志
+systemctl status tts-multi
+journalctl -u tts-multi -f
 
-# worker 由网关按需拉起，日志：/tmp/tts_cosyvoice3.log 等
+# Worker 由网关按需拉起，日志：/tmp/tts_cosyvoice3.log 等
+```
+
+### 4.1 生成文件与清理
+
+| 接口 | 文件去向 | 清理 |
+|---|---|---|
+| `/api/speak`（cosyvoice3 / moss） | 字节流直接返回，不落盘 | — |
+| `/api/speak`（indextts2） | `/opt/vLLM/tts_out/idx_<uuid>.wav` | 响应后立即删除 |
+| `/api/voices/clone`、`/design` | `/opt/vLLM/imagehub/tts_voices/<voice_id>/ref.wav` | 持久（音色库） |
+| `/api/train` | 训练目录 `exp/` | 手动管理 |
+
+兜底清理：systemd timer `tts-multi-cleanup.timer` 每天 00:09 执行，
+删除 `/opt/vLLM/tts_out/` 中超过 24 小时的文件，以及无 `meta.json` 的孤儿音色目录。
+
+```bash
+systemctl list-timers tts-multi-cleanup.timer
+systemctl start tts-multi-cleanup.service   # 手动触发
 ```
 
 ## 5. 错误码

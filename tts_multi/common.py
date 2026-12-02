@@ -1,18 +1,28 @@
 """公共工具：音色库、音频时长、显存查询。"""
 import json
 import os
+import re
 import subprocess
 import time
 import uuid
 import wave
 
 VOICES_DIR = os.environ.get("TTS_VOICES_DIR", "/opt/vLLM/imagehub/tts_voices")
-if not os.path.isdir(VOICES_DIR):
-    try:
-        os.makedirs(VOICES_DIR, exist_ok=True)
-    except PermissionError:
-        VOICES_DIR = "/tmp/tts_voices"
-        os.makedirs(VOICES_DIR, exist_ok=True)
+os.makedirs(VOICES_DIR, mode=0o700, exist_ok=True)
+
+VOICE_ID_RE = re.compile(r"^v_[a-f0-9]{16}$")
+MAX_CLONE_BYTES = 20 * 1024 * 1024
+
+
+def check_voice_id(voice_id):
+    """严格校验 voice_id 并返回安全的绝对目录（防路径遍历）。"""
+    if not isinstance(voice_id, str) or not VOICE_ID_RE.match(voice_id):
+        raise ValueError("invalid voice_id")
+    base = os.path.realpath(VOICES_DIR)
+    d = os.path.realpath(os.path.join(base, voice_id))
+    if os.path.commonpath([base, d]) != base or d == base:
+        raise ValueError("invalid voice_id")
+    return d
 
 
 def wav_bytes(wav, sr):
@@ -51,10 +61,12 @@ def wav_duration(path):
 
 
 def voice_dir(voice_id):
-    return os.path.join(VOICES_DIR, voice_id)
+    return check_voice_id(voice_id)
 
 
 def save_voice(wav_bytes, name="", ref_text="", description="", kind="clone", duration=None):
+    if len(wav_bytes) > MAX_CLONE_BYTES:
+        raise ValueError("音频文件超过 20MB")
     voice_id = "v_" + uuid.uuid4().hex[:16]
     d = voice_dir(voice_id)
     os.makedirs(d, exist_ok=True)

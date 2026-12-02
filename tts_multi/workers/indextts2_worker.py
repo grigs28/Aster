@@ -13,9 +13,13 @@ import uuid
 sys.path.insert(0, "/opt/vLLM/indextts-test/index-tts")
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
+import io
+
+import soundfile as sf
 import uvicorn
 from fastapi import FastAPI, HTTPException, UploadFile, File, Form
 from fastapi.responses import FileResponse, Response
+from starlette.background import BackgroundTask
 from pydantic import BaseModel
 
 from tts_multi.common import (gpu_mem, save_voice, load_voice, list_voices,
@@ -40,6 +44,26 @@ class SpeakReq(BaseModel):
     emo_audio: str = ""
     emo_alpha: float = 1.0
     max_text_tokens_per_segment: int = 120
+
+
+def _cleanup(path):
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+
+
+def _validate_audio(data):
+    if len(data) > 20 * 1024 * 1024:
+        raise HTTPException(400, "音频文件超过 20MB")
+    try:
+        info = sf.info(io.BytesIO(data))
+    except Exception:
+        raise HTTPException(400, "无法解析音频文件")
+    if info.frames <= 0 or info.samplerate <= 0:
+        raise HTTPException(400, "无效音频文件")
+    if info.frames / info.samplerate > 60:
+        raise HTTPException(400, "参考音频不能超过 60 秒")
 
 
 def _get_model():
@@ -81,14 +105,19 @@ def unload():
 @app.post("/speak")
 def speak(req: SpeakReq):
     m = _get_model()
+    if req.emo_audio:
+        raise HTTPException(400, "emo_audio 已禁用，请用 voice_id 或 instruct")
     ref = DEFAULT_REF
     if req.voice_id:
-        ref = load_voice(req.voice_id)["ref_wav"]
+        try:
+            ref = load_voice(req.voice_id)["ref_wav"]
+        except ValueError as e:
+            raise HTTPException(400, str(e))
     out = os.path.join(OUT_DIR, "idx_" + uuid.uuid4().hex + ".wav")
     with _lock:
         t0 = time.time()
         m.infer(ref, req.text, output_path=out,
-                emo_audio_prompt=req.emo_audio or None,
+                emo_audio_prompt=None,
                 emo_alpha=req.emo_alpha,
                 use_emo_text=bool(req.instruct),
                 emo_text=req.instruct or None,
@@ -98,6 +127,7 @@ def speak(req: SpeakReq):
     print(f"speak chars={len(req.text)} audio={dur:.2f}s wall={dt:.2f}s "
           f"rtf={dt/dur:.3f}", flush=True)
     return FileResponse(out, media_type="audio/wav",
+                        background=BackgroundTask(_cleanup, out),
                         headers={"X-Audio-Seconds": str(dur),
                                  "X-Elapsed": str(round(dt, 3)),
                                  "X-RTF": str(round(dt / dur, 4)) if dur else "0"})
@@ -107,6 +137,7 @@ def speak(req: SpeakReq):
 async def clone(file: UploadFile = File(...), name: str = Form(""),
                 ref_text: str = Form("")):
     data = await file.read()
+    _validate_audio(data)
     meta = save_voice(data, name=name, ref_text=ref_text, kind="clone")
     return {"ok": True, **meta}
 

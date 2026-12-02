@@ -11,7 +11,8 @@ import time
 
 import requests
 import uvicorn
-from fastapi import FastAPI, HTTPException, UploadFile, File, Form
+from fastapi import (Depends, FastAPI, HTTPException, Request,
+                      UploadFile, File, Form)
 from fastapi.responses import JSONResponse, Response
 
 BASE = os.path.dirname(os.path.abspath(__file__))
@@ -39,6 +40,18 @@ WORKERS = {
 }
 
 app = FastAPI(title="TTS Multi Gateway")
+GATEWAY_KEY = os.environ.get("TTS_GATEWAY_KEY", "").strip()
+
+
+def require_key(request: Request):
+    """所有 /api/* 必须带 X-Api-Key 或 ?apikey=；未配置密钥时拒绝服务。"""
+    if not GATEWAY_KEY:
+        raise HTTPException(503, "网关未配置 TTS_GATEWAY_KEY")
+    key = request.headers.get("x-api-key") or request.query_params.get("apikey")
+    if key != GATEWAY_KEY:
+        raise HTTPException(401, "需要 API Key")
+
+
 _procs = {}
 _active: dict = {"model": None}
 
@@ -111,7 +124,7 @@ def health():
             "workers": {m: _alive(m) for m in WORKERS}}
 
 
-@app.get("/api/models")
+@app.get("/api/models", dependencies=[Depends(require_key)])
 def models():
     out = {}
     for m, w in WORKERS.items():
@@ -128,7 +141,7 @@ def models():
     return {"ok": True, "active": _active["model"], "models": out}
 
 
-@app.post("/api/load")
+@app.post("/api/load", dependencies=[Depends(require_key)])
 def load(req: dict):
     model = (req.get("model") or "").strip()
     if model not in WORKERS:
@@ -146,7 +159,7 @@ def load(req: dict):
     return r.json()
 
 
-@app.post("/api/unload")
+@app.post("/api/unload", dependencies=[Depends(require_key)])
 def unload(req: dict | None = None):
     model = (req or {}).get("model") or _active["model"]
     if model and model in WORKERS and _alive(model):
@@ -158,7 +171,7 @@ def unload(req: dict | None = None):
     return {"ok": True}
 
 
-@app.post("/api/speak")
+@app.post("/api/speak", dependencies=[Depends(require_key)])
 def speak(req: dict):
     model = (req.get("model") or _active["model"] or "").strip()
     if model not in WORKERS:
@@ -176,7 +189,7 @@ def speak(req: dict):
     return Response(content=r.content, media_type="audio/wav", headers=headers)
 
 
-@app.post("/api/voices/clone")
+@app.post("/api/voices/clone", dependencies=[Depends(require_key)])
 async def clone(file: UploadFile = File(...), name: str = Form(""),
                 ref_text: str = Form(""), model: str = Form("")):
     m = (model or _active["model"] or "").strip()
@@ -191,7 +204,7 @@ async def clone(file: UploadFile = File(...), name: str = Form(""),
     return JSONResponse(r.json(), status_code=r.status_code)
 
 
-@app.post("/api/voices/design")
+@app.post("/api/voices/design", dependencies=[Depends(require_key)])
 def design(req: dict):
     m = (req.get("model") or _active["model"] or "").strip()
     if m not in WORKERS:
@@ -202,7 +215,7 @@ def design(req: dict):
     return JSONResponse(r.json(), status_code=r.status_code)
 
 
-@app.get("/api/voices")
+@app.get("/api/voices", dependencies=[Depends(require_key)])
 def voices():
     m = _active["model"]
     if not m:
@@ -217,7 +230,7 @@ def voices():
     return JSONResponse(r.json(), status_code=r.status_code)
 
 
-@app.post("/api/train")
+@app.post("/api/train", dependencies=[Depends(require_key)])
 def train(req: dict):
     m = (req.get("model") or _active["model"] or "").strip()
     if m not in WORKERS:

@@ -13,6 +13,9 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
+import io
+
+import soundfile as sf
 import uvicorn
 from fastapi import FastAPI, HTTPException, UploadFile, File, Form
 from fastapi.responses import Response
@@ -37,6 +40,19 @@ class SpeakReq(BaseModel):
     voice_id: str = ""
     instruct: str = ""
     tokens: int = 0
+
+
+def _validate_audio(data):
+    if len(data) > 20 * 1024 * 1024:
+        raise HTTPException(400, "音频文件超过 20MB")
+    try:
+        info = sf.info(io.BytesIO(data))
+    except Exception:
+        raise HTTPException(400, "无法解析音频文件")
+    if info.frames <= 0 or info.samplerate <= 0:
+        raise HTTPException(400, "无效音频文件")
+    if info.frames / info.samplerate > 60:
+        raise HTTPException(400, "参考音频不能超过 60 秒")
 
 
 def _get_pair():
@@ -93,7 +109,10 @@ def speak(req: SpeakReq):
     import torchaudio
     ref = DEFAULT_REF
     if req.voice_id:
-        ref = load_voice(req.voice_id)["ref_wav"]
+        try:
+            ref = load_voice(req.voice_id)["ref_wav"]
+        except ValueError as e:
+            raise HTTPException(400, str(e))
     lang = None if req.language in ("", "auto") else req.language
     msg = processor.build_user_message(text=req.text, language=lang,
                                        reference=[ref])
@@ -132,6 +151,7 @@ def speak(req: SpeakReq):
 async def clone(file: UploadFile = File(...), name: str = Form(""),
                 ref_text: str = Form("")):
     data = await file.read()
+    _validate_audio(data)
     meta = save_voice(data, name=name, ref_text=ref_text, kind="clone")
     return {"ok": True, **meta}
 
