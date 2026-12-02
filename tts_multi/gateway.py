@@ -5,7 +5,9 @@
   /opt/conda3/envs/imagegen/bin/python -m tts_multi.gateway --port 5576
 """
 import argparse
+import hashlib
 import os
+import sqlite3
 import subprocess
 import time
 
@@ -41,15 +43,39 @@ WORKERS = {
 
 app = FastAPI(title="TTS Multi Gateway")
 GATEWAY_KEY = os.environ.get("TTS_GATEWAY_KEY", "").strip()
+IMAGEHUB_DB = os.environ.get("IMAGEHUB_DB", "/opt/vLLM/imagehub/imagehub.db")
+
+
+def _imagehub_key_valid(raw):
+    """复用 ImageHub 的 API Key（api_keys 表，enabled=1）。"""
+    if not raw:
+        return False
+    h = hashlib.sha256(raw.encode()).hexdigest()
+    try:
+        con = sqlite3.connect(f"file:{IMAGEHUB_DB}?mode=ro", uri=True, timeout=2)
+        try:
+            row = con.execute(
+                "SELECT enabled FROM api_keys WHERE key_hash=?", (h,)).fetchone()
+        finally:
+            con.close()
+        return bool(row and row[0])
+    except Exception:
+        return False
 
 
 def require_key(request: Request):
-    """所有 /api/* 必须带 X-Api-Key 或 ?apikey=；未配置密钥时拒绝服务。"""
-    if not GATEWAY_KEY:
-        raise HTTPException(503, "网关未配置 TTS_GATEWAY_KEY")
-    key = request.headers.get("x-api-key") or request.query_params.get("apikey")
-    if key != GATEWAY_KEY:
-        raise HTTPException(401, "需要 API Key")
+    """所有 /api/* 需要 ImageHub API Key（也兼容 TTS_GATEWAY_KEY）。"""
+    key = (request.headers.get("x-api-key")
+           or request.query_params.get("apikey") or "")
+    if not key:
+        auth = request.headers.get("authorization", "")
+        if auth.lower().startswith("bearer "):
+            key = auth[7:].strip()
+    if GATEWAY_KEY and key == GATEWAY_KEY:
+        return
+    if _imagehub_key_valid(key):
+        return
+    raise HTTPException(401, "API Key 无效")
 
 
 _procs = {}

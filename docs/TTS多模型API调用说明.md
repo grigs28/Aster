@@ -37,14 +37,15 @@ RTF = 生成耗时 / 音频时长，越低越快。
 
 ### 3.0 鉴权
 
-所有 `/api/*` 需要 API Key（`/health` 免鉴权）：
+所有 `/api/*` 复用 **ImageHub 的 API Key**（管理页「API Key」里生成的那些，`enabled=1` 有效）：
 
 ```bash
-curl -H 'X-Api-Key: <key>' http://127.0.0.1:5576/api/models
-# 或 ?apikey=<key>
+curl -H 'X-Api-Key: ih-...' http://127.0.0.1:5576/api/models
+# 或 ?apikey=ih-... ，或 Authorization: Bearer ih-...
 ```
 
-Key 通过 systemd 环境变量 `TTS_GATEWAY_KEY` 配置；未配置时网关拒绝所有 `/api/*`（503）。
+网关直接读 `imagehub.db` 的 `api_keys` 表校验（sha256），所以在 UI 里生成的 Key 拿来即用。
+`/health` 免鉴权；也兼容可选的 `TTS_GATEWAY_KEY`。
 
 ### 3.1 健康检查
 
@@ -209,7 +210,7 @@ VoiceHub UI 中：
 
 网关模式说明：
 
-- 请求需带 `X-Api-Key`（或 `?apikey=`），Key 与 systemd 的 `TTS_GATEWAY_KEY` 一致；VoiceHub 侧需配置 `tts.gateway_key`
+- 请求需带 `X-Api-Key`（或 `?apikey=`），直接使用 ImageHub UI 里生成的 API Key；VoiceHub 侧配置 `tts.gateway_key` 填同一个 Key
 - 首次合成会调用 `/api/load`，按 `tts.model` 加载对应 worker
 - 同一时间只驻留一个模型；切换模型会卸载其他 worker
 - 克隆音色通过 `/api/voices/clone` 注册；设计音色仅 `cosyvoice3` 支持
