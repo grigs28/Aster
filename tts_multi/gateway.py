@@ -46,36 +46,55 @@ GATEWAY_KEY = os.environ.get("TTS_GATEWAY_KEY", "").strip()
 IMAGEHUB_DB = os.environ.get("IMAGEHUB_DB", "/opt/vLLM/imagehub/imagehub.db")
 
 
-def _imagehub_key_valid(raw):
-    """复用 ImageHub 的 API Key（api_keys 表，enabled=1）。"""
+def _key_role(raw):
+    """返回 ImageHub API Key 的角色（enabled=1 才有效），否则 None。"""
     if not raw:
-        return False
+        return None
     h = hashlib.sha256(raw.encode()).hexdigest()
     try:
         con = sqlite3.connect(f"file:{IMAGEHUB_DB}?mode=ro", uri=True, timeout=2)
         try:
             row = con.execute(
-                "SELECT enabled FROM api_keys WHERE key_hash=?", (h,)).fetchone()
+                "SELECT enabled, role FROM api_keys WHERE key_hash=?", (h,)).fetchone()
         finally:
             con.close()
-        return bool(row and row[0])
+        if row and row[0]:
+            return (row[1] or "user").lower()
     except Exception:
-        return False
+        pass
+    return None
 
 
-def require_key(request: Request):
-    """所有 /api/* 需要 ImageHub API Key（也兼容 TTS_GATEWAY_KEY）。"""
+def _request_key(request: Request):
     key = (request.headers.get("x-api-key")
            or request.query_params.get("apikey") or "")
     if not key:
         auth = request.headers.get("authorization", "")
         if auth.lower().startswith("bearer "):
             key = auth[7:].strip()
+    return key
+
+
+def require_key(request: Request):
+    """生成类接口：任意有效 ImageHub Key 或 TTS_GATEWAY_KEY。"""
+    key = _request_key(request)
     if GATEWAY_KEY and key == GATEWAY_KEY:
         return
-    if _imagehub_key_valid(key):
+    if _key_role(key):
         return
     raise HTTPException(401, "API Key 无效")
+
+
+def require_admin(request: Request):
+    """管理类接口（load/unload/train）：admin Key 或 TTS_GATEWAY_KEY。"""
+    key = _request_key(request)
+    if GATEWAY_KEY and key == GATEWAY_KEY:
+        return
+    role = _key_role(key)
+    if not role:
+        raise HTTPException(401, "API Key 无效")
+    if role != "admin":
+        raise HTTPException(403, "需要 admin 权限")
 
 
 _procs = {}
@@ -167,7 +186,7 @@ def models():
     return {"ok": True, "active": _active["model"], "models": out}
 
 
-@app.post("/api/load", dependencies=[Depends(require_key)])
+@app.post("/api/load", dependencies=[Depends(require_admin)])
 def load(req: dict):
     model = (req.get("model") or "").strip()
     if model not in WORKERS:
@@ -185,7 +204,7 @@ def load(req: dict):
     return r.json()
 
 
-@app.post("/api/unload", dependencies=[Depends(require_key)])
+@app.post("/api/unload", dependencies=[Depends(require_admin)])
 def unload(req: dict | None = None):
     model = (req or {}).get("model") or _active["model"]
     if model and model in WORKERS and _alive(model):
@@ -203,7 +222,12 @@ def speak(req: dict):
     if model not in WORKERS:
         raise HTTPException(400, "请先 POST /api/load，或在请求里指定 model")
     if not _alive(model):
-        raise HTTPException(503, f"{model} 未运行，请先 /api/load")
+        if not _start_worker(model):
+            raise HTTPException(503, f"{model} worker 启动失败")
+        r = requests.post(_url(model, "/load"), timeout=TIMEOUT["load"])
+        if r.status_code != 200:
+            raise HTTPException(503, r.text[:200])
+        _active["model"] = model
     try:
         r = requests.post(_url(model, "/speak"), json=req, timeout=TIMEOUT["speak"])
     except requests.Timeout:
@@ -256,7 +280,7 @@ def voices():
     return JSONResponse(r.json(), status_code=r.status_code)
 
 
-@app.post("/api/train", dependencies=[Depends(require_key)])
+@app.post("/api/train", dependencies=[Depends(require_admin)])
 def train(req: dict):
     m = (req.get("model") or _active["model"] or "").strip()
     if m not in WORKERS:

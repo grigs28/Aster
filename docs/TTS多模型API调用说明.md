@@ -44,8 +44,14 @@ curl -H 'X-Api-Key: ih-...' http://127.0.0.1:5576/api/models
 # 或 ?apikey=ih-... ，或 Authorization: Bearer ih-...
 ```
 
-网关直接读 `imagehub.db` 的 `api_keys` 表校验（sha256），所以在 UI 里生成的 Key 拿来即用。
-`/health` 免鉴权；也兼容可选的 `TTS_GATEWAY_KEY`。
+网关直接读 `imagehub.db` 的 `api_keys` 表校验（sha256），按角色分级：
+
+| 接口 | 要求 |
+|---|---|
+| `POST /api/speak`、`GET /api/models`、`GET /api/voices`、`/api/voices/clone`、`/api/voices/design` | 任意有效 Key（user） |
+| `POST /api/load`、`/api/unload`、`/api/train` | **admin** Key 或 `TTS_GATEWAY_KEY` |
+
+`/api/speak` 在模型未加载时会**自动拉起并加载**，外部程序（VoiceHub 等）无需调用 `/api/load`。
 
 ### 3.1 健康检查
 
