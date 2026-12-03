@@ -690,23 +690,14 @@ client = httpx.Client(verify="imagehub.crt")</pre>
       <span class="small">模型运行配置：</span>
       <table id="modelTable" style="border-collapse:collapse;font-size:15px;margin-top:8px">
         <thead><tr>
-          <th style="text-align:left;padding:6px 10px">模型</th>
+          <th>启用</th><th style="text-align:left;padding:6px 10px">模型</th>
           <th>GPU0</th><th>GPU1</th><th>GPU2</th><th>GPU3</th>
           <th>卡数</th><th>worker 数</th><th>并发</th><th></th>
         </tr></thead>
         <tbody></tbody>
       </table>
     </div>
-    <div class="row" style="margin-top:10px;gap:12px;flex-wrap:wrap;align-items:center">
-      <span class="small">启用模型：</span>
-      <label class="small"><input type="checkbox" id="setEnH3"> h3</label>
-      <label class="small"><input type="checkbox" id="setEnQwen"> qwen</label>
-      <label class="small"><input type="checkbox" id="setEnZimage"> zimage</label>
-      <label class="small"><input type="checkbox" id="setEnMoss"> moss</label>
-      <label class="small"><input type="checkbox" id="setEnFlux2klein"> flux2klein</label>
-      <label class="small"><input type="checkbox" id="setEnNemotron"> nemotron</label>
-      <label class="small"><input type="checkbox" id="setEnEdit"> edit</label>
-    </div>
+
     <div class="sub" id="queueInfo" style="margin-top:8px">队列：—</div>
 
   </div>
@@ -1637,11 +1628,6 @@ async function loadSettings(){
     document.getElementById("setQueueTimeout").value = d.queue_timeout || 600;
     document.getElementById("setDebounce").value = d.switch_debounce_ms ?? 300;
     renderModelTable(d);
-    const me = d.model_enabled || {};
-    const enIds = {h3:"setEnH3", qwen:"setEnQwen", zimage:"setEnZimage",
-                   moss:"setEnMoss", flux2klein:"setEnFlux2klein",
-                   nemotron:"setEnNemotron", edit:"setEnEdit"};
-    for(const k in enIds){ document.getElementById(enIds[k]).checked = me[k] !== false; }
 
     document.getElementById("setStatus").textContent =
       `当前：${d.backend === "comfy" ? "ComfyUI" : "直连"} · 门控${d.gate ? "开" : "关"} · 锁频${d.clocks ? "开" : "关"}`;
@@ -1672,20 +1658,21 @@ function renderModelTable(d){
     ["indextts2", "IndexTTS2", "1.5B，单实例约 8.1GB，情感/时长控制强，适合有声书、影视配音。"],
     ["moss", "MOSS-TTS", "1.7B，单实例 13.4GB，长文本峰值 22GB，建议独占；RTF 1.3~1.4。"],
   ];
-  let html = `<tr style="background:#1a2233"><td colspan="9" style="padding:6px 10px;font-weight:600">IMG 运行</td></tr>`;
+  let html = `<tr style="background:#1a2233"><td colspan="10" style="padding:6px 10px;font-weight:600">IMG 运行</td></tr>`;
   for(const [m, name, need, tip] of imgRows){
     const cfg = im[m] || {};
     const sel = (cfg.gpus && cfg.gpus.length) ? cfg.gpus.map(Number) : (need === 2 ? [0,1] : [0]);
     const conc = parseInt(mc[m]) || 1;
     html += `<tr data-grp="img" data-model="${m}" style="border-top:1px solid #2d3445">
+      <td style="text-align:center"><input type="checkbox" class="mEn" data-grp="img" data-model="${m}" ${(d.model_enabled || {})[m] !== false ? "checked" : ""}></td>
       <td style="padding:6px 10px">${name}</td>${gpuCells("img", m, sel)}
       <td style="text-align:center"><input type="number" class="mCards" min="1" max="${gpuIdxs.length}" value="${need}" style="width:52px"></td>
       <td style="text-align:center"><input type="number" class="mWorker" min="1" max="16" value="${(cfg.workers || 1)}" style="width:52px"></td>
       <td style="text-align:center"><input type="number" class="mConc" min="1" max="16" value="${conc}" style="width:52px"></td>
       <td style="text-align:center"><span data-tip="${tip}" style="color:#a9b3c6">ⓘ</span></td></tr>`;
   }
-  html += `<tr><td colspan="9" style="border-top:2px solid #3a4560;padding:0"></td></tr>`;
-  html += `<tr style="background:#1a2233"><td colspan="9" style="padding:6px 10px;font-weight:600">TTS 运行</td></tr>`;
+  html += `<tr><td colspan="10" style="border-top:2px solid #3a4560;padding:0"></td></tr>`;
+  html += `<tr style="background:#1a2233"><td colspan="10" style="padding:6px 10px;font-weight:600">TTS 运行</td></tr>`;
   for(const [m, name, tip] of ttsRows){
     if(m === "qwen3-tts"){
       const qcfg = tm[m] || {};
@@ -1696,6 +1683,7 @@ function renderModelTable(d){
       const qworkers = parseInt(qcfg.workers) || Math.max(1, ...Object.values(gw).map(v => parseInt(v) || 0));
       const qconc = parseInt(qcfg.concurrency) || 1;
       html += `<tr data-grp="tts" data-model="${m}" style="border-top:1px solid #2d3445">
+        <td style="text-align:center"><input type="checkbox" class="mEn" data-grp="tts" data-model="${m}" ${(qcfg.gpus || []).length || Object.keys(gw).length ? "checked" : ""}></td>
         <td style="padding:6px 10px">${name}</td>${gpuCells("tts", m, sel)}
         <td style="text-align:center"><input type="number" class="mCards" min="1" max="${gpuIdxs.length}" value="${qcards}" style="width:52px"></td>
         <td style="text-align:center"><input type="number" class="mWorker" min="0" max="64" value="${qworkers}" style="width:52px"></td>
@@ -1707,6 +1695,7 @@ function renderModelTable(d){
       const cards = parseInt(cfg.cards) || 1;
       const workers = parseInt(cfg.workers) || 0;
       html += `<tr data-grp="tts" data-model="${m}" style="border-top:1px solid #2d3445">
+        <td style="text-align:center"><input type="checkbox" class="mEn" data-grp="tts" data-model="${m}" ${(cfg.gpus || []).length > 0 ? "checked" : ""}></td>
         <td style="padding:6px 10px">${name}</td>${gpuCells("tts", m, sel)}
         <td style="text-align:center"><input type="number" class="mCards" min="1" max="${gpuIdxs.length}" value="${cards}" style="width:52px"></td>
         <td style="text-align:center"><input type="number" class="mWorker" min="0" max="64" value="${workers}" style="width:52px"></td>
@@ -1752,15 +1741,14 @@ async function saveSettings(){
     queue_timeout: parseInt(document.getElementById("setQueueTimeout").value) || 600,
     switch_debounce_ms: parseInt(document.getElementById("setDebounce").value) || 0,
     model_concurrency: modelConcurrency,
-    model_enabled: {
-      h3: document.getElementById("setEnH3").checked,
-      qwen: document.getElementById("setEnQwen").checked,
-      zimage: document.getElementById("setEnZimage").checked,
-      moss: document.getElementById("setEnMoss").checked,
-      flux2klein: document.getElementById("setEnFlux2klein").checked,
-      nemotron: document.getElementById("setEnNemotron").checked,
-      edit: document.getElementById("setEnEdit").checked
-    },
+    model_enabled: (() => {
+      const me = {};
+      document.querySelectorAll("#modelTable tbody tr[data-grp='img']").forEach(tr => {
+        const cb = tr.querySelector(".mEn");
+        if(cb) me[tr.dataset.model] = cb.checked;
+      });
+      return me;
+    })(),
     tts_gpu_workers: ttsGpuWorkers,
     tts_models: ttsModels,
     img_models: imgModels,
