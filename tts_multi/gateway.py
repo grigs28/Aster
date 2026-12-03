@@ -113,11 +113,28 @@ def _switch_model(model):
     pool = _pool(model)
     if not pool:
         return False
-    gpus = pool[0]["gpus"]
-    lock = _gpu_switch_lock(gpus[0])
-    if not lock.acquire(timeout=5):
+    gpus = set()
+    for w in pool:
+        gpus.update(w["gpus"])
+    for other in WORKERS:
+        if other != model:
+            for w in _pool(other):
+                gpus.update(w["gpus"])
+    locks = [_gpu_switch_lock(g) for g in sorted(gpus)]
+    acquired = []
+    ok = True
+    for lk in locks:
+        if lk.acquire(timeout=5):
+            acquired.append(lk)
+        else:
+            ok = False
+            break
+    if not ok:
+        for lk in reversed(acquired):
+            lk.release()
         return bool(_loaded_workers(model))
     try:
+        gpus = pool[0]["gpus"]
         if _loaded_workers(model):
             return True
         # X 未加载：先清 GPU（卸载其他驻留模型）
@@ -129,7 +146,8 @@ def _switch_model(model):
             return False
         return _ensure_model(model)
     finally:
-        lock.release()
+        for lk in reversed(acquired):
+            lk.release()
 
 
 # ── 鉴权 ──────────────────────────────────────────────────────
