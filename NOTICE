@@ -1,6 +1,7 @@
 ImageHub
 
 变更记录：
+2026-12-03  v1.9.11 TTS/IMG 卡数改为可编辑输入，修改后自动勾选前 N 张卡；IMG 默认卡数按模型（qwen/moss/edit 双卡，zimage/h3 单卡）。
 2026-12-03  v1.9.10 修复设置页「Cannot access gpuIdxs before initialization」：变量定义顺序。
 2026-12-03  v1.9.9 新增「IMG 运行 GPU」块：qwen/zimage/moss/edit/h3 按模型勾选卡（双卡模型建议 2 张），启动服务时用配置的 CUDA_VISIBLE_DEVICES；TTS/IMG 行均显示卡数。
 2026-12-03  v1.9.8 TTS 启用开关并入每行：取消「启用模型」中的 tts 勾选，改到 TTS 行内（Qwen3-TTS 行控制总开关，其他行按实例数启用）。
