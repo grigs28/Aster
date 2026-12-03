@@ -364,7 +364,14 @@ def _design_with(model, req):
     req2["model"] = model
     r = requests.post(_url(w["port"], "/voices/design"), json=req2, timeout=1800)
     if r.status_code in (501, 503):
-        return r
+        try:
+            detail = r.json().get("detail")
+        except Exception:
+            detail = None
+        resp = JSONResponse({"detail": detail or "设计后端暂不可用"},
+                            status_code=r.status_code)
+        resp.headers["X-Model-Used"] = model
+        return resp
     resp = JSONResponse(r.json(), status_code=r.status_code)
     resp.headers["X-Model-Used"] = model
     return resp

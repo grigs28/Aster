@@ -1,6 +1,7 @@
 ImageHub
 
 变更记录：
+2026-12-03  v1.9.32 修复 design 后端错误时返回原始 requests.Response 的类型问题，改为规整 JSONResponse。
 2026-12-03  v1.9.31 design 增加设计能力白名单（cosyvoice3/moss-vg）：不支持的模型直接走兜底，不再无谓加载；兜底未预热时返回 501 并提示。
 2026-12-03  v1.9.30 design 兜底只用已加载的模型，不在 user 请求路径上触发加载；兜底模型需管理员预热。
 2026-12-03  v1.9.29 design 兜底增强：模型未配置/加载失败（503）也转 tts_fallback，响应头 X-Model-Used/X-Model-Requested 标注；moss-vg 实测 15.3G/RTF 0.33~0.41。
