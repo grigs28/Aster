@@ -374,15 +374,24 @@ def _kill_port(port):
             continue
         pid = int(m.group(1))
         try:
+            pidfd = os.pidfd_open(pid)
+        except (AttributeError, OSError):
+            continue
+        try:
             with open(f"/proc/{pid}/cmdline", "rb") as f:
                 cmd = f.read().decode("utf-8", "ignore")
             if "tts_multi.workers" not in cmd:
                 continue
             if os.stat(f"/proc/{pid}").st_uid != uid:
                 continue
-            os.kill(pid, signal.SIGTERM)
+            signal.pidfd_send_signal(pidfd, signal.SIGTERM)
         except Exception:
             continue
+        finally:
+            try:
+                os.close(pidfd)
+            except Exception:
+                pass
 
 
 def _unload_model(model, hard=False):
