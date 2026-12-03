@@ -279,6 +279,32 @@ systemctl list-timers tts-multi-cleanup.timer
 systemctl start tts-multi-cleanup.service   # 手动触发
 ```
 
+## 4.2 按模型配置并发（settings.json）
+
+设置页「TTS 运行 GPU」按模型一行、每个 GPU 单独设并发：
+
+```json
+"tts_models": {
+  "cosyvoice3": {"0": 2},
+  "indextts2":  {"1": 1},
+  "moss":       {"0": 1}
+}
+```
+
+- 网关按此配置启动 worker 池：cosyvoice3 从 5580、indextts2 从 5590、moss 从 5600 起递增
+- 每个 worker 通过 `CUDA_VISIBLE_DEVICES` 绑定配置的 GPU
+- 请求在模型池内轮询；worker 未启动时 speak 会自动拉起
+- Qwen3-TTS 仍用 `tts_gpu_workers`（ImageHub 自管）
+
+并发建议（按显存）：
+
+| 模型 | 单实例 | 24G 卡 | 48G 卡 |
+|---|---:|---:|---:|
+| Qwen3-TTS | 12~18G | 1 | 2 |
+| CosyVoice3 | 3.9G | 5 | 11 |
+| IndexTTS2 | 8.1G | 2 | 5 |
+| MOSS | 13.4~22G | 1（独占） | 2 |
+
 ## 5. 错误码
 
 | 状态 | 含义 |
