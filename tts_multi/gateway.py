@@ -10,6 +10,8 @@ import argparse
 import hashlib
 import json
 import os
+import re
+import signal
 import sqlite3
 import subprocess
 import threading
@@ -320,6 +322,22 @@ def _pick_worker(model):
     return workers[i % len(workers)]
 
 
+def _kill_port(port):
+    try:
+        out = subprocess.check_output(
+            ["ss", "-lntp"], text=True, stderr=subprocess.DEVNULL)
+        for line in out.splitlines():
+            if f":{port} " in line:
+                m = re.search(r"pid=(\d+)", line)
+                if m:
+                    try:
+                        os.kill(int(m.group(1)), signal.SIGTERM)
+                    except Exception:
+                        pass
+    except Exception:
+        pass
+
+
 def _unload_model(model, hard=False):
     for w in _pool(model):
         if _alive_port(w["port"]):
@@ -341,6 +359,9 @@ def _unload_model(model, hard=False):
                         p.kill()
                     except Exception:
                         pass
+        # 兜底：按端口找 PID（gateway 重启后 _procs 可能不含旧进程）
+        for w in _pool(model):
+            _kill_port(w["port"])
 
 
 # ── 接口 ──────────────────────────────────────────────────────
