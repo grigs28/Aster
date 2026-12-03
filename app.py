@@ -44,7 +44,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.9.25"         # ImageHub 版本号（1.9.25：TTS 预热计数平衡修复）
+APP_VERSION = "1.9.26"         # ImageHub 版本号（1.9.26：tts_models 保存改为合并）
 APP_BUILD = "2026-12-01"
 
 logger = logging.getLogger("imagehub")
@@ -245,7 +245,13 @@ def _clean_tts_models(raw):
     兼容旧格式 {gpu: worker数}（取第一个非零项转换）。
     """
     allowed = set(_gpu_indices())
+    # 以现有配置为底，避免部分更新时清空其他模型
+    base = dict(_settings.get("tts_models") or {})
     out = {}
+    for m in TTS_CFG_MODELS:
+        cfg = base.get(m) or {}
+        if cfg:
+            out[m] = dict(cfg)
     for m, cfg in (raw or {}).items():
         if m not in TTS_CFG_MODELS:
             continue
