@@ -217,12 +217,13 @@ def _service_ready(model):
             for other in WORKERS:
                 if other != model and _alive_workers(other):
                     _unload_model(other, hard=True)
-            if not _alive_workers(model):
-                # 目标自身残留（worker 死了但 server/旧进程仍占显存）：先自清
-                _unload_model(model, hard=True)
             _resident["model"] = None
-            if not _wait_free_for(gpus, need, 120):
-                return False
+            if not _alive_workers(model):
+                # 目标完全无 worker：清残留后等显存再全新加载
+                _unload_model(model, hard=True)
+                if not _wait_free_for(gpus, need, 120):
+                    return False
+            # worker 已 alive（可能正在加载）：跳过显存等待，直接确保加载完成
             ok = _ensure_model(model)
             if ok:
                 _resident["model"] = model

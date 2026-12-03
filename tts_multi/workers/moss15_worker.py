@@ -225,8 +225,7 @@ def _speak_impl(req: SpeakReq):
             ref = load_voice(req.voice_id)["ref_wav"]
         except ValueError as e:
             raise HTTPException(400, str(e))
-    payload = {"model": "moss15", "input": req.text, "voice_ref": ref,
-               "max_tokens": MAX_FRAMES}          # 每次请求都带生成硬顶
+    payload = {"model": "moss15", "input": req.text, "voice_ref": ref}
     pauses = re.findall(r"\[pause\s+([0-9.]+)s?\]", req.text)
     if any(float(p) > 60 for p in pauses) or sum(float(p) for p in pauses) > 300:
         raise HTTPException(400, "[pause] 单段不能超过 60s、总计不能超过 300s")
