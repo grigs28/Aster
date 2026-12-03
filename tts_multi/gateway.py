@@ -7,6 +7,7 @@
   /opt/conda3/envs/imagegen/bin/python -m tts_multi.gateway --port 5576
 """
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -105,6 +106,29 @@ def _wait_free_for(gpus, need, timeout=120):
     return free is not None and free >= need
 
 
+@contextlib.contextmanager
+def _with_switch_locks(model):
+    """获取该模型切换涉及的全部 GPU 锁（目标 + 可能被驱逐模型），排序获取防死锁。"""
+    gpus = set()
+    for w in _pool(model):
+        gpus.update(w["gpus"])
+    for other in WORKERS:
+        if other != model:
+            for w in _pool(other):
+                gpus.update(w["gpus"])
+    locks = [_gpu_switch_lock(g) for g in sorted(gpus)]
+    acquired = []
+    try:
+        for lk in locks:
+            if not lk.acquire(timeout=5):
+                raise TimeoutError("switch lock busy")
+            acquired.append(lk)
+        yield
+    finally:
+        for lk in reversed(acquired):
+            lk.release()
+
+
 def _switch_model(model):
     """统一模型切换：卸载其他驻留模型 → 等显存够 → 加载目标（串行化）。"""
     need = MODEL_MEM.get(model, 8000)
@@ -113,44 +137,23 @@ def _switch_model(model):
     pool = _pool(model)
     if not pool:
         return False
-    gpus = set()
-    for w in pool:
-        gpus.update(w["gpus"])
-    for other in WORKERS:
-        if other != model:
-            for w in _pool(other):
-                gpus.update(w["gpus"])
-    locks = [_gpu_switch_lock(g) for g in sorted(gpus)]
-    acquired = []
-    ok = True
-    for lk in locks:
-        if lk.acquire(timeout=5):
-            acquired.append(lk)
-        else:
-            ok = False
-            break
-    if not ok:
-        for lk in reversed(acquired):
-            lk.release()
-        return bool(_loaded_workers(model))
     try:
-        gpus = pool[0]["gpus"]
-        if _loaded_workers(model):
-            return True
-        # 显存状态未知时不清 GPU（fail-closed）
-        if _free_mem_for(gpus) is None:
-            return False
-        # X 未加载：先清 GPU（卸载其他驻留模型）
-        for other in WORKERS:
-            if other != model and _alive_workers(other):
-                _unload_model(other, hard=True)
-        # 再检查显存，够才加载
-        if not _wait_free_for(gpus, need, 120):
-            return False
-        return _ensure_model(model)
-    finally:
-        for lk in reversed(acquired):
-            lk.release()
+        with _with_switch_locks(model):
+            if _loaded_workers(model):
+                return True
+            gpus = pool[0]["gpus"]
+            # 显存状态未知时不清 GPU（fail-closed）
+            if _free_mem_for(gpus) is None:
+                return False
+            # X 未加载：先清 GPU（卸载其他驻留模型）
+            for other in WORKERS:
+                if other != model and _alive_workers(other):
+                    _unload_model(other, hard=True)
+            if not _wait_free_for(gpus, need, 120):
+                return False
+            return _ensure_model(model)
+    except TimeoutError:
+        return bool(_loaded_workers(model))
 
 
 # ── 鉴权 ──────────────────────────────────────────────────────
@@ -460,7 +463,11 @@ def load(req: dict):
 def unload(req: dict | None = None):
     model = (req or {}).get("model") or ""
     if model and model in WORKERS:
-        _unload_model(model)
+        try:
+            with _with_switch_locks(model):
+                _unload_model(model)
+        except TimeoutError:
+            raise HTTPException(503, "切换锁繁忙，请重试")
         return {"ok": True}
     for m in WORKERS:
         _unload_model(m)
@@ -503,7 +510,7 @@ async def clone(file: UploadFile = File(...), name: str = Form(""),
     m = (model or "").strip()
     if m not in WORKERS:
         raise HTTPException(400, f"model 必须是 {list(WORKERS)}")
-    if not _alive_workers(m) and not _ensure_model(m):
+    if not _switch_model(m):
         raise HTTPException(503, f"{m} 加载失败")
     w = _pick_worker(m)
     if w is None:
@@ -636,7 +643,7 @@ def train(req: dict):
     m = (req.get("model") or "").strip()
     if m not in WORKERS:
         raise HTTPException(400, f"model 必须是 {list(WORKERS)}")
-    if not _alive_workers(m) and not _ensure_model(m):
+    if not _switch_model(m):
         raise HTTPException(503, f"{m} 加载失败")
     w = _pick_worker(m)
     if w is None:
