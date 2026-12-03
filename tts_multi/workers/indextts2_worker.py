@@ -32,6 +32,7 @@ os.makedirs(OUT_DIR, exist_ok=True)
 
 app = FastAPI(title="IndexTTS2 Worker")
 _lock = threading.Lock()
+_active_count = {"n": 0}
 _state = {"model": None, "load_s": 0.0}
 
 
@@ -75,7 +76,7 @@ def _get_model():
 @app.get("/health")
 def health():
     return {"ok": True, "model": "indextts2", "loaded": _state["model"] is not None,
-            "mem": gpu_mem()}
+            "mem": gpu_mem(), "active": _active_count["n"]}
 
 
 @app.post("/load")
@@ -83,14 +84,14 @@ def load():
     with _lock:
         if _state["model"] is not None:
             return {"ok": True, "already": True, "load_s": _state["load_s"],
-                    "mem": gpu_mem()}
+                    "mem": gpu_mem(), "active": _active_count["n"]}
         t0 = time.time()
         from indextts.infer_v2 import IndexTTS2
         _state["model"] = IndexTTS2(
             cfg_path=os.path.join(MODEL_DIR, "config.yaml"),
             model_dir=MODEL_DIR, use_fp16=True, device="cuda:0")
         _state["load_s"] = round(time.time() - t0, 2)
-    return {"ok": True, "load_s": _state["load_s"], "mem": gpu_mem()}
+    return {"ok": True, "load_s": _state["load_s"], "mem": gpu_mem(), "active": _active_count["n"]}
 
 
 @app.post("/unload")
@@ -101,11 +102,19 @@ def unload():
         import torch
         gc.collect()
         torch.cuda.empty_cache()
-    return {"ok": True, "mem": gpu_mem()}
+    return {"ok": True, "mem": gpu_mem(), "active": _active_count["n"]}
 
 
 @app.post("/speak")
 def speak(req: SpeakReq):
+    _active_count["n"] += 1
+    try:
+        return _speak_impl(req)
+    finally:
+        _active_count["n"] -= 1
+
+
+def _speak_impl(req: SpeakReq):
     m = _get_model()
     if req.emo_audio:
         raise HTTPException(400, "emo_audio 已禁用，请用 voice_id 或 instruct")

@@ -32,6 +32,7 @@ DEFAULT_PROMPT_TEXT = "You are a helpful assistant.<|endofprompt|>希望你以�
 
 app = FastAPI(title="CosyVoice3 Worker")
 _lock = threading.Lock()
+_active_count = {"n": 0}
 _state = {"model": None, "load_s": 0.0, "loaded_at": 0.0}
 
 
@@ -83,7 +84,7 @@ def _synth(m, text, ref_wav, prompt_text, instruct, speed):
 @app.get("/health")
 def health():
     return {"ok": True, "model": "cosyvoice3", "loaded": _state["model"] is not None,
-            "mem": gpu_mem()}
+            "mem": gpu_mem(), "active": _active_count["n"]}
 
 
 @app.post("/load")
@@ -91,7 +92,7 @@ def load():
     with _lock:
         if _state["model"] is not None:
             return {"ok": True, "already": True, "load_s": _state["load_s"],
-                    "mem": gpu_mem()}
+                    "mem": gpu_mem(), "active": _active_count["n"]}
         t0 = time.time()
         from cosyvoice.cli.cosyvoice import AutoModel
         _state["model"] = AutoModel(model_dir=MODEL_DIR)
@@ -109,11 +110,19 @@ def unload():
         import torch
         gc.collect()
         torch.cuda.empty_cache()
-    return {"ok": True, "mem": gpu_mem()}
+    return {"ok": True, "mem": gpu_mem(), "active": _active_count["n"]}
 
 
 @app.post("/speak")
 def speak(req: SpeakReq):
+    _active_count["n"] += 1
+    try:
+        return _speak_impl(req)
+    finally:
+        _active_count["n"] -= 1
+
+
+def _speak_impl(req: SpeakReq):
     m = _get_model()
     ref_wav, prompt_text = DEFAULT_REF, DEFAULT_PROMPT_TEXT
     if req.voice_id:

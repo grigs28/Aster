@@ -30,6 +30,7 @@ DEFAULT_REF = "/opt/vLLM/cosyvoice-test/CosyVoice/asset/zero_shot_prompt.wav"
 
 app = FastAPI(title="MOSS-TTS Worker")
 _lock = threading.Lock()
+_active_count = {"n": 0}
 _state = {"processor": None, "model": None, "load_s": 0.0}
 
 
@@ -64,7 +65,7 @@ def _get_pair():
 @app.get("/health")
 def health():
     return {"ok": True, "model": "moss", "loaded": _state["model"] is not None,
-            "mem": gpu_mem()}
+            "mem": gpu_mem(), "active": _active_count["n"]}
 
 
 @app.post("/load")
@@ -72,7 +73,7 @@ def load():
     with _lock:
         if _state["model"] is not None:
             return {"ok": True, "already": True, "load_s": _state["load_s"],
-                    "mem": gpu_mem()}
+                    "mem": gpu_mem(), "active": _active_count["n"]}
         t0 = time.time()
         import torch
         from transformers import AutoModel, AutoProcessor
@@ -101,11 +102,19 @@ def unload():
         import torch
         gc.collect()
         torch.cuda.empty_cache()
-    return {"ok": True, "mem": gpu_mem()}
+    return {"ok": True, "mem": gpu_mem(), "active": _active_count["n"]}
 
 
 @app.post("/speak")
 def speak(req: SpeakReq):
+    _active_count["n"] += 1
+    try:
+        return _speak_impl(req)
+    finally:
+        _active_count["n"] -= 1
+
+
+def _speak_impl(req: SpeakReq):
     processor, model = _get_pair()
     import torch
     import torchaudio

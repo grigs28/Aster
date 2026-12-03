@@ -63,6 +63,50 @@ _rr = {}             # model -> round-robin 计数
 _pool_lock = threading.RLock()
 _fallback_cond = threading.Condition()
 _fallback_state = {"loading": False}
+def _sched_params():
+    """排队上限 / 排队超时 / 切换防抖（与 ImageHub settings 一致）。"""
+    try:
+        with open(SETTINGS_FILE, encoding="utf-8") as f:
+            d = json.load(f)
+        return (max(1, int(d.get("queue_limit") or 500)),
+                max(1, int(d.get("queue_timeout") or 600)),
+                max(0, int(d.get("switch_debounce_ms") or 300)))
+    except Exception:
+        return 500, 600, 300
+
+
+_waiting_lock = threading.Lock()
+_waiting = {"n": 0}
+
+
+def _active_on(model):
+    n = 0
+    for w in _alive_workers(model):
+        try:
+            h = requests.get(_url(w["port"], "/health"), timeout=5).json()
+            n += int(h.get("active") or 0)
+        except Exception:
+            pass
+    return n
+
+
+def _wait_idle(except_model, timeout):
+    """等其他模型在途请求归零（ImageHub active==0 语义），超时返回 False。"""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        busy = False
+        for other in WORKERS:
+            if other == except_model:
+                continue
+            if _active_on(other) > 0:
+                busy = True
+                break
+        if not busy:
+            return True
+        time.sleep(1)
+    return False
+
+
 _switch_locks_guard = threading.Lock()
 _switch_locks = {}
 
@@ -143,30 +187,44 @@ def _ensure_worker(model):
 
 
 def _switch_model(model):
-    """统一模型切换：卸载其他驻留模型 → 等显存够 → 加载目标（串行化）。"""
+    """ImageHub 语义：可插队、等其他模型跑完再切、排队上限/超时/防抖。
+
+    返回 "ok" | "full"(429) | "timeout"(504) | "fail"(503)。
+    """
     need = MODEL_MEM.get(model, 8000)
     if _loaded_workers(model):
-        return True
+        return "ok"                       # 已加载直接服务（插队）
     pool = _pool(model)
     if not pool:
-        return False
+        return "fail"
+    limit, timeout, debounce = _sched_params()
+    with _waiting_lock:
+        if _waiting["n"] >= limit:
+            return "full"
+        _waiting["n"] += 1
     try:
-        with _with_switch_locks(model):
-            if _loaded_workers(model):
-                return True
-            gpus = pool[0]["gpus"]
-            # 显存状态未知时不清 GPU（fail-closed）
-            if _free_mem_for(gpus) is None:
-                return False
-            # X 未加载：先清 GPU（卸载其他驻留模型）
-            for other in WORKERS:
-                if other != model and _alive_workers(other):
-                    _unload_model(other, hard=True)
-            if not _wait_free_for(gpus, need, 120):
-                return False
-            return _ensure_model(model)
-    except TimeoutError:
-        return bool(_loaded_workers(model))
+        if not _wait_idle(model, timeout):
+            return "timeout"
+        if debounce > 0:
+            time.sleep(debounce / 1000.0)
+        try:
+            with _with_switch_locks(model):
+                if _loaded_workers(model):
+                    return "ok"
+                gpus = pool[0]["gpus"]
+                if _free_mem_for(gpus) is None:
+                    return "fail"
+                for other in WORKERS:
+                    if other != model and _alive_workers(other):
+                        _unload_model(other, hard=True)
+                if not _wait_free_for(gpus, need, 120):
+                    return "fail"
+                return "ok" if _ensure_model(model) else "fail"
+        except TimeoutError:
+            return "ok" if _loaded_workers(model) else "fail"
+    finally:
+        with _waiting_lock:
+            _waiting["n"] -= 1
 
 
 # ── 鉴权 ──────────────────────────────────────────────────────
@@ -494,15 +552,13 @@ def speak(req: dict):
         raise HTTPException(400, f"model 必须是 {list(WORKERS)}")
     if not _pool(model):
         raise HTTPException(409, f"{model} 未配置并发数（settings.json tts_models）")
-    if not _alive_workers(model) and not _ensure_model(model):
-        # 加载失败：卸载其他驻留模型腾显存后重试一次（最后请求的模型优先）
-        if _pool(model):
-            for other in WORKERS:
-                if other != model and _alive_workers(other):
-                    _unload_model(other, hard=True)
-            _ensure_model(model)
-    if not _alive_workers(model):
-        raise HTTPException(503, f"{model} 加载失败")
+    state = _switch_model(model)
+    if state == "full":
+        raise HTTPException(429, "TTS 排队已满，请稍后重试")
+    if state == "timeout":
+        raise HTTPException(504, "TTS 排队超时（等待其他模型任务结束）")
+    if state != "ok":
+        raise HTTPException(503, f"{model} 加载失败（显存不足或服务异常）")
     w = _pick_worker(model)
     if w is None:
         raise HTTPException(503, f"{model} 无可用 worker")
@@ -545,7 +601,12 @@ def _design_with(model, req):
     """在指定模型上执行设计；返回 Response 或 None（表示应尝试兜底）。"""
     if not _pool(model):
         return None
-    if not _switch_model(model):
+    state = _switch_model(model)
+    if state == "full":
+        raise HTTPException(429, "TTS 排队已满，请稍后重试")
+    if state == "timeout":
+        raise HTTPException(504, "TTS 排队超时")
+    if state != "ok":
         return None
     w = _pick_worker(model)
     if w is None:
@@ -582,7 +643,7 @@ def _ensure_fallback_loaded(fb):
     try:
         if _alive_workers(fb):
             return True
-        ok = _switch_model(fb)
+        ok = _switch_model(fb) == "ok"
     finally:
         with _fallback_cond:
             _fallback_state["loading"] = False
@@ -654,7 +715,12 @@ def train(req: dict):
     m = (req.get("model") or "").strip()
     if m not in WORKERS:
         raise HTTPException(400, f"model 必须是 {list(WORKERS)}")
-    if not _switch_model(m):
+    state = _switch_model(m)
+    if state == "full":
+        raise HTTPException(429, "TTS 排队已满，请稍后重试")
+    if state == "timeout":
+        raise HTTPException(504, "TTS 排队超时")
+    if state != "ok":
         raise HTTPException(503, f"{m} 加载失败")
     w = _pick_worker(m)
     if w is None:
