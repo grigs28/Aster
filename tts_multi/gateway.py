@@ -1,11 +1,14 @@
-"""统一 TTS 网关：管理 CosyVoice3 / IndexTTS2 / MOSS-TTS 三个 worker。
+"""统一 TTS 网关：管理 CosyVoice3 / IndexTTS2 / MOSS-TTS worker 池。
 
-网关本身不加载 torch，只做进程管理和请求转发。
+每个模型按 settings.json 的 tts_models 配置（{gpu: worker数}）启动多个 worker，
+每个 worker 绑定一张 GPU，请求在模型池内轮询。
+
 运行：
   /opt/conda3/envs/imagegen/bin/python -m tts_multi.gateway --port 5576
 """
 import argparse
 import hashlib
+import json
 import os
 import sqlite3
 import subprocess
@@ -23,6 +26,7 @@ REPO = os.path.dirname(BASE)
 PY_COSY = "/opt/conda3/envs/cosyvoice/bin/python"
 PY_IDX = "/opt/vLLM/indextts-test/.venv/bin/python"
 PY_MOSS = "/opt/conda3/envs/moss-tts/bin/python"
+SETTINGS_FILE = os.environ.get("IMAGEHUB_SETTINGS", "/opt/vLLM/imagehub/settings.json")
 
 WORKERS = {
     "cosyvoice3": {
@@ -31,12 +35,12 @@ WORKERS = {
         "desc": "Fun-CosyVoice3-0.5B（阿里）：最快、最省显存，支持克隆+文字设计",
     },
     "indextts2": {
-        "port": 5581, "py": PY_IDX,
+        "port": 5590, "py": PY_IDX,
         "mod": "tts_multi.workers.indextts2_worker",
         "desc": "IndexTTS2 1.5B（B站）：情绪/时长控制强，支持克隆",
     },
     "moss": {
-        "port": 5582, "py": PY_MOSS,
+        "port": 5600, "py": PY_MOSS,
         "mod": "tts_multi.workers.moss_worker",
         "desc": "MOSS-TTS-Local 1.7B（OpenMOSS）：长文本稳定，支持克隆",
     },
@@ -46,6 +50,14 @@ app = FastAPI(title="TTS Multi Gateway")
 GATEWAY_KEY = os.environ.get("TTS_GATEWAY_KEY", "").strip()
 IMAGEHUB_DB = os.environ.get("IMAGEHUB_DB", "/opt/vLLM/imagehub/imagehub.db")
 
+_procs = {}          # (model, port) -> Popen
+_rr = {}             # model -> round-robin 计数
+_pool_lock = threading.Lock()
+
+TIMEOUT = {"health": 5, "load": 900, "speak": 3600, "voices": 120, "train": 600}
+
+
+# ── 鉴权 ──────────────────────────────────────────────────────
 
 def _key_role(raw):
     """返回 ImageHub API Key 的角色（enabled=1 才有效），否则 None。"""
@@ -77,7 +89,6 @@ def _request_key(request: Request):
 
 
 def require_key(request: Request):
-    """生成类接口：任意有效 ImageHub Key 或 TTS_GATEWAY_KEY。"""
     key = _request_key(request)
     if GATEWAY_KEY and key == GATEWAY_KEY:
         return
@@ -87,7 +98,6 @@ def require_key(request: Request):
 
 
 def require_admin(request: Request):
-    """管理类接口（load/unload/train）：admin Key 或 TTS_GATEWAY_KEY。"""
     key = _request_key(request)
     if GATEWAY_KEY and key == GATEWAY_KEY:
         return
@@ -98,59 +108,64 @@ def require_admin(request: Request):
         raise HTTPException(403, "需要 admin 权限")
 
 
-_procs = {}
-_load_lock = threading.Lock()
+# ── 配置与 worker 池 ──────────────────────────────────────────
 
-
-def _ensure_loaded(model):
-    """单飞加载，且不驱逐其他驻留模型（切换模型需要 admin）。
-
-    返回 "ok" | "busy"（其他模型已驻留）| "fail"。
-    """
-    if _alive(model):
-        return "ok"
-    with _load_lock:
-        if _alive(model):
-            return "ok"
-        for m in WORKERS:
-            if m != model and _alive(m):
-                return "busy"
-        if not _start_worker(model):
-            return "fail"
-        r = requests.post(_url(model, "/load"), timeout=TIMEOUT["load"])
-        if r.status_code != 200:
-            return "fail"
-        _active["model"] = model
-        return "ok"
-_active: dict = {"model": None}
-
-TIMEOUT = {"health": 5, "load": 900, "speak": 3600, "voices": 120, "train": 600}
-
-
-def _url(model, path):
-    return f"http://127.0.0.1:{WORKERS[model]['port']}{path}"
-
-
-def _alive(model):
+def _tts_models_cfg():
     try:
-        r = requests.get(_url(model, "/health"), timeout=TIMEOUT["health"])
+        with open(SETTINGS_FILE, encoding="utf-8") as f:
+            d = json.load(f)
+        tm = d.get("tts_models") or {}
+        return {m: tm.get(m) or {} for m in WORKERS}
+    except Exception:
+        return {m: {} for m in WORKERS}
+
+
+def _pool(model):
+    """[{port, gpu}]，来自 settings 的 {gpu: n}。"""
+    cfg = _tts_models_cfg().get(model) or {}
+    out = []
+    idx = 0
+    base = WORKERS[model]["port"]
+    for gpu in sorted(cfg, key=lambda x: int(x)):
+        n = int(cfg.get(gpu) or 0)
+        for _ in range(max(0, n)):
+            out.append({"port": base + idx, "gpu": int(gpu)})
+            idx += 1
+    return out
+
+
+def _url(port, path):
+    return f"http://127.0.0.1:{port}{path}"
+
+
+def _alive_port(port):
+    try:
+        r = requests.get(_url(port, "/health"), timeout=TIMEOUT["health"])
         return r.status_code == 200 and r.json().get("ok")
     except Exception:
         return False
 
 
-def _start_worker(model, wait=120):
-    if _alive(model):
+def _alive_workers(model):
+    return [w for w in _pool(model) if _alive_port(w["port"])]
+
+
+def _start(model, w):
+    key = (model, w["port"])
+    p = _procs.get(key)
+    if p is not None and p.poll() is None:
         return True
-    w = WORKERS[model]
-    log = open(f"/tmp/tts_{model}.log", "ab")
+    info = WORKERS[model]
+    env = os.environ.copy()
+    env["CUDA_VISIBLE_DEVICES"] = str(w["gpu"])
+    log = open(f"/tmp/tts_{model}_{w['port']}.log", "ab")
     p = subprocess.Popen(
-        [w["py"], "-m", w["mod"], "--port", str(w["port"])],
-        cwd=REPO, stdout=log, stderr=log, start_new_session=True)
-    _procs[model] = p
+        [info["py"], "-m", info["mod"], "--port", str(w["port"])],
+        cwd=REPO, env=env, stdout=log, stderr=log, start_new_session=True)
+    _procs[key] = p
     t0 = time.time()
-    while time.time() - t0 < wait:
-        if _alive(model):
+    while time.time() - t0 < 120:
+        if _alive_port(w["port"]):
             return True
         if p.poll() is not None:
             return False
@@ -158,56 +173,67 @@ def _start_worker(model, wait=120):
     return False
 
 
-def _stop_worker(model, kill=False):
-    p = _procs.pop(model, None)
-    if p and p.poll() is None:
-        if kill:
-            p.kill()
-        else:
+def _ensure_model(model):
+    """确保该模型的池中 worker 全部启动并加载模型。返回是否可用。"""
+    pool = _pool(model)
+    if not pool:
+        return False
+    with _pool_lock:
+        ok = False
+        for w in pool:
+            if not _alive_port(w["port"]):
+                if not _start(model, w):
+                    continue
             try:
-                p.terminate()
-                p.wait(timeout=20)
+                r = requests.post(_url(w["port"], "/load"), timeout=TIMEOUT["load"])
+                if r.status_code == 200:
+                    ok = True
             except Exception:
-                p.kill()
-    if _alive(model):
-        try:
-            requests.post(_url(model, "/unload"), timeout=60)
-        except Exception:
-            pass
+                pass
+        return ok
 
 
-def _unload_all(except_model=None):
-    for m in WORKERS:
-        if m == except_model:
-            continue
-        if _alive(m):
+def _pick_worker(model):
+    """在存活 worker 中轮询。"""
+    workers = _alive_workers(model)
+    if not workers:
+        return None
+    i = _rr.get(model, 0)
+    _rr[model] = i + 1
+    return workers[i % len(workers)]
+
+
+def _unload_model(model):
+    for w in _pool(model):
+        if _alive_port(w["port"]):
             try:
-                requests.post(_url(m, "/unload"), timeout=60)
+                requests.post(_url(w["port"], "/unload"), timeout=120)
             except Exception:
                 pass
 
 
+# ── 接口 ──────────────────────────────────────────────────────
+
 @app.get("/health")
 def health():
-    return {"ok": True, "active": _active["model"],
-            "workers": {m: _alive(m) for m in WORKERS}}
+    return {"ok": True, "workers": {m: len(_alive_workers(m)) for m in WORKERS}}
 
 
 @app.get("/api/models", dependencies=[Depends(require_key)])
 def models():
     out = {}
-    for m, w in WORKERS.items():
-        info = {"port": w["port"], "desc": w["desc"], "running": _alive(m),
-                "loaded": False}
-        if info["running"]:
-            try:
-                h = requests.get(_url(m, "/health"), timeout=5).json()
-                info["loaded"] = h.get("loaded", False)
-                info["mem"] = h.get("mem")
-            except Exception:
-                pass
-        out[m] = info
-    return {"ok": True, "active": _active["model"], "models": out}
+    for m, info in WORKERS.items():
+        pool = _pool(m)
+        alive = _alive_workers(m)
+        out[m] = {
+            "desc": info["desc"],
+            "configured": len(pool),
+            "running": len(alive),
+            "workers": [{"port": w["port"], "gpu": w["gpu"],
+                         "alive": w["port"] in [a["port"] for a in alive]}
+                        for w in pool],
+        }
+    return {"ok": True, "models": out}
 
 
 @app.post("/api/load", dependencies=[Depends(require_admin)])
@@ -215,63 +241,60 @@ def load(req: dict):
     model = (req.get("model") or "").strip()
     if model not in WORKERS:
         raise HTTPException(400, f"model 必须是 {list(WORKERS)}")
-    _unload_all(except_model=model)
-    if not _start_worker(model):
-        raise HTTPException(503, f"{model} worker 启动失败，见 /tmp/tts_{model}.log")
-    try:
-        r = requests.post(_url(model, "/load"), timeout=TIMEOUT["load"])
-    except Exception as e:
-        raise HTTPException(503, f"{model} 加载失败: {e}")
-    if r.status_code != 200:
-        raise HTTPException(r.status_code, r.text)
-    _active["model"] = model
-    return r.json()
+    if not _pool(model):
+        raise HTTPException(409, f"{model} 未在 settings.json 的 tts_models 中配置并发数")
+    if not _ensure_model(model):
+        raise HTTPException(503, f"{model} 加载失败，见 /tmp/tts_{model}_*.log")
+    return {"ok": True, "workers": len(_alive_workers(model))}
 
 
 @app.post("/api/unload", dependencies=[Depends(require_admin)])
 def unload(req: dict | None = None):
-    model = (req or {}).get("model") or _active["model"]
-    if model and model in WORKERS and _alive(model):
-        r = requests.post(_url(model, "/unload"), timeout=120)
-        _active["model"] = None
-        return r.json()
-    _unload_all()
-    _active["model"] = None
+    model = (req or {}).get("model") or ""
+    if model and model in WORKERS:
+        _unload_model(model)
+        return {"ok": True}
+    for m in WORKERS:
+        _unload_model(m)
     return {"ok": True}
 
 
 @app.post("/api/speak", dependencies=[Depends(require_key)])
 def speak(req: dict):
-    model = (req.get("model") or _active["model"] or "").strip()
+    model = (req.get("model") or "").strip()
     if model not in WORKERS:
-        raise HTTPException(400, "请先 POST /api/load，或在请求里指定 model")
-    state = _ensure_loaded(model)
-    if state == "busy":
-        raise HTTPException(409, f"当前驻留的是 {_active['model']}，"
-                                 f"切换模型需要 admin 调用 /api/load")
-    if state != "ok":
+        raise HTTPException(400, f"model 必须是 {list(WORKERS)}")
+    if not _pool(model):
+        raise HTTPException(409, f"{model} 未配置并发数（settings.json tts_models）")
+    if not _alive_workers(model) and not _ensure_model(model):
         raise HTTPException(503, f"{model} 加载失败")
+    w = _pick_worker(model)
+    if w is None:
+        raise HTTPException(503, f"{model} 无可用 worker")
     try:
-        r = requests.post(_url(model, "/speak"), json=req, timeout=TIMEOUT["speak"])
+        r = requests.post(_url(w["port"], "/speak"), json=req,
+                          timeout=TIMEOUT["speak"])
     except requests.Timeout:
         raise HTTPException(504, "推理超时")
     if r.status_code != 200:
         raise HTTPException(r.status_code, r.text)
-    headers = {k: v for k, v in r.headers.items()
-               if k.lower().startswith("x-")}
+    headers = {k: v for k, v in r.headers.items() if k.lower().startswith("x-")}
     return Response(content=r.content, media_type="audio/wav", headers=headers)
 
 
 @app.post("/api/voices/clone", dependencies=[Depends(require_key)])
 async def clone(file: UploadFile = File(...), name: str = Form(""),
                 ref_text: str = Form(""), model: str = Form("")):
-    m = (model or _active["model"] or "").strip()
+    m = (model or "").strip()
     if m not in WORKERS:
-        raise HTTPException(400, "请先 /api/load，或传 model 字段")
-    if not _alive(m):
-        raise HTTPException(503, f"{m} 未运行")
+        raise HTTPException(400, f"model 必须是 {list(WORKERS)}")
+    if not _alive_workers(m) and not _ensure_model(m):
+        raise HTTPException(503, f"{m} 加载失败")
+    w = _pick_worker(m)
+    if w is None:
+        raise HTTPException(503, f"{m} 无可用 worker")
     data = await file.read()
-    r = requests.post(_url(m, "/voices/clone"),
+    r = requests.post(_url(w["port"], "/voices/clone"),
                       files={"file": (file.filename or "ref.wav", data)},
                       data={"name": name, "ref_text": ref_text}, timeout=120)
     return JSONResponse(r.json(), status_code=r.status_code)
@@ -279,36 +302,41 @@ async def clone(file: UploadFile = File(...), name: str = Form(""),
 
 @app.post("/api/voices/design", dependencies=[Depends(require_key)])
 def design(req: dict):
-    m = (req.get("model") or _active["model"] or "").strip()
+    m = (req.get("model") or "").strip()
     if m not in WORKERS:
-        raise HTTPException(400, "请先 /api/load")
-    if not _alive(m):
-        raise HTTPException(503, f"{m} 未运行")
-    r = requests.post(_url(m, "/voices/design"), json=req, timeout=1800)
+        raise HTTPException(400, f"model 必须是 {list(WORKERS)}")
+    if not _alive_workers(m) and not _ensure_model(m):
+        raise HTTPException(503, f"{m} 加载失败")
+    w = _pick_worker(m)
+    if w is None:
+        raise HTTPException(503, f"{m} 无可用 worker")
+    r = requests.post(_url(w["port"], "/voices/design"), json=req, timeout=1800)
     return JSONResponse(r.json(), status_code=r.status_code)
 
 
 @app.get("/api/voices", dependencies=[Depends(require_key)])
 def voices():
-    m = _active["model"]
-    if not m:
-        # 音色库是共享目录，随便找一个运行中的 worker 即可
-        for cand in WORKERS:
-            if _alive(cand):
-                m = cand
-                break
-    if not m:
-        raise HTTPException(503, "没有运行中的 worker")
-    r = requests.get(_url(m, "/voices"), timeout=60)
-    return JSONResponse(r.json(), status_code=r.status_code)
+    for m in WORKERS:
+        if _alive_workers(m):
+            w = _pick_worker(m)
+            if w is None:
+                continue
+            r = requests.get(_url(w["port"], "/voices"), timeout=60)
+            return JSONResponse(r.json(), status_code=r.status_code)
+    raise HTTPException(503, "没有运行中的 worker")
 
 
 @app.post("/api/train", dependencies=[Depends(require_admin)])
 def train(req: dict):
-    m = (req.get("model") or _active["model"] or "").strip()
+    m = (req.get("model") or "").strip()
     if m not in WORKERS:
-        raise HTTPException(400, "请先 /api/load")
-    r = requests.post(_url(m, "/train"), json=req, timeout=TIMEOUT["train"])
+        raise HTTPException(400, f"model 必须是 {list(WORKERS)}")
+    if not _alive_workers(m) and not _ensure_model(m):
+        raise HTTPException(503, f"{m} 加载失败")
+    w = _pick_worker(m)
+    if w is None:
+        raise HTTPException(503, f"{m} 无可用 worker")
+    r = requests.post(_url(w["port"], "/train"), json=req, timeout=TIMEOUT["train"])
     return JSONResponse(r.json(), status_code=r.status_code)
 
 

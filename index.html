@@ -690,7 +690,7 @@ client = httpx.Client(verify="imagehub.crt")</pre>
     </div>
     <div class="row" style="margin-top:10px;gap:12px;flex-wrap:wrap;align-items:center">
       <span class="small">TTS 运行 GPU：</span>
-      <span id="ttsGpuBox" style="display:flex;gap:12px;flex-wrap:wrap"></span>
+      <div id="ttsGpuBox" style="display:flex;flex-direction:column;gap:8px"></div>
       <span class="sub">勾选要用的 GPU，并填每个 GPU 的 worker 数（1 起，不设单卡上限）。每个 worker 约 12GB；单卡超过 1~2 个就可能 OOM，请按显存设置。修改时 TTS 空闲会自动释放，运行中需先释放 TTS。</span>
     </div>
     <div class="row" style="margin-top:10px;gap:12px;flex-wrap:wrap;align-items:center">
@@ -1638,28 +1638,26 @@ async function loadSettings(){
                  edit:"setConcEdit", h3:"setConcH3"};
     for(const k in ids){ document.getElementById(ids[k]).value = mc[k] || defaults[k]; }
     const gw = d.tts_gpu_workers || {"0":1,"1":1};
-    const gpuIdxs = d.gpu_indices || [0,1];
+    const tm = d.tts_models || {};
+    const gpuIdxs = d.gpu_indices || [0,1,2,3];
     const gbox = document.getElementById("ttsGpuBox");
     if(gbox){
-      gbox.innerHTML = gpuIdxs.map(i => {
-        const n = parseInt(gw[i] ?? gw[String(i)] ?? 0) || 0;
-        return `<label class="small" style="flex-direction:row;align-items:center;gap:6px">
-          <input type="checkbox" class="ttsGpuChk" value="${i}" ${n > 0 ? "checked" : ""}>
-          GPU${i}
-          <input type="number" class="ttsGpuPer" data-gpu="${i}" min="0" value="${n > 0 ? n : 1}" style="width:56px">
-          并发</label>`;
+      const ttsRows = [
+        ["qwen3-tts", "Qwen3-TTS", gw, "三合一模型，单实例 12~18GB。建议并发：24G 卡 1，48G 卡 2；与图像服务互斥。"],
+        ["cosyvoice3", "CosyVoice3", tm.cosyvoice3 || {}, "0.5B，单实例约 3.9GB。建议并发：24G 卡 5，48G 卡 11；支持方言与文字设计音色。"],
+        ["indextts2", "IndexTTS2", tm.indextts2 || {}, "1.5B，单实例约 8.1GB。建议并发：24G 卡 2，48G 卡 5；情感/时长控制强。"],
+        ["moss", "MOSS-TTS", tm.moss || {}, "1.7B，单实例 13.4GB，长文本峰值 22GB。建议并发：24G 卡 1 且独占；长文本稳定但较慢。"],
+      ];
+      gbox.innerHTML = ttsRows.map(([k, name, cfg, tip]) => {
+        const cells = gpuIdxs.map(i => {
+          const n = parseInt(cfg[i] ?? cfg[String(i)] ?? 0) || 0;
+          return `<label class="small" style="flex-direction:row;align-items:center;gap:4px">GPU${i}
+            <input type="number" class="ttsMdlPer" data-model="${k}" data-gpu="${i}" min="0" value="${n}" style="width:48px"></label>`;
+        }).join("");
+        return `<div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+          <b style="min-width:100px">${name}</b>${cells}
+          <span title="${tip}" style="cursor:help;color:#a9b3c6">ⓘ</span></div>`;
       }).join("");
-      gbox.querySelectorAll(".ttsGpuChk").forEach(cb => {
-        const per = gbox.querySelector(`.ttsGpuPer[data-gpu="${cb.value}"]`);
-        if(!per) return;
-        cb.onchange = () => {
-          if(cb.checked && (parseInt(per.value) || 0) === 0) per.value = 1;
-          if(!cb.checked) per.value = 0;
-        };
-        per.oninput = () => {
-          cb.checked = (parseInt(per.value) || 0) > 0;
-        };
-      });
     }
     const me = d.model_enabled || {};
     const enIds = {h3:"setEnH3", qwen:"setEnQwen", zimage:"setEnZimage",
@@ -1673,14 +1671,14 @@ async function loadSettings(){
 
 async function saveSettings(){
   const ttsGpuWorkers = {};
-  document.querySelectorAll(".ttsGpuChk").forEach(cb => {
-    if(!cb.checked) return;
-    const per = document.querySelector(`.ttsGpuPer[data-gpu="${cb.value}"]`);
-    let n = parseInt(per ? per.value : "1");
-    if(!(n >= 1)) n = 1;
-    ttsGpuWorkers[cb.value] = n;
+  const ttsModels = {cosyvoice3:{}, indextts2:{}, moss:{}};
+  document.querySelectorAll(".ttsMdlPer").forEach(inp => {
+    const m = inp.dataset.model, g = inp.dataset.gpu;
+    let n = parseInt(inp.value); if(!(n >= 0)) n = 0;
+    if(m === "qwen3-tts"){ if(n > 0) ttsGpuWorkers[g] = n; }
+    else if(ttsModels[m]){ if(n > 0) ttsModels[m][g] = n; }
   });
-  if(!Object.keys(ttsGpuWorkers).length){ showToast("TTS 至少勾选一个 GPU", "err"); return; }
+  if(!Object.keys(ttsGpuWorkers).length){ showToast("Qwen3-TTS 至少设置一个 GPU 并发", "err"); return; }
   const body = {
     backend: document.getElementById("setBackend").value,
     gate: document.getElementById("setGate").checked,
@@ -1704,7 +1702,8 @@ async function saveSettings(){
       nemotron: document.getElementById("setEnNemotron").checked,
       edit: document.getElementById("setEnEdit").checked
     },
-    tts_gpu_workers: ttsGpuWorkers
+    tts_gpu_workers: ttsGpuWorkers,
+    tts_models: ttsModels
   };
   document.getElementById("setStatus").textContent = "保存中…";
   try{

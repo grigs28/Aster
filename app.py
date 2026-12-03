@@ -44,7 +44,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.9.4"          # ImageHub 版本号（1.9.4：edit 直连端口 5564→5560，避开 Docker 容器映射冲突）
+APP_VERSION = "1.9.5"          # ImageHub 版本号（1.9.5：TTS 按模型×GPU 配置并发）
 APP_BUILD = "2026-12-01"
 
 logger = logging.getLogger("imagehub")
@@ -110,7 +110,10 @@ _DEF_SETTINGS = {"backend": "direct", "gate": False, "clocks": False,
                  "switch_debounce_ms": 300, "model_concurrency": {},
                  "model_enabled": {},
                  "tts_gpu_workers": {str(g): int(_tts_default_per_gpu)
-                                     for g in _tts_default_gpus}}
+                                     for g in _tts_default_gpus},
+                 "tts_models": {"cosyvoice3": {}, "indextts2": {}, "moss": {}}}
+
+TTS_MULTI_MODELS = ("cosyvoice3", "indextts2", "moss")
 
 
 def _load_settings():
@@ -204,6 +207,36 @@ def _clean_tts_gpu_workers(raw):
     if sum(out.values()) > 64:
         raise HTTPException(400, "TTS worker 总数不能超过 64（防误操作）")
     return {k: out[k] for k in sorted(out, key=int)}
+
+
+def _clean_tts_models(raw):
+    """多模型 TTS 配置：{model: {gpu: worker数}}，0/缺省 = 不启动。"""
+    allowed = set(_gpu_indices())
+    out = {}
+    for m, cfg in (raw or {}).items():
+        if m not in TTS_MULTI_MODELS:
+            continue
+        clean = {}
+        for k, v in (cfg or {}).items():
+            try:
+                gpu = int(k)
+            except (TypeError, ValueError):
+                continue
+            if gpu not in allowed:
+                continue
+            try:
+                n = int(v)
+            except (TypeError, ValueError):
+                n = 0
+            n = max(0, n)
+            if n > 0:
+                clean[str(gpu)] = n
+        out[m] = {k: clean[k] for k in sorted(clean, key=int)}
+    for m in TTS_MULTI_MODELS:
+        out.setdefault(m, {})
+    if sum(sum(c.values()) for c in out.values()) > 64:
+        raise HTTPException(400, "多模型 TTS worker 总数不能超过 64（防误操作）")
+    return out
 
 
 def _tts_worker_specs(gpu_workers):
@@ -3061,6 +3094,7 @@ class SettingsReq(BaseModel):
     model_concurrency: Optional[dict] = None
     model_enabled: Optional[dict] = None
     tts_gpu_workers: Optional[dict] = None
+    tts_models: Optional[dict] = None
 
 
 @app.get("/api/settings")
@@ -3114,6 +3148,8 @@ def api_set_settings(req: SettingsReq, request: Request):
     if new_specs != TTS_WORKERS and _tts_config_busy():
         raise HTTPException(409, "TTS 正在加载/生成，请先释放 TTS 再修改 GPU 配置")
     _settings["tts_gpu_workers"] = new_map
+    if req.tts_models is not None:
+        _settings["tts_models"] = _clean_tts_models(req.tts_models)
     _save_settings()
     _schedule_thread_limit()
     if new_specs != TTS_WORKERS:
