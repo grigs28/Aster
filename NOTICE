@@ -1,6 +1,7 @@
 ImageHub
 
 变更记录：
+2026-12-03  v1.9.27 TTS 未启用的模型改为显式回传空配置，修复取消启用后后端合并保留旧值、禁用无效的问题。
 2026-12-03  v1.9.26 修复部分保存 tts_models 时清空其他模型配置：改为以现有配置为底合并。
 2026-12-03  v1.9.25 修复 TTS 预热在 begin 失败时仍调用 _tts_end_request 导致的计数不平衡。
 2026-12-03  v1.9.24 接入 MOSS-VoiceGenerator：新增 moss-vg worker（5730）、网关模型与 TTS 表行；/api/voices/design 与 speak(instruct) 可路由到它（显存约 22G，与 MOSS-TTS 互斥）。
