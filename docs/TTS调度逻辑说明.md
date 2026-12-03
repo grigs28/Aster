@@ -52,7 +52,45 @@ X 未加载
   └─ 加载 X → 服务
 ```
 
-### 3.3 失败码
+### 3.3 调度执行细节
+
+每次 `speak` / `design` 都先调用 `_switch_model(model)`：
+
+```python
+def _switch_model(model):
+    if _loaded_workers(model):        # 已加载？
+        return "ok"                   # → 直接服务（毫秒级，插队）
+    limit, timeout, debounce = _sched_params()
+    with _waiting_lock:
+        if _waiting["n"] >= limit:    # queue_limit=500
+            return "full"             # → 429
+        _waiting["n"] += 1
+    try:
+        if not _wait_idle(model, timeout):   # queue_timeout=600s
+            return "timeout"                 # → 504
+        if debounce > 0:                     # switch_debounce_ms=300
+            time.sleep(debounce / 1000)
+        with _with_switch_locks(model):      # GPU 锁，180s 超时
+            if _loaded_workers(model):       # 二次检查
+                return "ok"
+            if _free_mem_for(gpus) is None:
+                return "fail"                # 显存未知，不清 GPU
+            卸载其他模型（hard kill）
+            _wait_free_for(gpus, need, 120)  # 等显存 ≥ 预留值
+            return "ok" if _ensure_model(model) else "fail"
+    finally:
+        with _waiting_lock:
+            _waiting["n"] -= 1
+```
+
+要点：
+
+- **排队只发生在“需要切换”的请求**；已加载模型的请求不排队、不等 active
+- `_wait_idle` 每秒轮询其他 worker 的 `health.active`，归零才继续（不打断长文本）
+- 等锁期间二次检查 `_loaded_workers`，别人已加载好就直接复用
+- `_waiting` 计数受 `queue_limit` 约束，超限 429
+
+### 3.4 失败码
 
 | 状态 | 含义 |
 |---|---|
