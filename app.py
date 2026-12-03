@@ -44,7 +44,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.9.58"         # ImageHub 版本号（1.9.58：新增 MOSS-TTS v1.5 两个模型）
+APP_VERSION = "1.9.59"         # ImageHub 版本号（1.9.59：TTS 表标注输出采样率）
 APP_BUILD = "2026-12-01"
 
 logger = logging.getLogger("imagehub")

@@ -1,5 +1,7 @@
 ImageHub
 
+2026-12-03  v1.9.59 设置页 TTS 表模型名后标注输出采样率：moss15 蓝色 48kHz 徽标（原生 48k 立体声），
+其余模型灰色 24kHz；实测 moss15 输出 48000Hz/2 声道/PCM16，频谱验证非上采样。
 2026-12-03  v1.9.58（修复）moss15 加载死结：worker alive 但 server 加载中时，_wait_free_for 等待的
 显存正被自己 server 占用 → 永久 503；改为 worker 已 alive 时跳过显存等待直接 _ensure_model，
 显存等待仅在目标完全无 worker 时进行。移除默认 max_tokens=7500（server 预热后 speak 500），
