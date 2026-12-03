@@ -121,17 +121,30 @@ def _tts_models_cfg():
 
 
 def _pool(model):
-    """[{port, gpu}]，来自 settings 的 {gpu: n}。"""
+    """[{port, gpus}]，来自 settings 的 {gpus: [...], instances: n}。
+
+    每个实例绑定 gpus 列表：单卡模型 gpus=[0]；双卡模型 gpus=[0,1]。
+    兼容旧格式 {gpu: n}（取第一个非零项）。
+    """
     cfg = _tts_models_cfg().get(model) or {}
-    out = []
-    idx = 0
     base = WORKERS[model]["port"]
-    for gpu in sorted(cfg, key=lambda x: int(x)):
-        n = int(cfg.get(gpu) or 0)
-        for _ in range(max(0, n)):
-            out.append({"port": base + idx, "gpu": int(gpu)})
-            idx += 1
-    return out
+    if "gpus" in cfg or "instances" in cfg:
+        gpus = [int(g) for g in (cfg.get("gpus") or [])]
+        n = int(cfg.get("instances") or 0)
+        if not gpus or n <= 0:
+            return []
+        return [{"port": base + i, "gpus": gpus} for i in range(n)]
+    items = []
+    for k, v in cfg.items():
+        try:
+            items.append((int(k), int(v)))
+        except (TypeError, ValueError):
+            continue
+    items = [(g, n) for g, n in sorted(items) if n > 0]
+    if not items:
+        return []
+    return [{"port": base + i, "gpus": [items[0][0]]}
+            for i in range(items[0][1])]
 
 
 def _url(port, path):
@@ -157,7 +170,7 @@ def _start(model, w):
         return True
     info = WORKERS[model]
     env = os.environ.copy()
-    env["CUDA_VISIBLE_DEVICES"] = str(w["gpu"])
+    env["CUDA_VISIBLE_DEVICES"] = ",".join(str(g) for g in w["gpus"])
     log = open(f"/tmp/tts_{model}_{w['port']}.log", "ab")
     p = subprocess.Popen(
         [info["py"], "-m", info["mod"], "--port", str(w["port"])],
@@ -229,7 +242,7 @@ def models():
             "desc": info["desc"],
             "configured": len(pool),
             "running": len(alive),
-            "workers": [{"port": w["port"], "gpu": w["gpu"],
+            "workers": [{"port": w["port"], "gpus": w["gpus"],
                          "alive": w["port"] in [a["port"] for a in alive]}
                         for w in pool],
         }

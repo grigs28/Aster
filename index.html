@@ -1648,8 +1648,10 @@ async function loadSettings(){
     const gpuIdxs = d.gpu_indices || [0,1,2,3];
     const gbox = document.getElementById("ttsGpuBox");
     if(gbox){
+      const gwGpus = Object.keys(gw).map(Number).filter(g => (parseInt(gw[g]) || 0) > 0);
+      const gwInst = Math.max(1, ...Object.values(gw).map(v => parseInt(v) || 0));
       const ttsRows = [
-        ["qwen3-tts", "Qwen3-TTS", gw,
+        ["qwen3-tts", "Qwen3-TTS", {gpus: gwGpus, instances: gwGpus.length ? gwInst : 0},
          "特点：三合一（预设音色/音色设计/克隆），中文克隆强，10 语言。\n显存：单实例 12~18GB。\n建议并发：24G 卡 1，48G 卡 2。\n与图像服务互斥，图像生成时会停掉。"],
         ["cosyvoice3", "CosyVoice3", tm.cosyvoice3 || {},
          "特点：0.5B 轻量，RTF 0.37（比实时快 2.7 倍），9 语言 + 18 种方言，支持文字描述设计音色。\n显存：单实例约 3.9GB。\n建议并发：24G 卡 5，48G 卡 11。"],
@@ -1659,13 +1661,16 @@ async function loadSettings(){
          "特点：长文本最稳定（可到 1 小时），31 语言，token 级时长控制。\n显存：单实例 13.4GB，长文本峰值 22GB。\n建议并发：24G 卡 1 且独占；速度最慢（RTF 1.3~1.4）。"],
       ];
       gbox.innerHTML = ttsRows.map(([k, name, cfg, tip]) => {
+        const cg = (cfg.gpus || []).map(Number);
         const cells = gpuIdxs.map(i => {
-          const n = parseInt(cfg[i] ?? cfg[String(i)] ?? 0) || 0;
-          return `<label class="small" style="flex-direction:row;align-items:center;gap:4px">GPU${i}
-            <input type="number" class="ttsMdlPer" data-model="${k}" data-gpu="${i}" min="0" value="${n}" style="width:48px"></label>`;
+          const checked = cg.includes(Number(i));
+          return `<label class="small" style="flex-direction:row;align-items:center;gap:4px">
+            <input type="checkbox" class="ttsMdlGpu" data-model="${k}" data-gpu="${i}" ${checked ? "checked" : ""}>GPU${i}</label>`;
         }).join("");
         return `<div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
           <b style="min-width:100px">${name}</b>${cells}
+          <label class="small" style="flex-direction:row;align-items:center;gap:4px">实例
+            <input type="number" class="ttsMdlInst" data-model="${k}" min="0" max="64" value="${parseInt(cfg.instances) || 0}" style="width:48px"></label>
           <span data-tip="${tip}" style="color:#a9b3c6">ⓘ</span></div>`;
       }).join("");
     }
@@ -1684,13 +1689,26 @@ async function loadSettings(){
 async function saveSettings(){
   const ttsGpuWorkers = {};
   const ttsModels = {cosyvoice3:{}, indextts2:{}, moss:{}};
-  document.querySelectorAll(".ttsMdlPer").forEach(inp => {
-    const m = inp.dataset.model, g = inp.dataset.gpu;
-    let n = parseInt(inp.value); if(!(n >= 0)) n = 0;
-    if(m === "qwen3-tts"){ if(n > 0) ttsGpuWorkers[g] = n; }
-    else if(ttsModels[m]){ if(n > 0) ttsModels[m][g] = n; }
+  const gpusByModel = {};
+  document.querySelectorAll(".ttsMdlGpu").forEach(cb => {
+    if(!cb.checked) return;
+    const m = cb.dataset.model;
+    (gpusByModel[m] = gpusByModel[m] || []).push(parseInt(cb.dataset.gpu));
   });
-  if(!Object.keys(ttsGpuWorkers).length){ showToast("Qwen3-TTS 至少设置一个 GPU 并发", "err"); return; }
+  const instByModel = {};
+  document.querySelectorAll(".ttsMdlInst").forEach(inp => {
+    let n = parseInt(inp.value); if(!(n >= 0)) n = 0;
+    instByModel[inp.dataset.model] = n;
+  });
+  const qg = gpusByModel["qwen3-tts"] || [];
+  const qi = instByModel["qwen3-tts"] || 0;
+  if(qg.length && qi > 0){ qg.forEach(g => ttsGpuWorkers[g] = qi); }
+  for(const m of Object.keys(ttsModels)){
+    const g = gpusByModel[m] || [];
+    const n = instByModel[m] || 0;
+    if(g.length && n > 0) ttsModels[m] = {gpus: g, instances: n};
+  }
+  if(!Object.keys(ttsGpuWorkers).length){ showToast("Qwen3-TTS 至少勾一张卡并设置实例数", "err"); return; }
   const body = {
     backend: document.getElementById("setBackend").value,
     gate: document.getElementById("setGate").checked,

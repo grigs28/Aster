@@ -44,7 +44,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.9.6"          # ImageHub 版本号（1.9.6：启用模型加 TTS 开关，TTS 提示白字大号含特点）
+APP_VERSION = "1.9.7"          # ImageHub 版本号（1.9.7：TTS 模型支持卡组+实例数，为双卡模型预留）
 APP_BUILD = "2026-12-01"
 
 logger = logging.getLogger("imagehub")
@@ -211,32 +211,53 @@ def _clean_tts_gpu_workers(raw):
 
 
 def _clean_tts_models(raw):
-    """多模型 TTS 配置：{model: {gpu: worker数}}，0/缺省 = 不启动。"""
+    """多模型 TTS 配置：{model: {gpus: [卡...], instances: 实例数}}。
+
+    每个实例绑定 gpus 列表：单卡模型 gpus=[0]；将来双卡模型 gpus=[0,1]。
+    兼容旧格式 {gpu: worker数}（取第一个非零项转换）。
+    """
     allowed = set(_gpu_indices())
     out = {}
     for m, cfg in (raw or {}).items():
         if m not in TTS_MULTI_MODELS:
             continue
-        clean = {}
-        for k, v in (cfg or {}).items():
+        cfg = cfg or {}
+        if "gpus" in cfg or "instances" in cfg:
+            gpus = []
+            for g in (cfg.get("gpus") or []):
+                try:
+                    g = int(g)
+                except (TypeError, ValueError):
+                    continue
+                if g in allowed and g not in gpus:
+                    gpus.append(g)
             try:
-                gpu = int(k)
-            except (TypeError, ValueError):
-                continue
-            if gpu not in allowed:
-                continue
-            try:
-                n = int(v)
+                n = int(cfg.get("instances") or 0)
             except (TypeError, ValueError):
                 n = 0
-            n = max(0, n)
-            if n > 0:
-                clean[str(gpu)] = n
-        out[m] = {k: clean[k] for k in sorted(clean, key=int)}
+            n = max(0, min(64, n))
+            if not gpus or n <= 0:
+                out[m] = {"gpus": [], "instances": 0}
+            else:
+                out[m] = {"gpus": sorted(gpus), "instances": n}
+        else:
+            # 旧格式 {gpu: worker数}：取第一个非零项
+            items = []
+            for k, v in cfg.items():
+                try:
+                    gpu = int(k)
+                    n = int(v)
+                except (TypeError, ValueError):
+                    continue
+                if gpu in allowed and n > 0:
+                    items.append((gpu, n))
+            items.sort()
+            out[m] = ({"gpus": [items[0][0]], "instances": items[0][1]}
+                      if items else {"gpus": [], "instances": 0})
     for m in TTS_MULTI_MODELS:
-        out.setdefault(m, {})
-    if sum(sum(c.values()) for c in out.values()) > 64:
-        raise HTTPException(400, "多模型 TTS worker 总数不能超过 64（防误操作）")
+        out.setdefault(m, {"gpus": [], "instances": 0})
+    if sum(c.get("instances", 0) for c in out.values()) > 64:
+        raise HTTPException(400, "多模型 TTS 实例总数不能超过 64（防误操作）")
     return out
 
 
