@@ -380,21 +380,20 @@ def _design_with(model, req):
 
 
 def _ensure_fallback_loaded(fb):
-    """加载兜底模型：Condition 原子单飞，卸载/加载 I/O 在锁外。"""
+    """加载兜底模型：Condition 原子单飞，等待有硬超时，网络 I/O 一律在锁外。"""
     if _alive_workers(fb):
         return True
+    deadline = time.monotonic() + 300
     with _fallback_cond:
         while _fallback_state["loading"]:
-            _fallback_cond.wait(timeout=300)
-            if _alive_workers(fb):
-                return True
-            if not _fallback_state["loading"]:
-                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            _fallback_cond.wait(timeout=remaining)
+        _fallback_state["loading"] = True
+    try:
         if _alive_workers(fb):
             return True
-        _fallback_state["loading"] = True
-    ok = False
-    try:
         for other in WORKERS:
             if other != fb and _alive_workers(other):
                 _unload_model(other)
