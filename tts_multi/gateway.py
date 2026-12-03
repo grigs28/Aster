@@ -60,6 +60,7 @@ _rr = {}             # model -> round-robin 计数
 _pool_lock = threading.RLock()
 _fallback_cond = threading.Condition()
 _fallback_state = {"loading": False}
+_switch_lock = threading.Lock()
 
 TIMEOUT = {"health": 5, "load": 900, "speak": 3600, "voices": 120, "train": 600}
 
@@ -75,30 +76,49 @@ def _free_mem(idx=0):
              "--format=csv,noheader,nounits"], text=True)
         return int(out.strip())
     except Exception:
-        return 0
+        return None
 
 
-def _wait_free(need, timeout=120, idx=0):
+def _free_mem_for(gpus):
+    vals = [_free_mem(g) for g in gpus]
+    if any(v is None for v in vals):
+        return None
+    return min(vals)
+
+
+def _wait_free_for(gpus, need, timeout=120):
     deadline = time.time() + timeout
     while time.time() < deadline:
-        if _free_mem(idx) >= need:
-            return True
+        free = _free_mem_for(gpus)
+        if free is None or free >= need:
+            return free is not None
         time.sleep(1)
-    return _free_mem(idx) >= need
+    free = _free_mem_for(gpus)
+    return free is not None and free >= need
 
 
 def _switch_model(model):
-    """统一模型切换：卸载其他驻留模型 → 等显存够 → 加载目标。"""
+    """统一模型切换：卸载其他驻留模型 → 等显存够 → 加载目标（串行化）。"""
     need = MODEL_MEM.get(model, 8000)
     if _alive_workers(model):
         return True
-    if _free_mem() < need:
-        for other in WORKERS:
-            if other != model and _alive_workers(other):
-                _unload_model(other, hard=True)
-        if not _wait_free(need, 120):
-            return False
-    return _ensure_model(model)
+    pool = _pool(model)
+    if not pool:
+        return False
+    gpus = pool[0]["gpus"]
+    with _switch_lock:
+        if _alive_workers(model):
+            return True
+        free = _free_mem_for(gpus)
+        if free is None:
+            return False          # 显存状态未知，不驱逐
+        if free < need:
+            for other in WORKERS:
+                if other != model and _alive_workers(other):
+                    _unload_model(other, hard=True)
+            if not _wait_free_for(gpus, need, 120):
+                return False
+        return _ensure_model(model)
 
 
 # ── 鉴权 ──────────────────────────────────────────────────────
