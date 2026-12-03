@@ -378,9 +378,15 @@ def _design_with(model, req):
 
 
 def _fallback_design(m, req):
-    """兜底只用已加载的模型，不在 user 路径上触发加载（避免资源耗尽）。"""
+    """兜底：未加载时先卸载其他驻留模型腾显存，再加载兜底（用户确认的方案 A）。"""
     fb = _tts_fallback()
-    if fb and fb != m and fb in WORKERS and _alive_workers(fb):
+    if fb and fb != m and fb in WORKERS:
+        if not _alive_workers(fb):
+            for other in WORKERS:
+                if other != fb and _alive_workers(other):
+                    _unload_model(other)
+            if not _ensure_model(fb):
+                return None
         w = _pick_worker(fb)
         if w is None:
             return None
