@@ -1636,11 +1636,6 @@ async function loadSettings(){
     document.getElementById("setQueueLimit").value = d.queue_limit || 500;
     document.getElementById("setQueueTimeout").value = d.queue_timeout || 600;
     document.getElementById("setDebounce").value = d.switch_debounce_ms ?? 300;
-    const mc = d.model_concurrency || {};
-    const defaults = {qwen:1, zimage:1, moss:1, edit:1, h3:1};
-    const ids = {qwen:"setConcQwen", zimage:"setConcZimage", moss:"setConcMoss",
-                 edit:"setConcEdit", h3:"setConcH3"};
-    for(const k in ids){ document.getElementById(ids[k]).value = mc[k] || defaults[k]; }
     renderModelTable(d);
     const me = d.model_enabled || {};
     const enIds = {h3:"setEnH3", qwen:"setEnQwen", zimage:"setEnZimage",

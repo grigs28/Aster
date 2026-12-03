@@ -1,6 +1,7 @@
 ImageHub
 
 变更记录：
+2026-12-03  v1.9.16 修复设置页「Cannot set properties of null」：删除表格化后残留的 setConc* 元素引用。
 2026-12-03  v1.9.15 模型表四字段独立可编辑：GPU 勾选 / 卡数 / worker 数 / 并发互不推导；去掉「卡数整除」限制，仅保留「卡数 ≤ 勾选卡数」；TTS 配置加入 qwen3-tts 与 concurrency 字段。
 2026-12-03  v1.9.14 设置页「每模型并发 + IMG 运行 GPU + TTS 运行 GPU」合并为一张表（IMG/TTS 之间横线分隔），列：模型 / GPU0-3 / 卡数 / worker 数 / 并发。
 2026-12-03  v1.9.13 TTS worker 数改为显式配置（与卡数独立）：勾选 GPU 为卡池，每个 worker 按卡数从池中循环取卡；如 2 卡 + 卡数 2 + 8 worker = 8 个双卡实例共享这两张卡。
