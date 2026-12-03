@@ -58,8 +58,8 @@ IMAGEHUB_DB = os.environ.get("IMAGEHUB_DB", "/opt/vLLM/imagehub/imagehub.db")
 _procs = {}          # (model, port) -> Popen
 _rr = {}             # model -> round-robin 计数
 _pool_lock = threading.RLock()
-_fallback_lock = threading.Lock()
-_fallback_loading = threading.Event()
+_fallback_cond = threading.Condition()
+_fallback_state = {"loading": False}
 
 TIMEOUT = {"health": 5, "load": 900, "speak": 3600, "voices": 120, "train": 600}
 
@@ -380,23 +380,30 @@ def _design_with(model, req):
 
 
 def _ensure_fallback_loaded(fb):
-    """加载兜底模型：锁只保护状态转换，卸载/加载 I/O 在锁外。"""
+    """加载兜底模型：Condition 原子单飞，卸载/加载 I/O 在锁外。"""
     if _alive_workers(fb):
         return True
-    if _fallback_loading.is_set():
-        _fallback_loading.wait(timeout=300)
-        return bool(_alive_workers(fb))
-    with _fallback_lock:
+    with _fallback_cond:
+        while _fallback_state["loading"]:
+            _fallback_cond.wait(timeout=300)
+            if _alive_workers(fb):
+                return True
+            if not _fallback_state["loading"]:
+                break
         if _alive_workers(fb):
             return True
-        _fallback_loading.set()
+        _fallback_state["loading"] = True
+    ok = False
     try:
         for other in WORKERS:
             if other != fb and _alive_workers(other):
                 _unload_model(other)
-        return _ensure_model(fb)
+        ok = _ensure_model(fb)
     finally:
-        _fallback_loading.clear()
+        with _fallback_cond:
+            _fallback_state["loading"] = False
+            _fallback_cond.notify_all()
+    return ok
 
 
 def _fallback_design(m, req):
