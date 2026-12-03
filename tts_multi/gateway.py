@@ -137,6 +137,9 @@ def _switch_model(model):
         gpus = pool[0]["gpus"]
         if _loaded_workers(model):
             return True
+        # 显存状态未知时不清 GPU（fail-closed）
+        if _free_mem_for(gpus) is None:
+            return False
         # X 未加载：先清 GPU（卸载其他驻留模型）
         for other in WORKERS:
             if other != model and _alive_workers(other):
