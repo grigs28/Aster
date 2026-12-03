@@ -694,6 +694,10 @@ client = httpx.Client(verify="imagehub.crt")</pre>
       <span class="sub">直连/ComfyUI 实际最大 1；TTS 并发由下方 GPU/worker 配置决定</span>
     </div>
     <div class="row" style="margin-top:10px;gap:12px;flex-wrap:wrap;align-items:center">
+      <span class="small">IMG 运行 GPU：</span>
+      <div id="imgGpuBox" style="display:flex;flex-direction:column;gap:8px"></div>
+    </div>
+    <div class="row" style="margin-top:10px;gap:12px;flex-wrap:wrap;align-items:center">
       <span class="small">TTS 运行 GPU：</span>
       <div id="ttsGpuBox" style="display:flex;flex-direction:column;gap:8px"></div>
       <span class="sub">勾选要用的 GPU，并填每个 GPU 的 worker 数（1 起，不设单卡上限）。每个 worker 约 12GB；单卡超过 1~2 个就可能 OOM，请按显存设置。修改时 TTS 空闲会自动释放，运行中需先释放 TTS。</span>
@@ -1642,6 +1646,41 @@ async function loadSettings(){
     const ids = {qwen:"setConcQwen", zimage:"setConcZimage", moss:"setConcMoss",
                  edit:"setConcEdit", h3:"setConcH3"};
     for(const k in ids){ document.getElementById(ids[k]).value = mc[k] || defaults[k]; }
+    const im = d.img_models || {};
+    const imgRows = [
+      ["qwen", "qwen", 2, "Qwen-Image 2.1 Turbo：双卡 split 运行，单实例约 18GB（分到两卡）。建议勾 2 张卡；1536/2048 依赖 VAE tiling。"],
+      ["zimage", "zimage", 1, "Z-Image Turbo：单卡运行，轻量快速。建议勾 1 张卡。"],
+      ["moss", "moss", 2, "MOSS-Image SFT：双卡 split（MOSS_SPLIT=1），建议勾 2 张卡。"],
+      ["edit", "edit", 2, "Qwen-Image-Edit：双卡 split（EDIT_MODE=split），图片编辑，建议勾 2 张卡。"],
+      ["h3", "h3", 1, "sd.cpp sd-server：单卡，与 ComfyUI 同端口（5568）天然互斥。建议勾 1 张卡。"],
+    ];
+    const ibox = document.getElementById("imgGpuBox");
+    if(ibox){
+      ibox.innerHTML = imgRows.map(([k, name, need, tip]) => {
+        const cfg = im[k] || {};
+        const cg = (cfg.gpus && cfg.gpus.length) ? cfg.gpus.map(Number) : [0, 1];
+        const cells = gpuIdxs.map(i => {
+          const checked = cg.includes(Number(i));
+          return `<label class="small" style="flex-direction:row;align-items:center;gap:4px">
+            <input type="checkbox" class="imgMdlGpu" data-model="${k}" data-gpu="${i}" ${checked ? "checked" : ""}>GPU${i}</label>`;
+        }).join("");
+        return `<div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+          <label class="small" style="flex-direction:row;align-items:center;gap:4px">
+            <input type="checkbox" class="imgMdlEn" data-model="${k}" ${cg.length ? "checked" : ""}>启用</label>
+          <b style="min-width:70px">${name}</b>${cells}
+          <span class="sub">卡数 <b class="imgMdlCnt" data-model="${k}" data-need="${need}" style="color:var(--text)">${cg.length}</b></span>
+          <span data-tip="${tip}" style="color:#a9b3c6">ⓘ</span></div>`;
+      }).join("");
+      const syncCnt = () => {
+        ibox.querySelectorAll(".imgMdlGpu").forEach(cb => {
+          const m = cb.dataset.model;
+          const cnt = ibox.querySelectorAll(`.imgMdlGpu[data-model="${m}"]:checked`).length;
+          const el = ibox.querySelector(`.imgMdlCnt[data-model="${m}"]`);
+          if(el) el.textContent = cnt;
+        });
+      };
+      ibox.querySelectorAll(".imgMdlGpu").forEach(cb => cb.onchange = syncCnt);
+    }
     const gw = d.tts_gpu_workers || {"0":1,"1":1};
     const tm = d.tts_models || {};
     const gpuIdxs = d.gpu_indices || [0,1,2,3];
@@ -1675,8 +1714,18 @@ async function loadSettings(){
           <b style="min-width:100px">${name}</b>${cells}
           <label class="small" style="flex-direction:row;align-items:center;gap:4px">实例
             <input type="number" class="ttsMdlInst" data-model="${k}" min="0" max="64" value="${parseInt(cfg.instances) || 0}" style="width:48px"></label>
+          <span class="sub">卡数 <b class="ttsMdlCnt" data-model="${k}" style="color:var(--text)">${cg.length}</b></span>
           <span data-tip="${tip}" style="color:#a9b3c6">ⓘ</span></div>`;
       }).join("");
+      const syncTtsCnt = () => {
+        gbox.querySelectorAll(".ttsMdlGpu").forEach(cb => {
+          const m = cb.dataset.model;
+          const cnt = gbox.querySelectorAll(`.ttsMdlGpu[data-model="${m}"]:checked`).length;
+          const el = gbox.querySelector(`.ttsMdlCnt[data-model="${m}"]`);
+          if(el) el.textContent = cnt;
+        });
+      };
+      gbox.querySelectorAll(".ttsMdlGpu").forEach(cb => cb.onchange = syncTtsCnt);
     }
     const me = d.model_enabled || {};
     const enIds = {h3:"setEnH3", qwen:"setEnQwen", zimage:"setEnZimage",
@@ -1690,6 +1739,20 @@ async function loadSettings(){
 }
 
 async function saveSettings(){
+  const imgModels = {};
+  const imgGpus = {};
+  document.querySelectorAll(".imgMdlGpu").forEach(cb => {
+    if(!cb.checked) return;
+    const m = cb.dataset.model;
+    (imgGpus[m] = imgGpus[m] || []).push(parseInt(cb.dataset.gpu));
+  });
+  const imgEn = {};
+  document.querySelectorAll(".imgMdlEn").forEach(cb => {
+    imgEn[cb.dataset.model] = cb.checked;
+  });
+  for(const m of Object.keys(imgGpus)){
+    if(imgEn[m] !== false && imgGpus[m].length) imgModels[m] = {gpus: imgGpus[m]};
+  }
   const ttsGpuWorkers = {};
   const ttsModels = {cosyvoice3:{}, indextts2:{}, moss:{}};
   const gpusByModel = {};
@@ -1746,6 +1809,7 @@ async function saveSettings(){
     },
     tts_gpu_workers: ttsGpuWorkers,
     tts_models: ttsModels,
+    img_models: imgModels,
     tts_enabled: (document.querySelector('.ttsMdlEn[data-model="qwen3-tts"]') || {}).checked !== false
   };
   document.getElementById("setStatus").textContent = "保存中…";

@@ -44,7 +44,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.9.8"          # ImageHub 版本号（1.9.8：TTS 启用开关并入模型行）
+APP_VERSION = "1.9.9"          # ImageHub 版本号（1.9.9：IMG 运行 GPU 块，TTS/IMG 均显示卡数）
 APP_BUILD = "2026-12-01"
 
 logger = logging.getLogger("imagehub")
@@ -112,9 +112,10 @@ _DEF_SETTINGS = {"backend": "direct", "gate": False, "clocks": False,
                  "tts_gpu_workers": {str(g): int(_tts_default_per_gpu)
                                      for g in _tts_default_gpus},
                  "tts_models": {"cosyvoice3": {}, "indextts2": {}, "moss": {}},
-                 "tts_enabled": True}
+                 "tts_enabled": True, "img_models": {}}
 
 TTS_MULTI_MODELS = ("cosyvoice3", "indextts2", "moss")
+IMG_MODELS = ("qwen", "zimage", "moss", "edit", "h3")
 
 
 def _load_settings():
@@ -208,6 +209,26 @@ def _clean_tts_gpu_workers(raw):
     if sum(out.values()) > 64:
         raise HTTPException(400, "TTS worker 总数不能超过 64（防误操作）")
     return {k: out[k] for k in sorted(out, key=int)}
+
+
+def _clean_img_models(raw):
+    """图像模型 GPU 配置：{model: {gpus: [卡...]}}，空 = 用 SERVICES 默认。"""
+    allowed = set(_gpu_indices())
+    out = {}
+    for m, cfg in (raw or {}).items():
+        if m not in IMG_MODELS:
+            continue
+        gpus = []
+        for g in (cfg or {}).get("gpus") or []:
+            try:
+                g = int(g)
+            except (TypeError, ValueError):
+                continue
+            if g in allowed and g not in gpus:
+                gpus.append(g)
+        if gpus:
+            out[m] = {"gpus": sorted(gpus)}
+    return out
 
 
 def _clean_tts_models(raw):
@@ -1380,6 +1401,9 @@ def start_service(svc_key, timeout=600):
         return True
     env = os.environ.copy()
     env.update({k: str(v) for k, v in svc.get("env", {}).items()})
+    _img_gpus = (_settings.get("img_models", {}).get(svc_key) or {}).get("gpus")
+    if _img_gpus:
+        env["CUDA_VISIBLE_DEVICES"] = ",".join(str(g) for g in _img_gpus)
     env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     log = open(f"/var/log/imagehub_{svc_key}.log", "ab", buffering=0)
     if svc.get("cmd"):
@@ -3120,6 +3144,7 @@ class SettingsReq(BaseModel):
     tts_gpu_workers: Optional[dict] = None
     tts_models: Optional[dict] = None
     tts_enabled: Optional[bool] = None
+    img_models: Optional[dict] = None
 
 
 @app.get("/api/settings")
@@ -3177,6 +3202,8 @@ def api_set_settings(req: SettingsReq, request: Request):
         _settings["tts_models"] = _clean_tts_models(req.tts_models)
     if req.tts_enabled is not None:
         _settings["tts_enabled"] = bool(req.tts_enabled)
+    if req.img_models is not None:
+        _settings["img_models"] = _clean_img_models(req.img_models)
     _save_settings()
     _schedule_thread_limit()
     if new_specs != TTS_WORKERS:
