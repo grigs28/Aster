@@ -44,7 +44,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.9.19"         # ImageHub 版本号（1.9.19：TTS/IMG 兜底选择与 IMG 预热）
+APP_VERSION = "1.9.20"         # ImageHub 版本号（1.9.20：修复启动装饰器绑定）
 APP_BUILD = "2026-12-01"
 
 logger = logging.getLogger("imagehub")
@@ -3343,7 +3343,6 @@ def _adopt_tts_service():
         pass
 
 
-@app.on_event("startup")
 def _preload_model_async(model_key):
     def run():
         try:
@@ -3365,6 +3364,7 @@ def api_preload(req: dict, request: Request):
     return {"ok": True, "model": model}
 
 
+@app.on_event("startup")
 def _on_startup_preload():
     threading.Thread(target=_preload_default, daemon=True).start()
 
