@@ -44,7 +44,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.9.22"         # ImageHub 版本号（1.9.22：IMG 表加 FLUX.2/Nemotron 行）
+APP_VERSION = "1.9.23"         # ImageHub 版本号（1.9.23：预热走图像仲裁与就绪校验）
 APP_BUILD = "2026-12-01"
 
 logger = logging.getLogger("imagehub")
@@ -3343,18 +3343,25 @@ def _adopt_tts_service():
         pass
 
 
+_preload_lock = threading.Lock()
+
+
 def _preload_model_async(model_key):
+    if model_key not in MODELS:
+        return
     def run():
-        try:
-            if MODELS[model_key].get("comfy_only"):
-                ensure_comfy()
-                logger.info(f"预热 ComfyUI 完成: {model_key}")
-                return
-            acquire_model(model_key)
-            release_model()
-            logger.info(f"预热完成: {model_key}")
-        except Exception as e:
-            logger.warning(f"预热失败: {model_key}: {e}")
+        with _preload_lock:
+            try:
+                if MODELS[model_key].get("comfy_only"):
+                    ensure_comfy()
+                    logger.info(f"预热 ComfyUI 完成: {model_key}")
+                    return
+                with _image_session():
+                    acquire_model(model_key)
+                    release_model()
+                logger.info(f"预热完成: {model_key}")
+            except Exception as e:
+                logger.warning(f"预热失败: {model_key}: {e}")
     threading.Thread(target=run, daemon=True).start()
 
 
@@ -3392,6 +3399,16 @@ def api_preload(req: dict, request: Request):
     model = (req or {}).get("model")
     if model not in MODELS:
         raise HTTPException(400, f"模型不存在: {model}")
+    if not _model_enabled(model):
+        raise HTTPException(400, "模型已禁用")
+    spec = MODELS[model]
+    if spec.get("comfy_only"):
+        if not ensure_comfy():
+            raise HTTPException(503, "ComfyUI 启动失败")
+        return {"ok": True, "model": model, "note": "ComfyUI 已就绪"}
+    for p in spec.get("needs") or []:
+        if not os.path.exists(p):
+            raise HTTPException(409, f"权重缺失: {p}")
     _preload_model_async(model)
     return {"ok": True, "model": model}
 
