@@ -1,6 +1,7 @@
 ImageHub
 
 变更记录：
+2026-12-03  v1.9.24 接入 MOSS-VoiceGenerator：新增 moss-vg worker（5730）、网关模型与 TTS 表行；/api/voices/design 与 speak(instruct) 可路由到它（显存约 22G，与 MOSS-TTS 互斥）。
 2026-12-03  v1.9.23 预热安全加固：预热走 _image_session（TTS/GPU 仲裁）、单飞锁；/api/models/preload 校验模型启用与权重就绪，ComfyUI-only 模型直接确保 ComfyUI。
 2026-12-03  v1.9.22 IMG 模型表补上 flux2klein / nemotron（ComfyUI 托管，GPU 列显示 —），支持启用、兜底与预热（预热=启动 ComfyUI）。
 2026-12-03  v1.9.21 TTS 行加「预热」按钮：POST /api/tts/preload（管理员），Qwen3-TTS 走本地加载，其余走网关 /api/load；imagehub.service 注入 TTS_GATEWAY_KEY。

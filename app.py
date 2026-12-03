@@ -44,7 +44,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.9.23"         # ImageHub 版本号（1.9.23：预热走图像仲裁与就绪校验）
+APP_VERSION = "1.9.24"         # ImageHub 版本号（1.9.24：TTS 表加 MOSS-VG 设计模型）
 APP_BUILD = "2026-12-01"
 
 logger = logging.getLogger("imagehub")
@@ -117,7 +117,7 @@ _DEF_SETTINGS = {"backend": "direct", "gate": False, "clocks": False,
                  "tts_fallback": "", "img_fallback": ""}
 
 TTS_MULTI_MODELS = ("cosyvoice3", "indextts2", "moss")
-TTS_CFG_MODELS = ("qwen3-tts",) + TTS_MULTI_MODELS
+TTS_CFG_MODELS = ("qwen3-tts", "moss-vg") + TTS_MULTI_MODELS
 IMG_MODELS = ("qwen", "zimage", "moss", "edit", "h3")
 
 

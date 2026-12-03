@@ -39,6 +39,11 @@ WORKERS = {
         "mod": "tts_multi.workers.indextts2_worker",
         "desc": "IndexTTS2 1.5B（B站）：情绪/时长控制强，支持克隆",
     },
+    "moss-vg": {
+        "port": 5730, "py": PY_MOSS,
+        "mod": "tts_multi.workers.moss_voicegen_worker",
+        "desc": "MOSS-VoiceGenerator 1.7B：文字描述生成音色（设计层），显存约 22G",
+    },
     "moss": {
         "port": 5720, "py": PY_MOSS,
         "mod": "tts_multi.workers.moss_worker",
