@@ -1,6 +1,7 @@
 ImageHub
 
 变更记录：
+2026-12-03  v1.9.28 网关 design 支持兜底：worker 返回 501 时改用 tts_fallback 模型重试，响应头 X-Model-Used/X-Model-Requested 标明实际模型；修复 moss-vg 端口顺序（5720 → 5800）。
 2026-12-03  v1.9.27 TTS 未启用的模型改为显式回传空配置，修复取消启用后后端合并保留旧值、禁用无效的问题。
 2026-12-03  v1.9.26 修复部分保存 tts_models 时清空其他模型配置：改为以现有配置为底合并。
 2026-12-03  v1.9.25 修复 TTS 预热在 begin 失败时仍调用 _tts_end_request 导致的计数不平衡。

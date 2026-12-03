@@ -39,15 +39,15 @@ WORKERS = {
         "mod": "tts_multi.workers.indextts2_worker",
         "desc": "IndexTTS2 1.5B（B站）：情绪/时长控制强，支持克隆",
     },
-    "moss-vg": {
-        "port": 5730, "py": PY_MOSS,
-        "mod": "tts_multi.workers.moss_voicegen_worker",
-        "desc": "MOSS-VoiceGenerator 1.7B：文字描述生成音色（设计层），显存约 22G",
-    },
     "moss": {
         "port": 5720, "py": PY_MOSS,
         "mod": "tts_multi.workers.moss_worker",
         "desc": "MOSS-TTS-Local 1.7B（OpenMOSS）：长文本稳定，支持克隆",
+    },
+    "moss-vg": {
+        "port": 5800, "py": PY_MOSS,
+        "mod": "tts_multi.workers.moss_voicegen_worker",
+        "desc": "MOSS-VoiceGenerator 1.7B：文字描述生成音色（设计层），显存约 22G",
     },
 }
 
@@ -343,6 +343,14 @@ async def clone(file: UploadFile = File(...), name: str = Form(""),
     return JSONResponse(r.json(), status_code=r.status_code)
 
 
+def _tts_fallback():
+    try:
+        with open(SETTINGS_FILE, encoding="utf-8") as f:
+            return (json.load(f).get("tts_fallback") or "").strip()
+    except Exception:
+        return ""
+
+
 @app.post("/api/voices/design", dependencies=[Depends(require_key)])
 def design(req: dict):
     m = (req.get("model") or "").strip()
@@ -354,7 +362,25 @@ def design(req: dict):
     if w is None:
         raise HTTPException(503, f"{m} 无可用 worker")
     r = requests.post(_url(w["port"], "/voices/design"), json=req, timeout=1800)
-    return JSONResponse(r.json(), status_code=r.status_code)
+    if r.status_code == 501:
+        fb = _tts_fallback()
+        if fb and fb != m and fb in WORKERS:
+            if not _alive_workers(fb) and not _ensure_model(fb):
+                raise HTTPException(503, f"兜底模型 {fb} 加载失败")
+            w2 = _pick_worker(fb)
+            if w2 is not None:
+                req2 = dict(req)
+                req2["model"] = fb
+                r2 = requests.post(_url(w2["port"], "/voices/design"),
+                                   json=req2, timeout=1800)
+                if r2.status_code == 200:
+                    resp = JSONResponse(r2.json(), status_code=200)
+                    resp.headers["X-Model-Used"] = fb
+                    resp.headers["X-Model-Requested"] = m
+                    return resp
+    resp = JSONResponse(r.json(), status_code=r.status_code)
+    resp.headers["X-Model-Used"] = m
+    return resp
 
 
 @app.get("/api/voices", dependencies=[Depends(require_key)])
