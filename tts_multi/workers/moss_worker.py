@@ -31,6 +31,17 @@ DEFAULT_REF = "/opt/vLLM/cosyvoice-test/CosyVoice/asset/zero_shot_prompt.wav"
 app = FastAPI(title="MOSS-TTS Worker")
 _lock = threading.Lock()
 _active_count = {"n": 0}
+_active_lock = threading.Lock()
+
+
+def _active_inc():
+    with _active_lock:
+        _active_count["n"] += 1
+
+
+def _active_dec():
+    with _active_lock:
+        _active_count["n"] -= 1
 _state = {"processor": None, "model": None, "load_s": 0.0}
 
 
@@ -107,11 +118,11 @@ def unload():
 
 @app.post("/speak")
 def speak(req: SpeakReq):
-    _active_count["n"] += 1
+    _active_inc()
     try:
         return _speak_impl(req)
     finally:
-        _active_count["n"] -= 1
+        _active_dec()
 
 
 def _speak_impl(req: SpeakReq):
@@ -169,6 +180,14 @@ async def clone(file: UploadFile = File(...), name: str = Form(""),
 
 @app.post("/voices/design")
 def design(req: dict):
+    _active_inc()
+    try:
+        return _design_impl(req)
+    finally:
+        _active_dec()
+
+
+def _design_impl(req: dict):
     raise HTTPException(
         501, "MOSS 音色设计需要单独的 MOSS-VoiceGenerator（1.7B），"
              "当前 worker 只加载 MOSS-TTS-Local-Transformer")

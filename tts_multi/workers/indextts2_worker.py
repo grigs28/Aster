@@ -33,6 +33,17 @@ os.makedirs(OUT_DIR, exist_ok=True)
 app = FastAPI(title="IndexTTS2 Worker")
 _lock = threading.Lock()
 _active_count = {"n": 0}
+_active_lock = threading.Lock()
+
+
+def _active_inc():
+    with _active_lock:
+        _active_count["n"] += 1
+
+
+def _active_dec():
+    with _active_lock:
+        _active_count["n"] -= 1
 _state = {"model": None, "load_s": 0.0}
 
 
@@ -107,11 +118,11 @@ def unload():
 
 @app.post("/speak")
 def speak(req: SpeakReq):
-    _active_count["n"] += 1
+    _active_inc()
     try:
         return _speak_impl(req)
     finally:
-        _active_count["n"] -= 1
+        _active_dec()
 
 
 def _speak_impl(req: SpeakReq):
@@ -155,6 +166,14 @@ async def clone(file: UploadFile = File(...), name: str = Form(""),
 
 @app.post("/voices/design")
 def design(req: dict):
+    _active_inc()
+    try:
+        return _design_impl(req)
+    finally:
+        _active_dec()
+
+
+def _design_impl(req: dict):
     raise HTTPException(
         501, "IndexTTS2 没有独立的音色设计模型；请用 /voices/clone 上传参考音频，"
              "或使用 speak 的 instruct 字段控制情绪（映射到 emo_text）")
