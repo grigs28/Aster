@@ -62,7 +62,13 @@ _rr = {}             # model -> round-robin 计数
 _pool_lock = threading.RLock()
 _fallback_cond = threading.Condition()
 _fallback_state = {"loading": False}
-_switch_lock = threading.Lock()
+_switch_locks_guard = threading.Lock()
+_switch_locks = {}
+
+
+def _gpu_switch_lock(g):
+    with _switch_locks_guard:
+        return _switch_locks.setdefault(int(g), threading.Lock())
 
 TIMEOUT = {"health": 5, "load": 900, "speak": 3600, "voices": 120, "train": 600}
 
@@ -108,7 +114,10 @@ def _switch_model(model):
     if not pool:
         return False
     gpus = pool[0]["gpus"]
-    with _switch_lock:
+    lock = _gpu_switch_lock(gpus[0])
+    if not lock.acquire(timeout=5):
+        return bool(_loaded_workers(model))
+    try:
         if _loaded_workers(model):
             return True
         free = _free_mem_for(gpus)
@@ -121,6 +130,8 @@ def _switch_model(model):
             if not _wait_free_for(gpus, need, 120):
                 return False
         return _ensure_model(model)
+    finally:
+        lock.release()
 
 
 # ── 鉴权 ──────────────────────────────────────────────────────
