@@ -44,7 +44,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.9.5"          # ImageHub 版本号（1.9.5：TTS 按模型×GPU 配置并发）
+APP_VERSION = "1.9.6"          # ImageHub 版本号（1.9.6：启用模型加 TTS 开关，TTS 提示白字大号含特点）
 APP_BUILD = "2026-12-01"
 
 logger = logging.getLogger("imagehub")
@@ -111,7 +111,8 @@ _DEF_SETTINGS = {"backend": "direct", "gate": False, "clocks": False,
                  "model_enabled": {},
                  "tts_gpu_workers": {str(g): int(_tts_default_per_gpu)
                                      for g in _tts_default_gpus},
-                 "tts_models": {"cosyvoice3": {}, "indextts2": {}, "moss": {}}}
+                 "tts_models": {"cosyvoice3": {}, "indextts2": {}, "moss": {}},
+                 "tts_enabled": True}
 
 TTS_MULTI_MODELS = ("cosyvoice3", "indextts2", "moss")
 
@@ -1213,6 +1214,8 @@ def _tts_begin_request(timeout=600):
 
     等图像空闲时**不持有仲裁票**，否则多模型对比的下一张图会拿不到票而死锁。
     """
+    if not _settings.get("tts_enabled", True):
+        raise HTTPException(403, "TTS 已禁用（设置页「启用模型」可开启）")
     deadline = time.time() + timeout
     while True:
         left = deadline - time.time()
@@ -3095,6 +3098,7 @@ class SettingsReq(BaseModel):
     model_enabled: Optional[dict] = None
     tts_gpu_workers: Optional[dict] = None
     tts_models: Optional[dict] = None
+    tts_enabled: Optional[bool] = None
 
 
 @app.get("/api/settings")
@@ -3150,6 +3154,8 @@ def api_set_settings(req: SettingsReq, request: Request):
     _settings["tts_gpu_workers"] = new_map
     if req.tts_models is not None:
         _settings["tts_models"] = _clean_tts_models(req.tts_models)
+    if req.tts_enabled is not None:
+        _settings["tts_enabled"] = bool(req.tts_enabled)
     _save_settings()
     _schedule_thread_limit()
     if new_specs != TTS_WORKERS:
