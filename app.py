@@ -44,7 +44,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.9.20"         # ImageHub 版本号（1.9.20：修复启动装饰器绑定）
+APP_VERSION = "1.9.21"         # ImageHub 版本号（1.9.21：TTS 预热接口与按钮）
 APP_BUILD = "2026-12-01"
 
 logger = logging.getLogger("imagehub")
@@ -3352,6 +3352,34 @@ def _preload_model_async(model_key):
         except Exception as e:
             logger.warning(f"预热失败: {model_key}: {e}")
     threading.Thread(target=run, daemon=True).start()
+
+
+@app.post("/api/tts/preload")
+def api_tts_preload(req: dict, request: Request):
+    _require_admin(request)
+    model = (req or {}).get("model")
+    if model not in TTS_CFG_MODELS:
+        raise HTTPException(400, f"模型不存在: {model}")
+    gw = os.environ.get("TTS_GATEWAY_URL", "http://127.0.0.1:5576")
+    key = os.environ.get("TTS_GATEWAY_KEY", "")
+    try:
+        if model == "qwen3-tts":
+            ok = _tts_begin_request(timeout=600)
+            _tts_end_request()
+            if not ok:
+                raise HTTPException(503, _tts.get("error") or "Qwen3-TTS 加载失败")
+            return {"ok": True, "model": model}
+        body = json.dumps({"model": model}).encode()
+        req = urllib.request.Request(
+            f"{gw}/api/load", data=body, method="POST",
+            headers={"Content-Type": "application/json", "X-Api-Key": key})
+        with urllib.request.urlopen(req, timeout=900) as r:
+            r.read()
+        return {"ok": True, "model": model}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(503, f"预热失败: {e}")
 
 
 @app.post("/api/models/preload")

@@ -1692,7 +1692,7 @@ function renderModelTable(d){
         <td style="text-align:center"><input type="number" class="mWorker" min="0" max="64" value="${qworkers}" style="width:52px"></td>
         <td style="text-align:center"><input type="number" class="mConc" min="0" max="64" value="${qconc}" style="width:52px"></td>
         <td style="text-align:center"><input type="radio" name="ttsFallback" value="${m}" ${(d.tts_fallback || '') === m ? "checked" : ""}></td>
-        <td style="text-align:center">—</td>
+        <td style="text-align:center"><button class="mini" onclick="preloadTts('${m}')">预热</button></td>
         <td style="text-align:center"><span data-tip="${tip}" style="color:#a9b3c6">ⓘ</span></td></tr>`;
     } else {
       const cfg = tm[m] || {};
@@ -1706,11 +1706,21 @@ function renderModelTable(d){
         <td style="text-align:center"><input type="number" class="mWorker" min="0" max="64" value="${workers}" style="width:52px"></td>
         <td style="text-align:center"><input type="number" class="mConc" min="0" max="64" value="${parseInt(cfg.concurrency) || 0}" style="width:52px"></td>
         <td style="text-align:center"><input type="radio" name="ttsFallback" value="${m}" ${(d.tts_fallback || '') === m ? "checked" : ""}></td>
-        <td style="text-align:center">—</td>
+        <td style="text-align:center"><button class="mini" onclick="preloadTts('${m}')">预热</button></td>
         <td style="text-align:center"><span data-tip="${tip}" style="color:#a9b3c6">ⓘ</span></td></tr>`;
     }
   }
   tb.innerHTML = html;
+}
+
+async function preloadTts(m){
+  try{
+    const r = await fetch("/api/tts/preload", {method:"POST",
+      headers:{"Content-Type":"application/json"}, body: JSON.stringify({model:m})});
+    const raw = await r.text();
+    if(!r.ok) throw new Error(raw.slice(0,150));
+    showToast(`已开始预热 TTS ${m}`, "ok");
+  }catch(e){ showToast("TTS 预热失败：" + e.message, "err"); }
 }
 
 async function preloadModel(m){

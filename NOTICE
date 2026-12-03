@@ -1,6 +1,7 @@
 ImageHub
 
 变更记录：
+2026-12-03  v1.9.21 TTS 行加「预热」按钮：POST /api/tts/preload（管理员），Qwen3-TTS 走本地加载，其余走网关 /api/load；imagehub.service 注入 TTS_GATEWAY_KEY。
 2026-12-03  v1.9.20 修复 v1.9.19 引入的启动失败（@app.on_event(startup) 误绑定到 _preload_model_async）。
 2026-12-03  v1.9.19 设置表新增兜底列（TTS 四选一、IMG 单选）与 IMG 预热：每行「预热」按钮 + 批量「预热选中的 IMG 模型」；新增接口 POST /api/models/preload。
 2026-12-03  v1.9.18 启用勾选逻辑修复：TTS 行未勾选不再保存配置；model_enabled 保存时合并（保留 flux2klein/nemotron 等未渲染模型）；后端改为合并而非整体替换。
