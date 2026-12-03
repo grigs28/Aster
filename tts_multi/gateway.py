@@ -326,6 +326,13 @@ def speak(req: dict):
     if not _pool(model):
         raise HTTPException(409, f"{model} 未配置并发数（settings.json tts_models）")
     if not _alive_workers(model) and not _ensure_model(model):
+        # 加载失败：卸载其他驻留模型腾显存后重试一次（最后请求的模型优先）
+        if _pool(model):
+            for other in WORKERS:
+                if other != model and _alive_workers(other):
+                    _unload_model(other, hard=True)
+            _ensure_model(model)
+    if not _alive_workers(model):
         raise HTTPException(503, f"{model} 加载失败")
     w = _pick_worker(model)
     if w is None:
