@@ -351,36 +351,54 @@ def _tts_fallback():
         return ""
 
 
+def _design_with(model, req):
+    """在指定模型上执行设计；返回 Response 或 None（表示应尝试兜底）。"""
+    if not _pool(model):
+        return None
+    if not _alive_workers(model) and not _ensure_model(model):
+        return None
+    w = _pick_worker(model)
+    if w is None:
+        return None
+    req2 = dict(req)
+    req2["model"] = model
+    r = requests.post(_url(w["port"], "/voices/design"), json=req2, timeout=1800)
+    if r.status_code in (501, 503):
+        return r
+    resp = JSONResponse(r.json(), status_code=r.status_code)
+    resp.headers["X-Model-Used"] = model
+    return resp
+
+
+def _fallback_design(m, req):
+    fb = _tts_fallback()
+    if fb and fb != m and fb in WORKERS:
+        r = _design_with(fb, req)
+        if r is not None and getattr(r, "status_code", 500) == 200:
+            r.headers["X-Model-Used"] = fb
+            r.headers["X-Model-Requested"] = m
+            return r
+    return None
+
+
 @app.post("/api/voices/design", dependencies=[Depends(require_key)])
 def design(req: dict):
     m = (req.get("model") or "").strip()
     if m not in WORKERS:
         raise HTTPException(400, f"model 必须是 {list(WORKERS)}")
-    if not _alive_workers(m) and not _ensure_model(m):
-        raise HTTPException(503, f"{m} 加载失败")
-    w = _pick_worker(m)
-    if w is None:
-        raise HTTPException(503, f"{m} 无可用 worker")
-    r = requests.post(_url(w["port"], "/voices/design"), json=req, timeout=1800)
-    if r.status_code == 501:
-        fb = _tts_fallback()
-        if fb and fb != m and fb in WORKERS:
-            if not _alive_workers(fb) and not _ensure_model(fb):
-                raise HTTPException(503, f"兜底模型 {fb} 加载失败")
-            w2 = _pick_worker(fb)
-            if w2 is not None:
-                req2 = dict(req)
-                req2["model"] = fb
-                r2 = requests.post(_url(w2["port"], "/voices/design"),
-                                   json=req2, timeout=1800)
-                if r2.status_code == 200:
-                    resp = JSONResponse(r2.json(), status_code=200)
-                    resp.headers["X-Model-Used"] = fb
-                    resp.headers["X-Model-Requested"] = m
-                    return resp
-    resp = JSONResponse(r.json(), status_code=r.status_code)
-    resp.headers["X-Model-Used"] = m
-    return resp
+    first = _design_with(m, req)
+    if first is not None and first.status_code == 200:
+        first.headers["X-Model-Requested"] = m
+        return first
+    fb = _fallback_design(m, req)
+    if fb is not None:
+        return fb
+    if first is not None:
+        resp = JSONResponse(json.loads(first.body) if isinstance(first.body, bytes) else {},
+                            status_code=first.status_code)
+        resp.headers["X-Model-Used"] = m
+        return resp
+    raise HTTPException(503, f"{m} 加载失败")
 
 
 @app.get("/api/voices", dependencies=[Depends(require_key)])

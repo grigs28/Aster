@@ -77,8 +77,12 @@ def load():
         processor = AutoProcessor.from_pretrained(MODEL_DIR, trust_remote_code=True)
         if hasattr(processor, "audio_tokenizer"):
             processor.audio_tokenizer = processor.audio_tokenizer.to("cuda:0")
+        dtype = torch.bfloat16
+        torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.set_float32_matmul_precision("highest")
         model = AutoModel.from_pretrained(
-            MODEL_DIR, trust_remote_code=True, dtype=torch.bfloat16).to("cuda:0")
+            MODEL_DIR, trust_remote_code=True, dtype=dtype).to("cuda:0")
         model.eval()
         _state["processor"] = processor
         _state["model"] = model
