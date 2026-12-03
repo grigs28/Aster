@@ -248,13 +248,27 @@ def _pick_worker(model):
     return workers[i % len(workers)]
 
 
-def _unload_model(model):
+def _unload_model(model, hard=False):
     for w in _pool(model):
         if _alive_port(w["port"]):
             try:
                 requests.post(_url(w["port"], "/unload"), timeout=120)
             except Exception:
                 pass
+    if hard:
+        # 进程退出才能保证 CUDA 上下文释放（模型对象残留时 empty_cache 不够）
+        for key in list(_procs):
+            if key[0] == model:
+                p = _procs.pop(key)
+                if p is not None and p.poll() is None:
+                    try:
+                        p.terminate()
+                        p.wait(timeout=20)
+                    except Exception:
+                        try:
+                            p.kill()
+                        except Exception:
+                            pass
 
 
 # ── 接口 ──────────────────────────────────────────────────────
@@ -396,7 +410,7 @@ def _ensure_fallback_loaded(fb):
             return True
         for other in WORKERS:
             if other != fb and _alive_workers(other):
-                _unload_model(other)
+                _unload_model(other, hard=True)
         ok = _ensure_model(fb)
     finally:
         with _fallback_cond:
