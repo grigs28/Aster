@@ -231,7 +231,13 @@ def _speak_impl(req: SpeakReq):
             raise HTTPException(400, f"tokens 不能超过 {MAX_FRAMES}（约 600 秒音频）")
         payload["options"] = {"duration_frames": req.tokens}
     t0 = time.time()
-    r = requests.post(_srv("/v1/audio/speech"), json=payload, timeout=1800)
+    try:
+        r = requests.post(_srv("/v1/audio/speech"), json=payload, timeout=1800)
+    except requests.RequestException:
+        # server 死亡/被清理：自动重启加载并重试一次
+        _state["loaded"] = False
+        load()
+        r = requests.post(_srv("/v1/audio/speech"), json=payload, timeout=1800)
     dt = time.time() - t0
     if r.status_code != 200:
         raise HTTPException(r.status_code, r.text[:400])

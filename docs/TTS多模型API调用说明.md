@@ -369,6 +369,29 @@ curl -s -H "X-Api-Key: $KEY" http://192.168.0.70:5576/api/queue
 | 503 | worker 未运行或加载失败 |
 | 504 | 排队超时（queue_timeout）或推理超时 |
 
+## 5.1 已知问题：audio.cpp 模型失控生成（2026-12-04 记录）
+
+**现象**：moss15 偶发「不停止」——一次 7 字文本生成 327.68s 音频（顶满 max_tokens
+默认 4096 帧上限），随后 server 显存膨胀至 22.4G，新请求 backbone graph 分配失败，
+speak 连续 500（`failed to allocate MOSS-TTS-Local backbone step graph`）。
+
+**分析**：与 vllm-omni issue #9952 的失效模式一致（FULL CUDA graph replay 下
+MOSS-TTS-Local 的 stop head 不触发 audio_end，PIECEWISE/V2 正常）。audio.cpp 为独立
+ggml 实现，尚无同类报告，未实锤同因，但 graph replay 与该模型 stop head 存在已知兼容风险。
+
+**现有防护**：
+- max_tokens 默认上限（server 4096 帧 ≈ 327s）+ tokens 显式 clamp ≤7500 + text ≤20000 字
+  + [pause] 单段 ≤60s 总 ≤300s
+- worker 自愈：speak 连接失败 → 自动重启 server + 加载 + 重试一次
+- 网关加载前自清残留、aux 端口纳入卸载
+
+**可选缓解**（未开启）：worker server 进程加 `GGML_CUDA_DISABLE_GRAPHS=1`
+（audio.cpp 识别该 ggml 开关），牺牲少量速度换稳定；失控偶发难复现，是否开启待定。
+
+**排查口诀**：moss15 批量 500 → 先 `nvidia-smi` 看显存是否 >20G → 若是，杀掉该模型
+audiocpp_server（worker 下次请求自动重建）即可恢复。
+
+
 ## 6. 调用示例（Python）
 
 ```python
