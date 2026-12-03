@@ -44,7 +44,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.9.45"         # ImageHub 版本号（1.9.45：按GPU切换锁）
+APP_VERSION = "1.9.46"         # ImageHub 版本号（1.9.46：未加载先清GPU再加载）
 APP_BUILD = "2026-12-01"
 
 logger = logging.getLogger("imagehub")

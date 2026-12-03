@@ -120,15 +120,13 @@ def _switch_model(model):
     try:
         if _loaded_workers(model):
             return True
-        free = _free_mem_for(gpus)
-        if free is None:
-            return False          # 显存状态未知，不驱逐
-        if free < need:
-            for other in WORKERS:
-                if other != model and _alive_workers(other):
-                    _unload_model(other, hard=True)
-            if not _wait_free_for(gpus, need, 120):
-                return False
+        # X 未加载：先清 GPU（卸载其他驻留模型）
+        for other in WORKERS:
+            if other != model and _alive_workers(other):
+                _unload_model(other, hard=True)
+        # 再检查显存，够才加载
+        if not _wait_free_for(gpus, need, 120):
+            return False
         return _ensure_model(model)
     finally:
         lock.release()
