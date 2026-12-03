@@ -1,5 +1,9 @@
 ImageHub
 
+2026-12-03  v1.9.58 TTS 新增 MOSS-TTS v1.5 双模型（统一 audio.cpp 运行时）：moss15（Local v1.5 4B GGUF
+q8_0，48kHz、31 语言、[pause] 停顿控制）与 moss15-8b（8B GGUF q8_0，实测显存 13.2G、稳态 RTF 0.319）；
+网关 WORKERS 注册（5900/5920）、设置页 TTS 表两行、settings 配置；worker 管理常驻 audiocpp_server，
+以短合成预热完成加载与全链路验证。AWQ（lemuriandezapada）路线因 gptqmodel 依赖与 torch 2.9 不兼容弃用。
 2026-12-03  v1.9.57 TTS 网关接入 ImageHub 同一 queue_sched 号牌队列：speak/design/train/预热统一拿票，
 当前目标 active=0 且 waiting=0 才切、按等待人数选目标、防抖窗口内可取消，修复并发切换互杀在途推理；
 IndexTTS2/MOSS-TTS 的设计请求进队列前目标直接改写为兜底模型（不加载自身、与兜底同队攒批）；

@@ -10,17 +10,23 @@
 ```
 客户端 → 网关 :5576
             ├── cosyvoice3 worker :5580  (conda: cosyvoice)
-            ├── indextts2 worker :5581  (/opt/vLLM/indextts-test/.venv)
+            ├── indextts2 worker :5650  (/opt/vLLM/indextts-test/.venv)
             ├── moss       worker :5720  (conda: moss-tts)
-            └── moss-vg    worker :5730  (conda: moss-tts，文字描述设计音色)
+            ├── moss-vg    worker :5800  (conda: moss-tts，文字描述设计音色)
+            ├── moss15     worker :5900  (转发 audio.cpp server :5901，Local v1.5 GGUF q8_0)
+            └── moss15-8b  worker :5920  (转发 audio.cpp server :5921，8B GGUF q8_0)
 ```
 
-三个模型依赖不同的 torch 版本，各自跑在独立环境里；网关只做进程管理和转发。
+各模型依赖不同的 torch/运行时，各自跑在独立环境里；网关只做进程管理和转发。
+moss15-8b 由 worker 管理常驻 `audiocpp_server`（/opt/vLLM/audiocpp，CUDA 编译），
+OpenAI 风格 `/v1/audio/speech`，启动即注册、`/load` 用短合成预热加载。
 
 - 模型目录（按 `/opt/models/<厂商>/<模型>` 规范）：
   - `/opt/models/FunAudioLLM/Fun-CosyVoice3-0.5B`
   - `/opt/models/IndexTeam/IndexTTS-2`
   - `/opt/models/OpenMOSS/MOSS-TTS-Local-Transformer`
+  - `/opt/models/OpenMOSS/MOSS-TTS-Local-Transformer-v1.5-GGUF/`（audio.cpp 官方单文件包 q8_0 + spec 配套 config/tokenizer）
+  - `/opt/models/OpenMOSS/MOSS-TTS-v1.5-GGUF/moss_tts_v15_q8_0_codec_f16.gguf`
 - 音色库：`/opt/vLLM/imagehub/tts_voices/<voice_id>/`（`ref.wav` + `meta.json`），三个模型共享
 
 ## 2. 模型对比（RTX 3090 24GB 实测）
@@ -31,6 +37,8 @@
 | **indextts2** | 1.5B | 8.1G | 0.713 | 0.696 | 377s | 2 个 |
 | **moss** | 1.7B | 13.4G | 1.314 | 1.393 | 1367s | 1 个 |
 | **moss-vg** | 1.7B | 21.2G | — | — | — | 1 个（独占） |
+| **moss15** | 4B q8_0 | 17.1G | 0.417（短句稳态） | — | — | 1 个 |
+| **moss15-8b** | 8B q8_0 | 13.2G | 0.319（短句稳态） | — | — | 1 个 |
 | qwen3-tts（现用） | 1.7B×3 | 12.4G | — | 1.180 | 1158s | 1 个 |
 
 RTF = 生成耗时 / 音频时长，越低越快。
@@ -307,7 +315,7 @@ systemctl start tts-multi-cleanup.service   # 手动触发
 "img_fallback": "qwen"
 ```
 
-- 网关按此配置启动 worker 池：cosyvoice3 从 5580、indextts2 从 5650、moss 从 5720、moss-vg 从 5800 起递增
+- 网关按此配置启动 worker 池：cosyvoice3 从 5580、indextts2 从 5650、moss 从 5720、moss-vg 从 5800、moss15 从 5900、moss15-8b 从 5920 起递增
 - 每个 worker 通过 `CUDA_VISIBLE_DEVICES` 绑定配置的 GPU
 - 请求在模型池内轮询；worker 未启动时 speak 会自动拉起
 - Qwen3-TTS 仍用 `tts_gpu_workers`（ImageHub 自管）

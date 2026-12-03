@@ -1,0 +1,253 @@
+"""MOSS-TTS-Local-Transformer-v1.5（GGUF q8_0，audio.cpp）worker。
+
+本 worker 不直接跑推理：管理常驻 audiocpp_server 子进程（OpenAI 风格
+POST /v1/audio/speech），负责其生命周期与请求转发。
+模型：Local v1.5（Qwen3-4B 主干）+ MOSS-Audio-Tokenizer-v2，48 kHz，
+31 语言 + [pause X.Ys] 停顿控制（模型原生支持，经 prompt 模板传入）。
+
+运行：
+  python -m tts_multi.workers.moss15_worker --port 5900
+"""
+import argparse
+import io
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+
+import requests
+import soundfile as sf
+import uvicorn
+from fastapi import FastAPI, HTTPException, UploadFile, File, Form
+from fastapi.responses import Response
+from pydantic import BaseModel
+
+from tts_multi.common import (gpu_mem, save_voice, load_voice, list_voices,
+                              delete_voice)
+
+SERVER_BIN = os.environ.get("AUDIOCPP_SERVER",
+                            "/opt/vLLM/audiocpp/build/bin/audiocpp_server")
+MODEL_DIR = os.environ.get(
+    "MOSS15_GGUF_DIR", "/opt/models/OpenMOSS/MOSS-TTS-Local-Transformer-v1.5-GGUF")
+GGUF_FILE = os.path.join(MODEL_DIR, "moss-tts-local-v1.5-q8_0.gguf")
+SRV_PORT = int(os.environ.get("MOSS15_SRV_PORT", "5901"))
+CFG_PATH = "/tmp/audiocpp_moss15.json"
+DEFAULT_REF = "/opt/vLLM/cosyvoice-test/CosyVoice/asset/zero_shot_prompt.wav"
+
+LANG_MAP = {"zh": "Chinese", "en": "English", "ja": "Japanese", "ko": "Korean",
+            "fr": "French", "de": "German", "es": "Spanish", "it": "Italian",
+            "ru": "Russian", "pt": "Portuguese", "yue": "Cantonese",
+            "th": "Thai", "vi": "Vietnamese", "ar": "Arabic"}
+
+app = FastAPI(title="MOSS-TTS v1.5 Local GGUF Worker")
+_lock = threading.Lock()
+_active_count = {"n": 0}
+_active_lock = threading.Lock()
+_state = {"proc": None, "loaded": False}
+
+
+def _active_inc():
+    with _active_lock:
+        _active_count["n"] += 1
+
+
+def _active_dec():
+    with _active_lock:
+        _active_count["n"] -= 1
+
+
+class SpeakReq(BaseModel):
+    text: str
+    language: str = "auto"
+    speaker: str = ""
+    voice_id: str = ""
+    instruct: str = ""
+    tokens: int = 0
+
+
+def _srv(path):
+    return f"http://127.0.0.1:{SRV_PORT}{path}"
+
+
+def _srv_up():
+    try:
+        r = requests.get(_srv("/health"), timeout=3)
+        return r.status_code == 200 and r.json().get("status") == "ok"
+    except Exception:
+        return False
+
+
+def _ensure_server():
+    """确保 audio.cpp server 常驻（worker 重启后可接管已运行的 server）。"""
+    if _srv_up():
+        return True
+    p = _state["proc"]
+    if p is None or p.poll() is not None:
+        cfg = {
+            "host": "127.0.0.1", "port": SRV_PORT, "backend": "cuda", "device": 0,
+            "threads": 4, "lazy_load": False, "max_loaded_models": 1,
+            "idle_unload_ms": 0,
+            "models": [{
+                "id": "moss15", "family": "moss_tts_local", "path": GGUF_FILE,
+                "task": "clon", "mode": "offline",
+            }],
+        }
+        with open(CFG_PATH, "w", encoding="utf-8") as f:
+            json.dump(cfg, f)
+        log = open("/tmp/audiocpp_moss15.log", "ab")
+        _state["proc"] = subprocess.Popen(
+            [SERVER_BIN, "--config", CFG_PATH, "--log"],
+            cwd=os.path.dirname(os.path.dirname(os.path.dirname(SERVER_BIN))),
+            stdout=log, stderr=log, start_new_session=True)
+    t0 = time.time()
+    while time.time() - t0 < 60:
+        if _srv_up():
+            return True
+        time.sleep(1)
+    return False
+
+
+@app.get("/health")
+def health():
+    return {"ok": True, "model": "moss15", "loaded": _state["loaded"],
+            "mem": gpu_mem(), "active": _active_count["n"]}
+
+
+@app.post("/load")
+def load():
+    with _lock:
+        if _state["loaded"] and _srv_up():
+            return {"ok": True, "already": True, "mem": gpu_mem(),
+                    "active": _active_count["n"]}
+        if not _ensure_server():
+            raise HTTPException(503, "audio.cpp server 启动失败，见 /tmp/audiocpp_moss15.log")
+        # 用一次短合成真实触发加载并验证全链路
+        t0 = time.time()
+        r = requests.post(_srv("/v1/audio/speech"),
+                          json={"model": "moss15", "input": "预热",
+                                "voice_ref": DEFAULT_REF}, timeout=300)
+        if r.status_code != 200:
+            raise HTTPException(503, f"模型加载失败: {r.text[:300]}")
+        _state["loaded"] = True
+        return {"ok": True, "load_s": round(time.time() - t0, 2), "mem": gpu_mem()}
+
+
+@app.post("/unload")
+def unload():
+    with _lock:
+        try:
+            requests.post(_srv("/v1/tasks/unload_all_models"), timeout=60)
+        except Exception:
+            pass
+        p = _state["proc"]
+        _state["proc"] = None
+        _state["loaded"] = False
+        if p is not None and p.poll() is None:
+            try:
+                p.terminate()
+                p.wait(timeout=15)
+            except Exception:
+                try:
+                    p.kill()
+                except Exception:
+                    pass
+    return {"ok": True, "mem": gpu_mem(), "active": _active_count["n"]}
+
+
+@app.post("/speak")
+def speak(req: SpeakReq):
+    _active_inc()
+    try:
+        return _speak_impl(req)
+    finally:
+        _active_dec()
+
+
+def _speak_impl(req: SpeakReq):
+    if not _state["loaded"]:
+        raise HTTPException(503, "模型未加载，请先 POST /load")
+    ref = DEFAULT_REF
+    if req.voice_id:
+        try:
+            ref = load_voice(req.voice_id)["ref_wav"]
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+    payload = {"model": "moss15", "input": req.text, "voice_ref": ref}
+    lang = (req.language or "").strip()
+    if lang and lang != "auto":
+        payload["language"] = LANG_MAP.get(lang.lower(), lang.capitalize())
+    if req.tokens and req.tokens > 0:
+        payload["options"] = {"duration_frames": req.tokens}
+    t0 = time.time()
+    r = requests.post(_srv("/v1/audio/speech"), json=payload, timeout=1800)
+    dt = time.time() - t0
+    if r.status_code != 200:
+        raise HTTPException(r.status_code, r.text[:400])
+    data = r.content
+    try:
+        info = sf.info(io.BytesIO(data))
+        dur = info.frames / info.samplerate
+        sr = info.samplerate
+    except Exception:
+        dur, sr = 0.0, 48000
+    print(f"speak chars={len(req.text)} audio={dur:.2f}s wall={dt:.2f}s "
+          f"rtf={dt/dur:.3f}" if dur else "speak done", flush=True)
+    return Response(content=data, media_type="audio/wav",
+                    headers={"X-Audio-Seconds": str(round(dur, 3)),
+                             "X-Elapsed": str(round(dt, 3)),
+                             "X-RTF": str(round(dt / dur, 4)) if dur else "0",
+                             "X-Sample-Rate": str(sr)})
+
+
+@app.post("/voices/clone")
+async def clone(file: UploadFile = File(...), name: str = Form(""),
+                ref_text: str = Form("")):
+    data = await file.read()
+    if len(data) > 20 * 1024 * 1024:
+        raise HTTPException(400, "音频文件超过 20MB")
+    try:
+        info = sf.info(io.BytesIO(data))
+    except Exception:
+        raise HTTPException(400, "无法解析音频文件")
+    if info.frames / info.samplerate > 60:
+        raise HTTPException(400, "参考音频不能超过 60 秒")
+    meta = save_voice(data, name=name, ref_text=ref_text, kind="clone")
+    return {"ok": True, **meta}
+
+
+@app.post("/voices/design")
+def design(req: dict):
+    raise HTTPException(501, "moss15 不支持音色设计，请走兜底模型（cosyvoice3 / moss-vg）")
+
+
+@app.get("/voices")
+def voices():
+    return {"ok": True, "voices": list_voices()}
+
+
+@app.delete("/voices/{voice_id}")
+def voice_delete(voice_id: str):
+    if not delete_voice(voice_id):
+        raise HTTPException(404, "voice_id 不存在")
+    return {"ok": True}
+
+
+@app.post("/train")
+def train(req: dict):
+    raise HTTPException(501, "GGUF 推理不支持训练")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=5900)
+    args = ap.parse_args()
+    uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+
+
+if __name__ == "__main__":
+    main()

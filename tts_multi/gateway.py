@@ -56,6 +56,16 @@ WORKERS = {
         "mod": "tts_multi.workers.moss_voicegen_worker",
         "desc": "MOSS-VoiceGenerator 1.7B：文字描述生成音色（设计层），显存约 22G",
     },
+    "moss15": {
+        "port": 5900, "py": PY_MOSS,
+        "mod": "tts_multi.workers.moss15_worker",
+        "desc": "MOSS-TTS-Local v1.5 4B GGUF q8_0（audio.cpp）：48kHz、31 语言、[pause] 停顿控制",
+    },
+    "moss15-8b": {
+        "port": 5920, "py": PY_MOSS,
+        "mod": "tts_multi.workers.moss15_8b_worker",
+        "desc": "MOSS-TTS-v1.5 8B GGUF q8_0（audio.cpp）：中英克隆，RTF 约 0.4",
+    },
 }
 
 app = FastAPI(title="TTS Multi Gateway")
@@ -112,7 +122,7 @@ TIMEOUT = {"health": 5, "load": 900, "speak": 3600, "voices": 120, "train": 600}
 
 # 每个 worker 的显存需求（MiB 估算，含余量）
 MODEL_MEM = {"cosyvoice3": 6000, "indextts2": 11000, "moss": 16000,
-             "moss-vg": 17000}
+             "moss-vg": 17000, "moss15": 19000, "moss15-8b": 14000}
 
 
 def _free_mem(idx=0):
