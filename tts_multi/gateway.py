@@ -100,14 +100,14 @@ def _wait_free_for(gpus, need, timeout=120):
 def _switch_model(model):
     """统一模型切换：卸载其他驻留模型 → 等显存够 → 加载目标（串行化）。"""
     need = MODEL_MEM.get(model, 8000)
-    if _alive_workers(model):
+    if _loaded_workers(model):
         return True
     pool = _pool(model)
     if not pool:
         return False
     gpus = pool[0]["gpus"]
     with _switch_lock:
-        if _alive_workers(model):
+        if _loaded_workers(model):
             return True
         free = _free_mem_for(gpus)
         if free is None:
@@ -252,6 +252,19 @@ def _alive_workers(model):
     return [w for w in _pool(model) if _alive_port(w["port"], model)]
 
 
+def _is_loaded(port, model):
+    try:
+        r = requests.get(_url(port, "/health"), timeout=5)
+        d = r.json()
+        return bool(d.get("ok") and d.get("model") == model and d.get("loaded"))
+    except Exception:
+        return False
+
+
+def _loaded_workers(model):
+    return [w for w in _pool(model) if _is_loaded(w["port"], model)]
+
+
 def _start(model, w):
     key = (model, w["port"])
     with _pool_lock:
@@ -298,8 +311,8 @@ def _ensure_model(model):
 
 
 def _pick_worker(model):
-    """在存活 worker 中轮询。"""
-    workers = _alive_workers(model)
+    """在已加载模型的 worker 中轮询。"""
+    workers = _loaded_workers(model)
     if not workers:
         return None
     i = _rr.get(model, 0)
