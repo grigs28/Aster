@@ -164,7 +164,7 @@ def _with_switch_locks(model):
     acquired = []
     try:
         for lk in locks:
-            if not lk.acquire(timeout=5):
+            if not lk.acquire(timeout=180):
                 raise TimeoutError("switch lock busy")
             acquired.append(lk)
         yield
