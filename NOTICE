@@ -1,5 +1,7 @@
 ImageHub
 
+2026-12-03  v1.9.58（修复）audio.cpp worker 重启接管 server 后 unload 不杀进程导致切换 OOM：
+unload 增加按端口杀 server 兜底（校验 cmdline）；config/log 移入 ~/.cache/tts_multi（0700 防 symlink）；tokens 限 7500 帧（约 600s）。
 2026-12-03  v1.9.58 TTS 新增 MOSS-TTS v1.5 双模型（统一 audio.cpp 运行时）：moss15（Local v1.5 4B GGUF
 q8_0，48kHz、31 语言、[pause] 停顿控制）与 moss15-8b（8B GGUF q8_0，实测显存 13.2G、稳态 RTF 0.319）；
 网关 WORKERS 注册（5900/5920）、设置页 TTS 表两行、settings 配置；worker 管理常驻 audiocpp_server，

@@ -34,7 +34,11 @@ GGUF = os.environ.get(
     "MOSS15_8B_GGUF",
     "/opt/models/OpenMOSS/MOSS-TTS-v1.5-GGUF/moss_tts_v15_q8_0_codec_f16.gguf")
 SRV_PORT = int(os.environ.get("MOSS15_8B_SRV_PORT", "5921"))
-CFG_PATH = "/tmp/audiocpp_moss15_8b.json"
+RUN_DIR = os.path.join(os.path.expanduser("~"), ".cache", "tts_multi")
+os.makedirs(RUN_DIR, mode=0o700, exist_ok=True)   # 私有目录，防 /tmp 预置 symlink
+CFG_PATH = os.path.join(RUN_DIR, "audiocpp_moss15_8b.json")
+LOG_PATH = os.path.join(RUN_DIR, "audiocpp_moss15_8b.log")
+MAX_FRAMES = 7500                                 # 时长上限：12.5 帧/s ≈ 600 秒
 DEFAULT_REF = "/opt/vLLM/cosyvoice-test/CosyVoice/asset/zero_shot_prompt.wav"
 
 app = FastAPI(title="MOSS-TTS v1.5 8B GGUF Worker")
@@ -92,7 +96,7 @@ def _ensure_server():
         }
         with open(CFG_PATH, "w", encoding="utf-8") as f:
             json.dump(cfg, f)
-        log = open("/tmp/audiocpp_moss15_8b.log", "ab")
+        log = open(LOG_PATH, "ab")
         _state["proc"] = subprocess.Popen(
             [SERVER_BIN, "--config", CFG_PATH, "--log"],
             cwd=os.path.dirname(os.path.dirname(os.path.dirname(SERVER_BIN))),
@@ -130,6 +134,38 @@ def load():
         return {"ok": True, "load_s": round(time.time() - t0, 2), "mem": gpu_mem()}
 
 
+def _kill_server_by_port():
+    """按端口杀 audiocpp_server（worker 重启接管后 _state['proc'] 为空时的兜底）。"""
+    import re
+    import signal
+    try:
+        out = subprocess.check_output(["ss", "-H", "-lntp"], text=True,
+                                      stderr=subprocess.DEVNULL)
+    except Exception:
+        return
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) < 4:
+            continue
+        try:
+            if int(parts[3].rsplit(":", 1)[1]) != SRV_PORT:
+                continue
+        except (ValueError, IndexError):
+            continue
+        m = re.search(r"pid=(\d+)", line)
+        if not m:
+            continue
+        pid = int(m.group(1))
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                cmd = f.read().decode("utf-8", "ignore")
+            if "audiocpp_server" not in cmd:
+                continue
+            os.kill(pid, signal.SIGTERM)
+        except Exception:
+            pass
+
+
 @app.post("/unload")
 def unload():
     with _lock:
@@ -149,6 +185,7 @@ def unload():
                     p.kill()
                 except Exception:
                     pass
+        _kill_server_by_port()           # 兜底：接管来的 server 也要杀掉，保证显存释放
     return {"ok": True, "mem": gpu_mem(), "active": _active_count["n"]}
 
 
@@ -175,6 +212,8 @@ def _speak_impl(req: SpeakReq):
     if lang and lang != "auto":
         payload["language"] = {"zh": "Chinese", "en": "English"}.get(lang, lang)
     if req.tokens and req.tokens > 0:
+        if req.tokens > MAX_FRAMES:
+            raise HTTPException(400, f"tokens 不能超过 {MAX_FRAMES}（约 600 秒音频）")
         payload["options"] = {"duration_frames": req.tokens}
     t0 = time.time()
     r = requests.post(_srv("/v1/audio/speech"), json=payload, timeout=1800)
