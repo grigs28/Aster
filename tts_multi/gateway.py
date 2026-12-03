@@ -58,6 +58,8 @@ IMAGEHUB_DB = os.environ.get("IMAGEHUB_DB", "/opt/vLLM/imagehub/imagehub.db")
 _procs = {}          # (model, port) -> Popen
 _rr = {}             # model -> round-robin 计数
 _pool_lock = threading.RLock()
+_fallback_lock = threading.Lock()
+_fallback_loading = threading.Event()
 
 TIMEOUT = {"health": 5, "load": 900, "speak": 3600, "voices": 120, "train": 600}
 
@@ -377,18 +379,32 @@ def _design_with(model, req):
     return resp
 
 
+def _ensure_fallback_loaded(fb):
+    """加载兜底模型：锁只保护状态转换，卸载/加载 I/O 在锁外。"""
+    if _alive_workers(fb):
+        return True
+    if _fallback_loading.is_set():
+        _fallback_loading.wait(timeout=300)
+        return bool(_alive_workers(fb))
+    with _fallback_lock:
+        if _alive_workers(fb):
+            return True
+        _fallback_loading.set()
+    try:
+        for other in WORKERS:
+            if other != fb and _alive_workers(other):
+                _unload_model(other)
+        return _ensure_model(fb)
+    finally:
+        _fallback_loading.clear()
+
+
 def _fallback_design(m, req):
     """兜底：未加载时先卸载其他驻留模型腾显存，再加载兜底（用户确认的方案 A）。"""
     fb = _tts_fallback()
     if fb and fb != m and fb in WORKERS:
-        if not _alive_workers(fb):
-            with _pool_lock:
-                if not _alive_workers(fb):
-                    for other in WORKERS:
-                        if other != fb and _alive_workers(other):
-                            _unload_model(other)
-                    if not _ensure_model(fb):
-                        return None
+        if not _ensure_fallback_loaded(fb):
+            return None
         w = _pick_worker(fb)
         if w is None:
             return None
