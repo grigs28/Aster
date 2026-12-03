@@ -1,5 +1,11 @@
 ImageHub
 
+2026-12-03  v1.9.57 TTS 网关接入 ImageHub 同一 queue_sched 号牌队列：speak/design/train/预热统一拿票，
+当前目标 active=0 且 waiting=0 才切、按等待人数选目标、防抖窗口内可取消，修复并发切换互杀在途推理；
+IndexTTS2/MOSS-TTS 的设计请求进队列前目标直接改写为兜底模型（不加载自身、与兜底同队攒批）；
+新增 GET /api/queue 队列观测；设置页 TTS 表新增「设计」列（勾选=有设计能力，只读）。
+2026-12-03  v1.9.46~1.9.56（补记）切换锁等待 180s 覆盖加载时长；speak/design 对齐 ImageHub 调度参数
+（queue_limit/queue_timeout/switch_debounce_ms）；design 计数加锁；兜底按 loaded 判断、已加载直用、未加载才卸载并加载。
 2026-12-03  v1.9.45 模型切换锁改为按 GPU 粒度，锁获取带 5s 超时，不同卡切换互不阻塞。
 2026-12-03  v1.9.44 网关卸载 hard 模式增加按端口查 PID 杀进程，修复 gateway 重启后 _procs 丢失、旧 worker 占显存无法释放。
 2026-12-03  v1.9.43 网关按 worker 的 loaded 状态判断可用（而非仅进程存活），修复 unload 后标 loaded=false 仍被选中导致 503。

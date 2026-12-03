@@ -1,7 +1,8 @@
 # TTS 多模型调度逻辑
 
 > 网关：`http://192.168.0.70:5576`
-> 本文描述 TTS worker 的加载、切换、排队、兜底逻辑（与 ImageHub 图像调度对齐）
+> 本文描述 TTS worker 的加载、切换、排队、兜底逻辑
+> **v1.9.57 起：与 ImageHub 图像调度使用同一个 `queue_sched.py`（号牌队列）**
 
 ## 1. 基本模型
 
@@ -20,86 +21,77 @@
 
 加载前按此值检查空闲显存，不足则卸载其他模型。
 
-## 3. 请求调度（对齐 ImageHub）
+## 3. 请求调度（与 ImageHub 同一 queue_sched）
+
+`speak` / `design` / `train` / 预热 `/api/load` 统一走 `queue_sched.Scheduler`，
+规则与 ImageHub 图像调度完全一致：
+
+- **拿号牌**：每个请求 `submit(target)` 拿一张 Ticket（seq 递增），进入**按目标分开的队列**，
+  阻塞等待唯一调度线程统一放行；active 由调度器 admit/release 维护
+- **严格优先（可插队）**：当前已加载目标的请求优先放行，允许饿死，不设老化
+- **切换条件**：当前目标 `active=0` **且 `waiting=0`** 才交出去——
+  同模型还有请求排着就先做完，不会中途被切走
+- **多数派选目标**：当前目标彻底空闲后，选**等待人数最多**的目标（平票取队首最早），
+  同目标请求攒成一批做完再切
+- **防抖可取消**：切换前等 `switch_debounce_ms`，窗口内当前目标来了请求则**取消切换**；
+  防抖结束后重新统计多数派再决定
+- **并发 = worker 数**（`_target_concurrency` = `len(_pool(target))`，与 ImageHub TTS 语义一致）
+- **hot 只读内存**：`hot_fn` 返回网关内存态 `_resident["model"]`，不做网络探测；
+  加载成功/卸载时更新，网关重启后靠 `_service_ready` 二次检查自愈
 
 参数直接读 ImageHub `settings.json`：
 
 | 设置 | 默认 | 行为 |
 |---|---|---|
-| `queue_limit` | 500 | 等待中的切换请求超过上限 → **429** |
-| `queue_timeout` | 600s | 等待其他模型任务结束超时 → **504** |
-| `switch_debounce_ms` | 300ms | 目标空闲后等待，避免抖动 |
+| `queue_limit` | 500 | 全局等待票超过上限 → **429** |
+| `queue_timeout` | 600s | 拿票等待超时 → **504** |
+| `switch_debounce_ms` | 300ms | 切换前防抖窗口（可取消） |
 
-### 3.1 可插队（已加载优先）
+### 3.1 admit 之后的资源确保（`_service_ready`）
 
-```
-请求模型 X
-  └─ X 已加载（worker health.loaded=true）
-        └─ 立即服务，不卸载、不加载
-```
-
-### 3.2 换模型：等当前跑完
-
-```
-X 未加载
-  ├─ 轮询其他 worker 的 health.active，直到全部为 0
-  │    └─ 不打断正在跑的合成/设计（长文本跑几分钟就等几分钟）
-  ├─ 超过 queue_timeout（600s）仍未空闲 → 504
-  ├─ 防抖 switch_debounce_ms
-  ├─ 获取切换锁（超时 180s，覆盖模型加载时长）
-  ├─ 卸载其他驻留模型（杀 worker 进程，保证显存回收）
-  ├─ 查空闲显存 ≥ 预留值（120s 内轮询等待释放）
-  └─ 加载 X → 服务
-```
-
-### 3.3 调度执行细节
-
-每次 `speak` / `design` 都先调用 `_switch_model(model)`：
+调度器决定「何时切」，`_service_ready` 负责「确保目标已加载」：
 
 ```python
-def _switch_model(model):
-    if _loaded_workers(model):        # 已加载？
-        return "ok"                   # → 直接服务（毫秒级，插队）
-    limit, timeout, debounce = _sched_params()
-    with _waiting_lock:
-        if _waiting["n"] >= limit:    # queue_limit=500
-            return "full"             # → 429
-        _waiting["n"] += 1
-    try:
-        if not _wait_idle(model, timeout):   # queue_timeout=600s
-            return "timeout"                 # → 504
-        if debounce > 0:                     # switch_debounce_ms=300
-            time.sleep(debounce / 1000)
-        with _with_switch_locks(model):      # GPU 锁，180s 超时
-            if _loaded_workers(model):       # 二次检查
-                return "ok"
-            if _free_mem_for(gpus) is None:
-                return "fail"                # 显存未知，不清 GPU
-            卸载其他模型（hard kill）
-            _wait_free_for(gpus, need, 120)  # 等显存 ≥ 预留值
-            return "ok" if _ensure_model(model) else "fail"
-    finally:
-        with _waiting_lock:
-            _waiting["n"] -= 1
+def _service_ready(model):
+    if _loaded_workers(model):            # 已加载 → 直接复用（毫秒级）
+        _resident["model"] = model
+        return True
+    with _with_switch_locks(model):       # GPU 锁（180s），同目标并发 admit 时串行加载
+        if _loaded_workers(model):        # 二次检查：等锁期间别人已加载好
+            _resident["model"] = model
+            return True
+        if _free_mem_for(gpus) is None:
+            return False                  # 显存未知，不清 GPU
+        卸载其他模型（hard kill）          # 调度器保证此时其他目标无在途请求
+        _wait_free_for(gpus, need, 120)   # 等显存 ≥ 预留值
+        return _ensure_model(model)       # 启动 worker + /load
 ```
 
 要点：
 
-- **排队只发生在“需要切换”的请求**；已加载模型的请求不排队、不等 active
-- `_wait_idle` 每秒轮询其他 worker 的 `health.active`，归零才继续（不打断长文本）
-- 等锁期间二次检查 `_loaded_workers`，别人已加载好就直接复用
-- `_waiting` 计数受 `queue_limit` 约束，超限 429
+- 切换只发生在调度线程决策之后，**不存在多个请求各自判断空闲后抢锁互杀在途推理**（v1.9.56 及之前的缺陷）
+- 同目标并发 admit（并发数 >1）时，加载靠 GPU 锁 + 二次检查保证只加载一次
+- 加载/卸载期间该目标持有 active，其他目标的切换决策会等它完成
 
-### 3.4 失败码
+### 3.2 失败码
 
 | 状态 | 含义 |
 |---|---|
-| 429 | 排队已满（`queue_limit`） |
-| 504 | 排队超时（`queue_timeout`，等其他模型任务结束） |
+| 429 | 排队已满（`queue_limit`，QueueFull 异常处理器） |
+| 504 | 拿票等待超时（`queue_timeout`，QueueTimeout 异常处理器） |
 | 503 | 显存不足、worker 启动/加载失败、状态未知 |
-| 501 | 模型不支持该操作（如设计） |
+| 501 | 模型不支持设计且未配置可用兜底 |
 
-## 4. 语音设计兜底
+### 3.3 队列观测
+
+```bash
+curl -s -H "X-Api-Key: $KEY" http://192.168.0.70:5576/api/queue
+```
+
+返回 `_sched.snapshot()`：`current`（当前目标）、`hot`（已加载目标）、
+`waiting`/`limit`、各目标 `active/waiting/concurrency/oldest_wait_s`、防抖剩余 ms。
+
+## 4. 语音设计兜底：进队列之前归一化目标
 
 设计接口 `/api/voices/design` 只支持 `cosyvoice3` 和 `moss-vg`（白名单）。
 
@@ -107,42 +99,51 @@ def _switch_model(model):
 DESIGN_CAPABLE = {"cosyvoice3", "moss-vg"}
 ```
 
-请求其他模型（`indextts2`、`moss`）时：
+**目标归一化发生在 `submit` 拿票之前**：
 
-```
-设计请求 model=moss（不支持设计）
-  │
-  ├─ 不加载 moss
-  ├─ 兜底模型（tts_fallback）已加载？→ 是 → 直接用它设计
-  └─ 未加载
-        ├─ 卸载当前驻留模型
-        ├─ 检查显存
-        └─ 加载兜底 → 设计
-```
+| 外部请求 | 归一化后的调度目标 |
+|---|---|
+| speak，model=X | X |
+| design，model=cosyvoice3 / moss-vg | 自己（失败后可兜底到另一个设计模型，重新拿票） |
+| design，model=indextts2 / moss | **直接 = `tts_fallback`**（不加载自身） |
 
-- 响应头 `X-Model-Used` 标注实际使用的模型
-- 响应头 `X-Model-Requested` 标注请求的模型
-- 兜底加载为单飞（Condition），并发请求等待而不是重复加载
+效果：
 
-## 5. 克隆与预热
+- IndexTTS2 / MOSS-TTS 的设计请求**全程不触碰自己的 worker**，直接以兜底模型身份排队
+- 该请求与兜底模型的 speak/design **同队攒批**：兜底已加载则插队立即服务；
+  未加载则等当前目标做完后统一切换
+- 兜底未配置或不是设计模型 → 直接 **501**，不做无谓切换
+- 响应头 `X-Model-Used` 标注实际使用的模型，`X-Model-Requested` 标注请求的模型
+
+## 5. 已知限制
+
+- **串行交替调用仍会来回去切换**：外部程序「一句 moss 合成、一句 moss 设计」严格串行时，
+  每个请求到达时系统里只有它一张票，多数派永远是它自己，照常切换。
+  队列攒批只对**并发/批量**到达有效；且 moss(13.4G)+moss-vg(15.3G)=28.7G > 24G，
+  单卡物理上无法共存。调用方应把设计请求集中批量发送。
+- 卸载策略仍是「切换时卸载其他所有模型」（跨 GPU 也卸），多卡常驻需另改。
+
+## 6. 克隆与预热
 
 | 接口 | 是否加载模型 |
 |---|---|
-| `/api/voices/clone` | ❌ 只保存参考音频，worker 进程存活即可 |
-| `/api/tts/preload`（ImageHub） | 管理员预热，触发加载 |
+| `/api/voices/clone` | ❌ 只保存参考音频，worker 进程存活即可（不拿票） |
+| `/api/load`（网关，管理员） | ✅ 拿票排队后加载 |
+| `/api/tts/preload`（ImageHub） | 管理员预热，经网关 `/api/load` |
 | `/api/models/preload`（ImageHub） | 图像模型预热（ComfyUI-only 走 ensure_comfy） |
 
-## 6. 切换锁
+## 7. 切换锁
 
 - 按 GPU 粒度加锁，覆盖目标模型 + 可能被卸载模型的全部 GPU
 - 按 GPU 编号排序获取，避免死锁
 - 锁获取超时 180s
 - 已加载模型走快速路径，不拿锁
 
-## 7. 相关文件
+## 8. 相关文件
 
 | 文件 | 作用 |
 |---|---|
-| `tts_multi/gateway.py` | 网关：调度、锁、兜底、排队 |
+| `queue_sched.py` | **统一入队调度器**（号牌、多数派、防抖可取消），与 ImageHub 共用 |
+| `tts_multi/gateway.py` | 网关：目标归一化、admit、`_service_ready`、锁、兜底 |
 | `tts_multi/workers/*.py` | 各模型 worker：speak/design/clone/health（health 含 loaded/active） |
 | `settings.json` | 调度参数、模型配置、兜底模型 |

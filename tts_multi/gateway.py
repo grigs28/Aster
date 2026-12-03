@@ -15,6 +15,7 @@ import re
 import signal
 import sqlite3
 import subprocess
+import sys
 import threading
 import time
 
@@ -26,6 +27,9 @@ from fastapi.responses import JSONResponse, Response
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(BASE)
+if REPO not in sys.path:
+    sys.path.insert(0, REPO)
+import queue_sched  # ImageHub 统一入队调度器（号牌 + 多数派 + 防抖可取消）
 PY_COSY = "/opt/conda3/envs/cosyvoice/bin/python"
 PY_IDX = "/opt/vLLM/indextts-test/.venv/bin/python"
 PY_MOSS = "/opt/conda3/envs/moss-tts/bin/python"
@@ -58,11 +62,29 @@ app = FastAPI(title="TTS Multi Gateway")
 GATEWAY_KEY = os.environ.get("TTS_GATEWAY_KEY", "").strip()
 IMAGEHUB_DB = os.environ.get("IMAGEHUB_DB", "/opt/vLLM/imagehub/imagehub.db")
 
+
+@app.exception_handler(queue_sched.QueueTimeout)
+async def _queue_timeout_handler(request, exc):
+    return JSONResponse(
+        status_code=504,
+        content={"error": "timeout", "message": str(exc),
+                 "target": exc.target, "waited_s": exc.waited_s,
+                 "position": exc.position},
+    )
+
+
+@app.exception_handler(queue_sched.QueueFull)
+async def _queue_full_handler(request, exc):
+    return JSONResponse(
+        status_code=429,
+        content={"error": "queue_full", "message": str(exc),
+                 "limit": exc.limit, "waiting": exc.waiting},
+        headers={"Retry-After": "5"},
+    )
+
 _procs = {}          # (model, port) -> Popen
 _rr = {}             # model -> round-robin 计数
 _pool_lock = threading.RLock()
-_fallback_cond = threading.Condition()
-_fallback_state = {"loading": False}
 def _sched_params():
     """排队上限 / 排队超时 / 切换防抖（与 ImageHub settings 一致）。"""
     try:
@@ -75,36 +97,7 @@ def _sched_params():
         return 500, 600, 300
 
 
-_waiting_lock = threading.Lock()
-_waiting = {"n": 0}
-
-
-def _active_on(model):
-    n = 0
-    for w in _alive_workers(model):
-        try:
-            h = requests.get(_url(w["port"], "/health"), timeout=5).json()
-            n += int(h.get("active") or 0)
-        except Exception:
-            pass
-    return n
-
-
-def _wait_idle(except_model, timeout):
-    """等其他模型在途请求归零（ImageHub active==0 语义），超时返回 False。"""
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        busy = False
-        for other in WORKERS:
-            if other == except_model:
-                continue
-            if _active_on(other) > 0:
-                busy = True
-                break
-        if not busy:
-            return True
-        time.sleep(1)
-    return False
+_resident = {"model": None}   # 当前驻留模型（内存快照，hot_fn 只读这里，不做网络探测）
 
 
 _switch_locks_guard = threading.Lock()
@@ -186,45 +179,44 @@ def _ensure_worker(model):
     return pool[0]
 
 
-def _switch_model(model):
-    """ImageHub 语义：可插队、等其他模型跑完再切、排队上限/超时/防抖。
+def _service_ready(model):
+    """admit 放行后调用：确保目标模型已加载。
 
-    返回 "ok" | "full"(429) | "timeout"(504) | "fail"(503)。
+    切换时机由 queue_sched 统一决策（当前目标 active=0 且 waiting=0、
+    多数派选目标、防抖可取消），这里只做资源确保：
+    已加载直接复用；未加载则拿 GPU 锁串行加载（同目标并发 admit 时
+    靠锁 + 二次检查避免重复加载）。返回是否可用。
     """
-    need = MODEL_MEM.get(model, 8000)
     if _loaded_workers(model):
-        return "ok"                       # 已加载直接服务（插队）
+        _resident["model"] = model
+        return True
     pool = _pool(model)
     if not pool:
-        return "fail"
-    limit, timeout, debounce = _sched_params()
-    with _waiting_lock:
-        if _waiting["n"] >= limit:
-            return "full"
-        _waiting["n"] += 1
+        return False
+    need = MODEL_MEM.get(model, 8000)
     try:
-        if not _wait_idle(model, timeout):
-            return "timeout"
-        if debounce > 0:
-            time.sleep(debounce / 1000.0)
-        try:
-            with _with_switch_locks(model):
-                if _loaded_workers(model):
-                    return "ok"
-                gpus = pool[0]["gpus"]
-                if _free_mem_for(gpus) is None:
-                    return "fail"
-                for other in WORKERS:
-                    if other != model and _alive_workers(other):
-                        _unload_model(other, hard=True)
-                if not _wait_free_for(gpus, need, 120):
-                    return "fail"
-                return "ok" if _ensure_model(model) else "fail"
-        except TimeoutError:
-            return "ok" if _loaded_workers(model) else "fail"
-    finally:
-        with _waiting_lock:
-            _waiting["n"] -= 1
+        with _with_switch_locks(model):
+            if _loaded_workers(model):       # 二次检查（等锁期间别人已加载好）
+                _resident["model"] = model
+                return True
+            gpus = pool[0]["gpus"]
+            if _free_mem_for(gpus) is None:
+                return False                 # 显存未知，不清 GPU
+            for other in WORKERS:
+                if other != model and _alive_workers(other):
+                    _unload_model(other, hard=True)
+            _resident["model"] = None
+            if not _wait_free_for(gpus, need, 120):
+                return False
+            ok = _ensure_model(model)
+            if ok:
+                _resident["model"] = model
+            return ok
+    except TimeoutError:
+        loaded = bool(_loaded_workers(model))
+        if loaded:
+            _resident["model"] = model
+        return loaded
 
 
 # ── 鉴权 ──────────────────────────────────────────────────────
@@ -498,7 +490,14 @@ def _unload_model(model, hard=False):
 
 @app.get("/health")
 def health():
-    return {"ok": True, "workers": {m: len(_alive_workers(m)) for m in WORKERS}}
+    return {"ok": True, "resident": _resident["model"],
+            "workers": {m: len(_alive_workers(m)) for m in WORKERS}}
+
+
+@app.get("/api/queue", dependencies=[Depends(require_key)])
+def queue():
+    """队列观测：当前目标、各目标 active/waiting、防抖剩余（与 ImageHub 一致）。"""
+    return _sched.snapshot()
 
 
 @app.get("/api/models", dependencies=[Depends(require_key)])
@@ -525,8 +524,9 @@ def load(req: dict):
         raise HTTPException(400, f"model 必须是 {list(WORKERS)}")
     if not _pool(model):
         raise HTTPException(409, f"{model} 未在 settings.json 的 tts_models 中配置并发数")
-    if not _switch_model(model):
-        raise HTTPException(503, f"{model} 加载失败（显存不足或服务异常），见 /tmp/tts_{model}_*.log")
+    with _sched.admit(model):              # 预热同样拿票排队
+        if not _service_ready(model):
+            raise HTTPException(503, f"{model} 加载失败（显存不足或服务异常），见 /tmp/tts_{model}_*.log")
     return {"ok": True, "workers": len(_alive_workers(model))}
 
 
@@ -537,11 +537,14 @@ def unload(req: dict | None = None):
         try:
             with _with_switch_locks(model):
                 _unload_model(model)
+                if _resident["model"] == model:
+                    _resident["model"] = None
         except TimeoutError:
             raise HTTPException(503, "切换锁繁忙，请重试")
         return {"ok": True}
     for m in WORKERS:
         _unload_model(m)
+    _resident["model"] = None
     return {"ok": True}
 
 
@@ -552,21 +555,17 @@ def speak(req: dict):
         raise HTTPException(400, f"model 必须是 {list(WORKERS)}")
     if not _pool(model):
         raise HTTPException(409, f"{model} 未配置并发数（settings.json tts_models）")
-    state = _switch_model(model)
-    if state == "full":
-        raise HTTPException(429, "TTS 排队已满，请稍后重试")
-    if state == "timeout":
-        raise HTTPException(504, "TTS 排队超时（等待其他模型任务结束）")
-    if state != "ok":
-        raise HTTPException(503, f"{model} 加载失败（显存不足或服务异常）")
-    w = _pick_worker(model)
-    if w is None:
-        raise HTTPException(503, f"{model} 无可用 worker")
-    try:
-        r = requests.post(_url(w["port"], "/speak"), json=req,
-                          timeout=TIMEOUT["speak"])
-    except requests.Timeout:
-        raise HTTPException(504, "推理超时")
+    with _sched.admit(model):              # 拿号牌进 moss/indextts2/... 各自目标的队列
+        if not _service_ready(model):
+            raise HTTPException(503, f"{model} 加载失败（显存不足或服务异常）")
+        w = _pick_worker(model)
+        if w is None:
+            raise HTTPException(503, f"{model} 无可用 worker")
+        try:
+            r = requests.post(_url(w["port"], "/speak"), json=req,
+                              timeout=TIMEOUT["speak"])
+        except requests.Timeout:
+            raise HTTPException(504, "推理超时")
     if r.status_code != 200:
         raise HTTPException(r.status_code, r.text)
     headers = {k: v for k, v in r.headers.items() if k.lower().startswith("x-")}
@@ -597,81 +596,26 @@ def _tts_fallback():
         return ""
 
 
-def _design_with(model, req):
-    """在指定模型上执行设计；返回 Response 或 None（表示应尝试兜底）。"""
-    if not _pool(model):
-        return None
-    state = _switch_model(model)
-    if state == "full":
-        raise HTTPException(429, "TTS 排队已满，请稍后重试")
-    if state == "timeout":
-        raise HTTPException(504, "TTS 排队超时")
-    if state != "ok":
-        return None
-    w = _pick_worker(model)
-    if w is None:
-        return None
-    req2 = dict(req)
-    req2["model"] = model
-    r = requests.post(_url(w["port"], "/voices/design"), json=req2, timeout=1800)
-    if r.status_code in (501, 503):
-        try:
-            detail = r.json().get("detail")
-        except Exception:
-            detail = None
-        resp = JSONResponse({"detail": detail or "设计后端暂不可用"},
-                            status_code=r.status_code)
-        resp.headers["X-Model-Used"] = model
-        return resp
-    resp = JSONResponse(r.json(), status_code=r.status_code)
-    resp.headers["X-Model-Used"] = model
-    return resp
-
-
-def _ensure_fallback_loaded(fb):
-    """兜底：已加载直接用；未加载才卸载并加载（Condition 单飞）。"""
-    if _loaded_workers(fb):
-        return True
-    deadline = time.monotonic() + 300
-    with _fallback_cond:
-        while _fallback_state["loading"]:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return False
-            _fallback_cond.wait(timeout=remaining)
-        _fallback_state["loading"] = True
-    try:
-        if _loaded_workers(fb):
-            return True
-        ok = _switch_model(fb) == "ok"
-    finally:
-        with _fallback_cond:
-            _fallback_state["loading"] = False
-            _fallback_cond.notify_all()
-    return ok
-
-
-def _fallback_design(m, req):
-    """兜底：未加载时先卸载其他驻留模型腾显存，再加载兜底（用户确认的方案 A）。"""
-    fb = _tts_fallback()
-    if fb and fb != m and fb in WORKERS:
-        if not _ensure_fallback_loaded(fb):
-            return None
-        w = _pick_worker(fb)
-        if w is None:
-            return None
-        req2 = dict(req)
-        req2["model"] = fb
-        r = requests.post(_url(w["port"], "/voices/design"), json=req2, timeout=1800)
-        if r.status_code == 200:
-            resp = JSONResponse(r.json(), status_code=200)
-            resp.headers["X-Model-Used"] = fb
-            resp.headers["X-Model-Requested"] = m
-            return resp
-    return None
-
-
 DESIGN_CAPABLE = {"cosyvoice3", "moss-vg"}
+
+
+def _do_design(target, req, requested):
+    """在归一化后的目标上拿票排队并执行设计。X-Model-Used=实际模型。"""
+    if not _pool(target):
+        raise HTTPException(409, f"{target} 未配置并发数（settings.json tts_models）")
+    with _sched.admit(target):
+        if not _service_ready(target):
+            raise HTTPException(503, f"{target} 加载失败（显存不足或服务异常）")
+        w = _pick_worker(target)
+        if w is None:
+            raise HTTPException(503, f"{target} 无可用 worker")
+        req2 = dict(req)
+        req2["model"] = target
+        r = requests.post(_url(w["port"], "/voices/design"), json=req2, timeout=1800)
+    resp = JSONResponse(r.json(), status_code=r.status_code)
+    resp.headers["X-Model-Used"] = target
+    resp.headers["X-Model-Requested"] = requested
+    return resp
 
 
 @app.post("/api/voices/design", dependencies=[Depends(require_key)])
@@ -680,22 +624,22 @@ def design(req: dict):
     if m not in WORKERS:
         raise HTTPException(400, f"model 必须是 {list(WORKERS)}")
     if m not in DESIGN_CAPABLE:
-        fb = _fallback_design(m, req)
-        if fb is not None:
-            return fb
-        raise HTTPException(
-            501, f"{m} 不支持音色设计；兜底模型（tts_fallback）未加载，请管理员预热"
-                 f"（支持设计的模型：{sorted(DESIGN_CAPABLE)}）")
-    first = _design_with(m, req)
-    if first is not None and first.status_code == 200:
-        first.headers["X-Model-Requested"] = m
-        return first
-    fb = _fallback_design(m, req)
-    if fb is not None:
-        return fb
-    if first is not None:
-        return first
-    raise HTTPException(503, f"{m} 加载失败")
+        # 无设计能力的模型（indextts2/moss）：进队列之前目标直接改写为兜底模型，
+        # 不加载自身；该请求与兜底模型的其他请求同队攒批。
+        fb = _tts_fallback()
+        if not fb or fb not in DESIGN_CAPABLE or fb == m:
+            raise HTTPException(
+                501, f"{m} 不支持音色设计；请在 settings.json 配置 tts_fallback 为 "
+                     f"{sorted(DESIGN_CAPABLE)} 之一")
+        return _do_design(fb, req, requested=m)
+    resp = _do_design(m, req, requested=m)
+    if resp.status_code == 200:
+        return resp
+    # 白名单模型自身失败：兜底为另一个设计模型（重新拿票，原票已释放）
+    fb = _tts_fallback()
+    if fb and fb in DESIGN_CAPABLE and fb != m:
+        return _do_design(fb, req, requested=m)
+    return resp
 
 
 @app.get("/api/voices", dependencies=[Depends(require_key)])
@@ -715,18 +659,38 @@ def train(req: dict):
     m = (req.get("model") or "").strip()
     if m not in WORKERS:
         raise HTTPException(400, f"model 必须是 {list(WORKERS)}")
-    state = _switch_model(m)
-    if state == "full":
-        raise HTTPException(429, "TTS 排队已满，请稍后重试")
-    if state == "timeout":
-        raise HTTPException(504, "TTS 排队超时")
-    if state != "ok":
-        raise HTTPException(503, f"{m} 加载失败")
-    w = _pick_worker(m)
-    if w is None:
-        raise HTTPException(503, f"{m} 无可用 worker")
-    r = requests.post(_url(w["port"], "/train"), json=req, timeout=TIMEOUT["train"])
+    with _sched.admit(m):
+        if not _service_ready(m):
+            raise HTTPException(503, f"{m} 加载失败")
+        w = _pick_worker(m)
+        if w is None:
+            raise HTTPException(503, f"{m} 无可用 worker")
+        r = requests.post(_url(w["port"], "/train"), json=req, timeout=TIMEOUT["train"])
     return JSONResponse(r.json(), status_code=r.status_code)
+
+
+# ── 入队调度器（与 ImageHub 同一 queue_sched：严格优先 + 人多优先） ──
+# 规则：当前已加载目标优先可插队；当前目标 active=0 且 waiting=0 后，
+# 选等待人数最多的目标（平票取最早）；切换前防抖，窗口内当前目标来请求则取消切换。
+# QueueFull -> 429，QueueTimeout -> 504（见上方异常处理器）。
+
+def _hot_target():
+    """当前已加载目标；只读内存快照，不做网络探测（与 ImageHub 一致）。"""
+    return _resident["model"]
+
+
+def _target_concurrency(target):
+    # TTS 并发 = worker 数（与 ImageHub 的 TTS 语义一致）
+    return max(1, len(_pool(target)))
+
+
+_sched = queue_sched.Scheduler(
+    limit_fn=lambda: _sched_params()[0],
+    timeout_fn=lambda: _sched_params()[1],
+    debounce_fn=lambda: _sched_params()[2] / 1000.0,
+    hot_fn=_hot_target,
+    concurrency_fn=_target_concurrency,
+)
 
 
 def main():
