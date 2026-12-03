@@ -11,7 +11,8 @@
 客户端 → 网关 :5576
             ├── cosyvoice3 worker :5580  (conda: cosyvoice)
             ├── indextts2 worker :5581  (/opt/vLLM/indextts-test/.venv)
-            └── moss       worker :5582  (conda: moss-tts)
+            ├── moss       worker :5720  (conda: moss-tts)
+            └── moss-vg    worker :5730  (conda: moss-tts，文字描述设计音色)
 ```
 
 三个模型依赖不同的 torch 版本，各自跑在独立环境里；网关只做进程管理和转发。
@@ -29,6 +30,7 @@
 | **cosyvoice3** | 0.5B | 3.8G | 0.371 | 0.379 | 239s | 5 个 |
 | **indextts2** | 1.5B | 8.1G | 0.713 | 0.696 | 377s | 2 个 |
 | **moss** | 1.7B | 13.4G | 1.314 | 1.393 | 1367s | 1 个 |
+| **moss-vg** | 1.7B | 21.2G | — | — | — | 1 个（独占） |
 | qwen3-tts（现用） | 1.7B×3 | 12.4G | — | 1.180 | 1158s | 1 个 |
 
 RTF = 生成耗时 / 音频时长，越低越快。
@@ -98,7 +100,7 @@ curl -X POST http://127.0.0.1:5576/api/speak \
 | `language` | `auto` / `chinese` / `english` / `French` 等 | 全部 |
 | `voice_id` | 克隆音色 ID（/api/voices/clone 返回） | 全部 |
 | `speaker` | 预设音色（当前 worker 使用默认参考音色） | cosyvoice3 |
-| `instruct` | 风格/情绪指令，如“请用广东话表达” | cosyvoice3（instruct2）；indextts2（emo_text） |
+| `instruct` | 风格/情绪指令，如“请用广东话表达” | cosyvoice3（instruct2）；indextts2（emo_text）；moss-vg（音色描述） |
 | `speed` | 语速 | cosyvoice3 |
 | `emo_audio` | 情感参考音频路径 | indextts2 |
 | `emo_alpha` | 情感强度 0~1 | indextts2 |
@@ -130,7 +132,8 @@ curl -X POST http://127.0.0.1:5576/api/voices/design \
   -d '{"model":"cosyvoice3","description":"年轻女性，温柔，语速偏慢","text":"你好，这是设计出来的声音。"}'
 ```
 
-- 仅 **cosyvoice3** 支持（instruct2）
+- **cosyvoice3**（instruct2）和 **moss-vg**（MOSS-VoiceGenerator）支持
+- `model: "moss-vg"` 时走 MOSS-VoiceGenerator，无需参考音频，纯文字描述生成音色
 - 返回 `voice_id`，后续可直接用
 - indextts2 / moss 返回 501（没有独立设计模型）
 
@@ -279,16 +282,27 @@ systemctl list-timers tts-multi-cleanup.timer
 systemctl start tts-multi-cleanup.service   # 手动触发
 ```
 
-## 4.2 按模型配置并发（settings.json）
+## 4.2 按模型配置（settings.json）
 
-设置页「TTS 运行 GPU」按模型一行、每个 GPU 单独设并发：
+设置页「模型运行配置」是一张表：每行 = 启用 / 模型 / GPU 勾选 / 卡数 / worker 数 / 并发 / 兜底 / 预热。
+
+- **卡数**：每个 worker 需要的 GPU 数（≤ 勾选数）
+- **worker 数**：实例数，与卡数无关
+- **并发**：业务并发，与 worker 数无关
+- **兜底**：TTS 四选一、IMG 单选，备用模型
+- **预热**：每行按钮，或「预热选中的 IMG 模型」批量
 
 ```json
 "tts_models": {
-  "cosyvoice3": {"0": 2},
-  "indextts2":  {"1": 1},
-  "moss":       {"0": 1}
-}
+  "qwen3-tts": {"gpus": [0], "cards": 1, "workers": 1, "concurrency": 1},
+  "cosyvoice3": {"gpus": [0], "cards": 1, "workers": 5, "concurrency": 1},
+  "indextts2":  {"gpus": [1], "cards": 1, "workers": 2, "concurrency": 1},
+  "moss":       {"gpus": [0], "cards": 1, "workers": 1, "concurrency": 1},
+  "moss-vg":    {"gpus": [0], "cards": 1, "workers": 1, "concurrency": 1}
+},
+"img_models": {"qwen": {"gpus": [0,1], "workers": 1}},
+"tts_fallback": "cosyvoice3",
+"img_fallback": "qwen"
 ```
 
 - 网关按此配置启动 worker 池：cosyvoice3 从 5580、indextts2 从 5590、moss 从 5600 起递增
@@ -304,6 +318,16 @@ systemctl start tts-multi-cleanup.service   # 手动触发
 | CosyVoice3 | 3.9G | 5 | 11 |
 | IndexTTS2 | 8.1G | 2 | 5 |
 | MOSS | 13.4~22G | 1（独占） | 2 |
+
+## 4.3 预热接口
+
+```bash
+# TTS 模型预热（管理员）：qwen3-tts 走本地加载，其余走网关 /api/load
+POST /api/tts/preload    {"model": "cosyvoice3"}
+
+# IMG 模型预热（管理员）：直连模型 acquire/release，ComfyUI-only 模型直接确保 ComfyUI
+POST /api/models/preload {"model": "qwen"}
+```
 
 ## 5. 错误码
 
