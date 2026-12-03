@@ -332,19 +332,36 @@ def _pick_worker(model):
 
 
 def _kill_port(port):
+    """按端口杀 tts_multi worker 进程（校验 cmdline 与 UID，避免误杀）。"""
     try:
         out = subprocess.check_output(
-            ["ss", "-lntp"], text=True, stderr=subprocess.DEVNULL)
-        for line in out.splitlines():
-            if f":{port} " in line:
-                m = re.search(r"pid=(\d+)", line)
-                if m:
-                    try:
-                        os.kill(int(m.group(1)), signal.SIGTERM)
-                    except Exception:
-                        pass
+            ["ss", "-H", "-lntp"], text=True, stderr=subprocess.DEVNULL)
     except Exception:
-        pass
+        return
+    uid = os.getuid()
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) < 4:
+            continue
+        try:
+            if int(parts[3].rsplit(":", 1)[1]) != int(port):
+                continue
+        except (ValueError, IndexError):
+            continue
+        m = re.search(r"pid=(\d+)", line)
+        if not m:
+            continue
+        pid = int(m.group(1))
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                cmd = f.read().decode("utf-8", "ignore")
+            if "tts_multi.workers" not in cmd:
+                continue
+            if os.stat(f"/proc/{pid}").st_uid != uid:
+                continue
+            os.kill(pid, signal.SIGTERM)
+        except Exception:
+            continue
 
 
 def _unload_model(model, hard=False):
