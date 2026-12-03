@@ -234,9 +234,10 @@ def _alive_workers(model):
 
 def _start(model, w):
     key = (model, w["port"])
-    p = _procs.get(key)
-    if p is not None and p.poll() is None:
-        return True
+    with _pool_lock:
+        p = _procs.get(key)
+        if p is not None and p.poll() is None:
+            return True
     info = WORKERS[model]
     env = os.environ.copy()
     env["CUDA_VISIBLE_DEVICES"] = ",".join(str(g) for g in w["gpus"])
@@ -244,7 +245,8 @@ def _start(model, w):
     p = subprocess.Popen(
         [info["py"], "-m", info["mod"], "--port", str(w["port"])],
         cwd=REPO, env=env, stdout=log, stderr=log, start_new_session=True)
-    _procs[key] = p
+    with _pool_lock:
+        _procs[key] = p
     t0 = time.time()
     while time.time() - t0 < 120:
         if _alive_port(w["port"], model):
@@ -294,18 +296,18 @@ def _unload_model(model, hard=False):
                 pass
     if hard:
         # 进程退出才能保证 CUDA 上下文释放（模型对象残留时 empty_cache 不够）
-        for key in list(_procs):
-            if key[0] == model:
-                p = _procs.pop(key)
-                if p is not None and p.poll() is None:
+        with _pool_lock:
+            procs = [(k, _procs.pop(k)) for k in list(_procs) if k[0] == model]
+        for _, p in procs:
+            if p is not None and p.poll() is None:
+                try:
+                    p.terminate()
+                    p.wait(timeout=20)
+                except Exception:
                     try:
-                        p.terminate()
-                        p.wait(timeout=20)
+                        p.kill()
                     except Exception:
-                        try:
-                            p.kill()
-                        except Exception:
-                            pass
+                        pass
 
 
 # ── 接口 ──────────────────────────────────────────────────────
