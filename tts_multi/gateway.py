@@ -388,11 +388,21 @@ def _fallback_design(m, req):
     return None
 
 
+DESIGN_CAPABLE = {"cosyvoice3", "moss-vg"}
+
+
 @app.post("/api/voices/design", dependencies=[Depends(require_key)])
 def design(req: dict):
     m = (req.get("model") or "").strip()
     if m not in WORKERS:
         raise HTTPException(400, f"model 必须是 {list(WORKERS)}")
+    if m not in DESIGN_CAPABLE:
+        fb = _fallback_design(m, req)
+        if fb is not None:
+            return fb
+        raise HTTPException(
+            501, f"{m} 不支持音色设计；兜底模型（tts_fallback）未加载，请管理员预热"
+                 f"（支持设计的模型：{sorted(DESIGN_CAPABLE)}）")
     first = _design_with(m, req)
     if first is not None and first.status_code == 200:
         first.headers["X-Model-Requested"] = m
@@ -401,10 +411,7 @@ def design(req: dict):
     if fb is not None:
         return fb
     if first is not None:
-        resp = JSONResponse(json.loads(first.body) if isinstance(first.body, bytes) else {},
-                            status_code=first.status_code)
-        resp.headers["X-Model-Used"] = m
-        return resp
+        return first
     raise HTTPException(503, f"{m} 加载失败")
 
 

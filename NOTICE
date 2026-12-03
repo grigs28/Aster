@@ -1,6 +1,7 @@
 ImageHub
 
 变更记录：
+2026-12-03  v1.9.31 design 增加设计能力白名单（cosyvoice3/moss-vg）：不支持的模型直接走兜底，不再无谓加载；兜底未预热时返回 501 并提示。
 2026-12-03  v1.9.30 design 兜底只用已加载的模型，不在 user 请求路径上触发加载；兜底模型需管理员预热。
 2026-12-03  v1.9.29 design 兜底增强：模型未配置/加载失败（503）也转 tts_fallback，响应头 X-Model-Used/X-Model-Requested 标注；moss-vg 实测 15.3G/RTF 0.33~0.41。
 2026-12-03  v1.9.28 网关 design 支持兜底：worker 返回 501 时改用 tts_fallback 模型重试，响应头 X-Model-Used/X-Model-Requested 标明实际模型；修复 moss-vg 端口顺序（5720 → 5800）。
