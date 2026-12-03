@@ -688,11 +688,12 @@ client = httpx.Client(verify="imagehub.crt")</pre>
     </div>
     <div class="row" style="margin-top:10px;display:block">
       <span class="small">模型运行配置：</span>
+      <div style="margin-top:6px"><button class="mini" onclick="preloadSelected()">预热选中的 IMG 模型</button></div>
       <table id="modelTable" style="border-collapse:collapse;font-size:15px;margin-top:8px">
         <thead><tr>
           <th>启用</th><th style="text-align:left;padding:6px 10px">模型</th>
           <th>GPU0</th><th>GPU1</th><th>GPU2</th><th>GPU3</th>
-          <th>卡数</th><th>worker 数</th><th>并发</th><th></th>
+          <th>卡数</th><th>worker 数</th><th>并发</th><th>兜底</th><th>操作</th>
         </tr></thead>
         <tbody></tbody>
       </table>
@@ -1669,6 +1670,8 @@ function renderModelTable(d){
       <td style="text-align:center"><input type="number" class="mCards" min="1" max="${gpuIdxs.length}" value="${need}" style="width:52px"></td>
       <td style="text-align:center"><input type="number" class="mWorker" min="1" max="16" value="${(cfg.workers || 1)}" style="width:52px"></td>
       <td style="text-align:center"><input type="number" class="mConc" min="1" max="16" value="${conc}" style="width:52px"></td>
+      <td style="text-align:center"><input type="radio" name="imgFallback" value="${m}" ${(d.img_fallback || '') === m ? "checked" : ""}></td>
+      <td style="text-align:center"><button class="mini" onclick="preloadModel('${m}')">预热</button></td>
       <td style="text-align:center"><span data-tip="${tip}" style="color:#a9b3c6">ⓘ</span></td></tr>`;
   }
   html += `<tr><td colspan="10" style="border-top:2px solid #3a4560;padding:0"></td></tr>`;
@@ -1688,6 +1691,8 @@ function renderModelTable(d){
         <td style="text-align:center"><input type="number" class="mCards" min="1" max="${gpuIdxs.length}" value="${qcards}" style="width:52px"></td>
         <td style="text-align:center"><input type="number" class="mWorker" min="0" max="64" value="${qworkers}" style="width:52px"></td>
         <td style="text-align:center"><input type="number" class="mConc" min="0" max="64" value="${qconc}" style="width:52px"></td>
+        <td style="text-align:center"><input type="radio" name="ttsFallback" value="${m}" ${(d.tts_fallback || '') === m ? "checked" : ""}></td>
+        <td style="text-align:center">—</td>
         <td style="text-align:center"><span data-tip="${tip}" style="color:#a9b3c6">ⓘ</span></td></tr>`;
     } else {
       const cfg = tm[m] || {};
@@ -1700,10 +1705,33 @@ function renderModelTable(d){
         <td style="text-align:center"><input type="number" class="mCards" min="1" max="${gpuIdxs.length}" value="${cards}" style="width:52px"></td>
         <td style="text-align:center"><input type="number" class="mWorker" min="0" max="64" value="${workers}" style="width:52px"></td>
         <td style="text-align:center"><input type="number" class="mConc" min="0" max="64" value="${parseInt(cfg.concurrency) || 0}" style="width:52px"></td>
+        <td style="text-align:center"><input type="radio" name="ttsFallback" value="${m}" ${(d.tts_fallback || '') === m ? "checked" : ""}></td>
+        <td style="text-align:center">—</td>
         <td style="text-align:center"><span data-tip="${tip}" style="color:#a9b3c6">ⓘ</span></td></tr>`;
     }
   }
   tb.innerHTML = html;
+}
+
+async function preloadModel(m){
+  try{
+    const r = await fetch("/api/models/preload", {method:"POST",
+      headers:{"Content-Type":"application/json"}, body: JSON.stringify({model:m})});
+    const raw = await r.text();
+    if(!r.ok) throw new Error(raw.slice(0,150));
+    showToast(`已开始预热 ${m}`, "ok");
+  }catch(e){ showToast("预热失败：" + e.message, "err"); }
+}
+
+function preloadSelected(){
+  const rows = document.querySelectorAll("#modelTable tbody tr[data-grp='img']");
+  const models = [];
+  rows.forEach(tr => {
+    const cb = tr.querySelector(".mEn");
+    if(cb && cb.checked) models.push(tr.dataset.model);
+  });
+  if(!models.length){ showToast("没有启用的 IMG 模型", "err"); return; }
+  models.forEach(m => preloadModel(m));
 }
 
 async function saveSettings(){
@@ -1754,7 +1782,9 @@ async function saveSettings(){
     tts_gpu_workers: ttsGpuWorkers,
     tts_models: ttsModels,
     img_models: imgModels,
-    tts_enabled: qwenGpus.length > 0
+    tts_enabled: qwenGpus.length > 0,
+    tts_fallback: (document.querySelector('input[name="ttsFallback"]:checked') || {}).value || "",
+    img_fallback: (document.querySelector('input[name="imgFallback"]:checked') || {}).value || ""
   };
   document.getElementById("setStatus").textContent = "保存中…";
   try{

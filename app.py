@@ -44,7 +44,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.9.18"         # ImageHub 版本号（1.9.18：启用勾选逻辑修复）
+APP_VERSION = "1.9.19"         # ImageHub 版本号（1.9.19：TTS/IMG 兜底选择与 IMG 预热）
 APP_BUILD = "2026-12-01"
 
 logger = logging.getLogger("imagehub")
@@ -113,7 +113,8 @@ _DEF_SETTINGS = {"backend": "direct", "gate": False, "clocks": False,
                                      for g in _tts_default_gpus},
                  "tts_models": {"qwen3-tts": {}, "cosyvoice3": {},
                                 "indextts2": {}, "moss": {}},
-                 "tts_enabled": True, "img_models": {}}
+                 "tts_enabled": True, "img_models": {},
+                 "tts_fallback": "", "img_fallback": ""}
 
 TTS_MULTI_MODELS = ("cosyvoice3", "indextts2", "moss")
 TTS_CFG_MODELS = ("qwen3-tts",) + TTS_MULTI_MODELS
@@ -3170,6 +3171,8 @@ class SettingsReq(BaseModel):
     tts_models: Optional[dict] = None
     tts_enabled: Optional[bool] = None
     img_models: Optional[dict] = None
+    tts_fallback: Optional[str] = None
+    img_fallback: Optional[str] = None
 
 
 @app.get("/api/settings")
@@ -3229,6 +3232,12 @@ def api_set_settings(req: SettingsReq, request: Request):
         _settings["tts_enabled"] = bool(req.tts_enabled)
     if req.img_models is not None:
         _settings["img_models"] = _clean_img_models(req.img_models)
+    if req.tts_fallback is not None:
+        fb = str(req.tts_fallback or "").strip()
+        _settings["tts_fallback"] = fb if fb in TTS_CFG_MODELS else ""
+    if req.img_fallback is not None:
+        fb = str(req.img_fallback or "").strip()
+        _settings["img_fallback"] = fb if fb in IMG_MODELS else ""
     _save_settings()
     _schedule_thread_limit()
     if new_specs != TTS_WORKERS:
@@ -3335,6 +3344,27 @@ def _adopt_tts_service():
 
 
 @app.on_event("startup")
+def _preload_model_async(model_key):
+    def run():
+        try:
+            acquire_model(model_key)
+            release_model()
+            logger.info(f"预热完成: {model_key}")
+        except Exception as e:
+            logger.warning(f"预热失败: {model_key}: {e}")
+    threading.Thread(target=run, daemon=True).start()
+
+
+@app.post("/api/models/preload")
+def api_preload(req: dict, request: Request):
+    _require_admin(request)
+    model = (req or {}).get("model")
+    if model not in MODELS:
+        raise HTTPException(400, f"模型不存在: {model}")
+    _preload_model_async(model)
+    return {"ok": True, "model": model}
+
+
 def _on_startup_preload():
     threading.Thread(target=_preload_default, daemon=True).start()
 
