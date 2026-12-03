@@ -1,6 +1,7 @@
 ImageHub
 
 变更记录：
+2026-12-03  v1.9.22 IMG 模型表补上 flux2klein / nemotron（ComfyUI 托管，GPU 列显示 —），支持启用、兜底与预热（预热=启动 ComfyUI）。
 2026-12-03  v1.9.21 TTS 行加「预热」按钮：POST /api/tts/preload（管理员），Qwen3-TTS 走本地加载，其余走网关 /api/load；imagehub.service 注入 TTS_GATEWAY_KEY。
 2026-12-03  v1.9.20 修复 v1.9.19 引入的启动失败（@app.on_event(startup) 误绑定到 _preload_model_async）。
 2026-12-03  v1.9.19 设置表新增兜底列（TTS 四选一、IMG 单选）与 IMG 预热：每行「预热」按钮 + 批量「预热选中的 IMG 模型」；新增接口 POST /api/models/preload。

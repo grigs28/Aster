@@ -44,7 +44,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.9.21"         # ImageHub 版本号（1.9.21：TTS 预热接口与按钮）
+APP_VERSION = "1.9.22"         # ImageHub 版本号（1.9.22：IMG 表加 FLUX.2/Nemotron 行）
 APP_BUILD = "2026-12-01"
 
 logger = logging.getLogger("imagehub")
@@ -3346,6 +3346,10 @@ def _adopt_tts_service():
 def _preload_model_async(model_key):
     def run():
         try:
+            if MODELS[model_key].get("comfy_only"):
+                ensure_comfy()
+                logger.info(f"预热 ComfyUI 完成: {model_key}")
+                return
             acquire_model(model_key)
             release_model()
             logger.info(f"预热完成: {model_key}")

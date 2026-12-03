@@ -1652,6 +1652,8 @@ function renderModelTable(d){
     ["moss", "moss", 2, "MOSS-Image SFT：双卡 split（MOSS_SPLIT=1）。"],
     ["edit", "edit", 2, "Qwen-Image-Edit：双卡 split（EDIT_MODE=split），图片编辑。"],
     ["h3", "h3", 1, "sd.cpp sd-server：单卡，与 ComfyUI 同端口（5568）互斥。"],
+    ["flux2klein", "flux2klein", 0, "FLUX.2 Klein 4B：ComfyUI-only（GPU0/1），4 步蒸馏，速度最快，英文/写实强；预热=启动 ComfyUI。"],
+    ["nemotron", "nemotron", 0, "Nemotron-30B-A3B：ComfyUI-only（GPU0/1），自回归 30B/3B W4A8，写实/长提示词强；预热=启动 ComfyUI。"],
   ];
   const ttsRows = [
     ["qwen3-tts", "Qwen3-TTS", "三合一（预设/设计/克隆），单实例 12~18GB，建议 24G 卡 1 个、48G 卡 2 个。"],
@@ -1662,6 +1664,17 @@ function renderModelTable(d){
   let html = `<tr style="background:#1a2233"><td colspan="10" style="padding:6px 10px;font-weight:600">IMG 运行</td></tr>`;
   for(const [m, name, need, tip] of imgRows){
     const cfg = im[m] || {};
+    if(need === 0){
+      html += `<tr data-grp="img" data-model="${m}" style="border-top:1px solid #2d3445">
+        <td style="text-align:center"><input type="checkbox" class="mEn" data-grp="img" data-model="${m}" ${(d.model_enabled || {})[m] !== false ? "checked" : ""}></td>
+        <td style="padding:6px 10px">${name}</td>
+        <td colspan="${gpuIdxs.length}" style="text-align:center;color:var(--muted)">ComfyUI 托管</td>
+        <td style="text-align:center">—</td><td style="text-align:center">—</td><td style="text-align:center">—</td>
+        <td style="text-align:center"><input type="radio" name="imgFallback" value="${m}" ${(d.img_fallback || '') === m ? "checked" : ""}></td>
+        <td style="text-align:center"><button class="mini" onclick="preloadModel('${m}')">预热</button></td>
+        <td style="text-align:center"><span data-tip="${tip}" style="color:#a9b3c6">ⓘ</span></td></tr>`;
+      continue;
+    }
     const sel = (cfg.gpus && cfg.gpus.length) ? cfg.gpus.map(Number) : (need === 2 ? [0,1] : [0]);
     const conc = parseInt(mc[m]) || 1;
     html += `<tr data-grp="img" data-model="${m}" style="border-top:1px solid #2d3445">
