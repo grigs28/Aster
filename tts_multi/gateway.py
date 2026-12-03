@@ -132,11 +132,15 @@ def _pool(model):
     if "gpus" in cfg or "cards" in cfg or "instances" in cfg:
         gpus = [int(g) for g in (cfg.get("gpus") or [])]
         cards = int(cfg.get("cards") or 1)
-        if not gpus or cards < 1 or len(gpus) % cards != 0:
+        workers = int(cfg.get("workers") or 0)
+        if not gpus or cards < 1 or cards > len(gpus) or workers <= 0:
             return []
-        n = len(gpus) // cards
-        return [{"port": base + i, "gpus": gpus[i * cards:(i + 1) * cards]}
-                for i in range(n)]
+        out = []
+        for i in range(workers):
+            start = (i * cards) % len(gpus)
+            slot = [gpus[(start + j) % len(gpus)] for j in range(cards)]
+            out.append({"port": base + i, "gpus": slot})
+        return out
     items = []
     for k, v in cfg.items():
         try:

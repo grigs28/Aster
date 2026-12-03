@@ -44,7 +44,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.9.12"         # ImageHub 版本号（1.9.12：卡数=每 worker 的 GPU 数，实例数自动）
+APP_VERSION = "1.9.13"         # ImageHub 版本号（1.9.13：worker 数可配，卡池循环分配）
 APP_BUILD = "2026-12-01"
 
 logger = logging.getLogger("imagehub")
@@ -257,13 +257,19 @@ def _clean_tts_models(raw):
             except (TypeError, ValueError):
                 cards = 1
             cards = max(1, min(4, cards))
-            if not gpus:
-                out[m] = {"gpus": [], "cards": 1}
-            elif len(gpus) % cards != 0:
+            try:
+                workers = int(cfg.get("workers") or 0)
+            except (TypeError, ValueError):
+                workers = 0
+            workers = max(0, min(64, workers))
+            if not gpus or workers <= 0:
+                out[m] = {"gpus": [], "cards": 1, "workers": 0}
+            elif cards > len(gpus):
                 raise HTTPException(
-                    400, f"{m}: 勾选 {len(gpus)} 张卡不能被卡数 {cards} 整除")
+                    400, f"{m}: 卡数 {cards} 超过勾选 GPU 数 {len(gpus)}")
             else:
-                out[m] = {"gpus": sorted(gpus), "cards": cards}
+                out[m] = {"gpus": sorted(gpus), "cards": cards,
+                          "workers": workers}
         else:
             # 旧格式 {gpu: worker数}：取第一个非零项
             items = []
@@ -281,9 +287,8 @@ def _clean_tts_models(raw):
             else:
                 out[m] = {"gpus": [], "cards": 1}
     for m in TTS_MULTI_MODELS:
-        out.setdefault(m, {"gpus": [], "cards": 1})
-    total = sum(len(c.get("gpus", [])) // max(1, c.get("cards", 1))
-                for c in out.values())
+        out.setdefault(m, {"gpus": [], "cards": 1, "workers": 0})
+    total = sum(int(c.get("workers", 0)) for c in out.values())
     if total > 64:
         raise HTTPException(400, "多模型 TTS 实例总数不能超过 64（防误操作）")
     return out

@@ -1716,7 +1716,7 @@ async function loadSettings(){
             <input type="checkbox" class="ttsMdlGpu" data-model="${k}" data-gpu="${i}" ${checked ? "checked" : ""}>GPU${i}</label>`;
         }).join("");
         const cards = parseInt(cfg.cards) || 1;
-        const inst = cg.length >= cards ? Math.floor(cg.length / cards) : 0;
+        const workers = parseInt(cfg.workers) || 0;
         const en = (k === "qwen3-tts")
           ? (d.tts_enabled !== false)
           : ((cfg.gpus || []).length > 0);
@@ -1725,7 +1725,8 @@ async function loadSettings(){
                <input type="number" class="ttsQwenPer" data-model="${k}" min="1" max="16" value="${gwInst}" style="width:48px"></label>`
           : `<label class="small" style="flex-direction:row;align-items:center;gap:4px">卡数
                <input type="number" class="ttsMdlCards" data-model="${k}" min="1" max="${gpuIdxs.length}" value="${cards}" style="width:48px"></label>
-             <span class="sub">实例 <b class="ttsMdlInstShow" data-model="${k}" style="color:var(--text)">${inst}</b></span>`;
+             <label class="small" style="flex-direction:row;align-items:center;gap:4px">worker 数
+               <input type="number" class="ttsMdlWorkers" data-model="${k}" min="0" max="64" value="${workers}" style="width:48px"></label>`;
         return `<div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
           <label class="small" style="flex-direction:row;align-items:center;gap:4px">
             <input type="checkbox" class="ttsMdlEn" data-model="${k}" ${en ? "checked" : ""}>启用</label>
@@ -1733,15 +1734,7 @@ async function loadSettings(){
           ${extra}
           <span data-tip="${tip}" style="color:#a9b3c6">ⓘ</span></div>`;
       }).join("");
-      const syncTts = (m) => {
-        const cnt = gbox.querySelectorAll(`.ttsMdlGpu[data-model="${m}"]:checked`).length;
-        const cardsEl = gbox.querySelector(`.ttsMdlCards[data-model="${m}"]`);
-        const cards = cardsEl ? (parseInt(cardsEl.value) || 1) : 1;
-        const show = gbox.querySelector(`.ttsMdlInstShow[data-model="${m}"]`);
-        if(show) show.textContent = cnt >= cards ? Math.floor(cnt / cards) : 0;
-      };
-      gbox.querySelectorAll(".ttsMdlGpu").forEach(cb => cb.onchange = () => syncTts(cb.dataset.model));
-      gbox.querySelectorAll(".ttsMdlCards").forEach(el => el.onchange = () => syncTts(el.dataset.model));
+
     }
     const me = d.model_enabled || {};
     const enIds = {h3:"setEnH3", qwen:"setEnQwen", zimage:"setEnZimage",
