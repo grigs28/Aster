@@ -44,7 +44,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.9.11"         # ImageHub 版本号（1.9.11：卡数可编辑，zimage/h3 默认单卡）
+APP_VERSION = "1.9.12"         # ImageHub 版本号（1.9.12：卡数=每 worker 的 GPU 数，实例数自动）
 APP_BUILD = "2026-12-01"
 
 logger = logging.getLogger("imagehub")
@@ -243,7 +243,7 @@ def _clean_tts_models(raw):
         if m not in TTS_MULTI_MODELS:
             continue
         cfg = cfg or {}
-        if "gpus" in cfg or "instances" in cfg:
+        if "gpus" in cfg or "cards" in cfg or "instances" in cfg:
             gpus = []
             for g in (cfg.get("gpus") or []):
                 try:
@@ -253,14 +253,17 @@ def _clean_tts_models(raw):
                 if g in allowed and g not in gpus:
                     gpus.append(g)
             try:
-                n = int(cfg.get("instances") or 0)
+                cards = int(cfg.get("cards") or 1)
             except (TypeError, ValueError):
-                n = 0
-            n = max(0, min(64, n))
-            if not gpus or n <= 0:
-                out[m] = {"gpus": [], "instances": 0}
+                cards = 1
+            cards = max(1, min(4, cards))
+            if not gpus:
+                out[m] = {"gpus": [], "cards": 1}
+            elif len(gpus) % cards != 0:
+                raise HTTPException(
+                    400, f"{m}: 勾选 {len(gpus)} 张卡不能被卡数 {cards} 整除")
             else:
-                out[m] = {"gpus": sorted(gpus), "instances": n}
+                out[m] = {"gpus": sorted(gpus), "cards": cards}
         else:
             # 旧格式 {gpu: worker数}：取第一个非零项
             items = []
@@ -273,11 +276,15 @@ def _clean_tts_models(raw):
                 if gpu in allowed and n > 0:
                     items.append((gpu, n))
             items.sort()
-            out[m] = ({"gpus": [items[0][0]], "instances": items[0][1]}
-                      if items else {"gpus": [], "instances": 0})
+            if items:
+                out[m] = {"gpus": [items[0][0]] * items[0][1], "cards": 1}
+            else:
+                out[m] = {"gpus": [], "cards": 1}
     for m in TTS_MULTI_MODELS:
-        out.setdefault(m, {"gpus": [], "instances": 0})
-    if sum(c.get("instances", 0) for c in out.values()) > 64:
+        out.setdefault(m, {"gpus": [], "cards": 1})
+    total = sum(len(c.get("gpus", [])) // max(1, c.get("cards", 1))
+                for c in out.values())
+    if total > 64:
         raise HTTPException(400, "多模型 TTS 实例总数不能超过 64（防误操作）")
     return out
 

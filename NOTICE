@@ -1,6 +1,7 @@
 ImageHub
 
 变更记录：
+2026-12-03  v1.9.12 修正卡数语义：卡数 = 每个 worker 需要的 GPU 数，实例数 = 勾选卡数 / 卡数（必须整除）；网关按卡数切分 worker 的 CUDA_VISIBLE_DEVICES。
 2026-12-03  v1.9.11 TTS/IMG 卡数改为可编辑输入，修改后自动勾选前 N 张卡；IMG 默认卡数按模型（qwen/moss/edit 双卡，zimage/h3 单卡）。
 2026-12-03  v1.9.10 修复设置页「Cannot access gpuIdxs before initialization」：变量定义顺序。
 2026-12-03  v1.9.9 新增「IMG 运行 GPU」块：qwen/zimage/moss/edit/h3 按模型勾选卡（双卡模型建议 2 张），启动服务时用配置的 CUDA_VISIBLE_DEVICES；TTS/IMG 行均显示卡数。

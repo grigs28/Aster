@@ -121,19 +121,22 @@ def _tts_models_cfg():
 
 
 def _pool(model):
-    """[{port, gpus}]，来自 settings 的 {gpus: [...], instances: n}。
+    """[{port, gpus}]，来自 settings 的 {gpus: [...], cards: k}。
 
-    每个实例绑定 gpus 列表：单卡模型 gpus=[0]；双卡模型 gpus=[0,1]。
+    cards = 每个 worker 需要的 GPU 数；实例数 = len(gpus) // cards。
+    例：gpus=[0,1,2,3], cards=2 -> 2 个 worker，分别用 [0,1] 和 [2,3]。
     兼容旧格式 {gpu: n}（取第一个非零项）。
     """
     cfg = _tts_models_cfg().get(model) or {}
     base = WORKERS[model]["port"]
-    if "gpus" in cfg or "instances" in cfg:
+    if "gpus" in cfg or "cards" in cfg or "instances" in cfg:
         gpus = [int(g) for g in (cfg.get("gpus") or [])]
-        n = int(cfg.get("instances") or 0)
-        if not gpus or n <= 0:
+        cards = int(cfg.get("cards") or 1)
+        if not gpus or cards < 1 or len(gpus) % cards != 0:
             return []
-        return [{"port": base + i, "gpus": gpus} for i in range(n)]
+        n = len(gpus) // cards
+        return [{"port": base + i, "gpus": gpus[i * cards:(i + 1) * cards]}
+                for i in range(n)]
     items = []
     for k, v in cfg.items():
         try:
