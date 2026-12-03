@@ -1,5 +1,7 @@
 ImageHub
 
+2026-12-03  v1.9.61 自愈收窄为仅 ConnectionError（连接建立失败=请求未执行）才重试，
+ReadTimeout（失控 hang）不再重复生成；loaded 状态修改移入 _lock（load 内部自持有锁，不嵌套）。
 2026-12-03  v1.9.60 网关 /api/models 新增：每模型 design（是否支持语音设计）与 sample_rate
 （moss15=48000，其余 24000），顶层 api_port=5576 标明统一对外入口。
 2026-12-03  v1.9.59 设置页 TTS 表模型名后标注输出采样率：moss15 蓝色 48kHz 徽标（原生 48k 立体声），

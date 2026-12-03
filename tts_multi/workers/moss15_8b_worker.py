@@ -233,10 +233,12 @@ def _speak_impl(req: SpeakReq):
     t0 = time.time()
     try:
         r = requests.post(_srv("/v1/audio/speech"), json=payload, timeout=1800)
-    except requests.RequestException:
-        # server 死亡/被清理：自动重启加载并重试一次
-        _state["loaded"] = False
-        load()
+    except requests.ConnectionError:
+        # 仅连接建立失败（请求未送达、未产生 GPU 工作）才自愈重试；
+        # ReadTimeout（含失控生成 hang）不重试，避免重复执行同一昂贵生成
+        with _lock:
+            _state["loaded"] = False
+        load()                        # load 内部持 _lock 重启 server + 预热
         r = requests.post(_srv("/v1/audio/speech"), json=payload, timeout=1800)
     dt = time.time() - t0
     if r.status_code != 200:
