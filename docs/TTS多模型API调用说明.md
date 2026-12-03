@@ -284,13 +284,15 @@ systemctl start tts-multi-cleanup.service   # 手动触发
 
 ## 4.2 按模型配置（settings.json）
 
-设置页「模型运行配置」是一张表：每行 = 启用 / 模型 / GPU 勾选 / 卡数 / worker 数 / 并发 / 兜底 / 预热。
+设置页「模型运行配置」是一张表：每行 = 启用 / 模型 / GPU 勾选 / 卡数 / worker 数 / 并发 / 兜底 / 预热 / 设计（TTS 行）。
 
 - **卡数**：每个 worker 需要的 GPU 数（≤ 勾选数）
 - **worker 数**：实例数，与卡数无关
 - **并发**：业务并发，与 worker 数无关
 - **兜底**：TTS 四选一、IMG 单选，备用模型
 - **预热**：每行按钮，或「预热选中的 IMG 模型」批量
+- **设计**（TTS 行，只读）：勾选 = 该模型有语音设计能力（qwen3-tts / cosyvoice3 / moss-vg）；
+  未勾选的模型（indextts2 / moss）收到设计请求时，进队列前目标自动改写为兜底模型，不加载自身
 
 ```json
 "tts_models": {
@@ -305,7 +307,7 @@ systemctl start tts-multi-cleanup.service   # 手动触发
 "img_fallback": "qwen"
 ```
 
-- 网关按此配置启动 worker 池：cosyvoice3 从 5580、indextts2 从 5590、moss 从 5600 起递增
+- 网关按此配置启动 worker 池：cosyvoice3 从 5580、indextts2 从 5650、moss 从 5720、moss-vg 从 5800 起递增
 - 每个 worker 通过 `CUDA_VISIBLE_DEVICES` 绑定配置的 GPU
 - 请求在模型池内轮询；worker 未启动时 speak 会自动拉起
 - Qwen3-TTS 仍用 `tts_gpu_workers`（ImageHub 自管）
@@ -329,14 +331,35 @@ POST /api/tts/preload    {"model": "cosyvoice3"}
 POST /api/models/preload {"model": "qwen"}
 ```
 
+## 4.4 请求调度与队列观测（v1.9.57 起）
+
+网关与 ImageHub 图像调度共用 `queue_sched.py`（号牌队列）：
+
+- speak / design / train / 预热统一拿票进**按目标分开的队列**，单调度线程统一放行
+- 当前已加载目标优先可插队；当前目标 `active=0` 且 `waiting=0` 才切换
+- 空闲后选**等待人数最多**的目标（平票取最早），同目标请求攒批做完再切
+- 切换前防抖 `switch_debounce_ms`，窗口内当前目标来请求则取消切换
+- 每目标并发 = worker 数；排队超 `queue_limit` 返 429，等待超 `queue_timeout` 返 504
+- indextts2 / moss 的 design 请求**进队列前**目标直接改写为 `tts_fallback`
+
+```bash
+# 队列观测：当前目标、各目标 active/waiting、防抖剩余
+curl -s -H "X-Api-Key: $KEY" http://192.168.0.70:5576/api/queue
+```
+
+注意：**严格串行**的「moss 合成 ↔ moss 设计」交替调用仍会来回切换
+（每个请求到达时队列里只有它自己；且 moss+moss-vg 显存之和超过 24G，单卡无法共存），
+调用方应把设计请求集中批量发送。详见 `docs/TTS调度逻辑说明.md`。
+
 ## 5. 错误码
 
 | 状态 | 含义 |
 |---|---|
 | 400 | 参数错误（model 不存在、缺 text 等） |
-| 501 | 该模型不支持该功能（如 design / train） |
+| 429 | 排队已满（queue_limit，响应带 Retry-After） |
+| 501 | 该模型不支持该功能（如 design / train），或未配置可用设计兜底 |
 | 503 | worker 未运行或加载失败 |
-| 504 | 推理超时 |
+| 504 | 排队超时（queue_timeout）或推理超时 |
 
 ## 6. 调用示例（Python）
 
