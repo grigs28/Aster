@@ -129,6 +129,19 @@ def _with_switch_locks(model):
             lk.release()
 
 
+def _ensure_worker(model):
+    """只确保 worker 进程存活（不加载模型），用于 clone 这类不需要推理的操作。"""
+    workers = _alive_workers(model)
+    if workers:
+        return workers[0]
+    pool = _pool(model)
+    if not pool:
+        return None
+    if not _start(model, pool[0]):
+        return None
+    return pool[0]
+
+
 def _switch_model(model):
     """统一模型切换：卸载其他驻留模型 → 等显存够 → 加载目标（串行化）。"""
     need = MODEL_MEM.get(model, 8000)
@@ -510,11 +523,9 @@ async def clone(file: UploadFile = File(...), name: str = Form(""),
     m = (model or "").strip()
     if m not in WORKERS:
         raise HTTPException(400, f"model 必须是 {list(WORKERS)}")
-    if not _switch_model(m):
-        raise HTTPException(503, f"{m} 加载失败")
-    w = _pick_worker(m)
+    w = _ensure_worker(m)
     if w is None:
-        raise HTTPException(503, f"{m} 无可用 worker")
+        raise HTTPException(503, f"{m} worker 不可用")
     data = await file.read()
     r = requests.post(_url(w["port"], "/voices/clone"),
                       files={"file": (file.filename or "ref.wav", data)},
