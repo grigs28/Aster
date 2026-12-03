@@ -707,7 +707,6 @@ client = httpx.Client(verify="imagehub.crt")</pre>
       <label class="small"><input type="checkbox" id="setEnFlux2klein"> flux2klein</label>
       <label class="small"><input type="checkbox" id="setEnNemotron"> nemotron</label>
       <label class="small"><input type="checkbox" id="setEnEdit"> edit</label>
-      <label class="small"><input type="checkbox" id="setEnTts"> tts</label>
     </div>
     <div class="sub" id="queueInfo" style="margin-top:8px">队列：—</div>
 
@@ -1667,7 +1666,12 @@ async function loadSettings(){
           return `<label class="small" style="flex-direction:row;align-items:center;gap:4px">
             <input type="checkbox" class="ttsMdlGpu" data-model="${k}" data-gpu="${i}" ${checked ? "checked" : ""}>GPU${i}</label>`;
         }).join("");
+        const en = (k === "qwen3-tts")
+          ? (d.tts_enabled !== false)
+          : ((cfg.instances || 0) > 0);
         return `<div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+          <label class="small" style="flex-direction:row;align-items:center;gap:4px">
+            <input type="checkbox" class="ttsMdlEn" data-model="${k}" ${en ? "checked" : ""}>启用</label>
           <b style="min-width:100px">${name}</b>${cells}
           <label class="small" style="flex-direction:row;align-items:center;gap:4px">实例
             <input type="number" class="ttsMdlInst" data-model="${k}" min="0" max="64" value="${parseInt(cfg.instances) || 0}" style="width:48px"></label>
@@ -1679,8 +1683,7 @@ async function loadSettings(){
                    moss:"setEnMoss", flux2klein:"setEnFlux2klein",
                    nemotron:"setEnNemotron", edit:"setEnEdit"};
     for(const k in enIds){ document.getElementById(enIds[k]).checked = me[k] !== false; }
-    const enTts = document.getElementById("setEnTts");
-    if(enTts) enTts.checked = d.tts_enabled !== false;
+
     document.getElementById("setStatus").textContent =
       `当前：${d.backend === "comfy" ? "ComfyUI" : "直连"} · 门控${d.gate ? "开" : "关"} · 锁频${d.clocks ? "开" : "关"}`;
   }catch(e){ showToast("设置加载失败：" + e.message, "err"); }
@@ -1700,13 +1703,22 @@ async function saveSettings(){
     let n = parseInt(inp.value); if(!(n >= 0)) n = 0;
     instByModel[inp.dataset.model] = n;
   });
+  const enByModel = {};
+  document.querySelectorAll(".ttsMdlEn").forEach(cb => {
+    enByModel[cb.dataset.model] = cb.checked;
+  });
   const qg = gpusByModel["qwen3-tts"] || [];
   const qi = instByModel["qwen3-tts"] || 0;
-  if(qg.length && qi > 0){ qg.forEach(g => ttsGpuWorkers[g] = qi); }
+  const qwenEnabled = enByModel["qwen3-tts"] !== false;
+  if(qwenEnabled && qg.length && qi > 0){ qg.forEach(g => ttsGpuWorkers[g] = qi); }
+  if(!qwenEnabled && !Object.keys(ttsGpuWorkers).length){
+    // 允许关闭 Qwen3-TTS，但 tts_gpu_workers 不能为空：保留一个占位
+    ttsGpuWorkers[gpuIdxs[0]] = 1;
+  }
   for(const m of Object.keys(ttsModels)){
     const g = gpusByModel[m] || [];
     const n = instByModel[m] || 0;
-    if(g.length && n > 0) ttsModels[m] = {gpus: g, instances: n};
+    if(enByModel[m] && g.length && n > 0) ttsModels[m] = {gpus: g, instances: n};
   }
   if(!Object.keys(ttsGpuWorkers).length){ showToast("Qwen3-TTS 至少勾一张卡并设置实例数", "err"); return; }
   const body = {
@@ -1734,7 +1746,7 @@ async function saveSettings(){
     },
     tts_gpu_workers: ttsGpuWorkers,
     tts_models: ttsModels,
-    tts_enabled: document.getElementById("setEnTts").checked
+    tts_enabled: (document.querySelector('.ttsMdlEn[data-model="qwen3-tts"]') || {}).checked !== false
   };
   document.getElementById("setStatus").textContent = "保存中…";
   try{
