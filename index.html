@@ -1646,6 +1646,7 @@ async function loadSettings(){
     const ids = {qwen:"setConcQwen", zimage:"setConcZimage", moss:"setConcMoss",
                  edit:"setConcEdit", h3:"setConcH3"};
     for(const k in ids){ document.getElementById(ids[k]).value = mc[k] || defaults[k]; }
+    const gpuIdxs = d.gpu_indices || [0,1,2,3];
     const im = d.img_models || {};
     const imgRows = [
       ["qwen", "qwen", 2, "Qwen-Image 2.1 Turbo：双卡 split 运行，单实例约 18GB（分到两卡）。建议勾 2 张卡；1536/2048 依赖 VAE tiling。"],
@@ -1683,7 +1684,6 @@ async function loadSettings(){
     }
     const gw = d.tts_gpu_workers || {"0":1,"1":1};
     const tm = d.tts_models || {};
-    const gpuIdxs = d.gpu_indices || [0,1,2,3];
     const gbox = document.getElementById("ttsGpuBox");
     if(gbox){
       const gwGpus = Object.keys(gw).map(Number).filter(g => (parseInt(gw[g]) || 0) > 0);
