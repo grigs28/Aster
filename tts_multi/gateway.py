@@ -125,6 +125,9 @@ TIMEOUT = {"health": 5, "load": 900, "speak": 3600, "voices": 120, "train": 600}
 # 每个 worker 的显存需求（MiB 估算，含余量）
 MODEL_MEM = {"cosyvoice3": 6000, "indextts2": 11000, "moss": 16000,
              "moss-vg": 17000, "moss15": 19000, "moss15-8b": 14000}
+# 输出采样率（moss15 原生 48kHz 立体声，其余 24kHz）
+MODEL_SR = {"moss15": 48000}
+API_PORT = 5576          # 对外统一入口（main 启动参数覆盖）
 
 
 def _free_mem(idx=0):
@@ -526,13 +529,15 @@ def models():
         alive = _alive_workers(m)
         out[m] = {
             "desc": info["desc"],
+            "design": m in DESIGN_CAPABLE,                 # 是否支持语音设计
+            "sample_rate": MODEL_SR.get(m, 24000),         # 输出采样率
             "configured": len(pool),
             "running": len(alive),
             "workers": [{"port": w["port"], "gpus": w["gpus"],
                          "alive": w["port"] in [a["port"] for a in alive]}
                         for w in pool],
         }
-    return {"ok": True, "models": out}
+    return {"ok": True, "api_port": API_PORT, "models": out}
 
 
 @app.post("/api/load", dependencies=[Depends(require_admin)])
@@ -712,10 +717,12 @@ _sched = queue_sched.Scheduler(
 
 
 def main():
+    global API_PORT
     ap = argparse.ArgumentParser()
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=5576)
     args = ap.parse_args()
+    API_PORT = args.port
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")
 
 

@@ -1,5 +1,7 @@
 ImageHub
 
+2026-12-03  v1.9.60 网关 /api/models 新增：每模型 design（是否支持语音设计）与 sample_rate
+（moss15=48000，其余 24000），顶层 api_port=5576 标明统一对外入口。
 2026-12-03  v1.9.59 设置页 TTS 表模型名后标注输出采样率：moss15 蓝色 48kHz 徽标（原生 48k 立体声），
 其余模型灰色 24kHz；实测 moss15 输出 48000Hz/2 声道/PCM16，频谱验证非上采样。
 2026-12-03  v1.9.58（修复）moss15 加载死结：worker alive 但 server 加载中时，_wait_free_for 等待的
