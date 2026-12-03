@@ -57,7 +57,7 @@ IMAGEHUB_DB = os.environ.get("IMAGEHUB_DB", "/opt/vLLM/imagehub/imagehub.db")
 
 _procs = {}          # (model, port) -> Popen
 _rr = {}             # model -> round-robin 计数
-_pool_lock = threading.Lock()
+_pool_lock = threading.RLock()
 
 TIMEOUT = {"health": 5, "load": 900, "speak": 3600, "voices": 120, "train": 600}
 
@@ -382,11 +382,13 @@ def _fallback_design(m, req):
     fb = _tts_fallback()
     if fb and fb != m and fb in WORKERS:
         if not _alive_workers(fb):
-            for other in WORKERS:
-                if other != fb and _alive_workers(other):
-                    _unload_model(other)
-            if not _ensure_model(fb):
-                return None
+            with _pool_lock:
+                if not _alive_workers(fb):
+                    for other in WORKERS:
+                        if other != fb and _alive_workers(other):
+                            _unload_model(other)
+                    if not _ensure_model(fb):
+                        return None
         w = _pick_worker(fb)
         if w is None:
             return None
