@@ -60,11 +60,13 @@ WORKERS = {
         "port": 5900, "py": PY_MOSS,
         "mod": "tts_multi.workers.moss15_worker",
         "desc": "MOSS-TTS-Local v1.5 4B GGUF q8_0（audio.cpp）：48kHz、31 语言、[pause] 停顿控制",
+        "aux": (5901,),
     },
     "moss15-8b": {
         "port": 5920, "py": PY_MOSS,
         "mod": "tts_multi.workers.moss15_8b_worker",
         "desc": "MOSS-TTS-v1.5 8B GGUF q8_0（audio.cpp）：中英克隆，RTF 约 0.4",
+        "aux": (5921,),
     },
 }
 
@@ -215,6 +217,9 @@ def _service_ready(model):
             for other in WORKERS:
                 if other != model and _alive_workers(other):
                     _unload_model(other, hard=True)
+            if not _alive_workers(model):
+                # 目标自身残留（worker 死了但 server/旧进程仍占显存）：先自清
+                _unload_model(model, hard=True)
             _resident["model"] = None
             if not _wait_free_for(gpus, need, 120):
                 return False
@@ -456,7 +461,7 @@ def _kill_port(port):
         try:
             with open(f"/proc/{pid}/cmdline", "rb") as f:
                 cmd = f.read().decode("utf-8", "ignore")
-            if "tts_multi.workers" not in cmd:
+            if "tts_multi.workers" not in cmd and "audiocpp_server" not in cmd:
                 continue
             if os.stat(f"/proc/{pid}").st_uid != uid:
                 continue
@@ -494,6 +499,8 @@ def _unload_model(model, hard=False):
         # 兜底：按端口找 PID（gateway 重启后 _procs 可能不含旧进程）
         for w in _pool(model):
             _kill_port(w["port"])
+        for ap in WORKERS[model].get("aux", ()):   # audio.cpp server 等辅助进程
+            _kill_port(ap)
 
 
 # ── 接口 ──────────────────────────────────────────────────────

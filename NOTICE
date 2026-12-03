@@ -1,5 +1,9 @@
 ImageHub
 
+2026-12-03  v1.9.58（加固）worker 被杀后 audio.cpp server 残留致 503：_service_ready 加载前自清目标残留，
+WORKERS 注册 aux 端口（5901/5921）纳入 hard 卸载清理，_kill_port 匹配 audiocpp_server；
+worker 杀 server 改 pidfd+UID 校验+精确 argv0；text 限 20000 字、max_tokens 每请求硬顶 7500、
+[pause] 单段 ≤60s 总 ≤300s。
 2026-12-03  v1.9.58（修复）audio.cpp worker 重启接管 server 后 unload 不杀进程导致切换 OOM：
 unload 增加按端口杀 server 兜底（校验 cmdline）；config/log 移入 ~/.cache/tts_multi（0700 防 symlink）；tokens 限 7500 帧（约 600s）。
 2026-12-03  v1.9.58 TTS 新增 MOSS-TTS v1.5 双模型（统一 audio.cpp 运行时）：moss15（Local v1.5 4B GGUF

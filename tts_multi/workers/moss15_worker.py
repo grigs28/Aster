@@ -12,6 +12,7 @@ import argparse
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -24,7 +25,7 @@ import soundfile as sf
 import uvicorn
 from fastapi import FastAPI, HTTPException, UploadFile, File, Form
 from fastapi.responses import Response
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from tts_multi.common import (gpu_mem, save_voice, load_voice, list_voices,
                               delete_voice)
@@ -65,7 +66,7 @@ def _active_dec():
 
 
 class SpeakReq(BaseModel):
-    text: str
+    text: str = Field(..., max_length=20000)
     language: str = "auto"
     speaker: str = ""
     voice_id: str = ""
@@ -163,13 +164,24 @@ def _kill_server_by_port():
             continue
         pid = int(m.group(1))
         try:
+            pidfd = os.pidfd_open(pid)          # 防 PID 复用（TOCTOU）
+        except (AttributeError, OSError):
+            continue
+        try:
             with open(f"/proc/{pid}/cmdline", "rb") as f:
-                cmd = f.read().decode("utf-8", "ignore")
-            if "audiocpp_server" not in cmd:
+                argv0 = f.read().decode("utf-8", "ignore").split("\0")[0]
+            if os.path.basename(argv0) != "audiocpp_server":   # 精确 argv0，非子串
                 continue
-            os.kill(pid, signal.SIGTERM)
+            if os.stat(f"/proc/{pid}").st_uid != os.getuid():  # 只杀本用户进程
+                continue
+            signal.pidfd_send_signal(pidfd, signal.SIGTERM)
         except Exception:
-            pass
+            continue
+        finally:
+            try:
+                os.close(pidfd)
+            except Exception:
+                pass
 
 
 @app.post("/unload")
@@ -213,7 +225,11 @@ def _speak_impl(req: SpeakReq):
             ref = load_voice(req.voice_id)["ref_wav"]
         except ValueError as e:
             raise HTTPException(400, str(e))
-    payload = {"model": "moss15", "input": req.text, "voice_ref": ref}
+    payload = {"model": "moss15", "input": req.text, "voice_ref": ref,
+               "max_tokens": MAX_FRAMES}          # 每次请求都带生成硬顶
+    pauses = re.findall(r"\[pause\s+([0-9.]+)s?\]", req.text)
+    if any(float(p) > 60 for p in pauses) or sum(float(p) for p in pauses) > 300:
+        raise HTTPException(400, "[pause] 单段不能超过 60s、总计不能超过 300s")
     lang = (req.language or "").strip()
     if lang and lang != "auto":
         payload["language"] = LANG_MAP.get(lang.lower(), lang.capitalize())
