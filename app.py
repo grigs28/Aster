@@ -44,7 +44,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.9.14"         # ImageHub 版本号（1.9.14：设置页模型运行配置合并为一张表）
+APP_VERSION = "1.9.15"         # ImageHub 版本号（1.9.15：模型表四字段独立可编辑）
 APP_BUILD = "2026-12-01"
 
 logger = logging.getLogger("imagehub")
@@ -111,10 +111,12 @@ _DEF_SETTINGS = {"backend": "direct", "gate": False, "clocks": False,
                  "model_enabled": {},
                  "tts_gpu_workers": {str(g): int(_tts_default_per_gpu)
                                      for g in _tts_default_gpus},
-                 "tts_models": {"cosyvoice3": {}, "indextts2": {}, "moss": {}},
+                 "tts_models": {"qwen3-tts": {}, "cosyvoice3": {},
+                                "indextts2": {}, "moss": {}},
                  "tts_enabled": True, "img_models": {}}
 
 TTS_MULTI_MODELS = ("cosyvoice3", "indextts2", "moss")
+TTS_CFG_MODELS = ("qwen3-tts",) + TTS_MULTI_MODELS
 IMG_MODELS = ("qwen", "zimage", "moss", "edit", "h3")
 
 
@@ -227,7 +229,11 @@ def _clean_img_models(raw):
             if g in allowed and g not in gpus:
                 gpus.append(g)
         if gpus:
-            out[m] = {"gpus": sorted(gpus)}
+            try:
+                workers = int((cfg or {}).get("workers") or 1)
+            except (TypeError, ValueError):
+                workers = 1
+            out[m] = {"gpus": sorted(gpus), "workers": max(1, min(16, workers))}
     return out
 
 
@@ -240,7 +246,7 @@ def _clean_tts_models(raw):
     allowed = set(_gpu_indices())
     out = {}
     for m, cfg in (raw or {}).items():
-        if m not in TTS_MULTI_MODELS:
+        if m not in TTS_CFG_MODELS:
             continue
         cfg = cfg or {}
         if "gpus" in cfg or "cards" in cfg or "instances" in cfg:
@@ -262,14 +268,20 @@ def _clean_tts_models(raw):
             except (TypeError, ValueError):
                 workers = 0
             workers = max(0, min(64, workers))
+            try:
+                conc = int(cfg.get("concurrency") or 0)
+            except (TypeError, ValueError):
+                conc = 0
+            conc = max(0, min(64, conc))
             if not gpus or workers <= 0:
-                out[m] = {"gpus": [], "cards": 1, "workers": 0}
+                out[m] = {"gpus": [], "cards": 1, "workers": 0,
+                          "concurrency": conc}
             elif cards > len(gpus):
                 raise HTTPException(
                     400, f"{m}: 卡数 {cards} 超过勾选 GPU 数 {len(gpus)}")
             else:
                 out[m] = {"gpus": sorted(gpus), "cards": cards,
-                          "workers": workers}
+                          "workers": workers, "concurrency": conc}
         else:
             # 旧格式 {gpu: worker数}：取第一个非零项
             items = []
@@ -286,8 +298,9 @@ def _clean_tts_models(raw):
                 out[m] = {"gpus": [items[0][0]] * items[0][1], "cards": 1}
             else:
                 out[m] = {"gpus": [], "cards": 1}
-    for m in TTS_MULTI_MODELS:
-        out.setdefault(m, {"gpus": [], "cards": 1, "workers": 0})
+    for m in TTS_CFG_MODELS:
+        out.setdefault(m, {"gpus": [], "cards": 1, "workers": 0,
+                           "concurrency": 0})
     total = sum(int(c.get("workers", 0)) for c in out.values())
     if total > 64:
         raise HTTPException(400, "多模型 TTS 实例总数不能超过 64（防误操作）")

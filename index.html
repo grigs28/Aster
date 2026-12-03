@@ -1685,7 +1685,7 @@ function renderModelTable(d){
     html += `<tr data-grp="img" data-model="${m}" style="border-top:1px solid #2d3445">
       <td style="padding:6px 10px">${name}</td>${gpuCells("img", m, sel)}
       <td style="text-align:center"><input type="number" class="mCards" min="1" max="${gpuIdxs.length}" value="${need}" style="width:52px"></td>
-      <td style="text-align:center">—</td>
+      <td style="text-align:center"><input type="number" class="mWorker" min="1" max="16" value="${(cfg.workers || 1)}" style="width:52px"></td>
       <td style="text-align:center"><input type="number" class="mConc" min="1" max="16" value="${conc}" style="width:52px"></td>
       <td style="text-align:center"><span data-tip="${tip}" style="color:#a9b3c6">ⓘ</span></td></tr>`;
   }
@@ -1693,13 +1693,18 @@ function renderModelTable(d){
   html += `<tr style="background:#1a2233"><td colspan="9" style="padding:6px 10px;font-weight:600">TTS 运行</td></tr>`;
   for(const [m, name, tip] of ttsRows){
     if(m === "qwen3-tts"){
-      const sel = Object.keys(gw).map(Number).filter(g => (parseInt(gw[g]) || 0) > 0);
-      const per = Math.max(1, ...Object.values(gw).map(v => parseInt(v) || 0));
+      const qcfg = tm[m] || {};
+      const sel = (qcfg.gpus && qcfg.gpus.length)
+        ? qcfg.gpus.map(Number)
+        : Object.keys(gw).map(Number).filter(g => (parseInt(gw[g]) || 0) > 0);
+      const qcards = parseInt(qcfg.cards) || 1;
+      const qworkers = parseInt(qcfg.workers) || Math.max(1, ...Object.values(gw).map(v => parseInt(v) || 0));
+      const qconc = parseInt(qcfg.concurrency) || 1;
       html += `<tr data-grp="tts" data-model="${m}" style="border-top:1px solid #2d3445">
         <td style="padding:6px 10px">${name}</td>${gpuCells("tts", m, sel)}
-        <td style="text-align:center">—</td>
-        <td style="text-align:center">每卡实例 <input type="number" class="mQwenPer" min="1" max="16" value="${per}" style="width:52px"></td>
-        <td style="text-align:center">—</td>
+        <td style="text-align:center"><input type="number" class="mCards" min="1" max="${gpuIdxs.length}" value="${qcards}" style="width:52px"></td>
+        <td style="text-align:center"><input type="number" class="mWorker" min="0" max="64" value="${qworkers}" style="width:52px"></td>
+        <td style="text-align:center"><input type="number" class="mConc" min="0" max="64" value="${qconc}" style="width:52px"></td>
         <td style="text-align:center"><span data-tip="${tip}" style="color:#a9b3c6">ⓘ</span></td></tr>`;
     } else {
       const cfg = tm[m] || {};
@@ -1710,7 +1715,7 @@ function renderModelTable(d){
         <td style="padding:6px 10px">${name}</td>${gpuCells("tts", m, sel)}
         <td style="text-align:center"><input type="number" class="mCards" min="1" max="${gpuIdxs.length}" value="${cards}" style="width:52px"></td>
         <td style="text-align:center"><input type="number" class="mWorker" min="0" max="64" value="${workers}" style="width:52px"></td>
-        <td style="text-align:center">—</td>
+        <td style="text-align:center"><input type="number" class="mConc" min="0" max="64" value="${parseInt(cfg.concurrency) || 0}" style="width:52px"></td>
         <td style="text-align:center"><span data-tip="${tip}" style="color:#a9b3c6">ⓘ</span></td></tr>`;
     }
   }
@@ -1723,24 +1728,24 @@ async function saveSettings(){
   document.querySelectorAll("#modelTable tbody tr[data-grp='img']").forEach(tr => {
     const m = tr.dataset.model;
     const gpus = [...tr.querySelectorAll(".mGpu:checked")].map(cb => parseInt(cb.dataset.gpu));
+    const cards = Math.max(1, parseInt((tr.querySelector(".mCards") || {}).value) || 1);
+    const workers = Math.max(1, parseInt((tr.querySelector(".mWorker") || {}).value) || 1);
     const conc = Math.max(1, parseInt((tr.querySelector(".mConc") || {}).value) || 1);
     modelConcurrency[m] = conc;
-    if(gpus.length) imgModels[m] = {gpus};
+    if(gpus.length) imgModels[m] = {gpus, cards, workers};
   });
   document.querySelectorAll("#modelTable tbody tr[data-grp='tts']").forEach(tr => {
     const m = tr.dataset.model;
     const gpus = [...tr.querySelectorAll(".mGpu:checked")].map(cb => parseInt(cb.dataset.gpu));
+    const cards = Math.max(1, parseInt((tr.querySelector(".mCards") || {}).value) || 1);
+    const workers = Math.max(0, parseInt((tr.querySelector(".mWorker") || {}).value) || 0);
+    const conc = Math.max(0, parseInt((tr.querySelector(".mConc") || {}).value) || 0);
+    if(!gpus.length || workers <= 0) return;
+    if(cards > gpus.length){ showToast(`${m}: 卡数 ${cards} 超过勾选 GPU 数 ${gpus.length}`, "err"); return; }
+    ttsModels[m] = {gpus, cards, workers, concurrency: conc};
     if(m === "qwen3-tts"){
       qwenGpus = gpus;
-      const per = Math.max(1, parseInt((tr.querySelector(".mQwenPer") || {}).value) || 1);
-      if(gpus.length) gpus.forEach(g => ttsGpuWorkers[g] = per);
-    } else {
-      const cards = Math.max(1, parseInt((tr.querySelector(".mCards") || {}).value) || 1);
-      const workers = Math.max(0, parseInt((tr.querySelector(".mWorker") || {}).value) || 0);
-      if(gpus.length && workers > 0){
-        if(cards > gpus.length){ showToast(`${m}: 卡数 ${cards} 超过勾选 GPU 数 ${gpus.length}`, "err"); return; }
-        ttsModels[m] = {gpus, cards, workers};
-      }
+      gpus.forEach(g => ttsGpuWorkers[g] = workers);
     }
   });
   if(!Object.keys(ttsGpuWorkers).length) ttsGpuWorkers[0] = 1;
