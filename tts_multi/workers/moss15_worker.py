@@ -240,8 +240,10 @@ def _speak_impl(req: SpeakReq):
     try:
         r = requests.post(_srv("/v1/audio/speech"), json=payload, timeout=1800)
     except requests.ConnectionError:
-        # 仅连接建立失败（请求未送达、未产生 GPU 工作）才自愈重试；
-        # ReadTimeout（含失控生成 hang）不重试，避免重复执行同一昂贵生成
+        # 自愈门控：仅当 server 健康检查也失败（确认进程死亡）才重启重试；
+        # 连接重置/中断时 server 可能仍在执行该请求，直接报错不重复生成
+        if _srv_up():
+            raise HTTPException(504, "server 连接中断（请求可能已在执行），未重复生成")
         with _lock:
             _state["loaded"] = False
         load()                        # load 内部持 _lock 重启 server + 预热

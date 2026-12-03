@@ -1,5 +1,7 @@
 ImageHub
 
+2026-12-03  v1.9.62 自愈加健康门控：ConnectionError 后先查 server /health——存活（连接重置/
+中断，请求可能已执行）则 504 不重试；确认死亡才重启加载重试，彻底排除重复昂贵生成。
 2026-12-03  v1.9.61 自愈收窄为仅 ConnectionError（连接建立失败=请求未执行）才重试，
 ReadTimeout（失控 hang）不再重复生成；loaded 状态修改移入 _lock（load 内部自持有锁，不嵌套）。
 2026-12-03  v1.9.60 网关 /api/models 新增：每模型 design（是否支持语音设计）与 sample_rate
