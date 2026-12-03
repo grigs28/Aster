@@ -35,12 +35,12 @@ WORKERS = {
         "desc": "Fun-CosyVoice3-0.5B（阿里）：最快、最省显存，支持克隆+文字设计",
     },
     "indextts2": {
-        "port": 5590, "py": PY_IDX,
+        "port": 5650, "py": PY_IDX,
         "mod": "tts_multi.workers.indextts2_worker",
         "desc": "IndexTTS2 1.5B（B站）：情绪/时长控制强，支持克隆",
     },
     "moss": {
-        "port": 5600, "py": PY_MOSS,
+        "port": 5720, "py": PY_MOSS,
         "mod": "tts_multi.workers.moss_worker",
         "desc": "MOSS-TTS-Local 1.7B（OpenMOSS）：长文本稳定，支持克隆",
     },
@@ -120,6 +120,15 @@ def _tts_models_cfg():
         return {m: {} for m in WORKERS}
 
 
+def _next_base(model):
+    """下一个模型的端口基址（保证 worker 端口不越界）。"""
+    names = list(WORKERS)
+    idx = names.index(model)
+    if idx + 1 < len(names):
+        return WORKERS[names[idx + 1]]["port"]
+    return 65535
+
+
 def _pool(model):
     """[{port, gpus}]，来自 settings 的 {gpus: [...], cards: k}。
 
@@ -134,6 +143,8 @@ def _pool(model):
         cards = int(cfg.get("cards") or 1)
         workers = int(cfg.get("workers") or 0)
         if not gpus or cards < 1 or cards > len(gpus) or workers <= 0:
+            return []
+        if workers > 64 or base + workers > _next_base(model):
             return []
         out = []
         for i in range(workers):
@@ -158,16 +169,23 @@ def _url(port, path):
     return f"http://127.0.0.1:{port}{path}"
 
 
-def _alive_port(port):
+def _alive_port(port, model=None):
     try:
         r = requests.get(_url(port, "/health"), timeout=TIMEOUT["health"])
-        return r.status_code == 200 and r.json().get("ok")
+        if r.status_code != 200:
+            return False
+        data = r.json()
+        if not data.get("ok"):
+            return False
+        if model is not None and data.get("model") != model:
+            return False
+        return True
     except Exception:
         return False
 
 
 def _alive_workers(model):
-    return [w for w in _pool(model) if _alive_port(w["port"])]
+    return [w for w in _pool(model) if _alive_port(w["port"], model)]
 
 
 def _start(model, w):
@@ -185,7 +203,7 @@ def _start(model, w):
     _procs[key] = p
     t0 = time.time()
     while time.time() - t0 < 120:
-        if _alive_port(w["port"]):
+        if _alive_port(w["port"], model):
             return True
         if p.poll() is not None:
             return False
