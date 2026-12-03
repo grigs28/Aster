@@ -44,7 +44,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.9.24"         # ImageHub 版本号（1.9.24：TTS 表加 MOSS-VG 设计模型）
+APP_VERSION = "1.9.25"         # ImageHub 版本号（1.9.25：TTS 预热计数平衡修复）
 APP_BUILD = "2026-12-01"
 
 logger = logging.getLogger("imagehub")
@@ -3376,7 +3376,8 @@ def api_tts_preload(req: dict, request: Request):
     try:
         if model == "qwen3-tts":
             ok = _tts_begin_request(timeout=600)
-            _tts_end_request()
+            if ok:
+                _tts_end_request()
             if not ok:
                 raise HTTPException(503, _tts.get("error") or "Qwen3-TTS 加载失败")
             return {"ok": True, "model": model}
