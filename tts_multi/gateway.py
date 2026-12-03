@@ -63,6 +63,43 @@ _fallback_state = {"loading": False}
 
 TIMEOUT = {"health": 5, "load": 900, "speak": 3600, "voices": 120, "train": 600}
 
+# 每个 worker 的显存需求（MiB 估算，含余量）
+MODEL_MEM = {"cosyvoice3": 6000, "indextts2": 11000, "moss": 16000,
+             "moss-vg": 17000}
+
+
+def _free_mem(idx=0):
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "-i", str(idx), "--query-gpu=memory.free",
+             "--format=csv,noheader,nounits"], text=True)
+        return int(out.strip())
+    except Exception:
+        return 0
+
+
+def _wait_free(need, timeout=120, idx=0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if _free_mem(idx) >= need:
+            return True
+        time.sleep(1)
+    return _free_mem(idx) >= need
+
+
+def _switch_model(model):
+    """统一模型切换：卸载其他驻留模型 → 等显存够 → 加载目标。"""
+    need = MODEL_MEM.get(model, 8000)
+    if _alive_workers(model):
+        return True
+    if _free_mem() < need:
+        for other in WORKERS:
+            if other != model and _alive_workers(other):
+                _unload_model(other, hard=True)
+        if not _wait_free(need, 120):
+            return False
+    return _ensure_model(model)
+
 
 # ── 鉴权 ──────────────────────────────────────────────────────
 
@@ -302,8 +339,8 @@ def load(req: dict):
         raise HTTPException(400, f"model 必须是 {list(WORKERS)}")
     if not _pool(model):
         raise HTTPException(409, f"{model} 未在 settings.json 的 tts_models 中配置并发数")
-    if not _ensure_model(model):
-        raise HTTPException(503, f"{model} 加载失败，见 /tmp/tts_{model}_*.log")
+    if not _switch_model(model):
+        raise HTTPException(503, f"{model} 加载失败（显存不足或服务异常），见 /tmp/tts_{model}_*.log")
     return {"ok": True, "workers": len(_alive_workers(model))}
 
 
@@ -378,7 +415,7 @@ def _design_with(model, req):
     """在指定模型上执行设计；返回 Response 或 None（表示应尝试兜底）。"""
     if not _pool(model):
         return None
-    if not _alive_workers(model) and not _ensure_model(model):
+    if not _switch_model(model):
         return None
     w = _pick_worker(model)
     if w is None:
@@ -415,10 +452,7 @@ def _ensure_fallback_loaded(fb):
     try:
         if _alive_workers(fb):
             return True
-        for other in WORKERS:
-            if other != fb and _alive_workers(other):
-                _unload_model(other, hard=True)
-        ok = _ensure_model(fb)
+        ok = _switch_model(fb)
     finally:
         with _fallback_cond:
             _fallback_state["loading"] = False
