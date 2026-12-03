@@ -44,7 +44,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.9.17"         # ImageHub 版本号（1.9.17：启用开关并入表格行）
+APP_VERSION = "1.9.18"         # ImageHub 版本号（1.9.18：启用勾选逻辑修复）
 APP_BUILD = "2026-12-01"
 
 logger = logging.getLogger("imagehub")
@@ -3211,7 +3211,7 @@ def api_set_settings(req: SettingsReq, request: Request):
                 continue
         _settings["model_concurrency"] = clean
     if req.model_enabled is not None:
-        clean = {}
+        clean = dict(_settings.get("model_enabled") or {})
         for k, v in (req.model_enabled or {}).items():
             if k in MODELS:
                 clean[str(k)] = bool(v)

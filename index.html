@@ -1720,6 +1720,8 @@ async function saveSettings(){
   });
   document.querySelectorAll("#modelTable tbody tr[data-grp='tts']").forEach(tr => {
     const m = tr.dataset.model;
+    const enCb = tr.querySelector(".mEn");
+    if(enCb && !enCb.checked) return;
     const gpus = [...tr.querySelectorAll(".mGpu:checked")].map(cb => parseInt(cb.dataset.gpu));
     const cards = Math.max(1, parseInt((tr.querySelector(".mCards") || {}).value) || 1);
     const workers = Math.max(0, parseInt((tr.querySelector(".mWorker") || {}).value) || 0);
@@ -1742,7 +1744,7 @@ async function saveSettings(){
     switch_debounce_ms: parseInt(document.getElementById("setDebounce").value) || 0,
     model_concurrency: modelConcurrency,
     model_enabled: (() => {
-      const me = {};
+      const me = Object.assign({}, (window._loadedSettings || {}).model_enabled || {});
       document.querySelectorAll("#modelTable tbody tr[data-grp='img']").forEach(tr => {
         const cb = tr.querySelector(".mEn");
         if(cb) me[tr.dataset.model] = cb.checked;

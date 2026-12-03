@@ -1,6 +1,7 @@
 ImageHub
 
 变更记录：
+2026-12-03  v1.9.18 启用勾选逻辑修复：TTS 行未勾选不再保存配置；model_enabled 保存时合并（保留 flux2klein/nemotron 等未渲染模型）；后端改为合并而非整体替换。
 2026-12-03  v1.9.17 删除独立「启用模型」块，改为表格每行前的启用勾选（IMG 行写入 model_enabled，TTS 行由勾选/worker 控制）。
 2026-12-03  v1.9.16 修复设置页「Cannot set properties of null」：删除表格化后残留的 setConc* 元素引用。
 2026-12-03  v1.9.15 模型表四字段独立可编辑：GPU 勾选 / 卡数 / worker 数 / 并发互不推导；去掉「卡数整除」限制，仅保留「卡数 ≤ 勾选卡数」；TTS 配置加入 qwen3-tts 与 concurrency 字段。
