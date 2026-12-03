@@ -97,7 +97,9 @@ def load():
 def unload():
     with _lock:
         _state["model"] = None
+        import gc
         import torch
+        gc.collect()
         torch.cuda.empty_cache()
     return {"ok": True, "mem": gpu_mem()}
 
