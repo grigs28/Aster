@@ -371,13 +371,20 @@ def _design_with(model, req):
 
 
 def _fallback_design(m, req):
+    """兜底只用已加载的模型，不在 user 路径上触发加载（避免资源耗尽）。"""
     fb = _tts_fallback()
-    if fb and fb != m and fb in WORKERS:
-        r = _design_with(fb, req)
-        if r is not None and getattr(r, "status_code", 500) == 200:
-            r.headers["X-Model-Used"] = fb
-            r.headers["X-Model-Requested"] = m
-            return r
+    if fb and fb != m and fb in WORKERS and _alive_workers(fb):
+        w = _pick_worker(fb)
+        if w is None:
+            return None
+        req2 = dict(req)
+        req2["model"] = fb
+        r = requests.post(_url(w["port"], "/voices/design"), json=req2, timeout=1800)
+        if r.status_code == 200:
+            resp = JSONResponse(r.json(), status_code=200)
+            resp.headers["X-Model-Used"] = fb
+            resp.headers["X-Model-Requested"] = m
+            return resp
     return None
 
 
