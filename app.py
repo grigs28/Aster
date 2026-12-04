@@ -44,7 +44,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.9.87"         # ImageHub 版本号（1.9.87：TTS 进场释放图像后端 + 整池显存门控）
+APP_VERSION = "1.9.88"         # ImageHub 版本号（1.9.88：对比任务并发提交）
 APP_BUILD = "2026-12-01"
 
 logger = logging.getLogger("imagehub")
@@ -2391,22 +2391,39 @@ def record_job(prompt, model_keys, results, status="done", project=None):
 
 
 def run_job(job_id, prompt, model_keys, width, height, seed, backend=None):
-    results = []
+    """对比任务：所有模型同时进入队列（并发提交），由调度器排队依次执行。
+
+    并发提交的目的：对比期间各目标都在队列中以等待人数占位，
+    TTS 等其它目标无法插队；实际执行仍由 GPU 调度串行化。
+    """
     created = _jobs.get(job_id, {}).get("created", time.time())
-    for mk in model_keys:
+    results = []
+    lock = threading.Lock()
+
+    def _work(mk):
         try:
-            results.append(run_model(mk, prompt, width, height, seed, backend=backend))
+            r = run_model(mk, prompt, width, height, seed, backend=backend)
         except Exception as e:
-            results.append({"model": mk, "status": "error", "error": str(e)[:300]})
-        with _lock:
-            _jobs[job_id]["results"] = list(results)
-        try:
-            _upsert_job_result(job_id, prompt, model_keys, created, results, "running")
-        except Exception:
-            pass
+            r = {"model": mk, "status": "error", "error": str(e)[:300]}
+        with lock:                       # 结果按完成顺序追加（前端按 model 匹配）
+            results.append(r)
+            with _lock:
+                _jobs[job_id]["results"] = list(results)
+            try:
+                _upsert_job_result(job_id, prompt, model_keys, created,
+                                   list(results), "running")
+            except Exception:
+                pass
+
+    threads = [threading.Thread(target=_work, args=(mk,), daemon=True)
+               for mk in model_keys]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
     with _lock:
         _jobs[job_id]["status"] = "done"
-    _upsert_job_result(job_id, prompt, model_keys, created, results, "done")
+    _upsert_job_result(job_id, prompt, model_keys, created, list(results), "done")
     _prewarm_thumbs(results)
 
 

@@ -1152,9 +1152,10 @@ async function poll(id, models){
     render(job);
     if(models){
       const res = job.results || [];
+      const st = new Map(res.map(r=>[r.model, r.status]));
       for(let i=0;i<models.length;i++){
-        if(i < res.length) fpSet(i, res[i].status === "ok" ? "ok" : "err");
-        else if(i === res.length) fpSet(i, "run");
+        const s = st.get(models[i]);
+        fpSet(i, s === "ok" ? "ok" : s ? "err" : "run");
       }
     }
     if(job.status === "done"){ loadHistory(); refreshStatus(); fpDone("对比完成");
