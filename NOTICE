@@ -1,5 +1,12 @@
 ImageHub
 
+2026-12-04  v1.10.5 安全修复（审查项）：TTS 网关 speak/design 的队列票可能悬空——text
+非字符串时 len() 抛异常、_tts_job_start 抛异常，均发生在拿票之后、等待之前，票永远
+留在队列中，被放行后 active 永不释放，最终卡死整个调度器（任何持 Key 调用方可触发）。
+改为先校验 text 必须是字符串，再把「落库 + 等待 + 执行」整体包进 try/finally，任何
+异常路径都释放票（未 ADMITTED 时 release 为 no-op）；排队超时由调度器 _expire 回收。
+queue_sched 增加悬空票兜底回收：超过 deadline 120s 仍 WAITING 的票强制出队并唤醒，
+正常等待者到点即离队，不会落入该条件（防御性，对图像/TTS 两侧同时生效）。
 2026-12-04  v1.10.4 TTS 任务记录加固（审查项）：先取得队列票再写 tts_jobs（429 拒绝不落库）；
 保留策略最多 5000 行、7 天，启动及每 200 次请求清理一次。
 2026-12-04  v1.10.3 TTS 任务持久化：网关把 speak/design 请求写入 tts_jobs.db（queued → running →

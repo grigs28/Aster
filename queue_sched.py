@@ -253,7 +253,27 @@ class Scheduler:
                    key=lambda name: (candidates[name],
                                      -self._queues[name][0].seq))
 
+    def _sweep_stranded_locked(self, now: float) -> None:
+        """回收悬空票（防御性）：正常 wait() 到 deadline 会自行出队，过了
+        deadline 很久仍 WAITING 的票只可能是调用方在 submit 与 wait 之间异常。
+        不清理会让它永久占队（抬高全局等待数）并被放行后永不释放 active，
+        最终卡死整个调度。宽限 120s，正常等待者不可能落入此条件。"""
+        grace = 120.0
+        dropped = False
+        for q in list(self._queues.values()):
+            for t in list(q):
+                if t.deadline is not None and now > t.deadline + grace:
+                    if t in q:
+                        q.remove(t)
+                    t.state = Ticket.TIMED_OUT
+                    t._position_at_timeout = 0
+                    t._event.set()
+                    dropped = True
+        if dropped:
+            self._cv.notify()
+
     def _dispatch_locked(self, now: float) -> bool:
+        self._sweep_stranded_locked(now)
         hot = self._hot()
 
         # 当前目标空闲且无等待时，跟随已加载目标

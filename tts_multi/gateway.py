@@ -823,31 +823,34 @@ def speak(req: dict):
         raise HTTPException(400, f"model 必须是 {list(WORKERS)}")
     if not _pool(model):
         raise HTTPException(409, f"{model} 未配置并发数（settings.json tts_models）")
+    text = req.get("text")
+    if not isinstance(text, str):
+        raise HTTPException(400, "text 必须是字符串")   # 校验在拿号牌之前
     ticket = _sched.submit(model)          # 先拿号牌（满则 429，不落库）
-    jid = _tts_job_start(model, "speak", len(req.get("text") or ""))
+    jid = None
     ok = False
     try:
-        ticket.wait()                      # 排队（超时 504）
+        jid = _tts_job_start(model, "speak", len(text))
+        ticket.wait()                      # 排队（超时 504，调度器已回收该票）
+        _tts_job_status(jid, "running")
+        if not _service_ready(model):
+            raise HTTPException(503, f"{model} 加载失败（显存不足或服务异常）")
+        w = _pick_worker(model)
+        if w is None:
+            raise HTTPException(503, f"{model} 无可用 worker")
         try:
-            _tts_job_status(jid, "running")
-            if not _service_ready(model):
-                raise HTTPException(503, f"{model} 加载失败（显存不足或服务异常）")
-            w = _pick_worker(model)
-            if w is None:
-                raise HTTPException(503, f"{model} 无可用 worker")
-            try:
-                r = requests.post(_url(w["port"], "/speak"), json=req,
-                                  timeout=TIMEOUT["speak"])
-            except requests.Timeout:
-                raise HTTPException(504, "推理超时")
-        finally:
-            ticket.release()
+            r = requests.post(_url(w["port"], "/speak"), json=req,
+                              timeout=TIMEOUT["speak"])
+        except requests.Timeout:
+            raise HTTPException(504, "推理超时")
         if r.status_code != 200:
             raise HTTPException(r.status_code, r.text)
         ok = True
         headers = {k: v for k, v in r.headers.items() if k.lower().startswith("x-")}
         return Response(content=r.content, media_type="audio/wav", headers=headers)
     finally:
+        # submit 之后的任何异常都不许让票悬空（未 ADMITTED 时 release 为 no-op）
+        ticket.release()
         _tts_job_status(jid, "done" if ok else "interrupted")
 
 
@@ -882,25 +885,28 @@ def _do_design(target, req, requested):
     """在归一化后的目标上拿票排队并执行设计。X-Model-Used=实际模型。"""
     if not _pool(target):
         raise HTTPException(409, f"{target} 未配置并发数（settings.json tts_models）")
+    text = req.get("text")
+    if not isinstance(text, str):
+        raise HTTPException(400, "text 必须是字符串")   # 校验在拿号牌之前
     ticket = _sched.submit(target)         # 先拿号牌（满则 429，不落库）
-    jid = _tts_job_start(target, "design", len(req.get("text") or ""))
+    jid = None
     ok = False
     try:
+        jid = _tts_job_start(target, "design", len(text))
         ticket.wait()
-        try:
-            _tts_job_status(jid, "running")
-            if not _service_ready(target):
-                raise HTTPException(503, f"{target} 加载失败（显存不足或服务异常）")
-            w = _pick_worker(target)
-            if w is None:
-                raise HTTPException(503, f"{target} 无可用 worker")
-            req2 = dict(req)
-            req2["model"] = target
-            r = requests.post(_url(w["port"], "/voices/design"), json=req2, timeout=1800)
-        finally:
-            ticket.release()
+        _tts_job_status(jid, "running")
+        if not _service_ready(target):
+            raise HTTPException(503, f"{target} 加载失败（显存不足或服务异常）")
+        w = _pick_worker(target)
+        if w is None:
+            raise HTTPException(503, f"{target} 无可用 worker")
+        req2 = dict(req)
+        req2["model"] = target
+        r = requests.post(_url(w["port"], "/voices/design"), json=req2, timeout=1800)
         ok = r.status_code == 200
     finally:
+        # submit 之后的任何异常都不许让票悬空（未 ADMITTED 时 release 为 no-op）
+        ticket.release()
         _tts_job_status(jid, "done" if ok else "interrupted")
     resp = JSONResponse(r.json(), status_code=r.status_code)
     resp.headers["X-Model-Used"] = target
