@@ -1,5 +1,8 @@
 ImageHub
 
+2026-12-04  v1.10.8 顶部模型状态条 TTS 改读网关快照：原来读 /api/tts/status（BFF 本地
+qwen 服务），网关里的 cosyvoice3/moss15 等加载后它仍是 stopped，故一直显示「TTS 未加载」。
+现按网关 tts_queue 显示：加载中 / 生成中·模型名 / 模型已加载 / 等图像 / 排队 / 未加载。
 2026-12-04  v1.10.7 队列显示区分 TTS 状态：网关 /api/queue 附带 loading/loading_total，
 前端在 hot 为空时按「加载中 / 等图像 / 排队」分别显示（原来一律显示「TTS 排队」，
 模型加载的 30~40 秒里看着像队列卡住）。
