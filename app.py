@@ -44,7 +44,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.9.92"         # ImageHub 版本号（1.9.92：图像批次期间 TTS 等待而非 503）
+APP_VERSION = "1.9.93"         # ImageHub 版本号（1.9.93：队列显示含 TTS 排队）
 APP_BUILD = "2026-12-01"
 
 logger = logging.getLogger("imagehub")
@@ -4643,6 +4643,19 @@ def api_queue():
     return _sched.snapshot()
 
 
+def _gateway_queue_snapshot(timeout=2):
+    """TTS 网关队列快照（供 UI 展示），不可达返回 None。"""
+    gw = os.environ.get("TTS_GATEWAY_URL", "http://127.0.0.1:5576")
+    key = os.environ.get("TTS_GATEWAY_KEY", "")
+    try:
+        rq = urllib.request.Request(f"{gw}/api/queue",
+                                    headers={"X-Api-Key": key})
+        with urllib.request.urlopen(rq, timeout=timeout) as r:
+            return json.loads(r.read())
+    except Exception:
+        return None
+
+
 @app.get("/api/status")
 async def api_status():
     backend = _settings.get("backend", "comfy")
@@ -4667,6 +4680,7 @@ async def api_status():
                            "error": _tts.get("error")}}
     payload["queue"] = _sched.snapshot() if _sched is not None else None
     payload["busy"] = _busy()
+    payload["tts_queue"] = _gateway_queue_snapshot()
     return payload
 
 

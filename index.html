@@ -1005,18 +1005,35 @@ async function refreshStatus(){
     const waiting = q.waiting || 0;
     const tg = q.targets || {};
     const running = ((tg[cur] || {}).active) || 0;
+    // TTS 网关队列摘要：hot 为空表示未加载，active 实为「等图像」的排队
+    const tq = st.tts_queue || null;
+    let ttsText = "";
+    if(tq && tq.targets){
+      const tAct = Object.values(tq.targets).reduce((s,v)=>s+(v.active||0),0);
+      const tWait = Object.values(tq.targets).reduce((s,v)=>s+(v.waiting||0),0);
+      const resident = !!tq.hot;
+      if(tAct || tWait){
+        ttsText = resident ? ` · TTS 运行 ${tAct}` : ` · TTS 排队 ${tAct + tWait}`;
+      }
+    }
     if(!waiting && !cur){
-      qc.textContent = "队列：空闲";
+      qc.textContent = ttsText ? "队列：" + ttsText.replace(/^ · /, "") : "队列：空闲";
     }else if(cur){
-      qc.textContent = `队列：${cur} 运行中 ${running}/${waiting}`;
+      qc.textContent = `队列：${cur} 运行中 ${running}/${waiting}${ttsText}`;
     }else{
-      qc.textContent = `队列：空闲 · 等待 ${waiting}`;
+      qc.textContent = `队列：空闲 · 等待 ${waiting}${ttsText}`;
     }
     const tp = Object.entries(tg)
       .filter(([,v]) => (v.active||0) > 0 || (v.waiting||0) > 0)
       .map(([k,v]) => (v.active||0) > 0
         ? `${k} 运行中 ${v.active}`
         : `${k} 等待 ${v.waiting}`);
+    if(tq && tq.targets){
+      Object.entries(tq.targets).forEach(([k,v]) => {
+        if((v.active||0) > 0 || (v.waiting||0) > 0)
+          tp.push(`TTS ${k} ${tq.hot ? "运行" : "排队"} ${(v.active||0)+(v.waiting||0)}`);
+      });
+    }
     qc.title = tp.length ? tp.join(" · ") : "当前排队情况";
   }
   const qi = document.getElementById("queueInfo");
