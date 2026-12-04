@@ -115,7 +115,20 @@ def _sched_params():
 
 
 _resident = {"model": None}   # 当前驻留模型（内存快照，hot_fn 只读这里，不做网络探测）
-_drain_until = [0.0]          # 图像优先窗口：期间等待中的 TTS 请求立即 503，避免环等待
+_drain_until = [0.0]
+_dbg_last = {}
+_loading = {}                  # model -> 正在加载的请求数（BFF 判空闲时用）
+_loading_lock = threading.Lock()
+
+
+def _loading_inc(model):
+    with _loading_lock:
+        _loading[model] = _loading.get(model, 0) + 1
+
+
+def _loading_dec(model):
+    with _loading_lock:
+        _loading[model] = max(0, _loading.get(model, 0) - 1)          # 图像优先窗口：期间等待中的 TTS 请求立即 503，避免环等待
 BFF_STATUS = os.environ.get("IMAGEHUB_BFF", "https://127.0.0.1:5569") + "/api/status"
 BFF_CA = os.environ.get("IMAGEHUB_CA", "/etc/imagehub/tls/imagehub.crt")
 
@@ -272,10 +285,15 @@ def _service_ready(model):
         while True:
             busy = _bff_image_busy()
             if busy is None:
+                print(f"[sched] {model} BFF 不可达 -> 503", flush=True)
                 return False             # BFF 不可达：不冒险驱逐图像后端
             if not busy and time.time() >= _drain_until[0]:
                 break                    # 图像空闲且 drain 窗口已过
+            if busy and time.time() - _dbg_last.get(model, 0) > 10:
+                _dbg_last[model] = time.time()
+                print(f"[sched] {model} 等图像 busy={busy} drain={_drain_until[0]-time.time():.0f}s", flush=True)
             if time.time() > deadline:
+                print(f"[sched] {model} 等图像超时 -> 503", flush=True)
                 return False
             time.sleep(2)
         with _with_switch_locks(model):
@@ -290,7 +308,11 @@ def _service_ready(model):
                     if other != model and _alive_workers(other):
                         _unload_model(other, hard=True)
                 _resident["model"] = None
-                ok = _ensure_model(model)
+                _loading_inc(model)
+                try:
+                    ok = _ensure_model(model)
+                finally:
+                    _loading_dec(model)
                 if ok:
                     _resident["model"] = model
                 return ok
@@ -311,14 +333,20 @@ def _service_ready(model):
             if free < need:
                 # 显存不足多半是图像后端（ComfyUI/直连）常驻占着：
                 # 让 BFF 停掉它（与 img→tts 方向对称），再等显存
+                print(f"[sched] {model} free={free} need={need} -> 请求 BFF 释放图像后端", flush=True)
                 _bff_release_image_backends()
             if not _alive_workers(model):
                 # 目标完全无 worker：清残留后等显存再全新加载
                 _unload_model(model, hard=True)
                 if not _wait_free_for(gpus, need, 120):
+                    print(f"[sched] {model} 等显存超时 need={need} free={_free_mem_for(gpus)} -> 503", flush=True)
                     return False
             # worker 已 alive（可能正在加载）：跳过显存等待，直接确保加载完成
-            ok = _ensure_model(model)
+            _loading_inc(model)
+            try:
+                ok = _ensure_model(model)
+            finally:
+                _loading_dec(model)
             if ok:
                 _resident["model"] = model
             return ok
@@ -618,7 +646,10 @@ def _unload_model(model, hard=False):
 
 @app.get("/health")
 def health():
+    with _loading_lock:
+        loading = {m: n for m, n in _loading.items() if n > 0}
     return {"ok": True, "resident": _resident["model"],
+            "loading": loading, "loading_total": sum(loading.values()),
             "workers": {m: len(_alive_workers(m)) for m in WORKERS}}
 
 
