@@ -1003,14 +1003,22 @@ async function refreshStatus(){
   if(qc){
     const cur = q.current;
     const waiting = q.waiting || 0;
-    const running = ((q.targets || {})[cur] || {}).active || 0;
-    qc.textContent = (!waiting && !cur)
-      ? "队列：空闲"
-      : waiting
-        ? `队列：${waiting} 等待 · 当前 ${cur || "空闲"}`
-        : running
-          ? `队列：${cur} 运行中 ${running}`
-          : `队列：当前 ${cur}`;
+    const tg = q.targets || {};
+    const running = ((tg[cur] || {}).active) || 0;
+    if(!waiting && !cur){
+      qc.textContent = "队列：空闲";
+    }else{
+      const parts = [];
+      if(cur) parts.push(running ? `${cur} 运行中 ${running}` : `当前 ${cur}`);
+      // 各目标排队人数（含当前目标，>0 才显示）
+      Object.entries(tg)
+        .filter(([,v]) => (v.waiting || 0) > 0)
+        .sort((a,b) => (b[1].waiting||0) - (a[1].waiting||0))
+        .forEach(([k,v]) => parts.push(`${k} 等待 ${v.waiting}`));
+      qc.textContent = "队列：" + (parts.length ? parts.join(" · ") : "空闲");
+    }
+    qc.title = Object.entries(tg).map(([k,v]) =>
+      `${k}：${v.active||0} 运行 / ${v.waiting||0} 等待`).join("\n") || "当前排队情况";
   }
   const qi = document.getElementById("queueInfo");
   if(qi){

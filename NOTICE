@@ -1,5 +1,7 @@
 ImageHub
 
+2026-12-04  v1.9.85 顶部队列 chip 显示各目标等待数：「队列：comfy:h3 运行中 1 · comfy:moss 等待 2」，
+hover 显示全部目标的 运行/等待 明细。
 2026-12-04  v1.9.84 img↔tts 互斥等待改 fail-closed（审查项）：drain 后等 TTS 在途生成真正结束
 （受 queue_timeout 界定），超时放弃本次图像请求，不再在 TTS 仍在生成时强卸（避免跨用户打断）。
 2026-12-04  v1.9.83 README 与首页文案同步现状：图像模型 5→7（补 FLUX.2 Klein / Nemotron-30B），
