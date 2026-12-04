@@ -44,7 +44,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.9.90"         # ImageHub 版本号（1.9.90：对比浮层中断状态收尾）
+APP_VERSION = "1.9.91"         # ImageHub 版本号（1.9.91：对比请求去重与上限）
 APP_BUILD = "2026-12-01"
 
 logger = logging.getLogger("imagehub")
@@ -2715,8 +2715,12 @@ def api_models():
 
 @app.post("/api/compare")
 def api_compare(req: CompareReq):
+    if len(req.models) > len(MODELS):
+        raise HTTPException(400, f"模型数量超过上限（{len(MODELS)}）")
     disabled = [m for m in req.models if m in MODELS and not _model_enabled(m)]
-    keys = [m for m in req.models if m in MODELS and _model_enabled(m)]
+    # 去重并保持顺序：防止重复模型占用多个队列名额/线程
+    keys = list(dict.fromkeys(
+        m for m in req.models if m in MODELS and _model_enabled(m)))
     if not keys:
         raise HTTPException(403, {"error": "未选择启用中的模型",
                                   "disabled": disabled})
