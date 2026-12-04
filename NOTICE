@@ -1,5 +1,8 @@
 ImageHub
 
+2026-12-04  v1.10.14 顶部队列 chip 的 TTS 段与图像段统一为「运行/等待」格式：
+「队列：comfy:x 运行中 1/3 · TTS 运行 3/1」；鼠标提示按目标显示「运3 等1」，
+未加载时区分「加载中 / 等图像 / 排队」并同样带 运行/等待 数。
 2026-12-04  v1.10.13 安全加固（审查项）：不再以来源 IP 作为鉴权——网关 /api/status/detail
 与 /v1/models 对所有调用方一律要求有效 Key（GATEWAY_KEY 或 ImageHub API Key），回环不再
 免鉴权。model-status 面板的 detail 拉取同步改为携带该服务的 api_key（model-status 仓库
