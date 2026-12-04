@@ -1008,11 +1008,15 @@ async function refreshStatus(){
           ? `队列：${cur} 运行中 ${running}`
           : `队列：当前 ${cur}`;
   }
-  // GPU 状态：一行紧凑显示（显存G/功耗W/温度°C），hover 显示全部详情
+  // GPU 状态：GPUx 50%[██████░░░░]（显存占用率 + 方块进度条），hover 显示详情
   fetch("/api/gpu", {cache: "no-store"}).then(r=>r.json()).then(gs=>{
     const el = document.getElementById("gpu0Chip");
     if(!el || !gs || !gs.length) return;
-    el.textContent = gs.map(g=>`GPU${g.index} ${(g.used/1024).toFixed(1)}G/${g.sm}%/${g.power_draw}W/${g.temp}°C`).join(" · ");
+    el.textContent = gs.map(g=>{
+      const pct = Math.round(g.used/g.total*100);
+      const bar = "█".repeat(Math.round(pct/10)) + "░".repeat(10-Math.round(pct/10));
+      return `GPU${g.index} ${pct}%[${bar}]`;
+    }).join(" ");
     el.setAttribute("data-tip", gs.map(g=>
       `GPU${g.index} 显存 ${(g.used/1024).toFixed(1)}/${Math.round(g.total/1024)}G（${Math.round(g.used/g.total*100)}%） · SM 利用率 ${g.sm}% · 功耗 ${g.power_draw}/${g.power_limit}W · 温度 ${g.temp}°C`).join("\n"));
   }).catch(()=>{});
