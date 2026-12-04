@@ -121,13 +121,24 @@ BFF_CA = os.environ.get("IMAGEHUB_CA", "/etc/imagehub/tls/imagehub.crt")
 
 
 def _bff_image_busy():
-    """BFF 图像侧是否在跑/切换（不含其 Qwen3-TTS 活动）。不可达视为空闲。"""
+    """BFF 图像侧状态：True=忙，False=空闲，None=不可达（调用方须 fail-closed）。"""
     try:
         r = requests.get(BFF_STATUS, verify=BFF_CA, timeout=5)
         d = r.json()
-        return bool(d.get("switching") or int(d.get("active") or 0) > 0)
+        return bool(d.get("busy") or d.get("switching")
+                    or int(d.get("active") or 0) > 0)
     except Exception:
-        return False
+        return None
+
+
+def _gpu_total(idx):
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "-i", str(idx), "--query-gpu=memory.total",
+             "--format=csv,noheader,nounits"], text=True).strip()
+        return int(out)
+    except Exception:
+        return None
 
 
 _switch_locks_guard = threading.Lock()
@@ -260,9 +271,14 @@ def _service_ready(model):
             if _loaded_workers(model):       # 二次检查（等锁期间别人已加载好）
                 _resident["model"] = model
                 return True
-            # 互斥：等 BFF 图像任务跑完再切换（等不到返回 False → 503）
+            # 互斥：等 BFF 图像任务跑完再切换（状态不可达 → fail-closed）
             deadline = time.time() + 600
-            while _bff_image_busy():
+            while True:
+                busy = _bff_image_busy()
+                if busy is None:
+                    return False           # BFF 不可达：不冒险驱逐图像后端
+                if not busy:
+                    break
                 if time.time() < _drain_until[0]:
                     return False          # 图像优先：立即让位，避免与 BFF 环等待
                 if time.time() > deadline:
@@ -290,6 +306,10 @@ def _service_ready(model):
             free = _free_mem_for(gpus)
             if free is None:
                 return False                 # 显存未知，不清 GPU
+            total = _gpu_total(gpus[0])
+            if total is not None and need > total:
+                # 需求本身超出单卡容量（如 worker 数配多了）：直接失败，不驱逐图像后端
+                return False
             if free < need:
                 # 显存不足多半是图像后端（ComfyUI/直连）常驻占着：
                 # 让 BFF 停掉它（与 img→tts 方向对称），再等显存

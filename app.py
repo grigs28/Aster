@@ -44,7 +44,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.9.88"         # ImageHub 版本号（1.9.88：对比任务并发提交）
+APP_VERSION = "1.9.89"         # ImageHub 版本号（1.9.89：图像释放接口加固）
 APP_BUILD = "2026-12-01"
 
 logger = logging.getLogger("imagehub")
@@ -4591,29 +4591,42 @@ def _busy():
 
 @app.post("/api/image/release")
 def api_image_release(request: Request):
-    """TTS 进场前释放图像后端（停 ComfyUI + 直连服务），由网关在显存不足时调用。"""
+    """TTS 进场前释放图像后端（停 ComfyUI + 直连服务），由网关在显存不足时调用。
+
+    仅接受本机回环调用 + 管理员凭据；图像忙时拒绝（409），避免打断在途生成。
+    """
     _require_admin(request)
-    stopped = []
-    for k in SERVICES:
+    host = getattr(getattr(request, "client", None), "host", "") or ""
+    if host not in ("127.0.0.1", "::1", "localhost"):
+        raise HTTPException(403, "仅允许本机调用")
+    if _image_busy():
+        raise HTTPException(409, "图像后端正在忙，拒绝释放")
+    if not _comfy_lock.acquire(timeout=60):
+        raise HTTPException(409, "图像后端切换中，请稍后重试")
+    try:
+        stopped = []
+        for k in SERVICES:
+            try:
+                stop_service(k)
+                stopped.append(k)
+            except Exception:
+                pass
         try:
-            stop_service(k)
-            stopped.append(k)
+            _stop_comfy()
+            stopped.append("comfyui")
         except Exception:
             pass
-    try:
-        _stop_comfy()
-        stopped.append("comfyui")
-    except Exception:
-        pass
-    with _cond:
-        _state["loaded"] = None
-        _state["comfy_loaded"] = None
-    try:
-        _save_state(None)
-    except Exception:
-        pass
-    logger.info(f"TTS 请求释放图像后端: {stopped}")
-    return {"ok": True, "stopped": stopped}
+        with _cond:
+            _state["loaded"] = None
+            _state["comfy_loaded"] = None
+        try:
+            _save_state(None)
+        except Exception:
+            pass
+        logger.info(f"TTS 请求释放图像后端: {stopped}")
+        return {"ok": True, "stopped": stopped}
+    finally:
+        _comfy_lock.release()
 
 
 @app.get("/api/queue")
