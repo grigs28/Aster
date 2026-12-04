@@ -44,7 +44,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.9.77"         # ImageHub 版本号（1.9.77：GPU 分配全面跟随设置）
+APP_VERSION = "1.9.78"         # ImageHub 版本号（1.9.78：ComfyUI 可见 GPU 跟随设置）
 APP_BUILD = "2026-12-01"
 
 logger = logging.getLogger("imagehub")
@@ -1612,10 +1612,62 @@ def _comfy_alive(timeout=2):
 
 
 
+COMFY_DROPIN = "/etc/systemd/system/comfyui-h3.service.d/gpu.conf"
+
+
+def _comfy_visible_gpus():
+    """ComfyUI 进程可见 GPU = 设置里已启用图像模型 gpus 的并集（默认 0,1）。"""
+    im = _settings.get("img_models") or {}
+    me = _settings.get("model_enabled") or {}
+    gpus = set()
+    for k, v in im.items():
+        if me.get(k) is False:
+            continue
+        for g in (v or {}).get("gpus") or []:
+            try:
+                gpus.add(int(g))
+            except (TypeError, ValueError):
+                continue
+    return sorted(gpus) or [0, 1]
+
+
+def _comfy_sync_gpus():
+    """按设置写 systemd drop-in（CUDA_VISIBLE_DEVICES），返回是否变更。"""
+    want = ('[Service]\nEnvironment="CUDA_VISIBLE_DEVICES='
+            + ",".join(str(g) for g in _comfy_visible_gpus()) + '"\n')
+    try:
+        with open(COMFY_DROPIN, encoding="utf-8") as f:
+            cur = f.read()
+    except OSError:
+        cur = ""
+    if cur.strip() == want.strip():
+        return False
+    try:
+        os.makedirs(os.path.dirname(COMFY_DROPIN), exist_ok=True)
+        with open(COMFY_DROPIN, "w", encoding="utf-8") as f:
+            f.write(want)
+        subprocess.run(["systemctl", "daemon-reload"],
+                       capture_output=True, timeout=60)
+        logger.info(f"ComfyUI 可见 GPU 更新为 {_comfy_visible_gpus()}")
+        return True
+    except Exception as e:
+        logger.warning(f"写入 ComfyUI GPU drop-in 失败: {e}")
+        return False
+
+
 def ensure_comfy(timeout=240):
     """确保 ComfyUI 在运行；未运行时通过 systemd 拉起（ImageHub 统一管理图像服务）"""
+    changed = _comfy_sync_gpus()
     if _comfy_alive():
-        return True
+        if changed:                       # GPU 集合变了：重启让它按新设置加载
+            logger.info("ComfyUI GPU 配置变更，重启服务")
+            subprocess.run(["systemctl", "restart", "comfyui-h3.service"],
+                           capture_output=True, timeout=120)
+            t_stop = time.time()
+            while time.time() - t_stop < 60 and _comfy_alive():
+                time.sleep(2)             # 等旧进程真正退出，避免误判就绪
+        else:
+            return True
     logger.info("ComfyUI 未运行，正在启动 comfyui-h3.service ...")
     try:
         subprocess.run(["systemctl", "start", "comfyui-h3.service"],

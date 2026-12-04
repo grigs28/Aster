@@ -1,5 +1,9 @@
 ImageHub
 
+2026-12-04  v1.9.78 ComfyUI 可见 GPU 跟随设置：ensure_comfy 启动前按「已启用模型 gpus 的并集」
+写 systemd drop-in（/etc/systemd/system/comfyui-h3.service.d/gpu.conf）并 daemon-reload，
+变更时重启 ComfyUI 等旧进程退出；设置页 IMG 表下新增只读行「ComfyUI 托管 GPU」。
+实测 ComfyUI 路径单卡（CUDA_VISIBLE_DEVICES=0）生成 200 / 16s。
 2026-12-04  v1.9.77 GPU 分配跟随设置：ComfyUI 工作流 DiT/VAE 与文本编码器设备改为读
 img_models.<模型>.gpus（单卡时两者同卡，不再写死 cuda:1）；h3 直连 sd.cpp 的 --backend 按
 勾选卡数生成（单卡 diffusion/llm/vae 全 CUDA0）。实测 h3 单卡生成 200 / 43.5s。

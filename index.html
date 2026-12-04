@@ -706,6 +706,7 @@ client = httpx.Client(verify="imagehub.crt")</pre>
         </tr></thead>
         <tbody></tbody>
       </table>
+      <div class="sub" id="comfyGpus" style="margin-top:8px">ComfyUI 托管 GPU：—</div>
     </div>
 
     <div class="sub" id="queueInfo" style="margin-top:8px">队列：—</div>
@@ -1745,6 +1746,17 @@ function renderModelTable(d){
     }
   }
   tb.innerHTML = html;
+  // ComfyUI 托管 GPU：已启用图像模型 gpus 的并集（与后端 _comfy_visible_gpus 一致）
+  const cg = document.getElementById("comfyGpus");
+  if(cg){
+    const me = d.model_enabled || {}, set = new Set();
+    Object.entries(im).forEach(([k,v])=>{
+      if(me[k] === false) return;
+      ((v && v.gpus) || []).forEach(g=>set.add(Number(g)));
+    });
+    const list = set.size ? [...set].sort((a,b)=>a-b) : [0,1];
+    cg.textContent = `ComfyUI 托管 GPU：${list.join(",")}（随模型启用的 GPU 勾选自动跟随）`;
+  }
 }
 
 async function preloadTts(m){
