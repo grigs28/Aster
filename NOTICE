@@ -1,5 +1,7 @@
 ImageHub
 
+2026-12-04  v1.9.79 edit 的 ComfyUI 分支补 _apply_comfy_devices("edit")，避免沿用上一模型的
+设备全局（审查项：配置旁路/陈旧共享状态）。
 2026-12-04  v1.9.78 ComfyUI 可见 GPU 跟随设置：ensure_comfy 启动前按「已启用模型 gpus 的并集」
 写 systemd drop-in（/etc/systemd/system/comfyui-h3.service.d/gpu.conf）并 daemon-reload，
 变更时重启 ComfyUI 等旧进程退出；设置页 IMG 表下新增只读行「ComfyUI 托管 GPU」。

@@ -44,7 +44,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.9.78"         # ImageHub 版本号（1.9.78：ComfyUI 可见 GPU 跟随设置）
+APP_VERSION = "1.9.79"         # ImageHub 版本号（1.9.79：edit ComfyUI 分支设备按设置）
 APP_BUILD = "2026-12-01"
 
 logger = logging.getLogger("imagehub")
@@ -2557,6 +2557,7 @@ def _api_edit_impl(req: EditReq):
             if not ensure_comfy():
                 raise HTTPException(503, "ComfyUI 未就绪")
             comfy_free()
+            _apply_comfy_devices("edit")      # 按设置的 GPU 分配（避免沿用上个模型的设备）
             t0 = time.time()
             ok, imgs, err, dur = _submit_wait(
                 wf_qwen_edit(req.prompt, name, 1024, 1024,
