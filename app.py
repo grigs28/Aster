@@ -44,7 +44,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.9.75"         # ImageHub 版本号（1.9.75：修复设置保存 ReferenceError）
+APP_VERSION = "1.9.76"         # ImageHub 版本号（1.9.76：单卡时自动关闭分卡模式）
 APP_BUILD = "2026-12-01"
 
 logger = logging.getLogger("imagehub")
@@ -1470,6 +1470,14 @@ def start_service(svc_key, timeout=600):
     _img_gpus = (_settings.get("img_models", {}).get(svc_key) or {}).get("gpus")
     if _img_gpus:
         env["CUDA_VISIBLE_DEVICES"] = ",".join(str(g) for g in _img_gpus)
+        if len(_img_gpus) < 2:
+            # 只给 1 张卡时必须关掉分卡模式，否则服务里写死的 cuda:1 会越界
+            if svc_key == "zimage":
+                env["ZIMAGE_BALANCED"] = "0"
+            elif svc_key == "moss":
+                env["MOSS_SPLIT"] = "0"
+            elif svc_key == "edit" and env.get("EDIT_MODE") == "split":
+                env["EDIT_MODE"] = "offload"
     env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     log = open(f"/var/log/imagehub_{svc_key}.log", "ab", buffering=0)
     if svc.get("cmd"):

@@ -1,5 +1,8 @@
 ImageHub
 
+2026-12-04  v1.9.76 修复单卡配置导致的服务启动失败（invalid device ordinal）：start_service 在
+img_models 只配 1 张卡时自动关闭分卡模式（zimage: ZIMAGE_BALANCED=0、moss: MOSS_SPLIT=0、
+edit: EDIT_MODE=offload），实测 zimage 单卡就绪 12s、生成 26s。
 2026-12-04  v1.9.75 修复设置页「保存设置」无效：saveSettings 引用未定义的 enByModel 抛
 ReferenceError，请求未发出；改为读取本行启用勾选（未启用则显式回传空配置撤销）。
 2026-12-04  v1.9.74 BFF_MANAGED（qwen3-tts）显存互斥双向补全：加载前先硬卸其他网关模型；
