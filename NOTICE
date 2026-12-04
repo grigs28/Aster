@@ -1,5 +1,8 @@
 ImageHub
 
+2026-12-04  v1.10.10 /api/status 新增 img_running：ComfyUI 路径不经过 active 计数，
+状态条在 ComfyUI 生成期间一直显示「已加载」。现改为 active/switching/待办/ComfyUI 锁
+任一为真即显示「图像 生成中 · 模型名」。
 2026-12-04  v1.10.9 图像状态条不再滞后：comfy_loaded 原来只在生成成功后更新，生成期间
 仍显示上一个模型（如「flux2klein 已加载」而实际已在跑 Nemotron-30B-A3B）。改为切换
 底座后立即更新（生成路径与设计 ControlNet 路径都补上）。

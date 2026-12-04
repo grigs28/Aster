@@ -45,7 +45,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.10.9"         # ImageHub 版本号（1.10.9：生成一开始就更新底座模型状态）
+APP_VERSION = "1.10.10"        # ImageHub 版本号（1.10.10：ComfyUI 生成中也能显示）
 APP_BUILD = "2026-12-01"
 
 logger = logging.getLogger("imagehub")
@@ -4739,7 +4739,11 @@ async def api_status():
         else:
             loaded = None
             backend_now = backend
+        img_pending = _state.get("image_pending", 0)
         payload = {"loaded": loaded, "active": _state["active"],
+                   # ComfyUI 路径不走 active 计数，用待办/锁补一个「确实在跑」的信号
+                   "img_running": bool(_state["active"] > 0 or _state["switching"]
+                                       or img_pending > 0 or _comfy_lock.locked()),
                    "switching": _state["switching"], "target": _state["target"],
                    "backend": backend_now, "version": APP_VERSION,
                    "tls": _tls_enabled(),

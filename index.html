@@ -1067,7 +1067,8 @@ async function refreshModelChips(){
     // 加载后它仍是 stopped，会一直显示「TTS 未加载」。
     const st = await fetch("/api/status", {cache: "no-store"}).then(r=>r.json());
     const img = st && st.switching ? ["busy", "图像 切换中"]
-      : st && st.active > 0 ? ["busy", "图像 生成中" + (st.loaded ? " · " + st.loaded : "")]
+      : st && (st.active > 0 || st.img_running)
+        ? ["busy", "图像 生成中" + (st.loaded ? " · " + st.loaded : "")]
       : st && st.loaded ? ["live", "图像 " + st.loaded + " 已加载"]
       : ["", "图像 未加载"];
     let t;
