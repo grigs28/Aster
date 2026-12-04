@@ -251,10 +251,12 @@
   <div class="panel" id="overview">
     <h2>ImageHub · 文生图 · 图片编辑 · 语音合成</h2>
     <div class="sub" style="line-height:1.8">
-      一个页面 + 一套 API，统一调度 <b>5 个开源图像模型</b>：MiniMax H3-Image、Qwen-Image-2.1（原版 / 无限制）、
-      Z-Image-Turbo、MOSS-Image，外加 <b>Qwen-Image-Edit-2511</b> 做图片编辑。<br>
-      网页端用于人工对比与调参；程序端直接调 <code>POST /v1/images/generations</code>（OpenAI 兼容），
-      未加载的模型自动加载、加载后常驻复用，无需关心底层 ComfyUI 与显存调度。
+      一个页面 + 一套 API，统一调度 <b>7 个开源图像模型</b>：MiniMax H3-Image、Qwen-Image-2.1（原版 / 无限制）、
+      Z-Image-Turbo、MOSS-Image、FLUX.2 Klein、Nemotron-30B，外加 <b>Qwen-Image-Edit-2511</b> 做图片编辑；
+      TTS 网关再管 <b>7 个语音模型</b>：Qwen3-TTS、CosyVoice3、IndexTTS2、MOSS-TTS / MOSS-TTS v1.5 / MOSS-VG。<br>
+      网页端用于人工对比与调参；程序端直接调 <code>POST /v1/images/generations</code>（OpenAI 兼容）与
+      <code>http://192.168.0.70:5576</code>（TTS 网关），未加载的模型自动加载、加载后常驻复用，
+      无需关心底层 ComfyUI 与显存调度。
     </div>
     <div class="intro">
       <div class="item"><b>按需加载</b><span>请求哪个模型就自动加载哪个，首次约 +20~40 秒</span></div>
@@ -262,6 +264,7 @@
       <div class="item"><b>同模型并行 / 跨模型排队</b><span>生成中的任务不会被打断，换模型等它跑完</span></div>
       <div class="item"><b>OpenAI 兼容 API</b><span>POST /v1/images/generations，可直接用 OpenAI SDK 或任意 HTTP 客户端</span></div>
       <div class="item"><b>网页 + API 双入口</b><span>网页做对比与编辑；API 给 Dify / 业务系统调用，二者共享同一套模型</span></div>
+      <div class="item"><b>语音合成</b><span>TTS 网关 :5576 统一调度 7 个语音模型，48kHz 立体声 / 设计 / 克隆</span></div>
     </div>
   </div>
 

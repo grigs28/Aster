@@ -187,13 +187,13 @@ CPU 推理，不占显存。
 
 ## 特性
 
-- **多模型统一入口**：H3-Image / Qwen-Image-2.1（原版 + 无限制）/ Z-Image-Turbo / MOSS-Image / Qwen-Image-Edit-2511
+- **多模型统一入口**：H3-Image / Qwen-Image-2.1（原版 + 无限制）/ Z-Image-Turbo / MOSS-Image / Qwen-Image-Edit-2511 / FLUX.2 Klein / Nemotron-30B
 - **按需加载 + 常驻复用**：请求哪个模型自动加载，加载后不卸载；同模型并行、跨模型排队，不打断进行中的生成
-- **网页对比**：同一提示词多模型并排出图，支持灯箱放大（滚轮缩放/拖动）、历史缩略图、复制提示词、批量删除
+- **网页对比**：同一提示词多模型并排出图，支持灯箱放大（滚轮缩放/拖动）、历史缩略图、复制提示词、批量删除；刷新或切换页面不影响执行中的对比（自动续接）
 - **图片编辑**：上传新图或直接选用历史图，用自然语言指令修改
 - **OpenAI 兼容 API**：`POST /v1/images/generations`，可直接用 OpenAI SDK
-- **双卡分组件**：DiT 与文本编码器分置两张显卡，24GB 卡也能跑大模型
-- **TTS**：Qwen3-TTS 1.7B 三变体（自定义音色 / 声音设计 / 声音克隆），与图像模型互斥排队
+- **单卡可跑**：除 qwen 的 ComfyUI 路径外，所有图像模型均可在单张 24G 卡上运行（GPU1 被 vLLM 占用时仍可用）
+- **TTS 多模型网关（:5576）**：Qwen3-TTS / CosyVoice3 / IndexTTS2 / MOSS-TTS / MOSS-TTS v1.5 / MOSS-TTS v1.5-8B / MOSS-VG，统一 `model` 参数加载与调用，与图像模型互斥排队
 - **运维友好**：GPU 功耗上限控制（网页可调）、功耗/温度日志（重启溯源）、SSO 接入（yz-login）、systemd 服务化、HTTPS
 
 ---
@@ -214,7 +214,8 @@ CPU 推理，不占显存。
         │  ComfyUI HTTP API (/prompt /history /free)
         ▼
   ComfyUI (:5568)  ── MultiGPU 加载器 ──►  GPU0/1/2/3
-  TTS 服务 (:5570/:5571) ── Qwen3-TTS 1.7B × 3 × 2 workers ──►  GPU0/1
+  TTS 网关 tts_multi (:5576) ── 7 个语音模型 worker ──►  GPU0
+     其中 qwen3-tts 由 BFF 自管（tts_service :5570/:5571）
         │
         └─ 模型权重（GGUF / safetensors）
 ```
@@ -223,28 +224,36 @@ CPU 推理，不占显存。
 
 ## 支持模型
 
-| key | 模型 | 参数 | 默认尺寸 | 单卡/双卡 | 说明 |
+| key | 模型 | 参数 | 默认尺寸 | 实测单卡(GPU0 24G) | 说明 |
 |-----|------|------|---------|----------|------|
-| `h3` | MiniMax H3-Image（GGUF Q5） | 33B DiT（6 步） | 2048×2048 | 双卡 | 画质最强，中文文字最好 |
-| `qwen` | Qwen-Image-2.1-Turbo | 7B DiT（8 步） | 1024×1024 | 双卡 | 中文排版强 |
-| `qwen_uc` | Qwen-Image-2.1-Turbo（无限制） | 同上 + abliterated 编码器 | 1024×1024 | 双卡 | 同画质，限制更少 |
-| `zimage` | Z-Image-Turbo | 6B DiT（8 步） | 1024×1024 | 双卡 | 速度最快 |
-| `moss` | MOSS-Image-SFT | 5B DiT（25 步） | 1024×1024 | 双卡 | 布局/海报专精 |
-| `flux2klein` | FLUX.2 Klein 4B | 4B（4 步） | 1024×1024 | 单卡 | 速度最快，英文/写实强（ComfyUI） |
-| `nemotron` | Nemotron-Labs-Image-30B-A3B | 30B/3B W4A8 | 1024×1024 | 单卡 | 自回归，写实/长提示词强（ComfyUI） |
-| — | Qwen-Image-Edit-2511 | 20B DiT（40 步） | 1024×1024 | 双卡 | 图片编辑（`/api/edit`） |
+| `h3` | MiniMax H3-Image（GGUF Q5/Q6） | 33B DiT（6 步） | 2048×2048 | ✅ 直连 25.5s / ComfyUI 27.1s（16.8G 显存 + 19.3G 内存卸载） | 画质最强，中文文字最好 |
+| `qwen` | Qwen-Image-2.1-Turbo | 7B DiT（8 步） | 1024×1024 | ⚠️ 直连 51.1s（`QIMAGE_SPLIT=0`）；ComfyUI 单卡 OOM | 中文排版强 |
+| `qwen_uc` | Qwen-Image-2.1-Turbo（无限制） | 同上 + abliterated 编码器 | 1024×1024 | ⚠️ 同 qwen | 同画质，限制更少 |
+| `zimage` | Z-Image-Turbo | 6B DiT（8 步） | 1024×1024 | ✅ 直连 23.2s / ComfyUI 20.2s | 速度最快 |
+| `moss` | MOSS-Image-SFT | 5B DiT（25 步） | 1024×1024 | ✅ 直连 52.7s / ComfyUI 34.2s（23.9G） | 布局/海报专精 |
+| `flux2klein` | FLUX.2 Klein 4B | 4B（4 步） | 1024×1024 | ✅ ComfyUI 15.6s | 速度最快，英文/写实强 |
+| `nemotron` | Nemotron-Labs-Image-30B-A3B | 30B/3B W4A8 | 1024×1024 | ✅ ComfyUI 29.4s（20.3G） | 自回归，写实/长提示词强 |
+| — | Qwen-Image-Edit-2511 | 20B DiT（40 步） | 1024×1024 | ✅ 服务可单卡加载（需图片输入） | 图片编辑（`/api/edit`） |
 
-> 显存参考（24GB×2，实测峰值）：H3 约 34G、Qwen 约 38G、MOSS 约 28G、Z-Image 约 19G。
+> 单卡数据为 2026-12-04 在 GPU0（24G，其余卡被 vLLM 占用）实测；ComfyUI 模式按设置
+> `img_models.<模型>.gpus` 自动放置 DiT/VAE 与文本编码器，单卡时两者同卡。
+> 显存参考：moss ComfyUI 23.9G、h3 ComfyUI 22.4G、nemotron 20.3G、qwen 直连 20.9G。
 
-### TTS（Qwen3-TTS 1.7B）
+### TTS（tts_multi 网关 :5576）
 
-| 变体 | 用途 | 说明 |
-|------|------|------|
-| CustomVoice | 自定义音色 | 9 个预设音色 + 可选语气指令 |
-| VoiceDesign | 声音设计 | 用自然语言描述音色 |
-| Base | 声音克隆 | 参考音频 + 可选参考文本 |
+| model | 模型 | 输出 | 说明 |
+|-------|------|------|------|
+| `qwen3-tts` | Qwen3-TTS 1.7B 三合一 | 24k | BFF 自管生命周期，预设/设计/克隆 |
+| `cosyvoice3` | Fun-CosyVoice3 0.5B | 24k | 最快、最省显存（3.9G），支持方言与设计 |
+| `indextts2` | IndexTTS2 1.5B | 24k | 情感/时长控制强（8.1G） |
+| `moss` | MOSS-TTS-Local 1.7B | 24k | 长文本稳定（13.4G） |
+| `moss-vg` | MOSS-VoiceGenerator 1.7B | 24k | 文字描述生成音色（设计层） |
+| `moss15` | MOSS-TTS-Local v1.5 4B GGUF q8_0 | **48k 立体声** | 31 语言、`[pause 3.2s]` 停顿控制（17.1G，RTF 0.42） |
+| `moss15-8b` | MOSS-TTS v1.5 8B GGUF q8_0 | 24k | 中英克隆（13.2G，RTF 0.32） |
 
-2 个 worker 同时常驻：每个 worker 加载 CustomVoice + VoiceDesign + Base，各绑 GPU0/1；与图像模型不共存。批量接口按 `max_batch_tokens` 动态分 batch，200 字可 3 条/批，3000 字建议 1 条/批。
+网关与图像调度共用 `queue_sched`（号牌队列、多数派切换、防抖），与图像模型互斥：
+图像请求到达时先调网关 `/api/drain` 让等待中的 TTS 请求让位并全卸其模型。
+接口与参数详见 `docs/TTS多模型API调用说明.md`，调度逻辑见 `docs/TTS调度逻辑说明.md`。
 
 ---
 
