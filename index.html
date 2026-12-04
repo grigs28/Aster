@@ -1016,8 +1016,12 @@ async function refreshStatus(){
       const tAct = Object.values(tq.targets).reduce((s,v)=>s+(v.active||0),0);
       const tWait = Object.values(tq.targets).reduce((s,v)=>s+(v.waiting||0),0);
       const resident = !!tq.hot;
+      const tLoad = tq.loading_total || 0;
       if(tAct || tWait){
-        ttsText = resident ? ` · TTS 运行 ${tAct}` : ` · TTS 排队 ${tAct + tWait}`;
+        if(resident) ttsText = ` · TTS 运行 ${tAct}`;
+        else if(tLoad) ttsText = ` · TTS 加载中 ${tAct || tLoad}`;
+        else if(tAct) ttsText = ` · TTS 等图像 ${tAct}`;
+        else ttsText = ` · TTS 排队 ${tWait}`;
       }
     }
     if(!waiting && !cur){
@@ -1034,8 +1038,12 @@ async function refreshStatus(){
         : `${k} 等待 ${v.waiting}`);
     if(tq && tq.targets){
       Object.entries(tq.targets).forEach(([k,v]) => {
-        if((v.active||0) > 0 || (v.waiting||0) > 0)
-          tp.push(`TTS ${k} ${tq.hot ? "运行" : "排队"} ${(v.active||0)+(v.waiting||0)}`);
+        if((v.active||0) > 0 || (v.waiting||0) > 0){
+          const st = (tq.hot === k) ? "运行"
+            : ((tq.loading_total||0) > 0 ? "加载中"
+              : ((v.active||0) > 0 ? "等图像" : "排队"));
+          tp.push(`TTS ${k} ${st} ${(v.active||0)+(v.waiting||0)}`);
+        }
       });
     }
     qc.title = tp.length ? tp.join("\n") : "当前排队情况";

@@ -754,8 +754,15 @@ def tts_jobs(limit: int = 20):
 
 @app.get("/api/queue", dependencies=[Depends(require_key)])
 def queue():
-    """队列观测：当前目标、各目标 active/waiting、防抖剩余（与 ImageHub 一致）。"""
-    return _sched.snapshot()
+    """队列观测：当前目标、各目标 active/waiting、防抖剩余（与 ImageHub 一致）。
+    附 loading/loading_total，供 UI 区分「加载中 / 等图像 / 排队」——模型加载
+    期间 hot 仍为空，只看 hot 会把正在加载的请求误显示成排队。"""
+    snap = _sched.snapshot()
+    with _loading_lock:
+        loading = {m: v["n"] for m, v in _loading.items() if v.get("n", 0) > 0}
+    snap["loading"] = loading
+    snap["loading_total"] = sum(loading.values())
+    return snap
 
 
 @app.get("/api/models", dependencies=[Depends(require_key)])
