@@ -482,17 +482,6 @@ def require_key(request: Request):
     raise HTTPException(401, "API Key 无效")
 
 
-def _detail_or_key(request: Request):
-    """状态详情/模型列表：本机（model-status 面板）直通；远程须带有效 Key。"""
-    host = getattr(getattr(request, "client", None), "host", "") or ""
-    if host in ("127.0.0.1", "::1", "localhost"):
-        return
-    key = _request_key(request)
-    if GATEWAY_KEY and key == GATEWAY_KEY:
-        return
-    if _key_role(key):
-        return
-    raise HTTPException(401, "仅本机可直读；远程请携带 API Key")
 
 
 def require_admin(request: Request):
@@ -781,13 +770,12 @@ def queue():
     return snap
 
 
-@app.get("/v1/models")
-def v1_models(request: Request):
+@app.get("/v1/models", dependencies=[Depends(require_key)])
+def v1_models():
     """OpenAI 兼容模型列表（model-status 面板用 /v1/models 探活）。
 
-    本机直通；远程须带有效 Key（与 /api/models 的鉴权口径一致）。
+    鉴权口径与 /api/models 一致：一律要求有效 Key（不按来源 IP 放行）。
     """
-    _detail_or_key(request)
     return {"object": "list",
             "data": [{"id": m, "object": "model", "owned_by": "tts-multi"}
                      for m in WORKERS]}
@@ -821,13 +809,12 @@ def _tts_stats():
     return st
 
 
-@app.get("/api/status/detail")
-def status_detail(request: Request):
+@app.get("/api/status/detail", dependencies=[Depends(require_key)])
+def status_detail():
     """供 /opt/vLLM/model-status 面板的详情抽屉使用（字段与 ImageHub 一致）。
 
-    本机直通；远程须带有效 Key。
+    一律要求有效 Key（不按来源 IP 放行）；面板在服务配置里带 api_key。
     """
-    _detail_or_key(request)
     now = time.time()
     snap = _sched.snapshot()
     targets = snap.get("targets") or {}

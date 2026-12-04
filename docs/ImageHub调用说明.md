@@ -227,7 +227,7 @@ curl https://192.168.0.70:5569/api/status
 | `queue` / `tts_queue` | 图像队列与 TTS 网关队列的完整快照 |
 | `tts` | 网关驻留模型、加载中数量、语音运行/等待数 |
 
-TTS 网关（`http://<host>:5576`）对应两个接口（本机 127.0.0.1 免鉴权，远程需带 `X-Api-Key`）：
+TTS 网关（`http://<host>:5576`）对应两个接口，均需带 `X-Api-Key`（或 `Authorization: Bearer`）；model-status 面板在服务配置里填 `api_key` 即可：
 
 ```bash
 curl -H "X-Api-Key: ih-..." http://192.168.0.70:5576/v1/models         # OpenAI 兼容模型列表

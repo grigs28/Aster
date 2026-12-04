@@ -579,7 +579,7 @@ curl --cacert imagehub.crt https://192.168.0.70:5569/api/jobs/ab12cd34<button cl
       <div class="sub">设计音色：<code>POST /api/voices/design</code>（description + text），支持 qwen3-tts / cosyvoice3 / moss-vg，其余模型自动走 <code>tts_fallback</code> 兜底（响应头 <code>X-Model-Used</code> 标注实际模型）。
         模型列表与状态：<code>GET /api/models</code>（含 design / sample_rate / api_port）；
         OpenAI 兼容模型列表：<code>GET /v1/models</code>；队列观测：<code>GET /api/queue</code>；
-        状态详情（监控面板）：<code>GET /api/status/detail</code>（运行/排队、任务 done/interrupted、驻留模型、worker 数；本机直通，远程需 Key）。</div>
+        状态详情（监控面板）：<code>GET /api/status/detail</code>（运行/排队、任务 done/interrupted、驻留模型、worker 数；需 API Key）。</div>
       <h3>POST /v1/audio/speech（OpenAI 兼容）</h3>
       <div class="sub">CustomVoice 预设音色。返回 <code>audio/wav</code>（24kHz 单声道）。TTS 与图像模型不共存，首次加载三个 1.7B 约 4 秒。</div>
       <div class="codebox" id="api-tts-curl">curl --cacert imagehub.crt \

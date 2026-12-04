@@ -1,5 +1,9 @@
 ImageHub
 
+2026-12-04  v1.10.13 安全加固（审查项）：不再以来源 IP 作为鉴权——网关 /api/status/detail
+与 /v1/models 对所有调用方一律要求有效 Key（GATEWAY_KEY 或 ImageHub API Key），回环不再
+免鉴权。model-status 面板的 detail 拉取同步改为携带该服务的 api_key（model-status 仓库
+一行改动），面板块的 /v1/models 探测本来就带 Key，故功能不受影响。
 2026-12-04  v1.10.12 安全加固（审查项）：网关新增的 /api/status/detail 与 /v1/models 原先
 完全免鉴权，局域网可直接读取队列、任务统计、worker 与显存信息。改为「本机直通、远程须带
 有效 API Key」：127.0.0.1/::1 免鉴权（model-status 面板在同机回环调用），其余来源必须
