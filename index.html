@@ -1008,14 +1008,14 @@ async function refreshStatus(){
           ? `队列：${cur} 运行中 ${running}`
           : `队列：当前 ${cur}`;
   }
-  // GPU 状态：GPUx 50%[██████░░░░]（显存占用率 + 方块进度条），hover 显示详情
+  // GPU 状态：GPU0 12.0/24G · 35/350W · 36°C（显存/功耗/温度 + HTML 进度条），hover 详情
   fetch("/api/gpu", {cache: "no-store"}).then(r=>r.json()).then(gs=>{
     const el = document.getElementById("gpu0Chip");
     if(!el || !gs || !gs.length) return;
-    el.textContent = gs.map(g=>{
+    el.innerHTML = gs.map(g=>{
       const pct = Math.round(g.used/g.total*100);
-      const bar = "█".repeat(Math.round(pct/10)) + "░".repeat(10-Math.round(pct/10));
-      return `GPU${g.index} ${pct}%[${bar}]`;
+      const bar = `<span style="display:inline-block;width:56px;height:8px;background:#2b3a5e;border-radius:4px;margin-left:6px;vertical-align:middle;overflow:hidden"><span style="display:block;width:${pct}%;height:100%;background:${pct>85?"#e06c75":"#4f9cf9"}"></span></span>`;
+      return `GPU${g.index} ${(g.used/1024).toFixed(1)}/${Math.round(g.total/1024)}G · ${g.power_draw}/${g.power_limit}W · ${g.temp}°C${bar}`;
     }).join(" ");
     el.setAttribute("data-tip", gs.map(g=>
       `GPU${g.index} 显存 ${(g.used/1024).toFixed(1)}/${Math.round(g.total/1024)}G（${Math.round(g.used/g.total*100)}%） · SM 利用率 ${g.sm}% · 功耗 ${g.power_draw}/${g.power_limit}W · 温度 ${g.temp}°C`).join("\n"));
