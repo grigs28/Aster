@@ -1,5 +1,8 @@
 ImageHub
 
+2026-12-04  v1.10.3 TTS 任务持久化：网关把 speak/design 请求写入 tts_jobs.db（queued → running →
+done/interrupted），启动时把上一次进程遗留的 queued/running 全部标 interrupted；新增
+GET /api/tts/jobs 查询最近任务（含中断记录）。
 2026-12-04  v1.10.2 网关队列探测异常细分（审查项）：仅连接被拒/重置/DNS 失败按空闲；
 超时、HTTP 错误、JSON 解析失败按忙处理（避免不可判定时误卸载）。
 2026-12-04  v1.10.1 互斥判定细化（审查项）：队列探测不可达按空闲（依赖故障不升级为图像全拒），

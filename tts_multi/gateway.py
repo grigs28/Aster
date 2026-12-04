@@ -17,6 +17,7 @@ import sqlite3
 import subprocess
 import sys
 import threading
+import uuid
 import time
 
 import requests
@@ -365,6 +366,59 @@ def _service_ready(model):
         return loaded
 
 
+# ── TTS 任务记录（重启标中断） ────────────────────────────────
+TTS_JOBS_DB = os.environ.get("TTS_JOBS_DB", "/opt/vLLM/imagehub/tts_jobs.db")
+
+
+def _tts_db():
+    con = sqlite3.connect(TTS_JOBS_DB, timeout=5)
+    con.execute("PRAGMA journal_mode=WAL")
+    con.execute("""CREATE TABLE IF NOT EXISTS tts_jobs(
+        id TEXT PRIMARY KEY, model TEXT, kind TEXT, status TEXT,
+        created REAL, finished REAL, chars INTEGER, detail TEXT)""")
+    return con
+
+
+def _tts_job_start(model, kind, chars):
+    jid = uuid.uuid4().hex[:12]
+    try:
+        with _tts_db() as con:
+            con.execute("INSERT INTO tts_jobs(id,model,kind,status,created,chars) "
+                        "VALUES(?,?,?,?,?,?)",
+                        (jid, model, kind, "queued", time.time(), chars))
+    except Exception:
+        return None
+    return jid
+
+
+def _tts_job_status(jid, status, detail=""):
+    if not jid:
+        return
+    try:
+        with _tts_db() as con:
+            con.execute("UPDATE tts_jobs SET status=?, finished=CASE WHEN ? IN "
+                        "('done','interrupted') THEN ? ELSE finished END, detail=? "
+                        "WHERE id=?", (status, status, time.time(), detail[:200], jid))
+    except Exception:
+        pass
+
+
+def _tts_mark_interrupted():
+    """网关启动：上一次进程遗留的排队/运行任务全部标中断。"""
+    try:
+        with _tts_db() as con:
+            n = con.execute("UPDATE tts_jobs SET status='interrupted', finished=? "
+                            "WHERE status IN ('queued','running')",
+                            (time.time(),)).rowcount
+        if n:
+            print(f"[tts-jobs] 启动标记 {n} 个遗留任务为 interrupted", flush=True)
+    except Exception as e:
+        print(f"[tts-jobs] 启动标记失败: {e}", flush=True)
+
+
+_tts_mark_interrupted()
+
+
 # ── 鉴权 ──────────────────────────────────────────────────────
 
 def _key_role(raw):
@@ -663,6 +717,21 @@ def health():
             "workers": {m: len(_alive_workers(m)) for m in WORKERS}}
 
 
+@app.get("/api/tts/jobs", dependencies=[Depends(require_key)])
+def tts_jobs(limit: int = 20):
+    """最近的 TTS 任务记录（含重启后被标中断的任务）。"""
+    limit = max(1, min(200, int(limit or 20)))
+    try:
+        with _tts_db() as con:
+            rows = con.execute(
+                "SELECT id,model,kind,status,created,finished,chars,detail "
+                "FROM tts_jobs ORDER BY created DESC LIMIT ?", (limit,)).fetchall()
+    except Exception as e:
+        raise HTTPException(503, f"任务库不可用: {e}")
+    keys = ["id", "model", "kind", "status", "created", "finished", "chars", "detail"]
+    return {"ok": True, "jobs": [dict(zip(keys, r)) for r in rows]}
+
+
 @app.get("/api/queue", dependencies=[Depends(require_key)])
 def queue():
     """队列观测：当前目标、各目标 active/waiting、防抖剩余（与 ImageHub 一致）。"""
@@ -734,21 +803,28 @@ def speak(req: dict):
         raise HTTPException(400, f"model 必须是 {list(WORKERS)}")
     if not _pool(model):
         raise HTTPException(409, f"{model} 未配置并发数（settings.json tts_models）")
-    with _sched.admit(model):              # 拿号牌进 moss/indextts2/... 各自目标的队列
-        if not _service_ready(model):
-            raise HTTPException(503, f"{model} 加载失败（显存不足或服务异常）")
-        w = _pick_worker(model)
-        if w is None:
-            raise HTTPException(503, f"{model} 无可用 worker")
-        try:
-            r = requests.post(_url(w["port"], "/speak"), json=req,
-                              timeout=TIMEOUT["speak"])
-        except requests.Timeout:
-            raise HTTPException(504, "推理超时")
-    if r.status_code != 200:
-        raise HTTPException(r.status_code, r.text)
-    headers = {k: v for k, v in r.headers.items() if k.lower().startswith("x-")}
-    return Response(content=r.content, media_type="audio/wav", headers=headers)
+    jid = _tts_job_start(model, "speak", len(req.get("text") or ""))
+    ok = False
+    try:
+        with _sched.admit(model):          # 拿号牌进 moss/indexts2/... 各自目标的队列
+            _tts_job_status(jid, "running")
+            if not _service_ready(model):
+                raise HTTPException(503, f"{model} 加载失败（显存不足或服务异常）")
+            w = _pick_worker(model)
+            if w is None:
+                raise HTTPException(503, f"{model} 无可用 worker")
+            try:
+                r = requests.post(_url(w["port"], "/speak"), json=req,
+                                  timeout=TIMEOUT["speak"])
+            except requests.Timeout:
+                raise HTTPException(504, "推理超时")
+        if r.status_code != 200:
+            raise HTTPException(r.status_code, r.text)
+        ok = True
+        headers = {k: v for k, v in r.headers.items() if k.lower().startswith("x-")}
+        return Response(content=r.content, media_type="audio/wav", headers=headers)
+    finally:
+        _tts_job_status(jid, "done" if ok else "interrupted")
 
 
 @app.post("/api/voices/clone", dependencies=[Depends(require_key)])
@@ -782,15 +858,22 @@ def _do_design(target, req, requested):
     """在归一化后的目标上拿票排队并执行设计。X-Model-Used=实际模型。"""
     if not _pool(target):
         raise HTTPException(409, f"{target} 未配置并发数（settings.json tts_models）")
-    with _sched.admit(target):
-        if not _service_ready(target):
-            raise HTTPException(503, f"{target} 加载失败（显存不足或服务异常）")
-        w = _pick_worker(target)
-        if w is None:
-            raise HTTPException(503, f"{target} 无可用 worker")
-        req2 = dict(req)
-        req2["model"] = target
-        r = requests.post(_url(w["port"], "/voices/design"), json=req2, timeout=1800)
+    jid = _tts_job_start(target, "design", len(req.get("text") or ""))
+    ok = False
+    try:
+        with _sched.admit(target):
+            _tts_job_status(jid, "running")
+            if not _service_ready(target):
+                raise HTTPException(503, f"{target} 加载失败（显存不足或服务异常）")
+            w = _pick_worker(target)
+            if w is None:
+                raise HTTPException(503, f"{target} 无可用 worker")
+            req2 = dict(req)
+            req2["model"] = target
+            r = requests.post(_url(w["port"], "/voices/design"), json=req2, timeout=1800)
+        ok = r.status_code == 200
+    finally:
+        _tts_job_status(jid, "done" if ok else "interrupted")
     resp = JSONResponse(r.json(), status_code=r.status_code)
     resp.headers["X-Model-Used"] = target
     resp.headers["X-Model-Requested"] = requested
