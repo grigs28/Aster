@@ -44,7 +44,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.9.98"         # ImageHub 版本号（1.9.98：修复 /api/models 装饰器绑定）
+APP_VERSION = "1.9.99"         # ImageHub 版本号（1.9.99：空闲判定 fail-closed + 加载时效）
 APP_BUILD = "2026-12-01"
 
 logger = logging.getLogger("imagehub")
@@ -1342,10 +1342,10 @@ def _gateway_idle(timeout=10):
     """tts_multi 网关是否没有在途任务。
 
     - active=0 → 空闲
-    - 有 loading（worker 启动中）→ 忙（fail-closed，防误判为空闲把加载中的 worker 卸掉）
+    - 有「新鲜」的 loading（worker 启动中，<600s）→ 忙（fail-closed，防误判卸掉加载中的 worker）
     - 有存活 worker 且 active>0 → 真的在生成 → 忙
     - active>0 但 worker 全未加载且无 loading → 只是「等图像」的排队，视为空闲
-    - 网关不可达 → 视为空闲（此时不可能有生成；卸载请求会失败但无害，避免图像被 DoS）
+    - 网关接口异常 → 忙（fail-closed，无法确认是否有生成）
     """
     gw = os.environ.get("TTS_GATEWAY_URL", "http://127.0.0.1:5576")
     key = os.environ.get("TTS_GATEWAY_KEY", "")
@@ -1360,12 +1360,17 @@ def _gateway_idle(timeout=10):
         rq2 = urllib.request.Request(f"{gw}/health")
         with urllib.request.urlopen(rq2, timeout=timeout) as r:
             h = json.loads(r.read())
-        if int(h.get("loading_total") or 0) > 0:
-            return False                   # 有 worker 正在启动/加载
+        # 只把「新鲜」的加载算作忙：卡死/超龄的加载不放任其无限期挡住图像
+        loads = h.get("loading") or {}
+        fresh = any(float(v.get("age_s") or 0) < 600 for v in loads.values())
+        if fresh:
+            return False                   # 有 worker 正在启动/加载（且未超时）
         workers = int(sum((h.get("workers") or {}).values()))
         return workers == 0                # 全在等图像：视为空闲
-    except Exception:
-        return True                        # 网关不可达：不阻断图像请求
+    except Exception as e:
+        # 队列已确认 active>0 但健康接口异常：无法判断是否真在生成，按忙处理（fail-closed）
+        logger.warning(f"网关健康检查失败，按忙处理: {e}")
+        return False
 
 
 def _gateway_unload_all():

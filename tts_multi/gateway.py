@@ -117,18 +117,26 @@ def _sched_params():
 _resident = {"model": None}   # 当前驻留模型（内存快照，hot_fn 只读这里，不做网络探测）
 _drain_until = [0.0]
 _dbg_last = {}
-_loading = {}                  # model -> 正在加载的请求数（BFF 判空闲时用）
+_loading = {}                  # model -> {"n": 计数, "since": 起始时间}
 _loading_lock = threading.Lock()
 
 
 def _loading_inc(model):
     with _loading_lock:
-        _loading[model] = _loading.get(model, 0) + 1
+        cur = _loading.get(model)
+        if cur:
+            cur["n"] += 1
+        else:
+            _loading[model] = {"n": 1, "since": time.time()}
 
 
 def _loading_dec(model):
     with _loading_lock:
-        _loading[model] = max(0, _loading.get(model, 0) - 1)          # 图像优先窗口：期间等待中的 TTS 请求立即 503，避免环等待
+        cur = _loading.get(model)
+        if cur:
+            cur["n"] -= 1
+            if cur["n"] <= 0:
+                _loading.pop(model, None)          # 图像优先窗口：期间等待中的 TTS 请求立即 503，避免环等待
 BFF_STATUS = os.environ.get("IMAGEHUB_BFF", "https://127.0.0.1:5569") + "/api/status"
 BFF_CA = os.environ.get("IMAGEHUB_CA", "/etc/imagehub/tls/imagehub.crt")
 
@@ -646,10 +654,12 @@ def _unload_model(model, hard=False):
 
 @app.get("/health")
 def health():
+    now = time.time()
     with _loading_lock:
-        loading = {m: n for m, n in _loading.items() if n > 0}
+        loading = {m: {"n": v["n"], "age_s": round(now - v["since"], 1)}
+                   for m, v in _loading.items() if v.get("n", 0) > 0}
     return {"ok": True, "resident": _resident["model"],
-            "loading": loading, "loading_total": sum(loading.values()),
+            "loading": loading, "loading_total": sum(v["n"] for v in loading.values()),
             "workers": {m: len(_alive_workers(m)) for m in WORKERS}}
 
 
