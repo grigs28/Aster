@@ -134,6 +134,7 @@
             border-radius:999px;padding:4px 12px;margin-left:12px}
   .userchip a{color:var(--text);text-decoration:none;margin-left:6px}
   .gpubar{margin-left:auto;display:flex;gap:8px;align-items:center}
+  .gpubar [data-tip]:hover::after{left:auto;right:0}
   .gpu{font-size:14px;color:var(--text);background:var(--panel2);border:1px solid var(--line);
        border-radius:8px;padding:4px 10px}
   .gpu b{color:var(--text);font-weight:600}
@@ -226,7 +227,6 @@
   <h1>ImageHub · 文生图</h1>
   <span class="ver" id="appVersion"></span>
   <span id="queueChip" class="gpuTag" style="margin-top:0" title="当前排队情况">队列：空闲</span>
-  <span id="gpu0Chip" class="gpuTag" style="margin-top:0" data-tip="">GPU0 —</span>
   <span class="gpubar" id="gpubar"></span>
   <span class="sub" style="display:inline-flex;gap:6px;align-items:center">
     项目 <select id="projectSel" style="background:#12151d;color:#e6e9ef;border:1px solid #2a3040;border-radius:6px;padding:3px 6px">
@@ -947,11 +947,10 @@ async function refreshGpu(){
     const r = await fetch("/api/gpu");
     const rows = await r.json();
     document.getElementById("gpubar").innerHTML = rows.map(g=>{
-      const pct = Math.min(100, Math.round(g.used / g.total * 100));
-      const pw = (g.power_draw!==undefined) ? ` · ${g.power_draw}/${g.power_limit}W` : "";
-      const tp = (g.temp!==undefined) ? ` · ${g.temp}°C` : "";
-      return `<span class="gpu">GPU${g.index} <b>${(g.used/1024).toFixed(1)}</b>/${(g.total/1024).toFixed(0)}G${pw}${tp}
-        <span class="bar"><i style="width:${pct}%"></i></span></span>`;
+      const pct = Math.max(0, Math.min(100, g.sm ?? 0));
+      const tip = `GPU${g.index} 利用率 ${g.sm ?? 0}%\n显存 ${(g.used/1024).toFixed(1)}/${(g.total/1024).toFixed(0)}G（${Math.round(g.used/g.total*100)}%）\n功耗 ${g.power_draw ?? "?"}/${g.power_limit ?? "?"}W · 温度 ${g.temp ?? "?"}°C`;
+      return `<span class="gpu" data-tip="${tip}">GPU${g.index} <b>${pct}%</b>
+        <span class="bar"><i style="width:${pct}%;${pct>85?"background:#e06c75":""}"></i></span></span>`;
     }).join("");
   }catch(e){}
 }
@@ -1008,18 +1007,6 @@ async function refreshStatus(){
           ? `队列：${cur} 运行中 ${running}`
           : `队列：当前 ${cur}`;
   }
-  // GPU 状态：GPUx x%[进度条]（GPU 利用率 + 原样式进度条），hover 显示详细
-  fetch("/api/gpu", {cache: "no-store"}).then(r=>r.json()).then(gs=>{
-    const el = document.getElementById("gpu0Chip");
-    if(!el || !gs || !gs.length) return;
-    el.innerHTML = gs.map(g=>{
-      const pct = Math.max(0, Math.min(100, g.sm ?? 0));
-      const bar = `<span style="display:inline-block;width:56px;height:8px;background:#2b3a5e;border-radius:4px;margin-left:5px;vertical-align:middle;overflow:hidden"><span style="display:block;width:${pct}%;height:100%;background:${pct>85?"#e06c75":"#4f9cf9"};transition:width .4s"></span></span>`;
-      return `GPU${g.index} ${pct}%${bar}`;
-    }).join(" ");
-    el.setAttribute("data-tip", gs.map(g=>
-      `GPU${g.index} 利用率 ${g.sm}%\n显存 ${(g.used/1024).toFixed(1)}/${Math.round(g.total/1024)}G（${Math.round(g.used/g.total*100)}%）\n功耗 ${g.power_draw}/${g.power_limit}W · 温度 ${g.temp}°C`).join("\n\n"));
-  }).catch(()=>{});
   const qi = document.getElementById("queueInfo");
   if(qi){
     const parts = Object.entries(q.targets || {})
