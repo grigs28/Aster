@@ -267,22 +267,21 @@ def _service_ready(model):
     if pool_n > 1:
         need = WORKER_MEM.get(model, need) * pool_n + 2000
     try:
+        # 图像互斥等待放在 GPU 锁之外：避免长时间持锁阻塞其他模型加载
+        deadline = time.time() + 600
+        while True:
+            busy = _bff_image_busy()
+            if busy is None:
+                return False             # BFF 不可达：不冒险驱逐图像后端
+            if not busy and time.time() >= _drain_until[0]:
+                break                    # 图像空闲且 drain 窗口已过
+            if time.time() > deadline:
+                return False
+            time.sleep(2)
         with _with_switch_locks(model):
             if _loaded_workers(model):       # 二次检查（等锁期间别人已加载好）
                 _resident["model"] = model
                 return True
-            # 互斥：等 BFF 图像任务跑完再切换（状态不可达 → fail-closed）
-            # 图像优先窗口（drain）内保持等待而不是失败：图像批次结束后自然放行
-            deadline = time.time() + 600
-            while True:
-                busy = _bff_image_busy()
-                if busy is None:
-                    return False           # BFF 不可达：不冒险驱逐图像后端
-                if not busy and time.time() >= _drain_until[0]:
-                    break                  # 图像空闲且 drain 窗口已过
-                if time.time() > deadline:
-                    return False
-                time.sleep(2)
             if model in BFF_MANAGED:
                 # BFF 托管：/load 会停图像后端（ComfyUI/直连）腾显存并加载。
                 # 网关仍需先卸载自己的其他模型（否则与 BFF 加载互相挤爆显存）；

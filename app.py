@@ -44,7 +44,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.9.93"         # ImageHub 版本号（1.9.93：队列显示含 TTS 排队）
+APP_VERSION = "1.9.94"         # ImageHub 版本号（1.9.94：互斥等待不持锁 + fail-closed）
 APP_BUILD = "2026-12-01"
 
 logger = logging.getLogger("imagehub")
@@ -1339,17 +1339,28 @@ def _tts_end_request():
 
 
 def _gateway_idle(timeout=10):
-    """tts_multi 网关是否无在途任务（queue active 全 0）。不可达视为空闲。"""
+    """tts_multi 网关是否没有在途任务。
+
+    active>0 但 worker 全未加载 → 只是「等图像」的排队请求，不占 GPU，视为空闲；
+    有存活 worker 且 active>0 才是真的在生成。不可达时返回 False（fail-closed）。
+    """
     gw = os.environ.get("TTS_GATEWAY_URL", "http://127.0.0.1:5576")
     key = os.environ.get("TTS_GATEWAY_KEY", "")
     try:
         rq = urllib.request.Request(f"{gw}/api/queue", headers={"X-Api-Key": key})
         with urllib.request.urlopen(rq, timeout=timeout) as r:
             d = json.loads(r.read())
-        return sum(int(t.get("active") or 0)
-                   for t in d.get("targets", {}).values()) == 0
+        active = sum(int(t.get("active") or 0)
+                     for t in d.get("targets", {}).values())
+        if active == 0:
+            return True
+        rq2 = urllib.request.Request(f"{gw}/health")
+        with urllib.request.urlopen(rq2, timeout=timeout) as r:
+            h = json.loads(r.read())
+        workers = int(sum((h.get("workers") or {}).values()))
+        return workers == 0            # 全在等图像：视为空闲
     except Exception:
-        return True
+        return False                   # 网关不可达：不强制卸载
 
 
 def _gateway_unload_all():
@@ -1404,13 +1415,13 @@ def _tts_release_for_image(timeout=900):
                 _tts_stop()
             # 互斥：先通知网关让位（等待中的 TTS 立刻 503），再等真正的在途生成结束并全卸。
             # drain 窗口：告诉网关「图像优先」，等待中的 TTS 请求保持等待（不失败），
-            # 待图像批次结束后自然放行；BFF 这边最多等 20s，之后按图像优先继续。
+            # 待图像批次结束后自然放行；若网关还有真实在途生成，等它跑完（上限 60s），
+            # 超时则放弃本次图像请求，绝不在 TTS 生成中强卸。
             _gateway_drain(120)
-            gw_deadline = time.time() + 20
+            gw_deadline = time.time() + 60
             while not _gateway_idle():
                 if time.time() > gw_deadline:
-                    logger.info("网关 TTS 让位等待 20s 未完成，按图像优先继续")
-                    break
+                    raise RuntimeError("等待 TTS 在途生成结束超时")
                 time.sleep(2)
             _gateway_unload_all()
             with _cond:
