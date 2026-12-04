@@ -26,6 +26,7 @@ import queue
 import queue_sched
 import re
 import signal
+import socket
 import sqlite3
 import subprocess
 import tempfile
@@ -44,7 +45,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.10.1"         # ImageHub 版本号（1.10.1：网关探测拆分与格式兼容）
+APP_VERSION = "1.10.2"         # ImageHub 版本号（1.10.2：探测异常细分）
 APP_BUILD = "2026-12-01"
 
 logger = logging.getLogger("imagehub")
@@ -1350,14 +1351,20 @@ def _gateway_idle(timeout=10):
     """
     gw = os.environ.get("TTS_GATEWAY_URL", "http://127.0.0.1:5576")
     key = os.environ.get("TTS_GATEWAY_KEY", "")
-    # ① 队列探测：不可达按空闲（依赖故障不升级为图像全拒）
+    # ① 队列探测：仅「连接被拒/重置/DNS 失败」按空闲（依赖服务未运行或重启中，
+    # 此时卸载同样送不达）；超时、HTTP 错误、解析失败属不可判定，按忙处理。
     try:
         rq = urllib.request.Request(f"{gw}/api/queue", headers={"X-Api-Key": key})
         with urllib.request.urlopen(rq, timeout=timeout) as r:
             d = json.loads(r.read())
     except Exception as e:
-        logger.warning(f"网关队列不可达，按空闲处理: {e}")
-        return True
+        reason = getattr(e, "reason", e)
+        if isinstance(reason, (ConnectionRefusedError, ConnectionResetError,
+                               socket.gaierror)):
+            logger.warning(f"网关队列连接失败（服务未运行/重启中），按空闲处理: {e}")
+            return True
+        logger.warning(f"网关队列探测异常（超时/HTTP/解析），按忙处理: {e}")
+        return False
     active = sum(int(t.get("active") or 0)
                  for t in d.get("targets", {}).values())
     if active == 0:
