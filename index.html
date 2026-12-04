@@ -555,6 +555,14 @@ curl --cacert imagehub.crt https://192.168.0.70:5569/api/jobs/ab12cd34<button cl
     </div>
 
     <div class="api-pane" data-api-pane="tts" style="display:none">
+      <h3>多模型网关 :5576（统一 TTS 入口）</h3>
+      <div class="sub">全部 TTS 模型（含 Qwen3-TTS）统一走网关，<code>model</code> 字段加载与调用，队列/切换由网关调度：
+        qwen3-tts（24k）、cosyvoice3（24k）、indextts2（24k）、moss（24k）、moss15（<b>48kHz 立体声</b>）、moss15-8b（24k）、moss-vg（设计）。</div>
+      <div class="codebox" id="api-gw-curl">curl -X POST http://192.168.0.70:5576/api/speak \
+  -H "X-Api-Key: ih-..." -H "Content-Type: application/json" \
+  -d '{"model":"moss15","text":"你好，四十八千赫兹立体声。","language":"zh"}' -o out.wav<button class="copybtn" onclick="copyCode('api-gw-curl', this)">复制</button></div>
+      <div class="sub">设计音色：<code>POST /api/voices/design</code>（description + text），支持 qwen3-tts / cosyvoice3 / moss-vg，其余模型自动走 <code>tts_fallback</code> 兜底（响应头 <code>X-Model-Used</code> 标注实际模型）。
+        模型列表与状态：<code>GET /api/models</code>（含 design / sample_rate / api_port）；队列观测：<code>GET /api/queue</code>。</div>
       <h3>POST /v1/audio/speech（OpenAI 兼容）</h3>
       <div class="sub">CustomVoice 预设音色。返回 <code>audio/wav</code>（24kHz 单声道）。TTS 与图像模型不共存，首次加载三个 1.7B 约 4 秒。</div>
       <div class="codebox" id="api-tts-curl">curl --cacert imagehub.crt \
@@ -2010,17 +2018,26 @@ function selectAllModels(on){
 /* ============ GPU 功耗控制 ============ */
 async function loadPower(){
   try{
-    const r = await fetch("/api/power");
-    const rows = await r.json();
-    document.getElementById("powerRows").innerHTML = rows.map(g=>`
+    const [rows, gpus] = await Promise.all([
+      (await fetch("/api/power")).json(),
+      (await fetch("/api/gpu")).json().catch(()=>[]),
+    ]);
+    const gm = Object.fromEntries((gpus||[]).map(g=>[g.index, g]));
+    document.getElementById("powerRows").innerHTML = rows.map(g=>{
+      const s = gm[g.index] || {};
+      const brief = s.used !== undefined
+        ? `${(s.used/1024).toFixed(1)}/${Math.round(s.total/1024)}G · ${s.power_draw}/${g.limit}W · ${s.temp}°C`
+        : `${g.limit}W`;
+      const tip = `显存 ${s.used??"?"}/${s.total??"?"}MB · 功耗 ${s.power_draw??"?"}/${g.limit}W（默认 ${g.default}W） · 温度 ${s.temp??"?"}°C · 可调范围 ${g.min}~${g.max}W`;
+      return `
       <div class="row" style="margin:0;align-items:center">
         <span style="min-width:64px"><b>GPU${g.index}</b></span>
-        <span class="sub" style="min-width:150px">当前 ${g.limit}W · 默认 ${g.default}W</span>
+        <span class="sub" data-tip="${tip}" style="min-width:230px;cursor:default">${brief}</span>
         <input type="number" id="pw${g.index}" value="${g.limit}" min="${g.min}" max="${g.max}" style="width:90px">
         <button class="mini" onclick="applyPower('${g.index}', document.getElementById('pw${g.index}').value)">应用</button>
         <button class="mini" onclick="applyPower('${g.index}', null)">恢复默认</button>
-        <span class="sub">范围 ${g.min}~${g.max}W</span>
-      </div>`).join("");
+      </div>`;
+    }).join("");
   }catch(e){ showToast("功耗信息加载失败：" + e.message, "err"); }
 }
 

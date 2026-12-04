@@ -1,5 +1,11 @@
 ImageHub
 
+2026-12-04  v1.9.64 GPU 功耗控制区改为简洁格式「GPU0 12.2/24G · 122/350W · 49°C」，
+鼠标悬停显示显存/默认功耗/温度/可调范围详情（/api/power + /api/gpu 合并渲染）；
+API 页 TTS 区新增多模型网关 :5576 统一入口说明（模型清单、48k、design 兜底、/api/models 与 /api/queue）。
+2026-12-04  v1.9.63 Qwen3-TTS 纳入 tts_multi 网关：代理 worker（5940）桥接 BFF 状态与转发，
+DESIGN_CAPABLE 扩为 3 个（cosyvoice3/moss-vg/qwen3-tts）；/v1/audio/speech 改经网关调度（不重复落库）。
+img↔tts 互斥：BFF 图像入口等网关 active=0 后全卸其模型；网关加载前等 BFF 图像 active/switching 归零。
 2026-12-03  v1.9.62 自愈加健康门控：ConnectionError 后先查 server /health——存活（连接重置/
 中断，请求可能已执行）则 504 不重试；确认死亡才重启加载重试，彻底排除重复昂贵生成。
 2026-12-03  v1.9.61 自愈收窄为仅 ConnectionError（连接建立失败=请求未执行）才重试，

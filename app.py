@@ -44,7 +44,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.9.62"         # ImageHub 版本号（1.9.62：自愈加 server 死亡健康门控）
+APP_VERSION = "1.9.64"         # ImageHub 版本号（1.9.64：GPU 状态简化显示 + API 页网关说明）
 APP_BUILD = "2026-12-01"
 
 logger = logging.getLogger("imagehub")
@@ -1338,6 +1338,34 @@ def _tts_end_request():
         _cond.notify_all()
 
 
+def _gateway_idle(timeout=10):
+    """tts_multi 网关是否无在途任务（queue active 全 0）。不可达视为空闲。"""
+    gw = os.environ.get("TTS_GATEWAY_URL", "http://127.0.0.1:5576")
+    key = os.environ.get("TTS_GATEWAY_KEY", "")
+    try:
+        rq = urllib.request.Request(f"{gw}/api/queue", headers={"X-Api-Key": key})
+        with urllib.request.urlopen(rq, timeout=timeout) as r:
+            d = json.loads(r.read())
+        return sum(int(t.get("active") or 0)
+                   for t in d.get("targets", {}).values()) == 0
+    except Exception:
+        return True
+
+
+def _gateway_unload_all():
+    """图像互斥：让 tts_multi 网关卸载全部模型（在其任务跑完后调用）。"""
+    gw = os.environ.get("TTS_GATEWAY_URL", "http://127.0.0.1:5576")
+    key = os.environ.get("TTS_GATEWAY_KEY", "")
+    try:
+        rq = urllib.request.Request(f"{gw}/api/unload", data=b"{}", method="POST",
+                                    headers={"Content-Type": "application/json",
+                                             "X-Api-Key": key})
+        with urllib.request.urlopen(rq, timeout=30) as r:
+            r.read()
+    except Exception as e:
+        logger.warning(f"网关模型卸载失败（忽略继续图像加载）: {e}")
+
+
 def _tts_release_for_image(timeout=900):
     """图像请求入口：等 TTS 生成结束，停掉整个 TTS 服务，再让图像加载。"""
     if not _arbiter_acquire(timeout):
@@ -1359,6 +1387,12 @@ def _tts_release_for_image(timeout=900):
                     _tts_json("/health", timeout=2, port=w["port"])
                     for w in TTS_WORKERS):
                 _tts_stop()
+            # 互斥：等网关（tts_multi）在途任务跑完，再把它的模型也全卸
+            while not _gateway_idle():
+                if time.time() > deadline:
+                    raise RuntimeError("等待网关 TTS 任务结束超时")
+                time.sleep(2)
+            _gateway_unload_all()
             with _cond:
                 _state["image_pending"] = _state.get("image_pending", 0) + 1
             return
@@ -4203,21 +4237,24 @@ def v1_audio_speech(req: TTSSpeechReq, request: Request):
         raise HTTPException(400, "input 不能为空")
     if len(req.input) > 2000:
         raise HTTPException(400, "input 不能超过 2000 字")
-    payload = {"variant": "custom", "text": req.input,
-               "language": req.language, "speaker": req.voice, "instruct": None}
-    t0 = time.time()
-    port = _tts_pick_worker()
-    code, body, _ = _tts_generation(
-        lambda: _tts_call("POST", "/api/tts/speak", body=payload, timeout=1800,
-                          port=port))
-    elapsed = time.time() - t0
-    if code != 200:
-        raise HTTPException(code if code >= 400 else 503, _tts_detail(body))
+    # 统一经 TTS 网关（5576）调度：队列/切换/互斥由网关负责，
+    # 网关代理 worker 再回调 BFF /api/tts/speak（那里负责生成与语音库落库）。
+    gw = os.environ.get("TTS_GATEWAY_URL", "http://127.0.0.1:5576")
+    key = os.environ.get("TTS_GATEWAY_KEY", "")
+    body = json.dumps({"model": "qwen3-tts", "text": req.input,
+                       "language": req.language, "speaker": req.voice}).encode()
+    rq = urllib.request.Request(
+        f"{gw}/api/speak", data=body, method="POST",
+        headers={"Content-Type": "application/json", "X-Api-Key": key})
     try:
-        _tts_save_result("custom", req.input, req.language, req.voice, "", body, elapsed)
-    except Exception:
-        logger.warning("TTS 记录写入失败", exc_info=True)
-    return _tts_audio_response(body)
+        with urllib.request.urlopen(rq, timeout=1800) as r:
+            audio = r.read()
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode("utf-8", "ignore")[:300]
+        raise HTTPException(e.code if e.code >= 400 else 503, detail)
+    except Exception as e:
+        raise HTTPException(503, f"TTS 网关不可达: {e}")
+    return _tts_audio_response(audio)
 
 
 @app.get("/api/tts/history")

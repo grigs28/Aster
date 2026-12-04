@@ -68,6 +68,11 @@ WORKERS = {
         "desc": "MOSS-TTS-v1.5 8B GGUF q8_0（audio.cpp）：中英克隆，RTF 约 0.4",
         "aux": (5921,),
     },
+    "qwen3-tts": {
+        "port": 5940, "py": PY_MOSS,
+        "mod": "tts_multi.workers.qwen3_tts_proxy_worker",
+        "desc": "Qwen3-TTS 1.7B 三合一（预设/设计/克隆），BFF 自管生命周期，代理转发",
+    },
 }
 
 app = FastAPI(title="TTS Multi Gateway")
@@ -110,6 +115,18 @@ def _sched_params():
 
 
 _resident = {"model": None}   # 当前驻留模型（内存快照，hot_fn 只读这里，不做网络探测）
+BFF_STATUS = os.environ.get("IMAGEHUB_BFF", "https://127.0.0.1:5569") + "/api/status"
+BFF_CA = os.environ.get("IMAGEHUB_CA", "/etc/imagehub/tls/imagehub.crt")
+
+
+def _bff_image_busy():
+    """BFF 图像侧是否在跑/切换（不含其 Qwen3-TTS 活动）。不可达视为空闲。"""
+    try:
+        r = requests.get(BFF_STATUS, verify=BFF_CA, timeout=5)
+        d = r.json()
+        return bool(d.get("switching") or int(d.get("active") or 0) > 0)
+    except Exception:
+        return False
 
 
 _switch_locks_guard = threading.Lock()
@@ -124,7 +141,8 @@ TIMEOUT = {"health": 5, "load": 900, "speak": 3600, "voices": 120, "train": 600}
 
 # 每个 worker 的显存需求（MiB 估算，含余量）
 MODEL_MEM = {"cosyvoice3": 6000, "indextts2": 11000, "moss": 16000,
-             "moss-vg": 17000, "moss15": 19000, "moss15-8b": 14000}
+             "moss-vg": 17000, "moss15": 19000, "moss15-8b": 14000,
+             "qwen3-tts": 18000}
 # 输出采样率（moss15 原生 48kHz 立体声，其余 24kHz）
 MODEL_SR = {"moss15": 48000}
 API_PORT = 5576          # 对外统一入口（main 启动参数覆盖）
@@ -214,6 +232,12 @@ def _service_ready(model):
             if _loaded_workers(model):       # 二次检查（等锁期间别人已加载好）
                 _resident["model"] = model
                 return True
+            # 互斥：等 BFF 图像任务跑完再切换（等不到返回 False → 503）
+            deadline = time.time() + 600
+            while _bff_image_busy():
+                if time.time() > deadline:
+                    return False
+                time.sleep(2)
             gpus = pool[0]["gpus"]
             if _free_mem_for(gpus) is None:
                 return False                 # 显存未知，不清 GPU
@@ -619,7 +643,7 @@ def _tts_fallback():
         return ""
 
 
-DESIGN_CAPABLE = {"cosyvoice3", "moss-vg"}
+DESIGN_CAPABLE = {"cosyvoice3", "moss-vg", "qwen3-tts"}
 
 
 def _do_design(target, req, requested):
