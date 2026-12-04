@@ -44,7 +44,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.9.97"         # ImageHub 版本号（1.9.97：模型卡 GPU 文案按设置动态生成）
+APP_VERSION = "1.9.98"         # ImageHub 版本号（1.9.98：修复 /api/models 装饰器绑定）
 APP_BUILD = "2026-12-01"
 
 logger = logging.getLogger("imagehub")
@@ -2718,7 +2718,6 @@ class CompareReq(BaseModel):
     seed: Optional[int] = None
 
 
-@app.get("/api/models")
 def _gpu_label(model_key):
     """卡片上的 GPU 文案：按 settings.img_models 的 gpus 动态生成。"""
     spec = MODELS.get(model_key) or {}
@@ -2738,6 +2737,7 @@ def _gpu_label(model_key):
     return txt + ("（单卡）" if len(gpus) == 1 else "")
 
 
+@app.get("/api/models")
 def api_models():
     out = []
     for k, v in MODELS.items():
