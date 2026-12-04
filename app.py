@@ -45,7 +45,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.10.5"         # ImageHub 版本号（1.10.5：修复调度票悬空导致死锁）
+APP_VERSION = "1.10.6"         # ImageHub 版本号（1.10.6：图像优先窗口 120s → 5s）
 APP_BUILD = "2026-12-01"
 
 logger = logging.getLogger("imagehub")
@@ -1408,8 +1408,9 @@ def _gateway_unload_all():
         logger.warning(f"网关模型卸载失败（忽略继续图像加载）: {e}")
 
 
-def _gateway_drain(seconds=300):
-    """图像优先：通知网关让等待中的 TTS 请求让位，避免与 _gateway_idle 环等待。"""
+def _gateway_drain(seconds=5):
+    """图像优先：通知网关让等待中的 TTS 请求让位，避免与 _gateway_idle 环等待。
+    只做几秒兜底——图像在途时 BFF 的 busy 一直是 True，网关靠它判断即可。"""
     gw = os.environ.get("TTS_GATEWAY_URL", "http://127.0.0.1:5576")
     key = os.environ.get("TTS_GATEWAY_KEY", "")
     try:
@@ -1444,11 +1445,11 @@ def _tts_release_for_image(timeout=900):
                     _tts_json("/health", timeout=2, port=w["port"])
                     for w in TTS_WORKERS):
                 _tts_stop()
-            # 互斥：先通知网关让位（等待中的 TTS 立刻 503），再等真正的在途生成结束并全卸。
-            # drain 窗口：告诉网关「图像优先」，等待中的 TTS 请求保持等待（不失败），
-            # 待图像批次结束后自然放行；若网关还有真实在途生成，等它跑完（上限 60s），
-            # 超时则放弃本次图像请求，绝不在 TTS 生成中强卸。
-            _gateway_drain(120)
+            # 互斥：先通知网关让位（等待中的 TTS 保持等待），再等真正的在途生成结束并全卸。
+            # drain 窗口只留 5s 兜底：图像请求从进门起 BFF 就报 busy（仲裁队列非空），
+            # 网关靠 busy 就能挡住 TTS，不需要长窗口白等；若网关还有真实在途生成，
+            # 等它跑完（上限 60s），超时则放弃本次图像请求，绝不在 TTS 生成中强卸。
+            _gateway_drain(5)
             gw_deadline = time.time() + 60
             while not _gateway_idle():
                 if time.time() > gw_deadline:

@@ -779,9 +779,10 @@ def models():
 
 @app.post("/api/drain", dependencies=[Depends(require_admin)])
 def drain(req: dict | None = None):
-    """图像优先：通知网关在窗口期内让等待中的 TTS 请求让位（503），由图像先跑。"""
-    secs = int((req or {}).get("seconds") or 300)
-    _drain_until[0] = time.time() + max(10, min(3600, secs))
+    """图像优先：窗口期内等待中的 TTS 请求保持等待（不失败），由图像先跑。
+    窗口只做几秒兜底，真正的互斥靠 BFF 的 busy（图像进门即忙）。"""
+    secs = int((req or {}).get("seconds") or 5)
+    _drain_until[0] = time.time() + max(1, min(3600, secs))
     return {"ok": True, "until": _drain_until[0]}
 
 
