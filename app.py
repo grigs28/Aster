@@ -44,7 +44,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.9.76"         # ImageHub 版本号（1.9.76：单卡时自动关闭分卡模式）
+APP_VERSION = "1.9.77"         # ImageHub 版本号（1.9.77：GPU 分配全面跟随设置）
 APP_BUILD = "2026-12-01"
 
 logger = logging.getLogger("imagehub")
@@ -1485,6 +1485,11 @@ def start_service(svc_key, timeout=600):
     else:
         cmd = [PY_BIN, "-m", "uvicorn", svc["app"], "--host", "0.0.0.0",
                "--port", str(svc["port"])]
+    if svc_key == "h3" and "--backend" in cmd and _img_gpus:
+        # sd.cpp 后端分配跟随设置：单卡全部 CUDA0，双卡 DiT=CUDA0 / LLM+VAE=CUDA1
+        spec = ("diffusion=CUDA0,llm=CUDA0,vae=CUDA0" if len(_img_gpus) < 2
+                else "diffusion=CUDA0,llm=CUDA1,vae=CUDA1")
+        cmd[cmd.index("--backend") + 1] = spec
     logger.info(f"启动服务 {svc_key}: {' '.join(cmd)} (cwd={svc['cwd']})")
     p = subprocess.Popen(cmd, cwd=svc["cwd"], env=env, stdout=log, stderr=log,
                          start_new_session=True)
@@ -1669,14 +1674,39 @@ def _submit_wait(wf, timeout=1800):
 
 
 
+# ComfyUI 工作流设备：按 settings.img_models.<模型>.gpus 分配（不再是写死 cuda:0/1）
+_DIT_DEV = "cuda:0"
+_TE_DEV = "cuda:1"
+
+
+def _apply_comfy_devices(model_key):
+    """按设置把 DiT/VAE 与文本编码器放到配置的 GPU 上。
+
+    ComfyUI 以 CUDA_VISIBLE_DEVICES=0,1 运行，物理卡号即逻辑卡号；
+    gpus 只配 1 张时文本编码器与 DiT 同卡，否则取第二张。
+    """
+    global _DIT_DEV, _TE_DEV
+    gpus = (_settings.get("img_models", {}).get(model_key) or {}).get("gpus") or [0, 1]
+    try:
+        gpus = [int(g) for g in gpus]
+    except (TypeError, ValueError):
+        gpus = [0, 1]
+    _DIT_DEV = f"cuda:{gpus[0]}"
+    _TE_DEV = f"cuda:{gpus[1]}" if len(gpus) > 1 else _DIT_DEV
+    if any(g > 1 for g in gpus[:2]):
+        logger.warning(
+            f"{model_key} 配置了 GPU{gpus}，但 ComfyUI 可见设备为 0,1"
+            f"（comfyui-h3.service），超出部分不会被使用")
+
+
 def wf_h3(prompt, w, h, seed):
     return {
         "1": {"class_type": "UnetLoaderGGUFMultiGPU",
-              "inputs": {"unet_name": "MiniMax-H3-Image-Pruned-Q5_K_M.gguf", "device": "cuda:0"}},
+              "inputs": {"unet_name": "MiniMax-H3-Image-Pruned-Q5_K_M.gguf", "device": _DIT_DEV}},
         "2": {"class_type": "CLIPLoaderGGUFMultiGPU",
-              "inputs": {"clip_name": "qwen3vl_32b_minimax_h3-Q4_K_M.gguf", "type": "minimax", "device": "cuda:1"}},
+              "inputs": {"clip_name": "qwen3vl_32b_minimax_h3-Q4_K_M.gguf", "type": "minimax", "device": _TE_DEV}},
         "3": {"class_type": "VAELoaderMultiGPU",
-              "inputs": {"vae_name": "minimax_h3_vae.safetensors", "device": "cuda:0"}},
+              "inputs": {"vae_name": "minimax_h3_vae.safetensors", "device": _DIT_DEV}},
         "4": {"class_type": "MiniMaxH3ImageConditioning",
               "inputs": {"clip": ["2", 0], "prompt": prompt, "width": w, "height": h}},
         "5": {"class_type": "ConditioningZeroOut", "inputs": {"conditioning": ["4", 0]}},
@@ -1693,12 +1723,12 @@ def wf_h3(prompt, w, h, seed):
 def wf_qwen(prompt, w, h, seed):
     return {
         "1": {"class_type": "UNETLoaderMultiGPU",
-              "inputs": {"unet_name": "qwen_image_2.1_turbo_bf16.safetensors", "weight_dtype": "default", "device": "cuda:0"}},
+              "inputs": {"unet_name": "qwen_image_2.1_turbo_bf16.safetensors", "weight_dtype": "default", "device": _DIT_DEV}},
         "2": {"class_type": "QwenImage21Cache", "inputs": {"model": ["1", 0], "device": "auto", "dtype": "default"}},
         "3": {"class_type": "CLIPLoaderMultiGPU",
-              "inputs": {"clip_name": "qwen3vl_8b_bf16.safetensors", "type": "qwen_image", "device": "cuda:1"}},
+              "inputs": {"clip_name": "qwen3vl_8b_bf16.safetensors", "type": "qwen_image", "device": _TE_DEV}},
         "4": {"class_type": "VAELoaderMultiGPU",
-              "inputs": {"vae_name": "qwen_image_2.1_vae_bf16.safetensors", "device": "cuda:0"}},
+              "inputs": {"vae_name": "qwen_image_2.1_vae_bf16.safetensors", "device": _DIT_DEV}},
         "5": {"class_type": "TextEncodeQwenImage21",
               "inputs": {"clip": ["3", 0], "prompt": prompt, "negative_prompt": "",
                          "resolution": 1024, "images": []}},
@@ -1721,11 +1751,11 @@ def wf_qwen(prompt, w, h, seed):
 def wf_zimage(prompt, w, h, seed):
     return {
         "1": {"class_type": "UNETLoaderMultiGPU",
-              "inputs": {"unet_name": "z_image_turbo_bf16.safetensors", "weight_dtype": "default", "device": "cuda:0"}},
+              "inputs": {"unet_name": "z_image_turbo_bf16.safetensors", "weight_dtype": "default", "device": _DIT_DEV}},
         "2": {"class_type": "CLIPLoaderMultiGPU",
-              "inputs": {"clip_name": "qwen_3_4b.safetensors", "type": "lumina2", "device": "cuda:1"}},
+              "inputs": {"clip_name": "qwen_3_4b.safetensors", "type": "lumina2", "device": _TE_DEV}},
         "3": {"class_type": "VAELoaderMultiGPU",
-              "inputs": {"vae_name": "ae.safetensors", "device": "cuda:0"}},
+              "inputs": {"vae_name": "ae.safetensors", "device": _DIT_DEV}},
         "4": {"class_type": "ModelSamplingAuraFlow", "inputs": {"model": ["1", 0], "shift": 3}},
         "5": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["2", 0], "text": prompt}},
         "6": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["2", 0], "text": ""}},
@@ -1743,11 +1773,11 @@ def wf_zimage(prompt, w, h, seed):
 def wf_moss(prompt, w, h, seed):
     return {
         "1": {"class_type": "UNETLoaderMultiGPU",
-              "inputs": {"unet_name": "moss_image_sft_bf16.safetensors", "weight_dtype": "default", "device": "cuda:0"}},
+              "inputs": {"unet_name": "moss_image_sft_bf16.safetensors", "weight_dtype": "default", "device": _DIT_DEV}},
         "2": {"class_type": "CLIPLoaderMultiGPU",
-              "inputs": {"clip_name": "qwen3.5_9b_bf16.safetensors", "type": "moss_image", "device": "cuda:1"}},
+              "inputs": {"clip_name": "qwen3.5_9b_bf16.safetensors", "type": "moss_image", "device": _TE_DEV}},
         "3": {"class_type": "VAELoaderMultiGPU",
-              "inputs": {"vae_name": "flux2-vae.safetensors", "device": "cuda:0"}},
+              "inputs": {"vae_name": "flux2-vae.safetensors", "device": _DIT_DEV}},
         "4": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["2", 0], "text": prompt}},
         "5": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["2", 0], "text": ""}},
         "6": {"class_type": "EmptyFlux2LatentImage", "inputs": {"width": w, "height": h, "batch_size": 1}},
@@ -1764,12 +1794,12 @@ def wf_moss(prompt, w, h, seed):
 def wf_qwen_edit(prompt, image_name, w, h, seed, steps=40, cfg=4.0):
     return {
         "1": {"class_type": "UnetLoaderGGUFMultiGPU",
-              "inputs": {"unet_name": "qwen-image-edit-2511-Q6_K.gguf", "device": "cuda:0"}},
+              "inputs": {"unet_name": "qwen-image-edit-2511-Q6_K.gguf", "device": _DIT_DEV}},
         "2": {"class_type": "CLIPLoaderMultiGPU",
               "inputs": {"clip_name": "qwen_2.5_vl_7b_bf16.safetensors",
-                         "type": "qwen_image", "device": "cuda:1"}},
+                         "type": "qwen_image", "device": _TE_DEV}},
         "3": {"class_type": "VAELoaderMultiGPU",
-              "inputs": {"vae_name": "wan_2.1_vae.safetensors", "device": "cuda:0"}},
+              "inputs": {"vae_name": "wan_2.1_vae.safetensors", "device": _DIT_DEV}},
         "4": {"class_type": "LoadImage", "inputs": {"image": image_name}},
         "5": {"class_type": "ImageScaleToTotalPixels",
               "inputs": {"image": ["4", 0], "upscale_method": "lanczos",
@@ -2038,6 +2068,7 @@ def _run_comfy(model_key, prompt, w, h, seed):
         if not ensure_comfy():
             return {"model": model_key, "status": "error", "error": "ComfyUI 未就绪", "duration": 0}
         _comfy_prepare(model_key)
+        _apply_comfy_devices(model_key)        # 按设置分配 DiT/文本编码器到 GPU
         builder = WF_BUILDERS.get(model_key)
         if not builder:
             return {"model": model_key, "status": "error",
@@ -2781,6 +2812,7 @@ def _design_generate_impl(prompt, control_b64, control_type, strength, w, h, see
         if not ensure_comfy():
             raise HTTPException(503, "ComfyUI 未就绪（ControlNet 目前依赖 ComfyUI 后端）")
         _comfy_prepare("qwen")
+        _apply_comfy_devices("qwen")           # 按设置分配 GPU
         wf = wf_qwen_cn(name, control_type, strength, prompt, w, h,
                         seed if seed is not None else 42, mask_name)
         ok, imgs, err, dur = _submit_wait(wf, timeout=1800)

@@ -1,5 +1,8 @@
 ImageHub
 
+2026-12-04  v1.9.77 GPU 分配跟随设置：ComfyUI 工作流 DiT/VAE 与文本编码器设备改为读
+img_models.<模型>.gpus（单卡时两者同卡，不再写死 cuda:1）；h3 直连 sd.cpp 的 --backend 按
+勾选卡数生成（单卡 diffusion/llm/vae 全 CUDA0）。实测 h3 单卡生成 200 / 43.5s。
 2026-12-04  v1.9.76 修复单卡配置导致的服务启动失败（invalid device ordinal）：start_service 在
 img_models 只配 1 张卡时自动关闭分卡模式（zimage: ZIMAGE_BALANCED=0、moss: MOSS_SPLIT=0、
 edit: EDIT_MODE=offload），实测 zimage 单卡就绪 12s、生成 26s。
