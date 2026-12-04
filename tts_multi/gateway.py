@@ -379,7 +379,26 @@ def _tts_db():
     return con
 
 
+_tts_start_count = {"n": 0}
+
+
+def _tts_prune(keep=5000, max_age_days=7):
+    """保留策略：最多 keep 行、且不早于 max_age_days 天。"""
+    try:
+        cutoff = time.time() - max_age_days * 86400
+        with _tts_db() as con:
+            con.execute("DELETE FROM tts_jobs WHERE created < ?", (cutoff,))
+            con.execute(
+                "DELETE FROM tts_jobs WHERE id NOT IN "
+                "(SELECT id FROM tts_jobs ORDER BY created DESC LIMIT ?)", (keep,))
+    except Exception:
+        pass
+
+
 def _tts_job_start(model, kind, chars):
+    _tts_start_count["n"] += 1
+    if _tts_start_count["n"] % 200 == 0:
+        _tts_prune()
     jid = uuid.uuid4().hex[:12]
     try:
         with _tts_db() as con:
@@ -417,6 +436,7 @@ def _tts_mark_interrupted():
 
 
 _tts_mark_interrupted()
+_tts_prune()
 
 
 # ── 鉴权 ──────────────────────────────────────────────────────
@@ -803,10 +823,12 @@ def speak(req: dict):
         raise HTTPException(400, f"model 必须是 {list(WORKERS)}")
     if not _pool(model):
         raise HTTPException(409, f"{model} 未配置并发数（settings.json tts_models）")
+    ticket = _sched.submit(model)          # 先拿号牌（满则 429，不落库）
     jid = _tts_job_start(model, "speak", len(req.get("text") or ""))
     ok = False
     try:
-        with _sched.admit(model):          # 拿号牌进 moss/indexts2/... 各自目标的队列
+        ticket.wait()                      # 排队（超时 504）
+        try:
             _tts_job_status(jid, "running")
             if not _service_ready(model):
                 raise HTTPException(503, f"{model} 加载失败（显存不足或服务异常）")
@@ -818,6 +840,8 @@ def speak(req: dict):
                                   timeout=TIMEOUT["speak"])
             except requests.Timeout:
                 raise HTTPException(504, "推理超时")
+        finally:
+            ticket.release()
         if r.status_code != 200:
             raise HTTPException(r.status_code, r.text)
         ok = True
@@ -858,10 +882,12 @@ def _do_design(target, req, requested):
     """在归一化后的目标上拿票排队并执行设计。X-Model-Used=实际模型。"""
     if not _pool(target):
         raise HTTPException(409, f"{target} 未配置并发数（settings.json tts_models）")
+    ticket = _sched.submit(target)         # 先拿号牌（满则 429，不落库）
     jid = _tts_job_start(target, "design", len(req.get("text") or ""))
     ok = False
     try:
-        with _sched.admit(target):
+        ticket.wait()
+        try:
             _tts_job_status(jid, "running")
             if not _service_ready(target):
                 raise HTTPException(503, f"{target} 加载失败（显存不足或服务异常）")
@@ -871,6 +897,8 @@ def _do_design(target, req, requested):
             req2 = dict(req)
             req2["model"] = target
             r = requests.post(_url(w["port"], "/voices/design"), json=req2, timeout=1800)
+        finally:
+            ticket.release()
         ok = r.status_code == 200
     finally:
         _tts_job_status(jid, "done" if ok else "interrupted")

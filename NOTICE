@@ -1,5 +1,7 @@
 ImageHub
 
+2026-12-04  v1.10.4 TTS 任务记录加固（审查项）：先取得队列票再写 tts_jobs（429 拒绝不落库）；
+保留策略最多 5000 行、7 天，启动及每 200 次请求清理一次。
 2026-12-04  v1.10.3 TTS 任务持久化：网关把 speak/design 请求写入 tts_jobs.db（queued → running →
 done/interrupted），启动时把上一次进程遗留的 queued/running 全部标 interrupted；新增
 GET /api/tts/jobs 查询最近任务（含中断记录）。
