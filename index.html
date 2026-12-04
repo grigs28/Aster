@@ -1793,12 +1793,12 @@ async function saveSettings(){
   document.querySelectorAll("#modelTable tbody tr[data-grp='tts']").forEach(tr => {
     const m = tr.dataset.model;
     const enCb = tr.querySelector(".mEn");
-    if(enCb && !enCb.checked) return;
+    const en = enCb ? enCb.checked : true;
     const gpus = [...tr.querySelectorAll(".mGpu:checked")].map(cb => parseInt(cb.dataset.gpu));
     const cards = Math.max(1, parseInt((tr.querySelector(".mCards") || {}).value) || 1);
     const workers = Math.max(0, parseInt((tr.querySelector(".mWorker") || {}).value) || 0);
     const conc = Math.max(0, parseInt((tr.querySelector(".mConc") || {}).value) || 0);
-    if(!enByModel[m] || !gpus.length || workers <= 0){
+    if(!en || !gpus.length || workers <= 0){
       // 显式撤销：不传空配置后端会保留旧值
       ttsModels[m] = {gpus: [], cards: 1, workers: 0, concurrency: 0};
       return;
