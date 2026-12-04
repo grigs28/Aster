@@ -45,7 +45,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.10.14"        # ImageHub 版本号（1.10.14：TTS 队列显示 运行/等待）
+APP_VERSION = "1.10.15"        # ImageHub 版本号（1.10.15：悬停提示写明模型与运行/等待）
 APP_BUILD = "2026-12-01"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 

@@ -1043,20 +1043,15 @@ async function refreshStatus(){
     }
     const tp = Object.entries(tg)
       .filter(([,v]) => (v.active||0) > 0 || (v.waiting||0) > 0)
-      .map(([k,v]) => (v.active||0) > 0
-        ? `${k} 运行中 ${v.active}`
-        : `${k} 等待 ${v.waiting}`);
+      .map(([k,v]) => `${k}：运行中 ${v.active||0} · 等待 ${v.waiting||0}`);
     if(tq && tq.targets){
       Object.entries(tq.targets).forEach(([k,v]) => {
-        if((v.active||0) > 0 || (v.waiting||0) > 0){
-          const a = v.active || 0, w = v.waiting || 0;
-          if(tq.hot === k) tp.push(`TTS ${k} 运${a} 等${w}`);
-          else {
-            const st = (tq.loading_total||0) > 0 ? "加载中"
-              : (a > 0 ? "等图像" : "排队");
-            tp.push(`TTS ${k} ${st} ${a}/${w}`);
-          }
-        }
+        const a = v.active || 0, w = v.waiting || 0;
+        if(!(a || w)) return;
+        const label = (tq.hot === k) ? "" :
+          ((tq.loading_total||0) > 0 ? "（加载中）"
+            : (a > 0 ? "（等图像）" : "（排队）"));
+        tp.push(`TTS ${k}${label}：运行 ${a} · 等待 ${w}`);
       });
     }
     qc.title = tp.length ? tp.join("\n") : "当前排队情况";
