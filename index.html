@@ -1136,18 +1136,28 @@ function render(job){
       <div style="padding:16px;color:#ff9a9a;font-size:14px">${(r.error||"失败").slice(0,300)}</div></div>`;
   }).join("");
   models.filter(k=>!doneKeys.has(k)).forEach(k=>{
-    html += `<div class="res"><div class="hd"><b>${LABEL[k]||k}</b>${badge("running")}</div>
-      <div style="padding:40px;text-align:center;color:#a9b3c6">排队/生成中…</div></div>`;
+    const stopped = job.status && job.status !== "running";
+    html += `<div class="res"><div class="hd"><b>${LABEL[k]||k}</b>${badge(stopped ? "err" : "running")}</div>
+      <div style="padding:40px;text-align:center;color:#a9b3c6">${stopped ? "未执行（任务已中断）" : "排队/生成中…"}</div></div>`;
   });
   box.innerHTML = html || '<div class="sub">尚未生成</div>';
 }
 
 async function poll(id, models){
   if(models && models.length) fpStart("生成对比", models.map(k=>LABEL[k]||k));
-  let shown = 0;
+  const finish = (msg) => { fpDone(msg);
+    try{ localStorage.removeItem("ih_running_job"); }catch(e){} };
+  let fails = 0;
   while(true){
-    const r = await fetch(`/api/jobs/${id}`);
-    if(!r.ok) break;
+    let r;
+    try{ r = await fetch(`/api/jobs/${id}`, {cache:"no-store"}); }
+    catch(e){ r = null; }
+    if(!r || !r.ok){
+      if(++fails >= 3){ finish("对比中断"); return; }
+      await new Promise(res=>setTimeout(res,2500));
+      continue;
+    }
+    fails = 0;
     const job = await r.json();
     render(job);
     if(models){
@@ -1158,9 +1168,12 @@ async function poll(id, models){
         fpSet(i, s === "ok" ? "ok" : s ? "err" : "run");
       }
     }
-    if(job.status === "done"){ loadHistory(); refreshStatus(); fpDone("对比完成");
-      try{ localStorage.removeItem("ih_running_job"); }catch(e){}
-      break; }
+    // 任何非 running 状态都要退出（含 interrupted/error），否则浮层会一直转
+    if(job.status && job.status !== "running"){
+      if(job.status === "done"){ loadHistory(); refreshStatus(); finish("对比完成"); }
+      else { finish(job.status === "interrupted" ? "对比被中断" : "对比结束"); }
+      return;
+    }
     await new Promise(res=>setTimeout(res,2500));
   }
 }
@@ -1174,8 +1187,8 @@ async function resumeRunningJob(){
     const r = await fetch(`/api/jobs/${saved.id}`, {cache:"no-store"});
     if(!r.ok){ localStorage.removeItem("ih_running_job"); return; }
     const job = await r.json();
-    if(job.status === "done"){
-      render(job);
+    if(job.status && job.status !== "running"){
+      render(job);                       // 已完成/被中断：展示结果，不再轮询
       localStorage.removeItem("ih_running_job");
       return;
     }
