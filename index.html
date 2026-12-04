@@ -836,6 +836,7 @@ async function loadModels(){
     return;
   }
   list.filter(m => m.enabled === false).forEach(m => selected.delete(m.key));
+  list = list.filter(m => m.enabled !== false);   // 设置中未启用的模型不显示
   if(!selectedInit){ list.filter(m => m.ready !== false && m.enabled !== false).forEach(m => selected.add(m.key)); selectedInit = true; }
   const box = document.getElementById("models");
   box.innerHTML = "";
