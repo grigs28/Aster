@@ -45,8 +45,9 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.10.10"        # ImageHub 版本号（1.10.10：ComfyUI 生成中也能显示）
+APP_VERSION = "1.10.11"        # ImageHub 版本号（1.10.11：供 model-status 面板的详情接口）
 APP_BUILD = "2026-12-01"
+_BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
 logger = logging.getLogger("imagehub")
 logging.basicConfig(level=logging.INFO)
@@ -4754,6 +4755,93 @@ async def api_status():
     payload["busy"] = _busy()
     payload["tts_queue"] = _gateway_queue_snapshot()
     return payload
+
+
+_jobs_stats_cache = {"ts": 0.0, "data": None}
+_jobs_stats_lock = threading.Lock()
+
+
+def _jobs_stats():
+    """全站任务统计（30s 缓存，面板轮询不打表）。"""
+    now = time.time()
+    with _jobs_stats_lock:
+        c = _jobs_stats_cache
+        if c["data"] is not None and now - c["ts"] < 30:
+            return c["data"]
+    st = {"total": 0, "done": 0, "interrupted": 0, "images": 0}
+    try:
+        conn = db(readonly=True)
+        try:
+            st["total"] = conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]
+            st["done"] = conn.execute(
+                "SELECT COUNT(*) FROM jobs WHERE status='done'").fetchone()[0]
+            st["interrupted"] = conn.execute(
+                "SELECT COUNT(*) FROM jobs WHERE status='interrupted'").fetchone()[0]
+            st["images"] = conn.execute(
+                "SELECT COUNT(*) FROM jobs, json_each(jobs.results) "
+                "WHERE json_extract(json_each.value,'$.status')='ok'").fetchone()[0]
+        finally:
+            conn.close()
+    except Exception:
+        logger.warning("任务统计查询失败", exc_info=True)
+    with _jobs_stats_lock:
+        _jobs_stats_cache.update(ts=now, data=st)
+    return st
+
+
+@app.get("/api/status/detail")
+def api_status_detail():
+    """供 /opt/vLLM/model-status 面板详情抽屉使用（HyperInkling 风格字段）。
+
+    结构对应该面板：model/version/boot/time、live{running,waiting,kv}、
+    counters{finished{stop,length},generated,prompt}、settings；完整原始数据
+    另放在 queue/tts_queue/backend 里，面板升级后可继续取用。
+    """
+    now = time.time()
+    with _cond:
+        direct = _state["loaded"]
+        comfy = _state["comfy_loaded"]
+        loaded = direct if (direct and _svc_alive_cached(direct)) else comfy
+        switching = _state["switching"]
+    q = _sched.snapshot() if _sched is not None else {}
+    targets = q.get("targets") or {}
+    img_running = sum(int(v.get("active") or 0) for v in targets.values())
+    img_waiting = int(q.get("waiting") or 0)
+    tq = _gateway_queue_snapshot() or {}
+    tt = tq.get("targets") or {}
+    tts_running = sum(int(v.get("active") or 0) for v in tt.values())
+    tts_waiting = sum(int(v.get("waiting") or 0) for v in tt.values())
+    st = _jobs_stats()
+    kv = 0.0
+    try:
+        gpus = api_gpu()
+        if gpus and gpus[0].get("total"):
+            kv = gpus[0].get("used", 0) / gpus[0]["total"]
+    except Exception:
+        kv = 0.0
+    return {
+        "model": "ImageHub" + (f" · {loaded}" if loaded else ""),
+        "version": APP_VERSION,
+        "boot": _BOOT_TS,
+        "time": now,
+        "max_model_len": 2048,            # 单边最大出图尺寸
+        "live": {"running": img_running, "waiting": img_waiting,
+                 "decode": 0, "prefill": 0, "kv": round(kv, 3),
+                 "acceptance": 0},
+        "counters": {"finished": {"stop": st.get("done", 0),
+                                  "length": st.get("interrupted", 0)},
+                     "generated": st.get("images", 0),
+                     "prompt": st.get("total", 0),
+                     "ttft_s": 0, "queue_s": 0, "itl_s": 0},
+        "settings": {"max_seqs": 1},      # 直连/ComfyUI 图像并发固定 1
+        "backend": _settings.get("backend", "comfy"),
+        "switching": switching,
+        "loaded": loaded,
+        "queue": q,
+        "tts": {"hot": tq.get("hot"), "loading": tq.get("loading_total", 0),
+                "running": tts_running, "waiting": tts_waiting},
+        "tts_queue": tq,
+    }
 
 
 @app.get("/api/history")

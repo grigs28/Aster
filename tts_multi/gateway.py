@@ -115,6 +115,9 @@ def _sched_params():
         return 500, 600, 300
 
 
+GATEWAY_VERSION = "1.0.0"     # 网关自身版本（与 ImageHub 版本独立）
+_BOOT_TS = time.time()        # 进程启动时间（面板显示运行时长）
+
 _resident = {"model": None}   # 当前驻留模型（内存快照，hot_fn 只读这里，不做网络探测）
 _drain_until = [0.0]
 _dbg_last = {}
@@ -763,6 +766,88 @@ def queue():
     snap["loading"] = loading
     snap["loading_total"] = sum(loading.values())
     return snap
+
+
+@app.get("/v1/models")
+def v1_models():
+    """OpenAI 兼容模型列表（model-status 面板用 /v1/models 探活）。"""
+    return {"object": "list",
+            "data": [{"id": m, "object": "model", "owned_by": "tts-multi"}
+                     for m in WORKERS]}
+
+
+_tts_stats_cache = {"ts": 0.0, "data": None}
+_tts_stats_lock = threading.Lock()
+
+
+def _tts_stats():
+    """任务统计（30s 缓存，面板轮询不打表）。"""
+    now = time.time()
+    with _tts_stats_lock:
+        c = _tts_stats_cache
+        if c["data"] is not None and now - c["ts"] < 30:
+            return c["data"]
+    st = {"total": 0, "done": 0, "interrupted": 0, "chars": 0}
+    try:
+        with _tts_db() as con:
+            row = con.execute(
+                "SELECT COUNT(*), "
+                "SUM(CASE WHEN status='done' THEN 1 ELSE 0 END), "
+                "SUM(CASE WHEN status='interrupted' THEN 1 ELSE 0 END), "
+                "SUM(chars) FROM tts_jobs").fetchone()
+        st = {"total": int(row[0] or 0), "done": int(row[1] or 0),
+              "interrupted": int(row[2] or 0), "chars": int(row[3] or 0)}
+    except Exception:
+        pass
+    with _tts_stats_lock:
+        _tts_stats_cache.update(ts=now, data=st)
+    return st
+
+
+@app.get("/api/status/detail")
+def status_detail():
+    """供 /opt/vLLM/model-status 面板的详情抽屉使用（字段与 ImageHub 一致）。"""
+    now = time.time()
+    snap = _sched.snapshot()
+    targets = snap.get("targets") or {}
+    running = sum(int(v.get("active") or 0) for v in targets.values())
+    waiting = sum(int(v.get("waiting") or 0) for v in targets.values())
+    st = _tts_stats()
+    hot = _resident["model"]
+    kv = 0.0
+    try:
+        gpus = _pool(hot)[0]["gpus"] if hot and _pool(hot) else []
+        if not gpus:
+            for m in WORKERS:
+                if _pool(m):
+                    gpus = _pool(m)[0]["gpus"]
+                    break
+        if gpus:
+            free = _free_mem_for(gpus)
+            total = _gpu_total(gpus[0])
+            if free is not None and total:
+                kv = (total - free) / total
+    except Exception:
+        kv = 0.0
+    return {
+        "model": "TTS 网关" + (f" · {hot}" if hot else ""),
+        "version": GATEWAY_VERSION,
+        "boot": _BOOT_TS,
+        "time": now,
+        "max_model_len": 20000,          # 单请求最大字符数
+        "live": {"running": running, "waiting": waiting,
+                 "decode": 0, "prefill": 0, "kv": round(kv, 3),
+                 "acceptance": 0},
+        "counters": {"finished": {"stop": st.get("done", 0),
+                                  "length": st.get("interrupted", 0)},
+                     "generated": st.get("chars", 0),
+                     "prompt": st.get("total", 0),
+                     "ttft_s": 0, "queue_s": 0, "itl_s": 0},
+        "settings": {"max_seqs": sum(len(_pool(m)) for m in WORKERS)},
+        "resident": hot,
+        "workers": {m: len(_alive_workers(m)) for m in WORKERS},
+        "queue": snap,
+    }
 
 
 @app.get("/api/models", dependencies=[Depends(require_key)])

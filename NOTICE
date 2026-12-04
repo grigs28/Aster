@@ -1,5 +1,12 @@
 ImageHub
 
+2026-12-04  v1.10.11 供 /opt/vLLM/model-status 状态面板接入：
+- ImageHub 新增 GET /api/status/detail（HyperInkling 风格：model/version/boot/time、
+  live{running,waiting,kv=GPU0 显存占用率}、counters 由 jobs 表统计成功/中断/图片数，
+  30s 缓存；附 queue/tts/backend 原始数据），并新增 _BOOT_TS 供面板显示运行时长。
+- TTS 网关新增 GET /v1/models（面板用 /v1/models 探活）与 GET /api/status/detail
+  （同一结构：运行/排队、任务 done/interrupted、累计字符、驻留模型、worker 数）。
+两个 detail 均无需鉴权（与 /api/status、/health 同级别），面板 detail 拉取不带 Key。
 2026-12-04  v1.10.10 /api/status 新增 img_running：ComfyUI 路径不经过 active 计数，
 状态条在 ComfyUI 生成期间一直显示「已加载」。现改为 active/switching/待办/ComfyUI 锁
 任一为真即显示「图像 生成中 · 模型名」。
