@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>ImageHub · 文生图对比</title>
+<title>ImageHub</title>
 <style>
   :root{
     --bg:#0b0d12; --panel:#141821; --panel2:#1b2130; --line:#2d3445;
@@ -224,7 +224,7 @@
       <circle cx="7.5" cy="24.5" r="1.6" fill="#fff" opacity=".65"/>
     </svg>
   </span>
-  <h1>ImageHub · 文生图</h1>
+  <h1>ImageHub · 图像与语音</h1>
   <span class="ver" id="appVersion"></span>
   <span id="queueChip" class="gpuTag" style="margin-top:0" title="当前排队情况">队列：空闲</span>
   <span class="gpubar" id="gpubar"></span>
@@ -249,7 +249,7 @@
 <main>
 <div class="page" data-page="work">
   <div class="panel" id="overview">
-    <h2>ImageHub · 文生图与图片编辑平台</h2>
+    <h2>ImageHub · 文生图 · 图片编辑 · 语音合成</h2>
     <div class="sub" style="line-height:1.8">
       一个页面 + 一套 API，统一调度 <b>5 个开源图像模型</b>：MiniMax H3-Image、Qwen-Image-2.1（原版 / 无限制）、
       Z-Image-Turbo、MOSS-Image，外加 <b>Qwen-Image-Edit-2511</b> 做图片编辑。<br>
@@ -1147,8 +1147,32 @@ async function poll(id, models){
         else if(i === res.length) fpSet(i, "run");
       }
     }
-    if(job.status === "done"){ loadHistory(); refreshStatus(); fpDone("对比完成"); break; }
+    if(job.status === "done"){ loadHistory(); refreshStatus(); fpDone("对比完成");
+      try{ localStorage.removeItem("ih_running_job"); }catch(e){}
+      break; }
     await new Promise(res=>setTimeout(res,2500));
+  }
+}
+
+// 页面刷新/重新打开后，自动接上仍在服务端执行的对比任务
+async function resumeRunningJob(){
+  let saved = null;
+  try{ saved = JSON.parse(localStorage.getItem("ih_running_job") || "null"); }catch(e){}
+  if(!saved || !saved.id) return;
+  try{
+    const r = await fetch(`/api/jobs/${saved.id}`, {cache:"no-store"});
+    if(!r.ok){ localStorage.removeItem("ih_running_job"); return; }
+    const job = await r.json();
+    if(job.status === "done"){
+      render(job);
+      localStorage.removeItem("ih_running_job");
+      return;
+    }
+    const st = document.getElementById("status");
+    if(st) st.textContent = "正在执行（刷新/切换页面不影响，自动接续）…";
+    poll(saved.id, saved.models || job.models || []);
+  }catch(e){
+    localStorage.removeItem("ih_running_job");
   }
 }
 
@@ -1178,6 +1202,8 @@ document.getElementById("go").onclick = async () => {
     });
     const data = await r.json();
     if(!r.ok) throw new Error(data.detail || "提交失败");
+    try{ localStorage.setItem("ih_running_job",
+      JSON.stringify({id: data.job_id, models: [...selected], ts: Date.now()})); }catch(e){}
     await poll(data.job_id, [...selected]);
     document.getElementById("status").textContent = "完成";
     showToast("对比完成", "ok");
@@ -2709,6 +2735,7 @@ refreshModelChips();
 loadModels();
 loadSettings();
 loadProjects();
+resumeRunningJob();   // 刷新/切页后重新挂接正在执行的对比任务
 // 定时刷新历史（其他客户端/API 生成的图也能自动出现）
 function pollWhenVisible(fn, ms){
   setInterval(()=>{ if(!document.hidden) fn(); }, ms);

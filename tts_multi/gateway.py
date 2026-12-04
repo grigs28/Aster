@@ -115,6 +115,7 @@ def _sched_params():
 
 
 _resident = {"model": None}   # 当前驻留模型（内存快照，hot_fn 只读这里，不做网络探测）
+_drain_until = [0.0]          # 图像优先窗口：期间等待中的 TTS 请求立即 503，避免环等待
 BFF_STATUS = os.environ.get("IMAGEHUB_BFF", "https://127.0.0.1:5569") + "/api/status"
 BFF_CA = os.environ.get("IMAGEHUB_CA", "/etc/imagehub/tls/imagehub.crt")
 
@@ -239,6 +240,8 @@ def _service_ready(model):
             # 互斥：等 BFF 图像任务跑完再切换（等不到返回 False → 503）
             deadline = time.time() + 600
             while _bff_image_busy():
+                if time.time() < _drain_until[0]:
+                    return False          # 图像优先：立即让位，避免与 BFF 环等待
                 if time.time() > deadline:
                     return False
                 time.sleep(2)
@@ -594,6 +597,14 @@ def models():
                         for w in pool],
         }
     return {"ok": True, "api_port": API_PORT, "models": out}
+
+
+@app.post("/api/drain", dependencies=[Depends(require_admin)])
+def drain(req: dict | None = None):
+    """图像优先：通知网关在窗口期内让等待中的 TTS 请求让位（503），由图像先跑。"""
+    secs = int((req or {}).get("seconds") or 300)
+    _drain_until[0] = time.time() + max(10, min(3600, secs))
+    return {"ok": True, "until": _drain_until[0]}
 
 
 @app.post("/api/load", dependencies=[Depends(require_admin)])

@@ -44,7 +44,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.9.81"         # ImageHub 版本号（1.9.81：h3 启动等显存释放）
+APP_VERSION = "1.9.82"         # ImageHub 版本号（1.9.82：对比任务刷新续接 + 改名）
 APP_BUILD = "2026-12-01"
 
 logger = logging.getLogger("imagehub")
@@ -1366,6 +1366,21 @@ def _gateway_unload_all():
         logger.warning(f"网关模型卸载失败（忽略继续图像加载）: {e}")
 
 
+def _gateway_drain(seconds=300):
+    """图像优先：通知网关让等待中的 TTS 请求让位，避免与 _gateway_idle 环等待。"""
+    gw = os.environ.get("TTS_GATEWAY_URL", "http://127.0.0.1:5576")
+    key = os.environ.get("TTS_GATEWAY_KEY", "")
+    try:
+        rq = urllib.request.Request(
+            f"{gw}/api/drain", data=json.dumps({"seconds": seconds}).encode(),
+            method="POST",
+            headers={"Content-Type": "application/json", "X-Api-Key": key})
+        with urllib.request.urlopen(rq, timeout=10) as r:
+            r.read()
+    except Exception as e:
+        logger.warning(f"网关 drain 通知失败（忽略）: {e}")
+
+
 def _tts_release_for_image(timeout=900):
     """图像请求入口：等 TTS 生成结束，停掉整个 TTS 服务，再让图像加载。"""
     if not _arbiter_acquire(timeout):
@@ -1387,10 +1402,13 @@ def _tts_release_for_image(timeout=900):
                     _tts_json("/health", timeout=2, port=w["port"])
                     for w in TTS_WORKERS):
                 _tts_stop()
-            # 互斥：等网关（tts_multi）在途任务跑完，再把它的模型也全卸
+            # 互斥：先通知网关让位（否则两边互相等），再等在途任务结束并全卸
+            _gateway_drain(timeout)
+            gw_deadline = time.time() + 45
             while not _gateway_idle():
-                if time.time() > deadline:
-                    raise RuntimeError("等待网关 TTS 任务结束超时")
+                if time.time() > gw_deadline:
+                    logger.warning("等待网关 TTS 让位超时，继续按图像优先处理")
+                    break
                 time.sleep(2)
             _gateway_unload_all()
             with _cond:
