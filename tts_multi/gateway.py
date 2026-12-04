@@ -272,15 +272,14 @@ def _service_ready(model):
                 _resident["model"] = model
                 return True
             # 互斥：等 BFF 图像任务跑完再切换（状态不可达 → fail-closed）
+            # 图像优先窗口（drain）内保持等待而不是失败：图像批次结束后自然放行
             deadline = time.time() + 600
             while True:
                 busy = _bff_image_busy()
                 if busy is None:
                     return False           # BFF 不可达：不冒险驱逐图像后端
-                if not busy:
-                    break
-                if time.time() < _drain_until[0]:
-                    return False          # 图像优先：立即让位，避免与 BFF 环等待
+                if not busy and time.time() >= _drain_until[0]:
+                    break                  # 图像空闲且 drain 窗口已过
                 if time.time() > deadline:
                     return False
                 time.sleep(2)

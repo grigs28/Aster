@@ -44,7 +44,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.9.91"         # ImageHub 版本号（1.9.91：对比请求去重与上限）
+APP_VERSION = "1.9.92"         # ImageHub 版本号（1.9.92：图像批次期间 TTS 等待而非 503）
 APP_BUILD = "2026-12-01"
 
 logger = logging.getLogger("imagehub")
@@ -1403,12 +1403,14 @@ def _tts_release_for_image(timeout=900):
                     for w in TTS_WORKERS):
                 _tts_stop()
             # 互斥：先通知网关让位（等待中的 TTS 立刻 503），再等真正的在途生成结束并全卸。
-            # drain 保证不会再有新请求被放行，因此这里的等待被在途生成时间界定；
-            # 超时则放弃本次图像请求（fail-closed），绝不在 TTS 仍在生成时强卸。
-            _gateway_drain(timeout)
+            # drain 窗口：告诉网关「图像优先」，等待中的 TTS 请求保持等待（不失败），
+            # 待图像批次结束后自然放行；BFF 这边最多等 20s，之后按图像优先继续。
+            _gateway_drain(120)
+            gw_deadline = time.time() + 20
             while not _gateway_idle():
-                if time.time() > deadline:
-                    raise RuntimeError("等待 TTS 在途生成结束超时")
+                if time.time() > gw_deadline:
+                    logger.info("网关 TTS 让位等待 20s 未完成，按图像优先继续")
+                    break
                 time.sleep(2)
             _gateway_unload_all()
             with _cond:
