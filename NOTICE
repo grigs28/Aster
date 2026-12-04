@@ -1,5 +1,9 @@
 ImageHub
 
+2026-12-04  v1.10.12 安全加固（审查项）：网关新增的 /api/status/detail 与 /v1/models 原先
+完全免鉴权，局域网可直接读取队列、任务统计、worker 与显存信息。改为「本机直通、远程须带
+有效 API Key」：127.0.0.1/::1 免鉴权（model-status 面板在同机回环调用），其余来源必须
+携带 X-Api-Key/Authorization 且与 GATEWAY_KEY 或 ImageHub Key 匹配，否则 401。
 2026-12-04  v1.10.11 供 /opt/vLLM/model-status 状态面板接入：
 - ImageHub 新增 GET /api/status/detail（HyperInkling 风格：model/version/boot/time、
   live{running,waiting,kv=GPU0 显存占用率}、counters 由 jobs 表统计成功/中断/图片数，

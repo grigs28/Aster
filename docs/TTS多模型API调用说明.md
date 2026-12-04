@@ -78,7 +78,7 @@ curl http://127.0.0.1:5576/api/models
 
 返回每个 worker 的运行/加载状态、显存占用。
 
-OpenAI 兼容模型列表（无需鉴权，供 model-status 等面板探活）：
+OpenAI 兼容模型列表（供 model-status 等面板探活；本机直通，远程需带 API Key）：
 
 ```bash
 curl http://127.0.0.1:5576/v1/models
@@ -91,7 +91,8 @@ curl http://127.0.0.1:5576/v1/models
 curl http://127.0.0.1:5576/api/status/detail
 ```
 
-无需鉴权，字段与 ImageHub `/api/status/detail` 一致：`model`（含驻留模型）、`version`、
+本机（127.0.0.1/::1）免鉴权；远程调用须带 `X-Api-Key`（或 `Authorization: Bearer`）。
+字段与 ImageHub `/api/status/detail` 一致：`model`（含驻留模型）、`version`、
 `boot`/`time`、`live.running/waiting/kv`（运行、排队、GPU 显存占用率）、
 `counters.finished.stop/length`（任务 done/interrupted）、`generated`（累计字符）、
 `prompt`（累计请求）、`workers`、`queue`（完整队列快照）。统计 30s 缓存。
