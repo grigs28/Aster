@@ -45,7 +45,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.10.8"         # ImageHub 版本号（1.10.8：顶部 TTS 状态改读网关）
+APP_VERSION = "1.10.9"         # ImageHub 版本号（1.10.9：生成一开始就更新底座模型状态）
 APP_BUILD = "2026-12-01"
 
 logger = logging.getLogger("imagehub")
@@ -2215,6 +2215,10 @@ def _run_comfy(model_key, prompt, w, h, seed):
         if not ensure_comfy():
             return {"model": model_key, "status": "error", "error": "ComfyUI 未就绪", "duration": 0}
         _comfy_prepare(model_key)
+        with _cond:
+            # 开始生成就如实显示当前模型；原来只在生成成功后更新，
+            # 生成期间状态条仍显示上一个模型（如已加载 flux2klein 却已在跑 nemotron）
+            _state["comfy_loaded"] = model_key
         _apply_comfy_devices(model_key)        # 按设置分配 DiT/文本编码器到 GPU
         builder = WF_BUILDERS.get(model_key)
         if not builder:
@@ -3000,6 +3004,8 @@ def _design_generate_impl(prompt, control_b64, control_type, strength, w, h, see
         if not ensure_comfy():
             raise HTTPException(503, "ComfyUI 未就绪（ControlNet 目前依赖 ComfyUI 后端）")
         _comfy_prepare("qwen")
+        with _cond:
+            _state["comfy_loaded"] = "qwen"    # 设计走 qwen 底座的 ControlNet
         _apply_comfy_devices("qwen")           # 按设置分配 GPU
         wf = wf_qwen_cn(name, control_type, strength, prompt, w, h,
                         seed if seed is not None else 42, mask_name)
