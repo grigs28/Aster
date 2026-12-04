@@ -658,7 +658,7 @@ def health():
     with _loading_lock:
         loading = {m: {"n": v["n"], "age_s": round(now - v["since"], 1)}
                    for m, v in _loading.items() if v.get("n", 0) > 0}
-    return {"ok": True, "resident": _resident["model"],
+    return {"ok": True, "resident": _resident["model"], "loading_format": 2,
             "loading": loading, "loading_total": sum(v["n"] for v in loading.values()),
             "workers": {m: len(_alive_workers(m)) for m in WORKERS}}
 

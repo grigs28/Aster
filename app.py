@@ -44,7 +44,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.10.0"         # ImageHub 版本号（1.10.0：历史缩略图文案两行；99 后进位次版本）
+APP_VERSION = "1.10.1"         # ImageHub 版本号（1.10.1：网关探测拆分与格式兼容）
 APP_BUILD = "2026-12-01"
 
 logger = logging.getLogger("imagehub")
@@ -1341,36 +1341,50 @@ def _tts_end_request():
 def _gateway_idle(timeout=10):
     """tts_multi 网关是否没有在途任务。
 
+    - 队列不可达 → 空闲（此时卸载同样无法送达，不会造成破坏；避免图像被依赖故障拖垮）
     - active=0 → 空闲
-    - 有「新鲜」的 loading（worker 启动中，<600s）→ 忙（fail-closed，防误判卸掉加载中的 worker）
+    - 队列已确认 active>0 但健康接口异常 → 忙（fail-closed，无法确认是否真在生成）
+    - 有「新鲜」的 loading（worker 启动中，<600s）→ 忙
     - 有存活 worker 且 active>0 → 真的在生成 → 忙
     - active>0 但 worker 全未加载且无 loading → 只是「等图像」的排队，视为空闲
-    - 网关接口异常 → 忙（fail-closed，无法确认是否有生成）
     """
     gw = os.environ.get("TTS_GATEWAY_URL", "http://127.0.0.1:5576")
     key = os.environ.get("TTS_GATEWAY_KEY", "")
+    # ① 队列探测：不可达按空闲（依赖故障不升级为图像全拒）
     try:
         rq = urllib.request.Request(f"{gw}/api/queue", headers={"X-Api-Key": key})
         with urllib.request.urlopen(rq, timeout=timeout) as r:
             d = json.loads(r.read())
-        active = sum(int(t.get("active") or 0)
-                     for t in d.get("targets", {}).values())
-        if active == 0:
-            return True
+    except Exception as e:
+        logger.warning(f"网关队列不可达，按空闲处理: {e}")
+        return True
+    active = sum(int(t.get("active") or 0)
+                 for t in d.get("targets", {}).values())
+    if active == 0:
+        return True
+    # ② 健康探测：queue 已确认有 active，这里失败无法判断，按忙处理
+    try:
         rq2 = urllib.request.Request(f"{gw}/health")
         with urllib.request.urlopen(rq2, timeout=timeout) as r:
             h = json.loads(r.read())
-        # 只把「新鲜」的加载算作忙：卡死/超龄的加载不放任其无限期挡住图像
-        loads = h.get("loading") or {}
-        fresh = any(float(v.get("age_s") or 0) < 600 for v in loads.values())
-        if fresh:
-            return False                   # 有 worker 正在启动/加载（且未超时）
-        workers = int(sum((h.get("workers") or {}).values()))
-        return workers == 0                # 全在等图像：视为空闲
     except Exception as e:
-        # 队列已确认 active>0 但健康接口异常：无法判断是否真在生成，按忙处理（fail-closed）
-        logger.warning(f"网关健康检查失败，按忙处理: {e}")
+        logger.warning(f"网关健康检查失败（active={active}），按忙处理: {e}")
         return False
+    # 只把「新鲜」的加载算作忙；兼容两种格式（dict 带 age_s / 旧整数）
+    loads = h.get("loading") or {}
+    fresh = False
+    if loads:
+        for v in loads.values():
+            age = float(v.get("age_s") or 0) if isinstance(v, dict) else 0.0
+            if age < 600:
+                fresh = True
+                break
+    elif int(h.get("loading_total") or 0) > 0:
+        fresh = True                       # 旧格式仅有总数：保守按忙
+    if fresh:
+        return False
+    workers = int(sum((h.get("workers") or {}).values()))
+    return workers == 0                    # 全在等图像：视为空闲
 
 
 def _gateway_unload_all():
