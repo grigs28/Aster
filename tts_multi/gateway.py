@@ -243,8 +243,13 @@ def _service_ready(model):
                     return False
                 time.sleep(2)
             if model in BFF_MANAGED:
-                # BFF 托管：/load 会停图像后端（ComfyUI/直连）腾显存并加载，
-                # 网关按显存 gate 会与它互相等待，故直接交给 proxy。
+                # BFF 托管：/load 会停图像后端（ComfyUI/直连）腾显存并加载。
+                # 网关仍需先卸载自己的其他模型（否则与 BFF 加载互相挤爆显存）；
+                # 但不等显存 gate——ComfyUI 的占用只有 BFF 能释放，等了会死锁。
+                for other in WORKERS:
+                    if other != model and _alive_workers(other):
+                        _unload_model(other, hard=True)
+                _resident["model"] = None
                 ok = _ensure_model(model)
                 if ok:
                     _resident["model"] = model
@@ -514,7 +519,23 @@ def _kill_port(port):
                 pass
 
 
+def _bff_tts_unload():
+    """让 BFF 停掉其自管的 Qwen3-TTS 服务（释放在 GPU0 的显存）。"""
+    key = os.environ.get("QWEN_TTS_ADMIN_KEY", "")
+    if not key:
+        return
+    bff = os.environ.get("IMAGEHUB_BFF", "https://127.0.0.1:5569")
+    ca = os.environ.get("IMAGEHUB_CA", "/etc/imagehub/tls/imagehub.crt")
+    try:
+        requests.post(bff + "/api/tts/unload", json={}, timeout=120,
+                      headers={"Authorization": f"Bearer {key}"}, verify=ca)
+    except Exception:
+        pass
+
+
 def _unload_model(model, hard=False):
+    if model == "qwen3-tts":
+        _bff_tts_unload()            # BFF 自管的 tts_service 必须先停，否则显存不释放
     for w in _pool(model):
         if _alive_port(w["port"]):
             try:

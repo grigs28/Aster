@@ -1,5 +1,8 @@
 ImageHub
 
+2026-12-04  v1.9.74 BFF_MANAGED（qwen3-tts）显存互斥双向补全：加载前先硬卸其他网关模型；
+卸载 qwen3-tts 时调 BFF /api/tts/unload 停 tts_service（否则其 12G 驻留导致后续模型加载失败）。
+实测 qwen3-tts 12.9s → moss15 17.4s → qwen3-tts 11.4s 全部 200。
 2026-12-04  v1.9.73 「选择模型」区隐藏设置中未启用的模型（启用管理仍走设置页模型表）。
 2026-12-04  v1.9.72 修复 qwen3-tts 加载死锁：ComfyUI 常驻占 GPU0 12G，网关等空闲显存、
 BFF 要等网关调 /load 才停 ComfyUI；qwen3-tts 改 BFF_MANAGED，网关跳过显存门控直接交 proxy，
