@@ -211,6 +211,29 @@ curl https://192.168.0.70:5569/api/status
 # {"loaded":"h3","active":0,"switching":false}
 ```
 
+### 状态详情（供监控面板）
+
+`GET /api/status/detail`：无需鉴权（与 `/api/status` 同级），字段对齐 `/opt/vLLM/model-status`
+面板的详情抽屉：
+
+| 字段 | 含义 |
+|------|------|
+| `model` / `version` / `boot` / `time` | 名称（含当前模型）、版本、进程启动时间、当前时间 |
+| `live.running` / `live.waiting` | 图像队列当前运行数 / 等待数 |
+| `live.kv` | GPU0 显存占用率（0~1） |
+| `counters.finished.stop` / `length` | 历史任务成功数 / 中断数 |
+| `counters.generated` / `prompt` | 累计生成图片数 / 累计请求数（30s 缓存） |
+| `backend` / `switching` / `loaded` | 当前后端（direct/comfy）、是否切换中、当前模型 |
+| `queue` / `tts_queue` | 图像队列与 TTS 网关队列的完整快照 |
+| `tts` | 网关驻留模型、加载中数量、语音运行/等待数 |
+
+TTS 网关（`http://<host>:5576`）对应两个接口：
+
+```bash
+curl http://192.168.0.70:5576/v1/models          # OpenAI 兼容模型列表（面板探活用）
+curl http://192.168.0.70:5576/api/status/detail  # 同一结构：运行/排队、任务 done/interrupted、累计字符、驻留模型、worker 数
+```
+
 ## 六、调度行为（重要）
 
 - 每个请求进入统一队列，目标分为 `direct:<模型>`、`comfy:<模型>`、`tts`。

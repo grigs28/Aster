@@ -78,6 +78,24 @@ curl http://127.0.0.1:5576/api/models
 
 返回每个 worker 的运行/加载状态、显存占用。
 
+OpenAI 兼容模型列表（无需鉴权，供 model-status 等面板探活）：
+
+```bash
+curl http://127.0.0.1:5576/v1/models
+# {"object":"list","data":[{"id":"cosyvoice3","object":"model","owned_by":"tts-multi"},...]}
+```
+
+### 3.2.1 状态详情（供监控面板）
+
+```bash
+curl http://127.0.0.1:5576/api/status/detail
+```
+
+无需鉴权，字段与 ImageHub `/api/status/detail` 一致：`model`（含驻留模型）、`version`、
+`boot`/`time`、`live.running/waiting/kv`（运行、排队、GPU 显存占用率）、
+`counters.finished.stop/length`（任务 done/interrupted）、`generated`（累计字符）、
+`prompt`（累计请求）、`workers`、`queue`（完整队列快照）。统计 30s 缓存。
+
 ### 3.3 加载模型（按参数）
 
 ```bash

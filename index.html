@@ -518,6 +518,13 @@ client = OpenAI(base_url="https://192.168.0.70:5569/v1", api_key="ih-...",
                 http_client=httpx.Client(verify="imagehub.crt"))
 r = client.images.generate(model="qwen", prompt="水彩橘猫", size="1024x1024",
                            response_format="b64_json")</pre>
+      <h3>状态与监控</h3>
+      <div class="sub">
+        <code>GET /api/status</code>：加载模型、活动数、图像队列与 TTS 状态；
+        <code>GET /api/queue</code>：图像队列明细（各目标 运行/等待）；
+        <code>GET /api/status/detail</code>：结构化状态详情（供 /opt/vLLM/model-status 监控面板），
+        含运行/排队、任务成功/中断数、累计图片数、GPU0 显存占用率，30s 统计缓存。
+      </div>
     </div>
 
     <div class="api-pane" data-api-pane="edit" style="display:none">
@@ -570,7 +577,9 @@ curl --cacert imagehub.crt https://192.168.0.70:5569/api/jobs/ab12cd34<button cl
   -H "X-Api-Key: ih-..." -H "Content-Type: application/json" \
   -d '{"model":"moss15","text":"你好，四十八千赫兹立体声。","language":"zh"}' -o out.wav<button class="copybtn" onclick="copyCode('api-gw-curl', this)">复制</button></div>
       <div class="sub">设计音色：<code>POST /api/voices/design</code>（description + text），支持 qwen3-tts / cosyvoice3 / moss-vg，其余模型自动走 <code>tts_fallback</code> 兜底（响应头 <code>X-Model-Used</code> 标注实际模型）。
-        模型列表与状态：<code>GET /api/models</code>（含 design / sample_rate / api_port）；队列观测：<code>GET /api/queue</code>。</div>
+        模型列表与状态：<code>GET /api/models</code>（含 design / sample_rate / api_port）；
+        OpenAI 兼容模型列表：<code>GET /v1/models</code>；队列观测：<code>GET /api/queue</code>；
+        状态详情（监控面板）：<code>GET /api/status/detail</code>（运行/排队、任务 done/interrupted、驻留模型、worker 数）。</div>
       <h3>POST /v1/audio/speech（OpenAI 兼容）</h3>
       <div class="sub">CustomVoice 预设音色。返回 <code>audio/wav</code>（24kHz 单声道）。TTS 与图像模型不共存，首次加载三个 1.7B 约 4 秒。</div>
       <div class="codebox" id="api-tts-curl">curl --cacert imagehub.crt \
