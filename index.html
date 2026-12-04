@@ -1034,7 +1034,7 @@ async function refreshStatus(){
           tp.push(`TTS ${k} ${tq.hot ? "运行" : "排队"} ${(v.active||0)+(v.waiting||0)}`);
       });
     }
-    qc.title = tp.length ? tp.join(" · ") : "当前排队情况";
+    qc.title = tp.length ? tp.join("\n") : "当前排队情况";
   }
   const qi = document.getElementById("queueInfo");
   if(qi){
