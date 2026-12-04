@@ -212,6 +212,10 @@ def _ensure_worker(model):
     return pool[0]
 
 
+# 由 BFF 托管的模型：显存/进程由 BFF 负责（它会停图像后端腾卡），网关不做显存门控
+BFF_MANAGED = {"qwen3-tts"}
+
+
 def _service_ready(model):
     """admit 放行后调用：确保目标模型已加载。
 
@@ -238,6 +242,13 @@ def _service_ready(model):
                 if time.time() > deadline:
                     return False
                 time.sleep(2)
+            if model in BFF_MANAGED:
+                # BFF 托管：/load 会停图像后端（ComfyUI/直连）腾显存并加载，
+                # 网关按显存 gate 会与它互相等待，故直接交给 proxy。
+                ok = _ensure_model(model)
+                if ok:
+                    _resident["model"] = model
+                return ok
             gpus = pool[0]["gpus"]
             if _free_mem_for(gpus) is None:
                 return False                 # 显存未知，不清 GPU

@@ -1,5 +1,8 @@
 ImageHub
 
+2026-12-04  v1.9.72 修复 qwen3-tts 加载死锁：ComfyUI 常驻占 GPU0 12G，网关等空闲显存、
+BFF 要等网关调 /load 才停 ComfyUI；qwen3-tts 改 BFF_MANAGED，网关跳过显存门控直接交 proxy，
+由 BFF 停图像后端腾卡再加载。实测 12.9s 完成。
 2026-12-04  v1.9.71 顶部条原 gpubar 显示改为「GPU0 0%[进度条]」（GPU 利用率 + 原 .bar 样式，
 >85% 变红），hover 显示利用率/显存/功耗/温度；tooltip 右对齐防溢出；移除重复的 gpu0Chip。
 2026-12-04  v1.9.70 顶部条 GPU 显示为「GPU0 0%[进度条] GPU1 97%[…]」（实时 GPU 利用率
