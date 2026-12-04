@@ -44,7 +44,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.9.86"         # ImageHub 版本号（1.9.86：队列 chip 紧凑格式 运行/等待）
+APP_VERSION = "1.9.87"         # ImageHub 版本号（1.9.87：TTS 进场释放图像后端 + 整池显存门控）
 APP_BUILD = "2026-12-01"
 
 logger = logging.getLogger("imagehub")
@@ -4570,6 +4570,33 @@ def _busy():
         active or switching or image_pending or running_job or dq_running or dq_queued
         or _comfy_lock.locked() or tts_busy or switch_waiting or queue_waiting
     )
+
+
+@app.post("/api/image/release")
+def api_image_release(request: Request):
+    """TTS 进场前释放图像后端（停 ComfyUI + 直连服务），由网关在显存不足时调用。"""
+    _require_admin(request)
+    stopped = []
+    for k in SERVICES:
+        try:
+            stop_service(k)
+            stopped.append(k)
+        except Exception:
+            pass
+    try:
+        _stop_comfy()
+        stopped.append("comfyui")
+    except Exception:
+        pass
+    with _cond:
+        _state["loaded"] = None
+        _state["comfy_loaded"] = None
+    try:
+        _save_state(None)
+    except Exception:
+        pass
+    logger.info(f"TTS 请求释放图像后端: {stopped}")
+    return {"ok": True, "stopped": stopped}
 
 
 @app.get("/api/queue")

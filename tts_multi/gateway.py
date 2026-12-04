@@ -144,6 +144,10 @@ TIMEOUT = {"health": 5, "load": 900, "speak": 3600, "voices": 120, "train": 600}
 MODEL_MEM = {"cosyvoice3": 6000, "indextts2": 11000, "moss": 16000,
              "moss-vg": 17000, "moss15": 19000, "moss15-8b": 14000,
              "qwen3-tts": 18000}
+# 单个 worker 的实测占用估算（用于多 worker 池的显存门控）
+WORKER_MEM = {"cosyvoice3": 4000, "indextts2": 8500, "moss": 14500,
+              "moss-vg": 16000, "moss15": 18000, "moss15-8b": 14000,
+              "qwen3-tts": 18000}
 # 输出采样率（moss15 原生 48kHz 立体声，其余 24kHz）
 MODEL_SR = {"moss15": 48000}
 API_PORT = 5576          # 对外统一入口（main 启动参数覆盖）
@@ -217,6 +221,20 @@ def _ensure_worker(model):
 BFF_MANAGED = {"qwen3-tts"}
 
 
+def _bff_release_image_backends():
+    """让 BFF 停掉图像后端（ComfyUI/直连），释放其常驻显存。"""
+    key = os.environ.get("QWEN_TTS_ADMIN_KEY", "")
+    if not key:
+        return
+    bff = os.environ.get("IMAGEHUB_BFF", "https://127.0.0.1:5569")
+    ca = os.environ.get("IMAGEHUB_CA", "/etc/imagehub/tls/imagehub.crt")
+    try:
+        requests.post(bff + "/api/image/release", json={}, timeout=120,
+                      headers={"Authorization": f"Bearer {key}"}, verify=ca)
+    except Exception:
+        pass
+
+
 def _service_ready(model):
     """admit 放行后调用：确保目标模型已加载。
 
@@ -232,6 +250,11 @@ def _service_ready(model):
     if not pool:
         return False
     need = MODEL_MEM.get(model, 8000)
+    # 多 worker 池：按整池估算（每 worker 实测占用 × 数量 + 余量），
+    # 否则 5 个 cosyvoice3 worker（~18.5G）会被按单实例 6G 放行 → 逐个 OOM
+    pool_n = len(pool)
+    if pool_n > 1:
+        need = WORKER_MEM.get(model, need) * pool_n + 2000
     try:
         with _with_switch_locks(model):
             if _loaded_workers(model):       # 二次检查（等锁期间别人已加载好）
@@ -264,6 +287,13 @@ def _service_ready(model):
                 if other != model and _alive_workers(other):
                     _unload_model(other, hard=True)
             _resident["model"] = None
+            free = _free_mem_for(gpus)
+            if free is None:
+                return False                 # 显存未知，不清 GPU
+            if free < need:
+                # 显存不足多半是图像后端（ComfyUI/直连）常驻占着：
+                # 让 BFF 停掉它（与 img→tts 方向对称），再等显存
+                _bff_release_image_backends()
             if not _alive_workers(model):
                 # 目标完全无 worker：清残留后等显存再全新加载
                 _unload_model(model, hard=True)

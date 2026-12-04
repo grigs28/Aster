@@ -1,5 +1,9 @@
 ImageHub
 
+2026-12-04  v1.9.87 TTS 进场与图像对称互斥：网关显存不足时调 BFF 新增 POST /api/image/release
+（停 ComfyUI + 全部直连服务）腾卡后再加载，修复「ComfyUI 闲置仍占 17G → cosyvoice3 5 worker
+加载 503」。另修复多 worker 显存门控：按「每 worker 实测占用 × worker 数 + 2G」估算整池需求
+（原按单实例 6G 放行，5 worker 逐个 OOM）。
 2026-12-04  v1.9.86 顶部队列 chip 改紧凑格式「队列：comfy:h3 运行中 1/3」（运行数/等待总数），
 明细放 hover：「comfy:h3 运行中 1 · comfy:moss 等待 2 · comfy:zimage 等待 1」，避免多队列撑爆顶栏。
 2026-12-04  v1.9.85 顶部队列 chip 显示各目标等待数：「队列：comfy:h3 运行中 1 · comfy:moss 等待 2」，
