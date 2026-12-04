@@ -226,6 +226,7 @@
   <h1>ImageHub · 文生图</h1>
   <span class="ver" id="appVersion"></span>
   <span id="queueChip" class="gpuTag" style="margin-top:0" title="当前排队情况">队列：空闲</span>
+  <span id="gpu0Chip" class="gpuTag" style="margin-top:0" data-tip="">GPU0 —</span>
   <span class="gpubar" id="gpubar"></span>
   <span class="sub" style="display:inline-flex;gap:6px;align-items:center">
     项目 <select id="projectSel" style="background:#12151d;color:#e6e9ef;border:1px solid #2a3040;border-radius:6px;padding:3px 6px">
@@ -1007,6 +1008,15 @@ async function refreshStatus(){
           ? `队列：${cur} 运行中 ${running}`
           : `队列：当前 ${cur}`;
   }
+  // GPU0 状态条：显存占用率 + 进度条，鼠标悬停显示详细
+  fetch("/api/gpu", {cache: "no-store"}).then(r=>r.json()).then(gs=>{
+    const g = (gs||[]).find(x=>x.index===0);
+    const el = document.getElementById("gpu0Chip");
+    if(!el || !g) return;
+    const pct = Math.round(g.used/g.total*100);
+    el.innerHTML = `GPU0 ${pct}%<span style="display:inline-block;width:56px;height:8px;background:#2b3a5e;border-radius:4px;margin-left:6px;vertical-align:middle;overflow:hidden"><span style="display:block;width:${pct}%;height:100%;background:${pct>85?"#e06c75":"#4f9cf9"}"></span></span>`;
+    el.setAttribute("data-tip", `显存 ${(g.used/1024).toFixed(1)}/${Math.round(g.total/1024)}G（占用 ${pct}%）\n功耗 ${g.power_draw}W · 温度 ${g.temp}°C`);
+  }).catch(()=>{});
   const qi = document.getElementById("queueInfo");
   if(qi){
     const parts = Object.entries(q.targets || {})
