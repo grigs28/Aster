@@ -44,7 +44,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.9.80"         # ImageHub 版本号（1.9.80：单卡矩阵修复）
+APP_VERSION = "1.9.81"         # ImageHub 版本号（1.9.81：h3 启动等显存释放）
 APP_BUILD = "2026-12-01"
 
 logger = logging.getLogger("imagehub")
@@ -1502,6 +1502,23 @@ def start_service(svc_key, timeout=600):
                 if s.connect_ex(("127.0.0.1", svc["port"])) != 0:
                     break                     # 端口空闲
             time.sleep(1)
+        # 等上一个服务真正释放显存（sd.cpp 需要 ~16.5G VRAM，不足会静默退出 0）
+        def _gpu_free(idx):
+            try:
+                out = subprocess.run(
+                    ["nvidia-smi", "-i", str(idx), "--query-gpu=memory.free",
+                     "--format=csv,noheader,nounits"],
+                    capture_output=True, text=True, timeout=5).stdout.strip()
+                return int(out)
+            except Exception:
+                return None
+        gpu_idx = (_img_gpus or [0])[0]
+        t_wait = time.time()
+        while time.time() - t_wait < 90:
+            free = _gpu_free(gpu_idx)
+            if free is not None and free >= 18500:
+                break
+            time.sleep(2)
     logger.info(f"启动服务 {svc_key}: {' '.join(cmd)} (cwd={svc['cwd']})")
     p = subprocess.Popen(cmd, cwd=svc["cwd"], env=env, stdout=log, stderr=log,
                          start_new_session=True)
