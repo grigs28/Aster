@@ -1,5 +1,7 @@
 ImageHub
 
+2026-12-04  v1.9.97 修复模型卡片 GPU 文案：改为按 settings.img_models 的 gpus 动态生成
+（如「GPU0（单卡）」「ComfyUI · GPU0」「ComfyUI · GPU0+GPU1」），不再显示写死的「GPU2+GPU3」。
 2026-12-04  v1.9.96 互斥判定加固（审查项）：网关 /health 暴露 loading_total（worker 启动/加载计数），
 BFF 判空闲时有 loading 视为忙（避免卸载加载中的 worker 造成 503）；网关不可达改为不阻断图像请求
 （此时不可能有生成），仅在确认存活 worker 且 active>0 时等待，超时上限 60s。

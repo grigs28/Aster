@@ -44,7 +44,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.9.96"         # ImageHub 版本号（1.9.96：空闲判定加 loading、不可达不阻断）
+APP_VERSION = "1.9.97"         # ImageHub 版本号（1.9.97：模型卡 GPU 文案按设置动态生成）
 APP_BUILD = "2026-12-01"
 
 logger = logging.getLogger("imagehub")
@@ -2719,6 +2719,25 @@ class CompareReq(BaseModel):
 
 
 @app.get("/api/models")
+def _gpu_label(model_key):
+    """卡片上的 GPU 文案：按 settings.img_models 的 gpus 动态生成。"""
+    spec = MODELS.get(model_key) or {}
+    gpus = (_settings.get("img_models", {}).get(model_key) or {}).get("gpus") or []
+    try:
+        gpus = [int(g) for g in gpus]
+    except (TypeError, ValueError):
+        gpus = []
+    if spec.get("comfy_only"):
+        vis = _comfy_visible_gpus()
+        return "ComfyUI · " + ("GPU" + "+".join(str(g) for g in vis))
+    if not gpus:
+        return "未配置 GPU"
+    txt = "GPU" + "+".join(str(g) for g in gpus)
+    if _req_backend(None) == "comfy":
+        return "ComfyUI · " + txt
+    return txt + ("（单卡）" if len(gpus) == 1 else "")
+
+
 def api_models():
     out = []
     for k, v in MODELS.items():
@@ -2726,7 +2745,7 @@ def api_models():
             continue
         out.append({"key": k, "label": v["label"], "default_size": list(v["size"]),
                     "max_size": v.get("max_size"), "note": v["note"],
-                    "gpus": v.get("gpus", "GPU2+GPU3"), "ready": _model_ready(k),
+                    "gpus": _gpu_label(k), "ready": _model_ready(k),
                     "enabled": _model_enabled(k)})
     return out
 
