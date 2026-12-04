@@ -1,5 +1,10 @@
 ImageHub
 
+2026-12-04  v1.9.80 单卡适配修复：qwen 单卡时关闭 QIMAGE_SPLIT（不再引用 device 1）；
+h3 启动前等 ComfyUI 释放 5568 端口（修复竞态退出码 0）；ComfyUI 设备按可见集合换算逻辑序号
+（支持非 0/1 卡号，重启后清空底座模型状态）。
+单卡矩阵实测（GPU0，GPU1 全程未动）：zimage 直连 23s/ComfyUI 20s、moss 53s/34s、
+h3 ComfyUI 27s、flux2klein 16s、nemotron 29s；qwen 双模式 24G 单卡均 OOM（需双卡）。
 2026-12-04  v1.9.79 edit 的 ComfyUI 分支补 _apply_comfy_devices("edit")，避免沿用上一模型的
 设备全局（审查项：配置旁路/陈旧共享状态）。
 2026-12-04  v1.9.78 ComfyUI 可见 GPU 跟随设置：ensure_comfy 启动前按「已启用模型 gpus 的并集」

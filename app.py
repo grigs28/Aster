@@ -44,7 +44,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.9.79"         # ImageHub 版本号（1.9.79：edit ComfyUI 分支设备按设置）
+APP_VERSION = "1.9.80"         # ImageHub 版本号（1.9.80：单卡矩阵修复）
 APP_BUILD = "2026-12-01"
 
 logger = logging.getLogger("imagehub")
@@ -1474,6 +1474,8 @@ def start_service(svc_key, timeout=600):
             # 只给 1 张卡时必须关掉分卡模式，否则服务里写死的 cuda:1 会越界
             if svc_key == "zimage":
                 env["ZIMAGE_BALANCED"] = "0"
+            elif svc_key == "qwen":
+                env["QIMAGE_SPLIT"] = "0"
             elif svc_key == "moss":
                 env["MOSS_SPLIT"] = "0"
             elif svc_key == "edit" and env.get("EDIT_MODE") == "split":
@@ -1490,6 +1492,16 @@ def start_service(svc_key, timeout=600):
         spec = ("diffusion=CUDA0,llm=CUDA0,vae=CUDA0" if len(_img_gpus) < 2
                 else "diffusion=CUDA0,llm=CUDA1,vae=CUDA1")
         cmd[cmd.index("--backend") + 1] = spec
+    if svc_key == "h3":
+        # 与 ComfyUI 共用 5568：等它真正释放端口再启动，避免 bind 失败（退出码 0）
+        import socket
+        t_wait = time.time()
+        while time.time() - t_wait < 60:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                if s.connect_ex(("127.0.0.1", svc["port"])) != 0:
+                    break                     # 端口空闲
+            time.sleep(1)
     logger.info(f"启动服务 {svc_key}: {' '.join(cmd)} (cwd={svc['cwd']})")
     p = subprocess.Popen(cmd, cwd=svc["cwd"], env=env, stdout=log, stderr=log,
                          start_new_session=True)
@@ -1666,6 +1678,7 @@ def ensure_comfy(timeout=240):
             t_stop = time.time()
             while time.time() - t_stop < 60 and _comfy_alive():
                 time.sleep(2)             # 等旧进程真正退出，避免误判就绪
+            _comfy_state["model"] = None  # 重启后底座模型状态清零
         else:
             return True
     logger.info("ComfyUI 未运行，正在启动 comfyui-h3.service ...")
@@ -1734,7 +1747,8 @@ _TE_DEV = "cuda:1"
 def _apply_comfy_devices(model_key):
     """按设置把 DiT/VAE 与文本编码器放到配置的 GPU 上。
 
-    ComfyUI 以 CUDA_VISIBLE_DEVICES=0,1 运行，物理卡号即逻辑卡号；
+    ComfyUI 的 CUDA_VISIBLE_DEVICES 是「已启用模型 gpus 的并集」，物理卡号会被
+    重编号为 0..N-1，因此这里必须换算成逻辑序号（并集里的下标）。
     gpus 只配 1 张时文本编码器与 DiT 同卡，否则取第二张。
     """
     global _DIT_DEV, _TE_DEV
@@ -1743,12 +1757,13 @@ def _apply_comfy_devices(model_key):
         gpus = [int(g) for g in gpus]
     except (TypeError, ValueError):
         gpus = [0, 1]
-    _DIT_DEV = f"cuda:{gpus[0]}"
-    _TE_DEV = f"cuda:{gpus[1]}" if len(gpus) > 1 else _DIT_DEV
-    if any(g > 1 for g in gpus[:2]):
-        logger.warning(
-            f"{model_key} 配置了 GPU{gpus}，但 ComfyUI 可见设备为 0,1"
-            f"（comfyui-h3.service），超出部分不会被使用")
+    vis = _comfy_visible_gpus()
+
+    def _logical(phys):
+        return vis.index(phys) if phys in vis else 0
+
+    _DIT_DEV = f"cuda:{_logical(gpus[0])}"
+    _TE_DEV = f"cuda:{_logical(gpus[1])}" if len(gpus) > 1 else _DIT_DEV
 
 
 def wf_h3(prompt, w, h, seed):
