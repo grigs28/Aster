@@ -1012,9 +1012,9 @@ async function refreshStatus(){
   fetch("/api/gpu", {cache: "no-store"}).then(r=>r.json()).then(gs=>{
     const el = document.getElementById("gpu0Chip");
     if(!el || !gs || !gs.length) return;
-    el.textContent = gs.map(g=>`GPU${g.index} ${(g.used/1024).toFixed(1)}/${g.power_draw}W/${g.temp}°C`).join(" · ");
+    el.textContent = gs.map(g=>`GPU${g.index} ${(g.used/1024).toFixed(1)}G/${g.sm}%/${g.power_draw}W/${g.temp}°C`).join(" · ");
     el.setAttribute("data-tip", gs.map(g=>
-      `GPU${g.index} 显存 ${(g.used/1024).toFixed(1)}/${Math.round(g.total/1024)}G（${Math.round(g.used/g.total*100)}%） · 功耗 ${g.power_draw}/${g.power_limit}W · 温度 ${g.temp}°C`).join("\n"));
+      `GPU${g.index} 显存 ${(g.used/1024).toFixed(1)}/${Math.round(g.total/1024)}G（${Math.round(g.used/g.total*100)}%） · SM 利用率 ${g.sm}% · 功耗 ${g.power_draw}/${g.power_limit}W · 温度 ${g.temp}°C`).join("\n"));
   }).catch(()=>{});
   const qi = document.getElementById("queueInfo");
   if(qi){

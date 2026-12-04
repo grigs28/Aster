@@ -44,7 +44,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.9.66"         # ImageHub 版本号（1.9.66：顶部条 GPU 一行紧凑显示）
+APP_VERSION = "1.9.67"         # ImageHub 版本号（1.9.67：GPU 采集加 SM 利用率）
 APP_BUILD = "2026-12-01"
 
 logger = logging.getLogger("imagehub")
@@ -2625,15 +2625,15 @@ def api_gpu():
         return _gpu_cache["data"]
     try:
         out = subprocess.run(
-            ["nvidia-smi", "--query-gpu=index,memory.used,memory.total,power.draw,power.limit,temperature.gpu", "--format=csv,noheader,nounits"],
+            ["nvidia-smi", "--query-gpu=index,memory.used,memory.total,power.draw,power.limit,temperature.gpu,utilization.gpu", "--format=csv,noheader,nounits"],
             capture_output=True, text=True, timeout=5).stdout.strip()
         rows = []
         for line in out.split("\n"):
             parts = [x.strip() for x in line.split(",")]
-            if len(parts) >= 6:
+            if len(parts) >= 7:
                 rows.append({"index": int(parts[0]), "used": int(parts[1]), "total": int(parts[2]),
                              "power_draw": int(float(parts[3])), "power_limit": int(float(parts[4])),
-                             "temp": int(parts[5])})
+                             "temp": int(parts[5]), "sm": int(parts[6].rstrip("%"))})
         _gpu_cache["t"] = now
         _gpu_cache["data"] = rows
         return rows
