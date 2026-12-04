@@ -1,5 +1,7 @@
 ImageHub
 
+2026-12-04  v1.9.86 顶部队列 chip 改紧凑格式「队列：comfy:h3 运行中 1/3」（运行数/等待总数），
+明细放 hover：「comfy:h3 运行中 1 · comfy:moss 等待 2 · comfy:zimage 等待 1」，避免多队列撑爆顶栏。
 2026-12-04  v1.9.85 顶部队列 chip 显示各目标等待数：「队列：comfy:h3 运行中 1 · comfy:moss 等待 2」，
 hover 显示全部目标的 运行/等待 明细。
 2026-12-04  v1.9.84 img↔tts 互斥等待改 fail-closed（审查项）：drain 后等 TTS 在途生成真正结束
