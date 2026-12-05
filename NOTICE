@@ -1,5 +1,9 @@
 ImageHub
 
+2026-12-06  v1.12.4 安全加固（审查项）：模型「已启用」判定改为与网关 _pool 完全一致的
+可运行性检查（gpus 非空、1 ≤ cards ≤ len(gpus)、0 < workers ≤ 64；旧格式按 worker 数>0），
+不再用 dict 真值判断（{} 和 {"workers":0} 都会误判）。voice_library 与两个合成入口共用
+同一判定函数，未启用/无 worker 的模型不出现在 UI、提交直接 400。
 2026-12-06  v1.12.3 安全加固（审查项）：音色库/模型对比只对外提供管理员在设置里启用的
 TTS 模型（settings.tts_models 非空即启用），未启用的模型不出现在 /api/tts/voice_library，
 直接调用 synth_group / synth_job 指定未启用模型返回 400。平台本身没有角色分级，

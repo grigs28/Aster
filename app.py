@@ -45,7 +45,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.12.3"         # ImageHub 版本号（1.12.3：按管理员启用的模型对外提供）
+APP_VERSION = "1.12.4"         # ImageHub 版本号（1.12.4：启用判定与网关 worker 池语义一致）
 APP_BUILD = "2026-12-01"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -4490,6 +4490,27 @@ TTS_MODEL_LABELS = {k: v[0] for k, v in TTS_MODEL_INFO.items()}
 # 可接收 voice_id（克隆/设计音色）的网关模型（qwen3-tts 走本地服务，单独处理）
 _GATEWAY_VOICE_MODELS = ("cosyvoice3", "indextts2", "moss", "moss-vg",
                          "moss15", "moss15-8b")
+
+
+def _tts_model_enabled(m):
+    """模型是否真正可用：与网关 _pool 语义一致（有可启动的 worker 池才算启用）。
+    不能用 dict 真值判断——{} 与 {"workers":0,...} 都会误判。"""
+    cfg = (_settings.get("tts_models") or {}).get(m) or {}
+    try:
+        if "gpus" in cfg or "cards" in cfg or "instances" in cfg:
+            gpus = [int(g) for g in (cfg.get("gpus") or [])]
+            cards = int(cfg.get("cards") or 1)
+            workers = int(cfg.get("workers") or 0)
+            return bool(gpus) and 1 <= cards <= len(gpus) and 0 < workers <= 64
+        inst = 0
+        for _k, v in cfg.items():      # 兼容旧格式 {gpu: worker 数}
+            try:
+                inst += max(0, int(v))
+            except (TypeError, ValueError):
+                continue
+        return inst > 0
+    except (TypeError, ValueError):
+        return False
 _TTS_PRESET_FALLBACK = ["Vivian", "Serena", "Uncle_Fu", "Dylan", "Eric",
                         "Ryan", "Aiden", "Ono_Anna", "Sohee"]
 _gw_voice_cache = {}          # 本库 voice_id -> 网关侧 voice_id（音色库全模型共享）
@@ -4630,8 +4651,7 @@ def api_tts_voice_library(request: Request, apikey: Optional[str] = None):
         raise HTTPException(401, "需要登录或 API Key")
     # 只对外提供管理员在设置里启用的模型（tts_models 非空即启用），
     # 不在 UI 上宣传未配置的模型（可用性由管理员配置决定）
-    cfg = _settings.get("tts_models") or {}
-    enabled = [m for m in TTS_MODEL_INFO if cfg.get(m)]
+    enabled = [m for m in TTS_MODEL_INFO if _tts_model_enabled(m)]
     voices = []
     gateway_models = [m for m in ["qwen3-tts", *_GATEWAY_VOICE_MODELS] if m in enabled]
     for name in _tts_presets():
@@ -4664,9 +4684,8 @@ def api_tts_synth_group(req: TTSSynthReq, request: Request):
         raise HTTPException(400, "请至少选择一个音色")
     if len(items) > 32:
         raise HTTPException(400, "一次最多 32 个音色组合")
-    tcfg = _settings.get("tts_models") or {}
     for it in items:
-        if not tcfg.get(it.model):
+        if not _tts_model_enabled(it.model):
             raise HTTPException(400, f"模型 {it.model} 未启用")
     grp = uuid.uuid4().hex[:6]
     out = []
@@ -4796,9 +4815,8 @@ def api_tts_synth_job(req: TTSSynthReq, request: Request):
         raise HTTPException(400, "请至少选择一个音色")
     if len(items) > 32:
         raise HTTPException(400, "一次最多 32 个音色组合")
-    tcfg = _settings.get("tts_models") or {}
     for it in items:
-        if not tcfg.get(it.model):
+        if not _tts_model_enabled(it.model):
             raise HTTPException(400, f"模型 {it.model} 未启用")
     grp = uuid.uuid4().hex[:6]
     job_id = uuid.uuid4().hex[:12]
