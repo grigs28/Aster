@@ -62,6 +62,9 @@
   .mchip.err .dot{background:#ef4444}
   @keyframes chipPulse{50%{opacity:.35}}
   .tts-histitem.tts-playing{background:rgba(90,140,255,.10);border-left:3px solid var(--accent);padding-left:7px}
+  .tts-resultitem.tts-playing{background:rgba(90,140,255,.10);border-left:3px solid var(--accent);padding-left:7px}
+  .tag{display:inline-block;padding:1px 8px;border-radius:10px;border:1px solid var(--line);
+       background:rgba(91,140,255,.10);font-size:12px;color:var(--text);white-space:nowrap}
   .api-table{width:100%;border-collapse:collapse;margin-top:10px;font-size:14px}
   .api-table th,.api-table td{border-bottom:1px solid var(--line);padding:6px 8px;text-align:left;vertical-align:top}
   .api-table th{color:var(--text);font-weight:600}
@@ -244,6 +247,7 @@
   <a href="#" data-page="work" class="on">编辑比较</a>
   <a href="#" data-page="design">设计</a>
   <a href="#" data-page="library">图库</a>
+  <a href="#" data-page="voicelib">语音库</a>
   <a href="#" data-page="tts">TTS</a>
   <a href="#" data-page="api">API 调用</a>
   <a href="#" data-page="admin" id="navAdmin" style="display:none">管理</a>
@@ -409,14 +413,18 @@
     </div>
 
     <div class="tts-pane" data-tts-pane="custom">
-      <div class="row" style="margin-top:10px;gap:12px">
-        <label class="small">音色 <select id="ttsSpeaker"></select></label>
+      <div class="row" style="margin-top:10px;gap:12px;align-items:center;flex-wrap:wrap">
         <label class="small">语言 <select id="ttsLangCustom"></select></label>
+        <label class="small">搜索音色 <input id="ttsVoiceSearch" placeholder="名称 / voice_id" oninput="renderTTSVoices()" style="width:170px"></label>
+        <button class="mini" onclick="ttsVoiceSelectAll(true)">全选</button>
+        <button class="mini" onclick="ttsVoiceSelectAll(false)">清空</button>
+        <button class="mini" id="ttsVoiceMoreBtn" onclick="ttsToggleMoreVoices()">显示克隆/设计音色</button>
+        <span class="sub" id="ttsVoiceCount"></span>
       </div>
-      <label class="small" style="display:block;margin-top:10px">语气指令（可选）
-        <input id="ttsInstructCustom" placeholder="例如：温柔、平静、语速稍慢" style="width:100%">
-      </label>
-      <textarea id="ttsTextCustom" placeholder="输入要合成的文本" style="margin-top:10px"></textarea>
+      <div id="ttsVoiceList" style="max-height:340px;overflow:auto;border:1px solid var(--line);border-radius:8px;margin-top:8px;padding:6px 10px">
+        <div class="sub" style="padding:8px 0">音色加载中…（TTS 未加载时也可选择，生成时会自动加载）</div>
+      </div>
+      <textarea id="ttsTextCustom" placeholder="输入要合成的文本（勾选多个音色/模型会按顺序各合成一条）" style="margin-top:10px"></textarea>
     </div>
 
     <div class="tts-pane" data-tts-pane="design" style="display:none">
@@ -443,30 +451,36 @@
       <textarea id="ttsTextClone" placeholder="输入要合成的文本" style="margin-top:10px"></textarea>
     </div>
 
-    <div class="row" style="margin-top:14px;gap:10px;align-items:center">
+    <div class="row" style="margin-top:14px;gap:10px;align-items:center;flex-wrap:wrap">
       <button class="mini" id="ttsGo" onclick="ttsGo()">生成语音</button>
-      <span class="sub" id="ttsHint">首次使用会加载三个 1.7B 模型；图像任务运行时会先排队。</span>
+      <button class="mini" id="ttsResPlayBtn" onclick="ttsPlayResults()">轮播本次结果</button>
+      <span class="sub" id="ttsHint">自定义音色可多选「音色 × 模型」；本次结果只显示在这里，历史记录在「语音库」。</span>
     </div>
     <div id="ttsOut" style="margin-top:14px"></div>
-
-    <div style="margin-top:18px;border-top:1px solid var(--line);padding-top:12px">
-      <div class="row" style="align-items:center;gap:10px;flex-wrap:wrap">
-        <h3 style="margin:0">生成记录</h3>
-        <label class="cb" style="font-size:16px;display:flex;gap:5px;align-items:center">
-          <input type="checkbox" id="ttsSelAll" onchange="ttsToggleAll(this.checked)"> 全选
-        </label>
-        <button class="mini" id="ttsDeleteSel" onclick="ttsDeleteSelected()">删除选中 <span id="ttsSelCount">0</span></button>
-        <button class="mini" id="ttsDownloadSel" onclick="ttsDownloadSelected()">下载选中</button>
-        <button class="mini" id="ttsAutoBtn" onclick="ttsToggleAuto()" title="先勾选要轮播的语音">自动轮播</button>
-        <button class="mini" onclick="loadTTSHistory(0)">刷新</button>
-        <span class="sub" id="ttsHistTotal"></span>
-      </div>
-      <div id="ttsHistList" style="margin-top:10px"></div>
-      <div class="row" style="margin-top:10px;gap:10px;align-items:center">
-        <button class="mini" id="ttsHistPrev" onclick="loadTTSHistory(TTS_HIST_PAGE-1)">← 上一页</button>
-        <span class="sub" id="ttsHistPage"></span>
-        <button class="mini" id="ttsHistNext" onclick="loadTTSHistory(TTS_HIST_PAGE+1)">下一页 →</button>
-      </div>
+  </div>
+</div>
+<div class="page" data-page="voicelib">
+  <div class="panel">
+    <div class="row" style="align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px">
+      <h2 style="margin:0">语音库</h2>
+      <select id="vlibGroup" onchange="vlibLoad(0)" style="max-width:280px">
+        <option value="">全部批次</option>
+      </select>
+      <label class="cb" style="font-size:16px;display:flex;gap:5px;align-items:center">
+        <input type="checkbox" id="vlibSelAll" onchange="vlibToggleAll(this.checked)"> 全选
+      </label>
+      <button class="mini" onclick="vlibPlaySelected()">试听轮播</button>
+      <button class="mini" onclick="vlibStopAuto()">停止</button>
+      <button class="mini" onclick="vlibDownloadSelected()">下载选中</button>
+      <button class="mini" onclick="vlibDeleteSelected()">删除选中 <span id="vlibSelCount">0</span></button>
+      <button class="mini" onclick="vlibRefresh()">刷新</button>
+      <span class="sub" id="vlibTotal"></span>
+    </div>
+    <div id="vlibList"></div>
+    <div class="row" style="margin-top:10px;gap:10px;align-items:center">
+      <button class="mini" id="vlibPrev" onclick="vlibLoad(VLIB_PAGE-1)">← 上一页</button>
+      <span class="sub" id="vlibPage"></span>
+      <button class="mini" id="vlibNext" onclick="vlibLoad(VLIB_PAGE+1)">下一页 →</button>
     </div>
   </div>
 </div>
@@ -2475,6 +2489,7 @@ async function ttsWaitText(){
 }
 async function ttsGo(){
   const tab = TTS_TAB;
+  if(tab === "custom") return ttsGoGrouped();   // 自定义音色：多选音色 × 模型整组生成
   const textEl = document.getElementById(tab==="custom"?"ttsTextCustom":tab==="design"?"ttsTextDesign":"ttsTextClone");
   const text = (textEl && textEl.value || "").trim();
   if(!text){ ttsMsg("请输入要合成的文本", true); return; }
@@ -2536,7 +2551,6 @@ async function ttsGo(){
     clearInterval(waitTimer);
     showToast("合成完成", "ok");
     ttsMsg("合成完成");
-    loadTTSHistory(0);
   }catch(e){
     clearInterval(waitTimer);
     showToast("合成失败：" + e.message, "err");
@@ -2730,19 +2744,348 @@ function ttsToggleAuto(){
   if(btn){ btn.classList.add("on"); btn.textContent = "停止轮播"; }
   ttsPlayIndex(0);
 }
-document.getElementById("ttsHistList").addEventListener("ended", e=>{
-  if(!TTS_AUTO.on) return;
-  const row = e.target.closest && e.target.closest(".tts-histitem");
-  if(!row) return;
-  if(row.dataset.id === TTS_AUTO.ids[TTS_AUTO.idx]) ttsPlayIndex(TTS_AUTO.idx + 1);
+
+/* ── 音色库（多选 × 模型）与本次生成 ── */
+let TTS_VOICES = [], TTS_MODELS = [], TTS_SHOW_MORE = false;
+const TTS_MODEL_LABELS_JS = {"qwen3-tts":"Qwen3-TTS 1.7B","cosyvoice3":"CosyVoice3",
+  "indextts2":"IndexTTS2","moss":"MOSS-TTS","moss-vg":"MOSS-VG",
+  "moss15":"MOSS-TTS v1.5","moss15-8b":"MOSS-TTS v1.5 8B"};
+
+async function loadTTSVoiceLibrary(){
+  const box = document.getElementById("ttsVoiceList");
+  try{
+    const r = await fetch("/api/tts/voice_library", {cache:"no-store"});
+    const d = await r.json();
+    if(!r.ok) throw new Error(d.detail || ("HTTP " + r.status));
+    TTS_MODELS = d.models || [];
+    TTS_VOICES = d.voices || [];
+    renderTTSVoices();
+  }catch(e){
+    if(box) box.innerHTML = `<div class="sub" style="padding:8px 0">音色加载失败：${esc(e.message)}</div>`;
+  }
+}
+function ttsToggleMoreVoices(){
+  TTS_SHOW_MORE = !TTS_SHOW_MORE;
+  const b = document.getElementById("ttsVoiceMoreBtn");
+  if(b) b.textContent = TTS_SHOW_MORE ? "收起克隆/设计音色" : "显示克隆/设计音色";
+  renderTTSVoices();
+}
+function renderTTSVoices(){
+  const box = document.getElementById("ttsVoiceList");
+  if(!box) return;
+  const kwEl = document.getElementById("ttsVoiceSearch");
+  const kw = (kwEl && kwEl.value || "").trim().toLowerCase();
+  const showMore = TTS_SHOW_MORE || !!kw;
+  const list = TTS_VOICES.filter(v => v.kind === "preset" || showMore);
+  const filtered = list.filter(v => !kw
+    || String(v.label || "").toLowerCase().includes(kw)
+    || String(v.voice_id || "").toLowerCase().includes(kw)
+    || String(v.name || "").toLowerCase().includes(kw));
+  if(!filtered.length){
+    box.innerHTML = '<div class="sub" style="padding:8px 0">没有匹配的音色</div>';
+    ttsUpdateVoiceCount(); return;
+  }
+  const shown = filtered.slice(0, 200);
+  box.innerHTML = shown.map(v=>{
+    const models = (v.models || ["qwen3-tts"]).map(m=>
+      `<label class="sub" style="display:inline-flex;gap:4px;align-items:center;font-size:13px">
+        <input type="checkbox" class="tts-vmodel" data-model="${esc(m)}" checked> ${esc(TTS_MODEL_LABELS_JS[m] || m)}
+      </label>`).join("");
+    const kindTxt = v.kind === "preset" ? "预设" : (v.kind === "design" ? "设计" : "克隆");
+    return `<div class="tts-vrow" data-key="${esc(v.key)}" style="display:flex;gap:10px;align-items:center;padding:5px 0;border-bottom:1px dashed var(--line);flex-wrap:wrap">
+      <input type="checkbox" class="tts-vsel" data-key="${esc(v.key)}" onchange="ttsUpdateVoiceCount()">
+      <span style="font-size:14px">${esc(v.label)}</span>
+      <span class="tag">${kindTxt}</span>
+      <span class="sub" style="font-size:12px">模型</span>${models}
+    </div>`;
+  }).join("") + (filtered.length > shown.length
+    ? `<div class="sub" style="padding:6px 0">还有 ${filtered.length - shown.length} 个，输入搜索缩小范围</div>` : "");
+  ttsUpdateVoiceCount();
+}
+function ttsUpdateVoiceCount(){
+  const n = document.querySelectorAll(".tts-vsel:checked").length;
+  const el = document.getElementById("ttsVoiceCount");
+  if(el) el.textContent = n ? `已选 ${n} 个音色` : "";
+}
+function ttsVoiceSelectAll(on){
+  document.querySelectorAll("#ttsVoiceList .tts-vsel").forEach(b=>{ b.checked = !!on; });
+  ttsUpdateVoiceCount();
+}
+function ttsSelectedItems(){
+  const items = [];
+  document.querySelectorAll("#ttsVoiceList .tts-vrow").forEach(row=>{
+    const box = row.querySelector(".tts-vsel");
+    if(!box || !box.checked) return;
+    const v = TTS_VOICES.find(x => x.key === box.dataset.key);
+    if(!v) return;
+    const models = [...row.querySelectorAll(".tts-vmodel:checked")].map(c=>c.dataset.model);
+    (models.length ? models : (v.models || ["qwen3-tts"]).slice(0, 1)).forEach(m=>{
+      items.push(v.kind === "preset"
+        ? {model: m, kind: "preset", speaker: v.name, name: v.label}
+        : {model: m, kind: v.kind, voice_id: v.voice_id, name: v.label});
+    });
+  });
+  return items;
+}
+let TTS_RES = {on:false, idx:0, rows:[]};
+async function ttsGoGrouped(){
+  const textEl = document.getElementById("ttsTextCustom");
+  const text = (textEl && textEl.value || "").trim();
+  if(!text){ ttsMsg("请输入要合成的文本", true); return; }
+  const items = ttsSelectedItems();
+  if(!items.length){ ttsMsg("请先勾选音色（可多选）", true); showToast("请先勾选音色", "err"); return; }
+  const btn = document.getElementById("ttsGo");
+  if(btn) btn.disabled = true;
+  ttsMsg(`合成中… ${items.length} 个组合`);
+  showToast("正在合成…");
+  const timer = setInterval(async ()=>{ showToast(await ttsWaitText()); }, 1500);
+  try{
+    const r = await fetch("/api/tts/synth_group", {method:"POST",
+      headers:{"Content-Type":"application/json"},
+      body: JSON.stringify({text, language: ttsLangValue("custom"), items})});
+    const d = await r.json().catch(()=>({}));
+    if(!r.ok) throw new Error(d.detail || ("HTTP " + r.status));
+    renderTTSSynthResults(d);
+    const ok = (d.items || []).filter(x=>!x.error).length;
+    showToast(`合成完成（${ok}/${items.length}）`, "ok");
+    ttsMsg("合成完成");
+  }catch(e){ ttsMsg("合成失败：" + e.message, true); showToast("合成失败：" + e.message, "err"); }
+  finally{ clearInterval(timer); if(btn) btn.disabled = false; loadTTS(); refreshModelChips(); }
+}
+function renderTTSSynthResults(d){
+  const box = document.getElementById("ttsOut");
+  if(!box) return;
+  ttsStopResAuto();
+  const items = d.items || [];
+  const ok = items.filter(x=>!x.error).length;
+  box.innerHTML = `<div class="sub" style="margin-bottom:8px">本次生成 · 批次 <b>${esc(d.grp || "")}</b> · 成功 ${ok}/${items.length}</div>` +
+    items.map(it=>{
+      if(it.error){
+        return `<div class="sub" style="padding:6px 0;color:var(--err)">${esc(it.model_label || it.model)} · ${esc(it.voice || "")}：${esc(it.error)}</div>`;
+      }
+      return `<div class="tts-resultitem" data-id="${esc(it.id)}" style="display:flex;gap:10px;align-items:center;padding:8px 0;border-bottom:1px solid var(--line);flex-wrap:wrap">
+        <audio controls preload="none" src="/api/tts/audio/${encodeURIComponent(it.file)}" style="height:32px"></audio>
+        <span class="tag">${esc(it.model_label || it.model)}</span>
+        <span class="tag">${esc(it.voice || "")}</span>
+        <span class="sub">时长 ${Number(it.duration || 0).toFixed(1)}s · 生成 ${Number(it.elapsed || 0).toFixed(1)}s · ${ttsFmtSize(it.size)}</span>
+        <a class="mini link" style="font-size:14px" href="/api/tts/audio/${encodeURIComponent(it.file)}" download="tts_${esc(it.id)}.wav">下载</a>
+      </div>`;
+    }).join("");
+}
+function ttsPlayResults(){
+  const rows = [...document.querySelectorAll("#ttsOut .tts-resultitem audio")];
+  if(!rows.length){ showToast("本次还没有可播放的结果", "err"); return; }
+  TTS_RES = {on:true, idx:0, rows};
+  ttsPlayResAt(0);
+}
+function ttsPlayResAt(i){
+  const st = TTS_RES;
+  if(!st.on) return;
+  document.querySelectorAll("#ttsOut .tts-resultitem.tts-playing").forEach(e=>e.classList.remove("tts-playing"));
+  if(i >= st.rows.length){ ttsStopResAuto(); ttsMsg("本次结果播放完毕"); return; }
+  st.idx = i;
+  const a = st.rows[i];
+  const row = a.closest(".tts-resultitem");
+  if(row){ row.classList.add("tts-playing"); row.scrollIntoView({block:"nearest", behavior:"smooth"}); }
+  try{ a.currentTime = 0; }catch(e){}
+  a.play().catch(()=>{});
+}
+function ttsStopResAuto(){
+  TTS_RES.on = false;
+  document.querySelectorAll("#ttsOut .tts-resultitem.tts-playing").forEach(e=>e.classList.remove("tts-playing"));
+  document.querySelectorAll("#ttsOut audio").forEach(a=>{ if(!a.paused) a.pause(); });
+}
+document.getElementById("ttsOut").addEventListener("ended", e=>{
+  if(!TTS_RES.on) return;
+  if(e.target.tagName === "AUDIO") ttsPlayResAt(TTS_RES.idx + 1);
 }, true);
-document.getElementById("ttsHistList").addEventListener("play", e=>{
-  if(!TTS_AUTO.on) return;
-  const row = e.target.closest && e.target.closest(".tts-histitem");
-  if(!row) return;
-  const i = TTS_AUTO.ids.indexOf(row.dataset.id);
-  if(i >= 0) TTS_AUTO.idx = i;
+
+/* ── 语音库页面 ── */
+let VLIB_PAGE = 0, VLIB_LIMIT = 20, VLIB_ROWS = [], VLIB_AUTO = {on:false, idx:0, rows:[]};
+async function vlibLoadGroups(){
+  try{
+    const r = await fetch("/api/tts/groups?limit=200", {cache:"no-store"});
+    const d = await r.json();
+    if(!r.ok) return;
+    const sel = document.getElementById("vlibGroup");
+    if(!sel) return;
+    const cur = sel.value;
+    sel.innerHTML = '<option value="">全部批次</option>' + (d.groups || []).map(g=>
+      `<option value="${esc(g.grp)}">组 ${esc(g.grp)} · ${g.count} 条 · ${esc((ttsFmtTime(g.created) || "").slice(-8))}</option>`
+    ).join("");
+    sel.value = cur || "";
+  }catch(e){}
+}
+async function vlibLoad(page){
+  if(page === undefined || page === null) page = VLIB_PAGE;
+  VLIB_PAGE = Math.max(0, page);
+  const sel = document.getElementById("vlibGroup");
+  const grp = (sel && sel.value) || "";
+  try{
+    const qs = new URLSearchParams({limit: VLIB_LIMIT, offset: VLIB_PAGE * VLIB_LIMIT});
+    if(grp) qs.set("grp", grp);
+    const r = await fetch("/api/tts/history?" + qs.toString(), {cache:"no-store"});
+    const d = await r.json();
+    if(!r.ok) throw new Error(d.detail || ("HTTP " + r.status));
+    if(!(d.rows || []).length && VLIB_PAGE > 0 && (d.total || 0) > 0){
+      return vlibLoad(VLIB_PAGE - 1);
+    }
+    vlibRender(d);
+  }catch(e){ showToast("语音库加载失败：" + e.message, "err"); }
+}
+function vlibRender(d){
+  const box = document.getElementById("vlibList");
+  if(!box) return;
+  vlibStopAuto();
+  const rows = d.rows || [];
+  VLIB_ROWS = rows;
+  const total = d.total || 0;
+  const pages = Math.max(1, Math.ceil(total / VLIB_LIMIT));
+  const totalEl = document.getElementById("vlibTotal");
+  const pageEl = document.getElementById("vlibPage");
+  const prev = document.getElementById("vlibPrev");
+  const next = document.getElementById("vlibNext");
+  if(totalEl) totalEl.textContent = total ? `共 ${total} 条` : "";
+  if(pageEl) pageEl.textContent = `第 ${VLIB_PAGE + 1} / ${pages} 页`;
+  if(prev) prev.disabled = VLIB_PAGE <= 0;
+  if(next) next.disabled = VLIB_PAGE + 1 >= pages;
+  const all = document.getElementById("vlibSelAll");
+  if(all) all.checked = false;
+  if(!rows.length){
+    box.innerHTML = '<div class="sub" style="padding:16px 0">暂无语音记录</div>';
+    vlibUpdateSel(); return;
+  }
+  let lastGrp = null;
+  box.innerHTML = rows.map(h=>{
+    const head = (h.grp !== lastGrp)
+      ? `<div class="sub" style="margin-top:14px;font-weight:600">组 ${esc(h.grp || "—")}</div>` : "";
+    lastGrp = h.grp;
+    const meta = [h.language || "Auto",
+                  "时长 " + Number(h.duration || 0).toFixed(1) + "s",
+                  "生成 " + Number(h.elapsed || 0).toFixed(1) + "s",
+                  ttsFmtSize(h.size), ttsFmtTime(h.created)].filter(Boolean).join(" · ");
+    const tags = `<span class="tag">${esc(h.model || "qwen3-tts")}</span>` +
+                 `<span class="tag">${esc(h.voice || TTS_VARIANT_LABEL[h.variant] || "")}</span>`;
+    return head + `<div class="tts-histitem" data-id="${esc(h.id)}" style="display:flex;gap:10px;align-items:flex-start;padding:10px 0;border-bottom:1px solid var(--line)">
+      <input type="checkbox" class="vlib-sel" data-id="${esc(h.id)}" onchange="vlibUpdateSel()">
+      <div style="flex:1;min-width:0">
+        <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+          <audio controls preload="none" src="/api/tts/audio/${encodeURIComponent(h.file)}" style="height:32px"></audio>
+          ${tags}
+          <span class="sub">${esc(meta)}</span>
+          <button class="mini" style="font-size:14px" onclick="vlibDeleteOne('${esc(h.id)}')">删除</button>
+          <a class="mini link" style="font-size:14px" href="/api/tts/audio/${encodeURIComponent(h.file)}" download="${esc(ttsDownloadName(h))}">下载</a>
+        </div>
+        <div class="sub" style="margin-top:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="${esc(h.text || "")}">${esc((h.text || "").slice(0, 120))}</div>
+      </div>
+    </div>`;
+  }).join("");
+  vlibUpdateSel();
+}
+function vlibUpdateSel(){
+  const n = document.querySelectorAll(".vlib-sel:checked").length;
+  const cnt = document.getElementById("vlibSelCount");
+  if(cnt) cnt.textContent = String(n);
+  const boxes = document.querySelectorAll(".vlib-sel");
+  const all = document.getElementById("vlibSelAll");
+  if(all) all.checked = boxes.length > 0 && n === boxes.length;
+}
+function vlibToggleAll(on){
+  document.querySelectorAll(".vlib-sel").forEach(b=>{ b.checked = !!on; });
+  vlibUpdateSel();
+}
+function vlibSelectedIds(){
+  return [...document.querySelectorAll(".vlib-sel:checked")].map(b=>b.dataset.id);
+}
+function vlibPlaySelected(){
+  const ids = vlibSelectedIds();
+  const rows = [];
+  document.querySelectorAll("#vlibList .tts-histitem").forEach(row=>{
+    if(ids.includes(row.dataset.id)){
+      const a = row.querySelector("audio");
+      if(a) rows.push(a);
+    }
+  });
+  if(!rows.length){ showToast("请先勾选要试听的语音", "err"); return; }
+  VLIB_AUTO = {on:true, idx:0, rows};
+  vlibPlayAt(0);
+}
+function vlibPlayAt(i){
+  const st = VLIB_AUTO;
+  if(!st.on) return;
+  document.querySelectorAll("#vlibList .tts-histitem.tts-playing").forEach(e=>e.classList.remove("tts-playing"));
+  if(i >= st.rows.length){ vlibStopAuto(); showToast("轮播结束", "ok"); return; }
+  st.idx = i;
+  const a = st.rows[i];
+  const row = a.closest(".tts-histitem");
+  if(row){ row.classList.add("tts-playing"); row.scrollIntoView({block:"nearest", behavior:"smooth"}); }
+  try{ a.currentTime = 0; }catch(e){}
+  a.play().catch(()=>{});
+}
+function vlibStopAuto(){
+  VLIB_AUTO.on = false;
+  document.querySelectorAll("#vlibList .tts-histitem.tts-playing").forEach(e=>e.classList.remove("tts-playing"));
+  document.querySelectorAll("#vlibList audio").forEach(a=>{ if(!a.paused) a.pause(); });
+}
+document.getElementById("vlibList").addEventListener("ended", e=>{
+  if(!VLIB_AUTO.on) return;
+  if(e.target.tagName === "AUDIO") vlibPlayAt(VLIB_AUTO.idx + 1);
 }, true);
+async function vlibDownloadSelected(){
+  const ids = vlibSelectedIds();
+  if(!ids.length){ showToast("请先勾选要下载的记录", "err"); return; }
+  if(ids.length === 1){
+    const row = VLIB_ROWS.find(h => h.id === ids[0]);
+    if(row){
+      const a = document.createElement("a");
+      a.href = "/api/tts/audio/" + encodeURIComponent(row.file);
+      a.download = ttsDownloadName(row);
+      document.body.appendChild(a); a.click(); a.remove();
+    }
+    return;
+  }
+  try{
+    const r = await fetch("/api/tts/history/batch-download", {method:"POST",
+      headers:{"Content-Type":"application/json"}, body: JSON.stringify({ids})});
+    if(!r.ok){
+      let detail = "";
+      try{ detail = (await r.json()).detail || ""; }catch(e){}
+      throw new Error(detail || ("HTTP " + r.status));
+    }
+    const blob = await r.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url; a.download = "tts-audio-" + Date.now() + ".zip";
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(()=>URL.revokeObjectURL(url), 10000);
+    showToast("已打包下载", "ok");
+  }catch(e){ showToast("下载失败：" + e.message, "err"); }
+}
+async function vlibDeleteSelected(){
+  const ids = vlibSelectedIds();
+  if(!ids.length){ showToast("请先勾选要删除的记录", "err"); return; }
+  if(!confirm(`删除选中的 ${ids.length} 条语音？`)) return;
+  try{
+    const r = await fetch("/api/tts/history/batch-delete", {method:"POST",
+      headers:{"Content-Type":"application/json"}, body: JSON.stringify({ids})});
+    if(!r.ok) throw new Error("HTTP " + r.status);
+    vlibRefresh();
+    showToast(`已删除 ${ids.length} 条语音`, "ok");
+  }catch(e){ showToast("删除失败：" + e.message, "err"); }
+}
+async function vlibDeleteOne(id){
+  if(!confirm("删除这条语音？")) return;
+  try{
+    const r = await fetch("/api/tts/history/" + encodeURIComponent(id), {method:"DELETE"});
+    if(!r.ok) throw new Error("HTTP " + r.status);
+    vlibRefresh();
+    showToast("已删除该语音", "ok");
+  }catch(e){ showToast("删除失败：" + e.message, "err"); }
+}
+function vlibRefresh(){
+  vlibLoadGroups();
+  vlibLoad(0);
+}
 
 (function(){
   const btn = document.getElementById("ttsRecordBtn");
@@ -2767,15 +3110,19 @@ function switchPage(name){
   }
   CURRENT_PAGE = name;
   if(name !== "tts" && TTS_AUTO.on) ttsStopAuto();
+  if(name !== "tts" && typeof TTS_RES !== "undefined" && TTS_RES.on) ttsStopResAuto();
+  if(name !== "voicelib") vlibStopAuto();
   try{ localStorage.setItem("imagehub.page", name); }catch(e){}
   document.querySelectorAll(".page").forEach(p=>p.classList.toggle("active", p.dataset.page===name));
   document.querySelectorAll(".nav a[data-page]").forEach(a=>a.classList.toggle("on", a.dataset.page===name));
   window.scrollTo({top:0});
   if(name === "library"){
     loadHistory();
+  } else if(name === "voicelib"){
+    vlibRefresh();
   } else if(name === "tts"){
     loadTTS();
-    loadTTSHistory(0);
+    loadTTSVoiceLibrary();
   } else if(!_pageLoaded.has(name)){
     _pageLoaded.add(name);
     if(name === "admin"){

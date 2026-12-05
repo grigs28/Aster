@@ -378,6 +378,26 @@ curl --cacert imagehub.crt -X POST https://192.168.0.70:5569/api/tts/clone \
 
 参考音频 ≤60 秒 / ≤20MB，支持 wav/mp3/m4a；不填 `ref_text` 需 `x_vector_only_mode=true`（克隆质量会下降）。
 
+### 语音库（音色 × 模型，批次记录）
+
+```bash
+# 全部音色 + 每个音色支持的模型
+curl --cacert imagehub.crt "https://192.168.0.70:5569/api/tts/voice_library?apikey=ih-..."
+
+# 整组合成：勾选的「音色 × 模型」各合成一条，同批结果共用一个 grp
+curl --cacert imagehub.crt -X POST https://192.168.0.70:5569/api/tts/synth_group \
+  -H "Content-Type: application/json" \
+  -d '{"text":"你好，语音库测试。","language":"Auto",
+       "items":[{"model":"qwen3-tts","kind":"preset","speaker":"Vivian"},
+                {"model":"qwen3-tts","kind":"clone","voice_id":"v_..."}]}'
+
+# 最近批次 / 按批次查记录
+curl --cacert imagehub.crt "https://192.168.0.70:5569/api/tts/groups?limit=50&apikey=ih-..."
+curl --cacert imagehub.crt "https://192.168.0.70:5569/api/tts/history?grp=abc123&apikey=ih-..."
+```
+
+记录新增字段：`model`（合成模型）、`grp`（生成批次）、`voice`（音色标签）。
+
 ### 语音记录
 
 ```bash

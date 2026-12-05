@@ -45,7 +45,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.10.15"        # ImageHub 版本号（1.10.15：悬停提示写明模型与运行/等待）
+APP_VERSION = "1.11.0"         # ImageHub 版本号（1.11.0：语音库 · 音色×模型多选整组生成）
 APP_BUILD = "2026-12-01"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -690,6 +690,13 @@ def _ensure_schema():
                 conn.commit()
             except Exception:
                 pass
+            # 语音记录：所属模型 / 生成批次（同批多音色为一组）/ 音色标签
+            for _col, _typ in (("model", "TEXT"), ("grp", "TEXT"), ("voice", "TEXT")):
+                try:
+                    conn.execute(f"ALTER TABLE tts_audio ADD COLUMN {_col} {_typ}")
+                    conn.commit()
+                except Exception:
+                    pass
             conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_created ON jobs(created DESC)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_project_created "
                          "ON jobs(project, created DESC)")
@@ -1143,7 +1150,8 @@ def _wav_duration_bytes(data):
         return 0.0
 
 
-def _tts_save_result(variant, text, language, speaker, instruct, data, elapsed):
+def _tts_save_result(variant, text, language, speaker, instruct, data, elapsed,
+                     model="qwen3-tts", grp=None, voice=""):
     """把合成结果写入 TTS 专用语音库（不写 jobs、不进图库）。"""
     name = f"tts_{uuid.uuid4().hex}.wav"
     path = os.path.join(TTS_OUT_DIR, name)
@@ -1155,14 +1163,16 @@ def _tts_save_result(variant, text, language, speaker, instruct, data, elapsed):
     try:
         conn.execute(
             "INSERT INTO tts_audio(id,created,variant,text,language,speaker,instruct,"
-            "file,duration,elapsed,size,status) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            "file,duration,elapsed,size,status,model,grp,voice) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (jid, time.time(), variant, text, language or "", speaker or "",
              instruct or "", name, _wav_duration_bytes(data),
-             round(elapsed, 1), len(data), "ok"))
+             round(elapsed, 1), len(data), "ok", model or "qwen3-tts",
+             grp or None, voice or ""))
         conn.commit()
     finally:
         conn.close()
-    return jid
+    return jid, name
 
 
 def _tts_history_audio(filename):
@@ -4462,6 +4472,221 @@ def api_tts_clone(request: Request,
     return _tts_audio_response(resp)
 
 
+# ==================== 音色库（预设 + 克隆/设计）与整组合成 ====================
+TTS_MODEL_LABELS = {
+    "qwen3-tts": "Qwen3-TTS 1.7B", "cosyvoice3": "CosyVoice3",
+    "indextts2": "IndexTTS2", "moss": "MOSS-TTS", "moss-vg": "MOSS-VG",
+    "moss15": "MOSS-TTS v1.5", "moss15-8b": "MOSS-TTS v1.5 8B",
+}
+_TTS_PRESET_FALLBACK = ["Vivian", "Serena", "Uncle_Fu", "Dylan", "Eric",
+                        "Ryan", "Aiden", "Ono_Anna", "Sohee"]
+_gw_voice_cache = {}          # (模型, 本库 voice_id) -> 网关侧 voice_id
+_gw_voice_lock = threading.Lock()
+
+
+def _tts_presets():
+    """预设音色：本地 qwen 服务就绪时取 /api/voices，否则用内置列表。"""
+    try:
+        code, body, _ = _tts_call("GET", "/api/voices", timeout=5,
+                                  port=TTS_WORKERS[0]["port"])
+        if code == 200:
+            names = [s.get("name") for s in (json.loads(body).get("speakers") or [])
+                     if s.get("name")]
+            if names:
+                return names
+    except Exception:
+        pass
+    return list(_TTS_PRESET_FALLBACK)
+
+
+def _voice_label_of(v):
+    return ("设计音色 · " if (v.get("description") or "").strip()
+            else "克隆音色 · ") + (v.get("name") or v.get("id") or "")
+
+
+def _gw_post(path, data, content_type, timeout=1800):
+    gw = os.environ.get("TTS_GATEWAY_URL", "http://127.0.0.1:5576")
+    key = os.environ.get("TTS_GATEWAY_KEY", "")
+    rq = urllib.request.Request(gw + path, data=data, method="POST",
+                                headers={"Content-Type": content_type,
+                                         "X-Api-Key": key})
+    try:
+        with urllib.request.urlopen(rq, timeout=timeout) as r:
+            return r.status, r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read()
+
+
+def _gw_register_voice(model, voice, ref_wav_bytes):
+    """把本库音色的参考音频注册到网关音色库（cosyvoice3 等使用）。"""
+    key = (model, voice.get("id"))
+    with _gw_voice_lock:
+        hit = _gw_voice_cache.get(key)
+    if hit:
+        return hit
+    body, ctype = _multipart_encode(
+        {"model": model, "name": voice.get("name") or voice.get("id") or "",
+         "ref_text": ""},
+        {"file": ("ref.wav", ref_wav_bytes, "audio/wav")})
+    code, resp = _gw_post("/api/voices/clone", body, ctype, timeout=180)
+    try:
+        gid = json.loads(resp).get("id")
+    except Exception:
+        gid = None
+    if code != 200 or not gid:
+        raise HTTPException(503, f"网关 {model} 音色注册失败: "
+                                 + resp.decode("utf-8", "ignore")[:160])
+    with _gw_voice_lock:
+        _gw_voice_cache[key] = gid
+    return gid
+
+
+def _tts_synth_item(it, text, language):
+    """按一条 {model,kind,voice_id,speaker} 合成，返回 (wav, variant, speaker, label)。"""
+    if it.model == "qwen3-tts":
+        if it.kind == "preset":
+            speaker = (it.speaker or it.name or "").strip()
+            if not speaker:
+                raise HTTPException(400, "预设音色缺少 speaker")
+            payload = {"variant": "custom", "text": text, "language": language,
+                       "speaker": speaker, "instruct": None}
+            port = _tts_pick_worker()
+            code, body, _ = _tts_generation(
+                lambda: _tts_call("POST", "/api/tts/speak", body=payload,
+                                  timeout=1800, port=port))
+            if code != 200:
+                raise HTTPException(code if code >= 400 else 503, _tts_detail(body))
+            return body, "custom", speaker, "自定义音色 · " + speaker
+        voice = _load_voice(it.voice_id or "")
+        if not voice:
+            raise HTTPException(400, f"音色不存在: {it.voice_id}")
+        with open(voice["ref_audio"], "rb") as f:
+            ref = f.read()
+        ref_text = voice.get("ref_text") or ""
+        body, ctype = _multipart_encode(
+            {"text": text, "language": language, "ref_text": ref_text,
+             "x_vector_only_mode": "false" if ref_text else "true"},
+            {"ref_audio": ("ref.wav", ref, "audio/wav")})
+        port = _tts_pick_worker()
+        code, resp, _ = _tts_generation(
+            lambda: _tts_call("POST", "/api/tts/clone", data=body,
+                              content_type=ctype, timeout=1800, port=port))
+        if code != 200:
+            raise HTTPException(code if code >= 400 else 503, _tts_detail(resp))
+        return resp, "clone", voice.get("name") or voice["id"], _voice_label_of(voice)
+
+    if it.model == "cosyvoice3":
+        voice = _load_voice(it.voice_id or "")
+        if not voice:
+            raise HTTPException(400, f"音色不存在: {it.voice_id}")
+        with open(voice["ref_audio"], "rb") as f:
+            ref = f.read()
+        gid = _gw_register_voice(it.model, voice, ref)
+        payload = json.dumps({"model": it.model, "text": text,
+                              "language": language, "voice_id": gid}).encode()
+        code, resp = _gw_post("/api/speak", payload, "application/json", timeout=1800)
+        if code != 200:
+            raise HTTPException(code if code >= 400 else 503,
+                                resp.decode("utf-8", "ignore")[:200])
+        return resp, "clone", voice.get("name") or voice["id"], _voice_label_of(voice)
+
+    raise HTTPException(400, f"模型 {it.model} 暂不支持按音色合成")
+
+
+class TTSSynthItem(BaseModel):
+    model: str = "qwen3-tts"
+    kind: str = "preset"        # preset | clone | design
+    voice_id: Optional[str] = None
+    speaker: Optional[str] = None
+    name: Optional[str] = None
+
+
+class TTSSynthReq(BaseModel):
+    text: str = ""
+    language: str = "Auto"
+    items: List[TTSSynthItem] = []
+    apikey: Optional[str] = None
+
+
+@app.get("/api/tts/voice_library")
+def api_tts_voice_library(request: Request, apikey: Optional[str] = None):
+    """全部音色 + 每个音色支持（可勾选）的模型。"""
+    if not _tts_authed(apikey, request):
+        raise HTTPException(401, "需要登录或 API Key")
+    voices = []
+    for name in _tts_presets():
+        voices.append({"key": "preset:" + name, "kind": "preset", "name": name,
+                       "label": "自定义音色 · " + name,
+                       "models": ["qwen3-tts"]})
+    for v in _list_voices():
+        kind = "design" if (v.get("description") or "").strip() else "clone"
+        voices.append({"key": "voice:" + v["id"], "kind": kind, "name": v.get("name") or v["id"],
+                       "voice_id": v["id"], "label": _voice_label_of(v),
+                       "models": ["qwen3-tts", "cosyvoice3"],
+                       "duration": v.get("duration"), "created": v.get("created")})
+    return {"models": [{"id": m, "label": TTS_MODEL_LABELS.get(m, m)}
+                       for m in TTS_MODEL_LABELS],
+            "voices": voices}
+
+
+@app.post("/api/tts/synth_group")
+def api_tts_synth_group(req: TTSSynthReq, request: Request):
+    """按「音色 × 模型」多选整组合成，结果同一 grp 落语音库。"""
+    if not _tts_authed(req.apikey, request):
+        raise HTTPException(401, "需要登录或 API Key")
+    text = (req.text or "").strip()
+    if not text:
+        raise HTTPException(400, "text 不能为空")
+    if len(text) > 2000:
+        raise HTTPException(400, "text 不能超过 2000 字")
+    items = req.items or []
+    if not items:
+        raise HTTPException(400, "请至少选择一个音色")
+    if len(items) > 32:
+        raise HTTPException(400, "一次最多 32 个音色组合")
+    grp = uuid.uuid4().hex[:6]
+    out = []
+    for it in items:
+        t0 = time.time()
+        label = it.name or it.voice_id or it.speaker or ""
+        try:
+            wav, variant, speaker, label = _tts_synth_item(it, text, req.language)
+            elapsed = time.time() - t0
+            jid, name = _tts_save_result(
+                variant, text, req.language, speaker, "", wav, elapsed,
+                model=it.model, grp=grp, voice=label)
+            out.append({"id": jid, "model": it.model,
+                        "model_label": TTS_MODEL_LABELS.get(it.model, it.model),
+                        "voice": label, "file": name,
+                        "duration": _wav_duration_bytes(wav),
+                        "elapsed": round(elapsed, 1), "size": len(wav)})
+        except HTTPException as e:
+            out.append({"model": it.model, "voice": label, "error": str(e.detail)})
+        except Exception as e:
+            out.append({"model": it.model, "voice": label, "error": str(e)[:200]})
+    return {"grp": grp, "items": out}
+
+
+@app.get("/api/tts/groups")
+def api_tts_groups(request: Request, limit: int = 50,
+                   apikey: Optional[str] = None):
+    """语音库批次列表（最近 limit 个组）。"""
+    if not _tts_authed(apikey, request):
+        raise HTTPException(401, "需要登录或 API Key")
+    limit = max(1, min(int(limit), 200))
+    conn = db(readonly=True)
+    try:
+        rows = conn.execute(
+            "SELECT grp, COUNT(*), MIN(created), GROUP_CONCAT(DISTINCT model), "
+            "GROUP_CONCAT(DISTINCT voice) FROM tts_audio WHERE grp IS NOT NULL "
+            "AND grp<>'' GROUP BY grp ORDER BY MIN(created) DESC LIMIT ?",
+            (limit,)).fetchall()
+    finally:
+        conn.close()
+    return {"groups": [{"grp": r[0], "count": r[1], "created": r[2],
+                        "models": r[3] or "", "voices": r[4] or ""} for r in rows]}
+
+
 @app.post("/v1/audio/speech")
 def v1_audio_speech(req: TTSSpeechReq, request: Request):
     if not _tts_authed(req.apikey, request):
@@ -4494,22 +4719,33 @@ def v1_audio_speech(req: TTSSpeechReq, request: Request):
 
 @app.get("/api/tts/history")
 def api_tts_history(request: Request, limit: int = 10, offset: int = 0,
+                    grp: Optional[str] = None, model: Optional[str] = None,
                     apikey: Optional[str] = None):
     if not _tts_authed(apikey, request):
         raise HTTPException(401, "需要登录或 API Key")
     limit = max(1, min(int(limit), 50))
     offset = max(0, int(offset))
+    where, params = [], []
+    if grp:
+        where.append("grp=?")
+        params.append(grp)
+    if model:
+        where.append("model=?")
+        params.append(model)
+    wsql = (" WHERE " + " AND ".join(where)) if where else ""
     conn = db(readonly=True)
     try:
-        total = conn.execute("SELECT COUNT(*) FROM tts_audio").fetchone()[0]
+        total = conn.execute("SELECT COUNT(*) FROM tts_audio" + wsql,
+                             params).fetchone()[0]
         rows = conn.execute(
             "SELECT id,created,variant,text,language,speaker,instruct,file,"
-            "duration,elapsed,size FROM tts_audio ORDER BY created DESC "
-            "LIMIT ? OFFSET ?", (limit, offset)).fetchall()
+            "duration,elapsed,size,model,grp,voice FROM tts_audio" + wsql +
+            " ORDER BY created DESC LIMIT ? OFFSET ?",
+            (*params, limit, offset)).fetchall()
     finally:
         conn.close()
     keys = ["id", "created", "variant", "text", "language", "speaker", "instruct",
-            "file", "duration", "elapsed", "size"]
+            "file", "duration", "elapsed", "size", "model", "grp", "voice"]
     return {"rows": [dict(zip(keys, r)) for r in rows], "total": total,
             "limit": limit, "offset": offset}
 
