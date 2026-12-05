@@ -4515,8 +4515,9 @@ def _gw_post(path, data, content_type, timeout=1800):
             return r.status, r.read()
     except urllib.error.HTTPError as e:
         return e.code, e.read()
-    except Exception as e:
-        raise HTTPException(503, f"TTS 网关不可达：{e}")
+    except Exception:
+        logger.warning("TTS 网关不可达", exc_info=True)
+        raise HTTPException(503, "TTS 网关不可达")
 
 
 def _gw_register_voice(model, voice, ref_wav_bytes):
@@ -4714,8 +4715,9 @@ def v1_audio_speech(req: TTSSpeechReq, request: Request):
     except urllib.error.HTTPError as e:
         detail = e.read().decode("utf-8", "ignore")[:300]
         raise HTTPException(e.code if e.code >= 400 else 503, detail)
-    except Exception as e:
-        raise HTTPException(503, f"TTS 网关不可达: {e}")
+    except Exception:
+        logger.warning("TTS 网关不可达", exc_info=True)
+        raise HTTPException(503, "TTS 网关不可达")
     return _tts_audio_response(audio)
 
 
