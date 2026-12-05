@@ -45,7 +45,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.11.3"         # ImageHub 版本号（1.11.3：合成任务按用户限流 + 僵死任务过期）
+APP_VERSION = "1.11.4"         # ImageHub 版本号（1.11.4：任务归属只认已校验凭据）
 APP_BUILD = "2026-12-01"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -4694,20 +4694,29 @@ def _tts_prune_jobs():
 
 
 def _tts_caller(request, apikey=None):
-    """任务归属：登录用户或 API Key（哈希），用于任务读取的归属校验。"""
-    import hashlib
+    """返回**已校验**的调用者身份（u:<用户> 或 k:<Key 哈希>），无效返回 None。
+
+    只信任真正通过校验的凭据：显式传了 apikey 就必须有效（不能退回用 Bearer/
+    会话冒充）；没传才看网页会话，再看 Bearer。避免用没校验过的字符串当归属
+    绕过按用户限流或任务归属。
+    """
+    key = (apikey or "").strip()
+    if key:
+        ok, info = _key_valid(key)
+        if not ok or not info or info.get("name") == "anonymous":
+            return None
+        return "k:" + _hash_key(key)[:16]
     sess = getattr(request, "session", None) or {}
     user = sess.get("user") or {}
     if user:
         return "u:" + str(user.get("username") or user.get("id") or "?")
-    key = (apikey or "").strip()
-    if not key:
-        auth = request.headers.get("authorization", "")
-        if auth.lower().startswith("bearer "):
-            key = auth[7:].strip()
-    if key:
-        return "k:" + hashlib.sha256(key.encode()).hexdigest()[:16]
-    return "anon"
+    auth = request.headers.get("authorization", "")
+    if auth.lower().startswith("bearer "):
+        raw = auth[7:].strip()
+        ok, info = _key_valid(raw)
+        if ok and info and info.get("name") != "anonymous":
+            return "k:" + _hash_key(raw)[:16]
+    return None
 
 
 def _tts_synth_worker(job_id):
@@ -4782,6 +4791,8 @@ def api_tts_synth_job(req: TTSSynthReq, request: Request):
                     "status": "queued", "id": None, "file": None,
                     "duration": 0, "elapsed": 0, "size": 0, "error": None})
     owner = _tts_caller(request, req.apikey)
+    if not owner:
+        raise HTTPException(401, "API Key 无效（不要同时混用无效 apikey 与 Bearer）")
     job = {"id": job_id, "status": "queued", "created": time.time(),
            "owner": owner,
            "grp": grp, "text": text, "language": req.language,
@@ -4806,6 +4817,8 @@ def api_tts_synth_job_get(job_id: str, request: Request,
     if not _tts_authed(apikey, request):
         raise HTTPException(401, "需要登录或 API Key")
     caller = _tts_caller(request, apikey)
+    if not caller:
+        raise HTTPException(401, "API Key 无效")
     with _tts_synth_jobs_lock:
         job = _tts_synth_jobs.get(job_id)
         if job and job.get("owner") != caller:
