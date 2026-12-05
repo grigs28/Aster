@@ -398,36 +398,75 @@
 </div>
 <div class="page" data-page="tts">
   <div class="panel">
-    <h2>语音合成 · Qwen3-TTS 1.7B</h2>
+    <h2>音色对比</h2>
     <div class="sub" id="ttsStatus" style="line-height:1.8">TTS 未加载</div>
     <div class="row" style="margin-top:10px;gap:8px;align-items:center">
       <button class="mini" id="ttsLoadBtn" onclick="ttsLoad()">加载 TTS</button>
       <button class="mini" id="ttsUnloadBtn" onclick="ttsUnload()">释放 TTS</button>
       <span class="sub" id="ttsMsg"></span>
     </div>
+  </div>
 
-    <div class="row" style="margin-top:14px;gap:8px">
-      <button class="mini tts-tab on" data-tts-tab="custom" onclick="switchTTSTab('custom')">自定义音色</button>
-      <button class="mini tts-tab" data-tts-tab="design" onclick="switchTTSTab('design')">声音设计</button>
+  <div class="panel">
+    <h2>音色对比（同一模型 · 不同音色）</h2>
+    <div class="row" style="gap:12px;align-items:center;flex-wrap:wrap">
+      <span class="small">模型（可多选）</span>
+      <span id="vcModels" class="row" style="gap:12px"></span>
+    </div>
+    <div class="row" style="margin-top:8px;gap:10px;align-items:center;flex-wrap:wrap">
+      <label class="small">搜索音色 <input id="vcSearch" placeholder="名称 / voice_id" oninput="renderVoiceBlock('vc')" style="width:170px"></label>
+      <button class="mini" onclick="voiceBlockAll('vc', true)">全选</button>
+      <button class="mini" onclick="voiceBlockAll('vc', false)">清空</button>
+      <button class="mini" id="vcMoreBtn" onclick="toggleMoreVoices('vc')">显示克隆/设计音色</button>
+      <span class="sub" id="vcCount"></span>
+    </div>
+    <div id="vcVoices" class="models" style="max-height:320px;overflow:auto;margin-top:8px">
+      <div class="sub">音色加载中…</div>
+    </div>
+    <textarea id="vcText" placeholder="输入要合成的文本（勾选的音色都会各合成一条）" style="margin-top:10px"></textarea>
+    <div class="row" style="margin-top:10px;gap:12px;align-items:center;flex-wrap:wrap">
+      <label class="small">语言 <select id="vcLang"><option>Auto</option><option>Chinese</option><option>English</option></select></label>
+      <button class="mini primary" id="vcGo" onclick="runVoiceCompare('vc')">生成对比</button>
+      <button class="mini" onclick="ttsPlayResults('vcOut')">轮播结果</button>
+      <span class="sub" id="vcHint"></span>
+    </div>
+    <div id="vcOut" style="margin-top:14px"></div>
+  </div>
+
+  <div class="panel">
+    <h2>模型对比（同一音色 · 不同模型）</h2>
+    <div class="row" style="gap:10px;align-items:center;flex-wrap:wrap">
+      <label class="small">搜索音色 <input id="vmSearch" placeholder="名称 / voice_id" oninput="renderVoiceBlock('vm')" style="width:170px"></label>
+      <button class="mini" onclick="voiceBlockAll('vm', true)">全选</button>
+      <button class="mini" onclick="voiceBlockAll('vm', false)">清空</button>
+      <button class="mini" id="vmMoreBtn" onclick="toggleMoreVoices('vm')">显示克隆/设计音色</button>
+      <span class="sub" id="vmCount"></span>
+    </div>
+    <div id="vmVoices" class="models" style="max-height:320px;overflow:auto;margin-top:8px">
+      <div class="sub">音色加载中…</div>
+    </div>
+    <div class="row" style="margin-top:10px;gap:12px;align-items:center;flex-wrap:wrap">
+      <span class="small">模型（可多选）</span>
+      <span id="vmModels" class="row" style="gap:12px"></span>
+    </div>
+    <textarea id="vmText" placeholder="输入要合成的文本（勾选的模型都会各合成一条）" style="margin-top:10px"></textarea>
+    <div class="row" style="margin-top:10px;gap:12px;align-items:center;flex-wrap:wrap">
+      <label class="small">语言 <select id="vmLang"><option>Auto</option><option>Chinese</option><option>English</option></select></label>
+      <button class="mini primary" id="vmGo" onclick="runVoiceCompare('vm')">生成对比</button>
+      <button class="mini" onclick="ttsPlayResults('vmOut')">轮播结果</button>
+      <span class="sub" id="vmHint"></span>
+    </div>
+    <div id="vmOut" style="margin-top:14px"></div>
+  </div>
+
+  <div class="panel">
+    <h2>新增音色（声音设计 / 声音克隆）</h2>
+    <div class="row" style="margin-top:8px;gap:8px">
+      <button class="mini tts-tab on" data-tts-tab="design" onclick="switchTTSTab('design')">声音设计</button>
       <button class="mini tts-tab" data-tts-tab="clone" onclick="switchTTSTab('clone')">声音克隆</button>
     </div>
 
-    <div class="tts-pane" data-tts-pane="custom">
-      <div class="row" style="margin-top:10px;gap:12px;align-items:center;flex-wrap:wrap">
-        <label class="small">语言 <select id="ttsLangCustom"></select></label>
-        <label class="small">搜索音色 <input id="ttsVoiceSearch" placeholder="名称 / voice_id" oninput="renderTTSVoices()" style="width:170px"></label>
-        <button class="mini" onclick="ttsVoiceSelectAll(true)">全选</button>
-        <button class="mini" onclick="ttsVoiceSelectAll(false)">清空</button>
-        <button class="mini" id="ttsVoiceMoreBtn" onclick="ttsToggleMoreVoices()">显示克隆/设计音色</button>
-        <span class="sub" id="ttsVoiceCount"></span>
-      </div>
-      <div id="ttsVoiceList" class="models" style="max-height:380px;overflow:auto;margin-top:8px;padding:2px">
-        <div class="sub" style="padding:8px 0">音色加载中…（TTS 未加载时也可选择，生成时会自动加载）</div>
-      </div>
-      <textarea id="ttsTextCustom" placeholder="输入要合成的文本（勾选多个音色/模型会按顺序各合成一条）" style="margin-top:10px"></textarea>
-    </div>
-
-    <div class="tts-pane" data-tts-pane="design" style="display:none">
+    <div class="tts-pane" data-tts-pane="design">
       <label class="small" style="display:block;margin-top:10px">声音描述（必填）
         <textarea id="ttsInstructDesign" placeholder="例如：一位年轻女性的声音，温柔、清晰、语速稍慢"></textarea>
       </label>
@@ -453,8 +492,7 @@
 
     <div class="row" style="margin-top:14px;gap:10px;align-items:center;flex-wrap:wrap">
       <button class="mini" id="ttsGo" onclick="ttsGo()">生成语音</button>
-      <button class="mini" id="ttsResPlayBtn" onclick="ttsPlayResults()">轮播本次结果</button>
-      <span class="sub" id="ttsHint">自定义音色可多选「音色 × 模型」；本次结果只显示在这里，历史记录在「语音库」。</span>
+      <span class="sub" id="ttsHint">声音设计 / 克隆生成单条，结果只显示在这里，历史记录在「语音库」。</span>
     </div>
     <div id="ttsOut" style="margin-top:14px"></div>
   </div>
@@ -2371,7 +2409,7 @@ function fpFail(msg){
 function fpHide(){ if(_fpTimer){ clearInterval(_fpTimer); _fpTimer=null; } document.getElementById("fp").style.display="none"; }
 
 // ==================== TTS ====================
-let TTS_TAB = "custom";
+let TTS_TAB = "design";
 let TTS_REC_BLOB = null;
 let TTS_RECORDER = null;
 
@@ -2396,8 +2434,8 @@ function fillTTSVoices(d){
   if(sp && d.speakers && d.speakers.length){
     sp.innerHTML = d.speakers.map(s=>`<option value="${esc(s.name)}">${esc(s.name)} · ${esc(s.description||"")}</option>`).join("");
   }
-  ["Custom","Design","Clone"].forEach(k=>{
-    const el = document.getElementById("ttsLang"+k);
+  ["ttsLangDesign","ttsLangClone","vcLang","vmLang"].forEach(id=>{
+    const el = document.getElementById(id);
     if(el && d.languages && d.languages.length){
       const cur = el.value;
       el.innerHTML = d.languages.map(l=>`<option value="${esc(l)}">${esc(l)}</option>`).join("");
@@ -2489,7 +2527,6 @@ async function ttsWaitText(){
 }
 async function ttsGo(){
   const tab = TTS_TAB;
-  if(tab === "custom") return ttsGoGrouped();   // 自定义音色：多选音色 × 模型整组生成
   const textEl = document.getElementById(tab==="custom"?"ttsTextCustom":tab==="design"?"ttsTextDesign":"ttsTextClone");
   const text = (textEl && textEl.value || "").trim();
   if(!text){ ttsMsg("请输入要合成的文本", true); return; }
@@ -2745,238 +2782,279 @@ function ttsToggleAuto(){
   ttsPlayIndex(0);
 }
 
-/* ── 音色库（多选 × 模型）与本次生成 ── */
-let TTS_VOICES = [], TTS_MODELS = [], TTS_SHOW_MORE = false;
+/* ── 音色对比 / 模型对比 ── */
+let TTS_VOICES = [], TTS_VOICE_MODELS = [];
 const TTS_MODEL_LABELS_JS = {"qwen3-tts":"Qwen3-TTS 1.7B","cosyvoice3":"CosyVoice3",
   "indextts2":"IndexTTS2","moss":"MOSS-TTS","moss-vg":"MOSS-VG",
   "moss15":"MOSS-TTS v1.5","moss15-8b":"MOSS-TTS v1.5 8B"};
+const VOICE_MORE = {vc:false, vm:false};
+const TTS_JOB_KEY = "ih_tts_job";
+let TTS_RES = {on:false, idx:0, rows:[], outId:""};
 
 async function loadTTSVoiceLibrary(){
-  const box = document.getElementById("ttsVoiceList");
   try{
     const r = await fetch("/api/tts/voice_library", {cache:"no-store"});
     const d = await r.json();
     if(!r.ok) throw new Error(d.detail || ("HTTP " + r.status));
-    TTS_MODELS = d.models || [];
     TTS_VOICES = d.voices || [];
-    renderTTSVoices();
+    TTS_VOICE_MODELS = [...new Set(TTS_VOICES.flatMap(v => v.models || []))];
+    ["vc","vm"].forEach(b=>{ renderModelChips(b); renderVoiceBlock(b); });
   }catch(e){
-    if(box) box.innerHTML = `<div class="sub" style="padding:8px 0">音色加载失败：${esc(e.message)}</div>`;
+    ["vcVoices","vmVoices"].forEach(id=>{
+      const box = document.getElementById(id);
+      if(box) box.innerHTML = `<div class="sub" style="padding:8px 0">音色加载失败：${esc(e.message)}</div>`;
+    });
   }
 }
-function ttsToggleMoreVoices(){
-  TTS_SHOW_MORE = !TTS_SHOW_MORE;
-  const b = document.getElementById("ttsVoiceMoreBtn");
-  if(b) b.textContent = TTS_SHOW_MORE ? "收起克隆/设计音色" : "显示克隆/设计音色";
-  renderTTSVoices();
-}
-function renderTTSVoices(){
-  const box = document.getElementById("ttsVoiceList");
+function renderModelChips(block){
+  const box = document.getElementById(block + "Models");
   if(!box) return;
-  const kwEl = document.getElementById("ttsVoiceSearch");
+  box.innerHTML = TTS_VOICE_MODELS.map(m=>
+    `<label class="sub" style="display:inline-flex;gap:4px;align-items:center;font-size:14px">
+      <input type="checkbox" class="${block}-model" data-model="${esc(m)}" checked> ${esc(TTS_MODEL_LABELS_JS[m] || m)}
+    </label>`).join("");
+}
+function renderVoiceBlock(block){
+  const box = document.getElementById(block + "Voices");
+  if(!box) return;
+  const kwEl = document.getElementById(block + "Search");
   const kw = (kwEl && kwEl.value || "").trim().toLowerCase();
-  const showMore = TTS_SHOW_MORE || !!kw;
-  const list = TTS_VOICES.filter(v => v.kind === "preset" || showMore);
-  const filtered = list.filter(v => !kw
-    || String(v.label || "").toLowerCase().includes(kw)
-    || String(v.voice_id || "").toLowerCase().includes(kw)
-    || String(v.name || "").toLowerCase().includes(kw));
-  if(!filtered.length){
+  const showMore = VOICE_MORE[block] || !!kw;
+  const list = TTS_VOICES.filter(v => v.kind === "preset" || showMore)
+    .filter(v => !kw
+      || String(v.label || "").toLowerCase().includes(kw)
+      || String(v.voice_id || "").toLowerCase().includes(kw)
+      || String(v.name || "").toLowerCase().includes(kw));
+  if(!list.length){
     box.innerHTML = '<div class="sub" style="padding:8px 0">没有匹配的音色</div>';
-    ttsUpdateVoiceCount(); return;
+    updateVoiceBlockCount(block); return;
   }
-  const shown = filtered.slice(0, 200);
+  const shown = list.slice(0, 200);
   box.innerHTML = shown.map(v=>{
-    const models = (v.models || ["qwen3-tts"]).map(m=>
-      `<label class="sub" style="display:inline-flex;gap:4px;align-items:center;font-size:13px">
-        <input type="checkbox" class="tts-vmodel" data-model="${esc(m)}" checked> ${esc(TTS_MODEL_LABELS_JS[m] || m)}
-      </label>`).join("");
     const kindTxt = v.kind === "preset" ? "预设" : (v.kind === "design" ? "设计" : "克隆");
-    return `<div class="card tts-vrow" data-key="${esc(v.key)}" onclick="ttsVoiceCardClick(event, this)">
+    return `<div class="card" onclick="voiceCardClick(event, this, '${block}')">
       <div class="cardhead">
-        <input type="checkbox" class="tts-vsel cardchk" data-key="${esc(v.key)}" onchange="ttsVoiceCardSync(this.closest('.card'))">
+        <input type="checkbox" class="${block}-vsel cardchk" data-key="${esc(v.key)}"
+               onchange="voiceCardSync(this.closest('.card'), '${block}')">
         <div style="min-width:0">
           <b>${esc(v.label)}</b>
           <div class="sub" style="font-size:12px">${kindTxt}${v.duration ? " · 参考 " + Number(v.duration).toFixed(1) + "s" : ""}</div>
-          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:4px">${models}</div>
         </div>
       </div>
     </div>`;
-  }).join("") + (filtered.length > shown.length
-    ? `<div class="sub" style="padding:6px 0">还有 ${filtered.length - shown.length} 个，输入搜索缩小范围</div>` : "");
-  ttsUpdateVoiceCount();
+  }).join("") + (list.length > shown.length
+    ? `<div class="sub" style="padding:6px 0">还有 ${list.length - shown.length} 个，输入搜索缩小范围</div>` : "");
+  updateVoiceBlockCount(block);
 }
-function ttsVoiceCardClick(e, card){
+function voiceCardClick(e, card, block){
   const t = e.target;
   if(t && (t.tagName === "INPUT" || (t.closest && t.closest("label")))) return;
-  const box = card.querySelector(".tts-vsel");
-  if(box){ box.checked = !box.checked; ttsVoiceCardSync(card); }
+  const b = card.querySelector("." + block + "-vsel");
+  if(b){ b.checked = !b.checked; voiceCardSync(card, block); }
 }
-function ttsVoiceCardSync(card){
+function voiceCardSync(card, block){
   if(!card) return;
-  const box = card.querySelector(".tts-vsel");
-  card.classList.toggle("on", !!(box && box.checked));
-  ttsUpdateVoiceCount();
+  const b = card.querySelector("." + block + "-vsel");
+  card.classList.toggle("on", !!(b && b.checked));
+  updateVoiceBlockCount(block);
 }
-function ttsUpdateVoiceCount(){
-  const n = document.querySelectorAll(".tts-vsel:checked").length;
-  const el = document.getElementById("ttsVoiceCount");
-  if(el) el.textContent = n ? `已选 ${n} 个音色` : "";
-}
-function ttsVoiceSelectAll(on){
-  document.querySelectorAll("#ttsVoiceList .tts-vsel").forEach(b=>{ b.checked = !!on; });
-  document.querySelectorAll("#ttsVoiceList .tts-vrow").forEach(c=>{
+function voiceBlockAll(block, on){
+  document.querySelectorAll("#" + block + "Voices .card").forEach(c=>{
+    const b = c.querySelector("." + block + "-vsel");
+    if(b) b.checked = !!on;
     c.classList.toggle("on", !!on);
   });
-  ttsUpdateVoiceCount();
+  updateVoiceBlockCount(block);
 }
-function ttsSelectedItems(){
+function updateVoiceBlockCount(block){
+  const n = document.querySelectorAll("." + block + "-vsel:checked").length;
+  const el = document.getElementById(block + "Count");
+  if(el) el.textContent = n ? `已选 ${n} 个音色` : "";
+}
+function toggleMoreVoices(block){
+  VOICE_MORE[block] = !VOICE_MORE[block];
+  const b = document.getElementById(block + "MoreBtn");
+  if(b) b.textContent = VOICE_MORE[block] ? "收起克隆/设计音色" : "显示克隆/设计音色";
+  renderVoiceBlock(block);
+}
+function selectedVoices(block){
+  return [...document.querySelectorAll("." + block + "-vsel:checked")]
+    .map(b => TTS_VOICES.find(v => v.key === b.dataset.key)).filter(Boolean);
+}
+function selectedModels(block){
+  return [...document.querySelectorAll("." + block + "-model:checked")].map(c => c.dataset.model);
+}
+function synthItemOf(v, m){
+  return v.kind === "preset"
+    ? {model: m, kind: "preset", speaker: v.name, name: v.label}
+    : {model: m, kind: v.kind, voice_id: v.voice_id, name: v.label};
+}
+function langValue(id){
+  const el = document.getElementById(id);
+  return (el && el.value) || "Auto";
+}
+async function runVoiceCompare(block){
+  const ta = document.getElementById(block + "Text");
+  const text = (ta && ta.value || "").trim();
+  if(!text){ showToast("请输入要合成的文本", "err"); return; }
+  const voices = selectedVoices(block);
+  const models = selectedModels(block);
+  if(!voices.length){ showToast("请先勾选音色", "err"); return; }
+  if(!models.length){ showToast("请先勾选模型", "err"); return; }
   const items = [];
-  document.querySelectorAll("#ttsVoiceList .tts-vrow").forEach(row=>{
-    const box = row.querySelector(".tts-vsel");
-    if(!box || !box.checked) return;
-    const v = TTS_VOICES.find(x => x.key === box.dataset.key);
-    if(!v) return;
-    const models = [...row.querySelectorAll(".tts-vmodel:checked")].map(c=>c.dataset.model);
-    (models.length ? models : (v.models || ["qwen3-tts"]).slice(0, 1)).forEach(m=>{
-      items.push(v.kind === "preset"
-        ? {model: m, kind: "preset", speaker: v.name, name: v.label}
-        : {model: m, kind: v.kind, voice_id: v.voice_id, name: v.label});
-    });
-  });
-  return items;
-}
-let TTS_RES = {on:false, idx:0, rows:[]};
-const TTS_JOB_KEY = "ih_tts_job";
-async function ttsGoGrouped(){
-  const textEl = document.getElementById("ttsTextCustom");
-  const text = (textEl && textEl.value || "").trim();
-  if(!text){ ttsMsg("请输入要合成的文本", true); return; }
-  const items = ttsSelectedItems();
-  if(!items.length){ ttsMsg("请先勾选音色（可多选）", true); showToast("请先勾选音色", "err"); return; }
-  const btn = document.getElementById("ttsGo");
+  if(block === "vc"){
+    voices.forEach(v => models.forEach(m=>{
+      if((v.models || []).includes(m)) items.push(synthItemOf(v, m));
+    }));
+  }else{
+    models.forEach(m => voices.forEach(v=>{
+      if((v.models || []).includes(m)) items.push(synthItemOf(v, m));
+    }));
+  }
+  if(!items.length){ showToast("所选音色不支持所选模型", "err"); return; }
+  const outId = block + "Out";
+  const groupBy = block === "vc" ? "voice" : "model";
+  const btn = document.getElementById(block + "Go");
   if(btn) btn.disabled = true;
   try{
     const r = await fetch("/api/tts/synth_job", {method:"POST",
       headers:{"Content-Type":"application/json"},
-      body: JSON.stringify({text, language: ttsLangValue("custom"), items})});
+      body: JSON.stringify({text, language: langValue(block + "Lang"), items})});
     const d = await r.json().catch(()=>({}));
     if(!r.ok) throw new Error(d.detail || ("HTTP " + r.status));
     const labels = items.map(it =>
-      (TTS_MODEL_LABELS_JS[it.model] || it.model) + " · " + (it.name || it.speaker || ""));
-    try{ localStorage.setItem(TTS_JOB_KEY, JSON.stringify({id: d.job_id, labels})); }catch(e){}
-    renderTTSJobPreview(items, d.grp);
+      (TTS_MODEL_LABELS_JS[it.model] || it.model) + " · " + (it.name || ""));
+    saveResume(d.job_id, outId, groupBy, labels);
+    renderJobPreview(items, outId, d.grp, groupBy);
     fpStart("语音合成对比", labels);
-    ttsMsg("合成中…");
-    await ttsPollJob(d.job_id);
+    await pollJob(d.job_id, outId, groupBy);
   }catch(e){
-    ttsMsg("合成失败：" + e.message, true);
     showToast("合成失败：" + e.message, "err");
   }finally{ if(btn) btn.disabled = false; }
 }
-function renderTTSJobPreview(items, grp){
-  const box = document.getElementById("ttsOut");
+function jobCard(it){
+  if(it.status === "ok"){
+    return `<div class="res tts-resultitem" data-id="${esc(it.id || "")}">
+      <div class="hd"><b>${esc(it.model_label || it.model)}</b>${badge("ok")}</div>
+      <div style="padding:10px 12px"><audio controls preload="none" src="/api/tts/audio/${encodeURIComponent(it.file)}" style="width:100%"></audio></div>
+      <div class="ft"><span>${esc(it.voice || "")}</span><span>${Number(it.duration || 0).toFixed(1)}s · 生成 ${Number(it.elapsed || 0).toFixed(1)}s · ${ttsFmtSize(it.size)}</span></div>
+      <div style="padding:0 12px 10px"><a class="mini link" style="font-size:14px" href="/api/tts/audio/${encodeURIComponent(it.file)}" download="tts_${esc(it.id || "")}.wav">下载</a></div>
+    </div>`;
+  }
+  if(it.status === "error"){
+    return `<div class="res"><div class="hd"><b>${esc(it.model_label || it.model)}</b>${badge("err")}</div>
+      <div style="padding:12px;color:#ff9a9a;font-size:14px">${esc(it.voice || "")} · ${esc(it.error || "失败")}</div></div>`;
+  }
+  const st = it.status === "running" ? "生成中…" : "排队/生成中…";
+  return `<div class="res"><div class="hd"><b>${esc(it.model_label || it.model)}</b>${badge("running")}</div>
+    <div style="padding:30px 12px;text-align:center;color:#a9b3c6">${esc(it.voice || "")}<br>${st}</div></div>`;
+}
+function groupHeadText(it, groupBy){
+  return groupBy === "model"
+    ? "模型：" + (it.model_label || it.model)
+    : "音色：" + (it.voice || "");
+}
+function renderJobPreview(items, outId, grp, groupBy){
+  const box = document.getElementById(outId);
   if(!box) return;
   ttsStopResAuto();
-  const cards = items.map(it=>{
+  let last = null, html = "";
+  html += `<div class="sub" style="margin-bottom:8px">本次生成 · 批次 <b>${esc(grp || "")}</b> · 进行中 0/${items.length}</div><div class="grid">`;
+  items.forEach(it=>{
+    const h = groupHeadText(it, groupBy);
+    if(h !== last){ html += `<div class="sub" style="grid-column:1/-1;font-weight:600;margin-top:6px">${esc(h)}</div>`; last = h; }
     const label = TTS_MODEL_LABELS_JS[it.model] || it.model;
-    return `<div class="res"><div class="hd"><b>${esc(label)}</b>${badge("running")}</div>
+    html += `<div class="res"><div class="hd"><b>${esc(label)}</b>${badge("running")}</div>
       <div style="padding:30px 12px;text-align:center;color:#a9b3c6">${esc(it.name || it.speaker || "")}<br>排队/生成中…</div></div>`;
-  }).join("");
-  box.innerHTML = `<div class="sub" style="margin-bottom:8px">本次生成 · 批次 <b>${esc(grp || "")}</b> · 进行中 0/${items.length}</div><div class="grid">${cards}</div>`;
+  });
+  html += "</div>";
+  box.innerHTML = html;
 }
-async function ttsPollJob(jobId){
+function renderJobResult(d, outId, groupBy){
+  const box = document.getElementById(outId);
+  if(!box) return;
+  const items = d.items || [];
+  const ok = items.filter(x => x.status === "ok").length;
+  let last = null;
+  let html = `<div class="sub" style="margin-bottom:8px">本次生成 · 批次 <b>${esc(d.grp || "")}</b> · 完成 ${ok}/${items.length}${d.status === "running" ? "（进行中）" : ""}</div><div class="grid">`;
+  items.forEach(it=>{
+    const h = groupHeadText(it, groupBy);
+    if(h !== last){ html += `<div class="sub" style="grid-column:1/-1;font-weight:600;margin-top:6px">${esc(h)}</div>`; last = h; }
+    html += jobCard(it);
+  });
+  html += "</div>";
+  box.innerHTML = html;
+}
+async function pollJob(jobId, outId, groupBy){
   let fails = 0;
   while(true){
     let d = null;
     try{
       const r = await fetch("/api/tts/synth_job/" + encodeURIComponent(jobId), {cache:"no-store"});
       if(r.status === 404){
-        fpDone("合成中断");
-        showToast("合成任务已中断（服务重启？）", "err");
-        try{ localStorage.removeItem(TTS_JOB_KEY); }catch(e){}
-        return;
+        fpDone("合成中断"); showToast("合成任务已中断（服务重启？）", "err");
+        clearResume(); return;
       }
       if(!r.ok) throw new Error("HTTP " + r.status);
       d = await r.json();
     }catch(e){
-      if(++fails >= 3){
-        fpDone("合成中断");
-        showToast("状态获取失败：" + e.message, "err");
-        return;
-      }
+      if(++fails >= 3){ fpDone("合成中断"); showToast("状态获取失败：" + e.message, "err"); return; }
       await new Promise(res=>setTimeout(res, 2500));
       continue;
     }
     fails = 0;
-    renderTTSJob(d);
+    renderJobResult(d, outId, groupBy);
     (d.items || []).forEach((it, i)=>{
       fpSet(i, it.status === "ok" ? "ok" : it.status === "error" ? "err" : "run");
     });
     if(d.status && d.status !== "running"){
-      const ok = (d.items || []).filter(x=>x.status === "ok").length;
+      const ok = (d.items || []).filter(x => x.status === "ok").length;
       const total = (d.items || []).length;
       fpDone(`合成完成（${ok}/${total}）`);
-      ttsMsg(`合成完成（${ok}/${total}）`);
-      try{ localStorage.removeItem(TTS_JOB_KEY); }catch(e){}
+      clearResume();
       loadTTS(); refreshModelChips();
       return;
     }
     await new Promise(res=>setTimeout(res, 2500));
   }
 }
-function renderTTSJob(d){
-  const box = document.getElementById("ttsOut");
-  if(!box) return;
-  const items = d.items || [];
-  const ok = items.filter(x=>x.status === "ok").length;
-  const cards = items.map(it=>{
-    if(it.status === "ok"){
-      return `<div class="res tts-resultitem" data-id="${esc(it.id || "")}">
-        <div class="hd"><b>${esc(it.model_label || it.model)}</b>${badge("ok")}</div>
-        <div style="padding:10px 12px"><audio controls preload="none" src="/api/tts/audio/${encodeURIComponent(it.file)}" style="width:100%"></audio></div>
-        <div class="ft"><span>${esc(it.voice || "")}</span><span>${Number(it.duration || 0).toFixed(1)}s · 生成 ${Number(it.elapsed || 0).toFixed(1)}s · ${ttsFmtSize(it.size)}</span></div>
-        <div style="padding:0 12px 10px"><a class="mini link" style="font-size:14px" href="/api/tts/audio/${encodeURIComponent(it.file)}" download="tts_${esc(it.id || "")}.wav">下载</a></div>
-      </div>`;
-    }
-    if(it.status === "error"){
-      return `<div class="res"><div class="hd"><b>${esc(it.model_label || it.model)}</b>${badge("err")}</div>
-        <div style="padding:12px;color:#ff9a9a;font-size:14px">${esc(it.voice || "")} · ${esc(it.error || "失败")}</div></div>`;
-    }
-    const st = it.status === "running" ? "生成中…" : "排队/生成中…";
-    return `<div class="res"><div class="hd"><b>${esc(it.model_label || it.model)}</b>${badge("running")}</div>
-      <div style="padding:30px 12px;text-align:center;color:#a9b3c6">${esc(it.voice || "")}<br>${st}</div></div>`;
-  }).join("");
-  box.innerHTML = `<div class="sub" style="margin-bottom:8px">本次生成 · 批次 <b>${esc(d.grp || "")}</b> · 完成 ${ok}/${items.length}${d.status === "running" ? "（进行中）" : ""}</div><div class="grid">${cards}</div>`;
+function saveResume(id, outId, groupBy, labels){
+  try{ localStorage.setItem(TTS_JOB_KEY, JSON.stringify({id, outId, groupBy, labels})); }catch(e){}
 }
+function clearResume(){ try{ localStorage.removeItem(TTS_JOB_KEY); }catch(e){} }
 async function ttsResumeJob(){
   let saved = null;
   try{ saved = JSON.parse(localStorage.getItem(TTS_JOB_KEY) || "null"); }catch(e){}
   if(!saved || !saved.id) return;
+  const outId = saved.outId || "vcOut";
+  const groupBy = saved.groupBy || "voice";
   try{
     const r = await fetch("/api/tts/synth_job/" + encodeURIComponent(saved.id), {cache:"no-store"});
-    if(!r.ok){ try{ localStorage.removeItem(TTS_JOB_KEY); }catch(e){} return; }
+    if(!r.ok){ clearResume(); return; }
     const d = await r.json();
-    renderTTSJob(d);
+    renderJobResult(d, outId, groupBy);
     if(d.status === "running"){
-      fpStart("语音合成对比", saved.labels || (d.items || []).map(x=>x.model_label));
-      await ttsPollJob(saved.id);
+      fpStart("语音合成对比", saved.labels || []);
+      await pollJob(saved.id, outId, groupBy);
     }else{
-      try{ localStorage.removeItem(TTS_JOB_KEY); }catch(e){}
+      clearResume();
     }
   }catch(e){}
 }
-function ttsPlayResults(){
-  const rows = [...document.querySelectorAll("#ttsOut .tts-resultitem audio")];
+function ttsPlayResults(outId){
+  outId = outId || "vcOut";
+  const rows = [...document.querySelectorAll("#" + outId + " .tts-resultitem audio")];
   if(!rows.length){ showToast("本次还没有可播放的结果", "err"); return; }
-  TTS_RES = {on:true, idx:0, rows};
+  ttsStopResAuto();
+  TTS_RES = {on:true, idx:0, rows, outId};
   ttsPlayResAt(0);
 }
 function ttsPlayResAt(i){
   const st = TTS_RES;
   if(!st.on) return;
-  document.querySelectorAll("#ttsOut .tts-resultitem.tts-playing").forEach(e=>e.classList.remove("tts-playing"));
-  if(i >= st.rows.length){ ttsStopResAuto(); ttsMsg("本次结果播放完毕"); return; }
+  const scope = "#" + st.outId + " ";
+  document.querySelectorAll(scope + ".tts-resultitem.tts-playing").forEach(e=>e.classList.remove("tts-playing"));
+  if(i >= st.rows.length){ ttsStopResAuto(); return; }
   st.idx = i;
   const a = st.rows[i];
   const row = a.closest(".tts-resultitem");
@@ -2986,12 +3064,14 @@ function ttsPlayResAt(i){
 }
 function ttsStopResAuto(){
   TTS_RES.on = false;
-  document.querySelectorAll("#ttsOut .tts-resultitem.tts-playing").forEach(e=>e.classList.remove("tts-playing"));
-  document.querySelectorAll("#ttsOut audio").forEach(a=>{ if(!a.paused) a.pause(); });
+  document.querySelectorAll(".tts-resultitem.tts-playing").forEach(e=>e.classList.remove("tts-playing"));
+  ["vcOut","vmOut","ttsOut"].forEach(id=>{
+    document.querySelectorAll("#" + id + " audio").forEach(a=>{ if(!a.paused) a.pause(); });
+  });
 }
-document.getElementById("ttsOut").addEventListener("ended", e=>{
+document.addEventListener("ended", e=>{
   if(!TTS_RES.on) return;
-  if(e.target.tagName === "AUDIO") ttsPlayResAt(TTS_RES.idx + 1);
+  if(e.target && e.target.tagName === "AUDIO") ttsPlayResAt(TTS_RES.idx + 1);
 }, true);
 
 /* ── 语音库页面 ── */
@@ -3186,7 +3266,7 @@ function vlibRefresh(){
   if(btn && navigator.mediaDevices && navigator.mediaDevices.getUserMedia) btn.style.display = "";
   try{
     const tab = localStorage.getItem("imagehub.tts.tab");
-    if(tab) switchTTSTab(tab);
+    if(tab) switchTTSTab(tab === "custom" ? "design" : tab);
   }catch(e){}
   ["ttsTextCustom","ttsInstructCustom","ttsTextDesign","ttsInstructDesign","ttsRefText","ttsTextClone"].forEach(id=>{
     const el = document.getElementById(id);
