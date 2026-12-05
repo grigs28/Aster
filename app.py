@@ -4714,7 +4714,7 @@ def _tts_synth_worker(job_id):
                                "elapsed": round(elapsed, 1), "size": len(wav)})
             except HTTPException as e:
                 with _tts_synth_jobs_lock:
-                    it.update({"status": "error", "error": str(e.detail),
+                    it.update({"status": "error", "error": str(e.detail)[:300],
                                "elapsed": round(time.time() - t0, 1)})
             except Exception:
                 logger.warning("语音合成失败", exc_info=True)
