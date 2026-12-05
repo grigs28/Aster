@@ -45,7 +45,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.12.2"         # ImageHub 版本号（1.12.2：音色对比内嵌三页签）
+APP_VERSION = "1.12.3"         # ImageHub 版本号（1.12.3：按管理员启用的模型对外提供）
 APP_BUILD = "2026-12-01"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -4628,12 +4628,16 @@ def api_tts_voice_library(request: Request, apikey: Optional[str] = None):
     """全部音色 + 每个音色支持（可勾选）的模型。"""
     if not _tts_authed(apikey, request):
         raise HTTPException(401, "需要登录或 API Key")
+    # 只对外提供管理员在设置里启用的模型（tts_models 非空即启用），
+    # 不在 UI 上宣传未配置的模型（可用性由管理员配置决定）
+    cfg = _settings.get("tts_models") or {}
+    enabled = [m for m in TTS_MODEL_INFO if cfg.get(m)]
     voices = []
-    gateway_models = ["qwen3-tts", *_GATEWAY_VOICE_MODELS]
+    gateway_models = [m for m in ["qwen3-tts", *_GATEWAY_VOICE_MODELS] if m in enabled]
     for name in _tts_presets():
         voices.append({"key": "preset:" + name, "kind": "preset", "name": name,
                        "label": "自定义音色 · " + name,
-                       "models": ["qwen3-tts"]})
+                       "models": [m for m in ["qwen3-tts"] if m in enabled]})
     for v in _list_voices():
         kind = "design" if (v.get("description") or "").strip() else "clone"
         voices.append({"key": "voice:" + v["id"], "kind": kind, "name": v.get("name") or v["id"],
@@ -4641,7 +4645,7 @@ def api_tts_voice_library(request: Request, apikey: Optional[str] = None):
                        "models": gateway_models,
                        "duration": v.get("duration"), "created": v.get("created")})
     return {"models": [{"id": m, "label": TTS_MODEL_INFO[m][0], "desc": TTS_MODEL_INFO[m][1]}
-                       for m in TTS_MODEL_INFO],
+                       for m in enabled],
             "voices": voices}
 
 
@@ -4660,6 +4664,10 @@ def api_tts_synth_group(req: TTSSynthReq, request: Request):
         raise HTTPException(400, "请至少选择一个音色")
     if len(items) > 32:
         raise HTTPException(400, "一次最多 32 个音色组合")
+    tcfg = _settings.get("tts_models") or {}
+    for it in items:
+        if not tcfg.get(it.model):
+            raise HTTPException(400, f"模型 {it.model} 未启用")
     grp = uuid.uuid4().hex[:6]
     out = []
     for it in items:
@@ -4788,6 +4796,10 @@ def api_tts_synth_job(req: TTSSynthReq, request: Request):
         raise HTTPException(400, "请至少选择一个音色")
     if len(items) > 32:
         raise HTTPException(400, "一次最多 32 个音色组合")
+    tcfg = _settings.get("tts_models") or {}
+    for it in items:
+        if not tcfg.get(it.model):
+            raise HTTPException(400, f"模型 {it.model} 未启用")
     grp = uuid.uuid4().hex[:6]
     job_id = uuid.uuid4().hex[:12]
     out = []
