@@ -4801,7 +4801,8 @@ def api_tts_synth_job(req: TTSSynthReq, request: Request):
         _tts_prune_jobs()
         outstanding = [j for j in _tts_synth_jobs.values()
                        if j["status"] in ("queued", "running")]
-        # 每人同时最多 1 个（排队或运行），全局最多 4 个：防单用户占满、也防跨用户打爆
+        # 每人同时最多 2 个（音色对比/模型对比各一个，排队或运行中），全局最多 4 个：
+        # 防单用户占满、也防跨用户打爆；确认为产品需求（见 NOTICE v1.12.0）
         mine = sum(1 for j in outstanding if j.get("owner") == owner)
         if mine >= 2:
             raise HTTPException(429, "你已有语音合成任务在排队，请稍后再试")
