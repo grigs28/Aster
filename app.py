@@ -4802,7 +4802,8 @@ def api_tts_synth_job(req: TTSSynthReq, request: Request):
         outstanding = [j for j in _tts_synth_jobs.values()
                        if j["status"] in ("queued", "running")]
         # 每人同时最多 1 个（排队或运行），全局最多 4 个：防单用户占满、也防跨用户打爆
-        if any(j.get("owner") == owner for j in outstanding):
+        mine = sum(1 for j in outstanding if j.get("owner") == owner)
+        if mine >= 2:
             raise HTTPException(429, "你已有语音合成任务在排队，请稍后再试")
         if len(outstanding) >= 4:
             raise HTTPException(429, "语音合成任务已满，请稍后再试")
