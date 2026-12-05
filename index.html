@@ -421,7 +421,7 @@
         <button class="mini" id="ttsVoiceMoreBtn" onclick="ttsToggleMoreVoices()">显示克隆/设计音色</button>
         <span class="sub" id="ttsVoiceCount"></span>
       </div>
-      <div id="ttsVoiceList" style="max-height:340px;overflow:auto;border:1px solid var(--line);border-radius:8px;margin-top:8px;padding:6px 10px">
+      <div id="ttsVoiceList" class="models" style="max-height:380px;overflow:auto;margin-top:8px;padding:2px">
         <div class="sub" style="padding:8px 0">音色加载中…（TTS 未加载时也可选择，生成时会自动加载）</div>
       </div>
       <textarea id="ttsTextCustom" placeholder="输入要合成的文本（勾选多个音色/模型会按顺序各合成一条）" style="margin-top:10px"></textarea>
@@ -2792,14 +2792,30 @@ function renderTTSVoices(){
         <input type="checkbox" class="tts-vmodel" data-model="${esc(m)}" checked> ${esc(TTS_MODEL_LABELS_JS[m] || m)}
       </label>`).join("");
     const kindTxt = v.kind === "preset" ? "预设" : (v.kind === "design" ? "设计" : "克隆");
-    return `<div class="tts-vrow" data-key="${esc(v.key)}" style="display:flex;gap:10px;align-items:center;padding:5px 0;border-bottom:1px dashed var(--line);flex-wrap:wrap">
-      <input type="checkbox" class="tts-vsel" data-key="${esc(v.key)}" onchange="ttsUpdateVoiceCount()">
-      <span style="font-size:14px">${esc(v.label)}</span>
-      <span class="tag">${kindTxt}</span>
-      <span class="sub" style="font-size:12px">模型</span>${models}
+    return `<div class="card tts-vrow" data-key="${esc(v.key)}" onclick="ttsVoiceCardClick(event, this)">
+      <div class="cardhead">
+        <input type="checkbox" class="tts-vsel cardchk" data-key="${esc(v.key)}" onchange="ttsVoiceCardSync(this.closest('.card'))">
+        <div style="min-width:0">
+          <b>${esc(v.label)}</b>
+          <div class="sub" style="font-size:12px">${kindTxt}${v.duration ? " · 参考 " + Number(v.duration).toFixed(1) + "s" : ""}</div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:4px">${models}</div>
+        </div>
+      </div>
     </div>`;
   }).join("") + (filtered.length > shown.length
     ? `<div class="sub" style="padding:6px 0">还有 ${filtered.length - shown.length} 个，输入搜索缩小范围</div>` : "");
+  ttsUpdateVoiceCount();
+}
+function ttsVoiceCardClick(e, card){
+  const t = e.target;
+  if(t && (t.tagName === "INPUT" || (t.closest && t.closest("label")))) return;
+  const box = card.querySelector(".tts-vsel");
+  if(box){ box.checked = !box.checked; ttsVoiceCardSync(card); }
+}
+function ttsVoiceCardSync(card){
+  if(!card) return;
+  const box = card.querySelector(".tts-vsel");
+  card.classList.toggle("on", !!(box && box.checked));
   ttsUpdateVoiceCount();
 }
 function ttsUpdateVoiceCount(){
@@ -2809,6 +2825,9 @@ function ttsUpdateVoiceCount(){
 }
 function ttsVoiceSelectAll(on){
   document.querySelectorAll("#ttsVoiceList .tts-vsel").forEach(b=>{ b.checked = !!on; });
+  document.querySelectorAll("#ttsVoiceList .tts-vrow").forEach(c=>{
+    c.classList.toggle("on", !!on);
+  });
   ttsUpdateVoiceCount();
 }
 function ttsSelectedItems(){
@@ -2828,6 +2847,7 @@ function ttsSelectedItems(){
   return items;
 }
 let TTS_RES = {on:false, idx:0, rows:[]};
+const TTS_JOB_KEY = "ih_tts_job";
 async function ttsGoGrouped(){
   const textEl = document.getElementById("ttsTextCustom");
   const text = (textEl && textEl.value || "").trim();
@@ -2836,41 +2856,115 @@ async function ttsGoGrouped(){
   if(!items.length){ ttsMsg("请先勾选音色（可多选）", true); showToast("请先勾选音色", "err"); return; }
   const btn = document.getElementById("ttsGo");
   if(btn) btn.disabled = true;
-  ttsMsg(`合成中… ${items.length} 个组合`);
-  showToast("正在合成…");
-  const timer = setInterval(async ()=>{ showToast(await ttsWaitText()); }, 1500);
   try{
-    const r = await fetch("/api/tts/synth_group", {method:"POST",
+    const r = await fetch("/api/tts/synth_job", {method:"POST",
       headers:{"Content-Type":"application/json"},
       body: JSON.stringify({text, language: ttsLangValue("custom"), items})});
     const d = await r.json().catch(()=>({}));
     if(!r.ok) throw new Error(d.detail || ("HTTP " + r.status));
-    renderTTSSynthResults(d);
-    const ok = (d.items || []).filter(x=>!x.error).length;
-    showToast(`合成完成（${ok}/${items.length}）`, "ok");
-    ttsMsg("合成完成");
-  }catch(e){ ttsMsg("合成失败：" + e.message, true); showToast("合成失败：" + e.message, "err"); }
-  finally{ clearInterval(timer); if(btn) btn.disabled = false; loadTTS(); refreshModelChips(); }
+    const labels = items.map(it =>
+      (TTS_MODEL_LABELS_JS[it.model] || it.model) + " · " + (it.name || it.speaker || ""));
+    try{ localStorage.setItem(TTS_JOB_KEY, JSON.stringify({id: d.job_id, labels})); }catch(e){}
+    renderTTSJobPreview(items, d.grp);
+    fpStart("语音合成对比", labels);
+    ttsMsg("合成中…");
+    await ttsPollJob(d.job_id);
+  }catch(e){
+    ttsMsg("合成失败：" + e.message, true);
+    showToast("合成失败：" + e.message, "err");
+  }finally{ if(btn) btn.disabled = false; }
 }
-function renderTTSSynthResults(d){
+function renderTTSJobPreview(items, grp){
   const box = document.getElementById("ttsOut");
   if(!box) return;
   ttsStopResAuto();
-  const items = d.items || [];
-  const ok = items.filter(x=>!x.error).length;
-  box.innerHTML = `<div class="sub" style="margin-bottom:8px">本次生成 · 批次 <b>${esc(d.grp || "")}</b> · 成功 ${ok}/${items.length}</div>` +
-    items.map(it=>{
-      if(it.error){
-        return `<div class="sub" style="padding:6px 0;color:var(--err)">${esc(it.model_label || it.model)} · ${esc(it.voice || "")}：${esc(it.error)}</div>`;
+  const cards = items.map(it=>{
+    const label = TTS_MODEL_LABELS_JS[it.model] || it.model;
+    return `<div class="res"><div class="hd"><b>${esc(label)}</b>${badge("running")}</div>
+      <div style="padding:30px 12px;text-align:center;color:#a9b3c6">${esc(it.name || it.speaker || "")}<br>排队/生成中…</div></div>`;
+  }).join("");
+  box.innerHTML = `<div class="sub" style="margin-bottom:8px">本次生成 · 批次 <b>${esc(grp || "")}</b> · 进行中 0/${items.length}</div><div class="grid">${cards}</div>`;
+}
+async function ttsPollJob(jobId){
+  let fails = 0;
+  while(true){
+    let d = null;
+    try{
+      const r = await fetch("/api/tts/synth_job/" + encodeURIComponent(jobId), {cache:"no-store"});
+      if(r.status === 404){
+        fpDone("合成中断");
+        showToast("合成任务已中断（服务重启？）", "err");
+        try{ localStorage.removeItem(TTS_JOB_KEY); }catch(e){}
+        return;
       }
-      return `<div class="tts-resultitem" data-id="${esc(it.id)}" style="display:flex;gap:10px;align-items:center;padding:8px 0;border-bottom:1px solid var(--line);flex-wrap:wrap">
-        <audio controls preload="none" src="/api/tts/audio/${encodeURIComponent(it.file)}" style="height:32px"></audio>
-        <span class="tag">${esc(it.model_label || it.model)}</span>
-        <span class="tag">${esc(it.voice || "")}</span>
-        <span class="sub">时长 ${Number(it.duration || 0).toFixed(1)}s · 生成 ${Number(it.elapsed || 0).toFixed(1)}s · ${ttsFmtSize(it.size)}</span>
-        <a class="mini link" style="font-size:14px" href="/api/tts/audio/${encodeURIComponent(it.file)}" download="tts_${esc(it.id)}.wav">下载</a>
+      if(!r.ok) throw new Error("HTTP " + r.status);
+      d = await r.json();
+    }catch(e){
+      if(++fails >= 3){
+        fpDone("合成中断");
+        showToast("状态获取失败：" + e.message, "err");
+        return;
+      }
+      await new Promise(res=>setTimeout(res, 2500));
+      continue;
+    }
+    fails = 0;
+    renderTTSJob(d);
+    (d.items || []).forEach((it, i)=>{
+      fpSet(i, it.status === "ok" ? "ok" : it.status === "error" ? "err" : "run");
+    });
+    if(d.status && d.status !== "running"){
+      const ok = (d.items || []).filter(x=>x.status === "ok").length;
+      const total = (d.items || []).length;
+      fpDone(`合成完成（${ok}/${total}）`);
+      ttsMsg(`合成完成（${ok}/${total}）`);
+      try{ localStorage.removeItem(TTS_JOB_KEY); }catch(e){}
+      loadTTS(); refreshModelChips();
+      return;
+    }
+    await new Promise(res=>setTimeout(res, 2500));
+  }
+}
+function renderTTSJob(d){
+  const box = document.getElementById("ttsOut");
+  if(!box) return;
+  const items = d.items || [];
+  const ok = items.filter(x=>x.status === "ok").length;
+  const cards = items.map(it=>{
+    if(it.status === "ok"){
+      return `<div class="res tts-resultitem" data-id="${esc(it.id || "")}">
+        <div class="hd"><b>${esc(it.model_label || it.model)}</b>${badge("ok")}</div>
+        <div style="padding:10px 12px"><audio controls preload="none" src="/api/tts/audio/${encodeURIComponent(it.file)}" style="width:100%"></audio></div>
+        <div class="ft"><span>${esc(it.voice || "")}</span><span>${Number(it.duration || 0).toFixed(1)}s · 生成 ${Number(it.elapsed || 0).toFixed(1)}s · ${ttsFmtSize(it.size)}</span></div>
+        <div style="padding:0 12px 10px"><a class="mini link" style="font-size:14px" href="/api/tts/audio/${encodeURIComponent(it.file)}" download="tts_${esc(it.id || "")}.wav">下载</a></div>
       </div>`;
-    }).join("");
+    }
+    if(it.status === "error"){
+      return `<div class="res"><div class="hd"><b>${esc(it.model_label || it.model)}</b>${badge("err")}</div>
+        <div style="padding:12px;color:#ff9a9a;font-size:14px">${esc(it.voice || "")} · ${esc(it.error || "失败")}</div></div>`;
+    }
+    const st = it.status === "running" ? "生成中…" : "排队/生成中…";
+    return `<div class="res"><div class="hd"><b>${esc(it.model_label || it.model)}</b>${badge("running")}</div>
+      <div style="padding:30px 12px;text-align:center;color:#a9b3c6">${esc(it.voice || "")}<br>${st}</div></div>`;
+  }).join("");
+  box.innerHTML = `<div class="sub" style="margin-bottom:8px">本次生成 · 批次 <b>${esc(d.grp || "")}</b> · 完成 ${ok}/${items.length}${d.status === "running" ? "（进行中）" : ""}</div><div class="grid">${cards}</div>`;
+}
+async function ttsResumeJob(){
+  let saved = null;
+  try{ saved = JSON.parse(localStorage.getItem(TTS_JOB_KEY) || "null"); }catch(e){}
+  if(!saved || !saved.id) return;
+  try{
+    const r = await fetch("/api/tts/synth_job/" + encodeURIComponent(saved.id), {cache:"no-store"});
+    if(!r.ok){ try{ localStorage.removeItem(TTS_JOB_KEY); }catch(e){} return; }
+    const d = await r.json();
+    renderTTSJob(d);
+    if(d.status === "running"){
+      fpStart("语音合成对比", saved.labels || (d.items || []).map(x=>x.model_label));
+      await ttsPollJob(saved.id);
+    }else{
+      try{ localStorage.removeItem(TTS_JOB_KEY); }catch(e){}
+    }
+  }catch(e){}
 }
 function ttsPlayResults(){
   const rows = [...document.querySelectorAll("#ttsOut .tts-resultitem audio")];
@@ -3123,6 +3217,7 @@ function switchPage(name){
   } else if(name === "tts"){
     loadTTS();
     loadTTSVoiceLibrary();
+    ttsResumeJob();
   } else if(!_pageLoaded.has(name)){
     _pageLoaded.add(name);
     if(name === "admin"){

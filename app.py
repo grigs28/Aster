@@ -45,7 +45,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.11.0"         # ImageHub 版本号（1.11.0：语音库 · 音色×模型多选整组生成）
+APP_VERSION = "1.11.1"         # ImageHub 版本号（1.11.1：语音合成改为对比式异步逐条出结果）
 APP_BUILD = "2026-12-01"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -4668,6 +4668,116 @@ def api_tts_synth_group(req: TTSSynthReq, request: Request):
         except Exception as e:
             out.append({"model": it.model, "voice": label, "error": str(e)[:200]})
     return {"grp": grp, "items": out}
+
+
+_tts_synth_jobs = {}
+_tts_synth_jobs_lock = threading.Lock()
+_tts_synth_run_lock = threading.Lock()   # 同一时间只跑一批，避免并发抢显存
+
+
+def _tts_prune_jobs():
+    now = time.time()
+    keep = {jid: job for jid, job in _tts_synth_jobs.items()
+            if job["status"] == "running" or now - job["created"] <= 3600}
+    if len(keep) > 100:
+        for jid, _ in sorted(keep.items(), key=lambda kv: kv[1]["created"])[:len(keep) - 100]:
+            keep.pop(jid, None)
+    _tts_synth_jobs.clear()
+    _tts_synth_jobs.update(keep)
+
+
+def _tts_synth_worker(job_id):
+    with _tts_synth_run_lock:
+        with _tts_synth_jobs_lock:
+            job = _tts_synth_jobs.get(job_id)
+        if not job:
+            return
+        text, language = job["text"], job["language"]
+        for it in job["items"]:
+            with _tts_synth_jobs_lock:
+                it["status"] = "running"
+            t0 = time.time()
+            try:
+                item = TTSSynthItem(model=it["model"], kind=it["kind"],
+                                    voice_id=it.get("voice_id"),
+                                    speaker=it.get("speaker"),
+                                    name=it.get("voice"))
+                wav, variant, speaker, label = _tts_synth_item(item, text, language)
+                elapsed = time.time() - t0
+                jid, name = _tts_save_result(
+                    variant, text, language, speaker, "", wav, elapsed,
+                    model=it["model"], grp=job["grp"], voice=label)
+                with _tts_synth_jobs_lock:
+                    it.update({"status": "ok", "id": jid, "file": name,
+                               "voice": label,
+                               "duration": _wav_duration_bytes(wav),
+                               "elapsed": round(elapsed, 1), "size": len(wav)})
+            except HTTPException as e:
+                with _tts_synth_jobs_lock:
+                    it.update({"status": "error", "error": str(e.detail),
+                               "elapsed": round(time.time() - t0, 1)})
+            except Exception:
+                logger.warning("语音合成失败", exc_info=True)
+                with _tts_synth_jobs_lock:
+                    it.update({"status": "error", "error": "合成失败",
+                               "elapsed": round(time.time() - t0, 1)})
+        with _tts_synth_jobs_lock:
+            job["status"] = "done"
+
+
+@app.post("/api/tts/synth_job")
+def api_tts_synth_job(req: TTSSynthReq, request: Request):
+    """异步整组合成：立即返回 job_id，前端轮询逐条出结果。"""
+    if not _tts_authed(req.apikey, request):
+        raise HTTPException(401, "需要登录或 API Key")
+    text = (req.text or "").strip()
+    if not text:
+        raise HTTPException(400, "text 不能为空")
+    if len(text) > 2000:
+        raise HTTPException(400, "text 不能超过 2000 字")
+    items = req.items or []
+    if not items:
+        raise HTTPException(400, "请至少选择一个音色")
+    if len(items) > 32:
+        raise HTTPException(400, "一次最多 32 个音色组合")
+    grp = uuid.uuid4().hex[:6]
+    job_id = uuid.uuid4().hex[:12]
+    out = []
+    for it in items:
+        if it.kind == "preset":
+            label = "自定义音色 · " + (it.speaker or it.name or "").strip()
+        else:
+            v = _load_voice(it.voice_id or "")
+            label = _voice_label_of(v) if v else (it.name or it.voice_id or "")
+        out.append({"model": it.model,
+                    "model_label": TTS_MODEL_LABELS.get(it.model, it.model),
+                    "kind": it.kind, "voice_id": it.voice_id,
+                    "speaker": it.speaker, "voice": label,
+                    "status": "queued", "id": None, "file": None,
+                    "duration": 0, "elapsed": 0, "size": 0, "error": None})
+    job = {"id": job_id, "status": "running", "created": time.time(),
+           "grp": grp, "text": text, "language": req.language,
+           "items": out}
+    with _tts_synth_jobs_lock:
+        _tts_prune_jobs()
+        _tts_synth_jobs[job_id] = job
+    threading.Thread(target=_tts_synth_worker, args=(job_id,), daemon=True).start()
+    return {"job_id": job_id, "grp": grp}
+
+
+@app.get("/api/tts/synth_job/{job_id}")
+def api_tts_synth_job_get(job_id: str, request: Request,
+                          apikey: Optional[str] = None):
+    if not _tts_authed(apikey, request):
+        raise HTTPException(401, "需要登录或 API Key")
+    with _tts_synth_jobs_lock:
+        job = _tts_synth_jobs.get(job_id)
+        view = json.loads(json.dumps(job, ensure_ascii=False)) if job else None
+    if not view:
+        raise HTTPException(404, "任务不存在或已过期")
+    view["done"] = sum(1 for x in view["items"]
+                       if x["status"] in ("ok", "error"))
+    return view
 
 
 @app.get("/api/tts/groups")
