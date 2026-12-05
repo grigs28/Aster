@@ -65,6 +65,11 @@
   .tts-resultitem.tts-playing{background:rgba(90,140,255,.10);border-left:3px solid var(--accent);padding-left:7px}
   .tag{display:inline-block;padding:1px 8px;border-radius:10px;border:1px solid var(--line);
        background:rgba(91,140,255,.10);font-size:12px;color:var(--text);white-space:nowrap}
+  .modelrow{display:flex;gap:9px;align-items:flex-start;padding:6px 0;border-bottom:1px dashed var(--line)}
+  .modelrow b{font-size:14px}
+  .modelrow .sub{font-size:12px;line-height:1.5}
+  .off{opacity:.42}
+  .card.off{cursor:not-allowed}
   .api-table{width:100%;border-collapse:collapse;margin-top:10px;font-size:14px}
   .api-table th,.api-table td{border-bottom:1px solid var(--line);padding:6px 8px;text-align:left;vertical-align:top}
   .api-table th{color:var(--text);font-weight:600}
@@ -408,55 +413,38 @@
   </div>
 
   <div class="panel">
-    <h2>音色对比（同一模型 · 不同音色）</h2>
-    <div class="row" style="gap:12px;align-items:center;flex-wrap:wrap">
-      <span class="small">模型（可多选）</span>
-      <span id="vcModels" class="row" style="gap:12px"></span>
+    <h2>音色对比</h2>
+    <div style="display:flex;gap:18px;align-items:flex-start;flex-wrap:wrap">
+      <div style="flex:1;min-width:320px">
+        <div class="row" style="justify-content:space-between;align-items:center">
+          <span class="small">模型（可多选）</span><span class="sub" id="cmpModelCount"></span>
+        </div>
+        <div id="cmpModels" style="margin-top:6px;max-height:380px;overflow:auto">
+          <div class="sub">模型加载中…</div>
+        </div>
+      </div>
+      <div style="flex:1.2;min-width:340px">
+        <div class="row" style="gap:10px;align-items:center;flex-wrap:wrap">
+          <span class="small">音色（可多选）</span>
+          <label class="small">搜索 <input id="cmpSearch" placeholder="名称 / voice_id" oninput="renderCmpVoices()" style="width:140px"></label>
+          <button class="mini" onclick="cmpVoiceAll(true)">全选</button>
+          <button class="mini" onclick="cmpVoiceAll(false)">清空</button>
+          <button class="mini" id="cmpMoreBtn" onclick="cmpToggleMore()">显示克隆/设计音色</button>
+          <span class="sub" id="cmpVoiceCount"></span>
+        </div>
+        <div id="cmpVoices" class="models" style="max-height:380px;overflow:auto;margin-top:6px">
+          <div class="sub">音色加载中…</div>
+        </div>
+      </div>
     </div>
-    <div class="row" style="margin-top:8px;gap:10px;align-items:center;flex-wrap:wrap">
-      <label class="small">搜索音色 <input id="vcSearch" placeholder="名称 / voice_id" oninput="renderVoiceBlock('vc')" style="width:170px"></label>
-      <button class="mini" onclick="voiceBlockAll('vc', true)">全选</button>
-      <button class="mini" onclick="voiceBlockAll('vc', false)">清空</button>
-      <button class="mini" id="vcMoreBtn" onclick="toggleMoreVoices('vc')">显示克隆/设计音色</button>
-      <span class="sub" id="vcCount"></span>
-    </div>
-    <div id="vcVoices" class="models" style="max-height:320px;overflow:auto;margin-top:8px">
-      <div class="sub">音色加载中…</div>
-    </div>
-    <textarea id="vcText" placeholder="输入要合成的文本（勾选的音色都会各合成一条）" style="margin-top:10px"></textarea>
+    <textarea id="cmpText" placeholder="输入要合成的文本（所选音色 × 模型各合成一条）" style="margin-top:12px"></textarea>
     <div class="row" style="margin-top:10px;gap:12px;align-items:center;flex-wrap:wrap">
-      <label class="small">语言 <select id="vcLang"><option>Auto</option><option>Chinese</option><option>English</option></select></label>
-      <button class="mini primary" id="vcGo" onclick="runVoiceCompare('vc')">生成对比</button>
-      <button class="mini" onclick="ttsPlayResults('vcOut')">轮播结果</button>
-      <span class="sub" id="vcHint"></span>
+      <label class="small">语言 <select id="cmpLang"><option>Auto</option><option>Chinese</option><option>English</option></select></label>
+      <button class="mini primary" id="cmpGo" onclick="runCompare()">生成对比</button>
+      <button class="mini" onclick="ttsPlayResults('cmpOut')">轮播结果</button>
+      <span class="sub" id="cmpHint"></span>
     </div>
-    <div id="vcOut" style="margin-top:14px"></div>
-  </div>
-
-  <div class="panel">
-    <h2>模型对比（同一音色 · 不同模型）</h2>
-    <div class="row" style="gap:10px;align-items:center;flex-wrap:wrap">
-      <label class="small">搜索音色 <input id="vmSearch" placeholder="名称 / voice_id" oninput="renderVoiceBlock('vm')" style="width:170px"></label>
-      <button class="mini" onclick="voiceBlockAll('vm', true)">全选</button>
-      <button class="mini" onclick="voiceBlockAll('vm', false)">清空</button>
-      <button class="mini" id="vmMoreBtn" onclick="toggleMoreVoices('vm')">显示克隆/设计音色</button>
-      <span class="sub" id="vmCount"></span>
-    </div>
-    <div id="vmVoices" class="models" style="max-height:320px;overflow:auto;margin-top:8px">
-      <div class="sub">音色加载中…</div>
-    </div>
-    <div class="row" style="margin-top:10px;gap:12px;align-items:center;flex-wrap:wrap">
-      <span class="small">模型（可多选）</span>
-      <span id="vmModels" class="row" style="gap:12px"></span>
-    </div>
-    <textarea id="vmText" placeholder="输入要合成的文本（勾选的模型都会各合成一条）" style="margin-top:10px"></textarea>
-    <div class="row" style="margin-top:10px;gap:12px;align-items:center;flex-wrap:wrap">
-      <label class="small">语言 <select id="vmLang"><option>Auto</option><option>Chinese</option><option>English</option></select></label>
-      <button class="mini primary" id="vmGo" onclick="runVoiceCompare('vm')">生成对比</button>
-      <button class="mini" onclick="ttsPlayResults('vmOut')">轮播结果</button>
-      <span class="sub" id="vmHint"></span>
-    </div>
-    <div id="vmOut" style="margin-top:14px"></div>
+    <div id="cmpOut" style="margin-top:14px"></div>
   </div>
 
   <div class="panel">
@@ -2434,7 +2422,7 @@ function fillTTSVoices(d){
   if(sp && d.speakers && d.speakers.length){
     sp.innerHTML = d.speakers.map(s=>`<option value="${esc(s.name)}">${esc(s.name)} · ${esc(s.description||"")}</option>`).join("");
   }
-  ["ttsLangDesign","ttsLangClone","vcLang","vmLang"].forEach(id=>{
+  ["ttsLangDesign","ttsLangClone","cmpLang"].forEach(id=>{
     const el = document.getElementById(id);
     if(el && d.languages && d.languages.length){
       const cur = el.value;
@@ -2782,12 +2770,9 @@ function ttsToggleAuto(){
   ttsPlayIndex(0);
 }
 
-/* ── 音色对比 / 模型对比 ── */
-let TTS_VOICES = [], TTS_VOICE_MODELS = [];
-const TTS_MODEL_LABELS_JS = {"qwen3-tts":"Qwen3-TTS 1.7B","cosyvoice3":"CosyVoice3",
-  "indextts2":"IndexTTS2","moss":"MOSS-TTS","moss-vg":"MOSS-VG",
-  "moss15":"MOSS-TTS v1.5","moss15-8b":"MOSS-TTS v1.5 8B"};
-const VOICE_MORE = {vc:false, vm:false};
+/* ── 音色对比（左模型 / 右音色，双向过滤） ── */
+let TTS_VOICES = [], TTS_MODELS = [], CMP_MORE = false;
+const TTS_MODEL_LABELS_JS = {};
 const TTS_JOB_KEY = "ih_tts_job";
 let TTS_RES = {on:false, idx:0, rows:[], outId:""};
 
@@ -2797,140 +2782,170 @@ async function loadTTSVoiceLibrary(){
     const d = await r.json();
     if(!r.ok) throw new Error(d.detail || ("HTTP " + r.status));
     TTS_VOICES = d.voices || [];
-    TTS_VOICE_MODELS = [...new Set(TTS_VOICES.flatMap(v => v.models || []))];
-    ["vc","vm"].forEach(b=>{ renderModelChips(b); renderVoiceBlock(b); });
+    TTS_MODELS = d.models || [];
+    TTS_MODELS.forEach(m=>{ TTS_MODEL_LABELS_JS[m.id] = m.label; });
+    renderCmpModels();
+    renderCmpVoices();
   }catch(e){
-    ["vcVoices","vmVoices"].forEach(id=>{
-      const box = document.getElementById(id);
-      if(box) box.innerHTML = `<div class="sub" style="padding:8px 0">音色加载失败：${esc(e.message)}</div>`;
+    ["cmpModels","cmpVoices"].forEach(id=>{
+      const b = document.getElementById(id);
+      if(b) b.innerHTML = `<div class="sub" style="padding:8px 0">加载失败：${esc(e.message)}</div>`;
     });
   }
 }
-function renderModelChips(block){
-  const box = document.getElementById(block + "Models");
+function renderCmpModels(){
+  const box = document.getElementById("cmpModels");
   if(!box) return;
-  box.innerHTML = TTS_VOICE_MODELS.map(m=>
-    `<label class="sub" style="display:inline-flex;gap:4px;align-items:center;font-size:14px">
-      <input type="checkbox" class="${block}-model" data-model="${esc(m)}" checked> ${esc(TTS_MODEL_LABELS_JS[m] || m)}
+  box.innerHTML = TTS_MODELS.map(m=>
+    `<label class="modelrow" data-model="${esc(m.id)}">
+      <input type="checkbox" class="cmp-model" data-model="${esc(m.id)}" onchange="cmpAvailability()">
+      <span style="min-width:0"><b>${esc(m.label)}</b><div class="sub">${esc(m.desc || "")}</div></span>
     </label>`).join("");
+  cmpCounts();
 }
-function renderVoiceBlock(block){
-  const box = document.getElementById(block + "Voices");
+function renderCmpVoices(){
+  const box = document.getElementById("cmpVoices");
   if(!box) return;
-  const kwEl = document.getElementById(block + "Search");
+  const kwEl = document.getElementById("cmpSearch");
   const kw = (kwEl && kwEl.value || "").trim().toLowerCase();
-  const showMore = VOICE_MORE[block] || !!kw;
+  const showMore = CMP_MORE || !!kw;
   const list = TTS_VOICES.filter(v => v.kind === "preset" || showMore)
     .filter(v => !kw
-      || String(v.label || "").toLowerCase().includes(kw)
-      || String(v.voice_id || "").toLowerCase().includes(kw)
-      || String(v.name || "").toLowerCase().includes(kw));
+      || String(v.name || "").toLowerCase().includes(kw)
+      || String(v.voice_id || "").toLowerCase().includes(kw));
   if(!list.length){
     box.innerHTML = '<div class="sub" style="padding:8px 0">没有匹配的音色</div>';
-    updateVoiceBlockCount(block); return;
+    cmpCounts(); return;
   }
   const shown = list.slice(0, 200);
-  box.innerHTML = shown.map(v=>{
-    const kindTxt = v.kind === "preset" ? "预设" : (v.kind === "design" ? "设计" : "克隆");
-    return `<div class="card" onclick="voiceCardClick(event, this, '${block}')">
+  box.innerHTML = shown.map(v=>
+    `<div class="card" data-key="${esc(v.key)}" onclick="cmpVoiceClick(event, this)">
       <div class="cardhead">
-        <input type="checkbox" class="${block}-vsel cardchk" data-key="${esc(v.key)}"
-               onchange="voiceCardSync(this.closest('.card'), '${block}')">
+        <input type="checkbox" class="cmp-vsel cardchk" data-key="${esc(v.key)}"
+               onchange="cmpVoiceSync(this.closest('.card'))">
         <div style="min-width:0">
-          <b>${esc(v.label)}</b>
-          <div class="sub" style="font-size:12px">${kindTxt}${v.duration ? " · 参考 " + Number(v.duration).toFixed(1) + "s" : ""}</div>
+          <b>${esc(v.name || v.label || "")} · ${esc(v.kind)}</b>
+          ${v.duration ? `<div class="sub" style="font-size:12px">参考 ${Number(v.duration).toFixed(1)}s</div>` : ""}
         </div>
       </div>
-    </div>`;
-  }).join("") + (list.length > shown.length
-    ? `<div class="sub" style="padding:6px 0">还有 ${list.length - shown.length} 个，输入搜索缩小范围</div>` : "");
-  updateVoiceBlockCount(block);
+    </div>`).join("") + (list.length > shown.length
+      ? `<div class="sub" style="padding:6px 0">还有 ${list.length - shown.length} 个，输入搜索缩小范围</div>` : "");
+  cmpAvailability();
 }
-function voiceCardClick(e, card, block){
+function cmpVoiceClick(e, card){
   const t = e.target;
   if(t && (t.tagName === "INPUT" || (t.closest && t.closest("label")))) return;
-  const b = card.querySelector("." + block + "-vsel");
-  if(b){ b.checked = !b.checked; voiceCardSync(card, block); }
+  const b = card.querySelector(".cmp-vsel");
+  if(b && !b.disabled){ b.checked = !b.checked; cmpVoiceSync(card); }
 }
-function voiceCardSync(card, block){
+function cmpVoiceSync(card){
   if(!card) return;
-  const b = card.querySelector("." + block + "-vsel");
+  const b = card.querySelector(".cmp-vsel");
   card.classList.toggle("on", !!(b && b.checked));
-  updateVoiceBlockCount(block);
+  cmpAvailability();
 }
-function voiceBlockAll(block, on){
-  document.querySelectorAll("#" + block + "Voices .card").forEach(c=>{
-    const b = c.querySelector("." + block + "-vsel");
-    if(b) b.checked = !!on;
-    c.classList.toggle("on", !!on);
+function cmpVoiceAll(on){
+  document.querySelectorAll("#cmpVoices .card").forEach(c=>{
+    const b = c.querySelector(".cmp-vsel");
+    if(b && !b.disabled){ b.checked = !!on; c.classList.toggle("on", !!on); }
   });
-  updateVoiceBlockCount(block);
+  cmpAvailability();
 }
-function updateVoiceBlockCount(block){
-  const n = document.querySelectorAll("." + block + "-vsel:checked").length;
-  const el = document.getElementById(block + "Count");
-  if(el) el.textContent = n ? `已选 ${n} 个音色` : "";
+function cmpToggleMore(){
+  CMP_MORE = !CMP_MORE;
+  const b = document.getElementById("cmpMoreBtn");
+  if(b) b.textContent = CMP_MORE ? "收起克隆/设计音色" : "显示克隆/设计音色";
+  renderCmpVoices();
 }
-function toggleMoreVoices(block){
-  VOICE_MORE[block] = !VOICE_MORE[block];
-  const b = document.getElementById(block + "MoreBtn");
-  if(b) b.textContent = VOICE_MORE[block] ? "收起克隆/设计音色" : "显示克隆/设计音色";
-  renderVoiceBlock(block);
+function cmpSelectedModels(){
+  return [...document.querySelectorAll(".cmp-model:checked")].map(c => c.dataset.model);
 }
-function selectedVoices(block){
-  return [...document.querySelectorAll("." + block + "-vsel:checked")]
-    .map(b => TTS_VOICES.find(v => v.key === b.dataset.key)).filter(Boolean);
+function cmpSelectedVoiceKeys(){
+  return [...document.querySelectorAll(".cmp-vsel:checked")].map(b => b.dataset.key);
 }
-function selectedModels(block){
-  return [...document.querySelectorAll("." + block + "-model:checked")].map(c => c.dataset.model);
+function cmpVoiceByKey(k){ return TTS_VOICES.find(v => v.key === k); }
+function cmpAvailability(){
+  const selModels = cmpSelectedModels();
+  const selKeys = cmpSelectedVoiceKeys();
+  // 音色：所选模型一个都不支持 → 置灰不可勾
+  document.querySelectorAll("#cmpVoices .card").forEach(card=>{
+    const v = cmpVoiceByKey(card.dataset.key);
+    if(!v) return;
+    const ok = !selModels.length || (v.models || []).some(m => selModels.includes(m));
+    const box = card.querySelector(".cmp-vsel");
+    if(!ok){
+      if(box){ box.checked = false; box.disabled = true; }
+      card.classList.add("off"); card.classList.remove("on");
+    }else{
+      if(box) box.disabled = false;
+      card.classList.remove("off");
+    }
+  });
+  // 模型：所选音色一个都不支持 → 置灰不可勾
+  document.querySelectorAll("#cmpModels .modelrow").forEach(row=>{
+    const m = row.dataset.model;
+    const ok = !selKeys.length || selKeys.some(k=>{
+      const v = cmpVoiceByKey(k);
+      return v && (v.models || []).includes(m);
+    });
+    const box = row.querySelector(".cmp-model");
+    if(!ok){
+      if(box){ box.checked = false; box.disabled = true; }
+      row.classList.add("off");
+    }else{
+      if(box) box.disabled = false;
+      row.classList.remove("off");
+    }
+  });
+  cmpCounts();
 }
-function synthItemOf(v, m){
+function cmpCounts(){
+  const mv = document.querySelectorAll(".cmp-vsel:checked").length;
+  const mm = document.querySelectorAll(".cmp-model:checked").length;
+  const vc = document.getElementById("cmpVoiceCount");
+  if(vc) vc.textContent = mv ? `已选 ${mv} 个音色` : "";
+  const mc = document.getElementById("cmpModelCount");
+  if(mc) mc.textContent = mm ? `已选 ${mm} 个模型` : "";
+}
+function cmpItemOf(v, m){
+  const name = v.name || v.label || "";
   return v.kind === "preset"
-    ? {model: m, kind: "preset", speaker: v.name, name: v.label}
-    : {model: m, kind: v.kind, voice_id: v.voice_id, name: v.label};
+    ? {model: m, kind: "preset", speaker: v.name, name: name + " · preset"}
+    : {model: m, kind: v.kind, voice_id: v.voice_id, name: name + " · " + v.kind};
 }
 function langValue(id){
   const el = document.getElementById(id);
   return (el && el.value) || "Auto";
 }
-async function runVoiceCompare(block){
-  const ta = document.getElementById(block + "Text");
+async function runCompare(){
+  const ta = document.getElementById("cmpText");
   const text = (ta && ta.value || "").trim();
   if(!text){ showToast("请输入要合成的文本", "err"); return; }
-  const voices = selectedVoices(block);
-  const models = selectedModels(block);
+  const models = cmpSelectedModels();
+  const voices = cmpSelectedVoiceKeys().map(cmpVoiceByKey).filter(Boolean);
   if(!voices.length){ showToast("请先勾选音色", "err"); return; }
   if(!models.length){ showToast("请先勾选模型", "err"); return; }
   const items = [];
-  if(block === "vc"){
-    voices.forEach(v => models.forEach(m=>{
-      if((v.models || []).includes(m)) items.push(synthItemOf(v, m));
-    }));
-  }else{
-    models.forEach(m => voices.forEach(v=>{
-      if((v.models || []).includes(m)) items.push(synthItemOf(v, m));
-    }));
-  }
+  models.forEach(m => voices.forEach(v=>{
+    if((v.models || []).includes(m)) items.push(cmpItemOf(v, m));
+  }));
   if(!items.length){ showToast("所选音色不支持所选模型", "err"); return; }
-  const outId = block + "Out";
-  const groupBy = block === "vc" ? "voice" : "model";
-  const btn = document.getElementById(block + "Go");
+  const btn = document.getElementById("cmpGo");
   if(btn) btn.disabled = true;
   try{
     const r = await fetch("/api/tts/synth_job", {method:"POST",
       headers:{"Content-Type":"application/json"},
-      body: JSON.stringify({text, language: langValue(block + "Lang"), items})});
+      body: JSON.stringify({text, language: langValue("cmpLang"), items})});
     const d = await r.json().catch(()=>({}));
     if(!r.ok) throw new Error(d.detail || ("HTTP " + r.status));
     const labels = items.map(it =>
       (TTS_MODEL_LABELS_JS[it.model] || it.model) + " · " + (it.name || ""));
-    saveResume(d.job_id, outId, groupBy, labels);
-    renderJobPreview(items, outId, d.grp, groupBy);
+    saveResume(d.job_id, "cmpOut", "model", labels);
+    renderJobPreview(items, "cmpOut", d.grp, "model");
     fpStart("语音合成对比", labels);
-    await pollJob(d.job_id, outId, groupBy);
-  }catch(e){
-    showToast("合成失败：" + e.message, "err");
-  }finally{ if(btn) btn.disabled = false; }
+    await pollJob(d.job_id, "cmpOut", "model");
+  }catch(e){ showToast("合成失败：" + e.message, "err"); }
+  finally{ if(btn) btn.disabled = false; }
 }
 function jobCard(it){
   if(it.status === "ok"){
@@ -2958,8 +2973,8 @@ function renderJobPreview(items, outId, grp, groupBy){
   const box = document.getElementById(outId);
   if(!box) return;
   ttsStopResAuto();
-  let last = null, html = "";
-  html += `<div class="sub" style="margin-bottom:8px">本次生成 · 批次 <b>${esc(grp || "")}</b> · 进行中 0/${items.length}</div><div class="grid">`;
+  let last = null;
+  let html = `<div class="sub" style="margin-bottom:8px">本次生成 · 批次 <b>${esc(grp || "")}</b> · 进行中 0/${items.length}</div><div class="grid">`;
   items.forEach(it=>{
     const h = groupHeadText(it, groupBy);
     if(h !== last){ html += `<div class="sub" style="grid-column:1/-1;font-weight:600;margin-top:6px">${esc(h)}</div>`; last = h; }
@@ -3026,8 +3041,8 @@ async function ttsResumeJob(){
   let saved = null;
   try{ saved = JSON.parse(localStorage.getItem(TTS_JOB_KEY) || "null"); }catch(e){}
   if(!saved || !saved.id) return;
-  const outId = saved.outId || "vcOut";
-  const groupBy = saved.groupBy || "voice";
+  const outId = saved.outId || "cmpOut";
+  const groupBy = saved.groupBy || "model";
   try{
     const r = await fetch("/api/tts/synth_job/" + encodeURIComponent(saved.id), {cache:"no-store"});
     if(!r.ok){ clearResume(); return; }
@@ -3042,7 +3057,7 @@ async function ttsResumeJob(){
   }catch(e){}
 }
 function ttsPlayResults(outId){
-  outId = outId || "vcOut";
+  outId = outId || "cmpOut";
   const rows = [...document.querySelectorAll("#" + outId + " .tts-resultitem audio")];
   if(!rows.length){ showToast("本次还没有可播放的结果", "err"); return; }
   ttsStopResAuto();
@@ -3065,7 +3080,7 @@ function ttsPlayResAt(i){
 function ttsStopResAuto(){
   TTS_RES.on = false;
   document.querySelectorAll(".tts-resultitem.tts-playing").forEach(e=>e.classList.remove("tts-playing"));
-  ["vcOut","vmOut","ttsOut"].forEach(id=>{
+  ["cmpOut","ttsOut"].forEach(id=>{
     document.querySelectorAll("#" + id + " audio").forEach(a=>{ if(!a.paused) a.pause(); });
   });
 }

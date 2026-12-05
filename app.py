@@ -45,7 +45,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.12.0"         # ImageHub 版本号（1.12.0：音色对比/模型对比双区）
+APP_VERSION = "1.12.1"         # ImageHub 版本号（1.12.1：左右联动单块音色对比）
 APP_BUILD = "2026-12-01"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -4473,14 +4473,26 @@ def api_tts_clone(request: Request,
 
 
 # ==================== 音色库（预设 + 克隆/设计）与整组合成 ====================
-TTS_MODEL_LABELS = {
-    "qwen3-tts": "Qwen3-TTS 1.7B", "cosyvoice3": "CosyVoice3",
-    "indextts2": "IndexTTS2", "moss": "MOSS-TTS", "moss-vg": "MOSS-VG",
-    "moss15": "MOSS-TTS v1.5", "moss15-8b": "MOSS-TTS v1.5 8B",
+TTS_MODEL_INFO = {
+    "qwen3-tts": ("Qwen3-TTS 1.7B",
+                  "三合一（预设/设计/克隆），BFF 自管生命周期，代理转发"),
+    "cosyvoice3": ("CosyVoice3",
+                   "Fun-CosyVoice3-0.5B（阿里）：最快、最省显存，支持克隆+文字设计"),
+    "indextts2": ("IndexTTS2", "IndexTTS2 1.5B（B站）：情绪/时长控制强，支持克隆"),
+    "moss": ("MOSS-TTS", "MOSS-TTS-Local 1.7B（OpenMOSS）：长文本稳定，支持克隆"),
+    "moss-vg": ("MOSS-VG", "MOSS-VoiceGenerator：按文字描述设计音色"),
+    "moss15": ("MOSS-TTS v1.5", "MOSS-TTS-Local v1.5 4B GGUF q8_0（audio.cpp）："
+                                "48kHz、31 语言、[pause] 停顿控制"),
+    "moss15-8b": ("MOSS-TTS v1.5 8B", "MOSS-TTS-v1.5 8B GGUF q8_0（audio.cpp）："
+                                      "中英克隆，RTF 约 0.4"),
 }
+TTS_MODEL_LABELS = {k: v[0] for k, v in TTS_MODEL_INFO.items()}
+# 可接收 voice_id（克隆/设计音色）的网关模型（qwen3-tts 走本地服务，单独处理）
+_GATEWAY_VOICE_MODELS = ("cosyvoice3", "indextts2", "moss", "moss-vg",
+                         "moss15", "moss15-8b")
 _TTS_PRESET_FALLBACK = ["Vivian", "Serena", "Uncle_Fu", "Dylan", "Eric",
                         "Ryan", "Aiden", "Ono_Anna", "Sohee"]
-_gw_voice_cache = {}          # (模型, 本库 voice_id) -> 网关侧 voice_id
+_gw_voice_cache = {}          # 本库 voice_id -> 网关侧 voice_id（音色库全模型共享）
 _gw_voice_lock = threading.Lock()
 
 
@@ -4522,7 +4534,7 @@ def _gw_post(path, data, content_type, timeout=1800):
 
 def _gw_register_voice(model, voice, ref_wav_bytes):
     """把本库音色的参考音频注册到网关音色库（cosyvoice3 等使用）。"""
-    key = (model, voice.get("id"))
+    key = voice.get("id")
     with _gw_voice_lock:
         hit = _gw_voice_cache.get(key)
     if hit:
@@ -4578,7 +4590,7 @@ def _tts_synth_item(it, text, language):
             raise HTTPException(code if code >= 400 else 503, _tts_detail(resp))
         return resp, "clone", voice.get("name") or voice["id"], _voice_label_of(voice)
 
-    if it.model == "cosyvoice3":
+    if it.model in _GATEWAY_VOICE_MODELS:
         voice = _load_voice(it.voice_id or "")
         if not voice:
             raise HTTPException(400, f"音色不存在: {it.voice_id}")
@@ -4617,6 +4629,7 @@ def api_tts_voice_library(request: Request, apikey: Optional[str] = None):
     if not _tts_authed(apikey, request):
         raise HTTPException(401, "需要登录或 API Key")
     voices = []
+    gateway_models = ["qwen3-tts", *_GATEWAY_VOICE_MODELS]
     for name in _tts_presets():
         voices.append({"key": "preset:" + name, "kind": "preset", "name": name,
                        "label": "自定义音色 · " + name,
@@ -4625,10 +4638,10 @@ def api_tts_voice_library(request: Request, apikey: Optional[str] = None):
         kind = "design" if (v.get("description") or "").strip() else "clone"
         voices.append({"key": "voice:" + v["id"], "kind": kind, "name": v.get("name") or v["id"],
                        "voice_id": v["id"], "label": _voice_label_of(v),
-                       "models": ["qwen3-tts", "cosyvoice3"],
+                       "models": gateway_models,
                        "duration": v.get("duration"), "created": v.get("created")})
-    return {"models": [{"id": m, "label": TTS_MODEL_LABELS.get(m, m)}
-                       for m in TTS_MODEL_LABELS],
+    return {"models": [{"id": m, "label": TTS_MODEL_INFO[m][0], "desc": TTS_MODEL_INFO[m][1]}
+                       for m in TTS_MODEL_INFO],
             "voices": voices}
 
 
