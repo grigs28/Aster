@@ -404,57 +404,47 @@
 <div class="page" data-page="tts">
   <div class="panel">
     <h2>音色对比</h2>
-    <div class="sub" id="ttsStatus" style="line-height:1.8">TTS 未加载</div>
-    <div class="row" style="margin-top:10px;gap:8px;align-items:center">
-      <button class="mini" id="ttsLoadBtn" onclick="ttsLoad()">加载 TTS</button>
-      <button class="mini" id="ttsUnloadBtn" onclick="ttsUnload()">释放 TTS</button>
-      <span class="sub" id="ttsMsg"></span>
-    </div>
-  </div>
-
-  <div class="panel">
-    <h2>音色对比</h2>
-    <div style="display:flex;gap:18px;align-items:flex-start;flex-wrap:wrap">
-      <div style="flex:1;min-width:320px">
-        <div class="row" style="justify-content:space-between;align-items:center">
-          <span class="small">模型（可多选）</span><span class="sub" id="cmpModelCount"></span>
-        </div>
-        <div id="cmpModels" style="margin-top:6px;max-height:380px;overflow:auto">
-          <div class="sub">模型加载中…</div>
-        </div>
-      </div>
-      <div style="flex:1.2;min-width:340px">
-        <div class="row" style="gap:10px;align-items:center;flex-wrap:wrap">
-          <span class="small">音色（可多选）</span>
-          <label class="small">搜索 <input id="cmpSearch" placeholder="名称 / voice_id" oninput="renderCmpVoices()" style="width:140px"></label>
-          <button class="mini" onclick="cmpVoiceAll(true)">全选</button>
-          <button class="mini" onclick="cmpVoiceAll(false)">清空</button>
-          <button class="mini" id="cmpMoreBtn" onclick="cmpToggleMore()">显示克隆/设计音色</button>
-          <span class="sub" id="cmpVoiceCount"></span>
-        </div>
-        <div id="cmpVoices" class="models" style="max-height:380px;overflow:auto;margin-top:6px">
-          <div class="sub">音色加载中…</div>
-        </div>
-      </div>
-    </div>
-    <textarea id="cmpText" placeholder="输入要合成的文本（所选音色 × 模型各合成一条）" style="margin-top:12px"></textarea>
-    <div class="row" style="margin-top:10px;gap:12px;align-items:center;flex-wrap:wrap">
-      <label class="small">语言 <select id="cmpLang"><option>Auto</option><option>Chinese</option><option>English</option></select></label>
-      <button class="mini primary" id="cmpGo" onclick="runCompare()">生成对比</button>
-      <button class="mini" onclick="ttsPlayResults('cmpOut')">轮播结果</button>
-      <span class="sub" id="cmpHint"></span>
-    </div>
-    <div id="cmpOut" style="margin-top:14px"></div>
-  </div>
-
-  <div class="panel">
-    <h2>新增音色（声音设计 / 声音克隆）</h2>
     <div class="row" style="margin-top:8px;gap:8px">
-      <button class="mini tts-tab on" data-tts-tab="design" onclick="switchTTSTab('design')">声音设计</button>
+      <button class="mini tts-tab on" data-tts-tab="compare" onclick="switchTTSTab('compare')">音色对比</button>
+      <button class="mini tts-tab" data-tts-tab="design" onclick="switchTTSTab('design')">声音设计</button>
       <button class="mini tts-tab" data-tts-tab="clone" onclick="switchTTSTab('clone')">声音克隆</button>
     </div>
 
-    <div class="tts-pane" data-tts-pane="design">
+    <div class="tts-pane" data-tts-pane="compare">
+      <div style="display:flex;gap:18px;align-items:flex-start;flex-wrap:wrap;margin-top:8px">
+        <div style="flex:1;min-width:320px">
+          <div class="row" style="justify-content:space-between;align-items:center">
+            <span class="small">模型（可多选）</span><span class="sub" id="cmpModelCount"></span>
+          </div>
+          <div id="cmpModels" style="margin-top:6px;max-height:380px;overflow:auto">
+            <div class="sub">模型加载中…</div>
+          </div>
+        </div>
+        <div style="flex:1.2;min-width:340px">
+          <div class="row" style="gap:10px;align-items:center;flex-wrap:wrap">
+            <span class="small">音色（可多选）</span>
+            <label class="small">搜索 <input id="cmpSearch" placeholder="名称 / voice_id" oninput="renderCmpVoices()" style="width:140px"></label>
+            <button class="mini" onclick="cmpVoiceAll(true)">全选</button>
+            <button class="mini" onclick="cmpVoiceAll(false)">清空</button>
+            <button class="mini" id="cmpMoreBtn" onclick="cmpToggleMore()">显示克隆/设计音色</button>
+            <span class="sub" id="cmpVoiceCount"></span>
+          </div>
+          <div id="cmpVoices" class="models" style="max-height:380px;overflow:auto;margin-top:6px">
+            <div class="sub">音色加载中…</div>
+          </div>
+        </div>
+      </div>
+      <textarea id="cmpText" placeholder="输入要合成的文本（所选音色 × 模型各合成一条）" style="margin-top:12px"></textarea>
+      <div class="row" style="margin-top:10px;gap:12px;align-items:center;flex-wrap:wrap">
+        <label class="small">语言 <select id="cmpLang"><option>Auto</option><option>Chinese</option><option>English</option></select></label>
+        <button class="mini primary" id="cmpGo" onclick="runCompare()">生成对比</button>
+        <button class="mini" onclick="ttsPlayResults('cmpOut')">轮播结果</button>
+        <span class="sub" id="cmpHint"></span>
+      </div>
+      <div id="cmpOut" style="margin-top:14px"></div>
+    </div>
+
+    <div class="tts-pane" data-tts-pane="design" style="display:none">
       <label class="small" style="display:block;margin-top:10px">声音描述（必填）
         <textarea id="ttsInstructDesign" placeholder="例如：一位年轻女性的声音，温柔、清晰、语速稍慢"></textarea>
       </label>
@@ -462,6 +452,10 @@
         <label class="small">语言 <select id="ttsLangDesign"></select></label>
       </div>
       <textarea id="ttsTextDesign" placeholder="输入要合成的文本" style="margin-top:10px"></textarea>
+      <div class="row" style="margin-top:12px;gap:10px;align-items:center;flex-wrap:wrap">
+        <button class="mini" onclick="ttsGo()">生成语音</button>
+        <span class="sub">声音设计生成单条，历史记录在「语音库」。</span>
+      </div>
     </div>
 
     <div class="tts-pane" data-tts-pane="clone" style="display:none">
@@ -476,12 +470,12 @@
         <label class="small">语言 <select id="ttsLangClone"></select></label>
       </div>
       <textarea id="ttsTextClone" placeholder="输入要合成的文本" style="margin-top:10px"></textarea>
+      <div class="row" style="margin-top:12px;gap:10px;align-items:center;flex-wrap:wrap">
+        <button class="mini" onclick="ttsGo()">生成语音</button>
+        <span class="sub">声音克隆生成单条，历史记录在「语音库」。</span>
+      </div>
     </div>
 
-    <div class="row" style="margin-top:14px;gap:10px;align-items:center;flex-wrap:wrap">
-      <button class="mini" id="ttsGo" onclick="ttsGo()">生成语音</button>
-      <span class="sub" id="ttsHint">声音设计 / 克隆生成单条，结果只显示在这里，历史记录在「语音库」。</span>
-    </div>
     <div id="ttsOut" style="margin-top:14px"></div>
   </div>
 </div>
@@ -2397,7 +2391,7 @@ function fpFail(msg){
 function fpHide(){ if(_fpTimer){ clearInterval(_fpTimer); _fpTimer=null; } document.getElementById("fp").style.display="none"; }
 
 // ==================== TTS ====================
-let TTS_TAB = "design";
+let TTS_TAB = "compare";
 let TTS_REC_BLOB = null;
 let TTS_RECORDER = null;
 
@@ -3281,7 +3275,7 @@ function vlibRefresh(){
   if(btn && navigator.mediaDevices && navigator.mediaDevices.getUserMedia) btn.style.display = "";
   try{
     const tab = localStorage.getItem("imagehub.tts.tab");
-    if(tab) switchTTSTab(tab === "custom" ? "design" : tab);
+    if(tab) switchTTSTab(tab === "custom" ? "compare" : tab);
   }catch(e){}
   ["ttsTextCustom","ttsInstructCustom","ttsTextDesign","ttsInstructDesign","ttsRefText","ttsTextClone"].forEach(id=>{
     const el = document.getElementById(id);
