@@ -45,7 +45,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.11.1"         # ImageHub 版本号（1.11.1：语音合成改为对比式异步逐条出结果）
+APP_VERSION = "1.11.2"         # ImageHub 版本号（1.11.2：合成任务归属校验/排队上限/XSS 修复）
 APP_BUILD = "2026-12-01"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -4676,20 +4676,44 @@ _tts_synth_run_lock = threading.Lock()   # 同一时间只跑一批，避免并�
 
 
 def _tts_prune_jobs():
+    """只清理已结束（done）的旧任务；排队/运行中的任务永不按数量淘汰。"""
     now = time.time()
-    keep = {jid: job for jid, job in _tts_synth_jobs.items()
-            if job["status"] == "running" or now - job["created"] <= 3600}
-    if len(keep) > 100:
-        for jid, _ in sorted(keep.items(), key=lambda kv: kv[1]["created"])[:len(keep) - 100]:
-            keep.pop(jid, None)
+    active = {jid: j for jid, j in _tts_synth_jobs.items()
+              if j["status"] in ("queued", "running")}
+    done = [(jid, j) for jid, j in _tts_synth_jobs.items()
+            if j["status"] not in ("queued", "running")
+            and now - j["created"] <= 3600]
+    if len(done) > 100:
+        done = sorted(done, key=lambda kv: kv[1]["created"])[-100:]
+    new = dict(active)
+    new.update(dict(done))
     _tts_synth_jobs.clear()
-    _tts_synth_jobs.update(keep)
+    _tts_synth_jobs.update(new)
+
+
+def _tts_caller(request, apikey=None):
+    """任务归属：登录用户或 API Key（哈希），用于任务读取的归属校验。"""
+    import hashlib
+    sess = getattr(request, "session", None) or {}
+    user = sess.get("user") or {}
+    if user:
+        return "u:" + str(user.get("username") or user.get("id") or "?")
+    key = (apikey or "").strip()
+    if not key:
+        auth = request.headers.get("authorization", "")
+        if auth.lower().startswith("bearer "):
+            key = auth[7:].strip()
+    if key:
+        return "k:" + hashlib.sha256(key.encode()).hexdigest()[:16]
+    return "anon"
 
 
 def _tts_synth_worker(job_id):
     with _tts_synth_run_lock:
         with _tts_synth_jobs_lock:
             job = _tts_synth_jobs.get(job_id)
+            if job:
+                job["status"] = "running"
         if not job:
             return
         text, language = job["text"], job["language"]
@@ -4755,11 +4779,16 @@ def api_tts_synth_job(req: TTSSynthReq, request: Request):
                     "speaker": it.speaker, "voice": label,
                     "status": "queued", "id": None, "file": None,
                     "duration": 0, "elapsed": 0, "size": 0, "error": None})
-    job = {"id": job_id, "status": "running", "created": time.time(),
+    job = {"id": job_id, "status": "queued", "created": time.time(),
+           "owner": _tts_caller(request, req.apikey),
            "grp": grp, "text": text, "language": req.language,
            "items": out}
     with _tts_synth_jobs_lock:
         _tts_prune_jobs()
+        outstanding = sum(1 for j in _tts_synth_jobs.values()
+                          if j["status"] in ("queued", "running"))
+        if outstanding >= 2:
+            raise HTTPException(429, "已有语音合成任务在排队，请稍后再试")
         _tts_synth_jobs[job_id] = job
     threading.Thread(target=_tts_synth_worker, args=(job_id,), daemon=True).start()
     return {"job_id": job_id, "grp": grp}
@@ -4770,8 +4799,11 @@ def api_tts_synth_job_get(job_id: str, request: Request,
                           apikey: Optional[str] = None):
     if not _tts_authed(apikey, request):
         raise HTTPException(401, "需要登录或 API Key")
+    caller = _tts_caller(request, apikey)
     with _tts_synth_jobs_lock:
         job = _tts_synth_jobs.get(job_id)
+        if job and job.get("owner") != caller:
+            job = None                      # 归属不符按不存在处理，不泄露他人任务
         view = json.loads(json.dumps(job, ensure_ascii=False)) if job else None
     if not view:
         raise HTTPException(404, "任务不存在或已过期")

@@ -2339,7 +2339,7 @@ function fpRender(){
   const box = document.getElementById("fpSteps");
   box.innerHTML = (window._fpSteps||[]).map(s=>{
     const ic = {wait:"○",run:"⏳",ok:"✓",err:"✗"}[s.state] || "○";
-    return `<div class="stp ${s.state}"><span class="ic">${ic}</span><span>${s.text}</span></div>`;
+    return `<div class="stp ${s.state}"><span class="ic">${ic}</span><span>${esc(s.text)}</span></div>`;
   }).join("");
 }
 function fpStart(title, steps){
