@@ -45,7 +45,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.11.2"         # ImageHub 版本号（1.11.2：合成任务归属校验/排队上限/XSS 修复）
+APP_VERSION = "1.11.3"         # ImageHub 版本号（1.11.3：合成任务按用户限流 + 僵死任务过期）
 APP_BUILD = "2026-12-01"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -4676,10 +4676,12 @@ _tts_synth_run_lock = threading.Lock()   # 同一时间只跑一批，避免并�
 
 
 def _tts_prune_jobs():
-    """只清理已结束（done）的旧任务；排队/运行中的任务永不按数量淘汰。"""
+    """只清理已结束（done）的旧任务；排队/运行中的任务永不按数量淘汰。
+    排队/运行中超过 6 小时仍无结果（异常僵死）才强制丢弃，避免永久占用配额。"""
     now = time.time()
     active = {jid: j for jid, j in _tts_synth_jobs.items()
-              if j["status"] in ("queued", "running")}
+              if j["status"] in ("queued", "running")
+              and now - j["created"] <= 6 * 3600}
     done = [(jid, j) for jid, j in _tts_synth_jobs.items()
             if j["status"] not in ("queued", "running")
             and now - j["created"] <= 3600]
@@ -4779,16 +4781,20 @@ def api_tts_synth_job(req: TTSSynthReq, request: Request):
                     "speaker": it.speaker, "voice": label,
                     "status": "queued", "id": None, "file": None,
                     "duration": 0, "elapsed": 0, "size": 0, "error": None})
+    owner = _tts_caller(request, req.apikey)
     job = {"id": job_id, "status": "queued", "created": time.time(),
-           "owner": _tts_caller(request, req.apikey),
+           "owner": owner,
            "grp": grp, "text": text, "language": req.language,
            "items": out}
     with _tts_synth_jobs_lock:
         _tts_prune_jobs()
-        outstanding = sum(1 for j in _tts_synth_jobs.values()
-                          if j["status"] in ("queued", "running"))
-        if outstanding >= 2:
-            raise HTTPException(429, "已有语音合成任务在排队，请稍后再试")
+        outstanding = [j for j in _tts_synth_jobs.values()
+                       if j["status"] in ("queued", "running")]
+        # 每人同时最多 1 个（排队或运行），全局最多 4 个：防单用户占满、也防跨用户打爆
+        if any(j.get("owner") == owner for j in outstanding):
+            raise HTTPException(429, "你已有语音合成任务在排队，请稍后再试")
+        if len(outstanding) >= 4:
+            raise HTTPException(429, "语音合成任务已满，请稍后再试")
         _tts_synth_jobs[job_id] = job
     threading.Thread(target=_tts_synth_worker, args=(job_id,), daemon=True).start()
     return {"job_id": job_id, "grp": grp}
