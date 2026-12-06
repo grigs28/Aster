@@ -31,16 +31,32 @@ LANGS = {"zh": "Chinese", "en": "English", "ja": "Japanese", "ko": "Korean",
          "th": "Thai", "vi": "Vietnamese", "ar": "Arabic"}
 
 
+_LANG_ALIASES = {
+    "mandarin": "Chinese", "cantonese": "Cantonese",
+    "中文": "Chinese", "汉语": "Chinese", "普通话": "Chinese",
+    "英语": "English", "英文": "English", "粤语": "Cantonese",
+    "日语": "Japanese", "日文": "Japanese", "韩语": "Korean",
+}
+
+
 def clean_language(raw):
-    """语言字段白名单化：去掉控制字符，只接受语言代码或映射后的英文名；
-    未知值抛 ValueError（调用方转 400），避免任意字符串进入上游请求。"""
-    v = re.sub(r"[\x00-\x1f\x7f]", "", (raw or "")).strip()[:64]
+    """语言字段白名单化：去控制字符；接受语言代码及其 BCP-47 变体
+    （zh-CN / zh_CN）、映射后的英文名与常见别名；其余抛 ValueError。"""
+    v = re.sub(r"[\x00-\x1f\x7f]", "", raw or "").strip()[:64]
     if not v or v.lower() == "auto":
         return None
-    if v.lower() in LANGS:
-        return LANGS[v.lower()]
+    key = v.lower().replace("_", "-")
+    if key in LANGS:
+        return LANGS[key]
+    base = key.split("-", 1)[0]
+    if base in LANGS:
+        return LANGS[base]
     if v in set(LANGS.values()):
         return v
+    if key in _LANG_ALIASES:
+        return _LANG_ALIASES[key]
+    if v in _LANG_ALIASES:
+        return _LANG_ALIASES[v]
     raise ValueError("unsupported language")
 
 
