@@ -208,14 +208,17 @@ TIMEOUT = {"health": 5, "load": 900, "speak": 3600, "voices": 120, "train": 600}
 
 # 每个 worker 的显存需求（MiB 估算，含余量）
 MODEL_MEM = {"cosyvoice3": 6000, "indextts2": 11000, "moss": 16000,
-             "moss-vg": 17000, "moss15": 19000, "moss15-8b": 14000,
+             "moss-vg": 17000, "moss15": 21000, "moss15-8b": 14000,
+             "moss15-q8": 21000, "moss15-q6": 21000, "moss15-q4": 21000,
              "qwen3-tts": 18000}
 # 单个 worker 的实测占用估算（用于多 worker 池的显存门控）
 WORKER_MEM = {"cosyvoice3": 4000, "indextts2": 8500, "moss": 14500,
-              "moss-vg": 16000, "moss15": 18000, "moss15-8b": 14000,
+              "moss-vg": 16000, "moss15": 20000, "moss15-8b": 14000,
+              "moss15-q8": 20000, "moss15-q6": 20000, "moss15-q4": 20000,
               "qwen3-tts": 18000}
 # 输出采样率（moss15 原生 48kHz 立体声，其余 24kHz）
-MODEL_SR = {"moss15": 48000}
+MODEL_SR = {"moss15": 48000, "moss15-q8": 48000,
+            "moss15-q6": 48000, "moss15-q4": 48000}
 API_PORT = 5576          # 对外统一入口（main 启动参数覆盖）
 
 
@@ -315,7 +318,10 @@ def _service_ready(model):
     pool = _pool(model)
     if not pool:
         return False
-    need = MODEL_MEM.get(model, 8000)
+    need = MODEL_MEM.get(model)
+    if need is None:                 # 新增模型必须显式登记显存需求，避免按 8G 误放行
+        print(f"[sched] {model} 未登记 MODEL_MEM，拒绝加载", flush=True)
+        return False
     # 多 worker 池：按整池估算（每 worker 实测占用 × 数量 + 余量），
     # 否则 5 个 cosyvoice3 worker（~18.5G）会被按单实例 6G 放行 → 逐个 OOM
     pool_n = len(pool)
@@ -995,7 +1001,12 @@ async def clone(file: UploadFile = File(...), name: str = Form(""),
     w = _ensure_worker(m)
     if w is None:
         raise HTTPException(503, f"{m} worker 不可用")
-    data = await file.read()
+    MAX = 20 * 1024 * 1024
+    if getattr(file, "size", None) is not None and file.size > MAX:
+        raise HTTPException(400, "音频文件超过 20MB")     # 读取前拒绝
+    data = await file.read(MAX + 1)
+    if len(data) > MAX:
+        raise HTTPException(400, "音频文件超过 20MB")
     r = requests.post(_url(w["port"], "/voices/clone"),
                       files={"file": (file.filename or "ref.wav", data)},
                       data={"name": name, "ref_text": ref_text}, timeout=120)

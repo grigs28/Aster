@@ -369,8 +369,11 @@ def _speak_impl(req: SpeakReq):
 @app.post("/voices/clone")
 async def clone(file: UploadFile = File(...), name: str = Form(""),
                 ref_text: str = Form("")):
-    data = await file.read()
-    if len(data) > 20 * 1024 * 1024:
+    MAX = 20 * 1024 * 1024
+    if getattr(file, "size", None) is not None and file.size > MAX:
+        raise HTTPException(400, "音频文件超过 20MB")     # 读取前拒绝
+    data = await file.read(MAX + 1)                       # 上限读取
+    if len(data) > MAX:
         raise HTTPException(400, "音频文件超过 20MB")
     try:
         info = sf.info(io.BytesIO(data))

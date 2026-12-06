@@ -1,5 +1,11 @@
 ImageHub
 
+2026-12-06  v1.14.1 安全/资源加固（审查项）：
+- moss15/q8/q6/q4 在网关注册真实显存需求（MODEL_MEM/WORKER_MEM=21000/20000，
+  MODEL_SR=48000）；未登记 MODEL_MEM 的已配置模型改为 fail-closed（拒绝加载并打日志），
+  不再按默认 8G 误放行；moss15（bf16）显存需求由 19000 上调至 21000。
+- 参考音频上传改为先看 file.size、再用 read(MAX+1) 限额读取：网关 /api/voices/clone
+  与 moss_local_worker 均在读取前拒绝 >20MB，避免先完整读入内存再判断。
 2026-12-06  v1.14.0 MOSS-TTS-Local v1.5 增加量化版本（audio.cpp，全部 48kHz 立体声）：
 - moss15 = 官方 bf16（13G）；moss15-q8 = 官方 q8_0（原 moss15 改名，7.0G）；
   moss15-q6 = 本地 q6_k（5.6G）；moss15-q4 = 本地 q4_k（4.1G，输出可能偏短）；
