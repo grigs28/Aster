@@ -307,10 +307,15 @@ def _speak_impl(req: SpeakReq):
         raise HTTPException(400, "不支持的 language")
     if lang_val:
         payload["language"] = lang_val
+    # 时长护栏：按文本长度估算上限（12 帧/字 ≈ 4 倍余量；12.5 帧/s），
+    # 最少 120 帧（约 9.6s），最多 MAX_FRAMES（600s）。未显式指定 tokens 时
+    # 也下发上限，避免模型不收敛时一路生成到 4096 token（7 字生成 327s 的根因）。
+    est = max(120, min(MAX_FRAMES, len(text) * 12))
     if req.tokens and req.tokens > 0:
         if req.tokens > MAX_FRAMES:
             raise HTTPException(400, f"tokens 不能超过 {MAX_FRAMES}（约 600 秒音频）")
-        payload["options"] = {"duration_frames": req.tokens}
+        est = min(est, req.tokens)
+    payload["options"] = {"duration_frames": est}
     log_off = _log_size()
     t0 = time.time()
     try:
@@ -327,9 +332,14 @@ def _speak_impl(req: SpeakReq):
     if r.status_code != 200 and _oom_response(r, log_off):
         print("[oom] moss15 显存不足，自动重启 server 后重试一次", flush=True)
         if not _restart_server():
+            print("[oom] 重启被限频（60 秒内已重启过），本次返回 503", flush=True)
             raise HTTPException(503, "显存不足，语音服务刚重启过，请稍后重试")
         _state["loaded"] = False
-        load()                       # 重新拉起并预热；失败会抛 503
+        try:
+            load()                   # 重新拉起并预热；失败会抛 503
+        except HTTPException as e:
+            print(f"[oom] 重启后加载失败: {e.detail}", flush=True)
+            raise
         log_off = _log_size()
         r = requests.post(_srv("/v1/audio/speech"), json=payload, timeout=1800)
     dt = time.time() - t0
