@@ -111,6 +111,14 @@ GATEWAY_KEY = os.environ.get("TTS_GATEWAY_KEY", "").strip()
 IMAGEHUB_DB = os.environ.get("IMAGEHUB_DB", "/opt/vLLM/imagehub/imagehub.db")
 
 
+@app.exception_handler(queue_sched.QueueBlocked)
+async def _queue_blocked_handler(request, exc):
+    return JSONResponse(status_code=503,
+                        content={"error": "resetting",
+                                 "message": str(exc),
+                                 "target": exc.target})
+
+
 @app.exception_handler(queue_sched.QueueTimeout)
 async def _queue_timeout_handler(request, exc):
     return JSONResponse(
@@ -970,45 +978,50 @@ def load(req: dict):
     return {"ok": True, "workers": len(_alive_workers(model))}
 
 
-def _active_of(model):
-    try:
-        t = (_sched.snapshot().get("targets") or {}).get(model) or {}
-        return int(t.get("active") or 0)
-    except Exception:
-        return 0
-
-
 def _wait_idle(models, timeout=300):
-    """等目标 active 归零，避免卸载打断在途生成。返回仍忙的模型列表。"""
-    deadline = time.time() + timeout
-    while True:
-        busy = [m for m in models if _active_of(m) > 0]
-        if not busy or time.time() >= deadline:
-            return busy
-        time.sleep(0.5)
+    """等待目标 active=0 且无等待请求（原子判断），避免卸载打断在途生成。
+    调用前应先 _sched.block(target) 阻止新请求进入。返回仍忙的模型列表。"""
+    deadline = time.monotonic() + timeout
+    busy = []
+    for m in models:
+        while not _sched.target_idle(m):
+            if time.monotonic() >= deadline:
+                busy.append(m)
+                break
+            time.sleep(0.2)
+    return busy
 
 
 @app.post("/api/unload", dependencies=[Depends(require_admin)])
 def unload(req: dict | None = None):
     model = (req or {}).get("model") or ""
     if model and model in WORKERS:
-        if _wait_idle([model]):
-            raise HTTPException(409, f"{model} 仍有在途请求，稍后再试")   # 不打断生成
+        _sched.block(model)                # 原子：先拒绝新请求，再 drain 后卸载
         try:
+            if _wait_idle([model]):
+                raise HTTPException(409, f"{model} 仍有在途请求，稍后再试")
             with _with_switch_locks(model):
                 _unload_model(model)
                 if _resident["model"] == model:
                     _resident["model"] = None
         except TimeoutError:
             raise HTTPException(503, "切换锁繁忙，请重试")
+        finally:
+            _sched.unblock(model)
         return {"ok": True}
-    busy = _wait_idle(list(WORKERS))
     for m in WORKERS:
-        if m in busy:
-            continue                       # 有在途请求的模型保留，避免 503
-        _unload_model(m)
-    if not busy:
-        _resident["model"] = None
+        _sched.block(m)
+    try:
+        busy = _wait_idle(list(WORKERS))
+        for m in WORKERS:
+            if m in busy:
+                continue                   # 有在途请求的模型保留，避免 503
+            _unload_model(m)
+        if not busy:
+            _resident["model"] = None
+    finally:
+        for m in WORKERS:
+            _sched.unblock(m)
     return {"ok": True, "skipped": busy}
 
 

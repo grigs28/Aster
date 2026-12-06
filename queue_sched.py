@@ -37,6 +37,14 @@ class QueueFull(Exception):
         super().__init__(f"排队已满（{waiting}/{limit}）")
 
 
+class QueueBlocked(Exception):
+    """目标正在卸载/重置，暂停接收新请求。"""
+
+    def __init__(self, target: str):
+        self.target = target
+        super().__init__(f"目标 {target} 正在重置，请稍后重试")
+
+
 class Ticket:
     WAITING = "waiting"
     ADMITTED = "admitted"
@@ -99,6 +107,7 @@ class Scheduler:
         self._current: Optional[str] = None
         self._debounce_until: Optional[float] = None
         self._seq = 0
+        self._blocked = set()
         self._stopped = False
         self._thread = threading.Thread(target=self._loop, name="queue-sched",
                                         daemon=True)
@@ -112,6 +121,8 @@ class Scheduler:
         except (TypeError, ValueError):
             weight = 1
         with self._lock:
+            if target in self._blocked:
+                raise QueueBlocked(target)
             limit = max(0, int(self._limit_fn() or 0))
             waiting = self._waiting_locked()
             if limit > 0 and waiting >= limit:
@@ -136,6 +147,22 @@ class Scheduler:
             yield t
         finally:
             t.release()
+
+    def block(self, target: str) -> None:
+        """暂停该目标的新请求（用于 drain 后原子卸载）。"""
+        with self._lock:
+            self._blocked.add(str(target))
+
+    def unblock(self, target: str) -> None:
+        with self._lock:
+            self._blocked.discard(str(target))
+
+    def target_idle(self, target: str) -> bool:
+        """active=0 且无等待请求才算空闲。"""
+        with self._lock:
+            active = int(self._active.get(target, 0) or 0)
+            q = self._queues.get(target) or ()
+            return active == 0 and len(q) == 0
 
     def position(self, t: Ticket) -> int:
         with self._lock:
