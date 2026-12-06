@@ -1,5 +1,7 @@
 ImageHub
 
+2026-12-07  v1.15.7 设置页 TTS 各行末尾补「1 卡（24G）最多 worker 数」：qwen3-tts 1、
+cosyvoice3 5、indextts2 2、moss 1、moss-vg 1、moss15 系列 1、moss15-8b 1；表头说明同步。
 2026-12-07  v1.15.6 多实例显存门控加固（审查项）：
 - 同一张卡上的多个实例需求改为**按 GPU 聚合**后再比较空闲显存（原逐个比较可超额）；
 - _pool 对 audio.cpp 模型要求 workers ≤ 勾选卡数（每实例独占一张卡），超出直接判定无池；

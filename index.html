@@ -1805,16 +1805,16 @@ function renderModelTable(d){
     ["nemotron", "nemotron", 0, "Nemotron-30B-A3B：ComfyUI-only（GPU0/1），自回归 30B/3B W4A8，写实/长提示词强；预热=启动 ComfyUI。"],
   ];
   const ttsRows = [
-    ["qwen3-tts", "Qwen3-TTS", "三合一（预设/设计/克隆），单实例 12~18GB，建议 24G 卡 1 个、48G 卡 2 个。", true, "24k"],
-    ["cosyvoice3", "CosyVoice3", "0.5B，单实例约 3.9GB，RTF 0.37，支持方言与文字设计音色。", true, "24k"],
-    ["indextts2", "IndexTTS2", "1.5B，单实例约 8.1GB，情感/时长控制强，适合有声书、影视配音。", false, "24k"],
-    ["moss", "MOSS-TTS", "1.7B，单实例 13.4GB，长文本峰值 22GB，建议独占；RTF 1.3~1.4。", false, "24k"],
-    ["moss15", "MOSS-TTS-1.5 BF16", "Local v1.5 4B GGUF bf16（官方包）：48kHz 立体声、31 语言、[pause 3.2s]；显存约 20G。卡数固定 1，多卡请把 worker 数设为卡数（每实例占一张卡）。", false, "48k"],
-    ["moss15-q8", "MOSS-TTS-1.5 Q8", "Local v1.5 4B GGUF q8_0（官方包）：48kHz；显存约 20G，磁盘 7.0G。卡数固定 1，多卡 = worker 数。", false, "48k"],
-    ["moss15-q6", "MOSS-TTS-1.5 Q6", "Local v1.5 4B GGUF q6_k（本地量化）：48kHz；显存约 21G，磁盘 5.6G。卡数固定 1，多卡 = worker 数。", false, "48k"],
-    ["moss15-q4", "MOSS-TTS-1.5 Q4", "Local v1.5 4B GGUF q4_k（本地量化）：48kHz；显存约 20G，磁盘 4.1G；输出可能偏短。卡数固定 1，多卡 = worker 数。", false, "48k"],
-    ["moss15-8b", "MOSS-TTS-1.5-8B", "v1.5 8B GGUF q8_0（christopherthompson81，audio.cpp）：中英克隆，实测 13.2G、RTF 0.32。卡数固定 1，多卡 = worker 数。", false, "24k"],
-    ["moss-vg", "MOSS-VG", "MOSS-VoiceGenerator 1.7B：文字描述生成音色（无需参考音频），显存约 22GB，与 MOSS-TTS 互斥；RTF 0.32~0.52。", true, "24k"],
+    ["qwen3-tts", "Qwen3-TTS", "三合一（预设/设计/克隆），单实例 12~18GB，24G 卡最多 1 个 worker、48G 卡 2 个。", true, "24k"],
+    ["cosyvoice3", "CosyVoice3", "0.5B，单实例约 3.9GB，RTF 0.37，支持方言与文字设计音色。1 卡（24G）最多 5 个 worker。", true, "24k"],
+    ["indextts2", "IndexTTS2", "1.5B，单实例约 8.1GB，情感/时长控制强，适合有声书、影视配音。1 卡（24G）最多 2 个 worker。", false, "24k"],
+    ["moss", "MOSS-TTS", "1.7B，单实例 13.4GB，长文本峰值 22GB，建议独占；RTF 1.3~1.4。1 卡（24G）最多 1 个 worker。", false, "24k"],
+    ["moss15", "MOSS-TTS-1.5 BF16", "Local v1.5 4B GGUF bf16（官方包）：48kHz 立体声、31 语言、[pause 3.2s]；显存约 20G。卡数固定 1，worker 数=并行实例=用卡数；1 卡（24G）最多 1 个 worker。", false, "48k"],
+    ["moss15-q8", "MOSS-TTS-1.5 Q8", "Local v1.5 4B GGUF q8_0（官方包）：48kHz；显存约 20G，磁盘 7.0G。卡数固定 1，worker 数=用卡数；1 卡最多 1 个 worker。", false, "48k"],
+    ["moss15-q6", "MOSS-TTS-1.5 Q6", "Local v1.5 4B GGUF q6_k（本地量化）：48kHz；显存约 21G，磁盘 5.6G。卡数固定 1，worker 数=用卡数；1 卡最多 1 个 worker。", false, "48k"],
+    ["moss15-q4", "MOSS-TTS-1.5 Q4", "Local v1.5 4B GGUF q4_k（本地量化）：48kHz；显存约 20G，磁盘 4.1G；输出可能偏短。卡数固定 1，worker 数=用卡数；1 卡最多 1 个 worker。", false, "48k"],
+    ["moss15-8b", "MOSS-TTS-1.5-8B", "v1.5 8B GGUF q8_0（christopherthompson81，audio.cpp）：中英克隆，实测 13.2G、RTF 0.32。卡数固定 1，worker 数=用卡数；1 卡（24G）最多 1 个 worker。", false, "24k"],
+    ["moss-vg", "MOSS-VG", "MOSS-VoiceGenerator 1.7B：文字描述生成音色（无需参考音频），显存约 22GB，与 MOSS-TTS 互斥；RTF 0.32~0.52。1 卡（24G）最多 1 个 worker。", true, "24k"],
   ];
   const srBadge = (sr) => sr === "48k"
     ? `<span style="margin-left:6px;padding:1px 6px;border-radius:4px;background:#1d4ed8;color:#fff;font-size:12px;font-weight:600">48kHz</span>`
@@ -1850,7 +1850,7 @@ function renderModelTable(d){
   }
   html += `<tr><td colspan="${gpuIdxs.length + 8}" style="border-top:2px solid #3a4560;padding:0"></td></tr>`;
   html += `<tr style="background:#1a2233"><td colspan="${gpuIdxs.length + 8}" style="padding:6px 10px;font-weight:600">TTS 运行
-    <span style="font-weight:400;color:var(--muted);font-size:13px;margin-left:8px">（audio.cpp 系列卡数固定 1，多卡＝worker 数，每实例占一张卡；TTS 与图像互斥，模型间也互斥）</span></td></tr>`;
+    <span style="font-weight:400;color:var(--muted);font-size:13px;margin-left:8px">（audio.cpp 系列卡数固定 1，worker 数＝用卡数，每实例占一张卡；各行末尾标注「1 卡最多 worker 数」；TTS 与图像互斥，模型间也互斥）</span></td></tr>`;
   for(const [m, name, tip, canD, sr] of ttsRows){
     if(m === "qwen3-tts"){
       const qcfg = tm[m] || {};
