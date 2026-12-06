@@ -1,5 +1,10 @@
 ImageHub
 
+2026-12-06  v1.13.6 自愈再加固（审查项）：
+- moss15 / moss15-8b 的 speak 文本先清洗：删除控制字符、\r\n 等换行替换为空格，
+  用户输入无法在 server 日志里伪造行首；OOM 判定仍只认 ggml 行首签名；
+- OOM 日志扫描改为从请求起点读取（超过 32MB 时同时扫起点段与结尾段），不再只读
+  尾部 1MB，避免大段日志把 OOM 签名挤出窗口导致自愈失效。
 2026-12-06  v1.13.5 自愈再加固（审查项）：
 - OOM 判定只认 ggml 行首错误签名（^ggml_backend_cuda_buffer_type_alloc_buffer:…
   cudaMalloc failed / ^alloc_tensor_range: failed to allocate CUDA0 …），请求文本无法

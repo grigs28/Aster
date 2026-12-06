@@ -152,18 +152,21 @@ def _log_size():
 
 
 def _log_oom_since(off):
-    """只看本次请求开始后新增的日志，且只认 ggml 行首错误签名（请求文本无法伪造
-    行首标签）；最多读新增部分的尾部 1MB。"""
+    """读本次请求新增的日志，只认 ggml 行首错误签名（请求文本无法伪造行首）；
+    从起点向前分块读取（超过 32MB 时同时扫起点段与结尾段），不因窗口截断漏判。"""
     try:
         size = os.path.getsize(LOG_PATH)
         start = max(0, off)
         if size <= start:
             return False
-        read_from = max(start, size - 1024 * 1024)
+        limit = 32 * 1024 * 1024
         with open(LOG_PATH, "rb") as f:
-            f.seek(read_from)
-            t = f.read()
-        return any(r.search(t) for r in _OOM_LINE_RES)
+            f.seek(start)
+            data = f.read(limit)
+            if size - start > limit:
+                f.seek(max(start, size - limit))
+                data += b"\n" + f.read()
+        return any(r.search(data) for r in _OOM_LINE_RES)
     except Exception:
         return False
 
@@ -265,14 +268,16 @@ def speak(req: SpeakReq):
 def _speak_impl(req: SpeakReq):
     if not _state["loaded"]:
         raise HTTPException(503, "模型未加载，请先 POST /load")
+    text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", req.text or "")
+    text = text.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
     ref = DEFAULT_REF
     if req.voice_id:
         try:
             ref = load_voice(req.voice_id)["ref_wav"]
         except ValueError as e:
             raise HTTPException(400, str(e))
-    payload = {"model": "moss15-8b", "input": req.text, "voice_ref": ref}
-    pauses = re.findall(r"\[pause\s+([0-9.]+)s?\]", req.text)
+    payload = {"model": "moss15-8b", "input": text, "voice_ref": ref}
+    pauses = re.findall(r"\[pause\s+([0-9.]+)s?\]", text)
     if any(float(p) > 60 for p in pauses) or sum(float(p) for p in pauses) > 300:
         raise HTTPException(400, "[pause] 单段不能超过 60s、总计不能超过 300s")
     lang = (req.language or "").strip()
