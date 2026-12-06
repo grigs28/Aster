@@ -377,7 +377,11 @@ def _service_ready(model):
             # - 其他模型：按整池估算（每 worker × 数量 + 余量），在 worker 所在卡上检查
             if WORKERS[model].get("srv_port"):
                 per = WORKER_MEM.get(model, need)
-                checks = [(w["gpus"], per) for w in pool]
+                agg = {}
+                for w in pool:                     # 同一张卡上的多个实例需求要相加
+                    g = w["gpus"][0]
+                    agg[g] = agg.get(g, 0) + per
+                checks = [([g], nd) for g, nd in sorted(agg.items())]
             else:
                 gpus = pool[0]["gpus"]
                 if len(pool) > 1:
@@ -409,10 +413,12 @@ def _service_ready(model):
                       flush=True)
                 _bff_release_image_backends()
             if not _alive_workers(model):
-                # 目标完全无 worker：清残留后等显存再全新加载
+                # 目标完全无 worker：清残留后等显存再全新加载（总等待上限 120s）
                 _unload_model(model, hard=True)
+                deadline_wait = time.time() + 120
                 for cg, nd in checks:
-                    if not _wait_free_for(cg, nd, 120):
+                    left = max(1.0, deadline_wait - time.time())
+                    if not _wait_free_for(cg, nd, left):
                         print(f"[sched] {model} 等显存超时 need={nd} "
                               f"free={_free_mem_for(cg)} -> 503", flush=True)
                         return False
@@ -600,6 +606,8 @@ def _pool(model):
         workers = int(cfg.get("workers") or 0)
         if not gpus or cards < 1 or cards > len(gpus) or workers <= 0:
             return []
+        if info.get("srv_port") and workers > len(gpus):
+            return []          # 每个实例独占一张卡：实例数不能多于勾选的卡数
         if workers > 64 or base + workers * stride > _next_base(model):
             return []
         out = []

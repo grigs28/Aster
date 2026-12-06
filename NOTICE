@@ -1,5 +1,9 @@
 ImageHub
 
+2026-12-07  v1.15.6 多实例显存门控加固（审查项）：
+- 同一张卡上的多个实例需求改为**按 GPU 聚合**后再比较空闲显存（原逐个比较可超额）；
+- _pool 对 audio.cpp 模型要求 workers ≤ 勾选卡数（每实例独占一张卡），超出直接判定无池；
+- 多卡等待显存共用一个 120 秒总 deadline，避免 N 张卡各等 120 秒长时间持有切换锁。
 2026-12-07  v1.15.5 卸载原子化（审查项）：queue_sched 新增 block/unblock/target_idle
 （按目标阻止新请求、原子判断 active=0 且 waiting=0）；/api/unload 改为
 block → 等空闲 → 卸载 → unblock，期间新请求返回 503「正在重置」，不再出现
