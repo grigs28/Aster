@@ -128,7 +128,8 @@ def load():
         t0 = time.time()
         r = requests.post(_srv("/v1/audio/speech"),
                           json={"model": "moss15-8b", "input": "预热",
-                                "voice_ref": DEFAULT_REF}, timeout=300)
+                                "voice_ref": DEFAULT_REF,
+                                "options": {"duration_frames": 120}}, timeout=300)
         if r.status_code != 200:
             raise HTTPException(503, f"模型加载失败: {r.text[:300]}")
         _state["loaded"] = True

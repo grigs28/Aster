@@ -1,5 +1,8 @@
 ImageHub
 
+2026-12-07  v1.14.3 修复预热门失控：加载时的「预热」合成原来不带时长上限（server 默认
+4096 token），偶发不收敛会卡住 /load 超过 60 秒（q4 实测 loading 75s+，GPU 一直占着）。
+现在 moss_local_worker 与 moss15-8b worker 的预热请求都带 duration_frames=120（约 9.6 秒）。
 2026-12-06  v1.14.2 修复 moss15-q8/q6/q4 报「未在 settings.json 的 tts_models 中配置并发数」：
 网关 _next_base 原来按 WORKERS 书写顺序取下一个模型的端口作为上界，新增模型插在
 moss15(5900) 后面而 moss15-8b(5920) 在其后，导致 5960/5970/5980 的端口池被判空。
