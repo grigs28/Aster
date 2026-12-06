@@ -1,5 +1,8 @@
 ImageHub
 
+2026-12-07  v1.15.8 重写设置页「TTS 运行」表头说明（原文案把 audio.cpp 专属规则与各行上限混在一起，
+读起来矛盾）：worker 数=并发数；audio.cpp 系列卡数固定 1、worker=用卡数、每实例独占一张卡；
+其它模型单卡可放多个 worker（上限见各行）；不同模型间、TTS 与图像互斥。
 2026-12-07  v1.15.7 设置页 TTS 各行末尾补「1 卡（24G）最多 worker 数」：qwen3-tts 1、
 cosyvoice3 5、indextts2 2、moss 1、moss-vg 1、moss15 系列 1、moss15-8b 1；表头说明同步。
 2026-12-07  v1.15.6 多实例显存门控加固（审查项）：
