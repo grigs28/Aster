@@ -1090,6 +1090,85 @@ _sched = queue_sched.Scheduler(
 )
 
 
+def _proc_cmdline(pid):
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            parts = f.read().split(b"\0")
+        return [p.decode("utf-8", "ignore") for p in parts if p]
+    except Exception:
+        return []
+
+
+def _cleanup_orphans():
+    """启动时清扫上一次网关遗留的 worker / audiocpp_server 进程。
+
+    只清理本用户进程，按精确 argv 匹配（worker 需带网关登记的 --port）；
+    pidfd + uid 校验，防 PID 复用误杀。
+    """
+    import signal
+    import time
+    worker_mods = tuple("tts_multi.workers." + m for m in WORKERS)
+    worker_ports = {str(w["port"]) for w in WORKERS.values()}
+    worker_ports |= {str(p) for w in WORKERS.values() for p in (w.get("aux") or ())}
+    me = os.getpid()
+    targets = []
+    try:
+        pids = [int(x) for x in os.listdir("/proc") if x.isdigit()]
+    except OSError:
+        return
+    for pid in pids:
+        if pid == me:
+            continue
+        argv = _proc_cmdline(pid)
+        if not argv:
+            continue
+        try:
+            if os.stat(f"/proc/{pid}").st_uid != os.getuid():
+                continue
+        except OSError:
+            continue
+        joined = " ".join(argv)
+        hit = os.path.basename(argv[0]) == "audiocpp_server"
+        if not hit and any(m in joined for m in worker_mods):
+            hit = any(argv[i] == "--port" and i + 1 < len(argv)
+                      and argv[i + 1] in worker_ports
+                      for i in range(len(argv))) or any(
+                a.startswith("--port=") and a.split("=", 1)[1] in worker_ports
+                for a in argv)
+        if hit:
+            targets.append(pid)
+    if not targets:
+        return
+    print(f"[startup] 清理遗留进程: {targets}", flush=True)
+
+    def _signal_all(pid_list, sig):
+        for pid in pid_list:
+            try:
+                pidfd = os.pidfd_open(pid)
+            except (AttributeError, OSError):
+                continue
+            try:
+                signal.pidfd_send_signal(pidfd, sig)
+            except OSError:
+                pass
+            finally:
+                try:
+                    os.close(pidfd)
+                except Exception:
+                    pass
+
+    _signal_all(targets, signal.SIGTERM)
+    deadline = time.time() + 5
+    while time.time() < deadline:
+        alive = [p for p in targets if os.path.exists(f"/proc/{p}")]
+        if not alive:
+            print("[startup] 遗留进程已清理", flush=True)
+            return
+        time.sleep(0.2)
+    _signal_all(alive, signal.SIGKILL)
+    print(f"[startup] 强杀残留: {alive}", flush=True)
+
+
 def main():
     global API_PORT
     ap = argparse.ArgumentParser()
@@ -1097,6 +1176,7 @@ def main():
     ap.add_argument("--port", type=int, default=5576)
     args = ap.parse_args()
     API_PORT = args.port
+    _cleanup_orphans()          # 清扫上次遗留的 worker / audiocpp_server（释放显存）
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")
 
 

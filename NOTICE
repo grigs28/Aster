@@ -1,5 +1,9 @@
 ImageHub
 
+2026-12-06  v1.13.2 网关启动时清扫遗留进程：遍历 /proc，仅本用户、精确 argv 匹配
+（audiocpp_server，或带网关登记 --port 的 tts_multi.workers.*）；pidfd+uid 防 PID 复用，
+先 SIGTERM 5 秒后 SIGKILL。修复「worker 被杀但 audiocpp_server 孤儿残留占 16.8G，
+网关看不到活 worker 不卸载、导致新模型加载失败」的情况。
 2026-12-06  v1.13.1 moss15 / moss15-8b（audio.cpp）显存不足自愈：/speak 收到
 out of memory / cudaMalloc failed 时，自动杀掉并重启 audiocpp_server（等端口释放）、
 重新加载后重试一次；重试仍 OOM 则彻底重启并返回 503「显存不足，已自动重启」，
