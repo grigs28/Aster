@@ -53,6 +53,11 @@ def clean_language(raw):
         return LANGS[base]
     if v in set(LANGS.values()):
         return v
+    value_map = {x.lower(): x for x in LANGS.values()}   # english -> English
+    if key in value_map:
+        return value_map[key]
+    if base in value_map:
+        return value_map[base]
     if key in _LANG_ALIASES:
         return _LANG_ALIASES[key]
     if v in _LANG_ALIASES:
