@@ -27,7 +27,7 @@ from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
 from tts_multi.common import (gpu_mem, save_voice, load_voice, list_voices,
-                              delete_voice, safe_kill)
+                              delete_voice, safe_kill, clean_language)
 
 SERVER_BIN = os.environ.get("AUDIOCPP_SERVER",
                             "/opt/vLLM/audiocpp/build/bin/audiocpp_server")
@@ -61,7 +61,7 @@ def _active_dec():
 
 class SpeakReq(BaseModel):
     text: str = Field(..., max_length=20000)
-    language: str = "auto"
+    language: str = Field("auto", max_length=64)
     speaker: str = ""
     voice_id: str = ""
     instruct: str = ""
@@ -152,21 +152,36 @@ def _log_size():
 
 
 def _log_oom_since(off):
-    """读本次请求新增的日志，只认 ggml 行首错误签名（请求文本无法伪造行首）；
-    从起点向前分块读取（超过 32MB 时同时扫起点段与结尾段），不因窗口截断漏判。"""
+    """读本次请求新增日志，只认 ggml 行首签名；分块流式扫描（每块 1MB），
+    最多扫 32MB；超过时同时扫起点段与结尾段，不对整段做拼接。"""
     try:
         size = os.path.getsize(LOG_PATH)
         start = max(0, off)
         if size <= start:
             return False
         limit = 32 * 1024 * 1024
-        with open(LOG_PATH, "rb") as f:
-            f.seek(start)
-            data = f.read(limit)
-            if size - start > limit:
-                f.seek(max(start, size - limit))
-                data += b"\n" + f.read()
-        return any(r.search(data) for r in _OOM_LINE_RES)
+
+        def scan_at(pos, n):
+            prev = b""
+            remaining = max(0, n)
+            with open(LOG_PATH, "rb") as f:
+                f.seek(pos)
+                while remaining > 0:
+                    chunk = f.read(min(1024 * 1024, remaining))
+                    if not chunk:
+                        break
+                    buf = prev + chunk
+                    if any(r.search(buf) for r in _OOM_LINE_RES):
+                        return True
+                    prev = chunk[-512:]
+                    remaining -= len(chunk)
+            return False
+
+        if scan_at(start, min(size - start, limit)):
+            return True
+        if size - start > limit:
+            return scan_at(max(start, size - limit), limit)
+        return False
     except Exception:
         return False
 
@@ -280,9 +295,12 @@ def _speak_impl(req: SpeakReq):
     pauses = re.findall(r"\[pause\s+([0-9.]+)s?\]", text)
     if any(float(p) > 60 for p in pauses) or sum(float(p) for p in pauses) > 300:
         raise HTTPException(400, "[pause] 单段不能超过 60s、总计不能超过 300s")
-    lang = (req.language or "").strip()
-    if lang and lang != "auto":
-        payload["language"] = {"zh": "Chinese", "en": "English"}.get(lang, lang)
+    try:
+        lang_val = clean_language(req.language)
+    except ValueError:
+        raise HTTPException(400, "不支持的 language")
+    if lang_val:
+        payload["language"] = lang_val
     if req.tokens and req.tokens > 0:
         if req.tokens > MAX_FRAMES:
             raise HTTPException(400, f"tokens 不能超过 {MAX_FRAMES}（约 600 秒音频）")

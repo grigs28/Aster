@@ -25,6 +25,25 @@ def _proc_starttime(pid):
         return None
 
 
+LANGS = {"zh": "Chinese", "en": "English", "ja": "Japanese", "ko": "Korean",
+         "fr": "French", "de": "German", "es": "Spanish", "it": "Italian",
+         "ru": "Russian", "pt": "Portuguese", "yue": "Cantonese",
+         "th": "Thai", "vi": "Vietnamese", "ar": "Arabic"}
+
+
+def clean_language(raw):
+    """语言字段白名单化：去掉控制字符，只接受语言代码或映射后的英文名；
+    未知值抛 ValueError（调用方转 400），避免任意字符串进入上游请求。"""
+    v = re.sub(r"[\x00-\x1f\x7f]", "", (raw or "")).strip()[:64]
+    if not v or v.lower() == "auto":
+        return None
+    if v.lower() in LANGS:
+        return LANGS[v.lower()]
+    if v in set(LANGS.values()):
+        return v
+    raise ValueError("unsupported language")
+
+
 def safe_kill(pid, sig, expect_argv0=None, expect_substr=None, expect_uid=None,
               pidfd=None):
     """向进程发信号：优先 pidfd（先打开再校验，PID 不会被复用），本机 Python
