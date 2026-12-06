@@ -951,10 +951,30 @@ def load(req: dict):
     return {"ok": True, "workers": len(_alive_workers(model))}
 
 
+def _active_of(model):
+    try:
+        t = (_sched.snapshot().get("targets") or {}).get(model) or {}
+        return int(t.get("active") or 0)
+    except Exception:
+        return 0
+
+
+def _wait_idle(models, timeout=300):
+    """等目标 active 归零，避免卸载打断在途生成。返回仍忙的模型列表。"""
+    deadline = time.time() + timeout
+    while True:
+        busy = [m for m in models if _active_of(m) > 0]
+        if not busy or time.time() >= deadline:
+            return busy
+        time.sleep(0.5)
+
+
 @app.post("/api/unload", dependencies=[Depends(require_admin)])
 def unload(req: dict | None = None):
     model = (req or {}).get("model") or ""
     if model and model in WORKERS:
+        if _wait_idle([model]):
+            raise HTTPException(409, f"{model} 仍有在途请求，稍后再试")   # 不打断生成
         try:
             with _with_switch_locks(model):
                 _unload_model(model)
@@ -963,10 +983,14 @@ def unload(req: dict | None = None):
         except TimeoutError:
             raise HTTPException(503, "切换锁繁忙，请重试")
         return {"ok": True}
+    busy = _wait_idle(list(WORKERS))
     for m in WORKERS:
+        if m in busy:
+            continue                       # 有在途请求的模型保留，避免 503
         _unload_model(m)
-    _resident["model"] = None
-    return {"ok": True}
+    if not busy:
+        _resident["model"] = None
+    return {"ok": True, "skipped": busy}
 
 
 @app.post("/api/speak", dependencies=[Depends(require_key)])
