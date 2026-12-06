@@ -1,5 +1,9 @@
 ImageHub
 
+2026-12-07  v1.16.1 TTS 派活改为「谁空谁接」：网关 _pick_worker 读取各 worker /health 的
+active（含已派进来在锁里排队的请求），优先选空闲（active=0）的已加载 worker；
+全部忙时选 active 最少的，平票再轮询。避免新请求继续被塞进正在跑长任务的 worker
+而在其内部排队、空闲 worker 空转；网关对 rr 计数加锁。
 2026-12-07  v1.16.0 TTS 后端改为「每卡 worker」语义：
 - settings 的 tts_models[m].workers 统一存储每卡 worker 数；网关启动实例数 = 勾选卡数 × 每卡 worker，
   按卡均分（前 k 个落第一张卡，再 k 个落第二张卡），每个实例只占一张卡；

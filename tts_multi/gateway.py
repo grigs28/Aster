@@ -140,6 +140,7 @@ async def _queue_full_handler(request, exc):
 
 _procs = {}          # (model, port) -> Popen
 _rr = {}             # model -> round-robin 计数
+_rr_lock = threading.Lock()
 _pool_lock = threading.RLock()
 def _sched_params():
     """排队上限 / 排队超时 / 切换防抖（与 ImageHub settings 一致）。"""
@@ -662,6 +663,30 @@ def _loaded_workers(model):
     return [w for w in _pool(model) if _is_loaded(w["port"], model)]
 
 
+def _loaded_states(model):
+    """已加载 worker 及其 active 数（含在 worker 锁里排队的请求）。
+    一次 /health 取回；供 _pick_worker 做「谁空谁接」派活。"""
+    out = []
+    for w in _pool(model):
+        try:
+            r = requests.get(_url(w["port"], "/health"),
+                             timeout=TIMEOUT["health"])
+            if r.status_code != 200:
+                continue
+            d = r.json()
+            if not (d.get("ok") and d.get("model") == model
+                    and d.get("loaded")):
+                continue
+            try:
+                active = max(0, int(d.get("active") or 0))
+            except (TypeError, ValueError):
+                active = 0
+            out.append((w, active))
+        except Exception:
+            continue
+    return out
+
+
 def _start(model, w):
     key = (model, w["port"])
     with _pool_lock:
@@ -711,13 +736,18 @@ def _ensure_model(model):
 
 
 def _pick_worker(model):
-    """在已加载模型的 worker 中轮询。"""
-    workers = _loaded_workers(model)
-    if not workers:
+    """谁空谁接：优先 active=0 的已加载 worker；全忙时选 active 最少的，
+    平票再轮询。worker 的 active 含「已派进来、在锁里排队」的请求，
+    因此不会把新请求继续塞给正在跑长任务的 worker。"""
+    states = _loaded_states(model)
+    if not states:
         return None
-    i = _rr.get(model, 0)
-    _rr[model] = i + 1
-    return workers[i % len(workers)]
+    low = min(a for _w, a in states)
+    cand = [w for w, a in states if a == low]
+    with _rr_lock:
+        i = _rr.get(model, 0)
+        _rr[model] = i + 1
+    return cand[i % len(cand)]
 
 
 def _kill_port(port):
