@@ -1850,7 +1850,8 @@ function renderModelTable(d){
       <td style="text-align:center"><span data-tip="${tip}" style="color:#a9b3c6">ⓘ</span></td></tr>`;
   }
   html += `<tr><td colspan="${gpuIdxs.length + 9}" style="border-top:2px solid #3a4560;padding:0"></td></tr>`;
-  html += `<tr style="background:#1a2233"><td colspan="${gpuIdxs.length + 9}" style="padding:6px 10px;font-weight:600">TTS 运行</td></tr>`;
+  html += `<tr style="background:#1a2233"><td colspan="${gpuIdxs.length + 9}" style="padding:6px 10px;font-weight:600">TTS 运行
+    <span style="font-weight:400;color:var(--muted);font-size:13px;margin-left:8px">（audio.cpp 系列卡数固定 1，多卡＝worker 数，每实例占一张卡；TTS 与图像互斥，模型间也互斥）</span></td></tr>`;
   for(const [m, name, tip, canD, sr] of ttsRows){
     if(m === "qwen3-tts"){
       const qcfg = tm[m] || {};

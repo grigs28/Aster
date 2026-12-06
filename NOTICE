@@ -1,5 +1,7 @@
 ImageHub
 
+2026-12-07  v1.15.1 设置页「TTS 运行」表头补简短说明：audio.cpp 系列卡数固定 1、多卡=worker
+数（每实例一张卡）、TTS 与图像互斥且模型间互斥。
 2026-12-07  v1.15.0 TTS 支持按 UI 配置 1/2/3/4… 张卡（audio.cpp 系列）：
 - 单实例仍只能用一张卡；多卡 = 多个 worker 实例，每实例绑定一张卡（data parallel）；
 - 网关端口改为每 worker 两端口步进：worker API = base+2i，内置 audio.cpp server =
