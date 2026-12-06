@@ -1,5 +1,14 @@
 ImageHub
 
+2026-12-06  v1.13.3 自愈加固（审查项 + 实测修复）：
+- 发现本机 Python 3.12 没有 os.pidfd_open，之前按端口杀 server / 启动清扫实际
+  没发出任何信号（静默 continue）。新增 common.safe_kill：优先 pidfd，不可用时
+  回退 os.kill，发送前复验 cmdline 与 uid；网关清扫与两个 audio.cpp worker 的
+  端口兜底都改用它。
+- OOM 判定收紧：仅当 HTTP 500/503 且「本次请求开始后新增的 server 日志」出现
+  ggml 的 CUDA 分配错误才算 OOM；不再看响应体/请求参数文本，也不扫旧日志。
+- 重启加锁与限频：_restart_server 全程持 _lock（含 _ensure_server），60 秒内
+  最多重启一次，超频直接返回 503，避免请求触发连续重启。
 2026-12-06  v1.13.2 网关启动时清扫遗留进程：遍历 /proc，仅本用户、精确 argv 匹配
 （audiocpp_server，或带网关登记 --port 的 tts_multi.workers.*）；pidfd+uid 防 PID 复用，
 先 SIGTERM 5 秒后 SIGKILL。修复「worker 被杀但 audiocpp_server 孤儿残留占 16.8G，

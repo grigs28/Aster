@@ -7,6 +7,10 @@
   /opt/conda3/envs/imagegen/bin/python -m tts_multi.gateway --port 5576
 """
 import argparse
+try:
+    from tts_multi.common import safe_kill
+except Exception:                      # 兼容非包方式运行
+    safe_kill = None
 import contextlib
 import hashlib
 import json
@@ -1143,19 +1147,17 @@ def _cleanup_orphans():
 
     def _signal_all(pid_list, sig):
         for pid in pid_list:
-            try:
-                pidfd = os.pidfd_open(pid)
-            except (AttributeError, OSError):
-                continue
-            try:
-                signal.pidfd_send_signal(pidfd, sig)
-            except OSError:
-                pass
-            finally:
+            if safe_kill is None:
                 try:
-                    os.close(pidfd)
-                except Exception:
+                    os.kill(pid, sig)      # 已按 cmdline/uid 校验
+                except OSError:
                     pass
+                continue
+            sent = safe_kill(pid, sig, expect_argv0="audiocpp_server",
+                             expect_uid=os.getuid())
+            if not sent:
+                safe_kill(pid, sig, expect_substr="tts_multi.workers.",
+                          expect_uid=os.getuid())
 
     _signal_all(targets, signal.SIGTERM)
     deadline = time.time() + 5

@@ -14,6 +14,49 @@ VOICE_ID_RE = re.compile(r"^v_[a-f0-9]{16}$")
 MAX_CLONE_BYTES = 20 * 1024 * 1024
 
 
+def safe_kill(pid, sig, expect_argv0=None, expect_substr=None, expect_uid=None):
+    """向进程发信号：优先 pidfd（防 PID 复用），本机 Python 无 pidfd_open 时回退
+    os.kill，并在发送前重新校验 cmdline 与 uid。返回是否已发送。"""
+    import signal as _signal
+    if not pid or pid <= 0 or pid == os.getpid():
+        return False
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            argv = [x.decode("utf-8", "ignore") for x in f.read().split(b"\0") if x]
+    except Exception:
+        return False
+    joined = " ".join(argv)
+    if expect_argv0 and (not argv or os.path.basename(argv[0]) != expect_argv0):
+        return False
+    if expect_substr and expect_substr not in joined:
+        return False
+    if expect_uid is not None:
+        try:
+            if os.stat(f"/proc/{pid}").st_uid != expect_uid:
+                return False
+        except OSError:
+            return False
+    pidfd = None
+    try:
+        pidfd = os.pidfd_open(pid)
+    except (AttributeError, OSError):
+        pidfd = None
+    try:
+        if pidfd is not None:
+            _signal.pidfd_send_signal(pidfd, sig)
+        else:
+            os.kill(pid, sig)
+        return True
+    except OSError:
+        return False
+    finally:
+        if pidfd is not None:
+            try:
+                os.close(pidfd)
+            except Exception:
+                pass
+
+
 def check_voice_id(voice_id):
     """严格校验 voice_id 并返回安全的绝对目录（防路径遍历）。"""
     if not isinstance(voice_id, str) or not VOICE_ID_RE.match(voice_id):
