@@ -14,45 +14,51 @@ VOICE_ID_RE = re.compile(r"^v_[a-f0-9]{16}$")
 MAX_CLONE_BYTES = 20 * 1024 * 1024
 
 
-def safe_kill(pid, sig, expect_argv0=None, expect_substr=None, expect_uid=None):
-    """向进程发信号：优先 pidfd（防 PID 复用），本机 Python 无 pidfd_open 时回退
-    os.kill，并在发送前重新校验 cmdline 与 uid。返回是否已发送。"""
+def safe_kill(pid, sig, expect_argv0=None, expect_substr=None, expect_uid=None,
+              pidfd=None):
+    """向进程发信号：优先 pidfd（先打开再校验，PID 不会被复用），本机 Python
+    无 pidfd_open 时回退 os.kill（发前复验 cmdline/uid，明确存在极小 PID 复用窗口）。
+    返回是否已发送。"""
     import signal as _signal
     if not pid or pid <= 0 or pid == os.getpid():
         return False
-    try:
-        with open(f"/proc/{pid}/cmdline", "rb") as f:
-            argv = [x.decode("utf-8", "ignore") for x in f.read().split(b"\0") if x]
-    except Exception:
-        return False
-    joined = " ".join(argv)
-    if expect_argv0 and (not argv or os.path.basename(argv[0]) != expect_argv0):
-        return False
-    if expect_substr and expect_substr not in joined:
-        return False
-    if expect_uid is not None:
+    fd = pidfd
+    own_fd = False
+    if fd is None:
         try:
-            if os.stat(f"/proc/{pid}").st_uid != expect_uid:
+            fd = os.pidfd_open(pid)      # 先打开：之后 /proc/<pid> 一定指同一进程
+            own_fd = True
+        except (AttributeError, OSError):
+            fd = None
+    try:
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                argv = [x.decode("utf-8", "ignore") for x in f.read().split(b"\0") if x]
+        except Exception:
+            return False
+        joined = " ".join(argv)
+        if expect_argv0 and (not argv or os.path.basename(argv[0]) != expect_argv0):
+            return False
+        if expect_substr and expect_substr not in joined:
+            return False
+        if expect_uid is not None:
+            try:
+                if os.stat(f"/proc/{pid}").st_uid != expect_uid:
+                    return False
+            except OSError:
                 return False
+        try:
+            if fd is not None:
+                _signal.pidfd_send_signal(fd, sig)
+            else:
+                os.kill(pid, sig)
+            return True
         except OSError:
             return False
-    pidfd = None
-    try:
-        pidfd = os.pidfd_open(pid)
-    except (AttributeError, OSError):
-        pidfd = None
-    try:
-        if pidfd is not None:
-            _signal.pidfd_send_signal(pidfd, sig)
-        else:
-            os.kill(pid, sig)
-        return True
-    except OSError:
-        return False
     finally:
-        if pidfd is not None:
+        if own_fd and fd is not None:
             try:
-                os.close(pidfd)
+                os.close(fd)
             except Exception:
                 pass
 

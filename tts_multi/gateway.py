@@ -1103,19 +1103,49 @@ def _proc_cmdline(pid):
         return []
 
 
+def _is_our_worker(argv, mods, ports):
+    """精确匹配网关拉起的 worker：argv 里 '<python> -m <mod> ... --port <登记端口>'。"""
+    if not any(argv[i] == "-m" and i + 1 < len(argv) and argv[i + 1] in mods
+               for i in range(len(argv))):
+        return False
+    for i, a in enumerate(argv):
+        if a == "--port" and i + 1 < len(argv) and argv[i + 1] in ports:
+            return True
+        if a.startswith("--port=") and a.split("=", 1)[1] in ports:
+            return True
+    return False
+
+
+def _is_our_audiocpp(argv):
+    """精确匹配本部署的 audio.cpp server：--config 指向 ~/.cache/tts_multi/audiocpp_*.json。"""
+    if not argv or os.path.basename(argv[0]) != "audiocpp_server":
+        return False
+    for i, a in enumerate(argv):
+        if a == "--config" and i + 1 < len(argv):
+            cfg = argv[i + 1]
+            return ("/.cache/tts_multi/" in cfg
+                    and os.path.basename(cfg).startswith("audiocpp_")
+                    and cfg.endswith(".json"))
+    return False
+
+
 def _cleanup_orphans():
     """启动时清扫上一次网关遗留的 worker / audiocpp_server 进程。
 
-    只清理本用户进程，按精确 argv 匹配（worker 需带网关登记的 --port）；
-    pidfd + uid 校验，防 PID 复用误杀。
+    先打开 pidfd（让 PID 不被复用）再校验精确 argv 与 uid；TERM 5 秒后对同一
+    pidfd 发 KILL。无 pidfd 的运行时回退 os.kill（日志会注明）。
     """
-    import signal
-    import time
-    worker_mods = tuple("tts_multi.workers." + m for m in WORKERS)
-    worker_ports = {str(w["port"]) for w in WORKERS.values()}
-    worker_ports |= {str(p) for w in WORKERS.values() for p in (w.get("aux") or ())}
+    mods = {w["mod"] for w in WORKERS.values()}
+    ports = {str(w["port"]) for w in WORKERS.values()}
+    ports |= {str(p) for w in WORKERS.values() for p in (w.get("aux") or ())}
+    for m in WORKERS:
+        try:
+            ports |= {str(w["port"]) for w in _pool(m)}
+        except Exception:
+            pass
     me = os.getpid()
-    targets = []
+    uid = os.getuid()
+    targets = []            # [(pid, pidfd_or_None)]
     try:
         pids = [int(x) for x in os.listdir("/proc") if x.isdigit()]
     except OSError:
@@ -1123,52 +1153,69 @@ def _cleanup_orphans():
     for pid in pids:
         if pid == me:
             continue
-        argv = _proc_cmdline(pid)
-        if not argv:
-            continue
+        fd = None
         try:
-            if os.stat(f"/proc/{pid}").st_uid != os.getuid():
-                continue
-        except OSError:
-            continue
-        joined = " ".join(argv)
-        hit = os.path.basename(argv[0]) == "audiocpp_server"
-        if not hit and any(m in joined for m in worker_mods):
-            hit = any(argv[i] == "--port" and i + 1 < len(argv)
-                      and argv[i + 1] in worker_ports
-                      for i in range(len(argv))) or any(
-                a.startswith("--port=") and a.split("=", 1)[1] in worker_ports
-                for a in argv)
-        if hit:
-            targets.append(pid)
+            fd = os.pidfd_open(pid)      # 先打开：之后的校验都指向同一进程
+        except (AttributeError, OSError):
+            fd = None
+        try:
+            if os.stat(f"/proc/{pid}").st_uid != uid:
+                raise PermissionError
+            argv = _proc_cmdline(pid)
+            if _is_our_audiocpp(argv) or _is_our_worker(argv, mods, ports):
+                targets.append((pid, fd))
+                fd = None                # 交给 targets 持有，最后关闭
+        except Exception:
+            pass
+        finally:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except Exception:
+                    pass
     if not targets:
         return
-    print(f"[startup] 清理遗留进程: {targets}", flush=True)
+    print(f"[startup] 清理遗留进程: {[p for p, _ in targets]}", flush=True)
+    if sys.version_info >= (3, 9) and hasattr(os, "pidfd_open"):
+        print("[startup] 使用 pidfd 发送信号", flush=True)
+    else:
+        print("[startup] 无 pidfd，回退 os.kill（已复验 cmdline/uid）", flush=True)
+    sent_fail = []
 
-    def _signal_all(pid_list, sig):
-        for pid in pid_list:
-            if safe_kill is None:
+    def _send(pids_and_fds, sig):
+        for pid, fd in pids_and_fds:
+            if safe_kill is None:          # 非包方式运行时的兜底（已校验过 cmdline/uid）
                 try:
-                    os.kill(pid, sig)      # 已按 cmdline/uid 校验
+                    os.kill(pid, sig)
                 except OSError:
                     pass
                 continue
-            sent = safe_kill(pid, sig, expect_argv0="audiocpp_server",
-                             expect_uid=os.getuid())
-            if not sent:
-                safe_kill(pid, sig, expect_substr="tts_multi.workers.",
-                          expect_uid=os.getuid())
+            ok = safe_kill(pid, sig, expect_uid=uid, pidfd=fd)
+            if not ok:
+                # fd 为空且预期为我们的进程：可能是已退出（ESRCH）
+                if os.path.exists(f"/proc/{pid}"):
+                    sent_fail.append(pid)
 
-    _signal_all(targets, signal.SIGTERM)
+    _send(targets, signal.SIGTERM)
     deadline = time.time() + 5
     while time.time() < deadline:
-        alive = [p for p in targets if os.path.exists(f"/proc/{p}")]
-        if not alive:
-            print("[startup] 遗留进程已清理", flush=True)
-            return
+        if not any(os.path.exists(f"/proc/{p}") for p, _ in targets):
+            break
         time.sleep(0.2)
-    _signal_all(alive, signal.SIGKILL)
-    print(f"[startup] 强杀残留: {alive}", flush=True)
+    _send(targets, signal.SIGKILL)
+    for _, fd in targets:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except Exception:
+                pass
+    left = [p for p, _ in targets if os.path.exists(f"/proc/{p}")]
+    if left:
+        print(f"[startup] 仍未退出（需人工处理）: {left}", flush=True)
+    elif sent_fail:
+        print(f"[startup] 部分信号失败（进程已退出）: {sorted(set(sent_fail))}", flush=True)
+    else:
+        print("[startup] 遗留进程已清理", flush=True)
 
 
 def main():

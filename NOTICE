@@ -1,5 +1,11 @@
 ImageHub
 
+2026-12-06  v1.13.4 启动清扫再加固（审查项）：
+- safe_kill 改为「先开 pidfd 再读 /proc 校验」，延迟的 SIGKILL 复用同一 pidfd，
+  不再按数字 PID 重开（消除 PID 复用误杀窗口）；无 pidfd 的运行时明确日志回退；
+- 身份匹配收紧：worker 必须精确 `-m <WORKERS[m].mod>` 且 `--port` 为当前池/官方端口；
+  audiocpp_server 必须 `--config` 指向 ~/.cache/tts_multi/audiocpp_*.json；
+- 失败不再当成功：信号失败/进程残留分别记录日志（仍未退出会提示需人工处理）。
 2026-12-06  v1.13.3 自愈加固（审查项 + 实测修复）：
 - 发现本机 Python 3.12 没有 os.pidfd_open，之前按端口杀 server / 启动清扫实际
   没发出任何信号（静默 continue）。新增 common.safe_kill：优先 pidfd，不可用时
