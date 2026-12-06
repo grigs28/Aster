@@ -364,31 +364,50 @@ def _service_ready(model):
                 if ok:
                     _resident["model"] = model
                 return ok
-            gpus = pool[0]["gpus"]
-            if _free_mem_for(gpus) is None:
-                return False                 # 显存未知，不清 GPU
+            # 逐卡显存门控：
+            # - audio.cpp（srv_port）：每个 worker 独占一张卡，需求 = 每实例 WORKER_MEM
+            # - 其他模型：按整池估算（每 worker × 数量 + 余量），在 worker 所在卡上检查
+            if WORKERS[model].get("srv_port"):
+                per = WORKER_MEM.get(model, need)
+                checks = [(w["gpus"], per) for w in pool]
+            else:
+                gpus = pool[0]["gpus"]
+                if len(pool) > 1:
+                    need = WORKER_MEM.get(model, need) * len(pool) + 2000
+                checks = [(gpus, need)]
+            for cg, _nd in checks:
+                if _free_mem_for(cg) is None:
+                    return False             # 显存未知，不清 GPU
             for other in WORKERS:
                 if other != model and _alive_workers(other):
                     _unload_model(other, hard=True)
             _resident["model"] = None
-            free = _free_mem_for(gpus)
-            if free is None:
-                return False                 # 显存未知，不清 GPU
-            total = _gpu_total(gpus[0])
-            if total is not None and need > total:
-                # 需求本身超出单卡容量（如 worker 数配多了）：直接失败，不驱逐图像后端
-                return False
-            if free < need:
+            release_needed = False
+            for cg, nd in checks:
+                free = _free_mem_for(cg)
+                if free is None:
+                    return False             # 显存未知，不清 GPU
+                total = _gpu_total(cg[0])
+                if total is not None and nd > total:
+                    # 需求本身超出单卡容量（如 worker 数配多了）：直接失败，不驱逐图像后端
+                    return False
+                if free < nd:
+                    release_needed = True
+            if release_needed:
                 # 显存不足多半是图像后端（ComfyUI/直连）常驻占着：
                 # 让 BFF 停掉它（与 img→tts 方向对称），再等显存
-                print(f"[sched] {model} free={free} need={need} -> 请求 BFF 释放图像后端", flush=True)
+                print(f"[sched] {model} 显存不足 need={[nd for _g, nd in checks]} "
+                      f"free={[_free_mem_for(cg) for cg, _ in checks]} -> 请求 BFF 释放图像后端",
+                      flush=True)
                 _bff_release_image_backends()
             if not _alive_workers(model):
                 # 目标完全无 worker：清残留后等显存再全新加载
                 _unload_model(model, hard=True)
-                if not _wait_free_for(gpus, need, 120):
-                    print(f"[sched] {model} 等显存超时 need={need} free={_free_mem_for(gpus)} -> 503", flush=True)
-                    return False
+                for cg, nd in checks:
+                    if not _wait_free_for(cg, nd, 120):
+                        print(f"[sched] {model} 等显存超时 need={nd} "
+                              f"free={_free_mem_for(cg)} -> 503", flush=True)
+                        return False
             # worker 已 alive（可能正在加载）：跳过显存等待，直接确保加载完成
             _loading_inc(model)
             try:
