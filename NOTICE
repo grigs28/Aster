@@ -1,5 +1,11 @@
 ImageHub
 
+2026-12-06  v1.13.1 moss15 / moss15-8b（audio.cpp）显存不足自愈：/speak 收到
+out of memory / cudaMalloc failed 时，自动杀掉并重启 audiocpp_server（等端口释放）、
+重新加载后重试一次；重试仍 OOM 则彻底重启并返回 503「显存不足，已自动重启」，
+避免后续请求连续 500。排查记录：模型权重每次启动只加载一次（7.67G），
+今日客户端 17:10~19:25 频繁 load/unload 十余次，进程显存逐步膨胀到 23.3G，
+余量不足 2.4G 计算图分配 → 500；清空 GPU0 后恢复正常。
 2026-12-06  v1.13.0 声音设计 / 声音克隆支持多模型：
 - 声音设计：模型多选（Qwen3-TTS、CosyVoice3、MOSS-VG），逐模型按描述各生成一条；
   新增 POST /api/tts/design_job（异步，复用任务轮询/进度/结果卡片）；

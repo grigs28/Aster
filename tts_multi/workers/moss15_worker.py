@@ -141,6 +141,60 @@ def load():
         return {"ok": True, "load_s": round(time.time() - t0, 2), "mem": gpu_mem()}
 
 
+_OOM_MARKERS = ("out of memory", "cudamalloc failed", "failed to allocate",
+                "cuda error: out of memory")
+
+
+def _is_oom(text):
+    t = (text or "").lower()
+    return any(m in t for m in _OOM_MARKERS)
+
+
+def _log_tail_oom(n=20000):
+    """响应体没带错误时，用 server 日志尾部判断是否 OOM。"""
+    try:
+        with open(LOG_PATH, "rb") as f:
+            f.seek(0, 2)
+            size = f.tell()
+            f.seek(max(0, size - n))
+            t = f.read().decode("utf-8", "ignore").lower()
+        return any(m in t for m in _OOM_MARKERS)
+    except Exception:
+        return False
+
+
+def _oom_response(r):
+    if _is_oom(getattr(r, "text", "") or ""):
+        return True
+    return r.status_code == 500 and _log_tail_oom()
+
+
+def _restart_server():
+    """OOM 后彻底重启 audio.cpp server：杀进程、等端口/memory 释放、重新拉起。"""
+    with _lock:
+        p = _state["proc"]
+        _state["proc"] = None
+        _state["loaded"] = False
+        try:
+            requests.post(_srv("/v1/tasks/unload_all_models"), timeout=10)
+        except Exception:
+            pass
+        if p is not None and p.poll() is None:
+            try:
+                p.terminate()
+                p.wait(timeout=15)
+            except Exception:
+                try:
+                    p.kill()
+                except Exception:
+                    pass
+        _kill_server_by_port()
+    t0 = time.time()
+    while time.time() - t0 < 30 and _srv_up():
+        time.sleep(0.5)
+    return _ensure_server()
+
+
 def _kill_server_by_port():
     """按端口杀 audiocpp_server（worker 重启接管后 _state['proc'] 为空时的兜底）。"""
     import re
@@ -248,8 +302,17 @@ def _speak_impl(req: SpeakReq):
             _state["loaded"] = False
         load()                        # load 内部持 _lock 重启 server + 预热
         r = requests.post(_srv("/v1/audio/speech"), json=payload, timeout=1800)
+    if r.status_code != 200 and _oom_response(r):
+        print("[oom] moss15 显存不足，自动重启 server 后重试一次", flush=True)
+        _restart_server()
+        _state["loaded"] = False
+        load()                       # 重新拉起并预热；失败会抛 503
+        r = requests.post(_srv("/v1/audio/speech"), json=payload, timeout=1800)
     dt = time.time() - t0
     if r.status_code != 200:
+        if _oom_response(r):
+            _restart_server()        # 重试仍 OOM：彻底重启，避免后续请求连续失败
+            raise HTTPException(503, "显存不足，已自动重启语音服务，请重试")
         raise HTTPException(r.status_code, r.text[:400])
     data = r.content
     try:
