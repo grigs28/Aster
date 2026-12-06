@@ -14,6 +14,17 @@ VOICE_ID_RE = re.compile(r"^v_[a-f0-9]{16}$")
 MAX_CLONE_BYTES = 20 * 1024 * 1024
 
 
+def _proc_starttime(pid):
+    """读取 /proc/<pid>/stat 的 starttime（第 22 字段），用于回退 os.kill 时防 PID 复用。"""
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as f:
+            data = f.read()
+        tail = data[data.rindex(b")") + 2:].split()
+        return tail[19].decode("ascii", "ignore")
+    except Exception:
+        return None
+
+
 def safe_kill(pid, sig, expect_argv0=None, expect_substr=None, expect_uid=None,
               pidfd=None):
     """向进程发信号：优先 pidfd（先打开再校验，PID 不会被复用），本机 Python
@@ -24,12 +35,14 @@ def safe_kill(pid, sig, expect_argv0=None, expect_substr=None, expect_uid=None,
         return False
     fd = pidfd
     own_fd = False
+    st_before = None
     if fd is None:
         try:
             fd = os.pidfd_open(pid)      # 先打开：之后 /proc/<pid> 一定指同一进程
             own_fd = True
         except (AttributeError, OSError):
             fd = None
+            st_before = _proc_starttime(pid)   # 无 pidfd：记录 starttime 防复用
     try:
         try:
             with open(f"/proc/{pid}/cmdline", "rb") as f:
@@ -51,6 +64,8 @@ def safe_kill(pid, sig, expect_argv0=None, expect_substr=None, expect_uid=None,
             if fd is not None:
                 _signal.pidfd_send_signal(fd, sig)
             else:
+                if st_before is None or _proc_starttime(pid) != st_before:
+                    return False         # 校验后进程已变化，放弃
                 os.kill(pid, sig)
             return True
         except OSError:

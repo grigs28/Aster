@@ -1162,8 +1162,13 @@ def _cleanup_orphans():
             if os.stat(f"/proc/{pid}").st_uid != uid:
                 raise PermissionError
             argv = _proc_cmdline(pid)
-            if _is_our_audiocpp(argv) or _is_our_worker(argv, mods, ports):
-                targets.append((pid, fd))
+            kind = None
+            if _is_our_audiocpp(argv):
+                kind = "audio"
+            elif _is_our_worker(argv, mods, ports):
+                kind = "worker"
+            if kind:
+                targets.append((pid, fd, kind))
                 fd = None                # 交给 targets 持有，最后关闭
         except Exception:
             pass
@@ -1175,7 +1180,16 @@ def _cleanup_orphans():
                     pass
     if not targets:
         return
-    print(f"[startup] 清理遗留进程: {[p for p, _ in targets]}", flush=True)
+    if safe_kill is None:
+        print("[startup] safe_kill 不可用，跳过清扫（fail-closed）", flush=True)
+        for _, fd, _k in targets:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except Exception:
+                    pass
+        return
+    print(f"[startup] 清理遗留进程: {[p for p, _f, _k in targets]}", flush=True)
     if sys.version_info >= (3, 9) and hasattr(os, "pidfd_open"):
         print("[startup] 使用 pidfd 发送信号", flush=True)
     else:
@@ -1183,33 +1197,28 @@ def _cleanup_orphans():
     sent_fail = []
 
     def _send(pids_and_fds, sig):
-        for pid, fd in pids_and_fds:
-            if safe_kill is None:          # 非包方式运行时的兜底（已校验过 cmdline/uid）
-                try:
-                    os.kill(pid, sig)
-                except OSError:
-                    pass
-                continue
-            ok = safe_kill(pid, sig, expect_uid=uid, pidfd=fd)
-            if not ok:
-                # fd 为空且预期为我们的进程：可能是已退出（ESRCH）
-                if os.path.exists(f"/proc/{pid}"):
-                    sent_fail.append(pid)
+        for pid, fd, kind in pids_and_fds:
+            ok = safe_kill(pid, sig,
+                           expect_argv0="audiocpp_server" if kind == "audio" else None,
+                           expect_substr=None if kind == "audio" else "tts_multi.workers.",
+                           expect_uid=uid, pidfd=fd)
+            if not ok and os.path.exists(f"/proc/{pid}"):
+                sent_fail.append(pid)
 
     _send(targets, signal.SIGTERM)
     deadline = time.time() + 5
     while time.time() < deadline:
-        if not any(os.path.exists(f"/proc/{p}") for p, _ in targets):
+        if not any(os.path.exists(f"/proc/{p}") for p, _f, _k in targets):
             break
         time.sleep(0.2)
     _send(targets, signal.SIGKILL)
-    for _, fd in targets:
+    for _p, fd, _k in targets:
         if fd is not None:
             try:
                 os.close(fd)
             except Exception:
                 pass
-    left = [p for p, _ in targets if os.path.exists(f"/proc/{p}")]
+    left = [p for p, _f, _k in targets if os.path.exists(f"/proc/{p}")]
     if left:
         print(f"[startup] 仍未退出（需人工处理）: {left}", flush=True)
     elif sent_fail:

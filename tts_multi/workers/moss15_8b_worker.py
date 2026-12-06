@@ -135,7 +135,11 @@ def load():
         return {"ok": True, "load_s": round(time.time() - t0, 2), "mem": gpu_mem()}
 
 
-_OOM_MARKERS = ("cudamalloc failed", "failed to allocate cuda0 buffer")
+_OOM_LINE_RES = (
+    re.compile(rb"^ggml_backend_cuda_buffer_type_alloc_buffer:.*cudamalloc failed: out of memory",
+               re.I | re.M),
+    re.compile(rb"^alloc_tensor_range: failed to allocate cuda0 buffer", re.I | re.M),
+)
 _last_restart = {"t": 0.0}
 RESTART_MIN_INTERVAL = 60.0
 
@@ -148,12 +152,18 @@ def _log_size():
 
 
 def _log_oom_since(off):
-    """只看本次请求开始后新增的日志；匹配 ggml 的 CUDA 分配错误。"""
+    """只看本次请求开始后新增的日志，且只认 ggml 行首错误签名（请求文本无法伪造
+    行首标签）；最多读新增部分的尾部 1MB。"""
     try:
+        size = os.path.getsize(LOG_PATH)
+        start = max(0, off)
+        if size <= start:
+            return False
+        read_from = max(start, size - 1024 * 1024)
         with open(LOG_PATH, "rb") as f:
-            f.seek(max(0, off))
-            t = f.read().lower()
-        return any(m.encode() in t for m in _OOM_MARKERS)
+            f.seek(read_from)
+            t = f.read()
+        return any(r.search(t) for r in _OOM_LINE_RES)
     except Exception:
         return False
 

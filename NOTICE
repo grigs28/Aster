@@ -1,5 +1,12 @@
 ImageHub
 
+2026-12-06  v1.13.5 自愈再加固（审查项）：
+- OOM 判定只认 ggml 行首错误签名（^ggml_backend_cuda_buffer_type_alloc_buffer:…
+  cudaMalloc failed / ^alloc_tensor_range: failed to allocate CUDA0 …），请求文本无法
+  伪造行首标签；读取上限 1MB，只看本次请求新增区间；
+- 无 pidfd 时 safe_kill 回退 os.kill 前增加 /proc/<pid>/stat starttime 比对，
+  校验后进程变化则放弃；
+- 网关清扫 fail-closed：safe_kill 不可用时跳过并记录，不再回退裸 os.kill。
 2026-12-06  v1.13.4 启动清扫再加固（审查项）：
 - safe_kill 改为「先开 pidfd 再读 /proc 校验」，延迟的 SIGKILL 复用同一 pidfd，
   不再按数字 PID 重开（消除 PID 复用误杀窗口）；无 pidfd 的运行时明确日志回退；

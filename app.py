@@ -45,7 +45,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.13.4"         # ImageHub 版本号（1.13.4：清扫身份精确匹配与 pidfd 时序）
+APP_VERSION = "1.13.5"         # ImageHub 版本号（1.13.5：清扫/OOM 判定再加固）
 APP_BUILD = "2026-12-01"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
