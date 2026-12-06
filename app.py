@@ -5054,7 +5054,11 @@ def api_tts_synth_job_get(job_id: str, request: Request,
         job = _tts_synth_jobs.get(job_id)
         if job and job.get("owner") != caller:
             job = None                      # 归属不符按不存在处理，不泄露他人任务
-        view = json.loads(json.dumps(job, ensure_ascii=False)) if job else None
+        if job:
+            pub = {k: v for k, v in job.items() if k != "ref_bytes"}   # 二进制不外传
+            view = json.loads(json.dumps(pub, ensure_ascii=False))
+        else:
+            view = None
     if not view:
         raise HTTPException(404, "任务不存在或已过期")
     view["done"] = sum(1 for x in view["items"]
