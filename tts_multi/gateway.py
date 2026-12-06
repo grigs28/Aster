@@ -219,6 +219,11 @@ MODEL_MEM = {"cosyvoice3": 6000, "indextts2": 11000, "moss": 16000,
              "moss-vg": 17000, "moss15": 21000, "moss15-8b": 14000,
              "moss15-q8": 21000, "moss15-q6": 21000, "moss15-q4": 21000,
              "qwen3-tts": 18000}
+# 每卡 worker 上限（settings 的 workers 是每卡 worker 数；超出按上限截断）
+PER_CARD_MAX = {"cosyvoice3": 5, "indextts2": 2, "moss": 1,
+                "moss-vg": 1, "moss15": 1, "moss15-8b": 1,
+                "moss15-q8": 1, "moss15-q6": 1, "moss15-q4": 1,
+                "qwen3-tts": 1}
 # 单个 worker 的实测占用估算（用于多 worker 池的显存门控）
 WORKER_MEM = {"cosyvoice3": 4000, "indextts2": 8500, "moss": 14500,
               "moss-vg": 16000, "moss15": 20000, "moss15-8b": 14000,
@@ -330,11 +335,6 @@ def _service_ready(model):
     if need is None:                 # 新增模型必须显式登记显存需求，避免按 8G 误放行
         print(f"[sched] {model} 未登记 MODEL_MEM，拒绝加载", flush=True)
         return False
-    # 多 worker 池：按整池估算（每 worker 实测占用 × 数量 + 余量），
-    # 否则 5 个 cosyvoice3 worker（~18.5G）会被按单实例 6G 放行 → 逐个 OOM
-    pool_n = len(pool)
-    if pool_n > 1:
-        need = WORKER_MEM.get(model, need) * pool_n + 2000
     try:
         # 图像互斥等待放在 GPU 锁之外：避免长时间持锁阻塞其他模型加载
         deadline = time.time() + 600
@@ -372,21 +372,15 @@ def _service_ready(model):
                 if ok:
                     _resident["model"] = model
                 return ok
-            # 逐卡显存门控：
-            # - audio.cpp（srv_port）：每个 worker 独占一张卡，需求 = 每实例 WORKER_MEM
-            # - 其他模型：按整池估算（每 worker × 数量 + 余量），在 worker 所在卡上检查
-            if WORKERS[model].get("srv_port"):
-                per = WORKER_MEM.get(model, need)
-                agg = {}
-                for w in pool:                     # 同一张卡上的多个实例需求要相加
-                    g = w["gpus"][0]
-                    agg[g] = agg.get(g, 0) + per
-                checks = [([g], nd) for g, nd in sorted(agg.items())]
-            else:
-                gpus = pool[0]["gpus"]
-                if len(pool) > 1:
-                    need = WORKER_MEM.get(model, need) * len(pool) + 2000
-                checks = [(gpus, need)]
+            # 逐卡显存门控（所有 TTS 统一）：
+            # 每卡 k 个实例，需求 = k × 每实例 WORKER_MEM + 2G 余量；
+            # 同一张卡上的多个实例需求先相加，再与该卡空闲/总量比较。
+            per = WORKER_MEM.get(model, need)
+            agg = {}
+            for w in pool:
+                g = w["gpus"][0]
+                agg[g] = agg.get(g, 0) + per
+            checks = [([g], nd + 2000) for g, nd in sorted(agg.items())]
             for cg, _nd in checks:
                 if _free_mem_for(cg) is None:
                     return False             # 显存未知，不清 GPU
@@ -586,36 +580,35 @@ def _next_base(model):
 
 
 def _pool(model):
-    """[{port, gpus}]，来自 settings 的 {gpus: [...], cards: k}。
+    """[{port, gpus}]，来自 settings 的 {gpus: [...], workers: 每卡 worker 数}。
 
-    cards = 每个 worker 需要的 GPU 数；实例数 = len(gpus) // cards。
-    例：gpus=[0,1,2,3], cards=2 -> 2 个 worker，分别用 [0,1] 和 [2,3]。
-    兼容旧格式 {gpu: n}（取第一个非零项）。
+    TTS 每个实例只占一张卡（cards 固定 1）；总实例 = 勾选卡数 × 每卡 worker，
+    按卡均分：前 per 个落第一张卡，再 per 个落第二张卡……
+    audio.cpp（srv_port）每卡最多 1 个实例。
+    兼容旧格式 {gpu: n}（每卡 n 个 worker，取第一个非零项）。
     """
     cfg = _tts_models_cfg().get(model) or {}
     info = WORKERS[model]
     base = info["port"]
     # audio.cpp 模型：每个实例固定占 1 张卡，且需要连续两个端口
-    # （worker API = base+2i，内置 server = base+2i+1），支持 1/2/3/4… 张卡各起一个实例
+    # （worker API = base+2i，内置 server = base+2i+1）
     stride = 2 if info.get("srv_port") else 1
     if "gpus" in cfg or "cards" in cfg or "instances" in cfg:
-        gpus = [int(g) for g in (cfg.get("gpus") or [])]
-        cards = int(cfg.get("cards") or 1)
-        if info.get("srv_port"):
-            cards = 1                      # 该运行时只能用单卡，忽略卡数
-        workers = int(cfg.get("workers") or 0)
-        if not gpus or cards < 1 or cards > len(gpus) or workers <= 0:
+        gpus = sorted({int(g) for g in (cfg.get("gpus") or [])})
+        per = int(cfg.get("workers") or 0)      # 每卡 worker 数
+        if not gpus or per <= 0:
             return []
-        if info.get("srv_port") and workers > len(gpus):
-            return []          # 每个实例独占一张卡：实例数不能多于勾选的卡数
-        if workers > 64 or base + workers * stride > _next_base(model):
+        per = min(per, PER_CARD_MAX.get(model, per))
+        if info.get("srv_port") and per > 1:
+            per = 1            # audio.cpp：一卡只能一个实例（旧配置静默纠正）
+        total = per * len(gpus)                  # 总实例 = 卡数 × 每卡 worker
+        if total > 64 or base + total * stride > _next_base(model):
             return []
         out = []
-        for i in range(workers):
-            start = (i * cards) % len(gpus)
-            slot = [gpus[(start + j) % len(gpus)] for j in range(cards)]
+        for i in range(total):
+            g = gpus[i // per]                   # 每卡正好 per 个
             port = base + i * stride
-            item = {"port": port, "gpus": slot}
+            item = {"port": port, "gpus": [g]}
             if stride == 2:
                 item["aux"] = (port + 1,)
             out.append(item)

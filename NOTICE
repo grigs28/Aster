@@ -1,5 +1,14 @@
 ImageHub
 
+2026-12-07  v1.16.0 TTS 后端改为「每卡 worker」语义：
+- settings 的 tts_models[m].workers 统一存储每卡 worker 数；网关启动实例数 = 勾选卡数 × 每卡 worker，
+  按卡均分（前 k 个落第一张卡，再 k 个落第二张卡），每个实例只占一张卡；
+- 卡数（cards）统一固定 1，BFF 不再接受多卡实例；
+- audio.cpp 系列每卡固定 1 个实例（workers 强制 1），其它模型按 TTS_PER_CARD_MAX 截断
+  （qwen3-tts 1、cosyvoice3 5、indextts2 2、moss 1、moss-vg 1）；
+- 显存门控统一为逐卡聚合：每卡需求 = k × WORKER_MEM + 2G；
+- BFF 队列并发改为「已配置模型中最大的总实例数」，多 worker 模型不再被 qwen3 worker 数压住；
+- 旧格式 {gpu: worker数} 迁移为 {gpus:[gpu], workers: worker数}。
 2026-12-07  v1.15.9 设置页「TTS 运行」按「每卡 worker」重构：
 - worker 栏语义改为每卡 worker 数；新增只读「并发」列，并发＝勾选卡数 × worker 数，随勾卡/改数即时刷新；
 - 卡数固定 1、TTS 行不再提供卡数输入；audio.cpp 系列（moss15/q8/q6/q4/8b）worker 固定 1、输入框禁用，

@@ -1880,7 +1880,7 @@ function renderModelTable(d){
       const cap = ttsPerCardMax[m] || 1;
       const locked = ttsPerCardLocked.has(m);
       let k = parseInt(cfg.workers) || 0;
-      k = k > 0 ? Math.round(k / Math.max(1, sel.length)) : 1;
+      k = k > 0 ? k : 1;
       k = locked ? 1 : Math.max(1, Math.min(cap, k));
       const total = sel.length * k;
       html += `<tr data-grp="tts" data-model="${m}" style="border-top:1px solid #2d3445">
@@ -1990,8 +1990,8 @@ async function saveSettings(){
     }
     const total = gpus.length * perCard;
     if(total > 64){ showToast(`${m}: 实例总数 ${total} 超过 64`, "err"); return; }
-    // 卡数固定 1；后端仍按总实例数存 workers，网关再分配到每张卡
-    ttsModels[m] = {gpus, cards: 1, workers: total, concurrency: total};
+    // 卡数固定 1；workers 存「每卡 worker 数」，网关按 卡数×每卡 worker 生成实例
+    ttsModels[m] = {gpus, cards: 1, workers: perCard, concurrency: total};
     if(m === "qwen3-tts"){
       qwenGpus = gpus;
       gpus.forEach(g => ttsGpuWorkers[g] = perCard);
