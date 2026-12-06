@@ -45,7 +45,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.13.9"         # ImageHub 版本号（1.13.9：moss15 按文本长度限帧）
+APP_VERSION = "1.14.0"         # ImageHub 版本号（1.14.0：moss15 bf16/q8/q6/q4 四版本）
 APP_BUILD = "2026-12-01"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -118,7 +118,8 @@ _DEF_SETTINGS = {"backend": "direct", "gate": False, "clocks": False,
                  "tts_enabled": True, "img_models": {},
                  "tts_fallback": "", "img_fallback": ""}
 
-TTS_MULTI_MODELS = ("cosyvoice3", "indextts2", "moss", "moss15", "moss15-8b")
+TTS_MULTI_MODELS = ("cosyvoice3", "indextts2", "moss", "moss15", "moss15-8b",
+                    "moss15-q8", "moss15-q6", "moss15-q4")
 TTS_CFG_MODELS = ("qwen3-tts", "moss-vg") + TTS_MULTI_MODELS
 IMG_MODELS = ("qwen", "zimage", "moss", "edit", "h3")
 
@@ -4481,15 +4482,22 @@ TTS_MODEL_INFO = {
     "indextts2": ("IndexTTS2", "IndexTTS2 1.5B（B站）：情绪/时长控制强，支持克隆"),
     "moss": ("MOSS-TTS", "MOSS-TTS-Local 1.7B（OpenMOSS）：长文本稳定，支持克隆"),
     "moss-vg": ("MOSS-VG", "MOSS-VoiceGenerator：按文字描述设计音色"),
-    "moss15": ("MOSS-TTS v1.5", "MOSS-TTS-Local v1.5 4B GGUF q8_0（audio.cpp）："
-                                "48kHz、31 语言、[pause] 停顿控制"),
+    "moss15": ("MOSS-TTS v1.5 BF16", "MOSS-TTS-Local v1.5 4B GGUF bf16（audio.cpp）："
+                                      "48kHz、31 语言、[pause] 停顿控制"),
+    "moss15-q8": ("MOSS-TTS v1.5 Q8", "MOSS-TTS-Local v1.5 4B GGUF q8_0（官方包）："
+                                       "48kHz、31 语言"),
+    "moss15-q6": ("MOSS-TTS v1.5 Q6", "MOSS-TTS-Local v1.5 4B GGUF q6_k（本地量化）："
+                                       "48kHz、31 语言"),
+    "moss15-q4": ("MOSS-TTS v1.5 Q4", "MOSS-TTS-Local v1.5 4B GGUF q4_k（本地量化）："
+                                       "48kHz、31 语言"),
     "moss15-8b": ("MOSS-TTS v1.5 8B", "MOSS-TTS-v1.5 8B GGUF q8_0（audio.cpp）："
                                       "中英克隆，RTF 约 0.4"),
 }
 TTS_MODEL_LABELS = {k: v[0] for k, v in TTS_MODEL_INFO.items()}
 # 可接收 voice_id（克隆/设计音色）的网关模型（qwen3-tts 走本地服务，单独处理）
 _GATEWAY_VOICE_MODELS = ("cosyvoice3", "indextts2", "moss", "moss-vg",
-                         "moss15", "moss15-8b")
+                         "moss15", "moss15-8b",
+                         "moss15-q8", "moss15-q6", "moss15-q4")
 
 
 def _tts_model_enabled(m):

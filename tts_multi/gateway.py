@@ -63,9 +63,35 @@ WORKERS = {
     },
     "moss15": {
         "port": 5900, "py": PY_MOSS,
-        "mod": "tts_multi.workers.moss15_worker",
-        "desc": "MOSS-TTS-Local v1.5 4B GGUF q8_0（audio.cpp）：48kHz、31 语言、[pause] 停顿控制",
+        "mod": "tts_multi.workers.moss_local_worker",
+        "desc": "MOSS-TTS-Local v1.5 4B GGUF bf16（audio.cpp）：48kHz、31 语言、[pause] 停顿控制",
         "aux": (5901,),
+        "args": ["--srv-port", "5901", "--model-id", "moss15",
+                 "--gguf", "/opt/models/OpenMOSS/MOSS-TTS-Local-Transformer-v1.5-GGUF/moss-tts-local-v1.5-bf16.gguf"],
+    },
+    "moss15-q8": {
+        "port": 5960, "py": PY_MOSS,
+        "mod": "tts_multi.workers.moss_local_worker",
+        "desc": "MOSS-TTS-Local v1.5 4B GGUF q8_0（audio.cpp）：48kHz、31 语言、【官方包】",
+        "aux": (5961,),
+        "args": ["--srv-port", "5961", "--model-id", "moss15-q8",
+                 "--gguf", "/opt/models/OpenMOSS/MOSS-TTS-Local-Transformer-v1.5-GGUF/moss-tts-local-v1.5-q8_0.gguf"],
+    },
+    "moss15-q6": {
+        "port": 5970, "py": PY_MOSS,
+        "mod": "tts_multi.workers.moss_local_worker",
+        "desc": "MOSS-TTS-Local v1.5 4B GGUF q6_k（本地量化）：48kHz、31 语言",
+        "aux": (5971,),
+        "args": ["--srv-port", "5971", "--model-id", "moss15-q6",
+                 "--gguf", "/opt/models/OpenMOSS/MOSS-TTS-Local-Transformer-v1.5-GGUF/moss-tts-local-v1.5-q6_k.gguf"],
+    },
+    "moss15-q4": {
+        "port": 5980, "py": PY_MOSS,
+        "mod": "tts_multi.workers.moss_local_worker",
+        "desc": "MOSS-TTS-Local v1.5 4B GGUF q4_k（本地量化）：48kHz、31 语言",
+        "aux": (5981,),
+        "args": ["--srv-port", "5981", "--model-id", "moss15-q4",
+                 "--gguf", "/opt/models/OpenMOSS/MOSS-TTS-Local-Transformer-v1.5-GGUF/moss-tts-local-v1.5-q4_k.gguf"],
     },
     "moss15-8b": {
         "port": 5920, "py": PY_MOSS,
@@ -602,8 +628,9 @@ def _start(model, w):
     env = os.environ.copy()
     env["CUDA_VISIBLE_DEVICES"] = ",".join(str(g) for g in w["gpus"])
     log = open(f"/tmp/tts_{model}_{w['port']}.log", "ab")
+    extra = [str(x) for x in info.get("args", [])]
     p = subprocess.Popen(
-        [info["py"], "-m", info["mod"], "--port", str(w["port"])],
+        [info["py"], "-m", info["mod"], "--port", str(w["port"])] + extra,
         cwd=REPO, env=env, stdout=log, stderr=log, start_new_session=True)
     with _pool_lock:
         _procs[key] = p

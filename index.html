@@ -1809,7 +1809,10 @@ function renderModelTable(d){
     ["cosyvoice3", "CosyVoice3", "0.5B，单实例约 3.9GB，RTF 0.37，支持方言与文字设计音色。", true, "24k"],
     ["indextts2", "IndexTTS2", "1.5B，单实例约 8.1GB，情感/时长控制强，适合有声书、影视配音。", false, "24k"],
     ["moss", "MOSS-TTS", "1.7B，单实例 13.4GB，长文本峰值 22GB，建议独占；RTF 1.3~1.4。", false, "24k"],
-    ["moss15", "MOSS-TTS-1.5", "Local v1.5 4B GGUF q8_0（audio.cpp 官方包）：48kHz 立体声、31 语言、[pause 3.2s] 停顿控制；实测 17.1G、RTF 0.42。", false, "48k"],
+    ["moss15", "MOSS-TTS-1.5 BF16", "Local v1.5 4B GGUF bf16（官方包）：48kHz 立体声、31 语言、[pause 3.2s]；显存约 20G。", false, "48k"],
+    ["moss15-q8", "MOSS-TTS-1.5 Q8", "Local v1.5 4B GGUF q8_0（官方包）：48kHz；显存约 20G，磁盘 7.0G。", false, "48k"],
+    ["moss15-q6", "MOSS-TTS-1.5 Q6", "Local v1.5 4B GGUF q6_k（本地量化）：48kHz；显存约 21G，磁盘 5.6G。", false, "48k"],
+    ["moss15-q4", "MOSS-TTS-1.5 Q4", "Local v1.5 4B GGUF q4_k（本地量化）：48kHz；显存约 20G，磁盘 4.1G；输出可能偏短。", false, "48k"],
     ["moss15-8b", "MOSS-TTS-1.5-8B", "v1.5 8B GGUF q8_0（christopherthompson81，audio.cpp）：中英克隆，实测 13.2G、RTF 0.32。", false, "24k"],
     ["moss-vg", "MOSS-VG", "MOSS-VoiceGenerator 1.7B：文字描述生成音色（无需参考音频），显存约 22GB，与 MOSS-TTS 互斥；RTF 0.32~0.52。", true, "24k"],
   ];

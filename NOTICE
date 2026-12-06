@@ -1,5 +1,13 @@
 ImageHub
 
+2026-12-06  v1.14.0 MOSS-TTS-Local v1.5 增加量化版本（audio.cpp，全部 48kHz 立体声）：
+- moss15 = 官方 bf16（13G）；moss15-q8 = 官方 q8_0（原 moss15 改名，7.0G）；
+  moss15-q6 = 本地 q6_k（5.6G）；moss15-q4 = 本地 q4_k（4.1G，输出可能偏短）；
+- 新增参数化 worker moss_local_worker（--model-id/--gguf/--srv-port），四者共用一套
+  代码与 OOM 自愈/时长护栏；网关 _start 支持每模型附加参数；
+- 实测四版本均 48kHz/2ch，GPU 占用都约 20~21G（audio.cpp 反量化到 16 位缓冲，
+  量化只省磁盘与加载时间，不省显存）；q6/q4 由官方 bf16 用 audiocpp_gguf 本地生成；
+- TTS 设置表新增 q8/q6/q4 三行，moss15 行更新为 bf16。
 2026-12-06  v1.13.9 moss15 / moss15-8b 增加时长护栏：未显式指定 tokens 时按文本长度
 下发 duration_frames 上限（max(120, min(7500, 字数×12))，约 4 倍余量），避免模型
 不收敛时一路生成到 4096 token（实测 7 字 → 327.68s 音频、121s 耗时、显存撑到 24G）。
