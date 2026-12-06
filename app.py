@@ -45,7 +45,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.12.4"         # ImageHub 版本号（1.12.4：启用判定与网关 worker 池语义一致）
+APP_VERSION = "1.13.0"         # ImageHub 版本号（1.13.0：设计/克隆支持多模型）
 APP_BUILD = "2026-12-01"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -4553,16 +4553,14 @@ def _gw_post(path, data, content_type, timeout=1800):
         raise HTTPException(503, "TTS 网关不可达")
 
 
-def _gw_register_voice(model, voice, ref_wav_bytes):
-    """把本库音色的参考音频注册到网关音色库（cosyvoice3 等使用）。"""
-    key = voice.get("id")
+def _gw_register_wav(model, key, name, ref_wav_bytes, ref_text=""):
+    """把参考音频注册到网关音色库，返回网关 voice_id（按 key 缓存，音色库共享）。"""
     with _gw_voice_lock:
         hit = _gw_voice_cache.get(key)
     if hit:
         return hit
     body, ctype = _multipart_encode(
-        {"model": model, "name": voice.get("name") or voice.get("id") or "",
-         "ref_text": ""},
+        {"model": model, "name": name or key or "", "ref_text": ref_text or ""},
         {"file": ("ref.wav", ref_wav_bytes, "audio/wav")})
     code, resp = _gw_post("/api/voices/clone", body, ctype, timeout=180)
     try:
@@ -4575,6 +4573,78 @@ def _gw_register_voice(model, voice, ref_wav_bytes):
     with _gw_voice_lock:
         _gw_voice_cache[key] = gid
     return gid
+
+
+def _gw_register_voice(model, voice, ref_wav_bytes):
+    return _gw_register_wav(model, voice.get("id"),
+                            voice.get("name") or voice.get("id") or "",
+                            ref_wav_bytes, voice.get("ref_text") or "")
+
+
+DESIGN_CAPABLE_MODELS = ("qwen3-tts", "cosyvoice3", "moss-vg")
+
+
+def _tts_design_item(model, text, language, description):
+    """声音设计：qwen3-tts 走本地服务，其余走网关 instruct。"""
+    label = "声音设计"
+    if model == "qwen3-tts":
+        payload = {"variant": "design", "text": text, "language": language,
+                   "speaker": None, "instruct": description}
+        port = _tts_pick_worker()
+        code, body, _ = _tts_generation(
+            lambda: _tts_call("POST", "/api/tts/speak", body=payload,
+                              timeout=1800, port=port))
+        if code != 200:
+            raise HTTPException(code if code >= 400 else 503, _tts_detail(body))
+        return body, "design", "", label
+    data = json.dumps({"model": model, "text": text, "language": language,
+                       "instruct": description}).encode()
+    code, resp = _gw_post("/api/speak", data, "application/json", timeout=1800)
+    if code != 200:
+        raise HTTPException(code if code >= 400 else 503,
+                            resp.decode("utf-8", "ignore")[:200])
+    return resp, "design", "", label
+
+
+def _tts_clone_item(model, text, language, ref_bytes, ref_text, x_vector_only):
+    """声音克隆：qwen3-tts 走本地服务；其余模型注册到网关音色库后按 voice_id 合成。"""
+    label = "声音克隆"
+    if model == "qwen3-tts":
+        body, ctype = _multipart_encode(
+            {"text": text, "language": language, "ref_text": ref_text or "",
+             "x_vector_only_mode": "true" if x_vector_only else "false"},
+            {"ref_audio": ("ref.wav", ref_bytes, "audio/wav")})
+        port = _tts_pick_worker()
+        code, resp, _ = _tts_generation(
+            lambda: _tts_call("POST", "/api/tts/clone", data=body,
+                              content_type=ctype, timeout=1800, port=port))
+        if code != 200:
+            raise HTTPException(code if code >= 400 else 503, _tts_detail(resp))
+        return resp, "clone", "", label
+    import hashlib as _hl
+    key = "upload:" + _hl.sha256(ref_bytes).hexdigest()[:16]
+    gid = _gw_register_wav(model, key, label, ref_bytes, ref_text or "")
+    data = json.dumps({"model": model, "text": text, "language": language,
+                       "voice_id": gid}).encode()
+    code, resp = _gw_post("/api/speak", data, "application/json", timeout=1800)
+    if code != 200:
+        raise HTTPException(code if code >= 400 else 503,
+                            resp.decode("utf-8", "ignore")[:200])
+    return resp, "clone", "", label
+
+
+def _tts_job_item(kind, job, it):
+    if kind == "design":
+        return _tts_design_item(it["model"], job["text"], job["language"],
+                                job["description"])
+    if kind == "clone":
+        return _tts_clone_item(it["model"], job["text"], job["language"],
+                               job["ref_bytes"], job.get("ref_text", ""),
+                               job.get("xv", False))
+    req = TTSSynthItem(model=it["model"], kind=it["kind"],
+                       voice_id=it.get("voice_id"), speaker=it.get("speaker"),
+                       name=it.get("voice"))
+    return _tts_synth_item(req, job["text"], job["language"])
 
 
 def _tts_synth_item(it, text, language):
@@ -4767,37 +4837,53 @@ def _tts_synth_worker(job_id):
                 job["status"] = "running"
         if not job:
             return
+        kind = job.get("kind", "compare")
         text, language = job["text"], job["language"]
-        for it in job["items"]:
+        try:
+            for it in job["items"]:
+                with _tts_synth_jobs_lock:
+                    it["status"] = "running"
+                t0 = time.time()
+                try:
+                    wav, variant, speaker, label = _tts_job_item(kind, job, it)
+                    elapsed = time.time() - t0
+                    jid, name = _tts_save_result(
+                        variant, text, language, speaker, "", wav, elapsed,
+                        model=it["model"], grp=job["grp"], voice=label)
+                    with _tts_synth_jobs_lock:
+                        it.update({"status": "ok", "id": jid, "file": name,
+                                   "voice": label,
+                                   "duration": _wav_duration_bytes(wav),
+                                   "elapsed": round(elapsed, 1), "size": len(wav)})
+                except HTTPException as e:
+                    with _tts_synth_jobs_lock:
+                        it.update({"status": "error", "error": str(e.detail)[:300],
+                                   "elapsed": round(time.time() - t0, 1)})
+                except Exception:
+                    logger.warning("语音合成失败", exc_info=True)
+                    with _tts_synth_jobs_lock:
+                        it.update({"status": "error", "error": "合成失败",
+                                   "elapsed": round(time.time() - t0, 1)})
+        finally:
+            job.pop("ref_bytes", None)      # 克隆上传的参考音频不长期驻留
             with _tts_synth_jobs_lock:
-                it["status"] = "running"
-            t0 = time.time()
-            try:
-                item = TTSSynthItem(model=it["model"], kind=it["kind"],
-                                    voice_id=it.get("voice_id"),
-                                    speaker=it.get("speaker"),
-                                    name=it.get("voice"))
-                wav, variant, speaker, label = _tts_synth_item(item, text, language)
-                elapsed = time.time() - t0
-                jid, name = _tts_save_result(
-                    variant, text, language, speaker, "", wav, elapsed,
-                    model=it["model"], grp=job["grp"], voice=label)
-                with _tts_synth_jobs_lock:
-                    it.update({"status": "ok", "id": jid, "file": name,
-                               "voice": label,
-                               "duration": _wav_duration_bytes(wav),
-                               "elapsed": round(elapsed, 1), "size": len(wav)})
-            except HTTPException as e:
-                with _tts_synth_jobs_lock:
-                    it.update({"status": "error", "error": str(e.detail)[:300],
-                               "elapsed": round(time.time() - t0, 1)})
-            except Exception:
-                logger.warning("语音合成失败", exc_info=True)
-                with _tts_synth_jobs_lock:
-                    it.update({"status": "error", "error": "合成失败",
-                               "elapsed": round(time.time() - t0, 1)})
-        with _tts_synth_jobs_lock:
-            job["status"] = "done"
+                job["status"] = "done"
+
+
+def _tts_job_submit(job, owner):
+    """统一入队：配额检查（每人 2 个、全局 4 个）后启动后台线程。"""
+    with _tts_synth_jobs_lock:
+        _tts_prune_jobs()
+        outstanding = [j for j in _tts_synth_jobs.values()
+                       if j["status"] in ("queued", "running")]
+        mine = sum(1 for j in outstanding if j.get("owner") == owner)
+        if mine >= 2:
+            raise HTTPException(429, "你已有语音合成任务在排队，请稍后再试")
+        if len(outstanding) >= 4:
+            raise HTTPException(429, "语音合成任务已满，请稍后再试")
+        _tts_synth_jobs[job["id"]] = job
+    threading.Thread(target=_tts_synth_worker, args=(job["id"],), daemon=True).start()
+    return {"job_id": job["id"], "grp": job["grp"]}
 
 
 @app.post("/api/tts/synth_job")
@@ -4837,23 +4923,123 @@ def api_tts_synth_job(req: TTSSynthReq, request: Request):
     if not owner:
         raise HTTPException(401, "API Key 无效（不要同时混用无效 apikey 与 Bearer）")
     job = {"id": job_id, "status": "queued", "created": time.time(),
-           "owner": owner,
+           "owner": owner, "kind": "compare",
            "grp": grp, "text": text, "language": req.language,
            "items": out}
-    with _tts_synth_jobs_lock:
-        _tts_prune_jobs()
-        outstanding = [j for j in _tts_synth_jobs.values()
-                       if j["status"] in ("queued", "running")]
-        # 每人同时最多 2 个（音色对比/模型对比各一个，排队或运行中），全局最多 4 个：
-        # 防单用户占满、也防跨用户打爆；确认为产品需求（见 NOTICE v1.12.0）
-        mine = sum(1 for j in outstanding if j.get("owner") == owner)
-        if mine >= 2:
-            raise HTTPException(429, "你已有语音合成任务在排队，请稍后再试")
-        if len(outstanding) >= 4:
-            raise HTTPException(429, "语音合成任务已满，请稍后再试")
-        _tts_synth_jobs[job_id] = job
-    threading.Thread(target=_tts_synth_worker, args=(job_id,), daemon=True).start()
-    return {"job_id": job_id, "grp": grp}
+    return _tts_job_submit(job, owner)
+
+
+class TTSDesignJobReq(BaseModel):
+    text: str = ""
+    language: str = "Auto"
+    description: str = ""
+    models: List[str] = []
+    apikey: Optional[str] = None
+
+
+@app.post("/api/tts/design_job")
+def api_tts_design_job(req: TTSDesignJobReq, request: Request):
+    """声音设计（多模型）：描述 + 文本，逐模型合成一条。"""
+    if not _tts_authed(req.apikey, request):
+        raise HTTPException(401, "需要登录或 API Key")
+    text = (req.text or "").strip()
+    description = (req.description or "").strip()
+    if not text:
+        raise HTTPException(400, "text 不能为空")
+    if len(text) > 2000:
+        raise HTTPException(400, "text 不能超过 2000 字")
+    if not description:
+        raise HTTPException(400, "声音描述不能为空")
+    if len(description) > 1000:
+        raise HTTPException(400, "声音描述不能超过 1000 字")
+    models = list(dict.fromkeys(m for m in (req.models or []) if m))
+    if not models:
+        raise HTTPException(400, "请至少选择一个模型")
+    for m in models:
+        if m not in DESIGN_CAPABLE_MODELS:
+            raise HTTPException(400, f"模型 {m} 不支持声音设计")
+        if not _tts_model_enabled(m):
+            raise HTTPException(400, f"模型 {m} 未启用")
+    owner = _tts_caller(request, req.apikey)
+    if not owner:
+        raise HTTPException(401, "API Key 无效")
+    out = [{"model": m, "model_label": TTS_MODEL_LABELS.get(m, m),
+            "kind": "design", "voice_id": None, "speaker": None,
+            "voice": "声音设计", "status": "queued", "id": None, "file": None,
+            "duration": 0, "elapsed": 0, "size": 0, "error": None} for m in models]
+    job = {"id": uuid.uuid4().hex[:12], "status": "queued", "created": time.time(),
+           "owner": owner, "kind": "design", "grp": uuid.uuid4().hex[:6],
+           "text": text, "language": req.language, "description": description,
+           "items": out}
+    return _tts_job_submit(job, owner)
+
+
+@app.post("/api/tts/clone_job")
+async def api_tts_clone_job(request: Request, text: str = Form(""),
+                            language: str = Form("Auto"),
+                            ref_text: str = Form(""),
+                            x_vector_only_mode: str = Form("false"),
+                            models: str = Form("[]"), apikey: str = Form(""),
+                            ref_audio: UploadFile = File(...)):
+    """声音克隆（多模型）：上传参考音频，逐模型克隆合成一条。"""
+    if not _tts_authed(apikey, request):
+        raise HTTPException(401, "需要登录或 API Key")
+    text = (text or "").strip()
+    if not text:
+        raise HTTPException(400, "text 不能为空")
+    if len(text) > 2000:
+        raise HTTPException(400, "text 不能超过 2000 字")
+    if not (language or "").strip():
+        raise HTTPException(400, "language 不能为空")
+    xv = (x_vector_only_mode or "").lower() in ("1", "true", "yes", "on")
+    if not xv and not (ref_text or "").strip():
+        raise HTTPException(400, "克隆需要 ref_text，或启用 x_vector_only_mode")
+    if len(ref_text or "") > 2000:
+        raise HTTPException(400, "ref_text 不能超过 2000 字")
+    try:
+        mlist = json.loads(models)
+    except Exception:
+        mlist = [x.strip() for x in (models or "").split(",") if x.strip()]
+    if not isinstance(mlist, list):
+        raise HTTPException(400, "models 必须是字符串数组")
+    mlist = list(dict.fromkeys(str(m) for m in mlist if m))
+    if not mlist:
+        raise HTTPException(400, "请至少选择一个模型")
+    for m in mlist:
+        if not _tts_model_enabled(m):
+            raise HTTPException(400, f"模型 {m} 未启用")
+    data = ref_audio.file.read(TTS_MAX_UPLOAD + 1)
+    if len(data) > TTS_MAX_UPLOAD:
+        raise HTTPException(400, f"参考音频超过 {TTS_MAX_UPLOAD // (1024 * 1024)}MB")
+    suffix = os.path.splitext(ref_audio.filename or "ref.wav")[1].lower()
+    if not re.fullmatch(r"\.[a-z0-9]{1,8}", suffix):
+        suffix = ".wav"
+    fd, tmp = tempfile.mkstemp(prefix="imagehub-clonejob-", suffix=suffix)
+    converted = tmp + ".wav"
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        _convert_ref_to_wav(tmp, converted)
+        with open(converted, "rb") as f:
+            ref_bytes = f.read()
+    finally:
+        for p in (tmp, converted):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+    owner = _tts_caller(request, apikey)
+    if not owner:
+        raise HTTPException(401, "API Key 无效")
+    out = [{"model": m, "model_label": TTS_MODEL_LABELS.get(m, m),
+            "kind": "clone", "voice_id": None, "speaker": None,
+            "voice": "声音克隆", "status": "queued", "id": None, "file": None,
+            "duration": 0, "elapsed": 0, "size": 0, "error": None} for m in mlist]
+    job = {"id": uuid.uuid4().hex[:12], "status": "queued", "created": time.time(),
+           "owner": owner, "kind": "clone", "grp": uuid.uuid4().hex[:6],
+           "text": text, "language": language, "ref_bytes": ref_bytes,
+           "ref_text": ref_text or "", "xv": xv, "items": out}
+    return _tts_job_submit(job, owner)
 
 
 @app.get("/api/tts/synth_job/{job_id}")

@@ -448,13 +448,17 @@
       <label class="small" style="display:block;margin-top:10px">声音描述（必填）
         <textarea id="ttsInstructDesign" placeholder="例如：一位年轻女性的声音，温柔、清晰、语速稍慢"></textarea>
       </label>
+      <div class="row" style="margin-top:10px;gap:12px;align-items:center;flex-wrap:wrap">
+        <span class="small">模型（可多选）</span>
+        <span id="designModels" class="row" style="gap:12px"></span>
+      </div>
       <div class="row" style="margin-top:10px">
         <label class="small">语言 <select id="ttsLangDesign"></select></label>
       </div>
       <textarea id="ttsTextDesign" placeholder="输入要合成的文本" style="margin-top:10px"></textarea>
       <div class="row" style="margin-top:12px;gap:10px;align-items:center;flex-wrap:wrap">
-        <button class="mini" onclick="ttsGo()">生成语音</button>
-        <span class="sub">声音设计生成单条，历史记录在「语音库」。</span>
+        <button class="mini primary" id="designGo" onclick="runDesignJob()">生成对比</button>
+        <span class="sub">勾选的模型各生成一条，历史记录在「语音库」。</span>
       </div>
     </div>
 
@@ -466,13 +470,17 @@
       <label class="small" style="display:block;margin-top:10px">参考文本（可选，填写可提升克隆质量）
         <input id="ttsRefText" style="width:100%" placeholder="参考音频里说的内容">
       </label>
+      <div class="row" style="margin-top:10px;gap:12px;align-items:center;flex-wrap:wrap">
+        <span class="small">模型（可多选）</span>
+        <span id="cloneModels" class="row" style="gap:12px"></span>
+      </div>
       <div class="row" style="margin-top:10px">
         <label class="small">语言 <select id="ttsLangClone"></select></label>
       </div>
       <textarea id="ttsTextClone" placeholder="输入要合成的文本" style="margin-top:10px"></textarea>
       <div class="row" style="margin-top:12px;gap:10px;align-items:center;flex-wrap:wrap">
-        <button class="mini" onclick="ttsGo()">生成语音</button>
-        <span class="sub">声音克隆生成单条，历史记录在「语音库」。</span>
+        <button class="mini primary" id="cloneGo" onclick="runCloneJob()">生成对比</button>
+        <span class="sub">勾选的模型各克隆一条，历史记录在「语音库」。</span>
       </div>
     </div>
 
@@ -2780,12 +2788,76 @@ async function loadTTSVoiceLibrary(){
     TTS_MODELS.forEach(m=>{ TTS_MODEL_LABELS_JS[m.id] = m.label; });
     renderCmpModels();
     renderCmpVoices();
+    renderJobModelChips();
   }catch(e){
     ["cmpModels","cmpVoices"].forEach(id=>{
       const b = document.getElementById(id);
       if(b) b.innerHTML = `<div class="sub" style="padding:8px 0">加载失败：${esc(e.message)}</div>`;
     });
   }
+}
+function renderJobModelChips(){
+  const designIds = ["qwen3-tts", "cosyvoice3", "moss-vg"];
+  const mk = (m, cls) =>
+    `<label class="sub" style="display:inline-flex;gap:4px;align-items:center;font-size:14px">
+      <input type="checkbox" class="${cls}" data-model="${esc(m.id)}" checked> ${esc(m.label)}
+    </label>`;
+  const dB = document.getElementById("designModels");
+  if(dB) dB.innerHTML = TTS_MODELS.filter(m => designIds.includes(m.id))
+    .map(m => mk(m, "design-model")).join("");
+  const cB = document.getElementById("cloneModels");
+  if(cB) cB.innerHTML = TTS_MODELS.map(m => mk(m, "clone-model")).join("");
+}
+function jobModelLabels(models){
+  return models.map(m => TTS_MODEL_LABELS_JS[m] || m);
+}
+function jobPreviewItems(models, name){
+  return models.map(m => ({model: m, model_label: TTS_MODEL_LABELS_JS[m] || m, name}));
+}
+async function submitTtsJob(btn, url, body, models, name, isForm){
+  if(btn) btn.disabled = true;
+  try{
+    const r = isForm
+      ? await fetch(url, {method:"POST", body})
+      : await fetch(url, {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify(body)});
+    const d = await r.json().catch(()=>({}));
+    if(!r.ok) throw new Error(d.detail || ("HTTP " + r.status));
+    const labels = jobModelLabels(models);
+    saveResume(d.job_id, "ttsOut", "model", labels);
+    renderJobPreview(jobPreviewItems(models, name), "ttsOut", d.grp, "model");
+    fpStart("语音合成对比", labels);
+    await pollJob(d.job_id, "ttsOut", "model");
+  }catch(e){ showToast("合成失败：" + e.message, "err"); }
+  finally{ if(btn) btn.disabled = false; }
+}
+async function runDesignJob(){
+  const text = ((document.getElementById("ttsTextDesign") || {}).value || "").trim();
+  const desc = ((document.getElementById("ttsInstructDesign") || {}).value || "").trim();
+  if(!text){ showToast("请输入要合成的文本", "err"); return; }
+  if(!desc){ showToast("请填写声音描述", "err"); return; }
+  const models = [...document.querySelectorAll(".design-model:checked")].map(c => c.dataset.model);
+  if(!models.length){ showToast("请至少勾选一个模型", "err"); return; }
+  await submitTtsJob(document.getElementById("designGo"), "/api/tts/design_job",
+    {text, language: (document.getElementById("ttsLangDesign") || {}).value || "Auto",
+     description: desc, models}, models, "声音设计", false);
+}
+async function runCloneJob(){
+  const text = ((document.getElementById("ttsTextClone") || {}).value || "").trim();
+  if(!text){ showToast("请输入要合成的文本", "err"); return; }
+  const file = ((document.getElementById("ttsRefFile") || {}).files || [])[0] || TTS_REC_BLOB;
+  if(!file){ showToast("请选择参考音频或录音", "err"); return; }
+  const models = [...document.querySelectorAll(".clone-model:checked")].map(c => c.dataset.model);
+  if(!models.length){ showToast("请至少勾选一个模型", "err"); return; }
+  const refText = ((document.getElementById("ttsRefText") || {}).value || "").trim();
+  const fd = new FormData();
+  fd.append("text", text);
+  fd.append("language", (document.getElementById("ttsLangClone") || {}).value || "Auto");
+  fd.append("ref_text", refText);
+  fd.append("x_vector_only_mode", refText ? "false" : "true");
+  fd.append("models", JSON.stringify(models));
+  fd.append("ref_audio", file, file.name || "record.webm");
+  await submitTtsJob(document.getElementById("cloneGo"), "/api/tts/clone_job",
+    fd, models, "声音克隆", true);
 }
 function renderCmpModels(){
   const box = document.getElementById("cmpModels");

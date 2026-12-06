@@ -1,5 +1,12 @@
 ImageHub
 
+2026-12-06  v1.13.0 声音设计 / 声音克隆支持多模型：
+- 声音设计：模型多选（Qwen3-TTS、CosyVoice3、MOSS-VG），逐模型按描述各生成一条；
+  新增 POST /api/tts/design_job（异步，复用任务轮询/进度/结果卡片）；
+- 声音克隆：模型多选（全部已启用模型），上传参考音频后逐模型克隆；
+  新增 POST /api/tts/clone_job（multipart：ref_audio + models[]）；
+  网关模型首次自动注册参考音频到网关音色库（按内容哈希缓存）；
+- 两个新接口复用同一任务队列、归属校验、每人 2 个/全局 4 个配额与结果分组（按模型）。
 2026-12-06  v1.12.4 安全加固（审查项）：模型「已启用」判定改为与网关 _pool 完全一致的
 可运行性检查（gpus 非空、1 ≤ cards ≤ len(gpus)、0 < workers ≤ 64；旧格式按 worker 数>0），
 不再用 dict 真值判断（{} 和 {"workers":0} 都会误判）。voice_library 与两个合成入口共用
