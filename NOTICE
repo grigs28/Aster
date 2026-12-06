@@ -1,5 +1,14 @@
 ImageHub
 
+2026-12-07  v1.15.0 TTS 支持按 UI 配置 1/2/3/4… 张卡（audio.cpp 系列）：
+- 单实例仍只能用一张卡；多卡 = 多个 worker 实例，每实例绑定一张卡（data parallel）；
+- 网关端口改为每 worker 两端口步进：worker API = base+2i，内置 audio.cpp server =
+  base+2i+1（原 base+i + 固定 aux 在 workers≥2 时会撞端口）；_next_base 按步进校验；
+- worker 配置文件/日志按「模型ID+端口」区分，多实例互不覆盖；
+- 设置页保存时 audio.cpp 模型（moss15/-8b/-q8/-q6/-q4）卡数强制为 1，多卡请把
+  worker 数设为卡数；网关侧同样忽略卡数强制单卡，并以 worker 数为并发上限；
+- 实测端口分配：4 卡时 moss15=5900/5902/5904/5906（server 5901/5903/5905/5907），
+  q8=5960…5966，q6=5970…5976，q4=5980…5986，8b=5920…5926，互不冲突。
 2026-12-07  v1.14.3 修复预热门失控：加载时的「预热」合成原来不带时长上限（server 默认
 4096 token），偶发不收敛会卡住 /load 超过 60 秒（q4 实测 loading 75s+，GPU 一直占着）。
 现在 moss_local_worker 与 moss15-8b worker 的预热请求都带 duration_frames=120（约 9.6 秒）。

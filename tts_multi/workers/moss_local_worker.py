@@ -40,8 +40,8 @@ GGUF_FILE = os.environ.get(
 SRV_PORT = int(os.environ.get("MOSS_LOCAL_SRV_PORT", "5901"))
 RUN_DIR = os.path.join(os.path.expanduser("~"), ".cache", "tts_multi")
 os.makedirs(RUN_DIR, mode=0o700, exist_ok=True)   # 私有目录，防 /tmp 预置 symlink
-CFG_PATH = os.path.join(RUN_DIR, f"audiocpp_{MODEL_ID}.json")
-LOG_PATH = os.path.join(RUN_DIR, f"audiocpp_{MODEL_ID}.log")
+CFG_PATH = os.path.join(RUN_DIR, f"audiocpp_{MODEL_ID}_{SRV_PORT}.json")
+LOG_PATH = os.path.join(RUN_DIR, f"audiocpp_{MODEL_ID}_{SRV_PORT}.log")
 MAX_FRAMES = 7500                                 # 时长上限：12.5 帧/s ≈ 600 秒
 DEFAULT_REF = "/opt/vLLM/cosyvoice-test/CosyVoice/asset/zero_shot_prompt.wav"
 
@@ -420,8 +420,8 @@ def main():
     MODEL_ID = args.model_id
     GGUF_FILE = args.gguf
     SRV_PORT = args.srv_port
-    CFG_PATH = os.path.join(RUN_DIR, f"audiocpp_{MODEL_ID}.json")
-    LOG_PATH = os.path.join(RUN_DIR, f"audiocpp_{MODEL_ID}.log")
+    CFG_PATH = os.path.join(RUN_DIR, f"audiocpp_{MODEL_ID}_{SRV_PORT}.json")
+    LOG_PATH = os.path.join(RUN_DIR, f"audiocpp_{MODEL_ID}_{SRV_PORT}.log")
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")
 
 

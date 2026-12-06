@@ -45,7 +45,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.14.3"         # ImageHub 版本号（1.14.3：预热门加时长上限防失控）
+APP_VERSION = "1.15.0"         # ImageHub 版本号（1.15.0：TTS 多卡多实例按 UI 配置）
 APP_BUILD = "2026-12-01"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -120,6 +120,8 @@ _DEF_SETTINGS = {"backend": "direct", "gate": False, "clocks": False,
 
 TTS_MULTI_MODELS = ("cosyvoice3", "indextts2", "moss", "moss15", "moss15-8b",
                     "moss15-q8", "moss15-q6", "moss15-q4")
+# audio.cpp 运行时只能用单卡：每个实例固定 1 卡，多卡 = 多实例（worker 数）
+AUDIO_CPP_MODELS = ("moss15", "moss15-8b", "moss15-q8", "moss15-q6", "moss15-q4")
 TTS_CFG_MODELS = ("qwen3-tts", "moss-vg") + TTS_MULTI_MODELS
 IMG_MODELS = ("qwen", "zimage", "moss", "edit", "h3")
 
@@ -273,6 +275,8 @@ def _clean_tts_models(raw):
             except (TypeError, ValueError):
                 cards = 1
             cards = max(1, min(4, cards))
+            if m in AUDIO_CPP_MODELS:
+                cards = 1            # 单实例只能一张卡，多卡靠多个 worker
             try:
                 workers = int(cfg.get("workers") or 0)
             except (TypeError, ValueError):

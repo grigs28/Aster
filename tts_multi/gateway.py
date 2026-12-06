@@ -65,39 +65,39 @@ WORKERS = {
         "port": 5900, "py": PY_MOSS,
         "mod": "tts_multi.workers.moss_local_worker",
         "desc": "MOSS-TTS-Local v1.5 4B GGUF bf16（audio.cpp）：48kHz、31 语言、[pause] 停顿控制",
-        "aux": (5901,),
-        "args": ["--srv-port", "5901", "--model-id", "moss15",
+        "srv_port": True,
+        "args": ["--model-id", "moss15",
                  "--gguf", "/opt/models/OpenMOSS/MOSS-TTS-Local-Transformer-v1.5-GGUF/moss-tts-local-v1.5-bf16.gguf"],
     },
     "moss15-q8": {
         "port": 5960, "py": PY_MOSS,
         "mod": "tts_multi.workers.moss_local_worker",
         "desc": "MOSS-TTS-Local v1.5 4B GGUF q8_0（audio.cpp）：48kHz、31 语言、【官方包】",
-        "aux": (5961,),
-        "args": ["--srv-port", "5961", "--model-id", "moss15-q8",
+        "srv_port": True,
+        "args": ["--model-id", "moss15-q8",
                  "--gguf", "/opt/models/OpenMOSS/MOSS-TTS-Local-Transformer-v1.5-GGUF/moss-tts-local-v1.5-q8_0.gguf"],
     },
     "moss15-q6": {
         "port": 5970, "py": PY_MOSS,
         "mod": "tts_multi.workers.moss_local_worker",
         "desc": "MOSS-TTS-Local v1.5 4B GGUF q6_k（本地量化）：48kHz、31 语言",
-        "aux": (5971,),
-        "args": ["--srv-port", "5971", "--model-id", "moss15-q6",
+        "srv_port": True,
+        "args": ["--model-id", "moss15-q6",
                  "--gguf", "/opt/models/OpenMOSS/MOSS-TTS-Local-Transformer-v1.5-GGUF/moss-tts-local-v1.5-q6_k.gguf"],
     },
     "moss15-q4": {
         "port": 5980, "py": PY_MOSS,
         "mod": "tts_multi.workers.moss_local_worker",
         "desc": "MOSS-TTS-Local v1.5 4B GGUF q4_k（本地量化）：48kHz、31 语言",
-        "aux": (5981,),
-        "args": ["--srv-port", "5981", "--model-id", "moss15-q4",
+        "srv_port": True,
+        "args": ["--model-id", "moss15-q4",
                  "--gguf", "/opt/models/OpenMOSS/MOSS-TTS-Local-Transformer-v1.5-GGUF/moss-tts-local-v1.5-q4_k.gguf"],
     },
     "moss15-8b": {
         "port": 5920, "py": PY_MOSS,
         "mod": "tts_multi.workers.moss15_8b_worker",
         "desc": "MOSS-TTS-v1.5 8B GGUF q8_0（audio.cpp）：中英克隆，RTF 约 0.4",
-        "aux": (5921,),
+        "srv_port": True,
     },
     "qwen3-tts": {
         "port": 5940, "py": PY_MOSS,
@@ -560,20 +560,30 @@ def _pool(model):
     兼容旧格式 {gpu: n}（取第一个非零项）。
     """
     cfg = _tts_models_cfg().get(model) or {}
-    base = WORKERS[model]["port"]
+    info = WORKERS[model]
+    base = info["port"]
+    # audio.cpp 模型：每个实例固定占 1 张卡，且需要连续两个端口
+    # （worker API = base+2i，内置 server = base+2i+1），支持 1/2/3/4… 张卡各起一个实例
+    stride = 2 if info.get("srv_port") else 1
     if "gpus" in cfg or "cards" in cfg or "instances" in cfg:
         gpus = [int(g) for g in (cfg.get("gpus") or [])]
         cards = int(cfg.get("cards") or 1)
+        if info.get("srv_port"):
+            cards = 1                      # 该运行时只能用单卡，忽略卡数
         workers = int(cfg.get("workers") or 0)
         if not gpus or cards < 1 or cards > len(gpus) or workers <= 0:
             return []
-        if workers > 64 or base + workers > _next_base(model):
+        if workers > 64 or base + workers * stride > _next_base(model):
             return []
         out = []
         for i in range(workers):
             start = (i * cards) % len(gpus)
             slot = [gpus[(start + j) % len(gpus)] for j in range(cards)]
-            out.append({"port": base + i, "gpus": slot})
+            port = base + i * stride
+            item = {"port": port, "gpus": slot}
+            if stride == 2:
+                item["aux"] = (port + 1,)
+            out.append(item)
         return out
     items = []
     for k, v in cfg.items():
@@ -635,6 +645,8 @@ def _start(model, w):
     env["CUDA_VISIBLE_DEVICES"] = ",".join(str(g) for g in w["gpus"])
     log = open(f"/tmp/tts_{model}_{w['port']}.log", "ab")
     extra = [str(x) for x in info.get("args", [])]
+    if info.get("srv_port"):
+        extra += ["--srv-port", str(w["port"] + 1)]
     p = subprocess.Popen(
         [info["py"], "-m", info["mod"], "--port", str(w["port"])] + extra,
         cwd=REPO, env=env, stdout=log, stderr=log, start_new_session=True)
@@ -762,7 +774,10 @@ def _unload_model(model, hard=False):
         # 兜底：按端口找 PID（gateway 重启后 _procs 可能不含旧进程）
         for w in _pool(model):
             _kill_port(w["port"])
-        for ap in WORKERS[model].get("aux", ()):   # audio.cpp server 等辅助进程
+        for w in _pool(model):
+            for ap in (w.get("aux") or ()):        # audio.cpp server 等辅助进程
+                _kill_port(ap)
+        for ap in WORKERS[model].get("aux", ()):   # 兼容旧的静态 aux 定义
             _kill_port(ap)
 
 
