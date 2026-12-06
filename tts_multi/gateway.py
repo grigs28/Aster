@@ -544,12 +544,12 @@ def _tts_models_cfg():
 
 
 def _next_base(model):
-    """下一个模型的端口基址（保证 worker 端口不越界）。"""
-    names = list(WORKERS)
-    idx = names.index(model)
-    if idx + 1 < len(names):
-        return WORKERS[names[idx + 1]]["port"]
-    return 65535
+    """本模型 worker 端口的可用上界：取所有其它模型中比它大的最小端口（不依赖
+    WORKERS 的书写顺序；此前按 dict 顺序取下一个端口，模型乱序时会把端口池判空）。"""
+    base = WORKERS[model]["port"]
+    higher = [w["port"] for m, w in WORKERS.items()
+              if m != model and w["port"] > base]
+    return min(higher) if higher else 65535
 
 
 def _pool(model):
