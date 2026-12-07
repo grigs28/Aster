@@ -111,8 +111,12 @@ def speak(req: SpeakReq):
 
 
 def _speak_impl(req: SpeakReq):
+    vid = (req.voice_id or "").strip()
+    if vid:
+        return _clone_speak(req, vid)      # voice_id → 克隆（Base 子模型）
+    # 原 speaker 调用保持不变：instruct → 设计，否则 → 预置 CustomVoice
     variant = "design" if (req.instruct or "").strip() else "custom"
-    speaker = (req.speaker or req.voice_id or "Vivian").strip()
+    speaker = (req.speaker or "Vivian").strip()
     payload = {"variant": variant, "text": req.text,
                "language": req.language if req.language != "auto" else "Auto",
                "speaker": speaker if variant == "custom" else None,
@@ -123,14 +127,40 @@ def _speak_impl(req: SpeakReq):
     dt = time.time() - t0
     if r.status_code != 200:
         raise HTTPException(r.status_code, r.text[:400])
-    data = r.content
+    return _audio_response(r.content, dt)
+
+
+def _clone_speak(req: SpeakReq, voice_id: str):
+    """按 BFF 音色库的 voice_id 克隆：取参考音频，调本地 /api/tts/clone。"""
+    r = requests.get(BFF + f"/api/tts/clone_voices/{voice_id}/audio",
+                     params={"apikey": USER_KEY}, verify=CA, timeout=60)
+    if r.status_code == 404:
+        raise HTTPException(404, f"音色不存在: {voice_id}")
+    if r.status_code != 200:
+        raise HTTPException(r.status_code, "音色参考音频读取失败")
+    ref = r.content
+    data = {"text": req.text,
+            "language": req.language if req.language != "auto" else "Auto",
+            "ref_text": "", "x_vector_only_mode": "true",
+            "apikey": USER_KEY}
+    t0 = time.time()
+    resp = requests.post(BFF + "/api/tts/clone", data=data,
+                         files={"ref_audio": ("ref.wav", ref, "audio/wav")},
+                         verify=CA, timeout=1800)
+    dt = time.time() - t0
+    if resp.status_code != 200:
+        raise HTTPException(resp.status_code, resp.text[:400])
+    return _audio_response(resp.content, dt)
+
+
+def _audio_response(data: bytes, dt: float):
     try:
         info = sf.info(io.BytesIO(data))
         dur = info.frames / info.samplerate
         sr = info.samplerate
     except Exception:
         dur, sr = 0.0, 24000
-    print(f"speak chars={len(req.text)} audio={dur:.2f}s wall={dt:.2f}s "
+    print(f"speak audio={dur:.2f}s wall={dt:.2f}s "
           f"rtf={dt/dur:.3f}" if dur else "speak done", flush=True)
     return Response(content=data, media_type="audio/wav",
                     headers={"X-Audio-Seconds": str(round(dur, 3)),

@@ -406,6 +406,7 @@
     <h2>音色对比</h2>
     <div class="row" style="margin-top:8px;gap:8px">
       <button class="mini tts-tab on" data-tts-tab="compare" onclick="switchTTSTab('compare')">音色对比</button>
+      <button class="mini tts-tab" data-tts-tab="preset" onclick="switchTTSTab('preset')" style="display:none">预置音色</button>
       <button class="mini tts-tab" data-tts-tab="design" onclick="switchTTSTab('design')">声音设计</button>
       <button class="mini tts-tab" data-tts-tab="clone" onclick="switchTTSTab('clone')">声音克隆</button>
     </div>
@@ -442,6 +443,26 @@
         <span class="sub" id="cmpHint"></span>
       </div>
       <div id="cmpOut" style="margin-top:14px"></div>
+    </div>
+
+    <div class="tts-pane" data-tts-pane="preset" style="display:none">
+      <div class="row" style="margin-top:10px;gap:10px;align-items:center;flex-wrap:wrap">
+        <span class="small">预置音色（可多选）</span>
+        <button class="mini" onclick="presetAll(true)">全选</button>
+        <button class="mini" onclick="presetAll(false)">清空</button>
+        <span class="sub" id="presetCount"></span>
+      </div>
+      <div id="presetVoices" class="models" style="margin-top:6px;max-height:260px;overflow:auto">
+        <div class="sub">预置音色加载中…</div>
+      </div>
+      <div class="row" style="margin-top:10px">
+        <label class="small">语言 <select id="presetLang"></select></label>
+      </div>
+      <textarea id="presetText" placeholder="输入要合成的文本（所选预置音色各合成一条）" style="margin-top:10px"></textarea>
+      <div class="row" style="margin-top:12px;gap:10px;align-items:center;flex-wrap:wrap">
+        <button class="mini primary" id="presetGo" onclick="runPresetJob()">生成对比</button>
+        <span class="sub">结果与历史记录在「语音库」。</span>
+      </div>
     </div>
 
     <div class="tts-pane" data-tts-pane="design" style="display:none">
@@ -2460,7 +2481,7 @@ function fillTTSVoices(d){
   if(sp && d.speakers && d.speakers.length){
     sp.innerHTML = d.speakers.map(s=>`<option value="${esc(s.name)}">${esc(s.name)} · ${esc(s.description||"")}</option>`).join("");
   }
-  ["ttsLangDesign","ttsLangClone","cmpLang"].forEach(id=>{
+  ["ttsLangDesign","ttsLangClone","cmpLang","presetLang"].forEach(id=>{
     const el = document.getElementById(id);
     if(el && d.languages && d.languages.length){
       const cur = el.value;
@@ -2825,6 +2846,8 @@ async function loadTTSVoiceLibrary(){
     renderCmpModels();
     renderCmpVoices();
     renderJobModelChips();
+    renderPresetVoices();
+    syncPresetTab();
   }catch(e){
     ["cmpModels","cmpVoices"].forEach(id=>{
       const b = document.getElementById(id);
@@ -2833,16 +2856,88 @@ async function loadTTSVoiceLibrary(){
   }
 }
 function renderJobModelChips(){
-  const designIds = ["qwen3-tts", "cosyvoice3", "moss-vg"];
+  const capsOf = m => m.capabilities || {};
+  const designIds = TTS_MODELS.filter(m => capsOf(m).design).map(m=>m.id);
+  const cloneIds = TTS_MODELS.filter(m => capsOf(m).clone).map(m=>m.id);
+  const designList = designIds.length ? designIds : ["qwen3-tts", "cosyvoice3", "moss-vg"];
+  const cloneList = cloneIds.length ? cloneIds : TTS_MODELS.map(m=>m.id);
   const mk = (m, cls) =>
     `<label class="sub" style="display:inline-flex;gap:4px;align-items:center;font-size:14px">
       <input type="checkbox" class="${cls}" data-model="${esc(m.id)}" checked> ${esc(m.label)}
     </label>`;
   const dB = document.getElementById("designModels");
-  if(dB) dB.innerHTML = TTS_MODELS.filter(m => designIds.includes(m.id))
+  if(dB) dB.innerHTML = TTS_MODELS.filter(m => designList.includes(m.id))
     .map(m => mk(m, "design-model")).join("");
   const cB = document.getElementById("cloneModels");
-  if(cB) cB.innerHTML = TTS_MODELS.map(m => mk(m, "clone-model")).join("");
+  if(cB) cB.innerHTML = TTS_MODELS.filter(m => cloneList.includes(m.id))
+    .map(m => mk(m, "clone-model")).join("");
+}
+
+/* ── 预置音色（按能力暴露：目前只有 qwen3-tts 有 CustomVoice） ── */
+function presetItems(){
+  const out = [];
+  TTS_VOICES.filter(v => v.kind === "preset").forEach(v => {
+    (v.models || []).forEach(m => out.push({voice: v, model: m}));
+  });
+  return out;
+}
+function syncPresetTab(){
+  const has = presetItems().length > 0;
+  const btn = document.querySelector('.tts-tab[data-tts-tab="preset"]');
+  if(btn) btn.style.display = has ? "" : "none";
+  if(!has && TTS_TAB === "preset") switchTTSTab("compare");
+}
+function renderPresetVoices(){
+  const box = document.getElementById("presetVoices");
+  if(!box) return;
+  const list = presetItems();
+  if(!list.length){
+    box.innerHTML = '<div class="sub" style="padding:8px 0">当前没有支持预置音色的模型</div>';
+    updatePresetCount();
+    return;
+  }
+  box.innerHTML = list.map(({voice, model}) =>
+    `<label class="sub" style="display:inline-flex;gap:6px;align-items:center;padding:4px 10px;margin:0 8px 6px 0;border:1px solid #2d3445;border-radius:6px">
+       <input type="checkbox" class="preset-spk" data-model="${esc(model)}" data-speaker="${esc(voice.name)}" checked>
+       ${esc(voice.name)}
+     </label>`).join("");
+  box.querySelectorAll(".preset-spk").forEach(cb => cb.onchange = updatePresetCount);
+  updatePresetCount();
+}
+function updatePresetCount(){
+  const n = document.querySelectorAll(".preset-spk:checked").length;
+  const el = document.getElementById("presetCount");
+  if(el) el.textContent = `已选 ${n} 个`;
+}
+function presetAll(on){
+  document.querySelectorAll(".preset-spk").forEach(cb => { cb.checked = !!on; });
+  updatePresetCount();
+}
+async function runPresetJob(){
+  const text = ((document.getElementById("presetText") || {}).value || "").trim();
+  if(!text){ showToast("请输入要合成的文本", "err"); return; }
+  const items = [...document.querySelectorAll(".preset-spk:checked")].map(cb => ({
+    model: cb.dataset.model, kind: "preset",
+    speaker: cb.dataset.speaker, name: cb.dataset.speaker,
+  }));
+  if(!items.length){ showToast("请至少勾选一个预置音色", "err"); return; }
+  const models = [...new Set(items.map(it => it.model))];
+  const btn = document.getElementById("presetGo");
+  if(btn) btn.disabled = true;
+  try{
+    const r = await fetch("/api/tts/synth_job", {method:"POST",
+      headers:{"Content-Type":"application/json"},
+      body: JSON.stringify({text, language: langValue("presetLang"), items})});
+    const d = await r.json().catch(()=>({}));
+    if(!r.ok) throw new Error(d.detail || ("HTTP " + r.status));
+    const labels = items.map(it =>
+      (TTS_MODEL_LABELS_JS[it.model] || it.model) + " · " + (it.name || ""));
+    saveResume(d.job_id, "ttsOut", "model", labels);
+    renderJobPreview(items, "ttsOut", d.grp, "model");
+    fpStart("语音合成对比", labels);
+    await pollJob(d.job_id, "ttsOut", "model");
+  }catch(e){ showToast("合成失败：" + e.message, "err"); }
+  finally{ if(btn) btn.disabled = false; }
 }
 function jobModelLabels(models){
   return models.map(m => TTS_MODEL_LABELS_JS[m] || m);

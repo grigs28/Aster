@@ -106,6 +106,10 @@ WORKERS = {
     },
 }
 
+# 能力表：各模型现有能力，决定入口是否可用（不改变原有 speaker 调用）
+PRESET_CAPABLE = {"qwen3-tts"}                 # 内置预置音色（CustomVoice）
+CLONE_CAPABLE = set(WORKERS)                   # 参考音频克隆（voice_id）
+
 app = FastAPI(title="TTS Multi Gateway")
 GATEWAY_KEY = os.environ.get("TTS_GATEWAY_KEY", "").strip()
 IMAGEHUB_DB = os.environ.get("IMAGEHUB_DB", "/opt/vLLM/imagehub/imagehub.db")
@@ -978,7 +982,10 @@ def models():
         alive = _alive_workers(m)
         out[m] = {
             "desc": info["desc"],
-            "design": m in DESIGN_CAPABLE,                 # 是否支持语音设计
+            "design": m in DESIGN_CAPABLE,                 # 兼容旧字段
+            "capabilities": {"preset": m in PRESET_CAPABLE,
+                             "clone": m in CLONE_CAPABLE,
+                             "design": m in DESIGN_CAPABLE},
             "sample_rate": MODEL_SR.get(m, 24000),         # 输出采样率
             "configured": len(pool),
             "running": len(alive),

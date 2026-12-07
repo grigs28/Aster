@@ -45,7 +45,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.16.2"         # ImageHub 版本号（1.16.2：/api/models 不再返回未启用的 TTS 模型）
+APP_VERSION = "1.16.3"         # ImageHub 版本号（1.16.3：TTS 能力入口与预置音色 tab）
 APP_BUILD = "2026-12-01"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -4519,6 +4519,19 @@ TTS_MODEL_INFO = {
                                       "中英克隆，RTF 约 0.4"),
 }
 TTS_MODEL_LABELS = {k: v[0] for k, v in TTS_MODEL_INFO.items()}
+# 各模型现有能力：决定「预置 / 设计 / 克隆」入口是否可用
+TTS_MODEL_CAPS = {
+    "qwen3-tts": {"preset": True, "clone": True, "design": True},
+    "cosyvoice3": {"preset": False, "clone": True, "design": True},
+    "indextts2": {"preset": False, "clone": True, "design": False},
+    "moss": {"preset": False, "clone": True, "design": False},
+    "moss-vg": {"preset": False, "clone": True, "design": True},
+    "moss15": {"preset": False, "clone": True, "design": False},
+    "moss15-q8": {"preset": False, "clone": True, "design": False},
+    "moss15-q6": {"preset": False, "clone": True, "design": False},
+    "moss15-q4": {"preset": False, "clone": True, "design": False},
+    "moss15-8b": {"preset": False, "clone": True, "design": False},
+}
 # 可接收 voice_id（克隆/设计音色）的网关模型（qwen3-tts 走本地服务，单独处理）
 _GATEWAY_VOICE_MODELS = ("cosyvoice3", "indextts2", "moss", "moss-vg",
                          "moss15", "moss15-8b",
@@ -4754,21 +4767,33 @@ def api_tts_voice_library(request: Request, apikey: Optional[str] = None):
     # 只对外提供管理员在设置里启用的模型（tts_models 非空即启用），
     # 不在 UI 上宣传未配置的模型（可用性由管理员配置决定）
     enabled = [m for m in TTS_MODEL_INFO if _tts_model_enabled(m)]
+    caps = {m: TTS_MODEL_CAPS.get(m, {}) for m in enabled}
+    preset_models = [m for m in enabled if caps[m].get("preset")]
+    clone_models = [m for m in enabled if caps[m].get("clone")]
+    preset_names = _tts_presets() if preset_models else []
     voices = []
-    gateway_models = [m for m in ["qwen3-tts", *_GATEWAY_VOICE_MODELS] if m in enabled]
-    for name in _tts_presets():
+    for name in preset_names:
         voices.append({"key": "preset:" + name, "kind": "preset", "name": name,
                        "label": "自定义音色 · " + name,
-                       "models": [m for m in ["qwen3-tts"] if m in enabled]})
+                       "models": preset_models})
     for v in _list_voices():
         kind = "design" if (v.get("description") or "").strip() else "clone"
         voices.append({"key": "voice:" + v["id"], "kind": kind, "name": v.get("name") or v["id"],
                        "voice_id": v["id"], "label": _voice_label_of(v),
-                       "models": gateway_models,
+                       "models": clone_models,
                        "duration": v.get("duration"), "created": v.get("created")})
-    return {"models": [{"id": m, "label": TTS_MODEL_INFO[m][0], "desc": TTS_MODEL_INFO[m][1]}
-                       for m in enabled],
-            "voices": voices}
+    models_out = []
+    for m in enabled:
+        c = caps[m]
+        models_out.append({
+            "id": m, "label": TTS_MODEL_INFO[m][0], "desc": TTS_MODEL_INFO[m][1],
+            "capabilities": {
+                "preset": preset_names if c.get("preset") else [],
+                "clone": bool(c.get("clone")),
+                "design": bool(c.get("design")),
+            },
+        })
+    return {"models": models_out, "voices": voices}
 
 
 @app.post("/api/tts/synth_group")

@@ -1,5 +1,13 @@
 ImageHub
 
+2026-12-07  v1.16.3 TTS 按各模型现有能力暴露入口，保持原 speaker 调用不变：
+- 新增能力表：预置（仅 qwen3-tts）、设计（qwen3-tts/cosyvoice3/moss-vg）、
+  克隆（全部已启用模型）；voice_library 的 models 增加 capabilities，前端设计/克隆
+  模型列表与预置 tab 显隐均由能力驱动，不再写死；
+- 新增「预置音色」tab（qwen3-tts CustomVoice，多选 speaker 合成，走 synth_job）；
+- 网关 /api/models 增加 capabilities 字段（preset/clone/design），旧 design 字段保留；
+- qwen 代理补齐克隆入口：/api/speak 收到 voice_id 时取 BFF 音色参考音频并调
+  本地 /api/tts/clone；speaker / instruct 调用路径与原来一致。
 2026-12-07  v1.16.2 TTS 网关 /api/models 只返回设置页启用的模型（_pool 非空）；
 未勾选 GPU / 未配置 worker 的模型不再出现在模型列表里。
 2026-12-07  v1.16.1 TTS 派活改为「谁空谁接」：网关 _pick_worker 读取各 worker /health 的
