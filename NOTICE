@@ -1,5 +1,7 @@
 ImageHub
 
+2026-12-07  v1.16.2 TTS 网关 /api/models 只返回设置页启用的模型（_pool 非空）；
+未勾选 GPU / 未配置 worker 的模型不再出现在模型列表里。
 2026-12-07  v1.16.1 TTS 派活改为「谁空谁接」：网关 _pick_worker 读取各 worker /health 的
 active（含已派进来在锁里排队的请求），优先选空闲（active=0）的已加载 worker；
 全部忙时选 active 最少的，平票再轮询。避免新请求继续被塞进正在跑长任务的 worker

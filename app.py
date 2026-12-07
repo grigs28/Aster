@@ -45,7 +45,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.16.1"         # ImageHub 版本号（1.16.1：TTS 派活改为谁空谁接）
+APP_VERSION = "1.16.2"         # ImageHub 版本号（1.16.2：/api/models 不再返回未启用的 TTS 模型）
 APP_BUILD = "2026-12-01"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 

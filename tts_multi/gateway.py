@@ -973,6 +973,8 @@ def models():
     out = {}
     for m, info in WORKERS.items():
         pool = _pool(m)
+        if not pool:
+            continue          # 设置页未启用（没有可启动实例）的模型不对外提供
         alive = _alive_workers(m)
         out[m] = {
             "desc": info["desc"],
