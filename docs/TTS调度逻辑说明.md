@@ -6,8 +6,10 @@
 
 ## 1. 基本模型
 
-- 网关管理 4 个模型：`cosyvoice3`、`indextts2`、`moss`、`moss-vg`
-- 每个模型可按 `settings.json` 的 `tts_models` 配置多个 worker（卡组 + worker 数）
+- 网关管理：`qwen3-tts`、`cosyvoice3`、`indextts2`、`moss`、`moss-vg`、`moss15` / `q8` / `q6` / `q4` / `8b`
+- 每个模型按 `settings.json` 的 `tts_models` 配置：勾选 GPU + 每卡 worker 数；
+  **总实例 = 勾选卡数 × 每卡 worker**，按卡均分，每个实例独占一张卡
+- audio.cpp 系列（moss15 各版本）每卡固定 1 个实例；Qwen3-TTS 由 BFF 托管，代理转发
 - 一张 24G 卡同一时间只能驻留一个大模型，切换 = 卸载旧的 + 加载新的
 
 ## 2. 显存需求（预留值）
@@ -35,7 +37,10 @@
   同目标请求攒成一批做完再切
 - **防抖可取消**：切换前等 `switch_debounce_ms`，窗口内当前目标来了请求则**取消切换**；
   防抖结束后重新统计多数派再决定
-- **并发 = worker 数**（`_target_concurrency` = `len(_pool(target))`，与 ImageHub TTS 语义一致）
+- **并发 = 总实例数**（`_target_concurrency` = `len(_pool(target))` = 勾选卡数 × 每卡 worker）
+- **派活「谁空谁接」**：`_pick_worker` 读各 worker `/health` 的 `active`（含已派入、
+  在 worker 锁里排队的请求），优先选空闲（active=0）的已加载 worker；全忙选 active 最少、
+  平票轮询。避免新请求塞进正在跑长任务的 worker，而其它 worker 空转
 - **hot 只读内存**：`hot_fn` 返回网关内存态 `_resident["model"]`，不做网络探测；
   加载成功/卸载时更新，网关重启后靠 `_service_ready` 二次检查自愈
 
@@ -60,10 +65,10 @@ def _service_ready(model):
         if _loaded_workers(model):        # 二次检查：等锁期间别人已加载好
             _resident["model"] = model
             return True
-        if _free_mem_for(gpus) is None:
-            return False                  # 显存未知，不清 GPU
         卸载其他模型（hard kill）          # 调度器保证此时其他目标无在途请求
-        _wait_free_for(gpus, need, 120)   # 等显存 ≥ 预留值
+        # 逐卡门控：每卡 k 个实例，需求 = k × WORKER_MEM + 2G
+        checks = 按 worker 所在卡聚合
+        逐卡等显存 ≥ 需求（总时限 120s）
         return _ensure_model(model)       # 启动 worker + /load
 ```
 

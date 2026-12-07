@@ -1,25 +1,31 @@
 # TTS 多模型 API 调用说明
 
 > 网关：`http://127.0.0.1:5576`
-> 支持模型：CosyVoice3、IndexTTS2、MOSS-TTS（按参数 `model` 加载与调用）
+> 支持模型：Qwen3-TTS（BFF 托管代理）、CosyVoice3、IndexTTS2、MOSS-TTS、MOSS-VG、MOSS-TTS v1.5 系列（bf16/q8/q6/q4/8B）
 >
-> Qwen3-TTS 仍走旧 ImageHub 接口 `:5569`，不在此网关内。VoiceHub 的「Qwen3-TTS · ImageHub」模式即旧接口；「多模型网关」模式接本网关。
+> 所有模型统一用 `model` 参数加载与调用；`/api/models` 只返回设置页启用的模型，并带 `capabilities`。
 
 ## 1. 架构
 
 ```
 客户端 → 网关 :5576
+            ├── qwen3-tts  worker :5940  (代理转发到 BFF 本地 Qwen3-TTS)
             ├── cosyvoice3 worker :5580  (conda: cosyvoice)
             ├── indextts2 worker :5650  (/opt/vLLM/indextts-test/.venv)
             ├── moss       worker :5720  (conda: moss-tts)
             ├── moss-vg    worker :5800  (conda: moss-tts，文字描述设计音色)
-            ├── moss15     worker :5900  (转发 audio.cpp server :5901，Local v1.5 GGUF q8_0)
+            ├── moss15     worker :5900  (转发 audio.cpp server :5901，Local v1.5 GGUF bf16)
+            ├── moss15-q8  worker :5960  (q8_0)
+            ├── moss15-q6  worker :5970  (q6_k，本地量化)
+            ├── moss15-q4  worker :5980  (q4_k，本地量化)
             └── moss15-8b  worker :5920  (转发 audio.cpp server :5921，8B GGUF q8_0)
 ```
 
 各模型依赖不同的 torch/运行时，各自跑在独立环境里；网关只做进程管理和转发。
-moss15-8b 由 worker 管理常驻 `audiocpp_server`（/opt/vLLM/audiocpp，CUDA 编译），
-OpenAI 风格 `/v1/audio/speech`，启动即注册、`/load` 用短合成预热加载。
+每个模型的总实例 = 设置页勾选卡数 × 每卡 worker 数，每实例独占一张卡；audio.cpp 系列每卡固定 1 个。
+qwen3-tts 由 BFF 托管，代理 worker 负责转发 speak/design/clone。
+moss15 系列由 worker 管理常驻 `audiocpp_server`（/opt/vLLM/audiocpp，CUDA 编译），
+启动即注册、`/load` 用短合成预热加载。
 
 - 模型目录（按 `/opt/models/<厂商>/<模型>` 规范）：
   - `/opt/models/FunAudioLLM/Fun-CosyVoice3-0.5B`
@@ -37,11 +43,23 @@ OpenAI 风格 `/v1/audio/speech`，启动即注册、`/load` 用短合成预热�
 | **indextts2** | 1.5B | 8.1G | 0.713 | 0.696 | 377s | 2 个 |
 | **moss** | 1.7B | 13.4G | 1.314 | 1.393 | 1367s | 1 个 |
 | **moss-vg** | 1.7B | 21.2G | — | — | — | 1 个（独占） |
-| **moss15** | 4B q8_0 | 17.1G | 0.417（短句稳态） | — | — | 1 个 |
+| **moss15** | 4B bf16（官方包） | 约 20G | 0.417（短句稳态） | — | — | 1 个（audio.cpp，每卡 1） |
+| **moss15-q8** | 4B q8_0（官方包） | 约 20G | — | — | — | 1 个（audio.cpp，每卡 1） |
+| **moss15-q6** | 4B q6_k（本地量化） | 约 21G | — | — | — | 1 个（audio.cpp，每卡 1） |
+| **moss15-q4** | 4B q4_k（本地量化） | 约 20G | — | — | — | 1 个（audio.cpp，每卡 1） |
 | **moss15-8b** | 8B q8_0 | 13.2G | 0.319（短句稳态） | — | — | 1 个 |
 | qwen3-tts（现用） | 1.7B×3 | 12.4G | — | 1.180 | 1158s | 1 个 |
 
 RTF = 生成耗时 / 音频时长，越低越快。
+
+**能力矩阵**（`/api/models` 与 `/api/tts/voice_library` 返回 `capabilities`）：
+
+| 模型 | 预置 preset | 设计 design | 克隆 clone |
+|---|---|---|---|
+| qwen3-tts | ✅ 9 个 speaker | ✅ | ✅ |
+| cosyvoice3 | ❌ | ✅ | ✅ |
+| moss-vg | ❌ | ✅ | ✅ |
+| indextts2 / moss / moss15 系列 | ❌ | ❌ | ✅ |
 
 ## 3. 接口
 
@@ -76,7 +94,20 @@ curl http://127.0.0.1:5576/health
 curl http://127.0.0.1:5576/api/models
 ```
 
-返回每个 worker 的运行/加载状态、显存占用。
+返回设置页启用的模型（未勾选 GPU / 未配置 worker 的不返回）、每个 worker 的运行/加载状态与能力：
+
+```json
+{
+  "ok": true,
+  "models": {
+    "cosyvoice3": {
+      "desc": "...", "sample_rate": 24000,
+      "capabilities": {"preset": false, "clone": true, "design": true},
+      "configured": 10, "running": 0, "workers": [...]
+    }
+  }
+}
+```
 
 OpenAI 兼容模型列表（供 model-status 等面板探活；需带 API Key）：
 
@@ -122,17 +153,26 @@ curl -X POST http://127.0.0.1:5576/api/speak \
 
 | 字段 | 说明 | 适用模型 |
 |---|---|---|
-| `model` | 省略则用当前已加载模型 | 全部 |
+| `model` | 模型 ID（必填；需在设置页启用） | 全部 |
 | `text` | 要合成的文本 | 全部 |
 | `language` | `auto` / `chinese` / `english` / `French` 等 | 全部 |
-| `voice_id` | 克隆音色 ID（/api/voices/clone 返回） | 全部 |
-| `speaker` | 预设音色（当前 worker 使用默认参考音色） | cosyvoice3 |
-| `instruct` | 风格/情绪指令，如“请用广东话表达” | cosyvoice3（instruct2）；indextts2（emo_text）；moss-vg（音色描述） |
+| `voice_id` | 克隆音色 ID（/api/voices/clone 返回） | 全部 clone=true 模型（含 qwen3-tts） |
+| `speaker` | 预置音色（CustomVoice） | qwen3-tts；名单见 `/api/models` 的 capabilities.preset |
+| `instruct` | 设计/风格指令 | qwen3-tts（VoiceDesign）、cosyvoice3（instruct2）、indextts2（emo_text）、moss-vg（音色描述） |
 | `speed` | 语速 | cosyvoice3 |
 | `emo_audio` | 情感参考音频路径 | indextts2 |
 | `emo_alpha` | 情感强度 0~1 | indextts2 |
 | `max_text_tokens_per_segment` | 分段上限 | indextts2 |
 | `tokens` | 精确时长控制（预留） | moss |
+
+预置音色示例（只有 qwen3-tts 有）：
+
+```bash
+curl -X POST http://127.0.0.1:5576/api/speak \
+  -H 'X-Api-Key: ih-...' -H 'Content-Type: application/json' \
+  -d '{"model":"qwen3-tts","text":"你好，这是预置音色。","language":"Chinese","speaker":"Vivian"}' \
+  -o preset.wav
+```
 
 响应头携带：
 
@@ -145,11 +185,23 @@ curl -X POST http://127.0.0.1:5576/api/speak \
 
 ```bash
 curl -X POST http://127.0.0.1:5576/api/voices/clone \
-  -F 'file=@ref.wav' -F 'name=我的音色' -F 'ref_text=参考音频的文字'
+  -H 'X-Api-Key: ih-...' \
+  -F 'model=cosyvoice3' -F 'file=@ref.wav' -F 'name=我的音色' -F 'ref_text=参考音频的文字'
 # {"ok":true,"id":"v_xxx","duration":6.1,...}
 ```
 
-之后在 `/api/speak` 里传 `"voice_id": "v_xxx"` 即可用该音色。
+之后在 `/api/speak` 里传 `"voice_id": "v_xxx"` 即可用该音色：
+
+```bash
+curl -X POST http://127.0.0.1:5576/api/speak \
+  -H 'X-Api-Key: ih-...' -H 'Content-Type: application/json' \
+  -d '{"model":"cosyvoice3","text":"你好，这是克隆音色。","language":"Chinese","voice_id":"v_xxx"}' \
+  -o clone.wav
+```
+
+- 所有 clone=true 的模型都支持（qwen3-tts 也可，注册时 `model=qwen3-tts`）；
+- 网关按 `voice_id` 自动取已注册音色并合成，不需要每次重传参考音频；
+- 先查 `GET /api/models` 的 `capabilities.clone` 可确认模型是否支持。
 
 ### 3.6 设计音色（文字描述生成声音）
 
@@ -159,10 +211,10 @@ curl -X POST http://127.0.0.1:5576/api/voices/design \
   -d '{"model":"cosyvoice3","description":"年轻女性，温柔，语速偏慢","text":"你好，这是设计出来的声音。"}'
 ```
 
-- **cosyvoice3**（instruct2）和 **moss-vg**（MOSS-VoiceGenerator）支持
+- **qwen3-tts**（VoiceDesign）、**cosyvoice3**（instruct2）和 **moss-vg**（MOSS-VoiceGenerator）支持
 - `model: "moss-vg"` 时走 MOSS-VoiceGenerator，无需参考音频，纯文字描述生成音色
 - 返回 `voice_id`，后续可直接用
-- indextts2 / moss 返回 501（没有独立设计模型）
+- 不具备设计能力的模型（indextts2 / moss / moss15 系列）收到设计请求时，网关按 `tts_fallback` 改写为可设计模型；没有可用兜底则返回 400
 
 ### 3.7 音色列表 / 删除
 
@@ -313,31 +365,34 @@ systemctl start tts-multi-cleanup.service   # 手动触发
 
 设置页「模型运行配置」是一张表：每行 = 启用 / 模型 / GPU 勾选 / 卡数 / worker 数 / 并发 / 兜底 / 预热 / 设计（TTS 行）。
 
-- **卡数**：每个 worker 需要的 GPU 数（≤ 勾选数）
-- **worker 数**：实例数，与卡数无关
-- **并发**：业务并发，与 worker 数无关
-- **兜底**：TTS 四选一、IMG 单选，备用模型
-- **预热**：每行按钮，或「预热选中的 IMG 模型」批量
-- **设计**（TTS 行，只读）：勾选 = 该模型有语音设计能力（qwen3-tts / cosyvoice3 / moss-vg）；
-  未勾选的模型（indextts2 / moss）收到设计请求时，进队列前目标自动改写为兜底模型，不加载自身
+- **GPU 勾选**：这个模型跑在哪几张卡上（勾选数 = N）；
+- **卡数**：TTS 固定 1，不可改（每个实例只占一张卡）；
+- **worker 数**：**每卡 worker 数 k**，不是总数；总实例 = N × k，按卡均分（前 k 个落第一张卡，再 k 个落第二张卡）；
+- **并发**：只读显示 N × k，即实例总数，也是 BFF 队列并发；
+- audio.cpp 系列（moss15 / q8 / q6 / q4 / 8b）每卡固定 1 个、输入框不可调；
+- 其它模型每卡上限：qwen3-tts 1、cosyvoice3 5、indextts2 2、moss 1、moss-vg 1；超出按上限截断；
+- **兜底**：TTS 四选一、IMG 单选，备用模型；
+- **预热**：每行按钮，或「预热选中的 IMG 模型」批量；
+- **设计**：由能力表驱动（qwen3-tts / cosyvoice3 / moss-vg）。
 
 ```json
 "tts_models": {
-  "qwen3-tts": {"gpus": [0], "cards": 1, "workers": 1, "concurrency": 1},
-  "cosyvoice3": {"gpus": [0], "cards": 1, "workers": 5, "concurrency": 1},
-  "indextts2":  {"gpus": [1], "cards": 1, "workers": 2, "concurrency": 1},
-  "moss":       {"gpus": [0], "cards": 1, "workers": 1, "concurrency": 1},
-  "moss-vg":    {"gpus": [0], "cards": 1, "workers": 1, "concurrency": 1}
+  "qwen3-tts": {"gpus": [0, 1], "cards": 1, "workers": 1, "concurrency": 2},
+  "cosyvoice3": {"gpus": [0, 1], "cards": 1, "workers": 5, "concurrency": 10},
+  "indextts2":  {"gpus": [0, 1], "cards": 1, "workers": 2, "concurrency": 4},
+  "moss":       {"gpus": [0, 1], "cards": 1, "workers": 1, "concurrency": 2},
+  "moss-vg":    {"gpus": [0, 1], "cards": 1, "workers": 1, "concurrency": 2}
 },
 "img_models": {"qwen": {"gpus": [0,1], "workers": 1}},
 "tts_fallback": "cosyvoice3",
 "img_fallback": "qwen"
 ```
 
-- 网关按此配置启动 worker 池：cosyvoice3 从 5580、indextts2 从 5650、moss 从 5720、moss-vg 从 5800、moss15 从 5900、moss15-8b 从 5920 起递增
-- 每个 worker 通过 `CUDA_VISIBLE_DEVICES` 绑定配置的 GPU
-- 请求在模型池内轮询；worker 未启动时 speak 会自动拉起
-- Qwen3-TTS 仍用 `tts_gpu_workers`（ImageHub 自管）
+- `workers` 存**每卡** worker 数；网关启动实例数 = `len(gpus) × workers`；
+- 网关按此配置启动 worker 池：cosyvoice3 从 5580、indextts2 从 5650、moss 从 5720、moss-vg 从 5800、moss15 从 5900（stride 2）、moss15-q8 5960、q6 5970、q4 5980、moss15-8b 5920、qwen3-tts 5940；
+- 每个 worker 通过 `CUDA_VISIBLE_DEVICES` 绑定一张卡；
+- 请求派活「谁空谁接」：读各 worker `/health` 的 `active`，优先空闲，全忙选最闲、平票轮询；
+- Qwen3-TTS 仍用 `tts_gpu_workers`（ImageHub 自管），新 UI 同步维护。
 
 并发建议（按显存）：
 

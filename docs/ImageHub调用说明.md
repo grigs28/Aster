@@ -243,7 +243,7 @@ curl -H "X-Api-Key: ih-..." http://192.168.0.70:5576/api/status/detail # 同一�
 - `GET /api/queue`：查看 `current`、`waiting`、`limit`、各目标 `active/waiting/concurrency/oldest_wait_s`。
 - `GET /api/status` 同样包含 `queue` 字段。
 - 管理员可在设置页关闭某个模型；关闭后该模型返回 **403**（`error=模型 X 已禁用`），`/v1/models` 不再列出。
-- TTS 在设置页独立配置：`tts_gpu_workers`（按 GPU 设置 worker 数，0=不用，正数不设单卡上限，总数 ≤64；自动列出本机 GPU）；TTS 并发 = 各 GPU worker 数之和，修改时 TTS 运行中会返回 409，需先释放 TTS。
+- TTS 在设置页独立配置（v1.16.0 起）：每行勾选 GPU + 填「每卡 worker 数」；总实例 = 勾选卡数 × 每卡 worker，按卡均分，每个实例独占一张卡；卡数固定 1。audio.cpp 系列（moss15 各版本）每卡固定 1 个、不可调，其它模型上限见各行（qwen3 1 / cosyvoice3 5 / indextts2 2 / moss 1 / moss-vg 1）。并发 = 总实例数；修改时 TTS 运行中会返回 409，需先释放 TTS。
 
 | 场景 | 行为 | 耗时 |
 |------|------|------|
@@ -277,7 +277,20 @@ curl -H "X-Api-Key: ih-..." http://192.168.0.70:5576/api/status/detail # 同一�
 
 ## 九、语音合成（TTS）
 
-TTS 服务内部端口 `127.0.0.1:5570/5571`（2 个 worker，各绑 GPU0/1），对外统一走 `5569`。与图像模型**互斥**：图像请求会先停 TTS，TTS 请求会先停图像；双方忙则 FIFO 排队。每个 worker 都加载三个 1.7B 模型（CustomVoice / VoiceDesign / Base），首次加载约 8 秒。
+TTS 有两层入口：ImageHub 的本地 Qwen3-TTS 服务（内部 `127.0.0.1:5570/5571`，对外经 `5569`）和多模型网关（`5576`，支持 qwen3-tts / cosyvoice3 / indextts2 / moss / moss-vg / moss15 系列）。两者都与图像模型**互斥**：图像请求会先停 TTS，TTS 请求会先停图像；双方忙则 FIFO 排队。Qwen 的每个本地 worker 都加载三个 1.7B 子模型（CustomVoice / VoiceDesign / Base），首次加载约 8 秒。
+
+**能力矩阵**（`/api/models` 与 `/api/tts/voice_library` 都返回 `capabilities`）：
+
+| 模型 | 预置 preset | 设计 design | 克隆 clone |
+|---|---|---|---|
+| qwen3-tts | ✅ CustomVoice 9 个 speaker | ✅ VoiceDesign | ✅ Base |
+| cosyvoice3 | ❌ | ✅ instruct | ✅ voice_id |
+| moss-vg | ❌ | ✅ instruct | ✅ voice_id |
+| indextts2 / moss / moss15 系列 | ❌ | ❌ | ✅ voice_id |
+
+- 预置：只有 qwen3-tts，speaker 名单见 `/api/tts/voices` 或 voice_library 的 `capabilities.preset`；
+- 设计：qwen3-tts / cosyvoice3 / moss-vg；
+- 克隆：所有已启用模型，先用 `voice_id` 注册参考音频，再按 `voice_id` 合成。
 
 ### 鉴权
 
@@ -383,6 +396,7 @@ curl --cacert imagehub.crt -X POST https://192.168.0.70:5569/api/tts/clone \
 ```bash
 # 全部音色 + 每个音色支持的模型
 curl --cacert imagehub.crt "https://192.168.0.70:5569/api/tts/voice_library?apikey=ih-..."
+# models[] 带 capabilities {preset:[speaker...], clone, design}；voices[].models 为可用模型
 
 # 整组合成：勾选的「音色 × 模型」各合成一条，同批结果共用一个 grp
 curl --cacert imagehub.crt -X POST https://192.168.0.70:5569/api/tts/synth_group \
@@ -397,6 +411,59 @@ curl --cacert imagehub.crt "https://192.168.0.70:5569/api/tts/history?grp=abc123
 ```
 
 记录新增字段：`model`（合成模型）、`grp`（生成批次）、`voice`（音色标签）。
+
+### 外部调用：预置音色 / 克隆音色
+
+**预置音色（只有 qwen3-tts 有）**
+
+```bash
+# 方式一：ImageHub OpenAI 兼容接口
+curl --cacert imagehub.crt -X POST https://192.168.0.70:5569/v1/audio/speech \
+  -H "Content-Type: application/json" \
+  -d '{"input":"你好，这是预置音色。","voice":"Vivian","language":"Chinese","response_format":"wav","apikey":"ih-..."}' \
+  -o preset.wav
+
+# 方式二：TTS 网关
+curl -H "X-Api-Key: ih-..." -X POST http://192.168.0.70:5576/api/speak \
+  -H "Content-Type: application/json" \
+  -d '{"model":"qwen3-tts","text":"你好，这是预置音色。","language":"Chinese","speaker":"Vivian"}' \
+  -o preset.wav
+```
+
+预置 speaker 名单：`GET /api/tts/voices`，或 voice_library 里 `capabilities.preset`（Vivian / Serena / Uncle_Fu / Dylan / Eric / Ryan / Aiden / Ono_Anna / Sohee）。
+
+**克隆音色（先注册 voice_id，再合成）**
+
+```bash
+# 1) 注册参考音频（BFF 本地音色库）
+curl --cacert imagehub.crt -X POST https://192.168.0.70:5569/api/tts/voices/clone \
+  -F apikey=ih-... -F name=旁白 -F ref_text='参考音频里说的内容' -F ref_audio=@ref.wav
+# => {"ok":true,"id":"v_...", ...}
+
+# 2) 用 voice_id 合成（同步返回 WAV）
+curl --cacert imagehub.crt -X POST https://192.168.0.70:5569/api/tts/synth_job \
+  -H "Content-Type: application/json" \
+  -d '{"text":"你好，这是克隆音色。","language":"Auto",
+       "items":[{"model":"cosyvoice3","kind":"clone","voice_id":"v_..."}]}'
+# => {"job_id":"..."}；轮询 GET /api/tts/jobs/{job_id} 取结果
+```
+
+```bash
+# 网关路径：注册时指定 model，之后 speak 传 voice_id；所有克隆能力模型通用
+curl -H "X-Api-Key: ih-..." -X POST http://192.168.0.70:5576/api/voices/clone \
+  -F model=cosyvoice3 -F name=旁白 -F ref_text='参考音频里说的内容' -F file=@ref.wav
+# => {"id":"..."}
+
+curl -H "X-Api-Key: ih-..." -X POST http://192.168.0.70:5576/api/speak \
+  -H "Content-Type: application/json" \
+  -d '{"model":"cosyvoice3","text":"你好，这是克隆音色。","language":"Chinese","voice_id":"<上一步 id>"}' \
+  -o clone.wav
+```
+
+- qwen3-tts 同样支持网关 `voice_id` 克隆（注册时 `model=qwen3-tts`）；
+- 不带 `ref_text` 注册时需 `x_vector_only_mode=true`（BFF），网关注册直接传 `ref_text` 或不传；
+- 预置音色与克隆入口都按能力提供：`GET /api/models` 的 `capabilities` 可先判断模型支持哪一种。
+
 
 ### 语音记录
 

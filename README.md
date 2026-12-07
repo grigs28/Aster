@@ -86,10 +86,27 @@ CPU 推理，不占显存。
 - 切换前有 **200~500ms 防抖**（设置页可调），期间当前模型来请求则取消切换。
 - 排队超时返回 **504**（`queue_timeout`，默认 600s）；全局等待上限默认 **500**，满了返回 **429**。
 - 设置页可调：全局上限、排队超时、防抖、每模型并发。直连/ComfyUI 实际并发固定 1。
-- TTS 独立配置：自动列出本机 GPU，每个 GPU 单独设置 worker 数（0=不用，正数不设单卡上限；总数 ≤64）；TTS 并发 = 各 GPU worker 数之和。每个 worker 加载三个 1.7B 变体约 12GB，单卡超过 1~2 个就可能 OOM，请按显存设置。修改时若 TTS 空闲会自动释放，运行中需先释放 TTS。
+- TTS 独立配置（v1.16.0 起）：每行勾选 GPU + 填「每卡 worker 数」；总实例 = 勾选卡数 × 每卡 worker，按卡均分，每个实例独占一张卡。卡数固定 1；audio.cpp 系列（moss15 各版本）每卡固定 1 个、不可调，其它模型上限见各行（qwen3 1 / cosyvoice3 5 / indextts2 2 / moss 1 / moss-vg 1）。并发 = 总实例数；修改时 TTS 运行中需先释放。
 - 设置页新增 **模型启用** 开关：关闭后 `/v1`、对比、预热、设计、编辑均拒绝该模型；`/api/models` 返回 `enabled`，`/v1/models` 只列出启用模型。
 - 新增 `GET /api/queue` 查看当前目标、各目标运行/等待人数和最久等待；`/api/status` 也带 `queue`。
 - 重启时 `running/queued` 任务统一标记为 `interrupted`（页面显示“中断/已中止”）。
+
+## 1.16.0 TTS 每卡 worker 与能力入口（2026-12-07）
+
+- **设置页语义**：`worker 数` = 每卡 worker 数；总实例 = 勾选 GPU 数 × 每卡 worker，按卡均分（前 k 个落第一张卡，再 k 个落第二张卡）；卡数固定 1，audio.cpp 系列每卡固定 1 个、输入框不可改。
+- **显存门控按卡聚合**：每卡需求 = k × `WORKER_MEM` + 2G；`/api/models` 只返回设置页启用的模型。
+- **派活「谁空谁接」**：网关读 worker `/health` 的 `active`，优先选空闲 worker，全忙选最闲、平票轮询；不再把新请求塞进正在跑长任务的 worker。
+- **能力入口**：`/api/models`、`/api/tts/voice_library` 增加 `capabilities {preset, clone, design}`，前端设计/克隆模型列表和「预置音色」tab 由能力驱动。
+
+| 模型 | 预置 | 设计 | 克隆 |
+|---|---|---|---|
+| qwen3-tts | ✅ CustomVoice 9 个 speaker | ✅ VoiceDesign | ✅ Base |
+| cosyvoice3 | ❌ | ✅ instruct | ✅ voice_id |
+| moss-vg | ❌ | ✅ instruct | ✅ voice_id |
+| indextts2 / moss / moss15 系列 | ❌ | ❌ | ✅ voice_id |
+
+- 新增「预置音色」tab：qwen3-tts 的 9 个 speaker 多选，走 `/api/tts/synth_job`，结果进语音库。
+- 网关 `/api/speak` 支持 qwen3-tts 的 `voice_id` 克隆（取 BFF 音色库参考音频走本地克隆）；原有 `speaker` / `instruct` 调用不变。
 
 ## 1.8.0 VoiceHub 批量 TTS（2 worker）
 
@@ -193,7 +210,7 @@ CPU 推理，不占显存。
 - **图片编辑**：上传新图或直接选用历史图，用自然语言指令修改
 - **OpenAI 兼容 API**：`POST /v1/images/generations`，可直接用 OpenAI SDK
 - **单卡可跑**：除 qwen 的 ComfyUI 路径外，所有图像模型均可在单张 24G 卡上运行（GPU1 被 vLLM 占用时仍可用）
-- **TTS 多模型网关（:5576）**：Qwen3-TTS / CosyVoice3 / IndexTTS2 / MOSS-TTS / MOSS-TTS v1.5 / MOSS-TTS v1.5-8B / MOSS-VG，统一 `model` 参数加载与调用，与图像模型互斥排队
+- **TTS 多模型网关（:5576）**：Qwen3-TTS / CosyVoice3 / IndexTTS2 / MOSS-TTS / MOSS-VG / MOSS-TTS v1.5（bf16/q8/q6/q4/8B），统一 `model` 参数加载与调用，与图像模型互斥排队
 - **运维友好**：GPU 功耗上限控制（网页可调）、功耗/温度日志（重启溯源）、SSO 接入（yz-login）、systemd 服务化、HTTPS
 
 ---
@@ -214,7 +231,7 @@ CPU 推理，不占显存。
         │  ComfyUI HTTP API (/prompt /history /free)
         ▼
   ComfyUI (:5568)  ── MultiGPU 加载器 ──►  GPU0/1/2/3
-  TTS 网关 tts_multi (:5576) ── 7 个语音模型 worker ──►  GPU0
+  TTS 网关 tts_multi (:5576) ── 10 个语音模型 worker ──►  GPU0/1
      其中 qwen3-tts 由 BFF 自管（tts_service :5570/:5571）
         │
         └─ 模型权重（GGUF / safetensors）
@@ -241,15 +258,20 @@ CPU 推理，不占显存。
 
 ### TTS（tts_multi 网关 :5576）
 
-| model | 模型 | 输出 | 说明 |
-|-------|------|------|------|
-| `qwen3-tts` | Qwen3-TTS 1.7B 三合一 | 24k | BFF 自管生命周期，预设/设计/克隆 |
-| `cosyvoice3` | Fun-CosyVoice3 0.5B | 24k | 最快、最省显存（3.9G），支持方言与设计 |
-| `indextts2` | IndexTTS2 1.5B | 24k | 情感/时长控制强（8.1G） |
-| `moss` | MOSS-TTS-Local 1.7B | 24k | 长文本稳定（13.4G） |
-| `moss-vg` | MOSS-VoiceGenerator 1.7B | 24k | 文字描述生成音色（设计层） |
-| `moss15` | MOSS-TTS-Local v1.5 4B GGUF q8_0 | **48k 立体声** | 31 语言、`[pause 3.2s]` 停顿控制（17.1G，RTF 0.42） |
-| `moss15-8b` | MOSS-TTS v1.5 8B GGUF q8_0 | 24k | 中英克隆（13.2G，RTF 0.32） |
+| model | 模型 | 输出 | 能力 | 说明 |
+|-------|------|------|------|------|
+| `qwen3-tts` | Qwen3-TTS 1.7B 三合一 | 24k | 预置 / 设计 / 克隆 | BFF 自管生命周期；CustomVoice 9 个 speaker |
+| `cosyvoice3` | Fun-CosyVoice3 0.5B | 24k | 设计 / 克隆 | 最快、最省显存（3.9G），支持方言与文字设计 |
+| `indextts2` | IndexTTS2 1.5B | 24k | 克隆 | 情感/时长控制强（8.1G） |
+| `moss` | MOSS-TTS-Local 1.7B | 24k | 克隆 | 长文本稳定（13.4G） |
+| `moss-vg` | MOSS-VoiceGenerator 1.7B | 24k | 设计 / 克隆 | 文字描述生成音色（设计层） |
+| `moss15` | MOSS-TTS-Local v1.5 4B GGUF bf16 | **48k 立体声** | 克隆 | 官方包；31 语言、`[pause 3.2s]`（约 20G，每卡 1 个） |
+| `moss15-q8` | MOSS-TTS-Local v1.5 4B GGUF q8_0 | 48k | 克隆 | 官方包，磁盘 7.0G |
+| `moss15-q6` | MOSS-TTS-Local v1.5 4B GGUF q6_k | 48k | 克隆 | 本地量化，磁盘 5.6G |
+| `moss15-q4` | MOSS-TTS-Local v1.5 4B GGUF q4_k | 48k | 克隆 | 本地量化，磁盘 4.1G |
+| `moss15-8b` | MOSS-TTS v1.5 8B GGUF q8_0 | 24k | 克隆 | 中英克隆（13.2G，RTF 0.32） |
+
+TTS 的部署/调用能力见 `GET /api/models` 的 `capabilities` 字段；`/api/models` 只列出设置页启用的模型。
 
 网关与图像调度共用 `queue_sched`（号牌队列、多数派切换、防抖），与图像模型互斥：
 图像请求到达时先调网关 `/api/drain` 让等待中的 TTS 请求让位并全卸其模型。
@@ -567,9 +589,30 @@ curl -X POST https://<IP>:5569/v1/audio/speech \
 | `POST /v1/audio/speech` | OpenAI 兼容，映射 CustomVoice；`input`、`voice`、`language`、`response_format=wav` |
 | `POST /api/tts/speak` | Web UI 用；`variant=custom|design`、`text`、`language`、`speaker`、`instruct` |
 | `POST /api/tts/clone` | multipart：`ref_audio`、`text`、`language`、`ref_text?`、`x_vector_only_mode?` |
+| `POST /api/tts/voices/clone` | 注册克隆音色：`ref_audio`、`name`、`ref_text?` → `voice_id` |
+| `GET /api/tts/voice_library` | 全部音色 + 每个音色支持的模型；models 带 `capabilities {preset, clone, design}` |
+| `POST /api/tts/synth_job` | 按 `items[{model,kind,voice_id|speaker}]` 异步合成（预置/克隆/设计） |
 | `GET /api/tts/status` | TTS 状态（`loading/ready/error`、active/pending、图像侧状态） |
 | `GET /api/tts/voices` | 预设音色和支持语言 |
 | `POST /api/tts/load` · `POST /api/tts/unload` | 手动加载/释放三个模型 |
+
+TTS 多模型网关（`:5576`，需 `X-Api-Key`）：
+
+```bash
+# 预置音色（仅 qwen3-tts）
+curl -H "X-Api-Key: ih-..." -X POST http://<IP>:5576/api/speak \
+  -H "Content-Type: application/json" \
+  -d '{"model":"qwen3-tts","text":"你好","language":"Chinese","speaker":"Vivian"}' -o preset.wav
+
+# 克隆：先注册 voice_id，再合成（所有 clone=true 模型）
+curl -H "X-Api-Key: ih-..." -X POST http://<IP>:5576/api/voices/clone \
+  -F model=cosyvoice3 -F name=旁白 -F ref_text=参考文本 -F file=@ref.wav
+curl -H "X-Api-Key: ih-..." -X POST http://<IP>:5576/api/speak \
+  -H "Content-Type: application/json" \
+  -d '{"model":"cosyvoice3","text":"你好","language":"Chinese","voice_id":"<id>"}' -o clone.wav
+```
+
+`GET /api/models` 返回设置页启用的模型及其 `capabilities {preset, clone, design}`；先查能力再选入口。
 
 > TTS 鉴权与图像 API 一致：POST 用请求体/表单 `apikey`，GET 用 `?apikey=`；也支持 `Authorization: Bearer` 和网页登录会话。输出只在 HTTP 响应里返回，不写历史、不进图库。首次加载三个模型约 30~120 秒。
 
