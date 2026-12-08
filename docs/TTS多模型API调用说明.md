@@ -234,7 +234,8 @@ curl -H 'X-Api-Key: ih-...' http://127.0.0.1:5576/api/pronunciation/capabilities
 - UI 模型名后的「拼」徽章表示该模型能直接读拼音：IndexTTS-2.5 用 `<字|PINYIN>`、IndexTTS-2 用大写 token（`HENG4ZAO1`）、MOSS15 用小写带调（`heng4 zao1`）、Fish S2 Pro 用音素标签、VoxCPM2 用 `{hang2}`；其它模型只能走同音字 `tts_text`；
 - `occurrence` 从 1 开始，省略表示文本中所有出现；
 - 限制：`pronunciations` 最多 512 条，单条 `text` ≤32 字、`pinyin` ≤64 字符；`text` ≤20000 字；
-- 响应头：`X-Pronunciation-Mode`（实际模式）、`X-Pronunciation-Applied`（生效条数）。
+- 响应头：`X-Pronunciation-Mode`（实际模式）、`X-Pronunciation-Applied`（生效条数）；
+- 各模型拼音能力的完整实测、未接入原因和建议见 `docs/TTS拼音能力实测-2026-12-08.md`。
 
 预置音色示例（只有 qwen3-tts 有）：
 
