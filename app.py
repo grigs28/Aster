@@ -46,7 +46,7 @@ from urllib.parse import quote
 from pydantic import BaseModel
 
 APP_VERSION = "1.18.0"         # ImageHub 版本号（1.18.0：接入 VoxCPM2）
-APP_BUILD = "2026-12-01"
+APP_BUILD = "2026-12-08"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
 logger = logging.getLogger("imagehub")
