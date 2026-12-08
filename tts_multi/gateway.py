@@ -1087,11 +1087,7 @@ def speak(req: dict):
         raise HTTPException(400, "text 必须是字符串")   # 校验在拿号牌之前
     if len(text) > 20000:
         raise HTTPException(400, "text 不能超过 20000 字")
-    pron_text, pron_mode, pron_applied = _pronounce(model, text, req)
-    body = dict(req)
-    body["text"] = pron_text
-    body.pop("tts_text", None)
-    body.pop("pronunciations", None)
+    pron_mode, pron_applied = "homophone_only", 0
     ticket = _sched.submit(model)          # 先拿号牌（满则 429，不落库）
     jid = None
     ok = False
@@ -1104,6 +1100,14 @@ def speak(req: dict):
         w = _pick_worker(model)
         if w is None:
             raise HTTPException(503, f"{model} 无可用 worker")
+        # 发音转换放在准入之后，避免用号牌前做可被放大的工作
+        pron_text, pron_mode, pron_applied = _pronounce(model, text, req)
+        if len(pron_text) > 20000:
+            raise HTTPException(400, "发音转换后的文本超过 20000 字")
+        body = dict(req)
+        body["text"] = pron_text
+        body.pop("tts_text", None)
+        body.pop("pronunciations", None)
         try:
             r = requests.post(_url(w["port"], "/speak"), json=body,
                               timeout=TIMEOUT["speak"])
@@ -1172,17 +1176,17 @@ PRON_MODES = {
 
 
 def _pinyin_tokens(raw):
-    """把 'hang2 zhang3' / 'HANG2' 拆成合法拼音 token；非法返回 []。"""
+    """把 'hang2 zhang3' / 'HANG2' 拆成合法拼音 token；非法/超长返回 []。"""
     v = str(raw or "").strip()
-    if not v:
+    if not v or len(v) > 64:
         return []
     out = []
     for tok in re.split(r"\s+", v):
         tok = tok.strip().upper()
-        if not re.fullmatch(r"[A-Z]+[1-5]?", tok):
+        if len(tok) > 12 or not re.fullmatch(r"[A-Z]+[1-5]?", tok):
             return []
         out.append(tok)
-    return out
+    return out if len(out) <= 64 else []
 
 
 def _pron_positions(text, needle, occurrence):
@@ -1206,15 +1210,18 @@ def _pronounce(model, text, req):
     if isinstance(mapping, dict):
         v = mapping.get(model)
         if isinstance(v, str) and v.strip():
-            return v[:20000], "tts_text", 0
+            return v, "tts_text", 0
     mode = PRON_MODES.get(model, "homophone_only")
     entries = req.get("pronunciations")
     if not isinstance(entries, list) or not entries or mode == "homophone_only":
         return text, mode, 0
     ann = {}
     repl = []
+    used = bytearray(len(text))
     applied = 0
     for e in entries[:512]:
+        if applied >= 2000:
+            break
         if not isinstance(e, dict):
             continue
         needle = str(e.get("text") or "")
@@ -1222,6 +1229,9 @@ def _pronounce(model, text, req):
             continue
         toks = _pinyin_tokens(e.get("pinyin"))
         if not toks:
+            continue
+        if mode != "inline_annotation" and \
+                sum(len(t) for t in toks) > max(64, len(needle) * 10):
             continue
         try:
             occ = int(e.get("occurrence") or 0)
@@ -1238,14 +1248,16 @@ def _pronounce(model, text, req):
                     continue
                 for i, tok in enumerate(toks):
                     ann[pos + i] = tok
-                applied += 1
             else:
-                if any(not (end <= s or pos >= e2) for s, e2, _ in repl):
+                if any(used[pos:end]):
                     continue
+                used[pos:end] = b"\x01" * (end - pos)
                 joined = ("".join(toks) if model == "indextts2"
                           else " ".join(t.lower() for t in toks) + " ")
                 repl.append((pos, end, joined))
-                applied += 1
+            applied += 1
+            if applied >= 2000:
+                break
     if applied == 0:
         return text, mode, 0
     if mode == "inline_annotation":

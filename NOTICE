@@ -1,5 +1,9 @@
 ImageHub
 
+2026-12-08  v1.16.13 发音转换边界加固（审查项）：
+- pinyin 原文 ≤64 字符、单 token ≤12、token 数 ≤64；替换总长度按词长限制；
+- pronunciations 512 条、实际生效 ≤2000 处；重叠检测改为 bytearray，避免 O(n²)；
+- 发音转换移到拿号牌/加载之后；转换后文本超过 20000 字直接 400。
 2026-12-08  v1.16.12 网关支持发音控制协议（词典由 VoiceHub 维护）：
 - /api/speak 支持 tts_text（按模型取文本）与 pronunciations 列表；
 - 按模型能力转换：indextts2-5 <字|PINYIN>、indextts2 大写拼音替换、
