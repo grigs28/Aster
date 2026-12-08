@@ -79,6 +79,10 @@ def _synth(m, text, ref_wav, prompt_text, instruct, speed):
     import torch
     chunks = []
     if instruct:
+        # CosyVoice3 的 instruct2 需要完整的 assistant 提示格式；
+        # 设计接口已包装过（含 <|endofprompt|>），/speak 传原始指令时这里补包装。
+        if "<|endofprompt|>" not in instruct:
+            instruct = "You are a helpful assistant. " + instruct + "<|endofprompt|>"
         gen = m.inference_instruct2(text, instruct, ref_wav,
                                     stream=False, speed=speed)
     else:

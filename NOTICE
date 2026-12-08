@@ -1,5 +1,10 @@
 ImageHub
 
+2026-12-08  v1.16.5 修复 CosyVoice3 的 voice_id + instruct（风格指令）返回 500：
+cosyvoice3_worker 在调用 inference_instruct2 前，把原始 instruct 包装为
+「You are a helpful assistant. <指令><|endofprompt|>」；设计接口已包装过的不重复包装。
+根因：未包装时 LLM 只生成约 3 帧频谱，vocoder f0 predictor conv1d 报
+「padded input size (3) < kernel size (4)」；纯克隆（zero_shot）不受影响。
 2026-12-08  v1.16.4 TTS 能力拆分 design / style，Qwen 克隆与设计互斥：
 - capabilities 新增 style（情绪/语气）：cosyvoice3、indextts2 为 true；
   design 保留为「按描述生成新音色」：qwen3-tts、cosyvoice3、moss-vg；
