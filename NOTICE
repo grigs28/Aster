@@ -1,5 +1,7 @@
 ImageHub
 
+2026-12-08  v1.17.1 GPT-SoVITS 参考音频预检：speak 与 clone 都校验 3~10 秒，
+超范围直接 400（提示当前时长），不再走到 api_v2.py 才失败。
 2026-12-08  v1.17.0 新增 GPT-SoVITS V5（gpt-sovits）：
 - 5 秒零样本克隆 / 1 分钟微调；中英日韩粤；语速控制；MIT 许可；
 - worker 托管官方 api_v2.py（端口 5700/5702，内置 API 5701/5703），V5 dev 权重，

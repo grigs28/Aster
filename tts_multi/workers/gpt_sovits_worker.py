@@ -193,6 +193,14 @@ def _speak_impl(req: SpeakReq):
         v = load_voice(req.voice_id)
     except ValueError as e:
         raise HTTPException(400, str(e))
+    try:
+        info = sf.info(v["ref_wav"])
+        ref_dur = info.frames / float(info.samplerate or 1)
+    except Exception:
+        raise HTTPException(400, "无法读取参考音频")
+    if ref_dur < 3 or ref_dur > 10:
+        raise HTTPException(
+            400, f"GPT-SoVITS 参考音频需 3~10 秒（当前 {ref_dur:.2f}s），请更换音色")
     prompt_text = (v.get("ref_text") or "").strip()[:2000]
     if not prompt_text:
         raise HTTPException(400, "GPT-SoVITS 需要参考音频的文字稿（ref_text）")
@@ -251,8 +259,10 @@ async def clone(file: UploadFile = File(...),
         info = sf.info(io.BytesIO(data))
         if info.frames <= 0 or info.samplerate <= 0:
             raise ValueError
-        if info.frames / info.samplerate > 60:
-            raise HTTPException(400, "参考音频不能超过 60 秒")
+        dur = info.frames / float(info.samplerate)
+        if dur < 3 or dur > 10:
+            raise HTTPException(
+                400, f"GPT-SoVITS 参考音频需 3~10 秒（当前 {dur:.2f}s）")
     except HTTPException:
         raise
     except Exception:
