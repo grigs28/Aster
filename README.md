@@ -111,6 +111,7 @@ CPU 推理，不占显存。
 | moss / moss15 系列 | ❌ | ❌ | ❌ | ✅ voice_id |
 
 - `design` = 按描述生成新音色；`style` = 给已有音色加情绪/语气，两者是不同能力；
+- Breeze TTS 2 的 design/style 都由 `instruct` 表达：不传 `voice_id` 是 reference-free 设计，传 `voice_id` 是 direction（保留音色改情绪/语速）；支持 `(laugh)` / `[笑]` 等行内发声标签，设计/方向默认 `cfg_scale=4.0`；
 - Qwen 的 `instruct` 属于 design，和 `voice_id` 互斥，同时传返回 400；CosyVoice3 / IndexTTS2 的 `instruct` 属于 style，可与 `voice_id` 同时使用。
 - Qwen 的 CustomVoice / VoiceDesign / Base 三个子模型同时驻留，分别由 `speaker` / `instruct` / `voice_id` 选择入口；单个请求只走其中一个，多请求可在不同 worker 上并行。
 

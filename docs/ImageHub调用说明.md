@@ -295,6 +295,7 @@ TTS 有两层入口：ImageHub 的本地 Qwen3-TTS 服务（内部 `127.0.0.1:55
 
 - 预置：只有 qwen3-tts，speaker 名单见 `/api/tts/voices` 或 voice_library 的 `capabilities.preset`；
 - `design` = 按描述生成新音色；`style` = 给已有音色加情绪/语气，是两种不同能力；
+- Breeze TTS 2 的 design/style 都由 `instruct` 表达：不传 `voice_id` 是 reference-free 设计，传 `voice_id` 是 direction（保留音色改情绪/语速）；支持 `(laugh)` / `[笑]` 等行内发声标签；
 - 克隆：所有已启用模型，先用 `voice_id` 注册参考音频，再按 `voice_id` 合成；
 - Qwen 的 `instruct` 属于 design，和 `voice_id` 互斥，同时传返回 400；CosyVoice3 / IndexTTS2 的 `instruct` 属于 style，可与 `voice_id` 同时使用。
 
@@ -396,7 +397,11 @@ curl --cacert imagehub.crt -X DELETE "https://192.168.0.70:5569/api/tts/clone_vo
 # Design 一次 → 存为 Clone 音色，避免跨 lane 漂移
 curl --cacert imagehub.crt -X POST https://192.168.0.70:5569/api/tts/voices/design \
   -H "Content-Type: application/json" \
-  -d '{"apikey":"ih-...","description":"年轻女声，清亮，平静叙述","sample_text":"这是设计音色的参考文本。","name":"旁白"}'
+  -d '{"apikey":"ih-...","model":"breeze-tts","description":"年轻女声，清亮，平静叙述","sample_text":"这是设计音色的参考文本。","name":"旁白"}'
+
+- `model` 默认 `qwen3-tts`；支持 qwen3-tts / cosyvoice3 / moss-vg / breeze-tts，其余模型返回 400；
+- Breeze 为 reference-free 设计：按 description 生成样本并保存为设计音色，后续合成复用；
+- Breeze 的 `voice_id + instruct` 是 direction（保留音色改情绪/语速），`voice_id + ref_text` 无 instruct 为纯克隆。
 
 ### POST /api/tts/clone（声音克隆，multipart）
 

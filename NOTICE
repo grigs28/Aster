@@ -1,5 +1,12 @@
 ImageHub
 
+2026-12-08  v1.17.3 Breeze TTS 2 设计入口与设计音色 API：
+- 设计能力改为由 TTS_MODEL_CAPS 派生，breeze-tts 纳入 DESIGN_CAPABLE_MODELS，
+  声音设计任务不再返回「模型不支持声音设计」；
+- POST /api/tts/voices/design 新增 model 字段：qwen3-tts 走本地服务，
+  cosyvoice3 / moss-vg / breeze-tts 走网关 instruct 设计并保存为本地设计音色；
+- description ≤1000、name ≤256，模型必须已启用且具备 design 能力；
+- UI/文档补充 Breeze 的 reference-free 设计、direction、行内发声标签说明。
 2026-12-08  v1.17.2 GPT-SoVITS 参考音频按解码结果校验（审查项）：
 - clone 用 ffmpeg 转 24k 单声道规范 WAV（-t 11 限长）后按实际帧数计时长，只存规范 WAV；
 - speak 把存储参考音频重新解码为临时规范 WAV，再按实际时长校验 3~10 秒；

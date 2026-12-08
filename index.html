@@ -639,7 +639,7 @@ curl --cacert imagehub.crt https://192.168.0.70:5569/api/jobs/ab12cd34<button cl
       <div class="codebox" id="api-gw-curl">curl -X POST http://192.168.0.70:5576/api/speak \
   -H "X-Api-Key: ih-..." -H "Content-Type: application/json" \
   -d '{"model":"moss15","text":"你好，四十八千赫兹立体声。","language":"zh"}' -o out.wav<button class="copybtn" onclick="copyCode('api-gw-curl', this)">复制</button></div>
-      <div class="sub">设计音色：<code>POST /api/voices/design</code>（description + text），支持 qwen3-tts / cosyvoice3 / moss-vg，其余模型自动走 <code>tts_fallback</code> 兜底（响应头 <code>X-Model-Used</code> 标注实际模型）。
+      <div class="sub">设计音色：<code>POST /api/voices/design</code>（model + description + text），支持 qwen3-tts / cosyvoice3 / moss-vg / breeze-tts；其余模型自动走 <code>tts_fallback</code> 兜底（响应头 <code>X-Model-Used</code> 标注实际模型）。Breeze 的设计是「描述生成样本」：不加 voice_id 时按描述造音色，加 voice_id + instruct 时是 direction（保留音色改情绪/语速）。
         模型列表与状态：<code>GET /api/models</code>（含 design / sample_rate / api_port）；
         OpenAI 兼容模型列表：<code>GET /v1/models</code>；队列观测：<code>GET /api/queue</code>；
         状态详情（监控面板）：<code>GET /api/status/detail</code>（运行/排队、任务 done/interrupted、驻留模型、worker 数；需 API Key）。</div>
@@ -1830,7 +1830,7 @@ function renderModelTable(d){
     ["cosyvoice3", "CosyVoice3", "0.5B，单实例约 3.9GB，RTF 0.37，支持方言与文字设计音色。1 卡（24G）最多 5 个 worker。", true, "24k"],
     ["indextts2", "IndexTTS2", "1.5B，单实例约 8.1GB，情感/时长控制强，适合有声书、影视配音。1 卡（24G）最多 2 个 worker。", false, "24k"],
     ["indextts2-5", "IndexTTS-2.5", "0.8B，中英日西阿，情绪/语速控制，RTF 约 0.2；单实例约 7~8GB。1 卡（24G）最多 2 个 worker。", false, "22k"],
-    ["breeze-tts", "Breeze TTS 2", "3B，中英；音色设计/克隆/方向（情绪语速），流式低延迟；eager 约 7.7G，1 卡最多 2 个 worker。权重非商用。", false, "24k"],
+    ["breeze-tts", "Breeze TTS 2", "3B，中英；无参考音色设计、克隆、方向（保留音色改情绪/语速），支持 (laugh)/[笑] 等行内发声标签，流式低延迟；eager 约 7.7G，1 卡最多 2 个 worker。权重非商用。", false, "24k"],
     ["fish-s2-pro", "Fish Audio S2 Pro", "4.56B，80+ 语言；克隆 + 行内 [tag] 情绪控制，流式；至少 24G 显存、每卡 1 个 worker。权重非商用。", false, "44k"],
     ["gpt-sovits", "GPT-SoVITS V5", "5 秒零样本克隆，中英日韩粤，语速控制；参考音频需 3~10 秒；MIT 许可；单实例约 2.5G，1 卡最多 3 个 worker。", false, "48k"],
     ["moss", "MOSS-TTS", "1.7B，单实例 13.4GB，长文本峰值 22GB，建议独占；RTF 1.3~1.4。1 卡（24G）最多 1 个 worker。", false, "24k"],
@@ -2864,7 +2864,7 @@ function renderJobModelChips(){
   const capsOf = m => m.capabilities || {};
   const designIds = TTS_MODELS.filter(m => capsOf(m).design).map(m=>m.id);
   const cloneIds = TTS_MODELS.filter(m => capsOf(m).clone).map(m=>m.id);
-  const designList = designIds.length ? designIds : ["qwen3-tts", "cosyvoice3", "moss-vg"];
+  const designList = designIds.length ? designIds : ["qwen3-tts", "cosyvoice3", "moss-vg", "breeze-tts"];
   const cloneList = cloneIds.length ? cloneIds : TTS_MODELS.map(m=>m.id);
   const mk = (m, cls) =>
     `<label class="sub" style="display:inline-flex;gap:4px;align-items:center;font-size:14px">

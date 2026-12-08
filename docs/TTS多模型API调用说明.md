@@ -179,7 +179,7 @@ curl -X POST http://127.0.0.1:5576/api/speak \
 | `language` | `auto` / `chinese` / `english` / `French` 等 | 全部 |
 | `voice_id` | 克隆音色 ID（/api/voices/clone 返回） | 全部 clone=true 模型（含 qwen3-tts） |
 | `speaker` | 预置音色（CustomVoice） | qwen3-tts；名单见 `/api/models` 的 capabilities.preset |
-| `instruct` | 设计/风格指令：qwen3-tts 为 VoiceDesign（造新音色，与 voice_id 互斥，同时传返回 400）；cosyvoice3/indextts2 为风格/情绪，可与 voice_id 同用 | 见能力表 |
+| `instruct` | 设计/风格指令：qwen3-tts 为 VoiceDesign（造新音色，与 voice_id 互斥，同时传返回 400）；cosyvoice3/indextts2 为风格/情绪，可与 voice_id 同用；breeze-tts 无 voice_id 时为无参考设计，有 voice_id 时为 direction（保留音色改情绪/语速） | 见能力表 |
 | `speed` | 语速 | cosyvoice3 |
 | `emo_audio` | 情感参考音频路径 | indextts2 |
 | `emo_alpha` | 情感强度 0~1 | indextts2 |
@@ -274,8 +274,11 @@ curl -X POST http://127.0.0.1:5576/api/voices/design \
   -d '{"model":"cosyvoice3","description":"年轻女性，温柔，语速偏慢","text":"你好，这是设计出来的声音。"}'
 ```
 
-- **qwen3-tts**（VoiceDesign）、**cosyvoice3**（instruct2）和 **moss-vg**（MOSS-VoiceGenerator）支持
+- **qwen3-tts**（VoiceDesign）、**cosyvoice3**（instruct2）、**moss-vg**（MOSS-VoiceGenerator）和 **breeze-tts**（instruction，reference-free）支持
 - `model: "moss-vg"` 时走 MOSS-VoiceGenerator，无需参考音频，纯文字描述生成音色
+- `model: "breeze-tts"` 时按 instruction 直接生成新音色（不传 voice_id），无需参考音频；设计/方向默认 `cfg_scale=4.0`
+- Breeze 的三种用法：`instruct`（无 voice_id）= 无参考设计；`voice_id + instruct` = direction（保留音色改情绪/语速）；`voice_id + ref_text`（无 instruct）= 纯克隆
+- Breeze 支持行内发声标签：英文 `(laugh)` / `(sigh)` / `(cough)`，中文 `[笑]` / `[叹气]` / `[咳嗽]`
 - 返回 `voice_id`，后续可直接用
 - 不具备设计能力的模型（indextts2 / moss / moss15 系列）收到设计请求时，网关按 `tts_fallback` 改写为可设计模型；没有可用兜底则返回 400
 

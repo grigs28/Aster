@@ -45,7 +45,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.17.2"         # ImageHub 版本号（1.17.2：GPT-SoVITS 参考音频规范化校验）
+APP_VERSION = "1.17.3"         # ImageHub 版本号（1.17.3：Breeze 设计入口与设计音色 API）
 APP_BUILD = "2026-12-01"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -3935,6 +3935,7 @@ class TTSBatchReq(BaseModel):
 
 
 class TTSDesignReq(BaseModel):
+    model: str = "qwen3-tts"     # qwen3-tts 走本地服务，其余走网关
     description: str = ""
     sample_text: str = ""
     name: str = ""
@@ -4400,23 +4401,43 @@ def api_tts_design_voice(req: TTSDesignReq, request: Request):
     """Design 一次 → 存为 Clone 音色，后续所有 lane 复用同一参考音频。"""
     if not _tts_authed(req.apikey, request):
         raise HTTPException(401, "需要登录或 API Key")
+    model = (req.model or "qwen3-tts").strip()
+    if model not in DESIGN_CAPABLE_MODELS:
+        raise HTTPException(400, f"模型 {model} 不支持声音设计")
+    if not _tts_model_enabled(model):
+        raise HTTPException(400, f"模型 {model} 未启用")
     if not (req.description or "").strip():
         raise HTTPException(400, "description 不能为空")
+    if len(req.description) > 1000:
+        raise HTTPException(400, "description 不能超过 1000 字")
     if not (req.sample_text or "").strip():
         raise HTTPException(400, "sample_text 不能为空")
     if len(req.sample_text) > 2000:
         raise HTTPException(400, "sample_text 不能超过 2000 字")
-    payload = {"variant": "design", "text": req.sample_text,
-               "language": req.language, "speaker": None,
-               "instruct": req.description}
-    port = _tts_pick_worker(0)
+    if len(req.name or "") > 256:
+        raise HTTPException(400, "name 不能超过 256 字")
     t0 = time.time()
-    code, body, _ = _tts_generation(
-        lambda: _tts_call("POST", "/api/tts/speak", body=payload,
-                          timeout=1800, port=port))
+    if model == "qwen3-tts":
+        payload = {"variant": "design", "text": req.sample_text,
+                   "language": req.language, "speaker": None,
+                   "instruct": req.description}
+        port = _tts_pick_worker(0)
+        code, body, _ = _tts_generation(
+            lambda: _tts_call("POST", "/api/tts/speak", body=payload,
+                              timeout=1800, port=port))
+    else:
+        # 网关设计（Breeze/CosyVoice3/MOSS-VG）：无参考音频，按描述生成样本，
+        # 保存为本地设计音色；后续合成复用同一参考音频，避免每卡音色漂移。
+        payload = json.dumps({"model": model, "text": req.sample_text,
+                              "language": req.language,
+                              "instruct": req.description}).encode()
+        code, body = _gw_post("/api/speak", payload, "application/json",
+                              timeout=1800)
     elapsed = time.time() - t0
     if code != 200:
-        raise HTTPException(code if code >= 400 else 503, _tts_detail(body))
+        detail = (_tts_detail(body) if model == "qwen3-tts"
+                  else body.decode("utf-8", "ignore")[:200])
+        raise HTTPException(code if code >= 400 else 503, detail)
     voice_id = "v_" + uuid.uuid4().hex[:16]
     wav, meta = _voice_paths(voice_id)
     os.makedirs(TTS_VOICES_DIR, exist_ok=True)
@@ -4427,7 +4448,7 @@ def api_tts_design_voice(req: TTSDesignReq, request: Request):
             duration = round(w.getnframes() / float(w.getframerate()), 2)
     except Exception:
         duration = 0.0
-    data = {"id": voice_id, "name": req.name or voice_id,
+    data = {"id": voice_id, "name": req.name or voice_id, "model": model,
             "ref_text": req.sample_text, "file": os.path.basename(wav),
             "duration": duration, "created": time.time(),
             "x_vector_only_mode": False,
@@ -4632,7 +4653,9 @@ def _gw_register_voice(model, voice, ref_wav_bytes):
                             ref_wav_bytes, voice.get("ref_text") or "")
 
 
-DESIGN_CAPABLE_MODELS = ("qwen3-tts", "cosyvoice3", "moss-vg")
+# 以能力表为唯一事实来源，避免与 TTS_MODEL_CAPS 漂移（新增设计模型自动生效）
+DESIGN_CAPABLE_MODELS = tuple(m for m, c in TTS_MODEL_CAPS.items()
+                              if c.get("design"))
 
 
 def _tts_design_item(model, text, language, description):
