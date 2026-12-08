@@ -45,7 +45,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.16.5"         # ImageHub 版本号（1.16.5：修复 CosyVoice3 instruct2 包装）
+APP_VERSION = "1.16.7"         # ImageHub 版本号（1.16.7：新增 Breeze TTS 2）
 APP_BUILD = "2026-12-01"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -118,15 +118,18 @@ _DEF_SETTINGS = {"backend": "direct", "gate": False, "clocks": False,
                  "tts_enabled": True, "img_models": {},
                  "tts_fallback": "", "img_fallback": ""}
 
-TTS_MULTI_MODELS = ("cosyvoice3", "indextts2", "moss", "moss15", "moss15-8b",
-                    "moss15-q8", "moss15-q6", "moss15-q4")
+TTS_MULTI_MODELS = ("cosyvoice3", "indextts2", "indextts2-5", "breeze-tts",
+                    "moss", "moss15", "moss15-8b", "moss15-q8",
+                    "moss15-q6", "moss15-q4")
 # audio.cpp 运行时只能用单卡：每个实例固定 1 卡，多卡 = 多实例（worker 数）
 AUDIO_CPP_MODELS = ("moss15", "moss15-8b", "moss15-q8", "moss15-q6", "moss15-q4")
 TTS_CFG_MODELS = ("qwen3-tts", "moss-vg") + TTS_MULTI_MODELS
 # TTS 每卡 worker 上限（worker 数按「每卡」存储；audio.cpp 固定 1）
 TTS_PER_CARD_MAX = {"qwen3-tts": 1, "cosyvoice3": 5, "indextts2": 2,
-                    "moss": 1, "moss-vg": 1, "moss15": 1, "moss15-q8": 1,
-                    "moss15-q6": 1, "moss15-q4": 1, "moss15-8b": 1}
+                    "indextts2-5": 2, "breeze-tts": 2, "moss": 1,
+                    "moss-vg": 1, "moss15": 1,
+                    "moss15-q8": 1, "moss15-q6": 1, "moss15-q4": 1,
+                    "moss15-8b": 1}
 IMG_MODELS = ("qwen", "zimage", "moss", "edit", "h3")
 
 
@@ -4505,6 +4508,10 @@ TTS_MODEL_INFO = {
     "cosyvoice3": ("CosyVoice3",
                    "Fun-CosyVoice3-0.5B（阿里）：最快、最省显存，支持克隆+文字设计"),
     "indextts2": ("IndexTTS2", "IndexTTS2 1.5B（B站）：情绪/时长控制强，支持克隆"),
+    "indextts2-5": ("IndexTTS-2.5",
+                    "IndexTTS-2.5 0.8B（B站）：中英日西阿、情绪/语速控制，RTF 约 0.2"),
+    "breeze-tts": ("Breeze TTS 2",
+                   "Breeze TTS 2 3B：中英，音色设计/克隆/方向（情绪语速），流式低延迟；权重非商用"),
     "moss": ("MOSS-TTS", "MOSS-TTS-Local 1.7B（OpenMOSS）：长文本稳定，支持克隆"),
     "moss-vg": ("MOSS-VG", "MOSS-VoiceGenerator：按文字描述设计音色"),
     "moss15": ("MOSS-TTS v1.5 BF16", "MOSS-TTS-Local v1.5 4B GGUF bf16（audio.cpp）："
@@ -4524,6 +4531,8 @@ TTS_MODEL_CAPS = {
     "qwen3-tts": {"preset": True, "clone": True, "design": True, "style": False},
     "cosyvoice3": {"preset": False, "clone": True, "design": True, "style": True},
     "indextts2": {"preset": False, "clone": True, "design": False, "style": True},
+    "indextts2-5": {"preset": False, "clone": True, "design": False, "style": True},
+    "breeze-tts": {"preset": False, "clone": True, "design": True, "style": True},
     "moss": {"preset": False, "clone": True, "design": False, "style": False},
     "moss-vg": {"preset": False, "clone": True, "design": True, "style": False},
     "moss15": {"preset": False, "clone": True, "design": False, "style": False},
@@ -4533,9 +4542,9 @@ TTS_MODEL_CAPS = {
     "moss15-8b": {"preset": False, "clone": True, "design": False, "style": False},
 }
 # 可接收 voice_id（克隆/设计音色）的网关模型（qwen3-tts 走本地服务，单独处理）
-_GATEWAY_VOICE_MODELS = ("cosyvoice3", "indextts2", "moss", "moss-vg",
-                         "moss15", "moss15-8b",
-                         "moss15-q8", "moss15-q6", "moss15-q4")
+_GATEWAY_VOICE_MODELS = ("cosyvoice3", "indextts2", "indextts2-5",
+                         "breeze-tts", "moss", "moss-vg", "moss15",
+                         "moss15-8b", "moss15-q8", "moss15-q6", "moss15-q4")
 
 
 def _tts_model_enabled(m):

@@ -1,5 +1,18 @@
 ImageHub
 
+2026-12-08  v1.16.7 新增 Breeze TTS 2（breeze-tts）：
+- BreezeBlue/Breeze-TTS-2，3B、中英；支持音色设计（instruct）、克隆（参考音频+文字稿）、
+  方向（克隆 + 情绪/语速指令）；官方 eager 约 7.7G（实测每实例约 8.7~8.9G），输出 24kHz；
+- worker tts_multi/workers/breeze_worker.py（端口 5680），复用官方 /opt/vLLM/breeze-tts
+  的 eager 运行时（不走 flash-attn）；能力 clone/design/style=true，每卡 worker 上限 2；
+- 注意：权重与自托管输出为 BreezeBlue Research and Non-Commercial License，仅限非商用。
+2026-12-08  v1.16.6 新增 IndexTTS-2.5（indextts2-5）：
+- 模型 IndexTeam/IndexTTS-2.5（0.8B，bf16，22.05kHz）：中英日西阿，情绪/语速控制，
+  官方 RTF 约 0.2；复用现有 index-tts 仓库的 indextts.infer_v2_5；
+- 新 worker tts_multi/workers/indextts25_worker.py（端口 5660），支持克隆、instruct 情绪、
+  duration_factor 语速；无独立设计模型；
+- 能力：clone=true、style=true、design=false；每卡 worker 上限 2；
+- 设置页新增 TTS 行，语音库/克隆入口自动按能力包含该模型。
 2026-12-08  v1.16.5 修复 CosyVoice3 的 voice_id + instruct（风格指令）返回 500：
 cosyvoice3_worker 在调用 inference_instruct2 前，把原始 instruct 包装为
 「You are a helpful assistant. <指令><|endofprompt|>」；设计接口已包装过的不重复包装。
