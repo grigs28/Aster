@@ -1832,6 +1832,7 @@ function renderModelTable(d){
     ["indextts2-5", "IndexTTS-2.5", "0.8B，中英日西阿，情绪/语速控制，RTF 约 0.2；单实例约 7~8GB。1 卡（24G）最多 2 个 worker。", false, "22k"],
     ["breeze-tts", "Breeze TTS 2", "3B，中英；音色设计/克隆/方向（情绪语速），流式低延迟；eager 约 7.7G，1 卡最多 2 个 worker。权重非商用。", false, "24k"],
     ["fish-s2-pro", "Fish Audio S2 Pro", "4.56B，80+ 语言；克隆 + 行内 [tag] 情绪控制，流式；至少 24G 显存、每卡 1 个 worker。权重非商用。", false, "44k"],
+    ["gpt-sovits", "GPT-SoVITS V5", "5 秒零样本克隆，中英日韩粤，语速控制；参考音频需 3~10 秒；MIT 许可；单实例约 2.5G，1 卡最多 3 个 worker。", false, "48k"],
     ["moss", "MOSS-TTS", "1.7B，单实例 13.4GB，长文本峰值 22GB，建议独占；RTF 1.3~1.4。1 卡（24G）最多 1 个 worker。", false, "24k"],
     ["moss15", "MOSS-TTS-1.5 BF16", "Local v1.5 4B GGUF bf16（官方包）：48kHz 立体声、31 语言、[pause 3.2s]；显存约 20G。卡数固定 1，每卡固定 1 个 worker（不可调），勾 N 张卡＝N 个实例。", false, "48k"],
     ["moss15-8b", "MOSS-TTS-1.5-8B", "v1.5 8B GGUF q8_0（christopherthompson81，audio.cpp）：中英克隆，实测 13.2G、RTF 0.32。每卡固定 1 个 worker（不可调），勾 N 张卡＝N 个实例。", false, "24k"],
@@ -1839,8 +1840,8 @@ function renderModelTable(d){
   ];
   // 每卡 worker 上限 / audio.cpp 系列锁定为 1（一卡只能一个实例）
   const ttsPerCardMax = {"qwen3-tts": 1, "cosyvoice3": 5, "indextts2": 2,
-    "indextts2-5": 2, "breeze-tts": 2, "fish-s2-pro": 1, "moss": 1,
-    "moss-vg": 1, "moss15": 1, "moss15-8b": 1};
+    "indextts2-5": 2, "breeze-tts": 2, "fish-s2-pro": 1, "gpt-sovits": 3,
+    "moss": 1, "moss-vg": 1, "moss15": 1, "moss15-8b": 1};
   const ttsPerCardLocked = new Set(["moss15", "moss15-8b"]);
   const srBadge = (sr) => sr === "48k"
     ? `<span style="margin-left:6px;padding:1px 6px;border-radius:4px;background:#1d4ed8;color:#fff;font-size:12px;font-weight:600">48kHz</span>`

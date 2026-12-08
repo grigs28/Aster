@@ -1,5 +1,11 @@
 ImageHub
 
+2026-12-08  v1.17.0 新增 GPT-SoVITS V5（gpt-sovits）：
+- 5 秒零样本克隆 / 1 分钟微调；中英日韩粤；语速控制；MIT 许可；
+- worker 托管官方 api_v2.py（端口 5700/5702，内置 API 5701/5703），V5 dev 权重，
+  bf16，输出 48kHz；
+- 实测 3090 上约 2.5G/实例、RTF 1.32；每卡 worker 上限 3；
+- 参考音频要求 3~10 秒；发音控制为 homophone_only（可传 tts_text）。
 2026-12-08  v1.16.13 发音转换边界加固（审查项）：
 - pinyin 原文 ≤64 字符、单 token ≤12、token 数 ≤64；替换总长度按词长限制；
 - pronunciations 512 条、实际生效 ≤2000 处；重叠检测改为 bytearray，避免 O(n²)；

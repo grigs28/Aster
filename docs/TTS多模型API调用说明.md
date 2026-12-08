@@ -15,6 +15,7 @@
             ├── indextts2-5 worker :5660  (同环境，indextts.infer_v2_5，0.8B bf16)
             ├── breeze-tts worker :5680  (conda: qwen-tts，/opt/vLLM/breeze-tts，eager)
             ├── fish-s2-pro worker :5690 (fish-speech .venv，官方 API server :5691)
+            ├── gpt-sovits worker :5700 (GPT-SoVITS .venv，官方 api_v2.py :5701)
             ├── moss       worker :5720  (conda: moss-tts)
             ├── moss-vg    worker :5800  (conda: moss-tts，文字描述设计音色)
             ├── moss15     worker :5900  (转发 audio.cpp server :5901，Local v1.5 GGUF bf16)
@@ -43,6 +44,7 @@ moss15 系列由 worker 管理常驻 `audiocpp_server`（/opt/vLLM/audiocpp，CU
 | **indextts2** | 1.5B | 8.1G | 0.713 | 0.696 | 377s | 2 个 |
 | **indextts2-5** | 0.8B bf16 | 实测约 8G | 官方 0.20~0.29 | — | — | 2 个（22.05kHz） |
 | **breeze-tts** | 3B bf16 | 实测约 8.7~8.9G | 官方 0.32（H100 fast） | — | — | 2 个（24kHz，权重非商用） |
+| **gpt-sovits** | V5 bf16 | 实测约 2.5G | 实测 RTF 1.32（3090） | — | — | 3 个（48kHz，MIT） |
 | **fish-s2-pro** | 4.56B bf16 | 实测约 20.1G | 实测 RTF 1.15~1.28（3090）；官方 0.195（H200） | — | — | 1 个（44.1kHz，权重非商用） |
 | **moss** | 1.7B | 13.4G | 1.314 | 1.393 | 1367s | 1 个 |
 | **moss-vg** | 1.7B | 21.2G | — | — | — | 1 个（独占） |
@@ -63,6 +65,7 @@ RTF = 生成耗时 / 音频时长，越低越快。
 | indextts2-5 | ❌ | ❌ | ✅ emo_text + emo_alpha + duration_factor | ✅ |
 | breeze-tts | ❌ | ✅ instruction | ✅ instruction（direction） | ✅ voice_id + ref_text |
 | fish-s2-pro | ❌ | ❌ | ✅ 行内 [tag] | ✅ voice_id + ref_text |
+| gpt-sovits | ❌ | ❌ | ❌（仅语速） | ✅ voice_id + ref_text |
 | moss / moss15 系列 | ❌ | ❌ | ❌ | ✅ |
 
 `design` 和 `style` 是两种不同能力：Qwen 的 `instruct` 是造音色（与 `voice_id` 互斥，同时传返回 400）；CosyVoice3 / IndexTTS2 的 `instruct` 是情绪/风格，可与 `voice_id` 同时使用。
@@ -447,7 +450,7 @@ systemctl start tts-multi-cleanup.service   # 手动触发
 ```
 
 - `workers` 存**每卡** worker 数；网关启动实例数 = `len(gpus) × workers`；
-- 网关按此配置启动 worker 池：cosyvoice3 从 5580、indextts2 从 5650、indextts2-5 从 5660、breeze-tts 从 5680、fish-s2-pro 从 5690（stride 2，内置 API server 5691）、moss 从 5720、moss-vg 从 5800、moss15 从 5900（stride 2）、moss15-8b 5920、qwen3-tts 5940；
+- 网关按此配置启动 worker 池：cosyvoice3 从 5580、indextts2 从 5650、indextts2-5 从 5660、breeze-tts 从 5680、fish-s2-pro 从 5690（stride 2，内置 API server 5691）、gpt-sovits 从 5700（stride 2，内置 API 5701）、moss 从 5720、moss-vg 从 5800、moss15 从 5900（stride 2）、moss15-8b 5920、qwen3-tts 5940；
 - 每个 worker 通过 `CUDA_VISIBLE_DEVICES` 绑定一张卡；
 - 请求派活「谁空谁接」：读各 worker `/health` 的 `active`，优先空闲，全忙选最闲、平票轮询；
 - Qwen3-TTS 仍用 `tts_gpu_workers`（ImageHub 自管），新 UI 同步维护。
