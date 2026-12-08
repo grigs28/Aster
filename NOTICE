@@ -1,5 +1,12 @@
 ImageHub
 
+2026-12-08  v1.16.8 新增 Fish Audio S2 Pro（fish-s2-pro）：
+- fishaudio/s2-pro，4.56B（4B+400M Dual-AR），80+ 语言，参考音频克隆 + 行内 [tag] 情绪控制；
+  官方流式 API，RTF 0.195（H200）；实测 3090 上约 20.1G/实例、RTF 1.15~1.28，每卡 1 个 worker；
+- worker tts_multi/workers/fish_s2_worker.py（端口 5690，内置官方 tools.api_server :5691），
+  用独立环境 /opt/vLLM/fish-speech/.venv（torch 2.8 + transformers 5.19）；
+- 能力：clone=true、style=true、design=false；输出 44.1kHz；
+- 注意：权重适用 Fish Audio Research License，仅限研究/非商用。
 2026-12-08  v1.16.7 新增 Breeze TTS 2（breeze-tts）：
 - BreezeBlue/Breeze-TTS-2，3B、中英；支持音色设计（instruct）、克隆（参考音频+文字稿）、
   方向（克隆 + 情绪/语速指令）；官方 eager 约 7.7G（实测每实例约 8.7~8.9G），输出 24kHz；

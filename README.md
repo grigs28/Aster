@@ -106,6 +106,7 @@ CPU 推理，不占显存。
 | indextts2 | ❌ | ❌ | ✅ emo_text + emo_alpha | ✅ voice_id |
 | indextts2-5 | ❌ | ❌ | ✅ emo_text + emo_alpha | ✅ voice_id |
 | breeze-tts | ❌ | ✅ instruction | ✅ instruction（direction） | ✅ voice_id + ref_text |
+| fish-s2-pro | ❌ | ❌ | ✅ 行内 [tag] | ✅ voice_id + ref_text |
 | moss / moss15 系列 | ❌ | ❌ | ❌ | ✅ voice_id |
 
 - `design` = 按描述生成新音色；`style` = 给已有音色加情绪/语气，两者是不同能力；
@@ -238,7 +239,7 @@ CPU 推理，不占显存。
         │  ComfyUI HTTP API (/prompt /history /free)
         ▼
   ComfyUI (:5568)  ── MultiGPU 加载器 ──►  GPU0/1/2/3
-  TTS 网关 tts_multi (:5576) ── 12 个语音模型 worker ──►  GPU0/1
+  TTS 网关 tts_multi (:5576) ── 13 个语音模型 worker ──►  GPU0/1
      其中 qwen3-tts 由 BFF 自管（tts_service :5570/:5571）
         │
         └─ 模型权重（GGUF / safetensors）
@@ -272,6 +273,7 @@ CPU 推理，不占显存。
 | `indextts2` | IndexTTS2 1.5B | 24k | 克隆 | 情感/时长控制强（8.1G） |
 | `indextts2-5` | IndexTTS-2.5 0.8B | **22.05k** | 克隆 / 情绪 / 语速 | 中英日西阿；RTF 约 0.2，约 7~8G |
 | `breeze-tts` | Breeze TTS 2 3B | 24k | 设计 / 克隆 / 方向 | 中英；实测约 8.7~8.9G/实例，流式低延迟；权重非商用 |
+| `fish-s2-pro` | Fish Audio S2 Pro 4.56B | 44.1k | 克隆 / 行内 tag 情绪 | 80+ 语言；实测约 20.1G/实例、1 个/卡，RTF 1.15~1.28（3090）；权重非商用 |
 | `moss` | MOSS-TTS-Local 1.7B | 24k | 克隆 | 长文本稳定（13.4G） |
 | `moss-vg` | MOSS-VoiceGenerator 1.7B | 24k | 设计 / 克隆 | 文字描述生成音色（设计层） |
 | `moss15` | MOSS-TTS-Local v1.5 4B GGUF bf16 | **48k 立体声** | 克隆 | 官方包；31 语言、`[pause 3.2s]`（约 20G，每卡 1 个） |

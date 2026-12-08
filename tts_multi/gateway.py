@@ -39,6 +39,7 @@ PY_COSY = "/opt/conda3/envs/cosyvoice/bin/python"
 PY_IDX = "/opt/vLLM/indextts-test/.venv/bin/python"
 PY_MOSS = "/opt/conda3/envs/moss-tts/bin/python"
 PY_BREEZE = "/opt/conda3/envs/qwen-tts/bin/python"
+PY_FISH = "/opt/vLLM/fish-speech/.venv/bin/python"
 SETTINGS_FILE = os.environ.get("IMAGEHUB_SETTINGS", "/opt/vLLM/imagehub/settings.json")
 
 WORKERS = {
@@ -61,6 +62,12 @@ WORKERS = {
         "port": 5680, "py": PY_BREEZE,
         "mod": "tts_multi.workers.breeze_worker",
         "desc": "Breeze TTS 2 3B：中英，音色设计/克隆/方向（情绪语速），流式低延迟；权重非商用",
+    },
+    "fish-s2-pro": {
+        "port": 5690, "py": PY_FISH,
+        "mod": "tts_multi.workers.fish_s2_worker",
+        "desc": "Fish Audio S2 Pro 4.56B：80+ 语言，克隆 + 行内 tag 情绪控制；权重非商用",
+        "srv_port": True,
     },
     "moss": {
         "port": 5720, "py": PY_MOSS,
@@ -120,7 +127,8 @@ WORKERS = {
 # 能力表：各模型现有能力，决定入口是否可用（不改变原有 speaker 调用）
 PRESET_CAPABLE = {"qwen3-tts"}                 # 内置预置音色（CustomVoice）
 CLONE_CAPABLE = set(WORKERS)                   # 参考音频克隆（voice_id）
-STYLE_CAPABLE = {"cosyvoice3", "indextts2", "indextts2-5", "breeze-tts"}    # instruct 作为情绪/风格指令
+STYLE_CAPABLE = {"cosyvoice3", "indextts2", "indextts2-5", "breeze-tts",
+                 "fish-s2-pro"}    # instruct 作为情绪/风格指令
 
 app = FastAPI(title="TTS Multi Gateway")
 GATEWAY_KEY = os.environ.get("TTS_GATEWAY_KEY", "").strip()
@@ -233,26 +241,26 @@ TIMEOUT = {"health": 5, "load": 900, "speak": 3600, "voices": 120, "train": 600}
 
 # 每个 worker 的显存需求（MiB 估算，含余量）
 MODEL_MEM = {"cosyvoice3": 6000, "indextts2": 11000, "indextts2-5": 9000,
-             "breeze-tts": 10000,
+             "breeze-tts": 10000, "fish-s2-pro": 22000,
              "moss": 16000, "moss-vg": 17000, "moss15": 21000,
              "moss15-8b": 14000, "moss15-q8": 21000, "moss15-q6": 21000,
              "moss15-q4": 21000, "qwen3-tts": 18000}
 # 每卡 worker 上限（settings 的 workers 是每卡 worker 数；超出按上限截断）
 PER_CARD_MAX = {"cosyvoice3": 5, "indextts2": 2, "indextts2-5": 2,
-                "breeze-tts": 2, "moss": 1,
+                "breeze-tts": 2, "fish-s2-pro": 1, "moss": 1,
                 "moss-vg": 1, "moss15": 1, "moss15-8b": 1,
                 "moss15-q8": 1, "moss15-q6": 1, "moss15-q4": 1,
                 "qwen3-tts": 1}
 # 单个 worker 的实测占用估算（用于多 worker 池的显存门控）
 WORKER_MEM = {"cosyvoice3": 4000, "indextts2": 8500, "indextts2-5": 8000,
-              "breeze-tts": 8000,
+              "breeze-tts": 8000, "fish-s2-pro": 20000,
               "moss": 14500, "moss-vg": 16000, "moss15": 20000,
               "moss15-8b": 14000, "moss15-q8": 20000, "moss15-q6": 20000,
               "moss15-q4": 20000, "qwen3-tts": 18000}
 # 输出采样率（moss15 原生 48kHz 立体声，其余 24kHz；IndexTTS-2.5 为 22.05kHz）
 MODEL_SR = {"moss15": 48000, "moss15-q8": 48000,
             "moss15-q6": 48000, "moss15-q4": 48000,
-            "indextts2-5": 22050}
+            "indextts2-5": 22050, "fish-s2-pro": 44100}
 API_PORT = 5576          # 对外统一入口（main 启动参数覆盖）
 
 

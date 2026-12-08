@@ -277,7 +277,7 @@ curl -H "X-Api-Key: ih-..." http://192.168.0.70:5576/api/status/detail # 同一�
 
 ## 九、语音合成（TTS）
 
-TTS 有两层入口：ImageHub 的本地 Qwen3-TTS 服务（内部 `127.0.0.1:5570/5571`，对外经 `5569`）和多模型网关（`5576`，支持 qwen3-tts / cosyvoice3 / indextts2 / indextts2-5 / breeze-tts / moss / moss-vg / moss15 系列）。两者都与图像模型**互斥**：图像请求会先停 TTS，TTS 请求会先停图像；双方忙则 FIFO 排队。Qwen 的每个本地 worker 都加载三个 1.7B 子模型（CustomVoice / VoiceDesign / Base），首次加载约 8 秒。
+TTS 有两层入口：ImageHub 的本地 Qwen3-TTS 服务（内部 `127.0.0.1:5570/5571`，对外经 `5569`）和多模型网关（`5576`，支持 qwen3-tts / cosyvoice3 / indextts2 / indextts2-5 / breeze-tts / fish-s2-pro / moss / moss-vg / moss15 系列）。两者都与图像模型**互斥**：图像请求会先停 TTS，TTS 请求会先停图像；双方忙则 FIFO 排队。Qwen 的每个本地 worker 都加载三个 1.7B 子模型（CustomVoice / VoiceDesign / Base），首次加载约 8 秒。
 
 **能力矩阵**（`/api/models` 与 `/api/tts/voice_library` 都返回 `capabilities`）：
 
@@ -289,6 +289,7 @@ TTS 有两层入口：ImageHub 的本地 Qwen3-TTS 服务（内部 `127.0.0.1:55
 | indextts2 | ❌ | ❌ | ✅ emo_text + emo_alpha | ✅ voice_id |
 | indextts2-5 | ❌ | ❌ | ✅ emo_text + emo_alpha | ✅ voice_id |
 | breeze-tts | ❌ | ✅ instruction | ✅ instruction（direction） | ✅ voice_id + ref_text |
+| fish-s2-pro | ❌ | ❌ | ✅ 行内 [tag] | ✅ voice_id + ref_text |
 | moss / moss15 系列 | ❌ | ❌ | ❌ | ✅ voice_id |
 
 - 预置：只有 qwen3-tts，speaker 名单见 `/api/tts/voices` 或 voice_library 的 `capabilities.preset`；
