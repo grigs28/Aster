@@ -1,5 +1,9 @@
 ImageHub
 
+2026-12-08  v1.17.2 GPT-SoVITS 参考音频按解码结果校验（审查项）：
+- clone 用 ffmpeg 转 24k 单声道规范 WAV（-t 11 限长）后按实际帧数计时长，只存规范 WAV；
+- speak 把存储参考音频重新解码为临时规范 WAV，再按实际时长校验 3~10 秒；
+- 不再信任容器头 frames/samplerate，避免伪造头绕过限制。
 2026-12-08  v1.17.1 GPT-SoVITS 参考音频预检：speak 与 clone 都校验 3~10 秒，
 超范围直接 400（提示当前时长），不再走到 api_v2.py 才失败。
 2026-12-08  v1.17.0 新增 GPT-SoVITS V5（gpt-sovits）：

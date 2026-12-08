@@ -36,7 +36,8 @@ GPT-SoVITS 要求参考音频 **3~10 秒**：
 - 17.76s 的 NARRATOR 参考会被 400 拒绝：「参考音频在3~10秒范围外」；
 - 建议 VoiceHub 为 GPT-SoVITS 准备 3~10 秒短参考，并保证 `ref_text` 与音频完全一致；
 - 长音频需要裁出 3~10 秒并配对应文字稿；
-- worker 已加预检：clone 与 speak 超范围直接 400，提示当前时长。
+- worker 已加预检：clone 与 speak 超范围直接 400，提示当前时长；
+- 预检不信任容器头：ffmpeg 先转 24k 单声道规范 WAV（最多解码 11s），按实际帧数计时长；clone 只存规范 WAV。
 
 ## 四、字典能力
 

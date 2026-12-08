@@ -14,9 +14,11 @@ import re
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
+import wave
 
 REPO = "/opt/vLLM/GPT-SoVITS"
 sys.path.insert(0, REPO)
@@ -172,6 +174,29 @@ def _cleanup(path):
         pass
 
 
+def _canonical_ref(src_path):
+    """把任意上传音频解码成 24k 单声道 WAV（最多 11s），按实际解码结果算时长。
+    不信任容器头，避免伪造时长绕过 3~10 秒限制。"""
+    fd, out = tempfile.mkstemp(prefix="gsv_ref_", suffix=".wav")
+    os.close(fd)
+    try:
+        subprocess.run(
+            ["ffmpeg", "-nostdin", "-y", "-loglevel", "error",
+             "-protocol_whitelist", "file", "-i", src_path,
+             "-t", "11", "-ac", "1", "-ar", "24000", "-f", "wav", out],
+            check=True, timeout=60,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        with wave.open(out, "rb") as w:
+            sr = w.getframerate()
+            dur = w.getnframes() / float(sr) if sr else 0.0
+        if dur <= 0:
+            raise ValueError("empty audio")
+        return out, dur
+    except Exception:
+        _cleanup(out)
+        raise HTTPException(400, "无法解析音频文件")
+
+
 @app.post("/speak")
 def speak(req: SpeakReq):
     _active_inc()
@@ -193,14 +218,6 @@ def _speak_impl(req: SpeakReq):
         v = load_voice(req.voice_id)
     except ValueError as e:
         raise HTTPException(400, str(e))
-    try:
-        info = sf.info(v["ref_wav"])
-        ref_dur = info.frames / float(info.samplerate or 1)
-    except Exception:
-        raise HTTPException(400, "无法读取参考音频")
-    if ref_dur < 3 or ref_dur > 10:
-        raise HTTPException(
-            400, f"GPT-SoVITS 参考音频需 3~10 秒（当前 {ref_dur:.2f}s），请更换音色")
     prompt_text = (v.get("ref_text") or "").strip()[:2000]
     if not prompt_text:
         raise HTTPException(400, "GPT-SoVITS 需要参考音频的文字稿（ref_text）")
@@ -210,20 +227,28 @@ def _speak_impl(req: SpeakReq):
     if not math.isfinite(spd) or spd <= 0:
         raise HTTPException(400, "speed_factor 必须是大于 0 的有限数")
     spd = max(0.25, min(4.0, spd))
-    payload = {
-        "text": text, "text_lang": text_lang,
-        "ref_audio_path": v["ref_wav"], "prompt_text": prompt_text,
-        "prompt_lang": prompt_lang, "media_type": "wav",
-        "streaming_mode": False, "speed_factor": spd,
-        "seed": int(req.seed if req.seed is not None else -1),
-    }
-    if req.sample_steps and req.sample_steps > 0:
-        payload["sample_steps"] = max(1, min(64, int(req.sample_steps)))
-    with _lock:
-        t0 = time.time()
-        r = requests.post(f"http://127.0.0.1:{SRV_PORT}/tts", json=payload,
-                          timeout=1800)
-        dt = time.time() - t0
+    canon, ref_dur = _canonical_ref(v["ref_wav"])
+    try:
+        if ref_dur < 3 or ref_dur > 10:
+            raise HTTPException(
+                400,
+                f"GPT-SoVITS 参考音频需 3~10 秒（当前 {ref_dur:.2f}s），请更换音色")
+        payload = {
+            "text": text, "text_lang": text_lang,
+            "ref_audio_path": canon, "prompt_text": prompt_text,
+            "prompt_lang": prompt_lang, "media_type": "wav",
+            "streaming_mode": False, "speed_factor": spd,
+            "seed": int(req.seed if req.seed is not None else -1),
+        }
+        if req.sample_steps and req.sample_steps > 0:
+            payload["sample_steps"] = max(1, min(64, int(req.sample_steps)))
+        with _lock:
+            t0 = time.time()
+            r = requests.post(f"http://127.0.0.1:{SRV_PORT}/tts", json=payload,
+                              timeout=1800)
+            dt = time.time() - t0
+    finally:
+        _cleanup(canon)
     if r.status_code != 200:
         raise HTTPException(r.status_code, r.text[:400])
     data = r.content
@@ -252,22 +277,28 @@ async def clone(file: UploadFile = File(...),
                 ref_text: str = Form("", max_length=2000)):
     if not (ref_text or "").strip():
         raise HTTPException(400, "GPT-SoVITS 需要 ref_text（参考音频完整文字稿）")
-    data = await file.read()
+    data = await file.read(20 * 1024 * 1024 + 1)
     if len(data) > 20 * 1024 * 1024:
         raise HTTPException(400, "音频文件超过 20MB")
+    suffix = os.path.splitext(file.filename or "ref.wav")[1].lower()
+    if not re.fullmatch(r"\.[a-z0-9]{1,8}", suffix):
+        suffix = ".wav"
+    fd, tmp_in = tempfile.mkstemp(prefix="gsv_up_", suffix=suffix)
     try:
-        info = sf.info(io.BytesIO(data))
-        if info.frames <= 0 or info.samplerate <= 0:
-            raise ValueError
-        dur = info.frames / float(info.samplerate)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        canon, dur = _canonical_ref(tmp_in)
+    finally:
+        _cleanup(tmp_in)
+    try:
         if dur < 3 or dur > 10:
             raise HTTPException(
                 400, f"GPT-SoVITS 参考音频需 3~10 秒（当前 {dur:.2f}s）")
-    except HTTPException:
-        raise
-    except Exception:
-        raise HTTPException(400, "无法解析音频文件")
-    meta = save_voice(data, name=name, ref_text=ref_text, kind="clone")
+        with open(canon, "rb") as f:
+            wav_bytes = f.read()
+        meta = save_voice(wav_bytes, name=name, ref_text=ref_text, kind="clone")
+    finally:
+        _cleanup(canon)
     return {"ok": True, **meta}
 
 
