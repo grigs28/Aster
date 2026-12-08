@@ -285,7 +285,8 @@ TTS 的部署/调用能力见 `GET /api/models` 的 `capabilities` 字段；`/ap
 
 网关与图像调度共用 `queue_sched`（号牌队列、多数派切换、防抖），与图像模型互斥：
 图像请求到达时先调网关 `/api/drain` 让等待中的 TTS 请求让位并全卸其模型。
-接口与参数详见 `docs/TTS多模型API调用说明.md`，调度逻辑见 `docs/TTS调度逻辑说明.md`。
+接口与参数详见 `docs/TTS多模型API调用说明.md`，调度逻辑见 `docs/TTS调度逻辑说明.md`；
+GPT-SoVITS V5 接入与字典实测见 `docs/GPT-SoVITS-V5接入与字典测试-2026-12-08.md`。
 
 ---
 

@@ -68,6 +68,8 @@ RTF = 生成耗时 / 音频时长，越低越快。
 | gpt-sovits | ❌ | ❌ | ❌（仅语速） | ✅ voice_id + ref_text |
 | moss / moss15 系列 | ❌ | ❌ | ❌ | ✅ |
 
+GPT-SoVITS V5 的接入、参考音频限制与字典实测见 `docs/GPT-SoVITS-V5接入与字典测试-2026-12-08.md`；其发音控制为 `homophone_only`，需用 `tts_text` 传同音字。
+
 `design` 和 `style` 是两种不同能力：Qwen 的 `instruct` 是造音色（与 `voice_id` 互斥，同时传返回 400）；CosyVoice3 / IndexTTS2 的 `instruct` 是情绪/风格，可与 `voice_id` 同时使用。
 
 **Qwen 三个子模型的路由**（同一服务内同时驻留）：
