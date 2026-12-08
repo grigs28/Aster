@@ -40,6 +40,7 @@ PY_IDX = "/opt/vLLM/indextts-test/.venv/bin/python"
 PY_MOSS = "/opt/conda3/envs/moss-tts/bin/python"
 PY_BREEZE = "/opt/conda3/envs/qwen-tts/bin/python"
 PY_FISH = "/opt/vLLM/fish-speech/.venv/bin/python"
+PY_GSV = "/opt/vLLM/GPT-SoVITS/.venv/bin/python"
 SETTINGS_FILE = os.environ.get("IMAGEHUB_SETTINGS", "/opt/vLLM/imagehub/settings.json")
 
 WORKERS = {
@@ -69,6 +70,12 @@ WORKERS = {
         "desc": "Fish Audio S2 Pro 4.56B：80+ 语言，克隆 + 行内 tag 情绪控制；权重非商用",
         "srv_port": True,
     },
+    "gpt-sovits": {
+        "port": 5700, "py": PY_GSV,
+        "mod": "tts_multi.workers.gpt_sovits_worker",
+        "desc": "GPT-SoVITS V5：5 秒零样本克隆，中英日韩粤，语速控制；MIT 许可",
+        "srv_port": True,
+    },
     "moss": {
         "port": 5720, "py": PY_MOSS,
         "mod": "tts_multi.workers.moss_worker",
@@ -86,30 +93,6 @@ WORKERS = {
         "srv_port": True,
         "args": ["--model-id", "moss15",
                  "--gguf", "/opt/models/OpenMOSS/MOSS-TTS-Local-Transformer-v1.5-GGUF/moss-tts-local-v1.5-bf16.gguf"],
-    },
-    "moss15-q8": {
-        "port": 5960, "py": PY_MOSS,
-        "mod": "tts_multi.workers.moss_local_worker",
-        "desc": "MOSS-TTS-Local v1.5 4B GGUF q8_0（audio.cpp）：48kHz、31 语言、【官方包】",
-        "srv_port": True,
-        "args": ["--model-id", "moss15-q8",
-                 "--gguf", "/opt/models/OpenMOSS/MOSS-TTS-Local-Transformer-v1.5-GGUF/moss-tts-local-v1.5-q8_0.gguf"],
-    },
-    "moss15-q6": {
-        "port": 5970, "py": PY_MOSS,
-        "mod": "tts_multi.workers.moss_local_worker",
-        "desc": "MOSS-TTS-Local v1.5 4B GGUF q6_k（本地量化）：48kHz、31 语言",
-        "srv_port": True,
-        "args": ["--model-id", "moss15-q6",
-                 "--gguf", "/opt/models/OpenMOSS/MOSS-TTS-Local-Transformer-v1.5-GGUF/moss-tts-local-v1.5-q6_k.gguf"],
-    },
-    "moss15-q4": {
-        "port": 5980, "py": PY_MOSS,
-        "mod": "tts_multi.workers.moss_local_worker",
-        "desc": "MOSS-TTS-Local v1.5 4B GGUF q4_k（本地量化）：48kHz、31 语言",
-        "srv_port": True,
-        "args": ["--model-id", "moss15-q4",
-                 "--gguf", "/opt/models/OpenMOSS/MOSS-TTS-Local-Transformer-v1.5-GGUF/moss-tts-local-v1.5-q4_k.gguf"],
     },
     "moss15-8b": {
         "port": 5920, "py": PY_MOSS,
@@ -241,26 +224,21 @@ TIMEOUT = {"health": 5, "load": 900, "speak": 3600, "voices": 120, "train": 600}
 
 # 每个 worker 的显存需求（MiB 估算，含余量）
 MODEL_MEM = {"cosyvoice3": 6000, "indextts2": 11000, "indextts2-5": 9000,
-             "breeze-tts": 10000, "fish-s2-pro": 22000,
+             "breeze-tts": 10000, "fish-s2-pro": 22000, "gpt-sovits": 9000,
              "moss": 16000, "moss-vg": 17000, "moss15": 21000,
-             "moss15-8b": 14000, "moss15-q8": 21000, "moss15-q6": 21000,
-             "moss15-q4": 21000, "qwen3-tts": 18000}
+             "moss15-8b": 14000, "qwen3-tts": 18000}
 # 每卡 worker 上限（settings 的 workers 是每卡 worker 数；超出按上限截断）
 PER_CARD_MAX = {"cosyvoice3": 5, "indextts2": 2, "indextts2-5": 2,
-                "breeze-tts": 2, "fish-s2-pro": 1, "moss": 1,
+                "breeze-tts": 2, "fish-s2-pro": 1, "gpt-sovits": 3, "moss": 1,
                 "moss-vg": 1, "moss15": 1, "moss15-8b": 1,
-                "moss15-q8": 1, "moss15-q6": 1, "moss15-q4": 1,
                 "qwen3-tts": 1}
 # 单个 worker 的实测占用估算（用于多 worker 池的显存门控）
 WORKER_MEM = {"cosyvoice3": 4000, "indextts2": 8500, "indextts2-5": 8000,
-              "breeze-tts": 8000, "fish-s2-pro": 20000,
+              "breeze-tts": 8000, "fish-s2-pro": 20000, "gpt-sovits": 7000,
               "moss": 14500, "moss-vg": 16000, "moss15": 20000,
-              "moss15-8b": 14000, "moss15-q8": 20000, "moss15-q6": 20000,
-              "moss15-q4": 20000, "qwen3-tts": 18000}
+              "moss15-8b": 14000, "qwen3-tts": 18000}
 # 输出采样率（moss15 原生 48kHz 立体声，其余 24kHz；IndexTTS-2.5 为 22.05kHz）
-MODEL_SR = {"moss15": 48000, "moss15-q8": 48000,
-            "moss15-q6": 48000, "moss15-q4": 48000,
-            "indextts2-5": 22050, "fish-s2-pro": 44100}
+MODEL_SR = {"moss15": 48000, "indextts2-5": 22050, "fish-s2-pro": 44100, "gpt-sovits": 48000}
 API_PORT = 5576          # 对外统一入口（main 启动参数覆盖）
 
 

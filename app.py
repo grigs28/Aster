@@ -45,7 +45,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.16.9"         # ImageHub 版本号（1.16.9：S2-Pro 请求参数钳制）
+APP_VERSION = "1.16.10"        # ImageHub 版本号（1.16.10：移除 MOSS-TTS-1.5 Q8/Q6/Q4）
 APP_BUILD = "2026-12-01"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -119,16 +119,15 @@ _DEF_SETTINGS = {"backend": "direct", "gate": False, "clocks": False,
                  "tts_fallback": "", "img_fallback": ""}
 
 TTS_MULTI_MODELS = ("cosyvoice3", "indextts2", "indextts2-5", "breeze-tts",
-                    "fish-s2-pro", "moss", "moss15", "moss15-8b",
-                    "moss15-q8", "moss15-q6", "moss15-q4")
+                    "fish-s2-pro", "gpt-sovits", "moss", "moss15",
+                    "moss15-8b")
 # audio.cpp 运行时只能用单卡：每个实例固定 1 卡，多卡 = 多实例（worker 数）
-AUDIO_CPP_MODELS = ("moss15", "moss15-8b", "moss15-q8", "moss15-q6", "moss15-q4")
+AUDIO_CPP_MODELS = ("moss15", "moss15-8b")
 TTS_CFG_MODELS = ("qwen3-tts", "moss-vg") + TTS_MULTI_MODELS
 # TTS 每卡 worker 上限（worker 数按「每卡」存储；audio.cpp 固定 1）
 TTS_PER_CARD_MAX = {"qwen3-tts": 1, "cosyvoice3": 5, "indextts2": 2,
-                    "indextts2-5": 2, "breeze-tts": 2, "fish-s2-pro": 1,
+                    "indextts2-5": 2, "breeze-tts": 2, "fish-s2-pro": 1, "gpt-sovits": 3,
                     "moss": 1, "moss-vg": 1, "moss15": 1,
-                    "moss15-q8": 1, "moss15-q6": 1, "moss15-q4": 1,
                     "moss15-8b": 1}
 IMG_MODELS = ("qwen", "zimage", "moss", "edit", "h3")
 
@@ -4514,16 +4513,12 @@ TTS_MODEL_INFO = {
                    "Breeze TTS 2 3B：中英，音色设计/克隆/方向（情绪语速），流式低延迟；权重非商用"),
     "fish-s2-pro": ("Fish Audio S2 Pro",
                     "Fish Audio S2 Pro 4.56B：80+ 语言，克隆 + 行内 tag 情绪控制；权重非商用"),
+    "gpt-sovits": ("GPT-SoVITS V5",
+                   "GPT-SoVITS V5：5 秒零样本克隆，中英日韩粤，语速控制；MIT 许可"),
     "moss": ("MOSS-TTS", "MOSS-TTS-Local 1.7B（OpenMOSS）：长文本稳定，支持克隆"),
     "moss-vg": ("MOSS-VG", "MOSS-VoiceGenerator：按文字描述设计音色"),
     "moss15": ("MOSS-TTS v1.5 BF16", "MOSS-TTS-Local v1.5 4B GGUF bf16（audio.cpp）："
                                       "48kHz、31 语言、[pause] 停顿控制"),
-    "moss15-q8": ("MOSS-TTS v1.5 Q8", "MOSS-TTS-Local v1.5 4B GGUF q8_0（官方包）："
-                                       "48kHz、31 语言"),
-    "moss15-q6": ("MOSS-TTS v1.5 Q6", "MOSS-TTS-Local v1.5 4B GGUF q6_k（本地量化）："
-                                       "48kHz、31 语言"),
-    "moss15-q4": ("MOSS-TTS v1.5 Q4", "MOSS-TTS-Local v1.5 4B GGUF q4_k（本地量化）："
-                                       "48kHz、31 语言"),
     "moss15-8b": ("MOSS-TTS v1.5 8B", "MOSS-TTS-v1.5 8B GGUF q8_0（audio.cpp）："
                                       "中英克隆，RTF 约 0.4"),
 }
@@ -4536,19 +4531,17 @@ TTS_MODEL_CAPS = {
     "indextts2-5": {"preset": False, "clone": True, "design": False, "style": True},
     "breeze-tts": {"preset": False, "clone": True, "design": True, "style": True},
     "fish-s2-pro": {"preset": False, "clone": True, "design": False, "style": True},
+    "gpt-sovits": {"preset": False, "clone": True, "design": False, "style": False},
     "moss": {"preset": False, "clone": True, "design": False, "style": False},
     "moss-vg": {"preset": False, "clone": True, "design": True, "style": False},
     "moss15": {"preset": False, "clone": True, "design": False, "style": False},
-    "moss15-q8": {"preset": False, "clone": True, "design": False, "style": False},
-    "moss15-q6": {"preset": False, "clone": True, "design": False, "style": False},
-    "moss15-q4": {"preset": False, "clone": True, "design": False, "style": False},
     "moss15-8b": {"preset": False, "clone": True, "design": False, "style": False},
 }
 # 可接收 voice_id（克隆/设计音色）的网关模型（qwen3-tts 走本地服务，单独处理）
 _GATEWAY_VOICE_MODELS = ("cosyvoice3", "indextts2", "indextts2-5",
-                         "breeze-tts", "fish-s2-pro", "moss", "moss-vg",
-                         "moss15", "moss15-8b", "moss15-q8",
-                         "moss15-q6", "moss15-q4")
+                         "breeze-tts", "fish-s2-pro", "gpt-sovits", "moss",
+                         "moss-vg", "moss15", "moss15-8b",
+                         )
 
 
 def _tts_model_enabled(m):

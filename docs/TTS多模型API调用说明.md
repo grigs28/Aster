@@ -18,9 +18,6 @@
             ├── moss       worker :5720  (conda: moss-tts)
             ├── moss-vg    worker :5800  (conda: moss-tts，文字描述设计音色)
             ├── moss15     worker :5900  (转发 audio.cpp server :5901，Local v1.5 GGUF bf16)
-            ├── moss15-q8  worker :5960  (q8_0)
-            ├── moss15-q6  worker :5970  (q6_k，本地量化)
-            ├── moss15-q4  worker :5980  (q4_k，本地量化)
             └── moss15-8b  worker :5920  (转发 audio.cpp server :5921，8B GGUF q8_0)
 ```
 
@@ -50,9 +47,6 @@ moss15 系列由 worker 管理常驻 `audiocpp_server`（/opt/vLLM/audiocpp，CU
 | **moss** | 1.7B | 13.4G | 1.314 | 1.393 | 1367s | 1 个 |
 | **moss-vg** | 1.7B | 21.2G | — | — | — | 1 个（独占） |
 | **moss15** | 4B bf16（官方包） | 约 20G | 0.417（短句稳态） | — | — | 1 个（audio.cpp，每卡 1） |
-| **moss15-q8** | 4B q8_0（官方包） | 约 20G | — | — | — | 1 个（audio.cpp，每卡 1） |
-| **moss15-q6** | 4B q6_k（本地量化） | 约 21G | — | — | — | 1 个（audio.cpp，每卡 1） |
-| **moss15-q4** | 4B q4_k（本地量化） | 约 20G | — | — | — | 1 个（audio.cpp，每卡 1） |
 | **moss15-8b** | 8B q8_0 | 13.2G | 0.319（短句稳态） | — | — | 1 个 |
 | qwen3-tts（现用） | 1.7B×3 | 12.4G | — | 1.180 | 1158s | 1 个 |
 
@@ -411,7 +405,7 @@ systemctl start tts-multi-cleanup.service   # 手动触发
 ```
 
 - `workers` 存**每卡** worker 数；网关启动实例数 = `len(gpus) × workers`；
-- 网关按此配置启动 worker 池：cosyvoice3 从 5580、indextts2 从 5650、indextts2-5 从 5660、breeze-tts 从 5680、fish-s2-pro 从 5690（stride 2，内置 API server 5691）、moss 从 5720、moss-vg 从 5800、moss15 从 5900（stride 2）、moss15-q8 5960、q6 5970、q4 5980、moss15-8b 5920、qwen3-tts 5940；
+- 网关按此配置启动 worker 池：cosyvoice3 从 5580、indextts2 从 5650、indextts2-5 从 5660、breeze-tts 从 5680、fish-s2-pro 从 5690（stride 2，内置 API server 5691）、moss 从 5720、moss-vg 从 5800、moss15 从 5900（stride 2）、moss15-8b 5920、qwen3-tts 5940；
 - 每个 worker 通过 `CUDA_VISIBLE_DEVICES` 绑定一张卡；
 - 请求派活「谁空谁接」：读各 worker `/health` 的 `active`，优先空闲，全忙选最闲、平票轮询；
 - Qwen3-TTS 仍用 `tts_gpu_workers`（ImageHub 自管），新 UI 同步维护。

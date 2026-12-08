@@ -277,9 +277,6 @@ CPU 推理，不占显存。
 | `moss` | MOSS-TTS-Local 1.7B | 24k | 克隆 | 长文本稳定（13.4G） |
 | `moss-vg` | MOSS-VoiceGenerator 1.7B | 24k | 设计 / 克隆 | 文字描述生成音色（设计层） |
 | `moss15` | MOSS-TTS-Local v1.5 4B GGUF bf16 | **48k 立体声** | 克隆 | 官方包；31 语言、`[pause 3.2s]`（约 20G，每卡 1 个） |
-| `moss15-q8` | MOSS-TTS-Local v1.5 4B GGUF q8_0 | 48k | 克隆 | 官方包，磁盘 7.0G |
-| `moss15-q6` | MOSS-TTS-Local v1.5 4B GGUF q6_k | 48k | 克隆 | 本地量化，磁盘 5.6G |
-| `moss15-q4` | MOSS-TTS-Local v1.5 4B GGUF q4_k | 48k | 克隆 | 本地量化，磁盘 4.1G |
 | `moss15-8b` | MOSS-TTS v1.5 8B GGUF q8_0 | 24k | 克隆 | 中英克隆（13.2G，RTF 0.32） |
 
 TTS 的部署/调用能力见 `GET /api/models` 的 `capabilities` 字段；`/api/models` 只列出设置页启用的模型。

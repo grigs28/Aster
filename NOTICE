@@ -1,5 +1,9 @@
 ImageHub
 
+2026-12-08  v1.16.10 移除 MOSS-TTS-1.5 Q8/Q6/Q4：
+- 删除设置页三行、网关 WORKERS/显存常量、BFF 模型表与能力表；
+- 删除权重 moss-tts-local-v1.5-q8_0/q6_k/q4_k.gguf（保留 bf16 与 8B）；
+- 旧的 settings.json 条目在下次保存设置时自动清除。
 2026-12-08  v1.16.9 S2-Pro worker 请求参数边界（审查项）：
 - SpeakReq.text 限制 20000 字，instruct 2000、voice_id 128 等字段加 max_length；
 - max_new_tokens 钳制到官方上限 1500，避免请求方放大解码预算绕过生成上限。
