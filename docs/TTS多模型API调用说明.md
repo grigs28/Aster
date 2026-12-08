@@ -314,6 +314,7 @@ VoxCPM2 用「文本开头的括号描述」表达设计和风格，网关的 `i
 - 输出 **48kHz**，参考音频由 worker 规范化为 16kHz 单声道（≤60 秒）；
 - 单次文本建议 ≤5000 字，更长请分段；
 - `cfg_value` 默认 2.0，`inference_timesteps` 默认 10；
+- 有 `instruct` 时 worker 强制走 reference-only 可控克隆；极致克隆（prompt + 转写）只在无 `instruct` 时使用，避免把括号描述当正文读出来；
 - 实测 3090：加载 10.9s、单实例峰值约 5.65GB、RTF 0.79~0.88；2 个/卡。
 
 ### 3.7 音色列表 / 删除

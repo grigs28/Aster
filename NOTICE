@@ -1,5 +1,9 @@
 ImageHub
 
+2026-12-08  v1.18.1 VoxCPM2 风格模式修复：
+- 有 instruct 时强制走 reference-only 可控克隆，不再同时使用 prompt 续写；
+- 修复 prompt 续写模式把括号描述当正文、导致读出描述或乱码的问题；
+- 无 instruct 时仍使用 prompt + reference 的极致克隆。
 2026-12-08  v1.18.0 接入 VoxCPM2（voxcpm2）：
 - 2B / Apache-2.0 / 48kHz；30 语言 + 9 种中文方言；
 - 能力：音色设计（描述前缀）、克隆（参考音频）、可控克隆（voice_id + instruct）、极致克隆（ref_text）；

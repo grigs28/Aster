@@ -175,10 +175,14 @@ def _render(text, voice, instruct, cfg, steps, seed, out):
     if voice:
         ref = voice["ref_wav"]
         ref_text = (voice.get("ref_text") or "").strip()
-        if ref_text:
+        if ref_text and not (instruct or "").strip():
+            # 无风格指令时走极致克隆：prompt 续写 + reference 音色，
+            # 保真度最高。
             kwargs.update(prompt_wav_path=ref, prompt_text=ref_text,
                           reference_wav_path=ref)
         else:
+            # 有 instruct 时必须走 reference-only 可控克隆；prompt 续写
+            # 模式会把括号描述当正文续写，导致读出描述/乱码。
             kwargs.update(reference_wav_path=ref)
     _seed_all(seed)
     wav = model.generate(**kwargs)
