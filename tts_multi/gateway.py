@@ -109,6 +109,7 @@ WORKERS = {
 # 能力表：各模型现有能力，决定入口是否可用（不改变原有 speaker 调用）
 PRESET_CAPABLE = {"qwen3-tts"}                 # 内置预置音色（CustomVoice）
 CLONE_CAPABLE = set(WORKERS)                   # 参考音频克隆（voice_id）
+STYLE_CAPABLE = {"cosyvoice3", "indextts2"}    # instruct 作为情绪/风格指令
 
 app = FastAPI(title="TTS Multi Gateway")
 GATEWAY_KEY = os.environ.get("TTS_GATEWAY_KEY", "").strip()
@@ -985,7 +986,8 @@ def models():
             "design": m in DESIGN_CAPABLE,                 # 兼容旧字段
             "capabilities": {"preset": m in PRESET_CAPABLE,
                              "clone": m in CLONE_CAPABLE,
-                             "design": m in DESIGN_CAPABLE},
+                             "design": m in DESIGN_CAPABLE,
+                             "style": m in STYLE_CAPABLE},
             "sample_rate": MODEL_SR.get(m, 24000),         # 输出采样率
             "configured": len(pool),
             "running": len(alive),
@@ -1072,6 +1074,13 @@ def speak(req: dict):
         raise HTTPException(400, f"model 必须是 {list(WORKERS)}")
     if not _pool(model):
         raise HTTPException(409, f"{model} 未配置并发数（settings.json tts_models）")
+    # Qwen 的 instruct 是 VoiceDesign（造新音色），与 voice_id 克隆互斥；
+    # 其他模型（cosyvoice3/indextts2）的 instruct 是情绪/风格，允许与 voice_id 同时使用。
+    if model == "qwen3-tts" and (req.get("voice_id") or "").strip() \
+            and (req.get("instruct") or "").strip():
+        raise HTTPException(
+            400, "qwen3-tts: voice_id（克隆）与 instruct（VoiceDesign 造音色）"
+                 "不能同时使用；要克隆请去掉 instruct，要设计请去掉 voice_id")
     text = req.get("text")
     if not isinstance(text, str):
         raise HTTPException(400, "text 必须是字符串")   # 校验在拿号牌之前

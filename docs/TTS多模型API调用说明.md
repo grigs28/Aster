@@ -54,12 +54,25 @@ RTF = 生成耗时 / 音频时长，越低越快。
 
 **能力矩阵**（`/api/models` 与 `/api/tts/voice_library` 返回 `capabilities`）：
 
-| 模型 | 预置 preset | 设计 design | 克隆 clone |
-|---|---|---|---|
-| qwen3-tts | ✅ 9 个 speaker | ✅ | ✅ |
-| cosyvoice3 | ❌ | ✅ | ✅ |
-| moss-vg | ❌ | ✅ | ✅ |
-| indextts2 / moss / moss15 系列 | ❌ | ❌ | ✅ |
+| 模型 | 预置 preset | 设计 design（造音色） | 风格 style（情绪/语气） | 克隆 clone |
+|---|---|---|---|---|
+| qwen3-tts | ✅ 9 个 speaker | ✅ VoiceDesign | ❌ | ✅ |
+| cosyvoice3 | ❌ | ✅ instruct 设计 | ✅ instruct2 | ✅ |
+| moss-vg | ❌ | ✅ 音色描述 | ❌ | ✅ |
+| indextts2 | ❌ | ❌ | ✅ emo_text + emo_alpha | ✅ |
+| moss / moss15 系列 | ❌ | ❌ | ❌ | ✅ |
+
+`design` 和 `style` 是两种不同能力：Qwen 的 `instruct` 是造音色（与 `voice_id` 互斥，同时传返回 400）；CosyVoice3 / IndexTTS2 的 `instruct` 是情绪/风格，可与 `voice_id` 同时使用。
+
+**Qwen 三个子模型的路由**（同一服务内同时驻留）：
+
+| 请求字段 | 子模型 |
+|---|---|
+| `speaker`（无 instruct/voice_id） | CustomVoice 预置 |
+| `instruct`（无 voice_id） | VoiceDesign 造音色 |
+| `voice_id`（无 instruct） | Base 克隆 |
+| `voice_id` + `instruct` | 400（互斥） |
+| `speaker` + voice_id/instruct | speaker 忽略 |
 
 ## 3. 接口
 
@@ -158,7 +171,7 @@ curl -X POST http://127.0.0.1:5576/api/speak \
 | `language` | `auto` / `chinese` / `english` / `French` 等 | 全部 |
 | `voice_id` | 克隆音色 ID（/api/voices/clone 返回） | 全部 clone=true 模型（含 qwen3-tts） |
 | `speaker` | 预置音色（CustomVoice） | qwen3-tts；名单见 `/api/models` 的 capabilities.preset |
-| `instruct` | 设计/风格指令 | qwen3-tts（VoiceDesign）、cosyvoice3（instruct2）、indextts2（emo_text）、moss-vg（音色描述） |
+| `instruct` | 设计/风格指令：qwen3-tts 为 VoiceDesign（造新音色，与 voice_id 互斥，同时传返回 400）；cosyvoice3/indextts2 为风格/情绪，可与 voice_id 同用 | 见能力表 |
 | `speed` | 语速 | cosyvoice3 |
 | `emo_audio` | 情感参考音频路径 | indextts2 |
 | `emo_alpha` | 情感强度 0~1 | indextts2 |

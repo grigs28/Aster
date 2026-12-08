@@ -45,7 +45,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.16.3"         # ImageHub 版本号（1.16.3：TTS 能力入口与预置音色 tab）
+APP_VERSION = "1.16.4"         # ImageHub 版本号（1.16.4：能力拆分 design/style，Qwen 克隆/设计互斥）
 APP_BUILD = "2026-12-01"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -4519,18 +4519,18 @@ TTS_MODEL_INFO = {
                                       "中英克隆，RTF 约 0.4"),
 }
 TTS_MODEL_LABELS = {k: v[0] for k, v in TTS_MODEL_INFO.items()}
-# 各模型现有能力：决定「预置 / 设计 / 克隆」入口是否可用
+# 各模型现有能力：design=造音色（描述生成新音色），style=情绪/风格指令
 TTS_MODEL_CAPS = {
-    "qwen3-tts": {"preset": True, "clone": True, "design": True},
-    "cosyvoice3": {"preset": False, "clone": True, "design": True},
-    "indextts2": {"preset": False, "clone": True, "design": False},
-    "moss": {"preset": False, "clone": True, "design": False},
-    "moss-vg": {"preset": False, "clone": True, "design": True},
-    "moss15": {"preset": False, "clone": True, "design": False},
-    "moss15-q8": {"preset": False, "clone": True, "design": False},
-    "moss15-q6": {"preset": False, "clone": True, "design": False},
-    "moss15-q4": {"preset": False, "clone": True, "design": False},
-    "moss15-8b": {"preset": False, "clone": True, "design": False},
+    "qwen3-tts": {"preset": True, "clone": True, "design": True, "style": False},
+    "cosyvoice3": {"preset": False, "clone": True, "design": True, "style": True},
+    "indextts2": {"preset": False, "clone": True, "design": False, "style": True},
+    "moss": {"preset": False, "clone": True, "design": False, "style": False},
+    "moss-vg": {"preset": False, "clone": True, "design": True, "style": False},
+    "moss15": {"preset": False, "clone": True, "design": False, "style": False},
+    "moss15-q8": {"preset": False, "clone": True, "design": False, "style": False},
+    "moss15-q6": {"preset": False, "clone": True, "design": False, "style": False},
+    "moss15-q4": {"preset": False, "clone": True, "design": False, "style": False},
+    "moss15-8b": {"preset": False, "clone": True, "design": False, "style": False},
 }
 # 可接收 voice_id（克隆/设计音色）的网关模型（qwen3-tts 走本地服务，单独处理）
 _GATEWAY_VOICE_MODELS = ("cosyvoice3", "indextts2", "moss", "moss-vg",
@@ -4791,6 +4791,7 @@ def api_tts_voice_library(request: Request, apikey: Optional[str] = None):
                 "preset": preset_names if c.get("preset") else [],
                 "clone": bool(c.get("clone")),
                 "design": bool(c.get("design")),
+                "style": bool(c.get("style")),
             },
         })
     return {"models": models_out, "voices": voices}

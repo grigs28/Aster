@@ -112,10 +112,15 @@ def speak(req: SpeakReq):
 
 def _speak_impl(req: SpeakReq):
     vid = (req.voice_id or "").strip()
+    ins = (req.instruct or "").strip()
+    if vid and ins:
+        raise HTTPException(
+            400, "qwen3-tts: voice_id（克隆）与 instruct（VoiceDesign 造音色）"
+                 "不能同时使用；要克隆请去掉 instruct，要设计请去掉 voice_id")
     if vid:
         return _clone_speak(req, vid)      # voice_id → 克隆（Base 子模型）
     # 原 speaker 调用保持不变：instruct → 设计，否则 → 预置 CustomVoice
-    variant = "design" if (req.instruct or "").strip() else "custom"
+    variant = "design" if ins else "custom"
     speaker = (req.speaker or "Vivian").strip()
     payload = {"variant": variant, "text": req.text,
                "language": req.language if req.language != "auto" else "Auto",

@@ -281,16 +281,31 @@ TTS 有两层入口：ImageHub 的本地 Qwen3-TTS 服务（内部 `127.0.0.1:55
 
 **能力矩阵**（`/api/models` 与 `/api/tts/voice_library` 都返回 `capabilities`）：
 
-| 模型 | 预置 preset | 设计 design | 克隆 clone |
-|---|---|---|---|
-| qwen3-tts | ✅ CustomVoice 9 个 speaker | ✅ VoiceDesign | ✅ Base |
-| cosyvoice3 | ❌ | ✅ instruct | ✅ voice_id |
-| moss-vg | ❌ | ✅ instruct | ✅ voice_id |
-| indextts2 / moss / moss15 系列 | ❌ | ❌ | ✅ voice_id |
+| 模型 | 预置 preset | 设计 design（造音色） | 风格 style（情绪/语气） | 克隆 clone |
+|---|---|---|---|---|
+| qwen3-tts | ✅ CustomVoice 9 个 speaker | ✅ VoiceDesign | ❌ | ✅ Base |
+| cosyvoice3 | ❌ | ✅ instruct 设计 | ✅ instruct2 | ✅ voice_id |
+| moss-vg | ❌ | ✅ 音色描述 | ❌ | ✅ voice_id |
+| indextts2 | ❌ | ❌ | ✅ emo_text + emo_alpha | ✅ voice_id |
+| moss / moss15 系列 | ❌ | ❌ | ❌ | ✅ voice_id |
 
 - 预置：只有 qwen3-tts，speaker 名单见 `/api/tts/voices` 或 voice_library 的 `capabilities.preset`；
-- 设计：qwen3-tts / cosyvoice3 / moss-vg；
-- 克隆：所有已启用模型，先用 `voice_id` 注册参考音频，再按 `voice_id` 合成。
+- `design` = 按描述生成新音色；`style` = 给已有音色加情绪/语气，是两种不同能力；
+- 克隆：所有已启用模型，先用 `voice_id` 注册参考音频，再按 `voice_id` 合成；
+- Qwen 的 `instruct` 属于 design，和 `voice_id` 互斥，同时传返回 400；CosyVoice3 / IndexTTS2 的 `instruct` 属于 style，可与 `voice_id` 同时使用。
+
+**Qwen 三个子模型怎么选**（同一服务内同时驻留，不是三个可独立加载的模型）：
+
+| 请求字段 | 实际使用的子模型 |
+|---|---|
+| `speaker`（无 `instruct`/`voice_id`） | CustomVoice（9 个预置音色） |
+| `instruct`（无 `voice_id`） | VoiceDesign（按描述造新音色） |
+| `voice_id`（无 `instruct`） | Base（参考音频克隆） |
+| `voice_id` + `instruct` | **400**：克隆与设计互斥，不会静默丢弃其中一个 |
+| `speaker` + `voice_id` 或 `instruct` | `speaker` 被忽略（以克隆/设计为准） |
+
+- 三个子模型随 Qwen 服务一起加载，三种入口随时可调用；
+- 单个请求只会走其中一个子模型；多个请求可在不同 worker 上并行（每个 worker 内部仍串行推理）。
 
 ### 鉴权
 

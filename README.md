@@ -98,12 +98,17 @@ CPU 推理，不占显存。
 - **派活「谁空谁接」**：网关读 worker `/health` 的 `active`，优先选空闲 worker，全忙选最闲、平票轮询；不再把新请求塞进正在跑长任务的 worker。
 - **能力入口**：`/api/models`、`/api/tts/voice_library` 增加 `capabilities {preset, clone, design}`，前端设计/克隆模型列表和「预置音色」tab 由能力驱动。
 
-| 模型 | 预置 | 设计 | 克隆 |
-|---|---|---|---|
-| qwen3-tts | ✅ CustomVoice 9 个 speaker | ✅ VoiceDesign | ✅ Base |
-| cosyvoice3 | ❌ | ✅ instruct | ✅ voice_id |
-| moss-vg | ❌ | ✅ instruct | ✅ voice_id |
-| indextts2 / moss / moss15 系列 | ❌ | ❌ | ✅ voice_id |
+| 模型 | 预置 | 设计（造音色） | 风格/情绪 | 克隆 |
+|---|---|---|---|---|
+| qwen3-tts | ✅ CustomVoice 9 个 speaker | ✅ VoiceDesign | ❌ | ✅ Base |
+| cosyvoice3 | ❌ | ✅ instruct 设计 | ✅ instruct2 | ✅ voice_id |
+| moss-vg | ❌ | ✅ 音色描述 | ❌ | ✅ voice_id |
+| indextts2 | ❌ | ❌ | ✅ emo_text + emo_alpha | ✅ voice_id |
+| moss / moss15 系列 | ❌ | ❌ | ❌ | ✅ voice_id |
+
+- `design` = 按描述生成新音色；`style` = 给已有音色加情绪/语气，两者是不同能力；
+- Qwen 的 `instruct` 属于 design，和 `voice_id` 互斥，同时传返回 400；CosyVoice3 / IndexTTS2 的 `instruct` 属于 style，可与 `voice_id` 同时使用。
+- Qwen 的 CustomVoice / VoiceDesign / Base 三个子模型同时驻留，分别由 `speaker` / `instruct` / `voice_id` 选择入口；单个请求只走其中一个，多请求可在不同 worker 上并行。
 
 - 新增「预置音色」tab：qwen3-tts 的 9 个 speaker 多选，走 `/api/tts/synth_job`，结果进语音库。
 - 网关 `/api/speak` 支持 qwen3-tts 的 `voice_id` 克隆（取 BFF 音色库参考音频走本地克隆）；原有 `speaker` / `instruct` 调用不变。

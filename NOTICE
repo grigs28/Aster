@@ -1,5 +1,11 @@
 ImageHub
 
+2026-12-08  v1.16.4 TTS 能力拆分 design / style，Qwen 克隆与设计互斥：
+- capabilities 新增 style（情绪/语气）：cosyvoice3、indextts2 为 true；
+  design 保留为「按描述生成新音色」：qwen3-tts、cosyvoice3、moss-vg；
+- qwen3-tts 的 instruct 属于 design，与 voice_id 克隆互斥；网关 /api/speak 与
+  qwen 代理同时校验，二者同时传返回 400，不再静默丢弃其中一个；
+- cosyvoice3 / indextts2 的 instruct 属于 style，仍可与 voice_id 同时使用。
 2026-12-07  v1.16.3 TTS 按各模型现有能力暴露入口，保持原 speaker 调用不变：
 - 新增能力表：预置（仅 qwen3-tts）、设计（qwen3-tts/cosyvoice3/moss-vg）、
   克隆（全部已启用模型）；voice_library 的 models 增加 capabilities，前端设计/克隆
