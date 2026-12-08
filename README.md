@@ -599,6 +599,7 @@ curl -X POST https://<IP>:5569/v1/audio/speech \
 | `POST /api/tts/clone` | multipart：`ref_audio`、`text`、`language`、`ref_text?`、`x_vector_only_mode?` |
 | `POST /api/tts/voices/clone` | 注册克隆音色：`ref_audio`、`name`、`ref_text?` → `voice_id` |
 | `GET /api/tts/voice_library` | 全部音色 + 每个音色支持的模型；models 带 `capabilities {preset, clone, design}` |
+| `GET /api/pronunciation/capabilities` | 网关各模型的发音控制模式（inline_annotation / mixed_pinyin / homophone_only） |
 | `POST /api/tts/synth_job` | 按 `items[{model,kind,voice_id|speaker}]` 异步合成（预置/克隆/设计） |
 | `GET /api/tts/status` | TTS 状态（`loading/ready/error`、active/pending、图像侧状态） |
 | `GET /api/tts/voices` | 预设音色和支持语言 |

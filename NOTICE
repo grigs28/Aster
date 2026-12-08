@@ -1,5 +1,11 @@
 ImageHub
 
+2026-12-08  v1.16.12 网关支持发音控制协议（词典由 VoiceHub 维护）：
+- /api/speak 支持 tts_text（按模型取文本）与 pronunciations 列表；
+- 按模型能力转换：indextts2-5 <字|PINYIN>、indextts2 大写拼音替换、
+  moss15/moss15-8b 小写带调拼音；其余模型 homophone_only 不改文本；
+- 新增 GET /api/pronunciation/capabilities；响应头 X-Pronunciation-Mode/Applied；
+- 限制 predictions 512 条、text 20000 字、单条 text/pinyin 长度。
 2026-12-08  v1.16.11 GPT-SoVITS worker 请求参数边界（审查项）：
 - speed_factor 校验有限且 >0，并钳制到 0.25~4.0；
 - 克隆表单 ref_text 限 2000 字、name 256，网关 /api/voices/clone 同步限制；

@@ -1085,6 +1085,13 @@ def speak(req: dict):
     text = req.get("text")
     if not isinstance(text, str):
         raise HTTPException(400, "text 必须是字符串")   # 校验在拿号牌之前
+    if len(text) > 20000:
+        raise HTTPException(400, "text 不能超过 20000 字")
+    pron_text, pron_mode, pron_applied = _pronounce(model, text, req)
+    body = dict(req)
+    body["text"] = pron_text
+    body.pop("tts_text", None)
+    body.pop("pronunciations", None)
     ticket = _sched.submit(model)          # 先拿号牌（满则 429，不落库）
     jid = None
     ok = False
@@ -1098,7 +1105,7 @@ def speak(req: dict):
         if w is None:
             raise HTTPException(503, f"{model} 无可用 worker")
         try:
-            r = requests.post(_url(w["port"], "/speak"), json=req,
+            r = requests.post(_url(w["port"], "/speak"), json=body,
                               timeout=TIMEOUT["speak"])
         except requests.Timeout:
             raise HTTPException(504, "推理超时")
@@ -1106,6 +1113,8 @@ def speak(req: dict):
             raise HTTPException(r.status_code, r.text)
         ok = True
         headers = {k: v for k, v in r.headers.items() if k.lower().startswith("x-")}
+        headers["X-Pronunciation-Mode"] = pron_mode
+        headers["X-Pronunciation-Applied"] = str(pron_applied)
         return Response(content=r.content, media_type="audio/wav", headers=headers)
     finally:
         # submit 之后的任何异常都不许让票悬空（未 ADMITTED 时 release 为 no-op）
@@ -1145,6 +1154,124 @@ def _tts_fallback():
 
 
 DESIGN_CAPABLE = {"cosyvoice3", "moss-vg", "qwen3-tts", "breeze-tts"}
+
+# 发音控制能力（网关只做协议转换，不维护词库）
+PRON_MODES = {
+    "indextts2-5": "inline_annotation",   # <字|PINYIN>
+    "indextts2": "mixed_pinyin",          # 拼音 token 替换
+    "moss15": "mixed_pinyin",             # 带声调拼音，小写+空格
+    "moss15-8b": "mixed_pinyin",
+    "cosyvoice3": "homophone_only",
+    "qwen3-tts": "homophone_only",
+    "breeze-tts": "homophone_only",
+    "fish-s2-pro": "homophone_only",
+    "gpt-sovits": "homophone_only",
+    "moss": "homophone_only",
+    "moss-vg": "homophone_only",
+}
+
+
+def _pinyin_tokens(raw):
+    """把 'hang2 zhang3' / 'HANG2' 拆成合法拼音 token；非法返回 []。"""
+    v = str(raw or "").strip()
+    if not v:
+        return []
+    out = []
+    for tok in re.split(r"\s+", v):
+        tok = tok.strip().upper()
+        if not re.fullmatch(r"[A-Z]+[1-5]?", tok):
+            return []
+        out.append(tok)
+    return out
+
+
+def _pron_positions(text, needle, occurrence):
+    """返回 needle 在 text 中的起始位置；occurrence 为 1 基，0 表示全部。"""
+    pos = []
+    start = 0
+    while True:
+        i = text.find(needle, start)
+        if i < 0:
+            break
+        pos.append(i)
+        start = i + max(1, len(needle))
+    if occurrence:
+        return [pos[occurrence - 1]] if 0 < occurrence <= len(pos) else []
+    return pos
+
+
+def _pronounce(model, text, req):
+    """按模型能力把 pronunciations / tts_text 转成实际送 TTS 的文本。"""
+    mapping = req.get("tts_text")
+    if isinstance(mapping, dict):
+        v = mapping.get(model)
+        if isinstance(v, str) and v.strip():
+            return v[:20000], "tts_text", 0
+    mode = PRON_MODES.get(model, "homophone_only")
+    entries = req.get("pronunciations")
+    if not isinstance(entries, list) or not entries or mode == "homophone_only":
+        return text, mode, 0
+    ann = {}
+    repl = []
+    applied = 0
+    for e in entries[:512]:
+        if not isinstance(e, dict):
+            continue
+        needle = str(e.get("text") or "")
+        if not needle or len(needle) > 32:
+            continue
+        toks = _pinyin_tokens(e.get("pinyin"))
+        if not toks:
+            continue
+        try:
+            occ = int(e.get("occurrence") or 0)
+        except (TypeError, ValueError):
+            occ = 0
+        if occ < 0 or occ > 10000:
+            continue
+        for pos in _pron_positions(text, needle, occ):
+            end = pos + len(needle)
+            if mode == "inline_annotation":
+                if len(toks) != len(needle):
+                    continue              # 仅支持逐字注音
+                if any((pos + i) in ann for i in range(len(needle))):
+                    continue
+                for i, tok in enumerate(toks):
+                    ann[pos + i] = tok
+                applied += 1
+            else:
+                if any(not (end <= s or pos >= e2) for s, e2, _ in repl):
+                    continue
+                joined = ("".join(toks) if model == "indextts2"
+                          else " ".join(t.lower() for t in toks) + " ")
+                repl.append((pos, end, joined))
+                applied += 1
+    if applied == 0:
+        return text, mode, 0
+    if mode == "inline_annotation":
+        out = []
+        for i, ch in enumerate(text):
+            out.append(f"<{ch}|{ann[i]}>" if i in ann else ch)
+        return "".join(out), mode, applied
+    out = []
+    i = 0
+    for pos, end, rep in sorted(repl):
+        if pos < i:
+            continue
+        out.append(text[i:pos])
+        out.append(rep)
+        i = end
+    out.append(text[i:])
+    return "".join(out), mode, applied
+
+
+@app.get("/api/pronunciation/capabilities",
+         dependencies=[Depends(require_key)])
+def pronunciation_capabilities():
+    """各启用模型的发音控制方式；VoiceHub 据此生成 tts_text。"""
+    return {m: PRON_MODES.get(m, "homophone_only")
+            for m in WORKERS if _pool(m)}
+
 
 
 def _do_design(target, req, requested):

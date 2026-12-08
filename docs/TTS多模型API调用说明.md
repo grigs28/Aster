@@ -181,6 +181,48 @@ curl -X POST http://127.0.0.1:5576/api/speak \
 | `max_text_tokens_per_segment` | 分段上限 | indextts2 |
 | `tokens` | 精确时长控制（预留） | moss |
 
+### 3.4.1 发音控制（发音词典由 VoiceHub 维护，网关只做转换）
+
+能力查询：
+
+```bash
+curl -H 'X-Api-Key: ih-...' http://127.0.0.1:5576/api/pronunciation/capabilities
+# {"indextts2-5":"inline_annotation","indextts2":"mixed_pinyin",
+#  "moss15":"mixed_pinyin","moss15-8b":"mixed_pinyin",
+#  "cosyvoice3":"homophone_only", ...}
+```
+
+`/api/speak` 新增两个可选字段，二选一：
+
+1. **`tts_text`（推荐）**：VoiceHub 直接给出每个模型要读的文本，网关按 `model` 取值：
+
+```json
+{"model":"indextts2-5","text":"银行行长来了。","voice_id":"v_xxx",
+ "tts_text":{"indextts2-5":"银<行|HANG2>行<长|ZHANG3>来了。",
+             "cosyvoice3":"银行航掌来了。"}}
+```
+
+2. **`pronunciations`**：网关按模型能力自动转换：
+
+```json
+{"model":"indextts2-5","text":"银行行长来了。","voice_id":"v_xxx",
+ "pronunciations":[
+   {"text":"行","pinyin":"HANG2","occurrence":1},
+   {"text":"行","pinyin":"HANG2","occurrence":2},
+   {"text":"长","pinyin":"ZHANG3"}]}
+```
+
+| 模型 | 模式 | 网关处理 |
+|---|---|---|
+| indextts2-5 | `inline_annotation` | 单字/词 → `<字|PINYIN>`，只标注命中的字 |
+| indextts2 | `mixed_pinyin` | 命中字词替换为大写拼音 token（`HANG2`），不追加原字 |
+| moss15 / moss15-8b | `mixed_pinyin` | 替换为小写带调拼音（`hang2 zhang3 `） |
+| cosyvoice3 / qwen3-tts / breeze-tts / fish-s2-pro / gpt-sovits / moss / moss-vg | `homophone_only` | 不改文本；同音字替换由 VoiceHub 负责，或直接用 `tts_text` |
+
+- `occurrence` 从 1 开始，省略表示文本中所有出现；
+- 限制：`pronunciations` 最多 512 条，单条 `text` ≤32 字、`pinyin` ≤64 字符；`text` ≤20000 字；
+- 响应头：`X-Pronunciation-Mode`（实际模式）、`X-Pronunciation-Applied`（生效条数）。
+
 预置音色示例（只有 qwen3-tts 有）：
 
 ```bash
