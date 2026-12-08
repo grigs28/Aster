@@ -1883,7 +1883,7 @@ function renderModelTable(d){
   }
   html += `<tr><td colspan="${gpuIdxs.length + 9}" style="border-top:2px solid #3a4560;padding:0"></td></tr>`;
   html += `<tr style="background:#1a2233"><td colspan="${gpuIdxs.length + 9}" style="padding:6px 10px;font-weight:600">TTS 运行
-    <span data-tip="worker 数＝每卡 worker 数；并发＝勾选卡数 × worker 数。卡数固定 1；audio.cpp 系列 worker 固定 1、不可调，其它模型可调（上限见各行）。勾选的卡只在该模型加载时生效，同一时间只加载一个 TTS 模型；TTS 与图像互斥。Breeze TTS 2.0 权重为非商用许可，仅限研究/非商用。带「拼」徽章的模型支持直接读拼音：IndexTTS-2.5 &lt;字|PINYIN&gt;、IndexTTS-2 大写 token、MOSS15 小写带调；其它模型请用同音字 tts_text" style="font-weight:400;color:#a9b3c6;font-size:13px;margin-left:8px;cursor:help">ⓘ 说明</span></td></tr>`;
+    <span data-tip="worker 数＝每卡 worker 数；并发＝勾选卡数 × worker 数。卡数固定 1；audio.cpp 系列 worker 固定 1、不可调，其它模型可调（上限见各行）。勾选的卡只在该模型加载时生效，同一时间只加载一个 TTS 模型；TTS 与图像互斥。Breeze TTS 2.0 权重为非商用许可，仅限研究/非商用。带「拼」徽章的模型支持直接读拼音：IndexTTS-2.5 &lt;字|PINYIN&gt;、IndexTTS-2 大写 token、MOSS15 小写带调、Fish S2 Pro 音素标签、VoxCPM2 {拼音}；其它模型请用同音字 tts_text" style="font-weight:400;color:#a9b3c6;font-size:13px;margin-left:8px;cursor:help">ⓘ 说明</span></td></tr>`;
   for(const [m, name, tip, canD, sr] of ttsRows){
     if(m === "qwen3-tts"){
       const qcfg = tm[m] || {};
@@ -2867,6 +2867,8 @@ const TTS_PRON = {
   "indextts2": "大写拼音 token：如 HENG4ZAO1",
   "moss15": "小写带调拼音：如 heng4 zao1",
   "moss15-8b": "小写带调拼音：如 heng4 zao1",
+  "fish-s2-pro": "拼音音素：&lt;|phoneme_start|&gt;hang2&lt;|phoneme_end|&gt;",
+  "voxcpm2": "拼音替换：{hang2}（会替换原字）",
 };
 function pronBadge(id){
   const tip = TTS_PRON[id];

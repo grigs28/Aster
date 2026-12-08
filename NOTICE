@@ -1,5 +1,12 @@
 ImageHub
 
+2026-12-08  v1.18.3 Fish S2 Pro / VoxCPM2 拼音支持：
+- Fish S2 Pro 新增 fish_phoneme 模式：命中字替换为
+  <|phoneme_start|>hang2<|phoneme_end|>；
+- VoxCPM2 新增 brace_pinyin 模式：命中字替换为 {hang2}；
+- 两者纳入「拼」徽章；实测“银行行长”可正确读作 yin2 hang2 hang2 zhang3；
+- CosyVoice3 官方仓库虽有拼音 token，但当前 2512 权重实测不生效，暂不纳入；
+  Qwen3-TTS 官方博客称可读拼音，实测会把拼音当字母读，暂不纳入。
 2026-12-08  v1.18.2 TTS 拼音能力徽章：
 - TTS 设置页、模型对比/设计/克隆的模型名后增加「拼」徽章；
 - 标注可直接读拼音的模型：IndexTTS-2.5（<字|PINYIN>）、IndexTTS-2（大写 token）、

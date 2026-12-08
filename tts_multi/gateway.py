@@ -1175,11 +1175,11 @@ PRON_MODES = {
     "cosyvoice3": "homophone_only",
     "qwen3-tts": "homophone_only",
     "breeze-tts": "homophone_only",
-    "fish-s2-pro": "homophone_only",
+    "fish-s2-pro": "fish_phoneme",       # <|phoneme_start|>hang2<|phoneme_end|>
     "gpt-sovits": "homophone_only",
     "moss": "homophone_only",
     "moss-vg": "homophone_only",
-    "voxcpm2": "homophone_only",
+    "voxcpm2": "brace_pinyin",           # {hang2}（替换原字）
 }
 
 
@@ -1241,6 +1241,8 @@ def _pronounce(model, text, req):
         if mode != "inline_annotation" and \
                 sum(len(t) for t in toks) > max(64, len(needle) * 10):
             continue
+        if mode in ("fish_phoneme", "brace_pinyin") and len(toks) != len(needle):
+            continue                    # 逐字替换，音节数必须与字数一致
         try:
             occ = int(e.get("occurrence") or 0)
         except (TypeError, ValueError):
@@ -1260,8 +1262,16 @@ def _pronounce(model, text, req):
                 if any(used[pos:end]):
                     continue
                 used[pos:end] = b"\x01" * (end - pos)
-                joined = ("".join(toks) if model == "indextts2"
-                          else " ".join(t.lower() for t in toks) + " ")
+                if model == "indextts2":
+                    joined = "".join(toks)
+                elif mode == "fish_phoneme":
+                    joined = "".join(
+                        f"<|phoneme_start|>{t.lower()}<|phoneme_end|>"
+                        for t in toks)
+                elif mode == "brace_pinyin":
+                    joined = "".join("{" + t.lower() + "}" for t in toks)
+                else:
+                    joined = " ".join(t.lower() for t in toks) + " "
                 repl.append((pos, end, joined))
             applied += 1
             if applied >= 2000:
