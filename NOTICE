@@ -1,5 +1,8 @@
 ImageHub
 
+2026-12-08  v1.16.9 S2-Pro worker 请求参数边界（审查项）：
+- SpeakReq.text 限制 20000 字，instruct 2000、voice_id 128 等字段加 max_length；
+- max_new_tokens 钳制到官方上限 1500，避免请求方放大解码预算绕过生成上限。
 2026-12-08  v1.16.8 新增 Fish Audio S2 Pro（fish-s2-pro）：
 - fishaudio/s2-pro，4.56B（4B+400M Dual-AR），80+ 语言，参考音频克隆 + 行内 [tag] 情绪控制；
   官方流式 API，RTF 0.195（H200）；实测 3090 上约 20.1G/实例、RTF 1.15~1.28，每卡 1 个 worker；

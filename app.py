@@ -45,7 +45,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.16.8"         # ImageHub 版本号（1.16.8：新增 Fish Audio S2 Pro）
+APP_VERSION = "1.16.9"         # ImageHub 版本号（1.16.9：S2-Pro 请求参数钳制）
 APP_BUILD = "2026-12-01"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 

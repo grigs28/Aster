@@ -29,7 +29,7 @@ import uvicorn
 from fastapi import FastAPI, HTTPException, UploadFile, File, Form
 from fastapi.responses import FileResponse, Response
 from starlette.background import BackgroundTask
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from fish_speech.utils.schema import ServeReferenceAudio, ServeTTSRequest
 from tts_multi.common import (gpu_mem, save_voice, load_voice, list_voices,
@@ -142,12 +142,12 @@ def unload():
 
 
 class SpeakReq(BaseModel):
-    text: str
-    language: str = "auto"
-    speaker: str = ""
-    voice_id: str = ""
-    instruct: str = ""
-    emo_audio: str = ""
+    text: str = Field(..., max_length=20000)
+    language: str = Field("auto", max_length=64)
+    speaker: str = Field("", max_length=256)
+    voice_id: str = Field("", max_length=128)
+    instruct: str = Field("", max_length=2000)
+    emo_audio: str = Field("", max_length=512)
     emo_alpha: float = 1.0
     seed: int = 0
     chunk_length: int = 200
@@ -197,7 +197,8 @@ def _speak_impl(req: SpeakReq):
     if req.seed:
         kwargs["seed"] = int(req.seed)
     if req.max_new_tokens and req.max_new_tokens > 0:
-        kwargs["max_new_tokens"] = int(req.max_new_tokens)
+        # 官方 API server 上限 1500；防止请求方无限放大解码预算
+        kwargs["max_new_tokens"] = max(1, min(1500, int(req.max_new_tokens)))
     body = ormsgpack.packb(ServeTTSRequest(**kwargs).model_dump(exclude_none=True))
     with _lock:
         t0 = time.time()
