@@ -8,6 +8,7 @@
 """
 import argparse
 import ctypes
+import math
 import os
 import re
 import signal
@@ -192,16 +193,20 @@ def _speak_impl(req: SpeakReq):
         v = load_voice(req.voice_id)
     except ValueError as e:
         raise HTTPException(400, str(e))
-    prompt_text = (v.get("ref_text") or "").strip()
+    prompt_text = (v.get("ref_text") or "").strip()[:2000]
     if not prompt_text:
         raise HTTPException(400, "GPT-SoVITS 需要参考音频的文字稿（ref_text）")
     text_lang = _lang(req.language, text)
     prompt_lang = _lang("", prompt_text)
+    spd = float(req.speed_factor or 1.0)
+    if not math.isfinite(spd) or spd <= 0:
+        raise HTTPException(400, "speed_factor 必须是大于 0 的有限数")
+    spd = max(0.25, min(4.0, spd))
     payload = {
         "text": text, "text_lang": text_lang,
         "ref_audio_path": v["ref_wav"], "prompt_text": prompt_text,
         "prompt_lang": prompt_lang, "media_type": "wav",
-        "streaming_mode": False, "speed_factor": float(req.speed_factor or 1.0),
+        "streaming_mode": False, "speed_factor": spd,
         "seed": int(req.seed if req.seed is not None else -1),
     }
     if req.sample_steps and req.sample_steps > 0:
@@ -234,8 +239,9 @@ def _speak_impl(req: SpeakReq):
 
 
 @app.post("/voices/clone")
-async def clone(file: UploadFile = File(...), name: str = Form(""),
-                ref_text: str = Form("")):
+async def clone(file: UploadFile = File(...),
+                name: str = Form("", max_length=256),
+                ref_text: str = Form("", max_length=2000)):
     if not (ref_text or "").strip():
         raise HTTPException(400, "GPT-SoVITS 需要 ref_text（参考音频完整文字稿）")
     data = await file.read()

@@ -1,5 +1,9 @@
 ImageHub
 
+2026-12-08  v1.16.11 GPT-SoVITS worker 请求参数边界（审查项）：
+- speed_factor 校验有限且 >0，并钳制到 0.25~4.0；
+- 克隆表单 ref_text 限 2000 字、name 256，网关 /api/voices/clone 同步限制；
+- 读旧音色的 prompt_text 时截断到 2000 字。
 2026-12-08  v1.16.10 移除 MOSS-TTS-1.5 Q8/Q6/Q4：
 - 删除设置页三行、网关 WORKERS/显存常量、BFF 模型表与能力表；
 - 删除权重 moss-tts-local-v1.5-q8_0/q6_k/q4_k.gguf（保留 bf16 与 8B）；

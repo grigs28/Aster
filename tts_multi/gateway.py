@@ -1114,8 +1114,10 @@ def speak(req: dict):
 
 
 @app.post("/api/voices/clone", dependencies=[Depends(require_key)])
-async def clone(file: UploadFile = File(...), name: str = Form(""),
-                ref_text: str = Form(""), model: str = Form("")):
+async def clone(file: UploadFile = File(...),
+                name: str = Form("", max_length=256),
+                ref_text: str = Form("", max_length=2000),
+                model: str = Form("", max_length=64)):
     m = (model or "").strip()
     if m not in WORKERS:
         raise HTTPException(400, f"model 必须是 {list(WORKERS)}")
