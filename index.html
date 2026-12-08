@@ -266,7 +266,7 @@
     <div class="sub" style="line-height:1.8">
       一个页面 + 一套 API，统一调度 <b>7 个开源图像模型</b>：MiniMax H3-Image、Qwen-Image-2.1（原版 / 无限制）、
       Z-Image-Turbo、MOSS-Image、FLUX.2 Klein、Nemotron-30B，外加 <b>Qwen-Image-Edit-2511</b> 做图片编辑；
-      TTS 网关再管 <b>7 个语音模型</b>：Qwen3-TTS、CosyVoice3、IndexTTS2、MOSS-TTS / MOSS-TTS v1.5 / MOSS-VG。<br>
+      TTS 网关再管 <b>12 个语音模型</b>：Qwen3-TTS、CosyVoice3、IndexTTS2 / 2.5、Breeze、Fish S2 Pro、GPT-SoVITS、VoxCPM2、MOSS-TTS 系列。<br>
       网页端用于人工对比与调参；程序端直接调 <code>POST /v1/images/generations</code>（OpenAI 兼容）与
       <code>http://192.168.0.70:5576</code>（TTS 网关），未加载的模型自动加载、加载后常驻复用，
       无需关心底层 ComfyUI 与显存调度。
@@ -277,7 +277,7 @@
       <div class="item"><b>同模型并行 / 跨模型排队</b><span>生成中的任务不会被打断，换模型等它跑完</span></div>
       <div class="item"><b>OpenAI 兼容 API</b><span>POST /v1/images/generations，可直接用 OpenAI SDK 或任意 HTTP 客户端</span></div>
       <div class="item"><b>网页 + API 双入口</b><span>网页做对比与编辑；API 给 Dify / 业务系统调用，二者共享同一套模型</span></div>
-      <div class="item"><b>语音合成</b><span>TTS 网关 :5576 统一调度 7 个语音模型，48kHz 立体声 / 设计 / 克隆</span></div>
+      <div class="item"><b>语音合成</b><span>TTS 网关 :5576 统一调度 12 个语音模型，48kHz 立体声 / 设计 / 克隆</span></div>
     </div>
   </div>
 
@@ -639,7 +639,7 @@ curl --cacert imagehub.crt https://192.168.0.70:5569/api/jobs/ab12cd34<button cl
       <div class="codebox" id="api-gw-curl">curl -X POST http://192.168.0.70:5576/api/speak \
   -H "X-Api-Key: ih-..." -H "Content-Type: application/json" \
   -d '{"model":"moss15","text":"你好，四十八千赫兹立体声。","language":"zh"}' -o out.wav<button class="copybtn" onclick="copyCode('api-gw-curl', this)">复制</button></div>
-      <div class="sub">设计音色：<code>POST /api/voices/design</code>（model + description + text），支持 qwen3-tts / cosyvoice3 / moss-vg / breeze-tts；其余模型自动走 <code>tts_fallback</code> 兜底（响应头 <code>X-Model-Used</code> 标注实际模型）。Breeze 的设计是「描述生成样本」：不加 voice_id 时按描述造音色，加 voice_id + instruct 时是 direction（保留音色改情绪/语速）。
+      <div class="sub">设计音色：<code>POST /api/voices/design</code>（model + description + text），支持 qwen3-tts / cosyvoice3 / moss-vg / breeze-tts / voxcpm2；其余模型自动走 <code>tts_fallback</code> 兜底（响应头 <code>X-Model-Used</code> 标注实际模型）。Breeze 的设计是「描述生成样本」：不加 voice_id 时按描述造音色，加 voice_id + instruct 时是 direction（保留音色改情绪/语速）。
         模型列表与状态：<code>GET /api/models</code>（含 design / sample_rate / api_port）；
         OpenAI 兼容模型列表：<code>GET /v1/models</code>；队列观测：<code>GET /api/queue</code>；
         状态详情（监控面板）：<code>GET /api/status/detail</code>（运行/排队、任务 done/interrupted、驻留模型、worker 数；需 API Key）。</div>
@@ -1833,6 +1833,7 @@ function renderModelTable(d){
     ["breeze-tts", "Breeze TTS 2", "3B，中英；无参考音色设计、克隆、方向（保留音色改情绪/语速），支持 (laugh)/[笑] 等行内发声标签，流式低延迟；eager 约 7.7G，1 卡最多 2 个 worker。权重非商用。", false, "24k"],
     ["fish-s2-pro", "Fish Audio S2 Pro", "4.56B，80+ 语言；克隆 + 行内 [tag] 情绪控制，流式；至少 24G 显存、每卡 1 个 worker。权重非商用。", false, "44k"],
     ["gpt-sovits", "GPT-SoVITS V5", "5 秒零样本克隆，中英日韩粤，语速控制；参考音频需 3~10 秒；MIT 许可；单实例约 2.5G，1 卡最多 3 个 worker。", false, "48k"],
+    ["voxcpm2", "VoxCPM2", "2B（OpenBMB），48kHz；30 语言+9 种中文方言；音色设计/克隆/风格；Apache-2.0 可商用；单实例约 8G，1 卡最多 2 个 worker。", true, "48k"],
     ["moss", "MOSS-TTS", "1.7B，单实例 13.4GB，长文本峰值 22GB，建议独占；RTF 1.3~1.4。1 卡（24G）最多 1 个 worker。", false, "24k"],
     ["moss15", "MOSS-TTS-1.5 BF16", "Local v1.5 4B GGUF bf16（官方包）：48kHz 立体声、31 语言、[pause 3.2s]；显存约 20G。卡数固定 1，每卡固定 1 个 worker（不可调），勾 N 张卡＝N 个实例。", false, "48k"],
     ["moss15-8b", "MOSS-TTS-1.5-8B", "v1.5 8B GGUF q8_0（christopherthompson81，audio.cpp）：中英克隆，实测 13.2G、RTF 0.32。每卡固定 1 个 worker（不可调），勾 N 张卡＝N 个实例。", false, "24k"],
@@ -1841,7 +1842,7 @@ function renderModelTable(d){
   // 每卡 worker 上限 / audio.cpp 系列锁定为 1（一卡只能一个实例）
   const ttsPerCardMax = {"qwen3-tts": 1, "cosyvoice3": 5, "indextts2": 2,
     "indextts2-5": 2, "breeze-tts": 2, "fish-s2-pro": 1, "gpt-sovits": 3,
-    "moss": 1, "moss-vg": 1, "moss15": 1, "moss15-8b": 1};
+    "moss": 1, "moss-vg": 1, "moss15": 1, "moss15-8b": 1, "voxcpm2": 2};
   const ttsPerCardLocked = new Set(["moss15", "moss15-8b"]);
   const srBadge = (sr) => sr === "48k"
     ? `<span style="margin-left:6px;padding:1px 6px;border-radius:4px;background:#1d4ed8;color:#fff;font-size:12px;font-weight:600">48kHz</span>`

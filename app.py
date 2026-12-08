@@ -45,7 +45,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.17.3"         # ImageHub 版本号（1.17.3：Breeze 设计入口与设计音色 API）
+APP_VERSION = "1.18.0"         # ImageHub 版本号（1.18.0：接入 VoxCPM2）
 APP_BUILD = "2026-12-01"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -120,7 +120,7 @@ _DEF_SETTINGS = {"backend": "direct", "gate": False, "clocks": False,
 
 TTS_MULTI_MODELS = ("cosyvoice3", "indextts2", "indextts2-5", "breeze-tts",
                     "fish-s2-pro", "gpt-sovits", "moss", "moss15",
-                    "moss15-8b")
+                    "moss15-8b", "voxcpm2")
 # audio.cpp 运行时只能用单卡：每个实例固定 1 卡，多卡 = 多实例（worker 数）
 AUDIO_CPP_MODELS = ("moss15", "moss15-8b")
 TTS_CFG_MODELS = ("qwen3-tts", "moss-vg") + TTS_MULTI_MODELS
@@ -128,7 +128,7 @@ TTS_CFG_MODELS = ("qwen3-tts", "moss-vg") + TTS_MULTI_MODELS
 TTS_PER_CARD_MAX = {"qwen3-tts": 1, "cosyvoice3": 5, "indextts2": 2,
                     "indextts2-5": 2, "breeze-tts": 2, "fish-s2-pro": 1, "gpt-sovits": 3,
                     "moss": 1, "moss-vg": 1, "moss15": 1,
-                    "moss15-8b": 1}
+                    "moss15-8b": 1, "voxcpm2": 2}
 IMG_MODELS = ("qwen", "zimage", "moss", "edit", "h3")
 
 
@@ -4542,6 +4542,8 @@ TTS_MODEL_INFO = {
                                       "48kHz、31 语言、[pause] 停顿控制"),
     "moss15-8b": ("MOSS-TTS v1.5 8B", "MOSS-TTS-v1.5 8B GGUF q8_0（audio.cpp）："
                                       "中英克隆，RTF 约 0.4"),
+    "voxcpm2": ("VoxCPM2", "VoxCPM2 2B（OpenBMB）：48kHz、30 语言+9 方言，"
+                            "音色设计/克隆/风格；Apache-2.0"),
 }
 TTS_MODEL_LABELS = {k: v[0] for k, v in TTS_MODEL_INFO.items()}
 # 各模型现有能力：design=造音色（描述生成新音色），style=情绪/风格指令
@@ -4557,11 +4559,12 @@ TTS_MODEL_CAPS = {
     "moss-vg": {"preset": False, "clone": True, "design": True, "style": False},
     "moss15": {"preset": False, "clone": True, "design": False, "style": False},
     "moss15-8b": {"preset": False, "clone": True, "design": False, "style": False},
+    "voxcpm2": {"preset": False, "clone": True, "design": True, "style": True},
 }
 # 可接收 voice_id（克隆/设计音色）的网关模型（qwen3-tts 走本地服务，单独处理）
 _GATEWAY_VOICE_MODELS = ("cosyvoice3", "indextts2", "indextts2-5",
                          "breeze-tts", "fish-s2-pro", "gpt-sovits", "moss",
-                         "moss-vg", "moss15", "moss15-8b",
+                         "moss-vg", "moss15", "moss15-8b", "voxcpm2",
                          )
 
 

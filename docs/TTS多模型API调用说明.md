@@ -16,6 +16,7 @@
             ├── breeze-tts worker :5680  (conda: qwen-tts，/opt/vLLM/breeze-tts，eager)
             ├── fish-s2-pro worker :5690 (fish-speech .venv，官方 API server :5691)
             ├── gpt-sovits worker :5700 (GPT-SoVITS .venv，官方 api_v2.py :5701)
+            ├── voxcpm2    worker :5740  (/opt/vLLM/VoxCPM2/.venv，48kHz，设计/克隆/风格)
             ├── moss       worker :5720  (conda: moss-tts)
             ├── moss-vg    worker :5800  (conda: moss-tts，文字描述设计音色)
             ├── moss15     worker :5900  (转发 audio.cpp server :5901，Local v1.5 GGUF bf16)
@@ -45,6 +46,7 @@ moss15 系列由 worker 管理常驻 `audiocpp_server`（/opt/vLLM/audiocpp，CU
 | **indextts2-5** | 0.8B bf16 | 实测约 8G | 官方 0.20~0.29 | — | — | 2 个（22.05kHz） |
 | **breeze-tts** | 3B bf16 | 实测约 8.7~8.9G | 官方 0.32（H100 fast） | — | — | 2 个（24kHz，权重非商用） |
 | **gpt-sovits** | V5 bf16 | 实测约 2.5G | 实测 RTF 1.32（3090） | — | — | 3 个（48kHz，MIT） |
+| **voxcpm2** | 2B bf16 | 实测约 5.4~6.0G | 实测 RTF 0.79~0.88（3090） | — | — | 2 个（48kHz，Apache-2.0） |
 | **fish-s2-pro** | 4.56B bf16 | 实测约 20.1G | 实测 RTF 1.15~1.28（3090）；官方 0.195（H200） | — | — | 1 个（44.1kHz，权重非商用） |
 | **moss** | 1.7B | 13.4G | 1.314 | 1.393 | 1367s | 1 个 |
 | **moss-vg** | 1.7B | 21.2G | — | — | — | 1 个（独占） |
@@ -64,11 +66,14 @@ RTF = 生成耗时 / 音频时长，越低越快。
 | indextts2 | ❌ | ❌ | ✅ emo_text + emo_alpha | ✅ |
 | indextts2-5 | ❌ | ❌ | ✅ emo_text + emo_alpha + duration_factor | ✅ |
 | breeze-tts | ❌ | ✅ instruction | ✅ instruction（direction） | ✅ voice_id + ref_text |
+| voxcpm2 | ❌ | ✅ 描述生成 | ✅ 可控克隆（描述前缀） | ✅ voice_id；带 ref_text 为极致克隆 |
 | fish-s2-pro | ❌ | ❌ | ✅ 行内 [tag] | ✅ voice_id + ref_text |
 | gpt-sovits | ❌ | ❌ | ❌（仅语速） | ✅ voice_id + ref_text |
 | moss / moss15 系列 | ❌ | ❌ | ❌ | ✅ |
 
 GPT-SoVITS V5 的接入、参考音频限制与字典实测见 `docs/GPT-SoVITS-V5接入与字典测试-2026-12-08.md`；其发音控制为 `homophone_only`，需用 `tts_text` 传同音字。
+
+VoxCPM2 的安装、显存/RTF 实测与 API 示例见 `docs/VoxCPM2接入与实测-2026-12-08.md`；其发音控制为 `homophone_only`。
 
 `design` 和 `style` 是两种不同能力：Qwen 的 `instruct` 是造音色（与 `voice_id` 互斥，同时传返回 400）；CosyVoice3 / IndexTTS2 的 `instruct` 是情绪/风格，可与 `voice_id` 同时使用。
 
@@ -179,7 +184,7 @@ curl -X POST http://127.0.0.1:5576/api/speak \
 | `language` | `auto` / `chinese` / `english` / `French` 等 | 全部 |
 | `voice_id` | 克隆音色 ID（/api/voices/clone 返回） | 全部 clone=true 模型（含 qwen3-tts） |
 | `speaker` | 预置音色（CustomVoice） | qwen3-tts；名单见 `/api/models` 的 capabilities.preset |
-| `instruct` | 设计/风格指令：qwen3-tts 为 VoiceDesign（造新音色，与 voice_id 互斥，同时传返回 400）；cosyvoice3/indextts2 为风格/情绪，可与 voice_id 同用；breeze-tts 无 voice_id 时为无参考设计，有 voice_id 时为 direction（保留音色改情绪/语速） | 见能力表 |
+| `instruct` | 设计/风格指令：qwen3-tts 为 VoiceDesign（造新音色，与 voice_id 互斥，同时传返回 400）；cosyvoice3/indextts2 为风格/情绪，可与 voice_id 同用；breeze-tts 无 voice_id 时为无参考设计，有 voice_id 时为 direction（保留音色改情绪/语速）；voxcpm2 无 voice_id 时为描述设计，有 voice_id 时为可控克隆（描述前缀） | 见能力表 |
 | `speed` | 语速 | cosyvoice3 |
 | `emo_audio` | 情感参考音频路径 | indextts2 |
 | `emo_alpha` | 情感强度 0~1 | indextts2 |
@@ -222,7 +227,7 @@ curl -H 'X-Api-Key: ih-...' http://127.0.0.1:5576/api/pronunciation/capabilities
 | indextts2-5 | `inline_annotation` | 单字/词 → `<字|PINYIN>`，只标注命中的字 |
 | indextts2 | `mixed_pinyin` | 命中字词替换为大写拼音 token（`HANG2`），不追加原字 |
 | moss15 / moss15-8b | `mixed_pinyin` | 替换为小写带调拼音（`hang2 zhang3 `） |
-| cosyvoice3 / qwen3-tts / breeze-tts / fish-s2-pro / gpt-sovits / moss / moss-vg | `homophone_only` | 不改文本；同音字替换由 VoiceHub 负责，或直接用 `tts_text` |
+| cosyvoice3 / qwen3-tts / breeze-tts / fish-s2-pro / gpt-sovits / moss / moss-vg / voxcpm2 | `homophone_only` | 不改文本；同音字替换由 VoiceHub 负责，或直接用 `tts_text` |
 
 - `occurrence` 从 1 开始，省略表示文本中所有出现；
 - 限制：`pronunciations` 最多 512 条，单条 `text` ≤32 字、`pinyin` ≤64 字符；`text` ≤20000 字；
@@ -274,7 +279,7 @@ curl -X POST http://127.0.0.1:5576/api/voices/design \
   -d '{"model":"cosyvoice3","description":"年轻女性，温柔，语速偏慢","text":"你好，这是设计出来的声音。"}'
 ```
 
-- **qwen3-tts**（VoiceDesign）、**cosyvoice3**（instruct2）、**moss-vg**（MOSS-VoiceGenerator）和 **breeze-tts**（instruction，reference-free）支持
+- **qwen3-tts**（VoiceDesign）、**cosyvoice3**（instruct2）、**moss-vg**（MOSS-VoiceGenerator）、**breeze-tts**（instruction，reference-free）和 **voxcpm2**（描述前缀）支持
 - `model: "moss-vg"` 时走 MOSS-VoiceGenerator，无需参考音频，纯文字描述生成音色
 - `model: "breeze-tts"` 时按 instruction 直接生成新音色（不传 voice_id），无需参考音频；设计/方向默认 `cfg_scale=4.0`
 - Breeze 的三种用法：`instruct`（无 voice_id）= 无参考设计；`voice_id + instruct` = direction（保留音色改情绪/语速）；`voice_id + ref_text`（无 instruct）= 纯克隆
@@ -283,6 +288,33 @@ curl -X POST http://127.0.0.1:5576/api/voices/design \
 - 不具备设计能力的模型（indextts2 / moss / moss15 系列）收到设计请求时，网关按 `tts_fallback` 改写为可设计模型；没有可用兜底则返回 400
 
 实测（2026-12-08，3090）：Breeze 设计接口 6.4s 生成 2.72s 样本（24kHz）；`voice_id + instruct` 的 direction 带 `[笑]` 标签合成 2.48s；ImageHub `POST /api/tts/voices/design`（`model=breeze-tts`）可保存为设计音色并复用。
+
+### 3.6.1 VoxCPM2（48kHz，设计/克隆/风格）
+
+VoxCPM2 用「文本开头的括号描述」表达设计和风格，网关的 `instruct` 会自动加上括号前缀：
+
+音色设计（无 `voice_id`）：
+
+```json
+{"model":"voxcpm2","text":"你好，这是设计测试。","instruct":"年轻女性，声音温柔清澈，语速稍慢"}
+```
+
+可控克隆（`voice_id` + `instruct`）：
+
+```json
+{"model":"voxcpm2","text":"你好，这是风格控制测试。","voice_id":"v_xxx","instruct":"轻松愉快，语速稍快"}
+```
+
+极致克隆（`voice_id` 对应的音色带 `ref_text` 时，worker 自动同时传 prompt + reference）：
+
+```json
+{"model":"voxcpm2","text":"你好，这是极致克隆测试。","voice_id":"v_xxx"}
+```
+
+- 输出 **48kHz**，参考音频由 worker 规范化为 16kHz 单声道（≤60 秒）；
+- 单次文本建议 ≤5000 字，更长请分段；
+- `cfg_value` 默认 2.0，`inference_timesteps` 默认 10；
+- 实测 3090：加载 10.9s、单实例峰值约 5.65GB、RTF 0.79~0.88；2 个/卡。
 
 ### 3.7 音色列表 / 删除
 
@@ -438,7 +470,7 @@ systemctl start tts-multi-cleanup.service   # 手动触发
 - **worker 数**：**每卡 worker 数 k**，不是总数；总实例 = N × k，按卡均分（前 k 个落第一张卡，再 k 个落第二张卡）；
 - **并发**：只读显示 N × k，即实例总数，也是 BFF 队列并发；
 - audio.cpp 系列（moss15 / q8 / q6 / q4 / 8b）每卡固定 1 个、输入框不可调；
-- 其它模型每卡上限：qwen3-tts 1、cosyvoice3 5、indextts2 2、moss 1、moss-vg 1；超出按上限截断；
+- 其它模型每卡上限：qwen3-tts 1、cosyvoice3 5、indextts2 2、voxcpm2 2、moss 1、moss-vg 1；超出按上限截断；
 - **兜底**：TTS 四选一、IMG 单选，备用模型；
 - **预热**：每行按钮，或「预热选中的 IMG 模型」批量；
 - **设计**：由能力表驱动（qwen3-tts / cosyvoice3 / moss-vg）。
@@ -449,7 +481,8 @@ systemctl start tts-multi-cleanup.service   # 手动触发
   "cosyvoice3": {"gpus": [0, 1], "cards": 1, "workers": 5, "concurrency": 10},
   "indextts2":  {"gpus": [0, 1], "cards": 1, "workers": 2, "concurrency": 4},
   "moss":       {"gpus": [0, 1], "cards": 1, "workers": 1, "concurrency": 2},
-  "moss-vg":    {"gpus": [0, 1], "cards": 1, "workers": 1, "concurrency": 2}
+  "moss-vg":    {"gpus": [0, 1], "cards": 1, "workers": 1, "concurrency": 2},
+  "voxcpm2":    {"gpus": [0, 1], "cards": 1, "workers": 1, "concurrency": 2}
 },
 "img_models": {"qwen": {"gpus": [0,1], "workers": 1}},
 "tts_fallback": "cosyvoice3",
@@ -457,7 +490,7 @@ systemctl start tts-multi-cleanup.service   # 手动触发
 ```
 
 - `workers` 存**每卡** worker 数；网关启动实例数 = `len(gpus) × workers`；
-- 网关按此配置启动 worker 池：cosyvoice3 从 5580、indextts2 从 5650、indextts2-5 从 5660、breeze-tts 从 5680、fish-s2-pro 从 5690（stride 2，内置 API server 5691）、gpt-sovits 从 5700（stride 2，内置 API 5701）、moss 从 5720、moss-vg 从 5800、moss15 从 5900（stride 2）、moss15-8b 5920、qwen3-tts 5940；
+- 网关按此配置启动 worker 池：cosyvoice3 从 5580、indextts2 从 5650、indextts2-5 从 5660、breeze-tts 从 5680、fish-s2-pro 从 5690（stride 2，内置 API server 5691）、gpt-sovits 从 5700（stride 2，内置 API 5701）、moss 从 5720、moss-vg 从 5800、moss15 从 5900（stride 2）、moss15-8b 5920、qwen3-tts 5940、voxcpm2 5740；
 - 每个 worker 通过 `CUDA_VISIBLE_DEVICES` 绑定一张卡；
 - 请求派活「谁空谁接」：读各 worker `/health` 的 `active`，优先空闲，全忙选最闲、平票轮询；
 - Qwen3-TTS 仍用 `tts_gpu_workers`（ImageHub 自管），新 UI 同步维护。

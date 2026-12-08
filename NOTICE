@@ -1,5 +1,12 @@
 ImageHub
 
+2026-12-08  v1.18.0 接入 VoxCPM2（voxcpm2）：
+- 2B / Apache-2.0 / 48kHz；30 语言 + 9 种中文方言；
+- 能力：音色设计（描述前缀）、克隆（参考音频）、可控克隆（voice_id + instruct）、极致克隆（ref_text）；
+- 新增 worker tts_multi/workers/voxcpm_worker.py，网关端口 5740，每卡最多 2 个；
+- 实测 3090 单实例峰值约 5.65G、加载 10.9s、RTF 0.79~0.88；
+- 网关能力表、BFF 模型表、UI 设置行、文档与实测记录同步；
+- 参考音频规范化为 16kHz 单声道、≤60 秒；单次文本 ≤5000 字。
 2026-12-08  v1.17.3 Breeze TTS 2 设计入口与设计音色 API：
 - 设计能力改为由 TTS_MODEL_CAPS 派生，breeze-tts 纳入 DESIGN_CAPABLE_MODELS，
   声音设计任务不再返回「模型不支持声音设计」；

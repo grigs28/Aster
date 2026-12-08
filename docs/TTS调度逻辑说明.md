@@ -6,7 +6,7 @@
 
 ## 1. 基本模型
 
-- 网关管理：`qwen3-tts`、`cosyvoice3`、`indextts2`、`indextts2-5`、`breeze-tts`、`gpt-sovits`、`moss`、`moss-vg`、`moss15` / `8b`
+- 网关管理：`qwen3-tts`、`cosyvoice3`、`indextts2`、`indextts2-5`、`breeze-tts`、`fish-s2-pro`、`gpt-sovits`、`voxcpm2`、`moss`、`moss-vg`、`moss15` / `8b`
 - 每个模型按 `settings.json` 的 `tts_models` 配置：勾选 GPU + 每卡 worker 数；
   **总实例 = 勾选卡数 × 每卡 worker**，按卡均分，每个实例独占一张卡
 - audio.cpp 系列（moss15 各版本）每卡固定 1 个实例；Qwen3-TTS 由 BFF 托管，代理转发
@@ -20,6 +20,7 @@
 | indextts2 | 11G | 实测 8.1G |
 | moss | 16G | 实测 13.4G，长文本峰值 22G |
 | moss-vg | 17G | 实测 15.3G |
+| voxcpm2 | 9G | 实测 5.4~6.0G，2 个/卡 |
 
 加载前按此值检查空闲显存，不足则卸载其他模型。
 

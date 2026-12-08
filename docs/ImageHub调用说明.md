@@ -277,7 +277,7 @@ curl -H "X-Api-Key: ih-..." http://192.168.0.70:5576/api/status/detail # 同一�
 
 ## 九、语音合成（TTS）
 
-TTS 有两层入口：ImageHub 的本地 Qwen3-TTS 服务（内部 `127.0.0.1:5570/5571`，对外经 `5569`）和多模型网关（`5576`，支持 qwen3-tts / cosyvoice3 / indextts2 / indextts2-5 / breeze-tts / fish-s2-pro / gpt-sovits / moss / moss-vg / moss15 系列）。两者都与图像模型**互斥**：图像请求会先停 TTS，TTS 请求会先停图像；双方忙则 FIFO 排队。Qwen 的每个本地 worker 都加载三个 1.7B 子模型（CustomVoice / VoiceDesign / Base），首次加载约 8 秒。
+TTS 有两层入口：ImageHub 的本地 Qwen3-TTS 服务（内部 `127.0.0.1:5570/5571`，对外经 `5569`）和多模型网关（`5576`，支持 qwen3-tts / cosyvoice3 / indextts2 / indextts2-5 / breeze-tts / fish-s2-pro / gpt-sovits / voxcpm2 / moss / moss-vg / moss15 系列）。两者都与图像模型**互斥**：图像请求会先停 TTS，TTS 请求会先停图像；双方忙则 FIFO 排队。Qwen 的每个本地 worker 都加载三个 1.7B 子模型（CustomVoice / VoiceDesign / Base），首次加载约 8 秒。
 
 **能力矩阵**（`/api/models` 与 `/api/tts/voice_library` 都返回 `capabilities`）：
 
@@ -289,6 +289,7 @@ TTS 有两层入口：ImageHub 的本地 Qwen3-TTS 服务（内部 `127.0.0.1:55
 | indextts2 | ❌ | ❌ | ✅ emo_text + emo_alpha | ✅ voice_id |
 | indextts2-5 | ❌ | ❌ | ✅ emo_text + emo_alpha | ✅ voice_id |
 | breeze-tts | ❌ | ✅ instruction | ✅ instruction（direction） | ✅ voice_id + ref_text |
+| voxcpm2 | ❌ | ✅ 描述生成 | ✅ 可控克隆（描述前缀） | ✅ voice_id；带 ref_text 为极致克隆 |
 | fish-s2-pro | ❌ | ❌ | ✅ 行内 [tag] | ✅ voice_id + ref_text |
 | gpt-sovits | ❌ | ❌ | ❌（仅语速） | ✅ voice_id + ref_text |
 | moss / moss15 系列 | ❌ | ❌ | ❌ | ✅ voice_id |
@@ -399,9 +400,10 @@ curl --cacert imagehub.crt -X POST https://192.168.0.70:5569/api/tts/voices/desi
   -H "Content-Type: application/json" \
   -d '{"apikey":"ih-...","model":"breeze-tts","description":"年轻女声，清亮，平静叙述","sample_text":"这是设计音色的参考文本。","name":"旁白"}'
 
-- `model` 默认 `qwen3-tts`；支持 qwen3-tts / cosyvoice3 / moss-vg / breeze-tts，其余模型返回 400；
+- `model` 默认 `qwen3-tts`；支持 qwen3-tts / cosyvoice3 / moss-vg / breeze-tts / voxcpm2，其余模型返回 400；
 - Breeze 为 reference-free 设计：按 description 生成样本并保存为设计音色，后续合成复用；
-- Breeze 的 `voice_id + instruct` 是 direction（保留音色改情绪/语速），`voice_id + ref_text` 无 instruct 为纯克隆。
+- Breeze 的 `voice_id + instruct` 是 direction（保留音色改情绪/语速），`voice_id + ref_text` 无 instruct 为纯克隆；
+- VoxCPM2 为描述前缀设计：无 voice_id 时按 description 生成；有 voice_id + instruct 时为可控克隆；带 ref_text 时走极致克隆。输出 48kHz，单次文本建议 ≤5000 字。
 
 ### POST /api/tts/clone（声音克隆，multipart）
 

@@ -108,6 +108,7 @@ CPU 推理，不占显存。
 | breeze-tts | ❌ | ✅ instruction | ✅ instruction（direction） | ✅ voice_id + ref_text |
 | fish-s2-pro | ❌ | ❌ | ✅ 行内 [tag] | ✅ voice_id + ref_text |
 | gpt-sovits | ❌ | ❌ | ❌（仅语速） | ✅ voice_id + ref_text |
+| voxcpm2 | ❌ | ✅ 描述生成 | ✅ 可控克隆 | ✅ voice_id（+ref_text 极致克隆） |
 | moss / moss15 系列 | ❌ | ❌ | ❌ | ✅ voice_id |
 
 - `design` = 按描述生成新音色；`style` = 给已有音色加情绪/语气，两者是不同能力；
@@ -277,6 +278,7 @@ CPU 推理，不占显存。
 | `breeze-tts` | Breeze TTS 2 3B | 24k | 设计 / 克隆 / 方向 | 中英；实测约 8.7~8.9G/实例，流式低延迟；权重非商用 |
 | `fish-s2-pro` | Fish Audio S2 Pro 4.56B | 44.1k | 克隆 / 行内 tag 情绪 | 80+ 语言；实测约 20.1G/实例、1 个/卡，RTF 1.15~1.28（3090）；权重非商用 |
 | `gpt-sovits` | GPT-SoVITS V5 | 48k | 克隆 / 语速 | 5s 零样本；实测约 2.5G/实例、3 个/卡，RTF 1.32（3090）；MIT |
+| `voxcpm2` | VoxCPM2 2B（OpenBMB） | **48k** | 设计 / 克隆 / 风格 | 30 语言+9 方言；实测约 5.4~6.0G/实例、2 个/卡，RTF 0.79~0.88（3090）；Apache-2.0 |
 | `moss` | MOSS-TTS-Local 1.7B | 24k | 克隆 | 长文本稳定（13.4G） |
 | `moss-vg` | MOSS-VoiceGenerator 1.7B | 24k | 设计 / 克隆 | 文字描述生成音色（设计层） |
 | `moss15` | MOSS-TTS-Local v1.5 4B GGUF bf16 | **48k 立体声** | 克隆 | 官方包；31 语言、`[pause 3.2s]`（约 20G，每卡 1 个） |

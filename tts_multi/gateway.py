@@ -41,6 +41,7 @@ PY_MOSS = "/opt/conda3/envs/moss-tts/bin/python"
 PY_BREEZE = "/opt/conda3/envs/qwen-tts/bin/python"
 PY_FISH = "/opt/vLLM/fish-speech/.venv/bin/python"
 PY_GSV = "/opt/vLLM/GPT-SoVITS/.venv/bin/python"
+PY_VOX = "/opt/vLLM/VoxCPM2/.venv/bin/python"
 SETTINGS_FILE = os.environ.get("IMAGEHUB_SETTINGS", "/opt/vLLM/imagehub/settings.json")
 
 WORKERS = {
@@ -75,6 +76,11 @@ WORKERS = {
         "mod": "tts_multi.workers.gpt_sovits_worker",
         "desc": "GPT-SoVITS V5：5 秒零样本克隆，中英日韩粤，语速控制；MIT 许可",
         "srv_port": True,
+    },
+    "voxcpm2": {
+        "port": 5740, "py": PY_VOX,
+        "mod": "tts_multi.workers.voxcpm_worker",
+        "desc": "VoxCPM2 2B（OpenBMB）：48kHz、30 语言+9 方言，音色设计/克隆/风格；Apache-2.0",
     },
     "moss": {
         "port": 5720, "py": PY_MOSS,
@@ -111,7 +117,7 @@ WORKERS = {
 PRESET_CAPABLE = {"qwen3-tts"}                 # 内置预置音色（CustomVoice）
 CLONE_CAPABLE = set(WORKERS)                   # 参考音频克隆（voice_id）
 STYLE_CAPABLE = {"cosyvoice3", "indextts2", "indextts2-5", "breeze-tts",
-                 "fish-s2-pro"}    # instruct 作为情绪/风格指令
+                 "fish-s2-pro", "voxcpm2"}    # instruct 作为情绪/风格指令
 
 app = FastAPI(title="TTS Multi Gateway")
 GATEWAY_KEY = os.environ.get("TTS_GATEWAY_KEY", "").strip()
@@ -226,19 +232,20 @@ TIMEOUT = {"health": 5, "load": 900, "speak": 3600, "voices": 120, "train": 600}
 MODEL_MEM = {"cosyvoice3": 6000, "indextts2": 11000, "indextts2-5": 9000,
              "breeze-tts": 10000, "fish-s2-pro": 22000, "gpt-sovits": 9000,
              "moss": 16000, "moss-vg": 17000, "moss15": 21000,
-             "moss15-8b": 14000, "qwen3-tts": 18000}
+             "moss15-8b": 14000, "qwen3-tts": 18000, "voxcpm2": 9000}
 # 每卡 worker 上限（settings 的 workers 是每卡 worker 数；超出按上限截断）
 PER_CARD_MAX = {"cosyvoice3": 5, "indextts2": 2, "indextts2-5": 2,
                 "breeze-tts": 2, "fish-s2-pro": 1, "gpt-sovits": 3, "moss": 1,
                 "moss-vg": 1, "moss15": 1, "moss15-8b": 1,
-                "qwen3-tts": 1}
+                "qwen3-tts": 1, "voxcpm2": 2}
 # 单个 worker 的实测占用估算（用于多 worker 池的显存门控）
 WORKER_MEM = {"cosyvoice3": 4000, "indextts2": 8500, "indextts2-5": 8000,
               "breeze-tts": 8000, "fish-s2-pro": 20000, "gpt-sovits": 7000,
               "moss": 14500, "moss-vg": 16000, "moss15": 20000,
-              "moss15-8b": 14000, "qwen3-tts": 18000}
+              "moss15-8b": 14000, "qwen3-tts": 18000, "voxcpm2": 9000}
 # 输出采样率（moss15 原生 48kHz 立体声，其余 24kHz；IndexTTS-2.5 为 22.05kHz）
-MODEL_SR = {"moss15": 48000, "indextts2-5": 22050, "fish-s2-pro": 44100, "gpt-sovits": 48000}
+MODEL_SR = {"moss15": 48000, "indextts2-5": 22050, "fish-s2-pro": 44100,
+            "gpt-sovits": 48000, "voxcpm2": 48000}
 API_PORT = 5576          # 对外统一入口（main 启动参数覆盖）
 
 
@@ -1157,7 +1164,7 @@ def _tts_fallback():
         return ""
 
 
-DESIGN_CAPABLE = {"cosyvoice3", "moss-vg", "qwen3-tts", "breeze-tts"}
+DESIGN_CAPABLE = {"cosyvoice3", "moss-vg", "qwen3-tts", "breeze-tts", "voxcpm2"}
 
 # 发音控制能力（网关只做协议转换，不维护词库）
 PRON_MODES = {
@@ -1172,6 +1179,7 @@ PRON_MODES = {
     "gpt-sovits": "homophone_only",
     "moss": "homophone_only",
     "moss-vg": "homophone_only",
+    "voxcpm2": "homophone_only",
 }
 
 
