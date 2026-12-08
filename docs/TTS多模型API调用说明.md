@@ -282,6 +282,8 @@ curl -X POST http://127.0.0.1:5576/api/voices/design \
 - 返回 `voice_id`，后续可直接用
 - 不具备设计能力的模型（indextts2 / moss / moss15 系列）收到设计请求时，网关按 `tts_fallback` 改写为可设计模型；没有可用兜底则返回 400
 
+实测（2026-12-08，3090）：Breeze 设计接口 6.4s 生成 2.72s 样本（24kHz）；`voice_id + instruct` 的 direction 带 `[笑]` 标签合成 2.48s；ImageHub `POST /api/tts/voices/design`（`model=breeze-tts`）可保存为设计音色并复用。
+
 ### 3.7 音色列表 / 删除
 
 ```bash
