@@ -295,6 +295,7 @@ TTS 有两层入口：ImageHub 的本地 Qwen3-TTS 服务（内部 `127.0.0.1:55
 | moss / moss15 系列 | ❌ | ❌ | ❌ | ✅ voice_id |
 
 - 预置：只有 qwen3-tts，speaker 名单见 `/api/tts/voices` 或 voice_library 的 `capabilities.preset`；
+- UI 模型名后的「拼」徽章表示可直接读拼音：IndexTTS-2.5 `<字|PINYIN>`、IndexTTS-2 大写 token、MOSS15 小写带调；其它模型只能走同音字 `tts_text`；
 - `design` = 按描述生成新音色；`style` = 给已有音色加情绪/语气，是两种不同能力；
 - Breeze TTS 2 的 design/style 都由 `instruct` 表达：不传 `voice_id` 是 reference-free 设计，传 `voice_id` 是 direction（保留音色改情绪/语速）；支持 `(laugh)` / `[笑]` 等行内发声标签；
 - 克隆：所有已启用模型，先用 `voice_id` 注册参考音频，再按 `voice_id` 合成；

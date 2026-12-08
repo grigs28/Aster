@@ -229,6 +229,7 @@ curl -H 'X-Api-Key: ih-...' http://127.0.0.1:5576/api/pronunciation/capabilities
 | moss15 / moss15-8b | `mixed_pinyin` | 替换为小写带调拼音（`hang2 zhang3 `） |
 | cosyvoice3 / qwen3-tts / breeze-tts / fish-s2-pro / gpt-sovits / moss / moss-vg / voxcpm2 | `homophone_only` | 不改文本；同音字替换由 VoiceHub 负责，或直接用 `tts_text` |
 
+- UI 模型名后的「拼」徽章表示该模型能直接读拼音：IndexTTS-2.5 用 `<字|PINYIN>`、IndexTTS-2 用大写 token（`HENG4ZAO1`）、MOSS15 用小写带调（`heng4 zao1`）；其它模型只能走同音字 `tts_text`；
 - `occurrence` 从 1 开始，省略表示文本中所有出现；
 - 限制：`pronunciations` 最多 512 条，单条 `text` ≤32 字、`pinyin` ≤64 字符；`text` ≤20000 字；
 - 响应头：`X-Pronunciation-Mode`（实际模式）、`X-Pronunciation-Applied`（生效条数）。

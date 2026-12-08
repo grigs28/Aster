@@ -1,5 +1,10 @@
 ImageHub
 
+2026-12-08  v1.18.2 TTS 拼音能力徽章：
+- TTS 设置页、模型对比/设计/克隆的模型名后增加「拼」徽章；
+- 标注可直接读拼音的模型：IndexTTS-2.5（<字|PINYIN>）、IndexTTS-2（大写 token）、
+  MOSS15 / 8B（小写带调）；其它模型仍走同音字 tts_text；
+- README / API 文档同步说明徽章含义。
 2026-12-08  v1.18.1 VoxCPM2 风格模式修复：
 - 有 instruct 时强制走 reference-only 可控克隆，不再同时使用 prompt 续写；
 - 修复 prompt 续写模式把括号描述当正文、导致读出描述或乱码的问题；

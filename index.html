@@ -1883,7 +1883,7 @@ function renderModelTable(d){
   }
   html += `<tr><td colspan="${gpuIdxs.length + 9}" style="border-top:2px solid #3a4560;padding:0"></td></tr>`;
   html += `<tr style="background:#1a2233"><td colspan="${gpuIdxs.length + 9}" style="padding:6px 10px;font-weight:600">TTS 运行
-    <span data-tip="worker 数＝每卡 worker 数；并发＝勾选卡数 × worker 数。卡数固定 1；audio.cpp 系列 worker 固定 1、不可调，其它模型可调（上限见各行）。勾选的卡只在该模型加载时生效，同一时间只加载一个 TTS 模型；TTS 与图像互斥。Breeze TTS 2.0 权重为非商用许可，仅限研究/非商用" style="font-weight:400;color:#a9b3c6;font-size:13px;margin-left:8px;cursor:help">ⓘ 说明</span></td></tr>`;
+    <span data-tip="worker 数＝每卡 worker 数；并发＝勾选卡数 × worker 数。卡数固定 1；audio.cpp 系列 worker 固定 1、不可调，其它模型可调（上限见各行）。勾选的卡只在该模型加载时生效，同一时间只加载一个 TTS 模型；TTS 与图像互斥。Breeze TTS 2.0 权重为非商用许可，仅限研究/非商用。带「拼」徽章的模型支持直接读拼音：IndexTTS-2.5 &lt;字|PINYIN&gt;、IndexTTS-2 大写 token、MOSS15 小写带调；其它模型请用同音字 tts_text" style="font-weight:400;color:#a9b3c6;font-size:13px;margin-left:8px;cursor:help">ⓘ 说明</span></td></tr>`;
   for(const [m, name, tip, canD, sr] of ttsRows){
     if(m === "qwen3-tts"){
       const qcfg = tm[m] || {};
@@ -1893,7 +1893,7 @@ function renderModelTable(d){
       const qk = 1;                       // 每卡 worker 数：单卡 18G，固定 1
       html += `<tr data-grp="tts" data-model="${m}" style="border-top:1px solid #2d3445">
         <td style="text-align:center"><input type="checkbox" class="mEn" data-grp="tts" data-model="${m}" ${(qcfg.gpus || []).length || Object.keys(gw).length ? "checked" : ""}></td>
-        <td style="padding:6px 10px">${name}${srBadge(sr)}</td>${gpuCells("tts", m, sel)}
+        <td style="padding:6px 10px">${name}${srBadge(sr)}${pronBadge(m)}</td>${gpuCells("tts", m, sel)}
         <td style="text-align:center;color:var(--muted)" title="TTS 卡数固定 1">1</td>
         <td style="text-align:center"><input type="number" class="mWorker" min="1" max="1" value="${qk}" oninput="ttsConcRefresh(this)" onchange="ttsConcClamp(this)" style="width:52px"></td>
         <td class="tConcCell" style="text-align:center" data-tip="${sel.length} 卡 × ${qk} 个/卡 = ${sel.length * qk}"><span class="tConc">${sel.length * qk}</span></td>
@@ -1912,7 +1912,7 @@ function renderModelTable(d){
       const total = sel.length * k;
       html += `<tr data-grp="tts" data-model="${m}" style="border-top:1px solid #2d3445">
         <td style="text-align:center"><input type="checkbox" class="mEn" data-grp="tts" data-model="${m}" ${(cfg.gpus || []).length > 0 ? "checked" : ""}></td>
-        <td style="padding:6px 10px">${name}${srBadge(sr)}</td>${gpuCells("tts", m, sel)}
+        <td style="padding:6px 10px">${name}${srBadge(sr)}${pronBadge(m)}</td>${gpuCells("tts", m, sel)}
         <td style="text-align:center;color:var(--muted)" title="TTS 卡数固定 1">1</td>
         <td style="text-align:center"><input type="number" class="mWorker" min="1" max="${cap}" value="${k}"${locked ? ' disabled title="audio.cpp：一卡只能一个实例，不可调"' : ""} oninput="ttsConcRefresh(this)" onchange="ttsConcClamp(this)" style="width:52px${locked ? ";opacity:.6" : ""}"></td>
         <td class="tConcCell" style="text-align:center" data-tip="${sel.length} 卡 × ${k} 个/卡 = ${total}"><span class="tConc">${total}</span></td>
@@ -2861,6 +2861,18 @@ async function loadTTSVoiceLibrary(){
     });
   }
 }
+/* 能直接读拼音的模型：index 为网关 PRON_MODES 中非 homophone_only 的模型 */
+const TTS_PRON = {
+  "indextts2-5": "拼音注音：&lt;字|PINYIN&gt;，如 &lt;横|HENG4&gt;&lt;遭|ZAO1&gt;",
+  "indextts2": "大写拼音 token：如 HENG4ZAO1",
+  "moss15": "小写带调拼音：如 heng4 zao1",
+  "moss15-8b": "小写带调拼音：如 heng4 zao1",
+};
+function pronBadge(id){
+  const tip = TTS_PRON[id];
+  if(!tip) return "";
+  return `<span data-tip="${tip}" title="${tip}" style="margin-left:6px;padding:1px 5px;border-radius:4px;background:#7c3aed;color:#fff;font-size:11px;font-weight:600;vertical-align:1px;cursor:help">拼</span>`;
+}
 function renderJobModelChips(){
   const capsOf = m => m.capabilities || {};
   const designIds = TTS_MODELS.filter(m => capsOf(m).design).map(m=>m.id);
@@ -2869,7 +2881,7 @@ function renderJobModelChips(){
   const cloneList = cloneIds.length ? cloneIds : TTS_MODELS.map(m=>m.id);
   const mk = (m, cls) =>
     `<label class="sub" style="display:inline-flex;gap:4px;align-items:center;font-size:14px">
-      <input type="checkbox" class="${cls}" data-model="${esc(m.id)}" checked> ${esc(m.label)}
+      <input type="checkbox" class="${cls}" data-model="${esc(m.id)}" checked> ${esc(m.label)}${pronBadge(m.id)}
     </label>`;
   const dB = document.getElementById("designModels");
   if(dB) dB.innerHTML = TTS_MODELS.filter(m => designList.includes(m.id))
@@ -3002,7 +3014,7 @@ function renderCmpModels(){
   box.innerHTML = TTS_MODELS.map(m=>
     `<label class="modelrow" data-model="${esc(m.id)}">
       <input type="checkbox" class="cmp-model" data-model="${esc(m.id)}" onchange="cmpAvailability()">
-      <span style="min-width:0"><b>${esc(m.label)}</b><div class="sub">${esc(m.desc || "")}</div></span>
+      <span style="min-width:0"><b>${esc(m.label)}</b>${pronBadge(m.id)}<div class="sub">${esc(m.desc || "")}</div></span>
     </label>`).join("");
   cmpCounts();
 }
