@@ -1,5 +1,9 @@
 ImageHub
 
+2026-12-10  v1.26.8 k6 健康校验改为挑战-响应：
+- BFF 每次探测生成随机 nonce，/health 只对本次 nonce 返回 HMAC；
+- 静态截图无法重放，健康响应读取限制 4KB；
+- 比较使用 hmac.compare_digest。
 2026-12-10  v1.26.7 k6 身份改用令牌 HMAC 校验：
 - /health 返回令牌 HMAC，BFF 复用/接管/健康快照都要求 HMAC 正确；
 - 不再信任 pidfile 与 argv 子串；非可信实例直接停止；

@@ -87,10 +87,13 @@ class VideoReq(BaseModel):
 
 
 @app.get("/health")
-def health():
-    # 用 HMAC 证明持有令牌；未配置令牌时返回空串（仅回环依赖）
-    sig = (hmac.new(TOKEN.encode(), b"k6-health", hashlib.sha256).hexdigest()
-           if TOKEN else "")
+def health(request: Request):
+    # 挑战-响应：只对本次 nonce 返回 HMAC，静态截图无法重放
+    nonce = request.headers.get("x-k6-nonce", "")
+    sig = ""
+    if TOKEN and nonce:
+        sig = hmac.new(TOKEN.encode(), b"k6-health:" + nonce.encode(),
+                       hashlib.sha256).hexdigest()
     return {"ok": True, "ready": _state["ready"],
             "model": "kandinsky6-lite", "mem": _mem(),
             "load_s": _state["load_s"], "error": _state["error"],

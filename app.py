@@ -47,7 +47,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.26.7"         # ImageHub 版本号（1.26.1：Kandinsky 6 边界与回环加固）
+APP_VERSION = "1.26.8"         # ImageHub 版本号（1.26.1：Kandinsky 6 边界与回环加固）
 APP_BUILD = "2026-12-10"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -126,20 +126,30 @@ def _k6_loopback_ok(port=5574):
                for x in lines)
 
 
-def _k6_health_sig():
+def _k6_health_sig(nonce):
     import hashlib
     import hmac
-    return hmac.new(K6_TOKEN.encode(), b"k6-health",
+    return hmac.new(K6_TOKEN.encode(), b"k6-health:" + nonce.encode(),
                     hashlib.sha256).hexdigest()
 
 
 def _k6_health_ok(port=5574):
-    """/health 必须带正确 HMAC，证明对端持有内部令牌。"""
+    """挑战-响应：/health 必须对本次随机 nonce 返回正确 HMAC。"""
+    import hmac
+    import secrets
+    nonce = secrets.token_hex(16)
     try:
-        with urllib.request.urlopen(
-                f"http://127.0.0.1:{port}/health", timeout=3) as r:
-            d = json.loads(r.read())
-        return bool(d.get("ok") and d.get("auth") == _k6_health_sig())
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/health",
+            headers={"X-K6-Nonce": nonce})
+        with urllib.request.urlopen(req, timeout=3) as r:
+            body = r.read(4097)
+        if len(body) > 4096:
+            return False
+        d = json.loads(body)
+        sig = str(d.get("auth") or "")
+        return bool(d.get("ok") and sig
+                    and hmac.compare_digest(sig, _k6_health_sig(nonce)))
     except Exception:
         return False
 
