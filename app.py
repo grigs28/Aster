@@ -47,7 +47,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.23.7"         # ImageHub 版本号（1.23.7：Raylight 全预设最近匹配）
+APP_VERSION = "1.23.8"         # ImageHub 版本号（1.23.8：VID 调度说明与 ASR 迁移/owner 加固）
 APP_BUILD = "2026-12-10"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -900,13 +900,17 @@ def _ensure_schema():
                 duration REAL, elapsed REAL, rtf REAL, owner TEXT)""")
             conn.execute("""CREATE INDEX IF NOT EXISTS idx_asr_results_created
                 ON asr_results(created DESC)""")
-            conn.execute("""CREATE INDEX IF NOT EXISTS idx_asr_results_owner
-                ON asr_results(owner, created DESC)""")
             try:
                 conn.execute("ALTER TABLE asr_results ADD COLUMN owner TEXT")
                 conn.commit()
             except Exception:
                 pass
+            # owner 索引必须放在 ALTER 之后：旧库建表时没有 owner 列
+            try:
+                conn.execute("""CREATE INDEX IF NOT EXISTS idx_asr_results_owner
+                    ON asr_results(owner, created DESC)""")
+            except Exception:
+                logger.warning("ASR owner 索引创建失败", exc_info=True)
             conn.execute("PRAGMA journal_mode=WAL")
             try:
                 conn.execute("ALTER TABLE jobs ADD COLUMN status TEXT DEFAULT 'done'")
@@ -3571,10 +3575,17 @@ def _video_owner(apikey, request):
 
 
 def _request_identity(request, apikey=None):
-    if apikey:
-        return "key:" + _hash_key(str(apikey))
-    auth = (request.headers.get("authorization") or "")
-    if auth.lower().startswith("bearer "):
+    """调用方身份：只采用通过校验的凭据，避免用未校验字段伪造 owner。"""
+    raw = str(apikey or "").strip()
+    if raw:
+        try:
+            ok, _ = _key_valid(raw)
+        except Exception:
+            ok = False
+        if ok:
+            return "key:" + _hash_key(raw)
+    if request is not None and _api_key_user(request):
+        auth = request.headers.get("authorization") or ""
         return "key:" + _hash_key(auth[7:].strip())
     u = (request.session.get("user") or {}) if request is not None else {}
     return "user:" + str(u.get("id") or u.get("username") or "anonymous")
