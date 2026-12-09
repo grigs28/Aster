@@ -312,6 +312,7 @@ TTS 继续使用 `preset / clone / design / style` 和「拼」「48kHz」标签
 - 先按独立显存池运行，允许与 TTS/IMG 共卡；
 - 状态页增加 ASR 分区；
 - 完成 Qwen3-ASR / Paraformer / SenseVoice 至少一个通道。
+- 2026-12-09 进展：ASR 网关 :5577 已接入 Qwen3-ASR、Paraformer、SenseVoice、Whisper；租约/优先级仍在 Phase 3。
 
 ### Phase 3：统一协调器
 

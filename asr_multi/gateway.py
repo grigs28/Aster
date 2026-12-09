@@ -1,0 +1,373 @@
+"""ASR 网关：管理 ASR worker 池，提供转写 API。
+
+运行：
+  /opt/conda3/envs/imagegen/bin/python -m asr_multi.gateway --port 5577
+
+模型来自 settings.json 的 asr_models：
+  {"qwen3-asr-1.7b": {"gpus": [0, 1], "cards": 1, "workers": 1}}
+"""
+import argparse
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+
+import requests
+import uvicorn
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.responses import PlainTextResponse
+
+BASE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(BASE)
+if REPO not in sys.path:
+    sys.path.insert(0, REPO)
+
+PY_ASR = "/opt/vLLM/asr/.venv/bin/python"
+SETTINGS_FILE = os.environ.get("IMAGEHUB_SETTINGS", "/opt/vLLM/imagehub/settings.json")
+
+# 已实现 available=True；其余模型先占位，下载/适配后打开。
+WORKERS = {
+    "qwen3-asr-1.7b": {
+        "port": 5750, "py": PY_ASR,
+        "mod": "asr_multi.workers.qwen3_asr_worker",
+        "model_dir": "/opt/models/Qwen/Qwen3-ASR-1.7B",
+        "desc": "Qwen3-ASR 1.7B：30 语言 + 22 中文方言，Apache-2.0",
+        "mem": 5000, "per_card_max": 2, "available": True,
+        "capabilities": {"streaming": False, "timestamps": False, "language_id": True},
+    },
+    "paraformer-zh": {
+        "port": 5760, "py": PY_ASR,
+        "mod": "asr_multi.workers.funasr_worker",
+        "model_dir": "/opt/models/iic/paraformer-zh",
+        "desc": "Paraformer-zh 220M：中文流式/长音频，FunASR",
+        "mem": 1500, "per_card_max": 4, "available": True,
+        "capabilities": {"streaming": True, "timestamps": True, "language_id": False},
+    },
+    "sensevoice-small": {
+        "port": 5770, "py": PY_ASR,
+        "mod": "asr_multi.workers.funasr_worker",
+        "model_dir": "/opt/models/iic/SenseVoiceSmall",
+        "desc": "SenseVoice-Small 234M：短音频、情绪/事件检测",
+        "mem": 1500, "per_card_max": 4, "available": True,
+        "capabilities": {"streaming": False, "timestamps": True, "language_id": True},
+    },
+    "whisper-large-v3-turbo": {
+        "port": 5780, "py": PY_ASR,
+        "mod": "asr_multi.workers.whisper_worker",
+        "model_dir": "/opt/models/openai/whisper-large-v3-turbo",
+        "desc": "Whisper large-v3-turbo：99 语言，MIT",
+        "mem": 3500, "per_card_max": 3, "available": True,
+        "capabilities": {"streaming": False, "timestamps": True, "language_id": True},
+    },
+    "granite-speech-4.1-2b": {
+        "port": 5790, "py": PY_ASR,
+        "mod": "asr_multi.workers.granite_worker",
+        "model_dir": "/opt/models/ibm-granite/granite-speech-4.1-2b",
+        "desc": "Granite Speech 4.1 2B：英语高精度/翻译，Apache-2.0",
+        "mem": 6000, "per_card_max": 2, "available": False,
+        "capabilities": {"streaming": False, "timestamps": False, "language_id": True},
+    },
+}
+
+app = FastAPI(title="ASR Multi Gateway")
+_pool_lock = threading.Lock()
+_procs = {}
+_rr = {}
+_rr_lock = threading.Lock()
+
+
+def _settings():
+    try:
+        with open(SETTINGS_FILE, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def _next_base(model):
+    base = WORKERS[model]["port"]
+    higher = [w["port"] for m, w in WORKERS.items()
+              if m != model and w["port"] > base]
+    return min(higher) if higher else 65535
+
+
+def _pool(model):
+    cfg = (_settings().get("asr_models") or {}).get(model) or {}
+    info = WORKERS[model]
+    gpus = sorted({int(g) for g in (cfg.get("gpus") or [])})
+    try:
+        per = int(cfg.get("workers") or 0)
+    except (TypeError, ValueError):
+        per = 0
+    if not gpus or per <= 0:
+        return []
+    per = min(per, info.get("per_card_max", per))
+    total = per * len(gpus)
+    base = info["port"]
+    if total > 64 or base + total > _next_base(model):
+        return []
+    out = []
+    for i in range(total):
+        out.append({"port": base + i, "gpus": [gpus[i // per]]})
+    return out
+
+
+def _url(port, path):
+    return f"http://127.0.0.1:{port}{path}"
+
+
+def _health(port, model=None):
+    try:
+        r = requests.get(_url(port, "/health"), timeout=5)
+        if r.status_code != 200:
+            return None
+        d = r.json()
+        if not d.get("ok"):
+            return None
+        if model and d.get("model") != model:
+            return None
+        return d
+    except Exception:
+        return None
+
+
+def _alive_workers(model):
+    return [w for w in _pool(model) if _health(w["port"], model)]
+
+
+def _loaded_workers(model):
+    return [w for w in _pool(model)
+            if (_health(w["port"], model) or {}).get("loaded")]
+
+
+def _free_mem(gpu):
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "-i", str(gpu), "--query-gpu=memory.free",
+             "--format=csv,noheader,nounits"], text=True)
+        return int(out.strip())
+    except Exception:
+        return None
+
+
+def _evict_idle_asr(exclude):
+    """ASR 模型之间按需让位：只卸载 active=0 的其它 ASR 实例，不动 TTS/IMG。"""
+    for other in WORKERS:
+        if other == exclude or not WORKERS[other].get("available"):
+            continue
+        for w in _pool(other):
+            h = _health(w["port"], other) or {}
+            if not h.get("loaded"):
+                continue
+            try:
+                if int(h.get("active") or 0) > 0:
+                    continue
+            except (TypeError, ValueError):
+                continue
+            try:
+                requests.post(_url(w["port"], "/unload"), timeout=30)
+            except Exception:
+                pass
+
+
+def _start(model, w):
+    key = (model, w["port"])
+    with _pool_lock:
+        p = _procs.get(key)
+        if p is not None and p.poll() is None:
+            return True
+    info = WORKERS[model]
+    if not info.get("available"):
+        return False
+    free = _free_mem(w["gpus"][0])
+    if free is None or free < info["mem"] + 1024:
+        _evict_idle_asr(model)
+        time.sleep(1)
+        free = _free_mem(w["gpus"][0])
+    if free is None or free < info["mem"] + 1024:
+        return False
+    env = os.environ.copy()
+    env["CUDA_VISIBLE_DEVICES"] = ",".join(str(g) for g in w["gpus"])
+    env["ASR_MODEL_NAME"] = model
+    env["ASR_MODEL_DIR"] = info["model_dir"]
+    log = open(f"/tmp/asr_{model}_{w['port']}.log", "ab")
+    p = subprocess.Popen(
+        [info["py"], "-m", info["mod"], "--port", str(w["port"])],
+        cwd=REPO, env=env, stdout=log, stderr=log, start_new_session=True)
+    with _pool_lock:
+        _procs[key] = p
+    t0 = time.time()
+    while time.time() - t0 < 120:
+        if _health(w["port"], model):
+            return True
+        if p.poll() is not None:
+            return False
+        time.sleep(1)
+    return False
+
+
+def _ensure(model):
+    pool = _pool(model)
+    if not pool:
+        return False
+    if not WORKERS[model].get("available"):
+        return False
+    ok = False
+    for w in pool:
+        if not _health(w["port"], model):
+            if not _start(model, w):
+                continue
+        try:
+            r = requests.post(_url(w["port"], "/load"), timeout=900)
+            if r.status_code == 200:
+                ok = True
+        except Exception:
+            pass
+    return ok
+
+
+def _pick(model):
+    workers = _loaded_workers(model)
+    if not workers:
+        return None
+    states = []
+    for w in workers:
+        h = _health(w["port"], model) or {}
+        try:
+            active = max(0, int(h.get("active") or 0))
+        except (TypeError, ValueError):
+            active = 0
+        states.append((w, active))
+    low = min(a for _w, a in states)
+    cand = [w for w, a in states if a == low]
+    with _rr_lock:
+        i = _rr.get(model, 0)
+        _rr[model] = i + 1
+    return cand[i % len(cand)]
+
+
+@app.get("/health")
+def health():
+    return {"ok": True, "models": {m: bool(_loaded_workers(m)) for m in WORKERS}}
+
+
+@app.get("/api/models")
+def models():
+    out = {}
+    for m, info in WORKERS.items():
+        pool = _pool(m)
+        out[m] = {
+            "desc": info["desc"],
+            "available": bool(info.get("available")),
+            "capabilities": info.get("capabilities", {}),
+            "configured": len(pool),
+            "running": len(_alive_workers(m)),
+            "loaded": len(_loaded_workers(m)),
+            "workers": [{"port": w["port"], "gpus": w["gpus"],
+                         "alive": bool(_health(w["port"], m))} for w in pool],
+        }
+    return {"ok": True, "models": out}
+
+
+@app.post("/api/load")
+def load(req: dict):
+    model = (req.get("model") or "").strip()
+    if model not in WORKERS:
+        raise HTTPException(400, f"model 必须是 {list(WORKERS)}")
+    if not WORKERS[model].get("available"):
+        raise HTTPException(501, f"{model} 尚未接入")
+    if not _pool(model):
+        raise HTTPException(409, f"{model} 未在 settings.json 的 asr_models 中配置")
+    if not _ensure(model):
+        raise HTTPException(503, f"{model} 加载失败（显存不足或服务异常）")
+    return {"ok": True, "running": len(_alive_workers(model))}
+
+
+@app.post("/api/unload")
+def unload(req: dict | None = None):
+    model = (req or {}).get("model") or ""
+    if model and model not in WORKERS:
+        raise HTTPException(400, "未知模型")
+    targets = [model] if model else list(WORKERS)
+    for m in targets:
+        for w in _pool(m):
+            try:
+                requests.post(_url(w["port"], "/unload"), timeout=30)
+            except Exception:
+                pass
+    return {"ok": True}
+
+
+@app.get("/api/status/detail")
+def status_detail():
+    out = {}
+    for m in WORKERS:
+        out[m] = []
+        for w in _loaded_workers(m):
+            h = _health(w["port"], m) or {}
+            out[m].append({"port": w["port"], "gpus": w["gpus"],
+                           "active": h.get("active", 0),
+                           "mem": h.get("mem")})
+    return {"ok": True, "models": out}
+
+
+async def _do_transcribe(file: UploadFile, model: str, language: str,
+                         prompt: str, response_format: str):
+    if model not in WORKERS:
+        raise HTTPException(400, f"model 必须是 {list(WORKERS)}")
+    if not WORKERS[model].get("available"):
+        raise HTTPException(501, f"{model} 尚未接入")
+    if not _ensure(model):
+        raise HTTPException(503, f"{model} 加载失败（显存不足或服务异常）")
+    w = _pick(model)
+    if not w:
+        raise HTTPException(503, "没有可用 ASR worker")
+    data = await file.read()
+    files = {"file": (file.filename or "audio.wav", data,
+                      file.content_type or "audio/wav")}
+    form = {"language": language or "auto",
+            "prompt": prompt or "",
+            "response_format": response_format or "json"}
+    try:
+        r = requests.post(_url(w["port"], "/transcribe"), data=form,
+                          files=files, timeout=1800)
+    except Exception:
+        raise HTTPException(503, "ASR worker 不可达")
+    if r.status_code != 200:
+        raise HTTPException(r.status_code, r.text[:300])
+    if response_format == "text":
+        return PlainTextResponse(r.text)
+    return r.json()
+
+
+@app.post("/api/transcribe")
+async def api_transcribe(file: UploadFile = File(...),
+                         model: str = Form("qwen3-asr-1.7b"),
+                         language: str = Form("auto"),
+                         prompt: str = Form(""),
+                         response_format: str = Form("json")):
+    return await _do_transcribe(file, model, language, prompt, response_format)
+
+
+@app.post("/v1/audio/transcriptions")
+async def openai_transcribe(file: UploadFile = File(...),
+                            model: str = Form("qwen3-asr-1.7b"),
+                            language: str = Form("auto"),
+                            prompt: str = Form(""),
+                            response_format: str = Form("json"),
+                            temperature: float = Form(0.0)):
+    return await _do_transcribe(file, model, language, prompt, response_format)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=5577)
+    args = ap.parse_args()
+    uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+
+
+if __name__ == "__main__":
+    main()

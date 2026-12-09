@@ -45,8 +45,8 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.18.4"         # ImageHub 版本号（1.18.4：拼音徽章弱化）
-APP_BUILD = "2026-12-08"
+APP_VERSION = "1.19.0"         # ImageHub 版本号（1.19.0：ASR 接入）
+APP_BUILD = "2026-12-09"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
 logger = logging.getLogger("imagehub")
@@ -70,6 +70,7 @@ COMFY_INPUT = "/opt/ComfyUI/input"
 
 # TTS 服务（Qwen3-TTS 1.7B 三变体；2 个 worker，各绑一张 GPU）
 TTS_PORT = int(os.environ.get("IMAGEHUB_TTS_PORT", "5570"))
+ASR_GATEWAY_URL = os.environ.get("ASR_GATEWAY_URL", "http://127.0.0.1:5577")
 TTS_WORKER_PORTS = [int(x) for x in os.environ.get(
     "IMAGEHUB_TTS_PORTS", f"{TTS_PORT},{TTS_PORT + 1}").split(",") if x.strip()]
 if not TTS_WORKER_PORTS:
@@ -116,6 +117,7 @@ _DEF_SETTINGS = {"backend": "direct", "gate": False, "clocks": False,
                  "tts_models": {"qwen3-tts": {}, "cosyvoice3": {},
                                 "indextts2": {}, "moss": {}},
                  "tts_enabled": True, "img_models": {},
+                 "asr_models": {},
                  "tts_fallback": "", "img_fallback": ""}
 
 TTS_MULTI_MODELS = ("cosyvoice3", "indextts2", "indextts2-5", "breeze-tts",
@@ -129,6 +131,12 @@ TTS_PER_CARD_MAX = {"qwen3-tts": 1, "cosyvoice3": 5, "indextts2": 2,
                     "indextts2-5": 2, "breeze-tts": 2, "fish-s2-pro": 1, "gpt-sovits": 3,
                     "moss": 1, "moss-vg": 1, "moss15": 1,
                     "moss15-8b": 1, "voxcpm2": 2}
+# ASR 模型（轻量，可与 IMG/TTS 共卡；cards 固定 1）
+ASR_CFG_MODELS = ("qwen3-asr-1.7b", "paraformer-zh", "sensevoice-small",
+                  "whisper-large-v3-turbo", "granite-speech-4.1-2b")
+ASR_PER_CARD_MAX = {"qwen3-asr-1.7b": 2, "paraformer-zh": 4,
+                    "sensevoice-small": 4, "whisper-large-v3-turbo": 3,
+                    "granite-speech-4.1-2b": 2}
 IMG_MODELS = ("qwen", "zimage", "moss", "edit", "h3")
 
 
@@ -314,6 +322,53 @@ def _clean_tts_models(raw):
                 out[m] = {"gpus": [], "cards": 1, "workers": 0,
                           "concurrency": 0}
     for m in TTS_CFG_MODELS:
+        out.setdefault(m, {"gpus": [], "cards": 1, "workers": 0,
+                           "concurrency": 0})
+    for m, c in out.items():
+        total = int(c.get("workers") or 0) * len(c.get("gpus") or [])
+        if total > 64:
+            raise HTTPException(
+                400, f"{m}: 总实例数 {total}（卡数×每卡 worker）超过 64")
+    return out
+
+
+def _clean_asr_models(raw):
+    """ASR 配置：{model: {gpus: [卡...], workers: 每卡 worker 数}}。
+    每实例只占一张卡；总实例 = 卡数 × 每卡 worker；cards 固定 1。"""
+    allowed = set(_gpu_indices())
+    base = dict(_settings.get("asr_models") or {})
+    out = {}
+    for m in ASR_CFG_MODELS:
+        cfg = base.get(m) or {}
+        if cfg:
+            out[m] = dict(cfg)
+    for m, cfg in (raw or {}).items():
+        if m not in ASR_CFG_MODELS:
+            continue
+        cfg = cfg or {}
+        gpus = []
+        for g in (cfg.get("gpus") or []):
+            try:
+                g = int(g)
+            except (TypeError, ValueError):
+                continue
+            if g in allowed and g not in gpus:
+                gpus.append(g)
+        try:
+            workers = int(cfg.get("workers") or 0)
+        except (TypeError, ValueError):
+            workers = 0
+        workers = min(max(0, workers), ASR_PER_CARD_MAX.get(m, 64))
+        try:
+            conc = int(cfg.get("concurrency") or 0)
+        except (TypeError, ValueError):
+            conc = 0
+        conc = max(0, min(64, conc))
+        if conc <= 0:
+            conc = workers * len(gpus)
+        out[m] = {"gpus": sorted(gpus), "cards": 1, "workers": workers,
+                  "concurrency": conc}
+    for m in ASR_CFG_MODELS:
         out.setdefault(m, {"gpus": [], "cards": 1, "workers": 0,
                            "concurrency": 0})
     for m, c in out.items():
@@ -3483,6 +3538,7 @@ class SettingsReq(BaseModel):
     tts_gpu_workers: Optional[dict] = None
     tts_models: Optional[dict] = None
     tts_enabled: Optional[bool] = None
+    asr_models: Optional[dict] = None
     img_models: Optional[dict] = None
     tts_fallback: Optional[str] = None
     img_fallback: Optional[str] = None
@@ -3543,6 +3599,8 @@ def api_set_settings(req: SettingsReq, request: Request):
         _settings["tts_models"] = _clean_tts_models(req.tts_models)
     if req.tts_enabled is not None:
         _settings["tts_enabled"] = bool(req.tts_enabled)
+    if req.asr_models is not None:
+        _settings["asr_models"] = _clean_asr_models(req.asr_models)
     if req.img_models is not None:
         _settings["img_models"] = _clean_img_models(req.img_models)
     if req.tts_fallback is not None:
@@ -5205,6 +5263,80 @@ def v1_audio_speech(req: TTSSpeechReq, request: Request):
         logger.warning("TTS 网关不可达", exc_info=True)
         raise HTTPException(503, "TTS 网关不可达")
     return _tts_audio_response(audio)
+
+
+@app.get("/api/asr/models")
+def api_asr_models():
+    """ASR 网关模型与 worker 状态（设置页 / 前端选择用）。"""
+    try:
+        rq = urllib.request.Request(ASR_GATEWAY_URL + "/api/models")
+        with urllib.request.urlopen(rq, timeout=10) as r:
+            data = json.loads(r.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        raise HTTPException(e.code, e.read().decode("utf-8", "ignore")[:200])
+    except Exception:
+        raise HTTPException(503, "ASR 网关不可达")
+    return data
+
+
+@app.post("/api/asr/preload")
+def api_asr_preload(req: dict, request: Request):
+    _require_admin(request)
+    model = (req.get("model") or "").strip()
+    if model not in ASR_CFG_MODELS:
+        raise HTTPException(400, "未知 ASR 模型")
+    body = json.dumps({"model": model}).encode()
+    rq = urllib.request.Request(ASR_GATEWAY_URL + "/api/load", data=body,
+                                method="POST",
+                                headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(rq, timeout=1800) as r:
+            return json.loads(r.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        raise HTTPException(e.code if e.code >= 400 else 503,
+                            e.read().decode("utf-8", "ignore")[:300])
+    except Exception:
+        raise HTTPException(503, "ASR 网关不可达")
+
+
+@app.post("/v1/audio/transcriptions")
+async def v1_audio_transcriptions(
+        request: Request,
+        file: UploadFile = File(...),
+        model: str = Form("qwen3-asr-1.7b"),
+        language: str = Form("auto"),
+        prompt: str = Form(""),
+        response_format: str = Form("json"),
+        apikey: str = Form("")):
+    """OpenAI 兼容语音转文字；实际由 ASR 网关（5577）调度。"""
+    if not _tts_authed(apikey, request):
+        raise HTTPException(401, "需要 API Key（网页登录状态可直接调用）")
+    if model not in ASR_CFG_MODELS:
+        raise HTTPException(400, f"model 必须是 {list(ASR_CFG_MODELS)}")
+    if response_format not in ("json", "text"):
+        raise HTTPException(400, "response_format 仅支持 json / text")
+    data = await file.read(200 * 1024 * 1024 + 1)
+    if len(data) > 200 * 1024 * 1024:
+        raise HTTPException(400, "音频文件超过 200MB")
+    body, ctype = _multipart_encode(
+        {"model": model, "language": language or "auto",
+         "prompt": prompt or "", "response_format": response_format},
+        {"file": (file.filename or "audio.wav", data,
+                  file.content_type or "audio/wav")})
+    rq = urllib.request.Request(
+        ASR_GATEWAY_URL + "/v1/audio/transcriptions", data=body, method="POST",
+        headers={"Content-Type": ctype})
+    try:
+        with urllib.request.urlopen(rq, timeout=1800) as r:
+            out = r.read()
+            mt = r.headers.get_content_type() or "application/json"
+    except urllib.error.HTTPError as e:
+        raise HTTPException(e.code if e.code >= 400 else 503,
+                            e.read().decode("utf-8", "ignore")[:300])
+    except Exception:
+        logger.warning("ASR 网关不可达", exc_info=True)
+        raise HTTPException(503, "ASR 网关不可达")
+    return Response(content=out, media_type=mt)
 
 
 @app.get("/api/tts/history")

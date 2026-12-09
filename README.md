@@ -293,6 +293,23 @@ TTS 的部署/调用能力见 `GET /api/models` 的 `capabilities` 字段；`/ap
 接口与参数详见 `docs/TTS多模型API调用说明.md`，调度逻辑见 `docs/TTS调度逻辑说明.md`；
 GPT-SoVITS V5 接入与字典实测见 `docs/GPT-SoVITS-V5接入与字典测试-2026-12-08.md`。
 
+### ASR（asr_multi 网关 :5577）
+
+| model | 模型 | 显存（实测） | 速度（3090） | 说明 |
+|-------|------|------:|------:|------|
+| `qwen3-asr-1.7b` | Qwen3-ASR 1.7B | 约 4.5G | RTF 0.18~0.24 | 30 语言 + 22 中文方言，Apache-2.0，默认主模型 |
+| `paraformer-zh` | Paraformer-zh 220M | 约 1G | RTF 0.05~0.06 | 中文流式/长音频，FunASR |
+| `sensevoice-small` | SenseVoice-Small 234M | 约 1G | RTF 0.01~0.04 | 短音频、情绪/事件检测 |
+| `whisper-large-v3-turbo` | Whisper large-v3-turbo | 约 3~4G | RTF 0.10 | 99 语言，MIT |
+| `granite-speech-4.1-2b` | Granite Speech 4.1 2B | — | — | 英语/翻译，待接入 |
+
+- 设置页新增「ASR 运行」分组，语义与 TTS 一致：worker 数＝每卡 worker 数，并发＝勾选卡数 × worker；
+- ASR 为轻量模型，可与 IMG/TTS 共卡，不参与 TTS 模型切换；
+- 对外接口：`POST /v1/audio/transcriptions`（OpenAI 兼容）；
+- ASR 模型之间按需让位：显存不足时只卸载空闲的其它 ASR 实例，不动 TTS/IMG；
+- 安装、API 与实测见 `docs/ASR接入与实测-2026-12-09.md`；
+- 三类模型统一协调规则见 `docs/ASR-TTS-IMG统一协调规则-2026-12-09.md`。
+
 ---
 
 ## 环境要求
@@ -603,6 +620,7 @@ curl -X POST https://<IP>:5569/v1/audio/speech \
 | 接口 | 说明 |
 |------|------|
 | `POST /v1/audio/speech` | OpenAI 兼容，映射 CustomVoice；`input`、`voice`、`language`、`response_format=wav` |
+| `POST /v1/audio/transcriptions` | OpenAI 兼容语音转文字；`file`、`model`、`language`、`response_format=json/text` |
 | `POST /api/tts/speak` | Web UI 用；`variant=custom|design`、`text`、`language`、`speaker`、`instruct` |
 | `POST /api/tts/clone` | multipart：`ref_audio`、`text`、`language`、`ref_text?`、`x_vector_only_mode?` |
 | `POST /api/tts/voices/clone` | 注册克隆音色：`ref_audio`、`name`、`ref_text?` → `voice_id` |

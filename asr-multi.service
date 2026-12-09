@@ -1,0 +1,17 @@
+[Unit]
+Description=ASR Multi Gateway (Qwen3-ASR / Paraformer / SenseVoice / Whisper)
+After=network.target
+
+[Service]
+Type=simple
+User=grigs
+Group=grigs
+WorkingDirectory=/opt/vLLM/imagehub
+Environment=IMAGEHUB_SETTINGS=/opt/vLLM/imagehub/settings.json
+ExecStart=/opt/conda3/envs/imagegen/bin/python -m asr_multi.gateway --port 5577
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target

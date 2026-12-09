@@ -1,5 +1,13 @@
 ImageHub
 
+2026-12-09  v1.19.0 ASR 接入：
+- 新增 asr_multi 网关 :5577 与 4 个 ASR worker：
+  qwen3-asr-1.7b、paraformer-zh、sensevoice-small、whisper-large-v3-turbo；
+- 新增 BFF POST /v1/audio/transcriptions（OpenAI 兼容，json/text）；
+- 设置页新增「ASR 运行」分组：GPU 勾选、每卡 worker、并发、预热、ASR 标签；
+- ASR 轻量，可与 IMG/TTS 共卡，不参与 TTS 模型切换；
+- Granite Speech 4.1 权重已下载，worker 待接入；
+- 新增 docs/ASR接入与实测-2026-12-09.md 与 asr-multi.service。
 2026-12-09  v1.18.4 拼音徽章弱化：
 - 「拼」徽章从实心紫底改为细边框幽灵样式，降低对模型名和正文的干扰；
 - 字号 10px、弱化颜色，悬停仍显示完整拼音写法提示。

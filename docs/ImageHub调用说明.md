@@ -277,7 +277,7 @@ curl -H "X-Api-Key: ih-..." http://192.168.0.70:5576/api/status/detail # 同一�
 
 ## 九、语音合成（TTS）
 
-TTS 有两层入口：ImageHub 的本地 Qwen3-TTS 服务（内部 `127.0.0.1:5570/5571`，对外经 `5569`）和多模型网关（`5576`，支持 qwen3-tts / cosyvoice3 / indextts2 / indextts2-5 / breeze-tts / fish-s2-pro / gpt-sovits / voxcpm2 / moss / moss-vg / moss15 系列）。两者都与图像模型**互斥**：图像请求会先停 TTS，TTS 请求会先停图像；双方忙则 FIFO 排队。Qwen 的每个本地 worker 都加载三个 1.7B 子模型（CustomVoice / VoiceDesign / Base），首次加载约 8 秒。
+TTS 有两层入口：ImageHub 的本地 Qwen3-TTS 服务（内部 `127.0.0.1:5570/5571`，对外经 `5569`）和多模型网关（`5576`，支持 qwen3-tts / cosyvoice3 / indextts2 / indextts2-5 / breeze-tts / fish-s2-pro / gpt-sovits / voxcpm2 / moss / moss-vg / moss15 系列）。两者都与图像模型**互斥**：图像请求会先停 TTS，TTS 请求会先停图像；双方忙则 FIFO 排队。ASR 走独立网关 `asr_multi`（内部 `127.0.0.1:5577`），对外经 `/v1/audio/transcriptions`；ASR 是轻量模型，可与 IMG/TTS 共卡，不参与 TTS 模型切换。Qwen 的每个本地 worker 都加载三个 1.7B 子模型（CustomVoice / VoiceDesign / Base），首次加载约 8 秒。
 
 **能力矩阵**（`/api/models` 与 `/api/tts/voice_library` 都返回 `capabilities`）：
 
@@ -341,6 +341,34 @@ curl --cacert imagehub.crt -X POST https://192.168.0.70:5569/v1/audio/speech \
 | `apikey` | string | 是 | 也可用 Bearer 或网页会话 |
 
 响应：`audio/wav`，24kHz 单声道。
+
+### POST /v1/audio/transcriptions（OpenAI 兼容，ASR）
+
+```bash
+curl --cacert imagehub.crt -X POST https://192.168.0.70:5569/v1/audio/transcriptions \
+  -F "apikey=ih-..." \
+  -F "model=qwen3-asr-1.7b" \
+  -F "language=Chinese" \
+  -F "response_format=json" \
+  -F "file=@audio.wav"
+```
+
+| 参数 | 类型 | 必填 | 说明 |
+|------|------|------|------|
+| `file` | file | 是 | 音频文件，≤200MB、≤20 分钟 |
+| `model` | string | 否 | `qwen3-asr-1.7b`（默认）/ `paraformer-zh` / `sensevoice-small` / `whisper-large-v3-turbo` |
+| `language` | string | 否 | `auto` 或语言名/代码 |
+| `prompt` | string | 否 | 热词/上下文提示 |
+| `response_format` | string | 否 | `json` / `text` |
+| `apikey` | string | 是 | 也可用 Bearer 或网页会话 |
+
+响应：
+
+```json
+{"text":"他今天去银行取钱，行长同意了他的申请。","language":"Chinese","duration":3.84,"elapsed":0.72,"rtf":0.19}
+```
+
+SenseVoice 额外返回 `emotion` / `events`；详见 `docs/ASR接入与实测-2026-12-09.md`。
 
 ### POST /api/tts/speak（自定义音色 / 声音设计）
 

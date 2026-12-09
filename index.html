@@ -1810,12 +1810,13 @@ function renderModelTable(d){
   const gpuIdxs = d.gpu_indices || [0,1,2,3];
   const im = d.img_models || {};
   const tm = d.tts_models || {};
+  const am = d.asr_models || {};
   const gw = d.tts_gpu_workers || {};
   const mc = d.model_concurrency || {};
   const tb = document.querySelector("#modelTable tbody");
   if(!tb) return;
   const gpuCells = (grp, m, sel) => gpuIdxs.map(i =>
-    `<td style="text-align:center;padding:6px 8px"><input type="checkbox" class="mGpu" data-grp="${grp}" data-model="${m}" data-gpu="${i}" ${sel.includes(Number(i)) ? "checked" : ""}${grp === "tts" ? ' onchange="ttsConcRefresh(this)"' : ""}></td>`).join("");
+    `<td style="text-align:center;padding:6px 8px"><input type="checkbox" class="mGpu" data-grp="${grp}" data-model="${m}" data-gpu="${i}" ${sel.includes(Number(i)) ? "checked" : ""}${(grp === "tts" || grp === "asr") ? ' onchange="ttsConcRefresh(this)"' : ""}></td>`).join("");
   const imgRows = [
     ["qwen", "qwen", 2, "Qwen-Image 2.1 Turbo：双卡 split，单实例约 18GB。建议勾 2 张卡；1536/2048 依赖 VAE tiling。"],
     ["zimage", "zimage", 1, "Z-Image Turbo：单卡运行，轻量快速。"],
@@ -1844,6 +1845,17 @@ function renderModelTable(d){
     "indextts2-5": 2, "breeze-tts": 2, "fish-s2-pro": 1, "gpt-sovits": 3,
     "moss": 1, "moss-vg": 1, "moss15": 1, "moss15-8b": 1, "voxcpm2": 2};
   const ttsPerCardLocked = new Set(["moss15", "moss15-8b"]);
+  const asrRows = [
+    ["qwen3-asr-1.7b", "Qwen3-ASR 1.7B", "1.7B，30 语言 + 22 中文方言，Apache-2.0；实测约 4.5G，1 卡最多 2 个 worker。", true],
+    ["paraformer-zh", "Paraformer-zh", "220M，中文流式/长音频，RTF 约 0.025；约 1~2G，1 卡最多 4 个 worker。", true],
+    ["sensevoice-small", "SenseVoice-Small", "234M，短音频、情绪/事件检测；约 1~2G，1 卡最多 4 个 worker。", true],
+    ["whisper-large-v3-turbo", "Whisper large-v3-turbo", "99 语言，MIT；约 3~4G，1 卡最多 3 个 worker。", true],
+    ["granite-speech-4.1-2b", "Granite Speech 4.1 2B", "英语高精度/翻译，Apache-2.0；约 4~6G，1 卡最多 2 个 worker。", false],
+  ];
+  const asrPerCardMax = {"qwen3-asr-1.7b": 2, "paraformer-zh": 4,
+    "sensevoice-small": 4, "whisper-large-v3-turbo": 3,
+    "granite-speech-4.1-2b": 2};
+  const asrBadge = `<span style="margin-left:6px;padding:0 4px;border:1px solid #2f6f78;border-radius:3px;color:#7dd3fc;font-size:10px;font-weight:600;line-height:15px;vertical-align:1px">ASR</span>`;
   const srBadge = (sr) => sr === "48k"
     ? `<span style="margin-left:6px;padding:1px 6px;border-radius:4px;background:#1d4ed8;color:#fff;font-size:12px;font-weight:600">48kHz</span>`
     : sr === "44k"
@@ -1922,6 +1934,28 @@ function renderModelTable(d){
         <td style="text-align:center"><span data-tip="${tip}" style="color:#a9b3c6">ⓘ</span></td></tr>`;
     }
   }
+  html += `<tr><td colspan="${gpuIdxs.length + 9}" style="border-top:2px solid #3a4560;padding:0"></td></tr>`;
+  html += `<tr style="background:#1a2233"><td colspan="${gpuIdxs.length + 9}" style="padding:6px 10px;font-weight:600">ASR 运行
+    <span data-tip="worker 数＝每卡 worker 数；并发＝勾选卡数 × worker 数。卡数固定 1。ASR 是轻量模型，可与 TTS/IMG 共卡；ASR 不参与 TTS 模型切换，同一 ASR 模型可多实例。Qwen3-ASR 已接入，其余模型待接入。" style="font-weight:400;color:#a9b3c6;font-size:13px;margin-left:8px;cursor:help">ⓘ 说明</span></td></tr>`;
+  for(const [m, name, tip, available] of asrRows){
+    const cfg = am[m] || {};
+    const sel = (cfg.gpus || []).map(Number);
+    const cap = asrPerCardMax[m] || 1;
+    let k = parseInt(cfg.workers) || 0;
+    k = k > 0 ? k : 1;
+    k = Math.max(1, Math.min(cap, k));
+    const total = sel.length * k;
+    html += `<tr data-grp="asr" data-model="${m}" style="border-top:1px solid #2d3445${available ? "" : ";opacity:.72"}">
+      <td style="text-align:center"><input type="checkbox" class="mEn" data-grp="asr" data-model="${m}" ${(cfg.gpus || []).length > 0 ? "checked" : ""}></td>
+      <td style="padding:6px 10px">${name}${asrBadge}${available ? "" : '<span style="margin-left:6px;color:var(--muted);font-size:12px">待接入</span>'}</td>${gpuCells("asr", m, sel)}
+      <td style="text-align:center;color:var(--muted)" title="ASR 卡数固定 1">1</td>
+      <td style="text-align:center"><input type="number" class="mWorker" min="1" max="${cap}" value="${k}" oninput="ttsConcRefresh(this)" onchange="ttsConcClamp(this)" style="width:52px"></td>
+      <td class="tConcCell" style="text-align:center" data-tip="${sel.length} 卡 × ${k} 个/卡 = ${total}"><span class="tConc">${total}</span></td>
+      <td style="text-align:center;color:var(--muted)">—</td>
+      <td style="text-align:center"><button class="mini" onclick="preloadAsr('${m}')">预热</button></td>
+      <td style="text-align:center">—</td>
+      <td style="text-align:center"><span data-tip="${tip}" style="color:#a9b3c6">ⓘ</span></td></tr>`;
+  }
   tb.innerHTML = html;
   // ComfyUI 托管 GPU：已启用图像模型 gpus 的并集（与后端 _comfy_visible_gpus 一致）
   const cg = document.getElementById("comfyGpus");
@@ -1958,6 +1992,16 @@ function ttsConcClamp(el){
   ttsConcRefresh(el);
 }
 
+async function preloadAsr(m){
+  try{
+    const r = await fetch("/api/asr/preload", {method:"POST",
+      headers:{"Content-Type":"application/json"}, body: JSON.stringify({model:m})});
+    const raw = await r.text();
+    if(!r.ok) throw new Error(raw.slice(0,150));
+    showToast(`已开始预热 ASR ${m}`, "ok");
+  }catch(e){ showToast("ASR 预热失败：" + e.message, "err"); }
+}
+
 async function preloadTts(m){
   try{
     const r = await fetch("/api/tts/preload", {method:"POST",
@@ -1990,7 +2034,7 @@ function preloadSelected(){
 }
 
 async function saveSettings(){
-  const imgModels = {}, ttsModels = {}, ttsGpuWorkers = {}, modelConcurrency = {};
+  const imgModels = {}, ttsModels = {}, asrModels = {}, ttsGpuWorkers = {}, modelConcurrency = {};
   let qwenGpus = [];
   document.querySelectorAll("#modelTable tbody tr[data-grp='img']").forEach(tr => {
     const m = tr.dataset.model;
@@ -2024,6 +2068,22 @@ async function saveSettings(){
       gpus.forEach(g => ttsGpuWorkers[g] = perCard);
     }
   });
+  document.querySelectorAll("#modelTable tbody tr[data-grp='asr']").forEach(tr => {
+    const m = tr.dataset.model;
+    const enCb = tr.querySelector(".mEn");
+    const en = enCb ? enCb.checked : false;
+    const gpus = [...tr.querySelectorAll(".mGpu:checked")].map(cb => parseInt(cb.dataset.gpu));
+    const wEl = tr.querySelector(".mWorker");
+    const cap = Math.max(1, parseInt(wEl && wEl.max) || 64);
+    const perCard = Math.min(cap, Math.max(0, parseInt(wEl && wEl.value) || 0));
+    if(!en || !gpus.length || perCard <= 0){
+      asrModels[m] = {gpus: [], cards: 1, workers: 0, concurrency: 0};
+      return;
+    }
+    const total = gpus.length * perCard;
+    if(total > 64){ showToast(`${m}: 实例总数 ${total} 超过 64`, "err"); return; }
+    asrModels[m] = {gpus, cards: 1, workers: perCard, concurrency: total};
+  });
   if(!Object.keys(ttsGpuWorkers).length) ttsGpuWorkers[0] = 1;
   const body = {
     backend: document.getElementById("setBackend").value,
@@ -2043,6 +2103,7 @@ async function saveSettings(){
     })(),
     tts_gpu_workers: ttsGpuWorkers,
     tts_models: ttsModels,
+    asr_models: asrModels,
     img_models: imgModels,
     tts_enabled: qwenGpus.length > 0,
     tts_fallback: (document.querySelector('input[name="ttsFallback"]:checked') || {}).value || "",
