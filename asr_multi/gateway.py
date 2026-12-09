@@ -8,6 +8,7 @@
 """
 import argparse
 import json
+import logging
 import os
 import subprocess
 import sys
@@ -26,6 +27,7 @@ if REPO not in sys.path:
     sys.path.insert(0, REPO)
 
 PY_ASR = "/opt/vLLM/asr/.venv/bin/python"
+logger = logging.getLogger("asr_gateway")
 SETTINGS_FILE = os.environ.get("IMAGEHUB_SETTINGS", "/opt/vLLM/imagehub/settings.json")
 TTS_GATEWAY_URL = os.environ.get("TTS_GATEWAY_URL", "http://127.0.0.1:5576")
 TTS_GATEWAY_KEY = os.environ.get("TTS_GATEWAY_KEY", "")
@@ -228,12 +230,22 @@ def _proc_owned(p):
         return False
 
 
-def _stop_workers(model):
+def _worker_active(h):
+    """健康探针的 active；探针失败/字段异常返回 None（视为“不确定=忙”）。"""
+    if not isinstance(h, dict) or "active" not in h:
+        return None
+    try:
+        return max(0, int(h.get("active") or 0))
+    except (TypeError, ValueError):
+        return None
+
+
+def _stop_workers(model, force=False):
     """显式卸载时连 worker 进程一起停：模型卸载后每个 worker 仍占约 4.7GB
     CUDA 上下文，只有退出进程才能把显存还给图像/TTS。
 
-    只停 active=0 且 cmdline/uid 校验通过的进程；有在途请求的 worker
-    留在池里，由调用方稍后重试，绝不能 SIGKILL 正在转写的进程。
+    默认只停“健康探针明确 active=0”且 cmdline/uid 校验通过的进程；
+    探针失败按忙处理。force=True 仅用于网关退出（在途请求已无法完成）。
     """
     import signal
     to_kill = []
@@ -244,16 +256,15 @@ def _stop_workers(model):
             if p is None or p.poll() is not None:
                 _procs.pop(key, None)
                 continue
-            h = _health(w["port"], model) or {}
-            try:
-                if int(h.get("active") or 0) > 0:
-                    continue          # 在途转写，保留
-            except (TypeError, ValueError):
+            if not force:
+                act = _worker_active(_health(w["port"], model))
+                if act is None or act > 0:
+                    continue          # 不确定或在途，保留
+            if not _proc_owned(p):
+                logger.warning("worker pid=%s 校验失败，保留跟踪不杀", p.pid)
                 continue
-            _procs.pop(key, None)
-            if _proc_owned(p):
-                to_kill.append(p)
-    for p in to_kill:
+            to_kill.append((key, p))
+    for _key, p in to_kill:
         try:
             os.killpg(os.getpgid(p.pid), signal.SIGTERM)
         except Exception:
@@ -262,7 +273,7 @@ def _stop_workers(model):
             except Exception:
                 pass
     deadline = time.time() + 10
-    for p in to_kill:
+    for _key, p in to_kill:
         while p.poll() is None and time.time() < deadline:
             time.sleep(0.2)
         if p.poll() is None and _proc_owned(p):
@@ -273,6 +284,27 @@ def _stop_workers(model):
                     p.kill()
                 except Exception:
                     pass
+    # 只在确认退出后移除跟踪，失败则保留，交给下次启动/卸载重试
+    with _pool_lock:
+        for key, p in to_kill:
+            if p.poll() is not None:
+                _procs.pop(key, None)
+            else:
+                logger.warning("worker %s 未能停止，保留跟踪", key)
+
+
+def _workers_alive(model):
+    """模型是否仍有存活 worker（跟踪表或端口健康任一为真）。"""
+    with _pool_lock:
+        for w in _pool(model):
+            p = _procs.get((model, w["port"]))
+            if p is not None and p.poll() is None:
+                return True
+    for w in _pool(model):
+        h = _health(w["port"], model)
+        if h and h.get("ok"):
+            return True
+    return False
 
 
 def _switch_to(model):
@@ -469,8 +501,9 @@ def unload(req: dict | None = None, request: Request = None):
     for m in targets:
         if m not in still:
             _stop_workers(m)
-    if still:
-        raise HTTPException(409, f"{still} 仍有在途转写，暂未停止 worker")
+    alive = [m for m in targets if m not in still and _workers_alive(m)]
+    if still or alive:
+        raise HTTPException(409, f"{still + alive} 仍有在途请求或 worker 未退出")
     return {"ok": True}
 
 
@@ -555,7 +588,7 @@ def _shutdown_stop_workers():
     """网关退出时一并停掉 worker，避免孤儿进程一直占着显存。"""
     for m in WORKERS:
         try:
-            _stop_workers(m)
+            _stop_workers(m, force=True)
         except Exception:
             pass
 

@@ -47,7 +47,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.25.0"         # ImageHub 版本号（1.25.0：Raylight 步数可选，默认 8 步改善音频）
+APP_VERSION = "1.25.1"         # ImageHub 版本号（1.25.1：ASR worker 生命周期 fail-closed）
 APP_BUILD = "2026-12-10"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
