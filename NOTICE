@@ -1,5 +1,9 @@
 ImageHub
 
+2026-12-10  v1.25.2 ASR 进程跟踪加固：
+- 停 worker / 存活检查改为遍历「跟踪表 ∪ 当前池端口」，设置变更后的旧 worker 也能清理；
+- 跟踪表按对象身份删除，避免误删同 key 的新进程；
+- settings.json 改为临时文件 + os.replace 原子写，避免截断。
 2026-12-10  v1.25.1 ASR worker 生命周期 fail-closed：
 - 健康探针失败/active 字段缺失时按“忙”处理，不再误杀在途转写；
 - worker 退出失败时保留跟踪，不再静默丢弃；/api/unload 在有存活 worker 时返回 409；

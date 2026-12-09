@@ -240,6 +240,14 @@ def _worker_active(h):
         return None
 
 
+def _tracked_ports(model):
+    """当前池 + 跟踪表里该模型的全部端口（设置改动后仍能清理旧 worker）。"""
+    with _pool_lock:
+        ports = {k[1] for k in _procs if k[0] == model}
+    ports.update(w["port"] for w in _pool(model))
+    return sorted(ports)
+
+
 def _stop_workers(model, force=False):
     """显式卸载时连 worker 进程一起停：模型卸载后每个 worker 仍占约 4.7GB
     CUDA 上下文，只有退出进程才能把显存还给图像/TTS。
@@ -249,21 +257,24 @@ def _stop_workers(model, force=False):
     """
     import signal
     to_kill = []
-    with _pool_lock:
-        for w in _pool(model):
-            key = (model, w["port"])
+    for port in _tracked_ports(model):
+        key = (model, port)
+        with _pool_lock:
             p = _procs.get(key)
-            if p is None or p.poll() is not None:
-                _procs.pop(key, None)
-                continue
-            if not force:
-                act = _worker_active(_health(w["port"], model))
-                if act is None or act > 0:
-                    continue          # 不确定或在途，保留
-            if not _proc_owned(p):
-                logger.warning("worker pid=%s 校验失败，保留跟踪不杀", p.pid)
-                continue
-            to_kill.append((key, p))
+        if p is None or p.poll() is not None:
+            if p is not None:
+                with _pool_lock:
+                    if _procs.get(key) is p:
+                        _procs.pop(key, None)
+            continue
+        if not force:
+            act = _worker_active(_health(port, model))
+            if act is None or act > 0:
+                continue          # 不确定或在途，保留
+        if not _proc_owned(p):
+            logger.warning("worker pid=%s 校验失败，保留跟踪不杀", p.pid)
+            continue
+        to_kill.append((key, p))
     for _key, p in to_kill:
         try:
             os.killpg(os.getpgid(p.pid), signal.SIGTERM)
@@ -284,24 +295,23 @@ def _stop_workers(model, force=False):
                     p.kill()
                 except Exception:
                     pass
-    # 只在确认退出后移除跟踪，失败则保留，交给下次启动/卸载重试
+    # 只在确认退出后移除跟踪；按对象身份删，避免误删同 key 的新进程
     with _pool_lock:
         for key, p in to_kill:
-            if p.poll() is not None:
+            if p.poll() is not None and _procs.get(key) is p:
                 _procs.pop(key, None)
-            else:
+            elif p.poll() is None:
                 logger.warning("worker %s 未能停止，保留跟踪", key)
 
 
 def _workers_alive(model):
-    """模型是否仍有存活 worker（跟踪表或端口健康任一为真）。"""
+    """模型是否仍有存活 worker（跟踪表 ∪ 当前池端口）。"""
     with _pool_lock:
-        for w in _pool(model):
-            p = _procs.get((model, w["port"]))
-            if p is not None and p.poll() is None:
+        for (m, _port), p in _procs.items():
+            if m == model and p is not None and p.poll() is None:
                 return True
-    for w in _pool(model):
-        h = _health(w["port"], model)
+    for port in _tracked_ports(model):
+        h = _health(port, model)
         if h and h.get("ok"):
             return True
     return False

@@ -47,7 +47,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.25.1"         # ImageHub 版本号（1.25.1：ASR worker 生命周期 fail-closed）
+APP_VERSION = "1.25.2"         # ImageHub 版本号（1.25.2：ASR 进程跟踪与 settings 原子写）
 APP_BUILD = "2026-12-10"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -173,8 +173,13 @@ def _load_settings():
 
 def _save_settings():
     try:
-        with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
+        # 先写临时文件再原子替换，避免进程中途退出留下截断的 settings.json
+        tmp = SETTINGS_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
             json.dump(_settings, f, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, SETTINGS_FILE)
     except Exception:
         pass
 
