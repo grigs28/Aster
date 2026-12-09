@@ -1951,10 +1951,10 @@ function renderModelTable(d){
       <td style="text-align:center"><input type="checkbox" class="mEn" data-grp="asr" data-model="${m}" ${(cfg.gpus || []).length > 0 ? "checked" : ""}></td>
       <td style="padding:6px 10px">${name}${asrBadge}${available ? "" : '<span style="margin-left:6px;color:var(--muted);font-size:12px">待接入</span>'}</td>${gpuCells("asr", m, sel)}
       <td style="text-align:center;color:var(--muted)" title="ASR 卡数固定 1">1</td>
-      <td style="text-align:center"><input type="number" class="mWorker" min="1" max="${cap}" value="${k}" oninput="ttsConcRefresh(this)" onchange="ttsConcClamp(this)" style="width:52px"></td>
+      <td style="text-align:center"><input type="number" class="mWorker" min="1" max="${cap}" value="${k}" title="实测 3090 24GB 单卡最大 ${cap} 个 worker" oninput="ttsConcRefresh(this)" onchange="ttsConcClamp(this)" style="width:52px"></td>
       <td class="tConcCell" style="text-align:center" data-tip="${sel.length} 卡 × ${k} 个/卡 = ${total}"><span class="tConc">${total}</span></td>
       <td style="text-align:center"><input type="radio" name="asrFallback" value="${m}" ${((d.asr_fallback || 'paraformer-zh') === m) ? "checked" : ""}></td>
-      <td style="text-align:center"><button class="mini" onclick="preloadAsr('${m}')">预热</button></td>
+      <td style="text-align:center"><button class="mini" onclick="preloadAsr('${m}')" title="启动并加载该 ASR 模型">启动</button></td>
       <td style="text-align:center">—</td>
       <td style="text-align:center"><span data-tip="${tip}" style="color:#a9b3c6">ⓘ</span></td></tr>`;
   }
@@ -2000,8 +2000,8 @@ async function preloadAsr(m){
       headers:{"Content-Type":"application/json"}, body: JSON.stringify({model:m})});
     const raw = await r.text();
     if(!r.ok) throw new Error(raw.slice(0,150));
-    showToast(`已开始预热 ASR ${m}`, "ok");
-  }catch(e){ showToast("ASR 预热失败：" + e.message, "err"); }
+    showToast(`已开始启动 ASR ${m}`, "ok");
+  }catch(e){ showToast("ASR 启动失败：" + e.message, "err"); }
 }
 
 async function preloadTts(m){
