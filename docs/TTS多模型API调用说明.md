@@ -321,6 +321,25 @@ VoxCPM2 用「文本开头的括号描述」表达设计和风格，网关的 `i
 - 有 `instruct` 时 worker 强制走 reference-only 可控克隆；极致克隆（prompt + 转写）只在无 `instruct` 时使用，避免把括号描述当正文读出来；
 - 实测 3090：加载 10.9s、单实例峰值约 5.65GB、RTF 0.79~0.88；2 个/卡。
 
+### 3.6.2 VoxCPM2 LoRA（原生格式）
+
+- 能力：`GET /api/models` 的 `voxcpm2.capabilities.lora=true`；
+- adapter 列表：`GET /api/lora?model=voxcpm2`；
+- 上传（admin）：
+
+```bash
+curl -X POST http://127.0.0.1:5576/api/lora/upload \
+  -H 'X-Api-Key: <admin>' \
+  -F model=voxcpm2 -F adapter_id=myvoice \
+  -F file=@lora_weights.safetensors -F config=@lora_config.json
+```
+
+- 删除：`DELETE /api/lora/{adapter_id}`；使用中返回 409；
+- 合成：`/api/speak` 传 `adapter_id`，可只传 adapter，不传 voice_id/instruct；
+- 响应头 `X-LoRA-Adapter`；
+- 只支持 VoxCPM2 原生 `lora_weights.safetensors + lora_config.json`，不支持 PEFT/PEFT scale；
+- 完整说明见 `docs/VoxCPM2-LoRA试接说明-2026-12-09.md`。
+
 ### 3.7 音色列表 / 删除
 
 ```bash
