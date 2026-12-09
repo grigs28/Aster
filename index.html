@@ -69,6 +69,17 @@
                     background:linear-gradient(90deg,#7aa2ff,#b98bff);transition:width .3s}
   .vidcard video{display:none;width:100%;max-height:420px;object-fit:contain;
                  border-radius:8px;background:#000}
+  .infoTip{position:relative;display:inline-flex;align-items:center;justify-content:center;
+           width:22px;height:22px;border-radius:50%;border:1px solid var(--line);
+           color:var(--muted);font-size:14px;line-height:1;cursor:help;outline:none;
+           user-select:none;flex:none}
+  .infoTip:hover,.infoTip:focus,.infoTip.open{color:var(--text);border-color:var(--accent)}
+  .infoTip .tipbox{display:none;position:absolute;right:0;bottom:calc(100% + 8px);
+                   width:min(440px,86vw);background:#0f131b;border:1px solid var(--line);
+                   border-radius:10px;padding:12px 14px;z-index:30;text-align:left;
+                   font-size:14px;line-height:1.7;color:var(--text);
+                   box-shadow:0 8px 24px rgba(0,0,0,.55);white-space:normal;cursor:default}
+  .infoTip:hover .tipbox,.infoTip:focus .tipbox,.infoTip.open .tipbox{display:block}
   .tts-tab.on{border-color:var(--accent);color:var(--accent)}
   .apitab.on{border-color:var(--accent);color:var(--accent)}
   .modelchips{margin-left:auto;display:flex;gap:8px;align-items:center;font-size:14px;color:var(--text)}
@@ -580,6 +591,17 @@
       </label>
       <button class="mini" onclick="fillVideoTemplate()">填入 15 秒模板</button>
       <button class="mini" id="vidBtn" onclick="runVideo()">生成视频</button>
+      <span class="infoTip" tabindex="0" role="note" aria-label="四类资源互斥说明"
+            onclick="this.classList.toggle('open')">ⓘ
+        <span class="tipbox">
+          <b>GPU 资源四类互斥</b><br>
+          1. 图像：文生图 / 编辑 / 设计<br>
+          2. 视频：Tela（单卡）/ Raylight（双卡），两条视频也串行<br>
+          3. TTS：语音合成<br>
+          4. ASR：语音转写<br>
+          任意时刻只加载一类；后到的请求自动排队，不会同时占显存。对比模式先跑 Tela，再跑 Raylight。
+        </span>
+      </span>
       <span id="vidStatus" class="sub"></span>
     </div>
     <div id="vidCmp" class="vidcmp"></div>
@@ -588,9 +610,9 @@
   <div class="panel">
     <h2>说明</h2>
     <div class="sub" style="line-height:1.9">
+      · 图像、视频、TTS、ASR 四类资源互斥，任意时刻只跑一类；后到的请求自动排队。<br>
       · 对比模式按顺序执行：Tela 完成后自动跑 Raylight，两张卡会被先后占用，不能并行。<br>
       · 参考耗时（3090）：3 秒 Tela 约 1 分钟、Raylight 约 2~3 分钟；15 秒 Tela 约 8 分钟，Raylight 更久。<br>
-      · 视频任务占用 GPU，生成期间图像/TTS 会等待；完成后释放。<br>
       · 音频由 H3 原生生成，包含台词、环境声和音乐；取消勾选则只出视频。
     </div>
   </div>
