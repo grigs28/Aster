@@ -47,7 +47,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.23.2"         # ImageHub 版本号（1.23.2：Raylight 视频与 ASR 库）
+APP_VERSION = "1.23.3"         # ImageHub 版本号（1.23.3：ASR 隔离与 Raylight 入库修复）
 APP_BUILD = "2026-12-09"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -128,7 +128,7 @@ _DEF_SETTINGS = {"backend": "direct", "gate": False, "clocks": False,
                  "tts_fallback": "", "img_fallback": "",
                  "api_store": {"image": True, "video": True, "voice": True,
                                "asr": True},
-                 "api_temp_ttl_h": 24}
+                 "api_temp_ttl_h": 24, "asr_ttl_h": 168}
 
 TTS_MULTI_MODELS = ("cosyvoice3", "indextts2", "indextts2-5", "breeze-tts",
                     "fish-s2-pro", "gpt-sovits", "moss", "moss15",
@@ -242,10 +242,35 @@ def _api_temp_cleanup():
         return 0
 
 
+def _asr_prune():
+    ttl = max(1, int(_settings.get("asr_ttl_h") or 168)) * 3600
+    conn = db()
+    try:
+        cur = conn.execute("DELETE FROM asr_results WHERE created < ?",
+                           (time.time() - ttl,))
+        n = cur.rowcount
+        conn.execute(
+            "DELETE FROM asr_results WHERE id NOT IN ("
+            "SELECT id FROM asr_results ORDER BY created DESC LIMIT 10000)")
+        conn.commit()
+        if n:
+            logger.info("ASR 历史清理: %d 条", n)
+        return n
+    except Exception:
+        logger.warning("ASR 历史清理失败", exc_info=True)
+        return 0
+    finally:
+        conn.close()
+
+
 def _api_temp_loop():
     while True:
         try:
             _api_temp_cleanup()
+        except Exception:
+            pass
+        try:
+            _asr_prune()
         except Exception:
             pass
         time.sleep(3600)
@@ -865,7 +890,14 @@ def _ensure_schema():
             conn.execute("""CREATE TABLE IF NOT EXISTS asr_results(
                 id TEXT PRIMARY KEY, created REAL NOT NULL, model TEXT,
                 language TEXT, text TEXT, chars INTEGER,
-                duration REAL, elapsed REAL, rtf REAL)""")
+                duration REAL, elapsed REAL, rtf REAL, owner TEXT)""")
+            conn.execute("""CREATE INDEX IF NOT EXISTS idx_asr_results_created
+                ON asr_results(created DESC)""")
+            try:
+                conn.execute("ALTER TABLE asr_results ADD COLUMN owner TEXT")
+                conn.commit()
+            except Exception:
+                pass
             conn.execute("PRAGMA journal_mode=WAL")
             try:
                 conn.execute("ALTER TABLE jobs ADD COLUMN status TEXT DEFAULT 'done'")
@@ -3312,15 +3344,15 @@ def _video_worker_raylight(job_id, req):
                     _video_download(url, out_path, timeout=300)
                     if not store:
                         _api_temp_add(out_path)
-                    else:
-                        with _VIDEO_JOBS_LOCK:
-                            job = dict(_VIDEO_JOBS.get(job_id) or {})
-                        job.update(model="raylight", seed=seed)
-                        _video_write_meta(job)
                     _video_set(job_id, status="completed", progress=100,
                                file=name, url=f"/video/{name}",
                                duration=round(time.time() - t0, 1),
                                tela={"wall_ms": int((time.time() - t0) * 1000)})
+                    if store:
+                        with _VIDEO_JOBS_LOCK:
+                            job = dict(_VIDEO_JOBS.get(job_id) or {})
+                        job.update(model="raylight", seed=seed)
+                        _video_write_meta(job)
                     # 删除 Raylight 自己的输出，避免重复占盘
                     try:
                         src = os.path.realpath(os.path.join(
@@ -3495,6 +3527,16 @@ def _video_backfill():
 def _video_owner(apikey, request):
     if apikey:
         return "key:" + _hash_key(apikey)
+    u = (request.session.get("user") or {}) if request is not None else {}
+    return "user:" + str(u.get("id") or u.get("username") or "anonymous")
+
+
+def _request_identity(request, apikey=None):
+    if apikey:
+        return "key:" + _hash_key(str(apikey))
+    auth = (request.headers.get("authorization") or "")
+    if auth.lower().startswith("bearer "):
+        return "key:" + _hash_key(auth[7:].strip())
     u = (request.session.get("user") or {}) if request is not None else {}
     return "user:" + str(u.get("id") or u.get("username") or "anonymous")
 
@@ -6447,10 +6489,11 @@ async def v1_audio_transcriptions(
                 try:
                     conn.execute(
                         "INSERT INTO asr_results(id,created,model,language,text,chars,"
-                        "duration,elapsed,rtf) VALUES(?,?,?,?,?,?,?,?,?)",
+                        "duration,elapsed,rtf,owner) VALUES(?,?,?,?,?,?,?,?,?,?)",
                         (uuid.uuid4().hex, time.time(), model, language or "auto",
                          text, len(text), meta.get("duration"),
-                         meta.get("elapsed"), meta.get("rtf")))
+                         meta.get("elapsed"), meta.get("rtf"),
+                         _request_identity(request, apikey)))
                     conn.commit()
                 finally:
                     conn.close()
@@ -6460,19 +6503,23 @@ async def v1_audio_transcriptions(
 
 
 @app.get("/api/asr/history")
-def api_asr_history(request: Request, limit: int = 20, offset: int = 0,
-                    apikey: Optional[str] = None):
-    if not _tts_authed(apikey, request):
+def api_asr_history(request: Request, limit: int = 20, offset: int = 0):
+    if not _tts_authed(None, request):
         raise HTTPException(401, "需要登录或 API Key")
     limit = max(1, min(int(limit), 100))
     offset = max(0, int(offset))
+    admin = _is_admin(request)
+    ident = _request_identity(request)
+    where, params = ("", ()) if admin else (" WHERE owner=?", (ident,))
     conn = db(readonly=True)
     try:
-        total = conn.execute("SELECT COUNT(*) FROM asr_results").fetchone()[0]
+        total = conn.execute("SELECT COUNT(*) FROM asr_results" + where,
+                             params).fetchone()[0]
         rows = conn.execute(
             "SELECT id,created,model,language,text,chars,duration,elapsed,rtf "
-            "FROM asr_results ORDER BY created DESC LIMIT ? OFFSET ?",
-            (limit, offset)).fetchall()
+            "FROM asr_results" + where +
+            " ORDER BY created DESC LIMIT ? OFFSET ?",
+            (*params, limit, offset)).fetchall()
     finally:
         conn.close()
     keys = ["id", "created", "model", "language", "text", "chars",
@@ -6496,7 +6543,13 @@ def api_asr_history_batch_delete(req: ASRHistoryReq, request: Request):
     conn = db()
     try:
         q = ",".join("?" * len(ids))
-        cur = conn.execute(f"DELETE FROM asr_results WHERE id IN ({q})", ids)
+        if _is_admin(request):
+            cur = conn.execute(f"DELETE FROM asr_results WHERE id IN ({q})", ids)
+        else:
+            ident = _request_identity(request)
+            cur = conn.execute(
+                f"DELETE FROM asr_results WHERE owner=? AND id IN ({q})",
+                (ident, *ids))
         conn.commit()
         n = cur.rowcount
     finally:
