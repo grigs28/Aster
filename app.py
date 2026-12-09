@@ -45,7 +45,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.19.3"         # ImageHub 版本号（1.19.3：模型加载 2 路并行）
+APP_VERSION = "1.19.4"         # ImageHub 版本号（1.19.4：TTS/ASR 互斥与并行加载修复）
 APP_BUILD = "2026-12-09"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -983,9 +983,23 @@ def _tts_worker(port):
         port, {"proc": None, "state": "stopped", "error": None})
 
 
+def _asr_gateway_unload():
+    """qwen3-tts 加载前释放 ASR；ASR 有活动任务时返回 409，不强行卸载。"""
+    try:
+        rq = urllib.request.Request(
+            ASR_GATEWAY_URL + "/api/unload",
+            data=json.dumps({}).encode(), method="POST",
+            headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(rq, timeout=60) as r:
+            r.read()
+    except Exception:
+        pass
+
+
 def _tts_start(timeout=300):
     """启动 2 个 TTS worker（GPU0/1），每个都加载三个模型。"""
     with _tts_lock:
+        _asr_gateway_unload()
         # 1) 先看现有 worker
         all_ready = True
         for w in TTS_WORKERS:

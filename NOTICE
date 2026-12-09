@@ -1,5 +1,11 @@
 ImageHub
 
+2026-12-09  v1.19.4 TTS/ASR 互斥与并行加载修复：
+- qwen3-tts 加载前释放 ASR；TTS 网关加载任意模型前也释放 ASR；
+- ASR 加载前释放 TTS；修复 Granite 常驻导致 qwen3-tts 503；
+- ASR 端口区间扩展：para 5760、sense 5810、whisper 5850、granite 5880，
+  避免每卡 8~16 worker 时端口重叠导致 _pool 为空；
+- 并行加载增加每模型/每卡加载锁，_start 检查与 Popen 原子化，修复重复拉起与同卡显存超额。
 2026-12-09  v1.19.3 TTS/ASR 模型加载 2 路并行：
 - TTS 网关 _ensure_model 最多 2 个 worker 并行加载（TTS_LOAD_PARALLEL，默认 2）；
 - ASR 网关 _ensure 同样最多 2 路（ASR_LOAD_PARALLEL，默认 2）；

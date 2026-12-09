@@ -27,6 +27,8 @@ if REPO not in sys.path:
 
 PY_ASR = "/opt/vLLM/asr/.venv/bin/python"
 SETTINGS_FILE = os.environ.get("IMAGEHUB_SETTINGS", "/opt/vLLM/imagehub/settings.json")
+TTS_GATEWAY_URL = os.environ.get("TTS_GATEWAY_URL", "http://127.0.0.1:5576")
+TTS_GATEWAY_KEY = os.environ.get("TTS_GATEWAY_KEY", "")
 
 # 已实现 available=True；其余模型先占位，下载/适配后打开。
 WORKERS = {
@@ -47,7 +49,7 @@ WORKERS = {
         "capabilities": {"streaming": True, "timestamps": True, "language_id": False},
     },
     "sensevoice-small": {
-        "port": 5770, "py": PY_ASR,
+        "port": 5810, "py": PY_ASR,
         "mod": "asr_multi.workers.funasr_worker",
         "model_dir": "/opt/models/iic/SenseVoiceSmall",
         "desc": "SenseVoice-Small 234M：短音频、情绪/事件检测",
@@ -55,7 +57,7 @@ WORKERS = {
         "capabilities": {"streaming": False, "timestamps": True, "language_id": True},
     },
     "whisper-large-v3-turbo": {
-        "port": 5780, "py": PY_ASR,
+        "port": 5850, "py": PY_ASR,
         "mod": "asr_multi.workers.whisper_worker",
         "model_dir": "/opt/models/openai/whisper-large-v3-turbo",
         "desc": "Whisper large-v3-turbo：99 语言，MIT",
@@ -63,7 +65,7 @@ WORKERS = {
         "capabilities": {"streaming": False, "timestamps": True, "language_id": True},
     },
     "granite-speech-4.1-2b": {
-        "port": 5790, "py": PY_ASR,
+        "port": 5880, "py": PY_ASR,
         "mod": "asr_multi.workers.granite_worker",
         "model_dir": "/opt/models/ibm-granite/granite-speech-4.1-2b",
         "desc": "Granite Speech 4.1 2B：英语高精度/翻译，Apache-2.0",
@@ -78,6 +80,8 @@ _procs = {}
 LOAD_PARALLEL = max(1, int(os.environ.get("ASR_LOAD_PARALLEL", "2")))
 _ensure_locks = {}
 _ensure_locks_guard = threading.Lock()
+_gpu_load_locks = {}
+_gpu_load_guard = threading.Lock()
 _rr = {}
 _rr_lock = threading.Lock()
 _last_used = {}
@@ -184,6 +188,11 @@ def _ensure_lock(model):
         return _ensure_locks.setdefault(model, threading.Lock())
 
 
+def _gpu_load_lock(gpu):
+    with _gpu_load_guard:
+        return _gpu_load_locks.setdefault(int(gpu), threading.Lock())
+
+
 def _model_active(model):
     total = 0
     for w in _loaded_workers(model):
@@ -242,25 +251,24 @@ def _ttl_loop():
 
 def _start(model, w):
     key = (model, w["port"])
+    info = WORKERS[model]
+    if not info.get("available"):
+        return False
     with _pool_lock:
         p = _procs.get(key)
         if p is not None and p.poll() is None:
             return True
-    info = WORKERS[model]
-    if not info.get("available"):
-        return False
-    free = _free_mem(w["gpus"][0])
-    if free is None or free < info["mem"] + 1024:
-        return False
-    env = os.environ.copy()
-    env["CUDA_VISIBLE_DEVICES"] = ",".join(str(g) for g in w["gpus"])
-    env["ASR_MODEL_NAME"] = model
-    env["ASR_MODEL_DIR"] = info["model_dir"]
-    log = open(f"/tmp/asr_{model}_{w['port']}.log", "ab")
-    p = subprocess.Popen(
-        [info["py"], "-m", info["mod"], "--port", str(w["port"])],
-        cwd=REPO, env=env, stdout=log, stderr=log, start_new_session=True)
-    with _pool_lock:
+        free = _free_mem(w["gpus"][0])
+        if free is None or free < info["mem"] + 1024:
+            return False
+        env = os.environ.copy()
+        env["CUDA_VISIBLE_DEVICES"] = ",".join(str(g) for g in w["gpus"])
+        env["ASR_MODEL_NAME"] = model
+        env["ASR_MODEL_DIR"] = info["model_dir"]
+        log = open(f"/tmp/asr_{model}_{w['port']}.log", "ab")
+        p = subprocess.Popen(
+            [info["py"], "-m", info["mod"], "--port", str(w["port"])],
+            cwd=REPO, env=env, stdout=log, stderr=log, start_new_session=True)
         _procs[key] = p
     t0 = time.time()
     while time.time() - t0 < 120:
@@ -272,10 +280,20 @@ def _start(model, w):
     return False
 
 
+def _unload_tts():
+    """ASR 加载前释放 TTS；TTS 有在途任务时网关会跳过，不强杀。"""
+    try:
+        requests.post(TTS_GATEWAY_URL + "/api/unload", json={},
+                      headers={"X-Api-Key": TTS_GATEWAY_KEY}, timeout=60)
+    except Exception:
+        pass
+
+
 def _ensure(model):
     """确保 worker 加载；最多 ASR_LOAD_PARALLEL（默认 2）个并行。"""
     lock = _ensure_lock(model)
     with lock:
+        _unload_tts()
         pool = _pool(model)
         if not pool:
             return False
@@ -285,14 +303,15 @@ def _ensure(model):
             return False
 
         def load_one(w):
-            if not _health(w["port"], model):
-                if not _start(model, w):
+            with _gpu_load_lock(w["gpus"][0]):
+                if not _health(w["port"], model):
+                    if not _start(model, w):
+                        return False
+                try:
+                    r = requests.post(_url(w["port"], "/load"), timeout=900)
+                    return r.status_code == 200
+                except Exception:
                     return False
-            try:
-                r = requests.post(_url(w["port"], "/load"), timeout=900)
-                return r.status_code == 200
-            except Exception:
-                return False
 
         ok = False
         with ThreadPoolExecutor(max_workers=min(LOAD_PARALLEL, len(pool))) as ex:

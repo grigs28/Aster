@@ -8,6 +8,7 @@ User=grigs
 Group=grigs
 WorkingDirectory=/opt/vLLM/imagehub
 Environment=IMAGEHUB_SETTINGS=/opt/vLLM/imagehub/settings.json
+Environment=TTS_GATEWAY_KEY=e92659e258bb2323e961cb329c36367b
 ExecStart=/opt/conda3/envs/imagegen/bin/python -m asr_multi.gateway --port 5577
 Restart=on-failure
 RestartSec=5

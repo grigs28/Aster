@@ -159,11 +159,18 @@ _pool_lock = threading.RLock()
 LOAD_PARALLEL = max(1, int(os.environ.get("TTS_LOAD_PARALLEL", "2")))
 _ensure_locks = {}
 _ensure_locks_guard = threading.Lock()
+_gpu_load_locks = {}
+_gpu_load_guard = threading.Lock()
 
 
 def _ensure_lock(model):
     with _ensure_locks_guard:
         return _ensure_locks.setdefault(model, threading.Lock())
+
+
+def _gpu_load_lock(gpu):
+    with _gpu_load_guard:
+        return _gpu_load_locks.setdefault(int(gpu), threading.Lock())
 
 
 def _sched_params():
@@ -258,6 +265,7 @@ WORKER_MEM = {"cosyvoice3": 4000, "indextts2": 8500, "indextts2-5": 8000,
 MODEL_SR = {"moss15": 48000, "indextts2-5": 22050, "fish-s2-pro": 44100,
             "gpt-sovits": 48000, "voxcpm2": 48000}
 API_PORT = 5576          # 对外统一入口（main 启动参数覆盖）
+ASR_GATEWAY_URL = os.environ.get("ASR_GATEWAY_URL", "http://127.0.0.1:5577")
 
 
 def _free_mem(idx=0):
@@ -713,21 +721,21 @@ def _loaded_states(model):
 
 def _start(model, w):
     key = (model, w["port"])
+    info = WORKERS[model]
+    # 检查与 Popen 必须原子，避免并行 load 重复拉起同一 worker
     with _pool_lock:
         p = _procs.get(key)
         if p is not None and p.poll() is None:
             return True
-    info = WORKERS[model]
-    env = os.environ.copy()
-    env["CUDA_VISIBLE_DEVICES"] = ",".join(str(g) for g in w["gpus"])
-    log = open(f"/tmp/tts_{model}_{w['port']}.log", "ab")
-    extra = [str(x) for x in info.get("args", [])]
-    if info.get("srv_port"):
-        extra += ["--srv-port", str(w["port"] + 1)]
-    p = subprocess.Popen(
-        [info["py"], "-m", info["mod"], "--port", str(w["port"])] + extra,
-        cwd=REPO, env=env, stdout=log, stderr=log, start_new_session=True)
-    with _pool_lock:
+        env = os.environ.copy()
+        env["CUDA_VISIBLE_DEVICES"] = ",".join(str(g) for g in w["gpus"])
+        log = open(f"/tmp/tts_{model}_{w['port']}.log", "ab")
+        extra = [str(x) for x in info.get("args", [])]
+        if info.get("srv_port"):
+            extra += ["--srv-port", str(w["port"] + 1)]
+        p = subprocess.Popen(
+            [info["py"], "-m", info["mod"], "--port", str(w["port"])] + extra,
+            cwd=REPO, env=env, stdout=log, stderr=log, start_new_session=True)
         _procs[key] = p
     t0 = time.time()
     while time.time() - t0 < 120:
@@ -739,25 +747,36 @@ def _start(model, w):
     return False
 
 
+def _unload_asr():
+    """TTS 加载前释放 ASR；ASR 有活动任务时它会返回 409，不强行卸载。"""
+    try:
+        requests.post(ASR_GATEWAY_URL + "/api/unload", json={}, timeout=30)
+    except Exception:
+        pass
+
+
 def _ensure_model(model):
     """确保该模型的池中 worker 全部启动并加载模型。
     最多 TTS_LOAD_PARALLEL（默认 2）个 worker 并行加载；返回是否至少一个可用。"""
     lock = _ensure_lock(model)
     with lock:
+        _unload_asr()
         pool = _pool(model)
         if not pool:
             return False
 
         def load_one(w):
-            if not _alive_port(w["port"]):
-                if not _start(model, w):
+            # 同一张卡串行启动+加载，跨卡才并行；避免同卡并发抢占显存
+            with _gpu_load_lock(w["gpus"][0]):
+                if not _alive_port(w["port"]):
+                    if not _start(model, w):
+                        return False
+                try:
+                    r = requests.post(_url(w["port"], "/load"),
+                                      timeout=TIMEOUT["load"])
+                    return r.status_code == 200
+                except Exception:
                     return False
-            try:
-                r = requests.post(_url(w["port"], "/load"),
-                                  timeout=TIMEOUT["load"])
-                return r.status_code == 200
-            except Exception:
-                return False
 
         ok = False
         with ThreadPoolExecutor(max_workers=min(LOAD_PARALLEL, len(pool))) as ex:
