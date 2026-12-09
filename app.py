@@ -46,7 +46,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.22.1"         # ImageHub 版本号（1.22.1：视频接口鉴权）
+APP_VERSION = "1.22.2"         # ImageHub 版本号（1.22.2：视频库）
 APP_BUILD = "2026-12-09"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -3185,6 +3185,10 @@ def _video_worker(job_id, req):
                                file=name, url=f"/video/{name}",
                                duration=round(time.time() - t0, 1),
                                tela=meta)
+                    with _VIDEO_JOBS_LOCK:
+                        job = dict(_VIDEO_JOBS.get(job_id) or {})
+                    if job:
+                        _video_write_meta(job)
                 finally:
                     release_model()
     except Exception as e:
@@ -3199,6 +3203,63 @@ def _video_public(job):
             "frames", "audio", "seed", "created", "file", "url",
             "duration", "error", "tela")}
     return out
+
+
+def _video_meta_path(name):
+    base = os.path.basename(name)
+    if not base.endswith(".mp4"):
+        return None
+    return os.path.join(VIDEO_DIR, base[:-4] + ".json")
+
+
+def _video_write_meta(job):
+    name = job.get("file") or ""
+    path = _video_meta_path(name)
+    if not path:
+        return
+    meta = dict(job)
+    meta.pop("progress", None)
+    meta.pop("error", None)
+    try:
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(meta, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+    except Exception:
+        logger.warning("视频元数据写入失败: %s", name, exc_info=True)
+
+
+def _video_read_meta(name):
+    path = _video_meta_path(name)
+    if not path or not os.path.isfile(path):
+        return {}
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def _video_backfill():
+    """把历史 MP4 补进视频库；内存里还有 job 时带上原始 prompt。"""
+    try:
+        names = [n for n in os.listdir(VIDEO_DIR) if n.endswith(".mp4")]
+    except OSError:
+        return
+    for name in names:
+        mp = _video_meta_path(name)
+        if mp and os.path.isfile(mp):
+            continue
+        jid = name[4:-4] if name.startswith("vid_") else name[:-4]
+        with _VIDEO_JOBS_LOCK:
+            job = dict(_VIDEO_JOBS.get(jid) or {})
+        meta = job or {"id": jid, "prompt": "历史测试视频", "size": "",
+                       "seconds": None, "audio": "generate",
+                       "created": os.path.getmtime(os.path.join(VIDEO_DIR, name)),
+                       "status": "completed"}
+        meta.update(file=name, url=f"/video/{name}",
+                    status="completed", progress=None)
+        _video_write_meta(meta)
 
 
 def _video_owner(apikey, request):
@@ -3346,12 +3407,78 @@ def serve_video(filename: str, request: Request,
     with _VIDEO_JOBS_LOCK:
         job = next((j for j in _VIDEO_JOBS.values()
                     if j.get("file") == name), None)
+        if not job:
+            meta = _video_read_meta(name)
+            if meta:
+                job = meta
         if not job or not _video_can_read(job, apikey, request):
             raise HTTPException(401, "需要登录或 API Key")
     path = os.path.join(VIDEO_DIR, name)
     if not os.path.isfile(path):
         raise HTTPException(404, "视频不存在")
     return FileResponse(path, media_type="video/mp4")
+
+
+@app.get("/api/video/library")
+def api_video_library(request: Request, apikey: Optional[str] = None,
+                      limit: int = 100):
+    if not _api_authed(apikey, request):
+        raise HTTPException(401, "需要登录或 API Key")
+    _video_backfill()
+    admin = _is_admin(request)
+    ident = _video_owner(apikey, request)
+    out = []
+    try:
+        names = [n for n in os.listdir(VIDEO_DIR) if n.endswith(".mp4")]
+    except OSError:
+        names = []
+    for name in names:
+        meta = _video_read_meta(name)
+        if not meta:
+            continue
+        if not admin and meta.get("owner") != ident:
+            continue
+        out.append({"id": meta.get("id") or name[4:-4],
+                    "file": name, "url": f"/video/{name}",
+                    "prompt": meta.get("prompt") or "",
+                    "size": meta.get("size") or "",
+                    "seconds": meta.get("seconds"),
+                    "frames": meta.get("frames"),
+                    "audio": meta.get("audio") or "generate",
+                    "seed": meta.get("seed"),
+                    "created": meta.get("created") or 0,
+                    "duration": meta.get("duration")})
+    out.sort(key=lambda x: x.get("created") or 0, reverse=True)
+    limit = max(1, min(200, int(limit or 100)))
+    return {"ok": True, "videos": out[:limit]}
+
+
+@app.delete("/api/video/library/{video_id}")
+def api_video_library_delete(video_id: str, request: Request,
+                             apikey: Optional[str] = None):
+    if not _api_authed(apikey, request):
+        raise HTTPException(401, "需要登录或 API Key")
+    if not re.fullmatch(r"[A-Za-z0-9]{1,64}", video_id or ""):
+        raise HTTPException(400, "video_id 非法")
+    name = f"vid_{video_id}.mp4"
+    meta_path = _video_meta_path(name)
+    meta = _video_read_meta(name)
+    if not os.path.isfile(os.path.join(VIDEO_DIR, name)):
+        raise HTTPException(404, "视频不存在")
+    if not _is_admin(request) and meta.get("owner") != _video_owner(apikey, request):
+        raise HTTPException(403, "无权删除该视频")
+    with _VIDEO_JOBS_LOCK:
+        job = _VIDEO_JOBS.get(video_id)
+        if job and job.get("status") in ("queued", "running"):
+            raise HTTPException(409, "视频正在生成，不能删除")
+        _VIDEO_JOBS.pop(video_id, None)
+    for p in (os.path.join(VIDEO_DIR, name), meta_path):
+        try:
+            if p:
+                os.unlink(p)
+        except OSError:
+            pass
+    return {"ok": True}
 
 
 def _gpu_label(model_key):
