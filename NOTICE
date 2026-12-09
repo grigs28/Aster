@@ -1,5 +1,10 @@
 ImageHub
 
+2026-12-10  v1.24.4 ASR 卸载时停止 worker：
+- 每个 ASR worker 即使模型卸载仍占约 4.7GB CUDA 上下文；
+- /api/unload 现在卸载模型后终止 worker 进程（SIGTERM→SIGKILL）；
+- 网关退出时也清理 worker，避免孤儿进程占显存；
+- 修复 ASR → 图像切换时 zimage/其他图像模型 OOM。
 2026-12-10  v1.24.3 ASR worker 卸载后强制释放显存：
 - 4 个 ASR worker 的 /unload 增加 gc.collect() + cuda.synchronize()；
 - 修复 /api/models 显示 loaded=0 但 worker 仍占 5~9GB、切回图像 OOM 的问题；

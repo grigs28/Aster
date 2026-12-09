@@ -216,6 +216,40 @@ def _unload_model(model):
         _last_used.pop(model, None)
 
 
+def _stop_workers(model):
+    """显式卸载时连 worker 进程一起停：模型卸载后每个 worker 仍占约 4.7GB
+    CUDA 上下文，只有退出进程才能把显存还给图像/TTS。"""
+    import signal
+    procs = []
+    with _pool_lock:
+        for w in _pool(model):
+            p = _procs.pop((model, w["port"]), None)
+            if p is not None:
+                procs.append(p)
+    for p in procs:
+        if p.poll() is not None:
+            continue
+        try:
+            os.killpg(os.getpgid(p.pid), signal.SIGTERM)
+        except Exception:
+            try:
+                p.terminate()
+            except Exception:
+                pass
+    deadline = time.time() + 10
+    for p in procs:
+        while p.poll() is None and time.time() < deadline:
+            time.sleep(0.2)
+        if p.poll() is None:
+            try:
+                os.killpg(os.getpgid(p.pid), signal.SIGKILL)
+            except Exception:
+                try:
+                    p.kill()
+                except Exception:
+                    pass
+
+
 def _switch_to(model):
     """ASR 同类一次只驻留一个模型：等其它模型任务结束后卸载。"""
     deadline = time.time() + ASR_SWITCH_WAIT
@@ -405,6 +439,7 @@ def unload(req: dict | None = None, request: Request = None):
         raise HTTPException(409, f"{busy} 仍有在途转写，完成后再卸载")
     for m in targets:
         _unload_model(m)
+        _stop_workers(m)
     return {"ok": True}
 
 
@@ -482,6 +517,16 @@ async def openai_transcribe(file: UploadFile = File(...),
                             request: Request = None):
     _check_key(request)
     return await _do_transcribe(file, model, language, prompt, response_format)
+
+
+@app.on_event("shutdown")
+def _shutdown_stop_workers():
+    """网关退出时一并停掉 worker，避免孤儿进程一直占着显存。"""
+    for m in WORKERS:
+        try:
+            _stop_workers(m)
+        except Exception:
+            pass
 
 
 def main():
