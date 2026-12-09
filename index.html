@@ -925,6 +925,25 @@ client = httpx.Client(verify="imagehub.crt")</pre>
       <label class="small" title="模型切换前的防抖窗口，合并短时间内的连续切换请求，避免来回加载">切换防抖(ms)<input type="number" id="setDebounce" min="200" max="500" step="50" style="width:90px"></label>
       <label class="small" title="ASR 无请求超过该时间自动卸载，给 TTS/IMG 让路；0=常驻不自动卸载">ASR 空闲 TTL(秒)<input type="number" id="setAsrTtl" min="0" max="86400" step="30" style="width:90px"></label>
     </div>
+    <div class="row" style="margin-top:16px;display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+      <b style="font-size:16px">GPU 调度</b>
+      <span class="sub">IMG / VID / TTS / ASR 四类互斥 · FIFO 排队</span>
+      <button class="mini" onclick="loadGpuSched()" style="margin-left:auto">刷新</button>
+      <span id="gpuSchedStatus" class="sub"></span>
+    </div>
+    <div style="overflow-x:auto;margin-top:8px">
+      <table id="gpuSchedTable" style="border-collapse:collapse;font-size:14px;width:100%;min-width:780px">
+        <thead><tr style="background:#1a2233">
+          <th style="text-align:left;padding:6px 10px">类别</th>
+          <th style="text-align:left;padding:6px 10px">引擎</th>
+          <th style="text-align:left;padding:6px 10px">GPU</th>
+          <th style="text-align:left;padding:6px 10px">并发</th>
+          <th style="text-align:left;padding:6px 10px">当前状态</th>
+          <th style="text-align:left;padding:6px 10px">调度规则</th>
+        </tr></thead>
+        <tbody id="gpuSchedBody"><tr><td colspan="6" class="sub" style="padding:10px">加载中…</td></tr></tbody>
+      </table>
+    </div>
     <div class="row" style="margin-top:10px;display:block">
       <span class="small">模型运行配置：</span>
       <div style="margin-top:6px"><button class="mini" onclick="preloadSelected()">预热选中的 IMG 模型</button></div>
@@ -1951,10 +1970,94 @@ async function loadSettings(){
     document.getElementById("setDebounce").value = d.switch_debounce_ms ?? 300;
     document.getElementById("setAsrTtl").value = d.asr_idle_ttl_s ?? 300;
     renderModelTable(d);
+    loadGpuSched(d);
 
     document.getElementById("setStatus").textContent =
       `当前：${d.backend === "comfy" ? "ComfyUI" : "直连"} · 门控${d.gate ? "开" : "关"} · 锁频${d.clocks ? "开" : "关"}`;
   }catch(e){ showToast("设置加载失败：" + e.message, "err"); }
+}
+
+// 管理页 GPU 调度表：四类资源 + 实时状态
+function gpuSchedColor(s){
+  if(/生成|运行|加载中|切换/.test(s)) return "#7dd3fc";
+  if(/未加载|未启动|不可达|—/.test(s)) return "var(--muted)";
+  return "#86efac";
+}
+
+async function loadGpuSched(cfg){
+  const body = document.getElementById("gpuSchedBody");
+  const stEl = document.getElementById("gpuSchedStatus");
+  if(!body) return;
+  if(!cfg){
+    try{ cfg = await fetch("/api/settings", {cache:"no-store"}).then(r=>r.json()); }
+    catch(e){ cfg = {}; }
+  }
+  let st = {};
+  try{ st = await fetch("/api/status", {cache:"no-store"}).then(r=>r.json()); }
+  catch(e){ st = {}; }
+  let asr = null;
+  try{ asr = await fetch("/api/asr/models", {cache:"no-store"}).then(r=>r.json()); }
+  catch(e){ asr = null; }
+
+  const im = cfg.img_models || {}, tm = cfg.tts_models || {}, am = cfg.asr_models || {};
+  const me = cfg.model_enabled || {};
+  const gpuSet = (models, skipDisabled) => {
+    const s = new Set();
+    Object.entries(models).forEach(([k, v]) => {
+      if(skipDisabled && me[k] === false) return;
+      ((v && v.gpus) || []).forEach(g => s.add(Number(g)));
+    });
+    return s.size ? [...s].sort().map(g => "GPU" + g).join(" + ") : "—";
+  };
+  const loaded = st.loaded || "";
+  const busy = !!st.img_running || Number(st.active || 0) > 0;
+  const switching = !!st.switching;
+  const imgState = switching ? ("切换中" + (st.target ? " → " + st.target : ""))
+    : busy ? ("运行中" + (loaded ? " · " + loaded : ""))
+    : loaded ? ("已加载 · " + loaded) : "未加载";
+  const tq = st.tts_queue || null;
+  const tv = Object.values((tq && tq.targets) || {});
+  const tAct = tv.reduce((a, v) => a + (v.active || 0), 0);
+  const tWait = tv.reduce((a, v) => a + (v.waiting || 0), 0);
+  const ttsState = !tq ? "网关不可达"
+    : tq.loading_total ? "加载中"
+    : tAct > 0 ? "生成中"
+    : tWait > 0 ? ("排队 " + tWait)
+    : tq.hot ? ("已加载 · " + tq.hot) : "未加载";
+  const asrModels = (asr && asr.models) || null;
+  const asrLoaded = asrModels
+    ? Object.entries(asrModels).filter(([, v]) => Number(v && v.loaded) > 0).map(([k]) => k) : [];
+  const asrState = !asrModels ? "网关未启动"
+    : asrLoaded.length ? ("已加载 · " + asrLoaded.join(", ")) : "未加载";
+  const vidState = (svc) => loaded === svc ? (busy ? "生成中" : "已加载")
+    : (switching && st.target === svc ? "切换中" : "未加载");
+  const telaGpu = ((im.h3v && im.h3v.gpus) || [1])[0];
+
+  const rows = [
+    ["IMG", "图像（直连 / ComfyUI）", gpuSet(im, true), "1 / 模型", imgState,
+     "与 VID / TTS / ASR 互斥；切换模型前卸载上一类"],
+    ["VID", "Tela FL2VA（单卡）", "GPU" + telaGpu, "1", vidState("h3v"),
+     "与 IMG / TTS / ASR 互斥；与 Raylight 串行"],
+    ["VID", "Raylight（双卡）", "GPU0 + GPU1", "1", vidState("h3ray"),
+     "与 IMG / TTS / ASR 互斥；占两张卡，与 Tela 串行"],
+    ["TTS", "语音合成 worker", gpuSet(tm), "按配置", ttsState,
+     "与 IMG / VID / ASR 互斥；切换前等在途生成结束"],
+    ["ASR", "语音转写 worker", gpuSet(am), "按配置", asrState,
+     "与 IMG / VID / TTS 互斥；空闲 TTL 到点自动卸载"],
+  ];
+  body.innerHTML = rows.map(([cls, eng, gpu, conc, state, rule]) => `
+    <tr style="border-top:1px solid #2d3445">
+      <td style="padding:7px 10px"><span class="tag">${cls}</span></td>
+      <td style="padding:7px 10px">${eng}</td>
+      <td style="padding:7px 10px">${gpu}</td>
+      <td style="padding:7px 10px">${conc}</td>
+      <td style="padding:7px 10px;color:${gpuSchedColor(state)}">${esc(state)}</td>
+      <td style="padding:7px 10px" class="sub">${rule}</td>
+    </tr>`).join("");
+  if(stEl){
+    const wait = Number((st.queue && st.queue.waiting) || 0);
+    stEl.textContent = `队列等待 ${wait} · ${st.busy ? "busy" : "空闲"}`;
+  }
 }
 
 

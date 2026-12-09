@@ -1,5 +1,9 @@
 ImageHub
 
+2026-12-10  v1.23.9 管理页 GPU 调度表：
+- 运行设置新增「GPU 调度」表，列 IMG / VID×2 / TTS / ASR 五类引擎；
+- 显示各自的 GPU、并发、实时状态（已加载/生成中/切换中/未加载）；
+- 标注四类互斥规则与 FIFO 排队，状态随 /api/status、/api/asr/models 刷新。
 2026-12-10  v1.23.8 调度说明与 ASR 加固：
 - 视频 ⓘ 改用 IMG / VID / TTS / ASR 英文缩写，补充 FIFO 排队与切换等待说明；
 - 修复旧库升级时 owner 索引先于 ALTER 执行导致的启动失败；
