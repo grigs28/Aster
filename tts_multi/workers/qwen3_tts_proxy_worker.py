@@ -52,6 +52,11 @@ class SpeakReq(BaseModel):
     voice_id: str = ""
     instruct: str = ""
     tokens: int = 0
+    adapter_id: str = Field("", max_length=64)
+
+
+class AdapterReq(BaseModel):
+    adapter_id: str = Field("", max_length=64)
 
 
 def _post(path, payload, key, timeout=1800, bearer=False):
@@ -76,9 +81,37 @@ def _ready():
         return False
 
 
+def _bff_status():
+    try:
+        r = requests.get(BFF + "/api/tts/status", verify=CA, timeout=4)
+        return r.json() if r.status_code == 200 else {}
+    except Exception:
+        return {}
+
+
+_adapter_cache = {"ts": 0.0, "id": ""}
+_adapter_cache_lock = threading.Lock()
+
+
+def _bff_adapter():
+    now = time.time()
+    with _adapter_cache_lock:
+        c = _adapter_cache
+        if now - c["ts"] < 5:
+            return c["id"]
+    try:
+        ad = (_bff_status().get("adapter") or {}).get("id") or ""
+    except Exception:
+        ad = ""
+    with _adapter_cache_lock:
+        _adapter_cache.update(ts=time.time(), id=ad)
+    return ad
+
+
 @app.get("/health")
 def health():
     return {"ok": True, "model": "qwen3-tts", "loaded": _ready(),
+            "adapter": _bff_adapter(),
             "mem": gpu_mem(), "active": _active_count["n"]}
 
 
@@ -101,6 +134,35 @@ def unload():
             "bff_status": r.status_code}
 
 
+@app.post("/adapter/load")
+def adapter_load(req: AdapterReq):
+    if not (req.adapter_id or "").strip():
+        raise HTTPException(400, "adapter_id 必填")
+    r = _post("/api/tts/adapter/load", {"adapter_id": req.adapter_id},
+              ADMIN_KEY, timeout=900, bearer=True)
+    if r.status_code != 200:
+        raise HTTPException(r.status_code, r.text[:400])
+    with _adapter_cache_lock:
+        _adapter_cache.update(ts=0.0, id="")
+    return r.json()
+
+
+@app.post("/adapter/unload")
+def adapter_unload():
+    r = _post("/api/tts/adapter/unload", {}, ADMIN_KEY, timeout=900,
+              bearer=True)
+    if r.status_code != 200:
+        raise HTTPException(r.status_code, r.text[:400])
+    with _adapter_cache_lock:
+        _adapter_cache.update(ts=0.0, id="")
+    return r.json()
+
+
+@app.get("/adapter/status")
+def adapter_status():
+    return {"ok": True, "adapter": _bff_status().get("adapter")}
+
+
 @app.post("/speak")
 def speak(req: SpeakReq):
     _active_inc()
@@ -113,6 +175,10 @@ def speak(req: SpeakReq):
 def _speak_impl(req: SpeakReq):
     vid = (req.voice_id or "").strip()
     ins = (req.instruct or "").strip()
+    if req.adapter_id:
+        if vid or ins:
+            raise HTTPException(400, "adapter 与 voice_id/instruct 不能同时使用")
+        return _adapter_speak(req)
     if vid and ins:
         raise HTTPException(
             400, "qwen3-tts: voice_id（克隆）与 instruct（VoiceDesign 造音色）"
@@ -133,6 +199,21 @@ def _speak_impl(req: SpeakReq):
     if r.status_code != 200:
         raise HTTPException(r.status_code, r.text[:400])
     return _audio_response(r.content, dt)
+
+
+def _adapter_speak(req: SpeakReq):
+    """LoRA adapter 合成：BFF 负责加载/切换与 speaker embedding。"""
+    payload = {"adapter_id": req.adapter_id, "text": req.text,
+               "language": req.language if req.language != "auto" else "Auto",
+               "max_new_tokens": 4096}
+    t0 = time.time()
+    r = _post("/api/tts/adapter_speak", payload, ADMIN_KEY, timeout=1800,
+              bearer=True)
+    dt = time.time() - t0
+    if r.status_code != 200:
+        raise HTTPException(r.status_code, r.text[:400])
+    ad = r.headers.get("X-LoRA-Adapter") or req.adapter_id
+    return _audio_response(r.content, dt, ad)
 
 
 def _clone_speak(req: SpeakReq, voice_id: str):
@@ -158,7 +239,7 @@ def _clone_speak(req: SpeakReq, voice_id: str):
     return _audio_response(resp.content, dt)
 
 
-def _audio_response(data: bytes, dt: float):
+def _audio_response(data: bytes, dt: float, adapter: str = ""):
     try:
         info = sf.info(io.BytesIO(data))
         dur = info.frames / info.samplerate
@@ -167,11 +248,13 @@ def _audio_response(data: bytes, dt: float):
         dur, sr = 0.0, 24000
     print(f"speak audio={dur:.2f}s wall={dt:.2f}s "
           f"rtf={dt/dur:.3f}" if dur else "speak done", flush=True)
-    return Response(content=data, media_type="audio/wav",
-                    headers={"X-Audio-Seconds": str(round(dur, 3)),
-                             "X-Elapsed": str(round(dt, 3)),
-                             "X-RTF": str(round(dt / dur, 4)) if dur else "0",
-                             "X-Sample-Rate": str(sr)})
+    headers = {"X-Audio-Seconds": str(round(dur, 3)),
+               "X-Elapsed": str(round(dt, 3)),
+               "X-RTF": str(round(dt / dur, 4)) if dur else "0",
+               "X-Sample-Rate": str(sr)}
+    if adapter:
+        headers["X-LoRA-Adapter"] = adapter
+    return Response(content=data, media_type="audio/wav", headers=headers)
 
 
 @app.post("/voices/design")

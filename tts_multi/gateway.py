@@ -121,14 +121,32 @@ PRESET_CAPABLE = {"qwen3-tts"}                 # 内置预置音色（CustomVoic
 CLONE_CAPABLE = set(WORKERS)                   # 参考音频克隆（voice_id）
 STYLE_CAPABLE = {"cosyvoice3", "indextts2", "indextts2-5", "breeze-tts",
                  "fish-s2-pro", "voxcpm2"}    # instruct 作为情绪/风格指令
-LORA_CAPABLE = {"voxcpm2"}                  # 原生 LoRA 适配器
+LORA_CAPABLE = {"voxcpm2", "qwen3-tts"}      # 支持 LoRA adapter 的模型
 LORA_ROOT = os.environ.get("VOXCPM_LORA_DIR", "/opt/models/VoxCPM2-lora")
+QWEN_LORA_ROOT = os.environ.get("QWEN_TTS_LORA_DIR",
+                                "/opt/models/Qwen3-TTS-lora")
+LORA_ROOTS = {"voxcpm2": LORA_ROOT, "qwen3-tts": QWEN_LORA_ROOT}
 LORA_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 BUILTIN_ADAPTERS = {"fdspeech"}
 LORA_MAX_BYTES = 512 * 1024 * 1024
+LORA_MAIN_FILE = {"voxcpm2": "lora_weights.safetensors",
+                  "qwen3-tts": "adapter_model.safetensors"}
 LORA_WRITE_KEY = os.environ.get("LORA_WRITE_KEY", "")
 
 app = FastAPI(title="TTS Multi Gateway")
+
+
+@app.on_event("startup")
+def _adopt_bff_state():
+    """网关重启后接管仍由 BFF 托管的 qwen3-tts，避免显存被“看不见”的模型占用。"""
+    try:
+        bff = os.environ.get("IMAGEHUB_BFF", "https://127.0.0.1:5569")
+        ca = os.environ.get("IMAGEHUB_CA", "/etc/imagehub/tls/imagehub.crt")
+        r = requests.get(bff + "/api/tts/status", verify=ca, timeout=5)
+        if r.status_code == 200 and r.json().get("loaded"):
+            _resident["model"] = "qwen3-tts"
+    except Exception:
+        pass
 GATEWAY_KEY = os.environ.get("TTS_GATEWAY_KEY", "").strip()
 IMAGEHUB_DB = os.environ.get("IMAGEHUB_DB", "/opt/vLLM/imagehub/imagehub.db")
 
@@ -196,7 +214,7 @@ def _sched_params():
 GATEWAY_VERSION = "1.0.0"     # 网关自身版本（与 ImageHub 版本独立）
 _BOOT_TS = time.time()        # 进程启动时间（面板显示运行时长）
 
-_resident = {"model": None}   # 当前驻留模型（内存快照，hot_fn 只读这里，不做网络探测）
+_resident: dict = {"model": None}   # 当前驻留模型（内存快照，hot_fn 只读这里，不做网络探测）
 _drain_until = [0.0]
 _dbg_last = {}
 _loading = {}                  # model -> {"n": 计数, "since": 起始时间}
@@ -403,7 +421,10 @@ def _service_ready(model):
                 # 网关仍需先卸载自己的其他模型（否则与 BFF 加载互相挤爆显存）；
                 # 但不等显存 gate——ComfyUI 的占用只有 BFF 能释放，等了会死锁。
                 for other in WORKERS:
-                    if other != model and _alive_workers(other):
+                    if other != model and (
+                            _alive_workers(other)
+                            or (other in BFF_MANAGED
+                                and _resident["model"] == other)):
                         _unload_model(other, hard=True)
                 _resident["model"] = None
                 _loading_inc(model)
@@ -427,7 +448,10 @@ def _service_ready(model):
                 if _free_mem_for(cg) is None:
                     return False             # 显存未知，不清 GPU
             for other in WORKERS:
-                if other != model and _alive_workers(other):
+                if other != model and (
+                        _alive_workers(other)
+                        or (other in BFF_MANAGED
+                            and _resident["model"] == other)):
                     _unload_model(other, hard=True)
             _resident["model"] = None
             release_needed = False
@@ -961,7 +985,10 @@ def _pick_worker_for(model, adapter_id=""):
     """adapter 亲和 + base worker 预留。
     - base 请求优先 reserved base worker；
     - adapter 请求不碰 reserved worker；
-    - 没有匹配 adapter 时只选非 reserved 的 base worker。"""
+    - 没有匹配 adapter 时只选非 reserved 的 base worker。
+    qwen3-tts 的 adapter 状态在 BFF 内部（所有代理等价），按普通 worker 轮询。"""
+    if model == "qwen3-tts":
+        return _pick_worker(model)
     want = (adapter_id or "").strip()
     pool = _pool(model)
     reserve = _lora_reserve(model)
@@ -1141,7 +1168,10 @@ def models():
                              "clone": m in CLONE_CAPABLE,
                              "design": m in DESIGN_CAPABLE,
                              "style": m in STYLE_CAPABLE,
-                             "lora": m in LORA_CAPABLE},
+                             # lora 保持原生单文件格式（VoiceHub 现有上传流程）；
+                             # Qwen3-TTS 走 lora_peft（需额外 speaker_embedding）
+                             "lora": m == "voxcpm2",
+                             "lora_peft": m == "qwen3-tts"},
             "sample_rate": MODEL_SR.get(m, 24000),         # 输出采样率
             "configured": len(pool),
             "running": len(alive),
@@ -1152,18 +1182,25 @@ def models():
     return {"ok": True, "api_port": API_PORT, "models": out}
 
 
-def _lora_dir(adapter_id):
+def _lora_root(model):
+    root = LORA_ROOTS.get(model)
+    if not root:
+        raise HTTPException(400, f"{model} 不支持 LoRA")
+    return os.path.realpath(root)
+
+
+def _lora_dir(adapter_id, model="voxcpm2"):
     if not LORA_ID_RE.fullmatch(adapter_id or ""):
         raise HTTPException(400, "adapter_id 非法")
-    root = os.path.realpath(LORA_ROOT)
+    root = _lora_root(model)
     d = os.path.realpath(os.path.join(root, adapter_id))
     if not d.startswith(root + os.sep):
         raise HTTPException(400, "adapter_id 非法")
     return d
 
 
-def _lora_meta(adapter_id):
-    d = _lora_dir(adapter_id)
+def _lora_meta(adapter_id, model="voxcpm2"):
+    d = _lora_dir(adapter_id, model)
     meta = {}
     try:
         with open(os.path.join(d, "meta.json"), encoding="utf-8") as f:
@@ -1171,8 +1208,8 @@ def _lora_meta(adapter_id):
     except Exception:
         pass
     meta.setdefault("id", adapter_id)
-    meta.setdefault("base", "voxcpm2")
-    if adapter_id in BUILTIN_ADAPTERS and not meta.get("owner"):
+    meta.setdefault("base", model)
+    if model == "voxcpm2" and adapter_id in BUILTIN_ADAPTERS and not meta.get("owner"):
         meta["owner"] = "builtin"
         meta["visibility"] = "public"
     else:
@@ -1198,8 +1235,9 @@ def _can_use_adapter(ident, meta):
     return bool(owner) and owner == ident.get("id")
 
 
-def _lora_scan():
-    root = os.path.realpath(LORA_ROOT)
+def _lora_scan(model="voxcpm2"):
+    root = _lora_root(model)
+    main = LORA_MAIN_FILE.get(model, "lora_weights.safetensors")
     out = []
     try:
         names = sorted(os.listdir(root))
@@ -1209,11 +1247,11 @@ def _lora_scan():
         if name.startswith(".") or not LORA_ID_RE.fullmatch(name):
             continue
         d = os.path.join(root, name)
-        w = os.path.join(d, "lora_weights.safetensors")
+        w = os.path.join(d, main)
         if not os.path.isfile(w):
             continue
-        meta = _lora_meta(name)
-        out.append({"id": name, "base": meta.get("base") or "voxcpm2",
+        meta = _lora_meta(name, model)
+        out.append({"id": name, "base": meta.get("base") or model,
                     "size": os.path.getsize(w),
                     "sha256": meta.get("sha256", ""),
                     "created": meta.get("created"),
@@ -1229,8 +1267,8 @@ def lora_list(model: str = "voxcpm2", request: Request = None):
         return {"ok": True, "adapters": []}
     ident = _key_identity(request) if request is not None else None
     out = []
-    for a in _lora_scan():
-        meta = _lora_meta(a["id"])
+    for a in _lora_scan(model):
+        meta = _lora_meta(a["id"], model)
         if _can_use_adapter(ident, meta):
             a["owned"] = bool(ident and meta.get("owner") == ident.get("id"))
             out.append(a)
@@ -1252,7 +1290,7 @@ def lora_status(model: str = "voxcpm2", request: Request = None):
         except Exception:
             h = {}
         ad = h.get("adapter") or ""
-        if ad and not _can_use_adapter(ident, _lora_meta(ad)):
+        if ad and not _can_use_adapter(ident, _lora_meta(ad, model)):
             ad = ""
         out.append({"port": w["port"], "gpus": w["gpus"],
                     "reserved_base": w["port"] in reserved,
@@ -1266,15 +1304,31 @@ def lora_status(model: str = "voxcpm2", request: Request = None):
 @app.post("/api/lora/preload", dependencies=[Depends(require_lora_write)])
 def lora_preload(req: dict):
     adapter_id = (req.get("adapter_id") or "").strip()
+    model = (req.get("model") or "voxcpm2").strip()
+    if model not in LORA_CAPABLE:
+        raise HTTPException(400, f"{model} 不支持 LoRA")
     if not LORA_ID_RE.fullmatch(adapter_id):
         raise HTTPException(400, "adapter_id 非法")
-    _lora_meta(adapter_id)  # 校验存在
-    if not os.path.isdir(_lora_dir(adapter_id)):
+    _lora_meta(adapter_id, model)  # 校验存在
+    if not os.path.isdir(_lora_dir(adapter_id, model)):
         raise HTTPException(404, "adapter 不存在")
-    model = "voxcpm2"
-    pool = _pool(model)
+    if model == "qwen3-tts":
+        # adapter 状态在 BFF TTS 服务内，所有代理 worker 等价
+        workers = _alive_workers(model)
+        if not workers:
+            w0 = _ensure_worker(model)
+            workers = [w0] if w0 else []
+        if not workers:
+            raise HTTPException(409, "没有可用的 qwen3-tts worker")
+        w = workers[0]
+        r = requests.post(_url(w["port"], "/adapter/load"),
+                          json={"adapter_id": adapter_id}, timeout=900)
+        if r.status_code != 200:
+            raise HTTPException(503, r.text[:200])
+        return {"ok": True, "adapter_id": adapter_id, "model": model,
+                "port": w["port"]}
     reserve = _lora_reserve(model)
-    reserved = {w["port"] for w in pool[-reserve:]} if reserve else set()
+    reserved = {w["port"] for w in _pool(model)[-reserve:]} if reserve else set()
     candidates = [w for w in _loaded_workers(model) if w["port"] not in reserved]
     if not candidates:
         raise HTTPException(409, "没有 adapter-capable worker")
@@ -1289,7 +1343,18 @@ def lora_preload(req: dict):
 @app.post("/api/lora/unload", dependencies=[Depends(require_lora_write)])
 def lora_unload(req: dict):
     adapter_id = (req.get("adapter_id") or "").strip()
-    model = "voxcpm2"
+    model = (req.get("model") or "voxcpm2").strip()
+    if model not in LORA_CAPABLE:
+        raise HTTPException(400, f"{model} 不支持 LoRA")
+    if model == "qwen3-tts":
+        workers = _alive_workers(model)
+        if not workers or not adapter_id:
+            return {"ok": True, "unloaded": 0}
+        r = requests.post(_url(workers[0]["port"], "/adapter/unload"),
+                          timeout=900)
+        if r.status_code != 200:
+            raise HTTPException(r.status_code, r.text[:300])
+        return {"ok": True, "unloaded": 1}
     n = 0
     for w in _alive_workers(model):
         try:
@@ -1352,6 +1417,170 @@ def _native_lora_config(keys, r, alpha, dropout):
                                     "res_to_dit_proj", "fusion_concat_proj"]}
 
 
+def _qwen_bff_adapter():
+    """Qwen adapter 状态以 BFF 为准；代理 health 有 5s 缓存，删除/覆盖不能依赖它。"""
+    try:
+        bff = os.environ.get("IMAGEHUB_BFF", "https://127.0.0.1:5569")
+        ca = os.environ.get("IMAGEHUB_CA", "/etc/imagehub/tls/imagehub.crt")
+        r = requests.get(bff + "/api/tts/status", verify=ca, timeout=5)
+        if r.status_code == 200:
+            return ((r.json().get("adapter") or {}).get("id") or "")
+    except Exception:
+        pass
+    return ""
+
+
+def _qwen_wrap_guess(keys):
+    """PEFT adapter 的 key 前缀决定要把 PEFT 包在整模型还是 talker 上。"""
+    if any(k.startswith("base_model.model.talker.") for k in keys):
+        return "model"
+    return "talker"
+
+
+async def _upload_qwen(adapter_id, overwrite, owner, visibility, project,
+                       file, config, speaker_embedding, tts_config,
+                       speaker, speaker_id, lora_scale, wrap):
+    if not LORA_ID_RE.fullmatch(adapter_id or ""):
+        raise HTTPException(400, "adapter_id 只能包含字母数字._-，1~64 字符")
+    d = _lora_dir(adapter_id, "qwen3-tts")
+    if os.path.exists(d) and not overwrite:
+        raise HTTPException(409, f"adapter 已存在: {adapter_id}")
+    data = await file.read(LORA_MAX_BYTES + 1)
+    if len(data) > LORA_MAX_BYTES:
+        raise HTTPException(400, "adapter 不能超过 512MB")
+    cdata = await config.read(1024 * 1024 + 1)
+    if len(cdata) > 1024 * 1024:
+        raise HTTPException(400, "adapter_config.json 不能超过 1MB")
+    if speaker_embedding is None:
+        raise HTTPException(400, "Qwen3-TTS adapter 需要 speaker_embedding.safetensors")
+    edata = await speaker_embedding.read(4 * 1024 * 1024 + 1)
+    if len(edata) > 4 * 1024 * 1024:
+        raise HTTPException(400, "speaker_embedding 不能超过 4MB")
+    tdata = b""
+    if tts_config is not None:
+        tdata = await tts_config.read(2 * 1024 * 1024 + 1)
+        if len(tdata) > 2 * 1024 * 1024:
+            raise HTTPException(400, "tts_config 不能超过 2MB")
+
+    try:
+        cfg_obj = json.loads(cdata.decode("utf-8"))
+        if not isinstance(cfg_obj, dict):
+            raise ValueError
+    except Exception:
+        raise HTTPException(400, "adapter_config.json 不是有效 JSON")
+    if str(cfg_obj.get("peft_type") or "").upper() != "LORA":
+        raise HTTPException(400, "只接受 PEFT LORA adapter")
+    if cfg_obj.get("modules_to_save"):
+        raise HTTPException(400, "不支持 modules_to_save 的 adapter")
+    try:
+        r = int(cfg_obj.get("r") or 0)
+        alpha = int(cfg_obj.get("lora_alpha") or r)
+    except Exception:
+        raise HTTPException(400, "adapter rank/alpha 无效")
+    if r <= 0 or r > 256 or alpha <= 0:
+        raise HTTPException(400, "adapter rank/alpha 无效")
+    base_name = str(cfg_obj.get("base_model_name_or_path") or "")
+    if base_name and "qwen3-tts" not in base_name.lower() \
+            and "qwen3_tts" not in base_name.lower():
+        raise HTTPException(400, "adapter 的 base_model 不是 Qwen3-TTS")
+    if visibility not in ("private", "public"):
+        raise HTTPException(400, "visibility 只能是 private/public")
+    owner = (owner or "service").strip()
+    if not re.fullmatch(r"[A-Za-z0-9:_.@-]{1,128}", owner):
+        raise HTTPException(400, "owner 非法")
+    if len(project) > 64:
+        raise HTTPException(400, "project 太长")
+
+    root = _lora_root("qwen3-tts")
+    os.makedirs(root, exist_ok=True)
+    tmp = os.path.join(root, ".upload-" + uuid.uuid4().hex)
+    os.makedirs(tmp, mode=0o700)
+    try:
+        wp = os.path.join(tmp, "adapter_model.safetensors")
+        with open(wp, "wb") as f:
+            f.write(data)
+        try:
+            from safetensors import safe_open
+            with safe_open(wp, framework="pt") as f:
+                keys = list(f.keys())
+        except Exception:
+            raise HTTPException(400, "adapter safetensors 无法解析")
+        if not keys:
+            raise HTTPException(400, "adapter 没有参数")
+        bad = [k for k in keys if ".lora_A." not in k and ".lora_B." not in k]
+        if bad:
+            raise HTTPException(400, "adapter 含非 LoRA key: " + ", ".join(bad[:3]))
+        wrap = (wrap or "").strip() or _qwen_wrap_guess(keys)
+        if wrap not in ("talker", "model"):
+            raise HTTPException(400, "wrap 只能是 talker/model")
+        with open(os.path.join(tmp, "adapter_config.json"), "wb") as f:
+            f.write(cdata)
+
+        ep = os.path.join(tmp, "speaker_embedding.safetensors")
+        with open(ep, "wb") as f:
+            f.write(edata)
+        try:
+            from safetensors.torch import load_file
+            emb = load_file(ep)
+        except Exception:
+            raise HTTPException(400, "speaker_embedding.safetensors 无法解析")
+        vec = emb.get("target_speaker_embedding")
+        if vec is None:
+            vec = emb.get("speaker_embedding")
+        if vec is None:
+            raise HTTPException(400, "speaker_embedding 缺少 speaker_embedding")
+        if vec.dim() != 1 or vec.numel() not in (1024, 2048):
+            raise HTTPException(400, "speaker_embedding 维度不支持")
+
+        spk_map = {}
+        if tdata:
+            try:
+                tc_obj = json.loads(tdata.decode("utf-8"))
+                tc = (tc_obj.get("talker_config") or {}) if isinstance(tc_obj, dict) else {}
+                if isinstance(tc.get("spk_id"), dict):
+                    spk_map = {str(k): int(v) for k, v in tc["spk_id"].items()}
+            except Exception:
+                raise HTTPException(400, "tts_config.json 不是有效 JSON")
+            with open(os.path.join(tmp, "tts_config.json"), "wb") as f:
+                f.write(tdata)
+        speaker = (speaker or "").strip()
+        if not speaker:
+            speaker = next(iter(spk_map), "speaker")
+        if not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", speaker):
+            raise HTTPException(400, "speaker 非法")
+        try:
+            sid = int(speaker_id) if speaker_id else 0
+            if sid <= 0:
+                sid = spk_map.get(speaker, 3000)
+        except Exception:
+            raise HTTPException(400, "speaker_id 无效")
+        if not (0 <= sid < 3072):
+            raise HTTPException(400, "speaker_id 必须在 0~3071")
+        scale = max(0.05, min(1.0, float(lora_scale or 0.3)))
+        sha = hashlib.sha256(data).hexdigest()
+        with open(os.path.join(tmp, "meta.json"), "w", encoding="utf-8") as f:
+            json.dump({"id": adapter_id, "base": "qwen3-tts",
+                       "size": os.path.getsize(wp), "sha256": sha,
+                       "created": time.time(), "owner": owner,
+                       "visibility": visibility, "project": project,
+                       "source": "peft", "speaker": speaker,
+                       "speaker_id": sid, "lora_scale": scale,
+                       "wrap": wrap}, f, ensure_ascii=False, indent=2)
+        if os.path.exists(d):
+            if _qwen_bff_adapter() == adapter_id:
+                raise HTTPException(
+                    409, "adapter 正被 worker 使用，先卸载再覆盖")
+            shutil.rmtree(d)
+        os.replace(tmp, d)
+    finally:
+        if os.path.exists(tmp):
+            shutil.rmtree(tmp, ignore_errors=True)
+    return {"ok": True, "id": adapter_id, "base": "qwen3-tts",
+            "size": os.path.getsize(os.path.join(d, "adapter_model.safetensors")),
+            "sha256": sha, "source": "peft", "speaker": speaker,
+            "speaker_id": sid, "lora_scale": scale, "wrap": wrap}
+
+
 @app.post("/api/lora/upload", dependencies=[Depends(require_lora_write)])
 async def lora_upload(model: str = Form("voxcpm2"),
                       adapter_id: str = Form(...),
@@ -1360,10 +1589,21 @@ async def lora_upload(model: str = Form("voxcpm2"),
                       visibility: str = Form("private"),
                       project: str = Form(""),
                       file: UploadFile = File(...),
-                      config: UploadFile = File(...)):
-    """上传 VoxCPM2 原生 LoRA：safetensors + lora_config.json。"""
+                      config: UploadFile = File(...),
+                      speaker_embedding: UploadFile | None = File(None),
+                      tts_config: UploadFile | None = File(None),
+                      speaker: str = Form(""),
+                      speaker_id: int = Form(0),
+                      lora_scale: float = Form(0.3),
+                      wrap: str = Form("")):
+    """上传 LoRA：VoxCPM2（原生/PEFT）或 Qwen3-TTS（PEFT + speaker embedding）。"""
     if model not in LORA_CAPABLE:
         raise HTTPException(400, f"{model} 不支持 LoRA")
+    if model == "qwen3-tts":
+        return await _upload_qwen(adapter_id, overwrite, owner, visibility,
+                                  project, file, config, speaker_embedding,
+                                  tts_config, speaker, speaker_id,
+                                  lora_scale, wrap)
     if not LORA_ID_RE.fullmatch(adapter_id or ""):
         raise HTTPException(400, "adapter_id 只能包含字母数字._-，1~64 字符")
     d = _lora_dir(adapter_id)
@@ -1473,19 +1713,33 @@ async def lora_upload(model: str = Form("voxcpm2"),
 
 
 @app.delete("/api/lora/{adapter_id}", dependencies=[Depends(require_lora_write)])
-def lora_delete(adapter_id: str):
-    d = _lora_dir(adapter_id)
-    if not os.path.isdir(d):
+def lora_delete(adapter_id: str, model: str = ""):
+    model = (model or "").strip()
+    if model and model not in LORA_CAPABLE:
+        raise HTTPException(400, f"{model} 不支持 LoRA")
+    hits = []
+    for m in ([model] if model else list(LORA_CAPABLE)):
+        d = _lora_dir(adapter_id, m)
+        if os.path.isdir(d):
+            hits.append((m, d))
+    if not hits:
         raise HTTPException(404, "adapter 不存在")
-    for w in _alive_workers("voxcpm2"):
-        try:
-            h = requests.get(_url(w["port"], "/health"), timeout=5).json()
-        except Exception:
-            continue
-        if h.get("adapter") == adapter_id:
-            raise HTTPException(409, "adapter 正被 worker 使用，先切回 base 再删除")
+    if len(hits) > 1:
+        raise HTTPException(409, "同名 adapter 存在于多个模型，请指定 model")
+    m, d = hits[0]
+    if m == "qwen3-tts":
+        if _qwen_bff_adapter() == adapter_id:
+            raise HTTPException(409, "adapter 正被 worker 使用，先卸载再删除")
+    else:
+        for w in _alive_workers(m):
+            try:
+                h = requests.get(_url(w["port"], "/health"), timeout=5).json()
+            except Exception:
+                continue
+            if h.get("adapter") == adapter_id:
+                raise HTTPException(409, "adapter 正被 worker 使用，先卸载再删除")
     shutil.rmtree(d)
-    return {"ok": True}
+    return {"ok": True, "base": m}
 
 
 @app.post("/api/drain", dependencies=[Depends(require_admin)])
@@ -1572,10 +1826,15 @@ def speak(req: dict, request: Request = None):
     if len(adapter_id) > 64:
         raise HTTPException(400, "adapter_id 不能超过 64 字符")
     if adapter_id:
-        meta = _lora_meta(adapter_id)
-        if not os.path.isdir(_lora_dir(adapter_id)) or \
+        meta = _lora_meta(adapter_id, model)
+        if not os.path.isdir(_lora_dir(adapter_id, model)) or \
                 not _can_use_adapter(_key_identity(request), meta):
             raise HTTPException(404, "adapter 不存在或无权使用")
+        if model == "qwen3-tts" and (
+                (req.get("voice_id") or "").strip()
+                or (req.get("instruct") or "").strip()):
+            raise HTTPException(
+                400, "qwen3-tts: adapter 与 voice_id/instruct 不能同时使用")
     if model == "qwen3-tts" and (req.get("voice_id") or "").strip() \
             and (req.get("instruct") or "").strip():
         raise HTTPException(

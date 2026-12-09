@@ -24,6 +24,8 @@ ASSET_ROOT = os.path.abspath(os.environ.get(
     "TTS_ASSET_ROOT", "/opt/vLLM/imagehub/output/tts"))
 MAX_BATCH_ITEMS = int(os.environ.get("TTS_MAX_BATCH_ITEMS", "200"))
 MAX_BATCH_TEXT = int(os.environ.get("TTS_MAX_BATCH_TEXT", "8000"))
+ADAPTER_ROOT = os.path.abspath(os.environ.get(
+    "TTS_ADAPTER_ROOT", "/opt/models/Qwen3-TTS-lora"))
 
 
 class SpeakReq(BaseModel):
@@ -59,6 +61,22 @@ class OpenAISpeechReq(BaseModel):
     voice: str = "Vivian"
     response_format: str = "wav"
     language: str = "Auto"
+
+
+class AdapterReq(BaseModel):
+    adapter_id: str = ""
+    dir: str = ""
+    speaker: str = "speaker"
+    speaker_id: int = 3000
+    scale: float = 0.3
+    wrap: str = "talker"
+
+
+class AdapterSpeakReq(BaseModel):
+    adapter_id: str = ""
+    text: str = ""
+    language: str = "Auto"
+    max_new_tokens: int = 4096
 
 
 def create_app(engine: BaseEngine) -> FastAPI:
@@ -272,7 +290,8 @@ def create_app(engine: BaseEngine) -> FastAPI:
     def health():
         st = app.state.tts
         return {"ok": st["state"] == "ready", "state": st["state"],
-                "error": st.get("error")}
+                "error": st.get("error"),
+                "adapter": engine.adapter_info()}
 
     @app.get("/api/status")
     def status():
@@ -285,7 +304,7 @@ def create_app(engine: BaseEngine) -> FastAPI:
                 models = {}
         return {"state": st["state"], "error": st.get("error"),
                 "active": st["active"], "pending": st["pending"],
-                "models": models}
+                "models": models, "adapter": engine.adapter_info()}
 
     @app.get("/api/voices")
     def voices():
@@ -351,6 +370,76 @@ def create_app(engine: BaseEngine) -> FastAPI:
             raise HTTPException(400, "input 不能超过 2000 字")
         return _run(lambda: engine.speak_custom(
             req.input, req.language, req.voice))
+
+    # ── Qwen3-TTS LoRA adapter（仅 Base / clone 变体）──────────────────
+    def _adapter_meta(req: AdapterReq) -> dict:
+        _require_ready()
+        aid = (req.adapter_id or "").strip()
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", aid):
+            raise HTTPException(400, "adapter_id 非法")
+        root = os.path.realpath(ADAPTER_ROOT)
+        d = os.path.realpath(req.dir or os.path.join(root, aid))
+        if not d.startswith(root + os.sep) or not os.path.isdir(d):
+            raise HTTPException(400, "adapter 目录非法")
+        for name in ("adapter_model.safetensors", "adapter_config.json",
+                     "speaker_embedding.safetensors"):
+            if not os.path.isfile(os.path.join(d, name)):
+                raise HTTPException(400, f"adapter 缺少 {name}")
+        if req.wrap not in ("talker", "model"):
+            raise HTTPException(400, "wrap 必须是 talker/model")
+        if not (0 <= int(req.speaker_id) < 3072):
+            raise HTTPException(400, "speaker_id 越界")
+        return {"id": aid, "dir": d,
+                "speaker": (req.speaker or "speaker")[:64],
+                "speaker_id": int(req.speaker_id),
+                "scale": max(0.05, min(1.0, float(req.scale))),
+                "wrap": req.wrap}
+
+    @app.post("/adapter/load")
+    def adapter_load(req: AdapterReq):
+        meta = _adapter_meta(req)
+        if not app.state.gen_lock.acquire(blocking=False):
+            raise HTTPException(409, "有生成请求在途，暂不能切换 adapter")
+        try:
+            info = engine.load_adapter(meta)
+        except HTTPException:
+            raise
+        except Exception as e:  # noqa: BLE001 - 加载失败要暴露原因
+            logger.exception("adapter 加载失败: %s", meta.get("id"))
+            raise HTTPException(500, f"adapter 加载失败: {e}")
+        finally:
+            app.state.gen_lock.release()
+        return {"ok": True, "adapter": info}
+
+    @app.post("/adapter/unload")
+    def adapter_unload():
+        _require_ready()
+        if not app.state.gen_lock.acquire(blocking=False):
+            raise HTTPException(409, "有生成请求在途，暂不能卸载 adapter")
+        try:
+            engine.unload_adapter()
+        finally:
+            app.state.gen_lock.release()
+        return {"ok": True, "adapter": None}
+
+    @app.get("/adapter/status")
+    def adapter_status():
+        return {"ok": True, "adapter": engine.adapter_info()}
+
+    @app.post("/api/tts/adapter_speak")
+    def adapter_speak(req: AdapterSpeakReq):
+        _require_ready()
+        if not (req.text or "").strip():
+            raise HTTPException(400, "text 不能为空")
+        if len(req.text) > 2000:
+            raise HTTPException(400, "text 不能超过 2000 字")
+        if not (req.language or "").strip():
+            raise HTTPException(400, "language 不能为空")
+        info = engine.adapter_info()
+        if not info or info.get("id") != req.adapter_id:
+            raise HTTPException(409, "adapter 未加载")
+        n = max(64, min(8192, int(req.max_new_tokens or 4096)))
+        return _run(lambda: engine.speak_adapter(req.text, req.language, n))
 
     return app
 

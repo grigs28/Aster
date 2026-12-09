@@ -341,6 +341,49 @@ curl -X POST http://127.0.0.1:5576/api/lora/upload \
 - 支持原生和可转换的 PEFT adapter；写接口用 `X-LoRA-Key`；
 - 完整说明见 `docs/VoxCPM2-LoRA试接说明-2026-12-09.md`。
 
+### 3.6.3 Qwen3-TTS LoRA（PEFT + speaker embedding）
+
+只作用于 Base（clone）子模型；CustomVoice / VoiceDesign 不受影响。
+
+- 能力：`GET /api/models` 的 `qwen3-tts.capabilities.lora_peft=true`
+  （`lora=false` 是给 VoiceHub 现有单文件上传流程的兼容标记）；
+- adapter 列表：`GET /api/lora?model=qwen3-tts`；
+- 上传（admin）：
+
+```bash
+curl -X POST http://127.0.0.1:5576/api/lora/upload \
+  -H 'X-LoRA-Key: <LORA_WRITE_KEY>' \
+  -F model=qwen3-tts -F adapter_id=yuna \
+  -F owner=service:voicehub -F visibility=public \
+  -F lora_scale=0.3 \
+  -F file=@adapter_model.safetensors \
+  -F config=@adapter_config.json \
+  -F speaker_embedding=@speaker_embedding.safetensors \
+  -F tts_config=@tts_config.json
+```
+
+- 必须：`adapter_model.safetensors`、`adapter_config.json`、`speaker_embedding.safetensors`；
+  `tts_config.json` 可选（提供 `talker_config.spk_id`）；
+- `speaker` / `speaker_id` 可显式指定，缺省取 `tts_config.json` 或 3000；
+- `lora_scale` 默认 0.3，范围 0.05~1.0；
+- 删除：`DELETE /api/lora/{adapter_id}?model=qwen3-tts`；使用中 409；
+- 预热：`POST /api/lora/preload {"model":"qwen3-tts","adapter_id":"yuna"}`；
+- 卸载：`POST /api/lora/unload {"model":"qwen3-tts","adapter_id":"yuna"}`；
+- 合成：
+
+```bash
+curl -X POST http://127.0.0.1:5576/api/speak \
+  -H 'X-Api-Key: ih-...' -H 'Content-Type: application/json' \
+  -d '{"model":"qwen3-tts","adapter_id":"yuna",
+       "text":"こんにちは、今日はいい天気ですね。","language":"Japanese"}' \
+  -o out.wav
+```
+
+- `adapter_id` 与 `voice_id` / `instruct` 互斥；
+- 响应头 `X-LoRA-Adapter`；
+- ACL 与 VoxCPM2 一致：private 仅 owner/admin，public 所有有效 Key；
+- 完整说明见 `docs/Qwen3-TTS-LoRA接入与实测-2026-12-09.md`。
+
 ### 3.7 音色列表 / 删除
 
 ```bash

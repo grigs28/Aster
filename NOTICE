@@ -1,5 +1,16 @@
 ImageHub
 
+2026-12-09  v1.21.0 Qwen3-TTS LoRA：
+- 网关 LORA_CAPABLE 增加 qwen3-tts，adapter 存 /opt/models/Qwen3-TTS-lora；
+- 上传支持 PEFT adapter_model.safetensors + adapter_config.json + speaker_embedding.safetensors + 可选 tts_config.json；
+- 自动识别 wrap=talker/model；校验 rank/alpha/speaker 维度/speaker_id；
+- 列表、ACL、preload、unload、status、删除均按模型区分；
+- BFF tts_service 增加 PEFT 加载、speaker embedding 注入、generate_custom_voice；
+- Base 克隆在 adapter 加载时自动 disable_adapter，不影响原克隆；
+- BFF 新增 /api/tts/adapter/load|unload|status|adapter_speak（管理员）；
+- 能力标记：qwen3-tts 为 lora_peft=true（lora=false 兼容 VoiceHub 旧流程）；
+- 代理 worker 支持 adapter_id，health 上报 BFF adapter 状态；
+- 文档：Qwen3-TTS-LoRA接入与实测、TTS多模型API调用说明。
 2026-12-09  v1.20.4 LoRA ACL 安全加固：
 - 无 meta.json 的 adapter 默认 private，不再 fail-open 成 public；
 - 仅 fdspeech 注册 builtin/public；上传临时目录不参与扫描；

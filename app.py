@@ -45,7 +45,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.20.4"         # ImageHub 版本号（1.20.4：LoRA ACL 安全加固）
+APP_VERSION = "1.21.0"         # ImageHub 版本号（1.21.0：Qwen3-TTS LoRA）
 APP_BUILD = "2026-12-09"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -85,6 +85,8 @@ for _w in TTS_WORKERS:
 if _tts_gpu_counts:
     _tts_default_per_gpu = max(_tts_gpu_counts.values())
 TTS_PY = os.environ.get("IMAGEHUB_TTS_PY", "/opt/conda3/envs/qwen-tts/bin/python")
+TTS_LORA_DIR = os.path.realpath(os.environ.get(
+    "IMAGEHUB_TTS_LORA_DIR", "/opt/models/Qwen3-TTS-lora"))
 TTS_MODELS = {
     "custom": os.environ.get("IMAGEHUB_TTS_CUSTOM", "/opt/models/Qwen3-TTS/CustomVoice"),
     "design": os.environ.get("IMAGEHUB_TTS_DESIGN", "/opt/models/Qwen3-TTS/VoiceDesign"),
@@ -1486,6 +1488,38 @@ def _tts_pick_worker(lane=None):
         port = ports[_tts_rr["i"] % len(ports)]
         _tts_rr["i"] += 1
     return port
+
+
+def _tts_lora_meta(adapter_id):
+    """读取 Qwen3-TTS LoRA adapter 元数据；拒绝路径穿越。"""
+    aid = (adapter_id or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", aid):
+        raise HTTPException(400, "adapter_id 非法")
+    root = TTS_LORA_DIR
+    d = os.path.realpath(os.path.join(root, aid))
+    if not d.startswith(root + os.sep) or not os.path.isdir(d):
+        raise HTTPException(404, f"adapter 不存在: {aid}")
+    for name in ("adapter_model.safetensors", "adapter_config.json",
+                 "speaker_embedding.safetensors"):
+        if not os.path.isfile(os.path.join(d, name)):
+            raise HTTPException(400, f"adapter 缺少 {name}")
+    try:
+        with open(os.path.join(d, "meta.json"), encoding="utf-8") as f:
+            meta = json.load(f)
+    except Exception:
+        raise HTTPException(500, f"adapter 元数据损坏: {aid}")
+    if (meta.get("base") or "") != "qwen3-tts":
+        raise HTTPException(400, "adapter 不是 Qwen3-TTS")
+    speaker = str(meta.get("speaker") or "speaker")[:64]
+    try:
+        speaker_id = int(meta.get("speaker_id", 3000))
+        scale = float(meta.get("lora_scale", 0.3))
+    except (TypeError, ValueError):
+        raise HTTPException(500, f"adapter 元数据无效: {aid}")
+    wrap = meta.get("wrap") if meta.get("wrap") in ("talker", "model") else "talker"
+    return {"adapter_id": aid, "dir": d, "speaker": speaker,
+            "speaker_id": speaker_id, "scale": max(0.05, min(1.0, scale)),
+            "wrap": wrap}
 
 
 def _tts_begin_request(timeout=600):
@@ -4111,6 +4145,17 @@ class TTSSpeakReq(BaseModel):
     apikey: Optional[str] = None
 
 
+class TTSAdapterReq(BaseModel):
+    adapter_id: str = ""
+
+
+class TTSAdapterSpeakReq(BaseModel):
+    adapter_id: str = ""
+    text: str = ""
+    language: str = "Auto"
+    max_new_tokens: int = 4096
+
+
 class TTSSpeechReq(BaseModel):
     input: str = ""
     voice: str = "Vivian"
@@ -4157,6 +4202,7 @@ def api_tts_status():
     total_active = 0
     total_pending = 0
     models = {}
+    adapter = None
     error = None
     for w in TTS_WORKERS:
         r = _tts_json("/api/status", timeout=3, port=w["port"]) or {}
@@ -4167,12 +4213,15 @@ def api_tts_status():
             total_pending += int(r.get("pending", 0) or 0)
             if not models:
                 models = r.get("models", {}) or {}
+            if r.get("adapter"):
+                adapter = r["adapter"]
             error = error or r.get("error")
         states.append(st)
         workers.append({"port": w["port"], "gpu": w["gpu"], "state": st,
                         "active": int(r.get("active", 0) or 0),
                         "pending": int(r.get("pending", 0) or 0),
                         "models": r.get("models", {}) or {},
+                        "adapter": r.get("adapter"),
                         "error": r.get("error")})
     if any(s == "error" for s in states):
         state = "error"
@@ -4190,7 +4239,7 @@ def api_tts_status():
     pending = total_pending if state == "ready" else int(_tts.get("pending", 0) or 0)
     return {"loaded": state == "ready", "state": state,
             "active": active, "pending": pending,
-            "models": models, "workers": workers,
+            "models": models, "workers": workers, "adapter": adapter,
             "error": error or _tts.get("error"),
             "image": {"loaded": loaded, "busy": _image_busy()}}
 
@@ -4684,6 +4733,120 @@ def api_tts_speak(req: TTSSpeakReq, request: Request):
     except Exception:
         logger.warning("TTS 记录写入失败", exc_info=True)
     return _tts_audio_response(body)
+
+
+@app.post("/api/tts/adapter/load")
+def api_tts_adapter_load(req: TTSAdapterReq, request: Request):
+    """把 Qwen3-TTS LoRA adapter 加载到所有 TTS worker（管理员）。"""
+    _require_admin(request)
+    meta = _tts_lora_meta(req.adapter_id)
+
+    def call():
+        loaded = []
+        try:
+            for w in TTS_WORKERS:
+                code, body, _ = _tts_call(
+                    "POST", "/adapter/load", body=meta, timeout=900,
+                    port=w["port"])
+                if code != 200:
+                    raise HTTPException(
+                        code if code >= 400 else 503, _tts_detail(body))
+                loaded.append(w["port"])
+            return loaded
+        except HTTPException:
+            for p in loaded:
+                _tts_call("POST", "/adapter/unload", body={}, timeout=120,
+                          port=p)
+            raise
+
+    ports = _tts_generation(call)
+    return {"ok": True, "adapter_id": meta["adapter_id"],
+            "speaker": meta["speaker"], "speaker_id": meta["speaker_id"],
+            "scale": meta["scale"], "wrap": meta["wrap"], "workers": ports}
+
+
+@app.post("/api/tts/adapter/unload")
+def api_tts_adapter_unload(request: Request):
+    _require_admin(request)
+    done, skipped, failed = [], [], []
+    for w in TTS_WORKERS:
+        if _tts_worker(w["port"])["state"] != "ready":
+            skipped.append(w["port"])
+            continue
+        code, body, _ = _tts_call("POST", "/adapter/unload", body={},
+                                  timeout=120, port=w["port"])
+        if code == 200:
+            done.append(w["port"])
+        else:
+            failed.append({"port": w["port"], "code": code,
+                           "detail": _tts_detail(body)})
+    if failed:
+        raise HTTPException(409, f"部分 worker 卸载失败（可能有请求在途）: {failed}")
+    return {"ok": True, "unloaded": done, "skipped": skipped}
+
+
+@app.get("/api/tts/adapter/status")
+def api_tts_adapter_status(request: Request):
+    _require_admin(request)
+    out = []
+    for w in TTS_WORKERS:
+        code, body, _ = _tts_call("GET", "/adapter/status", timeout=10,
+                                  port=w["port"])
+        if code == 200:
+            try:
+                out.append({"port": w["port"],
+                            "adapter": json.loads(body).get("adapter")})
+            except Exception:
+                out.append({"port": w["port"], "adapter": None})
+        else:
+            out.append({"port": w["port"], "adapter": None,
+                        "error": _tts_detail(body)})
+    return {"ok": True, "workers": out}
+
+
+@app.post("/api/tts/adapter_speak")
+def api_tts_adapter_speak(req: TTSAdapterSpeakReq, request: Request):
+    """用 Qwen3-TTS LoRA adapter 合成。管理员专用，供 TTS 网关代理调用。"""
+    _require_admin(request)
+    meta = _tts_lora_meta(req.adapter_id)
+    text = (req.text or "").strip()
+    if not text:
+        raise HTTPException(400, "text 不能为空")
+    if len(text) > 2000:
+        raise HTTPException(400, "text 不能超过 2000 字")
+    language = (req.language or "Auto").strip() or "Auto"
+    n = max(64, min(8192, int(req.max_new_tokens or 4096)))
+    port = _tts_pick_worker()
+
+    def call():
+        code, body, _ = _tts_call("POST", "/adapter/load", body=meta,
+                                  timeout=900, port=port)
+        if code != 200:
+            raise HTTPException(code if code >= 400 else 503,
+                                _tts_detail(body))
+        code, body, _ = _tts_call(
+            "POST", "/api/tts/adapter_speak",
+            body={"adapter_id": meta["adapter_id"], "text": text,
+                  "language": language, "max_new_tokens": n},
+            timeout=1800, port=port)
+        if code != 200:
+            raise HTTPException(code if code >= 400 else 503,
+                                _tts_detail(body))
+        return body
+
+    t0 = time.time()
+    data = _tts_generation(call)
+    elapsed = time.time() - t0
+    try:
+        _tts_save_result("adapter", text, language, meta["adapter_id"], "",
+                         data, elapsed, model="qwen3-tts")
+    except Exception:
+        logger.warning("TTS adapter 记录写入失败", exc_info=True)
+    resp = _tts_audio_response(data)
+    resp.headers["X-LoRA-Adapter"] = meta["adapter_id"]
+    resp.headers["X-LoRA-Scale"] = str(meta["scale"])
+    resp.headers["X-Speaker"] = meta["speaker"]
+    return resp
 
 
 @app.post("/api/tts/clone")
