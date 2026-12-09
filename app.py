@@ -47,7 +47,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.24.0"         # ImageHub 版本号（1.24.0：VID 运行 GPU 调度与 Docker 选卡）
+APP_VERSION = "1.24.1"         # ImageHub 版本号（1.24.1：修复 Raylight 双卡 --gpus 语法）
 APP_BUILD = "2026-12-10"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 

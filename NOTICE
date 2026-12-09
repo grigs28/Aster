@@ -1,5 +1,9 @@
 ImageHub
 
+2026-12-10  v1.24.1 修复 Raylight 双卡启动：
+- Docker 28 下 --gpus "device=0,1" 报 Count/DeviceIDs 冲突；
+- 包装脚本拆成多个 --gpus device=N，RAYLIGHT_GPUS 选卡生效；
+- 恢复 BFF 启动/切换 Raylight 的能力。
 2026-12-10  v1.24.0 VID 运行 GPU 调度：
 - 运行设置新增「VID 运行」区，Tela FL2VA 与 Raylight 按 IMG/TTS/ASR 同款表格配置；
 - Docker 支持选卡：TELA_GPU / RAYLIGHT_GPUS 按设置注入容器；
