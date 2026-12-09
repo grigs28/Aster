@@ -71,7 +71,17 @@ Qwen3-TTS 的 Base 模型本身是“参考音频克隆”模型；LoRA 微调�
 - 同一时刻每个 worker 只保留一个 adapter，切换时先卸载再加载；
 - 有生成请求在途时切换 adapter 返回 409。
 
-## 四、存储
+## 四、依赖
+
+```bash
+/opt/conda3/envs/qwen-tts/bin/pip install peft==0.22.0
+```
+
+- qwen-tts 环境：`peft 0.22.0`，`transformers 4.57.3`；
+- peft 0.22 对 transformers < 5.6 有弃用警告，实测不影响；
+- `safetensors` 已随 transformers 安装。
+
+## 五、存储
 
 ```text
 /opt/models/Qwen3-TTS-lora/<adapter_id>/
@@ -106,7 +116,7 @@ Qwen3-TTS 的 Base 模型本身是“参考音频克隆”模型；LoRA 微调�
 - `base_model.model.talker.*` → `model`（PEFT 包整模型）；
 - 其它（如 `base_model.model.model.*`、`base_model.model.code_predictor.*`）→ `talker`。
 
-## 五、API
+## 六、API
 
 ### 1. 列表
 
@@ -184,7 +194,7 @@ curl -X DELETE \
 
 使用中 409；先 `/api/lora/unload` 再删除。
 
-## 六、ACL 与鉴权
+## 七、ACL 与鉴权
 
 - 列表、合成：普通 `X-Api-Key`，按 `visibility/owner` 过滤；
 - 上传、删除、preload、unload：`X-LoRA-Key: <LORA_WRITE_KEY>`；
@@ -193,7 +203,7 @@ curl -X DELETE \
 - `private`：仅 owner + admin；`public`：所有有效 Key；
 - 无权使用返回 404，不暴露存在性。
 
-## 七、能力标记
+## 八、能力标记
 
 `GET /api/models`：
 
@@ -212,7 +222,7 @@ curl -X DELETE \
 - 新流程应判断 `lora_peft=true`，并上传 4 个文件；
 - VoxCPM2 仍为 `lora=true`。
 
-## 八、行为说明
+## 九、行为说明
 
 1. **只影响 Base**
    - adapter 注入 clone 变体；
@@ -243,7 +253,7 @@ curl -X DELETE \
    - 下一个其它模型的请求会先卸载 BFF TTS，避免显存被“看不见”的模型占用；
    - 删除/覆盖前直接查 BFF 状态，不依赖代理 worker 的 5s health 缓存。
 
-## 九、限制
+## 十、限制
 
 - 只支持 Qwen3-TTS 1.7B Base 变体的 PEFT LoRA；
 - 需要 `speaker_embedding.safetensors`，缺省无法使用；
@@ -253,7 +263,7 @@ curl -X DELETE \
 - 暂无 UI 管理入口，只能用 HTTP；
 - VoiceHub 侧尚未适配 `lora_peft` 上传流程。
 
-## 十、实测记录
+## 十一、实测记录
 
 ```text
 2026-12-09  adapter: newtype-2038/qwen3-tts-yuna-lora
@@ -285,7 +295,7 @@ CustomVoice：200
 
 回归：VoxCPM2 `fdspeech` 未受影响。
 
-## 十一、后续
+## 十二、后续
 
 1. VoiceHub 适配 `lora_peft`（多文件上传、speaker 选择）；
 2. 单请求 `lora_scale`；
