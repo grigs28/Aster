@@ -38,6 +38,9 @@
   main{max-width:1500px;margin:0 auto;padding:20px 24px 60px}
   .panel{background:var(--panel);border:1px solid var(--line);border-radius:12px;
          padding:16px;margin-bottom:16px}
+  #settingsTop{position:sticky;top:calc(var(--nav-h, 56px) + 4px);z-index:15;
+               background:var(--panel);padding:8px 0 10px;margin:-8px 0 0;
+               border-bottom:1px solid var(--line)}
   .models{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:10px}
   .card{background:var(--panel2);border:1px solid var(--line);border-radius:10px;
         padding:12px;cursor:pointer;transition:.15s;position:relative}
@@ -751,7 +754,7 @@ client = httpx.Client(verify="imagehub.crt")</pre>
 </div>
 <div class="page" data-page="admin">
   <div class="panel" id="settings">
-    <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
+    <div id="settingsTop" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
       <h2 style="margin:0">运行设置</h2>
       <div style="display:flex;align-items:center;gap:10px">
         <span id="setStatus" class="sub"></span>
@@ -3623,6 +3626,12 @@ document.querySelectorAll(".nav a[data-page]").forEach(a=>{
 initApiBase();
 refreshModelChips();
 loadModels();
+function syncNavHeight(){
+  const nav = document.querySelector('.nav');
+  if(nav) document.documentElement.style.setProperty('--nav-h', nav.offsetHeight + 'px');
+}
+window.addEventListener('resize', syncNavHeight);
+syncNavHeight();
 loadSettings();
 loadProjects();
 resumeRunningJob();   // 刷新/切页后重新挂接正在执行的对比任务
