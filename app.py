@@ -47,7 +47,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.26.2"         # ImageHub 版本号（1.26.1：Kandinsky 6 边界与回环加固）
+APP_VERSION = "1.26.3"         # ImageHub 版本号（1.26.1：Kandinsky 6 边界与回环加固）
 APP_BUILD = "2026-12-10"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -83,18 +83,33 @@ def _k6_token():
 
 
 def _k6_loopback_ok(port=5574):
-    """已运行的 k6 是否只监听回环；否则视为不安全实例。"""
+    """已运行的 k6 是否只监听回环；探针失败/无结果按不安全处理。"""
     try:
         import subprocess
-        out = subprocess.run(["ss", "-ltnH", f"sport = :{port}"],
-                             capture_output=True, text=True, timeout=4).stdout
+        r = subprocess.run(["ss", "-ltnH", f"sport = :{port}"],
+                           capture_output=True, text=True, timeout=4)
+        if r.returncode != 0:
+            return False
+        out = r.stdout or ""
     except Exception:
         return False
     lines = [x for x in out.splitlines() if x.strip()]
     if not lines:
-        return True
+        return False
     return all(("127.0.0.1:%d" % port) in x or ("[::1]:%d" % port) in x
                for x in lines)
+
+
+def _k6_verify_or_stop(svc_key, port):
+    """k6 启动/复用后确认只监听回环，否则停掉并失败。"""
+    if svc_key != "k6":
+        return True
+    if _k6_loopback_ok(port):
+        return True
+    logger.warning("k6 监听在非回环地址，停止实例")
+    stop_service(svc_key)
+    _svc_health_set(svc_key, False)
+    raise RuntimeError("k6 监听在非回环地址，已停止")
 
 
 K6_TOKEN = _k6_token()
@@ -2054,9 +2069,14 @@ def start_service(svc_key, timeout=600):
     if svc.get("pending") or not (svc.get("app") or svc.get("cmd")):
         raise RuntimeError(f"服务 {svc_key} 尚未接入")
     if svc_alive(svc_key):
-        if svc_key == "k6" and not _k6_loopback_ok(svc["port"]):
+        if svc_key == "k6":
+            if _k6_loopback_ok(svc["port"]):
+                _svc_health_set(svc_key, True)
+                return True
             logger.warning("k6 实例监听在非回环地址，停止后按回环重启")
             stop_service(svc_key)
+            if svc_alive(svc_key):
+                raise RuntimeError("k6 旧实例仍在监听，无法安全停止")
         else:
             _svc_health_set(svc_key, True)
             return True
@@ -2137,6 +2157,7 @@ def start_service(svc_key, timeout=600):
     while time.time() - t0 < timeout:
         time.sleep(3)
         if svc_alive(svc_key):
+            _k6_verify_or_stop(svc_key, svc["port"])
             _svc_health_set(svc_key, True)
             logger.info(f"服务 {svc_key} 就绪（{time.time()-t0:.0f}s）")
             return True
@@ -2147,6 +2168,7 @@ def start_service(svc_key, timeout=600):
                 for _ in range(6):
                     time.sleep(2)
                     if svc_alive(svc_key):
+                        _k6_verify_or_stop(svc_key, svc["port"])
                         _svc_health_set(svc_key, True)
                         logger.info(f"服务 {svc_key} 就绪（父进程已退出，端口可用）")
                         return True
