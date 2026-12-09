@@ -112,6 +112,7 @@ CPU 推理，不占显存。
 | moss / moss15 系列 | ❌ | ❌ | ❌ | ✅ voice_id |
 
 - UI 模型名后的「拼」徽章表示可直接读拼音：IndexTTS-2.5 `<字|PINYIN>`、IndexTTS-2 大写 token（`HENG4ZAO1`）、MOSS15 小写带调（`heng4 zao1`）、Fish S2 Pro 音素标签、VoxCPM2 `{hang2}`；其它模型走同音字 `tts_text`；完整实测见 `docs/TTS拼音能力实测-2026-12-08.md`；
+- ASR / TTS / IMG 的显存、驻留、抢占、队列与标签规则见 `docs/ASR-TTS-IMG统一协调规则-2026-12-09.md`；
 - `design` = 按描述生成新音色；`style` = 给已有音色加情绪/语气，两者是不同能力；
 - Breeze TTS 2 的 design/style 都由 `instruct` 表达：不传 `voice_id` 是 reference-free 设计，传 `voice_id` 是 direction（保留音色改情绪/语速）；支持 `(laugh)` / `[笑]` 等行内发声标签，设计/方向默认 `cfg_scale=4.0`；
 - Qwen 的 `instruct` 属于 design，和 `voice_id` 互斥，同时传返回 400；CosyVoice3 / IndexTTS2 的 `instruct` 属于 style，可与 `voice_id` 同时使用。
