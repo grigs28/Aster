@@ -537,11 +537,13 @@
           <option value="3" selected>3 秒</option>
           <option value="5">5 秒</option>
           <option value="10">10 秒</option>
+          <option value="15">15 秒</option>
         </select>
       </label>
       <label class="small" style="flex-direction:row;align-items:center;gap:6px">
         <input type="checkbox" id="vidAudio" checked> 生成音频
       </label>
+      <button class="mini" onclick="fillVideoTemplate()">填入 15 秒模板</button>
       <button class="mini" id="vidBtn" onclick="runVideo()">生成视频</button>
       <span id="vidStatus" class="sub"></span>
     </div>
@@ -3692,6 +3694,19 @@ document.querySelectorAll(".nav a[data-page]").forEach(a=>{
 })();
 
 let VID_TIMER = null, VID_ID = null;
+
+function fillVideoTemplate(){
+  const p = document.getElementById("vidPrompt");
+  if(!p) return;
+  p.value = `integrated_multimodal_description: [Shot 1] Live-action, cinematic, a medium-wide shot frames a woman in a light coat walking through a warm evening street market. String lights hang above the stalls, and steam rises from a food cart. The camera trucks right with small amplitude at slow speed as she slows down and looks toward a flower stall. [Shot 2] At 00:05.000, the camera cuts to a medium close-up of the woman (S1), a warm, natural voice with a slight smile, as she touches a bunch of pale pink flowers and says: <d>[Chinese] 这些花真漂亮。</d> [Shot 3] At 00:10.000, the camera pulls back with small amplitude at slow speed, revealing the flower vendor smiling and handing her the bouquet while market crowds move behind them.
+
+overall_soundscape: Evening market chatter and distant traffic continue underneath. Footsteps pass on the pavement, a food cart sizzles, paper wraps rustle, and a light breeze moves the stall canopy.
+
+non_diegetic_music: Sparse acoustic-guitar notes at a slow tempo, joined by soft upright-bass pulses that gradually warm the scene before fading out.`;
+  const sec = document.getElementById("vidSeconds");
+  if(sec) sec.value = "15";
+  showToast("已填入 15 秒模板", "ok");
+}
 
 async function loadVideoLibrary(){
   const grid = document.getElementById("videolibGrid");
