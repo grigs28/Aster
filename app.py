@@ -47,7 +47,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.23.5"         # ImageHub 版本号（1.23.5：视频运行行互斥说明）
+APP_VERSION = "1.23.6"         # ImageHub 版本号（1.23.6：ASR 保留上限按 owner 隔离）
 APP_BUILD = "2026-12-10"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -249,9 +249,16 @@ def _asr_prune():
         cur = conn.execute("DELETE FROM asr_results WHERE created < ?",
                            (time.time() - ttl,))
         n = cur.rowcount
+        # 每个 owner 各留最近 10000 条，避免一个租户把其他人的记录挤掉
+        conn.execute(
+            "DELETE FROM asr_results WHERE id IN ("
+            "SELECT id FROM ("
+            "SELECT id, ROW_NUMBER() OVER (PARTITION BY owner "
+            "ORDER BY created DESC) AS rn FROM asr_results) WHERE rn > 10000)")
+        # 全局兜底上限，远大于单租户配额，只防磁盘失控
         conn.execute(
             "DELETE FROM asr_results WHERE id NOT IN ("
-            "SELECT id FROM asr_results ORDER BY created DESC LIMIT 10000)")
+            "SELECT id FROM asr_results ORDER BY created DESC LIMIT 200000)")
         conn.commit()
         if n:
             logger.info("ASR 历史清理: %d 条", n)
@@ -893,6 +900,8 @@ def _ensure_schema():
                 duration REAL, elapsed REAL, rtf REAL, owner TEXT)""")
             conn.execute("""CREATE INDEX IF NOT EXISTS idx_asr_results_created
                 ON asr_results(created DESC)""")
+            conn.execute("""CREATE INDEX IF NOT EXISTS idx_asr_results_owner
+                ON asr_results(owner, created DESC)""")
             try:
                 conn.execute("ALTER TABLE asr_results ADD COLUMN owner TEXT")
                 conn.commit()
