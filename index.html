@@ -55,20 +55,12 @@
   .mini{font-size:16px;padding:4px 10px;border-radius:6px;border:1px solid var(--line);
         background:#202839;color:var(--text);cursor:pointer}
   .mini:hover{border-color:var(--accent)}
-  .vidcmp{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:14px;margin-top:14px}
-  .vidcard{background:var(--panel2);border:1px solid var(--line);border-radius:10px;
-           padding:12px;min-width:0;display:flex;flex-direction:column;gap:9px}
-  .vidcard.done{border-color:#2f6b4a}
-  .vidcard.fail{border-color:#6b2f2f}
-  .vidcard-head{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap}
-  .vidcard-head b{font-size:16px}
-  .vidcard-head .sub{margin-left:auto}
-  .vidcard .bar{height:8px;background:#10151f;border:1px solid var(--line);
-                border-radius:999px;overflow:hidden}
-  .vidcard .bar > i{display:block;height:100%;width:0;
-                    background:linear-gradient(90deg,#7aa2ff,#b98bff);transition:width .3s}
-  .vidcard video{display:none;width:100%;max-height:420px;object-fit:contain;
-                 border-radius:8px;background:#000}
+  .res video{display:none;width:100%;max-height:480px;object-fit:contain;
+             background:#000;border-bottom:1px solid var(--line)}
+  .res .vbar{height:8px;background:#10151f;border:1px solid var(--line);
+             border-radius:999px;overflow:hidden}
+  .res .vbar > i{display:block;height:100%;width:0;
+                 background:linear-gradient(90deg,#7aa2ff,#b98bff);transition:width .3s}
   .infoTip{position:relative;display:inline-flex;align-items:center;justify-content:center;
            width:22px;height:22px;border-radius:50%;border:1px solid var(--line);
            color:var(--muted);font-size:14px;line-height:1;cursor:help;outline:none;
@@ -541,74 +533,96 @@
 </div>
 <div class="page" data-page="video">
   <div class="panel" id="videoTool">
-    <h2>MiniMax H3 视频对比</h2>
+    <h2>MiniMax H3 视频 · 对比</h2>
     <div class="sub" style="line-height:1.8">
       Tela FL2VA INT4（单卡 3090）与 Raylight INT8（双卡 3090）· 文生视频 + 32kHz 立体声。<br>
-      对比模式用同一提示词依次生成，左右并排比较画质与耗时；首次请求会加载权重，约 10~20 秒。
+      勾选要对比的引擎，同一提示词依次生成，结果并排比较画质与耗时；首次请求会加载权重，约 10~20 秒。
     </div>
-    <label class="small" style="margin-top:12px">提示词
+
+    <div style="margin-top:14px">
+      <div style="display:flex;align-items:center;gap:10px">
+        <h2 style="margin:0;font-size:17px">选择引擎（可多选）</h2>
+        <button class="mini" style="font-size:14px" onclick="vidSelectAll(true)">全选</button>
+        <button class="mini" style="font-size:14px" onclick="vidSelectAll(false)">全不选</button>
+      </div>
+      <div class="models" style="margin-top:8px">
+        <div class="card on" data-vid-card="tela" onclick="vidCardClick(this, event)">
+          <div class="cardhead">
+            <input type="checkbox" class="vid-sel" data-model="tela" checked
+                   onclick="event.stopPropagation();vidCardSync(this)">
+            <div>
+              <b>Tela FL2VA · INT4</b>
+              <span class="note">单卡 3090 · 3 秒约 1 分钟 · 已跑通 15 秒</span>
+            </div>
+          </div>
+        </div>
+        <div class="card" data-vid-card="raylight" onclick="vidCardClick(this, event)">
+          <div class="cardhead">
+            <input type="checkbox" class="vid-sel" data-model="raylight"
+                   onclick="event.stopPropagation();vidCardSync(this)">
+            <div>
+              <b>Raylight · INT8 · 双卡</b>
+              <span class="note">GPU0+1 · 3 秒约 3 分钟 · 细节更好，占两张卡</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div style="margin-top:16px">
+      <h2 style="font-size:17px">提示词</h2>
       <textarea id="vidPrompt" rows="4" placeholder="描述画面、人物、动作、台词和环境声；例如：A woman in a warm cafe looks at the camera and says: Welcome to our bookstore cafe."></textarea>
-    </label>
-    <div class="row" style="margin-top:10px;gap:14px;flex-wrap:wrap;align-items:flex-end">
-      <label class="small">尺寸
-        <select id="vidSize">
-          <option value="768x1024" selected>768×1024 竖屏 3:4</option>
-          <option value="1024x768">1024×768 横屏 4:3</option>
-          <option value="1344x768">1344×768 横屏 16:9</option>
-          <option value="1152x640">1152×640 横屏 16:9 快</option>
-          <option value="864x480">864×480 横屏 16:9 快</option>
-          <option value="768x1344">768×1344 竖屏 9:16</option>
-          <option value="640x1152">640×1152 竖屏 9:16 快</option>
-          <option value="480x864">480×864 竖屏 9:16 快</option>
-          <option value="768x768">768×768 方形</option>
-        </select>
-      </label>
-      <label class="small">模式
-        <select id="vidMode" onchange="vidModeChange()">
-          <option value="compare" selected>对比 Tela × Raylight</option>
-          <option value="single">单模型</option>
-        </select>
-      </label>
-      <label class="small" id="vidModelWrap" style="display:none">视频引擎
-        <select id="vidModel">
-          <option value="tela" selected>Tela 单卡</option>
-          <option value="raylight">Raylight 双卡</option>
-        </select>
-      </label>
-      <label class="small">提示词预设
-        <select id="vidPreset" onchange="applyVideoPreset(this.value)">
-          <option value="3">3 秒</option>
-          <option value="5">5 秒</option>
-          <option value="15" selected>15 秒</option>
-        </select>
-      </label>
-      <label class="small">时长
-        <select id="vidSeconds">
-          <option value="3" selected>3 秒</option>
-          <option value="5">5 秒</option>
-          <option value="10">10 秒</option>
-          <option value="15">15 秒</option>
-        </select>
-      </label>
-      <label class="small" style="flex-direction:row;align-items:center;gap:6px">
-        <input type="checkbox" id="vidAudio" checked> 生成音频
-      </label>
-      <button class="mini" onclick="fillVideoTemplate()">填入 15 秒模板</button>
-      <button class="mini" id="vidBtn" onclick="runVideo()">生成视频</button>
-      <span class="infoTip" tabindex="0" role="note" aria-label="四类资源互斥说明"
-            onclick="this.classList.toggle('open')">ⓘ
-        <span class="tipbox">
-          <b>GPU 调度 · 四类互斥</b><br>
-          <b>IMG</b> 图像：文生图 / 编辑 / 设计<br>
-          <b>VID</b> 视频：Tela（单卡）/ Raylight（双卡）<br>
-          <b>TTS</b> 语音合成　·　<b>ASR</b> 语音转写<br>
-          同一时刻只加载一类，后到请求进 FIFO 队列；当前已加载的类别优先，空闲且无等待时才切换。切换要卸载上一类模型，通常多等 10~60 秒。VID 对比模式先跑 Tela 再跑 Raylight，两条视频也串行。
+      <div class="row" style="margin-top:10px;gap:14px;flex-wrap:wrap;align-items:flex-end">
+        <label class="small">尺寸
+          <select id="vidSize">
+            <option value="768x1024" selected>768×1024 竖屏 3:4</option>
+            <option value="1024x768">1024×768 横屏 4:3</option>
+            <option value="1344x768">1344×768 横屏 16:9</option>
+            <option value="1152x640">1152×640 横屏 16:9 快</option>
+            <option value="864x480">864×480 横屏 16:9 快</option>
+            <option value="768x1344">768×1344 竖屏 9:16</option>
+            <option value="640x1152">640×1152 竖屏 9:16 快</option>
+            <option value="480x864">480×864 竖屏 9:16 快</option>
+            <option value="768x768">768×768 方形</option>
+          </select>
+        </label>
+        <label class="small">提示词预设
+          <select id="vidPreset" onchange="applyVideoPreset(this.value)">
+            <option value="3">3 秒</option>
+            <option value="5">5 秒</option>
+            <option value="15" selected>15 秒</option>
+          </select>
+        </label>
+        <label class="small">时长
+          <select id="vidSeconds">
+            <option value="3" selected>3 秒</option>
+            <option value="5">5 秒</option>
+            <option value="10">10 秒</option>
+            <option value="15">15 秒</option>
+          </select>
+        </label>
+        <label class="small" style="flex-direction:row;align-items:center;gap:6px">
+          <input type="checkbox" id="vidAudio" checked> 生成音频
+        </label>
+        <button class="mini" onclick="fillVideoTemplate()">填入 15 秒模板</button>
+        <button class="primary" id="vidBtn" onclick="runVideo()">生成对比</button>
+        <span class="infoTip" tabindex="0" role="note" aria-label="四类资源互斥说明"
+              onclick="this.classList.toggle('open')">ⓘ
+          <span class="tipbox">
+            <b>GPU 调度 · 四类互斥</b><br>
+            <b>IMG</b> 图像：文生图 / 编辑 / 设计<br>
+            <b>VID</b> 视频：Tela（单卡）/ Raylight（双卡）<br>
+            <b>TTS</b> 语音合成　·　<b>ASR</b> 语音转写<br>
+            同一时刻只加载一类，后到请求进 FIFO 队列；当前已加载的类别优先，空闲且无等待时才切换。切换要卸载上一类模型，通常多等 10~60 秒。VID 对比先跑 Tela 再跑 Raylight，两条视频也串行。
+          </span>
         </span>
-      </span>
-      <span id="vidStatus" class="sub"></span>
+        <span id="vidStatus" class="sub"></span>
+      </div>
     </div>
-    <div id="vidCmp" class="vidcmp"></div>
-    <div id="vidMeta" class="sub" style="margin-top:8px"></div>
+
+    <div class="grid" id="vidResults" style="margin-top:16px">
+      <div class="sub">尚未生成</div>
+    </div>
   </div>
   <div class="panel">
     <h2>说明</h2>
@@ -4089,20 +4103,38 @@ async function deleteVideo(id){
 }
 const VID_LABEL = {tela:"Tela INT4 · 单卡", raylight:"Raylight INT8 · 双卡"};
 
-function vidModeChange(){
-  const mode = (document.getElementById("vidMode") || {}).value || "compare";
-  const wrap = document.getElementById("vidModelWrap");
-  if(wrap) wrap.style.display = mode === "single" ? "" : "none";
+function vidSelectedModels(){
+  return [...document.querySelectorAll(".vid-sel:checked")].map(cb => cb.dataset.model);
+}
+function vidCardSync(cb){
+  const card = cb && cb.closest ? cb.closest(".card") : null;
+  if(card) card.classList.toggle("on", !!cb.checked);
+}
+function vidSelectAll(on){
+  document.querySelectorAll(".vid-sel").forEach(cb => {
+    cb.checked = !!on;
+    vidCardSync(cb);
+  });
+}
+function vidCardClick(card, ev){
+  if(ev && ev.target && ev.target.closest && ev.target.closest("input")) return;
+  const cb = card.querySelector(".vid-sel");
+  if(!cb) return;
+  cb.checked = !cb.checked;
+  vidCardSync(cb);
 }
 
-function vidCardHtml(model){
-  return `<div class="vidcard" id="vidcard-${model}">
-    <div class="vidcard-head"><b>${esc(VID_LABEL[model] || model)}</b><span class="sub" id="vidst-${model}">等待中</span></div>
-    <div class="bar"><i id="vidbar-${model}"></i></div>
+function vidResHtml(model){
+  return `<div class="res" id="vidres-${model}">
+    <div class="hd"><b>${esc(VID_LABEL[model] || model)}</b><span id="vidbadge-${model}">${badge("running")}</span></div>
     <video id="vidplay-${model}" controls playsinline preload="metadata"></video>
-    <div class="sub" id="vidmeta-${model}"></div>
-    <div class="row" id="vidacts-${model}" style="gap:8px;display:none">
-      <a class="mini" id="viddl-${model}" download>下载</a>
+    <div id="vidwait-${model}" style="padding:14px 12px">
+      <div class="vbar"><i id="vidbar-${model}"></i></div>
+      <div class="sub" id="vidst-${model}" style="margin-top:8px">等待中</div>
+    </div>
+    <div class="ft" id="vidft-${model}" style="display:none"></div>
+    <div class="row" id="vidacts-${model}" style="display:none;gap:8px;padding:0 12px 10px">
+      <a class="mini link" id="viddl-${model}" href="#" download>下载</a>
     </div>
   </div>`;
 }
@@ -4113,36 +4145,34 @@ function vidSet(model, text, pct){
   const b = document.getElementById("vidbar-" + model);
   if(b && pct !== undefined) b.style.width = Math.max(0, Math.min(100, pct)) + "%";
 }
-function vidMetaText(model, text){
-  const m = document.getElementById("vidmeta-" + model);
-  if(m) m.textContent = text || "";
+function vidBadge(model, kind){
+  const b = document.getElementById("vidbadge-" + model);
+  if(b) b.outerHTML = badge(kind);
 }
-function vidCardClass(model, cls){
-  const c = document.getElementById("vidcard-" + model);
-  if(c) c.classList.add(cls);
+function vidFoot(model, html){
+  const f = document.getElementById("vidft-" + model);
+  if(!f) return;
+  f.innerHTML = html;
+  f.style.display = "flex";
 }
 
 async function runVideo(){
   const prompt = (document.getElementById("vidPrompt").value || "").trim();
   const status = document.getElementById("vidStatus");
   const btn = document.getElementById("vidBtn");
-  const cmp = document.getElementById("vidCmp");
-  const meta = document.getElementById("vidMeta");
+  const grid = document.getElementById("vidResults");
   if(!prompt){ showToast("请先填写视频提示词", "err"); return; }
-  const mode = (document.getElementById("vidMode") || {}).value || "compare";
-  const models = mode === "single"
-    ? [(document.getElementById("vidModel") || {}).value || "tela"]
-    : ["tela", "raylight"];
+  const models = vidSelectedModels();
+  if(!models.length){ showToast("请先勾选至少一个引擎", "err"); return; }
+  if(VID_RUN){ showToast("上一组视频仍在生成，请稍候", "err"); return; }
   const base = {
     prompt,
     size: document.getElementById("vidSize").value,
     seconds: Number(document.getElementById("vidSeconds").value),
     audio: document.getElementById("vidAudio").checked ? "generate" : "none",
   };
-  if(VID_RUN){ showToast("上一组视频仍在生成，请稍候", "err"); return; }
   VID_RUN = {models, jobs:{}, base};
-  cmp.innerHTML = models.map(vidCardHtml).join("");
-  meta.textContent = "";
+  grid.innerHTML = models.map(vidResHtml).join("");
   btn.disabled = true;
   const t0 = Date.now();
   let failed = 0;
@@ -4177,9 +4207,8 @@ async function vidSubmit(model, base){
     vidSet(model, job.status === "running" ? "生成中 0%" : "排队中", 0);
     return job;
   }catch(e){
-    vidSet(model, "提交失败");
-    vidMetaText(model, e.message);
-    vidCardClass(model, "fail");
+    vidSet(model, "提交失败：" + e.message);
+    vidBadge(model, "err");
     showToast("视频提交失败：" + e.message, "err");
     return null;
   }
@@ -4201,15 +4230,17 @@ function vidWatch(model, id){
           const src = (j.url || `/api/video/jobs/${id}/content`) + "?t=" + Date.now();
           const v = document.getElementById("vidplay-" + model);
           if(v){ v.src = src; v.style.display = "block"; }
-          vidSet(model, "完成", 100);
-          vidCardClass(model, "done");
+          const w = document.getElementById("vidwait-" + model);
+          if(w) w.style.display = "none";
+          vidBadge(model, "ok");
           const bits = [];
           if(j.size) bits.push(j.size);
           if(j.seconds) bits.push(Number(j.seconds).toFixed(1) + "s");
           bits.push(j.audio === "generate" ? "含音频" : "无音频");
-          if(j.bytes) bits.push((j.bytes / 1048576).toFixed(1) + "MB");
-          if(j.duration) bits.push("耗时 " + j.duration + "s");
-          vidMetaText(model, bits.join(" · "));
+          const tail = [];
+          if(j.bytes) tail.push((j.bytes / 1048576).toFixed(1) + "MB");
+          if(j.duration) tail.push("耗时 " + j.duration + "s");
+          vidFoot(model, `<span>${esc(bits.join(" · "))}</span><span>${esc(tail.join(" · "))}</span>`);
           const dl = document.getElementById("viddl-" + model);
           if(dl) dl.href = j.url || src;
           const acts = document.getElementById("vidacts-" + model);
@@ -4217,9 +4248,8 @@ function vidWatch(model, id){
           resolve(true);
         }else if(j.status === "failed"){
           clearInterval(timer);
-          vidSet(model, "失败", p);
-          vidCardClass(model, "fail");
-          vidMetaText(model, j.error || "视频生成失败");
+          vidSet(model, "失败：" + (j.error || "视频生成失败"), p);
+          vidBadge(model, "err");
           resolve(false);
         }else{
           vidSet(model, `${j.status === "queued" ? "排队中" : "生成中"} ${p}%`, p);
@@ -4227,9 +4257,8 @@ function vidWatch(model, id){
       }catch(e){
         if(++fails >= 5){
           clearInterval(timer);
-          vidSet(model, "查询失败");
-          vidMetaText(model, e.message);
-          vidCardClass(model, "fail");
+          vidSet(model, "查询失败：" + e.message);
+          vidBadge(model, "err");
           resolve(false);
         }
       }
@@ -4244,7 +4273,7 @@ function vidWatch(model, id){
   if(sec) sec.value = "15";
   const pre = document.getElementById("vidPreset");
   if(pre) pre.value = "15";
-  vidModeChange();
+  document.querySelectorAll(".vid-sel").forEach(vidCardSync);
 })();
 
 async function loadAsrLibrary(){

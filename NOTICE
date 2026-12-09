@@ -1,5 +1,10 @@
 ImageHub
 
+2026-12-10  v1.23.11 视频对比改用图片对比布局：
+- 引擎改为卡片多选（Tela / Raylight），支持全选/全不选；
+- 提示词与参数区沿用图片对比的排布；
+- 结果放进 .grid/.res 卡片：标题+状态徽章、播放器、底部耗时/大小、下载；
+- 进度条嵌在结果卡内，完成/失败切换徽章。
 2026-12-10  v1.23.10 GPU 调度表支持 Docker：
 - SERVICES 登记容器名：imagehub-h3t / imagehub-h3v / raylight-h3；
 - 新增 GET /api/docker/status 查询容器状态（3 秒缓存）；
