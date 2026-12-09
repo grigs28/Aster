@@ -10,6 +10,7 @@
       --port 5740
 """
 import argparse
+import json
 import math
 import os
 import random
@@ -40,6 +41,8 @@ from tts_multi.common import (gpu_mem, save_voice, load_voice, list_voices,
 
 MODEL_DIR = os.environ.get("VOXCPM_MODEL_DIR",
                            "/opt/models/OpenBMB/VoxCPM2")
+LORA_DIR = os.environ.get("VOXCPM_LORA_DIR", "/opt/models/VoxCPM2-lora")
+_LORA_ID = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 OUT_DIR = "/opt/vLLM/tts_out"
 os.makedirs(OUT_DIR, exist_ok=True)
 
@@ -51,7 +54,7 @@ app = FastAPI(title="VoxCPM2 Worker")
 _lock = threading.Lock()
 _active_count = {"n": 0}
 _active_lock = threading.Lock()
-_state = {"model": None, "sr": 48000, "load_s": 0.0}
+_state = {"model": None, "sr": 48000, "load_s": 0.0, "adapter": ""}
 
 
 def _active_inc():
@@ -123,6 +126,7 @@ def _prefix(desc, text):
 class SpeakReq(BaseModel):
     text: str = Field(..., max_length=MAX_TEXT)
     language: str = Field("auto", max_length=64)
+    adapter_id: str = Field("", max_length=64)
     voice_id: str = Field("", max_length=128)
     instruct: str = Field("", max_length=2000)
     cfg_value: float = 2.0
@@ -130,10 +134,79 @@ class SpeakReq(BaseModel):
     seed: int = -1
 
 
+def _adapter_dir(adapter_id):
+    if not adapter_id or not _LORA_ID.fullmatch(adapter_id):
+        raise HTTPException(400, "adapter_id 非法")
+    d = os.path.realpath(os.path.join(LORA_DIR, adapter_id))
+    root = os.path.realpath(LORA_DIR)
+    if not d.startswith(root + os.sep) or not os.path.isdir(d):
+        raise HTTPException(404, f"adapter 不存在: {adapter_id}")
+    if not os.path.isfile(os.path.join(d, "lora_weights.safetensors")):
+        raise HTTPException(400, f"adapter 缺少 lora_weights.safetensors: {adapter_id}")
+    return d
+
+
+def _load_model_locked(adapter_id=""):
+    """调用方持有 _lock；加载 base，或 base + 指定 adapter。"""
+    from voxcpm import VoxCPM
+    t0 = time.time()
+    if _state["model"] is not None:
+        _state["model"] = None
+        _state["adapter"] = ""
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    if adapter_id:
+        d = _adapter_dir(adapter_id)
+        cfg_path = os.path.join(d, "lora_config.json")
+        try:
+            with open(cfg_path, encoding="utf-8") as f:
+                cfg = (json.load(f).get("lora_config") or {})
+        except Exception:
+            raise HTTPException(400, f"adapter 配置无效: {adapter_id}")
+        allowed = {"enable_lm", "enable_dit", "enable_proj", "r", "alpha",
+                   "dropout", "target_modules_lm", "target_modules_dit",
+                   "target_proj_modules"}
+        from voxcpm.model.voxcpm import LoRAConfig
+        lc = LoRAConfig(**{k: v for k, v in cfg.items() if k in allowed})
+        model = VoxCPM.from_pretrained(
+            MODEL_DIR, load_denoiser=False, optimize=False,
+            local_files_only=True, device="cuda",
+            lora_config=lc, lora_weights_path=d)
+    else:
+        model = VoxCPM.from_pretrained(
+            MODEL_DIR, load_denoiser=False, optimize=False,
+            local_files_only=True, device="cuda")
+    _state["model"] = model
+    _state["adapter"] = adapter_id
+    _state["sr"] = int(getattr(model.tts_model, "sample_rate", 48000) or 48000)
+    _state["load_s"] = round(time.time() - t0, 2)
+
+
 @app.get("/health")
 def health():
     return {"ok": True, "model": "voxcpm2", "loaded": _loaded(),
+            "adapter": _state["adapter"],
             "mem": gpu_mem(), "active": _active_count["n"]}
+
+
+@app.get("/api/lora")
+def loras():
+    out = []
+    try:
+        names = sorted(os.listdir(LORA_DIR))
+    except OSError:
+        names = []
+    for name in names:
+        if not _LORA_ID.fullmatch(name):
+            continue
+        d = os.path.join(LORA_DIR, name)
+        if not os.path.isfile(os.path.join(d, "lora_weights.safetensors")):
+            continue
+        out.append({"id": name,
+                    "base": "voxcpm2",
+                    "size": os.path.getsize(os.path.join(
+                        d, "lora_weights.safetensors"))})
+    return {"ok": True, "adapters": out}
 
 
 @app.post("/load")
@@ -142,22 +215,17 @@ def load():
         if _loaded():
             return {"ok": True, "already": True, "load_s": _state["load_s"],
                     "mem": gpu_mem(), "active": _active_count["n"]}
-        t0 = time.time()
-        from voxcpm import VoxCPM
-        model = VoxCPM.from_pretrained(
-            MODEL_DIR, load_denoiser=False, optimize=False,
-            local_files_only=True, device="cuda")
-        _state["model"] = model
-        _state["sr"] = int(getattr(model.tts_model, "sample_rate", 48000) or 48000)
-        _state["load_s"] = round(time.time() - t0, 2)
+        _load_model_locked("")
     return {"ok": True, "load_s": _state["load_s"], "mem": gpu_mem(),
-            "active": _active_count["n"], "sample_rate": _state["sr"]}
+            "active": _active_count["n"], "sample_rate": _state["sr"],
+            "adapter": _state["adapter"]}
 
 
 @app.post("/unload")
 def unload():
     with _lock:
         _state["model"] = None
+        _state["adapter"] = ""
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
     return {"ok": True, "mem": gpu_mem(), "active": _active_count["n"]}
@@ -214,8 +282,8 @@ def _speak_impl(req: SpeakReq):
             voice = load_voice(req.voice_id)
         except ValueError as e:
             raise HTTPException(400, str(e))
-    elif not (req.instruct or "").strip():
-        raise HTTPException(400, "VoxCPM2 需要 voice_id（克隆）或 instruct（音色设计）")
+    elif not (req.instruct or "").strip() and not (req.adapter_id or "").strip():
+        raise HTTPException(400, "VoxCPM2 需要 voice_id（克隆）、instruct（设计）或 adapter_id（LoRA）")
     cfg = float(req.cfg_value or 2.0)
     if not math.isfinite(cfg) or cfg <= 0:
         cfg = 2.0
@@ -224,6 +292,9 @@ def _speak_impl(req: SpeakReq):
     steps = max(1, min(64, steps))
     out = os.path.join(OUT_DIR, "vox_" + uuid.uuid4().hex + ".wav")
     with _lock:
+        want = (req.adapter_id or "").strip()
+        if want != (_state["adapter"] or ""):
+            _load_model_locked(want)
         t0 = time.time()
         dur = _render(text, voice, req.instruct, cfg, steps, req.seed, out)
         dt = time.time() - t0
@@ -234,7 +305,8 @@ def _speak_impl(req: SpeakReq):
                         headers={"X-Audio-Seconds": str(round(dur, 3)),
                                  "X-Elapsed": str(round(dt, 3)),
                                  "X-RTF": str(round(dt / dur, 4)) if dur else "0",
-                                 "X-Sample-Rate": str(_state["sr"])})
+                                 "X-Sample-Rate": str(_state["sr"]),
+                                 "X-LoRA-Adapter": _state["adapter"]})
 
 
 @app.post("/voices/clone")

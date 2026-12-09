@@ -1,0 +1,152 @@
+# VoxCPM2 LoRA 试接说明
+
+日期：2026-12-09  
+范围：网关 `192.168.0.70:5576` 的 `voxcpm2` LoRA adapter 试用。  
+状态：**单 adapter 已跑通**，供 VoiceHub 侧联调；还不是完整的 adapter 注册/上传平台。
+
+## 一、结论
+
+- 选型：**VoxCPM2**（原生 LoRA 接口最完整）；
+- 适配器：`voidful/FDSpeech-VoxCPM2`
+  - 启动目录：`/opt/models/VoxCPM2-lora/fdspeech`
+  - 文件：`lora_weights.safetensors`（70MB）+ `lora_config.json`
+  - rank 32 / alpha 32，LM + DiT + 部分投影
+- 网关 `voxcpm2` 已支持：
+  - `/api/models` → `capabilities.lora = true`
+  - `/api/speak` → `adapter_id`
+  - `/api/lora` → 列出可用 adapter
+- 当前只启用 **fdspeech** 一个 adapter。
+
+## 二、调用方式
+
+### 1. 查询能力
+
+```bash
+curl -H 'X-Api-Key: ih-...' \
+  http://192.168.0.70:5576/api/models
+```
+
+`voxcpm2.capabilities`：
+
+```json
+{"clone":true,"design":true,"style":true,"lora":true}
+```
+
+### 2. 列出 adapter
+
+```bash
+curl -H 'X-Api-Key: ih-...' \
+  http://192.168.0.70:5576/api/lora?model=voxcpm2
+```
+
+返回：
+
+```json
+{
+  "ok": true,
+  "adapters": [
+    {"id": "fdspeech", "base": "voxcpm2", "size": 73400320}
+  ]
+}
+```
+
+### 3. 用 adapter 合成
+
+```bash
+curl -X POST http://192.168.0.70:5576/api/speak \
+  -H 'X-Api-Key: ih-...' \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model":"voxcpm2",
+    "text":"Hello, this is a LoRA adapter test.",
+    "language":"English",
+    "adapter_id":"fdspeech"
+  }' \
+  -o out.wav
+```
+
+- 可以不带 `voice_id` / `instruct`，只要有 `adapter_id`；
+- 响应头：
+  - `X-LoRA-Adapter: fdspeech`
+  - `X-Audio-Seconds`
+  - `X-RTF`
+
+### 4. 恢复 base
+
+不传 `adapter_id` 即可：
+
+```json
+{
+  "model":"voxcpm2",
+  "text":"Base request.",
+  "language":"English",
+  "instruct":"clear neutral voice"
+}
+```
+
+网关会优先把 base 请求派给未加载 adapter 的 worker。
+
+## 三、实测
+
+| 项目 | 结果 |
+|---|---|
+| base 加载（4 worker） | 约 46s |
+| 第一次 adapter 请求 | 约 **14.4s**（含该 worker 加载 base+adapter） |
+| 第二次 adapter 请求 | 约 **1.68s**，RTF **0.687**，直接复用 adapter worker |
+| base 请求（adapter 已存在） | 约 3.77s，派给 base worker，`X-LoRA-Adapter` 为空 |
+| adapter 音频 | 2.4s / 48kHz |
+| 显存 | 单 worker 约 5.4G；4 worker 共约 21G |
+
+第一次请求慢是因为该 worker 要从 base 重新加载为 `base + adapter`；之后同一 worker 复用。
+
+## 四、行为说明
+
+1. **adapter 是 worker 级状态**
+   - 每个 worker 独立加载；
+   - 网关优先选择 `adapter_id` 匹配的 worker；
+   - 没有匹配时选空闲 worker，该 worker 会加载 adapter。
+
+2. **base 与 adapter 可以并存**
+   - 不同 worker 可分别处于 base / adapter 状态；
+   - base 请求优先去 base worker；
+   - adapter 请求优先去 adapter worker。
+
+3. **切换 adapter 的成本**
+   - 只能按 worker 重载 base+adapter；
+   - 不同 rank/target 的 adapter 需要重新初始化，不能热替换。
+
+4. **限制**
+   - 当前只支持 **VoxCPM2**；
+   - 只支持原生格式：`lora_weights.safetensors + lora_config.json`；
+   - 不支持 PEFT `adapter_config.json` 格式；
+   - 不支持运行时 `lora_scale`（VoxCPM 原生接口暂未暴露）；
+   - 不能通过 BFF `/v1/audio/speech`（那是本地 Qwen3-TTS）；请直接调网关 `5576`；
+   - 适配器目录由网关管理员维护，暂未开放 HTTP 上传。
+
+## 五、给 VoiceHub 的联调清单
+
+1. 查 `/api/models`，确认 `voxcpm2.capabilities.lora=true`；
+2. 查 `/api/lora`，拿到 `fdspeech`；
+3. `/api/speak` 带 `adapter_id=fdspeech`，不带 voice/instruct；
+4. 校验响应头 `X-LoRA-Adapter: fdspeech`；
+5. 再发一次不带 `adapter_id` 的请求，确认回到 base；
+6. 再发一次 adapter 请求，确认命中 adapter worker、耗时下降；
+7. 记录 RTF 和首包/总耗时，反馈给网关侧。
+
+## 六、错误约定
+
+| 情况 | 返回 |
+|---|---|
+| 非 VoxCPM2 模型传 `adapter_id` | 400 |
+| `adapter_id` 不存在 | 404 |
+| adapter 缺少 `lora_weights.safetensors` | 400 |
+| adapter 配置损坏 | 400 |
+| adapter 与 base 不匹配 | 400/500，不静默忽略 |
+
+## 七、后续
+
+1. adapter 上传/注册 API（safetensors-only、配额、checksum）；
+2. `lora_scale` 运行时参数；
+3. 多 adapter 热切换；
+4. Qwen3-TTS Base LoRA；
+5. VoiceHub `builtin_lora` / `lora` 迁移到同一 `adapter_id`。

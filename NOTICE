@@ -1,5 +1,11 @@
 ImageHub
 
+2026-12-09  v1.20.0 VoxCPM2 LoRA 试接：
+- 网关 /api/models 增加 capabilities.lora，voxcpm2 为 true；
+- /api/speak 支持 adapter_id，adapter-aware 选择 worker；
+- /api/lora 列出 adapter；
+- 首个 adapter fdspeech（FDSpeech-VoxCPM2，rank32，LM+DiT）；
+- worker 支持 base + 原生 LoRA 加载，首次请求约 14s，后续复用。
 2026-12-09  v1.19.6 ASR 仲裁安全修复：
 - ASR 请求不再长时间占用全局仲裁票：拿票停图像后立即放票，用 active 计数保护在途；
 - 图像/TTS 入口等待 ASR active=0，拿票后二次复核，避免死锁与 TOCTOU；

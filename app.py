@@ -45,7 +45,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.19.6"         # ImageHub 版本号（1.19.6：ASR 仲裁安全修复）
+APP_VERSION = "1.20.0"         # ImageHub 版本号（1.20.0：VoxCPM2 LoRA 试接）
 APP_BUILD = "2026-12-09"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -4760,7 +4760,7 @@ TTS_MODEL_CAPS = {
     "moss-vg": {"preset": False, "clone": True, "design": True, "style": False},
     "moss15": {"preset": False, "clone": True, "design": False, "style": False},
     "moss15-8b": {"preset": False, "clone": True, "design": False, "style": False},
-    "voxcpm2": {"preset": False, "clone": True, "design": True, "style": True},
+    "voxcpm2": {"preset": False, "clone": True, "design": True, "style": True, "lora": True},
 }
 # 可接收 voice_id（克隆/设计音色）的网关模型（qwen3-tts 走本地服务，单独处理）
 _GATEWAY_VOICE_MODELS = ("cosyvoice3", "indextts2", "indextts2-5",
@@ -5025,6 +5025,7 @@ def api_tts_voice_library(request: Request, apikey: Optional[str] = None):
                 "clone": bool(c.get("clone")),
                 "design": bool(c.get("design")),
                 "style": bool(c.get("style")),
+                "lora": bool(c.get("lora")),
             },
         })
     return {"models": models_out, "voices": voices}

@@ -119,6 +119,7 @@ PRESET_CAPABLE = {"qwen3-tts"}                 # 内置预置音色（CustomVoic
 CLONE_CAPABLE = set(WORKERS)                   # 参考音频克隆（voice_id）
 STYLE_CAPABLE = {"cosyvoice3", "indextts2", "indextts2-5", "breeze-tts",
                  "fish-s2-pro", "voxcpm2"}    # instruct 作为情绪/风格指令
+LORA_CAPABLE = {"voxcpm2"}                  # 原生 LoRA 适配器
 
 app = FastAPI(title="TTS Multi Gateway")
 GATEWAY_KEY = os.environ.get("TTS_GATEWAY_KEY", "").strip()
@@ -807,6 +808,34 @@ def _pick_worker(model):
     return cand[i % len(cand)]
 
 
+def _pick_worker_for(model, adapter_id=""):
+    """优先匹配 adapter 状态的 worker；没有匹配再退回谁空谁接。"""
+    want = (adapter_id or "").strip()
+    if not want:
+        return _pick_worker(model)
+    states = []
+    for w in _loaded_workers(model):
+        try:
+            h = requests.get(_url(w["port"], "/health"),
+                             timeout=TIMEOUT["health"]).json()
+        except Exception:
+            continue
+        try:
+            active = max(0, int(h.get("active") or 0))
+        except (TypeError, ValueError):
+            active = 0
+        states.append((w, active, (h.get("adapter") or "")))
+    cand = [x for x in states if x[2] == want]
+    if not cand:
+        return _pick_worker(model)
+    low = min(a for _w, a, _ad in cand)
+    cand = [w for w, a, _ad in cand if a == low]
+    with _rr_lock:
+        i = _rr.get(model, 0)
+        _rr[model] = i + 1
+    return cand[i % len(cand)]
+
+
 def _kill_port(port):
     """按端口杀 tts_multi worker 进程（校验 cmdline 与 UID，避免误杀）。"""
     try:
@@ -1039,7 +1068,8 @@ def models():
             "capabilities": {"preset": m in PRESET_CAPABLE,
                              "clone": m in CLONE_CAPABLE,
                              "design": m in DESIGN_CAPABLE,
-                             "style": m in STYLE_CAPABLE},
+                             "style": m in STYLE_CAPABLE,
+                             "lora": m in LORA_CAPABLE},
             "sample_rate": MODEL_SR.get(m, 24000),         # 输出采样率
             "configured": len(pool),
             "running": len(alive),
@@ -1048,6 +1078,20 @@ def models():
                         for w in pool],
         }
     return {"ok": True, "api_port": API_PORT, "models": out}
+
+
+@app.get("/api/lora", dependencies=[Depends(require_key)])
+def lora_list(model: str = "voxcpm2"):
+    if model not in LORA_CAPABLE:
+        return {"ok": True, "adapters": []}
+    for w in _alive_workers(model):
+        try:
+            r = requests.get(_url(w["port"], "/api/lora"), timeout=10)
+            if r.status_code == 200:
+                return r.json()
+        except Exception:
+            continue
+    return {"ok": True, "adapters": []}
 
 
 @app.post("/api/drain", dependencies=[Depends(require_admin)])
@@ -1128,6 +1172,11 @@ def speak(req: dict):
         raise HTTPException(409, f"{model} 未配置并发数（settings.json tts_models）")
     # Qwen 的 instruct 是 VoiceDesign（造新音色），与 voice_id 克隆互斥；
     # 其他模型（cosyvoice3/indextts2）的 instruct 是情绪/风格，允许与 voice_id 同时使用。
+    adapter_id = (req.get("adapter_id") or "").strip()
+    if adapter_id and model not in LORA_CAPABLE:
+        raise HTTPException(400, f"{model} 不支持 LoRA adapter")
+    if len(adapter_id) > 64:
+        raise HTTPException(400, "adapter_id 不能超过 64 字符")
     if model == "qwen3-tts" and (req.get("voice_id") or "").strip() \
             and (req.get("instruct") or "").strip():
         raise HTTPException(
@@ -1148,7 +1197,7 @@ def speak(req: dict):
         _tts_job_status(jid, "running")
         if not _service_ready(model):
             raise HTTPException(503, f"{model} 加载失败（显存不足或服务异常）")
-        w = _pick_worker(model)
+        w = _pick_worker_for(model, adapter_id)
         if w is None:
             raise HTTPException(503, f"{model} 无可用 worker")
         # 发音转换放在准入之后，避免用号牌前做可被放大的工作
