@@ -34,7 +34,7 @@ WORKERS = {
         "mod": "asr_multi.workers.qwen3_asr_worker",
         "model_dir": "/opt/models/Qwen/Qwen3-ASR-1.7B",
         "desc": "Qwen3-ASR 1.7B：30 语言 + 22 中文方言，Apache-2.0",
-        "mem": 5000, "per_card_max": 2, "available": True,
+        "mem": 5200, "per_card_max": 4, "available": True,
         "capabilities": {"streaming": False, "timestamps": False, "language_id": True},
     },
     "paraformer-zh": {
@@ -42,7 +42,7 @@ WORKERS = {
         "mod": "asr_multi.workers.funasr_worker",
         "model_dir": "/opt/models/iic/paraformer-zh",
         "desc": "Paraformer-zh 220M：中文流式/长音频，FunASR",
-        "mem": 1500, "per_card_max": 4, "available": True,
+        "mem": 1400, "per_card_max": 16, "available": True,
         "capabilities": {"streaming": True, "timestamps": True, "language_id": False},
     },
     "sensevoice-small": {
@@ -50,7 +50,7 @@ WORKERS = {
         "mod": "asr_multi.workers.funasr_worker",
         "model_dir": "/opt/models/iic/SenseVoiceSmall",
         "desc": "SenseVoice-Small 234M：短音频、情绪/事件检测",
-        "mem": 1500, "per_card_max": 4, "available": True,
+        "mem": 1400, "per_card_max": 16, "available": True,
         "capabilities": {"streaming": False, "timestamps": True, "language_id": True},
     },
     "whisper-large-v3-turbo": {
@@ -58,7 +58,7 @@ WORKERS = {
         "mod": "asr_multi.workers.whisper_worker",
         "model_dir": "/opt/models/openai/whisper-large-v3-turbo",
         "desc": "Whisper large-v3-turbo：99 语言，MIT",
-        "mem": 3500, "per_card_max": 3, "available": True,
+        "mem": 2200, "per_card_max": 10, "available": True,
         "capabilities": {"streaming": False, "timestamps": True, "language_id": True},
     },
     "granite-speech-4.1-2b": {
@@ -66,7 +66,7 @@ WORKERS = {
         "mod": "asr_multi.workers.granite_worker",
         "model_dir": "/opt/models/ibm-granite/granite-speech-4.1-2b",
         "desc": "Granite Speech 4.1 2B：英语高精度/翻译，Apache-2.0",
-        "mem": 6000, "per_card_max": 2, "available": False,
+        "mem": 5000, "per_card_max": 4, "available": True,
         "capabilities": {"streaming": False, "timestamps": False, "language_id": True},
     },
 }
@@ -373,12 +373,18 @@ async def _do_transcribe(file: UploadFile, model: str, language: str,
                          prompt: str, response_format: str):
     if model not in WORKERS:
         raise HTTPException(400, f"model 必须是 {list(WORKERS)}")
-    if not WORKERS[model].get("available"):
-        raise HTTPException(501, f"{model} 尚未接入")
+    requested = model
+    if not WORKERS[model].get("available") or not _ensure(model):
+        fb = str(_settings().get("asr_fallback") or "paraformer-zh").strip()
+        if fb and fb in WORKERS and fb != model \
+                and WORKERS[fb].get("available") and _ensure(fb):
+            model = fb
+        else:
+            raise HTTPException(501 if not WORKERS[model].get("available")
+                                else 503,
+                                f"{model} 不可用，且没有可用兜底模型")
     with _last_lock:
         _last_used[model] = time.time()
-    if not _ensure(model):
-        raise HTTPException(503, f"{model} 加载失败（显存不足或服务异常）")
     w = _pick(model)
     if not w:
         raise HTTPException(503, "没有可用 ASR worker")
@@ -397,7 +403,10 @@ async def _do_transcribe(file: UploadFile, model: str, language: str,
         raise HTTPException(r.status_code, r.text[:300])
     if response_format == "text":
         return PlainTextResponse(r.text)
-    return r.json()
+    out = r.json()
+    if requested != model:
+        out["fallback_from"] = requested
+    return out
 
 
 @app.post("/api/transcribe")

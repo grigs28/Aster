@@ -301,12 +301,14 @@ GPT-SoVITS V5 接入与字典实测见 `docs/GPT-SoVITS-V5接入与字典测试-
 | `paraformer-zh` | Paraformer-zh 220M | 约 1G | RTF 0.05~0.06 | 中文流式/长音频，FunASR |
 | `sensevoice-small` | SenseVoice-Small 234M | 约 1G | RTF 0.01~0.04 | 短音频、情绪/事件检测 |
 | `whisper-large-v3-turbo` | Whisper large-v3-turbo | 约 3~4G | RTF 0.10 | 99 语言，MIT |
-| `granite-speech-4.1-2b` | Granite Speech 4.1 2B | — | — | 英语/翻译，待接入 |
+| `granite-speech-4.1-2b` | Granite Speech 4.1 2B | 约 4.7G | RTF 0.095（25s 样例） | 英语/翻译 |
 
 - 设置页新增「ASR 运行」分组，语义与 TTS 一致：worker 数＝每卡 worker 数，并发＝勾选卡数 × worker；
 - **ASR / TTS / IMG 三类互斥**：同一时刻只驻留一类；切换必须等当前类在途任务完成后才卸载；
 - **ASR 同类一次只驻留一个模型**；换模型也要等当前 ASR 任务完成再卸载；
 - ASR 空闲超过 `asr_idle_ttl_s`（默认 300 秒）自动卸载，给其它类让路；0=常驻；
+- 兜底默认 `paraformer-zh`（220M，最小）；请求模型不可用时自动切换，响应带 `fallback_from`；
+- 单卡 worker 上限：Qwen3 4、Paraformer 16、SenseVoice 16、Whisper 10、Granite 4（实测值见接入文档）；
 - 对外接口：`POST /v1/audio/transcriptions`（OpenAI 兼容）；
 - 安装、API 与实测见 `docs/ASR接入与实测-2026-12-09.md`；
 - 三类模型统一协调规则见 `docs/ASR-TTS-IMG统一协调规则-2026-12-09.md`。

@@ -1848,15 +1848,15 @@ function renderModelTable(d){
     "moss": 1, "moss-vg": 1, "moss15": 1, "moss15-8b": 1, "voxcpm2": 2};
   const ttsPerCardLocked = new Set(["moss15", "moss15-8b"]);
   const asrRows = [
-    ["qwen3-asr-1.7b", "Qwen3-ASR 1.7B", "1.7B，30 语言 + 22 中文方言，Apache-2.0；实测约 4.5G，1 卡最多 2 个 worker。", true],
-    ["paraformer-zh", "Paraformer-zh", "220M，中文流式/长音频，RTF 约 0.025；约 1~2G，1 卡最多 4 个 worker。", true],
-    ["sensevoice-small", "SenseVoice-Small", "234M，短音频、情绪/事件检测；约 1~2G，1 卡最多 4 个 worker。", true],
-    ["whisper-large-v3-turbo", "Whisper large-v3-turbo", "99 语言，MIT；约 3~4G，1 卡最多 3 个 worker。", true],
-    ["granite-speech-4.1-2b", "Granite Speech 4.1 2B", "英语高精度/翻译，Apache-2.0；约 4~6G，1 卡最多 2 个 worker。", false],
+    ["qwen3-asr-1.7b", "Qwen3-ASR 1.7B", "1.7B，30 语言 + 22 中文方言，Apache-2.0；实测约 4.5G，1 卡最多 4 个 worker。", true],
+    ["paraformer-zh", "Paraformer-zh", "220M，中文流式/长音频，RTF 约 0.025；约 1~2G，1 卡最多 16 个 worker。", true],
+    ["sensevoice-small", "SenseVoice-Small", "234M，短音频、情绪/事件检测；约 1~2G，1 卡最多 16 个 worker。", true],
+    ["whisper-large-v3-turbo", "Whisper large-v3-turbo", "99 语言，MIT；约 3~4G，1 卡最多 10 个 worker。", true],
+    ["granite-speech-4.1-2b", "Granite Speech 4.1 2B", "英语高精度/翻译，Apache-2.0；约 4~6G，1 卡最多 4 个 worker。", true],
   ];
-  const asrPerCardMax = {"qwen3-asr-1.7b": 2, "paraformer-zh": 4,
-    "sensevoice-small": 4, "whisper-large-v3-turbo": 3,
-    "granite-speech-4.1-2b": 2};
+  const asrPerCardMax = {"qwen3-asr-1.7b": 4, "paraformer-zh": 16,
+    "sensevoice-small": 16, "whisper-large-v3-turbo": 10,
+    "granite-speech-4.1-2b": 4};
   const asrBadge = `<span style="margin-left:6px;padding:0 4px;border:1px solid #2f6f78;border-radius:3px;color:#7dd3fc;font-size:10px;font-weight:600;line-height:15px;vertical-align:1px">ASR</span>`;
   const srBadge = (sr) => sr === "48k"
     ? `<span style="margin-left:6px;padding:1px 6px;border-radius:4px;background:#1d4ed8;color:#fff;font-size:12px;font-weight:600">48kHz</span>`
@@ -1953,7 +1953,7 @@ function renderModelTable(d){
       <td style="text-align:center;color:var(--muted)" title="ASR 卡数固定 1">1</td>
       <td style="text-align:center"><input type="number" class="mWorker" min="1" max="${cap}" value="${k}" oninput="ttsConcRefresh(this)" onchange="ttsConcClamp(this)" style="width:52px"></td>
       <td class="tConcCell" style="text-align:center" data-tip="${sel.length} 卡 × ${k} 个/卡 = ${total}"><span class="tConc">${total}</span></td>
-      <td style="text-align:center;color:var(--muted)">—</td>
+      <td style="text-align:center"><input type="radio" name="asrFallback" value="${m}" ${((d.asr_fallback || 'paraformer-zh') === m) ? "checked" : ""}></td>
       <td style="text-align:center"><button class="mini" onclick="preloadAsr('${m}')">预热</button></td>
       <td style="text-align:center">—</td>
       <td style="text-align:center"><span data-tip="${tip}" style="color:#a9b3c6">ⓘ</span></td></tr>`;
@@ -2107,6 +2107,7 @@ async function saveSettings(){
     tts_gpu_workers: ttsGpuWorkers,
     tts_models: ttsModels,
     asr_models: asrModels,
+    asr_fallback: (document.querySelector('input[name="asrFallback"]:checked') || {}).value || "",
     img_models: imgModels,
     tts_enabled: qwenGpus.length > 0,
     tts_fallback: (document.querySelector('input[name="ttsFallback"]:checked') || {}).value || "",

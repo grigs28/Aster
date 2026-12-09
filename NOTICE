@@ -1,5 +1,10 @@
 ImageHub
 
+2026-12-09  v1.19.2 ASR 兜底与单卡 worker 上限：
+- 新增 asr_fallback，默认 paraformer-zh（220M，最小）；
+- 请求模型不可用时自动兜底，响应带 fallback_from；
+- 按 3090 实测更新每卡上限：Qwen3 4、Paraformer 16、SenseVoice 16、Whisper 10、Granite 4；
+- Granite Speech 4.1 2B worker 完成并实测（4.7G，RTF 0.095/25s）。
 2026-12-09  v1.19.1 ASR TTL 与同类单模型：
 - 新增 asr_idle_ttl_s（默认 300 秒，0=常驻），空闲自动卸载 ASR；
 - ASR 同类一次只驻留一个模型，换模型等当前任务完成；

@@ -45,7 +45,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.19.1"         # ImageHub 版本号（1.19.1：ASR TTL 与同类单模型）
+APP_VERSION = "1.19.2"         # ImageHub 版本号（1.19.2：ASR 兜底与单卡 worker 上限）
 APP_BUILD = "2026-12-09"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -118,7 +118,7 @@ _DEF_SETTINGS = {"backend": "direct", "gate": False, "clocks": False,
                                 "indextts2": {}, "moss": {}},
                  "tts_enabled": True, "img_models": {},
                  "asr_models": {},
-                 "asr_idle_ttl_s": 300,
+                 "asr_idle_ttl_s": 300, "asr_fallback": "paraformer-zh",
                  "tts_fallback": "", "img_fallback": ""}
 
 TTS_MULTI_MODELS = ("cosyvoice3", "indextts2", "indextts2-5", "breeze-tts",
@@ -135,9 +135,9 @@ TTS_PER_CARD_MAX = {"qwen3-tts": 1, "cosyvoice3": 5, "indextts2": 2,
 # ASR 模型（轻量，可与 IMG/TTS 共卡；cards 固定 1）
 ASR_CFG_MODELS = ("qwen3-asr-1.7b", "paraformer-zh", "sensevoice-small",
                   "whisper-large-v3-turbo", "granite-speech-4.1-2b")
-ASR_PER_CARD_MAX = {"qwen3-asr-1.7b": 2, "paraformer-zh": 4,
-                    "sensevoice-small": 4, "whisper-large-v3-turbo": 3,
-                    "granite-speech-4.1-2b": 2}
+ASR_PER_CARD_MAX = {"qwen3-asr-1.7b": 4, "paraformer-zh": 16,
+                    "sensevoice-small": 16, "whisper-large-v3-turbo": 10,
+                    "granite-speech-4.1-2b": 4}
 IMG_MODELS = ("qwen", "zimage", "moss", "edit", "h3")
 
 
@@ -3541,6 +3541,7 @@ class SettingsReq(BaseModel):
     tts_enabled: Optional[bool] = None
     asr_models: Optional[dict] = None
     asr_idle_ttl_s: Optional[int] = None
+    asr_fallback: Optional[str] = None
     img_models: Optional[dict] = None
     tts_fallback: Optional[str] = None
     img_fallback: Optional[str] = None
@@ -3605,6 +3606,9 @@ def api_set_settings(req: SettingsReq, request: Request):
         _settings["asr_models"] = _clean_asr_models(req.asr_models)
     if req.asr_idle_ttl_s is not None:
         _settings["asr_idle_ttl_s"] = max(0, min(86400, int(req.asr_idle_ttl_s)))
+    if req.asr_fallback is not None:
+        fb = str(req.asr_fallback or "").strip()
+        _settings["asr_fallback"] = fb if fb in ASR_CFG_MODELS else ""
     if req.img_models is not None:
         _settings["img_models"] = _clean_img_models(req.img_models)
     if req.tts_fallback is not None:
