@@ -3695,11 +3695,11 @@ document.querySelectorAll(".nav a[data-page]").forEach(a=>{
 
 let VID_TIMER = null, VID_ID = null;
 
-const VIDEO_15S_TEMPLATE = `integrated_multimodal_description: [Shot 1] Live-action, cinematic, Eastern aesthetic, a medium half-body shot frames a young woman in a pale hanfu standing in a rainy Jiangnan alley. She holds an oil-paper umbrella, turns her head and smiles softly toward the camera. The camera pushes in with small amplitude at slow speed, 85mm lens, shallow depth of field. Fine rain falls through soft backlight, highlighting raindrops, individual strands of hair, silk fabric texture and natural skin. [Shot 2] At 00:05.000, the camera cuts to a medium close-up as she stops beside a small flower stall under the eaves, touches a bunch of pale pink flowers and says, with a gentle, natural voice (S1): <d>[Chinese] 这些花真漂亮。</d> [Shot 3] At 00:10.000, the camera pulls back with small amplitude at slow speed, revealing the flower vendor smiling and handing her the bouquet while blurred pedestrians pass behind them in the rain.
+const VIDEO_15S_TEMPLATE = `integrated_multimodal_description: [Shot 1] 电影感写实，东方美学。江南雨巷，一位身穿淡色汉服的少女站在青石板路上，手持油纸伞，回眸微笑看向镜头。镜头缓慢小幅推进，85mm 镜头，浅景深。细雨在柔和逆光中落下，雨滴、发丝、衣料纹理和真实皮肤质感清晰可见。 [Shot 2] 00:05.000，切到中近景，她停在檐下的小花摊旁，轻触一束淡粉色花，用温柔自然的声音（S1）说：<d>[Chinese] 这些花真漂亮。</d> [Shot 3] 00:10.000，镜头缓慢小幅拉远，花摊摊主微笑着把花束递给她，背后行人撑伞在雨中虚化走过。
 
-overall_soundscape: Fine rain taps on the oil-paper umbrella and the wet stone pavement. Soft footsteps approach, hanfu fabric rustles, and distant market chatter and bicycle bells carry through the alley.
+overall_soundscape: 细雨轻打油纸伞和湿漉漉的青石板，轻柔的脚步声靠近，汉服衣料摩擦，远处传来市集人声和自行车铃。
 
-non_diegetic_music: Sparse guzheng notes at a slow tempo, joined by sustained low strings that gradually warm and fade out.`;
+non_diegetic_music: 慢速古筝音符，伴随持续的低音弦乐，逐渐温暖并淡出。`;
 
 function fmtTime(ts){
   if(!ts) return "—";
