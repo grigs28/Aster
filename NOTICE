@@ -1,5 +1,9 @@
 ImageHub
 
+2026-12-10  v1.24.2 ASR 切换到图像时等显存真正释放：
+- ASR 网关 unload 返回后，轮询 /api/models 直到 loaded 归零（最多 60s）；
+- 再等 2s 给 CUDA 分配器释放，避免图像模型加载时 OOM；
+- 修复四类切换测试中出现的 zimage 启动 OOM。
 2026-12-10  v1.24.1 修复 Raylight 双卡启动：
 - Docker 28 下 --gpus "device=0,1" 报 Count/DeviceIDs 冲突；
 - 包装脚本拆成多个 --gpus device=N，RAYLIGHT_GPUS 选卡生效；

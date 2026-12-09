@@ -47,7 +47,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.24.1"         # ImageHub 版本号（1.24.1：修复 Raylight 双卡 --gpus 语法）
+APP_VERSION = "1.24.2"         # ImageHub 版本号（1.24.2：ASR 卸载后等显存释放再加载图像）
 APP_BUILD = "2026-12-10"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -1223,6 +1223,7 @@ def _asr_release_for_image(timeout=900):
         left = deadline - time.time()
         if left <= 0 or not _arbiter_acquire(left):
             raise HTTPException(504, "等待 ASR 资源排队超时")
+        unloaded = False
         try:
             # 拿到票后复核，防止等待期间又有 ASR 请求进入
             with _cond:
@@ -1237,10 +1238,27 @@ def _asr_release_for_image(timeout=900):
                 return
             if not any(int(v.get("loaded") or 0) for v in models.values()):
                 return
-            if _asr_gateway_unload():
-                return
+            unloaded = _asr_gateway_unload()
         finally:
             _arbiter_release()
+        if unloaded:
+            # 网关返回成功不代表显存已释放：等 loaded 全部归零再让图像加载，
+            # 否则会出现「ASR 已卸载但 GPU 还被 worker 占着」导致图像 OOM。
+            wait_until = time.time() + 60
+            while time.time() < wait_until:
+                try:
+                    with urllib.request.urlopen(
+                            ASR_GATEWAY_URL + "/api/models", timeout=10) as r:
+                        models = (json.loads(r.read().decode("utf-8"))
+                                  .get("models") or {})
+                    if not any(int(v.get("loaded") or 0)
+                               for v in models.values()):
+                        break
+                except Exception:
+                    break
+                time.sleep(2)
+            time.sleep(2)   # 给 CUDA 分配器留一点释放时间
+            return
         if time.time() >= deadline:
             raise HTTPException(504, "ASR 仍在卸载，请稍后重试")
         time.sleep(2)
