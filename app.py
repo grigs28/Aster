@@ -21,6 +21,7 @@ import contextlib
 import io
 import json
 import logging
+import math
 import os
 import queue
 import queue_sched
@@ -45,7 +46,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.22.0"         # ImageHub 版本号（1.22.0：Tela H3 视频 tab）
+APP_VERSION = "1.22.1"         # ImageHub 版本号（1.22.1：视频接口鉴权）
 APP_BUILD = "2026-12-09"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -1949,6 +1950,8 @@ def _wait_vllm_idle(max_wait=25):
 
 def acquire_model(model_key):
     """获取模型使用权：同模型并行、跨模型排队；切换 = 停旧服务 + 起新服务"""
+    if not _model_enabled(model_key):
+        raise RuntimeError(f"模型 {model_key} 已禁用")
     _asr_release_for_image()
     svc_key = MODELS[model_key]["svc"]
     with _cond:
@@ -3118,15 +3121,14 @@ def _video_get_json(url, timeout=10):
         return json.loads(r.read())
 
 
-def _video_get_bytes(url, timeout=120):
-    with urllib.request.urlopen(url, timeout=timeout) as r:
-        return r.read()
-
-
 def _video_worker(job_id, req):
     """视频任务独立线程：从入队到 MP4 下载完成，全程持有图像会话。"""
     t0 = time.time()
     try:
+        if not _model_enabled("h3v"):
+            raise RuntimeError("模型 h3v 已禁用")
+        if not _model_ready("h3v"):
+            raise RuntimeError("h3v 模型未就绪")
         with _admit(_target_for("h3v", "direct")):
             with _image_session():
                 _stop_comfy()
@@ -3167,12 +3169,10 @@ def _video_worker(job_id, req):
                                 err.get("message") or "视频生成失败")
                     else:
                         raise RuntimeError("视频生成超时（1800s）")
-                    data = _video_get_bytes(
-                        f"http://127.0.0.1:{port}/v1/videos/{vid}/content",
-                        timeout=300)
                     name = f"vid_{job_id}.mp4"
-                    with open(os.path.join(VIDEO_DIR, name), "wb") as f:
-                        f.write(data)
+                    _video_download(
+                        f"http://127.0.0.1:{port}/v1/videos/{vid}/content",
+                        os.path.join(VIDEO_DIR, name), timeout=300)
                     try:
                         req_del = urllib.request.Request(
                             f"http://127.0.0.1:{port}/v1/videos/{vid}",
@@ -3201,11 +3201,65 @@ def _video_public(job):
     return out
 
 
+def _video_owner(apikey, request):
+    if apikey:
+        return "key:" + _hash_key(apikey)
+    u = (request.session.get("user") or {}) if request is not None else {}
+    return "user:" + str(u.get("id") or u.get("username") or "anonymous")
+
+
+def _video_can_read(job, apikey, request):
+    if not _api_authed(apikey, request):
+        return False
+    if _is_admin(request):
+        return True
+    return bool(job.get("owner")) and job.get("owner") == _video_owner(apikey, request)
+
+
+def _video_download(url, path, max_bytes=512 * 1024 * 1024, timeout=300):
+    """流式下载 MP4，限制最大字节数，避免把大响应读进内存。"""
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as r:
+            cl = r.headers.get("Content-Length")
+            if cl and int(cl) > max_bytes:
+                raise RuntimeError("视频文件超过 512MB")
+            total = 0
+            with open(path, "wb") as f:
+                while True:
+                    b = r.read(1024 * 1024)
+                    if not b:
+                        break
+                    total += len(b)
+                    if total > max_bytes:
+                        raise RuntimeError("视频文件超过 512MB")
+                    f.write(b)
+        return total
+    except Exception:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        raise
+
+
 @app.post("/api/video/generations")
 def api_video_generations(req: VideoReq, request: Request):
     if not _api_authed(req.apikey, request):
         raise HTTPException(401, "需要登录或 API Key")
-    prompt = (req.prompt or "").strip()
+    try:
+        clen = int(request.headers.get("content-length") or 0)
+    except ValueError:
+        clen = 0
+    if clen > 65536:
+        raise HTTPException(413, "请求体过大")
+    if not _model_enabled("h3v"):
+        raise HTTPException(403, "模型 h3v 已禁用")
+    if not _model_ready("h3v"):
+        raise HTTPException(503, "h3v 模型未就绪")
+    raw_prompt = req.prompt or ""
+    if len(raw_prompt) > 8000:
+        raise HTTPException(400, "prompt 过长")
+    prompt = raw_prompt.strip()
     if not prompt:
         raise HTTPException(400, "prompt 不能为空")
     if len(prompt) > 6000:
@@ -3220,36 +3274,58 @@ def api_video_generations(req: VideoReq, request: Request):
         raise HTTPException(400, "seconds 需在 1~15")
     if req.frames is not None and not (5 <= int(req.frames) <= 481):
         raise HTTPException(400, "frames 需在 5~481")
+    frames_est = int(req.frames) if req.frames is not None else \
+        int(math.ceil(float(req.seconds) * 24))
+    if w * h * max(1, frames_est) > 400_000_000:
+        raise HTTPException(400, "分辨率×帧数过大")
     audio = (req.audio or "generate").lower()
     if audio not in ("generate", "none", "forced"):
         raise HTTPException(400, "audio 只能是 generate/none/forced")
+    # 只把校验后的值传给 worker
+    req.prompt = prompt
+    req.size = f"{w}x{h}"
+    req.audio = audio
+    if req.frames is not None:
+        req.frames = int(req.frames)
+    else:
+        req.seconds = float(req.seconds)
+    if req.seed is not None:
+        req.seed = int(req.seed)
     jid = uuid.uuid4().hex[:12]
     with _VIDEO_JOBS_LOCK:
         _VIDEO_JOBS[jid] = {"id": jid, "status": "queued", "progress": 0,
                             "prompt": prompt, "size": f"{w}x{h}",
                             "seconds": req.seconds, "frames": req.frames,
                             "audio": audio, "seed": req.seed,
+                            "owner": _video_owner(req.apikey, request),
                             "created": time.time()}
     threading.Thread(target=_video_worker, args=(jid, req),
                      daemon=True).start()
-    return _video_public(_VIDEO_JOBS[jid])
+    with _VIDEO_JOBS_LOCK:
+        return _video_public(_VIDEO_JOBS[jid])
 
 
 @app.get("/api/video/jobs/{job_id}")
-def api_video_job(job_id: str):
+def api_video_job(job_id: str, request: Request,
+                  apikey: Optional[str] = None):
     with _VIDEO_JOBS_LOCK:
         job = _VIDEO_JOBS.get(job_id)
         if not job:
             raise HTTPException(404, "任务不存在")
+        if not _video_can_read(job, apikey, request):
+            raise HTTPException(401, "需要登录或 API Key")
         return _video_public(job)
 
 
 @app.get("/api/video/jobs/{job_id}/content")
-def api_video_content(job_id: str):
+def api_video_content(job_id: str, request: Request,
+                      apikey: Optional[str] = None):
     with _VIDEO_JOBS_LOCK:
         job = _VIDEO_JOBS.get(job_id)
         if not job:
             raise HTTPException(404, "任务不存在")
+        if not _video_can_read(job, apikey, request):
+            raise HTTPException(401, "需要登录或 API Key")
         name = job.get("file")
         status = job.get("status")
     if status != "completed" or not name:
@@ -3262,10 +3338,16 @@ def api_video_content(job_id: str):
 
 
 @app.get("/video/{filename}")
-def serve_video(filename: str):
+def serve_video(filename: str, request: Request,
+                apikey: Optional[str] = None):
     name = os.path.basename(filename or "")
     if not name or name != filename or not name.endswith(".mp4"):
         raise HTTPException(404, "视频不存在")
+    with _VIDEO_JOBS_LOCK:
+        job = next((j for j in _VIDEO_JOBS.values()
+                    if j.get("file") == name), None)
+        if not job or not _video_can_read(job, apikey, request):
+            raise HTTPException(401, "需要登录或 API Key")
     path = os.path.join(VIDEO_DIR, name)
     if not os.path.isfile(path):
         raise HTTPException(404, "视频不存在")

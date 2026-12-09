@@ -1,5 +1,12 @@
 ImageHub
 
+2026-12-09  v1.22.1 视频接口安全加固：
+- 视频任务记录创建者（API Key hash / 会话用户），读取任务和 MP4 必须同主体或管理员；
+- /video/{file} 同样校验任务归属，不再匿名可读；
+- 像素×帧数上限 4 亿，MP4 下载改为流式并限制 512MB；
+- 创建任务时校验模型启用/就绪，acquire_model 统一拒绝禁用模型；
+- 只把规范化后的 prompt/size/audio/frames/seconds/seed 传给 worker；
+- 请求体超过 64KB 直接拒绝。
 2026-12-09  v1.22.0 Tela H3 视频：
 - 新增 h3v 服务（Tela FL2VA INT4 + video/audio VAE + ffmpeg，GPU1）；
 - 新增视频任务接口：POST /api/video/generations、GET /api/video/jobs/{id}、/content、/video/{file}；
