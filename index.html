@@ -254,12 +254,12 @@
 <nav class="nav">
   <a href="#" data-page="work" class="on">编辑比较</a>
   <a href="#" data-page="design">设计</a>
-  <a href="#" data-page="library">图库</a>
-  <a href="#" data-page="voicelib">语音库</a>
   <a href="#" data-page="tts">TTS</a>
   <a href="#" data-page="video">视频</a>
-  <a href="#" data-page="videolib">视频库</a>
   <a href="#" data-page="api">API 调用</a>
+  <a href="#" data-page="library">图库</a>
+  <a href="#" data-page="voicelib">语音库</a>
+  <a href="#" data-page="videolib">视频库</a>
   <a href="#" data-page="admin" id="navAdmin" style="display:none">管理</a>
   <a href="http://192.168.0.70:5568" target="_blank" rel="noopener" class="comfyLink">ComfyUI ↗</a>
   <span id="modelChips" class="modelchips"></span>
@@ -578,7 +578,12 @@
       所有已完成的 Tela 视频。任务完成会自动入库；历史 MP4 首次打开时自动补录。<br>
       可播放、下载、删除；删除会同时移除 MP4 和元数据。
     </div>
-    <div class="row" style="margin-top:10px;gap:10px;align-items:center">
+    <div class="row" style="margin-top:10px;gap:10px;align-items:center;flex-wrap:wrap">
+      <label class="small" style="flex-direction:row;align-items:center;gap:6px">
+        <input type="checkbox" id="videolibSelAll" onchange="videolibToggleAll(this.checked)"> 全选
+      </label>
+      <button class="mini" onclick="videolibDeleteSelected()">删除选中 <span id="videolibSelCount">0</span></button>
+      <button class="mini" id="videolibClearAll" style="display:none" onclick="videolibClearAll()">清空全部</button>
       <button class="mini" onclick="loadVideoLibrary()">刷新</button>
       <span id="videolibStatus" class="sub"></span>
     </div>
@@ -599,6 +604,7 @@
       <button class="mini" onclick="vlibStopAuto()">停止</button>
       <button class="mini" onclick="vlibDownloadSelected()">下载选中</button>
       <button class="mini" onclick="vlibDeleteSelected()">删除选中 <span id="vlibSelCount">0</span></button>
+      <button class="mini" id="vlibClearAll" style="display:none" onclick="vlibClearAll()">清空全部</button>
       <button class="mini" onclick="vlibRefresh()">刷新</button>
       <span class="sub" id="vlibTotal"></span>
     </div>
@@ -1945,7 +1951,16 @@ function renderModelTable(d){
     : `<span style="margin-left:6px;color:var(--muted);font-size:12px">24kHz</span>`;
   const designCell = (canD) =>
     `<td style="text-align:center"><input type="checkbox" ${canD ? "checked" : ""} onclick="return false" style="cursor:default" data-tip="${canD ? "支持语音设计（文字描述生成音色）" : "无设计能力：设计请求进队列前自动改写为兜底模型"}"></td>`;
-  let html = `<tr style="background:#1a2233"><td colspan="${gpuIdxs.length + 9}" style="padding:6px 10px;font-weight:600">IMG 运行</td></tr>`;
+  const as = d.api_store || {};
+  let html = `<tr style="background:#1a2233"><td colspan="${gpuIdxs.length + 9}" style="padding:6px 10px;font-weight:600">
+    <span>IMG 运行</span>
+    <span style="float:right;display:inline-flex;gap:12px;align-items:center;font-weight:400;color:#a9b3c6;font-size:13px">
+      <span>API 入库：</span>
+      <label class="small" style="flex-direction:row;align-items:center;gap:5px"><input type="checkbox" id="apiStoreImage" ${as.image !== false ? "checked" : ""}> 图片</label>
+      <label class="small" style="flex-direction:row;align-items:center;gap:5px"><input type="checkbox" id="apiStoreVideo" ${as.video !== false ? "checked" : ""}> 视频</label>
+      <label class="small" style="flex-direction:row;align-items:center;gap:5px"><input type="checkbox" id="apiStoreVoice" ${as.voice !== false ? "checked" : ""}> 语音</label>
+    </span>
+  </td></tr>`;
   for(const [m, name, need, tip] of imgRows){
     const cfg = im[m] || {};
     if(need === 0){
@@ -2189,7 +2204,12 @@ async function saveSettings(){
     img_models: imgModels,
     tts_enabled: qwenGpus.length > 0,
     tts_fallback: (document.querySelector('input[name="ttsFallback"]:checked') || {}).value || "",
-    img_fallback: (document.querySelector('input[name="imgFallback"]:checked') || {}).value || ""
+    img_fallback: (document.querySelector('input[name="imgFallback"]:checked') || {}).value || "",
+    api_store: {
+      image: !!(document.getElementById("apiStoreImage") || {}).checked,
+      video: !!(document.getElementById("apiStoreVideo") || {}).checked,
+      voice: !!(document.getElementById("apiStoreVoice") || {}).checked
+    }
   };
   document.getElementById("setStatus").textContent = "保存中…";
   try{
@@ -3622,6 +3642,17 @@ async function vlibDeleteSelected(){
     showToast(`已删除 ${ids.length} 条语音`, "ok");
   }catch(e){ showToast("删除失败：" + e.message, "err"); }
 }
+async function vlibClearAll(){
+  if(!window.IS_ADMIN){ showToast("只有管理员可以清空全部", "err"); return; }
+  if(!confirm("清空语音库全部记录？此操作不可恢复。")) return;
+  try{
+    const r = await fetch("/api/tts/history/clear", {method:"POST"});
+    const raw = await r.text();
+    if(!r.ok) throw new Error(raw.slice(0,200));
+    vlibRefresh();
+    showToast("语音库已清空", "ok");
+  }catch(e){ showToast("清空失败：" + e.message, "err"); }
+}
 async function vlibDeleteOne(id){
   if(!confirm("删除这条语音？")) return;
   try{
@@ -3691,8 +3722,12 @@ document.querySelectorAll(".nav a[data-page]").forEach(a=>{
   try{
     const d = await (await fetch("/api/whoami")).json();
     if(d.user && d.user.is_admin){
+      window.IS_ADMIN = true;
       const n = document.getElementById("navAdmin");
       if(n) n.style.display = "";
+      ["videolibClearAll", "vlibClearAll"].forEach(id => {
+        const b = document.getElementById(id); if(b) b.style.display = "";
+      });
     }
   }catch(e){}
   let saved = "work";
@@ -3761,22 +3796,69 @@ async function loadVideoLibrary(){
       return;
     }
     grid.innerHTML = vids.map(v => `
-      <div class="panel" style="margin:0;padding:10px">
-        <video controls preload="metadata" playsinline
-               style="width:100%;border-radius:8px;background:#000"
-               src="${v.url}"></video>
-        <div style="margin-top:8px;font-size:14px;color:#cfd6e6;line-height:1.5">${esc(v.prompt || "历史视频")}</div>
-        <div class="sub" style="margin-top:6px">${esc(v.size || "")} · ${v.seconds || "?"}s · ${esc(v.audio || "")}</div>
-        <div class="sub" style="margin-top:4px">生成于 ${fmtTime(v.created)} · 耗时 ${v.duration ? v.duration + "s" : "—"}</div>
-        <div class="row" style="margin-top:8px;gap:8px">
+      <div class="panel" style="margin:0;padding:10px;display:flex;flex-direction:column;gap:8px;min-width:0">
+        <div style="display:flex;gap:8px;align-items:flex-start">
+          <input type="checkbox" class="videolib-sel" data-id="${esc(v.id)}" onchange="videolibUpdateSel()" style="margin-top:6px">
+          <video controls preload="metadata" playsinline
+                 style="flex:1;min-width:0;width:100%;max-height:360px;object-fit:contain;border-radius:8px;background:#000"
+                 src="${v.url}"></video>
+        </div>
+        <details>
+          <summary class="sub" style="cursor:pointer">提示词</summary>
+          <div class="sub" style="margin-top:6px;white-space:pre-wrap;line-height:1.55;max-height:180px;overflow:auto">${esc(v.prompt || "历史视频")}</div>
+        </details>
+        <div class="sub">${esc(v.size || "")} · ${v.seconds || "?"}s · ${esc(v.audio || "")}</div>
+        <div class="sub">生成于 ${fmtTime(v.created)} · 耗时 ${v.duration ? v.duration + "s" : "—"}</div>
+        <div class="row" style="gap:8px">
           <a class="mini" href="${v.url}" download>下载</a>
           <button class="mini" onclick="deleteVideo('${v.id}')">删除</button>
         </div>
       </div>`).join("");
+    videolibUpdateSel();
   }catch(e){
     status.textContent = "加载失败";
     grid.innerHTML = `<div class="sub" style="padding:20px;color:#ff9a9a">${esc(e.message)}</div>`;
   }
+}
+
+function videolibSelectedIds(){
+  return [...document.querySelectorAll(".videolib-sel:checked")].map(b => b.dataset.id);
+}
+function videolibToggleAll(on){
+  document.querySelectorAll(".videolib-sel").forEach(b => { b.checked = !!on; });
+  videolibUpdateSel();
+}
+function videolibUpdateSel(){
+  const n = videolibSelectedIds().length;
+  const cnt = document.getElementById("videolibSelCount");
+  if(cnt) cnt.textContent = String(n);
+  const all = document.getElementById("videolibSelAll");
+  const boxes = document.querySelectorAll(".videolib-sel");
+  if(all) all.checked = boxes.length > 0 && n === boxes.length;
+}
+async function videolibDeleteSelected(){
+  const ids = videolibSelectedIds();
+  if(!ids.length){ showToast("请先勾选视频", "err"); return; }
+  if(!confirm(`删除选中的 ${ids.length} 条视频？`)) return;
+  try{
+    const r = await fetch("/api/video/library/batch-delete", {
+      method:"POST", headers:{"Content-Type":"application/json"},
+      body: JSON.stringify({ids}),
+    });
+    const raw = await r.text();
+    if(!r.ok) throw new Error(raw.slice(0,200));
+    loadVideoLibrary();
+  }catch(e){ showToast("批量删除失败：" + e.message, "err"); }
+}
+async function videolibClearAll(){
+  if(!window.IS_ADMIN){ showToast("只有管理员可以清空全部", "err"); return; }
+  if(!confirm("清空视频库全部视频？此操作不可恢复。")) return;
+  try{
+    const r = await fetch("/api/video/library/clear", {method:"POST"});
+    const raw = await r.text();
+    if(!r.ok) throw new Error(raw.slice(0,200));
+    loadVideoLibrary();
+  }catch(e){ showToast("清空失败：" + e.message, "err"); }
 }
 
 async function deleteVideo(id){

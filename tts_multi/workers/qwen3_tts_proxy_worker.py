@@ -53,6 +53,7 @@ class SpeakReq(BaseModel):
     instruct: str = ""
     tokens: int = 0
     adapter_id: str = Field("", max_length=64)
+    store: bool = True
 
 
 class AdapterReq(BaseModel):
@@ -192,6 +193,7 @@ def _speak_impl(req: SpeakReq):
                "language": req.language if req.language != "auto" else "Auto",
                "speaker": speaker if variant == "custom" else None,
                "instruct": req.instruct or None,
+               "store": bool(req.store),
                "apikey": USER_KEY}
     t0 = time.time()
     r = _post("/api/tts/speak", payload, USER_KEY, timeout=1800)

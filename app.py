@@ -46,7 +46,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.22.8"         # ImageHub 版本号（1.22.8：3/5/15 秒提示词切换）
+APP_VERSION = "1.23.0"         # ImageHub 版本号（1.23.0：API 入库开关与库批量操作）
 APP_BUILD = "2026-12-09"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -124,7 +124,9 @@ _DEF_SETTINGS = {"backend": "direct", "gate": False, "clocks": False,
                  "tts_enabled": True, "img_models": {},
                  "asr_models": {},
                  "asr_idle_ttl_s": 300, "asr_fallback": "paraformer-zh",
-                 "tts_fallback": "", "img_fallback": ""}
+                 "tts_fallback": "", "img_fallback": "",
+                 "api_store": {"image": True, "video": True, "voice": True},
+                 "api_temp_ttl_h": 24}
 
 TTS_MULTI_MODELS = ("cosyvoice3", "indextts2", "indextts2-5", "breeze-tts",
                     "fish-s2-pro", "gpt-sovits", "moss", "moss15",
@@ -173,6 +175,79 @@ def _save_settings():
             json.dump(_settings, f, ensure_ascii=False)
     except Exception:
         pass
+
+
+def _api_store(kind):
+    return bool((_settings.get("api_store") or {}).get(kind, True))
+
+
+API_TEMP_JSON = os.path.join(RUN_DIR, "api_temp.json")
+_api_temp_lock = threading.Lock()
+
+
+def _api_temp_add(path):
+    """记录 API 调用的临时文件，供 24h 清理。"""
+    try:
+        p = os.path.realpath(path)
+        now = time.time()
+        with _api_temp_lock:
+            items = []
+            try:
+                with open(API_TEMP_JSON, encoding="utf-8") as f:
+                    items = json.load(f)
+            except Exception:
+                items = []
+            items = [x for x in items if isinstance(x, dict) and x.get("p")]
+            items.append({"p": p, "t": now})
+            with open(API_TEMP_JSON, "w", encoding="utf-8") as f:
+                json.dump(items[-5000:], f)
+    except Exception:
+        logger.warning("API 临时文件记录失败", exc_info=True)
+
+
+def _api_temp_cleanup():
+    ttl = max(1, int(_settings.get("api_temp_ttl_h") or 24)) * 3600
+    now = time.time()
+    try:
+        with _api_temp_lock:
+            try:
+                with open(API_TEMP_JSON, encoding="utf-8") as f:
+                    items = json.load(f)
+            except Exception:
+                return 0
+            keep, removed = [], 0
+            for x in items:
+                p = x.get("p") if isinstance(x, dict) else None
+                t = float(x.get("t") or 0) if isinstance(x, dict) else 0
+                if not p:
+                    continue
+                if now - t < ttl:
+                    keep.append({"p": p, "t": t})
+                    continue
+                try:
+                    if os.path.isfile(p):
+                        os.unlink(p)
+                    removed += 1
+                except OSError:
+                    pass
+            with open(API_TEMP_JSON, "w", encoding="utf-8") as f:
+                json.dump(keep, f)
+        if removed:
+            logger.info("API 临时文件清理: %d 个", removed)
+        return removed
+    except Exception:
+        logger.warning("API 临时文件清理失败", exc_info=True)
+        return 0
+
+
+def _api_temp_loop():
+    while True:
+        try:
+            _api_temp_cleanup()
+        except Exception:
+            pass
+        time.sleep(3600)
+
 
 
 def _clocks_set(on):
@@ -2971,10 +3046,16 @@ def v1_generate(req: OAIImageRequest, request: Request):
                          "revised_prompt": req.prompt})
     else:
         data.append({"url": f"/image/{res['image']}", "revised_prompt": req.prompt})
-    job_id = record_job(req.prompt, [key],
-                        [{"model": key, "status": "ok", "image": res["image"],
-                          "duration": res.get("duration"), "size": res.get("size"),
-                          "seed": res.get("seed")}])
+    if _api_store("image"):
+        job_id = record_job(req.prompt, [key],
+                            [{"model": key, "status": "ok", "image": res["image"],
+                              "duration": res.get("duration"), "size": res.get("size"),
+                              "seed": res.get("seed")}])
+    else:
+        job_id = None
+        src = _find_source(res["image"])
+        if src:
+            _api_temp_add(src)
     return {"created": int(time.time()), "data": data,
             "model": key, "duration_s": res.get("duration"),
             "size": res.get("size"), "job_id": job_id}
@@ -3169,10 +3250,16 @@ def _video_worker(job_id, req):
                                 err.get("message") or "视频生成失败")
                     else:
                         raise RuntimeError("视频生成超时（1800s）")
-                    name = f"vid_{job_id}.mp4"
+                    with _VIDEO_JOBS_LOCK:
+                        store = bool((_VIDEO_JOBS.get(job_id) or {}).get("store", True))
+                    name = (f"vid_{job_id}.mp4" if store
+                            else f"tmp_api_vid_{job_id}.mp4")
+                    out_path = os.path.join(VIDEO_DIR, name)
                     _video_download(
                         f"http://127.0.0.1:{port}/v1/videos/{vid}/content",
-                        os.path.join(VIDEO_DIR, name), timeout=300)
+                        out_path, timeout=300)
+                    if not store:
+                        _api_temp_add(out_path)
                     try:
                         req_del = urllib.request.Request(
                             f"http://127.0.0.1:{port}/v1/videos/{vid}",
@@ -3185,10 +3272,11 @@ def _video_worker(job_id, req):
                                file=name, url=f"/video/{name}",
                                duration=round(time.time() - t0, 1),
                                tela=meta)
-                    with _VIDEO_JOBS_LOCK:
-                        job = dict(_VIDEO_JOBS.get(job_id) or {})
-                    if job:
-                        _video_write_meta(job)
+                    if store:
+                        with _VIDEO_JOBS_LOCK:
+                            job = dict(_VIDEO_JOBS.get(job_id) or {})
+                        if job:
+                            _video_write_meta(job)
                 finally:
                     release_model()
     except Exception as e:
@@ -3247,6 +3335,8 @@ def _video_backfill():
     except OSError:
         return
     for name in names:
+        if name.startswith("tmp_api_"):
+            continue
         mp = _video_meta_path(name)
         if mp and os.path.isfile(mp):
             continue
@@ -3353,8 +3443,11 @@ def api_video_generations(req: VideoReq, request: Request):
     if req.seed is not None:
         req.seed = int(req.seed)
     jid = uuid.uuid4().hex[:12]
+    api_call = bool(req.apikey)
+    store = (not api_call) or _api_store("video")
     with _VIDEO_JOBS_LOCK:
         _VIDEO_JOBS[jid] = {"id": jid, "status": "queued", "progress": 0,
+                            "store": store,
                             "prompt": prompt, "size": f"{w}x{h}",
                             "seconds": req.seconds, "frames": req.frames,
                             "audio": audio, "seed": req.seed,
@@ -3433,6 +3526,8 @@ def api_video_library(request: Request, apikey: Optional[str] = None,
     except OSError:
         names = []
     for name in names:
+        if name.startswith("tmp_api_"):
+            continue
         meta = _video_read_meta(name)
         if not meta:
             continue
@@ -3479,6 +3574,67 @@ def api_video_library_delete(video_id: str, request: Request,
         except OSError:
             pass
     return {"ok": True}
+
+class VideoLibraryBatchReq(BaseModel):
+    ids: List[str] = []
+    apikey: Optional[str] = None
+
+
+def _video_library_delete_one(video_id, request, apikey):
+    if not re.fullmatch(r"[A-Za-z0-9]{1,64}", video_id or ""):
+        return False
+    name = f"vid_{video_id}.mp4"
+    meta_path = _video_meta_path(name)
+    meta = _video_read_meta(name)
+    path = os.path.join(VIDEO_DIR, name)
+    if not os.path.isfile(path):
+        return False
+    if not _is_admin(request) and meta.get("owner") != _video_owner(apikey, request):
+        raise HTTPException(403, f"无权删除: {video_id}")
+    with _VIDEO_JOBS_LOCK:
+        job = _VIDEO_JOBS.get(video_id)
+        if job and job.get("status") in ("queued", "running"):
+            raise HTTPException(409, f"视频正在生成: {video_id}")
+        _VIDEO_JOBS.pop(video_id, None)
+    for pth in (path, meta_path):
+        try:
+            if pth:
+                os.unlink(pth)
+        except OSError:
+            pass
+    return True
+
+
+@app.post("/api/video/library/batch-delete")
+def api_video_library_batch_delete(req: VideoLibraryBatchReq, request: Request):
+    if not _api_authed(req.apikey, request):
+        raise HTTPException(401, "需要登录或 API Key")
+    ids = list(dict.fromkeys(req.ids or []))[:200]
+    deleted = 0
+    for vid in ids:
+        if _video_library_delete_one(vid, request, req.apikey):
+            deleted += 1
+    return {"ok": True, "deleted": deleted}
+
+
+@app.post("/api/video/library/clear")
+def api_video_library_clear(request: Request):
+    _require_admin(request)
+    deleted = 0
+    try:
+        names = [n for n in os.listdir(VIDEO_DIR) if n.endswith(".mp4")]
+    except OSError:
+        names = []
+    for name in names:
+        if not name.startswith("vid_"):
+            continue
+        vid = name[4:-4]
+        try:
+            if _video_library_delete_one(vid, request, None):
+                deleted += 1
+        except HTTPException:
+            continue
+    return {"ok": True, "deleted": deleted}
 
 
 def _gpu_label(model_key):
@@ -4182,6 +4338,8 @@ class SettingsReq(BaseModel):
     img_models: Optional[dict] = None
     tts_fallback: Optional[str] = None
     img_fallback: Optional[str] = None
+    api_store: Optional[dict] = None
+    api_temp_ttl_h: Optional[int] = None
 
 
 @app.get("/api/settings")
@@ -4254,6 +4412,14 @@ def api_set_settings(req: SettingsReq, request: Request):
     if req.img_fallback is not None:
         fb = str(req.img_fallback or "").strip()
         _settings["img_fallback"] = fb if fb in IMG_MODELS else ""
+    if req.api_store is not None:
+        cur = dict(_settings.get("api_store") or {})
+        for k in ("image", "video", "voice"):
+            if k in (req.api_store or {}):
+                cur[k] = bool(req.api_store[k])
+        _settings["api_store"] = cur
+    if req.api_temp_ttl_h is not None:
+        _settings["api_temp_ttl_h"] = max(1, min(720, int(req.api_temp_ttl_h)))
     _save_settings()
     _schedule_thread_limit()
     if new_specs != TTS_WORKERS:
@@ -4320,6 +4486,8 @@ def _on_startup_schema():
     _health_refresh_once()
     threading.Thread(target=_health_loop, daemon=True,
                      name="svc-health").start()
+    threading.Thread(target=_api_temp_loop, daemon=True,
+                     name="api-temp-clean").start()
     _ensure_scheduler()
     threading.Thread(target=_prewarm_history_thumbs, daemon=True).start()
 
@@ -4607,6 +4775,7 @@ class TTSSpeakReq(BaseModel):
     instruct: Optional[str] = None
     lane: Optional[int] = None
     apikey: Optional[str] = None
+    store: bool = True
 
 
 class TTSAdapterReq(BaseModel):
@@ -5191,11 +5360,12 @@ def api_tts_speak(req: TTSSpeakReq, request: Request):
     elapsed = time.time() - t0
     if code != 200:
         raise HTTPException(code if code >= 400 else 503, _tts_detail(body))
-    try:
-        _tts_save_result(req.variant, req.text, req.language, req.speaker or "",
-                         req.instruct or "", body, elapsed)
-    except Exception:
-        logger.warning("TTS 记录写入失败", exc_info=True)
+    if req.store:
+        try:
+            _tts_save_result(req.variant, req.text, req.language, req.speaker or "",
+                             req.instruct or "", body, elapsed)
+        except Exception:
+            logger.warning("TTS 记录写入失败", exc_info=True)
     return _tts_audio_response(body)
 
 
@@ -6025,9 +6195,11 @@ def v1_audio_speech(req: TTSSpeechReq, request: Request):
     key = os.environ.get("TTS_GATEWAY_KEY", "")
     body = json.dumps({"model": "qwen3-tts", "text": req.input,
                        "language": req.language, "speaker": req.voice}).encode()
+    hdrs = {"Content-Type": "application/json", "X-Api-Key": key}
+    if not _api_store("voice"):
+        hdrs["X-Store-Library"] = "0"
     rq = urllib.request.Request(
-        f"{gw}/api/speak", data=body, method="POST",
-        headers={"Content-Type": "application/json", "X-Api-Key": key})
+        f"{gw}/api/speak", data=body, method="POST", headers=hdrs)
     try:
         with urllib.request.urlopen(rq, timeout=1800) as r:
             audio = r.read()
@@ -6204,6 +6376,25 @@ def api_tts_history_batch_delete(req: TTSDeleteReq, request: Request):
         rows = conn.execute(f"SELECT file FROM tts_audio WHERE id IN ({q})",
                             ids).fetchall()
         conn.execute(f"DELETE FROM tts_audio WHERE id IN ({q})", ids)
+        conn.commit()
+    finally:
+        conn.close()
+    for row in rows:
+        path = _tts_history_audio(row[0])
+        if path:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+    return {"ok": True, "deleted": len(rows)}
+
+@app.post("/api/tts/history/clear")
+def api_tts_history_clear(request: Request):
+    _require_admin(request)
+    conn = db()
+    try:
+        rows = conn.execute("SELECT file FROM tts_audio").fetchall()
+        conn.execute("DELETE FROM tts_audio")
         conn.commit()
     finally:
         conn.close()

@@ -1863,6 +1863,7 @@ def speak(req: dict, request: Request = None):
         if len(pron_text) > 20000:
             raise HTTPException(400, "发音转换后的文本超过 20000 字")
         body = dict(req)
+        body["store"] = (request.headers.get("x-store-library") or "1") != "0"
         body["text"] = pron_text
         body.pop("tts_text", None)
         body.pop("pronunciations", None)
