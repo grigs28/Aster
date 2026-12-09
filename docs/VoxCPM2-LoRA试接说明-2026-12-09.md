@@ -2,7 +2,7 @@
 
 日期：2026-12-09  
 范围：网关 `192.168.0.70:5576` 的 `voxcpm2` LoRA adapter 试用。  
-状态：**单 adapter 已跑通**，供 VoiceHub 侧联调；还不是完整的 adapter 注册/上传平台。
+状态：**网关侧单 adapter 已跑通**；VoiceHub 上传/列表/合成/删除/404/409 联调已全部通过（2026-12-09）。还不是完整的 adapter 注册/上传平台，缺配额、审核与版本回滚。
 
 ## 一、结论
 
@@ -199,7 +199,7 @@ curl -X POST http://192.168.0.70:5576/api/speak \
    - 没有匹配时只选 base worker 首次加载；
    - 如果所有 worker 都已加载 adapter，没有 base worker，base 请求返回 503，需先卸载/释放一个 worker。
 
-4. **限制**
+5. **限制**
    - 当前只支持 **VoxCPM2**；
    - 原生格式和可转换的 PEFT 格式都支持；
    - PEFT 只在 key 能映射到 VoxCPM2 已知模块时可用，不支持 modules_to_save；
@@ -218,6 +218,46 @@ curl -X POST http://192.168.0.70:5576/api/speak \
 7. 再发一次 adapter 请求，确认命中 adapter worker、耗时下降；
 8. 删除测试 adapter，确认列表和 404/409 行为；
 9. 记录 RTF 和首包/总耗时，反馈给网关侧。
+
+### 联调结果（VoiceHub 侧，2026-12-09）
+
+VoiceHub 0.3.5 按上述清单全部通过，详细记录见 `/opt/VoiceHub/docs/22-角色音色类型与模型能力.md` 第十二节。
+
+| # | 项目 | 结果 |
+|---|---|---|
+| 1 | `/api/models` 的 `voxcpm2.lora=true` | ✅ |
+| 2 | `/api/lora` 拿到 `fdspeech` | ✅ 网关与 VoiceHub 均通过 |
+| 3 | 上传自己的 adapter + 列表 | ✅ 真实 fdspeech 副本上传 200，列表可见，`source=native` |
+| 4 | `/api/speak` 带 `adapter_id=fdspeech` | ✅ 网关直连与 VoiceHub 引擎均通过 |
+| 5 | 响应头 `X-LoRA-Adapter: fdspeech` | ✅ |
+| 6 | 不带 `adapter_id` 的 base 请求 | ✅ `X-LoRA-Adapter` 为空 |
+| 7 | adapter 再次请求 | ✅ 命中 adapter worker |
+| 8 | 删除测试 adapter / 404 / 409 | ✅ 使用中删除 409；unload 后删除 200；删除不存在 404 |
+| 9 | RTF / 耗时记录 | ✅ |
+
+真实链路补测（VoiceHub → 网关）：
+
+```text
+上传 fdspeech 副本 fdspeechvh807292：200，source=native，owner=service:voicehub，public
+列表：fdspeech + fdspeechvh807292
+用新 adapter 合成：15.15s，输出 3.84s / 48kHz / 单声道
+立即删除：409 adapter 正被 worker 使用
+网关 unload：200
+再次删除：200
+删除不存在 adapter：404
+最终列表：只剩 fdspeech
+```
+
+50 侧环境：
+
+```text
+VOICEHUB_LORA_WRITE_KEY=<网关 LORA_WRITE_KEY>
+VOICEHUB_LORA_PRINCIPAL=service:voicehub
+VOICEHUB_LORA_VISIBILITY=public
+```
+
+`voicehub-web` 已按新 env 重建。联调后网关复查：仅 `fdspeech`（builtin/public），4 个 worker 中 5742 加载 `fdspeech`，5743 为 reserved base，无残留测试 adapter。
+
 
 ## 六、错误约定
 
