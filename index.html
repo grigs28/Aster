@@ -1888,7 +1888,7 @@ function renderModelTable(d){
       <td style="text-align:center"><input type="checkbox" class="mEn" data-grp="img" data-model="${m}" ${(d.model_enabled || {})[m] !== false ? "checked" : ""}></td>
       <td style="padding:6px 10px">${name}<input type="hidden" class="mConc" value="${conc}"></td>${gpuCells("img", m, sel)}
       <td style="text-align:center"><input type="number" class="mCards" min="1" max="${gpuIdxs.length}" value="${need}" style="width:52px"></td>
-      <td style="text-align:center"><input type="number" class="mWorker" min="1" max="16" value="${(cfg.workers || 1)}" style="width:52px"></td>
+      <td style="text-align:center"><input type="number" class="mWorker" min="1" max="16" value="${(cfg.workers || 1)}" title="单卡最大 16 个 worker（受显存/服务限制）" style="width:52px"></td>
       <td class="concCell" style="text-align:center;color:var(--muted)">${conc}</td>
       <td style="text-align:center"><input type="radio" name="imgFallback" value="${m}" ${(d.img_fallback || '') === m ? "checked" : ""}></td>
       <td style="text-align:center"><button class="mini" onclick="preloadModel('${m}')">预热</button></td>
@@ -1909,7 +1909,7 @@ function renderModelTable(d){
         <td style="text-align:center"><input type="checkbox" class="mEn" data-grp="tts" data-model="${m}" ${(qcfg.gpus || []).length || Object.keys(gw).length ? "checked" : ""}></td>
         <td style="padding:6px 10px">${name}${srBadge(sr)}${pronBadge(m)}</td>${gpuCells("tts", m, sel)}
         <td style="text-align:center;color:var(--muted)" title="TTS 卡数固定 1">1</td>
-        <td style="text-align:center"><input type="number" class="mWorker" min="1" max="1" value="${qk}" oninput="ttsConcRefresh(this)" onchange="ttsConcClamp(this)" style="width:52px"></td>
+        <td style="text-align:center"><input type="number" class="mWorker" min="1" max="1" value="${qk}" title="每卡最大 1 个 worker" oninput="ttsConcRefresh(this)" onchange="ttsConcClamp(this)" style="width:52px"></td>
         <td class="tConcCell" style="text-align:center" data-tip="${sel.length} 卡 × ${qk} 个/卡 = ${sel.length * qk}"><span class="tConc">${sel.length * qk}</span></td>
         <td style="text-align:center"><input type="radio" name="ttsFallback" value="${m}" ${(d.tts_fallback || '') === m ? "checked" : ""}></td>
         <td style="text-align:center"><button class="mini" onclick="preloadTts('${m}')">预热</button></td>
@@ -1928,7 +1928,7 @@ function renderModelTable(d){
         <td style="text-align:center"><input type="checkbox" class="mEn" data-grp="tts" data-model="${m}" ${(cfg.gpus || []).length > 0 ? "checked" : ""}></td>
         <td style="padding:6px 10px">${name}${srBadge(sr)}${pronBadge(m)}</td>${gpuCells("tts", m, sel)}
         <td style="text-align:center;color:var(--muted)" title="TTS 卡数固定 1">1</td>
-        <td style="text-align:center"><input type="number" class="mWorker" min="1" max="${cap}" value="${k}"${locked ? ' disabled title="audio.cpp：一卡只能一个实例，不可调"' : ""} oninput="ttsConcRefresh(this)" onchange="ttsConcClamp(this)" style="width:52px${locked ? ";opacity:.6" : ""}"></td>
+        <td style="text-align:center"><input type="number" class="mWorker" min="1" max="${cap}" value="${k}" title="${locked ? "audio.cpp：每卡固定 1 个，不可调" : `每卡最大 ${cap} 个 worker`}"${locked ? ' disabled' : ""} oninput="ttsConcRefresh(this)" onchange="ttsConcClamp(this)" style="width:52px${locked ? ";opacity:.6" : ""}"></td>
         <td class="tConcCell" style="text-align:center" data-tip="${sel.length} 卡 × ${k} 个/卡 = ${total}"><span class="tConc">${total}</span></td>
         <td style="text-align:center"><input type="radio" name="ttsFallback" value="${m}" ${(d.tts_fallback || '') === m ? "checked" : ""}></td>
         <td style="text-align:center"><button class="mini" onclick="preloadTts('${m}')">预热</button></td>
