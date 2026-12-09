@@ -50,7 +50,35 @@ curl -H 'X-Api-Key: ih-...' \
 }
 ```
 
-### 3. 用 adapter 合成
+### 3. 上传 adapter（admin）
+
+```bash
+curl -X POST http://192.168.0.70:5576/api/lora/upload \
+  -H 'X-Api-Key: <admin-key>' \
+  -F model=voxcpm2 \
+  -F adapter_id=myvoice \
+  -F file=@lora_weights.safetensors \
+  -F config=@lora_config.json
+```
+
+- 只接受 `.safetensors` + `lora_config.json`；
+- adapter 最大 512MB，config 最大 1MB；
+- `adapter_id` 只允许字母数字 `._-`，1~64 字符；
+- `base_model` 必须是 VoxCPM；
+- 返回 `sha256`；
+- 已存在默认 409，传 `overwrite=true` 才覆盖；正在使用的 adapter 不允许覆盖；
+- 存储目录：`/opt/models/VoxCPM2-lora/<adapter_id>/`。
+
+删除：
+
+```bash
+curl -X DELETE http://192.168.0.70:5576/api/lora/myvoice \
+  -H 'X-Api-Key: <admin-key>'
+```
+
+adapter 正被 worker 使用时返回 409，先切回 base 再删。
+
+### 4. 用 adapter 合成
 
 ```bash
 curl -X POST http://192.168.0.70:5576/api/speak \
@@ -71,7 +99,7 @@ curl -X POST http://192.168.0.70:5576/api/speak \
   - `X-Audio-Seconds`
   - `X-RTF`
 
-### 4. 恢复 base
+### 5. 恢复 base
 
 不传 `adapter_id` 即可：
 
@@ -121,17 +149,19 @@ curl -X POST http://192.168.0.70:5576/api/speak \
    - 不支持 PEFT `adapter_config.json` 格式；
    - 不支持运行时 `lora_scale`（VoxCPM 原生接口暂未暴露）；
    - 不能通过 BFF `/v1/audio/speech`（那是本地 Qwen3-TTS）；请直接调网关 `5576`；
-   - 适配器目录由网关管理员维护，暂未开放 HTTP 上传。
+   - 已开放 HTTP 上传/删除，但暂时没有按用户配额、审核和版本回滚。
 
 ## 五、给 VoiceHub 的联调清单
 
 1. 查 `/api/models`，确认 `voxcpm2.capabilities.lora=true`；
 2. 查 `/api/lora`，拿到 `fdspeech`；
-3. `/api/speak` 带 `adapter_id=fdspeech`，不带 voice/instruct；
-4. 校验响应头 `X-LoRA-Adapter: fdspeech`；
-5. 再发一次不带 `adapter_id` 的请求，确认回到 base；
-6. 再发一次 adapter 请求，确认命中 adapter worker、耗时下降；
-7. 记录 RTF 和首包/总耗时，反馈给网关侧。
+3. （可选）用 admin Key 上传自己的 adapter，再查列表；
+4. `/api/speak` 带 `adapter_id=fdspeech`，不带 voice/instruct；
+5. 校验响应头 `X-LoRA-Adapter: fdspeech`；
+6. 再发一次不带 `adapter_id` 的请求，确认回到 base；
+7. 再发一次 adapter 请求，确认命中 adapter worker、耗时下降；
+8. 删除测试 adapter，确认列表和 404/409 行为；
+9. 记录 RTF 和首包/总耗时，反馈给网关侧。
 
 ## 六、错误约定
 

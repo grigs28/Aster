@@ -1,5 +1,10 @@
 ImageHub
 
+2026-12-09  v1.20.1 VoxCPM2 LoRA 上传 API：
+- POST /api/lora/upload（admin）：safetensors + lora_config.json，512MB 限制；
+- GET /api/lora 列表；DELETE /api/lora/{id}，使用中返回 409；
+- 校验 adapter_id、base_model、config、safetensors 可读性，返回 sha256；
+- 文档补充上传/删除与联调清单。
 2026-12-09  v1.20.0 VoxCPM2 LoRA 试接：
 - 网关 /api/models 增加 capabilities.lora，voxcpm2 为 true；
 - /api/speak 支持 adapter_id，adapter-aware 选择 worker；

@@ -16,6 +16,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import signal
 import sqlite3
 import subprocess
@@ -120,6 +121,9 @@ CLONE_CAPABLE = set(WORKERS)                   # 参考音频克隆（voice_id�
 STYLE_CAPABLE = {"cosyvoice3", "indextts2", "indextts2-5", "breeze-tts",
                  "fish-s2-pro", "voxcpm2"}    # instruct 作为情绪/风格指令
 LORA_CAPABLE = {"voxcpm2"}                  # 原生 LoRA 适配器
+LORA_ROOT = os.environ.get("VOXCPM_LORA_DIR", "/opt/models/VoxCPM2-lora")
+LORA_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+LORA_MAX_BYTES = 512 * 1024 * 1024
 
 app = FastAPI(title="TTS Multi Gateway")
 GATEWAY_KEY = os.environ.get("TTS_GATEWAY_KEY", "").strip()
@@ -1080,18 +1084,140 @@ def models():
     return {"ok": True, "api_port": API_PORT, "models": out}
 
 
+def _lora_dir(adapter_id):
+    if not LORA_ID_RE.fullmatch(adapter_id or ""):
+        raise HTTPException(400, "adapter_id 非法")
+    root = os.path.realpath(LORA_ROOT)
+    d = os.path.realpath(os.path.join(root, adapter_id))
+    if not d.startswith(root + os.sep):
+        raise HTTPException(400, "adapter_id 非法")
+    return d
+
+
+def _lora_scan():
+    root = os.path.realpath(LORA_ROOT)
+    out = []
+    try:
+        names = sorted(os.listdir(root))
+    except OSError:
+        names = []
+    for name in names:
+        if not LORA_ID_RE.fullmatch(name):
+            continue
+        d = os.path.join(root, name)
+        w = os.path.join(d, "lora_weights.safetensors")
+        if not os.path.isfile(w):
+            continue
+        meta = {}
+        try:
+            with open(os.path.join(d, "meta.json"), encoding="utf-8") as f:
+                meta = json.load(f)
+        except Exception:
+            pass
+        out.append({"id": name, "base": meta.get("base") or "voxcpm2",
+                    "size": os.path.getsize(w),
+                    "sha256": meta.get("sha256", ""),
+                    "created": meta.get("created")})
+    return out
+
+
 @app.get("/api/lora", dependencies=[Depends(require_key)])
 def lora_list(model: str = "voxcpm2"):
     if model not in LORA_CAPABLE:
         return {"ok": True, "adapters": []}
-    for w in _alive_workers(model):
+    return {"ok": True, "adapters": _lora_scan()}
+
+
+@app.post("/api/lora/upload", dependencies=[Depends(require_admin)])
+async def lora_upload(model: str = Form("voxcpm2"),
+                      adapter_id: str = Form(...),
+                      overwrite: bool = Form(False),
+                      file: UploadFile = File(...),
+                      config: UploadFile = File(...)):
+    """上传 VoxCPM2 原生 LoRA：safetensors + lora_config.json。"""
+    if model not in LORA_CAPABLE:
+        raise HTTPException(400, f"{model} 不支持 LoRA")
+    if not LORA_ID_RE.fullmatch(adapter_id or ""):
+        raise HTTPException(400, "adapter_id 只能包含字母数字._-，1~64 字符")
+    d = _lora_dir(adapter_id)
+    if os.path.exists(d) and not overwrite:
+        raise HTTPException(409, f"adapter 已存在: {adapter_id}")
+    data = await file.read(LORA_MAX_BYTES + 1)
+    if len(data) > LORA_MAX_BYTES:
+        raise HTTPException(400, "adapter 不能超过 512MB")
+    cdata = await config.read(1024 * 1024 + 1)
+    if len(cdata) > 1024 * 1024:
+        raise HTTPException(400, "config 不能超过 1MB")
+    try:
+        cfg_obj = json.loads(cdata.decode("utf-8"))
+        lc = cfg_obj.get("lora_config") or {}
+        if not isinstance(lc, dict):
+            raise ValueError
+        r = int(lc.get("r") or 0)
+        if r <= 0 or r > 128:
+            raise ValueError
+    except Exception:
+        raise HTTPException(400, "lora_config.json 无效")
+    base = str(cfg_obj.get("base_model") or "voxcpm2")
+    if "voxcpm" not in base.lower():
+        raise HTTPException(400, "adapter 的 base_model 不是 VoxCPM")
+    root = os.path.realpath(LORA_ROOT)
+    os.makedirs(root, exist_ok=True)
+    tmp = os.path.join(root, ".upload-" + uuid.uuid4().hex)
+    os.makedirs(tmp, mode=0o700)
+    try:
+        wp = os.path.join(tmp, "lora_weights.safetensors")
+        with open(wp, "wb") as f:
+            f.write(data)
         try:
-            r = requests.get(_url(w["port"], "/api/lora"), timeout=10)
-            if r.status_code == 200:
-                return r.json()
+            from safetensors import safe_open
+            with safe_open(wp, framework="pt") as f:
+                if not list(f.keys()):
+                    raise ValueError
+        except Exception:
+            raise HTTPException(400, "adapter safetensors 无法解析")
+        cp = os.path.join(tmp, "lora_config.json")
+        with open(cp, "wb") as f:
+            f.write(cdata)
+        sha = hashlib.sha256(data).hexdigest()
+        with open(os.path.join(tmp, "meta.json"), "w", encoding="utf-8") as f:
+            json.dump({"id": adapter_id, "base": "voxcpm2",
+                       "size": len(data), "sha256": sha,
+                       "created": time.time()}, f, ensure_ascii=False,
+                      indent=2)
+        if os.path.exists(d):
+            for w in _alive_workers(model):
+                try:
+                    h = requests.get(_url(w["port"], "/health"),
+                                     timeout=5).json()
+                except Exception:
+                    continue
+                if h.get("adapter") == adapter_id:
+                    raise HTTPException(
+                        409, "adapter 正被 worker 使用，先切回 base 再覆盖")
+            shutil.rmtree(d)
+        os.replace(tmp, d)
+    finally:
+        if os.path.exists(tmp):
+            shutil.rmtree(tmp, ignore_errors=True)
+    return {"ok": True, "id": adapter_id, "base": "voxcpm2",
+            "size": len(data), "sha256": sha}
+
+
+@app.delete("/api/lora/{adapter_id}", dependencies=[Depends(require_admin)])
+def lora_delete(adapter_id: str):
+    d = _lora_dir(adapter_id)
+    if not os.path.isdir(d):
+        raise HTTPException(404, "adapter 不存在")
+    for w in _alive_workers("voxcpm2"):
+        try:
+            h = requests.get(_url(w["port"], "/health"), timeout=5).json()
         except Exception:
             continue
-    return {"ok": True, "adapters": []}
+        if h.get("adapter") == adapter_id:
+            raise HTTPException(409, "adapter 正被 worker 使用，先切回 base 再删除")
+    shutil.rmtree(d)
+    return {"ok": True}
 
 
 @app.post("/api/drain", dependencies=[Depends(require_admin)])
