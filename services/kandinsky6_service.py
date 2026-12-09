@@ -103,11 +103,15 @@ def _generate(job_id, req):
             w, h = [int(x) for x in req.size.lower().split("x")]
         except Exception:
             raise ValueError("size 必须是 宽x高")
+        if not (256 <= w <= 1024 and 256 <= h <= 1024):
+            raise ValueError("宽高需在 256~1024")
         if w % 16 or h % 16:
             raise ValueError("宽高必须是 16 的倍数")
         secs = max(1.0, min(5.0, float(req.seconds or 5)))
         # 帧数需满足 1 + k*4
         frames = 1 + max(4, int(round((secs * 24) / 4)) * 4)
+        if w * h * frames > 400_000_000:
+            raise ValueError("分辨率×帧数过大")
         _set(job_id, progress=10)
         gen = None
         if req.seed is not None:
@@ -168,6 +172,11 @@ def video_status(job_id: str):
     if not job:
         raise HTTPException(404, "任务不存在")
     job.pop("t0", None)
+    job.pop("file", None)          # 不暴露服务器绝对路径
+    err = job.get("error") or ""
+    if err:
+        job["error"] = (err.replace(OUT_DIR, "<out>")
+                           .replace(MODEL_DIR, "<model>"))[:300]
     return job
 
 
@@ -198,7 +207,7 @@ def video_delete(job_id: str):
 def main():
     import argparse
     ap = argparse.ArgumentParser()
-    ap.add_argument("--host", default="0.0.0.0")
+    ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=5574)
     a = ap.parse_args()
     uvicorn.run(app, host=a.host, port=a.port, log_level="info")

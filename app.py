@@ -47,7 +47,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.26.0"         # ImageHub 版本号（1.26.0：接入 Kandinsky 6 Lite 视频引擎）
+APP_VERSION = "1.26.1"         # ImageHub 版本号（1.26.1：Kandinsky 6 边界与回环加固）
 APP_BUILD = "2026-12-10"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -2044,7 +2044,9 @@ def start_service(svc_key, timeout=600):
     if svc.get("cmd"):
         cmd = list(svc["cmd"])
     else:
-        cmd = [PY_BIN, "-m", "uvicorn", svc["app"], "--host", "0.0.0.0",
+        # k6 只给 BFF 用，绑回环；其余直连服务保持 0.0.0.0
+        _host = "127.0.0.1" if svc_key == "k6" else "0.0.0.0"
+        cmd = [PY_BIN, "-m", "uvicorn", svc["app"], "--host", _host,
                "--port", str(svc["port"])]
     if svc_key == "h3" and "--backend" in cmd and _img_gpus:
         # sd.cpp 后端分配跟随设置：单卡全部 CUDA0，双卡 DiT=CUDA0 / LLM+VAE=CUDA1
@@ -3502,7 +3504,9 @@ def _video_worker_http(job_id, req, svc_key):
                     port = SERVICES[svc_key]["port"]
                     payload = {"prompt": req.prompt, "size": req.size,
                                "audio": req.audio}
-                    if req.frames:
+                    if svc_key == "k6":
+                        payload["seconds"] = float(req.seconds)
+                    elif req.frames:
                         payload["frames"] = int(req.frames)
                     else:
                         payload["seconds"] = float(req.seconds)
@@ -3739,6 +3743,8 @@ def api_video_generations(req: VideoReq, request: Request):
     secs = frames_est / 24.0 if req.frames is not None else float(req.seconds)
     if not (1 <= secs <= 15) and (vmodel == "raylight" or req.frames is None):
         raise HTTPException(400, "seconds 需在 1~15")
+    if vmodel == "k6" and req.frames is not None:
+        raise HTTPException(400, "Kandinsky 6 只支持 seconds，不支持 frames")
     if vmodel == "k6" and not (1 <= secs <= 5):
         raise HTTPException(400, "Kandinsky 6 支持 1~5 秒")
     if w * h * max(1, frames_est) > 400_000_000:
