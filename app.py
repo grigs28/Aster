@@ -47,7 +47,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.23.12"        # ImageHub 版本号（1.23.12：Docker 状态接口加管理员校验）
+APP_VERSION = "1.24.0"         # ImageHub 版本号（1.24.0：VID 运行 GPU 调度与 Docker 选卡）
 APP_BUILD = "2026-12-10"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -147,7 +147,7 @@ ASR_CFG_MODELS = ("qwen3-asr-1.7b", "paraformer-zh", "sensevoice-small",
 ASR_PER_CARD_MAX = {"qwen3-asr-1.7b": 4, "paraformer-zh": 16,
                     "sensevoice-small": 16, "whisper-large-v3-turbo": 10,
                     "granite-speech-4.1-2b": 4}
-IMG_MODELS = ("qwen", "zimage", "moss", "edit", "h3", "h3t", "h3v")
+IMG_MODELS = ("qwen", "zimage", "moss", "edit", "h3", "h3t", "h3v", "h3ray")
 
 
 def _load_settings():
@@ -364,6 +364,10 @@ def _clean_img_models(raw):
             if g in allowed and g not in gpus:
                 gpus.append(g)
         if gpus:
+            if m == "h3v" and len(gpus) != 1:
+                raise HTTPException(400, "Tela 视频必须是 1 张 GPU")
+            if m == "h3ray" and len(gpus) != 2:
+                raise HTTPException(400, "Raylight 双卡必须是正好 2 张 GPU")
             try:
                 workers = int((cfg or {}).get("workers") or 1)
             except (TypeError, ValueError):
@@ -1982,6 +1986,12 @@ def start_service(svc_key, timeout=600):
             env["TELA_GPU"] = str(_img_gpus[0])
         else:
             env["TELA_GPU"] = "1" if svc_key in ("h3t", "h3v") else "0"
+    if svc_key == "h3ray":
+        # Raylight 容器用 RAYLIGHT_GPUS 选卡；必须两张，容器内编号仍是 0,1
+        if _img_gpus and len(_img_gpus) >= 2:
+            env["RAYLIGHT_GPUS"] = ",".join(str(g) for g in _img_gpus[:2])
+        else:
+            env["RAYLIGHT_GPUS"] = "0,1"
     if _img_gpus:
         env["CUDA_VISIBLE_DEVICES"] = ",".join(str(g) for g in _img_gpus)
         if len(_img_gpus) < 2:

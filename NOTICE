@@ -1,5 +1,12 @@
 ImageHub
 
+2026-12-10  v1.24.0 VID 运行 GPU 调度：
+- 运行设置新增「VID 运行」区，Tela FL2VA 与 Raylight 按 IMG/TTS/ASR 同款表格配置；
+- Docker 支持选卡：TELA_GPU / RAYLIGHT_GPUS 按设置注入容器；
+- Tela 必须选 1 张卡；Raylight 双卡单实例必须选正好 2 张（偶数）；
+- worker 固定 1、并发 1（Raylight 一个进程占两张卡）；
+- 保存前后端双重校验卡数；操作列提供预热/停止；
+- GPU 调度表按实际配置显示 Tela/Raylight 的 GPU。
 2026-12-10  v1.23.12 Docker 状态接口加管理员校验：
 - GET /api/docker/status 需要管理员（与 start/stop 一致）；
 - 非管理员访问返回 403，调度表 Docker 列显示为空。

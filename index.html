@@ -2050,6 +2050,9 @@ async function loadGpuSched(cfg){
   const vidState = (svc) => loaded === svc ? (busy ? "生成中" : "已加载")
     : (switching && st.target === svc ? "切换中" : "未加载");
   const telaGpu = ((im.h3v && im.h3v.gpus) || [1])[0];
+  const rayGpus = (im.h3ray && im.h3ray.gpus && im.h3ray.gpus.length === 2)
+    ? im.h3ray.gpus : [0, 1];
+  const rayLabel = rayGpus.map(g => "GPU" + g).join(" + ");
 
   const dockerCell = (svc) => {
     const info = docker[svc];
@@ -2074,7 +2077,7 @@ async function loadGpuSched(cfg){
     ["VID", "Tela FL2VA（单卡）", "GPU" + telaGpu, "1", vidState("h3v"),
      dockerCell("h3v"),
      "与 IMG / TTS / ASR 互斥；与 Raylight 串行"],
-    ["VID", "Raylight（双卡）", "GPU0 + GPU1", "1", vidState("h3ray"),
+    ["VID", "Raylight（双卡）", rayLabel, "1", vidState("h3ray"),
      dockerCell("h3ray"),
      "与 IMG / TTS / ASR 互斥；占两张卡，与 Tela 串行"],
     ["TTS", "语音合成 worker", gpuSet(tm), "按配置", ttsState,
@@ -2127,6 +2130,8 @@ function renderModelTable(d){
   if(!tb) return;
   const gpuCells = (grp, m, sel) => gpuIdxs.map(i =>
     `<td style="text-align:center;padding:6px 8px"><input type="checkbox" class="mGpu" data-grp="${grp}" data-model="${m}" data-gpu="${i}" ${sel.includes(Number(i)) ? "checked" : ""}${(grp === "tts" || grp === "asr") ? ' onchange="ttsConcRefresh(this)"' : ""}></td>`).join("");
+  const gpuCellsVid = (m, sel, max) => gpuIdxs.map(i =>
+    `<td style="text-align:center;padding:6px 8px"><input type="checkbox" class="mGpu" data-grp="img" data-model="${m}" data-gpu="${i}" ${sel.includes(Number(i)) ? "checked" : ""} onchange="vidGpuLimit(this, ${max})"></td>`).join("");
   const imgRows = [
     ["qwen", "qwen", 2, "Qwen-Image 2.1 Turbo：双卡 split，单实例约 18GB。建议勾 2 张卡；1536/2048 依赖 VAE tiling。"],
     ["zimage", "zimage", 1, "Z-Image Turbo：单卡运行，轻量快速。"],
@@ -2212,6 +2217,32 @@ function renderModelTable(d){
       <td style="text-align:center"><input type="radio" name="imgFallback" value="${m}" ${(d.img_fallback || '') === m ? "checked" : ""}></td>
       <td style="text-align:center"><button class="mini" onclick="preloadModel('${m}')">预热</button></td>
       <td style="text-align:center;color:var(--muted)">—</td>
+      <td style="text-align:center"><span data-tip="${tip}" style="color:#a9b3c6">ⓘ</span></td></tr>`;
+  }
+  html += `<tr><td colspan="${gpuIdxs.length + 9}" style="border-top:2px solid #3a4560;padding:0"></td></tr>`;
+  // ===== VID 运行（Docker 视频引擎）=====
+  html += `<tr style="background:#1a2233"><td colspan="${gpuIdxs.length + 9}" style="padding:6px 10px;font-weight:600">VID 运行
+    <span data-tip="视频引擎的 GPU 由这里决定，保存后下次启动容器生效。Tela 单卡只能选 1 张；Raylight 双卡单实例必须选正好 2 张（偶数）。两者 worker 固定 1、并发 1：Raylight 一个进程同时占两张卡。与 IMG/TTS/ASR 四类互斥。" style="font-weight:400;color:#a9b3c6;font-size:13px;margin-left:8px;cursor:help">ⓘ 说明</span></td></tr>`;
+  const vidRows = [
+    ["h3v", "Tela FL2VA", 1, "Tela 视频（INT4）：单卡，只能选 1 张；worker 固定 1。"],
+    ["h3ray", "Raylight", 2, "Raylight 双卡 USP：必须选正好 2 张卡（偶数）；一个进程占两张卡，worker 固定 1。"],
+  ];
+  for(const [m, name, need, tip] of vidRows){
+    const cfg = im[m] || {};
+    const sel = (cfg.gpus && cfg.gpus.length) ? cfg.gpus.map(Number) : (need === 2 ? [0,1] : [1]);
+    html += `<tr data-grp="img" data-vid="1" data-model="${m}" style="border-top:1px solid #2d3445">
+      <td style="text-align:center"><input type="checkbox" class="mEn" data-grp="img" data-model="${m}" ${(d.model_enabled || {})[m] !== false ? "checked" : ""}></td>
+      <td style="padding:6px 10px">${name}<span style="margin-left:6px;padding:0 4px;border:1px solid #2f6f78;border-radius:3px;color:#7dd3fc;font-size:10px;font-weight:600;line-height:15px;vertical-align:1px">VID</span><input type="hidden" class="mConc" value="1"></td>
+      ${gpuCellsVid(m, sel, need)}
+      <td style="text-align:center">${need}</td>
+      <td style="text-align:center"><input type="number" class="mWorker" min="1" max="1" value="1" readonly title="视频引擎为单实例；Raylight 一个进程占两张卡" style="width:52px"></td>
+      <td style="text-align:center">1</td>
+      <td style="text-align:center">—</td>
+      <td style="text-align:center">
+        <button class="mini" onclick="preloadModel('${m}')" title="启动并加载该引擎">预热</button>
+        <button class="mini" onclick="dockerSvc('${m}','stop')" title="停止 Docker 容器">停止</button>
+      </td>
+      <td style="text-align:center">—</td>
       <td style="text-align:center"><span data-tip="${tip}" style="color:#a9b3c6">ⓘ</span></td></tr>`;
   }
   html += `<tr><td colspan="${gpuIdxs.length + 9}" style="border-top:2px solid #3a4560;padding:0"></td></tr>`;
@@ -2313,6 +2344,32 @@ function ttsConcClamp(el){
   ttsConcRefresh(el);
 }
 
+// 视频引擎 GPU 勾选上限：Tela 1 张、Raylight 2 张（双卡单实例）
+function vidGpuLimit(cb, max){
+  const tr = cb && cb.closest ? cb.closest("tr") : null;
+  if(!tr) return;
+  const checked = [...tr.querySelectorAll(".mGpu:checked")];
+  if(checked.length > max){
+    for(const b of checked){
+      if(b !== cb){ b.checked = false; break; }
+    }
+  }
+}
+
+// 保存前校验：启用的视频引擎卡数必须正确（Raylight 双卡=偶数）
+function vidGpuConfigError(){
+  const rows = document.querySelectorAll("#modelTable tbody tr[data-vid='1']");
+  for(const tr of rows){
+    const m = tr.dataset.model;
+    const en = tr.querySelector(".mEn");
+    if(en && !en.checked) continue;
+    const n = tr.querySelectorAll(".mGpu:checked").length;
+    if(m === "h3ray" && n !== 2) return "Raylight 必须选择正好 2 张 GPU（双卡）";
+    if(m === "h3v" && n !== 1) return "Tela 视频必须选择 1 张 GPU";
+  }
+  return "";
+}
+
 async function preloadAsr(m){
   try{
     const r = await fetch("/api/asr/preload", {method:"POST",
@@ -2344,7 +2401,7 @@ async function preloadModel(m){
 }
 
 function preloadSelected(){
-  const rows = document.querySelectorAll("#modelTable tbody tr[data-grp='img']");
+  const rows = document.querySelectorAll("#modelTable tbody tr[data-grp='img']:not([data-vid])");
   const models = [];
   rows.forEach(tr => {
     const cb = tr.querySelector(".mEn");
@@ -2355,6 +2412,8 @@ function preloadSelected(){
 }
 
 async function saveSettings(){
+  const vidErr = vidGpuConfigError();
+  if(vidErr){ showToast(vidErr, "err"); return; }
   const imgModels = {}, ttsModels = {}, asrModels = {}, ttsGpuWorkers = {}, modelConcurrency = {};
   let qwenGpus = [];
   document.querySelectorAll("#modelTable tbody tr[data-grp='img']").forEach(tr => {
