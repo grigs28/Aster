@@ -566,6 +566,16 @@
             </div>
           </div>
         </div>
+        <div class="card" data-vid-card="k6" onclick="vidCardClick(this, event)">
+          <div class="cardhead">
+            <input type="checkbox" class="vid-sel" data-model="k6"
+                   onclick="event.stopPropagation();vidCardSync(this)">
+            <div>
+              <b>Kandinsky 6 Lite · 3B</b>
+              <span class="note">MIT · 单卡 · 5 秒 + 44kHz 音频 · 首次加载约 1~2 分钟</span>
+            </div>
+          </div>
+        </div>
       </div>
     </div>
 
@@ -4167,7 +4177,8 @@ async function deleteVideo(id){
     showToast("删除失败：" + e.message, "err");
   }
 }
-const VID_LABEL = {tela:"Tela INT4 · 单卡", raylight:"Raylight INT8 · 双卡"};
+const VID_LABEL = {tela:"Tela INT4 · 单卡", raylight:"Raylight INT8 · 双卡",
+                   k6:"Kandinsky 6 Lite · 3B"};
 
 function vidSelectedModels(){
   return [...document.querySelectorAll(".vid-sel:checked")].map(cb => cb.dataset.model);
@@ -4230,6 +4241,10 @@ async function runVideo(){
   if(!prompt){ showToast("请先填写视频提示词", "err"); return; }
   const models = vidSelectedModels();
   if(!models.length){ showToast("请先勾选至少一个引擎", "err"); return; }
+  if(models.includes("k6") && base.seconds > 5){
+    showToast("Kandinsky 6 只支持 1~5 秒，请调整时长", "err");
+    return;
+  }
   if(VID_RUN){ showToast("上一组视频仍在生成，请稍候", "err"); return; }
   const base = {
     prompt,

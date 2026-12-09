@@ -1,5 +1,11 @@
 ImageHub
 
+2026-12-10  v1.26.0 接入 Kandinsky 6 Lite 视频引擎：
+- 新增 services/kandinsky6_service.py（diffusers 0.43，3B 蒸馏 10 步，MIT）；
+- 单卡 + CPU offload，480×864 / 5 秒 / 44kHz 同步音频；
+- SERVICES/MODELS 注册 k6（:5574），视频 worker 复用 Tela 异步 HTTP 流程；
+- 视频页新增 Kandinsky 6 Lite 引擎卡片，支持与 Tela/Raylight 对比；
+- API model 增加 k6，时长限制 1~5 秒。
 2026-12-10  v1.25.2 ASR 进程跟踪加固：
 - 停 worker / 存活检查改为遍历「跟踪表 ∪ 当前池端口」，设置变更后的旧 worker 也能清理；
 - 跟踪表按对象身份删除，避免误删同 key 的新进程；

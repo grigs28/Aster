@@ -47,7 +47,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.25.2"         # ImageHub 版本号（1.25.2：ASR 进程跟踪与 settings 原子写）
+APP_VERSION = "1.26.0"         # ImageHub 版本号（1.26.0：接入 Kandinsky 6 Lite 视频引擎）
 APP_BUILD = "2026-12-10"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -782,6 +782,14 @@ SERVICES = {
                   "/opt/raylight-models/vae/minimax_h3_video_vae_fp16.safetensors",
                   "/opt/raylight-models/vae/minimax_h3_audio_vae_fp32.safetensors"],
     },
+    "k6": {
+        "port": 5574, "cwd": BASE_DIR,
+        "app": "services.kandinsky6_service:app",
+        "health_path": "/health",
+        "env": {"KANDINSKY_MODEL_DIR": "/opt/kandinsky6-lite",
+                "CUDA_VISIBLE_DEVICES": "1"},
+        "needs": ["/opt/kandinsky6-lite/model_index.json"],
+    },
 }
 
 def _model_ready(model_key):
@@ -814,6 +822,10 @@ MODELS = {
               "size": (768, 1024), "max_size": 2048, "warm": (768, 1024),
               "note": "Raylight 双卡 USP，ComfyUI 后端",
               "gpus": "GPU0+GPU1", "hidden": True, "direct_only": True},
+    "k6": {"name": "k6", "svc": "k6", "label": "Kandinsky 6 Lite",
+           "size": (480, 864), "max_size": 1024, "warm": (480, 864),
+           "note": "Kandinsky 6.0 Lite 3B（MIT），10 步蒸馏，5 秒 + 44kHz 音频",
+           "gpus": "GPU1 · 单卡", "hidden": True, "direct_only": True},
     "qwen": {"name": "qwen", "svc": "qwen", "label": "Qwen-Image-2.1-Turbo",
              "size": (1024, 1024), "max_size": 2048, "warm": (640, 640),
              "note": "Elo1047，8步，中文排版强",
@@ -3469,18 +3481,25 @@ def _video_worker(job_id, req):
         _vmodel = (_VIDEO_JOBS.get(job_id) or {}).get("model", "tela")
     if _vmodel == "raylight":
         return _video_worker_raylight(job_id, req)
+    if _vmodel == "k6":
+        return _video_worker_http(job_id, req, "k6")
+    return _video_worker_http(job_id, req, "h3v")
+
+
+def _video_worker_http(job_id, req, svc_key):
+    """Tela / Kandinsky 共用的异步 HTTP 视频接口。"""
     t0 = time.time()
     try:
-        if not _model_enabled("h3v"):
-            raise RuntimeError("模型 h3v 已禁用")
-        if not _model_ready("h3v"):
-            raise RuntimeError("h3v 模型未就绪")
-        with _admit(_target_for("h3v", "direct")):
+        if not _model_enabled(svc_key):
+            raise RuntimeError(f"模型 {svc_key} 已禁用")
+        if not _model_ready(svc_key):
+            raise RuntimeError(f"{svc_key} 模型未就绪")
+        with _admit(_target_for(svc_key, "direct")):
             with _image_session():
                 _stop_comfy()
-                acquire_model("h3v")
+                acquire_model(svc_key)
                 try:
-                    port = SERVICES["h3v"]["port"]
+                    port = SERVICES[svc_key]["port"]
                     payload = {"prompt": req.prompt, "size": req.size,
                                "audio": req.audio}
                     if req.frames:
@@ -3493,7 +3512,7 @@ def _video_worker(job_id, req):
                                   payload, timeout=120)
                     vid = r.get("id")
                     if not vid:
-                        raise RuntimeError("Tela 未返回视频任务 ID")
+                        raise RuntimeError("视频服务未返回任务 ID")
                     _video_set(job_id, status="running", tela_id=vid,
                                progress=0)
                     deadline = time.time() + 1800
@@ -3510,9 +3529,9 @@ def _video_worker(job_id, req):
                         if status == "completed":
                             break
                         if status == "failed":
-                            err = st.get("error") or {}
-                            raise RuntimeError(
-                                err.get("message") or "视频生成失败")
+                            err = st.get("error")
+                            msg = err.get("message") if isinstance(err, dict) else err
+                            raise RuntimeError(msg or "视频生成失败")
                     else:
                         raise RuntimeError("视频生成超时（1800s）")
                     with _VIDEO_JOBS_LOCK:
@@ -3687,9 +3706,9 @@ def api_video_generations(req: VideoReq, request: Request):
     if clen > 65536:
         raise HTTPException(413, "请求体过大")
     vmodel = (req.model or "tela").strip().lower()
-    if vmodel not in ("tela", "raylight"):
-        raise HTTPException(400, "model 只能是 tela/raylight")
-    svc_key = "h3v" if vmodel == "tela" else "h3ray"
+    if vmodel not in ("tela", "raylight", "k6"):
+        raise HTTPException(400, "model 只能是 tela/raylight/k6")
+    svc_key = {"tela": "h3v", "raylight": "h3ray", "k6": "k6"}[vmodel]
     if not _model_enabled(svc_key):
         raise HTTPException(403, f"模型 {svc_key} 已禁用")
     if not _model_ready(svc_key):
@@ -3720,6 +3739,8 @@ def api_video_generations(req: VideoReq, request: Request):
     secs = frames_est / 24.0 if req.frames is not None else float(req.seconds)
     if not (1 <= secs <= 15) and (vmodel == "raylight" or req.frames is None):
         raise HTTPException(400, "seconds 需在 1~15")
+    if vmodel == "k6" and not (1 <= secs <= 5):
+        raise HTTPException(400, "Kandinsky 6 支持 1~5 秒")
     if w * h * max(1, frames_est) > 400_000_000:
         raise HTTPException(400, "分辨率×帧数过大")
     audio = (req.audio or "generate").lower()
