@@ -1,5 +1,10 @@
 ImageHub
 
+2026-12-10  v1.23.1 ASR 入库开关：
+- API 入库开关增加 ASR，默认开；
+- /v1/audio/transcriptions 结果写入 asr_results；
+- 关闭后只返回转写，不写库；
+- 新增 GET /api/asr/history。
 2026-12-10  v1.23.0 API 入库开关与库批量操作：
 - 设置页 IMG 运行行右侧新增 API 入库开关：图片/视频/语音，默认开；
 - 关闭后 API 内容仍返回但不入库，临时文件 24h 后清理；

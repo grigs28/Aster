@@ -1959,6 +1959,7 @@ function renderModelTable(d){
       <label class="small" style="flex-direction:row;align-items:center;gap:5px"><input type="checkbox" id="apiStoreImage" ${as.image !== false ? "checked" : ""}> 图片</label>
       <label class="small" style="flex-direction:row;align-items:center;gap:5px"><input type="checkbox" id="apiStoreVideo" ${as.video !== false ? "checked" : ""}> 视频</label>
       <label class="small" style="flex-direction:row;align-items:center;gap:5px"><input type="checkbox" id="apiStoreVoice" ${as.voice !== false ? "checked" : ""}> 语音</label>
+      <label class="small" style="flex-direction:row;align-items:center;gap:5px"><input type="checkbox" id="apiStoreAsr" ${as.asr !== false ? "checked" : ""}> ASR</label>
     </span>
   </td></tr>`;
   for(const [m, name, need, tip] of imgRows){
@@ -2208,7 +2209,8 @@ async function saveSettings(){
     api_store: {
       image: !!(document.getElementById("apiStoreImage") || {}).checked,
       video: !!(document.getElementById("apiStoreVideo") || {}).checked,
-      voice: !!(document.getElementById("apiStoreVoice") || {}).checked
+      voice: !!(document.getElementById("apiStoreVoice") || {}).checked,
+      asr: !!(document.getElementById("apiStoreAsr") || {}).checked
     }
   };
   document.getElementById("setStatus").textContent = "保存中…";

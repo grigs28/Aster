@@ -46,7 +46,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.23.0"         # ImageHub 版本号（1.23.0：API 入库开关与库批量操作）
+APP_VERSION = "1.23.1"         # ImageHub 版本号（1.23.1：ASR 入库开关）
 APP_BUILD = "2026-12-09"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -125,7 +125,8 @@ _DEF_SETTINGS = {"backend": "direct", "gate": False, "clocks": False,
                  "asr_models": {},
                  "asr_idle_ttl_s": 300, "asr_fallback": "paraformer-zh",
                  "tts_fallback": "", "img_fallback": "",
-                 "api_store": {"image": True, "video": True, "voice": True},
+                 "api_store": {"image": True, "video": True, "voice": True,
+                               "asr": True},
                  "api_temp_ttl_h": 24}
 
 TTS_MULTI_MODELS = ("cosyvoice3", "indextts2", "indextts2-5", "breeze-tts",
@@ -847,6 +848,10 @@ def _ensure_schema():
                 language TEXT, speaker TEXT, instruct TEXT, file TEXT,
                 duration REAL, elapsed REAL, size INTEGER,
                 status TEXT DEFAULT 'ok', error TEXT)""")
+            conn.execute("""CREATE TABLE IF NOT EXISTS asr_results(
+                id TEXT PRIMARY KEY, created REAL NOT NULL, model TEXT,
+                language TEXT, text TEXT, chars INTEGER,
+                duration REAL, elapsed REAL, rtf REAL)""")
             conn.execute("PRAGMA journal_mode=WAL")
             try:
                 conn.execute("ALTER TABLE jobs ADD COLUMN status TEXT DEFAULT 'done'")
@@ -4414,7 +4419,7 @@ def api_set_settings(req: SettingsReq, request: Request):
         _settings["img_fallback"] = fb if fb in IMG_MODELS else ""
     if req.api_store is not None:
         cur = dict(_settings.get("api_store") or {})
-        for k in ("image", "video", "voice"):
+        for k in ("image", "video", "voice", "asr"):
             if k in (req.api_store or {}):
                 cur[k] = bool(req.api_store[k])
         _settings["api_store"] = cur
@@ -6288,7 +6293,51 @@ async def v1_audio_transcriptions(
         except Exception:
             logger.warning("ASR 网关不可达", exc_info=True)
             raise HTTPException(503, "ASR 网关不可达")
+        if _api_store("asr"):
+            try:
+                text = ""
+                meta = {}
+                if mt == "application/json":
+                    meta = json.loads(out.decode("utf-8"))
+                    text = str(meta.get("text") or "")
+                else:
+                    text = out.decode("utf-8", "ignore")
+                conn = db()
+                try:
+                    conn.execute(
+                        "INSERT INTO asr_results(id,created,model,language,text,chars,"
+                        "duration,elapsed,rtf) VALUES(?,?,?,?,?,?,?,?,?)",
+                        (uuid.uuid4().hex, time.time(), model, language or "auto",
+                         text, len(text), meta.get("duration"),
+                         meta.get("elapsed"), meta.get("rtf")))
+                    conn.commit()
+                finally:
+                    conn.close()
+            except Exception:
+                logger.warning("ASR 结果入库失败", exc_info=True)
         return Response(content=out, media_type=mt)
+
+
+@app.get("/api/asr/history")
+def api_asr_history(request: Request, limit: int = 20, offset: int = 0,
+                    apikey: Optional[str] = None):
+    if not _tts_authed(apikey, request):
+        raise HTTPException(401, "需要登录或 API Key")
+    limit = max(1, min(int(limit), 100))
+    offset = max(0, int(offset))
+    conn = db(readonly=True)
+    try:
+        total = conn.execute("SELECT COUNT(*) FROM asr_results").fetchone()[0]
+        rows = conn.execute(
+            "SELECT id,created,model,language,text,chars,duration,elapsed,rtf "
+            "FROM asr_results ORDER BY created DESC LIMIT ? OFFSET ?",
+            (limit, offset)).fetchall()
+    finally:
+        conn.close()
+    keys = ["id", "created", "model", "language", "text", "chars",
+            "duration", "elapsed", "rtf"]
+    return {"rows": [dict(zip(keys, r)) for r in rows], "total": total,
+            "limit": limit, "offset": offset}
 
 
 @app.get("/api/tts/history")
