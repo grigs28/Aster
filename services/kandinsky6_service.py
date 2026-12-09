@@ -9,6 +9,8 @@
   /opt/conda3/envs/imagegen/bin/python -m uvicorn services.kandinsky6_service:app \
     --host 127.0.0.1 --port 5574
 """
+import hashlib
+import hmac
 import os
 import threading
 import time
@@ -86,9 +88,13 @@ class VideoReq(BaseModel):
 
 @app.get("/health")
 def health():
+    # 用 HMAC 证明持有令牌；未配置令牌时返回空串（仅回环依赖）
+    sig = (hmac.new(TOKEN.encode(), b"k6-health", hashlib.sha256).hexdigest()
+           if TOKEN else "")
     return {"ok": True, "ready": _state["ready"],
             "model": "kandinsky6-lite", "mem": _mem(),
-            "load_s": _state["load_s"], "error": _state["error"]}
+            "load_s": _state["load_s"], "error": _state["error"],
+            "auth": sig}
 
 
 @app.post("/load")

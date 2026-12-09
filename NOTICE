@@ -1,5 +1,9 @@
 ImageHub
 
+2026-12-10  v1.26.7 k6 身份改用令牌 HMAC 校验：
+- /health 返回令牌 HMAC，BFF 复用/接管/健康快照都要求 HMAC 正确；
+- 不再信任 pidfile 与 argv 子串；非可信实例直接停止；
+- 令牌文件读取用 O_NOFOLLOW + fstat，校验普通文件/属主/0600/大小。
 2026-12-10  v1.26.6 修复 Kandinsky 音频张量判断：
 - 不再对 output.audio 做布尔判断（Tensor 多值报 ambiguous）；
 - 兼容 tensor/list 输出并按维度补 batch 维。

@@ -47,7 +47,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.26.6"         # ImageHub 版本号（1.26.1：Kandinsky 6 边界与回环加固）
+APP_VERSION = "1.26.7"         # ImageHub 版本号（1.26.1：Kandinsky 6 边界与回环加固）
 APP_BUILD = "2026-12-10"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -63,21 +63,29 @@ os.makedirs(RUN_DIR, exist_ok=True)
 
 
 def _k6_token():
-    """k6 内部令牌：持久化到 run/k6_token（仅本人、0600）。
+    """k6 内部令牌：持久化到 run/k6_token（仅本人、0600、普通文件）。
 
-    文件已存在但属主/权限不对时视为不安全，删除后重建，避免被预置。
+    读取时用 O_NOFOLLOW + fstat 校验实际打开的 fd；不安全的文件删除重建。
     """
     path = os.path.join(RUN_DIR, "k6_token")
 
     def _safe_read():
+        import stat
         try:
-            st = os.stat(path)
-            if st.st_uid != os.getuid() or (st.st_mode & 0o777) != 0o600:
-                return None
-            with open(path, encoding="utf-8") as f:
-                return f.read().strip() or None
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
         except OSError:
             return None
+        try:
+            st = os.fstat(fd)
+            if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid()
+                    or (st.st_mode & 0o777) != 0o600 or st.st_size > 128):
+                return None
+            data = os.read(fd, 128)
+            return data.decode("utf-8").strip() or None
+        except (OSError, UnicodeDecodeError):
+            return None
+        finally:
+            os.close(fd)
 
     tok = _safe_read()
     if tok:
@@ -118,16 +126,34 @@ def _k6_loopback_ok(port=5574):
                for x in lines)
 
 
+def _k6_health_sig():
+    import hashlib
+    import hmac
+    return hmac.new(K6_TOKEN.encode(), b"k6-health",
+                    hashlib.sha256).hexdigest()
+
+
+def _k6_health_ok(port=5574):
+    """/health 必须带正确 HMAC，证明对端持有内部令牌。"""
+    try:
+        with urllib.request.urlopen(
+                f"http://127.0.0.1:{port}/health", timeout=3) as r:
+            d = json.loads(r.read())
+        return bool(d.get("ok") and d.get("auth") == _k6_health_sig())
+    except Exception:
+        return False
+
+
 def _k6_verify_or_stop(svc_key, port):
-    """k6 启动/复用后确认只监听回环，否则停掉并失败。"""
+    """k6 启动/复用后确认：只监听回环且健康接口持有正确令牌。"""
     if svc_key != "k6":
         return True
-    if _k6_loopback_ok(port):
+    if _k6_loopback_ok(port) and _k6_health_ok(port):
         return True
-    logger.warning("k6 监听在非回环地址，停止实例")
+    logger.warning("k6 监听/令牌校验失败，停止实例")
     stop_service(svc_key)
     _svc_health_set(svc_key, False)
-    raise RuntimeError("k6 监听在非回环地址，已停止")
+    raise RuntimeError("k6 监听或令牌校验失败，已停止")
 
 
 K6_TOKEN = _k6_token()
@@ -768,6 +794,9 @@ def _health_refresh_once():
     for k in SERVICES:
         try:
             ok = svc_alive(k)
+            if ok and k == "k6":
+                ok = (_k6_loopback_ok(SERVICES[k]["port"])
+                      and _k6_health_ok(SERVICES[k]["port"]))
         except Exception:
             ok = False
         _svc_health_set(k, ok)
@@ -2088,13 +2117,11 @@ def start_service(svc_key, timeout=600):
         raise RuntimeError(f"服务 {svc_key} 尚未接入")
     if svc_alive(svc_key):
         if svc_key == "k6":
-            pid = _read_pid(svc_key)
-            # 只复用本 BFF 拉起、且只监听回环的实例；否则不向可疑对端发令牌
-            if (_k6_loopback_ok(svc["port"]) and pid
-                    and _pid_matches(pid, svc_key)):
+            # 只复用能同时通过回环与令牌 HMAC 校验的实例
+            if _k6_loopback_ok(svc["port"]) and _k6_health_ok(svc["port"]):
                 _svc_health_set(svc_key, True)
                 return True
-            logger.warning("k6 实例无法验证来源/回环，停止后重启")
+            logger.warning("k6 实例无法验证来源/令牌，停止后重启")
             stop_service(svc_key)
             if svc_alive(svc_key):
                 raise RuntimeError("k6 旧实例仍在监听，无法安全停止")
@@ -5009,13 +5036,11 @@ def _adopt_running_services():
     for k in SERVICES:
         try:
             if svc_alive(k):
-                if k == "k6":
-                    pid = _read_pid(k)
-                    if not (_k6_loopback_ok(SERVICES[k]["port"]) and pid
-                            and _pid_matches(pid, k)):
-                        logger.warning("k6 接管校验失败（来源/回环），停止实例")
-                        stop_service(k)
-                        continue
+                if k == "k6" and not (_k6_loopback_ok(SERVICES[k]["port"])
+                                      and _k6_health_ok(SERVICES[k]["port"])):
+                    logger.warning("k6 接管校验失败（回环/令牌），停止实例")
+                    stop_service(k)
+                    continue
                 with _cond:
                     _state["loaded"] = k
                 _svc_health_set(k, True)
