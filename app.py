@@ -47,7 +47,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.23.11"        # ImageHub 版本号（1.23.11：视频对比改用图片对比布局）
+APP_VERSION = "1.23.12"        # ImageHub 版本号（1.23.12：Docker 状态接口加管理员校验）
 APP_BUILD = "2026-12-10"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -4049,8 +4049,9 @@ def _docker_snapshot():
 
 
 @app.get("/api/docker/status")
-def api_docker_status():
+def api_docker_status(request: Request):
     """Docker 托管的模型服务容器状态（设置页 GPU 调度表用）。"""
+    _require_admin(request)
     return {"services": _docker_snapshot()}
 
 
