@@ -1,5 +1,9 @@
 ImageHub
 
+2026-12-10  v1.24.5 修正 Raylight 双卡挂载：
+- 重复 --gpus 只有最后一个生效，容器实际只看到 1 张卡；
+- 生成时报 GPU_SELECT outside visible range 0-0；
+- 改为单个 --gpus '"device=0,1"'（保留内层引号），容器可见 2 张卡。
 2026-12-10  v1.24.4 ASR 卸载时停止 worker：
 - 每个 ASR worker 即使模型卸载仍占约 4.7GB CUDA 上下文；
 - /api/unload 现在卸载模型后终止 worker 进程（SIGTERM→SIGKILL）；

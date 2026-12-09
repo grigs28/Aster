@@ -3,15 +3,14 @@
 set -u
 NAME="raylight-h3"
 GPU="${RAYLIGHT_GPUS:-0,1}"
-# Docker 28 不接受 --gpus "device=0,1"（会报 Count/DeviceIDs 冲突），
-# 拆成多个 --gpus device=N 才稳。
-GPU_ARGS=()
-IFS=',' read -ra _gpus <<< "$GPU"
-for g in "${_gpus[@]}"; do
-  g="${g// /}"
-  [ -n "$g" ] && GPU_ARGS+=(--gpus "device=$g")
-done
-[ ${#GPU_ARGS[@]} -eq 0 ] && GPU_ARGS=(--gpus "device=0" --gpus "device=1")
+# Docker 28 解析：单个 --gpus "device=0,1" 会报 Count/DeviceIDs 冲突；
+# 重复 --gpus 只有最后一个生效（容器只看到 1 张卡）。
+# 可靠写法是保留内层引号：--gpus '"device=0,1"'。
+if [[ "$GPU" == *,* ]]; then
+  GPU_SPEC="\"device=$GPU\""
+else
+  GPU_SPEC="device=$GPU"
+fi
 
 cleanup() {
   /usr/bin/docker rm -f "$NAME" >/dev/null 2>&1
@@ -19,7 +18,7 @@ cleanup() {
 trap 'cleanup; exit 0' TERM INT
 cleanup
 
-/usr/bin/docker run --rm --name "$NAME" "${GPU_ARGS[@]}" \
+/usr/bin/docker run --rm --name "$NAME" --gpus "$GPU_SPEC" \
   --shm-size=16g \
   -p 127.0.0.1:8190:8189 \
   -v /opt/raylight-models:/opt/comfy-raylight/models:ro \
