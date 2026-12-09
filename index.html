@@ -3695,6 +3695,14 @@ document.querySelectorAll(".nav a[data-page]").forEach(a=>{
 
 let VID_TIMER = null, VID_ID = null;
 
+function fmtTime(ts){
+  if(!ts) return "—";
+  const d = new Date(Number(ts) * 1000);
+  if(isNaN(d.getTime())) return "—";
+  const p = n => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
 function fillVideoTemplate(){
   const p = document.getElementById("vidPrompt");
   if(!p) return;
@@ -3731,6 +3739,7 @@ async function loadVideoLibrary(){
                src="${v.url}"></video>
         <div style="margin-top:8px;font-size:14px;color:#cfd6e6;line-height:1.5">${esc(v.prompt || "历史视频")}</div>
         <div class="sub" style="margin-top:6px">${esc(v.size || "")} · ${v.seconds || "?"}s · ${esc(v.audio || "")}</div>
+        <div class="sub" style="margin-top:4px">生成于 ${fmtTime(v.created)} · 耗时 ${v.duration ? v.duration + "s" : "—"}</div>
         <div class="row" style="margin-top:8px;gap:8px">
           <a class="mini" href="${v.url}" download>下载</a>
           <button class="mini" onclick="deleteVideo('${v.id}')">删除</button>
