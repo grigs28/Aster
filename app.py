@@ -783,8 +783,8 @@ SERVICES = {
                   "/opt/raylight-models/vae/minimax_h3_audio_vae_fp32.safetensors"],
     },
     "k6": {
-        "port": 5574, "cwd": BASE_DIR,
-        "app": "services.kandinsky6_service:app",
+        "port": 5574, "cwd": "/opt/kandinsky6-service",
+        "app": "kandinsky6_service:app",
         "health_path": "/health",
         "env": {"KANDINSKY_MODEL_DIR": "/opt/kandinsky6-lite",
                 "CUDA_VISIBLE_DEVICES": "1"},
