@@ -1,5 +1,12 @@
 ImageHub
 
+2026-12-09  v1.21.1 Tela H3-Image 对比模型：
+- 新增 h3t（MiniMax H3-Image / Tela INT4 单卡），原 h3（sd.cpp）保留；
+- Tela 通过 Docker 镜像 tela:0.5.18-ffmpeg 运行，wrapper 由 BFF 起停；
+- BFF 新增 tela 就绪探测（health.ready）与 sd.cpp 父进程退出后的端口宽限；
+- h3t 标记 direct_only，避免被全局 ComfyUI 后端误路由；
+- UI 模型卡片、对比、设置表和 API 文档加入 h3t；
+- API 别名：h3-tela / tela / minimax-h3-tela。
 2026-12-09  v1.21.0 Qwen3-TTS LoRA：
 - 网关 LORA_CAPABLE 增加 qwen3-tts，adapter 存 /opt/models/Qwen3-TTS-lora；
 - 上传支持 PEFT adapter_model.safetensors + adapter_config.json + speaker_embedding.safetensors + 可选 tts_config.json；

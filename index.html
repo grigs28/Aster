@@ -267,7 +267,7 @@
   <div class="panel" id="overview">
     <h2>ImageHub · 文生图 · 图片编辑 · 语音合成</h2>
     <div class="sub" style="line-height:1.8">
-      一个页面 + 一套 API，统一调度 <b>7 个开源图像模型</b>：MiniMax H3-Image、Qwen-Image-2.1（原版 / 无限制）、
+      一个页面 + 一套 API，统一调度 <b>8 个开源图像模型</b>：MiniMax H3-Image（sd.cpp / Tela 双引擎）、Qwen-Image-2.1（原版 / 无限制）、
       Z-Image-Turbo、MOSS-Image、FLUX.2 Klein、Nemotron-30B，外加 <b>Qwen-Image-Edit-2511</b> 做图片编辑；
       TTS 网关再管 <b>12 个语音模型</b>：Qwen3-TTS、CosyVoice3、IndexTTS2 / 2.5、Breeze、Fish S2 Pro、GPT-SoVITS、VoxCPM2、MOSS-TTS 系列。<br>
       网页端用于人工对比与调参；程序端直接调 <code>POST /v1/images/generations</code>（OpenAI 兼容）与
@@ -564,7 +564,7 @@
       <table class="api-table">
         <tr><th>参数</th><th>类型</th><th>必填</th><th>说明</th></tr>
         <tr><td>prompt</td><td>string</td><td>是</td><td>提示词</td></tr>
-        <tr><td>model</td><td>string</td><td>否</td><td><code>qwen</code>（默认）/ <code>h3</code> / <code>zimage</code> / <code>moss</code> / <code>flux2klein</code> / <code>nemotron</code> / <code>auto</code></td></tr>
+        <tr><td>model</td><td>string</td><td>否</td><td><code>qwen</code>（默认）/ <code>h3</code> / <code>h3t</code>（Tela）/ <code>zimage</code> / <code>moss</code> / <code>flux2klein</code> / <code>nemotron</code> / <code>auto</code></td></tr>
         <tr><td>size</td><td>string</td><td>否</td><td><code>宽x高</code>，不传用模型默认；单边上限 2048</td></tr>
         <tr><td>seed</td><td>int</td><td>否</td><td>随机种子，默认 42</td></tr>
         <tr><td>response_format</td><td>string</td><td>否</td><td><code>url</code>（默认，相对路径）/ <code>b64_json</code></td></tr>
@@ -1828,6 +1828,7 @@ function renderModelTable(d){
     ["moss", "moss", 2, "MOSS-Image SFT：双卡 split（MOSS_SPLIT=1）。"],
     ["edit", "edit", 2, "Qwen-Image-Edit：双卡 split（EDIT_MODE=split），图片编辑。"],
     ["h3", "h3", 1, "sd.cpp sd-server：单卡，与 ComfyUI 同端口（5568）互斥。"],
+    ["h3t", "h3t", 1, "Tela C++/CUDA INT4：GPU1 单卡，显存约 13G；用于与 sd.cpp h3 对比。"],
     ["flux2klein", "flux2klein", 0, "FLUX.2 Klein 4B：ComfyUI-only（GPU0/1），4 步蒸馏，速度最快，英文/写实强；预热=启动 ComfyUI。"],
     ["nemotron", "nemotron", 0, "Nemotron-30B-A3B：ComfyUI-only（GPU0/1），自回归 30B/3B W4A8，写实/长提示词强；预热=启动 ComfyUI。"],
   ];

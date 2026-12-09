@@ -45,7 +45,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.21.0"         # ImageHub 版本号（1.21.0：Qwen3-TTS LoRA）
+APP_VERSION = "1.21.1"         # ImageHub 版本号（1.21.1：Tela H3-Image 对比）
 APP_BUILD = "2026-12-09"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -634,6 +634,14 @@ SERVICES = {
                   "/opt/models/Unsloth/MiniMax-H3-GGUF/qwen3vl_32b_minimax_h3-Q4_K_M.gguf",
                   "/opt/models/MiniMax/MiniMax-H3-Image/vae/diffusion_pytorch_model.safetensors"],
     },
+    "h3t": {
+        "port": 5572, "cwd": BASE_DIR,
+        "cmd": [os.path.join(BASE_DIR, "tools", "tela_h3.sh")],
+        "health_path": "/health", "api": "tela",
+        "needs": ["/opt/tela-models/diffusion_models/minimax-h3-image-int4.safetensors",
+                  "/opt/tela-models/text_encoders/qwen3vl_32b_minimax_h3_int4.safetensors",
+                  "/opt/tela-models/vae/ostris_h3_image_vae_fp16.safetensors"],
+    },
 }
 
 def _model_ready(model_key):
@@ -654,6 +662,10 @@ MODELS = {
            "size": (1024, 1024), "max_size": 2048, "warm": (768, 768),
            "note": "sd.cpp GGUF UD-Q6，6步，中文文字最强",
            "gpus": "GPU2+GPU3 · DiT@2 编码器@3"},
+    "h3t": {"name": "h3t", "svc": "h3t", "label": "MiniMax H3-Image (Tela)",
+            "size": (1024, 1024), "max_size": 2048, "warm": (1024, 1024),
+            "note": "Tela INT4 W4A8，单卡，速度/显存优化；用于与 h3 对比",
+            "gpus": "GPU1 · 单卡", "direct_only": True},
     "qwen": {"name": "qwen", "svc": "qwen", "label": "Qwen-Image-2.1-Turbo",
              "size": (1024, 1024), "max_size": 2048, "warm": (640, 640),
              "note": "Elo1047，8步，中文排版强",
@@ -918,7 +930,15 @@ def svc_alive(svc_key, timeout=3):
     try:
         hp = svc.get("health_path", "/health")
         with urllib.request.urlopen(f"http://127.0.0.1:{svc['port']}{hp}", timeout=timeout) as r:
-            return r.status == 200
+            if r.status != 200:
+                return False
+            if svc.get("api") == "tela":
+                try:
+                    d = json.loads(r.read())
+                except Exception:
+                    return False
+                return bool(d.get("ok") and d.get("ready"))
+            return True
     except Exception:
         return False
 
@@ -1842,6 +1862,14 @@ def start_service(svc_key, timeout=600):
             logger.info(f"服务 {svc_key} 就绪（{time.time()-t0:.0f}s）")
             return True
         if p.poll() is not None:
+            # 有些服务（sd.cpp）加载后会 fork/退出父进程，端口随后才就绪；
+            # 退码 0 时再给子进程一点时间，能探活就按成功处理。
+            for _ in range(6):
+                time.sleep(2)
+                if svc_alive(svc_key):
+                    _svc_health_set(svc_key, True)
+                    logger.info(f"服务 {svc_key} 就绪（父进程已退出，端口可用）")
+                    return True
             _svc_health_set(svc_key, False)
             raise RuntimeError(f"服务 {svc_key} 启动失败，退出码 {p.returncode}，"
                                f"详见 /var/log/imagehub_{svc_key}.log")
@@ -2515,6 +2543,8 @@ def _run_model_impl(model_key, prompt, width, height, seed, backend=None):
     backend = backend or _settings.get("backend", "comfy")
     if spec.get("comfy_only"):
         backend = "comfy"
+    if spec.get("direct_only"):
+        backend = "direct"
     if backend == "comfy":
         try:
             logger.info(f"[comfy][{model_key}] prompt={prompt[:60]!r} size={w}x{h}")
@@ -2794,6 +2824,8 @@ def api_set_power(req: PowerReq, request: Request):
 # ==================== OpenAI 兼容接口 ====================
 MODEL_ALIASES = {
     "h3": "h3", "h3-image": "h3", "minimax-h3": "h3", "minimax_h3": "h3",
+    "h3t": "h3t", "h3-tela": "h3t", "tela": "h3t",
+    "h3t-image": "h3t", "minimax-h3-tela": "h3t",
     "qwen": "qwen", "qwen-image": "qwen", "qwen-image-2.1": "qwen",
     "qwen-image-2.1-turbo": "qwen",
     "zimage": "zimage", "z-image": "zimage", "z-image-turbo": "zimage",
