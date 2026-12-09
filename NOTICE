@@ -1,5 +1,9 @@
 ImageHub
 
+2026-12-10  v1.24.6 ASR 卸载竞态与进程校验加固：
+- worker /unload 在 active>0 时返回 409，不再卸掉正在转写的模型；
+- 网关卸载后复核 active，再决定是否停 worker；仍有在途请求返回 409；
+- 停进程前校验 /proc/<pid>/cmdline 含 asr_multi.workers 且 uid 一致，防 PID 复用误杀。
 2026-12-10  v1.24.5 修正 Raylight 双卡挂载：
 - 重复 --gpus 只有最后一个生效，容器实际只看到 1 张卡；
 - 生成时报 GPU_SELECT outside visible range 0-0；

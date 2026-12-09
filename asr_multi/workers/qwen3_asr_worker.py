@@ -139,6 +139,8 @@ def load():
 @app.post("/unload")
 def unload():
     with _lock:
+        if _active_count["n"] > 0:
+            raise HTTPException(409, "有在途请求，稍后再卸载")
         _state["model"] = None
         # 模型常带引用环，只置 None 不会立即释放；gc 后再 empty_cache
         import gc

@@ -216,19 +216,44 @@ def _unload_model(model):
         _last_used.pop(model, None)
 
 
+def _proc_owned(p):
+    """确认 pid 仍是本网关拉起的 ASR worker，避免 PID 复用误杀。"""
+    try:
+        with open(f"/proc/{p.pid}/cmdline", "rb") as f:
+            cmd = f.read().decode("utf-8", "ignore")
+        if "asr_multi.workers" not in cmd:
+            return False
+        return os.stat(f"/proc/{p.pid}").st_uid == os.getuid()
+    except OSError:
+        return False
+
+
 def _stop_workers(model):
     """显式卸载时连 worker 进程一起停：模型卸载后每个 worker 仍占约 4.7GB
-    CUDA 上下文，只有退出进程才能把显存还给图像/TTS。"""
+    CUDA 上下文，只有退出进程才能把显存还给图像/TTS。
+
+    只停 active=0 且 cmdline/uid 校验通过的进程；有在途请求的 worker
+    留在池里，由调用方稍后重试，绝不能 SIGKILL 正在转写的进程。
+    """
     import signal
-    procs = []
+    to_kill = []
     with _pool_lock:
         for w in _pool(model):
-            p = _procs.pop((model, w["port"]), None)
-            if p is not None:
-                procs.append(p)
-    for p in procs:
-        if p.poll() is not None:
-            continue
+            key = (model, w["port"])
+            p = _procs.get(key)
+            if p is None or p.poll() is not None:
+                _procs.pop(key, None)
+                continue
+            h = _health(w["port"], model) or {}
+            try:
+                if int(h.get("active") or 0) > 0:
+                    continue          # 在途转写，保留
+            except (TypeError, ValueError):
+                continue
+            _procs.pop(key, None)
+            if _proc_owned(p):
+                to_kill.append(p)
+    for p in to_kill:
         try:
             os.killpg(os.getpgid(p.pid), signal.SIGTERM)
         except Exception:
@@ -237,10 +262,10 @@ def _stop_workers(model):
             except Exception:
                 pass
     deadline = time.time() + 10
-    for p in procs:
+    for p in to_kill:
         while p.poll() is None and time.time() < deadline:
             time.sleep(0.2)
-        if p.poll() is None:
+        if p.poll() is None and _proc_owned(p):
             try:
                 os.killpg(os.getpgid(p.pid), signal.SIGKILL)
             except Exception:
@@ -439,7 +464,13 @@ def unload(req: dict | None = None, request: Request = None):
         raise HTTPException(409, f"{busy} 仍有在途转写，完成后再卸载")
     for m in targets:
         _unload_model(m)
-        _stop_workers(m)
+    # 卸载模型可能耗时数秒，期间可能有新请求进入；逐个复核后再停进程
+    still = [m for m in targets if _model_active(m) > 0]
+    for m in targets:
+        if m not in still:
+            _stop_workers(m)
+    if still:
+        raise HTTPException(409, f"{still} 仍有在途转写，暂未停止 worker")
     return {"ok": True}
 
 
