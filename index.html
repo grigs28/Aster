@@ -55,6 +55,20 @@
   .mini{font-size:16px;padding:4px 10px;border-radius:6px;border:1px solid var(--line);
         background:#202839;color:var(--text);cursor:pointer}
   .mini:hover{border-color:var(--accent)}
+  .vidcmp{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:14px;margin-top:14px}
+  .vidcard{background:var(--panel2);border:1px solid var(--line);border-radius:10px;
+           padding:12px;min-width:0;display:flex;flex-direction:column;gap:9px}
+  .vidcard.done{border-color:#2f6b4a}
+  .vidcard.fail{border-color:#6b2f2f}
+  .vidcard-head{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap}
+  .vidcard-head b{font-size:16px}
+  .vidcard-head .sub{margin-left:auto}
+  .vidcard .bar{height:8px;background:#10151f;border:1px solid var(--line);
+                border-radius:999px;overflow:hidden}
+  .vidcard .bar > i{display:block;height:100%;width:0;
+                    background:linear-gradient(90deg,#7aa2ff,#b98bff);transition:width .3s}
+  .vidcard video{display:none;width:100%;max-height:420px;object-fit:contain;
+                 border-radius:8px;background:#000}
   .tts-tab.on{border-color:var(--accent);color:var(--accent)}
   .apitab.on{border-color:var(--accent);color:var(--accent)}
   .modelchips{margin-left:auto;display:flex;gap:8px;align-items:center;font-size:14px;color:var(--text)}
@@ -516,10 +530,10 @@
 </div>
 <div class="page" data-page="video">
   <div class="panel" id="videoTool">
-    <h2>MiniMax H3 视频</h2>
+    <h2>MiniMax H3 视频对比</h2>
     <div class="sub" style="line-height:1.8">
-      Tela FL2VA INT4 · 文生视频 + 32kHz 立体声 · 单卡 3090。<br>
-      首次请求会启动视频服务并加载权重，约 10~20 秒；之后复用。
+      Tela FL2VA INT4（单卡 3090）与 Raylight INT8（双卡 3090）· 文生视频 + 32kHz 立体声。<br>
+      对比模式用同一提示词依次生成，左右并排比较画质与耗时；首次请求会加载权重，约 10~20 秒。
     </div>
     <label class="small" style="margin-top:12px">提示词
       <textarea id="vidPrompt" rows="4" placeholder="描述画面、人物、动作、台词和环境声；例如：A woman in a warm cafe looks at the camera and says: Welcome to our bookstore cafe."></textarea>
@@ -527,13 +541,20 @@
     <div class="row" style="margin-top:10px;gap:14px;flex-wrap:wrap;align-items:flex-end">
       <label class="small">尺寸
         <select id="vidSize">
-          <option value="736x1024" selected>736×1024 竖屏</option>
-          <option value="1024x736">1024×736 横屏</option>
-          <option value="1280x704">1280×704 横屏</option>
-          <option value="704x1280">704×1280 竖屏</option>
+          <option value="768x1024" selected>768×1024 竖屏 3:4</option>
+          <option value="1024x768">1024×768 横屏 4:3</option>
+          <option value="1344x768">1344×768 横屏 16:9</option>
+          <option value="768x1344">768×1344 竖屏 9:16</option>
+          <option value="768x768">768×768 方形</option>
         </select>
       </label>
-      <label class="small">视频引擎
+      <label class="small">模式
+        <select id="vidMode" onchange="vidModeChange()">
+          <option value="compare" selected>对比 Tela × Raylight</option>
+          <option value="single">单模型</option>
+        </select>
+      </label>
+      <label class="small" id="vidModelWrap" style="display:none">视频引擎
         <select id="vidModel">
           <option value="tela" selected>Tela 单卡</option>
           <option value="raylight">Raylight 双卡</option>
@@ -561,20 +582,16 @@
       <button class="mini" id="vidBtn" onclick="runVideo()">生成视频</button>
       <span id="vidStatus" class="sub"></span>
     </div>
-    <div style="margin-top:12px;height:10px;background:#10151f;border:1px solid var(--line);border-radius:999px;overflow:hidden">
-      <div id="vidBar" style="height:100%;width:0%;background:linear-gradient(90deg,#7aa2ff,#b98bff);transition:width .3s"></div>
-    </div>
-    <video id="vidPlayer" controls playsinline
-           style="display:none;width:100%;max-width:720px;margin-top:14px;border-radius:10px;background:#000"></video>
+    <div id="vidCmp" class="vidcmp"></div>
     <div id="vidMeta" class="sub" style="margin-top:8px"></div>
   </div>
   <div class="panel">
     <h2>说明</h2>
     <div class="sub" style="line-height:1.9">
+      · 对比模式按顺序执行：Tela 完成后自动跑 Raylight，两张卡会被先后占用，不能并行。<br>
+      · 参考耗时（3090）：3 秒 Tela 约 1 分钟、Raylight 约 2~3 分钟；15 秒 Tela 约 8 分钟，Raylight 更久。<br>
       · 视频任务占用 GPU，生成期间图像/TTS 会等待；完成后释放。<br>
-      · 时长和分辨率越大越慢；3090 上 3 秒约 30~60 秒，10 秒更长。<br>
-      · 音频由 H3 原生生成，包含台词、环境声和音乐；取消勾选则只出视频。<br>
-      · 首次使用前需准备 FL2VA INT4、video VAE、audio VAE 和 ffmpeg 镜像。
+      · 音频由 H3 原生生成，包含台词、环境声和音乐；取消勾选则只出视频。
     </div>
   </div>
 </div>
@@ -582,7 +599,7 @@
   <div class="panel">
     <h2>视频库</h2>
     <div class="sub" style="line-height:1.8">
-      所有已完成的 Tela 视频。任务完成会自动入库；历史 MP4 首次打开时自动补录。<br>
+      所有已完成的 Tela / Raylight 视频。任务完成会自动入库；历史 MP4 首次打开时自动补录。<br>
       可播放、下载、删除；删除会同时移除 MP4 和元数据。
     </div>
     <div class="row" style="margin-top:10px;gap:10px;align-items:center;flex-wrap:wrap">
@@ -3764,7 +3781,7 @@ document.querySelectorAll(".nav a[data-page]").forEach(a=>{
   switchPage(saved);
 })();
 
-let VID_TIMER = null, VID_ID = null;
+let VID_RUN = null;
 
 const VIDEO_3S_TEMPLATE = `integrated_multimodal_description: [Shot 1] 电影感写实，东方美学，中近景，一位身穿淡色汉服的少女站在江南雨巷，手持油纸伞，看向镜头，用清晰、靠前、干净而温柔的声音（S1）说：<d>[Chinese] 你好，欢迎来到江南。</d> 镜头缓慢小幅推进，85mm 镜头，浅景深，细雨在柔和逆光中落下，发丝和衣料纹理清晰。
 
@@ -3901,74 +3918,154 @@ async function deleteVideo(id){
     showToast("删除失败：" + e.message, "err");
   }
 }
+const VID_LABEL = {tela:"Tela INT4 · 单卡", raylight:"Raylight INT8 · 双卡"};
+
+function vidModeChange(){
+  const mode = (document.getElementById("vidMode") || {}).value || "compare";
+  const wrap = document.getElementById("vidModelWrap");
+  if(wrap) wrap.style.display = mode === "single" ? "" : "none";
+}
+
+function vidCardHtml(model){
+  return `<div class="vidcard" id="vidcard-${model}">
+    <div class="vidcard-head"><b>${esc(VID_LABEL[model] || model)}</b><span class="sub" id="vidst-${model}">等待中</span></div>
+    <div class="bar"><i id="vidbar-${model}"></i></div>
+    <video id="vidplay-${model}" controls playsinline preload="metadata"></video>
+    <div class="sub" id="vidmeta-${model}"></div>
+    <div class="row" id="vidacts-${model}" style="gap:8px;display:none">
+      <a class="mini" id="viddl-${model}" download>下载</a>
+    </div>
+  </div>`;
+}
+
+function vidSet(model, text, pct){
+  const s = document.getElementById("vidst-" + model);
+  if(s && text !== undefined) s.textContent = text;
+  const b = document.getElementById("vidbar-" + model);
+  if(b && pct !== undefined) b.style.width = Math.max(0, Math.min(100, pct)) + "%";
+}
+function vidMetaText(model, text){
+  const m = document.getElementById("vidmeta-" + model);
+  if(m) m.textContent = text || "";
+}
+function vidCardClass(model, cls){
+  const c = document.getElementById("vidcard-" + model);
+  if(c) c.classList.add(cls);
+}
+
 async function runVideo(){
   const prompt = (document.getElementById("vidPrompt").value || "").trim();
   const status = document.getElementById("vidStatus");
   const btn = document.getElementById("vidBtn");
-  const bar = document.getElementById("vidBar");
-  const player = document.getElementById("vidPlayer");
+  const cmp = document.getElementById("vidCmp");
   const meta = document.getElementById("vidMeta");
   if(!prompt){ showToast("请先填写视频提示词", "err"); return; }
-  btn.disabled = true; status.textContent = "提交中…"; bar.style.width = "0%";
-  player.style.display = "none"; player.removeAttribute("src"); meta.textContent = "";
+  const mode = (document.getElementById("vidMode") || {}).value || "compare";
+  const models = mode === "single"
+    ? [(document.getElementById("vidModel") || {}).value || "tela"]
+    : ["tela", "raylight"];
+  const base = {
+    prompt,
+    size: document.getElementById("vidSize").value,
+    seconds: Number(document.getElementById("vidSeconds").value),
+    audio: document.getElementById("vidAudio").checked ? "generate" : "none",
+  };
+  if(VID_RUN){ showToast("上一组视频仍在生成，请稍候", "err"); return; }
+  VID_RUN = {models, jobs:{}, base};
+  cmp.innerHTML = models.map(vidCardHtml).join("");
+  meta.textContent = "";
+  btn.disabled = true;
+  const t0 = Date.now();
+  let failed = 0;
+  for(let i = 0; i < models.length; i++){
+    const model = models[i];
+    if(i > 0) vidSet(model, "排队中");
+    status.textContent = models.length > 1
+      ? `对比 ${i + 1}/${models.length} · ${VID_LABEL[model] || model}`
+      : "提交中…";
+    const job = await vidSubmit(model, base);
+    if(!job){ failed++; continue; }
+    VID_RUN.jobs[model] = job.id;
+    const ok = await vidWatch(model, job.id);
+    if(!ok) failed++;
+  }
+  const secs = Math.round((Date.now() - t0) / 1000);
+  status.textContent = failed ? `完成（${failed} 个失败）· ${secs}s` : `全部完成 · ${secs}s`;
+  btn.disabled = false;
+  VID_RUN = null;
+}
+
+async function vidSubmit(model, base){
   try{
+    vidSet(model, "提交中…", 0);
     const r = await fetch("/api/video/generations", {
       method:"POST", headers:{"Content-Type":"application/json"},
-      body: JSON.stringify({
-        model: document.getElementById("vidModel").value || "tela",
-        prompt,
-        size: document.getElementById("vidSize").value,
-        seconds: Number(document.getElementById("vidSeconds").value),
-        audio: document.getElementById("vidAudio").checked ? "generate" : "none",
-      }),
+      body: JSON.stringify(Object.assign({}, base, {model})),
     });
     const raw = await r.text();
-    if(!r.ok) throw new Error(raw.slice(0,200));
+    if(!r.ok) throw new Error(raw.slice(0, 200));
     const job = JSON.parse(raw);
-    VID_ID = job.id;
-    status.textContent = "排队中…";
-    if(VID_TIMER) clearInterval(VID_TIMER);
-    VID_TIMER = setInterval(vidPoll, 2000);
+    vidSet(model, job.status === "running" ? "生成中 0%" : "排队中", 0);
+    return job;
   }catch(e){
-    btn.disabled = false; status.textContent = "失败";
+    vidSet(model, "提交失败");
+    vidMetaText(model, e.message);
+    vidCardClass(model, "fail");
     showToast("视频提交失败：" + e.message, "err");
+    return null;
   }
 }
-async function vidPoll(){
-  if(!VID_ID) return;
-  const status = document.getElementById("vidStatus");
-  const bar = document.getElementById("vidBar");
-  const player = document.getElementById("vidPlayer");
-  const meta = document.getElementById("vidMeta");
-  const btn = document.getElementById("vidBtn");
-  try{
-    const r = await fetch(`/api/video/jobs/${VID_ID}`);
-    const raw = await r.text();
-    if(!r.ok) throw new Error(raw.slice(0,200));
-    const j = JSON.parse(raw);
-    const p = Math.max(0, Math.min(100, Number(j.progress || 0)));
-    bar.style.width = p + "%";
-    if(j.status === "completed"){
-      if(VID_TIMER){ clearInterval(VID_TIMER); VID_TIMER = null; }
-      status.textContent = `完成 · ${j.duration || "?"}s`;
-      player.src = (j.url || `/api/video/jobs/${VID_ID}/content`) + "?t=" + Date.now();
-      player.style.display = "block";
-      meta.textContent = `${j.model || "tela"} · ${j.size} · ${j.audio === "generate" ? "含音频" : "无音频"} · ${j.frames || ""}${j.frames ? " 帧" : ""}`;
-      btn.disabled = false;
-    }else if(j.status === "failed"){
-      if(VID_TIMER){ clearInterval(VID_TIMER); VID_TIMER = null; }
-      status.textContent = "失败";
-      meta.textContent = j.error || "视频生成失败";
-      btn.disabled = false;
-    }else{
-      status.textContent = `${j.status === "queued" ? "排队中" : "生成中"} ${p}%`;
-    }
-  }catch(e){
-    if(VID_TIMER){ clearInterval(VID_TIMER); VID_TIMER = null; }
-    status.textContent = "失败";
-    meta.textContent = e.message;
-    btn.disabled = false;
-  }
+
+function vidWatch(model, id){
+  return new Promise(resolve => {
+    let fails = 0;
+    const timer = setInterval(async () => {
+      try{
+        const r = await fetch(`/api/video/jobs/${id}`, {cache:"no-store"});
+        const raw = await r.text();
+        if(!r.ok) throw new Error(raw.slice(0, 200));
+        const j = JSON.parse(raw);
+        fails = 0;
+        const p = Math.max(0, Math.min(100, Number(j.progress || 0)));
+        if(j.status === "completed"){
+          clearInterval(timer);
+          const src = (j.url || `/api/video/jobs/${id}/content`) + "?t=" + Date.now();
+          const v = document.getElementById("vidplay-" + model);
+          if(v){ v.src = src; v.style.display = "block"; }
+          vidSet(model, "完成", 100);
+          vidCardClass(model, "done");
+          const bits = [];
+          if(j.size) bits.push(j.size);
+          if(j.seconds) bits.push(Number(j.seconds).toFixed(1) + "s");
+          bits.push(j.audio === "generate" ? "含音频" : "无音频");
+          if(j.bytes) bits.push((j.bytes / 1048576).toFixed(1) + "MB");
+          if(j.duration) bits.push("耗时 " + j.duration + "s");
+          vidMetaText(model, bits.join(" · "));
+          const dl = document.getElementById("viddl-" + model);
+          if(dl) dl.href = j.url || src;
+          const acts = document.getElementById("vidacts-" + model);
+          if(acts) acts.style.display = "flex";
+          resolve(true);
+        }else if(j.status === "failed"){
+          clearInterval(timer);
+          vidSet(model, "失败", p);
+          vidCardClass(model, "fail");
+          vidMetaText(model, j.error || "视频生成失败");
+          resolve(false);
+        }else{
+          vidSet(model, `${j.status === "queued" ? "排队中" : "生成中"} ${p}%`, p);
+        }
+      }catch(e){
+        if(++fails >= 5){
+          clearInterval(timer);
+          vidSet(model, "查询失败");
+          vidMetaText(model, e.message);
+          vidCardClass(model, "fail");
+          resolve(false);
+        }
+      }
+    }, 2000);
+  });
 }
 
 (function initVideoTemplate(){
@@ -3978,6 +4075,7 @@ async function vidPoll(){
   if(sec) sec.value = "15";
   const pre = document.getElementById("vidPreset");
   if(pre) pre.value = "15";
+  vidModeChange();
 })();
 
 async function loadAsrLibrary(){

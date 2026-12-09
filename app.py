@@ -47,8 +47,8 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.23.3"         # ImageHub 版本号（1.23.3：ASR 隔离与 Raylight 入库修复）
-APP_BUILD = "2026-12-09"
+APP_VERSION = "1.23.4"         # ImageHub 版本号（1.23.4：视频对比界面与 seconds 校验加固）
+APP_BUILD = "2026-12-10"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
 logger = logging.getLogger("imagehub")
@@ -3254,6 +3254,15 @@ def _video_get_json(url, timeout=10):
         return json.loads(r.read())
 
 
+def _raylight_dims(w, h):
+    """Raylight 只支持固定预设分辨率；返回实际输出宽高，用于对比展示。"""
+    if abs(w - h) <= 32:
+        return 768, 768
+    if h > w:
+        return (768, 1344) if h / max(1, w) >= 1.5 else (768, 1024)
+    return (1344, 768) if w / max(1, h) >= 1.5 else (1024, 768)
+
+
 def _raylight_preset(w, h):
     if abs(w - h) <= 32:
         return "Квадрат 1:1 — 768x768"
@@ -3299,7 +3308,13 @@ def _video_worker_raylight(job_id, req):
                     graph["1"]["inputs"]["GPU_SELECT"] = "0,1"
                     graph["1"]["inputs"]["GPU"] = 2
                     graph["9"]["inputs"]["preset"] = _raylight_preset(w, h)
-                    graph["11"]["inputs"]["seconds"] = float(req.seconds or 3)
+                    rw, rh = _raylight_dims(w, h)
+                    _video_set(job_id, size=f"{rw}x{rh}")
+                    # 双保险：工作流只认 seconds，入口已校验，这里再夹一次
+                    secs = float(req.seconds or 3)
+                    if not (1 <= secs <= 15):
+                        secs = 3.0
+                    graph["11"]["inputs"]["seconds"] = secs
                     graph["12"]["inputs"]["prompt"] = req.prompt
                     seed = int(req.seed) if req.seed is not None else random.randint(1, 2**31 - 1)
                     graph["14"]["inputs"]["noise_seed"] = seed
@@ -3347,6 +3362,7 @@ def _video_worker_raylight(job_id, req):
                     _video_set(job_id, status="completed", progress=100,
                                file=name, url=f"/video/{name}",
                                duration=round(time.time() - t0, 1),
+                               bytes=os.path.getsize(out_path),
                                tela={"wall_ms": int((time.time() - t0) * 1000)})
                     if store:
                         with _VIDEO_JOBS_LOCK:
@@ -3443,6 +3459,7 @@ def _video_worker(job_id, req):
                     _video_set(job_id, status="completed", progress=100,
                                file=name, url=f"/video/{name}",
                                duration=round(time.time() - t0, 1),
+                               bytes=os.path.getsize(out_path),
                                tela=meta)
                     if store:
                         with _VIDEO_JOBS_LOCK:
@@ -3461,7 +3478,7 @@ def _video_public(job):
     out = {k: job.get(k) for k in
            ("id", "model", "status", "progress", "prompt", "size", "seconds",
             "frames", "audio", "seed", "created", "file", "url",
-            "duration", "error", "tela")}
+            "duration", "bytes", "error", "tela")}
     return out
 
 
@@ -3607,12 +3624,18 @@ def api_video_generations(req: VideoReq, request: Request):
     w, h = int(m.group(1)), int(m.group(2))
     if not (256 <= w <= 2048 and 256 <= h <= 2048):
         raise HTTPException(400, "视频宽高需在 256~2048")
-    if req.frames is None and not (1 <= float(req.seconds) <= 15):
+    if req.frames is not None:
+        req.frames = int(req.frames)
+        if not (5 <= req.frames <= 481):
+            raise HTTPException(400, "frames 需在 5~481")
+        frames_est = req.frames
+    else:
+        frames_est = int(math.ceil(float(req.seconds) * 24))
+    # 规范化为秒；Raylight 只按 seconds 执行，必须独立校验上限，
+    # 否则传 frames 时 seconds 会绕过校验直接进入工作流
+    secs = frames_est / 24.0 if req.frames is not None else float(req.seconds)
+    if not (1 <= secs <= 15) and (vmodel == "raylight" or req.frames is None):
         raise HTTPException(400, "seconds 需在 1~15")
-    if req.frames is not None and not (5 <= int(req.frames) <= 481):
-        raise HTTPException(400, "frames 需在 5~481")
-    frames_est = int(req.frames) if req.frames is not None else \
-        int(math.ceil(float(req.seconds) * 24))
     if w * h * max(1, frames_est) > 400_000_000:
         raise HTTPException(400, "分辨率×帧数过大")
     audio = (req.audio or "generate").lower()
@@ -3622,10 +3645,7 @@ def api_video_generations(req: VideoReq, request: Request):
     req.prompt = prompt
     req.size = f"{w}x{h}"
     req.audio = audio
-    if req.frames is not None:
-        req.frames = int(req.frames)
-    else:
-        req.seconds = float(req.seconds)
+    req.seconds = secs
     if req.seed is not None:
         req.seed = int(req.seed)
     jid = uuid.uuid4().hex[:12]
