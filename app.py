@@ -47,7 +47,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.23.9"         # ImageHub 版本号（1.23.9：管理页 GPU 调度表）
+APP_VERSION = "1.23.10"        # ImageHub 版本号（1.23.10：GPU 调度表支持 Docker 容器）
 APP_BUILD = "2026-12-10"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -748,6 +748,7 @@ SERVICES = {
         "port": 5572, "cwd": BASE_DIR,
         "cmd": [os.path.join(BASE_DIR, "tools", "tela_h3.sh")],
         "health_path": "/health", "api": "tela",
+        "container": "imagehub-h3t",
         "needs": ["/opt/tela-models/diffusion_models/minimax-h3-image-int4.safetensors",
                   "/opt/tela-models/text_encoders/qwen3vl_32b_minimax_h3_int4.safetensors",
                   "/opt/tela-models/vae/ostris_h3_image_vae_fp16.safetensors"],
@@ -756,6 +757,7 @@ SERVICES = {
         "port": 5573, "cwd": BASE_DIR,
         "cmd": [os.path.join(BASE_DIR, "tools", "tela_h3v.sh")],
         "health_path": "/health", "api": "tela",
+        "container": "imagehub-h3v",
         "needs": ["/opt/tela-models/diffusion_models/minimax-h3-fl2va-int4.safetensors",
                   "/opt/tela-models/text_encoders/qwen3vl_32b_minimax_h3_int4.safetensors",
                   "/opt/tela-models/vae/minimax_h3_video_vae_int8_convrot.safetensors",
@@ -765,6 +767,7 @@ SERVICES = {
         "port": 8190, "cwd": BASE_DIR,
         "cmd": [os.path.join(BASE_DIR, "tools", "raylight_h3.sh")],
         "health_path": "/system_stats", "api": "raylight",
+        "container": "raylight-h3",
         "needs": ["/opt/raylight-models/diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors",
                   "/opt/raylight-models/text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
                   "/opt/raylight-models/vae/minimax_h3_video_vae_fp16.safetensors",
@@ -1912,8 +1915,17 @@ def _pid_matches(pid, svc_key):
 
 
 def stop_service(svc_key):
-    """停止服务进程组（uvicorn 可能会拉起子进程）"""
+    """停止服务：Docker 容器按容器名停止，原生进程按进程组/端口兜底。"""
     import signal
+    svc = SERVICES.get(svc_key) or {}
+    container = svc.get("container")
+    if container:
+        try:
+            import subprocess
+            subprocess.run(["/usr/bin/docker", "stop", "-t", "10", container],
+                           capture_output=True, text=True, timeout=40)
+        except Exception:
+            logger.warning("docker stop %s 失败", container, exc_info=True)
     pid = _read_pid(svc_key)
     if pid and _pid_matches(pid, svc_key):
         try:
@@ -3999,6 +4011,89 @@ def api_gpu():
         return rows
     except Exception:
         return []
+
+
+# ==================== Docker 服务管理 ====================
+_docker_cache = {"t": 0.0, "data": {}}
+_docker_lock = threading.Lock()
+
+
+def _docker_state(name):
+    """容器状态：running / exited / created / missing / unknown。"""
+    try:
+        import subprocess
+        r = subprocess.run(["/usr/bin/docker", "inspect", "-f",
+                            "{{.State.Status}}", name],
+                           capture_output=True, text=True, timeout=5)
+        if r.returncode != 0:
+            return "missing" if "no such" in (r.stderr or "").lower() else "unknown"
+        return (r.stdout or "").strip() or "unknown"
+    except Exception:
+        return "unknown"
+
+
+def _docker_snapshot():
+    now = time.time()
+    with _docker_lock:
+        c = _docker_cache
+        if now - c["t"] < 3:
+            return dict(c["data"])
+    out = {}
+    for key, svc in SERVICES.items():
+        name = svc.get("container")
+        if name:
+            out[key] = {"container": name, "state": _docker_state(name)}
+    with _docker_lock:
+        _docker_cache.update(t=time.time(), data=out)
+    return dict(out)
+
+
+@app.get("/api/docker/status")
+def api_docker_status():
+    """Docker 托管的模型服务容器状态（设置页 GPU 调度表用）。"""
+    return {"services": _docker_snapshot()}
+
+
+def _docker_svc_or_400(svc_key):
+    svc = SERVICES.get(svc_key)
+    if not svc or not svc.get("container"):
+        raise HTTPException(400, "不是 Docker 托管服务")
+    return svc
+
+
+@app.post("/api/services/{svc_key}/start")
+def api_service_start(svc_key: str, request: Request):
+    _require_admin(request)
+    svc = _docker_svc_or_400(svc_key)
+    if not _model_enabled(svc_key):
+        raise HTTPException(400, "服务已禁用")
+    for p in svc.get("needs") or []:
+        if not os.path.exists(p):
+            raise HTTPException(409, f"权重缺失: {p}")
+    _preload_model_async(svc_key)
+    return {"ok": True, "svc": svc_key, "container": svc["container"]}
+
+
+@app.post("/api/services/{svc_key}/stop")
+def api_service_stop(svc_key: str, request: Request):
+    _require_admin(request)
+    svc = _docker_svc_or_400(svc_key)
+    with _cond:
+        busy = bool(_state.get("switching") or _state.get("active", 0) > 0
+                    or _state.get("image_pending", 0) > 0)
+    if busy:
+        raise HTTPException(409, "有任务在运行，稍后再停止")
+    try:
+        stop_service(svc_key)   # 内部按容器名 docker stop
+    except Exception as e:
+        raise HTTPException(500, f"停止容器失败: {e}")
+    with _cond:
+        if _state.get("loaded") == svc_key:
+            _state["loaded"] = None
+    _save_state(_state.get("loaded"))
+    _svc_health_set(svc_key, False)
+    return {"ok": True, "svc": svc_key,
+            "state": _docker_state(svc["container"])}
 
 
 # ==================== 3.6 压测 ====================

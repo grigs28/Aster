@@ -932,16 +932,17 @@ client = httpx.Client(verify="imagehub.crt")</pre>
       <span id="gpuSchedStatus" class="sub"></span>
     </div>
     <div style="overflow-x:auto;margin-top:8px">
-      <table id="gpuSchedTable" style="border-collapse:collapse;font-size:14px;width:100%;min-width:780px">
+      <table id="gpuSchedTable" style="border-collapse:collapse;font-size:14px;width:100%;min-width:900px">
         <thead><tr style="background:#1a2233">
           <th style="text-align:left;padding:6px 10px">类别</th>
           <th style="text-align:left;padding:6px 10px">引擎</th>
           <th style="text-align:left;padding:6px 10px">GPU</th>
           <th style="text-align:left;padding:6px 10px">并发</th>
           <th style="text-align:left;padding:6px 10px">当前状态</th>
+          <th style="text-align:left;padding:6px 10px">Docker 容器</th>
           <th style="text-align:left;padding:6px 10px">调度规则</th>
         </tr></thead>
-        <tbody id="gpuSchedBody"><tr><td colspan="6" class="sub" style="padding:10px">加载中…</td></tr></tbody>
+        <tbody id="gpuSchedBody"><tr><td colspan="7" class="sub" style="padding:10px">加载中…</td></tr></tbody>
       </table>
     </div>
     <div class="row" style="margin-top:10px;display:block">
@@ -1998,6 +1999,9 @@ async function loadGpuSched(cfg){
   let asr = null;
   try{ asr = await fetch("/api/asr/models", {cache:"no-store"}).then(r=>r.json()); }
   catch(e){ asr = null; }
+  let docker = {};
+  try{ docker = await fetch("/api/docker/status", {cache:"no-store"}).then(r=>r.json()).then(d=>d.services||{}); }
+  catch(e){ docker = {}; }
 
   const im = cfg.img_models || {}, tm = cfg.tts_models || {}, am = cfg.asr_models || {};
   const me = cfg.model_enabled || {};
@@ -2033,30 +2037,67 @@ async function loadGpuSched(cfg){
     : (switching && st.target === svc ? "切换中" : "未加载");
   const telaGpu = ((im.h3v && im.h3v.gpus) || [1])[0];
 
+  const dockerCell = (svc) => {
+    const info = docker[svc];
+    if(!info) return '<span class="sub">—</span>';
+    const stt = info.state || "unknown";
+    const label = stt === "running" ? "运行中"
+      : (stt === "exited" || stt === "created") ? "已停止"
+      : stt === "missing" ? "未创建" : "未知";
+    const tone = stt === "running" ? "#86efac" : "var(--muted)";
+    const action = stt === "running" ? "stop" : "start";
+    const btnText = stt === "running" ? "停止" : "启动";
+    return `<span style="font-family:ui-monospace,Consolas,monospace">${esc(info.container || svc)}</span>` +
+      `<span style="color:${tone}"> · ${label}</span>` +
+      `<button class="mini" style="margin-left:8px;padding:2px 8px;font-size:13px" ` +
+      `onclick="dockerSvc('${svc}','${action}',this)">${btnText}</button>`;
+  };
+
   const rows = [
     ["IMG", "图像（直连 / ComfyUI）", gpuSet(im, true), "1 / 模型", imgState,
+     '<span class="sub">—（原生进程）</span>',
      "与 VID / TTS / ASR 互斥；切换模型前卸载上一类"],
     ["VID", "Tela FL2VA（单卡）", "GPU" + telaGpu, "1", vidState("h3v"),
+     dockerCell("h3v"),
      "与 IMG / TTS / ASR 互斥；与 Raylight 串行"],
     ["VID", "Raylight（双卡）", "GPU0 + GPU1", "1", vidState("h3ray"),
+     dockerCell("h3ray"),
      "与 IMG / TTS / ASR 互斥；占两张卡，与 Tela 串行"],
     ["TTS", "语音合成 worker", gpuSet(tm), "按配置", ttsState,
+     '<span class="sub">—（原生进程）</span>',
      "与 IMG / VID / ASR 互斥；切换前等在途生成结束"],
     ["ASR", "语音转写 worker", gpuSet(am), "按配置", asrState,
+     '<span class="sub">—（原生进程）</span>',
      "与 IMG / VID / TTS 互斥；空闲 TTL 到点自动卸载"],
   ];
-  body.innerHTML = rows.map(([cls, eng, gpu, conc, state, rule]) => `
+  body.innerHTML = rows.map(([cls, eng, gpu, conc, state, dk, rule]) => `
     <tr style="border-top:1px solid #2d3445">
       <td style="padding:7px 10px"><span class="tag">${cls}</span></td>
       <td style="padding:7px 10px">${eng}</td>
       <td style="padding:7px 10px">${gpu}</td>
       <td style="padding:7px 10px">${conc}</td>
       <td style="padding:7px 10px;color:${gpuSchedColor(state)}">${esc(state)}</td>
+      <td style="padding:7px 10px">${dk}</td>
       <td style="padding:7px 10px" class="sub">${rule}</td>
     </tr>`).join("");
   if(stEl){
     const wait = Number((st.queue && st.queue.waiting) || 0);
     stEl.textContent = `队列等待 ${wait} · ${st.busy ? "busy" : "空闲"}`;
+  }
+}
+
+async function dockerSvc(svc, action, btn){
+  if(btn) btn.disabled = true;
+  try{
+    const r = await fetch(`/api/services/${svc}/${action}`, {method:"POST"});
+    const raw = await r.text();
+    if(!r.ok) throw new Error(raw.slice(0, 200));
+    showToast(`${svc} ${action === "start" ? "启动中" : "已停止"}`, "ok");
+    setTimeout(() => loadGpuSched(), action === "start" ? 2500 : 800);
+  }catch(e){
+    showToast(`${svc} ${action === "start" ? "启动" : "停止"}失败：${e.message}`, "err");
+  }finally{
+    if(btn) btn.disabled = false;
   }
 }
 
