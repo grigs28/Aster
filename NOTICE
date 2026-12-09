@@ -1,5 +1,12 @@
 ImageHub
 
+2026-12-09  v1.20.3 LoRA ACL、base 预留与 PEFT：
+- 上传/删除/preload/unload 改用 X-LoRA-Key（LORA_WRITE_KEY），普通/admin Key 不能写；
+- adapter metadata 增加 owner/visibility/project，列表与合成按 ACL 过滤；
+- lora_reserve_base 预留纯 base worker，adapter 请求不占用 reserved；
+- /api/lora/status、/preload、/unload；
+- 上传支持 PEFT adapter_model.safetensors + adapter_config.json 自动转原生；
+- 文档更新。
 2026-12-09  v1.20.2 VoxCPM2 LoRA 安全/稳定性修复：
 - adapter 校验在卸载 base 之前；加载失败尝试恢复旧 base/adapter；
 - compose 内二次检查 loaded，防止并发 unload 后空模型推理；

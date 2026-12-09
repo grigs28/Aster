@@ -329,15 +329,16 @@ VoxCPM2 用「文本开头的括号描述」表达设计和风格，网关的 `i
 
 ```bash
 curl -X POST http://127.0.0.1:5576/api/lora/upload \
-  -H 'X-Api-Key: <admin>' \
+  -H 'X-LoRA-Key: <LORA_WRITE_KEY>' \
   -F model=voxcpm2 -F adapter_id=myvoice \
+  -F owner=alice -F visibility=private \
   -F file=@lora_weights.safetensors -F config=@lora_config.json
 ```
 
-- 删除：`DELETE /api/lora/{adapter_id}`；使用中返回 409；
+- 删除：`DELETE /api/lora/{adapter_id}`（`X-LoRA-Key`）；使用中返回 409；
 - 合成：`/api/speak` 传 `adapter_id`，可只传 adapter，不传 voice_id/instruct；
 - 响应头 `X-LoRA-Adapter`；
-- 只支持 VoxCPM2 原生 `lora_weights.safetensors + lora_config.json`，不支持 PEFT/PEFT scale；
+- 支持原生和可转换的 PEFT adapter；写接口用 `X-LoRA-Key`；
 - 完整说明见 `docs/VoxCPM2-LoRA试接说明-2026-12-09.md`。
 
 ### 3.7 音色列表 / 删除

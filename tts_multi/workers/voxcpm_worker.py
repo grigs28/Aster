@@ -292,6 +292,30 @@ def _render(text, voice, instruct, cfg, steps, seed, out):
     return wav_duration(out)
 
 
+class AdapterReq(BaseModel):
+    adapter_id: str = Field(..., max_length=64)
+
+
+@app.post("/adapter/load")
+def adapter_load(req: AdapterReq):
+    with _lock:
+        if _active_count["n"] > 1:
+            raise HTTPException(409, "有其它请求在途，暂不能加载 adapter")
+        _load_model_locked((req.adapter_id or "").strip())
+    return {"ok": True, "adapter": _state["adapter"],
+            "load_s": _state["load_s"], "mem": gpu_mem()}
+
+
+@app.post("/adapter/unload")
+def adapter_unload():
+    with _lock:
+        if _active_count["n"] > 1:
+            raise HTTPException(409, "有其它请求在途，暂不能卸载 adapter")
+        _load_model_locked("")
+    return {"ok": True, "adapter": _state["adapter"],
+            "load_s": _state["load_s"], "mem": gpu_mem()}
+
+
 @app.post("/speak")
 def speak(req: SpeakReq):
     _active_inc()

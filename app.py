@@ -45,7 +45,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.20.2"         # ImageHub 版本号（1.20.2：VoxCPM2 LoRA 安全修复）
+APP_VERSION = "1.20.3"         # ImageHub 版本号（1.20.3：LoRA ACL/预留/PEFT）
 APP_BUILD = "2026-12-09"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -327,6 +327,10 @@ def _clean_tts_models(raw):
     for m in TTS_CFG_MODELS:
         out.setdefault(m, {"gpus": [], "cards": 1, "workers": 0,
                            "concurrency": 0})
+    for m in TTS_CFG_MODELS:
+        if "lora_reserve_base" in (base.get(m) or {}):
+            out[m].setdefault("lora_reserve_base",
+                              base[m]["lora_reserve_base"])
     for m, c in out.items():
         total = int(c.get("workers") or 0) * len(c.get("gpus") or [])
         if total > 64:

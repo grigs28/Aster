@@ -13,6 +13,7 @@ except Exception:                      # 兼容非包方式运行
     safe_kill = None
 import contextlib
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -124,6 +125,7 @@ LORA_CAPABLE = {"voxcpm2"}                  # 原生 LoRA 适配器
 LORA_ROOT = os.environ.get("VOXCPM_LORA_DIR", "/opt/models/VoxCPM2-lora")
 LORA_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 LORA_MAX_BYTES = 512 * 1024 * 1024
+LORA_WRITE_KEY = os.environ.get("LORA_WRITE_KEY", "")
 
 app = FastAPI(title="TTS Multi Gateway")
 GATEWAY_KEY = os.environ.get("TTS_GATEWAY_KEY", "").strip()
@@ -597,6 +599,39 @@ def require_admin(request: Request):
         raise HTTPException(403, "需要 admin 权限")
 
 
+def _key_identity(request: Request):
+    """调用者身份：服务 Key / API Key 名称 / 角色。"""
+    key = _request_key(request)
+    if GATEWAY_KEY and key == GATEWAY_KEY:
+        return {"id": "service:gateway", "name": "gateway", "role": "admin"}
+    if not key:
+        return None
+    h = hashlib.sha256(key.encode()).hexdigest()
+    try:
+        con = sqlite3.connect(f"file:{IMAGEHUB_DB}?mode=ro", uri=True, timeout=2)
+        try:
+            row = con.execute(
+                "SELECT enabled, role, name FROM api_keys WHERE key_hash=?",
+                (h,)).fetchone()
+        finally:
+            con.close()
+    except Exception:
+        return None
+    if not row or not row[0]:
+        return None
+    return {"id": "k:" + h[:16], "name": row[2] or "",
+            "role": (row[1] or "user").lower()}
+
+
+def require_lora_write(request: Request):
+    key = (request.headers.get("x-lora-key") or "").strip()
+    if not LORA_WRITE_KEY:
+        raise HTTPException(503, "未配置 LORA_WRITE_KEY")
+    if not key or not hmac.compare_digest(key, LORA_WRITE_KEY):
+        raise HTTPException(403, "需要 LoRA 写 Key")
+    return {"id": "service:lora", "name": "lora", "role": "admin"}
+
+
 # ── 配置与 worker 池 ──────────────────────────────────────────
 
 def _tts_models_cfg():
@@ -616,6 +651,15 @@ def _next_base(model):
     higher = [w["port"] for m, w in WORKERS.items()
               if m != model and w["port"] > base]
     return min(higher) if higher else 65535
+
+
+def _lora_reserve(model):
+    cfg = _tts_models_cfg().get(model) or {}
+    try:
+        n = int(cfg.get("lora_reserve_base", 1))
+    except (TypeError, ValueError):
+        n = 1
+    return max(0, n)
 
 
 def _pool(model):
@@ -903,9 +947,14 @@ def _pick_worker(model):
 
 
 def _pick_worker_for(model, adapter_id=""):
-    """adapter 亲和：优先已持有该 adapter 的 worker；
-    没有匹配时只允许选 base worker 首次加载，不在 adapter worker 之间来回重载。"""
+    """adapter 亲和 + base worker 预留。
+    - base 请求优先 reserved base worker；
+    - adapter 请求不碰 reserved worker；
+    - 没有匹配 adapter 时只选非 reserved 的 base worker。"""
     want = (adapter_id or "").strip()
+    pool = _pool(model)
+    reserve = _lora_reserve(model)
+    reserved = {w["port"] for w in pool[-reserve:]} if reserve else set()
     states = []
     for w in _loaded_workers(model):
         try:
@@ -917,21 +966,26 @@ def _pick_worker_for(model, adapter_id=""):
             active = max(0, int(h.get("active") or 0))
         except (TypeError, ValueError):
             active = 0
-        states.append((w, active, (h.get("adapter") or "")))
+        states.append((w, active, (h.get("adapter") or ""),
+                       w["port"] in reserved))
     if want:
-        cand = [x for x in states if x[2] == want]
+        cand = [x for x in states if x[3] is False and x[2] == want]
+        if not cand:
+            cand = [x for x in states if x[3] is False and x[2] == ""]
+    else:
+        cand = [x for x in states if x[2] == "" and x[3] is True]
         if not cand:
             cand = [x for x in states if x[2] == ""]
-    else:
-        cand = [x for x in states if x[2] == ""]
     if not cand:
         return None
-    low = min(a for _w, a, _ad in cand)
-    cand = [w for w, a, _ad in cand if a == low]
+    low = min(a for _w, a, _ad, _r in cand)
+    cand = [w for w, a, _ad, _r in cand if a == low]
     with _rr_lock:
         i = _rr.get(model, 0)
         _rr[model] = i + 1
     return cand[i % len(cand)]
+
+
 
 
 @app.get("/health")
@@ -1097,6 +1151,35 @@ def _lora_dir(adapter_id):
     return d
 
 
+def _lora_meta(adapter_id):
+    d = _lora_dir(adapter_id)
+    meta = {}
+    try:
+        with open(os.path.join(d, "meta.json"), encoding="utf-8") as f:
+            meta = json.load(f)
+    except Exception:
+        pass
+    meta.setdefault("id", adapter_id)
+    meta.setdefault("base", "voxcpm2")
+    meta.setdefault("owner", "builtin")
+    meta.setdefault("visibility", "public" if meta["owner"] == "builtin"
+                    else "private")
+    meta.setdefault("project", "")
+    return meta
+
+
+def _can_use_adapter(ident, meta):
+    if not ident:
+        return False
+    if ident.get("role") == "admin":
+        return True
+    vis = meta.get("visibility") or "private"
+    if vis == "public":
+        return True
+    owner = meta.get("owner") or ""
+    return owner in (ident.get("id"), ident.get("name"))
+
+
 def _lora_scan():
     root = os.path.realpath(LORA_ROOT)
     out = []
@@ -1111,30 +1194,150 @@ def _lora_scan():
         w = os.path.join(d, "lora_weights.safetensors")
         if not os.path.isfile(w):
             continue
-        meta = {}
-        try:
-            with open(os.path.join(d, "meta.json"), encoding="utf-8") as f:
-                meta = json.load(f)
-        except Exception:
-            pass
+        meta = _lora_meta(name)
         out.append({"id": name, "base": meta.get("base") or "voxcpm2",
                     "size": os.path.getsize(w),
                     "sha256": meta.get("sha256", ""),
-                    "created": meta.get("created")})
+                    "created": meta.get("created"),
+                    "owner": meta.get("owner"),
+                    "visibility": meta.get("visibility"),
+                    "project": meta.get("project", "")})
     return out
 
 
 @app.get("/api/lora", dependencies=[Depends(require_key)])
-def lora_list(model: str = "voxcpm2"):
+def lora_list(model: str = "voxcpm2", request: Request = None):
     if model not in LORA_CAPABLE:
         return {"ok": True, "adapters": []}
-    return {"ok": True, "adapters": _lora_scan()}
+    ident = _key_identity(request) if request is not None else None
+    out = []
+    for a in _lora_scan():
+        meta = _lora_meta(a["id"])
+        if _can_use_adapter(ident, meta):
+            a["owned"] = (meta.get("owner") in
+                          (ident.get("id") if ident else None,
+                           ident.get("name") if ident else None))
+            out.append(a)
+    return {"ok": True, "adapters": out}
 
 
-@app.post("/api/lora/upload", dependencies=[Depends(require_admin)])
+@app.get("/api/lora/status", dependencies=[Depends(require_key)])
+def lora_status(model: str = "voxcpm2"):
+    if model not in LORA_CAPABLE:
+        return {"ok": True, "workers": []}
+    pool = _pool(model)
+    reserve = _lora_reserve(model)
+    reserved = {w["port"] for w in pool[-reserve:]} if reserve else set()
+    out = []
+    for w in pool:
+        try:
+            h = requests.get(_url(w["port"], "/health"), timeout=5).json()
+        except Exception:
+            h = {}
+        out.append({"port": w["port"], "gpus": w["gpus"],
+                    "reserved_base": w["port"] in reserved,
+                    "loaded": bool(h.get("loaded")),
+                    "adapter": h.get("adapter") or "",
+                    "active": h.get("active", 0)})
+    return {"ok": True, "reserve_base": reserve, "workers": out}
+
+
+@app.post("/api/lora/preload", dependencies=[Depends(require_lora_write)])
+def lora_preload(req: dict):
+    adapter_id = (req.get("adapter_id") or "").strip()
+    if not LORA_ID_RE.fullmatch(adapter_id):
+        raise HTTPException(400, "adapter_id 非法")
+    _lora_meta(adapter_id)  # 校验存在
+    if not os.path.isdir(_lora_dir(adapter_id)):
+        raise HTTPException(404, "adapter 不存在")
+    model = "voxcpm2"
+    pool = _pool(model)
+    reserve = _lora_reserve(model)
+    reserved = {w["port"] for w in pool[-reserve:]} if reserve else set()
+    candidates = [w for w in _loaded_workers(model) if w["port"] not in reserved]
+    if not candidates:
+        raise HTTPException(409, "没有 adapter-capable worker")
+    w = candidates[0]
+    r = requests.post(_url(w["port"], "/adapter/load"),
+                      json={"adapter_id": adapter_id}, timeout=900)
+    if r.status_code != 200:
+        raise HTTPException(503, r.text[:200])
+    return {"ok": True, "adapter_id": adapter_id, "port": w["port"]}
+
+
+@app.post("/api/lora/unload", dependencies=[Depends(require_lora_write)])
+def lora_unload(req: dict):
+    adapter_id = (req.get("adapter_id") or "").strip()
+    model = "voxcpm2"
+    n = 0
+    for w in _alive_workers(model):
+        try:
+            h = requests.get(_url(w["port"], "/health"), timeout=5).json()
+        except Exception:
+            continue
+        if adapter_id and h.get("adapter") != adapter_id:
+            continue
+        if not h.get("adapter"):
+            continue
+        r = requests.post(_url(w["port"], "/adapter/unload"), timeout=900)
+        if r.status_code == 200:
+            n += 1
+    return {"ok": True, "unloaded": n}
+
+
+_NATIVE_LORA_RE = re.compile(
+    r"^(?:(?:base_lm|residual_lm)\.layers\.\d+\.self_attn\."
+    r"(?:q|k|v|o)_proj|feat_decoder\.estimator\.decoder\.layers\.\d+\."
+    r"self_attn\.(?:q|k|v|o)_proj|(?:enc_to_lm_proj|lm_to_dit_proj|"
+    r"res_to_dit_proj|fusion_concat_proj))\.lora_[AB]$")
+
+
+def _normalize_lora_keys(d):
+    out = {}
+    for k, v in d.items():
+        nk = k
+        for pref in ("base_model.model.", "model.model.", "module."):
+            if nk.startswith(pref):
+                nk = nk[len(pref):]
+        nk = nk.replace(".default", "")
+        if nk.endswith(".weight"):
+            nk = nk[:-7]
+        out[nk] = v
+    return out
+
+
+def _validate_lora_keys(d):
+    keys = list(d.keys())
+    bad = [k for k in keys if not _NATIVE_LORA_RE.fullmatch(k)]
+    if bad:
+        raise HTTPException(
+            400, "adapter 含不支持的 key: " + ", ".join(bad[:5]))
+    if not keys:
+        raise HTTPException(400, "adapter 没有 LoRA 参数")
+    return keys
+
+
+def _native_lora_config(keys, r, alpha, dropout):
+    lm = any(k.startswith(("base_lm.", "residual_lm.")) for k in keys)
+    dit = any(k.startswith("feat_decoder.") for k in keys)
+    proj = any(k.startswith(("enc_to_lm_proj.", "lm_to_dit_proj.",
+                            "res_to_dit_proj.", "fusion_concat_proj."))
+               for k in keys)
+    return {"enable_lm": lm, "enable_dit": dit, "enable_proj": proj,
+            "r": r, "alpha": alpha, "dropout": dropout,
+            "target_modules_lm": ["q_proj", "v_proj", "k_proj", "o_proj"],
+            "target_modules_dit": ["q_proj", "v_proj", "k_proj", "o_proj"],
+            "target_proj_modules": ["enc_to_lm_proj", "lm_to_dit_proj",
+                                    "res_to_dit_proj", "fusion_concat_proj"]}
+
+
+@app.post("/api/lora/upload", dependencies=[Depends(require_lora_write)])
 async def lora_upload(model: str = Form("voxcpm2"),
                       adapter_id: str = Form(...),
                       overwrite: bool = Form(False),
+                      owner: str = Form(""),
+                      visibility: str = Form("private"),
+                      project: str = Form(""),
                       file: UploadFile = File(...),
                       config: UploadFile = File(...)):
     """上传 VoxCPM2 原生 LoRA：safetensors + lora_config.json。"""
@@ -1153,17 +1356,45 @@ async def lora_upload(model: str = Form("voxcpm2"),
         raise HTTPException(400, "config 不能超过 1MB")
     try:
         cfg_obj = json.loads(cdata.decode("utf-8"))
-        lc = cfg_obj.get("lora_config") or {}
-        if not isinstance(lc, dict):
-            raise ValueError
-        r = int(lc.get("r") or 0)
-        if r <= 0 or r > 128:
+        if not isinstance(cfg_obj, dict):
             raise ValueError
     except Exception:
-        raise HTTPException(400, "lora_config.json 无效")
-    base = str(cfg_obj.get("base_model") or "voxcpm2")
+        raise HTTPException(400, "config 不是有效 JSON")
+    peft = "lora_config" not in cfg_obj
+    if peft:
+        if cfg_obj.get("modules_to_save"):
+            raise HTTPException(400, "不支持 modules_to_save 的 PEFT adapter")
+        try:
+            r = int(cfg_obj.get("r") or 0)
+            alpha = int(cfg_obj.get("lora_alpha") or r)
+            dropout = float(cfg_obj.get("lora_dropout") or 0.0)
+        except Exception:
+            raise HTTPException(400, "PEFT adapter_config.json 参数无效")
+        if r <= 0 or r > 128 or alpha <= 0:
+            raise HTTPException(400, "PEFT rank/alpha 无效")
+        base = str(cfg_obj.get("base_model_name_or_path") or "")
+    else:
+        lc = cfg_obj.get("lora_config") or {}
+        if not isinstance(lc, dict):
+            raise HTTPException(400, "lora_config.json 无效")
+        try:
+            r = int(lc.get("r") or 0)
+            alpha = int(lc.get("alpha") or r)
+            dropout = float(lc.get("dropout") or 0.0)
+        except Exception:
+            raise HTTPException(400, "lora_config.json 参数无效")
+        if r <= 0 or r > 128:
+            raise HTTPException(400, "lora rank 无效")
+        base = str(cfg_obj.get("base_model") or "voxcpm2")
     if "voxcpm" not in base.lower():
         raise HTTPException(400, "adapter 的 base_model 不是 VoxCPM")
+    if visibility not in ("private", "public"):
+        raise HTTPException(400, "visibility 只能是 private/public")
+    owner = (owner or "service").strip()
+    if not re.fullmatch(r"[A-Za-z0-9:_.@-]{1,128}", owner):
+        raise HTTPException(400, "owner 非法")
+    if len(project) > 64:
+        raise HTTPException(400, "project 太长")
     root = os.path.realpath(LORA_ROOT)
     os.makedirs(root, exist_ok=True)
     tmp = os.path.join(root, ".upload-" + uuid.uuid4().hex)
@@ -1173,21 +1404,33 @@ async def lora_upload(model: str = Form("voxcpm2"),
         with open(wp, "wb") as f:
             f.write(data)
         try:
-            from safetensors import safe_open
-            with safe_open(wp, framework="pt") as f:
-                if not list(f.keys()):
-                    raise ValueError
+            from safetensors.torch import load_file, save_file
+            tensors = load_file(wp)
         except Exception:
             raise HTTPException(400, "adapter safetensors 无法解析")
-        cp = os.path.join(tmp, "lora_config.json")
-        with open(cp, "wb") as f:
-            f.write(cdata)
+        if peft:
+            tensors = _normalize_lora_keys(tensors)
+        keys = _validate_lora_keys(tensors)
+        if peft:
+            save_file(tensors, wp)
+            native_cfg = {"base_model": "voxcpm2",
+                          "lora_config": _native_lora_config(
+                              keys, r, alpha, dropout)}
+            with open(os.path.join(tmp, "lora_config.json"), "w",
+                      encoding="utf-8") as f:
+                json.dump(native_cfg, f, ensure_ascii=False, indent=2)
+        else:
+            cp = os.path.join(tmp, "lora_config.json")
+            with open(cp, "wb") as f:
+                f.write(cdata)
         sha = hashlib.sha256(data).hexdigest()
         with open(os.path.join(tmp, "meta.json"), "w", encoding="utf-8") as f:
             json.dump({"id": adapter_id, "base": "voxcpm2",
-                       "size": len(data), "sha256": sha,
-                       "created": time.time()}, f, ensure_ascii=False,
-                      indent=2)
+                       "size": os.path.getsize(wp), "sha256": sha,
+                       "created": time.time(), "owner": owner,
+                       "visibility": visibility, "project": project,
+                       "source": "peft" if peft else "native"},
+                      f, ensure_ascii=False, indent=2)
         if os.path.exists(d):
             for w in _alive_workers(model):
                 try:
@@ -1204,10 +1447,11 @@ async def lora_upload(model: str = Form("voxcpm2"),
         if os.path.exists(tmp):
             shutil.rmtree(tmp, ignore_errors=True)
     return {"ok": True, "id": adapter_id, "base": "voxcpm2",
-            "size": len(data), "sha256": sha}
+            "size": os.path.getsize(d + "/lora_weights.safetensors"),
+            "sha256": sha, "source": "peft" if peft else "native"}
 
 
-@app.delete("/api/lora/{adapter_id}", dependencies=[Depends(require_admin)])
+@app.delete("/api/lora/{adapter_id}", dependencies=[Depends(require_lora_write)])
 def lora_delete(adapter_id: str):
     d = _lora_dir(adapter_id)
     if not os.path.isdir(d):
@@ -1293,7 +1537,7 @@ def unload(req: dict | None = None):
 
 
 @app.post("/api/speak", dependencies=[Depends(require_key)])
-def speak(req: dict):
+def speak(req: dict, request: Request = None):
     model = (req.get("model") or "").strip()
     if model not in WORKERS:
         raise HTTPException(400, f"model 必须是 {list(WORKERS)}")
@@ -1306,6 +1550,11 @@ def speak(req: dict):
         raise HTTPException(400, f"{model} 不支持 LoRA adapter")
     if len(adapter_id) > 64:
         raise HTTPException(400, "adapter_id 不能超过 64 字符")
+    if adapter_id:
+        meta = _lora_meta(adapter_id)
+        if not os.path.isdir(_lora_dir(adapter_id)) or \
+                not _can_use_adapter(_key_identity(request), meta):
+            raise HTTPException(404, "adapter 不存在或无权使用")
     if model == "qwen3-tts" and (req.get("voice_id") or "").strip() \
             and (req.get("instruct") or "").strip():
         raise HTTPException(

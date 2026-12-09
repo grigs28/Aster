@@ -54,20 +54,31 @@ curl -H 'X-Api-Key: ih-...' \
 
 ```bash
 curl -X POST http://192.168.0.70:5576/api/lora/upload \
-  -H 'X-Api-Key: <admin-key>' \
+  -H 'X-LoRA-Key: <LORA_WRITE_KEY>' \
   -F model=voxcpm2 \
   -F adapter_id=myvoice \
+  -F owner=alice \
+  -F visibility=private \
   -F file=@lora_weights.safetensors \
   -F config=@lora_config.json
 ```
 
-- 只接受 `.safetensors` + `lora_config.json`；
-- adapter 最大 512MB，config 最大 1MB；
+- 支持两种格式：
+  - 原生：`lora_weights.safetensors` + `lora_config.json`
+  - PEFT：`adapter_model.safetensors` + `adapter_config.json`，上传时自动转换
+- 只接受 safetensors，最大 512MB；config 最大 1MB；
 - `adapter_id` 只允许字母数字 `._-`，1~64 字符；
+- `owner` 用于 ACL；`visibility=private|public`；
 - `base_model` 必须是 VoxCPM；
-- 返回 `sha256`；
+- 返回 `sha256`、`source=native|peft`；
 - 已存在默认 409，传 `overwrite=true` 才覆盖；正在使用的 adapter 不允许覆盖；
 - 存储目录：`/opt/models/VoxCPM2-lora/<adapter_id>/`。
+
+写接口鉴权：
+
+- 上传/删除/preload/unload 使用 **`X-LoRA-Key: <LORA_WRITE_KEY>`**；
+- 普通 API Key 和 admin Key 都不能写 adapter；
+- `LORA_WRITE_KEY` 只在网关服务端环境变量里，不下发浏览器。
 
 删除：
 
@@ -78,7 +89,33 @@ curl -X DELETE http://192.168.0.70:5576/api/lora/myvoice \
 
 adapter 正被 worker 使用时返回 409，先切回 base 再删。
 
-### 4. 用 adapter 合成
+ACL：
+
+- `private`：只有 owner + admin 可见/可用；
+- `public`：所有有效 Key 可用；
+- 列表只返回可见 adapter；
+- 无权使用返回 404，不暴露存在性；
+- `project` 字段已保留，但当前 ACL 只实现 private/public/owner。
+
+### 4. Base worker 预留
+
+```json
+"voxcpm2": {
+  "gpus": [0, 1],
+  "workers": 2,
+  "lora_reserve_base": 1
+}
+```
+
+- 至少保留 1 个纯 base worker；
+- adapter 请求不会加载到 reserved worker；
+- base 请求优先 reserved worker；
+- 状态：`GET /api/lora/status`；
+- 预热：`POST /api/lora/preload {"adapter_id":"..."}`；
+- 卸载回 base：`POST /api/lora/unload {"adapter_id":"..."}`；
+- 4 worker + reserve 1 = 3 个 adapter-capable；2 worker + reserve 1 = 1 个 adapter-capable。
+
+### 5. 用 adapter 合成
 
 ```bash
 curl -X POST http://192.168.0.70:5576/api/speak \
@@ -99,7 +136,7 @@ curl -X POST http://192.168.0.70:5576/api/speak \
   - `X-Audio-Seconds`
   - `X-RTF`
 
-### 5. 恢复 base
+### 6. 恢复 base
 
 不传 `adapter_id` 即可：
 
@@ -152,8 +189,8 @@ curl -X POST http://192.168.0.70:5576/api/speak \
 
 4. **限制**
    - 当前只支持 **VoxCPM2**；
-   - 只支持原生格式：`lora_weights.safetensors + lora_config.json`；
-   - 不支持 PEFT `adapter_config.json` 格式；
+   - 原生格式和可转换的 PEFT 格式都支持；
+   - PEFT 只在 key 能映射到 VoxCPM2 已知模块时可用，不支持 modules_to_save；
    - 不支持运行时 `lora_scale`（VoxCPM 原生接口暂未暴露）；
    - 不能通过 BFF `/v1/audio/speech`（那是本地 Qwen3-TTS）；请直接调网关 `5576`；
    - 已开放 HTTP 上传/删除，但暂时没有按用户配额、审核和版本回滚。
