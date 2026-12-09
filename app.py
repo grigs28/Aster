@@ -47,7 +47,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.23.6"         # ImageHub 版本号（1.23.6：ASR 保留上限按 owner 隔离）
+APP_VERSION = "1.23.7"         # ImageHub 版本号（1.23.7：Raylight 全预设最近匹配）
 APP_BUILD = "2026-12-10"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -3263,23 +3263,36 @@ def _video_get_json(url, timeout=10):
         return json.loads(r.read())
 
 
-def _raylight_dims(w, h):
-    """Raylight 只支持固定预设分辨率；返回实际输出宽高，用于对比展示。"""
-    if abs(w - h) <= 32:
-        return 768, 768
-    if h > w:
-        return (768, 1344) if h / max(1, w) >= 1.5 else (768, 1024)
-    return (1344, 768) if w / max(1, h) >= 1.5 else (1024, 768)
+_RAYLIGHT_PRESETS = [
+    (1344, 768, "Горизонт 16:9 — 1344x768 (максимум)"),
+    (1152, 640, "Горизонт 16:9 — 1152x640"),
+    (864, 480, "Горизонт 16:9 — 864x480 (быстро)"),
+    (1024, 768, "Горизонт 4:3 — 1024x768"),
+    (768, 1344, "Вертикаль 9:16 — 768x1344 (Shorts, Reels)"),
+    (640, 1152, "Вертикаль 9:16 — 640x1152"),
+    (480, 864, "Вертикаль 9:16 — 480x864 (быстро)"),
+    (768, 1024, "Вертикаль 3:4 — 768x1024"),
+    (768, 768, "Квадрат 1:1 — 768x768"),
+]
 
 
-def _raylight_preset(w, h):
-    if abs(w - h) <= 32:
-        return "Квадрат 1:1 — 768x768"
-    if h > w:
-        return ("Вертикаль 9:16 — 768x1344 (Shorts, Reels)"
-                if h / max(1, w) >= 1.5 else "Вертикаль 3:4 — 768x1024")
-    return ("Горизонт 16:9 — 1344x768 (максимум)"
-            if w / max(1, h) >= 1.5 else "Горизонт 4:3 — 1024x768")
+def _raylight_match(w, h):
+    """按画幅比例优先、面积次之，选最接近的 Raylight 预设。
+
+    返回 (宽, 高, 预设字符串)；预设字符串必须与节点 H3Resolution 的选项完全一致。
+    """
+    req_ar = math.log(max(1, w) / max(1, h))
+    req_area = math.log(max(1, w) * max(1, h))
+    best = None
+    for pw, ph, label in _RAYLIGHT_PRESETS:
+        ar = abs(math.log(pw / ph) - req_ar)
+        area = abs(math.log(pw * ph) - req_area)
+        score = ar * 4 + area * 0.25
+        if best is None or score < best[0]:
+            best = (score, pw, ph, label)
+    if best is None:
+        return 768, 768, "Квадрат 1:1 — 768x768"
+    return best[1], best[2], best[3]
 
 
 def _raylight_find_output(entry):
@@ -3316,8 +3329,8 @@ def _video_worker_raylight(job_id, req):
                         graph = json.load(f)
                     graph["1"]["inputs"]["GPU_SELECT"] = "0,1"
                     graph["1"]["inputs"]["GPU"] = 2
-                    graph["9"]["inputs"]["preset"] = _raylight_preset(w, h)
-                    rw, rh = _raylight_dims(w, h)
+                    rw, rh, preset = _raylight_match(w, h)
+                    graph["9"]["inputs"]["preset"] = preset
                     _video_set(job_id, size=f"{rw}x{rh}")
                     # 双保险：工作流只认 seconds，入口已校验，这里再夹一次
                     secs = float(req.seconds or 3)
