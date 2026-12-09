@@ -47,7 +47,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.24.6"         # ImageHub 版本号（1.24.6：ASR 卸载竞态与进程校验加固）
+APP_VERSION = "1.25.0"         # ImageHub 版本号（1.25.0：Raylight 步数可选，默认 8 步改善音频）
 APP_BUILD = "2026-12-10"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -3284,6 +3284,7 @@ class VideoReq(BaseModel):
     size: str = "736x1024"
     seconds: float = 3.0
     frames: Optional[int] = None
+    steps: Optional[int] = None
     audio: str = "generate"
     seed: Optional[int] = None
     apikey: Optional[str] = None
@@ -3381,6 +3382,11 @@ def _video_worker_raylight(job_id, req):
                     if not (1 <= secs <= 15):
                         secs = 3.0
                     graph["11"]["inputs"]["seconds"] = secs
+                    # 步数：6 步 turbo 会明显软化音频，默认 8 步
+                    steps = int(req.steps or 8)
+                    if not (4 <= steps <= 20):
+                        steps = 8
+                    graph["10"]["inputs"]["value"] = steps
                     graph["12"]["inputs"]["prompt"] = req.prompt
                     seed = int(req.seed) if req.seed is not None else random.randint(1, 2**31 - 1)
                     graph["14"]["inputs"]["noise_seed"] = seed
@@ -3543,7 +3549,7 @@ def _video_worker(job_id, req):
 def _video_public(job):
     out = {k: job.get(k) for k in
            ("id", "model", "status", "progress", "prompt", "size", "seconds",
-            "frames", "audio", "seed", "created", "file", "url",
+            "frames", "steps", "audio", "seed", "created", "file", "url",
             "duration", "bytes", "error", "tela")}
     return out
 
@@ -3714,6 +3720,10 @@ def api_video_generations(req: VideoReq, request: Request):
     audio = (req.audio or "generate").lower()
     if audio not in ("generate", "none", "forced"):
         raise HTTPException(400, "audio 只能是 generate/none/forced")
+    if req.steps is not None:
+        req.steps = int(req.steps)
+        if not (4 <= req.steps <= 20):
+            raise HTTPException(400, "steps 需在 4~20")
     # 只把校验后的值传给 worker
     req.prompt = prompt
     req.size = f"{w}x{h}"
@@ -3730,6 +3740,7 @@ def api_video_generations(req: VideoReq, request: Request):
                             "store": store,
                             "prompt": prompt, "size": f"{w}x{h}",
                             "seconds": req.seconds, "frames": req.frames,
+                            "steps": req.steps,
                             "audio": audio, "seed": req.seed,
                             "owner": _video_owner(req.apikey, request),
                             "created": time.time()}

@@ -601,6 +601,13 @@
             <option value="15">15 秒</option>
           </select>
         </label>
+        <label class="small">Raylight 步数
+          <select id="vidSteps">
+            <option value="6">6 步（快，音频偏软）</option>
+            <option value="8" selected>8 步（推荐）</option>
+            <option value="10">10 步（更慢）</option>
+          </select>
+        </label>
         <label class="small" style="flex-direction:row;align-items:center;gap:6px">
           <input type="checkbox" id="vidAudio" checked> 生成音频
         </label>
@@ -4228,6 +4235,7 @@ async function runVideo(){
     prompt,
     size: document.getElementById("vidSize").value,
     seconds: Number(document.getElementById("vidSeconds").value),
+    steps: Number((document.getElementById("vidSteps") || {}).value) || 8,
     audio: document.getElementById("vidAudio").checked ? "generate" : "none",
   };
   VID_RUN = {models, jobs:{}, base};
@@ -4296,6 +4304,7 @@ function vidWatch(model, id){
           if(j.size) bits.push(j.size);
           if(j.seconds) bits.push(Number(j.seconds).toFixed(1) + "s");
           bits.push(j.audio === "generate" ? "含音频" : "无音频");
+          if(j.steps && model === "raylight") bits.push(j.steps + " 步");
           const tail = [];
           if(j.bytes) tail.push((j.bytes / 1048576).toFixed(1) + "MB");
           if(j.duration) tail.push("耗时 " + j.duration + "s");

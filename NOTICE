@@ -1,5 +1,10 @@
 ImageHub
 
+2026-12-10  v1.25.0 Raylight 步数可选，默认 8 步：
+- /api/video/generations 新增 steps（4~20），Raylight 工作流节点 10 生效；
+- 视频页新增「Raylight 步数」6/8/10，默认 8；
+- 6 步 turbo 会软化音频；同提示词/种子实测 8 步：RMS +1.7dB、频谱质心 +96Hz、2~8kHz 能量 +32%；
+- 代价：3 秒约 175s（6 步）→ 228s（8 步）。
 2026-12-10  v1.24.6 ASR 卸载竞态与进程校验加固：
 - worker /unload 在 active>0 时返回 409，不再卸掉正在转写的模型；
 - 网关卸载后复核 active，再决定是否停 worker；仍有在途请求返回 409；
