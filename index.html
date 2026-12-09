@@ -3695,11 +3695,11 @@ document.querySelectorAll(".nav a[data-page]").forEach(a=>{
 
 let VID_TIMER = null, VID_ID = null;
 
-const VIDEO_15S_TEMPLATE = `integrated_multimodal_description: [Shot 1] 电影感写实，东方美学。江南雨巷，一位身穿淡色汉服的少女站在青石板路上，手持油纸伞，回眸微笑看向镜头。镜头缓慢小幅推进，85mm 镜头，浅景深。细雨在柔和逆光中落下，雨滴、发丝、衣料纹理和真实皮肤质感清晰可见。 [Shot 2] 00:05.000，切到中近景，她停在檐下的小花摊旁，轻触一束淡粉色花，用温柔自然的声音（S1）说：<d>[Chinese] 这些花真漂亮。</d> [Shot 3] 00:10.000，镜头缓慢小幅拉远，花摊摊主微笑着把花束递给她，背后行人撑伞在雨中虚化走过。
+const VIDEO_15S_TEMPLATE = `integrated_multimodal_description: [Shot 1] 电影感写实，东方美学。江南雨巷，一位身穿淡色汉服的少女站在青石板路上，手持油纸伞，回眸微笑看向镜头。镜头缓慢小幅推进，85mm 镜头，浅景深。细雨在柔和逆光中落下，发丝、衣料纹理和皮肤质感清晰。少女用清晰、靠前、干净而温柔的声音（S1）轻声说：<d>[Chinese] 你好，欢迎来到江南。</d> [Shot 2] 00:05.000，切到中近景，她停在檐下的小花摊旁，指尖轻触淡粉色花瓣，用同样清晰靠前的声音（S1）说：<d>[Chinese] 这些花真漂亮。</d> [Shot 3] 00:10.000，镜头缓慢小幅拉远，花摊摊主微笑着把花束递给她，背景行人撑伞虚化走过，整体保持安静。
 
-overall_soundscape: 细雨轻打油纸伞和湿漉漉的青石板，轻柔的脚步声靠近，汉服衣料摩擦，远处传来市集人声和自行车铃。
+overall_soundscape: 安静的雨巷，细雨轻柔地落在油纸伞和青石板上，脚步很轻，远处只有很淡的水声。
 
-non_diegetic_music: 慢速古筝音符，伴随持续的低音弦乐，逐渐温暖并淡出。`;
+non_diegetic_music: 低音量古筝，速度很慢，始终低于人声。`;
 
 function fmtTime(ts){
   if(!ts) return "—";
