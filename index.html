@@ -257,6 +257,7 @@
   <a href="#" data-page="library">图库</a>
   <a href="#" data-page="voicelib">语音库</a>
   <a href="#" data-page="tts">TTS</a>
+  <a href="#" data-page="video">视频</a>
   <a href="#" data-page="api">API 调用</a>
   <a href="#" data-page="admin" id="navAdmin" style="display:none">管理</a>
   <a href="http://192.168.0.70:5568" target="_blank" rel="noopener" class="comfyLink">ComfyUI ↗</a>
@@ -509,6 +510,55 @@
     </div>
 
     <div id="ttsOut" style="margin-top:14px"></div>
+  </div>
+</div>
+<div class="page" data-page="video">
+  <div class="panel" id="videoTool">
+    <h2>MiniMax H3 视频</h2>
+    <div class="sub" style="line-height:1.8">
+      Tela FL2VA INT4 · 文生视频 + 32kHz 立体声 · 单卡 3090。<br>
+      首次请求会启动视频服务并加载权重，约 10~20 秒；之后复用。
+    </div>
+    <label class="small" style="margin-top:12px">提示词
+      <textarea id="vidPrompt" rows="4" placeholder="描述画面、人物、动作、台词和环境声；例如：A woman in a warm cafe looks at the camera and says: Welcome to our bookstore cafe."></textarea>
+    </label>
+    <div class="row" style="margin-top:10px;gap:14px;flex-wrap:wrap;align-items:flex-end">
+      <label class="small">尺寸
+        <select id="vidSize">
+          <option value="736x1024" selected>736×1024 竖屏</option>
+          <option value="1024x736">1024×736 横屏</option>
+          <option value="1280x704">1280×704 横屏</option>
+          <option value="704x1280">704×1280 竖屏</option>
+        </select>
+      </label>
+      <label class="small">时长
+        <select id="vidSeconds">
+          <option value="3" selected>3 秒</option>
+          <option value="5">5 秒</option>
+          <option value="10">10 秒</option>
+        </select>
+      </label>
+      <label class="small" style="flex-direction:row;align-items:center;gap:6px">
+        <input type="checkbox" id="vidAudio" checked> 生成音频
+      </label>
+      <button class="mini" id="vidBtn" onclick="runVideo()">生成视频</button>
+      <span id="vidStatus" class="sub"></span>
+    </div>
+    <div style="margin-top:12px;height:10px;background:#10151f;border:1px solid var(--line);border-radius:999px;overflow:hidden">
+      <div id="vidBar" style="height:100%;width:0%;background:linear-gradient(90deg,#7aa2ff,#b98bff);transition:width .3s"></div>
+    </div>
+    <video id="vidPlayer" controls playsinline
+           style="display:none;width:100%;max-width:720px;margin-top:14px;border-radius:10px;background:#000"></video>
+    <div id="vidMeta" class="sub" style="margin-top:8px"></div>
+  </div>
+  <div class="panel">
+    <h2>说明</h2>
+    <div class="sub" style="line-height:1.9">
+      · 视频任务占用 GPU，生成期间图像/TTS 会等待；完成后释放。<br>
+      · 时长和分辨率越大越慢；3090 上 3 秒约 30~60 秒，10 秒更长。<br>
+      · 音频由 H3 原生生成，包含台词、环境声和音乐；取消勾选则只出视频。<br>
+      · 首次使用前需准备 FL2VA INT4、video VAE、audio VAE 和 ffmpeg 镜像。
+    </div>
   </div>
 </div>
 <div class="page" data-page="voicelib">
@@ -3623,6 +3673,76 @@ document.querySelectorAll(".nav a[data-page]").forEach(a=>{
   try{ saved = localStorage.getItem("imagehub.page") || "work"; }catch(e){}
   switchPage(saved);
 })();
+
+let VID_TIMER = null, VID_ID = null;
+async function runVideo(){
+  const prompt = (document.getElementById("vidPrompt").value || "").trim();
+  const status = document.getElementById("vidStatus");
+  const btn = document.getElementById("vidBtn");
+  const bar = document.getElementById("vidBar");
+  const player = document.getElementById("vidPlayer");
+  const meta = document.getElementById("vidMeta");
+  if(!prompt){ showToast("请先填写视频提示词", "err"); return; }
+  btn.disabled = true; status.textContent = "提交中…"; bar.style.width = "0%";
+  player.style.display = "none"; player.removeAttribute("src"); meta.textContent = "";
+  try{
+    const r = await fetch("/api/video/generations", {
+      method:"POST", headers:{"Content-Type":"application/json"},
+      body: JSON.stringify({
+        prompt,
+        size: document.getElementById("vidSize").value,
+        seconds: Number(document.getElementById("vidSeconds").value),
+        audio: document.getElementById("vidAudio").checked ? "generate" : "none",
+      }),
+    });
+    const raw = await r.text();
+    if(!r.ok) throw new Error(raw.slice(0,200));
+    const job = JSON.parse(raw);
+    VID_ID = job.id;
+    status.textContent = "排队中…";
+    if(VID_TIMER) clearInterval(VID_TIMER);
+    VID_TIMER = setInterval(vidPoll, 2000);
+  }catch(e){
+    btn.disabled = false; status.textContent = "失败";
+    showToast("视频提交失败：" + e.message, "err");
+  }
+}
+async function vidPoll(){
+  if(!VID_ID) return;
+  const status = document.getElementById("vidStatus");
+  const bar = document.getElementById("vidBar");
+  const player = document.getElementById("vidPlayer");
+  const meta = document.getElementById("vidMeta");
+  const btn = document.getElementById("vidBtn");
+  try{
+    const r = await fetch(`/api/video/jobs/${VID_ID}`);
+    const raw = await r.text();
+    if(!r.ok) throw new Error(raw.slice(0,200));
+    const j = JSON.parse(raw);
+    const p = Math.max(0, Math.min(100, Number(j.progress || 0)));
+    bar.style.width = p + "%";
+    if(j.status === "completed"){
+      if(VID_TIMER){ clearInterval(VID_TIMER); VID_TIMER = null; }
+      status.textContent = `完成 · ${j.duration || "?"}s`;
+      player.src = (j.url || `/api/video/jobs/${VID_ID}/content`) + "?t=" + Date.now();
+      player.style.display = "block";
+      meta.textContent = `${j.size} · ${j.audio === "generate" ? "含音频" : "无音频"} · ${j.frames || ""}${j.frames ? " 帧" : ""}`;
+      btn.disabled = false;
+    }else if(j.status === "failed"){
+      if(VID_TIMER){ clearInterval(VID_TIMER); VID_TIMER = null; }
+      status.textContent = "失败";
+      meta.textContent = j.error || "视频生成失败";
+      btn.disabled = false;
+    }else{
+      status.textContent = `${j.status === "queued" ? "排队中" : "生成中"} ${p}%`;
+    }
+  }catch(e){
+    if(VID_TIMER){ clearInterval(VID_TIMER); VID_TIMER = null; }
+    status.textContent = "失败";
+    meta.textContent = e.message;
+    btn.disabled = false;
+  }
+}
 
 initApiBase();
 refreshModelChips();

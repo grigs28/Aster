@@ -45,7 +45,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.21.1"         # ImageHub 版本号（1.21.1：Tela H3-Image 对比）
+APP_VERSION = "1.22.0"         # ImageHub 版本号（1.22.0：Tela H3 视频 tab）
 APP_BUILD = "2026-12-09"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -142,7 +142,7 @@ ASR_CFG_MODELS = ("qwen3-asr-1.7b", "paraformer-zh", "sensevoice-small",
 ASR_PER_CARD_MAX = {"qwen3-asr-1.7b": 4, "paraformer-zh": 16,
                     "sensevoice-small": 16, "whisper-large-v3-turbo": 10,
                     "granite-speech-4.1-2b": 4}
-IMG_MODELS = ("qwen", "zimage", "moss", "edit", "h3")
+IMG_MODELS = ("qwen", "zimage", "moss", "edit", "h3", "h3t", "h3v")
 
 
 def _load_settings():
@@ -642,6 +642,15 @@ SERVICES = {
                   "/opt/tela-models/text_encoders/qwen3vl_32b_minimax_h3_int4.safetensors",
                   "/opt/tela-models/vae/ostris_h3_image_vae_fp16.safetensors"],
     },
+    "h3v": {
+        "port": 5573, "cwd": BASE_DIR,
+        "cmd": [os.path.join(BASE_DIR, "tools", "tela_h3v.sh")],
+        "health_path": "/health", "api": "tela",
+        "needs": ["/opt/tela-models/diffusion_models/minimax-h3-fl2va-int4.safetensors",
+                  "/opt/tela-models/text_encoders/qwen3vl_32b_minimax_h3_int4.safetensors",
+                  "/opt/tela-models/vae/minimax_h3_video_vae_int8_convrot.safetensors",
+                  "/opt/tela-models/vae/minimax_h3_audio_vae_fp32.safetensors"],
+    },
 }
 
 def _model_ready(model_key):
@@ -666,6 +675,10 @@ MODELS = {
             "size": (1024, 1024), "max_size": 2048, "warm": (1024, 1024),
             "note": "Tela INT4 W4A8，单卡，速度/显存优化；用于与 h3 对比",
             "gpus": "GPU1 · 单卡", "direct_only": True},
+    "h3v": {"name": "h3v", "svc": "h3v", "label": "MiniMax H3 Video (Tela)",
+            "size": (736, 1024), "max_size": 2048, "warm": (736, 1024),
+            "note": "Tela FL2VA INT4，文生视频 + 32kHz 音频",
+            "gpus": "GPU0 · 单卡", "hidden": True, "direct_only": True},
     "qwen": {"name": "qwen", "svc": "qwen", "label": "Qwen-Image-2.1-Turbo",
              "size": (1024, 1024), "max_size": 2048, "warm": (640, 640),
              "note": "Elo1047，8步，中文排版强",
@@ -1745,11 +1758,24 @@ def _image_session():
         _image_done()
 
 
+def _pid_matches(pid, svc_key):
+    """pid 可能被系统复用；只对命令匹配的进程发进程组信号。"""
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            cmd = f.read().decode(errors="ignore").replace("\x00", " ")
+    except OSError:
+        return False
+    svc = SERVICES.get(svc_key) or {}
+    needle = svc.get("app") or os.path.basename(
+        (svc.get("cmd") or [""])[0])
+    return bool(needle and needle in cmd)
+
+
 def stop_service(svc_key):
     """停止服务进程组（uvicorn 可能会拉起子进程）"""
     import signal
     pid = _read_pid(svc_key)
-    if pid:
+    if pid and _pid_matches(pid, svc_key):
         try:
             os.killpg(os.getpgid(pid), signal.SIGTERM)
         except Exception:
@@ -1798,6 +1824,12 @@ def start_service(svc_key, timeout=600):
     env = os.environ.copy()
     env.update({k: str(v) for k, v in svc.get("env", {}).items()})
     _img_gpus = (_settings.get("img_models", {}).get(svc_key) or {}).get("gpus")
+    if svc_key in ("h3t", "h3v"):
+        # Tela 容器按单卡运行，GPU 由设置页决定；未配置时用默认卡
+        if _img_gpus:
+            env["TELA_GPU"] = str(_img_gpus[0])
+        else:
+            env["TELA_GPU"] = "1" if svc_key in ("h3t", "h3v") else "0"
     if _img_gpus:
         env["CUDA_VISIBLE_DEVICES"] = ",".join(str(g) for g in _img_gpus)
         if len(_img_gpus) < 2:
@@ -1863,14 +1895,19 @@ def start_service(svc_key, timeout=600):
             return True
         if p.poll() is not None:
             # 有些服务（sd.cpp）加载后会 fork/退出父进程，端口随后才就绪；
-            # 退码 0 时再给子进程一点时间，能探活就按成功处理。
-            for _ in range(6):
-                time.sleep(2)
-                if svc_alive(svc_key):
-                    _svc_health_set(svc_key, True)
-                    logger.info(f"服务 {svc_key} 就绪（父进程已退出，端口可用）")
-                    return True
+            # 只有正常退出（0）才给子进程宽限，异常退出直接失败。
+            if p.returncode == 0:
+                for _ in range(6):
+                    time.sleep(2)
+                    if svc_alive(svc_key):
+                        _svc_health_set(svc_key, True)
+                        logger.info(f"服务 {svc_key} 就绪（父进程已退出，端口可用）")
+                        return True
             _svc_health_set(svc_key, False)
+            try:
+                os.remove(_pidfile(svc_key))
+            except OSError:
+                pass
             raise RuntimeError(f"服务 {svc_key} 启动失败，退出码 {p.returncode}，"
                                f"详见 /var/log/imagehub_{svc_key}.log")
     _svc_health_set(svc_key, False)
@@ -2445,6 +2482,8 @@ def _ensure_scheduler():
 def _target_for(model_key, backend=None):
     be = (backend or _settings.get("backend", "comfy") or "comfy").lower()
     spec = MODELS.get(model_key, {})
+    if spec.get("direct_only"):
+        return "direct:" + model_key
     if be in ("comfy", "comfyui", "com") or spec.get("comfy_only"):
         return "comfy:" + model_key
     return "direct:" + model_key
@@ -2589,6 +2628,8 @@ def run_model(model_key, prompt, width, height, seed, backend=None):
     be = (backend or _settings.get("backend", "comfy") or "comfy").lower()
     if MODELS.get(model_key, {}).get("comfy_only"):
         be = "comfy"
+    if MODELS.get(model_key, {}).get("direct_only"):
+        be = "direct"
     with _admit(_target_for(model_key, be)):
         with _image_session():
             return _run_model_impl(model_key, prompt, width, height, seed,
@@ -3047,6 +3088,188 @@ class CompareReq(BaseModel):
     width: Optional[int] = None
     height: Optional[int] = None
     seed: Optional[int] = None
+
+
+class VideoReq(BaseModel):
+    prompt: str = ""
+    size: str = "736x1024"
+    seconds: float = 3.0
+    frames: Optional[int] = None
+    audio: str = "generate"
+    seed: Optional[int] = None
+    apikey: Optional[str] = None
+
+
+_VIDEO_JOBS = {}
+_VIDEO_JOBS_LOCK = threading.Lock()
+VIDEO_DIR = os.path.join(OUTPUT_DIR, "video")
+os.makedirs(VIDEO_DIR, exist_ok=True)
+
+
+def _video_set(job_id, **kw):
+    with _VIDEO_JOBS_LOCK:
+        job = _VIDEO_JOBS.get(job_id)
+        if job:
+            job.update(kw)
+
+
+def _video_get_json(url, timeout=10):
+    with urllib.request.urlopen(url, timeout=timeout) as r:
+        return json.loads(r.read())
+
+
+def _video_get_bytes(url, timeout=120):
+    with urllib.request.urlopen(url, timeout=timeout) as r:
+        return r.read()
+
+
+def _video_worker(job_id, req):
+    """视频任务独立线程：从入队到 MP4 下载完成，全程持有图像会话。"""
+    t0 = time.time()
+    try:
+        with _admit(_target_for("h3v", "direct")):
+            with _image_session():
+                _stop_comfy()
+                acquire_model("h3v")
+                try:
+                    port = SERVICES["h3v"]["port"]
+                    payload = {"prompt": req.prompt, "size": req.size,
+                               "audio": req.audio}
+                    if req.frames:
+                        payload["frames"] = int(req.frames)
+                    else:
+                        payload["seconds"] = float(req.seconds)
+                    if req.seed is not None:
+                        payload["seed"] = int(req.seed)
+                    r = http_post(f"http://127.0.0.1:{port}/v1/videos",
+                                  payload, timeout=120)
+                    vid = r.get("id")
+                    if not vid:
+                        raise RuntimeError("Tela 未返回视频任务 ID")
+                    _video_set(job_id, status="running", tela_id=vid,
+                               progress=0)
+                    deadline = time.time() + 1800
+                    st = {}
+                    while time.time() < deadline:
+                        time.sleep(2)
+                        st = _video_get_json(
+                            f"http://127.0.0.1:{port}/v1/videos/{vid}",
+                            timeout=15)
+                        status = (st.get("status") or "").lower()
+                        prog = int(st.get("progress") or 0)
+                        _video_set(job_id, status="running",
+                                   progress=max(0, min(100, prog)))
+                        if status == "completed":
+                            break
+                        if status == "failed":
+                            err = st.get("error") or {}
+                            raise RuntimeError(
+                                err.get("message") or "视频生成失败")
+                    else:
+                        raise RuntimeError("视频生成超时（1800s）")
+                    data = _video_get_bytes(
+                        f"http://127.0.0.1:{port}/v1/videos/{vid}/content",
+                        timeout=300)
+                    name = f"vid_{job_id}.mp4"
+                    with open(os.path.join(VIDEO_DIR, name), "wb") as f:
+                        f.write(data)
+                    try:
+                        req_del = urllib.request.Request(
+                            f"http://127.0.0.1:{port}/v1/videos/{vid}",
+                            method="DELETE")
+                        urllib.request.urlopen(req_del, timeout=10).read()
+                    except Exception:
+                        pass
+                    meta = (st.get("tela") or {})
+                    _video_set(job_id, status="completed", progress=100,
+                               file=name, url=f"/video/{name}",
+                               duration=round(time.time() - t0, 1),
+                               tela=meta)
+                finally:
+                    release_model()
+    except Exception as e:
+        logger.exception("视频任务失败: %s", job_id)
+        _video_set(job_id, status="failed", error=str(e)[:500],
+                   duration=round(time.time() - t0, 1))
+
+
+def _video_public(job):
+    out = {k: job.get(k) for k in
+           ("id", "status", "progress", "prompt", "size", "seconds",
+            "frames", "audio", "seed", "created", "file", "url",
+            "duration", "error", "tela")}
+    return out
+
+
+@app.post("/api/video/generations")
+def api_video_generations(req: VideoReq, request: Request):
+    if not _api_authed(req.apikey, request):
+        raise HTTPException(401, "需要登录或 API Key")
+    prompt = (req.prompt or "").strip()
+    if not prompt:
+        raise HTTPException(400, "prompt 不能为空")
+    if len(prompt) > 6000:
+        raise HTTPException(400, "prompt 不能超过 6000 字")
+    m = re.fullmatch(r"(\d{2,5})x(\d{2,5})", (req.size or "").strip())
+    if not m:
+        raise HTTPException(400, "size 必须是 宽x高")
+    w, h = int(m.group(1)), int(m.group(2))
+    if not (256 <= w <= 2048 and 256 <= h <= 2048):
+        raise HTTPException(400, "视频宽高需在 256~2048")
+    if req.frames is None and not (1 <= float(req.seconds) <= 15):
+        raise HTTPException(400, "seconds 需在 1~15")
+    if req.frames is not None and not (5 <= int(req.frames) <= 481):
+        raise HTTPException(400, "frames 需在 5~481")
+    audio = (req.audio or "generate").lower()
+    if audio not in ("generate", "none", "forced"):
+        raise HTTPException(400, "audio 只能是 generate/none/forced")
+    jid = uuid.uuid4().hex[:12]
+    with _VIDEO_JOBS_LOCK:
+        _VIDEO_JOBS[jid] = {"id": jid, "status": "queued", "progress": 0,
+                            "prompt": prompt, "size": f"{w}x{h}",
+                            "seconds": req.seconds, "frames": req.frames,
+                            "audio": audio, "seed": req.seed,
+                            "created": time.time()}
+    threading.Thread(target=_video_worker, args=(jid, req),
+                     daemon=True).start()
+    return _video_public(_VIDEO_JOBS[jid])
+
+
+@app.get("/api/video/jobs/{job_id}")
+def api_video_job(job_id: str):
+    with _VIDEO_JOBS_LOCK:
+        job = _VIDEO_JOBS.get(job_id)
+        if not job:
+            raise HTTPException(404, "任务不存在")
+        return _video_public(job)
+
+
+@app.get("/api/video/jobs/{job_id}/content")
+def api_video_content(job_id: str):
+    with _VIDEO_JOBS_LOCK:
+        job = _VIDEO_JOBS.get(job_id)
+        if not job:
+            raise HTTPException(404, "任务不存在")
+        name = job.get("file")
+        status = job.get("status")
+    if status != "completed" or not name:
+        raise HTTPException(409, "视频尚未完成")
+    path = os.path.join(VIDEO_DIR, os.path.basename(name))
+    if not os.path.isfile(path):
+        raise HTTPException(404, "视频文件不存在")
+    return FileResponse(path, media_type="video/mp4",
+                        filename=os.path.basename(name))
+
+
+@app.get("/video/{filename}")
+def serve_video(filename: str):
+    name = os.path.basename(filename or "")
+    if not name or name != filename or not name.endswith(".mp4"):
+        raise HTTPException(404, "视频不存在")
+    path = os.path.join(VIDEO_DIR, name)
+    if not os.path.isfile(path):
+        raise HTTPException(404, "视频不存在")
+    return FileResponse(path, media_type="video/mp4")
 
 
 def _gpu_label(model_key):

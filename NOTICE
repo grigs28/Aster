@@ -1,5 +1,13 @@
 ImageHub
 
+2026-12-09  v1.22.0 Tela H3 视频：
+- 新增 h3v 服务（Tela FL2VA INT4 + video/audio VAE + ffmpeg，GPU1）；
+- 新增视频任务接口：POST /api/video/generations、GET /api/video/jobs/{id}、/content、/video/{file}；
+- 视频任务从入队到 MP4 下载完成全程持有图像会话，完成后释放；
+- UI 增加「视频」tab：提示词、尺寸、3/5/10 秒、音频开关、进度条、播放器；
+- 默认 3 秒 736×1024，实测 54.4s 完成（Tela wall 42.3s，DiT 34.5s）；
+- 启动前停止 ComfyUI，视频服务默认 GPU1，避免与 GPU0 的 ComfyUI 抢显存；
+- 安全审查修复：启动宽限仅限退出码 0、TELA_GPU 传递、target/backend 一致、pid 匹配后再 killpg。
 2026-12-09  v1.21.1 Tela H3-Image 对比模型：
 - 新增 h3t（MiniMax H3-Image / Tela INT4 单卡），原 h3（sd.cpp）保留；
 - Tela 通过 Docker 镜像 tela:0.5.18-ffmpeg 运行，wrapper 由 BFF 起停；
