@@ -25,6 +25,7 @@ import math
 import os
 import queue
 import queue_sched
+import random
 import re
 import signal
 import socket
@@ -46,7 +47,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.23.1"         # ImageHub 版本号（1.23.1：ASR 入库开关）
+APP_VERSION = "1.23.2"         # ImageHub 版本号（1.23.2：Raylight 视频与 ASR 库）
 APP_BUILD = "2026-12-09"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -728,6 +729,15 @@ SERVICES = {
                   "/opt/tela-models/vae/minimax_h3_video_vae_int8_convrot.safetensors",
                   "/opt/tela-models/vae/minimax_h3_audio_vae_fp32.safetensors"],
     },
+    "h3ray": {
+        "port": 8190, "cwd": BASE_DIR,
+        "cmd": [os.path.join(BASE_DIR, "tools", "raylight_h3.sh")],
+        "health_path": "/system_stats", "api": "raylight",
+        "needs": ["/opt/raylight-models/diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+                  "/opt/raylight-models/text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+                  "/opt/raylight-models/vae/minimax_h3_video_vae_fp16.safetensors",
+                  "/opt/raylight-models/vae/minimax_h3_audio_vae_fp32.safetensors"],
+    },
 }
 
 def _model_ready(model_key):
@@ -756,6 +766,10 @@ MODELS = {
             "size": (736, 1024), "max_size": 2048, "warm": (736, 1024),
             "note": "Tela FL2VA INT4，文生视频 + 32kHz 音频",
             "gpus": "GPU0 · 单卡", "hidden": True, "direct_only": True},
+    "h3ray": {"name": "h3ray", "svc": "h3ray", "label": "MiniMax H3 Video (Raylight)",
+              "size": (768, 1024), "max_size": 2048, "warm": (768, 1024),
+              "note": "Raylight 双卡 USP，ComfyUI 后端",
+              "gpus": "GPU0+GPU1", "hidden": True, "direct_only": True},
     "qwen": {"name": "qwen", "svc": "qwen", "label": "Qwen-Image-2.1-Turbo",
              "size": (1024, 1024), "max_size": 2048, "warm": (640, 640),
              "note": "Elo1047，8步，中文排版强",
@@ -3180,6 +3194,7 @@ class CompareReq(BaseModel):
 
 
 class VideoReq(BaseModel):
+    model: str = "tela"
     prompt: str = ""
     size: str = "736x1024"
     seconds: float = 3.0
@@ -3207,8 +3222,128 @@ def _video_get_json(url, timeout=10):
         return json.loads(r.read())
 
 
+def _raylight_preset(w, h):
+    if abs(w - h) <= 32:
+        return "Квадрат 1:1 — 768x768"
+    if h > w:
+        return ("Вертикаль 9:16 — 768x1344 (Shorts, Reels)"
+                if h / max(1, w) >= 1.5 else "Вертикаль 3:4 — 768x1024")
+    return ("Горизонт 16:9 — 1344x768 (максимум)"
+            if w / max(1, h) >= 1.5 else "Горизонт 4:3 — 1024x768")
+
+
+def _raylight_find_output(entry):
+    outs = (entry or {}).get("outputs") or {}
+    for _node, out in outs.items():
+        for key in ("images", "gifs", "videos", "files"):
+            items = out.get(key) if isinstance(out, dict) else None
+            if isinstance(items, list):
+                for it in items:
+                    if isinstance(it, dict) and (it.get("filename") or "").lower().endswith(".mp4"):
+                        return it
+    return None
+
+
+def _video_worker_raylight(job_id, req):
+    t0 = time.time()
+    try:
+        if not _model_enabled("h3ray"):
+            raise RuntimeError("模型 h3ray 已禁用")
+        if not _model_ready("h3ray"):
+            raise RuntimeError("h3ray 模型未就绪")
+        with _admit(_target_for("h3ray", "direct")):
+            with _image_session():
+                _stop_comfy()
+                acquire_model("h3ray")
+                try:
+                    port = SERVICES["h3ray"]["port"]
+                    try:
+                        w, h = [int(x) for x in req.size.lower().split("x")]
+                    except Exception:
+                        w, h = 768, 1024
+                    tpl = os.path.join(BASE_DIR, "tools", "raylight_h3_t2v.json")
+                    with open(tpl, encoding="utf-8") as f:
+                        graph = json.load(f)
+                    graph["1"]["inputs"]["GPU_SELECT"] = "0,1"
+                    graph["1"]["inputs"]["GPU"] = 2
+                    graph["9"]["inputs"]["preset"] = _raylight_preset(w, h)
+                    graph["11"]["inputs"]["seconds"] = float(req.seconds or 3)
+                    graph["12"]["inputs"]["prompt"] = req.prompt
+                    seed = int(req.seed) if req.seed is not None else random.randint(1, 2**31 - 1)
+                    graph["14"]["inputs"]["noise_seed"] = seed
+                    graph["18"]["inputs"]["filename_prefix"] = f"video/raylight_{job_id}"
+                    r = http_post(f"http://127.0.0.1:{port}/prompt",
+                                  {"prompt": graph, "client_id": job_id}, timeout=120)
+                    pid = r.get("prompt_id")
+                    if not pid:
+                        raise RuntimeError("Raylight 未返回 prompt_id")
+                    _video_set(job_id, status="running", progress=10,
+                               tela_id=pid)
+                    deadline = time.time() + 1800
+                    item = None
+                    entry = {}
+                    while time.time() < deadline:
+                        time.sleep(3)
+                        hist = _video_get_json(
+                            f"http://127.0.0.1:{port}/history/{pid}", timeout=15)
+                        entry = hist.get(pid) or {}
+                        if entry:
+                            item = _raylight_find_output(entry)
+                            if item:
+                                break
+                            st = entry.get("status") or {}
+                            if st.get("status_str") == "error":
+                                raise RuntimeError("Raylight 生成失败")
+                            _video_set(job_id, status="running", progress=60)
+                    if not item:
+                        raise RuntimeError("Raylight 生成超时（1800s）")
+                    _video_set(job_id, status="running", progress=90)
+                    from urllib.parse import quote as _q
+                    fn = item.get("filename") or ""
+                    sub = item.get("subfolder") or ""
+                    typ = item.get("type") or "output"
+                    url = (f"http://127.0.0.1:{port}/view?filename={_q(fn)}"
+                           f"&subfolder={_q(sub)}&type={_q(typ)}")
+                    with _VIDEO_JOBS_LOCK:
+                        store = bool((_VIDEO_JOBS.get(job_id) or {}).get("store", True))
+                    name = (f"vid_{job_id}.mp4" if store
+                            else f"tmp_api_vid_{job_id}.mp4")
+                    out_path = os.path.join(VIDEO_DIR, name)
+                    _video_download(url, out_path, timeout=300)
+                    if not store:
+                        _api_temp_add(out_path)
+                    else:
+                        with _VIDEO_JOBS_LOCK:
+                            job = dict(_VIDEO_JOBS.get(job_id) or {})
+                        job.update(model="raylight", seed=seed)
+                        _video_write_meta(job)
+                    _video_set(job_id, status="completed", progress=100,
+                               file=name, url=f"/video/{name}",
+                               duration=round(time.time() - t0, 1),
+                               tela={"wall_ms": int((time.time() - t0) * 1000)})
+                    # 删除 Raylight 自己的输出，避免重复占盘
+                    try:
+                        src = os.path.realpath(os.path.join(
+                            "/opt/raylight-output", sub or "", fn))
+                        root = os.path.realpath("/opt/raylight-output") + os.sep
+                        if src.startswith(root) and os.path.isfile(src):
+                            os.unlink(src)
+                    except OSError:
+                        pass
+                finally:
+                    release_model()
+    except Exception as e:
+        logger.exception("Raylight 视频任务失败: %s", job_id)
+        _video_set(job_id, status="failed", error=str(e)[:500],
+                   duration=round(time.time() - t0, 1))
+
+
 def _video_worker(job_id, req):
     """视频任务独立线程：从入队到 MP4 下载完成，全程持有图像会话。"""
+    with _VIDEO_JOBS_LOCK:
+        _vmodel = (_VIDEO_JOBS.get(job_id) or {}).get("model", "tela")
+    if _vmodel == "raylight":
+        return _video_worker_raylight(job_id, req)
     t0 = time.time()
     try:
         if not _model_enabled("h3v"):
@@ -3292,7 +3427,7 @@ def _video_worker(job_id, req):
 
 def _video_public(job):
     out = {k: job.get(k) for k in
-           ("id", "status", "progress", "prompt", "size", "seconds",
+           ("id", "model", "status", "progress", "prompt", "size", "seconds",
             "frames", "audio", "seed", "created", "file", "url",
             "duration", "error", "tela")}
     return out
@@ -3408,10 +3543,14 @@ def api_video_generations(req: VideoReq, request: Request):
         clen = 0
     if clen > 65536:
         raise HTTPException(413, "请求体过大")
-    if not _model_enabled("h3v"):
-        raise HTTPException(403, "模型 h3v 已禁用")
-    if not _model_ready("h3v"):
-        raise HTTPException(503, "h3v 模型未就绪")
+    vmodel = (req.model or "tela").strip().lower()
+    if vmodel not in ("tela", "raylight"):
+        raise HTTPException(400, "model 只能是 tela/raylight")
+    svc_key = "h3v" if vmodel == "tela" else "h3ray"
+    if not _model_enabled(svc_key):
+        raise HTTPException(403, f"模型 {svc_key} 已禁用")
+    if not _model_ready(svc_key):
+        raise HTTPException(503, f"{svc_key} 模型未就绪")
     raw_prompt = req.prompt or ""
     if len(raw_prompt) > 8000:
         raise HTTPException(400, "prompt 过长")
@@ -3451,7 +3590,8 @@ def api_video_generations(req: VideoReq, request: Request):
     api_call = bool(req.apikey)
     store = (not api_call) or _api_store("video")
     with _VIDEO_JOBS_LOCK:
-        _VIDEO_JOBS[jid] = {"id": jid, "status": "queued", "progress": 0,
+        _VIDEO_JOBS[jid] = {"id": jid, "model": vmodel,
+                            "status": "queued", "progress": 0,
                             "store": store,
                             "prompt": prompt, "size": f"{w}x{h}",
                             "seconds": req.seconds, "frames": req.frames,
@@ -3545,6 +3685,7 @@ def api_video_library(request: Request, apikey: Optional[str] = None,
                     "seconds": meta.get("seconds"),
                     "frames": meta.get("frames"),
                     "audio": meta.get("audio") or "generate",
+                    "model": meta.get("model") or "tela",
                     "seed": meta.get("seed"),
                     "created": meta.get("created") or 0,
                     "duration": meta.get("duration")})
@@ -6338,6 +6479,42 @@ def api_asr_history(request: Request, limit: int = 20, offset: int = 0,
             "duration", "elapsed", "rtf"]
     return {"rows": [dict(zip(keys, r)) for r in rows], "total": total,
             "limit": limit, "offset": offset}
+
+
+class ASRHistoryReq(BaseModel):
+    ids: List[str] = []
+    apikey: Optional[str] = None
+
+
+@app.post("/api/asr/history/batch-delete")
+def api_asr_history_batch_delete(req: ASRHistoryReq, request: Request):
+    if not _tts_authed(req.apikey, request):
+        raise HTTPException(401, "需要登录或 API Key")
+    ids = list(dict.fromkeys(req.ids or []))[:200]
+    if not ids:
+        return {"ok": True, "deleted": 0}
+    conn = db()
+    try:
+        q = ",".join("?" * len(ids))
+        cur = conn.execute(f"DELETE FROM asr_results WHERE id IN ({q})", ids)
+        conn.commit()
+        n = cur.rowcount
+    finally:
+        conn.close()
+    return {"ok": True, "deleted": n}
+
+
+@app.post("/api/asr/history/clear")
+def api_asr_history_clear(request: Request):
+    _require_admin(request)
+    conn = db()
+    try:
+        cur = conn.execute("DELETE FROM asr_results")
+        conn.commit()
+        n = cur.rowcount
+    finally:
+        conn.close()
+    return {"ok": True, "deleted": n}
 
 
 @app.get("/api/tts/history")

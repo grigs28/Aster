@@ -1,5 +1,12 @@
 ImageHub
 
+2026-12-10  v1.23.2 Raylight 视频与转写库：
+- 视频引擎可选 Tela 单卡 / Raylight 双卡；
+- Raylight 通过 ComfyUI /prompt 调用，视频入库带 raylight 标记；
+- 视频库显示模型标签，提示词折叠；
+- 新增「转写库」tab，ASR 结果全选/删除选中/清空全部（管理员）；
+- ASR 批量删除/清空接口；
+- 导入 2 条 Raylight 3 秒测试视频。
 2026-12-10  v1.23.1 ASR 入库开关：
 - API 入库开关增加 ASR，默认开；
 - /v1/audio/transcriptions 结果写入 asr_results；
