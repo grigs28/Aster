@@ -1,5 +1,10 @@
 ImageHub
 
+2026-12-09  v1.19.3 TTS/ASR 模型加载 2 路并行：
+- TTS 网关 _ensure_model 最多 2 个 worker 并行加载（TTS_LOAD_PARALLEL，默认 2）；
+- ASR 网关 _ensure 同样最多 2 路（ASR_LOAD_PARALLEL，默认 2）；
+- 每个模型独立加载锁，保留失败继续/部分可用语义；
+- 修复 ASR TTL 把刚 /api/load 预热模型误卸载的问题（load 时刷新 last_used）。
 2026-12-09  v1.19.2 ASR 兜底与单卡 worker 上限：
 - 新增 asr_fallback，默认 paraformer-zh（220M，最小）；
 - 请求模型不可用时自动兜底，响应带 fallback_from；

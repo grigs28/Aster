@@ -13,6 +13,7 @@ import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import requests
 import uvicorn
@@ -74,6 +75,9 @@ WORKERS = {
 app = FastAPI(title="ASR Multi Gateway")
 _pool_lock = threading.Lock()
 _procs = {}
+LOAD_PARALLEL = max(1, int(os.environ.get("ASR_LOAD_PARALLEL", "2")))
+_ensure_locks = {}
+_ensure_locks_guard = threading.Lock()
 _rr = {}
 _rr_lock = threading.Lock()
 _last_used = {}
@@ -175,6 +179,11 @@ def _evict_idle_asr(exclude):
                 pass
 
 
+def _ensure_lock(model):
+    with _ensure_locks_guard:
+        return _ensure_locks.setdefault(model, threading.Lock())
+
+
 def _model_active(model):
     total = 0
     for w in _loaded_workers(model):
@@ -264,25 +273,36 @@ def _start(model, w):
 
 
 def _ensure(model):
-    pool = _pool(model)
-    if not pool:
-        return False
-    if not WORKERS[model].get("available"):
-        return False
-    if not _switch_to(model):
-        return False
-    ok = False
-    for w in pool:
-        if not _health(w["port"], model):
-            if not _start(model, w):
-                continue
-        try:
-            r = requests.post(_url(w["port"], "/load"), timeout=900)
-            if r.status_code == 200:
-                ok = True
-        except Exception:
-            pass
-    return ok
+    """确保 worker 加载；最多 ASR_LOAD_PARALLEL（默认 2）个并行。"""
+    lock = _ensure_lock(model)
+    with lock:
+        pool = _pool(model)
+        if not pool:
+            return False
+        if not WORKERS[model].get("available"):
+            return False
+        if not _switch_to(model):
+            return False
+
+        def load_one(w):
+            if not _health(w["port"], model):
+                if not _start(model, w):
+                    return False
+            try:
+                r = requests.post(_url(w["port"], "/load"), timeout=900)
+                return r.status_code == 200
+            except Exception:
+                return False
+
+        ok = False
+        with ThreadPoolExecutor(max_workers=min(LOAD_PARALLEL, len(pool))) as ex:
+            futs = [ex.submit(load_one, w) for w in pool]
+            for f in as_completed(futs):
+                try:
+                    ok = f.result() or ok
+                except Exception:
+                    pass
+        return ok
 
 
 def _pick(model):
@@ -337,8 +357,12 @@ def load(req: dict):
         raise HTTPException(501, f"{model} 尚未接入")
     if not _pool(model):
         raise HTTPException(409, f"{model} 未在 settings.json 的 asr_models 中配置")
+    with _last_lock:
+        _last_used[model] = time.time()
     if not _ensure(model):
         raise HTTPException(503, f"{model} 加载失败（显存不足或服务异常）")
+    with _last_lock:
+        _last_used[model] = time.time()
     return {"ok": True, "running": len(_alive_workers(model))}
 
 

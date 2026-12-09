@@ -23,6 +23,7 @@ import sys
 import threading
 import uuid
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import requests
 import uvicorn
@@ -155,6 +156,16 @@ _procs = {}          # (model, port) -> Popen
 _rr = {}             # model -> round-robin 计数
 _rr_lock = threading.Lock()
 _pool_lock = threading.RLock()
+LOAD_PARALLEL = max(1, int(os.environ.get("TTS_LOAD_PARALLEL", "2")))
+_ensure_locks = {}
+_ensure_locks_guard = threading.Lock()
+
+
+def _ensure_lock(model):
+    with _ensure_locks_guard:
+        return _ensure_locks.setdefault(model, threading.Lock())
+
+
 def _sched_params():
     """排队上限 / 排队超时 / 切换防抖（与 ImageHub settings 一致）。"""
     try:
@@ -729,22 +740,33 @@ def _start(model, w):
 
 
 def _ensure_model(model):
-    """确保该模型的池中 worker 全部启动并加载模型。返回是否可用。"""
-    pool = _pool(model)
-    if not pool:
-        return False
-    with _pool_lock:
-        ok = False
-        for w in pool:
+    """确保该模型的池中 worker 全部启动并加载模型。
+    最多 TTS_LOAD_PARALLEL（默认 2）个 worker 并行加载；返回是否至少一个可用。"""
+    lock = _ensure_lock(model)
+    with lock:
+        pool = _pool(model)
+        if not pool:
+            return False
+
+        def load_one(w):
             if not _alive_port(w["port"]):
                 if not _start(model, w):
-                    continue
+                    return False
             try:
-                r = requests.post(_url(w["port"], "/load"), timeout=TIMEOUT["load"])
-                if r.status_code == 200:
-                    ok = True
+                r = requests.post(_url(w["port"], "/load"),
+                                  timeout=TIMEOUT["load"])
+                return r.status_code == 200
             except Exception:
-                pass
+                return False
+
+        ok = False
+        with ThreadPoolExecutor(max_workers=min(LOAD_PARALLEL, len(pool))) as ex:
+            futs = [ex.submit(load_one, w) for w in pool]
+            for f in as_completed(futs):
+                try:
+                    ok = f.result() or ok
+                except Exception:
+                    pass
         return ok
 
 

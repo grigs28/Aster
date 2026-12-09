@@ -1,6 +1,8 @@
 # TTS 多模型调度逻辑
 
 > ASR / TTS / IMG 三类模型在显存、驻留、抢占、队列和标签上的统一规则，见 `docs/ASR-TTS-IMG统一协调规则-2026-12-09.md`。
+>
+> TTS 模型 worker 加载最多 2 路并行（`TTS_LOAD_PARALLEL`，默认 2）；失败继续，至少一个 worker 可用即返回成功。
 
 > 网关：`http://192.168.0.70:5576`
 > 本文描述 TTS worker 的加载、切换、排队、兜底逻辑
