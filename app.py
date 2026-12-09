@@ -47,7 +47,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.26.4"         # ImageHub 版本号（1.26.1：Kandinsky 6 边界与回环加固）
+APP_VERSION = "1.26.5"         # ImageHub 版本号（1.26.1：Kandinsky 6 边界与回环加固）
 APP_BUILD = "2026-12-10"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -63,22 +63,37 @@ os.makedirs(RUN_DIR, exist_ok=True)
 
 
 def _k6_token():
-    """k6 内部令牌：持久化到 run/k6_token，BFF 重启后仍能对接已驻留服务。"""
+    """k6 内部令牌：持久化到 run/k6_token（仅本人、0600）。
+
+    文件已存在但属主/权限不对时视为不安全，删除后重建，避免被预置。
+    """
     path = os.path.join(RUN_DIR, "k6_token")
+
+    def _safe_read():
+        try:
+            st = os.stat(path)
+            if st.st_uid != os.getuid() or (st.st_mode & 0o777) != 0o600:
+                return None
+            with open(path, encoding="utf-8") as f:
+                return f.read().strip() or None
+        except OSError:
+            return None
+
+    tok = _safe_read()
+    if tok:
+        return tok
     try:
-        with open(path, encoding="utf-8") as f:
-            tok = f.read().strip()
-        if tok:
-            return tok
+        os.unlink(path)
     except OSError:
         pass
     tok = uuid.uuid4().hex
     try:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(tok)
     except OSError:
-        pass
+        # 并发创建：重新读一次安全文件
+        return _safe_read() or tok
     return tok
 
 
@@ -2073,10 +2088,13 @@ def start_service(svc_key, timeout=600):
         raise RuntimeError(f"服务 {svc_key} 尚未接入")
     if svc_alive(svc_key):
         if svc_key == "k6":
-            if _k6_loopback_ok(svc["port"]):
+            pid = _read_pid(svc_key)
+            # 只复用本 BFF 拉起、且只监听回环的实例；否则不向可疑对端发令牌
+            if (_k6_loopback_ok(svc["port"]) and pid
+                    and _pid_matches(pid, svc_key)):
                 _svc_health_set(svc_key, True)
                 return True
-            logger.warning("k6 实例监听在非回环地址，停止后按回环重启")
+            logger.warning("k6 实例无法验证来源/回环，停止后重启")
             stop_service(svc_key)
             if svc_alive(svc_key):
                 raise RuntimeError("k6 旧实例仍在监听，无法安全停止")
@@ -4991,6 +5009,13 @@ def _adopt_running_services():
     for k in SERVICES:
         try:
             if svc_alive(k):
+                if k == "k6":
+                    pid = _read_pid(k)
+                    if not (_k6_loopback_ok(SERVICES[k]["port"]) and pid
+                            and _pid_matches(pid, k)):
+                        logger.warning("k6 接管校验失败（来源/回环），停止实例")
+                        stop_service(k)
+                        continue
                 with _cond:
                     _state["loaded"] = k
                 _svc_health_set(k, True)
