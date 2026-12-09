@@ -47,7 +47,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.26.3"         # ImageHub 版本号（1.26.1：Kandinsky 6 边界与回环加固）
+APP_VERSION = "1.26.4"         # ImageHub 版本号（1.26.1：Kandinsky 6 边界与回环加固）
 APP_BUILD = "2026-12-10"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -85,8 +85,11 @@ def _k6_token():
 def _k6_loopback_ok(port=5574):
     """已运行的 k6 是否只监听回环；探针失败/无结果按不安全处理。"""
     try:
+        import shutil
         import subprocess
-        r = subprocess.run(["ss", "-ltnH", f"sport = :{port}"],
+        ss = ("/usr/sbin/ss" if os.path.exists("/usr/sbin/ss")
+              else (shutil.which("ss") or "/usr/bin/ss"))
+        r = subprocess.run([ss, "-ltnH", f"sport = :{port}"],
                            capture_output=True, text=True, timeout=4)
         if r.returncode != 0:
             return False
