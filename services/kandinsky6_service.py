@@ -139,8 +139,14 @@ def _generate(job_id, req):
         from diffusers.utils import encode_video
         path = os.path.join(OUT_DIR, f"k6_{job_id}.mp4")
         audio = None
-        if req.audio != "none" and getattr(out, "audio", None):
-            audio = out.audio[0][None]
+        if req.audio != "none":
+            a = getattr(out, "audio", None)
+            if isinstance(a, (list, tuple)):
+                a = a[0] if len(a) else None
+            # 不能对 tensor 做布尔判断；按维度补 batch 维
+            if torch.is_tensor(a) and a.ndim == 2:
+                a = a.unsqueeze(0)
+            audio = a
         encode_video(out.frames[0], fps=24, output_path=path, audio=audio,
                      audio_sample_rate=pipe.audio_sample_rate)
         _set(job_id, status="completed", progress=100, file=path,

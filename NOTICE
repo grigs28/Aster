@@ -1,5 +1,8 @@
 ImageHub
 
+2026-12-10  v1.26.6 修复 Kandinsky 音频张量判断：
+- 不再对 output.audio 做布尔判断（Tensor 多值报 ambiguous）；
+- 兼容 tensor/list 输出并按维度补 batch 维。
 2026-12-10  v1.26.5 k6 复用身份校验与令牌文件加固：
 - 复用/接管 k6 需同时满足回环监听 + pidfile 进程匹配，否则停止重启；
 - 不再向无法验证的对端发送内部令牌；
