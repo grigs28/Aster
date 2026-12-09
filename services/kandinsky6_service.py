@@ -7,7 +7,7 @@
 运行：
   CUDA_VISIBLE_DEVICES=1 KANDINSKY_MODEL_DIR=/opt/kandinsky6-lite \
   /opt/conda3/envs/imagegen/bin/python -m uvicorn services.kandinsky6_service:app \
-    --host 0.0.0.0 --port 5574
+    --host 127.0.0.1 --port 5574
 """
 import os
 import threading
@@ -17,13 +17,20 @@ from typing import Optional
 
 import torch
 import uvicorn
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 MODEL_DIR = os.environ.get("KANDINSKY_MODEL_DIR", "/opt/kandinsky6-lite")
 OUT_DIR = os.environ.get("KANDINSKY_OUT", "/tmp/kandinsky6_out")
+TOKEN = os.environ.get("K6_TOKEN", "")
 os.makedirs(OUT_DIR, exist_ok=True)
+
+
+def _check(request: Request):
+    """内部令牌；未配置时只依赖回环绑定。"""
+    if TOKEN and request.headers.get("x-k6-token") != TOKEN:
+        raise HTTPException(401, "需要内部令牌")
 
 app = FastAPI(title="Kandinsky 6 Lite")
 _load_lock = threading.Lock()
@@ -85,7 +92,8 @@ def health():
 
 
 @app.post("/load")
-def load():
+def load(request: Request):
+    _check(request)
     try:
         _load()
     except Exception as e:
@@ -150,7 +158,8 @@ def _generate(job_id, req):
 
 
 @app.post("/v1/videos")
-def create_video(req: VideoReq):
+def create_video(req: VideoReq, request: Request):
+    _check(request)
     if not (req.prompt or "").strip():
         raise HTTPException(400, "prompt 不能为空")
     if len(req.prompt) > 6000:
@@ -166,7 +175,8 @@ def create_video(req: VideoReq):
 
 
 @app.get("/v1/videos/{job_id}")
-def video_status(job_id: str):
+def video_status(job_id: str, request: Request):
+    _check(request)
     with _jobs_lock:
         job = dict(_jobs.get(job_id) or {})
     if not job:
@@ -181,7 +191,8 @@ def video_status(job_id: str):
 
 
 @app.get("/v1/videos/{job_id}/content")
-def video_content(job_id: str):
+def video_content(job_id: str, request: Request):
+    _check(request)
     with _jobs_lock:
         job = dict(_jobs.get(job_id) or {})
     if job.get("status") != "completed" or not job.get("file"):
@@ -193,7 +204,8 @@ def video_content(job_id: str):
 
 
 @app.delete("/v1/videos/{job_id}")
-def video_delete(job_id: str):
+def video_delete(job_id: str, request: Request):
+    _check(request)
     with _jobs_lock:
         job = _jobs.pop(job_id, None)
     if job and job.get("file"):

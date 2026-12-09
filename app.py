@@ -47,7 +47,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.26.1"         # ImageHub 版本号（1.26.1：Kandinsky 6 边界与回环加固）
+APP_VERSION = "1.26.2"         # ImageHub 版本号（1.26.1：Kandinsky 6 边界与回环加固）
 APP_BUILD = "2026-12-10"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -60,6 +60,44 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.environ.get("IMAGEHUB_DB", os.path.join(BASE_DIR, "imagehub.db"))
 RUN_DIR = os.environ.get("IMAGEHUB_RUN", os.path.join(BASE_DIR, "run"))
 os.makedirs(RUN_DIR, exist_ok=True)
+
+
+def _k6_token():
+    """k6 内部令牌：持久化到 run/k6_token，BFF 重启后仍能对接已驻留服务。"""
+    path = os.path.join(RUN_DIR, "k6_token")
+    try:
+        with open(path, encoding="utf-8") as f:
+            tok = f.read().strip()
+        if tok:
+            return tok
+    except OSError:
+        pass
+    tok = uuid.uuid4().hex
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(tok)
+    except OSError:
+        pass
+    return tok
+
+
+def _k6_loopback_ok(port=5574):
+    """已运行的 k6 是否只监听回环；否则视为不安全实例。"""
+    try:
+        import subprocess
+        out = subprocess.run(["ss", "-ltnH", f"sport = :{port}"],
+                             capture_output=True, text=True, timeout=4).stdout
+    except Exception:
+        return False
+    lines = [x for x in out.splitlines() if x.strip()]
+    if not lines:
+        return True
+    return all(("127.0.0.1:%d" % port) in x or ("[::1]:%d" % port) in x
+               for x in lines)
+
+
+K6_TOKEN = _k6_token()
 LEGACY_DIRS = ["/opt/ComfyUI/output"]
 THUMB_DIR = os.environ.get("IMAGEHUB_THUMBS", os.path.join(BASE_DIR, "thumbs"))
 os.makedirs(THUMB_DIR, exist_ok=True)
@@ -792,6 +830,9 @@ SERVICES = {
     },
 }
 
+# k6 内部令牌在 SERVICES 定义后注入（持久化，BFF 重启后仍可复用已驻留实例）
+SERVICES["k6"]["env"]["K6_TOKEN"] = K6_TOKEN
+
 def _model_ready(model_key):
     """模型是否可用：服务已接入且权重文件存在"""
     spec = MODELS.get(model_key)
@@ -1093,9 +1134,12 @@ def _prewarm_history_thumbs(limit=200):
         _prewarm_thumbs(results)
 
 
-def http_post(url, payload, timeout=1800):
+def http_post(url, payload, timeout=1800, headers=None):
+    h = {"Content-Type": "application/json"}
+    if headers:
+        h.update(headers)
     req = urllib.request.Request(url, data=json.dumps(payload).encode(),
-                                 headers={"Content-Type": "application/json"})
+                                 headers=h)
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.loads(r.read())
 
@@ -2010,8 +2054,12 @@ def start_service(svc_key, timeout=600):
     if svc.get("pending") or not (svc.get("app") or svc.get("cmd")):
         raise RuntimeError(f"服务 {svc_key} 尚未接入")
     if svc_alive(svc_key):
-        _svc_health_set(svc_key, True)
-        return True
+        if svc_key == "k6" and not _k6_loopback_ok(svc["port"]):
+            logger.warning("k6 实例监听在非回环地址，停止后按回环重启")
+            stop_service(svc_key)
+        else:
+            _svc_health_set(svc_key, True)
+            return True
     env = os.environ.copy()
     env.update({k: str(v) for k, v in svc.get("env", {}).items()})
     _img_gpus = (_settings.get("img_models", {}).get(svc_key) or {}).get("gpus")
@@ -3322,8 +3370,9 @@ def _video_set(job_id, **kw):
             job.update(kw)
 
 
-def _video_get_json(url, timeout=10):
-    with urllib.request.urlopen(url, timeout=timeout) as r:
+def _video_get_json(url, timeout=10, headers=None):
+    req = urllib.request.Request(url, headers=headers or {})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.loads(r.read())
 
 
@@ -3502,6 +3551,8 @@ def _video_worker_http(job_id, req, svc_key):
                 acquire_model(svc_key)
                 try:
                     port = SERVICES[svc_key]["port"]
+                    hdr = ({"X-K6-Token": SERVICES["k6"]["env"]["K6_TOKEN"]}
+                           if svc_key == "k6" else None)
                     payload = {"prompt": req.prompt, "size": req.size,
                                "audio": req.audio}
                     if svc_key == "k6":
@@ -3513,7 +3564,7 @@ def _video_worker_http(job_id, req, svc_key):
                     if req.seed is not None:
                         payload["seed"] = int(req.seed)
                     r = http_post(f"http://127.0.0.1:{port}/v1/videos",
-                                  payload, timeout=120)
+                                  payload, timeout=120, headers=hdr)
                     vid = r.get("id")
                     if not vid:
                         raise RuntimeError("视频服务未返回任务 ID")
@@ -3525,7 +3576,7 @@ def _video_worker_http(job_id, req, svc_key):
                         time.sleep(2)
                         st = _video_get_json(
                             f"http://127.0.0.1:{port}/v1/videos/{vid}",
-                            timeout=15)
+                            timeout=15, headers=hdr)
                         status = (st.get("status") or "").lower()
                         prog = int(st.get("progress") or 0)
                         _video_set(job_id, status="running",
@@ -3545,13 +3596,13 @@ def _video_worker_http(job_id, req, svc_key):
                     out_path = os.path.join(VIDEO_DIR, name)
                     _video_download(
                         f"http://127.0.0.1:{port}/v1/videos/{vid}/content",
-                        out_path, timeout=300)
+                        out_path, timeout=300, headers=hdr)
                     if not store:
                         _api_temp_add(out_path)
                     try:
                         req_del = urllib.request.Request(
                             f"http://127.0.0.1:{port}/v1/videos/{vid}",
-                            method="DELETE")
+                            method="DELETE", headers=hdr or {})
                         urllib.request.urlopen(req_del, timeout=10).read()
                     except Exception:
                         pass
@@ -3673,10 +3724,12 @@ def _video_can_read(job, apikey, request):
     return bool(job.get("owner")) and job.get("owner") == _video_owner(apikey, request)
 
 
-def _video_download(url, path, max_bytes=512 * 1024 * 1024, timeout=300):
+def _video_download(url, path, max_bytes=512 * 1024 * 1024, timeout=300,
+                    headers=None):
     """流式下载 MP4，限制最大字节数，避免把大响应读进内存。"""
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as r:
+        req = urllib.request.Request(url, headers=headers or {})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
             cl = r.headers.get("Content-Length")
             if cl and int(cl) > max_bytes:
                 raise RuntimeError("视频文件超过 512MB")
