@@ -1,5 +1,11 @@
 ImageHub
 
+2026-12-09  v1.20.4 LoRA ACL 安全加固：
+- 无 meta.json 的 adapter 默认 private，不再 fail-open 成 public；
+- 仅 fdspeech 注册 builtin/public；上传临时目录不参与扫描；
+- 所有权改用不可变主体 ID，不再用可变显示名；
+- 支持受信服务代理 X-LoRA-Key + X-Principal；
+- /api/lora/status 按 ACL 隐藏无权 adapter。
 2026-12-09  v1.20.3 LoRA ACL、base 预留与 PEFT：
 - 上传/删除/preload/unload 改用 X-LoRA-Key（LORA_WRITE_KEY），普通/admin Key 不能写；
 - adapter metadata 增加 owner/visibility/project，列表与合成按 ACL 过滤；

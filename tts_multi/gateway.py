@@ -123,7 +123,8 @@ STYLE_CAPABLE = {"cosyvoice3", "indextts2", "indextts2-5", "breeze-tts",
                  "fish-s2-pro", "voxcpm2"}    # instruct 作为情绪/风格指令
 LORA_CAPABLE = {"voxcpm2"}                  # 原生 LoRA 适配器
 LORA_ROOT = os.environ.get("VOXCPM_LORA_DIR", "/opt/models/VoxCPM2-lora")
-LORA_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+LORA_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+BUILTIN_ADAPTERS = {"fdspeech"}
 LORA_MAX_BYTES = 512 * 1024 * 1024
 LORA_WRITE_KEY = os.environ.get("LORA_WRITE_KEY", "")
 
@@ -578,6 +579,9 @@ def _request_key(request: Request):
 
 
 def require_key(request: Request):
+    lk = (request.headers.get("x-lora-key") or "").strip()
+    if LORA_WRITE_KEY and lk and hmac.compare_digest(lk, LORA_WRITE_KEY):
+        return
     key = _request_key(request)
     if GATEWAY_KEY and key == GATEWAY_KEY:
         return
@@ -601,6 +605,13 @@ def require_admin(request: Request):
 
 def _key_identity(request: Request):
     """调用者身份：服务 Key / API Key 名称 / 角色。"""
+    lk = (request.headers.get("x-lora-key") or "").strip()
+    if LORA_WRITE_KEY and lk and hmac.compare_digest(lk, LORA_WRITE_KEY):
+        principal = (request.headers.get("x-principal")
+                     or "service:voicehub").strip()
+        if not re.fullmatch(r"[A-Za-z0-9:_.@-]{1,128}", principal):
+            return None
+        return {"id": principal, "name": principal, "role": "service"}
     key = _request_key(request)
     if GATEWAY_KEY and key == GATEWAY_KEY:
         return {"id": "service:gateway", "name": "gateway", "role": "admin"}
@@ -1161,9 +1172,16 @@ def _lora_meta(adapter_id):
         pass
     meta.setdefault("id", adapter_id)
     meta.setdefault("base", "voxcpm2")
-    meta.setdefault("owner", "builtin")
-    meta.setdefault("visibility", "public" if meta["owner"] == "builtin"
-                    else "private")
+    if adapter_id in BUILTIN_ADAPTERS and not meta.get("owner"):
+        meta["owner"] = "builtin"
+        meta["visibility"] = "public"
+    else:
+        meta.setdefault("owner", "")
+        meta.setdefault("visibility", "private")
+    if meta.get("visibility") not in ("private", "public"):
+        meta["visibility"] = "private"
+    if not meta.get("owner"):
+        meta["visibility"] = "private"
     meta.setdefault("project", "")
     return meta
 
@@ -1177,7 +1195,7 @@ def _can_use_adapter(ident, meta):
     if vis == "public":
         return True
     owner = meta.get("owner") or ""
-    return owner in (ident.get("id"), ident.get("name"))
+    return bool(owner) and owner == ident.get("id")
 
 
 def _lora_scan():
@@ -1188,7 +1206,7 @@ def _lora_scan():
     except OSError:
         names = []
     for name in names:
-        if not LORA_ID_RE.fullmatch(name):
+        if name.startswith(".") or not LORA_ID_RE.fullmatch(name):
             continue
         d = os.path.join(root, name)
         w = os.path.join(d, "lora_weights.safetensors")
@@ -1214,17 +1232,16 @@ def lora_list(model: str = "voxcpm2", request: Request = None):
     for a in _lora_scan():
         meta = _lora_meta(a["id"])
         if _can_use_adapter(ident, meta):
-            a["owned"] = (meta.get("owner") in
-                          (ident.get("id") if ident else None,
-                           ident.get("name") if ident else None))
+            a["owned"] = bool(ident and meta.get("owner") == ident.get("id"))
             out.append(a)
     return {"ok": True, "adapters": out}
 
 
 @app.get("/api/lora/status", dependencies=[Depends(require_key)])
-def lora_status(model: str = "voxcpm2"):
+def lora_status(model: str = "voxcpm2", request: Request = None):
     if model not in LORA_CAPABLE:
         return {"ok": True, "workers": []}
+    ident = _key_identity(request) if request is not None else None
     pool = _pool(model)
     reserve = _lora_reserve(model)
     reserved = {w["port"] for w in pool[-reserve:]} if reserve else set()
@@ -1234,10 +1251,14 @@ def lora_status(model: str = "voxcpm2"):
             h = requests.get(_url(w["port"], "/health"), timeout=5).json()
         except Exception:
             h = {}
+        ad = h.get("adapter") or ""
+        if ad and not _can_use_adapter(ident, _lora_meta(ad)):
+            ad = ""
         out.append({"port": w["port"], "gpus": w["gpus"],
                     "reserved_base": w["port"] in reserved,
                     "loaded": bool(h.get("loaded")),
-                    "adapter": h.get("adapter") or "",
+                    "adapter": ad,
+                    "busy": bool(h.get("active")),
                     "active": h.get("active", 0)})
     return {"ok": True, "reserve_base": reserve, "workers": out}
 

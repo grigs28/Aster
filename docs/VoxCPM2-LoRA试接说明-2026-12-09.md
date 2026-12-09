@@ -55,9 +55,10 @@ curl -H 'X-Api-Key: ih-...' \
 ```bash
 curl -X POST http://192.168.0.70:5576/api/lora/upload \
   -H 'X-LoRA-Key: <LORA_WRITE_KEY>' \
+  -H 'X-Principal: user:alice' \
   -F model=voxcpm2 \
   -F adapter_id=myvoice \
-  -F owner=alice \
+  -F owner=user:alice \
   -F visibility=private \
   -F file=@lora_weights.safetensors \
   -F config=@lora_config.json
@@ -68,7 +69,8 @@ curl -X POST http://192.168.0.70:5576/api/lora/upload \
   - PEFT：`adapter_model.safetensors` + `adapter_config.json`，上传时自动转换
 - 只接受 safetensors，最大 512MB；config 最大 1MB；
 - `adapter_id` 只允许字母数字 `._-`，1~64 字符；
-- `owner` 用于 ACL；`visibility=private|public`；
+- `owner` 必须是**不可变主体 ID**（如 `user:alice`、`k:<key-hash16>`），不能用可变显示名；
+- `visibility=private|public`；
 - `base_model` 必须是 VoxCPM；
 - 返回 `sha256`、`source=native|peft`；
 - 已存在默认 409，传 `overwrite=true` 才覆盖；正在使用的 adapter 不允许覆盖；
@@ -95,7 +97,17 @@ ACL：
 - `public`：所有有效 Key 可用；
 - 列表只返回可见 adapter；
 - 无权使用返回 404，不暴露存在性；
+- `/api/lora/status` 也会隐藏无权查看的 adapter ID；
+- 缺失/invalid `meta.json` 默认 **private、owner 为空**，不会 fail-open 成 public；
+- 仅 `fdspeech` 显式注册为 builtin/public；
 - `project` 字段已保留，但当前 ACL 只实现 private/public/owner。
+
+服务代理身份：
+
+- VoiceHub 服务端可带 `X-LoRA-Key` + `X-Principal: user:<id>`；
+- 网关只信任 `X-LoRA-Key` 持有者设置的 principal；
+- 普通调用者仍用 `X-Api-Key`，身份为 `k:<key-hash16>`；
+- 浏览器不能拿到 `X-LoRA-Key`。
 
 ### 4. Base worker 预留
 
