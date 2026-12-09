@@ -1,5 +1,10 @@
 ImageHub
 
+2026-12-09  v1.19.6 ASR 仲裁安全修复：
+- ASR 请求不再长时间占用全局仲裁票：拿票停图像后立即放票，用 active 计数保护在途；
+- 图像/TTS 入口等待 ASR active=0，拿票后二次复核，避免死锁与 TOCTOU；
+- ASR 管理接口要求 Key，跨服务释放带 Key；
+- 每卡加载锁 + 原子 Popen，避免并行加载重复拉起/显存超额。
 2026-12-09  v1.19.5 IMG/ASR 互斥与 ASR 鉴权：
 - 图像 preload/生成前释放 ASR（等 ASR 任务完成，不 kill）；
 - ASR preload/转写前等图像空闲并停图像后端（含 ComfyUI）；

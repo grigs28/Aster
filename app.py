@@ -45,7 +45,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.19.5"         # ImageHub 版本号（1.19.5：IMG/ASR 互斥与 ASR 鉴权）
+APP_VERSION = "1.19.6"         # ImageHub 版本号（1.19.6：ASR 仲裁安全修复）
 APP_BUILD = "2026-12-09"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -97,6 +97,7 @@ _tts_rr = {"i": 0}
 _tts_rr_lock = threading.Lock()
 _arbiter_q = collections.deque()
 _arbiter_lock = threading.Lock()
+_asr_active = 0   # 在途 ASR 请求（不含加载）
 TTS_MAX_UPLOAD = int(os.environ.get("IMAGEHUB_TTS_MAX_UPLOAD",
                                     str(20 * 1024 * 1024)))
 TTS_OUT_DIR = os.environ.get("IMAGEHUB_TTS_OUT", os.path.join(OUTPUT_DIR, "tts"))
@@ -1001,13 +1002,46 @@ def _asr_gateway_unload():
         return False
 
 
+def _asr_active_inc():
+    global _asr_active
+    with _cond:
+        _asr_active += 1
+        _cond.notify_all()
+
+
+def _asr_active_dec():
+    global _asr_active
+    with _cond:
+        _asr_active = max(0, _asr_active - 1)
+        _cond.notify_all()
+
+
+def _wait_asr_idle(timeout):
+    deadline = time.time() + timeout
+    with _cond:
+        while _asr_active > 0:
+            left = deadline - time.time()
+            if left <= 0:
+                return False
+            _cond.wait(min(left, 2))
+    return True
+
+
 def _asr_release_for_image(timeout=900):
-    """图像加载前释放 ASR；有在途 ASR 任务时等它完成，不 kill。"""
-    if not _arbiter_acquire(timeout):
-        raise HTTPException(504, "等待 ASR 资源排队超时")
-    try:
-        deadline = time.time() + timeout
-        while True:
+    """图像加载前释放 ASR；等 ASR 在途任务完成后卸载，不 kill。"""
+    deadline = time.time() + timeout
+    while True:
+        left = deadline - time.time()
+        if left <= 0 or not _wait_asr_idle(left):
+            raise HTTPException(504, "等待 ASR 任务结束超时，暂时无法加载图像模型")
+        left = deadline - time.time()
+        if left <= 0 or not _arbiter_acquire(left):
+            raise HTTPException(504, "等待 ASR 资源排队超时")
+        try:
+            # 拿到票后复核，防止等待期间又有 ASR 请求进入
+            with _cond:
+                if _asr_active > 0:
+                    continue
             try:
                 with urllib.request.urlopen(
                         ASR_GATEWAY_URL + "/api/models", timeout=10) as r:
@@ -1019,18 +1053,15 @@ def _asr_release_for_image(timeout=900):
                 return
             if _asr_gateway_unload():
                 return
-            if time.time() >= deadline:
-                raise HTTPException(
-                    504, "等待 ASR 任务结束超时，暂时无法加载图像模型")
-            time.sleep(2)
-    finally:
-        _arbiter_release()
+        finally:
+            _arbiter_release()
+        if time.time() >= deadline:
+            raise HTTPException(504, "ASR 仍在卸载，请稍后重试")
+        time.sleep(2)
 
 
-def _image_release_for_asr(timeout=900):
-    """ASR 加载前释放图像后端；有在途图像任务时等它完成，不 kill。"""
-    if not _wait_image_idle(timeout):
-        raise HTTPException(504, "等待图像任务结束超时，暂时无法加载 ASR 模型")
+def _image_release_for_asr():
+    """ASR 加载前停图像后端；调用方已确认图像空闲。"""
     for k in SERVICES:
         try:
             stop_service(k)
@@ -1048,14 +1079,31 @@ def _image_release_for_asr(timeout=900):
 
 @contextlib.contextmanager
 def _asr_resource_session(timeout=900):
-    """ASR 独占窗口：拿全局票，等图像任务完成后停图像后端，再执行 ASR。"""
-    if not _arbiter_acquire(timeout):
-        raise HTTPException(504, "等待 ASR 资源排队超时")
+    """ASR 资源窗口：拿票→停图像→放票→标记 ASR active；不长时间占票。"""
+    deadline = time.time() + timeout
+    while True:
+        left = deadline - time.time()
+        if left <= 0 or not _wait_image_idle(left):
+            raise HTTPException(504, "等待图像任务结束超时，暂时无法加载 ASR 模型")
+        left = deadline - time.time()
+        if left <= 0 or not _arbiter_acquire(left):
+            raise HTTPException(504, "等待 ASR 资源排队超时")
+        acquired = True
+        try:
+            if _image_busy():
+                continue
+            _image_release_for_asr()
+            _asr_active_inc()
+            _arbiter_release()
+            acquired = False
+            break
+        finally:
+            if acquired:
+                _arbiter_release()
     try:
-        _image_release_for_asr(timeout)
         yield
     finally:
-        _arbiter_release()
+        _asr_active_dec()
 
 
 def _tts_start(timeout=300):
@@ -1446,6 +1494,11 @@ def _tts_begin_request(timeout=600):
     deadline = time.time() + timeout
     while True:
         left = deadline - time.time()
+        if left <= 0 or not _wait_asr_idle(left):
+            _tts["state"] = "error"
+            _tts["error"] = "等待 ASR 任务结束超时"
+            return False
+        left = deadline - time.time()
         if left <= 0 or not _wait_image_idle(left):
             _tts["state"] = "error"
             _tts["error"] = "等待图像任务结束超时"
@@ -1581,6 +1634,9 @@ def _tts_release_for_image(timeout=900):
     if not _arbiter_acquire(timeout):
         raise RuntimeError("等待图像任务排队超时")
     try:
+        if not _wait_asr_idle(timeout):
+            raise RuntimeError("等待 ASR 任务结束超时")
+        _asr_gateway_unload()
         deadline = time.time() + timeout
         while True:
             with _cond:
