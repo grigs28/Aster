@@ -1,5 +1,9 @@
 ImageHub
 
+2026-12-10  v1.24.3 ASR worker 卸载后强制释放显存：
+- 4 个 ASR worker 的 /unload 增加 gc.collect() + cuda.synchronize()；
+- 修复 /api/models 显示 loaded=0 但 worker 仍占 5~9GB、切回图像 OOM 的问题；
+- 配合 v1.24.2 的等待逻辑，ASR → 图像切换可正常完成。
 2026-12-10  v1.24.2 ASR 切换到图像时等显存真正释放：
 - ASR 网关 unload 返回后，轮询 /api/models 直到 loaded 归零（最多 60s）；
 - 再等 2s 给 CUDA 分配器释放，避免图像模型加载时 OOM；

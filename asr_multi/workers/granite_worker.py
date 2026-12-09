@@ -123,8 +123,12 @@ def unload():
     with _lock:
         _state["model"] = None
         _state["proc"] = None
+        # 模型常带引用环，只置 None 不会立即释放；gc 后再 empty_cache
+        import gc
+        gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
+            torch.cuda.synchronize()
     return {"ok": True, "mem": gpu_mem(), "active": _active_count["n"]}
 
 
