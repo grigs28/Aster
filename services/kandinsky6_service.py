@@ -144,7 +144,7 @@ def _generate(job_id, req):
             if isinstance(a, (list, tuple)):
                 a = a[0] if len(a) else None
             # 不能对 tensor 做布尔判断；按维度补 batch 维
-            if torch.is_tensor(a) and a.ndim == 2:
+            if a is not None and torch.is_tensor(a) and a.ndim == 2:
                 a = a.unsqueeze(0)
             audio = a
         encode_video(out.frames[0], fps=24, output_path=path, audio=audio,
