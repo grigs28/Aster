@@ -1,5 +1,10 @@
 ImageHub
 
+2026-12-09  v1.19.5 IMG/ASR 互斥与 ASR 鉴权：
+- 图像 preload/生成前释放 ASR（等 ASR 任务完成，不 kill）；
+- ASR preload/转写前等图像空闲并停图像后端（含 ComfyUI）；
+- ASR /api/load、/api/unload、/api/transcribe、/v1/audio/transcriptions 要求 ASR 服务 Key；
+- BFF/TTS 跨服务释放 ASR 时带 Key，避免本地无鉴权卸载。
 2026-12-09  v1.19.4 TTS/ASR 互斥与并行加载修复：
 - qwen3-tts 加载前释放 ASR；TTS 网关加载任意模型前也释放 ASR；
 - ASR 加载前释放 TTS；修复 Granite 常驻导致 qwen3-tts 503；

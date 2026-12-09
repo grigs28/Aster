@@ -17,7 +17,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import requests
 import uvicorn
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import PlainTextResponse
 
 BASE = os.path.dirname(os.path.abspath(__file__))
@@ -29,6 +29,7 @@ PY_ASR = "/opt/vLLM/asr/.venv/bin/python"
 SETTINGS_FILE = os.environ.get("IMAGEHUB_SETTINGS", "/opt/vLLM/imagehub/settings.json")
 TTS_GATEWAY_URL = os.environ.get("TTS_GATEWAY_URL", "http://127.0.0.1:5576")
 TTS_GATEWAY_KEY = os.environ.get("TTS_GATEWAY_KEY", "")
+ASR_GATEWAY_KEY = os.environ.get("ASR_GATEWAY_KEY", "")
 
 # 已实现 available=True；其余模型先占位，下载/适配后打开。
 WORKERS = {
@@ -367,8 +368,15 @@ def models():
     return {"ok": True, "models": out}
 
 
+def _check_key(request):
+    if ASR_GATEWAY_KEY and (request is None or
+                            request.headers.get("x-api-key") != ASR_GATEWAY_KEY):
+        raise HTTPException(403, "需要 ASR 管理 Key")
+
+
 @app.post("/api/load")
-def load(req: dict):
+def load(req: dict, request: Request = None):
+    _check_key(request)
     model = (req.get("model") or "").strip()
     if model not in WORKERS:
         raise HTTPException(400, f"model 必须是 {list(WORKERS)}")
@@ -386,7 +394,8 @@ def load(req: dict):
 
 
 @app.post("/api/unload")
-def unload(req: dict | None = None):
+def unload(req: dict | None = None, request: Request = None):
+    _check_key(request)
     model = (req or {}).get("model") or ""
     if model and model not in WORKERS:
         raise HTTPException(400, "未知模型")
@@ -457,7 +466,9 @@ async def api_transcribe(file: UploadFile = File(...),
                          model: str = Form("qwen3-asr-1.7b"),
                          language: str = Form("auto"),
                          prompt: str = Form(""),
-                         response_format: str = Form("json")):
+                         response_format: str = Form("json"),
+                         request: Request = None):
+    _check_key(request)
     return await _do_transcribe(file, model, language, prompt, response_format)
 
 
@@ -467,7 +478,9 @@ async def openai_transcribe(file: UploadFile = File(...),
                             language: str = Form("auto"),
                             prompt: str = Form(""),
                             response_format: str = Form("json"),
-                            temperature: float = Form(0.0)):
+                            temperature: float = Form(0.0),
+                            request: Request = None):
+    _check_key(request)
     return await _do_transcribe(file, model, language, prompt, response_format)
 
 

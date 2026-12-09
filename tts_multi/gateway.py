@@ -266,6 +266,7 @@ MODEL_SR = {"moss15": 48000, "indextts2-5": 22050, "fish-s2-pro": 44100,
             "gpt-sovits": 48000, "voxcpm2": 48000}
 API_PORT = 5576          # 对外统一入口（main 启动参数覆盖）
 ASR_GATEWAY_URL = os.environ.get("ASR_GATEWAY_URL", "http://127.0.0.1:5577")
+ASR_GATEWAY_KEY = os.environ.get("ASR_GATEWAY_KEY", "")
 
 
 def _free_mem(idx=0):
@@ -750,7 +751,8 @@ def _start(model, w):
 def _unload_asr():
     """TTS 加载前释放 ASR；ASR 有活动任务时它会返回 409，不强行卸载。"""
     try:
-        requests.post(ASR_GATEWAY_URL + "/api/unload", json={}, timeout=30)
+        requests.post(ASR_GATEWAY_URL + "/api/unload", json={},
+                          headers={"X-Api-Key": ASR_GATEWAY_KEY}, timeout=30)
     except Exception:
         pass
 
@@ -760,7 +762,8 @@ def _ensure_model(model):
     最多 TTS_LOAD_PARALLEL（默认 2）个 worker 并行加载；返回是否至少一个可用。"""
     lock = _ensure_lock(model)
     with lock:
-        _unload_asr()
+        if not _loaded_workers(model):
+            _unload_asr()
         pool = _pool(model)
         if not pool:
             return False

@@ -45,7 +45,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.19.4"         # ImageHub 版本号（1.19.4：TTS/ASR 互斥与并行加载修复）
+APP_VERSION = "1.19.5"         # ImageHub 版本号（1.19.5：IMG/ASR 互斥与 ASR 鉴权）
 APP_BUILD = "2026-12-09"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -71,6 +71,7 @@ COMFY_INPUT = "/opt/ComfyUI/input"
 # TTS 服务（Qwen3-TTS 1.7B 三变体；2 个 worker，各绑一张 GPU）
 TTS_PORT = int(os.environ.get("IMAGEHUB_TTS_PORT", "5570"))
 ASR_GATEWAY_URL = os.environ.get("ASR_GATEWAY_URL", "http://127.0.0.1:5577")
+ASR_GATEWAY_KEY = os.environ.get("ASR_GATEWAY_KEY", "")
 TTS_WORKER_PORTS = [int(x) for x in os.environ.get(
     "IMAGEHUB_TTS_PORTS", f"{TTS_PORT},{TTS_PORT + 1}").split(",") if x.strip()]
 if not TTS_WORKER_PORTS:
@@ -984,22 +985,82 @@ def _tts_worker(port):
 
 
 def _asr_gateway_unload():
-    """qwen3-tts 加载前释放 ASR；ASR 有活动任务时返回 409，不强行卸载。"""
+    """释放 ASR；ASR 有活动任务时返回 409，不强行卸载。"""
     try:
         rq = urllib.request.Request(
             ASR_GATEWAY_URL + "/api/unload",
             data=json.dumps({}).encode(), method="POST",
-            headers={"Content-Type": "application/json"})
+            headers={"Content-Type": "application/json",
+                     "X-Api-Key": ASR_GATEWAY_KEY})
         with urllib.request.urlopen(rq, timeout=60) as r:
             r.read()
+        return True
+    except urllib.error.HTTPError as e:
+        return False
+    except Exception:
+        return False
+
+
+def _asr_release_for_image(timeout=900):
+    """图像加载前释放 ASR；有在途 ASR 任务时等它完成，不 kill。"""
+    if not _arbiter_acquire(timeout):
+        raise HTTPException(504, "等待 ASR 资源排队超时")
+    try:
+        deadline = time.time() + timeout
+        while True:
+            try:
+                with urllib.request.urlopen(
+                        ASR_GATEWAY_URL + "/api/models", timeout=10) as r:
+                    models = (json.loads(r.read().decode("utf-8"))
+                              .get("models") or {})
+            except Exception:
+                return
+            if not any(int(v.get("loaded") or 0) for v in models.values()):
+                return
+            if _asr_gateway_unload():
+                return
+            if time.time() >= deadline:
+                raise HTTPException(
+                    504, "等待 ASR 任务结束超时，暂时无法加载图像模型")
+            time.sleep(2)
+    finally:
+        _arbiter_release()
+
+
+def _image_release_for_asr(timeout=900):
+    """ASR 加载前释放图像后端；有在途图像任务时等它完成，不 kill。"""
+    if not _wait_image_idle(timeout):
+        raise HTTPException(504, "等待图像任务结束超时，暂时无法加载 ASR 模型")
+    for k in SERVICES:
+        try:
+            stop_service(k)
+        except Exception:
+            pass
+    try:
+        _stop_comfy()
     except Exception:
         pass
+    with _cond:
+        _state["loaded"] = None
+        _state["comfy_loaded"] = None
+    _save_state(None)
+
+
+@contextlib.contextmanager
+def _asr_resource_session(timeout=900):
+    """ASR 独占窗口：拿全局票，等图像任务完成后停图像后端，再执行 ASR。"""
+    if not _arbiter_acquire(timeout):
+        raise HTTPException(504, "等待 ASR 资源排队超时")
+    try:
+        _image_release_for_asr(timeout)
+        yield
+    finally:
+        _arbiter_release()
 
 
 def _tts_start(timeout=300):
     """启动 2 个 TTS worker（GPU0/1），每个都加载三个模型。"""
     with _tts_lock:
-        _asr_gateway_unload()
         # 1) 先看现有 worker
         all_ready = True
         for w in TTS_WORKERS:
@@ -1022,6 +1083,8 @@ def _tts_start(timeout=300):
             _tts["error"] = None
             return True
 
+        # 只有确实要启动 worker 时才释放 ASR
+        _asr_gateway_unload()
         if not os.path.exists(TTS_PY):
             _tts["state"] = "error"
             _tts["error"] = f"TTS Python 不存在: {TTS_PY}"
@@ -1560,6 +1623,7 @@ def _image_done():
 
 @contextlib.contextmanager
 def _image_session():
+    _asr_release_for_image()
     _tts_release_for_image()
     try:
         yield
@@ -1726,6 +1790,7 @@ def _wait_vllm_idle(max_wait=25):
 
 def acquire_model(model_key):
     """获取模型使用权：同模型并行、跨模型排队；切换 = 停旧服务 + 起新服务"""
+    _asr_release_for_image()
     svc_key = MODELS[model_key]["svc"]
     with _cond:
         while True:
@@ -5307,18 +5372,21 @@ def api_asr_preload(req: dict, request: Request):
     model = (req.get("model") or "").strip()
     if model not in ASR_CFG_MODELS:
         raise HTTPException(400, "未知 ASR 模型")
-    body = json.dumps({"model": model}).encode()
-    rq = urllib.request.Request(ASR_GATEWAY_URL + "/api/load", data=body,
-                                method="POST",
-                                headers={"Content-Type": "application/json"})
-    try:
-        with urllib.request.urlopen(rq, timeout=1800) as r:
-            return json.loads(r.read().decode("utf-8"))
-    except urllib.error.HTTPError as e:
-        raise HTTPException(e.code if e.code >= 400 else 503,
-                            e.read().decode("utf-8", "ignore")[:300])
-    except Exception:
-        raise HTTPException(503, "ASR 网关不可达")
+    with _asr_resource_session():
+        body = json.dumps({"model": model}).encode()
+        rq = urllib.request.Request(ASR_GATEWAY_URL + "/api/load", data=body,
+                                    method="POST",
+                                    headers={"Content-Type":
+                                             "application/json",
+                                             "X-Api-Key": ASR_GATEWAY_KEY})
+        try:
+            with urllib.request.urlopen(rq, timeout=1800) as r:
+                return json.loads(r.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            raise HTTPException(e.code if e.code >= 400 else 503,
+                                e.read().decode("utf-8", "ignore")[:300])
+        except Exception:
+            raise HTTPException(503, "ASR 网关不可达")
 
 
 @app.post("/v1/audio/transcriptions")
@@ -5340,25 +5408,27 @@ async def v1_audio_transcriptions(
     data = await file.read(200 * 1024 * 1024 + 1)
     if len(data) > 200 * 1024 * 1024:
         raise HTTPException(400, "音频文件超过 200MB")
-    body, ctype = _multipart_encode(
-        {"model": model, "language": language or "auto",
-         "prompt": prompt or "", "response_format": response_format},
-        {"file": (file.filename or "audio.wav", data,
-                  file.content_type or "audio/wav")})
-    rq = urllib.request.Request(
-        ASR_GATEWAY_URL + "/v1/audio/transcriptions", data=body, method="POST",
-        headers={"Content-Type": ctype})
-    try:
-        with urllib.request.urlopen(rq, timeout=1800) as r:
-            out = r.read()
-            mt = r.headers.get_content_type() or "application/json"
-    except urllib.error.HTTPError as e:
-        raise HTTPException(e.code if e.code >= 400 else 503,
-                            e.read().decode("utf-8", "ignore")[:300])
-    except Exception:
-        logger.warning("ASR 网关不可达", exc_info=True)
-        raise HTTPException(503, "ASR 网关不可达")
-    return Response(content=out, media_type=mt)
+    with _asr_resource_session():
+        body, ctype = _multipart_encode(
+            {"model": model, "language": language or "auto",
+             "prompt": prompt or "", "response_format": response_format},
+            {"file": (file.filename or "audio.wav", data,
+                      file.content_type or "audio/wav")})
+        rq = urllib.request.Request(
+            ASR_GATEWAY_URL + "/v1/audio/transcriptions", data=body,
+            method="POST", headers={"Content-Type": ctype,
+                                    "X-Api-Key": ASR_GATEWAY_KEY})
+        try:
+            with urllib.request.urlopen(rq, timeout=1800) as r:
+                out = r.read()
+                mt = r.headers.get_content_type() or "application/json"
+        except urllib.error.HTTPError as e:
+            raise HTTPException(e.code if e.code >= 400 else 503,
+                                e.read().decode("utf-8", "ignore")[:300])
+        except Exception:
+            logger.warning("ASR 网关不可达", exc_info=True)
+            raise HTTPException(503, "ASR 网关不可达")
+        return Response(content=out, media_type=mt)
 
 
 @app.get("/api/tts/history")
