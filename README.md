@@ -304,9 +304,10 @@ GPT-SoVITS V5 接入与字典实测见 `docs/GPT-SoVITS-V5接入与字典测试-
 | `granite-speech-4.1-2b` | Granite Speech 4.1 2B | — | — | 英语/翻译，待接入 |
 
 - 设置页新增「ASR 运行」分组，语义与 TTS 一致：worker 数＝每卡 worker 数，并发＝勾选卡数 × worker；
-- ASR 为轻量模型，可与 IMG/TTS 共卡，不参与 TTS 模型切换；
+- **ASR / TTS / IMG 三类互斥**：同一时刻只驻留一类；切换必须等当前类在途任务完成后才卸载；
+- **ASR 同类一次只驻留一个模型**；换模型也要等当前 ASR 任务完成再卸载；
+- ASR 空闲超过 `asr_idle_ttl_s`（默认 300 秒）自动卸载，给其它类让路；0=常驻；
 - 对外接口：`POST /v1/audio/transcriptions`（OpenAI 兼容）；
-- ASR 模型之间按需让位：显存不足时只卸载空闲的其它 ASR 实例，不动 TTS/IMG；
 - 安装、API 与实测见 `docs/ASR接入与实测-2026-12-09.md`；
 - 三类模型统一协调规则见 `docs/ASR-TTS-IMG统一协调规则-2026-12-09.md`。
 

@@ -45,7 +45,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.19.0"         # ImageHub 版本号（1.19.0：ASR 接入）
+APP_VERSION = "1.19.1"         # ImageHub 版本号（1.19.1：ASR TTL 与同类单模型）
 APP_BUILD = "2026-12-09"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -118,6 +118,7 @@ _DEF_SETTINGS = {"backend": "direct", "gate": False, "clocks": False,
                                 "indextts2": {}, "moss": {}},
                  "tts_enabled": True, "img_models": {},
                  "asr_models": {},
+                 "asr_idle_ttl_s": 300,
                  "tts_fallback": "", "img_fallback": ""}
 
 TTS_MULTI_MODELS = ("cosyvoice3", "indextts2", "indextts2-5", "breeze-tts",
@@ -3539,6 +3540,7 @@ class SettingsReq(BaseModel):
     tts_models: Optional[dict] = None
     tts_enabled: Optional[bool] = None
     asr_models: Optional[dict] = None
+    asr_idle_ttl_s: Optional[int] = None
     img_models: Optional[dict] = None
     tts_fallback: Optional[str] = None
     img_fallback: Optional[str] = None
@@ -3601,6 +3603,8 @@ def api_set_settings(req: SettingsReq, request: Request):
         _settings["tts_enabled"] = bool(req.tts_enabled)
     if req.asr_models is not None:
         _settings["asr_models"] = _clean_asr_models(req.asr_models)
+    if req.asr_idle_ttl_s is not None:
+        _settings["asr_idle_ttl_s"] = max(0, min(86400, int(req.asr_idle_ttl_s)))
     if req.img_models is not None:
         _settings["img_models"] = _clean_img_models(req.img_models)
     if req.tts_fallback is not None:

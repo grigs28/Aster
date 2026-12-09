@@ -1,5 +1,11 @@
 ImageHub
 
+2026-12-09  v1.19.1 ASR TTL 与同类单模型：
+- 新增 asr_idle_ttl_s（默认 300 秒，0=常驻），空闲自动卸载 ASR；
+- ASR 同类一次只驻留一个模型，换模型等当前任务完成；
+- /api/unload 在 active>0 时返回 409，不强行卸载；
+- 设置页补充排队上限/超时/防抖/ASR TTL 的说明；
+- ASR worker 强制按扩展名选择 ffmpeg demuxer，修复本地文件包含风险。
 2026-12-09  v1.19.0 ASR 接入：
 - 新增 asr_multi 网关 :5577 与 4 个 ASR worker：
   qwen3-asr-1.7b、paraformer-zh、sensevoice-small、whisper-large-v3-turbo；

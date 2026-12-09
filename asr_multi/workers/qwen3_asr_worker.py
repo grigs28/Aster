@@ -30,6 +30,9 @@ MODEL_DIR = os.environ.get("ASR_MODEL_DIR") or os.environ.get(
 MODEL_NAME = os.environ.get("ASR_MODEL_NAME", "qwen3-asr-1.7b")
 MAX_UPLOAD = 200 * 1024 * 1024
 MAX_AUDIO_SECONDS = 1200
+_DEMUX = {".wav": "wav", ".mp3": "mp3", ".flac": "flac",
+          ".ogg": "ogg", ".opus": "ogg", ".m4a": "mov",
+          ".aac": "aac", ".webm": "matroska"}
 
 app = FastAPI(title="Qwen3-ASR Worker")
 _lock = threading.Lock()
@@ -70,12 +73,17 @@ def _cleanup(path):
 
 def _canonical_audio(src_path):
     """解码为 16k 单声道 WAV，按实际帧数限长，不信任容器头。"""
+    ext = os.path.splitext(src_path)[1].lower()
+    demux = _DEMUX.get(ext)
+    if not demux:
+        raise HTTPException(400, "不支持的音频格式（仅 wav/mp3/flac/ogg/opus/m4a/aac/webm）")
     fd, out = tempfile.mkstemp(prefix="asr_", suffix=".wav")
     os.close(fd)
     try:
         subprocess.run(
             ["ffmpeg", "-nostdin", "-y", "-loglevel", "error",
-             "-protocol_whitelist", "file", "-i", src_path,
+             "-protocol_whitelist", "file", "-f", demux,
+             "-i", src_path,
              "-t", str(MAX_AUDIO_SECONDS + 1), "-ac", "1", "-ar", "16000",
              "-f", "wav", out],
             check=True, timeout=120,

@@ -770,9 +770,10 @@ client = httpx.Client(verify="imagehub.crt")</pre>
       <label class="small"><input type="checkbox" id="setClocks"> 锁频（GPU 锁定 1410MHz）</label>
     </div>
     <div class="row" style="margin-top:10px;gap:16px;flex-wrap:wrap;align-items:center">
-      <label class="small">排队上限<input type="number" id="setQueueLimit" min="1" max="2000" step="10" style="width:90px"></label>
-      <label class="small">排队超时(秒)<input type="number" id="setQueueTimeout" min="1" max="86400" step="10" style="width:90px"></label>
-      <label class="small">切换防抖(ms)<input type="number" id="setDebounce" min="200" max="500" step="50" style="width:90px"></label>
+      <label class="small" title="IMG/TTS/ASR 三类共用：等待票总数超过该值直接返回 429">排队上限<input type="number" id="setQueueLimit" min="1" max="2000" step="10" style="width:90px"></label>
+      <label class="small" title="单个请求在队列中的最长等待时间，超时返回 504">排队超时(秒)<input type="number" id="setQueueTimeout" min="1" max="86400" step="10" style="width:90px"></label>
+      <label class="small" title="模型切换前的防抖窗口，合并短时间内的连续切换请求，避免来回加载">切换防抖(ms)<input type="number" id="setDebounce" min="200" max="500" step="50" style="width:90px"></label>
+      <label class="small" title="ASR 无请求超过该时间自动卸载，给 TTS/IMG 让路；0=常驻不自动卸载">ASR 空闲 TTL(秒)<input type="number" id="setAsrTtl" min="0" max="86400" step="30" style="width:90px"></label>
     </div>
     <div class="row" style="margin-top:10px;display:block">
       <span class="small">模型运行配置：</span>
@@ -1798,6 +1799,7 @@ async function loadSettings(){
     document.getElementById("setQueueLimit").value = d.queue_limit || 500;
     document.getElementById("setQueueTimeout").value = d.queue_timeout || 600;
     document.getElementById("setDebounce").value = d.switch_debounce_ms ?? 300;
+    document.getElementById("setAsrTtl").value = d.asr_idle_ttl_s ?? 300;
     renderModelTable(d);
 
     document.getElementById("setStatus").textContent =
@@ -1936,7 +1938,7 @@ function renderModelTable(d){
   }
   html += `<tr><td colspan="${gpuIdxs.length + 9}" style="border-top:2px solid #3a4560;padding:0"></td></tr>`;
   html += `<tr style="background:#1a2233"><td colspan="${gpuIdxs.length + 9}" style="padding:6px 10px;font-weight:600">ASR 运行
-    <span data-tip="worker 数＝每卡 worker 数；并发＝勾选卡数 × worker 数。卡数固定 1。ASR 是轻量模型，可与 TTS/IMG 共卡；ASR 不参与 TTS 模型切换，同一 ASR 模型可多实例。Qwen3-ASR 已接入，其余模型待接入。" style="font-weight:400;color:#a9b3c6;font-size:13px;margin-left:8px;cursor:help">ⓘ 说明</span></td></tr>`;
+    <span data-tip="worker 数＝每卡 worker 数；并发＝勾选卡数 × worker 数。卡数固定 1。ASR 同类一次只驻留一个模型；ASR 与 TTS/IMG 互斥，切换前必须等在途任务完成，再卸载。ASR 空闲超过设置的 TTL 会自动卸载给其它类让路。" style="font-weight:400;color:#a9b3c6;font-size:13px;margin-left:8px;cursor:help">ⓘ 说明</span></td></tr>`;
   for(const [m, name, tip, available] of asrRows){
     const cfg = am[m] || {};
     const sel = (cfg.gpus || []).map(Number);
@@ -2092,6 +2094,7 @@ async function saveSettings(){
     queue_limit: parseInt(document.getElementById("setQueueLimit").value) || 500,
     queue_timeout: parseInt(document.getElementById("setQueueTimeout").value) || 600,
     switch_debounce_ms: parseInt(document.getElementById("setDebounce").value) || 0,
+    asr_idle_ttl_s: (() => { const v = parseInt(document.getElementById("setAsrTtl").value); return Number.isFinite(v) ? Math.max(0, v) : 300; })(),
     model_concurrency: modelConcurrency,
     model_enabled: (() => {
       const me = Object.assign({}, (window._loadedSettings || {}).model_enabled || {});

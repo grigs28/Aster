@@ -29,6 +29,9 @@ MODEL_DIR = os.environ.get("ASR_MODEL_DIR", "/opt/models/iic/paraformer-zh")
 MODEL_NAME = os.environ.get("ASR_MODEL_NAME", "paraformer-zh")
 MAX_UPLOAD = 200 * 1024 * 1024
 MAX_AUDIO_SECONDS = 1200
+_DEMUX = {".wav": "wav", ".mp3": "mp3", ".flac": "flac",
+          ".ogg": "ogg", ".opus": "ogg", ".m4a": "mov",
+          ".aac": "aac", ".webm": "matroska"}
 
 app = FastAPI(title="FunASR Worker")
 _lock = threading.Lock()
@@ -61,12 +64,17 @@ def _cleanup(path):
 
 
 def _canonical_audio(src_path):
+    ext = os.path.splitext(src_path)[1].lower()
+    demux = _DEMUX.get(ext)
+    if not demux:
+        raise HTTPException(400, "不支持的音频格式（仅 wav/mp3/flac/ogg/opus/m4a/aac/webm）")
     fd, out = tempfile.mkstemp(prefix="asr_", suffix=".wav")
     os.close(fd)
     try:
         subprocess.run(
             ["ffmpeg", "-nostdin", "-y", "-loglevel", "error",
-             "-protocol_whitelist", "file", "-i", src_path,
+             "-protocol_whitelist", "file", "-f", demux,
+             "-i", src_path,
              "-t", str(MAX_AUDIO_SECONDS + 1), "-ac", "1", "-ar", "16000",
              "-f", "wav", out],
             check=True, timeout=120,

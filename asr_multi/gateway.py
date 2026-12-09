@@ -76,6 +76,9 @@ _pool_lock = threading.Lock()
 _procs = {}
 _rr = {}
 _rr_lock = threading.Lock()
+_last_used = {}
+_last_lock = threading.Lock()
+ASR_SWITCH_WAIT = 600
 
 
 def _settings():
@@ -172,6 +175,62 @@ def _evict_idle_asr(exclude):
                 pass
 
 
+def _model_active(model):
+    total = 0
+    for w in _loaded_workers(model):
+        h = _health(w["port"], model) or {}
+        try:
+            total += max(0, int(h.get("active") or 0))
+        except (TypeError, ValueError):
+            pass
+    return total
+
+
+def _unload_model(model):
+    """卸载一个 ASR 模型；调用方必须确认 active=0。"""
+    for w in _pool(model):
+        try:
+            requests.post(_url(w["port"], "/unload"), timeout=30)
+        except Exception:
+            pass
+    with _last_lock:
+        _last_used.pop(model, None)
+
+
+def _switch_to(model):
+    """ASR 同类一次只驻留一个模型：等其它模型任务结束后卸载。"""
+    deadline = time.time() + ASR_SWITCH_WAIT
+    for other in WORKERS:
+        if other == model or not WORKERS[other].get("available"):
+            continue
+        if not _loaded_workers(other):
+            continue
+        while _model_active(other) > 0:
+            if time.time() >= deadline:
+                return False
+            time.sleep(1)
+        _unload_model(other)
+    return True
+
+
+def _ttl_loop():
+    while True:
+        time.sleep(15)
+        try:
+            ttl = int(_settings().get("asr_idle_ttl_s", 300))
+        except (TypeError, ValueError):
+            ttl = 300
+        if ttl <= 0:
+            continue
+        for model in list(WORKERS):
+            if not _loaded_workers(model):
+                continue
+            with _last_lock:
+                last = _last_used.get(model, 0)
+            if time.time() - last >= ttl and _model_active(model) == 0:
+                _unload_model(model)
+
+
 def _start(model, w):
     key = (model, w["port"])
     with _pool_lock:
@@ -182,10 +241,6 @@ def _start(model, w):
     if not info.get("available"):
         return False
     free = _free_mem(w["gpus"][0])
-    if free is None or free < info["mem"] + 1024:
-        _evict_idle_asr(model)
-        time.sleep(1)
-        free = _free_mem(w["gpus"][0])
     if free is None or free < info["mem"] + 1024:
         return False
     env = os.environ.copy()
@@ -213,6 +268,8 @@ def _ensure(model):
     if not pool:
         return False
     if not WORKERS[model].get("available"):
+        return False
+    if not _switch_to(model):
         return False
     ok = False
     for w in pool:
@@ -291,12 +348,11 @@ def unload(req: dict | None = None):
     if model and model not in WORKERS:
         raise HTTPException(400, "未知模型")
     targets = [model] if model else list(WORKERS)
+    busy = [m for m in targets if _model_active(m) > 0]
+    if busy:
+        raise HTTPException(409, f"{busy} 仍有在途转写，完成后再卸载")
     for m in targets:
-        for w in _pool(m):
-            try:
-                requests.post(_url(w["port"], "/unload"), timeout=30)
-            except Exception:
-                pass
+        _unload_model(m)
     return {"ok": True}
 
 
@@ -319,6 +375,8 @@ async def _do_transcribe(file: UploadFile, model: str, language: str,
         raise HTTPException(400, f"model 必须是 {list(WORKERS)}")
     if not WORKERS[model].get("available"):
         raise HTTPException(501, f"{model} 尚未接入")
+    with _last_lock:
+        _last_used[model] = time.time()
     if not _ensure(model):
         raise HTTPException(503, f"{model} 加载失败（显存不足或服务异常）")
     w = _pick(model)
@@ -366,6 +424,7 @@ def main():
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=5577)
     args = ap.parse_args()
+    threading.Thread(target=_ttl_loop, daemon=True).start()
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")
 
 
