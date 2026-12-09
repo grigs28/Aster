@@ -2873,7 +2873,7 @@ const TTS_PRON = {
 function pronBadge(id){
   const tip = TTS_PRON[id];
   if(!tip) return "";
-  return `<span data-tip="${tip}" title="${tip}" style="margin-left:6px;padding:1px 5px;border-radius:4px;background:#7c3aed;color:#fff;font-size:11px;font-weight:600;vertical-align:1px;cursor:help">拼</span>`;
+  return `<span data-tip="${tip}" title="${tip}" style="margin-left:4px;padding:0 3px;border:1px solid rgba(169,179,198,.45);border-radius:3px;background:rgba(169,179,198,.06);color:var(--muted);font-size:10px;font-weight:500;line-height:14px;vertical-align:1px;cursor:help;opacity:.85">拼</span>`;
 }
 function renderJobModelChips(){
   const capsOf = m => m.capabilities || {};

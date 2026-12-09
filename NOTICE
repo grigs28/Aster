@@ -1,5 +1,8 @@
 ImageHub
 
+2026-12-09  v1.18.4 拼音徽章弱化：
+- 「拼」徽章从实心紫底改为细边框幽灵样式，降低对模型名和正文的干扰；
+- 字号 10px、弱化颜色，悬停仍显示完整拼音写法提示。
 2026-12-08  v1.18.3 Fish S2 Pro / VoxCPM2 拼音支持：
 - Fish S2 Pro 新增 fish_phoneme 模式：命中字替换为
   <|phoneme_start|>hang2<|phoneme_end|>；
