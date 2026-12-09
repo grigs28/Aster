@@ -1,5 +1,11 @@
 ImageHub
 
+2026-12-09  v1.20.2 VoxCPM2 LoRA 安全/稳定性修复：
+- adapter 校验在卸载 base 之前；加载失败尝试恢复旧 base/adapter；
+- compose 内二次检查 loaded，防止并发 unload 后空模型推理；
+- 有其它在途请求时拒绝切换 adapter（409）；
+- 网关 adapter 亲和：优先已持有 adapter 的 worker；无 base worker 时不强行重载；
+- 补齐被误删的 _unload_model/_kill_port，修复模型切换 500。
 2026-12-09  v1.20.1 VoxCPM2 LoRA 上传 API：
 - POST /api/lora/upload（admin）：safetensors + lora_config.json，512MB 限制；
 - GET /api/lora 列表；DELETE /api/lora/{id}，使用中返回 409；

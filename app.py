@@ -45,7 +45,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.20.1"         # ImageHub 版本号（1.20.1：VoxCPM2 LoRA 上传 API）
+APP_VERSION = "1.20.2"         # ImageHub 版本号（1.20.2：VoxCPM2 LoRA 安全修复）
 APP_BUILD = "2026-12-09"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 

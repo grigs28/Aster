@@ -146,36 +146,69 @@ def _adapter_dir(adapter_id):
     return d
 
 
-def _load_model_locked(adapter_id=""):
-    """调用方持有 _lock；加载 base，或 base + 指定 adapter。"""
-    from voxcpm import VoxCPM
-    t0 = time.time()
-    if _state["model"] is not None:
-        _state["model"] = None
-        _state["adapter"] = ""
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-    if adapter_id:
-        d = _adapter_dir(adapter_id)
-        cfg_path = os.path.join(d, "lora_config.json")
-        try:
-            with open(cfg_path, encoding="utf-8") as f:
-                cfg = (json.load(f).get("lora_config") or {})
-        except Exception:
-            raise HTTPException(400, f"adapter 配置无效: {adapter_id}")
-        allowed = {"enable_lm", "enable_dit", "enable_proj", "r", "alpha",
-                   "dropout", "target_modules_lm", "target_modules_dit",
-                   "target_proj_modules"}
-        from voxcpm.model.voxcpm import LoRAConfig
+def _adapter_config(adapter_id):
+    """只校验并返回 (目录, LoRAConfig)，不碰共享状态。"""
+    d = _adapter_dir(adapter_id)
+    try:
+        with open(os.path.join(d, "lora_config.json"), encoding="utf-8") as f:
+            cfg = (json.load(f).get("lora_config") or {})
+    except Exception:
+        raise HTTPException(400, f"adapter 配置无效: {adapter_id}")
+    allowed = {"enable_lm", "enable_dit", "enable_proj", "r", "alpha",
+               "dropout", "target_modules_lm", "target_modules_dit",
+               "target_proj_modules"}
+    from voxcpm.model.voxcpm import LoRAConfig
+    try:
         lc = LoRAConfig(**{k: v for k, v in cfg.items() if k in allowed})
-        model = VoxCPM.from_pretrained(
-            MODEL_DIR, load_denoiser=False, optimize=False,
-            local_files_only=True, device="cuda",
-            lora_config=lc, lora_weights_path=d)
-    else:
-        model = VoxCPM.from_pretrained(
-            MODEL_DIR, load_denoiser=False, optimize=False,
-            local_files_only=True, device="cuda")
+    except Exception:
+        raise HTTPException(400, f"adapter 配置无效: {adapter_id}")
+    return d, lc
+
+
+def _load_model_locked(adapter_id=""):
+    """调用方持有 _lock；先校验，再卸载；加载失败尽量恢复旧状态。"""
+    if _state["model"] is not None and (_state["adapter"] or "") == adapter_id:
+        return
+    from voxcpm import VoxCPM
+    adapter_dir = None
+    lc = None
+    if adapter_id:
+        adapter_dir, lc = _adapter_config(adapter_id)   # 校验在卸载之前
+    old_adapter = _state["adapter"] or ""
+    old_sr = _state["sr"]
+    old_load = _state["load_s"]
+    t0 = time.time()
+    _state["model"] = None
+    _state["adapter"] = ""
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    try:
+        if adapter_id:
+            model = VoxCPM.from_pretrained(
+                MODEL_DIR, load_denoiser=False, optimize=False,
+                local_files_only=True, device="cuda",
+                lora_config=lc, lora_weights_path=adapter_dir)
+        else:
+            model = VoxCPM.from_pretrained(
+                MODEL_DIR, load_denoiser=False, optimize=False,
+                local_files_only=True, device="cuda")
+    except Exception as e:
+        try:
+            if old_adapter:
+                d2, lc2 = _adapter_config(old_adapter)
+                old_model = VoxCPM.from_pretrained(
+                    MODEL_DIR, load_denoiser=False, optimize=False,
+                    local_files_only=True, device="cuda",
+                    lora_config=lc2, lora_weights_path=d2)
+            else:
+                old_model = VoxCPM.from_pretrained(
+                    MODEL_DIR, load_denoiser=False, optimize=False,
+                    local_files_only=True, device="cuda")
+            _state.update(model=old_model, adapter=old_adapter, sr=old_sr,
+                          load_s=old_load)
+        except Exception:
+            _state.update(model=None, adapter="", sr=old_sr, load_s=old_load)
+        raise HTTPException(500, f"模型加载失败: {e}")
     _state["model"] = model
     _state["adapter"] = adapter_id
     _state["sr"] = int(getattr(model.tts_model, "sample_rate", 48000) or 48000)
@@ -292,9 +325,15 @@ def _speak_impl(req: SpeakReq):
     steps = max(1, min(64, steps))
     out = os.path.join(OUT_DIR, "vox_" + uuid.uuid4().hex + ".wav")
     with _lock:
+        if not _loaded():
+            raise HTTPException(503, "模型未加载，请重试")
         want = (req.adapter_id or "").strip()
         if want != (_state["adapter"] or ""):
+            if _active_count["n"] > 1:
+                raise HTTPException(409, "有其它请求在途，暂不能切换 adapter")
             _load_model_locked(want)
+        if not _loaded():
+            raise HTTPException(503, "adapter 加载失败")
         t0 = time.time()
         dur = _render(text, voice, req.instruct, cfg, steps, req.seed, out)
         dt = time.time() - t0

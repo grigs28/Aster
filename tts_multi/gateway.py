@@ -797,49 +797,6 @@ def _ensure_model(model):
         return ok
 
 
-def _pick_worker(model):
-    """谁空谁接：优先 active=0 的已加载 worker；全忙时选 active 最少的，
-    平票再轮询。worker 的 active 含「已派进来、在锁里排队」的请求，
-    因此不会把新请求继续塞给正在跑长任务的 worker。"""
-    states = _loaded_states(model)
-    if not states:
-        return None
-    low = min(a for _w, a in states)
-    cand = [w for w, a in states if a == low]
-    with _rr_lock:
-        i = _rr.get(model, 0)
-        _rr[model] = i + 1
-    return cand[i % len(cand)]
-
-
-def _pick_worker_for(model, adapter_id=""):
-    """优先匹配 adapter 状态的 worker；没有匹配再退回谁空谁接。"""
-    want = (adapter_id or "").strip()
-    if not want:
-        return _pick_worker(model)
-    states = []
-    for w in _loaded_workers(model):
-        try:
-            h = requests.get(_url(w["port"], "/health"),
-                             timeout=TIMEOUT["health"]).json()
-        except Exception:
-            continue
-        try:
-            active = max(0, int(h.get("active") or 0))
-        except (TypeError, ValueError):
-            active = 0
-        states.append((w, active, (h.get("adapter") or "")))
-    cand = [x for x in states if x[2] == want]
-    if not cand:
-        return _pick_worker(model)
-    low = min(a for _w, a, _ad in cand)
-    cand = [w for w, a, _ad in cand if a == low]
-    with _rr_lock:
-        i = _rr.get(model, 0)
-        _rr[model] = i + 1
-    return cand[i % len(cand)]
-
-
 def _kill_port(port):
     """按端口杀 tts_multi worker 进程（校验 cmdline 与 UID，避免误杀）。"""
     try:
@@ -880,6 +837,7 @@ def _kill_port(port):
                 os.close(pidfd)
             except Exception:
                 pass
+
 
 
 def _bff_tts_unload():
@@ -929,7 +887,52 @@ def _unload_model(model, hard=False):
             _kill_port(ap)
 
 
-# ── 接口 ──────────────────────────────────────────────────────
+def _pick_worker(model):
+    """谁空谁接：优先 active=0 的已加载 worker；全忙时选 active 最少的，
+    平票再轮询。worker 的 active 含「已派进来、在锁里排队」的请求，
+    因此不会把新请求继续塞给正在跑长任务的 worker。"""
+    states = _loaded_states(model)
+    if not states:
+        return None
+    low = min(a for _w, a in states)
+    cand = [w for w, a in states if a == low]
+    with _rr_lock:
+        i = _rr.get(model, 0)
+        _rr[model] = i + 1
+    return cand[i % len(cand)]
+
+
+def _pick_worker_for(model, adapter_id=""):
+    """adapter 亲和：优先已持有该 adapter 的 worker；
+    没有匹配时只允许选 base worker 首次加载，不在 adapter worker 之间来回重载。"""
+    want = (adapter_id or "").strip()
+    states = []
+    for w in _loaded_workers(model):
+        try:
+            h = requests.get(_url(w["port"], "/health"),
+                             timeout=TIMEOUT["health"]).json()
+        except Exception:
+            continue
+        try:
+            active = max(0, int(h.get("active") or 0))
+        except (TypeError, ValueError):
+            active = 0
+        states.append((w, active, (h.get("adapter") or "")))
+    if want:
+        cand = [x for x in states if x[2] == want]
+        if not cand:
+            cand = [x for x in states if x[2] == ""]
+    else:
+        cand = [x for x in states if x[2] == ""]
+    if not cand:
+        return None
+    low = min(a for _w, a, _ad in cand)
+    cand = [w for w, a, _ad in cand if a == low]
+    with _rr_lock:
+        i = _rr.get(model, 0)
+        _rr[model] = i + 1
+    return cand[i % len(cand)]
+
 
 @app.get("/health")
 def health():

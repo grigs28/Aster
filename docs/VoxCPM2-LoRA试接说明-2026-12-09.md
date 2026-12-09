@@ -141,7 +141,14 @@ curl -X POST http://192.168.0.70:5576/api/speak \
 
 3. **切换 adapter 的成本**
    - 只能按 worker 重载 base+adapter；
-   - 不同 rank/target 的 adapter 需要重新初始化，不能热替换。
+   - 不同 rank/target 的 adapter 需要重新初始化，不能热替换；
+   - 有其它在途请求时切换 adapter 返回 409；
+   - invalid adapter 不会卸载当前 base，返回 404/400 后 base 继续可用。
+
+4. **adapter 亲和**
+   - 有匹配 adapter 的 worker 优先；
+   - 没有匹配时只选 base worker 首次加载；
+   - 如果所有 worker 都已加载 adapter，没有 base worker，base 请求返回 503，需先卸载/释放一个 worker。
 
 4. **限制**
    - 当前只支持 **VoxCPM2**；
