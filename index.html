@@ -613,6 +613,9 @@
         <label class="small" title="Raylight 采样步数：4~20。turbo LoRA 推荐 6~8，超过 8 收益很小；想试更高质量可填 12~20，耗时相应增加">Raylight 步数
           <input type="number" id="vidSteps" min="4" max="20" step="1" value="8" style="width:70px">
         </label>
+        <label class="small" title="随机种子：留空每次随机；填相同值可复现同一条视频">种子
+          <input type="number" id="vidSeed" min="0" max="2147483647" step="1" placeholder="随机" style="width:110px">
+        </label>
         <label class="small" style="flex-direction:row;align-items:center;gap:6px" title="由模型原生生成台词、环境声与音乐；取消后只出画面">
           <input type="checkbox" id="vidAudio" checked> 生成音频
         </label>
@@ -4144,6 +4147,7 @@ function vidSaveParams(){
       size: (document.getElementById("vidSize") || {}).value || "768x1024",
       seconds: (document.getElementById("vidSeconds") || {}).value || "15",
       steps: (document.getElementById("vidSteps") || {}).value || "8",
+      seed: (document.getElementById("vidSeed") || {}).value || "",
       audio: !!((document.getElementById("vidAudio") || {}).checked),
       preset: (document.getElementById("vidPreset") || {}).value || "15",
       models: vidSelectedModels(),
@@ -4163,6 +4167,7 @@ function vidRestoreParams(){
   set("vidSize", p.size);
   set("vidSeconds", p.seconds);
   set("vidSteps", p.steps);
+  set("vidSeed", p.seed);
   set("vidPreset", p.preset);
   const au = document.getElementById("vidAudio");
   if(au) au.checked = p.audio !== false;
@@ -4176,7 +4181,7 @@ function vidRestoreParams(){
 }
 
 function vidBindParamPersist(){
-  ["vidPrompt", "vidSize", "vidPreset", "vidSeconds", "vidSteps", "vidAudio"].forEach(id => {
+  ["vidPrompt", "vidSize", "vidPreset", "vidSeconds", "vidSteps", "vidSeed", "vidAudio"].forEach(id => {
     const el = document.getElementById(id);
     if(!el) return;
     el.addEventListener("input", vidSaveParams);
@@ -4522,6 +4527,10 @@ async function runVideo(){
     size: document.getElementById("vidSize").value,
     seconds: Math.min(15, Math.max(1, Number(document.getElementById("vidSeconds").value) || 15)),
     steps: Math.min(20, Math.max(4, Number((document.getElementById("vidSteps") || {}).value) || 8)),
+    seed: (() => {
+      const v = (document.getElementById("vidSeed") || {}).value;
+      return (v === "" || v === undefined) ? null : Number(v);
+    })(),
     audio: document.getElementById("vidAudio").checked ? "generate" : "none",
   };
   if(models.includes("k6") && base.seconds > 5){
