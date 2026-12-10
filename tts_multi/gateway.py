@@ -955,6 +955,14 @@ def _bff_tts_unload():
     bff = os.environ.get("IMAGEHUB_BFF", "https://127.0.0.1:5569")
     ca = os.environ.get("IMAGEHUB_CA", "/etc/imagehub/tls/imagehub.crt")
     try:
+        # 图像/视频请求每次都会请求「全量卸载」，BFF TTS 早已停止时不必回调
+        # （否则 BFF 日志里就是“不停的卸载”）。状态未知时仍按原逻辑卸载。
+        st = requests.get(bff + "/api/tts/status", verify=ca, timeout=3).json()
+        if not (st.get("loaded") or st.get("state") in ("ready", "loading")):
+            return
+    except Exception:
+        pass
+    try:
         requests.post(bff + "/api/tts/unload", json={}, timeout=120,
                       headers={"Authorization": f"Bearer {key}"}, verify=ca)
     except Exception:

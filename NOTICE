@@ -1,5 +1,10 @@
 ImageHub
 
+2026-12-10  v1.29.35 图像/视频不再无脑回调 TTS 卸载：
+- 每个图像/视频请求都会请求 TTS 网关「全量卸载」，网关对 qwen3-tts 无条件
+  回调 BFF /api/tts/unload，哪怕 TTS 早就停了 —— BFF 日志里“不停的卸载”；
+- 回调前先查 BFF /api/tts/status，loaded/ready/loading 才卸载；状态未知时
+  保守按原逻辑回调。
 2026-12-10  v1.29.34 ASR TTL 误杀修复：
 - 网关重启后 _last_used 为 0，worker 刚加载完、请求还没派进去（active=0），
   TTL 判定「空闲超 300s」把整池卸掉，8 条测试里一条卡 242s、worker
