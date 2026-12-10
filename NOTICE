@@ -1,5 +1,11 @@
 ImageHub
 
+2026-12-10  v1.29.34 ASR TTL 误杀修复：
+- 网关重启后 _last_used 为 0，worker 刚加载完、请求还没派进去（active=0），
+  TTL 判定「空闲超 300s」把整池卸掉，8 条测试里一条卡 242s、worker
+  loaded 反复抖动；
+- TTL 跳过从未服务过请求的模型（last=0）；加载成功时写入 last_used，
+  空闲回收从加载完成起算。
 2026-12-10  v1.29.33 ASR 热路径不再重复加载：
 - 每个请求都进 _ensure：拿 _ensure_lock、请求 TTS 卸载、给全部 worker
   重发 /load，8 条并发被串成 1 秒一条（2.4s → 9.8s）；

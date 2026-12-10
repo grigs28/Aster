@@ -435,6 +435,11 @@ def _ttl_loop():
                 continue
             with _last_lock:
                 last = _last_used.get(model, 0)
+            # last 为 0 = 本次启动后还没服务过请求，刚加载完的 worker 不能
+            # 按「空闲 300s」回收（实测网关重启后首批请求加载到一半就被 TTL
+            # 全卸，其中一条请求卡 242s）。
+            if not last:
+                continue
             if time.time() - last >= ttl and _model_active(model) == 0:
                 _unload_model(model)
 
@@ -606,6 +611,10 @@ def _ensure(model):
                     ok = f.result() or ok
                 except Exception:
                     pass
+        if ok:
+            # 从加载完成开始计空闲时间，TTL 才能正常回收预加载但没请求的池
+            with _last_lock:
+                _last_used[model] = time.time()
         return ok
 
 
