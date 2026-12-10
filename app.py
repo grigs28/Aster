@@ -47,7 +47,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.29.11"        # ImageHub 版本号（1.29.10：版本提醒修复）
+APP_VERSION = "1.29.12"        # ImageHub 版本号（1.29.10：版本提醒修复）
 APP_BUILD = "2026-12-10"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -3823,6 +3823,7 @@ def _video_worker_http(job_id, req, svc_key):
                         if job:
                             _video_write_meta(job)
                 finally:
+                    _video_set(job_id, svc=None)
                     if pool_slot:
                         if pool_counted:
                             with _cond:
@@ -4050,24 +4051,37 @@ def api_video_generations(req: VideoReq, request: Request):
 
 @app.post("/api/video/jobs/{job_id}/cancel")
 def api_video_cancel(job_id: str, request: Request,
-                     apikey: Optional[str] = None):
-    """停止视频任务：标记 cancelled，并中断对应后端。"""
+                     req: Optional[dict] = None):
+    """停止视频任务：只允许停止排队/运行中的任务。"""
+    apikey = (req or {}).get("apikey") if isinstance(req, dict) else None
     with _VIDEO_JOBS_LOCK:
         job = _VIDEO_JOBS.get(job_id)
         if not job:
             raise HTTPException(404, "任务不存在")
         if not _video_can_read(job, apikey, request):
             raise HTTPException(401, "需要登录或 API Key")
+        if job.get("status") not in ("queued", "running"):
+            raise HTTPException(409, "任务已结束，无法停止")
         job["status"] = "cancelled"
         job["error"] = "用户已停止"
         model = job.get("model", "tela")
-        svc = job.get("svc") or ("h3ray" if model == "raylight"
-                                 else ("k6" if model == "k6" else "h3v"))
+        svc = job.get("svc")
+        pid = job.get("tela_id")
     try:
-        if model == "raylight":
-            http_post(f"http://127.0.0.1:{SERVICES['h3ray']['port']}/interrupt",
-                      {}, timeout=10)
-        elif svc_alive(svc):
+        if model == "raylight" and pid:
+            # 只中断正在执行的那条 prompt，避免误伤后续任务
+            port = SERVICES["h3ray"]["port"]
+            try:
+                q = _video_get_json(f"http://127.0.0.1:{port}/queue", timeout=5)
+                running = [x[1] for x in (q.get("queue_running") or [])
+                           if isinstance(x, list) and len(x) > 1]
+                if running and running[0] != pid:
+                    running = []
+            except Exception:
+                running = [pid]
+            if running:
+                http_post(f"http://127.0.0.1:{port}/interrupt", {}, timeout=10)
+        elif svc and svc_alive(svc):
             stop_service(svc)
     except Exception:
         logger.warning("停止视频后端失败: %s", job_id, exc_info=True)

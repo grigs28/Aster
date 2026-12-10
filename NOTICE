@@ -1,5 +1,10 @@
 ImageHub
 
+2026-12-10  v1.29.12 停止接口加固：
+- 只允许停止 queued/running 的任务，已结束返回 409；
+- cancel 不再接受 URL query apikey，改为请求体/会话；
+- Raylight 只中断与任务 prompt_id 匹配的当前执行项；
+- worker 释放时清空 job.svc，避免误停复用实例。
 2026-12-10  v1.29.11 视频对比按钮切换为停止：
 - 生成期间「生成对比」变为「停止」，点击取消当前及排队任务；
 - 后端新增 /api/video/jobs/{id}/cancel，Raylight 走 /interrupt，Tela/k6 停对应服务；
