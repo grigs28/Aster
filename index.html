@@ -4738,6 +4738,16 @@ function syncNavHeight(){
 }
 window.addEventListener('resize', syncNavHeight);
 syncNavHeight();
+// 全局媒体互斥：任意时刻只允许一个视频/音频播放
+document.addEventListener("play", (e) => {
+  const el = e.target;
+  if(!el || (el.tagName !== "VIDEO" && el.tagName !== "AUDIO")) return;
+  document.querySelectorAll("video, audio").forEach(m => {
+    if(m !== el && !m.paused) {
+      try{ m.pause(); }catch(_){}
+    }
+  });
+}, true);
 loadSettings();
 // 对比参数持久化：刷新后不丢提示词/尺寸/种子/模型
 ["prompt", "width", "height", "seed"].forEach(id => {
