@@ -1,5 +1,8 @@
 ImageHub
 
+2026-12-10  v1.29.39 BFF 图像互斥不再空转卸载：
+- 每个图像/视频请求都调网关 /api/unload，不检查网关是否已全空；
+- 先查 /health，无驻留/无存活 worker/无加载直接跳过；查询失败仍按原逻辑卸载。
 2026-12-10  v1.29.38 补上 TTS→ASR 方向的空转卸载：
 - TTS 网关每次冷加载模型都会调 ASR /api/unload，用户频繁切模型时日志里
   持续出现“卸载”；先查 ASR /api/models，无 loaded/running 跳过，查询失败

@@ -47,7 +47,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.29.38"        # ImageHub 版本号（1.29.10：版本提醒修复）
+APP_VERSION = "1.29.39"        # ImageHub 版本号（1.29.10：版本提醒修复）
 APP_BUILD = "2026-12-10"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -2005,9 +2005,23 @@ def _gateway_idle(timeout=10):
 
 
 def _gateway_unload_all():
-    """图像互斥：让 tts_multi 网关卸载全部模型（在其任务跑完后调用）。"""
+    """图像互斥：让 tts_multi 网关卸载全部模型（在其任务跑完后调用）。
+
+    每个图像/视频请求都会调用本函数；网关明确空闲（无驻留、无存活 worker、
+    无加载）时直接跳过，避免日志里“不停的卸载”。状态查不到时仍按原逻辑卸载。
+    """
     gw = os.environ.get("TTS_GATEWAY_URL", "http://127.0.0.1:5576")
     key = os.environ.get("TTS_GATEWAY_KEY", "")
+    try:
+        with urllib.request.urlopen(f"{gw}/health", timeout=5) as r:
+            h = json.loads(r.read().decode("utf-8"))
+        workers = h.get("workers") or {}
+        if (not h.get("resident")
+                and not int(h.get("loading_total") or 0)
+                and not any(int(v or 0) for v in workers.values())):
+            return
+    except Exception:
+        pass
     try:
         rq = urllib.request.Request(f"{gw}/api/unload", data=b"{}", method="POST",
                                     headers={"Content-Type": "application/json",
