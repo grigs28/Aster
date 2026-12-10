@@ -476,7 +476,20 @@ def _start(model, w):
 
 
 def _unload_tts():
-    """ASR 加载前释放 TTS；TTS 有在途任务时网关会跳过，不强杀。"""
+    """ASR 加载前释放 TTS；TTS 有在途任务时网关会跳过，不强杀。
+
+    TTS 明确空闲（无驻留、无存活 worker、无加载）时直接跳过，避免每次
+    冷加载都在网关日志里打一条 /api/unload。状态查不到时仍按原逻辑调用。
+    """
+    try:
+        h = requests.get(TTS_GATEWAY_URL + "/health", timeout=3).json()
+        workers = h.get("workers") or {}
+        if (not h.get("resident")
+                and not int(h.get("loading_total") or 0)
+                and not any(int(v or 0) for v in workers.values())):
+            return
+    except Exception:
+        pass
     try:
         requests.post(TTS_GATEWAY_URL + "/api/unload", json={},
                       headers={"X-Api-Key": TTS_GATEWAY_KEY}, timeout=60)

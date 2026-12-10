@@ -1,5 +1,10 @@
 ImageHub
 
+2026-12-10  v1.29.37 消除跨域卸载日志噪音：
+- BFF 每次进图像/TTS 资源路径都调 ASR 网关 /api/unload：先查 /api/models，
+  无 loaded/running 直接跳过；查询失败仍照原逻辑卸载；
+- ASR 冷加载前调 TTS 网关 /api/unload：先查 /health，无驻留/无 worker/无加载
+  直接跳过；状态查不到时仍按原逻辑调用。
 2026-12-10  v1.29.36 TTS 卸载门控改为 fail-closed：
 - v1.29.35 的状态门控在字段缺失/只看到顶层 stopped 时会误判为已停止并
   跳过卸载，可能漏停仍占显存的 TTS，破坏图像/视频的显存互斥；

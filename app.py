@@ -47,7 +47,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.29.36"        # ImageHub 版本号（1.29.10：版本提醒修复）
+APP_VERSION = "1.29.37"        # ImageHub 版本号（1.29.10：版本提醒修复）
 APP_BUILD = "2026-12-10"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -1316,7 +1316,22 @@ def _tts_worker(port):
 
 
 def _asr_gateway_unload():
-    """释放 ASR；ASR 有活动任务时返回 409，不强行卸载。"""
+    """释放 ASR；ASR 有活动任务时返回 409，不强行卸载。
+
+    图像/TTS 入口每次都会调用本函数；ASR 明确空闲（无 loaded/running）时
+    直接跳过，避免网关日志里“不停的卸载”。状态查不到时仍按原逻辑调用。
+    """
+    try:
+        with urllib.request.urlopen(ASR_GATEWAY_URL + "/api/models",
+                                    timeout=5) as r:
+            models = (json.loads(r.read().decode("utf-8"))
+                      .get("models") or {})
+        if models and not any(
+                int(m.get("running") or 0) or int(m.get("loaded") or 0)
+                for m in models.values() if isinstance(m, dict)):
+            return True
+    except Exception:
+        pass
     try:
         rq = urllib.request.Request(
             ASR_GATEWAY_URL + "/api/unload",
