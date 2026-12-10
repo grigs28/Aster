@@ -1101,6 +1101,38 @@ const LABEL = {};
 let selected = new Set();
 let selectedInit = false;
 let loadedModel = null;
+const CMP_PARAMS_KEY = "ih_cmp_params";
+
+function saveCmpParams(){
+  try{
+    localStorage.setItem(CMP_PARAMS_KEY, JSON.stringify({
+      prompt: (document.getElementById("prompt") || {}).value || "",
+      width: (document.getElementById("width") || {}).value || "",
+      height: (document.getElementById("height") || {}).value || "",
+      seed: (document.getElementById("seed") || {}).value || "",
+      models: [...selected],
+    }));
+  }catch(e){}
+}
+
+function restoreCmpParams(){
+  let p = null;
+  try{ p = JSON.parse(localStorage.getItem(CMP_PARAMS_KEY) || "null"); }catch(e){}
+  if(!p) return;
+  const set = (id, v) => {
+    const el = document.getElementById(id);
+    if(el && v && !el.value) el.value = v;
+  };
+  set("prompt", p.prompt);
+  set("width", p.width);
+  set("height", p.height);
+  set("seed", p.seed);
+  if(Array.isArray(p.models)){
+    selected.clear();
+    p.models.forEach(k => selected.add(k));
+    selectedInit = true;
+  }
+}
 
 async function loadModels(){
   let list;
@@ -1112,8 +1144,12 @@ async function loadModels(){
     showToast("模型列表加载失败：" + e.message, "err");
     return;
   }
+  restoreCmpParams();
   list.filter(m => m.enabled === false).forEach(m => selected.delete(m.key));
   list = list.filter(m => m.enabled !== false);   // 设置中未启用的模型不显示
+  // 刷新恢复时剔除已禁用/未就绪的模型
+  selected = new Set([...selected].filter(k =>
+    list.some(m => m.key === k && m.ready !== false)));
   if(!selectedInit){ list.filter(m => m.ready !== false && m.enabled !== false).forEach(m => selected.add(m.key)); selectedInit = true; }
   const box = document.getElementById("models");
   box.innerHTML = "";
@@ -1554,6 +1590,7 @@ document.getElementById("go").onclick = async () => {
   const prompt = document.getElementById("prompt").value.trim();
   if(!prompt) return showToast("请输入提示词", "err");
   if(!selected.size) return showToast("请至少选择一个模型", "err");
+  saveCmpParams();
   // 仅在需要加载/切换模型时提示（模型加载是唯一高风险窗口）
   await refreshStatus();
   if(needLoad([...selected]) && !confirm(LOAD_WARN)) return;
@@ -4091,6 +4128,100 @@ document.querySelectorAll(".nav a[data-page]").forEach(a=>{
 
 let VID_RUN = null;
 let VIDEO_PROMPTS = {};
+const VID_PARAMS_KEY = "ih_vid_params";
+const VID_RUN_KEY = "ih_vid_run";
+
+function vidSaveParams(){
+  try{
+    localStorage.setItem(VID_PARAMS_KEY, JSON.stringify({
+      prompt: (document.getElementById("vidPrompt") || {}).value || "",
+      size: (document.getElementById("vidSize") || {}).value || "768x1024",
+      seconds: (document.getElementById("vidSeconds") || {}).value || "15",
+      steps: (document.getElementById("vidSteps") || {}).value || "8",
+      audio: !!((document.getElementById("vidAudio") || {}).checked),
+      preset: (document.getElementById("vidPreset") || {}).value || "15",
+      models: vidSelectedModels(),
+    }));
+  }catch(e){}
+}
+
+function vidRestoreParams(){
+  let p = null;
+  try{ p = JSON.parse(localStorage.getItem(VID_PARAMS_KEY) || "null"); }catch(e){}
+  if(!p) return false;
+  const set = (id, val) => {
+    const el = document.getElementById(id);
+    if(el && val !== undefined && val !== null) el.value = val;
+  };
+  set("vidPrompt", p.prompt);
+  set("vidSize", p.size);
+  set("vidSeconds", p.seconds);
+  set("vidSteps", p.steps);
+  set("vidPreset", p.preset);
+  const au = document.getElementById("vidAudio");
+  if(au) au.checked = p.audio !== false;
+  if(Array.isArray(p.models) && p.models.length){
+    document.querySelectorAll(".vid-sel").forEach(cb => {
+      cb.checked = p.models.includes(cb.dataset.model);
+      vidCardSync(cb);
+    });
+  }
+  return true;
+}
+
+function vidBindParamPersist(){
+  ["vidPrompt", "vidSize", "vidPreset", "vidSeconds", "vidSteps", "vidAudio"].forEach(id => {
+    const el = document.getElementById(id);
+    if(!el) return;
+    el.addEventListener("input", vidSaveParams);
+    el.addEventListener("change", vidSaveParams);
+  });
+  document.querySelectorAll(".vid-sel").forEach(cb =>
+    cb.addEventListener("change", vidSaveParams));
+}
+
+function vidSaveRun(models, base, jobs){
+  try{
+    localStorage.setItem(VID_RUN_KEY, JSON.stringify({
+      models, base, jobs: jobs || {}, ts: Date.now(),
+    }));
+  }catch(e){}
+}
+
+async function vidResume(){
+  let saved = null;
+  try{ saved = JSON.parse(localStorage.getItem(VID_RUN_KEY) || "null"); }catch(e){}
+  if(!saved || !Array.isArray(saved.models) || !saved.models.length) return;
+  const models = saved.models;
+  const base = saved.base || {};
+  const grid = document.getElementById("vidResults");
+  const status = document.getElementById("vidStatus");
+  if(!grid) return;
+  const p = document.getElementById("vidPrompt");
+  if(p && base.prompt && !p.value.trim()) p.value = base.prompt;
+  VID_RUN = {models, jobs: Object.assign({}, saved.jobs || {}), base};
+  grid.innerHTML = models.map(vidResHtml).join("");
+  vidSetBusy(true);
+  status.textContent = "接续刷新前的对比任务…";
+  try{
+    for(const model of models){
+      let id = VID_RUN.jobs[model];
+      if(!id){
+        const job = await vidSubmit(model, base);
+        if(!job) continue;
+        id = job.id;
+        VID_RUN.jobs[model] = id;
+        vidSaveRun(models, base, VID_RUN.jobs);
+      }
+      await vidWatch(model, id);
+    }
+    status.textContent = "刷新前的对比已完成";
+  }finally{
+    vidSetBusy(false);
+    VID_RUN = null;
+    try{ localStorage.removeItem(VID_RUN_KEY); }catch(e){}
+  }
+}
 
 // H3 提示词 → Kandinsky 6：提取画面描述，台词转成 <S>…<E>，环境声/配乐改成自然语言
 function h3ToK6Prompt(raw){
@@ -4389,7 +4520,9 @@ async function runVideo(){
     showToast("Kandinsky 6 只支持 1~5 秒，请调整时长", "err");
     return;
   }
+  vidSaveParams();
   VID_RUN = {models, jobs:{}, base};
+  vidSaveRun(models, base, {});
   grid.innerHTML = models.map(vidResHtml).join("");
   vidSetBusy(true);
   const t0 = Date.now();
@@ -4404,6 +4537,7 @@ async function runVideo(){
       const job = await vidSubmit(model, base);
       if(!job){ failed++; continue; }
       VID_RUN.jobs[model] = job.id;
+      vidSaveRun(models, base, VID_RUN.jobs);
       const ok = await vidWatch(model, job.id);
       if(!ok) failed++;
     }
@@ -4412,6 +4546,7 @@ async function runVideo(){
   }finally{
     vidSetBusy(false);
     VID_RUN = null;
+    try{ localStorage.removeItem(VID_RUN_KEY); }catch(e){}
   }
 }
 
@@ -4491,13 +4626,16 @@ function vidWatch(model, id){
 }
 
 (function initVideoTemplate(){
+  vidRestoreParams();
   const p = document.getElementById("vidPrompt");
   if(p && !p.value.trim()) p.value = VIDEO_15S_TEMPLATE;
   const sec = document.getElementById("vidSeconds");
-  if(sec) sec.value = "15";
+  if(sec && !sec.value) sec.value = "15";
   const pre = document.getElementById("vidPreset");
-  if(pre) pre.value = "15";
+  if(pre && !pre.value) pre.value = "15";
   document.querySelectorAll(".vid-sel").forEach(vidCardSync);
+  vidBindParamPersist();
+  vidResume();
 })();
 
 async function loadAsrLibrary(){
@@ -4593,6 +4731,30 @@ function syncNavHeight(){
 window.addEventListener('resize', syncNavHeight);
 syncNavHeight();
 loadSettings();
+// 对比参数持久化：刷新后不丢提示词/尺寸/种子/模型
+["prompt", "width", "height", "seed"].forEach(id => {
+  const el = document.getElementById(id);
+  if(el){
+    el.addEventListener("input", saveCmpParams);
+    el.addEventListener("change", saveCmpParams);
+  }
+});
+(function restoreTtsCompare(){
+  const t = document.getElementById("cmpText");
+  const l = document.getElementById("cmpLang");
+  try{
+    const tv = localStorage.getItem("ih_tts_cmp_text");
+    if(t && tv && !t.value) t.value = tv;
+    const lv = localStorage.getItem("ih_tts_cmp_lang");
+    if(l && lv) l.value = lv;
+  }catch(e){}
+  if(t) t.addEventListener("input", () => {
+    try{ localStorage.setItem("ih_tts_cmp_text", t.value); }catch(e){}
+  });
+  if(l) l.addEventListener("change", () => {
+    try{ localStorage.setItem("ih_tts_cmp_lang", l.value); }catch(e){}
+  });
+})();
 loadProjects();
 resumeRunningJob();   // 刷新/切页后重新挂接正在执行的对比任务
 // 定时刷新历史（其他客户端/API 生成的图也能自动出现）
