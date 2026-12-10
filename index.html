@@ -569,6 +569,11 @@
               <span class="note">单卡 3090 · 3 秒约 1 分钟 · 已跑通 15 秒</span>
             </div>
           </div>
+          <label class="small" style="margin-top:8px" title="Tela 采样步数：4~30。蒸馏模型默认 6 步，推荐 6/8/10，步数越高越慢"
+                 onclick="event.stopPropagation()">Tela 步数
+            <input type="number" id="vidTelaSteps" min="4" max="30" step="1" value="6" style="width:70px"
+                   onclick="event.stopPropagation()">
+          </label>
         </div>
         <div class="card" data-vid-card="raylight" onclick="vidCardClick(this, event)">
           <div class="cardhead">
@@ -579,6 +584,11 @@
               <span class="note">GPU0+1 · 3 秒约 3 分钟 · 细节更好，占两张卡</span>
             </div>
           </div>
+          <label class="small" style="margin-top:8px" title="Raylight 采样步数：4~30。turbo LoRA 推荐 6~8，超过 8 收益很小；20~30 步更慢，15 秒 20 步约 45~55 分钟"
+                 onclick="event.stopPropagation()">Raylight 步数
+            <input type="number" id="vidSteps" min="4" max="30" step="1" value="8" style="width:70px"
+                   onclick="event.stopPropagation()">
+          </label>
         </div>
         <div class="card" data-vid-card="k6" onclick="vidCardClick(this, event)">
           <div class="cardhead">
@@ -589,6 +599,7 @@
               <span class="note">MIT · 单卡 · 5 秒 + 44kHz · 建议英文提示词（中文台词不稳定）</span>
             </div>
           </div>
+          <span class="note" style="margin-top:8px" title="Kandinsky 6 Lite 为蒸馏模型，固定 10 步，不支持调整">固定 10 步</span>
         </div>
       </div>
     </div>
@@ -623,12 +634,6 @@
         </label>
         <label class="small" title="整数秒，1~15；Kandinsky 6 只支持 1~5 秒。预设模板会按选择自动填入时长">时长
           <input type="number" id="vidSeconds" min="1" max="15" step="1" value="15" style="width:70px">
-        </label>
-        <label class="small" title="Raylight 采样步数：4~30。turbo LoRA 推荐 6~8，超过 8 收益很小；20~30 步更慢，15 秒 20 步约 45~55 分钟">Raylight 步数
-          <input type="number" id="vidSteps" min="4" max="30" step="1" value="8" style="width:70px">
-        </label>
-        <label class="small" title="Tela 采样步数：4~30。蒸馏模型默认 6 步，推荐 6/8/10，步数越高越慢；Kandinsky 6 固定 10 步，此值不生效">Tela 步数
-          <input type="number" id="vidTelaSteps" min="4" max="30" step="1" value="6" style="width:70px">
         </label>
         <label class="small" title="随机种子：留空每次随机；填相同值可复现同一条视频">种子
           <input type="number" id="vidSeed" min="0" max="2147483647" step="1" placeholder="随机" style="width:110px">
