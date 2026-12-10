@@ -37,8 +37,7 @@ ASR_GATEWAY_KEY = os.environ.get("ASR_GATEWAY_KEY", "")
 BFF_BASE = os.environ.get("IMAGEHUB_BFF", "https://127.0.0.1:5569")
 BFF_STATUS = BFF_BASE + "/api/status"
 BFF_CA = os.environ.get("IMAGEHUB_CA", "/etc/imagehub/tls/imagehub.crt")
-BFF_ADMIN_KEY = (os.environ.get("IMAGEHUB_ADMIN_KEY")
-                 or os.environ.get("QWEN_TTS_ADMIN_KEY", ""))
+BFF_ADMIN_KEY = os.environ.get("IMAGEHUB_ADMIN_KEY", "")   # ASR 专用，勿回退其它服务凭据
 
 # 已实现 available=True；其余模型先占位，下载/适配后打开。
 WORKERS = {
@@ -196,6 +195,16 @@ def _bff_release_image_backends():
         return False
 
 
+def _gpu_total(idx):
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "-i", str(idx), "--query-gpu=memory.total",
+             "--format=csv,noheader,nounits"], text=True).strip()
+        return int(out)
+    except Exception:
+        return None
+
+
 def _ensure_image_free(model, pool, wait_s=300):
     """加载 ASR worker 前确保图像后端让路。
 
@@ -218,14 +227,25 @@ def _ensure_image_free(model, pool, wait_s=300):
 
     if ok():
         return
+    # 容量守卫：需求本身放不下时直接失败，不做无意义的驱逐
+    for g, n in need.items():
+        total = _gpu_total(g)
+        if total is not None and n > total:
+            print(f"[sched] {model} GPU{g} 需求 {n}MB 超过总显存 {total}MB", flush=True)
+            return
+    # 只在明确观察到图像空闲后才请求释放；一直忙则不驱逐（加载会失败，交给 503）
+    image_idle = False
     deadline = time.time() + wait_s
     while time.time() < deadline:
         busy = _bff_image_busy()
         if busy is None:                 # BFF 不可达：按原逻辑直接尝试
             return
         if not busy:
+            image_idle = True
             break
         time.sleep(2)
+    if not image_idle:
+        return
     _bff_release_image_backends()
     t2 = time.time() + 90
     while time.time() < t2:
