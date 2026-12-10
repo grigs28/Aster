@@ -4297,6 +4297,7 @@ function vidSelectAll(on){
   });
 }
 function vidCardClick(card, ev){
+  if(VID_RUN) return;   // 生成中锁定引擎选择
   if(ev && ev.target && ev.target.closest && ev.target.closest("input")) return;
   const cb = card.querySelector(".vid-sel");
   if(!cb) return;
@@ -4336,6 +4337,17 @@ function vidFoot(model, html){
   f.style.display = "flex";
 }
 
+function vidSetBusy(on){
+  ["vidPrompt", "vidSize", "vidPreset", "vidSeconds", "vidSteps",
+   "vidAudio", "vidBtn"].forEach(id => {
+    const el = document.getElementById(id);
+    if(el) el.disabled = !!on;
+  });
+  document.querySelectorAll(".vid-sel").forEach(cb => { cb.disabled = !!on; });
+  const btn = document.getElementById("vidBtn");
+  if(btn) btn.textContent = on ? "生成中…" : "生成对比";
+}
+
 async function runVideo(){
   const prompt = (document.getElementById("vidPrompt").value || "").trim();
   const status = document.getElementById("vidStatus");
@@ -4344,10 +4356,6 @@ async function runVideo(){
   if(!prompt){ showToast("请先填写视频提示词", "err"); return; }
   const models = vidSelectedModels();
   if(!models.length){ showToast("请先勾选至少一个引擎", "err"); return; }
-  if(models.includes("k6") && base.seconds > 5){
-    showToast("Kandinsky 6 只支持 1~5 秒，请调整时长", "err");
-    return;
-  }
   if(VID_RUN){ showToast("上一组视频仍在生成，请稍候", "err"); return; }
   const base = {
     prompt,
@@ -4356,27 +4364,34 @@ async function runVideo(){
     steps: Math.min(20, Math.max(4, Number((document.getElementById("vidSteps") || {}).value) || 8)),
     audio: document.getElementById("vidAudio").checked ? "generate" : "none",
   };
+  if(models.includes("k6") && base.seconds > 5){
+    showToast("Kandinsky 6 只支持 1~5 秒，请调整时长", "err");
+    return;
+  }
   VID_RUN = {models, jobs:{}, base};
   grid.innerHTML = models.map(vidResHtml).join("");
-  btn.disabled = true;
+  vidSetBusy(true);
   const t0 = Date.now();
   let failed = 0;
-  for(let i = 0; i < models.length; i++){
-    const model = models[i];
-    if(i > 0) vidSet(model, "排队中");
-    status.textContent = models.length > 1
-      ? `对比 ${i + 1}/${models.length} · ${VID_LABEL[model] || model}`
-      : "提交中…";
-    const job = await vidSubmit(model, base);
-    if(!job){ failed++; continue; }
-    VID_RUN.jobs[model] = job.id;
-    const ok = await vidWatch(model, job.id);
-    if(!ok) failed++;
+  try{
+    for(let i = 0; i < models.length; i++){
+      const model = models[i];
+      if(i > 0) vidSet(model, "排队中");
+      status.textContent = models.length > 1
+        ? `对比 ${i + 1}/${models.length} · ${VID_LABEL[model] || model}`
+        : "提交中…";
+      const job = await vidSubmit(model, base);
+      if(!job){ failed++; continue; }
+      VID_RUN.jobs[model] = job.id;
+      const ok = await vidWatch(model, job.id);
+      if(!ok) failed++;
+    }
+    const secs = Math.round((Date.now() - t0) / 1000);
+    status.textContent = failed ? `完成（${failed} 个失败）· ${secs}s` : `全部完成 · ${secs}s`;
+  }finally{
+    vidSetBusy(false);
+    VID_RUN = null;
   }
-  const secs = Math.round((Date.now() - t0) / 1000);
-  status.textContent = failed ? `完成（${failed} 个失败）· ${secs}s` : `全部完成 · ${secs}s`;
-  btn.disabled = false;
-  VID_RUN = null;
 }
 
 async function vidSubmit(model, base){
