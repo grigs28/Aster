@@ -47,7 +47,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.29.44"        # ImageHub 版本号（1.29.10：版本提醒修复）
+APP_VERSION = "1.29.45"        # ImageHub 版本号（1.29.10：版本提醒修复）
 APP_BUILD = "2026-12-10"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -3816,6 +3816,9 @@ def _video_worker_http(job_id, req, svc_key):
                         payload["seconds"] = float(req.seconds)
                     if req.seed is not None:
                         payload["seed"] = int(req.seed)
+                    if work_svc in ("h3v", "h3v2") and req.steps is not None:
+                        # Tela（h3v 池）支持 steps，官方 POST /v1/videos 接受该字段
+                        payload["steps"] = int(req.steps)
                     r = http_post(f"http://127.0.0.1:{port}/v1/videos",
                                   payload, timeout=120, headers=hdr)
                     vid = r.get("id")
@@ -4092,9 +4095,8 @@ def api_video_generations(req: VideoReq, request: Request):
                             "store": store,
                             "prompt": prompt, "size": f"{w}x{h}",
                             "seconds": req.seconds, "frames": req.frames,
-                            # Tela 引擎固定 6 步（wrapper 未暴露 steps），
-                            # 不能把请求里的 steps 当成实际值记录
-                            "steps": (6 if vmodel == "tela"
+                            # Tela 未传 steps 时服务端走默认 6 步；传了则按请求记录
+                            "steps": (6 if vmodel == "tela" and req.steps is None
                                       else req.steps),
                             "audio": audio, "seed": req.seed,
                             "owner": _video_owner(req.apikey, request),

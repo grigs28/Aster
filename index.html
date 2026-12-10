@@ -627,6 +627,9 @@
         <label class="small" title="Raylight 采样步数：4~30。turbo LoRA 推荐 6~8，超过 8 收益很小；20~30 步更慢，15 秒 20 步约 45~55 分钟">Raylight 步数
           <input type="number" id="vidSteps" min="4" max="30" step="1" value="8" style="width:70px">
         </label>
+        <label class="small" title="Tela 采样步数：4~30。蒸馏模型默认 6 步，推荐 6/8/10，步数越高越慢；Kandinsky 6 固定 10 步，此值不生效">Tela 步数
+          <input type="number" id="vidTelaSteps" min="4" max="30" step="1" value="6" style="width:70px">
+        </label>
         <label class="small" title="随机种子：留空每次随机；填相同值可复现同一条视频">种子
           <input type="number" id="vidSeed" min="0" max="2147483647" step="1" placeholder="随机" style="width:110px">
         </label>
@@ -4179,6 +4182,7 @@ function vidSaveParams(){
       size: (document.getElementById("vidSize") || {}).value || "768x1024",
       seconds: (document.getElementById("vidSeconds") || {}).value || "15",
       steps: (document.getElementById("vidSteps") || {}).value || "8",
+      telaSteps: (document.getElementById("vidTelaSteps") || {}).value || "6",
       seed: (document.getElementById("vidSeed") || {}).value || "",
       audio: !!((document.getElementById("vidAudio") || {}).checked),
       preset: (document.getElementById("vidPreset") || {}).value || "15",
@@ -4199,6 +4203,7 @@ function vidRestoreParams(){
   set("vidSize", p.size);
   set("vidSeconds", p.seconds);
   set("vidSteps", p.steps);
+  set("vidTelaSteps", p.telaSteps);
   set("vidSeed", p.seed);
   set("vidPreset", p.preset);
   const au = document.getElementById("vidAudio");
@@ -4213,7 +4218,7 @@ function vidRestoreParams(){
 }
 
 function vidBindParamPersist(){
-  ["vidPrompt", "vidSize", "vidPreset", "vidSeconds", "vidSteps", "vidSeed", "vidAudio"].forEach(id => {
+  ["vidPrompt", "vidSize", "vidPreset", "vidSeconds", "vidSteps", "vidTelaSteps", "vidSeed", "vidAudio"].forEach(id => {
     const el = document.getElementById(id);
     if(!el) return;
     el.addEventListener("input", vidSaveParams);
@@ -4580,6 +4585,7 @@ async function runVideo(){
     size: document.getElementById("vidSize").value,
     seconds: Math.min(15, Math.max(1, Number(document.getElementById("vidSeconds").value) || 15)),
     steps: Math.min(30, Math.max(4, Number((document.getElementById("vidSteps") || {}).value) || 8)),
+    telaSteps: Math.min(30, Math.max(4, Number((document.getElementById("vidTelaSteps") || {}).value) || 6)),
     seed: (() => {
       const v = (document.getElementById("vidSeed") || {}).value;
       return (v === "" || v === undefined) ? null : Number(v);
@@ -4629,6 +4635,8 @@ async function vidSubmit(model, base){
   try{
     vidSet(model, "提交中…", 0);
     const payload = Object.assign({}, base, {model});
+    delete payload.telaSteps;
+    if(model === "tela") payload.steps = base.telaSteps;
     if(model === "k6") payload.prompt = h3ToK6Prompt(base.prompt);
     const r = await fetch("/api/video/generations", {
       method:"POST", headers:{"Content-Type":"application/json"},
@@ -4674,7 +4682,7 @@ function vidWatch(model, id){
           if(j.size) bits.push(j.size);
           if(j.seconds) bits.push(Number(j.seconds).toFixed(1) + "s");
           bits.push(j.audio === "generate" ? "含音频" : "无音频");
-          if(j.steps && model === "raylight") bits.push(j.steps + " 步");
+          if(j.steps && (model === "raylight" || model === "tela")) bits.push(j.steps + " 步");
           const tail = [];
           if(j.bytes) tail.push((j.bytes / 1048576).toFixed(1) + "MB");
           if(j.duration) tail.push("耗时 " + j.duration + "s");
