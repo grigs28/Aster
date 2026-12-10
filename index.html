@@ -1297,7 +1297,7 @@ let st = {loaded:null, active:0, switching:false, target:null};
 
 async function refreshStatus(){
   try{
-    const r = await fetch("/api/status");
+    const r = await fetch("/api/status", {cache:"no-store"});
     st = await r.json();
     loadedModel = st.loaded;
   }catch(e){}
