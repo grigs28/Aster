@@ -1891,10 +1891,10 @@ def speak(req: dict, request: Request = None):
 
 
 @app.post("/api/voices/clone", dependencies=[Depends(require_key)])
-async def clone(file: UploadFile = File(...),
-                name: str = Form("", max_length=256),
-                ref_text: str = Form("", max_length=2000),
-                model: str = Form("", max_length=64)):
+def clone(file: UploadFile = File(...),
+          name: str = Form("", max_length=256),
+          ref_text: str = Form("", max_length=2000),
+          model: str = Form("", max_length=64)):
     m = (model or "").strip()
     if m not in WORKERS:
         raise HTTPException(400, f"model 必须是 {list(WORKERS)}")
@@ -1904,7 +1904,7 @@ async def clone(file: UploadFile = File(...),
     MAX = 20 * 1024 * 1024
     if getattr(file, "size", None) is not None and file.size > MAX:
         raise HTTPException(400, "音频文件超过 20MB")     # 读取前拒绝
-    data = await file.read(MAX + 1)
+    data = file.file.read(MAX + 1)   # 同步端点：120s 转发不能占事件循环
     if len(data) > MAX:
         raise HTTPException(400, "音频文件超过 20MB")
     r = requests.post(_url(w["port"], "/voices/clone"),
