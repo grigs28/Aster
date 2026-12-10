@@ -1,5 +1,9 @@
 ImageHub
 
+2026-12-10  v1.29.11 视频对比按钮切换为停止：
+- 生成期间「生成对比」变为「停止」，点击取消当前及排队任务；
+- 后端新增 /api/video/jobs/{id}/cancel，Raylight 走 /interrupt，Tela/k6 停对应服务；
+- 任务标记 cancelled 后 worker 及时释放槽位。
 2026-12-10  v1.29.10 修复版本提醒不弹：
 - 页面用注入的 meta ih-version 记录自身版本，不再把首次 /api/version 当基线；
 - 旧页面与服务端版本不一致时会弹出刷新提示；

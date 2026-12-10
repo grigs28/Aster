@@ -4233,6 +4233,7 @@ async function vidResume(){
   status.textContent = "接续刷新前的对比任务…";
   try{
     for(const model of models){
+      if(VID_RUN && VID_RUN.cancelled) break;
       let id = VID_RUN.jobs[model];
       if(!id){
         const job = await vidSubmit(model, base);
@@ -4521,13 +4522,28 @@ function vidFoot(model, html){
 
 function vidSetBusy(on){
   ["vidPrompt", "vidSize", "vidPreset", "vidSeconds", "vidSteps",
-   "vidAudio", "vidBtn"].forEach(id => {
+   "vidAudio"].forEach(id => {
     const el = document.getElementById(id);
     if(el) el.disabled = !!on;
   });
   document.querySelectorAll(".vid-sel").forEach(cb => { cb.disabled = !!on; });
   const btn = document.getElementById("vidBtn");
-  if(btn) btn.textContent = on ? "生成中…" : "生成对比";
+  if(btn){
+    btn.disabled = false;                 // 生成中保持可点，用于停止
+    btn.textContent = on ? "停止" : "生成对比";
+    btn.onclick = on ? stopVideoRun : runVideo;
+    btn.title = on ? "停止当前及排队中的对比任务" : "勾选的引擎用同一提示词、尺寸、时长依次生成";
+  }
+}
+
+async function stopVideoRun(){
+  if(!VID_RUN || VID_RUN.cancelled) return;
+  VID_RUN.cancelled = true;
+  const status = document.getElementById("vidStatus");
+  if(status) status.textContent = "正在停止…";
+  const ids = Object.values(VID_RUN.jobs || {});
+  await Promise.all(ids.map(id =>
+    fetch(`/api/video/jobs/${id}/cancel`, {method:"POST"}).catch(() => {})));
 }
 
 async function runVideo(){
@@ -4566,6 +4582,7 @@ async function runVideo(){
   let failed = 0;
   try{
     for(let i = 0; i < models.length; i++){
+      if(VID_RUN && VID_RUN.cancelled) break;
       const model = models[i];
       if(i > 0) vidSet(model, "排队中");
       status.textContent = models.length > 1
@@ -4577,6 +4594,7 @@ async function runVideo(){
       vidSaveRun(models, base, VID_RUN.jobs);
       const ok = await vidWatch(model, job.id);
       if(!ok) failed++;
+      if(VID_RUN && VID_RUN.cancelled) break;
     }
     const secs = Math.round((Date.now() - t0) / 1000);
     status.textContent = failed ? `完成（${failed} 个失败）· ${secs}s` : `全部完成 · ${secs}s`;
@@ -4642,6 +4660,11 @@ function vidWatch(model, id){
           const acts = document.getElementById("vidacts-" + model);
           if(acts) acts.style.display = "flex";
           resolve(true);
+        }else if(j.status === "cancelled"){
+          clearInterval(timer);
+          vidSet(model, "已停止", p);
+          vidBadge(model, "err");
+          resolve(false);
         }else if(j.status === "failed"){
           clearInterval(timer);
           vidSet(model, "失败：" + (j.error || "视频生成失败"), p);
