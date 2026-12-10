@@ -4503,6 +4503,11 @@ function vidResHtml(model){
   </div>`;
 }
 
+function fmtElapsed(sec){
+  sec = Math.max(0, Math.floor(Number(sec) || 0));
+  return `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, "0")}`;
+}
+
 function vidSet(model, text, pct){
   const s = document.getElementById("vidst-" + model);
   if(s && text !== undefined) s.textContent = text;
@@ -4617,7 +4622,7 @@ async function vidSubmit(model, base){
     const raw = await r.text();
     if(!r.ok) throw new Error(raw.slice(0, 200));
     const job = JSON.parse(raw);
-    vidSet(model, job.status === "running" ? "生成中 0%" : "排队中", 0);
+    vidSet(model, job.status === "running" ? "生成中 0% · 0:00" : "排队中 · 0:00", 0);
     return job;
   }catch(e){
     vidSet(model, "提交失败：" + e.message);
@@ -4638,6 +4643,7 @@ function vidWatch(model, id){
         const j = JSON.parse(raw);
         fails = 0;
         const p = Math.max(0, Math.min(100, Number(j.progress || 0)));
+        const elapsed = j.created ? (Date.now() / 1000 - Number(j.created)) : 0;
         if(j.status === "completed"){
           clearInterval(timer);
           const src = (j.url || `/api/video/jobs/${id}/content`) + "?t=" + Date.now();
@@ -4671,7 +4677,7 @@ function vidWatch(model, id){
           vidBadge(model, "err");
           resolve(false);
         }else{
-          vidSet(model, `${j.status === "queued" ? "排队中" : "生成中"} ${p}%`, p);
+          vidSet(model, `${j.status === "queued" ? "排队中" : "生成中"} ${p}% · ${fmtElapsed(elapsed)}`, p);
         }
       }catch(e){
         if(++fails >= 5){
