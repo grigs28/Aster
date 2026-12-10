@@ -558,9 +558,18 @@ async def _qtimeout(request, exc):
 
 
 def _ensure(model):
-    """确保 worker 加载；最多 ASR_LOAD_PARALLEL（默认 2）个并行。"""
+    """确保 worker 加载；整池已就绪时直接返回（热路径不拿锁、不重载）。"""
+    if not WORKERS[model].get("available"):
+        return False
+    pool = _pool(model)
+    if not pool:
+        return False
+    if len(_loaded_workers(model)) >= len(pool):
+        return True                      # 热路径：整池已加载
     lock = _ensure_lock(model)
     with lock:
+        if len(_loaded_workers(model)) >= len(pool):
+            return True                  # 等锁期间别人已加载好
         _unload_tts()
         pool = _pool(model)
         if not pool:
@@ -577,7 +586,10 @@ def _ensure(model):
 
         def load_one(w):
             with _gpu_load_lock(w["gpus"][0]):
-                if not _health(w["port"], model):
+                h = _health(w["port"], model)
+                if (h or {}).get("loaded"):
+                    return True          # 已加载：不要重复 POST /load（会串行拖慢）
+                if not h:
                     if not _start(model, w):
                         return False
                 try:
