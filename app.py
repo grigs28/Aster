@@ -47,7 +47,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.29.18"        # ImageHub 版本号（1.29.10：版本提醒修复）
+APP_VERSION = "1.29.19"        # ImageHub 版本号（1.29.10：版本提醒修复）
 APP_BUILD = "2026-12-10"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -3539,9 +3539,11 @@ def _video_worker_raylight(job_id, req):
             raise RuntimeError("模型 h3ray 已禁用")
         if not _model_ready("h3ray"):
             raise RuntimeError("h3ray 模型未就绪")
+        _video_set(job_id, status="waiting", progress=0)
         with _admit(_target_for("h3ray", "direct")):
             with _image_session():
                 _stop_comfy()
+                _video_set(job_id, status="starting", progress=0)
                 acquire_model("h3ray")
                 try:
                     port = SERVICES["h3ray"]["port"]
@@ -3738,9 +3740,11 @@ def _video_worker_http(job_id, req, svc_key):
             raise RuntimeError(f"模型 {svc_key} 已禁用")
         if not _model_ready(svc_key):
             raise RuntimeError(f"{svc_key} 模型未就绪")
+        _video_set(job_id, status="waiting", progress=0)
         with _admit(_target_for(svc_key, "direct")):
             with _image_session():
                 _stop_comfy()
+                _video_set(job_id, status="starting", progress=0)
                 if svc_key == "h3v":
                     # Tela 池：每个实例独占一张卡；整机只保留池内服务
                     pool_slot = _TELA_POOL.acquire(what="Tela 实例")
