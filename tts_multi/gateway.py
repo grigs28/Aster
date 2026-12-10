@@ -906,9 +906,21 @@ def _ensure_model(model):
                 except Exception:
                     return False
 
+        # 按卡轮转提交，保证双卡同时开始加载。
+        # _pool 是「先是 GPU0 的全部 worker，再是 GPU1 的全部」；若直接按池顺序
+        # 提交、并发数=卡数，前两个任务会都落在 GPU0，第二个等同卡锁（_gpu_load_lock），
+        # GPU1 要等 GPU0 跑完才开始，切换后看着像“卡住不动”。
+        by_gpu = {}
+        for w in pool:
+            by_gpu.setdefault(w["gpus"][0], []).append(w)
+        order = []
+        while any(by_gpu.values()):
+            for g in sorted(by_gpu):
+                if by_gpu[g]:
+                    order.append(by_gpu[g].pop(0))
         ok = False
         with ThreadPoolExecutor(max_workers=min(LOAD_PARALLEL, len(pool))) as ex:
-            futs = [ex.submit(load_one, w) for w in pool]
+            futs = [ex.submit(load_one, w) for w in order]
             for f in as_completed(futs):
                 try:
                     ok = f.result() or ok
