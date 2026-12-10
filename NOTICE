@@ -1,5 +1,10 @@
 ImageHub
 
+2026-12-10  v1.29.40 空闲判断补严格校验：
+- BFF _gateway_unload_all 与 ASR _unload_tts 的健康门控原先在 payload
+  缺字段/类型异常时会被当成“空闲”而跳过卸载（fail-open，可能漏停占显存的
+  TTS）；现在校验 ok/resident/workers/loading_total 完整、worker 计数可解析，
+  任一不满足即按原逻辑卸载。
 2026-12-10  v1.29.39 BFF 图像互斥不再空转卸载：
 - 每个图像/视频请求都调网关 /api/unload，不检查网关是否已全空；
 - 先查 /health，无驻留/无存活 worker/无加载直接跳过；查询失败仍按原逻辑卸载。

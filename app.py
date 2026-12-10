@@ -47,7 +47,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.29.39"        # ImageHub 版本号（1.29.10：版本提醒修复）
+APP_VERSION = "1.29.40"        # ImageHub 版本号（1.29.10：版本提醒修复）
 APP_BUILD = "2026-12-10"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -2015,10 +2015,20 @@ def _gateway_unload_all():
     try:
         with urllib.request.urlopen(f"{gw}/health", timeout=5) as r:
             h = json.loads(r.read().decode("utf-8"))
-        workers = h.get("workers") or {}
+        # fail-closed：只有 payload 完整且明确空闲才跳过；字段缺失、类型不对、
+        # 值解析失败一律按“不确定”处理，继续走卸载。
+        if not isinstance(h, dict) or h.get("ok") is not True:
+            raise ValueError("health 不完整")
+        for k in ("resident", "workers", "loading_total"):
+            if k not in h:
+                raise ValueError(f"health 缺字段 {k}")
+        workers = h.get("workers")
+        if not isinstance(workers, dict) or not workers:
+            raise ValueError("workers 不完整")
+        counts = [int(v) for v in workers.values()]
         if (not h.get("resident")
-                and not int(h.get("loading_total") or 0)
-                and not any(int(v or 0) for v in workers.values())):
+                and int(h.get("loading_total") or 0) == 0
+                and all(c == 0 for c in counts)):
             return
     except Exception:
         pass
