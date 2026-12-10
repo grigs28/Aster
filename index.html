@@ -1366,12 +1366,14 @@ async function refreshStatus(){
       }
     }
     const curSvc = (cur && cur.startsWith("direct:")) ? cur.split(":")[1] : "";
-    const prep = !!(curSvc && st.loaded !== curSvc && st.img_running);
+    const resv = Object.values(tg).reduce((s, v) => s + Number(v.reserved || 0), 0);
+    const prep = !!((curSvc && st.loaded !== curSvc && st.img_running) || resv > 0);
     if(!waiting && !cur){
       const extra = (ttsText + vidText).replace(/^ · /, "");
       qc.textContent = extra ? "队列：" + extra : "队列：空闲";
     }else if(cur){
-      qc.textContent = `队列：${cur} ${prep ? "准备中" : "运行中"} ${running}/${waiting}${ttsText}${vidText}`;
+      const prepText = resv > 0 ? `准备中 ${resv}` : "准备中";
+      qc.textContent = `队列：${cur} ${prep ? prepText : "运行中"} ${running}/${waiting}${ttsText}${vidText}`;
     }else{
       qc.textContent = `队列：空闲 · 等待 ${waiting}${ttsText}${vidText}`;
     }

@@ -47,7 +47,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.29.19"        # ImageHub 版本号（1.29.10：版本提醒修复）
+APP_VERSION = "1.29.20"        # ImageHub 版本号（1.29.10：版本提醒修复）
 APP_BUILD = "2026-12-10"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -7413,6 +7413,23 @@ async def api_status():
                            "error": _tts.get("error")}}
     payload["queue"] = _sched.snapshot() if _sched is not None else None
     payload["pools"] = {"tela": _TELA_POOL.snapshot()}
+    # 预留态：拿到调度票但还没开始加载的视频任务，单列 reserved
+    _resv = {}
+    with _VIDEO_JOBS_LOCK:
+        for _j in _VIDEO_JOBS.values():
+            if _j.get("status") in ("waiting", "starting"):
+                _svc = {"tela": "h3v", "raylight": "h3ray",
+                        "k6": "k6"}.get(_j.get("model"))
+                if _svc:
+                    _t = "direct:" + _svc
+                    _resv[_t] = _resv.get(_t, 0) + 1
+    _tg = (payload.get("queue") or {}).get("targets")
+    if isinstance(_tg, dict):
+        for _t, _n in _resv.items():
+            _node = _tg.setdefault(_t, {"active": 0, "waiting": 0,
+                                        "concurrency": 1,
+                                        "oldest_wait_s": 0.0})
+            _node["reserved"] = _n
     payload["busy"] = _busy()
     payload["tts_queue"] = _gateway_queue_snapshot()
     return payload
