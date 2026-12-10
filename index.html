@@ -111,6 +111,10 @@
          border-radius:6px;padding:6px 8px}
   select option{background:#1b2130;color:var(--text)}
   input::placeholder,textarea::placeholder{color:#7d889c}
+  .updatebar{display:flex;gap:12px;align-items:center;justify-content:center;
+             background:#2b3a5e;color:#cfe0ff;padding:8px 16px;font-size:14px;
+             border-bottom:1px solid #3a4a66}
+  .updatebar .mini{font-size:14px;padding:3px 10px}
   button.primary{background:var(--accent);color:#fff;border:0;border-radius:8px;
          padding:10px 22px;font:inherit;font-weight:600;cursor:pointer}
   button.primary:disabled{opacity:.5;cursor:not-allowed}
@@ -244,6 +248,11 @@
 </style>
 </head>
 <body>
+<div id="updateBanner" class="updatebar" style="display:none">
+  <span id="updateText">系统已更新</span>
+  <button class="mini primary" onclick="location.reload()">刷新页面</button>
+  <button class="mini" onclick="dismissUpdate()">稍后</button>
+</div>
 <header>
   <span class="logo" aria-hidden="true">
     <svg width="30" height="30" viewBox="0 0 32 32" fill="none">
@@ -4764,6 +4773,35 @@ document.addEventListener("play", (e) => {
     }
   });
 }, true);
+// 版本更新提醒：服务端版本变化时提示刷新，避免旧页面按钮行为不一致
+let IH_PAGE_VERSION = null;
+let IH_UPDATE_DISMISSED = "";
+async function checkUpdate(){
+  try{
+    const d = await fetch("/api/version", {cache:"no-store"}).then(r=>r.json());
+    const v = d.version || "";
+    if(!v) return;
+    if(!IH_PAGE_VERSION){ IH_PAGE_VERSION = v; return; }
+    if(v !== IH_PAGE_VERSION && v !== IH_UPDATE_DISMISSED){
+      const txt = document.getElementById("updateText");
+      if(txt) txt.textContent =
+        `系统已更新到 v${v}，当前页面是旧版本，按钮行为可能不一致`;
+      const b = document.getElementById("updateBanner");
+      if(b) b.style.display = "flex";
+      window.IH_UPDATE_VERSION = v;
+    }
+  }catch(e){}
+}
+function dismissUpdate(){
+  IH_UPDATE_DISMISSED = window.IH_UPDATE_VERSION || "";
+  const b = document.getElementById("updateBanner");
+  if(b) b.style.display = "none";
+}
+checkUpdate();
+setInterval(checkUpdate, 30000);
+document.addEventListener("visibilitychange", () => {
+  if(!document.hidden) checkUpdate();
+});
 loadSettings();
 // 对比参数持久化：刷新后不丢提示词/尺寸/种子/模型
 ["prompt", "width", "height", "seed"].forEach(id => {
