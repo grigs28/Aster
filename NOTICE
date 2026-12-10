@@ -1,5 +1,11 @@
 ImageHub
 
+2026-12-10  v1.29.29 ASR 加载前的图像让路：
+- ASR 网关缺少 TTS 那套「进 GPU 前先让图像后端释放」的流程：图像
+  （ComfyUI）常驻时 GPU0 只剩 4MB，qwen3-asr 5752 直接 CUDA OOM，
+  6 个 worker 只起来 GPU1 的 2 个，并发无法分摊；
+- _ensure 增加 _ensure_image_free：等图像空闲 + 显存不足时请 BFF
+  /api/image/release（需 asr-multi 配置 IMAGEHUB_ADMIN_KEY）。
 2026-12-10  v1.29.28 派活预留 + IMG 两阶段状态：
 - TTS/ASR 的 _pick 把「选择 + 预留」放进同一把锁，预留数计入有效 active：
   /health 快照有滞后，并发同一瞬间会看到全部 active=0，把多条派给同一个

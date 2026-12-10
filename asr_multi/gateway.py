@@ -34,6 +34,11 @@ SETTINGS_FILE = os.environ.get("IMAGEHUB_SETTINGS", "/opt/vLLM/imagehub/settings
 TTS_GATEWAY_URL = os.environ.get("TTS_GATEWAY_URL", "http://127.0.0.1:5576")
 TTS_GATEWAY_KEY = os.environ.get("TTS_GATEWAY_KEY", "")
 ASR_GATEWAY_KEY = os.environ.get("ASR_GATEWAY_KEY", "")
+BFF_BASE = os.environ.get("IMAGEHUB_BFF", "https://127.0.0.1:5569")
+BFF_STATUS = BFF_BASE + "/api/status"
+BFF_CA = os.environ.get("IMAGEHUB_CA", "/etc/imagehub/tls/imagehub.crt")
+BFF_ADMIN_KEY = (os.environ.get("IMAGEHUB_ADMIN_KEY")
+                 or os.environ.get("QWEN_TTS_ADMIN_KEY", ""))
 
 # 已实现 available=True；其余模型先占位，下载/适配后打开。
 WORKERS = {
@@ -166,6 +171,67 @@ def _free_mem(gpu):
         return int(out.strip())
     except Exception:
         return None
+
+
+def _bff_image_busy():
+    """BFF 图像侧状态：True=忙，False=空闲，None=不可达。"""
+    try:
+        d = requests.get(BFF_STATUS, verify=BFF_CA, timeout=5).json()
+        return bool(d.get("busy") or d.get("switching")
+                    or int(d.get("active") or 0) > 0)
+    except Exception:
+        return None
+
+
+def _bff_release_image_backends():
+    """请 BFF 停掉图像后端（ComfyUI/直连），释放常驻显存。"""
+    if not BFF_ADMIN_KEY:
+        return False
+    try:
+        r = requests.post(BFF_BASE + "/api/image/release", json={},
+                          timeout=120, verify=BFF_CA,
+                          headers={"Authorization": f"Bearer {BFF_ADMIN_KEY}"})
+        return r.status_code == 200
+    except Exception:
+        return False
+
+
+def _ensure_image_free(model, pool, wait_s=300):
+    """加载 ASR worker 前确保图像后端让路。
+
+    图像（ComfyUI/直连）常驻时会把卡占满，`_start` 的显存检查会拒绝启动
+    （实测 qwen3-asr 5752 CUDA OOM，GPU0 只剩 4MB，只有 GPU1 的 2 个 worker
+    起来）。与 TTS 网关同一流程：先等图像空闲，再在显存不足时请 BFF 释放。
+    """
+    info = WORKERS[model]
+    need = {}
+    for w in pool:
+        g = w["gpus"][0]
+        need[g] = need.get(g, 0) + int(info.get("mem") or 0) + 1024
+
+    def ok():
+        for g, n in need.items():
+            free = _free_mem(g)
+            if free is None or free < n:
+                return False
+        return True
+
+    if ok():
+        return
+    deadline = time.time() + wait_s
+    while time.time() < deadline:
+        busy = _bff_image_busy()
+        if busy is None:                 # BFF 不可达：按原逻辑直接尝试
+            return
+        if not busy:
+            break
+        time.sleep(2)
+    _bff_release_image_backends()
+    t2 = time.time() + 90
+    while time.time() < t2:
+        if ok():
+            return
+        time.sleep(2)
 
 
 def _evict_idle_asr(exclude):
@@ -483,6 +549,8 @@ def _ensure(model):
             return False
         if not _switch_to(model):
             return False
+        # 图像后端可能常驻占满目标卡：先让它让路，否则 worker 起不来（OOM）
+        _ensure_image_free(model, pool)
 
         def load_one(w):
             with _gpu_load_lock(w["gpus"][0]):
