@@ -1,5 +1,11 @@
 ImageHub
 
+2026-12-10  v1.29.28 派活预留 + IMG 两阶段状态：
+- TTS/ASR 的 _pick 把「选择 + 预留」放进同一把锁，预留数计入有效 active：
+  /health 快照有滞后，并发同一瞬间会看到全部 active=0，把多条派给同一个
+  worker（15 条测试首波 5682=2、5681=0）；请求结束在 finally 归还预留；
+- /api/status 的 IMG 目标增加 starting：已拿票但目标尚未加载好（加载中），
+  队列芯片显示「准备中 N」而不是运行中；VID 原有的 reserved 逻辑不变。
 2026-12-10  v1.29.27 TTS base 请求分摊到整池：
 - _pick_worker_for 原先把无 adapter 的请求只指向 reserved base worker
   （lora_reserve_base 默认 1，池尾 5683），9 条并发全进 5683，其余 worker

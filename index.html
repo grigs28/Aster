@@ -1367,7 +1367,8 @@ async function refreshStatus(){
     }
     const curSvc = (cur && cur.startsWith("direct:")) ? cur.split(":")[1] : "";
     const resv = Object.values(tg).reduce((s, v) => s + Number(v.reserved || 0), 0);
-    const prep = !!((curSvc && st.loaded !== curSvc && st.img_running) || resv > 0);
+    const stg = Object.values(tg).reduce((s, v) => s + Number(v.starting || 0), 0);
+    const prep = !!((curSvc && st.loaded !== curSvc && st.img_running) || resv > 0 || stg > 0);
     if(!waiting && !cur){
       const extra = (ttsText + vidText).replace(/^ · /, "");
       qc.textContent = extra ? "队列：" + extra : "队列：空闲";
@@ -1376,7 +1377,7 @@ async function refreshStatus(){
         // 等待资源时把 TTS 等已在进行的状态放在前面
         const parts = [];
         if(ttsText) parts.push(ttsText.replace(/^ · /, ""));
-        parts.push(`${cur} 准备中 ${resv > 0 ? resv : running}`);
+        parts.push(`${cur} 准备中 ${resv || stg || running}`);
         if(vidText) parts.push(vidText.replace(/^ · /, ""));
         qc.textContent = "队列：" + parts.join(" · ");
       }else{

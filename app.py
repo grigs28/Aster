@@ -47,7 +47,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.29.27"        # ImageHub 版本号（1.29.10：版本提醒修复）
+APP_VERSION = "1.29.28"        # ImageHub 版本号（1.29.10：版本提醒修复）
 APP_BUILD = "2026-12-10"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -7432,6 +7432,25 @@ async def api_status():
                                         "concurrency": 1,
                                         "oldest_wait_s": 0.0})
             _node["reserved"] = _n
+        # IMG 两阶段：拿到票但目标还没加载好 = starting（加载中，不算运行中）
+        _loaded_svc = _state.get("loaded")
+        _comfy_now = _comfy_state.get("model")
+        for _t, _node in _tg.items():
+            if not isinstance(_node, dict):
+                continue
+            _act = int(_node.get("active") or 0)
+            if not _act:
+                continue
+            if _t.startswith("direct:"):
+                _mk = _t.split(":", 1)[1]
+                _svc = (MODELS.get(_mk) or {}).get("svc")
+                if _svc and (_svc != _loaded_svc
+                             or not _svc_alive_cached(_svc)):
+                    _node["starting"] = _act
+            elif _t.startswith("comfy:"):
+                _mk = _t.split(":", 1)[1]
+                if _comfy_now != _mk:
+                    _node["starting"] = _act
     payload["busy"] = _busy()
     payload["tts_queue"] = _gateway_queue_snapshot()
     return payload

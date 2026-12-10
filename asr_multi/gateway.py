@@ -506,7 +506,27 @@ def _ensure(model):
         return ok
 
 
+_pending = {}          # model -> {port: 已派活但 /health 还没反映的预留数}
+_pending_lock = threading.Lock()
+
+
+def _release_worker(model, port):
+    with _pending_lock:
+        d = _pending.get(model)
+        if not d:
+            return
+        n = d.get(port, 0) - 1
+        if n > 0:
+            d[port] = n
+        else:
+            d.pop(port, None)
+        if not d:
+            _pending.pop(model, None)
+
+
 def _pick(model):
+    """谁空谁接 + 轮询；选择与预留在同一把锁里，避免并发请求同一瞬间
+    都看到 active=0 而把多条派给同一个 worker（快照有滞后）。"""
     workers = _loaded_workers(model)
     if not workers:
         return None
@@ -518,12 +538,18 @@ def _pick(model):
         except (TypeError, ValueError):
             active = 0
         states.append((w, active))
-    low = min(a for _w, a in states)
-    cand = [w for w, a in states if a == low]
-    with _rr_lock:
-        i = _rr.get(model, 0)
-        _rr[model] = i + 1
-    return cand[i % len(cand)]
+    with _pending_lock:
+        pend = _pending.get(model) or {}
+        adj = [(w, a + pend.get(w["port"], 0)) for w, a in states]
+        low = min(a for _w, a in adj)
+        cand = [w for w, a in adj if a == low]
+        with _rr_lock:
+            i = _rr.get(model, 0)
+            _rr[model] = i + 1
+        w = cand[i % len(cand)]
+        d = _pending.setdefault(model, {})
+        d[w["port"]] = d.get(w["port"], 0) + 1
+    return w
 
 
 @app.get("/health")
@@ -648,6 +674,8 @@ def _do_transcribe(file: UploadFile, model: str, language: str,
                                   files=files, timeout=1800)
             except Exception:
                 raise HTTPException(503, "ASR worker 不可达")
+            finally:
+                _release_worker(cand, w["port"])
             if r.status_code != 200:
                 raise HTTPException(r.status_code, r.text[:300])
             if response_format == "text":

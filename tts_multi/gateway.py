@@ -994,19 +994,53 @@ def _unload_model(model, hard=False):
             _kill_port(ap)
 
 
+_pending = {}          # model -> {port: 已派活但 worker /health 还没反映的预留数}
+_pending_lock = threading.Lock()
+
+
+def _reserve_worker_locked(model, port):
+    d = _pending.setdefault(model, {})
+    d[port] = d.get(port, 0) + 1
+
+
+def _release_worker(model, port):
+    """请求结束（成功/失败）后归还派活预留。"""
+    with _pending_lock:
+        d = _pending.get(model)
+        if not d:
+            return
+        n = d.get(port, 0) - 1
+        if n > 0:
+            d[port] = n
+        else:
+            d.pop(port, None)
+        if not d:
+            _pending.pop(model, None)
+
+
 def _pick_worker(model):
     """谁空谁接：优先 active=0 的已加载 worker；全忙时选 active 最少的，
     平票再轮询。worker 的 active 含「已派进来、在锁里排队」的请求，
-    因此不会把新请求继续塞给正在跑长任务的 worker。"""
+    因此不会把新请求继续塞给正在跑长任务的 worker。
+
+    选择 + 预留在同一把锁里完成：快照读取有滞后，多个请求同一瞬间派活时
+    会都看到 active=0，把 4 条并发都派给同一个 worker（实测 15 条并发首波
+    5682=2、5681=0）。预留数计入有效 active，派完立刻生效，请求结束归还。
+    """
     states = _loaded_states(model)
     if not states:
         return None
-    low = min(a for _w, a in states)
-    cand = [w for w, a in states if a == low]
-    with _rr_lock:
-        i = _rr.get(model, 0)
-        _rr[model] = i + 1
-    return cand[i % len(cand)]
+    with _pending_lock:
+        pend = _pending.get(model) or {}
+        adj = [(w, a + pend.get(w["port"], 0)) for w, a in states]
+        low = min(a for _w, a in adj)
+        cand = [w for w, a in adj if a == low]
+        with _rr_lock:
+            i = _rr.get(model, 0)
+            _rr[model] = i + 1
+        w = cand[i % len(cand)]
+        _reserve_worker_locked(model, w["port"])
+    return w
 
 
 def _pick_worker_for(model, adapter_id=""):
@@ -1047,12 +1081,17 @@ def _pick_worker_for(model, adapter_id=""):
         cand = [x for x in states if x[2] == ""]
     if not cand:
         return None
-    low = min(a for _w, a, _ad, _r in cand)
-    cand = [w for w, a, _ad, _r in cand if a == low]
-    with _rr_lock:
-        i = _rr.get(model, 0)
-        _rr[model] = i + 1
-    return cand[i % len(cand)]
+    with _pending_lock:
+        pend = _pending.get(model) or {}
+        adj = [(x[0], x[1] + pend.get(x[0]["port"], 0)) for x in cand]
+        low = min(a for _w, a in adj)
+        cand = [w for w, a in adj if a == low]
+        with _rr_lock:
+            i = _rr.get(model, 0)
+            _rr[model] = i + 1
+        w = cand[i % len(cand)]
+        _reserve_worker_locked(model, w["port"])
+    return w
 
 
 
@@ -1889,27 +1928,30 @@ def speak(req: dict, request: Request = None):
         w = _pick_worker_for(model, adapter_id)
         if w is None:
             raise HTTPException(503, f"{model} 无可用 worker")
-        # 发音转换放在准入之后，避免用号牌前做可被放大的工作
-        pron_text, pron_mode, pron_applied = _pronounce(model, text, req)
-        if len(pron_text) > 20000:
-            raise HTTPException(400, "发音转换后的文本超过 20000 字")
-        body = dict(req)
-        body["store"] = (request.headers.get("x-store-library") or "1") != "0"
-        body["text"] = pron_text
-        body.pop("tts_text", None)
-        body.pop("pronunciations", None)
         try:
-            r = requests.post(_url(w["port"], "/speak"), json=body,
-                              timeout=TIMEOUT["speak"])
-        except requests.Timeout:
-            raise HTTPException(504, "推理超时")
-        if r.status_code != 200:
-            raise HTTPException(r.status_code, r.text)
-        ok = True
-        headers = {k: v for k, v in r.headers.items() if k.lower().startswith("x-")}
-        headers["X-Pronunciation-Mode"] = pron_mode
-        headers["X-Pronunciation-Applied"] = str(pron_applied)
-        return Response(content=r.content, media_type="audio/wav", headers=headers)
+            # 发音转换放在准入之后，避免用号牌前做可被放大的工作
+            pron_text, pron_mode, pron_applied = _pronounce(model, text, req)
+            if len(pron_text) > 20000:
+                raise HTTPException(400, "发音转换后的文本超过 20000 字")
+            body = dict(req)
+            body["store"] = (request.headers.get("x-store-library") or "1") != "0"
+            body["text"] = pron_text
+            body.pop("tts_text", None)
+            body.pop("pronunciations", None)
+            try:
+                r = requests.post(_url(w["port"], "/speak"), json=body,
+                                  timeout=TIMEOUT["speak"])
+            except requests.Timeout:
+                raise HTTPException(504, "推理超时")
+            if r.status_code != 200:
+                raise HTTPException(r.status_code, r.text)
+            ok = True
+            headers = {k: v for k, v in r.headers.items() if k.lower().startswith("x-")}
+            headers["X-Pronunciation-Mode"] = pron_mode
+            headers["X-Pronunciation-Applied"] = str(pron_applied)
+            return Response(content=r.content, media_type="audio/wav", headers=headers)
+        finally:
+            _release_worker(model, w["port"])
     finally:
         # submit 之后的任何异常都不许让票悬空（未 ADMITTED 时 release 为 no-op）
         ticket.release()
@@ -2106,10 +2148,14 @@ def _do_design(target, req, requested):
         w = _pick_worker(target)
         if w is None:
             raise HTTPException(503, f"{target} 无可用 worker")
-        req2 = dict(req)
-        req2["model"] = target
-        r = requests.post(_url(w["port"], "/voices/design"), json=req2, timeout=1800)
-        ok = r.status_code == 200
+        try:
+            req2 = dict(req)
+            req2["model"] = target
+            r = requests.post(_url(w["port"], "/voices/design"), json=req2,
+                              timeout=1800)
+            ok = r.status_code == 200
+        finally:
+            _release_worker(target, w["port"])
     finally:
         # submit 之后的任何异常都不许让票悬空（未 ADMITTED 时 release 为 no-op）
         ticket.release()
@@ -2151,7 +2197,10 @@ def voices():
             w = _pick_worker(m)
             if w is None:
                 continue
-            r = requests.get(_url(w["port"], "/voices"), timeout=60)
+            try:
+                r = requests.get(_url(w["port"], "/voices"), timeout=60)
+            finally:
+                _release_worker(m, w["port"])
             return JSONResponse(r.json(), status_code=r.status_code)
     raise HTTPException(503, "没有运行中的 worker")
 
@@ -2167,7 +2216,11 @@ def train(req: dict):
         w = _pick_worker(m)
         if w is None:
             raise HTTPException(503, f"{m} 无可用 worker")
-        r = requests.post(_url(w["port"], "/train"), json=req, timeout=TIMEOUT["train"])
+        try:
+            r = requests.post(_url(w["port"], "/train"), json=req,
+                              timeout=TIMEOUT["train"])
+        finally:
+            _release_worker(m, w["port"])
     return JSONResponse(r.json(), status_code=r.status_code)
 
 
