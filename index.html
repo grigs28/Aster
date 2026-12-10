@@ -4112,8 +4112,16 @@ async function loadVideoLibrary(){
           <summary class="sub" style="cursor:pointer">提示词</summary>
           <div class="sub" style="margin-top:6px;white-space:pre-wrap;line-height:1.55;max-height:180px;overflow:auto">${esc(v.prompt || "历史视频")}</div>
         </details>
-        <div class="sub"><span class="tag">${esc(v.model || "tela")}</span> ${esc(v.size || "")} · ${v.seconds || "?"}s · ${esc(v.audio || "")}</div>
-        <div class="sub">生成于 ${fmtTime(v.created)} · 耗时 ${v.duration ? v.duration + "s" : "—"}</div>
+        <div class="sub" style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
+          <span class="tag">${esc(VID_MODEL_NAMES[v.model] || v.model || "tela")}</span>
+          <span>分辨率 ${esc(v.size || "—")}</span>
+          <span>时长 ${v.seconds ? Number(v.seconds).toFixed(1) + "s" : "—"}</span>
+          ${v.steps ? `<span>步数 ${esc(String(v.steps))}</span>` : ""}
+          <span>${v.audio === "none" ? "无音频" : "含音频"}</span>
+          ${v.bytes ? `<span>${(v.bytes / 1048576).toFixed(1)}MB</span>` : ""}
+          <span>耗时 ${v.duration ? v.duration + "s" : "—"}</span>
+        </div>
+        <div class="sub">${v.seed !== null && v.seed !== undefined ? `种子 ${esc(String(v.seed))} · ` : ""}生成于 ${fmtTime(v.created)}</div>
         <div class="row" style="gap:8px">
           <a class="mini" href="${v.url}" download>下载</a>
           <button class="mini" onclick="deleteVideo('${v.id}')">删除</button>
@@ -4179,6 +4187,7 @@ async function deleteVideo(id){
 }
 const VID_LABEL = {tela:"Tela INT4 · 单卡", raylight:"Raylight INT8 · 双卡",
                    k6:"Kandinsky 6 Lite · 3B"};
+const VID_MODEL_NAMES = {tela:"Tela", raylight:"Raylight", k6:"Kandinsky 6 Lite"};
 
 function vidSelectedModels(){
   return [...document.querySelectorAll(".vid-sel:checked")].map(cb => cb.dataset.model);
