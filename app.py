@@ -3636,7 +3636,10 @@ def _video_worker_raylight(job_id, req):
 def _video_worker(job_id, req):
     """视频任务独立线程：从入队到 MP4 下载完成，全程持有图像会话。"""
     with _VIDEO_JOBS_LOCK:
-        _vmodel = (_VIDEO_JOBS.get(job_id) or {}).get("model", "tela")
+        _job = _VIDEO_JOBS.get(job_id) or {}
+        _vmodel = _job.get("model", "tela")
+        if _job.get("status") == "cancelled":
+            return
     if _vmodel == "raylight":
         return _video_worker_raylight(job_id, req)
     if _vmodel == "k6":
@@ -3735,6 +3738,7 @@ def _video_worker_http(job_id, req, svc_key):
                     work_svc = svc_key
                     acquire_model(work_svc)
                 try:
+                    _video_set(job_id, svc=work_svc)
                     if pool_slot:
                         keep = set(_tela_pool_services()) | {work_svc}
                         for k in SERVICES:
@@ -4042,6 +4046,32 @@ def api_video_generations(req: VideoReq, request: Request):
                      daemon=True).start()
     with _VIDEO_JOBS_LOCK:
         return _video_public(_VIDEO_JOBS[jid])
+
+
+@app.post("/api/video/jobs/{job_id}/cancel")
+def api_video_cancel(job_id: str, request: Request,
+                     apikey: Optional[str] = None):
+    """停止视频任务：标记 cancelled，并中断对应后端。"""
+    with _VIDEO_JOBS_LOCK:
+        job = _VIDEO_JOBS.get(job_id)
+        if not job:
+            raise HTTPException(404, "任务不存在")
+        if not _video_can_read(job, apikey, request):
+            raise HTTPException(401, "需要登录或 API Key")
+        job["status"] = "cancelled"
+        job["error"] = "用户已停止"
+        model = job.get("model", "tela")
+        svc = job.get("svc") or ("h3ray" if model == "raylight"
+                                 else ("k6" if model == "k6" else "h3v"))
+    try:
+        if model == "raylight":
+            http_post(f"http://127.0.0.1:{SERVICES['h3ray']['port']}/interrupt",
+                      {}, timeout=10)
+        elif svc_alive(svc):
+            stop_service(svc)
+    except Exception:
+        logger.warning("停止视频后端失败: %s", job_id, exc_info=True)
+    return {"ok": True, "id": job_id, "status": "cancelled"}
 
 
 @app.get("/api/video/jobs/{job_id}")
@@ -7656,6 +7686,7 @@ def index(request: Request):
                 f' · <a href="/logout">退出</a></span>')
     else:
         chip = '<span id="ihUser" data-uid="anon" style="display:none"></span>'
+    html = html.replace("<!--VERSION-->", APP_VERSION)
     html = html.replace("<!--USER-->", chip)
     return HTMLResponse(html, headers={
         "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",

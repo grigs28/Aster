@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="ih-version" content="<!--VERSION-->">
 <title>ImageHub</title>
 <style>
   :root{
@@ -4776,8 +4777,12 @@ document.addEventListener("play", (e) => {
     }
   });
 }, true);
-// 版本更新提醒：服务端版本变化时提示刷新，避免旧页面按钮行为不一致
-let IH_PAGE_VERSION = null;
+// 版本更新提醒：页面自身版本从 <meta name="ih-version"> 读取，
+// 与 /api/version 对比，避免旧页面把新版本当成基线
+let IH_PAGE_VERSION = (() => {
+  const m = document.querySelector('meta[name="ih-version"]');
+  return (m && m.content && m.content.indexOf("VERSION") < 0) ? m.content : "";
+})();
 let IH_UPDATE_DISMISSED = "";
 async function checkUpdate(){
   try{
