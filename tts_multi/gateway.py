@@ -147,6 +147,11 @@ def _adopt_bff_state():
             _resident["model"] = "qwen3-tts"
     except Exception:
         pass
+    try:
+        threading.Thread(target=_reconcile_loop, name="tts-resident-reconcile",
+                         daemon=True).start()
+    except Exception:
+        pass
 GATEWAY_KEY = os.environ.get("TTS_GATEWAY_KEY", "").strip()
 IMAGEHUB_DB = os.environ.get("IMAGEHUB_DB", "/opt/vLLM/imagehub/imagehub.db")
 
@@ -211,7 +216,7 @@ def _sched_params():
         return 500, 600, 300
 
 
-GATEWAY_VERSION = "1.0.0"     # 网关自身版本（与 ImageHub 版本独立）
+GATEWAY_VERSION = "1.0.1"     # 网关自身版本（与 ImageHub 版本独立）
 _BOOT_TS = time.time()        # 进程启动时间（面板显示运行时长）
 
 _resident: dict = {"model": None}   # 当前驻留模型（内存快照，hot_fn 只读这里，不做网络探测）
@@ -2145,24 +2150,46 @@ def train(req: dict):
 # 选等待人数最多的目标（平票取最早）；切换前防抖，窗口内当前目标来请求则取消切换。
 # QueueFull -> 429，QueueTimeout -> 504（见上方异常处理器）。
 
-def _hot_target():
-    """当前已加载目标；正常情况下只读内存快照。
-
-    内存快照丢失（网关重启、卸载请求未真正生效）时，扫一次 worker 健康
-    校正回真实驻留模型，否则调度器会误以为没有已加载目标，去切换/加载
-    新模型，和 BFF 的 busy 互相等待。
-    """
-    m = _resident["model"]
-    if m:
-        return m
+def _scan_loaded_resident():
+    """阻塞探测真实已加载的 TTS 模型（只能在调度锁之外调用）。"""
     for name in WORKERS:
         try:
             if _loaded_workers(name):
-                _resident["model"] = name
                 return name
         except Exception:
             continue
     return None
+
+
+def _hot_target():
+    """当前已加载目标：只读内存快照，禁止任何网络探测。
+
+    调度器在持锁路径（dispatch / admit / snapshot）调用本函数，探测会把
+    阻塞 I/O 带进调度锁——worker 的 /health 卡住时，单次最长
+    N模型 × Nworker × TIMEOUT["health"]，期间所有入队/释放都被堵住。
+    快照丢失（网关重启、卸载未真正生效）由 `_reconcile_loop` 后台线程
+    在锁外校正回真实驻留模型。
+    """
+    return _resident["model"]
+
+
+def _reconcile_loop():
+    """后台校正 _resident：快照为空时扫 worker 健康，每 2s 至多一轮。
+
+    与原先 hot 回退语义一致（v1.29.23）：快照丢失时把真实驻留模型找回来，
+    避免调度器误以为没有已加载目标去切换，和 BFF 的 busy 互相等待。
+    扫描在调度器锁外执行；加载进行中跳过，避免无谓探测。
+    """
+    while True:
+        try:
+            if _resident["model"] is None and not _loading:
+                found = _scan_loaded_resident()
+                if found and _resident["model"] is None:
+                    _resident["model"] = found
+                    print(f"[sched] 校正驻留模型 -> {found}", flush=True)
+        except Exception:
+            pass
+        time.sleep(2)
 
 
 def _target_concurrency(target):

@@ -410,12 +410,38 @@ def _sched_params():
     return limit, timeout, debounce
 
 
+_hot_cache: dict = {"model": None}
+
+
+@app.on_event("startup")
+def _start_hot_loop():
+    threading.Thread(target=_hot_loop, daemon=True,
+                     name="asr-hot-loop").start()
+
+
 def _hot_target():
-    """已加载的 ASR 模型优先；与 IMG/VID/TTS 的 queue_sched 语义一致。"""
-    for name in WORKERS:
-        if WORKERS[name].get("available") and _loaded_workers(name):
-            return "asr:" + name
-    return None
+    """已加载的 ASR 模型优先；与 IMG/VID/TTS 的 queue_sched 语义一致。
+
+    只读后台校正的缓存：本函数在调度器持锁路径里调用，探测 /health 会把
+    阻塞 I/O 带进调度锁（worker 卡住时最长 N模型 × Nworker × 5s）。
+    真实状态由 `_hot_loop` 在锁外每 2s 刷新。
+    """
+    return _hot_cache["model"]
+
+
+def _hot_loop():
+    """锁外刷新已加载模型快照。"""
+    while True:
+        try:
+            found = None
+            for name in WORKERS:
+                if WORKERS[name].get("available") and _loaded_workers(name):
+                    found = "asr:" + name
+                    break
+            _hot_cache["model"] = found
+        except Exception:
+            pass
+        time.sleep(2)
 
 
 def _target_concurrency(target):
