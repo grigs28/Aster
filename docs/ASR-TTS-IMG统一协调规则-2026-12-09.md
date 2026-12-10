@@ -359,3 +359,31 @@ TTS 继续使用 `preset / clone / design / style` 和「拼」「48kHz」标签
 - `queue_sched.py`：号牌队列、优先级、防抖、超时；
 - `app.py` 的 `_arbiter_acquire/_arbiter_release`、`_tts_begin_request`、`_image_session`；
 - `tts_multi/gateway.py` 的 `_service_ready`、`WORKER_MEM`、`PER_CARD_MAX`、`_pick_worker`。
+
+## 四域统一调度实现（2026-12-10）
+
+IMG / VID / TTS / ASR 现在共用同一套 `queue_sched` 语义：
+
+```text
+hot 判定：
+  IMG/VID  = _state.loaded + 服务健康
+  TTS      = _resident + worker 健康回退（快照丢失时扫 worker）
+  ASR      = _loaded_workers(model)（直接查 worker /health）
+
+放行顺序：
+  当前目标/hot 队列非空 → 先放行同模型请求（插队）
+  当前目标彻底空闲     → 多数派选下一个目标
+  切换前防抖、可取消；等待超过 queue_timeout 返回 504
+```
+
+关键点：
+
+- **ASR 已接入 queue_sched**（原先只有自己的 `_ensure` 锁）：转写请求持有租约直到 worker 返回，期间不会被切换；已加载的 ASR 模型优先。
+- **拿票 ≠ 运行**：VID 任务拆成 `waiting → starting → running`，`/api/status.queue.targets` 增加 `reserved`；队列芯片在未加载时显示「准备中」。
+- **等待上限统一**：视频等 TTS、ASR 等图像、TTS 等图像都用设置里的 `queue_timeout`（默认 600s）。
+- **TTS 死锁修复**：
+  - `_gateway_idle` 只看 hot 模型上的 active，非 hot 的 active 属于“等图像”排队；
+  - `_hot_target` 在 `_resident` 为空时扫 worker 健康，恢复“已加载模型优先”，避免误切 indextts2。
+- **单目标并发**：ASR 并发 = worker 数；Tela 池并发 = 实例数；其余直连/ComfyUI 固定 1。
+
+仍待完善：`queue_sched` 内部仍是“admit 即 active”，`reserved` 是对外派生态；真正的 reserved→active 两阶段需要改调度器内部。

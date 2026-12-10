@@ -18,8 +18,10 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import requests
 import uvicorn
+
+import queue_sched
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(BASE)
@@ -391,6 +393,58 @@ def _unload_tts():
         pass
 
 
+def _sched_params():
+    s = _settings()
+    try:
+        limit = int(s.get("queue_limit") or 500)
+    except (TypeError, ValueError):
+        limit = 500
+    try:
+        timeout = float(s.get("queue_timeout") or 600)
+    except (TypeError, ValueError):
+        timeout = 600.0
+    try:
+        debounce = float(s.get("switch_debounce_ms") or 300)
+    except (TypeError, ValueError):
+        debounce = 300.0
+    return limit, timeout, debounce
+
+
+def _hot_target():
+    """已加载的 ASR 模型优先；与 IMG/VID/TTS 的 queue_sched 语义一致。"""
+    for name in WORKERS:
+        if WORKERS[name].get("available") and _loaded_workers(name):
+            return "asr:" + name
+    return None
+
+
+def _target_concurrency(target):
+    model = target.split(":", 1)[1] if ":" in target else target
+    try:
+        return max(1, len(_pool(model)))
+    except Exception:
+        return 1
+
+
+_sched = queue_sched.Scheduler(
+    limit_fn=lambda: _sched_params()[0],
+    timeout_fn=lambda: _sched_params()[1],
+    debounce_fn=lambda: _sched_params()[2] / 1000.0,
+    hot_fn=_hot_target,
+    concurrency_fn=_target_concurrency,
+)
+
+
+@app.exception_handler(queue_sched.QueueFull)
+async def _qfull(request, exc):
+    return JSONResponse({"detail": str(exc)}, status_code=429)
+
+
+@app.exception_handler(queue_sched.QueueTimeout)
+async def _qtimeout(request, exc):
+    return JSONResponse({"detail": str(exc)}, status_code=504)
+
+
 def _ensure(model):
     """确保 worker 加载；最多 ASR_LOAD_PARALLEL（默认 2）个并行。"""
     lock = _ensure_lock(model)
@@ -535,39 +589,43 @@ async def _do_transcribe(file: UploadFile, model: str, language: str,
     if model not in WORKERS:
         raise HTTPException(400, f"model 必须是 {list(WORKERS)}")
     requested = model
-    if not WORKERS[model].get("available") or not _ensure(model):
-        fb = str(_settings().get("asr_fallback") or "paraformer-zh").strip()
-        if fb and fb in WORKERS and fb != model \
-                and WORKERS[fb].get("available") and _ensure(fb):
-            model = fb
-        else:
-            raise HTTPException(501 if not WORKERS[model].get("available")
-                                else 503,
-                                f"{model} 不可用，且没有可用兜底模型")
-    with _last_lock:
-        _last_used[model] = time.time()
-    w = _pick(model)
-    if not w:
-        raise HTTPException(503, "没有可用 ASR worker")
     data = await file.read()
     files = {"file": (file.filename or "audio.wav", data,
                       file.content_type or "audio/wav")}
     form = {"language": language or "auto",
             "prompt": prompt or "",
             "response_format": response_format or "json"}
-    try:
-        r = requests.post(_url(w["port"], "/transcribe"), data=form,
-                          files=files, timeout=1800)
-    except Exception:
-        raise HTTPException(503, "ASR worker 不可达")
-    if r.status_code != 200:
-        raise HTTPException(r.status_code, r.text[:300])
-    if response_format == "text":
-        return PlainTextResponse(r.text)
-    out = r.json()
-    if requested != model:
-        out["fallback_from"] = requested
-    return out
+    candidates = [model]
+    fb = str(_settings().get("asr_fallback") or "paraformer-zh").strip()
+    if fb and fb in WORKERS and fb != model:
+        candidates.append(fb)
+    for cand in candidates:
+        if not WORKERS[cand].get("available"):
+            continue
+        # 与 IMG/VID/TTS 共用 queue_sched：已加载模型优先，租约持有到转写返回
+        with _sched.admit("asr:" + cand):
+            if not _ensure(cand):
+                continue
+            with _last_lock:
+                _last_used[cand] = time.time()
+            w = _pick(cand)
+            if not w:
+                continue
+            try:
+                r = requests.post(_url(w["port"], "/transcribe"), data=form,
+                                  files=files, timeout=1800)
+            except Exception:
+                raise HTTPException(503, "ASR worker 不可达")
+            if r.status_code != 200:
+                raise HTTPException(r.status_code, r.text[:300])
+            if response_format == "text":
+                return PlainTextResponse(r.text)
+            out = r.json()
+            if requested != cand:
+                out["fallback_from"] = requested
+            return out
+    raise HTTPException(501 if not WORKERS[requested].get("available") else 503,
+                        f"{requested} 不可用，且没有可用兜底模型")
 
 
 @app.post("/api/transcribe")
