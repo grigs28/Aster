@@ -572,7 +572,7 @@
                    onclick="event.stopPropagation();vidCardSync(this)">
             <div>
               <b>Kandinsky 6 Lite · 3B</b>
-              <span class="note">MIT · 单卡 · 5 秒 + 44kHz 音频 · 自动转换 H3 提示词</span>
+              <span class="note">MIT · 单卡 · 5 秒 + 44kHz · 建议英文提示词（中文台词不稳定）</span>
             </div>
           </div>
         </div>
@@ -4527,6 +4527,9 @@ async function runVideo(){
   if(models.includes("k6") && base.seconds > 5){
     showToast("Kandinsky 6 只支持 1~5 秒，请调整时长", "err");
     return;
+  }
+  if(models.includes("k6") && /[\u4e00-\u9fff]/.test(base.prompt)){
+    showToast("Kandinsky 6 中文台词可能不清晰，建议用英文台词", "err");
   }
   vidSaveParams();
   VID_RUN = {models, jobs:{}, base};
