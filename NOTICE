@@ -1,5 +1,10 @@
 ImageHub
 
+2026-12-10  v1.29.0 通用槽位池 SlotPool：
+- 抽出 acquire / release / snapshot，谁空谁接、拿到即标记、finally 释放；
+- Tela 池改用 SlotPool，行为不变；
+- /api/status 增加 pools.tela 占用快照，便于观测；
+- 后续新增 VID 实例或其它域可直接复用。
 2026-12-10  v1.28.3 本地缓存按登录用户隔离：
 - 提示词/种子/任务 id/TS 文本等 localStorage 键加用户哈希前缀；
 - 同一浏览器切换账号不会读到上一用户的输入；

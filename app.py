@@ -47,7 +47,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.28.3"         # ImageHub 版本号（1.26.1：Kandinsky 6 边界与回环加固）
+APP_VERSION = "1.29.0"         # ImageHub 版本号（1.26.1：Kandinsky 6 边界与回环加固）
 APP_BUILD = "2026-12-10"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -3638,6 +3638,48 @@ def _video_worker(job_id, req):
     return _video_worker_http(job_id, req, "h3v")
 
 
+class SlotPool:
+    """通用槽位池：谁空谁接，拿到即标记，finally 释放。
+
+    slots_fn 每次调用返回当前槽位列表，实例数调整无需重建池。
+    占用以本地标记为准；进程崩溃导致的残留由调用方 finally 释放兜底。
+    """
+
+    def __init__(self, slots_fn):
+        self._slots_fn = slots_fn
+        self._cond = threading.Condition()
+        self._active = {}
+
+    def slots(self):
+        return list(self._slots_fn())
+
+    def acquire(self, timeout=120, what="实例"):
+        deadline = time.time() + timeout
+        with self._cond:
+            while True:
+                for slot in self._slots_fn():
+                    if self._active.get(slot, 0) == 0:
+                        self._active[slot] = 1
+                        return slot
+                left = deadline - time.time()
+                if left <= 0:
+                    raise RuntimeError(f"等待{what}超时")
+                self._cond.wait(min(left, 2))
+
+    def release(self, slot):
+        with self._cond:
+            self._active[slot] = max(0, self._active.get(slot, 0) - 1)
+            self._cond.notify_all()
+
+    def snapshot(self):
+        out = {}
+        slots = self._slots_fn()
+        with self._cond:
+            for s in slots:
+                out[s] = self._active.get(s, 0)
+        return out
+
+
 def _tela_pool_size():
     try:
         n = int(_settings.get("vid_tela_instances") or 1)
@@ -3650,33 +3692,7 @@ def _tela_pool_services():
     return ["h3v", "h3v2"][:_tela_pool_size()]
 
 
-_tela_pool_lock = threading.Condition()
-_tela_pool_active = {}
-
-
-def _tela_pool_acquire(timeout=120):
-    """按 TTS 的「谁空谁接」思路，在 Tela 池里占一个空闲实例。
-
-    并发由 queue_sched 按池大小限制，正常情况下立刻能拿到；
-    timeout 只用于状态异常时快速失败，避免长时间占着调度票。
-    """
-    deadline = time.time() + timeout
-    with _tela_pool_lock:
-        while True:
-            for svc in _tela_pool_services():
-                if _tela_pool_active.get(svc, 0) == 0:
-                    _tela_pool_active[svc] = 1
-                    return svc
-            left = deadline - time.time()
-            if left <= 0:
-                raise RuntimeError("等待 Tela 实例超时")
-            _tela_pool_lock.wait(min(left, 2))
-
-
-def _tela_pool_release(svc):
-    with _tela_pool_lock:
-        _tela_pool_active[svc] = max(0, _tela_pool_active.get(svc, 0) - 1)
-        _tela_pool_lock.notify_all()
+_TELA_POOL = SlotPool(_tela_pool_services)
 
 
 def _video_worker_http(job_id, req, svc_key):
@@ -3694,7 +3710,7 @@ def _video_worker_http(job_id, req, svc_key):
                 _stop_comfy()
                 if svc_key == "h3v":
                     # Tela 池：每个实例独占一张卡；整机只保留池内服务
-                    pool_slot = _tela_pool_acquire()
+                    pool_slot = _TELA_POOL.acquire(what="Tela 实例")
                     work_svc = pool_slot
                 else:
                     work_svc = svc_key
@@ -3783,7 +3799,7 @@ def _video_worker_http(job_id, req, svc_key):
                             with _cond:
                                 _state["active"] = max(0, _state["active"] - 1)
                                 _cond.notify_all()
-                        _tela_pool_release(pool_slot)
+                        _TELA_POOL.release(pool_slot)
                     else:
                         release_model()
     except Exception as e:
@@ -7308,6 +7324,7 @@ async def api_status():
                            "pending": _tts["pending"],
                            "error": _tts.get("error")}}
     payload["queue"] = _sched.snapshot() if _sched is not None else None
+    payload["pools"] = {"tela": _TELA_POOL.snapshot()}
     payload["busy"] = _busy()
     payload["tts_queue"] = _gateway_queue_snapshot()
     return payload
