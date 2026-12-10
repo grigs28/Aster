@@ -1,5 +1,9 @@
 ImageHub
 
+2026-12-10  v1.29.23 修复 TTS hot 状态丢失：
+- 网关 _resident 为 null 但 breeze 等 worker 仍 loaded 时，调度器误判“无已加载目标”，
+  去切换 indextts2，导致 GPU0 被 breeze 占着、和 BFF busy 互相等待；
+- _hot_target 在快照为空时扫一次 worker 健康，校正回真实驻留模型，按“已加载目标优先”继续服务。
 2026-12-10  v1.29.22 修正 Tela 步数记录：
 - Tela 引擎固定 6 步，之前把请求里的 20 步记进了 sidecar/卡片；
 - 现在 Tela 任务一律记录 steps=6，Raylight/Kandinsky 仍记录请求值。

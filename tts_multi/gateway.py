@@ -2146,8 +2146,23 @@ def train(req: dict):
 # QueueFull -> 429，QueueTimeout -> 504（见上方异常处理器）。
 
 def _hot_target():
-    """当前已加载目标；只读内存快照，不做网络探测（与 ImageHub 一致）。"""
-    return _resident["model"]
+    """当前已加载目标；正常情况下只读内存快照。
+
+    内存快照丢失（网关重启、卸载请求未真正生效）时，扫一次 worker 健康
+    校正回真实驻留模型，否则调度器会误以为没有已加载目标，去切换/加载
+    新模型，和 BFF 的 busy 互相等待。
+    """
+    m = _resident["model"]
+    if m:
+        return m
+    for name in WORKERS:
+        try:
+            if _loaded_workers(name):
+                _resident["model"] = name
+                return name
+        except Exception:
+            continue
+    return None
 
 
 def _target_concurrency(target):
