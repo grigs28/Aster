@@ -47,7 +47,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.27.2"         # ImageHub 版本号（1.26.1：Kandinsky 6 边界与回环加固）
+APP_VERSION = "1.27.3"         # ImageHub 版本号（1.26.1：Kandinsky 6 边界与回环加固）
 APP_BUILD = "2026-12-10"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -3862,8 +3862,8 @@ def api_video_generations(req: VideoReq, request: Request):
     if not m:
         raise HTTPException(400, "size 必须是 宽x高")
     w, h = int(m.group(1)), int(m.group(2))
-    if not (256 <= w <= 2048 and 256 <= h <= 2048):
-        raise HTTPException(400, "视频宽高需在 256~2048")
+    if not (480 <= w <= 2048 and 480 <= h <= 2048):
+        raise HTTPException(400, "视频宽高需在 480~2048（最小分辨率 480）")
     if req.frames is not None:
         req.frames = int(req.frames)
         if not (5 <= req.frames <= 481):

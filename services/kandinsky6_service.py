@@ -120,8 +120,8 @@ def _generate(job_id, req):
             w, h = [int(x) for x in req.size.lower().split("x")]
         except Exception:
             raise ValueError("size 必须是 宽x高")
-        if not (256 <= w <= 1024 and 256 <= h <= 1024):
-            raise ValueError("宽高需在 256~1024")
+        if not (480 <= w <= 1024 and 480 <= h <= 1024):
+            raise ValueError("宽高需在 480~1024")
         if w % 16 or h % 16:
             raise ValueError("宽高必须是 16 的倍数")
         secs = max(1.0, min(5.0, float(req.seconds or 5)))
