@@ -623,8 +623,8 @@
         <label class="small" title="整数秒，1~15；Kandinsky 6 只支持 1~5 秒。预设模板会按选择自动填入时长">时长
           <input type="number" id="vidSeconds" min="1" max="15" step="1" value="15" style="width:70px">
         </label>
-        <label class="small" title="Raylight 采样步数：4~20。turbo LoRA 推荐 6~8，超过 8 收益很小；想试更高质量可填 12~20，耗时相应增加">Raylight 步数
-          <input type="number" id="vidSteps" min="4" max="20" step="1" value="8" style="width:70px">
+        <label class="small" title="Raylight 采样步数：4~30。turbo LoRA 推荐 6~8，超过 8 收益很小；20~30 步更慢，15 秒 20 步约 45~55 分钟">Raylight 步数
+          <input type="number" id="vidSteps" min="4" max="30" step="1" value="8" style="width:70px">
         </label>
         <label class="small" title="随机种子：留空每次随机；填相同值可复现同一条视频">种子
           <input type="number" id="vidSeed" min="0" max="2147483647" step="1" placeholder="随机" style="width:110px">
@@ -965,7 +965,7 @@ client = httpx.Client(verify="imagehub.crt")</pre>
       <label class="small" title="IMG/TTS/ASR 三类共用：等待票总数超过该值直接返回 429">排队上限<input type="number" id="setQueueLimit" min="1" max="2000" step="10" style="width:90px"></label>
       <label class="small" title="单个请求在队列中的最长等待时间，超时返回 504">排队超时(秒)<input type="number" id="setQueueTimeout" min="1" max="86400" step="10" style="width:90px"></label>
       <label class="small" title="模型切换前的防抖窗口，合并短时间内的连续切换请求，避免来回加载">切换防抖(ms)<input type="number" id="setDebounce" min="200" max="500" step="50" style="width:90px"></label>
-      <label class="small" title="视频任务最长生成时间；0=不限。Raylight 15 秒 8 步约 23 分钟，20 步约 45~55 分钟">视频超时(秒)<input type="number" id="setVidTimeout" min="0" max="7200" step="60" style="width:100px" placeholder="0=不限"></label>
+      <label class="small" title="视频任务最长生成时间；0=不限（仍有 4 小时硬顶）。15 秒 8 步约 23 分钟，20 步约 45~55 分钟">视频超时(秒)<input type="number" id="setVidTimeout" min="0" max="14400" step="60" style="width:100px" placeholder="0=不限"></label>
       <label class="small" title="ASR 无请求超过该时间自动卸载，给 TTS/IMG 让路；0=常驻不自动卸载">ASR 空闲 TTL(秒)<input type="number" id="setAsrTtl" min="0" max="86400" step="30" style="width:90px"></label>
     </div>
     <div class="row" style="margin-top:16px;display:flex;align-items:center;gap:10px;flex-wrap:wrap">
@@ -2596,7 +2596,7 @@ async function saveSettings(){
     queue_timeout: parseInt(document.getElementById("setQueueTimeout").value) || 600,
     switch_debounce_ms: parseInt(document.getElementById("setDebounce").value) || 0,
     asr_idle_ttl_s: (() => { const v = parseInt(document.getElementById("setAsrTtl").value); return Number.isFinite(v) ? Math.max(0, v) : 300; })(),
-    video_timeout_s: (() => { const v = parseInt(document.getElementById("setVidTimeout").value); return Number.isFinite(v) ? Math.max(0, Math.min(7200, v)) : 0; })(),
+    video_timeout_s: (() => { const v = parseInt(document.getElementById("setVidTimeout").value); return Number.isFinite(v) ? Math.max(0, Math.min(14400, v)) : 0; })(),
     model_concurrency: modelConcurrency,
     vid_tela_instances: (() => {
       const v = parseInt((document.getElementById("vidInstances") || {}).value);
@@ -4542,7 +4542,7 @@ async function runVideo(){
     prompt,
     size: document.getElementById("vidSize").value,
     seconds: Math.min(15, Math.max(1, Number(document.getElementById("vidSeconds").value) || 15)),
-    steps: Math.min(20, Math.max(4, Number((document.getElementById("vidSteps") || {}).value) || 8)),
+    steps: Math.min(30, Math.max(4, Number((document.getElementById("vidSteps") || {}).value) || 8)),
     seed: (() => {
       const v = (document.getElementById("vidSeed") || {}).value;
       return (v === "" || v === undefined) ? null : Number(v);

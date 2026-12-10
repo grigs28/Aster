@@ -47,7 +47,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.29.8"         # ImageHub 版本号（1.26.1：Kandinsky 6 边界与回环加固）
+APP_VERSION = "1.29.9"         # ImageHub 版本号（1.26.1：Kandinsky 6 边界与回环加固）
 APP_BUILD = "2026-12-10"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -3553,7 +3553,7 @@ def _video_worker_raylight(job_id, req):
                     graph["11"]["inputs"]["seconds"] = secs
                     # 步数：6 步 turbo 会明显软化音频，默认 8 步
                     steps = int(req.steps or 8)
-                    if not (4 <= steps <= 20):
+                    if not (4 <= steps <= 30):
                         steps = 8
                     graph["10"]["inputs"]["value"] = steps
                     graph["12"]["inputs"]["prompt"] = req.prompt
@@ -3568,11 +3568,16 @@ def _video_worker_raylight(job_id, req):
                     _video_set(job_id, status="running", progress=10,
                                tela_id=pid)
                     _tmo = _video_timeout_s()
-                    deadline = time.time() + _tmo if _tmo > 0 else None
+                    _hard = _tmo if _tmo > 0 else 14400
+                    deadline = time.time() + _hard
                     item = None
                     entry = {}
-                    while deadline is None or time.time() < deadline:
+                    while time.time() < deadline:
                         time.sleep(3)
+                        with _VIDEO_JOBS_LOCK:
+                            _cur = _VIDEO_JOBS.get(job_id)
+                        if not _cur or _cur.get("status") == "cancelled":
+                            raise RuntimeError("任务已取消")
                         hist = _video_get_json(
                             f"http://127.0.0.1:{port}/history/{pid}", timeout=15)
                         entry = hist.get(pid) or {}
@@ -3585,7 +3590,7 @@ def _video_worker_raylight(job_id, req):
                                 raise RuntimeError("Raylight 生成失败")
                             _video_set(job_id, status="running", progress=60)
                     if not item:
-                        raise RuntimeError(f"Raylight 生成超时（{_tmo}s）")
+                        raise RuntimeError(f"Raylight 生成超时（{_hard}s）")
                     _video_set(job_id, status="running", progress=90)
                     from urllib.parse import quote as _q
                     fn = item.get("filename") or ""
@@ -3682,12 +3687,16 @@ class SlotPool:
 
 
 def _video_timeout_s():
-    """0 = 不限；其他值 60~7200 秒。"""
+    """0 = 不限（仍有 4 小时硬顶保护）；其他值 60~14400 秒。
+
+    设置缺失/损坏时回退 3600，只有显式配置 0 才视为不限。
+    """
+    raw = _settings.get("video_timeout_s", 3600)
     try:
-        v = int(_settings.get("video_timeout_s") or 0)
+        v = int(raw)
     except (TypeError, ValueError):
-        v = 0
-    return 0 if v <= 0 else min(7200, max(60, v))
+        v = 3600
+    return 0 if v == 0 else min(14400, max(60, v))
 
 
 def _tela_pool_size():
@@ -3757,10 +3766,15 @@ def _video_worker_http(job_id, req, svc_key):
                     _video_set(job_id, status="running", tela_id=vid,
                                progress=0)
                     _tmo = _video_timeout_s()
-                    deadline = time.time() + _tmo if _tmo > 0 else None
+                    _hard = _tmo if _tmo > 0 else 14400
+                    deadline = time.time() + _hard
                     st = {}
-                    while deadline is None or time.time() < deadline:
+                    while time.time() < deadline:
                         time.sleep(2)
+                        with _VIDEO_JOBS_LOCK:
+                            _cur = _VIDEO_JOBS.get(job_id)
+                        if not _cur or _cur.get("status") == "cancelled":
+                            raise RuntimeError("任务已取消")
                         st = _video_get_json(
                             f"http://127.0.0.1:{port}/v1/videos/{vid}",
                             timeout=15, headers=hdr)
@@ -3775,7 +3789,7 @@ def _video_worker_http(job_id, req, svc_key):
                             msg = err.get("message") if isinstance(err, dict) else err
                             raise RuntimeError(msg or "视频生成失败")
                     else:
-                        raise RuntimeError(f"视频生成超时（{_tmo}s）")
+                        raise RuntimeError(f"视频生成超时（{_hard}s）")
                     with _VIDEO_JOBS_LOCK:
                         store = bool((_VIDEO_JOBS.get(job_id) or {}).get("store", True))
                     name = (f"vid_{job_id}.mp4" if store
@@ -4001,8 +4015,8 @@ def api_video_generations(req: VideoReq, request: Request):
         raise HTTPException(400, "audio 只能是 generate/none/forced")
     if req.steps is not None:
         req.steps = int(req.steps)
-        if not (4 <= req.steps <= 20):
-            raise HTTPException(400, "steps 需在 4~20")
+        if not (4 <= req.steps <= 30):
+            raise HTTPException(400, "steps 需在 4~30")
     # 只把校验后的值传给 worker
     req.prompt = prompt
     req.size = f"{w}x{h}"
@@ -5081,7 +5095,7 @@ def api_set_settings(req: SettingsReq, request: Request):
     if req.vid_tela_instances is not None:
         _settings["vid_tela_instances"] = max(1, min(2, int(req.vid_tela_instances)))
     if req.video_timeout_s is not None:
-        _settings["video_timeout_s"] = max(0, min(7200, int(req.video_timeout_s)))
+        _settings["video_timeout_s"] = max(0, min(14400, int(req.video_timeout_s)))
     _save_settings()
     _schedule_thread_limit()
     if new_specs != TTS_WORKERS:
