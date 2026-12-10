@@ -382,6 +382,24 @@ def _bff_release_image_backends():
         pass
 
 
+def _wait_pool_loaded(model, cap=120):
+    """部分就绪且整池仍在加载时，最多等 cap 秒到加载结束再派活。
+
+    若在加载中途放行，_pick_worker 只能看到第一个就绪的 worker，并发会
+    全压给它：实测 9 条并发全进 5683，其余 worker 全程 active=0。
+    """
+    loaded = _loaded_workers(model)
+    if not loaded or len(loaded) >= len(_pool(model)):
+        return
+    deadline = time.time() + cap
+    while time.time() < deadline:
+        with _loading_lock:
+            n = int((_loading.get(model) or {}).get("n") or 0)
+        if n == 0:
+            return
+        time.sleep(0.5)
+
+
 def _service_ready(model):
     """admit 放行后调用：确保目标模型已加载。
 
@@ -390,19 +408,11 @@ def _service_ready(model):
     已加载直接复用；未加载则拿 GPU 锁串行加载（同目标并发 admit 时
     靠锁 + 二次检查避免重复加载）。返回是否可用。
     """
-    loaded = _loaded_workers(model)
-    if loaded:
+    if _loaded_workers(model):
         # 整池还在加载（如网关重启后 4 个 worker 并行加载）：等加载结束再派活。
         # 否则并发请求会全部压到第一个就绪的 worker（实测 4 个并发全进
         # GPU1 的 5683，GPU0 两个 worker 空闲），单卡串行、排队不动。
-        if len(loaded) < len(_pool(model)):
-            deadline = time.time() + 120
-            while time.time() < deadline:
-                with _loading_lock:
-                    n = int((_loading.get(model) or {}).get("n") or 0)
-                if n == 0:
-                    break
-                time.sleep(0.5)
+        _wait_pool_loaded(model)
         _resident["model"] = model
         return True
     pool = _pool(model)
@@ -431,6 +441,7 @@ def _service_ready(model):
             time.sleep(2)
         with _with_switch_locks(model):
             if _loaded_workers(model):       # 二次检查（等锁期间别人已加载好）
+                _wait_pool_loaded(model)
                 _resident["model"] = model
                 return True
             if model in BFF_MANAGED:
@@ -1024,13 +1035,16 @@ def _pick_worker_for(model, adapter_id=""):
         states.append((w, active, (h.get("adapter") or ""),
                        w["port"] in reserved))
     if want:
+        # adapter 请求不碰 reserved base worker
         cand = [x for x in states if x[3] is False and x[2] == want]
         if not cand:
             cand = [x for x in states if x[3] is False and x[2] == ""]
     else:
-        cand = [x for x in states if x[2] == "" and x[3] is True]
-        if not cand:
-            cand = [x for x in states if x[2] == ""]
+        # base 请求：所有没挂 adapter 的 worker 都参与分摊（谁空谁接 + 轮询）。
+        # 不能只选 reserved worker——那样 4 个并发全钉在一个 worker 上，
+        # 其余 worker 空闲，单卡串行（实测 5683 吃满、5680/5681/5682 为 0）。
+        # reserved 仍由 adapter 分支排除，保证 base 至少有一个 worker 不被占。
+        cand = [x for x in states if x[2] == ""]
     if not cand:
         return None
     low = min(a for _w, a, _ad, _r in cand)

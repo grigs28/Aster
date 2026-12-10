@@ -1,5 +1,11 @@
 ImageHub
 
+2026-12-10  v1.29.27 TTS base 请求分摊到整池：
+- _pick_worker_for 原先把无 adapter 的请求只指向 reserved base worker
+  （lora_reserve_base 默认 1，池尾 5683），9 条并发全进 5683，其余 worker
+  active=0；reserved 本意只是「adapter 请求不碰它」；
+- base 请求改为在所有未挂 adapter 的 worker 中按 active 分摊 + 轮询；
+- 部分加载等待抽成 _wait_pool_loaded，加载分支的二次检查也走同一等待。
 2026-12-10  v1.29.26 TTS 部分加载不再提前派活：
 - 网关重启后整池 worker 并行加载，第一个 worker 就绪就放行请求，后到请求
   _pick_worker 只能看到这一个 worker，4 个并发全压到 GPU1 的 5683，GPU0
