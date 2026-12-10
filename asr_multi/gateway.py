@@ -610,12 +610,18 @@ def status_detail():
     return {"ok": True, "models": out}
 
 
-async def _do_transcribe(file: UploadFile, model: str, language: str,
-                         prompt: str, response_format: str):
+def _do_transcribe(file: UploadFile, model: str, language: str,
+                   prompt: str, response_format: str):
+    """同步执行：端点用 def 让 FastAPI 放到线程池。
+
+    调度等待（`_sched.admit` 最长 queue_timeout）、加载 worker、转发
+    `requests.post`（最长 1800s）都是阻塞调用；放在 async 端点里会把事件
+    循环占死，转写期间 /health、/api/status 全部无法响应，BFF 会误判网关死亡。
+    """
     if model not in WORKERS:
         raise HTTPException(400, f"model 必须是 {list(WORKERS)}")
     requested = model
-    data = await file.read()
+    data = file.file.read()
     files = {"file": (file.filename or "audio.wav", data,
                       file.content_type or "audio/wav")}
     form = {"language": language or "auto",
@@ -655,26 +661,26 @@ async def _do_transcribe(file: UploadFile, model: str, language: str,
 
 
 @app.post("/api/transcribe")
-async def api_transcribe(file: UploadFile = File(...),
-                         model: str = Form("qwen3-asr-1.7b"),
-                         language: str = Form("auto"),
-                         prompt: str = Form(""),
-                         response_format: str = Form("json"),
-                         request: Request = None):
+def api_transcribe(file: UploadFile = File(...),
+                   model: str = Form("qwen3-asr-1.7b"),
+                   language: str = Form("auto"),
+                   prompt: str = Form(""),
+                   response_format: str = Form("json"),
+                   request: Request = None):
     _check_key(request)
-    return await _do_transcribe(file, model, language, prompt, response_format)
+    return _do_transcribe(file, model, language, prompt, response_format)
 
 
 @app.post("/v1/audio/transcriptions")
-async def openai_transcribe(file: UploadFile = File(...),
-                            model: str = Form("qwen3-asr-1.7b"),
-                            language: str = Form("auto"),
-                            prompt: str = Form(""),
-                            response_format: str = Form("json"),
-                            temperature: float = Form(0.0),
-                            request: Request = None):
+def openai_transcribe(file: UploadFile = File(...),
+                      model: str = Form("qwen3-asr-1.7b"),
+                      language: str = Form("auto"),
+                      prompt: str = Form(""),
+                      response_format: str = Form("json"),
+                      temperature: float = Form(0.0),
+                      request: Request = None):
     _check_key(request)
-    return await _do_transcribe(file, model, language, prompt, response_format)
+    return _do_transcribe(file, model, language, prompt, response_format)
 
 
 @app.on_event("shutdown")

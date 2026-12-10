@@ -4,7 +4,9 @@ ImageHub
 - TTS/ASR 的 hot_fn 原先在调度器持锁路径里请求 worker /health，worker 卡住时
   最长 N模型×Nworker×5s 阻塞 admit/release/snapshot；
 - 改为 hot_fn 只读内存快照，TTS `_reconcile_loop` / ASR `_hot_loop` 在锁外
-  每 2s 校正真实已加载模型，语义与 v1.29.23 的 hot 回退一致。
+  每 2s 校正真实已加载模型，语义与 v1.29.23 的 hot 回退一致；
+- ASR 转写端点改为同步 def（FastAPI 线程池执行）：调度等待、加载 worker、
+  转发 worker（最长 1800s）不再占用事件循环，转写期间 /health 仍可响应。
 2026-12-10  v1.29.24 ASR 接入统一调度器：
 - asr_multi 网关接入 queue_sched，已加载模型优先、同模型插队；
 - 转写全程持有租约，切换不会中途卸模型；
