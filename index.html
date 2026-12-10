@@ -1301,7 +1301,7 @@ async function refreshStatus(){
     st = await r.json();
     loadedModel = st.loaded;
   }catch(e){}
-  document.querySelectorAll(".card").forEach(c=>{
+  document.querySelectorAll("#models .card").forEach(c=>{
     const k = c.dataset.key;
     const dot = c.querySelector(".dot");
     const txt = c.querySelector(".loadstate .txt");
@@ -1309,7 +1309,7 @@ async function refreshStatus(){
     if(c.dataset.enabled === "0"){
       if(btn){ btn.disabled = true; btn.textContent = "已禁用"; }
       if(txt) txt.textContent = "已禁用";
-      dot.classList.remove("live", "busy");
+      if(dot) dot.classList.remove("live", "busy");
       return;
     }
     let live = false, busy = false, label = "未加载";
@@ -1320,9 +1320,11 @@ async function refreshStatus(){
     } else if(st.switching && st.target === k){
       busy = true; label = "加载中…";
     }
-    dot.classList.toggle("live", live && !busy);
-    dot.classList.toggle("busy", busy);
-    txt.textContent = label;
+    if(dot){
+      dot.classList.toggle("live", live && !busy);
+      dot.classList.toggle("busy", busy);
+    }
+    if(txt) txt.textContent = label;
     if(btn){
       if(busy && st.target === k){ btn.disabled = true; btn.textContent = "加载中…"; }
       else if(live){ btn.disabled = false; btn.textContent = "重新加载"; }

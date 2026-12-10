@@ -1,5 +1,8 @@
 ImageHub
 
+2026-12-10  v1.29.16 修复队列芯片不更新：
+- refreshStatus 遍历了所有 .card，视频引擎卡片没有 .dot 导致异常，后面的队列芯片代码没执行；
+- 改为只遍历 #models .card，并对 dot/txt 做空值保护。
 2026-12-10  v1.29.15 修复队列芯片显示空闲：
 - refreshStatus 的 /api/status 请求加 cache:"no-store"，避免浏览器复用旧快照；
 - 顶部模型芯片本来就有 no-store，所以出现“VID 生成中但队列空闲”的不一致。
