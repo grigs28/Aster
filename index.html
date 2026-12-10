@@ -600,16 +600,13 @@
           <select id="vidPreset" onchange="applyVideoPreset(this.value)">
             <option value="3">3 秒</option>
             <option value="5">5 秒</option>
+            <option value="10">10 秒</option>
+            <option value="12">12 秒</option>
             <option value="15" selected>15 秒</option>
           </select>
         </label>
-        <label class="small" title="Kandinsky 6 只支持 1~5 秒；Tela 和 Raylight 支持到 15 秒">时长
-          <select id="vidSeconds">
-            <option value="3" selected>3 秒</option>
-            <option value="5">5 秒</option>
-            <option value="10">10 秒</option>
-            <option value="15">15 秒</option>
-          </select>
+        <label class="small" title="整数秒，1~15；Kandinsky 6 只支持 1~5 秒。预设模板会按选择自动填入时长">时长
+          <input type="number" id="vidSeconds" min="1" max="15" step="1" value="15" style="width:70px">
         </label>
         <label class="small" title="Raylight 采样步数：4~20。turbo LoRA 推荐 6~8，超过 8 收益很小；想试更高质量可填 12~20，耗时相应增加">Raylight 步数
           <input type="number" id="vidSteps" min="4" max="20" step="1" value="8" style="width:70px">
@@ -4083,6 +4080,18 @@ overall_soundscape: 安静的雨巷，细雨轻落在油纸伞和青石板上，
 
 non_diegetic_music: 低音量古筝，速度很慢，始终低于人声。`;
 
+const VIDEO_10S_TEMPLATE = `integrated_multimodal_description: [Shot 1] 电影感写实，东方美学。江南雨巷，一位身穿淡色汉服的少女站在青石板路上，手持油纸伞，回眸微笑看向镜头。镜头缓慢小幅推进，85mm 镜头，浅景深。细雨在柔和逆光中落下，发丝、衣料纹理和皮肤质感清晰。少女用清晰、靠前、干净而温柔的声音（S1）轻声说：<d>[Chinese] 你好，欢迎来到江南。</d> [Shot 2] 00:05.000，切到中近景，她停在檐下的小花摊旁，指尖轻触淡粉色花瓣，用同样清晰靠前的声音（S1）说：<d>[Chinese] 这些花真漂亮。</d> 镜头缓慢推进，背景行人撑伞虚化走过。
+
+overall_soundscape: 安静的雨巷，细雨轻柔地落在油纸伞和青石板上，脚步很轻，远处只有很淡的水声。
+
+non_diegetic_music: 低音量古筝，速度很慢，始终低于人声。`;
+
+const VIDEO_12S_TEMPLATE = `integrated_multimodal_description: [Shot 1] 电影感写实，东方美学。江南雨巷，一位身穿淡色汉服的少女站在青石板路上，手持油纸伞，回眸微笑看向镜头。镜头缓慢小幅推进，85mm 镜头，浅景深。细雨在柔和逆光中落下。少女用清晰、靠前、干净而温柔的声音（S1）轻声说：<d>[Chinese] 你好，欢迎来到江南。</d> [Shot 2] 00:05.000，切到中近景，她停在檐下的小花摊旁，指尖轻触淡粉色花瓣，用同样清晰靠前的声音（S1）说：<d>[Chinese] 这些花真漂亮。</d> 镜头保持缓慢推进。 [Shot 3] 00:09.000，镜头缓慢拉远，花摊摊主微笑着把花束递给她，背景行人撑伞虚化走过，整体保持安静。
+
+overall_soundscape: 安静的雨巷，细雨轻柔地落在油纸伞和青石板上，脚步很轻，远处只有很淡的水声。
+
+non_diegetic_music: 低音量古筝，速度很慢，始终低于人声。`;
+
 const VIDEO_15S_TEMPLATE = `integrated_multimodal_description: [Shot 1] 电影感写实，东方美学。江南雨巷，一位身穿淡色汉服的少女站在青石板路上，手持油纸伞，回眸微笑看向镜头。镜头缓慢小幅推进，85mm 镜头，浅景深。细雨在柔和逆光中落下，发丝、衣料纹理和皮肤质感清晰。少女用清晰、靠前、干净而温柔的声音（S1）轻声说：<d>[Chinese] 你好，欢迎来到江南。</d> [Shot 2] 00:05.000，切到中近景，她停在檐下的小花摊旁，指尖轻触淡粉色花瓣，用同样清晰靠前的声音（S1）说：<d>[Chinese] 这些花真漂亮。</d> [Shot 3] 00:10.000，镜头缓慢小幅拉远，花摊摊主微笑着把花束递给她，背景行人撑伞虚化走过，整体保持安静。
 
 overall_soundscape: 安静的雨巷，细雨轻柔地落在油纸伞和青石板上，脚步很轻，远处只有很淡的水声。
@@ -4099,7 +4108,9 @@ function fmtTime(ts){
 
 function applyVideoPreset(seconds){
   const sec = String(seconds || "15");
-  const map = {"3": VIDEO_3S_TEMPLATE, "5": VIDEO_5S_TEMPLATE, "15": VIDEO_15S_TEMPLATE};
+  const map = {"3": VIDEO_3S_TEMPLATE, "5": VIDEO_5S_TEMPLATE,
+               "10": VIDEO_10S_TEMPLATE, "12": VIDEO_12S_TEMPLATE,
+               "15": VIDEO_15S_TEMPLATE};
   const p = document.getElementById("vidPrompt");
   if(p) p.value = map[sec] || VIDEO_15S_TEMPLATE;
   const sel = document.getElementById("vidSeconds");
@@ -4287,7 +4298,7 @@ async function runVideo(){
   const base = {
     prompt,
     size: document.getElementById("vidSize").value,
-    seconds: Number(document.getElementById("vidSeconds").value),
+    seconds: Math.min(15, Math.max(1, Number(document.getElementById("vidSeconds").value) || 15)),
     steps: Math.min(20, Math.max(4, Number((document.getElementById("vidSteps") || {}).value) || 8)),
     audio: document.getElementById("vidAudio").checked ? "generate" : "none",
   };
