@@ -1097,11 +1097,17 @@ sudo update-ca-trust</pre>
 <script>
 const HOST = location.hostname;
 const COMFY_URL = `http://${HOST}:5568`;
+// 本地缓存按登录用户隔离，避免同一浏览器换用户后读到别人的提示词
+const IH_USER = (() => {
+  const el = document.getElementById("ihUser");
+  return (el && el.dataset.uid) || "anon";
+})();
+const SK = (name) => `ih:${IH_USER}:${name}`;
 const LABEL = {};
 let selected = new Set();
 let selectedInit = false;
 let loadedModel = null;
-const CMP_PARAMS_KEY = "ih_cmp_params";
+const CMP_PARAMS_KEY = SK("cmp_params");
 
 function saveCmpParams(){
   try{
@@ -1531,7 +1537,7 @@ function render(job){
 async function poll(id, models){
   if(models && models.length) fpStart("生成对比", models.map(k=>LABEL[k]||k));
   const finish = (msg) => { fpDone(msg);
-    try{ localStorage.removeItem("ih_running_job"); }catch(e){} };
+    try{ localStorage.removeItem(SK("running_job")); }catch(e){} };
   let fails = 0;
   while(true){
     let r;
@@ -1566,22 +1572,22 @@ async function poll(id, models){
 // 页面刷新/重新打开后，自动接上仍在服务端执行的对比任务
 async function resumeRunningJob(){
   let saved = null;
-  try{ saved = JSON.parse(localStorage.getItem("ih_running_job") || "null"); }catch(e){}
+  try{ saved = JSON.parse(localStorage.getItem(SK("running_job")) || "null"); }catch(e){}
   if(!saved || !saved.id) return;
   try{
     const r = await fetch(`/api/jobs/${saved.id}`, {cache:"no-store"});
-    if(!r.ok){ localStorage.removeItem("ih_running_job"); return; }
+    if(!r.ok){ localStorage.removeItem(SK("running_job")); return; }
     const job = await r.json();
     if(job.status && job.status !== "running"){
       render(job);                       // 已完成/被中断：展示结果，不再轮询
-      localStorage.removeItem("ih_running_job");
+      localStorage.removeItem(SK("running_job"));
       return;
     }
     const st = document.getElementById("status");
     if(st) st.textContent = "正在执行（刷新/切换页面不影响，自动接续）…";
     poll(saved.id, saved.models || job.models || []);
   }catch(e){
-    localStorage.removeItem("ih_running_job");
+    localStorage.removeItem(SK("running_job"));
   }
 }
 
@@ -1612,7 +1618,7 @@ document.getElementById("go").onclick = async () => {
     });
     const data = await r.json();
     if(!r.ok) throw new Error(data.detail || "提交失败");
-    try{ localStorage.setItem("ih_running_job",
+    try{ localStorage.setItem(SK("running_job"),
       JSON.stringify({id: data.job_id, models: [...selected], ts: Date.now()})); }catch(e){}
     await poll(data.job_id, [...selected]);
     document.getElementById("status").textContent = "完成";
@@ -3390,7 +3396,7 @@ function ttsToggleAuto(){
 /* ── 音色对比（左模型 / 右音色，双向过滤） ── */
 let TTS_VOICES = [], TTS_MODELS = [], CMP_MORE = false;
 const TTS_MODEL_LABELS_JS = {};
-const TTS_JOB_KEY = "ih_tts_job";
+const TTS_JOB_KEY = SK("tts_job");
 let TTS_RES = {on:false, idx:0, rows:[], outId:""};
 
 async function loadTTSVoiceLibrary(){
@@ -4066,8 +4072,8 @@ function vlibRefresh(){
   ["ttsTextCustom","ttsInstructCustom","ttsTextDesign","ttsInstructDesign","ttsRefText","ttsTextClone"].forEach(id=>{
     const el = document.getElementById(id);
     if(!el) return;
-    try{ el.value = localStorage.getItem("imagehub.tts." + id) || ""; }catch(e){}
-    el.addEventListener("input", ()=>{ try{ localStorage.setItem("imagehub.tts." + id, el.value); }catch(e){} });
+    try{ el.value = localStorage.getItem(SK("tts." + id)) || ""; }catch(e){}
+    el.addEventListener("input", ()=>{ try{ localStorage.setItem(SK("tts." + id), el.value); }catch(e){} });
   });
 })();
 
@@ -4128,8 +4134,8 @@ document.querySelectorAll(".nav a[data-page]").forEach(a=>{
 
 let VID_RUN = null;
 let VIDEO_PROMPTS = {};
-const VID_PARAMS_KEY = "ih_vid_params";
-const VID_RUN_KEY = "ih_vid_run";
+const VID_PARAMS_KEY = SK("vid_params");
+const VID_RUN_KEY = SK("vid_run");
 
 function vidSaveParams(){
   try{
@@ -4743,16 +4749,16 @@ loadSettings();
   const t = document.getElementById("cmpText");
   const l = document.getElementById("cmpLang");
   try{
-    const tv = localStorage.getItem("ih_tts_cmp_text");
+    const tv = localStorage.getItem(SK("tts_cmp_text"));
     if(t && tv && !t.value) t.value = tv;
-    const lv = localStorage.getItem("ih_tts_cmp_lang");
+    const lv = localStorage.getItem(SK("tts_cmp_lang"));
     if(l && lv) l.value = lv;
   }catch(e){}
   if(t) t.addEventListener("input", () => {
-    try{ localStorage.setItem("ih_tts_cmp_text", t.value); }catch(e){}
+    try{ localStorage.setItem(SK("tts_cmp_text"), t.value); }catch(e){}
   });
   if(l) l.addEventListener("change", () => {
-    try{ localStorage.setItem("ih_tts_cmp_lang", l.value); }catch(e){}
+    try{ localStorage.setItem(SK("tts_cmp_lang"), l.value); }catch(e){}
   });
 })();
 loadProjects();

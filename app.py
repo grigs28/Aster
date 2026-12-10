@@ -47,7 +47,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.28.2"         # ImageHub 版本号（1.26.1：Kandinsky 6 边界与回环加固）
+APP_VERSION = "1.28.3"         # ImageHub 版本号（1.26.1：Kandinsky 6 边界与回环加固）
 APP_BUILD = "2026-12-10"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -7602,10 +7602,14 @@ def index(request: Request):
     with open(os.path.join(BASE_DIR, "index.html"), encoding="utf-8") as f:
         html = f.read()
     if user:
-        chip = (f'<span class="userchip">👤 {user.get("display_name") or user.get("username")}'
+        import hashlib as _hl
+        _uid = _hl.sha256(str(user.get("id") or user.get("username") or "")
+                          .encode()).hexdigest()[:16]
+        chip = (f'<span id="ihUser" data-uid="{_uid}" style="display:none"></span>'
+                f'<span class="userchip">👤 {user.get("display_name") or user.get("username")}'
                 f' · <a href="/logout">退出</a></span>')
     else:
-        chip = ""
+        chip = '<span id="ihUser" data-uid="anon" style="display:none"></span>'
     html = html.replace("<!--USER-->", chip)
     return HTMLResponse(html, headers={
         "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
