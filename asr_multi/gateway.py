@@ -46,7 +46,7 @@ WORKERS = {
         "mod": "asr_multi.workers.qwen3_asr_worker",
         "model_dir": "/opt/models/Qwen/Qwen3-ASR-1.7B",
         "desc": "Qwen3-ASR 1.7B：30 语言 + 22 中文方言，Apache-2.0",
-        "mem": 5200, "per_card_max": 4, "available": True,
+        "mem": 8600, "per_card_max": 4, "available": True,
         "capabilities": {"streaming": False, "timestamps": False, "language_id": True},
     },
     "paraformer-zh": {
