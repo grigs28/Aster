@@ -47,7 +47,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.29.21"        # ImageHub 版本号（1.29.10：版本提醒修复）
+APP_VERSION = "1.29.22"        # ImageHub 版本号（1.29.10：版本提醒修复）
 APP_BUILD = "2026-12-10"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -4053,8 +4053,10 @@ def api_video_generations(req: VideoReq, request: Request):
                             "store": store,
                             "prompt": prompt, "size": f"{w}x{h}",
                             "seconds": req.seconds, "frames": req.frames,
-                            "steps": (req.steps if req.steps is not None
-                                      else (6 if vmodel == "tela" else None)),
+                            # Tela 引擎固定 6 步（wrapper 未暴露 steps），
+                            # 不能把请求里的 steps 当成实际值记录
+                            "steps": (6 if vmodel == "tela"
+                                      else req.steps),
                             "audio": audio, "seed": req.seed,
                             "owner": _video_owner(req.apikey, request),
                             "created": time.time()}
