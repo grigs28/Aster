@@ -1,5 +1,8 @@
 ImageHub
 
+2026-12-10  v1.29.17 视频等 TTS 使用排队超时设置：
+- _tts_release_for_image 的在途 TTS 等待从硬编码 60s 改为 queue_timeout（默认 600s）；
+- 视频不会再因为 TTS 还有几条在跑而直接失败，会保持排队等待。
 2026-12-10  v1.29.16 修复队列芯片不更新：
 - refreshStatus 遍历了所有 .card，视频引擎卡片没有 .dot 导致异常，后面的队列芯片代码没执行；
 - 改为只遍历 #models .card，并对 dot/txt 做空值保护。

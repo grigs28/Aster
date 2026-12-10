@@ -47,7 +47,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.29.16"        # ImageHub 版本号（1.29.10：版本提醒修复）
+APP_VERSION = "1.29.17"        # ImageHub 版本号（1.29.10：版本提醒修复）
 APP_BUILD = "2026-12-10"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -2038,7 +2038,8 @@ def _tts_release_for_image(timeout=900):
             # 网关靠 busy 就能挡住 TTS，不需要长窗口白等；若网关还有真实在途生成，
             # 等它跑完（上限 60s），超时则放弃本次图像请求，绝不在 TTS 生成中强卸。
             _gateway_drain(5)
-            gw_deadline = time.time() + 60
+            # 与排队超时共用同一个设置，避免视频等 TTS 只有 60s
+            gw_deadline = time.time() + _queue_timeout()
             while not _gateway_idle():
                 if time.time() > gw_deadline:
                     raise RuntimeError("等待 TTS 在途生成结束超时")
