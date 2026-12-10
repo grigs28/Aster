@@ -28,7 +28,8 @@
 | moss-vg | 17G | 实测 15.3G |
 | voxcpm2 | 9G | 实测 5.4~6.0G，2 个/卡 |
 
-加载前按此值检查空闲显存，不足则卸载其他模型。
+加载前先无条件让图像后端让路（跨域互斥，见 §3.1），再按 `WORKER_MEM`（单 worker 实测占用）
+按卡聚合计检查空闲显存，不足时最多等 120s。
 
 ## 3. 请求调度（与 ImageHub 同一 queue_sched）
 
@@ -49,7 +50,7 @@
   在 worker 锁里排队的请求），优先选空闲（active=0）的已加载 worker；全忙选 active 最少、
   平票轮询。避免新请求塞进正在跑长任务的 worker，而其它 worker 空转
 - **hot 只读内存**：`hot_fn` 返回网关内存态 `_resident["model"]`，不做网络探测；
-  加载成功/卸载时更新，网关重启后靠 `_service_ready` 二次检查自愈
+  加载成功/卸载时更新；快照为空时由后台 `_reconcile_loop` 每 2s 扫 worker 健康校正
 
 参数直接读 ImageHub `settings.json`：
 
@@ -105,10 +106,10 @@ curl -s -H "X-Api-Key: $KEY" http://192.168.0.70:5576/api/queue
 
 ## 4. 语音设计兜底：进队列之前归一化目标
 
-设计接口 `/api/voices/design` 只支持 `cosyvoice3` 和 `moss-vg`（白名单）。
+设计接口 `/api/voices/design` 支持以下模型（白名单，与代码一致）：
 
 ```python
-DESIGN_CAPABLE = {"cosyvoice3", "moss-vg"}
+DESIGN_CAPABLE = {"cosyvoice3", "moss-vg", "qwen3-tts", "breeze-tts", "voxcpm2"}
 ```
 
 **目标归一化发生在 `submit` 拿票之前**：
@@ -116,8 +117,8 @@ DESIGN_CAPABLE = {"cosyvoice3", "moss-vg"}
 | 外部请求 | 归一化后的调度目标 |
 |---|---|
 | speak，model=X | X |
-| design，model=cosyvoice3 / moss-vg | 自己（失败后可兜底到另一个设计模型，重新拿票） |
-| design，model=indextts2 / moss | **直接 = `tts_fallback`**（不加载自身） |
+| design，model∈DESIGN_CAPABLE | 自己（失败后可兜底到另一个设计模型，重新拿票） |
+| design，model∉DESIGN_CAPABLE（indextts2 / indextts2-5 / fish-s2-pro / gpt-sovits / moss 系列） | **直接 = `tts_fallback`**（不加载自身） |
 
 效果：
 

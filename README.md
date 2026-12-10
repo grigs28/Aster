@@ -587,7 +587,7 @@ curl --cacert /etc/imagehub/tls/imagehub.crt \
 | `response_format` | `url`（相对路径）或 `b64_json` |
 | `only_loaded` | `true` 时只用当前已加载模型，不触发加载（未加载返回 409/503） |
 | `seed` | 随机种子，默认 42 |
-| `backend` | `comfyui`（默认，或全局设置）/ `direct`（直连 diffusers） |
+| `backend` | `direct`（默认，或全局设置）/ `comfyui`（ComfyUI） |
 
 `model: "auto"`：优先用当前已加载的模型；没有则回落到 `qwen`。
 
