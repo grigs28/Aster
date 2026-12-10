@@ -1,5 +1,11 @@
 ImageHub
 
+2026-12-11  v1.29.44 跨域互斥改为无条件释放图像后端：
+- TTS _service_ready 原先只在“显存不足”时请 BFF 释放图像后端，显存够时
+  理论上可与图像共卡；改为等图像空闲后无条件释放；
+- ASR _ensure_image_free 去掉“无存活 worker”“显存已够”两道早退，加载前
+  一律 等图像空闲→请 BFF 释放→等显存；
+- 更正 docs/ImageHub调用说明：ASR 与 IMG/TTS 互斥、不共卡（旧文写“可共卡”）。
 2026-12-11  v1.29.43 TTS 双卡同时加载：
 - _pool 的 worker 顺序是先 GPU0 全部、再 GPU1 全部；LOAD_PARALLEL=2 时前两个
   任务都落在 GPU0，第二个等同卡锁，GPU1 要等 GPU0 加载完才开始，切换后看着

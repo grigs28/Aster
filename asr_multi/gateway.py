@@ -210,7 +210,8 @@ def _ensure_image_free(model, pool, wait_s=300):
 
     图像（ComfyUI/直连）常驻时会把卡占满，`_start` 的显存检查会拒绝启动
     （实测 qwen3-asr 5752 CUDA OOM，GPU0 只剩 4MB，只有 GPU1 的 2 个 worker
-    起来）。与 TTS 网关同一流程：先等图像空闲，再在显存不足时请 BFF 释放。
+    起来）。跨域互斥：无论显存是否充足，都先等图像空闲并请 BFF 释放，
+    不再以“显存不足”作为释放条件。
     """
     info = WORKERS[model]
     need = {}
@@ -225,15 +226,13 @@ def _ensure_image_free(model, pool, wait_s=300):
                 return False
         return True
 
-    if ok():
-        return
     # 容量守卫：需求本身放不下时直接失败，不做无意义的驱逐
     for g, n in need.items():
         total = _gpu_total(g)
         if total is not None and n > total:
             print(f"[sched] {model} GPU{g} 需求 {n}MB 超过总显存 {total}MB", flush=True)
             return
-    # 只在明确观察到图像空闲后才请求释放；一直忙则不驱逐（加载会失败，交给 503）
+    # 等图像空闲后再释放，避免打断在途图像；一直忙则放弃（加载交给 503）
     image_idle = False
     deadline = time.time() + wait_s
     while time.time() < deadline:
@@ -605,11 +604,9 @@ def _ensure(model):
             return False
         if not _switch_to(model):
             return False
-        # 图像后端可能常驻占满目标卡：冷加载前先让它让路，否则 worker 起不来。
-        # 只在池中没有任何存活 worker 时做显存门控：已有 worker 常驻时，
-        # 整池满额显存永远凑不齐，逐请求等待会把并发请求串行拖成 90s 一条。
-        if not _alive_workers(model):
-            _ensure_image_free(model, pool)
+        # 跨域互斥：加载前无条件让图像后端让路（等空闲→释放）。
+        # 池已就绪的请求在上面的快速路径已返回，这里只在需要加载 worker 时执行。
+        _ensure_image_free(model, pool)
 
         def load_one(w):
             with _gpu_load_lock(w["gpus"][0]):

@@ -482,24 +482,17 @@ def _service_ready(model):
                             and _resident["model"] == other)):
                     _unload_model(other, hard=True)
             _resident["model"] = None
-            release_needed = False
             for cg, nd in checks:
-                free = _free_mem_for(cg)
-                if free is None:
-                    return False             # 显存未知，不清 GPU
                 total = _gpu_total(cg[0])
                 if total is not None and nd > total:
                     # 需求本身超出单卡容量（如 worker 数配多了）：直接失败，不驱逐图像后端
                     return False
-                if free < nd:
-                    release_needed = True
-            if release_needed:
-                # 显存不足多半是图像后端（ComfyUI/直连）常驻占着：
-                # 让 BFF 停掉它（与 img→tts 方向对称），再等显存
-                print(f"[sched] {model} 显存不足 need={[nd for _g, nd in checks]} "
-                      f"free={[_free_mem_for(cg) for cg, _ in checks]} -> 请求 BFF 释放图像后端",
-                      flush=True)
-                _bff_release_image_backends()
+            # 跨域互斥：TTS 加载前必须让图像后端让路，不再以“显存是否不足”为条件。
+            # 到这里时已经等过图像空闲（上面的 _bff_image_busy 循环），释放不会打断在途图像。
+            print(f"[sched] {model} 请求 BFF 释放图像后端 "
+                  f"need={[nd for _g, nd in checks]} "
+                  f"free={[_free_mem_for(cg) for cg, _ in checks]}", flush=True)
+            _bff_release_image_backends()
             if not _alive_workers(model):
                 # 目标完全无 worker：清残留后等显存再全新加载（总等待上限 120s）
                 _unload_model(model, hard=True)
