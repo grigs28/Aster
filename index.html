@@ -965,7 +965,7 @@ client = httpx.Client(verify="imagehub.crt")</pre>
       <label class="small" title="IMG/TTS/ASR 三类共用：等待票总数超过该值直接返回 429">排队上限<input type="number" id="setQueueLimit" min="1" max="2000" step="10" style="width:90px"></label>
       <label class="small" title="单个请求在队列中的最长等待时间，超时返回 504">排队超时(秒)<input type="number" id="setQueueTimeout" min="1" max="86400" step="10" style="width:90px"></label>
       <label class="small" title="模型切换前的防抖窗口，合并短时间内的连续切换请求，避免来回加载">切换防抖(ms)<input type="number" id="setDebounce" min="200" max="500" step="50" style="width:90px"></label>
-      <label class="small" title="视频任务最长生成时间；Raylight 15 秒 8 步约 23 分钟，建议 3600">视频超时(秒)<input type="number" id="setVidTimeout" min="60" max="7200" step="60" style="width:100px"></label>
+      <label class="small" title="视频任务最长生成时间；0=不限。Raylight 15 秒 8 步约 23 分钟，20 步约 45~55 分钟">视频超时(秒)<input type="number" id="setVidTimeout" min="0" max="7200" step="60" style="width:100px" placeholder="0=不限"></label>
       <label class="small" title="ASR 无请求超过该时间自动卸载，给 TTS/IMG 让路；0=常驻不自动卸载">ASR 空闲 TTL(秒)<input type="number" id="setAsrTtl" min="0" max="86400" step="30" style="width:90px"></label>
     </div>
     <div class="row" style="margin-top:16px;display:flex;align-items:center;gap:10px;flex-wrap:wrap">
@@ -2099,7 +2099,7 @@ async function loadSettings(){
     document.getElementById("setQueueTimeout").value = d.queue_timeout || 600;
     document.getElementById("setDebounce").value = d.switch_debounce_ms ?? 300;
     document.getElementById("setAsrTtl").value = d.asr_idle_ttl_s ?? 300;
-    document.getElementById("setVidTimeout").value = d.video_timeout_s || 3600;
+    document.getElementById("setVidTimeout").value = (d.video_timeout_s ?? 0);
     renderModelTable(d);
     loadGpuSched(d);
 
@@ -2596,7 +2596,7 @@ async function saveSettings(){
     queue_timeout: parseInt(document.getElementById("setQueueTimeout").value) || 600,
     switch_debounce_ms: parseInt(document.getElementById("setDebounce").value) || 0,
     asr_idle_ttl_s: (() => { const v = parseInt(document.getElementById("setAsrTtl").value); return Number.isFinite(v) ? Math.max(0, v) : 300; })(),
-    video_timeout_s: (() => { const v = parseInt(document.getElementById("setVidTimeout").value); return Number.isFinite(v) ? Math.max(60, Math.min(7200, v)) : 3600; })(),
+    video_timeout_s: (() => { const v = parseInt(document.getElementById("setVidTimeout").value); return Number.isFinite(v) ? Math.max(0, Math.min(7200, v)) : 0; })(),
     model_concurrency: modelConcurrency,
     vid_tela_instances: (() => {
       const v = parseInt((document.getElementById("vidInstances") || {}).value);
