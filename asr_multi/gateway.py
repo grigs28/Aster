@@ -569,8 +569,11 @@ def _ensure(model):
             return False
         if not _switch_to(model):
             return False
-        # 图像后端可能常驻占满目标卡：先让它让路，否则 worker 起不来（OOM）
-        _ensure_image_free(model, pool)
+        # 图像后端可能常驻占满目标卡：冷加载前先让它让路，否则 worker 起不来。
+        # 只在池中没有任何存活 worker 时做显存门控：已有 worker 常驻时，
+        # 整池满额显存永远凑不齐，逐请求等待会把并发请求串行拖成 90s 一条。
+        if not _alive_workers(model):
+            _ensure_image_free(model, pool)
 
         def load_one(w):
             with _gpu_load_lock(w["gpus"][0]):
