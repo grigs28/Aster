@@ -1,5 +1,10 @@
 ImageHub
 
+2026-12-10  v1.29.41 混组双模型分卡驻留（试验）：
+- _service_ready 卸载其它模型时只看 GPU 冲突（_gpu_conflict），分卡部署的
+  两个模型可以同时驻留，切换不再整池重载；
+- 配置：breeze-tts 只挂 GPU0（2 worker），indextts2 只挂 GPU1（2 worker）；
+- 代价：每模型并发从 4 降到 2；跨域图像/视频仍整池卸载，互斥不变。
 2026-12-10  v1.29.40 空闲判断补严格校验：
 - BFF _gateway_unload_all 与 ASR _unload_tts 的健康门控原先在 payload
   缺字段/类型异常时会被当成“空闲”而跳过卸载（fail-open，可能漏停占显存的

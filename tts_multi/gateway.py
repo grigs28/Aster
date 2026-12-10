@@ -382,6 +382,22 @@ def _bff_release_image_backends():
         pass
 
 
+def _model_gpus(model):
+    """模型池实际使用的 GPU 集合；空/未知返回空集。"""
+    try:
+        return {int(g) for w in _pool(model) for g in (w.get("gpus") or [])}
+    except Exception:
+        return set()
+
+
+def _gpu_conflict(a, b):
+    """两个模型是否会在同一张卡上冲突；任一 GPU 集合未知时按冲突处理。"""
+    ga, gb = _model_gpus(a), _model_gpus(b)
+    if not ga or not gb:
+        return True
+    return bool(ga & gb)
+
+
 def _wait_pool_loaded(model, cap=120):
     """部分就绪且整池仍在加载时，最多等 cap 秒到加载结束再派活。
 
@@ -449,7 +465,7 @@ def _service_ready(model):
                 # 网关仍需先卸载自己的其他模型（否则与 BFF 加载互相挤爆显存）；
                 # 但不等显存 gate——ComfyUI 的占用只有 BFF 能释放，等了会死锁。
                 for other in WORKERS:
-                    if other != model and (
+                    if other != model and _gpu_conflict(model, other) and (
                             _alive_workers(other)
                             or (other in BFF_MANAGED
                                 and _resident["model"] == other)):
@@ -476,7 +492,7 @@ def _service_ready(model):
                 if _free_mem_for(cg) is None:
                     return False             # 显存未知，不清 GPU
             for other in WORKERS:
-                if other != model and (
+                if other != model and _gpu_conflict(model, other) and (
                         _alive_workers(other)
                         or (other in BFF_MANAGED
                             and _resident["model"] == other)):
