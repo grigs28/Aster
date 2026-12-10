@@ -47,7 +47,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.27.7"         # ImageHub 版本号（1.26.1：Kandinsky 6 边界与回环加固）
+APP_VERSION = "1.28.0"         # ImageHub 版本号（1.26.1：Kandinsky 6 边界与回环加固）
 APP_BUILD = "2026-12-10"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -235,7 +235,8 @@ _DEF_SETTINGS = {"backend": "direct", "gate": False, "clocks": False,
                  "tts_fallback": "", "img_fallback": "",
                  "api_store": {"image": True, "video": True, "voice": True,
                                "asr": True},
-                 "api_temp_ttl_h": 24, "asr_ttl_h": 168}
+                 "api_temp_ttl_h": 24, "asr_ttl_h": 168,
+                 "vid_tela_instances": 1}
 
 TTS_MULTI_MODELS = ("cosyvoice3", "indextts2", "indextts2-5", "breeze-tts",
                     "fish-s2-pro", "gpt-sovits", "moss", "moss15",
@@ -877,6 +878,16 @@ SERVICES = {
         "cmd": [os.path.join(BASE_DIR, "tools", "tela_h3v.sh")],
         "health_path": "/health", "api": "tela",
         "container": "imagehub-h3v",
+        "needs": ["/opt/tela-models/diffusion_models/minimax-h3-fl2va-int4.safetensors",
+                  "/opt/tela-models/text_encoders/qwen3vl_32b_minimax_h3_int4.safetensors",
+                  "/opt/tela-models/vae/minimax_h3_video_vae_int8_convrot.safetensors",
+                  "/opt/tela-models/vae/minimax_h3_audio_vae_fp32.safetensors"],
+    },
+    "h3v2": {
+        "port": 5575, "cwd": BASE_DIR,
+        "cmd": [os.path.join(BASE_DIR, "tools", "tela_h3v2.sh")],
+        "health_path": "/health", "api": "tela",
+        "container": "imagehub-h3v2",
         "needs": ["/opt/tela-models/diffusion_models/minimax-h3-fl2va-int4.safetensors",
                   "/opt/tela-models/text_encoders/qwen3vl_32b_minimax_h3_int4.safetensors",
                   "/opt/tela-models/vae/minimax_h3_video_vae_int8_convrot.safetensors",
@@ -2141,9 +2152,16 @@ def start_service(svc_key, timeout=600):
     env = os.environ.copy()
     env.update({k: str(v) for k, v in svc.get("env", {}).items()})
     _img_gpus = (_settings.get("img_models", {}).get(svc_key) or {}).get("gpus")
-    if svc_key in ("h3t", "h3v"):
-        # Tela 容器按单卡运行，GPU 由设置页决定；未配置时用默认卡
-        if _img_gpus:
+    if svc_key in ("h3t", "h3v", "h3v2"):
+        # Tela 容器按单卡运行，GPU 由设置页决定；h3v2 用另一张 0/1 卡
+        if svc_key == "h3v2":
+            if _img_gpus and len(_img_gpus) >= 2:
+                env["TELA_GPU"] = str(_img_gpus[1])
+            elif _img_gpus:
+                env["TELA_GPU"] = "0" if int(_img_gpus[0]) == 1 else "1"
+            else:
+                env["TELA_GPU"] = "0"
+        elif _img_gpus:
             env["TELA_GPU"] = str(_img_gpus[0])
         else:
             env["TELA_GPU"] = "1" if svc_key in ("h3t", "h3v") else "0"
@@ -2789,6 +2807,9 @@ def _target_concurrency(target):
     if target == "tts":
         # TTS 并发 = 当前配置下最大的总实例数（卡数 × 每卡 worker）
         return max(1, _tts_total_workers(), len(TTS_WORKERS))
+    if target == "direct:h3v":
+        # Tela 池：1 或 2 个实例，每实例独占一张卡
+        return _tela_pool_size()
     if target.startswith("comfy:") or target.startswith("direct:"):
         # 直连 pipeline 不是线程安全的、ComfyUI 全局串行，均固定 1
         return 1
@@ -3617,9 +3638,48 @@ def _video_worker(job_id, req):
     return _video_worker_http(job_id, req, "h3v")
 
 
+def _tela_pool_size():
+    try:
+        n = int(_settings.get("vid_tela_instances") or 1)
+    except (TypeError, ValueError):
+        n = 1
+    return max(1, min(2, n))
+
+
+def _tela_pool_services():
+    return ["h3v", "h3v2"][:_tela_pool_size()]
+
+
+_tela_pool_lock = threading.Condition()
+_tela_pool_active = {}
+
+
+def _tela_pool_acquire(timeout=1800):
+    """按 TTS 的「谁空谁接」思路，在 Tela 池里占一个空闲实例。"""
+    deadline = time.time() + timeout
+    with _tela_pool_lock:
+        while True:
+            for svc in _tela_pool_services():
+                if _tela_pool_active.get(svc, 0) == 0:
+                    _tela_pool_active[svc] = 1
+                    return svc
+            left = deadline - time.time()
+            if left <= 0:
+                raise RuntimeError("等待 Tela 实例超时")
+            _tela_pool_lock.wait(min(left, 2))
+
+
+def _tela_pool_release(svc):
+    with _tela_pool_lock:
+        _tela_pool_active[svc] = max(0, _tela_pool_active.get(svc, 0) - 1)
+        _tela_pool_lock.notify_all()
+
+
 def _video_worker_http(job_id, req, svc_key):
     """Tela / Kandinsky 共用的异步 HTTP 视频接口。"""
     t0 = time.time()
+    pool_slot = None
+    pool_counted = False
     try:
         if not _model_enabled(svc_key):
             raise RuntimeError(f"模型 {svc_key} 已禁用")
@@ -3628,14 +3688,29 @@ def _video_worker_http(job_id, req, svc_key):
         with _admit(_target_for(svc_key, "direct")):
             with _image_session():
                 _stop_comfy()
-                acquire_model(svc_key)
+                if svc_key == "h3v":
+                    # Tela 池：每个实例独占一张卡；整机只保留池内服务
+                    pool_slot = _tela_pool_acquire()
+                    work_svc = pool_slot
+                    keep = set(_tela_pool_services()) | {work_svc}
+                    for k in SERVICES:
+                        if k not in keep:
+                            stop_service(k)
+                    start_service(work_svc)
+                    with _cond:
+                        _state["loaded"] = "h3v"
+                        _state["active"] += 1
+                    pool_counted = True
+                else:
+                    work_svc = svc_key
+                    acquire_model(work_svc)
                 try:
-                    port = SERVICES[svc_key]["port"]
+                    port = SERVICES[work_svc]["port"]
                     hdr = ({"X-K6-Token": SERVICES["k6"]["env"]["K6_TOKEN"]}
-                           if svc_key == "k6" else None)
+                           if work_svc == "k6" else None)
                     payload = {"prompt": req.prompt, "size": req.size,
                                "audio": req.audio}
-                    if svc_key == "k6":
+                    if work_svc == "k6":
                         payload["seconds"] = float(req.seconds)
                     elif req.frames:
                         payload["frames"] = int(req.frames)
@@ -3698,7 +3773,14 @@ def _video_worker_http(job_id, req, svc_key):
                         if job:
                             _video_write_meta(job)
                 finally:
-                    release_model()
+                    if pool_slot:
+                        if pool_counted:
+                            with _cond:
+                                _state["active"] = max(0, _state["active"] - 1)
+                                _cond.notify_all()
+                        _tela_pool_release(pool_slot)
+                    else:
+                        release_model()
     except Exception as e:
         logger.exception("视频任务失败: %s", job_id)
         _video_set(job_id, status="failed", error=str(e)[:500],
@@ -4881,6 +4963,7 @@ class SettingsReq(BaseModel):
     img_fallback: Optional[str] = None
     api_store: Optional[dict] = None
     api_temp_ttl_h: Optional[int] = None
+    vid_tela_instances: Optional[int] = None
 
 
 @app.get("/api/settings")
@@ -4961,6 +5044,8 @@ def api_set_settings(req: SettingsReq, request: Request):
         _settings["api_store"] = cur
     if req.api_temp_ttl_h is not None:
         _settings["api_temp_ttl_h"] = max(1, min(720, int(req.api_temp_ttl_h)))
+    if req.vid_tela_instances is not None:
+        _settings["vid_tela_instances"] = max(1, min(2, int(req.vid_tela_instances)))
     _save_settings()
     _schedule_thread_limit()
     if new_specs != TTS_WORKERS:

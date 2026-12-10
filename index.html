@@ -2267,7 +2267,14 @@ function renderModelTable(d){
   html += `<tr><td colspan="${gpuIdxs.length + 9}" style="border-top:2px solid #3a4560;padding:0"></td></tr>`;
   // ===== VID 运行（Docker 视频引擎）=====
   html += `<tr style="background:#1a2233"><td colspan="${gpuIdxs.length + 9}" style="padding:6px 10px;font-weight:600">VID 运行
-    <span data-tip="视频引擎的 GPU 由这里决定，保存后下次启动容器生效。Tela 单卡只能选 1 张；Raylight 双卡单实例必须选正好 2 张（偶数）。两者 worker 固定 1、并发 1：Raylight 一个进程同时占两张卡。与 IMG/TTS/ASR 四类互斥。" style="font-weight:400;color:#a9b3c6;font-size:13px;margin-left:8px;cursor:help">ⓘ 说明</span></td></tr>`;
+    <span data-tip="视频引擎的 GPU 由这里决定，保存后下次启动容器生效。Tela 可开 1 或 2 个实例（每实例独占一张卡）；Raylight 双卡单实例必须选正好 2 张。两者 worker 固定 1：Raylight 一个进程同时占两张卡。与 IMG/TTS/ASR 四类互斥。" style="font-weight:400;color:#a9b3c6;font-size:13px;margin-left:8px;cursor:help">ⓘ 说明</span>
+    <span style="float:right;font-weight:400;color:#a9b3c6;font-size:13px">
+      Tela 实例：
+      <select id="vidInstances" title="1=单卡顺序出片；2=GPU0 和 GPU1 各一个实例，批量出片接近 2×，仅 VID 类内部并行" style="background:#12151d;color:#e6e9ef;border:1px solid #2a3040;border-radius:6px;padding:2px 6px">
+        <option value="1" ${(d.vid_tela_instances || 1) === 1 ? "selected" : ""}>1（单卡）</option>
+        <option value="2" ${(d.vid_tela_instances || 1) === 2 ? "selected" : ""}>2（双卡并行）</option>
+      </select>
+    </span></td></tr>`;
   const vidRows = [
     ["h3v", "Tela FL2VA", 1, "Tela 视频（INT4）：单卡，只能选 1 张；worker 固定 1。"],
     ["h3ray", "Raylight", 2, "Raylight 双卡 USP：必须选正好 2 张卡（偶数）；一个进程占两张卡，worker 固定 1。"],
@@ -2519,6 +2526,10 @@ async function saveSettings(){
     switch_debounce_ms: parseInt(document.getElementById("setDebounce").value) || 0,
     asr_idle_ttl_s: (() => { const v = parseInt(document.getElementById("setAsrTtl").value); return Number.isFinite(v) ? Math.max(0, v) : 300; })(),
     model_concurrency: modelConcurrency,
+    vid_tela_instances: (() => {
+      const v = parseInt((document.getElementById("vidInstances") || {}).value);
+      return v === 2 ? 2 : 1;
+    })(),
     model_enabled: (() => {
       const me = Object.assign({}, (window._loadedSettings || {}).model_enabled || {});
       document.querySelectorAll("#modelTable tbody tr[data-grp='img']").forEach(tr => {
