@@ -580,7 +580,9 @@
     </div>
 
     <div style="margin-top:16px">
-      <h2 style="font-size:17px">提示词</h2>
+      <h2 style="font-size:17px;display:flex;align-items:center;gap:10px">提示词
+        <button class="mini" style="font-size:14px" onclick="copyVideoPrompt()" title="复制当前提示词">复制</button>
+      </h2>
       <textarea id="vidPrompt" rows="4" placeholder="描述画面、人物、动作、台词和环境声；例如：A woman in a warm cafe looks at the camera and says: Welcome to our bookstore cafe."></textarea>
       <div class="row" style="margin-top:10px;gap:14px;flex-wrap:wrap;align-items:flex-end">
         <label class="small" title="输出分辨率，最小 480×480；Kandinsky 6 要求宽高为 16 的倍数且不超过 1024">尺寸
@@ -4067,6 +4069,29 @@ document.querySelectorAll(".nav a[data-page]").forEach(a=>{
 })();
 
 let VID_RUN = null;
+let VIDEO_PROMPTS = {};
+
+async function copyText(text, okMsg){
+  const t = String(text || "");
+  if(!t.trim()){ showToast("没有可复制的内容", "err"); return; }
+  try{
+    await navigator.clipboard.writeText(t);
+    showToast(okMsg || "已复制", "ok");
+  }catch(e){
+    const ta = document.createElement("textarea");
+    ta.value = t; ta.style.position = "fixed"; ta.style.opacity = "0";
+    document.body.appendChild(ta); ta.select();
+    try{ document.execCommand("copy"); showToast(okMsg || "已复制", "ok"); }
+    catch(_){ showToast("复制失败", "err"); }
+    ta.remove();
+  }
+}
+function copyVideoPrompt(){
+  copyText((document.getElementById("vidPrompt") || {}).value, "提示词已复制");
+}
+function videolibCopyPrompt(id){
+  copyText(VIDEO_PROMPTS[id], "提示词已复制");
+}
 
 const VIDEO_3S_TEMPLATE = `integrated_multimodal_description: [Shot 1] 电影感写实，东方美学，中近景，一位身穿淡色汉服的少女站在江南雨巷，手持油纸伞，看向镜头，用清晰、靠前、干净而温柔的声音（S1）说：<d>[Chinese] 你好，欢迎来到江南。</d> 镜头缓慢小幅推进，85mm 镜头，浅景深，细雨在柔和逆光中落下，发丝和衣料纹理清晰。
 
@@ -4140,6 +4165,8 @@ async function loadVideoLibrary(){
       grid.innerHTML = `<div class="sub" style="padding:20px">还没有视频，先去「视频」生成一条。</div>`;
       return;
     }
+    VIDEO_PROMPTS = {};
+    vids.forEach(v => { VIDEO_PROMPTS[v.id] = v.prompt || ""; });
     grid.innerHTML = vids.map(v => `
       <div class="panel" style="margin:0;padding:10px;display:flex;flex-direction:column;gap:8px;min-width:0">
         <div style="display:flex;gap:8px;align-items:flex-start">
@@ -4151,6 +4178,7 @@ async function loadVideoLibrary(){
         <details>
           <summary class="sub" style="cursor:pointer">提示词</summary>
           <div class="sub" style="margin-top:6px;white-space:pre-wrap;line-height:1.55;max-height:180px;overflow:auto">${esc(v.prompt || "历史视频")}</div>
+          <button class="mini" style="margin-top:6px" onclick="videolibCopyPrompt('${esc(v.id)}')">复制提示词</button>
         </details>
         <div class="sub" style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
           <span class="tag" title="生成引擎">${esc(VID_MODEL_NAMES[v.model] || v.model || "tela")}</span>
