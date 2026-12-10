@@ -1372,8 +1372,16 @@ async function refreshStatus(){
       const extra = (ttsText + vidText).replace(/^ · /, "");
       qc.textContent = extra ? "队列：" + extra : "队列：空闲";
     }else if(cur){
-      const prepText = resv > 0 ? `准备中 ${resv}` : "准备中";
-      qc.textContent = `队列：${cur} ${prep ? prepText : "运行中"} ${running}/${waiting}${ttsText}${vidText}`;
+      if(prep){
+        // 等待资源时把 TTS 等已在进行的状态放在前面
+        const parts = [];
+        if(ttsText) parts.push(ttsText.replace(/^ · /, ""));
+        parts.push(`${cur} 准备中 ${resv > 0 ? resv : running}`);
+        if(vidText) parts.push(vidText.replace(/^ · /, ""));
+        qc.textContent = "队列：" + parts.join(" · ");
+      }else{
+        qc.textContent = `队列：${cur} 运行中 ${running}/${waiting}${ttsText}${vidText}`;
+      }
     }else{
       qc.textContent = `队列：空闲 · 等待 ${waiting}${ttsText}${vidText}`;
     }

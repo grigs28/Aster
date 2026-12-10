@@ -1,5 +1,7 @@
 ImageHub
 
+2026-12-10  v1.29.21 队列芯片顺序：
+- 视频等待资源时，把「TTS 运行 x/y」放在最前面，再接「direct:h3ray 准备中 N」。
 2026-12-10  v1.29.20 预留态可观测：
 - /api/status 的 queue.targets 增加 reserved：拿到票但 waiting/starting 的视频任务数；
 - 队列芯片显示「准备中 N」而不是「运行中」，加载完成后才转为运行中。
