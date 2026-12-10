@@ -47,7 +47,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.29.17"        # ImageHub 版本号（1.29.10：版本提醒修复）
+APP_VERSION = "1.29.18"        # ImageHub 版本号（1.29.10：版本提醒修复）
 APP_BUILD = "2026-12-10"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -1975,8 +1975,18 @@ def _gateway_idle(timeout=10):
         fresh = True                       # 旧格式仅有总数：保守按忙
     if fresh:
         return False
+    # 关键：只看“当前驻留模型(hot)”上的 active。
+    # 网关可能已 admit 了另一个模型、但它在等图像（active>0 属于非 hot），
+    # 这时不能拿总 worker 数当忙，否则和网关的 busy 判断互相等待直到超时。
+    hot = d.get("hot")
+    tg = d.get("targets") or {}
+    if hot:
+        try:
+            return int((tg.get(hot) or {}).get("active") or 0) == 0
+        except (TypeError, ValueError):
+            return False
     workers = int(sum((h.get("workers") or {}).values()))
-    return workers == 0                    # 全在等图像：视为空闲
+    return workers == 0                    # 无 hot：全在等图像则空闲
 
 
 def _gateway_unload_all():
