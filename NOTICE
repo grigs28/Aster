@@ -1,5 +1,9 @@
 ImageHub
 
+2026-12-10  v1.29.38 补上 TTS→ASR 方向的空转卸载：
+- TTS 网关每次冷加载模型都会调 ASR /api/unload，用户频繁切模型时日志里
+  持续出现“卸载”；先查 ASR /api/models，无 loaded/running 跳过，查询失败
+  仍按原逻辑调用。
 2026-12-10  v1.29.37 消除跨域卸载日志噪音：
 - BFF 每次进图像/TTS 资源路径都调 ASR 网关 /api/unload：先查 /api/models，
   无 loaded/running 直接跳过；查询失败仍照原逻辑卸载；

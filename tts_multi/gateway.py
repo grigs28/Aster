@@ -861,7 +861,20 @@ def _start(model, w):
 
 
 def _unload_asr():
-    """TTS 加载前释放 ASR；ASR 有活动任务时它会返回 409，不强行卸载。"""
+    """TTS 加载前释放 ASR；ASR 有活动任务时它会返回 409，不强行卸载。
+
+    ASR 明确空闲（无 loaded/running）时直接跳过，避免每次冷加载都在
+    网关日志里打一条 /api/unload。状态查不到时仍按原逻辑调用。
+    """
+    try:
+        d = requests.get(ASR_GATEWAY_URL + "/api/models", timeout=5).json()
+        models = d.get("models") or {}
+        if models and not any(
+                int(m.get("running") or 0) or int(m.get("loaded") or 0)
+                for m in models.values() if isinstance(m, dict)):
+            return
+    except Exception:
+        pass
     try:
         requests.post(ASR_GATEWAY_URL + "/api/unload", json={},
                           headers={"X-Api-Key": ASR_GATEWAY_KEY}, timeout=30)
