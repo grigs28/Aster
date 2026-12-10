@@ -1278,6 +1278,15 @@ async function refreshStatus(){
     const waiting = q.waiting || 0;
     const tg = q.targets || {};
     const running = ((tg[cur] || {}).active) || 0;
+    // VID 队列摘要：Tela / Raylight / Kandinsky 同属 VID 类
+    const VID_NAMES = {h3v: "Tela", h3ray: "Raylight", k6: "Kandinsky6"};
+    const vidTg = Object.entries(tg).filter(([k]) => /^direct:(h3v|h3ray|k6)$/.test(k));
+    const vAct = vidTg.reduce((s, [, v]) => s + (v.active || 0), 0);
+    const vWait = vidTg.reduce((s, [, v]) => s + (v.waiting || 0), 0);
+    const vName = vidTg.map(([k]) => VID_NAMES[k.split(":")[1]]).filter(Boolean).join("+");
+    const curIsVid = /^direct:(h3v|h3ray|k6)$/.test(cur || "");
+    const vidText = (!curIsVid && (vAct || vWait))
+      ? ` · VID ${vName} ${vAct}/${vWait}` : "";
     // TTS 网关队列摘要：hot 为空表示未加载，active 实为「等图像」的排队
     const tq = st.tts_queue || null;
     let ttsText = "";
@@ -1295,11 +1304,12 @@ async function refreshStatus(){
       }
     }
     if(!waiting && !cur){
-      qc.textContent = ttsText ? "队列：" + ttsText.replace(/^ · /, "") : "队列：空闲";
+      const extra = (ttsText + vidText).replace(/^ · /, "");
+      qc.textContent = extra ? "队列：" + extra : "队列：空闲";
     }else if(cur){
-      qc.textContent = `队列：${cur} 运行中 ${running}/${waiting}${ttsText}`;
+      qc.textContent = `队列：${cur} 运行中 ${running}/${waiting}${ttsText}${vidText}`;
     }else{
-      qc.textContent = `队列：空闲 · 等待 ${waiting}${ttsText}`;
+      qc.textContent = `队列：空闲 · 等待 ${waiting}${ttsText}${vidText}`;
     }
     const tp = Object.entries(tg)
       .filter(([,v]) => (v.active||0) > 0 || (v.waiting||0) > 0)

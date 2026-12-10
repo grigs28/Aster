@@ -1,5 +1,9 @@
 ImageHub
 
+2026-12-10  v1.28.1 Tela 池加固与 VID 队列显示：
+- 池槽位获取后就进入 try/finally，启动失败也会释放；
+- 池等待超时从 1800s 降到 120s，异常时快速失败；
+- 顶部「队列」增加 VID（Tela/Raylight/Kandinsky6）运行/等待摘要。
 2026-12-10  v1.28.0 Tela 双实例并行（GPU0+1）：
 - 新增 h3v2 服务（端口 5575、TELA_GPU=0），h3v 默认 GPU1；
 - 复用 TTS 的“谁空谁接”池化思路：queue_sched 并发 = 实例数；

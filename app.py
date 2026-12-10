@@ -47,7 +47,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.28.0"         # ImageHub 版本号（1.26.1：Kandinsky 6 边界与回环加固）
+APP_VERSION = "1.28.1"         # ImageHub 版本号（1.26.1：Kandinsky 6 边界与回环加固）
 APP_BUILD = "2026-12-10"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -3654,8 +3654,12 @@ _tela_pool_lock = threading.Condition()
 _tela_pool_active = {}
 
 
-def _tela_pool_acquire(timeout=1800):
-    """按 TTS 的「谁空谁接」思路，在 Tela 池里占一个空闲实例。"""
+def _tela_pool_acquire(timeout=120):
+    """按 TTS 的「谁空谁接」思路，在 Tela 池里占一个空闲实例。
+
+    并发由 queue_sched 按池大小限制，正常情况下立刻能拿到；
+    timeout 只用于状态异常时快速失败，避免长时间占着调度票。
+    """
     deadline = time.time() + timeout
     with _tela_pool_lock:
         while True:
@@ -3692,19 +3696,20 @@ def _video_worker_http(job_id, req, svc_key):
                     # Tela 池：每个实例独占一张卡；整机只保留池内服务
                     pool_slot = _tela_pool_acquire()
                     work_svc = pool_slot
-                    keep = set(_tela_pool_services()) | {work_svc}
-                    for k in SERVICES:
-                        if k not in keep:
-                            stop_service(k)
-                    start_service(work_svc)
-                    with _cond:
-                        _state["loaded"] = "h3v"
-                        _state["active"] += 1
-                    pool_counted = True
                 else:
                     work_svc = svc_key
                     acquire_model(work_svc)
                 try:
+                    if pool_slot:
+                        keep = set(_tela_pool_services()) | {work_svc}
+                        for k in SERVICES:
+                            if k not in keep:
+                                stop_service(k)
+                        start_service(work_svc)
+                        with _cond:
+                            _state["loaded"] = "h3v"
+                            _state["active"] += 1
+                        pool_counted = True
                     port = SERVICES[work_svc]["port"]
                     hdr = ({"X-K6-Token": SERVICES["k6"]["env"]["K6_TOKEN"]}
                            if work_svc == "k6" else None)
