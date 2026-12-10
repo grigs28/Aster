@@ -390,7 +390,19 @@ def _service_ready(model):
     已加载直接复用；未加载则拿 GPU 锁串行加载（同目标并发 admit 时
     靠锁 + 二次检查避免重复加载）。返回是否可用。
     """
-    if _loaded_workers(model):
+    loaded = _loaded_workers(model)
+    if loaded:
+        # 整池还在加载（如网关重启后 4 个 worker 并行加载）：等加载结束再派活。
+        # 否则并发请求会全部压到第一个就绪的 worker（实测 4 个并发全进
+        # GPU1 的 5683，GPU0 两个 worker 空闲），单卡串行、排队不动。
+        if len(loaded) < len(_pool(model)):
+            deadline = time.time() + 120
+            while time.time() < deadline:
+                with _loading_lock:
+                    n = int((_loading.get(model) or {}).get("n") or 0)
+                if n == 0:
+                    break
+                time.sleep(0.5)
         _resident["model"] = model
         return True
     pool = _pool(model)

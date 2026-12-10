@@ -1,5 +1,10 @@
 ImageHub
 
+2026-12-10  v1.29.26 TTS 部分加载不再提前派活：
+- 网关重启后整池 worker 并行加载，第一个 worker 就绪就放行请求，后到请求
+  _pick_worker 只能看到这一个 worker，4 个并发全压到 GPU1 的 5683，GPU0
+  两个 worker 空闲，单卡串行、排队不动；
+- _service_ready 在「部分就绪且整池仍在加载」时最多等 120s，加载结束再派活。
 2026-12-10  v1.29.25 调度热路径去掉阻塞探测：
 - TTS/ASR 的 hot_fn 原先在调度器持锁路径里请求 worker /health，worker 卡住时
   最长 N模型×Nworker×5s 阻塞 admit/release/snapshot；
