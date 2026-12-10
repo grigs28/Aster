@@ -4680,6 +4680,13 @@ function vidWatch(model, id){
           vidSet(model, `${j.status === "queued" ? "排队中" : "生成中"} ${p}% · ${fmtElapsed(elapsed)}`, p);
         }
       }catch(e){
+        if(/\b404\b|任务不存在/.test(e.message || "")){
+          clearInterval(timer);
+          vidSet(model, "任务已丢失（服务可能已重启）");
+          vidBadge(model, "err");
+          resolve(false);
+          return;
+        }
         if(++fails >= 5){
           clearInterval(timer);
           vidSet(model, "查询失败：" + e.message);
