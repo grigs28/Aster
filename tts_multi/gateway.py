@@ -954,14 +954,25 @@ def _bff_tts_unload():
         return
     bff = os.environ.get("IMAGEHUB_BFF", "https://127.0.0.1:5569")
     ca = os.environ.get("IMAGEHUB_CA", "/etc/imagehub/tls/imagehub.crt")
+    # 只有「明确确认全部 worker stopped 且未加载」才跳过回调；
+    # 状态未知、异常、字段缺失、部分加载一律按原逻辑卸载（fail-closed，
+    # 否则可能漏停仍在占显存的 TTS，破坏图像/视频的显存互斥）。
     try:
-        # 图像/视频请求每次都会请求「全量卸载」，BFF TTS 早已停止时不必回调
-        # （否则 BFF 日志里就是“不停的卸载”）。状态未知时仍按原逻辑卸载。
-        st = requests.get(bff + "/api/tts/status", verify=ca, timeout=3).json()
-        if not (st.get("loaded") or st.get("state") in ("ready", "loading")):
-            return
+        r = requests.get(bff + "/api/tts/status", verify=ca, timeout=3)
+        r.raise_for_status()
+        st = r.json()
     except Exception:
-        pass
+        st = None
+    definitely_stopped = False
+    if isinstance(st, dict):
+        workers = st.get("workers")
+        if (isinstance(workers, list) and workers
+                and all(isinstance(w, dict) and w.get("state") == "stopped"
+                        for w in workers)
+                and not st.get("loaded")):
+            definitely_stopped = True
+    if definitely_stopped:
+        return
     try:
         requests.post(bff + "/api/tts/unload", json={}, timeout=120,
                       headers={"Authorization": f"Bearer {key}"}, verify=ca)
