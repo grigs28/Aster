@@ -1335,15 +1335,33 @@ async function refreshModelChips(){
   const box = document.getElementById("modelChips");
   if(!box) return;
   try{
-    // 图像与 TTS 都看 /api/status：TTS 以网关快照（tts_queue）为准。
-    // 旧的 /api/tts/status 只反映 BFF 本地 qwen 服务，网关里的 cosyvoice3 等
-    // 加载后它仍是 stopped，会一直显示「TTS 未加载」。
+    // 顶部四类状态：IMG / VID / TTS / ASR
     const st = await fetch("/api/status", {cache: "no-store"}).then(r=>r.json());
-    const img = st && st.switching ? ["busy", "图像 切换中"]
-      : st && (st.active > 0 || st.img_running)
-        ? ["busy", "图像 生成中" + (st.loaded ? " · " + st.loaded : "")]
-      : st && st.loaded ? ["live", "图像 " + st.loaded + " 已加载"]
-      : ["", "图像 未加载"];
+    let asr = null;
+    try{
+      const ar = await fetch("/api/asr/models", {cache: "no-store"});
+      if(ar.ok) asr = await ar.json();
+    }catch(e){}
+    const VID_NAMES = {h3v:"Tela", h3ray:"Raylight", k6:"Kandinsky 6"};
+    const loaded = (st && st.loaded) || "";
+    const target = (st && st.target) || "";
+    const isVid = !!VID_NAMES[loaded];
+    const busy = !!st && (st.active > 0 || st.img_running);
+    const switching = !!(st && st.switching);
+
+    let img;
+    if(switching && !VID_NAMES[target]) img = ["busy", "IMG 切换中" + (target ? " · " + target : "")];
+    else if(loaded && !isVid) img = busy ? ["busy", "IMG 生成中 · " + loaded] : ["live", "IMG " + loaded + " 已加载"];
+    else img = ["", "IMG 未加载"];
+
+    let vid;
+    if(isVid){
+      const nm = VID_NAMES[loaded];
+      vid = busy ? ["busy", "VID 生成中 · " + nm] : ["live", "VID " + nm + " 已加载"];
+    }else if(switching && VID_NAMES[target]){
+      vid = ["busy", "VID 切换中 · " + VID_NAMES[target]];
+    }else vid = ["", "VID 未加载"];
+
     let t;
     const tq = st && st.tts_queue;
     if(!tq){
@@ -1360,8 +1378,21 @@ async function refreshModelChips(){
       else if(tWait > 0) t = ["busy", "TTS 排队 " + tWait];
       else t = ["", "TTS 未加载"];
     }
-    box.innerHTML = `<span class="mchip ${img[0]}"><span class="dot"></span>${esc(img[1])}</span>`
-                  + `<span class="mchip ${t[0]}"><span class="dot"></span>${esc(t[1])}</span>`;
+
+    let a;
+    if(!asr){
+      a = ["err", "ASR 不可用"];
+    }else{
+      const ms = asr.models || {};
+      const loadedAsr = Object.entries(ms)
+        .filter(([, v]) => Number(v && v.loaded) > 0).map(([k]) => k);
+      a = loadedAsr.length
+        ? ["live", "ASR " + loadedAsr.join(",") + " 已加载"]
+        : ["", "ASR 未加载"];
+    }
+
+    box.innerHTML = [img, vid, t, a].map(([cls, text]) =>
+      `<span class="mchip ${cls}"><span class="dot"></span>${esc(text)}</span>`).join("");
   }catch(e){
     box.innerHTML = '<span class="mchip err"><span class="dot"></span>状态不可用</span>';
   }
