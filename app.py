@@ -47,7 +47,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.29.6"         # ImageHub 版本号（1.26.1：Kandinsky 6 边界与回环加固）
+APP_VERSION = "1.29.7"         # ImageHub 版本号（1.26.1：Kandinsky 6 边界与回环加固）
 APP_BUILD = "2026-12-10"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -236,7 +236,7 @@ _DEF_SETTINGS = {"backend": "direct", "gate": False, "clocks": False,
                  "api_store": {"image": True, "video": True, "voice": True,
                                "asr": True},
                  "api_temp_ttl_h": 24, "asr_ttl_h": 168,
-                 "vid_tela_instances": 1}
+                 "vid_tela_instances": 1, "video_timeout_s": 3600}
 
 TTS_MULTI_MODELS = ("cosyvoice3", "indextts2", "indextts2-5", "breeze-tts",
                     "fish-s2-pro", "gpt-sovits", "moss", "moss15",
@@ -3567,7 +3567,7 @@ def _video_worker_raylight(job_id, req):
                         raise RuntimeError("Raylight 未返回 prompt_id")
                     _video_set(job_id, status="running", progress=10,
                                tela_id=pid)
-                    deadline = time.time() + 1800
+                    deadline = time.time() + _video_timeout_s()
                     item = None
                     entry = {}
                     while time.time() < deadline:
@@ -3584,7 +3584,7 @@ def _video_worker_raylight(job_id, req):
                                 raise RuntimeError("Raylight 生成失败")
                             _video_set(job_id, status="running", progress=60)
                     if not item:
-                        raise RuntimeError("Raylight 生成超时（1800s）")
+                        raise RuntimeError(f"Raylight 生成超时（{_video_timeout_s()}s）")
                     _video_set(job_id, status="running", progress=90)
                     from urllib.parse import quote as _q
                     fn = item.get("filename") or ""
@@ -3680,6 +3680,13 @@ class SlotPool:
         return out
 
 
+def _video_timeout_s():
+    try:
+        return max(60, min(7200, int(_settings.get("video_timeout_s") or 3600)))
+    except (TypeError, ValueError):
+        return 3600
+
+
 def _tela_pool_size():
     try:
         n = int(_settings.get("vid_tela_instances") or 1)
@@ -3746,7 +3753,7 @@ def _video_worker_http(job_id, req, svc_key):
                         raise RuntimeError("视频服务未返回任务 ID")
                     _video_set(job_id, status="running", tela_id=vid,
                                progress=0)
-                    deadline = time.time() + 1800
+                    deadline = time.time() + _video_timeout_s()
                     st = {}
                     while time.time() < deadline:
                         time.sleep(2)
@@ -3764,7 +3771,7 @@ def _video_worker_http(job_id, req, svc_key):
                             msg = err.get("message") if isinstance(err, dict) else err
                             raise RuntimeError(msg or "视频生成失败")
                     else:
-                        raise RuntimeError("视频生成超时（1800s）")
+                        raise RuntimeError(f"视频生成超时（{_video_timeout_s()}s）")
                     with _VIDEO_JOBS_LOCK:
                         store = bool((_VIDEO_JOBS.get(job_id) or {}).get("store", True))
                     name = (f"vid_{job_id}.mp4" if store
@@ -4986,6 +4993,7 @@ class SettingsReq(BaseModel):
     api_store: Optional[dict] = None
     api_temp_ttl_h: Optional[int] = None
     vid_tela_instances: Optional[int] = None
+    video_timeout_s: Optional[int] = None
 
 
 @app.get("/api/settings")
@@ -5068,6 +5076,8 @@ def api_set_settings(req: SettingsReq, request: Request):
         _settings["api_temp_ttl_h"] = max(1, min(720, int(req.api_temp_ttl_h)))
     if req.vid_tela_instances is not None:
         _settings["vid_tela_instances"] = max(1, min(2, int(req.vid_tela_instances)))
+    if req.video_timeout_s is not None:
+        _settings["video_timeout_s"] = max(60, min(7200, int(req.video_timeout_s)))
     _save_settings()
     _schedule_thread_limit()
     if new_specs != TTS_WORKERS:
