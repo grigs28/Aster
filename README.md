@@ -1,6 +1,6 @@
-# ImageHub
+# Aster（原 ImageHub）
 
-> 统一文生图 / 图片编辑平台：一个网页 + 一套 OpenAI 兼容 API，统一调度多个开源图像模型。
+> Aster：中心调度 + 多机 Agent + IMG/VID/TTS/ASR 四域的统一内容平台（原 ImageHub）。
 > 支持两条执行后端：**直连 diffusers 服务**（推荐）或 **ComfyUI**；ImageHub 负责后端切换、模型驻留调度、并发排队、历史记录与鉴权。
 
 ![version](https://img.shields.io/badge/version-1.5.1-blue)

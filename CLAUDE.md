@@ -1,3 +1,10 @@
+# Aster（原 ImageHub）
+
+> 更名第一阶段（2026-12-11）：GitHub 仓库 `grigs28/Aster`；本机开发目录仍为 `/opt/vLLM/ImageHub`；
+> 50 的中心程序在 `/opt/Aster`；**新装 Agent 默认 `/opt/Aster/agent`**；
+> 现有 70/71 的 Agent 仍为 `/opt/vLLM/imagehub-agent`（未迁移、未重装）。
+> 环境变量前缀、systemd 单元名（imagehub-center/imagehub-agent）暂未改名。
+
 # CLAUDE.md
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
