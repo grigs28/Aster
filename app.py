@@ -47,7 +47,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.29.59"        # ImageHub 版本号（1.29.10：版本提醒修复）
+APP_VERSION = "1.29.60"        # ImageHub 版本号（1.29.10：版本提醒修复）
 APP_BUILD = "2026-12-10"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -4473,6 +4473,74 @@ def _local_domain_on(k):
     return True
 
 
+def _domain_state():
+    """本机四域状态：stopped / loading / ready / busy（仅供 UI 展示）。"""
+    out = {}
+    # IMG
+    try:
+        img_active = int(_state.get("active") or 0)
+        snap = _sched.snapshot() if _sched is not None else {}
+        tg = (snap or {}).get("targets") or {}
+        tgt_active = sum(int((v or {}).get("active") or 0)
+                         for t, v in tg.items()
+                         if str(t).startswith(("direct:", "comfy:")))
+    except Exception:
+        img_active = tgt_active = 0
+    if img_active > 0 or tgt_active > 0 or int(_state.get("image_pending") or 0) > 0:
+        out["IMG"] = "busy"
+    elif _state.get("switching"):
+        out["IMG"] = "loading"
+    elif _state.get("loaded") or _state.get("comfy_loaded"):
+        out["IMG"] = "ready"
+    else:
+        out["IMG"] = "stopped"
+    # VID
+    try:
+        sts = [str((j or {}).get("status") or "") for j in _VIDEO_JOBS.values()]
+    except Exception:
+        sts = []
+    if any(x == "running" for x in sts):
+        out["VID"] = "busy"
+    elif any(x in ("waiting", "starting", "queued") for x in sts):
+        out["VID"] = "loading"
+    elif any(_svc_alive_cached(k) for k in ("h3v", "h3v2", "h3ray", "k6")):
+        out["VID"] = "ready"
+    else:
+        out["VID"] = "stopped"
+    # TTS（网关队列快照）
+    q = _gateway_queue_snapshot()
+    if q:
+        tg = q.get("targets") or {}
+        act = sum(int((v or {}).get("active") or 0) for v in tg.values())
+        loading = int(q.get("loading_total") or 0)
+        if act > 0:
+            out["TTS"] = "busy"
+        elif loading > 0:
+            out["TTS"] = "loading"
+        elif q.get("hot"):
+            out["TTS"] = "ready"
+        else:
+            out["TTS"] = "stopped"
+    else:
+        out["TTS"] = "stopped"
+    # ASR（网关模型状态；无 active 计数，loaded 视为就绪）
+    try:
+        rq = urllib.request.Request(ASR_GATEWAY_URL + "/api/models")
+        with urllib.request.urlopen(rq, timeout=2) as r:
+            ms = (json.loads(r.read().decode("utf-8")).get("models") or {})
+        st = [(int(m.get("running") or 0), int(m.get("loaded") or 0))
+              for m in ms.values() if isinstance(m, dict)]
+        if any(l > 0 for _r, l in st):
+            out["ASR"] = "ready"
+        elif any(rr > 0 for rr, _l in st):
+            out["ASR"] = "loading"
+        else:
+            out["ASR"] = "stopped"
+    except Exception:
+        out["ASR"] = "stopped"
+    return out
+
+
 def _local_server_payload(request):
     gpus = []
     for g in api_gpu():
@@ -4481,19 +4549,20 @@ def _local_server_payload(request):
         gpus.append({"index": g.get("index"), "used": used,
                      "free": max(0, total - used), "total": total,
                      "util": g.get("sm"), "temp": g.get("temp")})
+    _dst = _domain_state()
     return {
         "id": "local", "label": _settings.get("local_label") or "本机（当前服务器）",
         "address": _settings.get("local_address") or request.headers.get("host", ""),
         "online": True, "local": True, "enabled": True, "drain": False,
         "domains": {
-            "IMG": {"enabled": _local_domain_on("IMG"),
+            "IMG": {"enabled": _local_domain_on("IMG"), "state": _dst.get("IMG", "stopped"),
                     "models": _settings.get("img_models") or {}},
-            "VID": {"enabled": _local_domain_on("VID"), "models": {
+            "VID": {"enabled": _local_domain_on("VID"), "state": _dst.get("VID", "stopped"), "models": {
                 "tela": {"instances": _settings.get("vid_tela_instances") or 1},
                 "raylight": {}}},
-            "TTS": {"enabled": _local_domain_on("TTS"),
+            "TTS": {"enabled": _local_domain_on("TTS"), "state": _dst.get("TTS", "stopped"),
                     "models": _settings.get("tts_models") or {}},
-            "ASR": {"enabled": _local_domain_on("ASR"),
+            "ASR": {"enabled": _local_domain_on("ASR"), "state": _dst.get("ASR", "stopped"),
                     "models": _settings.get("asr_models") or {}},
         },
         "gpus": gpus,

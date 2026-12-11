@@ -111,6 +111,10 @@
   .srvin{background:var(--panel2);color:var(--text);border:1px solid var(--line);
          border-radius:6px;padding:6px 8px;min-width:120px}
   .srv-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+  .srvdom-stopped{border-color:#3a4152;color:var(--muted)}
+  .srvdom-ready{border-color:#22c55e;color:#22c55e;background:rgba(34,197,94,.12)}
+  .srvdom-loading{border-color:#f5c451;color:#f5c451;background:rgba(245,196,81,.12)}
+  .srvdom-busy{border-color:#7aa2ff;color:#7dd3fc;background:rgba(122,162,255,.16)}
   @media(max-width:900px){.srv-grid{grid-template-columns:1fr}}
   select{background:var(--panel2);color:var(--text);border:1px solid var(--line);
          border-radius:6px;padding:6px 8px}
@@ -2174,9 +2178,12 @@ async function loadServers(){
 function srvDomChips(s){
   const on = ["IMG","VID","TTS","ASR"].filter(k => !!(((s.domains||{})[k]||{}).enabled));
   if(!on.length) return '<span class="sub">未启用域（点“编辑”勾选 IMG/VID/TTS/ASR）</span>';
-  return on.map(k =>
-    `<button class="mini on" style="margin-right:6px" onclick="srvOpenDomain('${s.id}','${k}')" title="查看该节点的 ${k} GPU 调度">${k}</button>`
-  ).join("");
+  const LBL = {stopped:"停止", loading:"加载中", ready:"就绪", busy:"运行中"};
+  return on.map(k => {
+    const st = ((s.domains||{})[k]||{}).state || "stopped";
+    const lbl = LBL[st] || st;
+    return `<button class="mini srvdom-${st}" style="margin-right:6px" onclick="srvOpenDomain('${s.id}','${k}')" title="查看该节点的 ${k} GPU 调度（当前：${lbl}）">${k}<span style="margin-left:6px;font-size:12px;opacity:.9">${lbl}</span></button>`;
+  }).join("");
 }
 function srvShowLocalDomain(k){
   const panel = document.getElementById("srvLocalPanel");
