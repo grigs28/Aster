@@ -1,5 +1,7 @@
 ImageHub
 
+2026-12-11  v0.29.86 生成接口支持 Bearer：
+- _api_authed 增加 Authorization: Bearer 校验，与文档一致（此前只认 body apikey）。
 2026-12-11  v0.29.85 证书下载按入口自适应：
 - 50 入口 /api/tls/cert 由 nginx 直接下发 TProxy 根证书（tproxy-ca.crt）；
 - 页面「证书」按钮与 API 示例按响应头文件名自动显示（50→tproxy-ca.crt，70→imagehub.crt）。

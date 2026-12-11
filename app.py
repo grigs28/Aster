@@ -54,7 +54,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.29.85"        # ImageHub 版本号（1.29.10：版本提醒修复）
+APP_VERSION = "0.29.86"        # ImageHub 版本号（1.29.10：版本提醒修复）
 APP_BUILD = "2026-12-11"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -3073,12 +3073,15 @@ def _hash_key(k):
 
 
 def _api_authed(apikey, request=None):
-    """外部调用必须有 Key；网页登录会话可直接调用"""
+    """外部调用必须有 Key（body apikey 或 Authorization: Bearer）；网页登录会话可直接调用"""
     if apikey:
         ok, _ = _key_valid(apikey)
         return ok
-    if request is not None and (request.session.get("user") or {}):
-        return True
+    if request is not None:
+        if request.session.get("user") or {}:
+            return True
+        if _api_key_user(request):
+            return True
     return False
 
 
