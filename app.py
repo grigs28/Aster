@@ -4539,9 +4539,14 @@ def api_server_add(req: dict, request: Request):
         raise HTTPException(400, "id 需为 1~64 位字母数字._-，且不能是 local")
     if any((x or {}).get("id") == sid for x in lst):
         raise HTTPException(409, "服务器 id 已存在")
+    doms = {}
+    if isinstance(req.get("domains"), dict):
+        for k, v in req["domains"].items():
+            if k in _DOMAINS and isinstance(v, dict):
+                doms[k] = {"enabled": bool(v.get("enabled"))}
     lst.append({"id": sid, "label": str(req.get("label") or addr),
                 "address": addr, "enabled": True, "drain": False,
-                "domains": {}})
+                "domains": doms})
     _save_servers(lst)
     return {"ok": True}
 
