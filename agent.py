@@ -32,7 +32,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlsplit
 
-AGENT_VERSION = "0.5.0"
+AGENT_VERSION = "0.5.1"
 SCHEMA_VERSION = 2
 TOKEN = os.environ.get("IMAGEHUB_AGENT_TOKEN", "").strip()
 NODE_TOKEN = os.environ.get("IMAGEHUB_NODE_TOKEN", "").strip()
@@ -890,6 +890,16 @@ def _model_inventory():
     return {"root": root, "models": out}
 
 
+def _safe_rel(rel):
+    rel = str(rel or "").replace("\\", "/").lstrip("/")
+    if not rel:
+        raise ValueError("文件相对路径为空")
+    parts = rel.split("/")
+    if any(p in ("", ".", "..") for p in parts):
+        raise ValueError(f"文件相对路径不合法: {rel}")
+    return rel
+
+
 def _incoming_dir(vendor, model):
     os.makedirs(INCOMING, exist_ok=True)
     return os.path.join(INCOMING, f"{vendor}__{model}.{int(time.time() * 1000)}")
@@ -944,16 +954,22 @@ def _model_pull(vendor, model, files, force=False):
     try:
         for f in files:
             url = str(f.get("url") or "")
-            rel = str(f.get("rel") or "").lstrip("/")
-            if not url or not rel or ".." in rel.split("/"):
+            rel = _safe_rel(f.get("rel"))
+            if not url:
                 raise ValueError("文件项不合法")
             if not _url_allowed(url):
                 raise ValueError(f"下载源不在白名单: {url}")
-            dest = os.path.join(tmp, rel)
-            sha = _download_to(url, dest)
             want = str(f.get("sha256") or "")
-            if want and sha != want:
+            if not re.fullmatch(r"[0-9a-f]{64}", want):
+                raise ValueError(f"每个文件必须提供合法 sha256: {rel}")
+            dest = os.path.realpath(os.path.join(tmp, rel))
+            if not dest.startswith(os.path.realpath(tmp) + os.sep):
+                raise ValueError(f"目标路径越界: {rel}")
+            sha = _download_to(url, dest)
+            if sha != want:
                 raise ValueError(f"SHA-256 不匹配: {rel}")
+            if f.get("size") is not None and os.path.getsize(dest) != int(f["size"]):
+                raise ValueError(f"大小不一致: {rel}")
         final = _promote(tmp, vendor, model, force)
         return {"pulled": True, "path": final, "files": len(files)}
     except Exception:
@@ -978,12 +994,12 @@ def _model_fetch(vendor, model, base_url, ticket, force=False):
     tmp = _incoming_dir(vendor, model)
     try:
         for f in files:
-            rel = str(f.get("rel") or "")
-            if not rel or ".." in rel.split("/"):
-                continue
+            rel = _safe_rel(f.get("rel"))
             src = target + os.sep + rel
             url = base + "/agent/asset/file?path=" + quote(src)
-            dest = os.path.join(tmp, rel)
+            dest = os.path.realpath(os.path.join(tmp, rel))
+            if not dest.startswith(os.path.realpath(tmp) + os.sep):
+                raise ValueError(f"目标路径越界: {rel}")
             req = urllib.request.Request(url, headers={"X-Transfer-Ticket": ticket})
             os.makedirs(os.path.dirname(dest), exist_ok=True)
             with urllib.request.build_opener(_NoRedirect).open(req, timeout=PROXY_TIMEOUT) as r:
