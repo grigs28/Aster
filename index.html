@@ -2232,8 +2232,10 @@ function srvRender(list){
     return `<div class="card" style="margin-bottom:10px">
       <div class="cardhead">
         <span style="width:10px;height:10px;border-radius:50%;background:${dot};display:inline-block"></span>
-        <div><b>${esc(s.label || s.id)}</b>${s.address ? `<span style="color:inherit;margin-left:10px">${esc(s.address)}</span>` : ""}
-          <span class="note">${s.online ? "" : " · 离线"}${s.drain ? " · drain" : ""}</span>
+        <div style="display:flex;align-items:baseline;gap:10px;flex-wrap:wrap">
+          <b style="display:inline;margin:0">${esc(s.label || s.id)}</b>
+          ${s.address ? `<span style="color:inherit">${esc(s.address)}</span>` : ""}
+          <span style="color:var(--muted);font-size:14px">${s.online ? "" : "离线"}${s.drain ? " · drain" : ""}</span>
         </div>
         <span style="margin-left:auto;display:flex;gap:6px">${actions}</span>
       </div>
