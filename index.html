@@ -108,6 +108,8 @@
   .small{color:var(--text);font-size:16px}
   input[type=number]{width:110px;background:var(--panel2);color:var(--text);
                      border:1px solid var(--line);border-radius:6px;padding:6px 8px}
+  .srvin{background:var(--panel2);color:var(--text);border:1px solid var(--line);
+         border-radius:6px;padding:6px 8px;min-width:120px}
   select{background:var(--panel2);color:var(--text);border:1px solid var(--line);
          border-radius:6px;padding:6px 8px}
   select option{background:#1b2130;color:var(--text)}
@@ -1048,10 +1050,10 @@ client = httpx.Client(verify="imagehub.crt")</pre>
       <button class="mini" onclick="loadServers()">刷新</button>
       <span id="srvStatus" class="sub"></span>
     </div>
-    <div id="srvAdd" style="display:none;margin-top:10px;display:flex;gap:8px;flex-wrap:wrap;align-items:center">
-      <input id="srvId" placeholder="id（如 ai02）" style="width:120px">
-      <input id="srvLabel" placeholder="名称" style="width:150px">
-      <input id="srvAddr" placeholder="Agent 地址（如 https://192.168.0.71:5578）" style="width:280px">
+    <div id="srvAdd" style="display:none;margin-top:10px;gap:8px;flex-wrap:wrap;align-items:center">
+      <input id="srvId" class="srvin" placeholder="id（如 ai02）" style="width:120px">
+      <input id="srvLabel" class="srvin" placeholder="名称" style="width:150px">
+      <input id="srvAddr" class="srvin" placeholder="Agent 地址（如 https://192.168.0.71:5578）" style="width:280px">
       <button class="mini" onclick="srvAdd()">保存</button>
       <button class="mini" onclick="document.getElementById('srvAdd').style.display='none'">取消</button>
     </div>
