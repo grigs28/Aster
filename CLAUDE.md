@@ -18,7 +18,7 @@ ImageHub（版本号见 `app.py` 的 `APP_VERSION`，当前 0.29.79（版本号�
 
 ### 环境
 
-- 目标运行环境是 GPU 服务器（Web 入口 `https://192.168.0.50:8443` 反代到后端 `192.168.0.70:5569`；Agent 端口 5578）；本仓库当前签出位置可能没有 GPU/模型/ComfyUI，不要假设服务在本机可跑
+- 目标运行环境：Web/API 中心在 50（`https://192.168.0.50:8443` → 127.0.0.1:5569，转发到节点域 API）；GPU 节点 70 运行域 API + Agent 5578；本仓库当前签出位置可能没有 GPU/模型/ComfyUI，不要假设服务在本机可跑
 - Python 解释器：`/opt/conda3/envs/imagegen/bin/python`（torch/diffusers/PIL 等重型依赖在此环境，`requirements.txt` 只列出 BFF 依赖）
 - 关键环境：`/opt/models/`（权重）、`/opt/ComfyUI`（:5568）、vLLM 3.6（:5563）、SQLite `imagehub.db`
 
@@ -74,7 +74,8 @@ python tools/full_stress.py ih-...                     # 全功能组合压测�
 
 | 组件 | 端口 | 说明 |
 |---|---|---|
-| ImageHub BFF | 5569 | 后端（70，HTTPS 自签）；Web 入口为 50:8443（TProxy CA 证书，反代到 5569） |
+| 中心（50） | 5569（127.0.0.1） | `imagehub-center.service`，HTTPS（TProxy CA）；nginx 8443 反代 |
+| 节点 BFF（70） | 5569 | 作为 IMG/VID 域 API，经 Agent 单端口转发；HTTPS 自签 |
 | TTS 服务 | 127.0.0.1:5570 / 5571 | Qwen3-TTS 1.7B × 3 × 2 workers，仅本机，由 BFF 起停 |
 | vLLM Qwen3.6 | 5563 | 对话服务，独立于图像调度 |
 | ComfyUI | 5568 | 设计/ControlNet 后端 |
