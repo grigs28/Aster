@@ -29,7 +29,7 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-AGENT_VERSION = "0.3.4"
+AGENT_VERSION = "0.3.5"
 SCHEMA_VERSION = 2
 TOKEN = os.environ.get("IMAGEHUB_AGENT_TOKEN", "").strip()
 MANAGED_GPUS = os.environ.get("IMAGEHUB_AGENT_GPUS", "0,1")
@@ -181,10 +181,27 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-_TLS_CTX = ssl._create_unverified_context()
 _NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirect)
-_TLS_OPENER = urllib.request.build_opener(
-    _NoRedirect, urllib.request.HTTPSHandler(context=_TLS_CTX))
+
+
+def _tls_context():
+    """回环 HTTPS 上游：校验节点证书链（CA 固定），但不要求 127.0.0.1 在 SAN。"""
+    ca = os.environ.get("IMAGEHUB_TLS_CERT", "/etc/imagehub/tls/imagehub.crt")
+    try:
+        ctx = ssl.create_default_context(cafile=ca)
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_REQUIRED
+        return ctx
+    except Exception:
+        return None
+
+
+def _tls_opener():
+    ctx = _tls_context()
+    if ctx is None:
+        return None
+    return urllib.request.build_opener(
+        _NoRedirect, urllib.request.HTTPSHandler(context=ctx))
 
 
 def _pids_on_port(port):
@@ -729,7 +746,14 @@ class Handler(BaseHTTPRequestHandler):
             headers[k] = v
         scheme = "https" if port in _proxy_tls_ports() else "http"
         url = f"{scheme}://127.0.0.1:{port}{path}"
-        opener = _TLS_OPENER if scheme == "https" else _NO_REDIRECT_OPENER
+        if scheme == "https":
+            opener = _tls_opener()
+            if opener is None:
+                self._json(502, {"ok": False,
+                                 "error": "无法验证上游 TLS 证书（缺少 CA）"})
+                return
+        else:
+            opener = _NO_REDIRECT_OPENER
         req = urllib.request.Request(url, data=body, headers=headers,
                                      method=self.command)
         try:

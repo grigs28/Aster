@@ -1,5 +1,8 @@
 ImageHub
 
+2026-12-11  v0.29.95 Agent 0.3.5：
+- 回环 HTTPS 代理改为校验节点证书链（CA 固定，允许 127.0.0.1 不在 SAN），缺少 CA 时拒绝代理；
+- 中心在 50 已跑通：/api/models、/api/status、Bearer/body key 经 5578→5569 正常，未认证 401。
 2026-12-11  v0.29.94 中心转发鉴权：
 - 转发前在中心校验会话/API Key（body apikey、Bearer、query apikey）；
 - 仅 /api/status|models|queue|gpu|history、/image、/thumb 的 GET 允许匿名；
