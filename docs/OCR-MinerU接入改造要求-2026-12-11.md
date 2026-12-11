@@ -104,6 +104,79 @@ OCR 停止接单 → 等在途 active=0 → POST /control/unload → 确认 unlo
 
 Agent 只调用控制口，**不执行** `docker stop/rm mineru-web`，也不 `pkill` 容器内进程。
 
+### 4.1 完整调用链（每一跳都写清楚）
+
+```text
+① 中心（50） → Agent（节点 5578，HTTP + X-Agent-Token）
+   POST http://192.168.0.71:5578/agent/exec
+   {"op": "ocr.unload"}
+   注意：中心从不直接访问 5556，也不访问 5555（业务请求按域路由另走原有入口）。
+
+② Agent（节点本机，root） → MinerU 控制口（只可能是 127.0.0.1）
+   POST http://127.0.0.1:5556/control/unload
+   X-Control-Token: <MINERU_CONTROL_TOKEN>
+   Content-Type: application/json
+   {}
+
+③ MinerU 卸载模型、释放显存 → 返回
+   200 {"ok": true, "released": true, "gpu_mem_mb": 0}
+
+④ Agent 把结果原样回给中心
+   200 {"ok": true, "released": true, "gpu_mem_mb": 0}
+```
+
+方向是单向的：**Agent 主动调 MinerU，MinerU 不需要回调 Agent、不需要注册、不需要知道
+Center 地址**。MinerU 只负责在自己的回环端口上把模型状态和卸载动作暴露出来。
+
+### 4.2 Agent 侧契约（Aster 将实现，供对方对齐字段）
+
+| Agent op | Agent 行为 | MinerU 对应 |
+|---|---|---|
+| `ocr.status` | `GET /control/health`（2s 超时），返回 `model_loaded/state/gpu_mem_mb/active_requests`；连不上返回 `{"ok":false,"error":"control_unreachable"}` | `/control/health` |
+| `ocr.unload` | `POST /control/unload`（连接 2s，等待最长 60s）；返回 MinerU 的 JSON；`409` 映射为 `{"ok":false,"error":"busy"}` | `/control/unload` |
+| `ocr.load` | `POST /control/load`（连接 2s，等待最长 180s）；可选，未实现则返回 `unsupported` | `/control/load` |
+
+- Agent 的地址常量：`IMAGEHUB_OCR_CONTROL_URL`，默认 `http://127.0.0.1:5556`；
+  若配置成非回环地址，Agent 拒绝启动（防止控制口被误配成对外地址）；
+- Agent 不跟随 3xx 重定向，响应体上限 1MB；
+- 令牌：Agent 从 `/etc/imagehub/agent.env` 读 `MINERU_CONTROL_TOKEN`（0600，root），
+  与容器用同一个值；令牌只在本机，不经中心、不下发；
+- 5556 **不加入** Agent 的代理端口列表（`proxy_ports`），中心无法经 `/agent/proxy` 访问它；
+- 状态上报：中心 `/api/servers` 轮询 Agent，Agent 调 `ocr.status` 拿 `model_loaded`，
+  看板据此显示 OCR「已加载 / 已卸载 / 容器未运行」。
+
+### 4.3 令牌与配置怎么落地
+
+节点上一次性生成（不落库、不出节点）：
+
+```bash
+openssl rand -hex 32          # 得到 TOKEN
+# Agent 侧：
+echo 'MINERU_CONTROL_TOKEN=<TOKEN>' >> /etc/imagehub/agent.env
+chmod 600 /etc/imagehub/agent.env
+# MinerU 侧：写进 compose 的环境变量或 .env（同一值）
+```
+
+- `agent.env` 由 root 所有、0600；Agent 以 root 运行，只有它能读；
+- compose 里的 `.env` 不要提交到仓库；
+- 令牌轮换只需改这两处并重启 Agent 与容器，接口不变。
+
+### 4.4 失败与超时约定
+
+| 情况 | MinerU 行为 | Agent 回给中心 |
+|---|---|---|
+| 控制口没起 / 容器未运行 | 连接拒绝 | `{"ok":false,"error":"control_unreachable"}` |
+| 令牌不对 | `401 {"error":"unauthorized"}` | 原样透传（`ok:false`） |
+| 有在途请求，按约定拒绝 | `409 {"error":"busy"}` | `{"ok":false,"error":"busy"}` |
+| unload 完成但显存未降 | 不应发生；若发生返回 `ok:false` | 视为失败，OCR 域不放卡 |
+| 加载失败 | `500 {"error":"..."}` | 原样透传，租约释放 |
+
+### 4.5 MinerU 不需要做的事
+
+- 不需要知道中心地址、不需要连 5578、不需要装 Agent；
+- 不需要改对外 5555 的行为和路径；
+- 不需要自己停容器来释放显存（由 `/control/unload` 完成，容器保持运行）。
+
 ## 五、验收清单（在 71 上执行）
 
 ```bash
