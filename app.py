@@ -47,7 +47,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.29.52"        # ImageHub 版本号（1.29.10：版本提醒修复）
+APP_VERSION = "1.29.53"        # ImageHub 版本号（1.29.10：版本提醒修复）
 APP_BUILD = "2026-12-10"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -5281,9 +5281,10 @@ class SettingsReq(BaseModel):
 
 @app.get("/api/settings")
 def api_get_settings():
-    # 公开接口：不能把运维配置（服务器注册表：地址/Agent 信息）带出去。
-    # 服务器列表只走管理员接口 /api/servers。
-    s = {k: v for k, v in _settings.items() if k != "servers"}
+    # 公开接口：不能把运维配置（服务器注册表、本机显示名/地址）带出去。
+    # 服务器信息只走管理员接口 /api/servers。
+    s = {k: v for k, v in _settings.items()
+         if k not in ("servers", "local_address", "local_label")}
     s["clocks_now"] = _clocks_locked()
     s["gpu_indices"] = _gpu_indices()
     return s

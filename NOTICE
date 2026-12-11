@@ -1,5 +1,8 @@
 ImageHub
 
+2026-12-11  v1.29.53 公开设置接口再剔除本机运维字段：
+- local_address / local_label 同样不在公开 /api/settings 返回；
+- 服务器相关配置只经管理员 /api/servers。
 2026-12-11  v1.29.52 UI 隐藏服务器 id：
 - 添加/编辑表单只保留服务器名与地址，id 由服务端自动生成（srv-xxxxxxxx）并内部使用；
 - 卡片只显示名称与地址，不再显示 id。
