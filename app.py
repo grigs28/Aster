@@ -56,7 +56,7 @@ from starlette.concurrency import run_in_threadpool
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.31.3"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.31.4"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-11"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -5734,9 +5734,16 @@ def api_cluster_agent_manifest(request: Request):
     inst = _agent_install_script()
     if not inst:
         raise HTTPException(404, "install.sh 不存在")
-    return {"version": APP_VERSION,
-            "agent_sha256": hashlib.sha256(data).hexdigest(),
-            "install_sh_sha256": hashlib.sha256(inst.encode()).hexdigest()}
+    sha = hashlib.sha256(data).hexdigest()
+    m = re.search(r'AGENT_VERSION\s*=\s*"([^"]+)"', data.decode("utf-8", "ignore"))
+    aver = m.group(1) if m else ""
+    ts = int(time.time())
+    sig = hmac.new(tok.encode(), f"{aver}|{sha}|{ts}".encode(),
+                   hashlib.sha256).hexdigest()
+    return {"version": APP_VERSION, "agent_version": aver,
+            "agent_sha256": sha,
+            "install_sh_sha256": hashlib.sha256(inst.encode()).hexdigest(),
+            "ts": ts, "sig": sig}
 
 
 @app.get("/api/cluster/agent/services.json")

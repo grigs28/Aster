@@ -31,7 +31,7 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-AGENT_VERSION = "0.4.0"
+AGENT_VERSION = "0.4.1"
 SCHEMA_VERSION = 2
 TOKEN = os.environ.get("IMAGEHUB_AGENT_TOKEN", "").strip()
 NODE_TOKEN = os.environ.get("IMAGEHUB_NODE_TOKEN", "").strip()
@@ -687,8 +687,8 @@ def _center_tls_context():
         return None
 
 
-def _agent_http(path, data=None):
-    """向中心发请求（HTTPS+Agent token）。"""
+def _agent_http(path, data=None, limit=64 * 1024):
+    """向中心发请求（HTTPS+Agent token，禁跳转、限长度）。"""
     if not AGENT_CENTER or not TOKEN:
         raise RuntimeError("未配置 IMAGEHUB_AGENT_CENTER/AGENT_TOKEN")
     ctx = _center_tls_context()
@@ -697,13 +697,28 @@ def _agent_http(path, data=None):
     url = AGENT_CENTER + path
     req = urllib.request.Request(url, data=data, headers={
         "X-Agent-Token": TOKEN, "Accept": "application/json"})
-    with urllib.request.urlopen(req, timeout=60, context=ctx) as r:
-        return r.read()
+    opener = urllib.request.build_opener(
+        _NoRedirect, urllib.request.HTTPSHandler(context=ctx))
+    with opener.open(req, timeout=60) as r:
+        cl = r.headers.get("Content-Length")
+        if cl is not None and int(cl) > limit:
+            raise RuntimeError("响应过大")
+        data_out = r.read(limit + 1)
+        if len(data_out) > limit:
+            raise RuntimeError("响应过大")
+        return data_out
 
 
 def _local_sha():
     with open(__file__, "rb") as f:
         return hashlib.sha256(f.read()).hexdigest()
+
+
+def _ver_tuple(v):
+    parts = [int(x) for x in str(v).split(".") if x.isdigit()]
+    while len(parts) < 3:
+        parts.append(0)
+    return tuple(parts[:3])
 
 
 def _check_update(force=False):
@@ -714,13 +729,25 @@ def _check_update(force=False):
     except Exception as e:
         return {"updated": False, "error": f"获取清单失败: {str(e)[:200]}"}
     want = str(man.get("agent_sha256") or "")
+    mver = str(man.get("agent_version") or "")
+    ts = str(man.get("ts") or "")
+    sig = str(man.get("sig") or "")
     if len(want) != 64:
         return {"updated": False, "error": "清单缺少合法 agent_sha256"}
+    payload = f"{mver}|{want}|{ts}".encode()
+    expect = hmac.new(TOKEN.encode(), payload, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(sig, expect):
+        return {"updated": False, "error": "清单签名校验失败，拒绝更新"}
+    try:
+        if mver and _ver_tuple(mver) < _ver_tuple(AGENT_VERSION):
+            return {"updated": False, "error": "拒绝降级"}
+    except Exception:
+        pass
     if want == _local_sha():
         return {"updated": False, "up_to_date": True,
                 "version": AGENT_VERSION}
     try:
-        data = _agent_http("/api/cluster/agent/agent.py")
+        data = _agent_http("/api/cluster/agent/agent.py", limit=1024 * 1024)
     except Exception as e:
         return {"updated": False, "error": f"下载失败: {str(e)[:200]}"}
     got = hashlib.sha256(data).hexdigest()
@@ -739,6 +766,9 @@ def _check_update(force=False):
             f.flush()
             os.fsync(f.fileno())
         os.replace(new, path)
+        with open(path, "rb") as f:
+            if hashlib.sha256(f.read()).hexdigest() != want:
+                return {"updated": False, "error": "写盘后校验失败"}
     except Exception as e:
         return {"updated": False, "error": f"落盘失败: {str(e)[:200]}"}
     # 交给 systemd 重启；非 systemd 场景直接 re-exec
