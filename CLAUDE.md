@@ -18,7 +18,7 @@ ImageHub（版本号见 `app.py` 的 `APP_VERSION`，当前 0.29.79（版本号�
 
 ### 环境
 
-- 目标运行环境是 GPU 服务器（文档中的 `192.168.0.70:5569`）；本仓库当前签出位置可能没有 GPU/模型/ComfyUI，不要假设服务在本机可跑
+- 目标运行环境是 GPU 服务器（Web 入口 `https://192.168.0.50:8443` 反代到后端 `192.168.0.70:5569`；Agent 端口 5578）；本仓库当前签出位置可能没有 GPU/模型/ComfyUI，不要假设服务在本机可跑
 - Python 解释器：`/opt/conda3/envs/imagegen/bin/python`（torch/diffusers/PIL 等重型依赖在此环境，`requirements.txt` 只列出 BFF 依赖）
 - 关键环境：`/opt/models/`（权重）、`/opt/ComfyUI`（:5568）、vLLM 3.6（:5563）、SQLite `imagehub.db`
 
