@@ -25,7 +25,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
-GATEWAY_VERSION = "0.2.0"
+GATEWAY_VERSION = "0.2.2"
 
 
 def _env(k, d=""):
@@ -50,11 +50,13 @@ AGENT_URL = _env("IMAGEHUB_AGENT_URL", "http://127.0.0.1:5578").rstrip("/")
 AGENT_TOKEN = _env("IMAGEHUB_AGENT_TOKEN", "")
 AGENT_ENV_FILE = _env("OCR_GATEWAY_AGENT_ENV", "/etc/imagehub/agent.env")
 CENTER_CA = _env("OCR_GATEWAY_CA", "/etc/imagehub/agent-ca.crt")
-PATHS = tuple(p for p in _env("OCR_GATEWAY_PATHS",
-                              "/api/upload_with_progress").split(",") if p)
+PATHS = tuple(p for p in _env(
+    "OCR_GATEWAY_PATHS",
+    "/api/upload_with_progress,/api/queue/start").split(",") if p)
 # PATHS 是“会触发工作”的路径：只有它们才申请租约、按需加载；
-# 其它路径（/api/version、/api/tasks、任务轮询、下载、MinerU Web UI、WebSocket）
-# 直接转发，不占卡——否则打开页面就会被 2 秒一次的轮询把模型拉起来。
+# 其它路径（/api/version、/api/tasks、任务轮询、下载、MinerU Web UI）直接转发，
+# 不占卡——否则打开页面就会被 2 秒一次的轮询把模型拉起来。
+# 注意：MinerU UI 是纯 HTTP 轮询，没有 WebSocket；网关不做 WS 透传。
 
 _HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
         "te", "trailers", "transfer-encoding", "upgrade", "host",
@@ -293,6 +295,32 @@ def _gated(path):
     return any(path.startswith(p) for p in PATHS)
 
 
+def _norm_path(raw):
+    """规范化请求路径；无法安全规范化时返回 None（fail-closed）。
+
+    与上游保持同一语义：百分号解码、折叠 . 与 ..、合并重复斜杠。
+    网关用规范化后的路径做门控并转发，避免 `%2e%2e`、`//`、`..` 绕过门控。
+    """
+    from urllib.parse import unquote
+    try:
+        p = unquote(raw)
+    except Exception:
+        return None
+    if not p.startswith("/") or "\x00" in p or "\\" in p:
+        return None
+    parts = []
+    for seg in p.split("/"):
+        if seg in ("", "."):
+            continue
+        if seg == "..":
+            if not parts:
+                return None
+            parts.pop()
+            continue
+        parts.append(seg)
+    return "/" + "/".join(parts)
+
+
 def _json_error(handler, code, err):
     body = json.dumps({"ok": False, "error": err}).encode()
     handler.send_response(code)
@@ -326,65 +354,18 @@ class Handler(BaseHTTPRequestHandler):
         self._handle()
 
     def _handle(self):
-        if self.headers.get("Upgrade", "").lower() == "websocket":
-            self._ws_tunnel()
+        raw = self.path.split("?", 1)[0]
+        norm = _norm_path(raw)
+        if not norm:
+            _json_error(self, 400, "bad_path")
             return
-        path = self.path.split("?", 1)[0]
-        if _gated(path) and MODE == "cluster":
+        if norm != raw:
+            # 用规范化路径转发，保证“门控看到的路径”与上游执行的是同一个
+            self.path = norm + self.path[len(raw):]
+        if _gated(norm) and MODE == "cluster":
             self._serve_cluster()
             return
         self._forward()
-
-    def _ws_tunnel(self):
-        """WebSocket 透传（Gradio 的 /queue/join）；不做租约判断。"""
-        u = urlsplit(UPSTREAM)
-        host = u.hostname or ""
-        if not host:
-            _json_error(self, 502, "upstream_unreachable")
-            return
-        try:
-            upstream = socket.create_connection((host, u.port or 80),
-                                                timeout=10)
-        except OSError:
-            _json_error(self, 502, "upstream_unreachable")
-            return
-        try:
-            lines = [f"{self.command} {self.path} HTTP/1.1"]
-            for k, v in self.headers.items():
-                lines.append(f"{k}: {v}")
-            upstream.sendall(("\r\n".join(lines) + "\r\n\r\n").encode())
-        except OSError:
-            upstream.close()
-            _json_error(self, 502, "upstream_unreachable")
-            return
-        self.close_connection = True
-        try:
-            self.connection.settimeout(None)
-            upstream.settimeout(None)
-        except OSError:
-            pass
-
-        def pipe(src, dst):
-            try:
-                while True:
-                    data = src.recv(65536)
-                    if not data:
-                        break
-                    dst.sendall(data)
-            except OSError:
-                pass
-            finally:
-                try:
-                    dst.shutdown(socket.SHUT_WR)
-                except OSError:
-                    pass
-
-        t = threading.Thread(target=pipe, args=(self.connection, upstream),
-                             daemon=True)
-        t.start()
-        pipe(upstream, self.connection)
-        t.join(timeout=5)
-        upstream.close()
 
     def _serve_cluster(self):
         try:

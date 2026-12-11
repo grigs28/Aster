@@ -7,9 +7,9 @@ ImageHub
 - 租约续期与在途无关（长请求/长下载也续期），续期失败不延长本地有效期（fail-closed）；
 - 防止单个卡死请求长期占卡：serving 超过 MAX_TENURE 且 MinerU 空闲才卸卡释放，
   MinerU 真忙不卸；客户端连接加空闲超时；
-- 网关 0.2.0：非 `/api` 路径与 WebSocket 直接透传（浏览器可打开 MinerU UI、登录回跳），
-  只有 `/api/upload_with_progress` 触发租约/加载；`/api/version`、`/api/tasks` 轮询、
-  下载都不占卡；
+- 网关 0.2.2：路径先规范化再门控（防 `%2e%2e`/`//` 绕过）；只有
+  `/api/upload_with_progress`、`/api/queue/start` 触发租约/加载，
+  页面/轮询/下载不占卡；移除未使用的 WebSocket 透传（MinerU UI 为纯 HTTP 轮询）；
 - 远端受管 GPU 改为 Agent 上报 managed_gpus ∩ 实际卡；未上报即 fail-closed，
   不再默认 [0]；
 - 节点租约接口在服务端夹紧 wait_s≤600s、ttl_s∈[30,86400]。
