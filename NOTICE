@@ -1,5 +1,8 @@
 ImageHub
 
+2026-12-11  v1.29.77 Agent 安装自动配置防火墙：
+- 安装脚本按可用性选择 firewalld/ufw/iptables，只放行中心 IP 访问 Agent 端口；
+- 支持 --no-firewall 跳过；iptables 规则提示需持久化。
 2026-12-11  v1.29.76 Agent 安装目录 root 所有：
 - 修复旧安装遗留：安装目录不再归 imagehub-agent，chown root:root。
 2026-12-11  v1.29.75 Agent 安装信任链改造：

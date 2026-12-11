@@ -13,6 +13,7 @@ GPUS="0,1"
 PORT="5578"
 PIN=""
 CA_ARG=""
+NO_FW=0
 AGENT_USER="imagehub-agent"
 ENV_FILE="/etc/imagehub/agent.env"
 while [ $# -gt 0 ]; do
@@ -24,6 +25,7 @@ while [ $# -gt 0 ]; do
     --port)   PORT="$2"; shift 2;;
     --pin)    PIN="$2"; shift 2;;
     --ca)     CA_ARG="$2"; shift 2;;
+    --no-firewall) NO_FW=1; shift;;
     *) echo "未知参数: $1"; exit 2;;
   esac
 done
@@ -104,4 +106,29 @@ systemctl enable imagehub-agent
 systemctl restart imagehub-agent
 sleep 1
 systemctl --no-pager --full status imagehub-agent | head -5 || true
-echo "Agent 已安装：http://$HOST:$PORT/agent/health（建议防火墙只允许中心访问）"
+
+# 防火墙：只允许中心 IP 访问 Agent 端口
+if [ "$NO_FW" -eq 0 ]; then
+  CENTER_IP=$(echo "$CENTER" | sed -E 's#^https://##; s#:.*$##')
+  if [[ "$CENTER_IP" =~ ^[0-9A-Za-z.-]+$ ]]; then
+    if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld; then
+      firewall-cmd --permanent --add-rich-rule="rule family=\"ipv4\" source address=\"$CENTER_IP\" port port=\"$PORT\" protocol=\"tcp\" accept" >/dev/null \
+        && firewall-cmd --reload >/dev/null \
+        && echo "firewalld：已放行 $CENTER_IP -> $PORT/tcp"
+    elif command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
+      ufw allow from "$CENTER_IP" to any port "$PORT" proto tcp >/dev/null \
+        && echo "ufw：已放行 $CENTER_IP -> $PORT/tcp"
+    elif command -v iptables >/dev/null 2>&1; then
+      if iptables -C INPUT -s "$CENTER_IP" -p tcp --dport "$PORT" -j ACCEPT 2>/dev/null; then
+        echo "iptables：规则已存在"
+      else
+        iptables -I INPUT 1 -s "$CENTER_IP" -p tcp --dport "$PORT" -j ACCEPT \
+          && echo "iptables：已放行 $CENTER_IP -> $PORT/tcp（注意：重启后规则可能丢失，需持久化）"
+      fi
+    else
+      echo "未检测到防火墙工具；请手动只允许 $CENTER_IP 访问 $PORT/tcp"
+    fi
+  fi
+fi
+
+echo "Agent 已安装：http://$HOST:$PORT/agent/health（防火墙仅放行中心 $CENTER_IP 访问）"
