@@ -43,6 +43,9 @@ fi
 case "$CENTER" in https://*) ;; *) echo "拒绝非 HTTPS 中心：$CENTER"; exit 2;; esac
 [[ "$CENTER" =~ ^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?$ ]] || { echo "中心地址格式不合法"; exit 2; }
 [[ "$HOST" =~ ^[0-9A-Za-z.:_-]+$ ]] || { echo "host 含非法字符"; exit 2; }
+case "$HOST" in 0.0.0.0|::|"") echo "拒绝绑定 0.0.0.0/::，请指定内网 IP"; exit 2;; esac
+[[ "$PORT" =~ ^[0-9]{1,5}$ ]] || { echo "port 格式不合法"; exit 2; }
+[ "$PORT" -ge 1 ] && [ "$PORT" -le 65535 ] || { echo "port 超出范围"; exit 2; }
 [[ "$GPUS" =~ ^[0-9,]+$ ]] || { echo "gpus 格式不合法"; exit 2; }
 if [ "$(id -u)" -ne 0 ]; then echo "请以 root 运行"; exit 2; fi
 if [ -z "$CA_ARG" ] && [[ ! "$PIN" =~ ^[0-9a-f]{64}$ ]]; then
@@ -83,11 +86,16 @@ rm -f "$DIR/agent.py"
 install -m 0755 -o root -g root "$TMP/agent.py" "$DIR/agent.py"
 
 # 服务清单：Agent 只按清单里的服务名执行启停（不下发任意命令）
-mkdir -p /etc/imagehub
+install -d -m 0700 -o root -g root /etc/imagehub
 if curl -fsSL --cacert "$CA" \
      --config <(printf 'header = "X-Agent-Token: %s"\n' "$TOKEN") \
      "$CENTER/api/cluster/agent/services.json" -o "$TMP/services.json"; then
-  install -m 0600 -o root -g root "$TMP/services.json" /etc/imagehub/agent_services.json
+  if ! python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert isinstance(d.get("services"), dict)' \
+       "$TMP/services.json" 2>/dev/null; then
+    echo "服务清单 JSON 不合法，保留旧清单"; exit 3
+  fi
+  install -m 0600 -o root -g root "$TMP/services.json" /etc/imagehub/.agent_services.json.new
+  mv -f /etc/imagehub/.agent_services.json.new /etc/imagehub/agent_services.json
   echo "服务清单已安装"
 else
   echo "警告：服务清单获取失败（旧中心？），Agent 仅支持只读状态"
@@ -154,7 +162,7 @@ if [ "$NO_FW" -eq 0 ]; then
         echo "iptables：规则已存在"
       else
         { iptables -I INPUT 1 -s "$CENTER_IP" -p tcp --dport "$PORT" -j ACCEPT \
-          && echo "iptables：已放行 $CENTER_IP -> $PORT/tcp（注意：重启后规则可能丢失，需持久化）"; } \
+          && echo "iptables：已放行 $CENTER_IP -> $PORT/tcp（注意：重启后规则可能丢失；且本分支不保证默认拒绝，请自行确认其它来源无法访问）"; } \
           || echo "iptables 配置失败，请手动放行 $CENTER_IP -> $PORT/tcp"
       fi
     else

@@ -1,5 +1,12 @@
 ImageHub
 
+2026-12-11  v0.29.90 Agent 0.3.1 安全加固：
+- 服务清单只下发非机密 env（剔除 K6_TOKEN；k6 暂不交给 Agent）；
+- 清单读取校验 root 属主/普通文件/不可组写；/etc/imagehub 0700；清单 JSON 校验后原子安装；
+- 同服务 start/stop 互斥、pidfile 原子写；端口兜底按 cmdline 校验归属（不再误杀 5568 上的 ComfyUI）；
+- CUDA_VISIBLE_DEVICES / RAYLIGHT_GPUS / TELA_GPU 必须落在受管卡；
+- path.exists/stat 限制在模型/日志前缀白名单；日志 0600 + O_NOFOLLOW；
+- 代理拒绝上游重定向、流式转发、响应上限 512MB；exec 并发上限 3；Bearer 头大小写不敏感。
 2026-12-11  v0.29.89 Agent 单端口反代与能力扩展（agent 0.3.0）：
 - 新增 /agent/proxy/<port>/...：节点只开 5578，IMG/VID/TTS/ASR/ComfyUI/Tela/Raylight
   保持 127.0.0.1，由 Agent 转发；明确单端口原则，不再逐个开放服务端口；

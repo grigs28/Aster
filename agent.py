@@ -51,6 +51,7 @@ _PATH_PREFIXES = tuple(p for p in os.environ.get(
 ).split(",") if p)
 _EXEC_SEM = threading.Semaphore(3)
 MAX_PROXY_BODY = 64 * 1024 * 1024
+MAX_PROXY_RESPONSE = 512 * 1024 * 1024
 PROXY_TIMEOUT = 900
 ENV_ALLOW = ("CUDA_VISIBLE_DEVICES", "TELA_GPU", "RAYLIGHT_GPUS",
              "ZIMAGE_BALANCED", "QIMAGE_SPLIT", "MOSS_SPLIT", "EDIT_MODE")
@@ -152,6 +153,36 @@ def _port_open(port):
         return s.connect_ex(("127.0.0.1", port)) == 0
 
 
+def _path_allowed(path):
+    try:
+        rp = os.path.realpath(path)
+    except Exception:
+        return False
+    for pre in _PATH_PREFIXES:
+        pre = pre.rstrip("/")
+        if rp == pre or rp.startswith(pre + "/"):
+            return True
+    return False
+
+
+def _auth_token(headers):
+    tok = (headers.get("X-Agent-Token") or "").strip()
+    if tok:
+        return tok
+    auth = headers.get("Authorization") or ""
+    if auth.lower().startswith("bearer "):
+        return auth[7:].strip()
+    return ""
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
 def _pids_on_port(port):
     try:
         out = subprocess.run([_SS, "-lptnH", f"sport = :{int(port)}"],
@@ -237,103 +268,137 @@ def _svc_status(name):
 def _svc_start(name, overrides):
     m, svc = _svc(name)
     port = int(svc.get("port") or 0)
-    if port and _port_open(port):
-        return {"started": False, "already_running": True, "port": port}
-    env = os.environ.copy()
-    for k, v in (svc.get("env") or {}).items():
-        env[str(k)] = str(v)
-    for k, v in (overrides or {}).items():
-        k = str(k)
-        if k not in ENV_ALLOW:
-            raise ValueError(f"不允许覆盖环境变量: {k}")
-        if not _env_ok(k, v):
-            raise ValueError(f"环境变量值不合法: {k}={v}")
-        env[k] = str(v)
-    env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
-
-    cmd = [str(x) for x in (svc.get("cmd") or [])]
-    if not cmd:
-        app = svc.get("app") or ""
-        if not app:
-            raise ValueError(f"服务 {name} 未配置启动命令")
-        py = m.get("python") or "/usr/bin/python3"
-        host = "127.0.0.1" if name == "k6" else "0.0.0.0"
-        cmd = [py, "-m", "uvicorn", app, "--host", host,
-               "--port", str(port)]
-    if name == "h3" and "--backend" in cmd:
-        devs = [x for x in env.get("CUDA_VISIBLE_DEVICES", "0,1").split(",")
-                if x.strip()]
-        spec = ("diffusion=CUDA0,llm=CUDA0,vae=CUDA0" if len(devs) < 2
-                else "diffusion=CUDA0,llm=CUDA1,vae=CUDA1")
-        cmd[cmd.index("--backend") + 1] = spec
-
-    os.makedirs(PID_DIR, exist_ok=True)
-    os.makedirs(LOG_DIR, exist_ok=True)
-    log_path = os.path.join(LOG_DIR, f"imagehub_{name}.log")
-    with open(log_path, "ab", buffering=0) as log:
-        p = subprocess.Popen(cmd, cwd=svc.get("cwd") or "/", env=env,
-                             stdout=log, stderr=log, start_new_session=True)
-    with open(_pidfile(name), "w", encoding="utf-8") as f:
-        f.write(str(p.pid))
-
-    timeout = int(svc.get("timeout") or 600)
-    t0 = time.time()
-    while time.time() - t0 < timeout:
-        time.sleep(2)
+    with _svc_lock(name):
         if port and _port_open(port):
-            return {"started": True, "pid": p.pid, "port": port,
-                    "waited_s": round(time.time() - t0, 1)}
-        rc = p.poll()
-        if rc is not None and rc != 0:
-            raise RuntimeError(
-                f"服务 {name} 启动失败，退出码 {rc}，详见 {log_path}")
-    raise TimeoutError(f"服务 {name} 启动超时（{timeout}s），详见 {log_path}")
+            if _port_owned(port, svc):
+                return {"started": False, "already_running": True, "port": port}
+            raise ValueError(f"端口 {port} 被其它服务占用，拒绝启动 {name}")
+        env = os.environ.copy()
+        for k, v in (svc.get("env") or {}).items():
+            env[str(k)] = str(v)
+        for k, v in (overrides or {}).items():
+            k = str(k)
+            if k not in ENV_ALLOW:
+                raise ValueError(f"不允许覆盖环境变量: {k}")
+            if not _env_ok(k, v):
+                raise ValueError(f"环境变量值不合法: {k}={v}")
+            env[k] = str(v)
+        managed = set(_managed())
+        if managed:
+            for key in ("CUDA_VISIBLE_DEVICES", "RAYLIGHT_GPUS"):
+                val = str(env.get(key) or "")
+                nums = {int(x) for x in val.split(",") if x.strip().isdigit()}
+                if nums and not nums <= managed:
+                    raise ValueError(f"{key} 必须在受管卡 {sorted(managed)} 内")
+            tela = str(env.get("TELA_GPU") or "")
+            if tela.isdigit() and int(tela) not in managed:
+                raise ValueError(f"TELA_GPU 必须在受管卡 {sorted(managed)} 内")
+        env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
+        cmd = [str(x) for x in (svc.get("cmd") or [])]
+        if not cmd:
+            app = svc.get("app") or ""
+            if not app:
+                raise ValueError(f"服务 {name} 未配置启动命令")
+            py = m.get("python") or "/usr/bin/python3"
+            host = "127.0.0.1" if name == "k6" else "0.0.0.0"
+            cmd = [py, "-m", "uvicorn", app, "--host", host,
+                   "--port", str(port)]
+        if name == "h3" and "--backend" in cmd:
+            devs = [x for x in env.get("CUDA_VISIBLE_DEVICES", "0,1").split(",")
+                    if x.strip()]
+            spec = ("diffusion=CUDA0,llm=CUDA0,vae=CUDA0" if len(devs) < 2
+                    else "diffusion=CUDA0,llm=CUDA1,vae=CUDA1")
+            cmd[cmd.index("--backend") + 1] = spec
+
+        os.makedirs(PID_DIR, exist_ok=True)
+        os.makedirs(LOG_DIR, exist_ok=True)
+        log_path = os.path.join(LOG_DIR, f"imagehub_{name}.log")
+        try:
+            fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND
+                         | os.O_NOFOLLOW, 0o600)
+        except OSError as e:
+            raise RuntimeError(f"日志不可写（疑似符号链接）: {e}")
+        with os.fdopen(fd, "ab", buffering=0) as log:
+            p = subprocess.Popen(cmd, cwd=svc.get("cwd") or "/", env=env,
+                                 stdout=log, stderr=log,
+                                 start_new_session=True)
+        _write_pid(name, p.pid)
+
+        def _abort(msg):
+            try:
+                os.killpg(os.getpgid(p.pid), 15)
+                time.sleep(1)
+                os.killpg(os.getpgid(p.pid), 9)
+            except Exception:
+                pass
+            try:
+                os.remove(_pidfile(name))
+            except OSError:
+                pass
+            raise RuntimeError(msg)
+
+        timeout = int(svc.get("timeout") or 600)
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            time.sleep(2)
+            if port and _port_open(port):
+                if not _port_owned(port, svc):
+                    _abort(f"端口 {port} 被其它服务占用")
+                return {"started": True, "pid": p.pid, "port": port,
+                        "waited_s": round(time.time() - t0, 1)}
+            rc = p.poll()
+            if rc is not None and rc != 0:
+                _abort(f"服务 {name} 启动失败，退出码 {rc}，详见 {log_path}")
+        _abort(f"服务 {name} 启动超时（{timeout}s），详见 {log_path}")
 
 
 def _svc_stop(name):
     _, svc = _svc(name)
     port = int(svc.get("port") or 0)
     container = svc.get("container") or ""
-    if container:
-        subprocess.run([_DOCKER, "stop", "-t", "10", container],
-                       capture_output=True, text=True, timeout=40)
-    pid = _read_pid(name)
-    needle = svc.get("app") or os.path.basename(
-        (svc.get("cmd") or [""])[0] or "")
-    if pid and _pid_matches(pid, needle):
-        try:
-            os.killpg(os.getpgid(pid), 15)
-        except Exception:
+    needle = _needle(svc)
+    with _svc_lock(name):
+        if container:
+            subprocess.run([_DOCKER, "stop", "-t", "10", container],
+                           capture_output=True, text=True, timeout=40)
+        pid = _read_pid(name)
+        if pid and _pid_matches(pid, needle):
             try:
-                os.kill(pid, 15)
+                os.killpg(os.getpgid(pid), 15)
             except Exception:
-                pass
-        t0 = time.time()
-        while time.time() - t0 < 20:
-            if not port or not _port_open(port):
-                break
-            time.sleep(1)
+                try:
+                    os.kill(pid, 15)
+                except Exception:
+                    pass
+            t0 = time.time()
+            while time.time() - t0 < 20:
+                if not port or not _port_open(port):
+                    break
+                time.sleep(1)
+            if port and _port_open(port):
+                try:
+                    os.killpg(os.getpgid(pid), 9)
+                except Exception:
+                    pass
+                time.sleep(2)
         if port and _port_open(port):
-            try:
-                os.killpg(os.getpgid(pid), 9)
-            except Exception:
-                pass
-            time.sleep(2)
-    if port and _port_open(port):
-        pid2 = _pid_on_port(port)
-        if pid2:
-            try:
-                os.kill(pid2, 15)
-                time.sleep(4)
-                if _port_open(port):
-                    os.kill(pid2, 9)
-            except Exception:
-                pass
-    try:
-        os.remove(_pidfile(name))
-    except OSError:
-        pass
-    return {"stopped": True, "listening": _port_open(port) if port else False}
+            for pid2 in _pids_on_port(port):
+                if not _pid_matches(pid2, needle):
+                    continue          # 端口归属校验：不杀 ComfyUI/docker-proxy
+                try:
+                    os.kill(pid2, 15)
+                    time.sleep(4)
+                    if _port_open(port):
+                        os.kill(pid2, 9)
+                except Exception:
+                    pass
+        try:
+            os.remove(_pidfile(name))
+        except OSError:
+            pass
+        return {"stopped": True,
+                "listening": _port_open(port) if port else False}
 
 
 def _comfy(action):
@@ -367,6 +432,8 @@ def _path_exists(paths):
         p = str(p)
         if not p.startswith("/"):
             raise ValueError("只接受绝对路径")
+        if not _path_allowed(p):
+            raise ValueError(f"路径不在白名单: {p}")
         out.append({"path": p, "exists": os.path.exists(p)})
     return {"paths": out}
 
@@ -532,9 +599,11 @@ def _path_stat(paths):
         p = str(p)
         if not p.startswith("/"):
             raise ValueError("只接受绝对路径")
+        if not _path_allowed(p):
+            raise ValueError(f"路径不在白名单: {p}")
         item = {"path": p, "exists": os.path.exists(p)}
         try:
-            st = os.stat(p)
+            st = os.lstat(p)
             item.update({"size": st.st_size, "mtime": st.st_mtime,
                          "is_dir": os.path.isdir(p)})
         except OSError:
@@ -599,6 +668,7 @@ def _exec(op, req):
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "ImageHubAgent/" + AGENT_VERSION
+    timeout = 120
 
     def _json(self, code, body):
         data = json.dumps(body, ensure_ascii=False).encode()
@@ -611,9 +681,7 @@ class Handler(BaseHTTPRequestHandler):
     def _ok(self):
         if not TOKEN:
             return False
-        got = (self.headers.get("X-Agent-Token")
-               or self.headers.get("Authorization", "").replace("Bearer ", "")
-               or "").strip()
+        got = _auth_token(self.headers)
         return hmac.compare_digest(got, TOKEN)
 
     def _proxy(self, port, path):
@@ -641,19 +709,46 @@ class Handler(BaseHTTPRequestHandler):
         req = urllib.request.Request(url, data=body, headers=headers,
                                      method=self.command)
         try:
-            with urllib.request.urlopen(req, timeout=PROXY_TIMEOUT) as r:
-                data = r.read()
+            with _NO_REDIRECT_OPENER.open(req, timeout=PROXY_TIMEOUT) as r:
+                if r.status in (301, 302, 303, 307, 308):
+                    self._json(502, {"ok": False,
+                                     "error": "上游重定向被拒绝"})
+                    return
+                length = r.headers.get("Content-Length")
+                chunked = length is None
                 self.send_response(r.status)
                 for k, v in r.headers.items():
                     if k.lower() in ("transfer-encoding", "connection",
                                      "content-length"):
                         continue
                     self.send_header(k, v)
-                self.send_header("Content-Length", str(len(data)))
+                if chunked:
+                    self.send_header("Transfer-Encoding", "chunked")
+                else:
+                    self.send_header("Content-Length", length)
                 self.end_headers()
-                if self.command != "HEAD":
-                    self.wfile.write(data)
+                if self.command == "HEAD":
+                    return
+                sent = 0
+                while True:
+                    chunk = r.read(65536)
+                    if not chunk:
+                        break
+                    sent += len(chunk)
+                    if sent > MAX_PROXY_RESPONSE:
+                        break
+                    if chunked:
+                        self.wfile.write((format(len(chunk), "X")
+                                          + chr(13) + chr(10)).encode()
+                                         + chunk + bytes([13, 10]))
+                    else:
+                        self.wfile.write(chunk)
+                if chunked:
+                    self.wfile.write(bytes([48, 13, 10, 13, 10]))
         except urllib.error.HTTPError as e:
+            if e.code in (301, 302, 303, 307, 308):
+                self._json(502, {"ok": False, "error": "上游重定向被拒绝"})
+                return
             data = e.read()
             self.send_response(e.code)
             ctype = e.headers.get("Content-Type") if e.headers else ""
@@ -732,6 +827,9 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(req, dict):
             self._json(400, {"ok": False, "error": "JSON 必须是对象"})
             return
+        if not _EXEC_SEM.acquire(timeout=30):
+            self._json(503, {"ok": False, "error": "执行并发已满，稍后重试"})
+            return
         try:
             out = _exec(req.get("op"), req)
         except ValueError as e:
@@ -740,6 +838,8 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             self._json(500, {"ok": False, "error": str(e)[:300]})
             return
+        finally:
+            _EXEC_SEM.release()
         body: dict = {"ok": True}
         body.update(out)
         self._json(200, body)

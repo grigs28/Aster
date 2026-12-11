@@ -54,7 +54,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.29.89"        # ImageHub 版本号（1.29.10：版本提醒修复）
+APP_VERSION = "0.29.90"        # ImageHub 版本号（1.29.10：版本提醒修复）
 APP_BUILD = "2026-12-11"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -5363,21 +5363,34 @@ def _agent_install_script():
         return ""
 
 
+# Agent 清单只下发启动所需的非机密环境变量；TOKEN/SECRET/KEY 一律不出中心
+_AGENT_ENV_ALLOW = {
+    "CUDA_VISIBLE_DEVICES", "QIMAGE_VAE_TILING", "ZIMAGE_BALANCED",
+    "MOSS_SPLIT", "EDIT_MODE", "KANDINSKY_MODEL_DIR",
+}
+
+
 def _agent_service_manifest():
-    """节点服务清单：Agent 据此执行白名单启停（不下发任意命令）。"""
+    """节点服务清单：Agent 据此执行白名单启停（不下发任意命令/机密）。"""
     svcs = {}
     for name, s in SERVICES.items():
         if not isinstance(s, dict):
             continue
         if not (s.get("app") or s.get("cmd") or s.get("container")):
             continue
+        if name == "k6":
+            # k6 启动需要 K6_TOKEN；在节点级密钥注入方案落地前不交给 Agent
+            continue
+        env = {str(k): str(v) for k, v in (s.get("env") or {}).items()
+               if str(k) in _AGENT_ENV_ALLOW}
+        if str(s.get("env", {}).get("K6_TOKEN") or ""):
+            env.pop("K6_TOKEN", None)
         svcs[name] = {
             "port": int(s.get("port") or 0),
             "cwd": s.get("cwd") or BASE_DIR,
             "app": s.get("app") or "",
             "cmd": [str(x) for x in (s.get("cmd") or [])],
-            "env": {str(k): str(v)
-                    for k, v in (s.get("env") or {}).items()},
+            "env": env,
             "container": s.get("container") or "",
             "health_path": s.get("health_path") or "/health",
             "api": s.get("api") or "",
