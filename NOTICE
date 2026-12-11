@@ -1,5 +1,7 @@
 ImageHub
 
+2026-12-11  v1.29.70 Agent 安装脚本适配自签证书：
+- 默认 curl -k（内网中心自签），支持 --ca 指定证书做严格校验。
 2026-12-11  v1.29.69 本机 Agent 安装：
 - 本机卡片也提供「安装 Agent」，token 存 settings.local_agent_token；
 - 公开 /api/settings 同步剔除该 token。

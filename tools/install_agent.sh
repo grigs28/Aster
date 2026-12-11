@@ -9,12 +9,14 @@ CENTER=""
 TOKEN=""
 GPUS="0,1"
 PORT="5578"
+CURL_OPTS="-fsSL -k"     # 中心默认自签证书；可用 --ca 指定证书后改为严格校验
 while [ $# -gt 0 ]; do
   case "$1" in
     --center) CENTER="$2"; shift 2;;
     --token)  TOKEN="$2"; shift 2;;
     --gpus)   GPUS="$2"; shift 2;;
     --port)   PORT="$2"; shift 2;;
+    --ca)     CURL_OPTS="-fsSL --cacert $2"; shift 2;;
     *) echo "未知参数: $1"; exit 2;;
   esac
 done
@@ -24,7 +26,7 @@ done
 DIR=/opt/vLLM/imagehub-agent
 mkdir -p "$DIR"
 
-curl -fsSL -H "X-Agent-Token: $TOKEN" "$CENTER/api/cluster/agent/agent.py" -o "$DIR/agent.py"
+curl $CURL_OPTS -H "X-Agent-Token: $TOKEN" "$CENTER/api/cluster/agent/agent.py" -o "$DIR/agent.py"
 chmod 755 "$DIR/agent.py"
 
 cat >/etc/systemd/system/imagehub-agent.service <<UNIT
