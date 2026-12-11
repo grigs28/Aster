@@ -25,7 +25,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
-GATEWAY_VERSION = "0.1.2"
+GATEWAY_VERSION = "0.1.3"
 
 
 def _env(k, d=""):
@@ -42,6 +42,8 @@ DOMAIN = "OCR"
 WAIT_S = int(_env("OCR_GATEWAY_WAIT_S", "600"))
 TTL_S = int(_env("OCR_GATEWAY_TTL_S", "900"))
 IDLE_GRACE = float(_env("OCR_GATEWAY_IDLE_GRACE", "15"))
+MAX_TENURE = float(_env("OCR_GATEWAY_MAX_TENURE_S", "600"))
+CLIENT_TIMEOUT = float(_env("OCR_GATEWAY_CLIENT_TIMEOUT", "300"))
 UNLOAD_ON_IDLE = _env("OCR_GATEWAY_UNLOAD_ON_IDLE", "1") == "1"
 FORWARD_TIMEOUT = float(_env("OCR_GATEWAY_FORWARD_TIMEOUT", "3600"))
 AGENT_URL = _env("IMAGEHUB_AGENT_URL", "http://127.0.0.1:5578").rstrip("/")
@@ -121,8 +123,26 @@ def _agent_exec(op, timeout=30):
 _lease_lock = threading.Lock()
 _lease = {"id": "", "epoch": 0, "expires": 0.0}
 _lease_state = {"unloading": False}
-_inflight = 0
-_stats = {"acquired": 0, "released": 0, "timeouts": 0, "loads": 0}
+_serving = 0                 # 已拿到租约、正在加载/转发/读上传体的请求数
+_serving_since = 0.0         # 最早的 serving 请求开始时间（用于卡死判定）
+_stats = {"acquired": 0, "released": 0, "timeouts": 0, "loads": 0,
+          "stalled": 0}
+
+
+def _serving_enter():
+    global _serving, _serving_since
+    with _lease_lock:
+        if _serving == 0:
+            _serving_since = time.time()
+        _serving += 1
+
+
+def _serving_exit():
+    global _serving, _serving_since
+    with _lease_lock:
+        _serving = max(0, _serving - 1)
+        if _serving == 0:
+            _serving_since = 0.0
 
 
 def _lease_valid():
@@ -220,7 +240,8 @@ def _idle_monitor():
         time.sleep(5)
         with _lease_lock:
             held = bool(_lease["id"])
-            inflight = _inflight
+            serving = _serving
+            since = _serving_since
         if not held:
             idle_since = None
             continue
@@ -228,9 +249,15 @@ def _idle_monitor():
         if time.time() - renewed_at > max(30, TTL_S // 3):
             if _lease_renew():
                 renewed_at = time.time()
-        if inflight:
+        # serving 超过 MAX_TENURE 视为卡死（例如客户端只发一半请求体）：
+        # 继续往下走空闲判断，MinerU 真忙（active>0）时不会卸，真闲才卸。
+        stalled = bool(serving) and since > 0 and \
+            time.time() - since > MAX_TENURE
+        if serving and not stalled:
             idle_since = None
             continue
+        if stalled:
+            _stats["stalled"] += 1
         st = _agent_exec("ocr.status", timeout=10)
         busy = (not st.get("ok")
                 or int(st.get("active_requests") or 0) > 0
@@ -241,7 +268,7 @@ def _idle_monitor():
             idle_since = idle_since or time.time()
         if idle_since and time.time() - idle_since >= IDLE_GRACE:
             with _lease_lock:
-                if _inflight or not _lease["id"]:
+                if (_serving and not stalled) or not _lease["id"]:
                     idle_since = None
                     continue
                 _lease_state["unloading"] = True
@@ -273,6 +300,7 @@ def _json_error(handler, code, err):
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "AsterOcrGateway/" + GATEWAY_VERSION
+    timeout = CLIENT_TIMEOUT       # 客户端空闲读写超时，防止半截请求长期占租约
 
     def log_message(self, format, *args):
         pass
@@ -299,17 +327,10 @@ class Handler(BaseHTTPRequestHandler):
         self._handle()
 
     def _handle(self):
-        global _inflight
         if self._reject():
             return
         if MODE == "cluster":
-            with _lease_lock:
-                _inflight += 1
-            try:
-                self._serve_cluster()
-            finally:
-                with _lease_lock:
-                    _inflight -= 1
+            self._serve_cluster()
             return
         self._forward()
 
@@ -337,17 +358,21 @@ class Handler(BaseHTTPRequestHandler):
         if not valid:
             _json_error(self, 503, "lease_lost")
             return
-        ok, r = _ensure_loaded()
-        if not ok:
-            _json_error(self, 503, str(r.get("error") or "load_failed"))
-            return
-        # 加载期间租约可能过期/被回收：转发前再确认一次
-        with _lease_lock:
-            valid = _lease_valid()
-        if not valid:
-            _json_error(self, 503, "lease_lost")
-            return
-        self._forward()
+        _serving_enter()
+        try:
+            ok, r = _ensure_loaded()
+            if not ok:
+                _json_error(self, 503, str(r.get("error") or "load_failed"))
+                return
+            # 加载期间租约可能过期/被回收：转发前再确认一次
+            with _lease_lock:
+                valid = _lease_valid()
+            if not valid:
+                _json_error(self, 503, "lease_lost")
+                return
+            self._forward()
+        finally:
+            _serving_exit()
 
     def _forward(self):
         u = urlsplit(UPSTREAM)

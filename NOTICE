@@ -5,6 +5,8 @@ ImageHub
 - 网关按在途请求计数 + unloading 标志：空闲回收不会误卸进行中的请求；
   转发前复核租约，失效返回 lease_lost；
 - 租约续期与在途无关（长请求/长下载也续期），续期失败不延长本地有效期（fail-closed）；
+- 防止单个卡死请求长期占卡：serving 超过 MAX_TENURE 且 MinerU 空闲才卸卡释放，
+  MinerU 真忙不卸；客户端连接加空闲超时；
 - 远端受管 GPU 改为 Agent 上报 managed_gpus ∩ 实际卡；未上报即 fail-closed，
   不再默认 [0]；
 - 节点租约接口在服务端夹紧 wait_s≤600s、ttl_s∈[30,86400]。
