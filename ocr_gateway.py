@@ -25,7 +25,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
-GATEWAY_VERSION = "0.1.3"
+GATEWAY_VERSION = "0.2.0"
 
 
 def _env(k, d=""):
@@ -51,6 +51,8 @@ AGENT_TOKEN = _env("IMAGEHUB_AGENT_TOKEN", "")
 AGENT_ENV_FILE = _env("OCR_GATEWAY_AGENT_ENV", "/etc/imagehub/agent.env")
 CENTER_CA = _env("OCR_GATEWAY_CA", "/etc/imagehub/agent-ca.crt")
 PATHS = tuple(p for p in _env("OCR_GATEWAY_PATHS", "/api/").split(",") if p)
+# PATHS 是受租约保护的路径；其它路径（MinerU Web UI 静态资源等）原样转发，
+# 不申请租约、不触发加载，避免打开页面就占卡。
 
 _HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
         "te", "trailers", "transfer-encoding", "upgrade", "host",
@@ -284,7 +286,8 @@ def _idle_monitor():
                     _lease_state["unloading"] = False
 
 
-def _allowed(path):
+def _gated(path):
+    """只有白名单路径需要租约/加载；其余路径（Web UI/静态资源）直接转发。"""
     return any(path.startswith(p) for p in PATHS)
 
 
@@ -305,12 +308,6 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         pass
 
-    def _reject(self):
-        if not _allowed(self.path.split("?", 1)[0]):
-            _json_error(self, 404, "not_found")
-            return True
-        return False
-
     def do_GET(self):
         self._handle()
 
@@ -327,12 +324,65 @@ class Handler(BaseHTTPRequestHandler):
         self._handle()
 
     def _handle(self):
-        if self._reject():
+        if self.headers.get("Upgrade", "").lower() == "websocket":
+            self._ws_tunnel()
             return
-        if MODE == "cluster":
+        path = self.path.split("?", 1)[0]
+        if _gated(path) and MODE == "cluster":
             self._serve_cluster()
             return
         self._forward()
+
+    def _ws_tunnel(self):
+        """WebSocket 透传（Gradio 的 /queue/join）；不做租约判断。"""
+        u = urlsplit(UPSTREAM)
+        host = u.hostname or ""
+        if not host:
+            _json_error(self, 502, "upstream_unreachable")
+            return
+        try:
+            upstream = socket.create_connection((host, u.port or 80),
+                                                timeout=10)
+        except OSError:
+            _json_error(self, 502, "upstream_unreachable")
+            return
+        try:
+            lines = [f"{self.command} {self.path} HTTP/1.1"]
+            for k, v in self.headers.items():
+                lines.append(f"{k}: {v}")
+            upstream.sendall(("\r\n".join(lines) + "\r\n\r\n").encode())
+        except OSError:
+            upstream.close()
+            _json_error(self, 502, "upstream_unreachable")
+            return
+        self.close_connection = True
+        try:
+            self.connection.settimeout(None)
+            upstream.settimeout(None)
+        except OSError:
+            pass
+
+        def pipe(src, dst):
+            try:
+                while True:
+                    data = src.recv(65536)
+                    if not data:
+                        break
+                    dst.sendall(data)
+            except OSError:
+                pass
+            finally:
+                try:
+                    dst.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
+
+        t = threading.Thread(target=pipe, args=(self.connection, upstream),
+                             daemon=True)
+        t.start()
+        pipe(upstream, self.connection)
+        t.join(timeout=5)
+        upstream.close()
 
     def _serve_cluster(self):
         try:
