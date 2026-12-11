@@ -56,7 +56,7 @@ from starlette.concurrency import run_in_threadpool
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.29.96"        # ImageHub 版本号（1.29.10：版本提醒修复）
+APP_VERSION = "0.29.97"        # ImageHub 版本号（1.29.10：版本提醒修复）
 APP_BUILD = "2026-12-11"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -794,6 +794,28 @@ def _forward_auth_ok(request, body):
         if ok:
             return True
     return False
+
+
+_NODE_ALLOW = ("/v1/", "/api/compare", "/api/edit", "/api/design/",
+               "/api/video/", "/api/tts/", "/api/asr/", "/api/status",
+               "/api/models", "/api/queue", "/api/gpu", "/api/history",
+               "/api/jobs/", "/image/", "/thumb/", "/api/version")
+
+
+def _node_allowed(path):
+    return any(path == p or path.startswith(p.rstrip("/") + "/")
+               or (p.endswith("/") and path.startswith(p))
+               for p in _NODE_ALLOW)
+
+
+@app.middleware("http")
+async def _node_gate(request: Request, call_next):
+    if APP_ROLE != "node":
+        return await call_next(request)
+    path = request.url.path
+    if not _node_allowed(path):
+        return JSONResponse({"error": "not found"}, status_code=404)
+    return await call_next(request)
 
 
 @app.middleware("http")

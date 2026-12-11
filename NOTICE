@@ -1,5 +1,9 @@
 ImageHub
 
+2026-12-11  v0.29.97 节点角色：
+- IMAGEHUB_ROLE=node：只保留域 API（/v1、/api/compare|edit|design|video|tts|asr|status|models|queue|gpu|history、/image、/thumb、/api/version）；
+  Web/SSO/Admin/servers/cluster/settings 一律 404；
+- 70 节点以 node 角色运行，作为中心 50 的域服务。
 2026-12-11  v0.29.96 会话与转发鉴权加固：
 - SESSION_SECRET 缺失/默认/过短时：center 角色拒绝启动；其它角色随机生成（重启后会话失效）；
 - 转发只读白名单移除 /api/history、/image/、/thumb/，这些必须带会话或 API Key；
