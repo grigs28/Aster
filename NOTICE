@@ -1,5 +1,11 @@
 ImageHub
 
+2026-12-11  v1.29.63 openGauss 后端安全加固：
+- 连接池：Conn.close 幂等、__del__/with 自动归还，坏连接 close=True 丢弃；
+- readonly=True 真正生效（会话 default_transaction_read_only，归还前复位）；
+- PG 配置但驱动不可用改为 fail-closed（拒绝静默回退 SQLite）；DSN 延迟读取，兼容 .env 加载顺序；
+- 图片统计改回 SQL（openGauss jsonb_array_elements），不再全表拉取；
+- 迁移工具重跑不再覆盖 is_admin/source/role/enabled/key_hash/key_plain 等安全列。
 2026-12-11  v1.29.62 迁移 openGauss（192.168.0.39:5432）：
 - 新增 pgdb 后端：设置 IMAGEHUB_PG_HOST 等环境变量后 BFF 全量读写 openGauss；
 - 兼容层：? 占位符翻译、PRAGMA 忽略、连接池、search_path=imagehub；

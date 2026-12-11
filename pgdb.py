@@ -8,6 +8,8 @@
 - `PRAGMA ...` 直接忽略
 - `conn.execute(sql, params)` 返回带 fetchone/fetchall 的游标
 - 每连接设置 search_path=imagehub,public
+- readonly=True 时设置会话只读，归还连接前复位
+- 连接归还幂等；异常/垃圾回收时自动归还，坏连接直接丢弃
 """
 import os
 import threading
@@ -15,27 +17,33 @@ import threading
 import psycopg2
 from psycopg2 import pool as pgpool
 
-SCHEMA = os.environ.get("IMAGEHUB_PG_SCHEMA", "imagehub").strip() or "imagehub"
+_BROKEN = (psycopg2.OperationalError, psycopg2.InterfaceError)
 
 
-def _dsn():
-    dsn = os.environ.get("IMAGEHUB_PG_DSN", "").strip()
-    if dsn:
-        return dsn
+def _schema():
+    return os.environ.get("IMAGEHUB_PG_SCHEMA", "imagehub").strip() or "imagehub"
+
+
+def dsn():
+    """按当前环境变量计算 DSN（延迟到调用时，确保 .env 已加载）。"""
+    value = os.environ.get("IMAGEHUB_PG_DSN", "").strip()
+    if value:
+        return value
     host = os.environ.get("IMAGEHUB_PG_HOST", "").strip()
     if not host:
         return ""
-    parts = [f"host={host}",
-             f"port={os.environ.get('IMAGEHUB_PG_PORT', '5432')}",
-             f"user={os.environ.get('IMAGEHUB_PG_USER', 'grigs')}",
-             f"password={os.environ.get('IMAGEHUB_PG_PASSWORD', '')}",
-             f"dbname={os.environ.get('IMAGEHUB_PG_DB', 'postgres')}",
-             "connect_timeout=5"]
-    return " ".join(parts)
+    return " ".join([
+        f"host={host}",
+        f"port={os.environ.get('IMAGEHUB_PG_PORT', '5432')}",
+        f"user={os.environ.get('IMAGEHUB_PG_USER', 'grigs')}",
+        f"password={os.environ.get('IMAGEHUB_PG_PASSWORD', '')}",
+        f"dbname={os.environ.get('IMAGEHUB_PG_DB', 'postgres')}",
+        "connect_timeout=5",
+    ])
 
 
-DSN = _dsn()
-ENABLED = bool(DSN)
+def enabled():
+    return bool(dsn())
 
 
 class Cursor:
@@ -67,66 +75,123 @@ class Cursor:
 
 
 class Conn:
-    """psycopg2 连接的 sqlite 风格包装（同一线程使用，close 归还连接池）。"""
+    """psycopg2 连接的 sqlite 风格包装；close 幂等并归还连接池。"""
 
-    def __init__(self, raw, pool):
+    def __init__(self, raw, pool, readonly=False):
         self._raw = raw
         self._pool = pool
+        self._readonly = readonly
+        self._closed = False
+        self._broken = False
 
+    # ---- sqlite 风格接口 ----
     def execute(self, sql, params=None):
         text = (sql or "").strip()
         if text.upper().startswith("PRAGMA"):
             return Cursor(self._raw.cursor())
-        cur = self._raw.cursor()
-        cur.execute((sql or "").replace("?", "%s"), params or None)
-        return Cursor(cur)
+        try:
+            cur = self._raw.cursor()
+            cur.execute((sql or "").replace("?", "%s"), params or None)
+            return Cursor(cur)
+        except _BROKEN:
+            self._broken = True
+            raise
 
     def cursor(self):
         return Cursor(self._raw.cursor())
 
     def commit(self):
-        self._raw.commit()
+        try:
+            self._raw.commit()
+        except _BROKEN:
+            self._broken = True
+            raise
 
     def rollback(self):
         try:
             self._raw.rollback()
         except Exception:
+            self._broken = True
+
+    # ---- 生命周期 ----
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        raw = self._raw
+        try:
+            if self._readonly:
+                try:
+                    with raw.cursor() as c:
+                        c.execute("SET default_transaction_read_only = off")
+                    raw.commit()
+                except Exception:
+                    self._broken = True
+            else:
+                try:
+                    raw.rollback()
+                except Exception:
+                    self._broken = True
+        finally:
+            try:
+                self._pool.putconn(raw, close=self._broken)
+            except Exception:
+                try:
+                    raw.close()
+                except Exception:
+                    pass
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
             pass
 
-    def close(self):
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
         try:
-            self._raw.rollback()
-        except Exception:
-            pass
-        try:
-            self._pool.putconn(self._raw)
-        except Exception:
-            try:
-                self._raw.close()
-            except Exception:
-                pass
+            if exc_type is not None:
+                self.rollback()
+        finally:
+            self.close()
+        return False
 
 
 _pool = None
 _pool_lock = threading.Lock()
 
 
-def connect(readonly=False):
+def _get_pool():
     global _pool
-    if not ENABLED:
-        raise RuntimeError("openGauss 未配置")
     with _pool_lock:
         if _pool is None:
-            _pool = pgpool.ThreadedConnectionPool(1, 16, DSN)
-    raw = _pool.getconn()
-    try:
-        with raw.cursor() as c:
-            c.execute(f"SET search_path TO {SCHEMA}, public")
-        raw.commit()
-    except Exception:
-        _pool.putconn(raw)
-        raise
-    return Conn(raw, _pool)
+            _pool = pgpool.ThreadedConnectionPool(1, 32, dsn())
+        return _pool
+
+
+def connect(readonly=False):
+    if not enabled():
+        raise RuntimeError("openGauss 未配置")
+    pool = _get_pool()
+    raw = None
+    for _attempt in (1, 2):
+        raw = pool.getconn()
+        try:
+            with raw.cursor() as c:
+                c.execute(f"SET search_path TO {_schema()}, public")
+                if readonly:
+                    c.execute("SET default_transaction_read_only = on")
+            raw.commit()
+            return Conn(raw, pool, readonly=readonly)
+        except Exception:
+            try:
+                pool.putconn(raw, close=True)
+            except Exception:
+                pass
+            raw = None
+    raise RuntimeError("openGauss 连接初始化失败")
 
 
 _SCHEMA_READY = False
@@ -193,12 +258,13 @@ def ensure_schema():
     with _SCHEMA_LOCK:
         if _SCHEMA_READY:
             return
-        raw = psycopg2.connect(DSN)
+        schema = _schema()
+        raw = psycopg2.connect(dsn())
         raw.autocommit = True
         try:
             with raw.cursor() as c:
-                c.execute(f"CREATE SCHEMA IF NOT EXISTS {SCHEMA}")
-                c.execute(f"SET search_path TO {SCHEMA}, public")
+                c.execute(f"CREATE SCHEMA IF NOT EXISTS {schema}")
+                c.execute(f"SET search_path TO {schema}, public")
                 for ddl in _DDL:
                     c.execute(ddl)
                 c.execute("UPDATE jobs SET status='interrupted' "

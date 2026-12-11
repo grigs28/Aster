@@ -29,7 +29,6 @@ try:
     import pgdb
 except Exception:            # psycopg2 未安装时保持本地 SQLite
     pgdb = None
-_PG_ON = bool(os.environ.get("IMAGEHUB_PG_DSN") or os.environ.get("IMAGEHUB_PG_HOST")) and pgdb is not None
 import random
 import re
 import signal
@@ -52,7 +51,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.29.62"        # ImageHub 版本号（1.29.10：版本提醒修复）
+APP_VERSION = "1.29.63"        # ImageHub 版本号（1.29.10：版本提醒修复）
 APP_BUILD = "2026-12-10"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -1011,12 +1010,22 @@ _schema_lock = threading.Lock()
 _schema_ready = False
 
 
+def _pg_enabled():
+    """是否使用 openGauss；配置了 PG 但驱动不可用时拒绝回退（fail-closed）。"""
+    configured = bool(os.environ.get("IMAGEHUB_PG_DSN") or os.environ.get("IMAGEHUB_PG_HOST"))
+    if not configured:
+        return False
+    if pgdb is None:
+        raise RuntimeError("已配置 IMAGEHUB_PG_*，但 psycopg2/pgdb 不可用；拒绝回退 SQLite")
+    return True
+
+
 def _ensure_schema():
     """建表、WAL、迁移、索引、启动中断标记，只执行一次。"""
     global _schema_ready
     if _schema_ready:
         return
-    if _PG_ON:
+    if _pg_enabled():
         pgdb.ensure_schema()
         _schema_ready = True
         return
@@ -1106,7 +1115,7 @@ def _ensure_schema():
 
 
 def db(readonly=False):
-    if _PG_ON:
+    if _pg_enabled():
         pgdb.ensure_schema()
         return pgdb.connect(readonly=readonly)
     _ensure_schema()
@@ -7793,16 +7802,18 @@ def _jobs_stats():
                 "SELECT COUNT(*) FROM jobs WHERE status='done'").fetchone()[0]
             st["interrupted"] = conn.execute(
                 "SELECT COUNT(*) FROM jobs WHERE status='interrupted'").fetchone()[0]
-            _rows = conn.execute("SELECT results FROM jobs").fetchall()
-            _n = 0
-            for (_raw,) in _rows:
-                try:
-                    for _it in json.loads(_raw or "[]"):
-                        if isinstance(_it, dict) and _it.get("status") == "ok":
-                            _n += 1
-                except Exception:
-                    continue
-            st["images"] = _n
+            try:
+                if _pg_enabled():
+                    _img = conn.execute(
+                        "SELECT COUNT(*) FROM jobs, jsonb_array_elements(results::jsonb) e "
+                        "WHERE e->>'status'='ok'").fetchone()[0]
+                else:
+                    _img = conn.execute(
+                        "SELECT COUNT(*) FROM jobs, json_each(jobs.results) "
+                        "WHERE json_extract(json_each.value,'$.status')='ok'").fetchone()[0]
+                st["images"] = int(_img or 0)
+            except Exception:
+                st["images"] = 0
         finally:
             conn.close()
     except Exception:

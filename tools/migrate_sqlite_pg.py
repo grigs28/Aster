@@ -18,10 +18,10 @@ import pgdb  # noqa: E402
 
 # 表 -> (主键/唯一键列, 需要更新的列)
 TABLES = [
-    ("users", ["id"], ["username", "display_name", "is_admin", "source",
-                       "synced_at", "updated_at"]),
-    ("api_keys", ["id"], ["name", "role", "enabled", "created",
-                          "last_used", "quota_json", "key_plain"]),
+    # 安全列（is_admin/source/role/enabled/key_hash/key_plain）不在重跑时覆盖，
+    # 避免旧快照把权限或凭据回滚；仅同步展示类字段。
+    ("users", ["id"], ["display_name", "synced_at"]),
+    ("api_keys", ["id"], ["name"]),
     ("audit", ["id"], ["actor", "action", "detail", "created"]),
     ("presets", ["id"], ["created"]),
     ("projects", ["id"], ["name", "owner", "created"]),
@@ -43,7 +43,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--sqlite", default="/opt/vLLM/imagehub/imagehub.db")
     args = ap.parse_args()
-    if not pgdb.ENABLED:
+    if not pgdb.enabled():
         print("错误：未配置 IMAGEHUB_PG_DSN / IMAGEHUB_PG_HOST")
         return 1
     if not os.path.exists(args.sqlite):
