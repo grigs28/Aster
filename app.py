@@ -56,7 +56,7 @@ from starlette.concurrency import run_in_threadpool
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.30.3"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.31.0"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-11"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -5540,6 +5540,7 @@ def _agent_service_manifest():
                                         "port": 5568},
             "proxy_ports": sorted(proxy_ports),
             "proxy_tls_ports": [5569],       # 节点 BFF 是 HTTPS（回环自签）
+            "proxy_node_ports": [5569],      # 只有节点 BFF 需要 X-Node-Token
             "log_dir": "/var/log", "pid_dir": "/run/imagehub-agent"}
 
 
@@ -5702,6 +5703,27 @@ def api_cluster_agent_ca():
     if not data:
         raise HTTPException(404, "证书不存在")
     return Response(content=data, media_type="application/x-pem-file")
+
+
+@app.get("/api/cluster/agent/manifest.json")
+def api_cluster_agent_manifest(request: Request):
+    """Agent 自动更新清单（需 Agent token）。"""
+    tok = (request.headers.get("x-agent-token")
+           or request.headers.get("authorization", "").replace("Bearer ", "")
+           or "").strip()
+    if not _agent_token_ok(tok):
+        raise HTTPException(401, "Agent token 无效")
+    try:
+        with open(os.path.join(BASE_DIR, "agent.py"), "rb") as f:
+            data = f.read()
+    except OSError:
+        raise HTTPException(404, "agent.py 不存在")
+    inst = _agent_install_script()
+    if not inst:
+        raise HTTPException(404, "install.sh 不存在")
+    return {"version": APP_VERSION,
+            "agent_sha256": hashlib.sha256(data).hexdigest(),
+            "install_sh_sha256": hashlib.sha256(inst.encode()).hexdigest()}
 
 
 @app.get("/api/cluster/agent/services.json")

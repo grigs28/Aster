@@ -15,6 +15,7 @@
   - 需要 root（systemctl/docker/子进程管理），依赖防火墙只放行中心 IP。
 """
 import argparse
+import hashlib
 import hmac
 import json
 import os
@@ -22,6 +23,7 @@ import re
 import socket
 import ssl
 import stat
+import sys
 import threading
 import subprocess
 import time
@@ -29,9 +31,14 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-AGENT_VERSION = "0.3.6"
+AGENT_VERSION = "0.4.0"
 SCHEMA_VERSION = 2
 TOKEN = os.environ.get("IMAGEHUB_AGENT_TOKEN", "").strip()
+NODE_TOKEN = os.environ.get("IMAGEHUB_NODE_TOKEN", "").strip()
+AGENT_CENTER = os.environ.get("IMAGEHUB_AGENT_CENTER", "").strip().rstrip("/")
+AGENT_CA = os.environ.get("IMAGEHUB_AGENT_CA", "/etc/imagehub/agent-ca.crt")
+AUTO_UPDATE = os.environ.get("IMAGEHUB_AGENT_AUTO_UPDATE", "0") == "1"
+UPDATE_INTERVAL = int(os.environ.get("IMAGEHUB_AGENT_UPDATE_INTERVAL", "21600"))
 MANAGED_GPUS = os.environ.get("IMAGEHUB_AGENT_GPUS", "0,1")
 MANIFEST_PATH = os.environ.get("IMAGEHUB_AGENT_MANIFEST",
                                "/etc/imagehub/agent_services.json")
@@ -488,6 +495,11 @@ def _proxy_tls_ports():
     return {int(x) for x in (m.get("proxy_tls_ports") or [])}
 
 
+def _proxy_node_ports():
+    m = _manifest()
+    return {int(x) for x in (m.get("proxy_node_ports") or [])}
+
+
 def _services_summary():
     m = _manifest()
     out = {}
@@ -668,6 +680,90 @@ def _docker_action(name, action):
             "state": _docker_state(name)}
 
 
+def _center_tls_context():
+    try:
+        return ssl.create_default_context(cafile=AGENT_CA)
+    except Exception:
+        return None
+
+
+def _agent_http(path, data=None):
+    """向中心发请求（HTTPS+Agent token）。"""
+    if not AGENT_CENTER or not TOKEN:
+        raise RuntimeError("未配置 IMAGEHUB_AGENT_CENTER/AGENT_TOKEN")
+    ctx = _center_tls_context()
+    if ctx is None:
+        raise RuntimeError(f"无法加载中心 CA: {AGENT_CA}")
+    url = AGENT_CENTER + path
+    req = urllib.request.Request(url, data=data, headers={
+        "X-Agent-Token": TOKEN, "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=60, context=ctx) as r:
+        return r.read()
+
+
+def _local_sha():
+    with open(__file__, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
+
+
+def _check_update(force=False):
+    if not AGENT_CENTER or not TOKEN:
+        return {"updated": False, "reason": "未配置中心地址或 token"}
+    try:
+        man = json.loads(_agent_http("/api/cluster/agent/manifest.json").decode())
+    except Exception as e:
+        return {"updated": False, "error": f"获取清单失败: {str(e)[:200]}"}
+    want = str(man.get("agent_sha256") or "")
+    if len(want) != 64:
+        return {"updated": False, "error": "清单缺少合法 agent_sha256"}
+    if want == _local_sha():
+        return {"updated": False, "up_to_date": True,
+                "version": AGENT_VERSION}
+    try:
+        data = _agent_http("/api/cluster/agent/agent.py")
+    except Exception as e:
+        return {"updated": False, "error": f"下载失败: {str(e)[:200]}"}
+    got = hashlib.sha256(data).hexdigest()
+    if got != want:
+        return {"updated": False, "error": "SHA-256 校验失败，拒绝更新"}
+    path = os.path.abspath(__file__)
+    bak = path + ".bak"
+    new = path + ".new"
+    try:
+        with open(bak, "wb") as f:
+            with open(path, "rb") as src:
+                f.write(src.read())
+        fd = os.open(new, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o755)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(new, path)
+    except Exception as e:
+        return {"updated": False, "error": f"落盘失败: {str(e)[:200]}"}
+    # 交给 systemd 重启；非 systemd 场景直接 re-exec
+    try:
+        subprocess.Popen(["/usr/bin/systemctl", "restart", "imagehub-agent"],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        os.execv(sys.executable, [sys.executable, "-I", path]
+                 + sys.argv[1:])
+    return {"updated": True, "version": man.get("version") or "",
+            "restart": "imagehub-agent"}
+
+
+def _update_loop():
+    if not (AUTO_UPDATE and AGENT_CENTER):
+        return
+    time.sleep(300)
+    while True:
+        try:
+            _check_update()
+        except Exception:
+            pass
+        time.sleep(max(600, UPDATE_INTERVAL))
+
+
 def _exec(op, req):
     op = str(op or "")
     if op == "gpu.list":
@@ -676,6 +772,8 @@ def _exec(op, req):
         m = _manifest()
         return {"version": m.get("version") or "",
                 "services": sorted((m.get("services") or {}).keys())}
+    if op == "agent.update":
+        return _check_update(force=True)
     if op == "svc.status":
         return _svc_status(req.get("name") or "")
     if op == "svc.start":
@@ -744,8 +842,8 @@ class Handler(BaseHTTPRequestHandler):
                              "accept-encoding", "transfer-encoding"):
                 continue
             headers[k] = v
-        if TOKEN:
-            headers["X-Node-Token"] = TOKEN     # 节点 BFF 校验调用方
+        if NODE_TOKEN and port in _proxy_node_ports():
+            headers["X-Node-Token"] = NODE_TOKEN
         scheme = "https" if port in _proxy_tls_ports() else "http"
         url = f"{scheme}://127.0.0.1:{port}{path}"
         if scheme == "https":
@@ -832,6 +930,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, {"ok": True, "schema": SCHEMA_VERSION,
                              "managed_gpus": _managed(), "gpus": _gpus(),
                              "proxy": True,
+                             "update": bool(AGENT_CENTER),
                              "proxy_ports": sorted(_proxy_ports()),
                              "ops": ["gpu.list", "svc.status", "svc.start",
                                      "svc.stop", "comfy.status", "comfy.start",
@@ -903,6 +1002,9 @@ def main():
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=5578)
     args = ap.parse_args()
+    if AUTO_UPDATE and AGENT_CENTER:
+        threading.Thread(target=_update_loop, daemon=True,
+                         name="agent-update").start()
     srv = ThreadingHTTPServer((args.host, args.port), Handler)
     print(f"agent listening on {args.host}:{args.port} "
           f"schema={SCHEMA_VERSION}", flush=True)

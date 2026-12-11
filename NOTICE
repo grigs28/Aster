@@ -1,5 +1,10 @@
 ImageHub
 
+2026-12-11  v0.31.0 Agent 0.4.0：令牌作用域与自动更新：
+- 新增独立 IMAGEHUB_NODE_TOKEN，只对清单 proxy_node_ports（节点 BFF 5569）发送 X-Node-Token；
+- 新增中心 /api/cluster/agent/manifest.json；Agent 支持 agent.update：
+  HTTPS+CA 拉清单 → 比对 SHA-256 → 下载校验 → 备份/原子替换 → systemd 重启；
+- 安装脚本保存中心地址/CA、生成独立 NODE_TOKEN，AUTO_UPDATE 默认 0（手动触发验证后再开）。
 2026-12-11  v0.30.3 Agent 安装目录 fail-closed：
 - /opt 与 /opt/Aster、/opt/Aster/agent 必须是 root 所有、0755、不可被组/其他写；拒绝符号链接；
 - 安装前二次校验 $DIR（缩小 TOCTOU 窗口）；

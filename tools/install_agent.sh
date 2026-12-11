@@ -92,6 +92,7 @@ else
   CA="$TMP/ca.crt"
   echo "中心证书指纹校验通过"
 fi
+install -m 644 -o root -g root "$CA" /etc/imagehub/agent-ca.crt
 
 # 下载 Agent 到 root 临时目录，校验后 install 落位
 EXPECTED_SHA="__AGENT_SHA256__"
@@ -128,8 +129,15 @@ if ! id "$AGENT_USER" >/dev/null 2>&1; then
 fi
 
 umask 077
-printf 'IMAGEHUB_AGENT_TOKEN=%s\nIMAGEHUB_AGENT_GPUS=%s\n' "$TOKEN" "$GPUS" >"$ENV_FILE"
+OLD_NODE_TOKEN=""
+if [ -f "$ENV_FILE" ]; then
+  OLD_NODE_TOKEN=$(sed -n 's/^IMAGEHUB_NODE_TOKEN=//p' "$ENV_FILE" | head -1)
+fi
+NODE_TOKEN=${OLD_NODE_TOKEN:-$(openssl rand -hex 32)}
+printf 'IMAGEHUB_AGENT_TOKEN=%s\nIMAGEHUB_AGENT_GPUS=%s\nIMAGEHUB_AGENT_CENTER=%s\nIMAGEHUB_AGENT_CA=/etc/imagehub/agent-ca.crt\nIMAGEHUB_AGENT_AUTO_UPDATE=0\nIMAGEHUB_NODE_TOKEN=%s\n' \
+  "$TOKEN" "$GPUS" "$CENTER" "$NODE_TOKEN" >"$ENV_FILE"
 chown root:root "$ENV_FILE"; chmod 600 "$ENV_FILE"
+echo "节点 BFF 需设置 IMAGEHUB_NODE_TOKEN（与 $ENV_FILE 中一致）"
 
 cat >/etc/systemd/system/imagehub-agent.service <<UNIT
 [Unit]
