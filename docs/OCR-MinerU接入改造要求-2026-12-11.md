@@ -2,7 +2,7 @@
 
 日期：2026-12-11  
 提出方：Aster（中心 50 / Agent 5578）  
-执行方：MinerU 容器维护者（在 71 上改，改完后 Aster 再接入）  
+执行方：MinerU 维护者（开发机构建镜像 → 传输到 71 `docker load` → 重启容器；不在 71 上改代码）  
 关联：[调度模型总览](调度模型总览-2026-12-11.md) · [两级调度设计](两级调度设计-2026-12-11.md)
 
 > 本文是给对方改 `mineru-web` 的需求说明，**不是** Aster 的改动清单。
@@ -218,3 +218,83 @@ curl -s -X POST -H "X-Control-Token: $MINERU_CONTROL_TOKEN" http://127.0.0.1:555
 - **不要动** Aster 的 Agent、5555 之外的端口、71 上的模型目录；
 - 改完后通知 Aster：控制口端口、令牌变量名、unload 是同步还是 202、忙碌时是等待还是 409；
 - Aster 收到这些信息后再登记 Agent 操作（`ocr.load` / `ocr.unload`）并接入 OCR 域队列/租约。
+
+---
+
+## 七、MinerU 侧研究结论与待确认问题（2026-12-11）
+
+> 本节是 MinerU 维护方的技术研究，**尚未改代码**。带 ❓ 的项请 Aster 回答后再实施。
+>
+> 实施方式按现有部署流程：**开发机构建镜像 → 传输到 71 `docker load` → 重启容器**，不在 71 上改代码。文档开头“在 71 上改”按此修正。
+
+### 7.1 现状实测（71，2026-12-11）
+
+- MinerU 3.4.5 + vLLM 0.21.0；vLLM 运行在独立子进程 `VLLM::EngineCore`。
+- 71 实测 EngineCore 显存 **16492 MiB（≈16.1 GiB）**，与调度文档“约 16.5G”一致。
+- `MINERU_VIRTUAL_VRAM_SIZE=6000` 在 3.4.5 中实际被当作“虚拟显存 6000GB”参与判断，最终落到 `gpu_memory_utilization=0.5`（24G×0.5+上下文≈16.5G），**不是 6GB 上限**。
+- 3.4.5 已具备卸载/恢复能力：
+  - `mineru.backend.vlm.vlm_analyze.ModelSingleton.shutdown()`：清空模型缓存并调用 `vllm_async_llm.shutdown()`，终止 EngineCore；
+  - vLLM 0.21 `AsyncLLM` 支持 `sleep(level=1/2)` / `wake_up()`，可在不退出进程的情况下把权重/缓存移出 GPU；3090 属 CUDA，支持 sleep mode；
+  - 4.x（4.4.4）同样有 `mineru.model.vlm.runtime.shutdown_cached_models()`，控制面契约可复用。
+- 4.x 的默认显存预算与 3.4.5 不同：4.x 按“6GB 预算”计算 `gpu_memory_utilization`（24G 卡约 0.25）；若保留当前 `MINERU_VIRTUAL_VRAM_SIZE=6000`，会算成 6/6000→0.1，可能偏小。升级 4.x 时必须重新校准该变量。
+
+### 7.2 推荐卸载方案
+
+优先 **vLLM sleep/wake**，不可行再退回 **shutdown + 首次请求懒加载**：
+
+| 方案 | unload 后 GPU | load 耗时 | 风险 |
+|---|---|---|---|
+| `sleep(level=1)` | 预计 0.5–1 GiB（CUDA 上下文） | 秒级 | 启动时需 `enable_sleep_mode=True`；需验证跨事件循环调用与残留量 |
+| `shutdown()` + 重建 | 接近 0（EngineCore 退出） | 约 30–60s | 同进程重建 EngineCore 尚未在 71 验证 |
+
+验收要求是卸载后 <1 GiB；sleep 方案若实测残留超阈值，就改用 shutdown 方案。
+
+### 7.3 控制面实现要点（确认后实施）
+
+- 独立 FastAPI/uvicorn 线程，容器内监听 `0.0.0.0:7861`；compose 只发布 `127.0.0.1:5556:7861`。**容器内不能绑 127.0.0.1**，否则 Docker 端口映射不通；宿主机侧仍是仅回环。
+- `X-Control-Token` 校验 `MINERU_CONTROL_TOKEN`；未配置令牌时控制口拒绝启动（fail closed）。
+- `active_requests` 在 `parse_pdf()` 唯一入口做全局计数（覆盖队列和同步 `/file_parse`），并额外统计 TaskManager 中 QUEUED 数量。
+- `model_loaded`：引擎对象存在 + EngineCore 子进程存活 + NVML 实测显存高于阈值；sleep 状态用 `engine.is_sleeping()` 判定。
+- `gpu_mem_mb`：用 NVML/pynvml 取 EngineCore 的显存，通过容器内 `/proc/<pid>/status` 的 `NSpid` 映射宿主机 PID；**不取整卡已用**（整卡还包含其它域）。
+- `unload`：置 drain 标志 → 拒绝新解析 → active/waiting 归零后 sleep 或 shutdown → 轮询显存到阈值以下再返回；幂等。
+- `load`：在主事件循环上 wake_up 或重新 preload，返回 `load_ms`。
+- 首个业务请求若发现模型已卸载/睡眠，自动触发 load（见问题 4）。
+
+### 7.4 Aster 答复（2026-12-11，已确认）
+
+1. **gpu_mem_mb 口径**：按 **OCR 引擎进程自身占用**算（EngineCore PID），不取整卡已用；
+   卸载验收的 <1GiB 同样只针对 OCR 进程。整卡层面由 Aster 中心/Agent 另外用
+   `nvidia-smi` 核对空余显存后才把卡让给其它域（两层校验，分工明确）。
+2. **忙碌策略**：接受 `409 {"error":"busy"}`。中心会先 drain（停止路由、等 `active_requests`
+   和排队数归零）再调 unload；收到 409 视为“未释放”，不放卡、保留 OCR 租约并退避重试。
+   不允许排队任务在 unload 后把模型重新拉起。
+3. **sleep 残留**：**接受 <1GiB 残留**（用户决定）。优先 `sleep(level=1)`，唤醒秒级；
+   实测若超过 1GiB，则降级用 `shutdown()`，必须 EngineCore 退出后再返回。
+   `load` 要返回实际耗时（`load_ms`），中心按此设置等待上限。
+4. **加载触发**：允许第一个业务请求自动 wake/load 兜底；但 Agent 在 OCR 域拿到租约后
+   会先调 `/control/load` 再放行请求，自动加载只作为直连 5555 等旁路的保险。
+   该请求可以等（最大不超过中心 OCR 队列超时），加载失败必须返回明确错误，不能挂死。
+5. **控制口绑定**：确认。**宿主机**侧只发布 `127.0.0.1:5556:7861`；**容器内**进程监听
+   `0.0.0.0:7861` 是允许且必要的（否则 Docker 映射不通）。5556 不进入 Agent 的代理端口表。
+6. **令牌落地**：`MINERU_CONTROL_TOKEN` 由 **MinerU 维护方在 71 生成**并写入容器 `.env`；
+   Aster 部署 OCR Agent 操作时，把**同一个值**加入 `/etc/imagehub/agent.env`（0600，root），
+   该步会改 71 配置并重启 agent，部署前会单独取得用户确认。Aster 不把令牌上报中心、
+   不写日志、不落库。建议 `openssl rand -hex 32`；轮换时两边同时改并各自重启。
+7. **active_requests 定义**：正确——只统计正在解析的请求，不含排队；`/control/health`
+   额外返回 `waiting_requests`（Agent 忽略，用于看板和 drain 判断）。
+   busy 判定 = `active_requests > 0` 或 `waiting_requests > 0`。
+8. **上线顺序**：**先 3.4.5 接入，4.x 后续**（用户决定）。控制面契约冻结，4.x 升级后
+   按同一份验收清单复验；4.x 的 `MINERU_VIRTUAL_VRAM_SIZE` 重新校准由 MinerU 侧负责。
+
+补充约定（实施时照做）：
+
+- `/control/health` 必须快速返回（Agent 超时 2s），不得被模型加载/卸载阻塞；状态由
+  后台事件循环维护、接口只读。
+- 所有响应统一 `{"ok": false, "error": "<短码>"}`，`error` 用短码（`busy` /
+  `unauthorized` / `control_unreachable` 之外的自定义码请在上线时告知）。
+- `unload` 若同步完成控制在 60s 内就返回 200；否则返回 `202 {"state":"unloading"}`，
+  Agent 轮询 health 到 `unloaded` 且显存低于阈值。
+- `sleep` 需要引擎构造时 `enable_sleep_mode=True`，意味着改造后要重启一次容器才生效；
+  这一次重启由 MinerU 维护方执行，Aster 不碰容器。
+- 控制面先只做 `/control/health`、`/control/unload`、`/control/load` 三个接口即可；
+  `/control/status` 可选。
