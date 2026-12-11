@@ -54,7 +54,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.29.81"        # ImageHub 版本号（1.29.10：版本提醒修复）
+APP_VERSION = "0.29.82"        # ImageHub 版本号（1.29.10：版本提醒修复）
 APP_BUILD = "2026-12-11"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -4996,6 +4996,12 @@ def _cluster_acquire(server_id, domain, gpus, workers, mem, ttl_s, wait_s):
             except ValueError:
                 pass
             raise TimeoutError("等待 GPU 租约超时")
+        # 已授予：从等待队列移除，避免 status 永远显示 waiting（同域合并的其它线程
+        # 共用同一个 w，重复移除会 ValueError，静默即可）
+        try:
+            _cluster_waiters.remove(w)
+        except ValueError:
+            pass
         return w["lease"]
 
 
@@ -5140,6 +5146,8 @@ def api_cluster_status(request: Request):
                 "mem_budget_mb": l["mem_budget_mb"], "epoch": l["epoch"],
                 "expires_at": l["expires_at"]})
         for pos, w in enumerate(sorted(_cluster_waiters, key=lambda x: x["enqueued_at"])):
+            if w.get("lease") is not None:
+                continue        # 已授予（等待线程尚未返回）不算 waiting
             servers.setdefault(w["server_id"], {"managed_gpus": _cluster_managed(w["server_id"]),
                                                 "free_gpus": _cluster_free_gpus(w["server_id"]),
                                                 "leases": [], "waiting": []})

@@ -1,5 +1,8 @@
 ImageHub
 
+2026-12-11  v0.29.82 修复等待者授予后未出队：
+- acquire 等待到租约后从 _cluster_waiters 移除，/api/cluster/status 不再永久显示 waiting；
+- status 输出跳过已授予未返回的等待项。
 2026-12-11  v0.29.81 中心模型统一到本机 Agent + 文档重整：
 - 中心所在机（local）也参与 Agent 轮询，服务器页显示「Agent 在线/离线」；
 - 新增 docs/调度模型总览：明确中心/服务器/域/GPU 的关系、不变式、域内规则与现状；
