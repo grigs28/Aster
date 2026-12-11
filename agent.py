@@ -28,7 +28,7 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-AGENT_VERSION = "0.3.1"
+AGENT_VERSION = "0.3.2"
 SCHEMA_VERSION = 2
 TOKEN = os.environ.get("IMAGEHUB_AGENT_TOKEN", "").strip()
 MANAGED_GPUS = os.environ.get("IMAGEHUB_AGENT_GPUS", "0,1")
@@ -700,7 +700,7 @@ class Handler(BaseHTTPRequestHandler):
             body = self.rfile.read(n)
         headers = {}
         for k, v in self.headers.items():
-            if k.lower() in ("host", "x-agent-token", "authorization",
+            if k.lower() in ("host", "x-agent-token",
                              "content-length", "connection",
                              "accept-encoding", "transfer-encoding"):
                 continue

@@ -51,10 +51,11 @@ from typing import List, Optional
 from fastapi import FastAPI, File, Form, HTTPException, Request, Response, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, HTMLResponse, RedirectResponse
 from starlette.middleware.sessions import SessionMiddleware
+from starlette.concurrency import run_in_threadpool
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.29.90"        # ImageHub 版本号（1.29.10：版本提醒修复）
+APP_VERSION = "0.29.91"        # ImageHub 版本号（1.29.10：版本提醒修复）
 APP_BUILD = "2026-12-11"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -741,7 +742,64 @@ def _tls_enabled():
     return bool(cert and key and os.path.isfile(cert) and os.path.isfile(key))
 
 
+# ==================== 中心/节点角色 ====================
+# standalone：单机（默认，行为不变）
+# center：Web/API 中心，把域请求转发给节点域 API（经 Agent 单端口）
+# node：节点域服务（当前与 standalone 相同，保留给后续拆分）
+APP_ROLE = os.environ.get("IMAGEHUB_ROLE", "standalone").strip().lower()
+DOMAIN_URL = os.environ.get("IMAGEHUB_DOMAIN_URL", "").strip().rstrip("/")
+DOMAIN_TOKEN = os.environ.get("IMAGEHUB_DOMAIN_TOKEN", "").strip()
+_FORWARD_PREFIXES = (
+    "/v1/", "/api/compare", "/api/edit", "/api/design/", "/api/video/",
+    "/api/tts/", "/api/asr/", "/api/status", "/api/models", "/api/queue",
+    "/api/gpu", "/api/history", "/api/jobs/", "/image/", "/thumb/",
+)
+
 app = FastAPI(title="ImageHub")
+@app.middleware("http")
+async def _center_forward(request: Request, call_next):
+    if APP_ROLE != "center" or not DOMAIN_URL:
+        return await call_next(request)
+    path = request.url.path
+    if not any(path == p or path.startswith(p.rstrip("/") + "/") or
+               (p.endswith("/") and path.startswith(p))
+               for p in _FORWARD_PREFIXES):
+        return await call_next(request)
+    body = await request.body()
+    headers = {}
+    for k, v in request.headers.items():
+        if k.lower() in ("host", "content-length", "connection",
+                         "x-agent-token", "cookie"):
+            continue
+        headers[k] = v
+    if DOMAIN_TOKEN:
+        headers["X-Agent-Token"] = DOMAIN_TOKEN
+    url = DOMAIN_URL + path
+    if request.url.query:
+        url += "?" + request.url.query
+
+    def _do():
+        req = urllib.request.Request(
+            url, data=body if body else None, headers=headers,
+            method=request.method)
+        try:
+            with urllib.request.urlopen(req, timeout=900) as r:
+                return r.status, list(r.headers.items()), r.read()
+        except urllib.error.HTTPError as e:
+            return e.code, list(e.headers.items()) if e.headers else [], e.read()
+
+    try:
+        status, hdrs, data = await run_in_threadpool(_do)
+    except Exception as e:
+        return JSONResponse({"error": f"域 API 不可达: {str(e)[:200]}"},
+                            status_code=502)
+    skip = {"content-length", "transfer-encoding", "connection", "set-cookie"}
+    out_headers = {k: v for k, v in hdrs if k.lower() not in skip}
+    ctype = next((v for k, v in hdrs if k.lower() == "content-type"), None)
+    return Response(content=data, status_code=status, headers=out_headers,
+                    media_type=ctype)
+
+
 app.add_middleware(SessionMiddleware, secret_key=SESSION_SECRET,
                    session_cookie="imagehub_session", max_age=8 * 3600,
                    https_only=_tls_enabled())
@@ -5398,7 +5456,7 @@ def _agent_service_manifest():
         }
     proxy_ports = {int(x.get("port") or 0) for x in SERVICES.values()
                    if isinstance(x, dict)}
-    proxy_ports |= {5568, 5576, 5577}       # ComfyUI / TTS 网关 / ASR 网关
+    proxy_ports |= {5568, 5569, 5576, 5577}  # ComfyUI / 节点 BFF / TTS / ASR
     proxy_ports.discard(0)
     return {"version": APP_VERSION, "python": PY_BIN,
             "services": svcs, "comfy": {"unit": "comfyui-h3.service",

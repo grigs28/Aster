@@ -1,5 +1,9 @@
 ImageHub
 
+2026-12-11  v0.29.91 中心转发模式（agent 0.3.2）：
+- IMAGEHUB_ROLE=center + IMAGEHUB_DOMAIN_URL/TOKEN：/v1、/api/status|models|queue|gpu|history|
+  tts|asr|video|design、/image、/thumb 经 Agent 单端口转发到节点域 API；
+- Agent 代理保留业务 Authorization（只剥离 X-Agent-Token）；清单代理端口加入 5569。
 2026-12-11  v0.29.90 Agent 0.3.1 安全加固：
 - 服务清单只下发非机密 env（剔除 K6_TOKEN；k6 暂不交给 Agent）；
 - 清单读取校验 root 属主/普通文件/不可组写；/etc/imagehub 0700；清单 JSON 校验后原子安装；
