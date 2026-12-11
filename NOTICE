@@ -1,5 +1,12 @@
 ImageHub
 
+2026-12-11  v0.36.6 OCR 本地控制口接入（agent 0.7.0）：
+- Agent 新增 ocr.status / ocr.unload / ocr.load，调用 127.0.0.1:5557 的 MinerU 控制口
+  （5556 被 ragflow 占用）；非回环 IMAGEHUB_OCR_CONTROL_URL 拒绝启动；
+- unload 兼容同步 200 与 202 unloading（轮询到完成，最长 60s），401/409/404 映射为
+  unauthorized/busy/unsupported，控制口不可达返回 control_unreachable；
+- 安装脚本重装时保留 /etc/imagehub/agent.env 里已有的 MINERU_CONTROL_TOKEN；
+- docs：控制口统一改为 5557，7.5 标注 Aster 已确认（PaddleOCR 章节未动，下一步处理）。
 2026-12-11  v0.36.5 服务清单防回滚加固（agent 0.6.6）：
 - 防回滚状态由纯 ts 改为 {ts, sha256}，只有 ts 更大、或 ts 相同且 sha 相同才接受；
 - 状态文件先于清单原子落盘，写失败即放弃本次更新；状态损坏按 fail-closed 跳过；

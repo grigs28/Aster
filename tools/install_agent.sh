@@ -215,12 +215,20 @@ fi
 
 umask 077
 OLD_NODE_TOKEN=""
+OLD_OCR_TOKEN=""
 if [ -f "$ENV_FILE" ]; then
   OLD_NODE_TOKEN=$(sed -n 's/^IMAGEHUB_NODE_TOKEN=//p' "$ENV_FILE" | head -1)
+  OLD_OCR_TOKEN=$(sed -n 's/^MINERU_CONTROL_TOKEN=//p' "$ENV_FILE" | head -1)
 fi
 NODE_TOKEN=${OLD_NODE_TOKEN:-$(openssl rand -hex 32)}
-printf 'IMAGEHUB_AGENT_TOKEN=%s\nIMAGEHUB_AGENT_GPUS=%s\nIMAGEHUB_AGENT_CENTER=%s\nIMAGEHUB_AGENT_CA=/etc/imagehub/agent-ca.crt\nIMAGEHUB_AGENT_AUTO_UPDATE=1\nIMAGEHUB_NODE_TOKEN=%s\n' \
-  "$TOKEN" "$GPUS" "$CENTER" "$NODE_TOKEN" >"$ENV_FILE"
+{
+  printf 'IMAGEHUB_AGENT_TOKEN=%s\nIMAGEHUB_AGENT_GPUS=%s\nIMAGEHUB_AGENT_CENTER=%s\nIMAGEHUB_AGENT_CA=/etc/imagehub/agent-ca.crt\nIMAGEHUB_AGENT_AUTO_UPDATE=1\nIMAGEHUB_NODE_TOKEN=%s\n' \
+    "$TOKEN" "$GPUS" "$CENTER" "$NODE_TOKEN"
+  # 重装时保留 MinerU 控制口令牌（不重新生成、不打印）
+  if [ -n "$OLD_OCR_TOKEN" ]; then
+    printf 'MINERU_CONTROL_TOKEN=%s\n' "$OLD_OCR_TOKEN"
+  fi
+} >"$ENV_FILE"
 chown root:root "$ENV_FILE"; chmod 600 "$ENV_FILE"
 echo "节点 BFF 需设置 IMAGEHUB_NODE_TOKEN（与 $ENV_FILE 中一致）"
 

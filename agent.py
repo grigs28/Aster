@@ -34,7 +34,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlsplit
 
-AGENT_VERSION = "0.6.6"
+AGENT_VERSION = "0.7.0"
 SCHEMA_VERSION = 2
 TOKEN = os.environ.get("IMAGEHUB_AGENT_TOKEN", "").strip()
 NODE_TOKEN = os.environ.get("IMAGEHUB_NODE_TOKEN", "").strip()
@@ -57,6 +57,11 @@ MANIFEST_PATH = os.environ.get("IMAGEHUB_AGENT_MANIFEST",
 MANIFEST_TS_PATH = MANIFEST_PATH + ".ts"
 # 服务清单决定 Agent（root）执行哪些 cmd，必须与代码更新同等级：离线签名
 _MANIFEST_SIG_FIELDS = ("alg", "ts", "sha256", "sig_rsa")
+# OCR（MinerU）本地控制口：只允许回环地址（71 的 5556 被 ragflow 占用，用 5557）
+OCR_CONTROL_URL = os.environ.get(
+    "IMAGEHUB_OCR_CONTROL_URL", "http://127.0.0.1:5557").strip().rstrip("/")
+OCR_CONTROL_TOKEN = os.environ.get("MINERU_CONTROL_TOKEN", "").strip()
+OCR_CONTROL_MAX_BODY = 1024 * 1024
 PID_DIR = os.environ.get("IMAGEHUB_AGENT_PID_DIR", "/run/imagehub-agent")
 LOG_DIR = os.environ.get("IMAGEHUB_AGENT_LOG_DIR", "/var/log")
 MAX_BODY = 64 * 1024
@@ -1299,8 +1304,104 @@ def _model_fetch(vendor, model, base_url, ticket, force=False):
         raise
 
 
+def _ocr_control_url_ok(url=None):
+    """控制口只允许回环地址（防止误配成对外地址）。"""
+    try:
+        u = urlsplit(url or OCR_CONTROL_URL)
+        port = u.port
+    except Exception:
+        return False
+    return (u.scheme in ("http", "https")
+            and (u.hostname or "").lower() in ("127.0.0.1", "localhost", "::1")
+            and bool(port))
+
+
+def _ocr_control(action, payload=None, timeout=5.0):
+    """调用 MinerU 本地控制口（不跟随重定向，响应上限 1MB）。"""
+    if not OCR_CONTROL_TOKEN:
+        return {"ok": False, "error": "control_not_configured"}
+    method = "GET" if action == "health" else "POST"
+    data = None if method == "GET" else json.dumps(payload or {}).encode()
+    req = urllib.request.Request(
+        OCR_CONTROL_URL + "/control/" + action, data=data, method=method,
+        headers={"X-Control-Token": OCR_CONTROL_TOKEN,
+                 "Accept": "application/json",
+                 "Content-Type": "application/json"})
+    opener = urllib.request.build_opener(_NoRedirect)
+    try:
+        with opener.open(req, timeout=max(1.0, float(timeout))) as r:
+            raw = r.read(OCR_CONTROL_MAX_BODY + 1)
+    except urllib.error.HTTPError as e:
+        code = int(e.code)
+        try:
+            err = str(json.loads(e.read(65536).decode()).get("error") or "")
+        except Exception:
+            err = ""
+        if code == 401:
+            return {"ok": False, "error": "unauthorized"}
+        if code == 409:
+            return {"ok": False, "error": "busy"}
+        if code == 404:
+            return {"ok": False, "error": "unsupported"}
+        return {"ok": False, "error": (err or f"http_{code}")[:80]}
+    except Exception:
+        return {"ok": False, "error": "control_unreachable"}
+    if len(raw) > OCR_CONTROL_MAX_BODY:
+        return {"ok": False, "error": "invalid_response"}
+    try:
+        d = json.loads(raw.decode("utf-8"))
+    except Exception:
+        return {"ok": False, "error": "invalid_response"}
+    if not isinstance(d, dict):
+        return {"ok": False, "error": "invalid_response"}
+    return d
+
+
+def _ocr_status():
+    d = _ocr_control("health", timeout=3)
+    if not d.get("ok"):
+        return d
+    out = {"ok": True}
+    for k in ("model_loaded", "state", "gpu_mem_mb", "active_requests",
+              "waiting_requests", "model"):
+        if k in d:
+            out[k] = d[k]
+    return out
+
+
+def _ocr_unload():
+    """卸载 OCR 模型；兼容同步 200 与 202 unloading（轮询到完成，最长 60s）。"""
+    deadline = time.time() + 60
+    r = _ocr_control("unload", timeout=30)
+    if "ok" in r:
+        return r
+    if r.get("state") != "unloading":
+        return {"ok": False,
+                "error": str(r.get("error") or "invalid_response")[:80]}
+    while time.time() < deadline:
+        time.sleep(2)
+        h = _ocr_control("health", timeout=3)
+        if h.get("error"):
+            return h
+        if h.get("ok") and not h.get("model_loaded") \
+                and h.get("state") == "unloaded":
+            return {"ok": True, "released": True,
+                    "gpu_mem_mb": h.get("gpu_mem_mb")}
+    return {"ok": False, "error": "timeout"}
+
+
+def _ocr_load():
+    return _ocr_control("load", timeout=185)
+
+
 def _exec(op, req):
     op = str(op or "")
+    if op == "ocr.status":
+        return _ocr_status()
+    if op == "ocr.unload":
+        return _ocr_unload()
+    if op == "ocr.load":
+        return _ocr_load()
     if op == "gpu.list":
         return {"gpus": _gpus()}
     if op == "agent.manifest":
@@ -1554,7 +1655,8 @@ class Handler(BaseHTTPRequestHandler):
                                      "docker.stop", "docker.restart",
                                      "path.exists", "path.stat", "svc.health",
                                      "svc.logs", "proc.list", "gpu.processes",
-                                     "sys.info", "agent.manifest"]})
+                                     "sys.info", "agent.manifest",
+                                     "ocr.status", "ocr.unload", "ocr.load"]})
         elif p == "/agent/status":
             self._json(200, {"ok": True, "schema": SCHEMA_VERSION,
                              "managed_gpus": _managed(), "gpus": _gpus(),
@@ -1617,6 +1719,10 @@ def main():
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=5578)
     args = ap.parse_args()
+    if not _ocr_control_url_ok():
+        print(f"拒绝启动：IMAGEHUB_OCR_CONTROL_URL 必须是带端口的回环地址，"
+              f"当前为 {OCR_CONTROL_URL!r}", flush=True)
+        sys.exit(2)
     if AUTO_UPDATE and AGENT_CENTER and TOKEN:
         _refresh_manifest()
         threading.Thread(target=_manifest_loop, daemon=True,
