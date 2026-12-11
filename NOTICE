@@ -1,5 +1,8 @@
 ImageHub
 
+2026-12-11  v0.29.100 节点边界 fail-closed 与路径约定：
+- IMAGEHUB_ROLE=node 启动时强制要求 IMAGEHUB_NODE_TOKEN 且 IMAGEHUB_HOST=127.0.0.1，否则拒绝启动；
+- 节点/中心目录约定：程序 /opt/Aster/xx，产出 /mnt/HDD/Aster/xx。
 2026-12-11  v0.29.99 更名为 Aster（第一阶段）：
 - GitHub 仓库 ImageHub → Aster；本机开发目录 /opt/vLLM/ImageHub 不变；
 - 50 的中心程序迁到 /opt/Aster（systemd 仍为 imagehub-center.service）；

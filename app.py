@@ -56,7 +56,7 @@ from starlette.concurrency import run_in_threadpool
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.29.99"        # ImageHub 版本号（1.29.10：版本提醒修复）
+APP_VERSION = "0.29.100"        # ImageHub 版本号（1.29.10：版本提醒修复）
 APP_BUILD = "2026-12-11"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -753,6 +753,11 @@ DOMAIN_TOKEN = os.environ.get("IMAGEHUB_DOMAIN_TOKEN", "").strip()
 NODE_TOKEN = os.environ.get("IMAGEHUB_NODE_TOKEN", "").strip()
 if APP_ROLE not in ("standalone", "center", "node"):
     raise RuntimeError(f"未知 IMAGEHUB_ROLE: {APP_ROLE}")
+if APP_ROLE == "node":
+    if not NODE_TOKEN:
+        raise RuntimeError("IMAGEHUB_ROLE=node 需要 IMAGEHUB_NODE_TOKEN")
+    if os.environ.get("IMAGEHUB_HOST", "") != "127.0.0.1":
+        raise RuntimeError("IMAGEHUB_ROLE=node 必须设置 IMAGEHUB_HOST=127.0.0.1")
 _INSECURE_SECRETS = {"", "imagehub-dev-secret-change-me", "changeme", "secret"}
 if len(SESSION_SECRET) < 32 or SESSION_SECRET in _INSECURE_SECRETS:
     if APP_ROLE == "center":
