@@ -1,5 +1,12 @@
 ImageHub
 
+2026-12-11  v0.36.9 网关/租约安全加固（ocr_gateway 0.1.1）：
+- 修复转发响应丢失 Content-Length 的分帧问题（CWE-444），显式回写长度；
+- 网关按在途请求计数 + unloading 标志：空闲回收不会误卸进行中的请求；
+  转发前复核租约，失效返回 lease_lost；
+- 远端受管 GPU 改为 Agent 上报 managed_gpus ∩ 实际卡；未上报即 fail-closed，
+  不再默认 [0]；
+- 节点租约接口在服务端夹紧 wait_s≤600s、ttl_s∈[30,86400]。
 2026-12-11  v0.36.8 OCR 网关 + 控制口对端校验（agent 0.7.2）：
 - 新网关：对外 5555（可配），先申请中心租约、经本机 Agent load 后转发 MinerU；
   无租约等待（504 queue_timeout），空闲 IDLE_GRACE 后 unload + release；

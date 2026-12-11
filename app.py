@@ -56,7 +56,7 @@ from starlette.concurrency import run_in_threadpool
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.36.8"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.36.9"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-11"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -4951,19 +4951,30 @@ def _cluster_managed(server_id):
             v = [0, 1]
         allowed = set(_gpu_indices())
         return sorted({int(g) for g in v if int(g) in allowed})
-    # 远端服务器：以 Agent 最近一次上报的 GPU 列表为准
-    idx = set()
+    # 远端服务器：Agent 上报的受管卡 ∩ 实际 GPU 列表；未上报则 fail-closed
     try:
         st = _agent_status_get(server_id)
+        managed = st.get("managed_gpus")
+        if not isinstance(managed, list) or not managed:
+            return []
+        idx = set()
         for g in (st.get("gpus") or []):
             if isinstance(g, dict) and g.get("index") is not None:
                 try:
                     idx.add(int(g["index"]))
                 except (TypeError, ValueError):
                     pass
+        out = set()
+        for g in managed:
+            try:
+                gi = int(g)
+            except (TypeError, ValueError):
+                continue
+            if gi in idx:
+                out.add(gi)
+        return sorted(out)
     except Exception:
-        idx = set()
-    return sorted(idx) if idx else [0]
+        return []
 
 
 def _cluster_ensure():
@@ -5251,12 +5262,14 @@ def api_cluster_lease_acquire(req: dict, request: Request):
     dom = str(req.get("domain") or "").upper()
     if dom not in _CLUSTER_DOMAINS:
         raise HTTPException(400, "domain 不合法")
+    # 服务端夹紧等待/租约时长，避免单请求长期占用线程
+    wait_s = max(0, min(int(req.get("wait_s") or 600), 600))
+    ttl_s = max(30, min(int(req.get("ttl_s") or 900), 86400))
     try:
         l = _cluster_acquire(sid, dom, req.get("gpus") or [],
                              req.get("workers") or 0,
                              req.get("mem_budget_mb") or 0,
-                             int(req.get("ttl_s") or 900),
-                             int(req.get("wait_s") or 600))
+                             ttl_s, wait_s)
     except TimeoutError:
         raise HTTPException(504, "等待 GPU 租约超时")
     except ValueError as e:

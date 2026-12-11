@@ -25,7 +25,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
-GATEWAY_VERSION = "0.1.0"
+GATEWAY_VERSION = "0.1.1"
 
 
 def _env(k, d=""):
@@ -120,6 +120,8 @@ def _agent_exec(op, timeout=30):
 
 _lease_lock = threading.Lock()
 _lease = {"id": "", "epoch": 0, "expires": 0.0}
+_lease_state = {"unloading": False}
+_inflight = 0
 _stats = {"acquired": 0, "released": 0, "timeouts": 0, "loads": 0}
 
 
@@ -196,15 +198,26 @@ def _ensure_loaded():
     return False, r
 
 
+def _wait_not_unloading(timeout=60.0):
+    end = time.time() + timeout
+    while time.time() < end:
+        with _lease_lock:
+            if not _lease_state["unloading"]:
+                return True
+        time.sleep(0.2)
+    return False
+
+
 def _idle_monitor():
-    """租约持有期间：续约；真正空闲后释放（可选 unload）。"""
+    """租约持有期间：续约；真正空闲（无在途请求且 MinerU 空闲）后释放并可选 unload。"""
     idle_since = None
     renewed_at = time.time()
     while True:
         time.sleep(5)
         with _lease_lock:
             held = bool(_lease["id"])
-        if not held:
+            inflight = _inflight
+        if not held or inflight:
             idle_since = None
             continue
         st = _agent_exec("ocr.status", timeout=10)
@@ -219,12 +232,21 @@ def _idle_monitor():
             _lease_renew()
             renewed_at = time.time()
         if idle_since and time.time() - idle_since >= IDLE_GRACE:
-            if UNLOAD_ON_IDLE:
-                r = _agent_exec("ocr.unload", timeout=90)
-                if not r.get("ok"):
-                    continue          # 没卸掉就不放卡，下一轮再试
-            _lease_release()
-            idle_since = None
+            with _lease_lock:
+                if _inflight or not _lease["id"]:
+                    idle_since = None
+                    continue
+                _lease_state["unloading"] = True
+            try:
+                if UNLOAD_ON_IDLE:
+                    r = _agent_exec("ocr.unload", timeout=90)
+                    if not r.get("ok"):
+                        continue          # 没卸掉就不放卡，下一轮再试
+                _lease_release()
+                idle_since = None
+            finally:
+                with _lease_lock:
+                    _lease_state["unloading"] = False
 
 
 def _allowed(path):
@@ -269,20 +291,54 @@ class Handler(BaseHTTPRequestHandler):
         self._handle()
 
     def _handle(self):
+        global _inflight
         if self._reject():
             return
         if MODE == "cluster":
+            with _lease_lock:
+                _inflight += 1
             try:
-                if not _lease_acquire():
-                    _json_error(self, 504, "queue_timeout")
-                    return
-            except Exception:
-                _json_error(self, 503, "lease_unavailable")
+                self._serve_cluster()
+            finally:
+                with _lease_lock:
+                    _inflight -= 1
+            return
+        self._forward()
+
+    def _serve_cluster(self):
+        try:
+            if not _lease_acquire():
+                _json_error(self, 504, "queue_timeout")
                 return
-            ok, r = _ensure_loaded()
-            if not ok:
-                _json_error(self, 503, str(r.get("error") or "load_failed"))
+        except Exception:
+            _json_error(self, 503, "lease_unavailable")
+            return
+        if not _wait_not_unloading():
+            _json_error(self, 503, "busy")
+            return
+        # 等待 unload 期间 monitor 可能已释放租约：再确认/重新申请一次
+        try:
+            if not _lease_acquire():
+                _json_error(self, 504, "queue_timeout")
                 return
+        except Exception:
+            _json_error(self, 503, "lease_unavailable")
+            return
+        with _lease_lock:
+            valid = _lease_valid()
+        if not valid:
+            _json_error(self, 503, "lease_lost")
+            return
+        ok, r = _ensure_loaded()
+        if not ok:
+            _json_error(self, 503, str(r.get("error") or "load_failed"))
+            return
+        # 加载期间租约可能过期/被回收：转发前再确认一次
+        with _lease_lock:
+            valid = _lease_valid()
+        if not valid:
+            _json_error(self, 503, "lease_lost")
+            return
         self._forward()
 
     def _forward(self):
@@ -326,7 +382,10 @@ class Handler(BaseHTTPRequestHandler):
                 if k.lower() not in _HOP:
                     self.send_header(k, v)
             length = resp.getheader("Content-Length")
-            if length is None and self.command != "HEAD":
+            if length is not None:
+                # _HOP 过滤掉了上游 Content-Length，这里必须补回，否则响应无分帧
+                self.send_header("Content-Length", length)
+            elif self.command != "HEAD":
                 self.send_header("Transfer-Encoding", "chunked")
             self.end_headers()
             if self.command == "HEAD":
