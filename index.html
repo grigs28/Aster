@@ -293,6 +293,7 @@
   <a href="#" data-page="videolib">视频库</a>
   <a href="#" data-page="asrlib">转写库</a>
   <a href="#" data-page="admin" id="navAdmin" style="display:none">管理</a>
+  <a href="#" data-page="servers" id="navServers" style="display:none">服务器</a>
   <a href="http://192.168.0.70:5568" target="_blank" rel="noopener" class="comfyLink">ComfyUI ↗</a>
   <span id="modelChips" class="modelchips"></span>
 </nav>
@@ -977,41 +978,6 @@ client = httpx.Client(verify="imagehub.crt")</pre>
       <label class="small" title="视频任务最长生成时间；0=不限（仍有 4 小时硬顶）。15 秒 8 步约 23 分钟，20 步约 45~55 分钟">视频超时(秒)<input type="number" id="setVidTimeout" min="0" max="14400" step="60" style="width:100px" placeholder="0=不限"></label>
       <label class="small" title="ASR 无请求超过该时间自动卸载，给 TTS/IMG 让路；0=常驻不自动卸载">ASR 空闲 TTL(秒)<input type="number" id="setAsrTtl" min="0" max="86400" step="30" style="width:90px"></label>
     </div>
-    <div class="row" style="margin-top:16px;display:flex;align-items:center;gap:10px;flex-wrap:wrap">
-      <b style="font-size:16px">GPU 调度</b>
-      <span class="sub">IMG / VID / TTS / ASR 四类互斥 · FIFO 排队</span>
-      <button class="mini" onclick="loadGpuSched()" style="margin-left:auto">刷新</button>
-      <span id="gpuSchedStatus" class="sub"></span>
-    </div>
-    <div style="overflow-x:auto;margin-top:8px">
-      <table id="gpuSchedTable" style="border-collapse:collapse;font-size:14px;width:100%;min-width:900px">
-        <thead><tr style="background:#1a2233">
-          <th style="text-align:left;padding:6px 10px">类别</th>
-          <th style="text-align:left;padding:6px 10px">引擎</th>
-          <th style="text-align:left;padding:6px 10px">GPU</th>
-          <th style="text-align:left;padding:6px 10px">并发</th>
-          <th style="text-align:left;padding:6px 10px">当前状态</th>
-          <th style="text-align:left;padding:6px 10px">Docker 容器</th>
-          <th style="text-align:left;padding:6px 10px">调度规则</th>
-        </tr></thead>
-        <tbody id="gpuSchedBody"><tr><td colspan="7" class="sub" style="padding:10px">加载中…</td></tr></tbody>
-      </table>
-    </div>
-    <div class="row" style="margin-top:10px;display:block">
-      <span class="small">模型运行配置：</span>
-      <div style="margin-top:6px"><button class="mini" onclick="preloadSelected()">预热选中的 IMG 模型</button></div>
-      <table id="modelTable" style="border-collapse:collapse;font-size:15px;margin-top:8px">
-        <thead><tr>
-          <th>启用</th><th style="text-align:left;padding:6px 10px">模型</th>
-          <th>GPU0</th><th>GPU1</th><th>GPU2</th><th>GPU3</th>
-          <th>卡数</th><th>worker 数</th><th>并发</th><th>兜底</th><th>操作</th><th>设计</th>
-        </tr></thead>
-        <tbody></tbody>
-      </table>
-      <div class="sub" id="comfyGpus" style="margin-top:8px">ComfyUI 托管 GPU：—</div>
-    </div>
-
-    <div class="sub" id="queueInfo" style="margin-top:8px">队列：—</div>
 
   </div>
   <div class="panel" id="adminUsers">
@@ -1072,6 +1038,68 @@ client = httpx.Client(verify="imagehub.crt")</pre>
     </div>
   </div>
 </div>
+
+<div class="page" data-page="servers">
+  <div class="panel">
+    <div class="row" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+      <h2 style="margin:0">服务器</h2>
+      <span class="sub">服务器 → 域 → GPU 调度表（server-first）</span>
+      <button class="mini" style="margin-left:auto" onclick="srvShowAdd()">+ 添加服务器</button>
+      <button class="mini" onclick="loadServers()">刷新</button>
+      <span id="srvStatus" class="sub"></span>
+    </div>
+    <div id="srvAdd" style="display:none;margin-top:10px;display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+      <input id="srvId" placeholder="id（如 ai02）" style="width:120px">
+      <input id="srvLabel" placeholder="名称" style="width:150px">
+      <input id="srvAddr" placeholder="Agent 地址（如 https://192.168.0.71:5578）" style="width:280px">
+      <button class="mini" onclick="srvAdd()">保存</button>
+      <button class="mini" onclick="document.getElementById('srvAdd').style.display='none'">取消</button>
+    </div>
+    <div id="srvList" style="margin-top:12px"></div>
+  </div>
+  <div class="panel" id="srvLocalPanel">
+    <div class="row" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+      <h2 style="margin:0">本机 · 域与 GPU 调度</h2>
+      <span class="sub">原「管理 → GPU 调度 / 模型运行配置」已移到此处</span>
+    </div>
+    <div class="row" style="margin-top:16px;display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+      <b style="font-size:16px">GPU 调度</b>
+      <span class="sub">IMG / VID / TTS / ASR 四类互斥 · FIFO 排队</span>
+      <button class="mini" onclick="loadGpuSched()" style="margin-left:auto">刷新</button>
+      <span id="gpuSchedStatus" class="sub"></span>
+    </div>
+    <div style="overflow-x:auto;margin-top:8px">
+      <table id="gpuSchedTable" style="border-collapse:collapse;font-size:14px;width:100%;min-width:900px">
+        <thead><tr style="background:#1a2233">
+          <th style="text-align:left;padding:6px 10px">类别</th>
+          <th style="text-align:left;padding:6px 10px">引擎</th>
+          <th style="text-align:left;padding:6px 10px">GPU</th>
+          <th style="text-align:left;padding:6px 10px">并发</th>
+          <th style="text-align:left;padding:6px 10px">当前状态</th>
+          <th style="text-align:left;padding:6px 10px">Docker 容器</th>
+          <th style="text-align:left;padding:6px 10px">调度规则</th>
+        </tr></thead>
+        <tbody id="gpuSchedBody"><tr><td colspan="7" class="sub" style="padding:10px">加载中…</td></tr></tbody>
+      </table>
+    </div>
+    <div class="row" style="margin-top:10px;display:block">
+      <span class="small">模型运行配置：</span>
+      <div style="margin-top:6px"><button class="mini" onclick="preloadSelected()">预热选中的 IMG 模型</button></div>
+      <table id="modelTable" style="border-collapse:collapse;font-size:15px;margin-top:8px">
+        <thead><tr>
+          <th>启用</th><th style="text-align:left;padding:6px 10px">模型</th>
+          <th>GPU0</th><th>GPU1</th><th>GPU2</th><th>GPU3</th>
+          <th>卡数</th><th>worker 数</th><th>并发</th><th>兜底</th><th>操作</th><th>设计</th>
+        </tr></thead>
+        <tbody></tbody>
+      </table>
+      <div class="sub" id="comfyGpus" style="margin-top:8px">ComfyUI 托管 GPU：—</div>
+    </div>
+
+    <div class="sub" id="queueInfo" style="margin-top:8px">队列：—</div>
+  </div>
+</div>
+
 </main>
 <footer class="foot">ImageHub <b id="appVersion2" style="color:#9fb6ff">-</b> · 引擎 直连 diffusers · 192.168.0.70:5569</footer>
 
@@ -2109,6 +2137,111 @@ async function copyText(t, btn){
 async function delKey(id){
   await fetch(`/api/admin/keys/${id}`, {method:"DELETE"});
   loadKeys();
+}
+
+let SRV_CACHE = [];
+async function loadServers(){
+  const box = document.getElementById("srvList");
+  if(!box) return;
+  const st = document.getElementById("srvStatus");
+  try{
+    const r = await fetch("/api/servers");
+    const d = await r.json();
+    if(!r.ok) throw new Error(d.detail || ("HTTP " + r.status));
+    SRV_CACHE = d.servers || [];
+    srvRender(SRV_CACHE);
+    if(st) st.textContent = `共 ${SRV_CACHE.length} 台`;
+  }catch(e){
+    box.innerHTML = `<div class="sub" style="color:#f87171">加载失败：${esc(e.message)}</div>`;
+  }
+}
+function srvDomChips(s){
+  return ["IMG","VID","TTS","ASR"].map(k => {
+    const en = s.local ? true : !!(((s.domains||{})[k]||{}).enabled);
+    if(s.local) return `<span class="mini on" style="margin-right:4px">${k}</span>`;
+    return `<span class="mini ${en?'on':''}" style="cursor:pointer;margin-right:4px" onclick="srvToggleDomain('${s.id}','${k}',${!en})" title="点击${en?'关闭':'启用'}该域">${k}${en?'':'·关'}</span>`;
+  }).join("");
+}
+function srvRender(list){
+  const box = document.getElementById("srvList");
+  if(!box) return;
+  if(!list.length){ box.innerHTML = '<div class="sub">还没有添加服务器</div>'; return; }
+  box.innerHTML = list.map(s => {
+    const dot = s.online ? "#22c55e" : "#f59e0b";
+    const gpu = s.gpus || [];
+    const gsum = gpu.length ? gpu.map(g => `GPU${g.index} ${Math.round((g.used||0)/1024)}/${Math.round((g.total||0)/1024)}G ${g.util??0}%`).join(" · ") : "—";
+    let res = "";
+    if(s.resident){
+      const parts = [];
+      Object.entries(s.resident).forEach(([k,v]) => {
+        if(!v) return;
+        if(typeof v === "object"){
+          const n = Object.keys(v).length;
+          if(n) parts.push(`${k}: ${JSON.stringify(v)}`);
+        } else parts.push(`${k}: ${v}`);
+      });
+      res = parts.join(" · ");
+    }
+    const actions = s.local
+      ? '<span class="mini on">本机</span>'
+      : `<button class="mini" onclick="srvDrain('${s.id}')">drain</button>
+         <button class="mini" onclick="srvRemove('${s.id}')">移除</button>`;
+    return `<div class="card" style="margin-bottom:10px">
+      <div class="cardhead">
+        <span style="width:10px;height:10px;border-radius:50%;background:${dot};display:inline-block"></span>
+        <div><b>${esc(s.label || s.id)}</b>
+          <span class="note">${esc(s.id)}${s.address ? " · " + esc(s.address) : ""}${s.online ? "" : " · 离线"}${s.drain ? " · drain" : ""}</span>
+        </div>
+        <span style="margin-left:auto;display:flex;gap:6px">${actions}</span>
+      </div>
+      <div style="margin-top:8px">${srvDomChips(s)}</div>
+      <div class="sub" style="margin-top:6px">GPU：${esc(gsum)}</div>
+      ${res ? `<div class="sub">驻留：${esc(res)}</div>` : ""}
+      ${s.note ? `<div class="sub">${esc(s.note)}</div>` : ""}
+    </div>`;
+  }).join("");
+}
+function srvShowAdd(){ const f = document.getElementById("srvAdd"); if(f) f.style.display = "flex"; }
+async function srvAdd(){
+  const id = (document.getElementById("srvId")||{}).value || "";
+  const label = (document.getElementById("srvLabel")||{}).value || "";
+  const address = (document.getElementById("srvAddr")||{}).value || "";
+  try{
+    const r = await fetch("/api/servers", {method:"POST", headers:{"Content-Type":"application/json"},
+      body: JSON.stringify({id, label, address})});
+    const d = await r.json();
+    if(!r.ok) throw new Error(d.detail || ("HTTP " + r.status));
+    document.getElementById("srvAdd").style.display = "none";
+    showToast("服务器已登记（Agent 接入后才会显示在线）", "ok");
+    loadServers();
+  }catch(e){ showToast("添加失败：" + e.message, "err"); }
+}
+async function srvToggleDomain(id, k, en){
+  try{
+    const r = await fetch(`/api/servers/${encodeURIComponent(id)}`, {method:"PATCH",
+      headers:{"Content-Type":"application/json"}, body: JSON.stringify({domains:{[k]:{enabled:en}}})});
+    const d = await r.json();
+    if(!r.ok) throw new Error(d.detail || ("HTTP " + r.status));
+    loadServers();
+  }catch(e){ showToast("域开关失败：" + e.message, "err"); }
+}
+async function srvDrain(id){
+  if(!confirm(`drain ${id}？停止给它分配新任务（阶段 0 仅记录状态）`)) return;
+  try{
+    const r = await fetch(`/api/servers/${encodeURIComponent(id)}/drain`, {method:"POST"});
+    const d = await r.json();
+    if(!r.ok) throw new Error(d.detail || ("HTTP " + r.status));
+    loadServers();
+  }catch(e){ showToast("drain 失败：" + e.message, "err"); }
+}
+async function srvRemove(id){
+  if(!confirm(`移除服务器 ${id}？（不会删除其上的服务）`)) return;
+  try{
+    const r = await fetch(`/api/servers/${encodeURIComponent(id)}`, {method:"DELETE"});
+    const d = await r.json();
+    if(!r.ok) throw new Error(d.detail || ("HTTP " + r.status));
+    loadServers();
+  }catch(e){ showToast("移除失败：" + e.message, "err"); }
 }
 
 async function loadSettings(){
@@ -4122,8 +4255,8 @@ function vlibRefresh(){
 
 const _pageLoaded = new Set();
 function switchPage(name){
-  if(name==="admin"){
-    const n = document.getElementById("navAdmin");
+  if(name==="admin" || name==="servers"){
+    const n = document.getElementById(name==="admin" ? "navAdmin" : "navServers");
     if(!n || n.style.display === "none") name = "work";
   }
   CURRENT_PAGE = name;
@@ -4150,6 +4283,8 @@ function switchPage(name){
     _pageLoaded.add(name);
     if(name === "admin"){
       loadUsers(); loadKeys(); loadAudit(); loadAdminPresets(); refreshStress36();
+    }else if(name === "servers"){
+      loadServers();
     }else if(name === "design"){
       loadPresets();
     }
@@ -4165,6 +4300,8 @@ document.querySelectorAll(".nav a[data-page]").forEach(a=>{
       window.IS_ADMIN = true;
       const n = document.getElementById("navAdmin");
       if(n) n.style.display = "";
+      const ns = document.getElementById("navServers");
+      if(ns) ns.style.display = "";
       ["videolibClearAll", "vlibClearAll", "asrlibClearAll"].forEach(id => {
         const b = document.getElementById(id); if(b) b.style.display = "";
       });

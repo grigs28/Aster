@@ -47,7 +47,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.29.46"        # ImageHub 版本号（1.29.10：版本提醒修复）
+APP_VERSION = "1.29.47"        # ImageHub 版本号（1.29.10：版本提醒修复）
 APP_BUILD = "2026-12-10"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -236,7 +236,8 @@ _DEF_SETTINGS = {"backend": "direct", "gate": False, "clocks": False,
                  "api_store": {"image": True, "video": True, "voice": True,
                                "asr": True},
                  "api_temp_ttl_h": 24, "asr_ttl_h": 168,
-                 "vid_tela_instances": 1, "video_timeout_s": 0}
+                 "vid_tela_instances": 1, "video_timeout_s": 0,
+                 "servers": []}
 
 TTS_MULTI_MODELS = ("cosyvoice3", "indextts2", "indextts2-5", "breeze-tts",
                     "fish-s2-pro", "gpt-sovits", "moss", "moss15",
@@ -4446,6 +4447,132 @@ def api_gpu():
         return rows
     except Exception:
         return []
+
+
+# ==================== 多服务器（server-first） ====================
+_SERVER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+def _servers_cfg():
+    v = _settings.get("servers")
+    return v if isinstance(v, list) else []
+
+
+def _save_servers(lst):
+    _settings["servers"] = lst
+    _save_settings()
+
+
+def _local_server_payload(request):
+    gpus = []
+    for g in api_gpu():
+        total = int(g.get("total") or 0)
+        used = int(g.get("used") or 0)
+        gpus.append({"index": g.get("index"), "used": used,
+                     "free": max(0, total - used), "total": total,
+                     "util": g.get("sm"), "temp": g.get("temp")})
+    return {
+        "id": "local", "label": "本机（当前服务器）",
+        "address": request.headers.get("host", ""),
+        "online": True, "local": True, "enabled": True, "drain": False,
+        "domains": {
+            "IMG": {"enabled": True, "models": _settings.get("img_models") or {}},
+            "VID": {"enabled": True, "models": {
+                "tela": {"instances": _settings.get("vid_tela_instances") or 1},
+                "raylight": {}}},
+            "TTS": {"enabled": True, "models": _settings.get("tts_models") or {}},
+            "ASR": {"enabled": True, "models": _settings.get("asr_models") or {}},
+        },
+        "gpus": gpus,
+        "resident": {"img": _state.get("loaded"), "tts": _tts.get("state"),
+                     "tela": _TELA_POOL.snapshot()},
+    }
+
+
+@app.get("/api/servers")
+def api_servers(request: Request):
+    _require_admin(request)
+    out = [_local_server_payload(request)]
+    for s in _servers_cfg():
+        if not isinstance(s, dict):
+            continue
+        out.append({"id": s.get("id"), "label": s.get("label") or s.get("id"),
+                    "address": s.get("address") or "", "online": False,
+                    "local": False, "enabled": bool(s.get("enabled", True)),
+                    "drain": bool(s.get("drain")),
+                    "domains": s.get("domains") or {}, "gpus": [],
+                    "note": "Agent 未接入（阶段 0 仅登记）"})
+    return {"servers": out}
+
+
+@app.post("/api/servers")
+def api_server_add(req: dict, request: Request):
+    _require_admin(request)
+    sid = str(req.get("id") or "").strip()
+    if not _SERVER_ID_RE.fullmatch(sid) or sid == "local":
+        raise HTTPException(400, "id 需为 1~64 位字母数字._-，且不能是 local")
+    addr = str(req.get("address") or "").strip()
+    if not addr:
+        raise HTTPException(400, "address 不能为空")
+    lst = _servers_cfg()
+    if any((x or {}).get("id") == sid for x in lst):
+        raise HTTPException(409, "服务器 id 已存在")
+    lst.append({"id": sid, "label": str(req.get("label") or sid),
+                "address": addr, "enabled": True, "drain": False,
+                "domains": {}})
+    _save_servers(lst)
+    return {"ok": True}
+
+
+@app.patch("/api/servers/{sid}")
+def api_server_patch(sid: str, req: dict, request: Request):
+    _require_admin(request)
+    lst = _servers_cfg()
+    for s in lst:
+        if (s or {}).get("id") != sid:
+            continue
+        if "label" in req:
+            s["label"] = str(req.get("label") or s.get("label"))
+        if "enabled" in req:
+            s["enabled"] = bool(req.get("enabled"))
+        if "drain" in req:
+            s["drain"] = bool(req.get("drain"))
+        if isinstance(req.get("domains"), dict):
+            d = s.get("domains") or {}
+            for k, v in req["domains"].items():
+                if k in ("IMG", "VID", "TTS", "ASR") and isinstance(v, dict):
+                    cur = d.get(k) or {}
+                    if "enabled" in v:
+                        cur["enabled"] = bool(v.get("enabled"))
+                    d[k] = cur
+            s["domains"] = d
+        _save_servers(lst)
+        return {"ok": True}
+    raise HTTPException(404, "服务器不存在")
+
+
+@app.delete("/api/servers/{sid}")
+def api_server_del(sid: str, request: Request):
+    _require_admin(request)
+    if sid == "local":
+        raise HTTPException(400, "不能移除本机")
+    lst = [s for s in _servers_cfg() if (s or {}).get("id") != sid]
+    _save_servers(lst)
+    return {"ok": True}
+
+
+@app.post("/api/servers/{sid}/drain")
+def api_server_drain(sid: str, request: Request):
+    _require_admin(request)
+    if sid == "local":
+        raise HTTPException(400, "本机不支持 drain（会中断自身服务）")
+    lst = _servers_cfg()
+    for s in lst:
+        if (s or {}).get("id") == sid:
+            s["drain"] = True
+            _save_servers(lst)
+            return {"ok": True}
+    raise HTTPException(404, "服务器不存在")
 
 
 # ==================== Docker 服务管理 ====================
