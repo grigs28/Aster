@@ -1078,6 +1078,24 @@ client = httpx.Client(verify="imagehub.crt")</pre>
       <pre id="srvAgentCmd" class="codebox" style="white-space:pre-wrap"></pre>
     </div>
     <div id="srvList" style="margin-top:12px"></div>
+    <div class="panel" id="modelInstallBox" style="margin-top:12px">
+      <div class="row" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+        <h3 style="margin:0">安装模型</h3>
+        <span class="sub">目标机已有→直接用；其他节点有→直传；否则外网下载</span>
+      </div>
+      <div class="row" style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">
+        <select id="miTarget" class="srvin" style="width:200px"></select>
+        <input id="miVendor" class="srvin" placeholder="厂家，如 Qwen" style="width:160px">
+        <input id="miModel" class="srvin" placeholder="模型，如 Qwen-Image-2.1-Turbo" style="width:260px">
+        <button class="mini" onclick="miInstall()">安装</button>
+        <span id="miStatus" class="sub"></span>
+      </div>
+      <label class="sub" style="display:flex;gap:6px;align-items:center;margin-top:8px">
+        <input type="checkbox" id="miExternal" onchange="document.getElementById('miFiles').style.display=this.checked?'':'none'">
+        其他节点都没有时，走外网下载（需填文件清单）
+      </label>
+      <textarea id="miFiles" class="srvin" placeholder='[{"url":"https://modelscope.cn/...","rel":"model.safetensors","sha256":"..."}]' style="width:100%;height:64px;margin-top:6px;display:none"></textarea>
+    </div>
   </div>
   <div class="panel" id="srvLocalPanel">
     <div class="row" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
@@ -2256,7 +2274,56 @@ function srvDomainSwitch(cb){
   if(!k) return;
   srvToggleDomain("local", k, cb.checked);
 }
+function miFillTargets(list){
+  const sel = document.getElementById("miTarget");
+  if(!sel) return;
+  const cur = sel.value;
+  const rs = (list || []).filter(x => !x.local);
+  sel.innerHTML = rs.map(x => `<option value="${esc(x.id)}">${esc(x.label || x.id)}${x.online ? "" : "（离线）"}</option>`).join("");
+  if(cur) sel.value = cur;
+}
+let MI_TIMER = null;
+async function miInstall(){
+  const target = (document.getElementById("miTarget") || {}).value || "";
+  const vendor = ((document.getElementById("miVendor") || {}).value || "").trim();
+  const model = ((document.getElementById("miModel") || {}).value || "").trim();
+  const ext = !!(document.getElementById("miExternal") || {}).checked;
+  let files = null;
+  if(ext){
+    try{ files = JSON.parse((document.getElementById("miFiles") || {}).value || "[]"); }
+    catch(e){ return showToast("文件清单 JSON 不合法", "err"); }
+    if(!Array.isArray(files) || !files.length) return showToast("请填写外网文件清单", "err");
+  }
+  if(!target || !vendor || !model) return showToast("请选择服务器并填写厂家/模型", "err");
+  const st = document.getElementById("miStatus"); if(st) st.textContent = "提交中…";
+  try{
+    const r = await fetch("/api/cluster/models/install", {method:"POST",
+      headers:{"Content-Type":"application/json"},
+      body: JSON.stringify({target, vendor, model, files})});
+    const d = await r.json();
+    if(!r.ok) throw new Error(d.detail || ("HTTP " + r.status));
+    miPoll(d.job_id);
+  }catch(e){ showToast("安装失败：" + e.message, "err"); }
+}
+function miPoll(jid){
+  if(MI_TIMER) clearInterval(MI_TIMER);
+  const st = document.getElementById("miStatus");
+  const tick = async () => {
+    try{
+      const r = await fetch("/api/cluster/models/jobs/" + encodeURIComponent(jid));
+      const d = await r.json();
+      if(st) st.textContent = `${d.status || ""} · ${d.message || ""}${d.source ? " · 源:" + d.source : ""}`;
+      if(d.status === "done" || d.status === "failed"){
+        clearInterval(MI_TIMER); MI_TIMER = null;
+        if(d.status === "done") showToast("模型安装完成", "ok");
+      }
+    }catch(e){}
+  };
+  tick();
+  MI_TIMER = setInterval(tick, 2000);
+}
 function srvRender(list){
+  miFillTargets(list);
   const box = document.getElementById("srvList");
   if(!box) return;
   if(!list.length){ box.innerHTML = '<div class="sub">还没有添加服务器</div>'; return; }

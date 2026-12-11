@@ -56,7 +56,7 @@ from starlette.concurrency import run_in_threadpool
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.34.0"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.34.1"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-11"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -5322,7 +5322,8 @@ def _model_job_update(jid, **kw):
             j["updated"] = time.time()
 
 
-def _model_install_worker(jid, target, vendor, model, files):
+def _model_install_worker(jid, target, vendor, model, files,
+                          source="", repo="", revision=""):
     try:
         _model_job_update(jid, status="checking", message="检查目标机")
         has = _agent_exec(target, {"op": "model.has", "vendor": vendor,
@@ -5368,7 +5369,9 @@ def _model_install_worker(jid, target, vendor, model, files):
             _model_job_update(jid, status="downloading",
                               message="外网下载")
             res = _agent_exec(target, {"op": "model.pull", "vendor": vendor,
-                                       "model": model, "files": files},
+                                       "model": model, "files": files,
+                                       "source": source or "url",
+                                       "repo": repo, "revision": revision},
                               timeout=21600)
             _model_job_update(jid, status="done", message="下载完成",
                               source="external", result=res)
@@ -5388,6 +5391,9 @@ def api_cluster_model_install(req: dict, request: Request):
     vendor = str((req or {}).get("vendor") or "")
     model = str((req or {}).get("model") or "")
     files = (req or {}).get("files")
+    source = str((req or {}).get("source") or "")
+    repo = str((req or {}).get("repo") or "")
+    revision = str((req or {}).get("revision") or "")
     if not target or not vendor or not model:
         raise HTTPException(400, "target/vendor/model 必填")
     if not _agent_server_cfg(target):
@@ -5404,7 +5410,8 @@ def api_cluster_model_install(req: dict, request: Request):
             for k in sorted(_model_jobs, key=lambda x: _model_jobs[x]["started"])[:50]:
                 _model_jobs.pop(k, None)
     threading.Thread(target=_model_install_worker,
-                     args=(jid, target, vendor, model, files),
+                     args=(jid, target, vendor, model, files,
+                           source, repo, revision),
                      daemon=True, name="model-install").start()
     return {"ok": True, "job_id": jid}
 

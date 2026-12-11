@@ -1,5 +1,9 @@
 ImageHub
 
+2026-12-11  v0.34.1 模型元数据 aster.model.json（agent 0.6.1）：
+- 下载/直传完成后在临时目录写入 aster.model.json（来源/仓库/版本/文件哈希/时间）；
+- 随改名原子生效；已有模型不补写、不修改；文件遍历排除元数据自身；
+- model.inventory 返回 source/repo/revision；一键安装可传 source/repo/revision。
 2026-12-11  v0.34.0 一键模型安装（中心后台任务）：
 - POST /api/cluster/models/install {target,vendor,model,files?}：目标已有一键完成；
   其他节点有则发票据直传；没有且有 files 则外网下载；后台任务 + 状态查询；

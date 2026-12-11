@@ -34,7 +34,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlsplit
 
-AGENT_VERSION = "0.6.0"
+AGENT_VERSION = "0.6.1"
 SCHEMA_VERSION = 2
 TOKEN = os.environ.get("IMAGEHUB_AGENT_TOKEN", "").strip()
 NODE_TOKEN = os.environ.get("IMAGEHUB_NODE_TOKEN", "").strip()
@@ -43,6 +43,7 @@ AGENT_CA = os.environ.get("IMAGEHUB_AGENT_CA", "/etc/imagehub/agent-ca.crt")
 AUTO_UPDATE = os.environ.get("IMAGEHUB_AGENT_AUTO_UPDATE", "0") == "1"
 UPDATE_INTERVAL = int(os.environ.get("IMAGEHUB_AGENT_UPDATE_INTERVAL", "21600"))
 MODEL_ROOT = os.environ.get("IMAGEHUB_MODEL_ROOT", "/opt/models")
+META_NAME = "aster.model.json"
 INCOMING = os.path.join(MODEL_ROOT, ".incoming")
 _MODEL_URL_HOSTS = set(h.strip().lower() for h in os.environ.get(
     "IMAGEHUB_MODEL_URL_HOSTS",
@@ -856,6 +857,8 @@ def _list_files(base):
     out = []
     for dirpath, _dirs, files in os.walk(base):
         for fn in files:
+            if fn == META_NAME:
+                continue
             full = os.path.join(dirpath, fn)
             try:
                 out.append({"rel": os.path.relpath(full, base),
@@ -919,9 +922,18 @@ def _model_inventory():
             if not os.path.isdir(mp):
                 continue
             files = _list_files(mp)
+            meta = {}
+            try:
+                with open(os.path.join(mp, META_NAME), encoding="utf-8") as mf:
+                    meta = json.load(mf)
+            except Exception:
+                pass
             out.append({"vendor": v, "model": m, "path": mp,
                         "files": len(files),
-                        "size": sum(f["size"] for f in files)})
+                        "size": sum(f["size"] for f in files),
+                        "source": meta.get("source") or "legacy",
+                        "repo": meta.get("repo") or "",
+                        "revision": meta.get("revision") or ""})
     return {"root": root, "models": out}
 
 
@@ -939,6 +951,15 @@ def _incoming_dir(vendor, model):
     # 临时目录名用随机值，不使用请求里的 vendor/model，避免路径穿越
     os.makedirs(INCOMING, exist_ok=True)
     return tempfile.mkdtemp(prefix="pull-", dir=INCOMING)
+
+
+def _write_meta(tmp_dir, vendor, model, meta):
+    d = {"schema": 1, "vendor": vendor, "model": model}
+    d.update(meta or {})
+    d["pulled_at"] = int(time.time())
+    d["pulled_by"] = "agent " + AGENT_VERSION
+    with open(os.path.join(tmp_dir, META_NAME), "w", encoding="utf-8") as f:
+        json.dump(d, f, ensure_ascii=False, indent=1)
 
 
 def _promote(tmp_dir, vendor, model, force=False):
@@ -983,11 +1004,12 @@ def _url_allowed(url):
     return (u.hostname or "").lower() in _MODEL_URL_HOSTS
 
 
-def _model_pull(vendor, model, files, force=False):
+def _model_pull(vendor, model, files, force=False, meta=None):
     _model_dir(vendor, model)          # 先校验 vendor/model
     if not isinstance(files, list) or not files:
         raise ValueError("files 不能为空")
     tmp = _incoming_dir(vendor, model)
+    rec = []
     try:
         for f in files:
             url = str(f.get("url") or "")
@@ -1005,8 +1027,14 @@ def _model_pull(vendor, model, files, force=False):
             sha = _download_to(url, dest)
             if sha != want:
                 raise ValueError(f"SHA-256 不匹配: {rel}")
-            if f.get("size") is not None and os.path.getsize(dest) != int(f["size"]):
+            size = os.path.getsize(dest)
+            if f.get("size") is not None and size != int(f["size"]):
                 raise ValueError(f"大小不一致: {rel}")
+            rec.append({"rel": rel, "size": size, "sha256": sha})
+        meta = dict(meta or {})
+        meta.setdefault("source", "url")
+        meta["files"] = rec
+        _write_meta(tmp, vendor, model, meta)
         final = _promote(tmp, vendor, model, force)
         return {"pulled": True, "path": final, "files": len(files)}
     except Exception:
@@ -1030,6 +1058,7 @@ def _model_fetch(vendor, model, base_url, ticket, force=False):
     if not files:
         raise ValueError("源端没有文件")
     tmp = _incoming_dir(vendor, model)
+    rec = []
     try:
         for f in files:
             rel = _safe_rel(f.get("rel"))
@@ -1040,15 +1069,21 @@ def _model_fetch(vendor, model, base_url, ticket, force=False):
                 raise ValueError(f"目标路径越界: {rel}")
             req = urllib.request.Request(url, headers={"X-Transfer-Ticket": ticket})
             os.makedirs(os.path.dirname(dest), exist_ok=True)
+            h = hashlib.sha256()
             with urllib.request.build_opener(_NoRedirect).open(req, timeout=PROXY_TIMEOUT) as r:
                 with open(dest, "wb") as out:
                     while True:
                         chunk = r.read(1024 * 1024)
                         if not chunk:
                             break
+                        h.update(chunk)
                         out.write(chunk)
-            if os.path.getsize(dest) != int(f.get("size") or 0):
+            size = os.path.getsize(dest)
+            if size != int(f.get("size") or 0):
                 raise ValueError(f"大小不一致: {rel}")
+            rec.append({"rel": rel, "size": size, "sha256": h.hexdigest()})
+        _write_meta(tmp, vendor, model, {"source": "peer", "base_url": base,
+                                          "files": rec})
         final = _promote(tmp, vendor, model, force)
         return {"fetched": True, "path": final, "files": len(files)}
     except Exception:
@@ -1077,7 +1112,10 @@ def _exec(op, req):
         return {"ok": True}
     if op == "model.pull":
         return _model_pull(req.get("vendor"), req.get("model"),
-                           req.get("files") or [], bool(req.get("force")))
+                           req.get("files") or [], bool(req.get("force")),
+                           {"source": req.get("source") or "url",
+                            "repo": req.get("repo") or "",
+                            "revision": req.get("revision") or ""})
     if op == "model.fetch":
         return _model_fetch(req.get("vendor"), req.get("model"),
                             req.get("base_url"), req.get("ticket"),
