@@ -25,7 +25,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
-GATEWAY_VERSION = "0.2.2"
+GATEWAY_VERSION = "0.3.0"
 
 
 def _env(k, d=""):
@@ -38,14 +38,24 @@ MODE = _env("OCR_GATEWAY_MODE", "local").lower()
 CENTER = _env("IMAGEHUB_CENTER", "").rstrip("/")
 SERVER_ID = _env("IMAGEHUB_NODE_ID", socket.gethostname())
 GPU = int(_env("OCR_GATEWAY_GPU", "0"))
-DOMAIN = "OCR"
+DOMAIN = _env("OCR_GATEWAY_DOMAIN", "OCR").upper()
 WAIT_S = int(_env("OCR_GATEWAY_WAIT_S", "600"))
+LEASE_WAIT_TOTAL = int(_env("OCR_GATEWAY_LEASE_WAIT_S", "600"))
 TTL_S = int(_env("OCR_GATEWAY_TTL_S", "900"))
 IDLE_GRACE = float(_env("OCR_GATEWAY_IDLE_GRACE", "15"))
 MAX_TENURE = float(_env("OCR_GATEWAY_MAX_TENURE_S", "600"))
 CLIENT_TIMEOUT = float(_env("OCR_GATEWAY_CLIENT_TIMEOUT", "300"))
 UNLOAD_ON_IDLE = _env("OCR_GATEWAY_UNLOAD_ON_IDLE", "1") == "1"
+STOP_ON_IDLE = _env("OCR_GATEWAY_STOP_ON_IDLE", "0") == "1"
 FORWARD_TIMEOUT = float(_env("OCR_GATEWAY_FORWARD_TIMEOUT", "3600"))
+# 多引擎路由：{"路径前缀": {"upstream": "...", "health": "...",
+#                          "containers": ["..."], "start_timeout": 600}}
+try:
+    ROUTES = json.loads(_env("OCR_GATEWAY_ROUTES", "{}") or "{}")
+except Exception:
+    ROUTES = {}
+if not isinstance(ROUTES, dict):
+    ROUTES = {}
 AGENT_URL = _env("IMAGEHUB_AGENT_URL", "http://127.0.0.1:5578").rstrip("/")
 AGENT_TOKEN = _env("IMAGEHUB_AGENT_TOKEN", "")
 AGENT_ENV_FILE = _env("OCR_GATEWAY_AGENT_ENV", "/etc/imagehub/agent.env")
@@ -111,10 +121,12 @@ def _center_post(path, payload, timeout=WAIT_S + 30):
         return json.loads(r.read(1024 * 1024).decode())
 
 
-def _agent_exec(op, timeout=30):
+def _agent_exec(op, timeout=30, **extra):
+    payload = {"op": op}
+    payload.update(extra)
     req = urllib.request.Request(
         AGENT_URL + "/agent/exec",
-        data=json.dumps({"op": op}).encode(), method="POST",
+        data=json.dumps(payload).encode(), method="POST",
         headers={"X-Agent-Token": AGENT_TOKEN,
                  "Content-Type": "application/json"})
     try:
@@ -124,6 +136,67 @@ def _agent_exec(op, timeout=30):
     except Exception:
         return {"ok": False, "error": "agent_unreachable"}
     return d if isinstance(d, dict) else {"ok": False, "error": "bad_agent"}
+
+
+def _route_cfg(path):
+    """最长前缀匹配；没有匹配返回 None（走默认 upstream）。"""
+    best_key, best = None, None
+    for k, v in ROUTES.items():
+        if path.startswith(k) and isinstance(v, dict) \
+                and (best_key is None or len(k) > len(best_key)):
+            best_key, best = k, v
+    return best
+
+
+def _http_ok(url, timeout=5.0):
+    if not url:
+        return False
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as r:
+            return 200 <= int(r.status) < 400
+    except Exception:
+        return False
+
+
+def _docker_op(action, name):
+    return _agent_exec("docker." + action, name=name, timeout=180)
+
+
+def _engine_ready(cfg):
+    urls = []
+    if cfg.get("health"):
+        urls.append(cfg["health"])
+    urls.extend(cfg.get("health_extra") or [])
+    return all(_http_ok(u) for u in urls) if urls else True
+
+
+def _ensure_engine(cfg):
+    """引擎就绪：health 全通就直接用；否则按顺序起容器并等 health。"""
+    if _engine_ready(cfg):
+        return True, {"ok": True, "engine": "ready"}
+    for name in cfg.get("containers") or []:
+        _docker_op("start", name)
+    deadline = time.time() + float(cfg.get("start_timeout") or 600)
+    while time.time() < deadline:
+        if _engine_ready(cfg):
+            _stats["loads"] += 1
+            return True, {"ok": True, "engine": "started"}
+        time.sleep(2)
+    return False, {"ok": False, "error": "engine_unavailable"}
+
+
+def _stop_engines():
+    """空闲让卡：反向顺序停所有路由容器；任一失败返回 False。"""
+    ok = True
+    for cfg in ROUTES.values():
+        if not isinstance(cfg, dict):
+            continue
+        for name in reversed(cfg.get("containers") or []):
+            r = _docker_op("stop", name)
+            print(f"stop {name}: {r}", flush=True)
+            if not r.get("ok"):
+                ok = False
+    return ok
 
 
 _lease_lock = threading.Lock()
@@ -156,24 +229,29 @@ def _lease_valid():
 
 
 def _lease_acquire():
-    """cluster 模式下申请租约；成功返回 True，等待超时返回 False。"""
+    """cluster 模式下申请租约；总等待 LEASE_WAIT_TOTAL，内部按 600s 续等。"""
     if MODE != "cluster":
         return True
     with _lease_lock:
         if _lease_valid():
             return True
+    deadline = time.time() + max(0, LEASE_WAIT_TOTAL)
+    while True:
+        chunk = max(1, min(600, int(deadline - time.time()) or 1))
         try:
             d = _center_post("/api/cluster/lease/acquire", {
                 "domain": DOMAIN,
                 "gpus": [GPU],
                 "workers": 1,
                 "ttl_s": TTL_S,
-                "wait_s": WAIT_S,
-            })
+                "wait_s": chunk,
+            }, timeout=chunk + 30)
         except urllib.error.HTTPError as e:
             if int(e.code) == 504:
-                _stats["timeouts"] += 1
-                return False
+                if time.time() >= deadline:
+                    _stats["timeouts"] += 1
+                    return False
+                continue
             raise
         _lease.update(id=str(d.get("lease_id") or ""),
                       epoch=int(d.get("epoch") or 0),
@@ -264,22 +342,32 @@ def _idle_monitor():
             continue
         if stalled:
             _stats["stalled"] += 1
-        st = _agent_exec("ocr.status", timeout=10)
-        busy = (not st.get("ok")
-                or int(st.get("active_requests") or 0) > 0
-                or int(st.get("waiting_requests") or 0) > 0)
+        if ROUTES:
+            # PaddleOCR 模式：PaddleX 没有 active 计数，服务请求是同步的，
+            # 以上面的 serving 计数为准；停止/启动由容器控制。
+            busy = False
+        else:
+            st = _agent_exec("ocr.status", timeout=10)
+            busy = (not st.get("ok")
+                    or int(st.get("active_requests") or 0) > 0
+                    or int(st.get("waiting_requests") or 0) > 0)
         if busy:
             idle_since = None
         else:
             idle_since = idle_since or time.time()
         if idle_since and time.time() - idle_since >= IDLE_GRACE:
+            print(f"idle -> stop/release lease={_lease['id']} serving={_serving}",
+                  flush=True)
             with _lease_lock:
                 if (_serving and not stalled) or not _lease["id"]:
                     idle_since = None
                     continue
                 _lease_state["unloading"] = True
             try:
-                if UNLOAD_ON_IDLE:
+                if STOP_ON_IDLE:
+                    if not _stop_engines():
+                        continue          # 没停掉就不放卡，下一轮再试
+                elif UNLOAD_ON_IDLE:
                     r = _agent_exec("ocr.unload", timeout=90)
                     if not r.get("ok"):
                         continue          # 没卸掉就不放卡，下一轮再试
@@ -362,12 +450,27 @@ class Handler(BaseHTTPRequestHandler):
         if norm != raw:
             # 用规范化路径转发，保证“门控看到的路径”与上游执行的是同一个
             self.path = norm + self.path[len(raw):]
-        if _gated(norm) and MODE == "cluster":
-            self._serve_cluster()
+        if norm == "/health":
+            body = json.dumps({"ok": True, "gateway": GATEWAY_VERSION,
+                               "domain": DOMAIN,
+                               "lease": bool(_lease["id"]),
+                               "serving": _serving,
+                               "stats": dict(_stats)}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type",
+                             "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
             return
-        self._forward()
+        cfg = _route_cfg(norm)
+        upstream = cfg.get("upstream") if cfg else None
+        if _gated(norm) and MODE == "cluster":
+            self._serve_cluster(cfg)
+            return
+        self._forward(upstream)
 
-    def _serve_cluster(self):
+    def _serve_cluster(self, cfg=None):
         try:
             if not _lease_acquire():
                 _json_error(self, 504, "queue_timeout")
@@ -393,7 +496,10 @@ class Handler(BaseHTTPRequestHandler):
             return
         _serving_enter()
         try:
-            ok, r = _ensure_loaded()
+            if cfg is None:
+                ok, r = _ensure_loaded()
+            else:
+                ok, r = _ensure_engine(cfg)
             if not ok:
                 _json_error(self, 503, str(r.get("error") or "load_failed"))
                 return
@@ -403,12 +509,12 @@ class Handler(BaseHTTPRequestHandler):
             if not valid:
                 _json_error(self, 503, "lease_lost")
                 return
-            self._forward()
+            self._forward(cfg.get("upstream") if cfg else None)
         finally:
             _serving_exit()
 
-    def _forward(self):
-        u = urlsplit(UPSTREAM)
+    def _forward(self, upstream=None):
+        u = urlsplit(upstream or UPSTREAM)
         host = u.hostname or ""
         if not host:
             _json_error(self, 502, "upstream_unreachable")

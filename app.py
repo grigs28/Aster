@@ -56,7 +56,7 @@ from starlette.concurrency import run_in_threadpool
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.36.9"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.37.0"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-11"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -4633,7 +4633,7 @@ def _save_servers(lst):
     _save_settings()
 
 
-_DOMAINS = ("IMG", "VID", "TTS", "ASR", "OCR")
+_DOMAINS = ("IMG", "VID", "TTS", "ASR", "OCR", "PADDLEOCR")
 
 
 def _local_domain_on(k):
@@ -4924,7 +4924,7 @@ def api_server_drain(sid: str, request: Request):
 # 中心只管资源与域互斥：受管 GPU 账本、租约/epoch、等待队列（FCFS+回填）、TTL。
 # 域实例（server_id, domain）负责收任务、加载、干活、卸载、上报。
 
-_CLUSTER_DOMAINS = ("IMG", "VID", "TTS", "ASR", "OCR")
+_CLUSTER_DOMAINS = ("IMG", "VID", "TTS", "ASR", "OCR", "PADDLEOCR")
 _cluster_cv = threading.Condition()
 _cluster_leases = {}      # lease_id -> dict
 _cluster_waiters = []     # [{id, server_id, domain, gpus:set, workers, mem, enqueued_at, lease}]
@@ -5877,6 +5877,19 @@ def _agent_service_manifest():
     svcs["ocr"] = {"port": 5555, "cwd": "/", "app": "", "cmd": [],
                    "env": {}, "container": "mineru-web",
                    "health_path": "/", "api": "mineru", "timeout": 300}
+    # PaddleOCR 三引擎（71）：VL 产线 / VL vLLM / PP-OCRv6，容器启停由 Agent 白名单控制
+    svcs["paddleocr-vl"] = {"port": 7862, "cwd": "/", "app": "", "cmd": [],
+                            "env": {}, "container": "paddle-vl18",
+                            "health_path": "/health", "api": "paddleocr-vl",
+                            "timeout": 600}
+    svcs["paddleocr-vlm"] = {"port": 8118, "cwd": "/", "app": "", "cmd": [],
+                             "env": {}, "container": "paddle-vlm-server",
+                             "health_path": "/health", "api": "paddleocr-vlm",
+                             "timeout": 600}
+    svcs["ppocrv6"] = {"port": 5561, "cwd": "/", "app": "", "cmd": [],
+                       "env": {}, "container": "paddleocr-gpu",
+                       "health_path": "/health", "api": "ppocrv6",
+                       "timeout": 600}
     proxy_ports = {int(x.get("port") or 0) for x in SERVICES.values()
                    if isinstance(x, dict)}
     proxy_ports |= {5568, 5569, 5576, 5577, 5555}

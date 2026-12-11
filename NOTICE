@@ -1,5 +1,11 @@
 ImageHub
 
+2026-12-12  v0.37.0 PADDLEOCR 域与网关支持（ocr_gateway 0.3.0）：
+- 中心域列表新增 PADDLEOCR，节点租约接口可按 PADDLEOCR 申请/续期/释放；
+- 服务清单登记 paddleocr-vl（paddle-vl18）、paddleocr-vlm（paddle-vlm-server）、
+  ppocrv6（paddleocr-gpu），Agent 可按白名单 docker start/stop；
+- 网关支持多引擎路由：OCR_GATEWAY_ROUTES 按路径前缀分流，按需起容器、空闲停容器；
+  租约等待超过中心 600s 上限时自动续等；新增网关本地 /health。
 2026-12-11  v0.36.9 网关/租约安全加固（ocr_gateway 0.1.1）：
 - 修复转发响应丢失 Content-Length 的分帧问题（CWE-444），显式回写长度；
 - 网关按在途请求计数 + unloading 标志：空闲回收不会误卸进行中的请求；

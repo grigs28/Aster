@@ -1,7 +1,7 @@
 # PaddleOCR（VL 1.6 / PP-OCRv6）部署与调度方案
 
 日期：2026-12-11（2026-12-12 修订）  
-状态：**方案，未实施**（MinerU 已在 71、UI 在 08；本文只做设计，不动现有服务）  
+状态：**已实施（2026-12-12）：5562 PaddleOCR 网关上线**；剩余见文末“实施记录”  
 关联：[OCR 网关](OCR网关-2026-12-11.md) · [调度模型总览](调度模型总览-2026-12-11.md) · [PaddleOCR UI 接入要求](PaddleOCR-UI接入要求-2026-12-11.md)
 
 > **2026-12-12 用户定稿，替代上一版“一个 OCR 租约 + 三引擎内部互斥”的写法：**
@@ -318,3 +318,26 @@ UI 的 `vl16` 是 HPS API：
 - [ ] 服务端/网关超时 ≥ UI `recognize_pdf` 超时（195 页约 1560s/2340s），不会先于 UI 超时；
 - [ ] 上传/排队/加载超时与 UI 600s/1800s 对齐；
 - [ ] 回滚：`OCR_SERVICE_URL`/`PPOCRV6_SERVICE_URL` 改回旧地址，启动旧容器，UI 无感。
+
+
+## 十、Aster 实施记录（2026-12-12 02:10）
+
+- 中心 **0.37.0**：新增 `PADDLEOCR` 域；节点租约接口支持 `PADDLEOCR`；
+- Agent 0.7.2 服务清单新增 `paddleocr-vl`（paddle-vl18）、`paddleocr-vlm`
+  （paddle-vlm-server）、`ppocrv6`（paddleocr-gpu），可按白名单 docker start/stop；
+- 71 新增 `paddleocr-gateway.service`（ocr_gateway 0.3.0），监听 **5562**：
+  - `POST /layout-parsing` → `127.0.0.1:7862`（VL），容器 `paddle-vlm-server` + `paddle-vl18`，
+    就绪要求 `7862/health` 与 `8118/health` 同时通过；
+  - `POST /ocr` → `127.0.0.1:5561`（旧 v6，过渡期常驻，不随空闲停）；
+  - `GET /health` → 网关自身；
+- 实测：
+  - `/ocr` 200（2.2s）；
+  - `/layout-parsing` 冷启动 73s 200（vLLM 加载 + 推理）；
+  - 空闲 20s 后停 VL 容器、释放 PADDLEOCR 租约（`released=1`），v6 保持运行；
+  - 网关 stats：acquire/release 正常，无超时；
+- 租约：`PADDLEOCR` 独立租约，与 MinerU 的 `OCR` 租约整卡互斥，由中心串行；
+- 剩余：
+  - **UI 把 `PPOCRV6_SERVICE_URL` 改到 5562**（`.env`，需重启）；
+  - v6 切到新容器（7861）后再把 `/ocr` 指向 7861 并纳入启停，停旧 5561；
+  - 50 `local` GPU 账本按无卡修正（settings）；
+  - VL 的 195 页上限/超时按 UI 文档配置（`max_num_input_imgs: null`）。

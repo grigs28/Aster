@@ -337,3 +337,93 @@ UI 5562 请求 → 我们的网关
 9. **执行顺序**：PaddleOCR 方移走 VL、释放 5562 → Aster 起 5562 网关 + PADDLEOCR 域
    + Agent 控制 + GPU 账本修正 → 停 5561 旧容器 → 08 把 `PPOCRV6_SERVICE_URL` 改 5562
    → 按 11.6 验收。任何一步不满足就不切。
+
+## 十三、PaddleOCR 侧执行记录（2026-12-12）
+
+### 13.1 已执行：VL 迁出 5562
+
+- `paddle-vl18` 产线 API：`0.0.0.0:5562` → **`127.0.0.1:7862`**；
+- `paddle-vlm-server`（vLLM）：保持 `0.0.0.0:8118`（防火墙未放行外部，Aster 走 `127.0.0.1:8118`）；
+- **5562 已无监听**，可供 Aster 起 PADDLEOCR 网关。
+
+验证：
+
+```text
+ss -ltnp | grep -E ':5562|:7862|:8118'
+→ 127.0.0.1:7862  paddlex（VL 产线）
+→ 0.0.0.0:8118    python（vLLM）
+→ 5562            无监听
+
+curl 127.0.0.1:7862/health → 200
+1 页 PDF 经 7862 /layout-parsing → pages=1，7396 字符，3.8s
+```
+
+### 13.2 当前影响
+
+- 08 生产 `OCR_SERVICE_URL=71:5562`：在 Aster 网关起来前会 connection refused/503；
+  UI 已做 503/504 退避重试（`OCR_RETRY_ATTEMPTS` / `OCR_RETRY_BACKOFF` / `OCR_RETRY_MAX_TOTAL`）；
+- `PPOCRV6_SERVICE_URL=71:5561`：不变，PP-OCRv6 仍可用；
+- `MINERU_SERVICE_URL=71:5555`：不变；
+- 71 GPU：VL（vLLM + 产线）约 6.7GB；MinerU 按 Aster 租约加载/卸载。
+
+### 13.3 交给 Aster 的下一步
+
+1. 在 **5562** 起 PADDLEOCR 网关：
+   - `POST /layout-parsing` → `127.0.0.1:7862`
+   - `POST /ocr` → PP-OCRv6（内部端口）
+   - `GET /health`
+2. 增加 PADDLEOCR 域、`managed_gpus=[0]`、Agent `paddleocr.status/load/unload`；
+3. 修正 50/71 GPU 账本；
+4. 停 5561 旧容器；
+5. 通知 UI 把 `PPOCRV6_SERVICE_URL` 改为 5562，按 11.6 验收。
+
+### 13.4 交接清单
+
+- [x] VL 迁到 `127.0.0.1:7862`，`/health` 200，1 页样张 3.8s；
+- [x] 5562 已释放；
+- [x] Aster 在 5562 起网关（`AsterOcrGateway/0.3.0`，domain=PADDLEOCR）；
+- [x] PADDLEOCR 域/租约/Agent 控制上线（中心账本已出现 PADDLEOCR 租约）；
+- [ ] 50/71 GPU 账本修正（Aster）；
+- [ ] 停 5561（Aster）；
+- [x] 08 `PPOCRV6_SERVICE_URL` 改 5562，按 11.6 验收；
+- [ ] 回滚：VL 改回 5562，08 地址改回 5561/5564。
+
+### 13.5 验收结果（UI 侧，2026-12-12）
+
+08 生产 `.env`：
+
+```text
+OCR_SERVICE_URL=http://192.168.0.71:5562
+PPOCRV6_SERVICE_URL=http://192.168.0.71:5562
+OCR_VL_VERSION=PaddleOCR-VL-1.8-0.9B
+# 备份：.env.bak-2026-12-12-paddleocr-gateway
+```
+
+| 项 | 结果 |
+|---|---|
+| 5562 `/health` | 200 `{"ok":true,"gateway":"0.3.0","domain":"PADDLEOCR"}` |
+| 5562 `/layout-parsing`（1 页，冷启动） | 200，7396 字符，81.4s |
+| 08 VL 4 页（`vl18`） | completed **5.3s**，3444 字符 |
+| 08 VL 195 页（`vl18`） | completed **231.2s**，`page_total=195`，238847 字符，**未截断** |
+| 08 `vl16` 高精度 1 页 | completed **70.7s**，7396 字符 |
+| 08 PP-OCRv6 1 页 | completed **20.4s**，4971 字符 |
+| 中心 PADDLEOCR 租约 | epoch 1/2/4 released，**epoch 5 active**，`srv-d314847b`，`gpus=[0]` |
+
+**结论**：5562 网关的 `/layout-parsing` 与 `/ocr` 都可用；UI 的 `vl16`/`vl18`/`ppocrv6` 三个入口经网关全部通过；195 页全量返回。
+
+**剩余（Aster）**：停 5561 旧容器；修正 50 `local` 假 GPU 账本与 71 `managed_gpus=[0,1]`→`[0]`；补远端域心跳/观测。
+
+
+
+
+### 13.5 Aster 已完成（2026-12-12 02:10）
+
+- 中心 0.37.0：新增 `PADDLEOCR` 域与节点租约；71 Agent 服务清单含 VL/v6 容器；
+- 5562 网关（ocr_gateway 0.3.0）已上线：
+  - `/layout-parsing` → VL 7862（容器 `paddle-vlm-server` + `paddle-vl18`，health 7862+8118）
+  - `/ocr` → PP-OCRv6 5561（过渡期常驻）
+  - `/health`
+- 实测：`/ocr` 200；`/layout-parsing` 冷启动 73s 200；空闲 20s 后停 VL 容器并释放
+  PADDLEOCR 租约，v6 保持；
+- 剩余：UI 改 `PPOCRV6_SERVICE_URL=5562`；v6 新容器（7861）后再切换并停 5561；
+  50 `local` GPU 账本修正；195 页上限/超时按 UI 文档配置。
