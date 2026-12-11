@@ -1055,6 +1055,12 @@ client = httpx.Client(verify="imagehub.crt")</pre>
     <div id="srvAdd" style="display:none;margin-top:10px;gap:8px;flex-wrap:wrap;align-items:center">
       <input id="srvLabel" class="srvin" placeholder="服务器名称" style="width:180px">
       <input id="srvAddr" class="srvin" placeholder="Agent 地址（如 https://192.168.0.71:5578）" style="width:300px">
+      <span class="small" style="display:flex;gap:10px;align-items:center">域：
+        <label style="display:flex;gap:4px;align-items:center"><input type="checkbox" data-srvdom="IMG">IMG</label>
+        <label style="display:flex;gap:4px;align-items:center"><input type="checkbox" data-srvdom="VID">VID</label>
+        <label style="display:flex;gap:4px;align-items:center"><input type="checkbox" data-srvdom="TTS">TTS</label>
+        <label style="display:flex;gap:4px;align-items:center"><input type="checkbox" data-srvdom="ASR">ASR</label>
+      </span>
       <button class="mini" onclick="srvAdd()">保存</button>
       <button class="mini" onclick="document.getElementById('srvAdd').style.display='none'">取消</button>
     </div>
@@ -2166,10 +2172,11 @@ async function loadServers(){
   }
 }
 function srvDomChips(s){
-  return ["IMG","VID","TTS","ASR"].map(k => {
-    const en = !!(((s.domains||{})[k]||{}).enabled);
-    return `<button class="mini ${en?'on':''}" style="margin-right:6px" onclick="srvOpenDomain('${s.id}','${k}')" title="查看/编辑该节点的 ${k} GPU 调度">${k} <span style="opacity:.85">${en?'●':'○'}</span></button>`;
-  }).join("");
+  const on = ["IMG","VID","TTS","ASR"].filter(k => !!(((s.domains||{})[k]||{}).enabled));
+  if(!on.length) return '<span class="sub">未启用域（点“编辑”勾选 IMG/VID/TTS/ASR）</span>';
+  return on.map(k =>
+    `<button class="mini on" style="margin-right:6px" onclick="srvOpenDomain('${s.id}','${k}')" title="查看该节点的 ${k} GPU 调度">${k}</button>`
+  ).join("");
 }
 function srvShowLocalDomain(k){
   const panel = document.getElementById("srvLocalPanel");
@@ -2232,9 +2239,7 @@ function srvRender(list){
       });
       res = parts.join(" · ");
     }
-    const domKeys = ["IMG","VID","TTS","ASR"];
-    const domEnabled = domKeys.filter(k => !!(((s.domains||{})[k]||{}).enabled));
-    const domHint = domEnabled.length ? "" : `<div class="sub" style="margin-top:6px;color:#f5c451">尚未配置域：点击下方徽章启用（本机还需在调度表中勾选 GPU）</div>`;
+    const domHint = "";
     const actions = `<button class="mini" onclick="srvEdit('${s.id}')">编辑</button>` + (s.local
       ? '<span class="mini on">本机</span>'
       : `<button class="mini" onclick="srvDrain('${s.id}')">drain</button>
@@ -2263,6 +2268,7 @@ function srvShowAdd(){
   const f = document.getElementById("srvAdd");
   const l = document.getElementById("srvLabel"); if(l) l.value = "";
   const a = document.getElementById("srvAddr"); if(a) a.value = "";
+  document.querySelectorAll("input[data-srvdom]").forEach(cb => cb.checked = false);
   if(f) f.style.display = "flex";
 }
 function srvEdit(id){
@@ -2272,18 +2278,28 @@ function srvEdit(id){
   const l = document.getElementById("srvLabel"); if(l) l.value = s.label || "";
   const a = document.getElementById("srvAddr");
   if(a){ a.value = s.address || ""; a.placeholder = s.local ? "本机显示地址（不影响监听）" : "Agent 地址（如 https://192.168.0.71:5578）"; }
+  document.querySelectorAll("input[data-srvdom]").forEach(cb => {
+    cb.checked = !!(((s.domains || {})[cb.dataset.srvdom] || {}).enabled);
+  });
   document.getElementById("srvAdd").style.display = "flex";
 }
 async function srvAdd(){
   const label = (document.getElementById("srvLabel")||{}).value || "";
   const address = (document.getElementById("srvAddr")||{}).value || "";
+  const doms = {};
+  document.querySelectorAll("input[data-srvdom]").forEach(cb => {
+    if(cb.checked) doms[cb.dataset.srvdom] = {enabled: true};
+    else if(SRV_EDIT_ID) doms[cb.dataset.srvdom] = {enabled: false};
+  });
+  const body = {label, address};
+  if(Object.keys(doms).length) body.domains = doms;
   try{
     const editing = !!SRV_EDIT_ID;
     const r = editing
       ? await fetch(`/api/servers/${encodeURIComponent(SRV_EDIT_ID)}`, {method:"PATCH",
-          headers:{"Content-Type":"application/json"}, body: JSON.stringify({label, address})})
+          headers:{"Content-Type":"application/json"}, body: JSON.stringify(body)})
       : await fetch("/api/servers", {method:"POST", headers:{"Content-Type":"application/json"},
-          body: JSON.stringify({label, address})});
+          body: JSON.stringify(body)});
     const d = await r.json();
     if(!r.ok) throw new Error(d.detail || ("HTTP " + r.status));
     document.getElementById("srvAdd").style.display = "none";
