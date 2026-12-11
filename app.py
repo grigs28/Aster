@@ -19,6 +19,7 @@ import asyncio
 import collections
 import contextlib
 import io
+import hmac
 import json
 import logging
 import math
@@ -51,7 +52,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.29.67"        # ImageHub 版本号（1.29.10：版本提醒修复）
+APP_VERSION = "1.29.68"        # ImageHub 版本号（1.29.10：版本提醒修复）
 APP_BUILD = "2026-12-10"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -5109,6 +5110,68 @@ def api_cluster_status(request: Request):
                             "gpu_usage": json.loads(st["gpu_usage"] or "{}"),
                             "updated": st["updated"]})
     return {"ok": True, "servers": servers, "domains": domains}
+
+
+# ==================== 每机 Agent：安装与分发（阶段 B 基础） ====================
+_AGENT_FILES = {"install.sh": "tools/install_agent.sh", "agent.py": "agent.py"}
+
+
+def _agent_tokens():
+    out = []
+    for s in _servers_cfg():
+        if isinstance(s, dict):
+            t = str(s.get("agent_token") or "")
+            if t:
+                out.append(t)
+    return out
+
+
+def _agent_token_ok(tok):
+    if not tok:
+        return False
+    return any(hmac.compare_digest(str(tok), t) for t in _agent_tokens())
+
+
+@app.post("/api/servers/{sid}/agent-install")
+def api_server_agent_install(sid: str, request: Request):
+    """生成该服务器的 Agent 安装命令（token 首次生成后固定，admin 可见）。"""
+    _require_admin(request)
+    if sid == "local":
+        raise HTTPException(400, "本机无需安装 Agent")
+    lst = _servers_cfg()
+    s = next((x for x in lst if isinstance(x, dict) and x.get("id") == sid), None)
+    if not s:
+        raise HTTPException(404, "服务器不存在")
+    tok = str(s.get("agent_token") or "")
+    if not tok:
+        tok = uuid.uuid4().hex
+        s["agent_token"] = tok
+        _save_servers(lst)
+    host = request.headers.get("host") or "127.0.0.1:5569"
+    center = ("https://" if _tls_enabled() else "http://") + host
+    cmd = ("T=" + tok + "\n"
+           f'curl -fsSL -H "X-Agent-Token: $T" {center}/api/cluster/agent/install.sh '
+           f'| sudo bash -s -- --center {center} --token "$T" --gpus 0,1')
+    return {"ok": True, "center": center, "token": tok, "command": cmd}
+
+
+@app.get("/api/cluster/agent/{name}")
+def api_cluster_agent_file(name: str, request: Request):
+    tok = (request.headers.get("x-agent-token")
+           or request.headers.get("authorization", "").replace("Bearer ", "")
+           or "").strip()
+    if not _agent_token_ok(tok):
+        raise HTTPException(401, "Agent token 无效")
+    rel = _AGENT_FILES.get(name)
+    if not rel:
+        raise HTTPException(404, "文件不存在")
+    path = os.path.join(BASE_DIR, rel)
+    try:
+        with open(path, encoding="utf-8") as f:
+            content = f.read()
+    except OSError:
+        raise HTTPException(404, "文件不存在")
+    return Response(content=content, media_type="text/plain; charset=utf-8")
 
 
 # ==================== Docker 服务管理 ====================

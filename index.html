@@ -1068,6 +1068,15 @@ client = httpx.Client(verify="imagehub.crt")</pre>
       <button class="mini" onclick="srvAdd()">保存</button>
       <button class="mini" onclick="document.getElementById('srvAdd').style.display='none'">取消</button>
     </div>
+    <div id="srvAgentBox" class="panel" style="display:none;margin-top:10px">
+      <div class="row" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+        <h3 style="margin:0">安装 Agent</h3>
+        <button class="mini" onclick="srvAgentCopy()">复制命令</button>
+        <button class="mini" onclick="document.getElementById('srvAgentBox').style.display='none'">关闭</button>
+      </div>
+      <div class="sub">在目标服务器上以 root 执行（需能访问本中心）：</div>
+      <pre id="srvAgentCmd" class="codebox" style="white-space:pre-wrap"></pre>
+    </div>
     <div id="srvList" style="margin-top:12px"></div>
   </div>
   <div class="panel" id="srvLocalPanel">
@@ -2249,7 +2258,8 @@ function srvRender(list){
     const domHint = "";
     const actions = `<button class="mini" onclick="srvEdit('${s.id}')">编辑</button>` + (s.local
       ? '<span class="mini on">本机</span>'
-      : `<button class="mini" onclick="srvDrain('${s.id}')">drain</button>
+      : `<button class="mini" onclick="srvAgent('${s.id}')">安装 Agent</button>
+         <button class="mini" onclick="srvDrain('${s.id}')">drain</button>
          <button class="mini" onclick="srvRemove('${s.id}')">移除</button>`);
     return `<div class="card" style="margin-bottom:10px">
       <div class="cardhead">
@@ -2323,6 +2333,23 @@ async function srvToggleDomain(id, k, en){
     if(!r.ok) throw new Error(d.detail || ("HTTP " + r.status));
     loadServers();
   }catch(e){ showToast("域开关失败：" + e.message, "err"); }
+}
+async function srvAgent(id){
+  try{
+    const r = await fetch(`/api/servers/${encodeURIComponent(id)}/agent-install`, {method:"POST"});
+    const d = await r.json();
+    if(!r.ok) throw new Error(d.detail || ("HTTP " + r.status));
+    const box = document.getElementById("srvAgentBox");
+    document.getElementById("srvAgentCmd").textContent = d.command;
+    box.style.display = "";
+    box.scrollIntoView({behavior:"smooth", block:"center"});
+  }catch(e){ showToast("生成安装命令失败：" + e.message, "err"); }
+}
+function srvAgentCopy(){
+  const t = (document.getElementById("srvAgentCmd") || {}).textContent || "";
+  navigator.clipboard.writeText(t).then(
+    () => showToast("已复制", "ok"),
+    () => prompt("复制失败，请手动复制：", t));
 }
 async function srvDrain(id){
   if(!confirm(`drain ${id}？停止给它分配新任务（阶段 0 仅记录状态）`)) return;
