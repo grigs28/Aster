@@ -53,7 +53,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.29.73"        # ImageHub 版本号（1.29.10：版本提醒修复）
+APP_VERSION = "1.29.74"        # ImageHub 版本号（1.29.10：版本提醒修复）
 APP_BUILD = "2026-12-10"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -243,7 +243,8 @@ _DEF_SETTINGS = {"backend": "direct", "gate": False, "clocks": False,
                                "asr": True},
                  "api_temp_ttl_h": 24, "asr_ttl_h": 168,
                  "vid_tela_instances": 1, "video_timeout_s": 0,
-                 "servers": [], "managed_gpus": [0, 1]}
+                 "servers": [], "managed_gpus": [0, 1],
+                 "local_agent_token_hash": ""}
 
 TTS_MULTI_MODELS = ("cosyvoice3", "indextts2", "indextts2-5", "breeze-tts",
                     "fish-s2-pro", "gpt-sovits", "moss", "moss15",

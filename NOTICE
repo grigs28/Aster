@@ -1,5 +1,8 @@
 ImageHub
 
+2026-12-11  v1.29.74 修复本机 Agent token 哈希被设置加载丢弃：
+- _load_settings 只保留 _DEF_SETTINGS 键，local_agent_token_hash 重启后丢失，
+  导致再次点安装又轮换 token；已加入默认键。
 2026-12-11  v1.29.73 Agent 安装防误重置：
 - 已生成过 token 时再次点安装返回 409，不再自动轮换；
 - 需显式 rotate（前端确认框）才重置 token，旧 Agent 随之失效需重装。
