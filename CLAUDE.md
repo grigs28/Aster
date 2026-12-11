@@ -136,6 +136,8 @@ python tools/full_stress.py ih-...                     # 全功能组合压测�
 
 常用运行时环境变量：`IMAGEHUB_OUTPUT`、`IMAGEHUB_PY`、`IMAGEHUB_ADMINS`、`IMAGEHUB_ADMIN_TOKEN`、`IMAGEHUB_PRELOAD`、`VLLM_METRICS`、`VLLM_CHAT`、`VLLM_MODEL`、`IMAGEHUB_TLS_CERT`、`IMAGEHUB_TLS_KEY`、`IMAGEHUB_TTS_PY`、`IMAGEHUB_TTS_PORT`、`IMAGEHUB_TTS_PORTS`、`IMAGEHUB_TTS_OUT`、`IMAGEHUB_TTS_BATCH_ROOT`、`IMAGEHUB_TTS_VOICES`。
 
+**数据库（可选 openGauss）**：设置 `IMAGEHUB_PG_HOST` / `IMAGEHUB_PG_PORT` / `IMAGEHUB_PG_USER` / `IMAGEHUB_PG_PASSWORD` / `IMAGEHUB_PG_DB` / `IMAGEHUB_PG_SCHEMA`（或 `IMAGEHUB_PG_DSN`）后，BFF 全量读写 openGauss（兼容层 `pgdb.py`：`?`→`%s`、连接池、`search_path=imagehub`）。未设置时回退本地 SQLite `imagehub.db`；回滚只需去掉这些环境变量。迁移工具：`tools/migrate_sqlite_pg.py`。注意 openGauss 不支持 `ON CONFLICT`（用 `ON DUPLICATE KEY UPDATE`），且不能更新主键/唯一键列。
+
 ### TTS 批量与克隆音色（1.8.0）
 
 - `TTS_WORKERS` 由 `IMAGEHUB_TTS_PORTS`（默认 `5570,5571`）生成，GPU 编号按顺序绑定；`_tts_start/_tts_stop/_tts_begin_request/_tts_release_for_image` 都按 worker 池处理
