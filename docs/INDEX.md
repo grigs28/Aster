@@ -29,6 +29,7 @@
 | [OCR-MinerU接入改造要求](OCR-MinerU接入改造要求-2026-12-11.md) | **给对方改**：对外 5555 不变、新增 127.0.0.1 控制口、`/control/unload` 卸模型释放显存、验收清单 |
 | [OCR网关](OCR网关-2026-12-11.md) | **网关实现与部署**：`ocr_gateway.py` 模式/配置、租约流程、中心节点租约接口、错误码、切换与回滚、验收 |
 | [PaddleOCR UI 接入要求](PaddleOCR-UI接入要求-2026-12-11.md) | **调用方要求**：UI 只调 `71:5555` 三个业务接口，不接 Agent/控制口；排队、等待、错误码与验收 |
+| [PaddleOCR 三引擎部署方案](PaddleOCR-三引擎部署方案-2026-12-11.md) | **方案（未实施）**：MinerU / PaddleOCR-VL 1.6 / PP-OCRv6 三引擎在 71 部署、网关双入口、一个 OCR 租约 |
 
 ## 视频（H3 / Raylight / Kandinsky）
 
