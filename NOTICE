@@ -4,7 +4,9 @@ ImageHub
 - 发布清单用离线 RSA 私钥签名（tools/sign_agent_release.py），私钥只在开发/发布机；
 - 中心只发静态已签名清单 + 公钥；Agent 0.6.0 用 /etc/imagehub/agent-sign.pub 验签，
   缺签名/验签失败/降级/哈希不符一律拒绝；
-- 旧 Agent（0.5.x）过渡期仍用 token HMAC 更新到 0.6.0，之后只认离线签名。
+- 旧 Agent（0.5.x）过渡期仍用 token HMAC 更新到 0.6.0，之后只认离线签名；
+- 实测：70/71 经 Agent 自身升到 0.6.0；篡改发布清单（改 ts）后更新被拒“离线签名校验失败”，
+  恢复清单后为 up_to_date；私钥在开发机 ~/.aster-release.key（0600，需备份）。
 2026-12-11  v0.32.3 模型传输/控制面加固（agent 0.5.3）：
 - 实测：vendor=../../evil 被拒绝、无越界目录；直传回归 SHA 一致；中心转发 200；
 - 临时目录改用 tempfile.mkdtemp 随机名，vendor/model 先校验，杜绝临时路径穿越；
