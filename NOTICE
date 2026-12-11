@@ -1,5 +1,9 @@
 ImageHub
 
+2026-12-11  v0.36.2 OCR 服务登记（agent 0.6.3）：
+- 中心清单新增 ocr 服务（Docker 容器 mineru-web，5555→7860）；
+- Agent 支持容器专用启停（docker start/stop），代理端口加入 5555；
+- /api/servers 返回各节点 services（容器/服务状态），看板显示 OCR 状态。
 2026-12-11  v0.36.1 看板 XSS 与 status 阻塞修复：
 - Agent GPU 字段在中心边界归一化为数字/长度限制，前端全部转义；
 - /api/status 的 TTS 队列与四域状态计算移入线程池，避免阻塞事件循环。

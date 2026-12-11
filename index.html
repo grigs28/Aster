@@ -4525,8 +4525,10 @@ function dbRenderGpuByServers(servers){
     const gs = s.gpus || [];
     const managed = s.managed_gpus || [0, 1];
     const cards = gs.map(g => dbGpuCard(g, managed.includes(Number(g.index)))).join("");
+    const ocr = ((s.services || {}).ocr) || {};
+    const ocrTxt = ocr.container ? ` · OCR:${esc(ocr.container_state || "?")}` : "";
     return `<div class="card" style="margin-bottom:10px">
-      <div class="cardhead"><b>${esc(s.label || s.id)}</b><span class="sub">${s.local ? "中心" : esc(s.address || "")} · ${s.online ? "在线" : "离线"} · 域：${esc(dbDomText(s))}${s.agent_version ? " · Agent " + esc(s.agent_version) : ""}</span></div>
+      <div class="cardhead"><b>${esc(s.label || s.id)}</b><span class="sub">${s.local ? "中心" : esc(s.address || "")} · ${s.online ? "在线" : "离线"} · 域：${esc(dbDomText(s))}${ocrTxt}${s.agent_version ? " · Agent " + esc(s.agent_version) : ""}</span></div>
       <div style="display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin-top:8px">${cards || '<div class="sub">无 GPU 数据</div>'}</div>
     </div>`;
   }).join("") || '<div class="sub">没有服务器</div>';

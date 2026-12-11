@@ -34,7 +34,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlsplit
 
-AGENT_VERSION = "0.6.2"
+AGENT_VERSION = "0.6.3"
 SCHEMA_VERSION = 2
 TOKEN = os.environ.get("IMAGEHUB_AGENT_TOKEN", "").strip()
 NODE_TOKEN = os.environ.get("IMAGEHUB_NODE_TOKEN", "").strip()
@@ -317,11 +317,19 @@ def _svc_status(name):
 def _svc_start(name, overrides):
     m, svc = _svc(name)
     port = int(svc.get("port") or 0)
+    container = svc.get("container") or ""
+    app = svc.get("app") or ""
+    cmd0 = [str(x) for x in (svc.get("cmd") or [])]
+    container_only = bool(container and not cmd0 and not app)
     with _svc_lock(name):
         if port and _port_open(port):
-            if _port_owned(port, svc):
+            if container_only and _docker_state(container) == "running":
+                return {"started": False, "already_running": True,
+                        "container": container, "port": port}
+            if not container_only and _port_owned(port, svc):
                 return {"started": False, "already_running": True, "port": port}
-            raise ValueError(f"端口 {port} 被其它服务占用，拒绝启动 {name}")
+            if not container_only:
+                raise ValueError(f"端口 {port} 被其它服务占用，拒绝启动 {name}")
         env = os.environ.copy()
         for k, v in (svc.get("env") or {}).items():
             env[str(k)] = str(v)
@@ -344,7 +352,22 @@ def _svc_start(name, overrides):
                 raise ValueError(f"TELA_GPU 必须在受管卡 {sorted(managed)} 内")
         env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
-        cmd = [str(x) for x in (svc.get("cmd") or [])]
+        cmd = cmd0
+        if container_only:
+            subprocess.run([_DOCKER, "start", container], capture_output=True,
+                           text=True, timeout=120)
+            t0 = time.time()
+            timeout = int(svc.get("timeout") or 300)
+            while time.time() - t0 < timeout:
+                time.sleep(2)
+                if port and _port_open(port):
+                    return {"started": True, "container": container,
+                            "port": port,
+                            "waited_s": round(time.time() - t0, 1)}
+                if _docker_state(container) not in ("running", "restarting"):
+                    raise RuntimeError(
+                        f"容器 {container} 状态 {_docker_state(container)}")
+            raise TimeoutError(f"容器 {container} 启动超时")
         if not cmd:
             app = svc.get("app") or ""
             if not app:

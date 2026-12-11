@@ -56,7 +56,7 @@ from starlette.concurrency import run_in_threadpool
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.36.1"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.36.2"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-11"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -4769,6 +4769,7 @@ def api_servers(request: Request):
                     "gpus": st.get("gpus") or [],
                     "managed_gpus": st.get("managed_gpus") or [],
                     "resident": st.get("resident") or {},
+                    "services": st.get("services") or {},
                     "agent_url": st.get("url") or "",
                     "agent_version": st.get("version") or "",
                     "agent_checked": st.get("checked"),
@@ -5619,7 +5620,7 @@ def _agent_poll_once(s):
     res = {"id": sid, "online": False, "checked": time.time(),
            "url": f"http://{host}:{port}" if host else "",
            "error": "", "gpus": [], "managed_gpus": [],
-           "resident": {}, "loading": [], "version": ""}
+           "resident": {}, "loading": [], "services": {}, "version": ""}
     if not host:
         res["error"] = "服务器地址为空"
     elif not tok:
@@ -5660,6 +5661,7 @@ def _agent_poll_once(s):
                         "managed_gpus": mg,
                         "resident": d.get("resident") or {},
                         "loading": d.get("loading") or [],
+                        "services": d.get("services") or {},
                         "version": str(d.get("version") or "")})
         except urllib.error.HTTPError as e:
             if e.code == 401:
@@ -5772,9 +5774,13 @@ def _agent_service_manifest():
             "api": s.get("api") or "",
             "timeout": 600,
         }
+    # OCR（MinerU）是 Docker 容器，不在 SERVICES 里，单独登记
+    svcs["ocr"] = {"port": 5555, "cwd": "/", "app": "", "cmd": [],
+                   "env": {}, "container": "mineru-web",
+                   "health_path": "/", "api": "mineru", "timeout": 300}
     proxy_ports = {int(x.get("port") or 0) for x in SERVICES.values()
                    if isinstance(x, dict)}
-    proxy_ports |= {5568, 5569, 5576, 5577}  # ComfyUI / 节点 BFF / TTS / ASR
+    proxy_ports |= {5568, 5569, 5576, 5577, 5555}
     proxy_ports.discard(0)
     return {"version": APP_VERSION, "python": PY_BIN,
             "services": svcs, "comfy": {"unit": "comfyui-h3.service",
