@@ -56,7 +56,7 @@ from starlette.concurrency import run_in_threadpool
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.30.1"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.30.2"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-11"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -6555,6 +6555,32 @@ def _preload_default():
         logger.info(f"启动预加载完成: {target}")
     except Exception as e:
         logger.warning(f"启动预加载失败: {e}")
+
+
+@app.on_event("startup")
+def _node_bind_check():
+    """node 角色启动自检：本进程的所有监听必须是回环，否则拒绝服务。"""
+    if APP_ROLE != "node":
+        return
+    try:
+        out = subprocess.run(["ss", "-ltnpH"], capture_output=True,
+                             text=True, timeout=5).stdout
+    except Exception:
+        logger.warning("node 绑定自检失败（ss 不可用）", exc_info=True)
+        return
+    pid = str(os.getpid())
+    bad = []
+    for line in out.splitlines():
+        if f"pid={pid}" not in line:
+            continue
+        parts = line.split()
+        local = parts[3] if len(parts) > 3 else ""
+        host = local.rsplit(":", 1)[0]
+        if host not in ("127.0.0.1", "::1", "[::1]"):
+            bad.append(local)
+    if bad:
+        logger.error(f"node 角色检测到非回环监听 {bad}，拒绝服务")
+        os._exit(3)
 
 
 @app.on_event("startup")
