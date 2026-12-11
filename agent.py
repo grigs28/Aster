@@ -34,7 +34,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlsplit
 
-AGENT_VERSION = "0.6.3"
+AGENT_VERSION = "0.6.4"
 SCHEMA_VERSION = 2
 TOKEN = os.environ.get("IMAGEHUB_AGENT_TOKEN", "").strip()
 NODE_TOKEN = os.environ.get("IMAGEHUB_NODE_TOKEN", "").strip()
@@ -797,6 +797,39 @@ def _verify_rsa(canonical, sig_b64):
                     pass
 
 
+def _refresh_manifest():
+    """从中心拉最新服务清单，原子替换（Agent 以 root 运行，中心 TLS+token 信任）。"""
+    if not AGENT_CENTER or not TOKEN:
+        return False
+    try:
+        data = _agent_http("/api/cluster/agent/services.json", limit=1024 * 1024)
+        d = json.loads(data.decode())
+        if not isinstance(d, dict) or not isinstance(d.get("services"), dict):
+            return False
+        tmp = MANIFEST_PATH + ".tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, MANIFEST_PATH)
+        return True
+    except Exception:
+        return False
+
+
+def _manifest_loop():
+    if not (AGENT_CENTER and TOKEN):
+        return
+    time.sleep(30)
+    while True:
+        try:
+            _refresh_manifest()
+        except Exception:
+            pass
+        time.sleep(300)
+
+
 def _check_update(force=False):
     if not AGENT_CENTER or not TOKEN:
         return {"updated": False, "reason": "未配置中心地址或 token"}
@@ -1442,6 +1475,10 @@ def main():
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=5578)
     args = ap.parse_args()
+    if AGENT_CENTER and TOKEN:
+        _refresh_manifest()
+        threading.Thread(target=_manifest_loop, daemon=True,
+                         name="agent-manifest").start()
     if AUTO_UPDATE and AGENT_CENTER:
         threading.Thread(target=_update_loop, daemon=True,
                          name="agent-update").start()

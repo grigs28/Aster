@@ -1,5 +1,8 @@
 ImageHub
 
+2026-12-11  v0.36.3 Agent 服务清单自动刷新（agent 0.6.4）：
+- Agent 启动及每 5 分钟从中心拉取 /api/cluster/agent/services.json，原子替换本地清单；
+- 中心新增服务（如 OCR/MinerU）无需重装 Agent 即可生效。
 2026-12-11  v0.36.2 OCR 服务登记（agent 0.6.3）：
 - 中心清单新增 ocr 服务（Docker 容器 mineru-web，5555→7860）；
 - Agent 支持容器专用启停（docker start/stop），代理端口加入 5555；
