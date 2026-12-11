@@ -50,9 +50,11 @@ AGENT_URL = _env("IMAGEHUB_AGENT_URL", "http://127.0.0.1:5578").rstrip("/")
 AGENT_TOKEN = _env("IMAGEHUB_AGENT_TOKEN", "")
 AGENT_ENV_FILE = _env("OCR_GATEWAY_AGENT_ENV", "/etc/imagehub/agent.env")
 CENTER_CA = _env("OCR_GATEWAY_CA", "/etc/imagehub/agent-ca.crt")
-PATHS = tuple(p for p in _env("OCR_GATEWAY_PATHS", "/api/").split(",") if p)
-# PATHS 是受租约保护的路径；其它路径（MinerU Web UI 静态资源等）原样转发，
-# 不申请租约、不触发加载，避免打开页面就占卡。
+PATHS = tuple(p for p in _env("OCR_GATEWAY_PATHS",
+                              "/api/upload_with_progress").split(",") if p)
+# PATHS 是“会触发工作”的路径：只有它们才申请租约、按需加载；
+# 其它路径（/api/version、/api/tasks、任务轮询、下载、MinerU Web UI、WebSocket）
+# 直接转发，不占卡——否则打开页面就会被 2 秒一次的轮询把模型拉起来。
 
 _HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
         "te", "trailers", "transfer-encoding", "upgrade", "host",
