@@ -53,7 +53,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.29.72"        # ImageHub 版本号（1.29.10：版本提醒修复）
+APP_VERSION = "1.29.73"        # ImageHub 版本号（1.29.10：版本提醒修复）
 APP_BUILD = "2026-12-10"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -5177,17 +5177,26 @@ def _agent_token_ok(tok):
 
 
 @app.post("/api/servers/{sid}/agent-install")
-def api_server_agent_install(sid: str, request: Request):
-    """生成该服务器的 Agent 安装命令（token 首次生成后固定，admin 可见）。"""
+def api_server_agent_install(sid: str, request: Request, req: dict | None = None):
+    """生成该服务器的 Agent 安装命令。
+
+    默认只允许首次生成；已生成过返回 409，需显式 rotate=true 重置
+    （旧 token 立即失效，已安装的 Agent 必须重装）。
+    """
     _require_admin(request)
+    rotate = bool((req or {}).get("rotate"))
     node_host = ""
     if sid == "local":
+        if _settings.get("local_agent_token_hash") and not rotate:
+            raise HTTPException(409, "本机已生成过 Agent token；重装请显式重置")
         addr = str(_settings.get("local_address") or request.headers.get("host") or "127.0.0.1")
     else:
         lst = _servers_cfg()
         s = next((x for x in lst if isinstance(x, dict) and x.get("id") == sid), None)
         if not s:
             raise HTTPException(404, "服务器不存在")
+        if s.get("agent_token_hash") and not rotate:
+            raise HTTPException(409, "该服务器已生成过 Agent token；重装请显式重置")
         addr = str(s.get("address") or "")
     try:
         from urllib.parse import urlsplit

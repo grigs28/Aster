@@ -2334,10 +2334,19 @@ async function srvToggleDomain(id, k, en){
     loadServers();
   }catch(e){ showToast("域开关失败：" + e.message, "err"); }
 }
-async function srvAgent(id){
+async function srvAgent(id, rotate){
   try{
-    const r = await fetch(`/api/servers/${encodeURIComponent(id)}/agent-install`, {method:"POST"});
+    const r = await fetch(`/api/servers/${encodeURIComponent(id)}/agent-install`, {
+      method:"POST", headers:{"Content-Type":"application/json"},
+      body: JSON.stringify({rotate: !!rotate}),
+    });
     const d = await r.json();
+    if(r.status === 409 && !rotate){
+      if(confirm("该服务器已生成过 Agent token。\n重置会让旧 Agent 立即失效、需要重装，确定继续？")){
+        return srvAgent(id, true);
+      }
+      return;
+    }
     if(!r.ok) throw new Error(d.detail || ("HTTP " + r.status));
     const box = document.getElementById("srvAgentBox");
     document.getElementById("srvAgentCmd").textContent = d.command;
