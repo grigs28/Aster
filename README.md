@@ -14,6 +14,8 @@
 | 每机 Agent | `http://<内网IP>:5578`（只对中心放行；节点服务只经 Agent 反代，不单独开端口） |
 
 > 50 只做 Web 入口，不跑生成服务；产出仍在 70 的 `/opt/vLLM/imagehub/output`。
+> 任务路径（目标）：客户端 → 中心（50）→ 经 Agent 单端口转发到节点域 API（70）；
+> 中心不直调模型服务端口。“70 只有 Agent”= 无中心/BFF/Web，保留 Agent + 域服务 + 模型服务。
 > 50 上 80 为投标系统专用、443 预留，ImageHub 用 8443。
 > 证书：50 使用 **TProxy Root CA 签发**的证书（`/etc/nginx/ssl/imagehub.crt`，SAN=IP:192.168.0.50，2029-03 到期）；
 > 装过 TProxy 根 CA 的机器（`tools` 客户端/系统信任库）访问时不再报证书错误，其它机器需导入 `tproxy-ca.crt`。
