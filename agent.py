@@ -34,7 +34,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlsplit
 
-AGENT_VERSION = "0.6.1"
+AGENT_VERSION = "0.6.2"
 SCHEMA_VERSION = 2
 TOKEN = os.environ.get("IMAGEHUB_AGENT_TOKEN", "").strip()
 NODE_TOKEN = os.environ.get("IMAGEHUB_NODE_TOKEN", "").strip()
@@ -99,7 +99,8 @@ def _gpus():
     try:
         out = subprocess.run(
             [_NVIDIA,
-             "--query-gpu=index,name,memory.total,memory.used,utilization.gpu",
+             "--query-gpu=index,name,memory.total,memory.used,utilization.gpu,"
+             "temperature.gpu,power.draw,power.limit",
              "--format=csv,noheader,nounits"],
             capture_output=True, text=True, timeout=5).stdout.strip()
     except Exception:
@@ -110,9 +111,17 @@ def _gpus():
         if len(parts) < 5:
             continue
         try:
+            def _num(x, cast=float):
+                try:
+                    return cast(float(str(x).replace("W", "").strip()))
+                except Exception:
+                    return None
             rows.append({"index": int(parts[0]), "name": parts[1],
                          "total_mb": int(parts[2]), "used_mb": int(parts[3]),
-                         "util": int(parts[4])})
+                         "util": int(parts[4]),
+                         "temp": _num(parts[5], int) if len(parts) > 5 else None,
+                         "power_draw": _num(parts[6]) if len(parts) > 6 else None,
+                         "power_limit": _num(parts[7]) if len(parts) > 7 else None})
         except ValueError:
             continue
     return rows

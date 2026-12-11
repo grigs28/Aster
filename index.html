@@ -281,7 +281,7 @@
   <h1>星枢 · Aster</h1>
   <span class="ver" id="appVersion"></span>
   <span id="queueChip" class="gpuTag" style="margin-top:0" title="当前排队情况">队列：空闲</span>
-  <span class="gpubar" id="gpubar"></span>
+  <span class="gpubar" id="gpubar" style="display:none"></span>
   <span class="sub" style="display:inline-flex;gap:6px;align-items:center">
     项目 <select id="projectSel" style="background:#12151d;color:#e6e9ef;border:1px solid #2a3040;border-radius:6px;padding:3px 6px">
       <option value="">未分组</option></select>
@@ -292,6 +292,7 @@
 </header>
 <nav class="nav">
   <a href="#" data-page="work" class="on">编辑比较</a>
+  <a href="#" data-page="dashboard">看板</a>
   <a href="#" data-page="design">设计</a>
   <a href="#" data-page="tts">TTS</a>
   <a href="#" data-page="video">视频</a>
@@ -303,7 +304,7 @@
   <a href="#" data-page="admin" id="navAdmin" style="display:none">管理</a>
   <a href="#" data-page="servers" id="navServers" style="display:none">服务器</a>
   <a href="http://192.168.0.70:5568" target="_blank" rel="noopener" class="comfyLink">ComfyUI ↗</a>
-  <span id="modelChips" class="modelchips"></span>
+  <span id="modelChips" class="modelchips" style="display:none"></span>
 </nav>
 <main>
 <div class="page" data-page="work">
@@ -1047,6 +1048,20 @@ client = httpx.Client(verify="imagehub.crt")</pre>
   </div>
 </div>
 
+<div class="page" data-page="dashboard">
+  <div class="panel">
+    <div class="row" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+      <h2 style="margin:0">星枢看板</h2>
+      <span class="sub">GPU · 四域 · 节点 · 队列/租约 · 每 5s 刷新</span>
+      <button class="mini" style="margin-left:auto" onclick="loadDashboard()">刷新</button>
+    </div>
+    <div class="sub" id="dbUpdated" style="margin-top:6px"></div>
+    <div class="srv-grid" id="dbGpu" style="margin-top:12px"></div>
+    <div class="srv-grid" id="dbDomains" style="margin-top:10px"></div>
+    <div id="dbServersBox" style="margin-top:12px"></div>
+    <div id="dbQueueBox" style="margin-top:12px"></div>
+  </div>
+</div>
 <div class="page" data-page="servers">
   <div class="panel">
     <div class="row" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
@@ -1064,6 +1079,7 @@ client = httpx.Client(verify="imagehub.crt")</pre>
         <label style="display:flex;gap:4px;align-items:center"><input type="checkbox" data-srvdom="VID">VID</label>
         <label style="display:flex;gap:4px;align-items:center"><input type="checkbox" data-srvdom="TTS">TTS</label>
         <label style="display:flex;gap:4px;align-items:center"><input type="checkbox" data-srvdom="ASR">ASR</label>
+        <label style="display:flex;gap:4px;align-items:center"><input type="checkbox" data-srvdom="OCR">OCR</label>
       </span>
       <button class="mini" onclick="srvAdd()">保存</button>
       <button class="mini" onclick="document.getElementById('srvAdd').style.display='none'">取消</button>
@@ -2224,7 +2240,7 @@ async function loadServers(){
   }
 }
 function srvDomChips(s){
-  const on = ["IMG","VID","TTS","ASR"].filter(k => !!(((s.domains||{})[k]||{}).enabled));
+  const on = ["IMG","VID","TTS","ASR","OCR"].filter(k => !!(((s.domains||{})[k]||{}).enabled));
   if(!on.length) return '<span class="sub">未启用域（点“编辑”勾选 IMG/VID/TTS/ASR）</span>';
   const LBL = {stopped:"停止", loading:"加载中", ready:"就绪", busy:"运行中"};
   return on.map(k => {
@@ -3240,7 +3256,7 @@ fetch("/api/edit/model").then(r=>r.json()).then(d=>{
 }
 
 fetch("/api/version").then(r=>r.json()).then(d=>{
-  document.getElementById("appVersion").textContent = "v" + d.version;
+  document.getElementById("appVersion").textContent = d.version;
   const f = document.getElementById("appVersion2");
   if(f) f.textContent = "v" + d.version + " (" + d.build + ")";
 }).catch(()=>{});
@@ -4480,6 +4496,111 @@ function vlibRefresh(){
   });
 })();
 
+function dbColor(state){
+  return state === "busy" ? "#f59e0b" : state === "loading" ? "#60a5fa"
+    : state === "ready" ? "#22c55e" : "#6b7280";
+}
+function dbLbl(state){
+  return {stopped:"未加载", loading:"加载中", ready:"就绪", busy:"运行中"}[state] || state || "未接入";
+}
+function dbGpuCard(g, managed){
+  const pct = Math.max(0, Math.min(100, Number(g.util ?? g.sm ?? 0)));
+  const used = Math.round((g.used || 0) / 1024), total = Math.round((g.total || 0) / 1024);
+  const col = !managed ? "#8b5cf6" : pct > 80 ? "#f59e0b" : pct > 10 ? "#60a5fa" : "#22c55e";
+  const extra = [];
+  if(g.temp != null) extra.push(`${g.temp}°C`);
+  if(g.power_draw != null) extra.push(`${Math.round(g.power_draw)}/${Math.round(g.power_limit || 0)}W`);
+  return `<div class="card"><div class="cardhead"><b>GPU${g.index}</b><span class="sub">${managed ? "受管" : "非受管"}</span></div>
+    <div style="font-size:20px;font-weight:700;color:${col}">${pct}%</div>
+    <div class="sub">显存 ${used}/${total}G${extra.length ? " · " + extra.join(" · ") : ""}</div></div>`;
+}
+function dbDomText(s){
+  const on = Object.entries(s.domains || {}).filter(([k, v]) => v && v.enabled).map(([k]) => k);
+  return on.length ? on.join(" / ") : "未启用域";
+}
+function dbRenderGpuByServers(servers){
+  const box = document.getElementById("dbGpu");
+  if(!box) return;
+  box.innerHTML = (servers || []).map(s => {
+    const gs = s.gpus || [];
+    const managed = s.managed_gpus || [0, 1];
+    const cards = gs.map(g => dbGpuCard(g, managed.includes(Number(g.index)))).join("");
+    return `<div class="card" style="margin-bottom:10px">
+      <div class="cardhead"><b>${esc(s.label || s.id)}</b><span class="sub">${s.local ? "中心" : esc(s.address || "")} · ${s.online ? "在线" : "离线"} · 域：${esc(dbDomText(s))}${s.agent_version ? " · Agent " + esc(s.agent_version) : ""}</span></div>
+      <div style="display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin-top:8px">${cards || '<div class="sub">无 GPU 数据</div>'}</div>
+    </div>`;
+  }).join("") || '<div class="sub">没有服务器</div>';
+}
+async function loadDashboard(){
+  const gpuBox = document.getElementById("dbGpu");
+  if(!gpuBox) return;
+  const [gpu, st] = await Promise.all([
+    fetch("/api/gpu", {cache:"no-store"}).then(r => r.ok ? r.json() : []).catch(() => []),
+    fetch("/api/status", {cache:"no-store"}).then(r => r.ok ? r.json() : {}).catch(() => ({}))
+  ]);
+  const asr = await fetch("/api/asr/models", {cache:"no-store"}).then(r => r.ok ? r.json() : null).catch(() => null);
+  gpuBox.innerHTML = (gpu || []).map(g => {
+    const pct = Math.max(0, Math.min(100, Number(g.sm ?? g.util ?? 0)));
+    const used = Math.round((g.used || 0) / 1024), total = Math.round((g.total || 0) / 1024);
+    const vllm = Number(g.index) >= 2;
+    const col = vllm ? "#8b5cf6" : pct > 80 ? "#f59e0b" : pct > 10 ? "#60a5fa" : "#22c55e";
+    return `<div class="card"><div class="cardhead"><b>GPU${g.index}</b><span class="sub">${vllm ? "vLLM/非受管" : "受管"}</span></div>
+      <div style="font-size:22px;font-weight:700;color:${col}">${pct}%</div>
+      <div class="sub">显存 ${used}/${total}G · ${g.temp ?? "-"}°C · ${Math.round(g.power_draw || 0)}/${Math.round(g.power_limit || 0)}W</div></div>`;
+  }).join("") || '<div class="sub">GPU 数据不可用</div>';
+  const doms = st.domains || {};
+  const loaded = st.loaded || "";
+  const q = st.queue || {};
+  const tq = st.tts_queue || {};
+  const tela = st.pools && st.pools.tela ? st.pools.tela : {};
+  const imgModels = ["h3","h3t","qwen","zimage","moss","edit","flux2klein","nemotron"];
+  const vidModels = ["h3v","h3v2","h3ray","k6"];
+  let asrLoaded = "";
+  if(asr && asr.models && typeof asr.models === "object"){
+    asrLoaded = Object.entries(asr.models).filter(([k, v]) => v).map(([k]) => k).join(",");
+  }
+  const info = {
+    IMG: {state: doms.IMG, model: imgModels.includes(loaded) ? loaded : (q.current || ""), q: `${(q.targets?.[q.current]?.active) ?? 0}/${q.waiting ?? 0}`},
+    VID: {state: doms.VID, model: vidModels.includes(loaded) ? loaded : "", q: `Tela ${tela.h3v ?? 0}/${tela.h3v2 ?? 0}`},
+    TTS: {state: doms.TTS, model: tq.current || "", q: `${(tq.targets?.[tq.current]?.active) ?? 0}/${tq.waiting ?? 0}`},
+    ASR: {state: doms.ASR, model: asrLoaded, q: ""},
+    OCR: {state: doms.OCR, model: "", q: ""}
+  };
+  document.getElementById("dbDomains").innerHTML = ["IMG","VID","TTS","ASR","OCR"].map(k => {
+    const d = info[k], col = dbColor(d.state);
+    return `<div class="card"><div class="cardhead"><b>${k}</b><span class="sub" style="color:${col};font-weight:700">${dbLbl(d.state)}</span></div>
+      <div class="sub">模型：${esc(d.model || "—")}</div>
+      <div class="sub">运行/等待：${esc(d.q || "—")}</div></div>`;
+  }).join("");
+  const sbox = document.getElementById("dbServersBox");
+  try{
+    const sr = await fetch("/api/servers", {cache:"no-store"});
+    if(sr.ok){
+      const sd = await sr.json();
+      dbRenderGpuByServers(sd.servers || []);
+      sbox.innerHTML = `<div class="card"><div class="cardhead"><b>节点 / Agent</b></div>` +
+        (sd.servers || []).map(s => `<div class="sub">${esc(s.label || s.id)} · ${s.local ? "中心" : esc(s.address || "")} · ${s.online ? "在线" : "离线"} · GPU ${(s.gpus || []).length}${s.agent_version ? " · Agent " + esc(s.agent_version) : ""}</div>`).join("") + `</div>`;
+    } else sbox.innerHTML = "";
+  }catch(e){ sbox.innerHTML = ""; }
+  const qbox = document.getElementById("dbQueueBox");
+  try{
+    const cr = await fetch("/api/cluster/status", {cache:"no-store"});
+    if(cr.ok){
+      const cd = await cr.json();
+      let leases = 0, waiting = 0;
+      Object.values(cd.servers || {}).forEach(v => {
+        leases += (v.leases || []).length;
+        waiting += (v.waiting || []).length;
+      });
+      qbox.innerHTML = `<div class="card"><div class="cardhead"><b>队列 / 租约</b></div>
+        <div class="sub">中心租约：${leases} 个 · 等待：${waiting} 个</div>
+        <div class="sub">图像队列：${esc(q.current || "—")} · 等待 ${q.waiting ?? 0}</div>
+        <div class="sub">TTS 队列：${esc(tq.current || "—")} · 等待 ${tq.waiting ?? 0}</div></div>`;
+    } else qbox.innerHTML = "";
+  }catch(e){ qbox.innerHTML = ""; }
+  const up = document.getElementById("dbUpdated");
+  if(up) up.textContent = "更新于 " + new Date().toLocaleTimeString();
+}
 const _pageLoaded = new Set();
 function switchPage(name){
   if(name==="admin" || name==="servers"){
@@ -4497,6 +4618,12 @@ function switchPage(name){
   document.querySelectorAll(".page").forEach(p=>p.classList.toggle("active", p.dataset.page===name));
   document.querySelectorAll(".nav a[data-page]").forEach(a=>a.classList.toggle("on", a.dataset.page===name));
   window.scrollTo({top:0});
+  if(name === "dashboard"){
+    loadDashboard();
+    if(!window._DB_TIMER){
+      window._DB_TIMER = setInterval(()=>{ if(CURRENT_PAGE === "dashboard") loadDashboard(); }, 5000);
+    }
+  }
   if(name === "servers" && !window._SRV_TIMER){
     // 服务器页每 5s 刷新在线状态（后台中心轮询 Agent，这里只取快照）
     window._SRV_TIMER = setInterval(()=>{ if(CURRENT_PAGE === "servers") loadServers(); }, 5000);

@@ -56,7 +56,7 @@ from starlette.concurrency import run_in_threadpool
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.34.6"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.36.0"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-11"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -4633,7 +4633,7 @@ def _save_servers(lst):
     _save_settings()
 
 
-_DOMAINS = ("IMG", "VID", "TTS", "ASR")
+_DOMAINS = ("IMG", "VID", "TTS", "ASR", "OCR")
 
 
 def _local_domain_on(k):
@@ -4884,7 +4884,7 @@ def api_server_patch(sid: str, req: dict, request: Request):
         if isinstance(req.get("domains"), dict):
             d = s.get("domains") or {}
             for k, v in req["domains"].items():
-                if k in ("IMG", "VID", "TTS", "ASR") and isinstance(v, dict):
+                if k in _DOMAINS and isinstance(v, dict):
                     cur = d.get(k) or {}
                     if "enabled" in v:
                         cur["enabled"] = bool(v.get("enabled"))
@@ -4923,7 +4923,7 @@ def api_server_drain(sid: str, request: Request):
 # 中心只管资源与域互斥：受管 GPU 账本、租约/epoch、等待队列（FCFS+回填）、TTL。
 # 域实例（server_id, domain）负责收任务、加载、干活、卸载、上报。
 
-_CLUSTER_DOMAINS = ("IMG", "VID", "TTS", "ASR")
+_CLUSTER_DOMAINS = ("IMG", "VID", "TTS", "ASR", "OCR")
 _cluster_cv = threading.Condition()
 _cluster_leases = {}      # lease_id -> dict
 _cluster_waiters = []     # [{id, server_id, domain, gpus:set, workers, mem, enqueued_at, lease}]
@@ -5635,7 +5635,10 @@ def _agent_poll_once(s):
                 used = int(g.get("used_mb") or 0)
                 gpus.append({"index": g.get("index"), "name": g.get("name") or "",
                              "used": used, "free": max(0, total - used),
-                             "total": total, "util": g.get("util")})
+                             "total": total, "util": g.get("util"),
+                             "temp": g.get("temp"),
+                             "power_draw": g.get("power_draw"),
+                             "power_limit": g.get("power_limit")})
             res.update({"online": True, "gpus": gpus,
                         "managed_gpus": d.get("managed_gpus") or [],
                         "resident": d.get("resident") or {},
@@ -9099,6 +9102,7 @@ async def api_status():
                     _node["starting"] = _act
     payload["busy"] = _busy()
     payload["tts_queue"] = _gateway_queue_snapshot()
+    payload["domains"] = _domain_state()
     return payload
 
 
