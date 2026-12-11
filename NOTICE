@@ -1,5 +1,10 @@
 ImageHub
 
+2026-12-11  v0.34.0 一键模型安装（中心后台任务）：
+- POST /api/cluster/models/install {target,vendor,model,files?}：目标已有一键完成；
+  其他节点有则发票据直传；没有且有 files 则外网下载；后台任务 + 状态查询；
+- GET /api/cluster/models/jobs/{id} 查询进度；
+- 中心不经手数据；目标机临时目录→校验→改名。
 2026-12-11  v0.33.0 Agent 自动更新离线签名（agent 0.6.0）：
 - 发布清单用离线 RSA 私钥签名（tools/sign_agent_release.py），私钥只在开发/发布机；
 - 中心只发静态已签名清单 + 公钥；Agent 0.6.0 用 /etc/imagehub/agent-sign.pub 验签，

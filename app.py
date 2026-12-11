@@ -56,7 +56,7 @@ from starlette.concurrency import run_in_threadpool
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.33.0"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.34.0"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-11"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -5308,6 +5308,115 @@ def _agent_exec(sid, body, timeout=60):
         raise HTTPException(e.code, d.get("error") or f"Agent HTTP {e.code}")
     except Exception as e:
         raise HTTPException(502, f"Agent 不可达: {str(e)[:160]}")
+
+
+_model_jobs = {}
+_model_jobs_lock = threading.Lock()
+
+
+def _model_job_update(jid, **kw):
+    with _model_jobs_lock:
+        j = _model_jobs.get(jid)
+        if j:
+            j.update(kw)
+            j["updated"] = time.time()
+
+
+def _model_install_worker(jid, target, vendor, model, files):
+    try:
+        _model_job_update(jid, status="checking", message="检查目标机")
+        has = _agent_exec(target, {"op": "model.has", "vendor": vendor,
+                                   "model": model}, timeout=30)
+        if has.get("exists"):
+            _model_job_update(jid, status="done", message="目标机已有该模型",
+                              result=has)
+            return
+        sids = [s.get("id") for s in _servers_cfg()
+                if isinstance(s, dict) and s.get("id")]
+        if "local" not in sids:
+            sids.append("local")
+        source = None
+        for sid in sids:
+            if sid == target:
+                continue
+            try:
+                h = _agent_exec(sid, {"op": "model.has", "vendor": vendor,
+                                      "model": model}, timeout=20)
+            except HTTPException:
+                continue
+            if h.get("exists"):
+                source = sid
+                prefix = h.get("path") or ""
+                break
+        if source:
+            _model_job_update(jid, status="transferring",
+                              message=f"从 {source} 直传")
+            tcfg = _agent_server_cfg(target)
+            ticket = uuid.uuid4().hex
+            _agent_exec(source, {"op": "transfer.allow", "ticket": ticket,
+                                 "prefix": prefix,
+                                 "target_ip": _agent_host(tcfg) or "",
+                                 "ttl": 3600}, timeout=20)
+            res = _agent_exec(target, {
+                "op": "model.fetch", "vendor": vendor, "model": model,
+                "base_url": _agent_base_for(source), "ticket": ticket},
+                timeout=21600)
+            _model_job_update(jid, status="done", message="直传完成",
+                              source=source, result=res)
+            return
+        if files:
+            _model_job_update(jid, status="downloading",
+                              message="外网下载")
+            res = _agent_exec(target, {"op": "model.pull", "vendor": vendor,
+                                       "model": model, "files": files},
+                              timeout=21600)
+            _model_job_update(jid, status="done", message="下载完成",
+                              source="external", result=res)
+            return
+        _model_job_update(jid, status="failed",
+                          message="其他节点没有该模型，且未提供外网文件清单")
+    except HTTPException as e:
+        _model_job_update(jid, status="failed", message=str(e.detail)[:300])
+    except Exception as e:
+        _model_job_update(jid, status="failed", message=str(e)[:300])
+
+
+@app.post("/api/cluster/models/install")
+def api_cluster_model_install(req: dict, request: Request):
+    _require_admin(request)
+    target = str((req or {}).get("target") or "")
+    vendor = str((req or {}).get("vendor") or "")
+    model = str((req or {}).get("model") or "")
+    files = (req or {}).get("files")
+    if not target or not vendor or not model:
+        raise HTTPException(400, "target/vendor/model 必填")
+    if not _agent_server_cfg(target):
+        raise HTTPException(404, "目标服务器不存在")
+    if files is not None and not isinstance(files, list):
+        raise HTTPException(400, "files 必须是数组")
+    jid = uuid.uuid4().hex[:12]
+    with _model_jobs_lock:
+        _model_jobs[jid] = {"id": jid, "target": target, "vendor": vendor,
+                            "model": model, "status": "queued",
+                            "message": "排队", "source": "",
+                            "started": time.time(), "updated": time.time()}
+        if len(_model_jobs) > 200:
+            for k in sorted(_model_jobs, key=lambda x: _model_jobs[x]["started"])[:50]:
+                _model_jobs.pop(k, None)
+    threading.Thread(target=_model_install_worker,
+                     args=(jid, target, vendor, model, files),
+                     daemon=True, name="model-install").start()
+    return {"ok": True, "job_id": jid}
+
+
+@app.get("/api/cluster/models/jobs/{jid}")
+def api_cluster_model_job(jid: str, request: Request):
+    _require_admin(request)
+    with _model_jobs_lock:
+        j = dict(_model_jobs.get(jid) or {})
+    if not j:
+        raise HTTPException(404, "任务不存在")
+    return j
 
 
 @app.get("/api/cluster/models")
