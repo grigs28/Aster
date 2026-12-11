@@ -53,8 +53,16 @@ if [ -z "$CA_ARG" ] && [[ ! "$PIN" =~ ^[0-9a-f]{64}$ ]]; then
 fi
 
 DIR=/opt/Aster/agent
-mkdir -p "$DIR"
-chown root:root "$DIR"; chmod 755 "$DIR"   # 服务用户只执行，不拥有安装目录
+# 防止 /opt/Aster 或安装目录被替换成符号链接，或被非 root 预创建
+if [ -L /opt/Aster ] || [ -L "$DIR" ]; then
+  echo "拒绝安装：/opt/Aster 或 $DIR 是符号链接"; exit 2
+fi
+umask 022
+install -d -m 0755 -o root -g root /opt/Aster
+if [ "$(stat -c '%U %a' /opt/Aster)" != "root 755" ]; then
+  echo "拒绝安装：/opt/Aster 必须是 root:root 0755（当前 $(stat -c '%U %a' /opt/Aster)）"; exit 2
+fi
+install -d -m 0755 -o root -g root "$DIR"
 mkdir -p "$(dirname "$ENV_FILE")"
 TMP=$(mktemp -d /tmp/imagehub-agent.XXXXXX)
 trap 'rm -rf "$TMP"' EXIT
