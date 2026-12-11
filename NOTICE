@@ -1,5 +1,10 @@
 ImageHub
 
+2026-12-11  v1.29.75 Agent 安装信任链改造：
+- 修复哈希校验被替换掉的问题（只替换赋值，改用 64hex 正则守卫）；
+- 命令先校验 install.sh SHA-256；脚本 TOFU 校验中心证书指纹（--pin），
+  之后才用 --cacert 携带 token 下载；install.sh 免 token 下载；
+- 输入校验 + shlex.quote 防命令注入；安装目录保持 root 所有。
 2026-12-11  v1.29.74 修复本机 Agent token 哈希被设置加载丢弃：
 - _load_settings 只保留 _DEF_SETTINGS 键，local_agent_token_hash 重启后丢失，
   导致再次点安装又轮换 token；已加入默认键。

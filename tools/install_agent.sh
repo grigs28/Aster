@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # ImageHub 每机 Agent 安装脚本（root 运行）。
-# 用法：
-#   curl -fsSL -H "X-Agent-Token: $TOKEN" $CENTER/api/cluster/agent/install.sh \
-#     | sudo bash -s -- --center $CENTER --token $TOKEN --host 192.168.0.71 --gpus 0,1
+# 安全模型：
+#   1) 命令里校验本脚本 SHA-256 后再执行（由中心页面给出）；
+#   2) 脚本取回中心证书并用 --pin 指纹校验（TOFU），之后所有下载走 --cacert 严格校验；
+#   3) agent.py 用脚本内嵌的 SHA-256 校验；token 只在已验证 TLS 上发送。
 set -euo pipefail
 
 CENTER=""
@@ -10,9 +11,10 @@ TOKEN=""
 HOST=""
 GPUS="0,1"
 PORT="5578"
+PIN=""
+CA_ARG=""
 AGENT_USER="imagehub-agent"
 ENV_FILE="/etc/imagehub/agent.env"
-CURL_OPTS="-fsSL -k"     # 中心默认自签证书；--ca 可改为严格校验
 while [ $# -gt 0 ]; do
   case "$1" in
     --center) CENTER="$2"; shift 2;;
@@ -20,39 +22,57 @@ while [ $# -gt 0 ]; do
     --host)   HOST="$2"; shift 2;;
     --gpus)   GPUS="$2"; shift 2;;
     --port)   PORT="$2"; shift 2;;
-    --ca)     CURL_OPTS="-fsSL --cacert $2"; shift 2;;
+    --pin)    PIN="$2"; shift 2;;
+    --ca)     CA_ARG="$2"; shift 2;;
     *) echo "未知参数: $1"; exit 2;;
   esac
 done
 [ -n "$CENTER" ] || { echo "--center 必填"; exit 2; }
 [ -n "$TOKEN" ] || { echo "--token 必填"; exit 2; }
 [ -n "$HOST" ] || { echo "--host 必填（本机内网 IP，如 192.168.0.71）"; exit 2; }
-case "$CENTER" in
-  https://*) ;;
-  *) echo "拒绝非 HTTPS 中心：$CENTER"; exit 2;;
-esac
+case "$CENTER" in https://*) ;; *) echo "拒绝非 HTTPS 中心：$CENTER"; exit 2;; esac
+[[ "$CENTER" =~ ^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?$ ]] || { echo "中心地址格式不合法"; exit 2; }
+[[ "$HOST" =~ ^[0-9A-Za-z.:_-]+$ ]] || { echo "host 含非法字符"; exit 2; }
+[[ "$GPUS" =~ ^[0-9,]+$ ]] || { echo "gpus 格式不合法"; exit 2; }
 if [ "$(id -u)" -ne 0 ]; then echo "请以 root 运行"; exit 2; fi
+if [ -z "$CA_ARG" ] && [[ ! "$PIN" =~ ^[0-9a-f]{64}$ ]]; then
+  echo "必须提供 --pin <中心证书 SHA-256> 或 --ca <可信证书路径>"; exit 2
+fi
 
 DIR=/opt/vLLM/imagehub-agent
-mkdir -p "$DIR"
+mkdir -p "$DIR"; chmod 755 "$DIR"
 mkdir -p "$(dirname "$ENV_FILE")"
+TMP=$(mktemp -d /tmp/imagehub-agent.XXXXXX)
+trap 'rm -rf "$TMP"' EXIT
 
-# 下载 Agent：优先使用 install.sh 中注入的 sha256 校验（防篡改/截断）
-EXPECTED_SHA="__AGENT_SHA256__"
-curl $CURL_OPTS -H "X-Agent-Token: $TOKEN" "$CENTER/api/cluster/agent/agent.py" -o "$DIR/agent.py"
-if [ "$EXPECTED_SHA" != "__AGENT_SHA256__" ] && [ -n "$EXPECTED_SHA" ]; then
-  echo "$EXPECTED_SHA  $DIR/agent.py" | sha256sum -c - >/dev/null || {
-    rm -f "$DIR/agent.py"; echo "agent.py 校验失败"; exit 3; }
+# 建立信任：显式 --ca 或 TOFU 引导（-k 只用于取证书，不带 token）
+if [ -n "$CA_ARG" ]; then
+  CA="$CA_ARG"
+else
+  curl -fsSL -k "$CENTER/api/cluster/agent/ca.crt" -o "$TMP/ca.crt"
+  GOT=$(sha256sum "$TMP/ca.crt" | cut -d' ' -f1)
+  if [ "$GOT" != "$PIN" ]; then
+    echo "证书指纹不匹配：期望 $PIN，实际 $GOT"; exit 3
+  fi
+  CA="$TMP/ca.crt"
+  echo "中心证书指纹校验通过"
 fi
-chmod 755 "$DIR/agent.py"
 
-# 专用非 root 用户
+# 下载 Agent 到 root 临时目录，校验后 install 落位
+EXPECTED_SHA="__AGENT_SHA256__"
+[[ "$EXPECTED_SHA" =~ ^[0-9a-f]{64}$ ]] || { echo "缺少可信哈希（脚本未经中心下发），拒绝安装"; exit 3; }
+curl -fsSL --cacert "$CA" -H "X-Agent-Token: $TOKEN" \
+  "$CENTER/api/cluster/agent/agent.py" -o "$TMP/agent.py"
+echo "$EXPECTED_SHA  $TMP/agent.py" | sha256sum -c - >/dev/null || {
+  echo "agent.py 校验失败"; exit 3; }
+echo "agent.py sha256 校验通过"
+rm -f "$DIR/agent.py"
+install -m 0755 -o root -g root "$TMP/agent.py" "$DIR/agent.py"
+
 if ! id "$AGENT_USER" >/dev/null 2>&1; then
   useradd --system --no-create-home --shell /usr/sbin/nologin "$AGENT_USER"
 fi
-chown -R "$AGENT_USER":"$AGENT_USER" "$DIR"
 
-# token 只进 root 专属 EnvironmentFile，不写 unit
 umask 077
 printf 'IMAGEHUB_AGENT_TOKEN=%s\nIMAGEHUB_AGENT_GPUS=%s\n' "$TOKEN" "$GPUS" >"$ENV_FILE"
 chown root:root "$ENV_FILE"; chmod 600 "$ENV_FILE"
@@ -80,8 +100,7 @@ chmod 644 /etc/systemd/system/imagehub-agent.service
 
 systemctl daemon-reload
 systemctl enable imagehub-agent
-# 已运行的服务不会因 enable --now 重载新 unit/token，必须显式重启
 systemctl restart imagehub-agent
 sleep 1
 systemctl --no-pager --full status imagehub-agent | head -5 || true
-echo "Agent 已安装：http://$HOST:$PORT/agent/health（仅允许中心访问，建议防火墙限定来源）"
+echo "Agent 已安装：http://$HOST:$PORT/agent/health（建议防火墙只允许中心访问）"

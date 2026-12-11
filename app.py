@@ -33,6 +33,7 @@ except Exception:            # psycopg2 未安装时保持本地 SQLite
     pgdb = None
 import random
 import re
+import shlex
 import signal
 import socket
 import sqlite3
@@ -53,7 +54,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.29.74"        # ImageHub 版本号（1.29.10：版本提醒修复）
+APP_VERSION = "1.29.75"        # ImageHub 版本号（1.29.10：版本提醒修复）
 APP_BUILD = "2026-12-10"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -5144,6 +5145,32 @@ def _agent_hash(tok):
     return hashlib.sha256(str(tok).encode("utf-8")).hexdigest()
 
 
+def _agent_cert_path():
+    return os.environ.get("IMAGEHUB_TLS_CERT", "/etc/imagehub/tls/imagehub.crt")
+
+
+def _agent_cert_bytes():
+    try:
+        with open(_agent_cert_path(), "rb") as f:
+            return f.read()
+    except OSError:
+        return b""
+
+
+def _agent_install_script():
+    """install.sh 内容（注入 agent.py 的 SHA-256）。"""
+    try:
+        with open(os.path.join(BASE_DIR, "tools", "install_agent.sh"),
+                  encoding="utf-8") as f:
+            content = f.read()
+        with open(os.path.join(BASE_DIR, "agent.py"), "rb") as f:
+            digest = hashlib.sha256(f.read()).hexdigest()
+        return content.replace('EXPECTED_SHA="__AGENT_SHA256__"',
+                               f'EXPECTED_SHA="{digest}"')
+    except OSError:
+        return ""
+
+
 def _agent_tokens():
     """返回已登记 Agent token 的 SHA-256（不保存明文）。"""
     out = []
@@ -5209,8 +5236,8 @@ def api_server_agent_install(sid: str, request: Request, req: dict | None = None
         alt = _primary_ip()
         if alt:
             node_host = alt
-    if not node_host:
-        raise HTTPException(400, "无法解析内网 IP，请先在编辑里填写服务器地址")
+    if not node_host or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.:_-]{0,252}", node_host):
+        raise HTTPException(400, "无法解析合法的内网地址，请先在编辑里填写服务器地址")
     # 每次生成都轮换 token（旧 token 立即失效，需重装 Agent）
     tok = uuid.uuid4().hex
     if sid == "local":
@@ -5224,17 +5251,45 @@ def api_server_agent_install(sid: str, request: Request, req: dict | None = None
         s.pop("agent_token", None)
         _save_servers(lst)
     host = request.headers.get("host") or "127.0.0.1:5569"
+    if not re.fullmatch(r"[A-Za-z0-9.-]+(:[0-9]{1,5})?", host):
+        raise HTTPException(400, "Host 头不合法")
     center = ("https://" if _tls_enabled() else "http://") + host
-    cmd = ("T=" + tok + "\n"
-           f'curl -fsSL -H "X-Agent-Token: $T" {center}/api/cluster/agent/install.sh '
-           f'| sudo bash -s -- --center {center} --token "$T" '
-           f'--host {node_host} --gpus 0,1')
+    q_center = shlex.quote(center)
+    q_host = shlex.quote(node_host)
+    q_tok = shlex.quote(tok)
+    script = _agent_install_script()
+    script_sha = hashlib.sha256(script.encode("utf-8")).hexdigest() if script else ""
+    cert = _agent_cert_bytes()
+    cert_pin = hashlib.sha256(cert).hexdigest() if cert else ""
+    if not script_sha or not cert_pin:
+        raise HTTPException(500, "中心证书或安装脚本缺失")
+    cmd = ("T=" + q_tok + "\n"
+           f'curl -fsSL -k {q_center}/api/cluster/agent/install.sh -o /tmp/imagehub-install.sh\n'
+           f'echo "{script_sha}  /tmp/imagehub-install.sh" | sha256sum -c -\n'
+           f'sudo bash /tmp/imagehub-install.sh --center {q_center} --token "$T" '
+           f'--host {q_host} --gpus 0,1 --pin {cert_pin}')
     return {"ok": True, "center": center, "token": tok,
-            "host": node_host, "command": cmd}
+            "host": node_host, "command": cmd,
+            "script_sha256": script_sha, "cert_sha256": cert_pin}
+
+
+@app.get("/api/cluster/agent/ca.crt")
+def api_cluster_agent_ca():
+    """中心公开证书（用于安装脚本首次信任引导）。"""
+    data = _agent_cert_bytes()
+    if not data:
+        raise HTTPException(404, "证书不存在")
+    return Response(content=data, media_type="application/x-pem-file")
 
 
 @app.get("/api/cluster/agent/{name}")
 def api_cluster_agent_file(name: str, request: Request):
+    # install.sh 不含秘密且首次下载尚未建立信任：免 token，靠命令里的哈希校验
+    if name == "install.sh":
+        content = _agent_install_script()
+        if not content:
+            raise HTTPException(404, "文件不存在")
+        return Response(content=content, media_type="text/plain; charset=utf-8")
     tok = (request.headers.get("x-agent-token")
            or request.headers.get("authorization", "").replace("Bearer ", "")
            or "").strip()
@@ -5245,19 +5300,11 @@ def api_cluster_agent_file(name: str, request: Request):
         raise HTTPException(404, "文件不存在")
     path = os.path.join(BASE_DIR, rel)
     try:
-        with open(path, encoding="utf-8") as f:
-            content = f.read()
+        with open(path, "rb") as f:
+            data = f.read()
     except OSError:
         raise HTTPException(404, "文件不存在")
-    if name == "install.sh":
-        # 注入 agent.py 的 SHA-256，安装脚本下载后校验（防篡改/截断）
-        try:
-            with open(os.path.join(BASE_DIR, "agent.py"), "rb") as f:
-                digest = hashlib.sha256(f.read()).hexdigest()
-            content = content.replace("__AGENT_SHA256__", digest)
-        except OSError:
-            pass
-    return Response(content=content, media_type="text/plain; charset=utf-8")
+    return Response(content=data, media_type="application/octet-stream")
 
 
 # ==================== Docker 服务管理 ====================
