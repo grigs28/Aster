@@ -4319,8 +4319,11 @@ function vlibRefresh(){
 const _pageLoaded = new Set();
 function switchPage(name){
   if(name==="admin" || name==="servers"){
-    const n = document.getElementById(name==="admin" ? "navAdmin" : "navServers");
-    if(!n || n.style.display === "none") name = "work";
+    if(!window.IS_ADMIN){ name = "work"; }
+    else{
+      const n = document.getElementById(name==="admin" ? "navAdmin" : "navServers");
+      if(!n || n.style.display === "none") name = "work";
+    }
   }
   CURRENT_PAGE = name;
   if(name !== "tts" && TTS_AUTO.on) ttsStopAuto();
