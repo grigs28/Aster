@@ -1,5 +1,9 @@
 ImageHub
 
+2026-12-11  v1.29.67 中心租约权限收紧：
+- server_id 仅接受 local（阶段 A），未知 id 拒绝，避免用不同 id 建平行账本；
+- release/renew 必须提供 domain+epoch：缺失 400、domain 不符 403、epoch 不符 409；
+- 文档补充接口契约。
 2026-12-11  v1.29.66 修复中心租约回填类型错误：
 - _cluster_free_gpus 返回 list，回填/扩容处与 set 做 <= 比较抛 TypeError，
   导致 release 500、等待域永远等不到租约；改为统一转 set 比较。

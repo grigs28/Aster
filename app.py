@@ -51,7 +51,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.29.66"        # ImageHub 版本号（1.29.10：版本提醒修复）
+APP_VERSION = "1.29.67"        # ImageHub 版本号（1.29.10：版本提醒修复）
 APP_BUILD = "2026-12-10"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -4742,6 +4742,11 @@ _cluster_ready = False
 _cluster_sweeper = None
 
 
+def _cluster_server_ok(server_id):
+    """阶段 A 只允许本机；多机阶段改为校验 _servers_cfg() 注册表。"""
+    return server_id == "local"
+
+
 def _cluster_managed(server_id):
     v = _settings.get("managed_gpus")
     if not isinstance(v, list):
@@ -4950,9 +4955,14 @@ def _cluster_acquire(server_id, domain, gpus, workers, mem, ttl_s, wait_s):
 @app.post("/api/cluster/acquire")
 def api_cluster_acquire(req: dict, request: Request):
     _require_admin(request)
+    sid = str(req.get("server_id") or "local")
+    if not _cluster_server_ok(sid):
+        raise HTTPException(400, "阶段 A 仅支持 server_id=local")
+    dom = str(req.get("domain") or "").upper()
+    if dom not in _CLUSTER_DOMAINS:
+        raise HTTPException(400, "domain 必须是 IMG/VID/TTS/ASR")
     try:
-        l = _cluster_acquire(req.get("server_id") or "local",
-                             str(req.get("domain") or "").upper(),
+        l = _cluster_acquire(sid, dom,
                              req.get("gpus") or [], req.get("workers") or 0,
                              req.get("mem_budget_mb") or 0,
                              int(req.get("ttl_s") or 300),
@@ -4971,13 +4981,24 @@ def api_cluster_acquire(req: dict, request: Request):
 def api_cluster_release(req: dict, request: Request):
     _require_admin(request)
     lid = str(req.get("lease_id") or "")
+    dom = str(req.get("domain") or "").upper()
+    epoch = req.get("epoch")
+    if epoch is None:
+        raise HTTPException(400, "epoch 必须提供")
+    if not dom:
+        raise HTTPException(400, "domain 必须提供")
     with _cluster_cv:
         _cluster_ensure()
-        ok = _cluster_release_locked(lid, req.get("epoch"))
+        l = _cluster_leases.get(lid)
+        if not l or l["state"] != "active" or not _cluster_server_ok(l["server_id"]):
+            raise HTTPException(404, "租约不存在或已释放")
+        if l["domain"] != dom:
+            raise HTTPException(403, "domain 与租约不匹配")
+        if int(epoch) != int(l["epoch"]):
+            raise HTTPException(409, "epoch 不匹配")
+        ok = _cluster_release_locked(lid, int(epoch))
         if ok:
             _cluster_dispatch_waiters_locked()
-    if not ok:
-        raise HTTPException(404, "租约不存在或 epoch 不匹配")
     return {"ok": True}
 
 
@@ -4985,12 +5006,20 @@ def api_cluster_release(req: dict, request: Request):
 def api_cluster_renew(req: dict, request: Request):
     _require_admin(request)
     lid = str(req.get("lease_id") or "")
+    dom = str(req.get("domain") or "").upper()
+    epoch = req.get("epoch")
+    if epoch is None:
+        raise HTTPException(400, "epoch 必须提供")
+    if not dom:
+        raise HTTPException(400, "domain 必须提供")
     with _cluster_cv:
         _cluster_ensure()
         l = _cluster_leases.get(lid)
-        if not l or l["state"] != "active":
+        if not l or l["state"] != "active" or not _cluster_server_ok(l["server_id"]):
             raise HTTPException(404, "租约不存在或已释放")
-        if req.get("epoch") is not None and int(req["epoch"]) != l["epoch"]:
+        if l["domain"] != dom:
+            raise HTTPException(403, "domain 与租约不匹配")
+        if int(epoch) != int(l["epoch"]):
             raise HTTPException(409, "epoch 不匹配")
         ttl = int(req.get("ttl_s") or 300)
         l["expires_at"] = (time.time() + ttl) if ttl else 0.0
@@ -5003,6 +5032,8 @@ def api_cluster_heartbeat(req: dict, request: Request):
     _require_admin(request)
     sid = str(req.get("server_id") or "local")
     dom = str(req.get("domain") or "").upper()
+    if not _cluster_server_ok(sid):
+        raise HTTPException(400, "阶段 A 仅支持 server_id=local")
     if dom not in _CLUSTER_DOMAINS:
         raise HTTPException(400, "domain 必须是 IMG/VID/TTS/ASR")
     st = {"server_id": sid, "domain": dom,
