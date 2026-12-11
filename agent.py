@@ -20,13 +20,15 @@ import json
 import os
 import re
 import socket
+import stat
+import threading
 import subprocess
 import time
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-AGENT_VERSION = "0.3.0"
+AGENT_VERSION = "0.3.1"
 SCHEMA_VERSION = 2
 TOKEN = os.environ.get("IMAGEHUB_AGENT_TOKEN", "").strip()
 MANAGED_GPUS = os.environ.get("IMAGEHUB_AGENT_GPUS", "0,1")
@@ -35,18 +37,47 @@ MANIFEST_PATH = os.environ.get("IMAGEHUB_AGENT_MANIFEST",
 PID_DIR = os.environ.get("IMAGEHUB_AGENT_PID_DIR", "/run/imagehub-agent")
 LOG_DIR = os.environ.get("IMAGEHUB_AGENT_LOG_DIR", "/var/log")
 MAX_BODY = 64 * 1024
+
+_DOCKER = "/usr/bin/docker" if os.path.exists("/usr/bin/docker") else "docker"
+_SYSTEMCTL = "/usr/bin/systemctl" if os.path.exists("/usr/bin/systemctl") else "systemctl"
+_SS = "/usr/bin/ss" if os.path.exists("/usr/bin/ss") else "ss"
+_NVIDIA = "/usr/bin/nvidia-smi" if os.path.exists("/usr/bin/nvidia-smi") else "nvidia-smi"
+
+# 只允许探测这些前缀下的路径（存在性 oracle 收敛）
+_PATH_PREFIXES = tuple(p for p in os.environ.get(
+    "IMAGEHUB_AGENT_PATH_PREFIXES",
+    "/opt/models,/opt/ComfyUI,/opt/tela-models,/opt/raylight-models,"
+    "/opt/kandinsky6-lite,/opt/sd.cpp,/opt/vLLM/imagehub/output,/var/log"
+).split(",") if p)
+_EXEC_SEM = threading.Semaphore(3)
 MAX_PROXY_BODY = 64 * 1024 * 1024
 PROXY_TIMEOUT = 900
 ENV_ALLOW = ("CUDA_VISIBLE_DEVICES", "TELA_GPU", "RAYLIGHT_GPUS",
              "ZIMAGE_BALANCED", "QIMAGE_SPLIT", "MOSS_SPLIT", "EDIT_MODE")
 
 _manifest_cache = {"mtime": None, "data": {}}
+_svc_locks = {}
+_svc_locks_guard = threading.Lock()
+
+
+def _svc_lock(name):
+    with _svc_locks_guard:
+        return _svc_locks.setdefault(str(name), threading.Lock())
+
+
+def _write_pid(name, pid):
+    tmp = _pidfile(name) + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(str(pid))
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, _pidfile(name))
 
 
 def _gpus():
     try:
         out = subprocess.run(
-            ["nvidia-smi",
+            [_NVIDIA,
              "--query-gpu=index,name,memory.total,memory.used,utilization.gpu",
              "--format=csv,noheader,nounits"],
             capture_output=True, text=True, timeout=5).stdout.strip()
@@ -79,13 +110,20 @@ def _managed():
 
 
 def _manifest():
+    # 清单由 root 安装（0600），读取时再校验属主/普通文件/不可被组写，
+    # 防非 root 用户替换后让 Agent 以 root 执行恶意 cmd。
     try:
-        mtime = os.path.getmtime(MANIFEST_PATH)
+        st = os.stat(MANIFEST_PATH, follow_symlinks=False)
+        if (not stat.S_ISREG(st.st_mode) or st.st_uid != 0
+                or (st.st_mode & 0o022)):
+            return {}
+        mtime = (st.st_mtime, st.st_size, st.st_ino)
     except OSError:
         return {}
     if _manifest_cache["mtime"] != mtime:
         try:
-            with open(MANIFEST_PATH, encoding="utf-8") as f:
+            fd = os.open(MANIFEST_PATH, os.O_RDONLY | os.O_NOFOLLOW)
+            with os.fdopen(fd, encoding="utf-8") as f:
                 data = json.load(f)
             _manifest_cache["data"] = data if isinstance(data, dict) else {}
             _manifest_cache["mtime"] = mtime
@@ -114,14 +152,28 @@ def _port_open(port):
         return s.connect_ex(("127.0.0.1", port)) == 0
 
 
-def _pid_on_port(port):
+def _pids_on_port(port):
     try:
-        out = subprocess.run(["ss", "-lptnH", f"sport = :{int(port)}"],
+        out = subprocess.run([_SS, "-lptnH", f"sport = :{int(port)}"],
                              capture_output=True, text=True, timeout=5).stdout
-        m = re.search(r"pid=(\d+)", out)
-        return int(m.group(1)) if m else None
+        return [int(x) for x in re.findall(r"pid=(\d+)", out)]
     except Exception:
-        return None
+        return []
+
+
+def _pid_on_port(port):
+    pids = _pids_on_port(port)
+    return pids[0] if pids else None
+
+
+def _needle(svc):
+    return svc.get("app") or os.path.basename(
+        (svc.get("cmd") or [""])[0] or "")
+
+
+def _port_owned(port, svc):
+    needle = _needle(svc)
+    return any(_pid_matches(pid, needle) for pid in _pids_on_port(port))
 
 
 def _pidfile(name):
@@ -148,7 +200,7 @@ def _pid_matches(pid, needle):
 def _docker_state(name):
     try:
         out = subprocess.run(
-            ["/usr/bin/docker", "inspect", "-f", "{{.State.Status}}", name],
+            [_DOCKER, "inspect", "-f", "{{.State.Status}}", name],
             capture_output=True, text=True, timeout=10)
         return out.stdout.strip() or "missing"
     except Exception:
@@ -243,7 +295,7 @@ def _svc_stop(name):
     port = int(svc.get("port") or 0)
     container = svc.get("container") or ""
     if container:
-        subprocess.run(["/usr/bin/docker", "stop", "-t", "10", container],
+        subprocess.run([_DOCKER, "stop", "-t", "10", container],
                        capture_output=True, text=True, timeout=40)
     pid = _read_pid(name)
     needle = svc.get("app") or os.path.basename(
@@ -288,12 +340,12 @@ def _comfy(action):
     m = _manifest()
     unit = ((m.get("comfy") or {}).get("unit") or "comfyui-h3.service")
     if action == "status":
-        out = subprocess.run(["systemctl", "is-active", unit],
+        out = subprocess.run([_SYSTEMCTL, "is-active", unit],
                              capture_output=True, text=True, timeout=10)
         return {"unit": unit, "state": out.stdout.strip() or "unknown"}
     if action not in ("start", "stop", "restart"):
         raise ValueError(f"不支持的操作: {action}")
-    out = subprocess.run(["systemctl", action, unit],
+    out = subprocess.run([_SYSTEMCTL, action, unit],
                          capture_output=True, text=True, timeout=120)
     if out.returncode != 0:
         raise RuntimeError((out.stderr or out.stdout or "").strip()[:300])
@@ -379,7 +431,7 @@ def _sys_info():
 def _gpu_processes():
     try:
         uuid_out = subprocess.run(
-            ["nvidia-smi", "--query-gpu=index,uuid", "--format=csv,noheader"],
+            [_NVIDIA, "--query-gpu=index,uuid", "--format=csv,noheader"],
             capture_output=True, text=True, timeout=5).stdout.strip()
     except Exception:
         uuid_out = ""
@@ -390,7 +442,7 @@ def _gpu_processes():
             idx[parts[1]] = int(parts[0])
     try:
         out = subprocess.run(
-            ["nvidia-smi", "--query-compute-apps=gpu_uuid,pid,process_name,used_memory",
+            [_NVIDIA, "--query-compute-apps=gpu_uuid,pid,process_name,used_memory",
              "--format=csv,noheader"],
             capture_output=True, text=True, timeout=5).stdout.strip()
     except Exception:
@@ -500,7 +552,7 @@ def _docker_action(name, action):
         raise ValueError(f"不在容器白名单: {name}")
     if action not in ("start", "stop", "restart"):
         raise ValueError(f"不支持的操作: {action}")
-    out = subprocess.run(["/usr/bin/docker", action, name],
+    out = subprocess.run([_DOCKER, action, name],
                          capture_output=True, text=True, timeout=120)
     if out.returncode != 0:
         raise RuntimeError((out.stderr or out.stdout or "").strip()[:300])
