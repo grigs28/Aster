@@ -15,8 +15,8 @@
 
 > 50 只做 Web 入口，不跑生成服务；产出仍在 70 的 `/opt/vLLM/imagehub/output`。
 > 50 上 80 为投标系统专用、443 预留，ImageHub 用 8443。
-> 证书：50 当前用自签证书（`/etc/nginx/ssl/imagehub-test.crt`，SAN=IP:192.168.0.50，2029-03 到期），
-> 浏览器首次访问需接受；正式环境建议用内部 CA 签发同 SAN 的证书，或把该 `.crt` 分发给用户导入信任。
+> 证书：50 使用 **TProxy Root CA 签发**的证书（`/etc/nginx/ssl/imagehub.crt`，SAN=IP:192.168.0.50，2029-03 到期）；
+> 装过 TProxy 根 CA 的机器（`tools` 客户端/系统信任库）访问时不再报证书错误，其它机器需导入 `tproxy-ca.crt`。
 > 70 的证书 SAN 只有 `192.168.0.70/127.0.0.1`，不能直接用于 50。
 
 ## 鉴权（外部调用必须带 Key）
