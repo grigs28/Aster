@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## 项目概览
 
-ImageHub（版本号见 `app.py` 的 `APP_VERSION`，当前 1.29.44）是一个单进程 FastAPI BFF + 单文件前端的统一文生图/图片编辑/TTS 平台：
+ImageHub（版本号见 `app.py` 的 `APP_VERSION`，当前 0.29.78（版本号规则：0.29.x））是一个单进程 FastAPI BFF + 单文件前端的统一文生图/图片编辑/TTS 平台：
 
 - 对外提供 OpenAI 兼容接口（`POST /v1/images/generations`、`POST /v1/audio/speech`）与设计类接口（`/v1/design/*`）
 - 内部统一调度 4 个基础图像模型（`h3` / `qwen` / `zimage` / `moss`）和图片编辑模型（`edit`）
