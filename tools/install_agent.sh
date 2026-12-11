@@ -141,13 +141,15 @@ install -m 644 -o root -g root "$TMP/agent-sign.pub" /etc/imagehub/agent-sign.pu
 echo "发布公钥已安装（哈希校验通过）"
 
 # 服务清单：Agent 只按清单里的服务名执行启停（不下发任意命令）。
-# 清单决定 root 执行哪些 cmd，必须与 agent.py 同等离线签名校验后才落盘。
+# 清单决定 root 执行哪些 cmd，必须与 agent.py 同等离线签名校验后才落盘；
+# 同时写入 {ts, sha256} 防回滚状态，安装不得让已记录版本倒退。
 if curl -fsSL --max-redirs 0 --cacert "$CA" \
      --config <(printf 'header = "X-Agent-Token: %s"\n' "$TOKEN") \
      "$CENTER/api/cluster/agent/services.json" -o "$TMP/services.json"; then
-  python3 -I - "$TMP/services.json" /etc/imagehub/agent-sign.pub <<'PY' || {
+  VERIFY_OUT=$(python3 -I - "$TMP/services.json" /etc/imagehub/agent-sign.pub \
+      "$TMP/services.body.json" /etc/imagehub/agent_services.json.ts <<'PY'
 import base64, hashlib, json, os, re, subprocess, sys, tempfile
-path, pub = sys.argv[1], sys.argv[2]
+path, pub, body_out, state_path = sys.argv[1:5]
 try:
     raw = open(path, "rb").read()
     d = json.loads(raw.decode("utf-8"))
@@ -172,14 +174,37 @@ try:
             try: os.unlink(x)
             except OSError: pass
     assert r.returncode == 0
-    sys.exit(0)
+    st_ts, st_sha = 0, ""
+    try:
+        rawst = open(state_path, encoding="utf-8").read().strip()
+        if rawst:
+            if rawst.isdigit():
+                st_ts = int(rawst)
+            else:
+                sd = json.loads(rawst)
+                st_ts = int(sd.get("ts") or 0)
+                st_sha = str(sd.get("sha256") or "")
+    except FileNotFoundError:
+        pass
+    except Exception:
+        sys.exit(2)          # 状态文件损坏：fail-closed
+    if int(ts) < st_ts or (int(ts) == st_ts and st_sha and sha != st_sha):
+        sys.exit(3)          # 拒绝版本回退
+    open(body_out, "wb").write(canon)
+    print("%d %s" % (int(ts), sha))
 except Exception:
     sys.exit(1)
 PY
-    echo "服务清单签名校验失败，拒绝安装"; exit 3; }
-  install -m 0600 -o root -g root "$TMP/services.json" /etc/imagehub/.agent_services.json.new
+  ) || { echo "服务清单签名校验失败或版本回退，拒绝安装"; exit 3; }
+  set -- $VERIFY_OUT
+  MTS="${1:-}"; MSHA="${2:-}"
+  if [ -z "$MTS" ] || [ -z "$MSHA" ]; then echo "服务清单状态解析失败"; exit 3; fi
+  printf '{"ts": %s, "sha256": "%s"}\n' "$MTS" "$MSHA" > "$TMP/state.new"
+  install -m 0600 -o root -g root "$TMP/state.new" /etc/imagehub/.agent_services.json.ts.new
+  mv -f /etc/imagehub/.agent_services.json.ts.new /etc/imagehub/agent_services.json.ts
+  install -m 0600 -o root -g root "$TMP/services.body.json" /etc/imagehub/.agent_services.json.new
   mv -f /etc/imagehub/.agent_services.json.new /etc/imagehub/agent_services.json
-  echo "服务清单已安装（离线签名校验通过）"
+  echo "服务清单已安装（验签通过，ts=$MTS）"
 else
   echo "警告：服务清单获取失败，Agent 仅支持只读状态"
 fi

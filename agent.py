@@ -34,7 +34,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlsplit
 
-AGENT_VERSION = "0.6.5"
+AGENT_VERSION = "0.6.6"
 SCHEMA_VERSION = 2
 TOKEN = os.environ.get("IMAGEHUB_AGENT_TOKEN", "").strip()
 NODE_TOKEN = os.environ.get("IMAGEHUB_NODE_TOKEN", "").strip()
@@ -879,22 +879,38 @@ def _verify_manifest(data):
         return None
     if not _valid_manifest(body):
         return None
-    return body, int(ts)
+    return body, int(ts), sha
 
 
-def _manifest_ts_get():
+def _manifest_state_get():
+    """防回滚状态 {ts, sha256}；文件不存在=空态，内容损坏返回 None（fail-closed）。"""
     try:
         with open(MANIFEST_TS_PATH, "r", encoding="utf-8") as f:
-            return int(f.read().strip() or 0)
+            raw = f.read().strip()
+    except FileNotFoundError:
+        return {"ts": 0, "sha256": ""}
     except Exception:
-        return 0
+        return None
+    if not raw:
+        return {"ts": 0, "sha256": ""}
+    try:
+        if raw.isdigit():          # 0.6.5 及更早只写纯 ts，按无 sha 兼容
+            return {"ts": int(raw), "sha256": ""}
+        d = json.loads(raw)
+        ts = int(d.get("ts"))
+        sha = str(d.get("sha256") or "")
+        if ts < 0 or len(sha) not in (0, 64):
+            return None
+        return {"ts": ts, "sha256": sha}
+    except Exception:
+        return None
 
 
-def _manifest_ts_set(ts):
+def _manifest_state_set(ts, sha):
     tmp = MANIFEST_TS_PATH + ".tmp"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
-        f.write(str(int(ts)))
+        f.write(json.dumps({"ts": int(ts), "sha256": str(sha)}))
         f.flush()
         os.fsync(f.fileno())
     os.replace(tmp, MANIFEST_TS_PATH)
@@ -913,8 +929,15 @@ def _refresh_manifest():
         got = _verify_manifest(data)
         if not got:
             return False
-        body, ts = got
-        if ts < _manifest_ts_get():
+        body, ts, sha = got
+        if ts > int(time.time()) + 86400:
+            return False
+        state = _manifest_state_get()
+        if state is None:
+            return False
+        if ts < state["ts"] or (ts == state["ts"]
+                                and state["sha256"]
+                                and sha != state["sha256"]):
             return False
         tmp = MANIFEST_PATH + ".tmp"
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -922,11 +945,16 @@ def _refresh_manifest():
             f.write(_canon_json(body))
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp, MANIFEST_PATH)
+        # 先落防回滚状态，再替换清单；状态写失败则放弃本次更新（fail-closed）
         try:
-            _manifest_ts_set(ts)
+            _manifest_state_set(ts, sha)
         except Exception:
-            pass
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            return False
+        os.replace(tmp, MANIFEST_PATH)
         return True
     except Exception:
         return False
