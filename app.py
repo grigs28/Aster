@@ -56,7 +56,7 @@ from starlette.concurrency import run_in_threadpool
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.34.2"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.34.3"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-11"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -5713,7 +5713,7 @@ def _agent_install_script():
             pub_digest = hashlib.sha256(f.read()).hexdigest()
         content = content.replace('EXPECTED_SHA="__AGENT_SHA256__"',
                                    f'EXPECTED_SHA="{digest}"')
-        return content.replace(__RELEASE_PUB_SHA256__,
+        return content.replace('"__RELEASE_PUB_SHA256__"',
                                f'"{pub_digest}"')
     except OSError:
         return ""
