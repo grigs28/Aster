@@ -1053,9 +1053,8 @@ client = httpx.Client(verify="imagehub.crt")</pre>
       <span id="srvStatus" class="sub"></span>
     </div>
     <div id="srvAdd" style="display:none;margin-top:10px;gap:8px;flex-wrap:wrap;align-items:center">
-      <input id="srvId" class="srvin" placeholder="id（如 ai02）" style="width:120px">
-      <input id="srvLabel" class="srvin" placeholder="名称" style="width:150px">
-      <input id="srvAddr" class="srvin" placeholder="Agent 地址（如 https://192.168.0.71:5578）" style="width:280px">
+      <input id="srvLabel" class="srvin" placeholder="服务器名称" style="width:180px">
+      <input id="srvAddr" class="srvin" placeholder="Agent 地址（如 https://192.168.0.71:5578）" style="width:300px">
       <button class="mini" onclick="srvAdd()">保存</button>
       <button class="mini" onclick="document.getElementById('srvAdd').style.display='none'">取消</button>
     </div>
@@ -2194,7 +2193,7 @@ function srvRender(list){
       <div class="cardhead">
         <span style="width:10px;height:10px;border-radius:50%;background:${dot};display:inline-block"></span>
         <div><b>${esc(s.label || s.id)}</b>
-          <span class="note">${esc(s.id)}${s.address ? " · " + esc(s.address) : ""}${s.online ? "" : " · 离线"}${s.drain ? " · drain" : ""}</span>
+          <span class="note">${s.address ? esc(s.address) : ""}${s.online ? "" : (s.address ? " · " : "") + "离线"}${s.drain ? " · drain" : ""}</span>
         </div>
         <span style="margin-left:auto;display:flex;gap:6px">${actions}</span>
       </div>
@@ -2209,8 +2208,6 @@ let SRV_EDIT_ID = null;
 function srvShowAdd(){
   SRV_EDIT_ID = null;
   const f = document.getElementById("srvAdd");
-  const idEl = document.getElementById("srvId");
-  if(idEl){ idEl.value = ""; idEl.disabled = false; }
   const l = document.getElementById("srvLabel"); if(l) l.value = "";
   const a = document.getElementById("srvAddr"); if(a) a.value = "";
   if(f) f.style.display = "flex";
@@ -2219,28 +2216,24 @@ function srvEdit(id){
   const s = (SRV_CACHE || []).find(x => x.id === id);
   if(!s) return;
   SRV_EDIT_ID = id;
-  const idEl = document.getElementById("srvId");
-  if(idEl){ idEl.value = s.id; idEl.disabled = s.local; idEl.title = s.local ? "本机 id 固定为 local" : "可修改，保存后重命名"; }
   const l = document.getElementById("srvLabel"); if(l) l.value = s.label || "";
   const a = document.getElementById("srvAddr");
   if(a){ a.value = s.address || ""; a.placeholder = s.local ? "本机显示地址（不影响监听）" : "Agent 地址（如 https://192.168.0.71:5578）"; }
   document.getElementById("srvAdd").style.display = "flex";
 }
 async function srvAdd(){
-  const id = (document.getElementById("srvId")||{}).value || "";
   const label = (document.getElementById("srvLabel")||{}).value || "";
   const address = (document.getElementById("srvAddr")||{}).value || "";
   try{
     const editing = !!SRV_EDIT_ID;
     const r = editing
       ? await fetch(`/api/servers/${encodeURIComponent(SRV_EDIT_ID)}`, {method:"PATCH",
-          headers:{"Content-Type":"application/json"}, body: JSON.stringify({id, label, address})})
+          headers:{"Content-Type":"application/json"}, body: JSON.stringify({label, address})})
       : await fetch("/api/servers", {method:"POST", headers:{"Content-Type":"application/json"},
-          body: JSON.stringify({id, label, address})});
+          body: JSON.stringify({label, address})});
     const d = await r.json();
     if(!r.ok) throw new Error(d.detail || ("HTTP " + r.status));
     document.getElementById("srvAdd").style.display = "none";
-    const idEl = document.getElementById("srvId"); if(idEl) idEl.disabled = false;
     showToast(editing ? "已保存" : "服务器已登记（Agent 接入后才会显示在线）", "ok");
     SRV_EDIT_ID = null;
     loadServers();

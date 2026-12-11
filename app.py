@@ -47,7 +47,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.29.51"        # ImageHub 版本号（1.29.10：版本提醒修复）
+APP_VERSION = "1.29.52"        # ImageHub 版本号（1.29.10：版本提醒修复）
 APP_BUILD = "2026-12-10"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -4509,15 +4509,24 @@ def api_servers(request: Request):
 def api_server_add(req: dict, request: Request):
     _require_admin(request)
     sid = str(req.get("id") or "").strip()
-    if not _SERVER_ID_RE.fullmatch(sid) or sid == "local":
-        raise HTTPException(400, "id 需为 1~64 位字母数字._-，且不能是 local")
     addr = str(req.get("address") or "").strip()
     if not addr:
         raise HTTPException(400, "address 不能为空")
     lst = _servers_cfg()
+    if not sid:
+        # UI 不显示 id：服务端自动生成唯一的内部标识
+        used = {str((x or {}).get("id") or "") for x in lst}
+        for _ in range(20):
+            sid = "srv-" + uuid.uuid4().hex[:8]
+            if sid not in used and sid != "local":
+                break
+        else:
+            raise HTTPException(500, "无法生成服务器 id")
+    if not _SERVER_ID_RE.fullmatch(sid) or sid == "local":
+        raise HTTPException(400, "id 需为 1~64 位字母数字._-，且不能是 local")
     if any((x or {}).get("id") == sid for x in lst):
         raise HTTPException(409, "服务器 id 已存在")
-    lst.append({"id": sid, "label": str(req.get("label") or sid),
+    lst.append({"id": sid, "label": str(req.get("label") or addr),
                 "address": addr, "enabled": True, "drain": False,
                 "domains": {}})
     _save_servers(lst)
