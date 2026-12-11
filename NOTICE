@@ -1,5 +1,8 @@
 ImageHub
 
+2026-12-11  v0.31.3 根 CA 信任引导加固：
+- 根 CA 只用已固定证书（--cacert，不再 -k）获取，并 openssl verify 确认它签发了中心证书；
+- 校验失败退回已固定证书；显式 --ca 时不再取根 CA。
 2026-12-11  v0.31.2 根 CA 分发（Agent 自动更新）：
 - 71 实测自动更新：改文件 → agent.update → SHA 校验/替换/重启 → 恢复中心版本；
 - 70/71 IMAGEHUB_AGENT_AUTO_UPDATE=1；服务端口已全部收回回环（0.31.1）。

@@ -9,6 +9,7 @@ set -euo pipefail
 CENTER=""
 TOKEN=""
 TOKEN_STDIN=0
+CA_PROVIDED=0
 HOST=""
 GPUS="0,1"
 PORT="5578"
@@ -26,7 +27,7 @@ while [ $# -gt 0 ]; do
     --gpus)   GPUS="$2"; shift 2;;
     --port)   PORT="$2"; shift 2;;
     --pin)    PIN="$2"; shift 2;;
-    --ca)     CA_ARG="$2"; shift 2;;
+    --ca)     CA_ARG="$2"; CA_PROVIDED=1; shift 2;;
     --no-firewall) NO_FW=1; shift;;
     *) echo "未知参数: $1"; exit 2;;
   esac
@@ -92,13 +93,22 @@ else
   CA="$TMP/ca.crt"
   echo "中心证书指纹校验通过"
 fi
-# Agent 自动更新需要根 CA 校验链；优先取中心分发的根 CA，失败则退回当前证书
-ROOT_CA="$TMP/root-ca.crt"
-if curl -fsSL -k "$CENTER/api/cluster/agent/root-ca.crt" -o "$ROOT_CA" 2>/dev/null; then
-  install -m 644 -o root -g root "$ROOT_CA" /etc/imagehub/agent-ca.crt
-  CA="$ROOT_CA"
-else
+# Agent 自动更新需要根 CA 校验链。
+# 只用已固定的证书去取根 CA（不允许 -k），并验证根 CA 确实签发了中心证书；
+# 任何一步失败都退回已固定的证书，绝不把未验证内容装进信任库。
+if [ "$CA_PROVIDED" -eq 1 ]; then
   install -m 644 -o root -g root "$CA" /etc/imagehub/agent-ca.crt
+else
+  ROOT_CA="$TMP/root-ca.crt"
+  if curl -fsSL --cacert "$CA" "$CENTER/api/cluster/agent/root-ca.crt" -o "$ROOT_CA" 2>/dev/null \
+     && openssl x509 -in "$ROOT_CA" -noout 2>/dev/null \
+     && openssl verify -CAfile "$ROOT_CA" "$TMP/ca.crt" >/dev/null 2>&1; then
+    install -m 644 -o root -g root "$ROOT_CA" /etc/imagehub/agent-ca.crt
+    CA="$ROOT_CA"
+  else
+    echo "警告：根 CA 校验失败，退回已固定的证书作为信任锚"
+    install -m 644 -o root -g root "$CA" /etc/imagehub/agent-ca.crt
+  fi
 fi
 
 # 下载 Agent 到 root 临时目录，校验后 install 落位
