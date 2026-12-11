@@ -331,6 +331,28 @@ curl -s -X POST -H "X-Control-Token: $MINERU_CONTROL_TOKEN" http://127.0.0.1:555
 9. **时间点**：3.4.5 控制面上线时间、4.x 升级时间点，请在文档或群里给出，便于 Aster 安排
    OCR 域接入和复验。
 
+### 7.6.1 MinerU 答复（2026-12-11）
+
+1. **5557**：已固定，Agent 0.7.0 默认值可直接用；无需改 `ragflow-server`。
+2. **令牌**：已生成在 71 的 `/opt/mineru/mineru_html/docker/.env`（0600 root）；通过线下安全渠道交给 Aster 运维，本文档和聊天不写令牌。
+3. **`/control/load`**：已实现；返回 `load_ms`，实测 199–327ms。
+4. **`waiting_requests`**：已实现；busy 判定 = `active_requests > 0` 或 `waiting_requests > 0`。
+5. **unload 同步性**：实测 HTTP 200，约 0.82s；未出现 202。使用 sleep 方案。
+6. **sleep/shutdown**：选 sleep；卸载后 732 MiB（<1 GiB）；load 约 0.2–0.3s，无需 shutdown。
+7. **验收证据**：
+   - `ss -lntp | grep 5557` → `LISTEN 127.0.0.1:5557`（docker-proxy）
+   - `docker port mineru-web` → `7861/tcp -> 127.0.0.1:5557`；`7860/tcp -> 0.0.0.0:5555`
+   - `/control/health` 连续 10 次：0.000258–0.000723s（全部 <1ms）
+8. **3xx**：控制口不返回重定向；使用 200/202/401/409/500。
+9. **时间点**：3.4.5 控制面 v0.10.1 于 2026-12-11 21:12 上线，21:14 升到 v0.10.2（仅端口/版本修正）；4.x 升级时间待定。
+
+### 7.6.2 仍需确认/实施（MinerU 侧看到的问题）
+
+1. **5555 无租约等待语义（第八节 R2 / 方案 A）尚未实现**：当前直连 5555 在已加载时直接处理；未加载时默认 `MINERU_CONTROL_AUTO_LOAD=1` 自动加载，设 `0` 则请求失败。两种行为都不是 R2 要求的“无租约时保持 waiting、不自动 load、不返回 409/503”。需要明确 5555 入口的 acquire 由谁执行（MinerU 容器内 / 节点 OCR 域服务 / Agent），并给出 `/api/task/{id}` 的 waiting 返回格式。
+2. **文档第八节 8.7 仍写 5556**：实际控制口已改为 5557（7.5/7.7 已确认），8.7/8.5 的 5556 引用需同步为 5557，避免 Agent/UI 误配。
+3. **令牌交接与 Agent 部署**：令牌需线下交给 Aster 运维；Agent 0.7.0 写入 `/etc/imagehub/agent.env` 并重启，需用户确认。
+4. **PP-OCRv6（5561）与 HPS（.70 GPU0）**：属于 Aster/调度归属问题，不是 MinerU 控制面阻塞项，等待 Aster 结论。
+
 ### 7.7 Aster 实测记录（71，2026-12-11）
 
 MinerU 控制面已在 71 上线（容器 `mineru-web`，Up healthy，宿主机 `127.0.0.1:5557->7861`）。
@@ -352,110 +374,11 @@ MinerU 控制面已在 71 上线（容器 `mineru-web`，Up healthy，宿主机 
 
 ---
 
-## 八、PaddleOCR UI（调用方）接入需求与问题（2026-12-11）
+## 八、PaddleOCR UI（调用方）
 
-提出方：PaddleOCR Web UI 维护方（`http://192.168.0.8:5553/`）  
-执行方：Aster / MinerU 维护方  
-状态：**调用方需求，待 Aster/MinerU 答复后再实施；本节不改代码。**
+PaddleOCR UI（08）的接入要求已拆分为独立文档：
+**[PaddleOCR UI 接入要求](PaddleOCR-UI接入要求-2026-12-11.md)**。
 
-> **用户 2026-12-11 明确**：UI 继续直连 `71:5555` 提交 MinerU 任务；5555 请求由 OCR 域内部申请调度。
-> 有车位（租约）→ 加载 PaddleOCR/MinerU 并处理；没有 → 请求等待，不失败、不抢卡。
-> UI 不实现租约，也不调用 5578/5556。
+一句话：UI 继续只调 `71:5555` 三个业务接口，租约/排队/加载/卸载由 OCR 域内部完成；
+UI 不接 Agent、不碰 `127.0.0.1:5557` 控制口、不持有控制口令牌。
 
-### 8.1 我们的现状
-
-PaddleOCR UI 是 MinerU / PP-OCRv6 的**直接调用方**，不是 Aster 域服务：
-
-| 项 | 当前值 |
-|---|---|
-| MinerU 地址 | `MINERU_SERVICE_URL=http://192.168.0.71:5555` |
-| MinerU 调用链 | `POST /api/upload_with_progress` → 轮询 `GET /api/task/{id}` → `GET /api/download_zip` |
-| 默认引擎 | `mineru`（前端默认、任务引擎默认） |
-| PP-OCRv6 地址 | `PPOCRV6_SERVICE_URL=http://192.168.0.71:5561`，`engine=ppocrv6` |
-| 超时 | 上传 600s、轮询 1800s、轮询间隔 3s、单次查询 15s |
-| 队列 | 自有 PriorityQueue（管理员 2 / API 1 / 用户 0）+ PDF 信号量 2 |
-| Aster 感知 | **无**；不调用 5578、不调用 5556、不持有租约 |
-
-我们和 Aster 文档里的“客户端 → 中心 → OCR 域 → queue_sched → acquire”不是同一条路径；当前 UI 的 MinerU 请求完全绕过中心。
-
-### 8.2 我们的需求
-
-| 编号 | 需求 | 说明 |
-|---|---|---|
-| R1 | UI 继续直连 5555，OCR 域内部申请租约 | 5555 仍是 UI 的唯一入口；请求到达后由 OCR 域 `acquire`；有租约→`load`→处理；无租约→请求排队等待。UI 不改调用链，只感知 `waiting/queued` |
-| R2 | 无租约时必须等待，不得自动 load 抢卡 | 覆盖 7.4 #4 的“首个请求自动 load”：直连 5555 在未获得租约时不得直接加载模型；必须先 acquire，拿到租约后再 load。无卡时请求保持 waiting，不返回 409/503 让 UI 失败 |
-| R3 | 任务期间不得 unload | 我们的任务可能持续几分钟；`active_requests>0` 或本任务未完成时不能卸载。`ocr_idle_ttl_s=300` 只能对真正空闲生效 |
-| R4 | 队列/优先级映射 | UI 有管理员/API/用户三级优先级。OCR 域 queue_sched 是否接受 priority 字段？如果不接受，请明确统一按 FCFS；UI 会按协议展示排队状态 |
-| R5 | 等待/超时对齐 | UI 轮询超时 1800s。OCR 域在等租约时应暴露 `waiting/queued` 状态，并保持任务可用；如果等待可能超过 1800s，请给出队列超时/续期策略，避免 UI 误判失败。请明确 `/api/task/{id}` 在 waiting 状态下的返回 |
-| R6 | 排队/加载进度 | 需要能看到 `waiting / loading / processing` 及队列位置；否则 UI 进度条会长期停在 10% |
-| R7 | 结果下载 | `/api/download_zip`（或等价接口）必须保留；结果目录结构（md/layout.pdf/origin.pdf/json/images）不要变 |
-| R8 | API 认证 | 如果 OCR 域 API 需要 token，请给出 header 名和值；UI 存 `.env`。**不要**把 Agent 控制口 5556 的 token 给 UI，UI 不访问 5556 |
-| R9 | PP-OCRv6 去留 | `5561` 是另一套 OCR。请明确它是否属于 OCR 域：如果保留，OCR unload 后它是否还占卡？如果它也属于 OCR，是否需要同样的 unload/load？UI 的 `engine=ppocrv6` 走哪条路径？ |
-| R10 | 版本兼容 | MinerU 3.4.5 → 4.x 时，`upload_with_progress / task / download_zip` 是否保持？如需变更，请给字段映射 |
-| R11 | 只读状态 | 希望有一个不需要 Agent token 的只读状态接口（loaded/unloaded/queued），供 UI 展示“OCR 域空闲/等待调度” |
-| R12 | 失败语义 | unload/load 失败、控制口不可达、令牌错误时，OCR 域 API 返回什么？UI 需要明确错误码来决定任务失败还是重试 |
-
-### 8.3 我们希望的接入方式（请 Aster 选一个）
-
-| 方案 | 做法 | UI 改动 | 评价 |
-|---|---|---|---|
-| **A（采用）** | UI 继续直连 5555；OCR 域在 5555 入口内部完成 queue/acquire/load/unload | 基本不改；如需只改等待状态展示/超时 | 与用户确认一致；需要 OCR 域把 5555 接到中心租约 |
-| B | UI 作为租约客户端：提交前 `POST /api/cluster/acquire`，结束后 `release`，仍直连 5555 | 需要实现租约客户端 | 不采用；依赖跨机租约和 server token，耦合高 |
-| C | 5555 永远在线，不 unload | 无 | 不采用；无法把卡让给 IMG/TTS/ASR，和 Aster 目标冲突 |
-
-**已确认按方案 A**：UI 不实现租约；5555 请求由 OCR 域负责申请和等待。请 Aster 确认 5555 入口的 acquire 由哪一层执行（MinerU 容器内 / 节点 OCR 域服务 / Agent）。
-
-### 8.4 给 Aster / MinerU 的问题（❓）
-
-1. ❓ **5555 入口的租约**：5555 请求到达且无卡时，OCR 域是否先 acquire 并让请求 waiting？请给 `/api/task/{id}` 的 waiting 返回格式、队列位置，并确认“无租约不得 load”。
-2. ❓ **5555 与中心的连接**：5555 入口由谁负责 acquire（MinerU 容器内 / 节点 OCR 域服务 / Agent）？跨机租约 `srv-71` 和 token 何时可用？
-3. ❓ **跨机租约**：`srv-71` 的跨机租约何时启用？71 的 server/agent token 如何发放？目前文档写的是 `跨机租约 ❌ 未启用`。
-4. ❓ **优先级**：OCR 域 queue_sched 是否接受 UI 的 priority（2/1/0）？如果不接受，是否统一 FCFS？
-5. ❓ **等待超时**：队列等待上限多少？UI 轮询 1800s；如果等待可能超过，请提供续期/心跳或 `202 waiting` 语义，避免 UI 超时。
-6. ❓ **PP-OCRv6**：5561 是否纳入 OCR 域？如果不纳入，OCR unload 后它是否继续占用显存？`engine=ppocrv6` 的请求走 5555 还是 5561？
-7. ❓ **结果下载**：`/api/download_zip` 是否保持不变？如果改走 OCR 域 API，ZIP 内容和目录结构是否一致？
-8. ❓ **MinerU 版本**：3.4.5 → 4.x 时，现有三个端点是否兼容？`MINERU_VIRTUAL_VRAM_SIZE` 的重校准由谁负责？
-9. ❓ **HPS on .70 GPU0**：我们另一条线计划在 .70 GPU0 恢复 HPS。Aster 文档写 `.70` GPU0/1 是受管池；HPS 是注册成 Aster 的域，还是必须移出受管池？如果作为非受管常驻进程，Aster 是否会把 IMG/TTS 调度到 GPU0？
-10. ❓ **只读状态**：能否提供无需 Agent token 的 OCR 域状态接口，供 UI 展示 loaded/unloaded/queued？
-11. ❓ **失败处理**：unload/load 失败、控制口不可达、令牌错误时，UI 应把任务标记失败还是重试？请给错误码。
-
-### 8.5 我们的验收标准
-
-- [ ] UI 的 `engine=mineru` 任务继续通过 5555 提交，OCR 域内部申请租约；有卡加载、无卡等待；
-- [ ] 无租约时 5555 不会自动加载抢卡；请求保持 waiting，不返回 409/503 让 UI 失败；
-- [ ] 等待租约时，UI 能识别 `waiting/queued`，不会误判失败；
-- [ ] 任务处理中不会被 unload；`active_requests>0` 时 unload 返回 busy 或被拒绝；
-- [ ] OCR 域空闲时，IMG/TTS/ASR 能拿到卡；MinerU 再次需要时能 load 成功；
-- [ ] PP-OCRv6 的去留和路由有明确结论；
-- [ ] .70 GPU0 的 HPS 归属有明确结论；
-- [ ] 08 的 PaddleOCR UI 只通过 `71:5555` 调用 MinerU，不新增 `127.0.0.1` 控制口；MinerU 5556 由 71 Agent 本地控制；
-- [ ] 过渡期内 5555 现有客户端不受影响，UI 可回滚到直连 5555。
-
-### 8.6 我们的边界
-
-- 不实现 Aster Agent、不实现 5556 控制口、不调用 5578；
-- 不新增 08 的 127.0.0.1 控制口；UI 继续直连 5555，只按需改等待状态展示/超时；
-- 不改 MinerU 容器/镜像；
-- 不擅自决定 PP-OCRv6、HPS 的 GPU 归属，等待 Aster/MinerU 答复。
-
-### 8.7 08 与 71 的关系（修正：不要 127.0.0.1 UI 控制口）
-
-> 用户 2026-12-11 修正：08 的 PaddleOCR UI **不控制** 71 的 MinerU 容器，也**不新增** `127.0.0.1` 控制口。UI 在 08，Agent 在 71/70；08 只通过 `71:5555` 调 MinerU。
-
-| 路径 | 说明 |
-|---|---|
-| 08 PaddleOCR UI → `71:5555` | 业务调用：`upload_with_progress` / `task/{id}` / `download_zip`；只调业务 API，不做控制 |
-| 71 Agent (5578) → `127.0.0.1:5556` | MinerU 本地控制：health / unload / load；只在本机 |
-| 70 Agent (5578) → `127.0.0.1:5558` | HPS 本地控制（如果 HPS 纳入 Aster）；只在本机 |
-| 08 UI → 5578 / 5556 | **不调用** |
-
-- 08 没有 Agent，也不需要 127 控制口；上一版说的 UI `5557` **作废**。
-- Aster 要卸 MinerU 时：中心 → 71 Agent → `127.0.0.1:5556` unload；08 的 5555 请求按约定在 OCR 域排队等待。
-- 如果以后确实要让 Aster 控制 UI 的 drain，只能另议一个 **非 127.0.0.1、带 token 的 08 端接口**；当前不要求，也不在本次范围。
-
-请 Aster 确认：
-1. ❓ MinerU `5556` 由 71 Agent 本地调用，08 不参与控制；
-2. ❓ 如果 HPS 纳入 Aster，70 Agent 是否可用 `127.0.0.1:5558`，复用 MinerU 契约；
-3. ❓ 08 的 5555 请求在无卡时由 MinerU/OCR 域排队等待，不要求 08 自建控制口。
-
-> 请 Aster/MinerU 按 R1~R12、Q1~Q11、8.7 的 3 个 ❓ 逐项答复。已确认：UI 继续直连 5555，OCR 域内部申请调度；有卡加载，无卡等待。方案 A 为采用方案。
