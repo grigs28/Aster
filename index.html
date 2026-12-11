@@ -1063,7 +1063,14 @@ client = httpx.Client(verify="imagehub.crt")</pre>
   <div class="panel" id="srvLocalPanel">
     <div class="row" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
       <h2 style="margin:0">本机 · 域与 GPU 调度</h2>
-      <span class="sub">原「管理 → GPU 调度 / 模型运行配置」已移到此处</span>
+      <span class="sub">当前显示：<b id="srvDomView">全部</b></span>
+      <button class="mini" onclick="srvShowLocalDomain(null)">全部</button>
+      <span id="srvDomSwitchWrap" style="display:none;align-items:center;gap:6px">
+        <label class="small" style="flex-direction:row;align-items:center;gap:6px;cursor:pointer">
+          <input type="checkbox" id="srvDomSwitch" onchange="srvDomainSwitch(this)"> 调度此域
+        </label>
+      </span>
+      <span class="sub">点服务器卡片上的域徽章可只看该域</span>
     </div>
     <div class="row" style="margin-top:16px;display:flex;align-items:center;gap:10px;flex-wrap:wrap">
       <b style="font-size:16px">GPU 调度</b>
@@ -2161,8 +2168,42 @@ async function loadServers(){
 function srvDomChips(s){
   return ["IMG","VID","TTS","ASR"].map(k => {
     const en = !!(((s.domains||{})[k]||{}).enabled);
-    return `<span class="mini ${en?'on':''}" style="cursor:pointer;margin-right:4px" onclick="srvToggleDomain('${s.id}','${k}',${!en})" title="点击${en?'关闭':'启用'}该域">${k}${en?'':'·关'}</span>`;
+    return `<button class="mini ${en?'on':''}" style="margin-right:6px" onclick="srvOpenDomain('${s.id}','${k}')" title="查看/编辑该节点的 ${k} GPU 调度">${k} <span style="opacity:.85">${en?'●':'○'}</span></button>`;
   }).join("");
+}
+function srvShowLocalDomain(k){
+  const panel = document.getElementById("srvLocalPanel");
+  if(!panel) return;
+  panel.style.display = "";
+  document.querySelectorAll("#modelTable tbody tr").forEach(tr => {
+    const dom = tr.dataset.domain;
+    tr.style.display = (!k || !dom || dom === k) ? "" : "none";
+  });
+  document.querySelectorAll("#gpuSchedBody tr").forEach(tr => {
+    const td = tr.querySelector("td");
+    const txt = (td ? td.textContent : "").trim().toUpperCase();
+    tr.style.display = (!k || !txt || txt.startsWith(k)) ? "" : "none";
+  });
+  const lab = document.getElementById("srvDomView"); if(lab) lab.textContent = k || "全部";
+  const wrap = document.getElementById("srvDomSwitchWrap");
+  if(wrap) wrap.style.display = k ? "flex" : "none";
+  const cb = document.getElementById("srvDomSwitch");
+  const local = (SRV_CACHE || []).find(x => x.id === "local");
+  const en = !!((((local && local.domains) || {})[k] || {}).enabled);
+  if(cb){ cb.checked = en; cb.dataset.domain = k || ""; }
+  panel.scrollIntoView({behavior:"smooth", block:"start"});
+}
+function srvOpenDomain(id, k){
+  if(id !== "local"){
+    showToast("远程节点的 GPU 调度需 Agent 接入后显示（阶段 1）", "err");
+    return;
+  }
+  srvShowLocalDomain(k);
+}
+function srvDomainSwitch(cb){
+  const k = cb.dataset.domain;
+  if(!k) return;
+  srvToggleDomain("local", k, cb.checked);
 }
 function srvRender(list){
   const box = document.getElementById("srvList");
@@ -2191,8 +2232,8 @@ function srvRender(list){
     return `<div class="card" style="margin-bottom:10px">
       <div class="cardhead">
         <span style="width:10px;height:10px;border-radius:50%;background:${dot};display:inline-block"></span>
-        <div><b>${esc(s.label || s.id)}</b>
-          <span class="note">${s.address ? esc(s.address) : ""}${s.online ? "" : (s.address ? " · " : "") + "离线"}${s.drain ? " · drain" : ""}</span>
+        <div><b>${esc(s.label || s.id)}</b>${s.address ? `<span style="color:inherit;margin-left:10px">${esc(s.address)}</span>` : ""}
+          <span class="note">${s.online ? "" : " · 离线"}${s.drain ? " · drain" : ""}</span>
         </div>
         <span style="margin-left:auto;display:flex;gap:6px">${actions}</span>
       </div>
@@ -2490,7 +2531,7 @@ function renderModelTable(d){
   for(const [m, name, need, tip] of imgRows){
     const cfg = im[m] || {};
     if(need === 0){
-      html += `<tr data-grp="img" data-model="${m}" style="border-top:1px solid #2d3445">
+      html += `<tr data-domain="IMG" data-grp="img" data-model="${m}" style="border-top:1px solid #2d3445">
         <td style="text-align:center"><input type="checkbox" class="mEn" data-grp="img" data-model="${m}" ${(d.model_enabled || {})[m] !== false ? "checked" : ""}></td>
         <td style="padding:6px 10px">${name}</td>
         <td colspan="${gpuIdxs.length}" style="text-align:center;color:var(--muted)">ComfyUI 托管</td>
@@ -2503,7 +2544,7 @@ function renderModelTable(d){
     }
     const sel = (cfg.gpus && cfg.gpus.length) ? cfg.gpus.map(Number) : (need === 2 ? [0,1] : [0]);
     const conc = parseInt(mc[m]) || 1;
-    html += `<tr data-grp="img" data-model="${m}" style="border-top:1px solid #2d3445">
+    html += `<tr data-domain="IMG" data-grp="img" data-model="${m}" style="border-top:1px solid #2d3445">
       <td style="text-align:center"><input type="checkbox" class="mEn" data-grp="img" data-model="${m}" ${(d.model_enabled || {})[m] !== false ? "checked" : ""}></td>
       <td style="padding:6px 10px">${name}<input type="hidden" class="mConc" value="${conc}"></td>${gpuCells("img", m, sel)}
       <td style="text-align:center"><input type="number" class="mCards" min="1" max="${gpuIdxs.length}" value="${need}" style="width:52px"></td>
@@ -2516,7 +2557,7 @@ function renderModelTable(d){
   }
   html += `<tr><td colspan="${gpuIdxs.length + 9}" style="border-top:2px solid #3a4560;padding:0"></td></tr>`;
   // ===== VID 运行（Docker 视频引擎）=====
-  html += `<tr style="background:#1a2233"><td colspan="${gpuIdxs.length + 9}" style="padding:6px 10px;font-weight:600">VID 运行
+  html += `<tr data-domain="VID" style="background:#1a2233"><td colspan="${gpuIdxs.length + 9}" style="padding:6px 10px;font-weight:600">VID 运行
     <span data-tip="视频引擎的 GPU 由这里决定，保存后下次启动容器生效。Tela 可开 1 或 2 个实例（每实例独占一张卡）；Raylight 双卡单实例必须选正好 2 张。两者 worker 固定 1：Raylight 一个进程同时占两张卡。与 IMG/TTS/ASR 四类互斥。" style="font-weight:400;color:#a9b3c6;font-size:13px;margin-left:8px;cursor:help">ⓘ 说明</span>
     <span style="float:right;font-weight:400;color:#a9b3c6;font-size:13px">
       Tela 实例：
@@ -2532,7 +2573,7 @@ function renderModelTable(d){
   for(const [m, name, need, tip] of vidRows){
     const cfg = im[m] || {};
     const sel = (cfg.gpus && cfg.gpus.length) ? cfg.gpus.map(Number) : (need === 2 ? [0,1] : [1]);
-    html += `<tr data-grp="img" data-vid="1" data-model="${m}" style="border-top:1px solid #2d3445">
+    html += `<tr data-domain="VID" data-grp="img" data-vid="1" data-model="${m}" style="border-top:1px solid #2d3445">
       <td style="text-align:center"><input type="checkbox" class="mEn" data-grp="img" data-model="${m}" ${(d.model_enabled || {})[m] !== false ? "checked" : ""}></td>
       <td style="padding:6px 10px">${name}<span style="margin-left:6px;padding:0 4px;border:1px solid #2f6f78;border-radius:3px;color:#7dd3fc;font-size:10px;font-weight:600;line-height:15px;vertical-align:1px">VID</span><input type="hidden" class="mConc" value="1"></td>
       ${gpuCellsVid(m, sel, need)}
@@ -2548,7 +2589,7 @@ function renderModelTable(d){
       <td style="text-align:center"><span data-tip="${tip}" style="color:#a9b3c6">ⓘ</span></td></tr>`;
   }
   html += `<tr><td colspan="${gpuIdxs.length + 9}" style="border-top:2px solid #3a4560;padding:0"></td></tr>`;
-  html += `<tr style="background:#1a2233"><td colspan="${gpuIdxs.length + 9}" style="padding:6px 10px;font-weight:600">TTS 运行
+  html += `<tr data-domain="TTS" style="background:#1a2233"><td colspan="${gpuIdxs.length + 9}" style="padding:6px 10px;font-weight:600">TTS 运行
     <span data-tip="worker 数＝每卡 worker 数；并发＝勾选卡数 × worker 数。卡数固定 1；audio.cpp 系列 worker 固定 1、不可调，其它模型可调（上限见各行）。勾选的卡只在该模型加载时生效，同一时间只加载一个 TTS 模型；TTS 与图像互斥。Breeze TTS 2.0 权重为非商用许可，仅限研究/非商用。带「拼」徽章的模型支持直接读拼音：IndexTTS-2.5 &lt;字|PINYIN&gt;、IndexTTS-2 大写 token、MOSS15 小写带调、Fish S2 Pro 音素标签、VoxCPM2 {拼音}；其它模型请用同音字 tts_text" style="font-weight:400;color:#a9b3c6;font-size:13px;margin-left:8px;cursor:help">ⓘ 说明</span></td></tr>`;
   for(const [m, name, tip, canD, sr] of ttsRows){
     if(m === "qwen3-tts"){
@@ -2557,7 +2598,7 @@ function renderModelTable(d){
         ? qcfg.gpus.map(Number)
         : Object.keys(gw).map(Number).filter(g => (parseInt(gw[g]) || 0) > 0);
       const qk = 1;                       // 每卡 worker 数：单卡 18G，固定 1
-      html += `<tr data-grp="tts" data-model="${m}" style="border-top:1px solid #2d3445">
+      html += `<tr data-domain="TTS" data-grp="tts" data-model="${m}" style="border-top:1px solid #2d3445">
         <td style="text-align:center"><input type="checkbox" class="mEn" data-grp="tts" data-model="${m}" ${(qcfg.gpus || []).length || Object.keys(gw).length ? "checked" : ""}></td>
         <td style="padding:6px 10px">${name}${srBadge(sr)}${pronBadge(m)}</td>${gpuCells("tts", m, sel)}
         <td style="text-align:center;color:var(--muted)" title="TTS 卡数固定 1">1</td>
@@ -2576,7 +2617,7 @@ function renderModelTable(d){
       k = k > 0 ? k : 1;
       k = locked ? 1 : Math.max(1, Math.min(cap, k));
       const total = sel.length * k;
-      html += `<tr data-grp="tts" data-model="${m}" style="border-top:1px solid #2d3445">
+      html += `<tr data-domain="TTS" data-grp="tts" data-model="${m}" style="border-top:1px solid #2d3445">
         <td style="text-align:center"><input type="checkbox" class="mEn" data-grp="tts" data-model="${m}" ${(cfg.gpus || []).length > 0 ? "checked" : ""}></td>
         <td style="padding:6px 10px">${name}${srBadge(sr)}${pronBadge(m)}</td>${gpuCells("tts", m, sel)}
         <td style="text-align:center;color:var(--muted)" title="TTS 卡数固定 1">1</td>
@@ -2589,7 +2630,7 @@ function renderModelTable(d){
     }
   }
   html += `<tr><td colspan="${gpuIdxs.length + 9}" style="border-top:2px solid #3a4560;padding:0"></td></tr>`;
-  html += `<tr style="background:#1a2233"><td colspan="${gpuIdxs.length + 9}" style="padding:6px 10px;font-weight:600">ASR 运行
+  html += `<tr data-domain="ASR" style="background:#1a2233"><td colspan="${gpuIdxs.length + 9}" style="padding:6px 10px;font-weight:600">ASR 运行
     <span data-tip="worker 数＝每卡 worker 数；并发＝勾选卡数 × worker 数。卡数固定 1。ASR 同类一次只驻留一个模型；ASR 与 TTS/IMG 互斥，切换前必须等在途任务完成，再卸载。ASR 空闲超过设置的 TTL 会自动卸载给其它类让路。" style="font-weight:400;color:#a9b3c6;font-size:13px;margin-left:8px;cursor:help">ⓘ 说明</span></td></tr>`;
   for(const [m, name, tip, available] of asrRows){
     const cfg = am[m] || {};
@@ -2599,7 +2640,7 @@ function renderModelTable(d){
     k = k > 0 ? k : 1;
     k = Math.max(1, Math.min(cap, k));
     const total = sel.length * k;
-    html += `<tr data-grp="asr" data-model="${m}" style="border-top:1px solid #2d3445${available ? "" : ";opacity:.72"}">
+    html += `<tr data-domain="ASR" data-grp="asr" data-model="${m}" style="border-top:1px solid #2d3445${available ? "" : ";opacity:.72"}">
       <td style="text-align:center"><input type="checkbox" class="mEn" data-grp="asr" data-model="${m}" ${(cfg.gpus || []).length > 0 ? "checked" : ""}></td>
       <td style="padding:6px 10px">${name}${asrBadge}${available ? "" : '<span style="margin-left:6px;color:var(--muted);font-size:12px">待接入</span>'}</td>${gpuCells("asr", m, sel)}
       <td style="text-align:center;color:var(--muted)" title="ASR 卡数固定 1">1</td>
