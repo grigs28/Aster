@@ -1,5 +1,9 @@
 ImageHub
 
+2026-12-11  v0.29.94 中心转发鉴权：
+- 转发前在中心校验会话/API Key（body apikey、Bearer、query apikey）；
+- 仅 /api/status|models|queue|gpu|history、/image、/thumb 的 GET 允许匿名；
+  其余转发请求未认证返回 401，避免中心成为匿名替身。
 2026-12-11  v0.29.93 中心转发修复（agent 0.3.4）：
 - 节点 BFF 5569 是 HTTPS：清单增加 proxy_tls_ports=[5569]，Agent 代理对回环 HTTPS 使用免校验上下文；
 - 修复中心 → Agent → 节点域 API 转发时报 “Remote end closed connection”。

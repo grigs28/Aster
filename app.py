@@ -55,7 +55,7 @@ from starlette.concurrency import run_in_threadpool
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.29.93"        # ImageHub 版本号（1.29.10：版本提醒修复）
+APP_VERSION = "0.29.94"        # ImageHub 版本号（1.29.10：版本提醒修复）
 APP_BUILD = "2026-12-11"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -756,6 +756,40 @@ _FORWARD_PREFIXES = (
 )
 
 app = FastAPI(title="ImageHub")
+_FORWARD_READ_ONLY = ("/api/status", "/api/models", "/api/queue", "/api/gpu",
+                      "/api/history", "/image/", "/thumb/")
+
+
+def _forward_is_read_only(path, method):
+    if method not in ("GET", "HEAD"):
+        return False
+    return any(path == p or path.startswith(p.rstrip("/") + "/")
+               or (p.endswith("/") and path.startswith(p))
+               for p in _FORWARD_READ_ONLY)
+
+
+def _forward_auth_ok(request, body):
+    # 中心侧先鉴权，避免成为匿名请求的“替身”
+    if request.session.get("user"):
+        return True
+    if _api_key_user(request):
+        return True
+    q = request.query_params.get("apikey")
+    if q:
+        ok, _ = _key_valid(q)
+        if ok:
+            return True
+    try:
+        d = json.loads(body or b"{}")
+    except Exception:
+        d = {}
+    if isinstance(d, dict) and d.get("apikey"):
+        ok, _ = _key_valid(str(d["apikey"]))
+        if ok:
+            return True
+    return False
+
+
 @app.middleware("http")
 async def _center_forward(request: Request, call_next):
     if APP_ROLE != "center" or not DOMAIN_URL:
@@ -766,6 +800,9 @@ async def _center_forward(request: Request, call_next):
                for p in _FORWARD_PREFIXES):
         return await call_next(request)
     body = await request.body()
+    if (not _forward_is_read_only(path, request.method)
+            and not _forward_auth_ok(request, body)):
+        return JSONResponse({"error": "需要登录或 API Key"}, status_code=401)
     headers = {}
     for k, v in request.headers.items():
         if k.lower() in ("host", "content-length", "connection",
