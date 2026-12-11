@@ -166,6 +166,49 @@ UI 的 `vl16` 是 HPS API：
 
 > 不要用抓包判断 vl16：当前 `OCR_SERVICE_URL` 指向 `.70:5564`（HPS 已停），不在 71 的抓包范围内；vl16 的契约以 `ocr_client.py` 为准。
 
+### 5.2.1 多页 PDF 的页数上限与超时（必须写进部署配置）
+
+**输入形态**
+
+- `/layout-parsing` 一次请求只接受**一个文件**；
+- 该文件可以是**多页 PDF**（`fileType=0`），服务端按页处理，返回 `layoutParsingResults` 按页展开；
+- **不支持**一次请求传多张独立图片；多图靠并发请求 + Triton 动态批处理。
+
+**页数上限**
+
+- 当前 70 HPS 的 `pipeline_config.yaml` 已配置：
+  ```yaml
+  Serving:
+    extra:
+      max_num_input_imgs: null
+  ```
+  `null` = 不限制页数；
+- PaddleOCR-VL / PaddleX 新版本默认可能只处理前 **10 页或 100 页**；
+- **VL-1.8 部署必须显式设置 `Serving.extra.max_num_input_imgs: null`（或 ≥ 实际页数）**，
+  否则 195 页招标文件会被截断。
+
+**超时**
+
+- UI `recognize_pdf` 的超时：
+  ```python
+  timeout = max(300, (num_pages or 50) * ocr_pdf_page_timeout + 60)
+  if high_precision: timeout = int(timeout * 1.5)
+  ```
+  默认 `ocr_pdf_page_timeout=30`：
+  - 195 页未传 `num_pages` 时约 **1560s**（高精度 **2340s**）；
+  - 如果调用方传入 195 页，则约 **5910s**（高精度 **8865s**）；
+- UI 当前调用 `recognize_pdf` 时没有传 `num_pages`，按 50 页估算；建议 `task_engine`
+  先用 pypdf 读取实际页数并传入，让超时按 195 页计算。
+- 当前 70 HPS 的 `HPS_INFERENCE_TIMEOUT=600`，长 PDF 可能在 UI 之前先超时；
+- **VL-1.8 部署必须把服务/网关超时调到 ≥ UI 超时**（建议 ≥ 3600s，或按 195 页实测值）；
+- **5562 网关不得设置比 UI 更短的超时**；等租约/加载 VL 的时间要单独计入，或先返回 `task_id/queued`。
+
+**验收**
+
+- 195 页 PDF 全量返回，不能被 `max_num_input_imgs` 截断；
+- 服务端/网关不能先于 UI 超时；
+- 多页 PDF 的 `restructurePages` / `mergeTables` / `relevelTitles` 仍然生效。
+
 ### 5.3 UI 地址是两条，不是一条
 
 要让我们一个网关同时服务 VL 和 PP-OCRv6，UI 需要改 **两个地址**：
@@ -253,6 +296,8 @@ UI 的 `vl16` 是 HPS API：
 ## 八、风险
 
 - **VL 17G、加载几十秒**：UI 上传/轮询超时要覆盖；网关先返回 task_id 更稳。
+- **VL 页数上限/超时**：默认可能只处理前 10/100 页；必须设 `max_num_input_imgs: null`。
+  当前 HPS 超时 600s 可能先于 UI 超时，VL-1.8 要调大。
 - **VL API 兼容性未知**：PaddleX VL 与 UI 的 HPS `/layout-parsing` 可能不一致，必须先 PoC。
 - **跨机租约未启用**：网关拿不到租约则整个方案无法运行。
 - **网关 SPOF**：0 GPU 网关挂了，VL/v6 都不可用。
@@ -269,5 +314,7 @@ UI 的 `vl16` 是 HPS API：
 - [ ] MinerU 和我们的网关互不调用 control；MinerU 需要卡时自己向 Aster 申请并等待；
 - [ ] `PPOCRV6_SERVICE_URL` 已切到 5562，旧 5561 已停；
 - [ ] VL 的 `/layout-parsing` 兼容性或网关翻译已验证；
+- [ ] `max_num_input_imgs: null` 已配置，195 页 PDF 不被截断；
+- [ ] 服务端/网关超时 ≥ UI `recognize_pdf` 超时（195 页约 1560s/2340s），不会先于 UI 超时；
 - [ ] 上传/排队/加载超时与 UI 600s/1800s 对齐；
 - [ ] 回滚：`OCR_SERVICE_URL`/`PPOCRV6_SERVICE_URL` 改回旧地址，启动旧容器，UI 无感。
