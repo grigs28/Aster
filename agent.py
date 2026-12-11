@@ -34,7 +34,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlsplit
 
-AGENT_VERSION = "0.6.4"
+AGENT_VERSION = "0.6.5"
 SCHEMA_VERSION = 2
 TOKEN = os.environ.get("IMAGEHUB_AGENT_TOKEN", "").strip()
 NODE_TOKEN = os.environ.get("IMAGEHUB_NODE_TOKEN", "").strip()
@@ -54,6 +54,9 @@ _tickets_lock = threading.Lock()
 MANAGED_GPUS = os.environ.get("IMAGEHUB_AGENT_GPUS", "0,1")
 MANIFEST_PATH = os.environ.get("IMAGEHUB_AGENT_MANIFEST",
                                "/etc/imagehub/agent_services.json")
+MANIFEST_TS_PATH = MANIFEST_PATH + ".ts"
+# 服务清单决定 Agent（root）执行哪些 cmd，必须与代码更新同等级：离线签名
+_MANIFEST_SIG_FIELDS = ("alg", "ts", "sha256", "sig_rsa")
 PID_DIR = os.environ.get("IMAGEHUB_AGENT_PID_DIR", "/run/imagehub-agent")
 LOG_DIR = os.environ.get("IMAGEHUB_AGENT_LOG_DIR", "/var/log")
 MAX_BODY = 64 * 1024
@@ -765,8 +768,7 @@ def _ver_tuple(v):
     return tuple(parts[:3])
 
 
-def _verify_rsa(canonical, sig_b64):
-    pub = "/etc/imagehub/agent-sign.pub"
+def _verify_rsa(canonical, sig_b64, pub="/etc/imagehub/agent-sign.pub"):
     if not os.path.isfile(pub):
         return False
     try:
@@ -797,29 +799,141 @@ def _verify_rsa(canonical, sig_b64):
                     pass
 
 
+def _canon_json(d):
+    return json.dumps(d, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=False).encode("utf-8")
+
+
+def _valid_manifest(m):
+    """清单结构校验（在签名校验之后再做一次，防止签出畸形内容）。"""
+    svcs = m.get("services")
+    if not isinstance(svcs, dict) or not 0 < len(svcs) <= 128:
+        return False
+    for name, s in svcs.items():
+        if not isinstance(name, str) or not re.fullmatch(
+                r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", name):
+            return False
+        if not isinstance(s, dict) or set(s) - {
+                "port", "cwd", "app", "cmd", "env", "container",
+                "health_path", "api", "timeout"}:
+            return False
+        port = s.get("port", 0)
+        if not isinstance(port, int) or isinstance(port, bool) \
+                or not 0 <= port <= 65535:
+            return False
+        cmd = s.get("cmd") or []
+        if not isinstance(cmd, list) or len(cmd) > 32:
+            return False
+        for x in cmd:
+            if not isinstance(x, str) or not x or len(x) > 4096 \
+                    or "\x00" in x:
+                return False
+        env = s.get("env") or {}
+        if not isinstance(env, dict) or len(env) > 64:
+            return False
+        for k, v in env.items():
+            if not isinstance(k, str) or not re.fullmatch(
+                    r"[A-Z_][A-Z0-9_]{0,63}", k):
+                return False
+            if not isinstance(v, str) or len(v) > 4096 or "\x00" in v:
+                return False
+        for f in ("cwd", "app", "container", "health_path", "api"):
+            v = s.get(f) or ""
+            if not isinstance(v, str) or len(v) > 4096 or "\x00" in v:
+                return False
+        to = s.get("timeout", 0)
+        if not isinstance(to, int) or isinstance(to, bool) \
+                or not 0 <= to <= 86400:
+            return False
+    for f in ("proxy_ports", "proxy_tls_ports", "proxy_node_ports"):
+        v = m.get(f, [])
+        if not isinstance(v, list) or len(v) > 256:
+            return False
+        for p in v:
+            if not isinstance(p, int) or isinstance(p, bool) \
+                    or not 0 < p < 65536:
+                return False
+    return True
+
+
+def _verify_manifest(data):
+    """校验服务清单的离线签名；返回 (body, ts) 或 None。"""
+    try:
+        d = json.loads(data.decode("utf-8"))
+    except Exception:
+        return None
+    if not isinstance(d, dict):
+        return None
+    sha = str(d.get("sha256") or "")
+    ts = str(d.get("ts") or "")
+    sig = str(d.get("sig_rsa") or "")
+    if str(d.get("alg") or "") != "rsa-sha256":
+        return None
+    if not re.fullmatch(r"[0-9a-f]{64}", sha) or not ts.isdigit() or not sig:
+        return None
+    body = {k: v for k, v in d.items() if k not in _MANIFEST_SIG_FIELDS}
+    if not hmac.compare_digest(
+            hashlib.sha256(_canon_json(body)).hexdigest(), sha):
+        return None
+    if not _verify_rsa(f"services-manifest|{ts}|{sha}", sig):
+        return None
+    if not _valid_manifest(body):
+        return None
+    return body, int(ts)
+
+
+def _manifest_ts_get():
+    try:
+        with open(MANIFEST_TS_PATH, "r", encoding="utf-8") as f:
+            return int(f.read().strip() or 0)
+    except Exception:
+        return 0
+
+
+def _manifest_ts_set(ts):
+    tmp = MANIFEST_TS_PATH + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(str(int(ts)))
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, MANIFEST_TS_PATH)
+
+
 def _refresh_manifest():
-    """从中心拉最新服务清单，原子替换（Agent 以 root 运行，中心 TLS+token 信任）。"""
-    if not AGENT_CENTER or not TOKEN:
+    """从中心拉服务清单：离线签名 + 防回滚校验通过才落盘。
+
+    该清单决定 Agent（root）能执行哪些 cmd，因此与 agent.py 更新同等级：
+    没有签名、签名不匹配或时间戳回退的清单一律丢弃（fail-closed）。
+    """
+    if not (AUTO_UPDATE and AGENT_CENTER and TOKEN):
         return False
     try:
         data = _agent_http("/api/cluster/agent/services.json", limit=1024 * 1024)
-        d = json.loads(data.decode())
-        if not isinstance(d, dict) or not isinstance(d.get("services"), dict):
+        got = _verify_manifest(data)
+        if not got:
+            return False
+        body, ts = got
+        if ts < _manifest_ts_get():
             return False
         tmp = MANIFEST_PATH + ".tmp"
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "wb") as f:
-            f.write(data)
+            f.write(_canon_json(body))
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, MANIFEST_PATH)
+        try:
+            _manifest_ts_set(ts)
+        except Exception:
+            pass
         return True
     except Exception:
         return False
 
 
 def _manifest_loop():
-    if not (AGENT_CENTER and TOKEN):
+    if not (AUTO_UPDATE and AGENT_CENTER and TOKEN):
         return
     time.sleep(30)
     while True:
@@ -1475,7 +1589,7 @@ def main():
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=5578)
     args = ap.parse_args()
-    if AGENT_CENTER and TOKEN:
+    if AUTO_UPDATE and AGENT_CENTER and TOKEN:
         _refresh_manifest()
         threading.Thread(target=_manifest_loop, daemon=True,
                          name="agent-manifest").start()

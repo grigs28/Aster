@@ -1,5 +1,13 @@
 ImageHub
 
+2026-12-11  v0.36.4 服务清单离线签名 + OCR 控制口需求（agent 0.6.5）：
+- 安全修复：/api/cluster/agent/services.json 只发放发布时离线签名的 agent-services.json，
+  运行时不再动态生成未签名清单；Agent 校验 sha256、RSA 签名与时间戳（防回滚）后才落盘；
+- 服务清单刷新与自动更新同一开关（IMAGEHUB_AGENT_AUTO_UPDATE=1），AUTO_UPDATE=0 时
+  不再拉取远端清单（修复 opt-out 被绕过）；
+- 安装脚本：发布公钥改为必需；服务清单验签失败即拒绝安装；
+- 新增 docs/OCR-MinerU接入改造要求-2026-12-11.md：对外 5555 不变，新增 127.0.0.1
+  控制口与 /control/unload，由 MinerU 自己卸模型，Agent 不杀容器。
 2026-12-11  v0.36.3 Agent 服务清单自动刷新（agent 0.6.4）：
 - Agent 启动及每 5 分钟从中心拉取 /api/cluster/agent/services.json，原子替换本地清单；
 - 中心新增服务（如 OCR/MinerU）无需重装 Agent 即可生效。

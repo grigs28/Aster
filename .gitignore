@@ -11,3 +11,4 @@ tmp/
 # 本机 Claude 配置与运行时上传目录
 .claude/
 upload/
+run/

@@ -56,7 +56,7 @@ from starlette.concurrency import run_in_threadpool
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.36.3"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.36.4"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-11"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -6009,13 +6009,25 @@ def api_cluster_agent_release_pub():
 
 @app.get("/api/cluster/agent/services.json")
 def api_cluster_agent_services(request: Request):
-    """节点服务清单（Agent 执行白名单用，需 Agent token）。"""
+    """节点服务清单（已离线签名；Agent 启停白名单的唯一来源）。
+
+    只发放发布时签好的 agent-services.json，不在运行时动态生成未签名清单：
+    该文件决定 Agent（root）执行哪些 cmd，必须与 agent.py 同等级签名。
+    文件缺失时 fail-closed 返回 503（Agent 保留本地旧清单）。
+    """
     tok = (request.headers.get("x-agent-token")
            or request.headers.get("authorization", "").replace("Bearer ", "")
            or "").strip()
     if not _agent_token_ok(tok):
         raise HTTPException(401, "Agent token 无效")
-    return _agent_service_manifest()
+    path = os.environ.get("IMAGEHUB_AGENT_SERVICES",
+                          os.path.join(BASE_DIR, "agent-services.json"))
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except OSError:
+        raise HTTPException(503, "已签名的服务清单不存在，请随发布部署 agent-services.json")
+    return Response(content=data, media_type="application/json")
 
 
 @app.get("/api/cluster/agent/{name}")

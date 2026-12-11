@@ -127,33 +127,61 @@ check_root_dir "$DIR" || { echo "拒绝安装：$DIR 在安装过程中校验失
 rm -f "$DIR/agent.py"
 install -m 0755 -o root -g root "$TMP/agent.py" "$DIR/agent.py"
 
-# 服务清单：Agent 只按清单里的服务名执行启停（不下发任意命令）
 install -d -m 0700 -o root -g root /etc/imagehub
+
+# 发布公钥：Agent 自动更新与服务清单只认离线签名（缺失即 fail-closed）
+curl -fsSL --max-redirs 0 --cacert "$CA" \
+     "$CENTER/api/cluster/agent/release.pub" -o "$TMP/agent-sign.pub" || {
+  echo "未获取发布公钥（旧中心？），Agent 无法校验更新/服务清单，拒绝安装"; exit 3; }
+GOT_RPUB=$(sha256sum "$TMP/agent-sign.pub" | cut -d' ' -f1)
+if [ "$GOT_RPUB" != "$EXPECTED_RPUB_SHA" ]; then
+  echo "发布公钥校验失败：期望 $EXPECTED_RPUB_SHA，实际 $GOT_RPUB"; exit 3
+fi
+install -m 644 -o root -g root "$TMP/agent-sign.pub" /etc/imagehub/agent-sign.pub
+echo "发布公钥已安装（哈希校验通过）"
+
+# 服务清单：Agent 只按清单里的服务名执行启停（不下发任意命令）。
+# 清单决定 root 执行哪些 cmd，必须与 agent.py 同等离线签名校验后才落盘。
 if curl -fsSL --max-redirs 0 --cacert "$CA" \
      --config <(printf 'header = "X-Agent-Token: %s"\n' "$TOKEN") \
      "$CENTER/api/cluster/agent/services.json" -o "$TMP/services.json"; then
-  if ! python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); assert isinstance(d.get("services"), dict)' \
-       "$TMP/services.json" 2>/dev/null; then
-    echo "服务清单 JSON 不合法，保留旧清单"; exit 3
-  fi
+  python3 -I - "$TMP/services.json" /etc/imagehub/agent-sign.pub <<'PY' || {
+import base64, hashlib, json, os, re, subprocess, sys, tempfile
+path, pub = sys.argv[1], sys.argv[2]
+try:
+    raw = open(path, "rb").read()
+    d = json.loads(raw.decode("utf-8"))
+    assert isinstance(d, dict) and isinstance(d.get("services"), dict)
+    sha = str(d.get("sha256") or ""); ts = str(d.get("ts") or "")
+    sig = str(d.get("sig_rsa") or "")
+    assert d.get("alg") == "rsa-sha256"
+    assert re.fullmatch(r"[0-9a-f]{64}", sha) and ts.isdigit() and sig
+    body = {k: v for k, v in d.items() if k not in ("alg", "ts", "sha256", "sig_rsa")}
+    canon = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    assert hashlib.sha256(canon).hexdigest() == sha
+    with tempfile.NamedTemporaryFile(delete=False) as c, \
+         tempfile.NamedTemporaryFile(delete=False) as s:
+        c.write(("services-manifest|%s|%s" % (ts, sha)).encode()); c.flush()
+        s.write(base64.b64decode(sig)); s.flush()
+        cp, sp = c.name, s.name
+    try:
+        r = subprocess.run(["/usr/bin/openssl", "dgst", "-sha256", "-verify", pub,
+                            "-signature", sp, cp], capture_output=True, timeout=10)
+    finally:
+        for x in (cp, sp):
+            try: os.unlink(x)
+            except OSError: pass
+    assert r.returncode == 0
+    sys.exit(0)
+except Exception:
+    sys.exit(1)
+PY
+    echo "服务清单签名校验失败，拒绝安装"; exit 3; }
   install -m 0600 -o root -g root "$TMP/services.json" /etc/imagehub/.agent_services.json.new
   mv -f /etc/imagehub/.agent_services.json.new /etc/imagehub/agent_services.json
-  echo "服务清单已安装"
+  echo "服务清单已安装（离线签名校验通过）"
 else
-  echo "警告：服务清单获取失败（旧中心？），Agent 仅支持只读状态"
-fi
-
-# 发布公钥：Agent 自动更新只认离线签名
-if curl -fsSL --max-redirs 0 --cacert "$CA" \
-     "$CENTER/api/cluster/agent/release.pub" -o "$TMP/agent-sign.pub" 2>/dev/null; then
-  GOT_RPUB=$(sha256sum "$TMP/agent-sign.pub" | cut -d' ' -f1)
-  if [ "$GOT_RPUB" != "$EXPECTED_RPUB_SHA" ]; then
-    echo "发布公钥校验失败：期望 $EXPECTED_RPUB_SHA，实际 $GOT_RPUB"; exit 3
-  fi
-  install -m 644 -o root -g root "$TMP/agent-sign.pub" /etc/imagehub/agent-sign.pub
-  echo "发布公钥已安装（哈希校验通过）"
-else
-  echo "警告：未获取发布公钥，Agent 自动更新会拒绝（fail-closed）"
+  echo "警告：服务清单获取失败，Agent 仅支持只读状态"
 fi
 
 if ! id "$AGENT_USER" >/dev/null 2>&1; then
@@ -166,7 +194,7 @@ if [ -f "$ENV_FILE" ]; then
   OLD_NODE_TOKEN=$(sed -n 's/^IMAGEHUB_NODE_TOKEN=//p' "$ENV_FILE" | head -1)
 fi
 NODE_TOKEN=${OLD_NODE_TOKEN:-$(openssl rand -hex 32)}
-printf 'IMAGEHUB_AGENT_TOKEN=%s\nIMAGEHUB_AGENT_GPUS=%s\nIMAGEHUB_AGENT_CENTER=%s\nIMAGEHUB_AGENT_CA=/etc/imagehub/agent-ca.crt\nIMAGEHUB_AGENT_AUTO_UPDATE=0\nIMAGEHUB_NODE_TOKEN=%s\n' \
+printf 'IMAGEHUB_AGENT_TOKEN=%s\nIMAGEHUB_AGENT_GPUS=%s\nIMAGEHUB_AGENT_CENTER=%s\nIMAGEHUB_AGENT_CA=/etc/imagehub/agent-ca.crt\nIMAGEHUB_AGENT_AUTO_UPDATE=1\nIMAGEHUB_NODE_TOKEN=%s\n' \
   "$TOKEN" "$GPUS" "$CENTER" "$NODE_TOKEN" >"$ENV_FILE"
 chown root:root "$ENV_FILE"; chmod 600 "$ENV_FILE"
 echo "节点 BFF 需设置 IMAGEHUB_NODE_TOKEN（与 $ENV_FILE 中一致）"
