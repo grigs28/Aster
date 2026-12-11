@@ -15,6 +15,7 @@
   - 需要 root（systemctl/docker/子进程管理），依赖防火墙只放行中心 IP。
 """
 import argparse
+import base64
 import hashlib
 import hmac
 import json
@@ -33,7 +34,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlsplit
 
-AGENT_VERSION = "0.5.3"
+AGENT_VERSION = "0.6.0"
 SCHEMA_VERSION = 2
 TOKEN = os.environ.get("IMAGEHUB_AGENT_TOKEN", "").strip()
 NODE_TOKEN = os.environ.get("IMAGEHUB_NODE_TOKEN", "").strip()
@@ -731,6 +732,38 @@ def _ver_tuple(v):
     return tuple(parts[:3])
 
 
+def _verify_rsa(canonical, sig_b64):
+    pub = "/etc/imagehub/agent-sign.pub"
+    if not os.path.isfile(pub):
+        return False
+    try:
+        sig = base64.b64decode(sig_b64)
+    except Exception:
+        return False
+    cpath = spath = None
+    try:
+        with tempfile.NamedTemporaryFile(delete=False) as f:
+            f.write(canonical.encode())
+            cpath = f.name
+        with tempfile.NamedTemporaryFile(delete=False) as f:
+            f.write(sig)
+            spath = f.name
+        r = subprocess.run(
+            ["/usr/bin/openssl", "dgst", "-sha256", "-verify", pub,
+             "-signature", spath, cpath],
+            capture_output=True, text=True, timeout=10)
+        return r.returncode == 0
+    except Exception:
+        return False
+    finally:
+        for x in (cpath, spath):
+            if x:
+                try:
+                    os.unlink(x)
+                except OSError:
+                    pass
+
+
 def _check_update(force=False):
     if not AGENT_CENTER or not TOKEN:
         return {"updated": False, "reason": "未配置中心地址或 token"}
@@ -744,10 +777,11 @@ def _check_update(force=False):
     sig = str(man.get("sig") or "")
     if len(want) != 64:
         return {"updated": False, "error": "清单缺少合法 agent_sha256"}
-    payload = f"{mver}|{want}|{ts}".encode()
-    expect = hmac.new(TOKEN.encode(), payload, hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(sig, expect):
-        return {"updated": False, "error": "清单签名校验失败，拒绝更新"}
+    rsig = str(man.get("sig_rsa") or "")
+    if not rsig:
+        return {"updated": False, "error": "清单缺少离线签名，拒绝更新"}
+    if not _verify_rsa(f"{mver}|{want}|{ts}", rsig):
+        return {"updated": False, "error": "离线签名校验失败，拒绝更新"}
     try:
         if mver and _ver_tuple(mver) < _ver_tuple(AGENT_VERSION):
             return {"updated": False, "error": "拒绝降级"}

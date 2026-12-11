@@ -141,6 +141,15 @@ else
   echo "警告：服务清单获取失败（旧中心？），Agent 仅支持只读状态"
 fi
 
+# 发布公钥：Agent 自动更新只认离线签名
+if curl -fsSL --max-redirs 0 --cacert "$CA" \
+     "$CENTER/api/cluster/agent/release.pub" -o "$TMP/agent-sign.pub" 2>/dev/null; then
+  install -m 644 -o root -g root "$TMP/agent-sign.pub" /etc/imagehub/agent-sign.pub
+  echo "发布公钥已安装"
+else
+  echo "警告：未获取发布公钥，Agent 自动更新会拒绝（fail-closed）"
+fi
+
 if ! id "$AGENT_USER" >/dev/null 2>&1; then
   useradd --system --no-create-home --shell /usr/sbin/nologin "$AGENT_USER"
 fi

@@ -56,7 +56,7 @@ from starlette.concurrency import run_in_threadpool
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.32.3"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.33.0"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-11"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -5819,30 +5819,47 @@ def api_cluster_agent_root_ca():
 
 @app.get("/api/cluster/agent/manifest.json")
 def api_cluster_agent_manifest(request: Request):
-    """Agent 自动更新清单（需 Agent token）。"""
+    """Agent 自动更新清单（离线签名；需 Agent token）。"""
     tok = (request.headers.get("x-agent-token")
            or request.headers.get("authorization", "").replace("Bearer ", "")
            or "").strip()
     if not _agent_token_ok(tok):
         raise HTTPException(401, "Agent token 无效")
+    rel_path = os.environ.get("IMAGEHUB_AGENT_RELEASE",
+                              os.path.join(BASE_DIR, "agent-release.json"))
     try:
-        with open(os.path.join(BASE_DIR, "agent.py"), "rb") as f:
-            data = f.read()
-    except OSError:
-        raise HTTPException(404, "agent.py 不存在")
+        with open(rel_path, encoding="utf-8") as f:
+            d = json.load(f)
+    except Exception:
+        raise HTTPException(503, "发布清单缺失（未签名发布）")
+    sha = str(d.get("agent_sha256") or "")
+    aver = str(d.get("agent_version") or "")
+    ts = d.get("ts") or 0
+    if len(sha) != 64:
+        raise HTTPException(503, "发布清单不合法")
+    # 兼容旧 Agent（0.5.x 用 HMAC）；新 Agent 用 sig_rsa
+    sig = hmac.new(tok.encode(), f"{aver}|{sha}|{ts}".encode(),
+                   hashlib.sha256).hexdigest()
     inst = _agent_install_script()
     if not inst:
         raise HTTPException(404, "install.sh 不存在")
-    sha = hashlib.sha256(data).hexdigest()
-    m = re.search(r'AGENT_VERSION\s*=\s*"([^"]+)"', data.decode("utf-8", "ignore"))
-    aver = m.group(1) if m else ""
-    ts = int(time.time())
-    sig = hmac.new(tok.encode(), f"{aver}|{sha}|{ts}".encode(),
-                   hashlib.sha256).hexdigest()
-    return {"version": APP_VERSION, "agent_version": aver,
-            "agent_sha256": sha,
-            "install_sh_sha256": hashlib.sha256(inst.encode()).hexdigest(),
-            "ts": ts, "sig": sig}
+    out = dict(d)
+    out.update({"version": APP_VERSION, "sig": sig,
+                "install_sh_sha256": hashlib.sha256(inst.encode()).hexdigest()})
+    return out
+
+
+@app.get("/api/cluster/agent/release.pub")
+def api_cluster_agent_release_pub():
+    """Agent 发布公钥（用于离线签名校验）。"""
+    path = os.environ.get("IMAGEHUB_AGENT_RELEASE_PUB",
+                          os.path.join(BASE_DIR, "agent-release.pub"))
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except OSError:
+        raise HTTPException(404, "发布公钥不存在")
+    return Response(content=data, media_type="application/x-pem-file")
 
 
 @app.get("/api/cluster/agent/services.json")
