@@ -1,5 +1,9 @@
 ImageHub
 
+2026-12-11  v1.29.64 openGauss 空闲断连恢复：
+- 连接池启用 TCP keepalive（60/10/3）与 application_name；
+- 检出时 SELECT 1 健康检查，服务端/网络断开的空闲连接自动丢弃重取；
+- 文档补充 openGauss 7 + psycopg2(sha256) 实测、方言差异与断连处理。
 2026-12-11  v1.29.63 openGauss 后端安全加固：
 - 连接池：Conn.close 幂等、__del__/with 自动归还，坏连接 close=True 丢弃；
 - readonly=True 真正生效（会话 default_transaction_read_only，归还前复位）；

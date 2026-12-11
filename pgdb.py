@@ -167,7 +167,11 @@ def _get_pool():
     global _pool
     with _pool_lock:
         if _pool is None:
-            _pool = pgpool.ThreadedConnectionPool(1, 32, dsn())
+            _pool = pgpool.ThreadedConnectionPool(
+                1, 32, dsn(),
+                keepalives=1, keepalives_idle=60,
+                keepalives_interval=10, keepalives_count=3,
+                application_name="imagehub")
         return _pool
 
 
@@ -180,6 +184,9 @@ def connect(readonly=False):
         raw = pool.getconn()
         try:
             with raw.cursor() as c:
+                # 空闲连接可能已被服务端/网络超时断开：先探测，坏连接直接丢弃重取
+                c.execute("SELECT 1")
+                c.fetchone()
                 c.execute(f"SET search_path TO {_schema()}, public")
                 if readonly:
                     c.execute("SET default_transaction_read_only = on")

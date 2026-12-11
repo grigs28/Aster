@@ -136,7 +136,9 @@ python tools/full_stress.py ih-...                     # 全功能组合压测�
 
 常用运行时环境变量：`IMAGEHUB_OUTPUT`、`IMAGEHUB_PY`、`IMAGEHUB_ADMINS`、`IMAGEHUB_ADMIN_TOKEN`、`IMAGEHUB_PRELOAD`、`VLLM_METRICS`、`VLLM_CHAT`、`VLLM_MODEL`、`IMAGEHUB_TLS_CERT`、`IMAGEHUB_TLS_KEY`、`IMAGEHUB_TTS_PY`、`IMAGEHUB_TTS_PORT`、`IMAGEHUB_TTS_PORTS`、`IMAGEHUB_TTS_OUT`、`IMAGEHUB_TTS_BATCH_ROOT`、`IMAGEHUB_TTS_VOICES`。
 
-**数据库（可选 openGauss）**：设置 `IMAGEHUB_PG_HOST` / `IMAGEHUB_PG_PORT` / `IMAGEHUB_PG_USER` / `IMAGEHUB_PG_PASSWORD` / `IMAGEHUB_PG_DB` / `IMAGEHUB_PG_SCHEMA`（或 `IMAGEHUB_PG_DSN`）后，BFF 全量读写 openGauss（兼容层 `pgdb.py`：`?`→`%s`、连接池、`search_path=imagehub`）。未设置时回退本地 SQLite `imagehub.db`；回滚只需去掉这些环境变量。迁移工具：`tools/migrate_sqlite_pg.py`。注意 openGauss 不支持 `ON CONFLICT`（用 `ON DUPLICATE KEY UPDATE`），且不能更新主键/唯一键列。
+**数据库（可选 openGauss）**：设置 `IMAGEHUB_PG_HOST` / `IMAGEHUB_PG_PORT` / `IMAGEHUB_PG_USER` / `IMAGEHUB_PG_PASSWORD` / `IMAGEHUB_PG_DB` / `IMAGEHUB_PG_SCHEMA`（或 `IMAGEHUB_PG_DSN`）后，BFF 全量读写 openGauss（兼容层 `pgdb.py`：`?`→`%s`、连接池、`search_path=imagehub`）。未设置时回退本地 SQLite `imagehub.db`；回滚只需去掉这些环境变量。迁移工具：`tools/migrate_sqlite_pg.py`。注意 openGauss 不支持 `ON CONFLICT`（用 `ON DUPLICATE KEY UPDATE`），且不能更新主键/唯一键列；`json_extract`/`json_each` 不可用（用 `jsonb_array_elements`）。
+
+驱动与连接：实测 openGauss 7.0.0-RC3 + stock psycopg2 2.9.x 可用（`password_encryption_type=2` sha256；官方 Python 驱动本质也是 psycopg2 的 openGauss 分支，老版本 openGauss 才需要换官方 connector 或改 md5）。openGauss/网络侧可能断开空闲连接：连接池带 TCP keepalive（idle 60s / interval 10s / count 3，`application_name=imagehub`），每次检出先 `SELECT 1` 探测，坏连接直接丢弃重取；`session_timeout` 当前为 0（服务端不主动超时），但防火墙/NAT 仍可能静默断开，健康检查会在下一次请求时自动恢复。
 
 ### TTS 批量与克隆音色（1.8.0）
 
