@@ -1,6 +1,7 @@
 ImageHub
 
 2026-12-11  v0.32.3 模型传输/控制面加固（agent 0.5.3）：
+- 实测：vendor=../../evil 被拒绝、无越界目录；直传回归 SHA 一致；中心转发 200；
 - 临时目录改用 tempfile.mkdtemp 随机名，vendor/model 先校验，杜绝临时路径穿越；
 - 中心对 Agent 的 exec/轮询/转发全部禁止跟随重定向（防止 token 被重定向泄露）；
 - 安装脚本带 token 的下载加 --max-redirs 0。
