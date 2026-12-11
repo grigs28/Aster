@@ -2293,6 +2293,9 @@ async function miInstall(){
     try{ files = JSON.parse((document.getElementById("miFiles") || {}).value || "[]"); }
     catch(e){ return showToast("文件清单 JSON 不合法", "err"); }
     if(!Array.isArray(files) || !files.length) return showToast("请填写外网文件清单", "err");
+    const bad = files.find(f => !f || typeof f.url !== "string" || typeof f.rel !== "string"
+      || !/^[0-9a-f]{64}$/.test(String(f.sha256 || "")));
+    if(bad) return showToast("每个文件必须有 url、rel 和 64 位 sha256", "err");
   }
   if(!target || !vendor || !model) return showToast("请选择服务器并填写厂家/模型", "err");
   const st = document.getElementById("miStatus"); if(st) st.textContent = "提交中…";
