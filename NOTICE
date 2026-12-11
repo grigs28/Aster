@@ -1,5 +1,9 @@
 ImageHub
 
+2026-12-11  v0.29.96 会话与转发鉴权加固：
+- SESSION_SECRET 缺失/默认/过短时：center 角色拒绝启动；其它角色随机生成（重启后会话失效）；
+- 转发只读白名单移除 /api/history、/image/、/thumb/，这些必须带会话或 API Key；
+- 50 中心与 70 节点已各自持久化强 SESSION_SECRET（0600）。
 2026-12-11  v0.29.95 Agent 0.3.5：
 - 回环 HTTPS 代理改为校验节点证书链（CA 固定，允许 127.0.0.1 不在 SAN），缺少 CA 时拒绝代理；
 - 中心在 50 已跑通：/api/models、/api/status、Bearer/body key 经 5578→5569 正常，未认证 401。

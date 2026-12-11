@@ -32,6 +32,7 @@ try:
 except Exception:            # psycopg2 未安装时保持本地 SQLite
     pgdb = None
 import random
+import secrets
 import re
 import shlex
 import signal
@@ -55,7 +56,7 @@ from starlette.concurrency import run_in_threadpool
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.29.95"        # ImageHub 版本号（1.29.10：版本提醒修复）
+APP_VERSION = "0.29.96"        # ImageHub 版本号（1.29.10：版本提醒修复）
 APP_BUILD = "2026-12-11"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -749,6 +750,12 @@ def _tls_enabled():
 APP_ROLE = os.environ.get("IMAGEHUB_ROLE", "standalone").strip().lower()
 DOMAIN_URL = os.environ.get("IMAGEHUB_DOMAIN_URL", "").strip().rstrip("/")
 DOMAIN_TOKEN = os.environ.get("IMAGEHUB_DOMAIN_TOKEN", "").strip()
+_INSECURE_SECRETS = {"", "imagehub-dev-secret-change-me", "changeme", "secret"}
+if len(SESSION_SECRET) < 32 or SESSION_SECRET in _INSECURE_SECRETS:
+    if APP_ROLE == "center":
+        raise RuntimeError("IMAGEHUB_ROLE=center 需要至少 32 字节的 SESSION_SECRET")
+    SESSION_SECRET = secrets.token_urlsafe(48)
+    logger.warning("SESSION_SECRET 未配置或过弱，已生成随机值（重启后会话失效）")
 _FORWARD_PREFIXES = (
     "/v1/", "/api/compare", "/api/edit", "/api/design/", "/api/video/",
     "/api/tts/", "/api/asr/", "/api/status", "/api/models", "/api/queue",
@@ -756,8 +763,7 @@ _FORWARD_PREFIXES = (
 )
 
 app = FastAPI(title="ImageHub")
-_FORWARD_READ_ONLY = ("/api/status", "/api/models", "/api/queue", "/api/gpu",
-                      "/api/history", "/image/", "/thumb/")
+_FORWARD_READ_ONLY = ("/api/status", "/api/models", "/api/queue", "/api/gpu")
 
 
 def _forward_is_read_only(path, method):
