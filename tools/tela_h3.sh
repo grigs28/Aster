@@ -13,7 +13,7 @@ trap 'cleanup; exit 0' TERM INT
 
 cleanup
 /usr/bin/docker run --rm --name "$NAME" --gpus "device=$GPU" \
-  -p 127.0.0.1:5572:8765 \
+    -p 127.0.0.1:5572:8765 \
   -v /opt/tela-models:/models \
   -v /opt/tela-cache:/cache \
   tela:0.5.18-ffmpeg serve \

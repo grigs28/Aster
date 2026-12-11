@@ -54,7 +54,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.29.88"        # ImageHub 版本号（1.29.10：版本提醒修复）
+APP_VERSION = "0.29.89"        # ImageHub 版本号（1.29.10：版本提醒修复）
 APP_BUILD = "2026-12-11"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -5383,9 +5383,14 @@ def _agent_service_manifest():
             "api": s.get("api") or "",
             "timeout": 600,
         }
+    proxy_ports = {int(x.get("port") or 0) for x in SERVICES.values()
+                   if isinstance(x, dict)}
+    proxy_ports |= {5568, 5576, 5577}       # ComfyUI / TTS 网关 / ASR 网关
+    proxy_ports.discard(0)
     return {"version": APP_VERSION, "python": PY_BIN,
             "services": svcs, "comfy": {"unit": "comfyui-h3.service",
                                         "port": 5568},
+            "proxy_ports": sorted(proxy_ports),
             "log_dir": "/var/log", "pid_dir": "/run/imagehub-agent"}
 
 

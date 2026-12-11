@@ -22,9 +22,11 @@ import re
 import socket
 import subprocess
 import time
+import urllib.error
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-AGENT_VERSION = "0.2.0"
+AGENT_VERSION = "0.3.0"
 SCHEMA_VERSION = 2
 TOKEN = os.environ.get("IMAGEHUB_AGENT_TOKEN", "").strip()
 MANAGED_GPUS = os.environ.get("IMAGEHUB_AGENT_GPUS", "0,1")
@@ -33,6 +35,8 @@ MANIFEST_PATH = os.environ.get("IMAGEHUB_AGENT_MANIFEST",
 PID_DIR = os.environ.get("IMAGEHUB_AGENT_PID_DIR", "/run/imagehub-agent")
 LOG_DIR = os.environ.get("IMAGEHUB_AGENT_LOG_DIR", "/var/log")
 MAX_BODY = 64 * 1024
+MAX_PROXY_BODY = 64 * 1024 * 1024
+PROXY_TIMEOUT = 900
 ENV_ALLOW = ("CUDA_VISIBLE_DEVICES", "TELA_GPU", "RAYLIGHT_GPUS",
              "ZIMAGE_BALANCED", "QIMAGE_SPLIT", "MOSS_SPLIT", "EDIT_MODE")
 
@@ -315,6 +319,17 @@ def _path_exists(paths):
     return {"paths": out}
 
 
+def _proxy_ports():
+    """允许代理的本机端口：清单内服务端口 + 网关端口。"""
+    m = _manifest()
+    ports = {int(s.get("port") or 0)
+             for s in (m.get("services") or {}).values()
+             if isinstance(s, dict)}
+    ports |= {int(x) for x in (m.get("proxy_ports") or [])}
+    ports.discard(0)
+    return ports
+
+
 def _services_summary():
     m = _manifest()
     out = {}
@@ -328,6 +343,169 @@ def _services_summary():
                      "container_state": (_docker_state(svc["container"])
                                          if svc.get("container") else "")}
     return out
+
+
+def _sys_info():
+    import shutil
+    info = {"hostname": socket.gethostname(), "cpu_count": os.cpu_count(),
+            "load_avg": list(os.getloadavg())}
+    try:
+        up = float(open("/proc/uptime").read().split()[0])
+        info["uptime_s"] = int(up)
+    except Exception:
+        pass
+    try:
+        mem = {}
+        for line in open("/proc/meminfo"):
+            k, v = line.split(":", 1)
+            if k in ("MemTotal", "MemAvailable", "SwapTotal", "SwapFree"):
+                mem[k] = int(v.strip().split()[0]) // 1024
+        info["mem_mb"] = mem
+    except Exception:
+        pass
+    disks = {}
+    for path in ("/", "/opt", "/mnt/HDD", "/var/log"):
+        try:
+            u = shutil.disk_usage(path)
+            disks[path] = {"total_gb": round(u.total / 2**30, 1),
+                           "free_gb": round(u.free / 2**30, 1),
+                           "used_pct": round(100 * u.used / u.total, 1)}
+        except Exception:
+            continue
+    info["disks"] = disks
+    return info
+
+
+def _gpu_processes():
+    try:
+        uuid_out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=index,uuid", "--format=csv,noheader"],
+            capture_output=True, text=True, timeout=5).stdout.strip()
+    except Exception:
+        uuid_out = ""
+    idx = {}
+    for line in uuid_out.splitlines():
+        parts = [x.strip() for x in line.split(",")]
+        if len(parts) == 2:
+            idx[parts[1]] = int(parts[0])
+    try:
+        out = subprocess.run(
+            ["nvidia-smi", "--query-compute-apps=gpu_uuid,pid,process_name,used_memory",
+             "--format=csv,noheader"],
+            capture_output=True, text=True, timeout=5).stdout.strip()
+    except Exception:
+        return []
+    rows = []
+    for line in out.splitlines():
+        parts = [x.strip() for x in line.split(",")]
+        if len(parts) < 4:
+            continue
+        try:
+            used = int(parts[3].split()[0])
+        except Exception:
+            used = 0
+        rows.append({"gpu": idx.get(parts[0]), "pid": int(parts[1]),
+                     "name": parts[2], "used_mb": used})
+    return rows
+
+
+def _svc_health(name):
+    _, svc = _svc(name)
+    port = int(svc.get("port") or 0)
+    path = svc.get("health_path") or "/health"
+    url = f"http://127.0.0.1:{port}{path}"
+    t0 = time.time()
+    try:
+        with urllib.request.urlopen(url, timeout=5) as r:
+            body = r.read(400).decode("utf-8", "ignore")
+            return {"name": name, "status": r.status,
+                    "ms": round((time.time() - t0) * 1000, 1),
+                    "body": body}
+    except urllib.error.HTTPError as e:
+        return {"name": name, "status": e.code,
+                "ms": round((time.time() - t0) * 1000, 1),
+                "body": e.read(400).decode("utf-8", "ignore")}
+    except Exception as e:
+        return {"name": name, "status": 0,
+                "ms": round((time.time() - t0) * 1000, 1),
+                "error": str(e)[:200]}
+
+
+def _svc_logs(name, lines):
+    _svc(name)
+    try:
+        n = max(1, min(500, int(lines or 100)))
+    except (TypeError, ValueError):
+        n = 100
+    path = os.path.join(LOG_DIR, f"imagehub_{name}.log")
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            size = f.tell()
+            f.seek(max(0, size - 128 * 1024))
+            data = f.read().decode("utf-8", "ignore")
+        return {"name": name, "path": path, "lines": data.splitlines()[-n:]}
+    except OSError as e:
+        return {"name": name, "path": path, "lines": [],
+                "error": f"日志不可读: {e}"}
+
+
+def _proc_list(name):
+    _, svc = _svc(name)
+    port = int(svc.get("port") or 0)
+    pid = _read_pid(name) or _pid_on_port(port)
+    if not pid:
+        return {"name": name, "pid": None, "running": False}
+    out = {"name": name, "pid": pid, "running": True}
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            out["cmdline"] = f.read().decode("utf-8", "ignore") \
+                .replace("\x00", " ").strip()
+    except OSError:
+        out["running"] = False
+    try:
+        st = {}
+        for line in open(f"/proc/{pid}/status"):
+            if line.startswith(("VmRSS:", "Threads:", "State:")):
+                st[line.split(":", 1)[0]] = line.split(":", 1)[1].strip()
+        out["status"] = st
+    except OSError:
+        pass
+    return out
+
+
+def _path_stat(paths):
+    out = []
+    for p in (paths or [])[:100]:
+        p = str(p)
+        if not p.startswith("/"):
+            raise ValueError("只接受绝对路径")
+        item = {"path": p, "exists": os.path.exists(p)}
+        try:
+            st = os.stat(p)
+            item.update({"size": st.st_size, "mtime": st.st_mtime,
+                         "is_dir": os.path.isdir(p)})
+        except OSError:
+            pass
+        out.append(item)
+    return {"paths": out}
+
+
+def _docker_action(name, action):
+    m = _manifest()
+    allowed = {svc.get("container") for svc in
+               (m.get("services") or {}).values()
+               if isinstance(svc, dict) and svc.get("container")}
+    if name not in allowed:
+        raise ValueError(f"不在容器白名单: {name}")
+    if action not in ("start", "stop", "restart"):
+        raise ValueError(f"不支持的操作: {action}")
+    out = subprocess.run(["/usr/bin/docker", action, name],
+                         capture_output=True, text=True, timeout=120)
+    if out.returncode != 0:
+        raise RuntimeError((out.stderr or out.stdout or "").strip()[:300])
+    return {"container": name, "action": action, "ok": True,
+            "state": _docker_state(name)}
 
 
 def _exec(op, req):
@@ -344,6 +522,20 @@ def _exec(op, req):
         return _svc_start(req.get("name") or "", req.get("overrides") or {})
     if op == "svc.stop":
         return _svc_stop(req.get("name") or "")
+    if op == "svc.health":
+        return _svc_health(req.get("name") or "")
+    if op == "svc.logs":
+        return _svc_logs(req.get("name") or "", req.get("lines") or 100)
+    if op == "proc.list":
+        return _proc_list(req.get("name") or "")
+    if op == "gpu.processes":
+        return {"processes": _gpu_processes()}
+    if op == "sys.info":
+        return {"info": _sys_info()}
+    if op == "path.stat":
+        return _path_stat(req.get("paths") or [])
+    if op.startswith("docker.") and op.split(".", 1)[1] in ("start", "stop", "restart"):
+        return _docker_action(req.get("name") or "", op.split(".", 1)[1])
     if op.startswith("comfy."):
         return _comfy(op.split(".", 1)[1])
     if op == "docker.ps":
@@ -372,6 +564,65 @@ class Handler(BaseHTTPRequestHandler):
                or "").strip()
         return hmac.compare_digest(got, TOKEN)
 
+    def _proxy(self, port, path):
+        if port not in _proxy_ports():
+            self._json(403, {"ok": False, "error": f"端口 {port} 不在代理白名单"})
+            return
+        body = None
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            n = 0
+        if n > MAX_PROXY_BODY:
+            self._json(413, {"ok": False, "error": "请求体过大"})
+            return
+        if n > 0:
+            body = self.rfile.read(n)
+        headers = {}
+        for k, v in self.headers.items():
+            if k.lower() in ("host", "x-agent-token", "authorization",
+                             "content-length", "connection",
+                             "accept-encoding", "transfer-encoding"):
+                continue
+            headers[k] = v
+        url = f"http://127.0.0.1:{port}{path}"
+        req = urllib.request.Request(url, data=body, headers=headers,
+                                     method=self.command)
+        try:
+            with urllib.request.urlopen(req, timeout=PROXY_TIMEOUT) as r:
+                data = r.read()
+                self.send_response(r.status)
+                for k, v in r.headers.items():
+                    if k.lower() in ("transfer-encoding", "connection",
+                                     "content-length"):
+                        continue
+                    self.send_header(k, v)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                if self.command != "HEAD":
+                    self.wfile.write(data)
+        except urllib.error.HTTPError as e:
+            data = e.read()
+            self.send_response(e.code)
+            ctype = e.headers.get("Content-Type") if e.headers else ""
+            if ctype:
+                self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        except Exception as e:
+            self._json(502, {"ok": False,
+                             "error": f"代理 {port} 失败: {str(e)[:200]}"})
+
+    def _proxy_route(self):
+        base, sep, query = self.path.partition("?")
+        m = re.match(r"^/agent/proxy/(\d{1,5})(/.*)?$", base)
+        if not m:
+            return False
+        path = (m.group(2) or "/") + (("?" + query) if sep else "")
+        self._proxy(int(m.group(1)), path)
+        return True
+
     def do_GET(self):
         if not self._ok():
             self._json(401, {"ok": False, "error": "unauthorized"})
@@ -383,11 +634,16 @@ class Handler(BaseHTTPRequestHandler):
         elif p == "/agent/capabilities":
             self._json(200, {"ok": True, "schema": SCHEMA_VERSION,
                              "managed_gpus": _managed(), "gpus": _gpus(),
+                             "proxy": True,
+                             "proxy_ports": sorted(_proxy_ports()),
                              "ops": ["gpu.list", "svc.status", "svc.start",
                                      "svc.stop", "comfy.status", "comfy.start",
                                      "comfy.stop", "comfy.restart",
-                                     "docker.ps", "path.exists",
-                                     "agent.manifest"]})
+                                     "docker.ps", "docker.start",
+                                     "docker.stop", "docker.restart",
+                                     "path.exists", "path.stat", "svc.health",
+                                     "svc.logs", "proc.list", "gpu.processes",
+                                     "sys.info", "agent.manifest"]})
         elif p == "/agent/status":
             self._json(200, {"ok": True, "schema": SCHEMA_VERSION,
                              "managed_gpus": _managed(), "gpus": _gpus(),
@@ -395,12 +651,16 @@ class Handler(BaseHTTPRequestHandler):
                              "services": _services_summary()})
         elif p == "/agent/services":
             self._json(200, {"ok": True, "services": _services_summary()})
+        elif self._proxy_route():
+            return
         else:
             self._json(404, {"ok": False, "error": "not found"})
 
     def do_POST(self):
         if not self._ok():
             self._json(401, {"ok": False, "error": "unauthorized"})
+            return
+        if self._proxy_route():
             return
         if self.path.split("?", 1)[0] != "/agent/exec":
             self._json(404, {"ok": False, "error": "not found"})

@@ -1,5 +1,10 @@
 ImageHub
 
+2026-12-11  v0.29.89 Agent 单端口反代与能力扩展（agent 0.3.0）：
+- 新增 /agent/proxy/<port>/...：节点只开 5578，IMG/VID/TTS/ASR/ComfyUI/Tela/Raylight
+  保持 127.0.0.1，由 Agent 转发；明确单端口原则，不再逐个开放服务端口；
+- 新增 sys.info、gpu.processes、svc.health、svc.logs、proc.list、path.stat、
+  docker.start/stop/restart。
 2026-12-11  v0.29.88 Agent 执行能力（阶段 B 第一步）：
 - agent.py 0.2.0：新增 /agent/exec 白名单操作（gpu.list、svc.status/start/stop、
   comfy.status/start/stop/restart、docker.ps、path.exists、agent.manifest）；

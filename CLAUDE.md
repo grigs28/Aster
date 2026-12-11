@@ -156,6 +156,7 @@ HTTPS：`tlsutil.build_uvicorn_cmd()` 只在证书和私钥都存在时追加 `-
 ## 修改时的注意事项
 
 - **部署路径是硬编码的**：`run.py` 的 `BASE_DIR`、`SERVICES` 的 cwd、`imagehub.service` 的 `WorkingDirectory` 都指向 `/opt/vLLM/imagehub`（小写），部署时 `run.py` 会以 `0_imagehub.py` 名称放置。本仓库签出目录为 `/opt/vLLM/ImageHub`，直接运行前需调整或建立同名路径
+- **跨机只走 Agent 一个端口**：节点对中心只开放 Agent（默认 5578），IMG/VID/TTS/ASR/Tela/Raylight/ComfyUI 保持 127.0.0.1，由 Agent `/agent/proxy/<port>/...` 反代；不要为跨机逐个开放 5560~5577、5572~5575、8190 等端口。
 - **默认后端以代码为准**：`_DEF_SETTINGS["backend"] = "direct"`。README 个别段落写「默认 comfyui」属于旧口径
 - **GPU 归属**：3.6 vLLM 使用宿主机 GPU2/3；图像服务通过 `CUDA_VISIBLE_DEVICES=0,1` 只看到 GPU0/1。`/api/gpu` 上报宿主机全部 GPU0/1/2/3
 - **3090（sm_86）不支持 convrot 量化**（int8_convrot/w4a8），会触发 CUDA illegal memory access；只能用 GGUF/bf16

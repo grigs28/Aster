@@ -20,7 +20,7 @@ cleanup
 
 /usr/bin/docker run --rm --name "$NAME" --gpus "$GPU_SPEC" \
   --shm-size=16g \
-  -p 127.0.0.1:8190:8189 \
+    -p 127.0.0.1:8190:8189 \
   -v /opt/raylight-models:/opt/comfy-raylight/models:ro \
   -v /opt/raylight-output:/opt/comfy-raylight/output \
   raylight:2x3090 \
