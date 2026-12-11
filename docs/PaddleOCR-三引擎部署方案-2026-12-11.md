@@ -1,172 +1,273 @@
 # PaddleOCR（VL 1.6 / PP-OCRv6）部署与调度方案
 
-日期：2026-12-11  
-状态：**方案，未实施**（模型在 71、UI 在 08；本文只做设计，不动现有服务）  
+日期：2026-12-11（2026-12-12 修订）  
+状态：**方案，未实施**（MinerU 已在 71、UI 在 08；本文只做设计，不动现有服务）  
 关联：[OCR 网关](OCR网关-2026-12-11.md) · [调度模型总览](调度模型总览-2026-12-11.md) · [PaddleOCR UI 接入要求](PaddleOCR-UI接入要求-2026-12-11.md)
 
-> 前提纠正：PaddleOCR 不等于 MinerU。OCR 域里是 **三个引擎**：
-> `mineru`、`paddleocr-vl 1.6`（UI 里叫 `vl16`）、`ppocrv6`。
-> 目标是三个引擎都跑在 71、统一由 Aster 的 OCR 域调度；
-> **中心只发一个 OCR 租约，三引擎的竞争由网关内部串行**；UI 在 08 只改服务地址配置。
+> **2026-12-12 用户定稿，替代上一版“一个 OCR 租约 + 三引擎内部互斥”的写法：**
+>
+> 1. 71 只有 **1 张 RTX 3090 24GB**；
+> 2. MinerU 和 PaddleOCR-VL 都是 **17G 级大引擎**，**不可能并发**；
+> 3. **MinerU 已经有自己的 Aster 租约**，我们不管理它的 load/unload/control；
+> 4. **PP-OCRv6 + VL 是我们自己的一个租约/服务**，Aster 视同我们是一个租约；
+>   租约内部加载几个模型、几个 worker、同时/先后/按需加载，全部由我们自己管理；
+> 5. 我们正用 VL 时，如果要用 MinerU，**直接调 MinerU 的 5555 API**；
+>   MinerU 会自己向 Aster 申请，看到我们占着卡就等我们释放；
+> 6. 我们空闲/释放租约时，VL + PP-OCRv6 一起或分别卸载，做到 **GPU 0**。
+>
+> 与 [PaddleOCR UI 接入要求](PaddleOCR-UI接入要求-2026-12-11.md) 的关系：该文档 §8 的
+> “PP-OCRv6 继续 5561、不纳入”是**阶段一**；本方案是**阶段二目标**，PP-OCRv6 改走 5562，
+> 旧 5561 停用。UI 的 MinerU 路径不受影响。
 
-## 一、现状（2026-12-11 实测）
+## 一、现状（2026-12-11 / 12-12 实测）
 
 ### 08（UI，只连本机后端）
 
-- UI 1.3.0，引擎选项：`mineru`（默认）、`vl16`（PaddleOCR-VL 1.6）、`ppocrv6`；
-- 管理后台的服务地址配置只有三项：
-  - `mineru_service_url`
-  - `ocr_service_url`（ppocrv6 与 vl16 **共用这一个地址**）
-  - `acad_service_url`（DWG/DXF 转换，与 OCR 无关）
-- 浏览器只访问 `192.168.0.8:5553`；由 08 后端去调 71。
+- UI 1.3.0，引擎：`mineru`（默认）、`vl16`（PaddleOCR-VL 1.6）、`ppocrv6`；
+- 生产 `.env` 实际地址：
+
+  ```
+  MINERU_SERVICE_URL=http://192.168.0.71:5555
+  OCR_SERVICE_URL=http://192.168.0.70:5564      # VL/HPS，当前停用
+  PPOCRV6_SERVICE_URL=http://192.168.0.71:5561  # PP-OCRv6
+  ```
+
+- 代码事实：
+  - `backend/services/ocr_client.py:17`：VL 用 `ocr_service_url` + `/layout-parsing`
+  - `backend/services/ocr_client.py:195`：PP-OCRv6 用 `ppocrv6_service_url` + `/ocr`
+  - `backend/config.py:20`：`ocr_service_url`；`:27`：`ppocrv6_service_url`
+  - `backend/api/admin_settings_router.py:41-43`：管理面板只可编辑 `ocr_service_url` / `mineru_service_url` / `acad_service_url`；**`ppocrv6_service_url` 不在管理面板，只在 `.env`**
+- 浏览器只访问 `192.168.0.8:5553`；08 后端去调 71。
 
 ### 71（模型与服务）
 
-| 引擎 | 现状 |
-|---|---|
-| MinerU | ✅ 已部署：容器 `mineru-web`，业务 `127.0.0.1:7860`，控制 `127.0.0.1:5557`，已接网关 5555 |
-| PP-OCRv6 | ⚠️ 有一个旧容器 `paddleocr-gpu`（`paddleocr-v6:gpu`，host 网络，`0.0.0.0:5561`，约 480MiB，API `/ocr` + `/health`，无卸载接口），未纳入调度 |
-| PaddleOCR-VL 1.6 | ❌ 未部署：`/opt/models` 无 Paddle 权重，无对应容器 |
+- **1 张 RTX 3090 24GB**；
+- 2026-12-12 实测空闲状态：PP-OCRv6 约 480 MiB，MinerU 模型未加载，GPU 空闲约 23.6 GiB；
+- 工作时：MinerU **约 17G**，PaddleOCR-VL **约 17G**，PP-OCRv6 **约 0.5G**；
+- 端口实测：
 
-其他：`/opt/ppocrv6` 是旧 v6 的部署目录（172K）；`/opt/DeepSeek-OCR-2` 存在但不在本次范围。
+| 服务 | 宿主端口 | 说明 |
+|---|---|---|
+| MinerU 业务 | `0.0.0.0:5555` → `127.0.0.1:7860` | 已有 Aster 接入 |
+| MinerU 控制 | `127.0.0.1:5557` → 容器 7861 | 只给本机 Agent |
+| PP-OCRv6（旧） | `0.0.0.0:5561` | 旧 `paddleocr-gpu`，host 网络 |
+| 我们的网关 | `5562`（规划） | 对外一个入口 |
+| PP-OCRv6（新） | `127.0.0.1:7861`（规划） | 容器内部 |
+| VL-1.6 | `127.0.0.1:7862`（规划） | 容器内部 |
+
+- 容器：`mineru-web:0.10.5-ocr-control`；Aster Agent 5578。
+
+### 08 → 71 的真实调用链
+
+```text
+浏览器 → 192.168.0.8:5553
+  08 后端按 engine 选择：
+    engine=mineru   → 71:5555（MinerU，Aster 已有租约）
+    engine=vl16     → 71:5562（我们的网关，本方案新增）
+    engine=ppocrv6  → 71:5562（我们的网关，本方案新增）
+```
+
+> 注意：旧 `PPOCRV6_SERVICE_URL=71:5561` 在切换后要改成 5562，并停掉旧 `paddleocr-gpu`。
 
 ## 二、目标架构
 
 ```text
-08 UI 后端
-  ├─ mineru_service_url → 71:5555（网关，MinerU 入口，已存在）
-  └─ ocr_service_url    → 71:5562（网关，PaddleOCR 入口）
-                              │
-OCR 域网关（71，一个进程，两个监听，一个中心租约）
-  ├─ 5555 /api/* ─┐
-  └─ 5562 /...   ─┴─ 引擎互斥锁（网关内部，同一时刻只驻留一个）
-                       ├─ mineru    → 127.0.0.1:7860
-                       ├─ ppocrv6   → 127.0.0.1:7861
-                       └─ vl16      → 127.0.0.1:7862
-
-Agent（71，root）
-  ├─ mineru：/control/{health,load,unload}
-  └─ ppocrv6 / vl16：docker start/stop + GET /health
-
-中心 50：一个 (srv-d314847b, OCR) 租约；三引擎的竞争由网关自己内部串行
+Aster 中心 50
+  └─ GPU 租约队列（同一张卡同一时刻一个 active 租约）
+       ├─ MinerU 租约（已有）  → 71:5555  MinerU，内部 ~17G
+       └─ PaddleOCR 租约（我们）→ 71:5562  我们的网关
+                                    ├─ /layout-parsing → VL-1.6   ~17G
+                                    ├─ /ocr            → PP-OCRv6  ~0.5G
+                                    └─ /health
 ```
 
-要点（用户 2026-12-11 定稿）：
+要点：
 
-1. **一个租约**：中心只认 `(srv-d314847b, OCR)` 一个租约，不拆 `OCR-MINERU` 等子域名；
-2. **引擎由网关自己管**：网关内部有一把引擎互斥锁，同一时刻只驻留一个引擎；
-   MinerU 和 PaddleOCR（VL/v6）同时到达时，先到的引擎占用，另一个在网关内排队等待，
-   不会同时跑在卡上；
-3. **两个监听口**：5555 对应 `mineru_service_url`，5562 对应 `ocr_service_url`，08 只改地址；
-4. **后端只绑回环**：7860/7861/7862 都只在本机，对外只有网关；
-5. **切换顺序**：等在途归零 → 卸载/停止当前引擎 → 启动/加载目标引擎 → 健康检查 → 转发；
-6. **让卡**：任一引擎释放租约前必须把自己退掉（MinerU unload、PaddleX stop），再 release。
+1. **租约是“域/服务”级，不是模型级**。Aster 给一个租约，等于把这段时间的 GPU 交给我们；我们内部加载几个模型、几个 worker，由我们决定。
+2. MinerU 和我们的 PaddleOCR 网关**各自持有自己的租约**，同一张卡同一时刻只能有一个 active 租约；谁拿到谁用，另一个等。
+3. TTS 的先例：**一个 TTS 租约可以加载 2 个模型，最多 16 个模型 / 16 个 worker**；说明租约内部模型/worker 数量由域自己管理，Aster 不管。
+4. 我们和 MinerU **互不管理**：
+   - 我们不调用 MinerU 的 control/load/unload；
+   - MinerU 不调用我们的控制口；
+   - 我们正用 VL 时，如果业务要 MinerU，UI 直接调 `71:5555`，MinerU 自己向 Aster 申请并等我们释放；
+   - 反过来，MinerU 正用卡时，我们的网关向 Aster 申请并等待。
 
-## 三、先确认的阻塞点（确认后才能实施）
+## 三、GPU 与租约账
 
-### 3.1 一个租约 + 网关内部引擎互斥（用户 2026-12-11 定稿）
-
-- 中心只发一个 `(srv-d314847b, OCR)` 租约，**不拆** `OCR-MINERU / OCR-PPOCRV6 / OCR-VL16` 子域；
-- 三个引擎由**网关自己管**：网关内部一把引擎互斥锁，同一时刻只驻留一个引擎；
-- 同时来了 MinerU 和 PaddleOCR（VL/v6）请求：
-  - 网关先给第一个引擎加锁、启动它、转发；
-  - 第二个请求在网关内排队（不占中心队列），等当前引擎在途归零后切换；
-  - 切换 = 卸载/停止当前引擎 → 启动/加载目标引擎 → 健康检查 → 转发；
-  - 等待超过 `queue_timeout` 返回 504，不并发驻留；
-- 这样中心账本简单（一个域一张票），引擎级竞争在节点内部解决。
-
-### 3.2 08 对 `ocr_service_url` 的调用形态（抓包确认中）
-
-现有证据：
-
-- `paddleocr-gpu` 日志里 08 一直在调 `POST /ocr`（多次 200），说明当前的
-  `ocr_service_url` 指向 `71:5561` 的 PaddleX OCR pipeline（PP-OCRv6）；
-- **没有 vl16 的调用证据**（VL 服务尚未部署）；UI 只有一个 `ocr_service_url`，
-  却要同时服务 `ppocrv6` 和 `vl16`，分流方式未知：
-  - 不同路径（`/ocr` vs `/vl`）？
-  - 同一路径 + 请求里的 `engine` 字段？
-  - 还是别的约定？
-
-抓包方式（**不改任何服务**，Aster 自己抓）：
-
-- 已在 71 启动被动抓包：`/tmp/ocr_sniff.py`，监听端口 `5560–5575` 的 TCP 负载，
-  记录输出到 `/tmp/ocr_capture.log`，临时进程，1 小时后自动退出；
-- 需要 UI 侧各提交一次 `ppocrv6` 和 `vl16` 任务（只是使用，不改配置）；
-- 抓到的 method / path / headers / body 字段（尤其 `engine`）将回填到本节，作为 5562 的分流依据。
-
-在拿到形态前，5562 的分流和部署都不开工。
-
-## 四、部署步骤（71）
-
-### 4.1 模型
-
-- **PP-OCRv6**：PaddleX 官方模型（检测/识别/方向分类），优先 ModelScope，落到
-  `/opt/models/PaddlePaddle/PP-OCRv6/`（具体目录按 PaddleX 官方布局）；
-- **PaddleOCR-VL 1.6**：`PaddlePaddle/PaddleOCR-VL`（及 PP-DocLayout 版面模型），
-  ModelScope 优先，落到 `/opt/models/PaddlePaddle/PaddleOCR-VL/`；
-- 只放权重，不放代码；下载在校验 SHA/size 后原子改名（沿用 Agent 的模型安装流程）。
-
-### 4.2 容器
-
-| 容器 | 镜像 | 启动命令 | 端口 |
-|---|---|---|---|
-| `paddle-ppocrv6` | `paddleocr-v6:gpu`（现有） | `paddlex --serve --pipeline OCR --host 127.0.0.1 --port 7861` | `127.0.0.1:7861` |
-| `paddle-vl16` | PaddleX 3.3+ 镜像（新） | `paddlex --serve --pipeline PaddleOCR-VL --host 127.0.0.1 --port 7862` | `127.0.0.1:7862` |
-
-- 两个容器 `restart=no`，由 Agent 按需 `docker start/stop`；
-- host 网络下 `--host 127.0.0.1` 即可，**不再占 5561/5562 等对外端口**；
-- 启动后必须等 `GET /health` 返回 200 才算就绪（PaddleX 启动含模型加载，预计数十秒）；
-- 旧 `paddleocr-gpu` 在切换前保持不动，切换后再停用/删除。
-
-### 4.3 Agent
-
-- 服务清单新增 `ppocrv6`、`vl16`（container 字段），Agent 已支持容器 start/stop/status；
-- 就绪判断用 `GET http://127.0.0.1:<port>/health`，由网关负责轮询；
-- 可选：给 Agent 加 `ocr.engine.start/stop` 两个 op，参数只接受 `ppocrv6|vl16`。
-
-### 4.4 网关
-
-- 新增第二个监听口（5562）和上游表：`{mineru:7860, ppocrv6:7861, vl16:7862}`；
-- 5562 的分流按第三节抓到的实际形态实现（路径或 engine 字段）；
-- 任一 OCR 请求到达都先 acquire 同一个 OCR 租约；
-- 按需启动目标引擎（MinerU load / 容器 start + health）；
-- 空闲判断要看三个引擎：MinerU `active/waiting`、v6/vl 的网关在途计数和 `/health`；
-- 整域空闲 → MinerU unload + 两个容器 stop → release。
-
-### 4.5 08 UI 配置（只改配置，不改代码）
-
-| 配置项 | 值 |
+| 状态 | GPU 占用 |
 |---|---|
-| `mineru_service_url` | `http://192.168.0.71:5555`（不变） |
-| `ocr_service_url` | `http://192.168.0.71:5562`（新） |
-| `acad_service_url` | 不变 |
+| 我们的租约：只加载 PP-OCRv6 | ~0.5G |
+| 我们的租约：VL + PP-OCRv6 | **~17.5G** |
+| 我们的租约：VL（单独） | ~17G |
+| 我们的网关（0 GPU） | 0 |
+| 我们释放/空闲 | **0G** |
+| MinerU 工作 | ~17G |
 
-## 五、调度规则
+约束：
 
-1. **一个租约、引擎互斥**：网关持有 OCR 租约期间，内部锁保证同一时刻只有一个引擎驻留；
-2. **按需启动**：首次请求某引擎时才启动/加载它；切换时先退掉当前引擎；
-3. **网关内排队**：非当前引擎的请求在网关内 FIFO 等待，等当前引擎在途归零后切换；
-   等待超过 `queue_timeout` 返回 504；
-4. **切换顺序**：等在途归零 → 卸载/停止当前引擎 → 启动/加载目标引擎 → `/health` 通过 → 转发；
-5. **失败**：引擎启动/加载超时 → `503 engine_unavailable`，不释放租约，由 idle monitor 处理；
-6. **不抢占**：有在途请求时不停止/卸载；
-7. **让卡**：其它域（IMG/TTS/ASR）需要整卡时，先把当前引擎退掉，再释放租约。
+```text
+MinerU 17G + 我们 VL 17.5G = 34.5G > 24G
+```
 
-## 六、风险
+所以 MinerU 和我们的 VL **不能同时工作**；Aster 的租约队列会串行化。PP-OCRv6 0.5G 可以和我们的 VL 共存（17.5G），因为它在**同一个我们的租约**内。
 
-- **VL 的显存和加载时间未知**，需实测（预计 2–3G、数十秒）；
-- PaddleX 容器 stop/start 比 MinerU 的 sleep 慢，空闲回收会多花几秒到几十秒；
-- `ocr_service_url` 的调用形态若不支持分流，需要 08 侧改成两个地址（这就超出“不改 08”的范围，需另议）；
-- PaddleOCR-VL 1.6 与 PaddleX 版本强相关，镜像和模型版本要一起锁定。
+## 四、我们网关的内部策略
 
-## 七、验收清单
+用户 2026-12-12 明确：**加载策略由我们自己定**，以下都允许：
 
-- [ ] 08 分别用 `mineru`、`ppocrv6`、`vl16` 各跑一份 PDF，结果正确；
-- [ ] 三个引擎都只绑回环，对外只有 5555/5562；
-- [ ] 中心只看到一个 `(srv-d314847b, OCR)` 租约；
-- [ ] 同时提交 MinerU 和 PaddleOCR 任务：串行执行，任一时刻只有一个引擎驻留；
-- [ ] 引擎切换时先退旧引擎再起新引擎，健康检查通过后才转发；
-- [ ] 空闲后当前引擎释放，租约释放；
-- [ ] 再发请求能按需拉起对应引擎；
-- [ ] 旧 `paddleocr-gpu` 停用后 5561 不再对外；
-- [ ] 回滚：`ocr_service_url` 改回旧地址、启动旧容器，UI 无感。
+- VL + PP-OCRv6 同时加载；
+- 用什么加载什么（按需）；
+- 同时加载 / 先后加载；
+- 卸载时一起卸载，或分别卸载。
+
+推荐默认策略（可配置）：
+
+```text
+拿到租约：
+  1. 先起 PP-OCRv6（0.5G，快）
+  2. 有 VL 请求时再起 VL（17G）
+     或按配置两个一起起
+
+处理：
+  /layout-parsing → VL
+  /ocr            → PP-OCRv6
+  两个引擎可同时在内部服务
+
+释放/空闲：
+  VL + PP-OCRv6 一起卸载
+  GPU 0
+  网关继续跑（0G），等下一次租约
+```
+
+- 网关本身不占 GPU；
+- `unload` 后必须实测 GPU 归零（或低于约定阈值）；
+- VL 17G 的加载/卸载为几十秒级，网关队列和 UI 轮询要覆盖。
+
+## 五、阻塞点（确认后才能实施）
+
+### 5.1 跨机租约
+
+我们的网关在 71，中心在 50，需要 `srv-71` 的跨机租约和 server token。调度总览当前写的是 `跨机租约 ❌ 未启用`；这是本方案的前置阻塞。
+
+需要 Aster 提供：
+
+- 租约 API：`POST /api/cluster/acquire|release` 的远程鉴权方式；
+- `srv-71` 的 server token / Agent token 发放方式；
+- 我们的租约域名（例如 `PADDLEOCR`，或 OCR 分类下的子租约）。
+
+### 5.2 VL 接口兼容性
+
+UI 的 `vl16` 是 HPS API：
+
+- 路径：`/layout-parsing`
+- payload：`useLayoutDetection` / `mergeTables` / `relevelTitles` / `maxPixels` / `maxNewTokens` / `vlmExtraArgs`
+
+本方案用 PaddleX `PaddleOCR-VL` 作为后端（7862）。**必须先验证 PaddleX VL 是否接受这套路径/字段**；不兼容则网关做字段翻译，不能假设“UI 只改地址”。
+
+> 不要用抓包判断 vl16：当前 `OCR_SERVICE_URL` 指向 `.70:5564`（HPS 已停），不在 71 的抓包范围内；vl16 的契约以 `ocr_client.py` 为准。
+
+### 5.3 UI 地址是两条，不是一条
+
+要让我们一个网关同时服务 VL 和 PP-OCRv6，UI 需要改 **两个地址**：
+
+| 配置 | 切换后 |
+|---|---|
+| `MINERU_SERVICE_URL` | `http://192.168.0.71:5555`（不变） |
+| `OCR_SERVICE_URL` | `http://192.168.0.71:5562`（VL） |
+| `PPOCRV6_SERVICE_URL` | `http://192.168.0.71:5562`（PP-OCRv6） |
+
+- `ppocrv6_service_url` 当前不在管理面板，只在 `.env`；改它需要重启，或把它加入管理面板。
+- 旧 `paddleocr-gpu` 在切换后停用，5561 不再对外。
+
+### 5.4 上传等待与超时
+
+- UI 上传超时 600s；
+- 网关可能在等 Aster 租约或加载 VL（17G，几十秒）；
+- 建议网关 **先返回 `task_id/queued`，再异步等租约/加载**，不要让 upload 请求挂到 600s 边界；
+- 队列等待上限、加载超时、UI 轮询 1800s 要对齐。
+
+### 5.5 网关归属与 SPOF
+
+- 网关是 71 上新增的 0-GPU 进程，负责两个入口、租约申请/释放、引擎 start/stop、健康检查；
+- 需要明确：谁实现、谁部署、谁重启；
+- 网关挂掉时，VL/PP-OCRv6 两个引擎都不可用；需要 systemd/docker 重启和回滚方案。
+
+### 5.6 VL 部署路线
+
+本方案是 **PaddleX VL-1.6 on 71**（约 17G）。另有 **HPS VL-1.6 on .70 GPU0** 的旧计划（约 15.7G）。两者是不同运行时/API，需二选一：
+
+- 选 71 PaddleX：跟 MinerU 串行，走本方案；
+- 选 .70 HPS：UI 的 `ocr_service_url` 指回 .70:5564，本方案的 VL 部分不实施；但 .70 GPU0/1 是 Aster 受管池，需注册成域或移出。
+
+## 六、部署步骤（71）
+
+### 6.1 模型
+
+- PP-OCRv6：PaddleX 官方检测/识别/方向模型，落到 `/opt/models/PaddlePaddle/PP-OCRv6/`；
+- VL-1.6：`PaddlePaddle/PaddleOCR-VL` 及 PP-DocLayout 版面模型，落到 `/opt/models/PaddlePaddle/PaddleOCR-VL/`；
+- 只放权重，不放代码；下载校验后原子改名。
+
+### 6.2 容器
+
+| 容器 | 镜像 | 启动 | 端口 |
+|---|---|---|---|
+| `paddle-ppocrv6` | `paddleocr-v6:gpu`（现有可复用） | `paddlex --serve --pipeline OCR --host 127.0.0.1 --port 7861` | `127.0.0.1:7861` |
+| `paddle-vl16` | PaddleX 3.6 镜像（新） | `paddlex --serve --pipeline PaddleOCR-VL --host 127.0.0.1 --port 7862` | `127.0.0.1:7862` |
+| `paddle-gateway` | 新（0 GPU） | 监听 `0.0.0.0:5562`，管理租约和引擎 | `0.0.0.0:5562` |
+
+- `paddle-ppocrv6` / `paddle-vl16` 由网关按需 start/stop；`restart=no`；
+- 旧 `paddleocr-gpu` 在切换前保持不动，切换后停用；
+- MinerU 的 5555/5557 不动。
+
+### 6.3 网关
+
+- 外部 5562：
+  - `/layout-parsing` → VL（HPS 兼容或翻译）
+  - `/ocr` → PP-OCRv6
+  - `/health`
+- 向 Aster `acquire` 一个租约（我们是一个租约）；
+- 拿到租约后按策略 start/load 引擎；
+- 空闲/释放：stop/unload 引擎，`release`；
+- **不调用 MinerU 的任何 control/API**（业务上需要 MinerU 的请求由 UI 直接走 5555）。
+
+### 6.4 UI 配置
+
+见 5.3；只改 `.env` 的两个地址，MinerU 不变。
+
+## 七、调度规则
+
+1. Aster 的互斥单位是**租约/域**，不是模型；同一张卡同一时刻一个 active 租约。
+2. MinerU 和我们的网关各自申请租约；谁先拿到谁用，另一个等。
+3. 我们的租约内部：
+   - VL + PP-OCRv6 可同时加载；
+   - 可同时/先后/按需加载；
+   - 空闲一起或分别卸载；
+   - 不做“模型级租约”，也不向 Aster 拆 VL/v6。
+4. 不抢占：当前有在途任务时不卸载；切换/让卡等任务自然结束。
+5. 失败：
+   - 租约等待超时 → `504 queue_timeout`；
+   - VL/v6 启动失败 → `503 engine_unavailable`；
+   - 租约释放失败 → 重试并告警，不能假装已释放。
+6. 空闲 TTL 到期 → 卸载引擎 → 释放租约 → GPU 0。
+
+## 八、风险
+
+- **VL 17G、加载几十秒**：UI 上传/轮询超时要覆盖；网关先返回 task_id 更稳。
+- **VL API 兼容性未知**：PaddleX VL 与 UI 的 HPS `/layout-parsing` 可能不一致，必须先 PoC。
+- **跨机租约未启用**：网关拿不到租约则整个方案无法运行。
+- **网关 SPOF**：0 GPU 网关挂了，VL/v6 都不可用。
+- **PaddleX 版本**：VL-1.6 需 PaddleOCR/PaddleX 3.6；PP-OCRv6 需 3.7+；镜像/模型要锁版本。
+- **旧 5561**：切换后必须停 `paddleocr-gpu`，否则绕过网关。
+- **.70 HPS 与本方案二选一**：不要同时维护两条 VL 路线。
+
+## 九、验收清单
+
+- [ ] 71 同一时刻最多一个 17G 大引擎（MinerU 或我们的 VL）；
+- [ ] 我们的网关只持有一个 PaddleOCR 租约；VL + PP-OCRv6 可在同一租约内同时/按需加载；
+- [ ] 我们释放租约后，VL + v6 卸载，GPU 0；
+- [ ] UI 的 `mineru`、`vl16`、`ppocrv6` 三个引擎各跑一份 PDF，结果正确；
+- [ ] MinerU 和我们的网关互不调用 control；MinerU 需要卡时自己向 Aster 申请并等待；
+- [ ] `PPOCRV6_SERVICE_URL` 已切到 5562，旧 5561 已停；
+- [ ] VL 的 `/layout-parsing` 兼容性或网关翻译已验证；
+- [ ] 上传/排队/加载超时与 UI 600s/1800s 对齐；
+- [ ] 回滚：`OCR_SERVICE_URL`/`PPOCRV6_SERVICE_URL` 改回旧地址，启动旧容器，UI 无感。
