@@ -111,10 +111,10 @@
   .srvin{background:var(--panel2);color:var(--text);border:1px solid var(--line);
          border-radius:6px;padding:6px 8px;min-width:120px}
   .srv-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
-  .srvdom-stopped{border-color:#3a4152;color:var(--muted)}
-  .srvdom-ready{border-color:#22c55e;color:#22c55e;background:rgba(34,197,94,.12)}
-  .srvdom-loading{border-color:#f5c451;color:#f5c451;background:rgba(245,196,81,.12)}
-  .srvdom-busy{border-color:#7aa2ff;color:#7dd3fc;background:rgba(122,162,255,.16)}
+  .srvdom-stopped{border-color:#4b5563;color:#cbd5e1;background:#252b36;font-weight:600}
+  .srvdom-ready{border-color:#22c55e;color:#eafff2;background:#166534;font-weight:700}
+  .srvdom-loading{border-color:#f59e0b;color:#fff7e6;background:#7c4a04;font-weight:700}
+  .srvdom-busy{border-color:#3b82f6;color:#eff6ff;background:#1d4ed8;font-weight:700}
   @media(max-width:900px){.srv-grid{grid-template-columns:1fr}}
   select{background:var(--panel2);color:var(--text);border:1px solid var(--line);
          border-radius:6px;padding:6px 8px}
@@ -2182,7 +2182,7 @@ function srvDomChips(s){
   return on.map(k => {
     const st = ((s.domains||{})[k]||{}).state || "stopped";
     const lbl = LBL[st] || st;
-    return `<button class="mini srvdom-${st}" style="margin-right:6px" onclick="srvOpenDomain('${s.id}','${k}')" title="查看该节点的 ${k} GPU 调度（当前：${lbl}）">${k}<span style="margin-left:6px;font-size:12px;opacity:.9">${lbl}</span></button>`;
+    return `<button class="mini srvdom-${st}" style="margin-right:6px" onclick="srvOpenDomain('${s.id}','${k}')" title="查看该节点的 ${k} GPU 调度（当前：${lbl}）">${k}<span style="margin-left:6px;font-size:12px;font-weight:700">${lbl}</span></button>`;
   }).join("");
 }
 function srvShowLocalDomain(k){
