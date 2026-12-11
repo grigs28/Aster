@@ -29,7 +29,7 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-AGENT_VERSION = "0.3.5"
+AGENT_VERSION = "0.3.6"
 SCHEMA_VERSION = 2
 TOKEN = os.environ.get("IMAGEHUB_AGENT_TOKEN", "").strip()
 MANAGED_GPUS = os.environ.get("IMAGEHUB_AGENT_GPUS", "0,1")
@@ -744,6 +744,8 @@ class Handler(BaseHTTPRequestHandler):
                              "accept-encoding", "transfer-encoding"):
                 continue
             headers[k] = v
+        if TOKEN:
+            headers["X-Node-Token"] = TOKEN     # 节点 BFF 校验调用方
         scheme = "https" if port in _proxy_tls_ports() else "http"
         url = f"{scheme}://127.0.0.1:{port}{path}"
         if scheme == "https":

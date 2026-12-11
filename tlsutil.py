@@ -5,7 +5,8 @@ import os
 def build_uvicorn_cmd(python: str, port: int, cert: str | None,
                       key: str | None) -> list[str]:
     cmd = [python, "-m", "uvicorn", "app:app",
-           "--host", "0.0.0.0", "--port", str(port)]
+           "--host", os.environ.get("IMAGEHUB_HOST", "0.0.0.0"),
+           "--port", str(port)]
     if cert and key and os.path.isfile(cert) and os.path.isfile(key):
         cmd += ["--ssl-certfile", cert, "--ssl-keyfile", key]
     return cmd

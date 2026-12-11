@@ -56,7 +56,7 @@ from starlette.concurrency import run_in_threadpool
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.29.97"        # ImageHub 版本号（1.29.10：版本提醒修复）
+APP_VERSION = "0.29.98"        # ImageHub 版本号（1.29.10：版本提醒修复）
 APP_BUILD = "2026-12-11"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -750,6 +750,9 @@ def _tls_enabled():
 APP_ROLE = os.environ.get("IMAGEHUB_ROLE", "standalone").strip().lower()
 DOMAIN_URL = os.environ.get("IMAGEHUB_DOMAIN_URL", "").strip().rstrip("/")
 DOMAIN_TOKEN = os.environ.get("IMAGEHUB_DOMAIN_TOKEN", "").strip()
+NODE_TOKEN = os.environ.get("IMAGEHUB_NODE_TOKEN", "").strip()
+if APP_ROLE not in ("standalone", "center", "node"):
+    raise RuntimeError(f"未知 IMAGEHUB_ROLE: {APP_ROLE}")
 _INSECURE_SECRETS = {"", "imagehub-dev-secret-change-me", "changeme", "secret"}
 if len(SESSION_SECRET) < 32 or SESSION_SECRET in _INSECURE_SECRETS:
     if APP_ROLE == "center":
@@ -796,22 +799,26 @@ def _forward_auth_ok(request, body):
     return False
 
 
-_NODE_ALLOW = ("/v1/", "/api/compare", "/api/edit", "/api/design/",
-               "/api/video/", "/api/tts/", "/api/asr/", "/api/status",
-               "/api/models", "/api/queue", "/api/gpu", "/api/history",
-               "/api/jobs/", "/image/", "/thumb/", "/api/version")
+_NODE_ALLOW_EXACT = ("/api/status", "/api/models", "/api/queue", "/api/gpu",
+                     "/api/version", "/api/compare", "/api/edit")
+_NODE_ALLOW_PREFIX = ("/v1/", "/api/design/", "/api/video/", "/api/tts/",
+                      "/api/asr/", "/api/history", "/api/jobs/", "/image/",
+                      "/thumb/")
 
 
 def _node_allowed(path):
-    return any(path == p or path.startswith(p.rstrip("/") + "/")
-               or (p.endswith("/") and path.startswith(p))
-               for p in _NODE_ALLOW)
+    return (path in _NODE_ALLOW_EXACT
+            or any(path.startswith(p) for p in _NODE_ALLOW_PREFIX))
 
 
 @app.middleware("http")
 async def _node_gate(request: Request, call_next):
     if APP_ROLE != "node":
         return await call_next(request)
+    if NODE_TOKEN:
+        got = (request.headers.get("x-node-token") or "").strip()
+        if not hmac.compare_digest(got, NODE_TOKEN):
+            return JSONResponse({"error": "unauthorized"}, status_code=401)
     path = request.url.path
     if not _node_allowed(path):
         return JSONResponse({"error": "not found"}, status_code=404)

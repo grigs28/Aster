@@ -1,5 +1,9 @@
 ImageHub
 
+2026-12-11  v0.29.98 节点边界加固（agent 0.3.6）：
+- 节点门改为精确/前缀分离的白名单，未知 IMAGEHUB_ROLE 启动即失败；
+- 节点校验 X-Node-Token（Agent 代理注入），节点 BFF 用 IMAGEHUB_HOST=127.0.0.1 只绑回环；
+- tlsutil 支持 IMAGEHUB_HOST，中心/节点可分别指定绑定地址。
 2026-12-11  v0.29.97 节点角色：
 - IMAGEHUB_ROLE=node：只保留域 API（/v1、/api/compare|edit|design|video|tts|asr|status|models|queue|gpu|history、/image、/thumb、/api/version）；
   Web/SSO/Admin/servers/cluster/settings 一律 404；
