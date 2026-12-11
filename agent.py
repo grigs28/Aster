@@ -32,7 +32,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlsplit
 
-AGENT_VERSION = "0.5.1"
+AGENT_VERSION = "0.5.2"
 SCHEMA_VERSION = 2
 TOKEN = os.environ.get("IMAGEHUB_AGENT_TOKEN", "").strip()
 NODE_TOKEN = os.environ.get("IMAGEHUB_NODE_TOKEN", "").strip()
@@ -891,9 +891,9 @@ def _model_inventory():
 
 
 def _safe_rel(rel):
-    rel = str(rel or "").replace("\\", "/").lstrip("/")
-    if not rel:
-        raise ValueError("文件相对路径为空")
+    rel = str(rel or "").replace("\\", "/")
+    if not rel or rel.startswith("/"):
+        raise ValueError("文件相对路径为空或为绝对路径")
     parts = rel.split("/")
     if any(p in ("", ".", "..") for p in parts):
         raise ValueError(f"文件相对路径不合法: {rel}")

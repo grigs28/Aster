@@ -1,5 +1,6 @@
 ImageHub
 
+2026-12-11  v0.32.2 模型传输路径收紧（agent 0.5.2）：rel 明确拒绝绝对路径（不再 lstrip）。
 2026-12-11  v0.32.1 模型传输加固（agent 0.5.1）：
 - model.pull 每个文件强制 SHA-256，可选 size；相对路径拒绝绝对路径与 .. 穿越；
 - model.fetch 对源端返回的 rel 做同样校验，落盘前 realpath 必须在临时目录内。
