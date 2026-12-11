@@ -40,7 +40,8 @@ if [ -z "$CA_ARG" ] && [[ ! "$PIN" =~ ^[0-9a-f]{64}$ ]]; then
 fi
 
 DIR=/opt/vLLM/imagehub-agent
-mkdir -p "$DIR"; chmod 755 "$DIR"
+mkdir -p "$DIR"
+chown root:root "$DIR"; chmod 755 "$DIR"   # 服务用户只执行，不拥有安装目录
 mkdir -p "$(dirname "$ENV_FILE")"
 TMP=$(mktemp -d /tmp/imagehub-agent.XXXXXX)
 trap 'rm -rf "$TMP"' EXIT

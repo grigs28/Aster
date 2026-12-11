@@ -1,5 +1,7 @@
 ImageHub
 
+2026-12-11  v1.29.76 Agent 安装目录 root 所有：
+- 修复旧安装遗留：安装目录不再归 imagehub-agent，chown root:root。
 2026-12-11  v1.29.75 Agent 安装信任链改造：
 - 修复哈希校验被替换掉的问题（只替换赋值，改用 64hex 正则守卫）；
 - 命令先校验 install.sh SHA-256；脚本 TOFU 校验中心证书指纹（--pin），
