@@ -18,6 +18,7 @@ import argparse
 import base64
 import hashlib
 import hmac
+import http.client
 import json
 import os
 import re
@@ -34,7 +35,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlsplit
 
-AGENT_VERSION = "0.7.1"
+AGENT_VERSION = "0.7.2"
 SCHEMA_VERSION = 2
 TOKEN = os.environ.get("IMAGEHUB_AGENT_TOKEN", "").strip()
 NODE_TOKEN = os.environ.get("IMAGEHUB_NODE_TOKEN", "").strip()
@@ -1316,78 +1317,108 @@ def _ocr_control_url_ok(url=None):
             and bool(port))
 
 
-def _ocr_listener_uids(port):
-    """读 /proc/net/tcp{,6} 拿到监听该端口的套接字属主 uid（不跟随任何配置）。"""
-    uids = []
-    for path in ("/proc/net/tcp", "/proc/net/tcp6"):
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                next(f, None)
-                for line in f:
-                    p = line.split()
-                    if len(p) < 10 or p[3] != "0A":     # 0A = LISTEN
-                        continue
-                    try:
-                        if int(p[1].rsplit(":", 1)[1], 16) != int(port):
+def _ocr_sock_peer_uid_ok(sock, port):
+    """连接建立后校验服务端 socket 属主：True=root，False=非 root，None=无法确认。
+
+    按 (服务端口, 本端临时端口) 匹配 /proc/net/tcp{,6} 的 ESTABLISHED 条目，
+    看的是这次真正 accept 的 socket，而不是连接前的监听快照（避免 TOCTOU）。
+    """
+    try:
+        local_port = int(sock.getsockname()[1])
+    except OSError:
+        return None
+    try:
+        for path in ("/proc/net/tcp", "/proc/net/tcp6"):
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    next(f, None)
+                    for line in f:
+                        p = line.split()
+                        if len(p) < 10 or p[3] != "01":     # 01 = ESTABLISHED
                             continue
-                        uids.append(int(p[7]))
-                    except (ValueError, IndexError):
-                        continue
-        except OSError:
-            continue
-    return uids
+                        try:
+                            lport = int(p[1].rsplit(":", 1)[1], 16)
+                            rport = int(p[2].rsplit(":", 1)[1], 16)
+                        except (ValueError, IndexError):
+                            continue
+                        if lport != int(port) or rport != local_port:
+                            continue
+                        return int(p[7]) == 0
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return None
+        return None                      # 找不到对应连接：fail-closed
+    except Exception:
+        return None
 
 
 def _ocr_control(action, payload=None, timeout=5.0):
     """调用 MinerU 本地控制口（不跟随重定向，响应上限 1MB）。
 
-    发令牌前先确认监听者是 root（Docker 发布的 5557 归 docker-proxy）：
-    本机普通用户在端口空档期抢占时拿不到令牌。
+    令牌只在**确认本次连接的服务端 socket 属主为 root** 之后才写入请求：
+    本机普通用户抢占端口/冒名监听都拿不到令牌（无法确认时返回 control_verify_unavailable）。
     """
     if not OCR_CONTROL_TOKEN:
         return {"ok": False, "error": "control_not_configured"}
     if not _ocr_control_url_ok():
         return {"ok": False, "error": "control_not_loopback"}
     try:
-        port = urlsplit(OCR_CONTROL_URL).port
+        u = urlsplit(OCR_CONTROL_URL)
+        host, port = u.hostname or "", int(u.port)
     except Exception:
         return {"ok": False, "error": "control_not_loopback"}
-    if any(u != 0 for u in _ocr_listener_uids(port)):
-        return {"ok": False, "error": "control_untrusted"}
     method = "GET" if action == "health" else "POST"
-    data = None if method == "GET" else json.dumps(payload or {}).encode()
-    req = urllib.request.Request(
-        OCR_CONTROL_URL + "/control/" + action, data=data, method=method,
-        headers={"X-Control-Token": OCR_CONTROL_TOKEN,
-                 "Accept": "application/json",
-                 "Content-Type": "application/json"})
-    opener = urllib.request.build_opener(_NoRedirect)
+    body = None if method == "GET" else json.dumps(payload or {}).encode()
+    wait = max(1.0, float(timeout))
     try:
-        with opener.open(req, timeout=max(1.0, float(timeout))) as r:
-            raw = r.read(OCR_CONTROL_MAX_BODY + 1)
-    except urllib.error.HTTPError as e:
-        code = int(e.code)
-        try:
-            err = str(json.loads(e.read(65536).decode()).get("error") or "")
-        except Exception:
-            err = ""
-        if code == 401:
-            return {"ok": False, "error": "unauthorized"}
-        if code == 409:
-            return {"ok": False, "error": "busy"}
-        if code == 404:
-            return {"ok": False, "error": "unsupported"}
-        return {"ok": False, "error": (err or f"http_{code}")[:80]}
+        sock = socket.create_connection((host, port), timeout=wait)
+    except OSError:
+        return {"ok": False, "error": "control_unreachable"}
+    try:
+        trusted = _ocr_sock_peer_uid_ok(sock, port)
+        if trusted is None:
+            return {"ok": False, "error": "control_verify_unavailable"}
+        if not trusted:
+            return {"ok": False, "error": "control_untrusted"}
+        hdr = [f"{method} /control/{action} HTTP/1.1",
+               f"Host: {host}",
+               f"X-Control-Token: {OCR_CONTROL_TOKEN}",
+               "Accept: application/json",
+               "Content-Type: application/json"]
+        if body is not None:
+            hdr.append(f"Content-Length: {len(body)}")
+        hdr.append("Connection: close")
+        sock.sendall(("\r\n".join(hdr) + "\r\n\r\n").encode()
+                     + (body or b""))
+        resp = http.client.HTTPResponse(sock, method=method)
+        resp.begin()
+        code = int(resp.status)
+        raw = resp.read(OCR_CONTROL_MAX_BODY + 1)
     except Exception:
         return {"ok": False, "error": "control_unreachable"}
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+    if code == 401:
+        return {"ok": False, "error": "unauthorized"}
+    if code == 409:
+        return {"ok": False, "error": "busy"}
+    if code == 404:
+        return {"ok": False, "error": "unsupported"}
     if len(raw) > OCR_CONTROL_MAX_BODY:
         return {"ok": False, "error": "invalid_response"}
     try:
         d = json.loads(raw.decode("utf-8"))
     except Exception:
-        return {"ok": False, "error": "invalid_response"}
+        d = None
     if not isinstance(d, dict):
-        return {"ok": False, "error": "invalid_response"}
+        return {"ok": False, "error": f"http_{code}" if code >= 400
+                else "invalid_response"}
+    if code >= 400 and d.get("ok") is not False:
+        return {"ok": False, "error": str(d.get("error") or f"http_{code}")[:80]}
     return d
 
 

@@ -138,9 +138,10 @@ Center 地址**。MinerU 只负责在自己的回环端口上把模型状态和�
 
 - Agent 的地址常量：`IMAGEHUB_OCR_CONTROL_URL`，默认 `http://127.0.0.1:5557`；
   只接受**数字回环地址**（`127.0.0.1` / `::1`），`localhost`、域名、非回环一律拒绝（Agent 拒绝启动）；
-- **发令牌前校验监听者**：Agent 读 `/proc/net/tcp{,6}` 确认 5557 的监听进程属主是 root
-  （Docker 发布的端口归 `docker-proxy`，71 实测 uid 0）。若本机普通用户趁端口空档抢占，
-  Agent 返回 `control_untrusted`，**不发送令牌**；令牌只发给 root 拥有的监听者；
+- **令牌只发给已验证的对端**：Agent 先建 TCP 连接，按 (5557, 本端临时端口) 在
+  `/proc/net/tcp{,6}` 找到**本次 accept 的 socket**，属主必须是 root（Docker 发布归 `docker-proxy`），
+  确认后才写入 `X-Control-Token`。本机普通用户抢占/冒名监听拿不到令牌；
+  查不到对端或 /proc 不可读时返回 `control_verify_unavailable`（fail-closed）；
 - Agent 不跟随 3xx 重定向，响应体上限 1MB；
 - 令牌：Agent 从 `/etc/imagehub/agent.env` 读 `MINERU_CONTROL_TOKEN`（0600，root），
   与容器用同一个值；令牌只在本机，不经中心、不下发；
@@ -170,6 +171,7 @@ chmod 600 /etc/imagehub/agent.env
 |---|---|---|
 | 控制口没起 / 容器未运行 | 连接拒绝 | `{"ok":false,"error":"control_unreachable"}` |
 | 监听者不是 root（端口被抢占） | — | `{"ok":false,"error":"control_untrusted"}`，不发送令牌 |
+| 无法确认对端属主 | — | `{"ok":false,"error":"control_verify_unavailable"}`，不发送令牌 |
 | 令牌不对 | `401 {"error":"unauthorized"}` | 原样透传（`ok:false`） |
 | 有在途请求，按约定拒绝 | `409 {"error":"busy"}` | `{"ok":false,"error":"busy"}` |
 | unload 完成但显存未降 | 不应发生；若发生返回 `ok:false` | 视为失败，OCR 域不放卡 |
@@ -348,14 +350,20 @@ curl -s -X POST -H "X-Control-Token: $MINERU_CONTROL_TOKEN" http://127.0.0.1:555
    - `docker port mineru-web` → `7861/tcp -> 127.0.0.1:5557`；`7860/tcp -> 0.0.0.0:5555`
    - `/control/health` 连续 10 次：0.000258–0.000723s（全部 <1ms）
 8. **3xx**：控制口不返回重定向；使用 200/202/401/409/500。
-9. **时间点**：3.4.5 控制面 v0.10.1 于 2026-12-11 21:12 上线，21:14 升到 v0.10.2（仅端口/版本修正）；4.x 升级时间待定。
+9. **时间点**：3.4.5 控制面 v0.10.1 于 2026-12-11 21:12 上线，21:14 升到 v0.10.2（端口/版本修正），22:10 升到 v0.10.3（waiting/queued 字段）；4.x 升级时间待定。
 
 ### 7.6.2 仍需确认/实施（MinerU 侧看到的问题）
 
-1. **5555 无租约等待语义（第八节 R2 / 方案 A）尚未实现**：当前直连 5555 在已加载时直接处理；未加载时默认 `MINERU_CONTROL_AUTO_LOAD=1` 自动加载，设 `0` 则请求失败。两种行为都不是 R2 要求的“无租约时保持 waiting、不自动 load、不返回 409/503”。需要明确 5555 入口的 acquire 由谁执行（MinerU 容器内 / 节点 OCR 域服务 / Agent），并给出 `/api/task/{id}` 的 waiting 返回格式。
-2. **文档第八节 8.7 仍写 5556**：实际控制口已改为 5557（7.5/7.7 已确认），8.7/8.5 的 5556 引用需同步为 5557，避免 Agent/UI 误配。
+1. **5555 入口的租约归属已由 7.8 明确**：Aster 在 71 部署 OCR 网关执行 acquire/release，MinerU 不接触中心/Agent 令牌。阶段二 MinerU 侧待办：
+   - ✅ **v0.10.3 已实现** `GET /api/task/{id}` 的 `waiting/queued/queue_position`（PENDING/QUEUED → `waiting=true`；QUEUED 带 1-based FCFS 队列位置）；
+   - 切换时关闭默认自动加载（`MINERU_CONTROL_AUTO_LOAD=0`）；
+   - 配合把 5555 映射改为只绑回环（`127.0.0.1`），由 OCR 网关对外监听。
+   阶段一（当前）保持现状，无阻塞。
+2. **5556 旧引用已清理**：控制口统一为 5557；本文档除 7.5 的端口冲突说明外，不再使用 5556。
 3. **令牌交接与 Agent 部署**：令牌需线下交给 Aster 运维；Agent 0.7.0 写入 `/etc/imagehub/agent.env` 并重启，需用户确认。
 4. **PP-OCRv6（5561）与 HPS（.70 GPU0）**：属于 Aster/调度归属问题，不是 MinerU 控制面阻塞项，等待 Aster 结论。
+
+阶段二实施顺序：Aster OCR 网关 → MinerU 补 waiting 字段（✅ v0.10.3 已完成） + 关闭 auto-load + 5555 回环映射 → 联调验收。
 
 ### 7.7 Aster 实测记录（71，2026-12-11）
 
@@ -401,6 +409,15 @@ UI → 71:5555（OCR 网关）
      拿到租约后调用 `/control/load`；否则无租约的请求会把模型拉起，绕过中心调度。
 - 阶段一（当前）**没有阻塞**：控制面保持现状，UI 继续直连 5555，行为不变；
   阶段二等上述网关与 waiting 字段就绪后再切换，切换前 UI 不需要改。
+- **网关实现（Aster 侧，已完成代码）**：`ocr_gateway.py`（v0.1.0，纯标准库）
+  - `OCR_GATEWAY_MODE=cluster`：请求先 `POST /api/cluster/lease/acquire`（节点令牌，
+    `server_id` 由令牌决定），拿到租约后经本机 Agent `ocr.load`，再转发；
+    等待超时返回 `504 queue_timeout`；空闲 `IDLE_GRACE` 后 `ocr.unload` 并释放租约；
+  - `local` 模式：只转发（阶段一联调）；
+  - 配置样例 `tools/ocr-gateway.env.example`，systemd 单元 `tools/ocr-gateway.service`，
+    部署到 `/opt/Aster/ocr-gateway/ocr_gateway.py` + `/etc/imagehub/ocr-gateway.env`；
+  - 中心新增节点租约接口 `POST /api/cluster/lease/{acquire,release,renew}`，
+    用 Agent 令牌认证并按 server_id 隔离，节点不能操作别的服务器的租约。
 
 ---
 

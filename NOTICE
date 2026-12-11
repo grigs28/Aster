@@ -1,5 +1,15 @@
 ImageHub
 
+2026-12-11  v0.36.8 OCR 网关 + 控制口对端校验（agent 0.7.2）：
+- 新网关：对外 5555（可配），先申请中心租约、经本机 Agent load 后转发 MinerU；
+  无租约等待（504 queue_timeout），空闲 IDLE_GRACE 后 unload + release；
+  local 模式只转发，供阶段一联调；
+- 中心新增节点租约接口 /api/cluster/lease/{acquire,release,renew}：Agent 令牌认证，
+  server_id 由令牌决定；放行已登记服务器，远端受管 GPU 以 Agent 上报为准；
+- 安全：Agent 改在连接建立后按“本次 accept 的 socket 属主”校验（消除 TOCTOU），
+  属主非 root 返回 control_untrusted，无法确认返回 control_verify_unavailable，
+  两种情况都不发送 X-Control-Token；
+- tools/ocr-gateway.service、tools/ocr-gateway.env.example，部署到 /opt/Aster/ocr-gateway。
 2026-12-11  v0.36.7 OCR 控制口令牌防泄漏（agent 0.7.1）：
 - 控制口地址只接受数字回环（127.0.0.1 / ::1），不再接受 localhost/域名；
 - 发 X-Control-Token 前读 /proc/net/tcp{,6} 校验监听者 uid 必须是 root

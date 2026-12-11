@@ -1,0 +1,17 @@
+[Unit]
+Description=Aster OCR gateway
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/imagehub/ocr-gateway.env
+Environment=PYTHONSAFEPATH=1
+ExecStart=/usr/bin/env python3 -I /opt/Aster/ocr-gateway/ocr_gateway.py
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

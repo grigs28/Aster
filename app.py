@@ -56,7 +56,7 @@ from starlette.concurrency import run_in_threadpool
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.36.7"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.36.8"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-11"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -4935,16 +4935,35 @@ _cluster_sweeper = None
 
 
 def _cluster_server_ok(server_id):
-    """阶段 A 只允许本机；多机阶段改为校验 _servers_cfg() 注册表。"""
-    return server_id == "local"
+    """local 或已注册、启用的服务器（跨机租约由节点令牌认证后进入）。"""
+    sid = str(server_id or "")
+    if sid == "local":
+        return True
+    return any(isinstance(s, dict) and str(s.get("id") or "") == sid
+               and bool(s.get("enabled", True))
+               for s in _servers_cfg())
 
 
 def _cluster_managed(server_id):
-    v = _settings.get("managed_gpus")
-    if not isinstance(v, list):
-        v = [0, 1]
-    allowed = set(_gpu_indices())
-    return sorted({int(g) for g in v if int(g) in allowed})
+    if str(server_id or "") == "local":
+        v = _settings.get("managed_gpus")
+        if not isinstance(v, list):
+            v = [0, 1]
+        allowed = set(_gpu_indices())
+        return sorted({int(g) for g in v if int(g) in allowed})
+    # 远端服务器：以 Agent 最近一次上报的 GPU 列表为准
+    idx = set()
+    try:
+        st = _agent_status_get(server_id)
+        for g in (st.get("gpus") or []):
+            if isinstance(g, dict) and g.get("index") is not None:
+                try:
+                    idx.add(int(g["index"]))
+                except (TypeError, ValueError):
+                    pass
+    except Exception:
+        idx = set()
+    return sorted(idx) if idx else [0]
 
 
 def _cluster_ensure():
@@ -5220,6 +5239,73 @@ def api_cluster_renew(req: dict, request: Request):
         if int(epoch) != int(l["epoch"]):
             raise HTTPException(409, "epoch 不匹配")
         ttl = int(req.get("ttl_s") or 300)
+        l["expires_at"] = (time.time() + ttl) if ttl else 0.0
+        _cluster_write_lease(l)
+    return {"ok": True, "expires_at": l["expires_at"]}
+
+
+@app.post("/api/cluster/lease/acquire")
+def api_cluster_lease_acquire(req: dict, request: Request):
+    """节点侧申请租约（X-Agent-Token，server_id 由令牌决定）。"""
+    sid = _node_lease_auth(request)
+    dom = str(req.get("domain") or "").upper()
+    if dom not in _CLUSTER_DOMAINS:
+        raise HTTPException(400, "domain 不合法")
+    try:
+        l = _cluster_acquire(sid, dom, req.get("gpus") or [],
+                             req.get("workers") or 0,
+                             req.get("mem_budget_mb") or 0,
+                             int(req.get("ttl_s") or 900),
+                             int(req.get("wait_s") or 600))
+    except TimeoutError:
+        raise HTTPException(504, "等待 GPU 租约超时")
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return {"ok": True, "lease_id": l["lease_id"], "epoch": l["epoch"],
+            "server_id": l["server_id"], "gpus": sorted(l["gpus"]),
+            "workers": l["workers"], "expires_at": l["expires_at"]}
+
+
+def _node_lease_owned(lid, epoch, dom, sid):
+    with _cluster_cv:
+        _cluster_ensure()
+        l = _cluster_leases.get(lid)
+        if not l or l["state"] != "active" or l["server_id"] != sid:
+            raise HTTPException(404, "租约不存在或已释放")
+        if l["domain"] != dom:
+            raise HTTPException(403, "domain 与租约不匹配")
+        if int(epoch) != int(l["epoch"]):
+            raise HTTPException(409, "epoch 不匹配")
+        return l
+
+
+@app.post("/api/cluster/lease/release")
+def api_cluster_lease_release(req: dict, request: Request):
+    sid = _node_lease_auth(request)
+    lid = str(req.get("lease_id") or "")
+    dom = str(req.get("domain") or "").upper()
+    epoch = req.get("epoch")
+    if epoch is None:
+        raise HTTPException(400, "epoch 必须提供")
+    l = _node_lease_owned(lid, int(epoch), dom, sid)
+    with _cluster_cv:
+        ok = _cluster_release_locked(l["lease_id"], int(epoch))
+        if ok:
+            _cluster_dispatch_waiters_locked()
+    return {"ok": bool(ok)}
+
+
+@app.post("/api/cluster/lease/renew")
+def api_cluster_lease_renew(req: dict, request: Request):
+    sid = _node_lease_auth(request)
+    lid = str(req.get("lease_id") or "")
+    dom = str(req.get("domain") or "").upper()
+    epoch = req.get("epoch")
+    if epoch is None:
+        raise HTTPException(400, "epoch 必须提供")
+    l = _node_lease_owned(lid, int(epoch), dom, sid)
+    with _cluster_cv:
+        ttl = int(req.get("ttl_s") or 900)
         l["expires_at"] = (time.time() + ttl) if ttl else 0.0
         _cluster_write_lease(l)
     return {"ok": True, "expires_at": l["expires_at"]}
@@ -5822,6 +5908,34 @@ def _agent_token_ok(tok):
         return False
     h = _agent_hash(tok)
     return any(hmac.compare_digest(h, t) for t in _agent_tokens())
+
+
+def _agent_server_by_token(tok):
+    """节点令牌 -> server_id；local 或已注册服务器的 Agent 令牌。"""
+    if not tok:
+        return ""
+    h = _agent_hash(tok)
+    lh = str(_settings.get("local_agent_token_hash") or "")
+    if lh and hmac.compare_digest(h, lh):
+        return "local"
+    for s in _servers_cfg():
+        if not isinstance(s, dict) or not s.get("enabled", True):
+            continue
+        th = str(s.get("agent_token_hash") or "")
+        if th and hmac.compare_digest(h, th):
+            return str(s.get("id") or "")
+    return ""
+
+
+def _node_lease_auth(request):
+    """节点侧租约接口鉴权：返回令牌对应的 server_id，无效则 401。"""
+    tok = (request.headers.get("x-agent-token")
+           or request.headers.get("authorization", "").replace("Bearer ", "")
+           or "").strip()
+    sid = _agent_server_by_token(tok)
+    if not sid:
+        raise HTTPException(401, "节点令牌无效")
+    return sid
 
 
 def _center_base(request):
