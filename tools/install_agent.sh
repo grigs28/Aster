@@ -79,7 +79,9 @@ UNIT
 chmod 644 /etc/systemd/system/imagehub-agent.service
 
 systemctl daemon-reload
-systemctl enable --now imagehub-agent
+systemctl enable imagehub-agent
+# 已运行的服务不会因 enable --now 重载新 unit/token，必须显式重启
+systemctl restart imagehub-agent
 sleep 1
 systemctl --no-pager --full status imagehub-agent | head -5 || true
 echo "Agent 已安装：http://$HOST:$PORT/agent/health（仅允许中心访问，建议防火墙限定来源）"

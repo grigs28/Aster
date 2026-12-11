@@ -1,5 +1,8 @@
 ImageHub
 
+2026-12-11  v1.29.72 Agent 升级与地址修复：
+- 安装脚本在 enable 后显式 restart，确保轮换后的 token 生效；
+- 本机地址缺失/为回环时用主网卡 IPv4 兜底（--host 绑定内网 IP）。
 2026-12-11  v1.29.71 Agent 安装安全加固：
 - 安装脚本仅接受 HTTPS，注入并校验 agent.py SHA-256；
 - Agent token 每次生成轮换、只存 SHA-256，明文仅展示一次；

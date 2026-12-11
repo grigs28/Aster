@@ -53,7 +53,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.29.71"        # ImageHub 版本号（1.29.10：版本提醒修复）
+APP_VERSION = "1.29.72"        # ImageHub 版本号（1.29.10：版本提醒修复）
 APP_BUILD = "2026-12-10"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -5117,6 +5117,28 @@ def api_cluster_status(request: Request):
 _AGENT_FILES = {"install.sh": "tools/install_agent.sh", "agent.py": "agent.py"}
 
 
+def _primary_ip():
+    """本机内网 IPv4（local_address 缺失/为回环时兜底）。"""
+    import socket
+    try:
+        out = socket.gethostbyname_ex(socket.gethostname())[2]
+        for ip in out:
+            if not ip.startswith("127."):
+                return ip
+    except Exception:
+        pass
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("192.168.0.1", 80))
+        ip = s.getsockname()[0]
+        s.close()
+        if ip and not ip.startswith("127."):
+            return ip
+    except Exception:
+        pass
+    return ""
+
+
 def _agent_hash(tok):
     return hashlib.sha256(str(tok).encode("utf-8")).hexdigest()
 
@@ -5173,8 +5195,12 @@ def api_server_agent_install(sid: str, request: Request):
         node_host = urlsplit(raw).hostname or ""
     except Exception:
         node_host = ""
+    if not node_host or node_host.startswith("127."):
+        alt = _primary_ip()
+        if alt:
+            node_host = alt
     if not node_host:
-        raise HTTPException(400, "无法从服务器地址解析内网 IP，请先在编辑里填写")
+        raise HTTPException(400, "无法解析内网 IP，请先在编辑里填写服务器地址")
     # 每次生成都轮换 token（旧 token 立即失效，需重装 Agent）
     tok = uuid.uuid4().hex
     if sid == "local":
