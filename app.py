@@ -51,7 +51,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.29.65"        # ImageHub 版本号（1.29.10：版本提醒修复）
+APP_VERSION = "1.29.66"        # ImageHub 版本号（1.29.10：版本提醒修复）
 APP_BUILD = "2026-12-10"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -4869,7 +4869,7 @@ def _cluster_dispatch_waiters_locked():
         if w["lease"] is not None:
             remain.append(w)
             continue
-        if w["gpus"] and w["gpus"] <= _cluster_free_gpus(w["server_id"]):
+        if w["gpus"] and w["gpus"] <= set(_cluster_free_gpus(w["server_id"])):
             l = _cluster_grant(w["server_id"], w["domain"], w["gpus"],
                                w["workers"], w["mem"], w.get("ttl_s", 0))
             w["lease"] = l
@@ -4910,7 +4910,7 @@ def _cluster_acquire(server_id, domain, gpus, workers, mem, ttl_s, wait_s):
                     and l["state"] == "active"):
                 if gpus <= l["gpus"]:
                     return l
-                if gpus <= _cluster_free_gpus(server_id) | l["gpus"]:
+                if gpus <= (set(_cluster_free_gpus(server_id)) | l["gpus"]):
                     l["gpus"] = gpus
                     l["workers"] = max(int(workers or 0), l["workers"])
                     l["mem_budget_mb"] = max(int(mem or 0), l["mem_budget_mb"])

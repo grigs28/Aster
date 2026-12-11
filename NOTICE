@@ -1,5 +1,8 @@
 ImageHub
 
+2026-12-11  v1.29.66 修复中心租约回填类型错误：
+- _cluster_free_gpus 返回 list，回填/扩容处与 set 做 <= 比较抛 TypeError，
+  导致 release 500、等待域永远等不到租约；改为统一转 set 比较。
 2026-12-11  v1.29.65 中心调度（GPU 租约）阶段 A：
 - 新增 /api/cluster/acquire|release|renew|heartbeat|status；
 - 受管 GPU 账本（settings.managed_gpus，默认 [0,1]）、租约 epoch、TTL、心跳；
