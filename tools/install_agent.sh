@@ -113,6 +113,8 @@ fi
 
 # 下载 Agent 到 root 临时目录，校验后 install 落位
 EXPECTED_SHA="__AGENT_SHA256__"
+EXPECTED_RPUB_SHA="__RELEASE_PUB_SHA256__"
+[[ "$EXPECTED_RPUB_SHA" =~ ^[0-9a-f]{64}$ ]] || { echo "缺少发布公钥哈希（脚本未经中心下发），拒绝安装"; exit 3; }
 [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{64}$ ]] || { echo "缺少可信哈希（脚本未经中心下发），拒绝安装"; exit 3; }
 # token 走 curl 配置文件（进程 argv 不可见）
 curl -fsSL --max-redirs 0 --cacert "$CA" \
@@ -144,8 +146,12 @@ fi
 # 发布公钥：Agent 自动更新只认离线签名
 if curl -fsSL --max-redirs 0 --cacert "$CA" \
      "$CENTER/api/cluster/agent/release.pub" -o "$TMP/agent-sign.pub" 2>/dev/null; then
+  GOT_RPUB=$(sha256sum "$TMP/agent-sign.pub" | cut -d' ' -f1)
+  if [ "$GOT_RPUB" != "$EXPECTED_RPUB_SHA" ]; then
+    echo "发布公钥校验失败：期望 $EXPECTED_RPUB_SHA，实际 $GOT_RPUB"; exit 3
+  fi
   install -m 644 -o root -g root "$TMP/agent-sign.pub" /etc/imagehub/agent-sign.pub
-  echo "发布公钥已安装"
+  echo "发布公钥已安装（哈希校验通过）"
 else
   echo "警告：未获取发布公钥，Agent 自动更新会拒绝（fail-closed）"
 fi

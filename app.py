@@ -56,7 +56,7 @@ from starlette.concurrency import run_in_threadpool
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.34.1"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.34.2"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-11"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -5707,8 +5707,14 @@ def _agent_install_script():
             content = f.read()
         with open(os.path.join(BASE_DIR, "agent.py"), "rb") as f:
             digest = hashlib.sha256(f.read()).hexdigest()
-        return content.replace('EXPECTED_SHA="__AGENT_SHA256__"',
-                               f'EXPECTED_SHA="{digest}"')
+        rel_pub = os.environ.get("IMAGEHUB_AGENT_RELEASE_PUB",
+                                 os.path.join(BASE_DIR, "agent-release.pub"))
+        with open(rel_pub, "rb") as f:
+            pub_digest = hashlib.sha256(f.read()).hexdigest()
+        content = content.replace('EXPECTED_SHA="__AGENT_SHA256__"',
+                                   f'EXPECTED_SHA="{digest}"')
+        return content.replace(__RELEASE_PUB_SHA256__,
+                               f'"{pub_digest}"')
     except OSError:
         return ""
 
@@ -5953,14 +5959,11 @@ def api_cluster_agent_manifest(request: Request):
     ts = d.get("ts") or 0
     if len(sha) != 64:
         raise HTTPException(503, "发布清单不合法")
-    # 兼容旧 Agent（0.5.x 用 HMAC）；新 Agent 用 sig_rsa
-    sig = hmac.new(tok.encode(), f"{aver}|{sha}|{ts}".encode(),
-                   hashlib.sha256).hexdigest()
     inst = _agent_install_script()
     if not inst:
         raise HTTPException(404, "install.sh 不存在")
     out = dict(d)
-    out.update({"version": APP_VERSION, "sig": sig,
+    out.update({"version": APP_VERSION,
                 "install_sh_sha256": hashlib.sha256(inst.encode()).hexdigest()})
     return out
 
