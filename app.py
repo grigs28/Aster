@@ -54,7 +54,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.29.83"        # ImageHub 版本号（1.29.10：版本提醒修复）
+APP_VERSION = "0.29.84"        # ImageHub 版本号（1.29.10：版本提醒修复）
 APP_BUILD = "2026-12-11"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -4579,7 +4579,8 @@ def _local_server_payload(request):
     _dst = _domain_state()
     return {
         "id": "local", "label": _settings.get("local_label") or "本机（当前服务器）",
-        "address": _settings.get("local_address") or request.headers.get("host", ""),
+        "address": (_settings.get("local_address") or _primary_ip()
+                    or request.headers.get("host", "")),
         "online": True, "local": True, "enabled": True, "drain": False,
         "domains": {
             "IMG": {"enabled": _local_domain_on("IMG"), "state": _dst.get("IMG", "stopped"),
@@ -5395,18 +5396,20 @@ def _agent_token_ok(tok):
 
 
 def _center_base(request):
-    """中心对外地址：主机名取本机配置/主网卡 IP，端口优先 local_address。
+    """中心对外地址：主机名取本机配置/主网卡 IP，端口取本进程实际监听端口。
 
-    不信任浏览器 Host（Web 以后迁到 50 时 Host 会是 50，不能写进 Agent 的 --center）。
+    不信任浏览器 Host（Web 迁到 50 后 Host 是 50，代理端口也可能是 443/8443，
+    都不能写进 Agent 的 --center）。ASGI scope["server"] 是客户端连到本进程的
+    本地地址（如 192.168.0.70:5569），反代场景下仍然是中心真实端口。
     返回 (scheme://, host, port)。
     """
     from urllib.parse import urlsplit
-    host_hdr = request.headers.get("host") or "127.0.0.1:5569"
+    scope_srv = request.scope.get("server") or ("", None)
+    srv_host, srv_port = scope_srv[0], scope_srv[1]
     try:
-        hp = urlsplit("//" + host_hdr)
-        hdr_host, hdr_port = hp.hostname or "", hp.port
-    except Exception:
-        hdr_host, hdr_port = "", None
+        srv_port = int(srv_port) if srv_port else None
+    except (TypeError, ValueError):
+        srv_port = None
     cand = str(_settings.get("local_address") or "").strip()
     cand_host, cand_port = "", None
     if cand:
@@ -5418,8 +5421,8 @@ def _center_base(request):
             cand_host, cand_port = "", None
     host = cand_host
     if not host or host.startswith("127.") or host == "localhost":
-        host = _primary_ip() or hdr_host or ""
-    port = cand_port or hdr_port or 5569
+        host = _primary_ip() or srv_host or ""
+    port = cand_port or srv_port or 5569
     if not 0 < int(port) < 65536:
         port = 5569
     scheme = "https://" if _tls_enabled() else "http://"
