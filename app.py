@@ -56,7 +56,7 @@ from starlette.concurrency import run_in_threadpool
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.31.1"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.31.2"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-11"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -5702,6 +5702,19 @@ def api_cluster_agent_ca():
     data = _agent_cert_bytes()
     if not data:
         raise HTTPException(404, "证书不存在")
+    return Response(content=data, media_type="application/x-pem-file")
+
+
+@app.get("/api/cluster/agent/root-ca.crt")
+def api_cluster_agent_root_ca():
+    """分发中心证书的根 CA（Agent 自动更新校验链用）。"""
+    path = os.environ.get("IMAGEHUB_AGENT_ROOT_CA",
+                          os.path.join(BASE_DIR, "tproxy-ca.crt"))
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except OSError:
+        raise HTTPException(404, "根 CA 不存在")
     return Response(content=data, media_type="application/x-pem-file")
 
 

@@ -92,7 +92,14 @@ else
   CA="$TMP/ca.crt"
   echo "中心证书指纹校验通过"
 fi
-install -m 644 -o root -g root "$CA" /etc/imagehub/agent-ca.crt
+# Agent 自动更新需要根 CA 校验链；优先取中心分发的根 CA，失败则退回当前证书
+ROOT_CA="$TMP/root-ca.crt"
+if curl -fsSL -k "$CENTER/api/cluster/agent/root-ca.crt" -o "$ROOT_CA" 2>/dev/null; then
+  install -m 644 -o root -g root "$ROOT_CA" /etc/imagehub/agent-ca.crt
+  CA="$ROOT_CA"
+else
+  install -m 644 -o root -g root "$CA" /etc/imagehub/agent-ca.crt
+fi
 
 # 下载 Agent 到 root 临时目录，校验后 install 落位
 EXPECTED_SHA="__AGENT_SHA256__"

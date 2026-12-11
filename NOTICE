@@ -1,5 +1,8 @@
 ImageHub
 
+2026-12-11  v0.31.2 根 CA 分发（Agent 自动更新）：
+- 中心新增 /api/cluster/agent/root-ca.crt（TProxy 根 CA），安装脚本用它作为 agent-ca.crt；
+- 修复 Agent 更新检查 “unable to get local issuer certificate”（此前把服务器证书当 CA）。
 2026-12-11  v0.31.1 服务端口收回回环：
 - 图像直连服务（5560~5568）统一 --host 127.0.0.1，h3 的 sd-server --listen-ip 127.0.0.1；
 - TTS 网关 tts-multi.service 改为 --host 127.0.0.1（空闲时重启生效）；
