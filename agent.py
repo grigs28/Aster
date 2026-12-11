@@ -30,8 +30,9 @@ import time
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, quote, urlsplit
 
-AGENT_VERSION = "0.4.1"
+AGENT_VERSION = "0.5.0"
 SCHEMA_VERSION = 2
 TOKEN = os.environ.get("IMAGEHUB_AGENT_TOKEN", "").strip()
 NODE_TOKEN = os.environ.get("IMAGEHUB_NODE_TOKEN", "").strip()
@@ -39,6 +40,14 @@ AGENT_CENTER = os.environ.get("IMAGEHUB_AGENT_CENTER", "").strip().rstrip("/")
 AGENT_CA = os.environ.get("IMAGEHUB_AGENT_CA", "/etc/imagehub/agent-ca.crt")
 AUTO_UPDATE = os.environ.get("IMAGEHUB_AGENT_AUTO_UPDATE", "0") == "1"
 UPDATE_INTERVAL = int(os.environ.get("IMAGEHUB_AGENT_UPDATE_INTERVAL", "21600"))
+MODEL_ROOT = os.environ.get("IMAGEHUB_MODEL_ROOT", "/opt/models")
+INCOMING = os.path.join(MODEL_ROOT, ".incoming")
+_MODEL_URL_HOSTS = set(h.strip().lower() for h in os.environ.get(
+    "IMAGEHUB_MODEL_URL_HOSTS",
+    "modelscope.cn,www.modelscope.cn,huggingface.co,cdn-lfs.huggingface.co,"
+    "cdn-lfs.hf.co,hf-mirror.com").split(",") if h.strip())
+_tickets = {}
+_tickets_lock = threading.Lock()
 MANAGED_GPUS = os.environ.get("IMAGEHUB_AGENT_GPUS", "0,1")
 MANIFEST_PATH = os.environ.get("IMAGEHUB_AGENT_MANIFEST",
                                "/etc/imagehub/agent_services.json")
@@ -794,6 +803,206 @@ def _update_loop():
         time.sleep(max(600, UPDATE_INTERVAL))
 
 
+def _safe_name(x):
+    return bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", str(x or "")))
+
+
+def _model_dir(vendor, model):
+    if not _safe_name(vendor) or not _safe_name(model):
+        raise ValueError("vendor/model 名称不合法")
+    root = os.path.realpath(MODEL_ROOT)
+    p = os.path.realpath(os.path.join(root, vendor, model))
+    if not p.startswith(root + os.sep):
+        raise ValueError("目标路径越界")
+    return p
+
+
+def _list_files(base):
+    out = []
+    for dirpath, _dirs, files in os.walk(base):
+        for fn in files:
+            full = os.path.join(dirpath, fn)
+            try:
+                out.append({"rel": os.path.relpath(full, base),
+                            "size": os.path.getsize(full)})
+            except OSError:
+                pass
+    return out
+
+
+def _ticket_allow(ticket, prefix, target_ip, ttl):
+    root = os.path.realpath(MODEL_ROOT)
+    rp = os.path.realpath(prefix)
+    if not (rp == root or rp.startswith(root + os.sep)):
+        raise ValueError("票据路径越界")
+    with _tickets_lock:
+        _tickets[str(ticket)] = {"prefix": rp, "target": str(target_ip or ""),
+                                 "exp": time.time() + max(30, min(int(ttl or 600), 3600))}
+
+
+def _ticket_ok(ticket, path, ip):
+    with _tickets_lock:
+        t = _tickets.get(str(ticket))
+        if not t or t["exp"] < time.time():
+            return False
+        if t["target"] and str(ip) != t["target"]:
+            return False
+        rp = os.path.realpath(path)
+        return rp == t["prefix"] or rp.startswith(t["prefix"] + os.sep)
+
+
+def _model_has(vendor, model):
+    base = _model_dir(vendor, model)
+    if not os.path.isdir(base):
+        return {"exists": False, "path": base}
+    files = _list_files(base)
+    return {"exists": True, "path": base, "files": len(files),
+            "size": sum(f["size"] for f in files)}
+
+
+def _model_inventory():
+    root = os.path.realpath(MODEL_ROOT)
+    out = []
+    try:
+        vendors = sorted(os.listdir(root))
+    except OSError:
+        return {"root": root, "models": []}
+    for v in vendors:
+        if v.startswith("."):
+            continue
+        vp = os.path.join(root, v)
+        if not os.path.isdir(vp):
+            continue
+        try:
+            names = sorted(os.listdir(vp))
+        except OSError:
+            continue
+        for m in names:
+            if m.startswith("."):
+                continue
+            mp = os.path.join(vp, m)
+            if not os.path.isdir(mp):
+                continue
+            files = _list_files(mp)
+            out.append({"vendor": v, "model": m, "path": mp,
+                        "files": len(files),
+                        "size": sum(f["size"] for f in files)})
+    return {"root": root, "models": out}
+
+
+def _incoming_dir(vendor, model):
+    os.makedirs(INCOMING, exist_ok=True)
+    return os.path.join(INCOMING, f"{vendor}__{model}.{int(time.time() * 1000)}")
+
+
+def _promote(tmp_dir, vendor, model, force=False):
+    final = _model_dir(vendor, model)
+    if os.path.exists(final):
+        if not force:
+            raise ValueError(f"目标已存在: {final}")
+        bak = final + f".bak.{int(time.time())}"
+        os.replace(final, bak)
+    os.makedirs(os.path.dirname(final), exist_ok=True)
+    os.replace(tmp_dir, final)
+    return final
+
+
+def _download_to(url, dest, limit=0):
+    req = urllib.request.Request(url, headers={"User-Agent": "AsterAgent"})
+    opener = urllib.request.build_opener(_NoRedirect)
+    with opener.open(req, timeout=PROXY_TIMEOUT) as r:
+        cl = r.headers.get("Content-Length")
+        if limit and cl and int(cl) > limit:
+            raise ValueError("文件超过大小上限")
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        h = hashlib.sha256()
+        with open(dest, "wb") as f:
+            while True:
+                chunk = r.read(1024 * 1024)
+                if not chunk:
+                    break
+                h.update(chunk)
+                f.write(chunk)
+    return h.hexdigest()
+
+
+def _url_allowed(url):
+    from urllib.parse import urlsplit
+    try:
+        u = urlsplit(url)
+    except Exception:
+        return False
+    if u.scheme not in ("http", "https"):
+        return False
+    return (u.hostname or "").lower() in _MODEL_URL_HOSTS
+
+
+def _model_pull(vendor, model, files, force=False):
+    if not isinstance(files, list) or not files:
+        raise ValueError("files 不能为空")
+    tmp = _incoming_dir(vendor, model)
+    try:
+        for f in files:
+            url = str(f.get("url") or "")
+            rel = str(f.get("rel") or "").lstrip("/")
+            if not url or not rel or ".." in rel.split("/"):
+                raise ValueError("文件项不合法")
+            if not _url_allowed(url):
+                raise ValueError(f"下载源不在白名单: {url}")
+            dest = os.path.join(tmp, rel)
+            sha = _download_to(url, dest)
+            want = str(f.get("sha256") or "")
+            if want and sha != want:
+                raise ValueError(f"SHA-256 不匹配: {rel}")
+        final = _promote(tmp, vendor, model, force)
+        return {"pulled": True, "path": final, "files": len(files)}
+    except Exception:
+        import shutil
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+
+
+def _model_fetch(vendor, model, base_url, ticket, force=False):
+    from urllib.parse import quote
+    base = str(base_url or "").rstrip("/")
+    if not base.startswith("http://") and not base.startswith("https://"):
+        raise ValueError("base_url 不合法")
+    target = _model_dir(vendor, model)
+    lst_url = base + "/agent/asset/list?path=" + quote(target)
+    req = urllib.request.Request(lst_url, headers={"X-Transfer-Ticket": ticket})
+    with urllib.request.build_opener(_NoRedirect).open(req, timeout=60) as r:
+        data = json.loads(r.read(4 * 1024 * 1024).decode())
+    files = data.get("files") or []
+    if not files:
+        raise ValueError("源端没有文件")
+    tmp = _incoming_dir(vendor, model)
+    try:
+        for f in files:
+            rel = str(f.get("rel") or "")
+            if not rel or ".." in rel.split("/"):
+                continue
+            src = target + os.sep + rel
+            url = base + "/agent/asset/file?path=" + quote(src)
+            dest = os.path.join(tmp, rel)
+            req = urllib.request.Request(url, headers={"X-Transfer-Ticket": ticket})
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            with urllib.request.build_opener(_NoRedirect).open(req, timeout=PROXY_TIMEOUT) as r:
+                with open(dest, "wb") as out:
+                    while True:
+                        chunk = r.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        out.write(chunk)
+            if os.path.getsize(dest) != int(f.get("size") or 0):
+                raise ValueError(f"大小不一致: {rel}")
+        final = _promote(tmp, vendor, model, force)
+        return {"fetched": True, "path": final, "files": len(files)}
+    except Exception:
+        import shutil
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+
+
 def _exec(op, req):
     op = str(op or "")
     if op == "gpu.list":
@@ -804,6 +1013,21 @@ def _exec(op, req):
                 "services": sorted((m.get("services") or {}).keys())}
     if op == "agent.update":
         return _check_update(force=True)
+    if op == "model.has":
+        return _model_has(req.get("vendor"), req.get("model"))
+    if op == "model.inventory":
+        return _model_inventory()
+    if op == "transfer.allow":
+        _ticket_allow(req.get("ticket"), req.get("prefix"),
+                      req.get("target_ip"), req.get("ttl"))
+        return {"ok": True}
+    if op == "model.pull":
+        return _model_pull(req.get("vendor"), req.get("model"),
+                           req.get("files") or [], bool(req.get("force")))
+    if op == "model.fetch":
+        return _model_fetch(req.get("vendor"), req.get("model"),
+                            req.get("base_url"), req.get("ticket"),
+                            bool(req.get("force")))
     if op == "svc.status":
         return _svc_status(req.get("name") or "")
     if op == "svc.start":
@@ -948,7 +1172,69 @@ class Handler(BaseHTTPRequestHandler):
         self._proxy(int(m.group(1)), path)
         return True
 
+    def _asset(self, p):
+        u = urlsplit(self.path)
+        qs = parse_qs(u.query)
+        path = (qs.get("path") or [""])[0]
+        ticket = (self.headers.get("X-Transfer-Ticket")
+                  or (qs.get("ticket") or [""])[0] or "").strip()
+        ip = self.client_address[0]
+        if not path or not _ticket_ok(ticket, path, ip):
+            self._json(403, {"ok": False, "error": "票据无效"})
+            return
+        real = os.path.realpath(path)
+        if p == "/agent/asset/list":
+            if not os.path.isdir(real):
+                self._json(404, {"ok": False, "error": "目录不存在"})
+                return
+            self._json(200, {"ok": True, "files": _list_files(real)})
+            return
+        if p == "/agent/asset/file":
+            if not os.path.isfile(real):
+                self._json(404, {"ok": False, "error": "文件不存在"})
+                return
+            size = os.path.getsize(real)
+            start, end = 0, size - 1
+            rng = (self.headers.get("Range") or "").strip()
+            if rng:
+                m = re.match(r"bytes=(\d*)-(\d*)$", rng)
+                if m:
+                    if m.group(1):
+                        start = int(m.group(1))
+                        end = int(m.group(2) or (size - 1))
+                    else:
+                        start = max(0, size - int(m.group(2) or 0))
+                        end = size - 1
+                    if start > end or start >= size:
+                        self.send_response(416)
+                        self.send_header("Content-Range", f"bytes */{size}")
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+            self.send_response(206 if rng else 200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", str(end - start + 1))
+            if rng:
+                self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+            self.end_headers()
+            with open(real, "rb") as f:
+                f.seek(start)
+                remaining = end - start + 1
+                while remaining > 0:
+                    chunk = f.read(min(1024 * 1024, remaining))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
+            return
+        self._json(404, {"ok": False, "error": "not found"})
+
     def do_GET(self):
+        p0 = self.path.split("?", 1)[0]
+        if p0.startswith("/agent/asset/"):
+            self._asset(p0)
+            return
         if not self._ok():
             self._json(401, {"ok": False, "error": "unauthorized"})
             return

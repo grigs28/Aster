@@ -56,7 +56,7 @@ from starlette.concurrency import run_in_threadpool
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.31.4"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.32.0"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-11"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -5259,6 +5259,98 @@ def api_cluster_heartbeat(req: dict, request: Request):
     except Exception:
         logger.warning("cluster heartbeat 写入失败", exc_info=True)
     return {"ok": True}
+
+
+def _agent_server_cfg(sid):
+    if sid == "local":
+        return {"id": "local",
+                "address": _settings.get("local_address") or _primary_ip(),
+                "agent_port": _AGENT_DEFAULT_PORT}
+    for s in _servers_cfg():
+        if isinstance(s, dict) and s.get("id") == sid:
+            return s
+    return None
+
+
+def _agent_base_for(sid):
+    s = _agent_server_cfg(sid)
+    if not s:
+        return ""
+    host = _agent_host(s)
+    port = _agent_port(s)
+    return f"http://{host}:{port}" if host else ""
+
+
+def _agent_exec(sid, body, timeout=60):
+    base = _agent_base_for(sid)
+    tok = _agent_plain_tokens().get(sid)
+    if not base or not tok:
+        raise HTTPException(400, f"Agent 未配置: {sid}")
+    req = urllib.request.Request(
+        base + "/agent/exec", data=json.dumps(body).encode(),
+        headers={"X-Agent-Token": tok, "Content-Type": "application/json"},
+        method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode() or "{}")
+    except urllib.error.HTTPError as e:
+        try:
+            d = json.loads(e.read().decode() or "{}")
+        except Exception:
+            d = {}
+        raise HTTPException(e.code, d.get("error") or f"Agent HTTP {e.code}")
+    except Exception as e:
+        raise HTTPException(502, f"Agent 不可达: {str(e)[:160]}")
+
+
+@app.get("/api/cluster/models")
+def api_cluster_models(request: Request):
+    _require_admin(request)
+    sids = ["local"] + [s.get("id") for s in _servers_cfg()
+                        if isinstance(s, dict) and s.get("id")]
+    out = []
+    for sid in sids:
+        try:
+            d = _agent_exec(sid, {"op": "model.inventory"}, timeout=20)
+            out.append({"server_id": sid, "ok": True,
+                        "models": d.get("models") or []})
+        except HTTPException as e:
+            out.append({"server_id": sid, "ok": False, "error": e.detail})
+    return {"servers": out}
+
+
+@app.post("/api/cluster/models/transfer")
+def api_cluster_model_transfer(req: dict, request: Request):
+    _require_admin(request)
+    target = str((req or {}).get("target") or "")
+    source = str((req or {}).get("source") or "")
+    vendor = str((req or {}).get("vendor") or "")
+    model = str((req or {}).get("model") or "")
+    try:
+        ttl = int((req or {}).get("ttl") or 600)
+    except (TypeError, ValueError):
+        ttl = 600
+    if not target or not source or not vendor or not model:
+        raise HTTPException(400, "target/source/vendor/model 必填")
+    if target == source:
+        raise HTTPException(400, "source 与 target 不能相同")
+    tcfg = _agent_server_cfg(target)
+    scfg = _agent_server_cfg(source)
+    if not tcfg or not scfg:
+        raise HTTPException(404, "服务器不存在")
+    has = _agent_exec(source, {"op": "model.has", "vendor": vendor,
+                               "model": model}, timeout=30)
+    if not has.get("exists"):
+        raise HTTPException(404, "源端没有该模型")
+    ticket = uuid.uuid4().hex
+    _agent_exec(source, {"op": "transfer.allow", "ticket": ticket,
+                         "prefix": has.get("path") or "",
+                         "target_ip": _agent_host(tcfg) or "",
+                         "ttl": ttl}, timeout=20)
+    return {"ok": True, "ticket": ticket, "base_url": _agent_base_for(source),
+            "vendor": vendor, "model": model, "target": target,
+            "source": source, "prefix": has.get("path") or "", "ttl": ttl,
+            "hint": "目标 Agent exec model.fetch {vendor,model,base_url,ticket}"}
 
 
 @app.get("/api/cluster/status")

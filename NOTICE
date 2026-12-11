@@ -1,5 +1,11 @@
 ImageHub
 
+2026-12-11  v0.32.0 Agent 0.5.0：模型直传与下载：
+- Agent 新增 model.has/model.inventory/transfer.allow/model.fetch/model.pull；
+- 资产端点 /agent/asset/list|file（一次性票据、目标 IP 绑定、Range、只允许 /opt/models）；
+- 目标机下载到 .incoming 临时目录，校验大小/SHA 后原子改名到 /opt/models/<厂家>/<模型>；
+- 中心新增 /api/cluster/models（清点）与 /api/cluster/models/transfer（发票据，不经手数据）；
+- 外网下载走 URL 白名单 + SHA-256，失败删临时目录，不动正式目录。
 2026-12-11  v0.31.4 自动更新签名与下载加固（agent 0.4.1）：
 - 中心清单带 agent_version/ts/sig（HMAC-SHA256，密钥=该节点 Agent token）；
 - Agent 校验签名、拒绝降级、禁跳转、限制响应大小、写盘后二次 SHA-256；
