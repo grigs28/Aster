@@ -1,5 +1,8 @@
 ImageHub
 
+2026-12-11  v1.29.78 防火墙配置幂等：
+- firewalld 先 query-rich-rule，已存在不重复添加；ufw 同样先查；
+- 防火墙配置失败不中断安装（提示手动放行）。
 2026-12-11  v1.29.77 Agent 安装自动配置防火墙：
 - 安装脚本按可用性选择 firewalld/ufw/iptables，只放行中心 IP 访问 Agent 端口；
 - 支持 --no-firewall 跳过；iptables 规则提示需持久化。

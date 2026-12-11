@@ -111,19 +111,31 @@ systemctl --no-pager --full status imagehub-agent | head -5 || true
 if [ "$NO_FW" -eq 0 ]; then
   CENTER_IP=$(echo "$CENTER" | sed -E 's#^https://##; s#:.*$##')
   if [[ "$CENTER_IP" =~ ^[0-9A-Za-z.-]+$ ]]; then
+    FW_RULE="rule family=\"ipv4\" source address=\"$CENTER_IP\" port port=\"$PORT\" protocol=\"tcp\" accept"
     if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld; then
-      firewall-cmd --permanent --add-rich-rule="rule family=\"ipv4\" source address=\"$CENTER_IP\" port port=\"$PORT\" protocol=\"tcp\" accept" >/dev/null \
-        && firewall-cmd --reload >/dev/null \
-        && echo "firewalld：已放行 $CENTER_IP -> $PORT/tcp"
+      if firewall-cmd --query-rich-rule="$FW_RULE" >/dev/null 2>&1; then
+        echo "firewalld：规则已存在"
+      else
+        { firewall-cmd --permanent --add-rich-rule="$FW_RULE" >/dev/null \
+          && firewall-cmd --reload >/dev/null \
+          && echo "firewalld：已放行 $CENTER_IP -> $PORT/tcp"; } \
+          || echo "firewalld 配置失败，请手动放行 $CENTER_IP -> $PORT/tcp"
+      fi
     elif command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
-      ufw allow from "$CENTER_IP" to any port "$PORT" proto tcp >/dev/null \
-        && echo "ufw：已放行 $CENTER_IP -> $PORT/tcp"
+      if ufw status 2>/dev/null | grep -q "$CENTER_IP.*$PORT"; then
+        echo "ufw：规则已存在"
+      else
+        { ufw allow from "$CENTER_IP" to any port "$PORT" proto tcp >/dev/null \
+          && echo "ufw：已放行 $CENTER_IP -> $PORT/tcp"; } \
+          || echo "ufw 配置失败，请手动放行 $CENTER_IP -> $PORT/tcp"
+      fi
     elif command -v iptables >/dev/null 2>&1; then
       if iptables -C INPUT -s "$CENTER_IP" -p tcp --dport "$PORT" -j ACCEPT 2>/dev/null; then
         echo "iptables：规则已存在"
       else
-        iptables -I INPUT 1 -s "$CENTER_IP" -p tcp --dport "$PORT" -j ACCEPT \
-          && echo "iptables：已放行 $CENTER_IP -> $PORT/tcp（注意：重启后规则可能丢失，需持久化）"
+        { iptables -I INPUT 1 -s "$CENTER_IP" -p tcp --dport "$PORT" -j ACCEPT \
+          && echo "iptables：已放行 $CENTER_IP -> $PORT/tcp（注意：重启后规则可能丢失，需持久化）"; } \
+          || echo "iptables 配置失败，请手动放行 $CENTER_IP -> $PORT/tcp"
       fi
     else
       echo "未检测到防火墙工具；请手动只允许 $CENTER_IP 访问 $PORT/tcp"
