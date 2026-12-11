@@ -2194,11 +2194,18 @@ function srvShowLocalDomain(k){
   panel.scrollIntoView({behavior:"smooth", block:"start"});
 }
 function srvOpenDomain(id, k){
-  if(id !== "local"){
-    showToast("远程节点的 GPU 调度需 Agent 接入后显示（阶段 1）", "err");
+  if(id === "local"){
+    srvShowLocalDomain(k);
     return;
   }
-  srvShowLocalDomain(k);
+  const s = (SRV_CACHE || []).find(x => x.id === id) || {};
+  const en = !!(((s.domains || {})[k] || {}).enabled);
+  const msg = en
+    ? `关闭 ${k} 域？关闭后该节点不再作为 ${k} 的调度候选。`
+    : `启用 ${k} 域？阶段 0 只记录配置，GPU 调度需 Agent 接入后配置。`;
+  if(!confirm(msg)) return;
+  srvToggleDomain(id, k, !en);
+  if(!en) showToast("已启用 " + k + "；Agent 接入后可查看其 GPU 调度", "ok");
 }
 function srvDomainSwitch(cb){
   const k = cb.dataset.domain;
@@ -2225,6 +2232,9 @@ function srvRender(list){
       });
       res = parts.join(" · ");
     }
+    const domKeys = ["IMG","VID","TTS","ASR"];
+    const domEnabled = domKeys.filter(k => !!(((s.domains||{})[k]||{}).enabled));
+    const domHint = domEnabled.length ? "" : `<div class="sub" style="margin-top:6px;color:#f5c451">尚未配置域：点击下方徽章启用（本机还需在调度表中勾选 GPU）</div>`;
     const actions = `<button class="mini" onclick="srvEdit('${s.id}')">编辑</button>` + (s.local
       ? '<span class="mini on">本机</span>'
       : `<button class="mini" onclick="srvDrain('${s.id}')">drain</button>
@@ -2239,6 +2249,7 @@ function srvRender(list){
         </div>
         <span style="margin-left:auto;display:flex;gap:6px">${actions}</span>
       </div>
+      ${domHint}
       <div style="margin-top:8px">${srvDomChips(s)}</div>
       <div class="sub" style="margin-top:6px">GPU：${esc(gsum)}</div>
       ${res ? `<div class="sub">驻留：${esc(res)}</div>` : ""}
