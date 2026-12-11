@@ -53,16 +53,29 @@ if [ -z "$CA_ARG" ] && [[ ! "$PIN" =~ ^[0-9a-f]{64}$ ]]; then
 fi
 
 DIR=/opt/Aster/agent
-# 防止 /opt/Aster 或安装目录被替换成符号链接，或被非 root 预创建
-if [ -L /opt/Aster ] || [ -L "$DIR" ]; then
-  echo "拒绝安装：/opt/Aster 或 $DIR 是符号链接"; exit 2
+
+# 目录 fail-closed：必须是真实目录、root:root 0755，且 /opt/Aster 链上不可被非 root 写
+check_root_dir() {
+  local p="$1" st
+  [ -d "$p" ] && [ ! -L "$p" ] || return 1
+  st=$(stat -c '%U %G %a' "$p") || return 1
+  [ "$st" = "root root 755" ]
+}
+opt_owner=$(stat -c '%U' /opt); opt_mode=$(stat -c '%a' /opt)
+if [ "$opt_owner" != "root" ] || [ $((8#$opt_mode & 8#022)) -ne 0 ]; then
+  echo "拒绝安装：/opt 必须 root 所有且不可被组/其他写（当前 $opt_owner $opt_mode）"; exit 2
 fi
 umask 022
-install -d -m 0755 -o root -g root /opt/Aster
-if [ "$(stat -c '%U %a' /opt/Aster)" != "root 755" ]; then
-  echo "拒绝安装：/opt/Aster 必须是 root:root 0755（当前 $(stat -c '%U %a' /opt/Aster)）"; exit 2
+if [ -e /opt/Aster ]; then
+  check_root_dir /opt/Aster || { echo "拒绝安装：/opt/Aster 必须是 root:root 0755 的真实目录"; exit 2; }
+else
+  mkdir -m 0755 /opt/Aster && chown root:root /opt/Aster
 fi
-install -d -m 0755 -o root -g root "$DIR"
+if [ -e "$DIR" ]; then
+  check_root_dir "$DIR" || { echo "拒绝安装：$DIR 必须是 root:root 0755 的真实目录"; exit 2; }
+else
+  mkdir -m 0755 "$DIR" && chown root:root "$DIR"
+fi
 mkdir -p "$(dirname "$ENV_FILE")"
 TMP=$(mktemp -d /tmp/imagehub-agent.XXXXXX)
 trap 'rm -rf "$TMP"' EXIT
@@ -90,6 +103,7 @@ curl -fsSL --cacert "$CA" \
 echo "$EXPECTED_SHA  $TMP/agent.py" | sha256sum -c - >/dev/null || {
   echo "agent.py 校验失败"; exit 3; }
 echo "agent.py sha256 校验通过"
+check_root_dir "$DIR" || { echo "拒绝安装：$DIR 在安装过程中校验失败"; exit 2; }
 rm -f "$DIR/agent.py"
 install -m 0755 -o root -g root "$TMP/agent.py" "$DIR/agent.py"
 
@@ -126,7 +140,8 @@ After=network-online.target
 Type=simple
 # 执行服务启停/systemctl/docker 需要 root；只对中心 IP 放行，token 鉴权
 EnvironmentFile=$ENV_FILE
-ExecStart=/usr/bin/env python3 $DIR/agent.py --host $HOST --port $PORT
+Environment=PYTHONSAFEPATH=1
+ExecStart=/usr/bin/env python3 -I $DIR/agent.py --host $HOST --port $PORT
 NoNewPrivileges=true
 PrivateTmp=true
 Restart=always
