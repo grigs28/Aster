@@ -1,6 +1,12 @@
 ImageHub
 
-2026-12-11  版本号规则调整：1.29.x → 0.29.x，本次部署为 0.29.78（历史条目保留原编号）。
+2026-12-11  v0.29.79 服务器在线状态与 Agent 轮询：
+- 中心后台每 5s 探测已登记服务器的 /agent/status，服务器页显示在线/GPU/驻留；
+- 出站 token 明文单独存 run/agent_tokens.json（0600），settings 仍只保留 SHA-256；
+- 新增 GET /api/servers/{sid}/status 即时探测；服务器支持 agent_port（默认 5578）；
+- 安装命令改为 fail-closed（set -euo pipefail + 私有临时目录），token 走 stdin
+  与 curl 配置文件，不出现在任何进程 argv；安装脚本新增 --token-stdin。
+2026-12-11  版本号规则调整：1.29.x → 0.29.x（历史条目保留原编号）。
 2026-12-11  v1.29.78 防火墙配置幂等：
 - firewalld 先 query-rich-rule，已存在不重复添加；ufw 同样先查；
 - 防火墙配置失败不中断安装（提示手动放行）。

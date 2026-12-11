@@ -2241,6 +2241,7 @@ function srvRender(list){
   if(!list.length){ box.innerHTML = '<div class="sub">还没有添加服务器</div>'; return; }
   box.innerHTML = '<div class="srv-grid">' + list.map(s => {
     const dot = s.online ? "#22c55e" : "#f59e0b";
+    const chk = s.agent_checked ? Math.max(0, Math.round(Date.now()/1000 - s.agent_checked)) + "s 前" : "";
     const gpu = s.gpus || [];
     const gsum = gpu.length ? gpu.map(g => `GPU${g.index} ${Math.round((g.used||0)/1024)}/${Math.round((g.total||0)/1024)}G ${g.util??0}%`).join(" · ") : "—";
     let res = "";
@@ -2267,7 +2268,7 @@ function srvRender(list){
         <div style="display:flex;align-items:baseline;gap:10px;flex-wrap:wrap">
           <b style="display:inline;margin:0">${esc(s.label || s.id)}</b>
           ${s.address ? `<span style="color:inherit">${esc(s.address)}</span>` : ""}
-          <span style="color:var(--muted);font-size:14px">${s.online ? "" : "离线"}${s.drain ? " · drain" : ""}</span>
+          <span style="color:var(--muted);font-size:14px">${s.online ? "在线" : "离线"}${chk ? " · 检测于 " + chk : ""}${s.drain ? " · drain" : ""}</span>
         </div>
         <span style="margin-left:auto;display:flex;gap:6px">${actions}</span>
       </div>
@@ -2294,7 +2295,7 @@ function srvEdit(id){
   SRV_EDIT_ID = id;
   const l = document.getElementById("srvLabel"); if(l) l.value = s.label || "";
   const a = document.getElementById("srvAddr");
-  if(a){ a.value = s.address || ""; a.placeholder = s.local ? "本机显示地址（不影响监听）" : "Agent 地址（如 https://192.168.0.71:5578）"; }
+  if(a){ a.value = s.address || ""; a.placeholder = s.local ? "本机显示地址（不影响监听）" : "Agent 地址（如 192.168.0.71，端口默认 5578）"; }
   document.querySelectorAll("input[data-srvdom]").forEach(cb => {
     cb.checked = !!(((s.domains || {})[cb.dataset.srvdom] || {}).enabled);
   });
@@ -4405,6 +4406,10 @@ function switchPage(name){
   document.querySelectorAll(".page").forEach(p=>p.classList.toggle("active", p.dataset.page===name));
   document.querySelectorAll(".nav a[data-page]").forEach(a=>a.classList.toggle("on", a.dataset.page===name));
   window.scrollTo({top:0});
+  if(name === "servers" && !window._SRV_TIMER){
+    // 服务器页每 5s 刷新在线状态（后台中心轮询 Agent，这里只取快照）
+    window._SRV_TIMER = setInterval(()=>{ if(CURRENT_PAGE === "servers") loadServers(); }, 5000);
+  }
   if(name === "library"){
     loadHistory();
   } else if(name === "voicelib"){

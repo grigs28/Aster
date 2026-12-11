@@ -8,6 +8,7 @@ set -euo pipefail
 
 CENTER=""
 TOKEN=""
+TOKEN_STDIN=0
 HOST=""
 GPUS="0,1"
 PORT="5578"
@@ -20,6 +21,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --center) CENTER="$2"; shift 2;;
     --token)  TOKEN="$2"; shift 2;;
+    --token-stdin) TOKEN_STDIN=1; shift;;
     --host)   HOST="$2"; shift 2;;
     --gpus)   GPUS="$2"; shift 2;;
     --port)   PORT="$2"; shift 2;;
@@ -29,8 +31,14 @@ while [ $# -gt 0 ]; do
     *) echo "未知参数: $1"; exit 2;;
   esac
 done
+# token 优先走 stdin（不出现在任何进程 argv / 安装命令文本里）
+if [ "$TOKEN_STDIN" -eq 1 ]; then
+  IFS= read -r TOKEN || true
+  TOKEN="${TOKEN%$'\r'}"
+fi
 [ -n "$CENTER" ] || { echo "--center 必填"; exit 2; }
-[ -n "$TOKEN" ] || { echo "--token 必填"; exit 2; }
+[ -n "$TOKEN" ] || { echo "--token 或 --token-stdin 必填"; exit 2; }
+[[ "$TOKEN" =~ ^[0-9a-f]{32,128}$ ]] || { echo "token 格式不合法"; exit 2; }
 [ -n "$HOST" ] || { echo "--host 必填（本机内网 IP，如 192.168.0.71）"; exit 2; }
 case "$CENTER" in https://*) ;; *) echo "拒绝非 HTTPS 中心：$CENTER"; exit 2;; esac
 [[ "$CENTER" =~ ^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?$ ]] || { echo "中心地址格式不合法"; exit 2; }
@@ -64,7 +72,9 @@ fi
 # 下载 Agent 到 root 临时目录，校验后 install 落位
 EXPECTED_SHA="__AGENT_SHA256__"
 [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{64}$ ]] || { echo "缺少可信哈希（脚本未经中心下发），拒绝安装"; exit 3; }
-curl -fsSL --cacert "$CA" -H "X-Agent-Token: $TOKEN" \
+# token 走 curl 配置文件（进程 argv 不可见）
+curl -fsSL --cacert "$CA" \
+  --config <(printf 'header = "X-Agent-Token: %s"\n' "$TOKEN") \
   "$CENTER/api/cluster/agent/agent.py" -o "$TMP/agent.py"
 echo "$EXPECTED_SHA  $TMP/agent.py" | sha256sum -c - >/dev/null || {
   echo "agent.py 校验失败"; exit 3; }

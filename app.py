@@ -54,8 +54,8 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.29.78"        # ImageHub 版本号（1.29.10：版本提醒修复）
-APP_BUILD = "2026-12-10"
+APP_VERSION = "0.29.79"        # ImageHub 版本号（1.29.10：版本提醒修复）
+APP_BUILD = "2026-12-11"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
 logger = logging.getLogger("imagehub")
@@ -4605,13 +4605,38 @@ def api_servers(request: Request):
     for s in _servers_cfg():
         if not isinstance(s, dict):
             continue
+        st = _agent_status_get(s.get("id"))
+        online = bool(st.get("online"))
+        note = ""
+        if not online:
+            note = st.get("error") or "正在探测 Agent…"
         out.append({"id": s.get("id"), "label": s.get("label") or s.get("id"),
-                    "address": s.get("address") or "", "online": False,
+                    "address": s.get("address") or "", "online": online,
                     "local": False, "enabled": bool(s.get("enabled", True)),
                     "drain": bool(s.get("drain")),
-                    "domains": s.get("domains") or {}, "gpus": [],
-                    "note": "Agent 未接入（阶段 0 仅登记）"})
+                    "domains": s.get("domains") or {},
+                    "gpus": st.get("gpus") or [],
+                    "managed_gpus": st.get("managed_gpus") or [],
+                    "resident": st.get("resident") or {},
+                    "agent_url": st.get("url") or "",
+                    "agent_version": st.get("version") or "",
+                    "agent_checked": st.get("checked"),
+                    "agent_error": st.get("error") or "",
+                    "note": note})
     return {"servers": out}
+
+
+@app.get("/api/servers/{sid}/status")
+def api_server_status(sid: str, request: Request):
+    """即时探测某台服务器（不等待后台轮询）。"""
+    _require_admin(request)
+    if sid == "local":
+        return _local_server_payload(request)
+    s = next((x for x in _servers_cfg()
+              if isinstance(x, dict) and x.get("id") == sid), None)
+    if not s:
+        raise HTTPException(404, "服务器不存在")
+    return _agent_poll_once(s)
 
 
 @app.post("/api/servers")
@@ -4642,7 +4667,8 @@ def api_server_add(req: dict, request: Request):
                 doms[k] = {"enabled": bool(v.get("enabled"))}
     lst.append({"id": sid, "label": str(req.get("label") or addr),
                 "address": addr, "enabled": True, "drain": False,
-                "domains": doms})
+                "domains": doms,
+                "agent_port": _AGENT_DEFAULT_PORT})
     _save_servers(lst)
     return {"ok": True}
 
@@ -4690,6 +4716,14 @@ def api_server_patch(sid: str, req: dict, request: Request):
             addr = str(req.get("address") or "").strip()
             if addr:
                 s["address"] = addr
+        if "agent_port" in req:
+            try:
+                p = int(req.get("agent_port") or 0)
+            except (TypeError, ValueError):
+                raise HTTPException(400, "agent_port 需为 1~65535")
+            if not 0 < p < 65536:
+                raise HTTPException(400, "agent_port 需为 1~65535")
+            s["agent_port"] = p
         if "enabled" in req:
             s["enabled"] = bool(req.get("enabled"))
         if "drain" in req:
@@ -5145,6 +5179,128 @@ def _agent_hash(tok):
     return hashlib.sha256(str(tok).encode("utf-8")).hexdigest()
 
 
+# ---- 出站轮询：中心 -> Agent -------------------------------------------------
+# settings 只存 token 的 SHA-256（入站校验用）；中心主动探测 Agent 需要明文，
+# 因此单独存 run/agent_tokens.json（0600，不随 settings 接口返回）。
+_AGENT_TOK_FILE = os.path.join(RUN_DIR, "agent_tokens.json")
+_AGENT_DEFAULT_PORT = 5578
+_agent_status = {}          # sid -> 最近一次探测结果
+_agent_status_lock = threading.Lock()
+
+
+def _agent_plain_tokens():
+    try:
+        with open(_AGENT_TOK_FILE, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _agent_token_put(sid, tok):
+    d = _agent_plain_tokens()
+    d[str(sid)] = str(tok)
+    tmp = _AGENT_TOK_FILE + ".tmp"
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(d, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, _AGENT_TOK_FILE)
+        os.chmod(_AGENT_TOK_FILE, 0o600)
+    except OSError as e:
+        logger.warning(f"保存 Agent token 明文失败: {e}")
+
+
+def _agent_host(s):
+    """服务器登记地址里的主机名（忽略其端口，Agent 端口单独配置）。"""
+    from urllib.parse import urlsplit
+    addr = str((s or {}).get("address") or "").strip()
+    if not addr:
+        return ""
+    raw = addr if "://" in addr else "//" + addr
+    try:
+        return urlsplit(raw).hostname or ""
+    except Exception:
+        return ""
+
+
+def _agent_port(s):
+    try:
+        p = int((s or {}).get("agent_port") or _AGENT_DEFAULT_PORT)
+        return p if 0 < p < 65536 else _AGENT_DEFAULT_PORT
+    except (TypeError, ValueError):
+        return _AGENT_DEFAULT_PORT
+
+
+def _agent_get_json(url, tok, timeout=3):
+    req = urllib.request.Request(
+        url, headers={"X-Agent-Token": tok, "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def _agent_poll_once(s):
+    """探测一台服务器的 Agent，返回归一化状态（不抛异常）。"""
+    sid = str((s or {}).get("id") or "")
+    host = _agent_host(s)
+    port = _agent_port(s)
+    tok = str(_agent_plain_tokens().get(sid) or "")
+    res = {"id": sid, "online": False, "checked": time.time(),
+           "url": f"http://{host}:{port}" if host else "",
+           "error": "", "gpus": [], "managed_gpus": [],
+           "resident": {}, "loading": [], "version": ""}
+    if not host:
+        res["error"] = "服务器地址为空"
+    elif not tok:
+        res["error"] = "未保存 Agent token 明文，请重新生成安装命令（会轮换 token 并需重装）"
+    else:
+        try:
+            d = _agent_get_json(f"http://{host}:{port}/agent/status", tok)
+            gpus = []
+            for g in (d.get("gpus") or []):
+                if not isinstance(g, dict):
+                    continue
+                total = int(g.get("total_mb") or 0)
+                used = int(g.get("used_mb") or 0)
+                gpus.append({"index": g.get("index"), "name": g.get("name") or "",
+                             "used": used, "free": max(0, total - used),
+                             "total": total, "util": g.get("util")})
+            res.update({"online": True, "gpus": gpus,
+                        "managed_gpus": d.get("managed_gpus") or [],
+                        "resident": d.get("resident") or {},
+                        "loading": d.get("loading") or [],
+                        "version": str(d.get("version") or "")})
+        except urllib.error.HTTPError as e:
+            if e.code == 401:
+                res["error"] = "token 无效（401），请重新生成安装命令"
+            else:
+                res["error"] = f"Agent 返回 HTTP {e.code}"
+        except Exception as e:
+            res["error"] = f"连接失败：{e}"
+    with _agent_status_lock:
+        _agent_status[sid] = res
+    return res
+
+
+def _agent_status_get(sid):
+    with _agent_status_lock:
+        st = _agent_status.get(str(sid))
+        return dict(st) if st else {}
+
+
+def _agent_poll_loop(interval=5.0):
+    while True:
+        try:
+            for s in _servers_cfg():
+                if isinstance(s, dict):
+                    _agent_poll_once(s)
+        except Exception:
+            pass
+        time.sleep(interval)
+
+
 def _agent_cert_path():
     return os.environ.get("IMAGEHUB_TLS_CERT", "/etc/imagehub/tls/imagehub.crt")
 
@@ -5247,27 +5403,42 @@ def api_server_agent_install(sid: str, request: Request, req: dict | None = None
     else:
         lst = _servers_cfg()
         s = next((x for x in lst if isinstance(x, dict) and x.get("id") == sid), None)
+        if not s:
+            raise HTTPException(404, "服务器不存在")
         s["agent_token_hash"] = _agent_hash(tok)
         s.pop("agent_token", None)
         _save_servers(lst)
+    # 出站轮询用的明文单独存 0600 文件（settings 里只留 SHA-256）
+    _agent_token_put(sid, tok)
     host = request.headers.get("host") or "127.0.0.1:5569"
     if not re.fullmatch(r"[A-Za-z0-9.-]+(:[0-9]{1,5})?", host):
         raise HTTPException(400, "Host 头不合法")
     center = ("https://" if _tls_enabled() else "http://") + host
-    q_center = shlex.quote(center)
-    q_host = shlex.quote(node_host)
-    q_tok = shlex.quote(tok)
+    if not re.fullmatch(r"https?://[A-Za-z0-9.-]+(:[0-9]{1,5})?", center):
+        raise HTTPException(400, "中心地址不合法")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.:_-]{0,252}", node_host):
+        raise HTTPException(400, "节点地址不合法")
     script = _agent_install_script()
     script_sha = hashlib.sha256(script.encode("utf-8")).hexdigest() if script else ""
     cert = _agent_cert_bytes()
     cert_pin = hashlib.sha256(cert).hexdigest() if cert else ""
     if not script_sha or not cert_pin:
         raise HTTPException(500, "中心证书或安装脚本缺失")
-    cmd = ("T=" + q_tok + "\n"
-           f'curl -fsSL -k {q_center}/api/cluster/agent/install.sh -o /tmp/imagehub-install.sh\n'
-           f'echo "{script_sha}  /tmp/imagehub-install.sh" | sha256sum -c -\n'
-           f'sudo bash /tmp/imagehub-install.sh --center {q_center} --token "$T" '
-           f'--host {q_host} --gpus 0,1 --pin {cert_pin}')
+    # 安全要点（防 CWE-494/377/214）：
+    #   - 下载到 root 私有临时目录，校验失败即中止（set -euo pipefail，整段在 sudo 内执行）；
+    #   - token 通过 stdin 传入（不在任何进程 argv 中），脚本用 --token-stdin 读取；
+    #   - 不再使用可预测的 /tmp 固定路径。
+    inner = (
+        "set -euo pipefail\n"
+        "umask 077\n"
+        "D=$(mktemp -d)\n"
+        'trap "rm -rf $D" EXIT\n'
+        f'curl -fsSL -k {center}/api/cluster/agent/install.sh -o "$D/install.sh"\n'
+        f'echo "{script_sha}  $D/install.sh" | sha256sum -c -\n'
+        f'bash "$D/install.sh" --center {center} --host {node_host} '
+        f'--gpus 0,1 --pin {cert_pin} --token-stdin')
+    cmd = ("T=" + shlex.quote(tok) + "\n"
+           "printf '%s' \"$T\" | sudo bash -c " + shlex.quote(inner))
     return {"ok": True, "center": center, "token": tok,
             "host": node_host, "command": cmd,
             "script_sha256": script_sha, "cert_sha256": cert_pin}
@@ -6133,6 +6304,8 @@ def _on_startup_schema():
     threading.Thread(target=_api_temp_loop, daemon=True,
                      name="api-temp-clean").start()
     _ensure_scheduler()
+    threading.Thread(target=_agent_poll_loop, daemon=True,
+                     name="agent-poll").start()
     threading.Thread(target=_prewarm_history_thumbs, daemon=True).start()
 
 
