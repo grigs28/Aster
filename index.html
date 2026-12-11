@@ -4510,9 +4510,9 @@ function dbGpuCard(g, managed){
   const extra = [];
   if(g.temp != null) extra.push(`${g.temp}°C`);
   if(g.power_draw != null) extra.push(`${Math.round(g.power_draw)}/${Math.round(g.power_limit || 0)}W`);
-  return `<div class="card"><div class="cardhead"><b>GPU${g.index}</b><span class="sub">${managed ? "受管" : "非受管"}</span></div>
-    <div style="font-size:20px;font-weight:700;color:${col}">${pct}%</div>
-    <div class="sub">显存 ${used}/${total}G${extra.length ? " · " + extra.join(" · ") : ""}</div></div>`;
+  return `<div class="card"><div class="cardhead"><b>GPU${esc(g.index)}</b><span class="sub">${managed ? "受管" : "非受管"}</span></div>
+    <div style="font-size:20px;font-weight:700;color:${col}">${esc(pct)}%</div>
+    <div class="sub">显存 ${esc(used)}/${esc(total)}G${extra.length ? " · " + extra.map(esc).join(" · ") : ""}</div></div>`;
 }
 function dbDomText(s){
   const on = Object.entries(s.domains || {}).filter(([k, v]) => v && v.enabled).map(([k]) => k);
@@ -4544,9 +4544,9 @@ async function loadDashboard(){
     const used = Math.round((g.used || 0) / 1024), total = Math.round((g.total || 0) / 1024);
     const vllm = Number(g.index) >= 2;
     const col = vllm ? "#8b5cf6" : pct > 80 ? "#f59e0b" : pct > 10 ? "#60a5fa" : "#22c55e";
-    return `<div class="card"><div class="cardhead"><b>GPU${g.index}</b><span class="sub">${vllm ? "vLLM/非受管" : "受管"}</span></div>
-      <div style="font-size:22px;font-weight:700;color:${col}">${pct}%</div>
-      <div class="sub">显存 ${used}/${total}G · ${g.temp ?? "-"}°C · ${Math.round(g.power_draw || 0)}/${Math.round(g.power_limit || 0)}W</div></div>`;
+    return `<div class="card"><div class="cardhead"><b>GPU${esc(g.index)}</b><span class="sub">${vllm ? "vLLM/非受管" : "受管"}</span></div>
+      <div style="font-size:22px;font-weight:700;color:${col}">${esc(pct)}%</div>
+      <div class="sub">显存 ${esc(used)}/${esc(total)}G · ${esc(g.temp ?? "-")}°C · ${esc(Math.round(g.power_draw || 0))}/${esc(Math.round(g.power_limit || 0))}W</div></div>`;
   }).join("") || '<div class="sub">GPU 数据不可用</div>';
   const doms = st.domains || {};
   const loaded = st.loaded || "";

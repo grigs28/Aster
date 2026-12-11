@@ -56,7 +56,7 @@ from starlette.concurrency import run_in_threadpool
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.36.0"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.36.1"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-11"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -5627,20 +5627,37 @@ def _agent_poll_once(s):
     else:
         try:
             d = _agent_get_json(f"http://{host}:{port}/agent/status", tok)
+            def _num(x, cast=int):
+                try:
+                    return cast(float(x))
+                except (TypeError, ValueError):
+                    return None
+
             gpus = []
             for g in (d.get("gpus") or []):
                 if not isinstance(g, dict):
                     continue
-                total = int(g.get("total_mb") or 0)
-                used = int(g.get("used_mb") or 0)
-                gpus.append({"index": g.get("index"), "name": g.get("name") or "",
+                try:
+                    idx = int(g.get("index"))
+                except (TypeError, ValueError):
+                    continue
+                total = _num(g.get("total_mb"), int) or 0
+                used = _num(g.get("used_mb"), int) or 0
+                gpus.append({"index": idx,
+                             "name": str(g.get("name") or "")[:80],
                              "used": used, "free": max(0, total - used),
-                             "total": total, "util": g.get("util"),
-                             "temp": g.get("temp"),
-                             "power_draw": g.get("power_draw"),
-                             "power_limit": g.get("power_limit")})
+                             "total": total, "util": _num(g.get("util"), int),
+                             "temp": _num(g.get("temp"), int),
+                             "power_draw": _num(g.get("power_draw"), float),
+                             "power_limit": _num(g.get("power_limit"), float)})
+            mg = []
+            for x in (d.get("managed_gpus") or []):
+                try:
+                    mg.append(int(x))
+                except (TypeError, ValueError):
+                    pass
             res.update({"online": True, "gpus": gpus,
-                        "managed_gpus": d.get("managed_gpus") or [],
+                        "managed_gpus": mg,
                         "resident": d.get("resident") or {},
                         "loading": d.get("loading") or [],
                         "version": str(d.get("version") or "")})
@@ -9101,8 +9118,8 @@ async def api_status():
                 if _comfy_now != _mk:
                     _node["starting"] = _act
     payload["busy"] = _busy()
-    payload["tts_queue"] = _gateway_queue_snapshot()
-    payload["domains"] = _domain_state()
+    payload["tts_queue"] = await run_in_threadpool(_gateway_queue_snapshot)
+    payload["domains"] = await run_in_threadpool(_domain_state)
     return payload
 
 
