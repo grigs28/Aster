@@ -2220,10 +2220,10 @@ function srvEdit(id){
   if(!s) return;
   SRV_EDIT_ID = id;
   const idEl = document.getElementById("srvId");
-  if(idEl){ idEl.value = s.id; idEl.disabled = true; }
+  if(idEl){ idEl.value = s.id; idEl.disabled = s.local; idEl.title = s.local ? "本机 id 固定为 local" : "可修改，保存后重命名"; }
   const l = document.getElementById("srvLabel"); if(l) l.value = s.label || "";
   const a = document.getElementById("srvAddr");
-  if(a){ a.value = s.address || ""; a.placeholder = s.local ? "本机地址（只读）" : "Agent 地址（如 https://192.168.0.71:5578）"; }
+  if(a){ a.value = s.address || ""; a.placeholder = s.local ? "本机显示地址（不影响监听）" : "Agent 地址（如 https://192.168.0.71:5578）"; }
   document.getElementById("srvAdd").style.display = "flex";
 }
 async function srvAdd(){
@@ -2234,7 +2234,7 @@ async function srvAdd(){
     const editing = !!SRV_EDIT_ID;
     const r = editing
       ? await fetch(`/api/servers/${encodeURIComponent(SRV_EDIT_ID)}`, {method:"PATCH",
-          headers:{"Content-Type":"application/json"}, body: JSON.stringify({label, address})})
+          headers:{"Content-Type":"application/json"}, body: JSON.stringify({id, label, address})})
       : await fetch("/api/servers", {method:"POST", headers:{"Content-Type":"application/json"},
           body: JSON.stringify({id, label, address})});
     const d = await r.json();

@@ -47,7 +47,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.29.50"        # ImageHub 版本号（1.29.10：版本提醒修复）
+APP_VERSION = "1.29.51"        # ImageHub 版本号（1.29.10：版本提醒修复）
 APP_BUILD = "2026-12-10"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -4473,7 +4473,7 @@ def _local_server_payload(request):
                      "util": g.get("sm"), "temp": g.get("temp")})
     return {
         "id": "local", "label": _settings.get("local_label") or "本机（当前服务器）",
-        "address": request.headers.get("host", ""),
+        "address": _settings.get("local_address") or request.headers.get("host", ""),
         "online": True, "local": True, "enabled": True, "drain": False,
         "domains": {
             "IMG": {"enabled": True, "models": _settings.get("img_models") or {}},
@@ -4528,15 +4528,32 @@ def api_server_add(req: dict, request: Request):
 def api_server_patch(sid: str, req: dict, request: Request):
     _require_admin(request)
     if sid == "local":
-        # 本机只允许改显示名（地址取自请求 Host）
+        # 本机可改显示名/显示地址；id 固定为 local（服务器注册锚点）
+        if str(req.get("id") or "").strip() not in ("", "local"):
+            raise HTTPException(400, "本机 id 固定为 local，不能修改")
+        changed = False
         if "label" in req:
             _settings["local_label"] = str(req.get("label") or "本机（当前服务器）")
+            changed = True
+        if "address" in req:
+            addr = str(req.get("address") or "").strip()
+            if addr:
+                _settings["local_address"] = addr
+                changed = True
+        if changed:
             _save_settings()
         return {"ok": True}
     lst = _servers_cfg()
     for s in lst:
         if (s or {}).get("id") != sid:
             continue
+        new_id = str(req.get("id") or "").strip()
+        if new_id and new_id != sid:
+            if not _SERVER_ID_RE.fullmatch(new_id) or new_id == "local":
+                raise HTTPException(400, "新 id 需为 1~64 位字母数字._-，且不能是 local")
+            if any((x or {}).get("id") == new_id for x in lst):
+                raise HTTPException(409, "服务器 id 已存在")
+            s["id"] = new_id
         if "label" in req:
             s["label"] = str(req.get("label") or s.get("label"))
         if "address" in req:
