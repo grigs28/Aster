@@ -217,7 +217,7 @@ CPU 推理，不占显存。
 - 独立 TTS 服务 `tts_service/`：`127.0.0.1:5570`，独立 conda 环境 `qwen-tts`
 - **图像与 TTS 不共存**：图像请求先停整个 TTS 服务（三个模型），TTS 请求先停图像；双方忙则 FIFO 排队
 - TTS 输出只在 Web UI/API 返回，不进历史、不写 SQLite、不生成缩略图
-- ImageHub 默认 `https://<IP>:5569`（自签证书）；`YZ_LOGIN_URL` 仍指向 yz-login 的 HTTP 地址，SSO 代码不需要改
+- 后端 `https://<IP>:5569`（自签证书）；Web 入口 `https://192.168.0.50:8443`（TProxy CA）；`YZ_LOGIN_URL` 仍指向 yz-login 的 HTTP 地址
 
 ## 1.4.0 主要更新
 
@@ -552,7 +552,8 @@ chmod 600 /etc/imagehub/tls/imagehub.key
 
 ```bash
 cd /opt/vLLM/imagehub && python run.py
-# 浏览器打开 https://<服务器IP>:5569（首次需接受自签证书）
+# 后端直连：https://<服务器IP>:5569（自签证书）
+# Web 入口：https://192.168.0.50:8443（TProxy CA 证书，反代到 5569）
 ```
 
 ### 4. systemd 服务
@@ -587,7 +588,8 @@ systemctl enable --now gpu-power-cap gpu-power-logger
 
 ### 文生图（OpenAI 兼容）
 
-> 5569 默认 HTTPS（自签证书）。命令行用 `--cacert /etc/imagehub/tls/imagehub.crt`；浏览器首次访问需接受证书。
+> 70 后端默认 HTTPS（自签证书），命令行用 `--cacert /etc/imagehub/tls/imagehub.crt`；
+> Web 入口 50:8443 使用 TProxy CA 证书，点「证书」下载 `tproxy-ca.crt`。
 
 ```bash
 curl --cacert /etc/imagehub/tls/imagehub.crt \
@@ -732,7 +734,7 @@ imagehub/
 | 显存不足 | 模型互斥，确保切换前 `/free`；或降低 `max-model-len` / 使用量化权重 |
 | 机器满载时重启 | 检查电源功率与 12V 分路；先 `nvidia-smi -pl 250` 降压，并查看 `/var/log/gpu-power.log` |
 | 页面显示"准备中" | 对应模型权重未下载完成，接口会返回 503 |
-| 浏览器提示证书不受信任 | 自签证书，首次点「继续访问」；也可把 `/etc/imagehub/tls/imagehub.crt` 导入客户端信任 |
+| 浏览器提示证书不受信任 | 50 入口：导入 `tproxy-ca.crt`；70 直连：首次点「继续访问」或导入 `/etc/imagehub/tls/imagehub.crt` |
 | TTS 显示"等待图像任务完成" | 图像与 TTS 不共存，等当前图像任务结束会自动切换 |
 | 图像任务后 TTS 变慢 | 图像请求会释放三个 TTS 模型，回到 TTS 需要重新加载（30~120s） |
 | 浏览器看到旧页面 | 服务已加 `no-store`，强制刷新 Ctrl+Shift+R |

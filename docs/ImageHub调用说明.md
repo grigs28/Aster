@@ -4,8 +4,8 @@
 > 50 使用 TProxy Root CA 签发的证书（SAN=IP:192.168.0.50），装过 TProxy 根 CA 的机器不会报证书错误；
 > 接口调用也可继续直连后端。
 > 服务地址（后端）：**https://192.168.0.70:5569**
-> 证书：自签证书，浏览器首次访问需接受；命令行用 `--cacert /etc/imagehub/tls/imagehub.crt`（或在客户端导入该证书）。
-> 下面的 curl 示例省略了 `--cacert`，使用自签证书时请补上；TTS 接口见第九节。
+> 证书：**50 入口**使用 TProxy Root CA 签发的证书（点右上角「证书」下载 `tproxy-ca.crt`）；
+> **70 后端直连**使用自签证书 `/etc/imagehub/tls/imagehub.crt`。下面的 curl 示例省略了 `--cacert`，按入口补上对应证书；TTS 接口见第九节。
 > 本文档可下载：`GET /api/docs`，或 API 页右上角「下载 API 说明」。
 > 底层：**双后端**——直连 diffusers（GPU0/1，文生图/编辑）与 ComfyUI（GPU0/1，ControlNet 设计）
 > 支持按需加载、常驻复用、同模型并行、跨模型排队；3.6（vLLM）独立运行在 GPU2/3

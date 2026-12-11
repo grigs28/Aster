@@ -10,7 +10,7 @@ ImageHub（版本号见 `app.py` 的 `APP_VERSION`，当前 0.29.79（版本号�
 - 内部统一调度 4 个基础图像模型（`h3` / `qwen` / `zimage` / `moss`）和图片编辑模型（`edit`）
 - 两条执行后端：**直连 diffusers 服务**（`services/`，适合文生图/编辑）和 **ComfyUI**（`/opt/ComfyUI`，设计类 ControlNet 唯一路径）
 - **TTS**：`tts_service/` 独立 FastAPI，worker 数由 `settings.json` 的 `tts_gpu_workers` 配置（默认 2 个：127.0.0.1:5570/5571，GPU0/1），每个都加载 Qwen3-TTS 1.7B 的 CustomVoice / VoiceDesign / Base 三个变体；原生页面，不使用 Gradio；与图像模型严格互斥、FIFO 排队。支持 `POST /api/tts/batch`（动态 token 预算 + 多 worker 并行 + ZIP/manifest）和克隆音色库 `voice_id`
-- 附带网页工作台、图库/历史、API Key、SSO、管理后台、GPU 功耗控制；5569 默认 HTTPS（自签证书）
+- 附带网页工作台、图库/历史、API Key、SSO、管理后台、GPU 功耗控制；后端 5569 HTTPS（自签），Web 入口 50:8443（TProxy CA）
 
 代码与文档均为中文。改动功能后需同步更新 README/`docs/` 中对应说明。
 
@@ -74,7 +74,7 @@ python tools/full_stress.py ih-...                     # 全功能组合压测�
 
 | 组件 | 端口 | 说明 |
 |---|---|---|
-| ImageHub BFF | 5569 | 唯一入口（默认 HTTPS，自签证书） |
+| ImageHub BFF | 5569 | 后端（70，HTTPS 自签）；Web 入口为 50:8443（TProxy CA 证书，反代到 5569） |
 | TTS 服务 | 127.0.0.1:5570 / 5571 | Qwen3-TTS 1.7B × 3 × 2 workers，仅本机，由 BFF 起停 |
 | vLLM Qwen3.6 | 5563 | 对话服务，独立于图像调度 |
 | ComfyUI | 5568 | 设计/ControlNet 后端 |
