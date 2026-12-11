@@ -331,6 +331,25 @@ curl -s -X POST -H "X-Control-Token: $MINERU_CONTROL_TOKEN" http://127.0.0.1:555
 9. **时间点**：3.4.5 控制面上线时间、4.x 升级时间点，请在文档或群里给出，便于 Aster 安排
    OCR 域接入和复验。
 
+### 7.7 Aster 实测记录（71，2026-12-11）
+
+MinerU 控制面已在 71 上线（容器 `mineru-web`，Up healthy，宿主机 `127.0.0.1:5557->7861`）。
+
+| 项 | 结果 |
+|---|---|
+| 端口绑定 | `ss -lntp`：`127.0.0.1:5557`（docker-proxy）；`docker port` 仅回环；从 19 访问 5557 拒绝（curl exit 7） |
+| 业务口 5555 | 不受影响，`/` 返回 302 |
+| 令牌 | 无需令牌/错误令牌均返回 401；令牌长度 64（`openssl rand -hex 32` 风格） |
+| health | `{"ok":true,"model_loaded":true,"state":"loaded","gpu_mem_mb":11684,"active_requests":0,"waiting_requests":0}` |
+| unload | HTTP 200，耗时 **0.82s**；`{"ok":true,"released":true,"gpu_mem_mb":732}`；`nvidia-smi` 整卡 12179→1233 MiB |
+| 卸载后 health | `model_loaded=false`、`state=unloaded`、进程显存 732 MiB（**<1GiB，符合**） |
+| 幂等 unload | HTTP 200 `{"ok":true,"already":true,"gpu_mem_mb":732}` |
+| load | HTTP 200 `{"ok":true,"loaded":true,"load_ms":199}`，约 1s 恢复；health `model_loaded=true`，进程显存 11416 MiB；整卡 11917 MiB |
+| 结论 | 7.3/7.4 的 health/unload/load 契约全部可用，sleep 方案满足 <1GiB；Agent 0.7.0 的 `ocr.*` 可直接对接（待部署 Agent 后复验） |
+
+备注：71 实测 EngineCore 显存约 11.4–11.7 GiB，低于早期文档写的 16.5G；调度按实测值记账即可。
+`gpu_mem_mb` 口径确认是 OCR 引擎进程自身（卸载后 732 MiB 为 CUDA 上下文），符合 7.4 第 1 条。
+
 ---
 
 ## 八、PaddleOCR UI（调用方）接入需求与问题（2026-12-11）
