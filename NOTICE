@@ -1,9 +1,11 @@
 ImageHub
 
-2026-12-11  v0.29.101 Agent 安装目录加固：
+版本号规则（2026-12-11 用户确认）：主.次.修订，每段 0–99；99 进位，0.99.99 → 1.0.0。
+
+2026-12-11  v0.30.1 Agent 安装目录加固：
 - /opt/Aster 与 /opt/Aster/agent 拒绝符号链接；必须是 root:root 0755，否则拒绝安装；
 - 用 install -d -m 0755 创建，umask 022，避免中间目录权限受后续 umask 影响。
-2026-12-11  v0.29.100 节点边界 fail-closed 与路径约定：
+2026-12-11  v0.30.0 节点边界 fail-closed 与路径约定：
 - IMAGEHUB_ROLE=node 启动时强制要求 IMAGEHUB_NODE_TOKEN 且 IMAGEHUB_HOST=127.0.0.1，否则拒绝启动；
 - 节点/中心目录约定：程序 /opt/Aster/xx，产出 /mnt/HDD/Aster/xx。
 2026-12-11  v0.29.99 更名为 Aster（第一阶段）：
