@@ -2160,8 +2160,7 @@ async function loadServers(){
 }
 function srvDomChips(s){
   return ["IMG","VID","TTS","ASR"].map(k => {
-    const en = s.local ? true : !!(((s.domains||{})[k]||{}).enabled);
-    if(s.local) return `<span class="mini on" style="margin-right:4px">${k}</span>`;
+    const en = !!(((s.domains||{})[k]||{}).enabled);
     return `<span class="mini ${en?'on':''}" style="cursor:pointer;margin-right:4px" onclick="srvToggleDomain('${s.id}','${k}',${!en})" title="点击${en?'关闭':'启用'}该域">${k}${en?'':'·关'}</span>`;
   }).join("");
 }

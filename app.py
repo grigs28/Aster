@@ -47,7 +47,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.29.53"        # ImageHub 版本号（1.29.10：版本提醒修复）
+APP_VERSION = "1.29.54"        # ImageHub 版本号（1.29.10：版本提醒修复）
 APP_BUILD = "2026-12-10"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -4463,6 +4463,16 @@ def _save_servers(lst):
     _save_settings()
 
 
+_DOMAINS = ("IMG", "VID", "TTS", "ASR")
+
+
+def _local_domain_on(k):
+    d = _settings.get("local_domains")
+    if isinstance(d, dict) and k in d:
+        return bool(d.get(k))
+    return True
+
+
 def _local_server_payload(request):
     gpus = []
     for g in api_gpu():
@@ -4476,12 +4486,15 @@ def _local_server_payload(request):
         "address": _settings.get("local_address") or request.headers.get("host", ""),
         "online": True, "local": True, "enabled": True, "drain": False,
         "domains": {
-            "IMG": {"enabled": True, "models": _settings.get("img_models") or {}},
-            "VID": {"enabled": True, "models": {
+            "IMG": {"enabled": _local_domain_on("IMG"),
+                    "models": _settings.get("img_models") or {}},
+            "VID": {"enabled": _local_domain_on("VID"), "models": {
                 "tela": {"instances": _settings.get("vid_tela_instances") or 1},
                 "raylight": {}}},
-            "TTS": {"enabled": True, "models": _settings.get("tts_models") or {}},
-            "ASR": {"enabled": True, "models": _settings.get("asr_models") or {}},
+            "TTS": {"enabled": _local_domain_on("TTS"),
+                    "models": _settings.get("tts_models") or {}},
+            "ASR": {"enabled": _local_domain_on("ASR"),
+                    "models": _settings.get("asr_models") or {}},
         },
         "gpus": gpus,
         "resident": {"img": _state.get("loaded"), "tts": _tts.get("state"),
@@ -4549,6 +4562,13 @@ def api_server_patch(sid: str, req: dict, request: Request):
             if addr:
                 _settings["local_address"] = addr
                 changed = True
+        if isinstance(req.get("domains"), dict):
+            d = dict(_settings.get("local_domains") or {})
+            for k, v in req["domains"].items():
+                if k in _DOMAINS and isinstance(v, dict) and "enabled" in v:
+                    d[k] = bool(v.get("enabled"))
+                    changed = True
+            _settings["local_domains"] = d
         if changed:
             _save_settings()
         return {"ok": True}
@@ -5284,7 +5304,7 @@ def api_get_settings():
     # 公开接口：不能把运维配置（服务器注册表、本机显示名/地址）带出去。
     # 服务器信息只走管理员接口 /api/servers。
     s = {k: v for k, v in _settings.items()
-         if k not in ("servers", "local_address", "local_label")}
+         if k not in ("servers", "local_address", "local_label", "local_domains")}
     s["clocks_now"] = _clocks_locked()
     s["gpu_indices"] = _gpu_indices()
     return s

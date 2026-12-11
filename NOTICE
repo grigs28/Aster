@@ -1,5 +1,8 @@
 ImageHub
 
+2026-12-11  v1.29.54 本机域开关可编辑：
+- 本机与远程一致，IMG/VID/TTS/ASR 开关可点击，写入 settings.local_domains；
+- 公开 /api/settings 同步剔除 local_domains。
 2026-12-11  v1.29.53 公开设置接口再剔除本机运维字段：
 - local_address / local_label 同样不在公开 /api/settings 返回；
 - 服务器相关配置只经管理员 /api/servers。
