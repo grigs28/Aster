@@ -731,7 +731,7 @@
     <div class="sub" style="line-height:1.8">
       当前地址 <code id="apiBase">https://192.168.0.70:5569</code>
       <span id="apiAddrNote"></span>。外部调用需 API Key（请求体 <code>apikey</code> 或 <code>Authorization: Bearer</code>）；
-      网页登录会话可直接调用。自签证书：命令行加 <code>--cacert imagehub.crt</code>，或点右上角「证书」下载安装。
+      网页登录会话可直接调用。HTTPS 证书：命令行加 <code>--cacert &lt;下载的证书&gt;</code>（50 入口为 tproxy-ca.crt，70 直连为 imagehub.crt），或点右上角「证书」下载安装。
     </div>
     <div class="row" style="margin-top:12px;gap:8px;flex-wrap:wrap">
       <button class="mini apitab on" data-apitab="img" onclick="switchApiTab('img')">文生图</button>
@@ -922,8 +922,8 @@ curl --cacert imagehub.crt -X POST \
 Authorization: Bearer ih-...
 
 # 方式四：网页登录会话（浏览器自动带 Cookie）</pre>
-      <h3>HTTPS 与自签证书</h3>
-      <div class="sub">5569 默认 HTTPS（自签证书）。命令行用 <code>--cacert</code>；客户端系统信任请在右上角「证书」下载安装。</div>
+      <h3>HTTPS 与证书</h3>
+      <div class="sub">50 入口证书由 TProxy Root CA 签发，70 直连为自签证书。命令行用 <code>--cacert</code> 加下载的证书；系统信任请在右上角「证书」下载安装。</div>
       <pre class="codebox">curl --cacert imagehub.crt https://192.168.0.70:5569/api/version
 
 # Python
@@ -1153,10 +1153,10 @@ client = httpx.Client(verify="imagehub.crt")</pre>
     <h2 style="margin-top:0">安装 HTTPS 证书</h2>
     <div class="sub" style="line-height:1.8">
       浏览器可以直接点「继续访问」，不装也能用；如果要消除警告，或给 curl/脚本调用，按下面安装。
-      只分发 <code>imagehub.crt</code>，<b>不要分发 .key</b>。
+      只分发起根证书（<span id="certNameHint">imagehub.crt</span>），<b>不要分发 .key</b>。
     </div>
     <div class="row" style="margin:14px 0;gap:10px;align-items:center">
-      <a class="mini link" href="/api/tls/cert" download="imagehub.crt">下载 imagehub.crt</a>
+      <a class="mini link" id="certDl" href="/api/tls/cert">下载根证书</a>
       <button class="mini" onclick="hideCertHelp()">关闭</button>
     </div>
     <h3>Windows</h3>
@@ -1596,6 +1596,27 @@ function initApiBase(){
       box.innerHTML = box.innerHTML.replaceAll("https://192.168.0.70:5569", origin);
     }
   });
+}
+
+// 证书下载文件名按入口自适应：50 入口下发 tproxy-ca.crt，70 直连下发 imagehub.crt
+let CERT_FILE = "imagehub.crt";
+async function initCertName(){
+  try{
+    const r = await fetch("/api/tls/cert", {cache:"no-store"});
+    const cd = r.headers.get("content-disposition") || "";
+    const m = /filename="?([^";]+)"?/i.exec(cd);
+    if(m && m[1]) CERT_FILE = m[1].trim();
+    try{ if(r.body) r.body.cancel(); }catch(e){}
+  }catch(e){ return; }
+  if(CERT_FILE === "imagehub.crt") return;
+  document.querySelectorAll(".codebox").forEach(el=>{
+    if(el.innerHTML.includes("imagehub.crt"))
+      el.innerHTML = el.innerHTML.replaceAll("imagehub.crt", CERT_FILE);
+  });
+  const a = document.getElementById("certDl");
+  if(a) a.setAttribute("download", CERT_FILE);
+  const h = document.getElementById("certNameHint");
+  if(h) h.textContent = CERT_FILE;
 }
 
 function badge(s){
@@ -5110,6 +5131,7 @@ async function asrlibClearAll(){
 }
 
 initApiBase();
+initCertName();
 refreshModelChips();
 loadModels();
 function syncNavHeight(){

@@ -1,5 +1,8 @@
 ImageHub
 
+2026-12-11  v0.29.85 证书下载按入口自适应：
+- 50 入口 /api/tls/cert 由 nginx 直接下发 TProxy 根证书（tproxy-ca.crt）；
+- 页面「证书」按钮与 API 示例按响应头文件名自动显示（50→tproxy-ca.crt，70→imagehub.crt）。
 2026-12-11  v0.29.84 反代场景下的中心地址：
 - Agent 安装命令的端口取 ASGI scope server（本进程实际监听端口），不用浏览器 Host 端口；
 - 本机服务器卡片地址优先 local_address / 主网卡 IP，经代理访问时不显示代理地址；
