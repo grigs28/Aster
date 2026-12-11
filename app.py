@@ -56,7 +56,7 @@ from starlette.concurrency import run_in_threadpool
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.31.0"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.31.1"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-11"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -997,7 +997,7 @@ SERVICES = {
     },
     "h3": {
         "port": 5568, "cwd": "/opt/sd.cpp",
-        "cmd": ["/opt/sd.cpp/build/bin/sd-server", "--listen-ip", "0.0.0.0",
+        "cmd": ["/opt/sd.cpp/build/bin/sd-server", "--listen-ip", "127.0.0.1",
                 "--listen-port", "5568",
                 "--diffusion-model", "/opt/models/Unsloth/MiniMax-H3-Image-GGUF/h3_ud_q6k_xl.gguf",
                 "--llm", "/opt/models/Unsloth/MiniMax-H3-GGUF/qwen3vl_32b_minimax_h3-Q4_K_M.gguf",
@@ -2399,8 +2399,8 @@ def start_service(svc_key, timeout=600):
     if svc.get("cmd"):
         cmd = list(svc["cmd"])
     else:
-        # k6 只给 BFF 用，绑回环；其余直连服务保持 0.0.0.0
-        _host = "127.0.0.1" if svc_key == "k6" else "0.0.0.0"
+        # 所有直连服务只给本机 BFF 用，统一绑回环（跨机经 Agent 单端口）
+        _host = "127.0.0.1"
         cmd = [PY_BIN, "-m", "uvicorn", svc["app"], "--host", _host,
                "--port", str(svc["port"])]
     if svc_key == "h3" and "--backend" in cmd and _img_gpus:

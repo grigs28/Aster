@@ -1,5 +1,10 @@
 ImageHub
 
+2026-12-11  v0.31.1 服务端口收回回环：
+- 图像直连服务（5560~5568）统一 --host 127.0.0.1，h3 的 sd-server --listen-ip 127.0.0.1；
+- TTS 网关 tts-multi.service 改为 --host 127.0.0.1（空闲时重启生效）；
+- ComfyUI 启动脚本 --listen 127.0.0.1；防火墙移除 5576/tcp；
+- 节点对外只剩 Agent 5578（中心 IP 放行）。
 2026-12-11  v0.31.0 Agent 0.4.0：令牌作用域与自动更新：
 - 新增独立 IMAGEHUB_NODE_TOKEN，只对清单 proxy_node_ports（节点 BFF 5569）发送 X-Node-Token；
 - 新增中心 /api/cluster/agent/manifest.json；Agent 支持 agent.update：
