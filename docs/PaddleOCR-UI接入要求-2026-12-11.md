@@ -127,3 +127,62 @@ UI 5555 请求 → OCR 域判断租约
 1. 阶段二上线时间点（等 OCR 域队列/租约接入）；
 2. `GET /api/task/{id}` waiting 状态的具体字段由 MinerU 补充，Aster 不新增字段；
 3. 5561（PP-OCRv6）去留、HPS 归属，另行决策。
+
+---
+
+## 十二、现状研究：模型在 71、UI 在 08（2026-12-11，只研究不改动）
+
+> 用户要求：**不修改**。本节只记录现状、调用链和兼容性结论，未改动 08 或 71 的任何配置。
+
+### 12.1 真实调用链（浏览器不直接连 71）
+
+```text
+浏览器 → http://192.168.0.8:5553（UI 前端 + 08 后端）
+         08 后端按 engine 选择上游：
+           engine=mineru   → http://192.168.0.71:5555（Aster OCR 网关）
+           engine=ppocrv6  → http://192.168.0.71:5561（PaddleX，未纳入 OCR 域）
+
+UI 自己的接口（浏览器只调这些，全部在 08）：
+  GET/POST /api/v1/files?engine=mineru
+  GET      /api/v1/tasks/{id}
+  GET      /api/v1/files/{id}/download?format=...
+  GET      /api/v1/admin/settings | /api/v1/admin/test-connection   （需登录）
+```
+
+08 的 UI 版本 1.3.0，`/api/version` 报告 `engine_version = PaddleOCR-VL-1.6-0.9B`；
+实际默认引擎以 08 的 `admin/settings` 为准（需 UI 管理员登录查看，本次未改）。
+
+### 12.2 与 OCR 网关的兼容性
+
+08 后端调 MinerU 的三个业务接口，在网关上的门控状态：
+
+| MinerU 接口 | 网关行为 | 兼容 |
+|---|---|---|
+| `POST /api/upload_with_progress` | 申请租约 → `ocr.load` → 转发 | ✅ 上传时自动加载 |
+| `GET /api/task/{id}` 轮询 | 直接转发，不占卡 | ✅ |
+| `GET /api/download_zip` | 直接转发，不占卡 | ✅ |
+| `GET /api/version` | 直接转发，不占卡 | ✅ |
+
+结论：**08 不需要任何改动**，`MINERU_SERVICE_URL` 保持
+`http://192.168.0.71:5555` 即可；网关对 08 是透明的，区别只是“上传会先申请租约”。
+
+### 12.3 需要注意的点（都不需要现在改）
+
+1. **上传等待上限**：GPU 被其它域占用时，上传会等到拿到租约为止（`WAIT_S=600`）；
+   08 的上传超时也是 600s，边界重合。当前 71 只有 OCR，不受影响；以后上 IMG/TTS
+   时要么提高 08 上传超时，要么让网关先返回任务号再排队。
+2. **UI 自己的队列/优先级**：08 的 PriorityQueue 与 Aster 的 FCFS 是两套；Aster 只看
+   MinerU 的 active/waiting，不读 08 的优先级。08 的行为不受影响。
+3. **PP-OCRv6（5561）**：`engine=ppocrv6` 仍直连 5561，绕开网关与租约；5561 常驻约
+   0.5G。当前不纳入 OCR 域、不改动；后续要纳入再单独评估。
+4. **默认引擎**：若 08 的默认引擎不是 `mineru`，任务不会经过 71:5555；需在 UI 管理页
+   确认（本次不登录、不修改）。
+5. **验证方式（只读）**：UI 管理页的“测试连接”会打 MinerU `/api/version`（不占卡）；
+   或在 UI 提交一份测试 PDF，同时看 71 的 `/control/health`：上传后 `loaded`、空闲后
+   `unloaded`，即说明走的是网关链路。
+
+### 12.4 不改动的边界
+
+- 08：不改代码、不改 `.env`、不改超时和队列；
+- 71：不改 MinerU、不改网关配置；
+- 本节仅作为现状记录，后续要动时另开变更单。
