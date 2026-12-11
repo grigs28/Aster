@@ -1,23 +1,42 @@
 #!/usr/bin/env python3
-"""ImageHub 每机 Agent（最小版，阶段 B 基础）。
+"""ImageHub 每机 Agent：只读状态 + 白名单执行。
 
-只读：健康、GPU 能力、实时状态；不做加载/卸载/租约执行（后续阶段）。
-鉴权：X-Agent-Token 或 Authorization: Bearer，与中心下发的 token 比对。
+能力（v0.2.0）：
+  GET  /agent/health | /agent/capabilities | /agent/status | /agent/services
+  POST /agent/exec   {op, name?, overrides?, paths?, action?}
+    op: gpu.list | svc.status | svc.start | svc.stop |
+        comfy.status | comfy.start | comfy.stop | comfy.restart |
+        docker.ps | path.exists | agent.manifest
 
-运行：
-  IMAGEHUB_AGENT_TOKEN=xxx python3 agent.py --port 5578
+安全模型：
+  - 所有请求校验 X-Agent-Token / Bearer（常量时间比较）；
+  - 只执行 /etc/imagehub/agent_services.json 白名单里的服务名；
+  - 不接受任意命令行；环境变量覆盖只允许固定键并做格式校验；
+  - 需要 root（systemctl/docker/子进程管理），依赖防火墙只放行中心 IP。
 """
 import argparse
 import hmac
 import json
 import os
+import re
+import socket
 import subprocess
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-AGENT_VERSION = "0.1.0"
-SCHEMA_VERSION = 1
+AGENT_VERSION = "0.2.0"
+SCHEMA_VERSION = 2
 TOKEN = os.environ.get("IMAGEHUB_AGENT_TOKEN", "").strip()
 MANAGED_GPUS = os.environ.get("IMAGEHUB_AGENT_GPUS", "0,1")
+MANIFEST_PATH = os.environ.get("IMAGEHUB_AGENT_MANIFEST",
+                               "/etc/imagehub/agent_services.json")
+PID_DIR = os.environ.get("IMAGEHUB_AGENT_PID_DIR", "/run/imagehub-agent")
+LOG_DIR = os.environ.get("IMAGEHUB_AGENT_LOG_DIR", "/var/log")
+MAX_BODY = 64 * 1024
+ENV_ALLOW = ("CUDA_VISIBLE_DEVICES", "TELA_GPU", "RAYLIGHT_GPUS",
+             "ZIMAGE_BALANCED", "QIMAGE_SPLIT", "MOSS_SPLIT", "EDIT_MODE")
+
+_manifest_cache = {"mtime": None, "data": {}}
 
 
 def _gpus():
@@ -55,6 +74,285 @@ def _managed():
     return out
 
 
+def _manifest():
+    try:
+        mtime = os.path.getmtime(MANIFEST_PATH)
+    except OSError:
+        return {}
+    if _manifest_cache["mtime"] != mtime:
+        try:
+            with open(MANIFEST_PATH, encoding="utf-8") as f:
+                data = json.load(f)
+            _manifest_cache["data"] = data if isinstance(data, dict) else {}
+            _manifest_cache["mtime"] = mtime
+        except Exception:
+            return {}
+    return _manifest_cache["data"]
+
+
+def _svc(name):
+    m = _manifest()
+    svc = (m.get("services") or {}).get(str(name))
+    if not isinstance(svc, dict):
+        raise ValueError(f"未知服务: {name}")
+    return m, svc
+
+
+def _port_open(port):
+    try:
+        port = int(port)
+    except (TypeError, ValueError):
+        return False
+    if not 0 < port < 65536:
+        return False
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.settimeout(1.0)
+        return s.connect_ex(("127.0.0.1", port)) == 0
+
+
+def _pid_on_port(port):
+    try:
+        out = subprocess.run(["ss", "-lptnH", f"sport = :{int(port)}"],
+                             capture_output=True, text=True, timeout=5).stdout
+        m = re.search(r"pid=(\d+)", out)
+        return int(m.group(1)) if m else None
+    except Exception:
+        return None
+
+
+def _pidfile(name):
+    return os.path.join(PID_DIR, f"{re.sub(r'[^A-Za-z0-9_.-]', '_', name)}.pid")
+
+
+def _read_pid(name):
+    try:
+        with open(_pidfile(name), encoding="utf-8") as f:
+            return int(f.read().strip())
+    except Exception:
+        return None
+
+
+def _pid_matches(pid, needle):
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            cmd = f.read().decode(errors="ignore").replace("\x00", " ")
+    except OSError:
+        return False
+    return bool(needle and needle in cmd)
+
+
+def _docker_state(name):
+    try:
+        out = subprocess.run(
+            ["/usr/bin/docker", "inspect", "-f", "{{.State.Status}}", name],
+            capture_output=True, text=True, timeout=10)
+        return out.stdout.strip() or "missing"
+    except Exception:
+        return "unknown"
+
+
+def _env_ok(key, value):
+    v = str(value)
+    if key in ("CUDA_VISIBLE_DEVICES", "RAYLIGHT_GPUS"):
+        return bool(re.fullmatch(r"[0-9](,[0-9])*", v))
+    if key == "TELA_GPU":
+        return bool(re.fullmatch(r"[0-9]", v))
+    if key in ("ZIMAGE_BALANCED", "QIMAGE_SPLIT", "MOSS_SPLIT"):
+        return v in ("0", "1")
+    if key == "EDIT_MODE":
+        return v in ("split", "offload")
+    return False
+
+
+def _svc_status(name):
+    _, svc = _svc(name)
+    port = int(svc.get("port") or 0)
+    container = svc.get("container") or ""
+    status = {
+        "name": name, "port": port,
+        "listening": _port_open(port) if port else False,
+        "pid": _read_pid(name),
+        "container": container,
+        "container_state": _docker_state(container) if container else "",
+    }
+    return status
+
+
+def _svc_start(name, overrides):
+    m, svc = _svc(name)
+    port = int(svc.get("port") or 0)
+    if port and _port_open(port):
+        return {"started": False, "already_running": True, "port": port}
+    env = os.environ.copy()
+    for k, v in (svc.get("env") or {}).items():
+        env[str(k)] = str(v)
+    for k, v in (overrides or {}).items():
+        k = str(k)
+        if k not in ENV_ALLOW:
+            raise ValueError(f"不允许覆盖环境变量: {k}")
+        if not _env_ok(k, v):
+            raise ValueError(f"环境变量值不合法: {k}={v}")
+        env[k] = str(v)
+    env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
+    cmd = [str(x) for x in (svc.get("cmd") or [])]
+    if not cmd:
+        app = svc.get("app") or ""
+        if not app:
+            raise ValueError(f"服务 {name} 未配置启动命令")
+        py = m.get("python") or "/usr/bin/python3"
+        host = "127.0.0.1" if name == "k6" else "0.0.0.0"
+        cmd = [py, "-m", "uvicorn", app, "--host", host,
+               "--port", str(port)]
+    if name == "h3" and "--backend" in cmd:
+        devs = [x for x in env.get("CUDA_VISIBLE_DEVICES", "0,1").split(",")
+                if x.strip()]
+        spec = ("diffusion=CUDA0,llm=CUDA0,vae=CUDA0" if len(devs) < 2
+                else "diffusion=CUDA0,llm=CUDA1,vae=CUDA1")
+        cmd[cmd.index("--backend") + 1] = spec
+
+    os.makedirs(PID_DIR, exist_ok=True)
+    os.makedirs(LOG_DIR, exist_ok=True)
+    log_path = os.path.join(LOG_DIR, f"imagehub_{name}.log")
+    with open(log_path, "ab", buffering=0) as log:
+        p = subprocess.Popen(cmd, cwd=svc.get("cwd") or "/", env=env,
+                             stdout=log, stderr=log, start_new_session=True)
+    with open(_pidfile(name), "w", encoding="utf-8") as f:
+        f.write(str(p.pid))
+
+    timeout = int(svc.get("timeout") or 600)
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        time.sleep(2)
+        if port and _port_open(port):
+            return {"started": True, "pid": p.pid, "port": port,
+                    "waited_s": round(time.time() - t0, 1)}
+        rc = p.poll()
+        if rc is not None and rc != 0:
+            raise RuntimeError(
+                f"服务 {name} 启动失败，退出码 {rc}，详见 {log_path}")
+    raise TimeoutError(f"服务 {name} 启动超时（{timeout}s），详见 {log_path}")
+
+
+def _svc_stop(name):
+    _, svc = _svc(name)
+    port = int(svc.get("port") or 0)
+    container = svc.get("container") or ""
+    if container:
+        subprocess.run(["/usr/bin/docker", "stop", "-t", "10", container],
+                       capture_output=True, text=True, timeout=40)
+    pid = _read_pid(name)
+    needle = svc.get("app") or os.path.basename(
+        (svc.get("cmd") or [""])[0] or "")
+    if pid and _pid_matches(pid, needle):
+        try:
+            os.killpg(os.getpgid(pid), 15)
+        except Exception:
+            try:
+                os.kill(pid, 15)
+            except Exception:
+                pass
+        t0 = time.time()
+        while time.time() - t0 < 20:
+            if not port or not _port_open(port):
+                break
+            time.sleep(1)
+        if port and _port_open(port):
+            try:
+                os.killpg(os.getpgid(pid), 9)
+            except Exception:
+                pass
+            time.sleep(2)
+    if port and _port_open(port):
+        pid2 = _pid_on_port(port)
+        if pid2:
+            try:
+                os.kill(pid2, 15)
+                time.sleep(4)
+                if _port_open(port):
+                    os.kill(pid2, 9)
+            except Exception:
+                pass
+    try:
+        os.remove(_pidfile(name))
+    except OSError:
+        pass
+    return {"stopped": True, "listening": _port_open(port) if port else False}
+
+
+def _comfy(action):
+    m = _manifest()
+    unit = ((m.get("comfy") or {}).get("unit") or "comfyui-h3.service")
+    if action == "status":
+        out = subprocess.run(["systemctl", "is-active", unit],
+                             capture_output=True, text=True, timeout=10)
+        return {"unit": unit, "state": out.stdout.strip() or "unknown"}
+    if action not in ("start", "stop", "restart"):
+        raise ValueError(f"不支持的操作: {action}")
+    out = subprocess.run(["systemctl", action, unit],
+                         capture_output=True, text=True, timeout=120)
+    if out.returncode != 0:
+        raise RuntimeError((out.stderr or out.stdout or "").strip()[:300])
+    return {"unit": unit, "action": action, "ok": True}
+
+
+def _docker_ps():
+    m = _manifest()
+    names = sorted({str(svc.get("container")) for svc in
+                    (m.get("services") or {}).values()
+                    if isinstance(svc, dict) and svc.get("container")})
+    return {"containers": [{"name": n, "state": _docker_state(n)}
+                           for n in names]}
+
+
+def _path_exists(paths):
+    out = []
+    for p in (paths or [])[:100]:
+        p = str(p)
+        if not p.startswith("/"):
+            raise ValueError("只接受绝对路径")
+        out.append({"path": p, "exists": os.path.exists(p)})
+    return {"paths": out}
+
+
+def _services_summary():
+    m = _manifest()
+    out = {}
+    for name, svc in (m.get("services") or {}).items():
+        if not isinstance(svc, dict):
+            continue
+        port = int(svc.get("port") or 0)
+        out[name] = {"port": port,
+                     "listening": _port_open(port) if port else False,
+                     "container": svc.get("container") or "",
+                     "container_state": (_docker_state(svc["container"])
+                                         if svc.get("container") else "")}
+    return out
+
+
+def _exec(op, req):
+    op = str(op or "")
+    if op == "gpu.list":
+        return {"gpus": _gpus()}
+    if op == "agent.manifest":
+        m = _manifest()
+        return {"version": m.get("version") or "",
+                "services": sorted((m.get("services") or {}).keys())}
+    if op == "svc.status":
+        return _svc_status(req.get("name") or "")
+    if op == "svc.start":
+        return _svc_start(req.get("name") or "", req.get("overrides") or {})
+    if op == "svc.stop":
+        return _svc_stop(req.get("name") or "")
+    if op.startswith("comfy."):
+        return _comfy(op.split(".", 1)[1])
+    if op == "docker.ps":
+        return _docker_ps()
+    if op == "path.exists":
+        return _path_exists(req.get("paths") or [])
+    raise ValueError(f"未知操作: {op}")
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "ImageHubAgent/" + AGENT_VERSION
 
@@ -84,21 +382,63 @@ class Handler(BaseHTTPRequestHandler):
                              "schema": SCHEMA_VERSION})
         elif p == "/agent/capabilities":
             self._json(200, {"ok": True, "schema": SCHEMA_VERSION,
-                             "managed_gpus": _managed(), "gpus": _gpus()})
+                             "managed_gpus": _managed(), "gpus": _gpus(),
+                             "ops": ["gpu.list", "svc.status", "svc.start",
+                                     "svc.stop", "comfy.status", "comfy.start",
+                                     "comfy.stop", "comfy.restart",
+                                     "docker.ps", "path.exists",
+                                     "agent.manifest"]})
         elif p == "/agent/status":
             self._json(200, {"ok": True, "schema": SCHEMA_VERSION,
                              "managed_gpus": _managed(), "gpus": _gpus(),
-                             "resident": {}, "loading": []})
+                             "resident": {}, "loading": [],
+                             "services": _services_summary()})
+        elif p == "/agent/services":
+            self._json(200, {"ok": True, "services": _services_summary()})
         else:
             self._json(404, {"ok": False, "error": "not found"})
 
-    def log_message(self, fmt, *args):
+    def do_POST(self):
+        if not self._ok():
+            self._json(401, {"ok": False, "error": "unauthorized"})
+            return
+        if self.path.split("?", 1)[0] != "/agent/exec":
+            self._json(404, {"ok": False, "error": "not found"})
+            return
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            n = 0
+        if n <= 0 or n > MAX_BODY:
+            self._json(400, {"ok": False, "error": "body 缺失或过大"})
+            return
+        try:
+            req = json.loads(self.rfile.read(n).decode("utf-8") or "{}")
+        except Exception:
+            self._json(400, {"ok": False, "error": "JSON 不合法"})
+            return
+        if not isinstance(req, dict):
+            self._json(400, {"ok": False, "error": "JSON 必须是对象"})
+            return
+        try:
+            out = _exec(req.get("op"), req)
+        except ValueError as e:
+            self._json(400, {"ok": False, "error": str(e)})
+            return
+        except Exception as e:
+            self._json(500, {"ok": False, "error": str(e)[:300]})
+            return
+        body: dict = {"ok": True}
+        body.update(out)
+        self._json(200, body)
+
+    def log_message(self, format, *args):
         return
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--host", default="127.0.0.1")   # 默认只监听本机；跨机由安装脚本指定内网 IP
+    ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=5578)
     args = ap.parse_args()
     srv = ThreadingHTTPServer((args.host, args.port), Handler)

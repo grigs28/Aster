@@ -82,6 +82,17 @@ echo "agent.py sha256 校验通过"
 rm -f "$DIR/agent.py"
 install -m 0755 -o root -g root "$TMP/agent.py" "$DIR/agent.py"
 
+# 服务清单：Agent 只按清单里的服务名执行启停（不下发任意命令）
+mkdir -p /etc/imagehub
+if curl -fsSL --cacert "$CA" \
+     --config <(printf 'header = "X-Agent-Token: %s"\n' "$TOKEN") \
+     "$CENTER/api/cluster/agent/services.json" -o "$TMP/services.json"; then
+  install -m 0600 -o root -g root "$TMP/services.json" /etc/imagehub/agent_services.json
+  echo "服务清单已安装"
+else
+  echo "警告：服务清单获取失败（旧中心？），Agent 仅支持只读状态"
+fi
+
 if ! id "$AGENT_USER" >/dev/null 2>&1; then
   useradd --system --no-create-home --shell /usr/sbin/nologin "$AGENT_USER"
 fi
@@ -97,8 +108,7 @@ After=network-online.target
 
 [Service]
 Type=simple
-User=$AGENT_USER
-Group=$AGENT_USER
+# 执行服务启停/systemctl/docker 需要 root；只对中心 IP 放行，token 鉴权
 EnvironmentFile=$ENV_FILE
 ExecStart=/usr/bin/env python3 $DIR/agent.py --host $HOST --port $PORT
 NoNewPrivileges=true

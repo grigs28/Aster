@@ -1,5 +1,10 @@
 ImageHub
 
+2026-12-11  v0.29.88 Agent 执行能力（阶段 B 第一步）：
+- agent.py 0.2.0：新增 /agent/exec 白名单操作（gpu.list、svc.status/start/stop、
+  comfy.status/start/stop/restart、docker.ps、path.exists、agent.manifest）；
+- 中心新增 /api/cluster/agent/services.json，安装脚本下发服务清单到
+  /etc/imagehub/agent_services.json（0600）；Agent 改为 root 运行（启停服务所需）。
 2026-12-11  v0.29.87 修复 Bearer 归属与 API 分类：
 - _video_owner 统一走 _request_identity，Bearer 调用按 key 归属，不再落到 user:anonymous；
 - 视频 API 分类识别 Bearer 凭据，API 调用仍进入临时/清理策略。

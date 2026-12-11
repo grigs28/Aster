@@ -54,7 +54,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.29.87"        # ImageHub 版本号（1.29.10：版本提醒修复）
+APP_VERSION = "0.29.88"        # ImageHub 版本号（1.29.10：版本提醒修复）
 APP_BUILD = "2026-12-11"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -5363,6 +5363,32 @@ def _agent_install_script():
         return ""
 
 
+def _agent_service_manifest():
+    """节点服务清单：Agent 据此执行白名单启停（不下发任意命令）。"""
+    svcs = {}
+    for name, s in SERVICES.items():
+        if not isinstance(s, dict):
+            continue
+        if not (s.get("app") or s.get("cmd") or s.get("container")):
+            continue
+        svcs[name] = {
+            "port": int(s.get("port") or 0),
+            "cwd": s.get("cwd") or BASE_DIR,
+            "app": s.get("app") or "",
+            "cmd": [str(x) for x in (s.get("cmd") or [])],
+            "env": {str(k): str(v)
+                    for k, v in (s.get("env") or {}).items()},
+            "container": s.get("container") or "",
+            "health_path": s.get("health_path") or "/health",
+            "api": s.get("api") or "",
+            "timeout": 600,
+        }
+    return {"version": APP_VERSION, "python": PY_BIN,
+            "services": svcs, "comfy": {"unit": "comfyui-h3.service",
+                                        "port": 5568},
+            "log_dir": "/var/log", "pid_dir": "/run/imagehub-agent"}
+
+
 def _agent_tokens():
     """返回已登记 Agent token 的 SHA-256（不保存明文）。"""
     out = []
@@ -5522,6 +5548,17 @@ def api_cluster_agent_ca():
     if not data:
         raise HTTPException(404, "证书不存在")
     return Response(content=data, media_type="application/x-pem-file")
+
+
+@app.get("/api/cluster/agent/services.json")
+def api_cluster_agent_services(request: Request):
+    """节点服务清单（Agent 执行白名单用，需 Agent token）。"""
+    tok = (request.headers.get("x-agent-token")
+           or request.headers.get("authorization", "").replace("Bearer ", "")
+           or "").strip()
+    if not _agent_token_ok(tok):
+        raise HTTPException(401, "Agent token 无效")
+    return _agent_service_manifest()
 
 
 @app.get("/api/cluster/agent/{name}")
