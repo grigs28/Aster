@@ -56,7 +56,7 @@ from starlette.concurrency import run_in_threadpool
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.34.4"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.34.5"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-11"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -777,7 +777,7 @@ _FORWARD_PREFIXES = (
     "/api/gpu", "/api/history", "/api/jobs/", "/image/", "/thumb/",
 )
 
-app = FastAPI(title="ImageHub")
+app = FastAPI(title="Aster")
 _FORWARD_READ_ONLY = ("/api/status", "/api/models", "/api/queue", "/api/gpu")
 
 
@@ -8942,7 +8942,7 @@ def api_tls_cert():
 
 @app.get("/api/version")
 def api_version():
-    return {"name": "ImageHub", "version": APP_VERSION, "build": APP_BUILD}
+    return {"name": "Aster", "version": APP_VERSION, "build": APP_BUILD}
 
 
 def _busy():

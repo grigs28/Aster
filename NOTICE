@@ -1,5 +1,6 @@
 ImageHub
 
+2026-12-11  v0.34.5 API 品牌名改为 Aster：/api/version 的 name 与 FastAPI 标题。
 2026-12-11  v0.34.4 前端品牌改为 Aster：
 - 页面标题/页头/首页标题/页脚、API 说明下载名改为 Aster；
 - 页脚地址改为中心入口 192.168.0.50:8443。
