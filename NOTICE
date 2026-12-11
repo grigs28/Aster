@@ -1,5 +1,11 @@
 ImageHub
 
+2026-12-11  v1.29.65 中心调度（GPU 租约）阶段 A：
+- 新增 /api/cluster/acquire|release|renew|heartbeat|status；
+- 受管 GPU 账本（settings.managed_gpus，默认 [0,1]）、租约 epoch、TTL、心跳；
+- 等待队列 FCFS + 回填；同域实例合并申请；不抢占；
+- 存储用 openGauss/SQLite 兼容 UPDATE+INSERT（不依赖 ON DUPLICATE）；
+- 阶段 A 仅本机（server_id=local），域接入与旧让路替换在后续阶段。
 2026-12-11  v1.29.64 openGauss 空闲断连恢复：
 - 连接池启用 TCP keepalive（60/10/3）与 application_name；
 - 检出时 SELECT 1 健康检查，服务端/网络断开的空闲连接自动丢弃重取；

@@ -51,7 +51,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.29.64"        # ImageHub 版本号（1.29.10：版本提醒修复）
+APP_VERSION = "1.29.65"        # ImageHub 版本号（1.29.10：版本提醒修复）
 APP_BUILD = "2026-12-10"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -241,7 +241,7 @@ _DEF_SETTINGS = {"backend": "direct", "gate": False, "clocks": False,
                                "asr": True},
                  "api_temp_ttl_h": 24, "asr_ttl_h": 168,
                  "vid_tela_instances": 1, "video_timeout_s": 0,
-                 "servers": []}
+                 "servers": [], "managed_gpus": [0, 1]}
 
 TTS_MULTI_MODELS = ("cosyvoice3", "indextts2", "indextts2-5", "breeze-tts",
                     "fish-s2-pro", "gpt-sovits", "moss", "moss15",
@@ -4726,6 +4726,358 @@ def api_server_drain(sid: str, request: Request):
             _save_servers(lst)
             return {"ok": True}
     raise HTTPException(404, "服务器不存在")
+
+
+# ==================== 中心调度：GPU 租约（两级调度·阶段 A） ====================
+# 中心只管资源与域互斥：受管 GPU 账本、租约/epoch、等待队列（FCFS+回填）、TTL。
+# 域实例（server_id, domain）负责收任务、加载、干活、卸载、上报。
+
+_CLUSTER_DOMAINS = ("IMG", "VID", "TTS", "ASR")
+_cluster_cv = threading.Condition()
+_cluster_leases = {}      # lease_id -> dict
+_cluster_waiters = []     # [{id, server_id, domain, gpus:set, workers, mem, enqueued_at, lease}]
+_cluster_epoch = {}       # server_id -> int
+_cluster_status = {}      # (server_id, domain) -> dict
+_cluster_ready = False
+_cluster_sweeper = None
+
+
+def _cluster_managed(server_id):
+    v = _settings.get("managed_gpus")
+    if not isinstance(v, list):
+        v = [0, 1]
+    allowed = set(_gpu_indices())
+    return sorted({int(g) for g in v if int(g) in allowed})
+
+
+def _cluster_ensure():
+    global _cluster_ready, _cluster_sweeper
+    with _cluster_cv:
+        if _cluster_ready:
+            return
+        conn = db()
+        try:
+            conn.execute("""CREATE TABLE IF NOT EXISTS cluster_leases(
+                lease_id TEXT PRIMARY KEY, server_id TEXT, domain TEXT,
+                gpus TEXT, workers INTEGER, mem_budget_mb INTEGER,
+                epoch BIGINT, state TEXT,
+                expires_at DOUBLE PRECISION, created DOUBLE PRECISION,
+                updated DOUBLE PRECISION)""")
+            conn.execute("""CREATE TABLE IF NOT EXISTS cluster_requests(
+                id TEXT PRIMARY KEY, server_id TEXT, domain TEXT,
+                gpus TEXT, workers INTEGER, mem_budget_mb INTEGER,
+                state TEXT, enqueued_at DOUBLE PRECISION,
+                decided_at DOUBLE PRECISION)""")
+            conn.execute("""CREATE TABLE IF NOT EXISTS cluster_status(
+                server_id TEXT, domain TEXT, lease_id TEXT, epoch BIGINT,
+                active_jobs INTEGER, queue_depth INTEGER,
+                loaded TEXT, gpu_usage TEXT, updated DOUBLE PRECISION,
+                PRIMARY KEY(server_id, domain))""")
+            conn.commit()
+            rows = conn.execute(
+                "SELECT lease_id,server_id,domain,gpus,workers,mem_budget_mb,"
+                "epoch,state,expires_at,created FROM cluster_leases "
+                "WHERE state='active'").fetchall()
+        finally:
+            conn.close()
+        now = time.time()
+        for r in rows:
+            if r[8] and float(r[8]) <= now:
+                continue
+            lid, sid, dom, gpus, workers, mem, epoch, state, exp, created = r
+            try:
+                gset = {int(g) for g in json.loads(gpus or "[]")}
+            except Exception:
+                gset = set()
+            _cluster_leases[lid] = {
+                "lease_id": lid, "server_id": sid, "domain": dom,
+                "gpus": gset, "workers": int(workers or 0),
+                "mem_budget_mb": int(mem or 0), "epoch": int(epoch or 0),
+                "state": state, "expires_at": float(exp or 0),
+                "created": float(created or 0)}
+            _cluster_epoch[sid] = max(_cluster_epoch.get(sid, 0), int(epoch or 0))
+        _cluster_ready = True
+        _cluster_sweeper = threading.Thread(target=_cluster_sweep_loop,
+                                            name="cluster-sweep", daemon=True)
+        _cluster_sweeper.start()
+
+
+def _cluster_free_gpus(server_id, need=None):
+    managed = set(_cluster_managed(server_id))
+    busy = set()
+    for l in _cluster_leases.values():
+        if l["server_id"] == server_id and l["state"] == "active":
+            busy |= l["gpus"]
+    free = managed - busy
+    if need is not None:
+        return need <= free
+    return sorted(free)
+
+
+def _cluster_write_lease(l):
+    conn = db()
+    try:
+        vals = (json.dumps(sorted(l["gpus"])), l["workers"], l["mem_budget_mb"],
+                l["epoch"], l["state"], l["expires_at"], time.time(), l["lease_id"])
+        cur = conn.execute(
+            "UPDATE cluster_leases SET gpus=?, workers=?, mem_budget_mb=?, "
+            "epoch=?, state=?, expires_at=?, updated=? WHERE lease_id=?", vals)
+        if cur.rowcount == 0:
+            conn.execute(
+                "INSERT INTO cluster_leases(lease_id,server_id,domain,gpus,workers,"
+                "mem_budget_mb,epoch,state,expires_at,created,updated) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                (l["lease_id"], l["server_id"], l["domain"],
+                 json.dumps(sorted(l["gpus"])), l["workers"], l["mem_budget_mb"],
+                 l["epoch"], l["state"], l["expires_at"], l["created"], time.time()))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _cluster_grant(server_id, domain, gpus, workers, mem, ttl_s):
+    _cluster_epoch[server_id] = int(_cluster_epoch.get(server_id, 0)) + 1
+    now = time.time()
+    lid = "lease-" + uuid.uuid4().hex[:12]
+    l = {"lease_id": lid, "server_id": server_id, "domain": domain,
+         "gpus": set(gpus), "workers": int(workers or 0),
+         "mem_budget_mb": int(mem or 0), "epoch": _cluster_epoch[server_id],
+         "state": "active", "expires_at": (now + ttl_s) if ttl_s else 0.0,
+         "created": now}
+    _cluster_leases[lid] = l
+    _cluster_write_lease(l)
+    return l
+
+
+def _cluster_release_locked(lease_id, epoch=None):
+    l = _cluster_leases.get(lease_id)
+    if not l or l["state"] != "active":
+        return False
+    if epoch is not None and int(epoch) != l["epoch"]:
+        return False
+    l["state"] = "released"
+    _cluster_write_lease(l)
+    return True
+
+
+def _cluster_dispatch_waiters_locked():
+    """回填：按 enqueued_at 顺序，能放下的就授予。"""
+    changed = False
+    _cluster_waiters.sort(key=lambda w: w["enqueued_at"])
+    remain = []
+    for w in _cluster_waiters:
+        if w["lease"] is not None:
+            remain.append(w)
+            continue
+        if w["gpus"] and w["gpus"] <= _cluster_free_gpus(w["server_id"]):
+            l = _cluster_grant(w["server_id"], w["domain"], w["gpus"],
+                               w["workers"], w["mem"], w.get("ttl_s", 0))
+            w["lease"] = l
+            changed = True
+        remain.append(w)
+    _cluster_waiters[:] = remain
+    if changed:
+        _cluster_cv.notify_all()
+    return changed
+
+
+def _cluster_sweep_loop():
+    while True:
+        time.sleep(5)
+        try:
+            with _cluster_cv:
+                now = time.time()
+                for l in list(_cluster_leases.values()):
+                    if l["state"] == "active" and l["expires_at"] and l["expires_at"] <= now:
+                        _cluster_release_locked(l["lease_id"])
+                _cluster_dispatch_waiters_locked()
+        except Exception:
+            logger.warning("cluster sweep failed", exc_info=True)
+
+
+def _cluster_acquire(server_id, domain, gpus, workers, mem, ttl_s, wait_s):
+    gpus = {int(g) for g in (gpus or [])}
+    if not gpus:
+        raise ValueError("gpus 不能为空")
+    managed = set(_cluster_managed(server_id))
+    if not gpus <= managed:
+        raise ValueError(f"gpus 必须属于受管卡 {sorted(managed)}")
+    with _cluster_cv:
+        _cluster_ensure()
+        # 同域已有活动租约：子集直接复用，超集尝试扩容
+        for l in _cluster_leases.values():
+            if (l["server_id"] == server_id and l["domain"] == domain
+                    and l["state"] == "active"):
+                if gpus <= l["gpus"]:
+                    return l
+                if gpus <= _cluster_free_gpus(server_id) | l["gpus"]:
+                    l["gpus"] = gpus
+                    l["workers"] = max(int(workers or 0), l["workers"])
+                    l["mem_budget_mb"] = max(int(mem or 0), l["mem_budget_mb"])
+                    l["expires_at"] = (time.time() + ttl_s) if ttl_s else 0.0
+                    _cluster_write_lease(l)
+                    return l
+                raise ValueError("扩容所需 GPU 被其它域占用")
+        if _cluster_free_gpus(server_id, gpus):
+            return _cluster_grant(server_id, domain, gpus, workers, mem, ttl_s)
+        # 等待队列：同域实例合并
+        w = None
+        for x in _cluster_waiters:
+            if x["server_id"] == server_id and x["domain"] == domain:
+                w = x
+                break
+        if w is None:
+            w = {"id": "req-" + uuid.uuid4().hex[:12], "server_id": server_id,
+                 "domain": domain, "gpus": set(), "workers": 0, "mem": 0,
+                 "enqueued_at": time.time(), "lease": None,
+                 "ttl_s": int(ttl_s or 0)}
+            _cluster_waiters.append(w)
+        w["gpus"] |= gpus
+        w["workers"] = max(int(workers or 0), w["workers"])
+        w["mem"] = max(int(mem or 0), w["mem"])
+        deadline = time.time() + max(0.0, float(wait_s or 0))
+        while w["lease"] is None and time.time() < deadline:
+            _cluster_cv.wait(min(1.0, max(0.05, deadline - time.time())))
+        if w["lease"] is None:
+            try:
+                _cluster_waiters.remove(w)
+            except ValueError:
+                pass
+            raise TimeoutError("等待 GPU 租约超时")
+        return w["lease"]
+
+
+@app.post("/api/cluster/acquire")
+def api_cluster_acquire(req: dict, request: Request):
+    _require_admin(request)
+    try:
+        l = _cluster_acquire(req.get("server_id") or "local",
+                             str(req.get("domain") or "").upper(),
+                             req.get("gpus") or [], req.get("workers") or 0,
+                             req.get("mem_budget_mb") or 0,
+                             int(req.get("ttl_s") or 300),
+                             int(req.get("wait_s") or 30))
+    except TimeoutError as e:
+        raise HTTPException(504, str(e))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return {"ok": True, "lease_id": l["lease_id"], "epoch": l["epoch"],
+            "gpus": sorted(l["gpus"]), "workers": l["workers"],
+            "mem_budget_mb": l["mem_budget_mb"],
+            "expires_at": l["expires_at"]}
+
+
+@app.post("/api/cluster/release")
+def api_cluster_release(req: dict, request: Request):
+    _require_admin(request)
+    lid = str(req.get("lease_id") or "")
+    with _cluster_cv:
+        _cluster_ensure()
+        ok = _cluster_release_locked(lid, req.get("epoch"))
+        if ok:
+            _cluster_dispatch_waiters_locked()
+    if not ok:
+        raise HTTPException(404, "租约不存在或 epoch 不匹配")
+    return {"ok": True}
+
+
+@app.post("/api/cluster/renew")
+def api_cluster_renew(req: dict, request: Request):
+    _require_admin(request)
+    lid = str(req.get("lease_id") or "")
+    with _cluster_cv:
+        _cluster_ensure()
+        l = _cluster_leases.get(lid)
+        if not l or l["state"] != "active":
+            raise HTTPException(404, "租约不存在或已释放")
+        if req.get("epoch") is not None and int(req["epoch"]) != l["epoch"]:
+            raise HTTPException(409, "epoch 不匹配")
+        ttl = int(req.get("ttl_s") or 300)
+        l["expires_at"] = (time.time() + ttl) if ttl else 0.0
+        _cluster_write_lease(l)
+    return {"ok": True, "expires_at": l["expires_at"]}
+
+
+@app.post("/api/cluster/heartbeat")
+def api_cluster_heartbeat(req: dict, request: Request):
+    _require_admin(request)
+    sid = str(req.get("server_id") or "local")
+    dom = str(req.get("domain") or "").upper()
+    if dom not in _CLUSTER_DOMAINS:
+        raise HTTPException(400, "domain 必须是 IMG/VID/TTS/ASR")
+    st = {"server_id": sid, "domain": dom,
+          "lease_id": req.get("lease_id") or "",
+          "epoch": int(req.get("epoch") or 0),
+          "active_jobs": int(req.get("active_jobs") or 0),
+          "queue_depth": int(req.get("queue_depth") or 0),
+          "loaded": json.dumps(req.get("loaded_models") or []),
+          "gpu_usage": json.dumps(req.get("gpu_usage") or {}),
+          "updated": time.time()}
+    with _cluster_cv:
+        _cluster_status[(sid, dom)] = st
+    try:
+        conn = db()
+        try:
+            vals = (st["lease_id"], st["epoch"], st["active_jobs"],
+                    st["queue_depth"], st["loaded"], st["gpu_usage"],
+                    st["updated"], sid, dom)
+            cur = conn.execute(
+                "UPDATE cluster_status SET lease_id=?, epoch=?, active_jobs=?, "
+                "queue_depth=?, loaded=?, gpu_usage=?, updated=? "
+                "WHERE server_id=? AND domain=?", vals)
+            if cur.rowcount == 0:
+                conn.execute(
+                    "INSERT INTO cluster_status(server_id,domain,lease_id,epoch,"
+                    "active_jobs,queue_depth,loaded,gpu_usage,updated) "
+                    "VALUES(?,?,?,?,?,?,?,?,?)",
+                    (sid, dom, st["lease_id"], st["epoch"], st["active_jobs"],
+                     st["queue_depth"], st["loaded"], st["gpu_usage"], st["updated"]))
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception:
+        logger.warning("cluster heartbeat 写入失败", exc_info=True)
+    return {"ok": True}
+
+
+@app.get("/api/cluster/status")
+def api_cluster_status(request: Request):
+    _require_admin(request)
+    with _cluster_cv:
+        _cluster_ensure()
+        servers = {}
+        for sid in {l["server_id"] for l in _cluster_leases.values()} | {"local"}:
+            servers[sid] = {"managed_gpus": _cluster_managed(sid),
+                            "free_gpus": _cluster_free_gpus(sid),
+                            "leases": [], "waiting": []}
+        for l in _cluster_leases.values():
+            if l["state"] != "active":
+                continue
+            servers.setdefault(l["server_id"], {"managed_gpus": _cluster_managed(l["server_id"]),
+                                                "free_gpus": _cluster_free_gpus(l["server_id"]),
+                                                "leases": [], "waiting": []})
+            servers[l["server_id"]]["leases"].append({
+                "lease_id": l["lease_id"], "domain": l["domain"],
+                "gpus": sorted(l["gpus"]), "workers": l["workers"],
+                "mem_budget_mb": l["mem_budget_mb"], "epoch": l["epoch"],
+                "expires_at": l["expires_at"]})
+        for pos, w in enumerate(sorted(_cluster_waiters, key=lambda x: x["enqueued_at"])):
+            servers.setdefault(w["server_id"], {"managed_gpus": _cluster_managed(w["server_id"]),
+                                                "free_gpus": _cluster_free_gpus(w["server_id"]),
+                                                "leases": [], "waiting": []})
+            servers[w["server_id"]]["waiting"].append({
+                "domain": w["domain"], "position": pos + 1,
+                "gpus": sorted(w["gpus"]), "enqueued_at": w["enqueued_at"]})
+        domains = []
+        for (sid, dom), st in _cluster_status.items():
+            domains.append({"server_id": sid, "domain": dom,
+                            "active_jobs": st["active_jobs"],
+                            "queue_depth": st["queue_depth"],
+                            "lease_id": st["lease_id"], "epoch": st["epoch"],
+                            "loaded": json.loads(st["loaded"] or "[]"),
+                            "gpu_usage": json.loads(st["gpu_usage"] or "{}"),
+                            "updated": st["updated"]})
+    return {"ok": True, "servers": servers, "domains": domains}
 
 
 # ==================== Docker 服务管理 ====================
