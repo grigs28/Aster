@@ -1,5 +1,8 @@
 ImageHub
 
+2026-12-11  v1.29.48 修复 /api/settings 泄露运维配置：
+- 公开的 GET /api/settings 会返回整个 _settings，新增的 servers（服务器地址等）
+  被一并暴露；现在公开接口剔除 servers，服务器列表只走管理员 /api/servers。
 2026-12-11  v1.29.47 管理新增「服务器」tab（server-first 阶段 0）：
 - 服务器列表可添加/移除/drain/切换域开关；本机在线，远程仅登记（Agent 未接入）；
 - 原「管理 → GPU 调度 / 模型运行配置 / 队列信息」移动到「服务器 → 本机」下，DOM/功能不变；
