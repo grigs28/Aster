@@ -115,7 +115,7 @@ fi
 EXPECTED_SHA="__AGENT_SHA256__"
 [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{64}$ ]] || { echo "缺少可信哈希（脚本未经中心下发），拒绝安装"; exit 3; }
 # token 走 curl 配置文件（进程 argv 不可见）
-curl -fsSL --cacert "$CA" \
+curl -fsSL --max-redirs 0 --cacert "$CA" \
   --config <(printf 'header = "X-Agent-Token: %s"\n' "$TOKEN") \
   "$CENTER/api/cluster/agent/agent.py" -o "$TMP/agent.py"
 echo "$EXPECTED_SHA  $TMP/agent.py" | sha256sum -c - >/dev/null || {
@@ -127,7 +127,7 @@ install -m 0755 -o root -g root "$TMP/agent.py" "$DIR/agent.py"
 
 # 服务清单：Agent 只按清单里的服务名执行启停（不下发任意命令）
 install -d -m 0700 -o root -g root /etc/imagehub
-if curl -fsSL --cacert "$CA" \
+if curl -fsSL --max-redirs 0 --cacert "$CA" \
      --config <(printf 'header = "X-Agent-Token: %s"\n' "$TOKEN") \
      "$CENTER/api/cluster/agent/services.json" -o "$TMP/services.json"; then
   if ! python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); assert isinstance(d.get("services"), dict)' \

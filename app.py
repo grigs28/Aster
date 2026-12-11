@@ -56,7 +56,7 @@ from starlette.concurrency import run_in_threadpool
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.32.2"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.32.3"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-11"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -750,6 +750,13 @@ def _tls_enabled():
 APP_ROLE = os.environ.get("IMAGEHUB_ROLE", "standalone").strip().lower()
 DOMAIN_URL = os.environ.get("IMAGEHUB_DOMAIN_URL", "").strip().rstrip("/")
 DOMAIN_TOKEN = os.environ.get("IMAGEHUB_DOMAIN_TOKEN", "").strip()
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_AGENT_OPENER = urllib.request.build_opener(_NoRedirect)
+
 NODE_TOKEN = os.environ.get("IMAGEHUB_NODE_TOKEN", "").strip()
 if APP_ROLE not in ("standalone", "center", "node"):
     raise RuntimeError(f"未知 IMAGEHUB_ROLE: {APP_ROLE}")
@@ -860,7 +867,7 @@ async def _center_forward(request: Request, call_next):
             url, data=body if body else None, headers=headers,
             method=request.method)
         try:
-            with urllib.request.urlopen(req, timeout=900) as r:
+            with _AGENT_OPENER.open(req, timeout=900) as r:
                 return r.status, list(r.headers.items()), r.read()
         except urllib.error.HTTPError as e:
             return e.code, list(e.headers.items()) if e.headers else [], e.read()
@@ -5291,7 +5298,7 @@ def _agent_exec(sid, body, timeout=60):
         headers={"X-Agent-Token": tok, "Content-Type": "application/json"},
         method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with _AGENT_OPENER.open(req, timeout=timeout) as r:
             return json.loads(r.read().decode() or "{}")
     except urllib.error.HTTPError as e:
         try:
@@ -5483,7 +5490,7 @@ def _agent_port(s):
 def _agent_get_json(url, tok, timeout=3):
     req = urllib.request.Request(
         url, headers={"X-Agent-Token": tok, "Accept": "application/json"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
+    with _AGENT_OPENER.open(req, timeout=timeout) as r:
         return json.loads(r.read().decode("utf-8"))
 
 

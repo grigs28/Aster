@@ -1,5 +1,9 @@
 ImageHub
 
+2026-12-11  v0.32.3 模型传输/控制面加固（agent 0.5.3）：
+- 临时目录改用 tempfile.mkdtemp 随机名，vendor/model 先校验，杜绝临时路径穿越；
+- 中心对 Agent 的 exec/轮询/转发全部禁止跟随重定向（防止 token 被重定向泄露）；
+- 安装脚本带 token 的下载加 --max-redirs 0。
 2026-12-11  v0.32.2 模型传输路径收紧（agent 0.5.2）：rel 明确拒绝绝对路径（不再 lstrip）。
 - 实测：70→71 直传 1MB 模型两侧 SHA 一致；错误 SHA/`../evil`/绝对路径/缺 sha 全部拒绝；
 - 外网兜底错误 SHA 失败、正确 SHA 落到 /opt/models/<厂家>/<模型>；50 不落盘。

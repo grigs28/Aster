@@ -24,6 +24,7 @@ import socket
 import ssl
 import stat
 import sys
+import tempfile
 import threading
 import subprocess
 import time
@@ -32,7 +33,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlsplit
 
-AGENT_VERSION = "0.5.2"
+AGENT_VERSION = "0.5.3"
 SCHEMA_VERSION = 2
 TOKEN = os.environ.get("IMAGEHUB_AGENT_TOKEN", "").strip()
 NODE_TOKEN = os.environ.get("IMAGEHUB_NODE_TOKEN", "").strip()
@@ -901,8 +902,9 @@ def _safe_rel(rel):
 
 
 def _incoming_dir(vendor, model):
+    # 临时目录名用随机值，不使用请求里的 vendor/model，避免路径穿越
     os.makedirs(INCOMING, exist_ok=True)
-    return os.path.join(INCOMING, f"{vendor}__{model}.{int(time.time() * 1000)}")
+    return tempfile.mkdtemp(prefix="pull-", dir=INCOMING)
 
 
 def _promote(tmp_dir, vendor, model, force=False):
@@ -948,6 +950,7 @@ def _url_allowed(url):
 
 
 def _model_pull(vendor, model, files, force=False):
+    _model_dir(vendor, model)          # 先校验 vendor/model
     if not isinstance(files, list) or not files:
         raise ValueError("files 不能为空")
     tmp = _incoming_dir(vendor, model)
@@ -980,6 +983,7 @@ def _model_pull(vendor, model, files, force=False):
 
 def _model_fetch(vendor, model, base_url, ticket, force=False):
     from urllib.parse import quote
+    _model_dir(vendor, model)
     base = str(base_url or "").rstrip("/")
     if not base.startswith("http://") and not base.startswith("https://"):
         raise ValueError("base_url 不合法")
