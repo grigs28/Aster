@@ -25,6 +25,11 @@ import math
 import os
 import queue
 import queue_sched
+try:
+    import pgdb
+except Exception:            # psycopg2 未安装时保持本地 SQLite
+    pgdb = None
+_PG_ON = bool(os.environ.get("IMAGEHUB_PG_DSN") or os.environ.get("IMAGEHUB_PG_HOST")) and pgdb is not None
 import random
 import re
 import signal
@@ -47,7 +52,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.29.61"        # ImageHub 版本号（1.29.10：版本提醒修复）
+APP_VERSION = "1.29.62"        # ImageHub 版本号（1.29.10：版本提醒修复）
 APP_BUILD = "2026-12-10"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -1011,6 +1016,10 @@ def _ensure_schema():
     global _schema_ready
     if _schema_ready:
         return
+    if _PG_ON:
+        pgdb.ensure_schema()
+        _schema_ready = True
+        return
     with _schema_lock:
         if _schema_ready:
             return
@@ -1097,6 +1106,9 @@ def _ensure_schema():
 
 
 def db(readonly=False):
+    if _PG_ON:
+        pgdb.ensure_schema()
+        return pgdb.connect(readonly=readonly)
     _ensure_schema()
     if readonly:
         conn = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=5)
@@ -3152,8 +3164,8 @@ def _upsert_job_result(job_id, prompt, models, created, results, status):
     try:
         conn.execute(
             "INSERT INTO jobs(id,prompt,models,created,results,status) "
-            "VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET "
-            "results=excluded.results, status=excluded.status",
+            "VALUES(?,?,?,?,?,?) ON DUPLICATE KEY UPDATE "
+            "results=VALUES(results), status=VALUES(status)",
             (job_id, prompt, json.dumps(models), created,
              json.dumps(results), status),
         )
@@ -3167,8 +3179,10 @@ def record_job(prompt, model_keys, results, status="done", project=None):
     jid = uuid.uuid4().hex[:12]
     try:
         conn = db()
-        conn.execute("INSERT OR REPLACE INTO jobs(id,prompt,models,created,results,status,project) "
-                     "VALUES (?,?,?,?,?,?,?)",
+        conn.execute("INSERT INTO jobs(id,prompt,models,created,results,status,project) "
+                     "VALUES (?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE "
+                     "prompt=VALUES(prompt), models=VALUES(models), created=VALUES(created), "
+                     "results=VALUES(results), status=VALUES(status), project=VALUES(project)",
                      (jid, prompt, json.dumps(model_keys), time.time(),
                       json.dumps(results), status, project))
         conn.commit()
@@ -5284,8 +5298,10 @@ def api_design_async(req: AsyncReq, request: Request):
         raise HTTPException(400, "需要 control_image（base64）")
     jid = uuid.uuid4().hex[:12]
     conn = db()
-    conn.execute("INSERT OR REPLACE INTO jobs(id,prompt,models,created,results,status,project) "
-                 "VALUES (?,?,?,?,?,?,?)",
+    conn.execute("INSERT INTO jobs(id,prompt,models,created,results,status,project) "
+                 "VALUES (?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE "
+                 "prompt=VALUES(prompt), models=VALUES(models), created=VALUES(created), "
+                 "results=VALUES(results), status=VALUES(status), project=VALUES(project)",
                  (jid, req.prompt, json.dumps(["qwen"]), time.time(), "[]",
                   "queued", req.project))
     conn.commit()
@@ -7777,9 +7793,16 @@ def _jobs_stats():
                 "SELECT COUNT(*) FROM jobs WHERE status='done'").fetchone()[0]
             st["interrupted"] = conn.execute(
                 "SELECT COUNT(*) FROM jobs WHERE status='interrupted'").fetchone()[0]
-            st["images"] = conn.execute(
-                "SELECT COUNT(*) FROM jobs, json_each(jobs.results) "
-                "WHERE json_extract(json_each.value,'$.status')='ok'").fetchone()[0]
+            _rows = conn.execute("SELECT results FROM jobs").fetchall()
+            _n = 0
+            for (_raw,) in _rows:
+                try:
+                    for _it in json.loads(_raw or "[]"):
+                        if isinstance(_it, dict) and _it.get("status") == "ok":
+                            _n += 1
+                except Exception:
+                    continue
+            st["images"] = _n
         finally:
             conn.close()
     except Exception:

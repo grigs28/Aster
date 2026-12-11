@@ -1,5 +1,12 @@
 ImageHub
 
+2026-12-11  v1.29.62 迁移 openGauss（192.168.0.39:5432）：
+- 新增 pgdb 后端：设置 IMAGEHUB_PG_HOST 等环境变量后 BFF 全量读写 openGauss；
+- 兼容层：? 占位符翻译、PRAGMA 忽略、连接池、search_path=imagehub；
+- SQL 方言调整：ON CONFLICT/INSERT OR REPLACE → ON DUPLICATE KEY UPDATE；
+  json_each/json_extract 统计改为 Python 解析；
+- tools/migrate_sqlite_pg.py 全量迁移（含 jobs/users/keys/audit/tts_books 等）；
+  未配置 PG 时仍回退本地 SQLite。
 2026-12-11  v1.29.61 域状态颜色加强：
 - 停止=深灰底/就绪=深绿底/加载=深琥珀底/运行=深蓝底，文字加粗；
 - 远看即可区分状态。
