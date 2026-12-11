@@ -1,5 +1,8 @@
 ImageHub
 
+2026-12-11  v0.29.83 Agent 安装命令不再依赖浏览器 Host：
+- 中心地址取 local_address（含端口）或主网卡 IP，避免 Web 迁到 50 后命令写成 50；
+- 端口优先 local_address，其次当前 Host，最后 5569。
 2026-12-11  v0.29.82 修复等待者授予后未出队：
 - acquire 等待到租约后从 _cluster_waiters 移除，/api/cluster/status 不再永久显示 waiting；
 - status 输出跳过已授予未返回的等待项。

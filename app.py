@@ -54,7 +54,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.29.82"        # ImageHub 版本号（1.29.10：版本提醒修复）
+APP_VERSION = "0.29.83"        # ImageHub 版本号（1.29.10：版本提醒修复）
 APP_BUILD = "2026-12-11"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -5394,6 +5394,38 @@ def _agent_token_ok(tok):
     return any(hmac.compare_digest(h, t) for t in _agent_tokens())
 
 
+def _center_base(request):
+    """中心对外地址：主机名取本机配置/主网卡 IP，端口优先 local_address。
+
+    不信任浏览器 Host（Web 以后迁到 50 时 Host 会是 50，不能写进 Agent 的 --center）。
+    返回 (scheme://, host, port)。
+    """
+    from urllib.parse import urlsplit
+    host_hdr = request.headers.get("host") or "127.0.0.1:5569"
+    try:
+        hp = urlsplit("//" + host_hdr)
+        hdr_host, hdr_port = hp.hostname or "", hp.port
+    except Exception:
+        hdr_host, hdr_port = "", None
+    cand = str(_settings.get("local_address") or "").strip()
+    cand_host, cand_port = "", None
+    if cand:
+        raw = cand if "://" in cand else "//" + cand
+        try:
+            cp = urlsplit(raw)
+            cand_host, cand_port = cp.hostname or "", cp.port
+        except Exception:
+            cand_host, cand_port = "", None
+    host = cand_host
+    if not host or host.startswith("127.") or host == "localhost":
+        host = _primary_ip() or hdr_host or ""
+    port = cand_port or hdr_port or 5569
+    if not 0 < int(port) < 65536:
+        port = 5569
+    scheme = "https://" if _tls_enabled() else "http://"
+    return scheme, host, int(port)
+
+
 @app.post("/api/servers/{sid}/agent-install")
 def api_server_agent_install(sid: str, request: Request, req: dict | None = None):
     """生成该服务器的 Agent 安装命令。
@@ -5444,11 +5476,12 @@ def api_server_agent_install(sid: str, request: Request, req: dict | None = None
         _save_servers(lst)
     # 出站轮询用的明文单独存 0600 文件（settings 里只留 SHA-256）
     _agent_token_put(sid, tok)
-    host = request.headers.get("host") or "127.0.0.1:5569"
-    if not re.fullmatch(r"[A-Za-z0-9.-]+(:[0-9]{1,5})?", host):
-        raise HTTPException(400, "Host 头不合法")
-    center = ("https://" if _tls_enabled() else "http://") + host
-    if not re.fullmatch(r"https?://[A-Za-z0-9.-]+(:[0-9]{1,5})?", center):
+    scheme, center_host, center_port = _center_base(request)
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]{0,252}", center_host):
+        raise HTTPException(400, "无法确定中心对外地址，请先填写本机显示地址")
+    center = f"{scheme}{center_host}:{center_port}"
+    if not re.fullmatch(r"https?://[A-Za-z0-9][A-Za-z0-9.-]{0,252}(:[0-9]{1,5})?",
+                        center):
         raise HTTPException(400, "中心地址不合法")
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.:_-]{0,252}", node_host):
         raise HTTPException(400, "节点地址不合法")
