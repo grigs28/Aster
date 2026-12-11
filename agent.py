@@ -28,7 +28,7 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-AGENT_VERSION = "0.3.2"
+AGENT_VERSION = "0.3.3"
 SCHEMA_VERSION = 2
 TOKEN = os.environ.get("IMAGEHUB_AGENT_TOKEN", "").strip()
 MANAGED_GPUS = os.environ.get("IMAGEHUB_AGENT_GPUS", "0,1")
@@ -326,12 +326,25 @@ def _svc_start(name, overrides):
         _write_pid(name, p.pid)
 
         def _abort(msg):
-            try:
-                os.killpg(os.getpgid(p.pid), 15)
-                time.sleep(1)
-                os.killpg(os.getpgid(p.pid), 9)
-            except Exception:
-                pass
+            # 子进程是会话首进程（start_new_session=True），组号 == p.pid。
+            # 只在进程仍存活时按组号发信号，避免 pid 复用后误杀无关进程组。
+            if p.poll() is None:
+                try:
+                    os.killpg(p.pid, 15)
+                except Exception:
+                    pass
+                try:
+                    p.wait(timeout=5)
+                except Exception:
+                    if p.poll() is None:
+                        try:
+                            os.killpg(p.pid, 9)
+                        except Exception:
+                            pass
+                        try:
+                            p.wait(timeout=3)
+                        except Exception:
+                            pass
             try:
                 os.remove(_pidfile(name))
             except OSError:

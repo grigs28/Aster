@@ -90,7 +90,7 @@ install -d -m 0700 -o root -g root /etc/imagehub
 if curl -fsSL --cacert "$CA" \
      --config <(printf 'header = "X-Agent-Token: %s"\n' "$TOKEN") \
      "$CENTER/api/cluster/agent/services.json" -o "$TMP/services.json"; then
-  if ! python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert isinstance(d.get("services"), dict)' \
+  if ! python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); assert isinstance(d.get("services"), dict)' \
        "$TMP/services.json" 2>/dev/null; then
     echo "服务清单 JSON 不合法，保留旧清单"; exit 3
   fi

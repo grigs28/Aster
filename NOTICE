@@ -1,5 +1,8 @@
 ImageHub
 
+2026-12-11  v0.29.92 Agent 0.3.3：
+- 启动失败清理只在子进程存活时按组号发送信号（组号 == 子进程 pid），避免 pid 复用误杀；
+- 安装脚本清单校验改用 python3 -I 隔离执行。
 2026-12-11  v0.29.91 中心转发模式（agent 0.3.2）：
 - IMAGEHUB_ROLE=center + IMAGEHUB_DOMAIN_URL/TOKEN：/v1、/api/status|models|queue|gpu|history|
   tts|asr|video|design、/image、/thumb 经 Agent 单端口转发到节点域 API；
