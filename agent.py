@@ -20,6 +20,7 @@ import json
 import os
 import re
 import socket
+import ssl
 import stat
 import threading
 import subprocess
@@ -28,7 +29,7 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-AGENT_VERSION = "0.3.3"
+AGENT_VERSION = "0.3.4"
 SCHEMA_VERSION = 2
 TOKEN = os.environ.get("IMAGEHUB_AGENT_TOKEN", "").strip()
 MANAGED_GPUS = os.environ.get("IMAGEHUB_AGENT_GPUS", "0,1")
@@ -180,7 +181,10 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+_TLS_CTX = ssl._create_unverified_context()
 _NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirect)
+_TLS_OPENER = urllib.request.build_opener(
+    _NoRedirect, urllib.request.HTTPSHandler(context=_TLS_CTX))
 
 
 def _pids_on_port(port):
@@ -462,6 +466,11 @@ def _proxy_ports():
     return ports
 
 
+def _proxy_tls_ports():
+    m = _manifest()
+    return {int(x) for x in (m.get("proxy_tls_ports") or [])}
+
+
 def _services_summary():
     m = _manifest()
     out = {}
@@ -718,11 +727,13 @@ class Handler(BaseHTTPRequestHandler):
                              "accept-encoding", "transfer-encoding"):
                 continue
             headers[k] = v
-        url = f"http://127.0.0.1:{port}{path}"
+        scheme = "https" if port in _proxy_tls_ports() else "http"
+        url = f"{scheme}://127.0.0.1:{port}{path}"
+        opener = _TLS_OPENER if scheme == "https" else _NO_REDIRECT_OPENER
         req = urllib.request.Request(url, data=body, headers=headers,
                                      method=self.command)
         try:
-            with _NO_REDIRECT_OPENER.open(req, timeout=PROXY_TIMEOUT) as r:
+            with opener.open(req, timeout=PROXY_TIMEOUT) as r:
                 if r.status in (301, 302, 303, 307, 308):
                     self._json(502, {"ok": False,
                                      "error": "上游重定向被拒绝"})

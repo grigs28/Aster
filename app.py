@@ -55,7 +55,7 @@ from starlette.concurrency import run_in_threadpool
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.29.92"        # ImageHub 版本号（1.29.10：版本提醒修复）
+APP_VERSION = "0.29.93"        # ImageHub 版本号（1.29.10：版本提醒修复）
 APP_BUILD = "2026-12-11"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -5462,6 +5462,7 @@ def _agent_service_manifest():
             "services": svcs, "comfy": {"unit": "comfyui-h3.service",
                                         "port": 5568},
             "proxy_ports": sorted(proxy_ports),
+            "proxy_tls_ports": [5569],       # 节点 BFF 是 HTTPS（回环自签）
             "log_dir": "/var/log", "pid_dir": "/run/imagehub-agent"}
 
 

@@ -1,5 +1,8 @@
 ImageHub
 
+2026-12-11  v0.29.93 中心转发修复（agent 0.3.4）：
+- 节点 BFF 5569 是 HTTPS：清单增加 proxy_tls_ports=[5569]，Agent 代理对回环 HTTPS 使用免校验上下文；
+- 修复中心 → Agent → 节点域 API 转发时报 “Remote end closed connection”。
 2026-12-11  v0.29.92 Agent 0.3.3：
 - 启动失败清理只在子进程存活时按组号发送信号（组号 == 子进程 pid），避免 pid 复用误杀；
 - 安装脚本清单校验改用 python3 -I 隔离执行。
