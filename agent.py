@@ -98,7 +98,7 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--host", default="0.0.0.0")
+    ap.add_argument("--host", default="127.0.0.1")   # 默认只监听本机；跨机由安装脚本指定内网 IP
     ap.add_argument("--port", type=int, default=5578)
     args = ap.parse_args()
     srv = ThreadingHTTPServer((args.host, args.port), Handler)

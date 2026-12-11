@@ -19,6 +19,7 @@ import asyncio
 import collections
 import contextlib
 import io
+import hashlib
 import hmac
 import json
 import logging
@@ -52,7 +53,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.29.70"        # ImageHub 版本号（1.29.10：版本提醒修复）
+APP_VERSION = "1.29.71"        # ImageHub 版本号（1.29.10：版本提醒修复）
 APP_BUILD = "2026-12-10"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -5116,51 +5117,84 @@ def api_cluster_status(request: Request):
 _AGENT_FILES = {"install.sh": "tools/install_agent.sh", "agent.py": "agent.py"}
 
 
+def _agent_hash(tok):
+    return hashlib.sha256(str(tok).encode("utf-8")).hexdigest()
+
+
 def _agent_tokens():
+    """返回已登记 Agent token 的 SHA-256（不保存明文）。"""
     out = []
     local_tok = str(_settings.get("local_agent_token") or "")
     if local_tok:
-        out.append(local_tok)
+        _settings["local_agent_token_hash"] = _agent_hash(local_tok)
+        _settings.pop("local_agent_token", None)
+        _save_settings()
+    if _settings.get("local_agent_token_hash"):
+        out.append(str(_settings["local_agent_token_hash"]))
+    changed = False
     for s in _servers_cfg():
-        if isinstance(s, dict):
-            t = str(s.get("agent_token") or "")
-            if t:
-                out.append(t)
+        if not isinstance(s, dict):
+            continue
+        plain = str(s.get("agent_token") or "")
+        if plain:
+            s["agent_token_hash"] = _agent_hash(plain)
+            s.pop("agent_token", None)
+            changed = True
+        if s.get("agent_token_hash"):
+            out.append(str(s["agent_token_hash"]))
+    if changed:
+        _save_servers(_servers_cfg())
     return out
 
 
 def _agent_token_ok(tok):
     if not tok:
         return False
-    return any(hmac.compare_digest(str(tok), t) for t in _agent_tokens())
+    h = _agent_hash(tok)
+    return any(hmac.compare_digest(h, t) for t in _agent_tokens())
 
 
 @app.post("/api/servers/{sid}/agent-install")
 def api_server_agent_install(sid: str, request: Request):
     """生成该服务器的 Agent 安装命令（token 首次生成后固定，admin 可见）。"""
     _require_admin(request)
+    node_host = ""
     if sid == "local":
-        tok = str(_settings.get("local_agent_token") or "")
-        if not tok:
-            tok = uuid.uuid4().hex
-            _settings["local_agent_token"] = tok
-            _save_settings()
+        addr = str(_settings.get("local_address") or request.headers.get("host") or "127.0.0.1")
     else:
         lst = _servers_cfg()
         s = next((x for x in lst if isinstance(x, dict) and x.get("id") == sid), None)
         if not s:
             raise HTTPException(404, "服务器不存在")
-        tok = str(s.get("agent_token") or "")
-        if not tok:
-            tok = uuid.uuid4().hex
-            s["agent_token"] = tok
-            _save_servers(lst)
+        addr = str(s.get("address") or "")
+    try:
+        from urllib.parse import urlsplit
+        raw = addr if "://" in addr else "//" + addr
+        node_host = urlsplit(raw).hostname or ""
+    except Exception:
+        node_host = ""
+    if not node_host:
+        raise HTTPException(400, "无法从服务器地址解析内网 IP，请先在编辑里填写")
+    # 每次生成都轮换 token（旧 token 立即失效，需重装 Agent）
+    tok = uuid.uuid4().hex
+    if sid == "local":
+        _settings["local_agent_token_hash"] = _agent_hash(tok)
+        _settings.pop("local_agent_token", None)
+        _save_settings()
+    else:
+        lst = _servers_cfg()
+        s = next((x for x in lst if isinstance(x, dict) and x.get("id") == sid), None)
+        s["agent_token_hash"] = _agent_hash(tok)
+        s.pop("agent_token", None)
+        _save_servers(lst)
     host = request.headers.get("host") or "127.0.0.1:5569"
     center = ("https://" if _tls_enabled() else "http://") + host
     cmd = ("T=" + tok + "\n"
            f'curl -fsSL -H "X-Agent-Token: $T" {center}/api/cluster/agent/install.sh '
-           f'| sudo bash -s -- --center {center} --token "$T" --gpus 0,1')
-    return {"ok": True, "center": center, "token": tok, "command": cmd}
+           f'| sudo bash -s -- --center {center} --token "$T" '
+           f'--host {node_host} --gpus 0,1')
+    return {"ok": True, "center": center, "token": tok,
+            "host": node_host, "command": cmd}
 
 
 @app.get("/api/cluster/agent/{name}")
@@ -5179,6 +5213,14 @@ def api_cluster_agent_file(name: str, request: Request):
             content = f.read()
     except OSError:
         raise HTTPException(404, "文件不存在")
+    if name == "install.sh":
+        # 注入 agent.py 的 SHA-256，安装脚本下载后校验（防篡改/截断）
+        try:
+            with open(os.path.join(BASE_DIR, "agent.py"), "rb") as f:
+                digest = hashlib.sha256(f.read()).hexdigest()
+            content = content.replace("__AGENT_SHA256__", digest)
+        except OSError:
+            pass
     return Response(content=content, media_type="text/plain; charset=utf-8")
 
 
@@ -5858,7 +5900,8 @@ def api_get_settings():
     # 服务器信息只走管理员接口 /api/servers。
     s = {k: v for k, v in _settings.items()
          if k not in ("servers", "local_address", "local_label",
-                      "local_domains", "local_agent_token")}
+                      "local_domains", "local_agent_token",
+                      "local_agent_token_hash")}
     s["clocks_now"] = _clocks_locked()
     s["gpu_indices"] = _gpu_indices()
     return s

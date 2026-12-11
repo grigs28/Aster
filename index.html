@@ -1074,7 +1074,7 @@ client = httpx.Client(verify="imagehub.crt")</pre>
         <button class="mini" onclick="srvAgentCopy()">复制命令</button>
         <button class="mini" onclick="document.getElementById('srvAgentBox').style.display='none'">关闭</button>
       </div>
-      <div class="sub">在目标服务器上以 root 执行（需能访问本中心）：</div>
+      <div class="sub">在目标服务器上以 root 执行（需能访问本中心）。每次生成会轮换 token，旧 Agent 需重装；命令已按该服务器内网 IP 绑定监听地址。</div>
       <pre id="srvAgentCmd" class="codebox" style="white-space:pre-wrap"></pre>
     </div>
     <div id="srvList" style="margin-top:12px"></div>
