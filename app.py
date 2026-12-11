@@ -54,7 +54,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.29.80"        # ImageHub 版本号（1.29.10：版本提醒修复）
+APP_VERSION = "0.29.81"        # ImageHub 版本号（1.29.10：版本提醒修复）
 APP_BUILD = "2026-12-11"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -4601,7 +4601,14 @@ def _local_server_payload(request):
 @app.get("/api/servers")
 def api_servers(request: Request):
     _require_admin(request)
-    out = [_local_server_payload(request)]
+    local = _local_server_payload(request)
+    lst = _agent_status_get("local")
+    local.update({"agent_online": bool(lst.get("online")),
+                  "agent_url": lst.get("url") or "",
+                  "agent_checked": lst.get("checked"),
+                  "agent_error": lst.get("error") or "",
+                  "agent_version": lst.get("version") or ""})
+    out = [local]
     for s in _servers_cfg():
         if not isinstance(s, dict):
             continue
@@ -4631,7 +4638,9 @@ def api_server_status(sid: str, request: Request):
     """即时探测某台服务器（不等待后台轮询）。"""
     _require_admin(request)
     if sid == "local":
-        return _local_server_payload(request)
+        payload = _local_server_payload(request)
+        payload["agent"] = _agent_poll_once(_agent_local_cfg())
+        return payload
     s = next((x for x in _servers_cfg()
               if isinstance(x, dict) and x.get("id") == sid), None)
     if not s:
@@ -5297,10 +5306,20 @@ def _agent_status_get(sid):
         return dict(st) if st else {}
 
 
+def _agent_local_cfg():
+    """中心所在机也作为一台服务器参与 Agent 轮询（中心模型：每台机都有 Agent）。"""
+    addr = str(_settings.get("local_address") or "").strip()
+    if not addr or addr.startswith("127.") or addr.startswith("localhost"):
+        addr = _primary_ip() or "127.0.0.1"
+    return {"id": "local", "address": addr,
+            "agent_port": _AGENT_DEFAULT_PORT}
+
+
 def _agent_poll_loop(interval=5.0):
     while True:
         try:
-            for s in _servers_cfg():
+            targets = list(_servers_cfg()) + [_agent_local_cfg()]
+            for s in targets:
                 if isinstance(s, dict):
                     _agent_poll_once(s)
         except Exception:

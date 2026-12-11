@@ -169,6 +169,7 @@ HTTPS：`tlsutil.build_uvicorn_cmd()` 只在证书和私钥都存在时追加 `-
 ## 文档地图
 
 - `README.md`：部署步骤、模型权重下载、API、调度行为、常见问题
+- `docs/调度模型总览-2026-12-11.md`：**术语基准**：中心/服务器/域/GPU 的关系、不变式、域内规则摘要、现状与作废清单
 - `docs/ImageHub调用说明.md`：全部对外接口与参数（最完整的 API 参考）
 - `docs/ImageHub设计版需求分析.md` / `docs/ImageHub设计版成果报告.md`：设计版需求、双后端决策、实测数据与已知限制
 - `docs/ImageHub全功能压测记录.md`：16 项功能组合压测与历史问题修复

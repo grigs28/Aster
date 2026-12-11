@@ -2268,7 +2268,7 @@ function srvRender(list){
         <div style="display:flex;align-items:baseline;gap:10px;flex-wrap:wrap">
           <b style="display:inline;margin:0">${esc(s.label || s.id)}</b>
           ${s.address ? `<span style="color:inherit">${esc(s.address)}</span>` : ""}
-          <span style="color:var(--muted);font-size:14px">${s.online ? "在线" : "离线"}${chk ? " · 检测于 " + chk : ""}${s.drain ? " · drain" : ""}</span>
+          <span style="color:var(--muted);font-size:14px">${s.online ? "在线" : "离线"}${s.local ? (s.agent_online ? " · Agent 在线" : " · Agent 离线") : ""}${chk ? " · 检测于 " + chk : ""}${s.drain ? " · drain" : ""}</span>
         </div>
         <span style="margin-left:auto;display:flex;gap:6px">${actions}</span>
       </div>
