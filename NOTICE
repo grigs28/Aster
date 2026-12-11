@@ -1,5 +1,8 @@
 ImageHub
 
+2026-12-11  v0.29.87 修复 Bearer 归属与 API 分类：
+- _video_owner 统一走 _request_identity，Bearer 调用按 key 归属，不再落到 user:anonymous；
+- 视频 API 分类识别 Bearer 凭据，API 调用仍进入临时/清理策略。
 2026-12-11  v0.29.86 生成接口支持 Bearer：
 - _api_authed 增加 Authorization: Bearer 校验，与文档一致（此前只认 body apikey）。
 2026-12-11  v0.29.85 证书下载按入口自适应：

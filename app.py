@@ -54,7 +54,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.29.86"        # ImageHub 版本号（1.29.10：版本提醒修复）
+APP_VERSION = "0.29.87"        # ImageHub 版本号（1.29.10：版本提醒修复）
 APP_BUILD = "2026-12-11"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -3994,10 +3994,8 @@ def _video_backfill():
 
 
 def _video_owner(apikey, request):
-    if apikey:
-        return "key:" + _hash_key(apikey)
-    u = (request.session.get("user") or {}) if request is not None else {}
-    return "user:" + str(u.get("id") or u.get("username") or "anonymous")
+    """视频任务归属：与 _request_identity 同一套校验，Bearer 也归到对应 key。"""
+    return _request_identity(request, apikey)
 
 
 def _request_identity(request, apikey=None):
@@ -4118,7 +4116,7 @@ def api_video_generations(req: VideoReq, request: Request):
     if req.seed is not None:
         req.seed = int(req.seed)
     jid = uuid.uuid4().hex[:12]
-    api_call = bool(req.apikey)
+    api_call = bool(req.apikey) or bool(_api_key_user(request))
     store = (not api_call) or _api_store("video")
     with _VIDEO_JOBS_LOCK:
         _VIDEO_JOBS[jid] = {"id": jid, "model": vmodel,
