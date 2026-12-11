@@ -25,7 +25,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
-GATEWAY_VERSION = "0.1.1"
+GATEWAY_VERSION = "0.1.2"
 
 
 def _env(k, d=""):
@@ -173,18 +173,22 @@ def _lease_release():
 
 
 def _lease_renew():
+    """向中心续期；只有中心确认成功才延长本地有效期（fail-closed）。"""
     with _lease_lock:
         lid, epoch = _lease["id"], _lease["epoch"]
-        if not lid:
-            return
-        expires = time.time() + TTL_S
-        _lease["expires"] = expires
+    if not lid:
+        return False
     try:
-        _center_post("/api/cluster/lease/renew",
-                     {"lease_id": lid, "epoch": epoch, "domain": DOMAIN,
-                      "ttl_s": TTL_S}, timeout=15)
+        d = _center_post("/api/cluster/lease/renew",
+                         {"lease_id": lid, "epoch": epoch, "domain": DOMAIN,
+                          "ttl_s": TTL_S}, timeout=15)
     except Exception:
-        pass
+        return False
+    exp = float(d.get("expires_at") or (time.time() + TTL_S))
+    with _lease_lock:
+        if _lease["id"] == lid and int(_lease["epoch"]) == int(epoch):
+            _lease["expires"] = exp
+    return True
 
 
 def _ensure_loaded():
@@ -217,7 +221,14 @@ def _idle_monitor():
         with _lease_lock:
             held = bool(_lease["id"])
             inflight = _inflight
-        if not held or inflight:
+        if not held:
+            idle_since = None
+            continue
+        # 续期与在途无关：长请求/长下载也要保持租约；失败不延长本地有效期
+        if time.time() - renewed_at > max(30, TTL_S // 3):
+            if _lease_renew():
+                renewed_at = time.time()
+        if inflight:
             idle_since = None
             continue
         st = _agent_exec("ocr.status", timeout=10)
@@ -228,9 +239,6 @@ def _idle_monitor():
             idle_since = None
         else:
             idle_since = idle_since or time.time()
-        if time.time() - renewed_at > max(30, TTL_S // 3):
-            _lease_renew()
-            renewed_at = time.time()
         if idle_since and time.time() - idle_since >= IDLE_GRACE:
             with _lease_lock:
                 if _inflight or not _lease["id"]:
