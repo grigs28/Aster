@@ -52,7 +52,7 @@ if [ -z "$CA_ARG" ] && [[ ! "$PIN" =~ ^[0-9a-f]{64}$ ]]; then
   echo "必须提供 --pin <中心证书 SHA-256> 或 --ca <可信证书路径>"; exit 2
 fi
 
-DIR=/opt/vLLM/imagehub-agent
+DIR=/opt/Aster/agent
 mkdir -p "$DIR"
 chown root:root "$DIR"; chmod 755 "$DIR"   # 服务用户只执行，不拥有安装目录
 mkdir -p "$(dirname "$ENV_FILE")"
