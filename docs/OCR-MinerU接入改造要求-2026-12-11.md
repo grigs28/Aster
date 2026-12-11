@@ -137,7 +137,10 @@ Center 地址**。MinerU 只负责在自己的回环端口上把模型状态和�
 | `ocr.load` | `POST /control/load`（连接 2s，等待最长 180s）；可选，未实现则返回 `unsupported` | `/control/load` |
 
 - Agent 的地址常量：`IMAGEHUB_OCR_CONTROL_URL`，默认 `http://127.0.0.1:5557`；
-  若配置成非回环地址，Agent 拒绝启动（防止控制口被误配成对外地址）；
+  只接受**数字回环地址**（`127.0.0.1` / `::1`），`localhost`、域名、非回环一律拒绝（Agent 拒绝启动）；
+- **发令牌前校验监听者**：Agent 读 `/proc/net/tcp{,6}` 确认 5557 的监听进程属主是 root
+  （Docker 发布的端口归 `docker-proxy`，71 实测 uid 0）。若本机普通用户趁端口空档抢占，
+  Agent 返回 `control_untrusted`，**不发送令牌**；令牌只发给 root 拥有的监听者；
 - Agent 不跟随 3xx 重定向，响应体上限 1MB；
 - 令牌：Agent 从 `/etc/imagehub/agent.env` 读 `MINERU_CONTROL_TOKEN`（0600，root），
   与容器用同一个值；令牌只在本机，不经中心、不下发；
@@ -166,6 +169,7 @@ chmod 600 /etc/imagehub/agent.env
 | 情况 | MinerU 行为 | Agent 回给中心 |
 |---|---|---|
 | 控制口没起 / 容器未运行 | 连接拒绝 | `{"ok":false,"error":"control_unreachable"}` |
+| 监听者不是 root（端口被抢占） | — | `{"ok":false,"error":"control_untrusted"}`，不发送令牌 |
 | 令牌不对 | `401 {"error":"unauthorized"}` | 原样透传（`ok:false`） |
 | 有在途请求，按约定拒绝 | `409 {"error":"busy"}` | `{"ok":false,"error":"busy"}` |
 | unload 完成但显存未降 | 不应发生；若发生返回 `ok:false` | 视为失败，OCR 域不放卡 |

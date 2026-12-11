@@ -34,7 +34,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlsplit
 
-AGENT_VERSION = "0.7.0"
+AGENT_VERSION = "0.7.1"
 SCHEMA_VERSION = 2
 TOKEN = os.environ.get("IMAGEHUB_AGENT_TOKEN", "").strip()
 NODE_TOKEN = os.environ.get("IMAGEHUB_NODE_TOKEN", "").strip()
@@ -1305,21 +1305,55 @@ def _model_fetch(vendor, model, base_url, ticket, force=False):
 
 
 def _ocr_control_url_ok(url=None):
-    """控制口只允许回环地址（防止误配成对外地址）。"""
+    """控制口只允许数字回环地址（不解析域名/localhost，防止令牌被发到别处）。"""
     try:
         u = urlsplit(url or OCR_CONTROL_URL)
         port = u.port
     except Exception:
         return False
     return (u.scheme in ("http", "https")
-            and (u.hostname or "").lower() in ("127.0.0.1", "localhost", "::1")
+            and (u.hostname or "") in ("127.0.0.1", "::1")
             and bool(port))
 
 
+def _ocr_listener_uids(port):
+    """读 /proc/net/tcp{,6} 拿到监听该端口的套接字属主 uid（不跟随任何配置）。"""
+    uids = []
+    for path in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                next(f, None)
+                for line in f:
+                    p = line.split()
+                    if len(p) < 10 or p[3] != "0A":     # 0A = LISTEN
+                        continue
+                    try:
+                        if int(p[1].rsplit(":", 1)[1], 16) != int(port):
+                            continue
+                        uids.append(int(p[7]))
+                    except (ValueError, IndexError):
+                        continue
+        except OSError:
+            continue
+    return uids
+
+
 def _ocr_control(action, payload=None, timeout=5.0):
-    """调用 MinerU 本地控制口（不跟随重定向，响应上限 1MB）。"""
+    """调用 MinerU 本地控制口（不跟随重定向，响应上限 1MB）。
+
+    发令牌前先确认监听者是 root（Docker 发布的 5557 归 docker-proxy）：
+    本机普通用户在端口空档期抢占时拿不到令牌。
+    """
     if not OCR_CONTROL_TOKEN:
         return {"ok": False, "error": "control_not_configured"}
+    if not _ocr_control_url_ok():
+        return {"ok": False, "error": "control_not_loopback"}
+    try:
+        port = urlsplit(OCR_CONTROL_URL).port
+    except Exception:
+        return {"ok": False, "error": "control_not_loopback"}
+    if any(u != 0 for u in _ocr_listener_uids(port)):
+        return {"ok": False, "error": "control_untrusted"}
     method = "GET" if action == "health" else "POST"
     data = None if method == "GET" else json.dumps(payload or {}).encode()
     req = urllib.request.Request(

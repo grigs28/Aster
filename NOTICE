@@ -1,5 +1,9 @@
 ImageHub
 
+2026-12-11  v0.36.7 OCR 控制口令牌防泄漏（agent 0.7.1）：
+- 控制口地址只接受数字回环（127.0.0.1 / ::1），不再接受 localhost/域名；
+- 发 X-Control-Token 前读 /proc/net/tcp{,6} 校验监听者 uid 必须是 root
+  （71 实测 5557 归 docker-proxy，uid 0）；非 root 抢占端口时返回 control_untrusted，不发送令牌。
 2026-12-11  v0.36.6 OCR 本地控制口接入（agent 0.7.0）：
 - Agent 新增 ocr.status / ocr.unload / ocr.load，调用 127.0.0.1:5557 的 MinerU 控制口
   （5556 被 ragflow 占用）；非回环 IMAGEHUB_OCR_CONTROL_URL 拒绝启动；
