@@ -110,6 +110,8 @@
                      border:1px solid var(--line);border-radius:6px;padding:6px 8px}
   .srvin{background:var(--panel2);color:var(--text);border:1px solid var(--line);
          border-radius:6px;padding:6px 8px;min-width:120px}
+  .srv-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+  @media(max-width:900px){.srv-grid{grid-template-columns:1fr}}
   select{background:var(--panel2);color:var(--text);border:1px solid var(--line);
          border-radius:6px;padding:6px 8px}
   select option{background:#1b2130;color:var(--text)}
@@ -2168,7 +2170,7 @@ function srvRender(list){
   const box = document.getElementById("srvList");
   if(!box) return;
   if(!list.length){ box.innerHTML = '<div class="sub">还没有添加服务器</div>'; return; }
-  box.innerHTML = list.map(s => {
+  box.innerHTML = '<div class="srv-grid">' + list.map(s => {
     const dot = s.online ? "#22c55e" : "#f59e0b";
     const gpu = s.gpus || [];
     const gsum = gpu.length ? gpu.map(g => `GPU${g.index} ${Math.round((g.used||0)/1024)}/${Math.round((g.total||0)/1024)}G ${g.util??0}%`).join(" · ") : "—";
@@ -2184,10 +2186,10 @@ function srvRender(list){
       });
       res = parts.join(" · ");
     }
-    const actions = s.local
+    const actions = `<button class="mini" onclick="srvEdit('${s.id}')">编辑</button>` + (s.local
       ? '<span class="mini on">本机</span>'
       : `<button class="mini" onclick="srvDrain('${s.id}')">drain</button>
-         <button class="mini" onclick="srvRemove('${s.id}')">移除</button>`;
+         <button class="mini" onclick="srvRemove('${s.id}')">移除</button>`);
     return `<div class="card" style="margin-bottom:10px">
       <div class="cardhead">
         <span style="width:10px;height:10px;border-radius:50%;background:${dot};display:inline-block"></span>
@@ -2201,22 +2203,48 @@ function srvRender(list){
       ${res ? `<div class="sub">驻留：${esc(res)}</div>` : ""}
       ${s.note ? `<div class="sub">${esc(s.note)}</div>` : ""}
     </div>`;
-  }).join("");
+  }).join("") + "</div>";
 }
-function srvShowAdd(){ const f = document.getElementById("srvAdd"); if(f) f.style.display = "flex"; }
+let SRV_EDIT_ID = null;
+function srvShowAdd(){
+  SRV_EDIT_ID = null;
+  const f = document.getElementById("srvAdd");
+  const idEl = document.getElementById("srvId");
+  if(idEl){ idEl.value = ""; idEl.disabled = false; }
+  const l = document.getElementById("srvLabel"); if(l) l.value = "";
+  const a = document.getElementById("srvAddr"); if(a) a.value = "";
+  if(f) f.style.display = "flex";
+}
+function srvEdit(id){
+  const s = (SRV_CACHE || []).find(x => x.id === id);
+  if(!s) return;
+  SRV_EDIT_ID = id;
+  const idEl = document.getElementById("srvId");
+  if(idEl){ idEl.value = s.id; idEl.disabled = true; }
+  const l = document.getElementById("srvLabel"); if(l) l.value = s.label || "";
+  const a = document.getElementById("srvAddr");
+  if(a){ a.value = s.address || ""; a.placeholder = s.local ? "本机地址（只读）" : "Agent 地址（如 https://192.168.0.71:5578）"; }
+  document.getElementById("srvAdd").style.display = "flex";
+}
 async function srvAdd(){
   const id = (document.getElementById("srvId")||{}).value || "";
   const label = (document.getElementById("srvLabel")||{}).value || "";
   const address = (document.getElementById("srvAddr")||{}).value || "";
   try{
-    const r = await fetch("/api/servers", {method:"POST", headers:{"Content-Type":"application/json"},
-      body: JSON.stringify({id, label, address})});
+    const editing = !!SRV_EDIT_ID;
+    const r = editing
+      ? await fetch(`/api/servers/${encodeURIComponent(SRV_EDIT_ID)}`, {method:"PATCH",
+          headers:{"Content-Type":"application/json"}, body: JSON.stringify({label, address})})
+      : await fetch("/api/servers", {method:"POST", headers:{"Content-Type":"application/json"},
+          body: JSON.stringify({id, label, address})});
     const d = await r.json();
     if(!r.ok) throw new Error(d.detail || ("HTTP " + r.status));
     document.getElementById("srvAdd").style.display = "none";
-    showToast("服务器已登记（Agent 接入后才会显示在线）", "ok");
+    const idEl = document.getElementById("srvId"); if(idEl) idEl.disabled = false;
+    showToast(editing ? "已保存" : "服务器已登记（Agent 接入后才会显示在线）", "ok");
+    SRV_EDIT_ID = null;
     loadServers();
-  }catch(e){ showToast("添加失败：" + e.message, "err"); }
+  }catch(e){ showToast((SRV_EDIT_ID ? "保存失败：" : "添加失败：") + e.message, "err"); }
 }
 async function srvToggleDomain(id, k, en){
   try{

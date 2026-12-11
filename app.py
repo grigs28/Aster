@@ -47,7 +47,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.29.49"        # ImageHub 版本号（1.29.10：版本提醒修复）
+APP_VERSION = "1.29.50"        # ImageHub 版本号（1.29.10：版本提醒修复）
 APP_BUILD = "2026-12-10"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -4472,7 +4472,7 @@ def _local_server_payload(request):
                      "free": max(0, total - used), "total": total,
                      "util": g.get("sm"), "temp": g.get("temp")})
     return {
-        "id": "local", "label": "本机（当前服务器）",
+        "id": "local", "label": _settings.get("local_label") or "本机（当前服务器）",
         "address": request.headers.get("host", ""),
         "online": True, "local": True, "enabled": True, "drain": False,
         "domains": {
@@ -4527,12 +4527,22 @@ def api_server_add(req: dict, request: Request):
 @app.patch("/api/servers/{sid}")
 def api_server_patch(sid: str, req: dict, request: Request):
     _require_admin(request)
+    if sid == "local":
+        # 本机只允许改显示名（地址取自请求 Host）
+        if "label" in req:
+            _settings["local_label"] = str(req.get("label") or "本机（当前服务器）")
+            _save_settings()
+        return {"ok": True}
     lst = _servers_cfg()
     for s in lst:
         if (s or {}).get("id") != sid:
             continue
         if "label" in req:
             s["label"] = str(req.get("label") or s.get("label"))
+        if "address" in req:
+            addr = str(req.get("address") or "").strip()
+            if addr:
+                s["address"] = addr
         if "enabled" in req:
             s["enabled"] = bool(req.get("enabled"))
         if "drain" in req:
