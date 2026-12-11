@@ -25,7 +25,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
-GATEWAY_VERSION = "0.3.0"
+GATEWAY_VERSION = "0.3.1"
 
 
 def _env(k, d=""):
@@ -92,6 +92,16 @@ def _split_hostport(s):
     if not u.hostname or not u.port:
         raise ValueError(f"地址必须带端口: {s}")
     return u.hostname, int(u.port)
+
+
+def _loopback_http_url(url):
+    try:
+        u = urlsplit(url)
+    except Exception:
+        return False
+    return (u.scheme == "http"
+            and (u.hostname or "") in ("127.0.0.1", "::1")
+            and bool(u.port))
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -464,11 +474,21 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
             return
         cfg = _route_cfg(norm)
-        upstream = cfg.get("upstream") if cfg else None
-        if _gated(norm) and MODE == "cluster":
-            self._serve_cluster(cfg)
+        if cfg is not None:
+            # 命中路由 = 一定会触发引擎工作：必须走租约（与 PATHS 无关）
+            if MODE == "cluster":
+                self._serve_cluster(cfg)
+            else:
+                self._forward(cfg.get("upstream"))
             return
-        self._forward(upstream)
+        if ROUTES and MODE == "cluster":
+            # 路由模式（PaddleOCR 网关）：未知路径 fail-closed，不兜底到 GPU 上游
+            _json_error(self, 404, "not_found")
+            return
+        if _gated(norm) and MODE == "cluster":
+            self._serve_cluster(None)
+            return
+        self._forward(None)
 
     def _serve_cluster(self, cfg=None):
         try:
@@ -605,6 +625,17 @@ def main():
     if MODE not in ("local", "cluster"):
         print(f"拒绝启动：未知模式 {MODE!r}", flush=True)
         sys.exit(2)
+    for key, cfg in ROUTES.items():
+        if not isinstance(cfg, dict) or not _loopback_http_url(
+                str(cfg.get("upstream") or "")):
+            print(f"拒绝启动：路由 {key} 的 upstream 必须是回环 http 地址",
+                  flush=True)
+            sys.exit(2)
+        for hu in [cfg.get("health") or ""] + list(cfg.get("health_extra") or []):
+            if hu and not _loopback_http_url(hu):
+                print(f"拒绝启动：路由 {key} 的 health 必须是回环 http 地址",
+                      flush=True)
+                sys.exit(2)
 
     def _stop(signum, frame):
         _lease_release()
