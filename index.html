@@ -2257,7 +2257,7 @@ function srvRender(list){
     }
     const domHint = "";
     const actions = `<button class="mini" onclick="srvEdit('${s.id}')">编辑</button>` + (s.local
-      ? '<span class="mini on">本机</span>'
+      ? `<button class="mini" onclick="srvAgent('local')">安装 Agent</button><span class="mini on">本机</span>`
       : `<button class="mini" onclick="srvAgent('${s.id}')">安装 Agent</button>
          <button class="mini" onclick="srvDrain('${s.id}')">drain</button>
          <button class="mini" onclick="srvRemove('${s.id}')">移除</button>`);

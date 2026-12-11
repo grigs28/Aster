@@ -52,7 +52,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "1.29.68"        # ImageHub 版本号（1.29.10：版本提醒修复）
+APP_VERSION = "1.29.69"        # ImageHub 版本号（1.29.10：版本提醒修复）
 APP_BUILD = "2026-12-10"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -5118,6 +5118,9 @@ _AGENT_FILES = {"install.sh": "tools/install_agent.sh", "agent.py": "agent.py"}
 
 def _agent_tokens():
     out = []
+    local_tok = str(_settings.get("local_agent_token") or "")
+    if local_tok:
+        out.append(local_tok)
     for s in _servers_cfg():
         if isinstance(s, dict):
             t = str(s.get("agent_token") or "")
@@ -5137,16 +5140,21 @@ def api_server_agent_install(sid: str, request: Request):
     """生成该服务器的 Agent 安装命令（token 首次生成后固定，admin 可见）。"""
     _require_admin(request)
     if sid == "local":
-        raise HTTPException(400, "本机无需安装 Agent")
-    lst = _servers_cfg()
-    s = next((x for x in lst if isinstance(x, dict) and x.get("id") == sid), None)
-    if not s:
-        raise HTTPException(404, "服务器不存在")
-    tok = str(s.get("agent_token") or "")
-    if not tok:
-        tok = uuid.uuid4().hex
-        s["agent_token"] = tok
-        _save_servers(lst)
+        tok = str(_settings.get("local_agent_token") or "")
+        if not tok:
+            tok = uuid.uuid4().hex
+            _settings["local_agent_token"] = tok
+            _save_settings()
+    else:
+        lst = _servers_cfg()
+        s = next((x for x in lst if isinstance(x, dict) and x.get("id") == sid), None)
+        if not s:
+            raise HTTPException(404, "服务器不存在")
+        tok = str(s.get("agent_token") or "")
+        if not tok:
+            tok = uuid.uuid4().hex
+            s["agent_token"] = tok
+            _save_servers(lst)
     host = request.headers.get("host") or "127.0.0.1:5569"
     center = ("https://" if _tls_enabled() else "http://") + host
     cmd = ("T=" + tok + "\n"
@@ -5849,7 +5857,8 @@ def api_get_settings():
     # 公开接口：不能把运维配置（服务器注册表、本机显示名/地址）带出去。
     # 服务器信息只走管理员接口 /api/servers。
     s = {k: v for k, v in _settings.items()
-         if k not in ("servers", "local_address", "local_label", "local_domains")}
+         if k not in ("servers", "local_address", "local_label",
+                      "local_domains", "local_agent_token")}
     s["clocks_now"] = _clocks_locked()
     s["gpu_indices"] = _gpu_indices()
     return s

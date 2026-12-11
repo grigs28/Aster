@@ -1,5 +1,8 @@
 ImageHub
 
+2026-12-11  v1.29.69 本机 Agent 安装：
+- 本机卡片也提供「安装 Agent」，token 存 settings.local_agent_token；
+- 公开 /api/settings 同步剔除该 token。
 2026-12-11  v1.29.68 服务器安装 Agent：
 - 管理页远程服务器卡片新增「安装 Agent」，生成含独立 token 的安装命令；
 - 新增 /api/servers/{id}/agent-install 与 /api/cluster/agent/{install.sh,agent.py}（token 鉴权）；
