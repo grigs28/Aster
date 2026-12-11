@@ -54,7 +54,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.29.79"        # ImageHub 版本号（1.29.10：版本提醒修复）
+APP_VERSION = "0.29.80"        # ImageHub 版本号（1.29.10：版本提醒修复）
 APP_BUILD = "2026-12-11"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -5280,7 +5280,14 @@ def _agent_poll_once(s):
         except Exception as e:
             res["error"] = f"连接失败：{e}"
     with _agent_status_lock:
+        prev = _agent_status.get(sid) or {}
         _agent_status[sid] = res
+    if (not prev or prev.get("online") != res["online"]
+            or (res.get("error") and res["error"] != prev.get("error"))):
+        if res["online"]:
+            logger.info(f"Agent {sid} 在线 {res['url']}")
+        else:
+            logger.warning(f"Agent {sid} 离线 {res['url']}：{res['error']}")
     return res
 
 

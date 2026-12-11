@@ -1,7 +1,8 @@
 ImageHub
 
-2026-12-11  v0.29.79 服务器在线状态与 Agent 轮询：
+2026-12-11  v0.29.80 服务器在线状态与 Agent 轮询：
 - 中心后台每 5s 探测已登记服务器的 /agent/status，服务器页显示在线/GPU/驻留；
+- 在线/离线或错误变化时写 journal 日志（Agent <id> 在线/离线 …）；
 - 出站 token 明文单独存 run/agent_tokens.json（0600），settings 仍只保留 SHA-256；
 - 新增 GET /api/servers/{sid}/status 即时探测；服务器支持 agent_port（默认 5578）；
 - 安装命令改为 fail-closed（set -euo pipefail + 私有临时目录），token 走 stdin
