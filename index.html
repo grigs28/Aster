@@ -2470,7 +2470,8 @@ function srvEdit(id){
 /* ==================== 服务器编辑抽屉 + 每域 GPU 调度表 ==================== */
 const SRV_DOMAINS = ["IMG", "VID", "TTS", "ASR", "OCR", "PADDLEOCR"];
 const SRV_MODELS = {
-  IMG: ["qwen", "zimage", "moss", "edit", "h3", "h3t"],
+  IMG: ["qwen", "zimage", "moss", "edit", "h3", "h3t",
+        "flux2klein", "nemotron"],
   VID: ["h3v", "h3ray"],
   TTS: ["qwen3-tts", "cosyvoice3", "indextts2", "indextts2-5", "breeze-tts",
         "fish-s2-pro", "gpt-sovits", "moss", "moss-vg", "moss15",
@@ -2487,8 +2488,11 @@ const SRV_PER_CARD_MAX = {
 };
 const SRV_FALLBACK_KEY = {IMG: "img_fallback", TTS: "tts_fallback", ASR: "asr_fallback"};
 const SRV_DESIGN = new Set(["qwen3-tts", "cosyvoice3", "moss-vg", "breeze-tts", "voxcpm2"]);
+const SRV_COMFY_ONLY = new Set(["flux2klein", "nemotron"]);
 const SRV_TIPS = {
   qwen: "Qwen-Image：中文/通用文生图，直连 diffusers。",
+  flux2klein: "FLUX.2 Klein 4B：ComfyUI-only，4 步蒸馏，速度最快，英文/写实强。",
+  nemotron: "Nemotron-30B-A3B：ComfyUI-only，自回归 30B/3B W4A8，写实/长提示词强。",
   zimage: "Z-Image-Turbo：速度快、英文/写实强。",
   edit: "Qwen-Image-Edit：图像编辑。",
   h3: "H3 视频/图像引擎（与 ComfyUI 共用端口）。",
@@ -2801,6 +2805,17 @@ function srvDrawerRenderPane(){
   const ms = SRV_DRW.models[k] || {};
   const fb = (SRV_DRW.fallback || {})[k] || "";
   const rows = SRV_MODELS[k].map(m => {
+    if(SRV_COMFY_ONLY.has(m)){
+      return `<tr data-drvrow="${k}|${m}">
+        <td style="padding:6px 10px"><b>${esc(m)}</b><div class="sub">ComfyUI 托管</div></td>
+        ${gpus.map(() => '<td style="text-align:center;color:var(--muted)">—</td>').join("")}
+        <td style="text-align:center">—</td><td style="text-align:center">—</td>
+        <td style="text-align:center"><input type="radio" disabled
+          title="ComfyUI-only 模型不作为兜底"></td>
+        <td style="text-align:center;color:var(--muted)">—</td>
+        <td style="text-align:center"><span data-tip="${esc(SRV_TIPS[m] || "")}"
+          style="color:#a9b3c6;cursor:help">ⓘ</span></td></tr>`;
+    }
     const cfg = ms[m] || {gpus: [], per: {}, workers: 1, concurrency: 1};
     const max = srvModelMax(k, m);
     const per = cfg.per || {};

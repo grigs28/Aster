@@ -1,5 +1,8 @@
 ImageHub
 
+2026-12-12  v0.39.15 抽屉补充 ComfyUI-only 模型行：
+- IMG 表增加 flux2klein、nemotron（ComfyUI 托管，GPU/卡数/并发显示 —，无预热，
+  兜底置灰），与本机表一致。
 2026-12-12  v0.39.14 抽屉增加卡数并修正 IMG 并发：
 - GPU 列旁增加「卡数」=非 0 的 GPU 数（qwen 双卡=2）；
 - 并发列所有域可编辑；IMG 并发独立记录（双卡 split 仍为 1），不再按 worker 求和；
