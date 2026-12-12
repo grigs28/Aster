@@ -1,5 +1,11 @@
 ImageHub
 
+2026-12-12  v0.39.0 TTS 域租约（节点 BFF）：
+- 节点 BFF 在 TTS 生成前经中心 /api/cluster/lease/* 申请 (本机, TTS) 租约；
+- 租约保持到 TTS 空闲回收（默认 120s）：停 worker 并释放，把卡让给其它域；
+- 未配置 IMAGEHUB_CENTER/AGENT_TOKEN 时保持旧行为（70）；
+- 71 BFF 同步升级到 0.39.0；
+- 安全修正：移除无 DOMAIN_URL 时的鉴权早退（避免 fail-open）；/api/settings 排除 domain_targets。
 2026-12-12  v0.38.2 按域路由分类修正：
 - `/v1/audio/speech`→TTS、`/v1/audio/transcriptions`→ASR 先于图像规则匹配；
 - 收窄 `/v1/` 为 `/v1/images/`、`/v1/design/`，不再一刀切归 IMG；

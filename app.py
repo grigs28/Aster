@@ -43,6 +43,7 @@ import tempfile
 import threading
 import time
 import uuid
+import ssl
 import urllib.error
 import urllib.request
 import wave
@@ -56,7 +57,7 @@ from starlette.concurrency import run_in_threadpool
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.38.2"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.39.0"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-11"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -918,9 +919,6 @@ async def _center_forward(request: Request, call_next):
     if APP_ROLE != "center":
         return await call_next(request)
     path = request.url.path
-    targets = _settings.get("domain_targets")
-    if not DOMAIN_URL and not (isinstance(targets, dict) and targets):
-        return await call_next(request)
     if not any(path == p or path.startswith(p.rstrip("/") + "/") or
                (p.endswith("/") and path.startswith(p))
                for p in _FORWARD_PREFIXES):
@@ -6960,7 +6958,7 @@ def api_get_settings():
     s = {k: v for k, v in _settings.items()
          if k not in ("servers", "local_address", "local_label",
                       "local_domains", "local_agent_token",
-                      "local_agent_token_hash")}
+                      "local_agent_token_hash", "domain_targets")}
     s["clocks_now"] = _clocks_locked()
     s["gpu_indices"] = _gpu_indices()
     return s
@@ -7210,6 +7208,8 @@ def api_tts_preload(req: dict, request: Request):
         raise HTTPException(400, f"模型不存在: {model}")
     gw = os.environ.get("TTS_GATEWAY_URL", "http://127.0.0.1:5576")
     key = os.environ.get("TTS_GATEWAY_KEY", "")
+    if not _tts_lease_acquire(int(_settings.get("queue_timeout") or 600)):
+        raise HTTPException(503, "TTS 等待 GPU 租约超时")
     try:
         if model == "qwen3-tts":
             ok = _tts_begin_request(timeout=600)
@@ -7229,6 +7229,8 @@ def api_tts_preload(req: dict, request: Request):
         raise
     except Exception as e:
         raise HTTPException(503, f"预热失败: {e}")
+    finally:
+        _tts_lease_put()
 
 
 @app.post("/api/models/preload")
@@ -7534,12 +7536,17 @@ def api_tts_status():
 def api_tts_load(request: Request, apikey: Optional[str] = None):
     if not _tts_authed(apikey, request):
         raise HTTPException(401, "需要登录或 API Key")
-    ok = _tts_begin_request(timeout=600)
-    if ok:
-        _tts_end_request()
-    if not ok:
-        raise HTTPException(503, _tts.get("error") or "TTS 启动失败")
-    return {"ok": True, "state": _tts["state"]}
+    if not _tts_lease_acquire(int(_settings.get("queue_timeout") or 600)):
+        raise HTTPException(503, "TTS 等待 GPU 租约超时")
+    try:
+        ok = _tts_begin_request(timeout=600)
+        if ok:
+            _tts_end_request()
+        if not ok:
+            raise HTTPException(503, _tts.get("error") or "TTS 启动失败")
+        return {"ok": True, "state": _tts["state"]}
+    finally:
+        _tts_lease_put()
 
 
 @app.post("/api/tts/unload")
@@ -7564,6 +7571,137 @@ def _tts_audio_response(body):
                     headers={"Content-Disposition": 'attachment; filename="tts.wav"'})
 
 
+# ---- TTS 域租约（node 角色，经中心 /api/cluster/lease/*） ----
+_TTS_LEASE = {"id": "", "epoch": 0, "expires": 0.0, "users": 0}
+_TTS_LEASE_LOCK = threading.Lock()
+_TTS_LEASE_THREAD = {"t": None}
+
+
+class _LeaseNoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def _node_center_creds():
+    """node 角色：从 env 或 /etc/imagehub/agent.env 取中心地址与 Agent 令牌。"""
+    center = os.environ.get("IMAGEHUB_AGENT_CENTER", "").strip().rstrip("/")
+    token = os.environ.get("IMAGEHUB_AGENT_TOKEN", "").strip()
+    if center and token:
+        return center, token
+    try:
+        d = {}
+        with open("/etc/imagehub/agent.env", encoding="utf-8") as f:
+            for line in f:
+                if "=" in line:
+                    k, v = line.strip().split("=", 1)
+                    d[k] = v
+        return (d.get("IMAGEHUB_AGENT_CENTER", "").rstrip("/"),
+                d.get("IMAGEHUB_AGENT_TOKEN", ""))
+    except Exception:
+        return "", ""
+
+
+def _center_lease_post(path, body, timeout=30):
+    center, token = _node_center_creds()
+    if not center.startswith("https://"):
+        raise ValueError("中心必须是 HTTPS")
+    ctx = ssl.create_default_context(
+        cafile=os.environ.get("IMAGEHUB_AGENT_CA",
+                              "/etc/imagehub/agent-ca.crt"))
+    opener = urllib.request.build_opener(
+        _LeaseNoRedirect, urllib.request.HTTPSHandler(context=ctx))
+    req = urllib.request.Request(
+        center + path, data=json.dumps(body).encode(), method="POST",
+        headers={"X-Agent-Token": token, "Content-Type": "application/json"})
+    with opener.open(req, timeout=timeout) as r:
+        return json.loads(r.read(1024 * 1024).decode())
+
+
+def _tts_lease_keepalive():
+    while True:
+        time.sleep(600)
+        with _TTS_LEASE_LOCK:
+            lid, epoch = _TTS_LEASE["id"], _TTS_LEASE["epoch"]
+        if not lid:
+            return
+        try:
+            d = _center_lease_post("/api/cluster/lease/renew",
+                                   {"lease_id": lid, "epoch": epoch,
+                                    "domain": "TTS", "ttl_s": 1800},
+                                   timeout=15)
+            with _TTS_LEASE_LOCK:
+                if _TTS_LEASE["id"] == lid:
+                    _TTS_LEASE["expires"] = float(
+                        d.get("expires_at") or time.time() + 1800)
+        except Exception:
+            pass
+
+
+def _tts_lease_acquire(wait_s=600):
+    """TTS 请求前拿 (本机, TTS) 租约；失败即拒绝（node 角色 fail-closed）。"""
+    if APP_ROLE != "node":
+        return True
+    center, token = _node_center_creds()
+    if not center or not token:
+        logger.error("TTS 租约：节点缺少中心地址/Agent 令牌，拒绝 TTS")
+        return False
+    with _TTS_LEASE_LOCK:
+        if _TTS_LEASE["id"] and time.time() < _TTS_LEASE["expires"]:
+            _TTS_LEASE["users"] = int(_TTS_LEASE.get("users") or 0) + 1
+            return True
+        gpus = sorted({int(w.get("gpu") or 0) for w in TTS_WORKERS}) or [0]
+        workers = max(1, len(TTS_WORKERS))
+        wait = max(30, min(int(wait_s), 600))
+        try:
+            d = _center_lease_post(
+                "/api/cluster/lease/acquire",
+                {"domain": "TTS", "gpus": gpus, "workers": workers,
+                 "ttl_s": 1800, "wait_s": wait},
+                timeout=wait + 30)
+        except urllib.error.HTTPError as e:
+            logger.warning(f"TTS 租约申请失败: HTTP {e.code}")
+            return False
+        except Exception as e:
+            logger.warning(f"TTS 租约申请失败: {str(e)[:160]}")
+            return False
+        _TTS_LEASE.update(id=str(d.get("lease_id") or ""),
+                          epoch=int(d.get("epoch") or 0),
+                          expires=float(d.get("expires_at") or
+                                        time.time() + 1800),
+                          users=1)
+        if _TTS_LEASE["id"] and (_TTS_LEASE_THREAD["t"] is None
+                                 or not _TTS_LEASE_THREAD["t"].is_alive()):
+            t = threading.Thread(target=_tts_lease_keepalive, daemon=True,
+                                 name="tts-lease-renew")
+            _TTS_LEASE_THREAD["t"] = t
+            t.start()
+        return bool(_TTS_LEASE["id"])
+
+
+def _tts_lease_put():
+    """请求结束：引用计数归零时停 worker 并释放租约（持锁串行，避免竞态）。"""
+    if APP_ROLE != "node":
+        return
+    with _TTS_LEASE_LOCK:
+        if not _TTS_LEASE["id"]:
+            return
+        _TTS_LEASE["users"] = max(0, int(_TTS_LEASE.get("users") or 0) - 1)
+        if _TTS_LEASE["users"] > 0:
+            return
+        try:
+            _tts_stop()
+        except Exception:
+            pass
+        lid, epoch = _TTS_LEASE["id"], _TTS_LEASE["epoch"]
+        try:
+            _center_lease_post("/api/cluster/lease/release",
+                               {"lease_id": lid, "epoch": epoch,
+                                "domain": "TTS"}, timeout=15)
+        except Exception as e:
+            logger.warning(f"TTS 租约释放失败（等 TTL 回收）: {str(e)[:160]}")
+        _TTS_LEASE.update(id="", epoch=0, expires=0.0, users=0)
+
+
 def _tts_generation(call, weight=1):
     """TTS 生成统一入口：pending 只统计“还在等待”的请求。"""
     with _cond:
@@ -7571,15 +7709,21 @@ def _tts_generation(call, weight=1):
     waiting = True
     try:
         with _admit("tts", weight):
-            if not _tts_begin_request(timeout=600):
-                raise HTTPException(503, _tts.get("error") or "TTS 资源繁忙，请稍后重试")
-            waiting = False
-            with _cond:
-                _tts["pending"] = max(0, _tts["pending"] - 1)
+            if not _tts_lease_acquire(
+                    int(_settings.get("queue_timeout") or 600)):
+                raise HTTPException(503, "TTS 等待 GPU 租约超时")
             try:
-                return call()
+                if not _tts_begin_request(timeout=600):
+                    raise HTTPException(503, _tts.get("error") or "TTS 资源繁忙，请稍后重试")
+                waiting = False
+                with _cond:
+                    _tts["pending"] = max(0, _tts["pending"] - 1)
+                try:
+                    return call()
+                finally:
+                    _tts_end_request()
             finally:
-                _tts_end_request()
+                _tts_lease_put()
     finally:
         if waiting:
             with _cond:
@@ -8270,17 +8414,22 @@ def _voice_label_of(v):
 def _gw_post(path, data, content_type, timeout=1800):
     gw = os.environ.get("TTS_GATEWAY_URL", "http://127.0.0.1:5576")
     key = os.environ.get("TTS_GATEWAY_KEY", "")
-    rq = urllib.request.Request(gw + path, data=data, method="POST",
-                                headers={"Content-Type": content_type,
-                                         "X-Api-Key": key})
+    if not _tts_lease_acquire(int(_settings.get("queue_timeout") or 600)):
+        raise HTTPException(503, "TTS 等待 GPU 租约超时")
     try:
-        with urllib.request.urlopen(rq, timeout=timeout) as r:
-            return r.status, r.read()
-    except urllib.error.HTTPError as e:
-        return e.code, e.read()
-    except Exception:
-        logger.warning("TTS 网关不可达", exc_info=True)
-        raise HTTPException(503, "TTS 网关不可达")
+        rq = urllib.request.Request(gw + path, data=data, method="POST",
+                                    headers={"Content-Type": content_type,
+                                             "X-Api-Key": key})
+        try:
+            with urllib.request.urlopen(rq, timeout=timeout) as r:
+                return r.status, r.read()
+        except urllib.error.HTTPError as e:
+            return e.code, e.read()
+        except Exception:
+            logger.warning("TTS 网关不可达", exc_info=True)
+            raise HTTPException(503, "TTS 网关不可达")
+    finally:
+        _tts_lease_put()
 
 
 def _gw_register_wav(model, key, name, ref_wav_bytes, ref_text=""):
