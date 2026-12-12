@@ -1,5 +1,10 @@
 ImageHub
 
+2026-12-13  v0.39.48 修复 qwen3-tts 代理 worker 访问节点 BFF：
+- `qwen3_tts_proxy_worker` 的 preload/speak/clone/status 全部携带 X-Node-Token；
+  修复 71 上 `/api/speak` 503（worker 调 BFF 被 401）；
+- 实测中心透传合成 200，WAV 145,964 B，X-Audio-Seconds=3.04、X-RTF=1.33；
+- 元数据透传（models/pronunciation/queue/status/detail）与 401/404 边界通过。
 2026-12-13  v0.39.47 修复 TTS 透传在 71 的加载失败：
 - qwen3-tts 代理 worker 的解释器按 PY_MOSS → qwen-tts → 当前解释器回退，
   71 无 moss-tts 环境也能启动；

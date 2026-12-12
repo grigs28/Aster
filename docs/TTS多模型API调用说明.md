@@ -741,3 +741,8 @@ POST /api/tts/gw/api/lora/unload
   `X-RTF`、`X-Pronunciation-*`、`X-LoRA-*` 等头；
 - 已知限制：Agent 代理目前只实现 GET/POST，`DELETE /api/tts/gw/api/lora/{id}`
   会返回 501；需要时再升级 Agent（需重新签名发布）。
+- 节点前置条件：`tts-multi` 需 `EnvironmentFile=-/etc/imagehub/session.env`；
+  `/opt/vLLM/imagehub/certs/imagehub.crt` 必须对 grigs 可读（目录 755），
+  否则网关访问同机 BFF 会判为不可达；
+- qwen3-tts 代理 worker 的解释器按 `PY_MOSS → qwen-tts → 当前解释器` 回退，
+  71 没有 moss-tts 环境也能启动。
