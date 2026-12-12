@@ -3,19 +3,19 @@
 > Aster：中心调度 + 多机 Agent + IMG/VID/TTS/ASR/OCR/PADDLEOCR 各域的统一内容平台（原 ImageHub）；域数量不固定。
 > 支持两条执行后端：**直连 diffusers 服务**（推荐）或 **ComfyUI**；ImageHub 负责后端切换、模型驻留调度、并发排队、历史记录与鉴权。
 
-![version](https://img.shields.io/badge/version-0.39.0-blue)
+![version](https://img.shields.io/badge/version-0.39.53-blue)
 
 ## 访问入口（2026-12-11 起）
 
 | 用途 | 地址 |
 |---|---|
-| 网页 | **https://192.168.0.50:8443**（50 nginx → 本机中心 `127.0.0.1:5569`；中心再把域请求转发到 70；SSO 回调指向 50） |
+| 网页 | **https://192.168.0.50:8443**（50 nginx → 本机中心 `127.0.0.1:5569`；中心再按 `domain_targets` 把域请求转发到对应节点（当前 TTS→71，其余→70）；SSO 回调指向 50） |
 | API | `https://192.168.0.50:8443`（中心）；节点域 API `https://192.168.0.70:5569` 仅供运维/直连 |
 | 每机 Agent | `http://<内网IP>:5578`（只对中心 50 放行；节点服务只经 Agent 反代，不单独开端口） |
 
 > 50 只做 Web 入口，不跑生成服务；产出仍在 70 的 `/opt/vLLM/imagehub/output`。
 > 调度关系图见 `docs/调度模型总览-2026-12-11.md` 关系图（定稿）一节。
-> 任务路径（目标）：客户端 → 中心（50）→ 经 Agent 单端口转发到节点域 API（70）；
+> 任务路径（目标）：客户端 → 中心（50）→ 按 `(server_id, domain)` 经 Agent 单端口转发到节点域 API（当前 TTS→71，其余→70）；
 > 中心不直调模型服务端口。“70 只有 Agent”= 无中心/BFF/Web，保留 Agent + 域服务 + 模型服务。
 > 50 上 80 为投标系统专用、443 预留，ImageHub 用 8443。
 > 证书：50 使用 **TProxy Root CA 签发**的证书（`/etc/nginx/ssl/imagehub.crt`，SAN=IP:192.168.0.50，2029-03 到期）；
