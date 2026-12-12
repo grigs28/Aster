@@ -3549,15 +3549,32 @@ def run_job(job_id, prompt, model_keys, width, height, seed, backend=None):
 
 # ==================== GPU 功耗控制 ====================
 def _power_info():
-    out = subprocess.run(
-        ["nvidia-smi", "--query-gpu=index,power.limit,power.default_limit,power.min_limit,power.max_limit",
-         "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=10).stdout.strip()
+    """读取各 GPU 功耗信息；无 GPU/无 nvidia-smi 时返回空列表（中心无卡）。"""
+    try:
+        r = subprocess.run(
+            ["nvidia-smi",
+             "--query-gpu=index,power.limit,power.default_limit,"
+             "power.min_limit,power.max_limit",
+             "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if r.returncode != 0:
+        return []
+    out = (r.stdout or "").strip()
     rows = []
     for line in out.split("\n"):
         p = [x.strip() for x in line.split(",")]
-        if len(p) >= 5:
-            rows.append({"index": int(p[0]), "limit": int(float(p[1])), "default": int(float(p[2])),
-                         "min": int(float(p[3])), "max": int(float(p[4]))})
+        if len(p) < 5:
+            continue
+        try:
+            rows.append({"index": int(p[0]),
+                         "limit": int(float(p[1])),
+                         "default": int(float(p[2])),
+                         "min": int(float(p[3])),
+                         "max": int(float(p[4]))})
+        except (TypeError, ValueError):
+            continue
     return rows
 
 
