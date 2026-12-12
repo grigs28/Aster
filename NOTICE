@@ -8,14 +8,16 @@ ImageHub
 - 设置写入改为唯一临时名、fsync、.prev 备份；tts_multi/asr_multi 缩池按 draining 对账，
   旧 worker 任务结束后停止，端口退出前不复用；
 - 中心服务器「编辑」改为右侧抽屉，按域 tab 编辑 GPU 调度表；
-- 未部署；默认关闭时行为与旧版一致。
+- 令牌同时匹配服务器与 local 时优先已注册服务器（修正 70 配置被归属 local）；
+- 已部署 0.39.7：中心 50（imagehub-center）、70/71 BFF、70 tts-multi/asr-multi、71 tts-multi；
+  70/71 已启用 CLUSTER_CONFIG_PULL=1；5562/5555 网关未动。
 
 2026-12-12  v0.39.6 服务器 Agent 按钮按安装状态显示：
 - `/api/servers` 增加 `agent_installed`（本机看 local_agent_token_hash，远端看
   agent_token_hash；仅管理员接口）；
 - 服务器卡片：已生成/安装过 Agent 的显示「重装 Agent」，否则「安装 Agent」；
   点击流程不变（409 → 确认后 rotate 重置 token）；
-- 未部署（中心 50 仍为 0.39.5）。
+- 该改动已包含在 0.39.7 部署中。
 2026-12-12  ocr_gateway 0.4.0 控制器模式（默认关闭，审查后修正）：
 - 配置 OCR_GATEWAY_CONTROLLER_URL 后，5562 纯转发：ensure→touch(start)→转发→10s heartbeat→touch(end)；
 - 控制器模式下只服务已知引擎前缀（/layout-parsing→vl、/ocr→v6）：
