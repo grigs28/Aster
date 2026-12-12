@@ -1,6 +1,6 @@
 # TTS 多模型 API 调用说明
 
-> 网关：`http://127.0.0.1:5576`
+> 网关：`http://127.0.0.1:5576`（71 本机回环；跨机入口见 §3.0）
 > 支持模型：Qwen3-TTS（BFF 托管代理）、CosyVoice3、IndexTTS2、MOSS-TTS、MOSS-VG、MOSS-TTS v1.5 系列（bf16/q8/q6/q4/8B）
 >
 > 所有模型统一用 `model` 参数加载与调用；`/api/models` 只返回设置页启用的模型，并带 `capabilities`。
@@ -89,7 +89,35 @@ VoxCPM2 的安装、显存/RTF 实测与 API 示例见 `docs/VoxCPM2接入与实
 
 ## 3. 接口
 
-### 3.0 鉴权
+### 3.0 通用契约（所有模型共用，先读这一节）
+
+**入口**（2026-12-12 起 TTS 域在 71）：
+
+| 调用方 | 地址 | 说明 |
+|---|---|---|
+| 71 本机脚本 | `http://127.0.0.1:5576` | tts-multi 网关，仅回环，不对外 |
+| 08 / 其他机器 | `https://192.168.0.50:8443/api/tts/*` | 中心按 `domain_targets` 路由到 71 BFF |
+| 运维代理 | `http://192.168.0.71:5578/agent/proxy/5569/...` | Agent 单端口，需 Agent 令牌 |
+
+- 网关只监听 71 回环；**不要把 5576 开放到 0.0.0.0**，外部调用走中心或 Agent。
+- 直连 5576 **不经过 TTS 租约**；经 71 BFF `/api/tts/*` 的请求才由 BFF 申请/释放
+  `(srv-d314847b, TTS)` 租约（见 `docs/TTS上71部署-2026-12-12.md` §三之二）。
+- 所有模型共用一个 `model` 参数；`/api/models` 只列设置页启用的模型并带 `capabilities`。
+- `/api/speak` 在模型未加载时自动拉起并加载；同一张卡同时只驻留一个模型，切换会卸载其他模型。
+- 合成为 WAV 二进制，元数据在响应头（`X-Audio-Seconds`/`X-Elapsed`/`X-RTF`/`X-Sample-Rate`）；
+  错误统一为 JSON `{"ok":false,"error":"..."}`；排队上限/超时返回 429/504（见 §4.4）。
+- 模型之间的差异**只写在各自小节**，通用契约不再重复：
+
+| 差异项 | 位置 |
+|---|---|
+| 合成参数与适用模型 | §3.4 参数表 |
+| 发音控制（拼音/音素） | §3.4.1 |
+| 克隆音色 | §3.5 |
+| 设计音色 / 风格 | §3.6，模型专属格式见 §3.6.1–§3.6.3 |
+| 能力矩阵（preset/design/style/clone） | §2 |
+| 显存/RTF/并发 | §2、§4.2 |
+
+### 3.0.1 鉴权
 
 所有 `/api/*` 复用 **ImageHub 的 API Key**（管理页「API Key」里生成的那些，`enabled=1` 有效）：
 
@@ -479,6 +507,10 @@ clone = 上传参考音频注册音色；design 仅 cosyvoice3 支持（instruct
 
 ## 3.9 VoiceHub 客户端接入
 
+> TTS 域已于 2026-12-12 迁到 71。下表地址是 70 时期的默认值，仅作历史参考；
+> 跨机入口以 §3.0 为准。`http://...:5576` 只适用于 VoiceHub 与网关同机
+> （71 本机），其它机器需经中心或 Agent 代理，不能直连回环端口。
+
 VoiceHub 的 TTS 模式：
 
 | 模式 | 地址 | 模型 | 说明 |
@@ -595,7 +627,8 @@ POST /api/models/preload {"model": "qwen"}
 
 ```bash
 # 队列观测：当前目标、各目标 active/waiting、防抖剩余
-curl -s -H "X-Api-Key: $KEY" http://192.168.0.70:5576/api/queue
+# 71 本机；跨机请走 §3.0 的中心/Agent 入口
+curl -s -H "X-Api-Key: $KEY" http://127.0.0.1:5576/api/queue
 ```
 
 注意：**严格串行**的「moss 合成 ↔ moss 设计」交替调用仍会来回切换
