@@ -25,7 +25,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
-GATEWAY_VERSION = "0.3.1"
+GATEWAY_VERSION = "0.3.2"
 
 
 def _env(k, d=""):
@@ -47,6 +47,7 @@ MAX_TENURE = float(_env("OCR_GATEWAY_MAX_TENURE_S", "600"))
 CLIENT_TIMEOUT = float(_env("OCR_GATEWAY_CLIENT_TIMEOUT", "300"))
 UNLOAD_ON_IDLE = _env("OCR_GATEWAY_UNLOAD_ON_IDLE", "1") == "1"
 STOP_ON_IDLE = _env("OCR_GATEWAY_STOP_ON_IDLE", "0") == "1"
+UNREACHABLE_LIMIT = int(_env("OCR_GATEWAY_UNREACHABLE_LIMIT", "3"))
 FORWARD_TIMEOUT = float(_env("OCR_GATEWAY_FORWARD_TIMEOUT", "3600"))
 # 多引擎路由：{"路径前缀": {"upstream": "...", "health": "...",
 #                          "containers": ["..."], "start_timeout": 600}}
@@ -214,6 +215,7 @@ _lease = {"id": "", "epoch": 0, "expires": 0.0}
 _lease_state = {"unloading": False}
 _serving = 0                 # 已拿到租约、正在加载/转发/读上传体的请求数
 _serving_since = 0.0         # 最早的 serving 请求开始时间（用于卡死判定）
+_unreachable = 0             # 引擎控制面连续不可达次数（用于释放僵尸租约）
 _stats = {"acquired": 0, "released": 0, "timeouts": 0, "loads": 0,
           "stalled": 0}
 
@@ -327,7 +329,8 @@ def _wait_not_unloading(timeout=60.0):
 
 
 def _idle_monitor():
-    """租约持有期间：续约；真正空闲（无在途请求且 MinerU 空闲）后释放并可选 unload。"""
+    """租约持有期间：续约；真正空闲后释放；控制面连续不可达时释放僵尸租约。"""
+    global _unreachable
     idle_since = None
     renewed_at = time.time()
     while True:
@@ -358,9 +361,23 @@ def _idle_monitor():
             busy = False
         else:
             st = _agent_exec("ocr.status", timeout=10)
-            busy = (not st.get("ok")
-                    or int(st.get("active_requests") or 0) > 0
-                    or int(st.get("waiting_requests") or 0) > 0)
+            err = str(st.get("error") or "")
+            if not st.get("ok") and err in ("control_unreachable",
+                                            "agent_unreachable"):
+                _unreachable += 1
+                if _unreachable >= UNREACHABLE_LIMIT:
+                    print(f"engine unreachable x{_unreachable}, release lease "
+                          f"{_lease['id']}", flush=True)
+                    _lease_release()
+                    _unreachable = 0
+                    idle_since = None
+                    continue
+                busy = True
+            else:
+                _unreachable = 0
+                busy = (not st.get("ok")
+                        or int(st.get("active_requests") or 0) > 0
+                        or int(st.get("waiting_requests") or 0) > 0)
         if busy:
             idle_since = None
         else:
@@ -436,6 +453,35 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         pass
 
+    def _drain_body(self, limit=512 * 1024 * 1024):
+        """出错返回前把请求体读掉，避免客户端半截上传卡住。"""
+        cl = self.headers.get("Content-Length")
+        if cl is None:
+            self.close_connection = True
+            return
+        try:
+            remaining = int(cl)
+        except ValueError:
+            self.close_connection = True
+            return
+        if remaining <= 0:
+            return
+        if remaining > limit:
+            self.close_connection = True
+            return
+        try:
+            while remaining > 0:
+                chunk = self.rfile.read(min(262144, remaining))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+        except Exception:
+            self.close_connection = True
+
+    def _fail(self, code, err):
+        self._drain_body()
+        _json_error(self, code, err)
+
     def do_GET(self):
         self._handle()
 
@@ -455,7 +501,7 @@ class Handler(BaseHTTPRequestHandler):
         raw = self.path.split("?", 1)[0]
         norm = _norm_path(raw)
         if not norm:
-            _json_error(self, 400, "bad_path")
+            self._fail(400, "bad_path")
             return
         if norm != raw:
             # 用规范化路径转发，保证“门控看到的路径”与上游执行的是同一个
@@ -483,7 +529,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         if ROUTES and MODE == "cluster":
             # 路由模式（PaddleOCR 网关）：未知路径 fail-closed，不兜底到 GPU 上游
-            _json_error(self, 404, "not_found")
+            self._fail(404, "not_found")
             return
         if _gated(norm) and MODE == "cluster":
             self._serve_cluster(None)
@@ -493,26 +539,26 @@ class Handler(BaseHTTPRequestHandler):
     def _serve_cluster(self, cfg=None):
         try:
             if not _lease_acquire():
-                _json_error(self, 504, "queue_timeout")
+                self._fail(504, "queue_timeout")
                 return
         except Exception:
-            _json_error(self, 503, "lease_unavailable")
+            self._fail(503, "lease_unavailable")
             return
         if not _wait_not_unloading():
-            _json_error(self, 503, "busy")
+            self._fail(503, "busy")
             return
         # 等待 unload 期间 monitor 可能已释放租约：再确认/重新申请一次
         try:
             if not _lease_acquire():
-                _json_error(self, 504, "queue_timeout")
+                self._fail(504, "queue_timeout")
                 return
         except Exception:
-            _json_error(self, 503, "lease_unavailable")
+            self._fail(503, "lease_unavailable")
             return
         with _lease_lock:
             valid = _lease_valid()
         if not valid:
-            _json_error(self, 503, "lease_lost")
+            self._fail(503, "lease_lost")
             return
         _serving_enter()
         try:
@@ -521,13 +567,13 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 ok, r = _ensure_engine(cfg)
             if not ok:
-                _json_error(self, 503, str(r.get("error") or "load_failed"))
+                self._fail(503, str(r.get("error") or "load_failed"))
                 return
             # 加载期间租约可能过期/被回收：转发前再确认一次
             with _lease_lock:
                 valid = _lease_valid()
             if not valid:
-                _json_error(self, 503, "lease_lost")
+                self._fail(503, "lease_lost")
                 return
             self._forward(cfg.get("upstream") if cfg else None)
         finally:
@@ -537,13 +583,13 @@ class Handler(BaseHTTPRequestHandler):
         u = urlsplit(upstream or UPSTREAM)
         host = u.hostname or ""
         if not host:
-            _json_error(self, 502, "upstream_unreachable")
+            self._fail(502, "upstream_unreachable")
             return
         conn = http.client.HTTPConnection(host, u.port or 80,
                                           timeout=FORWARD_TIMEOUT)
         cl = self.headers.get("Content-Length")
         if cl is None and self.command in ("POST", "PUT", "PATCH"):
-            _json_error(self, 411, "length_required")
+            self._fail(411, "length_required")
             return
         try:
             conn.putrequest(self.command, self.path, skip_host=True,
@@ -566,7 +612,7 @@ class Handler(BaseHTTPRequestHandler):
             resp = conn.getresponse()
         except Exception:
             conn.close()
-            _json_error(self, 502, "upstream_unreachable")
+            self._fail(502, "upstream_unreachable")
             return
         try:
             self.send_response(resp.status)

@@ -5,7 +5,9 @@ ImageHub
 - 服务清单登记 paddleocr-vl（paddle-vl18）、paddleocr-vlm（paddle-vlm-server）、
   ppocrv6（paddleocr-gpu），Agent 可按白名单 docker start/stop；
 - 网关支持多引擎路由：OCR_GATEWAY_ROUTES 按路径前缀分流，按需起容器、空闲停容器；
-  租约等待超过中心 600s 上限时自动续等；新增网关本地 /health。
+  租约等待超过中心 600s 上限时自动续等；新增网关本地 /health；
+- 网关 0.3.2：错误返回前 drain 请求体（避免半截上传卡住）；引擎控制面连续 3 次
+  不可达自动释放僵尸租约；路由模式命中即走租约、未知路径 404。
 2026-12-11  v0.36.9 网关/租约安全加固（ocr_gateway 0.1.1）：
 - 修复转发响应丢失 Content-Length 的分帧问题（CWE-444），显式回写长度；
 - 网关按在途请求计数 + unloading 标志：空闲回收不会误卸进行中的请求；

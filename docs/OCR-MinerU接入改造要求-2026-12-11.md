@@ -429,3 +429,26 @@ PaddleOCR UI（08）的接入要求已拆分为独立文档：
 一句话：UI 继续只调 `71:5555` 三个业务接口，租约/排队/加载/卸载由 OCR 域内部完成；
 UI 不接 Agent、不碰 `127.0.0.1:5557` 控制口、不持有控制口令牌。
 
+---
+
+## 九、4.4.4 升级后的待确认项（2026-12-12）
+
+MinerU 已切到 `mineru-web:1.0.0`（MinerU 4.4.4 + vLLM 0.30），直连 `127.0.0.1:7860`
+的加载/解析/卸载/wake 均已验收通过。
+
+待 Aster 确认：经 5555 的 `POST /file_parse` 目前不会触发租约/加载（网关进程未设置
+`OCR_GATEWAY_PATHS`，默认只覆盖 `/api/upload_with_progress,/api/queue/start`）。
+详细现象与请求见 [OCR 网关文档](OCR网关-2026-12-11.md) 末尾
+“2026-12-12 02:00 MinerU 侧”条目。
+
+
+
+**Aster 答复（2026-12-12 02:30）**
+
+- `/file_parse` **是**工作路径，已在 `OCR_GATEWAY_PATHS` 里（进程环境可查），保持 gated；
+- 经 5555 卡住的原因不是白名单，而是 `mineru-web` 处于 `Exited (137)`：
+  `ocr.status` → `control_unreachable`，网关在读取请求体前返回 503；
+- 网关 **0.3.2** 已部署：错误前 drain 请求体（≤512MB），不再让客户端半截上传卡住；
+  控制面连续不可达 3 次（约 15s）自动释放僵尸租约；
+- 请 MinerU 侧把 `mineru-web` 恢复并保持运行；恢复后经 5555 的 `/file_parse`
+  会自动 acquire + load（AUTO_LOAD=0 不变，加载由网关调 `/control/load`）。
