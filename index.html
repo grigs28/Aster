@@ -2472,7 +2472,7 @@ const SRV_DOMAINS = ["IMG", "VID", "TTS", "ASR", "OCR", "PADDLEOCR"];
 const SRV_MODELS = {
   IMG: ["qwen", "zimage", "moss", "edit", "h3", "h3t",
         "flux2klein", "nemotron"],
-  VID: ["h3v", "h3ray"],
+  VID: ["h3v", "h3ray", "k6"],
   TTS: ["qwen3-tts", "cosyvoice3", "indextts2", "indextts2-5", "breeze-tts",
         "fish-s2-pro", "gpt-sovits", "moss", "moss-vg", "moss15",
         "moss15-8b", "voxcpm2"],
@@ -2489,6 +2489,7 @@ const SRV_PER_CARD_MAX = {
 const SRV_FALLBACK_KEY = {IMG: "img_fallback", TTS: "tts_fallback", ASR: "asr_fallback"};
 const SRV_DESIGN = new Set(["qwen3-tts", "cosyvoice3", "moss-vg", "breeze-tts", "voxcpm2"]);
 const SRV_COMFY_ONLY = new Set(["flux2klein", "nemotron"]);
+const SRV_FIXED = new Set(["k6"]);
 const SRV_NEED = {qwen: 2, zimage: 1, moss: 2, edit: 2, h3: 1, h3t: 1,
                   h3v: 1, h3ray: 2};
 // 2026-12-08 70 settings 备份里的历史配置（IMG）
@@ -2501,6 +2502,7 @@ const SRV_HIST = {
   h3t:    {gpus: [1],    workers: 1, conc: 1},
   h3v:    {gpus: [1],    workers: 1, conc: 1},
   h3ray:  {gpus: [0, 1], workers: 1, conc: 1},
+  k6:     {gpus: [1],    workers: 1, conc: 1},
 };
 const SRV_TIPS = {
   qwen: "Qwen-Image：中文/通用文生图，直连 diffusers。",
@@ -2521,6 +2523,7 @@ const SRV_TIPS = {
   "gpt-sovits": "GPT-SoVITS V5：48kHz，同音字发音。",
   moss: "MOSS：IMG 为图像模型；TTS 为 MOSS-TTS 1.7B。",
   "moss-vg": "MOSS VoiceGenerator：文字描述设计音色。",
+  k6: "Kandinsky 6 Lite：代码固定 GPU1、单实例 1 worker，不可调度修改。",
   moss15: "MOSS-TTS v1.5：audio.cpp，48kHz 单文件包。",
   "moss15-8b": "MOSS-TTS v1.5 8B：audio.cpp，q8_0。",
   voxcpm2: "VoxCPM2：2B，48kHz，设计/克隆/风格。",
@@ -2569,6 +2572,9 @@ function srvDrawerOpen(s){
       if(k === "IMG" && !useG.length && IMG_DEF[m]){
         useG = IMG_DEF[m].filter(g => gpus.includes(g));
       }
+      if(SRV_FIXED.has(m)){
+        useG = [1].filter(g => gpus.includes(g));
+      }
       const w = Math.max(1, Number(cfg.workers) || 1);
       const per = {};
       useG.forEach(g => {
@@ -2579,7 +2585,7 @@ function srvDrawerOpen(s){
         if(n > 0) per[g] = n;
       });
       const needCards = (k === "IMG") ? (SRV_NEED[m] || useG.length || 1) : 1;
-      const synthetic = !(cfg && Object.keys(cfg).length);
+      const synthetic = SRV_FIXED.has(m) || !(cfg && Object.keys(cfg).length);
       models[k][m] = {
         gpus: useG,
         per,
@@ -2849,6 +2855,7 @@ function srvDrawerRenderPane(){
       `<td style="text-align:center;padding:6px 6px"><input type="number" min="0" max="${max}"
         value="${Number(per[g]) || 0}" data-drvgpu="${k}|${m}|${g}"
         title="GPU${g}：该卡 worker 数（0=不用）"
+        ${SRV_FIXED.has(m) ? "disabled" : ""}
         style="width:64px" onchange="srvDrawerGpuNum(this)"></td>`).join("");
     const vals = gpus.map(g => Number(per[g]) || 0);
     const sum = vals.reduce((a, b) => a + b, 0);
@@ -2873,6 +2880,7 @@ function srvDrawerRenderPane(){
       <td style="text-align:center"><input type="number" min="1" max="16"
         value="${needCards}" data-drvcards="${k}|${m}"
         title="模型需要的卡数；当前选 ${used} 张"
+        ${SRV_FIXED.has(m) ? "disabled" : ""}
         style="width:64px" onchange="srvDrawerCards(this)"></td>
       <td style="text-align:center">${conc}</td>
       <td style="text-align:center"><input type="radio" name="drvFb_${k}" value="${esc(m)}"

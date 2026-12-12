@@ -1,5 +1,8 @@
 ImageHub
 
+2026-12-12  v0.39.24 抽屉 VID 增加 k6：
+- Kandinsky 6 Lite 固定 GPU1、1 worker、卡数1、并发1，只展示不可编辑；
+- 已部署 50/70/71。
 2026-12-12  v0.39.23 抽屉补 VID 历史与约束：
 - h3v/h3ray 显示历史配置（h3v GPU1、h3ray GPU0/1，1 worker/卡、并发1）；
 - VID 并发按 worker 之和 ÷ 卡数（h3v 1 卡 → 1，h3ray 2 卡 → 1）；
