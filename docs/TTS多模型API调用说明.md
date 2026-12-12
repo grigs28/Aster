@@ -195,8 +195,8 @@ curl -s -o out.wav https://192.168.0.50:8443/v1/audio/speech \
   -d '{"input":"你好","voice":"Vivian","language":"Chinese","response_format":"wav","apikey":"ih-..."}'
 ```
 
-- `POST /v1/audio/speech`：单个 qwen 语音，`apikey` 放请求体；
-- `POST /api/tts/speak`：`variant` 为 `custom` / `design` / `clone` 的 ImageHub 业务接口；
+- `POST /v1/audio/speech`：单个 qwen 语音，`apikey` 放请求体，`input` ≤2000 字；
+- `POST /api/tts/speak`：`variant` 仅 `custom` / `design`，`text` ≤2000 字；
 - `POST /api/tts/batch`：批量合成，返回 ZIP。
 
 ### 0.8 错误码
