@@ -3029,10 +3029,38 @@ function srvDrawerValidate(body){
   }
   return "";
 }
+function srvDrawerSyncInputs(){
+  if(!SRV_DRW) return;
+  document.querySelectorAll("input[data-drvcards]").forEach(inp => {
+    const p = (inp.dataset.drvcards || "").split("|");
+    const cfg = ((SRV_DRW.models[p[0]] || {})[p[1]]);
+    if(!cfg) return;
+    let n = parseInt(inp.value || "1", 10);
+    if(isNaN(n)) n = 1;
+    cfg.cards = Math.max(1, Math.min(16, n));
+    cfg.synthetic = false;
+  });
+  document.querySelectorAll("input[data-drvgpu]").forEach(inp => {
+    const p = (inp.dataset.drvgpu || "").split("|");
+    const cfg = ((SRV_DRW.models[p[0]] || {})[p[1]]);
+    if(!cfg) return;
+    const g = Number(p[2]);
+    let n = parseInt(inp.value || "0", 10);
+    if(isNaN(n) || n < 0) n = 0;
+    n = Math.min(srvModelMax(p[0], p[1]), n);
+    cfg.per = cfg.per || {};
+    cfg.synthetic = false;
+    if(n > 0) cfg.per[g] = n; else delete cfg.per[String(g)];
+    cfg.gpus = Object.keys(cfg.per).map(Number).sort((a, b) => a - b);
+    const vals = Object.values(cfg.per).map(Number).filter(x => x > 0);
+    cfg.workers = vals.length ? Math.max.apply(null, vals) : 1;
+  });
+}
 async function srvDrawerSave(){
   if(!SRV_DRW) return;
   const st = document.getElementById("srvDrvStatus");
   const btn = document.getElementById("srvDrvSave");
+  srvDrawerSyncInputs();
   const body = srvDrawerBody();
   const bad = srvDrawerValidate(body);
   if(bad){
