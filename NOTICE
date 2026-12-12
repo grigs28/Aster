@@ -1,5 +1,12 @@
 ImageHub
 
+2026-12-13  v0.39.49 网关透传安全加固（自动安全审查）：
+- 按角色授权：`api/load`、`api/unload`、LoRA 写操作要求 admin Key，
+  普通 Key 仅可 models/speak/voices/pronunciation/queue/status 与 LoRA 读取；
+- `/api/speak` 转发前校验 model 白名单与 text（非空、≤20000 字）；
+  `api/load`/`voices/design` 校验 model；`lora/preload` 校验 adapter_id；
+- 请求体硬上限 32MB（转发前按 Content-Length 和实际长度双重检查）；
+- 透传时剥离调用方 `X-Lora-Key` / `X-Principal`，避免借服务身份提权。
 2026-12-13  v0.39.48 修复 qwen3-tts 代理 worker 访问节点 BFF：
 - `qwen3_tts_proxy_worker` 的 preload/speak/clone/status 全部携带 X-Node-Token；
   修复 71 上 `/api/speak` 503（worker 调 BFF 被 401）；

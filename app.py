@@ -60,7 +60,7 @@ from starlette.concurrency import run_in_threadpool
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.39.48"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.39.49"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-12"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -9884,6 +9884,8 @@ _GW_PASSTHROUGH_PATHS = (
 )
 _GW_LEASE_PATHS = ("api/speak", "api/voices/clone", "api/voices/design",
                    "api/lora/preload", "api/load")
+_GW_ADMIN_PATHS = ("api/load", "api/unload")
+_GW_MAX_BODY = 32 * 1024 * 1024
 
 
 def _gw_path_allowed(path):
@@ -9894,14 +9896,60 @@ def _gw_path_allowed(path):
                for x in _GW_PASSTHROUGH_PATHS)
 
 
-def _gw_passthrough_auth(request):
-    """VoiceHub 使用 X-Api-Key；同时兼容 Bearer / ?apikey / 网页会话。"""
+def _gw_caller(request):
+    """返回调用者身份（name/role）。X-Api-Key / Bearer / ?apikey / 网页会话。"""
     xk = (request.headers.get("x-api-key") or "").strip()
-    if xk and _key_valid(xk)[0]:
-        return
-    if _tts_authed(request.query_params.get("apikey"), request):
-        return
+    if xk:
+        ok, info = _key_valid(xk)
+        if ok:
+            return info or {"name": "anonymous", "role": "user"}
+    q = (request.query_params.get("apikey") or "").strip()
+    if q:
+        ok, info = _key_valid(q)
+        if ok:
+            return info or {"name": "anonymous", "role": "user"}
+    u = _api_key_user(request)
+    if u:
+        return u
+    sess = request.session.get("user") or {}
+    if sess:
+        return {"name": sess.get("username") or sess.get("name") or "session",
+                "role": "admin" if sess.get("is_admin") else "user"}
     raise HTTPException(401, "需要 API Key")
+
+
+def _gw_requires_admin(method, p):
+    if p in _GW_ADMIN_PATHS:
+        return True
+    # LoRA 写操作在网关是 admin；GET 列表/状态只读
+    return p.startswith("api/lora") and method != "GET"
+
+
+def _gw_validate_body(p, body):
+    """与网关同名接口保持一致的入参校验，避免用管理员代发越权/超大请求。"""
+    if p not in ("api/speak", "api/voices/design", "api/load",
+                 "api/lora/preload"):
+        return
+    try:
+        d = json.loads(body.decode("utf-8") or "{}")
+    except Exception:
+        raise HTTPException(400, "请求体不是合法 JSON")
+    if not isinstance(d, dict):
+        raise HTTPException(400, "请求体必须是对象")
+    if p in ("api/speak", "api/voices/design", "api/load"):
+        model = str(d.get("model") or "").strip()
+        if model not in TTS_CFG_MODELS:
+            raise HTTPException(400, f"model 必须是 {list(TTS_CFG_MODELS)}")
+    if p == "api/speak":
+        text = d.get("text")
+        if not isinstance(text, str) or not text.strip():
+            raise HTTPException(400, "text 不能为空")
+        if len(text) > 20000:
+            raise HTTPException(400, "text 不能超过 20000 字")
+    if p == "api/lora/preload":
+        aid = str(d.get("adapter_id") or "")
+        if not aid or len(aid) > 64:
+            raise HTTPException(400, "adapter_id 必填且不超过 64 字符")
 
 
 @app.api_route("/api/tts/gw/{path:path}", methods=["GET", "POST", "DELETE"])
@@ -9911,11 +9959,24 @@ async def api_tts_gw(path: str, request: Request):
     只转发白名单路径与二进制响应；GPU 请求纳入 TTS 租约。调用方 ImageHub
     API Key 在这里校验后丢弃，改用网关服务 Key（节点网关不读中心 PG）。
     """
-    _gw_passthrough_auth(request)
+    caller = _gw_caller(request)
     if not _gw_path_allowed(path):
         raise HTTPException(404, "网关路径不在白名单")
-    body = await request.body()
     p = path.strip("/")
+    if _gw_requires_admin(request.method, p) \
+            and caller.get("role") != "admin":
+        raise HTTPException(403, "该网关操作需要管理员 Key")
+    try:
+        clen = int(request.headers.get("content-length") or 0)
+    except (TypeError, ValueError):
+        clen = 0
+    if clen > _GW_MAX_BODY:
+        raise HTTPException(413, "请求体过大")
+    body = await request.body()
+    if len(body) > _GW_MAX_BODY:
+        raise HTTPException(413, "请求体过大")
+    if request.method != "GET":
+        _gw_validate_body(p, body)
     need_lease = any(p == x or p.startswith(x) for x in _GW_LEASE_PATHS)
     lease = ""
     if need_lease:
@@ -9933,6 +9994,7 @@ async def api_tts_gw(path: str, request: Request):
             if k.lower() in ("host", "content-length", "connection",
                              "cookie", "authorization", "x-api-key",
                              "x-node-token", "x-agent-token",
+                             "x-lora-key", "x-principal",
                              "accept-encoding"):
                 continue
             headers[k] = v

@@ -1,4 +1,5 @@
 """网关透传 /api/tts/gw/* 测试（VoiceHub 接入 71）。"""
+import json
 import os
 import tempfile
 import time
@@ -17,6 +18,7 @@ import app as imagehub  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 KEY = "ih-test-voicehub-key"
+ADMIN_KEY = "ih-test-gateway-admin"
 
 
 class _Headers:
@@ -48,12 +50,18 @@ class TTSGatewayPassthroughTests(unittest.TestCase):
     def setUp(self):
         self.dir = os.environ["IMAGEHUB_DB"]
         conn = imagehub.db()
-        conn.execute("DELETE FROM api_keys WHERE key_hash=?",
-                     (imagehub._hash_key(KEY),))
+        conn.execute("DELETE FROM api_keys WHERE key_hash IN (?,?)",
+                     (imagehub._hash_key(KEY),
+                      imagehub._hash_key(ADMIN_KEY)))
         conn.execute(
             "INSERT INTO api_keys(name,key_hash,role,enabled,created) "
             "VALUES(?,?,?,?,?)",
             ("voicehub", imagehub._hash_key(KEY), "user", 1, time.time()))
+        conn.execute(
+            "INSERT INTO api_keys(name,key_hash,role,enabled,created) "
+            "VALUES(?,?,?,?,?)",
+            ("gw-admin", imagehub._hash_key(ADMIN_KEY), "admin", 1,
+             time.time()))
         conn.commit()
         conn.close()
         self.c = TestClient(imagehub.app)
@@ -97,14 +105,14 @@ class TTSGatewayPassthroughTests(unittest.TestCase):
             r = self.c.post("/api/tts/gw/api/speak?lane=0",
                             headers={"X-Api-Key": KEY,
                                      "Content-Type": "application/json"},
-                            content=b'{"model":"cosyvoice3"}')
+                            content=b'{"model":"cosyvoice3","text":"hi"}')
         self.assertEqual(r.status_code, 200)
         self.assertEqual(r.content, b"RIFF\x00wav-bytes")
         self.assertEqual(r.headers.get("x-audio-seconds"), "1.25")
         self.assertEqual(r.headers.get("x-rtf"), "0.3")
         self.assertTrue(seen["url"].endswith("/api/speak?lane=0"))
         self.assertEqual(seen["method"], "POST")
-        self.assertEqual(seen["body"], b'{"model":"cosyvoice3"}')
+        self.assertEqual(seen["body"], b'{"model":"cosyvoice3","text":"hi"}')
         self.assertEqual(seen["headers"].get("X-api-key", ""),
                          "gw-service-key")
         lacq.assert_called_once()
@@ -135,7 +143,8 @@ class TTSGatewayPassthroughTests(unittest.TestCase):
                                   return_value="1:1"), \
                 mock.patch.object(imagehub, "_tts_lease_put"):
             r = self.c.post("/api/tts/gw/api/speak",
-                            headers={"X-Api-Key": KEY}, content=b"{}")
+                            headers={"X-Api-Key": KEY},
+                            content=b'{"model":"cosyvoice3","text":"hi"}')
         self.assertEqual(r.status_code, 503)
 
     def test_forward_auth_accepts_x_api_key(self):
@@ -144,3 +153,57 @@ class TTSGatewayPassthroughTests(unittest.TestCase):
             session = {}
 
         self.assertTrue(imagehub._forward_auth_ok(Req(), b""))
+
+    def test_user_key_cannot_admin_load(self):
+        with mock.patch.object(imagehub._AGENT_OPENER, "open") as op:
+            r = self.c.post("/api/tts/gw/api/load",
+                            headers={"X-Api-Key": KEY},
+                            content=b'{"model":"qwen3-tts"}')
+        self.assertEqual(r.status_code, 403)
+        op.assert_not_called()
+
+    def test_admin_key_can_load(self):
+        with mock.patch.object(imagehub._AGENT_OPENER, "open",
+                               return_value=_Resp(b'{"ok":true}',
+                                                  [("Content-Type",
+                                                    "application/json")])), \
+                mock.patch.object(imagehub, "_tts_lease_acquire",
+                                  return_value="1:1"), \
+                mock.patch.object(imagehub, "_tts_lease_put"):
+            r = self.c.post("/api/tts/gw/api/load",
+                            headers={"X-Api-Key": ADMIN_KEY},
+                            content=b'{"model":"qwen3-tts"}')
+        self.assertEqual(r.status_code, 200)
+
+    def test_speak_body_validation(self):
+        for body in (b"{}", b'{"model":"nope","text":"hi"}',
+                     b'{"model":"qwen3-tts","text":""}'):
+            r = self.c.post("/api/tts/gw/api/speak",
+                            headers={"X-Api-Key": KEY}, content=body)
+            self.assertEqual(r.status_code, 400, body)
+        long_body = json.dumps(
+            {"model": "qwen3-tts", "text": "x" * 20001}).encode()
+        r = self.c.post("/api/tts/gw/api/speak",
+                        headers={"X-Api-Key": KEY}, content=long_body)
+        self.assertEqual(r.status_code, 400)
+
+    def test_lora_headers_stripped(self):
+        seen = {}
+
+        def fake_open(req, timeout=None):
+            seen["headers"] = dict(req.header_items())
+            return _Resp(b"{}", [("Content-Type", "application/json")])
+
+        with mock.patch.object(imagehub._AGENT_OPENER, "open",
+                               side_effect=fake_open), \
+                mock.patch.object(imagehub, "_tts_lease_acquire",
+                                  return_value="1:1"), \
+                mock.patch.object(imagehub, "_tts_lease_put"):
+            self.c.post("/api/tts/gw/api/speak",
+                        headers={"X-Api-Key": KEY,
+                                 "X-Lora-Key": "lora-secret",
+                                 "X-Principal": "service:voicehub"},
+                        content=b'{"model":"qwen3-tts","text":"hi"}')
+        low = {k.lower(): v for k, v in seen["headers"].items()}
+        self.assertNotIn("x-lora-key", low)
+        self.assertNotIn("x-principal", low)

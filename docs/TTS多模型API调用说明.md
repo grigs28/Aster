@@ -733,6 +733,11 @@ POST /api/tts/gw/api/lora/unload
 
 - 鉴权用 ImageHub API Key，放在 `X-Api-Key`（也兼容 `Authorization: Bearer`
   和 `?apikey=`）；中心先校验，71 BFF 再校验；
+- 按角色授权：`api/load`、`api/unload`、LoRA 写操作需要 **admin** Key；
+  普通 Key 只能 models/speak/voices/pronunciation/queue/status 及 LoRA 读取；
+- 入参校验：`/api/speak` 要求 `model` 在白名单、`text` 非空且 ≤20000 字；
+  `api/load`/`voices/design` 校验 `model`；`lora/preload` 校验 `adapter_id`；
+  请求体上限 32MB；调用方 `X-Lora-Key`/`X-Principal` 会被剥离；
 - BFF 校验后改用 `TTS_GATEWAY_KEY` 调本机网关，因为节点网关不读中心 PG；
 - 白名单之外返回 404；路径中的 `..`、`//`、`://` 一律拒绝；
 - `POST /api/speak`、`voices/*`、`lora/preload`、`/api/load` 会申请 TTS 租约，
