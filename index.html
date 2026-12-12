@@ -2560,7 +2560,13 @@ function srvDrawerOpen(s){
       }
       const w = Math.max(1, Number(cfg.workers) || 1);
       const per = {};
-      useG.forEach(g => { per[g] = w; });
+      useG.forEach(g => {
+        let n = w;
+        if(cfg.workers_map && cfg.workers_map[String(g)] !== undefined){
+          n = Math.max(0, Number(cfg.workers_map[String(g)]) || 0);
+        }
+        if(n > 0) per[g] = n;
+      });
       const needCards = (k === "IMG") ? (SRV_NEED[m] || useG.length || 1) : 1;
       models[k][m] = {
         gpus: useG,
@@ -2661,8 +2667,7 @@ function srvDrawerMergeEffective(d){
       const cfg = src[m];
       const prev = (SRV_DRW.models[k] || {})[m] || {workers: 1, concurrency: 1};
       if(!cfg || typeof cfg !== "object"){
-        SRV_DRW.models[k][m] = {gpus: [], workers: prev.workers,
-                                concurrency: prev.concurrency};
+        // 节点 effective 没有该模型：保持已有的本机默认值，不能清空
         return;
       }
       const gs = srvDrawerCfgGpus(cfg, pool);
