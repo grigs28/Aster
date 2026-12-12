@@ -57,7 +57,7 @@ from starlette.concurrency import run_in_threadpool
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.39.4"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.39.5"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-11"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -7575,7 +7575,7 @@ def _tts_audio_response(body):
 
 # ---- TTS 域租约（node 角色，经中心 /api/cluster/lease/*） ----
 _TTS_LEASE = {"id": "", "epoch": 0, "expires": 0.0, "users": 0,
-              "acquiring": False, "releasing": False}
+              "acquiring": False, "releasing": False, "release_token": ""}
 _TTS_LEASE_LOCK = threading.Lock()
 _TTS_LEASE_CV = threading.Condition(_TTS_LEASE_LOCK)
 _TTS_LEASE_THREAD = {"t": None}
@@ -7642,7 +7642,8 @@ def _tts_lease_keepalive():
                 with _TTS_LEASE_CV:
                     if _TTS_LEASE["id"] == lid:
                         _TTS_LEASE.update(id="", epoch=0, expires=0.0,
-                                          users=0, releasing=False)
+                                          users=0, releasing=False,
+                                          release_token="")
                         _TTS_LEASE_THREAD["t"] = None
                         _TTS_LEASE_CV.notify_all()
                 try:
@@ -7715,6 +7716,7 @@ def _tts_lease_acquire(wait_s=600):
         except Exception as e:
             logger.warning(f"TTS 租约申请失败: {str(e)[:160]}")
         token = ""
+        rel_token = ""
         with _TTS_LEASE_CV:
             _TTS_LEASE["acquiring"] = False
             if ok and not _TTS_LEASE.get("releasing"):
@@ -7727,10 +7729,12 @@ def _tts_lease_acquire(wait_s=600):
                 token = _tts_lease_token()
             else:
                 ok = False   # 释放进行中：不安装刚拿到的租约，退回并重试
+                rel_token = str(_TTS_LEASE.get("release_token") or "")
             _TTS_LEASE_CV.notify_all()
         if token:
             return token
-        if not ok and d.get("lease_id"):
+        granted = f"{d.get('lease_id')}:{int(d.get('epoch') or 0)}"
+        if not ok and d.get("lease_id") and granted != rel_token:
             try:
                 _center_lease_post(
                     "/api/cluster/lease/release",
@@ -7762,6 +7766,7 @@ def _tts_lease_put(token):
         if _TTS_LEASE["users"] > 0:
             return
         _TTS_LEASE["releasing"] = True
+        _TTS_LEASE["release_token"] = f"{lid}:{ep}"
         _TTS_LEASE_CV.notify_all()
     try:
         _tts_stop()
@@ -7774,11 +7779,13 @@ def _tts_lease_put(token):
     except Exception as e:
         logger.warning(f"TTS 租约释放失败（等 TTL 回收）: {str(e)[:160]}")
     with _TTS_LEASE_CV:
-        if (_TTS_LEASE["id"] == lid
-                and int(_TTS_LEASE["epoch"]) == ep):
-            _TTS_LEASE.update(id="", epoch=0, expires=0.0, users=0)
-        # 释放阶段总是结束（即使期间租约被替换），否则会永久挡住 acquire
-        _TTS_LEASE["releasing"] = False
+        # 只有本次释放仍是 releasing 的持有者才收尾；过期释放不能清掉新释放的保护
+        if _TTS_LEASE.get("release_token") == f"{lid}:{ep}":
+            if (_TTS_LEASE["id"] == lid
+                    and int(_TTS_LEASE["epoch"]) == ep):
+                _TTS_LEASE.update(id="", epoch=0, expires=0.0, users=0)
+            _TTS_LEASE["releasing"] = False
+            _TTS_LEASE["release_token"] = ""
         _TTS_LEASE_CV.notify_all()
 
 
