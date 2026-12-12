@@ -98,21 +98,30 @@ POST /api/tts/batch   {"items":[...],"apikey":"ih-..."}
 
 ## 1. 架构
 
+网关就是 **71（AI.02）上的 tts-multi 进程**，监听 `127.0.0.1:5576`（仅本机回环）。
+外部客户端不能直连 5576，必须走中心：
 
 ```
-客户端 → 网关 :5576
-            ├── qwen3-tts  worker :5940  (代理转发到 BFF 本地 Qwen3-TTS)
-            ├── cosyvoice3 worker :5580  (conda: cosyvoice)
-            ├── indextts2 worker :5650  (/opt/vLLM/indextts-test/.venv)
-            ├── indextts2-5 worker :5660  (同环境，indextts.infer_v2_5，0.8B bf16)
-            ├── breeze-tts worker :5680  (conda: qwen-tts，/opt/vLLM/breeze-tts，eager)
-            ├── fish-s2-pro worker :5690 (fish-speech .venv，官方 API server :5691)
-            ├── gpt-sovits worker :5700 (GPT-SoVITS .venv，官方 api_v2.py :5701)
-            ├── voxcpm2    worker :5740  (/opt/vLLM/VoxCPM2/.venv，48kHz，设计/克隆/风格)
-            ├── moss       worker :5720  (conda: moss-tts)
-            ├── moss-vg    worker :5800  (conda: moss-tts，文字描述设计音色)
-            ├── moss15     worker :5900  (转发 audio.cpp server :5901，Local v1.5 GGUF bf16)
-            └── moss15-8b  worker :5920  (转发 audio.cpp server :5921，8B GGUF q8_0)
+外部客户端（VoiceHub 等）
+  → https://192.168.0.50:8443/api/tts/gw/*     （中心，唯一对外入口）
+  → 71:5578 Agent /agent/proxy/5569            （Agent，跨机只有这个端口）
+  → 127.0.0.1:5569  71 BFF                     （鉴权 + TTS 租约）
+  → 127.0.0.1:5576  tts-multi 网关             （调度/加载/转发，仅 71 本机）
+        ├── qwen3-tts  worker :5940  (代理转发到 BFF 本地 Qwen3-TTS)
+        ├── cosyvoice3 worker :5580  (conda: cosyvoice)
+        ├── indextts2 worker :5650  (/opt/vLLM/indextts-test/.venv)
+        ├── indextts2-5 worker :5660  (同环境，indextts.infer_v2_5，0.8B bf16)
+        ├── breeze-tts worker :5680  (conda: qwen-tts，/opt/vLLM/breeze-tts，eager)
+        ├── fish-s2-pro worker :5690 (fish-speech .venv，官方 API server :5691)
+        ├── gpt-sovits worker :5700 (GPT-SoVITS .venv，官方 api_v2.py :5701)
+        ├── voxcpm2    worker :5740  (/opt/vLLM/VoxCPM2/.venv，48kHz，设计/克隆/风格)
+        ├── moss       worker :5720  (conda: moss-tts)
+        ├── moss-vg    worker :5800  (conda: moss-tts，文字描述设计音色)
+        ├── moss15     worker :5900  (转发 audio.cpp server :5901，Local v1.5 GGUF bf16)
+        └── moss15-8b  worker :5920  (转发 audio.cpp server :5921，8B GGUF q8_0)
+
+71 本机脚本/运维：
+  127.0.0.1:5576 直接调用（不经租约；需网关 Key）
 ```
 
 各模型依赖不同的 torch/运行时，各自跑在独立环境里；网关只做进程管理和转发。
