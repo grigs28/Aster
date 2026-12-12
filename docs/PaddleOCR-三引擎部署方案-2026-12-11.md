@@ -338,3 +338,15 @@ UI 的 `vl16` 是 HPS API：
   - v6 切到新容器（7861）后再把 `/ocr` 指向 7861 并纳入启停，停旧 5561；
   - 50 `local` GPU 账本按无卡修正（settings）；
   - VL 的 195 页上限/超时按 UI 文档配置（`max_num_input_imgs: null`）。
+
+
+## 十一、2026-12-12 定稿：PADDLEOCR 域边界与 MinerU 范围
+
+- **5562 纯转发、PaddleOCR 侧保活**：PADDLEOCR 域的租约与 VL/v6 生命周期由 PaddleOCR 侧
+  的域控制器负责；Aster 的 5562 只做转发与 health，不 acquire/release、不启停容器。
+  该形态与分析见 [PaddleOCR-UI接入要求](PaddleOCR-UI接入要求-2026-12-11.md) §十四、§十五。
+- **当前实现仍是过渡态**：5562 网关（0.3.x）仍在申请 PADDLEOCR 租约并按 ROUTES 启停 VL 容器；
+  在没有明确指令前不改，避免影响现有业务。
+- **MinerU 只保留结果展示**：不做 MinerU 的调度，也不做块级（元素级）联动；OCR 的调度
+  与生命周期仍按本文已有的 OCR 域规则执行。
+- 本次仅文档记录，未修改任何服务/容器/网关配置。
