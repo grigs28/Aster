@@ -2499,6 +2499,8 @@ const SRV_HIST = {
   edit:   {gpus: [0],    workers: 1, conc: 1},
   h3:     {gpus: [0],    workers: 1, conc: 1},
   h3t:    {gpus: [1],    workers: 1, conc: 1},
+  h3v:    {gpus: [1],    workers: 1, conc: 1},
+  h3ray:  {gpus: [0, 1], workers: 1, conc: 1},
 };
 const SRV_TIPS = {
   qwen: "Qwen-Image：中文/通用文生图，直连 diffusers。",
@@ -2854,7 +2856,7 @@ function srvDrawerRenderPane(){
     const concMax = (k === "IMG") ? 16 : 64;
     const needCards = Math.max(1, Number(cfg.cards) || (k === "IMG"
       ? (SRV_NEED[m] || used) : Math.max(1, used)));
-    const defConc = (k === "IMG")
+    const defConc = (k === "IMG" || k === "VID")
       ? Math.max(1, Math.floor(sum / Math.max(1, needCards)))
       : Math.max(1, sum);
     const conc = `<span class="sub" title="自动计算：${k === "IMG"
@@ -2904,6 +2906,7 @@ function srvDrawerGpuNum(inp){
   n = Math.min(max, n);
   cfg.per = cfg.per || {};
   cfg.synthetic = false;
+  if(m === "h3v" && n > 0) cfg.per = {};   // Tela 只能一张卡
   if(n > 0) cfg.per[g] = n; else delete cfg.per[String(g)];
   cfg.gpus = Object.keys(cfg.per).map(Number).sort((a, b) => a - b);
   const vals = Object.values(cfg.per).map(Number).filter(x => x > 0);
@@ -2928,7 +2931,8 @@ function srvDrawerCards(inp){
   let n = parseInt(inp.value || "1", 10);
   if(isNaN(n)) n = 1;
   cfg.synthetic = false;
-  cfg.cards = Math.max(1, Math.min(16, n));
+  const fixed = (m === "h3v") ? 1 : (m === "h3ray") ? 2 : 0;
+  cfg.cards = fixed || Math.max(1, Math.min(16, n));
   if(k === "IMG"){
     const sum = Object.values(cfg.per || {}).reduce((a, b) => a + Number(b || 0), 0);
     cfg.concurrency = Math.max(1, Math.floor(sum / Math.max(1, cfg.cards)));
@@ -2983,7 +2987,7 @@ function srvDrawerBody(){
                      cards: Math.max(1, Math.min(16, Number(cfg.cards) || 1))};
         const cards = Math.max(1, Number(cfg.cards) || 1);
         const sumW = vals.reduce((a, b) => a + b, 0);
-        row.concurrency = (k === "IMG")
+        row.concurrency = (k === "IMG" || k === "VID")
           ? Math.max(1, Math.min(16, Math.floor(sumW / cards)))
           : Math.max(1, Math.min(64, sumW));
         models[m] = row;
@@ -3024,9 +3028,9 @@ function srvDrawerValidate(body){
     if(!item || !item.models) continue;
     if(k === "VID"){
       if(item.models.h3v && item.models.h3v.gpus.length !== 1)
-        return "VID h3v（Tela）必须正好选择 1 张 GPU";
+        return "VID h3v（Tela）必须正好选择 1 张 GPU（当前 " + item.models.h3v.gpus.length + " 张）";
       if(item.models.h3ray && item.models.h3ray.gpus.length !== 2)
-        return "VID h3ray（Raylight）必须正好选择 2 张 GPU";
+        return "VID h3ray（Raylight）必须正好选择 2 张 GPU（当前 " + item.models.h3ray.gpus.length + " 张）";
     }
     if(k === "TTS"){
       if(!Object.keys(item.models).length)
