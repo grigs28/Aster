@@ -57,7 +57,7 @@ from starlette.concurrency import run_in_threadpool
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.39.2"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.39.3"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-11"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -423,12 +423,12 @@ def _clocks_set(on):
 
 _settings = _load_settings()
 
-_gpu_idx_cache = {"t": 0.0, "idx": [0, 1]}
+_gpu_idx_cache = {"t": 0.0, "idx": []}
 _gpu_idx_lock = threading.Lock()
 
 
 def _gpu_indices():
-    """探测本机 GPU 编号；失败时退回 [0,1]。缓存 60s，单飞刷新。"""
+    """探测本机 GPU 编号；无 GPU/探测失败返回空列表。缓存 60s，单飞刷新。"""
     now = time.time()
     with _gpu_idx_lock:
         if now - _gpu_idx_cache["t"] < 60 and _gpu_idx_cache["idx"]:
@@ -445,7 +445,7 @@ def _gpu_indices():
                 return idx
         except Exception:
             pass
-        return list(_gpu_idx_cache["idx"] or [0, 1])
+        return list(_gpu_idx_cache["idx"])
 
 
 def _clean_tts_gpu_workers(raw):

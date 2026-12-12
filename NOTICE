@@ -1,5 +1,8 @@
 ImageHub
 
+2026-12-12  v0.39.3 GPU 账本修正：
+- `_gpu_indices` 探测失败不再回退 [0,1]，返回空列表；中心 50 本机无卡时
+  `local` 的 managed_gpus 为空，不再虚报 GPU。
 2026-12-12  v0.39.2 TTS 租约引用计数修正（审查反馈）：
 - acquire 返回租约 token（id:epoch），put 只有 token 匹配当前租约才减引用，
   撤销后旧请求的 put 不会误减新租约；
