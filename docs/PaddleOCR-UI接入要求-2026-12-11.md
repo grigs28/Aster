@@ -207,8 +207,8 @@ UI 5562 请求 → 我们的网关
 
 1. **VL 接口兼容性**：UI 的 `/layout-parsing` 是 HPS 形态；PaddleX VL 后端是否接受，
    必须先 PoC；不兼容则由网关翻译，**不能假设 UI 只改地址就一定能用**。
-2. **跨机租约**：我们的网关在 71、中心在 50，需要 `srv-71` 的跨机租约和 server token；
-   当前文档写的是“跨机租约未启用”。
+2. **跨机租约（已解决）**：网关在 71、中心在 50；`/api/cluster/lease/*` 已启用，X-Agent-Token 映射
+   server_id（71 = `srv-d314847b`），PADDLEOCR 租约已上线。
 3. **17G 加载时间**：VL 加载/卸载几十秒，`queue_timeout`、上传超时、轮询超时要对齐。
 4. **网关 owner / SPOF**：0 GPU 网关是新服务，谁部署、谁重启、挂了怎么办。
 5. **`ppocrv6_service_url` 配置方式**：现在只在 `.env`，不在管理面板；切换要改 `.env`
@@ -419,7 +419,7 @@ OCR_VL_VERSION=PaddleOCR-VL-1.8-0.9B
 ### 13.5 Aster 已完成（2026-12-12 02:10）
 
 - 中心 0.37.0：新增 `PADDLEOCR` 域与节点租约；71 Agent 服务清单含 VL/v6 容器；
-- 5562 网关（ocr_gateway 0.3.0）已上线：
+- 5562 网关（ocr_gateway 0.3.2）已上线：
   - `/layout-parsing` → VL 7862（容器 `paddle-vlm-server` + `paddle-vl18`，health 7862+8118）
   - `/ocr` → PP-OCRv6 5561（过渡期常驻）
   - `/health`

@@ -11,7 +11,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## 项目概览
 
-ImageHub（版本号见 `app.py` 的 `APP_VERSION`，当前 0.30.1（版本规则：主.次.修订，每段 0–99；0.99.99→1.0.0））是一个单进程 FastAPI BFF + 单文件前端的统一文生图/图片编辑/TTS 平台：
+ImageHub（版本号见 `app.py` 的 `APP_VERSION`，当前 0.37.0（版本规则：主.次.修订，每段 0–99；0.99.99→1.0.0））是一个单进程 FastAPI BFF + 单文件前端的统一文生图/图片编辑/TTS 平台：
 
 - 对外提供 OpenAI 兼容接口（`POST /v1/images/generations`、`POST /v1/audio/speech`）与设计类接口（`/v1/design/*`）
 - 内部统一调度 4 个基础图像模型（`h3` / `qwen` / `zimage` / `moss`）和图片编辑模型（`edit`）
@@ -49,7 +49,7 @@ systemctl restart imagehub          # BFF :5569
 systemctl status comfyui-h3         # ComfyUI 由 BFF 在需要时 systemctl start
 ```
 
-### 验证（仓库无自动化测试）
+### 验证（测试在 `tests/`，可用 pytest）
 
 ```bash
 python -m py_compile app.py services/*.py tools/*.py   # 最低限度语法检查
@@ -70,12 +70,12 @@ python tools/full_stress.py ih-...                     # 全功能组合压测�
 
 ### 代码结构
 
-- `app.py`：约 2400 行的单体 BFF，包含模型/服务注册表、调度、直连服务生命周期、ComfyUI 工作流、全部路由、鉴权、SQLite、设计接口、异步队列、压力测试
+- `app.py`：约 9600 行的单体 BFF，包含模型/服务注册表、调度、直连服务生命周期、ComfyUI 工作流、全部路由、鉴权、SQLite、设计接口、异步队列、压力测试
 - `queue_sched.py`：请求入队调度器（严格优先、当前目标可插队、按等待人数选下一个目标、防抖/超时/全局上限）；`app.py` 在 `run_model`、设计、编辑、TTS 入口调用它
 - `index.html`：无构建步骤的单页前端，由 `GET /` 直接读取并注入用户信息；页面分「编辑比较 / 设计 / 图库 / API / 管理」，状态存 `localStorage`
 - `services/*.py`：每个模型的独立 OpenAI 兼容 FastAPI 服务，由 `app.py` 以子进程方式启动/停止
 - `run.py`：uvicorn 包装器 + aiops 进程注册
-- `ocr_gateway.py`：OCR 域网关（0.1.0，纯标准库）：对外 5555，先向中心申请租约，经本机 Agent `ocr.load` 后转发 MinerU；空闲 unload + release；`local` 模式仅转发
+- `ocr_gateway.py`：OCR 域网关（0.3.2，纯标准库）：两个实例——5555 MinerU（OCR 租约）、5562 PaddleOCR（PADDLEOCR 租约，`/layout-parsing`→VL、`/ocr`→v6）；按需加载/起容器、空闲释放；错误前 drain 请求体；引擎不可达自动释放僵尸租约
 - `tools/full_stress.py`：真实接口组合压测脚本
 
 ### 进程与端口
@@ -168,13 +168,13 @@ HTTPS：`tlsutil.build_uvicorn_cmd()` 只在证书和私钥都存在时追加 `-
 - **跨机只走 Agent 一个端口**：节点对中心只开放 Agent（默认 5578），IMG/VID/TTS/ASR/Tela/Raylight/ComfyUI 保持 127.0.0.1，由 Agent `/agent/proxy/<port>/...` 反代；不要为跨机逐个开放 5560~5577、5572~5575、8190 等端口。**任务只能转发到节点的域 API，不能经代理直调模型服务端口**（否则调度留在中心）；“70 只有 Agent”= 无中心/BFF/Web，保留 Agent + 域服务 + 模型服务。
 - **默认后端以代码为准**：`_DEF_SETTINGS["backend"] = "direct"`。README 个别段落写「默认 comfyui」属于旧口径
 - **GPU 归属**：3.6 vLLM 使用宿主机 GPU2/3；图像服务通过 `CUDA_VISIBLE_DEVICES=0,1` 只看到 GPU0/1。`/api/gpu` 上报宿主机全部 GPU0/1/2/3
-- **3090（sm_86）不支持 convrot 量化**（int8_convrot/w4a8），会触发 CUDA illegal memory access；只能用 GGUF/bf16
+- **3090（sm_86）对 convrot 量化因模型/算子而异**：部分 int8_convrot/w4a8 会触发 CUDA illegal memory access（已知 int8 convrot 3.5G、Nemotron W4A8 可用），必须逐个实测；不确定时用 GGUF/bf16
 - `qwen` 的 1536/2048 依赖 VAE tiling（服务默认 `QIMAGE_VAE_TILING=1`），否则 VAE 解码 OOM
 - 所有模型单边上限 2048，超限由服务端显式返回 400
 - 新增模型需要：`SERVICES` 增加服务定义 → `MODELS` 注册 →（ComfyUI 路径）写 `wf_*` 并加入 `WF_BUILDERS` / `MODEL_WORKFLOWS` → OpenAI 别名加入 `MODEL_ALIASES`；权重按 `needs` 路径准备
 - ComfyUI 节点图（`wf_h3/wf_qwen/wf_zimage/wf_moss/wf_qwen_edit/wf_qwen_cn`）是手写扁平化节点，节点 id 互相引用，改动时先对照 `/opt/ComfyUI` 实际加载器参数
 - 前端没有构建链，直接改 `index.html`；`GET /` 已设置 `no-store`，浏览器仍可能缓存，调试时强制刷新
-- 仓库没有 lint/format/测试配置，不要臆造 `pytest`/`ruff` 命令
+- 仓库有 `tests/`（pytest），但没有 lint/format 配置；不要臆造 `ruff` 命令
 
 ## 文档地图
 

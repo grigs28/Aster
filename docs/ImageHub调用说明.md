@@ -1,9 +1,9 @@
 # ImageHub 调用说明
 
-> **Web 入口（2026-12-11 起）**：**https://192.168.0.50:8443**（50 nginx 反代到后端 70:5569，SSO 回调已指向 50）。
+> **Web/API 入口（2026-12-11 起）**：**https://192.168.0.50:8443**（50 nginx → 中心 127.0.0.1:5569 → 按域转发节点；SSO 回调指向 50）。外部调用统一用这个地址。
 > 50 使用 TProxy Root CA 签发的证书（SAN=IP:192.168.0.50），装过 TProxy 根 CA 的机器不会报证书错误；
 > 接口调用也可继续直连后端。
-> 服务地址（后端）：**https://192.168.0.70:5569**
+> 节点内部地址（仅运维/排障直连）：`https://192.168.0.70:5569`，外部调用不要用。
 > 证书：**50 入口**使用 TProxy Root CA 签发的证书（点右上角「证书」下载 `tproxy-ca.crt`）；
 > **70 后端直连**使用自签证书 `/etc/imagehub/tls/imagehub.crt`。下面的 curl 示例省略了 `--cacert`，按入口补上对应证书；TTS 接口见第九节。
 > 本文档可下载：`GET /api/docs`，或 API 页右上角「下载 API 说明」。
@@ -57,7 +57,7 @@
 ### curl
 
 ```bash
-curl -X POST https://192.168.0.70:5569/v1/images/generations \
+curl -X POST https://192.168.0.50:8443/v1/images/generations \
   -H "Content-Type: application/json" \
   -d '{
     "model": "h3",
@@ -79,8 +79,8 @@ curl -X POST https://192.168.0.70:5569/v1/images/generations \
 }
 ```
 
-- `response_format`: `url`（返回相对路径，拼 `https://192.168.0.70:5569` 访问）或 `b64_json`（base64）
-- 完整图片地址：`https://192.168.0.70:5569/image/hub_h3_00001_.png`
+- `response_format`: `url`（返回相对路径，拼 `https://192.168.0.50:8443` 访问）或 `b64_json`（base64）
+- 完整图片地址：`https://192.168.0.50:8443/image/hub_h3_00001_.png`
 
 ### Python（OpenAI SDK）
 
@@ -88,7 +88,7 @@ curl -X POST https://192.168.0.70:5569/v1/images/generations \
 from openai import OpenAI
 import base64
 
-client = OpenAI(base_url="https://192.168.0.70:5569/v1", api_key="none")
+client = OpenAI(base_url="https://192.168.0.50:8443/v1", api_key="none")
 
 r = client.images.generate(
     model="qwen",                  # h3 / qwen / zimage / moss
@@ -104,7 +104,7 @@ open("out.png", "wb").write(img)
 
 ```python
 import requests, base64
-r = requests.post("https://192.168.0.70:5569/v1/images/generations", json={
+r = requests.post("https://192.168.0.50:8443/v1/images/generations", json={
     "model": "zimage",
     "prompt": "cyberpunk city at night",
     "size": "1024x1024",
@@ -126,7 +126,7 @@ print("耗时", d.get("duration_s"), "秒")
 | `size` | `宽x高` | 单边 ≤2048（服务端校验） |
 
 ```bash
-curl -X POST https://192.168.0.70:5569/v1/images/generations \
+curl -X POST https://192.168.0.50:8443/v1/images/generations \
   -H "Content-Type: application/json" \
   -d '{"model":"qwen","prompt":"赛博朋克城市夜景","size":"1024x1024",
        "seed":42,"backend":"direct","apikey":"<你的KEY>","response_format":"url"}'
@@ -151,7 +151,7 @@ curl -X POST https://192.168.0.70:5569/v1/images/generations \
 
 ```bash
 # 只用已加载的模型，绝不触发加载（适合低延迟场景）
-curl -X POST https://192.168.0.70:5569/v1/images/generations \
+curl -X POST https://192.168.0.50:8443/v1/images/generations \
   -H "Content-Type: application/json" \
   -d '{"model":"auto","only_loaded":true,"prompt":"a cat","response_format":"url"}'
 ```
@@ -167,19 +167,19 @@ curl -X POST https://192.168.0.70:5569/v1/images/generations \
 ### 查看模型列表
 
 ```bash
-curl https://192.168.0.70:5569/v1/models
+curl https://192.168.0.50:8443/v1/models
 ```
 
 ## 三、多模型对比
 
 ```bash
-curl -X POST https://192.168.0.70:5569/api/compare \
+curl -X POST https://192.168.0.50:8443/api/compare \
   -H "Content-Type: application/json" \
   -d '{"prompt":"赛博朋克城市夜景","models":["h3","qwen","zimage","moss"],"seed":42}'
 # → {"job_id":"xxx"}
 # flux2klein / nemotron 也可以放进 models（仅 ComfyUI；首次加载较久）
 
-curl https://192.168.0.70:5569/api/jobs/xxx
+curl https://192.168.0.50:8443/api/jobs/xxx
 ```
 
 返回的 `results` 数组按模型顺序给出 `status/duration/image`。
@@ -189,7 +189,7 @@ curl https://192.168.0.70:5569/api/jobs/xxx
 ## 四、图片编辑（Qwen-Image-Edit-2511）
 
 ```bash
-curl -X POST https://192.168.0.70:5569/api/edit \
+curl -X POST https://192.168.0.50:8443/api/edit \
   -H "Content-Type: application/json" \
   -d '{
     "prompt": "把背景换成夜晚的赛博朋克街道",
@@ -206,11 +206,11 @@ curl -X POST https://192.168.0.70:5569/api/edit \
 
 ```bash
 # 预热（提前加载，避免首个请求等待）
-curl -X POST https://192.168.0.70:5569/api/launch -d '{"model":"h3"}' \
+curl -X POST https://192.168.0.50:8443/api/launch -d '{"model":"h3"}' \
   -H "Content-Type: application/json"
 
 # 状态
-curl https://192.168.0.70:5569/api/status
+curl https://192.168.0.50:8443/api/status
 # {"loaded":"h3","active":0,"switching":false}
 ```
 
@@ -329,7 +329,7 @@ TTS 有两层入口：ImageHub 的本地 Qwen3-TTS 服务（内部 `127.0.0.1:55
 ### POST /v1/audio/speech（OpenAI 兼容，CustomVoice）
 
 ```bash
-curl --cacert imagehub.crt -X POST https://192.168.0.70:5569/v1/audio/speech \
+curl --cacert imagehub.crt -X POST https://192.168.0.50:8443/v1/audio/speech \
   -H "Content-Type: application/json" \
   -d '{"input":"你好，欢迎使用 ImageHub。","voice":"Vivian","language":"Chinese","response_format":"wav","apikey":"ih-..."}' \
   -o out.wav
@@ -348,7 +348,7 @@ curl --cacert imagehub.crt -X POST https://192.168.0.70:5569/v1/audio/speech \
 ### POST /v1/audio/transcriptions（OpenAI 兼容，ASR）
 
 ```bash
-curl --cacert imagehub.crt -X POST https://192.168.0.70:5569/v1/audio/transcriptions \
+curl --cacert imagehub.crt -X POST https://192.168.0.50:8443/v1/audio/transcriptions \
   -F "apikey=ih-..." \
   -F "model=qwen3-asr-1.7b" \
   -F "language=Chinese" \
@@ -397,7 +397,7 @@ SenseVoice 额外返回 `emotion` / `events`；详见 `docs/ASR接入与实测-2
 适合一次提交一章的多个分段；服务端按 variant/speaker/voice 分组，按 `max_batch_tokens` 动态分 batch，2 个 worker 并行，返回 `manifest.json` + `audio/*.wav`。
 
 ```bash
-curl --cacert imagehub.crt -X POST https://192.168.0.70:5569/api/tts/batch \
+curl --cacert imagehub.crt -X POST https://192.168.0.50:8443/api/tts/batch \
   -H "Content-Type: application/json" \
   -d '{
     "apikey":"ih-...",
@@ -418,17 +418,17 @@ curl --cacert imagehub.crt -X POST https://192.168.0.70:5569/api/tts/batch \
 
 ```bash
 # 注册：上传参考音频（≤60s/≤20MB），返回 voice_id
-curl --cacert imagehub.crt -X POST https://192.168.0.70:5569/api/tts/voices/clone \
+curl --cacert imagehub.crt -X POST https://192.168.0.50:8443/api/tts/voices/clone \
   -F "apikey=ih-..." -F "name=旁白参考" -F "ref_text=参考音频里说的内容" \
   -F "ref_audio=@ref.wav"
 
 # 列表 / 试听 / 删除
-curl --cacert imagehub.crt "https://192.168.0.70:5569/api/tts/clone_voices?apikey=ih-..."
-curl --cacert imagehub.crt "https://192.168.0.70:5569/api/tts/clone_voices/v_xxx/audio?apikey=ih-..." -o ref.wav
-curl --cacert imagehub.crt -X DELETE "https://192.168.0.70:5569/api/tts/clone_voices/v_xxx?apikey=ih-..."
+curl --cacert imagehub.crt "https://192.168.0.50:8443/api/tts/clone_voices?apikey=ih-..."
+curl --cacert imagehub.crt "https://192.168.0.50:8443/api/tts/clone_voices/v_xxx/audio?apikey=ih-..." -o ref.wav
+curl --cacert imagehub.crt -X DELETE "https://192.168.0.50:8443/api/tts/clone_voices/v_xxx?apikey=ih-..."
 
 # Design 一次 → 存为 Clone 音色，避免跨 lane 漂移
-curl --cacert imagehub.crt -X POST https://192.168.0.70:5569/api/tts/voices/design \
+curl --cacert imagehub.crt -X POST https://192.168.0.50:8443/api/tts/voices/design \
   -H "Content-Type: application/json" \
   -d '{"apikey":"ih-...","model":"breeze-tts","description":"年轻女声，清亮，平静叙述","sample_text":"这是设计音色的参考文本。","name":"旁白"}'
 
@@ -440,7 +440,7 @@ curl --cacert imagehub.crt -X POST https://192.168.0.70:5569/api/tts/voices/desi
 ### POST /api/tts/clone（声音克隆，multipart）
 
 ```bash
-curl --cacert imagehub.crt -X POST https://192.168.0.70:5569/api/tts/clone \
+curl --cacert imagehub.crt -X POST https://192.168.0.50:8443/api/tts/clone \
   -F "apikey=ih-..." \
   -F "text=你好，这是克隆测试" -F "language=Chinese" \
   -F "ref_text=参考音频里说的内容" -F "ref_audio=@ref.wav" \
@@ -453,19 +453,19 @@ curl --cacert imagehub.crt -X POST https://192.168.0.70:5569/api/tts/clone \
 
 ```bash
 # 全部音色 + 每个音色支持的模型
-curl --cacert imagehub.crt "https://192.168.0.70:5569/api/tts/voice_library?apikey=ih-..."
+curl --cacert imagehub.crt "https://192.168.0.50:8443/api/tts/voice_library?apikey=ih-..."
 # models[] 带 capabilities {preset:[speaker...], clone, design}；voices[].models 为可用模型
 
 # 整组合成：勾选的「音色 × 模型」各合成一条，同批结果共用一个 grp
-curl --cacert imagehub.crt -X POST https://192.168.0.70:5569/api/tts/synth_group \
+curl --cacert imagehub.crt -X POST https://192.168.0.50:8443/api/tts/synth_group \
   -H "Content-Type: application/json" \
   -d '{"text":"你好，语音库测试。","language":"Auto",
        "items":[{"model":"qwen3-tts","kind":"preset","speaker":"Vivian"},
                 {"model":"qwen3-tts","kind":"clone","voice_id":"v_..."}]}'
 
 # 最近批次 / 按批次查记录
-curl --cacert imagehub.crt "https://192.168.0.70:5569/api/tts/groups?limit=50&apikey=ih-..."
-curl --cacert imagehub.crt "https://192.168.0.70:5569/api/tts/history?grp=abc123&apikey=ih-..."
+curl --cacert imagehub.crt "https://192.168.0.50:8443/api/tts/groups?limit=50&apikey=ih-..."
+curl --cacert imagehub.crt "https://192.168.0.50:8443/api/tts/history?grp=abc123&apikey=ih-..."
 ```
 
 记录新增字段：`model`（合成模型）、`grp`（生成批次）、`voice`（音色标签）。
@@ -476,7 +476,7 @@ curl --cacert imagehub.crt "https://192.168.0.70:5569/api/tts/history?grp=abc123
 
 ```bash
 # 方式一：ImageHub OpenAI 兼容接口
-curl --cacert imagehub.crt -X POST https://192.168.0.70:5569/v1/audio/speech \
+curl --cacert imagehub.crt -X POST https://192.168.0.50:8443/v1/audio/speech \
   -H "Content-Type: application/json" \
   -d '{"input":"你好，这是预置音色。","voice":"Vivian","language":"Chinese","response_format":"wav","apikey":"ih-..."}' \
   -o preset.wav
@@ -494,12 +494,12 @@ curl -H "X-Api-Key: ih-..." -X POST http://192.168.0.70:5576/api/speak \
 
 ```bash
 # 1) 注册参考音频（BFF 本地音色库）
-curl --cacert imagehub.crt -X POST https://192.168.0.70:5569/api/tts/voices/clone \
+curl --cacert imagehub.crt -X POST https://192.168.0.50:8443/api/tts/voices/clone \
   -F apikey=ih-... -F name=旁白 -F ref_text='参考音频里说的内容' -F ref_audio=@ref.wav
 # => {"ok":true,"id":"v_...", ...}
 
 # 2) 用 voice_id 合成（同步返回 WAV）
-curl --cacert imagehub.crt -X POST https://192.168.0.70:5569/api/tts/synth_job \
+curl --cacert imagehub.crt -X POST https://192.168.0.50:8443/api/tts/synth_job \
   -H "Content-Type: application/json" \
   -d '{"text":"你好，这是克隆音色。","language":"Auto",
        "items":[{"model":"cosyvoice3","kind":"clone","voice_id":"v_..."}]}'
@@ -528,21 +528,21 @@ curl -H "X-Api-Key: ih-..." -X POST http://192.168.0.70:5576/api/speak \
 ```bash
 # 列表
 curl --cacert imagehub.crt \
-  "https://192.168.0.70:5569/api/tts/history?limit=10&offset=0&apikey=ih-..."
+  "https://192.168.0.50:8443/api/tts/history?limit=10&offset=0&apikey=ih-..."
 
 # 播放/下载
 curl --cacert imagehub.crt \
-  "https://192.168.0.70:5569/api/tts/audio/tts_xxx.wav?apikey=ih-..." -o out.wav
+  "https://192.168.0.50:8443/api/tts/audio/tts_xxx.wav?apikey=ih-..." -o out.wav
 
 # 删除单条 / 批量删除 / 打包下载
 curl --cacert imagehub.crt -X DELETE \
-  "https://192.168.0.70:5569/api/tts/history/记录ID?apikey=ih-..."
+  "https://192.168.0.50:8443/api/tts/history/记录ID?apikey=ih-..."
 curl --cacert imagehub.crt -X POST -H "Content-Type: application/json" \
   -d '{"ids":["id1","id2"],"apikey":"ih-..."}' \
-  https://192.168.0.70:5569/api/tts/history/batch-delete
+  https://192.168.0.50:8443/api/tts/history/batch-delete
 curl --cacert imagehub.crt -X POST -H "Content-Type: application/json" \
   -d '{"ids":["id1","id2"],"apikey":"ih-..."}' \
-  https://192.168.0.70:5569/api/tts/history/batch-download -o tts.zip
+  https://192.168.0.50:8443/api/tts/history/batch-download -o tts.zip
 ```
 
 记录字段：`id`、`created`、`variant`、`text`、`language`、`speaker`、`instruct`、`file`、`duration`（音频时长）、`elapsed`（生成用时）、`size`。

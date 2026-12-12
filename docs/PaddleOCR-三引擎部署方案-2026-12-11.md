@@ -1,4 +1,4 @@
-# PaddleOCR（VL 1.6 / PP-OCRv6）部署与调度方案
+# PaddleOCR（VL 1.8 / PP-OCRv6）部署与调度方案
 
 日期：2026-12-11（2026-12-12 修订）  
 状态：**已实施（2026-12-12）：5562 PaddleOCR 网关上线**；剩余见文末“实施记录”  
@@ -23,7 +23,7 @@
 
 ### 08（UI，只连本机后端）
 
-- UI 1.3.0，引擎：`mineru`（默认）、`vl16`（PaddleOCR-VL 1.6）、`ppocrv6`；
+- UI 1.3.9，引擎：`mineru`（默认）、`vl16`（PaddleOCR-VL 1.6）、`ppocrv6`；
 - 生产 `.env` 实际地址：
 
   ```
@@ -55,7 +55,7 @@
 | PP-OCRv6（新） | `127.0.0.1:7861`（规划） | 容器内部 |
 | VL-1.6 | `127.0.0.1:7862`（规划） | 容器内部 |
 
-- 容器：`mineru-web:0.10.5-ocr-control`；Aster Agent 5578。
+- 容器：`mineru-web:1.0.0`（MinerU 4.4.4）；Aster Agent 0.7.2，5578。
 
 ### 08 → 71 的真实调用链
 
@@ -147,12 +147,12 @@ MinerU 17G + 我们 VL 17.5G = 34.5G > 24G
 
 ### 5.1 跨机租约
 
-我们的网关在 71，中心在 50，需要 `srv-71` 的跨机租约和 server token。调度总览当前写的是 `跨机租约 ❌ 未启用`；这是本方案的前置阻塞。
+我们的网关在 71，中心在 50。跨机租约**已启用**（`/api/cluster/lease/*`，X-Agent-Token 映射 server_id）；71 的实际 server id 是 **`srv-d314847b`**，PADDLEOCR 租约已上线。
 
 需要 Aster 提供：
 
 - 租约 API：`POST /api/cluster/acquire|release` 的远程鉴权方式；
-- `srv-71` 的 server token / Agent token 发放方式；
+- `srv-d314847b` 的 Agent token 由安装时下发并写入 `/etc/imagehub/agent.env`；
 - 我们的租约域名（例如 `PADDLEOCR`，或 OCR 分类下的子租约）。
 
 ### 5.2 VL 接口兼容性
@@ -237,7 +237,7 @@ UI 的 `vl16` 是 HPS API：
 
 ### 5.6 VL 部署路线
 
-本方案是 **PaddleX VL-1.6 on 71**（约 17G）。另有 **HPS VL-1.6 on .70 GPU0** 的旧计划（约 15.7G）。两者是不同运行时/API，需二选一：
+本方案是 **PaddleX VL-1.8 on 71**（约 6–7G）。另有 **HPS VL on .70 GPU0** 的旧计划。两者是不同运行时/API，需二选一：
 
 - 选 71 PaddleX：跟 MinerU 串行，走本方案；
 - 选 .70 HPS：UI 的 `ocr_service_url` 指回 .70:5564，本方案的 VL 部分不实施；但 .70 GPU0/1 是 Aster 受管池，需注册成域或移出。
@@ -299,7 +299,7 @@ UI 的 `vl16` 是 HPS API：
 - **VL 页数上限/超时**：默认可能只处理前 10/100 页；必须设 `max_num_input_imgs: null`。
   当前 HPS 超时 600s 可能先于 UI 超时，VL-1.8 要调大。
 - **VL API 兼容性未知**：PaddleX VL 与 UI 的 HPS `/layout-parsing` 可能不一致，必须先 PoC。
-- **跨机租约未启用**：网关拿不到租约则整个方案无法运行。
+- 跨机租约已启用（历史风险，已解决）。
 - **网关 SPOF**：0 GPU 网关挂了，VL/v6 都不可用。
 - **PaddleX 版本**：VL-1.6 需 PaddleOCR/PaddleX 3.6；PP-OCRv6 需 3.7+；镜像/模型要锁版本。
 - **旧 5561**：切换后必须停 `paddleocr-gpu`，否则绕过网关。
@@ -325,7 +325,7 @@ UI 的 `vl16` 是 HPS API：
 - 中心 **0.37.0**：新增 `PADDLEOCR` 域；节点租约接口支持 `PADDLEOCR`；
 - Agent 0.7.2 服务清单新增 `paddleocr-vl`（paddle-vl18）、`paddleocr-vlm`
   （paddle-vlm-server）、`ppocrv6`（paddleocr-gpu），可按白名单 docker start/stop；
-- 71 新增 `paddleocr-gateway.service`（ocr_gateway 0.3.0），监听 **5562**：
+- 71 新增 `paddleocr-gateway.service`（ocr_gateway 0.3.2），监听 **5562**：
   - `POST /layout-parsing` → `127.0.0.1:7862`（VL），容器 `paddle-vlm-server` + `paddle-vl18`，
     就绪要求 `7862/health` 与 `8118/health` 同时通过；
   - `POST /ocr` → `127.0.0.1:5561`（旧 v6，过渡期常驻，不随空闲停）；

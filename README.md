@@ -1,9 +1,9 @@
 # Aster（原 ImageHub）
 
-> Aster：中心调度 + 多机 Agent + IMG/VID/TTS/ASR 四域的统一内容平台（原 ImageHub）。
+> Aster：中心调度 + 多机 Agent + IMG/VID/TTS/ASR/OCR/PADDLEOCR 各域的统一内容平台（原 ImageHub）；域数量不固定。
 > 支持两条执行后端：**直连 diffusers 服务**（推荐）或 **ComfyUI**；ImageHub 负责后端切换、模型驻留调度、并发排队、历史记录与鉴权。
 
-![version](https://img.shields.io/badge/version-0.30.1-blue)
+![version](https://img.shields.io/badge/version-0.37.0-blue)
 
 ## 访问入口（2026-12-11 起）
 
@@ -329,7 +329,7 @@ VoxCPM2 LoRA：`/api/lora` 列表/上传/删除，`/api/speak` 传 `adapter_id`�
 - 单卡 worker 上限：Qwen3 4、Paraformer 16、SenseVoice 16、Whisper 10、Granite 4（实测值见接入文档）；
 - 对外接口：`POST /v1/audio/transcriptions`（OpenAI 兼容）；
 - 安装、API 与实测见 `docs/ASR接入与实测-2026-12-09.md`；
-- 调度层级与四域规则见 `docs/调度模型总览-2026-12-11.md` 与 `docs/多域调度规则-2026-12-10.md`。
+- 调度层级与各域规则见 `docs/调度模型总览-2026-12-11.md` 与 `docs/多域调度规则-2026-12-10.md`。
 
 ---
 
@@ -347,7 +347,7 @@ VoxCPM2 LoRA：`/api/lora` 列表/上传/删除，`/api/speak` 传 `adapter_id`�
 | 音频工具 | `ffmpeg`（参考音频转 24kHz 单声道 WAV） |
 | 证书 | 自签证书 `/etc/imagehub/tls/imagehub.crt|key`（HTTPS） |
 
-> ⚠️ **3090（sm_86）不支持 convrot 系列量化**（int8_convrot / w4a8），加载会触发 `CUDA illegal memory access`。请使用 **GGUF** 或 **bf16** 权重。
+> ⚠️ **3090（sm_86）对 convrot 系量化因模型/算子而异**：部分 int8_convrot / w4a8 权重加载会触发 `CUDA illegal memory access`，必须逐个实测；已知可用的有 int8 convrot 3.5G 版和 Nemotron W4A8。不确定时优先 **GGUF** 或 **bf16**。
 
 ---
 

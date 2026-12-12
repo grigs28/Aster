@@ -1,6 +1,6 @@
 ImageHub
 
-2026-12-12  v0.37.0 PADDLEOCR 域与网关支持（ocr_gateway 0.3.0）：
+2026-12-12  v0.37.0 PADDLEOCR 域与网关支持（ocr_gateway 0.3.2）：
 - 中心域列表新增 PADDLEOCR，节点租约接口可按 PADDLEOCR 申请/续期/释放；
 - 服务清单登记 paddleocr-vl（paddle-vl18）、paddleocr-vlm（paddle-vlm-server）、
   ppocrv6（paddleocr-gpu），Agent 可按白名单 docker start/stop；
