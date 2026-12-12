@@ -60,7 +60,7 @@ from starlette.concurrency import run_in_threadpool
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.39.16"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.39.17"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-12"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -572,8 +572,13 @@ def _clean_img_models(raw, allowed_gpus=None):
             except (TypeError, ValueError):
                 conc = 1
             conc = max(1, min(16, conc))
+            try:
+                cards = int((cfg or {}).get("cards") or len(gpus) or 1)
+            except (TypeError, ValueError):
+                cards = len(gpus) or 1
+            cards = max(1, min(16, cards))
             item = {"gpus": sorted(gpus), "workers": workers,
-                    "concurrency": conc}
+                    "cards": cards, "concurrency": conc}
             if per:
                 item["workers_map"] = {k: per[k] for k in sorted(per, key=int)}
             out[m] = item
@@ -639,11 +644,16 @@ def _clean_tts_models(raw, allowed_gpus=None, base=None):
             conc = max(0, min(64, conc))
             if per and conc <= 0:
                 conc = min(64, sum(per.values()))
+            try:
+                cards = int(cfg.get("cards") or 1)
+            except (TypeError, ValueError):
+                cards = 1
+            cards = max(1, min(16, cards))
             if not gpus or workers <= 0:
-                out[m] = {"gpus": [], "cards": 1, "workers": 0,
+                out[m] = {"gpus": [], "cards": cards, "workers": 0,
                           "concurrency": conc}
             else:
-                item = {"gpus": sorted(gpus), "cards": 1,
+                item = {"gpus": sorted(gpus), "cards": cards,
                         "workers": workers, "concurrency": conc}
                 if per:
                     item["workers_map"] = {
@@ -737,7 +747,12 @@ def _clean_asr_models(raw, allowed_gpus=None, base=None):
         conc = max(0, min(64, conc))
         if conc <= 0:
             conc = (sum(per.values()) if per else workers * len(gpus))
-        item = {"gpus": sorted(gpus), "cards": 1, "workers": workers,
+        try:
+            cards = int(cfg.get("cards") or 1)
+        except (TypeError, ValueError):
+            cards = 1
+        cards = max(1, min(16, cards))
+        item = {"gpus": sorted(gpus), "cards": cards, "workers": workers,
                 "concurrency": conc}
         if per:
             item["workers_map"] = {k: per[k] for k in sorted(per, key=int)}

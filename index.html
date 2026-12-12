@@ -2561,10 +2561,12 @@ function srvDrawerOpen(s){
       const w = Math.max(1, Number(cfg.workers) || 1);
       const per = {};
       useG.forEach(g => { per[g] = w; });
+      const needCards = (k === "IMG") ? (SRV_NEED[m] || useG.length || 1) : 1;
       models[k][m] = {
         gpus: useG,
         per,
         workers: w,
+        cards: Math.max(1, Math.min(16, Number(cfg.cards) || needCards)),
         concurrency: (k === "IMG")
           ? Math.max(1, Math.min(16, Number(cfg.concurrency) || w))
           : Math.max(1, Number(cfg.concurrency) || (w * Math.max(1, useG.length))),
@@ -2680,7 +2682,10 @@ function srvDrawerMergeEffective(d){
       const conc = (k === "TTS" || k === "ASR")
         ? Math.max(1, Math.min(64, Number(cfg.concurrency) || w))
         : Math.max(1, Math.min(16, Number(cfg.concurrency) || w));
-      SRV_DRW.models[k][m] = {gpus: gs, per, workers: w, concurrency: conc};
+      const needCards = (k === "IMG") ? (SRV_NEED[m] || gs.length || 1) : 1;
+      SRV_DRW.models[k][m] = {gpus: gs, per, workers: w,
+        cards: Math.max(1, Math.min(16, Number(cfg.cards) || needCards)),
+        concurrency: conc};
     });
     merged++;
   });
@@ -2830,7 +2835,8 @@ function srvDrawerRenderPane(){
     const sum = vals.reduce((a, b) => a + b, 0);
     const used = gpus.filter(g => (Number(per[g]) || 0) > 0).length;
     const concMax = (k === "IMG") ? 16 : 64;
-    const needCards = (k === "IMG") ? (SRV_NEED[m] || used) : Math.max(1, used);
+    const needCards = Math.max(1, Number(cfg.cards) || (k === "IMG"
+      ? (SRV_NEED[m] || used) : Math.max(1, used)));
     const defConc = (k === "IMG")
       ? Math.max(1, Math.floor(sum / Math.max(1, needCards)))
       : Math.max(1, sum);
@@ -2845,7 +2851,10 @@ function srvDrawerRenderPane(){
     return `<tr data-drvrow="${k}|${m}" class="${SRV_DRW.dirty[k] ? "srv-dirty" : ""}">
       <td style="padding:6px 10px"><b>${esc(m)}</b><div class="sub">每卡 worker ≤ ${max}</div></td>
       ${gcells}
-      <td style="text-align:center" title="模型需要 ${SRV_NEED[m] || used} 张卡；当前选 ${used} 张">${SRV_NEED[m] || used}</td>
+      <td style="text-align:center"><input type="number" min="1" max="16"
+        value="${needCards}" data-drvcards="${k}|${m}"
+        title="模型需要的卡数；当前选 ${used} 张"
+        style="width:64px" onchange="srvDrawerCards(this)"></td>
       <td style="text-align:center">${conc}</td>
       <td style="text-align:center"><input type="radio" name="drvFb_${k}" value="${esc(m)}"
         data-drvfb="${k}|${m}" ${fb === m ? "checked" : ""} onchange="srvDrawerFallback(this)"
@@ -2884,9 +2893,26 @@ function srvDrawerGpuNum(inp){
   if(k === "TTS" || k === "ASR"){
     cfg.concurrency = Math.max(1, vals.reduce((a, b) => a + b, 0));
   } else {
-    const cards = SRV_NEED[m] || cfg.gpus.length;
+    const cards = Math.max(1, Number(cfg.cards) || SRV_NEED[m] || cfg.gpus.length);
     const sumW = vals.reduce((a, b) => a + b, 0);
     cfg.concurrency = Math.max(1, Math.floor(sumW / Math.max(1, cards)));
+  }
+  SRV_DRW.dirty[k] = true;
+  srvDrawerTabs();
+  srvDrawerRenderPane();
+}
+function srvDrawerCards(inp){
+  if(!SRV_DRW) return;
+  const parts = (inp.dataset.drvcards || "").split("|");
+  const k = parts[0], m = parts[1];
+  const cfg = ((SRV_DRW.models[k] || {})[m]);
+  if(!cfg) return;
+  let n = parseInt(inp.value || "1", 10);
+  if(isNaN(n)) n = 1;
+  cfg.cards = Math.max(1, Math.min(16, n));
+  if(k === "IMG"){
+    const sum = Object.values(cfg.per || {}).reduce((a, b) => a + Number(b || 0), 0);
+    cfg.concurrency = Math.max(1, Math.floor(sum / Math.max(1, cfg.cards)));
   }
   SRV_DRW.dirty[k] = true;
   srvDrawerTabs();
@@ -2931,7 +2957,8 @@ function srvDrawerBody(){
         const vals = gpus.map(g => Math.max(1, Math.min(srvModelMax(k, m), Number(per[g]) || 1)));
         const wm = {};
         gpus.forEach((g, idx) => { wm[String(g)] = vals[idx]; });
-        const row = {gpus, workers: Math.max.apply(null, vals), workers_map: wm};
+        const row = {gpus, workers: Math.max.apply(null, vals), workers_map: wm,
+                     cards: Math.max(1, Math.min(16, Number(cfg.cards) || 1))};
         if(k === "IMG"){
           row.concurrency = Math.max(1, Math.min(16, Number(cfg.concurrency) || 1));
         } else if(k === "TTS" || k === "ASR"){
