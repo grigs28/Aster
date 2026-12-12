@@ -2489,6 +2489,8 @@ const SRV_PER_CARD_MAX = {
 const SRV_FALLBACK_KEY = {IMG: "img_fallback", TTS: "tts_fallback", ASR: "asr_fallback"};
 const SRV_DESIGN = new Set(["qwen3-tts", "cosyvoice3", "moss-vg", "breeze-tts", "voxcpm2"]);
 const SRV_COMFY_ONLY = new Set(["flux2klein", "nemotron"]);
+const SRV_NEED = {qwen: 2, zimage: 1, moss: 2, edit: 2, h3: 1, h3t: 1,
+                  h3v: 1, h3ray: 2};
 const SRV_TIPS = {
   qwen: "Qwen-Image：中文/通用文生图，直连 diffusers。",
   flux2klein: "FLUX.2 Klein 4B：ComfyUI-only，4 步蒸馏，速度最快，英文/写实强。",
@@ -2564,7 +2566,7 @@ function srvDrawerOpen(s){
         per,
         workers: w,
         concurrency: (k === "IMG")
-          ? Math.max(1, Math.min(16, Number(cfg.concurrency) || 1))
+          ? Math.max(1, Math.min(16, Number(cfg.concurrency) || w))
           : Math.max(1, Number(cfg.concurrency) || (w * Math.max(1, useG.length))),
       };
     });
@@ -2677,7 +2679,7 @@ function srvDrawerMergeEffective(d){
       });
       const conc = (k === "TTS" || k === "ASR")
         ? Math.max(1, Math.min(64, Number(cfg.concurrency) || w))
-        : Math.max(1, Math.min(16, Number(cfg.concurrency) || 1));
+        : Math.max(1, Math.min(16, Number(cfg.concurrency) || w));
       SRV_DRW.models[k][m] = {gpus: gs, per, workers: w, concurrency: conc};
     });
     merged++;
@@ -2828,8 +2830,12 @@ function srvDrawerRenderPane(){
     const sum = vals.reduce((a, b) => a + b, 0);
     const used = gpus.filter(g => (Number(per[g]) || 0) > 0).length;
     const concMax = (k === "IMG") ? 16 : 64;
+    const needCards = (k === "IMG") ? (SRV_NEED[m] || used) : Math.max(1, used);
+    const defConc = (k === "IMG")
+      ? Math.max(1, Math.floor(sum / Math.max(1, needCards)))
+      : Math.max(1, sum);
     const conc = `<input type="number" min="1" max="${concMax}"
-      value="${Math.max(1, Number(cfg.concurrency) || 1)}"
+      value="${Math.max(1, Number(cfg.concurrency) || defConc)}"
       data-drvconc="${k}|${m}" onchange="srvDrawerConc(this)"
       title="${k === "IMG" ? "并发实例数（双卡 split 不等于 2）" : "并发实例数"}">`;
     const design = (k === "TTS")
@@ -2839,7 +2845,7 @@ function srvDrawerRenderPane(){
     return `<tr data-drvrow="${k}|${m}" class="${SRV_DRW.dirty[k] ? "srv-dirty" : ""}">
       <td style="padding:6px 10px"><b>${esc(m)}</b><div class="sub">每卡 worker ≤ ${max}</div></td>
       ${gcells}
-      <td style="text-align:center" title="卡数 = 非 0 的 GPU 数">${used}</td>
+      <td style="text-align:center" title="模型需要 ${SRV_NEED[m] || used} 张卡；当前选 ${used} 张">${SRV_NEED[m] || used}</td>
       <td style="text-align:center">${conc}</td>
       <td style="text-align:center"><input type="radio" name="drvFb_${k}" value="${esc(m)}"
         data-drvfb="${k}|${m}" ${fb === m ? "checked" : ""} onchange="srvDrawerFallback(this)"
@@ -2877,8 +2883,10 @@ function srvDrawerGpuNum(inp){
   cfg.workers = vals.length ? Math.max.apply(null, vals) : 1;
   if(k === "TTS" || k === "ASR"){
     cfg.concurrency = Math.max(1, vals.reduce((a, b) => a + b, 0));
-  } else if(!(Number(cfg.concurrency) > 0)){
-    cfg.concurrency = 1;
+  } else {
+    const cards = SRV_NEED[m] || cfg.gpus.length;
+    const sumW = vals.reduce((a, b) => a + b, 0);
+    cfg.concurrency = Math.max(1, Math.floor(sumW / Math.max(1, cards)));
   }
   SRV_DRW.dirty[k] = true;
   srvDrawerTabs();
