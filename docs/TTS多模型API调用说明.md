@@ -20,8 +20,8 @@ X-Api-Key: ih-...
 
 - Key 在 ImageHub 管理页「API Key」生成或查看，必须 `enabled=1`；
 - 普通 Key 可以合成/克隆/设计/查询；`api/load`、`api/unload`、LoRA 写操作需要 admin Key；
-- 合成成功返回 `audio/wav` 二进制；失败返回 JSON `{"detail":"错误说明"}`，
-  HTTP 状态码 4xx/5xx。
+- 合成成功返回 `audio/wav` 二进制；失败返回 JSON（通常是 `{"detail":"..."}`，
+  队列类错误可能是 `{"error":"..."}`），HTTP 状态码 4xx/5xx。
 
 ### 0.2 接口表
 
@@ -37,7 +37,9 @@ X-Api-Key: ih-...
 | GET | `/api/status/detail` | 服务/模型状态 | 普通 |
 | POST | `/api/load` | 预加载模型 | **admin** |
 | POST | `/api/unload` | 卸载模型 | **admin** |
-| GET/POST/DELETE | `/api/lora*` | LoRA 读写（写操作 admin） | 视操作 |
+| GET | `/api/lora` | adapter 列表 | 普通 |
+| POST | `/api/lora/preload` | 预加载 adapter | **admin** |
+| POST | `/api/lora/unload` | 卸载 adapter | **admin** |
 
 ### 0.3 第一步：查模型
 
@@ -103,9 +105,9 @@ Content-Type: application/json
 | `instruct` | 否 | 设计/风格指令；qwen3-tts 为设计（与 `voice_id` 互斥），cosyvoice3/indextts2 为情绪/风格，可与 `voice_id` 同用 |
 | `tts_text` | 否 | 按模型给出的实际读法，如 `{"indextts2-5":"银<行|HANG2>行<长|ZHANG3>来了。"}` |
 | `pronunciations` | 否 | 拼音数组 `[{"text":"行","pinyin":"HANG2","occurrence":1}]`，最多 512 条 |
-| `adapter_id` | 否 | LoRA adapter ID（仅 `capabilities.lora=true` 的模型） |
+| `adapter_id` | 否 | LoRA adapter ID（`capabilities.lora=true` 或 `lora_peft=true`） |
 | `speed` | 否 | 语速，cosyvoice3 |
-| `emo_audio` / `emo_alpha` | 否 | 情感参考音频 / 强度，indextts2 |
+| `emo_audio` / `emo_alpha` | 否 | 情感参考音频 / 强度，indextts2 系列 |
 
 示例（Qwen 预置音色）：
 
@@ -207,6 +209,7 @@ curl -s -o out.wav https://192.168.0.50:8443/v1/audio/speech \
 | 404 | 路径不在白名单 | 检查路径是否拼错 |
 | 429 | 队列满 | 降低并发或重试 |
 | 503 | 模型加载失败或资源等待超时 | 稍后重试 |
+| 501 | 该模型不支持此功能（如 design） | 换支持该能力的模型 |
 | 504 | 排队或推理超时 | 减少文本或稍后重试 |
 
 ### 0.9 给 AI/程序的调用规则
@@ -217,7 +220,7 @@ curl -s -o out.wav https://192.168.0.50:8443/v1/audio/speech \
    - preset → `speaker`
    - clone → `voice_id`
    - design/style → `instruct`
-4. 同一模型同一时间只驻留一个，切换模型会有 8 秒左右加载；
+4. 同一时间只驻留一个模型（同一模型可多实例并发），切换模型会有加载时间；
 5. 不要在客户端调用 `/api/load`、`/api/unload`（admin 操作，服务端自动处理）；
 6. 响应是 WAV 字节流，按 `Content-Type: audio/wav` 保存即可。
 
@@ -393,7 +396,7 @@ curl https://192.168.0.50:8443/api/tts/gw/api/models
     "cosyvoice3": {
       "desc": "...", "sample_rate": 24000,
       "capabilities": {"preset": false, "clone": true, "design": true},
-      "configured": 10, "running": 0, "workers": [...]
+      "configured": 4, "running": 0, "workers": [...]
     }
   }
 }
@@ -430,6 +433,7 @@ curl -X POST https://192.168.0.50:8443/api/tts/gw/api/load \
 
 ```bash
 curl -X POST https://192.168.0.50:8443/api/tts/gw/api/speak \
+  -H 'X-Api-Key: ih-...' \
   -H 'Content-Type: application/json' \
   -d '{"model":"cosyvoice3","text":"你好，这是测试。","language":"auto"}' \
   -o out.wav
@@ -584,51 +588,20 @@ VoxCPM2 用「文本开头的括号描述」表达设计和风格，网关的 `i
 ### 3.6.2 VoxCPM2 LoRA（原生格式）
 
 - 能力：`GET /api/models` 的 `voxcpm2.capabilities.lora=true`；
-- adapter 列表：`GET /api/lora?model=voxcpm2`；
-- 上传（admin）：
-
-```bash
-curl -X POST https://192.168.0.50:8443/api/tts/gw/api/lora/upload \
-  -H 'X-LoRA-Key: <LORA_WRITE_KEY>' \
-  -F model=voxcpm2 -F adapter_id=myvoice \
-  -F owner=alice -F visibility=private \
-  -F file=@lora_weights.safetensors -F config=@lora_config.json
-```
-
-- 删除：`DELETE /api/lora/{adapter_id}`（`X-LoRA-Key`）；使用中返回 409；
-- 合成：`/api/speak` 传 `adapter_id`，可只传 adapter，不传 voice_id/instruct；
+- adapter 列表：`GET /api/tts/gw/api/lora?model=voxcpm2`；
+- 合成：`/api/speak` 传 `adapter_id`，可只传 adapter，不传 `voice_id`/`instruct`；
 - 响应头 `X-LoRA-Adapter`；
-- 支持原生和可转换的 PEFT adapter；写接口用 `X-LoRA-Key`；
-- 完整说明见 `docs/VoxCPM2-LoRA试接说明-2026-12-09.md`。
+- LoRA 上传/删除需要 `X-Lora-Key`，不在客户端透传范围；客户端只能使用服务端已预置的 adapter。
 
 ### 3.6.3 Qwen3-TTS LoRA（PEFT + speaker embedding）
 
 只作用于 Base（clone）子模型；CustomVoice / VoiceDesign 不受影响。
 
 - 能力：`GET /api/models` 的 `qwen3-tts.capabilities.lora_peft=true`
-  （`lora=false` 是给 VoiceHub 现有单文件上传流程的兼容标记）；
-- adapter 列表：`GET /api/lora?model=qwen3-tts`；
-- 上传（admin）：
-
-```bash
-curl -X POST https://192.168.0.50:8443/api/tts/gw/api/lora/upload \
-  -H 'X-LoRA-Key: <LORA_WRITE_KEY>' \
-  -F model=qwen3-tts -F adapter_id=yuna \
-  -F owner=service:voicehub -F visibility=public \
-  -F lora_scale=0.3 \
-  -F file=@adapter_model.safetensors \
-  -F config=@adapter_config.json \
-  -F speaker_embedding=@speaker_embedding.safetensors \
-  -F tts_config=@tts_config.json
-```
-
-- 必须：`adapter_model.safetensors`、`adapter_config.json`、`speaker_embedding.safetensors`；
-  `tts_config.json` 可选（提供 `talker_config.spk_id`）；
-- `speaker` / `speaker_id` 可显式指定，缺省取 `tts_config.json` 或 3000；
-- `lora_scale` 默认 0.3，范围 0.05~1.0；
-- 删除：`DELETE /api/lora/{adapter_id}?model=qwen3-tts`；使用中 409；
-- 预热：`POST /api/lora/preload {"model":"qwen3-tts","adapter_id":"yuna"}`；
-- 卸载：`POST /api/lora/unload {"model":"qwen3-tts","adapter_id":"yuna"}`；
+  （`lora=false` 是兼容旧单文件上传流程的标记）；
+- adapter 列表：`GET /api/tts/gw/api/lora?model=qwen3-tts`；
+- 预热：`POST /api/tts/gw/api/lora/preload {"model":"qwen3-tts","adapter_id":"yuna"}`（admin）；
+- 卸载：`POST /api/tts/gw/api/lora/unload {"model":"qwen3-tts","adapter_id":"yuna"}`（admin）；
 - 合成：
 
 ```bash
@@ -641,8 +614,7 @@ curl -X POST https://192.168.0.50:8443/api/tts/gw/api/speak \
 
 - `adapter_id` 与 `voice_id` / `instruct` 互斥；
 - 响应头 `X-LoRA-Adapter`；
-- ACL 与 VoxCPM2 一致：private 仅 owner/admin，public 所有有效 Key；
-- 完整说明见 `docs/Qwen3-TTS-LoRA接入与实测-2026-12-09.md`。
+- LoRA 上传/删除需要 `X-Lora-Key`，不在客户端透传范围；客户端只能使用服务端已预置的 adapter。
 
 ### 3.7 音色列表 / 删除
 
@@ -651,8 +623,9 @@ curl -s https://192.168.0.50:8443/api/tts/gw/api/voices \
   -H 'X-Api-Key: ih-...'
 ```
 
-删除音色（`DELETE /api/voices/{id}`）目前未开放，调用会返回 501；
-该接口当前未开放。
+如果没有模型驻留，可能返回 503；先完成一次合成或预加载再查。
+
+删除音色（`DELETE /api/voices/{id}`）目前未开放，调用会返回 501。
 
 ### 3.9 VoiceHub 客户端接入
 
@@ -685,10 +658,13 @@ VoiceHub 现有路径拼接（`/api/models`、`/api/speak`、`/api/voices/*`）�
 
 | 状态 | 含义 |
 |---|---|
-| 400 | 参数错误（model 不存在、缺 text 等） |
+| 400/422 | 参数错误（model 不存在、缺 text、超长等） |
+| 401 | 缺少或无效 API Key |
+| 403 | 普通 Key 调用了 admin 接口 |
+| 404 | 路径不在白名单 |
 | 429 | 排队已满（queue_limit，响应带 Retry-After） |
 | 501 | 该模型不支持该功能（如 design / train），或未配置可用设计兜底 |
-| 503 | worker 未运行或加载失败 |
+| 503 | 模型未运行或加载失败 |
 | 504 | 排队超时（queue_timeout）或推理超时 |
 
 ## 5. 调用示例（Python）
