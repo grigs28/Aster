@@ -57,7 +57,7 @@ from starlette.concurrency import run_in_threadpool
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.39.5"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.39.6"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-11"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -4837,6 +4837,7 @@ def api_servers(request: Request):
                   "agent_url": lst.get("url") or "",
                   "agent_checked": lst.get("checked"),
                   "agent_error": lst.get("error") or "",
+                  "agent_installed": bool(_settings.get("local_agent_token_hash")),
                   "agent_version": lst.get("version") or ""})
     out = [local]
     for s in _servers_cfg():
@@ -4857,6 +4858,7 @@ def api_servers(request: Request):
                     "resident": st.get("resident") or {},
                     "services": st.get("services") or {},
                     "agent_url": st.get("url") or "",
+                    "agent_installed": bool(s.get("agent_token_hash")),
                     "agent_version": st.get("version") or "",
                     "agent_checked": st.get("checked"),
                     "agent_error": st.get("error") or "",

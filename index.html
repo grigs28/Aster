@@ -2364,9 +2364,10 @@ function srvRender(list){
       res = parts.join(" · ");
     }
     const domHint = "";
+    const agentTxt = s.agent_installed ? "重装 Agent" : "安装 Agent";
     const actions = `<button class="mini" onclick="srvEdit('${s.id}')">编辑</button>` + (s.local
-      ? `<button class="mini" onclick="srvAgent('local')">安装 Agent</button><span class="mini on">本机</span>`
-      : `<button class="mini" onclick="srvAgent('${s.id}')">安装 Agent</button>
+      ? `<button class="mini" onclick="srvAgent('local')">${agentTxt}</button><span class="mini on">本机</span>`
+      : `<button class="mini" onclick="srvAgent('${s.id}')">${agentTxt}</button>
          <button class="mini" onclick="srvDrain('${s.id}')">drain</button>
          <button class="mini" onclick="srvRemove('${s.id}')">移除</button>`);
     return `<div class="card" style="margin-bottom:10px">

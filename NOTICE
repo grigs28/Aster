@@ -1,5 +1,11 @@
 ImageHub
 
+2026-12-12  v0.39.6 服务器 Agent 按钮按安装状态显示：
+- `/api/servers` 增加 `agent_installed`（本机看 local_agent_token_hash，远端看
+  agent_token_hash；仅管理员接口）；
+- 服务器卡片：已生成/安装过 Agent 的显示「重装 Agent」，否则「安装 Agent」；
+  点击流程不变（409 → 确认后 rotate 重置 token）；
+- 未部署（中心 50 仍为 0.39.5）。
 2026-12-12  ocr_gateway 0.4.0 控制器模式（默认关闭，审查后修正）：
 - 配置 OCR_GATEWAY_CONTROLLER_URL 后，5562 纯转发：ensure→touch(start)→转发→10s heartbeat→touch(end)；
 - 控制器模式下只服务已知引擎前缀（/layout-parsing→vl、/ocr→v6）：
