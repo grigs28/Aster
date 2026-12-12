@@ -2491,6 +2491,15 @@ const SRV_DESIGN = new Set(["qwen3-tts", "cosyvoice3", "moss-vg", "breeze-tts", 
 const SRV_COMFY_ONLY = new Set(["flux2klein", "nemotron"]);
 const SRV_NEED = {qwen: 2, zimage: 1, moss: 2, edit: 2, h3: 1, h3t: 1,
                   h3v: 1, h3ray: 2};
+// 2026-12-08 70 settings 备份里的历史配置（IMG）
+const SRV_HIST = {
+  qwen:   {gpus: [0, 1], workers: 1, conc: 1},
+  zimage: {gpus: [0],    workers: 1, conc: 1},
+  moss:   {gpus: [0],    workers: 1, conc: 1},
+  edit:   {gpus: [0],    workers: 1, conc: 1},
+  h3:     {gpus: [0],    workers: 1, conc: 1},
+  h3t:    {gpus: [1],    workers: 1, conc: 1},
+};
 const SRV_TIPS = {
   qwen: "Qwen-Image：中文/通用文生图，直连 diffusers。",
   flux2klein: "FLUX.2 Klein 4B：ComfyUI-only，4 步蒸馏，速度最快，英文/写实强。",
@@ -2855,7 +2864,9 @@ function srvDrawerRenderPane(){
            style="cursor:default" title="${SRV_DESIGN.has(m) ? "支持设计音色" : "无设计能力，设计请求走兜底模型"}">`
       : "—";
     return `<tr data-drvrow="${k}|${m}" class="${SRV_DRW.dirty[k] ? "srv-dirty" : ""}">
-      <td style="padding:6px 10px"><b>${esc(m)}</b><div class="sub">每卡 worker ≤ ${max}</div></td>
+      <td style="padding:6px 10px"><b>${esc(m)}</b><div class="sub">${SRV_HIST[m]
+        ? `历史：GPU${SRV_HIST[m].gpus.join("/")} · ${SRV_HIST[m].workers} worker/卡 · 并发${SRV_HIST[m].conc}`
+        : `每卡 worker ≤ ${max}`}</div></td>
       ${gcells}
       <td style="text-align:center"><input type="number" min="1" max="16"
         value="${needCards}" data-drvcards="${k}|${m}"
