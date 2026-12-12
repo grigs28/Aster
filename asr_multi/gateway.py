@@ -86,6 +86,10 @@ WORKERS = {
 app = FastAPI(title="ASR Multi Gateway")
 _pool_lock = threading.Lock()
 _procs = {}
+_proc_gpus = {}      # (model, port) -> tuple(gpus)，用于发现同端口换卡
+_draining = {}       # (model, port) -> {"since", "pid", "warned"}，缩池待回收
+# 端口复用等待旧进程退出的上限（秒），避免把旧配置进程直接当新池实例复用。
+REUSE_WAIT_S = 120.0
 LOAD_PARALLEL = max(1, int(os.environ.get("ASR_LOAD_PARALLEL", "2")))
 _ensure_locks = {}
 _ensure_locks_guard = threading.Lock()
@@ -153,13 +157,21 @@ def _health(port, model=None):
         return None
 
 
+def _is_draining(model, port):
+    with _pool_lock:
+        return (model, port) in _draining
+
+
 def _alive_workers(model):
-    return [w for w in _pool(model) if _health(w["port"], model)]
+    return [w for w in _pool(model)
+            if not _is_draining(model, w["port"])
+            and _health(w["port"], model)]
 
 
 def _loaded_workers(model):
     return [w for w in _pool(model)
-            if (_health(w["port"], model) or {}).get("loaded")]
+            if not _is_draining(model, w["port"])
+            and (_health(w["port"], model) or {}).get("loaded")]
 
 
 def _free_mem(gpu):
@@ -335,16 +347,19 @@ def _tracked_ports(model):
     return sorted(ports)
 
 
-def _stop_workers(model, force=False):
+def _stop_workers(model, force=False, ports=None):
     """显式卸载时连 worker 进程一起停：模型卸载后每个 worker 仍占约 4.7GB
     CUDA 上下文，只有退出进程才能把显存还给图像/TTS。
 
     默认只停“健康探针明确 active=0”且 cmdline/uid 校验通过的进程；
     探针失败按忙处理。force=True 仅用于网关退出（在途请求已无法完成）。
+    ports 指定时只处理这些端口（draining 对账单端口回收复用）。
     """
     import signal
     to_kill = []
-    for port in _tracked_ports(model):
+    targets = (_tracked_ports(model) if ports is None
+               else sorted({int(p) for p in ports}))
+    for port in targets:
         key = (model, port)
         with _pool_lock:
             p = _procs.get(key)
@@ -353,6 +368,7 @@ def _stop_workers(model, force=False):
                 with _pool_lock:
                     if _procs.get(key) is p:
                         _procs.pop(key, None)
+                        _proc_gpus.pop(key, None)
             continue
         if not force:
             act = _worker_active(_health(port, model))
@@ -387,8 +403,104 @@ def _stop_workers(model, force=False):
         for key, p in to_kill:
             if p.poll() is not None and _procs.get(key) is p:
                 _procs.pop(key, None)
+                _proc_gpus.pop(key, None)
+                _draining.pop(key, None)
             elif p.poll() is None:
                 logger.warning("worker %s 未能停止，保留跟踪", key)
+
+
+def _drain_timeout_s():
+    """draining 超时（仅告警，不强制 kill），可用 ASR_DRAIN_TIMEOUT_S 覆盖。"""
+    try:
+        return max(1.0, float(os.environ.get("ASR_DRAIN_TIMEOUT_S", "3600")))
+    except (TypeError, ValueError):
+        return 3600.0
+
+
+def _reconcile_draining(model):
+    """按模型对账：跟踪表里不属于当前 pool 的端口标记 draining，空闲即回收。
+
+    - 配置不变时 stale 为空，不探测、不停止（行为与旧版一致）；
+    - 探针失败或 active>0 视为忙，保留到下次；
+    - 端口重新进入新 pool 时仍保留 draining，旧进程退出前不复用；
+    - 超时只告警一次，不强制 kill。
+    """
+    try:
+        pool = _pool(model)
+    except Exception:
+        return
+    cur = {w["port"]: tuple(w["gpus"]) for w in pool}
+    now = time.time()
+    timeout = _drain_timeout_s()
+    with _pool_lock:
+        for key in list(_draining):
+            if key[0] != model:
+                continue
+            ent = _draining[key]
+            p = _procs.get(key)
+            if p is None or p.poll() is not None:
+                _draining.pop(key, None)
+                if p is not None and _procs.get(key) is p:
+                    _procs.pop(key, None)
+                    _proc_gpus.pop(key, None)
+                continue
+            if ent.get("pid") is not None and p.pid != ent["pid"]:
+                _draining.pop(key, None)
+        tracked = {k[1] for k in _procs if k[0] == model}
+        for port in tracked - set(cur):
+            key = (model, port)
+            if key not in _draining:
+                p = _procs.get(key)
+                _draining[key] = {"since": now,
+                                  "pid": p.pid if p is not None else None,
+                                  "warned": False}
+                logger.warning("[drain] %s:%s 已移出池 -> draining", model, port)
+        # 同端口换卡：旧进程也不能复用
+        for port, gpus in cur.items():
+            key = (model, port)
+            old = _proc_gpus.get(key)
+            p = _procs.get(key)
+            if (p is not None and p.poll() is None and old is not None
+                    and tuple(old) != gpus and key not in _draining):
+                _draining[key] = {"since": now, "pid": p.pid, "warned": False}
+                logger.warning("[drain] %s:%s 卡配置变化 -> draining",
+                               model, port)
+        pending = [(k, dict(_draining[k])) for k in _draining if k[0] == model]
+
+    for key, ent in pending:
+        model_, port = key
+        with _pool_lock:
+            ent = _draining.get(key)
+            p = _procs.get(key)
+        if ent is None:
+            continue
+        if p is None or p.poll() is not None:
+            with _pool_lock:
+                if _procs.get(key) is p:
+                    _procs.pop(key, None)
+                    _proc_gpus.pop(key, None)
+                _draining.pop(key, None)
+            logger.info("[drain] %s:%s 旧进程已退出，回收跟踪", model_, port)
+            continue
+        act = _worker_active(_health(port, model_))
+        if act is None or act > 0:
+            if (not ent.get("warned")
+                    and time.time() - float(ent.get("since") or now) >= timeout):
+                with _pool_lock:
+                    cur_ent = _draining.get(key)
+                    if cur_ent is not None:
+                        cur_ent["warned"] = True
+                logger.warning("[drain] %s:%s 超过 %.0fs 仍未空闲(active=%s)，"
+                               "仅告警保留", model_, port, timeout, act)
+            continue
+        # 复用 _stop_workers 的安全校验（active=0、cmdline/uid、身份比对）
+        _stop_workers(model_, force=False, ports=[port])
+        with _pool_lock:
+            p2 = _procs.get(key)
+            done = p2 is None or p2.poll() is not None
+            if done and (p2 is p or p2 is None):
+                _draining.pop(key, None)
+        logger.info("[drain] %s:%s 已空闲 -> 停止并回收", model_, port)
 
 
 def _workers_alive(model):
@@ -443,15 +555,52 @@ def _ttl_loop():
                 _unload_model(model)
 
 
+def _proc_reusable_locked(key, w):
+    """锁内判断跟踪的进程能否直接作为当前池实例复用。"""
+    p = _procs.get(key)
+    if p is None or p.poll() is not None:
+        return False
+    if key in _draining:
+        return False
+    old = _proc_gpus.get(key)
+    if old is not None and tuple(old) != tuple(w["gpus"]):
+        _draining.setdefault(key, {"since": time.time(), "pid": p.pid,
+                                   "warned": False})
+        logger.warning("[drain] %s:%s 卡配置变化 -> 等旧进程退出后重启",
+                       key[0], key[1])
+        return False
+    _proc_gpus.setdefault(key, tuple(w["gpus"]))
+    return True
+
+
 def _start(model, w):
     key = (model, w["port"])
     info = WORKERS[model]
     if not info.get("available"):
         return False
+    deadline = time.time() + REUSE_WAIT_S
+    while True:
+        with _pool_lock:
+            p = _procs.get(key)
+            if p is not None and p.poll() is not None:
+                _procs.pop(key, None)
+                _proc_gpus.pop(key, None)
+                _draining.pop(key, None)
+                p = None
+            if p is None:
+                break
+            if _proc_reusable_locked(key, w):
+                return True
+        # draining / 换卡的旧进程仍在：先等它退出，不能直接复用
+        if time.time() >= deadline:
+            logger.warning("[drain] %s:%s 旧进程未退出，%.0fs 内放弃启动",
+                           model, w["port"], REUSE_WAIT_S)
+            return False
+        time.sleep(0.2)
     with _pool_lock:
         p = _procs.get(key)
         if p is not None and p.poll() is None:
-            return True
+            return _proc_reusable_locked(key, w)
         free = _free_mem(w["gpus"][0])
         if free is None or free < info["mem"] + 1024:
             return False
@@ -464,6 +613,8 @@ def _start(model, w):
             [info["py"], "-m", info["mod"], "--port", str(w["port"])],
             cwd=REPO, env=env, stdout=log, stderr=log, start_new_session=True)
         _procs[key] = p
+        _proc_gpus[key] = tuple(w["gpus"])
+        _draining.pop(key, None)
     t0 = time.time()
     while time.time() - t0 < 120:
         if _health(w["port"], model):
@@ -551,6 +702,12 @@ def _hot_loop():
                     found = "asr:" + name
                     break
             _hot_cache["model"] = found
+            # 缩池对账：配置不变时 stale 为空，不产生探测/停止
+            for name in WORKERS:
+                try:
+                    _reconcile_draining(name)
+                except Exception:
+                    pass
         except Exception:
             pass
         time.sleep(2)
@@ -587,6 +744,7 @@ def _ensure(model):
     """确保 worker 加载；整池已就绪时直接返回（热路径不拿锁、不重载）。"""
     if not WORKERS[model].get("available"):
         return False
+    _reconcile_draining(model)      # 缩池/换卡：先把旧配置端口对账出去
     pool = _pool(model)
     if not pool:
         return False
@@ -611,9 +769,14 @@ def _ensure(model):
         def load_one(w):
             with _gpu_load_lock(w["gpus"][0]):
                 h = _health(w["port"], model)
-                if (h or {}).get("loaded"):
+                # draining 端口即使还活着也不能复用（旧配置进程），由 _start
+                # 等旧进程退出后按新配置重启。
+                if _is_draining(model, w["port"]):
+                    if not _start(model, w):
+                        return False
+                elif (h or {}).get("loaded"):
                     return True          # 已加载：不要重复 POST /load（会串行拖慢）
-                if not h:
+                elif not h:
                     if not _start(model, w):
                         return False
                 try:

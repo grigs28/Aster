@@ -58,8 +58,8 @@ from starlette.concurrency import run_in_threadpool
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.39.6"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
-APP_BUILD = "2026-12-11"
+APP_VERSION = "0.39.7"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_BUILD = "2026-12-12"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
 logger = logging.getLogger("imagehub")
@@ -309,7 +309,6 @@ def _save_settings():
             if os.path.exists(SETTINGS_FILE):
                 try:
                     shutil.copy2(SETTINGS_FILE, SETTINGS_FILE + ".prev")
-                    os.chmod(SETTINGS_FILE + ".prev", 0o600)
                 except OSError:
                     pass
             with open(tmp, "w", encoding="utf-8") as f:
@@ -317,10 +316,6 @@ def _save_settings():
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(tmp, SETTINGS_FILE)
-            try:
-                os.chmod(SETTINGS_FILE, 0o600)
-            except OSError:
-                pass
             try:
                 dfd = os.open(os.path.dirname(SETTINGS_FILE), os.O_RDONLY)
                 try:
@@ -5163,8 +5158,12 @@ def api_server_patch(sid: str, req: dict, request: Request):
                         cur["managed"] = bool(v.get("managed"))
                         changed = True
                     if "models" in v:
+                        raw_models = v.get("models") or {}
+                        if k == "TTS" and not raw_models:
+                            raise HTTPException(
+                                400, "TTS 暂不支持整域清空；如需停用请关闭 enabled")
                         cur["models"] = _clean_cluster_models(
-                            k, v.get("models") or {}, mg)
+                            k, raw_models, mg)
                         cur["managed"] = True
                         if k == "TTS":
                             tw = v.get("tts_gpu_workers")

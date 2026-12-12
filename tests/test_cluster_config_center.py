@@ -27,12 +27,18 @@ def _server(sid, token, mg=(0,), domains=None, enabled=True):
 
 class ClusterConfigCenterTests(unittest.TestCase):
     def setUp(self):
+        self._old_servers = imagehub._settings.get("servers")
+        self._old_local_hash = imagehub._settings.get("local_agent_token_hash")
         imagehub._settings["servers"] = [
             _server("srv-a", "tok-a"),
             _server("srv-b", "tok-b"),
         ]
         imagehub._settings["local_agent_token_hash"] = ""
         self.c = TestClient(imagehub.app)
+
+    def tearDown(self):
+        imagehub._settings["servers"] = self._old_servers or []
+        imagehub._settings["local_agent_token_hash"] = self._old_local_hash or ""
 
     def _patch(self, sid, body):
         return self.c.patch(f"/api/servers/{sid}", json=body, headers=ADMIN)

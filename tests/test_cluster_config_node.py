@@ -22,6 +22,10 @@ def _snap(rev, epoch="e1", domains=None):
 
 class ClusterConfigNodeTests(unittest.TestCase):
     def setUp(self):
+        self._old_settings = imagehub._settings
+        self._old_settings_file = imagehub.SETTINGS_FILE
+        self._old_cache = imagehub.CLUSTER_CONFIG_CACHE
+        self._old_cfg = dict(imagehub._CLUSTER_CFG)
         self.dir = tempfile.mkdtemp(prefix="imagehub-cluster-node-case-")
         imagehub.SETTINGS_FILE = os.path.join(self.dir, "settings.json")
         imagehub.CLUSTER_CONFIG_CACHE = os.path.join(
@@ -41,6 +45,11 @@ class ClusterConfigNodeTests(unittest.TestCase):
 
     def tearDown(self):
         self.p.stop()
+        imagehub._settings = self._old_settings
+        imagehub.SETTINGS_FILE = self._old_settings_file
+        imagehub.CLUSTER_CONFIG_CACHE = self._old_cache
+        imagehub._CLUSTER_CFG.clear()
+        imagehub._CLUSTER_CFG.update(self._old_cfg)
 
     def test_apply_img_and_cache_permissions(self):
         d = _snap(2, domains={"IMG": {"enabled": True, "models": {
@@ -109,6 +118,10 @@ class ClusterConfigNodeTests(unittest.TestCase):
 
 class RefreshTests(unittest.TestCase):
     def setUp(self):
+        self._old_cfg = dict(imagehub._CLUSTER_CFG)
+        self._old_role = imagehub.APP_ROLE
+        self._old_pull = imagehub.CLUSTER_CONFIG_PULL
+        self._old_mg = imagehub._settings.get("managed_gpus")
         imagehub._CLUSTER_CFG.update({
             "epoch": "", "revision": 0, "applied_at": 0.0,
             "last_try": 0.0, "last_error": "", "pending_restart": [],
@@ -119,8 +132,11 @@ class RefreshTests(unittest.TestCase):
 
     def tearDown(self):
         self.p.stop()
-        imagehub.APP_ROLE = "standalone"
-        imagehub.CLUSTER_CONFIG_PULL = False
+        imagehub.APP_ROLE = self._old_role
+        imagehub.CLUSTER_CONFIG_PULL = self._old_pull
+        imagehub._settings["managed_gpus"] = self._old_mg
+        imagehub._CLUSTER_CFG.clear()
+        imagehub._CLUSTER_CFG.update(self._old_cfg)
 
     def test_refresh_disabled_by_default(self):
         imagehub.APP_ROLE = "node"

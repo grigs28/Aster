@@ -116,6 +116,38 @@
   .srvdom-loading{border-color:#f59e0b;color:#fff7e6;background:#7c4a04;font-weight:700}
   .srvdom-busy{border-color:#3b82f6;color:#eff6ff;background:#1d4ed8;font-weight:700}
   @media(max-width:900px){.srv-grid{grid-template-columns:1fr}}
+  .srv-drawer-mask{position:fixed;inset:0;background:rgba(4,7,12,.45);z-index:9100;
+                   animation:srvMaskIn .16s ease-out}
+  .srv-drawer{position:fixed;top:0;right:0;bottom:0;width:min(600px,100vw);z-index:9101;
+              background:var(--panel);border-left:1px solid var(--line);
+              box-shadow:-16px 0 40px rgba(0,0,0,.45);display:flex;flex-direction:column;
+              animation:srvSlideIn .18s ease-out}
+  @keyframes srvMaskIn{from{opacity:0}to{opacity:1}}
+  @keyframes srvSlideIn{from{transform:translateX(36px);opacity:.5}to{transform:translateX(0);opacity:1}}
+  .srv-drawer-hd{display:flex;align-items:center;gap:10px;padding:14px 16px;
+                 border-bottom:1px solid var(--line);flex-wrap:wrap}
+  .srv-drawer-body{flex:1;overflow-y:auto;padding:14px 16px;
+                   scrollbar-width:thin;scrollbar-color:#3a4a66 transparent}
+  .srv-drawer-ft{display:flex;align-items:center;gap:8px;padding:12px 16px;
+                 border-top:1px solid var(--line);flex-wrap:wrap;background:#10151f}
+  .srv-drv-doms{display:flex;gap:12px;flex-wrap:wrap;margin-top:6px}
+  .srv-drv-doms label{display:flex;gap:5px;align-items:center;cursor:pointer;font-size:14px}
+  .srv-drv-tabs{display:flex;gap:6px;flex-wrap:wrap;margin-top:14px;
+                border-bottom:1px solid var(--line);padding-bottom:8px}
+  .srv-drv-tab{padding:4px 12px}
+  .srv-drv-tab.on{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:700}
+  .srv-sched{width:100%;border-collapse:collapse;font-size:14px}
+  .srv-sched th,.srv-sched td{border:1px solid var(--line);padding:6px 8px;
+                              text-align:left;vertical-align:top}
+  .srv-sched th{background:#1a2233;font-weight:600;white-space:nowrap}
+  .srv-sched .srv-gchk{display:inline-flex;align-items:center;gap:4px;
+                       margin:0 10px 4px 0;white-space:nowrap;cursor:pointer}
+  .srv-sched input[type=number]{width:76px;padding:3px 6px}
+  .srv-sched tr.srv-dirty td:first-child{border-left:3px solid #f5c451}
+  @media(max-width:600px){
+    .srv-drawer{width:100vw}
+    .srv-drawer-body{padding:12px}
+  }
   select{background:var(--panel2);color:var(--text);border:1px solid var(--line);
          border-radius:6px;padding:6px 8px}
   select option{background:#1b2130;color:var(--text)}
@@ -1165,6 +1197,38 @@ client = httpx.Client(verify="imagehub.crt")</pre>
 
 </main>
 <footer class="foot">星枢 Aster <b id="appVersion2" style="color:#9fb6ff">-</b> · 引擎 直连 diffusers · 192.168.0.50:8443</footer>
+
+<div id="srvDrawerMask" class="srv-drawer-mask" style="display:none" onclick="srvDrawerMaskClick(event)"></div>
+<aside id="srvDrawer" class="srv-drawer" style="display:none" role="dialog" aria-modal="true"
+       aria-labelledby="srvDrawerTitle" onkeydown="srvDrawerKey(event)">
+  <div class="srv-drawer-hd">
+    <h3 id="srvDrawerTitle" style="margin:0">编辑服务器</h3>
+    <span id="srvDrawerSub" class="sub"></span>
+    <button class="mini" id="srvDrawerClose" style="margin-left:auto"
+            onclick="srvDrawerClose()" aria-label="关闭编辑抽屉">✕</button>
+  </div>
+  <div class="srv-drawer-body">
+    <div class="row" style="margin-top:0">
+      <label class="small" style="flex:1;min-width:180px">服务器标签
+        <input id="srvDrvLabel" class="srvin" placeholder="服务器名称">
+      </label>
+      <label class="small" style="flex:2;min-width:220px">地址
+        <input id="srvDrvAddr" class="srvin" placeholder="Agent 地址（如 https://192.168.0.71:5578）">
+      </label>
+    </div>
+    <div class="small" style="margin-top:14px;font-weight:600">启用的域</div>
+    <div id="srvDrvDoms" class="srv-drv-doms"></div>
+    <div id="srvDrvNote" class="sub" style="margin-top:8px"></div>
+    <div id="srvDrvTabs" class="srv-drv-tabs" role="tablist"></div>
+    <div id="srvDrvPane" style="margin-top:8px"></div>
+  </div>
+  <div class="srv-drawer-ft">
+    <span id="srvDrvStatus" class="sub" style="flex:1"></span>
+    <button class="mini" onclick="srvDrawerClose()">取消</button>
+    <button class="mini" id="srvDrvSave" onclick="srvDrawerSave()"
+            style="background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600">保存调度</button>
+  </div>
+</aside>
 
 <div id="toast" style="display:none;position:fixed;right:24px;bottom:24px;z-index:10000;max-width:460px;padding:12px 16px;border-radius:10px;background:#161b26;border:1px solid var(--line);box-shadow:0 10px 32px rgba(0,0,0,.4);font-size:16px;line-height:1.6">
   <span id="toastText"></span>
@@ -2400,15 +2464,335 @@ function srvShowAdd(){
 function srvEdit(id){
   const s = (SRV_CACHE || []).find(x => x.id === id);
   if(!s) return;
-  SRV_EDIT_ID = id;
-  const l = document.getElementById("srvLabel"); if(l) l.value = s.label || "";
-  const a = document.getElementById("srvAddr");
-  if(a){ a.value = s.address || ""; a.placeholder = s.local ? "本机显示地址（不影响监听）" : "Agent 地址（如 192.168.0.71，端口默认 5578）"; }
-  document.querySelectorAll("input[data-srvdom]").forEach(cb => {
-    cb.checked = !!(((s.domains || {})[cb.dataset.srvdom] || {}).enabled);
-  });
-  document.getElementById("srvAdd").style.display = "flex";
+  srvDrawerOpen(s);
 }
+
+/* ==================== 服务器编辑抽屉 + 每域 GPU 调度表 ==================== */
+const SRV_DOMAINS = ["IMG", "VID", "TTS", "ASR", "OCR", "PADDLEOCR"];
+const SRV_MODELS = {
+  IMG: ["qwen", "zimage", "moss", "edit", "h3", "h3t"],
+  VID: ["h3v", "h3ray"],
+  TTS: ["qwen3-tts", "cosyvoice3", "indextts2", "indextts2-5", "breeze-tts",
+        "fish-s2-pro", "gpt-sovits", "moss", "moss-vg", "moss15",
+        "moss15-8b", "voxcpm2"],
+  ASR: ["qwen3-asr-1.7b", "paraformer-zh", "sensevoice-small",
+        "whisper-large-v3-turbo", "granite-speech-4.1-2b"],
+};
+const SRV_PER_CARD_MAX = {
+  "qwen3-tts": 1, "cosyvoice3": 5, "indextts2": 2, "indextts2-5": 2,
+  "breeze-tts": 2, "fish-s2-pro": 1, "gpt-sovits": 3, "moss": 1,
+  "moss-vg": 1, "moss15": 1, "moss15-8b": 1, "voxcpm2": 2,
+  "qwen3-asr-1.7b": 4, "paraformer-zh": 16, "sensevoice-small": 16,
+  "whisper-large-v3-turbo": 10, "granite-speech-4.1-2b": 4,
+};
+let SRV_DRW = null;
+
+function srvGpuUnion(s){
+  const set = new Set();
+  (s.managed_gpus || []).forEach(g => { g = Number(g); if(Number.isInteger(g) && g >= 0) set.add(g); });
+  (s.managed_gpus_cached || []).forEach(g => { g = Number(g); if(Number.isInteger(g) && g >= 0) set.add(g); });
+  (s.gpus || []).forEach(g => { const n = Number(g && g.index); if(Number.isInteger(n) && n >= 0) set.add(n); });
+  return [...set].sort((a, b) => a - b);
+}
+function srvModelMax(dom, m){
+  if(dom === "TTS" || dom === "ASR") return SRV_PER_CARD_MAX[m] || 64;
+  return 16;
+}
+function srvDrawerOpen(s){
+  const gpus = srvGpuUnion(s);
+  const models = {IMG:{}, VID:{}, TTS:{}, ASR:{}};
+  ["IMG", "VID", "TTS", "ASR"].forEach(k => {
+    const ms = ((s.domains || {})[k] || {}).models || {};
+    SRV_MODELS[k].forEach(m => {
+      const cfg = ms[m] || {};
+      let gs = Array.isArray(cfg.gpus) ? cfg.gpus : [];
+      if(!Array.isArray(cfg.gpus) && cfg && typeof cfg === "object"){
+        // 兼容旧格式 {gpu: worker}
+        Object.keys(cfg).forEach(key => {
+          if(/^\d+$/.test(key) && Number(cfg[key]) > 0) gs.push(Number(key));
+        });
+      }
+      models[k][m] = {
+        gpus: gs.map(Number).filter(g => gpus.includes(g)),
+        workers: Math.max(1, Number(cfg.workers) || 1),
+      };
+    });
+  });
+  const tw = ((s.domains || {}).TTS || {}).tts_gpu_workers || {};
+  const ttsWorkers = {};
+  gpus.forEach(g => { const n = Number(tw[String(g)]) || 0; if(n > 0) ttsWorkers[g] = n; });
+  const doms = {};
+  SRV_DOMAINS.forEach(k => { doms[k] = !!(((s.domains || {})[k] || {}).enabled); });
+  SRV_DRW = {id: s.id, isLocal: !!s.local, gpus, doms, dirty: {},
+             models, ttsWorkers, tab: null, prevFocus: document.activeElement};
+
+  const title = document.getElementById("srvDrawerTitle");
+  if(title) title.textContent = "编辑服务器 · " + (s.label || s.id);
+  const sub = document.getElementById("srvDrawerSub");
+  if(sub) sub.textContent = s.local ? "本机" : (s.online ? "在线" : "离线");
+  const lab = document.getElementById("srvDrvLabel");
+  if(lab) lab.value = s.label || "";
+  const addr = document.getElementById("srvDrvAddr");
+  if(addr){
+    addr.value = s.address || "";
+    addr.placeholder = s.local ? "本机显示地址（不影响监听）" : "Agent 地址（如 https://192.168.0.71:5578）";
+  }
+  const dbox = document.getElementById("srvDrvDoms");
+  if(dbox){
+    dbox.innerHTML = SRV_DOMAINS.map(k =>
+      `<label><input type="checkbox" data-drvdom="${k}" ${doms[k] ? "checked" : ""} onchange="srvDrawerDom(this)"> ${k}</label>`).join("");
+  }
+  const note = document.getElementById("srvDrvNote");
+  if(note){
+    note.textContent = s.local
+      ? "本机 GPU 调度在页面下方「本机 · 域与 GPU 调度」面板编辑。"
+      : (gpus.length ? "受管 GPU：" + gpus.map(g => "GPU" + g).join(" / ")
+                     : "该服务器暂无受管 GPU 信息（Agent 未上报/离线），暂时无法配置模型调度表。");
+  }
+  const st = document.getElementById("srvDrvStatus"); if(st) st.textContent = "";
+  SRV_DRW.tab = SRV_DOMAINS.find(k => doms[k]) || null;
+  srvDrawerTabs();
+  srvDrawerRenderPane();
+
+  const dr = document.getElementById("srvDrawer");
+  const mask = document.getElementById("srvDrawerMask");
+  if(mask) mask.style.display = "block";
+  if(dr) dr.style.display = "flex";
+  document.body.style.overflow = "hidden";
+  setTimeout(() => {
+    const c = document.getElementById("srvDrawerClose");
+    if(c) c.focus();
+  }, 0);
+}
+function srvDrawerClose(){
+  const dr = document.getElementById("srvDrawer");
+  const mask = document.getElementById("srvDrawerMask");
+  if(dr) dr.style.display = "none";
+  if(mask) mask.style.display = "none";
+  document.body.style.overflow = "";
+  const prev = SRV_DRW && SRV_DRW.prevFocus;
+  SRV_DRW = null;
+  if(prev && prev.focus){ try{ prev.focus(); }catch(e){} }
+}
+function srvDrawerMaskClick(e){
+  const mask = document.getElementById("srvDrawerMask");
+  if(mask && e && e.target === mask) srvDrawerClose();
+}
+function srvDrawerKey(e){
+  if(!SRV_DRW) return;
+  if(e.key === "Escape"){ e.preventDefault(); srvDrawerClose(); return; }
+  if(e.key !== "Tab") return;
+  const nodes = [...document.querySelectorAll(
+    "#srvDrawer button, #srvDrawer input, #srvDrawer select, #srvDrawer textarea, #srvDrawer a[href]")]
+    .filter(x => !x.disabled && x.offsetParent !== null);
+  if(!nodes.length) return;
+  const first = nodes[0], last = nodes[nodes.length - 1];
+  if(e.shiftKey && document.activeElement === first){ e.preventDefault(); last.focus(); }
+  else if(!e.shiftKey && document.activeElement === last){ e.preventDefault(); first.focus(); }
+}
+function srvDrawerDom(cb){
+  if(!SRV_DRW) return;
+  const k = cb.dataset.drvdom;
+  SRV_DRW.doms[k] = !!cb.checked;
+  if(cb.checked && !SRV_DRW.tab) SRV_DRW.tab = k;
+  if(!cb.checked && SRV_DRW.tab === k){
+    SRV_DRW.tab = SRV_DOMAINS.find(x => SRV_DRW.doms[x]) || null;
+  }
+  srvDrawerTabs();
+  srvDrawerRenderPane();
+}
+function srvDrawerTabs(){
+  if(!SRV_DRW) return;
+  const el = document.getElementById("srvDrvTabs");
+  if(!el) return;
+  const on = SRV_DOMAINS.filter(k => SRV_DRW.doms[k]);
+  if(!on.length){ el.innerHTML = '<span class="sub">先勾选至少一个域</span>'; return; }
+  if(!on.includes(SRV_DRW.tab)) SRV_DRW.tab = on[0];
+  el.innerHTML = on.map(k =>
+    `<button class="mini srv-drv-tab ${k === SRV_DRW.tab ? "on" : ""}" role="tab"
+      aria-selected="${k === SRV_DRW.tab}" onclick="srvDrawerTab('${k}')">${k}${SRV_DRW.dirty[k] ? ' <span style="color:#f5c451">●</span>' : ""}</button>`).join("");
+}
+function srvDrawerTab(k){
+  if(!SRV_DRW) return;
+  SRV_DRW.tab = k;
+  srvDrawerTabs();
+  srvDrawerRenderPane();
+}
+function srvDrawerRenderPane(){
+  const box = document.getElementById("srvDrvPane");
+  if(!box || !SRV_DRW) return;
+  const k = SRV_DRW.tab;
+  if(!k){ box.innerHTML = '<div class="sub">勾选域后在此配置该域的 GPU 调度表。</div>'; return; }
+  if(SRV_DRW.isLocal){
+    box.innerHTML = '<div class="sub" style="line-height:1.8">本机 GPU 调度请在页面下方「本机 · 域与 GPU 调度」面板编辑；此处保存标签、地址与域开关。</div>';
+    return;
+  }
+  if(k === "OCR" || k === "PADDLEOCR"){
+    box.innerHTML = `<div class="sub" style="line-height:1.8">
+      <b style="color:var(--text)">${k}</b> 域由 OCR 网关/租约按需调度（起停容器），没有按模型的 GPU 表。<br>
+      当前：${SRV_DRW.doms[k] ? "已启用（保存后该节点作为 " + k + " 候选）" : "未启用"}。</div>`;
+    return;
+  }
+  const gpus = SRV_DRW.gpus;
+  if(!gpus.length){
+    box.innerHTML = '<div class="sub" style="color:#f5c451">该服务器暂无受管 GPU 信息（Agent 未上报/离线），无法配置模型调度表。</div>';
+    return;
+  }
+  const ms = SRV_DRW.models[k] || {};
+  const rows = SRV_MODELS[k].map(m => {
+    const cfg = ms[m] || {gpus: [], workers: 1};
+    const max = srvModelMax(k, m);
+    const gchk = gpus.map(g =>
+      `<label class="srv-gchk"><input type="checkbox" data-drvmodel="${k}|${m}" data-gpu="${g}"
+        ${cfg.gpus.includes(g) ? "checked" : ""} onchange="srvDrawerGpu(this)"> GPU${g}</label>`).join("");
+    return `<tr data-drvrow="${k}|${m}" class="${SRV_DRW.dirty[k] ? "srv-dirty" : ""}">
+      <td><b>${esc(m)}</b><div class="sub">每卡 worker ≤ ${max}</div></td>
+      <td>${gchk}</td>
+      <td><input type="number" min="1" max="${max}" value="${Math.max(1, Number(cfg.workers) || 1)}"
+        data-drvwk="${k}|${m}" oninput="srvDrawerWorkers(this)"></td></tr>`;
+  }).join("");
+  let extra = "";
+  if(k === "TTS"){
+    extra = `<div class="sub" style="margin:16px 0 6px">
+        <b style="color:var(--text)">tts_gpu_workers</b>：每卡 worker 数（至少一项 &gt; 0，保存 TTS 时必填）</div>
+      <table class="srv-sched"><thead><tr><th>GPU</th><th>worker 数</th></tr></thead><tbody>
+      ${gpus.map(g => `<tr><td>GPU${g}</td><td><input type="number" min="0" max="64"
+        value="${Number(SRV_DRW.ttsWorkers[g]) || 0}" data-drvttswk="${g}" oninput="srvDrawerTtsWorkers(this)"></td></tr>`).join("")}
+      </tbody></table>`;
+  }
+  box.innerHTML = `<div class="sub" style="margin-bottom:6px">${k}：按模型勾选 GPU（可多选）。未勾选任何 GPU 的模型不会下发；若整域都不勾选，该域模型表会被清空。</div>
+    <table class="srv-sched"><thead><tr><th>模型</th>
+      <th>启用 GPU（受管：${gpus.map(g => "GPU" + g).join(" / ")}）</th>
+      <th>每卡 worker 数</th></tr></thead><tbody>${rows}</tbody></table>${extra}`;
+}
+function srvDrawerGpu(cb){
+  if(!SRV_DRW) return;
+  const parts = (cb.dataset.drvmodel || "").split("|");
+  const k = parts[0], m = parts[1];
+  const cfg = ((SRV_DRW.models[k] || {})[m]);
+  if(!cfg) return;
+  const g = Number(cb.dataset.gpu);
+  const set = new Set(cfg.gpus || []);
+  if(cb.checked) set.add(g); else set.delete(g);
+  cfg.gpus = [...set].sort((a, b) => a - b);
+  if(cfg.gpus.length && !(Number(cfg.workers) > 0)) cfg.workers = 1;
+  SRV_DRW.dirty[k] = true;
+  const wk = document.querySelector(`input[data-drvwk="${k}|${m}"]`);
+  if(wk && Number(wk.value) < 1) wk.value = 1;
+  srvDrawerTabs();
+}
+function srvDrawerWorkers(inp){
+  if(!SRV_DRW) return;
+  const parts = (inp.dataset.drvwk || "").split("|");
+  const k = parts[0], m = parts[1];
+  const cfg = ((SRV_DRW.models[k] || {})[m]);
+  if(!cfg) return;
+  let n = parseInt(inp.value || "0", 10);
+  if(isNaN(n)) n = 1;
+  n = Math.max(1, Math.min(srvModelMax(k, m), n));
+  cfg.workers = n;
+  SRV_DRW.dirty[k] = true;
+  srvDrawerTabs();
+}
+function srvDrawerTtsWorkers(inp){
+  if(!SRV_DRW) return;
+  const g = Number(inp.dataset.drvttswk);
+  let n = parseInt(inp.value || "0", 10);
+  if(isNaN(n)) n = 0;
+  n = Math.max(0, Math.min(64, n));
+  SRV_DRW.ttsWorkers[g] = n;
+  SRV_DRW.dirty.TTS = true;
+  srvDrawerTabs();
+}
+function srvDrawerBody(){
+  const body = {
+    label: ((document.getElementById("srvDrvLabel") || {}).value || "").trim(),
+    address: ((document.getElementById("srvDrvAddr") || {}).value || "").trim(),
+  };
+  const domains = {};
+  SRV_DOMAINS.forEach(k => {
+    const enabled = !!SRV_DRW.doms[k];
+    const item = {enabled};
+    if(!SRV_DRW.isLocal && enabled && SRV_MODELS[k] && SRV_DRW.dirty[k]){
+      const models = {};
+      SRV_MODELS[k].forEach(m => {
+        const cfg = (SRV_DRW.models[k] || {})[m] || {};
+        const gpus = (cfg.gpus || []).filter(g => SRV_DRW.gpus.includes(g));
+        if(!gpus.length) return;
+        models[m] = {gpus, workers: Math.max(1, Math.min(srvModelMax(k, m), Number(cfg.workers) || 1))};
+      });
+      item.models = models;
+      if(k === "TTS"){
+        const tw = {};
+        Object.keys(SRV_DRW.ttsWorkers || {}).forEach(g => {
+          const n = Math.max(0, Math.min(64, Number(SRV_DRW.ttsWorkers[g]) || 0));
+          if(n > 0) tw[String(g)] = n;
+        });
+        item.tts_gpu_workers = tw;
+      }
+    }
+    domains[k] = item;
+  });
+  body.domains = domains;
+  return body;
+}
+function srvDrawerValidate(body){
+  if(!SRV_DRW || SRV_DRW.isLocal) return "";
+  for(const k of ["IMG", "VID", "TTS", "ASR"]){
+    const item = (body.domains || {})[k];
+    if(!item || !item.models) continue;
+    if(k === "VID"){
+      if(item.models.h3v && item.models.h3v.gpus.length !== 1)
+        return "VID h3v（Tela）必须正好选择 1 张 GPU";
+      if(item.models.h3ray && item.models.h3ray.gpus.length !== 2)
+        return "VID h3ray（Raylight）必须正好选择 2 张 GPU";
+    }
+    if(k === "TTS"){
+      if(!Object.keys(item.models).length)
+        return "TTS 不支持整域清空；请至少保留一个模型，或取消勾选 TTS 域";
+      const tw = item.tts_gpu_workers || {};
+      if(!Object.keys(tw).length)
+        return "TTS 至少为一个 GPU 设置 worker 数（tts_gpu_workers）";
+      const sum = Object.values(tw).reduce((a, b) => a + b, 0);
+      if(sum > 64) return "TTS worker 总数不能超过 64";
+    }
+  }
+  return "";
+}
+async function srvDrawerSave(){
+  if(!SRV_DRW) return;
+  const st = document.getElementById("srvDrvStatus");
+  const btn = document.getElementById("srvDrvSave");
+  const body = srvDrawerBody();
+  const bad = srvDrawerValidate(body);
+  if(bad){
+    if(st) st.textContent = bad;
+    showToast(bad, "err");
+    return;
+  }
+  if(st) st.textContent = "保存中…";
+  if(btn) btn.disabled = true;
+  try{
+    const r = await fetch(`/api/servers/${encodeURIComponent(SRV_DRW.id)}`, {
+      method: "PATCH", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify(body),
+    });
+    const d = await r.json().catch(() => ({}));
+    if(!r.ok) throw new Error(d.detail || ("HTTP " + r.status));
+    showToast("已保存", "ok");
+    srvDrawerClose();
+    loadServers();
+  }catch(e){
+    if(st) st.textContent = "保存失败：" + e.message;
+    showToast("保存失败：" + e.message, "err");
+  }finally{
+    if(btn) btn.disabled = false;
+  }
+}
+document.addEventListener("keydown", (e) => {
+  if(e.key === "Escape" && SRV_DRW) srvDrawerClose();
+});
+
 async function srvAdd(){
   const label = (document.getElementById("srvLabel")||{}).value || "";
   const address = (document.getElementById("srvAddr")||{}).value || "";
