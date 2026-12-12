@@ -60,7 +60,7 @@ from starlette.concurrency import run_in_threadpool
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.39.8"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.39.9"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-12"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -4779,6 +4779,11 @@ def api_gpu():
 
 # ==================== 多服务器（server-first） ====================
 _SERVER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+try:
+    _GPU_CACHE_MAX_S = max(60, int(
+        os.environ.get("CLUSTER_GPU_CACHE_MAX_S", "86400")))
+except (TypeError, ValueError):
+    _GPU_CACHE_MAX_S = 86400
 
 
 def _servers_cfg():
@@ -4828,26 +4833,45 @@ def _agent_gpu_indices(st):
 
 
 def _server_managed_gpus(s):
-    """该服务器可选 GPU = 节点实际 GPU（按用户简化口径，不再用受管白名单）。"""
+    """该服务器可选 GPU = 节点实际 GPU − 操作者保留卡。
+
+    实时 Agent 上报优先；离线时只允许用“启用服务器 + 未过期”的缓存做预配。
+    租约路径不使用缓存（见 _cluster_managed）。
+    """
     sid = str((s or {}).get("id") or "")
     if sid == "local":
         try:
-            return sorted(int(g) for g in _gpu_indices())
+            actual = sorted(int(g) for g in _gpu_indices())
         except Exception:
             return []
-    st = _agent_status_get(sid)
-    out = _agent_gpu_indices(st)
-    if not out:
-        cached = (s or {}).get("gpus_cached")
-        for g in (cached or []):
+    else:
+        st = _agent_status_get(sid)
+        actual = _agent_gpu_indices(st)
+        if not actual:
+            if (not (s or {}).get("enabled", True)):
+                return []
             try:
-                gi = int(g)
+                ts = float((s or {}).get("gpus_cached_at") or 0)
             except (TypeError, ValueError):
-                continue
-            if gi >= 0 and gi not in out:
-                out.append(gi)
-        out.sort()
-    return out
+                ts = 0.0
+            if not ts or time.time() - ts > _GPU_CACHE_MAX_S:
+                return []
+            cached = (s or {}).get("gpus_cached") or []
+            for g in cached:
+                try:
+                    gi = int(g)
+                except (TypeError, ValueError):
+                    continue
+                if gi >= 0 and gi not in actual:
+                    actual.append(gi)
+            actual.sort()
+    reserved = set()
+    for g in ((s or {}).get("reserved_gpus") or []):
+        try:
+            reserved.add(int(g))
+        except (TypeError, ValueError):
+            continue
+    return [g for g in actual if g not in reserved]
 
 
 def _server_config_epoch(s):
@@ -5072,6 +5096,8 @@ def api_servers(request: Request):
                     "config_revision": _server_config_revision(s),
                     "managed_gpus_cached": s.get("managed_gpus_cached") or [],
                     "gpus_cached": s.get("gpus_cached") or [],
+                    "gpus_cached_at": s.get("gpus_cached_at") or 0,
+                    "reserved_gpus": s.get("reserved_gpus") or [],
                     "gpus": st.get("gpus") or [],
                     "managed_gpus": st.get("managed_gpus") or [],
                     "resident": st.get("resident") or {},
@@ -5205,6 +5231,18 @@ def api_server_patch(sid: str, req: dict, request: Request):
             new["enabled"] = bool(req.get("enabled"))
         if "drain" in req:
             new["drain"] = bool(req.get("drain"))
+        if "reserved_gpus" in req:
+            rg = []
+            for g in (req.get("reserved_gpus") or []):
+                try:
+                    g = int(g)
+                except (TypeError, ValueError):
+                    raise HTTPException(400, "reserved_gpus 需为整数列表")
+                if g < 0:
+                    raise HTTPException(400, "reserved_gpus 需为非负整数")
+                if g not in rg:
+                    rg.append(g)
+            new["reserved_gpus"] = sorted(rg)
         if isinstance(req.get("domains"), dict):
             d = dict(new.get("domains") or {})
             changed = False
@@ -5253,6 +5291,13 @@ def api_server_patch(sid: str, req: dict, request: Request):
                 new.setdefault("config_epoch", _server_config_epoch(new))
                 new["config_updated_at"] = time.strftime(
                     "%Y-%m-%dT%H:%M:%S%z")
+        # 地址/启用/ID 变化或禁用后，旧的 GPU 缓存不再可信
+        if (new.get("address") != s.get("address")
+                or not new.get("enabled", True)
+                or new.get("id") != sid):
+            new.pop("gpus_cached", None)
+            new.pop("gpus_cached_at", None)
+            new.pop("managed_gpus_cached", None)
         with _SETTINGS_LOCK:
             lst[idx] = new
             _save_servers(lst)
@@ -5314,28 +5359,33 @@ def _cluster_server_ok(server_id):
 
 
 def _cluster_managed(server_id):
-    """租约可用 GPU = 节点实际 GPU（简化口径；显式排除由使用方不申请）。"""
-    if str(server_id or "") == "local":
+    """租约可用 GPU：必须来自实时探测（远端 Agent 在线，本机 nvidia-smi）。
+
+    离线缓存只用于配置预配，不参与租约授权；保留卡从可用集合中扣除。
+    """
+    sid = str(server_id or "")
+    if sid == "local":
         try:
-            return sorted(int(g) for g in _gpu_indices())
+            actual = sorted(int(g) for g in _gpu_indices())
         except Exception:
-            return []
-    try:
-        st = _agent_status_get(server_id)
-        out = _agent_gpu_indices(st)
-        if out:
-            return out
-        s = _server_cfg_by_id(server_id)
-        cached = (s or {}).get("gpus_cached") or []
-        res = []
-        for g in cached:
+            actual = []
+        reserved = set()
+        for g in (_settings.get("reserved_gpus") or []):
             try:
-                gi = int(g)
+                reserved.add(int(g))
             except (TypeError, ValueError):
                 continue
-            if gi >= 0 and gi not in res:
-                res.append(gi)
-        return sorted(res)
+        return [g for g in actual if g not in reserved]
+    try:
+        actual = _agent_gpu_indices(_agent_status_get(sid))
+        s = _server_cfg_by_id(sid)
+        reserved = set()
+        for g in ((s or {}).get("reserved_gpus") or []):
+            try:
+                reserved.add(int(g))
+            except (TypeError, ValueError):
+                continue
+        return [g for g in actual if g not in reserved]
     except Exception:
         return []
 
@@ -6164,14 +6214,22 @@ def _agent_poll_once(s):
             with _SETTINGS_LOCK:
                 srv = _server_cfg_by_id(sid)
                 dirty = False
-                if (srv is not None and res["managed_gpus"]
-                        and srv.get("managed_gpus_cached") != res["managed_gpus"]):
-                    srv["managed_gpus_cached"] = res["managed_gpus"]
-                    dirty = True
-                if (srv is not None and actual
-                        and srv.get("gpus_cached") != actual):
-                    srv["gpus_cached"] = actual
-                    dirty = True
+                if srv is not None:
+                    if (res["managed_gpus"]
+                            and srv.get("managed_gpus_cached") != res["managed_gpus"]):
+                        srv["managed_gpus_cached"] = res["managed_gpus"]
+                        dirty = True
+                    if srv.get("gpus_cached") != actual:
+                        srv["gpus_cached"] = actual
+                        dirty = True
+                    try:
+                        old_ts = float(srv.get("gpus_cached_at") or 0)
+                    except (TypeError, ValueError):
+                        old_ts = 0.0
+                    # 每 5 分钟落一次时间戳，避免每 5s 轮询都写盘
+                    if time.time() - old_ts > 300:
+                        srv["gpus_cached_at"] = time.time()
+                        dirty = True
                 if dirty:
                     _save_settings()
         except Exception:
@@ -6456,6 +6514,9 @@ def api_server_agent_install(sid: str, request: Request, req: dict | None = None
                 raise HTTPException(404, "服务器不存在")
             s["agent_token_hash"] = _agent_hash(tok)
             s.pop("agent_token", None)
+            s.pop("gpus_cached", None)
+            s.pop("gpus_cached_at", None)
+            s.pop("managed_gpus_cached", None)
             _save_servers(lst)
     # 出站轮询用的明文单独存 0600 文件（settings 里只留 SHA-256）
     _agent_token_put(sid, tok)

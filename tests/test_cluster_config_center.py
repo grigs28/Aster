@@ -1,5 +1,6 @@
 import os
 import tempfile
+import time
 import unittest
 
 TMP = tempfile.mkdtemp(prefix="imagehub-cluster-cfg-")
@@ -23,6 +24,7 @@ def _server(sid, token, mg=(0,), domains=None, enabled=True):
             "agent_token_hash": imagehub._agent_hash(token),
             "managed_gpus_cached": list(mg),
             "gpus_cached": list(mg),
+            "gpus_cached_at": time.time(),
             "config_epoch": "ep-" + sid, "config_revision": 0}
 
 
@@ -154,6 +156,46 @@ class ClusterConfigCenterTests(unittest.TestCase):
         self.assertEqual(r.status_code, 200)
         self.assertEqual(r.json()["server_id"], "local")
         self.assertEqual(r.json()["domains"], {})
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class ClusterGpuCacheTests(unittest.TestCase):
+    def setUp(self):
+        self._old = imagehub._settings.get("servers")
+        imagehub._settings["servers"] = [_server("srv-a", "tok-a")]
+        self.c = TestClient(imagehub.app)
+
+    def tearDown(self):
+        imagehub._settings["servers"] = self._old or []
+
+    def test_stale_cache_not_authorized(self):
+        imagehub._settings["servers"][0]["gpus_cached_at"] = 0
+        r = self.c.patch("/api/servers/srv-a", headers=ADMIN, json={
+            "domains": {"IMG": {"models": {
+                "qwen": {"gpus": [0], "workers": 1}}}}})
+        self.assertEqual(r.status_code, 400)
+
+    def test_reserved_gpus_rejected(self):
+        imagehub._settings["servers"][0]["gpus_cached"] = [0, 1, 2]
+        imagehub._settings["servers"][0]["gpus_cached_at"] = time.time()
+        imagehub._settings["servers"][0]["reserved_gpus"] = [2]
+        r = self.c.patch("/api/servers/srv-a", headers=ADMIN, json={
+            "domains": {"IMG": {"models": {
+                "qwen": {"gpus": [2], "workers": 1}}}}})
+        self.assertEqual(r.status_code, 400)
+        r = self.c.patch("/api/servers/srv-a", headers=ADMIN, json={
+            "domains": {"IMG": {"models": {
+                "qwen": {"gpus": [1], "workers": 1}}}}})
+        self.assertEqual(r.status_code, 200, r.text)
+
+    def test_lease_managed_requires_live_agent(self):
+        # 缓存再新也不能给租约；只有实时 Agent 上报才算
+        imagehub._settings["servers"][0]["gpus_cached"] = [0, 1, 2, 3]
+        imagehub._settings["servers"][0]["gpus_cached_at"] = time.time()
+        self.assertEqual(imagehub._cluster_managed("srv-a"), [])
 
 
 if __name__ == "__main__":
