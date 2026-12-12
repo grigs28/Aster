@@ -4,7 +4,8 @@ ImageHub
 - 批量 /api/tts/batch 也走租约（TTL 续期覆盖长批）；
 - 续期收到 4xx 视为租约被撤销：清本地租约并停 TTS；
 - acquire/release 网络调用移出全局锁（single-flight + releasing 状态），避免长时间持锁；
-- 释放失败记录告警（等 TTL），不再静默。
+- 释放失败记录告警（等 TTL），不再静默；
+- 70 BFF 同步升级到 0.39.1（备份 app.py.bak-20261212-145812）。
 2026-12-12  v0.39.0 TTS 域租约（节点 BFF）：
 - 节点 BFF 在 TTS 生成前经中心 /api/cluster/lease/* 申请 (本机, TTS) 租约；
 - 租约保持到 TTS 空闲回收（默认 120s）：停 worker 并释放，把卡让给其它域；
