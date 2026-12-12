@@ -35,6 +35,7 @@ import random
 import secrets
 import re
 import shlex
+import shutil
 import signal
 import socket
 import sqlite3
@@ -293,17 +294,50 @@ def _load_settings():
         return dict(_DEF_SETTINGS)
 
 
+_SETTINGS_LOCK = threading.RLock()
+
+
 def _save_settings():
+    """原子写 settings.json；返回是否成功（pull 需要知道失败）。"""
+    tmp = ""
     try:
-        # 先写临时文件再原子替换，避免进程中途退出留下截断的 settings.json
-        tmp = SETTINGS_FILE + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(_settings, f, ensure_ascii=False)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, SETTINGS_FILE)
-    except Exception:
-        pass
+        with _SETTINGS_LOCK:
+            # 唯一临时名：避免并发写者互相覆盖同一个 .tmp
+            tmp = (f"{SETTINGS_FILE}.{os.getpid()}."
+                   f"{threading.get_ident()}.tmp")
+            # 保留上一版，供 pull 应用失败/人工回滚
+            if os.path.exists(SETTINGS_FILE):
+                try:
+                    shutil.copy2(SETTINGS_FILE, SETTINGS_FILE + ".prev")
+                    os.chmod(SETTINGS_FILE + ".prev", 0o600)
+                except OSError:
+                    pass
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(_settings, f, ensure_ascii=False)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, SETTINGS_FILE)
+            try:
+                os.chmod(SETTINGS_FILE, 0o600)
+            except OSError:
+                pass
+            try:
+                dfd = os.open(os.path.dirname(SETTINGS_FILE), os.O_RDONLY)
+                try:
+                    os.fsync(dfd)
+                finally:
+                    os.close(dfd)
+            except OSError:
+                pass
+        return True
+    except Exception as e:
+        logger.error(f"保存 settings.json 失败：{e}")
+        try:
+            if tmp and os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+        return False
 
 
 def _api_store(kind):
@@ -897,7 +931,8 @@ def _forward_auth_ok(request, body):
 
 
 _NODE_ALLOW_EXACT = ("/api/status", "/api/models", "/api/queue", "/api/gpu",
-                     "/api/version", "/api/compare", "/api/edit")
+                     "/api/version", "/api/compare", "/api/edit",
+                     "/api/config/status")
 _NODE_ALLOW_PREFIX = ("/v1/", "/api/design/", "/api/video/", "/api/tts/",
                       "/api/asr/", "/api/history", "/api/jobs/", "/image/",
                       "/thumb/")
@@ -2606,6 +2641,10 @@ def _wait_vllm_idle(max_wait=25):
 
 def acquire_model(model_key):
     """获取模型使用权：同模型并行、跨模型排队；切换 = 停旧服务 + 起新服务"""
+    try:
+        _cluster_config_refresh()
+    except Exception:
+        pass
     if not _model_enabled(model_key):
         raise RuntimeError(f"模型 {model_key} 已禁用")
     _asr_release_for_image()
@@ -7376,6 +7415,13 @@ def _adopt_tts_service():
         pass
 
 
+@app.on_event("startup")
+def _cluster_config_start():
+    if APP_ROLE == "node" and CLUSTER_CONFIG_PULL:
+        threading.Thread(target=_cluster_config_loop, daemon=True,
+                         name="cluster-config").start()
+
+
 _preload_lock = threading.Lock()
 
 
@@ -7817,6 +7863,278 @@ def _center_lease_post(path, body, timeout=30):
         headers={"X-Agent-Token": token, "Content-Type": "application/json"})
     with opener.open(req, timeout=timeout) as r:
         return json.loads(r.read(1024 * 1024).decode())
+
+
+# ---- 中心配置下拉（node pull） ----
+CLUSTER_CONFIG_PULL = os.environ.get("CLUSTER_CONFIG_PULL", "0").strip().lower() \
+    in ("1", "true", "yes", "on")
+try:
+    CLUSTER_CONFIG_TTL_S = max(10, min(3600, int(
+        os.environ.get("CLUSTER_CONFIG_TTL_S", "60"))))
+except (TypeError, ValueError):
+    CLUSTER_CONFIG_TTL_S = 60
+CLUSTER_CONFIG_CACHE = os.path.join(RUN_DIR, "cluster-config.json")
+
+_CLUSTER_CFG = {"epoch": "", "revision": 0, "applied_at": 0.0,
+                "last_try": 0.0, "last_error": "", "pending_restart": [],
+                "loaded": False}
+_CLUSTER_CFG_LOCK = threading.RLock()
+
+
+def _cluster_cfg_cache_load():
+    try:
+        with open(CLUSTER_CONFIG_CACHE, encoding="utf-8") as f:
+            d = json.load(f)
+        ap = d.get("applied") if isinstance(d, dict) else None
+        if isinstance(ap, dict):
+            with _CLUSTER_CFG_LOCK:
+                _CLUSTER_CFG["epoch"] = str(ap.get("epoch") or "")
+                _CLUSTER_CFG["revision"] = int(ap.get("revision") or 0)
+                _CLUSTER_CFG["applied_at"] = float(ap.get("applied_at") or 0)
+                _CLUSTER_CFG["pending_restart"] = list(
+                    ap.get("pending_restart") or [])
+                _CLUSTER_CFG["loaded"] = True
+    except OSError:
+        pass
+    except Exception as e:
+        logger.warning(f"读取 cluster-config 缓存失败：{e}")
+
+
+def _cluster_cfg_cache_save(snapshot):
+    try:
+        with _CLUSTER_CFG_LOCK:
+            data = {"applied": {
+                "epoch": _CLUSTER_CFG["epoch"],
+                "revision": _CLUSTER_CFG["revision"],
+                "applied_at": _CLUSTER_CFG["applied_at"],
+                "pending_restart": list(_CLUSTER_CFG["pending_restart"]),
+            }, "snapshot": snapshot}
+        tmp = f"{CLUSTER_CONFIG_CACHE}.{os.getpid()}.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, CLUSTER_CONFIG_CACHE)
+    except Exception as e:
+        logger.warning(f"写 cluster-config 缓存失败：{e}")
+
+
+def _cluster_cfg_allowed_gpus():
+    try:
+        local = {int(g) for g in _gpu_indices()}
+    except Exception:
+        local = set()
+    mg = []
+    for g in (_settings.get("managed_gpus") or []):
+        try:
+            g = int(g)
+        except (TypeError, ValueError):
+            continue
+        if g in local and g not in mg:
+            mg.append(g)
+    if not mg:
+        raise ValueError("本机没有可用的受管 GPU（managed_gpus ∩ 实际 GPU 为空）")
+    return sorted(mg)
+
+
+def _cluster_cfg_validate(domains):
+    """校验中心下发的域表（节点独立校验，非法整域拒绝）。"""
+    if not isinstance(domains, dict):
+        raise ValueError("domains 需为对象")
+    out = {}
+    allowed = None
+    for k, v in domains.items():
+        if k not in _CLUSTER_MODEL_DOMAINS:
+            raise ValueError(f"未知域 {k}")
+        if not isinstance(v, dict):
+            raise ValueError(f"{k}: 域配置需为对象")
+        models = v.get("models") or {}
+        if not isinstance(models, dict):
+            raise ValueError(f"{k}: models 需为对象")
+        if allowed is None:
+            allowed = _cluster_cfg_allowed_gpus()
+        for m in models:
+            if m not in _CLUSTER_MODEL_DOMAINS[k]:
+                raise ValueError(f"{k}: 不支持的模型 {m}")
+        try:
+            if k in ("IMG", "VID"):
+                clean = _clean_img_models(models, allowed_gpus=allowed)
+                for m, cfg in models.items():
+                    if (cfg or {}).get("gpus") and m not in clean:
+                        raise ValueError(f"{k}.{m}: GPU 不在受管范围")
+                out[k] = {"enabled": bool(v.get("enabled", True)),
+                          "models": clean}
+            elif k == "TTS":
+                clean = _clean_tts_models(models, allowed_gpus=allowed,
+                                          base={})
+                for m, cfg in models.items():
+                    if ((cfg or {}).get("gpus")
+                            and not (clean.get(m) or {}).get("gpus")):
+                        raise ValueError(f"TTS.{m}: GPU 不在受管范围")
+                tw = v.get("tts_gpu_workers")
+                if not isinstance(tw, dict):
+                    raise ValueError("TTS: 缺少 tts_gpu_workers")
+                tw = _clean_tts_gpu_workers(tw, allowed_gpus=allowed)
+                out[k] = {"enabled": bool(v.get("enabled", True)),
+                          "models": clean, "tts_gpu_workers": tw}
+            else:
+                clean = _clean_asr_models(models, allowed_gpus=allowed,
+                                          base={})
+                for m, cfg in models.items():
+                    if ((cfg or {}).get("gpus")
+                            and not (clean.get(m) or {}).get("gpus")):
+                        raise ValueError(f"ASR.{m}: GPU 不在受管范围")
+                out[k] = {"enabled": bool(v.get("enabled", True)),
+                          "models": clean}
+        except HTTPException as e:
+            raise ValueError(str(e.detail))
+    return out
+
+
+def _cluster_cfg_apply(data):
+    """应用一份中心快照；返回 applied/unchanged/error 文本。"""
+    epoch = str(data.get("epoch") or "")[:64]
+    try:
+        rev = max(0, int(data.get("revision") or 0))
+    except (TypeError, ValueError):
+        raise ValueError("revision 非法")
+    domains = data.get("domains") or {}
+    with _CLUSTER_CFG_LOCK:
+        if (_CLUSTER_CFG["epoch"] == epoch
+                and rev <= _CLUSTER_CFG["revision"]):
+            return "unchanged"
+    cleaned = _cluster_cfg_validate(domains)
+    changed = []
+    pending = []
+    with _SETTINGS_LOCK:
+        old = {k: _settings.get(k) for k in
+               ("img_models", "tts_models", "tts_gpu_workers", "asr_models")}
+        try:
+            if "IMG" in cleaned or "VID" in cleaned:
+                img = dict(_settings.get("img_models") or {})
+                if "IMG" in cleaned:
+                    for m in [x for x in img if x not in ("h3v", "h3ray")]:
+                        img.pop(m, None)
+                    img.update(cleaned["IMG"]["models"])
+                if "VID" in cleaned:
+                    for m in ("h3v", "h3ray"):
+                        img.pop(m, None)
+                    img.update(cleaned["VID"]["models"])
+                _settings["img_models"] = img
+                changed.append("IMG")
+            if "TTS" in cleaned:
+                _settings["tts_models"] = cleaned["TTS"]["models"]
+                _settings["tts_gpu_workers"] = cleaned["TTS"]["tts_gpu_workers"]
+                changed.append("TTS")
+            if "ASR" in cleaned:
+                _settings["asr_models"] = cleaned["ASR"]["models"]
+                changed.append("ASR")
+            if not _save_settings():
+                raise RuntimeError("写 settings.json 失败")
+        except Exception:
+            for k, v in old.items():
+                _settings[k] = v
+            raise
+    last_error = ""
+    if "TTS" in changed:
+        try:
+            _apply_tts_worker_specs()
+        except Exception as e:
+            # 忙时 409：保留 pending，下轮再试
+            last_error = str(getattr(e, "detail", e))[:200]
+            pending.append("TTS")
+    if "IMG" in changed:
+        pending.append("IMG/VID")
+    if "ASR" in changed:
+        pending.append("ASR")
+    with _CLUSTER_CFG_LOCK:
+        _CLUSTER_CFG.update({
+            "epoch": epoch, "revision": rev, "applied_at": time.time(),
+            "last_error": last_error, "pending_restart": pending,
+            "loaded": True})
+    _cluster_cfg_cache_save(data)
+    logger.info(f"应用中心配置 epoch={epoch or '-'} revision={rev} "
+                f"changed={','.join(changed) or '-'} "
+                f"pending={','.join(pending) or '-'}")
+    return "applied" if changed else "unchanged"
+
+
+def _center_get_json(path, timeout=3):
+    center, token = _node_center_creds()
+    if not center.startswith("https://"):
+        raise ValueError("中心必须是 HTTPS")
+    if not token:
+        raise ValueError("缺少 Agent 令牌")
+    ctx = ssl.create_default_context(
+        cafile=os.environ.get("IMAGEHUB_AGENT_CA",
+                              "/etc/imagehub/agent-ca.crt"))
+    opener = urllib.request.build_opener(
+        _LeaseNoRedirect, urllib.request.HTTPSHandler(context=ctx))
+    req = urllib.request.Request(
+        center + path, method="GET", headers={"X-Agent-Token": token})
+    with opener.open(req, timeout=timeout) as r:
+        raw = r.read(256 * 1024 + 1)
+    if len(raw) > 256 * 1024:
+        raise ValueError("配置响应过大")
+    d = json.loads(raw.decode())
+    if not isinstance(d, dict):
+        raise ValueError("配置响应非对象")
+    return d
+
+
+def _cluster_config_refresh(force=False):
+    """拉取并应用中心配置；任何异常只记录，不影响业务。"""
+    if APP_ROLE != "node" or not CLUSTER_CONFIG_PULL:
+        return
+    now = time.time()
+    with _CLUSTER_CFG_LOCK:
+        if not force and now - _CLUSTER_CFG["last_try"] < CLUSTER_CONFIG_TTL_S:
+            return
+        _CLUSTER_CFG["last_try"] = now
+    try:
+        with _CLUSTER_CFG_LOCK:
+            if not _CLUSTER_CFG["loaded"]:
+                _CLUSTER_CFG["loaded"] = True
+                _cluster_cfg_cache_load()
+        d = _center_get_json("/api/cluster/config", timeout=3)
+        if not d.get("ok"):
+            raise ValueError("中心返回失败")
+        _cluster_cfg_apply(d)
+        with _CLUSTER_CFG_LOCK:
+            _CLUSTER_CFG["last_error"] = ""
+    except urllib.error.HTTPError as e:
+        msg = f"HTTP {e.code}"
+        with _CLUSTER_CFG_LOCK:
+            _CLUSTER_CFG["last_error"] = msg
+        logger.warning(f"拉取中心配置失败：{msg}")
+    except Exception as e:
+        with _CLUSTER_CFG_LOCK:
+            _CLUSTER_CFG["last_error"] = str(e)[:200]
+        logger.warning(f"拉取中心配置失败：{e}")
+
+
+def _cluster_config_loop():
+    _cluster_cfg_cache_load()
+    while True:
+        try:
+            _cluster_config_refresh(force=True)
+        except Exception:
+            pass
+        time.sleep(CLUSTER_CONFIG_TTL_S)
+
+
+@app.get("/api/config/status")
+def api_config_status():
+    """节点回报的配置应用状态（经 Agent 代理读取，node gate 已鉴权）。"""
+    with _CLUSTER_CFG_LOCK:
+        return {"ok": True,
+                "pull_enabled": bool(CLUSTER_CONFIG_PULL),
+                "epoch": _CLUSTER_CFG["epoch"],
+                "revision": _CLUSTER_CFG["revision"],
+                "applied_at": _CLUSTER_CFG["applied_at"],
+                "pending_restart": list(_CLUSTER_CFG["pending_restart"]),
+                "last_error": _CLUSTER_CFG["last_error"]}
 
 
 def _tts_lease_keepalive():
