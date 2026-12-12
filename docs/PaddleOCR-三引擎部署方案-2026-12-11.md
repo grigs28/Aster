@@ -23,13 +23,13 @@
 
 ### 08（UI，只连本机后端）
 
-- UI 1.3.9，引擎：`mineru`（默认）、`vl16`/`vl18`（PaddleOCR-VL 1.8）、`ppocrv6`；
+- UI 1.3.11，引擎：`mineru`（默认）、`vl16`/`vl18`（PaddleOCR-VL 1.8）、`ppocrv6`；
 - 生产 `.env` 实际地址：
 
   ```
   MINERU_SERVICE_URL=http://192.168.0.71:5555
   OCR_SERVICE_URL=http://192.168.0.70:5564      # VL/HPS，当前停用
-  PPOCRV6_SERVICE_URL=http://192.168.0.71:5561  # PP-OCRv6
+  PPOCRV6_SERVICE_URL=http://192.168.0.71:5562  # PP-OCRv6（已切网关）
   ```
 
 - 代码事实：
@@ -67,7 +67,7 @@
     engine=ppocrv6  → 71:5562（我们的网关，本方案新增）
 ```
 
-> 注意：旧 `PPOCRV6_SERVICE_URL=71:5561` 在切换后要改成 5562，并停掉旧 `paddleocr-gpu`。
+> 2026-12-12：`PPOCRV6_SERVICE_URL` 已改为 5562；旧 `paddleocr-gpu`（5561）仍保留作回滚，待 v6 新容器落地后停用。
 
 ## 二、目标架构
 

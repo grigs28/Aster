@@ -29,7 +29,7 @@ UI 代码实际是两条地址：
 ```
 MINERU_SERVICE_URL=http://192.168.0.71:5555
 OCR_SERVICE_URL=http://192.168.0.70:5564      # VL/HPS，当前停用
-PPOCRV6_SERVICE_URL=http://192.168.0.71:5561  # PP-OCRv6
+PPOCRV6_SERVICE_URL=http://192.168.0.71:5562  # PP-OCRv6（2026-12-12 已切到网关）
 ```
 
 管理面板（`backend/api/admin_settings_router.py:41-43`）只暴露：
@@ -49,7 +49,7 @@ PPOCRV6_SERVICE_URL=http://192.168.0.71:5561  # PP-OCRv6
 |---|---|
 | `MINERU_SERVICE_URL` | `71:5555`（Aster 已有租约） |
 | `OCR_SERVICE_URL` | `70:5564`（HPS VL，当前停用） |
-| `PPOCRV6_SERVICE_URL` | `71:5561`（旧 `paddleocr-gpu`） |
+| `PPOCRV6_SERVICE_URL` | `71:5561`（旧 `paddleocr-gpu`；**已切 5562**） |
 
 - UI 现有行为不变；
 - vl16 因 HPS 停用暂不可用；
@@ -249,7 +249,7 @@ UI 5562 请求 → 我们的网关
 | 71:5561 | 旧 `paddleocr-gpu`（PP-OCRv6），仍在线 |
 | 中心 | Aster 0.36.9；`srv-d314847b` 域 IMG/OCR/TTS/ASR，**无 PADDLEOCR 域** |
 | 租约 | 中心账本有 `srv-d314847b/OCR` 的 acquire/renew/release（epoch 15–19，均 released）；快照无 active |
-| 08 生产 | UI 1.3.9 / PaddleOCR-VL-1.8-0.9B；`OCR_SERVICE_URL=71:5562`、`PPOCRV6_SERVICE_URL=71:5561` |
+| 08 生产 | UI **1.3.11** / PaddleOCR-VL-1.8-0.9B；`OCR_SERVICE_URL`、`PPOCRV6_SERVICE_URL` **都已是 71:5562** |
 
 ### 11.2 按本文阶段二直接切换不成立的原因
 
@@ -293,10 +293,10 @@ UI 5562 请求 → 我们的网关
 
 ### 11.5 UI 侧已就绪
 
-- UI 1.3.9；`vl16` 与 `vl18` 别名都走 VL 流程；`OCRClient` 每次读 `OCR_SERVICE_URL`；
+- UI **1.3.11**；`vl16` 与 `vl18` 别名都走 VL 流程；`OCRClient` 每次读 `OCR_SERVICE_URL`；
 - `high_precision`、`maxPixels`、`vlmExtraArgs.table_max_pixels` 保留；
 - PDF 实际页数与 2000 页/10800s 上限；195 页实测 116.1s（vLLM）；
-- 08 当前 `OCR_SERVICE_URL=71:5562`、`PPOCRV6_SERVICE_URL=71:5561`；待网关就绪后可把两者都改 5562。
+- 08 当前 `OCR_SERVICE_URL`、`PPOCRV6_SERVICE_URL` **都已指向 71:5562**（5561 为旧直连，已不再使用）。
 
 ### 11.6 验收（Aster 完成后 UI 侧执行）
 
@@ -304,7 +304,7 @@ UI 5562 请求 → 我们的网关
 - [ ] 中心账本出现 PADDLEOCR 租约（acquire/renew/release），无租约不加载；
 - [ ] 空闲后 VL/PP-OCRv6 卸载、租约释放、GPU 归零；
 - [ ] 195 页全量返回；网关/服务端不先于 UI 超时；
-- [ ] 08 把两个地址都改为 5562 后，`vl16`/`vl18`/`ppocrv6` 各跑一份成功；
+- [x] 08 两个地址都已改为 5562；`vl16`/`vl18`/`ppocrv6` 各跑一份成功；
 - [ ] 回滚：地址改回 5561/5564，旧容器启动。
 
 
@@ -362,7 +362,7 @@ curl 127.0.0.1:7862/health → 200
 
 - 08 生产 `OCR_SERVICE_URL=71:5562`：在 Aster 网关起来前会 connection refused/503；
   UI 已做 503/504 退避重试（`OCR_RETRY_ATTEMPTS` / `OCR_RETRY_BACKOFF` / `OCR_RETRY_MAX_TOTAL`）；
-- `PPOCRV6_SERVICE_URL=71:5561`：不变，PP-OCRv6 仍可用；
+- `PPOCRV6_SERVICE_URL=71:5562`：已切到网关，PP-OCRv6 经网关可用；
 - `MINERU_SERVICE_URL=71:5555`：不变；
 - 71 GPU：VL（vLLM + 产线）约 6.7GB；MinerU 按 Aster 租约加载/卸载。
 
@@ -375,7 +375,7 @@ curl 127.0.0.1:7862/health → 200
 2. 增加 PADDLEOCR 域、`managed_gpus=[0]`、Agent `paddleocr.status/load/unload`；
 3. 修正 50/71 GPU 账本；
 4. 停 5561 旧容器；
-5. 通知 UI 把 `PPOCRV6_SERVICE_URL` 改为 5562，按 11.6 验收。
+5. （已完成）UI 的 `PPOCRV6_SERVICE_URL` 已改为 5562，按 11.6 验收。
 
 ### 13.4 交接清单
 
@@ -425,5 +425,5 @@ OCR_VL_VERSION=PaddleOCR-VL-1.8-0.9B
   - `/health`
 - 实测：`/ocr` 200；`/layout-parsing` 冷启动 73s 200；空闲 20s 后停 VL 容器并释放
   PADDLEOCR 租约，v6 保持；
-- 剩余：UI 改 `PPOCRV6_SERVICE_URL=5562`；v6 新容器（7861）后再切换并停 5561；
+- 剩余：v6 新容器（7861）后再切换并停 5561；
   50 `local` GPU 账本修正；195 页上限/超时按 UI 文档配置。
