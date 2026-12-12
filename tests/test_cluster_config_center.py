@@ -102,6 +102,17 @@ class ClusterConfigCenterTests(unittest.TestCase):
         self.assertEqual(d["revision"], 1)
         self.assertEqual(d["domains"]["IMG"]["models"]["qwen"]["workers"], 2)
 
+    def test_accepts_actual_gpu_outside_managed_list(self):
+        # 简化口径：调度范围 = 节点实际 GPU，不受历史 managed_gpus 限制
+        imagehub._settings["servers"][0]["managed_gpus_cached"] = [0]
+        imagehub._settings["servers"][0]["gpus_cached"] = [0, 1, 2, 3]
+        r = self._patch("srv-a", {"domains": {"IMG": {
+            "models": {"qwen": {"gpus": [2], "workers": 1}}}}})
+        self.assertEqual(r.status_code, 200, r.text)
+        d = self.c.get("/api/cluster/config",
+                       headers={"X-Agent-Token": "tok-a"}).json()
+        self.assertEqual(d["domains"]["IMG"]["models"]["qwen"]["gpus"], [2])
+
     def test_reject_gpu_outside_managed(self):
         r = self._patch("srv-a", {"domains": {"IMG": {
             "models": {"qwen": {"gpus": [3], "workers": 1}}}}})
