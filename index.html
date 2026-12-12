@@ -2655,7 +2655,13 @@ function srvDrawerOpen(s){
   gpus.forEach(g => { const n = Number(tw[String(g)]) || 0; if(n > 0) ttsWorkers[g] = n; });
   const doms = {};
   SRV_DOMAINS.forEach(k => { doms[k] = !!(((s.domains || {})[k] || {}).enabled); });
+  const managed = {}, managedDirty = {};
+  ["IMG", "VID", "TTS", "ASR"].forEach(k => {
+    managed[k] = !!(((s.domains || {})[k] || {}).managed);
+    managedDirty[k] = false;
+  });
   SRV_DRW = {id: s.id, isLocal: !!s.local, gpus, doms, dirty: {},
+             managed, managedDirty,
              models, ttsWorkers, fallback, apiStore, apiStoreFromCenter,
              modelEnabled, modelEnabledFromCenter,
              timeouts, timeoutsFromCenter, retentions, retentionsFromCenter,
@@ -3038,6 +3044,12 @@ function srvDrawerRenderPane(){
         style="color:#a9b3c6;cursor:help">ⓘ</span></td></tr>`;
   }).join("");
   const headBits = [];
+  headBits.push(`<label class="small" style="flex-direction:row;align-items:center;gap:6px;cursor:pointer"
+      title="勾选后该域模型表由中心保存并下发；取消后节点保留最后一次应用的配置，不再拉取">
+      <input type="checkbox" data-drvmanaged="${k}"
+        ${SRV_DRW.managed[k] ? "checked" : ""}
+        onchange="srvDrawerManaged(this)"> 中心管理
+    </label>`);
   headBits.push(`<label class="small" style="flex-direction:row;align-items:center;gap:6px"
       title="该域请求/排队超时；0=生成不限（排队仍有 4 小时安全上限）">
       超时(秒)<input type="number" min="0" max="14400" step="60"
@@ -3074,10 +3086,27 @@ function srvDrawerRenderPane(){
       <th>卡数</th><th>并发</th><th>兜底</th><th>设计</th>${SRV_DRW.isLocal ? "" : "<th>预热</th>"}<th>ⓘ</th>
     </tr></thead><tbody>${rows}</tbody></table></div>`;
 }
+function srvDrawerManaged(inp){
+  if(!SRV_DRW) return;
+  const k = inp.dataset.drvmanaged;
+  SRV_DRW.managed[k] = !!inp.checked;
+  SRV_DRW.managedDirty[k] = true;
+  if(inp.checked) SRV_DRW.dirty[k] = true;   // 启用管理时携带完整模型表
+  srvDrawerTabs();
+  srvDrawerRenderPane();
+}
+function srvDrawerMarkManaged(k){
+  if(!SRV_DRW || SRV_DRW.isLocal) return;
+  if(!SRV_DRW.managed[k]){
+    SRV_DRW.managed[k] = true;
+    SRV_DRW.managedDirty[k] = true;
+  }
+}
 function srvDrawerGpuNum(inp){
   if(!SRV_DRW) return;
   const parts = (inp.dataset.drvgpu || "").split("|");
   const k = parts[0], m = parts[1], g = Number(parts[2]);
+  srvDrawerMarkManaged(k);
   const cfg = ((SRV_DRW.models[k] || {})[m]);
   if(!cfg) return;
   const max = srvModelMax(k, m);
@@ -3109,6 +3138,7 @@ function srvDrawerCards(inp){
   if(!SRV_DRW) return;
   const parts = (inp.dataset.drvcards || "").split("|");
   const k = parts[0], m = parts[1];
+  srvDrawerMarkManaged(k);
   const cfg = ((SRV_DRW.models[k] || {})[m]);
   if(!cfg) return;
   let n = parseInt(inp.value || "1", 10);
@@ -3128,6 +3158,7 @@ function srvDrawerConc(inp){
   if(!SRV_DRW) return;
   const parts = (inp.dataset.drvconc || "").split("|");
   const k = parts[0], m = parts[1];
+  srvDrawerMarkManaged(k);
   const cfg = ((SRV_DRW.models[k] || {})[m]);
   if(!cfg) return;
   let n = parseInt(inp.value || "1", 10);
@@ -3150,6 +3181,7 @@ function srvDrawerEnabled(inp){
   if(!SRV_DRW) return;
   const p = (inp.dataset.drven || "").split("|");
   const k = p[0], m = p[1];
+  srvDrawerMarkManaged(k);
   if(k === "TTS" || k === "ASR"){
     const cfg = ((SRV_DRW.models[k] || {})[m]);
     if(!cfg) return;
@@ -3210,7 +3242,8 @@ function srvDrawerBody(){
   SRV_DOMAINS.forEach(k => {
     const enabled = !!SRV_DRW.doms[k];
     const item = {enabled};
-    if(!SRV_DRW.isLocal && enabled && SRV_MODELS[k] && SRV_DRW.dirty[k]){
+    if(!SRV_DRW.isLocal && enabled && SRV_MODELS[k] && SRV_DRW.managed[k]
+       && SRV_DRW.dirty[k]){
       const models = {};
       let hasReal = false;
       SRV_MODELS[k].forEach(m => {
@@ -3255,6 +3288,10 @@ function srvDrawerBody(){
     if(k === "IMG" || k === "TTS" || k === "ASR"){
       item.fallback = SRV_DRW.fallback[k] || "";
     }
+    // 显式开关：只有在用户动过或当前已由中心管理时才下发，避免无意义 revision+1
+    if(SRV_MODELS[k] && (SRV_DRW.managedDirty[k] || SRV_DRW.managed[k])){
+      item.managed = !!SRV_DRW.managed[k];
+    }
     // 只下发实际加载到或用户改过的值，避免默认值覆盖节点设置
     if(SRV_DRW.dirty[k] || SRV_DRW.apiStoreFromCenter[k]){
       item.api_store = !!SRV_DRW.apiStore[k];
@@ -3277,7 +3314,11 @@ function srvDrawerValidate(body){
   if(!SRV_DRW || SRV_DRW.isLocal) return "";
   for(const k of ["IMG", "VID", "TTS", "ASR"]){
     const item = (body.domains || {})[k];
-    if(!item || !item.models) continue;
+    if(!item) continue;
+    if(SRV_DRW.managedDirty[k] && SRV_DRW.managed[k]
+       && (!item.models || !Object.keys(item.models).length))
+      return `${k}: 已勾选「中心管理」，但没有可下发的模型表；请先配置模型 GPU`;
+    if(!item.models) continue;
     if(k === "VID"){
       if(item.models.h3v && !(item.models.h3v.gpus.length >= 1
           && item.models.h3v.gpus.length <= 2))

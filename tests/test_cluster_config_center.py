@@ -153,6 +153,20 @@ class ClusterConfigCenterTests(unittest.TestCase):
         self.assertIs(d["domains"]["IMG"]["model_enabled"]["qwen"], False)
         self.assertIs(d["domains"]["IMG"]["model_enabled"]["flux2klein"], False)
 
+    def test_managed_toggle_true_false(self):
+        r = self._patch("srv-a", {"domains": {"TTS": {
+            "managed": True,
+            "models": {"qwen3-tts": {"gpus": [0], "workers": 1}},
+            "tts_gpu_workers": {"0": 1}}}})
+        self.assertEqual(r.status_code, 200, r.text)
+        t = imagehub._settings["servers"][0]["domains"]["TTS"]
+        self.assertTrue(t.get("managed"))
+        self.assertIn("qwen3-tts", t.get("models") or {})
+        r = self._patch("srv-a", {"domains": {"TTS": {"managed": False}}})
+        self.assertEqual(r.status_code, 200, r.text)
+        t = imagehub._settings["servers"][0]["domains"]["TTS"]
+        self.assertFalse(t.get("managed"))
+
     def test_reject_gpu_outside_managed(self):
         r = self._patch("srv-a", {"domains": {"IMG": {
             "models": {"qwen": {"gpus": [3], "workers": 1}}}}})
