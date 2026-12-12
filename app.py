@@ -57,7 +57,7 @@ from starlette.concurrency import run_in_threadpool
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.39.3"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.39.4"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-11"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -7714,18 +7714,31 @@ def _tts_lease_acquire(wait_s=600):
             logger.warning(f"TTS 租约申请失败: HTTP {e.code}")
         except Exception as e:
             logger.warning(f"TTS 租约申请失败: {str(e)[:160]}")
+        token = ""
         with _TTS_LEASE_CV:
             _TTS_LEASE["acquiring"] = False
-            if ok:
+            if ok and not _TTS_LEASE.get("releasing"):
                 _TTS_LEASE.update(id=str(d.get("lease_id") or ""),
                                   epoch=int(d.get("epoch") or 0),
                                   expires=float(d.get("expires_at") or
                                                 time.time() + 1800),
                                   users=1)
                 _tts_lease_start_renewer_locked()
+                token = _tts_lease_token()
+            else:
+                ok = False   # 释放进行中：不安装刚拿到的租约，退回并重试
             _TTS_LEASE_CV.notify_all()
-            if ok:
-                return _tts_lease_token()
+        if token:
+            return token
+        if not ok and d.get("lease_id"):
+            try:
+                _center_lease_post(
+                    "/api/cluster/lease/release",
+                    {"lease_id": str(d.get("lease_id") or ""),
+                     "epoch": int(d.get("epoch") or 0),
+                     "domain": "TTS"}, timeout=15)
+            except Exception as e:
+                logger.warning(f"TTS 回退刚授予的租约失败: {str(e)[:160]}")
         if time.time() >= deadline:
             return ""
         time.sleep(1)
@@ -7763,8 +7776,9 @@ def _tts_lease_put(token):
     with _TTS_LEASE_CV:
         if (_TTS_LEASE["id"] == lid
                 and int(_TTS_LEASE["epoch"]) == ep):
-            _TTS_LEASE.update(id="", epoch=0, expires=0.0, users=0,
-                              releasing=False)
+            _TTS_LEASE.update(id="", epoch=0, expires=0.0, users=0)
+        # 释放阶段总是结束（即使期间租约被替换），否则会永久挡住 acquire
+        _TTS_LEASE["releasing"] = False
         _TTS_LEASE_CV.notify_all()
 
 
