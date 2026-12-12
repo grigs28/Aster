@@ -74,7 +74,7 @@ PPOCRV6_SERVICE_URL=http://192.168.0.71:5561  # PP-OCRv6
 
 08 后端 → 71:5555  MinerU（Aster 已有租约，UI 只调业务 API）
 08 后端 → 71:5562  我们的 PaddleOCR 网关
-                      ├→ /layout-parsing → VL-1.6   ~17G
+                      ├→ /layout-parsing → VL 1.8   ~6–7G
                       ├→ /ocr            → PP-OCRv6  ~0.5G
                       └→ /health
 
@@ -381,7 +381,7 @@ curl 127.0.0.1:7862/health → 200
 
 - [x] VL 迁到 `127.0.0.1:7862`，`/health` 200，1 页样张 3.8s；
 - [x] 5562 已释放；
-- [x] Aster 在 5562 起网关（`AsterOcrGateway/0.3.0`，domain=PADDLEOCR）；
+- [x] Aster 在 5562 起网关（`AsterOcrGateway/0.3.2`，domain=PADDLEOCR）；
 - [x] PADDLEOCR 域/租约/Agent 控制上线（中心账本已出现 PADDLEOCR 租约）；
 - [ ] 50/71 GPU 账本修正（Aster）；
 - [ ] 停 5561（Aster）；
@@ -401,7 +401,7 @@ OCR_VL_VERSION=PaddleOCR-VL-1.8-0.9B
 
 | 项 | 结果 |
 |---|---|
-| 5562 `/health` | 200 `{"ok":true,"gateway":"0.3.0","domain":"PADDLEOCR"}` |
+| 5562 `/health` | 200 `{"ok":true,"gateway":"0.3.2","domain":"PADDLEOCR"}` |
 | 5562 `/layout-parsing`（1 页，冷启动） | 200，7396 字符，81.4s |
 | 08 VL 4 页（`vl18`） | completed **5.3s**，3444 字符 |
 | 08 VL 195 页（`vl18`） | completed **231.2s**，`page_total=195`，238847 字符，**未截断** |

@@ -409,7 +409,7 @@ UI → 71:5555（OCR 网关）
      拿到租约后调用 `/control/load`；否则无租约的请求会把模型拉起，绕过中心调度。
 - 阶段一（当前）**没有阻塞**：控制面保持现状，UI 继续直连 5555，行为不变；
   阶段二等上述网关与 waiting 字段就绪后再切换，切换前 UI 不需要改。
-- **网关实现（Aster 侧，已完成代码）**：`ocr_gateway.py`（v0.1.0，纯标准库）
+- **网关实现（Aster 侧，已完成代码）**：`ocr_gateway.py`（v0.3.2，纯标准库）
   - `OCR_GATEWAY_MODE=cluster`：请求先 `POST /api/cluster/lease/acquire`（节点令牌，
     `server_id` 由令牌决定），拿到租约后经本机 Agent `ocr.load`，再转发；
     等待超时返回 `504 queue_timeout`；空闲 `IDLE_GRACE` 后 `ocr.unload` 并释放租约；

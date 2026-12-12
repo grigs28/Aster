@@ -23,7 +23,7 @@
 
 ### 08（UI，只连本机后端）
 
-- UI 1.3.9，引擎：`mineru`（默认）、`vl16`（PaddleOCR-VL 1.6）、`ppocrv6`；
+- UI 1.3.9，引擎：`mineru`（默认）、`vl16`/`vl18`（PaddleOCR-VL 1.8）、`ppocrv6`；
 - 生产 `.env` 实际地址：
 
   ```
@@ -51,9 +51,9 @@
 | MinerU 业务 | `0.0.0.0:5555` → `127.0.0.1:7860` | 已有 Aster 接入 |
 | MinerU 控制 | `127.0.0.1:5557` → 容器 7861 | 只给本机 Agent |
 | PP-OCRv6（旧） | `0.0.0.0:5561` | 旧 `paddleocr-gpu`，host 网络 |
-| 我们的网关 | `5562`（规划） | 对外一个入口 |
-| PP-OCRv6（新） | `127.0.0.1:7861`（规划） | 容器内部 |
-| VL-1.6 | `127.0.0.1:7862`（规划） | 容器内部 |
+| 我们的网关 | `5562`（已上线） | 对外一个入口 |
+| PP-OCRv6（新） | `127.0.0.1:7861`（规划，未部署） | 容器内部 |
+| VL 1.8 | `127.0.0.1:7862`（已上线） | 容器内部 |
 
 - 容器：`mineru-web:1.0.0`（MinerU 4.4.4）；Aster Agent 0.7.2，5578。
 
@@ -76,7 +76,7 @@ Aster 中心 50
   └─ GPU 租约队列（同一张卡同一时刻一个 active 租约）
        ├─ MinerU 租约（已有）  → 71:5555  MinerU，内部 ~17G
        └─ PaddleOCR 租约（我们）→ 71:5562  我们的网关
-                                    ├─ /layout-parsing → VL-1.6   ~17G
+                                    ├─ /layout-parsing → VL 1.8   ~6–7G
                                     ├─ /ocr            → PP-OCRv6  ~0.5G
                                     └─ /health
 ```
@@ -143,17 +143,14 @@ MinerU 17G + 我们 VL 17.5G = 34.5G > 24G
 - `unload` 后必须实测 GPU 归零（或低于约定阈值）；
 - VL 17G 的加载/卸载为几十秒级，网关队列和 UI 轮询要覆盖。
 
-## 五、阻塞点（确认后才能实施）
+## 五、阻塞点（历史记录，已解决）
 
 ### 5.1 跨机租约
 
 我们的网关在 71，中心在 50。跨机租约**已启用**（`/api/cluster/lease/*`，X-Agent-Token 映射 server_id）；71 的实际 server id 是 **`srv-d314847b`**，PADDLEOCR 租约已上线。
 
-需要 Aster 提供：
-
-- 租约 API：`POST /api/cluster/acquire|release` 的远程鉴权方式；
-- `srv-d314847b` 的 Agent token 由安装时下发并写入 `/etc/imagehub/agent.env`；
-- 我们的租约域名（例如 `PADDLEOCR`，或 OCR 分类下的子租约）。
+已解决：租约 API 为 `/api/cluster/lease/{acquire,release,renew}`（`X-Agent-Token`，server_id 由令牌映射）；
+71 的 Agent token 在 `/etc/imagehub/agent.env`；租约域名 **`PADDLEOCR`** 已上线。
 
 ### 5.2 VL 接口兼容性
 
@@ -247,7 +244,7 @@ UI 的 `vl16` 是 HPS API：
 ### 6.1 模型
 
 - PP-OCRv6：PaddleX 官方检测/识别/方向模型，落到 `/opt/models/PaddlePaddle/PP-OCRv6/`；
-- VL-1.6：`PaddlePaddle/PaddleOCR-VL` 及 PP-DocLayout 版面模型，落到 `/opt/models/PaddlePaddle/PaddleOCR-VL/`；
+- VL 1.8：`PaddlePaddle/PaddleOCR-VL` 及 PP-DocLayout 版面模型，落到 `/opt/models/PaddlePaddle/PaddleOCR-VL/`；
 - 只放权重，不放代码；下载校验后原子改名。
 
 ### 6.2 容器
@@ -301,7 +298,7 @@ UI 的 `vl16` 是 HPS API：
 - **VL API 兼容性未知**：PaddleX VL 与 UI 的 HPS `/layout-parsing` 可能不一致，必须先 PoC。
 - 跨机租约已启用（历史风险，已解决）。
 - **网关 SPOF**：0 GPU 网关挂了，VL/v6 都不可用。
-- **PaddleX 版本**：VL-1.6 需 PaddleOCR/PaddleX 3.6；PP-OCRv6 需 3.7+；镜像/模型要锁版本。
+- **PaddleX 版本**：VL 1.8 需对应 PaddleX 版本（以现网镜像为准）；PP-OCRv6 需 3.7+；镜像/模型要锁版本。
 - **旧 5561**：切换后必须停 `paddleocr-gpu`，否则绕过网关。
 - **.70 HPS 与本方案二选一**：不要同时维护两条 VL 路线。
 
