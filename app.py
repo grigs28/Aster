@@ -60,7 +60,7 @@ from starlette.concurrency import run_in_threadpool
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.39.10"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.39.11"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-12"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -4847,14 +4847,19 @@ def _server_managed_gpus(s):
     else:
         st = _agent_status_get(sid)
         actual = _agent_gpu_indices(st)
-        if not actual:
+        if (st or {}).get("online"):
+            # Agent 在线：以实时结果为准，哪怕报告 0 张卡，也不能用旧缓存翻盘
+            pass
+        else:
             if (not (s or {}).get("enabled", True)):
                 return []
             try:
                 ts = float((s or {}).get("gpus_cached_at") or 0)
             except (TypeError, ValueError):
                 ts = 0.0
-            if not ts or time.time() - ts > _GPU_CACHE_MAX_S:
+            now = time.time()
+            if (not ts or ts > now + 300
+                    or now - ts > _GPU_CACHE_MAX_S):
                 return []
             cached = (s or {}).get("gpus_cached") or []
             for g in cached:

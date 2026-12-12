@@ -170,6 +170,8 @@ class ClusterGpuCacheTests(unittest.TestCase):
 
     def tearDown(self):
         imagehub._settings["servers"] = self._old or []
+        with imagehub._agent_status_lock:
+            imagehub._agent_status.pop("srv-a", None)
 
     def test_stale_cache_not_authorized(self):
         imagehub._settings["servers"][0]["gpus_cached_at"] = 0
@@ -191,6 +193,16 @@ class ClusterGpuCacheTests(unittest.TestCase):
                 "qwen": {"gpus": [1], "workers": 1}}}}})
         self.assertEqual(r.status_code, 200, r.text)
 
+    def test_online_empty_gpus_ignores_cache(self):
+        srv = imagehub._settings["servers"][0]
+        srv["gpus_cached"] = [0]
+        srv["gpus_cached_at"] = time.time()
+        with imagehub._agent_status_lock:
+            imagehub._agent_status["srv-a"] = {
+                "online": True, "gpus": [], "managed_gpus": [],
+                "checked": time.time()}
+        self.assertEqual(imagehub._server_managed_gpus(srv), [])
+
     def test_lease_managed_requires_live_agent(self):
         # 缓存再新也不能给租约；只有实时 Agent 上报才算
         imagehub._settings["servers"][0]["gpus_cached"] = [0, 1, 2, 3]
@@ -210,6 +222,8 @@ class ClusterFallbackTests(unittest.TestCase):
 
     def tearDown(self):
         imagehub._settings["servers"] = self._old or []
+        with imagehub._agent_status_lock:
+            imagehub._agent_status.pop("srv-a", None)
 
     def test_fallback_accepts_known_model(self):
         r = self.c.patch("/api/servers/srv-a", headers=ADMIN, json={
