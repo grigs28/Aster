@@ -103,6 +103,14 @@ class ClusterConfigNodeTests(unittest.TestCase):
         self.assertEqual(
             imagehub._settings["tts_models"]["cosyvoice3"]["workers"], 2)
 
+    def test_save_preserves_settings_mode(self):
+        imagehub._settings["backend"] = "direct"
+        self.assertTrue(imagehub._save_settings())
+        os.chmod(imagehub.SETTINGS_FILE, 0o640)
+        self.assertTrue(imagehub._save_settings())
+        mode = stat.S_IMODE(os.stat(imagehub.SETTINGS_FILE).st_mode)
+        self.assertEqual(mode, 0o640)
+
     def test_save_failure_rolls_back(self):
         imagehub._settings["img_models"] = {
             "zimage": {"gpus": [0], "workers": 1}}

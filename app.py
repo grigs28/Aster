@@ -39,6 +39,7 @@ import shutil
 import signal
 import socket
 import sqlite3
+import stat
 import subprocess
 import tempfile
 import threading
@@ -297,25 +298,45 @@ def _load_settings():
 _SETTINGS_LOCK = threading.RLock()
 
 
+def _settings_file_meta():
+    """沿用现有 settings.json 的权限/属主；新文件默认 0640（显式，不靠 umask）。"""
+    try:
+        st = os.stat(SETTINGS_FILE)
+        return stat.S_IMODE(st.st_mode), st.st_uid, st.st_gid
+    except OSError:
+        return 0o640, os.geteuid(), os.getegid()
+
+
 def _save_settings():
     """原子写 settings.json；返回是否成功（pull 需要知道失败）。"""
     tmp = ""
     try:
         with _SETTINGS_LOCK:
+            mode, uid, gid = _settings_file_meta()
             # 唯一临时名：避免并发写者互相覆盖同一个 .tmp
             tmp = (f"{SETTINGS_FILE}.{os.getpid()}."
-                   f"{threading.get_ident()}.tmp")
+                   f"{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp")
             # 保留上一版，供 pull 应用失败/人工回滚
             if os.path.exists(SETTINGS_FILE):
                 try:
                     shutil.copy2(SETTINGS_FILE, SETTINGS_FILE + ".prev")
                 except OSError:
                     pass
-            with open(tmp, "w", encoding="utf-8") as f:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                os.fchmod(f.fileno(), mode)
+                try:
+                    os.fchown(f.fileno(), uid, gid)
+                except OSError:
+                    pass
                 json.dump(_settings, f, ensure_ascii=False)
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(tmp, SETTINGS_FILE)
+            try:
+                os.chmod(SETTINGS_FILE, mode)
+            except OSError:
+                pass
             try:
                 dfd = os.open(os.path.dirname(SETTINGS_FILE), os.O_RDONLY)
                 try:
