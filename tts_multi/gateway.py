@@ -47,6 +47,15 @@ PY_GSV = "/opt/vLLM/GPT-SoVITS/.venv/bin/python"
 PY_VOX = "/opt/vLLM/VoxCPM2/.venv/bin/python"
 SETTINGS_FILE = os.environ.get("IMAGEHUB_SETTINGS", "/opt/vLLM/imagehub/settings.json")
 
+
+def _pick_py(*cands):
+    """按顺序选第一个存在的解释器：节点间 conda 环境不一致（71 无 moss-tts）。"""
+    for p in cands:
+        if p and os.path.exists(p):
+            return p
+    return cands[0]
+
+
 WORKERS = {
     "cosyvoice3": {
         "port": 5580, "py": PY_COSY,
@@ -110,7 +119,7 @@ WORKERS = {
         "srv_port": True,
     },
     "qwen3-tts": {
-        "port": 5940, "py": PY_MOSS,
+        "port": 5940, "py": _pick_py(PY_MOSS, PY_BREEZE, sys.executable),
         "mod": "tts_multi.workers.qwen3_tts_proxy_worker",
         "desc": "Qwen3-TTS 1.7B 三合一（预设/设计/克隆），BFF 自管生命周期，代理转发",
     },

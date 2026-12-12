@@ -60,7 +60,7 @@ from starlette.concurrency import run_in_threadpool
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.39.46"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.39.47"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-12"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -10243,7 +10243,7 @@ def _gw_post(path, data, content_type, timeout=1800):
                                     headers={"Content-Type": content_type,
                                              "X-Api-Key": key})
         try:
-            with urllib.request.urlopen(rq, timeout=timeout) as r:
+            with _AGENT_OPENER.open(rq, timeout=timeout) as r:
                 return r.status, r.read()
         except urllib.error.HTTPError as e:
             return e.code, e.read()

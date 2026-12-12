@@ -1,5 +1,11 @@
 ImageHub
 
+2026-12-13  v0.39.47 修复 TTS 透传在 71 的加载失败：
+- qwen3-tts 代理 worker 的解释器按 PY_MOSS → qwen-tts → 当前解释器回退，
+  71 无 moss-tts 环境也能启动；
+- 71 证书目录改为 grigs 可读（/opt/vLLM/imagehub/certs 755），
+  网关访问同机 BFF /api/status 不再因 CA 不可读判为不可达；
+- `_gw_post` 改用禁止重定向的 opener。
 2026-12-13  v0.39.46 VoiceHub 接入 TTS 71（网关透传）：
 - 新增 `ANY /api/tts/gw/{path}`：BFF 校验 ImageHub API Key（支持 X-Api-Key），
   按白名单透传到本机 5576 网关；保留状态码、Content-Type、WAV 字节与
