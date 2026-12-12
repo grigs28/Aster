@@ -6328,19 +6328,23 @@ def _agent_token_ok(tok):
 
 
 def _agent_server_by_token(tok):
-    """节点令牌 -> server_id；local 或已注册服务器的 Agent 令牌。"""
+    """节点令牌 -> server_id；local 或已注册服务器的 Agent 令牌。
+
+    先匹配已注册服务器，再匹配 local：历史上 70 的令牌曾与中心 local 令牌相同，
+    若先匹配 local，70 的租约/配置会被错误归属到本机。
+    """
     if not tok:
         return ""
     h = _agent_hash(tok)
-    lh = str(_settings.get("local_agent_token_hash") or "")
-    if lh and hmac.compare_digest(h, lh):
-        return "local"
     for s in _servers_cfg():
         if not isinstance(s, dict) or not s.get("enabled", True):
             continue
         th = str(s.get("agent_token_hash") or "")
         if th and hmac.compare_digest(h, th):
             return str(s.get("id") or "")
+    lh = str(_settings.get("local_agent_token_hash") or "")
+    if lh and hmac.compare_digest(h, lh):
+        return "local"
     return ""
 
 

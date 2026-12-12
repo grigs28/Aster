@@ -125,6 +125,15 @@ class ClusterConfigCenterTests(unittest.TestCase):
                        headers={"X-Agent-Token": "tok-a"}).json()
         self.assertEqual(d["domains"]["TTS"]["tts_gpu_workers"], {"0": 1})
 
+    def test_token_collision_prefers_registered_server(self):
+        # 历史状态：70 令牌与中心 local 令牌相同；应归属已注册服务器而不是 local
+        imagehub._settings["local_agent_token_hash"] = imagehub._agent_hash(
+            "tok-a")
+        r = self.c.get("/api/cluster/config",
+                       headers={"X-Agent-Token": "tok-a"})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["server_id"], "srv-a")
+
     def test_local_token_maps_to_local_and_empty_domains(self):
         imagehub._settings["local_agent_token_hash"] = imagehub._agent_hash(
             "tok-local")
