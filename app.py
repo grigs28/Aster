@@ -60,7 +60,7 @@ from starlette.concurrency import run_in_threadpool
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.39.25"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.39.26"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-12"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -544,8 +544,10 @@ def _clean_img_models(raw, allowed_gpus=None):
             if g in allowed and g not in gpus:
                 gpus.append(g)
         if gpus:
-            if m in ("h3v", "k6") and len(gpus) != 1:
-                raise HTTPException(400, f"{m} 必须是 1 张 GPU")
+            if m == "h3v" and not (1 <= len(gpus) <= 2):
+                raise HTTPException(400, "Tela 视频可选 1~2 张 GPU")
+            if m == "k6" and not (1 <= len(gpus) <= 4):
+                raise HTTPException(400, "k6 可选 1~4 张 GPU")
             if m == "h3ray" and len(gpus) != 2:
                 raise HTTPException(400, "Raylight 双卡必须是正好 2 张 GPU")
             try:
@@ -1292,10 +1294,37 @@ SERVICES = {
                 "CUDA_VISIBLE_DEVICES": "1"},
         "needs": ["/opt/kandinsky6-lite/model_index.json"],
     },
+    # k6 多实例：每张卡一个进程（端口依次 5579/5581/5583）
+    "k6b": {
+        "port": 5579, "cwd": "/opt/kandinsky6-service",
+        "app": "kandinsky6_service:app",
+        "health_path": "/health",
+        "env": {"KANDINSKY_MODEL_DIR": "/opt/kandinsky6-lite",
+                "CUDA_VISIBLE_DEVICES": "0"},
+        "needs": ["/opt/kandinsky6-lite/model_index.json"],
+    },
+    "k6c": {
+        "port": 5581, "cwd": "/opt/kandinsky6-service",
+        "app": "kandinsky6_service:app",
+        "health_path": "/health",
+        "env": {"KANDINSKY_MODEL_DIR": "/opt/kandinsky6-lite",
+                "CUDA_VISIBLE_DEVICES": "0"},
+        "needs": ["/opt/kandinsky6-lite/model_index.json"],
+    },
+    "k6d": {
+        "port": 5583, "cwd": "/opt/kandinsky6-service",
+        "app": "kandinsky6_service:app",
+        "health_path": "/health",
+        "env": {"KANDINSKY_MODEL_DIR": "/opt/kandinsky6-lite",
+                "CUDA_VISIBLE_DEVICES": "0"},
+        "needs": ["/opt/kandinsky6-lite/model_index.json"],
+    },
 }
 
 # k6 内部令牌在 SERVICES 定义后注入（持久化，BFF 重启后仍可复用已驻留实例）
 SERVICES["k6"]["env"]["K6_TOKEN"] = K6_TOKEN
+for _k6x in ("k6b", "k6c", "k6d"):
+    SERVICES[_k6x]["env"]["K6_TOKEN"] = K6_TOKEN
 
 def _model_ready(model_key):
     """模型是否可用：服务已接入且权重文件存在"""
@@ -2600,6 +2629,14 @@ def start_service(svc_key, timeout=600):
     env = os.environ.copy()
     env.update({k: str(v) for k, v in svc.get("env", {}).items()})
     _img_gpus = (_settings.get("img_models", {}).get(svc_key) or {}).get("gpus")
+    if svc_key in ("k6", "k6b", "k6c", "k6d"):
+        # k6 多实例：按 k6 的 gpus 顺序绑定到各实例（每卡一个进程）
+        k6g = ((_settings.get("img_models") or {}).get("k6") or {}).get("gpus") or []
+        idx = {"k6": 0, "k6b": 1, "k6c": 2, "k6d": 3}[svc_key]
+        _img_gpus = [int(k6g[idx])] if idx < len(k6g) else []
+    if svc_key == "h3v2" and not _img_gpus:
+        # 第二 Tela 实例沿用 h3v 的选卡（第二个 GPU）
+        _img_gpus = ((_settings.get("img_models") or {}).get("h3v") or {}).get("gpus") or []
     if svc_key in ("h3t", "h3v", "h3v2"):
         # Tela 容器按单卡运行，GPU 由设置页决定；h3v2 用另一张 0/1 卡
         if svc_key == "h3v2":
@@ -3265,8 +3302,11 @@ def _target_concurrency(target):
         # TTS 并发 = 当前配置下最大的总实例数（卡数 × 每卡 worker）
         return max(1, _tts_total_workers(), len(TTS_WORKERS))
     if target == "direct:h3v":
-        # Tela 池：1 或 2 个实例，每实例独占一张卡
+        # Tela 池：设置里选几张卡就几个实例，每实例独占一张卡
         return _tela_pool_size()
+    if target == "direct:k6":
+        # k6 多实例：每张卡一个进程
+        return _k6_pool_size()
     if target.startswith("comfy:") or target.startswith("direct:"):
         # 直连 pipeline 不是线程安全的、ComfyUI 全局串行，均固定 1
         return 1
@@ -4191,6 +4231,9 @@ def _tela_pool_size():
         n = int(_settings.get("vid_tela_instances") or 1)
     except (TypeError, ValueError):
         n = 1
+    g = ((_settings.get("img_models") or {}).get("h3v") or {}).get("gpus") or []
+    # 新规则：选了几张卡就几个实例；未配置时才用旧 vid_tela_instances
+    n = len(g) if g else n
     return max(1, min(2, n))
 
 
@@ -4199,6 +4242,18 @@ def _tela_pool_services():
 
 
 _TELA_POOL = SlotPool(_tela_pool_services)
+
+
+def _k6_pool_size():
+    g = ((_settings.get("img_models") or {}).get("k6") or {}).get("gpus") or []
+    return max(1, min(4, len(g) or 1))
+
+
+def _k6_pool_services():
+    return ["k6", "k6b", "k6c", "k6d"][:_k6_pool_size()]
+
+
+_K6_POOL = SlotPool(_k6_pool_services)
 
 
 def _video_worker_http(job_id, req, svc_key):
@@ -4220,27 +4275,35 @@ def _video_worker_http(job_id, req, svc_key):
                     # Tela 池：每个实例独占一张卡；整机只保留池内服务
                     pool_slot = _TELA_POOL.acquire(what="Tela 实例")
                     work_svc = pool_slot
+                elif svc_key == "k6":
+                    # k6 多实例：每张卡一个进程
+                    pool_slot = _K6_POOL.acquire(what="Kandinsky6 实例")
+                    work_svc = pool_slot
                 else:
                     work_svc = svc_key
                     acquire_model(work_svc)
                 try:
                     _video_set(job_id, svc=work_svc)
                     if pool_slot:
-                        keep = set(_tela_pool_services()) | {work_svc}
+                        pool_svcs = (_tela_pool_services() if svc_key == "h3v"
+                                     else _k6_pool_services())
+                        keep = set(pool_svcs) | {work_svc}
                         for k in SERVICES:
                             if k not in keep:
                                 stop_service(k)
                         start_service(work_svc)
                         with _cond:
-                            _state["loaded"] = "h3v"
+                            _state["loaded"] = ("h3v" if svc_key == "h3v"
+                                                else "k6")
                             _state["active"] += 1
                         pool_counted = True
                     port = SERVICES[work_svc]["port"]
                     hdr = ({"X-K6-Token": SERVICES["k6"]["env"]["K6_TOKEN"]}
-                           if work_svc == "k6" else None)
+                           if work_svc in ("k6", "k6b", "k6c", "k6d")
+                           else None)
                     payload = {"prompt": req.prompt, "size": req.size,
                                "audio": req.audio}
-                    if work_svc == "k6":
+                    if work_svc in ("k6", "k6b", "k6c", "k6d"):
                         payload["seconds"] = float(req.seconds)
                     elif req.frames:
                         payload["frames"] = int(req.frames)
@@ -4318,7 +4381,10 @@ def _video_worker_http(job_id, req, svc_key):
                             with _cond:
                                 _state["active"] = max(0, _state["active"] - 1)
                                 _cond.notify_all()
-                        _TELA_POOL.release(pool_slot)
+                        if svc_key == "h3v":
+                            _TELA_POOL.release(pool_slot)
+                        else:
+                            _K6_POOL.release(pool_slot)
                     else:
                         release_model()
     except Exception as e:
@@ -6471,7 +6537,7 @@ def _agent_service_manifest():
             continue
         if not (s.get("app") or s.get("cmd") or s.get("container")):
             continue
-        if name == "k6":
+        if name == "k6" or str(name).startswith("k6"):
             # k6 启动需要 K6_TOKEN；在节点级密钥注入方案落地前不交给 Agent
             continue
         env = {str(k): str(v) for k, v in (s.get("env") or {}).items()

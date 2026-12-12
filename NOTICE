@@ -1,5 +1,10 @@
 ImageHub
 
+2026-12-12  v0.39.26 VID 按设置多卡各跑（h3v/k6 每卡一实例）：
+- h3v 选 N 张卡 → N 个 Tela 实例（h3v/h3v2），并发=N；
+- k6 选 N 张卡 → N 个 k6 进程（k6/k6b/k6c/k6d，端口 5574/5579/5581/5583），并发=N；
+- start_service 按选卡顺序绑定单卡；_clean_img_models 放开 h3v 1~2、k6 1~4；
+- 抽屉 h3v/k6 可多选卡、卡数=选中数、并发=卡数；已部署 50/70/71。
 2026-12-12  v0.39.25 h3v/k6 可在 GPU0 或 GPU1 单卡加载：
 - k6 不再写死 GPU1；纳入 img_models 校验（必须 1 张卡），start_service 按配置绑定；
 - 抽屉 h3v/k6 均可选 GPU0 或 GPU1（单卡、互斥，卡数固定1），历史默认 GPU1；

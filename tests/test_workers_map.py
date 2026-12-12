@@ -28,15 +28,15 @@ class CleanWorkersMapTests(unittest.TestCase):
         self.assertEqual(out["qwen"]["concurrency"], 1)
         self.assertEqual(len(out["qwen"]["gpus"]), 2)
 
-    def test_k6_single_gpu_configurable(self):
+    def test_k6_multi_instance_configurable(self):
         out = imagehub._clean_img_models(
-            {"k6": {"gpus": [0], "workers": 1, "cards": 1,
-                    "concurrency": 1}}, allowed_gpus=[0, 1])
-        self.assertEqual(out["k6"]["gpus"], [0])
+            {"k6": {"gpus": [0, 1], "workers": 1, "cards": 2,
+                    "concurrency": 2}}, allowed_gpus=[0, 1])
+        self.assertEqual(out["k6"]["gpus"], [0, 1])
         with self.assertRaises(Exception):
             imagehub._clean_img_models(
-                {"k6": {"gpus": [0, 1], "workers": 1}},
-                allowed_gpus=[0, 1])
+                {"k6": {"gpus": [0, 1, 2, 3, 4], "workers": 1}},
+                allowed_gpus=[0, 1, 2, 3, 4])
 
     def test_img_rejects_map_gpu_outside(self):
         with self.assertRaises(Exception):
@@ -61,6 +61,32 @@ class CleanWorkersMapTests(unittest.TestCase):
         self.assertEqual(out["paraformer-zh"]["workers_map"],
                          {"0": 2, "1": 1})
         self.assertEqual(out["paraformer-zh"]["concurrency"], 3)
+
+
+class VidPoolTests(unittest.TestCase):
+    def setUp(self):
+        self._old = imagehub._settings.get("img_models")
+
+    def tearDown(self):
+        imagehub._settings["img_models"] = self._old
+
+    def test_h3v_pool_follows_gpus(self):
+        imagehub._settings["img_models"] = {"h3v": {"gpus": [0, 1]}}
+        self.assertEqual(imagehub._tela_pool_size(), 2)
+        self.assertEqual(imagehub._tela_pool_services(), ["h3v", "h3v2"])
+
+    def test_k6_pool_follows_gpus(self):
+        imagehub._settings["img_models"] = {"k6": {"gpus": [0, 1, 2, 3]}}
+        self.assertEqual(imagehub._k6_pool_size(), 4)
+        self.assertEqual(imagehub._k6_pool_services(),
+                         ["k6", "k6b", "k6c", "k6d"])
+
+    def test_h3v_k6_multi_card_clean(self):
+        out = imagehub._clean_img_models(
+            {"h3v": {"gpus": [0, 1]}, "k6": {"gpus": [0, 1, 2]}},
+            allowed_gpus=[0, 1, 2, 3])
+        self.assertEqual(out["h3v"]["gpus"], [0, 1])
+        self.assertEqual(out["k6"]["gpus"], [0, 1, 2])
 
 
 class PoolWorkersMapTests(unittest.TestCase):

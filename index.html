@@ -2584,7 +2584,8 @@ function srvDrawerOpen(s){
         }
         if(n > 0) per[g] = n;
       });
-      const needCards = (k === "IMG") ? (SRV_NEED[m] || useG.length || 1) : 1;
+      const needCards = (k === "IMG" || m === "h3v" || m === "k6")
+        ? Math.max(SRV_NEED[m] || 1, useG.length || 1) : 1;
       const synthetic = SRV_FIXED.has(m) || !(cfg && Object.keys(cfg).length);
       models[k][m] = {
         gpus: useG,
@@ -2706,7 +2707,8 @@ function srvDrawerMergeEffective(d){
       const conc = (k === "TTS" || k === "ASR")
         ? Math.max(1, Math.min(64, Number(cfg.concurrency) || w))
         : Math.max(1, Math.min(16, Number(cfg.concurrency) || w));
-      const needCards = (k === "IMG") ? (SRV_NEED[m] || gs.length || 1) : 1;
+      const needCards = (k === "IMG" || m === "h3v" || m === "k6")
+        ? Math.max(SRV_NEED[m] || 1, gs.length || 1) : 1;
       SRV_DRW.models[k][m] = {gpus: gs, per, workers: w,
         synthetic: false,
         cards: Math.max(1, Math.min(16, Number(cfg.cards) || needCards)),
@@ -2863,11 +2865,14 @@ function srvDrawerRenderPane(){
     const concMax = (k === "IMG") ? 16 : 64;
     const needCards = Math.max(1, Number(cfg.cards) || (k === "IMG"
       ? (SRV_NEED[m] || used) : Math.max(1, used)));
-    const defConc = (k === "IMG" || k === "VID")
-      ? Math.max(1, Math.floor(sum / Math.max(1, needCards)))
-      : Math.max(1, sum);
-    const conc = `<span class="sub" title="自动计算：${k === "IMG"
-      ? "各卡 worker 之和 ÷ 卡数" : "各卡 worker 之和"}">${defConc}</span>`;
+    const perInstance = (m === "h3v" || m === "k6");
+    const defConc = (perInstance || k === "TTS" || k === "ASR")
+      ? Math.max(1, sum)
+      : Math.max(1, Math.floor(sum / Math.max(1, needCards)));
+    const conc = `<span class="sub" title="自动计算：${perInstance
+      ? "各卡 worker 之和（每卡一实例）"
+      : (k === "IMG" || k === "VID")
+        ? "各卡 worker 之和 ÷ 卡数" : "各卡 worker 之和"}">${defConc}</span>`;
     const design = (k === "TTS")
       ? `<input type="checkbox" ${SRV_DESIGN.has(m) ? "checked" : ""} onclick="return false"
            style="cursor:default" title="${SRV_DESIGN.has(m) ? "支持设计音色" : "无设计能力，设计请求走兜底模型"}">`
@@ -2914,16 +2919,18 @@ function srvDrawerGpuNum(inp){
   n = Math.min(max, n);
   cfg.per = cfg.per || {};
   cfg.synthetic = false;
-  if((m === "h3v" || m === "k6") && n > 0) cfg.per = {};   // 单卡引擎
   if(n > 0) cfg.per[g] = n; else delete cfg.per[String(g)];
   cfg.gpus = Object.keys(cfg.per).map(Number).sort((a, b) => a - b);
   const vals = Object.values(cfg.per).map(Number).filter(x => x > 0);
   cfg.workers = vals.length ? Math.max.apply(null, vals) : 1;
-  if(k === "TTS" || k === "ASR"){
-    cfg.concurrency = Math.max(1, vals.reduce((a, b) => a + b, 0));
+  const sumW = vals.reduce((a, b) => a + b, 0);
+  if(k === "TTS" || k === "ASR" || m === "h3v" || m === "k6"){
+    cfg.concurrency = Math.max(1, sumW);
+    if(m === "h3v" || m === "k6"){
+      cfg.cards = Math.max(1, Math.min(4, cfg.gpus.length || 1));
+    }
   } else {
     const cards = Math.max(1, Number(cfg.cards) || SRV_NEED[m] || cfg.gpus.length);
-    const sumW = vals.reduce((a, b) => a + b, 0);
     cfg.concurrency = Math.max(1, Math.floor(sumW / Math.max(1, cards)));
   }
   SRV_DRW.dirty[k] = true;
@@ -2939,8 +2946,7 @@ function srvDrawerCards(inp){
   let n = parseInt(inp.value || "1", 10);
   if(isNaN(n)) n = 1;
   cfg.synthetic = false;
-  const fixed = (m === "h3v" || m === "k6") ? 1
-    : (m === "h3ray") ? 2 : 0;
+  const fixed = (m === "h3ray") ? 2 : 0;
   cfg.cards = fixed || Math.max(1, Math.min(16, n));
   if(k === "IMG"){
     const sum = Object.values(cfg.per || {}).reduce((a, b) => a + Number(b || 0), 0);
@@ -2996,9 +3002,12 @@ function srvDrawerBody(){
                      cards: Math.max(1, Math.min(16, Number(cfg.cards) || 1))};
         const cards = Math.max(1, Number(cfg.cards) || 1);
         const sumW = vals.reduce((a, b) => a + b, 0);
-        row.concurrency = (k === "IMG" || k === "VID")
-          ? Math.max(1, Math.min(16, Math.floor(sumW / cards)))
-          : Math.max(1, Math.min(64, sumW));
+        const perInstance = (m === "h3v" || m === "k6");
+        row.concurrency = (perInstance || k === "TTS" || k === "ASR")
+          ? Math.max(1, Math.min(64, sumW))
+          : (k === "IMG" || k === "VID")
+            ? Math.max(1, Math.min(16, Math.floor(sumW / cards)))
+            : Math.max(1, Math.min(64, sumW));
         models[m] = row;
       });
       if(hasReal) item.models = models;
@@ -3036,10 +3045,12 @@ function srvDrawerValidate(body){
     const item = (body.domains || {})[k];
     if(!item || !item.models) continue;
     if(k === "VID"){
-      if(item.models.h3v && item.models.h3v.gpus.length !== 1)
-        return "VID h3v（Tela）必须正好选择 1 张 GPU（当前 " + item.models.h3v.gpus.length + " 张）";
-      if(item.models.k6 && item.models.k6.gpus.length !== 1)
-        return "VID k6（Kandinsky6）必须正好选择 1 张 GPU（当前 " + item.models.k6.gpus.length + " 张）";
+      if(item.models.h3v && !(item.models.h3v.gpus.length >= 1
+          && item.models.h3v.gpus.length <= 2))
+        return "VID h3v（Tela）可选 1~2 张 GPU（当前 " + item.models.h3v.gpus.length + " 张）";
+      if(item.models.k6 && !(item.models.k6.gpus.length >= 1
+          && item.models.k6.gpus.length <= 4))
+        return "VID k6（Kandinsky6）可选 1~4 张 GPU（当前 " + item.models.k6.gpus.length + " 张）";
       if(item.models.h3ray && item.models.h3ray.gpus.length !== 2)
         return "VID h3ray（Raylight）必须正好选择 2 张 GPU（当前 " + item.models.h3ray.gpus.length + " 张）";
     }
