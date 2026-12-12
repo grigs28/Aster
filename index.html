@@ -2840,10 +2840,8 @@ function srvDrawerRenderPane(){
     const defConc = (k === "IMG")
       ? Math.max(1, Math.floor(sum / Math.max(1, needCards)))
       : Math.max(1, sum);
-    const conc = `<input type="number" min="1" max="${concMax}"
-      value="${Math.max(1, Number(cfg.concurrency) || defConc)}"
-      data-drvconc="${k}|${m}" onchange="srvDrawerConc(this)"
-      title="${k === "IMG" ? "并发实例数（双卡 split 不等于 2）" : "并发实例数"}">`;
+    const conc = `<span class="sub" title="自动计算：${k === "IMG"
+      ? "各卡 worker 之和 ÷ 卡数" : "各卡 worker 之和"}">${defConc}</span>`;
     const design = (k === "TTS")
       ? `<input type="checkbox" ${SRV_DESIGN.has(m) ? "checked" : ""} onclick="return false"
            style="cursor:default" title="${SRV_DESIGN.has(m) ? "支持设计音色" : "无设计能力，设计请求走兜底模型"}">`
@@ -2959,12 +2957,11 @@ function srvDrawerBody(){
         gpus.forEach((g, idx) => { wm[String(g)] = vals[idx]; });
         const row = {gpus, workers: Math.max.apply(null, vals), workers_map: wm,
                      cards: Math.max(1, Math.min(16, Number(cfg.cards) || 1))};
-        if(k === "IMG"){
-          row.concurrency = Math.max(1, Math.min(16, Number(cfg.concurrency) || 1));
-        } else if(k === "TTS" || k === "ASR"){
-          row.concurrency = Math.max(1, Math.min(64,
-            Number(cfg.concurrency) || vals.reduce((a, b) => a + b, 0)));
-        }
+        const cards = Math.max(1, Number(cfg.cards) || 1);
+        const sumW = vals.reduce((a, b) => a + b, 0);
+        row.concurrency = (k === "IMG")
+          ? Math.max(1, Math.min(16, Math.floor(sumW / cards)))
+          : Math.max(1, Math.min(64, sumW));
         models[m] = row;
       });
       item.models = models;
