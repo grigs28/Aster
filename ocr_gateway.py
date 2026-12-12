@@ -1001,6 +1001,10 @@ def main():
     srv.daemon_threads = True
     print(f"ocr-gateway listening on {host}:{port} -> {UPSTREAM} "
           f"mode={MODE} server={SERVER_ID} gpu={GPU}", flush=True)
+    if CONTROLLER_URL:
+        # 只打印地址与等待参数；令牌、完整 request_id 一律不入日志
+        print(f"controller mode: {CONTROLLER_URL} wait_s={CONTROLLER_WAIT_S} "
+              f"uid={CONTROLLER_UID}", flush=True)
     srv.serve_forever()
 
 

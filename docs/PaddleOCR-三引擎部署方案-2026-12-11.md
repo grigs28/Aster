@@ -384,6 +384,26 @@ UI 的 `vl16` 是 HPS API：
 - 已用 mock 控制器验证：ensure/touch/heartbeat/end 顺序、ensure 503/504 映射、
   start 失败不转发、控制器 socket 属主不符时 503 且不转发、health 白名单
   （不泄漏内部 request_id）、未知路径 404；**未部署到 71，未切换生产**。
+- **脱敏日志示例**（P2 联调时用于对照；日志只含 `request_id` 前 8 位，
+  不出现令牌、完整 request_id 或控制器内部活动表）：
+
+  ```text
+  # 启动（开启控制器模式时多一行；不含令牌）
+  ocr-gateway listening on 0.0.0.0:5562 -> http://127.0.0.1:7862 mode=cluster server=srv-d314847b gpu=0
+  controller mode: http://127.0.0.1:7870 wait_s=180 uid=0
+
+  # heartbeat 抖动：请求继续，单条告警
+  controller heartbeat failed engine=vl request=3f2a9c1d err=timeout
+
+  # end 三次重试仍失败：活动会由控制器按 stale 上限回收
+  controller touch(end) failed engine=vl request=3f2a9c1d
+
+  # worker 15s 未结束（异常路径）
+  controller touch worker stuck request=3f2a9c1d
+  ```
+
+  对客户端只返回 `{"ok": false, "error": "<控制器 error 或 fail-closed 原因>"}`，
+  不夹带控制器地址、令牌或活动 ID。
 - 已知差距（不假装已满足）：08 UI 发往 5562 之前的全局排队数（`pending_count`）
   未上报，§18.5 的“控制器可见队列”当前不含这部分；`/health` 中的
   `waiting_lease/loading/ready/draining/lease_lost/error` 等状态由控制器返回，
