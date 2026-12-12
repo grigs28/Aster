@@ -230,7 +230,8 @@ os.makedirs(TTS_OUT_DIR, exist_ok=True)
 os.makedirs(TTS_BATCH_ROOT, exist_ok=True)
 os.makedirs(TTS_VOICES_DIR, exist_ok=True)
 
-SETTINGS_FILE = os.path.join(BASE_DIR, "settings.json")
+SETTINGS_FILE = (os.environ.get("IMAGEHUB_SETTINGS")
+                 or os.path.join(BASE_DIR, "settings.json"))
 _DEF_SETTINGS = {"backend": "direct", "gate": False, "clocks": False,
                  "domain_targets": {},
                  "queue_limit": 500, "queue_timeout": 600,
@@ -448,9 +449,10 @@ def _gpu_indices():
         return list(_gpu_idx_cache["idx"])
 
 
-def _clean_tts_gpu_workers(raw):
+def _clean_tts_gpu_workers(raw, allowed_gpus=None):
     """{gpu: worker数}；0 表示不用该 GPU，正数为并发 worker 数（不设单卡上限）。"""
-    allowed = set(_gpu_indices())
+    allowed = set(allowed_gpus if allowed_gpus is not None
+                  else _gpu_indices())
     out = {}
     for k, v in (raw or {}).items():
         try:
@@ -474,9 +476,10 @@ def _clean_tts_gpu_workers(raw):
     return {k: out[k] for k in sorted(out, key=int)}
 
 
-def _clean_img_models(raw):
+def _clean_img_models(raw, allowed_gpus=None):
     """图像模型 GPU 配置：{model: {gpus: [卡...]}}，空 = 用 SERVICES 默认。"""
-    allowed = set(_gpu_indices())
+    allowed = set(allowed_gpus if allowed_gpus is not None
+                  else _gpu_indices())
     out = {}
     for m, cfg in (raw or {}).items():
         if m not in IMG_MODELS:
@@ -502,16 +505,19 @@ def _clean_img_models(raw):
     return out
 
 
-def _clean_tts_models(raw):
+def _clean_tts_models(raw, allowed_gpus=None, base=None):
     """多模型 TTS 配置：{model: {gpus: [卡...], workers: 每卡 worker 数}}。
 
     TTS 每个实例只占一张卡（cards 固定 1）；网关按
     总实例 = 勾选卡数 × 每卡 worker 启动 worker。
     audio.cpp 系列每卡固定 1 个实例；兼容旧格式 {gpu: worker 数}。
+    base 传 {} 表示不合并本机旧配置（中心校验/整表快照用）。
     """
-    allowed = set(_gpu_indices())
+    allowed = set(allowed_gpus if allowed_gpus is not None
+                  else _gpu_indices())
     # 以现有配置为底，避免部分更新时清空其他模型
-    base = dict(_settings.get("tts_models") or {})
+    if base is None:
+        base = dict(_settings.get("tts_models") or {})
     out = {}
     for m in TTS_CFG_MODELS:
         cfg = base.get(m) or {}
@@ -581,11 +587,13 @@ def _clean_tts_models(raw):
     return out
 
 
-def _clean_asr_models(raw):
+def _clean_asr_models(raw, allowed_gpus=None, base=None):
     """ASR 配置：{model: {gpus: [卡...], workers: 每卡 worker 数}}。
     每实例只占一张卡；总实例 = 卡数 × 每卡 worker；cards 固定 1。"""
-    allowed = set(_gpu_indices())
-    base = dict(_settings.get("asr_models") or {})
+    allowed = set(allowed_gpus if allowed_gpus is not None
+                  else _gpu_indices())
+    if base is None:
+        base = dict(_settings.get("asr_models") or {})
     out = {}
     for m in ASR_CFG_MODELS:
         cfg = base.get(m) or {}
@@ -4729,6 +4737,131 @@ def _local_domain_on(k):
     return True
 
 
+_CLUSTER_MODEL_DOMAINS = {
+    "IMG": tuple(m for m in IMG_MODELS if m not in ("h3v", "h3ray")),
+    "VID": ("h3v", "h3ray"),
+    "TTS": TTS_CFG_MODELS,
+    "ASR": ASR_CFG_MODELS,
+}
+
+
+def _server_cfg_by_id(sid):
+    for s in _servers_cfg():
+        if isinstance(s, dict) and str(s.get("id") or "") == str(sid):
+            return s
+    return None
+
+
+def _server_managed_gpus(s):
+    """该服务器的可选 GPU：优先在线 Agent 上报，其次上次缓存。"""
+    sid = str((s or {}).get("id") or "")
+    if sid == "local":
+        try:
+            return sorted(int(g) for g in (_settings.get("managed_gpus") or []))
+        except (TypeError, ValueError):
+            return []
+    st = _agent_status_get(sid)
+    mg = st.get("managed_gpus") if isinstance(st, dict) else None
+    if not mg:
+        mg = (s or {}).get("managed_gpus_cached")
+    out = []
+    for g in (mg or []):
+        try:
+            g = int(g)
+        except (TypeError, ValueError):
+            continue
+        if g >= 0 and g not in out:
+            out.append(g)
+    return sorted(out)
+
+
+def _server_config_epoch(s):
+    e = str((s or {}).get("config_epoch") or "")
+    if not e:
+        e = uuid.uuid4().hex[:12]
+        if isinstance(s, dict):
+            s["config_epoch"] = e
+    return e
+
+
+def _server_config_revision(s):
+    try:
+        return max(0, int((s or {}).get("config_revision") or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _clean_cluster_models(domain, raw, allowed_gpus):
+    """中心侧校验某域的整表配置（不合并中心本机 settings）。"""
+    if not isinstance(raw, dict):
+        raise HTTPException(400, "models 需为对象")
+    allowed_keys = _CLUSTER_MODEL_DOMAINS.get(domain)
+    if allowed_keys is None:
+        raise HTTPException(400, f"{domain} 不支持下发模型表")
+    for m in raw:
+        if m not in allowed_keys:
+            raise HTTPException(400, f"{domain}: 不支持的模型 {m}")
+    if not raw:
+        return {}
+    if not allowed_gpus:
+        raise HTTPException(
+            400, "该服务器暂无受管 GPU 信息（Agent 未上报/离线），无法配置")
+    if domain in ("IMG", "VID"):
+        out = _clean_img_models(raw, allowed_gpus=allowed_gpus)
+        for m, cfg in raw.items():
+            if (cfg or {}).get("gpus") and m not in out:
+                raise HTTPException(
+                    400, f"{domain}.{m}: GPU 不在该服务器受管范围")
+        return out
+    if domain == "TTS":
+        out = _clean_tts_models(raw, allowed_gpus=allowed_gpus, base={})
+        for m, cfg in raw.items():
+            if (cfg or {}).get("gpus") and not (out.get(m) or {}).get("gpus"):
+                raise HTTPException(
+                    400, f"TTS.{m}: GPU 不在该服务器受管范围")
+        return out
+    out = _clean_asr_models(raw, allowed_gpus=allowed_gpus, base={})
+    for m, cfg in raw.items():
+        if (cfg or {}).get("gpus") and not (out.get(m) or {}).get("gpus"):
+            raise HTTPException(400, f"ASR.{m}: GPU 不在该服务器受管范围")
+    return out
+
+
+def _clean_cluster_tts_workers(raw, allowed_gpus):
+    out = _clean_tts_gpu_workers(raw, allowed_gpus=allowed_gpus)
+    for k, v in (raw or {}).items():
+        try:
+            g, n = int(k), int(v)
+        except (TypeError, ValueError):
+            continue
+        if n > 0 and str(g) not in out:
+            raise HTTPException(400, f"TTS GPU {g} 不在该服务器受管范围")
+    return out
+
+
+def _cluster_config_payload(s):
+    """只输出本服务器 managed 域，白名单字段，供节点拉取。"""
+    sid = str((s or {}).get("id") or "")
+    doms = {}
+    for k, v in ((s or {}).get("domains") or {}).items():
+        if k not in _CLUSTER_MODEL_DOMAINS or not isinstance(v, dict):
+            continue
+        if not v.get("managed"):
+            continue
+        item = {"enabled": bool(v.get("enabled")),
+                "models": v.get("models") if isinstance(v.get("models"), dict)
+                else {}}
+        if k == "TTS" and isinstance(v.get("tts_gpu_workers"), dict):
+            item["tts_gpu_workers"] = {
+                str(g): int(n) for g, n in v["tts_gpu_workers"].items()
+                if str(g).isdigit() and int(n) > 0}
+        doms[str(k)] = item
+    return {"server_id": sid,
+            "epoch": _server_config_epoch(s),
+            "revision": _server_config_revision(s),
+            "domains": doms}
+
+
 def _domain_state():
     """本机四域状态：stopped / loading / ready / busy（仅供 UI 展示）。"""
     out = {}
@@ -4853,6 +4986,9 @@ def api_servers(request: Request):
                     "local": False, "enabled": bool(s.get("enabled", True)),
                     "drain": bool(s.get("drain")),
                     "domains": s.get("domains") or {},
+                    "config_epoch": _server_config_epoch(s),
+                    "config_revision": _server_config_revision(s),
+                    "managed_gpus_cached": s.get("managed_gpus_cached") or [],
                     "gpus": st.get("gpus") or [],
                     "managed_gpus": st.get("managed_gpus") or [],
                     "resident": st.get("resident") or {},
@@ -4910,6 +5046,8 @@ def api_server_add(req: dict, request: Request):
     lst.append({"id": sid, "label": str(req.get("label") or addr),
                 "address": addr, "enabled": True, "drain": False,
                 "domains": doms,
+                "config_epoch": uuid.uuid4().hex[:12],
+                "config_revision": 0,
                 "agent_port": _AGENT_DEFAULT_PORT})
     _save_servers(lst)
     return {"ok": True}
@@ -4972,13 +5110,39 @@ def api_server_patch(sid: str, req: dict, request: Request):
             s["drain"] = bool(req.get("drain"))
         if isinstance(req.get("domains"), dict):
             d = s.get("domains") or {}
+            changed = False
             for k, v in req["domains"].items():
-                if k in _DOMAINS and isinstance(v, dict):
-                    cur = d.get(k) or {}
-                    if "enabled" in v:
-                        cur["enabled"] = bool(v.get("enabled"))
-                    d[k] = cur
+                if k not in _DOMAINS or not isinstance(v, dict):
+                    continue
+                cur = d.get(k) or {}
+                if "enabled" in v:
+                    cur["enabled"] = bool(v.get("enabled"))
+                    changed = True
+                if k in _CLUSTER_MODEL_DOMAINS:
+                    mg = _server_managed_gpus(s)
+                    if "managed" in v:
+                        cur["managed"] = bool(v.get("managed"))
+                        changed = True
+                    if "models" in v:
+                        cur["models"] = _clean_cluster_models(
+                            k, v.get("models") or {}, mg)
+                        cur["managed"] = True
+                        if k == "TTS":
+                            tw = v.get("tts_gpu_workers")
+                            if isinstance(tw, dict):
+                                cur["tts_gpu_workers"] = \
+                                    _clean_cluster_tts_workers(tw, mg)
+                            elif not cur.get("tts_gpu_workers") and cur["models"]:
+                                raise HTTPException(
+                                    400, "TTS 需同时提供 tts_gpu_workers")
+                        changed = True
+                d[k] = cur
             s["domains"] = d
+            if changed:
+                s["config_revision"] = _server_config_revision(s) + 1
+                _server_config_epoch(s)
+                s["config_updated_at"] = time.strftime(
+                    "%Y-%m-%dT%H:%M:%S%z")
         _save_servers(lst)
         return {"ok": True}
     raise HTTPException(404, "服务器不存在")
@@ -5410,6 +5574,29 @@ def api_cluster_lease_renew(req: dict, request: Request):
         l["expires_at"] = (time.time() + ttl) if ttl else 0.0
         _cluster_write_lease(l)
     return {"ok": True, "expires_at": l["expires_at"]}
+
+
+@app.get("/api/cluster/config")
+def api_cluster_config(request: Request):
+    """节点拉取自己的域调度表（X-Agent-Token → server_id，按服务器隔离）。"""
+    sid = _node_lease_auth(request)
+    s = None
+    if sid == "local":
+        body = {"server_id": "local", "epoch": "", "revision": 0,
+                "domains": {}}
+    else:
+        s = _server_cfg_by_id(sid)
+        if s is None:
+            # 令牌映射成功但服务器已删除：按无效令牌处理，避免枚举
+            raise HTTPException(401, "节点令牌无效")
+        body = _cluster_config_payload(s)
+    body.update({"ok": True, "schema_version": 1,
+                 "updated_at": str(s.get("config_updated_at") or "")
+                 if s else ""})
+    resp = JSONResponse(body)
+    resp.headers["Cache-Control"] = "no-store"
+    resp.headers["Vary"] = "X-Agent-Token"
+    return resp
 
 
 @app.post("/api/cluster/heartbeat")
@@ -5860,6 +6047,15 @@ def _agent_poll_once(s):
     with _agent_status_lock:
         prev = _agent_status.get(sid) or {}
         _agent_status[sid] = res
+    if sid and sid != "local" and res["online"] and res["managed_gpus"]:
+        try:
+            srv = _server_cfg_by_id(sid)
+            if (srv is not None
+                    and srv.get("managed_gpus_cached") != res["managed_gpus"]):
+                srv["managed_gpus_cached"] = res["managed_gpus"]
+                _save_settings()
+        except Exception:
+            pass
     if (not prev or prev.get("online") != res["online"]
             or (res.get("error") and res["error"] != prev.get("error"))):
         if res["online"]:

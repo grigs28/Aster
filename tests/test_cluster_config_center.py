@@ -1,0 +1,129 @@
+import os
+import tempfile
+import unittest
+
+TMP = tempfile.mkdtemp(prefix="imagehub-cluster-cfg-")
+os.environ.setdefault("IMAGEHUB_SETTINGS", os.path.join(TMP, "settings.json"))
+os.environ.setdefault("IMAGEHUB_DB", os.path.join(TMP, "imagehub.db"))
+os.environ.setdefault("IMAGEHUB_THUMBS", os.path.join(TMP, "thumbs"))
+os.environ.setdefault("IMAGEHUB_RUN", os.path.join(TMP, "run"))
+os.environ.setdefault("IMAGEHUB_OUTPUT", os.path.join(TMP, "output"))
+os.environ["IMAGEHUB_ADMIN_TOKEN"] = "test-admin-token"
+
+import app as imagehub  # noqa: E402
+from fastapi.testclient import TestClient  # noqa: E402
+
+ADMIN = {"X-Admin-Token": "test-admin-token"}
+
+
+def _server(sid, token, mg=(0,), domains=None, enabled=True):
+    return {"id": sid, "label": sid, "address": "192.168.0.99",
+            "enabled": enabled, "drain": False,
+            "domains": domains or {},
+            "agent_token_hash": imagehub._agent_hash(token),
+            "managed_gpus_cached": list(mg),
+            "config_epoch": "ep-" + sid, "config_revision": 0}
+
+
+class ClusterConfigCenterTests(unittest.TestCase):
+    def setUp(self):
+        imagehub._settings["servers"] = [
+            _server("srv-a", "tok-a"),
+            _server("srv-b", "tok-b"),
+        ]
+        imagehub._settings["local_agent_token_hash"] = ""
+        self.c = TestClient(imagehub.app)
+
+    def _patch(self, sid, body):
+        return self.c.patch(f"/api/servers/{sid}", json=body, headers=ADMIN)
+
+    def test_token_isolated_and_only_managed(self):
+        imagehub._settings["servers"][0]["domains"] = {
+            "IMG": {"enabled": True, "managed": True,
+                    "models": {"qwen": {"gpus": [0], "workers": 1}}},
+            "ASR": {"enabled": True, "managed": False,
+                    "models": {"paraformer-zh": {"gpus": [0], "workers": 1}}},
+        }
+        r = self.c.get("/api/cluster/config",
+                       headers={"X-Agent-Token": "tok-a"})
+        self.assertEqual(r.status_code, 200)
+        d = r.json()
+        self.assertEqual(d["server_id"], "srv-a")
+        self.assertEqual(set(d["domains"]), {"IMG"})
+        self.assertEqual(d["domains"]["IMG"]["models"]["qwen"]["gpus"], [0])
+        self.assertNotIn("srv-b", r.text)
+        # 无 token / 错误 token 一律 401
+        self.assertEqual(self.c.get("/api/cluster/config").status_code, 401)
+        self.assertEqual(self.c.get(
+            "/api/cluster/config",
+            headers={"X-Agent-Token": "nope"}).status_code, 401)
+
+    def test_disabled_server_token_rejected(self):
+        imagehub._settings["servers"][0]["enabled"] = False
+        r = self.c.get("/api/cluster/config",
+                       headers={"X-Agent-Token": "tok-a"})
+        self.assertEqual(r.status_code, 401)
+
+    def test_disabled_managed_domain_still_returned(self):
+        imagehub._settings["servers"][0]["domains"] = {
+            "TTS": {"enabled": False, "managed": True,
+                    "models": {"cosyvoice3": {"gpus": [0], "cards": 1,
+                                              "workers": 2,
+                                              "concurrency": 2}},
+                    "tts_gpu_workers": {"0": 1}},
+        }
+        d = self.c.get("/api/cluster/config",
+                       headers={"X-Agent-Token": "tok-a"}).json()
+        self.assertFalse(d["domains"]["TTS"]["enabled"])
+        self.assertEqual(d["domains"]["TTS"]["tts_gpu_workers"], {"0": 1})
+
+    def test_patch_models_bumps_revision_keeps_epoch(self):
+        r = self._patch("srv-a", {"domains": {"IMG": {
+            "enabled": True,
+            "models": {"qwen": {"gpus": [0], "workers": 2}}}}})
+        self.assertEqual(r.status_code, 200, r.text)
+        s = imagehub._server_cfg_by_id("srv-a")
+        assert s is not None
+        self.assertEqual(s["config_revision"], 1)
+        self.assertEqual(s["config_epoch"], "ep-srv-a")
+        d = self.c.get("/api/cluster/config",
+                       headers={"X-Agent-Token": "tok-a"}).json()
+        self.assertEqual(d["revision"], 1)
+        self.assertEqual(d["domains"]["IMG"]["models"]["qwen"]["workers"], 2)
+
+    def test_reject_gpu_outside_managed(self):
+        r = self._patch("srv-a", {"domains": {"IMG": {
+            "models": {"qwen": {"gpus": [3], "workers": 1}}}}})
+        self.assertEqual(r.status_code, 400)
+
+    def test_reject_model_in_wrong_domain(self):
+        r = self._patch("srv-a", {"domains": {"VID": {
+            "models": {"qwen": {"gpus": [0], "workers": 1}}}}})
+        self.assertEqual(r.status_code, 400)
+
+    def test_tts_requires_gpu_workers(self):
+        r = self._patch("srv-a", {"domains": {"TTS": {
+            "models": {"cosyvoice3": {"gpus": [0], "workers": 1}}}}})
+        self.assertEqual(r.status_code, 400)
+
+    def test_tts_ok_with_gpu_workers(self):
+        r = self._patch("srv-a", {"domains": {"TTS": {
+            "models": {"cosyvoice3": {"gpus": [0], "workers": 2}},
+            "tts_gpu_workers": {"0": 1}}}})
+        self.assertEqual(r.status_code, 200, r.text)
+        d = self.c.get("/api/cluster/config",
+                       headers={"X-Agent-Token": "tok-a"}).json()
+        self.assertEqual(d["domains"]["TTS"]["tts_gpu_workers"], {"0": 1})
+
+    def test_local_token_maps_to_local_and_empty_domains(self):
+        imagehub._settings["local_agent_token_hash"] = imagehub._agent_hash(
+            "tok-local")
+        r = self.c.get("/api/cluster/config",
+                       headers={"X-Agent-Token": "tok-local"})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["server_id"], "local")
+        self.assertEqual(r.json()["domains"], {})
+
+
+if __name__ == "__main__":
+    unittest.main()
