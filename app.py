@@ -60,7 +60,7 @@ from starlette.concurrency import run_in_threadpool
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.39.9"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.39.10"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-12"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -4951,6 +4951,8 @@ def _cluster_config_payload(s):
         item = {"enabled": bool(v.get("enabled")),
                 "models": v.get("models") if isinstance(v.get("models"), dict)
                 else {}}
+        if isinstance(v.get("fallback"), str) and v.get("fallback"):
+            item["fallback"] = v["fallback"]
         if k == "TTS" and isinstance(v.get("tts_gpu_workers"), dict):
             tw = {}
             for g, n in v["tts_gpu_workers"].items():
@@ -5284,6 +5286,14 @@ def api_server_patch(sid: str, req: dict, request: Request):
                             elif not cur.get("tts_gpu_workers") and cur["models"]:
                                 raise HTTPException(
                                     400, "TTS 需同时提供 tts_gpu_workers")
+                    if k in ("IMG", "TTS", "ASR") and "fallback" in v:
+                        fbv = str(v.get("fallback") or "").strip()
+                        if fbv and fbv not in _CLUSTER_MODEL_DOMAINS[k]:
+                            raise HTTPException(
+                                400, f"{k}: 兜底模型 {fbv} 不在该域模型列表")
+                        if cur.get("fallback") != fbv:
+                            cur["fallback"] = fbv
+                            changed = True
                 d[k] = cur
             new["domains"] = d
             if changed:
@@ -8105,6 +8115,10 @@ def _cluster_cfg_validate(domains):
         for m in models:
             if m not in _CLUSTER_MODEL_DOMAINS[k]:
                 raise ValueError(f"{k}: 不支持的模型 {m}")
+        fb = str(v.get("fallback") or "").strip()
+        if fb:
+            if k == "VID" or fb not in _CLUSTER_MODEL_DOMAINS[k]:
+                raise ValueError(f"{k}: 兜底模型 {fb} 不合法")
         try:
             if k in ("IMG", "VID"):
                 clean = _clean_img_models(models, allowed_gpus=allowed)
@@ -8112,7 +8126,7 @@ def _cluster_cfg_validate(domains):
                     if (cfg or {}).get("gpus") and m not in clean:
                         raise ValueError(f"{k}.{m}: GPU 不在受管范围")
                 out[k] = {"enabled": bool(v.get("enabled", True)),
-                          "models": clean}
+                          "models": clean, "fallback": fb}
             elif k == "TTS":
                 clean = _clean_tts_models(models, allowed_gpus=allowed,
                                           base={})
@@ -8125,7 +8139,8 @@ def _cluster_cfg_validate(domains):
                     raise ValueError("TTS: 缺少 tts_gpu_workers")
                 tw = _clean_tts_gpu_workers(tw, allowed_gpus=allowed)
                 out[k] = {"enabled": bool(v.get("enabled", True)),
-                          "models": clean, "tts_gpu_workers": tw}
+                          "models": clean, "tts_gpu_workers": tw,
+                          "fallback": fb}
             else:
                 clean = _clean_asr_models(models, allowed_gpus=allowed,
                                           base={})
@@ -8134,7 +8149,7 @@ def _cluster_cfg_validate(domains):
                             and not (clean.get(m) or {}).get("gpus")):
                         raise ValueError(f"ASR.{m}: GPU 不在受管范围")
                 out[k] = {"enabled": bool(v.get("enabled", True)),
-                          "models": clean}
+                          "models": clean, "fallback": fb}
         except HTTPException as e:
             raise ValueError(str(e.detail))
     return out
@@ -8164,7 +8179,8 @@ def _cluster_cfg_apply(data):
         pass
     with _SETTINGS_LOCK:
         old = {k: _settings.get(k) for k in
-               ("img_models", "tts_models", "tts_gpu_workers", "asr_models")}
+               ("img_models", "tts_models", "tts_gpu_workers", "asr_models",
+                "img_fallback", "tts_fallback", "asr_fallback")}
         try:
             if "IMG" in cleaned or "VID" in cleaned:
                 img = dict(_settings.get("img_models") or {})
@@ -8194,6 +8210,13 @@ def _cluster_cfg_apply(data):
                 _settings["asr_models"] = (cleaned["ASR"]["models"]
                                            if cleaned["ASR"]["models"] else {})
                 changed.append("ASR")
+            for dom, key in (("IMG", "img_fallback"),
+                             ("TTS", "tts_fallback"),
+                             ("ASR", "asr_fallback")):
+                if dom in cleaned and "fallback" in cleaned[dom]:
+                    fb = cleaned[dom]["fallback"]
+                    if _settings.get(key) != fb:
+                        _settings[key] = fb
             if not _save_settings():
                 raise RuntimeError("写 settings.json 失败")
         except Exception:

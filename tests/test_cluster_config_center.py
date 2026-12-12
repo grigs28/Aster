@@ -200,3 +200,26 @@ class ClusterGpuCacheTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ClusterFallbackTests(unittest.TestCase):
+    def setUp(self):
+        self._old = imagehub._settings.get("servers")
+        imagehub._settings["servers"] = [_server("srv-a", "tok-a", mg=(0,))]
+        self.c = TestClient(imagehub.app)
+
+    def tearDown(self):
+        imagehub._settings["servers"] = self._old or []
+
+    def test_fallback_accepts_known_model(self):
+        r = self.c.patch("/api/servers/srv-a", headers=ADMIN, json={
+            "domains": {"IMG": {"models": {
+                "qwen": {"gpus": [0], "workers": 1}}, "fallback": "zimage"}}})
+        self.assertEqual(r.status_code, 200, r.text)
+
+    def test_fallback_rejects_model_outside_domain(self):
+        r = self.c.patch("/api/servers/srv-a", headers=ADMIN, json={
+            "domains": {"IMG": {"models": {
+                "qwen": {"gpus": [0], "workers": 1}},
+                "fallback": "cosyvoice3"}}})
+        self.assertEqual(r.status_code, 400)
