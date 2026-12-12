@@ -2568,9 +2568,11 @@ function srvDrawerOpen(s){
         if(n > 0) per[g] = n;
       });
       const needCards = (k === "IMG") ? (SRV_NEED[m] || useG.length || 1) : 1;
+      const synthetic = !(cfg && Object.keys(cfg).length);
       models[k][m] = {
         gpus: useG,
         per,
+        synthetic,
         workers: w,
         cards: Math.max(1, Math.min(16, Number(cfg.cards) || needCards)),
         concurrency: (k === "IMG")
@@ -2689,6 +2691,7 @@ function srvDrawerMergeEffective(d){
         : Math.max(1, Math.min(16, Number(cfg.concurrency) || w));
       const needCards = (k === "IMG") ? (SRV_NEED[m] || gs.length || 1) : 1;
       SRV_DRW.models[k][m] = {gpus: gs, per, workers: w,
+        synthetic: false,
         cards: Math.max(1, Math.min(16, Number(cfg.cards) || needCards)),
         concurrency: conc};
     });
@@ -2889,6 +2892,7 @@ function srvDrawerGpuNum(inp){
   if(isNaN(n) || n < 0) n = 0;
   n = Math.min(max, n);
   cfg.per = cfg.per || {};
+  cfg.synthetic = false;
   if(n > 0) cfg.per[g] = n; else delete cfg.per[String(g)];
   cfg.gpus = Object.keys(cfg.per).map(Number).sort((a, b) => a - b);
   const vals = Object.values(cfg.per).map(Number).filter(x => x > 0);
@@ -2912,6 +2916,7 @@ function srvDrawerCards(inp){
   if(!cfg) return;
   let n = parseInt(inp.value || "1", 10);
   if(isNaN(n)) n = 1;
+  cfg.synthetic = false;
   cfg.cards = Math.max(1, Math.min(16, n));
   if(k === "IMG"){
     const sum = Object.values(cfg.per || {}).reduce((a, b) => a + Number(b || 0), 0);
@@ -2952,8 +2957,11 @@ function srvDrawerBody(){
     const item = {enabled};
     if(!SRV_DRW.isLocal && enabled && SRV_MODELS[k] && SRV_DRW.dirty[k]){
       const models = {};
+      let hasReal = false;
       SRV_MODELS[k].forEach(m => {
         const cfg = (SRV_DRW.models[k] || {})[m] || {};
+        if(cfg.synthetic) return;   // 仅展示的默认值不下发
+        hasReal = true;
         const per = cfg.per || {};
         const gpus = SRV_DRW.gpus.filter(g => (Number(per[g]) || 0) > 0);
         if(!gpus.length) return;
@@ -2969,7 +2977,7 @@ function srvDrawerBody(){
           : Math.max(1, Math.min(64, sumW));
         models[m] = row;
       });
-      item.models = models;
+      if(hasReal) item.models = models;
       if(k === "TTS"){
         const q = (SRV_DRW.models.TTS || {})["qwen3-tts"] || {};
         const tw = {};
