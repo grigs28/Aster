@@ -588,8 +588,11 @@ def _controller_call(method, path, payload=None, timeout=10, need_token=True):
                 d = json.loads(raw.decode("utf-8"))
             except Exception:
                 return {"ok": False, "error": "controller_bad_response"}
-            return d if isinstance(d, dict) else {
-                "ok": False, "error": "controller_bad_response"}
+            if not isinstance(d, dict):
+                return {"ok": False, "error": "controller_bad_response"}
+            # 契约以 HTTP 2xx 为准：控制器 200 响应体不强制带 ok
+            d.setdefault("ok", True)
+            return d
         raw = resp.read(65536)
         try:
             err = str(json.loads(raw.decode()).get("error") or "")
@@ -687,6 +690,12 @@ class Handler(BaseHTTPRequestHandler):
                 ctrl["ok"] = bool(ch.get("ok"))
                 if isinstance(ch.get("state"), str):
                     ctrl["state"] = ch["state"][:64]
+                # 联调用布尔位（不含 token/活动 ID），便于在 5562 直接确认
+                # 控制器是否处于 DRY_RUN / 是否已接管。
+                for key in ("enabled", "dry_run", "takeover",
+                            "write_operations_available"):
+                    if isinstance(ch.get(key), bool):
+                        ctrl[key] = ch[key]
                 if not ctrl["ok"]:
                     ctrl["error"] = str(ch.get("error")
                                         or "controller_unreachable")[:64]
@@ -698,10 +707,16 @@ class Handler(BaseHTTPRequestHandler):
                         if not isinstance(v, dict):
                             continue
                         e = {}
-                        if isinstance(v.get("ready"), bool):
-                            e["ready"] = v["ready"]
+                        ready = v.get("ready")
+                        if not isinstance(ready, bool):
+                            # 控制器 /health 用 loaded 表达引擎是否加载
+                            ready = v.get("loaded")
+                        if isinstance(ready, bool):
+                            e["ready"] = ready
                         if isinstance(v.get("state"), str):
                             e["state"] = v["state"][:64]
+                        elif "ready" in e:
+                            e["state"] = "ready" if e["ready"] else "stopped"
                         engines[str(name)[:32]] = e
                 body = json.dumps({
                     "ok": True, "gateway": GATEWAY_VERSION, "domain": DOMAIN,

@@ -22,7 +22,7 @@ GATEWAY = os.path.join(ROOT, "ocr_gateway.py")
 TOKEN = "c" * 32
 
 STATE = {"ensure": [], "touch": [], "times": [], "fail": False,
-         "start_fail": False, "hits": 0}
+         "start_fail": False, "hits": 0, "bare": False, "nosignal": False}
 
 
 class Ctrl(BaseHTTPRequestHandler):
@@ -41,6 +41,15 @@ class Ctrl(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/health":
+            if STATE["nosignal"]:
+                # 真实控制器的 /health 形态：无 ok 字段，引擎用 loaded
+                self._j(200, {"state": "idle", "enabled": True,
+                              "dry_run": True, "takeover": False,
+                              "write_operations_available": False,
+                              "engines": {
+                                  "vl": {"loaded": True, "inflight": 0},
+                                  "v6": {"loaded": False, "inflight": 0}}})
+                return
             self._j(200, {"ok": True, "state": "idle",
                           "request_id": "secret-internal-id",
                           "engines": {
@@ -66,6 +75,10 @@ class Ctrl(BaseHTTPRequestHandler):
                 return
             if STATE["fail"] == "504raw":
                 self._j(504, None, raw=b"busy")
+                return
+            if STATE["bare"]:
+                # 真实控制器 200 响应体不带 ok：2xx 本身即成功
+                self._j(200, {"engine": req.get("engine")})
                 return
             self._j(200, {"ok": True})
         elif self.path == "/touch":
@@ -218,6 +231,30 @@ def test_controller_flow_and_end_order(setup):
     hb_t = [t for t, ph in mine if ph == "heartbeat"]
     end_t = [t for t, ph in mine if ph == "end"]
     assert max(hb_t) <= end_t[0]
+
+
+def test_bare_2xx_success_and_loaded_engine_fields(setup):
+    """真实控制器形态：200 无 ok 字段视为成功；引擎用 loaded 映射 ready。"""
+    port, _ctrl, _up = setup
+    STATE["bare"] = True
+    STATE["nosignal"] = True
+    try:
+        st, _body = _call(port, "/layout-parsing")
+        assert st == 200
+        h = json.loads(urllib.request.urlopen(
+            f"http://127.0.0.1:{port}/health", timeout=10).read())
+    finally:
+        STATE["bare"] = False
+        STATE["nosignal"] = False
+    assert h["controller"]["ok"] is True
+    assert h["controller"]["state"] == "idle"
+    assert h["controller"]["enabled"] is True
+    assert h["controller"]["dry_run"] is True
+    assert h["controller"]["takeover"] is False
+    assert h["controller"]["write_operations_available"] is False
+    assert h["engines"]["vl"] == {"ready": True, "state": "ready"}
+    assert h["engines"]["v6"] == {"ready": False, "state": "stopped"}
+    assert h["engines_state"] == "known"
 
 
 def test_unknown_path_404_no_upstream(setup):

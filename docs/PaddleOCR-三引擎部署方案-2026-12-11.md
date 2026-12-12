@@ -447,3 +447,34 @@ PaddleOCR 侧明确：Aster 现在可按 §十八 并行开发，但**只限开�
 
 - `/ocr` 上游继续使用 `127.0.0.1:5561`；Aster 不迁移、不管理旧 v6 容器；
 - 控制器模式不改变该上游，只在其前面加 ensure/touch 门控。
+
+### 13.5 只读/失败路径联调结果（2026-12-12，未切换）
+
+在 71 上用临时实例（127.0.0.1:15562，非生产 5562）连真实控制器 `127.0.0.1:7870`，
+上游用 mock；未创建 takeover.ok，未改控制器状态（前后 `/health` 一致：`lease=null`、
+`inflight.total=0`）。
+
+| 检查项 | 结果 |
+|---|---|
+| `/health` 可达 | 200，controller 0.1.0，`state=idle` |
+| `/status` 要求 `X-Controller-Token` | 无令牌 401 `unauthorized`；带令牌 200 |
+| `enabled/dry_run/takeover/write_operations_available` | `true/true/false/false` |
+| DRY_RUN 下 ensure | 503 `{"error":"write_unavailable"}`，状态不变 |
+| DRY_RUN 下 touch | 503 `write_unavailable`，状态不变 |
+| 5562 在 ensure 失败时不转发 | 503；mock 上游 0 次命中 |
+| 控制器不可达时不转发 | 503 `controller_unreachable`；0 次命中 |
+| health 三个 owner 字段 | `lifecycle_owner=paddleocr-controller`，`lease_management=false`，`container_management=false` |
+| 日志无 token | 完整 token 字符串未出现在网关日志中 |
+
+联调发现并修正（0.4.0 内，未部署）：
+
+- 控制器 200 响应体不带 `ok`，网关原按 `r.get("ok")` 判成功会误判。
+  现以 **HTTP 2xx 即成功**（仅在缺省时补 `ok=true`），避免真实 ensure 成功后仍 503。
+- 控制器 `/health` 的引擎字段是 `loaded`（无 `ready`/`state`）。聚合时
+  `loaded→ready`，无 `state` 时给 `ready/stopped`；并把
+  `enabled/dry_run/takeover/write_operations_available` 以布尔白名单透出，
+  便于在 5562 直接确认 DRY_RUN 状态。
+- 修正后实测 `/health`：
+  `controller={"ok":true,"state":"idle","enabled":true,"dry_run":true,"takeover":false,
+  "write_operations_available":false}`，`engines={"vl":{"ready":false,"state":"stopped"},
+  "v6":{"ready":true,"state":"ready"}}`。
