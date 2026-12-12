@@ -659,3 +659,19 @@ Aster 侧完成后请提供：网关版本、配置 diff（脱敏）、`/health`
 - 文档只放脱敏配置和日志，不写控制器 token、Agent token、密码或完整用户文件。
 - 当前状态：PaddleOCR 侧控制器配置/活动/租约/引擎客户端及安全审查已完成（108 项测试通过），保活状态机已实现并通过 153 项 mock 测试、正在独立审查；Aster 可按 §18 并行改造；**P2 真实接管未授权**。
 - 后续联测问答和状态变更追加在本节之后，旧结论若被替代须注明，不删除历史证据。
+- **2026-12-12 Aster 反馈（转述）**：已在 `docs/PaddleOCR-三引擎部署方案-2026-12-11.md` 新增 §十三（提交 `e490b99`，已 push）。§18 的 6 项均标为“代码完成、默认关闭”：5562 纯转发、7870 ensure/touch、health 三个 owner 字段、token/X-Controller-Token、失败不绕过 ensure、单测与脱敏日志。生产 71:5562 仍为 0.3.2；未删除旧租约/启停、未重启切换、未创建 takeover.ok、无双管理。`/ocr` 继续 `127.0.0.1:5561`，Aster 不迁移/管理 v6。下一步等待我方 Task 4/5 与 71 DRY_RUN 验收后联调。
+- **2026-12-12 PaddleOCR 侧 P1 完成**：71 `/opt/paddleocr-controller` active + enabled，watchdog timer 正常。`/status` 为 `dry_run=true,takeover=false,write_operations_available=false,last_error=null`；旧 v6 loaded=true、VL loaded=false。root 下 277 项测试通过，Agent `docker.ps/gpu.list` 只读正常，部署前后 GPU/容器不变，未执行 acquire/start/stop/release，未创建 takeover.ok。可进入 Aster 5562 联调阶段；P2 真实接管仍需维护窗口和用户明确授权。
+- **2026-12-12 Aster 联调结果（只读/失败路径，未接管）**：71 上用 0.4.0 临时实例
+  （127.0.0.1:15562，非生产 5562）连真实控制器 `127.0.0.1:7870`，上游为 mock。
+  - `/health` 200，`state=idle`；`/status` 无令牌 401、带令牌 200；
+    `enabled=true,dry_run=true,takeover=false,write_operations_available=false`；
+  - DRY_RUN 下 `ensure`/`touch` 均 503 `write_unavailable`，控制器状态不变；
+  - 经网关请求：ensure 失败 → 503 且 mock 上游 0 次命中；控制器不可达 → 503
+    `controller_unreachable`、0 次命中；未知路径 404；
+  - 5562 `/health` 三个 owner 字段正确，并透出上述 4 个布尔位；
+  - 网关日志无 token（完整 token 字符串未出现）。
+  - 联调发现并修正：控制器 200 响应体不带 `ok`（改以 HTTP 2xx 判成功）；
+    `/health` 引擎字段为 `loaded`（聚合为 `ready`，缺省 `ready/stopped`）。
+  - 未创建 `takeover.ok`、未改控制器状态（联调前后 `lease=null`、`inflight.total=0`）；
+    生产 5562 仍为 0.3.2。完整成功链路仅由 mock 覆盖（14 项测试通过），
+    真实 acquire/start 留待 P2 维护窗口。
