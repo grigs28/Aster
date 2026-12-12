@@ -690,12 +690,8 @@ class Handler(BaseHTTPRequestHandler):
                 ctrl["ok"] = bool(ch.get("ok"))
                 if isinstance(ch.get("state"), str):
                     ctrl["state"] = ch["state"][:64]
-                # 联调用布尔位（不含 token/活动 ID），便于在 5562 直接确认
-                # 控制器是否处于 DRY_RUN / 是否已接管。
-                for key in ("enabled", "dry_run", "takeover",
-                            "write_operations_available"):
-                    if isinstance(ch.get(key), bool):
-                        ctrl[key] = ch[key]
+                # 不在此透出 enabled/dry_run/takeover 等控制面状态：/health
+                # 免鉴权且对 0.0.0.0 暴露，这些值只能用带 token 的 /status 查。
                 if not ctrl["ok"]:
                     ctrl["error"] = str(ch.get("error")
                                         or "controller_unreachable")[:64]

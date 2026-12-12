@@ -248,10 +248,11 @@ def test_bare_2xx_success_and_loaded_engine_fields(setup):
         STATE["nosignal"] = False
     assert h["controller"]["ok"] is True
     assert h["controller"]["state"] == "idle"
-    assert h["controller"]["enabled"] is True
-    assert h["controller"]["dry_run"] is True
-    assert h["controller"]["takeover"] is False
-    assert h["controller"]["write_operations_available"] is False
+    # /health 免鉴权：控制面状态不得透出（只允许带 token 的 /status）
+    assert "dry_run" not in h["controller"]
+    assert "takeover" not in h["controller"]
+    assert "enabled" not in h["controller"]
+    assert "write_operations_available" not in h["controller"]
     assert h["engines"]["vl"] == {"ready": True, "state": "ready"}
     assert h["engines"]["v6"] == {"ready": False, "state": "stopped"}
     assert h["engines_state"] == "known"

@@ -668,7 +668,8 @@ Aster 侧完成后请提供：网关版本、配置 diff（脱敏）、`/health`
   - DRY_RUN 下 `ensure`/`touch` 均 503 `write_unavailable`，控制器状态不变；
   - 经网关请求：ensure 失败 → 503 且 mock 上游 0 次命中；控制器不可达 → 503
     `controller_unreachable`、0 次命中；未知路径 404；
-  - 5562 `/health` 三个 owner 字段正确，并透出上述 4 个布尔位；
+  - 5562 `/health` 三个 owner 字段正确；上述 4 个布尔位只通过控制器
+    `/status`（带 token）核对，未在免鉴权的 `/health` 透出；
   - 网关日志无 token（完整 token 字符串未出现）。
   - 联调发现并修正：控制器 200 响应体不带 `ok`（改以 HTTP 2xx 判成功）；
     `/health` 引擎字段为 `loaded`（聚合为 `ready`，缺省 `ready/stopped`）。

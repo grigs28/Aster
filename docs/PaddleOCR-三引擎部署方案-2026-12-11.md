@@ -471,10 +471,10 @@ PaddleOCR 侧明确：Aster 现在可按 §十八 并行开发，但**只限开�
 - 控制器 200 响应体不带 `ok`，网关原按 `r.get("ok")` 判成功会误判。
   现以 **HTTP 2xx 即成功**（仅在缺省时补 `ok=true`），避免真实 ensure 成功后仍 503。
 - 控制器 `/health` 的引擎字段是 `loaded`（无 `ready`/`state`）。聚合时
-  `loaded→ready`，无 `state` 时给 `ready/stopped`；并把
-  `enabled/dry_run/takeover/write_operations_available` 以布尔白名单透出，
-  便于在 5562 直接确认 DRY_RUN 状态。
+  `loaded→ready`，无 `state` 时给 `ready/stopped`。
+- 控制面布尔位（`enabled/dry_run/takeover/write_operations_available`）
+  **不透出到 5562 `/health`**：该端点免鉴权且对 `0.0.0.0:5562` 暴露；
+  联调/运维需查这些值时，直连控制器 `GET /status` 并带 `X-Controller-Token`。
 - 修正后实测 `/health`：
-  `controller={"ok":true,"state":"idle","enabled":true,"dry_run":true,"takeover":false,
-  "write_operations_available":false}`，`engines={"vl":{"ready":false,"state":"stopped"},
+  `controller={"ok":true,"state":"idle"}`，`engines={"vl":{"ready":false,"state":"stopped"},
   "v6":{"ready":true,"state":"ready"}}`。
