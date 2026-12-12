@@ -57,7 +57,7 @@ from starlette.concurrency import run_in_threadpool
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.39.1"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.39.2"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-11"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -7208,7 +7208,8 @@ def api_tts_preload(req: dict, request: Request):
         raise HTTPException(400, f"模型不存在: {model}")
     gw = os.environ.get("TTS_GATEWAY_URL", "http://127.0.0.1:5576")
     key = os.environ.get("TTS_GATEWAY_KEY", "")
-    if not _tts_lease_acquire(int(_settings.get("queue_timeout") or 600)):
+    tok = _tts_lease_acquire(int(_settings.get("queue_timeout") or 600))
+    if not tok:
         raise HTTPException(503, "TTS 等待 GPU 租约超时")
     try:
         if model == "qwen3-tts":
@@ -7230,7 +7231,7 @@ def api_tts_preload(req: dict, request: Request):
     except Exception as e:
         raise HTTPException(503, f"预热失败: {e}")
     finally:
-        _tts_lease_put()
+        _tts_lease_put(tok)
 
 
 @app.post("/api/models/preload")
@@ -7536,7 +7537,8 @@ def api_tts_status():
 def api_tts_load(request: Request, apikey: Optional[str] = None):
     if not _tts_authed(apikey, request):
         raise HTTPException(401, "需要登录或 API Key")
-    if not _tts_lease_acquire(int(_settings.get("queue_timeout") or 600)):
+    tok = _tts_lease_acquire(int(_settings.get("queue_timeout") or 600))
+    if not tok:
         raise HTTPException(503, "TTS 等待 GPU 租约超时")
     try:
         ok = _tts_begin_request(timeout=600)
@@ -7546,7 +7548,7 @@ def api_tts_load(request: Request, apikey: Optional[str] = None):
             raise HTTPException(503, _tts.get("error") or "TTS 启动失败")
         return {"ok": True, "state": _tts["state"]}
     finally:
-        _tts_lease_put()
+        _tts_lease_put(tok)
 
 
 @app.post("/api/tts/unload")
@@ -7641,6 +7643,7 @@ def _tts_lease_keepalive():
                     if _TTS_LEASE["id"] == lid:
                         _TTS_LEASE.update(id="", epoch=0, expires=0.0,
                                           users=0, releasing=False)
+                        _TTS_LEASE_THREAD["t"] = None
                         _TTS_LEASE_CV.notify_all()
                 try:
                     _tts_stop()
@@ -7656,14 +7659,28 @@ def _tts_lease_keepalive():
                     d.get("expires_at") or time.time() + 1800)
 
 
+def _tts_lease_token():
+    lid, epoch = _TTS_LEASE["id"], _TTS_LEASE["epoch"]
+    return f"{lid}:{epoch}" if lid else ""
+
+
+def _tts_lease_start_renewer_locked():
+    t = _TTS_LEASE_THREAD["t"]
+    if t is None or not t.is_alive():
+        t = threading.Thread(target=_tts_lease_keepalive, daemon=True,
+                             name="tts-lease-renew")
+        _TTS_LEASE_THREAD["t"] = t
+        t.start()
+
+
 def _tts_lease_acquire(wait_s=600):
-    """TTS 请求前拿 (本机, TTS) 租约；失败即拒绝（node 角色 fail-closed）。"""
+    """TTS 请求前拿 (本机, TTS) 租约；成功返回租约 token（id:epoch）。"""
     if APP_ROLE != "node":
-        return True
+        return "local"
     center, token = _node_center_creds()
     if not center or not token:
         logger.error("TTS 租约：节点缺少中心地址/Agent 令牌，拒绝 TTS")
-        return False
+        return ""
     wait = max(30, min(int(wait_s), 600))
     deadline = time.time() + wait + 30
     while True:
@@ -7672,13 +7689,14 @@ def _tts_lease_acquire(wait_s=600):
                 if _TTS_LEASE.get("releasing") or _TTS_LEASE.get("acquiring"):
                     left = deadline - time.time()
                     if left <= 0:
-                        return False
+                        return ""
                     _TTS_LEASE_CV.wait(min(1.0, left))
                     continue
                 if _TTS_LEASE["id"] and time.time() < _TTS_LEASE["expires"]:
                     _TTS_LEASE["users"] = int(
                         _TTS_LEASE.get("users") or 0) + 1
-                    return True
+                    _tts_lease_start_renewer_locked()
+                    return _tts_lease_token()
                 _TTS_LEASE["acquiring"] = True
                 break
         gpus = sorted({int(w.get("gpu") or 0) for w in TTS_WORKERS}) or [0]
@@ -7704,32 +7722,33 @@ def _tts_lease_acquire(wait_s=600):
                                   expires=float(d.get("expires_at") or
                                                 time.time() + 1800),
                                   users=1)
-                if (_TTS_LEASE_THREAD["t"] is None
-                        or not _TTS_LEASE_THREAD["t"].is_alive()):
-                    t = threading.Thread(target=_tts_lease_keepalive,
-                                         daemon=True, name="tts-lease-renew")
-                    _TTS_LEASE_THREAD["t"] = t
-                    t.start()
+                _tts_lease_start_renewer_locked()
             _TTS_LEASE_CV.notify_all()
-        if ok:
-            return True
+            if ok:
+                return _tts_lease_token()
         if time.time() >= deadline:
-            return False
+            return ""
         time.sleep(1)
 
 
-def _tts_lease_put():
-    """请求结束：引用计数归零时停 worker 并释放；释放期间阻塞新 acquire。"""
-    if APP_ROLE != "node":
+def _tts_lease_put(token):
+    """请求结束：只有 token 仍匹配当前租约才减引用；归零时停 worker 并释放。"""
+    if APP_ROLE != "node" or not token or token == "local":
+        return
+    try:
+        lid, ep = token.rsplit(":", 1)
+        ep = int(ep)
+    except (ValueError, AttributeError):
         return
     with _TTS_LEASE_CV:
-        if not _TTS_LEASE["id"] or _TTS_LEASE.get("releasing"):
+        if _TTS_LEASE["id"] != lid or int(_TTS_LEASE["epoch"]) != ep:
+            return
+        if _TTS_LEASE.get("releasing"):
             return
         _TTS_LEASE["users"] = max(0, int(_TTS_LEASE.get("users") or 0) - 1)
         if _TTS_LEASE["users"] > 0:
             return
         _TTS_LEASE["releasing"] = True
-        lid, epoch = _TTS_LEASE["id"], _TTS_LEASE["epoch"]
         _TTS_LEASE_CV.notify_all()
     try:
         _tts_stop()
@@ -7737,13 +7756,15 @@ def _tts_lease_put():
         pass
     try:
         _center_lease_post("/api/cluster/lease/release",
-                           {"lease_id": lid, "epoch": epoch,
+                           {"lease_id": lid, "epoch": ep,
                             "domain": "TTS"}, timeout=15)
     except Exception as e:
         logger.warning(f"TTS 租约释放失败（等 TTL 回收）: {str(e)[:160]}")
     with _TTS_LEASE_CV:
-        _TTS_LEASE.update(id="", epoch=0, expires=0.0, users=0,
-                          releasing=False)
+        if (_TTS_LEASE["id"] == lid
+                and int(_TTS_LEASE["epoch"]) == ep):
+            _TTS_LEASE.update(id="", epoch=0, expires=0.0, users=0,
+                              releasing=False)
         _TTS_LEASE_CV.notify_all()
 
 
@@ -7754,8 +7775,9 @@ def _tts_generation(call, weight=1):
     waiting = True
     try:
         with _admit("tts", weight):
-            if not _tts_lease_acquire(
-                    int(_settings.get("queue_timeout") or 600)):
+            tok = _tts_lease_acquire(
+                int(_settings.get("queue_timeout") or 600))
+            if not tok:
                 raise HTTPException(503, "TTS 等待 GPU 租约超时")
             try:
                 if not _tts_begin_request(timeout=600):
@@ -7768,7 +7790,7 @@ def _tts_generation(call, weight=1):
                 finally:
                     _tts_end_request()
             finally:
-                _tts_lease_put()
+                _tts_lease_put(tok)
     finally:
         if waiting:
             with _cond:
@@ -8045,13 +8067,14 @@ def api_tts_batch(req: TTSBatchReq, request: Request):
         raise HTTPException(401, "需要登录或 API Key")
     # 批量任务同时占用所有 TTS worker 槽位
     with _admit("tts", weight=max(1, len(TTS_WORKERS))):
-        if not _tts_lease_acquire(
-                int(_settings.get("queue_timeout") or 600)):
+        tok = _tts_lease_acquire(
+            int(_settings.get("queue_timeout") or 600))
+        if not tok:
             raise HTTPException(503, "TTS 等待 GPU 租约超时")
         try:
             return _run_tts_batch(req)
         finally:
-            _tts_lease_put()
+            _tts_lease_put(tok)
 
 
 @app.post("/api/tts/voices/clone")
@@ -8465,7 +8488,8 @@ def _voice_label_of(v):
 def _gw_post(path, data, content_type, timeout=1800):
     gw = os.environ.get("TTS_GATEWAY_URL", "http://127.0.0.1:5576")
     key = os.environ.get("TTS_GATEWAY_KEY", "")
-    if not _tts_lease_acquire(int(_settings.get("queue_timeout") or 600)):
+    tok = _tts_lease_acquire(int(_settings.get("queue_timeout") or 600))
+    if not tok:
         raise HTTPException(503, "TTS 等待 GPU 租约超时")
     try:
         rq = urllib.request.Request(gw + path, data=data, method="POST",
@@ -8480,7 +8504,7 @@ def _gw_post(path, data, content_type, timeout=1800):
             logger.warning("TTS 网关不可达", exc_info=True)
             raise HTTPException(503, "TTS 网关不可达")
     finally:
-        _tts_lease_put()
+        _tts_lease_put(tok)
 
 
 def _gw_register_wav(model, key, name, ref_wav_bytes, ref_text=""):

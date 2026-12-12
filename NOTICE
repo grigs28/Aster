@@ -1,5 +1,10 @@
 ImageHub
 
+2026-12-12  v0.39.2 TTS 租约引用计数修正（审查反馈）：
+- acquire 返回租约 token（id:epoch），put 只有 token 匹配当前租约才减引用，
+  撤销后旧请求的 put 不会误减新租约；
+- keepalive 撤销时清 renewer 跟踪，新 acquire 会重启续期线程；
+- 复用租约时也确认续期线程存活。
 2026-12-12  v0.39.1 TTS 租约加固（审查反馈）：
 - 批量 /api/tts/batch 也走租约（TTL 续期覆盖长批）；
 - 续期收到 4xx 视为租约被撤销：清本地租约并停 TTS；
