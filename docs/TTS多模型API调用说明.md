@@ -1,142 +1,270 @@
 # TTS 多模型 API 调用说明
 
-> 怎么调先看第 0 节；协议细节、模型差异和运维在后面。
-> 支持模型：Qwen3-TTS（BFF 托管代理）、CosyVoice3、IndexTTS2、MOSS-TTS、MOSS-VG、MOSS-TTS v1.5 系列。
+最后更新：2026-12-13
 
-## 0. 怎么调（先看这里）
+## 0. 接口速查（客户端只看这一节）
 
-### 0.1 先选入口
+### 0.1 唯一地址
 
-| 调用方 | 地址 | 鉴权 | 说明 |
+```text
+BASE = https://192.168.0.50:8443/api/tts/gw
+```
+
+下文所有路径都拼在 `BASE` 后面。客户端只需要这一个地址，不要使用其它内网地址或端口。
+
+鉴权：
+
+```text
+X-Api-Key: ih-...
+```
+
+- Key 在 ImageHub 管理页「API Key」生成或查看，必须 `enabled=1`；
+- 普通 Key 可以合成/克隆/设计/查询；`api/load`、`api/unload`、LoRA 写操作需要 admin Key；
+- 合成成功返回 `audio/wav` 二进制；失败返回 JSON `{"detail":"错误说明"}`，
+  HTTP 状态码 4xx/5xx。
+
+### 0.2 接口表
+
+| 方法 | 路径（拼在 BASE 后） | 用途 | Key |
 |---|---|---|---|
-| **VoiceHub / 其他系统** | `https://192.168.0.50:8443/api/tts/gw` | `X-Api-Key: <ImageHub API Key>` | **推荐**。网关原样透传，支持 `/api/models`、`/api/speak`、`/api/voices/*` 等 |
-| ImageHub 网页 / OpenAI 兼容客户端 | `https://192.168.0.50:8443` | `apikey` / Bearer / 登录会话 | `/v1/audio/speech`、`/api/tts/*`，是 BFF 业务接口，不是网关透传 |
-| 71 本机脚本 / 运维 | `http://127.0.0.1:5576` | `X-Api-Key`（可用 `TTS_GATEWAY_KEY`） | 仅 71 回环；不经 TTS 租约，不对外 |
-| 中心运维调试 | `http://192.168.0.71:5578/agent/proxy/5569/...` | Agent 令牌 | 仅排障用，客户端不要直连 |
+| GET | `/api/models` | 模型列表、能力、采样率、是否已配置 | 普通 |
+| POST | `/api/speak` | 合成语音，返回 WAV | 普通 |
+| POST | `/api/voices/clone` | 上传参考音频注册克隆音色 | 普通 |
+| POST | `/api/voices/design` | 文字描述生成音色 | 普通 |
+| GET | `/api/voices` | 已注册音色列表 | 普通 |
+| GET | `/api/pronunciation/capabilities` | 各模型拼音能力 | 普通 |
+| GET | `/api/queue` | 队列状态 | 普通 |
+| GET | `/api/status/detail` | 服务/模型状态 | 普通 |
+| POST | `/api/load` | 预加载模型 | **admin** |
+| POST | `/api/unload` | 卸载模型 | **admin** |
+| GET/POST/DELETE | `/api/lora*` | LoRA 读写（写操作 admin） | 视操作 |
 
-TTS 域当前路由到 **71（AI.02）**。客户端只需要记住 `50:8443`，不要直连 `:5576`。
-
-### 0.2 VoiceHub 最短调用
-
-模型列表：
+### 0.3 第一步：查模型
 
 ```bash
 curl -s https://192.168.0.50:8443/api/tts/gw/api/models \
   -H 'X-Api-Key: ih-...'
 ```
 
-合成：
+返回（节选）：
+
+```json
+{
+  "ok": true,
+  "models": {
+    "qwen3-tts": {
+      "capabilities": {"preset": true, "clone": true, "design": true,
+                       "style": false, "lora": true},
+      "sample_rate": 24000,
+      "configured": 1,
+      "running": 0
+    },
+    "cosyvoice3": {
+      "capabilities": {"preset": false, "clone": true, "design": true,
+                       "style": true, "lora": false},
+      "sample_rate": 24000,
+      "configured": 4,
+      "running": 0
+    }
+  }
+}
+```
+
+字段含义：
+
+- `capabilities.preset`：支持 `speaker` 预置音色；
+- `capabilities.clone`：支持 `voice_id` 克隆；
+- `capabilities.design`：支持 `instruct`/`description` 设计音色；
+- `capabilities.style`：支持情绪/风格 `instruct`；
+- `capabilities.lora`：支持 `adapter_id`；
+- `configured`：设置页配置的实例数（0 表示未启用，不要调用）；
+- `sample_rate`：输出采样率。
+
+**当前环境只安装了 Qwen3-TTS**。`cosyvoice3`、`indextts2`、`moss` 等虽然会出现在列表里，
+但加载会返回 503；需要它们时请联系运维扩容。
+
+### 0.4 合成：POST /api/speak
+
+请求头：
+
+```text
+X-Api-Key: ih-...
+Content-Type: application/json
+```
+
+请求体字段：
+
+| 字段 | 必填 | 说明 |
+|---|---|---|
+| `model` | 是 | 模型 ID，来自 `/api/models`，且 `configured > 0` |
+| `text` | 是 | 合成文本，≤ 20000 字 |
+| `language` | 否 | `auto` / `chinese` / `english` / `French` … |
+| `speaker` | 否 | 预置音色，仅 qwen3-tts：`Vivian`、`Serena`、`Uncle_Fu`、`Dylan`、`Eric`、`Ryan`、`Aiden`、`Ono_Anna`、`Sohee` |
+| `voice_id` | 否 | 克隆音色 ID，`/api/voices/clone` 返回 |
+| `instruct` | 否 | 设计/风格指令；qwen3-tts 为设计（与 `voice_id` 互斥），cosyvoice3/indextts2 为情绪/风格，可与 `voice_id` 同用 |
+| `tts_text` | 否 | 按模型给出的实际读法，如 `{"indextts2-5":"银<行|HANG2>行<长|ZHANG3>来了。"}` |
+| `pronunciations` | 否 | 拼音数组 `[{"text":"行","pinyin":"HANG2","occurrence":1}]`，最多 512 条 |
+| `adapter_id` | 否 | LoRA adapter ID（仅 `capabilities.lora=true` 的模型） |
+| `speed` | 否 | 语速，cosyvoice3 |
+| `emo_audio` / `emo_alpha` | 否 | 情感参考音频 / 强度，indextts2 |
+
+示例（Qwen 预置音色）：
 
 ```bash
-curl -s -D - -o out.wav \
+curl -s -D headers.txt -o out.wav \
   -X POST https://192.168.0.50:8443/api/tts/gw/api/speak \
   -H 'X-Api-Key: ih-...' \
   -H 'Content-Type: application/json' \
   -d '{"model":"qwen3-tts","text":"你好，这是语音测试。","language":"chinese","speaker":"Vivian"}'
 ```
 
-成功时返回 `audio/wav` 二进制，响应头带 `X-Audio-Seconds`、`X-Elapsed`、`X-RTF`、
-`X-Sample-Rate`；失败返回 JSON。
-
-路径就是网关原路径前面加 `/api/tts/gw`：
-
-| VoiceHub 原调用 | 改成 |
-|---|---|
-| `GET /api/models` | `GET /api/tts/gw/api/models` |
-| `POST /api/speak` | `POST /api/tts/gw/api/speak` |
-| `POST /api/voices/clone` | `POST /api/tts/gw/api/voices/clone` |
-| `POST /api/voices/design` | `POST /api/tts/gw/api/voices/design` |
-| `GET /api/pronunciation/capabilities` | `GET /api/tts/gw/api/pronunciation/capabilities` |
-| `GET /api/queue` | `GET /api/tts/gw/api/queue` |
-| `GET /api/status/detail` | `GET /api/tts/gw/api/status/detail` |
-
-VoiceHub 配置：
+成功响应：
 
 ```text
-tts.gateway_url = https://192.168.0.50:8443/api/tts/gw
-tts.gateway_key = <ImageHub API Key>
+HTTP/1.1 200 OK
+Content-Type: audio/wav
+X-Audio-Seconds: 3.04
+X-Elapsed: 4.05
+X-RTF: 1.33
+X-Sample-Rate: 24000
+X-Pronunciation-Mode: homophone_only
+X-Pronunciation-Applied: 0
+
+<WAV 二进制>
 ```
 
-### 0.3 ImageHub 自己的 TTS 调用
+失败响应：
 
-预置音色（OpenAI 兼容）：
+```json
+{"detail": "qwen3-tts 加载失败（显存不足或服务异常）"}
+```
+
+### 0.5 克隆音色：POST /api/voices/clone
+
+`multipart/form-data`：
+
+| 字段 | 必填 | 说明 |
+|---|---|---|
+| `model` | 是 | 音色要用于哪个模型 |
+| `file` | 是 | 参考音频（wav，≤ 20MB，建议 3~10 秒） |
+| `name` | 否 | 音色名称 |
+| `ref_text` | 否 | 参考音频对应的文字 |
+
+```bash
+curl -s -X POST https://192.168.0.50:8443/api/tts/gw/api/voices/clone \
+  -H 'X-Api-Key: ih-...' \
+  -F 'model=qwen3-tts' \
+  -F 'file=@ref.wav' \
+  -F 'name=我的音色' \
+  -F 'ref_text=参考音频的文字'
+```
+
+返回：
+
+```json
+{"ok": true, "id": "v_xxx", "duration": 6.1}
+```
+
+之后合成时传 `"voice_id": "v_xxx"`。
+
+### 0.6 设计音色：POST /api/voices/design
+
+```bash
+curl -s -X POST https://192.168.0.50:8443/api/tts/gw/api/voices/design \
+  -H 'X-Api-Key: ih-...' -H 'Content-Type: application/json' \
+  -d '{"model":"cosyvoice3","description":"年轻女性，温柔，语速偏慢","text":"你好，这是设计出来的声音。"}'
+```
+
+返回 `{"ok":true,"id":"v_xxx",...}`，后续用 `voice_id` 合成。
+支持设计的模型：qwen3-tts、cosyvoice3、moss-vg、breeze-tts、voxcpm2。
+
+### 0.7 其他 ImageHub 接口（不是网关透传）
+
+如果不想走多模型网关，也可以用 ImageHub 自己的 OpenAI 兼容接口：
 
 ```bash
 curl -s -o out.wav https://192.168.0.50:8443/v1/audio/speech \
   -H 'Content-Type: application/json' \
-  -d '{"input":"你好，欢迎使用 ImageHub。","voice":"Vivian","language":"Chinese","response_format":"wav","apikey":"ih-..."}'
+  -d '{"input":"你好","voice":"Vivian","language":"Chinese","response_format":"wav","apikey":"ih-..."}'
 ```
 
-BFF 业务接口：
+- `POST /v1/audio/speech`：单个 qwen 语音，`apikey` 放请求体；
+- `POST /api/tts/speak`：`variant` 为 `custom` / `design` / `clone` 的 ImageHub 业务接口；
+- `POST /api/tts/batch`：批量合成，返回 ZIP。
 
-```bash
-# 预置
-POST /api/tts/speak   {"variant":"custom","text":"你好","speaker":"Vivian","apikey":"ih-..."}
-# 设计
-POST /api/tts/speak   {"variant":"design","text":"你好","instruct":"年轻女性，温柔清晰","apikey":"ih-..."}
-# 批量
-POST /api/tts/batch   {"items":[...],"apikey":"ih-..."}
+### 0.8 错误码
+
+| HTTP | 含义 | 处理 |
+|---|---|---|
+| 400 | 参数错误：model 不在列表、text 为空/超长、body 非 JSON | 按 `detail` 修正请求 |
+| 401 | 没带 Key / Key 无效 | 加 `X-Api-Key` |
+| 403 | 普通 Key 调了 admin 接口 | 用 admin Key，或不要调 load/unload/LoRA 写 |
+| 404 | 路径不在白名单 | 检查路径是否拼错 |
+| 429 | 队列满 | 降低并发或重试 |
+| 503 | 模型加载失败 / 资源等待超时 | 稍后重试；确认该模型在当前环境有可用部署 |
+| 504 | 排队或推理超时 | 减少文本或稍后重试 |
+
+### 0.9 给 AI/程序的调用规则
+
+1. 先 `GET /api/models`，只从 `configured > 0` 的模型里选；
+2. 调 `POST /api/speak`，必须带 `model` + `text`；
+3. 用 `capabilities` 决定传 `speaker` / `voice_id` / `instruct`：
+   - preset → `speaker`
+   - clone → `voice_id`
+   - design/style → `instruct`
+4. 同一模型同一时间只驻留一个，切换模型会有 8 秒左右加载；
+5. 不要在客户端调用 `/api/load`、`/api/unload`（admin 操作，服务端自动处理）；
+6. 响应是 WAV 字节流，按 `Content-Type: audio/wav` 保存即可。
+
+### 0.10 机器可读摘要
+
+```json
+{
+  "base_url": "https://192.168.0.50:8443/api/tts/gw",
+  "auth": {"header": "X-Api-Key", "required": true},
+  "endpoints": {
+    "models": {"method": "GET", "path": "/api/models"},
+    "speak": {
+      "method": "POST", "path": "/api/speak",
+      "content_type": "application/json",
+      "required": ["model", "text"],
+      "optional": ["language", "speaker", "voice_id", "instruct",
+                   "tts_text", "pronunciations", "adapter_id"],
+      "response": "audio/wav"
+    },
+    "clone": {
+      "method": "POST", "path": "/api/voices/clone",
+      "content_type": "multipart/form-data",
+      "required": ["model", "file"], "optional": ["name", "ref_text"],
+      "response": {"ok": true, "id": "v_xxx"}
+    },
+    "design": {
+      "method": "POST", "path": "/api/voices/design",
+      "content_type": "application/json",
+      "required": ["model", "text"], "optional": ["description", "instruct"],
+      "response": {"ok": true, "id": "v_xxx"}
+    },
+    "voices": {"method": "GET", "path": "/api/voices"},
+    "pronunciation": {"method": "GET", "path": "/api/pronunciation/capabilities"},
+    "queue": {"method": "GET", "path": "/api/queue"},
+    "status": {"method": "GET", "path": "/api/status/detail"}
+  },
+  "error_format": {"detail": "string"},
+  "success_headers": ["X-Audio-Seconds", "X-Elapsed", "X-RTF",
+                      "X-Sample-Rate", "X-Pronunciation-Mode",
+                      "X-Pronunciation-Applied"]
+}
 ```
 
-### 0.4 最小排错
+## 1. 调用流程（客户端视角）
 
-| 现象 | 原因 |
-|---|---|
-| 401 `需要 API Key` | 没带 `X-Api-Key` / Key 无效；VoiceHub 注意是 `X-Api-Key`，不是 `Authorization` |
-| 403 `该网关操作需要管理员 Key` | 调了 `api/load`、`api/unload`、LoRA 写操作；普通 Key 不允许 |
-| 404 `网关路径不在白名单` | 路径写错，或访问了未开放的网关接口 |
-| 503 `TTS 等待 GPU 租约超时` | 图像/视频在占卡；等任务结束或调 `domain_targets` 调度 |
-| 503 `model 加载失败` | 该模型在 71 上没有权重/环境（当前只有 Qwen3-TTS）；见 §0.5 |
-| 429 / 504 | 网关队列满 / 排队超时，见 §4.4 |
+1. `GET /api/models` 拿模型列表；
+2. 只选 `configured > 0` 的模型；
+3. `POST /api/speak` 传 `model` + `text`（需要音色时加 `speaker`/`voice_id`/`instruct`）；
+4. 把 `audio/wav` 响应保存为文件。
 
-### 0.5 71 上现在有什么
-
-- 71 是单卡 24G，当前只安装了 **Qwen3-TTS** 的权重和环境（`/opt/models/Qwen3-TTS`、`/opt/conda3/envs/qwen-tts`）；
-- CosyVoice3、IndexTTS2、MOSS 等多模型权重和环境在 **70（AI.01）**；
-- 所以经中心调到 71 的非 Qwen 模型会 503。若要让 71 接全部 TTS，需要先复制 70 的权重与环境；
-  若只保留 Qwen，保持现状即可。
-
-## 1. 架构
-
-网关就是 **71（AI.02）上的 tts-multi 进程**，监听 `127.0.0.1:5576`（仅本机回环）。
-外部客户端不能直连 5576，必须走中心：
-
-```
-外部客户端（VoiceHub 等）
-  → https://192.168.0.50:8443/api/tts/gw/*     （中心，唯一对外入口）
-  → 71:5578 Agent /agent/proxy/5569            （Agent，跨机只有这个端口）
-  → 127.0.0.1:5569  71 BFF                     （鉴权 + TTS 租约）
-  → 127.0.0.1:5576  tts-multi 网关             （调度/加载/转发，仅 71 本机）
-        ├── qwen3-tts  worker :5940  (代理转发到 BFF 本地 Qwen3-TTS)
-        ├── cosyvoice3 worker :5580  (conda: cosyvoice)
-        ├── indextts2 worker :5650  (/opt/vLLM/indextts-test/.venv)
-        ├── indextts2-5 worker :5660  (同环境，indextts.infer_v2_5，0.8B bf16)
-        ├── breeze-tts worker :5680  (conda: qwen-tts，/opt/vLLM/breeze-tts，eager)
-        ├── fish-s2-pro worker :5690 (fish-speech .venv，官方 API server :5691)
-        ├── gpt-sovits worker :5700 (GPT-SoVITS .venv，官方 api_v2.py :5701)
-        ├── voxcpm2    worker :5740  (/opt/vLLM/VoxCPM2/.venv，48kHz，设计/克隆/风格)
-        ├── moss       worker :5720  (conda: moss-tts)
-        ├── moss-vg    worker :5800  (conda: moss-tts，文字描述设计音色)
-        ├── moss15     worker :5900  (转发 audio.cpp server :5901，Local v1.5 GGUF bf16)
-        └── moss15-8b  worker :5920  (转发 audio.cpp server :5921，8B GGUF q8_0)
-
-71 本机脚本/运维：
-  127.0.0.1:5576 直接调用（不经租约；需网关 Key）
-```
-
-各模型依赖不同的 torch/运行时，各自跑在独立环境里；网关只做进程管理和转发。
-每个模型的总实例 = 设置页勾选卡数 × 每卡 worker 数，每实例独占一张卡；audio.cpp 系列每卡固定 1 个。
-qwen3-tts 由 BFF 托管，代理 worker 负责转发 speak/design/clone。
-moss15 系列由 worker 管理常驻 `audiocpp_server`（/opt/vLLM/audiocpp，CUDA 编译），
-启动即注册、`/load` 用短合成预热加载。
-
-- 模型目录（按 `/opt/models/<厂商>/<模型>` 规范）：
-  - `/opt/models/FunAudioLLM/Fun-CosyVoice3-0.5B`
-  - `/opt/models/IndexTeam/IndexTTS-2`
-  - `/opt/models/OpenMOSS/MOSS-TTS-Local-Transformer`
-  - `/opt/models/OpenMOSS/MOSS-TTS-Local-Transformer-v1.5-GGUF/`（audio.cpp 官方单文件包 q8_0 + spec 配套 config/tokenizer）
-  - `/opt/models/OpenMOSS/MOSS-TTS-v1.5-GGUF/moss_tts_v15_q8_0_codec_f16.gguf`
-- 音色库：`/opt/vLLM/imagehub/tts_voices/<voice_id>/`（`ref.wav` + `meta.json`），三个模型共享
+模型加载、切换、排队、显存互斥都由服务端自动处理。客户端不需要调用
+`/api/load`、`/api/unload`，也不需要知道任何内部端口。
 
 ## 2. 模型对比（RTX 3090 24GB 实测）
 
@@ -190,24 +318,20 @@ VoxCPM2 的安装、显存/RTF 实测与 API 示例见 `docs/VoxCPM2接入与实
 
 ## 3. 接口
 
-### 3.0 通用契约（所有模型共用，先读这一节）
+### 3.0 通用契约（详细参数）
 
-**入口**（2026-12-12 起 TTS 域在 71）：
+**入口**（客户端只需要 `50:8443`）：
 
 | 调用方 | 地址 | 说明 |
 |---|---|---|
-| **VoiceHub / 其他系统** | `https://192.168.0.50:8443/api/tts/gw/*` | 中心按域路由到 71 BFF，再透传到 5576 网关；**外部推荐入口** |
-| ImageHub 自己的接口 | `https://192.168.0.50:8443/api/tts/*`、`/v1/audio/speech` | BFF 业务接口（qwen 的 variant/speaker 那套），不是网关透传 |
-| 71 本机脚本 / 运维 | `http://127.0.0.1:5576` | tts-multi 网关，仅回环；需网关 Key，不经 TTS 租约 |
-| 中心运维代理 | `http://192.168.0.71:5578/agent/proxy/5569/...` | Agent 单端口，需 Agent 令牌；只排障，客户端不要用 |
+| **VoiceHub / 其他系统** | `https://192.168.0.50:8443/api/tts/gw/*` | 网关原样透传；**外部推荐入口** |
+| ImageHub 自己的接口 | `https://192.168.0.50:8443/api/tts/*`、`/v1/audio/speech` | qwen 的 variant/speaker 那套业务接口 |
 
-- 网关只监听 71 回环；**不要把 5576 开放到 0.0.0.0**，外部调用走 `50:8443`。
-- 经 `/api/tts/gw/*` 或 BFF `/api/tts/*` 的请求由 71 BFF 申请/释放
-  `(srv-d314847b, TTS)` 租约；直连 5576 不经过租约。
+- 资源调度由服务端自动处理，客户端无需关心。
 - 所有模型共用一个 `model` 参数；`/api/models` 只列设置页启用的模型并带 `capabilities`。
 - `/api/speak` 在模型未加载时自动拉起并加载；同一张卡同时只驻留一个模型，切换会卸载其他模型。
 - 合成为 WAV 二进制，元数据在响应头（`X-Audio-Seconds`/`X-Elapsed`/`X-RTF`/`X-Sample-Rate`）；
-  错误统一为 JSON `{"ok":false,"error":"..."}`；排队上限/超时返回 429/504（见 §4.4）。
+  错误统一为 JSON `{"detail":"..."}`；排队上限/超时返回 429/504，客户端按状态码重试。
 - 模型之间的差异**只写在各自小节**，通用契约不再重复：
 
 | 差异项 | 位置 |
@@ -217,7 +341,7 @@ VoxCPM2 的安装、显存/RTF 实测与 API 示例见 `docs/VoxCPM2接入与实
 | 克隆音色 | §3.5 |
 | 设计音色 / 风格 | §3.6，模型专属格式见 §3.6.1–§3.6.3 |
 | 能力矩阵（preset/design/style/clone） | §2 |
-| 显存/RTF/并发 | §2、§4.2 |
+| 显存/RTF/并发 | §2 |
 
 ### 3.0.1 鉴权
 
@@ -228,27 +352,31 @@ VoxCPM2 的安装、显存/RTF 实测与 API 示例见 `docs/VoxCPM2接入与实
 curl -H 'X-Api-Key: ih-...' https://192.168.0.50:8443/api/tts/gw/api/models
 ```
 
-中心 BFF 先校验 Key，再改用 `TTS_GATEWAY_KEY` 调本机网关；按角色分级：
+服务端先校验 Key，再按角色分级：
 
 | 接口 | 要求 |
 |---|---|
 | `POST /api/speak`、`GET /api/models`、`GET /api/voices`、`/api/voices/clone`、`/api/voices/design`、`/api/pronunciation/*`、`/api/queue`、`/api/status/detail` | 任意有效 Key（user） |
 | `POST /api/load`、`/api/unload`、LoRA 写操作 | **admin** Key |
-| 71 本机直连 5576 | 网关服务 Key（`TTS_GATEWAY_KEY`）；71 本地没有中心 SQLite Key 表 |
 
 `/api/speak` 在模型未加载时会**自动拉起并加载**，外部程序（VoiceHub 等）无需调用 `/api/load`。
 
 ### 3.1 健康检查
 
+客户端用 `/api/models` 判断模型是否可用：
+
 ```bash
-curl http://127.0.0.1:5576/health
-# {"ok":true,"active":"cosyvoice3","workers":{"cosyvoice3":true,...}}
+curl -s https://192.168.0.50:8443/api/tts/gw/api/models \
+  -H 'X-Api-Key: ih-...'
 ```
+
+看 `configured`（是否启用）和 `running`（是否已加载）。网关的 `/health` 是内部路径，
+不在透传白名单里，客户端不用访问。
 
 ### 3.2 模型列表
 
 ```bash
-curl http://127.0.0.1:5576/api/models
+curl https://192.168.0.50:8443/api/tts/gw/api/models
 ```
 
 返回设置页启用的模型（未勾选 GPU / 未配置 worker 的不返回）、每个 worker 的运行/加载状态与能力：
@@ -266,17 +394,13 @@ curl http://127.0.0.1:5576/api/models
 }
 ```
 
-OpenAI 兼容模型列表（供 model-status 等面板探活；需带 API Key）：
-
-```bash
-curl http://127.0.0.1:5576/v1/models
-# {"object":"list","data":[{"id":"cosyvoice3","object":"model","owned_by":"tts-multi"},...]}
-```
+OpenAI 风格的 `/v1/models` 网关内部可用，但**不在透传白名单**；客户端统一用
+`/api/models`。
 
 ### 3.2.1 状态详情（供监控面板）
 
 ```bash
-curl http://127.0.0.1:5576/api/status/detail
+curl https://192.168.0.50:8443/api/tts/gw/api/status/detail
 ```
 
 须带 `X-Api-Key`（或 `Authorization: Bearer`）；model-status 面板在服务配置里填 `api_key` 即可。
@@ -288,7 +412,7 @@ curl http://127.0.0.1:5576/api/status/detail
 ### 3.3 加载模型（按参数）
 
 ```bash
-curl -X POST http://127.0.0.1:5576/api/load \
+curl -X POST https://192.168.0.50:8443/api/tts/gw/api/load \
   -H 'Content-Type: application/json' \
   -d '{"model":"cosyvoice3"}'
 ```
@@ -300,7 +424,7 @@ curl -X POST http://127.0.0.1:5576/api/load \
 ### 3.4 合成语音
 
 ```bash
-curl -X POST http://127.0.0.1:5576/api/speak \
+curl -X POST https://192.168.0.50:8443/api/tts/gw/api/speak \
   -H 'Content-Type: application/json' \
   -d '{"model":"cosyvoice3","text":"你好，这是测试。","language":"auto"}' \
   -o out.wav
@@ -327,7 +451,7 @@ curl -X POST http://127.0.0.1:5576/api/speak \
 能力查询：
 
 ```bash
-curl -H 'X-Api-Key: ih-...' http://127.0.0.1:5576/api/pronunciation/capabilities
+curl -H 'X-Api-Key: ih-...' https://192.168.0.50:8443/api/tts/gw/api/pronunciation/capabilities
 # {"indextts2-5":"inline_annotation","indextts2":"mixed_pinyin",
 #  "moss15":"mixed_pinyin","moss15-8b":"mixed_pinyin",
 #  "cosyvoice3":"homophone_only", ...}
@@ -371,7 +495,7 @@ curl -H 'X-Api-Key: ih-...' http://127.0.0.1:5576/api/pronunciation/capabilities
 预置音色示例（只有 qwen3-tts 有）：
 
 ```bash
-curl -X POST http://127.0.0.1:5576/api/speak \
+curl -X POST https://192.168.0.50:8443/api/tts/gw/api/speak \
   -H 'X-Api-Key: ih-...' -H 'Content-Type: application/json' \
   -d '{"model":"qwen3-tts","text":"你好，这是预置音色。","language":"Chinese","speaker":"Vivian"}' \
   -o preset.wav
@@ -387,7 +511,7 @@ curl -X POST http://127.0.0.1:5576/api/speak \
 ### 3.5 克隆音色
 
 ```bash
-curl -X POST http://127.0.0.1:5576/api/voices/clone \
+curl -X POST https://192.168.0.50:8443/api/tts/gw/api/voices/clone \
   -H 'X-Api-Key: ih-...' \
   -F 'model=cosyvoice3' -F 'file=@ref.wav' -F 'name=我的音色' -F 'ref_text=参考音频的文字'
 # {"ok":true,"id":"v_xxx","duration":6.1,...}
@@ -396,7 +520,7 @@ curl -X POST http://127.0.0.1:5576/api/voices/clone \
 之后在 `/api/speak` 里传 `"voice_id": "v_xxx"` 即可用该音色：
 
 ```bash
-curl -X POST http://127.0.0.1:5576/api/speak \
+curl -X POST https://192.168.0.50:8443/api/tts/gw/api/speak \
   -H 'X-Api-Key: ih-...' -H 'Content-Type: application/json' \
   -d '{"model":"cosyvoice3","text":"你好，这是克隆音色。","language":"Chinese","voice_id":"v_xxx"}' \
   -o clone.wav
@@ -409,7 +533,7 @@ curl -X POST http://127.0.0.1:5576/api/speak \
 ### 3.6 设计音色（文字描述生成声音）
 
 ```bash
-curl -X POST http://127.0.0.1:5576/api/voices/design \
+curl -X POST https://192.168.0.50:8443/api/tts/gw/api/voices/design \
   -H 'Content-Type: application/json' \
   -d '{"model":"cosyvoice3","description":"年轻女性，温柔，语速偏慢","text":"你好，这是设计出来的声音。"}'
 ```
@@ -459,7 +583,7 @@ VoxCPM2 用「文本开头的括号描述」表达设计和风格，网关的 `i
 - 上传（admin）：
 
 ```bash
-curl -X POST http://127.0.0.1:5576/api/lora/upload \
+curl -X POST https://192.168.0.50:8443/api/tts/gw/api/lora/upload \
   -H 'X-LoRA-Key: <LORA_WRITE_KEY>' \
   -F model=voxcpm2 -F adapter_id=myvoice \
   -F owner=alice -F visibility=private \
@@ -482,7 +606,7 @@ curl -X POST http://127.0.0.1:5576/api/lora/upload \
 - 上传（admin）：
 
 ```bash
-curl -X POST http://127.0.0.1:5576/api/lora/upload \
+curl -X POST https://192.168.0.50:8443/api/tts/gw/api/lora/upload \
   -H 'X-LoRA-Key: <LORA_WRITE_KEY>' \
   -F model=qwen3-tts -F adapter_id=yuna \
   -F owner=service:voicehub -F visibility=public \
@@ -503,7 +627,7 @@ curl -X POST http://127.0.0.1:5576/api/lora/upload \
 - 合成：
 
 ```bash
-curl -X POST http://127.0.0.1:5576/api/speak \
+curl -X POST https://192.168.0.50:8443/api/tts/gw/api/speak \
   -H 'X-Api-Key: ih-...' -H 'Content-Type: application/json' \
   -d '{"model":"qwen3-tts","adapter_id":"yuna",
        "text":"こんにちは、今日はいい天気ですね。","language":"Japanese"}' \
@@ -518,99 +642,16 @@ curl -X POST http://127.0.0.1:5576/api/speak \
 ### 3.7 音色列表 / 删除
 
 ```bash
-curl http://127.0.0.1:5576/api/voices
-curl -X DELETE http://127.0.0.1:5576/api/voices/v_xxx
+curl -s https://192.168.0.50:8443/api/tts/gw/api/voices \
+  -H 'X-Api-Key: ih-...'
 ```
 
-### 3.8 训练
+删除音色（`DELETE /api/voices/{id}`）目前未开放，调用会返回 501；
+需要删除请联系运维。
 
-```bash
-curl -X POST http://127.0.0.1:5576/api/train \
-  -H 'Content-Type: application/json' \
-  -d '{"model":"cosyvoice3","dataset_dir":"/path/to/data","name":"my-ft"}'
-```
+### 3.9 VoiceHub 客户端接入
 
-worker 的 `/train` 目前返回 501（训练不在常驻 worker 里跑）。CosyVoice3 微调已实测跑通，
-流程如下（测试目录 `/opt/vLLM/cosyvoice-test/CosyVoice`）：
-
-```bash
-# 1. 准备 Kaldi 风格数据：data/train-clean-100/
-#    wav.scp  text  utt2spk  spk2utt  instruct
-#    （instruct 是 CosyVoice3 必需字段，格式 "You are a helpful assistant. ...<|endofprompt|>"）
-# 2. 提取特征
-python tools/extract_embedding.py    --dir data/train-clean-100 --onnx_path $M/campplus.onnx
-python tools/extract_speech_token.py --dir data/train-clean-100 --onnx_path $M/speech_tokenizer_v3.onnx
-# 3. 生成 parquet
-mkdir -p data/train-clean-100/parquet
-python tools/make_parquet_list.py --src_dir data/train-clean-100 --des_dir data/train-clean-100/parquet
-# 4. 训练（conf/cosyvoice3.yaml 里 max_epoch 可改小便于验证）
-export PYTHONPATH=/opt/vLLM/cosyvoice-test/CosyVoice:/opt/vLLM/cosyvoice-test/CosyVoice/third_party/Matcha-TTS
-torchrun --nproc_per_node=1 cosyvoice/bin/train.py --train_engine torch_ddp \
-  --config conf/cosyvoice3.yaml \
-  --train_data data/train-clean-100/parquet/data.list \
-  --cv_data data/train-clean-100/parquet/data.list \
-  --qwen_pretrain_path $M/CosyVoice-BlankEN --onnx_path $M \
-  --checkpoint $M/llm.pt --model llm --model_dir exp/test-ft \
-  --use_amp --num_workers 2 --prefetch 4
-```
-
-实测（3 条 6 秒样本，1 epoch）：CV loss 2.84 / acc 0.278，产物 `exp/test-ft/epoch_0_whole.pt`（1.9G）。
-
-训练过程中处理的兼容问题（均已在生产修复）：
-
-| 问题 | 修复 |
-|---|---|
-| `ModuleNotFoundError: cosyvoice` | 设 `PYTHONPATH` 指向仓库根 |
-| `No module named 'deepspeed' / 'tensorboard'` | pip 安装 |
-| `matcha.utils.audio.mel_spectrogram` 不存在 | 新增兼容层 `matcha/utils/audio.py` |
-| `info_dict['tag']` KeyError | `train.py` 初始化时补 `tag` |
-| `librosa.filters.mel` 位置参数报错 | 改关键字参数调用 |
-| `KeyError: 'instruct_token'` | 数据目录补 `instruct` 文件 |
-| parquet 相对路径找不到 | `examples/libritts/cosyvoice3/data` 软链到仓库 `data/` |
-
-### 3.8.1 MOSS-TTS 微调（实测跑通）
-
-```bash
-cd /opt/vLLM/moss-tts-test/MOSS-TTS   # 必须从仓库根运行
-# train_raw.jsonl 用绝对路径：{"audio":"/abs/path.wav","text":"...","language":"zh"}
-export MODEL_PATH=/opt/models/OpenMOSS/MOSS-TTS-Local-Transformer
-export CODEC_PATH=/opt/models/OpenMOSS/MOSS-Audio-Tokenizer   # ModelScope 下载到本地
-export RAW_JSONL=/abs/train_raw.jsonl
-export OUTPUT_DIR=/abs/output/test-sft
-export TRAIN_EXTRA_ARGS_STR="--per-device-batch-size 1 --gradient-accumulation-steps 1 \
-  --learning-rate 1e-5 --num-epochs 1 --mixed-precision bf16 \
-  --channelwise-loss-weight 1,32 --gradient-checkpointing"
-bash moss_tts_local/finetuning/run_train.sh
-```
-
-实测（3 条样本，1 epoch）：3 步 loss 4.99 → 4.81 → 4.96，产物 `output/test-sft/checkpoint-epoch-0`。
-
-踩坑：
-
-| 问题 | 修复 |
-|---|---|
-| HF 下载 audio tokenizer 卡住 | 改用 ModelScope `openmoss/MOSS-Audio-Tokenizer` 下到本地 |
-| jsonl 相对路径找不到文件 | 用绝对路径 |
-| AdamW 优化器状态 OOM | `sft.py` 改用 `transformers.optimization.Adafactor` |
-| 数据准备需从仓库根运行 | `cd MOSS-TTS` 后执行 `moss_tts_local/finetuning/run_train.sh` |
-
-IndexTTS2 仓库未提供训练/微调脚本（仅推理），微调需联系官方或自行实现。
-
-### 3.8.2 实测验证结果
-
-API 全流程自动化测试（`/tmp/test_tts_api.py`）：**20/20 通过**
-
-| 模型 | load | speak | clone | clone+speak | instruct/emo | voices | train |
-|---|---|---|---|---|---|---|---|
-| cosyvoice3 | ✅ 10.9s / 3771MiB | ✅ RTF 0.67 | ✅ | ✅ RTF 0.54 | ✅ design → speak RTF 0.53 | ✅ | 501（见上） |
-| indextts2 | ✅ 18.2s / 6092MiB | ✅ RTF 1.25 | ✅ | ✅ RTF 0.92 | ✅ RTF 1.95 | ✅ | 501（见上） |
-| moss | ✅ 9.0s / 14321MiB | ✅ RTF 1.57 | ✅ | ✅ RTF 1.44 | — | ✅ | 501（见上） |
-
-clone = 上传参考音频注册音色；design 仅 cosyvoice3 支持（instruct2 生成样本存为音色）。
-
-## 3.9 VoiceHub 客户端接入
-
-VoiceHub 不直连节点，统一走中心：
+VoiceHub 统一走中心：
 
 ```text
 tts.gateway_url = https://192.168.0.50:8443/api/tts/gw
@@ -618,141 +659,24 @@ tts.gateway_key = <ImageHub API Key>
 ```
 
 VoiceHub 现有路径拼接（`/api/models`、`/api/speak`、`/api/voices/*`）不用改，
-中心会原样透传到 71 的 5576 网关。
 
 | 模式 | 地址 | 模型 | 说明 |
 |---|---|---|---|
 | `gateway` | `https://192.168.0.50:8443/api/tts/gw` | `qwen3-tts` / `cosyvoice3` / `indextts2` / `moss` 等 | **当前推荐**；单条 `/api/speak` |
-| `imagehub` | `https://192.168.0.50:8443` | Qwen3-TTS | 旧 BFF 接口，`/v1/audio/speech`、`/api/tts/batch` |
+| `imagehub` | `https://192.168.0.50:8443` | Qwen3-TTS | 旧接口，`/v1/audio/speech`、`/api/tts/batch` |
 
 注意事项：
 
 - 鉴权头是 `X-Api-Key`；`api/load`、`api/unload`、LoRA 写操作需要 admin Key，
   VoiceHub 正常合成/克隆/设计不需要；
 - 首次合成自动加载模型，**不要**调用 `/api/load`；
-- 71 当前只有 Qwen3-TTS 权重，VoiceHub 若选 CosyVoice3/IndexTTS2/MOSS 会 503；
-  这些模型在 70，需先复制权重与 conda 环境到 71，或把 TTS 域切回 70；
+- 当前只有 Qwen3-TTS 有可用资源；VoiceHub 若选 CosyVoice3/IndexTTS2/MOSS 会 503，
+  需要这些模型请联系运维扩容；
 - 请求体上限 32MB；`/api/speak` 的 `text` 最多 20000 字；
-- 连续渲染出现“每隔一批慢约 8 秒”，是租约空闲释放导致的冷加载，优先在 ImageHub
-  侧加租约宽限，不要在 VoiceHub 侧做预热。
+- 连续渲染若出现“每隔一批慢约 8 秒”，是服务端空闲释放后的冷加载；
+  由服务端调优，不要在 VoiceHub 侧做预热。
 
-背景与缺口清单：`docs/28-TTS迁移71后VoiceHub接入缺口.md`（VoiceHub 仓库）。
-
-## 4. 启动方式
-
-节点（`IMAGEHUB_ROLE=node`）上的网关 unit 必须包含：
-
-```ini
-EnvironmentFile=-/etc/imagehub/session.env
-```
-
-网关用它读取 `IMAGEHUB_NODE_TOKEN`，访问同机 BFF 的 `/api/status`、
-`/api/tts/status`、`/api/tts/unload` 和 `/api/internal/image/release`。
-缺失时上述调用全部 401，网关会把“图像忙”误判为空闲，导致 ComfyUI 与 TTS
-共卡并 CUDA OOM（2026-12-13 并发测试定位，0.39.43 修复）。
-
-```bash
-# 网关（systemd，开机自启）
-systemctl enable --now tts-multi
-# 查看状态/日志
-systemctl status tts-multi
-journalctl -u tts-multi -f
-
-# Worker 由网关按需拉起，日志：/tmp/tts_cosyvoice3.log 等
-```
-
-### 4.1 生成文件与清理
-
-| 接口 | 文件去向 | 清理 |
-|---|---|---|
-| `/api/speak`（cosyvoice3 / moss） | 字节流直接返回，不落盘 | — |
-| `/api/speak`（indextts2） | `/opt/vLLM/tts_out/idx_<uuid>.wav` | 响应后立即删除 |
-| `/api/voices/clone`、`/design` | `/opt/vLLM/imagehub/tts_voices/<voice_id>/ref.wav` | 持久（音色库） |
-| `/api/train` | 训练目录 `exp/` | 手动管理 |
-
-兜底清理：systemd timer `tts-multi-cleanup.timer` 每天 00:09 执行，
-删除 `/opt/vLLM/tts_out/` 中超过 24 小时的文件，以及无 `meta.json` 的孤儿音色目录。
-
-```bash
-systemctl list-timers tts-multi-cleanup.timer
-systemctl start tts-multi-cleanup.service   # 手动触发
-```
-
-## 4.2 按模型配置（settings.json）
-
-设置页「模型运行配置」是一张表：每行 = 启用 / 模型 / GPU 勾选 / 卡数 / worker 数 / 并发 / 兜底 / 预热 / 设计（TTS 行）。
-
-- **GPU 勾选**：这个模型跑在哪几张卡上（勾选数 = N）；
-- **卡数**：TTS 固定 1，不可改（每个实例只占一张卡）；
-- **worker 数**：**每卡 worker 数 k**，不是总数；总实例 = N × k，按卡均分（前 k 个落第一张卡，再 k 个落第二张卡）；
-- **并发**：只读显示 N × k，即实例总数，也是 BFF 队列并发；
-- audio.cpp 系列（moss15 / q8 / q6 / q4 / 8b）每卡固定 1 个、输入框不可调；
-- 其它模型每卡上限：qwen3-tts 1、cosyvoice3 5、indextts2 2、voxcpm2 2、moss 1、moss-vg 1；超出按上限截断；
-- **兜底**：TTS 四选一、IMG 单选，备用模型；
-- **预热**：每行按钮，或「预热选中的 IMG 模型」批量；
-- **设计**：由能力表驱动（qwen3-tts / cosyvoice3 / moss-vg）。
-
-```json
-"tts_models": {
-  "qwen3-tts": {"gpus": [0, 1], "cards": 1, "workers": 1, "concurrency": 2},
-  "cosyvoice3": {"gpus": [0, 1], "cards": 1, "workers": 5, "concurrency": 10},
-  "indextts2":  {"gpus": [0, 1], "cards": 1, "workers": 2, "concurrency": 4},
-  "moss":       {"gpus": [0, 1], "cards": 1, "workers": 1, "concurrency": 2},
-  "moss-vg":    {"gpus": [0, 1], "cards": 1, "workers": 1, "concurrency": 2},
-  "voxcpm2":    {"gpus": [0, 1], "cards": 1, "workers": 1, "concurrency": 2}
-},
-"img_models": {"qwen": {"gpus": [0,1], "workers": 1}},
-"tts_fallback": "cosyvoice3",
-"img_fallback": "qwen"
-```
-
-- `workers` 存**每卡** worker 数；网关启动实例数 = `len(gpus) × workers`；
-- 网关按此配置启动 worker 池：cosyvoice3 从 5580、indextts2 从 5650、indextts2-5 从 5660、breeze-tts 从 5680、fish-s2-pro 从 5690（stride 2，内置 API server 5691）、gpt-sovits 从 5700（stride 2，内置 API 5701）、moss 从 5720、moss-vg 从 5800、moss15 从 5900（stride 2）、moss15-8b 5920、qwen3-tts 5940、voxcpm2 5740；
-- 每个 worker 通过 `CUDA_VISIBLE_DEVICES` 绑定一张卡；
-- 请求派活「谁空谁接」：读各 worker `/health` 的 `active`，优先空闲，全忙选最闲、平票轮询；
-- Qwen3-TTS 仍用 `tts_gpu_workers`（ImageHub 自管），新 UI 同步维护。
-
-并发建议（按显存）：
-
-| 模型 | 单实例 | 24G 卡 | 48G 卡 |
-|---|---:|---:|---:|
-| Qwen3-TTS | 12~18G | 1 | 2 |
-| CosyVoice3 | 3.9G | 5 | 11 |
-| IndexTTS2 | 8.1G | 2 | 5 |
-| MOSS | 13.4~22G | 1（独占） | 2 |
-
-## 4.3 预热接口
-
-```bash
-# TTS 模型预热（管理员）：qwen3-tts 走本地加载，其余走网关 /api/load
-POST /api/tts/preload    {"model": "cosyvoice3"}
-
-# IMG 模型预热（管理员）：直连模型 acquire/release，ComfyUI-only 模型直接确保 ComfyUI
-POST /api/models/preload {"model": "qwen"}
-```
-
-## 4.4 请求调度与队列观测（v1.9.57 起）
-
-网关与 ImageHub 图像调度共用 `queue_sched.py`（号牌队列）：
-
-- speak / design / train / 预热统一拿票进**按目标分开的队列**，单调度线程统一放行
-- 当前已加载目标优先可插队；当前目标 `active=0` 且 `waiting=0` 才切换
-- 空闲后选**等待人数最多**的目标（平票取最早），同目标请求攒批做完再切
-- 切换前防抖 `switch_debounce_ms`，窗口内当前目标来请求则取消切换
-- 每目标并发 = worker 数；排队超 `queue_limit` 返 429，等待超 `queue_timeout` 返 504
-- indextts2 / moss 的 design 请求**进队列前**目标直接改写为 `tts_fallback`
-
-```bash
-# 队列观测：当前目标、各目标 active/waiting、防抖剩余
-# 71 本机；跨机请走 §3.0 的中心/Agent 入口
-curl -s -H "X-Api-Key: $KEY" http://127.0.0.1:5576/api/queue
-```
-
-注意：**严格串行**的「moss 合成 ↔ moss 设计」交替调用仍会来回切换
-（每个请求到达时队列里只有它自己；且 moss+moss-vg 显存之和超过 24G，单卡无法共存），
-调用方应把设计请求集中批量发送。详见 `docs/TTS调度逻辑说明.md`。
-
-## 5. 错误码
+## 4. 错误码
 
 | 状态 | 含义 |
 |---|---|
@@ -762,94 +686,33 @@ curl -s -H "X-Api-Key: $KEY" http://127.0.0.1:5576/api/queue
 | 503 | worker 未运行或加载失败 |
 | 504 | 排队超时（queue_timeout）或推理超时 |
 
-## 5.1 已知问题：audio.cpp 模型失控生成（2026-12-04 记录）
-
-**现象**：moss15 偶发「不停止」——一次 7 字文本生成 327.68s 音频（顶满 max_tokens
-默认 4096 帧上限），随后 server 显存膨胀至 22.4G，新请求 backbone graph 分配失败，
-speak 连续 500（`failed to allocate MOSS-TTS-Local backbone step graph`）。
-
-**分析**：与 vllm-omni issue #9952 的失效模式一致（FULL CUDA graph replay 下
-MOSS-TTS-Local 的 stop head 不触发 audio_end，PIECEWISE/V2 正常）。audio.cpp 为独立
-ggml 实现，尚无同类报告，未实锤同因，但 graph replay 与该模型 stop head 存在已知兼容风险。
-
-**现有防护**：
-- max_tokens 默认上限（server 4096 帧 ≈ 327s）+ tokens 显式 clamp ≤7500 + text ≤20000 字
-  + [pause] 单段 ≤60s 总 ≤300s
-- worker 自愈：speak 连接失败 → 自动重启 server + 加载 + 重试一次
-- 网关加载前自清残留、aux 端口纳入卸载
-
-**可选缓解**（未开启）：worker server 进程加 `GGML_CUDA_DISABLE_GRAPHS=1`
-（audio.cpp 识别该 ggml 开关），牺牲少量速度换稳定；失控偶发难复现，是否开启待定。
-
-**排查口诀**：moss15 批量 500 → 先 `nvidia-smi` 看显存是否 >20G → 若是，杀掉该模型
-audiocpp_server（worker 下次请求自动重建）即可恢复。
-
-
-## 6. 调用示例（Python）
+## 5. 调用示例（Python）
 
 ```python
 import requests
 
-B = "http://127.0.0.1:5576"
+B = "https://192.168.0.50:8443/api/tts/gw"
+H = {"X-Api-Key": "ih-..."}
 
-# 1. 加载
-requests.post(f"{B}/api/load", json={"model": "cosyvoice3"}).raise_for_status()
+# 1. 查模型（只选 configured > 0 的）
+models = requests.get(f"{B}/api/models", headers=H).json()["models"]
+assert models["qwen3-tts"]["configured"] > 0
 
-# 2. 克隆音色
+# 2. 克隆音色（可选；model 必填）
 with open("ref.wav", "rb") as f:
-    vid = requests.post(f"{B}/api/voices/clone",
+    vid = requests.post(f"{B}/api/voices/clone", headers=H,
                         files={"file": f},
-                        data={"name": "旁白", "ref_text": "参考文字"}).json()["id"]
+                        data={"model": "qwen3-tts", "name": "旁白",
+                              "ref_text": "参考文字"}).json()["id"]
 
-# 3. 合成
-r = requests.post(f"{B}/api/speak", json={
-    "model": "cosyvoice3",
+# 3. 合成（服务端自动加载模型，不需要 /api/load）
+r = requests.post(f"{B}/api/speak", headers=H, json={
+    "model": "qwen3-tts",
     "text": "这是一段使用克隆音色合成的测试。",
+    "language": "chinese",
     "voice_id": vid,
 })
+r.raise_for_status()
 open("out.wav", "wb").write(r.content)
-print(r.headers.get("X-RTF"))
+print(r.headers.get("X-Audio-Seconds"), r.headers.get("X-RTF"))
 ```
-
-## 附录 A：网关透传实现与约束
-
-调用方式见 §0.2/§3.9；这里记录实现边界，排障和改代码时看。
-
-中心把 `/api/tts/gw/<path>` 原样转发到 71 BFF，再转发到本机
-`127.0.0.1:5576/<path>`。白名单：
-
-```text
-GET  /api/tts/gw/api/models
-POST /api/tts/gw/api/speak
-POST /api/tts/gw/api/voices/clone
-POST /api/tts/gw/api/voices/design
-GET  /api/tts/gw/api/pronunciation/capabilities
-GET  /api/tts/gw/api/queue
-GET  /api/tts/gw/api/status/detail
-GET  /api/tts/gw/api/lora
-POST /api/tts/gw/api/lora/preload
-POST /api/tts/gw/api/lora/unload
-```
-
-约束：
-
-- 鉴权用 ImageHub API Key，放在 `X-Api-Key`（也兼容 `Authorization: Bearer`
-  和 `?apikey=`）；中心先校验，71 BFF 再校验；
-- 按角色授权：`api/load`、`api/unload`、LoRA 写操作需要 **admin** Key；
-  普通 Key 只能 models/speak/voices/pronunciation/queue/status 及 LoRA 读取；
-- 入参校验：`/api/speak` 要求 `model` 在白名单、`text` 非空且 ≤20000 字；
-  `api/load`/`voices/design` 校验 `model`；`lora/preload` 校验 `adapter_id`；
-  请求体上限 32MB；调用方 `X-Lora-Key`/`X-Principal` 会被剥离；
-- BFF 校验后改用 `TTS_GATEWAY_KEY` 调本机网关，因为节点网关不读中心 PG；
-- 白名单之外返回 404；路径中的 `..`、`//`、`://` 一律拒绝；
-- `POST /api/speak`、`voices/*`、`lora/preload`、`/api/load` 会申请 TTS 租约，
-  请求结束释放；`GET` 元数据不占租约；
-- 响应原样返回：状态码、Content-Type、WAV 字节、`X-Audio-Seconds`、
-  `X-RTF`、`X-Pronunciation-*`、`X-LoRA-*` 等头；
-- 已知限制：Agent 代理目前只实现 GET/POST，`DELETE /api/tts/gw/api/lora/{id}`
-  会返回 501；需要时再升级 Agent（需重新签名发布）。
-- 节点前置条件：`tts-multi` 需 `EnvironmentFile=-/etc/imagehub/session.env`；
-  `/opt/vLLM/imagehub/certs/imagehub.crt` 必须对 grigs 可读（目录 755），
-  否则网关访问同机 BFF 会判为不可达；
-- qwen3-tts 代理 worker 的解释器按 `PY_MOSS → qwen-tts → 当前解释器` 回退，
-  71 没有 moss-tts 环境也能启动。
