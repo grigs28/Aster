@@ -118,6 +118,8 @@ def _run_gateway(env_extra, port):
     env.update({
         "OCR_GATEWAY_MODE": "cluster",
         "OCR_GATEWAY_PATHS": "/layout-parsing,/ocr",
+        # 测试用假控制器就是当前用户起的，属主校验按当前 uid
+        "OCR_GATEWAY_CONTROLLER_UID": str(os.getuid()),
         "OCR_GATEWAY_CONTROLLER_TOKEN_FILE": os.path.join(
             os.path.dirname(__file__), "_ctl.token"),
     })
@@ -250,6 +252,45 @@ def test_start_failure_fail_closed(setup):
         STATE["start_fail"] = False
     assert st == 503
     assert STATE["hits"] == hits
+
+
+def test_untrusted_controller_peer_fail_closed():
+    """控制器 socket 属主不是预期 uid 时：不发送令牌，503 且不转发。"""
+    ctrl, up = _serve(Ctrl), _serve(Upstream)
+    port = _free_port()
+    routes = {"/layout-parsing": {"upstream": f"http://127.0.0.1:{up.server_port}"}}
+    token_file = os.path.join(os.path.dirname(__file__), "_ctl.token")
+    with open(token_file, "w", encoding="utf-8") as f:
+        f.write(TOKEN)
+    proc = _run_gateway({
+        "OCR_GATEWAY_ROUTES": json.dumps(routes),
+        "OCR_GATEWAY_CONTROLLER_URL": f"http://127.0.0.1:{ctrl.server_port}",
+        "OCR_GATEWAY_CONTROLLER_WAIT_S": "5",
+        "OCR_GATEWAY_CONTROLLER_UID": str(os.getuid() + 1),
+    }, port)
+    try:
+        time.sleep(1)
+        hits = STATE["hits"]
+        st, body = _call(port, "/layout-parsing")
+        assert st == 503 and "controller_untrusted" in body
+        assert STATE["hits"] == hits
+        h = json.loads(urllib.request.urlopen(
+            f"http://127.0.0.1:{port}/health", timeout=10).read())
+        assert h["controller"]["ok"] is False
+        assert h["controller"]["error"] == "controller_untrusted"
+        assert h["engines_state"] == "unknown"
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        ctrl.shutdown()
+        up.shutdown()
+        try:
+            os.remove(token_file)
+        except OSError:
+            pass
 
 
 def test_reject_bad_controller_url_and_routes():

@@ -70,6 +70,13 @@ except ValueError:
     # 非法值不在 import 期崩：保留默认，启用控制器时在 main() 明确拒绝启动
     CONTROLLER_WAIT_S = 180
     _CONTROLLER_WAIT_BAD = True
+# 控制器 socket 属主 uid：令牌只发给该 uid 的监听者（默认 root）
+try:
+    CONTROLLER_UID = int(_env("OCR_GATEWAY_CONTROLLER_UID", "0"))
+    _CONTROLLER_UID_BAD = False
+except ValueError:
+    CONTROLLER_UID = 0
+    _CONTROLLER_UID_BAD = True
 AGENT_URL = _env("IMAGEHUB_AGENT_URL", "http://127.0.0.1:5578").rstrip("/")
 AGENT_TOKEN = _env("IMAGEHUB_AGENT_TOKEN", "")
 AGENT_ENV_FILE = _env("OCR_GATEWAY_AGENT_ENV", "/etc/imagehub/agent.env")
@@ -488,45 +495,117 @@ def _controller_token():
         return ""
 
 
+def _controller_peer_uid_ok(sock):
+    """连接建立后校验对端 socket 属主：True=预期 uid，False=其它，None=无法确认。
+
+    按 (控制器端口, 本端临时端口) 匹配 /proc/net/tcp{,6} 的 ESTABLISHED 条目，
+    看的是这次真正建立的连接（accept 后的 socket），而不是连接前的监听快照，
+    避免“控制器没起来时被本机其它用户抢占端口、冒领令牌”的 TOCTOU 风险。
+    """
+    try:
+        local_port = int(sock.getsockname()[1])
+        cport = urlsplit(CONTROLLER_URL).port
+        if cport is None:
+            return None
+        port = int(cport)
+    except (OSError, ValueError, TypeError):
+        return None
+    try:
+        for path in ("/proc/net/tcp", "/proc/net/tcp6"):
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    next(f, None)
+                    for line in f:
+                        p = line.split()
+                        if len(p) < 10 or p[3] != "01":     # 01 = ESTABLISHED
+                            continue
+                        try:
+                            lport = int(p[1].rsplit(":", 1)[1], 16)
+                            rport = int(p[2].rsplit(":", 1)[1], 16)
+                        except (ValueError, IndexError):
+                            continue
+                        if lport != port or rport != local_port:
+                            continue
+                        return int(p[7]) == CONTROLLER_UID
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return None
+        return None                      # 找不到对应连接：fail-closed
+    except Exception:
+        return None
+
+
 def _controller_call(method, path, payload=None, timeout=10, need_token=True):
+    """调用控制器：先建连、确认对端 socket 属主，再发令牌。
+
+    用裸 socket + http.client.HTTPResponse 而不是 urllib，是为了让
+    “属主校验”发生在 connect 之后、写请求头之前；3xx 一律不跟随，按错误返回。
+    """
     if not CONTROLLER_URL or not _controller_url_ok():
         return {"ok": False, "error": "controller_not_configured"}
-    headers = {"Content-Type": "application/json",
-               "Accept": "application/json"}
+    tok = ""
     if need_token:
         tok = _controller_token()
         if not tok:
             return {"ok": False, "error": "controller_token_missing"}
-        headers["X-Controller-Token"] = tok
-    data = json.dumps(payload).encode() if payload is not None else None
-    req = urllib.request.Request(CONTROLLER_URL + path, data=data,
-                                 method=method, headers=headers)
-    opener = urllib.request.build_opener(_NoRedirect)
     try:
-        with opener.open(req, timeout=max(1.0, float(timeout))) as r:
-            raw = r.read(1024 * 1024)
+        u = urlsplit(CONTROLLER_URL)
+        host = u.hostname or ""
+        port = u.port
+        if not host or port is None:
+            return {"ok": False, "error": "controller_not_configured"}
+        port = int(port)
+    except (ValueError, TypeError):
+        return {"ok": False, "error": "controller_not_configured"}
+    data = json.dumps(payload).encode() if payload is not None else None
+    wait = max(1.0, float(timeout))
+    try:
+        sock = socket.create_connection((host, port), timeout=wait)
+    except OSError:
+        return {"ok": False, "error": "controller_unreachable"}
+    try:
+        trusted = _controller_peer_uid_ok(sock)
+        if trusted is None:
+            return {"ok": False, "error": "controller_verify_unavailable"}
+        if not trusted:
+            return {"ok": False, "error": "controller_untrusted"}
+        hdr = [f"{method} {path} HTTP/1.1", f"Host: {host}",
+               "Accept: application/json"]
+        if tok:
+            hdr.append("X-Controller-Token: " + tok)
+        if data is not None:
+            hdr.append("Content-Type: application/json")
+            hdr.append(f"Content-Length: {len(data)}")
+        hdr.append("Connection: close")
+        sock.sendall(("\r\n".join(hdr) + "\r\n\r\n").encode() + (data or b""))
+        resp = http.client.HTTPResponse(sock, method=method)
+        resp.begin()
+        code = int(resp.status)
+        if 200 <= code < 300:
+            raw = resp.read(1024 * 1024)
+            try:
+                d = json.loads(raw.decode("utf-8"))
+            except Exception:
+                return {"ok": False, "error": "controller_bad_response"}
+            return d if isinstance(d, dict) else {
+                "ok": False, "error": "controller_bad_response"}
+        raw = resp.read(65536)
         try:
-            d = json.loads(raw.decode("utf-8"))
-        except Exception:
-            return {"ok": False, "error": "controller_bad_response"}
-        return d if isinstance(d, dict) else {"ok": False,
-                                              "error": "controller_bad_response"}
-    except urllib.error.HTTPError as e:
-        try:
-            err = str(json.loads(e.read(65536).decode()).get("error") or "")
+            err = str(json.loads(raw.decode()).get("error") or "")
         except Exception:
             err = ""
-        return {"ok": False, "error": err or f"http_{e.code}",
-                "http": int(e.code)}
+        return {"ok": False, "error": err or f"http_{code}", "http": code}
     except (TimeoutError, socket.timeout):
         # 网关侧等待超时（ensure 等待中控制器没在预算内返回）
         return {"ok": False, "error": "timeout"}
-    except urllib.error.URLError as e:
-        if isinstance(getattr(e, "reason", None), (TimeoutError, socket.timeout)):
-            return {"ok": False, "error": "timeout"}
-        return {"ok": False, "error": "controller_unreachable"}
     except Exception:
         return {"ok": False, "error": "controller_unreachable"}
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
 
 
 def _engine_for(path):
@@ -700,30 +779,51 @@ class Handler(BaseHTTPRequestHandler):
             self._fail(503, str(t.get("error") or "touch_failed"))
             return
         stop = threading.Event()
+        done = threading.Event()
 
-        def _hb():
-            while not stop.wait(10):
-                h = _controller_call("POST", "/touch",
-                                     {"request_id": rid, "engine": engine,
-                                      "phase": "heartbeat"}, timeout=5)
-                if not h.get("ok"):
-                    # 不中断在途请求（控制器可能瞬时抖动），但必须留痕
-                    print(f"controller heartbeat failed engine={engine} "
-                          f"request={rid[:8]} "
-                          f"err={h.get('error') or 'unknown'}", flush=True)
+        def _end():
+            # end 重试：瞬时抖动不能让活动一直挂到控制器 stale 上限
+            for attempt in range(3):
+                r2 = _controller_call("POST", "/touch",
+                                      {"request_id": rid, "engine": engine,
+                                       "phase": "end"}, timeout=3)
+                if r2.get("ok"):
+                    return True
+                if attempt < 2:
+                    time.sleep(0.5)
+            print(f"controller touch(end) failed engine={engine} "
+                  f"request={rid[:8]}", flush=True)
+            return False
 
-        hb = threading.Thread(target=_hb, daemon=True, name="ocr-touch-hb")
-        hb.start()
+        def _worker():
+            # heartbeat 与 end 都由同一个线程顺序发出：end 之后不可能再有
+            # 落后的 heartbeat 把活动重新登记（避免幽灵活动）。
+            try:
+                while not stop.wait(10):
+                    h = _controller_call("POST", "/touch",
+                                         {"request_id": rid, "engine": engine,
+                                          "phase": "heartbeat"}, timeout=3)
+                    if not h.get("ok"):
+                        # 不中断在途请求（控制器可能瞬时抖动），但必须留痕
+                        print(f"controller heartbeat failed engine={engine} "
+                              f"request={rid[:8]} "
+                              f"err={h.get('error') or 'unknown'}", flush=True)
+            finally:
+                try:
+                    _end()
+                finally:
+                    done.set()
+
+        th = threading.Thread(target=_worker, daemon=True, name="ocr-touch-hb")
+        th.start()
         try:
             self._forward(cfg.get("upstream"))
         finally:
             stop.set()
-            # 等在途 heartbeat 结束后再发 end，保证 end 是最后一次 touch；
-            # 否则落后的 heartbeat 会在 end 之后重新登记出“幽灵活动”。
-            hb.join(timeout=6)
-            _controller_call("POST", "/touch",
-                             {"request_id": rid, "engine": engine,
-                              "phase": "end"}, timeout=5)
+            # 等 worker 完成最后 touch(end)；heartbeat 超时 3s，正常很快返回
+            if not done.wait(timeout=15):
+                print(f"controller touch worker stuck request={rid[:8]}",
+                      flush=True)
 
     def _serve_cluster(self, cfg=None):
         try:
@@ -868,6 +968,9 @@ def main():
         if _CONTROLLER_WAIT_BAD or not 1 <= CONTROLLER_WAIT_S <= 9000:
             print("拒绝启动：OCR_GATEWAY_CONTROLLER_WAIT_S 必须是 1~9000 的整数",
                   flush=True)
+            sys.exit(2)
+        if _CONTROLLER_UID_BAD or CONTROLLER_UID < 0:
+            print("拒绝启动：OCR_GATEWAY_CONTROLLER_UID 必须是非负整数", flush=True)
             sys.exit(2)
         for key in ROUTES:
             if not _engine_for(key.rstrip("/") or "/"):

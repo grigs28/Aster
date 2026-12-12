@@ -10,6 +10,11 @@ ImageHub
 - /health 白名单聚合 controller/engines（仅 ok/state/ready），不可达时 engines_state=unknown；
 - 控制器 token 从 /etc/paddleocr/controller.token 读取；仅回环 http（无 userinfo/path/query），
   不跟随重定向、不写日志；WAIT_S 限 1~9000；
+- 令牌只在建连后确认对端 socket 属主为预期 uid（OCR_GATEWAY_CONTROLLER_UID，默认 root）
+  才发送：按 /proc/net/tcp ESTABLISHED 条目校验，避免端口被抢占/冒名监听；
+  无法确认或属主不符返回 controller_verify_unavailable/controller_untrusted（fail-closed）；
+- heartbeat 超时收紧到 3s，heartbeat 与 touch(end) 由同一线程顺序发出，end 失败重试 3 次并告警，
+  保证 end 之后不会再有落后 heartbeat 复活活动；
 - 已知差距：08 UI 发往 5562 之前的全局排队数未上报（§18.5）；租约等待/加载状态机由
   控制器 /health 负责，网关只按约白名单透传；
 - 未配置时保持旧行为（租约+containers）；mock 控制器测试通过；未部署生产、未切换。

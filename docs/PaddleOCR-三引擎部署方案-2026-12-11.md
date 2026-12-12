@@ -371,12 +371,19 @@ UI 的 `vl16` 是 HPS API：
     不再有“未命中引擎 → 回落本地租约/containers”的入口；ROUTES 键不对应引擎拒绝启动；
   - `touch(start)` 失败 → 503 且不转发；heartbeat 失败写日志；结束前 join heartbeat
     线程，保证 `touch(end)` 是该 `request_id` 的最后一次 touch；
-  - 控制器 URL 校验拒绝 userinfo/path/query/fragment；`WAIT_S` 限 1~9000，非法值拒绝启动。
+  - 控制器 URL 校验拒绝 userinfo/path/query/fragment；`WAIT_S` 限 1~9000，非法值拒绝启动；
+  - 令牌不在建连时立即发送：先按 `/proc/net/tcp{,6}` 的 ESTABLISHED 条目确认本次连接的
+    服务端 socket 属主为 `OCR_GATEWAY_CONTROLLER_UID`（默认 0=root），确认失败返回
+    `controller_verify_unavailable`/`controller_untrusted`，不发送令牌（防本机端口抢占/冒名）；
+    控制器若以非 root 运行，双方需把该变量设为控制器的实际 uid；
+  - heartbeat 调用超时 3s；heartbeat 与 `touch(end)` 由同一工作线程顺序发出，
+    `end` 失败重试 3 次并写日志，停止请求时等待该线程完成（最多 15s），
+    保证 `end` 之后不会再有落后 heartbeat 重新登记活动。
 - **默认关闭**：未配置 `OCR_GATEWAY_CONTROLLER_URL` 时，5562 行为完全不变
   （本地租约 + ROUTES containers）。
 - 已用 mock 控制器验证：ensure/touch/heartbeat/end 顺序、ensure 503/504 映射、
-  start 失败不转发、health 白名单（不泄漏内部 request_id）、未知路径 404；
-  **未部署到 71，未切换生产**。
+  start 失败不转发、控制器 socket 属主不符时 503 且不转发、health 白名单
+  （不泄漏内部 request_id）、未知路径 404；**未部署到 71，未切换生产**。
 - 已知差距（不假装已满足）：08 UI 发往 5562 之前的全局排队数（`pending_count`）
   未上报，§18.5 的“控制器可见队列”当前不含这部分；`/health` 中的
   `waiting_lease/loading/ready/draining/lease_lost/error` 等状态由控制器返回，
