@@ -478,3 +478,67 @@ PaddleOCR 侧明确：Aster 现在可按 §十八 并行开发，但**只限开�
 - 修正后实测 `/health`：
   `controller={"ok":true,"state":"idle"}`，`engines={"vl":{"ready":false,"state":"stopped"},
   "v6":{"ready":true,"state":"ready"}}`。
+
+## 二十、生产切换包与回滚（2026-12-12，已准备、未应用）
+
+按 `PaddleOCR-UI接入要求` §十九 准备，**未重启 5562、未创建 takeover.ok**。
+
+### 20.1 包位置（71）
+
+`/root/paddleocr-switch-20261212/`（0700）：
+
+| 路径 | 内容 |
+|---|---|
+| `backup/ocr_gateway.py.0.3.2` | 现网网关代码（回滚） |
+| `backup/paddleocr-gateway.env.0.3.2` | 现网配置（回滚） |
+| `backup/paddleocr-gateway.service.0.3.2` | systemd unit |
+| `staged/ocr_gateway.py.0.4.0` | 待切换的控制器模式网关 |
+| `staged/paddleocr-gateway.env.controller` | 现网 env + 控制器四行 |
+| `switch.sh` / `rollback.sh` / `verify.sh` | 切换、回滚、健康检查 |
+| `env.diff` / `SHA256SUMS` / `README.md` | 脱敏 diff、校验和、说明 |
+
+### 20.2 配置 diff（脱敏）
+
+```diff
++# ---- Aster controller mode (staged 2026-12-12, not applied) ----
++OCR_GATEWAY_CONTROLLER_URL=http://127.0.0.1:7870
++OCR_GATEWAY_CONTROLLER_TOKEN_FILE=/etc/paddleocr/controller.token
++OCR_GATEWAY_CONTROLLER_UID=0
++OCR_GATEWAY_CONTROLLER_WAIT_S=180
+```
+
+旧租约/containers 配置保留在 env 中，控制器模式下代码路径不可达；回滚直接使用备份 env。
+
+### 20.3 切换门禁（switch.sh 强制）
+
+1. `/etc/paddleocr/controller.token` 存在且 0600；
+2. `/etc/paddleocr/takeover.ok` 存在（Aster 不创建，运维/PaddleOCR 侧确认后创建）；
+3. 控制器 `/health`：`enabled=true`、`dry_run=false`、`takeover=true`、
+   `write_operations_available=true`；
+4. 切换后 5562 `/health` 必须返回 `lifecycle_owner=paddleocr-controller`、
+   `lease_management=false`、`container_management=false`，否则自动执行回滚。
+
+### 20.4 执行顺序（维护窗口）
+
+1. 双方确认无活跃任务；PaddleOCR 侧完成 §19.6 第 1 步并通知；
+2. 运维确认后创建 `/etc/paddleocr/takeover.ok`，控制器开启
+   `ENABLED=1, DRY_RUN=0, TAKEOVER=1`；
+3. 执行 `/root/paddleocr-switch-20261212/switch.sh`；
+4. `verify.sh` 留证（`/health`、版本 0.4.0、脱敏日志）；
+5. 回写 §19.7：版本、脱敏 diff、health、VL/v6 ensure/start/heartbeat/end 日志、回滚说明。
+
+### 20.5 回滚
+
+```bash
+/root/paddleocr-switch-20261212/rollback.sh
+```
+
+恢复 0.3.2 代码 + env、重启 `paddleocr-gateway`、检查 5562 `/health`；
+同时请 PaddleOCR 侧切回 DRY_RUN 并退出接管。08 地址与 MinerU 不动。
+
+### 20.6 当前状态
+
+- 生产 5562：0.3.2，仍走旧租约/容器管理；
+- 控制器：`enabled=true, dry_run=true, takeover=false, write_operations_available=false`；
+- `takeover.ok`：不存在；
+- 切换包：已准备，未应用。

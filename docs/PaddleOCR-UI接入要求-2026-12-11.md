@@ -676,3 +676,117 @@ Aster 侧完成后请提供：网关版本、配置 diff（脱敏）、`/health`
   - 未创建 `takeover.ok`、未改控制器状态（联调前后 `lease=null`、`inflight.total=0`）；
     生产 5562 仍为 0.3.2。完整成功链路仅由 mock 覆盖（14 项测试通过），
     真实 acquire/start 留待 P2 维护窗口。
+
+## 十九、VL/v6 独立域真实接管：Aster 生产切换清单（2026-12-12，最新决定）
+
+> 用户最新明确：**PADDLEOCR 是独立域，71 上我方域控制器统一持有域租约并管理 VL 和旧 v6**。
+> 此前讨论过的“v6-only 接管”方向作废，不实施。Aster 不替我方决定加载、sleep/stop 或租约释放。
+> **“退出租约管理”仅指 5562 网关不再 acquire/renew/release、不再持有域租约；Aster 中心租约服务必须保留，我方控制器仍须向中心 acquire/renew，并在满足条件后 release。**
+> 用户同时确认：旧 v6 保留并纳管，平时不加载；请求时启动；无请求后最多 5 秒回收；无 sleep API 就 stop；服务器重启不自动常驻。
+
+### 19.1 责任边界（不得再出现双管理）
+
+| 项 | PaddleOCR 域控制器（我方） | Aster |
+|---|---|---|
+| PADDLEOCR acquire/renew/release | 全部负责 | 中心仅提供租约服务；5562 不再持有/续租/释放 |
+| VL 两容器启停、health、sleep/stop | 全部负责 | 不操作 |
+| 旧 v6 `paddleocr-gpu/5561` 启停、health、是否常驻 | 全部负责 | 不创建、不迁移、不重启、不停止 |
+| 引擎级 5 秒空闲回收、域级 GPU 校验与租约释放 | 全部负责 | 不另设计时器，不推断请求已结束 |
+| 5562 路由、ensure/touch、health 聚合 | 提供控制器接口与状态 | 负责实现并调用 |
+| MinerU | 不管 | 不改 |
+
+当前事实：生产 5562 仍为 `0.3.2`，旧租约/容器管理仍在；0.4.0 临时实例只完成 mock/失败路径联调。旧 v6 确有使用记录，不能按“未使用”废弃。
+
+### 19.2 Aster 需要修改：把已完成的 0.4.x 能力切到生产
+
+本轮**不要求 Aster 新增生命周期设计**，只要求按 §18 已完成契约部署并关闭旧管理路径：
+
+1. 部署纯转发 + ensure/touch + health 聚合版本，提供实际版本号和脱敏配置 diff。
+2. 生产 5562 停用自身的 PADDLEOCR `acquire/renew/release` 与所有 `containers` start/stop/sleep 逻辑。
+3. `/layout-parsing` 固定转发 `127.0.0.1:7862`；`/ocr` 固定转发 `127.0.0.1:5561`；只能经我方 ensure ready 后转发。
+4. `CONTROLLER_URL=http://127.0.0.1:7870`；token 继续从 0600 文件读取，日志/响应不得出现 token。
+5. 不改 08 UI 地址，不改 MinerU，不把 Agent token 给 08 UI。
+
+### 19.3 每个业务请求的强制顺序
+
+#### VL
+
+```text
+POST /layout-parsing
+  → ensure(engine=vl, request_id=新UUID, wait_s=180)
+  → 200 后 touch(engine=vl, request_id=同一UUID, phase=start)
+  → 转发 127.0.0.1:7862
+  → 每 10 秒 heartbeat
+  → finally touch(end)
+```
+
+#### 旧 v6
+
+```text
+POST /ocr
+  → ensure(engine=v6, request_id=新UUID, wait_s=180)
+  → 200 后 touch(engine=v6, request_id=同一UUID, phase=start)
+  → 转发 127.0.0.1:5561
+  → 每 10 秒 heartbeat
+  → finally touch(end)
+```
+
+要求：
+
+- 同一业务请求的 ensure/start/heartbeat/end 必须使用同一 request_id；重试不得重复登记活动。
+- ensure 非 2xx、超时或控制器不可达时返回 503/504，**mock/真实上游都必须 0 次命中**，不得绕过控制器直接转发。
+- 不得用 20/60 秒无事件推断长请求结束；195 页及更长任务必须持续 heartbeat。
+- 默认按实际请求分别 ensure `vl` 或 `v6`，不要无条件 `both` 拉起另一引擎。
+- 引擎级 5 秒回收和域租约 release 由我方计算；Aster 只保证活动通知准确、完整、及时。
+
+### 19.4 我方将实现的回收语义（Aster 只需配合通知）
+
+- VL/v6 分别有 ensure waiters、inflight、last_activity 和 loaded 状态。
+- 某引擎自身队列全部完成后最多 5 秒：支持 sleep 且确认释放显存则 sleep；不支持则 stop。旧 v6 当前无 sleep API，走 stop。
+- VL 活跃时，空闲 v6 可以单独 stop，域租约继续供 VL 使用；反向同理。
+- 只有 VL/v6 等待与 inflight 全为 0、所有受管引擎均已回收、整卡 GPU 校验达标后，我方才 release PADDLEOCR 域租约。
+- GPU 未达标不得 release，持续重试并告警；不得由 5562 强制放卡。
+- “启用 PP-OCRv6” UI 勾选只开放新任务，不代表常驻加载；关闭只禁止新任务，不能中断在途请求。该开关由我方实现，Aster 无需修改。
+
+### 19.5 生产 `/health` 必须证明管理权已切换
+
+至少返回：
+
+```json
+{
+  "ok": true,
+  "lifecycle_owner": "paddleocr-controller",
+  "lease_management": false,
+  "container_management": false,
+  "controller": {"ok": true, "state": "idle|ready|serving"},
+  "engines": {
+    "vl": {"ready": false, "state": "stopped"},
+    "v6": {"ready": false, "state": "stopped"}
+  }
+}
+```
+
+- `idle/unloaded/stopped` 是目标常态，不是故障。
+- 能区分 `waiting_lease/loading/ready/draining/lease_lost/error`。
+- 不暴露 token、内部堆栈或完整活动 request_id。
+
+### 19.6 切换顺序与回滚
+
+1. 我方先完成“VL/v6 引擎级 5 秒回收、GPU 失败重试、启动失败恢复”代码、mock 和 71 DRY_RUN 验收，再通知 Aster 可切生产。
+2. Aster 准备 0.4.x 生产配置和回滚包；双方确认活跃任务为 0，保留旧 0.3.2 配置。
+3. 先停旧 5562 管理路径，确认其不再 acquire/renew/release/start/stop；部署新 5562 并核对 §19.5。
+4. 运维确认后创建 `/etc/paddleocr/takeover.ok`；我方开启 `ENABLED=1,DRY_RUN=0,TAKEOVER=1`。禁止缺少 owner 健康信号时开启。
+5. 我方将旧 v6 Docker RestartPolicy 改为不自启；是否停止当前实例由控制器启动对账和空闲规则接管，Aster 不手动操作。
+6. 联合验收：VL/v6 分别冷/热启动、ensure 失败不转发、长请求 heartbeat、单引擎空闲 stop、另一引擎活跃时租约保持、全空后 GPU 校验与 release。
+7. 回滚：我方先切回 DRY_RUN 并退出接管；Aster 恢复 0.3.2 租约/容器管理配置。08 地址不变，MinerU 不动。回滚后按需要恢复旧 v6 自启策略。
+
+### 19.7 Aster 完成后回写证据
+
+请在本节追加：实际网关版本、脱敏配置 diff、生产 `/health` 示例、VL/v6 各一条 ensure/start/heartbeat/end 脱敏日志、旧管理路径关闭证明和回滚说明。
+
+**当前状态：本节是最新责任边界和切换要求；尚未执行生产接管，未创建 `takeover.ok`，未修改 Aster 代码/配置。**
+- **2026-12-12 Aster 切换包已准备（未应用）**：71 `/root/paddleocr-switch-20261212/`
+  内含 0.3.2 备份、0.4.0 暂存、控制器 env diff、switch/rollback/verify 脚本；
+  `switch.sh` 强制检查 token、`takeover.ok`、控制器 `dry_run=false/takeover=true/
+  write_operations_available=true`，切换后 health 不符合 owner 字段自动回滚。
+  当前 5562 仍为 0.3.2，控制器仍 DRY_RUN，未创建 takeover.ok。
