@@ -1,5 +1,9 @@
 ImageHub
 
+2026-12-12  v0.38.2 按域路由分类修正：
+- `/v1/audio/speech`→TTS、`/v1/audio/transcriptions`→ASR 先于图像规则匹配；
+- 收窄 `/v1/` 为 `/v1/images/`、`/v1/design/`，不再一刀切归 IMG；
+- 新增 tests/test_domain_routing.py（3 项通过）。
 2026-12-12  v0.38.1 按域路由修正（审查反馈）：
 - domain_targets 纳入 _DEF_SETTINGS，避免被设置加载器丢弃；
 - 目标主机用 _agent_host/_agent_port 解析（支持 scheme/IPv6），精确主机比较，禁止子串误判；

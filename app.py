@@ -56,7 +56,7 @@ from starlette.concurrency import run_in_threadpool
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.38.1"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.38.2"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-11"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -783,11 +783,15 @@ _FORWARD_READ_ONLY = ("/api/status", "/api/models", "/api/queue", "/api/gpu")
 
 # 路径 -> 域；domain_targets（settings）可显式指定域落到哪台服务器
 _FORWARD_DOMAIN_RULES = (
+    # 先精确分类 /v1/audio/*，再收窄图像前缀，避免 /v1/ 一刀切把 TTS/ASR 送到 IMG
+    ("/v1/audio/speech", "TTS"),
+    ("/v1/audio/transcriptions", "ASR"),
     ("/api/tts/", "TTS"),
     ("/api/asr/", "ASR"),
     ("/api/video/", "VID"),
     ("/api/design/", "IMG"),
-    ("/v1/", "IMG"),
+    ("/v1/design/", "IMG"),
+    ("/v1/images/", "IMG"),
     ("/api/compare", "IMG"),
     ("/api/edit", "IMG"),
     ("/api/history", "IMG"),
