@@ -1,5 +1,13 @@
 ImageHub
 
+2026-12-12  v0.39.12 抽屉预填节点现网配置 + 功耗接口修复：
+- 节点 /api/config/status 增加 effective（img/tts/asr_models、tts_gpu_workers、三个 fallback）；
+- 中心新增 GET /api/servers/{sid}/config（管理员）：local 直读，远端经 Agent 代理读节点，
+  令牌不出响应；中心/单机角色的 /api/config/status 改为管理员鉴权；
+- 抽屉打开 AI.01 等远端服务器时自动预填现网配置，补齐启用/GPU/卡数/worker/并发/兜底联动、
+  鼠标提示，保存时兜底空值也会下发（可清除）；显示节点 applied revision/待重启；
+- /api/power 在无 nvidia-smi 时返回空列表，不再 500 纯文本（修复 Unexpected token 'I'）；
+- 已部署 50/70/71。
 2026-12-12  v0.39.11 GPU 缓存失效修正（安全审查）：
 - Agent 在线时以实时 GPU 列表为准，报告 0 张卡也不再回退旧缓存；
 - 仅 Agent 离线且缓存未过期（24h，未来时间戳视为无效）时用于离线预配；

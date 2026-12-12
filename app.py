@@ -60,7 +60,7 @@ from starlette.concurrency import run_in_threadpool
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.39.11"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.39.12"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-12"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -5150,6 +5150,44 @@ def api_server_status(sid: str, request: Request):
     return _agent_poll_once(s)
 
 
+@app.get("/api/servers/{sid}/config")
+def api_server_config(sid: str, request: Request):
+    """读取某台服务器当前生效的调度配置（管理员）。"""
+    _require_admin(request)
+    if sid == "local":
+        return {"ok": True, "effective": _effective_cfg_snapshot(),
+                "applied": _cluster_cfg_applied_snapshot()}
+    s = _server_cfg_by_id(sid)
+    if not s:
+        raise HTTPException(404, "服务器不存在")
+    tok = str(_agent_plain_tokens().get(sid) or "")
+    if not tok:
+        raise HTTPException(
+            503, "缺少该服务器的 Agent token 明文，请重新生成安装命令")
+    host = _agent_host(s)
+    if not host:
+        raise HTTPException(503, "服务器地址为空")
+    # Agent 代理到节点 BFF，并注入 X-Node-Token；本端点本身是中心本地管理员接口
+    url = (f"http://{host}:{_agent_port(s)}"
+           "/agent/proxy/5569/api/config/status")
+    try:
+        d = _agent_get_json(url, tok, timeout=5)
+    except urllib.error.HTTPError as e:
+        raise HTTPException(502, f"节点配置接口返回 HTTP {e.code}")
+    except Exception as e:
+        raise HTTPException(502, f"代理节点配置失败：{str(e)[:200]}")
+    if not isinstance(d, dict):
+        raise HTTPException(502, "节点配置响应格式非法")
+    eff = d.get("effective")
+    return {"ok": True,
+            "effective": eff if isinstance(eff, dict) else {},
+            "applied": {"epoch": d.get("epoch") or "",
+                        "revision": d.get("revision") or 0,
+                        "applied_at": d.get("applied_at") or 0,
+                        "pending_restart": d.get("pending_restart") or [],
+                        "last_error": d.get("last_error") or ""}}
+
+
 @app.post("/api/servers")
 def api_server_add(req: dict, request: Request):
     _require_admin(request)
@@ -8336,9 +8374,36 @@ def _cluster_config_loop():
         time.sleep(CLUSTER_CONFIG_TTL_S)
 
 
+_EFFECTIVE_CFG_KEYS = ("img_models", "tts_models", "tts_gpu_workers",
+                       "asr_models", "img_fallback", "tts_fallback",
+                       "asr_fallback")
+
+
+def _effective_cfg_snapshot():
+    """当前生效的调度配置；只暴露调度字段，不含 servers/token 等敏感信息。"""
+    with _SETTINGS_LOCK:
+        out = {}
+        for k in _EFFECTIVE_CFG_KEYS:
+            default = "" if k.endswith("_fallback") else {}
+            out[k] = copy.deepcopy(_settings.get(k) or default)
+        return out
+
+
+def _cluster_cfg_applied_snapshot():
+    with _CLUSTER_CFG_LOCK:
+        return {"epoch": _CLUSTER_CFG["epoch"],
+                "revision": _CLUSTER_CFG["revision"],
+                "applied_at": _CLUSTER_CFG["applied_at"],
+                "pending_restart": list(_CLUSTER_CFG["pending_restart"]),
+                "last_error": _CLUSTER_CFG["last_error"]}
+
+
 @app.get("/api/config/status")
-def api_config_status():
-    """节点回报的配置应用状态（经 Agent 代理读取，node gate 已鉴权）。"""
+def api_config_status(request: Request):
+    """节点回报的配置应用状态（节点侧由 node gate 鉴权；中心/单机需管理员）。"""
+    if APP_ROLE != "node":
+        _require_admin(request)
+    effective = _effective_cfg_snapshot()
     with _CLUSTER_CFG_LOCK:
         return {"ok": True,
                 "pull_enabled": bool(CLUSTER_CONFIG_PULL),
@@ -8346,7 +8411,8 @@ def api_config_status():
                 "revision": _CLUSTER_CFG["revision"],
                 "applied_at": _CLUSTER_CFG["applied_at"],
                 "pending_restart": list(_CLUSTER_CFG["pending_restart"]),
-                "last_error": _CLUSTER_CFG["last_error"]}
+                "last_error": _CLUSTER_CFG["last_error"],
+                "effective": effective}
 
 
 def _tts_lease_keepalive():

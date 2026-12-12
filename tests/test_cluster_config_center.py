@@ -2,6 +2,7 @@ import os
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 TMP = tempfile.mkdtemp(prefix="imagehub-cluster-cfg-")
 os.environ.setdefault("IMAGEHUB_SETTINGS", os.path.join(TMP, "settings.json"))
@@ -237,3 +238,106 @@ class ClusterFallbackTests(unittest.TestCase):
                 "qwen": {"gpus": [0], "workers": 1}},
                 "fallback": "cosyvoice3"}}})
         self.assertEqual(r.status_code, 400)
+
+
+class ServerConfigEndpointTests(unittest.TestCase):
+    """GET /api/servers/{sid}/config：中心预填节点当前生效配置。"""
+
+    def setUp(self):
+        self._old_servers = imagehub._settings.get("servers")
+        self._saved = {k: imagehub._settings.get(k)
+                       for k in imagehub._EFFECTIVE_CFG_KEYS}
+        imagehub._settings["servers"] = [_server("srv-a", "tok-a")]
+        self.c = TestClient(imagehub.app)
+
+    def tearDown(self):
+        imagehub._settings["servers"] = self._old_servers or []
+        for k, v in self._saved.items():
+            if v is None:
+                imagehub._settings.pop(k, None)
+            else:
+                imagehub._settings[k] = v
+
+    def test_local_returns_effective(self):
+        imagehub._settings["img_models"] = {
+            "qwen": {"gpus": [0], "workers": 2}}
+        imagehub._settings["tts_models"] = {
+            "qwen3-tts": {"gpus": [0], "workers": 1}}
+        imagehub._settings["tts_gpu_workers"] = {"0": 1}
+        imagehub._settings["asr_models"] = {}
+        imagehub._settings["img_fallback"] = "zimage"
+        imagehub._settings["tts_fallback"] = ""
+        imagehub._settings["asr_fallback"] = "paraformer-zh"
+        r = self.c.get("/api/servers/local/config", headers=ADMIN)
+        self.assertEqual(r.status_code, 200, r.text)
+        d = r.json()
+        self.assertTrue(d["ok"])
+        eff = d["effective"]
+        self.assertEqual(set(eff), set(imagehub._EFFECTIVE_CFG_KEYS))
+        self.assertEqual(eff["img_models"]["qwen"]["workers"], 2)
+        self.assertEqual(eff["tts_gpu_workers"], {"0": 1})
+        self.assertEqual(eff["img_fallback"], "zimage")
+        self.assertIn("applied", d)
+        self.assertNotIn("servers", r.text)
+
+    def test_remote_proxies_to_agent_and_normalizes(self):
+        sample = {
+            "ok": True,
+            "pull_enabled": True,
+            "effective": {
+                "img_models": {"qwen": {"gpus": [0, 1], "workers": 1}},
+                "tts_models": {}, "tts_gpu_workers": {"0": 2},
+                "asr_models": {}, "img_fallback": "",
+                "tts_fallback": "", "asr_fallback": "paraformer-zh"},
+            "epoch": "ep-70", "revision": 7, "applied_at": 123.0,
+            "pending_restart": ["IMG/VID"], "last_error": ""}
+        calls = {}
+
+        def fake_get(url, tok, timeout=3):
+            calls["url"] = url
+            calls["tok"] = tok
+            return sample
+
+        with mock.patch.object(
+                imagehub, "_agent_plain_tokens",
+                return_value={"srv-a": "tok-a"}), \
+                mock.patch.object(imagehub, "_agent_get_json",
+                                  side_effect=fake_get):
+            r = self.c.get("/api/servers/srv-a/config", headers=ADMIN)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(
+            calls["url"],
+            "http://192.168.0.99:5578/agent/proxy/5569/api/config/status")
+        self.assertEqual(calls["tok"], "tok-a")
+        d = r.json()
+        self.assertTrue(d["ok"])
+        self.assertEqual(d["effective"], sample["effective"])
+        self.assertEqual(d["applied"]["epoch"], "ep-70")
+        self.assertEqual(d["applied"]["revision"], 7)
+        self.assertEqual(d["applied"]["pending_restart"], ["IMG/VID"])
+        self.assertNotIn("tok-a", r.text)
+
+    def test_remote_agent_failure_returns_502(self):
+        with mock.patch.object(
+                imagehub, "_agent_plain_tokens",
+                return_value={"srv-a": "tok-a"}), \
+                mock.patch.object(imagehub, "_agent_get_json",
+                                  side_effect=OSError("connection refused")):
+            r = self.c.get("/api/servers/srv-a/config", headers=ADMIN)
+        self.assertEqual(r.status_code, 502)
+        self.assertNotIn("tok-a", r.text)
+
+    def test_missing_server_404(self):
+        r = self.c.get("/api/servers/nope/config", headers=ADMIN)
+        self.assertEqual(r.status_code, 404)
+
+    def test_missing_token_503(self):
+        with mock.patch.object(imagehub, "_agent_plain_tokens",
+                               return_value={}):
+            r = self.c.get("/api/servers/srv-a/config", headers=ADMIN)
+        self.assertEqual(r.status_code, 503)
+        self.assertNotIn("tok-a", r.text)
+
+    def test_requires_admin(self):
+        r = self.c.get("/api/servers/local/config")
+        self.assertEqual(r.status_code, 403)

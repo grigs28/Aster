@@ -2595,6 +2595,7 @@ function srvDrawerOpen(s){
   SRV_DRW.tab = SRV_DOMAINS.find(k => doms[k]) || null;
   srvDrawerTabs();
   srvDrawerRenderPane();
+  if(!s.local) srvDrawerPrefill(s.id);
 
   const dr = document.getElementById("srvDrawer");
   const mask = document.getElementById("srvDrawerMask");
@@ -2605,6 +2606,99 @@ function srvDrawerOpen(s){
     const c = document.getElementById("srvDrawerClose");
     if(c) c.focus();
   }, 0);
+}
+function srvDrawerAnyDirty(){
+  if(!SRV_DRW) return false;
+  return Object.keys(SRV_DRW.dirty || {}).some(k => !!SRV_DRW.dirty[k]);
+}
+function srvDrawerCfgGpus(cfg, pool){
+  let gs = (cfg && Array.isArray(cfg.gpus)) ? cfg.gpus : [];
+  if(cfg && !Array.isArray(cfg.gpus) && typeof cfg === "object"){
+    // 兼容旧格式 {gpu: worker}
+    gs = [];
+    Object.keys(cfg).forEach(key => {
+      if(/^\d+$/.test(key) && Number(cfg[key]) > 0) gs.push(Number(key));
+    });
+  }
+  return [...new Set(gs.map(Number).filter(g => pool.includes(g)))].sort((a, b) => a - b);
+}
+function srvDrawerMergeEffective(d){
+  if(!SRV_DRW || !d) return;
+  const eff = d.effective || {};
+  const hasSrc = ["img_models", "tts_models", "asr_models"]
+    .some(k => eff[k] && typeof eff[k] === "object");
+  if(!hasSrc) return;
+  const applied = d.applied || {};
+  const pool = SRV_DRW.gpus;
+  const srcOf = (k) => (k === "IMG" || k === "VID") ? eff.img_models
+    : (k === "TTS" ? eff.tts_models : (k === "ASR" ? eff.asr_models : null));
+  let merged = 0;
+  ["IMG", "VID", "TTS", "ASR"].forEach(k => {
+    if(SRV_DRW.dirty[k]) return; // 只合并未修改的域，避免覆盖用户输入
+    const src = srcOf(k);
+    if(!src || typeof src !== "object") return;
+    SRV_MODELS[k].forEach(m => {
+      const cfg = src[m];
+      const prev = (SRV_DRW.models[k] || {})[m] || {workers: 1, concurrency: 1};
+      if(!cfg || typeof cfg !== "object"){
+        SRV_DRW.models[k][m] = {gpus: [], workers: prev.workers,
+                                concurrency: prev.concurrency};
+        return;
+      }
+      const gs = srvDrawerCfgGpus(cfg, pool);
+      const w = Math.max(1, Math.min(srvModelMax(k, m), Number(cfg.workers) || 1));
+      const conc = (k === "TTS" || k === "ASR")
+        ? Math.max(1, Math.min(64, Number(cfg.concurrency) || w))
+        : Math.max(1, w * Math.max(1, gs.length));
+      SRV_DRW.models[k][m] = {gpus: gs, workers: w, concurrency: conc};
+    });
+    merged++;
+  });
+  ["IMG", "TTS", "ASR"].forEach(k => {
+    if(SRV_DRW.dirty[k]) return;
+    const key = SRV_FALLBACK_KEY[k];
+    if(eff[key] !== undefined) SRV_DRW.fallback[k] = String(eff[key] || "");
+  });
+  if(!SRV_DRW.dirty.TTS && eff.tts_gpu_workers && typeof eff.tts_gpu_workers === "object"){
+    const tw = {};
+    pool.forEach(g => {
+      const n = Math.max(0, Math.min(64, Number(eff.tts_gpu_workers[String(g)]) || 0));
+      if(n > 0) tw[g] = n;
+    });
+    SRV_DRW.ttsWorkers = tw;
+  }
+  if(merged){
+    srvDrawerTabs();
+    srvDrawerRenderPane();
+  }
+  const st = document.getElementById("srvDrvStatus");
+  if(st && !srvDrawerAnyDirty()){
+    const bits = [];
+    const rev = applied.revision;
+    if(rev !== undefined && rev !== null && rev !== "") bits.push("节点配置 r" + rev);
+    const pr = Array.isArray(applied.pending_restart) ? applied.pending_restart : [];
+    if(pr.length) bits.push("待重启：" + pr.join(" / "));
+    st.textContent = bits.join(" · ");
+  }
+}
+async function srvDrawerPrefill(id){
+  const drw = SRV_DRW;
+  if(!drw || drw.isLocal) return;
+  try{
+    const r = await fetch(`/api/servers/${encodeURIComponent(id)}/config`,
+                          {cache: "no-store"});
+    const d = await r.json().catch(() => ({}));
+    if(!r.ok) throw new Error((d && d.detail) || ("HTTP " + r.status));
+    if(SRV_DRW !== drw || SRV_DRW.id !== id) return; // 抽屉已切换/关闭
+    if(d && d.ok === false) throw new Error(d.detail || "读取失败");
+    srvDrawerMergeEffective(d);
+  }catch(e){
+    if(SRV_DRW !== drw || SRV_DRW.id !== id) return;
+    const st = document.getElementById("srvDrvStatus");
+    // 静默失败：保留现有空表，只在状态栏给出轻提示
+    if(st && !st.textContent && !srvDrawerAnyDirty())
+      st.textContent = "未能读取节点当前配置";
+  }
 }
 function srvDrawerClose(){
   const dr = document.getElementById("srvDrawer");
@@ -2687,14 +2781,15 @@ function srvDrawerRenderPane(){
     const max = srvModelMax(k, m);
     const gcells = gpus.map(g =>
       `<td style="text-align:center"><input type="checkbox" data-drvmodel="${k}|${m}" data-gpu="${g}"
-        ${cfg.gpus.includes(g) ? "checked" : ""} onchange="srvDrawerGpu(this)"></td>`).join("");
+        title="GPU${g}" ${cfg.gpus.includes(g) ? "checked" : ""} onchange="srvDrawerGpu(this)"></td>`).join("");
     const isTtsAsr = (k === "TTS" || k === "ASR");
     const conc = isTtsAsr
       ? `<input type="number" min="1" max="64" value="${Math.max(1, Number(cfg.concurrency) || 1)}"
-           data-drvconc="${k}|${m}" oninput="srvDrawerConc(this)">`
-      : `<span class="sub">${Math.max(1, Number(cfg.workers) || 1) * Math.max(1, cfg.gpus.length)}</span>`;
+           title="并发实例数" data-drvconc="${k}|${m}" oninput="srvDrawerConc(this)">`
+      : `<span class="sub" title="并发实例数">${Math.max(1, Number(cfg.workers) || 1) * Math.max(1, cfg.gpus.length)}</span>`;
+    const designTip = SRV_DESIGN.has(m) ? "支持设计音色" : "无设计能力，设计请求走兜底模型";
     const design = (k === "TTS")
-      ? `<input type="checkbox" ${SRV_DESIGN.has(m) ? "checked" : ""} onclick="return false" style="cursor:default" data-tip="${SRV_DESIGN.has(m) ? "支持设计音色" : "无设计能力，设计请求走兜底模型"}">`
+      ? `<input type="checkbox" ${SRV_DESIGN.has(m) ? "checked" : ""} onclick="return false" style="cursor:default" title="${designTip}" data-tip="${designTip}">`
       : "—";
     return `<tr data-drvrow="${k}|${m}" class="${SRV_DRW.dirty[k] ? "srv-dirty" : ""}">
       <td style="text-align:center"><input type="checkbox" data-drvenable="${k}|${m}"
@@ -2703,10 +2798,10 @@ function srvDrawerRenderPane(){
       ${gcells}
       <td style="text-align:center">${cfg.gpus.length || "—"}</td>
       <td><input type="number" min="1" max="${max}" value="${Math.max(1, Number(cfg.workers) || 1)}"
-        data-drvwk="${k}|${m}" oninput="srvDrawerWorkers(this)"></td>
+        title="每卡 worker ≤ ${max}" data-drvwk="${k}|${m}" oninput="srvDrawerWorkers(this)"></td>
       <td>${conc}</td>
       <td style="text-align:center"><input type="radio" name="drvFb_${k}" value="${esc(m)}"
-        data-drvfb="${k}|${m}" ${fb === m ? "checked" : ""} onchange="srvDrawerFallback(this)"></td>
+        title="该域兜底模型" data-drvfb="${k}|${m}" ${fb === m ? "checked" : ""} onchange="srvDrawerFallback(this)"></td>
       <td style="text-align:center">${design}</td>
       <td style="text-align:center"><span data-tip="${esc(SRV_TIPS[m] || "")}"
         style="color:#a9b3c6">ⓘ</span></td></tr>`;
@@ -2715,20 +2810,20 @@ function srvDrawerRenderPane(){
   if(k === "TTS"){
     extra = `<div class="sub" style="margin:16px 0 6px">
         <b style="color:var(--text)">tts_gpu_workers</b>：每卡 worker 数（至少一项 &gt; 0，保存 TTS 时必填）</div>
-      <table class="srv-sched"><thead><tr><th>GPU</th><th>worker 数</th></tr></thead><tbody>
-      ${gpus.map(g => `<tr><td>GPU${g}</td><td><input type="number" min="0" max="64"
-        value="${Number(SRV_DRW.ttsWorkers[g]) || 0}" data-drvttswk="${g}" oninput="srvDrawerTtsWorkers(this)"></td></tr>`).join("")}
+      <table class="srv-sched"><thead><tr><th>GPU</th><th title="每卡 worker 数">worker 数</th></tr></thead><tbody>
+      ${gpus.map(g => `<tr><td title="GPU${g}">GPU${g}</td><td><input type="number" min="0" max="64"
+        title="每卡 worker ≤ 64" value="${Number(SRV_DRW.ttsWorkers[g]) || 0}" data-drvttswk="${g}" oninput="srvDrawerTtsWorkers(this)"></td></tr>`).join("")}
       </tbody></table>`;
   }
   box.innerHTML = `<div class="sub" style="margin-bottom:6px">${k}：按模型勾选 GPU（可多选）并设置参数；未勾选 GPU 的模型不下发，整域都不勾选则清空该域模型表。</div>
     ${(k === "IMG" || k === "TTS" || k === "ASR")
       ? `<div class="sub" style="margin-bottom:6px">兜底：
            <label class="srv-gchk"><input type="radio" name="drvFb_${k}" value=""
-             data-drvfb="${k}|" ${fb === "" ? "checked" : ""} onchange="srvDrawerFallback(this)"> 无</label></div>`
+             title="该域兜底模型" data-drvfb="${k}|" ${fb === "" ? "checked" : ""} onchange="srvDrawerFallback(this)"> 无</label></div>`
       : ""}
     <div style="overflow-x:auto"><table class="srv-sched"><thead><tr>
-      <th>启用</th><th>模型</th>${gpus.map(g => `<th>GPU${g}</th>`).join("")}
-      <th>卡数</th><th>worker 数</th><th>并发</th><th>兜底</th><th>设计</th><th>ⓘ</th>
+      <th>启用</th><th>模型</th>${gpus.map(g => `<th title="GPU${g}" data-tip="GPU${g}">GPU${g}</th>`).join("")}
+      <th>卡数</th><th title="每卡 worker 数">worker 数</th><th title="并发实例数">并发</th><th title="该域兜底模型">兜底</th><th title="是否支持设计音色">设计</th><th>ⓘ</th>
     </tr></thead><tbody>${rows}</tbody></table></div>${extra}`;
 }
 function srvDrawerEnable(cb){
@@ -2737,7 +2832,14 @@ function srvDrawerEnable(cb){
   const k = parts[0], m = parts[1];
   const cfg = ((SRV_DRW.models[k] || {})[m]);
   if(!cfg) return;
-  cfg.gpus = cb.checked && SRV_DRW.gpus.length ? [SRV_DRW.gpus[0]] : [];
+  if(cb.checked){
+    // h3v 单实例 1 卡、h3ray 双卡；其它模型先选第一张
+    const n = (m === "h3v") ? 1 : (m === "h3ray" ? 2 : 1);
+    cfg.gpus = SRV_DRW.gpus.slice(0, n);
+  }else{
+    cfg.gpus = [];
+  }
+  if(cfg.gpus.length && !(Number(cfg.workers) > 0)) cfg.workers = 1;
   SRV_DRW.dirty[k] = true;
   srvDrawerTabs();
   srvDrawerRenderPane();
@@ -2769,14 +2871,26 @@ function srvDrawerGpu(cb){
   const cfg = ((SRV_DRW.models[k] || {})[m]);
   if(!cfg) return;
   const g = Number(cb.dataset.gpu);
-  const set = new Set(cfg.gpus || []);
-  if(cb.checked) set.add(g); else set.delete(g);
-  cfg.gpus = [...set].sort((a, b) => a - b);
+  let gs = (cfg.gpus || []).slice();
+  if(cb.checked){
+    if(m === "h3v"){
+      gs = [g]; // Tela 单实例独占 1 卡，选第二张时替换
+    }else if(m === "h3ray"){
+      gs = gs.filter(x => x !== g);
+      gs.push(g);
+      if(gs.length > 2) gs = gs.slice(gs.length - 2); // 最多 2 张，超出丢最早选中的
+    }else if(!gs.includes(g)){
+      gs.push(g);
+    }
+  }else{
+    gs = gs.filter(x => x !== g);
+  }
+  cfg.gpus = [...new Set(gs)].sort((a, b) => a - b);
   if(cfg.gpus.length && !(Number(cfg.workers) > 0)) cfg.workers = 1;
   SRV_DRW.dirty[k] = true;
-  const wk = document.querySelector(`input[data-drvwk="${k}|${m}"]`);
-  if(wk && Number(wk.value) < 1) wk.value = 1;
+  // 重新渲染以同步「启用」勾选与卡数（worker/并发值保留在 state 中）
   srvDrawerTabs();
+  srvDrawerRenderPane();
 }
 function srvDrawerWorkers(inp){
   if(!SRV_DRW) return;
@@ -2823,9 +2937,6 @@ function srvDrawerBody(){
         models[m] = row;
       });
       item.models = models;
-      if((k === "IMG" || k === "TTS" || k === "ASR") && SRV_DRW.fallback[k]){
-        item.fallback = SRV_DRW.fallback[k];
-      }
       if(k === "TTS"){
         const tw = {};
         Object.keys(SRV_DRW.ttsWorkers || {}).forEach(g => {
@@ -2834,6 +2945,10 @@ function srvDrawerBody(){
         });
         item.tts_gpu_workers = tw;
       }
+    }
+    // 兜底始终下发（空串用于清除），不依赖 dirty
+    if(k === "IMG" || k === "TTS" || k === "ASR"){
+      item.fallback = SRV_DRW.fallback[k] || "";
     }
     domains[k] = item;
   });

@@ -12,6 +12,7 @@ os.environ.setdefault("IMAGEHUB_RUN", os.path.join(TMP, "run"))
 os.environ.setdefault("IMAGEHUB_OUTPUT", os.path.join(TMP, "output"))
 
 import app as imagehub  # noqa: E402
+from fastapi.testclient import TestClient  # noqa: E402
 
 
 def _snap(rev, epoch="e1", domains=None):
@@ -194,6 +195,57 @@ class RefreshTests(unittest.TestCase):
                                side_effect=OSError("down")):
             imagehub._cluster_config_refresh(force=True)
         self.assertIn("down", imagehub._CLUSTER_CFG["last_error"])
+
+
+class NodeConfigStatusTests(unittest.TestCase):
+    """节点 GET /api/config/status 暴露 effective，且不泄漏敏感字段。"""
+
+    def setUp(self):
+        self._old_settings = imagehub._settings
+        self._old_settings_file = imagehub.SETTINGS_FILE
+        self._old_cfg = dict(imagehub._CLUSTER_CFG)
+        self._old_role = imagehub.APP_ROLE
+        imagehub.APP_ROLE = "node"
+        self.dir = tempfile.mkdtemp(prefix="imagehub-cluster-status-")
+        imagehub.SETTINGS_FILE = os.path.join(self.dir, "settings.json")
+        imagehub._settings = imagehub._load_settings()
+        imagehub._settings.update({
+            "img_models": {"qwen": {"gpus": [0, 1], "workers": 1}},
+            "tts_models": {"qwen3-tts": {"gpus": [0], "workers": 1}},
+            "tts_gpu_workers": {"0": 2},
+            "asr_models": {"paraformer-zh": {"gpus": [0], "workers": 1}},
+            "img_fallback": "zimage", "tts_fallback": "",
+            "asr_fallback": "paraformer-zh",
+            "servers": [{"id": "srv-a",
+                         "agent_token_hash": "SECRET-TOKEN-HASH"}],
+        })
+        imagehub._CLUSTER_CFG.update({
+            "epoch": "ep-70", "revision": 9, "applied_at": 456.0,
+            "last_try": 0.0, "last_error": "", "pending_restart": ["IMG/VID"],
+            "loaded": True})
+        self.c = TestClient(imagehub.app)
+
+    def tearDown(self):
+        imagehub._settings = self._old_settings
+        imagehub.SETTINGS_FILE = self._old_settings_file
+        imagehub._CLUSTER_CFG.clear()
+        imagehub._CLUSTER_CFG.update(self._old_cfg)
+        imagehub.APP_ROLE = self._old_role
+
+    def test_status_includes_effective_without_secrets(self):
+        r = self.c.get("/api/config/status")
+        self.assertEqual(r.status_code, 200, r.text)
+        d = r.json()
+        self.assertEqual(d["revision"], 9)
+        eff = d["effective"]
+        self.assertEqual(set(eff), set(imagehub._EFFECTIVE_CFG_KEYS))
+        self.assertEqual(eff["img_models"]["qwen"]["gpus"], [0, 1])
+        self.assertEqual(eff["tts_gpu_workers"], {"0": 2})
+        self.assertEqual(eff["img_fallback"], "zimage")
+        self.assertEqual(eff["asr_fallback"], "paraformer-zh")
+        self.assertNotIn("servers", eff)
+        self.assertNotIn("agent_token_hash", r.text)
+        self.assertNotIn("SECRET-TOKEN-HASH", r.text)
 
 
 if __name__ == "__main__":
