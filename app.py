@@ -60,7 +60,7 @@ from starlette.concurrency import run_in_threadpool
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.39.13"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.39.14"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-12"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -567,7 +567,13 @@ def _clean_img_models(raw, allowed_gpus=None):
                     per[str(gi)] = ni
                 if per:
                     workers = max(per.values())
-            item = {"gpus": sorted(gpus), "workers": workers}
+            try:
+                conc = int((cfg or {}).get("concurrency") or 1)
+            except (TypeError, ValueError):
+                conc = 1
+            conc = max(1, min(16, conc))
+            item = {"gpus": sorted(gpus), "workers": workers,
+                    "concurrency": conc}
             if per:
                 item["workers_map"] = {k: per[k] for k in sorted(per, key=int)}
             out[m] = item

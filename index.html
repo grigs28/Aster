@@ -2559,8 +2559,9 @@ function srvDrawerOpen(s){
         gpus: useG,
         per,
         workers: w,
-        concurrency: Math.max(1, Number(cfg.concurrency) ||
-          (w * Math.max(1, useG.length))),
+        concurrency: (k === "IMG")
+          ? Math.max(1, Math.min(16, Number(cfg.concurrency) || 1))
+          : Math.max(1, Number(cfg.concurrency) || (w * Math.max(1, useG.length))),
       };
     });
   });
@@ -2672,7 +2673,7 @@ function srvDrawerMergeEffective(d){
       });
       const conc = (k === "TTS" || k === "ASR")
         ? Math.max(1, Math.min(64, Number(cfg.concurrency) || w))
-        : Math.max(1, w * Math.max(1, gs.length));
+        : Math.max(1, Math.min(16, Number(cfg.concurrency) || 1));
       SRV_DRW.models[k][m] = {gpus: gs, per, workers: w, concurrency: conc};
     });
     merged++;
@@ -2810,13 +2811,12 @@ function srvDrawerRenderPane(){
         style="width:64px" onchange="srvDrawerGpuNum(this)"></td>`).join("");
     const vals = gpus.map(g => Number(per[g]) || 0);
     const sum = vals.reduce((a, b) => a + b, 0);
-    const isTtsAsr = (k === "TTS" || k === "ASR");
-    const conc = isTtsAsr
-      ? `<input type="number" min="1" max="64"
-           value="${Math.max(1, Number(cfg.concurrency) || sum || 1)}"
-           data-drvconc="${k}|${m}" onchange="srvDrawerConc(this)"
-           title="并发实例数">`
-      : `<span class="sub" title="并发 = 各卡 worker 数之和">${sum || "—"}</span>`;
+    const used = gpus.filter(g => (Number(per[g]) || 0) > 0).length;
+    const concMax = (k === "IMG") ? 16 : 64;
+    const conc = `<input type="number" min="1" max="${concMax}"
+      value="${Math.max(1, Number(cfg.concurrency) || 1)}"
+      data-drvconc="${k}|${m}" onchange="srvDrawerConc(this)"
+      title="${k === "IMG" ? "并发实例数（双卡 split 不等于 2）" : "并发实例数"}">`;
     const design = (k === "TTS")
       ? `<input type="checkbox" ${SRV_DESIGN.has(m) ? "checked" : ""} onclick="return false"
            style="cursor:default" title="${SRV_DESIGN.has(m) ? "支持设计音色" : "无设计能力，设计请求走兜底模型"}">`
@@ -2824,6 +2824,7 @@ function srvDrawerRenderPane(){
     return `<tr data-drvrow="${k}|${m}" class="${SRV_DRW.dirty[k] ? "srv-dirty" : ""}">
       <td style="padding:6px 10px"><b>${esc(m)}</b><div class="sub">每卡 worker ≤ ${max}</div></td>
       ${gcells}
+      <td style="text-align:center" title="卡数 = 非 0 的 GPU 数">${used}</td>
       <td style="text-align:center">${conc}</td>
       <td style="text-align:center"><input type="radio" name="drvFb_${k}" value="${esc(m)}"
         data-drvfb="${k}|${m}" ${fb === m ? "checked" : ""} onchange="srvDrawerFallback(this)"
@@ -2841,7 +2842,7 @@ function srvDrawerRenderPane(){
       : ""}
     <div style="overflow-x:auto"><table class="srv-sched"><thead><tr>
       <th>模型</th>${gpus.map(g => `<th title="GPU${g}"><span data-tip="GPU${g}">GPU${g}</span></th>`).join("")}
-      <th>并发</th><th>兜底</th><th>设计</th><th>ⓘ</th>
+      <th>卡数</th><th>并发</th><th>兜底</th><th>设计</th><th>ⓘ</th>
     </tr></thead><tbody>${rows}</tbody></table></div>`;
 }
 function srvDrawerGpuNum(inp){
@@ -2861,6 +2862,8 @@ function srvDrawerGpuNum(inp){
   cfg.workers = vals.length ? Math.max.apply(null, vals) : 1;
   if(k === "TTS" || k === "ASR"){
     cfg.concurrency = Math.max(1, vals.reduce((a, b) => a + b, 0));
+  } else if(!(Number(cfg.concurrency) > 0)){
+    cfg.concurrency = 1;
   }
   SRV_DRW.dirty[k] = true;
   srvDrawerTabs();
@@ -2874,7 +2877,7 @@ function srvDrawerConc(inp){
   if(!cfg) return;
   let n = parseInt(inp.value || "1", 10);
   if(isNaN(n)) n = 1;
-  cfg.concurrency = Math.max(1, Math.min(64, n));
+  cfg.concurrency = Math.max(1, Math.min(k === "IMG" ? 16 : 64, n));
   SRV_DRW.dirty[k] = true;
   srvDrawerTabs();
 }
@@ -2906,7 +2909,9 @@ function srvDrawerBody(){
         const wm = {};
         gpus.forEach((g, idx) => { wm[String(g)] = vals[idx]; });
         const row = {gpus, workers: Math.max.apply(null, vals), workers_map: wm};
-        if(k === "TTS" || k === "ASR"){
+        if(k === "IMG"){
+          row.concurrency = Math.max(1, Math.min(16, Number(cfg.concurrency) || 1));
+        } else if(k === "TTS" || k === "ASR"){
           row.concurrency = Math.max(1, Math.min(64,
             Number(cfg.concurrency) || vals.reduce((a, b) => a + b, 0)));
         }

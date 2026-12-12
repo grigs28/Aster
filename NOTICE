@@ -1,5 +1,9 @@
 ImageHub
 
+2026-12-12  v0.39.14 抽屉增加卡数并修正 IMG 并发：
+- GPU 列旁增加「卡数」=非 0 的 GPU 数（qwen 双卡=2）；
+- 并发列所有域可编辑；IMG 并发独立记录（双卡 split 仍为 1），不再按 worker 求和；
+- img_models 保留 concurrency 字段；已部署 50/70/71。
 2026-12-12  v0.39.13 抽屉按卡 worker 数可准确保存：
 - 配置新增 workers_map（GPU→worker 数）；中心校验/存储/下发、节点落盘均保留；
 - UI 抽屉 GPU 列改为数字输入（0=不用），并发=各卡之和（TTS/ASR 可调），去掉预热；

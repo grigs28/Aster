@@ -20,6 +20,14 @@ class CleanWorkersMapTests(unittest.TestCase):
         self.assertEqual(out["moss"]["workers_map"], {"0": 2, "1": 3})
         self.assertEqual(out["moss"]["workers"], 3)
 
+    def test_img_dual_card_concurrency_stays_one(self):
+        out = imagehub._clean_img_models(
+            {"qwen": {"gpus": [0, 1], "workers": 1,
+                      "workers_map": {"0": 1, "1": 1}, "concurrency": 1}},
+            allowed_gpus=[0, 1])
+        self.assertEqual(out["qwen"]["concurrency"], 1)
+        self.assertEqual(len(out["qwen"]["gpus"]), 2)
+
     def test_img_rejects_map_gpu_outside(self):
         with self.assertRaises(Exception):
             imagehub._clean_img_models(
