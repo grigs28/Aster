@@ -1,5 +1,9 @@
 ImageHub
 
+2026-12-12  v0.38.0 中心按 (server_id, domain) 路由：
+- 新增 settings.domain_targets：显式指定域落到哪台服务器；未配置时仍走全局 DOMAIN_URL；
+- 按路径判定域（TTS/ASR/VID/IMG），目标服务器用各自的 Agent 明文令牌经 /agent/proxy/5569 转发；
+- 目标服务器/token 不可用时返回 503，不静默回退。
 2026-12-12  v0.37.0 PADDLEOCR 域与网关支持（ocr_gateway 0.3.2）：
 - 中心域列表新增 PADDLEOCR，节点租约接口可按 PADDLEOCR 申请/续期/释放；
 - 服务清单登记 paddleocr-vl（paddle-vl18）、paddleocr-vlm（paddle-vlm-server）、

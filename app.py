@@ -56,7 +56,7 @@ from starlette.concurrency import run_in_threadpool
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.37.0"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.38.0"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-11"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -780,6 +780,59 @@ _FORWARD_PREFIXES = (
 app = FastAPI(title="Aster")
 _FORWARD_READ_ONLY = ("/api/status", "/api/models", "/api/queue", "/api/gpu")
 
+# 路径 -> 域；domain_targets（settings）可显式指定域落到哪台服务器
+_FORWARD_DOMAIN_RULES = (
+    ("/api/tts/", "TTS"),
+    ("/api/asr/", "ASR"),
+    ("/api/video/", "VID"),
+    ("/api/design/", "IMG"),
+    ("/v1/", "IMG"),
+    ("/api/compare", "IMG"),
+    ("/api/edit", "IMG"),
+    ("/api/history", "IMG"),
+    ("/api/jobs/", "IMG"),
+    ("/image/", "IMG"),
+    ("/thumb/", "IMG"),
+)
+
+
+def _path_domain(path):
+    for pre, dom in _FORWARD_DOMAIN_RULES:
+        if path == pre or path.startswith(pre.rstrip("/") + "/") or \
+                (pre.endswith("/") and path.startswith(pre)):
+            return dom
+    return ""
+
+
+def _forward_target(path):
+    """按 (server_id, domain) 选目标；返回 (url_prefix, token, sid)。
+
+    - 没有 domain_targets 配置：返回 (None, None, "")，走全局 DOMAIN_URL；
+    - 配置了但服务器/token 不可用：返回 ("ERR", 原因, sid)，由调用方 503。
+    """
+    dom = _path_domain(path)
+    if not dom:
+        return None, None, ""
+    targets = _settings.get("domain_targets")
+    sid = str((targets or {}).get(dom) or "") if isinstance(targets, dict) else ""
+    if not sid:
+        return None, None, ""
+    s = next((x for x in _servers_cfg()
+              if isinstance(x, dict) and str(x.get("id") or "") == sid), None)
+    if not s or not s.get("enabled", True):
+        return "ERR", "no_server", sid
+    addr = str(s.get("address") or "").strip()
+    host = addr.split(":")[0].strip() if addr else ""
+    if not host:
+        return "ERR", "no_address", sid
+    if DOMAIN_URL and host in DOMAIN_URL:
+        return DOMAIN_URL, DOMAIN_TOKEN, sid
+    tok = str(_agent_plain_tokens().get(sid) or "")
+    if not tok:
+        return "ERR", "no_agent_token", sid
+    port = int(s.get("agent_port") or _AGENT_DEFAULT_PORT)
+    return f"http://{host}:{port}/agent/proxy/5569", tok, sid
+
 
 def _forward_is_read_only(path, method):
     if method not in ("GET", "HEAD"):
@@ -839,7 +892,7 @@ async def _node_gate(request: Request, call_next):
 
 @app.middleware("http")
 async def _center_forward(request: Request, call_next):
-    if APP_ROLE != "center" or not DOMAIN_URL:
+    if APP_ROLE != "center":
         return await call_next(request)
     path = request.url.path
     if not any(path == p or path.startswith(p.rstrip("/") + "/") or
@@ -850,15 +903,24 @@ async def _center_forward(request: Request, call_next):
     if (not _forward_is_read_only(path, request.method)
             and not _forward_auth_ok(request, body)):
         return JSONResponse({"error": "需要登录或 API Key"}, status_code=401)
+    target, token, tsid = _forward_target(path)
+    if target == "ERR":
+        return JSONResponse({"error": "域目标不可用",
+                             "reason": token, "server_id": tsid},
+                            status_code=503)
+    if not target:
+        if not DOMAIN_URL:
+            return await call_next(request)
+        target, token = DOMAIN_URL, DOMAIN_TOKEN
     headers = {}
     for k, v in request.headers.items():
         if k.lower() in ("host", "content-length", "connection",
                          "x-agent-token", "cookie"):
             continue
         headers[k] = v
-    if DOMAIN_TOKEN:
-        headers["X-Agent-Token"] = DOMAIN_TOKEN
-    url = DOMAIN_URL + path
+    if token:
+        headers["X-Agent-Token"] = token
+    url = target + path
     if request.url.query:
         url += "?" + request.url.query
 
