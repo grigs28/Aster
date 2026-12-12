@@ -749,6 +749,30 @@ def _pool(model):
     # audio.cpp 模型：每个实例固定占 1 张卡，且需要连续两个端口
     # （worker API = base+2i，内置 server = base+2i+1）
     stride = 2 if info.get("srv_port") else 1
+    wm = cfg.get("workers_map")
+    if isinstance(wm, dict) and wm:
+        # 每卡独立 worker 数（UI 直接编辑的 workers_map）
+        out = []
+        permax = PER_CARD_MAX.get(model, 64)
+        for k in sorted(wm, key=lambda x: int(x)):
+            try:
+                g = int(k)
+                n = int(wm[k])
+            except (TypeError, ValueError):
+                continue
+            n = min(max(0, n), permax)
+            if info.get("srv_port"):
+                n = min(n, 1)
+            for _ in range(n):
+                port = base + len(out) * stride
+                item = {"port": port, "gpus": [g]}
+                if stride == 2:
+                    item["aux"] = (port + 1,)
+                out.append(item)
+        total = len(out)
+        if not out or total > 64 or base + total * stride > _next_base(model):
+            return []
+        return out
     if "gpus" in cfg or "cards" in cfg or "instances" in cfg:
         gpus = sorted({int(g) for g in (cfg.get("gpus") or [])})
         per = int(cfg.get("workers") or 0)      # 每卡 worker 数

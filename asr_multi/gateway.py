@@ -130,6 +130,24 @@ def _next_base(model):
 def _pool(model):
     cfg = (_settings().get("asr_models") or {}).get(model) or {}
     info = WORKERS[model]
+    wm = cfg.get("workers_map")
+    if isinstance(wm, dict) and wm:
+        out = []
+        permax = info.get("per_card_max", 64)
+        base = info["port"]
+        for k in sorted(wm, key=lambda x: int(x)):
+            try:
+                g = int(k)
+                n = int(wm[k])
+            except (TypeError, ValueError):
+                continue
+            n = min(max(0, n), permax)
+            for _ in range(n):
+                out.append({"port": base + len(out), "gpus": [g]})
+        total = len(out)
+        if not out or total > 64 or base + total > _next_base(model):
+            return []
+        return out
     gpus = sorted({int(g) for g in (cfg.get("gpus") or [])})
     try:
         per = int(cfg.get("workers") or 0)

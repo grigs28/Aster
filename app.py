@@ -60,7 +60,7 @@ from starlette.concurrency import run_in_threadpool
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.39.12"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.39.13"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-12"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -552,7 +552,25 @@ def _clean_img_models(raw, allowed_gpus=None):
                 workers = int((cfg or {}).get("workers") or 1)
             except (TypeError, ValueError):
                 workers = 1
-            out[m] = {"gpus": sorted(gpus), "workers": max(1, min(16, workers))}
+            workers = max(1, min(16, workers))
+            per = {}
+            raw_per = (cfg or {}).get("workers_map")
+            if isinstance(raw_per, dict):
+                for g, n in raw_per.items():
+                    try:
+                        gi, ni = int(g), int(n)
+                    except (TypeError, ValueError):
+                        raise HTTPException(400, f"{m}: workers_map 非法")
+                    if gi not in gpus or ni < 1 or ni > 16:
+                        raise HTTPException(
+                            400, f"{m}: workers_map 的 GPU/worker 数非法")
+                    per[str(gi)] = ni
+                if per:
+                    workers = max(per.values())
+            item = {"gpus": sorted(gpus), "workers": workers}
+            if per:
+                item["workers_map"] = {k: per[k] for k in sorted(per, key=int)}
+            out[m] = item
     return out
 
 
@@ -593,17 +611,38 @@ def _clean_tts_models(raw, allowed_gpus=None, base=None):
                 workers = 0
             workers = max(0, min(64, workers))
             workers = min(workers, TTS_PER_CARD_MAX.get(m, 64))
+            permax = TTS_PER_CARD_MAX.get(m, 64)
+            per = {}
+            raw_per = cfg.get("workers_map")
+            if isinstance(raw_per, dict):
+                for g, n in raw_per.items():
+                    try:
+                        gi, ni = int(g), int(n)
+                    except (TypeError, ValueError):
+                        raise HTTPException(400, f"{m}: workers_map 非法")
+                    if gi not in gpus or ni < 1 or ni > permax:
+                        raise HTTPException(
+                            400, f"{m}: workers_map 的 GPU/worker 数非法")
+                    per[str(gi)] = ni
+                if per:
+                    workers = max(per.values())
             try:
                 conc = int(cfg.get("concurrency") or 0)
             except (TypeError, ValueError):
                 conc = 0
             conc = max(0, min(64, conc))
+            if per and conc <= 0:
+                conc = min(64, sum(per.values()))
             if not gpus or workers <= 0:
                 out[m] = {"gpus": [], "cards": 1, "workers": 0,
                           "concurrency": conc}
             else:
-                out[m] = {"gpus": sorted(gpus), "cards": 1,
-                          "workers": workers, "concurrency": conc}
+                item = {"gpus": sorted(gpus), "cards": 1,
+                        "workers": workers, "concurrency": conc}
+                if per:
+                    item["workers_map"] = {
+                        k: per[k] for k in sorted(per, key=int)}
+                out[m] = item
         else:
             # 旧格式 {gpu: worker数}：等价于「每卡 worker 数」
             items = []
@@ -631,7 +670,10 @@ def _clean_tts_models(raw, allowed_gpus=None, base=None):
             out[m].setdefault("lora_reserve_base",
                               base[m]["lora_reserve_base"])
     for m, c in out.items():
-        total = int(c.get("workers") or 0) * len(c.get("gpus") or [])
+        wm = c.get("workers_map")
+        total = (sum(int(v) for v in wm.values())
+                 if isinstance(wm, dict) else
+                 int(c.get("workers") or 0) * len(c.get("gpus") or []))
         if total > 64:
             raise HTTPException(
                 400, f"{m}: 总实例数 {total}（卡数×每卡 worker）超过 64")
@@ -667,20 +709,41 @@ def _clean_asr_models(raw, allowed_gpus=None, base=None):
         except (TypeError, ValueError):
             workers = 0
         workers = min(max(0, workers), ASR_PER_CARD_MAX.get(m, 64))
+        permax = ASR_PER_CARD_MAX.get(m, 64)
+        per = {}
+        raw_per = cfg.get("workers_map")
+        if isinstance(raw_per, dict):
+            for g, n in raw_per.items():
+                try:
+                    gi, ni = int(g), int(n)
+                except (TypeError, ValueError):
+                    raise HTTPException(400, f"{m}: workers_map 非法")
+                if gi not in gpus or ni < 1 or ni > permax:
+                    raise HTTPException(
+                        400, f"{m}: workers_map 的 GPU/worker 数非法")
+                per[str(gi)] = ni
+            if per:
+                workers = max(per.values())
         try:
             conc = int(cfg.get("concurrency") or 0)
         except (TypeError, ValueError):
             conc = 0
         conc = max(0, min(64, conc))
         if conc <= 0:
-            conc = workers * len(gpus)
-        out[m] = {"gpus": sorted(gpus), "cards": 1, "workers": workers,
-                  "concurrency": conc}
+            conc = (sum(per.values()) if per else workers * len(gpus))
+        item = {"gpus": sorted(gpus), "cards": 1, "workers": workers,
+                "concurrency": conc}
+        if per:
+            item["workers_map"] = {k: per[k] for k in sorted(per, key=int)}
+        out[m] = item
     for m in ASR_CFG_MODELS:
         out.setdefault(m, {"gpus": [], "cards": 1, "workers": 0,
                            "concurrency": 0})
     for m, c in out.items():
-        total = int(c.get("workers") or 0) * len(c.get("gpus") or [])
+        wm = c.get("workers_map")
+        total = (sum(int(v) for v in wm.values())
+                 if isinstance(wm, dict) else
+                 int(c.get("workers") or 0) * len(c.get("gpus") or []))
         if total > 64:
             raise HTTPException(
                 400, f"{m}: 总实例数 {total}（卡数×每卡 worker）超过 64")

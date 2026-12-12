@@ -1,0 +1,71 @@
+import os
+import tempfile
+import unittest
+
+TMP = tempfile.mkdtemp(prefix="imagehub-wm-")
+os.environ.setdefault("IMAGEHUB_SETTINGS", os.path.join(TMP, "settings.json"))
+os.environ.setdefault("IMAGEHUB_RUN", os.path.join(TMP, "run"))
+
+import app as imagehub  # noqa: E402
+import tts_multi.gateway as tg  # noqa: E402
+import asr_multi.gateway as ag  # noqa: E402
+
+
+class CleanWorkersMapTests(unittest.TestCase):
+    def test_img_keeps_per_gpu_workers(self):
+        out = imagehub._clean_img_models(
+            {"moss": {"gpus": [0, 1], "workers": 1,
+                      "workers_map": {"0": 2, "1": 3}}},
+            allowed_gpus=[0, 1])
+        self.assertEqual(out["moss"]["workers_map"], {"0": 2, "1": 3})
+        self.assertEqual(out["moss"]["workers"], 3)
+
+    def test_img_rejects_map_gpu_outside(self):
+        with self.assertRaises(Exception):
+            imagehub._clean_img_models(
+                {"moss": {"gpus": [0], "workers_map": {"1": 2}}},
+                allowed_gpus=[0, 1])
+
+    def test_tts_map_sets_concurrency_sum(self):
+        out = imagehub._clean_tts_models(
+            {"cosyvoice3": {"gpus": [0, 1], "workers": 1,
+                            "workers_map": {"0": 2, "1": 1}}},
+            allowed_gpus=[0, 1], base={})
+        self.assertEqual(out["cosyvoice3"]["workers_map"], {"0": 2, "1": 1})
+        self.assertEqual(out["cosyvoice3"]["concurrency"], 3)
+        self.assertEqual(out["cosyvoice3"]["workers"], 2)
+
+    def test_asr_map(self):
+        out = imagehub._clean_asr_models(
+            {"paraformer-zh": {"gpus": [0, 1], "workers": 1,
+                               "workers_map": {"0": 2, "1": 1}}},
+            allowed_gpus=[0, 1], base={})
+        self.assertEqual(out["paraformer-zh"]["workers_map"],
+                         {"0": 2, "1": 1})
+        self.assertEqual(out["paraformer-zh"]["concurrency"], 3)
+
+
+class PoolWorkersMapTests(unittest.TestCase):
+    def test_tts_pool_per_gpu(self):
+        cfg = {"cosyvoice3": {"gpus": [0, 1], "workers": 1,
+                              "workers_map": {"0": 2, "1": 1}}}
+        with unittest.mock.patch.object(tg, "_tts_models_cfg",
+                                        return_value=cfg):
+            pool = tg._pool("cosyvoice3")
+        self.assertEqual([w["gpus"][0] for w in pool], [0, 0, 1])
+        self.assertEqual(len({w["port"] for w in pool}), 3)
+
+    def test_asr_pool_per_gpu(self):
+        cfg = {"asr_models": {"paraformer-zh": {
+            "gpus": [0, 1], "workers": 1,
+            "workers_map": {"0": 2, "1": 1}}}}
+        with unittest.mock.patch.object(ag, "_settings", return_value=cfg):
+            pool = ag._pool("paraformer-zh")
+        self.assertEqual([w["gpus"][0] for w in pool], [0, 0, 1])
+        self.assertEqual(len({w["port"] for w in pool}), 3)
+
+
+import unittest.mock  # noqa: E402
+
+if __name__ == "__main__":
+    unittest.main()
