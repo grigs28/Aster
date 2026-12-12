@@ -1,5 +1,10 @@
 ImageHub
 
+2026-12-13  v0.39.51 TTS 透传前置校验补全（自动安全审查）：
+- tts_text 必须是模型名→文本对象，逐值按模型上限校验；
+- pronunciations 限 512 条，单条 text≤32、pinyin≤64；展开型模型预留长度上限；
+- design 的 description/instruct 限 2000 字符，text 按模型上限；
+- 所有校验仍在拿租约/加载之前完成。
 2026-12-13  v0.39.50 TTS 透传入参按模型前置校验：
 - /api/speak 在拿租约/加载前按模型限制 text：qwen3-tts 2000、voxcpm2 5000、其它 20000；
 - /api/voices/design 前置校验 description（qwen 兼容 instruct），避免加载后才发现 400。

@@ -60,7 +60,7 @@ from starlette.concurrency import run_in_threadpool
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.39.50"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.39.51"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-12"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -9925,6 +9925,68 @@ def _gw_requires_admin(method, p):
     return p.startswith("api/lora") and method != "GET"
 
 
+_GW_TEXT_LIMITS = {"qwen3-tts": 2000, "voxcpm2": 5000}
+_GW_MAX_INSTRUCT = 2000
+_GW_MAX_PRON = 512
+# 这些模型的 pronunciations 会展开成拼音/音素 token，需要预留额外长度
+_GW_PRON_EXPAND = {"indextts2", "indextts2-5", "moss15", "moss15-8b",
+                   "fish-s2-pro", "voxcpm2"}
+
+
+def _gw_text_limit(model):
+    return _GW_TEXT_LIMITS.get(model, 20000)
+
+
+def _gw_opt_str(d, key, maxlen):
+    v = d.get(key)
+    if v is None:
+        return
+    if not isinstance(v, str):
+        raise HTTPException(400, f"{key} 必须是字符串")
+    if len(v) > maxlen:
+        raise HTTPException(400, f"{key} 不能超过 {maxlen} 字符")
+
+
+def _gw_validate_speak(d, model):
+    text = d.get("text")
+    if not isinstance(text, str) or not text.strip():
+        raise HTTPException(400, "text 不能为空")
+    limit = _gw_text_limit(model)
+    if len(text) > limit:
+        raise HTTPException(400, f"text 不能超过 {limit} 字")
+    for k, n in (("language", 64), ("speaker", 256), ("voice_id", 64),
+                 ("adapter_id", 64), ("instruct", _GW_MAX_INSTRUCT)):
+        _gw_opt_str(d, k, n)
+    tt = d.get("tts_text")
+    if tt is not None:
+        if not isinstance(tt, dict) or len(tt) > len(TTS_CFG_MODELS) + 8:
+            raise HTTPException(400, "tts_text 必须是模型名到文本的对象")
+        for k, v in tt.items():
+            if not isinstance(k, str) or len(k) > 64 \
+                    or not isinstance(v, str):
+                raise HTTPException(400, "tts_text 的键/值非法")
+            vlim = _gw_text_limit(k)
+            if len(v) > vlim:
+                raise HTTPException(400, f"tts_text[{k}] 不能超过 {vlim} 字")
+        if model in tt and not tt[model].strip():
+            raise HTTPException(400, f"tts_text[{model}] 不能为空")
+    pr = d.get("pronunciations")
+    if pr is not None:
+        if not isinstance(pr, list) or len(pr) > _GW_MAX_PRON:
+            raise HTTPException(400, "pronunciations 最多 512 条")
+        for it in pr:
+            if not isinstance(it, dict):
+                raise HTTPException(400, "pronunciations 每项必须是对象")
+            t, p = it.get("text"), it.get("pinyin")
+            if t is not None and (not isinstance(t, str) or len(t) > 32):
+                raise HTTPException(400, "pronunciations.text 最长 32 字")
+            if p is not None and (not isinstance(p, str) or len(p) > 64):
+                raise HTTPException(400, "pronunciations.pinyin 最长 64 字符")
+        if model in _GW_PRON_EXPAND and len(text) + 16 * len(pr) > limit:
+            raise HTTPException(
+                400, f"pronunciations 展开后可能超过 {limit} 字")
+
+
 def _gw_validate_body(p, body):
     """与网关同名接口保持一致的入参校验，避免用管理员代发越权/超大请求。"""
     if p not in ("api/speak", "api/voices/design", "api/load",
@@ -9941,18 +10003,24 @@ def _gw_validate_body(p, body):
         if model not in TTS_CFG_MODELS:
             raise HTTPException(400, f"model 必须是 {list(TTS_CFG_MODELS)}")
     if p == "api/speak":
+        _gw_validate_speak(d, model)
+    if p == "api/voices/design":
+        desc = d.get("description")
+        if desc is None:
+            desc = d.get("instruct")
+        if not isinstance(desc, str) or not desc.strip():
+            raise HTTPException(400, "description 不能为空")
+        if len(desc) > _GW_MAX_INSTRUCT:
+            raise HTTPException(
+                400, f"description 不能超过 {_GW_MAX_INSTRUCT} 字符")
         text = d.get("text")
-        if not isinstance(text, str) or not text.strip():
-            raise HTTPException(400, "text 不能为空")
-        model = str(d.get("model") or "").strip()
-        limit = 2000 if model == "qwen3-tts" else (
-            5000 if model == "voxcpm2" else 20000)
-        if len(text) > limit:
-            raise HTTPException(400, f"text 不能超过 {limit} 字")
-    if p == "api/voices/design" and not (
-            str(d.get("description") or "").strip()
-            or str(d.get("instruct") or "").strip()):
-        raise HTTPException(400, "description 不能为空")
+        if text is not None:
+            if not isinstance(text, str):
+                raise HTTPException(400, "text 必须是字符串")
+            limit = _gw_text_limit(model)
+            if len(text) > limit:
+                raise HTTPException(400, f"text 不能超过 {limit} 字")
+        _gw_opt_str(d, "name", 256)
     if p == "api/lora/preload":
         aid = str(d.get("adapter_id") or "")
         if not aid or len(aid) > 64:

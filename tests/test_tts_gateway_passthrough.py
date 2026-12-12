@@ -203,6 +203,39 @@ class TTSGatewayPassthroughTests(unittest.TestCase):
         self.assertEqual(r.status_code, 400)
         op.assert_not_called()
 
+    def test_speak_tts_text_and_pronunciations_limits(self):
+        cases = [
+            {"model": "qwen3-tts", "text": "hi", "tts_text": "x"},
+            {"model": "qwen3-tts", "text": "hi",
+             "tts_text": {"qwen3-tts": "x" * 2001}},
+            {"model": "indextts2", "text": "hi",
+             "pronunciations": [{"text": "行", "pinyin": "HANG2"}] * 513},
+            {"model": "indextts2", "text": "hi",
+             "pronunciations": [{"text": "x" * 33, "pinyin": "HANG2"}]},
+        ]
+        for payload in cases:
+            with mock.patch.object(imagehub, "_tts_lease_acquire") as lacq:
+                r = self.c.post("/api/tts/gw/api/speak",
+                                headers={"X-Api-Key": KEY},
+                                content=json.dumps(payload).encode())
+            self.assertEqual(r.status_code, 400, payload)
+            lacq.assert_not_called()
+
+    def test_design_length_limits(self):
+        cases = [
+            {"model": "qwen3-tts", "description": "x" * 2001},
+            {"model": "qwen3-tts", "description": 123},
+            {"model": "qwen3-tts", "description": "温柔",
+             "text": "x" * 2001},
+        ]
+        for payload in cases:
+            with mock.patch.object(imagehub, "_tts_lease_acquire") as lacq:
+                r = self.c.post("/api/tts/gw/api/voices/design",
+                                headers={"X-Api-Key": KEY},
+                                content=json.dumps(payload).encode())
+            self.assertEqual(r.status_code, 400, payload)
+            lacq.assert_not_called()
+
     def test_lora_headers_stripped(self):
         seen = {}
 
