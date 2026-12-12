@@ -3409,9 +3409,32 @@ async function srvDrawerSave(){
     });
     const d = await r.json().catch(() => ({}));
     if(!r.ok) throw new Error(d.detail || ("HTTP " + r.status));
+    // 保存后保持抽屉打开：清 dirty、同步 managed、刷新服务器列表与节点状态
+    const saved = body.domains || {};
+    ["IMG", "VID", "TTS", "ASR"].forEach(k => {
+      const it = saved[k];
+      if(!it) return;
+      SRV_DRW.dirty[k] = false;
+      SRV_DRW.managedDirty[k] = false;
+      if(it.managed !== undefined) SRV_DRW.managed[k] = !!it.managed;
+      if(it.models){
+        (SRV_MODELS[k] || []).forEach(m => {
+          const cfg = (SRV_DRW.models[k] || {})[m];
+          if(cfg && it.models[m]){
+            cfg.fromCenter = true;
+            cfg.synthetic = false;
+          }
+        });
+      }
+    });
+    if(st) st.textContent = "已保存";
     showToast("已保存", "ok");
-    srvDrawerClose();
-    loadServers();
+    await loadServers();
+    if(SRV_DRW){
+      srvDrawerTabs();
+      srvDrawerRenderPane();
+      srvDrawerPrefill(SRV_DRW.id);
+    }
   }catch(e){
     if(st) st.textContent = "保存失败：" + e.message;
     showToast("保存失败：" + e.message, "err");
