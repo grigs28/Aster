@@ -1,11 +1,103 @@
 # TTS 多模型 API 调用说明
 
-> 网关：`http://127.0.0.1:5576`（71 本机回环；跨机入口见 §3.0）
-> 支持模型：Qwen3-TTS（BFF 托管代理）、CosyVoice3、IndexTTS2、MOSS-TTS、MOSS-VG、MOSS-TTS v1.5 系列（bf16/q8/q6/q4/8B）
->
-> 所有模型统一用 `model` 参数加载与调用；`/api/models` 只返回设置页启用的模型，并带 `capabilities`。
+> 怎么调先看第 0 节；协议细节、模型差异和运维在后面。
+> 支持模型：Qwen3-TTS（BFF 托管代理）、CosyVoice3、IndexTTS2、MOSS-TTS、MOSS-VG、MOSS-TTS v1.5 系列。
+
+## 0. 怎么调（先看这里）
+
+### 0.1 先选入口
+
+| 调用方 | 地址 | 鉴权 | 说明 |
+|---|---|---|---|
+| **VoiceHub / 其他系统** | `https://192.168.0.50:8443/api/tts/gw` | `X-Api-Key: <ImageHub API Key>` | **推荐**。网关原样透传，支持 `/api/models`、`/api/speak`、`/api/voices/*` 等 |
+| ImageHub 网页 / OpenAI 兼容客户端 | `https://192.168.0.50:8443` | `apikey` / Bearer / 登录会话 | `/v1/audio/speech`、`/api/tts/*`，是 BFF 业务接口，不是网关透传 |
+| 71 本机脚本 / 运维 | `http://127.0.0.1:5576` | `X-Api-Key`（可用 `TTS_GATEWAY_KEY`） | 仅 71 回环；不经 TTS 租约，不对外 |
+| 中心运维调试 | `http://192.168.0.71:5578/agent/proxy/5569/...` | Agent 令牌 | 仅排障用，客户端不要直连 |
+
+TTS 域当前路由到 **71（AI.02）**。客户端只需要记住 `50:8443`，不要直连 `:5576`。
+
+### 0.2 VoiceHub 最短调用
+
+模型列表：
+
+```bash
+curl -s https://192.168.0.50:8443/api/tts/gw/api/models \
+  -H 'X-Api-Key: ih-...'
+```
+
+合成：
+
+```bash
+curl -s -D - -o out.wav \
+  -X POST https://192.168.0.50:8443/api/tts/gw/api/speak \
+  -H 'X-Api-Key: ih-...' \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"qwen3-tts","text":"你好，这是语音测试。","language":"chinese","speaker":"Vivian"}'
+```
+
+成功时返回 `audio/wav` 二进制，响应头带 `X-Audio-Seconds`、`X-Elapsed`、`X-RTF`、
+`X-Sample-Rate`；失败返回 JSON。
+
+路径就是网关原路径前面加 `/api/tts/gw`：
+
+| VoiceHub 原调用 | 改成 |
+|---|---|
+| `GET /api/models` | `GET /api/tts/gw/api/models` |
+| `POST /api/speak` | `POST /api/tts/gw/api/speak` |
+| `POST /api/voices/clone` | `POST /api/tts/gw/api/voices/clone` |
+| `POST /api/voices/design` | `POST /api/tts/gw/api/voices/design` |
+| `GET /api/pronunciation/capabilities` | `GET /api/tts/gw/api/pronunciation/capabilities` |
+| `GET /api/queue` | `GET /api/tts/gw/api/queue` |
+| `GET /api/status/detail` | `GET /api/tts/gw/api/status/detail` |
+
+VoiceHub 配置：
+
+```text
+tts.gateway_url = https://192.168.0.50:8443/api/tts/gw
+tts.gateway_key = <ImageHub API Key>
+```
+
+### 0.3 ImageHub 自己的 TTS 调用
+
+预置音色（OpenAI 兼容）：
+
+```bash
+curl -s -o out.wav https://192.168.0.50:8443/v1/audio/speech \
+  -H 'Content-Type: application/json' \
+  -d '{"input":"你好，欢迎使用 ImageHub。","voice":"Vivian","language":"Chinese","response_format":"wav","apikey":"ih-..."}'
+```
+
+BFF 业务接口：
+
+```bash
+# 预置
+POST /api/tts/speak   {"variant":"custom","text":"你好","speaker":"Vivian","apikey":"ih-..."}
+# 设计
+POST /api/tts/speak   {"variant":"design","text":"你好","instruct":"年轻女性，温柔清晰","apikey":"ih-..."}
+# 批量
+POST /api/tts/batch   {"items":[...],"apikey":"ih-..."}
+```
+
+### 0.4 最小排错
+
+| 现象 | 原因 |
+|---|---|
+| 401 `需要 API Key` | 没带 `X-Api-Key` / Key 无效；VoiceHub 注意是 `X-Api-Key`，不是 `Authorization` |
+| 403 `该网关操作需要管理员 Key` | 调了 `api/load`、`api/unload`、LoRA 写操作；普通 Key 不允许 |
+| 404 `网关路径不在白名单` | 路径写错，或访问了未开放的网关接口 |
+| 503 `TTS 等待 GPU 租约超时` | 图像/视频在占卡；等任务结束或调 `domain_targets` 调度 |
+| 503 `model 加载失败` | 该模型在 71 上没有权重/环境（当前只有 Qwen3-TTS）；见 §0.5 |
+| 429 / 504 | 网关队列满 / 排队超时，见 §4.4 |
+
+### 0.5 71 上现在有什么
+
+- 71 是单卡 24G，当前只安装了 **Qwen3-TTS** 的权重和环境（`/opt/models/Qwen3-TTS`、`/opt/conda3/envs/qwen-tts`）；
+- CosyVoice3、IndexTTS2、MOSS 等多模型权重和环境在 **70（AI.01）**；
+- 所以经中心调到 71 的非 Qwen 模型会 503。若要让 71 接全部 TTS，需要先复制 70 的权重与环境；
+  若只保留 Qwen，保持现状即可。
 
 ## 1. 架构
+
 
 ```
 客户端 → 网关 :5576
@@ -95,13 +187,14 @@ VoxCPM2 的安装、显存/RTF 实测与 API 示例见 `docs/VoxCPM2接入与实
 
 | 调用方 | 地址 | 说明 |
 |---|---|---|
-| 71 本机脚本 | `http://127.0.0.1:5576` | tts-multi 网关，仅回环，不对外 |
-| 08 / 其他机器 | `https://192.168.0.50:8443/api/tts/*` | 中心按 `domain_targets` 路由到 71 BFF |
-| 运维代理 | `http://192.168.0.71:5578/agent/proxy/5569/...` | Agent 单端口，需 Agent 令牌 |
+| **VoiceHub / 其他系统** | `https://192.168.0.50:8443/api/tts/gw/*` | 中心按域路由到 71 BFF，再透传到 5576 网关；**外部推荐入口** |
+| ImageHub 自己的接口 | `https://192.168.0.50:8443/api/tts/*`、`/v1/audio/speech` | BFF 业务接口（qwen 的 variant/speaker 那套），不是网关透传 |
+| 71 本机脚本 / 运维 | `http://127.0.0.1:5576` | tts-multi 网关，仅回环；需网关 Key，不经 TTS 租约 |
+| 中心运维代理 | `http://192.168.0.71:5578/agent/proxy/5569/...` | Agent 单端口，需 Agent 令牌；只排障，客户端不要用 |
 
-- 网关只监听 71 回环；**不要把 5576 开放到 0.0.0.0**，外部调用走中心或 Agent。
-- 直连 5576 **不经过 TTS 租约**；经 71 BFF `/api/tts/*` 的请求才由 BFF 申请/释放
-  `(srv-d314847b, TTS)` 租约（见 `docs/TTS上71部署-2026-12-12.md` §三之二）。
+- 网关只监听 71 回环；**不要把 5576 开放到 0.0.0.0**，外部调用走 `50:8443`。
+- 经 `/api/tts/gw/*` 或 BFF `/api/tts/*` 的请求由 71 BFF 申请/释放
+  `(srv-d314847b, TTS)` 租约；直连 5576 不经过租约。
 - 所有模型共用一个 `model` 参数；`/api/models` 只列设置页启用的模型并带 `capabilities`。
 - `/api/speak` 在模型未加载时自动拉起并加载；同一张卡同时只驻留一个模型，切换会卸载其他模型。
 - 合成为 WAV 二进制，元数据在响应头（`X-Audio-Seconds`/`X-Elapsed`/`X-RTF`/`X-Sample-Rate`）；
@@ -119,19 +212,20 @@ VoxCPM2 的安装、显存/RTF 实测与 API 示例见 `docs/VoxCPM2接入与实
 
 ### 3.0.1 鉴权
 
-所有 `/api/*` 复用 **ImageHub 的 API Key**（管理页「API Key」里生成的那些，`enabled=1` 有效）：
+所有接口复用 **ImageHub 的 API Key**（管理页「API Key」里生成，`enabled=1` 有效）。
+外部统一走中心透传，Key 放 `X-Api-Key`（也兼容 `?apikey=` / Bearer）：
 
 ```bash
-curl -H 'X-Api-Key: ih-...' http://127.0.0.1:5576/api/models
-# 或 ?apikey=ih-... ，或 Authorization: Bearer ih-...
+curl -H 'X-Api-Key: ih-...' https://192.168.0.50:8443/api/tts/gw/api/models
 ```
 
-网关直接读 `imagehub.db` 的 `api_keys` 表校验（sha256），按角色分级：
+中心 BFF 先校验 Key，再改用 `TTS_GATEWAY_KEY` 调本机网关；按角色分级：
 
 | 接口 | 要求 |
 |---|---|
-| `POST /api/speak`、`GET /api/models`、`GET /api/voices`、`/api/voices/clone`、`/api/voices/design` | 任意有效 Key（user） |
-| `POST /api/load`、`/api/unload`、`/api/train` | **admin** Key 或 `TTS_GATEWAY_KEY` |
+| `POST /api/speak`、`GET /api/models`、`GET /api/voices`、`/api/voices/clone`、`/api/voices/design`、`/api/pronunciation/*`、`/api/queue`、`/api/status/detail` | 任意有效 Key（user） |
+| `POST /api/load`、`/api/unload`、LoRA 写操作 | **admin** Key |
+| 71 本机直连 5576 | 网关服务 Key（`TTS_GATEWAY_KEY`）；71 本地没有中心 SQLite Key 表 |
 
 `/api/speak` 在模型未加载时会**自动拉起并加载**，外部程序（VoiceHub 等）无需调用 `/api/load`。
 
@@ -507,30 +601,33 @@ clone = 上传参考音频注册音色；design 仅 cosyvoice3 支持（instruct
 
 ## 3.9 VoiceHub 客户端接入
 
-> TTS 域已于 2026-12-12 迁到 71。下表地址是 70 时期的默认值，仅作历史参考；
-> 跨机入口以 §3.0 为准。`http://...:5576` 只适用于 VoiceHub 与网关同机
-> （71 本机），其它机器需经中心或 Agent 代理，不能直连回环端口。
+VoiceHub 不直连节点，统一走中心：
 
-VoiceHub 的 TTS 模式：
+```text
+tts.gateway_url = https://192.168.0.50:8443/api/tts/gw
+tts.gateway_key = <ImageHub API Key>
+```
+
+VoiceHub 现有路径拼接（`/api/models`、`/api/speak`、`/api/voices/*`）不用改，
+中心会原样透传到 71 的 5576 网关。
 
 | 模式 | 地址 | 模型 | 说明 |
 |---|---|---|---|
-| `imagehub` | `VOICEHUB_IMAGEHUB_URL`（默认 `https://192.168.0.70:5569`） | Qwen3-TTS | 旧 ImageHub 接口，批量 `/api/tts/batch` |
-| `gateway` | 配置项 `tts.gateway_url`（默认 `http://192.168.0.70:5576`） | `cosyvoice3` / `indextts2` / `moss` | 本网关，单条 `/api/speak`，串行生成 |
+| `gateway` | `https://192.168.0.50:8443/api/tts/gw` | `qwen3-tts` / `cosyvoice3` / `indextts2` / `moss` 等 | **当前推荐**；单条 `/api/speak` |
+| `imagehub` | `https://192.168.0.50:8443` | Qwen3-TTS | 旧 BFF 接口，`/v1/audio/speech`、`/api/tts/batch` |
 
-VoiceHub UI 中：
+注意事项：
 
-- TTS Mode 选「多模型网关 · 70:5576」
-- TTS Gateway URL：默认 `http://192.168.0.70:5576`
-- TTS Model：CosyVoice3 / IndexTTS2 / MOSS-TTS
+- 鉴权头是 `X-Api-Key`；`api/load`、`api/unload`、LoRA 写操作需要 admin Key，
+  VoiceHub 正常合成/克隆/设计不需要；
+- 首次合成自动加载模型，**不要**调用 `/api/load`；
+- 71 当前只有 Qwen3-TTS 权重，VoiceHub 若选 CosyVoice3/IndexTTS2/MOSS 会 503；
+  这些模型在 70，需先复制权重与 conda 环境到 71，或把 TTS 域切回 70；
+- 请求体上限 32MB；`/api/speak` 的 `text` 最多 20000 字；
+- 连续渲染出现“每隔一批慢约 8 秒”，是租约空闲释放导致的冷加载，优先在 ImageHub
+  侧加租约宽限，不要在 VoiceHub 侧做预热。
 
-网关模式说明：
-
-- 请求需带 `X-Api-Key`（或 `?apikey=`），直接使用 ImageHub UI 里生成的 API Key；VoiceHub 侧配置 `tts.gateway_key` 填同一个 Key
-- 首次合成会调用 `/api/load`，按 `tts.model` 加载对应 worker
-- 同一时间只驻留一个模型；切换模型会卸载其他 worker
-- 克隆音色通过 `/api/voices/clone` 注册；设计音色仅 `cosyvoice3` 支持
-- 当前 VoiceHub 网关批量按分段串行调用 `/api/speak`，不使用旧 `/api/tts/batch`
+背景与缺口清单：`docs/28-TTS迁移71后VoiceHub接入缺口.md`（VoiceHub 仓库）。
 
 ## 4. 启动方式
 
@@ -705,16 +802,12 @@ open("out.wav", "wb").write(r.content)
 print(r.headers.get("X-RTF"))
 ```
 
-## 网关透传（VoiceHub 接入 71）
+## 附录 A：网关透传实现与约束
 
-TTS 域已路由到 71，网关仍只监听 `127.0.0.1:5576`。VoiceHub 不直连节点，
-统一走中心：
+调用方式见 §0.2/§3.9；这里记录实现边界，排障和改代码时看。
 
-```text
-tts.gateway_url = https://192.168.0.50:8443/api/tts/gw
-```
-
-VoiceHub 原有路径拼接不用改：
+中心把 `/api/tts/gw/<path>` 原样转发到 71 BFF，再转发到本机
+`127.0.0.1:5576/<path>`。白名单：
 
 ```text
 GET  /api/tts/gw/api/models
