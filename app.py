@@ -60,7 +60,7 @@ from starlette.concurrency import run_in_threadpool
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.39.26"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.39.27"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-12"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -169,7 +169,7 @@ def _k6_health_ok(port=5574):
 
 def _k6_verify_or_stop(svc_key, port):
     """k6 启动/复用后确认：只监听回环且健康接口持有正确令牌。"""
-    if svc_key != "k6":
+    if not str(svc_key).startswith("k6"):
         return True
     if _k6_loopback_ok(port) and _k6_health_ok(port):
         return True
@@ -1188,7 +1188,7 @@ def _health_refresh_once():
     for k in SERVICES:
         try:
             ok = svc_alive(k)
-            if ok and k == "k6":
+            if ok and str(k).startswith("k6"):
                 ok = (_k6_loopback_ok(SERVICES[k]["port"])
                       and _k6_health_ok(SERVICES[k]["port"]))
         except Exception:
@@ -2614,7 +2614,7 @@ def start_service(svc_key, timeout=600):
     if svc.get("pending") or not (svc.get("app") or svc.get("cmd")):
         raise RuntimeError(f"服务 {svc_key} 尚未接入")
     if svc_alive(svc_key):
-        if svc_key == "k6":
+        if str(svc_key).startswith("k6"):
             # 只复用能同时通过回环与令牌 HMAC 校验的实例
             if _k6_loopback_ok(svc["port"]) and _k6_health_ok(svc["port"]):
                 _svc_health_set(svc_key, True)
@@ -4298,9 +4298,14 @@ def _video_worker_http(job_id, req, svc_key):
                             _state["active"] += 1
                         pool_counted = True
                     port = SERVICES[work_svc]["port"]
-                    hdr = ({"X-K6-Token": SERVICES["k6"]["env"]["K6_TOKEN"]}
-                           if work_svc in ("k6", "k6b", "k6c", "k6d")
-                           else None)
+                    hdr = None
+                    if work_svc in ("k6", "k6b", "k6c", "k6d"):
+                        # 发令牌前确认实例只监听回环且健康接口校验通过
+                        if not (_k6_loopback_ok(SERVICES[work_svc]["port"])
+                                and _k6_health_ok(SERVICES[work_svc]["port"])):
+                            raise RuntimeError(
+                                f"{work_svc} 未通过回环/令牌校验，拒绝发送 K6 token")
+                        hdr = {"X-K6-Token": SERVICES["k6"]["env"]["K6_TOKEN"]}
                     payload = {"prompt": req.prompt, "size": req.size,
                                "audio": req.audio}
                     if work_svc in ("k6", "k6b", "k6c", "k6d"):
@@ -7763,8 +7768,9 @@ def _adopt_running_services():
     for k in SERVICES:
         try:
             if svc_alive(k):
-                if k == "k6" and not (_k6_loopback_ok(SERVICES[k]["port"])
-                                      and _k6_health_ok(SERVICES[k]["port"])):
+                if (str(k).startswith("k6")
+                        and not (_k6_loopback_ok(SERVICES[k]["port"])
+                                 and _k6_health_ok(SERVICES[k]["port"]))):
                     logger.warning("k6 接管校验失败（回环/令牌），停止实例")
                     stop_service(k)
                     continue

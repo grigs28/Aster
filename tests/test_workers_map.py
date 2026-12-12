@@ -89,6 +89,18 @@ class VidPoolTests(unittest.TestCase):
         self.assertEqual(out["k6"]["gpus"], [0, 1, 2])
 
 
+class K6VerifyTests(unittest.TestCase):
+    def test_k6_sibling_instances_are_verified(self):
+        with unittest.mock.patch.object(imagehub, "_k6_loopback_ok",
+                                        return_value=False), \
+                unittest.mock.patch.object(imagehub, "_k6_health_ok",
+                                           return_value=True), \
+                unittest.mock.patch.object(imagehub, "stop_service") as stop:
+            with self.assertRaises(RuntimeError):
+                imagehub._k6_verify_or_stop("k6b", 5579)
+            stop.assert_called_once_with("k6b")
+
+
 class PoolWorkersMapTests(unittest.TestCase):
     def test_tts_pool_per_gpu(self):
         cfg = {"cosyvoice3": {"gpus": [0, 1], "workers": 1,
