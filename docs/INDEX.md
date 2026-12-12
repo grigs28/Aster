@@ -27,6 +27,7 @@
 | [跨机调度方案](跨机调度方案-2026-12-11.md) | **已作废（历史参考）**：server-first 结构设计，已被两级调度取代 |
 | [两级调度设计](两级调度设计-2026-12-11.md) | **调度实现方案**：中心租约/等待队列、域内任务队列、Agent 白名单执行与单端口反代、分阶段实施与加固 |
 | [OCR-MinerU接入改造要求](OCR-MinerU接入改造要求-2026-12-11.md) | **给对方改**：对外 5555 不变、新增 127.0.0.1 控制口、`/control/unload` 卸模型释放显存、验收清单 |
+| [TTS 上 71 部署](TTS上71部署-2026-12-12.md) | **已上线**：中心 `domain_targets` 按域路由，TTS→71 BFF/tts-multi/Qwen worker；验收与回滚 |
 | [OCR网关](OCR网关-2026-12-11.md) | **网关实现与部署**：`ocr_gateway.py` 模式/配置、租约流程、中心节点租约接口、错误码、切换与回滚、验收 |
 | [PaddleOCR UI 接入要求](PaddleOCR-UI接入要求-2026-12-11.md) | **PP-OCRv6 / VL 1.8**：UI 改 `ocr_service_url`/`PPOCRV6_SERVICE_URL` 到 5562；不含 MinerU（已接入） |
 | [PaddleOCR 三引擎部署方案](PaddleOCR-三引擎部署方案-2026-12-11.md) | **已实施（2026-12-12）**：VL 1.8 + PP-OCRv6 走 5562 网关；OCR（MinerU）与 PADDLEOCR 两个独立租约、整卡互斥 |

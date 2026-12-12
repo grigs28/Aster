@@ -11,7 +11,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## 项目概览
 
-ImageHub（版本号见 `app.py` 的 `APP_VERSION`，当前 0.37.0（版本规则：主.次.修订，每段 0–99；0.99.99→1.0.0））是一个单进程 FastAPI BFF + 单文件前端的统一文生图/图片编辑/TTS/ASR/OCR 平台（中心 + 多机 Agent）：
+ImageHub（版本号见 `app.py` 的 `APP_VERSION`，当前 0.38.1（版本规则：主.次.修订，每段 0–99；0.99.99→1.0.0））是一个单进程 FastAPI BFF + 单文件前端的统一文生图/图片编辑/TTS/ASR/OCR 平台（中心 + 多机 Agent）：
 
 - 对外提供 OpenAI 兼容接口（`POST /v1/images/generations`、`POST /v1/audio/speech`）与设计类接口（`/v1/design/*`）
 - 内部统一调度 4 个基础图像模型（`h3` / `qwen` / `zimage` / `moss`）和图片编辑模型（`edit`）
@@ -25,7 +25,7 @@ ImageHub（版本号见 `app.py` 的 `APP_VERSION`，当前 0.37.0（版本规�
 
 ### 环境
 
-- 目标运行环境：Web/API 中心在 50（`https://192.168.0.50:8443` → 127.0.0.1:5569，转发到节点域 API）；GPU 节点 70 运行 IMG/VID/TTS/ASR 域 API + Agent 5578；71 运行 OCR/PADDLEOCR 网关 + Agent 5578；本仓库当前签出位置可能没有 GPU/模型/ComfyUI，不要假设服务在本机可跑
+- 目标运行环境：Web/API 中心在 50（`https://192.168.0.50:8443` → 127.0.0.1:5569，转发到节点域 API）；GPU 节点 70 运行 IMG/VID/TTS/ASR 域 API + Agent 5578；71 运行节点 BFF（TTS）+ OCR/PADDLEOCR 网关 + Agent 5578；本仓库当前签出位置可能没有 GPU/模型/ComfyUI，不要假设服务在本机可跑
 - Python 解释器：`/opt/conda3/envs/imagegen/bin/python`（torch/diffusers/PIL 等重型依赖在此环境，`requirements.txt` 只列出 BFF 依赖）
 - 关键环境：`/opt/models/`（权重）、`/opt/ComfyUI`（:5568）、vLLM 3.6（:5563）、SQLite `imagehub.db`
 
@@ -84,6 +84,8 @@ python tools/full_stress.py ih-...                     # 全功能组合压测�
 |---|---|---|
 | 中心（50） | 5569（127.0.0.1） | `imagehub-center.service`，HTTPS（TProxy CA）；nginx 8443 反代 |
 | 节点 BFF（70） | 5569 | 作为 IMG/VID 域 API，经 Agent 单端口转发；HTTPS 自签 |
+| 节点 BFF（71） | 5569（127.0.0.1） | node 角色；TTS 域 API，经 Agent 单端口转发 |
+| TTS Multi（71） | 5576 / 5570 | tts-multi 网关 / Qwen3-TTS worker |
 | OCR 网关（71） | 5555（0.0.0.0） | MinerU 入口，`OCR` 租约；上游 127.0.0.1:7860 |
 | PaddleOCR 网关（71） | 5562（0.0.0.0） | VL/v6 入口，`PADDLEOCR` 租约；`/layout-parsing`→7862、`/ocr`→5561 |
 | TTS 服务 | 127.0.0.1:5570 / 5571 | Qwen3-TTS 1.7B × 3 × 2 workers，仅本机，由 BFF 起停 |

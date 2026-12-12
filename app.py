@@ -56,7 +56,7 @@ from starlette.concurrency import run_in_threadpool
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.38.0"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.38.1"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-11"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -231,6 +231,7 @@ os.makedirs(TTS_VOICES_DIR, exist_ok=True)
 
 SETTINGS_FILE = os.path.join(BASE_DIR, "settings.json")
 _DEF_SETTINGS = {"backend": "direct", "gate": False, "clocks": False,
+                 "domain_targets": {},
                  "queue_limit": 500, "queue_timeout": 600,
                  "switch_debounce_ms": 300, "model_concurrency": {},
                  "model_enabled": {},
@@ -804,11 +805,23 @@ def _path_domain(path):
     return ""
 
 
+_FWD_TOKEN_CACHE = {"at": 0.0, "tokens": {}}
+
+
+def _fwd_tokens():
+    """Agent 明文令牌缓存（5s），避免每个转发请求同步读盘。"""
+    now = time.time()
+    if now - _FWD_TOKEN_CACHE["at"] > 5:
+        _FWD_TOKEN_CACHE["tokens"] = _agent_plain_tokens()
+        _FWD_TOKEN_CACHE["at"] = now
+    return _FWD_TOKEN_CACHE["tokens"]
+
+
 def _forward_target(path):
     """按 (server_id, domain) 选目标；返回 (url_prefix, token, sid)。
 
     - 没有 domain_targets 配置：返回 (None, None, "")，走全局 DOMAIN_URL；
-    - 配置了但服务器/token 不可用：返回 ("ERR", 原因, sid)，由调用方 503。
+    - 配置了但服务器/域/token 不可用：返回 ("ERR", 原因, sid)，由调用方 503。
     """
     dom = _path_domain(path)
     if not dom:
@@ -821,16 +834,22 @@ def _forward_target(path):
               if isinstance(x, dict) and str(x.get("id") or "") == sid), None)
     if not s or not s.get("enabled", True):
         return "ERR", "no_server", sid
-    addr = str(s.get("address") or "").strip()
-    host = addr.split(":")[0].strip() if addr else ""
+    dcfg = (s.get("domains") or {}).get(dom)
+    if not isinstance(dcfg, dict) or not dcfg.get("enabled"):
+        return "ERR", "domain_disabled", sid
+    host = _agent_host(s)
     if not host:
         return "ERR", "no_address", sid
-    if DOMAIN_URL and host in DOMAIN_URL:
-        return DOMAIN_URL, DOMAIN_TOKEN, sid
-    tok = str(_agent_plain_tokens().get(sid) or "")
+    try:
+        from urllib.parse import urlsplit as _us
+        if DOMAIN_URL and _us(DOMAIN_URL).hostname == host:
+            return DOMAIN_URL, DOMAIN_TOKEN, sid
+    except Exception:
+        pass
+    tok = str(_fwd_tokens().get(sid) or "")
     if not tok:
         return "ERR", "no_agent_token", sid
-    port = int(s.get("agent_port") or _AGENT_DEFAULT_PORT)
+    port = _agent_port(s)
     return f"http://{host}:{port}/agent/proxy/5569", tok, sid
 
 
@@ -895,6 +914,9 @@ async def _center_forward(request: Request, call_next):
     if APP_ROLE != "center":
         return await call_next(request)
     path = request.url.path
+    targets = _settings.get("domain_targets")
+    if not DOMAIN_URL and not (isinstance(targets, dict) and targets):
+        return await call_next(request)
     if not any(path == p or path.startswith(p.rstrip("/") + "/") or
                (p.endswith("/") and path.startswith(p))
                for p in _FORWARD_PREFIXES):
@@ -936,9 +958,9 @@ async def _center_forward(request: Request, call_next):
 
     try:
         status, hdrs, data = await run_in_threadpool(_do)
-    except Exception as e:
-        return JSONResponse({"error": f"域 API 不可达: {str(e)[:200]}"},
-                            status_code=502)
+    except Exception:
+        return JSONResponse({"error": "域 API 不可达", "reason": "domain_unreachable"},
+                            status_code=503)
     skip = {"content-length", "transfer-encoding", "connection", "set-cookie"}
     out_headers = {k: v for k, v in hdrs if k.lower() not in skip}
     ctype = next((v for k, v in hdrs if k.lower() == "content-type"), None)

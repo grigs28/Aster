@@ -1,5 +1,11 @@
 ImageHub
 
+2026-12-12  v0.38.1 按域路由修正（审查反馈）：
+- domain_targets 纳入 _DEF_SETTINGS，避免被设置加载器丢弃；
+- 目标主机用 _agent_host/_agent_port 解析（支持 scheme/IPv6），精确主机比较，禁止子串误判；
+- 校验目标服务器的域 enabled；local 未支持时明确 503；
+- 无 DOMAIN_URL 且无 domain_targets 时早退，避免 401 回归；
+- 目标不可达统一 503，不回显内部地址；Agent 令牌 5s 缓存。
 2026-12-12  v0.38.0 中心按 (server_id, domain) 路由：
 - 新增 settings.domain_targets：显式指定域落到哪台服务器；未配置时仍走全局 DOMAIN_URL；
 - 按路径判定域（TTS/ASR/VID/IMG），目标服务器用各自的 Agent 明文令牌经 /agent/proxy/5569 转发；
