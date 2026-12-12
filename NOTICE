@@ -1,5 +1,8 @@
 ImageHub
 
+2026-12-13  v0.39.50 TTS 透传入参按模型前置校验：
+- /api/speak 在拿租约/加载前按模型限制 text：qwen3-tts 2000、voxcpm2 5000、其它 20000；
+- /api/voices/design 前置校验 description（qwen 兼容 instruct），避免加载后才发现 400。
 2026-12-13  v0.39.49 网关透传安全加固（自动安全审查）：
 - 按角色授权：`api/load`、`api/unload`、LoRA 写操作要求 admin Key，
   普通 Key 仅可 models/speak/voices/pronunciation/queue/status 与 LoRA 读取；

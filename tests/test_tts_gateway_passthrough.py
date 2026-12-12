@@ -186,6 +186,22 @@ class TTSGatewayPassthroughTests(unittest.TestCase):
         r = self.c.post("/api/tts/gw/api/speak",
                         headers={"X-Api-Key": KEY}, content=long_body)
         self.assertEqual(r.status_code, 400)
+        # 按模型上限在拿租约/加载前拒绝
+        for model, n in (("qwen3-tts", 2001), ("voxcpm2", 5001)):
+            body = json.dumps({"model": model, "text": "x" * n}).encode()
+            with mock.patch.object(imagehub, "_tts_lease_acquire") as lacq:
+                r = self.c.post("/api/tts/gw/api/speak",
+                                headers={"X-Api-Key": KEY}, content=body)
+            self.assertEqual(r.status_code, 400, (model, n))
+            lacq.assert_not_called()
+
+    def test_design_requires_description(self):
+        with mock.patch.object(imagehub._AGENT_OPENER, "open") as op:
+            r = self.c.post("/api/tts/gw/api/voices/design",
+                            headers={"X-Api-Key": KEY},
+                            content=b'{"model":"cosyvoice3","text":"hi"}')
+        self.assertEqual(r.status_code, 400)
+        op.assert_not_called()
 
     def test_lora_headers_stripped(self):
         seen = {}

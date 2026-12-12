@@ -60,7 +60,7 @@ from starlette.concurrency import run_in_threadpool
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.39.49"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.39.50"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-12"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -9944,8 +9944,15 @@ def _gw_validate_body(p, body):
         text = d.get("text")
         if not isinstance(text, str) or not text.strip():
             raise HTTPException(400, "text 不能为空")
-        if len(text) > 20000:
-            raise HTTPException(400, "text 不能超过 20000 字")
+        model = str(d.get("model") or "").strip()
+        limit = 2000 if model == "qwen3-tts" else (
+            5000 if model == "voxcpm2" else 20000)
+        if len(text) > limit:
+            raise HTTPException(400, f"text 不能超过 {limit} 字")
+    if p == "api/voices/design" and not (
+            str(d.get("description") or "").strip()
+            or str(d.get("instruct") or "").strip()):
+        raise HTTPException(400, "description 不能为空")
     if p == "api/lora/preload":
         aid = str(d.get("adapter_id") or "")
         if not aid or len(aid) > 64:
