@@ -60,7 +60,7 @@ from starlette.concurrency import run_in_threadpool
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.39.7"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.39.8"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-12"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -252,7 +252,7 @@ _DEF_SETTINGS = {"backend": "direct", "gate": False, "clocks": False,
                                "asr": True},
                  "api_temp_ttl_h": 24, "asr_ttl_h": 168,
                  "vid_tela_instances": 1, "video_timeout_s": 0,
-                 "servers": [], "managed_gpus": [0, 1],
+                 "servers": [], "managed_gpus": [],
                  "local_agent_token_hash": ""}
 
 TTS_MULTI_MODELS = ("cosyvoice3", "indextts2", "indextts2-5", "breeze-tts",
@@ -4816,27 +4816,38 @@ def _server_cfg_by_id(sid):
     return None
 
 
+def _agent_gpu_indices(st):
+    out = set()
+    for g in ((st or {}).get("gpus") or []):
+        if isinstance(g, dict) and g.get("index") is not None:
+            try:
+                out.add(int(g["index"]))
+            except (TypeError, ValueError):
+                pass
+    return sorted(out)
+
+
 def _server_managed_gpus(s):
-    """该服务器的可选 GPU：优先在线 Agent 上报，其次上次缓存。"""
+    """该服务器可选 GPU = 节点实际 GPU（按用户简化口径，不再用受管白名单）。"""
     sid = str((s or {}).get("id") or "")
     if sid == "local":
         try:
-            return sorted(int(g) for g in (_settings.get("managed_gpus") or []))
-        except (TypeError, ValueError):
+            return sorted(int(g) for g in _gpu_indices())
+        except Exception:
             return []
     st = _agent_status_get(sid)
-    mg = st.get("managed_gpus") if isinstance(st, dict) else None
-    if not mg:
-        mg = (s or {}).get("managed_gpus_cached")
-    out = []
-    for g in (mg or []):
-        try:
-            g = int(g)
-        except (TypeError, ValueError):
-            continue
-        if g >= 0 and g not in out:
-            out.append(g)
-    return sorted(out)
+    out = _agent_gpu_indices(st)
+    if not out:
+        cached = (s or {}).get("gpus_cached")
+        for g in (cached or []):
+            try:
+                gi = int(g)
+            except (TypeError, ValueError):
+                continue
+            if gi >= 0 and gi not in out:
+                out.append(gi)
+        out.sort()
+    return out
 
 
 def _server_config_epoch(s):
@@ -5060,6 +5071,7 @@ def api_servers(request: Request):
                     "config_epoch": _server_config_epoch(s),
                     "config_revision": _server_config_revision(s),
                     "managed_gpus_cached": s.get("managed_gpus_cached") or [],
+                    "gpus_cached": s.get("gpus_cached") or [],
                     "gpus": st.get("gpus") or [],
                     "managed_gpus": st.get("managed_gpus") or [],
                     "resident": st.get("resident") or {},
@@ -5302,34 +5314,28 @@ def _cluster_server_ok(server_id):
 
 
 def _cluster_managed(server_id):
+    """租约可用 GPU = 节点实际 GPU（简化口径；显式排除由使用方不申请）。"""
     if str(server_id or "") == "local":
-        v = _settings.get("managed_gpus")
-        if not isinstance(v, list):
-            v = [0, 1]
-        allowed = set(_gpu_indices())
-        return sorted({int(g) for g in v if int(g) in allowed})
-    # 远端服务器：Agent 上报的受管卡 ∩ 实际 GPU 列表；未上报则 fail-closed
+        try:
+            return sorted(int(g) for g in _gpu_indices())
+        except Exception:
+            return []
     try:
         st = _agent_status_get(server_id)
-        managed = st.get("managed_gpus")
-        if not isinstance(managed, list) or not managed:
-            return []
-        idx = set()
-        for g in (st.get("gpus") or []):
-            if isinstance(g, dict) and g.get("index") is not None:
-                try:
-                    idx.add(int(g["index"]))
-                except (TypeError, ValueError):
-                    pass
-        out = set()
-        for g in managed:
+        out = _agent_gpu_indices(st)
+        if out:
+            return out
+        s = _server_cfg_by_id(server_id)
+        cached = (s or {}).get("gpus_cached") or []
+        res = []
+        for g in cached:
             try:
                 gi = int(g)
             except (TypeError, ValueError):
                 continue
-            if gi in idx:
-                out.add(gi)
-        return sorted(out)
+            if gi >= 0 and gi not in res:
+                res.append(gi)
+        return sorted(res)
     except Exception:
         return []
 
@@ -6152,13 +6158,21 @@ def _agent_poll_once(s):
     with _agent_status_lock:
         prev = _agent_status.get(sid) or {}
         _agent_status[sid] = res
-    if sid and sid != "local" and res["online"] and res["managed_gpus"]:
+    if sid and sid != "local" and res["online"]:
         try:
+            actual = _agent_gpu_indices(res)
             with _SETTINGS_LOCK:
                 srv = _server_cfg_by_id(sid)
-                if (srv is not None
+                dirty = False
+                if (srv is not None and res["managed_gpus"]
                         and srv.get("managed_gpus_cached") != res["managed_gpus"]):
                     srv["managed_gpus_cached"] = res["managed_gpus"]
+                    dirty = True
+                if (srv is not None and actual
+                        and srv.get("gpus_cached") != actual):
+                    srv["gpus_cached"] = actual
+                    dirty = True
+                if dirty:
                     _save_settings()
         except Exception:
             pass
@@ -8003,20 +8017,12 @@ def _cluster_cfg_cache_save(snapshot):
 
 def _cluster_cfg_allowed_gpus():
     try:
-        local = {int(g) for g in _gpu_indices()}
+        local = sorted({int(g) for g in _gpu_indices()})
     except Exception:
-        local = set()
-    mg = []
-    for g in (_settings.get("managed_gpus") or []):
-        try:
-            g = int(g)
-        except (TypeError, ValueError):
-            continue
-        if g in local and g not in mg:
-            mg.append(g)
-    if not mg:
-        raise ValueError("本机没有可用的受管 GPU（managed_gpus ∩ 实际 GPU 为空）")
-    return sorted(mg)
+        local = []
+    if not local:
+        raise ValueError("本机探测不到可用 GPU")
+    return local
 
 
 def _cluster_cfg_validate(domains):

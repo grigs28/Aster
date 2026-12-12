@@ -22,6 +22,7 @@ def _server(sid, token, mg=(0,), domains=None, enabled=True):
             "domains": domains or {},
             "agent_token_hash": imagehub._agent_hash(token),
             "managed_gpus_cached": list(mg),
+            "gpus_cached": list(mg),
             "config_epoch": "ep-" + sid, "config_revision": 0}
 
 

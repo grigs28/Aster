@@ -1,5 +1,11 @@
 ImageHub
 
+2026-12-12  v0.39.8 调度卡范围改为节点实际 GPU：
+- 去掉中心 managed_gpus=[0,1] 的调度含义；租约/PATCH 校验/UI 抽屉均使用节点实际 GPU
+  （远端取 Agent 上报 gpus，本机取 nvidia-smi），任意节点卡数自动列出；
+- UI 抽屉显示“节点实际 GPU”，勾选即下发；GPU2/3 有 vLLM 占用提示，由操作者不勾选；
+- Agent 的 IMAGEHUB_AGENT_GPUS 仍只约束“中心经 Agent 启动服务”的 env 覆盖，不参与该表；
+- 已部署 50/70/71。
 2026-12-12  v0.39.7 中心配置下拉（node pull，默认关闭）：
 - 中心存 server-first 调度表（servers[].domains[].models + config_revision/epoch），
   GET /api/cluster/config 按 X-Agent-Token 隔离返回 managed 域；

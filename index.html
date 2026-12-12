@@ -2489,11 +2489,13 @@ let SRV_DRW = null;
 
 function srvGpuUnion(s){
   const set = new Set();
-  (s.managed_gpus || []).forEach(g => { g = Number(g); if(Number.isInteger(g) && g >= 0) set.add(g); });
-  (s.managed_gpus_cached || []).forEach(g => { g = Number(g); if(Number.isInteger(g) && g >= 0) set.add(g); });
-  // 仅当中心不知道受管卡时才回退到“实际上报的 GPU”，避免可选但后端拒绝
+  // 简化口径：抽屉直接列节点实际 GPU（Agent/本机探测）
+  (s.gpus || []).forEach(g => { const n = Number(g && g.index); if(Number.isInteger(n) && n >= 0) set.add(n); });
+  (s.gpus_cached || []).forEach(g => { g = Number(g); if(Number.isInteger(g) && g >= 0) set.add(g); });
+  // 无实际信息时才回退到历史受管列表
   if(!set.size){
-    (s.gpus || []).forEach(g => { const n = Number(g && g.index); if(Number.isInteger(n) && n >= 0) set.add(n); });
+    (s.managed_gpus || []).forEach(g => { g = Number(g); if(Number.isInteger(g) && g >= 0) set.add(g); });
+    (s.managed_gpus_cached || []).forEach(g => { g = Number(g); if(Number.isInteger(g) && g >= 0) set.add(g); });
   }
   return [...set].sort((a, b) => a - b);
 }
@@ -2547,10 +2549,12 @@ function srvDrawerOpen(s){
   }
   const note = document.getElementById("srvDrvNote");
   if(note){
+    const vllmHint = gpus.some(g => g >= 2)
+      ? "；GPU2/3 在 70 上由 vLLM 3.6 使用，勾选前请确认" : "";
     note.textContent = s.local
       ? "本机 GPU 调度在页面下方「本机 · 域与 GPU 调度」面板编辑。"
-      : (gpus.length ? "受管 GPU：" + gpus.map(g => "GPU" + g).join(" / ")
-                     : "该服务器暂无受管 GPU 信息（Agent 未上报/离线），暂时无法配置模型调度表。");
+      : (gpus.length ? "节点实际 GPU：" + gpus.map(g => "GPU" + g).join(" / ") + vllmHint
+                     : "该服务器暂无 GPU 信息（Agent 未上报/离线），暂时无法配置模型调度表。");
   }
   const st = document.getElementById("srvDrvStatus"); if(st) st.textContent = "";
   SRV_DRW.tab = SRV_DOMAINS.find(k => doms[k]) || null;
