@@ -19,6 +19,11 @@ ImageHub
   控制器 /health 负责，网关只按约白名单透传；
 - 启动时打印控制器模式地址与等待参数（不含令牌）；运行日志只含 request_id 前 8 位，
   脱敏日志示例见 docs/PaddleOCR-三引擎部署方案 §十二；
+- 与真实控制器联调修正：200 响应体不带 ok 时以 HTTP 2xx 判成功；/health 兼容
+  控制器的 loaded 字段（映射 ready）并透出 enabled/dry_run/takeover/
+  write_operations_available；
+- 2026-12-12 已在 71 用临时实例完成只读/失败路径联调（DRY_RUN 下 ensure/touch 503、
+  网关不转发、越界路径 404、日志无 token），未接管、未创建 takeover.ok；生产 5562 仍为 0.3.2；
 - 未配置时保持旧行为（租约+containers）；mock 控制器测试通过；未部署生产、未切换。
 2026-12-12  v0.39.5 TTS 租约释放归属修正：
 - releasing 增加 release_token（id:epoch），只有本次释放的持有者才收尾，
