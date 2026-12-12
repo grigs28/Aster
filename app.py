@@ -60,7 +60,7 @@ from starlette.concurrency import run_in_threadpool
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.39.45"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.39.46"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-12"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -1070,6 +1070,9 @@ def _forward_auth_ok(request, body):
     if request.session.get("user"):
         return True
     if _api_key_user(request):
+        return True
+    xk = (request.headers.get("x-api-key") or "").strip()
+    if xk and _key_valid(xk)[0]:
         return True
     q = request.query_params.get("apikey")
     if q:
@@ -9873,6 +9876,91 @@ def api_tts_design_voice(req: TTSDesignReq, request: Request):
     with open(meta, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
     return {"ok": True, **data}
+
+
+_GW_PASSTHROUGH_PATHS = (
+    "api/models", "api/speak", "api/voices", "api/pronunciation",
+    "api/queue", "api/status/detail", "api/lora", "api/load", "api/unload",
+)
+_GW_LEASE_PATHS = ("api/speak", "api/voices/clone", "api/voices/design",
+                   "api/lora/preload", "api/load")
+
+
+def _gw_path_allowed(path):
+    p = (path or "").strip("/")
+    if not p or ".." in p or "//" in p or "://" in p:
+        return False
+    return any(p == x or p.startswith(x + "/")
+               for x in _GW_PASSTHROUGH_PATHS)
+
+
+def _gw_passthrough_auth(request):
+    """VoiceHub 使用 X-Api-Key；同时兼容 Bearer / ?apikey / 网页会话。"""
+    xk = (request.headers.get("x-api-key") or "").strip()
+    if xk and _key_valid(xk)[0]:
+        return
+    if _tts_authed(request.query_params.get("apikey"), request):
+        return
+    raise HTTPException(401, "需要 API Key")
+
+
+@app.api_route("/api/tts/gw/{path:path}", methods=["GET", "POST", "DELETE"])
+async def api_tts_gw(path: str, request: Request):
+    """网关透传：VoiceHub 的 /api/models、/api/speak、/api/voices/* 等。
+
+    只转发白名单路径与二进制响应；GPU 请求纳入 TTS 租约。调用方 ImageHub
+    API Key 在这里校验后丢弃，改用网关服务 Key（节点网关不读中心 PG）。
+    """
+    _gw_passthrough_auth(request)
+    if not _gw_path_allowed(path):
+        raise HTTPException(404, "网关路径不在白名单")
+    body = await request.body()
+    p = path.strip("/")
+    need_lease = any(p == x or p.startswith(x) for x in _GW_LEASE_PATHS)
+    lease = ""
+    if need_lease:
+        lease = _tts_lease_acquire(int(_settings.get("queue_timeout") or 600))
+        if not lease:
+            raise HTTPException(503, "TTS 等待 GPU 租约超时")
+    try:
+        gw = os.environ.get("TTS_GATEWAY_URL", "http://127.0.0.1:5576")
+        key = os.environ.get("TTS_GATEWAY_KEY", "")
+        url = gw + "/" + p
+        if request.url.query:
+            url += "?" + request.url.query
+        headers = {}
+        for k, v in request.headers.items():
+            if k.lower() in ("host", "content-length", "connection",
+                             "cookie", "authorization", "x-api-key",
+                             "x-node-token", "x-agent-token",
+                             "accept-encoding"):
+                continue
+            headers[k] = v
+        if key:
+            headers["X-Api-Key"] = key
+        rq = urllib.request.Request(
+            url, data=body if body else None, headers=headers,
+            method=request.method)
+
+        def _do():
+            try:
+                with _AGENT_OPENER.open(rq, timeout=1800) as r:
+                    return r.status, list(r.headers.items()), r.read()
+            except urllib.error.HTTPError as e:
+                return (e.code,
+                        list(e.headers.items()) if e.headers else [],
+                        e.read())
+
+        status, hdrs, data = await run_in_threadpool(_do)
+    finally:
+        if lease:
+            _tts_lease_put(lease)
+    skip = {"content-length", "content-type", "transfer-encoding",
+            "connection", "set-cookie", "content-encoding"}
+    out_headers = {k: v for k, v in hdrs if k.lower() not in skip}
+    ctype = next((v for k, v in hdrs if k.lower() == "content-type"), None)
+    return Response(content=data, status_code=status,
+                    headers=out_headers, media_type=ctype)
 
 
 @app.post("/api/tts/speak")

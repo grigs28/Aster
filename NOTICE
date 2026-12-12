@@ -1,5 +1,12 @@
 ImageHub
 
+2026-12-13  v0.39.46 VoiceHub 接入 TTS 71（网关透传）：
+- 新增 `ANY /api/tts/gw/{path}`：BFF 校验 ImageHub API Key（支持 X-Api-Key），
+  按白名单透传到本机 5576 网关；保留状态码、Content-Type、WAV 字节与
+  X-Audio-Seconds / X-RTF 等响应头；
+- GPU 路径（speak/voices/lora preload/load）纳入 TTS 租约；GET 元数据不占租约；
+- 中心转发鉴权新增 X-Api-Key（VoiceHub 头），`/api/tts/*` 继续路由到 71；
+- 节点网关注入 TTS_GATEWAY_KEY，不依赖节点本地 SQLite 的 API Key 表。
 2026-12-13  v0.39.45 安全修复（自动安全审查）：
 - /api/servers/{sid}/preload 改走 _AGENT_OPENER（禁止跟随重定向），
   防止节点返回 30x 时把 X-Agent-Token 转发到第三方地址；

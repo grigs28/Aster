@@ -704,3 +704,40 @@ r = requests.post(f"{B}/api/speak", json={
 open("out.wav", "wb").write(r.content)
 print(r.headers.get("X-RTF"))
 ```
+
+## 网关透传（VoiceHub 接入 71）
+
+TTS 域已路由到 71，网关仍只监听 `127.0.0.1:5576`。VoiceHub 不直连节点，
+统一走中心：
+
+```text
+tts.gateway_url = https://192.168.0.50:8443/api/tts/gw
+```
+
+VoiceHub 原有路径拼接不用改：
+
+```text
+GET  /api/tts/gw/api/models
+POST /api/tts/gw/api/speak
+POST /api/tts/gw/api/voices/clone
+POST /api/tts/gw/api/voices/design
+GET  /api/tts/gw/api/pronunciation/capabilities
+GET  /api/tts/gw/api/queue
+GET  /api/tts/gw/api/status/detail
+GET  /api/tts/gw/api/lora
+POST /api/tts/gw/api/lora/preload
+POST /api/tts/gw/api/lora/unload
+```
+
+约束：
+
+- 鉴权用 ImageHub API Key，放在 `X-Api-Key`（也兼容 `Authorization: Bearer`
+  和 `?apikey=`）；中心先校验，71 BFF 再校验；
+- BFF 校验后改用 `TTS_GATEWAY_KEY` 调本机网关，因为节点网关不读中心 PG；
+- 白名单之外返回 404；路径中的 `..`、`//`、`://` 一律拒绝；
+- `POST /api/speak`、`voices/*`、`lora/preload`、`/api/load` 会申请 TTS 租约，
+  请求结束释放；`GET` 元数据不占租约；
+- 响应原样返回：状态码、Content-Type、WAV 字节、`X-Audio-Seconds`、
+  `X-RTF`、`X-Pronunciation-*`、`X-LoRA-*` 等头；
+- 已知限制：Agent 代理目前只实现 GET/POST，`DELETE /api/tts/gw/api/lora/{id}`
+  会返回 501；需要时再升级 Agent（需重新签名发布）。
