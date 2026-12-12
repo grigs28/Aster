@@ -54,14 +54,14 @@ curl -s https://192.168.0.50:8443/api/tts/gw/api/models \
   "models": {
     "qwen3-tts": {
       "capabilities": {"preset": true, "clone": true, "design": true,
-                       "style": false, "lora": true},
+                       "style": false, "lora": false, "lora_peft": true},
       "sample_rate": 24000,
       "configured": 1,
       "running": 0
     },
     "cosyvoice3": {
       "capabilities": {"preset": false, "clone": true, "design": true,
-                       "style": true, "lora": false},
+                       "style": true, "lora": false, "lora_peft": false},
       "sample_rate": 24000,
       "configured": 4,
       "running": 0
@@ -76,12 +76,11 @@ curl -s https://192.168.0.50:8443/api/tts/gw/api/models \
 - `capabilities.clone`：支持 `voice_id` 克隆；
 - `capabilities.design`：支持 `instruct`/`description` 设计音色；
 - `capabilities.style`：支持情绪/风格 `instruct`；
-- `capabilities.lora`：支持 `adapter_id`；
-- `configured`：设置页配置的实例数（0 表示未启用，不要调用）；
+- `capabilities.lora`：支持原生 LoRA 单文件；`lora_peft`：支持 PEFT adapter（Qwen）；
+- `configured`：已配置的实例数；`/api/models` 不返回未配置的模型；
 - `sample_rate`：输出采样率。
 
-**当前环境只安装了 Qwen3-TTS**。`cosyvoice3`、`indextts2`、`moss` 等虽然会出现在列表里，
-但加载会返回 503；需要它们时请联系运维扩容。
+只调用 `/api/models` 返回的模型；未返回的模型表示当前不可用，不要调用。
 
 ### 0.4 合成：POST /api/speak
 
@@ -97,7 +96,7 @@ Content-Type: application/json
 | 字段 | 必填 | 说明 |
 |---|---|---|
 | `model` | 是 | 模型 ID，来自 `/api/models`，且 `configured > 0` |
-| `text` | 是 | 合成文本，≤ 20000 字 |
+| `text` | 是 | 合成文本；上限：通用 20000 字，qwen3-tts 2000 字，voxcpm2 5000 字 |
 | `language` | 否 | `auto` / `chinese` / `english` / `French` … |
 | `speaker` | 否 | 预置音色，仅 qwen3-tts：`Vivian`、`Serena`、`Uncle_Fu`、`Dylan`、`Eric`、`Ryan`、`Aiden`、`Ono_Anna`、`Sohee` |
 | `voice_id` | 否 | 克隆音色 ID，`/api/voices/clone` 返回 |
@@ -175,8 +174,14 @@ curl -s -X POST https://192.168.0.50:8443/api/tts/gw/api/voices/design \
   -d '{"model":"cosyvoice3","description":"年轻女性，温柔，语速偏慢","text":"你好，这是设计出来的声音。"}'
 ```
 
+| 字段 | 必填 | 说明 |
+|---|---|---|
+| `model` | 是 | 支持 `capabilities.design=true` 的模型 |
+| `description` | 是 | 音色描述 |
+| `text` | 否 | 试听文本，省略时用服务端默认句 |
+| `name` | 否 | 音色名称 |
+
 返回 `{"ok":true,"id":"v_xxx",...}`，后续用 `voice_id` 合成。
-支持设计的模型：qwen3-tts、cosyvoice3、moss-vg、breeze-tts、voxcpm2。
 
 ### 0.7 其他 ImageHub 接口（不是网关透传）
 
@@ -196,12 +201,12 @@ curl -s -o out.wav https://192.168.0.50:8443/v1/audio/speech \
 
 | HTTP | 含义 | 处理 |
 |---|---|---|
-| 400 | 参数错误：model 不在列表、text 为空/超长、body 非 JSON | 按 `detail` 修正请求 |
+| 400/422 | 参数错误：model 不在列表、text 为空/超长、body 非 JSON | 按 `detail` 修正请求 |
 | 401 | 没带 Key / Key 无效 | 加 `X-Api-Key` |
 | 403 | 普通 Key 调了 admin 接口 | 用 admin Key，或不要调 load/unload/LoRA 写 |
 | 404 | 路径不在白名单 | 检查路径是否拼错 |
 | 429 | 队列满 | 降低并发或重试 |
-| 503 | 模型加载失败 / 资源等待超时 | 稍后重试；确认该模型在当前环境有可用部署 |
+| 503 | 模型加载失败或资源等待超时 | 稍后重试 |
 | 504 | 排队或推理超时 | 减少文本或稍后重试 |
 
 ### 0.9 给 AI/程序的调用规则
@@ -241,7 +246,7 @@ curl -s -o out.wav https://192.168.0.50:8443/v1/audio/speech \
     "design": {
       "method": "POST", "path": "/api/voices/design",
       "content_type": "application/json",
-      "required": ["model", "text"], "optional": ["description", "instruct"],
+      "required": ["model", "description"], "optional": ["text", "name"],
       "response": {"ok": true, "id": "v_xxx"}
     },
     "voices": {"method": "GET", "path": "/api/voices"},
@@ -543,7 +548,7 @@ curl -X POST https://192.168.0.50:8443/api/tts/gw/api/voices/design \
 - `model: "breeze-tts"` 时按 instruction 直接生成新音色（不传 voice_id），无需参考音频；设计/方向默认 `cfg_scale=4.0`
 - Breeze 的三种用法：`instruct`（无 voice_id）= 无参考设计；`voice_id + instruct` = direction（保留音色改情绪/语速）；`voice_id + ref_text`（无 instruct）= 纯克隆
 - Breeze 支持行内发声标签：英文 `(laugh)` / `(sigh)` / `(cough)`，中文 `[笑]` / `[叹气]` / `[咳嗽]`
-- 返回 `voice_id`，后续可直接用
+- 返回 `id`（即 `voice_id`），后续可直接用
 - 不具备设计能力的模型（indextts2 / moss / moss15 系列）收到设计请求时，网关按 `tts_fallback` 改写为可设计模型；没有可用兜底则返回 400
 
 实测（2026-12-08，3090）：Breeze 设计接口 6.4s 生成 2.72s 样本（24kHz）；`voice_id + instruct` 的 direction 带 `[笑]` 标签合成 2.48s；ImageHub `POST /api/tts/voices/design`（`model=breeze-tts`）可保存为设计音色并复用。
@@ -647,7 +652,7 @@ curl -s https://192.168.0.50:8443/api/tts/gw/api/voices \
 ```
 
 删除音色（`DELETE /api/voices/{id}`）目前未开放，调用会返回 501；
-需要删除请联系运维。
+该接口当前未开放。
 
 ### 3.9 VoiceHub 客户端接入
 
@@ -671,8 +676,8 @@ VoiceHub 现有路径拼接（`/api/models`、`/api/speak`、`/api/voices/*`）�
   VoiceHub 正常合成/克隆/设计不需要；
 - 首次合成自动加载模型，**不要**调用 `/api/load`；
 - 当前只有 Qwen3-TTS 有可用资源；VoiceHub 若选 CosyVoice3/IndexTTS2/MOSS 会 503，
-  需要这些模型请联系运维扩容；
-- 请求体上限 32MB；`/api/speak` 的 `text` 最多 20000 字；
+  其它模型会返回 503；
+- 请求体上限 32MB；`/api/speak` 的 `text` 上限：通用 20000 字、qwen3-tts 2000 字、voxcpm2 5000 字；
 - 连续渲染若出现“每隔一批慢约 8 秒”，是服务端空闲释放后的冷加载；
   由服务端调优，不要在 VoiceHub 侧做预热。
 
