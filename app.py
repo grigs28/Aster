@@ -60,7 +60,7 @@ from starlette.concurrency import run_in_threadpool
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.39.24"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.39.25"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-12"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -533,7 +533,7 @@ def _clean_img_models(raw, allowed_gpus=None):
                   else _gpu_indices())
     out = {}
     for m, cfg in (raw or {}).items():
-        if m not in IMG_MODELS:
+        if m not in IMG_MODELS and m != "k6":
             continue
         gpus = []
         for g in (cfg or {}).get("gpus") or []:
@@ -544,8 +544,8 @@ def _clean_img_models(raw, allowed_gpus=None):
             if g in allowed and g not in gpus:
                 gpus.append(g)
         if gpus:
-            if m == "h3v" and len(gpus) != 1:
-                raise HTTPException(400, "Tela 视频必须是 1 张 GPU")
+            if m in ("h3v", "k6") and len(gpus) != 1:
+                raise HTTPException(400, f"{m} 必须是 1 张 GPU")
             if m == "h3ray" and len(gpus) != 2:
                 raise HTTPException(400, "Raylight 双卡必须是正好 2 张 GPU")
             try:
@@ -4909,7 +4909,7 @@ def _local_domain_on(k):
 
 _CLUSTER_MODEL_DOMAINS = {
     "IMG": tuple(m for m in IMG_MODELS if m not in ("h3v", "h3ray")),
-    "VID": ("h3v", "h3ray"),
+    "VID": ("h3v", "h3ray", "k6"),
     "TTS": TTS_CFG_MODELS,
     "ASR": ASR_CFG_MODELS,
 }

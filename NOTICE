@@ -1,5 +1,9 @@
 ImageHub
 
+2026-12-12  v0.39.25 h3v/k6 可在 GPU0 或 GPU1 单卡加载：
+- k6 不再写死 GPU1；纳入 img_models 校验（必须 1 张卡），start_service 按配置绑定；
+- 抽屉 h3v/k6 均可选 GPU0 或 GPU1（单卡、互斥，卡数固定1），历史默认 GPU1；
+- 已部署 50/70/71。
 2026-12-12  v0.39.24 抽屉 VID 增加 k6：
 - Kandinsky 6 Lite 固定 GPU1、1 worker、卡数1、并发1，只展示不可编辑；
 - 已部署 50/70/71。

@@ -28,6 +28,16 @@ class CleanWorkersMapTests(unittest.TestCase):
         self.assertEqual(out["qwen"]["concurrency"], 1)
         self.assertEqual(len(out["qwen"]["gpus"]), 2)
 
+    def test_k6_single_gpu_configurable(self):
+        out = imagehub._clean_img_models(
+            {"k6": {"gpus": [0], "workers": 1, "cards": 1,
+                    "concurrency": 1}}, allowed_gpus=[0, 1])
+        self.assertEqual(out["k6"]["gpus"], [0])
+        with self.assertRaises(Exception):
+            imagehub._clean_img_models(
+                {"k6": {"gpus": [0, 1], "workers": 1}},
+                allowed_gpus=[0, 1])
+
     def test_img_rejects_map_gpu_outside(self):
         with self.assertRaises(Exception):
             imagehub._clean_img_models(

@@ -2489,9 +2489,9 @@ const SRV_PER_CARD_MAX = {
 const SRV_FALLBACK_KEY = {IMG: "img_fallback", TTS: "tts_fallback", ASR: "asr_fallback"};
 const SRV_DESIGN = new Set(["qwen3-tts", "cosyvoice3", "moss-vg", "breeze-tts", "voxcpm2"]);
 const SRV_COMFY_ONLY = new Set(["flux2klein", "nemotron"]);
-const SRV_FIXED = new Set(["k6"]);
+const SRV_FIXED = new Set();
 const SRV_NEED = {qwen: 2, zimage: 1, moss: 2, edit: 2, h3: 1, h3t: 1,
-                  h3v: 1, h3ray: 2};
+                  h3v: 1, h3ray: 2, k6: 1};
 // 2026-12-08 70 settings 备份里的历史配置（IMG）
 const SRV_HIST = {
   qwen:   {gpus: [0, 1], workers: 1, conc: 1},
@@ -2572,7 +2572,7 @@ function srvDrawerOpen(s){
       if(k === "IMG" && !useG.length && IMG_DEF[m]){
         useG = IMG_DEF[m].filter(g => gpus.includes(g));
       }
-      if(SRV_FIXED.has(m)){
+      if(k === "VID" && !useG.length && (m === "h3v" || m === "k6")){
         useG = [1].filter(g => gpus.includes(g));
       }
       const w = Math.max(1, Number(cfg.workers) || 1);
@@ -2914,7 +2914,7 @@ function srvDrawerGpuNum(inp){
   n = Math.min(max, n);
   cfg.per = cfg.per || {};
   cfg.synthetic = false;
-  if(m === "h3v" && n > 0) cfg.per = {};   // Tela 只能一张卡
+  if((m === "h3v" || m === "k6") && n > 0) cfg.per = {};   // 单卡引擎
   if(n > 0) cfg.per[g] = n; else delete cfg.per[String(g)];
   cfg.gpus = Object.keys(cfg.per).map(Number).sort((a, b) => a - b);
   const vals = Object.values(cfg.per).map(Number).filter(x => x > 0);
@@ -2939,7 +2939,8 @@ function srvDrawerCards(inp){
   let n = parseInt(inp.value || "1", 10);
   if(isNaN(n)) n = 1;
   cfg.synthetic = false;
-  const fixed = (m === "h3v") ? 1 : (m === "h3ray") ? 2 : 0;
+  const fixed = (m === "h3v" || m === "k6") ? 1
+    : (m === "h3ray") ? 2 : 0;
   cfg.cards = fixed || Math.max(1, Math.min(16, n));
   if(k === "IMG"){
     const sum = Object.values(cfg.per || {}).reduce((a, b) => a + Number(b || 0), 0);
@@ -3037,6 +3038,8 @@ function srvDrawerValidate(body){
     if(k === "VID"){
       if(item.models.h3v && item.models.h3v.gpus.length !== 1)
         return "VID h3v（Tela）必须正好选择 1 张 GPU（当前 " + item.models.h3v.gpus.length + " 张）";
+      if(item.models.k6 && item.models.k6.gpus.length !== 1)
+        return "VID k6（Kandinsky6）必须正好选择 1 张 GPU（当前 " + item.models.k6.gpus.length + " 张）";
       if(item.models.h3ray && item.models.h3ray.gpus.length !== 2)
         return "VID h3ray（Raylight）必须正好选择 2 张 GPU（当前 " + item.models.h3ray.gpus.length + " 张）";
     }
