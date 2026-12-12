@@ -111,6 +111,35 @@ class ClusterConfigNodeTests(unittest.TestCase):
         mode = stat.S_IMODE(os.stat(imagehub.SETTINGS_FILE).st_mode)
         self.assertEqual(mode, 0o640)
 
+    def test_tts_apply_uses_worker_specs(self):
+        d = _snap(4, domains={"TTS": {
+            "enabled": True,
+            "models": {"qwen3-tts": {"gpus": [0], "workers": 1}},
+            "tts_gpu_workers": {"0": 1}}})
+        with mock.patch.object(imagehub, "_tts_config_busy",
+                               return_value=False), \
+                mock.patch.object(imagehub, "_tts_stop"):
+            self.assertEqual(imagehub._cluster_cfg_apply(d), "applied")
+        self.assertEqual(imagehub.TTS_WORKERS,
+                         [{"port": imagehub.TTS_PORT, "gpu": 0}])
+        self.assertFalse(imagehub._CLUSTER_CFG["retry_pending"])
+
+    def test_tts_failure_retries_same_revision(self):
+        d = _snap(5, domains={"TTS": {
+            "enabled": True,
+            "models": {"qwen3-tts": {"gpus": [0], "workers": 1}},
+            "tts_gpu_workers": {"0": 1}}})
+        with mock.patch.object(imagehub, "_apply_tts_worker_specs",
+                               side_effect=Exception("busy")):
+            imagehub._cluster_cfg_apply(d)
+        self.assertTrue(imagehub._CLUSTER_CFG["retry_pending"])
+        with mock.patch.object(imagehub, "_tts_config_busy",
+                               return_value=False), \
+                mock.patch.object(imagehub, "_tts_stop"):
+            self.assertEqual(imagehub._cluster_cfg_apply(d), "applied")
+        self.assertFalse(imagehub._CLUSTER_CFG["retry_pending"])
+        self.assertEqual(imagehub._CLUSTER_CFG["last_error"], "")
+
     def test_save_failure_rolls_back(self):
         imagehub._settings["img_models"] = {
             "zimage": {"gpus": [0], "workers": 1}}

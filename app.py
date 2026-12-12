@@ -17,6 +17,7 @@ ImageHub BFF：直连 diffusers 图像服务（不再经过 ComfyUI）
 import base64
 import asyncio
 import collections
+import copy
 import contextlib
 import io
 import hashlib
@@ -2598,6 +2599,11 @@ def start_service(svc_key, timeout=600):
         if svc_alive(svc_key):
             _k6_verify_or_stop(svc_key, svc["port"])
             _svc_health_set(svc_key, True)
+            with _CLUSTER_CFG_LOCK:
+                pr = _CLUSTER_CFG.get("pending_restart") or []
+                if "IMG/VID" in pr:
+                    _CLUSTER_CFG["pending_restart"] = [
+                        x for x in pr if x != "IMG/VID"]
             logger.info(f"服务 {svc_key} 就绪（{time.time()-t0:.0f}s）")
             return True
         if p.poll() is not None:
@@ -3433,11 +3439,14 @@ def _require_admin(request):
         raise HTTPException(403, "需要管理员权限")
 
 
-def _audit(actor, action, detail=""):
+def _audit(actor, action, detail=None):
     try:
         conn = db()
         conn.execute("INSERT INTO audit(actor,action,detail,created) VALUES(?,?,?,?)",
-                     (actor, action, json.dumps(detail, ensure_ascii=False)[:2000], time.time()))
+                     (actor, action,
+                      json.dumps(detail if detail is not None else "",
+                                 ensure_ascii=False)[:2000],
+                      time.time()))
         conn.commit()
         conn.close()
     except Exception:
@@ -4832,11 +4841,12 @@ def _server_managed_gpus(s):
 
 def _server_config_epoch(s):
     e = str((s or {}).get("config_epoch") or "")
-    if not e:
-        e = uuid.uuid4().hex[:12]
-        if isinstance(s, dict):
-            s["config_epoch"] = e
-    return e
+    if e:
+        return e
+    # 旧服务器没有 epoch：用确定值兜底，避免中心重启后 epoch 漂移导致节点重放
+    sid = str((s or {}).get("id") or "")
+    return hashlib.sha256(("aster-config-epoch:" + sid).encode()
+                          ).hexdigest()[:12]
 
 
 def _server_config_revision(s):
@@ -4907,9 +4917,15 @@ def _cluster_config_payload(s):
                 "models": v.get("models") if isinstance(v.get("models"), dict)
                 else {}}
         if k == "TTS" and isinstance(v.get("tts_gpu_workers"), dict):
-            item["tts_gpu_workers"] = {
-                str(g): int(n) for g, n in v["tts_gpu_workers"].items()
-                if str(g).isdigit() and int(n) > 0}
+            tw = {}
+            for g, n in v["tts_gpu_workers"].items():
+                try:
+                    gi, ni = int(g), int(n)
+                except (TypeError, ValueError):
+                    continue
+                if gi >= 0 and ni > 0:
+                    tw[str(gi)] = ni
+            item["tts_gpu_workers"] = tw
         doms[str(k)] = item
     return {"server_id": sid,
             "epoch": _server_config_epoch(s),
@@ -5098,59 +5114,73 @@ def api_server_add(req: dict, request: Request):
         for k, v in req["domains"].items():
             if k in _DOMAINS and isinstance(v, dict):
                 doms[k] = {"enabled": bool(v.get("enabled"))}
-    lst.append({"id": sid, "label": str(req.get("label") or addr),
-                "address": addr, "enabled": True, "drain": False,
-                "domains": doms,
-                "config_epoch": uuid.uuid4().hex[:12],
-                "config_revision": 0,
-                "agent_port": _AGENT_DEFAULT_PORT})
-    _save_servers(lst)
+    with _SETTINGS_LOCK:
+        lst.append({"id": sid, "label": str(req.get("label") or addr),
+                    "address": addr, "enabled": True, "drain": False,
+                    "domains": doms,
+                    "config_epoch": uuid.uuid4().hex[:12],
+                    "config_revision": 0,
+                    "agent_port": _AGENT_DEFAULT_PORT})
+        _save_servers(lst)
     return {"ok": True}
 
 
 @app.patch("/api/servers/{sid}")
 def api_server_patch(sid: str, req: dict, request: Request):
     _require_admin(request)
+    try:
+        clen = int(request.headers.get("content-length") or 0)
+    except (TypeError, ValueError):
+        clen = 0
+    if clen > 512 * 1024:
+        raise HTTPException(413, "请求体过大")
     if sid == "local":
         # 本机可改显示名/显示地址；id 固定为 local（服务器注册锚点）
         if str(req.get("id") or "").strip() not in ("", "local"):
             raise HTTPException(400, "本机 id 固定为 local，不能修改")
         changed = False
-        if "label" in req:
-            _settings["local_label"] = str(req.get("label") or "本机（当前服务器）")
-            changed = True
-        if "address" in req:
-            addr = str(req.get("address") or "").strip()
-            if addr:
-                _settings["local_address"] = addr
-                changed = True
-        if isinstance(req.get("domains"), dict):
-            d = dict(_settings.get("local_domains") or {})
-            for k, v in req["domains"].items():
-                if k in _DOMAINS and isinstance(v, dict) and "enabled" in v:
-                    d[k] = bool(v.get("enabled"))
+        with _SETTINGS_LOCK:
+            if "label" in req:
+                v = str(req.get("label") or "本机（当前服务器）")
+                if _settings.get("local_label") != v:
+                    _settings["local_label"] = v
                     changed = True
-            _settings["local_domains"] = d
-        if changed:
-            _save_settings()
+            if "address" in req:
+                addr = str(req.get("address") or "").strip()
+                if addr and _settings.get("local_address") != addr:
+                    _settings["local_address"] = addr
+                    changed = True
+            if isinstance(req.get("domains"), dict):
+                d = dict(_settings.get("local_domains") or {})
+                for k, v in req["domains"].items():
+                    if k in _DOMAINS and isinstance(v, dict) and "enabled" in v:
+                        bv = bool(v.get("enabled"))
+                        if d.get(k) != bv:
+                            d[k] = bv
+                            changed = True
+                _settings["local_domains"] = d
+            if changed:
+                _save_settings()
         return {"ok": True}
     lst = _servers_cfg()
-    for s in lst:
+    for idx, s in enumerate(lst):
         if (s or {}).get("id") != sid:
             continue
+        # 先深拷贝并在副本上完成全部修改/校验；任何 400 都不污染原对象
+        new = copy.deepcopy(s)
         new_id = str(req.get("id") or "").strip()
         if new_id and new_id != sid:
             if not _SERVER_ID_RE.fullmatch(new_id) or new_id == "local":
                 raise HTTPException(400, "新 id 需为 1~64 位字母数字._-，且不能是 local")
             if any((x or {}).get("id") == new_id for x in lst):
                 raise HTTPException(409, "服务器 id 已存在")
-            s["id"] = new_id
+            new["id"] = new_id
         if "label" in req:
-            s["label"] = str(req.get("label") or s.get("label"))
+            new["label"] = str(req.get("label") or new.get("label"))
         if "address" in req:
             addr = str(req.get("address") or "").strip()
             if addr:
-                s["address"] = addr
+                new["address"] = addr
         if "agent_port" in req:
             try:
                 p = int(req.get("agent_port") or 0)
@@ -5158,51 +5188,65 @@ def api_server_patch(sid: str, req: dict, request: Request):
                 raise HTTPException(400, "agent_port 需为 1~65535")
             if not 0 < p < 65536:
                 raise HTTPException(400, "agent_port 需为 1~65535")
-            s["agent_port"] = p
+            new["agent_port"] = p
         if "enabled" in req:
-            s["enabled"] = bool(req.get("enabled"))
+            new["enabled"] = bool(req.get("enabled"))
         if "drain" in req:
-            s["drain"] = bool(req.get("drain"))
+            new["drain"] = bool(req.get("drain"))
         if isinstance(req.get("domains"), dict):
-            d = s.get("domains") or {}
+            d = dict(new.get("domains") or {})
             changed = False
             for k, v in req["domains"].items():
                 if k not in _DOMAINS or not isinstance(v, dict):
                     continue
-                cur = d.get(k) or {}
+                cur = dict(d.get(k) or {})
                 if "enabled" in v:
-                    cur["enabled"] = bool(v.get("enabled"))
-                    changed = True
+                    bv = bool(v.get("enabled"))
+                    if cur.get("enabled") != bv:
+                        cur["enabled"] = bv
+                        changed = True
                 if k in _CLUSTER_MODEL_DOMAINS:
                     mg = _server_managed_gpus(s)
                     if "managed" in v:
-                        cur["managed"] = bool(v.get("managed"))
-                        changed = True
+                        bv = bool(v.get("managed"))
+                        if cur.get("managed") != bv:
+                            cur["managed"] = bv
+                            changed = True
                     if "models" in v:
                         raw_models = v.get("models") or {}
                         if k == "TTS" and not raw_models:
                             raise HTTPException(
                                 400, "TTS 暂不支持整域清空；如需停用请关闭 enabled")
-                        cur["models"] = _clean_cluster_models(
-                            k, raw_models, mg)
-                        cur["managed"] = True
+                        cleaned = _clean_cluster_models(k, raw_models, mg)
+                        if cur.get("models") != cleaned:
+                            cur["models"] = cleaned
+                            changed = True
+                        if not cur.get("managed"):
+                            cur["managed"] = True
+                            changed = True
                         if k == "TTS":
                             tw = v.get("tts_gpu_workers")
                             if isinstance(tw, dict):
-                                cur["tts_gpu_workers"] = \
-                                    _clean_cluster_tts_workers(tw, mg)
+                                twc = _clean_cluster_tts_workers(tw, mg)
+                                if cur.get("tts_gpu_workers") != twc:
+                                    cur["tts_gpu_workers"] = twc
+                                    changed = True
                             elif not cur.get("tts_gpu_workers") and cur["models"]:
                                 raise HTTPException(
                                     400, "TTS 需同时提供 tts_gpu_workers")
-                        changed = True
                 d[k] = cur
-            s["domains"] = d
+            new["domains"] = d
             if changed:
-                s["config_revision"] = _server_config_revision(s) + 1
-                _server_config_epoch(s)
-                s["config_updated_at"] = time.strftime(
+                new["config_revision"] = _server_config_revision(s) + 1
+                new.setdefault("config_epoch", _server_config_epoch(new))
+                new["config_updated_at"] = time.strftime(
                     "%Y-%m-%dT%H:%M:%S%z")
-        _save_servers(lst)
+        with _SETTINGS_LOCK:
+            lst[idx] = new
+            _save_servers(lst)
+        _audit((request.session.get("user") or {}).get("username", "admin"),
+               "server.config", {"sid": sid,
+                                 "revision": new.get("config_revision")})
         return {"ok": True}
     raise HTTPException(404, "服务器不存在")
 
@@ -5212,8 +5256,9 @@ def api_server_del(sid: str, request: Request):
     _require_admin(request)
     if sid == "local":
         raise HTTPException(400, "不能移除本机")
-    lst = [s for s in _servers_cfg() if (s or {}).get("id") != sid]
-    _save_servers(lst)
+    with _SETTINGS_LOCK:
+        lst = [s for s in _servers_cfg() if (s or {}).get("id") != sid]
+        _save_servers(lst)
     return {"ok": True}
 
 
@@ -5222,12 +5267,13 @@ def api_server_drain(sid: str, request: Request):
     _require_admin(request)
     if sid == "local":
         raise HTTPException(400, "本机不支持 drain（会中断自身服务）")
-    lst = _servers_cfg()
-    for s in lst:
-        if (s or {}).get("id") == sid:
-            s["drain"] = True
-            _save_servers(lst)
-            return {"ok": True}
+    with _SETTINGS_LOCK:
+        lst = _servers_cfg()
+        for s in lst:
+            if (s or {}).get("id") == sid:
+                s["drain"] = True
+                _save_servers(lst)
+                return {"ok": True}
     raise HTTPException(404, "服务器不存在")
 
 
@@ -6108,11 +6154,12 @@ def _agent_poll_once(s):
         _agent_status[sid] = res
     if sid and sid != "local" and res["online"] and res["managed_gpus"]:
         try:
-            srv = _server_cfg_by_id(sid)
-            if (srv is not None
-                    and srv.get("managed_gpus_cached") != res["managed_gpus"]):
-                srv["managed_gpus_cached"] = res["managed_gpus"]
-                _save_settings()
+            with _SETTINGS_LOCK:
+                srv = _server_cfg_by_id(sid)
+                if (srv is not None
+                        and srv.get("managed_gpus_cached") != res["managed_gpus"]):
+                    srv["managed_gpus_cached"] = res["managed_gpus"]
+                    _save_settings()
         except Exception:
             pass
     if (not prev or prev.get("online") != res["online"]
@@ -6249,26 +6296,27 @@ def _agent_service_manifest():
 def _agent_tokens():
     """返回已登记 Agent token 的 SHA-256（不保存明文）。"""
     out = []
-    local_tok = str(_settings.get("local_agent_token") or "")
-    if local_tok:
-        _settings["local_agent_token_hash"] = _agent_hash(local_tok)
-        _settings.pop("local_agent_token", None)
-        _save_settings()
-    if _settings.get("local_agent_token_hash"):
-        out.append(str(_settings["local_agent_token_hash"]))
-    changed = False
-    for s in _servers_cfg():
-        if not isinstance(s, dict):
-            continue
-        plain = str(s.get("agent_token") or "")
-        if plain:
-            s["agent_token_hash"] = _agent_hash(plain)
-            s.pop("agent_token", None)
-            changed = True
-        if s.get("agent_token_hash"):
-            out.append(str(s["agent_token_hash"]))
-    if changed:
-        _save_servers(_servers_cfg())
+    with _SETTINGS_LOCK:
+        local_tok = str(_settings.get("local_agent_token") or "")
+        if local_tok:
+            _settings["local_agent_token_hash"] = _agent_hash(local_tok)
+            _settings.pop("local_agent_token", None)
+            _save_settings()
+        if _settings.get("local_agent_token_hash"):
+            out.append(str(_settings["local_agent_token_hash"]))
+        changed = False
+        for s in _servers_cfg():
+            if not isinstance(s, dict):
+                continue
+            plain = str(s.get("agent_token") or "")
+            if plain:
+                s["agent_token_hash"] = _agent_hash(plain)
+                s.pop("agent_token", None)
+                changed = True
+            if s.get("agent_token_hash"):
+                out.append(str(s["agent_token_hash"]))
+        if changed:
+            _save_servers(_servers_cfg())
     return out
 
 
@@ -6377,18 +6425,20 @@ def api_server_agent_install(sid: str, request: Request, req: dict | None = None
         raise HTTPException(400, "无法解析合法的内网地址，请先在编辑里填写服务器地址")
     # 每次生成都轮换 token（旧 token 立即失效，需重装 Agent）
     tok = uuid.uuid4().hex
-    if sid == "local":
-        _settings["local_agent_token_hash"] = _agent_hash(tok)
-        _settings.pop("local_agent_token", None)
-        _save_settings()
-    else:
-        lst = _servers_cfg()
-        s = next((x for x in lst if isinstance(x, dict) and x.get("id") == sid), None)
-        if not s:
-            raise HTTPException(404, "服务器不存在")
-        s["agent_token_hash"] = _agent_hash(tok)
-        s.pop("agent_token", None)
-        _save_servers(lst)
+    with _SETTINGS_LOCK:
+        if sid == "local":
+            _settings["local_agent_token_hash"] = _agent_hash(tok)
+            _settings.pop("local_agent_token", None)
+            _save_settings()
+        else:
+            lst = _servers_cfg()
+            s = next((x for x in lst if isinstance(x, dict)
+                      and x.get("id") == sid), None)
+            if not s:
+                raise HTTPException(404, "服务器不存在")
+            s["agent_token_hash"] = _agent_hash(tok)
+            s.pop("agent_token", None)
+            _save_servers(lst)
     # 出站轮询用的明文单独存 0600 文件（settings 里只留 SHA-256）
     _agent_token_put(sid, tok)
     scheme, center_host, center_port = _center_base(request)
@@ -7223,6 +7273,12 @@ def api_get_settings():
 
 @app.post("/api/settings")
 def api_set_settings(req: SettingsReq, request: Request):
+    # 与 pull/Agent 轮询共用设置锁，避免序列化期间被并发修改
+    with _SETTINGS_LOCK:
+        return _api_set_settings_locked(req, request)
+
+
+def _api_set_settings_locked(req: SettingsReq, request: Request):
     _require_admin(request)
     if req.backend in ("direct", "comfy"):
         if req.backend != _settings.get("backend"):
@@ -7897,7 +7953,7 @@ CLUSTER_CONFIG_CACHE = os.path.join(RUN_DIR, "cluster-config.json")
 
 _CLUSTER_CFG = {"epoch": "", "revision": 0, "applied_at": 0.0,
                 "last_try": 0.0, "last_error": "", "pending_restart": [],
-                "loaded": False}
+                "retry_pending": False, "loaded": False}
 _CLUSTER_CFG_LOCK = threading.RLock()
 
 
@@ -7929,7 +7985,8 @@ def _cluster_cfg_cache_save(snapshot):
                 "applied_at": _CLUSTER_CFG["applied_at"],
                 "pending_restart": list(_CLUSTER_CFG["pending_restart"]),
             }, "snapshot": snapshot}
-        tmp = f"{CLUSTER_CONFIG_CACHE}.{os.getpid()}.tmp"
+        tmp = (f"{CLUSTER_CONFIG_CACHE}.{os.getpid()}."
+               f"{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp")
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False)
@@ -8022,11 +8079,18 @@ def _cluster_cfg_apply(data):
     domains = data.get("domains") or {}
     with _CLUSTER_CFG_LOCK:
         if (_CLUSTER_CFG["epoch"] == epoch
-                and rev <= _CLUSTER_CFG["revision"]):
+                and rev <= _CLUSTER_CFG["revision"]
+                and not _CLUSTER_CFG.get("retry_pending")):
             return "unchanged"
     cleaned = _cluster_cfg_validate(domains)
     changed = []
     pending = []
+    # pull 专用回滚点：只在真正应用前保存，避免被日常保存覆盖
+    try:
+        if os.path.exists(SETTINGS_FILE):
+            shutil.copy2(SETTINGS_FILE, SETTINGS_FILE + ".pullprev")
+    except OSError:
+        pass
     with _SETTINGS_LOCK:
         old = {k: _settings.get(k) for k in
                ("img_models", "tts_models", "tts_gpu_workers", "asr_models")}
@@ -8044,11 +8108,20 @@ def _cluster_cfg_apply(data):
                 _settings["img_models"] = img
                 changed.append("IMG")
             if "TTS" in cleaned:
-                _settings["tts_models"] = cleaned["TTS"]["models"]
+                # 节点本地字段（如 lora_reserve_base）中心不感知，按模型保留
+                new_tts = dict(cleaned["TTS"]["models"])
+                old_tts = _settings.get("tts_models") or {}
+                for m, cfg in new_tts.items():
+                    lr = (old_tts.get(m) or {}).get("lora_reserve_base")
+                    if lr is not None and isinstance(cfg, dict):
+                        cfg.setdefault("lora_reserve_base", lr)
+                _settings["tts_models"] = new_tts
                 _settings["tts_gpu_workers"] = cleaned["TTS"]["tts_gpu_workers"]
                 changed.append("TTS")
             if "ASR" in cleaned:
-                _settings["asr_models"] = cleaned["ASR"]["models"]
+                # models:{} = 清空覆盖，回到节点默认（空），不是“全部禁用”
+                _settings["asr_models"] = (cleaned["ASR"]["models"]
+                                           if cleaned["ASR"]["models"] else {})
                 changed.append("ASR")
             if not _save_settings():
                 raise RuntimeError("写 settings.json 失败")
@@ -8059,9 +8132,10 @@ def _cluster_cfg_apply(data):
     last_error = ""
     if "TTS" in changed:
         try:
-            _apply_tts_worker_specs()
+            _apply_tts_worker_specs(
+                _tts_worker_specs(_settings["tts_gpu_workers"]))
         except Exception as e:
-            # 忙时 409：保留 pending，下轮再试
+            # 忙时 409：保留 pending，下个 TTL 重试
             last_error = str(getattr(e, "detail", e))[:200]
             pending.append("TTS")
     if "IMG" in changed:
@@ -8072,7 +8146,7 @@ def _cluster_cfg_apply(data):
         _CLUSTER_CFG.update({
             "epoch": epoch, "revision": rev, "applied_at": time.time(),
             "last_error": last_error, "pending_restart": pending,
-            "loaded": True})
+            "retry_pending": bool(last_error), "loaded": True})
     _cluster_cfg_cache_save(data)
     logger.info(f"应用中心配置 epoch={epoch or '-'} revision={rev} "
                 f"changed={','.join(changed) or '-'} "
@@ -8121,12 +8195,14 @@ def _cluster_config_refresh(force=False):
         if not d.get("ok"):
             raise ValueError("中心返回失败")
         _cluster_cfg_apply(d)
-        with _CLUSTER_CFG_LOCK:
-            _CLUSTER_CFG["last_error"] = ""
     except urllib.error.HTTPError as e:
         msg = f"HTTP {e.code}"
         with _CLUSTER_CFG_LOCK:
             _CLUSTER_CFG["last_error"] = msg
+            if e.code in (401, 403):
+                # 令牌问题退避到约 10 分钟，避免每 TTL 打无效请求
+                _CLUSTER_CFG["last_try"] = now + max(
+                    0, 600 - CLUSTER_CONFIG_TTL_S)
         logger.warning(f"拉取中心配置失败：{msg}")
     except Exception as e:
         with _CLUSTER_CFG_LOCK:

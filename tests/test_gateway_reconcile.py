@@ -41,7 +41,10 @@ class FakeProc:
 
 
 @pytest.fixture(autouse=True)
-def _clean_state():
+def _clean_state(monkeypatch):
+    # 测试用假 pool，不读真实 settings.json
+    monkeypatch.setattr(tg, "_settings_readable", lambda: True)
+    monkeypatch.setattr(ag, "_settings_readable", lambda: True)
     for mod in (tg, ag):
         mod._procs.clear()
         mod._proc_gpus.clear()
@@ -137,10 +140,14 @@ def test_tts_port_reuse_waits_old_exit_then_starts(monkeypatch):
     monkeypatch.setattr(tg, "_alive_port", lambda p, m=None: True)
     monkeypatch.setattr(tg, "_kill_port", lambda p: None)
 
+    # 旧进程仍在：立即失败，不阻塞请求线程
+    assert tg._start(model, {"port": port, "gpus": [0]}) is False
+    assert calls == []
+    # 对账在任务结束后停掉旧进程；下一次启动才按新配置拉起
+    old.returncode = 0
     ok = tg._start(model, {"port": port, "gpus": [0]})
 
     assert ok is True
-    assert old.returncode == 0
     assert tg._procs[(model, port)] is new, "必须重新拉起，不能复用旧进程"
     assert (model, port) not in tg._draining
     assert len(calls) == 1
@@ -234,10 +241,12 @@ def test_asr_port_reuse_waits_old_exit_then_starts(monkeypatch):
                         lambda port, m=None: {"ok": True, "loaded": True,
                                               "active": 0})
 
+    assert ag._start(model, {"port": port, "gpus": [0]}) is False
+    assert calls == []
+    old.returncode = 0
     ok = ag._start(model, {"port": port, "gpus": [0]})
 
     assert ok is True
-    assert old.returncode == 0
     assert ag._procs[(model, port)] is new, "必须重新拉起，不能复用旧进程"
     assert (model, port) not in ag._draining
     assert len(calls) == 1

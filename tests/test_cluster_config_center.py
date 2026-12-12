@@ -29,6 +29,9 @@ class ClusterConfigCenterTests(unittest.TestCase):
     def setUp(self):
         self._old_servers = imagehub._settings.get("servers")
         self._old_local_hash = imagehub._settings.get("local_agent_token_hash")
+        self._old_settings_file = imagehub.SETTINGS_FILE
+        self._dir = tempfile.mkdtemp(prefix="imagehub-cluster-center-")
+        imagehub.SETTINGS_FILE = os.path.join(self._dir, "settings.json")
         imagehub._settings["servers"] = [
             _server("srv-a", "tok-a"),
             _server("srv-b", "tok-b"),
@@ -37,6 +40,7 @@ class ClusterConfigCenterTests(unittest.TestCase):
         self.c = TestClient(imagehub.app)
 
     def tearDown(self):
+        imagehub.SETTINGS_FILE = self._old_settings_file
         imagehub._settings["servers"] = self._old_servers or []
         imagehub._settings["local_agent_token_hash"] = self._old_local_hash or ""
 

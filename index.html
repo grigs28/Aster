@@ -2491,7 +2491,10 @@ function srvGpuUnion(s){
   const set = new Set();
   (s.managed_gpus || []).forEach(g => { g = Number(g); if(Number.isInteger(g) && g >= 0) set.add(g); });
   (s.managed_gpus_cached || []).forEach(g => { g = Number(g); if(Number.isInteger(g) && g >= 0) set.add(g); });
-  (s.gpus || []).forEach(g => { const n = Number(g && g.index); if(Number.isInteger(n) && n >= 0) set.add(n); });
+  // 仅当中心不知道受管卡时才回退到“实际上报的 GPU”，避免可选但后端拒绝
+  if(!set.size){
+    (s.gpus || []).forEach(g => { const n = Number(g && g.index); if(Number.isInteger(n) && n >= 0) set.add(n); });
+  }
   return [...set].sort((a, b) => a - b);
 }
 function srvModelMax(dom, m){

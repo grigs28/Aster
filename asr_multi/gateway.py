@@ -110,6 +110,16 @@ def _settings():
         return {}
 
 
+def _settings_readable():
+    """settings.json 是否可完整解析；读失败时不要做缩池对账。"""
+    try:
+        with open(SETTINGS_FILE, encoding="utf-8") as f:
+            json.load(f)
+        return True
+    except Exception:
+        return False
+
+
 def _next_base(model):
     base = WORKERS[model]["port"]
     higher = [w["port"] for m, w in WORKERS.items()
@@ -421,10 +431,13 @@ def _reconcile_draining(model):
     """按模型对账：跟踪表里不属于当前 pool 的端口标记 draining，空闲即回收。
 
     - 配置不变时 stale 为空，不探测、不停止（行为与旧版一致）；
+    - settings.json 读失败时跳过本轮，避免瞬时读错把整池误判为缩池；
     - 探针失败或 active>0 视为忙，保留到下次；
     - 端口重新进入新 pool 时仍保留 draining，旧进程退出前不复用；
     - 超时只告警一次，不强制 kill。
     """
+    if not _settings_readable():
+        return
     try:
         pool = _pool(model)
     except Exception:
@@ -578,29 +591,18 @@ def _start(model, w):
     info = WORKERS[model]
     if not info.get("available"):
         return False
-    deadline = time.time() + REUSE_WAIT_S
-    while True:
-        with _pool_lock:
-            p = _procs.get(key)
-            if p is not None and p.poll() is not None:
-                _procs.pop(key, None)
-                _proc_gpus.pop(key, None)
-                _draining.pop(key, None)
-                p = None
-            if p is None:
-                break
-            if _proc_reusable_locked(key, w):
-                return True
-        # draining / 换卡的旧进程仍在：先等它退出，不能直接复用
-        if time.time() >= deadline:
-            logger.warning("[drain] %s:%s 旧进程未退出，%.0fs 内放弃启动",
-                           model, w["port"], REUSE_WAIT_S)
-            return False
-        time.sleep(0.2)
+    # draining/换卡旧进程仍在：立即失败，由后台对账在任务结束后停；
+    # 不在请求线程里同步等待，避免长任务阻塞加载。
     with _pool_lock:
         p = _procs.get(key)
-        if p is not None and p.poll() is None:
+        if p is not None and p.poll() is not None:
+            _procs.pop(key, None)
+            _proc_gpus.pop(key, None)
+            _draining.pop(key, None)
+            p = None
+        if p is not None:
             return _proc_reusable_locked(key, w)
+    with _pool_lock:
         free = _free_mem(w["gpus"][0])
         if free is None or free < info["mem"] + 1024:
             return False
