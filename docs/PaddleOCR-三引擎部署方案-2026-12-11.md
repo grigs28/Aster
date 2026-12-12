@@ -410,3 +410,40 @@ UI 的 `vl16` 是 HPS API：
   网关只白名单截断透传，不做取值校验。
 - 待 PaddleOCR 侧 P1 完成并提供联调 token 后，再按 §18.7 做 P2 切换；
   当前未创建 `takeover.ok`，未改任何容器/网关配置。
+
+## 十三、P2 并行开发边界与切换条件（PaddleOCR 侧要求，2026-12-12）
+
+PaddleOCR 侧明确：Aster 现在可按 §十八 并行开发，但**只限开发和自测**。本节把该要求
+原样落到文档，作为联调与切换的判据；与 §十二 的“未部署”状态一致。
+
+### 13.1 允许（开发 + 自测）
+
+| 项 | Aster 实现 | 状态 |
+|---|---|---|
+| 5562 纯转发 | 控制器模式只服务 `/layout-parsing`、`/ocr`，其余 404 | 代码完成，默认关闭 |
+| 调 `127.0.0.1:7870` 的 `ensure`/`touch` | ensure → touch(start) → 转发 → 10s heartbeat → touch(end) | 代码完成 |
+| health 聚合及三个 owner 字段 | `lifecycle_owner`、`lease_management`、`container_management` | 代码完成 |
+| 控制器 token 读取与 `X-Controller-Token` | `/etc/paddleocr/controller.token`（0600），仅回环、校验对端 uid | 代码完成 |
+| 失败时不绕过 ensure | ensure/start 失败直接 503/504，无回落引擎入口 | 代码完成 |
+| 单元测试与脱敏日志示例 | mock 控制器/上游 9 项 + 路由 4 项；日志示例见 §十二 | 完成 |
+
+### 13.2 禁止（2026-12-12 起，直到维护窗口明确授权）
+
+- 不得删除或停用现网旧租约/启停逻辑；
+- 不得重启并切换生产网关；
+- 不得创建 `/etc/paddleocr/takeover.ok`；
+- 不得让网关与 PaddleOCR 控制器同时管理生命周期（双管理）。
+
+现状：71 的 5562 仍是已部署的 0.3.2（本地 PADDLEOCR 租约 + containers），
+0.4.0 未部署；上述禁止项均未发生。
+
+### 13.3 切换前置条件
+
+1. PaddleOCR 侧 Task 4/5 完成；
+2. 71 DRY_RUN 验证通过；
+3. 双方约定维护窗口后整体切换（配置 diff + 回滚路径就位）。
+
+### 13.4 v6 边界
+
+- `/ocr` 上游继续使用 `127.0.0.1:5561`；Aster 不迁移、不管理旧 v6 容器；
+- 控制器模式不改变该上游，只在其前面加 ensure/touch 门控。
