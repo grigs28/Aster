@@ -75,7 +75,7 @@ python tools/full_stress.py ih-...                     # 全功能组合压测�
 - `index.html`：无构建步骤的单页前端，由 `GET /` 直接读取并注入用户信息；页面分「编辑比较 / 设计 / 图库 / API / 管理」，状态存 `localStorage`
 - `services/*.py`：每个模型的独立 OpenAI 兼容 FastAPI 服务，由 `app.py` 以子进程方式启动/停止
 - `run.py`：uvicorn 包装器 + aiops 进程注册
-- `ocr_gateway.py`：OCR 域网关（0.3.2，纯标准库）：两个实例——5555 MinerU（OCR 租约）、5562 PaddleOCR（PADDLEOCR 租约，`/layout-parsing`→VL、`/ocr`→v6）；按需加载/起容器、空闲释放；错误前 drain 请求体；引擎不可达自动释放僵尸租约
+- `ocr_gateway.py`：OCR 域网关（0.4.0，纯标准库）：两个实例——5555 MinerU（OCR 租约）、5562 PaddleOCR（默认 PADDLEOCR 租约，`/layout-parsing`→VL、`/ocr`→v6）；配置 `OCR_GATEWAY_CONTROLLER_URL` 后切控制器模式（ensure/touch/10s heartbeat/health 聚合，只转发引擎前缀、其余 404，不再本地租约/容器）；按需加载/起容器、空闲释放；错误前 drain 请求体；引擎不可达自动释放僵尸租约
 - `tools/full_stress.py`：真实接口组合压测脚本
 
 ### 进程与端口

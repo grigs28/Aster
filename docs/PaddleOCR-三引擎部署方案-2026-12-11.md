@@ -350,3 +350,36 @@ UI 的 `vl16` 是 HPS API：
 - **MinerU 只保留结果展示**：不做 MinerU 的调度，也不做块级（元素级）联动；OCR 的调度
   与生命周期仍按本文已有的 OCR 域规则执行。
 - 本次仅文档记录，未修改任何服务/容器/网关配置。
+
+
+## 十二、Aster 侧控制器模式（2026-12-12，代码完成、未部署）
+
+按 PaddleOCR 侧 §18（选择 B：71 域控制器持租约/保活，5562 纯转发）：
+
+- `ocr_gateway.py` **0.4.0** 新增控制器模式：
+  - 配置 `OCR_GATEWAY_CONTROLLER_URL`（仅回环 http）后启用；
+  - 业务请求：`POST /ensure{engine,request_id,wait_s}` → `POST /touch(start)` → 转发 →
+    每 10s `touch(heartbeat)` → `touch(end)`；
+  - ensure 失败：控制器 HTTP 504 / 超时 → 504，其它 → 503，**不直接转发引擎**；
+  - `/health` 白名单聚合 controller/engines（只透出 ok/state/ready），返回
+    `lifecycle_owner=paddleocr-controller`、`lease_management=false`、
+    `container_management=false`；控制器不可达时 `engines_state=unknown`；
+  - token 从 `/etc/paddleocr/controller.token`（0600）读取，仅发给回环控制器，
+    不跟随重定向、不写日志。
+- 审查后收紧（2026-12-12）：
+  - 控制器模式只服务 `/layout-parsing`（vl）与 `/ocr`（v6）；其它路径 404，
+    不再有“未命中引擎 → 回落本地租约/containers”的入口；ROUTES 键不对应引擎拒绝启动；
+  - `touch(start)` 失败 → 503 且不转发；heartbeat 失败写日志；结束前 join heartbeat
+    线程，保证 `touch(end)` 是该 `request_id` 的最后一次 touch；
+  - 控制器 URL 校验拒绝 userinfo/path/query/fragment；`WAIT_S` 限 1~9000，非法值拒绝启动。
+- **默认关闭**：未配置 `OCR_GATEWAY_CONTROLLER_URL` 时，5562 行为完全不变
+  （本地租约 + ROUTES containers）。
+- 已用 mock 控制器验证：ensure/touch/heartbeat/end 顺序、ensure 503/504 映射、
+  start 失败不转发、health 白名单（不泄漏内部 request_id）、未知路径 404；
+  **未部署到 71，未切换生产**。
+- 已知差距（不假装已满足）：08 UI 发往 5562 之前的全局排队数（`pending_count`）
+  未上报，§18.5 的“控制器可见队列”当前不含这部分；`/health` 中的
+  `waiting_lease/loading/ready/draining/lease_lost/error` 等状态由控制器返回，
+  网关只白名单截断透传，不做取值校验。
+- 待 PaddleOCR 侧 P1 完成并提供联调 token 后，再按 §18.7 做 P2 切换；
+  当前未创建 `takeover.ok`，未改任何容器/网关配置。

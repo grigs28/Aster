@@ -516,3 +516,146 @@ OCR_VL_VERSION=PaddleOCR-VL-1.8-0.9B
 - 未创建/停止/删除任何容器；
 - 未修改 5562 网关 `/etc/imagehub/paddleocr-gateway.env`、未重启网关；
 - 未修改 MinerU、PaddleOCR 侧服务、08 UI 或 Agent 配置。
+
+## 十七、PaddleOCR 侧 GPU 加载/sleep 实测（2026-12-12）
+
+通过 5562 发起 1 页 `/layout-parsing`（HTTP 200），仅测量，不改配置：
+
+| 状态 | 整卡 used | 容器/租约状态 |
+|---|---:|---|
+| 加载前 | **6072 MiB** | VL 两容器 exited，旧 v6 运行，`lease=false` |
+| VL 完成加载与识别后 | **11820 MiB** | VL 两容器 Up，旧 v6 运行，`lease=true` |
+| 网关自动 sleep 后 | **6072 MiB** | VL 两容器 exited，旧 v6 仍 Up，`lease=false` |
+
+结论：VL 本次加载增量约 **5748 MiB（5.61 GiB）**；旧 v6 常驻约 **6072 MiB（5.93 GiB）**。
+现有网关能让 VL sleep/release，但旧 v6 不随之释放，与 §16.2 的责任划分一致。
+
+## 十八、Aster 5562 纯转发改造实施清单（2026-12-12，目标契约）
+
+> PaddleOCR 侧已选择 §16.3 的 **B**：71 域控制器统一持 PADDLEOCR 租约并管理 VL/旧 v6。
+> 控制器正在本仓库实现与 mock/DRY_RUN 验证，**本节允许 Aster 并行开发，但不允许提前切换生产**。
+> 实际切换以 PaddleOCR 侧发出“P1 已完成、可联调”的通知为准。
+
+### 18.1 职责边界
+
+| 项 | 责任方 |
+|---|---|
+| PADDLEOCR acquire/renew/release、VL/v6 启停、保活、GPU 校验 | PaddleOCR 域控制器（我方） |
+| 旧 v6 `paddleocr-gpu`、5561 监听与后续是否迁移 | PaddleOCR 侧（我方），Aster 不替选 |
+| 5562 路由转发、请求活动通知、health 聚合 | Aster |
+| 08 UI | 仍只调 `71:5562`，不改地址、不接 Agent |
+| MinerU/OCR 域 | 不改 |
+
+### 18.2 Aster 需要修改的配置和行为
+
+1. 新增控制器配置（名称可按现有风格调整）：
+   - `CONTROLLER_URL=http://127.0.0.1:7870`
+   - `CONTROLLER_TOKEN_FILE=/etc/paddleocr/controller.token`（由双方联调时提供，0600；仓库和日志不得出现内容）
+2. `/layout-parsing` 继续转发 `http://127.0.0.1:7862`；`/ocr` 先继续转发 `http://127.0.0.1:5561`。
+3. **切换完成后**删除/停用 5562 自己的 acquire/renew/release 和 `containers` start/stop；过渡期不得提前删除，避免影响现有业务。
+4. 控制器不可达或 ensure 失败时，新业务返回 503/504，**不得直接转发到引擎**。
+5. Aster 不创建/迁移 v6 容器，不操作 MinerU，不把 71 Agent token 给 08 UI。
+
+### 18.3 控制器 HTTP 契约（Aster 调用）
+
+#### `POST /ensure`
+
+```json
+{"engine":"vl|v6|both","request_id":"<uuid>","wait_s":180}
+```
+
+- 200：引擎 ready，可转发。
+- 503：`lease_unavailable/engine_unavailable/load_failed` 等，按现有退避处理。
+- 504：区分 `lease_wait_timeout` 与 `engine_load_timeout`。
+- 同一 `request_id` 必须贯穿 ensure/touch/end，重试不得重复登记活动。
+- 单个 ensure 的 180 秒只限制当次等待；共享 acquire 可在总预算 9000 秒内继续，后续 ensure 可复用结果。
+
+#### `POST /touch`
+
+```json
+{"request_id":"<uuid>","engine":"vl|v6","phase":"start|heartbeat|end"}
+```
+
+- `start`：登记活动；`heartbeat`：刷新/恢复活动；`end`：结束，未知 ID 返回 200 no-op。
+- 长请求建议每 **10 秒** heartbeat；活动保守 stale 上限为 **14400 秒**，不能按 60 秒清理长任务。
+- 控制器重启后 heartbeat 可重新登记活动，启动 60 秒 recovery 内不得 idle release。
+
+#### `GET /health`、`GET /status`
+
+- `/health` 可回环只读；`/status` 与所有写操作要求 `X-Controller-Token`。
+- token 未配置时写操作默认拒绝；响应和日志不得包含 token。
+
+#### `POST /warmup`、`POST /release`
+
+- warmup 默认保热 300 秒，期间不释放。
+- release 返回 **202 + operation id**，调用方用 `/status` 查询；有在途时普通 release 返回 409，force 仍需 stop + GPU 校验后才能 release。
+
+### 18.4 每个业务请求的顺序
+
+```text
+5562 收到请求
+  → POST /ensure（带新 request_id）
+  → 成功后 POST /touch(start)
+  → 转发到 7862（VL）或 5561（旧 v6）
+  → 转发期间每 10 秒 POST /touch(heartbeat)
+  → finally POST /touch(end)
+```
+
+如果 Aster 当前不能实现 heartbeat，必须先说明；不得用 20/60 秒无事件作为长任务结束依据。
+
+### 18.5 队列与 5 秒释放规则
+
+- 控制器可见的 **ensure 等待者 + inflight** 任一非零，均不放卡。
+- 队列全部完成后开始最多 **5 秒**倒计时；新请求到达立即取消释放。
+- 倒计时结束仍无未完成请求，控制器执行：drain → 反向 stop VL/v6 → 整卡 GPU `used_mb <= 1024` → release。
+- GPU 未达标不得 release；持续失败进入 error 并告警，不能强制放卡。
+- 08 UI 尚未发送到 5562 的全局排队数需要额外上报契约；当前不得假装控制器可见。Aster 如需覆盖该队列，应另提供 pending_count 来源。
+
+### 18.6 5562 `/health` 聚合要求
+
+至少返回：
+
+```json
+{
+  "ok": true,
+  "lifecycle_owner": "paddleocr-controller",
+  "lease_management": false,
+  "container_management": false,
+  "controller": {"ok": true, "state": "idle"},
+  "engines": {
+    "vl": {"ready": false, "state": "stopped"},
+    "v6": {"ready": true, "state": "ready"}
+  }
+}
+```
+
+- `idle/unloaded` 是正常状态，不等于故障。
+- 能区分 `waiting_lease/loading/ready/draining/lease_lost/error`。
+- 不在 5562 对外响应中暴露控制器 token、Agent token、内部堆栈或完整活动 request_id。
+
+### 18.7 整体切换顺序（P2，另约维护窗口）
+
+1. PaddleOCR 侧确认控制器 P1 DRY_RUN 和 mock 验收完成，提供联调版本与 token 文件。
+2. Aster 部署纯转发 + ensure/touch + health 改造，但先不切生产流量。
+3. 双方确认 5562 旧 acquire/release/containers 已停用，且新 `/health` 返回 §18.6 三个 owner 字段。
+4. Aster/运维在 71 创建 `/etc/paddleocr/takeover.ok`；缺少该文件控制器拒绝接管。
+5. 控制器开启 `ENABLED=1,DRY_RUN=0,TAKEOVER=1`，做单引擎冷启动、VL/v6、长请求与释放验收。
+6. 验收通过前保留旧网关配置和回滚路径；禁止网关与控制器同时持租约/启停。
+
+### 18.8 联调验收与回滚
+
+- 5562 `/layout-parsing`、`/ocr` 冷/热启动均成功，失败时不绕过 ensure。
+- 等待 ensure 或 inflight 非零时不释放；队列全完后 5 秒执行 sleep/release。
+- 195 页及更长任务持续 heartbeat/renew，不被 idle 中断。
+- 控制器或 5562 崩溃、续租失败、中心不可达时 fail-closed；MinerU 切换不抢卡。
+- 回滚：先停/禁用控制器，恢复 Aster 旧租约+containers+路由配置；08 UI 地址不变。
+
+Aster 侧完成后请提供：网关版本、配置 diff（脱敏）、`/health` 示例、ensure/touch 请求日志示例（脱敏）和回滚说明。控制器 P1 未验收前，以上仅用于并行开发，**不得创建 takeover.ok 或执行真实接管**。
+
+### 18.9 联测沟通约定（双方确认）
+
+- 联测期间双方持续监控本文，以本文作为固定沟通入口，不另开相互矛盾的架构口径。
+- 每条记录写明：日期、提出方、现象/问题、证据、答复或待办、责任方、下一步；完成后附版本与验证结果。
+- 文档只放脱敏配置和日志，不写控制器 token、Agent token、密码或完整用户文件。
+- 当前状态：PaddleOCR 侧控制器实现/安全审查中；Aster 可按 §18 并行改造；**P2 真实接管未授权**。
+- 后续联测问答和状态变更追加在本节之后，旧结论若被替代须注明，不删除历史证据。

@@ -1,5 +1,18 @@
 ImageHub
 
+2026-12-12  ocr_gateway 0.4.0 控制器模式（默认关闭，审查后修正）：
+- 配置 OCR_GATEWAY_CONTROLLER_URL 后，5562 纯转发：ensure→touch(start)→转发→10s heartbeat→touch(end)；
+- 控制器模式下只服务已知引擎前缀（/layout-parsing→vl、/ocr→v6）：
+  其余路径一律 404，不再回落旧本地租约/containers；ROUTES 键不对应引擎则拒绝启动；
+- ensure 失败返回 503/504（含控制器 HTTP 504 与网关侧超时），不直连引擎；
+  touch(start) 失败 fail-closed 503，heartbeat 失败写日志；
+- 先等在途 heartbeat 结束再发 touch(end)，避免 end 之后又被登记出幽灵活动；
+- /health 白名单聚合 controller/engines（仅 ok/state/ready），不可达时 engines_state=unknown；
+- 控制器 token 从 /etc/paddleocr/controller.token 读取；仅回环 http（无 userinfo/path/query），
+  不跟随重定向、不写日志；WAIT_S 限 1~9000；
+- 已知差距：08 UI 发往 5562 之前的全局排队数未上报（§18.5）；租约等待/加载状态机由
+  控制器 /health 负责，网关只按约白名单透传；
+- 未配置时保持旧行为（租约+containers）；mock 控制器测试通过；未部署生产、未切换。
 2026-12-12  v0.39.5 TTS 租约释放归属修正：
 - releasing 增加 release_token（id:epoch），只有本次释放的持有者才收尾，
   过期释放不会清掉新释放的保护；

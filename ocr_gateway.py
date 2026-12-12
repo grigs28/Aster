@@ -20,12 +20,13 @@ import ssl
 import sys
 import threading
 import time
+import uuid
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
-GATEWAY_VERSION = "0.3.2"
+GATEWAY_VERSION = "0.4.0"
 
 
 def _env(k, d=""):
@@ -57,6 +58,18 @@ except Exception:
     ROUTES = {}
 if not isinstance(ROUTES, dict):
     ROUTES = {}
+
+# PaddleOCR 侧域控制器（§18 目标契约）：配置后 5562 纯转发 + ensure/touch/health
+CONTROLLER_URL = _env("OCR_GATEWAY_CONTROLLER_URL", "").rstrip("/")
+CONTROLLER_TOKEN_FILE = _env("OCR_GATEWAY_CONTROLLER_TOKEN_FILE",
+                             "/etc/paddleocr/controller.token")
+try:
+    CONTROLLER_WAIT_S = int(_env("OCR_GATEWAY_CONTROLLER_WAIT_S", "180"))
+    _CONTROLLER_WAIT_BAD = False
+except ValueError:
+    # 非法值不在 import 期崩：保留默认，启用控制器时在 main() 明确拒绝启动
+    CONTROLLER_WAIT_S = 180
+    _CONTROLLER_WAIT_BAD = True
 AGENT_URL = _env("IMAGEHUB_AGENT_URL", "http://127.0.0.1:5578").rstrip("/")
 AGENT_TOKEN = _env("IMAGEHUB_AGENT_TOKEN", "")
 AGENT_ENV_FILE = _env("OCR_GATEWAY_AGENT_ENV", "/etc/imagehub/agent.env")
@@ -445,6 +458,85 @@ def _json_error(handler, code, err):
     handler.wfile.write(body)
 
 
+def _controller_url_ok():
+    """只接受纯回环 http 地址：无 userinfo/path/query/fragment。
+
+    控制器 URL 来自 root 环境变量，仍按不可信输入校验：一旦拼出
+    userinfo 或 path，urllib 会把凭据发出或把请求打到错误目标。
+    """
+    try:
+        u = urlsplit(CONTROLLER_URL)
+        port = u.port
+    except Exception:
+        return False
+    host = (u.hostname or "").lower()
+    if u.scheme != "http" or host not in ("127.0.0.1", "::1") or not port:
+        return False
+    if u.username or u.password or u.query or u.fragment:
+        return False
+    if u.path not in ("", "/"):
+        return False
+    want = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+    return u.netloc.lower() == want
+
+
+def _controller_token():
+    try:
+        with open(CONTROLLER_TOKEN_FILE, "r", encoding="utf-8") as f:
+            return f.read().strip()
+    except (OSError, UnicodeError, ValueError):
+        return ""
+
+
+def _controller_call(method, path, payload=None, timeout=10, need_token=True):
+    if not CONTROLLER_URL or not _controller_url_ok():
+        return {"ok": False, "error": "controller_not_configured"}
+    headers = {"Content-Type": "application/json",
+               "Accept": "application/json"}
+    if need_token:
+        tok = _controller_token()
+        if not tok:
+            return {"ok": False, "error": "controller_token_missing"}
+        headers["X-Controller-Token"] = tok
+    data = json.dumps(payload).encode() if payload is not None else None
+    req = urllib.request.Request(CONTROLLER_URL + path, data=data,
+                                 method=method, headers=headers)
+    opener = urllib.request.build_opener(_NoRedirect)
+    try:
+        with opener.open(req, timeout=max(1.0, float(timeout))) as r:
+            raw = r.read(1024 * 1024)
+        try:
+            d = json.loads(raw.decode("utf-8"))
+        except Exception:
+            return {"ok": False, "error": "controller_bad_response"}
+        return d if isinstance(d, dict) else {"ok": False,
+                                              "error": "controller_bad_response"}
+    except urllib.error.HTTPError as e:
+        try:
+            err = str(json.loads(e.read(65536).decode()).get("error") or "")
+        except Exception:
+            err = ""
+        return {"ok": False, "error": err or f"http_{e.code}",
+                "http": int(e.code)}
+    except (TimeoutError, socket.timeout):
+        # 网关侧等待超时（ensure 等待中控制器没在预算内返回）
+        return {"ok": False, "error": "timeout"}
+    except urllib.error.URLError as e:
+        if isinstance(getattr(e, "reason", None), (TimeoutError, socket.timeout)):
+            return {"ok": False, "error": "timeout"}
+        return {"ok": False, "error": "controller_unreachable"}
+    except Exception:
+        return {"ok": False, "error": "controller_unreachable"}
+
+
+def _engine_for(path):
+    if path.startswith("/layout-parsing"):
+        return "vl"
+    if path.startswith("/ocr"):
+        return "v6"
+    return ""
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "AsterOcrGateway/" + GATEWAY_VERSION
@@ -507,17 +599,67 @@ class Handler(BaseHTTPRequestHandler):
             # 用规范化路径转发，保证“门控看到的路径”与上游执行的是同一个
             self.path = norm + self.path[len(raw):]
         if norm == "/health":
-            body = json.dumps({"ok": True, "gateway": GATEWAY_VERSION,
-                               "domain": DOMAIN,
-                               "lease": bool(_lease["id"]),
-                               "serving": _serving,
-                               "stats": dict(_stats)}).encode()
+            if CONTROLLER_URL:
+                ch = _controller_call("GET", "/health", timeout=5,
+                                      need_token=False)
+                # 白名单聚合：只透出 §18.6 约定的状态字段，不夹带控制器的
+                # 活动 request_id、内部堆栈或任何 token。
+                ctrl = {}
+                ctrl["ok"] = bool(ch.get("ok"))
+                if isinstance(ch.get("state"), str):
+                    ctrl["state"] = ch["state"][:64]
+                if not ctrl["ok"]:
+                    ctrl["error"] = str(ch.get("error")
+                                        or "controller_unreachable")[:64]
+                engines = {}
+                raw_eng = ch.get("engines")
+                known = isinstance(raw_eng, dict)
+                if known:
+                    for name, v in raw_eng.items():
+                        if not isinstance(v, dict):
+                            continue
+                        e = {}
+                        if isinstance(v.get("ready"), bool):
+                            e["ready"] = v["ready"]
+                        if isinstance(v.get("state"), str):
+                            e["state"] = v["state"][:64]
+                        engines[str(name)[:32]] = e
+                body = json.dumps({
+                    "ok": True, "gateway": GATEWAY_VERSION, "domain": DOMAIN,
+                    "lifecycle_owner": "paddleocr-controller",
+                    "lease_management": False, "container_management": False,
+                    "controller": ctrl,
+                    "engines": engines,
+                    # 控制器不可达时 engines 为空，必须与“控制器真的没有引擎”区分
+                    "engines_state": "known" if known else "unknown",
+                }).encode()
+            else:
+                body = json.dumps({"ok": True, "gateway": GATEWAY_VERSION,
+                                   "domain": DOMAIN,
+                                   "lease": bool(_lease["id"]),
+                                   "serving": _serving,
+                                   "stats": dict(_stats)}).encode()
             self.send_response(200)
             self.send_header("Content-Type",
                              "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+            return
+        if CONTROLLER_URL:
+            # §18 目标形态：5562 纯转发，租约/启停由 PaddleOCR 域控制器负责。
+            # 只服务已知引擎前缀；其余路径（含旧 _gated/Web UI 兜底）一律
+            # fail-closed，不给“绕过 ensure 或本地租约/容器”留任何入口。
+            engine = _engine_for(norm)
+            if not engine:
+                self._fail(404, "not_found")
+                return
+            cfg = _route_cfg(norm)
+            if cfg is None:
+                # 已知引擎但没配转发目标 = 配置缺口，不猜上游
+                self._fail(503, "engine_route_missing")
+                return
+            self._serve_controller(cfg, engine)
             return
         cfg = _route_cfg(norm)
         if cfg is not None:
@@ -535,6 +677,53 @@ class Handler(BaseHTTPRequestHandler):
             self._serve_cluster(None)
             return
         self._forward(None)
+
+    def _serve_controller(self, cfg, engine):
+        rid = uuid.uuid4().hex
+        r = _controller_call(
+            "POST", "/ensure",
+            {"engine": engine, "request_id": rid, "wait_s": CONTROLLER_WAIT_S},
+            timeout=min(CONTROLLER_WAIT_S + 30, 9300))
+        if not r.get("ok"):
+            err = str(r.get("error") or "engine_unavailable")
+            # 中心/控制器侧 504（lease_wait_timeout/engine_load_timeout）与
+            # 网关侧等待超时都算“等太久”，其它一律 503。
+            code = 504 if (r.get("http") == 504 or "timeout" in err) else 503
+            self._fail(code, err)
+            return
+        t = _controller_call("POST", "/touch",
+                             {"request_id": rid, "engine": engine,
+                              "phase": "start"}, timeout=5)
+        if not t.get("ok"):
+            # 活动没登记成功：控制器可能在 5 秒倒计时后停引擎/放卡，
+            # 不能继续转发（否则等于绕过 ensure 的保活）。
+            self._fail(503, str(t.get("error") or "touch_failed"))
+            return
+        stop = threading.Event()
+
+        def _hb():
+            while not stop.wait(10):
+                h = _controller_call("POST", "/touch",
+                                     {"request_id": rid, "engine": engine,
+                                      "phase": "heartbeat"}, timeout=5)
+                if not h.get("ok"):
+                    # 不中断在途请求（控制器可能瞬时抖动），但必须留痕
+                    print(f"controller heartbeat failed engine={engine} "
+                          f"request={rid[:8]} "
+                          f"err={h.get('error') or 'unknown'}", flush=True)
+
+        hb = threading.Thread(target=_hb, daemon=True, name="ocr-touch-hb")
+        hb.start()
+        try:
+            self._forward(cfg.get("upstream"))
+        finally:
+            stop.set()
+            # 等在途 heartbeat 结束后再发 end，保证 end 是最后一次 touch；
+            # 否则落后的 heartbeat 会在 end 之后重新登记出“幽灵活动”。
+            hb.join(timeout=6)
+            _controller_call("POST", "/touch",
+                             {"request_id": rid, "engine": engine,
+                              "phase": "end"}, timeout=5)
 
     def _serve_cluster(self, cfg=None):
         try:
@@ -663,7 +852,7 @@ def main():
         print(f"拒绝启动：上游必须是 http 地址，当前 {UPSTREAM!r}", flush=True)
         sys.exit(2)
     _load_agent_token()
-    if MODE == "cluster":
+    if MODE == "cluster" and not CONTROLLER_URL:
         if not CENTER or not AGENT_TOKEN:
             print("拒绝启动：cluster 模式需要 IMAGEHUB_CENTER 和 Agent 令牌",
                   flush=True)
@@ -671,6 +860,20 @@ def main():
     if MODE not in ("local", "cluster"):
         print(f"拒绝启动：未知模式 {MODE!r}", flush=True)
         sys.exit(2)
+    if CONTROLLER_URL and not _controller_url_ok():
+        print(f"拒绝启动：OCR_GATEWAY_CONTROLLER_URL 必须是回环 http 地址，"
+              f"当前 {CONTROLLER_URL!r}", flush=True)
+        sys.exit(2)
+    if CONTROLLER_URL:
+        if _CONTROLLER_WAIT_BAD or not 1 <= CONTROLLER_WAIT_S <= 9000:
+            print("拒绝启动：OCR_GATEWAY_CONTROLLER_WAIT_S 必须是 1~9000 的整数",
+                  flush=True)
+            sys.exit(2)
+        for key in ROUTES:
+            if not _engine_for(key.rstrip("/") or "/"):
+                print(f"拒绝启动：控制器模式下路由 {key!r} 不对应引擎，"
+                      f"只允许 /layout-parsing（vl）与 /ocr（v6）", flush=True)
+                sys.exit(2)
     for key, cfg in ROUTES.items():
         if not isinstance(cfg, dict) or not _loopback_http_url(
                 str(cfg.get("upstream") or "")):
