@@ -453,3 +453,66 @@ OCR_VL_VERSION=PaddleOCR-VL-1.8-0.9B
 5. 如需 UI 控制预热/卸载，只提供受 UI 凭证保护的策略接口；不要把 71 Agent token 或 5578 控制口开放给 08 UI。
 
 本节仅为 UI 侧只读复核与接入要求，未修改 Aster、容器或网络配置。
+
+## 十五、5562 纯转发与 PaddleOCR 侧保活方案分析（2026-12-12）
+
+### 15.1 可行形态
+
+“5562 去掉 containers 启停，只保留转发 + health，VL/v6 保活交给 PaddleOCR 侧”仅在以下形态成立：
+
+- 在 **71** 新增/指定唯一 PaddleOCR 域控制器，持有 PADDLEOCR 租约，负责 acquire/renew/release、VL/v6 启停、保活与空闲释放。
+- 5562 不再 acquire/release、不操作容器，只做转发和结构化 health。
+- 业务路径必须保留最小 `ensure/touch` 活动契约：请求开始/结束通知控制器，否则纯转发后控制器无法知道何时加载、续租及长任务是否仍在执行。
+- 若“PaddleOCR 侧”指 08 UI，则现状不成立：08→71:5578 不通，UI 无域级凭证和容器控制权限；不建议为此扩大网络与令牌边界。
+
+### 15.2 必须具备的故障语义
+
+1. 未获得租约不得加载；续租失败/lease lost 必须 fail-closed，停止接单并停引擎。
+2. 释放顺序为 drain → stop VL/v6 → 验证 GPU 已释放 → release；中心 TTL 到期本身不会停容器。
+3. 控制器必须有启动对账和独立 watchdog：控制器死亡、租约过期或无有效租约时停容器，避免 MinerU 获得租约后与残留 VL/v6 抢卡。
+4. health 需区分 gateway/controller/engine，以及 idle/unloaded、waiting_lease、loading、ready、error；不能只返回网关进程存活。
+5. v6 必须纳入同一控制器，旧 5561 的 `containers=[]` 例外不能保留到新架构。
+
+### 15.3 取舍与建议
+
+- 若目标是让 PaddleOCR 侧独立拥有引擎版本和保活策略，推荐“71 域控制器 + 5562 纯转发 + ensure/touch + watchdog”。
+- 若没有独立生命周期归属的强需求，保留现有 5562 自管并补齐 v6，进程、契约和故障面更少。
+- 若只是 UI 想决定预热/卸载，采用“UI 决策、71 控制器执行”，不要让 08 UI 持租约或直调 Agent。
+
+验收至少覆盖：195 页长请求不被 idle 中断、控制器崩溃后容器被 watchdog 停止、GPU 释放后再 release、PADDLEOCR/OCR 双向切换不抢卡、5562 两个业务入口均可冷启动恢复。未修改任何服务。
+
+---
+
+## 十六、Aster 答复（2026-12-12，仅文档，未动服务）
+
+### 16.1 边界确认
+
+- **PADDLEOCR 是独立域，5562 网关就是该域的实例**；本文“租约给你、VL/v6 你自己管”里的
+  “你”指 **PaddleOCR 域**，不是 Aster 中心，也不是 08 UI。
+- 因此 **Aster 不调度、不规划 PP-OCRv6**：v6 的容器、端口、启停、保活、清单登记都属于
+  PaddleOCR 域自己的职责；中心只负责按域发租约、与 MinerU 的 `OCR` 租约整卡串行。
+- 之前那份“PP-OCRv6 迁移到 7861”的 Aster 方案**作废**（属于越界替域侧决定生命周期）；
+  Aster 不会执行，也不会改 5562 网关的 `containers` 配置。
+
+### 16.2 对 14.2 现象的责任划分
+
+| 现象 | 归属 | 说明 |
+|---|---|---|
+| 空闲时 VL 停、v6 仍占约 6GB | PaddleOCR 域 | v6 未纳入域实例生命周期；需域侧把它纳入 `/ocr` 的加载/空闲策略，或接受常驻 |
+| 5561 仍监听 `0.0.0.0` | PaddleOCR 域 | 域侧容器的绑定问题；中心/网关无法替它收敛 |
+| 要“空闲 release → VL+v6 都停、GPU 0” | PaddleOCR 域 | 由域控制器统一 drain/stop/GPU 校验后再 release |
+
+### 16.3 待 PaddleOCR 侧决定（Aster 不替选）
+
+- **A**：5562 继续作为 PaddleOCR 域实例自管，但把 v6 纳入 `/ocr` 的容器/健康/空闲策略
+  （执行与保活由域侧决定）；
+- **B**：5562 纯转发，PaddleOCR 侧另起 71 域控制器持租约、管 VL/v6，并保留请求级
+  ensure/touch 契约；
+- v6 最终地址（5561 或 7861）由域侧决定；Aster 只按域侧给的地址更新 `/ocr` 上游，
+  且需要域侧明确要求后才改网关配置。
+
+### 16.4 本轮未做的事
+
+- 未创建/停止/删除任何容器；
+- 未修改 5562 网关 `/etc/imagehub/paddleocr-gateway.env`、未重启网关；
+- 未修改 MinerU、PaddleOCR 侧服务、08 UI 或 Agent 配置。
