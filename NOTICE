@@ -1,5 +1,54 @@
 ImageHub
 
+2026-12-13  v0.39.59 中心转发网页会话到节点视频接口：
+- 修复网页登录用户在中心提交 `/api/video/generations` 返回 401「需要登录或
+  API Key」：中心 `_center_forward` 鉴权通过后仍按既有逻辑剥离 Cookie，节点
+  `_node_gate` 只校验 `X-Node-Token`，不恢复网页 session，导致节点侧
+  `_api_authed` 判定未登录；Tela/Raylight/K6 三条视频路径同受影响，与模型无关；
+  该转发身份机制覆盖全部转发域（IMG/VID/TTS/ASR 等），不只视频；
+- 视频库历史文件 `/video/<file>` 同时加入中心转发前缀、域路由（VID）与节点
+  白名单，浏览器历史播放经中心签名转发到节点 `serve_video`；任务
+  `/api/video/jobs/<id>/content` 路径保持不变；
+- 身份不采用自描述头：中心仅在已有网页 `request.session["user"]` 时生成
+  Base64URL JSON payload（字段限 `id/username/display_name/is_admin`，
+  dict/list 字段跳过、`is_admin` 仅在布尔 `True` 时为真，另含 60s `exp`
+  与一次性 `nonce`），并附独立 `X-Imagehub-User-Signature`
+  （HMAC-SHA256 hex）；签名密钥使用中心与节点共用的专用环境变量
+  `IMAGEHUB_IDENTITY_KEY`（部署时生成配置，代码/文档/Git 不保存密钥值），
+  不复用随请求发送的 Agent Token / `NODE_TOKEN`；密钥缺失时网页身份转发
+  fail-closed，不签名/不验签，Bearer 与 body API Key 不受影响；center/node
+  启动时未配置该变量或长度不足 32 会记录 warning（部署使用高熵随机值）；
+  转发前同时剥离客户端自带的 payload 与签名两个同名头，匿名/仅 API Key 不注入；
+- 模型子进程不继承身份密钥：`app.py` 的 `_tts_start`/`start_service` 以及
+  `tts_multi/gateway.py`/`asr_multi/gateway.py` 的 `_start` 在
+  `os.environ.copy()` 后剥离 `IMAGEHUB_IDENTITY_KEY`，其它环境参数
+  （如 `CUDA_VISIBLE_DEVICES`）保持不变；签名/验签只在 BFF；
+- 节点 `_node_gate` 先校验 `X-Node-Token`，再用 `IMAGEHUB_IDENTITY_KEY`
+  验签（`compare_digest`），payload/签名先做严格字符集校验；`exp` 必须是 int
+  且限制在过去 5s ~ 未来 65s（字符串/布尔/过期/远未来拒绝）；nonce 按
+  principal 分桶（每用户 1000）+ 全局硬上限 10000，先清过期项，重复拒绝；
+  单用户满只拒绝该用户，全局满 fail-closed，绝不淘汰存活 nonce（避免重放绕过）；
+  身份只写入 `request.scope["forwarded_user"]`（仅本请求有效），不再写
+  session，避免 SessionMiddleware 把身份签成可跨实例重放的 Cookie；
+  `_api_authed`/`_is_admin`/`_request_identity`/`_gw_caller` 统一经
+  `_request_user` 读取 session 或 forwarded_user；
+- 错签名/过期/nonce 重放/坏 base64/坏 JSON/缺字段一律忽略，不抛 500，端点回到
+  401；无身份头、无 session、Bearer/API Key 的既有行为保持不变；
+- 前端视频播放/下载始终使用已转发且鉴权的
+  `/api/video/jobs/{id}/content`，不再优先节点本地 `j.url`，避免中心本地
+  无节点文件时播放 401/404；新增 `tests/test_video_playback_ui.py`，用 Node
+  `vm` 执行真实 `vidWatch` 验证播放与下载地址；
+- 测试：`tests/test_video_forward_auth.py` 扩到 42 项，覆盖中心签名注入与双头
+  剥离、真实 API Key + 伪造身份头的端到端剥离、节点真实
+  `/api/video/generations` 的无签名/错签名/过期/nonce 重放拒绝、无 Set-Cookie、
+  Agent Token 与 Node Token 相同也不能替代专用密钥、专用密钥缺失 fail-closed、
+  严格 base64/签名形态校验、exp 类型与时间窗口、nonce 单用户满/全局满/
+  其他用户不受影响且不淘汰存活项、`/video/<file>` 中心转发与节点鉴权、
+  坏输入不 500、身份字段/is_admin/owner 保留，以及 Bearer 与 body apikey
+  路径不回归；
+  新增 `tests/test_identity_key_isolation.py`（4 项），用 fake Popen 捕获
+  两处 app 启动点与 TTS/ASR 网关的 env，断言不含 `IMAGEHUB_IDENTITY_KEY`
+  且 `CUDA_VISIBLE_DEVICES` 等原参数保留。
 2026-12-13  v0.39.58 drain 运维入口与过期 active 恢复收尾：
 - Web 管理页服务器卡按 `servers[].drain` 显示「drain / 解除 drain」：进入仍走
   `POST /api/servers/{sid}/drain`，解除复用既有 `PATCH /api/servers/{sid}` 的

@@ -641,6 +641,8 @@ def _start(model, w):
         if free is None or free < info["mem"] + 1024:
             return False
         env = os.environ.copy()
+        # 身份签名密钥只留在 BFF，不能传给 ASR worker
+        env.pop("IMAGEHUB_IDENTITY_KEY", None)
         env["CUDA_VISIBLE_DEVICES"] = ",".join(str(g) for g in w["gpus"])
         env["ASR_MODEL_NAME"] = model
         env["ASR_MODEL_DIR"] = info["model_dir"]

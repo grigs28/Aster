@@ -6336,7 +6336,8 @@ function vidWatch(model, id){
         const elapsed = j.created ? (Date.now() / 1000 - Number(j.created)) : 0;
         if(j.status === "completed"){
           clearInterval(timer);
-          const src = (j.url || `/api/video/jobs/${id}/content`) + "?t=" + Date.now();
+          // 始终走已转发且鉴权的任务内容接口：中心本地可能没有节点文件
+          const src = `/api/video/jobs/${id}/content?t=` + Date.now();
           const v = document.getElementById("vidplay-" + model);
           if(v){ v.src = src; v.style.display = "block"; }
           const w = document.getElementById("vidwait-" + model);
@@ -6352,7 +6353,7 @@ function vidWatch(model, id){
           if(j.duration) tail.push("耗时 " + j.duration + "s");
           vidFoot(model, `<span>${esc(bits.join(" · "))}</span><span>${esc(tail.join(" · "))}</span>`);
           const dl = document.getElementById("viddl-" + model);
-          if(dl) dl.href = j.url || src;
+          if(dl) dl.href = src;
           const acts = document.getElementById("vidacts-" + model);
           if(acts) acts.style.display = "flex";
           resolve(true);

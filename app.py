@@ -60,7 +60,7 @@ from starlette.concurrency import run_in_threadpool
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.39.58"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.39.59"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-13"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -959,6 +959,17 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 _AGENT_OPENER = urllib.request.build_opener(_NoRedirect)
 
 NODE_TOKEN = os.environ.get("IMAGEHUB_NODE_TOKEN", "").strip()
+# 中心 ↔ 节点网页身份签名专用密钥：两端共用，不随任何请求发送。
+# 未配置时网页身份转发 fail-closed（不签名/不验签），API Key/Bearer 不受影响。
+IDENTITY_KEY = os.environ.get("IMAGEHUB_IDENTITY_KEY", "").strip()
+if APP_ROLE in ("center", "node"):
+    if not IDENTITY_KEY:
+        logger.warning(
+            "IMAGEHUB_IDENTITY_KEY 未配置：网页身份转发将 fail-closed"
+            "（Bearer/API Key 不受影响）")
+    elif len(IDENTITY_KEY) < 32:
+        logger.warning(
+            "IMAGEHUB_IDENTITY_KEY 长度不足 32，建议部署时使用高熵随机值")
 if APP_ROLE not in ("standalone", "center", "node"):
     raise RuntimeError(f"未知 IMAGEHUB_ROLE: {APP_ROLE}")
 if APP_ROLE == "node":
@@ -976,6 +987,7 @@ _FORWARD_PREFIXES = (
     "/v1/", "/api/compare", "/api/edit", "/api/design/", "/api/video/",
     "/api/tts/", "/api/asr/", "/api/status", "/api/models", "/api/queue",
     "/api/gpu", "/api/history", "/api/jobs/", "/image/", "/thumb/",
+    "/video/",
 )
 
 app = FastAPI(title="Aster")
@@ -989,6 +1001,7 @@ _FORWARD_DOMAIN_RULES = (
     ("/api/tts/", "TTS"),
     ("/api/asr/", "ASR"),
     ("/api/video/", "VID"),
+    ("/video/", "VID"),
     ("/api/design/", "IMG"),
     ("/v1/design/", "IMG"),
     ("/v1/images/", "IMG"),
@@ -1099,12 +1112,164 @@ _NODE_ALLOW_EXACT = ("/api/status", "/api/models", "/api/queue", "/api/gpu",
                      "/api/internal/preload")
 _NODE_ALLOW_PREFIX = ("/v1/", "/api/design/", "/api/video/", "/api/tts/",
                       "/api/asr/", "/api/history", "/api/jobs/", "/image/",
-                      "/thumb/", "/api/internal/video/")
+                      "/thumb/", "/video/", "/api/internal/video/")
 
 
 def _node_allowed(path):
     return (path in _NODE_ALLOW_EXACT
             or any(path.startswith(p) for p in _NODE_ALLOW_PREFIX))
+
+
+# 中心 → 节点：网页会话身份 payload（Base64URL JSON）+ 独立 HMAC-SHA256 签名。
+# 密钥使用中心与节点共用的专用环境变量 IMAGEHUB_IDENTITY_KEY，不复用
+# 随请求发送的 Agent Token / NODE_TOKEN；缺失时两端 fail-closed。
+# 节点只有在 X-Node-Token 校验通过、且签名/过期/一次性 nonce 全部通过后，
+# 才把身份写入 request.scope["forwarded_user"]（仅本请求有效，不写 session）。
+FORWARD_USER_HEADER = "X-Imagehub-User"
+FORWARD_SIG_HEADER = "X-Imagehub-User-Signature"
+_FORWARD_USER_FIELDS = ("id", "username", "display_name")
+_FORWARD_USER_STR_MAX = 200
+_FORWARD_USER_B64_MAX = 4096
+_FORWARD_USER_TTL = 60          # 秒；中心签发到节点验签的最大有效期
+_FORWARD_EXP_SKEW = 5           # 秒；允许的时钟偏差（过去 5s / 未来 65s）
+_FORWARD_SIG_LEN = 64           # HMAC-SHA256 hex
+_FORWARD_NONCE_USER_MAX = 1000      # 每 principal（id/username）独立上限
+_FORWARD_NONCE_GLOBAL_MAX = 10000   # 全局硬上限；满则 fail-closed
+_FORWARD_NONCES = {}                # nonce -> exp（全局去重）
+_FORWARD_NONCES_BY_USER = {}        # principal -> {nonce: exp}
+_FORWARD_NONCE_LOCK = threading.Lock()
+
+
+def _forward_sign(payload, key):
+    """对身份 payload 字符串做 HMAC-SHA256，返回 hex。"""
+    return hmac.new(str(key).encode("utf-8"), payload.encode("ascii"),
+                    hashlib.sha256).hexdigest()
+
+
+def _forward_nonce_accept(nonce, exp, principal):
+    """一次性 nonce：按 principal 分桶 + 全局硬上限，绝不淘汰存活 nonce。
+
+    - 重复 nonce 直接拒绝；
+    - 每次先清理过期项（保留 exp 后 5s 时钟偏差内的项，避免提前放行重放）；
+    - 单用户满只拒绝该用户；全局满则 fail-closed 拒绝新请求；
+    - 任何情况下都不淘汰仍存活的 nonce，避免重放绕过。
+    """
+    now = time.time()
+    with _FORWARD_NONCE_LOCK:
+        if nonce in _FORWARD_NONCES:
+            return False
+        expire_before = now - _FORWARD_EXP_SKEW
+        for p in list(_FORWARD_NONCES_BY_USER):
+            bucket = _FORWARD_NONCES_BY_USER[p]
+            for n in [n for n, e in bucket.items() if e < expire_before]:
+                bucket.pop(n, None)
+                _FORWARD_NONCES.pop(n, None)
+            if not bucket:
+                _FORWARD_NONCES_BY_USER.pop(p, None)
+        bucket = _FORWARD_NONCES_BY_USER.get(principal) or {}
+        if len(bucket) >= _FORWARD_NONCE_USER_MAX:
+            return False
+        if len(_FORWARD_NONCES) >= _FORWARD_NONCE_GLOBAL_MAX:
+            return False
+        if not _FORWARD_NONCES_BY_USER.get(principal):
+            _FORWARD_NONCES_BY_USER[principal] = bucket
+        bucket[nonce] = exp
+        _FORWARD_NONCES[nonce] = exp
+        return True
+
+
+def _encode_forward_user(user, key):
+    """生成 (payload, signature)；无密钥或无有效身份返回空串。"""
+    if not key or not isinstance(user, dict):
+        return "", ""
+    out = {}
+    for k in _FORWARD_USER_FIELDS:
+        v = user.get(k)
+        if v is None or isinstance(v, (dict, list)):
+            continue
+        s = str(v).strip()[:_FORWARD_USER_STR_MAX]
+        if s:
+            out[k] = s
+    if not out.get("id") and not out.get("username"):
+        return "", ""
+    out["is_admin"] = user.get("is_admin") is True
+    out["exp"] = int(time.time()) + _FORWARD_USER_TTL
+    out["nonce"] = secrets.token_urlsafe(16)
+    raw = json.dumps(out, ensure_ascii=False,
+                     separators=(",", ":")).encode("utf-8")
+    payload = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+    return payload, _forward_sign(payload, key)
+
+
+def _decode_forward_user(raw, signature, key):
+    """校验签名/过期/重放后返回身份；任何失败返回 None，不抛异常。"""
+    try:
+        if not key or not raw or not signature:
+            return None
+        payload = str(raw).strip()
+        sig = str(signature).strip()
+        if not payload or len(payload) > _FORWARD_USER_B64_MAX:
+            return None
+        # 严格字符集校验：即使有 HMAC，也先拒绝非法 base64/签名形态
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", payload):
+            return None
+        if len(sig) != _FORWARD_SIG_LEN or not re.fullmatch(r"[0-9a-f]+", sig):
+            return None
+        if not hmac.compare_digest(_forward_sign(payload, key), sig):
+            return None
+        pad = "=" * (-len(payload) % 4)
+        raw_bytes = base64.b64decode(payload + pad, altchars=b"-_",
+                                     validate=True)
+        obj = json.loads(raw_bytes.decode("utf-8"))
+    except Exception:
+        return None
+    if not isinstance(obj, dict):
+        return None
+    raw_exp = obj.get("exp")
+    # exp 必须是 int（拒绝 bool/字符串），并限制在过去 5s ~ 未来 65s
+    if isinstance(raw_exp, bool) or not isinstance(raw_exp, int):
+        return None
+    now = int(time.time())
+    if (raw_exp < now - _FORWARD_EXP_SKEW
+            or raw_exp > now + _FORWARD_USER_TTL + _FORWARD_EXP_SKEW):
+        return None
+    exp = raw_exp
+    nonce = obj.get("nonce")
+    if not isinstance(nonce, str) or not (8 <= len(nonce) <= 128):
+        return None
+    out = {}
+    for k in _FORWARD_USER_FIELDS:
+        v = obj.get(k)
+        if v is None or isinstance(v, (dict, list)):
+            continue
+        s = str(v).strip()[:_FORWARD_USER_STR_MAX]
+        if s:
+            out[k] = s
+    if not out.get("id") and not out.get("username"):
+        return None
+    out["is_admin"] = obj.get("is_admin") is True
+    principal = (("id:" + out["id"]) if out.get("id")
+                 else ("user:" + out["username"]))
+    if not _forward_nonce_accept(nonce, exp, principal):
+        return None
+    return out
+
+
+def _request_user(request):
+    """统一身份读取：节点转发身份（仅本请求）优先，其次网页 session。"""
+    if request is None:
+        return {}
+    forwarded = request.scope.get("forwarded_user")
+    if isinstance(forwarded, dict) and forwarded:
+        return forwarded
+    try:
+        sess = request.session or {}
+    except Exception:
+        sess = {}
+    if not isinstance(sess, dict):
+        return {}
+    u = sess.get("user") or {}
+    return u if isinstance(u, dict) else {}
 
 
 @app.middleware("http")
@@ -1115,6 +1280,14 @@ async def _node_gate(request: Request, call_next):
         got = (request.headers.get("x-node-token") or "").strip()
         if not hmac.compare_digest(got, NODE_TOKEN):
             return JSONResponse({"error": "unauthorized"}, status_code=401)
+        # 先验 X-Node-Token，再验身份 payload 的 HMAC/过期/nonce；
+        # 身份只放 request.scope，绝不写 session，避免签出可重放 Cookie。
+        forwarded = _decode_forward_user(
+            request.headers.get(FORWARD_USER_HEADER),
+            request.headers.get(FORWARD_SIG_HEADER),
+            IDENTITY_KEY)
+        if forwarded:
+            request.scope["forwarded_user"] = forwarded
     path = request.url.path
     if not _node_allowed(path):
         return JSONResponse({"error": "not found"}, status_code=404)
@@ -1145,10 +1318,20 @@ async def _center_forward(request: Request, call_next):
         target, token = DOMAIN_URL, DOMAIN_TOKEN
     headers = {}
     for k, v in request.headers.items():
+        # 身份 payload/签名只允许中心生成：先剥离客户端自带同名头，防止伪造
         if k.lower() in ("host", "content-length", "connection",
-                         "x-agent-token", "cookie"):
+                         "x-agent-token", "cookie",
+                         FORWARD_USER_HEADER.lower(),
+                         FORWARD_SIG_HEADER.lower()):
             continue
         headers[k] = v
+    sess_user = request.session.get("user") or {}
+    # 专用身份密钥缺失时不注入身份（fail-closed）；Agent/Node Token 不能替代
+    ident, ident_sig = (_encode_forward_user(sess_user, IDENTITY_KEY)
+                        if sess_user and IDENTITY_KEY else ("", ""))
+    if ident:
+        headers[FORWARD_USER_HEADER] = ident
+        headers[FORWARD_SIG_HEADER] = ident_sig
     if token:
         headers["X-Agent-Token"] = token
     url = target + path
@@ -2025,6 +2208,8 @@ def _tts_start(timeout=300):
             if proc and proc.poll() is None:
                 continue
             env = os.environ.copy()
+            # 身份签名密钥只留在 BFF，不能传给模型子进程
+            env.pop("IMAGEHUB_IDENTITY_KEY", None)
             env.update({
                 "CUDA_VISIBLE_DEVICES": str(w["gpu"]),
                 "PYTHONPATH": BASE_DIR,
@@ -2715,6 +2900,8 @@ def start_service(svc_key, timeout=600):
             return True
     env = os.environ.copy()
     env.update({k: str(v) for k, v in svc.get("env", {}).items()})
+    # 身份签名密钥只留在 BFF，不能传给模型子进程（也防止 svc env 重新带入）
+    env.pop("IMAGEHUB_IDENTITY_KEY", None)
     _img_gpus = (_settings.get("img_models", {}).get(svc_key) or {}).get("gpus")
     if svc_key in ("k6", "k6b", "k6c", "k6d"):
         # k6 多实例：按 k6 的 gpus 顺序绑定到各实例（每卡一个进程）
@@ -3586,7 +3773,7 @@ def _api_authed(apikey, request=None):
         ok, _ = _key_valid(apikey)
         return ok
     if request is not None:
-        if request.session.get("user") or {}:
+        if _request_user(request):
             return True
         if _api_key_user(request):
             return True
@@ -3641,7 +3828,7 @@ def _is_admin(request):
     u = _api_key_user(request)
     if u and u.get("is_admin"):
         return True
-    sess = request.session.get("user") or {}
+    sess = _request_user(request)
     return bool(sess.get("is_admin"))
 
 
@@ -4612,7 +4799,7 @@ def _request_identity(request, apikey=None):
     if request is not None and _api_key_user(request):
         auth = request.headers.get("authorization") or ""
         return "key:" + _hash_key(auth[7:].strip())
-    u = (request.session.get("user") or {}) if request is not None else {}
+    u = _request_user(request) if request is not None else {}
     return "user:" + str(u.get("id") or u.get("username") or "anonymous")
 
 
@@ -9941,7 +10128,8 @@ def _gw_caller(request):
     u = _api_key_user(request)
     if u:
         return u
-    sess = request.session.get("user") or {}
+    # 统一身份：网页 session 或节点转发身份（全部转发域）
+    sess = _request_user(request)
     if sess:
         return {"name": sess.get("username") or sess.get("name") or "session",
                 "role": "admin" if sess.get("is_admin") else "user"}

@@ -941,6 +941,8 @@ def _start(model, w):
         if p is not None:
             return _proc_reusable_locked(key, w)
         env = os.environ.copy()
+        # 身份签名密钥只留在 BFF，不能传给 TTS worker
+        env.pop("IMAGEHUB_IDENTITY_KEY", None)
         env["CUDA_VISIBLE_DEVICES"] = ",".join(str(g) for g in w["gpus"])
         log = open(f"/tmp/tts_{model}_{w['port']}.log", "ab")
         extra = [str(x) for x in info.get("args", [])]
