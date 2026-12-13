@@ -60,7 +60,7 @@ from starlette.concurrency import run_in_threadpool
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.39.53"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.39.54"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-12"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -6355,8 +6355,9 @@ def _cluster_acquire(server_id, domain, gpus, workers, mem, ttl_s, wait_s):
                     and l["state"] == "active"):
                 if gpus <= l["gpus"]:
                     return l
-                if gpus <= (set(_cluster_free_gpus(server_id)) | l["gpus"]):
-                    l["gpus"] = gpus
+                expanded = l["gpus"] | gpus
+                if expanded <= (set(_cluster_free_gpus(server_id)) | l["gpus"]):
+                    l["gpus"] = expanded
                     l["workers"] = max(int(workers or 0), l["workers"])
                     l["mem_budget_mb"] = max(int(mem or 0), l["mem_budget_mb"])
                     l["expires_at"] = (time.time() + ttl_s) if ttl_s else 0.0
