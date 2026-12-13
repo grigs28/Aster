@@ -1,11 +1,13 @@
-"""中心租约账本测试（Task 1 / 0.39.54）。
+"""中心租约账本测试（Task 1 / 0.39.54；Task 2 / 0.39.55）。
 
 中心只做 GPU 账本：同域扩容时，租约 GPU 集必须是「旧租约卡 ∪ 新申请卡」，
 旧卡不能被新申请替换掉；不同服务器相同 GPU 编号互不影响。
 使用真实 ``_cluster_acquire``，仅 mock GPU 探测与落库。
 """
+import json
 import os
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -94,6 +96,107 @@ class ClusterLeaseExpandTests(unittest.TestCase):
         expanded = self._acquire("srv-a", "IMG", [1])
         self.assertEqual(expanded["gpus"], {0, 1})
         self.assertEqual(self._active("IMG", "local")[0]["gpus"], {0})
+
+
+class ClusterEpochRestoreTests(unittest.TestCase):
+    """0.39.55: epoch 必须从全部历史租约恢复最大值（Task 2）。
+
+    使用临时 SQLite 和真实 ``_cluster_ensure``；仅 mock GPU 探测并禁止
+    sweeper 线程真正运行。released / expired 记录只贡献 epoch，不能复活
+    成活动租约；active 且未过期记录仍按原逻辑恢复；每个 server_id 独立。
+    """
+
+    def setUp(self):
+        imagehub._cluster_leases.clear()
+        imagehub._cluster_waiters.clear()
+        imagehub._cluster_epoch.clear()
+        imagehub._cluster_ready = False
+        imagehub._cluster_sweeper = None
+        self._p_managed = mock.patch.object(
+            imagehub, "_cluster_managed", return_value=[0, 1, 2, 3])
+        self._p_managed.start()
+        self._p_sweep = mock.patch.object(
+            imagehub, "_cluster_sweep_loop", return_value=None)
+        self._p_sweep.start()
+        # 先让真实 _cluster_ensure 建表，再清空数据并复位，测试内重新恢复。
+        imagehub._cluster_ensure()
+        conn = imagehub.db()
+        try:
+            conn.execute("DELETE FROM cluster_leases")
+            conn.commit()
+        finally:
+            conn.close()
+        imagehub._cluster_leases.clear()
+        imagehub._cluster_epoch.clear()
+        imagehub._cluster_ready = False
+        imagehub._cluster_sweeper = None
+
+    def tearDown(self):
+        self._p_sweep.stop()
+        self._p_managed.stop()
+        imagehub._cluster_leases.clear()
+        imagehub._cluster_waiters.clear()
+        imagehub._cluster_epoch.clear()
+        imagehub._cluster_ready = False
+        imagehub._cluster_sweeper = None
+
+    def _insert_lease(self, lease_id, server_id, epoch, state,
+                      gpus=(), expires_at=0.0, domain="IMG"):
+        now = time.time()
+        conn = imagehub.db()
+        try:
+            conn.execute(
+                "INSERT INTO cluster_leases(lease_id,server_id,domain,gpus,"
+                "workers,mem_budget_mb,epoch,state,expires_at,created,updated) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                (lease_id, server_id, domain, json.dumps(list(gpus)), 1, 0,
+                 epoch, state, expires_at, now, now))
+            conn.commit()
+        finally:
+            conn.close()
+
+    def test_released_epoch_restored_without_revival(self):
+        """released epoch=7 贡献历史最大值，但不进入活动租约表。"""
+        self._insert_lease("lease-rel", "srv-hist", 7, "released")
+        imagehub._cluster_ensure()
+        self.assertEqual(imagehub._cluster_epoch.get("srv-hist"), 7)
+        self.assertEqual(imagehub._cluster_leases, {})
+
+    def test_expired_active_epoch_restored_without_revival(self):
+        """active 但已过期 epoch=9 只贡献 epoch，不复活为活动租约。"""
+        self._insert_lease("lease-exp", "srv-hist", 9, "active", gpus=(1,),
+                           expires_at=time.time() - 30)
+        imagehub._cluster_ensure()
+        self.assertEqual(imagehub._cluster_epoch.get("srv-hist"), 9)
+        self.assertEqual(imagehub._cluster_leases, {})
+
+    def test_live_active_epoch_restored_with_lease(self):
+        """active 且未过期记录同时恢复 epoch 与活动租约。"""
+        self._insert_lease("lease-live", "srv-hist", 3, "active",
+                           gpus=(0, 1), expires_at=time.time() + 600)
+        imagehub._cluster_ensure()
+        self.assertEqual(imagehub._cluster_epoch.get("srv-hist"), 3)
+        lease = imagehub._cluster_leases.get("lease-live")
+        self.assertIsNotNone(lease)
+        self.assertEqual(lease["gpus"], {0, 1})
+        self.assertEqual(lease["state"], "active")
+
+    def test_new_grant_epoch_starts_after_history(self):
+        """新授予从历史最大值 +1 开始，而不是从 1 重新计数。"""
+        self._insert_lease("lease-rel", "srv-hist", 7, "released")
+        self._insert_lease("lease-exp", "srv-hist", 9, "active", gpus=(1,),
+                           expires_at=time.time() - 30)
+        imagehub._cluster_ensure()
+        lease = imagehub._cluster_acquire("srv-hist", "IMG", [2], 1, 0, 0, 0)
+        self.assertEqual(lease["epoch"], 10)
+
+    def test_epoch_max_is_per_server(self):
+        """各 server_id 独立累计最大值。"""
+        self._insert_lease("lease-a", "srv-a", 7, "released")
+        self._insert_lease("lease-b", "srv-b", 2, "released")
+        imagehub._cluster_ensure()
+        self.assertEqual(imagehub._cluster_epoch.get("srv-a"), 7)
+        self.assertEqual(imagehub._cluster_epoch.get("srv-b"), 2)
 
 
 if __name__ == "__main__":

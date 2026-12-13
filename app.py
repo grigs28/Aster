@@ -60,8 +60,8 @@ from starlette.concurrency import run_in_threadpool
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.39.54"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
-APP_BUILD = "2026-12-12"
+APP_VERSION = "0.39.55"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_BUILD = "2026-12-13"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
 logger = logging.getLogger("imagehub")
@@ -6219,17 +6219,21 @@ def _cluster_ensure():
                 loaded TEXT, gpu_usage TEXT, updated DOUBLE PRECISION,
                 PRIMARY KEY(server_id, domain))""")
             conn.commit()
+            # 恢复必须覆盖全部历史：released / active-but-expired 也要贡献
+            # 该 server 的最大 epoch，否则重启后 epoch 回退、旧指令可被接受。
             rows = conn.execute(
                 "SELECT lease_id,server_id,domain,gpus,workers,mem_budget_mb,"
-                "epoch,state,expires_at,created FROM cluster_leases "
-                "WHERE state='active'").fetchall()
+                "epoch,state,expires_at,created FROM cluster_leases").fetchall()
         finally:
             conn.close()
         now = time.time()
         for r in rows:
-            if r[8] and float(r[8]) <= now:
-                continue
             lid, sid, dom, gpus, workers, mem, epoch, state, exp, created = r
+            _cluster_epoch[sid] = max(_cluster_epoch.get(sid, 0),
+                                      int(epoch or 0))
+            # 只有 active 且未过期的租约装回活动表；其余仅参与 epoch。
+            if state != "active" or (exp and float(exp) <= now):
+                continue
             try:
                 gset = {int(g) for g in json.loads(gpus or "[]")}
             except Exception:
@@ -6240,7 +6244,6 @@ def _cluster_ensure():
                 "mem_budget_mb": int(mem or 0), "epoch": int(epoch or 0),
                 "state": state, "expires_at": float(exp or 0),
                 "created": float(created or 0)}
-            _cluster_epoch[sid] = max(_cluster_epoch.get(sid, 0), int(epoch or 0))
         _cluster_ready = True
         _cluster_sweeper = threading.Thread(target=_cluster_sweep_loop,
                                             name="cluster-sweep", daemon=True)

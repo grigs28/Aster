@@ -1,5 +1,14 @@
 ImageHub
 
+2026-12-13  v0.39.55 租约 epoch 从全部历史租约恢复：
+- 修复 `_cluster_ensure` 恢复查询只取 `state='active'`，且过期判断先于 epoch 累计，
+  导致重启后 released/expired 记录的高 epoch 丢失（库中只有 released epoch=7 时恢复为缺失）；
+- 恢复查询覆盖全部租约历史：每行先累计该 server_id 的最大 epoch，再仅把 active 且未过期
+  记录装回 `_cluster_leases`；released / active-but-expired 只贡献 epoch，不复活为活动租约；
+- 各 server_id 的 epoch 独立累计；新授予从该 server 历史最大值 +1 开始；
+- 新增 `tests/test_cluster_leases.py::ClusterEpochRestoreTests`，使用真实
+  `_cluster_ensure` 覆盖 released、active 已过期、active 未过期、新授予 max+1、跨服独立。
+
 2026-12-13  v0.39.54 同域租约扩容保留旧 GPU：
 - 修复 `_cluster_acquire` 同域扩容直接 `l["gpus"] = gpus`，导致旧卡被新申请替换（旧 {0} 申请 {1} 得到 {1}）；
 - 扩容先算并集 `expanded = 旧卡 ∪ 新卡`，再用「当前空闲卡 ∪ 原租约卡」校验，满足才赋回并集；

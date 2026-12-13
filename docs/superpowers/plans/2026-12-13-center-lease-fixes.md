@@ -89,20 +89,26 @@ Expected: 通过数增加，新测试全绿；失败仍仅为基线记录的 10 
 - Consumes: 持久化 `cluster_leases.epoch/state/expires_at`。
 - Produces: `_cluster_epoch[server_id]` 等于该服务器所有历史租约的最大 epoch；活动未过期租约仍按原逻辑恢复。
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 使用临时 SQLite 和真实 `_cluster_ensure`，仅禁止 sweeper 线程启动。分别写入 released epoch=7、active 但已过期 epoch=9 的记录，断言恢复 epoch 不丢失；再验证新授予从最大值 +1 开始，活动未过期租约仍恢复到 `_cluster_leases`。
 
-- [ ] **Step 2: 验证 RED**
+> 已新增 `ClusterEpochRestoreTests`（5 个用例）：released 不复活、active 已过期不复活、active 未过期恢复、新授予 max+1、跨服独立最大值。真实 `db()`/`_cluster_ensure`，仅 mock `_cluster_managed` 与 sweeper 循环。
+
+- [x] **Step 2: 验证 RED**
 
 Run: `python3 -m pytest -q tests/test_cluster_leases.py -k epoch`
 Expected: 当前代码在只有 released/expired 高 epoch 时恢复为缺失或较小值。
 
-- [ ] **Step 3: 最小修复**
+> RED 实测：`4 failed, 1 passed`。released/expired/跨服用例均为 `None != 7/9`，新授予为 `1 != 10`；active 未过期用例按预期通过。
+
+- [x] **Step 3: 最小修复**
 
 恢复查询覆盖全部租约历史；每行先累计该 server_id 的最大 epoch，再仅把 active 且未过期记录装回活动租约表。openGauss/SQLite 共用现有字段，不新增迁移。
 
-- [ ] **Step 4: 验证 GREEN 与完整回归**
+> 已修改 `app.py::_cluster_ensure`：去掉 `WHERE state='active'`；循环内先累计 epoch，再按 `state != 'active' or 已过期` 跳过。
+
+- [x] **Step 4: 验证 GREEN 与完整回归**
 
 Run: `python3 -m pytest -q tests/test_cluster_leases.py tests/test_cluster_config_center.py tests/test_cluster_config_node.py tests/test_queue_sched.py`
 Expected: 全部通过。
@@ -110,9 +116,13 @@ Expected: 全部通过。
 Run: `python3 -m pytest -q`
 Expected: 不新增失败。
 
+> GREEN：epoch 用例 `5 passed`；聚焦回归 `63 passed`。完整套件 `218 passed, 10 failed`（基线 `213 passed, 10 failed`），失败集合与基线逐项一致。
+
 - [ ] **Step 5: 文档、版本、独立审查**
 
 版本改为 0.39.55，更新 NOTICE、修复记录和计划勾选。独立 reviewer 重点检查 expired active 不复活、released 不复活、每 server 独立最大值。
+
+> 已完成 `APP_VERSION=0.39.55`（`APP_BUILD=2026-12-13`）、README badge、NOTICE、本设计文档修复记录和本计划更新。独立审查由 team lead 安排的 reviewer 执行，实现 Agent 未派发子 Agent。
 
 - [ ] **Step 6: Commit、push、部署与验收**
 
