@@ -209,6 +209,21 @@ class ClusterConfigCenterTests(unittest.TestCase):
         self.assertEqual(r.json()["server_id"], "local")
         self.assertEqual(r.json()["domains"], {})
 
+    def test_patch_drain_false_clears_post_drain(self):
+        """POST drain 后，PATCH {"drain": false} 必须真实解除（UI 复用该路径）。"""
+        r = self.c.post("/api/servers/srv-a/drain", headers=ADMIN)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertTrue(imagehub._server_cfg_by_id("srv-a")["drain"])
+        r = self._patch("srv-a", {"drain": False})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertFalse(imagehub._server_cfg_by_id("srv-a")["drain"])
+
+    def test_patch_drain_false_is_idempotent(self):
+        imagehub._settings["servers"][0]["drain"] = False
+        r = self._patch("srv-a", {"drain": False})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertFalse(imagehub._server_cfg_by_id("srv-a")["drain"])
+
 
 if __name__ == "__main__":
     unittest.main()

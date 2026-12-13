@@ -196,6 +196,11 @@ class ClusterEpochRestoreTests(_TempDBTestCase):
         self._p_sweep = mock.patch.object(
             imagehub, "_cluster_sweep_loop", return_value=None)
         self._p_sweep.start()
+        # 显式隔离真实 settings.servers：_cluster_acquire 会先读 drain 配置，
+        # 不能让开发机上的同名 server 影响 epoch 测试。
+        self._p_servers = mock.patch.dict(
+            imagehub._settings, {"servers": []}, clear=False)
+        self._p_servers.start()
         # 先让真实 _cluster_ensure 建表，再隔离删除已有数据并复位。
         imagehub._cluster_ensure()
         self._assert_isolated_before_delete()
@@ -205,6 +210,7 @@ class ClusterEpochRestoreTests(_TempDBTestCase):
         imagehub._cluster_sweeper = None
 
     def tearDown(self):
+        self._p_servers.stop()
         self._p_sweep.stop()
         self._p_managed.stop()
         super().tearDown()
@@ -249,6 +255,20 @@ class ClusterEpochRestoreTests(_TempDBTestCase):
         self.assertIsNotNone(lease)
         self.assertEqual(lease["gpus"], {0, 1})
         self.assertEqual(lease["state"], "active")
+
+    def test_active_without_ttl_restored(self):
+        """expires_at=0/IS NULL（无 TTL）是合法活动租约，不能被过期过滤误删。"""
+        self._insert_lease("lease-no-ttl", "srv-hist", 4, "active",
+                           gpus=(2,), expires_at=0)
+        self._insert_lease("lease-null-ttl", "srv-hist", 4, "active",
+                           gpus=(3,), expires_at=None)
+        imagehub._cluster_ensure()
+        no_ttl = imagehub._cluster_leases.get("lease-no-ttl")
+        null_ttl = imagehub._cluster_leases.get("lease-null-ttl")
+        self.assertIsNotNone(no_ttl)
+        self.assertIsNotNone(null_ttl)
+        self.assertEqual(no_ttl["gpus"], {2})
+        self.assertEqual(null_ttl["gpus"], {3})
 
     def test_new_grant_epoch_starts_after_history(self):
         """新授予从历史最大值 +1 开始，而不是从 1 重新计数。"""
@@ -314,6 +334,18 @@ class ClusterRestoreQueryContractTests(_TempDBTestCase):
         self.assertTrue(
             active,
             f"缺少 state='active' 的活动租约查询: {lease_selects}")
+        # 0.39.58：active 恢复查询必须在 SQL 侧排除已过期行，避免每次重启
+        # 反复读取历史 active 过期记录；同时保留无 TTL（0/NULL）的合法租约。
+        for sql in active:
+            self.assertRegex(
+                sql, r"expires_at\s+IS\s+NULL",
+                f"active 查询缺少 expires_at IS NULL: {sql}")
+            self.assertRegex(
+                sql, r"expires_at\s*=\s*0",
+                f"active 查询缺少 expires_at = 0: {sql}")
+            self.assertRegex(
+                sql, r"expires_at\s*>\s*\?",
+                f"active 查询缺少 expires_at > ? 未过期过滤: {sql}")
         for sql in lease_selects:
             if re.search(r"state\s*=\s*'active'", sql, re.I):
                 continue

@@ -60,7 +60,7 @@ from starlette.concurrency import run_in_threadpool
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.39.57"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.39.58"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-13"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -6209,6 +6209,7 @@ def _cluster_ensure():
     with _cluster_cv:
         if _cluster_ready:
             return
+        now = time.time()
         conn = db()
         try:
             conn.execute("""CREATE TABLE IF NOT EXISTS cluster_leases(
@@ -6233,17 +6234,20 @@ def _cluster_ensure():
             epoch_rows = conn.execute(
                 "SELECT server_id, MAX(epoch) FROM cluster_leases "
                 "GROUP BY server_id").fetchall()
-            # 只有 active 记录需要装回活动表；过期仍在 Python 跳过。
+            # 只有 active 且未过期的记录需要装回活动表：过期 active 行仍只贡献
+            # 上面的 epoch，不删除也不回写 released。SQL 侧过滤可避免每次重启
+            # 反复读取历史 active 过期行；expires_at=0/NULL 表示无 TTL，仍恢复。
             rows = conn.execute(
                 "SELECT lease_id,server_id,domain,gpus,workers,mem_budget_mb,"
                 "epoch,state,expires_at,created FROM cluster_leases "
-                "WHERE state='active'").fetchall()
+                "WHERE state='active' AND "
+                "(expires_at IS NULL OR expires_at = 0 OR expires_at > ?)",
+                (now,)).fetchall()
         finally:
             conn.close()
         for sid, max_epoch in epoch_rows:
             _cluster_epoch[sid] = max(_cluster_epoch.get(sid, 0),
                                       int(max_epoch or 0))
-        now = time.time()
         for r in rows:
             lid, sid, dom, gpus, workers, mem, epoch, state, exp, created = r
             if exp and float(exp) <= now:

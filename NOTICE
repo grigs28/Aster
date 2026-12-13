@@ -1,5 +1,24 @@
 ImageHub
 
+2026-12-13  v0.39.58 drain 运维入口与过期 active 恢复收尾：
+- Web 管理页服务器卡按 `servers[].drain` 显示「drain / 解除 drain」：进入仍走
+  `POST /api/servers/{sid}/drain`，解除复用既有 `PATCH /api/servers/{sid}` 的
+  `{"drain": false}`，不新增后端接口；确认文案改为「停止分配新任务与新租约
+  （已有租约仍可续约/退房）」，去掉与实现相反的「阶段 0 仅记录状态」；
+- `_cluster_ensure` 的活动租约恢复查询增加
+  `(expires_at IS NULL OR expires_at = 0 OR expires_at > ?)`：过期但仍为 active
+  的残留行不再每次重启被反复读取，仍只由既有 `MAX(epoch) GROUP BY server_id`
+  聚合贡献 epoch；不删除、不回写 released、不改 TTL，无 TTL 的 active 租约仍恢复；
+- 测试：新增 `tests/test_server_drain_ui.py`，用 Node `vm` 执行真实
+  `srvDrain`/`srvUndrain`/`srvRender`（mock fetch/confirm/loadServers/showToast/DOM），
+  断言 POST drain、PATCH `{"drain": false}`、确认文案与按钮切换；新增 PATCH 解除的
+  真实 TestClient 行为测试与 active 过期 SQL 契约断言，并显式隔离 epoch 测试对
+  真实 `settings.servers` 的隐式依赖；
+- drain 文档补充：drain 是最终生效的准入闸门而非线性化屏障；drain 期间同域重新
+  acquire（含子集复用/扩容）也返回 400，节点应使用本地租约缓存或 `renew`；
+  `local` 为合成条目，不支持 drain。
+- 本轮仅本地提交，未 push/部署；部署与验收由后续步骤执行。
+
 2026-12-13  v0.39.57 drain 阻止新任务和新租约但允许退房：
 - `_forward_target` 对已启用服务器若 `servers[].drain=true`，在域 `enabled` 校验前
   返回 `("ERR", "server_draining", sid)`（drain 优先于 `domain_disabled`），中心不再

@@ -15,9 +15,9 @@
 - 中心只管理 `(server_id, gpu)` 资源和租约，不新增模型路由、模型评分、自动选卡或中心任务队列。
 - 不修改 `domain_targets` 的静态入口路由语义；drain 只阻止新任务和新租约，不能阻断已有租约 release/renew。
 - 不暂存或提交已有的无关修改：`docs/PaddleOCR-*`、`tts_multi/workers/qwen3_tts_proxy_worker.py`。
-- 每个任务依次提升 `APP_VERSION`：0.39.54、0.39.55、0.39.56（安全修正）、0.39.57（drain）；同步更新 `NOTICE` 和 `docs/两级调度设计-2026-12-11.md` 的修复记录。
+- 每个任务依次提升 `APP_VERSION`：0.39.54、0.39.55、0.39.56（安全修正）、0.39.57（drain）、0.39.58（最终审查收尾）；同步更新 `NOTICE` 和 `docs/两级调度设计-2026-12-11.md` 的修复记录。
 - 每个任务必须先看到新测试按预期失败，再写最小生产修复；mock 仅替代线程、外部 GPU 探测和外部网络，不断言 mock 本身。
-- 每个任务完成后运行中心聚焦测试和完整 `pytest`；完整基线为 208 passed、10 failed，已知的 10 个失败不得增加。
+- 每个任务完成后运行中心聚焦测试和完整 `pytest`；完整基线以当前分支实测为准（Task 4 前为 230 passed、10 failed），已知的 10 个失败不得增加。
 - 每个任务由独立 Agent 审查 diff，主线程确认后才 commit/push/deploy；部署后核对版本、中心健康和租约行为，并保留回滚点。
 
 ## Review Focus
@@ -118,7 +118,7 @@ Expected: 不新增失败。
 
 > GREEN：epoch 用例 `5 passed`；聚焦回归 `63 passed`。完整套件 `218 passed, 10 failed`（基线 `213 passed, 10 failed`），失败集合与基线逐项一致。
 
-- [ ] **Step 5: 文档、版本、独立审查**
+- [x] **Step 5: 文档、版本、独立审查**
 
 版本改为 0.39.55，更新 NOTICE、修复记录和计划勾选。独立 reviewer 重点检查 expired active 不复活、released 不复活、每 server 独立最大值。
 
@@ -176,8 +176,6 @@ Expected: 通过数随新增测试增加，失败仍仅为基线 10 项。
 版本改为 0.39.56，README badge、NOTICE、设计文档和计划同步。独立 reviewer 对两条安全发现逐项判 ADDRESSED/NOT ADDRESSED，并检查新 diff 是否破坏 Task 1/2 行为。
 
 > 已完成 `APP_VERSION=0.39.56`、README badge、NOTICE、设计文档 0.39.56 修复记录与本计划更新。独立安全复审 `task-2b-review.md`：两项发现均 ADDRESSED，无新增 Critical/Important。
-
-> 已完成 `APP_VERSION=0.39.56`、README badge、NOTICE、设计文档 0.39.56 修复记录与本计划更新。独立安全复审由 team lead 安排的 reviewer 执行，实现 Agent 未派发子 Agent。
 
 - [x] **Step 6: Commit、push、部署与验收**
 
@@ -249,6 +247,50 @@ scoped re-review 判定 waiter 代码 ADDRESSED、文档 PASS WITH DOC FIX。真
 运行 drain 聚焦测试和完整 pytest；失败仍仅为基线 10 项。独立 reviewer 对存量 waiter 判定 ADDRESSED/NOT ADDRESSED，并检查没有共享 waiter/epoch 回退。通过后按 Task 3 同一 0.39.57 push、部署、记录结果。
 
 > 主线程聚焦 79 passed、完整 230 passed/10 failed。Round 1 waiter ADDRESSED；Round 2 文档修正 ADDRESSED（`task-3-fix-review.md` PASS）。部署验收见 Task 3 Step 6。
+
+---
+
+### Task 4: 最终审查收尾（drain UI 与过期 active 查询）
+
+**Files:**
+- Modify: `index.html`（drain 文案、解除按钮、PATCH 调用）
+- Modify: `app.py:63,6224-6240`（版本与 active 过期过滤）
+- Modify: `tests/test_cluster_leases.py`、`tests/test_cluster_config_center.py`
+- Create: `tests/test_server_drain_ui.py`
+- Modify: `README.md`、`NOTICE`、`docs/两级调度设计-2026-12-11.md`
+- Modify: `docs/superpowers/plans/2026-12-13-center-lease-fixes.md`
+
+**Interfaces:**
+- Consumes: 现有 `POST /api/servers/{sid}/drain`、`PATCH /api/servers/{sid}` 的 `{"drain": false}`。
+- Produces: drain 确认文案准确描述停止新任务/新租约；drain 服务器显示“解除 drain”按钮并调用 PATCH；active 恢复查询只取未过期记录。
+
+- [x] **Step 1: 最终审查问题的 RED 测试**
+
+用 Node `vm` 提取并执行真实 `srvDrain`/解除函数，mock fetch/confirm/loadServers/showToast，断言 drain POST、解除 PATCH 和准确文案；旧代码因缺少解除函数且含“仅记录状态”而失败。恢复查询契约增加 `expires_at` 未过期过滤断言，当前 active 全取为 RED。补 `PATCH {"drain":false}` 的真实后端行为测试和测试 servers 配置隔离。
+
+> RED 实测 `4 failed, 3 passed`：确认文案缺“租约”、`srvRender` 无解除按钮、`srvUndrain` 缺失、active 查询无 `expires_at` 过滤；`node --check` 与两个 PATCH 后端测试修复前即通过（属保护/行为覆盖）。
+
+- [x] **Step 2: 最小实现**
+
+UI 根据 `s.drain` 显示“drain/解除 drain”；进入仍走 POST，解除走既有 PATCH，不改 `_cluster_server_ok`。active SQL 增加 `(expires_at IS NULL OR expires_at = 0 OR expires_at > ?)`，保留 released 聚合和 active 未过期恢复语义，不删除/改状态。测试基类显式隔离 `settings.servers`，计划 Task 2 Step 5 与重复段落清理。
+
+> 已新增 `srvUndrain`（PATCH `/api/servers/{sid}`，body `{"drain":false}`）与按钮条件渲染；`_cluster_ensure` 活动查询增加过期过滤并把 `now` 提前到查询前；`ClusterEpochRestoreTests` patch `_settings["servers"]=[]`；Task 2 Step 5 勾选、Task 2B Step 5 去重。
+
+- [x] **Step 3: 验证与文档**
+
+运行 UI 行为测试、中心聚焦测试和完整 pytest；Node `--check` 校验脚本，失败仍仅为基线 10 项。版本 0.39.58，README/NOTICE/设计文档同步；注明 drain 是最终生效的准入闸门，同域重新 acquire 也拒绝、节点应使用本地缓存/renew，local 不支持 drain。
+
+> GREEN：`test_server_drain_ui.py + test_cluster_leases.py + test_cluster_config_center.py` `55 passed`；完整套件 `237 passed, 10 failed`（基线 `230 passed, 10 failed`，失败集合逐项一致）。Node `--check` 作为 UI 测试的一部分通过。`APP_VERSION=0.39.58`，README badge、NOTICE、设计文档 0.39.58 记录已同步。
+
+- [ ] **Step 4: 独立 scoped re-review**
+
+最终 reviewer 对 UI Important 和 active 过期 Minor 逐项判 ADDRESSED/NOT ADDRESSED，检查无新前端/后端破坏、无无关文件、文档与实际一致。
+
+- [ ] **Step 5: Commit、push、部署与验收**
+
+提交 `fix: drain运维入口与过期租约恢复收尾（0.39.58）`，附 Claude Code attribution。push 后备份并部署 50 的 app.py/index.html，验证版本、active、错误日志、drain/解除函数、history/status 和 active 过期恢复；记录两个回滚文件。
+
+> 本轮仅本地 commit，未 push/部署/访问生产；push、部署与生产验收由后续步骤执行。
 
 ---
 

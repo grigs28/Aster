@@ -2432,7 +2432,9 @@ function srvRender(list){
     const actions = `<button class="mini" onclick="srvEdit('${s.id}')">编辑</button>` + (s.local
       ? `<button class="mini" onclick="srvAgent('local')">${agentTxt}</button><span class="mini on">本机</span>`
       : `<button class="mini" onclick="srvAgent('${s.id}')">${agentTxt}</button>
-         <button class="mini" onclick="srvDrain('${s.id}')">drain</button>
+         ${s.drain
+           ? `<button class="mini" onclick="srvUndrain('${s.id}')">解除 drain</button>`
+           : `<button class="mini" onclick="srvDrain('${s.id}')">drain</button>`}
          <button class="mini" onclick="srvRemove('${s.id}')">移除</button>`);
     return `<div class="card" style="margin-bottom:10px">
       <div class="cardhead">
@@ -3507,13 +3509,25 @@ function srvAgentCopy(){
     () => prompt("复制失败，请手动复制：", t));
 }
 async function srvDrain(id){
-  if(!confirm(`drain ${id}？停止给它分配新任务（阶段 0 仅记录状态）`)) return;
+  if(!confirm(`drain ${id}？将停止向该服务器分配新任务与新租约（已有租约仍可续约/退房）`)) return;
   try{
     const r = await fetch(`/api/servers/${encodeURIComponent(id)}/drain`, {method:"POST"});
     const d = await r.json();
     if(!r.ok) throw new Error(d.detail || ("HTTP " + r.status));
     loadServers();
   }catch(e){ showToast("drain 失败：" + e.message, "err"); }
+}
+async function srvUndrain(id){
+  if(!confirm(`解除 drain ${id}？恢复接收新任务与新租约`)) return;
+  try{
+    const r = await fetch(`/api/servers/${encodeURIComponent(id)}`, {
+      method:"PATCH", headers:{"Content-Type":"application/json"},
+      body: JSON.stringify({drain:false}),
+    });
+    const d = await r.json();
+    if(!r.ok) throw new Error(d.detail || ("HTTP " + r.status));
+    loadServers();
+  }catch(e){ showToast("解除 drain 失败：" + e.message, "err"); }
 }
 async function srvRemove(id){
   if(!confirm(`移除服务器 ${id}？（不会删除其上的服务）`)) return;
