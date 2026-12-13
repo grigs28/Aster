@@ -240,6 +240,10 @@ Expected: 不新增失败。
 
 在 `_cluster_dispatch_waiters_locked` 对 `w["server_id"]` 配置为 drain 的 waiter 跳过授予并保留在 `_cluster_waiters`，由原 `wait_s` 超时自然退出；不得在 waiter 唤醒后释放共享租约，不改 `_cluster_server_ok`。同步补管理端 renew/release 保护测试（原 Minor），并在设计文档注明 drain 对只读 IMG 路由同样生效。
 
+- [x] **DOC FIX：校正 drain 只读路由影响范围**
+
+scoped re-review 判定 waiter 代码 ADDRESSED、文档 PASS WITH DOC FIX。真实 `_path_domain` 探针确认 `/api/status`、`/api/models`、`/api/queue`、`/api/gpu` 返回空域（走全局 `DOMAIN_URL`），不受 drain 影响；真正被拦的是 `/api/history`、`/api/jobs/`、`/image/`、`/thumb/` 等经 `_FORWARD_DOMAIN_RULES` 解析的路径。NOTICE 与设计文档已改正，并明确 drain 检查在域 `enabled` 之前、优先返回 `server_draining`。
+
 - [ ] **回归与 scoped re-review**
 
 运行 drain 聚焦测试和完整 pytest；失败仍仅为基线 10 项。独立 reviewer 对存量 waiter 判定 ADDRESSED/NOT ADDRESSED，并检查没有共享 waiter/epoch 回退。通过后按 Task 3 同一 0.39.57 push、部署、记录结果。
