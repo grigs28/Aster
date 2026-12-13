@@ -224,9 +224,9 @@ Expected: 不新增失败。
 
 版本改为 0.39.57，更新 NOTICE、修复记录和计划勾选。独立 reviewer 重点检查 drain 不阻断退房、旧管理 acquire 与节点 lease/acquire 同时生效。
 
-- [ ] **Step 6: Commit、push、部署与验收**
+- [x] **Step 6: Commit、push、部署与验收**
 
-提交 `fix: drain停止新任务和新租约（0.39.57）`，附 Claude Code attribution。仅暂存本任务文件，push、备份并部署中心，验证版本、健康、drain 转发拒绝和已有租约释放；记录回滚点。
+> 2026-12-13：commits `1822d4e`、`19f0de4`、`a405f28` 已 push 并部署 50 中心 0.39.57。版本、active、健康检查通过；部署文件实测 history 拒绝、status 不受 drain、waiter 保持/解除后授予、drain 后 release 成功。回滚备份：`/opt/Aster/app.py.bak-20261213-0.39.56-before-a405f28`。
 
 ### Task 3 Fix Round 1: drain 前存量 waiter 不得获新租约
 
@@ -244,9 +244,11 @@ Expected: 不新增失败。
 
 scoped re-review 判定 waiter 代码 ADDRESSED、文档 PASS WITH DOC FIX。真实 `_path_domain` 探针确认 `/api/status`、`/api/models`、`/api/queue`、`/api/gpu` 返回空域（走全局 `DOMAIN_URL`），不受 drain 影响；真正被拦的是 `/api/history`、`/api/jobs/`、`/image/`、`/thumb/` 等经 `_FORWARD_DOMAIN_RULES` 解析的路径。NOTICE 与设计文档已改正，并明确 drain 检查在域 `enabled` 之前、优先返回 `server_draining`。
 
-- [ ] **回归与 scoped re-review**
+- [x] **回归与 scoped re-review**
 
 运行 drain 聚焦测试和完整 pytest；失败仍仅为基线 10 项。独立 reviewer 对存量 waiter 判定 ADDRESSED/NOT ADDRESSED，并检查没有共享 waiter/epoch 回退。通过后按 Task 3 同一 0.39.57 push、部署、记录结果。
+
+> 主线程聚焦 79 passed、完整 230 passed/10 failed。Round 1 waiter ADDRESSED；Round 2 文档修正 ADDRESSED（`task-3-fix-review.md` PASS）。部署验收见 Task 3 Step 6。
 
 ---
 
