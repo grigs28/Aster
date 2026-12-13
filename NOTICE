@@ -49,6 +49,11 @@ ImageHub
   新增 `tests/test_identity_key_isolation.py`（4 项），用 fake Popen 捕获
   两处 app 启动点与 TTS/ASR 网关的 env，断言不含 `IMAGEHUB_IDENTITY_KEY`
   且 `CUDA_VISIBLE_DEVICES` 等原参数保留。
+- 已部署 50/70/71 的 0.39.59，并在三机 0600 环境文件配置同一身份密钥；
+  节点真实签名视频库请求 200、匿名 401，部署文件哈希与提交一致，错误日志无新增；
+  未触发真实 GPU 生成，未做生产大文件播放压测。50 备份
+  `/opt/Aster/app.py.bak-20261213-0.39.58-before-a8efc0c` 与
+  `/opt/Aster/index.html.bak-20261213-0.39.58-before-a8efc0c`。
 2026-12-13  v0.39.58 drain 运维入口与过期 active 恢复收尾：
 - Web 管理页服务器卡按 `servers[].drain` 显示「drain / 解除 drain」：进入仍走
   `POST /api/servers/{sid}/drain`，解除复用既有 `PATCH /api/servers/{sid}` 的
