@@ -171,15 +171,17 @@ Expected: 通过数随新增测试增加，失败仍仅为基线 10 项。
 
 > GREEN：契约 + 隔离 `2 passed`；聚焦回归 `69 passed`。完整套件 `220 passed, 10 failed`（Task 2 基线 `218 passed, 10 failed`），失败集合逐项一致；released/expired/active/max+1/跨服均走真实临时 SQLite。
 
-- [ ] **Step 5: 文档、版本、独立安全复审**
+- [x] **Step 5: 文档、版本、独立安全复审**
 
 版本改为 0.39.56，README badge、NOTICE、设计文档和计划同步。独立 reviewer 对两条安全发现逐项判 ADDRESSED/NOT ADDRESSED，并检查新 diff 是否破坏 Task 1/2 行为。
 
+> 已完成 `APP_VERSION=0.39.56`、README badge、NOTICE、设计文档 0.39.56 修复记录与本计划更新。独立安全复审 `task-2b-review.md`：两项发现均 ADDRESSED，无新增 Critical/Important。
+
 > 已完成 `APP_VERSION=0.39.56`、README badge、NOTICE、设计文档 0.39.56 修复记录与本计划更新。独立安全复审由 team lead 安排的 reviewer 执行，实现 Agent 未派发子 Agent。
 
-- [ ] **Step 6: Commit、push、部署与验收**
+- [x] **Step 6: Commit、push、部署与验收**
 
-提交 `fix: 租约恢复查询与测试隔离安全修正（0.39.56）`，附 Claude Code attribution。push、备份并部署中心；用 released epoch=7 验证恢复且不复活，验证服务版本、健康和 Task 1 扩容回归，记录回滚点。
+> 2026-12-13：commit `4d006e3` 已 push 并部署 50 中心 0.39.56。版本、active、健康检查通过；部署文件实测 released epoch=7 恢复且不复活、扩容 `{0}+{1}→{0,1}`。回滚备份：`/opt/Aster/app.py.bak-20261213-0.39.55-before-4d006e3`。
 
 ---
 

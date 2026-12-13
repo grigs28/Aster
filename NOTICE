@@ -11,6 +11,7 @@ ImageHub
   清除 `IMAGEHUB_PG_*` 并断言未启用 PG；任何 DELETE 前断言路径隔离，用例结束恢复
   DB_PATH、schema 状态、环境变量和全局租约状态；扩容测试不再访问全局 DB 或启动真实 sweeper；
 - 新增聚合查询契约测试（真实 SQLite 连接代理记录 SQL）与 DB 隔离证据测试。
+- 已部署 50 中心并验证 epoch 恢复不复活、扩容并集与健康；旧版备份 `/opt/Aster/app.py.bak-20261213-0.39.55-before-4d006e3`。
 
 2026-12-13  v0.39.55 租约 epoch 从全部历史租约恢复：
 - 修复 `_cluster_ensure` 恢复查询只取 `state='active'`，且过期判断先于 epoch 累计，
