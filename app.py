@@ -6166,6 +6166,12 @@ def _cluster_server_ok(server_id):
                for s in _servers_cfg())
 
 
+def _cluster_server_draining(server_id):
+    """drain 门控：只阻止新任务/新租约，不参与 release/renew 的服务器校验。"""
+    s = _server_cfg_by_id(server_id)
+    return bool(s is not None and s.get("drain"))
+
+
 def _cluster_managed(server_id):
     """租约可用 GPU：必须来自实时探测（远端 Agent 在线，本机 nvidia-smi）。
 
@@ -6325,6 +6331,11 @@ def _cluster_dispatch_waiters_locked():
         if w["lease"] is not None:
             remain.append(w)
             continue
+        # drain 期间不授予存量 waiter：保留在队列，由原 wait_s 超时自然退出；
+        # 解除 drain 后下一轮 dispatch 可正常授予。
+        if _cluster_server_draining(w["server_id"]):
+            remain.append(w)
+            continue
         if w["gpus"] and w["gpus"] <= set(_cluster_free_gpus(w["server_id"])):
             l = _cluster_grant(w["server_id"], w["domain"], w["gpus"],
                                w["workers"], w["mem"], w.get("ttl_s", 0))
@@ -6353,8 +6364,7 @@ def _cluster_sweep_loop():
 
 def _cluster_acquire(server_id, domain, gpus, workers, mem, ttl_s, wait_s):
     # drain 只拒绝新租约；release/renew 走独立路径，不在此拦截
-    s = _server_cfg_by_id(server_id)
-    if s is not None and bool(s.get("drain")):
+    if _cluster_server_draining(server_id):
         raise ValueError("server_draining")
     gpus = {int(g) for g in (gpus or [])}
     if not gpus:

@@ -446,6 +446,73 @@ class ClusterDrainTests(_TempDBTestCase):
         self.assertTrue(released["ok"])
         self.assertEqual(imagehub._cluster_leases[lid]["state"], "released")
 
+    def test_drain_keeps_active_lease_admin_renew_and_release(self):
+        """管理端 /api/cluster/{renew,release} 在 drain 后同样可用（原 Minor）。"""
+        lease = imagehub._cluster_acquire("srv-drain", "IMG", [0], 1, 0, 60, 0)
+        lid, epoch = lease["lease_id"], lease["epoch"]
+        self._set_drain(True)
+        with mock.patch.object(imagehub, "_require_admin", return_value=None):
+            renewed = imagehub.api_cluster_renew(
+                {"lease_id": lid, "domain": "IMG", "epoch": epoch,
+                 "ttl_s": 900}, None)
+            self.assertTrue(renewed["ok"])
+            released = imagehub.api_cluster_release(
+                {"lease_id": lid, "domain": "IMG", "epoch": epoch}, None)
+        self.assertTrue(released["ok"])
+        self.assertEqual(imagehub._cluster_leases[lid]["state"], "released")
+
+    def _enqueue_waiter(self, gpus=(0,)):
+        """构造已入队、尚未获租的 waiter（真实 dispatch 的输入形态）。"""
+        w = {"id": "req-waiter-test", "server_id": "srv-drain",
+             "domain": "IMG", "gpus": set(gpus), "workers": 1, "mem": 0,
+             "enqueued_at": time.time(), "lease": None, "ttl_s": 60}
+        imagehub._cluster_waiters.append(w)
+        return w
+
+    def test_drained_waiter_not_granted_and_kept(self):
+        """等待期间 drain：dispatch 不得调用 _cluster_grant，waiter 保留。"""
+        w = self._enqueue_waiter()
+        self._set_drain(True)
+        with mock.patch.object(imagehub, "_cluster_grant",
+                               wraps=imagehub._cluster_grant) as grant:
+            with imagehub._cluster_cv:
+                changed = imagehub._cluster_dispatch_waiters_locked()
+        self.assertFalse(changed)
+        grant.assert_not_called()
+        self.assertEqual(imagehub._cluster_leases, {})
+        self.assertIn(w, imagehub._cluster_waiters)
+        self.assertIsNone(w["lease"])
+
+    def test_drain_waiter_does_not_add_lease_beside_active(self):
+        """drain 时已有活动租约保留，但等待中的 waiter 不得新增租约。"""
+        imagehub._cluster_acquire("srv-drain", "IMG", [0], 1, 0, 60, 0)
+        w = self._enqueue_waiter(gpus=(1,))
+        self._set_drain(True)
+        with imagehub._cluster_cv:
+            changed = imagehub._cluster_dispatch_waiters_locked()
+        self.assertFalse(changed)
+        self.assertIsNone(w["lease"])
+        self.assertIn(w, imagehub._cluster_waiters)
+        active = [l for l in imagehub._cluster_leases.values()
+                  if l["server_id"] == "srv-drain" and l["state"] == "active"]
+        self.assertEqual([l["gpus"] for l in active], [{0}])
+
+    def test_waiter_granted_after_drain_cleared(self):
+        """解除 drain 后同一 waiter 可正常授予。"""
+        w = self._enqueue_waiter()
+        self._set_drain(True)
+        with imagehub._cluster_cv:
+            self.assertFalse(imagehub._cluster_dispatch_waiters_locked())
+        self.assertIsNone(w["lease"])
+        self._set_drain(False)
+        with imagehub._cluster_cv:
+            self.assertTrue(imagehub._cluster_dispatch_waiters_locked())
+        self.assertIsNotNone(w["lease"])
+        self.assertEqual(w["lease"]["gpus"], {0})
+        active = [l for l in imagehub._cluster_leases.values()
+                  if l["server_id"] == "srv-drain" and l["state"] == "active"]
+        self.assertEqual(len(active), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

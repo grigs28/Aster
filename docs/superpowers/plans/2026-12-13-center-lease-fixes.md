@@ -228,6 +228,22 @@ Expected: 不新增失败。
 
 提交 `fix: drain停止新任务和新租约（0.39.57）`，附 Claude Code attribution。仅暂存本任务文件，push、备份并部署中心，验证版本、健康、drain 转发拒绝和已有租约释放；记录回滚点。
 
+### Task 3 Fix Round 1: drain 前存量 waiter 不得获新租约
+
+**Ruling:** 顶层验收“drain 停止新租约”优先于原“只改两个函数”的范围限制；最小必要改动扩展到 `_cluster_dispatch_waiters_locked`，不引入 drained waiter 新状态，不修改版本号。
+
+- [x] **RED：等待期间 drain 不得授予**
+
+构造已入队但 `lease=None` 的 waiter，先将服务器置 drain，再调用真实 `_cluster_dispatch_waiters_locked`：不得调用 `_cluster_grant`、不得产生活动租约，waiter 保留；解除 drain 后同一 waiter 可正常授予。再验证活动租约 renew/release 不受影响。
+
+- [x] **GREEN：最小修复**
+
+在 `_cluster_dispatch_waiters_locked` 对 `w["server_id"]` 配置为 drain 的 waiter 跳过授予并保留在 `_cluster_waiters`，由原 `wait_s` 超时自然退出；不得在 waiter 唤醒后释放共享租约，不改 `_cluster_server_ok`。同步补管理端 renew/release 保护测试（原 Minor），并在设计文档注明 drain 对只读 IMG 路由同样生效。
+
+- [ ] **回归与 scoped re-review**
+
+运行 drain 聚焦测试和完整 pytest；失败仍仅为基线 10 项。独立 reviewer 对存量 waiter 判定 ADDRESSED/NOT ADDRESSED，并检查没有共享 waiter/epoch 回退。通过后按 Task 3 同一 0.39.57 push、部署、记录结果。
+
 ---
 
 ## 后续单独审查（不属于本计划交付）

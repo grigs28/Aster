@@ -6,6 +6,11 @@ ImageHub
 - `_cluster_acquire` 对 drain 服务器拒绝新租约（管理端 `/api/cluster/acquire` 与
   节点侧 `/api/cluster/lease/acquire` 共同生效），已有活动租约的
   `/api/cluster/{release,renew}` 与 `/api/cluster/lease/{release,renew}` 不受影响；
+- `_cluster_dispatch_waiters_locked` 对 drain 前已入队、尚未获租的存量 waiter
+  跳过授予并保留在等待队列，由原 `wait_s` 超时自然退出；解除 drain 后下一轮
+  dispatch 恢复授予，不新增 drained waiter 状态；
+- drain 门控覆盖静态入口的全部转发路径，包括 `/api/status`、`/api/models` 等
+  只读 IMG 路由（只读鉴权不变，仅拒绝转发目标）；
 - drain 不写入 `_cluster_server_ok`，避免误伤退房/续约；`enabled` 语义不变。
 
 2026-12-13  v0.39.56 租约恢复查询与测试隔离安全修正：
