@@ -282,15 +282,15 @@ UI 根据 `s.drain` 显示“drain/解除 drain”；进入仍走 POST，解除�
 
 > GREEN：`test_server_drain_ui.py + test_cluster_leases.py + test_cluster_config_center.py` `55 passed`；完整套件 `237 passed, 10 failed`（基线 `230 passed, 10 failed`，失败集合逐项一致）。Node `--check` 作为 UI 测试的一部分通过。`APP_VERSION=0.39.58`，README badge、NOTICE、设计文档 0.39.58 记录已同步。
 
-- [ ] **Step 4: 独立 scoped re-review**
+- [x] **Step 4: 独立 scoped re-review**
 
 最终 reviewer 对 UI Important 和 active 过期 Minor 逐项判 ADDRESSED/NOT ADDRESSED，检查无新前端/后端破坏、无无关文件、文档与实际一致。
 
-- [ ] **Step 5: Commit、push、部署与验收**
+> `final-fix-review.md`：四项均 ADDRESSED，无新 Critical/Important，Ready to merge=Yes；主线程完整回归 237 passed/10 failed。
 
-提交 `fix: drain运维入口与过期租约恢复收尾（0.39.58）`，附 Claude Code attribution。push 后备份并部署 50 的 app.py/index.html，验证版本、active、错误日志、drain/解除函数、history/status 和 active 过期恢复；记录两个回滚文件。
+- [x] **Step 5: Commit、push、部署与验收**
 
-> 本轮仅本地 commit，未 push/部署/访问生产；push、部署与生产验收由后续步骤执行。
+> 2026-12-13：commit `b713541` 已 push 并部署 50 中心 0.39.58。app.py/index.html 哈希与提交一致，服务 active、错误日志为空；解除入口与 PATCH 存在、旧文案已移除，expired active `epoch=9` 恢复但不复活。回滚：`/opt/Aster/app.py.bak-20261213-0.39.57-before-b713541`、`/opt/Aster/index.html.bak-20261213-0.39.57-before-b713541`。
 
 ---
 

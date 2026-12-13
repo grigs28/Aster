@@ -17,7 +17,7 @@ ImageHub
 - drain 文档补充：drain 是最终生效的准入闸门而非线性化屏障；drain 期间同域重新
   acquire（含子集复用/扩容）也返回 400，节点应使用本地租约缓存或 `renew`；
   `local` 为合成条目，不支持 drain。
-- 本轮仅本地提交，未 push/部署；部署与验收由后续步骤执行。
+- 已部署 50 中心 app.py/index.html 并验证哈希、健康、解除入口及 expired active 不复活；备份 `/opt/Aster/app.py.bak-20261213-0.39.57-before-b713541` 与 `/opt/Aster/index.html.bak-20261213-0.39.57-before-b713541`。
 
 2026-12-13  v0.39.57 drain 阻止新任务和新租约但允许退房：
 - `_forward_target` 对已启用服务器若 `servers[].drain=true`，在域 `enabled` 校验前
