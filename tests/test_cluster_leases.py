@@ -1,11 +1,18 @@
-"""中心租约账本测试（Task 1 / 0.39.54；Task 2 / 0.39.55）。
+"""中心租约账本测试（Task 1 / 0.39.54；Task 2 / 0.39.55；Task 2B / 0.39.56）。
 
 中心只做 GPU 账本：同域扩容时，租约 GPU 集必须是「旧租约卡 ∪ 新申请卡」，
 旧卡不能被新申请替换掉；不同服务器相同 GPU 编号互不影响。
-使用真实 ``_cluster_acquire``，仅 mock GPU 探测与落库。
+
+0.39.56 安全修正：
+- 每个用例把 ``imagehub.DB_PATH`` 指到自己的临时目录，清空 PG 环境并断言
+  ``_pg_enabled()`` 为 False；任何 DELETE 前先断言路径隔离，绝不触碰原账本。
+- 用例结束恢复 DB_PATH、``_schema_ready``、PG 环境变量与全局租约状态。
+- 扩容测试只验证内存账本：置 ``_cluster_ready`` 阻止 ``_cluster_ensure``
+  读库或启动真实 sweeper。
 """
 import json
 import os
+import re
 import tempfile
 import time
 import unittest
@@ -20,11 +27,86 @@ os.environ.setdefault("IMAGEHUB_OUTPUT", os.path.join(TMP, "output"))
 import app as imagehub  # noqa: E402
 
 
-class ClusterLeaseExpandTests(unittest.TestCase):
+class _SQLRecorder:
+    """真实 SQLite 连接代理：只记录执行过的 SQL，不改变结果。"""
+
+    def __init__(self, conn):
+        self._conn = conn
+        self.statements = []
+
+    def execute(self, sql, *args):
+        self.statements.append(sql)
+        return self._conn.execute(sql, *args)
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+
+class _TempDBTestCase(unittest.TestCase):
+    """每用例独立临时 SQLite；不允许落到进程原有 DB_PATH 或 PG 账本。"""
+
+    PG_ENV = ("IMAGEHUB_PG_HOST", "IMAGEHUB_PG_PORT", "IMAGEHUB_PG_USER",
+              "IMAGEHUB_PG_PASSWORD", "IMAGEHUB_PG_DB", "IMAGEHUB_PG_SCHEMA",
+              "IMAGEHUB_PG_DSN")
+
     def setUp(self):
+        self._old_db_path = imagehub.DB_PATH
+        self._old_schema_ready = imagehub._schema_ready
+        self._old_cluster_ready = imagehub._cluster_ready
+        self._old_cluster_sweeper = imagehub._cluster_sweeper
+        self._old_pg_env = {k: os.environ.get(k) for k in self.PG_ENV}
+        for key in self.PG_ENV:
+            os.environ.pop(key, None)
+        self._tmpdir = tempfile.TemporaryDirectory(
+            prefix="imagehub-cluster-leases-case-")
+        imagehub.DB_PATH = os.path.join(self._tmpdir.name, "imagehub.db")
+        imagehub._schema_ready = False
         imagehub._cluster_leases.clear()
         imagehub._cluster_waiters.clear()
         imagehub._cluster_epoch.clear()
+        imagehub._cluster_ready = False
+        imagehub._cluster_sweeper = None
+        self.assertFalse(imagehub._pg_enabled())
+        self.assertTrue(self._db_path_isolated(),
+                        f"DB_PATH 未隔离到临时目录: {imagehub.DB_PATH}")
+
+    def tearDown(self):
+        imagehub._cluster_leases.clear()
+        imagehub._cluster_waiters.clear()
+        imagehub._cluster_epoch.clear()
+        imagehub._cluster_ready = self._old_cluster_ready
+        imagehub._cluster_sweeper = self._old_cluster_sweeper
+        imagehub._schema_ready = self._old_schema_ready
+        imagehub.DB_PATH = self._old_db_path
+        for key, value in self._old_pg_env.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+        self._tmpdir.cleanup()
+
+    def _db_path_isolated(self):
+        root = os.path.realpath(self._tmpdir.name) + os.sep
+        return os.path.realpath(imagehub.DB_PATH).startswith(root)
+
+    def _assert_isolated_before_delete(self):
+        """DELETE 前再断言一次：非 PG，且 DB_PATH 位于本用例临时目录。"""
+        self.assertFalse(imagehub._pg_enabled())
+        self.assertTrue(self._db_path_isolated(),
+                        f"拒绝 DELETE 非隔离 DB: {imagehub.DB_PATH}")
+        conn = imagehub.db()
+        try:
+            conn.execute("DELETE FROM cluster_leases")
+            conn.commit()
+        finally:
+            conn.close()
+
+
+class ClusterLeaseExpandTests(_TempDBTestCase):
+    def setUp(self):
+        super().setUp()
+        # 扩容只验证内存账本：阻止 _cluster_ensure 读库和启动 sweeper。
+        imagehub._cluster_ready = True
         self._managed = {"local": [0, 1, 2, 3], "srv-a": [0, 1, 2, 3]}
         self._p_managed = mock.patch.object(
             imagehub, "_cluster_managed",
@@ -37,9 +119,7 @@ class ClusterLeaseExpandTests(unittest.TestCase):
     def tearDown(self):
         self._p_write.stop()
         self._p_managed.stop()
-        imagehub._cluster_leases.clear()
-        imagehub._cluster_waiters.clear()
-        imagehub._cluster_epoch.clear()
+        super().tearDown()
 
     def _acquire(self, sid, domain, gpus, workers=1, mem=0,
                  ttl_s=0, wait_s=0):
@@ -98,34 +178,25 @@ class ClusterLeaseExpandTests(unittest.TestCase):
         self.assertEqual(self._active("IMG", "local")[0]["gpus"], {0})
 
 
-class ClusterEpochRestoreTests(unittest.TestCase):
-    """0.39.55: epoch 必须从全部历史租约恢复最大值（Task 2）。
+class ClusterEpochRestoreTests(_TempDBTestCase):
+    """epoch 必须从全部历史租约恢复最大值，但不复活历史租约。
 
-    使用临时 SQLite 和真实 ``_cluster_ensure``；仅 mock GPU 探测并禁止
-    sweeper 线程真正运行。released / expired 记录只贡献 epoch，不能复活
-    成活动租约；active 且未过期记录仍按原逻辑恢复；每个 server_id 独立。
+    使用真实 ``db()`` / ``_cluster_ensure`` 和独立临时 SQLite；仅 mock GPU
+    探测并禁止 sweeper 线程运行。released / expired 记录只贡献 epoch，
+    active 且未过期记录仍按原逻辑恢复；每个 server_id 独立。
     """
 
     def setUp(self):
-        imagehub._cluster_leases.clear()
-        imagehub._cluster_waiters.clear()
-        imagehub._cluster_epoch.clear()
-        imagehub._cluster_ready = False
-        imagehub._cluster_sweeper = None
+        super().setUp()
         self._p_managed = mock.patch.object(
             imagehub, "_cluster_managed", return_value=[0, 1, 2, 3])
         self._p_managed.start()
         self._p_sweep = mock.patch.object(
             imagehub, "_cluster_sweep_loop", return_value=None)
         self._p_sweep.start()
-        # 先让真实 _cluster_ensure 建表，再清空数据并复位，测试内重新恢复。
+        # 先让真实 _cluster_ensure 建表，再隔离删除已有数据并复位。
         imagehub._cluster_ensure()
-        conn = imagehub.db()
-        try:
-            conn.execute("DELETE FROM cluster_leases")
-            conn.commit()
-        finally:
-            conn.close()
+        self._assert_isolated_before_delete()
         imagehub._cluster_leases.clear()
         imagehub._cluster_epoch.clear()
         imagehub._cluster_ready = False
@@ -134,11 +205,7 @@ class ClusterEpochRestoreTests(unittest.TestCase):
     def tearDown(self):
         self._p_sweep.stop()
         self._p_managed.stop()
-        imagehub._cluster_leases.clear()
-        imagehub._cluster_waiters.clear()
-        imagehub._cluster_epoch.clear()
-        imagehub._cluster_ready = False
-        imagehub._cluster_sweeper = None
+        super().tearDown()
 
     def _insert_lease(self, lease_id, server_id, epoch, state,
                       gpus=(), expires_at=0.0, domain="IMG"):
@@ -197,6 +264,101 @@ class ClusterEpochRestoreTests(unittest.TestCase):
         imagehub._cluster_ensure()
         self.assertEqual(imagehub._cluster_epoch.get("srv-a"), 7)
         self.assertEqual(imagehub._cluster_epoch.get("srv-b"), 2)
+
+
+class ClusterRestoreQueryContractTests(_TempDBTestCase):
+    """0.39.56：恢复查询必须是有界的「聚合 + active」两条。
+
+    契约测试通过真实 SQLite 连接代理记录 SQL，不替换查询结果；行为正确性
+    仍由 ``ClusterEpochRestoreTests`` 的真实读写覆盖。
+    """
+
+    def setUp(self):
+        super().setUp()
+        self._p_sweep = mock.patch.object(
+            imagehub, "_cluster_sweep_loop", return_value=None)
+        self._p_sweep.start()
+
+    def tearDown(self):
+        self._p_sweep.stop()
+        super().tearDown()
+
+    def test_aggregate_epoch_query_contract(self):
+        """只允许 MAX(epoch)/GROUP BY 聚合查询和 state='active' 活动查询。"""
+        real_db = imagehub.db
+        captured = {}
+
+        def _recording_db(*args, **kwargs):
+            recorder = _SQLRecorder(real_db(*args, **kwargs))
+            captured["recorder"] = recorder
+            return recorder
+
+        with mock.patch.object(imagehub, "db", side_effect=_recording_db):
+            imagehub._cluster_ensure()
+
+        statements = captured["recorder"].statements
+        lease_selects = [s for s in statements
+                         if re.search(r"\bfrom\s+cluster_leases\b", s, re.I)]
+        self.assertTrue(lease_selects,
+                        "未观察到 cluster_leases 查询，无法验证契约")
+        aggregate = [s for s in lease_selects
+                     if re.search(r"max\s*\(\s*epoch\s*\)", s, re.I)
+                     and re.search(r"group\s+by\s+server_id", s, re.I)]
+        active = [s for s in lease_selects
+                  if re.search(r"state\s*=\s*'active'", s, re.I)]
+        self.assertTrue(
+            aggregate,
+            f"缺少 MAX(epoch) GROUP BY server_id 聚合查询: {lease_selects}")
+        self.assertTrue(
+            active,
+            f"缺少 state='active' 的活动租约查询: {lease_selects}")
+        for sql in lease_selects:
+            if re.search(r"state\s*=\s*'active'", sql, re.I):
+                continue
+            self.assertTrue(
+                re.search(r"max\s*\(\s*epoch\s*\)", sql, re.I),
+                f"非聚合查询读取全历史: {sql}")
+            self.assertTrue(
+                re.search(r"group\s+by\s+server_id", sql, re.I),
+                f"聚合查询缺少 GROUP BY server_id: {sql}")
+
+
+class ClusterDBIsolationTests(_TempDBTestCase):
+    """0.39.56：测试必须证明不会读写进程原有 DB_PATH。"""
+
+    def setUp(self):
+        super().setUp()
+        self._p_sweep = mock.patch.object(
+            imagehub, "_cluster_sweep_loop", return_value=None)
+        self._p_sweep.start()
+
+    def tearDown(self):
+        self._p_sweep.stop()
+        super().tearDown()
+
+    @staticmethod
+    def _stat(path):
+        try:
+            st = os.stat(path)
+        except FileNotFoundError:
+            return None
+        return (st.st_mtime_ns, st.st_size)
+
+    def test_isolated_db_path_guard(self):
+        """临时 DB 隔离：DELETE/建表前后，原 DB_PATH 文件状态不变。"""
+        old_path = self._old_db_path
+        old_state = self._stat(old_path)
+        self.assertNotEqual(os.path.realpath(imagehub.DB_PATH),
+                            os.path.realpath(old_path))
+        self.assertTrue(self._db_path_isolated())
+        self.assertFalse(imagehub._pg_enabled())
+
+        imagehub._cluster_ensure()
+        self._assert_isolated_before_delete()
+        self.assertTrue(os.path.exists(imagehub.DB_PATH))
+
+        self.assertEqual(self._stat(old_path), old_state,
+                         "原 DB_PATH 被测试触碰")
 
 
 if __name__ == "__main__":

@@ -1,5 +1,17 @@
 ImageHub
 
+2026-12-13  v0.39.56 租约恢复查询与测试隔离安全修正：
+- `_cluster_ensure` 不再对全部租约历史 `fetchall()`：改用
+  `SELECT server_id, MAX(epoch) FROM cluster_leases GROUP BY server_id`
+  恢复 epoch 下限，再用原 `WHERE state='active'` 查询装回活动租约；
+  启动读取量不随历史行数增长，不新增删除/retention；
+- released / active-but-expired 仍只贡献历史 epoch，active 过期仍在 Python 跳过，
+  不复活为活动租约；Task 1/2 的扩容、epoch 恢复语义不变；
+- `tests/test_cluster_leases.py` 每个用例直接设置 `imagehub.DB_PATH` 到独立临时目录，
+  清除 `IMAGEHUB_PG_*` 并断言未启用 PG；任何 DELETE 前断言路径隔离，用例结束恢复
+  DB_PATH、schema 状态、环境变量和全局租约状态；扩容测试不再访问全局 DB 或启动真实 sweeper；
+- 新增聚合查询契约测试（真实 SQLite 连接代理记录 SQL）与 DB 隔离证据测试。
+
 2026-12-13  v0.39.55 租约 epoch 从全部历史租约恢复：
 - 修复 `_cluster_ensure` 恢复查询只取 `state='active'`，且过期判断先于 epoch 累计，
   导致重启后 released/expired 记录的高 epoch 丢失（库中只有 released epoch=7 时恢复为缺失）；
@@ -8,6 +20,7 @@ ImageHub
 - 各 server_id 的 epoch 独立累计；新授予从该 server 历史最大值 +1 开始；
 - 新增 `tests/test_cluster_leases.py::ClusterEpochRestoreTests`，使用真实
   `_cluster_ensure` 覆盖 released、active 已过期、active 未过期、新授予 max+1、跨服独立。
+- 已部署 50 中心并验证 released epoch=7 恢复且不复活；旧版备份 `/opt/Aster/app.py.bak-20261213-0.39.54-before-56b202b`。
 
 2026-12-13  v0.39.54 同域租约扩容保留旧 GPU：
 - 修复 `_cluster_acquire` 同域扩容直接 `l["gpus"] = gpus`，导致旧卡被新申请替换（旧 {0} 申请 {1} 得到 {1}）；

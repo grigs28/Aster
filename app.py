@@ -60,7 +60,7 @@ from starlette.concurrency import run_in_threadpool
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.39.55"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.39.56"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-13"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -6219,20 +6219,25 @@ def _cluster_ensure():
                 loaded TEXT, gpu_usage TEXT, updated DOUBLE PRECISION,
                 PRIMARY KEY(server_id, domain))""")
             conn.commit()
-            # 恢复必须覆盖全部历史：released / active-but-expired 也要贡献
-            # 该 server 的最大 epoch，否则重启后 epoch 回退、旧指令可被接受。
+            # epoch 下限用聚合查询：released / active-but-expired 也贡献该
+            # server 的最大 epoch，且不随租约历史增长而读取全表。
+            epoch_rows = conn.execute(
+                "SELECT server_id, MAX(epoch) FROM cluster_leases "
+                "GROUP BY server_id").fetchall()
+            # 只有 active 记录需要装回活动表；过期仍在 Python 跳过。
             rows = conn.execute(
                 "SELECT lease_id,server_id,domain,gpus,workers,mem_budget_mb,"
-                "epoch,state,expires_at,created FROM cluster_leases").fetchall()
+                "epoch,state,expires_at,created FROM cluster_leases "
+                "WHERE state='active'").fetchall()
         finally:
             conn.close()
+        for sid, max_epoch in epoch_rows:
+            _cluster_epoch[sid] = max(_cluster_epoch.get(sid, 0),
+                                      int(max_epoch or 0))
         now = time.time()
         for r in rows:
             lid, sid, dom, gpus, workers, mem, epoch, state, exp, created = r
-            _cluster_epoch[sid] = max(_cluster_epoch.get(sid, 0),
-                                      int(epoch or 0))
-            # 只有 active 且未过期的租约装回活动表；其余仅参与 epoch。
-            if state != "active" or (exp and float(exp) <= now):
+            if exp and float(exp) <= now:
                 continue
             try:
                 gset = {int(g) for g in json.loads(gpus or "[]")}

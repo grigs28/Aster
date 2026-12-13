@@ -15,7 +15,7 @@
 - 中心只管理 `(server_id, gpu)` 资源和租约，不新增模型路由、模型评分、自动选卡或中心任务队列。
 - 不修改 `domain_targets` 的静态入口路由语义；drain 只阻止新任务和新租约，不能阻断已有租约 release/renew。
 - 不暂存或提交已有的无关修改：`docs/PaddleOCR-*`、`tts_multi/workers/qwen3_tts_proxy_worker.py`。
-- 每个任务依次提升 `APP_VERSION`：0.39.54、0.39.55、0.39.56；同步更新 `NOTICE` 和 `docs/两级调度设计-2026-12-11.md` 的修复记录。
+- 每个任务依次提升 `APP_VERSION`：0.39.54、0.39.55、0.39.56（安全修正）、0.39.57（drain）；同步更新 `NOTICE` 和 `docs/两级调度设计-2026-12-11.md` 的修复记录。
 - 每个任务必须先看到新测试按预期失败，再写最小生产修复；mock 仅替代线程、外部 GPU 探测和外部网络，不断言 mock 本身。
 - 每个任务完成后运行中心聚焦测试和完整 `pytest`；完整基线为 208 passed、10 failed，已知的 10 个失败不得增加。
 - 每个任务由独立 Agent 审查 diff，主线程确认后才 commit/push/deploy；部署后核对版本、中心健康和租约行为，并保留回滚点。
@@ -124,9 +124,62 @@ Expected: 不新增失败。
 
 > 已完成 `APP_VERSION=0.39.55`（`APP_BUILD=2026-12-13`）、README badge、NOTICE、本设计文档修复记录和本计划更新。独立审查由 team lead 安排的 reviewer 执行，实现 Agent 未派发子 Agent。
 
+- [x] **Step 6: Commit、push、部署与验收**
+
+> 2026-12-13：commit `56b202b` 已 push 并部署 50 中心 0.39.55。版本、服务 active、健康检查通过；部署文件实测 released `epoch=7` 恢复为 7 且不复活。回滚备份：`/opt/Aster/app.py.bak-20261213-0.39.54-before-56b202b`。独立审查 Approved；后续补充安全审查发现测试隔离与全历史读取问题，进入 Task 2B。
+
+---
+
+### Task 2B: 租约恢复与测试隔离安全修正
+
+**Files:**
+- Modify: `app.py:63,6222-6247`
+- Modify: `tests/test_cluster_leases.py`
+- Modify: `README.md`、`NOTICE`、`docs/两级调度设计-2026-12-11.md`
+- Modify: `docs/superpowers/plans/2026-12-13-center-lease-fixes.md`
+
+**Interfaces:**
+- Consumes: `cluster_leases` 现有字段与 `_cluster_ensure()`。
+- Produces: `SELECT server_id, MAX(epoch) ... GROUP BY server_id` 恢复 epoch 下限；原始 `WHERE state='active'` 查询只装回活动记录；测试每个用例使用独立临时 SQLite。
+
+- [x] **Step 1: 写失败测试与隔离保护**
+
+新增恢复查询契约测试：只有包含 `MAX(epoch)`/`GROUP BY` 的聚合查询和 `WHERE state='active'` 的活动查询才允许通过，当前全历史读取应 RED。所有涉及 `cluster_leases` 的测试必须直接设置 `imagehub.DB_PATH` 到每用例临时目录、清除 PG 环境并断言未启用 PG；任何 `DELETE` 前断言 DB_PATH 位于该临时目录。扩容测试禁止启动真实 sweeper 或访问全局 DB。
+
+> 已新增 `ClusterRestoreQueryContractTests`（真实 SQLite 连接代理记录 SQL，不替换结果）与 `ClusterDBIsolationTests`。测试基类 `_TempDBTestCase` 每用例设置独立 `TemporaryDirectory` + `imagehub.DB_PATH`，弹出 `IMAGEHUB_PG_*` 并断言 `_pg_enabled()` 为 False；DELETE 前再次断言路径隔离；tearDown 恢复 DB_PATH、`_schema_ready`、PG 环境与全局租约状态。扩容用例置 `_cluster_ready=True`，不读库/不起 sweeper。
+
+- [x] **Step 2: 验证 RED 与隔离证据**
+
+Run: `python3 -m pytest -q tests/test_cluster_leases.py -k "aggregate or isolated"`
+Expected: 聚合查询契约测试失败；隔离断言证明后续测试不会触碰原 DB_PATH。现有 released/expired/active 行为测试继续覆盖返回值，不靠实现文本断言替代行为测试。
+
+> RED 实测：`1 failed, 1 passed`。契约测试捕获到 `SELECT ... FROM cluster_leases`（无 MAX/GROUP BY）并失败；隔离测试通过，证明各用例 DB_PATH 位于独立临时目录且原 DB_PATH 文件状态不变。
+
+- [x] **Step 3: 最小生产修复与测试加固**
+
+`_cluster_ensure` 改为两条查询：聚合每 server 最大 epoch，再只取 active 行；active 过期仍在 Python 跳过，不新增归档/删除。测试在每个用例结束恢复 DB_PATH、schema 状态、环境变量和全局租约状态，临时目录自动清理。
+
+> 已改为 `SELECT server_id, MAX(epoch) ... GROUP BY server_id` + `WHERE state='active'`；epoch 累计在活动循环之前，过期仍由 Python 跳过。未新增删除/retention。
+
+- [x] **Step 4: 验证 GREEN 与完整回归**
+
+Run: `python3 -m pytest -q tests/test_cluster_leases.py tests/test_cluster_config_center.py tests/test_cluster_config_node.py tests/test_domain_routing.py tests/test_queue_sched.py`
+Expected: 全部通过；真实 SQLite 的 released/expired/active/max+1 测试不依赖 mock 查询结果。
+
+Run: `python3 -m pytest -q --tb=no`
+Expected: 通过数随新增测试增加，失败仍仅为基线 10 项。
+
+> GREEN：契约 + 隔离 `2 passed`；聚焦回归 `69 passed`。完整套件 `220 passed, 10 failed`（Task 2 基线 `218 passed, 10 failed`），失败集合逐项一致；released/expired/active/max+1/跨服均走真实临时 SQLite。
+
+- [ ] **Step 5: 文档、版本、独立安全复审**
+
+版本改为 0.39.56，README badge、NOTICE、设计文档和计划同步。独立 reviewer 对两条安全发现逐项判 ADDRESSED/NOT ADDRESSED，并检查新 diff 是否破坏 Task 1/2 行为。
+
+> 已完成 `APP_VERSION=0.39.56`、README badge、NOTICE、设计文档 0.39.56 修复记录与本计划更新。独立安全复审由 team lead 安排的 reviewer 执行，实现 Agent 未派发子 Agent。
+
 - [ ] **Step 6: Commit、push、部署与验收**
 
-提交 `fix: 租约epoch从历史最大值恢复（0.39.55）`，附 Claude Code attribution。仅暂存本任务文件，push、备份并部署中心，验证版本、健康以及 released epoch=7 的恢复用例；记录回滚点。
+提交 `fix: 租约恢复查询与测试隔离安全修正（0.39.56）`，附 Claude Code attribution。push、备份并部署中心；用 released epoch=7 验证恢复且不复活，验证服务版本、健康和 Task 1 扩容回归，记录回滚点。
 
 ---
 
@@ -167,11 +220,11 @@ Expected: 不新增失败。
 
 - [ ] **Step 5: 文档、版本、独立审查**
 
-版本改为 0.39.56，更新 NOTICE、修复记录和计划勾选。独立 reviewer 重点检查 drain 不阻断退房、旧管理 acquire 与节点 lease/acquire 同时生效。
+版本改为 0.39.57，更新 NOTICE、修复记录和计划勾选。独立 reviewer 重点检查 drain 不阻断退房、旧管理 acquire 与节点 lease/acquire 同时生效。
 
 - [ ] **Step 6: Commit、push、部署与验收**
 
-提交 `fix: drain停止新任务和新租约（0.39.56）`，附 Claude Code attribution。仅暂存本任务文件，push、备份并部署中心，验证版本、健康、drain 转发拒绝和已有租约释放；记录回滚点。
+提交 `fix: drain停止新任务和新租约（0.39.57）`，附 Claude Code attribution。仅暂存本任务文件，push、备份并部署中心，验证版本、健康、drain 转发拒绝和已有租约释放；记录回滚点。
 
 ---
 
