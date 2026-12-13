@@ -68,9 +68,9 @@ Expected: 通过数增加，新测试全绿；失败仍仅为基线记录的 10 
 
 `APP_VERSION` 改为 0.39.54，NOTICE 与设计文档记录根因、修复和测试。独立 reviewer 检查并集、冲突和跨服边界，主线程处理审查结果。
 
-- [ ] **Step 6: Commit、push、部署与验收**
+- [x] **Step 6: Commit、push、部署与验收**
 
-> 2026-12-13：commit 已由 Task 1 实施 Agent 完成（0.39.54）；push、部署与验收待主线程执行。
+> 2026-12-13：代码 commit `e947661` 已推送 `fix/center-lease-20261213`；50 中心已部署 0.39.54，`/api/version`、服务 active、`/api/status` 无在途任务均通过，部署文件实测扩容 `{0}+{1}→{0,1}`。回滚备份：`/opt/Aster/app.py.bak-20261213-0.39.53-before-e947661`。
 
 仅暂存本任务文件及此前已确认的“包租婆”文档/索引/计划，提交 `fix: 同域租约扩容保留旧GPU（0.39.54）`，附 Claude Code attribution。push 后按经现场只读确认的中心部署路径更新，备份旧 app.py，重启 imagehub-center，验证 `/api/version`、`/api/status` 和本地扩容回归；记录回滚文件。
 
