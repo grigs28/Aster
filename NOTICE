@@ -34,10 +34,10 @@ ImageHub
   `_request_user` 读取 session 或 forwarded_user；
 - 错签名/过期/nonce 重放/坏 base64/坏 JSON/缺字段一律忽略，不抛 500，端点回到
   401；无身份头、无 session、Bearer/API Key 的既有行为保持不变；
-- 前端视频播放/下载始终使用已转发且鉴权的
-  `/api/video/jobs/{id}/content`，不再优先节点本地 `j.url`，避免中心本地
-  无节点文件时播放 401/404；新增 `tests/test_video_playback_ui.py`，用 Node
-  `vm` 执行真实 `vidWatch` 验证播放与下载地址；
+- 生成页播放/下载统一走已转发且鉴权的 `/api/video/jobs/{id}/content`；视频库历史
+  `/video/<file>` 也纳入中心 VID 转发与节点白名单，避免中心本地无节点文件时播放
+  401/404；新增 `tests/test_video_playback_ui.py`，用 Node `vm` 执行真实 `vidWatch`
+  验证播放与下载地址；
 - 测试：`tests/test_video_forward_auth.py` 扩到 42 项，覆盖中心签名注入与双头
   剥离、真实 API Key + 伪造身份头的端到端剥离、节点真实
   `/api/video/generations` 的无签名/错签名/过期/nonce 重放拒绝、无 Set-Cookie、
