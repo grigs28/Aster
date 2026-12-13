@@ -60,7 +60,7 @@ from starlette.concurrency import run_in_threadpool
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.39.56"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.39.57"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-13"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -1038,6 +1038,9 @@ def _forward_target(path):
               if isinstance(x, dict) and str(x.get("id") or "") == sid), None)
     if not s or not s.get("enabled", True):
         return "ERR", "no_server", sid
+    # drain：只停止接收新任务，不影响该服务器已有租约的 release/renew
+    if bool(s.get("drain")):
+        return "ERR", "server_draining", sid
     dcfg = (s.get("domains") or {}).get(dom)
     if not isinstance(dcfg, dict) or not dcfg.get("enabled"):
         return "ERR", "domain_disabled", sid
@@ -6349,6 +6352,10 @@ def _cluster_sweep_loop():
 
 
 def _cluster_acquire(server_id, domain, gpus, workers, mem, ttl_s, wait_s):
+    # drain 只拒绝新租约；release/renew 走独立路径，不在此拦截
+    s = _server_cfg_by_id(server_id)
+    if s is not None and bool(s.get("drain")):
+        raise ValueError("server_draining")
     gpus = {int(g) for g in (gpus or [])}
     if not gpus:
         raise ValueError("gpus 不能为空")

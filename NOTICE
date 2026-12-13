@@ -1,5 +1,13 @@
 ImageHub
 
+2026-12-13  v0.39.57 drain 阻止新任务和新租约但允许退房：
+- `_forward_target` 在服务器 `enabled=true` 且域启用时，若 `servers[].drain=true`
+  返回 `("ERR", "server_draining", sid)`，中心不再把新任务转发给 drain 服务器；
+- `_cluster_acquire` 对 drain 服务器拒绝新租约（管理端 `/api/cluster/acquire` 与
+  节点侧 `/api/cluster/lease/acquire` 共同生效），已有活动租约的
+  `/api/cluster/{release,renew}` 与 `/api/cluster/lease/{release,renew}` 不受影响；
+- drain 不写入 `_cluster_server_ok`，避免误伤退房/续约；`enabled` 语义不变。
+
 2026-12-13  v0.39.56 租约恢复查询与测试隔离安全修正：
 - `_cluster_ensure` 不再对全部租约历史 `fetchall()`：改用
   `SELECT server_id, MAX(epoch) FROM cluster_leases GROUP BY server_id`

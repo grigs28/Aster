@@ -18,6 +18,8 @@ import time
 import unittest
 from unittest import mock
 
+from fastapi import HTTPException
+
 TMP = tempfile.mkdtemp(prefix="imagehub-cluster-leases-")
 os.environ.setdefault("IMAGEHUB_DB", os.path.join(TMP, "imagehub.db"))
 os.environ.setdefault("IMAGEHUB_THUMBS", os.path.join(TMP, "thumbs"))
@@ -359,6 +361,90 @@ class ClusterDBIsolationTests(_TempDBTestCase):
 
         self.assertEqual(self._stat(old_path), old_state,
                          "原 DB_PATH 被测试触碰")
+
+
+class ClusterDrainTests(_TempDBTestCase):
+    """0.39.57：drain 拒绝新租约，但已有租约的 renew/release 不受阻断。
+
+    drain 只应加在 ``_cluster_acquire`` 与 ``_forward_target``；若混进
+    ``_cluster_server_ok``，release/renew 会被误伤。本类同时走真实
+    ``_cluster_acquire``、管理端 acquire 与节点 lease acquire 两条 API。
+    """
+
+    def setUp(self):
+        super().setUp()
+        imagehub._cluster_ready = True
+        self._managed = {"srv-drain": [0, 1, 2, 3]}
+        self._p_managed = mock.patch.object(
+            imagehub, "_cluster_managed",
+            side_effect=lambda sid: list(self._managed.get(str(sid), [])))
+        self._p_write = mock.patch.object(
+            imagehub, "_cluster_write_lease", return_value=None)
+        self._p_managed.start()
+        self._p_write.start()
+        self._drain = {"id": "srv-drain", "address": "10.0.0.10",
+                       "enabled": True, "drain": False,
+                       "domains": {"IMG": {"enabled": True}}}
+        self._p_settings = mock.patch.dict(
+            imagehub._settings, {"servers": [self._drain]}, clear=False)
+        self._p_settings.start()
+
+    def tearDown(self):
+        self._p_settings.stop()
+        self._p_write.stop()
+        self._p_managed.stop()
+        super().tearDown()
+
+    def _set_drain(self, value):
+        self._drain["drain"] = bool(value)
+
+    def test_drain_rejects_new_lease_internal(self):
+        """真实 _cluster_acquire 对 drain 服务器拒绝新申请。"""
+        self._set_drain(True)
+        with self.assertRaises(ValueError):
+            imagehub._cluster_acquire("srv-drain", "IMG", [0], 1, 0, 0, 0)
+        self.assertEqual(imagehub._cluster_leases, {})
+
+    def test_drain_rejects_new_lease_admin_api(self):
+        """旧管理端 /api/cluster/acquire 同样拒绝。"""
+        self._set_drain(True)
+        req = {"server_id": "srv-drain", "domain": "IMG", "gpus": [0],
+               "workers": 1, "ttl_s": 60, "wait_s": 0}
+        with mock.patch.object(imagehub, "_require_admin", return_value=None):
+            with self.assertRaises(HTTPException) as cm:
+                imagehub.api_cluster_acquire(req, None)
+        self.assertEqual(cm.exception.status_code, 400)
+        self.assertEqual(imagehub._cluster_leases, {})
+
+    def test_drain_rejects_new_lease_node_api(self):
+        """节点侧 /api/cluster/lease/acquire 同样拒绝。"""
+        self._set_drain(True)
+        req = {"domain": "IMG", "gpus": [0], "workers": 1,
+               "ttl_s": 60, "wait_s": 0}
+        with mock.patch.object(imagehub, "_node_lease_auth",
+                               return_value="srv-drain"):
+            with self.assertRaises(HTTPException) as cm:
+                imagehub.api_cluster_lease_acquire(req, None)
+        self.assertEqual(cm.exception.status_code, 400)
+        self.assertEqual(imagehub._cluster_leases, {})
+
+    def test_drain_keeps_active_lease_renew_and_release(self):
+        """已有活动租约在 drain 后仍可 renew 和 release（退房不阻断）。"""
+        lease = imagehub._cluster_acquire("srv-drain", "IMG", [0], 1, 0, 60, 0)
+        lid, epoch = lease["lease_id"], lease["epoch"]
+        self._set_drain(True)
+        # release/renew 的服务器校验不能被 drain 误伤。
+        self.assertTrue(imagehub._cluster_server_ok("srv-drain"))
+        with mock.patch.object(imagehub, "_node_lease_auth",
+                               return_value="srv-drain"):
+            renewed = imagehub.api_cluster_lease_renew(
+                {"lease_id": lid, "domain": "IMG", "epoch": epoch,
+                 "ttl_s": 900}, None)
+            self.assertTrue(renewed["ok"])
+            released = imagehub.api_cluster_lease_release(
+                {"lease_id": lid, "domain": "IMG", "epoch": epoch}, None)
+        self.assertTrue(released["ok"])
+        self.assertEqual(imagehub._cluster_leases[lid]["state"], "released")
 
 
 if __name__ == "__main__":

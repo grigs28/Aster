@@ -199,20 +199,20 @@ Expected: 通过数随新增测试增加，失败仍仅为基线 10 项。
 - Consumes: `servers[].drain`。
 - Produces: `_forward_target` 对 drain 返回 `("ERR", "server_draining", sid)`；`_cluster_acquire` 拒绝新租约；release/renew 保持可用。
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 构造 enabled=true、drain=true、域 enabled=true 的服务器，断言 `_forward_target` 不再返回代理 URL；真实 `_cluster_acquire` 对 drain 服务器拒绝新申请。另用活动租约验证 release 和 renew 不因 drain 被阻断。
 
-- [ ] **Step 2: 验证 RED**
+- [x] **Step 2: 验证 RED**
 
 Run: `python3 -m pytest -q tests/test_domain_routing.py tests/test_cluster_leases.py -k drain`
 Expected: 当前仍返回代理 URL并授予新租约；release/renew 保护用例应在修复前后都通过。
 
-- [ ] **Step 3: 最小修复**
+- [x] **Step 3: 最小修复**
 
 仅在 `_forward_target` 和 `_cluster_acquire` 新增 drain 拒绝。不要把 drain 加进 `_cluster_server_ok`，否则会误伤 release/renew；不改变 enabled 的既有语义。
 
-- [ ] **Step 4: 验证 GREEN 与完整回归**
+- [x] **Step 4: 验证 GREEN 与完整回归**
 
 Run: `python3 -m pytest -q tests/test_domain_routing.py tests/test_cluster_leases.py tests/test_cluster_config_center.py tests/test_cluster_config_node.py tests/test_queue_sched.py`
 Expected: 全部通过。
@@ -220,7 +220,7 @@ Expected: 全部通过。
 Run: `python3 -m pytest -q`
 Expected: 不新增失败。
 
-- [ ] **Step 5: 文档、版本、独立审查**
+- [x] **Step 5: 文档、版本、独立审查**
 
 版本改为 0.39.57，更新 NOTICE、修复记录和计划勾选。独立 reviewer 重点检查 drain 不阻断退房、旧管理 acquire 与节点 lease/acquire 同时生效。
 
