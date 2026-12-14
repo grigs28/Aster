@@ -1,6 +1,6 @@
 # TTS 多模型 API 调用说明
 
-最后更新：2026-12-13
+最后更新：2026-12-14
 
 ## 0. 接口速查（客户端只看这一节）
 
@@ -19,9 +19,12 @@ X-Api-Key: ih-...
 ```
 
 - Key 在 ImageHub 管理页「API Key」生成或查看，必须 `enabled=1`；
-- 普通 Key 可以合成/克隆/设计/查询；`api/load`、`api/unload`、LoRA 写操作需要 admin Key；
-- 合成成功返回 `audio/wav` 二进制；失败返回 JSON（通常是 `{"detail":"..."}`，
-  队列类错误可能是 `{"error":"..."}`），HTTP 状态码 4xx/5xx。
+- 普通 Key 可以合成/克隆/设计/查询；`api/load`、`api/unload` 需要 admin Key；
+- LoRA preload/unload/upload/delete 是内部运维操作，网关只认 `X-Lora-Key`；
+  中心转发会剥离该头，即使使用 admin Key 也不能经 `50:8443` 调用。未配置
+  `LORA_WRITE_KEY` 时网关返回 503。客户端只能查询并使用服务端已预置的 adapter；
+- 合成成功返回 `audio/wav` 二进制；失败返回 JSON，可能是 `{"detail":"..."}`，
+  队列类错误为 `{"error":"...","message":"..."}`（还带有队列详情），HTTP 状态码 4xx/5xx。
 
 ### 0.2 接口表
 
@@ -38,8 +41,8 @@ X-Api-Key: ih-...
 | POST | `/api/load` | 预加载模型 | **admin** |
 | POST | `/api/unload` | 卸载模型 | **admin** |
 | GET | `/api/lora` | adapter 列表 | 普通 |
-| POST | `/api/lora/preload` | 预加载 adapter | **admin** |
-| POST | `/api/lora/unload` | 卸载 adapter | **admin** |
+| POST | `/api/lora/preload` | 预加载 adapter | **内部：`X-Lora-Key`，中心外不可直接调用** |
+| POST | `/api/lora/unload` | 卸载 adapter | **内部：`X-Lora-Key`，中心外不可直接调用** |
 
 ### 0.3 第一步：查模型
 
@@ -107,7 +110,7 @@ Content-Type: application/json
 | `pronunciations` | 否 | 拼音数组 `[{"text":"行","pinyin":"HANG2","occurrence":1}]`，最多 512 条 |
 | `adapter_id` | 否 | LoRA adapter ID（`capabilities.lora=true` 或 `lora_peft=true`） |
 | `speed` | 否 | 语速，cosyvoice3 |
-| `emo_audio` / `emo_alpha` | 否 | 情感参考音频 / 强度，indextts2 系列 |
+| `emo_alpha` | 否 | 情感强度，默认 1.0，indextts2 系列；`emo_audio` 已禁用，请使用 `voice_id` 或 `instruct` |
 
 示例（Qwen 预置音色）：
 
@@ -134,6 +137,8 @@ X-Pronunciation-Applied: 0
 <WAV 二进制>
 ```
 
+注意：`X-Sample-Rate` 按模型返回，不保证所有模型都有；`X-Elapsed` 不包含中心等待、排队和模型加载时间。
+
 失败响应：
 
 ```json
@@ -148,8 +153,18 @@ X-Pronunciation-Applied: 0
 |---|---|---|
 | `model` | 是 | 音色要用于哪个模型 |
 | `file` | 是 | 参考音频（wav，≤ 20MB，建议 3~10 秒） |
-| `name` | 否 | 音色名称 |
-| `ref_text` | 否 | 参考音频对应的文字 |
+| `name` | 否 | 音色名称，最长 256 字符 |
+| `ref_text` | 按模型 | 参考音频对应文字，最长 2000 字；是否可省略见下表 |
+
+`ref_text` 不能笼统视为可选：
+
+| 模型 | 要求 |
+|---|---|
+| qwen3-tts（本网关注册路径） | 必填；若要使用 x-vector-only，请走 ImageHub 原生克隆接口并显式设置 `x_vector_only_mode=true` |
+| breeze-tts | 纯克隆时必填；使用 `voice_id + instruct` 做 direction 时按设计/风格流程处理 |
+| fish-s2-pro | 必填 |
+| gpt-sovits | 必填，参考音频必须为 3~10 秒 |
+| 其它支持克隆的模型 | 按 worker 返回的 400 提示补齐；不要把空 `ref_text` 当作通用保证 |
 
 ```bash
 curl -s -X POST https://192.168.0.50:8443/api/tts/gw/api/voices/clone \
@@ -197,7 +212,10 @@ curl -s -o out.wav https://192.168.0.50:8443/v1/audio/speech \
 
 - `POST /v1/audio/speech`：单个 qwen 语音，`apikey` 放请求体，`input` ≤2000 字；
 - `POST /api/tts/speak`：`variant` 仅 `custom` / `design`，`text` ≤2000 字；
-- `POST /api/tts/batch`：批量合成，返回 ZIP。
+- `POST /api/tts/batch`：**仅 Qwen3-TTS**，批量合成并返回 ZIP（`manifest.json` + `audio/*.wav`）。
+  - `items` 最多 200 条；每条 `id` 必填且唯一，`variant` 仅 `custom` / `clone` / `design`，单条 `text` ≤8000 字；
+  - 默认 `max_batch_tokens=12000`、`max_batch_items=3`，可按生成预算调低；
+  - **HTTP 200 的 ZIP 仍可能包含逐条失败**，必须检查 `manifest.json` 中每项的 `error`（以及批次汇总 `errors`），不能仅凭 HTTP 200 判断全部成功。
 
 ### 0.8 错误码
 
@@ -205,8 +223,10 @@ curl -s -o out.wav https://192.168.0.50:8443/v1/audio/speech \
 |---|---|---|
 | 400/422 | 参数错误：model 不在列表、text 为空/超长、body 非 JSON | 按 `detail` 修正请求 |
 | 401 | 没带 Key / Key 无效 | 加 `X-Api-Key` |
-| 403 | 普通 Key 调了 admin 接口 | 用 admin Key，或不要调 load/unload/LoRA 写 |
-| 404 | 路径不在白名单 | 检查路径是否拼错 |
+| 403 | 普通 Key 调了 admin 接口，或 LoRA 写操作未提供合法内部凭据 | load/unload 用 admin Key；LoRA 写操作不要经中心调用 |
+| 404 | 路径不在白名单，或音色/adapter 不存在 | 检查路径和资源 ID |
+| 409 | 模型未配置并发、卸载/adapter 冲突 | 先修正配置或等待冲突操作结束 |
+| 413 | 中心请求体超过 32MB | 减小文本/参考音频或分批上传 |
 | 429 | 队列满 | 降低并发或重试 |
 | 503 | 模型加载失败或资源等待超时 | 稍后重试 |
 | 501 | 该模型不支持此功能（如 design） | 换支持该能力的模型 |
@@ -243,7 +263,9 @@ curl -s -o out.wav https://192.168.0.50:8443/v1/audio/speech \
     "clone": {
       "method": "POST", "path": "/api/voices/clone",
       "content_type": "multipart/form-data",
-      "required": ["model", "file"], "optional": ["name", "ref_text"],
+      "required": ["model", "file"],
+      "optional": ["name"],
+      "conditional": {"ref_text": "是否必填按模型而定，见 §0.5"},
       "response": {"ok": true, "id": "v_xxx"}
     },
     "design": {
@@ -257,10 +279,16 @@ curl -s -o out.wav https://192.168.0.50:8443/v1/audio/speech \
     "queue": {"method": "GET", "path": "/api/queue"},
     "status": {"method": "GET", "path": "/api/status/detail"}
   },
-  "error_format": {"detail": "string"},
-  "success_headers": ["X-Audio-Seconds", "X-Elapsed", "X-RTF",
-                      "X-Sample-Rate", "X-Pronunciation-Mode",
-                      "X-Pronunciation-Applied"]
+  "error_format": {
+    "generic": {"detail": "string"},
+    "queue": {"error": "string", "message": "string"}
+  },
+  "success_headers": {
+    "usual": ["X-Audio-Seconds", "X-Elapsed", "X-RTF",
+              "X-Pronunciation-Mode", "X-Pronunciation-Applied"],
+    "conditional": ["X-Sample-Rate", "X-Model-Requested", "X-Model-Used"]
+  },
+  "notes": ["X-Elapsed 不含中心等待/排队/加载", "HTTP 200 ZIP 也需检查 manifest 逐条错误"]
 }
 ```
 
@@ -299,7 +327,7 @@ RTF = 生成耗时 / 音频时长，越低越快。
 |---|---|---|---|---|
 | qwen3-tts | ✅ 9 个 speaker | ✅ VoiceDesign | ❌ | ✅ |
 | cosyvoice3 | ❌ | ✅ instruct 设计 | ✅ instruct2 | ✅ |
-| moss-vg | ❌ | ✅ 音色描述 | ❌ | ✅ |
+| moss-vg | ❌ | ✅ 音色描述 | ❌ | ⚠️ 设计音色复用，不是普通参考音频克隆 |
 | indextts2 | ❌ | ❌ | ✅ emo_text + emo_alpha | ✅ |
 | indextts2-5 | ❌ | ❌ | ✅ emo_text + emo_alpha + duration_factor | ✅ |
 | breeze-tts | ❌ | ✅ instruction | ✅ instruction（direction） | ✅ voice_id + ref_text |
@@ -307,6 +335,8 @@ RTF = 生成耗时 / 音频时长，越低越快。
 | fish-s2-pro | ❌ | ❌ | ✅ 行内 [tag] | ✅ voice_id + ref_text |
 | gpt-sovits | ❌ | ❌ | ❌（仅语速） | ✅ voice_id + ref_text |
 | moss / moss15 系列 | ❌ | ❌ | ❌ | ✅ |
+
+MOSS-VG 的 worker 只读取音色 `description`，不读取参考音频，因此表中的“设计音色复用”不能按普通参考音频克隆理解；无描述/instruct 时会返回 400。
 
 GPT-SoVITS V5 的接入、参考音频限制与字典实测见 `docs/GPT-SoVITS-V5接入与字典测试-2026-12-08.md`；其发音控制为 `homophone_only`，需用 `tts_text` 传同音字。
 
@@ -338,8 +368,9 @@ VoxCPM2 的安装、显存/RTF 实测与 API 示例见 `docs/VoxCPM2接入与实
 - 资源调度由服务端自动处理，客户端无需关心。
 - 所有模型共用一个 `model` 参数；`/api/models` 只列设置页启用的模型并带 `capabilities`。
 - `/api/speak` 在模型未加载时自动拉起并加载；同一张卡同时只驻留一个模型，切换会卸载其他模型。
-- 合成为 WAV 二进制，元数据在响应头（`X-Audio-Seconds`/`X-Elapsed`/`X-RTF`/`X-Sample-Rate`）；
-  错误统一为 JSON `{"detail":"..."}`；排队上限/超时返回 429/504，客户端按状态码重试。
+- 合成为 WAV 二进制，元数据在响应头（`X-Audio-Seconds`/`X-Elapsed`/`X-RTF`，`X-Sample-Rate` 按模型返回）；
+  `X-Elapsed` 不含中心等待、排队和加载时间。错误可能是 `{"detail":"..."}`，队列错误也可能是
+  `{"error":"...","message":"..."}`；排队上限/超时返回 429/504，客户端按状态码和实际错误体重试。
 - 模型之间的差异**只写在各自小节**，通用契约不再重复：
 
 | 差异项 | 位置 |
@@ -365,7 +396,8 @@ curl -H 'X-Api-Key: ih-...' https://192.168.0.50:8443/api/tts/gw/api/models
 | 接口 | 要求 |
 |---|---|
 | `POST /api/speak`、`GET /api/models`、`GET /api/voices`、`/api/voices/clone`、`/api/voices/design`、`/api/pronunciation/*`、`/api/queue`、`/api/status/detail` | 任意有效 Key（user） |
-| `POST /api/load`、`/api/unload`、LoRA 写操作 | **admin** Key |
+| `POST /api/load`、`/api/unload` | **admin** Key |
+| LoRA preload/unload/upload/delete | 内部 `X-Lora-Key`；中心外不可直接调用，未配置时返回 503 |
 
 `/api/speak` 在模型未加载时会**自动拉起并加载**，外部程序（VoiceHub 等）无需调用 `/api/load`。
 
@@ -384,7 +416,7 @@ curl -s https://192.168.0.50:8443/api/tts/gw/api/models \
 ### 3.2 模型列表
 
 ```bash
-curl https://192.168.0.50:8443/api/tts/gw/api/models
+curl -H 'X-Api-Key: ih-...' https://192.168.0.50:8443/api/tts/gw/api/models
 ```
 
 返回设置页启用的模型（未勾选 GPU / 未配置 worker 的不返回）、每个 worker 的运行/加载状态与能力：
@@ -408,7 +440,7 @@ OpenAI 风格的 `/v1/models` 网关内部可用，但**不在透传白名单**�
 ### 3.2.1 状态详情（供监控面板）
 
 ```bash
-curl https://192.168.0.50:8443/api/tts/gw/api/status/detail
+curl -H 'X-Api-Key: ih-...' https://192.168.0.50:8443/api/tts/gw/api/status/detail
 ```
 
 须带 `X-Api-Key`（或 `Authorization: Bearer`）；model-status 面板在服务配置里填 `api_key` 即可。
@@ -421,13 +453,15 @@ curl https://192.168.0.50:8443/api/tts/gw/api/status/detail
 
 ```bash
 curl -X POST https://192.168.0.50:8443/api/tts/gw/api/load \
+  -H 'X-Api-Key: ih-admin-...' \
   -H 'Content-Type: application/json' \
   -d '{"model":"cosyvoice3"}'
 ```
 
-- `model`：`cosyvoice3` | `indextts2` | `moss`
-- 会先卸载其他已加载模型（24G 卡同时只驻留一个）
-- 返回 `load_s`（加载耗时）和 `mem`（显存）
+- `model` 从 `/api/models` 返回的已配置模型中选择，不要写死为 cosyvoice3/indextts2/moss；
+- 需要 **admin Key**；未配置并发/worker 的模型返回 409；
+- 会先卸载其他已加载模型（24G 卡同时只驻留一个）；
+- 成功响应为 `{"ok":true,"workers":N}`，其中 N 是已启动 worker 数；`load_s/mem` 仅是部分 worker 内部字段，不是网关 `/api/load` 的统一响应。
 
 ### 3.4 合成语音
 
@@ -447,13 +481,17 @@ curl -X POST https://192.168.0.50:8443/api/tts/gw/api/speak \
 | `text` | 要合成的文本 | 全部 |
 | `language` | `auto` / `chinese` / `english` / `French` 等 | 全部 |
 | `voice_id` | 克隆音色 ID（/api/voices/clone 返回） | 全部 clone=true 模型（含 qwen3-tts） |
-| `speaker` | 预置音色（CustomVoice） | qwen3-tts；名单见 `/api/models` 的 capabilities.preset |
+| `speaker` | 预置音色（CustomVoice） | qwen3-tts；`capabilities.preset` 只是布尔能力标记，speaker 名单见 `tts_service/models.py` 或 `/api/tts/voices` |
 | `instruct` | 设计/风格指令：qwen3-tts 为 VoiceDesign（造新音色，与 voice_id 互斥，同时传返回 400）；cosyvoice3/indextts2 为风格/情绪，可与 voice_id 同用；breeze-tts 无 voice_id 时为无参考设计，有 voice_id 时为 direction（保留音色改情绪/语速）；voxcpm2 无 voice_id 时为描述设计，有 voice_id 时为可控克隆（描述前缀） | 见能力表 |
 | `speed` | 语速 | cosyvoice3 |
-| `emo_audio` | 情感参考音频路径 | indextts2 |
-| `emo_alpha` | 情感强度 0~1 | indextts2 |
-| `max_text_tokens_per_segment` | 分段上限 | indextts2 |
-| `tokens` | 精确时长控制（预留） | moss |
+| `emo_alpha` | 情感强度，默认 1.0；`emo_audio` 已禁用，请使用 `voice_id` 或 `instruct` | indextts2 / indextts2-5 |
+| `max_text_tokens_per_segment` | 分段上限，默认 120 | indextts2 / indextts2-5 |
+| `duration_factor` | 时长倍率，默认 1.0 | indextts2-5 |
+| `speed_factor` | 语速倍率，默认 1.0，范围 0.25~4 | gpt-sovits |
+| `tokens` | 基础 moss 接收但不参与生成；moss15 系列仅限制估算的 `duration_frames`，不代表精确秒数 | moss / moss15 系列 |
+
+默认会写入服务端语音库。若不本次写入，请使用请求头 `X-Store-Library: 0`；
+仅传 JSON `"store": false` 不保证关闭。
 
 ### 3.4.1 发音控制（发音词典由 VoiceHub 维护，网关只做转换）
 
@@ -543,6 +581,7 @@ curl -X POST https://192.168.0.50:8443/api/tts/gw/api/speak \
 
 ```bash
 curl -X POST https://192.168.0.50:8443/api/tts/gw/api/voices/design \
+  -H 'X-Api-Key: ih-...' \
   -H 'Content-Type: application/json' \
   -d '{"model":"cosyvoice3","description":"年轻女性，温柔，语速偏慢","text":"你好，这是设计出来的声音。"}'
 ```
@@ -553,7 +592,7 @@ curl -X POST https://192.168.0.50:8443/api/tts/gw/api/voices/design \
 - Breeze 的三种用法：`instruct`（无 voice_id）= 无参考设计；`voice_id + instruct` = direction（保留音色改情绪/语速）；`voice_id + ref_text`（无 instruct）= 纯克隆
 - Breeze 支持行内发声标签：英文 `(laugh)` / `(sigh)` / `(cough)`，中文 `[笑]` / `[叹气]` / `[咳嗽]`
 - 返回 `id`（即 `voice_id`），后续可直接用
-- 不具备设计能力的模型（indextts2 / moss / moss15 系列）收到设计请求时，网关按 `tts_fallback` 改写为可设计模型；没有可用兜底则返回 400
+- 不具备设计能力的模型（indextts2 / moss / moss15 系列）收到设计请求时，网关按 `tts_fallback` 改写为可设计模型；没有可用兜底则返回 **501**。发生兜底时客户端必须检查 `X-Model-Requested` 与 `X-Model-Used`，确认实际执行模型，不能假设请求模型未变化
 
 实测（2026-12-08，3090）：Breeze 设计接口 6.4s 生成 2.72s 样本（24kHz）；`voice_id + instruct` 的 direction 带 `[笑]` 标签合成 2.48s；ImageHub `POST /api/tts/voices/design`（`model=breeze-tts`）可保存为设计音色并复用。
 
@@ -580,7 +619,7 @@ VoxCPM2 用「文本开头的括号描述」表达设计和风格，网关的 `i
 ```
 
 - 输出 **48kHz**，参考音频由 worker 规范化为 16kHz 单声道（≤60 秒）；
-- 单次文本建议 ≤5000 字，更长请分段；
+- 单次文本**硬上限 5000 字**，更长请分段；
 - `cfg_value` 默认 2.0，`inference_timesteps` 默认 10；
 - 有 `instruct` 时 worker 强制走 reference-only 可控克隆；极致克隆（prompt + 转写）只在无 `instruct` 时使用，避免把括号描述当正文读出来；
 - 实测 3090：加载 10.9s、单实例峰值约 5.65GB、RTF 0.79~0.88；2 个/卡。
@@ -600,8 +639,7 @@ VoxCPM2 用「文本开头的括号描述」表达设计和风格，网关的 `i
 - 能力：`GET /api/models` 的 `qwen3-tts.capabilities.lora_peft=true`
   （`lora=false` 是兼容旧单文件上传流程的标记）；
 - adapter 列表：`GET /api/tts/gw/api/lora?model=qwen3-tts`；
-- 预热：`POST /api/tts/gw/api/lora/preload {"model":"qwen3-tts","adapter_id":"yuna"}`（admin）；
-- 卸载：`POST /api/tts/gw/api/lora/unload {"model":"qwen3-tts","adapter_id":"yuna"}`（admin）；
+- 预热/卸载属于内部运维：使用 `X-Lora-Key`，**不是 admin Key**。中心会剥离该头，因此不要经 `50:8443` 调用；未配置 `LORA_WRITE_KEY` 时返回 503。客户端只使用已预置 adapter；
 - 合成：
 
 ```bash
@@ -625,7 +663,9 @@ curl -s https://192.168.0.50:8443/api/tts/gw/api/voices \
 
 如果没有模型驻留，可能返回 503；先完成一次合成或预加载再查。
 
-删除音色（`DELETE /api/voices/{id}`）目前未开放，调用会返回 501。
+`GET /api/voices` 只返回**当前运行中的首个 worker** 的音色库，不是全模型聚合，也不支持用 `model` 查询切换。没有运行 worker 时可能返回 503；先完成一次合成或预加载再查。
+
+删除音色（`DELETE /api/voices/{id}`）当前未开放，按现有路由返回 **404**。
 
 ### 3.9 VoiceHub 客户端接入
 
@@ -645,11 +685,11 @@ VoiceHub 现有路径拼接（`/api/models`、`/api/speak`、`/api/voices/*`）�
 
 注意事项：
 
-- 鉴权头是 `X-Api-Key`；`api/load`、`api/unload`、LoRA 写操作需要 admin Key，
-  VoiceHub 正常合成/克隆/设计不需要；
+- 鉴权头是 `X-Api-Key`；`api/load`、`api/unload` 需要 admin Key，LoRA 写操作则只认内部
+  `X-Lora-Key`，中心会剥离该头，不能按 admin Key 调用；
 - 首次合成自动加载模型，**不要**调用 `/api/load`；
-- 当前只有 Qwen3-TTS 有可用资源；VoiceHub 若选 CosyVoice3/IndexTTS2/MOSS 会 503，
-  其它模型会返回 503；
+- 可用模型以 `/api/models` 实时返回为准，不要把“只有 Qwen 有资源、其它模型固定 503”
+  当作永久配置。未配置模型可能返回 409，加载失败才通常是 503；
 - 请求体上限 32MB；`/api/speak` 的 `text` 上限：通用 20000 字、qwen3-tts 2000 字、voxcpm2 5000 字；
 - 连续渲染若出现“每隔一批慢约 8 秒”，是服务端空闲释放后的冷加载；
   由服务端调优，不要在 VoiceHub 侧做预热。
@@ -660,12 +700,18 @@ VoiceHub 现有路径拼接（`/api/models`、`/api/speak`、`/api/voices/*`）�
 |---|---|
 | 400/422 | 参数错误（model 不存在、缺 text、超长等） |
 | 401 | 缺少或无效 API Key |
-| 403 | 普通 Key 调用了 admin 接口 |
-| 404 | 路径不在白名单 |
+| 403 | 普通 Key 调用了 admin 接口，或 LoRA 写操作缺少内部 `X-Lora-Key` |
+| 404 | 路径不在白名单，或音色/adapter 不存在 |
+| 409 | 模型未配置并发、卸载或 adapter 操作冲突 |
+| 413 | 中心请求体超过 32MB |
 | 429 | 排队已满（queue_limit，响应带 Retry-After） |
 | 501 | 该模型不支持该功能（如 design / train），或未配置可用设计兜底 |
 | 503 | 模型未运行或加载失败 |
 | 504 | 排队超时（queue_timeout）或推理超时 |
+
+错误响应体可能是 `{"detail":"..."}`，队列错误还可能是
+`{"error":"...","message":"..."}`，应同时兼容。中心代理与网关的长任务超时时间不同，
+最终返回码还受节点/中心链路影响，**不要假设所有长任务都固定返回 504**，需按实际环境验证。
 
 ## 5. 调用示例（Python）
 

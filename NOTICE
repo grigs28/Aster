@@ -1,5 +1,9 @@
 ImageHub
 
+2026-12-14  文档：修正 TTS 多模型 API 调用说明：
+- 按当前代码修正 LoRA 鉴权、/api/load 响应、emo_audio 禁用、克隆 ref_text 条件、设计兜底 501、音色列表与错误码；
+- 补充批量 ZIP 逐条错误检查、X-Store-Library: 0、参数差异和示例鉴权；仅更新文档，不改业务代码或版本号。
+
 2026-12-13  v0.39.59 中心转发网页会话到节点视频接口：
 - 修复网页登录用户在中心提交 `/api/video/generations` 返回 401「需要登录或
   API Key」：中心 `_center_forward` 鉴权通过后仍按既有逻辑剥离 Cookie，节点
