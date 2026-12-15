@@ -6,7 +6,7 @@ ImageHub
 - 真实 middleware 验证 70 fallback URL/token 与 center_local 不转发；权限按真实处理器记录，包括匿名 launch、普通 load/unload、adapter admin、LoRA 上游 403、BFF LoRA GET service:gateway 身份、本机 VID implicit local 与公开 install.sh。记录现状不代表认可或已修复。
 - 独立审查 Task 3 Approved；聚焦 54 passed，213 行校验通过。OCR 上游没有完整 route registry，保持 known_contract 阻断；P2A、Task 2/4 与完整 P0b 不因此通过。
 
-2026-12-16  v0.39.77 TTS 安全释放 v2（团队多轮审查 Approved，待部署）：
+2026-12-16  v0.39.77 TTS 安全释放 v2（含中心兼容补丁，多轮审查 Approved，恢复部署中）：
 - `users` 只代表已 acquire 的执行权；keepalive 4xx 只标 releasing，users>0 时不停模型/不放卡；put 在 releasing 时也递减匹配 token，users=0 才启动后台 single-flight 回收。新 acquire 等新一代，旧 release_token 不得卸载新任务；`api_tts_gw` 的等待移入 `run_in_threadpool`。
 - BFF 释放链为：本地停止与 strict 端口检查 → 严格网关 queue → hard+hold → 健康/代次/blocked 核验 → 中心 release/幂等 404 → 同 token unblock。BFF 预生成并复用 hold_token/operation_id；`center_released` 后若 unblock 响应丢失，只重试同 token unblock，不重复 hard/release。
 - tts_multi 默认 soft unload 保持兼容；hard 要求持票并覆盖受跟踪、旧 draining、worker 与 aux 端口，严格 terminate/kill/wait/ss 终态。无 Popen 的 draining PID 即使无监听也必须经 pidfd、TTS cmdline/UID 身份核验、TERM/KILL 和 `/proc` 终态复核；任一未知保留 blocked/tracking 并返回 503，清理前再次复核。
@@ -15,7 +15,8 @@ ImageHub
 - 最终竞态补齐：首次同步 release 在网络前登记 pending，成功/404 才清，失败交 single-flight；同端口 listener 若复用 adopted 旧 PID，端口兜底在 TERM 前和等待后 KILL 前均对照 starttime/身份，禁止旧代次发信号，直到复用进程自然消失。
 - 第二轮补齐：late pending 同 grant 绝不重新安装，retry 网络前复核当前所有权；stopping 未确认禁止配置替换；旧 PID gone 后仅清旧 draining，不误删不同 PID 的新 Popen；adopt 扫描无监听进程并支持多 PID，pidfd+cmdline/UID/starttime fencing，身份/扫描未知及 PID 复用均不放卡。
 - 独立终审后补齐：reconcile/start 不得以 Popen 替换或 active=0 探测掩盖旧裸 PID；hard drain 释放操作锁并允许 block 前已 ADMITTED 请求完成必需启动；同 token 重入不并发 hard；同 id/epoch 重授予保留 users 并 +1；迟到 grant 独立登记、single-flight 重试且 404 幂等；BFF Popen/adopt PID 与 /proc/strict 端口共同终态；hard timeout 使用网关完整预算 +60s。
-- live draining PID、probe=0、新旧 Popen、已准入未启动、同代次 users、迟到释放与本地 live PID 等均有 RED→GREEN。主会话最终合并聚焦 96 passed、7 subtests passed；完整 pytest 812 passed、106 subtests passed、10 个既有失败（library_perf 2、tts_bff 2、tts_history 6）。中间出现的 identity-key mock AttributeError 新失败已 fail-closed 修复并复验，最终失败集合未增加。
+- live draining PID、probe=0、新旧 Popen、已准入未启动、同代次 users、迟到释放与本地 live PID 等均有 RED→GREEN。主会话最终合并聚焦 97 passed、7 subtests passed；完整 pytest 813 passed、106 subtests passed、10 个既有失败（library_perf 2、tts_bff 2、tts_history 6）。中间出现的 identity-key mock AttributeError 新失败已 fail-closed 修复并复验，最终失败集合未增加。
+- 首次维护部署时 50 因没有 `tts_multi` 包发生导入失败并自动重启；已立即用备份回滚 50 app/queue，公开入口恢复 0.39.76。新增无包子进程 RED→GREEN，`safe_kill` 改为 ImportError 可空适配；70/71 新网关健康正常，但完整版本部署与受控验收尚未完成。
 - 本项只完成 TTS 安全释放 v2，不代表完整 P1/P0b 通过；其它域租约、空闲宽限、P2A 与多机分流仍按硬门槛推进。
 
 2026-12-16  v0.39.76 P0b oldest_wait_s 全链路（已部署 50/70/71）：

@@ -77,7 +77,9 @@
 
 **Files:** `NOTICE`、`README.md`、`docs/GPU卡池多机调度方案-2026-12-14.md`、`docs/两级调度设计-2026-12-11.md`、`docs/INDEX.md`
 
-- [x] 完整 pytest 顺序运行，既有失败集合不得增加；记录所有抖动与单独复验。2026-12-16 主会话最终候选实测 812 passed、106 subtests passed、10 个既有失败（library_perf 2、tts_bff 2、tts_history 6），失败集合未增加；合并聚焦 96 passed、7 subtests passed。中间新增 identity-key mock AttributeError 已 fail-closed 修复并复验，未计入既有失败。
+- [x] 完整 pytest 顺序运行，既有失败集合不得增加；记录所有抖动与单独复验。2026-12-16 主会话最终候选实测 813 passed、106 subtests passed、10 个既有失败（library_perf 2、tts_bff 2、tts_history 6），失败集合未增加；合并聚焦 97 passed、7 subtests passed。中间新增 identity-key mock AttributeError 已 fail-closed 修复并复验，未计入既有失败。
 - [ ] 维护窗口连续三次空闲，50→71→70 部署；70/71 tts_multi 均具备同一 hard/hold 协议。
 - [ ] 用受控 TTS 请求验证：获取/续租、全域卸载、端口终态、中心 release、unblock；多条目全部成功；生产恢复后 OCR/PADDLEOCR 与公开接口正常。
 - [ ] 更新 NOTICE/README/方案/INDEX，三机同步文档；明确空闲宽限、其它域租约与重启凭据持久化是否仍待办。
+
+部署事件：首次窗口已完成 drain/三次空闲采样、旧 TTS 卸载和 50→71→70 文件替换；50 因未部署 `tts_multi` 包而导入失败，立即回滚 50 app/queue 后公开入口恢复 0.39.76。70/71 新网关健康且含预算字段。新增无包导入测试 RED→GREEN 后，完整回归 813 passed、106 subtests、10 个既有失败。两位 reviewer 已批准兼容补丁；当前保持 drain/OCR 阻断，恢复部署与验收中。

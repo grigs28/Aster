@@ -6,6 +6,7 @@ import tempfile
 import threading
 import time
 import unittest
+import subprocess
 from unittest import mock
 import urllib.error
 
@@ -53,6 +54,28 @@ class TTSLeaseV2Tests(unittest.TestCase):
         self._threads.stop()
         self._lease.stop()
         self._role.stop()
+
+    def test_center_import_without_tts_multi_package(self):
+        """50 不部署节点 TTS 包，中心仍必须可导入；节点安全工具只能可空降级。"""
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        code = r'''
+import builtins
+import sys
+real_import = builtins.__import__
+def block_tts(name, *args, **kwargs):
+    if isinstance(name, str) and (name == "tts_multi" or name.startswith("tts_multi.")):
+        raise ModuleNotFoundError("tts_multi intentionally unavailable")
+    return real_import(name, *args, **kwargs)
+builtins.__import__ = block_tts
+sys.path.insert(0, sys.argv[1])
+import app
+assert app.safe_kill is None
+'''
+        env = dict(os.environ, IMAGEHUB_DB=os.path.join(TMP, "center-import.db"))
+        result = subprocess.run([sys.executable, "-c", code, root], cwd=root,
+                                env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0,
+                         msg=(result.stdout + result.stderr)[-2000:])
 
     def test_same_generation_regrant_accumulates_users_and_pairs_puts(self):
         imagehub._TTS_LEASE.update(users=2, expires=1.0)

@@ -59,7 +59,11 @@ from starlette.middleware.sessions import SessionMiddleware
 from starlette.concurrency import run_in_threadpool
 from urllib.parse import quote
 from pydantic import BaseModel
-from tts_multi.common import safe_kill
+try:
+    from tts_multi.common import safe_kill
+except ImportError:
+    # 中心 50 不部署节点 TTS 包；节点缺失该能力时停止路径必须失败关闭。
+    safe_kill = None
 
 APP_VERSION = "0.39.77"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-15"
