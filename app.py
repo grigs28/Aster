@@ -60,7 +60,7 @@ from starlette.concurrency import run_in_threadpool
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.39.66"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.39.67"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-15"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -211,6 +211,11 @@ COMFY_INPUT = "/opt/ComfyUI/input"
 TTS_PORT = int(os.environ.get("IMAGEHUB_TTS_PORT", "5570"))
 ASR_GATEWAY_URL = os.environ.get("ASR_GATEWAY_URL", "http://127.0.0.1:5577")
 ASR_GATEWAY_KEY = os.environ.get("ASR_GATEWAY_KEY", "")
+# OCR 域网关健康地址（只读观测；默认本机 5555 MinerU / 5562 PaddleOCR）
+OCR_GATEWAY_URL = os.environ.get(
+    "IMAGEHUB_OCR_GATEWAY_URL", "http://127.0.0.1:5555").rstrip("/")
+PADDLEOCR_GATEWAY_URL = os.environ.get(
+    "IMAGEHUB_PADDLEOCR_GATEWAY_URL", "http://127.0.0.1:5562").rstrip("/")
 TTS_WORKER_PORTS = [int(x) for x in os.environ.get(
     "IMAGEHUB_TTS_PORTS", f"{TTS_PORT},{TTS_PORT + 1}").split(",") if x.strip()]
 if not TTS_WORKER_PORTS:
@@ -9671,6 +9676,117 @@ def _asr_queue_snapshot(timeout=2.0):
     return data if isinstance(data, dict) else None
 
 
+def _gateway_health_snapshot(base_url, timeout):
+    """只读读取 OCR/PADDLEOCR 网关 GET /health；最多 2s，失败返回 None。
+
+    复用禁重定向 _AGENT_OPENER；不调用任何控制接口。timeout<=0、非法 timeout、
+    不可达/非 200/坏 JSON/非对象均返回 None，由调用方跳过对应域、不伪造 0。
+    """
+    try:
+        timeout = float(timeout)
+    except (TypeError, ValueError):
+        return None
+    if timeout <= 0:
+        return None
+    timeout = min(2.0, timeout)
+    if not isinstance(base_url, str) or not base_url.strip():
+        return None
+    url = base_url.rstrip("/") + "/health"
+    try:
+        rq = urllib.request.Request(url, method="GET")
+        with _AGENT_OPENER.open(rq, timeout=timeout) as r:
+            status = getattr(r, "status", None)
+            if status is None:
+                getcode = getattr(r, "getcode", None)
+                status = getcode() if callable(getcode) else None
+            if status != 200:
+                return None
+            data = json.loads(r.read())
+    except Exception:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _node_obs_check_health_domain(health, expected):
+    """health 若携带 domain 字段必须匹配期望域名（缺省允许）。"""
+    if "domain" in health and health["domain"] != expected:
+        raise ValueError(f"网关 health domain 不是 {expected}")
+
+
+def _node_obs_ocr_payload(health):
+    """严格校验 OCR 网关 /health 并转换为域心跳 payload。
+
+    要求 ok is True、serving/waiting 存在且为非负整数（拒绝 bool/负/字符串/
+    浮点/缺字段）；active=serving，queue=waiting。OCR 网关 health 不暴露可靠
+    的已加载模型名，因此 loaded_models 固定为 []（不猜测）；lease_id="",
+    epoch=0, gpu_usage={}。
+    """
+    if not isinstance(health, dict):
+        raise ValueError("OCR 网关 health 不是对象")
+    if health.get("ok") is not True:
+        raise ValueError("OCR 网关 health ok 不为 true")
+    _node_obs_check_health_domain(health, "OCR")
+    serving = _node_obs_nonneg_int(health.get("serving"), "OCR.serving")
+    waiting = _node_obs_nonneg_int(health.get("waiting"), "OCR.waiting")
+    return {
+        "domain": "OCR",
+        "lease_id": "",
+        "epoch": 0,
+        "active_jobs": serving,
+        "queue_depth": waiting,
+        "loaded_models": [],
+        "gpu_usage": {},
+    }
+
+
+def _node_obs_paddle_payload(health):
+    """严格校验 PADDLEOCR 网关 /health 并转换为域心跳 payload。
+
+    要求 ok is True、controller 为对象且 controller.ok is True、
+    engines_state=="known"、engines 为对象、serving/waiting 为非负整数；
+    每个 engine 值须为对象且 ready 为严格 bool；loaded_models 为 ready=True
+    的 engine 名排序列表（engines 为空且 known 时是真实空列表）。控制器不可达/
+    unknown/字段缺失或非法时抛出，由调用方跳过 PADDLEOCR、不伪造 0。
+    """
+    if not isinstance(health, dict):
+        raise ValueError("PADDLEOCR 网关 health 不是对象")
+    if health.get("ok") is not True:
+        raise ValueError("PADDLEOCR 网关 health ok 不为 true")
+    _node_obs_check_health_domain(health, "PADDLEOCR")
+    controller = health.get("controller")
+    if not isinstance(controller, dict) or controller.get("ok") is not True:
+        raise ValueError("PADDLEOCR 控制器不可达或未就绪")
+    if health.get("engines_state") != "known":
+        raise ValueError("PADDLEOCR engines_state 不是 known")
+    engines = health.get("engines")
+    if not isinstance(engines, dict):
+        raise ValueError("PADDLEOCR engines 不是对象")
+    serving = _node_obs_nonneg_int(health.get("serving"),
+                                   "PADDLEOCR.serving")
+    waiting = _node_obs_nonneg_int(health.get("waiting"),
+                                   "PADDLEOCR.waiting")
+    loaded = []
+    for name, node in engines.items():
+        if not isinstance(name, str) or not name:
+            raise ValueError("PADDLEOCR engine 名不是非空字符串")
+        if not isinstance(node, dict):
+            raise ValueError(f"PADDLEOCR engine {name} 不是对象")
+        ready = node.get("ready")
+        if not isinstance(ready, bool):
+            raise ValueError(f"PADDLEOCR engine {name}.ready 不是 bool")
+        if ready:
+            loaded.append(name)
+    return {
+        "domain": "PADDLEOCR",
+        "lease_id": "",
+        "epoch": 0,
+        "active_jobs": serving,
+        "queue_depth": waiting,
+        "loaded_models": sorted(set(loaded)),
+        "gpu_usage": {},
+    }
+
+
 def _node_obs_asr_loaded(hot):
     """从 ASR 队列快照 hot 解析已加载模型；None/缺失为空列表。"""
     if hot is None:
@@ -9976,17 +10092,19 @@ def _node_obs_enabled_img_vid_domains():
 
 
 def _node_domain_observation(deadline=None, clock=None):
-    """仅返回有可靠来源的域观测（P0b：IMG/VID 按本机 shapes 过滤 + ASR）。
+    """仅返回有可靠来源的域观测（P0b：IMG/VID/ASR/TTS/OCR/PADDLEOCR）。
 
     IMG/VID 仅在本机只读 shapes 中对应域存在且 enabled 时上报（取自本地
     queue_sched 快照）；缺失/禁用跳过，不伪造 0。ASR 只读读取 ASR 网关
     /api/queue，映射 active/waiting（含 loading_total）与 hot 已加载模型。
     TTS 由只读统一适配器组合本地 _sched tts target、租约等待、加载 active、
     异步 synth 任务、网关 targets/loading 与本地/网关 Qwen 去重；本地 sched
-    或网关快照不可达/结构或字段非法时跳过 TTS、不伪造 0。OCR/PADDLEOCR 仍
-    无可靠完整来源，保持缺测、不读网关、不伪造 0。网关不可达/非 200/非法
-    JSON/结构或字段非法时跳过对应域；单域采集或解析异常仅跳过该域。本函数
-    只读，不改变队列/模型/租约/路由。
+    或网关快照不可达/结构或字段非法时跳过 TTS、不伪造 0。OCR/PADDLEOCR 只读
+    读取各自网关 GET /health：OCR 映射 serving/waiting（loaded_models 无可靠
+    模型名固定 []）；PADDLEOCR 要求 controller.ok 且 engines_state=="known"，
+    engines ready 名映射 loaded_models，控制器不可达/unknown 跳过、不伪造 0。
+    网关不可达/非 200/非法 JSON/结构或字段非法时跳过对应域；单域采集或解析
+    异常仅跳过该域。本函数只读，不改变队列/模型/租约/路由。
     """
     clock = clock or time.monotonic
     out = []
@@ -10044,6 +10162,28 @@ def _node_domain_observation(deadline=None, clock=None):
     except Exception as e:
         _cluster_hb_warn(
             f"节点域观测跳过 TTS: {type(e).__name__}: {str(e)[:120]}")
+    # OCR / PADDLEOCR：只读网关 /health；各自独立 try/except，单域失败跳过
+    for domain, base_url, convert in (
+            ("OCR", OCR_GATEWAY_URL, _node_obs_ocr_payload),
+            ("PADDLEOCR", PADDLEOCR_GATEWAY_URL,
+             _node_obs_paddle_payload)):
+        try:
+            timeout = 2.0
+            if deadline is not None:
+                remaining = deadline - clock()
+                if remaining <= 0:
+                    raise ValueError(
+                        f"心跳 deadline 已过，跳过 {domain} 网关健康快照")
+                timeout = min(timeout, remaining)
+            health = _gateway_health_snapshot(base_url, timeout)
+            if health is None:
+                raise ValueError(
+                    f"{domain} 网关 health 不可达或响应非法")
+            out.append(convert(health))
+        except Exception as e:
+            _cluster_hb_warn(
+                f"节点域观测跳过 {domain}: {type(e).__name__}: "
+                f"{str(e)[:120]}")
     return out
 
 

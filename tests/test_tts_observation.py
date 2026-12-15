@@ -32,6 +32,14 @@ import app as imagehub
 
 
 EMPTY_GW = {"targets": {}, "hot": None, "loading": {}, "loading_total": 0}
+OCR_HEALTH = {"ok": True, "domain": "OCR", "serving": 4, "waiting": 1}
+PADDLE_HEALTH = {
+    "ok": True, "domain": "PADDLEOCR", "serving": 2, "waiting": 3,
+    "controller": {"ok": True, "state": "idle"},
+    "engines_state": "known",
+    "engines": {"vl": {"ready": True, "state": "ready"},
+                "v6": {"ready": False, "state": "stopped"}},
+}
 
 
 class _Boom(BaseException):
@@ -152,6 +160,13 @@ def env(monkeypatch):
                         lambda timeout=2.0: None)
     monkeypatch.setattr(imagehub, "_gateway_queue_snapshot",
                         lambda timeout=2: copy.deepcopy(EMPTY_GW))
+    # 本文件聚焦 TTS；OCR/PADDLEOCR 用固定合法 health 避免网络与额外告警
+    monkeypatch.setattr(
+        imagehub, "_gateway_health_snapshot",
+        lambda base_url, timeout: copy.deepcopy(
+            OCR_HEALTH if base_url == imagehub.OCR_GATEWAY_URL
+            else PADDLE_HEALTH
+            if base_url == imagehub.PADDLEOCR_GATEWAY_URL else None))
     try:
         yield {"warns": warns}
     finally:
@@ -512,7 +527,8 @@ def _enable_obs(env, monkeypatch):
 def test_observation_includes_tts_and_isolates_domains(env, monkeypatch):
     _enable_obs(env, monkeypatch)
     obs = imagehub._node_domain_observation()
-    assert [x["domain"] for x in obs] == ["IMG", "VID", "TTS"]
+    assert [x["domain"] for x in obs] == [
+        "IMG", "VID", "TTS", "OCR", "PADDLEOCR"]
     by = {x["domain"]: x for x in obs}
     assert by["IMG"]["active_jobs"] == 1
     assert by["VID"]["active_jobs"] == 2
@@ -524,16 +540,23 @@ def test_observation_includes_tts_and_isolates_domains(env, monkeypatch):
     assert by["TTS"]["lease_id"] == ""
     assert by["TTS"]["epoch"] == 0
     assert by["TTS"]["gpu_usage"] == {}
+    # OCR/PADDLEOCR 与 TTS 同轮真实生产者输出
+    assert by["OCR"]["active_jobs"] == 4
+    assert by["OCR"]["queue_depth"] == 1
+    assert by["OCR"]["loaded_models"] == []
+    assert by["PADDLEOCR"]["active_jobs"] == 2
+    assert by["PADDLEOCR"]["queue_depth"] == 3
+    assert by["PADDLEOCR"]["loaded_models"] == ["vl"]
     assert env["warns"] == []
 
-    # TTS 网关非法只跳过 TTS，IMG/VID 仍上报
+    # TTS 网关非法只跳过 TTS，IMG/VID/OCR/PADDLEOCR 仍上报
     monkeypatch.setattr(imagehub, "_gateway_queue_snapshot",
                         lambda timeout=2: {"targets": [], "loading_total": 0})
     obs = {x["domain"]: x for x in imagehub._node_domain_observation()}
-    assert sorted(obs) == ["IMG", "VID"]
+    assert sorted(obs) == ["IMG", "OCR", "PADDLEOCR", "VID"]
     assert len(env["warns"]) == 1 and "TTS" in env["warns"][0]
 
-    # IMG 目标非法只跳过 IMG，VID 与 TTS 仍上报
+    # IMG 目标非法只跳过 IMG，VID 与 TTS/OCR/PADDLEOCR 仍上报
     env["warns"].clear()
     imagehub._sched = _FakeSched({
         "targets": {
@@ -544,10 +567,10 @@ def test_observation_includes_tts_and_isolates_domains(env, monkeypatch):
     monkeypatch.setattr(imagehub, "_gateway_queue_snapshot",
                         lambda timeout=2: copy.deepcopy(EMPTY_GW))
     obs = {x["domain"]: x for x in imagehub._node_domain_observation()}
-    assert sorted(obs) == ["TTS", "VID"]
+    assert sorted(obs) == ["OCR", "PADDLEOCR", "TTS", "VID"]
     assert obs["TTS"]["active_jobs"] == 0
 
-    # TTS 与 ASR/IMG/VID 同时存在互不影响（排序按字母，TTS 在 VID 前）
+    # TTS 与 ASR/IMG/VID/OCR/PADDLEOCR 同时存在互不影响
     env["warns"].clear()
     imagehub._sched = _FakeSched(
         {"targets": {"direct:qwen": {"active": 0, "waiting": 0},
@@ -558,7 +581,8 @@ def test_observation_includes_tts_and_isolates_domains(env, monkeypatch):
                                                   "waiting": 2}},
                             "hot": None, "loading_total": 0})
     obs = imagehub._node_domain_observation()
-    assert sorted(x["domain"] for x in obs) == ["ASR", "IMG", "TTS", "VID"]
+    assert sorted(x["domain"] for x in obs) == [
+        "ASR", "IMG", "OCR", "PADDLEOCR", "TTS", "VID"]
     assert {x["domain"]: x for x in obs}["TTS"]["active_jobs"] == 0
 
 
@@ -576,6 +600,8 @@ def test_observation_deadline_past_skips_tts_gateway_only(env, monkeypatch):
     assert calls == []
     assert sorted(obs) == ["IMG", "VID"]
     assert any("TTS" in w for w in env["warns"])
+    # OCR/PADDLEOCR 也受同一 deadline 约束，剩余 <=0 不请求
+    assert not any(x in obs for x in ("OCR", "PADDLEOCR"))
 
 
 # ── 被动性：绝不调用控制函数，不持锁做网络 ─────────────────────
@@ -616,7 +642,8 @@ def test_observation_passive_no_control_calls_and_no_locks_held(env, monkeypatch
     lease_before = copy.deepcopy(imagehub._TTS_LEASE)
     sched_before = copy.deepcopy(imagehub._sched.snap)
     obs = imagehub._node_domain_observation()
-    assert [x["domain"] for x in obs] == ["IMG", "VID", "TTS"]
+    assert [x["domain"] for x in obs] == [
+        "IMG", "VID", "TTS", "OCR", "PADDLEOCR"]
     assert lock_states == {"lease": True, "jobs": True, "obs": True,
                            "cond_owned": False}
     assert imagehub._sched.snapshot_calls == 1

@@ -234,6 +234,7 @@ _lease_lock = threading.Lock()
 _lease = {"id": "", "epoch": 0, "expires": 0.0}
 _lease_state = {"unloading": False}
 _serving = 0                 # 已拿到租约、正在加载/转发/读上传体的请求数
+_waiting = 0                 # 尚未进入 serving 的等待数（租约/卸载/ensure/touch）
 _serving_since = 0.0         # 最早的 serving 请求开始时间（用于卡死判定）
 _unreachable = 0             # 引擎控制面连续不可达次数（用于释放僵尸租约）
 _stats = {"acquired": 0, "released": 0, "timeouts": 0, "loads": 0,
@@ -254,6 +255,24 @@ def _serving_exit():
         _serving = max(0, _serving - 1)
         if _serving == 0:
             _serving_since = 0.0
+
+
+def _waiting_enter():
+    global _waiting
+    with _lease_lock:
+        _waiting += 1
+
+
+def _waiting_exit():
+    global _waiting
+    with _lease_lock:
+        _waiting = max(0, _waiting - 1)
+
+
+def _serving_waiting_snapshot():
+    """只读快照：返回 (serving, waiting) 非负整数，用于 /health。"""
+    with _lease_lock:
+        return max(0, int(_serving)), max(0, int(_waiting))
 
 
 def _lease_valid():
@@ -681,6 +700,7 @@ class Handler(BaseHTTPRequestHandler):
             # 用规范化路径转发，保证“门控看到的路径”与上游执行的是同一个
             self.path = norm + self.path[len(raw):]
         if norm == "/health":
+            obs_serving, obs_waiting = _serving_waiting_snapshot()
             if CONTROLLER_URL:
                 ch = _controller_call("GET", "/health", timeout=5,
                                       need_token=False)
@@ -722,12 +742,15 @@ class Handler(BaseHTTPRequestHandler):
                     "engines": engines,
                     # 控制器不可达时 engines 为空，必须与“控制器真的没有引擎”区分
                     "engines_state": "known" if known else "unknown",
+                    "serving": obs_serving,
+                    "waiting": obs_waiting,
                 }).encode()
             else:
                 body = json.dumps({"ok": True, "gateway": GATEWAY_VERSION,
                                    "domain": DOMAIN,
                                    "lease": bool(_lease["id"]),
-                                   "serving": _serving,
+                                   "serving": obs_serving,
+                                   "waiting": obs_waiting,
                                    "stats": dict(_stats)}).encode()
             self.send_response(200)
             self.send_header("Content-Type",
@@ -770,96 +793,115 @@ class Handler(BaseHTTPRequestHandler):
 
     def _serve_controller(self, cfg, engine):
         rid = uuid.uuid4().hex
-        r = _controller_call(
-            "POST", "/ensure",
-            {"engine": engine, "request_id": rid, "wait_s": CONTROLLER_WAIT_S},
-            timeout=min(CONTROLLER_WAIT_S + 30, 9300))
-        if not r.get("ok"):
-            err = str(r.get("error") or "engine_unavailable")
-            # 中心/控制器侧 504（lease_wait_timeout/engine_load_timeout）与
-            # 网关侧等待超时都算“等太久”，其它一律 503。
-            code = 504 if (r.get("http") == 504 or "timeout" in err) else 503
-            self._fail(code, err)
-            return
-        t = _controller_call("POST", "/touch",
-                             {"request_id": rid, "engine": engine,
-                              "phase": "start"}, timeout=5)
-        if not t.get("ok"):
-            # 活动没登记成功：控制器可能在 5 秒倒计时后停引擎/放卡，
-            # 不能继续转发（否则等于绕过 ensure 的保活）。
-            self._fail(503, str(t.get("error") or "touch_failed"))
-            return
-        stop = threading.Event()
-        done = threading.Event()
-
-        def _end():
-            # end 重试：瞬时抖动不能让活动一直挂到控制器 stale 上限
-            for attempt in range(3):
-                r2 = _controller_call("POST", "/touch",
-                                      {"request_id": rid, "engine": engine,
-                                       "phase": "end"}, timeout=3)
-                if r2.get("ok"):
-                    return True
-                if attempt < 2:
-                    time.sleep(0.5)
-            print(f"controller touch(end) failed engine={engine} "
-                  f"request={rid[:8]}", flush=True)
-            return False
-
-        def _worker():
-            # heartbeat 与 end 都由同一个线程顺序发出：end 之后不可能再有
-            # 落后的 heartbeat 把活动重新登记（避免幽灵活动）。
-            try:
-                while not stop.wait(10):
-                    h = _controller_call("POST", "/touch",
-                                         {"request_id": rid, "engine": engine,
-                                          "phase": "heartbeat"}, timeout=3)
-                    if not h.get("ok"):
-                        # 不中断在途请求（控制器可能瞬时抖动），但必须留痕
-                        print(f"controller heartbeat failed engine={engine} "
-                              f"request={rid[:8]} "
-                              f"err={h.get('error') or 'unknown'}", flush=True)
-            finally:
-                try:
-                    _end()
-                finally:
-                    done.set()
-
-        th = threading.Thread(target=_worker, daemon=True, name="ocr-touch-hb")
-        th.start()
+        # ensure/touch(start) 期间尚未接单：计入 waiting；任一失败返回前退出。
+        _waiting_enter()
         try:
-            self._forward(cfg.get("upstream"))
+            r = _controller_call(
+                "POST", "/ensure",
+                {"engine": engine, "request_id": rid,
+                 "wait_s": CONTROLLER_WAIT_S},
+                timeout=min(CONTROLLER_WAIT_S + 30, 9300))
+            if not r.get("ok"):
+                err = str(r.get("error") or "engine_unavailable")
+                # 中心/控制器侧 504（lease_wait_timeout/engine_load_timeout）与
+                # 网关侧等待超时都算“等太久”，其它一律 503。
+                code = 504 if (r.get("http") == 504 or "timeout" in err) else 503
+                self._fail(code, err)
+                return
+            t = _controller_call("POST", "/touch",
+                                 {"request_id": rid, "engine": engine,
+                                  "phase": "start"}, timeout=5)
+            if not t.get("ok"):
+                # 活动没登记成功：控制器可能在 5 秒倒计时后停引擎/放卡，
+                # 不能继续转发（否则等于绕过 ensure 的保活）。
+                self._fail(503, str(t.get("error") or "touch_failed"))
+                return
         finally:
-            stop.set()
-            # 等 worker 完成最后 touch(end)；heartbeat 超时 3s，正常很快返回
-            if not done.wait(timeout=15):
-                print(f"controller touch worker stuck request={rid[:8]}",
-                      flush=True)
+            _waiting_exit()
+        # 成功接单后进入 serving，覆盖 forward 与 heartbeat/end worker 生命周期。
+        _serving_enter()
+        try:
+            stop = threading.Event()
+            done = threading.Event()
+
+            def _end():
+                # end 重试：瞬时抖动不能让活动一直挂到控制器 stale 上限
+                for attempt in range(3):
+                    r2 = _controller_call("POST", "/touch",
+                                          {"request_id": rid, "engine": engine,
+                                           "phase": "end"}, timeout=3)
+                    if r2.get("ok"):
+                        return True
+                    if attempt < 2:
+                        time.sleep(0.5)
+                print(f"controller touch(end) failed engine={engine} "
+                      f"request={rid[:8]}", flush=True)
+                return False
+
+            def _worker():
+                # heartbeat 与 end 都由同一个线程顺序发出：end 之后不可能再有
+                # 落后的 heartbeat 把活动重新登记（避免幽灵活动）。
+                try:
+                    while not stop.wait(10):
+                        h = _controller_call("POST", "/touch",
+                                             {"request_id": rid,
+                                              "engine": engine,
+                                              "phase": "heartbeat"}, timeout=3)
+                        if not h.get("ok"):
+                            # 不中断在途请求（控制器可能瞬时抖动），但必须留痕
+                            print(f"controller heartbeat failed engine={engine} "
+                                  f"request={rid[:8]} "
+                                  f"err={h.get('error') or 'unknown'}",
+                                  flush=True)
+                finally:
+                    try:
+                        _end()
+                    finally:
+                        done.set()
+
+            th = threading.Thread(target=_worker, daemon=True,
+                                  name="ocr-touch-hb")
+            th.start()
+            try:
+                self._forward(cfg.get("upstream"))
+            finally:
+                stop.set()
+                # 等 worker 完成最后 touch(end)；heartbeat 超时 3s，正常很快返回
+                if not done.wait(timeout=15):
+                    print(f"controller touch worker stuck request={rid[:8]}",
+                          flush=True)
+        finally:
+            _serving_exit()
 
     def _serve_cluster(self, cfg=None):
+        # 租约/卸载等待期间计入 waiting；进入正式 serving 前退出 waiting。
+        _waiting_enter()
         try:
-            if not _lease_acquire():
-                self._fail(504, "queue_timeout")
+            try:
+                if not _lease_acquire():
+                    self._fail(504, "queue_timeout")
+                    return
+            except Exception:
+                self._fail(503, "lease_unavailable")
                 return
-        except Exception:
-            self._fail(503, "lease_unavailable")
-            return
-        if not _wait_not_unloading():
-            self._fail(503, "busy")
-            return
-        # 等待 unload 期间 monitor 可能已释放租约：再确认/重新申请一次
-        try:
-            if not _lease_acquire():
-                self._fail(504, "queue_timeout")
+            if not _wait_not_unloading():
+                self._fail(503, "busy")
                 return
-        except Exception:
-            self._fail(503, "lease_unavailable")
-            return
-        with _lease_lock:
-            valid = _lease_valid()
-        if not valid:
-            self._fail(503, "lease_lost")
-            return
+            # 等待 unload 期间 monitor 可能已释放租约：再确认/重新申请一次
+            try:
+                if not _lease_acquire():
+                    self._fail(504, "queue_timeout")
+                    return
+            except Exception:
+                self._fail(503, "lease_unavailable")
+                return
+            with _lease_lock:
+                valid = _lease_valid()
+            if not valid:
+                self._fail(503, "lease_lost")
+                return
+        finally:
+            _waiting_exit()
         _serving_enter()
         try:
             if cfg is None:

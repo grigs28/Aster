@@ -22,7 +22,8 @@ GATEWAY = os.path.join(ROOT, "ocr_gateway.py")
 TOKEN = "c" * 32
 
 STATE = {"ensure": [], "touch": [], "times": [], "fail": False,
-         "start_fail": False, "hits": 0, "bare": False, "nosignal": False}
+         "start_fail": False, "hits": 0, "bare": False, "nosignal": False,
+         "ensure_delay": 0.0, "up_delay": 0.0}
 
 
 class Ctrl(BaseHTTPRequestHandler):
@@ -67,6 +68,8 @@ class Ctrl(BaseHTTPRequestHandler):
             return
         if self.path == "/ensure":
             STATE["ensure"].append(req)
+            if STATE["ensure_delay"]:
+                time.sleep(STATE["ensure_delay"])
             if STATE["fail"] == "503":
                 self._j(503, {"ok": False, "error": "lease_unavailable"})
                 return
@@ -104,6 +107,8 @@ class Upstream(BaseHTTPRequestHandler):
         self.rfile.read(n)
         if "slow" in self.path:
             time.sleep(12)
+        elif "hold" in self.path and STATE["up_delay"]:
+            time.sleep(STATE["up_delay"])
         STATE["hits"] += 1
         b = json.dumps({"up": self.path}).encode()
         self.send_response(200)
@@ -205,6 +210,11 @@ def test_health_whitelist(setup):
     assert h["controller"] == {"ok": True, "state": "idle"}
     assert h["engines"]["v6"]["ready"] is True
     assert h["engines_state"] == "known"
+    assert type(h["serving"]) is int and h["serving"] >= 0
+    assert type(h["waiting"]) is int and h["waiting"] >= 0
+    assert "serving" not in h["controller"]
+    assert "waiting" not in h["controller"]
+    assert "request_id" not in json.dumps(h)
     assert "secret-internal-id" not in json.dumps(h)
 
 
@@ -256,6 +266,96 @@ def test_bare_2xx_success_and_loaded_engine_fields(setup):
     assert h["engines"]["vl"] == {"ready": True, "state": "ready"}
     assert h["engines"]["v6"] == {"ready": False, "state": "stopped"}
     assert h["engines_state"] == "known"
+    assert type(h["serving"]) is int and h["serving"] >= 0
+    assert type(h["waiting"]) is int and h["waiting"] >= 0
+
+
+def _get_health(port):
+    return json.loads(urllib.request.urlopen(
+        f"http://127.0.0.1:{port}/health", timeout=10).read())
+
+
+def _wait_health(port, pred, timeout=10):
+    end = time.time() + timeout
+    last = None
+    while time.time() < end:
+        last = _get_health(port)
+        if pred(last):
+            return last
+        time.sleep(0.05)
+    raise AssertionError(f"health condition not met, last={last}")
+
+
+def test_health_counts_waiting_then_serving_and_releases(setup):
+    port, _ctrl, _up = setup
+    assert _get_health(port)["serving"] == 0
+    assert _get_health(port)["waiting"] == 0
+    STATE["ensure_delay"] = 1.5
+    STATE["up_delay"] = 1.5
+    result = []
+
+    def _call_thread():
+        result.append(_call(port, "/ocr/hold"))
+
+    try:
+        th = threading.Thread(target=_call_thread)
+        th.start()
+        h = _wait_health(port, lambda x: x["waiting"] >= 1)
+        assert h["serving"] == 0
+        assert h["controller"]["ok"] is True
+        # ensure 等待期间只计 waiting；接单后 waiting 退出、serving 计入
+        h = _wait_health(port, lambda x: x["serving"] >= 1)
+        assert h["waiting"] == 0
+        th.join(timeout=30)
+        assert result == [(200, '{"up": "/ocr/hold"}')]
+    finally:
+        STATE["ensure_delay"] = 0.0
+        STATE["up_delay"] = 0.0
+    _wait_health(port, lambda x: x["serving"] == 0 and x["waiting"] == 0)
+    # 失败路径（ensure 503）同样不泄漏计数
+    STATE["fail"] = "503"
+    try:
+        st, _ = _call(port, "/layout-parsing")
+    finally:
+        STATE["fail"] = False
+    assert st == 503
+    _wait_health(port, lambda x: x["serving"] == 0 and x["waiting"] == 0)
+
+
+def test_health_with_unreachable_controller_still_reports_counts():
+    ctrl, up = _serve(Ctrl), _serve(Upstream)
+    dead_port = _free_port()
+    port = _free_port()
+    token_file = os.path.join(os.path.dirname(__file__), "_ctl_dead.token")
+    with open(token_file, "w", encoding="utf-8") as f:
+        f.write(TOKEN)
+    routes = {"/layout-parsing": {
+        "upstream": f"http://127.0.0.1:{up.server_port}"}}
+    proc = _run_gateway({
+        "OCR_GATEWAY_ROUTES": json.dumps(routes),
+        "OCR_GATEWAY_CONTROLLER_URL": f"http://127.0.0.1:{dead_port}",
+        "OCR_GATEWAY_CONTROLLER_TOKEN_FILE": token_file,
+        "OCR_GATEWAY_CONTROLLER_WAIT_S": "5",
+    }, port)
+    try:
+        time.sleep(1)
+        h = _get_health(port)
+        assert h["controller"]["ok"] is False
+        assert h["engines_state"] == "unknown"
+        assert type(h["serving"]) is int and h["serving"] >= 0
+        assert type(h["waiting"]) is int and h["waiting"] >= 0
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        ctrl.shutdown()
+        up.shutdown()
+        try:
+            os.remove(token_file)
+        except OSError:
+            pass
 
 
 def test_unknown_path_404_no_upstream(setup):
@@ -317,6 +417,8 @@ def test_untrusted_controller_peer_fail_closed():
         assert h["controller"]["ok"] is False
         assert h["controller"]["error"] == "controller_untrusted"
         assert h["engines_state"] == "unknown"
+        assert type(h["serving"]) is int and h["serving"] >= 0
+        assert type(h["waiting"]) is int and h["waiting"] >= 0
     finally:
         proc.terminate()
         try:

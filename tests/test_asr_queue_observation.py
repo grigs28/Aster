@@ -219,6 +219,20 @@ _IMG_VID_TARGETS = {
     "direct:qwen": {"active": 1, "waiting": 2},
     "direct:h3v": {"active": 0, "waiting": 1},
 }
+_OCR_HEALTH = {"ok": True, "domain": "OCR", "serving": 0, "waiting": 0}
+_PADDLE_HEALTH = {
+    "ok": True, "domain": "PADDLEOCR", "serving": 0, "waiting": 0,
+    "controller": {"ok": True, "state": "idle"},
+    "engines_state": "known", "engines": {},
+}
+
+
+def _fake_health(base_url, timeout):
+    if base_url == imagehub.OCR_GATEWAY_URL:
+        return dict(_OCR_HEALTH)
+    if base_url == imagehub.PADDLEOCR_GATEWAY_URL:
+        return dict(_PADDLE_HEALTH)
+    return None
 
 
 def _observe(monkeypatch, snap=None, snap_exc=None, deadline=None,
@@ -243,6 +257,9 @@ def _observe(monkeypatch, snap=None, snap_exc=None, deadline=None,
         mp.setattr(imagehub, "_asr_queue_snapshot", fake_snapshot)
         # 本文件聚焦 ASR；TTS 适配器由 test_tts_observation.py 覆盖
         mp.setattr(imagehub, "_node_obs_tts_payload", lambda **kw: None)
+        # OCR/PADDLEOCR 由 test_ocr_paddle_observation.py 覆盖，此处用
+        # 固定合法 health 保证同轮真实生产者不产生额外网络/告警
+        mp.setattr(imagehub, "_gateway_health_snapshot", _fake_health)
         if warn_mock is not None:
             mp.setattr(imagehub, "_cluster_hb_warn", warn_mock)
         if deadline is None:
@@ -264,7 +281,8 @@ def test_asr_valid_empty_queue_reports_real_zero(monkeypatch):
     }, warn=warn.append)
     assert len(calls) == 1
     by = _by_domain(obs)
-    assert [x["domain"] for x in obs] == ["IMG", "VID", "ASR"]
+    assert [x["domain"] for x in obs] == [
+        "IMG", "VID", "ASR", "OCR", "PADDLEOCR"]
     assert by["ASR"] == {
         "domain": "ASR",
         "lease_id": "",
@@ -359,7 +377,7 @@ def test_asr_invalid_snapshot_skips_without_fake_zero(monkeypatch, snap):
     obs, _ = _observe(monkeypatch, snap=snap, warn=warns.append)
     domains = [x["domain"] for x in obs]
     assert "ASR" not in domains
-    assert domains == ["IMG", "VID"]
+    assert domains == ["IMG", "VID", "OCR", "PADDLEOCR"]
     assert len(warns) == 1
 
 
@@ -369,7 +387,8 @@ def test_asr_unreachable_or_exception_skips_without_fake_zero(monkeypatch):
                    {"snap": {}}):
         warns = []
         obs, _ = _observe(monkeypatch, warn=warns.append, **kwargs)
-        assert [x["domain"] for x in obs] == ["IMG", "VID"]
+        assert [x["domain"] for x in obs] == [
+            "IMG", "VID", "OCR", "PADDLEOCR"]
         assert len(warns) == 1
 
 
@@ -383,7 +402,8 @@ def test_asr_skip_does_not_affect_img_vid_and_vice_versa(monkeypatch):
     obs, _ = _observe(monkeypatch, snap={
         "targets": {}, "hot": None, "loading_total": 0,
     }, targets=targets, warn=warns.append)
-    assert [x["domain"] for x in obs] == ["VID", "ASR"]
+    assert [x["domain"] for x in obs] == [
+        "VID", "ASR", "OCR", "PADDLEOCR"]
     assert _by_domain(obs)["ASR"]["active_jobs"] == 0
 
     # 调度快照异常只跳过 IMG/VID，ASR 仍上报
@@ -396,9 +416,10 @@ def test_asr_skip_does_not_affect_img_vid_and_vice_versa(monkeypatch):
                        "targets": {"asr:m": {"active": 1, "waiting": 2}},
                        "hot": "asr:m", "loading_total": 0})
         mp.setattr(imagehub, "_node_obs_tts_payload", lambda **kw: None)
+        mp.setattr(imagehub, "_gateway_health_snapshot", _fake_health)
         mp.setattr(imagehub, "_cluster_hb_warn", warn2.append)
         obs2 = imagehub._node_domain_observation()
-    assert [x["domain"] for x in obs2] == ["ASR"]
+    assert [x["domain"] for x in obs2] == ["ASR", "OCR", "PADDLEOCR"]
     assert _by_domain(obs2)["ASR"]["active_jobs"] == 1
     assert _by_domain(obs2)["ASR"]["queue_depth"] == 2
     assert len(warn2) == 1
@@ -426,6 +447,8 @@ def test_asr_deadline_bounds_snapshot_timeout(monkeypatch):
                           clock=lambda: 2.0, warn=lambda _m: None)
     assert calls == []
     assert "ASR" not in _by_domain(obs)
+    assert "OCR" not in _by_domain(obs)
+    assert "PADDLEOCR" not in _by_domain(obs)
 
 
 def test_asr_observation_warning_is_rate_limited(monkeypatch):
@@ -439,6 +462,7 @@ def test_asr_observation_warning_is_rate_limited(monkeypatch):
             mp.setattr(imagehub, "_asr_queue_snapshot",
                        lambda timeout=2.0: None)
             mp.setattr(imagehub, "_node_obs_tts_payload", lambda **kw: None)
+            mp.setattr(imagehub, "_gateway_health_snapshot", _fake_health)
             mp.setattr(imagehub.logger, "warning",
                        lambda msg, *a, **k: logged.append(str(msg)))
             imagehub._node_domain_observation()

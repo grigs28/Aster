@@ -826,6 +826,12 @@ class _ProducerTestBase(unittest.TestCase):
         self._p_asr = mock.patch.object(
             imagehub, "_asr_queue_snapshot", return_value=None)
         self._mock_asr = self._p_asr.start()
+        # 本文件聚焦 IMG/VID/ASR 与被动性；OCR/PADDLEOCR 由
+        # tests/test_ocr_paddle_observation.py 覆盖，此处用固定合法
+        # health 避免额外域名/告警串扰（不降低各域断言强度）
+        self._p_ocr_h = mock.patch.object(
+            imagehub, "_gateway_health_snapshot", side_effect=self._fake_health)
+        self._mock_ocr_h = self._p_ocr_h.start()
         # 本文件聚焦 IMG/VID/ASR 与被动性；TTS 统一适配器由
         # tests/test_tts_observation.py 覆盖，此处隔离以免域名/告警串扰
         self._p_tts_obs = mock.patch.object(
@@ -835,7 +841,18 @@ class _ProducerTestBase(unittest.TestCase):
             imagehub, "_comfy_running", return_value=False)
         self._mock_comfy = self._p_comfy.start()
 
+    @staticmethod
+    def _fake_health(base_url, timeout):
+        if base_url == imagehub.OCR_GATEWAY_URL:
+            return {"ok": True, "domain": "OCR", "serving": 0, "waiting": 0}
+        if base_url == imagehub.PADDLEOCR_GATEWAY_URL:
+            return {"ok": True, "domain": "PADDLEOCR", "serving": 0,
+                    "waiting": 0, "controller": {"ok": True},
+                    "engines_state": "known", "engines": {}}
+        return None
+
     def tearDown(self):
+        self._p_ocr_h.stop()
         self._p_comfy.stop()
         self._p_tts_obs.stop()
         self._p_asr.stop()
@@ -881,7 +898,7 @@ class _ProducerTestBase(unittest.TestCase):
 
 class ClusterDomainObservationTests(_ProducerTestBase):
     def test_observation_maps_img_vid_without_tts(self):
-        """仅 IMG/VID 取调度快照；TTS/ASR/OCR/PADDLEOCR 保持缺测，不读网关。"""
+        """IMG/VID 取调度快照；TTS/ASR 被隔离；OCR/PADDLEOCR 来自 fake health。"""
         self._use_sched({"targets": {
             "direct:qwen": {"active": 2, "waiting": 3},
             "comfy:flux2klein": {"active": 1, "waiting": 2},
@@ -903,7 +920,8 @@ class ClusterDomainObservationTests(_ProducerTestBase):
         self._set_loaded("qwen", alive=True)
 
         obs = imagehub._node_domain_observation()
-        self.assertEqual([x["domain"] for x in obs], ["IMG", "VID"])
+        self.assertEqual([x["domain"] for x in obs],
+                         ["IMG", "VID", "OCR", "PADDLEOCR"])
         by = {x["domain"]: x for x in obs}
         self.assertEqual(by["IMG"]["active_jobs"], 3)
         self.assertEqual(by["IMG"]["queue_depth"], 9)
@@ -914,10 +932,14 @@ class ClusterDomainObservationTests(_ProducerTestBase):
         self.assertEqual(by["VID"]["active_jobs"], 4)
         self.assertEqual(by["VID"]["queue_depth"], 7)
         self.assertEqual(by["VID"]["loaded_models"], [])
+        self.assertEqual(by["OCR"]["active_jobs"], 0)
+        self.assertEqual(by["OCR"]["queue_depth"], 0)
+        self.assertEqual(by["OCR"]["loaded_models"], [])
+        self.assertEqual(by["PADDLEOCR"]["active_jobs"], 0)
+        self.assertEqual(by["PADDLEOCR"]["queue_depth"], 0)
+        self.assertEqual(by["PADDLEOCR"]["loaded_models"], [])
         self.assertNotIn("TTS", by)
         self.assertNotIn("ASR", by)
-        self.assertNotIn("OCR", by)
-        self.assertNotIn("PADDLEOCR", by)
         self._mock_gw.assert_not_called()
         self.assertEqual(imagehub._tts["state"], "ready")
         self.assertEqual(imagehub._tts["active"], 9)
@@ -999,13 +1021,15 @@ class ClusterDomainObservationTests(_ProducerTestBase):
     def test_observation_missing_sources_keep_unknown_not_fake_zero(self):
         """无可靠来源跳过该域；可达且为空的有效快照才上报真实 0；TTS永不伪造。"""
         imagehub._sched = None
-        self.assertEqual(imagehub._node_domain_observation(), [])
+        obs = imagehub._node_domain_observation()
+        self.assertEqual([x["domain"] for x in obs], ["OCR", "PADDLEOCR"])
         self._mock_gw.assert_not_called()
 
         # 调度快照可达且为空：IMG/VID 为真实 0；本地 TTS 目标即使忙也不上报
         self._use_sched({"targets": {"tts": {"active": 4, "waiting": 5}}})
         obs = imagehub._node_domain_observation()
-        self.assertEqual([x["domain"] for x in obs], ["IMG", "VID"])
+        self.assertEqual([x["domain"] for x in obs],
+                         ["IMG", "VID", "OCR", "PADDLEOCR"])
         for item in obs:
             self.assertEqual(item["active_jobs"], 0)
             self.assertEqual(item["queue_depth"], 0)
@@ -1041,7 +1065,8 @@ class ClusterDomainObservationTests(_ProducerTestBase):
                 imagehub._tts["active"] = 7
                 imagehub._tts["pending"] = 8
                 obs = imagehub._node_domain_observation()
-                self.assertEqual([x["domain"] for x in obs], ["IMG", "VID"])
+                self.assertEqual([x["domain"] for x in obs],
+                                 ["IMG", "VID", "OCR", "PADDLEOCR"])
                 self.assertNotIn("TTS", [x["domain"] for x in obs])
                 self._mock_gw.assert_not_called()
                 self.assertEqual(imagehub._tts["state"], tts_state)
@@ -1056,9 +1081,11 @@ class ClusterDomainObservationTests(_ProducerTestBase):
             "direct:h3v": {"active": True, "waiting": 1},
         }})
         obs = imagehub._node_domain_observation()
-        self.assertEqual([x["domain"] for x in obs], ["IMG"])
-        self.assertEqual(obs[0]["active_jobs"], 1)
-        self.assertEqual(obs[0]["queue_depth"], 2)
+        self.assertEqual([x["domain"] for x in obs],
+                         ["IMG", "OCR", "PADDLEOCR"])
+        by = {x["domain"]: x for x in obs}
+        self.assertEqual(by["IMG"]["active_jobs"], 1)
+        self.assertEqual(by["IMG"]["queue_depth"], 2)
 
         # IMG 目标非法只跳过 IMG，VID 仍上报
         self._use_sched({"targets": {
@@ -1066,13 +1093,16 @@ class ClusterDomainObservationTests(_ProducerTestBase):
             "direct:h3v": {"active": 1, "waiting": 1},
         }})
         obs = imagehub._node_domain_observation()
-        self.assertEqual([x["domain"] for x in obs], ["VID"])
-        self.assertEqual(obs[0]["active_jobs"], 1)
-        self.assertEqual(obs[0]["queue_depth"], 1)
+        self.assertEqual([x["domain"] for x in obs],
+                         ["VID", "OCR", "PADDLEOCR"])
+        by = {x["domain"]: x for x in obs}
+        self.assertEqual(by["VID"]["active_jobs"], 1)
+        self.assertEqual(by["VID"]["queue_depth"], 1)
 
         # 调度快照异常：IMG/VID 缺测
         self._use_sched(exc=RuntimeError("sched snapshot failed"))
-        self.assertEqual(imagehub._node_domain_observation(), [])
+        obs = imagehub._node_domain_observation()
+        self.assertEqual([x["domain"] for x in obs], ["OCR", "PADDLEOCR"])
 
         # 本地 tts 目标字段非法被忽略（不再参与 P0a 观测），IMG/VID 仍上报
         self._use_sched({"targets": {
@@ -1081,7 +1111,8 @@ class ClusterDomainObservationTests(_ProducerTestBase):
             "tts": {"active": True, "waiting": -1},
         }})
         obs = imagehub._node_domain_observation()
-        self.assertEqual([x["domain"] for x in obs], ["IMG", "VID"])
+        self.assertEqual([x["domain"] for x in obs],
+                         ["IMG", "VID", "OCR", "PADDLEOCR"])
         self.assertNotIn("TTS", [x["domain"] for x in obs])
         self._mock_gw.assert_not_called()
 
@@ -1100,9 +1131,11 @@ class ClusterDomainShapeFilterTests(_ProducerTestBase):
                              {"local_domains": {"IMG": False, "VID": True}},
                              clear=False):
             obs = imagehub._node_domain_observation()
-        self.assertEqual([x["domain"] for x in obs], ["VID"])
-        self.assertEqual(obs[0]["active_jobs"], 1)
-        self.assertEqual(obs[0]["queue_depth"], 1)
+        self.assertEqual([x["domain"] for x in obs],
+                         ["VID", "OCR", "PADDLEOCR"])
+        by = {x["domain"]: x for x in obs}
+        self.assertEqual(by["VID"]["active_jobs"], 1)
+        self.assertEqual(by["VID"]["queue_depth"], 1)
         self.assertEqual(imagehub._settings, settings_before)
 
     def test_missing_vid_shape_is_skipped_not_reported_zero(self):
@@ -1115,14 +1148,18 @@ class ClusterDomainShapeFilterTests(_ProducerTestBase):
         with mock.patch.object(imagehub, "_cluster_local_server_cfg",
                                return_value=local_cfg):
             obs = imagehub._node_domain_observation()
-        self.assertEqual([x["domain"] for x in obs], ["IMG"])
-        self.assertEqual(obs[0]["active_jobs"], 2)
-        self.assertEqual(obs[0]["queue_depth"], 3)
+        self.assertEqual([x["domain"] for x in obs],
+                         ["IMG", "OCR", "PADDLEOCR"])
+        by = {x["domain"]: x for x in obs}
+        self.assertEqual(by["IMG"]["active_jobs"], 2)
+        self.assertEqual(by["IMG"]["queue_depth"], 3)
 
         # shapes 为空（所有 IMG/VID 形状缺失）时不上报 IMG/VID
         with mock.patch.object(imagehub, "_cluster_domain_shapes",
                                return_value=[]):
-            self.assertEqual(imagehub._node_domain_observation(), [])
+            obs = imagehub._node_domain_observation()
+            self.assertEqual([x["domain"] for x in obs],
+                             ["OCR", "PADDLEOCR"])
 
     def test_enabled_shape_with_empty_snapshot_still_reports_real_zero(self):
         self._use_sched({"targets": {}})
@@ -1131,7 +1168,8 @@ class ClusterDomainShapeFilterTests(_ProducerTestBase):
                              clear=False):
             obs = {x["domain"]: x
                    for x in imagehub._node_domain_observation()}
-        self.assertEqual(sorted(obs), ["IMG", "VID"])
+        self.assertEqual(sorted(obs),
+                         ["IMG", "OCR", "PADDLEOCR", "VID"])
         for dom in ("IMG", "VID"):
             self.assertEqual(obs[dom]["active_jobs"], 0)
             self.assertEqual(obs[dom]["queue_depth"], 0)
@@ -1148,7 +1186,8 @@ class ClusterDomainShapeFilterTests(_ProducerTestBase):
                 mock.patch.object(imagehub, "_cluster_hb_warn",
                                   side_effect=warns.append):
             obs = imagehub._node_domain_observation()
-        self.assertEqual([x["domain"] for x in obs], ["ASR"])
+        self.assertEqual([x["domain"] for x in obs],
+                         ["ASR", "OCR", "PADDLEOCR"])
         self.assertEqual(imagehub._settings, settings_before)
         self.assertEqual(len(warns), 1)
         self.assertIn("IMG/VID", warns[0])
@@ -1328,7 +1367,8 @@ class ClusterHeartbeatProducerTests(_ProducerTestBase):
         obs = imagehub._node_domain_observation(
             deadline=1.5, clock=lambda: 0.0)
         self.assertEqual(self._mock_comfy.call_args.kwargs.get("timeout"), 1.5)
-        self.assertEqual([x["domain"] for x in obs], ["IMG", "VID"])
+        self.assertEqual([x["domain"] for x in obs],
+                         ["IMG", "VID", "OCR", "PADDLEOCR"])
         self.assertEqual(obs[0]["loaded_models"], ["flux2klein"])
 
         # deadline 已过：不再调用 ComfyUI 存活探测，loaded 缺测
@@ -1378,7 +1418,7 @@ class ClusterHeartbeatProducerTests(_ProducerTestBase):
                     for pch in reversed(tts_patches):
                         pch.stop()
                 self.assertEqual([b["domain"] for _, b in sent],
-                                 ["IMG", "VID"])
+                                 ["IMG", "VID", "OCR", "PADDLEOCR"])
                 self.assertTrue(all(
                     path == "/api/cluster/lease/heartbeat"
                     for path, _ in sent))
@@ -1503,7 +1543,7 @@ class ClusterHeartbeatPassiveTests(_ProducerTestBase):
             for p in reversed(patches):
                 p.stop()
 
-        self.assertEqual(len(post_paths), 10)
+        self.assertEqual(len(post_paths), 20)
         self.assertTrue(all(
             p == "/api/cluster/lease/heartbeat" for p in post_paths))
         self.assertEqual(sched.snapshot(), snapshot_before)
@@ -1536,8 +1576,9 @@ class ClusterHeartbeatPassiveTests(_ProducerTestBase):
         finally:
             for p in reversed(patches):
                 p.stop()
-        self.assertEqual(len(post_paths), 1)
-        self.assertEqual([x[1]["domain"] for x in post_paths], ["VID"])
+        self.assertEqual(len(post_paths), 3)
+        self.assertEqual([x[1]["domain"] for x in post_paths],
+                         ["VID", "OCR", "PADDLEOCR"])
         self.assertTrue(all(
             x[0] == "/api/cluster/lease/heartbeat" for x in post_paths))
         self._mock_gw.assert_not_called()
