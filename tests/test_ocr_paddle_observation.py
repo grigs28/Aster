@@ -157,7 +157,7 @@ def test_ocr_payload_idle_real_zero_and_active():
     assert idle == {
         "domain": "OCR", "lease_id": "", "epoch": 0,
         "active_jobs": 0, "queue_depth": 0,
-        "loaded_models": [], "gpu_usage": {}, "oldest_wait_s": None,
+        "loaded_models": [], "gpu_usage": {}, "oldest_wait_s": 0.0,
     }
     assert "secret" not in json.dumps(idle)
 
@@ -170,6 +170,8 @@ def test_ocr_payload_idle_real_zero_and_active():
     # domain 缺省可接受（兼容精简 fake），存在时必须匹配
     assert imagehub._node_obs_ocr_payload(
         {"ok": True, "serving": 1, "waiting": 1})["active_jobs"] == 1
+    assert imagehub._node_obs_ocr_payload(
+        {"ok": True, "serving": 0, "waiting": 1})["oldest_wait_s"] is None
 
 
 @pytest.mark.parametrize("health", [
@@ -190,6 +192,8 @@ def test_ocr_payload_idle_real_zero_and_active():
     {"ok": True, "domain": "OCR", "serving": 0, "waiting": "1"},
     {"ok": True, "domain": "OCR", "serving": 0.0, "waiting": 0},
     {"ok": True, "domain": "OCR", "serving": 0, "waiting": 1.0},
+    {"ok": True, "domain": "OCR", "serving": 0, "waiting": 0,
+     "oldest_wait_s": 10**400},
 ])
 def test_ocr_payload_invalid_raises(health):
     with pytest.raises(ValueError):
@@ -207,7 +211,7 @@ def test_paddle_payload_idle_empty_engines_and_ready_models():
     assert idle == {
         "domain": "PADDLEOCR", "lease_id": "", "epoch": 0,
         "active_jobs": 0, "queue_depth": 0,
-        "loaded_models": [], "gpu_usage": {}, "oldest_wait_s": None,
+        "loaded_models": [], "gpu_usage": {}, "oldest_wait_s": 0.0,
     }
 
     out = imagehub._node_obs_paddle_payload({

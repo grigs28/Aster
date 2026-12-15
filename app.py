@@ -6541,10 +6541,15 @@ def _cluster_ensure():
                 oldest_wait_s DOUBLE PRECISION,
                 PRIMARY KEY(server_id, domain))""")
             try:
-                conn.execute("ALTER TABLE cluster_status "
-                             "ADD COLUMN oldest_wait_s DOUBLE PRECISION")
+                if _pg_enabled():
+                    conn.execute(
+                        "ALTER TABLE cluster_status ADD COLUMN IF NOT EXISTS "
+                        "oldest_wait_s DOUBLE PRECISION")
+                else:
+                    conn.execute("ALTER TABLE cluster_status "
+                                 "ADD COLUMN oldest_wait_s DOUBLE PRECISION")
             except Exception:
-                pass  # 已存在列；沿用现有增量迁移方式
+                pass  # SQLite 已存在列；openGauss 走 IF NOT EXISTS，不中止事务
             # 过期只转 unknown，绝不转 released；重启后仍须恢复原卡占用。
             conn.execute(
                 "UPDATE cluster_leases SET state='unknown', updated=? "
@@ -7396,10 +7401,15 @@ def _cluster_hb_oldest_wait(req):
     value = req.get("oldest_wait_s")
     if value is None:
         return None
-    if (isinstance(value, bool) or not isinstance(value, (int, float))
-            or not math.isfinite(float(value)) or value < 0):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise HTTPException(400, "oldest_wait_s 必须是非负有限数值")
-    return float(value)
+    try:
+        number = float(value)
+    except OverflowError:
+        raise HTTPException(400, "oldest_wait_s 超出有限数值范围")
+    if not math.isfinite(number) or value < 0:
+        raise HTTPException(400, "oldest_wait_s 必须是非负有限数值")
+    return number
 
 
 def _cluster_hb_payload(req):
@@ -10242,10 +10252,22 @@ def _node_obs_oldest_wait(value, name):
     """None=unknown；否则仅接受非负有限 int/float。"""
     if value is None:
         return None
-    if (isinstance(value, bool) or not isinstance(value, (int, float))
-            or not math.isfinite(float(value)) or value < 0):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"观测字段 {name} 不是非负有限等待时长")
-    return float(value)
+    try:
+        number = float(value)
+    except OverflowError:
+        raise ValueError(f"观测字段 {name} 超出有限数值范围")
+    if not math.isfinite(number) or value < 0:
+        raise ValueError(f"观测字段 {name} 不是非负有限等待时长")
+    return number
+
+
+def _node_obs_health_oldest(health, waiting, domain):
+    """非法值总拒绝；空队列忽略陈旧数值，非空缺失为 unknown。"""
+    value = _node_obs_oldest_wait(
+        health.get("oldest_wait_s"), domain + ".oldest_wait_s")
+    return 0.0 if waiting == 0 else value
 
 
 def _node_obs_oldest_max(values, waiting=0):
@@ -10364,8 +10386,7 @@ def _node_obs_ocr_payload(health):
         "queue_depth": waiting,
         "loaded_models": [],
         "gpu_usage": {},
-        "oldest_wait_s": _node_obs_oldest_wait(
-            health.get("oldest_wait_s"), "OCR.oldest_wait_s"),
+        "oldest_wait_s": _node_obs_health_oldest(health, waiting, "OCR"),
     }
 
 
@@ -10414,8 +10435,7 @@ def _node_obs_paddle_payload(health):
         "queue_depth": waiting,
         "loaded_models": sorted(set(loaded)),
         "gpu_usage": {},
-        "oldest_wait_s": _node_obs_oldest_wait(
-            health.get("oldest_wait_s"), "PADDLEOCR.oldest_wait_s"),
+        "oldest_wait_s": _node_obs_health_oldest(health, waiting, "PADDLEOCR"),
     }
 
 
@@ -10463,7 +10483,7 @@ def _node_obs_asr_payload(snap):
         waiting += node_waiting
         oldest = _node_obs_oldest_wait(
             node.get("oldest_wait_s"), target + ".oldest_wait_s")
-        if node_waiting or oldest is not None:
+        if node_waiting:
             oldest_values.append(oldest)
     hot = snap.get("hot") if "hot" in snap else None
     loaded = _node_obs_asr_loaded(hot)
@@ -10479,6 +10499,8 @@ def _node_obs_asr_payload(snap):
         raise ValueError("ASR 队列快照缺少 loading_total")
     loading_total = _node_obs_nonneg_int(snap["loading_total"],
                                          "loading_total")
+    if loading_total:
+        oldest_values.append(None)  # 加载没有可靠的等待起始时间
     return {
         "domain": "ASR",
         "lease_id": "",
@@ -10487,7 +10509,8 @@ def _node_obs_asr_payload(snap):
         "queue_depth": waiting + loading_total,
         "loaded_models": sorted(set(loaded)),
         "gpu_usage": {},
-        "oldest_wait_s": _node_obs_oldest_max(oldest_values, waiting),
+        "oldest_wait_s": _node_obs_oldest_max(
+            oldest_values, waiting + loading_total),
     }
 
 
@@ -10537,7 +10560,7 @@ def _node_obs_tts_payload(deadline=None, clock=None, sched_targets=None,
         local_sched_waiting += node_waiting
         oldest = _node_obs_oldest_wait(
             node.get("oldest_wait_s"), target + ".oldest_wait_s")
-        if node_waiting or oldest is not None:
+        if node_waiting:
             local_oldest.append(oldest)
 
     with _cond:
@@ -10609,7 +10632,7 @@ def _node_obs_tts_payload(deadline=None, clock=None, sched_targets=None,
                                     f"gateway.{model}.waiting")
         oldest = _node_obs_oldest_wait(
             node.get("oldest_wait_s"), f"gateway.{model}.oldest_wait_s")
-        if wait or oldest is not None:
+        if wait:
             gw_oldest.append(oldest)
         if model == "qwen3-tts":
             gw_qwen_active += act
@@ -10646,6 +10669,8 @@ def _node_obs_tts_payload(deadline=None, clock=None, sched_targets=None,
     oldest_values = local_oldest + gw_oldest + async_oldest
     if lease_waiters:
         oldest_values.append(_tts_lease_oldest_wait())
+    if loading_extra:
+        oldest_values.append(None)
     oldest_wait_s = _node_obs_oldest_max(oldest_values, queue_depth)
     return {
         "domain": "TTS",
@@ -10730,7 +10755,7 @@ def _node_obs_from_targets(domain, targets, deadline=None, clock=None):
         waiting += node_waiting
         oldest = _node_obs_oldest_wait(
             node.get("oldest_wait_s"), target + ".oldest_wait_s")
-        if node_waiting or oldest is not None:
+        if node_waiting:
             oldest_values.append(oldest)
     return {
         "domain": domain,

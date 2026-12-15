@@ -733,7 +733,7 @@ curl -H "X-Api-Key: ih-..." -X POST http://<IP>:5576/api/speak \
 | 图像与 TTS 同时请求 | 按到达顺序 FIFO 排队，不共存 |
 | 空闲 | 不自动卸载 |
 
-> **P0b oldest_wait_s（2026-12-15，0.39.76，本地实现，待部署）**：IMG/VID/ASR/TTS 与 OCR/PADDLEOCR 网关均传递最长等待；中心可空持久化，缺字段=unknown、空队列=0，前端显示 oldest 秒数或 unknown。相关 286 passed，完整 pytest 676 passed、10 个既有失败。完整 P0/P0b 仍未通过，Task 2–4 待完成。
+> **P0b oldest_wait_s（2026-12-15，0.39.76，本地实现，待部署）**：IMG/VID/ASR/TTS 与 OCR/PADDLEOCR 网关均传递最长等待；中心可空持久化，缺字段=unknown、空队列=0，前端显示 oldest 秒数或 unknown。相关 290 passed，完整 pytest 680 passed、10 个既有失败。完整 P0/P0b 仍未通过，Task 2–4 待完成。
 
 > **P1 同域扩容原子性（2026-12-15，0.39.75，已部署 50/70/71）**：写库成功后才发布扩容后的 GPU/workers/mem/TTL；失败保持旧租约不变。相关 143 passed，完整 pytest 672 passed、10 个既有失败。0.39.73/0.39.74 未通过审查、已撤回且未部署，TTS 安全释放另做 v2。
 

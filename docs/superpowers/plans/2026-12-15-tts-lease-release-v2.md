@@ -20,6 +20,15 @@
 - 所有可能启动 worker 的入口都服从 blocked；不可达、draining、探测失败均不能视为已退出。
 - 不改公开请求参数、Agent 或无关程序；GPU2/3 不由本计划调整。
 
+## 必须实现的协议闭环
+
+- **hold_token 由 BFF 在首次卸载前生成**，随请求发送；网关持久保存当前代次并幂等返回同一 token。响应丢失后，BFF 用原 token 查询/恢复，不得换 token 接管。
+- 操作所有权覆盖 `drain → hard → hold → BFF 健康复核/中心 release → 同 token unblock` 整个代次；hold 期间其它 hard/soft unload 不得覆盖或解除 registry。同 token 幂等，异 token/unblock 明确 409/403。
+- 所有 worker-start 使用原子 check-and-start：blocked 检查与启动登记必须和 hold/全局操作锁互斥，不能先查后启动插入 hold。
+- acquire 等待必须在线程池/异步原语中执行，任何 async 端点不得直接在事件循环里 Condition.wait。
+- 中心 acquire 在途时发生 releasing：迟到 grant 不得安装给旧 waiter；无业务 users 时必须按返回的新 lease_id/epoch 单独回收，旧 release_token 不得卸载它。
+- BFF 卸载 HTTP timeout 大于网关 drain+hard 终止总预算；客户端超时后仍由 operation_id 与网关操作锁保证幂等，不能并发破坏当前代次。
+
 ## Review Focus
 
 - keepalive 4xx 与 put 并发，users>0 时不得 release；users=0 后必须可继续。

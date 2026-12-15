@@ -187,6 +187,25 @@ class _TempDBTestCase(unittest.TestCase):
         return p
 
 
+class _PGMigrationRecorder:
+    def __init__(self):
+        self.statements = []
+        self.rowcount = 1
+
+    def execute(self, sql, *args):
+        self.statements.append(sql)
+        return self
+
+    def fetchall(self):
+        return []
+
+    def commit(self):
+        pass
+
+    def close(self):
+        pass
+
+
 class ClusterHeartbeatAuthTests(_TempDBTestCase):
     def test_admin_heartbeat_valid_request_compatible(self):
         """旧管理员端点有效请求保持原有语义与落库行为。"""
@@ -244,7 +263,7 @@ class ClusterHeartbeatAuthTests(_TempDBTestCase):
         row = self._db_rows()[0]
         self.assertEqual(row[9], 1.25)
 
-        for bad in (True, -0.1, "1.0", float("nan"), float("inf")):
+        for bad in (True, -0.1, "1.0", float("nan"), float("inf"), 10**400):
             with self.subTest(bad=bad):
                 imagehub._cluster_status.clear()
                 if isinstance(bad, float) and not math.isfinite(bad):
@@ -257,6 +276,23 @@ class ClusterHeartbeatAuthTests(_TempDBTestCase):
                                                             oldest_wait_s=bad))
                 self.assertEqual(r.status_code, 400, r.text)
                 self.assertEqual(imagehub._cluster_status, {})
+
+    def test_opengauss_oldest_wait_migration_is_idempotent(self):
+        recorder = _PGMigrationRecorder()
+        with mock.patch.object(imagehub, "_pg_enabled", return_value=True), \
+                mock.patch.object(imagehub, "db", return_value=recorder), \
+                mock.patch.object(imagehub, "_cluster_sweep_loop", return_value=None):
+            imagehub._cluster_ready = False
+            imagehub._cluster_ensure()
+            imagehub._cluster_ready = False
+            imagehub._cluster_ensure()
+        migrations = [s for s in recorder.statements
+                      if "ADD COLUMN" in s and "oldest_wait_s" in s]
+        self.assertEqual(len(migrations), 2)
+        self.assertTrue(all("ADD COLUMN IF NOT EXISTS" in s for s in migrations))
+        updates = [s for s in recorder.statements
+                   if "UPDATE cluster_leases" in s]
+        self.assertEqual(len(updates), 2)
 
     def test_admin_endpoint_requires_admin_not_node_token(self):
         """管理端点保留管理员鉴权；节点 token 不能替代管理员。"""
@@ -935,6 +971,8 @@ class ClusterDomainObservationTests(_ProducerTestBase):
                             "oldest_wait_s": 4.5},
             "direct:h3v": {"active": 0, "waiting": 1,
                            "oldest_wait_s": 3.25},
+            "comfy:flux2klein": {"active": 0, "waiting": 0,
+                                 "oldest_wait_s": 99.0},
             "tts": {"active": 0, "waiting": 5,
                     "oldest_wait_s": 99.0},
         }

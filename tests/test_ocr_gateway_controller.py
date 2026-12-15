@@ -13,9 +13,12 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from unittest import mock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
+
+import ocr_gateway as gateway
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GATEWAY = os.path.join(ROOT, "ocr_gateway.py")
@@ -284,6 +287,27 @@ def _wait_health(port, pred, timeout=10):
             return last
         time.sleep(0.05)
     raise AssertionError(f"health condition not met, last={last}")
+
+
+def test_waiting_oldest_tracks_remaining_waiter_after_first_leaves():
+    with gateway._lease_lock:
+        old_state = (gateway._waiting, gateway._waiting_since,
+                     dict(gateway._waiting_times))
+        gateway._waiting = 0
+        gateway._waiting_since = 0.0
+        gateway._waiting_times = {}
+    try:
+        with mock.patch.object(gateway.time, "time",
+                               side_effect=[0.0, 10.0, 30.0]):
+            first = gateway._waiting_enter()
+            second = gateway._waiting_enter()
+            gateway._waiting_exit(first)
+            snapshot = gateway._serving_waiting_snapshot()
+        assert snapshot == (0, 1, 20.0)
+    finally:
+        with gateway._lease_lock:
+            gateway._waiting, gateway._waiting_since = old_state[:2]
+            gateway._waiting_times = old_state[2]
 
 
 def test_health_counts_waiting_then_serving_and_releases(setup):

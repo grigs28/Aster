@@ -236,7 +236,8 @@ _lease_state = {"unloading": False}
 _serving = 0                 # 已拿到租约、正在加载/转发/读上传体的请求数
 _waiting = 0                 # 尚未进入 serving 的等待数（租约/卸载/ensure/touch）
 _serving_since = 0.0         # 最早的 serving 请求开始时间（用于卡死判定）
-_waiting_since = 0.0         # 最早 waiting 请求开始时间（用于 oldest_wait_s）
+_waiting_since = 0.0         # 兼容旧状态展示；实际计算使用每个等待者的时间表
+_waiting_times = {}          # wait_token -> 入队时间
 _unreachable = 0             # 引擎控制面连续不可达次数（用于释放僵尸租约）
 _stats = {"acquired": 0, "released": 0, "timeouts": 0, "loads": 0,
           "stalled": 0}
@@ -260,26 +261,28 @@ def _serving_exit():
 
 def _waiting_enter():
     global _waiting, _waiting_since
+    key = uuid.uuid4().hex
     with _lease_lock:
-        if _waiting == 0:
-            _waiting_since = time.time()
-        _waiting += 1
+        _waiting_times[key] = time.time()
+        _waiting = len(_waiting_times)
+        _waiting_since = min(_waiting_times.values())
+    return key
 
 
-def _waiting_exit():
+def _waiting_exit(key):
     global _waiting, _waiting_since
     with _lease_lock:
-        _waiting = max(0, _waiting - 1)
-        if _waiting == 0:
-            _waiting_since = 0.0
+        _waiting_times.pop(key, None)
+        _waiting = len(_waiting_times)
+        _waiting_since = min(_waiting_times.values(), default=0.0)
 
 
 def _serving_waiting_snapshot():
-    """同一锁内返回 serving/waiting/最早等待秒数，供 /health。"""
+    """同一锁内返回 serving/waiting/剩余等待者的最长时间。"""
     with _lease_lock:
-        waiting = max(0, int(_waiting))
-        oldest = (max(0.0, time.time() - _waiting_since)
-                  if waiting and _waiting_since > 0 else 0.0)
+        waiting = len(_waiting_times)
+        oldest = (max(0.0, time.time() - min(_waiting_times.values()))
+                  if waiting else 0.0)
         return max(0, int(_serving)), waiting, oldest
 
 
@@ -804,7 +807,7 @@ class Handler(BaseHTTPRequestHandler):
     def _serve_controller(self, cfg, engine):
         rid = uuid.uuid4().hex
         # ensure/touch(start) 期间尚未接单：计入 waiting；任一失败返回前退出。
-        _waiting_enter()
+        wait_key = _waiting_enter()
         try:
             r = _controller_call(
                 "POST", "/ensure",
@@ -827,7 +830,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._fail(503, str(t.get("error") or "touch_failed"))
                 return
         finally:
-            _waiting_exit()
+            _waiting_exit(wait_key)
         # 成功接单后进入 serving，覆盖 forward 与 heartbeat/end worker 生命周期。
         _serving_enter()
         try:
@@ -885,7 +888,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _serve_cluster(self, cfg=None):
         # 租约/卸载等待期间计入 waiting；进入正式 serving 前退出 waiting。
-        _waiting_enter()
+        wait_key = _waiting_enter()
         try:
             try:
                 if not _lease_acquire():
@@ -911,7 +914,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._fail(503, "lease_lost")
                 return
         finally:
-            _waiting_exit()
+            _waiting_exit(wait_key)
         _serving_enter()
         try:
             if cfg is None:

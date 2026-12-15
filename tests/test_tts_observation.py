@@ -247,8 +247,9 @@ def test_adapter_oldest_wait_combines_scheduler_gateway_and_async(env, monkeypat
     imagehub._sched = _FakeSched({
         "targets": {"tts": {"active": 0, "waiting": 1,
                             "oldest_wait_s": 2.5}}})
-    gateway = {"targets": {"cosyvoice3": {
-        "active": 0, "waiting": 1, "oldest_wait_s": 4.0}},
+    gateway = {"targets": {
+        "cosyvoice3": {"active": 0, "waiting": 1, "oldest_wait_s": 4.0},
+        "idle-old": {"active": 0, "waiting": 0, "oldest_wait_s": 99.0}},
         "hot": None, "loading": {}, "loading_total": 0}
     monkeypatch.setattr(imagehub, "_gateway_queue_snapshot",
                         lambda timeout=2: copy.deepcopy(gateway))
@@ -287,7 +288,7 @@ def test_adapter_local_qwen_active_waiting_and_counters(env, monkeypatch):
 def test_adapter_async_queued_and_between_items_no_double_count(env):
     with imagehub._tts_synth_jobs_lock:
         imagehub._tts_synth_jobs.update({
-            "q1": {"status": "queued",
+            "q1": {"status": "queued", "created": time.time(),
                    "items": [{"status": "queued"}]},
             "r_between": {"status": "running",
                           "items": [{"status": "ok"}, {"status": "queued"}]},
@@ -344,7 +345,8 @@ def test_adapter_gateway_nonqwen_and_qwen_overlap_dedup(env, monkeypatch):
 def test_adapter_loading_total_extra_no_double_and_not_idle(env, monkeypatch):
     # loading_total > gateway active total -> extra 入 queue_depth
     gw = {
-        "targets": {"qwen3-tts": {"active": 2, "waiting": 1}},
+        "targets": {"qwen3-tts": {"active": 2, "waiting": 1,
+                                    "oldest_wait_s": 2.0}},
         "hot": None, "loading": {"qwen3-tts": 3}, "loading_total": 3,
     }
     monkeypatch.setattr(imagehub, "_gateway_queue_snapshot",
@@ -352,6 +354,7 @@ def test_adapter_loading_total_extra_no_double_and_not_idle(env, monkeypatch):
     out = imagehub._node_obs_tts_payload()
     assert out["active_jobs"] == 2
     assert out["queue_depth"] == 2       # waiting 1 + loading_extra 1
+    assert out["oldest_wait_s"] is None  # 加载没有可靠等待时间戳
     assert out["active_jobs"] + out["queue_depth"] > 0
 
     # 无 active 但有 loading：不能报 idle 全 0

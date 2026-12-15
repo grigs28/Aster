@@ -5,7 +5,7 @@ ImageHub
 - OCR 网关新增等待起始时间，health 在同一锁内返回 serving/waiting/oldest_wait_s；进入 serving、全部退出后归零。
 - 中心 `cluster_status` 新增可空 oldest_wait_s 列并同步内存/SQLite/openGauss 写入与状态快照；缺字段/None=unknown，空队列=0，拒绝布尔、负数、字符串、NaN/Infinity。
 - 前端心跳显示 `oldest=<秒>s` 或 `oldest=unknown`，不隐藏其它有效 active/queue/loaded 字段；全程只读，不进入控制决策。
-- 相关 286 passed、98 subtests passed；完整 pytest 676 passed、98 subtests passed、10 个既有失败，未增加。完整 P0/P0b 仍未通过，真实引擎队列、逐接口矩阵和生产非零对账留 Task 2–4。
+- 相关 290 passed、99 subtests passed；完整 pytest 680 passed、99 subtests passed、10 个既有失败，未增加。完整 P0/P0b 仍未通过，真实引擎队列、逐接口矩阵和生产非零对账留 Task 2–4。
 
 2026-12-15  v0.39.75 P1 同域扩容写库原子性（已部署 50/70/71）：
 - main 代码提交 `566441c`；三机 app.py SHA-256 均为 `57fc5dcc644dae91d55cca4ce03cf98d2631c0454650387d8286914436462826`。

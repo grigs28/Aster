@@ -308,6 +308,9 @@ def test_asr_counts_active_waiting_loading_and_hot(monkeypatch):
             "asr:paraformer-zh": {
                 "active": 1, "waiting": 4, "concurrency": 4,
                 "oldest_wait_s": 1.0},
+            "asr:idle-old": {
+                "active": 0, "waiting": 0, "concurrency": 1,
+                "oldest_wait_s": 99.0},
         },
         "loading": {"qwen3-asr-1.7b": 2},
         "loading_total": 2,
@@ -315,11 +318,23 @@ def test_asr_counts_active_waiting_loading_and_hot(monkeypatch):
     asr = _by_domain(obs)["ASR"]
     assert asr["active_jobs"] == 3
     assert asr["queue_depth"] == 3 + 4 + 2
-    assert asr["oldest_wait_s"] == 1.0
+    assert asr["oldest_wait_s"] is None
     assert asr["loaded_models"] == ["qwen3-asr-1.7b"]
     assert asr["lease_id"] == ""
     assert asr["epoch"] == 0
     assert asr["gpu_usage"] == {}
+
+
+def test_asr_oldest_wait_ignores_idle_stale_value():
+    out = imagehub._node_obs_asr_payload({
+        "targets": {
+            "asr:a": {"active": 0, "waiting": 1, "oldest_wait_s": 0.5},
+            "asr:b": {"active": 0, "waiting": 2, "oldest_wait_s": 1.0},
+            "asr:idle": {"active": 0, "waiting": 0, "oldest_wait_s": 99.0},
+        },
+        "hot": None, "loading_total": 0,
+    })
+    assert out["oldest_wait_s"] == 1.0
 
 
 def test_asr_hot_none_or_missing_gives_empty_loaded(monkeypatch):
