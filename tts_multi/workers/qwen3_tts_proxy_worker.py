@@ -27,8 +27,18 @@ from tts_multi.common import gpu_mem, list_voices, delete_voice
 
 BFF = os.environ.get("IMAGEHUB_BFF", "https://127.0.0.1:5569")
 CA = os.environ.get("IMAGEHUB_CA", "/etc/imagehub/tls/imagehub.crt")
+NODE_TOKEN = os.environ.get("IMAGEHUB_NODE_TOKEN", "").strip()
 USER_KEY = os.environ.get("QWEN_TTS_USER_KEY", "")     # BFF user key（speak/design/clone）
 ADMIN_KEY = os.environ.get("QWEN_TTS_ADMIN_KEY", "")   # BFF admin key（preload/unload）
+
+
+def _bff_headers(extra=None):
+    """同机节点鉴权 + 已由 tts_multi 入队的可信标记。"""
+    h = dict(extra or {})
+    if NODE_TOKEN:
+        h["X-Node-Token"] = NODE_TOKEN
+    h["X-TTS-Gateway-Dispatched"] = "1"
+    return h
 
 app = FastAPI(title="Qwen3-TTS Proxy Worker")
 _active_count = {"n": 0}
@@ -63,14 +73,14 @@ class AdapterReq(BaseModel):
 def _post(path, payload, key, timeout=1800, bearer=False):
     # BFF 管理员接口（preload/unload）只认 Authorization: Bearer；
     # speak/design/clone 等用户接口认 body 里的 apikey 字段（调用方负责放入）
-    headers = {"Authorization": f"Bearer {key}"} if bearer else {}
+    headers = _bff_headers({"Authorization": f"Bearer {key}"} if bearer else {})
     return requests.post(BFF + path, json=payload, timeout=timeout,
                          headers=headers, verify=CA)
 
 
 def _get(path, key, timeout=15):
     return requests.get(BFF + path, params={"apikey": key},
-                        verify=CA, timeout=timeout)
+                        headers=_bff_headers(), verify=CA, timeout=timeout)
 
 
 def _ready():
@@ -84,7 +94,8 @@ def _ready():
 
 def _bff_status():
     try:
-        r = requests.get(BFF + "/api/tts/status", verify=CA, timeout=4)
+        r = requests.get(BFF + "/api/tts/status", headers=_bff_headers(),
+                         verify=CA, timeout=4)
         return r.json() if r.status_code == 200 else {}
     except Exception:
         return {}
@@ -221,7 +232,8 @@ def _adapter_speak(req: SpeakReq):
 def _clone_speak(req: SpeakReq, voice_id: str):
     """按 BFF 音色库的 voice_id 克隆：取参考音频，调本地 /api/tts/clone。"""
     r = requests.get(BFF + f"/api/tts/clone_voices/{voice_id}/audio",
-                     params={"apikey": USER_KEY}, verify=CA, timeout=60)
+                     params={"apikey": USER_KEY}, headers=_bff_headers(),
+                     verify=CA, timeout=60)
     if r.status_code == 404:
         raise HTTPException(404, f"音色不存在: {voice_id}")
     if r.status_code != 200:
@@ -234,7 +246,7 @@ def _clone_speak(req: SpeakReq, voice_id: str):
     t0 = time.time()
     resp = requests.post(BFF + "/api/tts/clone", data=data,
                          files={"ref_audio": ("ref.wav", ref, "audio/wav")},
-                         verify=CA, timeout=1800)
+                         headers=_bff_headers(), verify=CA, timeout=1800)
     dt = time.time() - t0
     if resp.status_code != 200:
         raise HTTPException(resp.status_code, resp.text[:400])
@@ -292,7 +304,7 @@ async def clone(file: UploadFile = File(...), name: str = Form(""),
     r = requests.post(BFF + "/api/tts/voices/clone",
                       files={"ref_audio": (file.filename or "ref.wav", data)},
                       data={"name": name, "ref_text": ref_text, "apikey": USER_KEY},
-                      verify=CA, timeout=120)
+                      headers=_bff_headers(), verify=CA, timeout=120)
     return JSONResponse(r.json(), status_code=r.status_code)
 
 

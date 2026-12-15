@@ -3,7 +3,7 @@
 > Aster：中心调度 + 多机 Agent + IMG/VID/TTS/ASR/OCR/PADDLEOCR 各域的统一内容平台（原 ImageHub）；域数量不固定。
 > 支持两条执行后端：**直连 diffusers 服务**（推荐）或 **ComfyUI**；ImageHub 负责后端切换、模型驻留调度、并发排队、历史记录与鉴权。
 
-![version](https://img.shields.io/badge/version-0.39.69-blue)
+![version](https://img.shields.io/badge/version-0.39.70-blue)
 
 ## 访问入口（2026-12-11 起）
 
@@ -732,6 +732,8 @@ curl -H "X-Api-Key: ih-..." -X POST http://<IP>:5576/api/speak \
 | TTS 请求时图像已加载 | 停直连服务 / ComfyUI 后再加载 TTS |
 | 图像与 TTS 同时请求 | 按到达顺序 FIFO 排队，不共存 |
 | 空闲 | 不自动卸载 |
+
+> **P1 Qwen TTS 双重准入修复（2026-12-15，0.39.70，本地实现，待 push/部署）**：tts_multi 代理回调携带节点令牌与 `X-TTS-Gateway-Dispatched: 1`；BFF 可信回调跳过二次 `_admit`/租约申请，仍保留 begin/end；普通请求与伪造头不变。新增 `tests/test_tts_gateway_double_admission.py`。
 
 > **P0b 租约历史清理（2026-12-15，0.39.69，已合并 main `7a66235` 并部署 50/70/71）**：新增每日 released 历史清理，保留每服务器最大 epoch；active 与未知时间行不删；不改活动租约、内存观测或模型行为。默认保留 7 天，`IMAGEHUB_CLUSTER_HISTORY_TTL_S` 可覆盖（最小 3600s）。生产 CLI 三次空闲采样与恢复验收通过，完整 pytest 646 passed、10 个既有失败。
 

@@ -60,7 +60,7 @@ from starlette.concurrency import run_in_threadpool
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.39.69"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.39.70"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-15"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -11346,12 +11346,35 @@ def _tts_lease_put(token):
         _TTS_LEASE_CV.notify_all()
 
 
-def _tts_generation(call, weight=1):
-    """TTS 生成统一入口：pending 只统计“还在等待”的请求。"""
+def _tts_gateway_dispatched(request):
+    """仅同机、有效节点令牌的 tts_multi 代理可使用已入队快速路径。"""
+    if APP_ROLE != "node" or not NODE_TOKEN:
+        return False
+    got = (request.headers.get("x-node-token") or "").strip()
+    marker = (request.headers.get("x-tts-gateway-dispatched") or "").strip()
+    return (hmac.compare_digest(got, NODE_TOKEN) and marker == "1")
+
+
+def _tts_generation(call, weight=1, gateway_dispatched=False):
+    """TTS 生成统一入口：pending 只统计“还在等待”的请求。
+
+    可信 tts_multi 代理已在网关 queue_sched 入队并持有租约，回调 BFF 时
+    不再二次 `_admit`/`_tts_lease_acquire`，但仍保留 begin/end 资源生命周期。
+    """
     with _cond:
         _tts["pending"] += 1
     waiting = True
     try:
+        if gateway_dispatched:
+            if not _tts_begin_request(timeout=600):
+                raise HTTPException(503, _tts.get("error") or "TTS 资源繁忙，请稍后重试")
+            waiting = False
+            with _cond:
+                _tts["pending"] = max(0, _tts["pending"] - 1)
+            try:
+                return call()
+            finally:
+                _tts_end_request()
         with _admit("tts", weight):
             tok = _tts_lease_acquire(
                 int(_settings.get("queue_timeout") or 600))
@@ -11760,7 +11783,8 @@ def api_tts_design_voice(req: TTSDesignReq, request: Request):
         port = _tts_pick_worker(0)
         code, body, _ = _tts_generation(
             lambda: _tts_call("POST", "/api/tts/speak", body=payload,
-                              timeout=1800, port=port))
+                              timeout=1800, port=port),
+            gateway_dispatched=_tts_gateway_dispatched(request))
     else:
         # 网关设计（Breeze/CosyVoice3/MOSS-VG）：无参考音频，按描述生成样本，
         # 保存为本地设计音色；后续合成复用同一参考音频，避免每卡音色漂移。
@@ -12029,7 +12053,8 @@ def api_tts_speak(req: TTSSpeakReq, request: Request):
     t0 = time.time()
     code, body, _ = _tts_generation(
         lambda: _tts_call("POST", "/api/tts/speak", body=payload, timeout=1800,
-                          port=port))
+                          port=port),
+        gateway_dispatched=_tts_gateway_dispatched(request))
     elapsed = time.time() - t0
     if code != 200:
         raise HTTPException(code if code >= 400 else 503, _tts_detail(body))
@@ -12142,7 +12167,8 @@ def api_tts_adapter_speak(req: TTSAdapterSpeakReq, request: Request):
         return body
 
     t0 = time.time()
-    data = _tts_generation(call)
+    data = _tts_generation(
+        call, gateway_dispatched=_tts_gateway_dispatched(request))
     elapsed = time.time() - t0
     try:
         _tts_save_result("adapter", text, language, meta["adapter_id"], "",
@@ -12185,7 +12211,8 @@ def api_tts_clone(request: Request,
     port = _tts_pick_worker()
     code, resp, _ = _tts_generation(
         lambda: _tts_call("POST", "/api/tts/clone", data=body,
-                          content_type=ctype, timeout=1800, port=port))
+                          content_type=ctype, timeout=1800, port=port),
+        gateway_dispatched=_tts_gateway_dispatched(request))
     elapsed = time.time() - t0
     if code != 200:
         raise HTTPException(code if code >= 400 else 503, _tts_detail(resp))
