@@ -3,7 +3,7 @@
 > Aster：中心调度 + 多机 Agent + IMG/VID/TTS/ASR/OCR/PADDLEOCR 各域的统一内容平台（原 ImageHub）；域数量不固定。
 > 支持两条执行后端：**直连 diffusers 服务**（推荐）或 **ComfyUI**；ImageHub 负责后端切换、模型驻留调度、并发排队、历史记录与鉴权。
 
-![version](https://img.shields.io/badge/version-0.39.64-blue)
+![version](https://img.shields.io/badge/version-0.39.65-blue)
 
 ## 访问入口（2026-12-11 起）
 
@@ -689,7 +689,7 @@ curl -H "X-Api-Key: ih-..." -X POST http://<IP>:5576/api/speak \
 | `GET /api/history` · `DELETE /api/history/{id}` · `POST /api/history/batch-delete` | 历史记录 |
 | `GET /api/version` | 版本号 |
 | `GET /api/cluster/status` | 管理员：中心租约/等待 + P0a 只读 `slots`/`shapes` 观测快照（0.39.60）+ 服务器页只读卡池看板数据来源（0.39.63，已push远端 feat/gpu-pool-p0-observability，未部署生产） |
-| `POST /api/cluster/heartbeat` · `POST /api/cluster/lease/heartbeat` | 域心跳：旧管理端（管理员鉴权，body `server_id`）与节点专用端（`X-Agent-Token` → sid，忽略 body sid）；P0a Task 2（0.39.61）+ Task 3 节点被动生产者（0.39.62 含 fix round 2，5s 目标节拍+单轮有界，仅可靠生产 IMG/VID，TTS 缺测留 P0b，已push远端 feat/gpu-pool-p0-observability，未部署生产）；P0b Task 1（0.39.64，ASR 仅只读观测覆盖：ASR 网关 `GET /api/queue` + 心跳 ASR 域，未部署） |
+| `POST /api/cluster/heartbeat` · `POST /api/cluster/lease/heartbeat` | 域心跳：旧管理端（管理员鉴权，body `server_id`）与节点专用端（`X-Agent-Token` → sid，忽略 body sid）；P0a Task 2（0.39.61）+ Task 3 节点被动生产者（0.39.62 含 fix round 2，5s 目标节拍+单轮有界，仅可靠生产 IMG/VID，TTS 缺测留 P0b，已push远端 feat/gpu-pool-p0-observability，未部署生产）；P0b Task 1（0.39.64，ASR 仅只读观测覆盖：ASR 网关 `GET /api/queue` + 心跳 ASR 域，未部署）；P0b Task 2（0.39.65，P0a 加固：节点心跳 64 KiB 流式上限且先鉴权后解析、`/api/cluster/status` 新增只读 `server_time`、前端 stale 使用服务端时间校正、生产者按本机只读 shapes 过滤 IMG/VID，未部署） |
 | `GET /api/settings` · `POST /api/settings` | 后端/门控/锁频设置（持久化到 settings.json） |
 | `POST /api/stress36/start` · `POST /api/stress36/stop` · `GET /api/stress36/status` | 3.6 对话压测 |
 
@@ -719,6 +719,8 @@ curl -H "X-Api-Key: ih-..." -X POST http://<IP>:5576/api/speak \
 > **GPU 卡池 P0a 最终审查 fix wave（0.39.63 最终修复，版本不变）**：本机 `shapes` 补齐 `OCR`/`PADDLEOCR` 只读域（`enabled`/`managed`/`models={}`，不推导 GPU）；只读 GPU 清洗跳过负整数；`poolHeartbeatHtml` 对 `loaded` 非数组判字段不完整 `unknown`；删除未使用 `poolBoardHtml`；`loadServers` 先渲染 `/api/servers` 再异步加载 `/api/cluster/status`（4 秒 AbortController 超时、防重叠、失败/非 JSON/慢请求降级不影响原列表），仪表盘仍用只读 `poolSummaryHtml`。已知限制（只文档说明）：released 租约长期 unknown 与租约历史线性增长留 P0b 清理；浏览器/服务器时钟偏差影响 stale 阈值（本轮不加 `server_time`）；心跳请求体流式上限留 P0b（不做 Content-Length 假防护）；无 IMG/VID 形状节点可能上报 0，消费者需结合 `shapes`，P0b 再在生产者过滤。
 >
 > **GPU 卡池 P0b Task 1（0.39.64，已提交功能分支 feat/gpu-pool-p0b-observability，未 push、未部署生产）**：ASR 网关新增只读 `GET /api/queue`（复用现有 `_check_key`/`X-Api-Key: ASR_GATEWAY_KEY`，返回 `_sched.snapshot()` + `loading={}`/`loading_total=0`；`_sched` 缺失或异常返回 503，不改调度器）；BFF 新增只读 `_asr_queue_snapshot(timeout)`，使用 `ASR_GATEWAY_URL`/`ASR_GATEWAY_KEY` 与现有禁重定向 opener，timeout 上限 2s 且受心跳 deadline 剩余预算约束（剩余 ≤0 不请求）；心跳新增 `domain="ASR"`：`active_jobs`=ASR targets active 总和、`queue_depth`=waiting 总和+`loading_total`、`loaded_models` 由 `hot` 解析 `asr:<model>`（None/缺失为空列表）、`lease_id=""`/`epoch=0`/`gpu_usage={}`。严格校验 dict/非负 int（拒绝 bool/负/字符串/浮点/缺字段）；网关不可达、非 200、非法 JSON、结构或字段非法一律跳过 ASR 并限频日志，不伪造 0；仅合法且为空的 targets 才上报真实 0；单域异常不影响其它域，观测全程只读不调用 ASR load/unload/路由/租约控制。**边界**：TTS 完整统一适配、OCR/PADDLEOCR 队列、`server_time`、心跳请求体上限、形状过滤均未在本任务完成；不代表完整 P0b 或可部署状态。
+>
+> **GPU 卡池 P0b Task 2（0.39.65，P0a 加固：心跳请求体流式上限、`server_time`、按本机 shapes 过滤；已提交功能分支 feat/gpu-pool-p0b-observability，本轮本地提交未 push、未部署生产）**：`POST /api/cluster/lease/heartbeat` 先 `_node_lease_auth`，再用 `request.stream()` 按实际分块字节累计，硬上限 65536（不依赖/不信任 `Content-Length`），超限立即 413；坏/缺失/禁用 token 任意请求体形态仍先 401；合法 token 下用 `json.loads(bytes)` 解析（不调用 `request.json()`），坏 JSON/Unicode/非对象/标量/无 body 明确 400 且不回显请求体、不写状态。`GET /api/cluster/status` 仅新增 `server_time`（服务端 `time.time()`，只读展示，不参与控制/租约/TTL/路由），旧字段结构不变；前端 `CLUSTER_POOL` 记录 `server_time` 与本地接收时刻偏差 `_POOL_SERVER_OFFSET`，`poolFreshState` 用校正后的服务端时间判断 stale，缺 `server_time`/非有限非法值时回退 `Date.now()/1000`（兼容旧响应）。`_node_domain_observation()` 用 `_cluster_local_server_cfg()` + `_cluster_domain_shapes()` 只读本机 shapes，仅上报存在且 `enabled` 的 IMG/VID（缺失/禁用跳过、不伪造 0；形状读取异常跳过 IMG/VID 并限频日志，不改配置/不控制）；启用域且快照可达为空仍报真实 0；ASR 观测保持 Task 1 口径。不改 `_forward_target`、租约授予/释放/TTL、`queue_sched`、模型/Comfy 控制、TTS/OCR/PADDLEOCR、`agent.py` 或 Qwen 双准入。**仍未完成 P0b**：TTS 完整统一适配（异步 synth/design/clone、租约等待、loading、双路径去重）、OCR/PADDLEOCR 队列观测、业务位置/owner 矩阵与 P0b 阶段验收；未部署 50/70/71。
 
 ---
 

@@ -2289,6 +2289,7 @@ async function delKey(id){
 
 let SRV_CACHE = [];
 let CLUSTER_POOL = null;
+let _POOL_SERVER_OFFSET = null;
 function poolSlotState(slot){
   const st = slot && typeof slot === "object" ? String(slot.state || "") : "";
   return (st === "free" || st === "held" || st === "reserved" || st === "unknown")
@@ -2299,7 +2300,10 @@ function poolFreshState(row, nowSec, staleSec){
   const up = Number(row.updated);
   if(!Number.isFinite(up) || up <= 0) return "unknown";
   const n = Number(nowSec);
-  const now = Number.isFinite(n) && n > 0 ? n : Date.now() / 1000;
+  let now = Number.isFinite(n) && n > 0 ? n : Date.now() / 1000;
+  if(_POOL_SERVER_OFFSET != null && Number.isFinite(_POOL_SERVER_OFFSET)){
+    now += _POOL_SERVER_OFFSET;
+  }
   const s = Number(staleSec);
   const maxAge = Number.isFinite(s) && s > 0 ? s : 30;
   return (now - up > maxAge) ? "stale" : "ok";
@@ -2411,9 +2415,16 @@ function loadClusterPool(){
       if(!r || !r.ok) throw new Error("HTTP " + (r ? r.status : "?"));
       const d = await Promise.race([r.json(), timeout]);
       if(!d || typeof d !== "object") throw new Error("bad payload");
+      // 记录服务端时间与本机接收时刻的偏差，仅用于展示层 stale 判断；
+      // 缺失/非有限数时回退浏览器时钟（兼容旧响应）。
+      const recvSec = Date.now() / 1000;
+      const st = typeof d.server_time === "number" ? d.server_time : NaN;
+      _POOL_SERVER_OFFSET = (Number.isFinite(st) && st > 0)
+        ? (st - recvSec) : null;
       CLUSTER_POOL = d;
     }catch(e){
       CLUSTER_POOL = null;
+      _POOL_SERVER_OFFSET = null;
     }finally{
       if(timer) clearTimeout(timer);
       window._POOL_LOADING = false;

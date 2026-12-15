@@ -1,5 +1,14 @@
 ImageHub
 
+2026-12-15  v0.39.65 GPU 卡池 P0b Task 2：P0a 加固——心跳请求体 64 KiB 流式上限、server_time 与按本机 shapes 过滤（已提交功能分支 feat/gpu-pool-p0b-observability，本轮本地提交未 push、未部署生产）：
+- 节点心跳 `POST /api/cluster/lease/heartbeat` 保持先 `_node_lease_auth`，再用 `request.stream()` 实际分块读取并累计字节，硬上限 65536（不依赖/不信任 `Content-Length`），超限立即 413；坏/缺失/禁用 token 任意请求体形态仍先 401；合法 token 后以 `json.loads(bytes)` 解析（不调用会再次缓冲的 `request.json()`），坏 JSON/UnicodeDecodeError/非对象/标量/无 body 明确 400 且不回显请求体、不写状态。
+- `GET /api/cluster/status` 仅新增 `server_time` = `time.time()`（只读展示时间基准，不参与控制/租约/TTL/路由），旧字段结构保持不变。前端 `index.html` 的 `CLUSTER_POOL` 处理记录 `server_time` 与本地接收时刻偏差 `_POOL_SERVER_OFFSET`，`poolFreshState`/渲染使用校正后的服务端时间计算 stale；缺 `server_time`/非有限或非法值回退 `Date.now()/1000`，响应失败或旧响应清除旧偏差。
+- `_node_domain_observation()` 通过 `_cluster_local_server_cfg()` + `_cluster_domain_shapes()` 只读本机 shapes，仅当对应 IMG/VID 域形状存在且 `enabled` 时上报（缺失/禁用跳过，不伪造 0；形状读取异常跳过 IMG/VID 并限频日志，不影响 ASR、不修改配置）；启用域且调度快照可达为空仍上报真实 0。ASR 观测保持 Task 1 口径。
+- 只读约束：未改 `_forward_target`、租约授予/释放/TTL、`queue_sched`、模型/Comfy 控制、TTS/OCR/PADDLEOCR、`agent.py` 或 Qwen 双准入；不实现 P0b 剩余项（完整 TTS 适配、OCR/PADDLEOCR 队列等）。
+- 测试：更新 `tests/test_cluster_heartbeat.py`（>64KiB 普通/chunked/无长度/伪造长度 413、边界 65536 接受、坏 token+大 body 401、形状禁用/缺失/异常跳过、启用真实 0）、`tests/test_cluster_observability.py`（`server_time` 服务端时间与旧字段不变）、`tests/test_cluster_pool_ui.py`（浏览器时钟快偏/慢偏 stale 正确、缺/非有限 `server_time` 回退、旧响应清旧偏差）。
+- 验证：聚焦回归 158 passed、93 subtests passed；完整 pytest 412 passed、10 个既有失败（失败名单与基线一致，不增加）；`py_compile` 与 `git diff --check` 通过。
+- 覆盖边界与状态：本轮补齐 P0a 遗留加固项，仍不代表完整 P0b：TTS 完整统一适配（异步 synth/design/clone、租约等待、loading、双路径去重）、OCR/PADDLEOCR 队列、业务位置/owner 矩阵与 P0b 阶段验收未完成；未部署 50/70/71，不做生产验收。此前 v0.39.64 条目为历史事实，保持原样。
+
 2026-12-15  v0.39.64 GPU 卡池 P0b Task 1：ASR 网关只读队列观测与节点心跳 ASR 覆盖（已提交功能分支 feat/gpu-pool-p0b-observability，未 push、未部署生产）：
 - ASR 网关（`asr_multi/gateway.py`）新增只读 `GET /api/queue`：复用现有 `_check_key`（`X-Api-Key: ASR_GATEWAY_KEY`），返回 `_sched.snapshot()` + `loading={}`/`loading_total=0`；`_sched` 缺失、snapshot 异常或非对象返回可控 503，不修改调度器状态，不触发 load/unload/admit。
 - 节点 BFF（`app.py`）新增只读 `_asr_queue_snapshot(timeout)`：使用 `ASR_GATEWAY_URL`/`ASR_GATEWAY_KEY` 与现有禁重定向 opener；timeout 最多 2s，且受心跳 deadline 剩余预算约束（剩余 ≤0 不请求）；不可达/非 200/非法 JSON/非对象返回 None。

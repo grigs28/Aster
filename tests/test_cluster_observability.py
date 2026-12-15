@@ -1,4 +1,4 @@
-"""GPU 卡池 P0a Task 1：只读槽位与资源形状快照测试（0.39.60）。
+"""GPU 卡池 P0a Task 1 与 P0b Task 2：只读槽位/形状快照与 server_time 测试（0.39.60/0.39.65）。
 
 只验证观测视图：不得调用 acquire/release/grant、不得修改租约/配置、
 不得泄漏 Agent token/哈希。每个用例使用独立临时 SQLite、隔离 PG 环境与
@@ -479,6 +479,36 @@ class ClusterObservabilityTests(_TempDBTestCase):
         self.assertIn(("srv-idle", "IMG"), shape_map)
         self.assertEqual(shape_map[("srv-idle", "IMG")]
                          ["models"]["qwen"]["gpus"], [1])
+
+    def test_api_status_adds_server_time_without_changing_legacy_fields(self):
+        """GET /api/cluster/status 仅新增 server_time=服务端 time.time()，旧字段不变。"""
+        self._set_servers(self._server("srv-a", domains={
+            "IMG": {"enabled": True, "managed": True,
+                    "models": {"qwen": {"gpus": [0], "workers": 1}}}}))
+        self._lease("lease-a", "srv-a", "IMG", [0],
+                    expires_at=time.time() + 600)
+        with mock.patch.object(imagehub, "_require_admin", return_value=None), \
+                mock.patch.object(imagehub, "_cluster_managed",
+                                  side_effect=lambda sid: [0, 1]), \
+                mock.patch.object(imagehub.time, "time",
+                                  return_value=1765767890.125):
+            r = TestClient(imagehub.app).get("/api/cluster/status")
+        self.assertEqual(r.status_code, 200, r.text)
+        d = r.json()
+        self.assertEqual(d["server_time"], 1765767890.125)
+        self.assertEqual(
+            set(d.keys()),
+            {"ok", "servers", "domains", "slots", "shapes", "server_time"})
+        # 旧字段结构/语义不变
+        self.assertEqual(d["servers"]["srv-a"]["managed_gpus"], [0, 1])
+        self.assertEqual(d["servers"]["srv-a"]["free_gpus"], [1])
+        self.assertEqual(
+            d["servers"]["srv-a"]["leases"][0]["lease_id"], "lease-a")
+        self.assertIn("local", d["servers"])
+        self.assertTrue(d["ok"])
+        # server_time 只读展示，不改变租约/队列/心跳状态
+        self.assertTrue(imagehub._cluster_leases)
+        self.assertEqual(imagehub._cluster_waiters, [])
 
     def test_local_shapes_and_reserved_slots_present(self):
         imagehub._settings.update({

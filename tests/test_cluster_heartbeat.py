@@ -1,4 +1,4 @@
-"""GPU 卡池 P0a Task 2/3：节点心跳鉴权入口与被动心跳生产者测试（0.39.61/0.39.62）。
+"""GPU 卡池 P0a Task 2/3 与 P0b Task 2：节点心跳鉴权/流式大小上限与被动生产者测试（0.39.61/0.39.62/0.39.65）。
 
 验证：
 - 旧管理员 `/api/cluster/heartbeat` 有效请求兼容（管理员鉴权保留）；
@@ -13,6 +13,7 @@
 每个用例使用独立临时 SQLite、隔离 PG 环境与集群内存态，不触碰开发机/
 生产账本，不启动真实 Agent 网络。
 """
+import asyncio
 import copy
 import json
 import os
@@ -26,6 +27,7 @@ from unittest import mock
 
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
+from starlette.requests import Request
 
 import app as imagehub  # noqa: E402
 
@@ -336,6 +338,123 @@ class ClusterHeartbeatAuthTests(_TempDBTestCase):
                                    "tok-disabled", "tok-a",
                                    imagehub._agent_hash("tok-a")):
                         self.assertNotIn(marker, r.text)
+        self.assertEqual(imagehub._cluster_status, {})
+        self.assertEqual(self._db_rows(), [])
+
+    def test_node_heartbeat_body_limit_413_and_65536_boundary(self):
+        """节点心跳按实际流式字节限制 64 KiB：超限 413，边界 65536 可接受。"""
+        headers = {"X-Agent-Token": "tok-a",
+                   "Content-Type": "application/json"}
+        head = b'{"domain":"IMG","pad":"'
+        tail = b'"}'
+        overhead = len(head) + len(tail)
+        exact = head + b"a" * (65536 - overhead) + tail
+        self.assertEqual(len(exact), 65536)
+        over = head + b"a" * (65537 - overhead) + tail
+        self.assertEqual(len(over), 65537)
+
+        # 超限普通请求：413，不解析、不回显 body、不写状态
+        for content in (over, b"x" * 70000):
+            with self.subTest(size=len(content)):
+                r = self._node_raw(content=content, headers=headers)
+                self.assertEqual(r.status_code, 413, r.text)
+                self.assertNotIn("aaaa", r.text)
+                self.assertNotIn("tok-a", r.text)
+                self.assertEqual(imagehub._cluster_status, {})
+                self.assertEqual(self._db_rows(), [])
+
+        # 恰好 65536 字节合法 JSON 可接受
+        r = self._node_raw(content=exact, headers=headers)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json(), {"ok": True})
+        self.assertIn(("srv-a", "IMG"), imagehub._cluster_status)
+
+        # 65537 字节：413
+        r = self._node_raw(content=over, headers=headers)
+        self.assertEqual(r.status_code, 413, r.text)
+
+    def test_node_heartbeat_chunked_no_length_large_body_413(self):
+        """不依赖 Content-Length：chunked/无长度实际累计超 64 KiB 返回 413。"""
+        async def recv_from(chunks):
+            idx = [0]
+
+            async def receive():
+                if idx[0] >= len(chunks):
+                    return {"type": "http.disconnect"}
+                chunk = chunks[idx[0]]
+                idx[0] += 1
+                return {"type": "http.request", "body": chunk,
+                        "more_body": idx[0] < len(chunks)}
+            return receive
+
+        def direct_call(chunks, extra_headers=None):
+            headers = {"X-Agent-Token": "tok-a"}
+            headers.update(extra_headers or {})
+            hdrs = [(k.lower().encode(), str(v).encode())
+                    for k, v in headers.items()]
+            scope = {
+                "type": "http", "method": "POST",
+                "path": "/api/cluster/lease/heartbeat",
+                "headers": hdrs, "query_string": b"",
+                "http_version": "1.1", "scheme": "http",
+                "server": ("test", 80), "client": ("test", 123),
+                "root_path": "",
+            }
+
+            async def run():
+                req = Request(scope, receive=await recv_from(chunks))
+
+                async def fake_pool(fn, *args, **kwargs):
+                    return fn(*args, **kwargs)
+
+                with mock.patch.object(
+                        imagehub, "run_in_threadpool", new=fake_pool):
+                    return await imagehub.api_cluster_lease_heartbeat(req)
+            return asyncio.run(run())
+
+        chunks = [b'{"domain":"IMG","pad":"'] + [b"a" * 10000] * 7 + [b'"}']
+        self.assertGreater(sum(len(c) for c in chunks), 65536)
+        # 无 Content-Length（分块）与伪造小 Content-Length 都按实际字节 413
+        for extra in ({}, {"Content-Length": "10"}):
+            with self.subTest(headers=extra):
+                with self.assertRaises(HTTPException) as cm:
+                    direct_call(chunks, extra_headers=extra)
+                self.assertEqual(cm.exception.status_code, 413)
+                self.assertNotIn("aaaa", str(cm.exception.detail))
+                self.assertEqual(imagehub._cluster_status, {})
+                self.assertEqual(self._db_rows(), [])
+
+        # 分块恰好 65536 字节合法 JSON：接受并写入
+        head = b'{"domain":"IMG","pad":"'
+        tail = b'"}'
+        n = 65536 - len(head) - len(tail)
+        exact_chunks = [head, b"a" * (n // 2),
+                        b"a" * (n - n // 2), tail]
+        self.assertEqual(sum(len(c) for c in exact_chunks), 65536)
+        out = direct_call(exact_chunks)
+        self.assertEqual(out, {"ok": True})
+        self.assertIn(("srv-a", "IMG"), imagehub._cluster_status)
+        self.assertEqual(len(self._db_rows()), 1)
+
+    def test_bad_token_large_body_401_no_echo(self):
+        """坏/缺失/禁用 token 携带超 64 KiB body 仍先 401，不 413、不回显。"""
+        marker = b"BIG-BODY-SECRET"
+        body = b'{"domain":"IMG","pad":"' + marker * 6000 + b'"}'
+        self.assertGreater(len(body), 65536)
+        cases = [
+            ("missing", {}),
+            ("wrong", {"X-Agent-Token": "wrong-SECRET-TOKEN"}),
+            ("disabled", {"X-Agent-Token": "tok-disabled"}),
+        ]
+        for name, headers in cases:
+            with self.subTest(case=name):
+                h = dict(headers)
+                h["Content-Type"] = "application/json"
+                r = self._node_raw(content=body, headers=h)
+                self.assertEqual(r.status_code, 401, r.text)
+                for m in ("BIG-BODY-SECRET", "wrong-SECRET-TOKEN",
+                          "tok-disabled", "tok-a"):
+                    self.assertNotIn(m, r.text)
         self.assertEqual(imagehub._cluster_status, {})
         self.assertEqual(self._db_rows(), [])
 
@@ -959,6 +1078,74 @@ class ClusterDomainObservationTests(_ProducerTestBase):
         self.assertEqual([x["domain"] for x in obs], ["IMG", "VID"])
         self.assertNotIn("TTS", [x["domain"] for x in obs])
         self._mock_gw.assert_not_called()
+
+
+class ClusterDomainShapeFilterTests(_ProducerTestBase):
+    def _targets(self):
+        return {"targets": {
+            "direct:qwen": {"active": 2, "waiting": 3},
+            "direct:h3v": {"active": 1, "waiting": 1},
+        }}
+
+    def test_disabled_img_shape_is_skipped_not_reported_zero(self):
+        self._use_sched(self._targets())
+        settings_before = copy.deepcopy(imagehub._settings)
+        with mock.patch.dict(imagehub._settings,
+                             {"local_domains": {"IMG": False, "VID": True}},
+                             clear=False):
+            obs = imagehub._node_domain_observation()
+        self.assertEqual([x["domain"] for x in obs], ["VID"])
+        self.assertEqual(obs[0]["active_jobs"], 1)
+        self.assertEqual(obs[0]["queue_depth"], 1)
+        self.assertEqual(imagehub._settings, settings_before)
+
+    def test_missing_vid_shape_is_skipped_not_reported_zero(self):
+        self._use_sched(self._targets())
+        local_cfg = {
+            "id": "local", "reserved_gpus": [],
+            "domains": {"IMG": {"enabled": True, "managed": True,
+                                "models": {}}},
+        }
+        with mock.patch.object(imagehub, "_cluster_local_server_cfg",
+                               return_value=local_cfg):
+            obs = imagehub._node_domain_observation()
+        self.assertEqual([x["domain"] for x in obs], ["IMG"])
+        self.assertEqual(obs[0]["active_jobs"], 2)
+        self.assertEqual(obs[0]["queue_depth"], 3)
+
+        # shapes 为空（所有 IMG/VID 形状缺失）时不上报 IMG/VID
+        with mock.patch.object(imagehub, "_cluster_domain_shapes",
+                               return_value=[]):
+            self.assertEqual(imagehub._node_domain_observation(), [])
+
+    def test_enabled_shape_with_empty_snapshot_still_reports_real_zero(self):
+        self._use_sched({"targets": {}})
+        with mock.patch.dict(imagehub._settings,
+                             {"local_domains": {"IMG": True, "VID": True}},
+                             clear=False):
+            obs = {x["domain"]: x
+                   for x in imagehub._node_domain_observation()}
+        self.assertEqual(sorted(obs), ["IMG", "VID"])
+        for dom in ("IMG", "VID"):
+            self.assertEqual(obs[dom]["active_jobs"], 0)
+            self.assertEqual(obs[dom]["queue_depth"], 0)
+            self.assertEqual(obs[dom]["loaded_models"], [])
+
+    def test_shape_lookup_error_skips_img_vid_without_control(self):
+        self._use_sched(self._targets())
+        self._mock_asr.return_value = {
+            "targets": {}, "hot": None, "loading_total": 0}
+        settings_before = copy.deepcopy(imagehub._settings)
+        warns = []
+        with mock.patch.object(imagehub, "_cluster_local_server_cfg",
+                               side_effect=RuntimeError("shape boom")), \
+                mock.patch.object(imagehub, "_cluster_hb_warn",
+                                  side_effect=warns.append):
+            obs = imagehub._node_domain_observation()
+        self.assertEqual([x["domain"] for x in obs], ["ASR"])
+        self.assertEqual(imagehub._settings, settings_before)
+        self.assertEqual(len(warns), 1)
+        self.assertIn("IMG/VID", warns[0])
 
 
 class ClusterHeartbeatProducerTests(_ProducerTestBase):

@@ -1,4 +1,4 @@
-"""GPU 卡池只读看板 UI 行为测试（0.39.63）。
+"""GPU 卡池只读看板与 server_time stale 校正 UI 行为测试（0.39.63/0.39.65）。
 
 用 Node ``vm`` 执行 ``index.html`` 中的真实函数（``esc`` / 卡池渲染 /
 ``srvRender`` / ``loadServers`` / ``loadDashboard``），只 mock 外部副作用
@@ -153,6 +153,7 @@ const sandbox = {
   clearTimeout: global.clearTimeout.bind(global),
   AbortController: global.AbortController,
   CLUSTER_POOL: null,
+  _POOL_SERVER_OFFSET: null,
   SRV_CACHE: [],
   CURRENT_PAGE: 'servers',
   IS_ADMIN: true,
@@ -402,6 +403,156 @@ class ClusterPoolUITests(unittest.TestCase):
         self.assertIn("字段不完整 unknown", res["bad_loaded_obj"])
         self.assertIn("字段不完整 unknown", res["missing_loaded"])
         self._assert_read_only(out)
+
+    def test_stale_uses_server_time_under_browser_clock_skew(self):
+        """浏览器时钟快偏/慢偏时，使用 server_time 偏差校正后判断 fresh/stale。"""
+        names = ("esc", "poolFreshState", "poolHeartbeatHtml",
+                 "poolShapeHtml", "poolServerHtml", "srvRender",
+                 "loadClusterPool", "loadServers")
+        self._require_funcs(names)
+        snapshot = {
+            "slots": [],
+            "shapes": [
+                {"server_id": "srv-a", "domain": "IMG", "enabled": True,
+                 "managed": True, "source": "server", "models": {}},
+                {"server_id": "srv-a", "domain": "VID", "enabled": True,
+                 "managed": True, "source": "server", "models": {}},
+            ],
+            "domains": [
+                {"server_id": "srv-a", "domain": "IMG",
+                 "active_jobs": 0, "queue_depth": 2, "loaded": [],
+                 "updated": 995},
+                {"server_id": "srv-a", "domain": "VID",
+                 "active_jobs": 1, "queue_depth": 1,
+                 "loaded": ["tela"], "updated": 900},
+            ],
+            "server_time": 1000,
+        }
+        servers = [{"id": "srv-a", "label": "节点A", "online": True,
+                    "gpus": [], "domains": {}}]
+        body = """  await sandbox.loadServers();
+  calls.result = {
+    html: calls.html['srvList'],
+    offset: sandbox._POOL_SERVER_OFFSET,
+    img: sandbox.poolFreshState(snapshot.domains[0],
+                                sandbox.Date.now() / 1000, 30),
+    vid: sandbox.poolFreshState(snapshot.domains[1],
+                                sandbox.Date.now() / 1000, 30),
+  };"""
+        # 快偏 +3600s / 慢偏 -2000s（相对于服务端 1000s）
+        for label, browser_sec, want_offset in (
+                ("fast", 4600, -3600), ("slow", -1000, 2000)):
+            with self.subTest(clock=label):
+                out = self._run_js(_sandbox_script(
+                    self._sources(names), snapshot, body, servers=servers,
+                    extra_sandbox_js="Date: { now: () => %d }," % (
+                        browser_sec * 1000)))
+                res = out["result"]
+                self.assertEqual(res["offset"], want_offset)
+                self.assertEqual(res["img"], "ok")
+                self.assertEqual(res["vid"], "stale")
+                html = res["html"]
+                ib = html.index('data-domain="IMG"')
+                vb = html.index('data-domain="VID"')
+                self.assertIn('data-pool-hb="ok"', html[ib:vb])
+                self.assertIn("active=0", html[ib:vb])
+                self.assertIn("queue=2", html[ib:vb])
+                self.assertIn('data-pool-hb="stale"', html[vb:])
+                self.assertNotIn("active=1", html[vb:])
+                self.assertEqual(out["actions"], [])
+                self.assertEqual(out["route"], [])
+
+    def test_stale_falls_back_to_local_clock_when_server_time_missing_or_invalid(self):
+        """缺 server_time/非有限数时回退 Date.now()/1000（兼容旧响应）。"""
+        names = ("esc", "poolFreshState", "poolHeartbeatHtml",
+                 "poolShapeHtml", "poolServerHtml", "srvRender",
+                 "loadClusterPool", "loadServers")
+        self._require_funcs(names)
+        base_snapshot = {
+            "slots": [],
+            "shapes": [
+                {"server_id": "srv-a", "domain": "IMG", "enabled": True,
+                 "managed": True, "source": "server", "models": {}},
+                {"server_id": "srv-a", "domain": "VID", "enabled": True,
+                 "managed": True, "source": "server", "models": {}},
+            ],
+            "domains": [
+                {"server_id": "srv-a", "domain": "IMG",
+                 "active_jobs": 0, "queue_depth": 0, "loaded": [],
+                 "updated": 4595},
+                {"server_id": "srv-a", "domain": "VID",
+                 "active_jobs": 1, "queue_depth": 2,
+                 "loaded": ["tela"], "updated": 4300},
+            ],
+        }
+        servers = [{"id": "srv-a", "label": "节点A", "online": True,
+                    "gpus": [], "domains": {}}]
+        body = """  await sandbox.loadServers();
+  calls.result = {
+    html: calls.html['srvList'],
+    offset: sandbox._POOL_SERVER_OFFSET,
+    img: sandbox.poolFreshState(snapshot.domains[0],
+                                sandbox.Date.now() / 1000, 30),
+    vid: sandbox.poolFreshState(snapshot.domains[1],
+                                sandbox.Date.now() / 1000, 30),
+  };"""
+        # 浏览器时钟固定快偏到 4600
+        fake_date = "Date: { now: () => 4600000 },"
+        cases = {
+            "missing": None,
+            "nonfinite": (
+                "return {ok: true, status: 200, json: async () => "
+                "({...snapshot, server_time: Infinity})};"),
+            "string": (
+                "return {ok: true, status: 200, json: async () => "
+                "({...snapshot, server_time: 'not-a-number'})};"),
+        }
+        for name, cluster_js in cases.items():
+            with self.subTest(case=name):
+                out = self._run_js(_sandbox_script(
+                    self._sources(names), base_snapshot, body,
+                    servers=servers, cluster_js=cluster_js,
+                    extra_sandbox_js=fake_date))
+                res = out["result"]
+                self.assertIsNone(res["offset"])
+                # 回退本地时钟 4600：IMG 4595 仍 fresh，VID 4300 stale
+                self.assertEqual(res["img"], "ok")
+                self.assertEqual(res["vid"], "stale")
+                html = res["html"]
+                self.assertIn('data-pool-hb="stale"', html)
+                self.assertEqual(out["actions"], [])
+                self.assertEqual(out["route"], [])
+
+        # 先收到带 server_time 的响应设置偏差，再收到旧响应（无 server_time）
+        # 必须清掉旧偏差，回退本地时钟。
+        dynamic_js = """
+      const first = !calls.poolCalls;
+      calls.poolCalls = (calls.poolCalls || 0) + 1;
+      return {ok: true, status: 200, json: async () => {
+        return first
+          ? {...snapshot, server_time: 1000}
+          : snapshot;
+      }};
+        """
+        body2 = """  await sandbox.loadClusterPool();
+  const firstOffset = sandbox._POOL_SERVER_OFFSET;
+  await sandbox.loadClusterPool();
+  calls.result = {
+    firstOffset: firstOffset,
+    secondOffset: sandbox._POOL_SERVER_OFFSET,
+    img: sandbox.poolFreshState(snapshot.domains[0],
+                                sandbox.Date.now() / 1000, 30),
+    vid: sandbox.poolFreshState(snapshot.domains[1],
+                                sandbox.Date.now() / 1000, 30),
+  };"""
+        out = self._run_js(_sandbox_script(
+            self._sources(names), base_snapshot, body2, servers=servers,
+            cluster_js=dynamic_js, extra_sandbox_js=fake_date))
+        res = out["result"]
+        self.assertEqual(res["firstOffset"], -3600)
+        self.assertIsNone(res["secondOffset"])
+        self.assertEqual(res["img"], "ok")
+        self.assertEqual(res["vid"], "stale")
 
     def test_multimodel_shapes_preserve_per_model_cards(self):
         names = ("esc", "poolSlotState", "poolFreshState", "poolHeartbeatHtml",

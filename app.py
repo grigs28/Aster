@@ -60,7 +60,7 @@ from starlette.concurrency import run_in_threadpool
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.39.64"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.39.65"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-15"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -7269,19 +7269,36 @@ def api_cluster_heartbeat(req: dict, request: Request):
     return _cluster_heartbeat_put(sid, req)
 
 
+_CLUSTER_HB_MAX_BODY = 65536
+
+
 @app.post("/api/cluster/lease/heartbeat")
 async def api_cluster_lease_heartbeat(request: Request):
     """节点侧心跳入口（X-Agent-Token，server_id 由令牌决定，忽略 body）。
 
-    先鉴权再解析 JSON：坏/缺失/禁用 token 无论请求体形态都返回 401，
-    避免 FastAPI 请求体预解析在鉴权前返回 422；合法 token 下坏 JSON/
-    非对象负载返回明确 400，且不回显请求体内容。
+    先鉴权再流式读取请求体：坏/缺失/禁用 token 无论请求体形态都返回 401，
+    避免 FastAPI 请求体预解析在鉴权前返回 422；读取时按实际分块字节计数，
+    硬上限 64 KiB（不信任 Content-Length），超限立即 413；合法 token 下
+    坏 JSON/Unicode/非对象/标量/无 body 返回明确 400，且不回显请求体内容。
     """
     sid = _node_lease_auth(request)
-    try:
-        payload = await request.json()
-    except (json.JSONDecodeError, UnicodeDecodeError):
+    chunks = []
+    total = 0
+    async for chunk in request.stream():
+        if not chunk:
+            continue
+        total += len(chunk)
+        if total > _CLUSTER_HB_MAX_BODY:
+            raise HTTPException(413, "请求体超过 64 KiB 上限")
+        chunks.append(chunk)
+    if total == 0:
         raise HTTPException(400, "请求体不是合法 JSON")
+    try:
+        payload = json.loads(b"".join(chunks))
+    except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
+        raise HTTPException(400, "请求体不是合法 JSON")
+    if not isinstance(payload, dict):
+        raise HTTPException(400, "心跳负载必须是 JSON 对象")
     return await run_in_threadpool(_cluster_heartbeat_put, sid, payload)
 
 
@@ -7554,7 +7571,8 @@ def api_cluster_status(request: Request):
             "domain": w["domain"], "position": w["position"],
             "gpus": sorted(w["gpus"]), "enqueued_at": w["enqueued_at"]})
     return {"ok": True, "servers": servers, "domains": snap["domains"],
-            "slots": snap["slots"], "shapes": snap["shapes"]}
+            "slots": snap["slots"], "shapes": snap["shapes"],
+            "server_time": time.time()}
 
 
 # ==================== 每机 Agent：安装与分发（阶段 B 基础） ====================
@@ -9762,27 +9780,55 @@ def _node_obs_from_targets(domain, targets, deadline=None, clock=None):
     }
 
 
-def _node_domain_observation(deadline=None, clock=None):
-    """仅返回有可靠来源的域观测（P0b Task 1：IMG/VID + ASR 只读观测）。
+def _node_obs_enabled_img_vid_domains():
+    """从本机只读 shapes 取已启用的 IMG/VID 域；不修改配置、不做控制。"""
+    cfg = _cluster_local_server_cfg()
+    shapes = _cluster_domain_shapes(cfg)
+    enabled = set()
+    for shape in shapes or []:
+        if not isinstance(shape, dict):
+            continue
+        sid = shape.get("server_id")
+        if sid not in (None, "", "local"):
+            continue
+        dom = str(shape.get("domain") or "").upper()
+        if dom in ("IMG", "VID") and bool(shape.get("enabled")):
+            enabled.add(dom)
+    return enabled
 
-    IMG/VID 取自本地 queue_sched 快照；ASR 只读读取 ASR 网关 /api/queue，
-    映射 active/waiting（含 loading_total）与 hot 已加载模型。TTS 与
-    OCR/PADDLEOCR 暂无可靠完整来源（TTS 异步 synth/design/clone、租约
-    等待、load/preload、网关 loading 与双路径去重待统一适配器），保持
+
+def _node_domain_observation(deadline=None, clock=None):
+    """仅返回有可靠来源的域观测（P0b：IMG/VID 按本机 shapes 过滤 + ASR）。
+
+    IMG/VID 仅在本机只读 shapes 中对应域存在且 enabled 时上报（取自本地
+    queue_sched 快照）；缺失/禁用跳过，不伪造 0。ASR 只读读取 ASR 网关
+    /api/queue，映射 active/waiting（含 loading_total）与 hot 已加载模型。
+    TTS 与 OCR/PADDLEOCR 暂无可靠完整来源（TTS 异步 synth/design/clone、
+    租约等待、load/preload、网关 loading 与双路径去重待统一适配器），保持
     缺测、不读网关、不伪造 0。网关不可达/非 200/非法 JSON/结构或字段
     非法时跳过 ASR；单域采集或解析异常仅跳过该域。本函数只读，不改变
     队列/模型/租约/路由。
     """
     clock = clock or time.monotonic
     out = []
+    try:
+        enabled_domains = _node_obs_enabled_img_vid_domains()
+    except Exception as e:
+        enabled_domains = set()
+        _cluster_hb_warn(
+            f"节点域观测跳过 IMG/VID: 形状读取失败 {type(e).__name__}: "
+            f"{str(e)[:120]}")
     sched_targets = None
     sched_error = None
-    try:
-        sched_targets = _node_sched_targets()
-    except Exception as e:
-        sched_error = e
+    if enabled_domains:
+        try:
+            sched_targets = _node_sched_targets()
+        except Exception as e:
+            sched_error = e
     if sched_targets is not None:
         for domain in ("IMG", "VID"):
+            if domain not in enabled_domains:
+                continue
             try:
                 out.append(_node_obs_from_targets(
                     domain, sched_targets, deadline=deadline, clock=clock))
