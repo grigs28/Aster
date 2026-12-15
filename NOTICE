@@ -6,6 +6,7 @@ ImageHub
 - `api_tts_gw` 的 acquire 等待移入 `run_in_threadpool`，避免同步等待阻塞事件循环。
 - 新增 v2 生命周期、失败重试、并发 single-flight、真实异步 worker 双条目和 async 等待测试；release 404 在本地停止后作为幂等成功，覆盖响应丢失→404→完成释放；完整 pytest 706 passed、99 subtests passed、10 个既有失败，未增加。
 - 本项不实现网关 hard 终止/持票 hold，也不宣称完整安全释放或 P1 完成；Task 2 验收前不单独部署。
+- 后续 BFF hard/hold 接入已独立审查 Approved：严格 queue、本地 strict 端口、BFF 预生成并复用 hold_token、1800s hard 预算、健康核验后中心 release；仅成功/404 后同 token unblock。`center_released` 阶段使 unblock 响应丢失只重试 unblock，不重复 hard/release。相关 30 passed；网关侧实现仍未合并。
 
 2026-12-16  v0.39.76 P0b oldest_wait_s 全链路（已部署 50/70/71）：
 - main 代码提交 `820688a`；团队审查 Approved 且独立 `/code-review` 无发现。三机 app.py SHA-256 均为 `9546ce505b323d08b4b3d3fb6b379fbef150f4c8fb2b6a573466fe87d68c99c1`；50 index.html 为 `7572ce20a0f58b222506eb6e91ca393f55696499b6f21d78d7dd2441815c862b`；71 ocr_gateway.py 为 `7b621c232b20102efcb6ab77cf8300c3c07d86d9cb3b673d784128621ea6b225`。

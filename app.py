@@ -2043,15 +2043,22 @@ def _read_pid(svc_key):
         return None
 
 
+def _pid_on_port_strict(port):
+    """无监听返回 None；命令缺失、非零退出或超时均显式失败。"""
+    ss = ("/usr/sbin/ss" if os.path.exists("/usr/sbin/ss")
+          else (shutil.which("ss") or "/usr/bin/ss"))
+    result = subprocess.run([ss, "-lptnH", f"sport = :{port}"],
+                            capture_output=True, text=True, timeout=5)
+    if result.returncode != 0:
+        raise RuntimeError(f"端口 {port} 探测失败")
+    m = re.search(r"pid=(\d+)", result.stdout)
+    return int(m.group(1)) if m else None
+
+
 def _pid_on_port(port):
-    """兜底：找出监听指定端口的进程（处理非本进程启动的旧服务）"""
+    """旧调用方兼容；安全释放决策必须使用 strict 版本。"""
     try:
-        ss = ("/usr/sbin/ss" if os.path.exists("/usr/sbin/ss")
-              else (shutil.which("ss") or "/usr/bin/ss"))
-        out = subprocess.run([ss, "-lptnH", f"sport = :{port}"],
-                             capture_output=True, text=True, timeout=5).stdout
-        m = re.search(r"pid=(\d+)", out)
-        return int(m.group(1)) if m else None
+        return _pid_on_port_strict(port)
     except Exception:
         return None
 
@@ -11518,17 +11525,120 @@ def _tts_lease_acquire(wait_s=600, observe_wait=False):
             _tts_obs_wait_exit(obs_wait_key)
 
 
-def _tts_release_domain_once(lid, ep):
-    """Task 1 的本地/中心单次释放；网关 hard 终态由下一任务接入。"""
-    _tts_stop()
+def _tts_domain_idle_for_release():
+    """pending/父 job 不代表执行；single-flight 已保证 users=0。"""
+    with _cond:
+        return not (_tts.get("active") or _tts.get("state") == "loading")
+
+
+def _tts_local_workers_stopped():
+    """确认 BFF 托管 worker 状态和端口均已释放；未知失败。"""
+    with _tts_lock:
+        if _tts.get("state") != "stopped":
+            return False
+        for w in TTS_WORKERS:
+            st = _tts_worker(w["port"])
+            proc = st.get("proc")
+            if st.get("state") != "stopped" or (proc and proc.poll() is None):
+                return False
     try:
-        _center_lease_post("/api/cluster/lease/release",
-                           {"lease_id": lid, "epoch": ep, "domain": "TTS"},
-                           timeout=15)
-    except urllib.error.HTTPError as e:
-        # 本地停止已完成；中心已释放/无此租约是幂等成功，避免响应丢失后卡死。
-        if e.code != 404:
-            raise
+        return all(_pid_on_port_strict(w["port"]) is None for w in TTS_WORKERS)
+    except Exception:
+        return False
+
+
+def _tts_gateway_json(path, method="GET", timeout=10, payload=None):
+    """释放专用严格网关请求：禁重定向、非对象失败。"""
+    gw = os.environ.get("TTS_GATEWAY_URL", "http://127.0.0.1:5576")
+    key = os.environ.get("TTS_GATEWAY_KEY", "")
+    data = (json.dumps(payload or {}).encode()
+            if method.upper() != "GET" else None)
+    headers = {"X-Api-Key": key}
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(f"{gw}{path}", data=data, method=method.upper(),
+                                 headers=headers)
+    with _AGENT_OPENER.open(req, timeout=timeout) as response:
+        result = json.loads(response.read())
+    if not isinstance(result, dict):
+        raise RuntimeError("TTS 网关返回非对象")
+    return result
+
+
+def _tts_release_domain_once(lid, ep):
+    """本地停止→网关 hard+hold→健康核验→中心 release→同 token unblock。"""
+    with _TTS_LEASE_CV:
+        resume_token = _TTS_LEASE.get("hold_token")
+        unblock_pending = (_TTS_LEASE.get("center_released") is True
+                           and bool(resume_token))
+    if unblock_pending:
+        # 中心已确认释放：响应丢失后只重试同 token unblock，不再 hard 卸载。
+        _tts_gateway_json("/api/unblock", method="POST", timeout=15,
+                          payload={"hold_token": resume_token})
+        return
+    if not _tts_domain_idle_for_release():
+        raise RuntimeError("TTS 本地仍有执行任务")
+    _tts_stop()
+    if not _tts_local_workers_stopped():
+        raise RuntimeError("TTS 本地 worker/端口未全部释放")
+    queue = _tts_gateway_json("/api/queue", timeout=10)
+    targets = queue.get("targets")
+    if not isinstance(targets, dict) or type(queue.get("loading_total")) is not int:
+        raise RuntimeError("TTS 网关队列状态不完整")
+    if queue["loading_total"] != 0:
+        raise RuntimeError("TTS 网关仍在加载")
+    for target in targets.values():
+        if not isinstance(target, dict):
+            raise RuntimeError("TTS 网关目标状态非法")
+        active, waiting = target.get("active"), target.get("waiting")
+        if (type(active) is not int or type(waiting) is not int
+                or active != 0 or waiting != 0):
+            raise RuntimeError("TTS 网关仍有在途/等待请求或计数非法")
+
+    with _TTS_LEASE_CV:
+        # 首次响应丢失后必须沿用同一 token，不能换主或遗留网关 hold。
+        hold_token = _TTS_LEASE.get("hold_token") or uuid.uuid4().hex
+        _TTS_LEASE["hold_token"] = hold_token
+        _TTS_LEASE["operation_id"] = hold_token
+    held = False
+    released = False
+    try:
+        result = _tts_gateway_json(
+            "/api/unload", method="POST", timeout=1800,
+            payload={"hard": True, "hold": True,
+                     "hold_token": hold_token, "operation_id": hold_token})
+        held = (result.get("hold") is True
+                and result.get("blocked") is True)
+        if (result.get("ok") is not True or not held
+                or result.get("hold_token") != hold_token
+                or result.get("skipped") != []):
+            raise RuntimeError("TTS 网关 hard/hold 未全部确认")
+        health = _tts_gateway_json("/health", timeout=10)
+        workers = health.get("workers")
+        if health.get("ok") is not True or health.get("resident"):
+            raise RuntimeError("TTS 网关仍有驻留模型")
+        if (not isinstance(workers, dict) or not workers
+                or any(type(v) is not int or v != 0 for v in workers.values())):
+            raise RuntimeError("TTS 网关 worker 未全部退出")
+        if type(health.get("loading_total")) is not int or health["loading_total"] != 0:
+            raise RuntimeError("TTS 网关仍有加载任务")
+        try:
+            _center_lease_post("/api/cluster/lease/release",
+                               {"lease_id": lid, "epoch": ep, "domain": "TTS"},
+                               timeout=15)
+        except urllib.error.HTTPError as e:
+            # 只有全域 hard/端口终态确认后，中心已释放才作为幂等成功。
+            if e.code != 404:
+                raise
+        released = True
+        with _TTS_LEASE_CV:
+            if _TTS_LEASE.get("release_token") == f"{lid}:{ep}":
+                _TTS_LEASE["center_released"] = True
+    finally:
+        # 中心未确认释放时保留 hold 与 token，供同代次重试，绝不提前放人。
+        if held and released:
+            _tts_gateway_json("/api/unblock", method="POST", timeout=15,
+                              payload={"hold_token": hold_token})
 
 
 def _tts_lease_finish_release(lid, ep):
@@ -11539,6 +11649,9 @@ def _tts_lease_finish_release(lid, ep):
             _TTS_LEASE.update(id="", epoch=0, expires=0.0, users=0)
         _TTS_LEASE["releasing"] = False
         _TTS_LEASE["release_token"] = ""
+        _TTS_LEASE.pop("hold_token", None)
+        _TTS_LEASE.pop("operation_id", None)
+        _TTS_LEASE.pop("center_released", None)
         if _TTS_LEASE_THREAD.get("release") is threading.current_thread():
             _TTS_LEASE_THREAD["release"] = None
         _TTS_LEASE_CV.notify_all()

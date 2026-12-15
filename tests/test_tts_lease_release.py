@@ -16,6 +16,21 @@ os.environ.setdefault("IMAGEHUB_RUN", os.path.join(TMP, "run"))
 import app as imagehub  # noqa: E402
 
 
+def _gateway_release_ok(path, **kwargs):
+    if path == "/api/queue":
+        return {"targets": {}, "loading_total": 0}
+    if path == "/api/unload":
+        token = kwargs["payload"]["hold_token"]
+        return {"ok": True, "hold": True, "blocked": True,
+                "hold_token": token, "skipped": []}
+    if path == "/health":
+        return {"ok": True, "resident": None,
+                "workers": {"qwen3-tts": 0}, "loading_total": 0}
+    if path == "/api/unblock":
+        return {"ok": True}
+    raise AssertionError(path)
+
+
 class TTSLeaseV2Tests(unittest.TestCase):
     def setUp(self):
         self._role = mock.patch.object(imagehub, "APP_ROLE", "node")
@@ -161,6 +176,12 @@ class TTSLeaseV2Tests(unittest.TestCase):
                 mock.patch.object(imagehub, "_center_lease_post",
                                   side_effect=center_post), \
                 mock.patch.object(imagehub, "_tts_stop", return_value=None), \
+                mock.patch.object(imagehub, "_tts_domain_idle_for_release",
+                                  return_value=True), \
+                mock.patch.object(imagehub, "_tts_local_workers_stopped",
+                                  return_value=True), \
+                mock.patch.object(imagehub, "_tts_gateway_json",
+                                  side_effect=_gateway_release_ok), \
                 mock.patch.object(imagehub, "_tts_job_item",
                                   side_effect=generate_item), \
                 mock.patch.object(imagehub, "_tts_save_result",
@@ -179,6 +200,12 @@ class TTSLeaseV2Tests(unittest.TestCase):
         error = urllib.error.HTTPError(
             "https://center", 404, "released", {}, None)
         with mock.patch.object(imagehub, "_tts_stop") as stop, \
+                mock.patch.object(imagehub, "_tts_domain_idle_for_release",
+                                  return_value=True), \
+                mock.patch.object(imagehub, "_tts_local_workers_stopped",
+                                  return_value=True), \
+                mock.patch.object(imagehub, "_tts_gateway_json",
+                                  side_effect=_gateway_release_ok), \
                 mock.patch.object(imagehub, "_center_lease_post",
                                   side_effect=error):
             imagehub._tts_release_domain_once("lease-old", 7)
@@ -191,6 +218,12 @@ class TTSLeaseV2Tests(unittest.TestCase):
         gone = urllib.error.HTTPError(
             "https://center", 404, "released", {}, None)
         with mock.patch.object(imagehub, "_tts_stop"), \
+                mock.patch.object(imagehub, "_tts_domain_idle_for_release",
+                                  return_value=True), \
+                mock.patch.object(imagehub, "_tts_local_workers_stopped",
+                                  return_value=True), \
+                mock.patch.object(imagehub, "_tts_gateway_json",
+                                  side_effect=_gateway_release_ok), \
                 mock.patch.object(imagehub, "_center_lease_post",
                                   side_effect=[lost, gone]) as center, \
                 mock.patch.object(imagehub.time, "sleep", return_value=None):
@@ -272,6 +305,12 @@ class TTSLeaseV2Tests(unittest.TestCase):
                 mock.patch.object(imagehub, "_center_lease_post",
                                   side_effect=center_post), \
                 mock.patch.object(imagehub, "_tts_stop", return_value=None), \
+                mock.patch.object(imagehub, "_tts_domain_idle_for_release",
+                                  return_value=True), \
+                mock.patch.object(imagehub, "_tts_local_workers_stopped",
+                                  return_value=True), \
+                mock.patch.object(imagehub, "_tts_gateway_json",
+                                  side_effect=_gateway_release_ok), \
                 mock.patch.object(imagehub, "_tts_synth_item",
                                   side_effect=synth_item), \
                 mock.patch.object(imagehub, "_tts_save_result",
@@ -285,6 +324,157 @@ class TTSLeaseV2Tests(unittest.TestCase):
         self.assertEqual(tokens, ["lease-1:1", "lease-2:2"])
         self.assertEqual(released, ["lease-1", "lease-2"])
         self.assertTrue(all("error" not in item for item in out["items"]))
+    def test_hard_hold_release_uses_same_token_and_unblocks(self):
+        imagehub._TTS_LEASE.update(
+            users=0, releasing=True, release_token="lease-old:7")
+        responses = [
+            {"targets": {}, "loading_total": 0},
+            {"ok": True, "resident": None, "workers": {"qwen3-tts": 0},
+             "loading_total": 0},
+            {"ok": True},
+        ]
+        seen = []
+
+        def gateway(path, **kwargs):
+            seen.append((path, kwargs))
+            if path == "/api/unload":
+                payload = kwargs["payload"]
+                return {"ok": True, "hold": True, "blocked": True,
+                        "hold_token": payload["hold_token"], "skipped": []}
+            return responses.pop(0)
+
+        with mock.patch.object(imagehub, "_tts_domain_idle_for_release",
+                               return_value=True), \
+                mock.patch.object(imagehub, "_tts_gateway_json",
+                                  side_effect=gateway), \
+                mock.patch.object(imagehub, "_tts_stop"), \
+                mock.patch.object(imagehub, "_tts_local_workers_stopped",
+                                  return_value=True), \
+                mock.patch.object(imagehub, "_center_lease_post") as center:
+            imagehub._tts_release_domain_once("lease-old", 7)
+        unload = next(kwargs for path, kwargs in seen if path == "/api/unload")
+        unblock = next(kwargs for path, kwargs in seen if path == "/api/unblock")
+        self.assertTrue(unload["payload"]["hard"])
+        self.assertEqual(unload["timeout"], 1800)
+        self.assertTrue(unload["payload"]["hold_token"])
+        self.assertEqual(unload["payload"]["operation_id"],
+                         unload["payload"]["hold_token"])
+        self.assertEqual(unblock["payload"]["hold_token"],
+                         unload["payload"]["hold_token"])
+        center.assert_called_once()
+
+    def test_lost_hold_response_retries_with_same_token(self):
+        imagehub._TTS_LEASE.update(
+            users=0, releasing=True, release_token="lease-old:7")
+        hold_tokens = []
+        unload_calls = 0
+
+        def gateway(path, **kwargs):
+            nonlocal unload_calls
+            if path == "/api/queue":
+                return {"targets": {}, "loading_total": 0}
+            if path == "/health":
+                return {"ok": True, "resident": None,
+                        "workers": {"qwen3-tts": 0}, "loading_total": 0}
+            if path == "/api/unblock":
+                return {"ok": True}
+            if path == "/api/unload":
+                unload_calls += 1
+                token = kwargs["payload"]["hold_token"]
+                hold_tokens.append(token)
+                if unload_calls == 1:
+                    raise ConnectionError("hold response lost")
+                return {"ok": True, "hold": True, "blocked": True,
+                        "hold_token": token, "skipped": []}
+            raise AssertionError(path)
+
+        with mock.patch.object(imagehub, "_tts_domain_idle_for_release",
+                               return_value=True), \
+                mock.patch.object(imagehub, "_tts_gateway_json",
+                                  side_effect=gateway), \
+                mock.patch.object(imagehub, "_tts_stop"), \
+                mock.patch.object(imagehub, "_tts_local_workers_stopped",
+                                  return_value=True), \
+                mock.patch.object(imagehub, "_center_lease_post",
+                                  return_value={"ok": True}), \
+                mock.patch.object(imagehub.time, "sleep", return_value=None):
+            imagehub._tts_lease_release_retry("lease-old", 7)
+        self.assertEqual(len(hold_tokens), 2)
+        self.assertEqual(hold_tokens[0], hold_tokens[1])
+        self.assertEqual(imagehub._TTS_LEASE["id"], "")
+
+    def test_gateway_health_failure_never_releases_center(self):
+        imagehub._TTS_LEASE.update(
+            users=0, releasing=True, release_token="lease-old:7")
+        responses = iter([
+            {"targets": {}, "loading_total": 0},
+            {"ok": True, "resident": "cosyvoice3",
+             "workers": {"cosyvoice3": 1}, "loading_total": 0},
+            {"ok": True},
+        ])
+
+        seen = []
+
+        def gateway(path, **kwargs):
+            seen.append(path)
+            if path == "/api/unload":
+                return {"ok": True, "hold": True, "blocked": True,
+                        "hold_token": kwargs["payload"]["hold_token"],
+                        "skipped": []}
+            return next(responses)
+
+        with mock.patch.object(imagehub, "_tts_domain_idle_for_release",
+                               return_value=True), \
+                mock.patch.object(imagehub, "_tts_gateway_json",
+                                  side_effect=gateway), \
+                mock.patch.object(imagehub, "_tts_stop"), \
+                mock.patch.object(imagehub, "_tts_local_workers_stopped",
+                                  return_value=True), \
+                mock.patch.object(imagehub, "_center_lease_post") as center:
+            with self.assertRaises(RuntimeError):
+                imagehub._tts_release_domain_once("lease-old", 7)
+        center.assert_not_called()
+        self.assertNotIn("/api/unblock", seen)
+
+    def test_port_probe_failure_is_not_confirmed_stopped(self):
+        with mock.patch.dict(imagehub._tts, {"state": "stopped"}, clear=False), \
+                mock.patch.object(imagehub, "_tts_worker",
+                                  return_value={"state": "stopped",
+                                                "proc": None}), \
+                mock.patch.object(imagehub, "_pid_on_port_strict",
+                                  side_effect=OSError("ss unavailable")):
+            self.assertFalse(imagehub._tts_local_workers_stopped())
+    def test_lost_unblock_response_retries_only_unblock(self):
+        imagehub._TTS_LEASE.update(
+            users=0, releasing=True, release_token="lease-old:7")
+        paths = []
+        unblock_calls = 0
+
+        def gateway(path, **kwargs):
+            nonlocal unblock_calls
+            paths.append(path)
+            if path == "/api/unblock":
+                unblock_calls += 1
+                if unblock_calls == 1:
+                    raise ConnectionError("unblock response lost")
+                return {"ok": True}
+            return _gateway_release_ok(path, **kwargs)
+
+        with mock.patch.object(imagehub, "_tts_domain_idle_for_release",
+                               return_value=True), \
+                mock.patch.object(imagehub, "_tts_gateway_json",
+                                  side_effect=gateway), \
+                mock.patch.object(imagehub, "_tts_stop"), \
+                mock.patch.object(imagehub, "_tts_local_workers_stopped",
+                                  return_value=True), \
+                mock.patch.object(imagehub, "_center_lease_post",
+                                  return_value={"ok": True}) as center, \
+                mock.patch.object(imagehub.time, "sleep", return_value=None):
+            imagehub._tts_lease_release_retry("lease-old", 7)
+        self.assertEqual(center.call_count, 1)
+        self.assertEqual(paths, ["/api/queue", "/api/unload", "/health",
+                                 "/api/unblock", "/api/unblock"])
+        self.assertEqual(imagehub._TTS_LEASE["id"], "")
 
 
 if __name__ == "__main__":
