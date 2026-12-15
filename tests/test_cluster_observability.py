@@ -500,6 +500,76 @@ class ClusterObservabilityTests(_TempDBTestCase):
         self.assertEqual(slots[("local", 1)]["state"], "reserved")
         self.assertTrue(slots[("local", 1)]["reserved"])
 
+    def test_local_shapes_include_ocr_and_paddleocr_without_gpu_derivation(self):
+        """本机 shapes 补齐 OCR/PADDLEOCR 只读域，models 为空且不推导 GPU。"""
+        imagehub._settings.update({
+            "local_domains": {"IMG": False, "OCR": False,
+                              "PADDLEOCR": True},
+            "img_models": {"qwen": {"gpus": [0], "workers": 1,
+                                    "cards": 1}},
+            "reserved_gpus": [],
+        })
+        self._agent("local", True, [0, 1])
+        snap = imagehub._cluster_observation_snapshot()
+        shapes = self._shape_map(snap)
+        self.assertIn(("local", "OCR"), shapes)
+        self.assertIn(("local", "PADDLEOCR"), shapes)
+        ocr = shapes[("local", "OCR")]
+        paddle = shapes[("local", "PADDLEOCR")]
+        self.assertEqual(ocr["source"], "local")
+        self.assertEqual(paddle["source"], "local")
+        self.assertFalse(ocr["enabled"])
+        self.assertTrue(paddle["enabled"])
+        self.assertTrue(ocr["managed"])
+        self.assertTrue(paddle["managed"])
+        self.assertEqual(ocr["models"], {})
+        self.assertEqual(paddle["models"], {})
+        for shape in (ocr, paddle):
+            self.assertNotIn("gpus", shape)
+            self.assertNotIn("workers", shape)
+            self.assertNotIn("cards", shape)
+        # 其它本机域形状仍保留，不因拆分出错
+        self.assertIn(("local", "IMG"), shapes)
+        self.assertFalse(shapes[("local", "IMG")]["enabled"])
+        self.assertEqual(
+            shapes[("local", "IMG")]["models"]["qwen"]["gpus"], [0])
+
+    def test_gpu_negative_values_skipped_in_readonly_sanitizer(self):
+        """只读 GPU 清洗跳过负整数（状态/保留/缓存/租约/waiter）。"""
+        self.assertEqual(
+            imagehub._cluster_gpu_int_list(
+                [-1, 0, "-2", 1, True, "x", 2.9]),
+            [0, 1, 2])
+        self.assertEqual(imagehub._cluster_gpu_int_list(
+            [{"index": -3}, {"index": 1}, {"index": -1}]), [1])
+        self._set_servers(self._server(
+            "srv-neg", gpus_cached=[-5, 0], reserved_gpus=[-6, 2]))
+        with imagehub._agent_status_lock:
+            imagehub._agent_status["srv-neg"] = {
+                "online": True,
+                "gpus": [{"index": -1}, {"index": 0},
+                         {"index": -2}, {"index": 2}],
+                "checked": time.time(),
+            }
+        self._lease("lease-neg", "srv-neg", "IMG", [-3, 1],
+                    expires_at=time.time() + 600)
+        imagehub._cluster_waiters.append({
+            "id": "w-neg", "server_id": "srv-neg", "domain": "VID",
+            "gpus": {-4, 1}, "workers": 1, "mem": 0,
+            "enqueued_at": time.time(), "lease": None, "ttl_s": 60})
+        snap = imagehub._cluster_observation_snapshot()
+        for slot in snap["slots"]:
+            self.assertGreaterEqual(slot["gpu"], 0, slot)
+        for lease in snap["leases"]:
+            self.assertTrue(all(g >= 0 for g in lease["gpus"]), lease)
+        self.assertEqual(snap["waiting"][0]["gpus"], [1])
+        slots = self._slot_map(snap)
+        self.assertIn(("srv-neg", 0), slots)
+        self.assertIn(("srv-neg", 1), slots)
+        self.assertIn(("srv-neg", 2), slots)
+        self.assertNotIn(("srv-neg", -1), slots)
+        self.assertNotIn(("srv-neg", -2), slots)
+
 
 # ============================================================================
 # P0a 行为基线（Task 4）：对比 P0a 改造前（7281775）保存的真实调用序列。

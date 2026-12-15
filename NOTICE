@@ -1,6 +1,14 @@
 ImageHub
 
-2026-12-15  v0.39.63 GPU 卡池 P0a（Task 4）服务器页只读卡池看板与 P0a 阶段验收（仅本地提交/测试，未 push、未部署生产）：
+2026-12-15  v0.39.63 GPU 卡池 P0a 最终审查 fix wave（已push远端 feat/gpu-pool-p0-observability，未部署生产；版本保持 0.39.63）：
+- 本机 shapes 补齐 OCR/PADDLEOCR 只读域（`enabled`/`managed=true`/`models={}`，不推导 GPU）；只读 GPU 清洗跳过负数索引（状态/保留/缓存/租约/waiter）。
+- 看板：删除测试专用/生产未使用的 `poolBoardHtml`；`poolHeartbeatHtml` 将 `loaded` 非数组（含缺失/字符串/对象）判为字段不完整 `unknown`，不伪造 0；`loadServers` 先渲染 `/api/servers` 列表再异步加载 `/api/cluster/status`（4 秒 AbortController 超时、防重叠、失败/非 JSON/慢请求降级且不影响原服务器列表），新增 Node vm 失败/非 JSON/慢请求/重叠/先渲染后卡池更新与 dashboard 集成断言。
+- 发布契约（Task 2 旧管理员端点）：`epoch/active_jobs/queue_depth` 仅接受 JSON 非负整数；字符串/浮点/布尔计数不再接受并返回 400，外部脚本必须传 JSON 整数（不依赖字符串数字自动转换）。
+- 已知限制（本轮只文档说明，不改控制/快照/生产者语义）：released 租约长期显示 unknown 与租约历史线性增长留 P0b 清理项；浏览器/服务器时钟偏差可能影响 stale 阈值（本轮不加 server_time）；心跳/节点端点请求体流式上限留 P0b（不以 Content-Length 假防护）；无 IMG/VID 形状节点仍可能上报 IMG/VID 0，消费者需结合 shapes，P0b 再在生产者过滤；旧管理端严格计数类型见上。
+- 文档状态统一：当前分支已push远端 `feat/gpu-pool-p0-observability`、未部署生产；TTS 初版/旧口径段落醒目标注已废弃并以 fix round 2 为准，不改历史 commit 事实。全程 P0a 只读，不改路由/租约/队列/模型控制路径，不升 APP_VERSION。
+- 测试：新增/调整 UI 与观测测试；聚焦回归与完整 pytest 见 `.superpowers/sdd/2026-12-15-gpu-pool-p0-observability/final-fix-report.md`（失败集合仍为基线 10 项，不增加）。
+
+2026-12-15  v0.39.63 GPU 卡池 P0a（Task 4）服务器页只读卡池看板与 P0a 阶段验收（已push远端 feat/gpu-pool-p0-observability，未部署生产）：
 - 服务器页现有卡片与仪表盘集群状态区扩展只读卡池展示（`index.html`：`loadServers` 额外 GET `/api/cluster/status`，`srvRender` 卡片内嵌只读槽位/域形状，仪表盘队列卡追加只读汇总）；不新增页面或写按钮，渲染不调用 acquire/release/unload/drain，不修改路由或任何调度状态。
 - 展示口径：槽位 `free/held/reserved/unknown`（未知值归一 unknown；`reserved` 与防御性 active 租约 holder 并存时保留并显示 holder/lease 且标注“保留租约(非空闲)”，不显示空闲）；逐模型原样展示 `gpus/workers/cards`（不合并并集）；按 `(server_id, domain)` 绑定心跳：缺心跳/字段不完整为 `unknown`（不伪造 0），旧心跳（>30s，基于 5s 目标节拍）为 `stale`，仅新鲜心跳展示真实 active/queue（可为 0）；空快照/在线无槽位均显示 unknown、不伪造 free；全部服务端字符串按既有 `esc` 转义。
 - 测试：新增 `tests/test_cluster_pool_ui.py`（Node `vm` 执行真实 `esc`/卡池渲染/`srvRender`/`loadServers`，覆盖四槽位状态、reserved+holder 防御组合、stale/新鲜/缺心跳、逐模型卡集、XSS 转义、空快照/在线无槽位、只读无控制/无路由修改、GET-only 刷新；旧前端 RED 7 failed，实现后 7 passed）；扩展 `tests/test_cluster_observability.py` 增加 P0a 行为基线（固定基线由 P0a 前 7281775 真实函数+mock 外部副作用生成：`_forward_target` 12 组输入、acquire/release/renew admin+node 完整事件/写租约序列、域内 `queue_sched` 顺序、直连 acquire/release 与 ComfyUI load/unload/free 调用序列；当前普通与穿插观测刷新运行均与基线一致）。聚焦回归全部通过，完整 pytest 10 known failures 基线不变、349 passed。
@@ -8,43 +16,44 @@ ImageHub
 - 顺带文档修正：GPU 方案 P0a 概述可靠心跳域改为仅 IMG/VID（TTS/ASR/OCR/PADDLEOCR 缺测）；Task 3 初版标题/NOTICE 指针改为“最终口径见 fix round 2”。
 
 
-2026-12-15  v0.39.62 GPU 卡池 P0a（Task 3 fix round 2）控制器裁定：P0a 可靠生产者缩小为 IMG/VID（仅本地提交/测试，未 push、未部署生产）：
+2026-12-15  v0.39.62 GPU 卡池 P0a（Task 3 fix round 2）控制器裁定：P0a 可靠生产者缩小为 IMG/VID（已push远端 feat/gpu-pool-p0-observability，未部署生产）：
 - 移除 TTS 数值上报与 TTS 网关快照采集：删除 `_node_obs_tts` 及其本地 TTS 汇总逻辑，生产者不再调用 `_gateway_queue_snapshot`、不发送 TTS 心跳；无论本地 TTS 或网关 idle/busy 都不产生 TTS 域观测、不伪造 0/空 loaded、不改动本地 TTS/Qwen 行为与准入；Task 2 通用心跳端点对 TTS payload 的校验/写入支持保留（仅 P0a 节点生产者不发送 TTS）。
-- 范围与文档：P0a 可靠域仅 IMG/VID；TTS 与 ASR/OCR/PADDLEOCR 全部保持 unknown/缺测；P0b 增加完整 TTS 统一适配器（async synth/design/clone、网关 `_gw_post` 租约等待、本地 load/preload、gateway `loading_total`、本地与网关双路径去重）。P0a 计划、GPU 方案、README、两级调度、INDEX 同步更新，仍不宣称完美全域或完整 P0/P0b，暂不部署 71/70/50。
+- 范围与文档：P0a 可靠域仅 IMG/VID；TTS 与 ASR/OCR/PADDLEOCR 全部保持 unknown/缺测；P0b 增加完整 TTS 统一适配器（async synth/design/clone、网关 `_gw_post` 租约等待、本地 load/preload、gateway `loading_total`、本地与网关双路径去重）。P0a 计划、GPU 方案、README、两级调度、INDEX 同步更新，仍不宣称完美全域或完整 P0/P0b，未部署 71/70/50。
 - Minor1：`ensure_comfy` 未运行分支只清 `confirmed_model`、不清 `_comfy_state["model"]`，避免冷启动后额外 `comfy_free`+3s；新增控制调用序列测试（not-running 仅 start，已存活无 start/free/post，同模型 prepare 不额外 free）。
 - Minor2：设计路径 `confirmed_model` 改为仅在 `_comfy_lock` 内、且工作流成功且 `imgs` 非空时设置，避免锁外竞态/空结果误确认；新增锁内确认、空结果不确认、失败不确认测试。ComfyUI 外部 systemd 重启代际缺口仅在文档标注，不做观测侧控制写。
 - 测试：更新/清理 TTS 测试并新增“无论本地/网关 idle 或 busy 不发送 TTS、不读网关、不改本地 TTS/Qwen”与 Comfy 控制顺序测试；`tests/test_cluster_heartbeat.py` 41 passed；聚焦回归 105 passed；完整 pytest `10 failed, 338 passed`（失败集合仍为基线既有 10 项未增加）。5 秒仍为目标节拍+单轮有界。
 
-2026-12-15  v0.39.62 GPU 卡池 P0a（Task 3 fix round 1）审查修复初版（仅本地提交/测试，未 push、未部署生产；TTS 双来源部分已被上方 fix round 2 控制器裁定取代）：
-- TTS 口径修复：`_node_obs_tts` 同时纳入本地 BFF `_sched` 的 `tts` 目标（`/api/tts/speak` 与 batch）与 `tts_multi` 网关队列快照；任一来源不可用即缺测跳过；只有本地与网关都可靠且为空才上报真实 0；两边同时有活动（Qwen 嵌套可能双计数、无法可靠区分）按域缺测跳过，不求和猜数；本地 `_tts` ready 时 loaded 可含 `qwen3-tts`，local only / gateway only 分别如实映射。
+2026-12-15  v0.39.62 GPU 卡池 P0a（Task 3 fix round 1）审查修复初版（已废弃旧 TTS 双来源口径，以上方 fix round 2 为准；已push远端 feat/gpu-pool-p0-observability，未部署生产）：
+- TTS 口径修复（【该 TTS 双来源口径已废弃，唯一口径以上方 fix round 2 为准】）：`_node_obs_tts` 同时纳入本地 BFF `_sched` 的 `tts` 目标（`/api/tts/speak` 与 batch）与 `tts_multi` 网关队列快照；任一来源不可用即缺测跳过；只有本地与网关都可靠且为空才上报真实 0；两边同时有活动（Qwen 嵌套可能双计数、无法可靠区分）按域缺测跳过，不求和猜数；本地 `_tts` ready 时 loaded 可含 `qwen3-tts`，local only / gateway only 分别如实映射。
 - 5 秒节拍与单轮有界：`_cluster_heartbeat_loop` 可注入 clock/sleep；每轮 deadline=5s 且同时约束采集（网关快照与 ComfyUI 存活探测的 timeout 取剩余预算）与逐域发送（超过截止跳过剩余发送，单次 post timeout 取剩余预算），顺序完成后按固定节拍 sleep 剩余时间；中心超时等故障不会串行 3×5s 拖长或忙循环。
 - ComfyUI loaded 确认：新增 `_comfy_state["confirmed_model"]`，仅在工作流成功输出后确认加载，在 `comfy_free`/`_stop_comfy`/切换模型/ComfyUI 重启时清除；观测需只读 `_comfy_running`（`/system_stats`）存活且 model==confirmed 才上报 loaded_models，崩溃、加载未完成、free 后残留及直连存活冲突时不报旧模型/不重复；观测不调用 ensure_comfy/start_service/comfy_free/comfy_post/_stop_comfy。顺带修复 `_domain_for_target` 将 k6b/k6c/k6d 归入 VID。
 - 测试：更新/扩展 `tests/test_cluster_heartbeat.py`（fake 网络/快照/clock/sleep，不启动真实线程或生产网络），新增本地仅活动、网关仅活动、两边都 idle 真实 0、两边双活动歧义缺测、deadline 约束采集与发送/注入 clock+sleep 周期有界、ComfyUI 崩溃/加载未完成/free 残留/只读探测、k6b/c/d 分类覆盖；修复轮 RED 12 失败后实现，过滤 15 passed；`tests/test_cluster_heartbeat.py` 37 passed；聚焦回归 101 passed；完整 pytest `10 failed, 334 passed` 且失败集合仍为基线既有 10 项未增加。
 - 文档明确：5 秒是目标节拍+单轮有界而非完美定时；TTS 本地/网关双来源及歧义缺测边界；ComfyUI 需存活+加载确认否则字段缺测/unknown；仍只覆盖 P0a IMG/VID/TTS，不宣称完美全域/完整 P0/P0b；未部署 71/70/50，等待独立完整统一 idle gate 前置计划获批后另行执行。
 
-2026-12-15  v0.39.62 GPU 卡池 P0a（Task 3）节点 BFF 被动域心跳生产者初版（仅本地提交/测试，未 push、未部署生产；最终口径见上方 fix round 2）：
+2026-12-15  v0.39.62 GPU 卡池 P0a（Task 3）节点 BFF 被动域心跳生产者初版（【已废弃，请勿按本段 TTS 数值上报口径实现：本段所述 TTS 网关快照/数值心跳已被上方 fix round 2 控制器裁定废弃，当前唯一口径以 fix round 2 为准】；历史事实保留；已push远端 feat/gpu-pool-p0-observability，未部署生产）：
 - 节点 BFF 新增独立被动守护线程：`_cluster_heartbeat_start()` 仅在 `IMAGEHUB_ROLE=node` 启动（幂等，startup 钩子接入），`_cluster_heartbeat_loop()` 每 5 秒一轮，`_cluster_heartbeat_once()` 逐域发送；复用既有 `_node_center_creds()` / `_center_lease_post()` 向 `POST /api/cluster/lease/heartbeat` 上报（HTTPS + `IMAGEHUB_AGENT_CA`、禁重定向客户端，单次超时 5s）。
-- `_node_domain_observation()` 仅返回有可靠来源的域观测：IMG/VID 取现有 `queue_sched` 快照（targets 的 active/waiting 按域汇总；loaded_models 取直连 `_state["loaded"]` 经健康缓存确认存活、以及 ComfyUI `_comfy_state["model"]`）；TTS 取现有 `_gateway_queue_snapshot()` 网关快照（active/waiting 汇总、hot 为 loaded_models，lease_id/epoch 取本地 `_TTS_LEASE`）。`gpu_usage` 本任务无可靠域级来源，上报 `{}`。
+- `_node_domain_observation()` 仅返回有可靠来源的域观测：IMG/VID 取现有 `queue_sched` 快照（targets 的 active/waiting 按域汇总；loaded_models 取直连 `_state["loaded"]` 经健康缓存确认存活、以及 ComfyUI `_comfy_state["model"]`）；**【以下 TTS 数字上报段落已废弃，唯一口径以 fix round 2 为准】** TTS 取现有 `_gateway_queue_snapshot()` 网关快照（active/waiting 汇总、hot 为 loaded_models，lease_id/epoch 取本地 `_TTS_LEASE`）。`gpu_usage` 本任务无可靠域级来源，上报 `{}`。
 - 缺测边界：ASR/OCR/PADDLEOCR 当前无可靠字段，保持缺测/unknown，不上报、不伪造 0；调度器未就绪/快照异常/字段非法时跳过对应域，TTS 网关不可达返回 None 或快照非法时跳过 TTS；单域采集异常不影响其它域；仅可达且为空的有效快照才上报真实 0。本任务只覆盖 P0a IMG/VID/TTS 心跳，不宣称全域心跳完成或完整 P0。
 - 异常被动性：401、超时、连接失败、中心重启等仅以 60s 窗口限频 warning 记录并在下一轮重试；不调用 acquire/release/renew/unload、不清队列、不加载/停止模型、不改路由/租约/settings，不进入任何控制路径。
 - 测试：扩展 `tests/test_cluster_heartbeat.py`（fake 网络/快照，不启动真实后台线程或生产网络），覆盖仅 node 启动、路径与既有 HTTPS/CA 禁重定向客户端、IMG/VID/TTS 指标映射、缺测不伪造 0、单域采集异常跳过、401/超时/中心重启被动性；RED 12 失败/4 通过，实现后过滤 10 项通过；聚焦回归 96 项通过；完整 pytest 失败集合与基线一致（10 known failures，不增加）。
-- 未部署：仅本地提交，不 push、不部署 71、70（也不部署 50），不备份/重启任何生产服务；节点部署与心跳生产验证须等待独立完整统一 idle gate 前置计划（覆盖中心活动转发、IMG/VID/TTS 同步及 synth/design/clone 异步、ASR、OCR/PADDLEOCR、队列）完成并获批准后另行执行。
+- 当前状态：已push远端 feat/gpu-pool-p0-observability，未部署 71、70（也不部署 50），不备份/重启任何生产服务；节点部署与心跳生产验证须等待独立完整统一 idle gate 前置计划（覆盖中心活动转发、IMG/VID/TTS 同步及 synth/design/clone 异步、ASR、OCR/PADDLEOCR、队列）完成并获批准后另行执行。
 
-2026-12-15  v0.39.61 GPU 卡池 P0a（Task 2）节点心跳专用鉴权入口（仅本地提交/测试，未 push、未部署生产）：
+2026-12-15  v0.39.61 GPU 卡池 P0a（Task 2）节点心跳专用鉴权入口（已push远端 feat/gpu-pool-p0-observability，未部署生产）：
+- 发布契约变更：两个入口均严格校验 `epoch/active_jobs/queue_depth` 为 JSON 非负整数；字符串数字、浮点、布尔计数不再接受并返回 400，外部脚本须直接传 JSON 整数。
 - 提取共用 `_cluster_heartbeat_put(server_id, req)` 统一校验并写内存 `_cluster_status` 与现有 `cluster_status` 表（UPDATE/INSERT）；旧管理员 `POST /api/cluster/heartbeat` 保留 `_require_admin` 与 body `server_id`（缺省 `local`，须为 `local` 或已注册启用服务器）语义。
 - 新增节点专用 `POST /api/cluster/lease/heartbeat`（`api_cluster_lease_heartbeat`），复用 `_node_lease_auth`（`X-Agent-Token` 或 `Authorization: Bearer`）；`server_id` 只来自 token 映射，忽略 body 自报 `server_id`；缺失/错误/禁用 token 一律 401，错误响应不泄漏 token/hash。
 - payload 契约：`domain` 必填且属于 `IMG/VID/TTS/ASR/OCR/PADDLEOCR`（归一为大写）；`lease_id` 须为字符串（缺省 `""`）；`epoch/active_jobs/queue_depth` 须为非负整数（缺省 0，明确拒绝负数/布尔/字符串/浮点/容器）；`loaded_models` 须为字符串数组（缺省 `[]`）；`gpu_usage` 须为对象且值为非负有限数值（缺省 `{}`）。节点端 `POST /api/cluster/lease/heartbeat` 先鉴权后解析请求体：合法 token 下非法 JSON、非对象/标量/无 body 统一 400（坏/缺失/禁用 token 一律 401）；旧管理员 `POST /api/cluster/heartbeat` 仍由 FastAPI 预解析，非对象请求体保持 422，字段校验 400；校验失败不写内存/DB。
 - 持久化与失败语义：DB 异常与旧端点一致——内存已更新、记录 warning、仍返回 `{"ok": true}`，不抛 500；中心重启不读取 `cluster_status` 历史回填实时内存状态（仅 `cluster_leases` 恢复租约/epoch）；心跳仅观测，不改变 acquire/release/renew，不从心跳推导 slot 控制状态，不进入路由/租约/TTL/队列/模型控制。
 - 测试：新增 `tests/test_cluster_heartbeat.py`（独立临时 SQLite、隔离 PG 环境与集群内存态，覆盖旧管理端兼容、节点 token→sid 绑定与伪造 sid 忽略、401、非法 domain/负数与布尔计数/错误负载 4xx、DB 失败语义、重启不回填旧心跳、冻结控制/租约状态断言），RED 阶段 47 失败/7 通过，实现后 18 项通过（含 37 subtests）。
-- 未部署：仅本地提交，不 push、不部署 50、不备份/重启 `imagehub-center.service`、不做生产鉴权探测；新端点生产可用性验证与节点心跳生产者属后续 Task，须等待独立完整统一 idle gate 前置计划完成并获批准后另行执行。
+- 当前状态：已push远端 feat/gpu-pool-p0-observability，未部署 50、不备份/重启 `imagehub-center.service`、不做生产鉴权探测；新端点生产可用性验证与节点心跳生产者属后续 Task，须等待独立完整统一 idle gate 前置计划完成并获批准后另行执行。
 
-2026-12-15  v0.39.60 GPU 卡池 P0a（Task 1）全服务器只读槽位与资源形状快照（仅提交/测试，暂未部署生产）：
+2026-12-15  v0.39.60 GPU 卡池 P0a（Task 1）全服务器只读槽位与资源形状快照（已push远端 feat/gpu-pool-p0-observability，未部署生产）：
 - 新增只读观测函数：`_cluster_domain_shapes(server)` 逐域逐模型返回 `domain/enabled/managed/source/models`（`source` 为 `server`/`local`），保留每个模型原始 `gpus/workers/cards/concurrency/workers_map/instances/lora_reserve_base` 深拷贝，不合并卡集、不解析模型；`_cluster_slot_view(server_id, agent_status, leases)` 每槽返回 `server_id/gpu/state/holder/lease_id/health`（另含 `reserved` 布尔），跨服务器同号 GPU 按 `server_id` 隔离；`_cluster_observation_snapshot()` 返回 `slots/shapes/leases/waiting/domains`，`waiting` 仅复制现有 `_cluster_waiters`（P0/P1/扩容租约 waiter，不含 P2C HTTP 放置 waiter，也不代表全域任务队列）。
 - `GET /api/cluster/status` 向后兼容增加 `slots`/`shapes`，原 `ok/servers/domains` 字段口径不变（`servers` 仍只含 local、账本中任意状态租约的 server_id 与租约 waiter server_id；`domains` 复制现有 `_cluster_status` 心跳）。在 `_cluster_cv` 锁内只复制租约、waiter、心跳快照，锁外读取 Agent 缓存并构造视图；不新增第二套租约账本/控制路径。
 - 状态与已知 unknown 边界：`state` 为 `free/held/reserved/unknown`，`health` 为 `ok/offline/unknown`；无租约的已配置服务器仍出现在 `slots`/`shapes`；离线或缺少状态/GPU 上报的槽位显示 `unknown`，不显示 `free`；`reserved_gpus` 独立显示为 `reserved` 且不显示 `free`；已释放租约清空 holder/lease_id，但槽位保守显示 `unknown`，过期 active 租约保留 holder/lease_id 且显示 `unknown`，均不显示为确定空闲；不硬编码排除 GPU2/3、不改变 `reserved_gpus` 语义。缺测域（当前无可靠节点心跳生产者的域）与 P0b 全域队列/业务位置/owner 矩阵仍保持 unknown/未覆盖，本版本仅 P0a 基础观测，不得视为完整 P0。
 - 只读不参与控制：快照不调用 acquire/release/grant/write_lease/dispatch/sweep 或 `_save_settings`/`_save_servers`，不修改租约、waiter、settings、路由、队列或模型生命周期；`_forward_target`、`_cluster_acquire`、`_cluster_dispatch_waiters_locked`、`_cluster_sweep_loop`、`queue_sched`、`acquire_model`、`_tts_begin_request`、`_image_session` 行为冻结不变；响应仅白名单字段，不泄漏 Agent token/hash。
 - 测试：新增 `tests/test_cluster_observability.py`（独立临时 SQLite、隔离 PG 环境与集群内存态），RED 阶段 1 个保护用例通过、10 个新用例因缺少函数/字段失败；实现后本文件 12 项通过；聚焦回归 78 项通过；完整 pytest 失败集合与 Task 1 前基线一致（不增加）。
-- 未部署：本任务只提交代码/文档/测试，不 push、不部署 50、不备份/重启 `imagehub-center.service`、不做生产验收；实际部署须等待独立“完整统一 idle gate”前置计划完成并获批准后另行执行。前端只读看板、节点心跳鉴权入口与生产者属后续任务。
+- 当前状态：已push远端 feat/gpu-pool-p0-observability，未部署 50、不备份/重启 `imagehub-center.service`、不做生产验收；实际部署须等待独立“完整统一 idle gate”前置计划完成并获批准后另行执行。前端只读看板、节点心跳鉴权入口与生产者属后续任务。
 
 2026-12-15  文档：GPU 卡池实施前契约预检（仅文档，不改业务代码、不改 APP_VERSION、不操作生产、不 push）：
 - 明确 P0/P1 现行中心静态转发、域提出初始 GPU 需求并 acquire、中心授予；P2C 中心唯一选择 server 和初始卡组、管理放置等待、create/reuse lease 后携带 lease_id/epoch 转发，节点初始只能 adopt(carried_lease) 不得再次 acquire；中心不做模型/执行/worker 调度；修正各文档未限定的申请/使用/翻译 acquire 通用句，OCR/PADDLEOCR 未来目标只保留 P2C 单一路径；

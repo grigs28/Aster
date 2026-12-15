@@ -1,5 +1,7 @@
 # GPU 卡池 P0a 基础只读事实源与观测实施计划
 
+> **当前状态（2026-12-15 最终）**：本分支已push远端 `feat/gpu-pool-p0-observability`，未部署生产；Task 1–4 与最终审查 fix wave 已完成，版本保持 0.39.63。计划中的“暂不部署/不部署生产”均指不部署 50/70/71，不代表未 push。
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** 在不改变任何路由、租约、域内队列或模型生命周期行为的前提下，完成 **P0a 基础观测**：展示全服务器 GPU 槽位、逐模型资源形状和租约差异，并建立可用域节点被动心跳与只读看板。P0a 不包含 P0b 完整观测（全域队列、全业务位置/owner 矩阵与完整 P0 验收）。

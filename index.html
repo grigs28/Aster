@@ -2328,7 +2328,8 @@ function poolHeartbeatHtml(row, nowSec, staleSec){
   }
   const activeOk = typeof row.active_jobs === "number" && Number.isFinite(row.active_jobs);
   const queueOk = typeof row.queue_depth === "number" && Number.isFinite(row.queue_depth);
-  if(!activeOk || !queueOk){
+  const loadedOk = Array.isArray(row.loaded);
+  if(!activeOk || !queueOk || !loadedOk){
     return '<span class="pool-hb pool-hb-unknown" data-pool-hb="unknown">字段不完整 unknown</span>';
   }
   const active = String(row.active_jobs);
@@ -2379,26 +2380,6 @@ function poolServerHtml(sid, snap, nowSec, staleSec){
     <div class="sub" style="margin-top:6px">域形状（只读）</div>
     ${shapeHtml}</div>`;
 }
-function poolBoardHtml(snap, nowSec, staleSec){
-  if(!snap || typeof snap !== "object"){
-    return '<div class="sub pool-empty">卡池观测不可用 unknown</div>';
-  }
-  const slots = Array.isArray(snap.slots) ? snap.slots : [];
-  const shapes = Array.isArray(snap.shapes) ? snap.shapes : [];
-  const sids = [];
-  const seen = new Set();
-  const add = v => {
-    const s = String(v == null ? "" : v);
-    if(s && !seen.has(s)){ seen.add(s); sids.push(s); }
-  };
-  slots.forEach(s => { if(s) add(s.server_id); });
-  shapes.forEach(s => { if(s) add(s.server_id); });
-  if(!sids.length){
-    return '<div class="sub pool-empty">卡池观测为空 unknown（无槽位/形状数据）</div>';
-  }
-  return '<div class="pool-board">' + sids.map(sid =>
-    poolServerHtml(sid, snap, nowSec, staleSec)).join("") + '</div>';
-}
 function poolSummaryHtml(snap, nowSec, staleSec){
   if(!snap || typeof snap !== "object"){
     return '<span class="sub">卡池（只读）：unknown</span>';
@@ -2411,27 +2392,62 @@ function poolSummaryHtml(snap, nowSec, staleSec){
   slots.forEach(s => { counts[poolSlotState(s)] += 1; });
   return `<span class="sub">卡池（只读）：free ${counts.free} · held ${counts.held} · reserved ${counts.reserved} · unknown ${counts.unknown}</span>`;
 }
+function loadClusterPool(){
+  if(window._POOL_LOADING) return window._POOL_TASK || Promise.resolve();
+  window._POOL_LOADING = true;
+  const task = (async () => {
+    const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+    const opts = {cache: "no-store"};
+    if(ctrl) opts.signal = ctrl.signal;
+    let timer = null;
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        if(ctrl){ try{ ctrl.abort(); }catch(e){} }
+        reject(new Error("timeout"));
+      }, 4000);
+    });
+    try{
+      const r = await Promise.race([fetch("/api/cluster/status", opts), timeout]);
+      if(!r || !r.ok) throw new Error("HTTP " + (r ? r.status : "?"));
+      const d = await Promise.race([r.json(), timeout]);
+      if(!d || typeof d !== "object") throw new Error("bad payload");
+      CLUSTER_POOL = d;
+    }catch(e){
+      CLUSTER_POOL = null;
+    }finally{
+      if(timer) clearTimeout(timer);
+      window._POOL_LOADING = false;
+      window._POOL_TASK = null;
+    }
+    if(typeof srvRender === "function") srvRender(SRV_CACHE);
+  })();
+  window._POOL_TASK = task;
+  return task;
+}
 async function loadServers(){
   const box = document.getElementById("srvList");
   if(!box) return;
+  if(window._SRV_LOADING) return;
+  window._SRV_LOADING = true;
   const st = document.getElementById("srvStatus");
+  let ok = false;
   try{
-    const [r, cr] = await Promise.all([
-      fetch("/api/servers"),
-      fetch("/api/cluster/status", {cache:"no-store"}).catch(() => null)
-    ]);
-    const d = await r.json();
-    if(!r.ok) throw new Error(d.detail || ("HTTP " + r.status));
-    SRV_CACHE = d.servers || [];
-    if(cr && cr.ok){
-      try{ CLUSTER_POOL = await cr.json(); }catch(e){ CLUSTER_POOL = null; }
-    } else CLUSTER_POOL = null;
+    const r = await fetch("/api/servers");
+    let d;
+    try{ d = await r.json(); }
+    catch(e){ throw new Error("非 JSON 响应"); }
+    if(!r.ok) throw new Error((d && d.detail) || ("HTTP " + r.status));
+    SRV_CACHE = Array.isArray(d && d.servers) ? d.servers : [];
     if(typeof srvRender === "function") srvRender(SRV_CACHE);
     if(st) st.textContent = `共 ${SRV_CACHE.length} 台`;
+    ok = true;
   }catch(e){
-    CLUSTER_POOL = null;
     box.innerHTML = `<div class="sub" style="color:#f87171">加载失败：${esc(e.message)}</div>`;
+    if(st) st.textContent = "加载失败";
+  }finally{
+    window._SRV_LOADING = false;
   }
+  if(ok) return loadClusterPool();
 }
 function srvDomChips(s){
   const on = ["IMG","VID","TTS","ASR","OCR"].filter(k => !!(((s.domains||{})[k]||{}).enabled));

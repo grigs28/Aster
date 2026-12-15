@@ -6521,6 +6521,8 @@ def _cluster_gpu_int_list(raw):
             g = int(item)
         except (TypeError, ValueError):
             continue
+        if g < 0:
+            continue
         if g not in out:
             out.append(g)
     out.sort()
@@ -6596,6 +6598,10 @@ def _cluster_local_server_cfg():
                     "models": copy.deepcopy(tts_models)},
             "ASR": {"enabled": _local_domain_on("ASR"), "managed": True,
                     "models": copy.deepcopy(asr_models)},
+            "OCR": {"enabled": _local_domain_on("OCR"), "managed": True,
+                    "models": {}},
+            "PADDLEOCR": {"enabled": _local_domain_on("PADDLEOCR"),
+                          "managed": True, "models": {}},
         },
     }
 

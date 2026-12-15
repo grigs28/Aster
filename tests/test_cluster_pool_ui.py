@@ -1,17 +1,17 @@
 """GPU 卡池只读看板 UI 行为测试（0.39.63）。
 
 用 Node ``vm`` 执行 ``index.html`` 中的真实函数（``esc`` / 卡池渲染 /
-``srvRender`` / ``loadServers``），只 mock 外部副作用（DOM / fetch / 控制
-动作与路由），断言：
+``srvRender`` / ``loadServers`` / ``loadDashboard``），只 mock 外部副作用
+（DOM / fetch / 控制动作与路由），断言：
 
 - 四种槽位状态 free/held/reserved/unknown 与保留租约防御展示；
-- 旧心跳显示 stale，缺心跳保持 unknown 且不伪造 0；
+- 旧心跳显示 stale，缺心跳/字段不完整（含 loaded 非数组）保持 unknown 且不伪造 0；
 - 逐模型形状按原始卡集展示（不合并并集）；
 - 所有服务端字符串经过现有 ``esc`` 安全转义；
 - 空快照与在线但无槽位时不伪造 free；
-- 渲染与刷新只读：不调用 acquire/release/unload/drain，不改路由。
-
-旧前端（0.39.62）预期 RED：缺少卡池槽位/形状渲染函数。
+- 渲染与刷新只读：不调用 acquire/release/unload/drain，不改路由；
+- loadServers 先渲染服务器列表再异步更新卡池，卡池失败/非 JSON/超时/重叠不影响列表；
+- 仪表盘集成使用只读卡池汇总。
 """
 import json
 import os
@@ -30,10 +30,16 @@ POOL_FUNCS = (
     "poolHeartbeatHtml",
     "poolShapeHtml",
     "poolServerHtml",
-    "poolBoardHtml",
     "poolSummaryHtml",
     "srvRender",
+    "loadClusterPool",
     "loadServers",
+    "dbColor",
+    "dbLbl",
+    "dbGpuCard",
+    "dbDomText",
+    "dbRenderGpuByServers",
+    "loadDashboard",
 )
 
 
@@ -111,7 +117,8 @@ def _extract_function(html, name):
     return None
 
 
-def _sandbox_script(sources, snapshot, body, servers=None, now=1000):
+def _sandbox_script(sources, snapshot, body, servers=None, now=1000,
+                    cluster_js=None, servers_js=None, extra_sandbox_js=""):
     """生成 Node 脚本：加载真实前端函数到 vm，执行 body 后输出 calls。"""
     calls = {
         "fetch": [],
@@ -121,6 +128,14 @@ def _sandbox_script(sources, snapshot, body, servers=None, now=1000):
         "text": {},
         "result": None,
     }
+    if cluster_js is None:
+        cluster_js = (
+            "return {ok: true, status: 200, "
+            "json: async () => snapshot};")
+    if servers_js is None:
+        servers_js = (
+            "return {ok: true, status: 200, "
+            "json: async () => ({servers: serversPayload})};")
     return """'use strict';
 const vm = require('vm');
 const calls = %(calls)s;
@@ -134,6 +149,9 @@ const routeProxy = new Proxy({}, {
 const sandbox = {
   console, JSON, Math, Date, Number, String, Array, Object, Boolean, Promise, Set, Map,
   encodeURIComponent,
+  setTimeout: global.setTimeout.bind(global),
+  clearTimeout: global.clearTimeout.bind(global),
+  AbortController: global.AbortController,
   CLUSTER_POOL: null,
   SRV_CACHE: [],
   CURRENT_PAGE: 'servers',
@@ -148,6 +166,7 @@ const sandbox = {
   srvRelease: (...args) => { calls.actions.push(['srvRelease'].concat(args.map(String))); },
   srvUnload: (...args) => { calls.actions.push(['srvUnload'].concat(args.map(String))); },
   srvDrain: (...args) => { calls.actions.push(['srvDrain'].concat(args.map(String))); },
+  %(extra_sandbox_js)s
   history: {
     pushState: (...args) => { calls.route.push('pushState'); },
     replaceState: (...args) => { calls.route.push('replaceState'); },
@@ -164,13 +183,29 @@ const sandbox = {
   miFillTargets: () => {},
   srvDomChips: () => '',
   fetch: async (url, opts) => {
-    calls.fetch.push({url: String(url), opts: opts || null});
+    calls.fetch.push({
+      url: String(url),
+      opts: opts ? {
+        method: opts.method || 'GET',
+        cache: opts.cache || null,
+        hasSignal: !!opts.signal,
+      } : null,
+    });
     const u = String(url);
     if (u === '/api/servers') {
-      return {ok: true, status: 200, json: async () => ({servers: serversPayload})};
+      %(servers_js)s
     }
     if (u === '/api/cluster/status') {
-      return {ok: true, status: 200, json: async () => snapshot};
+      %(cluster_js)s
+    }
+    if (u === '/api/gpu') {
+      return {ok: true, status: 200, json: async () => []};
+    }
+    if (u === '/api/status') {
+      return {ok: true, status: 200, json: async () => ({})};
+    }
+    if (u === '/api/asr/models') {
+      return {ok: true, status: 200, json: async () => ({models: {}})};
     }
     return {ok: true, status: 200, json: async () => ({})};
   },
@@ -201,6 +236,9 @@ vm.createContext(sandbox);
         "snapshot": json.dumps(snapshot, ensure_ascii=False),
         "servers": json.dumps(servers or [], ensure_ascii=False),
         "now": json.dumps(now),
+        "cluster_js": cluster_js,
+        "servers_js": servers_js,
+        "extra_sandbox_js": extra_sandbox_js,
         "sources": "\n".join(
             "vm.runInContext(%s, sandbox, {filename: 'index-functions.js'});"
             % json.dumps(src) for src in sources),
@@ -247,10 +285,13 @@ class ClusterPoolUITests(unittest.TestCase):
         self.assertEqual(out["route"], [], "渲染修改了路由")
         self.assertEqual(out["fetch"], [], "纯渲染不应发起请求")
 
+    def test_pool_board_helper_removed(self):
+        self.assertNotIn("poolBoardHtml", self.html)
+
     def test_slot_states_and_reserved_holder_defensive(self):
         names = ("esc", "poolSlotState", "poolFreshState",
                  "poolHeartbeatHtml", "poolSlotHtml", "poolShapeHtml",
-                 "poolServerHtml", "poolBoardHtml")
+                 "poolServerHtml", "srvRender")
         self._require_funcs(names)
         snapshot = {
             "slots": [
@@ -278,7 +319,10 @@ class ClusterPoolUITests(unittest.TestCase):
             "shapes": [],
             "domains": [],
         }
-        body = """  calls.result = sandbox.poolBoardHtml(snapshot, now, 30);"""
+        body = """  sandbox.CLUSTER_POOL = snapshot;
+  sandbox.srvRender([{id: "srv-a", label: "A", online: true,
+                      gpus: [], domains: {}}]);
+  calls.result = calls.html['srvList'];"""
         out = self._run_js(_sandbox_script(
             self._sources(names), snapshot, body))
         html = out["result"] or ""
@@ -310,12 +354,24 @@ class ClusterPoolUITests(unittest.TestCase):
                       "updated": 800},
             "missing_fields": {"server_id": "srv-a", "domain": "ASR",
                                "updated": 999},
+            "bad_loaded_str": {"server_id": "srv-a", "domain": "IMG",
+                               "active_jobs": 0, "queue_depth": 0,
+                               "loaded": "qwen", "updated": 999},
+            "bad_loaded_obj": {"server_id": "srv-a", "domain": "VID",
+                               "active_jobs": 1, "queue_depth": 2,
+                               "loaded": {"qwen": True}, "updated": 999},
+            "missing_loaded": {"server_id": "srv-a", "domain": "OCR",
+                               "active_jobs": 0, "queue_depth": 0,
+                               "updated": 999},
         }
         body = """  calls.result = {
     fresh: sandbox.poolHeartbeatHtml(snapshot.fresh, now, 30),
     stale: sandbox.poolHeartbeatHtml(snapshot.stale, now, 30),
     missing: sandbox.poolHeartbeatHtml(null, now, 30),
     missing_fields: sandbox.poolHeartbeatHtml(snapshot.missing_fields, now, 30),
+    bad_loaded_str: sandbox.poolHeartbeatHtml(snapshot.bad_loaded_str, now, 30),
+    bad_loaded_obj: sandbox.poolHeartbeatHtml(snapshot.bad_loaded_obj, now, 30),
+    missing_loaded: sandbox.poolHeartbeatHtml(snapshot.missing_loaded, now, 30),
     freshness: [
       sandbox.poolFreshState(snapshot.fresh, now, 30),
       sandbox.poolFreshState(snapshot.stale, now, 30),
@@ -334,18 +390,23 @@ class ClusterPoolUITests(unittest.TestCase):
         self.assertIn("stale", res["stale"])
         self.assertNotIn("active=3", res["stale"])
         self.assertNotIn("queue=4", res["stale"])
-        for key in ("missing", "missing_fields"):
-            self.assertIn('data-pool-hb="unknown"', res[key])
-            self.assertIn("unknown", res[key])
-            self.assertNotIn("active=0", res[key])
-            self.assertNotIn("queue=0", res[key])
-            self.assertNotIn("loaded=", res[key])
+        for key in ("missing", "missing_fields", "bad_loaded_str",
+                    "bad_loaded_obj", "missing_loaded"):
+            self.assertIn('data-pool-hb="unknown"', res[key], key)
+            self.assertIn("unknown", res[key], key)
+            self.assertNotIn("active=0", res[key], key)
+            self.assertNotIn("queue=0", res[key], key)
+            self.assertNotIn("active=1", res[key], key)
+            self.assertNotIn("loaded=", res[key], key)
+        self.assertIn("字段不完整 unknown", res["bad_loaded_str"])
+        self.assertIn("字段不完整 unknown", res["bad_loaded_obj"])
+        self.assertIn("字段不完整 unknown", res["missing_loaded"])
         self._assert_read_only(out)
 
     def test_multimodel_shapes_preserve_per_model_cards(self):
         names = ("esc", "poolSlotState", "poolFreshState", "poolHeartbeatHtml",
                  "poolSlotHtml", "poolShapeHtml", "poolServerHtml",
-                 "poolBoardHtml")
+                 "srvRender")
         self._require_funcs(names)
         snapshot = {
             "slots": [],
@@ -367,7 +428,13 @@ class ClusterPoolUITests(unittest.TestCase):
                  "updated": 999},
             ],
         }
-        body = """  calls.result = sandbox.poolBoardHtml(snapshot, now, 30);"""
+        body = """  sandbox.CLUSTER_POOL = snapshot;
+  sandbox.srvRender([
+    {id: "srv-a", label: "A", online: true, gpus: [], domains: {}},
+    {id: "local", label: "L", local: true, online: true,
+     gpus: [], domains: {}}
+  ]);
+  calls.result = calls.html['srvList'];"""
         out = self._run_js(_sandbox_script(
             self._sources(names), snapshot, body))
         html = out["result"] or ""
@@ -390,8 +457,7 @@ class ClusterPoolUITests(unittest.TestCase):
 
     def test_server_strings_are_html_escaped(self):
         names = ("esc", "poolSlotState", "poolFreshState", "poolHeartbeatHtml",
-                 "poolSlotHtml", "poolShapeHtml", "poolServerHtml",
-                 "poolBoardHtml")
+                 "poolSlotHtml", "poolShapeHtml", "poolServerHtml")
         self._require_funcs(names)
         evil_sid = 'srv<script>alert(1)</script>'
         evil_holder = '<img src=x onerror=alert(1)>'
@@ -419,7 +485,8 @@ class ClusterPoolUITests(unittest.TestCase):
                  "lease_id": evil_lease, "updated": 999},
             ],
         }
-        body = """  calls.result = sandbox.poolBoardHtml(snapshot, now, 30);"""
+        body = """  calls.result = sandbox.poolServerHtml(
+    snapshot.slots[0].server_id, snapshot, now, 30);"""
         out = self._run_js(_sandbox_script(
             self._sources(names), snapshot, body))
         html = out["result"] or ""
@@ -435,13 +502,24 @@ class ClusterPoolUITests(unittest.TestCase):
     def test_empty_snapshot_and_online_without_slots_never_free(self):
         names = ("esc", "poolSlotState", "poolFreshState", "poolHeartbeatHtml",
                  "poolSlotHtml", "poolShapeHtml", "poolServerHtml",
-                 "poolBoardHtml", "poolSummaryHtml")
+                 "srvRender", "poolSummaryHtml")
         self._require_funcs(names)
         snapshot = {}
-        body = """  calls.result = {
-    none: sandbox.poolBoardHtml(null, now, 30),
-    empty: sandbox.poolBoardHtml(snapshot, now, 30),
-    emptyArr: sandbox.poolBoardHtml({slots: [], shapes: [], domains: []}, now, 30),
+        body = """  const srv = [{id: "srv-on", label: "On", online: true,
+                gpus: [], domains: {}}];
+  sandbox.CLUSTER_POOL = null;
+  sandbox.srvRender(srv);
+  const none = calls.html['srvList'];
+  sandbox.CLUSTER_POOL = snapshot;
+  sandbox.srvRender(srv);
+  const empty = calls.html['srvList'];
+  sandbox.CLUSTER_POOL = {slots: [], shapes: [], domains: []};
+  sandbox.srvRender(srv);
+  const emptyArr = calls.html['srvList'];
+  calls.result = {
+    none: none,
+    empty: empty,
+    emptyArr: emptyArr,
     onlineNoSlots: sandbox.poolServerHtml('srv-on',
       {slots: [], shapes: [{server_id: 'srv-on', domain: 'IMG',
         enabled: true, managed: true, source: 'server', models: {}}],
@@ -455,6 +533,8 @@ class ClusterPoolUITests(unittest.TestCase):
         for key in ("none", "empty", "emptyArr", "summaryNone", "summaryEmpty"):
             self.assertIn("unknown", res[key], key)
             self.assertNotIn("free", res[key], key)
+        self.assertIn("无槽位数据 unknown", res["empty"])
+        self.assertIn("无资源形状数据 unknown", res["empty"])
         self.assertIn("无槽位数据 unknown", res["onlineNoSlots"])
         self.assertNotIn('data-pool-state="free"', res["onlineNoSlots"])
         # 在线但无槽位时不伪造 free；仍保留形状中的模型/域信息
@@ -464,7 +544,7 @@ class ClusterPoolUITests(unittest.TestCase):
     def test_render_never_controls_or_changes_route(self):
         names = ("esc", "poolSlotState", "poolFreshState", "poolHeartbeatHtml",
                  "poolSlotHtml", "poolShapeHtml", "poolServerHtml",
-                 "poolBoardHtml", "poolSummaryHtml")
+                 "poolSummaryHtml", "srvRender")
         self._require_funcs(names)
         snapshot = {
             "slots": [
@@ -487,16 +567,25 @@ class ClusterPoolUITests(unittest.TestCase):
                  "updated": 999},
             ],
         }
-        body = """  calls.result = {
-    board: sandbox.poolBoardHtml(snapshot, now, 30),
+        body = """  sandbox.CLUSTER_POOL = snapshot;
+  sandbox.srvRender([{id: "srv-a", label: "A", online: true,
+                      gpus: [], domains: {}}]);
+  calls.result = {
+    board: calls.html['srvList'],
     server: sandbox.poolServerHtml('srv-a', snapshot, now, 30),
     summary: sandbox.poolSummaryHtml(snapshot, now, 30),
   };"""
         out = self._run_js(_sandbox_script(
             self._sources(names), snapshot, body))
-        for html in out["result"].values():
+        for key in ("server", "summary"):
+            html = out["result"][key]
             self.assertNotIn("<button", html)
             self.assertNotIn("onclick", html)
+        board = out["result"]["board"]
+        self.assertIn('data-pool-state="held"', board)
+        self.assertIn('data-pool-state="free"', board)
+        self.assertIn('data-pool-model="qwen"', board)
+        for html in out["result"].values():
             self.assertNotIn("acquire(", html)
             self.assertNotIn("release(", html)
             self.assertNotIn("unload(", html)
@@ -506,7 +595,7 @@ class ClusterPoolUITests(unittest.TestCase):
     def test_load_servers_and_srv_render_show_readonly_pool(self):
         names = ("esc", "poolSlotState", "poolFreshState", "poolHeartbeatHtml",
                  "poolSlotHtml", "poolShapeHtml", "poolServerHtml",
-                 "poolBoardHtml", "poolSummaryHtml", "srvRender",
+                 "poolSummaryHtml", "srvRender", "loadClusterPool",
                  "loadServers")
         self._require_funcs(names)
         snapshot = {
@@ -542,8 +631,9 @@ class ClusterPoolUITests(unittest.TestCase):
             [c["url"] for c in out["fetch"]],
             ["/api/servers", "/api/cluster/status"])
         for call in out["fetch"]:
-            method = (call["opts"] or {}).get("method") or "GET"
-            self.assertEqual(method.upper(), "GET")
+            self.assertEqual(
+                (call["opts"] or {}).get("method") or "GET", "GET")
+        self.assertTrue(out["fetch"][1]["opts"]["hasSignal"])
         html = out["result"] or ""
         self.assertIn('data-pool-state="held"', html)
         self.assertIn("holder=IMG", html)
@@ -554,6 +644,259 @@ class ClusterPoolUITests(unittest.TestCase):
         self.assertEqual(out["route"], [])
         # 保留既有 drain/编辑等运维按钮（不是卡池看板新增）
         self.assertIn("srvDrain('srv-a')", html)
+
+    def test_load_servers_pool_failure_nonjson_preserve_legacy_list(self):
+        names = ("esc", "poolSlotState", "poolFreshState", "poolHeartbeatHtml",
+                 "poolSlotHtml", "poolShapeHtml", "poolServerHtml",
+                 "srvRender", "loadClusterPool", "loadServers")
+        self._require_funcs(names)
+        servers = [
+            {"id": "srv-a", "label": "节点A", "address": "10.0.0.10",
+             "online": True, "drain": False, "gpus": [],
+             "domains": {"IMG": {"enabled": True}}},
+        ]
+        cases = {
+            "network": 'throw new Error("network down");',
+            "http": ('return {ok: false, status: 500, '
+                     'json: async () => ({detail: "bad"})};'),
+            "nonjson": ('return {ok: true, status: 200, '
+                        'json: async () => { '
+                        'throw new SyntaxError("non-json"); }};'),
+        }
+        body = """  await sandbox.loadServers();
+  calls.result = {html: calls.html['srvList'],
+                  pool: sandbox.CLUSTER_POOL};"""
+        for mode, js in cases.items():
+            with self.subTest(mode=mode):
+                out = self._run_js(_sandbox_script(
+                    self._sources(names),
+                    {"slots": [{"server_id": "srv-a", "gpu": 0,
+                                "state": "free"}],
+                     "shapes": [], "domains": []},
+                    body, servers=servers, cluster_js=js))
+                res = out["result"]
+                self.assertIn("节点A", res["html"])
+                self.assertIn("卡池观测不可用 unknown", res["html"])
+                self.assertNotIn('data-pool-state="free"', res["html"])
+                self.assertIsNone(res["pool"])
+                self.assertEqual(out["actions"], [])
+                self.assertEqual(out["route"], [])
+                self.assertEqual(
+                    [c["url"] for c in out["fetch"]],
+                    ["/api/servers", "/api/cluster/status"])
+                for call in out["fetch"]:
+                    self.assertEqual(
+                        (call["opts"] or {}).get("method") or "GET", "GET")
+
+    def test_load_servers_nonjson_servers_payload_shows_error(self):
+        names = ("esc", "poolSlotState", "poolFreshState", "poolHeartbeatHtml",
+                 "poolSlotHtml", "poolShapeHtml", "poolServerHtml",
+                 "srvRender", "loadClusterPool", "loadServers")
+        self._require_funcs(names)
+        servers_js = ('return {ok: true, status: 200, '
+                      'json: async () => { throw new SyntaxError("bad"); }};')
+        body = """  await sandbox.loadServers();
+  calls.result = calls.html['srvList'];"""
+        out = self._run_js(_sandbox_script(
+            self._sources(names), {}, body, servers_js=servers_js))
+        self.assertIn("加载失败", out["result"])
+        self.assertEqual(
+            [c["url"] for c in out["fetch"]], ["/api/servers"])
+        self.assertEqual(out["actions"], [])
+        self.assertEqual(out["route"], [])
+
+    def test_load_servers_slow_pool_times_out_and_keeps_list(self):
+        names = ("esc", "poolSlotState", "poolFreshState", "poolHeartbeatHtml",
+                 "poolSlotHtml", "poolShapeHtml", "poolServerHtml",
+                 "srvRender", "loadClusterPool", "loadServers")
+        self._require_funcs(names)
+        servers = [
+            {"id": "srv-a", "label": "节点A", "address": "10.0.0.10",
+             "online": True, "gpus": [], "domains": {}},
+        ]
+        cluster_js = """
+      return new Promise((resolve, reject) => {
+        calls.poolAborted = false;
+        if (opts && opts.signal) {
+          opts.signal.addEventListener('abort', () => {
+            calls.poolAborted = true;
+            reject(new Error('aborted'));
+          });
+        }
+      });
+        """
+        extra = ('setTimeout: (fn, ms, ...args) => '
+                 'global.setTimeout(fn, ms >= 1000 ? 30 : ms, ...args),')
+        body = """  const p = sandbox.loadServers();
+  await new Promise(r => setTimeout(r, 10));
+  const mid = calls.html['srvList'];
+  await p;
+  calls.result = {mid: mid, final: calls.html['srvList'],
+                  pool: sandbox.CLUSTER_POOL,
+                  aborted: calls.poolAborted};"""
+        out = self._run_js(_sandbox_script(
+            self._sources(names), {}, body, servers=servers,
+            cluster_js=cluster_js, extra_sandbox_js=extra))
+        res = out["result"]
+        self.assertIn("节点A", res["mid"])
+        self.assertIn("卡池观测不可用 unknown", res["mid"])
+        self.assertIn("节点A", res["final"])
+        self.assertIsNone(res["pool"])
+        self.assertTrue(res["aborted"])
+        self.assertTrue(out["fetch"][1]["opts"]["hasSignal"])
+        self.assertEqual(out["actions"], [])
+        self.assertEqual(out["route"], [])
+
+    def test_load_servers_renders_servers_before_pool_update(self):
+        names = ("esc", "poolSlotState", "poolFreshState", "poolHeartbeatHtml",
+                 "poolSlotHtml", "poolShapeHtml", "poolServerHtml",
+                 "srvRender", "loadClusterPool", "loadServers")
+        self._require_funcs(names)
+        snapshot = {
+            "slots": [
+                {"server_id": "srv-a", "gpu": 0, "state": "held",
+                 "holder": "IMG", "lease_id": "lease-1",
+                 "health": "ok", "reserved": False},
+            ],
+            "shapes": [
+                {"server_id": "srv-a", "domain": "IMG",
+                 "enabled": True, "managed": True, "source": "server",
+                 "models": {"zimage": {"gpus": [1], "workers": 1,
+                                       "cards": 1}}},
+            ],
+            "domains": [],
+        }
+        servers = [
+            {"id": "srv-a", "label": "节点A", "address": "10.0.0.10",
+             "online": True, "gpus": [], "domains": {}},
+        ]
+        cluster_js = """
+      return new Promise((resolve) => {
+        sandbox.__resolveCluster = () => resolve({
+          ok: true, status: 200, json: async () => snapshot});
+      });
+        """
+        body = """  const p = sandbox.loadServers();
+  await new Promise(r => setTimeout(r, 20));
+  const before = calls.html['srvList'];
+  const poolBefore = sandbox.CLUSTER_POOL;
+  sandbox.__resolveCluster();
+  await p;
+  calls.result = {before: before, after: calls.html['srvList'],
+                  poolBefore: poolBefore,
+                  poolAfter: sandbox.CLUSTER_POOL};"""
+        out = self._run_js(_sandbox_script(
+            self._sources(names), snapshot, body, servers=servers,
+            cluster_js=cluster_js))
+        res = out["result"]
+        self.assertIn("节点A", res["before"])
+        self.assertNotIn('data-pool-state="held"', res["before"])
+        self.assertIn("卡池观测不可用 unknown", res["before"])
+        self.assertIsNone(res["poolBefore"])
+        self.assertIn('data-pool-state="held"', res["after"])
+        self.assertIn('data-pool-model="zimage"', res["after"])
+        self.assertIsInstance(res["poolAfter"], dict)
+        self.assertEqual(
+            [c["url"] for c in out["fetch"]],
+            ["/api/servers", "/api/cluster/status"])
+        self.assertEqual(out["actions"], [])
+        self.assertEqual(out["route"], [])
+
+    def test_load_servers_and_pool_refresh_do_not_overlap(self):
+        names = ("esc", "poolSlotState", "poolFreshState", "poolHeartbeatHtml",
+                 "poolSlotHtml", "poolShapeHtml", "poolServerHtml",
+                 "srvRender", "loadClusterPool", "loadServers")
+        self._require_funcs(names)
+        servers = [
+            {"id": "srv-a", "label": "节点A", "online": True,
+             "gpus": [], "domains": {}},
+        ]
+        cluster_js = """
+      return new Promise((resolve) => {
+        sandbox.__resolveCluster = () => resolve({
+          ok: true, status: 200, json: async () => snapshot});
+      });
+        """
+        body = """  const p1 = sandbox.loadServers();
+  const p2 = sandbox.loadServers();
+  await new Promise(r => setTimeout(r, 10));
+  const servers1 = calls.fetch.filter(
+    c => c.url === '/api/servers').length;
+  const p3 = sandbox.loadServers();
+  await new Promise(r => setTimeout(r, 10));
+  const servers2 = calls.fetch.filter(
+    c => c.url === '/api/servers').length;
+  const cluster1 = calls.fetch.filter(
+    c => c.url === '/api/cluster/status').length;
+  sandbox.__resolveCluster();
+  await Promise.all([p1, p3]);
+  calls.result = {servers1: servers1, servers2: servers2,
+                  cluster1: cluster1, final: calls.html['srvList']};"""
+        out = self._run_js(_sandbox_script(
+            self._sources(names),
+            {"slots": [{"server_id": "srv-a", "gpu": 0,
+                        "state": "free", "holder": None,
+                        "lease_id": None, "health": "ok",
+                        "reserved": False}],
+             "shapes": [], "domains": []},
+            body, servers=servers, cluster_js=cluster_js))
+        res = out["result"]
+        self.assertEqual(res["servers1"], 1)
+        self.assertEqual(res["servers2"], 2)
+        self.assertEqual(res["cluster1"], 1)
+        self.assertIn("节点A", res["final"])
+        self.assertIn('data-pool-state="free"', res["final"])
+        self.assertEqual(out["actions"], [])
+        self.assertEqual(out["route"], [])
+
+    def test_dashboard_integration_renders_readonly_pool_summary(self):
+        names = ("esc", "dbColor", "dbLbl", "dbGpuCard", "dbDomText",
+                 "dbRenderGpuByServers", "poolSlotState", "poolSummaryHtml",
+                 "loadDashboard")
+        self._require_funcs(names)
+        snapshot = {
+            "slots": [
+                {"server_id": "srv-a", "gpu": 0, "state": "free",
+                 "holder": None, "lease_id": None, "health": "ok",
+                 "reserved": False},
+                {"server_id": "srv-a", "gpu": 1, "state": "held",
+                 "holder": "IMG", "lease_id": "lease-1", "health": "ok",
+                 "reserved": False},
+                {"server_id": "srv-a", "gpu": 2, "state": "reserved",
+                 "holder": None, "lease_id": None, "health": "ok",
+                 "reserved": True},
+                {"server_id": "srv-a", "gpu": 3, "state": "unknown",
+                 "holder": None, "lease_id": None, "health": "offline",
+                 "reserved": False},
+            ],
+            "shapes": [],
+            "domains": [],
+            "servers": {},
+        }
+        servers = [
+            {"id": "local", "label": "本机", "local": True,
+             "online": True, "gpus": [], "domains": {}},
+        ]
+        body = """  await sandbox.loadDashboard();
+  calls.result = {queue: calls.html['dbQueueBox'],
+                  servers: calls.html['dbServersBox'],
+                  gpu: calls.html['dbGpu']};"""
+        out = self._run_js(_sandbox_script(
+            self._sources(names), snapshot, body, servers=servers))
+        res = out["result"]
+        self.assertIn("池（只读）", res["queue"])
+        self.assertIn("free 1 · held 1 · reserved 1 · unknown 1",
+                      res["queue"])
+        self.assertIn("中心租约", res["queue"])
+        self.assertIn("本机", res["servers"])
+        self.assertEqual(out["actions"], [])
+        self.assertEqual(out["route"], [])
+        urls = [c["url"] for c in out["fetch"]]
+        self.assertIn("/api/cluster/status", urls)
+        self.assertIn("/api/servers", urls)
+        for call in out["fetch"]:
+            self.assertEqual(
+                (call["opts"] or {}).get("method") or "GET", "GET")
 
 
 if __name__ == "__main__":
