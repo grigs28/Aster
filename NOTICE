@@ -4,7 +4,7 @@ ImageHub
 - `users` 只代表已 acquire 的执行权；keepalive 4xx 只标 releasing，users>0 时不停模型/不放卡；put 在 releasing 时也递减匹配 token，users=0 才启动回收。
 - 新 acquire 在 releasing 时等待新一代，不能复用旧票；首次回收即由后台 single-flight 执行，按 release_token+users 复核，旧代次不卸载新任务，失败每 5 秒重试且成功后才清状态。
 - `api_tts_gw` 的 acquire 等待移入 `run_in_threadpool`，避免同步等待阻塞事件循环。
-- 新增 v2 生命周期、失败重试、并发 single-flight、真实异步 worker 双条目和 async 等待测试；完整 pytest 702 passed、99 subtests passed、10 个既有失败，未增加。
+- 新增 v2 生命周期、失败重试、并发 single-flight、真实异步 worker 双条目和 async 等待测试；release 404 在本地停止后作为幂等成功，覆盖响应丢失→404→完成释放；完整 pytest 704 passed、99 subtests passed、10 个既有失败，未增加。
 - 本项不实现网关 hard 终止/持票 hold，也不宣称完整安全释放或 P1 完成；Task 2 验收前不单独部署。
 
 2026-12-16  v0.39.76 P0b oldest_wait_s 全链路（已部署 50/70/71）：

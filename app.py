@@ -11521,9 +11521,14 @@ def _tts_lease_acquire(wait_s=600, observe_wait=False):
 def _tts_release_domain_once(lid, ep):
     """Task 1 的本地/中心单次释放；网关 hard 终态由下一任务接入。"""
     _tts_stop()
-    _center_lease_post("/api/cluster/lease/release",
-                       {"lease_id": lid, "epoch": ep, "domain": "TTS"},
-                       timeout=15)
+    try:
+        _center_lease_post("/api/cluster/lease/release",
+                           {"lease_id": lid, "epoch": ep, "domain": "TTS"},
+                           timeout=15)
+    except urllib.error.HTTPError as e:
+        # 本地停止已完成；中心已释放/无此租约是幂等成功，避免响应丢失后卡死。
+        if e.code != 404:
+            raise
 
 
 def _tts_lease_finish_release(lid, ep):

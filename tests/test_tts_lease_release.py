@@ -173,6 +173,29 @@ class TTSLeaseV2Tests(unittest.TestCase):
                          ["ok", "ok"])
         self.assertEqual(tokens, ["lease-1:1", "lease-2:2"])
         self.assertEqual(released, ["lease-1", "lease-2"])
+    def test_release_404_is_idempotent_after_local_stop(self):
+        error = urllib.error.HTTPError(
+            "https://center", 404, "released", {}, None)
+        with mock.patch.object(imagehub, "_tts_stop") as stop, \
+                mock.patch.object(imagehub, "_center_lease_post",
+                                  side_effect=error):
+            imagehub._tts_release_domain_once("lease-old", 7)
+        stop.assert_called_once_with()
+
+    def test_lost_release_response_then_404_finishes(self):
+        imagehub._TTS_LEASE.update(
+            users=0, releasing=True, release_token="lease-old:7")
+        lost = ConnectionError("response lost")
+        gone = urllib.error.HTTPError(
+            "https://center", 404, "released", {}, None)
+        with mock.patch.object(imagehub, "_tts_stop"), \
+                mock.patch.object(imagehub, "_center_lease_post",
+                                  side_effect=[lost, gone]) as center, \
+                mock.patch.object(imagehub.time, "sleep", return_value=None):
+            imagehub._tts_lease_release_retry("lease-old", 7)
+        self.assertEqual(center.call_count, 2)
+        self.assertEqual(imagehub._TTS_LEASE["id"], "")
+        self.assertFalse(imagehub._TTS_LEASE["releasing"])
 
 
 if __name__ == "__main__":
