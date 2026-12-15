@@ -4,7 +4,7 @@
 
 **Goal:** 在不改变任何路由、租约、域内队列或模型生命周期行为的前提下，完成 **P0a 基础观测**：展示全服务器 GPU 槽位、逐模型资源形状和租约差异，并建立可用域节点被动心跳与只读看板。P0a 不包含 P0b 完整观测（全域队列、全业务位置/owner 矩阵与完整 P0 验收）。
 
-**Architecture:** 中心从现有服务器配置、Agent 缓存和租约账本构造独立影子视图；节点 BFF 通过每机 Agent token 上报现有可靠可观测指标（首版仅 IMG/VID/TTS，缺测域保持 unknown）。观测只读、失败只标记 unknown/stale，不进入任何控制决策；看板扩展既有服务器页，不新增调度按钮。
+**Architecture:** 中心从现有服务器配置、Agent 缓存和租约账本构造独立影子视图；节点 BFF 通过每机 Agent token 上报现有可靠可观测指标（P0a 最终仅 IMG/VID；TTS 与 ASR/OCR/PADDLEOCR 缺测保持 unknown）。观测只读、失败只标记 unknown/stale，不进入任何控制决策；看板扩展既有服务器页，不新增调度按钮。
 
 **Tech Stack:** Python 3.12、FastAPI/Starlette、SQLite/openGauss 兼容层、unittest/pytest、Node `vm`、systemd。
 
@@ -12,7 +12,7 @@
 
 ## Global Constraints
 
-- 本计划仅覆盖 **P0a 基础只读观测**（快照、可用域心跳、只读看板）；不得宣称覆盖所有域队列或完成“完整 P0”。P0b 补齐 ASR/OCR/PADDLEOCR 等全域队列、全业务路由/任务/历史/文件/音色持久化位置与 owner 权限矩阵、完整 P0 验收，需另立计划实施。
+- 本计划仅覆盖 **P0a 基础只读观测**（快照、可用域心跳、只读看板）；不得宣称覆盖所有域队列或完成“完整 P0”。P0b 补齐 ASR/OCR/PADDLEOCR 等全域队列、**TTS 完整统一适配器**（异步 synth/design/clone、网关 `_gw_post` 租约等待、本地 load/preload、gateway `loading_total`、双路径去重）、全业务路由/任务/历史/文件/音色持久化位置与 owner 权限矩阵、完整 P0 验收，需另立计划实施。
 - 中心只管 `(server_id,gpu)`、域 GPU 配置和租约；不解析模型、不新增模型路由或任务执行队列，不做模型/执行/worker 调度。
 - P0a 不实现 P2C：P0/P1 现行仍是中心静态转发，域提出初始 GPU 需求并 acquire，中心授予；P2C 的 HTTP 放置 waiter 与 P0/P1/扩容租约 waiter 对象不同，`_cluster_dispatch_waiters_locked` 只能复用授予原语，不能混装 HTTP 请求。
 - 通用规则是同卡互斥、同机异卡可并行；P0a 只展示目标视图，**不启用**同机异卡并行，也不删除现有同机 unload。
@@ -38,8 +38,8 @@
 
 ## 范围边界：P0a 与 P0b
 
-- **本计划（P0a 基础观测）**：全服务器只读槽位/形状/租约快照、可用域（IMG/VID/TTS）心跳生产者、只读看板、P0a 阶段验收。
-- **P0b（不在本计划，另立计划）**：补齐 ASR/OCR/PADDLEOCR 等全域队列观测；全业务路由、任务/历史/文件/音色持久化位置与 owner 权限矩阵只读盘点；完整 P0 验收，不得用 P0a 结果替代。
+- **本计划（P0a 基础观测）**：全服务器只读槽位/形状/租约快照、可靠域（仅 IMG/VID）心跳生产者、只读看板、P0a 阶段验收；TTS 与 ASR/OCR/PADDLEOCR 全部保持缺测/unknown（TTS 不做网关采集/数值上报）。
+- **P0b（不在本计划，另立计划）**：补齐 ASR/OCR/PADDLEOCR 等全域队列观测；**TTS 完整适配**（异步 synth/design/clone、网关 `_gw_post` 租约等待、本地 load/preload、gateway `loading_total`、本地与网关双路径去重）；全业务路由、任务/历史/文件/音色持久化位置与 owner 权限矩阵只读盘点；完整 P0 验收，不得用 P0a 结果替代。
 - **统一 idle gate 前置（独立计划）**：覆盖中心活动转发、受影响节点 IMG/VID/TTS 同步及 synth/design/clone 异步、ASR、OCR/PADDLEOCR、队列，阻止新请求并连续空闲确认，状态未知即不部署；本计划不设计或实现半可靠闸门。
 
 ---
@@ -139,13 +139,13 @@ Expected: 失败集合不增加。
 - Modify: `README.md`、`NOTICE`、`docs/GPU卡池多机调度方案-2026-12-14.md`、`docs/两级调度设计-2026-12-11.md`、`docs/INDEX.md`
 
 **Interfaces:**
-- Consumes: Task 2 节点端点；`_node_center_creds()`、`_center_lease_post()`；现有 IMG/VID 调度快照与 TTS 网关快照。
-- Produces: `_node_domain_observation() -> list[dict]`，仅返回有可靠来源的域观测。
-- Produces: `_cluster_heartbeat_loop() -> None`，每 5 秒被动上报；`_cluster_heartbeat_start() -> None` 仅在 `APP_ROLE=node` 启动。
+- Consumes: Task 2 节点端点；`_node_center_creds()`、`_center_lease_post()`；现有 IMG/VID 调度快照（不消费 TTS 网关快照）。
+- Produces: `_node_domain_observation() -> list[dict]`，仅返回有可靠来源的 IMG/VID 域观测；TTS 不产生观测/不上报。
+- Produces: `_cluster_heartbeat_loop() -> None`，5 秒目标节拍+单轮有界被动上报；`_cluster_heartbeat_start() -> None` 仅在 `APP_ROLE=node` 启动。
 
 - [ ] **Step 1: 写失败测试**
 
-用 fake 网络与快照覆盖：仅 node 启动；路径为 `/api/cluster/lease/heartbeat` 且使用既有 HTTPS/CA 客户端；IMG/VID/TTS 的 active/waiting/loaded 映射；采集异常跳过该域而非报 0；ASR/OCR/PADDLEOCR 无可靠字段时保持缺测/unknown；401、超时、中心重启不调用 acquire/release/renew/unload，不清队列或停模型。P0a 仅覆盖可靠来源域，不能宣称所有域队列或完整 P0。
+用 fake 网络与快照覆盖：仅 node 启动；路径为 `/api/cluster/lease/heartbeat` 且使用既有 HTTPS/CA 客户端；IMG/VID 的 active/waiting/loaded 映射；采集异常跳过该域而非报 0；**无论本地/网关 idle 或 busy 都不读取 `_gateway_queue_snapshot`、不发送 TTS 心跳、不改本地 TTS/Qwen 行为**；ASR/OCR/PADDLEOCR 及 TTS 全部保持缺测/unknown；401、超时、中心重启不调用 acquire/release/renew/unload，不清队列或停模型。P0a 仅覆盖 IMG/VID 可靠来源域，不能宣称所有域队列或完整 P0。
 
 - [ ] **Step 2: 验证 RED**
 
@@ -154,7 +154,7 @@ Expected: 生产者函数不存在或未启动，相关用例失败。
 
 - [ ] **Step 3: 最小实现**
 
-实现独立被动线程，复用既有中心凭据与禁止重定向的客户端。首版只上报有可靠来源的指标；缺测域不伪造 0。线程异常仅限频日志并等待下轮，不改变租约、路由、模型或队列。
+实现独立被动线程，复用既有中心凭据与禁止重定向的客户端。仅上报有可靠来源的 IMG/VID 指标；TTS 与其余缺测域不产生数值/不伪造 0。线程异常仅限频日志并等待下轮，不改变租约、路由、模型或队列。
 
 - [ ] **Step 4: 验证 GREEN 与完整回归**
 
@@ -170,7 +170,9 @@ Expected: 失败集合不增加。
 
 - [ ] **Step 6: 提交、push，暂不部署**
 
-提交 `feat: 增加节点被动域心跳（0.39.62）` 并 push 后暂停。本任务暂不部署 71、70（也不部署 50），不备份/重启任何生产服务；节点部署与心跳生产验证须等待独立完整统一 idle gate 前置计划（覆盖中心活动转发、IMG/VID/TTS 同步及 synth/design/clone 异步、ASR、OCR/PADDLEOCR、队列）完成并获批准后另行执行，记录未部署状态。
+提交 `feat: 增加节点被动域心跳（0.39.62）`（含 fix round）并暂停；按控制器要求不 push、暂不部署 71、70（也不部署 50），不备份/重启任何生产服务；节点部署与心跳生产验证须等待独立完整统一 idle gate 前置计划（覆盖中心活动转发、IMG/VID/TTS 同步及 synth/design/clone 异步、ASR、OCR/PADDLEOCR、队列）完成并获批准后另行执行，记录未部署状态。
+
+**Task 3 最终裁定（fix round 2 控制器 Ruling，0.39.62）**：不再补丁式汇总 TTS（async synth/design/clone、网关 `_gw_post` 租约等待、本地 load/preload、gateway `loading_total` 均会漏算造成假 0），P0a 可靠生产者范围缩小为 **IMG/VID**；TTS 全部保持 unknown/缺测，从 P0a 生产者移除 TTS 数值上报与网关快照采集（不调用 `_gateway_queue_snapshot`、不发送 TTS 心跳），保留 Task 2 通用端点对 TTS payload 的兼容支持；完整 TTS 适配（异步、租约等待、loading、本地/网关双路径去重）归入 P0b 统一适配器。5 秒为目标节拍+单轮 deadline 有界（含采集与逐域发送）；`ensure_comfy` 冷启动未运行分支只清 `confirmed_model` 不清 `model`（避免额外 free+3s）；设计路径 `confirmed_model` 仅在 `_comfy_lock` 内且成功且有图片时确认；ComfyUI 外部 systemd 重启代际缺口仅文档标注、不做观测侧控制写。
 
 ---
 

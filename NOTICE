@@ -1,6 +1,13 @@
 ImageHub
 
-2026-12-15  v0.39.62 GPU 卡池 P0a（Task 3 fix round 1）审查修复（仅本地提交/测试，未 push、未部署生产）：
+2026-12-15  v0.39.62 GPU 卡池 P0a（Task 3 fix round 2）控制器裁定：P0a 可靠生产者缩小为 IMG/VID（仅本地提交/测试，未 push、未部署生产）：
+- 移除 TTS 数值上报与 TTS 网关快照采集：删除 `_node_obs_tts` 及其本地 TTS 汇总逻辑，生产者不再调用 `_gateway_queue_snapshot`、不发送 TTS 心跳；无论本地 TTS 或网关 idle/busy 都不产生 TTS 域观测、不伪造 0/空 loaded、不改动本地 TTS/Qwen 行为与准入；Task 2 通用心跳端点对 TTS payload 的校验/写入支持保留（仅 P0a 节点生产者不发送 TTS）。
+- 范围与文档：P0a 可靠域仅 IMG/VID；TTS 与 ASR/OCR/PADDLEOCR 全部保持 unknown/缺测；P0b 增加完整 TTS 统一适配器（async synth/design/clone、网关 `_gw_post` 租约等待、本地 load/preload、gateway `loading_total`、本地与网关双路径去重）。P0a 计划、GPU 方案、README、两级调度、INDEX 同步更新，仍不宣称完美全域或完整 P0/P0b，暂不部署 71/70/50。
+- Minor1：`ensure_comfy` 未运行分支只清 `confirmed_model`、不清 `_comfy_state["model"]`，避免冷启动后额外 `comfy_free`+3s；新增控制调用序列测试（not-running 仅 start，已存活无 start/free/post，同模型 prepare 不额外 free）。
+- Minor2：设计路径 `confirmed_model` 改为仅在 `_comfy_lock` 内、且工作流成功且 `imgs` 非空时设置，避免锁外竞态/空结果误确认；新增锁内确认、空结果不确认、失败不确认测试。ComfyUI 外部 systemd 重启代际缺口仅在文档标注，不做观测侧控制写。
+- 测试：更新/清理 TTS 测试并新增“无论本地/网关 idle 或 busy 不发送 TTS、不读网关、不改本地 TTS/Qwen”与 Comfy 控制顺序测试；`tests/test_cluster_heartbeat.py` 41 passed；聚焦回归 105 passed；完整 pytest `10 failed, 338 passed`（失败集合仍为基线既有 10 项未增加）。5 秒仍为目标节拍+单轮有界。
+
+2026-12-15  v0.39.62 GPU 卡池 P0a（Task 3 fix round 1）审查修复初版（仅本地提交/测试，未 push、未部署生产；TTS 双来源部分已被上方 fix round 2 控制器裁定取代）：
 - TTS 口径修复：`_node_obs_tts` 同时纳入本地 BFF `_sched` 的 `tts` 目标（`/api/tts/speak` 与 batch）与 `tts_multi` 网关队列快照；任一来源不可用即缺测跳过；只有本地与网关都可靠且为空才上报真实 0；两边同时有活动（Qwen 嵌套可能双计数、无法可靠区分）按域缺测跳过，不求和猜数；本地 `_tts` ready 时 loaded 可含 `qwen3-tts`，local only / gateway only 分别如实映射。
 - 5 秒节拍与单轮有界：`_cluster_heartbeat_loop` 可注入 clock/sleep；每轮 deadline=5s 且同时约束采集（网关快照与 ComfyUI 存活探测的 timeout 取剩余预算）与逐域发送（超过截止跳过剩余发送，单次 post timeout 取剩余预算），顺序完成后按固定节拍 sleep 剩余时间；中心超时等故障不会串行 3×5s 拖长或忙循环。
 - ComfyUI loaded 确认：新增 `_comfy_state["confirmed_model"]`，仅在工作流成功输出后确认加载，在 `comfy_free`/`_stop_comfy`/切换模型/ComfyUI 重启时清除；观测需只读 `_comfy_running`（`/system_stats`）存活且 model==confirmed 才上报 loaded_models，崩溃、加载未完成、free 后残留及直连存活冲突时不报旧模型/不重复；观测不调用 ensure_comfy/start_service/comfy_free/comfy_post/_stop_comfy。顺带修复 `_domain_for_target` 将 k6b/k6c/k6d 归入 VID。

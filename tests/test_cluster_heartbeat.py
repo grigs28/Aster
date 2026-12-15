@@ -18,6 +18,7 @@ import json
 import os
 import tempfile
 import time
+import types
 import unittest
 import urllib.error
 import urllib.request
@@ -700,7 +701,8 @@ class _ProducerTestBase(unittest.TestCase):
             imagehub, "_svc_alive_cached", return_value=False)
         self._mock_alive = self._p_alive.start()
         self._p_gw = mock.patch.object(
-            imagehub, "_gateway_queue_snapshot", return_value=None)
+            imagehub, "_gateway_queue_snapshot",
+            side_effect=AssertionError("gateway snapshot must not be called"))
         self._mock_gw = self._p_gw.start()
         self._p_comfy = mock.patch.object(
             imagehub, "_comfy_running", return_value=False)
@@ -738,28 +740,19 @@ class _ProducerTestBase(unittest.TestCase):
         imagehub._sched = sched
         return sched
 
-    def _use_tts_gw(self, snapshot=None, exc=None):
-        if exc is not None:
-            self._mock_gw.side_effect = exc
-        else:
-            self._mock_gw.side_effect = None
-            self._mock_gw.return_value = snapshot
-
     def _set_loaded(self, svc=None, comfy=None, alive=False,
-                    comfy_confirmed=None, comfy_alive=False, tts_state=None):
+                    comfy_confirmed=None, comfy_alive=False):
         with imagehub._cond:
             imagehub._state["loaded"] = svc
         imagehub._comfy_state["model"] = comfy
         imagehub._comfy_state["confirmed_model"] = comfy_confirmed
         self._mock_alive.return_value = alive
         self._mock_comfy.return_value = comfy_alive
-        if tts_state is not None:
-            imagehub._tts["state"] = tts_state
 
 
 class ClusterDomainObservationTests(_ProducerTestBase):
-    def test_observation_maps_img_vid_tts_from_existing_snapshots(self):
-        """IMG/VID 取调度快照，TTS 取网关快照；不混入 ASR/OCR/PADDLEOCR。"""
+    def test_observation_maps_img_vid_without_tts(self):
+        """仅 IMG/VID 取调度快照；TTS/ASR/OCR/PADDLEOCR 保持缺测，不读网关。"""
         self._use_sched({"targets": {
             "direct:qwen": {"active": 2, "waiting": 3},
             "comfy:flux2klein": {"active": 1, "waiting": 2},
@@ -771,24 +764,17 @@ class ClusterDomainObservationTests(_ProducerTestBase):
             "direct:k6b": {"active": 1, "waiting": 1},
             "direct:k6c": {"active": 0, "waiting": 0},
             "direct:k6d": {"active": 0, "waiting": 0},
-            "tts": {"active": 0, "waiting": 0},
+            "tts": {"active": 9, "waiting": 9},
             "asr": {"active": 5, "waiting": 5},
             "ocr": {"active": 5, "waiting": 5},
         }})
-        self._use_tts_gw({
-            "hot": "cosyvoice3",
-            "targets": {
-                "cosyvoice3": {"active": 4, "waiting": 6},
-                "indextts2": {"active": 1, "waiting": 2},
-            },
-            "waiting": 8,
-        })
+        imagehub._tts["state"] = "ready"
+        imagehub._tts["active"] = 9
+        imagehub._tts["pending"] = 8
         self._set_loaded("qwen", alive=True)
-        with imagehub._TTS_LEASE_CV:
-            imagehub._TTS_LEASE.update(id="lease-tts", epoch=7)
 
         obs = imagehub._node_domain_observation()
-        self.assertEqual([x["domain"] for x in obs], ["IMG", "VID", "TTS"])
+        self.assertEqual([x["domain"] for x in obs], ["IMG", "VID"])
         by = {x["domain"]: x for x in obs}
         self.assertEqual(by["IMG"]["active_jobs"], 3)
         self.assertEqual(by["IMG"]["queue_depth"], 9)
@@ -799,19 +785,17 @@ class ClusterDomainObservationTests(_ProducerTestBase):
         self.assertEqual(by["VID"]["active_jobs"], 4)
         self.assertEqual(by["VID"]["queue_depth"], 7)
         self.assertEqual(by["VID"]["loaded_models"], [])
-        self.assertEqual(by["TTS"]["active_jobs"], 5)
-        self.assertEqual(by["TTS"]["queue_depth"], 8)
-        self.assertEqual(by["TTS"]["loaded_models"], ["cosyvoice3"])
-        self.assertEqual(by["TTS"]["lease_id"], "lease-tts")
-        self.assertEqual(by["TTS"]["epoch"], 7)
-        self.assertEqual(by["TTS"]["gpu_usage"], {})
+        self.assertNotIn("TTS", by)
         self.assertNotIn("ASR", by)
         self.assertNotIn("OCR", by)
         self.assertNotIn("PADDLEOCR", by)
+        self._mock_gw.assert_not_called()
+        self.assertEqual(imagehub._tts["state"], "ready")
+        self.assertEqual(imagehub._tts["active"], 9)
+        self.assertEqual(imagehub._tts["pending"], 8)
 
     def test_observation_loaded_model_mapping_direct_comfy_video(self):
         self._use_sched({"targets": {}})
-        self._use_tts_gw({"hot": None, "targets": {}})
         cases = [
             (("qwen", None, True, None, False), ["qwen"], []),
             (("h3v", None, True, None, False), [], ["h3v"]),
@@ -834,11 +818,12 @@ class ClusterDomainObservationTests(_ProducerTestBase):
                        for x in imagehub._node_domain_observation()}
                 self.assertEqual(obs["IMG"]["loaded_models"], want_img)
                 self.assertEqual(obs["VID"]["loaded_models"], want_vid)
+                self.assertNotIn("TTS", obs)
+        self._mock_gw.assert_not_called()
 
     def test_observation_comfy_loaded_requires_liveness_and_confirmation(self):
         """ComfyUI 已加载模型需存活+加载确认；崩溃/未完成/free残留不报旧模型。"""
         self._use_sched({"targets": {}})
-        self._use_tts_gw({"hot": None, "targets": {}})
 
         # 崩溃：进程不可达，即使内存曾确认过也不上报
         self._set_loaded(None, comfy="flux2klein",
@@ -880,89 +865,59 @@ class ClusterDomainObservationTests(_ProducerTestBase):
                          comfy_confirmed="flux2klein", comfy_alive=True)
         obs = {x["domain"]: x for x in imagehub._node_domain_observation()}
         self.assertEqual(obs["IMG"]["loaded_models"], ["qwen"])
+        self._mock_gw.assert_not_called()
 
     def test_observation_missing_sources_keep_unknown_not_fake_zero(self):
-        """无可靠来源跳过该域；只有本地与网关都可靠且为空才报 TTS 真实 0。"""
+        """无可靠来源跳过该域；可达且为空的有效快照才上报真实 0；TTS永不伪造。"""
         imagehub._sched = None
-        self._use_tts_gw(None)
         self.assertEqual(imagehub._node_domain_observation(), [])
+        self._mock_gw.assert_not_called()
 
-        # 本地调度快照不可用：无法确认本地 TTS 空闲，即使网关可达为空也不报
-        imagehub._sched = None
-        self._use_tts_gw({"hot": None, "targets": {}})
-        self.assertEqual(imagehub._node_domain_observation(), [])
-
-        # 网关不可达：即使本地调度快照为空也不报 TTS（只报 IMG/VID）
-        self._use_sched({"targets": {}})
-        self._use_tts_gw(None)
+        # 调度快照可达且为空：IMG/VID 为真实 0；本地 TTS 目标即使忙也不上报
+        self._use_sched({"targets": {"tts": {"active": 4, "waiting": 5}}})
         obs = imagehub._node_domain_observation()
         self.assertEqual([x["domain"] for x in obs], ["IMG", "VID"])
         for item in obs:
             self.assertEqual(item["active_jobs"], 0)
             self.assertEqual(item["queue_depth"], 0)
             self.assertEqual(item["loaded_models"], [])
+        self.assertNotIn("TTS", [x["domain"] for x in obs])
+        self._mock_gw.assert_not_called()
 
-        # 本地与网关都可靠为空：TTS 才是真实 0
-        self._use_sched({"targets": {"tts": {"active": 0, "waiting": 0}}})
-        self._use_tts_gw({"hot": None, "targets": {}})
-        obs = imagehub._node_domain_observation()
-        self.assertEqual([x["domain"] for x in obs], ["IMG", "VID", "TTS"])
-        tts = [x for x in obs if x["domain"] == "TTS"][0]
-        self.assertEqual(tts["active_jobs"], 0)
-        self.assertEqual(tts["queue_depth"], 0)
-        self.assertEqual(tts["loaded_models"], [])
-
-    def test_observation_tts_mix_local_gateway_and_ambiguity(self):
-        """本地 tts 目标与网关都纳入；混合来源双活动按缺测跳过，不猜数。"""
-        base_targets = {"direct:qwen": {"active": 0, "waiting": 0}}
-
-        # 本地 only 活动
-        self._use_sched({"targets": dict(
-            base_targets, tts={"active": 2, "waiting": 3})})
-        self._use_tts_gw({"hot": None, "targets": {}})
+        # 单域有活动只映射对应域
+        self._use_sched({"targets": {
+            "direct:qwen": {"active": 1, "waiting": 2}}})
         obs = {x["domain"]: x for x in imagehub._node_domain_observation()}
-        self.assertEqual(obs["TTS"]["active_jobs"], 2)
-        self.assertEqual(obs["TTS"]["queue_depth"], 3)
-        self.assertEqual(obs["TTS"]["loaded_models"], [])
+        self.assertEqual(obs["IMG"]["active_jobs"], 1)
+        self.assertEqual(obs["IMG"]["queue_depth"], 2)
+        self.assertEqual(obs["VID"]["active_jobs"], 0)
+        self._mock_gw.assert_not_called()
 
-        # 本地 active 且本地 TTS ready 时 loaded 可映射 qwen3-tts
-        imagehub._tts["state"] = "ready"
-        obs = {x["domain"]: x for x in imagehub._node_domain_observation()}
-        self.assertEqual(obs["TTS"]["loaded_models"], ["qwen3-tts"])
-        imagehub._tts["state"] = "stopped"
-
-        # 网关 only 活动
-        self._use_sched({"targets": dict(base_targets)})
-        self._use_tts_gw({"hot": "cosyvoice3", "targets": {
-            "cosyvoice3": {"active": 3, "waiting": 4}}})
-        obs = {x["domain"]: x for x in imagehub._node_domain_observation()}
-        self.assertEqual(obs["TTS"]["active_jobs"], 3)
-        self.assertEqual(obs["TTS"]["queue_depth"], 4)
-        self.assertEqual(obs["TTS"]["loaded_models"], ["cosyvoice3"])
-
-        # 两边都 idle：真实 0
-        self._use_sched({"targets": dict(
-            base_targets, tts={"active": 0, "waiting": 0})})
-        self._use_tts_gw({"hot": None, "targets": {}})
-        obs = {x["domain"]: x for x in imagehub._node_domain_observation()}
-        self.assertEqual(obs["TTS"]["active_jobs"], 0)
-        self.assertEqual(obs["TTS"]["queue_depth"], 0)
-
-        # 两边都有活动（Qwen 嵌套可能双计数）：无法区分，跳过 TTS 不求和
-        for local_node, gw_node in (
-                ({"active": 1, "waiting": 0},
-                 {"active": 1, "waiting": 0}),
-                ({"active": 0, "waiting": 2},
-                 {"active": 1, "waiting": 0}),
-                ({"active": 1, "waiting": 0},
-                 {"active": 0, "waiting": 1})):
-            with self.subTest(local=local_node, gw=gw_node):
-                self._use_sched({"targets": dict(
-                    base_targets, tts=local_node)})
-                self._use_tts_gw({"hot": None, "targets": {
-                    "m": gw_node}})
+    def test_observation_never_reports_tts_for_any_local_or_gateway_state(self):
+        """本地 TTS idle/busy/各阶段与网关（若调用会失败）都不产生 TTS 观测。"""
+        cases = [
+            ({"active": 0, "waiting": 0}, "stopped"),
+            ({"active": 2, "waiting": 3}, "ready"),
+            ({"active": 0, "waiting": 5}, "loading"),
+            ({"active": 4, "waiting": 0}, "error"),
+        ]
+        for tts_target, tts_state in cases:
+            with self.subTest(tts_target=tts_target, tts_state=tts_state):
+                self._use_sched({"targets": {
+                    "direct:qwen": {"active": 1, "waiting": 2},
+                    "direct:h3v": {"active": 1, "waiting": 0},
+                    "tts": tts_target,
+                }})
+                imagehub._tts["state"] = tts_state
+                imagehub._tts["active"] = 7
+                imagehub._tts["pending"] = 8
                 obs = imagehub._node_domain_observation()
                 self.assertEqual([x["domain"] for x in obs], ["IMG", "VID"])
+                self.assertNotIn("TTS", [x["domain"] for x in obs])
+                self._mock_gw.assert_not_called()
+                self.assertEqual(imagehub._tts["state"], tts_state)
+                self.assertEqual(imagehub._tts["active"], 7)
+                self.assertEqual(imagehub._tts["pending"], 8)
 
     def test_observation_collection_error_skips_only_that_domain(self):
         """单域采集/解析异常跳过该域，其余域继续；异常不改变控制状态。"""
@@ -971,52 +926,35 @@ class ClusterDomainObservationTests(_ProducerTestBase):
             "direct:qwen": {"active": 1, "waiting": 2},
             "direct:h3v": {"active": True, "waiting": 1},
         }})
-        self._use_tts_gw({"hot": "cosyvoice3", "targets": {
-            "cosyvoice3": {"active": 1, "waiting": 0}}})
         obs = imagehub._node_domain_observation()
-        self.assertEqual([x["domain"] for x in obs], ["IMG", "TTS"])
+        self.assertEqual([x["domain"] for x in obs], ["IMG"])
         self.assertEqual(obs[0]["active_jobs"], 1)
         self.assertEqual(obs[0]["queue_depth"], 2)
 
-        # 网关异常只跳过 TTS
+        # IMG 目标非法只跳过 IMG，VID 仍上报
         self._use_sched({"targets": {
-            "direct:qwen": {"active": 1, "waiting": 2},
+            "direct:qwen": {"active": True, "waiting": 2},
             "direct:h3v": {"active": 1, "waiting": 1},
         }})
-        self._use_tts_gw(exc=RuntimeError("gateway down"))
         obs = imagehub._node_domain_observation()
-        self.assertEqual([x["domain"] for x in obs], ["IMG", "VID"])
+        self.assertEqual([x["domain"] for x in obs], ["VID"])
+        self.assertEqual(obs[0]["active_jobs"], 1)
+        self.assertEqual(obs[0]["queue_depth"], 1)
 
-        # 调度快照异常跳过 IMG/VID；本地 TTS 快照同源不可用，TTS 也缺测
+        # 调度快照异常：IMG/VID 缺测
         self._use_sched(exc=RuntimeError("sched snapshot failed"))
-        self._use_tts_gw({"hot": None, "targets": {}})
-        obs = imagehub._node_domain_observation()
-        self.assertEqual(obs, [])
+        self.assertEqual(imagehub._node_domain_observation(), [])
 
-        # 本地 tts 目标字段非法只跳过 TTS，IMG/VID 仍上报
+        # 本地 tts 目标字段非法被忽略（不再参与 P0a 观测），IMG/VID 仍上报
         self._use_sched({"targets": {
             "direct:qwen": {"active": 0, "waiting": 0},
-            "tts": {"active": True, "waiting": 0},
+            "direct:h3v": {"active": 0, "waiting": 0},
+            "tts": {"active": True, "waiting": -1},
         }})
-        self._use_tts_gw({"hot": None, "targets": {}})
         obs = imagehub._node_domain_observation()
         self.assertEqual([x["domain"] for x in obs], ["IMG", "VID"])
-
-        # 坏负载/负数同样视为不可靠而跳过
-        for bad_gw in (
-                ["not", "dict"],
-                {},
-                {"hot": None, "targets": []},
-                {"hot": None, "targets": {"m": {"active": -1,
-                                                "waiting": 0}}},
-                {"hot": None, "targets": {"m": {"active": True,
-                                                "waiting": 0}}},
-                {"hot": 123, "targets": {}}):
-            with self.subTest(bad_gw=bad_gw):
-                self._use_sched({"targets": {}})
-                self._use_tts_gw(bad_gw)
-                obs = imagehub._node_domain_observation()
-                self.assertEqual([x["domain"] for x in obs], ["IMG", "VID"])
+        self.assertNotIn("TTS", [x["domain"] for x in obs])
+        self._mock_gw.assert_not_called()
 
 
 class ClusterHeartbeatProducerTests(_ProducerTestBase):
@@ -1122,7 +1060,7 @@ class ClusterHeartbeatProducerTests(_ProducerTestBase):
             {"domain": d, "lease_id": "", "epoch": 0,
              "active_jobs": 1, "queue_depth": 0,
              "loaded_models": [], "gpu_usage": {}}
-            for d in ("IMG", "VID", "TTS")
+            for d in ("IMG", "VID")
         ]
         now = [0.0]
         post_calls = []
@@ -1165,7 +1103,7 @@ class ClusterHeartbeatProducerTests(_ProducerTestBase):
             {"domain": d, "lease_id": "", "epoch": 0,
              "active_jobs": 1, "queue_depth": 0,
              "loaded_models": [], "gpu_usage": {}}
-            for d in ("IMG", "VID", "TTS")
+            for d in ("IMG", "VID")
         ]
         now = [0.0]
         calls = []
@@ -1186,32 +1124,78 @@ class ClusterHeartbeatProducerTests(_ProducerTestBase):
         self.assertEqual(calls, [("IMG", 3.0)])
         self.assertEqual(now[0], 3.0)
 
-        # 采集也受剩余预算约束：传给网关的 timeout 不超过 deadline-now
+        # 采集也受剩余预算约束：ComfyUI 只读探测 timeout 不超过 deadline-now
         self._use_sched({"targets": {}})
-        gw_calls = []
-
-        def fake_gw(timeout=2):
-            gw_calls.append(timeout)
-            return {"hot": None, "targets": {}}
-
-        self._mock_gw.side_effect = fake_gw
+        self._set_loaded(None, comfy="flux2klein",
+                         comfy_confirmed="flux2klein", comfy_alive=True)
         obs = imagehub._node_domain_observation(
             deadline=1.5, clock=lambda: 0.0)
-        self.assertEqual(gw_calls, [1.5])
-        self.assertEqual([x["domain"] for x in obs], ["IMG", "VID", "TTS"])
+        self.assertEqual(self._mock_comfy.call_args.kwargs.get("timeout"), 1.5)
+        self.assertEqual([x["domain"] for x in obs], ["IMG", "VID"])
+        self.assertEqual(obs[0]["loaded_models"], ["flux2klein"])
 
-        # deadline 已过：不再调用网关采集
-        gw_calls.clear()
+        # deadline 已过：不再调用 ComfyUI 存活探测，loaded 缺测
+        self._mock_comfy.reset_mock()
         obs = imagehub._node_domain_observation(
             deadline=1.0, clock=lambda: 2.0)
-        self.assertEqual(gw_calls, [])
-        self.assertNotIn("TTS", [x["domain"] for x in obs])
+        self.assertFalse(self._mock_comfy.called)
+        self.assertEqual([x["domain"] for x in obs], ["IMG", "VID"])
+        self.assertEqual(obs[0]["loaded_models"], [])
+        self._mock_gw.assert_not_called()
+
+    def test_producer_never_sends_tts_even_when_local_or_gateway_busy(self):
+        """P0a 生产者仅发送 IMG/VID；本地 TTS idle/busy 均不发 TTS、不读网关。"""
+        sent = []
+
+        def fake_post(path, body, timeout=30):
+            sent.append((path, copy.deepcopy(body)))
+            return {"ok": True}
+
+        for tts_target, tts_state in (
+                ({"active": 0, "waiting": 0}, "stopped"),
+                ({"active": 3, "waiting": 4}, "ready")):
+            with self.subTest(tts_target=tts_target, tts_state=tts_state):
+                self._use_sched({"targets": {
+                    "direct:qwen": {"active": 1, "waiting": 2},
+                    "direct:h3v": {"active": 0, "waiting": 1},
+                    "tts": tts_target,
+                }})
+                imagehub._tts["state"] = tts_state
+                imagehub._tts["active"] = 5
+                imagehub._tts["pending"] = 6
+                sent.clear()
+                tts_patches = [
+                    mock.patch.object(imagehub, name,
+                                      side_effect=AssertionError(name + " called"))
+                    for name in ("_tts_start", "_tts_stop",
+                                 "_tts_begin_request", "_tts_end_request",
+                                 "_tts_lease_acquire", "_tts_lease_put")
+                ]
+                for pch in tts_patches:
+                    pch.start()
+                try:
+                    with mock.patch.object(imagehub, "_center_lease_post",
+                                           side_effect=fake_post):
+                        imagehub._cluster_heartbeat_once()
+                finally:
+                    for pch in reversed(tts_patches):
+                        pch.stop()
+                self.assertEqual([b["domain"] for _, b in sent],
+                                 ["IMG", "VID"])
+                self.assertTrue(all(
+                    path == "/api/cluster/lease/heartbeat"
+                    for path, _ in sent))
+                self.assertNotIn("TTS", [b["domain"] for _, b in sent])
+                self._mock_gw.assert_not_called()
+                self.assertEqual(imagehub._tts["state"], tts_state)
+                self.assertEqual(imagehub._tts["active"], 5)
+                self.assertEqual(imagehub._tts["pending"], 6)
 
     def test_producer_uses_https_ca_noredirect_client_and_path(self):
         ca_path = "/tmp/test-agent-ca-not-read.crt"
         os.environ["IMAGEHUB_AGENT_CA"] = ca_path
         payload = {
-            "domain": "TTS", "lease_id": "l-1", "epoch": 2,
+            "domain": "IMG", "lease_id": "", "epoch": 0,
             "active_jobs": 0, "queue_depth": 0,
             "loaded_models": [], "gpu_usage": {},
         }
@@ -1258,7 +1242,9 @@ class ClusterHeartbeatProducerTests(_ProducerTestBase):
 class ClusterHeartbeatPassiveTests(_ProducerTestBase):
     def _forbidden_patches(self):
         names = (
-            "_tts_stop", "_tts_begin_request", "acquire_model",
+            "_tts_start", "_tts_stop", "_tts_begin_request",
+            "_tts_end_request", "_tts_lease_acquire", "_tts_lease_put",
+            "acquire_model",
             "release_model", "_image_session", "stop_service", "_stop_comfy",
             "comfy_free", "comfy_post", "ensure_comfy", "start_service",
             "_forward_target", "_cluster_acquire",
@@ -1274,8 +1260,6 @@ class ClusterHeartbeatPassiveTests(_ProducerTestBase):
             "direct:qwen": {"active": 2, "waiting": 3},
             "direct:h3v": {"active": 1, "waiting": 1},
         }})
-        self._use_tts_gw({"hot": "cosyvoice3", "targets": {
-            "cosyvoice3": {"active": 1, "waiting": 2}}})
         snapshot_before = sched.snapshot()
         settings_before = copy.deepcopy(imagehub._settings)
         state_before = copy.deepcopy(imagehub._state)
@@ -1322,7 +1306,7 @@ class ClusterHeartbeatPassiveTests(_ProducerTestBase):
             for p in reversed(patches):
                 p.stop()
 
-        self.assertEqual(len(post_paths), 15)
+        self.assertEqual(len(post_paths), 10)
         self.assertTrue(all(
             p == "/api/cluster/lease/heartbeat" for p in post_paths))
         self.assertEqual(sched.snapshot(), snapshot_before)
@@ -1330,6 +1314,7 @@ class ClusterHeartbeatPassiveTests(_ProducerTestBase):
         self.assertEqual(imagehub._settings, settings_before)
         self.assertEqual(imagehub._state, state_before)
         self.assertEqual(imagehub._TTS_LEASE, lease_before)
+        self._mock_gw.assert_not_called()
 
     def test_passive_observation_failure_never_fans_into_control(self):
         """>1 个域观测失败与发送失败混合时仍只读被动。"""
@@ -1337,8 +1322,6 @@ class ClusterHeartbeatPassiveTests(_ProducerTestBase):
             "direct:qwen": {"active": True, "waiting": 0},
             "direct:h3v": {"active": 0, "waiting": 0},
         }})
-        self._use_tts_gw({"hot": "m", "targets": {
-            "m": {"active": 1, "waiting": 0}}})
         post_paths = []
 
         def fake_post(path, body, timeout=30):
@@ -1356,15 +1339,15 @@ class ClusterHeartbeatPassiveTests(_ProducerTestBase):
         finally:
             for p in reversed(patches):
                 p.stop()
-        self.assertEqual(len(post_paths), 2)
-        self.assertEqual([x[1]["domain"] for x in post_paths], ["VID", "TTS"])
+        self.assertEqual(len(post_paths), 1)
+        self.assertEqual([x[1]["domain"] for x in post_paths], ["VID"])
         self.assertTrue(all(
             x[0] == "/api/cluster/lease/heartbeat" for x in post_paths))
+        self._mock_gw.assert_not_called()
 
     def test_passive_comfy_observation_is_readonly_liveness_only(self):
         """ComfyUI 已加载确认只调用只读 _comfy_running，绝不 ensure/free/unload。"""
         self._use_sched({"targets": {}})
-        self._use_tts_gw({"hot": None, "targets": {}})
         self._set_loaded(None, comfy="flux2klein",
                          comfy_confirmed="flux2klein", comfy_alive=True)
         patches = self._forbidden_patches()
@@ -1377,6 +1360,122 @@ class ClusterHeartbeatPassiveTests(_ProducerTestBase):
                 p.stop()
         self.assertEqual(obs["IMG"]["loaded_models"], ["flux2klein"])
         self.assertTrue(self._mock_comfy.called)
+        self._mock_gw.assert_not_called()
+
+
+class ComfyControlOrderTests(_ProducerTestBase):
+    def test_ensure_comfy_not_running_preserves_model_and_control_sequence(self):
+        """冷启动未运行分支只清 confirmed_model，不清 model，不增加 comfy_free/3s。"""
+        imagehub._comfy_state.update({"model": "qwen",
+                                      "confirmed_model": "qwen"})
+        calls = []
+
+        def fake_run(cmd, *args, **kwargs):
+            calls.append(list(cmd))
+            return types.SimpleNamespace(returncode=0)
+
+        fake_time = types.SimpleNamespace(time=time.time,
+                                          sleep=lambda *_a: None)
+        with mock.patch.object(imagehub, "_comfy_sync_gpus",
+                               return_value=False), \
+                mock.patch.object(imagehub, "_comfy_alive",
+                                  side_effect=[False, True]), \
+                mock.patch.object(imagehub, "subprocess",
+                                  types.SimpleNamespace(run=fake_run)), \
+                mock.patch.object(imagehub, "time", fake_time), \
+                mock.patch.object(imagehub, "comfy_free",
+                                  side_effect=AssertionError("free called")), \
+                mock.patch.object(imagehub, "comfy_post",
+                                  side_effect=AssertionError("post called")):
+            ok = imagehub.ensure_comfy()
+        self.assertTrue(ok)
+        self.assertEqual(imagehub._comfy_state["model"], "qwen")
+        self.assertIsNone(imagehub._comfy_state["confirmed_model"])
+        self.assertEqual(calls, [["systemctl", "start", "comfyui-h3.service"]])
+        # 后续同模型准备不应触发额外的 comfy_free（否则会多 3s 卸载等待）
+        with mock.patch.object(imagehub, "comfy_free",
+                               side_effect=AssertionError("extra free")):
+            imagehub._comfy_prepare("qwen")
+        self.assertEqual(imagehub._comfy_state["model"], "qwen")
+        self.assertIsNone(imagehub._comfy_state["confirmed_model"])
+
+    def test_ensure_comfy_alive_no_start_or_free_calls(self):
+        calls = []
+        with mock.patch.object(imagehub, "_comfy_sync_gpus",
+                               return_value=False), \
+                mock.patch.object(imagehub, "_comfy_alive",
+                                  return_value=True), \
+                mock.patch.object(imagehub, "subprocess",
+                                  types.SimpleNamespace(
+                                      run=lambda *a, **k: calls.append(a))), \
+                mock.patch.object(imagehub, "comfy_free",
+                                  side_effect=AssertionError("free called")), \
+                mock.patch.object(imagehub, "comfy_post",
+                                  side_effect=AssertionError("post called")):
+            self.assertTrue(imagehub.ensure_comfy())
+        self.assertEqual(calls, [])
+
+    def _run_design(self, submit_result, seen_locked, holder):
+        class _TrackDict(dict):
+            def __setitem__(self, key, value):
+                if key == "confirmed_model":
+                    seen_locked.append(imagehub._comfy_lock.locked())
+                super().__setitem__(key, value)
+
+        state = _TrackDict(model="qwen", confirmed_model=None)
+        holder.append(state)
+        with mock.patch.object(imagehub, "_comfy_state", state), \
+                mock.patch.object(imagehub, "_model_enabled",
+                                  return_value=True), \
+                mock.patch.object(imagehub, "stop_service",
+                                  return_value=None), \
+                mock.patch.object(imagehub, "_save_b64",
+                                  return_value="control.png"), \
+                mock.patch.object(imagehub, "_save_state",
+                                  return_value=None), \
+                mock.patch.object(imagehub, "ensure_comfy",
+                                  return_value=True), \
+                mock.patch.object(imagehub, "comfy_free",
+                                  side_effect=AssertionError("free called")), \
+                mock.patch.object(imagehub, "comfy_post",
+                                  side_effect=AssertionError("post called")), \
+                mock.patch.object(imagehub, "_apply_comfy_devices",
+                                  return_value=None), \
+                mock.patch.object(imagehub, "wf_qwen_cn",
+                                  return_value={"wf": True}), \
+                mock.patch.object(imagehub, "_submit_wait",
+                                  return_value=submit_result):
+            return imagehub._design_generate_impl(
+                "prompt", "b64", "canny", 0.5, 512, 512, 42)
+
+    def test_design_confirms_comfy_model_inside_lock_only_on_nonempty_success(self):
+        """设计路径确认必须在 _comfy_lock 内且仅成功且有图片时设置。"""
+        holder = []
+        seen_locked = []
+        result = self._run_design((True, ["out.png"], "", 1.2),
+                                  seen_locked, holder)
+        self.assertEqual(result, ("out.png", 1.2))
+        self.assertEqual(holder[-1]["confirmed_model"], "qwen")
+        self.assertEqual(seen_locked, [True])
+        self.assertFalse(imagehub._comfy_lock.locked())
+
+        # 成功但无图片：不得确认
+        holder = []
+        seen_locked = []
+        result = self._run_design((True, [], "", 1.2), seen_locked, holder)
+        self.assertEqual(result, (None, 1.2))
+        self.assertIsNone(holder[-1]["confirmed_model"])
+        self.assertEqual(seen_locked, [])
+        self.assertFalse(imagehub._comfy_lock.locked())
+
+        # 失败：抛错且不得确认，锁已释放
+        holder = []
+        seen_locked = []
+        with self.assertRaises(HTTPException):
+            self._run_design((False, [], "boom", 0.5), seen_locked, holder)
+        self.assertIsNone(holder[-1]["confirmed_model"])
+        self.assertEqual(seen_locked, [])
+        self.assertFalse(imagehub._comfy_lock.locked())
 
 
 if __name__ == "__main__":

@@ -3191,7 +3191,6 @@ def ensure_comfy(timeout=240):
             _comfy_state["confirmed_model"] = None
         else:
             return True
-    _comfy_state["model"] = None
     _comfy_state["confirmed_model"] = None
     logger.info("ComfyUI 未运行，正在启动 comfyui-h3.service ...")
     try:
@@ -8387,11 +8386,12 @@ def _design_generate_impl(prompt, control_b64, control_type, strength, w, h, see
         wf = wf_qwen_cn(name, control_type, strength, prompt, w, h,
                         seed if seed is not None else 42, mask_name)
         ok, imgs, err, dur = _submit_wait(wf, timeout=1800)
+        if ok and imgs:
+            _comfy_state["confirmed_model"] = "qwen"
     finally:
         _comfy_lock.release()
     if not ok:
         raise HTTPException(500, err)
-    _comfy_state["confirmed_model"] = "qwen"
     return (imgs[0] if imgs else None), dur
 
 
@@ -9667,91 +9667,13 @@ def _node_obs_from_targets(domain, targets, deadline=None, clock=None):
     }
 
 
-def _node_obs_tts(sched_targets, deadline=None, clock=None):
-    """TTS 观测：合并本地调度器 tts 目标与 tts_multi 网关快照。
-
-    本地与网关任一不可用即缺测；两者都可靠且都有活动时，Qwen 嵌套可能
-    造成同一请求双计数且无法可靠区分，按缺测跳过而不求和猜数；仅两者
-    都可靠为空才上报真实 0。
-    """
-    if not isinstance(sched_targets, dict):
-        return None
-    local_node = sched_targets.get("tts")
-    if local_node is None:
-        local_active = local_waiting = 0
-    else:
-        if not isinstance(local_node, dict):
-            raise ValueError("本地 TTS 快照不是对象")
-        local_active = _node_obs_nonneg_int(local_node.get("active"),
-                                            "tts.active")
-        local_waiting = _node_obs_nonneg_int(local_node.get("waiting"),
-                                             "tts.waiting")
-    local_loaded = ["qwen3-tts"] if _tts.get("state") == "ready" else []
-    gw_timeout = 2.0
-    if deadline is not None:
-        clock = clock or time.monotonic
-        remaining = deadline - clock()
-        if remaining <= 0:
-            return None
-        gw_timeout = min(gw_timeout, remaining)
-    q = _gateway_queue_snapshot(timeout=gw_timeout)
-    if q is None:
-        return None
-    if not isinstance(q, dict):
-        raise ValueError("TTS 网关快照不是对象")
-    targets = q.get("targets")
-    if not isinstance(targets, dict):
-        raise ValueError("TTS 网关快照缺少 targets")
-    gw_active = 0
-    gw_waiting = 0
-    for target, node in targets.items():
-        if not isinstance(target, str):
-            raise ValueError("TTS 目标名不是字符串")
-        if not isinstance(node, dict):
-            raise ValueError("TTS 目标快照不是对象")
-        gw_active += _node_obs_nonneg_int(node.get("active"),
-                                          target + ".active")
-        gw_waiting += _node_obs_nonneg_int(node.get("waiting"),
-                                           target + ".waiting")
-    hot = q.get("hot")
-    if hot is None or hot == "":
-        gw_loaded = []
-    elif isinstance(hot, str):
-        gw_loaded = [hot]
-    else:
-        raise ValueError("TTS hot 字段类型错误")
-    local_busy = (local_active + local_waiting) > 0
-    gw_busy = (gw_active + gw_waiting) > 0
-    if local_busy and gw_busy:
-        return None
-    if local_busy:
-        active, waiting = local_active, local_waiting
-    elif gw_busy:
-        active, waiting = gw_active, gw_waiting
-    else:
-        active, waiting = 0, 0
-    with _TTS_LEASE_CV:
-        lease_id = _TTS_LEASE.get("id") or ""
-        epoch = _TTS_LEASE.get("epoch") or 0
-    if not isinstance(lease_id, str):
-        raise ValueError("TTS lease_id 类型错误")
-    epoch = _node_obs_nonneg_int(epoch, "TTS.epoch")
-    return {
-        "domain": "TTS",
-        "lease_id": lease_id,
-        "epoch": epoch,
-        "active_jobs": active,
-        "queue_depth": waiting,
-        "loaded_models": sorted(set(local_loaded + gw_loaded)),
-        "gpu_usage": {},
-    }
-
-
 def _node_domain_observation(deadline=None, clock=None):
-    """仅返回有可靠来源的域观测（P0a：IMG/VID 调度快照、TTS 本地+网关）。
+    """仅返回有可靠来源的域观测（P0a：仅 IMG/VID 调度快照）。
 
-    ASR/OCR/PADDLEOCR 暂无可靠字段，保持缺测不返回、不伪造 0；单域采集
-    或解析异常仅跳过该域。本函数只读，不改变队列/模型/租约/路由。
+    TTS 与 ASR/OCR/PADDLEOCR 暂无可靠完整来源（TTS 异步 synth/design/
+    clone、租约等待、load/preload、网关 loading 与双路径去重待 P0b 统一
+    适配器），本轮全部保持缺测，不读网关、不发 TTS 心跳、不伪造 0；
+    单域采集或解析异常仅跳过该域。本函数只读，不改变队列/模型/租约/路由。
     """
     clock = clock or time.monotonic
     out = []
@@ -9772,16 +9694,8 @@ def _node_domain_observation(deadline=None, clock=None):
                     f"{str(e)[:120]}")
     elif sched_error is not None:
         _cluster_hb_warn(
-            f"节点域观测跳过 IMG/VID/TTS: {type(sched_error).__name__}: "
+            f"节点域观测跳过 IMG/VID: {type(sched_error).__name__}: "
             f"{str(sched_error)[:120]}")
-    if sched_targets is not None:
-        try:
-            tts = _node_obs_tts(sched_targets, deadline=deadline, clock=clock)
-            if tts is not None:
-                out.append(tts)
-        except Exception as e:
-            _cluster_hb_warn(
-                f"节点域观测跳过 TTS: {type(e).__name__}: {str(e)[:120]}")
     return out
 
 
