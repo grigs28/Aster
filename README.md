@@ -3,7 +3,7 @@
 > Aster：中心调度 + 多机 Agent + IMG/VID/TTS/ASR/OCR/PADDLEOCR 各域的统一内容平台（原 ImageHub）；域数量不固定。
 > 支持两条执行后端：**直连 diffusers 服务**（推荐）或 **ComfyUI**；ImageHub 负责后端切换、模型驻留调度、并发排队、历史记录与鉴权。
 
-![version](https://img.shields.io/badge/version-0.39.70-blue)
+![version](https://img.shields.io/badge/version-0.39.71-blue)
 
 ## 访问入口（2026-12-11 起）
 
@@ -732,6 +732,8 @@ curl -H "X-Api-Key: ih-..." -X POST http://<IP>:5576/api/speak \
 | TTS 请求时图像已加载 | 停直连服务 / ComfyUI 后再加载 TTS |
 | 图像与 TTS 同时请求 | 按到达顺序 FIFO 排队，不共存 |
 | 空闲 | 不自动卸载 |
+
+> **P1 租约 TTL 修复（2026-12-15，0.39.71，本地实现，待 push/部署）**：过期 active 只转 `unknown` 并持久化，重启后继续占卡，不再自动 release/回填；同域不得复用已过期租约或在旧 unknown 未解除时另发新租约。旧 `free_gpus`、卡池槽位与部署闸门同步按 unknown 阻断；显式节点 release 或管理员人工强制 release 才能解除，renew 不得复活。grant/release/到期/续期先写库再发布内存状态。本项不代表卸载确认或 P1 全部完成。
 
 > **P1 Qwen TTS 双重准入修复（2026-12-15，0.39.70，已合并 main `82a68a5` 并部署 50/70/71）**：tts_multi 仅在实际入队回调携带节点令牌、独立 `TTS_GATEWAY_KEY` 与 dispatch 标记；BFF 要求 node 角色、回环来源并校验全部凭据，中心和 Agent 剥离伪造头；快速路径只跳重复 `_admit`，仍保留租约与 begin/end。Agent 0.7.3 已离线签名、验签并发布，70/71 实际运行版本与哈希一致。生产 CLI 三次空闲采样、滚动重启、release 与 OCR 临时规则清理均通过；恢复后公开接口正常，OCR/PADDLEOCR serving/waiting=0。完整 pytest 654 passed、10 个既有失败，未增加；本项不代表 P1 全部完成。
 

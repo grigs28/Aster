@@ -60,7 +60,7 @@ from starlette.concurrency import run_in_threadpool
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.39.70"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.39.71"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-15"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -6539,21 +6539,23 @@ def _cluster_ensure():
                 active_jobs INTEGER, queue_depth INTEGER,
                 loaded TEXT, gpu_usage TEXT, updated DOUBLE PRECISION,
                 PRIMARY KEY(server_id, domain))""")
+            # 过期只转 unknown，绝不转 released；重启后仍须恢复原卡占用。
+            conn.execute(
+                "UPDATE cluster_leases SET state='unknown', updated=? "
+                "WHERE state='active' AND expires_at > 0 AND expires_at <= ?",
+                (now, now))
             conn.commit()
-            # epoch 下限用聚合查询：released / active-but-expired 也贡献该
+            # epoch 下限用聚合查询：released / unknown / active 都贡献该
             # server 的最大 epoch，且不随租约历史增长而读取全表。
             epoch_rows = conn.execute(
                 "SELECT server_id, MAX(epoch) FROM cluster_leases "
                 "GROUP BY server_id").fetchall()
-            # 只有 active 且未过期的记录需要装回活动表：过期 active 行仍只贡献
-            # 上面的 epoch，不删除也不回写 released。SQL 侧过滤可避免每次重启
-            # 反复读取历史 active 过期行；expires_at=0/NULL 表示无 TTL，仍恢复。
+            # active 与 unknown 都装回活动账本：unknown 不是空闲，必须等待
+            # 节点显式 release（带 lease_id/epoch）后才允许回填。
             rows = conn.execute(
                 "SELECT lease_id,server_id,domain,gpus,workers,mem_budget_mb,"
                 "epoch,state,expires_at,created FROM cluster_leases "
-                "WHERE state='active' AND "
-                "(expires_at IS NULL OR expires_at = 0 OR expires_at > ?)",
-                (now,)).fetchall()
+                "WHERE state='active' OR state='unknown'").fetchall()
         finally:
             conn.close()
         for sid, max_epoch in epoch_rows:
@@ -6561,8 +6563,6 @@ def _cluster_ensure():
                                       int(max_epoch or 0))
         for r in rows:
             lid, sid, dom, gpus, workers, mem, epoch, state, exp, created = r
-            if exp and float(exp) <= now:
-                continue
             try:
                 gset = {int(g) for g in json.loads(gpus or "[]")}
             except Exception:
@@ -6583,7 +6583,8 @@ def _cluster_free_gpus(server_id, need=None):
     managed = set(_cluster_managed(server_id))
     busy = set()
     for l in _cluster_leases.values():
-        if l["server_id"] == server_id and l["state"] == "active":
+        if (l["server_id"] == server_id
+                and l["state"] in ("active", "unknown", "draining", "expired")):
             busy |= l["gpus"]
     free = managed - busy
     if need is not None:
@@ -6775,10 +6776,10 @@ def _cluster_slot_view(server_id, agent_status, leases):
     nonactive_gpus = set()
     expired_gpus = set()
     for l in rel_leases:
-        expired = (l["state"] == "active"
-                   and l["expires_at"] > 0
-                   and l["expires_at"] <= now)
-        if l["state"] == "active":
+        occupied = l["state"] in ("active", "unknown", "draining", "expired")
+        expired = occupied and (l["state"] != "active" or (
+            l["expires_at"] > 0 and l["expires_at"] <= now))
+        if occupied:
             for g in l["gpus"]:
                 active_by_gpu.setdefault(g, []).append(l)
                 if expired:
@@ -6992,19 +6993,34 @@ def _cluster_grant(server_id, domain, gpus, workers, mem, ttl_s):
          "mem_budget_mb": int(mem or 0), "epoch": _cluster_epoch[server_id],
          "state": "active", "expires_at": (now + ttl_s) if ttl_s else 0.0,
          "created": now}
-    _cluster_leases[lid] = l
     _cluster_write_lease(l)
+    _cluster_leases[lid] = l
     return l
+
+
+def _cluster_expire_locked(l, now=None):
+    """过期 active 转 unknown；数据库成功后才发布内存状态。"""
+    now = time.time() if now is None else float(now)
+    if not (l["state"] == "active" and l["expires_at"]
+            and l["expires_at"] <= now):
+        return False
+    updated = dict(l)
+    updated["state"] = "unknown"
+    _cluster_write_lease(updated)
+    l["state"] = "unknown"
+    return True
 
 
 def _cluster_release_locked(lease_id, epoch=None):
     l = _cluster_leases.get(lease_id)
-    if not l or l["state"] != "active":
+    if not l or l["state"] not in ("active", "unknown"):
         return False
     if epoch is not None and int(epoch) != l["epoch"]:
         return False
+    updated = dict(l)
+    updated["state"] = "released"
+    _cluster_write_lease(updated)
     l["state"] = "released"
-    _cluster_write_lease(l)
     return True
 
 
@@ -7061,17 +7077,21 @@ def _cluster_lease_history_cleanup_once(now=None):
         conn.close()
 
 
+def _cluster_sweep_once(now=None):
+    """执行一轮 TTL 与 waiter 对账；过期只转 unknown，不产生空闲卡。"""
+    now = time.time() if now is None else float(now)
+    with _cluster_cv:
+        for l in list(_cluster_leases.values()):
+            _cluster_expire_locked(l, now)
+        _cluster_dispatch_waiters_locked()
+
+
 def _cluster_sweep_loop():
     next_history = time.time() + 55  # 启动后至少 60s（首次 5s tick 后）
     while True:
         time.sleep(5)
         try:
-            with _cluster_cv:
-                now = time.time()
-                for l in list(_cluster_leases.values()):
-                    if l["state"] == "active" and l["expires_at"] and l["expires_at"] <= now:
-                        _cluster_release_locked(l["lease_id"])
-                _cluster_dispatch_waiters_locked()
+            _cluster_sweep_once()
             # 历史清理不持有租约锁，不阻塞授予/释放；失败留到次日重试。
             now = time.time()
             if now >= next_history:
@@ -7093,6 +7113,17 @@ def _cluster_acquire(server_id, domain, gpus, workers, mem, ttl_s, wait_s):
         raise ValueError(f"gpus 必须属于受管卡 {sorted(managed)}")
     with _cluster_cv:
         _cluster_ensure()
+        # 先处理同域过期/未知租约，避免 sweeper 间隙复用，或在旧租约
+        # 未确认释放时从另一张卡给同域另发新租约。
+        now = time.time()
+        for l in _cluster_leases.values():
+            if l["server_id"] != server_id or l["domain"] != domain:
+                continue
+            _cluster_expire_locked(l, now)
+        if any(l["server_id"] == server_id and l["domain"] == domain
+               and l["state"] in ("unknown", "draining", "expired")
+               for l in _cluster_leases.values()):
+            raise ValueError("同域存在未确认释放的租约")
         # 同域已有活动租约：子集直接复用，超集尝试扩容
         for l in _cluster_leases.values():
             if (l["server_id"] == server_id and l["domain"] == domain
@@ -7181,7 +7212,9 @@ def api_cluster_release(req: dict, request: Request):
     with _cluster_cv:
         _cluster_ensure()
         l = _cluster_leases.get(lid)
-        if not l or l["state"] != "active" or not _cluster_server_ok(l["server_id"]):
+        # 管理员的显式 release 兼作退役/禁用服务器的人工强制恢复入口；
+        # 不再要求服务器仍启用，否则 unknown 会失去清理路径。
+        if not l or l["state"] not in ("active", "unknown"):
             raise HTTPException(404, "租约不存在或已释放")
         if l["domain"] != dom:
             raise HTTPException(403, "domain 与租约不匹配")
@@ -7212,9 +7245,13 @@ def api_cluster_renew(req: dict, request: Request):
             raise HTTPException(403, "domain 与租约不匹配")
         if int(epoch) != int(l["epoch"]):
             raise HTTPException(409, "epoch 不匹配")
+        if _cluster_expire_locked(l):
+            raise HTTPException(404, "租约已过期，等待确认释放")
         ttl = int(req.get("ttl_s") or 300)
-        l["expires_at"] = (time.time() + ttl) if ttl else 0.0
-        _cluster_write_lease(l)
+        updated = dict(l)
+        updated["expires_at"] = (time.time() + ttl) if ttl else 0.0
+        _cluster_write_lease(updated)
+        l["expires_at"] = updated["expires_at"]
     return {"ok": True, "expires_at": l["expires_at"]}
 
 
@@ -7242,16 +7279,19 @@ def api_cluster_lease_acquire(req: dict, request: Request):
             "workers": l["workers"], "expires_at": l["expires_at"]}
 
 
-def _node_lease_owned(lid, epoch, dom, sid):
+def _node_lease_owned(lid, epoch, dom, sid, allow_unknown=False):
     with _cluster_cv:
         _cluster_ensure()
         l = _cluster_leases.get(lid)
-        if not l or l["state"] != "active" or l["server_id"] != sid:
+        states = ("active", "unknown") if allow_unknown else ("active",)
+        if not l or l["state"] not in states or l["server_id"] != sid:
             raise HTTPException(404, "租约不存在或已释放")
         if l["domain"] != dom:
             raise HTTPException(403, "domain 与租约不匹配")
         if int(epoch) != int(l["epoch"]):
             raise HTTPException(409, "epoch 不匹配")
+        if l["state"] == "active" and _cluster_expire_locked(l) and not allow_unknown:
+            raise HTTPException(404, "租约已过期，等待确认释放")
         return l
 
 
@@ -7263,7 +7303,7 @@ def api_cluster_lease_release(req: dict, request: Request):
     epoch = req.get("epoch")
     if epoch is None:
         raise HTTPException(400, "epoch 必须提供")
-    l = _node_lease_owned(lid, int(epoch), dom, sid)
+    l = _node_lease_owned(lid, int(epoch), dom, sid, allow_unknown=True)
     with _cluster_cv:
         ok = _cluster_release_locked(l["lease_id"], int(epoch))
         if ok:
@@ -7281,9 +7321,15 @@ def api_cluster_lease_renew(req: dict, request: Request):
         raise HTTPException(400, "epoch 必须提供")
     l = _node_lease_owned(lid, int(epoch), dom, sid)
     with _cluster_cv:
+        # 所有权检查与写入之间可能经过 sweeper；必须在同一锁内复核，
+        # 不得对已经 unknown 的租约返回续租成功。
+        if l["state"] != "active" or _cluster_expire_locked(l):
+            raise HTTPException(404, "租约不存在或已过期")
         ttl = int(req.get("ttl_s") or 900)
-        l["expires_at"] = (time.time() + ttl) if ttl else 0.0
-        _cluster_write_lease(l)
+        updated = dict(l)
+        updated["expires_at"] = (time.time() + ttl) if ttl else 0.0
+        _cluster_write_lease(updated)
+        l["expires_at"] = updated["expires_at"]
     return {"ok": True, "expires_at": l["expires_at"]}
 
 
@@ -7668,7 +7714,10 @@ def api_cluster_status(request: Request):
 
     # 旧字段保持原口径与结构：local、账本中任意状态租约 server_id、租约 waiter server_id
     active_by_sid = {}
+    occupied_by_sid = {}
     for l in snap["leases"]:
+        if l["state"] in ("active", "unknown", "draining", "expired"):
+            occupied_by_sid.setdefault(l["server_id"], []).append(l)
         if l["state"] != "active":
             continue
         active_by_sid.setdefault(l["server_id"], []).append(l)
@@ -7680,7 +7729,7 @@ def api_cluster_status(request: Request):
     for sid in list(sids):
         managed = _cluster_managed(sid)
         busy = set()
-        for l in active_by_sid.get(sid, []):
+        for l in occupied_by_sid.get(sid, []):
             busy.update(l["gpus"])
         servers[sid] = {
             "managed_gpus": managed,
@@ -7691,7 +7740,7 @@ def api_cluster_status(request: Request):
         if sid not in servers:
             managed = _cluster_managed(sid)
             busy = set()
-            for l in rows:
+            for l in occupied_by_sid.get(sid, []):
                 busy.update(l["gpus"])
             servers[sid] = {
                 "managed_gpus": managed,
@@ -7709,7 +7758,7 @@ def api_cluster_status(request: Request):
         if sid not in servers:
             managed = _cluster_managed(sid)
             busy = set()
-            for l in active_by_sid.get(sid, []):
+            for l in occupied_by_sid.get(sid, []):
                 busy.update(l["gpus"])
             servers[sid] = {
                 "managed_gpus": managed,
@@ -7914,6 +7963,12 @@ def _deploy_gate_evaluate(server_time, active_forwards, leases, waiting,
         if isinstance(l, dict) and l.get("state") == "active")
     if active_leases:
         _deploy_gate_add_reason(reasons, f"active_leases={active_leases}")
+    unresolved_leases = sum(
+        1 for l in leases_list
+        if isinstance(l, dict) and l.get("state") not in ("active", "released"))
+    if unresolved_leases:
+        _deploy_gate_add_reason(
+            reasons, f"unresolved_leases={unresolved_leases}")
 
     waiting_list = waiting if isinstance(waiting, list) else []
     if not isinstance(waiting, list):
@@ -8004,6 +8059,7 @@ def _deploy_gate_evaluate(server_time, active_forwards, leases, waiting,
         "idle": not reasons,
         "reasons": reasons,
         "active_leases": active_leases,
+        "unresolved_leases": unresolved_leases,
         "waiting": waiting_count,
         "servers": servers_summary,
         "domains": _deploy_gate_domains_summary(heartbeat_domains),
@@ -8064,6 +8120,7 @@ def api_cluster_deploy_gate_status(request: Request):
         "server_time": server_time,
         "active_forwards": active_forwards,
         "active_leases": result["active_leases"],
+        "unresolved_leases": result["unresolved_leases"],
         "waiting": result["waiting"],
         "servers": result["servers"],
         "domains": result["domains"],
@@ -11368,8 +11425,8 @@ def _tts_gateway_dispatched(request):
 def _tts_generation(call, weight=1, gateway_dispatched=False):
     """TTS 生成统一入口：pending 只统计“还在等待”的请求。
 
-    可信 tts_multi 代理已在网关 queue_sched 入队并持有租约，回调 BFF 时
-    不再二次 `_admit`/`_tts_lease_acquire`，但仍保留 begin/end 资源生命周期。
+    可信 tts_multi 代理已在网关 queue_sched 入队，回调 BFF 时不再重复
+    `_admit`；中心租约仍由本函数 acquire/put，并保留 begin/end 生命周期。
     """
     with _cond:
         _tts["pending"] += 1

@@ -1,5 +1,13 @@
 ImageHub
 
+2026-12-15  v0.39.71 P1 租约 TTL 不得自动回填（本地实现，待 push/部署）：
+- `_cluster_sweep_once()` 将过期 active 租约转为 `unknown` 并持久化，不再调用 release，也不把原 GPU 放回空闲池；中心重启先把数据库中过期 active 原子转 unknown，并恢复 active/unknown，避免丢失占卡事实。
+- `_cluster_free_gpus()` 与旧 `/api/cluster/status` 的 `free_gpus` 都将 active/unknown/draining/expired 视为占卡；同域存在未确认释放租约时拒绝新申请，即使申请另一张空卡也不另发租约；已过期 active 在 acquire/renew 入口先转 unknown，禁止 sweeper 间隙复用或续期。
+- 卡池槽位对 unknown/draining/expired 保留 holder/lease_id 并显示 unknown；显式节点 release（lease_id/epoch）或管理员人工强制 release 可解除 unknown，管理员释放不再要求服务器仍启用；renew 仍只允许 active，且所有权检查后持锁复核状态，不能复活 unknown。
+- grant/release/到期/续期均先成功写库再发布内存 mutation，写库失败不留下客户端无凭据的 active、假 released/unknown 或旧 expiry 被覆盖。
+- 部署闸门新增 `unresolved_leases`：unknown 等非 active/released 状态阻止 `idle=true`，`active_leases` 口径保持不变。
+- 新增/更新 `tests/test_cluster_leases.py`、`tests/test_cluster_observability.py`、`tests/test_deploy_idle_gate.py`；相关 163 passed、8 subtests passed；完整 pytest 669 passed、10 个既有失败，失败集合未增加。本项只修 TTL 与账本恢复，不实现模型卸载确认、域空闲宽限或 IMG/VID/ASR 租约接入，不代表 P1 全部完成。
+
 2026-12-15  v0.39.70 P1 Qwen TTS 双重准入修复已合并 main 并部署 50/70/71：
 - main 快进至 `82a68a5`；三机 `/api/status` 或部署文件版本均为 0.39.70、BFF 服务 active，app.py SHA-256 均为 `308a85c28decb92ddda844fde7b6712990b3f1352036076cc74412d163397030`。
 - 70/71 实际运行 `/opt/Aster/agent/agent.py`，Agent 均为 0.7.3、服务 active，SHA-256 均为 `a6c44e0d3331aea6e1466a68e361144f94921536c1d369c2249b2aa484f504b5`；中心 `/opt/Aster/agent.py`、`agent-release.json`、`agent-services.json` 已发布，离线签名与中心公钥验签通过。

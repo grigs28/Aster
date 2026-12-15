@@ -153,6 +153,19 @@ class ClusterObservabilityTests(_TempDBTestCase):
         self.assertEqual(d["servers"]["srv-a"]["leases"][0]["lease_id"],
                          "lease-a")
 
+    def test_unknown_lease_is_not_listed_as_free_gpu(self):
+        self._set_servers(self._server("srv-a"))
+        self._lease("lease-unknown", "srv-a", "TTS", [0], state="unknown",
+                    expires_at=time.time() - 1)
+        with mock.patch.object(imagehub, "_require_admin", return_value=None), \
+                mock.patch.object(imagehub, "_cluster_managed",
+                                  side_effect=lambda sid: [0, 1]):
+            r = TestClient(imagehub.app).get("/api/cluster/status")
+        self.assertEqual(r.status_code, 200, r.text)
+        d = r.json()["servers"]["srv-a"]
+        self.assertEqual(d["free_gpus"], [1])
+        self.assertEqual(d["leases"], [])
+
     def test_guard_released_lease_server_still_listed_legacy(self):
         """保护用例：旧口径 servers 键包含账本中任何状态租约的 server_id。"""
         self._set_servers(self._server("srv-old"))

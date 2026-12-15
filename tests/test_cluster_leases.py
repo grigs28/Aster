@@ -181,11 +181,11 @@ class ClusterLeaseExpandTests(_TempDBTestCase):
 
 
 class ClusterEpochRestoreTests(_TempDBTestCase):
-    """epoch 必须从全部历史租约恢复最大值，但不复活历史租约。
+    """epoch 从全部历史恢复最大值，active/unknown 继续装回账本。
 
     使用真实 ``db()`` / ``_cluster_ensure`` 和独立临时 SQLite；仅 mock GPU
-    探测并禁止 sweeper 线程运行。released / expired 记录只贡献 epoch，
-    active 且未过期记录仍按原逻辑恢复；每个 server_id 独立。
+    探测并禁止 sweeper 线程运行。released 记录只贡献 epoch；过期 active 在
+    恢复前持久化转为 unknown，active 且未过期记录保持 active；每个 server_id 独立。
     """
 
     def setUp(self):
@@ -237,13 +237,27 @@ class ClusterEpochRestoreTests(_TempDBTestCase):
         self.assertEqual(imagehub._cluster_epoch.get("srv-hist"), 7)
         self.assertEqual(imagehub._cluster_leases, {})
 
-    def test_expired_active_epoch_restored_without_revival(self):
-        """active 但已过期 epoch=9 只贡献 epoch，不复活为活动租约。"""
+    def test_expired_active_epoch_restored_as_unknown(self):
+        """active 但已过期 epoch=9 必须恢复为 unknown，继续阻断原 GPU。"""
         self._insert_lease("lease-exp", "srv-hist", 9, "active", gpus=(1,),
                            expires_at=time.time() - 30)
         imagehub._cluster_ensure()
         self.assertEqual(imagehub._cluster_epoch.get("srv-hist"), 9)
-        self.assertEqual(imagehub._cluster_leases, {})
+        lease = imagehub._cluster_leases.get("lease-exp")
+        self.assertIsNotNone(lease)
+        self.assertEqual(lease["state"], "unknown")
+        self.assertEqual(lease["gpus"], {1})
+        self.assertNotIn(1, imagehub._cluster_free_gpus("srv-hist"))
+
+    def test_unknown_lease_restored_without_revival(self):
+        """已持久化 unknown 在重启后不得消失或复活为 active。"""
+        self._insert_lease("lease-unknown", "srv-hist", 10, "unknown",
+                           gpus=(2,), expires_at=time.time() - 30)
+        imagehub._cluster_ensure()
+        lease = imagehub._cluster_leases.get("lease-unknown")
+        self.assertIsNotNone(lease)
+        self.assertEqual(lease["state"], "unknown")
+        self.assertNotIn(2, imagehub._cluster_free_gpus("srv-hist"))
 
     def test_live_active_epoch_restored_with_lease(self):
         """active 且未过期记录同时恢复 epoch 与活动租约。"""
@@ -276,6 +290,10 @@ class ClusterEpochRestoreTests(_TempDBTestCase):
         self._insert_lease("lease-exp", "srv-hist", 9, "active", gpus=(1,),
                            expires_at=time.time() - 30)
         imagehub._cluster_ensure()
+        old = imagehub._cluster_leases["lease-exp"]
+        self.assertEqual(old["state"], "unknown")
+        # 未确认的旧租约不能绕过；显式 release 后才允许同域新授予。
+        self.assertTrue(imagehub._cluster_release_locked("lease-exp", 9))
         lease = imagehub._cluster_acquire("srv-hist", "IMG", [2], 1, 0, 0, 0)
         self.assertEqual(lease["epoch"], 10)
 
@@ -289,7 +307,7 @@ class ClusterEpochRestoreTests(_TempDBTestCase):
 
 
 class ClusterRestoreQueryContractTests(_TempDBTestCase):
-    """0.39.56：恢复查询必须是有界的「聚合 + active」两条。
+    """P1：恢复包含有界聚合、过期状态 UPDATE 与 active/unknown 查询。
 
     契约测试通过真实 SQLite 连接代理记录 SQL，不替换查询结果；行为正确性
     仍由 ``ClusterEpochRestoreTests`` 的真实读写覆盖。
@@ -334,18 +352,12 @@ class ClusterRestoreQueryContractTests(_TempDBTestCase):
         self.assertTrue(
             active,
             f"缺少 state='active' 的活动租约查询: {lease_selects}")
-        # 0.39.58：active 恢复查询必须在 SQL 侧排除已过期行，避免每次重启
-        # 反复读取历史 active 过期记录；同时保留无 TTL（0/NULL）的合法租约。
-        for sql in active:
-            self.assertRegex(
-                sql, r"expires_at\s+IS\s+NULL",
-                f"active 查询缺少 expires_at IS NULL: {sql}")
-            self.assertRegex(
-                sql, r"expires_at\s*=\s*0",
-                f"active 查询缺少 expires_at = 0: {sql}")
-            self.assertRegex(
-                sql, r"expires_at\s*>\s*\?",
-                f"active 查询缺少 expires_at > ? 未过期过滤: {sql}")
+        # P1：过期 active 在恢复前原子转 unknown；active/unknown 都恢复并占卡，
+        # released 历史仍只参与上面的 MAX(epoch) 聚合。
+        self.assertTrue(
+            any(re.search(r"state\s*=\s*'unknown'", sql, re.I)
+                for sql in lease_selects),
+            f"恢复查询缺少 state='unknown': {lease_selects}")
         for sql in lease_selects:
             if re.search(r"state\s*=\s*'active'", sql, re.I):
                 continue
@@ -544,6 +556,172 @@ class ClusterDrainTests(_TempDBTestCase):
         active = [l for l in imagehub._cluster_leases.values()
                   if l["server_id"] == "srv-drain" and l["state"] == "active"]
         self.assertEqual(len(active), 1)
+
+
+class ClusterLeaseExpiryTests(_TempDBTestCase):
+    """P1：TTL 到期只转 unknown；卸载确认前的显式 release 之外不得回填。"""
+
+    def setUp(self):
+        super().setUp()
+        imagehub._cluster_ready = True
+        self._p_managed = mock.patch.object(
+            imagehub, "_cluster_managed", return_value=[0, 1])
+        self._p_write = mock.patch.object(
+            imagehub, "_cluster_write_lease", return_value=None)
+        self._p_servers = mock.patch.dict(
+            imagehub._settings, {"servers": []}, clear=False)
+        self._p_managed.start()
+        self._p_write.start()
+        self._p_servers.start()
+
+    def tearDown(self):
+        self._p_servers.stop()
+        self._p_write.stop()
+        self._p_managed.stop()
+        super().tearDown()
+
+    def _expired_lease(self, domain="TTS"):
+        lease = imagehub._cluster_grant("srv-exp", domain, {0}, 1, 0, 60)
+        lease["expires_at"] = time.time() - 1
+        return lease
+
+    def _waiter(self, domain="VID"):
+        waiter = {"id": "req-expiry-test", "server_id": "srv-exp",
+                  "domain": domain, "gpus": {0}, "workers": 1, "mem": 0,
+                  "enqueued_at": time.time(), "lease": None, "ttl_s": 60}
+        imagehub._cluster_waiters.append(waiter)
+        return waiter
+
+    def test_ttl_expiry_marks_unknown_and_does_not_backfill(self):
+        lease = self._expired_lease()
+        waiter = self._waiter()
+        with mock.patch.object(imagehub, "_cluster_release_locked",
+                               wraps=imagehub._cluster_release_locked) as release:
+            imagehub._cluster_sweep_once()
+        release.assert_not_called()
+        self.assertEqual(lease["state"], "unknown")
+        self.assertIsNone(waiter["lease"])
+        self.assertIn(waiter, imagehub._cluster_waiters)
+        self.assertEqual(imagehub._cluster_free_gpus("srv-exp"), [1])
+
+    def test_unknown_slot_retains_holder_and_is_not_free(self):
+        lease = self._expired_lease()
+        lease["state"] = "unknown"
+        slots = imagehub._cluster_slot_view(
+            "srv-exp", {"online": True, "gpus": [0, 1]}, [lease])
+        self.assertEqual(slots[0]["state"], "unknown")
+        self.assertEqual(slots[0]["holder"], "TTS")
+        self.assertEqual(slots[0]["lease_id"], lease["lease_id"])
+        self.assertEqual(slots[1]["state"], "free")
+
+    def test_unknown_same_domain_cannot_acquire_other_gpu(self):
+        lease = self._expired_lease()
+        lease["state"] = "unknown"
+        with self.assertRaises(ValueError):
+            imagehub._cluster_acquire("srv-exp", "TTS", [1], 1, 0, 60, 0)
+        self.assertEqual(imagehub._cluster_leases, {lease["lease_id"]: lease})
+        self.assertEqual(lease["state"], "unknown")
+
+    def test_expired_active_cannot_be_reused_before_sweeper(self):
+        lease = self._expired_lease()
+        with self.assertRaises(ValueError):
+            imagehub._cluster_acquire("srv-exp", "TTS", [0], 1, 0, 60, 0)
+        self.assertEqual(lease["state"], "unknown")
+        self.assertNotIn(0, imagehub._cluster_free_gpus("srv-exp"))
+
+    def test_expired_active_renew_is_rejected(self):
+        lease = self._expired_lease()
+        body = {"lease_id": lease["lease_id"], "domain": "TTS",
+                "epoch": lease["epoch"], "ttl_s": 900}
+        with mock.patch.object(imagehub, "_node_lease_auth",
+                               return_value="srv-exp"):
+            with self.assertRaises(HTTPException) as cm:
+                imagehub.api_cluster_lease_renew(body, None)
+        self.assertEqual(cm.exception.status_code, 404)
+        self.assertEqual(lease["state"], "unknown")
+
+    def test_renew_rechecks_state_after_owner_lookup(self):
+        lease = imagehub._cluster_grant("srv-exp", "TTS", {0}, 1, 0, 60)
+        original = imagehub._node_lease_owned
+
+        def expire_after_lookup(*args, **kwargs):
+            found = original(*args, **kwargs)
+            found["state"] = "unknown"
+            return found
+
+        body = {"lease_id": lease["lease_id"], "domain": "TTS",
+                "epoch": lease["epoch"], "ttl_s": 900}
+        with mock.patch.object(imagehub, "_node_lease_auth",
+                               return_value="srv-exp"), \
+                mock.patch.object(imagehub, "_node_lease_owned",
+                                  side_effect=expire_after_lookup):
+            with self.assertRaises(HTTPException) as cm:
+                imagehub.api_cluster_lease_renew(body, None)
+        self.assertEqual(cm.exception.status_code, 404)
+        self.assertEqual(lease["state"], "unknown")
+
+    def test_admin_can_force_release_unknown_after_server_disabled(self):
+        lease = self._expired_lease()
+        lease["state"] = "unknown"
+        imagehub._settings["servers"] = [
+            {"id": "srv-exp", "enabled": False, "drain": False}]
+        with mock.patch.object(imagehub, "_require_admin", return_value=None):
+            result = imagehub.api_cluster_release(
+                {"lease_id": lease["lease_id"], "domain": "TTS",
+                 "epoch": lease["epoch"]}, None)
+        self.assertTrue(result["ok"])
+        self.assertEqual(lease["state"], "released")
+
+    def test_grant_write_failure_does_not_publish_active_lease(self):
+        imagehub._cluster_write_lease.side_effect = RuntimeError("db down")
+        with self.assertRaises(RuntimeError):
+            imagehub._cluster_grant("srv-exp", "TTS", {0}, 1, 0, 60)
+        self.assertEqual(imagehub._cluster_leases, {})
+
+    def test_expiry_write_failure_does_not_publish_unknown(self):
+        lease = self._expired_lease()
+        imagehub._cluster_write_lease.side_effect = RuntimeError("db down")
+        with self.assertRaises(RuntimeError):
+            imagehub._cluster_sweep_once()
+        self.assertEqual(lease["state"], "active")
+
+    def test_release_write_failure_does_not_publish_released(self):
+        lease = self._expired_lease()
+        imagehub._cluster_write_lease.side_effect = RuntimeError("db down")
+        with self.assertRaises(RuntimeError):
+            imagehub._cluster_release_locked(lease["lease_id"], lease["epoch"])
+        self.assertEqual(lease["state"], "active")
+
+    def test_renew_write_failure_preserves_old_expiry(self):
+        lease = imagehub._cluster_grant("srv-exp", "TTS", {0}, 1, 0, 60)
+        old_expiry = lease["expires_at"]
+        imagehub._cluster_write_lease.side_effect = RuntimeError("db down")
+        with mock.patch.object(imagehub, "_node_lease_auth",
+                               return_value="srv-exp"):
+            with self.assertRaises(RuntimeError):
+                imagehub.api_cluster_lease_renew(
+                    {"lease_id": lease["lease_id"], "domain": "TTS",
+                     "epoch": lease["epoch"], "ttl_s": 900}, None)
+        self.assertEqual(lease["expires_at"], old_expiry)
+        self.assertEqual(lease["state"], "active")
+
+    def test_unknown_renew_rejected_but_explicit_release_backfills(self):
+        lease = self._expired_lease()
+        lease["state"] = "unknown"
+        waiter = self._waiter()
+        body = {"lease_id": lease["lease_id"], "domain": "TTS",
+                "epoch": lease["epoch"], "ttl_s": 900}
+        with mock.patch.object(imagehub, "_node_lease_auth",
+                               return_value="srv-exp"):
+            with self.assertRaises(HTTPException) as cm:
+                imagehub.api_cluster_lease_renew(body, None)
+            self.assertEqual(cm.exception.status_code, 404)
+            self.assertEqual(lease["state"], "unknown")
+            result = imagehub.api_cluster_lease_release(body, None)
+        self.assertTrue(result["ok"])
+        self.assertEqual(lease["state"], "released")
+        self.assertIsNotNone(waiter["lease"])
+        self.assertEqual(waiter["lease"]["gpus"], {0})
 
 
 if __name__ == "__main__":

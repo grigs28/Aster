@@ -334,6 +334,19 @@ class DeployGateCenterStateTests(_IdleGateTestCase):
         self._assert_has_reason(self, d, "active_leases=")
         self.assertEqual(d["active_leases"], 1)
 
+    def test_unknown_lease_blocks_without_counting_as_active(self):
+        imagehub._cluster_leases["l-unknown"] = {
+            "lease_id": "l-unknown", "server_id": "srv-a", "domain": "TTS",
+            "gpus": {0}, "workers": 1, "mem_budget_mb": 0, "epoch": 3,
+            "state": "unknown", "expires_at": time.time() - 1,
+            "created": time.time(),
+        }
+        d = self._json()
+        self.assertIs(d["idle"], False, d)
+        self.assertEqual(d["active_leases"], 0)
+        self.assertEqual(d["unresolved_leases"], 1)
+        self.assertIn("unresolved_leases=1", d["reasons"])
+
     def test_server_not_drained_blocks(self):
         imagehub._settings["servers"][0]["drain"] = False
         d = self._json()
