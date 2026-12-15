@@ -1,27 +1,31 @@
-# GPU 卡池 P0 只读事实源与观测实施计划
+# GPU 卡池 P0a 基础只读事实源与观测实施计划
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** 在不改变任何路由、租约、域内队列或模型生命周期行为的前提下，展示全服务器 GPU 槽位、逐模型资源形状和租约差异，并建立节点被动心跳与只读看板。
+**Goal:** 在不改变任何路由、租约、域内队列或模型生命周期行为的前提下，完成 **P0a 基础观测**：展示全服务器 GPU 槽位、逐模型资源形状和租约差异，并建立可用域节点被动心跳与只读看板。P0a 不包含 P0b 完整观测（全域队列、全业务位置/owner 矩阵与完整 P0 验收）。
 
-**Architecture:** 中心从现有服务器配置、Agent 缓存和租约账本构造独立影子视图；节点 BFF 通过每机 Agent token 上报现有可观测指标。观测只读、失败只标记 unknown/stale，不进入任何控制决策；看板扩展既有服务器页，不新增调度按钮。
+**Architecture:** 中心从现有服务器配置、Agent 缓存和租约账本构造独立影子视图；节点 BFF 通过每机 Agent token 上报现有可靠可观测指标（首版仅 IMG/VID/TTS，缺测域保持 unknown）。观测只读、失败只标记 unknown/stale，不进入任何控制决策；看板扩展既有服务器页，不新增调度按钮。
 
 **Tech Stack:** Python 3.12、FastAPI/Starlette、SQLite/openGauss 兼容层、unittest/pytest、Node `vm`、systemd。
 
-**Spec:** `docs/GPU卡池多机调度方案-2026-12-14.md` 第十二节 P0；关联 `docs/调度模型总览-2026-12-11.md`、`docs/两级调度设计-2026-12-11.md`。
+**Spec:** `docs/GPU卡池多机调度方案-2026-12-14.md` 第十二节 P0a；关联 `docs/调度模型总览-2026-12-11.md`、`docs/两级调度设计-2026-12-11.md`。
 
 ## Global Constraints
 
-- 中心只管 `(server_id,gpu)`、域 GPU 配置和租约；不解析模型、不新增模型路由或任务执行队列。
-- 通用规则是同卡互斥、同机异卡可并行；P0 只展示目标视图，**不启用**同机异卡并行，也不删除现有同机 unload。
+- 本计划仅覆盖 **P0a 基础只读观测**（快照、可用域心跳、只读看板）；不得宣称覆盖所有域队列或完成“完整 P0”。P0b 补齐 ASR/OCR/PADDLEOCR 等全域队列、全业务路由/任务/历史/文件/音色持久化位置与 owner 权限矩阵、完整 P0 验收，需另立计划实施。
+- 中心只管 `(server_id,gpu)`、域 GPU 配置和租约；不解析模型、不新增模型路由或任务执行队列，不做模型/执行/worker 调度。
+- P0a 不实现 P2C：P0/P1 现行仍是中心静态转发，域提出初始 GPU 需求并 acquire，中心授予；P2C 的 HTTP 放置 waiter 与 P0/P1/扩容租约 waiter 对象不同，`_cluster_dispatch_waiters_locked` 只能复用授予原语，不能混装 HTTP 请求。
+- 通用规则是同卡互斥、同机异卡可并行；P0a 只展示目标视图，**不启用**同机异卡并行，也不删除现有同机 unload。
 - 冻结 `_forward_target`、`_cluster_acquire`、`_cluster_dispatch_waiters_locked`、`_cluster_sweep_loop`、`queue_sched`、`acquire_model`、`_tts_begin_request`、`_image_session` 的行为。
+- 行为基线断言：相同配置和请求序列下，`_forward_target` 返回值、acquire/release/renew 调用序列、域内 queue_sched 顺序及模型加载/unload 调用序列必须与 P0a 前完全一致。
+- 记录当前 Qwen TTS 经 `tts_multi` 的真实域内双重准入（网关 queue_sched 后 proxy 回调节点 BFF 再次 `_admit("tts")` 并进入 `_tts_lease_acquire`，第二次通常只增引用、不新增中心租约）；它是 P1 前专项，不在 P0a/P0b 只读阶段修。
 - 不修改 `agent.py`，不提升 Agent 版本、不重新签名或重启 Agent；心跳生产者位于节点 BFF。
-- 不自动排除 GPU2/3 或改变 `reserved_gpus` 语义；P0 如实显示配置与账本差距。
+- 不自动排除 GPU2/3 或改变 `reserved_gpus` 语义；P0a 如实显示配置与账本差距。
 - 不修改业务结果路由、历史聚合、owner、请求 spool、中心放置等待或 TTL 回收。
 - 不提交既有无关修改：`docs/PaddleOCR-*`、`tts_multi/workers/qwen3_tts_proxy_worker.py`、`.sbot`。
 - 在干净工作树实施；Task 1 写测试前先运行 `python3 -m pytest -q` 并保存完整失败名单；每任务先记录新测试 RED，再最小实现 GREEN；完整测试失败集合与当次基线逐项比较，不能沿用历史“10 个失败”冒充新基线。
-- 每任务由独立 reviewer 审查，主线程处理后依次提交、push、部署、更新 NOTICE/方案/两级设计；版本依次为 0.39.60、0.39.61、0.39.62、0.39.63。
-- 部署顺序为 50 → 71 → 70（无节点文件的步骤只部署 50）；仅在本机确认无在途任务后重启，不能中止生产任务。记录哈希、健康和真实回滚文件。
+- 每任务由独立 reviewer 审查，主线程处理后依次提交、push（**暂不部署**）、更新 NOTICE/方案/两级设计；版本依次为 0.39.60、0.39.61、0.39.62、0.39.63 仅为实施时版本规划，所有任务当前均不得部署生产。
+- **所有生产部署暂缓**：部署前须另立并完成“完整统一 idle gate”前置计划，覆盖中心活动转发、受影响节点 IMG/VID/TTS 同步及 synth/design/clone 异步、ASR、OCR/PADDLEOCR、队列，能阻止新请求并连续空闲确认；未知即不部署。本计划不设计、不实现半可靠闸门。
 
 ## Review Focus
 
@@ -30,6 +34,13 @@
 - 节点 token 只能写自己的 `server_id`，旧管理员心跳保持兼容（Task 2 鉴权测试）。
 - 采集失败、中心不可达或 401 不得伪造 0，也不得触发租约/模型动作（Task 3 被动性测试）。
 - 看板内容必须转义，且观测刷新不得调用 acquire/release/unload/drain（Task 4 UI 与主流程冻结测试）。
+- Task 4 只做 **P0a 阶段验收**，不得称为 P0 总验收；缺测域必须保持 unknown，文档不得宣称所有域队列已覆盖。
+
+## 范围边界：P0a 与 P0b
+
+- **本计划（P0a 基础观测）**：全服务器只读槽位/形状/租约快照、可用域（IMG/VID/TTS）心跳生产者、只读看板、P0a 阶段验收。
+- **P0b（不在本计划，另立计划）**：补齐 ASR/OCR/PADDLEOCR 等全域队列观测；全业务路由、任务/历史/文件/音色持久化位置与 owner 权限矩阵只读盘点；完整 P0 验收，不得用 P0a 结果替代。
+- **统一 idle gate 前置（独立计划）**：覆盖中心活动转发、受影响节点 IMG/VID/TTS 同步及 synth/design/clone 异步、ASR、OCR/PADDLEOCR、队列，阻止新请求并连续空闲确认，状态未知即不部署；本计划不设计或实现半可靠闸门。
 
 ---
 
@@ -44,7 +55,7 @@
 - Consumes: `_servers_cfg()`、`_agent_status_get(sid)`、`_cluster_leases`、`_cluster_waiters`、`_cluster_status`、`_cluster_managed(server_id)`。
 - Produces: `_cluster_domain_shapes(server: dict) -> list[dict]`，逐模型返回 `domain/enabled/managed/source/models`，不合并卡集。
 - Produces: `_cluster_slot_view(server_id: str, agent_status: dict, leases: list[dict]) -> list[dict]`，每槽含 `server_id/gpu/state/holder/lease_id/health`。
-- Produces: `_cluster_observation_snapshot() -> dict`，返回 `slots/shapes/leases/waiting/domains`；`GET /api/cluster/status` 向后兼容增加 `slots/shapes`，原字段不变。
+- Produces: `_cluster_observation_snapshot() -> dict`，返回 `slots/shapes/leases/waiting/domains`；其中 `waiting` 仅复制现有 `_cluster_waiters`（P0/P1/扩容租约 waiter），不混装 P2C HTTP 放置 waiter，也不代表全域任务队列；`GET /api/cluster/status` 向后兼容增加 `slots/shapes`，原字段不变。
 
 - [ ] **Step 1: 写失败测试**
 
@@ -69,11 +80,11 @@ Expected: 新测试通过，失败集合相对当次基线不增加。
 
 - [ ] **Step 5: 版本、文档、独立审查**
 
-版本改为 0.39.60，README badge 同步；NOTICE 和方案记录实际字段、已知 unknown 边界及“只读不参与控制”。独立 reviewer 检查秘密泄漏、锁内网络、状态误报和冻结区 diff。
+版本改为 0.39.60，README badge 同步；NOTICE 和方案记录 P0a 实际字段、已知 unknown 边界及“只读不参与控制”。独立 reviewer 检查秘密泄漏、锁内网络、状态误报和冻结区 diff，并确认只覆盖 P0a 基础观测、未宣称完整 P0、所有任务暂不部署。
 
-- [ ] **Step 6: 提交、push、部署 50**
+- [ ] **Step 6: 提交、push，暂不部署**
 
-仅暂存本任务文件，提交 `feat: 增加GPU卡池只读观测快照（0.39.60）` 并附 Claude Code attribution。push 后备份 50 `/opt/Aster/app.py`，在无在途任务时重启 `imagehub-center.service`；验证版本、active、`/api/cluster/status` 原字段和新增快照，记录回滚文件。
+仅暂存本任务文件，提交 `feat: 增加GPU卡池只读观测快照（0.39.60）` 并附 Claude Code attribution；push 后暂停。本任务暂不部署 50，不备份/重启 `imagehub-center.service`，不做生产验收；实际部署等待独立完整统一 idle gate 前置计划完成并获批准后另行执行，记录未部署状态。
 
 ---
 
@@ -112,11 +123,11 @@ Expected: 失败集合不增加。
 
 - [ ] **Step 5: 版本、文档、独立审查**
 
-版本改为 0.39.61；记录两个入口的鉴权差异和 payload 契约。reviewer 重点检查 token→sid 绑定、旧管理端兼容、输入类型和错误路径不泄漏秘密。
+版本改为 0.39.61；记录两个入口的鉴权差异和 payload 契约。reviewer 重点检查 token→sid 绑定、旧管理端兼容、输入类型、错误路径不泄漏秘密和暂不部署约束。
 
-- [ ] **Step 6: 提交、push、部署 50**
+- [ ] **Step 6: 提交、push，暂不部署**
 
-提交 `feat: 增加节点心跳专用鉴权入口（0.39.61）`，push 后部署 50；先验证新端点可用，再进入节点生产者任务。记录健康、鉴权探测与回滚文件。
+提交 `feat: 增加节点心跳专用鉴权入口（0.39.61）` 并 push 后暂停。本任务暂不部署 50，不备份/重启服务、不做生产鉴权探测；新端点的生产可用性验证延后到独立完整统一 idle gate 前置计划完成并获批准后的部署步骤，记录未部署状态。
 
 ---
 
@@ -134,7 +145,7 @@ Expected: 失败集合不增加。
 
 - [ ] **Step 1: 写失败测试**
 
-用 fake 网络与快照覆盖：仅 node 启动；路径为 `/api/cluster/lease/heartbeat` 且使用既有 HTTPS/CA 客户端；IMG/VID/TTS 的 active/waiting/loaded 映射；采集异常跳过该域而非报 0；ASR/OCR/PADDLEOCR 无可靠字段时保持缺测/unknown；401、超时、中心重启不调用 acquire/release/renew/unload，不清队列或停模型。
+用 fake 网络与快照覆盖：仅 node 启动；路径为 `/api/cluster/lease/heartbeat` 且使用既有 HTTPS/CA 客户端；IMG/VID/TTS 的 active/waiting/loaded 映射；采集异常跳过该域而非报 0；ASR/OCR/PADDLEOCR 无可靠字段时保持缺测/unknown；401、超时、中心重启不调用 acquire/release/renew/unload，不清队列或停模型。P0a 仅覆盖可靠来源域，不能宣称所有域队列或完整 P0。
 
 - [ ] **Step 2: 验证 RED**
 
@@ -155,15 +166,15 @@ Expected: 失败集合不增加。
 
 - [ ] **Step 5: 版本、文档、独立审查**
 
-版本改为 0.39.62；文档明确本任务实际覆盖的域和仍缺测的域，不能写“全域心跳完成”。reviewer 检查线程生命周期、异常被动性、零值真实性和部署顺序。
+版本改为 0.39.62；文档明确本任务实际覆盖的域和仍缺测的域，不能写“全域心跳完成”或“完整 P0”。reviewer 检查线程生命周期、异常被动性、零值真实性和暂不部署约束。
 
-- [ ] **Step 6: 提交、push、依次部署 71、70**
+- [ ] **Step 6: 提交、push，暂不部署**
 
-提交 `feat: 增加节点被动域心跳（0.39.62）` 并 push。50 已具备兼容端点；分别在 71、70 无在途任务时备份 `/opt/vLLM/imagehub/app.py` 并重启 `imagehub.service`。验证心跳只写自身 sid、失败不影响业务；若某机有在途任务则暂缓该机并如实记录，不强行重启。
+提交 `feat: 增加节点被动域心跳（0.39.62）` 并 push 后暂停。本任务暂不部署 71、70（也不部署 50），不备份/重启任何生产服务；节点部署与心跳生产验证须等待独立完整统一 idle gate 前置计划（覆盖中心活动转发、IMG/VID/TTS 同步及 synth/design/clone 异步、ASR、OCR/PADDLEOCR、队列）完成并获批准后另行执行，记录未部署状态。
 
 ---
 
-### Task 4: 服务器页只读卡池看板与 P0 总验收
+### Task 4: 服务器页只读卡池看板与 P0a 阶段验收
 
 **Files:**
 - Modify: `app.py:63-64`
@@ -189,18 +200,20 @@ Expected: 旧前端缺少槽位/形状渲染，相关用例失败。
 
 扩展现有服务器/集群状态区域，不新增页面和控制按钮。无数据显示 unknown，旧心跳显示 stale；所有服务端字符串按现有安全转义方式处理。
 
-- [ ] **Step 4: 验证 GREEN 与 P0 行为基线**
+- [ ] **Step 4: 验证 GREEN 与 P0a 行为基线**
 
 Run: `python3 -m pytest -q tests/test_cluster_pool_ui.py tests/test_cluster_observability.py tests/test_cluster_heartbeat.py tests/test_cluster_leases.py tests/test_domain_routing.py tests/test_server_drain_ui.py tests/test_queue_sched.py`
 Expected: 全部通过。
+
+补充行为基线断言（对比 P0a 前保存的基线）：相同输入下 `_forward_target` 返回值、acquire/release/renew 调用序列、域内 queue_sched 顺序及模型加载/unload 调用序列必须完全一致；观测刷新不得改变任一调用。
 
 Run: `python3 -m pytest -q`
 Expected: 失败集合不增加；保存失败名称对比。
 
 - [ ] **Step 5: 版本、文档、整分支独立审查**
 
-版本改为 0.39.63；NOTICE/方案记录 P0 实际覆盖、缺测域、测试与部署结果。独立 reviewer 做整分支审查，确认新增观测从未进入路由、租约、TTL、队列或模型控制路径。
+版本改为 0.39.63；NOTICE/方案记录 **P0a 实际覆盖**、缺测域、测试结果与未部署说明，不得写“完整 P0 通过”或“所有域队列已覆盖”。独立 reviewer 做整分支审查，确认新增观测从未进入路由、租约、TTL、队列或模型控制路径，并确认未部署生产。
 
-- [ ] **Step 6: 提交、push、部署 50 与生产验收**
+- [ ] **Step 6: 提交、push，暂不部署**
 
-提交 `feat: 增加只读GPU卡池看板（0.39.63）` 并 push。50 无在途任务时部署 `app.py/index.html`，核对文件哈希、版本、active、错误日志、槽位/形状/stale 展示和原租约字段。无需主动触发 GPU 生成；记录真实备份、验收结果及未完成边界。
+提交 `feat: 增加只读GPU卡池看板（0.39.63）` 并 push 后暂停。本任务暂不部署 50，不备份/重启生产服务、不触发 GPU 生成、不做生产验收；生产部署与验收等待独立完整统一 idle gate 前置计划完成并获批准后另行执行，记录未部署状态与未完成边界（P0b 仍待另立计划）。

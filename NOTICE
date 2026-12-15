@@ -1,5 +1,14 @@
 ImageHub
 
+2026-12-15  文档：GPU 卡池实施前契约预检（仅文档，不改业务代码、不改 APP_VERSION、不操作生产、不 push）：
+- 明确 P0/P1 现行中心静态转发、域提出初始 GPU 需求并 acquire、中心授予；P2C 中心唯一选择 server 和初始卡组、管理放置等待、create/reuse lease 后携带 lease_id/epoch 转发，节点初始只能 adopt(carried_lease) 不得再次 acquire；中心不做模型/执行/worker 调度；修正各文档未限定的申请/使用/翻译 acquire 通用句，OCR/PADDLEOCR 未来目标只保留 P2C 单一路径；
+- P2C 初始 shape mismatch 定义为未接单交接失败（不是扩容）；真实扩容只能基于现有 lease_id/epoch amend，并集保留旧卡、整组授予；请求状态互斥 CENTER_PLACEMENT_WAITING→CENTER_DISPATCHING→DOMAIN_OWNED，中心等待时节点无任务，节点采用租约并完成入域队列后才确认接单，接单后中心不得重新放置；
+- 共享 (server_id,domain) 租约不按请求 release，节点明确拒绝且未执行只能撤销该请求放置预留并在换候选/重新入队中择一，不能两者都做；统一“仅未发送可换候选”及 429/400/501 明确未执行例外，已发送超时/断连/结果不明不得重放；释放须停止新放置并与域卸载串行化，active/queue=0、卸载与显存核验后 release，TTL 不直接回填；阶段 B 故障重试同样限定确认释放与未发送/明确未执行边界；
+- 区分 P2C HTTP 放置 waiter 与 P0/P1/扩容租约 waiter，_cluster_dispatch_waiters_locked 只能复用授予原语、不能混装 HTTP 请求；记录 Qwen TTS 经 tts_multi 的域内双重准入（网关 queue_sched 后 proxy 回调 BFF 再次 _admit("tts") 并进入 _tts_lease_acquire，第二次通常只增引用、不新增中心租约），列为 P1 前专项、不在 P0 只读阶段修；
+- P0 拆为 P0a 基础观测（快照、可用域心跳、只读看板）与 P0b 完整观测（全域队列、全业务位置/owner 矩阵与完整 P0 验收）；P0 计划标题/范围改为 P0a，Task 4 改为 P0a 阶段验收，并补充 _forward_target、acquire/release/renew 调用序列、域 queue_sched 顺序及加载/unload 调用一致的行为基线断言；
+- 所有计划中的生产部署步骤改为“提交/push，暂不部署”；明确完整统一 idle gate 另立前置计划，须覆盖中心活动转发、受影响节点 IMG/VID/TTS 同步及 synth/design/clone 异步、ASR、OCR/PADDLEOCR、队列，阻止新请求并连续空闲确认，未知即不部署；不设计或实现半可靠闸门；
+- 更新 `docs/GPU卡池多机调度方案-2026-12-14.md`、`docs/调度模型总览-2026-12-11.md`、`docs/两级调度设计-2026-12-11.md`、`docs/superpowers/plans/2026-12-15-gpu-pool-p0-observability.md` 与 NOTICE；本轮仅预检文档，尚未实施代码。
+
 2026-12-15  文档：团队审查消除 GPU 卡池实施阶段冲突并新增 P0 计划：
 - 明确 P0/P1 保留现行“转发后域申请租约”，P2C 才切换中心放置等待与预分配；同一进入请求不得在节点重复 acquire 同一资源；
 - P2C 基础动态分流纳入卡形状、worker、在途、队列与最老等待，热卡亲和仅作平局加分；A/B 约 2:1 仅限独立等效单卡、同 worker、相近请求成本，双卡 gang 不按双倍吞吐；
