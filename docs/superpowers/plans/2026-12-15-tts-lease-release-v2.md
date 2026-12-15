@@ -43,10 +43,10 @@
 
 **Files:** `app.py`、`tests/test_tts_lease_release.py`
 
-- [ ] 写 RED：users>0 的续租撤销不 release；releasing 下 put 递减；users=0 才启动回收；新 acquire 等待而非取得旧租约；同步 synth_group 与异步 job 各至少两条并强制条目间完成 release，不得 503；旧 release_token 不执行。
-- [ ] 写 RED：async api_tts_gw 等待租约时健康请求仍可处理；中心 acquire 在途撤销后的迟到 grant 不安装，并按新 lease_id/epoch 独立回收。
-- [ ] 最小实现：统一引用计数、条件等待与后台 single-flight；释放判定以 users + 实际执行计数为准，不看 pending/父 job 猜测。
-- [ ] 联合现有 TTS 回归，审查引用配对与事件循环行为，提交并 push。
+- [x] 写 RED：users>0 的续租撤销不 release；releasing 下 put 递减；users=0 才启动回收；新 acquire 等待而非取得旧租约；同步 synth_group 与异步 job 各至少两条并强制条目间完成 release，不得 503；旧 release_token 不执行。
+- [x] 写 RED：async api_tts_gw 等待租约时健康请求仍可处理；中心 acquire 在途撤销后的迟到 grant 不安装，并按新 lease_id/epoch 独立回收。
+- [x] 最小实现：统一引用计数、条件等待与后台 single-flight；释放判定以 users + 实际执行计数为准，不看 pending/父 job 猜测。
+- [x] 联合现有 TTS 回归，审查引用配对与事件循环行为，提交并 push。
 
 ### Task 2: 网关 hard 终态与持票 hold
 

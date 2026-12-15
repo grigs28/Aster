@@ -156,6 +156,8 @@ class TTSLeaseV2Tests(unittest.TestCase):
                              clear=True), \
                 mock.patch.object(imagehub, "_node_center_creds",
                                   return_value=("https://center", "token")), \
+                mock.patch.object(imagehub, "_tts_model_enabled",
+                                  return_value=True), \
                 mock.patch.object(imagehub, "_center_lease_post",
                                   side_effect=center_post), \
                 mock.patch.object(imagehub, "_tts_stop", return_value=None), \
@@ -196,6 +198,93 @@ class TTSLeaseV2Tests(unittest.TestCase):
         self.assertEqual(center.call_count, 2)
         self.assertEqual(imagehub._TTS_LEASE["id"], "")
         self.assertFalse(imagehub._TTS_LEASE["releasing"])
+    def test_late_grant_after_revocation_is_released_not_installed(self):
+        imagehub._TTS_LEASE.update(
+            id="", epoch=0, expires=0.0, users=0,
+            releasing=False, release_token="")
+        released = []
+        revoked = []
+        real_time = time.time
+
+        def fake_time():
+            return 4102444800.0 if revoked else real_time()
+
+        def center_post(path, payload, timeout=15):
+            if path.endswith("/acquire"):
+                with imagehub._TTS_LEASE_CV:
+                    imagehub._TTS_LEASE.update(
+                        releasing=True, release_token="lease-old:7")
+                revoked.append(True)
+                return {"lease_id": "lease-late", "epoch": 9,
+                        "expires_at": time.time() + 1800}
+            if path.endswith("/release"):
+                released.append(payload["lease_id"])
+                return {"ok": True}
+            raise AssertionError(path)
+
+        with mock.patch.object(imagehub, "_node_center_creds",
+                               return_value=("https://center", "token")), \
+                mock.patch.object(imagehub, "_center_lease_post",
+                                  side_effect=center_post), \
+                mock.patch.object(imagehub.time, "time", side_effect=fake_time):
+            token = imagehub._tts_lease_acquire(wait_s=30)
+        self.assertEqual(token, "")
+        self.assertEqual(released, ["lease-late"])
+        self.assertEqual(imagehub._TTS_LEASE["id"], "")
+
+    def test_sync_group_two_items_can_release_between_items(self):
+        imagehub._TTS_LEASE.update(
+            id="", epoch=0, expires=0.0, users=0,
+            releasing=False, release_token="")
+        req = imagehub.TTSSynthReq(
+            text="hello", language="Chinese",
+            items=[imagehub.TTSSynthItem(model="qwen3-tts"),
+                   imagehub.TTSSynthItem(model="qwen3-tts")])
+        tokens = []
+        released = []
+        sequence = iter((1, 2))
+
+        def center_post(path, payload, timeout=15):
+            if path.endswith("/acquire"):
+                epoch = next(sequence)
+                return {"lease_id": f"lease-{epoch}", "epoch": epoch,
+                        "expires_at": time.time() + 1800}
+            if path.endswith("/release"):
+                released.append(payload["lease_id"])
+                return {"ok": True}
+            raise AssertionError(path)
+
+        def synth_item(item, _text, _language):
+            token = imagehub._tts_lease_acquire(wait_s=30)
+            self.assertTrue(token)
+            tokens.append(token)
+            try:
+                return b"RIFFwav", "custom", "speaker", "label"
+            finally:
+                imagehub._tts_lease_put(token)
+
+        request = mock.Mock()
+        request.session = {"user": {"username": "test"}}
+        with mock.patch.object(imagehub, "_tts_model_enabled",
+                               return_value=True), \
+                mock.patch.object(imagehub, "_node_center_creds",
+                               return_value=("https://center", "token")), \
+                mock.patch.object(imagehub, "_center_lease_post",
+                                  side_effect=center_post), \
+                mock.patch.object(imagehub, "_tts_stop", return_value=None), \
+                mock.patch.object(imagehub, "_tts_synth_item",
+                                  side_effect=synth_item), \
+                mock.patch.object(imagehub, "_tts_save_result",
+                                  return_value=("audio-id", "file.wav")), \
+                mock.patch.object(imagehub, "_wav_duration_bytes",
+                                  return_value=0.0):
+            out = imagehub.api_tts_synth_group(req, request)
+            deadline = time.monotonic() + 2
+            while len(released) < 2 and time.monotonic() < deadline:
+                time.sleep(0.01)
+        self.assertEqual(tokens, ["lease-1:1", "lease-2:2"])
+        self.assertEqual(released, ["lease-1", "lease-2"])
+        self.assertTrue(all("error" not in item for item in out["items"]))
 
 
 if __name__ == "__main__":
