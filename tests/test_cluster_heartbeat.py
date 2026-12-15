@@ -1,4 +1,4 @@
-"""GPU 卡池 P0a Task 2：节点心跳专用鉴权入口测试（0.39.61）。
+"""GPU 卡池 P0a Task 2/3：节点心跳鉴权入口与被动心跳生产者测试（0.39.61/0.39.62）。
 
 验证：
 - 旧管理员 `/api/cluster/heartbeat` 有效请求兼容（管理员鉴权保留）；
@@ -19,6 +19,8 @@ import os
 import tempfile
 import time
 import unittest
+import urllib.error
+import urllib.request
 from unittest import mock
 
 from fastapi import HTTPException
@@ -589,6 +591,528 @@ class ClusterHeartbeatPersistenceTests(_TempDBTestCase):
         self.assertEqual(imagehub._cluster_waiters, waiters_before)
         self.assertEqual(imagehub._settings["servers"], servers_before)
         self.assertEqual(imagehub._cluster_leases["lease-x"]["domain"], "VID")
+
+
+
+class _FakeSched:
+    """只读调度器快照替身；任何控制方法调用都直接失败。"""
+
+    def __init__(self, snapshot=None, exc=None):
+        self._snapshot = snapshot
+        self._exc = exc
+        self.snapshot_calls = 0
+
+    def snapshot(self):
+        self.snapshot_calls += 1
+        if self._exc is not None:
+            raise self._exc
+        return copy.deepcopy(self._snapshot)
+
+    def submit(self, *args, **kwargs):
+        raise AssertionError("queue_sched.submit called")
+
+    def block(self, *args, **kwargs):
+        raise AssertionError("queue_sched.block called")
+
+    def unblock(self, *args, **kwargs):
+        raise AssertionError("queue_sched.unblock called")
+
+
+class _FakeThread:
+    def __init__(self, target=None, daemon=None, name=None):
+        self.target = target
+        self.daemon = daemon
+        self.name = name
+        self.started = False
+        self._alive = False
+
+    def start(self):
+        self.started = True
+        self._alive = True
+
+    def is_alive(self):
+        return self._alive
+
+
+class _FakeResponse:
+    def __init__(self, body=b'{"ok": true}'):
+        self._body = body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def read(self, n=-1):
+        return self._body
+
+
+class _FakeOpener:
+    def __init__(self, response=None, exc=None):
+        self.response = response
+        self.exc = exc
+        self.requests = []
+        self.timeouts = []
+
+    def open(self, req, timeout=None):
+        self.requests.append(req)
+        self.timeouts.append(timeout)
+        if self.exc is not None:
+            raise self.exc
+        return self.response
+
+
+class _ProducerTestBase(unittest.TestCase):
+    """节点心跳生产者测试隔离：仅 fake 网络/快照，不启动真实线程/生产网络。"""
+
+    def setUp(self):
+        self._old_role = imagehub.APP_ROLE
+        self._old_sched = imagehub._sched
+        self._old_state = copy.deepcopy(imagehub._state)
+        self._old_comfy = copy.deepcopy(imagehub._comfy_state)
+        self._old_tts_lease = copy.deepcopy(imagehub._TTS_LEASE)
+        self._old_hb_log = copy.deepcopy(
+            getattr(imagehub, "_CLUSTER_HB_LOG", None))
+        self._old_hb_thread = copy.deepcopy(
+            getattr(imagehub, "_CLUSTER_HB_THREAD", None))
+        self._old_ca = os.environ.get("IMAGEHUB_AGENT_CA")
+        imagehub._sched = None
+        with imagehub._cond:
+            imagehub._state["loaded"] = None
+            imagehub._state["comfy_loaded"] = None
+            imagehub._state["active"] = 0
+        imagehub._comfy_state["model"] = None
+        with imagehub._TTS_LEASE_CV:
+            imagehub._TTS_LEASE.update({
+                "id": "", "epoch": 0, "expires": 0.0, "users": 0,
+                "acquiring": False, "releasing": False, "release_token": ""})
+        if hasattr(imagehub, "_CLUSTER_HB_LOG"):
+            imagehub._CLUSTER_HB_LOG["ts"] = 0.0
+        if hasattr(imagehub, "_CLUSTER_HB_THREAD"):
+            imagehub._CLUSTER_HB_THREAD["t"] = None
+        self._p_alive = mock.patch.object(
+            imagehub, "_svc_alive_cached", return_value=False)
+        self._mock_alive = self._p_alive.start()
+        self._p_gw = mock.patch.object(
+            imagehub, "_gateway_queue_snapshot", return_value=None)
+        self._mock_gw = self._p_gw.start()
+
+    def tearDown(self):
+        self._p_gw.stop()
+        self._p_alive.stop()
+        imagehub.APP_ROLE = self._old_role
+        imagehub._sched = self._old_sched
+        imagehub._state.clear()
+        imagehub._state.update(self._old_state)
+        imagehub._comfy_state.clear()
+        imagehub._comfy_state.update(self._old_comfy)
+        with imagehub._TTS_LEASE_CV:
+            imagehub._TTS_LEASE.clear()
+            imagehub._TTS_LEASE.update(self._old_tts_lease)
+        if self._old_hb_log is not None and hasattr(imagehub, "_CLUSTER_HB_LOG"):
+            imagehub._CLUSTER_HB_LOG.clear()
+            imagehub._CLUSTER_HB_LOG.update(self._old_hb_log)
+        if (self._old_hb_thread is not None
+                and hasattr(imagehub, "_CLUSTER_HB_THREAD")):
+            imagehub._CLUSTER_HB_THREAD.clear()
+            imagehub._CLUSTER_HB_THREAD.update(self._old_hb_thread)
+        if self._old_ca is None:
+            os.environ.pop("IMAGEHUB_AGENT_CA", None)
+        else:
+            os.environ["IMAGEHUB_AGENT_CA"] = self._old_ca
+
+    def _use_sched(self, snapshot=None, exc=None):
+        sched = _FakeSched(snapshot=snapshot, exc=exc)
+        imagehub._sched = sched
+        return sched
+
+    def _use_tts_gw(self, snapshot=None, exc=None):
+        if exc is not None:
+            self._mock_gw.side_effect = exc
+        else:
+            self._mock_gw.side_effect = None
+            self._mock_gw.return_value = snapshot
+
+    def _set_loaded(self, svc=None, comfy=None, alive=False):
+        with imagehub._cond:
+            imagehub._state["loaded"] = svc
+        imagehub._comfy_state["model"] = comfy
+        self._mock_alive.return_value = alive
+
+
+class ClusterDomainObservationTests(_ProducerTestBase):
+    def test_observation_maps_img_vid_tts_from_existing_snapshots(self):
+        """IMG/VID 取调度快照，TTS 取网关快照；不混入 ASR/OCR/PADDLEOCR。"""
+        self._use_sched({"targets": {
+            "direct:qwen": {"active": 2, "waiting": 3},
+            "comfy:flux2klein": {"active": 1, "waiting": 2},
+            "direct:edit": {"active": 0, "waiting": 4},
+            "direct:h3v": {"active": 1, "waiting": 1},
+            "direct:h3v2": {"active": 0, "waiting": 2},
+            "direct:h3ray": {"active": 2, "waiting": 0},
+            "direct:k6": {"active": 0, "waiting": 3},
+            "tts": {"active": 99, "waiting": 99},
+            "asr": {"active": 5, "waiting": 5},
+            "ocr": {"active": 5, "waiting": 5},
+        }})
+        self._use_tts_gw({
+            "hot": "cosyvoice3",
+            "targets": {
+                "cosyvoice3": {"active": 4, "waiting": 6},
+                "indextts2": {"active": 1, "waiting": 2},
+            },
+            "waiting": 8,
+        })
+        self._set_loaded("qwen", alive=True)
+        with imagehub._TTS_LEASE_CV:
+            imagehub._TTS_LEASE.update(id="lease-tts", epoch=7)
+
+        obs = imagehub._node_domain_observation()
+        self.assertEqual([x["domain"] for x in obs], ["IMG", "VID", "TTS"])
+        by = {x["domain"]: x for x in obs}
+        self.assertEqual(by["IMG"]["active_jobs"], 3)
+        self.assertEqual(by["IMG"]["queue_depth"], 9)
+        self.assertEqual(by["IMG"]["loaded_models"], ["qwen"])
+        self.assertEqual(by["IMG"]["lease_id"], "")
+        self.assertEqual(by["IMG"]["epoch"], 0)
+        self.assertEqual(by["IMG"]["gpu_usage"], {})
+        self.assertEqual(by["VID"]["active_jobs"], 3)
+        self.assertEqual(by["VID"]["queue_depth"], 6)
+        self.assertEqual(by["VID"]["loaded_models"], [])
+        self.assertEqual(by["TTS"]["active_jobs"], 5)
+        self.assertEqual(by["TTS"]["queue_depth"], 8)
+        self.assertEqual(by["TTS"]["loaded_models"], ["cosyvoice3"])
+        self.assertEqual(by["TTS"]["lease_id"], "lease-tts")
+        self.assertEqual(by["TTS"]["epoch"], 7)
+        self.assertEqual(by["TTS"]["gpu_usage"], {})
+        self.assertNotIn("ASR", by)
+        self.assertNotIn("OCR", by)
+        self.assertNotIn("PADDLEOCR", by)
+
+    def test_observation_loaded_model_mapping_direct_comfy_video(self):
+        self._use_sched({"targets": {}})
+        self._use_tts_gw({"hot": None, "targets": {}})
+        cases = [
+            (("qwen", None, True), ["qwen"], []),
+            (("h3v", None, True), [], ["h3v"]),
+            (("h3v2", None, True), [], ["h3v"]),
+            (("k6", None, True), [], ["k6"]),
+            (("qwen", None, False), [], []),
+            ((None, "flux2klein", True), ["flux2klein"], []),
+        ]
+        for (svc, comfy, alive), want_img, want_vid in cases:
+            with self.subTest(svc=svc, comfy=comfy, alive=alive):
+                self._set_loaded(svc, comfy=comfy, alive=alive)
+                obs = {x["domain"]: x
+                       for x in imagehub._node_domain_observation()}
+                self.assertEqual(obs["IMG"]["loaded_models"], want_img)
+                self.assertEqual(obs["VID"]["loaded_models"], want_vid)
+
+    def test_observation_missing_sources_keep_unknown_not_fake_zero(self):
+        """无可靠来源跳过该域；可达但为空的快照才是真实 0。"""
+        imagehub._sched = None
+        self._use_tts_gw(None)
+        self.assertEqual(imagehub._node_domain_observation(), [])
+
+        imagehub._sched = None
+        self._use_tts_gw({"hot": None, "targets": {}})
+        obs = imagehub._node_domain_observation()
+        self.assertEqual([x["domain"] for x in obs], ["TTS"])
+        self.assertEqual(obs[0]["active_jobs"], 0)
+        self.assertEqual(obs[0]["queue_depth"], 0)
+        self.assertEqual(obs[0]["loaded_models"], [])
+
+        self._use_sched({"targets": {}})
+        self._use_tts_gw(None)
+        obs = imagehub._node_domain_observation()
+        self.assertEqual([x["domain"] for x in obs], ["IMG", "VID"])
+        for item in obs:
+            self.assertEqual(item["active_jobs"], 0)
+            self.assertEqual(item["queue_depth"], 0)
+            self.assertEqual(item["loaded_models"], [])
+
+    def test_observation_collection_error_skips_only_that_domain(self):
+        """单域采集/解析异常跳过该域，其余域继续；异常不改变控制状态。"""
+        # VID 目标 active 非法（bool）只跳过 VID，IMG 仍上报
+        self._use_sched({"targets": {
+            "direct:qwen": {"active": 1, "waiting": 2},
+            "direct:h3v": {"active": True, "waiting": 1},
+        }})
+        self._use_tts_gw({"hot": "cosyvoice3", "targets": {
+            "cosyvoice3": {"active": 1, "waiting": 0}}})
+        obs = imagehub._node_domain_observation()
+        self.assertEqual([x["domain"] for x in obs], ["IMG", "TTS"])
+        self.assertEqual(obs[0]["active_jobs"], 1)
+        self.assertEqual(obs[0]["queue_depth"], 2)
+
+        # 网关异常只跳过 TTS
+        self._use_sched({"targets": {
+            "direct:qwen": {"active": 1, "waiting": 2},
+            "direct:h3v": {"active": 1, "waiting": 1},
+        }})
+        self._use_tts_gw(exc=RuntimeError("gateway down"))
+        obs = imagehub._node_domain_observation()
+        self.assertEqual([x["domain"] for x in obs], ["IMG", "VID"])
+
+        # 调度快照异常跳过 IMG/VID，TTS 仍上报
+        self._use_sched(exc=RuntimeError("sched snapshot failed"))
+        self._use_tts_gw({"hot": None, "targets": {}})
+        obs = imagehub._node_domain_observation()
+        self.assertEqual([x["domain"] for x in obs], ["TTS"])
+
+        # 坏负载/负数同样视为不可靠而跳过
+        for bad_gw in (
+                ["not", "dict"],
+                {},
+                {"hot": None, "targets": []},
+                {"hot": None, "targets": {"m": {"active": -1,
+                                                "waiting": 0}}},
+                {"hot": None, "targets": {"m": {"active": True,
+                                                "waiting": 0}}},
+                {"hot": 123, "targets": {}}):
+            with self.subTest(bad_gw=bad_gw):
+                self._use_sched({"targets": {}})
+                self._use_tts_gw(bad_gw)
+                obs = imagehub._node_domain_observation()
+                self.assertEqual([x["domain"] for x in obs], ["IMG", "VID"])
+
+
+class ClusterHeartbeatProducerTests(_ProducerTestBase):
+    def test_producer_start_only_in_node_role(self):
+        created = []
+
+        def fake_thread(*args, **kwargs):
+            t = _FakeThread(*args, **kwargs)
+            created.append(t)
+            return t
+
+        with mock.patch.object(imagehub.threading, "Thread",
+                               side_effect=fake_thread):
+            for role in ("standalone", "center"):
+                with self.subTest(role=role):
+                    imagehub.APP_ROLE = role
+                    if hasattr(imagehub, "_CLUSTER_HB_THREAD"):
+                        imagehub._CLUSTER_HB_THREAD["t"] = None
+                    imagehub._cluster_heartbeat_start()
+                    self.assertEqual(created, [])
+            imagehub.APP_ROLE = "node"
+            if hasattr(imagehub, "_CLUSTER_HB_THREAD"):
+                imagehub._CLUSTER_HB_THREAD["t"] = None
+            imagehub._cluster_heartbeat_start()
+            self.assertEqual(len(created), 1)
+            t = created[0]
+            self.assertTrue(t.started)
+            self.assertTrue(t.daemon)
+            self.assertIs(t.target, imagehub._cluster_heartbeat_loop)
+            self.assertEqual(t.name, "cluster-heartbeat")
+            # 已存活不重复启动，线程退出后允许重启
+            imagehub._cluster_heartbeat_start()
+            self.assertEqual(len(created), 1)
+            t._alive = False
+            imagehub._cluster_heartbeat_start()
+            self.assertEqual(len(created), 2)
+
+    def test_producer_startup_handler_delegates_to_start(self):
+        with mock.patch.object(imagehub, "_cluster_heartbeat_start") as start:
+            imagehub._cluster_heartbeat_startup()
+            start.assert_called_once_with()
+
+    def test_producer_loop_sleeps_5s_and_retries_after_errors(self):
+        class _StopLoop(Exception):
+            pass
+
+        imagehub.APP_ROLE = "node"
+        payload = {
+            "domain": "IMG", "lease_id": "", "epoch": 0,
+            "active_jobs": 1, "queue_depth": 2,
+            "loaded_models": ["qwen"], "gpu_usage": {},
+        }
+        calls = []
+        sleeps = []
+
+        def fake_post(path, body, timeout=30):
+            calls.append((path, copy.deepcopy(body), timeout))
+            seq = [
+                urllib.error.HTTPError(
+                    "https://center.example/api/cluster/lease/heartbeat",
+                    401, "Unauthorized", {}, None),
+                TimeoutError("center timeout"),
+                {"ok": True},
+            ]
+            item = seq[len(calls) - 1]
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+        def fake_sleep(sec):
+            sleeps.append(sec)
+            if len(sleeps) >= 3:
+                raise _StopLoop()
+
+        with mock.patch.object(imagehub, "_node_domain_observation",
+                               return_value=[payload]):
+            with mock.patch.object(imagehub, "_center_lease_post",
+                                   side_effect=fake_post):
+                with mock.patch.object(imagehub.time, "sleep",
+                                       side_effect=fake_sleep):
+                    with mock.patch.object(imagehub.logger, "warning"):
+                        with self.assertRaises(_StopLoop):
+                            imagehub._cluster_heartbeat_loop()
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(sleeps, [5, 5, 5])
+        for path, body, _timeout in calls:
+            self.assertEqual(path, "/api/cluster/lease/heartbeat")
+            self.assertEqual(body, payload)
+
+    def test_producer_uses_https_ca_noredirect_client_and_path(self):
+        ca_path = "/tmp/test-agent-ca-not-read.crt"
+        os.environ["IMAGEHUB_AGENT_CA"] = ca_path
+        payload = {
+            "domain": "TTS", "lease_id": "l-1", "epoch": 2,
+            "active_jobs": 0, "queue_depth": 0,
+            "loaded_models": [], "gpu_usage": {},
+        }
+        openers = []
+
+        def fake_build_opener(*handlers):
+            hdrs = list(handlers)
+            opener = _FakeOpener(response=_FakeResponse())
+            opener.build_handlers = hdrs
+            openers.append(opener)
+            return opener
+
+        fake_ctx = object()
+        with mock.patch.object(imagehub, "_node_center_creds",
+                               return_value=("https://center.example:8443",
+                                             "node-tok-abc")):
+            with mock.patch.object(imagehub.ssl, "create_default_context",
+                                   return_value=fake_ctx) as make_ctx:
+                with mock.patch.object(imagehub.urllib.request,
+                                       "build_opener",
+                                       side_effect=fake_build_opener):
+                    with mock.patch.object(imagehub, "_node_domain_observation",
+                                           return_value=[payload]):
+                        imagehub._cluster_heartbeat_once()
+        make_ctx.assert_called_once_with(cafile=ca_path)
+        self.assertEqual(len(openers), 1)
+        opener = openers[0]
+        self.assertIn(imagehub._LeaseNoRedirect, opener.build_handlers)
+        self.assertTrue(any(
+            isinstance(h, urllib.request.HTTPSHandler)
+            for h in opener.build_handlers))
+        self.assertEqual(len(opener.requests), 1)
+        req = opener.requests[0]
+        self.assertEqual(
+            req.full_url,
+            "https://center.example:8443/api/cluster/lease/heartbeat")
+        self.assertEqual(req.get_method(), "POST")
+        self.assertEqual(req.get_header("X-agent-token"), "node-tok-abc")
+        self.assertEqual(req.get_header("Content-type"), "application/json")
+        self.assertEqual(json.loads(req.data.decode()), payload)
+        self.assertEqual(opener.timeouts, [5])
+
+
+class ClusterHeartbeatPassiveTests(_ProducerTestBase):
+    def _forbidden_patches(self):
+        names = (
+            "_tts_stop", "_tts_begin_request", "acquire_model",
+            "release_model", "_image_session", "stop_service", "_stop_comfy",
+            "comfy_free", "_forward_target", "_cluster_acquire",
+            "_cluster_release_locked", "_cluster_write_lease",
+            "_save_settings", "_save_state",
+        )
+        return [mock.patch.object(imagehub, name, side_effect=AssertionError(
+                    name + " called")) for name in names]
+
+    def test_passive_errors_do_not_touch_control_queue_or_models(self):
+        """401/超时/中心重启仅限频日志并下轮重试，不触达任何控制路径。"""
+        sched = self._use_sched({"targets": {
+            "direct:qwen": {"active": 2, "waiting": 3},
+            "direct:h3v": {"active": 1, "waiting": 1},
+        }})
+        self._use_tts_gw({"hot": "cosyvoice3", "targets": {
+            "cosyvoice3": {"active": 1, "waiting": 2}}})
+        snapshot_before = sched.snapshot()
+        settings_before = copy.deepcopy(imagehub._settings)
+        state_before = copy.deepcopy(imagehub._state)
+        lease_before = copy.deepcopy(imagehub._TTS_LEASE)
+
+        post_paths = []
+
+        def fake_post(path, body, timeout=30):
+            post_paths.append(path)
+            seq = [
+                urllib.error.HTTPError(
+                    "https://center.example/api/cluster/lease/heartbeat",
+                    401, "Unauthorized", {}, None),
+                TimeoutError("timeout"),
+                ConnectionResetError("center restart"),
+            ]
+            idx = len(post_paths) - 1
+            if idx < len(seq):
+                raise seq[idx]
+            return {"ok": True}
+
+        patches = self._forbidden_patches()
+        for p in patches:
+            p.start()
+        try:
+            with mock.patch.object(imagehub, "_center_lease_post",
+                                   side_effect=fake_post):
+                with mock.patch.object(imagehub.logger, "warning") as warn:
+                    for _ in range(5):
+                        imagehub._cluster_heartbeat_once()
+                    # 同一限频窗口内只记录一条告警
+                    self.assertEqual(warn.call_count, 1)
+                    # 模拟限频窗口过去后仍会记录
+                    if hasattr(imagehub, "_CLUSTER_HB_LOG"):
+                        imagehub._CLUSTER_HB_LOG["ts"] = 0.0
+                    with mock.patch.object(
+                            imagehub, "_center_lease_post",
+                            side_effect=urllib.error.HTTPError(
+                                "https://center.example/api/cluster/lease/"
+                                "heartbeat", 401, "Unauthorized", {}, None)):
+                        imagehub._cluster_heartbeat_once()
+                    self.assertEqual(warn.call_count, 2)
+        finally:
+            for p in reversed(patches):
+                p.stop()
+
+        self.assertEqual(len(post_paths), 15)
+        self.assertTrue(all(
+            p == "/api/cluster/lease/heartbeat" for p in post_paths))
+        self.assertEqual(sched.snapshot(), snapshot_before)
+        self.assertEqual(sched.snapshot_calls, 8)
+        self.assertEqual(imagehub._settings, settings_before)
+        self.assertEqual(imagehub._state, state_before)
+        self.assertEqual(imagehub._TTS_LEASE, lease_before)
+
+    def test_passive_observation_failure_never_fans_into_control(self):
+        """>1 个域观测失败与发送失败混合时仍只读被动。"""
+        self._use_sched(exc=RuntimeError("snapshot boom"))
+        self._use_tts_gw({"hot": "m", "targets": {
+            "m": {"active": 0, "waiting": 0}}})
+        post_paths = []
+
+        def fake_post(path, body, timeout=30):
+            post_paths.append((path, copy.deepcopy(body)))
+            raise TimeoutError("center down")
+
+        patches = self._forbidden_patches()
+        for p in patches:
+            p.start()
+        try:
+            with mock.patch.object(imagehub, "_center_lease_post",
+                                   side_effect=fake_post):
+                with mock.patch.object(imagehub.logger, "warning"):
+                    imagehub._cluster_heartbeat_once()
+        finally:
+            for p in reversed(patches):
+                p.stop()
+        self.assertEqual(len(post_paths), 1)
+        self.assertEqual(post_paths[0][0], "/api/cluster/lease/heartbeat")
+        self.assertEqual(post_paths[0][1]["domain"], "TTS")
 
 
 if __name__ == "__main__":

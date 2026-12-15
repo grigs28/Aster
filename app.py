@@ -60,7 +60,7 @@ from starlette.concurrency import run_in_threadpool
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.39.61"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.39.62"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-15"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -9074,6 +9074,11 @@ def _cluster_config_start():
                          name="cluster-config").start()
 
 
+@app.on_event("startup")
+def _cluster_heartbeat_startup():
+    _cluster_heartbeat_start()
+
+
 _preload_lock = threading.Lock()
 
 
@@ -9521,6 +9526,231 @@ def _center_lease_post(path, body, timeout=30):
         headers={"X-Agent-Token": token, "Content-Type": "application/json"})
     with opener.open(req, timeout=timeout) as r:
         return json.loads(r.read(1024 * 1024).decode())
+
+
+# ---- 节点被动域心跳（P0a Task 3）：只读观测，不参与任何控制 ----
+_CLUSTER_HB_INTERVAL_S = 5
+_CLUSTER_HB_LOG_INTERVAL_S = 60.0
+_CLUSTER_HB_LOG = {"ts": 0.0}
+_CLUSTER_HB_LOG_LOCK = threading.Lock()
+_CLUSTER_HB_THREAD = {"t": None}
+_CLUSTER_HB_START_LOCK = threading.Lock()
+
+
+def _cluster_hb_warn(msg):
+    """限频告警：同一窗口只记录一条，避免中心不可达刷屏。"""
+    now = time.time()
+    with _CLUSTER_HB_LOG_LOCK:
+        if now - float(_CLUSTER_HB_LOG.get("ts") or 0.0) < \
+                _CLUSTER_HB_LOG_INTERVAL_S:
+            return
+        _CLUSTER_HB_LOG["ts"] = now
+    logger.warning(msg)
+
+
+def _node_obs_nonneg_int(value, name):
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"观测字段 {name} 不是非负整数")
+    return value
+
+
+def _node_obs_loaded_models(domain):
+    """只从现有内存快照映射已驻留模型；直连需健康缓存确认存活。"""
+    models = []
+    with _cond:
+        loaded_svc = _state.get("loaded")
+    comfy_model = _comfy_state.get("model")
+    if domain == "IMG":
+        if (loaded_svc and _svc_alive_cached(loaded_svc)
+                and _domain_for_target("direct:" + str(loaded_svc)) == "IMG"):
+            for mk, spec in MODELS.items():
+                if (spec.get("svc") == loaded_svc
+                        and not spec.get("comfy_only")
+                        and _domain_for_target("direct:" + mk) == "IMG"):
+                    models.append(mk)
+        if comfy_model and isinstance(comfy_model, str):
+            if _domain_for_target("comfy:" + comfy_model) == "IMG":
+                models.append(comfy_model)
+    elif domain == "VID":
+        if (loaded_svc and _svc_alive_cached(loaded_svc)
+                and _domain_for_target("direct:" + str(loaded_svc)) == "VID"):
+            for mk, spec in MODELS.items():
+                if (spec.get("svc") == loaded_svc
+                        and _domain_for_target("direct:" + mk) == "VID"):
+                    models.append(mk)
+            if str(loaded_svc) == "h3v2":
+                models.append("h3v")
+            if str(loaded_svc).startswith("k6"):
+                models.append("k6")
+    return sorted(set(str(m) for m in models))
+
+
+def _node_sched_targets():
+    if _sched is None:
+        return None
+    snap = _sched.snapshot()
+    if not isinstance(snap, dict):
+        raise ValueError("调度快照不是对象")
+    targets = snap.get("targets")
+    if not isinstance(targets, dict):
+        raise ValueError("调度快照缺少 targets")
+    return targets
+
+
+def _node_obs_target_domain(target):
+    """只认调度器中的 IMG/VID 图像目标；tts/asr/未知目标不混入。"""
+    if not isinstance(target, str):
+        return None
+    if not target.startswith(("direct:", "comfy:")):
+        return None
+    dom = _domain_for_target(target)
+    return dom if dom in ("IMG", "VID") else None
+
+
+def _node_obs_from_targets(domain, targets):
+    active = 0
+    waiting = 0
+    for target, node in targets.items():
+        if not isinstance(target, str):
+            raise ValueError("调度目标名不是字符串")
+        if _node_obs_target_domain(target) != domain:
+            continue
+        if not isinstance(node, dict):
+            raise ValueError("调度目标快照不是对象")
+        active += _node_obs_nonneg_int(node.get("active"),
+                                       target + ".active")
+        waiting += _node_obs_nonneg_int(node.get("waiting"),
+                                        target + ".waiting")
+    return {
+        "domain": domain,
+        "lease_id": "",
+        "epoch": 0,
+        "active_jobs": active,
+        "queue_depth": waiting,
+        "loaded_models": _node_obs_loaded_models(domain),
+        "gpu_usage": {},
+    }
+
+
+def _node_obs_tts():
+    q = _gateway_queue_snapshot()
+    if q is None:
+        return None
+    if not isinstance(q, dict):
+        raise ValueError("TTS 网关快照不是对象")
+    targets = q.get("targets")
+    if not isinstance(targets, dict):
+        raise ValueError("TTS 网关快照缺少 targets")
+    active = 0
+    waiting = 0
+    for target, node in targets.items():
+        if not isinstance(target, str):
+            raise ValueError("TTS 目标名不是字符串")
+        if not isinstance(node, dict):
+            raise ValueError("TTS 目标快照不是对象")
+        active += _node_obs_nonneg_int(node.get("active"),
+                                       target + ".active")
+        waiting += _node_obs_nonneg_int(node.get("waiting"),
+                                        target + ".waiting")
+    hot = q.get("hot")
+    if hot is None or hot == "":
+        loaded = []
+    elif isinstance(hot, str):
+        loaded = [hot]
+    else:
+        raise ValueError("TTS hot 字段类型错误")
+    with _TTS_LEASE_CV:
+        lease_id = _TTS_LEASE.get("id") or ""
+        epoch = _TTS_LEASE.get("epoch") or 0
+    if not isinstance(lease_id, str):
+        raise ValueError("TTS lease_id 类型错误")
+    epoch = _node_obs_nonneg_int(epoch, "TTS.epoch")
+    return {
+        "domain": "TTS",
+        "lease_id": lease_id,
+        "epoch": epoch,
+        "active_jobs": active,
+        "queue_depth": waiting,
+        "loaded_models": loaded,
+        "gpu_usage": {},
+    }
+
+
+def _node_domain_observation():
+    """仅返回有可靠来源的域观测（P0a：IMG/VID 调度快照、TTS 网关快照）。
+
+    ASR/OCR/PADDLEOCR 暂无可靠字段，保持缺测不返回、不伪造 0；单域采集
+    或解析异常仅跳过该域。本函数只读，不改变队列/模型/租约/路由。
+    """
+    out = []
+    sched_targets = None
+    sched_error = None
+    try:
+        sched_targets = _node_sched_targets()
+    except Exception as e:
+        sched_error = e
+    if sched_targets is not None:
+        for domain in ("IMG", "VID"):
+            try:
+                out.append(_node_obs_from_targets(domain, sched_targets))
+            except Exception as e:
+                _cluster_hb_warn(
+                    f"节点域观测跳过 {domain}: {type(e).__name__}: "
+                    f"{str(e)[:120]}")
+    elif sched_error is not None:
+        _cluster_hb_warn(
+            f"节点域观测跳过 IMG/VID: {type(sched_error).__name__}: "
+            f"{str(sched_error)[:120]}")
+    try:
+        tts = _node_obs_tts()
+        if tts is not None:
+            out.append(tts)
+    except Exception as e:
+        _cluster_hb_warn(
+            f"节点域观测跳过 TTS: {type(e).__name__}: {str(e)[:120]}")
+    return out
+
+
+def _cluster_heartbeat_once():
+    """被动发送一轮域心跳；网络/鉴权/中心故障只限频记录，不抛出、不控制。"""
+    for payload in _node_domain_observation():
+        dom = payload.get("domain") if isinstance(payload, dict) else "?"
+        try:
+            _center_lease_post("/api/cluster/lease/heartbeat", payload,
+                               timeout=5)
+        except urllib.error.HTTPError as e:
+            _cluster_hb_warn(f"节点心跳失败 domain={dom}: HTTP {e.code}")
+        except Exception as e:
+            _cluster_hb_warn(
+                f"节点心跳失败 domain={dom}: {type(e).__name__}: "
+                f"{str(e)[:120]}")
+
+
+def _cluster_heartbeat_loop():
+    """独立被动守护循环：每 5 秒上报一次；任何异常不影响业务。"""
+    if APP_ROLE != "node":
+        return
+    while True:
+        try:
+            _cluster_heartbeat_once()
+        except Exception as e:
+            _cluster_hb_warn(
+                f"节点心跳循环异常: {type(e).__name__}: {str(e)[:120]}")
+        time.sleep(_CLUSTER_HB_INTERVAL_S)
+
+
+def _cluster_heartbeat_start():
+    """仅 node 角色启动被动心跳线程（幂等）。"""
+    if APP_ROLE != "node":
+        return
+    with _CLUSTER_HB_START_LOCK:
+        t = _CLUSTER_HB_THREAD.get("t")
+        if t is not None and t.is_alive():
+            return
+        t = threading.Thread(target=_cluster_heartbeat_loop, daemon=True,
+                             name="cluster-heartbeat")
+        _CLUSTER_HB_THREAD["t"] = t
+        t.start()
 
 
 # ---- 中心配置下拉（node pull） ----
