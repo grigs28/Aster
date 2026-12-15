@@ -1,5 +1,6 @@
 """网关透传 /api/tts/gw/* 测试（VoiceHub 接入 71）。"""
 import json
+import asyncio
 import os
 import tempfile
 import time
@@ -16,6 +17,7 @@ os.environ["IMAGEHUB_ADMIN_TOKEN"] = "test-admin-token"
 
 import app as imagehub  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
+from starlette.requests import Request  # noqa: E402
 
 KEY = "ih-test-voicehub-key"
 ADMIN_KEY = "ih-test-gateway-admin"
@@ -256,3 +258,42 @@ class TTSGatewayPassthroughTests(unittest.TestCase):
         low = {k.lower(): v for k, v in seen["headers"].items()}
         self.assertNotIn("x-lora-key", low)
         self.assertNotIn("x-principal", low)
+
+    def test_lease_wait_does_not_block_event_loop(self):
+        body = b'{"model":"qwen3-tts","text":"hi"}'
+        received = False
+
+        async def receive():
+            nonlocal received
+            if received:
+                return {"type": "http.disconnect"}
+            received = True
+            return {"type": "http.request", "body": body}
+
+        request = Request({
+            "type": "http", "asgi": {"version": "3.0"},
+            "http_version": "1.1", "method": "POST",
+            "path": "/api/tts/gw/api/speak", "raw_path": b"/api/tts/gw/api/speak",
+            "query_string": b"", "root_path": "", "scheme": "https",
+            "headers": [(b"x-api-key", KEY.encode()),
+                        (b"content-type", b"application/json")],
+            "client": ("127.0.0.1", 12345), "server": ("127.0.0.1", 5569),
+            "session": {},
+        }, receive)
+
+        def acquire(*args, **kwargs):
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                return "1:1"  # 线程池：没有运行中的事件循环
+            raise AssertionError("租约等待直接在事件循环执行")
+
+        with mock.patch.object(imagehub, "_tts_lease_acquire",
+                               side_effect=acquire), \
+                mock.patch.object(imagehub, "_tts_lease_put"), \
+                mock.patch.object(imagehub._AGENT_OPENER, "open",
+                                  return_value=_Resp(
+                                      b"{}", [("Content-Type",
+                                               "application/json")])):
+            response = asyncio.run(imagehub.api_tts_gw("api/speak", request))
+        self.assertEqual(response.status_code, 200)

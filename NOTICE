@@ -1,5 +1,12 @@
 ImageHub
 
+2026-12-16  v0.39.77 TTS 安全释放 v2 Task 1（本地实现，待审查/部署）：
+- `users` 只代表已 acquire 的执行权；keepalive 4xx 只标 releasing，users>0 时不停模型/不放卡；put 在 releasing 时也递减匹配 token，users=0 才启动回收。
+- 新 acquire 在 releasing 时等待新一代，不能复用旧票；首次回收即由后台 single-flight 执行，按 release_token+users 复核，旧代次不卸载新任务，失败每 5 秒重试且成功后才清状态。
+- `api_tts_gw` 的 acquire 等待移入 `run_in_threadpool`，避免同步等待阻塞事件循环。
+- 新增 v2 生命周期、失败重试、并发 single-flight、真实异步 worker 双条目和 async 等待测试；完整 pytest 702 passed、99 subtests passed、10 个既有失败，未增加。
+- 本项不实现网关 hard 终止/持票 hold，也不宣称完整安全释放或 P1 完成；Task 2 验收前不单独部署。
+
 2026-12-16  v0.39.76 P0b oldest_wait_s 全链路（已部署 50/70/71）：
 - main 代码提交 `820688a`；团队审查 Approved 且独立 `/code-review` 无发现。三机 app.py SHA-256 均为 `9546ce505b323d08b4b3d3fb6b379fbef150f4c8fb2b6a573466fe87d68c99c1`；50 index.html 为 `7572ce20a0f58b222506eb6e91ca393f55696499b6f21d78d7dd2441815c862b`；71 ocr_gateway.py 为 `7b621c232b20102efcb6ab77cf8300c3c07d86d9cb3b673d784128621ea6b225`。
 - 回滚备份：50 app.py/index.html、70/71 app.py、71 `/opt/Aster/ocr-gateway/ocr_gateway.py` 均保存为对应路径 `*.bak-20261216-0.39.75-before-820688a`。

@@ -1,0 +1,179 @@
+"""P1 TTS 安全释放 v2：租约 users、撤销与后台 single-flight。"""
+
+import os
+import tempfile
+import threading
+import time
+import unittest
+from unittest import mock
+import urllib.error
+
+TMP = tempfile.mkdtemp(prefix="imagehub-tts-lease-v2-")
+os.environ.setdefault("IMAGEHUB_DB", os.path.join(TMP, "imagehub.db"))
+os.environ.setdefault("IMAGEHUB_OUTPUT", os.path.join(TMP, "output"))
+os.environ.setdefault("IMAGEHUB_RUN", os.path.join(TMP, "run"))
+
+import app as imagehub  # noqa: E402
+
+
+class TTSLeaseV2Tests(unittest.TestCase):
+    def setUp(self):
+        self._role = mock.patch.object(imagehub, "APP_ROLE", "node")
+        self._lease = mock.patch.dict(
+            imagehub._TTS_LEASE,
+            {"id": "lease-old", "epoch": 7, "expires": 4102444800.0,
+             "users": 1, "acquiring": False, "releasing": False,
+             "release_token": ""}, clear=True)
+        self._threads = mock.patch.dict(
+            imagehub._TTS_LEASE_THREAD, {"t": None, "release": None}, clear=True)
+        self._role.start()
+        self._lease.start()
+        self._threads.start()
+
+    def tearDown(self):
+        self._threads.stop()
+        self._lease.stop()
+        self._role.stop()
+
+    def test_revocation_with_users_does_not_stop_or_release(self):
+        error = urllib.error.HTTPError(
+            "https://center", 404, "unknown", {}, None)
+        with mock.patch.object(imagehub.time, "sleep", return_value=None), \
+                mock.patch.object(imagehub, "_center_lease_post",
+                                  side_effect=error), \
+                mock.patch.object(imagehub, "_tts_stop") as stop, \
+                mock.patch.object(imagehub,
+                                  "_tts_lease_start_release_retry") as start:
+            imagehub._tts_lease_keepalive()
+        self.assertEqual(imagehub._TTS_LEASE["users"], 1)
+        self.assertEqual(imagehub._TTS_LEASE["id"], "lease-old")
+        self.assertTrue(imagehub._TTS_LEASE["releasing"])
+        stop.assert_not_called()
+        start.assert_not_called()
+
+    def test_put_decrements_users_even_while_releasing(self):
+        imagehub._TTS_LEASE.update(
+            users=2, releasing=True, release_token="lease-old:7")
+        with mock.patch.object(imagehub,
+                               "_tts_lease_start_release_retry") as start:
+            imagehub._tts_lease_put("lease-old:7")
+            self.assertEqual(imagehub._TTS_LEASE["users"], 1)
+            start.assert_not_called()
+            imagehub._tts_lease_put("lease-old:7")
+        self.assertEqual(imagehub._TTS_LEASE["users"], 0)
+        start.assert_called_once_with("lease-old", 7)
+
+    def test_last_put_only_schedules_background_release(self):
+        with mock.patch.object(imagehub, "_tts_stop") as stop, \
+                mock.patch.object(imagehub,
+                                  "_tts_lease_start_release_retry") as start:
+            imagehub._tts_lease_put("lease-old:7")
+        self.assertTrue(imagehub._TTS_LEASE["releasing"])
+        self.assertEqual(imagehub._TTS_LEASE["release_token"], "lease-old:7")
+        start.assert_called_once_with("lease-old", 7)
+        stop.assert_not_called()
+
+    def test_releasing_acquire_waits_then_uses_new_generation(self):
+        imagehub._TTS_LEASE.update(releasing=True, release_token="lease-old:7")
+
+        def install_new(*_args):
+            imagehub._TTS_LEASE.update(
+                id="lease-new", epoch=8, expires=4102444800.0,
+                users=0, releasing=False, release_token="")
+
+        with mock.patch.object(imagehub, "_node_center_creds",
+                               return_value=("https://center", "token")), \
+                mock.patch.object(imagehub._TTS_LEASE_CV, "wait",
+                                  side_effect=install_new):
+            token = imagehub._tts_lease_acquire(wait_s=30)
+        self.assertEqual(token, "lease-new:8")
+        self.assertEqual(imagehub._TTS_LEASE["users"], 1)
+    def test_failed_release_retries_and_clears_only_after_success(self):
+        imagehub._TTS_LEASE.update(
+            users=0, releasing=True, release_token="lease-old:7")
+        with mock.patch.object(
+                imagehub, "_tts_release_domain_once",
+                side_effect=[RuntimeError("busy"), None]) as release, \
+                mock.patch.object(imagehub.time, "sleep", return_value=None):
+            imagehub._tts_lease_release_retry("lease-old", 7)
+        self.assertEqual(release.call_count, 2)
+        self.assertEqual(imagehub._TTS_LEASE["id"], "")
+        self.assertFalse(imagehub._TTS_LEASE["releasing"])
+
+    def test_concurrent_release_current_unloads_only_once(self):
+        imagehub._TTS_LEASE.update(
+            users=0, releasing=True, release_token="lease-old:7")
+        barrier = threading.Barrier(2)
+
+        def run_release():
+            barrier.wait(timeout=2)
+            imagehub._tts_lease_release_current("lease-old", 7)
+
+        with mock.patch.object(imagehub, "_tts_release_domain_once",
+                               side_effect=lambda *a: time.sleep(0.05)) as release:
+            threads = [threading.Thread(target=run_release) for _ in range(2)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=2)
+        self.assertTrue(all(not thread.is_alive() for thread in threads))
+        release.assert_called_once_with("lease-old", 7)
+
+    def test_async_worker_two_items_can_release_between_items(self):
+        imagehub._TTS_LEASE.update(
+            id="", epoch=0, expires=0.0, users=0,
+            releasing=False, release_token="")
+        job = {"id": "job-two", "status": "queued", "created": time.time(),
+               "created_mono": time.monotonic(), "owner": "u:test",
+               "kind": "compare", "grp": "g1", "text": "hello",
+               "language": "Chinese",
+               "items": [{"model": "qwen3-tts", "status": "queued"},
+                         {"model": "qwen3-tts", "status": "queued"}]}
+        tokens = []
+        released = []
+        sequence = iter((1, 2))
+
+        def center_post(path, payload, timeout=15):
+            if path.endswith("/acquire"):
+                epoch = next(sequence)
+                return {"lease_id": f"lease-{epoch}", "epoch": epoch,
+                        "expires_at": time.time() + 1800}
+            if path.endswith("/release"):
+                released.append(payload["lease_id"])
+                return {"ok": True}
+            raise AssertionError(path)
+
+        def generate_item(_kind, _job, _item):
+            token = imagehub._tts_lease_acquire(wait_s=30)
+            self.assertTrue(token)
+            tokens.append(token)
+            try:
+                return b"RIFFwav", "custom", "speaker", "label"
+            finally:
+                imagehub._tts_lease_put(token)
+
+        with mock.patch.dict(imagehub._tts_synth_jobs, {"job-two": job},
+                             clear=True), \
+                mock.patch.object(imagehub, "_node_center_creds",
+                                  return_value=("https://center", "token")), \
+                mock.patch.object(imagehub, "_center_lease_post",
+                                  side_effect=center_post), \
+                mock.patch.object(imagehub, "_tts_stop", return_value=None), \
+                mock.patch.object(imagehub, "_tts_job_item",
+                                  side_effect=generate_item), \
+                mock.patch.object(imagehub, "_tts_save_result",
+                                  return_value=("audio-id", "file.wav")), \
+                mock.patch.object(imagehub, "_wav_duration_bytes",
+                                  return_value=0.0):
+            imagehub._tts_synth_worker("job-two")
+            deadline = time.monotonic() + 2
+            while len(released) < 2 and time.monotonic() < deadline:
+                time.sleep(0.01)
+        self.assertEqual([item["status"] for item in job["items"]],
+                         ["ok", "ok"])
+        self.assertEqual(tokens, ["lease-1:1", "lease-2:2"])
+        self.assertEqual(released, ["lease-1", "lease-2"])
+
+
+if __name__ == "__main__":
+    unittest.main()
