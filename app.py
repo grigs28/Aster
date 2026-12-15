@@ -10139,15 +10139,21 @@ def _tts_obs_adjust(name, delta):
         _TTS_OBS[name] = max(0, cur + int(delta))
 
 
-def _tts_obs_snapshot():
+def _tts_obs_snapshot(include_wait=False):
     with _TTS_OBS_LOCK:
-        return {
+        out = {
             "lease_waiters": _node_obs_nonneg_int(
                 _TTS_OBS.get("lease_waiters", 0), "obs.lease_waiters"),
             "extra_load_active": _node_obs_nonneg_int(
                 _TTS_OBS.get("extra_load_active", 0),
                 "obs.extra_load_active"),
         }
+        if include_wait:
+            # 计数与最早等待使用同一锁内快照，避免网关网络前后代次不一致。
+            out["lease_oldest_s"] = (
+                max(0.0, time.monotonic() - min(_TTS_OBS_WAIT_TIMES.values()))
+                if _TTS_OBS_WAIT_TIMES else None)
+        return out
 
 
 def _tts_obs_wait_enter(key):
@@ -10162,13 +10168,6 @@ def _tts_obs_wait_exit(key):
     with _TTS_OBS_LOCK:
         if _TTS_OBS_WAIT_TIMES.pop(key, None) is not None:
             _TTS_OBS["lease_waiters"] = len(_TTS_OBS_WAIT_TIMES)
-
-
-def _tts_lease_oldest_wait():
-    with _TTS_OBS_LOCK:
-        if not _TTS_OBS_WAIT_TIMES:
-            return None
-        return max(0.0, time.monotonic() - min(_TTS_OBS_WAIT_TIMES.values()))
 
 
 @contextlib.contextmanager
@@ -10572,6 +10571,7 @@ def _node_obs_tts_payload(deadline=None, clock=None, sched_targets=None,
         async_queued = 0
         between_items_active = 0
         now_wall = time.time()
+        now_mono = time.monotonic()
         for job in _tts_synth_jobs.values():
             if not isinstance(job, dict):
                 raise ValueError("async TTS 任务不是对象")
@@ -10579,7 +10579,12 @@ def _node_obs_tts_payload(deadline=None, clock=None, sched_targets=None,
             if status == "queued":
                 async_queued += 1
                 created = job.get("created")
-                if isinstance(created, bool) or not isinstance(created, (int, float)):
+                created_mono = job.get("created_mono")
+                if (isinstance(created_mono, (int, float))
+                        and not isinstance(created_mono, bool)):
+                    async_oldest.append(_node_obs_oldest_wait(
+                        now_mono - float(created_mono), "async.created_mono"))
+                elif isinstance(created, bool) or not isinstance(created, (int, float)):
                     async_oldest.append(None)
                 else:
                     async_oldest.append(_node_obs_oldest_wait(
@@ -10601,7 +10606,7 @@ def _node_obs_tts_payload(deadline=None, clock=None, sched_targets=None,
     lease_epoch = _node_obs_nonneg_int(lease_epoch, "_TTS_LEASE.epoch")
     if not lease_id:
         lease_epoch = 0
-    obs = _tts_obs_snapshot()
+    obs = _tts_obs_snapshot(include_wait=True)
     lease_waiters = obs["lease_waiters"]
     extra_load_active = obs["extra_load_active"]
 
@@ -10668,7 +10673,7 @@ def _node_obs_tts_payload(deadline=None, clock=None, sched_targets=None,
                    + gw_waiting + loading_extra)
     oldest_values = local_oldest + gw_oldest + async_oldest
     if lease_waiters:
-        oldest_values.append(_tts_lease_oldest_wait())
+        oldest_values.append(obs["lease_oldest_s"])
     if loading_extra:
         oldest_values.append(None)
     oldest_wait_s = _node_obs_oldest_max(oldest_values, queue_depth)
@@ -12904,6 +12909,7 @@ def _tts_job_submit(job, owner):
             raise HTTPException(429, "你已有语音合成任务在排队，请稍后再试")
         if len(outstanding) >= 4:
             raise HTTPException(429, "语音合成任务已满，请稍后再试")
+        job.setdefault("created_mono", time.monotonic())
         _tts_synth_jobs[job["id"]] = job
     threading.Thread(target=_tts_synth_worker, args=(job["id"],), daemon=True).start()
     return {"job_id": job["id"], "grp": job["grp"]}

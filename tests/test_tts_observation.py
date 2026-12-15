@@ -255,7 +255,8 @@ def test_adapter_oldest_wait_combines_scheduler_gateway_and_async(env, monkeypat
                         lambda timeout=2: copy.deepcopy(gateway))
     with imagehub._tts_synth_jobs_lock:
         imagehub._tts_synth_jobs.update({
-            "old": {"status": "queued", "created": time.time() - 8.0,
+            "old": {"status": "queued", "created": time.time() - 1000.0,
+                    "created_mono": time.monotonic() - 8.0,
                     "items": [{"status": "queued"}]},
         })
     out = imagehub._node_obs_tts_payload()
@@ -268,6 +269,23 @@ def test_adapter_oldest_wait_includes_lease_waiter(env):
         imagehub._TTS_OBS["lease_waiters"] = 1
     out = imagehub._node_obs_tts_payload()
     assert 5.0 <= out["oldest_wait_s"] <= 8.0
+
+
+def test_lease_wait_count_and_oldest_share_atomic_snapshot(env, monkeypatch):
+    with imagehub._TTS_OBS_LOCK:
+        imagehub._TTS_OBS_WAIT_TIMES["old"] = time.monotonic() - 5.0
+        imagehub._TTS_OBS["lease_waiters"] = 1
+
+    def change_during_gateway(timeout=2):
+        with imagehub._TTS_OBS_LOCK:
+            imagehub._TTS_OBS_WAIT_TIMES.pop("old", None)
+            imagehub._TTS_OBS_WAIT_TIMES["new"] = time.monotonic()
+            imagehub._TTS_OBS["lease_waiters"] = 1
+        return copy.deepcopy(EMPTY_GW)
+
+    monkeypatch.setattr(imagehub, "_gateway_queue_snapshot", change_during_gateway)
+    out = imagehub._node_obs_tts_payload()
+    assert 4.0 <= out["oldest_wait_s"] <= 7.0
 
 
 def test_adapter_local_qwen_active_waiting_and_counters(env, monkeypatch):

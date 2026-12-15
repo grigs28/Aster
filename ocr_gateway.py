@@ -263,7 +263,7 @@ def _waiting_enter():
     global _waiting, _waiting_since
     key = uuid.uuid4().hex
     with _lease_lock:
-        _waiting_times[key] = time.time()
+        _waiting_times[key] = time.monotonic()
         _waiting = len(_waiting_times)
         _waiting_since = min(_waiting_times.values())
     return key
@@ -281,7 +281,7 @@ def _serving_waiting_snapshot():
     """同一锁内返回 serving/waiting/剩余等待者的最长时间。"""
     with _lease_lock:
         waiting = len(_waiting_times)
-        oldest = (max(0.0, time.time() - min(_waiting_times.values()))
+        oldest = (max(0.0, time.monotonic() - min(_waiting_times.values()))
                   if waiting else 0.0)
         return max(0, int(_serving)), waiting, oldest
 

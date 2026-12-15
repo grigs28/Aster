@@ -297,7 +297,7 @@ def test_waiting_oldest_tracks_remaining_waiter_after_first_leaves():
         gateway._waiting_since = 0.0
         gateway._waiting_times = {}
     try:
-        with mock.patch.object(gateway.time, "time",
+        with mock.patch.object(gateway.time, "monotonic",
                                side_effect=[0.0, 10.0, 30.0]):
             first = gateway._waiting_enter()
             second = gateway._waiting_enter()

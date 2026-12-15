@@ -294,6 +294,36 @@ class ClusterHeartbeatAuthTests(_TempDBTestCase):
                    if "UPDATE cluster_leases" in s]
         self.assertEqual(len(updates), 2)
 
+    def test_sqlite_existing_cluster_status_migrates_and_preserves_row(self):
+        conn = imagehub.db()
+        try:
+            conn.execute("DROP TABLE IF EXISTS cluster_status")
+            conn.execute("""CREATE TABLE cluster_status(
+                server_id TEXT, domain TEXT, lease_id TEXT, epoch BIGINT,
+                active_jobs INTEGER, queue_depth INTEGER,
+                loaded TEXT, gpu_usage TEXT, updated DOUBLE PRECISION,
+                PRIMARY KEY(server_id, domain))""")
+            conn.execute(
+                "INSERT INTO cluster_status VALUES(?,?,?,?,?,?,?,?,?)",
+                ("srv-old", "IMG", "lease-old", 1, 0, 0, "[]", "{}", 1.0))
+            conn.commit()
+        finally:
+            conn.close()
+        imagehub._cluster_ready = False
+        with mock.patch.object(imagehub, "_cluster_sweep_loop", return_value=None):
+            imagehub._cluster_ensure()
+        conn = imagehub.db()
+        try:
+            columns = [r[1] for r in conn.execute(
+                "PRAGMA table_info(cluster_status)").fetchall()]
+            row = conn.execute(
+                "SELECT lease_id,oldest_wait_s FROM cluster_status "
+                "WHERE server_id='srv-old'").fetchone()
+        finally:
+            conn.close()
+        self.assertIn("oldest_wait_s", columns)
+        self.assertEqual(row, ("lease-old", None))
+
     def test_admin_endpoint_requires_admin_not_node_token(self):
         """管理端点保留管理员鉴权；节点 token 不能替代管理员。"""
         r = self._admin_post({"domain": "IMG"}, headers={})
