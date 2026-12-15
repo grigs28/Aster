@@ -706,6 +706,8 @@ curl -H "X-Api-Key: ih-..." -X POST http://<IP>:5576/api/speak \
 | 图像与 TTS 同时请求 | 按到达顺序 FIFO 排队，不共存 |
 | 空闲 | 不自动卸载 |
 
+> **P0b 阶段一当前部署状态（2026-12-15）**：0.39.65 已合并 `main`（提交 `65d2e22`）并部署 50/70/71；生产实测 ASR 心跳与 `server_time` 正常，心跳坏 token 大请求 401、有效 token 大请求 413，公开 8443/模型转发通过，drain 与临时 OCR 防火墙均已恢复。完整测试 412 passed、10 个既有失败，未触发真实 GPU 生成。TTS 完整统一适配器、OCR/PADDLEOCR 队列、完整 P0 验收与 P2A 权限修复仍未完成；回滚与验收见 NOTICE。
+>
 > **P0a 当前部署状态（2026-12-15）**：0.39.63 已合并 `main`（代码提交 `080c55d`）并部署 50/70/71；生产实测 5 个 slots、18 个 shapes，70/71 的 IMG/VID 心跳正常，公开 8443/version 与模型转发通过，drain 和临时 OCR 防火墙均已恢复。完整测试为 358 passed、10 个既有失败，未触发真实 GPU 生成。回滚备份与部署窗口见 NOTICE；以下各 Task 的“未部署”文字保留其实施时历史状态。
 >
 > **GPU 卡池 P0a 只读观测（0.39.60，已push远端 feat/gpu-pool-p0-observability，未部署生产）**：`GET /api/cluster/status` 向后兼容增加 `slots`（每槽 `server_id/gpu/state/holder/lease_id/health`，另有 `reserved`）与 `shapes`（逐域逐模型保留原始 `gpus/workers/cards`，不求并集）；离线/未知槽位显示 `unknown`，`reserved` 独立显示且不显示空闲，已释放/过期租约槽位保守显示 `unknown` 而非确定 `free`。快照只读，不调用 acquire/release/grant、不写 settings，不进入路由/租约/队列/模型控制；仅覆盖 P0a 基础观测，不代表完整 P0/P0b，缺测域与心跳仍保持 unknown。前端只读看板见 0.39.63，节点心跳生产者见 0.39.62。

@@ -1,5 +1,12 @@
 ImageHub
 
+2026-12-15  v0.39.65 GPU 卡池 P0b 阶段一已合并 main 并部署 50/70/71：
+- `main` 已快进并推送至 `65d2e22`（包含 Task 1 ASR 只读队列观测 0.39.64、Task 2 P0a 加固 0.39.65、Task 3 业务位置/owner 只读矩阵）；部署文件与提交一致：app.py SHA-256 `14427e2bd6388f037d19242cf1bf6cbde491e1961c5b6c519cee6a1a82259760`，50 index.html `2a9a740f435f619e590c89641669904557d2d76c8b560828fa9b8ec0da14fbb6`，70/71 asr_multi/gateway.py `501f7c6348f17449103958e0c538fad216f93b84d87889ea920a93bb968d8f53`。
+- 部署窗口先备份并校验新文件、drain `srv-70`/`srv-d314847b`、在 71 临时阻断 5555/5562 外部 NEW 连接（保留既有连接与回环）；连续三次采样确认中心无转发/异步痕迹、70/71 同步与 TTS 队列空闲、70 ASR 网关在途为 0、70 TTS 网关 loading_total=0、71 OCR/PADDLEOCR 空闲且无外部 OCR 连接后，按 50→71→70 滚动重启（70 同时重启 asr-multi 以加载 `/api/queue`）。验收后解除 drain、删除临时防火墙规则并恢复入口。
+- 回滚文件：50 `/opt/Aster/app.py.bak-20261215-0.39.63-before-65d2e22`、`/opt/Aster/index.html.bak-20261215-0.39.63-before-65d2e22`；70/71 `/opt/vLLM/imagehub/app.py.bak-20261215-0.39.63-before-65d2e22`、`/opt/vLLM/imagehub/asr_multi/gateway.py.bak-20261215-0.39.63-before-65d2e22`。
+- 生产验收：三机 `/api/version=0.39.65`，相关服务 active；50 `/api/cluster/status` 返回 `server_time`，70 ASR 心跳新鲜（active_jobs=0/queue_depth=0）；70 ASR `/api/queue` 无 Key 为 403、带 BFF Key 的周期请求为 200；坏 token + 70000 字节请求体为 401、有效 token + 70000 字节请求体为 413；公开 8443/version=0.39.65、models=200，drain 恢复 false，OCR 5555/5562 恢复监听、PADDLEOCR idle。完整 pytest 为 412 passed、10 个既有失败（失败集合与基线一致）；未触发真实 GPU 生成。70 启动日志仍有既有 `_node_bind_check` 找不到 `ss` 的 warning/Traceback，应用正常 startup，无新增业务异常。
+- 边界：P0b 仍未完成 TTS 完整统一适配器（async/租约等待/loading_total/双路径去重）、OCR/PADDLEOCR 队列与心跳、完整 P0 验收；P2A 权限修复未实施；不宣称完整 P0/P0b。
+
 2026-12-15  v0.39.65 GPU 卡池 P0b Task 3：全业务位置与 owner 权限只读矩阵 + P0b 阶段验收记录（仅文档；功能分支 Task 1/2 代码已 push，Task 3 文档本地提交未 push，未部署生产）：
 - 新增 `docs/GPU卡池业务位置与权限矩阵-2026-12-15.md`（已先登记 `docs/INDEX.md`）：按 IMG/VID/TTS/ASR/OCR/PADDLEOCR 列出入口/中心转发 vs 直连、任务/队列/历史/文件/音色存储位置、读取/下载/删除/轮询接口、当前 owner/管理员过滤与多机亲和风险；明确 IMG `jobs` 无 owner/server_id；VID/ASR 有 owner 语义，ASR batch-delete body `apikey` 鉴权身份与非管理员 owner 过滤身份不一致；TTS `tts_audio`、BFF/tts_multi 两套音色库与网关 `tts_jobs.db` 均无 owner，`_tts_caller()` 未读取 `forwarded_user`，异步 `_tts_synth_jobs` 仅内存 owner；OCR 直连 5555/5562 不纳入中心业务路由，OCR/PADDLEOCR 在 Aster 侧无 owner/任务结果库；无通用 object_id/file→server_id，跨节点历史列表/删除/下载缺失或字段不同。
 - P0b 完成/未完成清单：已完成 IMG/VID 可靠心跳、ASR 网关只读队列与心跳、`server_time`、64 KiB 请求体上限、按本机 shapes 过滤与只读矩阵；未完成 TTS 完整统一适配器（async、租约等待、loading_total、双路径去重）、OCR/PADDLEOCR 队列与心跳、P2A 权限修复、完整 P0 验收；不宣称完整 P0/P0b。
