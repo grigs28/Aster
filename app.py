@@ -60,7 +60,7 @@ from starlette.concurrency import run_in_threadpool
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.39.68"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.39.69"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-15"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -6459,6 +6459,11 @@ _cluster_epoch = {}       # server_id -> int
 _cluster_status = {}      # (server_id, domain) -> dict
 _cluster_ready = False
 _cluster_sweeper = None
+try:
+    _CLUSTER_HISTORY_TTL_S = max(3600, int(os.environ.get(
+        "IMAGEHUB_CLUSTER_HISTORY_TTL_S", "604800")))
+except (TypeError, ValueError):
+    _CLUSTER_HISTORY_TTL_S = 604800
 
 
 def _cluster_server_ok(server_id):
@@ -7028,7 +7033,35 @@ def _cluster_dispatch_waiters_locked():
     return changed
 
 
+def _cluster_lease_history_cleanup_once(now=None):
+    """删除过期 released 历史，保留每服务器最大 epoch 下界。
+
+    只清理数据库历史，不修改内存 `_cluster_leases`，因此不改变现有观测
+    中 released 槽位的保守 unknown 语义。`updated<=0` 视为未知时间，保留。
+    """
+    now = time.time() if now is None else float(now)
+    cutoff = now - _CLUSTER_HISTORY_TTL_S
+    conn = db()
+    try:
+        rows = conn.execute(
+            "SELECT server_id, MAX(epoch) FROM cluster_leases "
+            "GROUP BY server_id").fetchall()
+        deleted = 0
+        for sid, max_epoch in rows:
+            cur = conn.execute(
+                "DELETE FROM cluster_leases WHERE server_id=? "
+                "AND state='released' AND updated > 0 AND updated < ? "
+                "AND epoch < ?",
+                (sid, cutoff, int(max_epoch or 0)))
+            deleted += max(0, int(cur.rowcount or 0))
+        conn.commit()
+        return deleted
+    finally:
+        conn.close()
+
+
 def _cluster_sweep_loop():
+    next_history = time.time() + 55  # 启动后至少 60s（首次 5s tick 后）
     while True:
         time.sleep(5)
         try:
@@ -7038,6 +7071,11 @@ def _cluster_sweep_loop():
                     if l["state"] == "active" and l["expires_at"] and l["expires_at"] <= now:
                         _cluster_release_locked(l["lease_id"])
                 _cluster_dispatch_waiters_locked()
+            # 历史清理不持有租约锁，不阻塞授予/释放；失败留到次日重试。
+            now = time.time()
+            if now >= next_history:
+                next_history = now + 86400
+                _cluster_lease_history_cleanup_once(now)
         except Exception:
             logger.warning("cluster sweep failed", exc_info=True)
 
