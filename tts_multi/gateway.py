@@ -2193,57 +2193,34 @@ def _wait_idle(models, timeout=300):
 @app.post("/api/unload", dependencies=[Depends(require_admin)])
 def unload(req: dict | None = None):
     model = (req or {}).get("model") or ""
-    hard = (req or {}).get("hard") is True
-    hold = (req or {}).get("hold") is True
     if model and model in WORKERS:
         _sched.block(model)                # 原子：先拒绝新请求，再 drain 后卸载
-        held = False
         try:
             if _wait_idle([model]):
                 raise HTTPException(409, f"{model} 仍有在途请求，稍后再试")
             with _with_switch_locks(model):
-                if hard:
-                    _unload_model(model, hard=True)
-                else:
-                    _unload_model(model)
+                _unload_model(model)
                 if _resident["model"] == model:
                     _resident["model"] = None
-            held = hold
-            return {"ok": True, "held": held}
         except TimeoutError:
             raise HTTPException(503, "切换锁繁忙，请重试")
         finally:
-            if not held:
-                _sched.unblock(model)
+            _sched.unblock(model)
+        return {"ok": True}
     for m in WORKERS:
         _sched.block(m)
-    held = False
     try:
         busy = _wait_idle(list(WORKERS))
         for m in WORKERS:
             if m in busy:
                 continue                   # 有在途请求的模型保留，避免 503
-            if hard:
-                _unload_model(m, hard=True)
-            else:
-                _unload_model(m)
+            _unload_model(m)
         if not busy:
             _resident["model"] = None
-            # 中心 release 前保持全域阻塞；调用方必须显式 /api/unblock。
-            held = hold
     finally:
-        if not held:
-            for m in WORKERS:
-                _sched.unblock(m)
-    return {"ok": True, "skipped": busy, "held": held}
-
-
-@app.post("/api/unblock", dependencies=[Depends(require_admin)])
-def unblock_models():
-    """解除 hard/hold 释放流程保持的全域准入阻塞。"""
-    for m in WORKERS:
-        _sched.unblock(m)
-    return {"ok": True}
+        for m in WORKERS:
+            _sched.unblock(m)
+    return {"ok": True, "skipped": busy}
 
 
 @app.post("/api/speak", dependencies=[Depends(require_key)])
