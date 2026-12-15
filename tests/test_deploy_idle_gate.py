@@ -1000,6 +1000,139 @@ class CenterForwardCounterTests(_IdleGateTestCase):
             self.assertEqual(imagehub._forward_active_count(), 0)
         self.assertEqual(imagehub._forward_active_count(), 0)
 
+    @staticmethod
+    def _blocking_opener(opened, finish):
+        class _Resp:
+            status = 200
+            headers = {"content-type": "application/json"}
+
+            def read(self):
+                return b'{"ok":true}'
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        class BlockingOpener:
+            def open(self, req, timeout=None):
+                opened.set()
+                if not finish.wait(2):
+                    raise RuntimeError("test opener timeout")
+                return _Resp()
+
+        return BlockingOpener()
+
+    def test_cancelled_before_do_starts_releases_count(self):
+        called = []
+
+        async def fake_run_in_threadpool(func):
+            called.append(func)
+            raise asyncio.CancelledError()
+
+        imagehub._forward_auth_ok = lambda req, body: True
+        imagehub._forward_target = lambda path: (
+            "http://127.0.0.1:5578/agent/proxy/5569", "tok-a", "srv-a")
+        with mock.patch.object(imagehub, "run_in_threadpool",
+                               fake_run_in_threadpool):
+            async def go():
+                with self.assertRaises(asyncio.CancelledError):
+                    await imagehub._center_forward(
+                        self._request(
+                            "/v1/images/generations", method="POST",
+                            body=b'{"p":1}'),
+                        lambda req: (_ for _ in ()).throw(
+                            AssertionError("call_next should not run")))
+            asyncio.run(go())
+        self.assertEqual(len(called), 1)
+        # _do 从未启动：外层 outer_done 必须释放计数
+        self.assertEqual(imagehub._forward_active_count(), 0)
+
+    def test_worker_late_start_recounts_and_releases(self):
+        opened = threading.Event()
+        finish = threading.Event()
+        captured = []
+
+        async def fake_run_in_threadpool(func):
+            captured.append(func)
+            raise asyncio.CancelledError()
+
+        imagehub._forward_auth_ok = lambda req, body: True
+        imagehub._forward_target = lambda path: (
+            "http://127.0.0.1:5578/agent/proxy/5569", "tok-a", "srv-a")
+        with mock.patch.object(imagehub, "run_in_threadpool",
+                               fake_run_in_threadpool), \
+                mock.patch.object(imagehub, "_AGENT_OPENER",
+                                  self._blocking_opener(opened, finish)):
+            async def go():
+                with self.assertRaises(asyncio.CancelledError):
+                    await imagehub._center_forward(
+                        self._request(
+                            "/v1/images/generations", method="POST",
+                            body=b'{"p":1}'),
+                        lambda req: (_ for _ in ()).throw(
+                            AssertionError("call_next should not run")))
+            asyncio.run(go())
+            # 外层先取消/释放，工作线程尚未启动
+            self.assertEqual(imagehub._forward_active_count(), 0)
+            self.assertEqual(len(captured), 1)
+            t = threading.Thread(target=captured[0], daemon=True)
+            t.start()
+            self.assertTrue(opened.wait(2))
+            # 线程稍后启动：worker_start 发现未计数则重新 inc
+            self.assertEqual(imagehub._forward_active_count(), 1)
+            finish.set()
+            t.join(2)
+            self.assertFalse(t.is_alive())
+            self.assertEqual(imagehub._forward_active_count(), 0)
+
+    def test_forward_lease_repeated_idempotent(self):
+        imagehub._forward_active_inc()
+        lease = imagehub._ForwardLease()
+        self.assertEqual(imagehub._forward_active_count(), 1)
+        lease.outer_done()
+        lease.outer_done()
+        self.assertEqual(imagehub._forward_active_count(), 0)
+        lease.worker_start()
+        lease.worker_start()
+        self.assertEqual(imagehub._forward_active_count(), 1)
+        lease.worker_done()
+        lease.worker_done()
+        self.assertEqual(imagehub._forward_active_count(), 0)
+        lease.outer_done()
+        lease.worker_done()
+        self.assertEqual(imagehub._forward_active_count(), 0)
+
+    def test_forward_lease_concurrent_done_idempotent(self):
+        imagehub._forward_active_inc()
+        lease = imagehub._ForwardLease()
+        lease.worker_start()
+        self.assertEqual(imagehub._forward_active_count(), 1)
+        barrier = threading.Barrier(10)
+        errors = []
+
+        def run(op):
+            try:
+                barrier.wait(2)
+                op()
+            except Exception as e:
+                errors.append(e)
+
+        ops = [lease.outer_done] * 5 + [lease.worker_done] * 5
+        threads = [threading.Thread(target=run, args=(op,), daemon=True)
+                   for op in ops]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(2)
+        self.assertEqual(errors, [])
+        self.assertFalse(any(t.is_alive() for t in threads))
+        self.assertEqual(imagehub._forward_active_count(), 0)
+        lease.outer_done()
+        lease.worker_done()
+        self.assertEqual(imagehub._forward_active_count(), 0)
+
     def test_inner_helper_exception_still_decrements(self):
         async def call_next(req):
             raise ValueError("local route exploded")

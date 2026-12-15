@@ -1025,36 +1025,48 @@ def _forward_active_dec():
 
 
 class _ForwardLease:
-    """单次中心转发的在途计数租约。
+    """单次中心转发的在途计数状态机（锁内幂等）。
 
-    早退（目标不可用/本地 fallback 等未进入工作线程）由外层 finally
-    立即释放；一旦 handoff 给 `_do` 工作线程，改由 `_do` 的 finally 在
-    实际返回/异常后释放。这样即使外层 await 被取消，计数仍覆盖真实在途
-    的上游请求。
+    初始由调用方 inc 并置 counted=True。`_do` 入口 `worker_start()` 若发现
+    外层已释放（counted=False）会重新 inc 并置 counted=True；`_do` 的
+    finally 调 `worker_done()` 释放在途计数。外层 finally 调 `outer_done()`：
+    工作线程尚未启动则由外层释放；已启动则交给 worker_done 释放。
+    这样取消/limiter checkpoint 不会导致计数永久泄漏，也不会重复 dec/inc。
     """
 
     def __init__(self):
         self._lock = threading.Lock()
-        self._released = False
-        self._handed = False
+        self._counted = True
+        self._worker_started = False
+        self._worker_done = False
+        self._outer_done = False
 
-    def handoff(self):
+    def worker_start(self):
         with self._lock:
-            self._handed = True
-
-    def release(self):
-        with self._lock:
-            if self._released:
+            if self._worker_started or self._worker_done:
                 return
-            self._released = True
-        _forward_active_dec()
+            self._worker_started = True
+            if not self._counted:
+                self._counted = True
+                _forward_active_inc()
 
-    def release_if_not_handed(self):
+    def worker_done(self):
         with self._lock:
-            if self._released or self._handed:
+            if self._worker_done:
                 return
-            self._released = True
-        _forward_active_dec()
+            self._worker_done = True
+            if self._counted:
+                self._counted = False
+                _forward_active_dec()
+
+    def outer_done(self):
+        with self._lock:
+            if self._outer_done:
+                return
+            self._outer_done = True
+            if not self._worker_started and self._counted:
+                self._counted = False
+                _forward_active_dec()
 
 # 路径 -> 域；domain_targets（settings）可显式指定域落到哪台服务器
 _FORWARD_DOMAIN_RULES = (
@@ -1383,7 +1395,7 @@ async def _center_forward_inner(request: Request, call_next, path: str):
         return await _center_forward_authorized(
             request, call_next, path, body, lease)
     finally:
-        lease.release_if_not_handed()
+        lease.outer_done()
 
 
 async def _center_forward_authorized(request: Request, call_next, path: str,
@@ -1421,6 +1433,7 @@ async def _center_forward_authorized(request: Request, call_next, path: str,
 
     def _do():
         try:
+            lease.worker_start()
             req = urllib.request.Request(
                 url, data=body if body else None, headers=headers,
                 method=request.method)
@@ -1432,15 +1445,14 @@ async def _center_forward_authorized(request: Request, call_next, path: str,
                         list(e.headers.items()) if e.headers else [],
                         e.read())
         finally:
-            lease.release()
+            lease.worker_done()
 
-    lease.handoff()
     try:
         status, hdrs, data = await run_in_threadpool(_do)
     except Exception:
-        # 工作线程未启动即失败时兜底释放；已由 _do finally 释放则为幂等 no-op。
-        # CancelledError 不在此捕获，继续向上传播；工作线程结束时由 _do 释放。
-        lease.release()
+        # 工作线程未启动即失败时由外层 outer_done 释放；已由 _do 的
+        # worker_done 释放则为幂等 no-op。CancelledError 不在此捕获，继续
+        # 向上传播；工作线程结束时由 _do 的 worker_done 释放。
         return JSONResponse({"error": "域 API 不可达", "reason": "domain_unreachable"},
                             status_code=503)
     skip = {"content-length", "transfer-encoding", "connection", "set-cookie"}
