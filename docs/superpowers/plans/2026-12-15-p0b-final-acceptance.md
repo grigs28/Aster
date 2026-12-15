@@ -17,10 +17,10 @@
 
 ### Task 1: oldest_wait_s 全链路
 
-- [ ] RED：IMG/VID/ASR 取匹配目标最大 oldest_wait_s；TTS 合并本地/网关、租约等待与 async queued 最早时间；OCR/PADDLEOCR 从网关 health 传递。
-- [ ] 中心心跳支持可空 `oldest_wait_s`：缺字段/None=unknown，数值仅接受非负有限 int/float；旧节点不得伪装 0。
-- [ ] `cluster_status` 增加可空列，内存、SQLite/openGauss 写入与 `/api/cluster/status` 输出一致；前端缺字段显示 unknown。
-- [ ] 完整回归、独立审查、版本升级、维护窗口部署与生产只读验证。
+- [x] RED：IMG/VID/ASR 取匹配目标最大 oldest_wait_s；TTS 合并本地/网关、租约等待与 async queued 最早时间；OCR/PADDLEOCR 从网关 health 传递。
+- [x] 中心心跳支持可空 `oldest_wait_s`：缺字段/None=unknown，数值仅接受非负有限 int/float；旧节点不得伪装 0。
+- [x] `cluster_status` 增加可空列，内存、SQLite/openGauss 写入与 `/api/cluster/status` 输出一致；前端缺字段显示 unknown。
+- [x] 完整回归、独立审查、版本升级、维护窗口部署与生产只读验证。
 
 ### Task 2: OCR/PADDLEOCR 真实业务队列
 
