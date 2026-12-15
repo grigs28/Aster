@@ -3,7 +3,7 @@
 > Aster：中心调度 + 多机 Agent + IMG/VID/TTS/ASR/OCR/PADDLEOCR 各域的统一内容平台（原 ImageHub）；域数量不固定。
 > 支持两条执行后端：**直连 diffusers 服务**（推荐）或 **ComfyUI**；ImageHub 负责后端切换、模型驻留调度、并发排队、历史记录与鉴权。
 
-![version](https://img.shields.io/badge/version-0.39.62-blue)
+![version](https://img.shields.io/badge/version-0.39.63-blue)
 
 ## 访问入口（2026-12-11 起）
 
@@ -687,7 +687,7 @@ curl -H "X-Api-Key: ih-..." -X POST http://<IP>:5576/api/speak \
 | `GET /api/power` · `POST /api/power` | GPU 功耗查询/设置 |
 | `GET /api/history` · `DELETE /api/history/{id}` · `POST /api/history/batch-delete` | 历史记录 |
 | `GET /api/version` | 版本号 |
-| `GET /api/cluster/status` | 管理员：中心租约/等待 + P0a 只读 `slots`/`shapes` 观测快照（0.39.60，暂未部署） |
+| `GET /api/cluster/status` | 管理员：中心租约/等待 + P0a 只读 `slots`/`shapes` 观测快照（0.39.60）+ 服务器页只读卡池看板数据来源（0.39.63，暂未部署） |
 | `POST /api/cluster/heartbeat` · `POST /api/cluster/lease/heartbeat` | 域心跳：旧管理端（管理员鉴权，body `server_id`）与节点专用端（`X-Agent-Token` → sid，忽略 body sid）；P0a Task 2（0.39.61）+ Task 3 节点被动生产者（0.39.62 含 fix round 2，5s 目标节拍+单轮有界，仅可靠生产 IMG/VID，TTS 缺测留 P0b，暂未部署） |
 | `GET /api/settings` · `POST /api/settings` | 后端/门控/锁频设置（持久化到 settings.json） |
 | `POST /api/stress36/start` · `POST /api/stress36/stop` · `GET /api/stress36/status` | 3.6 对话压测 |
@@ -705,11 +705,13 @@ curl -H "X-Api-Key: ih-..." -X POST http://<IP>:5576/api/speak \
 | 图像与 TTS 同时请求 | 按到达顺序 FIFO 排队，不共存 |
 | 空闲 | 不自动卸载 |
 
-> **GPU 卡池 P0a 只读观测（0.39.60，仅代码提交/测试，未部署生产）**：`GET /api/cluster/status` 向后兼容增加 `slots`（每槽 `server_id/gpu/state/holder/lease_id/health`，另有 `reserved`）与 `shapes`（逐域逐模型保留原始 `gpus/workers/cards`，不求并集）；离线/未知槽位显示 `unknown`，`reserved` 独立显示且不显示空闲，已释放/过期租约槽位保守显示 `unknown` 而非确定 `free`。快照只读，不调用 acquire/release/grant、不写 settings，不进入路由/租约/队列/模型控制；仅覆盖 P0a 基础观测，不代表完整 P0/P0b，缺测域与心跳仍保持 unknown。前端看板与节点心跳生产者为后续任务。
+> **GPU 卡池 P0a 只读观测（0.39.60，仅代码提交/测试，未部署生产）**：`GET /api/cluster/status` 向后兼容增加 `slots`（每槽 `server_id/gpu/state/holder/lease_id/health`，另有 `reserved`）与 `shapes`（逐域逐模型保留原始 `gpus/workers/cards`，不求并集）；离线/未知槽位显示 `unknown`，`reserved` 独立显示且不显示空闲，已释放/过期租约槽位保守显示 `unknown` 而非确定 `free`。快照只读，不调用 acquire/release/grant、不写 settings，不进入路由/租约/队列/模型控制；仅覆盖 P0a 基础观测，不代表完整 P0/P0b，缺测域与心跳仍保持 unknown。前端只读看板见 0.39.63，节点心跳生产者见 0.39.62。
 >
 > **GPU 卡池 P0a 心跳鉴权入口（0.39.61，仅代码提交/测试，未部署生产）**：新增 `POST /api/cluster/lease/heartbeat`，复用 `_node_lease_auth`（`X-Agent-Token` 或 `Authorization: Bearer`），`server_id` 只来自 token 且忽略 body 自报 sid；缺失/错误/禁用 token 一律 401，错误响应不泄漏 token/hash。旧管理员 `POST /api/cluster/heartbeat` 保留管理员鉴权与 body `server_id`（缺省 `local`，须为 `local` 或已注册启用服务器）语义。两入口共用 `_cluster_heartbeat_put`：`domain` 必填且为合法域（归一为大写）；`lease_id` 字符串（缺省 `""`）；`epoch/active_jobs/queue_depth` 非负整数（缺省 0，拒绝负数/布尔/其它类型）；`loaded_models` 字符串数组（缺省 `[]`）；`gpu_usage` 对象且值为非负有限数值（缺省 `{}`）；非法负载明确 4xx 且不写内存/DB。仅写观测内存 `_cluster_status` 与现有 `cluster_status` 表，DB 失败语义与旧端点一致（内存更新、记录 warning、返回 `{"ok": true}`）；重启后 DB 旧心跳不恢复为实时内存状态；不改变 acquire/release/renew，不从心跳推导 slot 控制状态，不进入路由/租约/TTL/队列/模型控制。节点端点先鉴权后解析请求体：合法 token 下非法 JSON/非对象/标量/无 body 统一 400，坏 token 仍 401；旧管理员端点仍由 FastAPI 预解析，非对象请求体保持 422、字段校验 400。节点生产者与生产可用性验证属后续任务，暂未部署。
 >
 > **GPU 卡池 P0a 节点被动心跳生产者（0.39.62，含 fix round 2，仅代码提交/测试，未部署生产）**：节点 BFF 仅在 `IMAGEHUB_ROLE=node` 启动独立被动守护线程，复用既有中心凭据与 HTTPS/CA 禁重定向客户端向 `POST /api/cluster/lease/heartbeat` 上报。5 秒为目标节拍而非硬实时保证：每轮有独立 deadline/剩余时间预算，同时约束采集（ComfyUI 只读存活探测）与逐域发送（单次发送 timeout 取剩余预算），超过截止跳过本轮剩余发送，完成后按固定节拍 sleep 剩余时间；中心超时等故障不会串行堆积成长轮或忙循环。**可靠域仅 IMG/VID**：取自现有 `queue_sched` 快照 active/waiting；直连 `loaded_models` 需健康缓存存活确认；ComfyUI `loaded_models` 需只读 `_comfy_running` 存活探测 + 加载确认，崩溃/加载未完成/free 残留/与直连冲突时不报旧模型或重复，edit 路径未确认时缺测；k6b/c/d 归入 VID；`gpu_usage` 暂上报 `{}`。**TTS 全部保持 unknown/缺测**：P0a 不做 TTS 数值心跳、不调用/读取 `_gateway_queue_snapshot`，避免漏算 async synth/design/clone、网关 `_gw_post` 租约等待、本地 load/preload、gateway `loading_total` 与本地/网关双路径重复造成假 0；完整 TTS 统一适配留 P0b（含异步、租约等待、loading、双路径去重）。ASR/OCR/PADDLEOCR 同样缺测/unknown。调度器未就绪/快照异常或字段非法跳过对应域，单域采集异常不影响其它域；可达且为空的有效快照才上报真实 0。401、超时、中心重启等仅限频日志（60s 窗口）并在下轮重试，不调用 acquire/release/renew/unload/ensure/start/free、不改本地 TTS/Qwen、不清队列、不停模型、不改路由。已知边界：ComfyUI 若在两次心跳之间崩溃并被外部 systemd 自动拉起，旧确认可能残留至控制路径清理（观测侧不做控制写，仅文档标注）。本任务只覆盖 P0a IMG/VID 心跳（并非完美全域），不代表全域队列或完整 P0/P0b，暂未部署。
+
+> **GPU 卡池 P0a 只读看板（0.39.63，仅代码提交/测试，未部署生产）**：现有「服务器」页卡片与「仪表盘」集群状态区扩展只读卡池展示，不新增页面或写按钮：展示 `slots` 的 `free/held/reserved/unknown` 槽位状态、health/holder/lease（`reserved` 与防御性保留租约同时存在时仍显示 holder/lease 并标注“保留租约(非空闲)”，不显示为空闲）；逐模型展示原始 `gpus/workers/cards`，不合并卡集；域心跳绑定同一 `(server_id, domain)`：缺心跳/字段不完整显示 `unknown` 且不伪造 0，心跳超过 30 秒（5 秒目标节拍的容错阈值）显示 `stale`，仅新鲜心跳才展示真实 active/queue（可为 0）；空快照、在线但无槽位显示 `unknown`，不伪造 `free`；所有服务端字符串经现有 `esc` 转义。刷新仅 GET `/api/servers` 与 `/api/cluster/status`，渲染不调用 acquire/release/unload/drain、不修改路由。P0a 实际覆盖仅为只读观测 + IMG/VID 可靠心跳（TTS/ASR/OCR/PADDLEOCR 仍缺测 unknown），行为基线断言确认 `_forward_target`、acquire/release/renew 调用序列、域内 `queue_sched` 顺序与模型加载/unload 调用与改造前一致且观测刷新不改变调用；不代表完整 P0/P0b，暂不部署生产。
 
 ---
 

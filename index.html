@@ -2288,18 +2288,148 @@ async function delKey(id){
 }
 
 let SRV_CACHE = [];
+let CLUSTER_POOL = null;
+function poolSlotState(slot){
+  const st = slot && typeof slot === "object" ? String(slot.state || "") : "";
+  return (st === "free" || st === "held" || st === "reserved" || st === "unknown")
+    ? st : "unknown";
+}
+function poolFreshState(row, nowSec, staleSec){
+  if(!row || typeof row !== "object") return "unknown";
+  const up = Number(row.updated);
+  if(!Number.isFinite(up) || up <= 0) return "unknown";
+  const n = Number(nowSec);
+  const now = Number.isFinite(n) && n > 0 ? n : Date.now() / 1000;
+  const s = Number(staleSec);
+  const maxAge = Number.isFinite(s) && s > 0 ? s : 30;
+  return (now - up > maxAge) ? "stale" : "ok";
+}
+function poolSlotHtml(slot){
+  const st = poolSlotState(slot);
+  const gpu = slot && slot.gpu != null ? String(slot.gpu) : "?";
+  const health = slot && slot.health ? String(slot.health) : "unknown";
+  const holder = slot && slot.holder ? String(slot.holder) : "";
+  const lease = slot && slot.lease_id ? String(slot.lease_id) : "";
+  let detail = `health=${health}`;
+  if(holder) detail += ` · holder=${holder}`;
+  if(lease) detail += ` · lease=${lease}`;
+  if(slot && slot.reserved) detail += " · reserved";
+  if(st === "reserved" && (holder || lease)) detail += " · 保留租约(非空闲)";
+  const detailHtml = esc(detail);
+  return `<span class="pool-slot pool-state-${st}" data-pool-state="${st}" title="${detailHtml}">GPU${esc(gpu)} ${st} · ${detailHtml}</span>`;
+}
+function poolHeartbeatHtml(row, nowSec, staleSec){
+  const st = poolFreshState(row, nowSec, staleSec);
+  if(st === "unknown"){
+    return '<span class="pool-hb pool-hb-unknown" data-pool-hb="unknown">无心跳 unknown</span>';
+  }
+  if(st === "stale"){
+    return '<span class="pool-hb pool-hb-stale" data-pool-hb="stale">心跳 stale</span>';
+  }
+  const activeOk = typeof row.active_jobs === "number" && Number.isFinite(row.active_jobs);
+  const queueOk = typeof row.queue_depth === "number" && Number.isFinite(row.queue_depth);
+  if(!activeOk || !queueOk){
+    return '<span class="pool-hb pool-hb-unknown" data-pool-hb="unknown">字段不完整 unknown</span>';
+  }
+  const active = String(row.active_jobs);
+  const queue = String(row.queue_depth);
+  const loaded = Array.isArray(row.loaded) ? row.loaded.map(esc).join(",") : "";
+  const lease = row.lease_id ? ` · lease=${esc(row.lease_id)}` : "";
+  return `<span class="pool-hb pool-hb-ok" data-pool-hb="ok">active=${esc(active)} · queue=${esc(queue)}${loaded ? " · loaded=" + loaded : ""}${lease}</span>`;
+}
+function poolShapeHtml(shape, domains, nowSec, staleSec){
+  const sid = shape && shape.server_id != null ? String(shape.server_id) : "unknown";
+  const dom = shape && shape.domain != null ? String(shape.domain) : "unknown";
+  let hb = null;
+  if(Array.isArray(domains)){
+    for(const d of domains){
+      if(!d || typeof d !== "object") continue;
+      if(String(d.server_id) !== sid || String(d.domain) !== dom) continue;
+      if(!hb || Number(d.updated) > Number(hb.updated)) hb = d;
+    }
+  }
+  const models = shape && shape.models && typeof shape.models === "object" ? shape.models : {};
+  const rows = Object.keys(models).map(name => {
+    const m = models[name] && typeof models[name] === "object" ? models[name] : {};
+    const gpus = Array.isArray(m.gpus) ? `[${m.gpus.join(",")}]` : "unknown";
+    const workers = m.workers != null ? String(m.workers) : "?";
+    const cards = m.cards != null ? String(m.cards) : "?";
+    return `<div class="pool-model" data-pool-model="${esc(name)}"><b>${esc(name)}</b> gpus=${esc(gpus)} · workers=${esc(workers)} · cards=${esc(cards)}</div>`;
+  }).join("") || '<div class="sub">无模型配置 unknown</div>';
+  const flags = `${shape && shape.enabled ? "enabled" : "disabled"} · ${shape && shape.managed ? "managed" : "unmanaged"} · source=${shape && shape.source ? String(shape.source) : "unknown"}`;
+  return `<div class="pool-shape" data-server="${esc(sid)}" data-domain="${esc(dom)}">
+    <div><b>${esc(dom)}</b> <span class="sub">${esc(flags)}</span></div>
+    <div>${poolHeartbeatHtml(hb, nowSec, staleSec)}</div>
+    ${rows}</div>`;
+}
+function poolServerHtml(sid, snap, nowSec, staleSec){
+  const key = String(sid == null ? "" : sid);
+  const serverSlots = (snap && Array.isArray(snap.slots) ? snap.slots : [])
+    .filter(s => s && String(s.server_id) === key);
+  const shapes = (snap && Array.isArray(snap.shapes) ? snap.shapes : [])
+    .filter(s => s && String(s.server_id) === key);
+  const domains = snap && Array.isArray(snap.domains) ? snap.domains : [];
+  const slotHtml = serverSlots.map(s => poolSlotHtml(s)).join("")
+    || '<span class="pool-slot pool-state-unknown" data-pool-state="unknown">无槽位数据 unknown</span>';
+  const shapeHtml = shapes.map(s => poolShapeHtml(s, domains, nowSec, staleSec)).join("")
+    || '<div class="sub">无资源形状数据 unknown</div>';
+  return `<div class="pool-server" data-pool-server="${esc(key)}">
+    <div class="sub">卡池槽位（只读）</div>
+    <div class="pool-slots">${slotHtml}</div>
+    <div class="sub" style="margin-top:6px">域形状（只读）</div>
+    ${shapeHtml}</div>`;
+}
+function poolBoardHtml(snap, nowSec, staleSec){
+  if(!snap || typeof snap !== "object"){
+    return '<div class="sub pool-empty">卡池观测不可用 unknown</div>';
+  }
+  const slots = Array.isArray(snap.slots) ? snap.slots : [];
+  const shapes = Array.isArray(snap.shapes) ? snap.shapes : [];
+  const sids = [];
+  const seen = new Set();
+  const add = v => {
+    const s = String(v == null ? "" : v);
+    if(s && !seen.has(s)){ seen.add(s); sids.push(s); }
+  };
+  slots.forEach(s => { if(s) add(s.server_id); });
+  shapes.forEach(s => { if(s) add(s.server_id); });
+  if(!sids.length){
+    return '<div class="sub pool-empty">卡池观测为空 unknown（无槽位/形状数据）</div>';
+  }
+  return '<div class="pool-board">' + sids.map(sid =>
+    poolServerHtml(sid, snap, nowSec, staleSec)).join("") + '</div>';
+}
+function poolSummaryHtml(snap, nowSec, staleSec){
+  if(!snap || typeof snap !== "object"){
+    return '<span class="sub">卡池（只读）：unknown</span>';
+  }
+  const slots = Array.isArray(snap.slots) ? snap.slots : [];
+  if(!slots.length){
+    return '<span class="sub">卡池（只读）：unknown（无槽位数据）</span>';
+  }
+  const counts = {free: 0, held: 0, reserved: 0, unknown: 0};
+  slots.forEach(s => { counts[poolSlotState(s)] += 1; });
+  return `<span class="sub">卡池（只读）：free ${counts.free} · held ${counts.held} · reserved ${counts.reserved} · unknown ${counts.unknown}</span>`;
+}
 async function loadServers(){
   const box = document.getElementById("srvList");
   if(!box) return;
   const st = document.getElementById("srvStatus");
   try{
-    const r = await fetch("/api/servers");
+    const [r, cr] = await Promise.all([
+      fetch("/api/servers"),
+      fetch("/api/cluster/status", {cache:"no-store"}).catch(() => null)
+    ]);
     const d = await r.json();
     if(!r.ok) throw new Error(d.detail || ("HTTP " + r.status));
     SRV_CACHE = d.servers || [];
-    srvRender(SRV_CACHE);
+    if(cr && cr.ok){
+      try{ CLUSTER_POOL = await cr.json(); }catch(e){ CLUSTER_POOL = null; }
+    } else CLUSTER_POOL = null;
+    if(typeof srvRender === "function") srvRender(SRV_CACHE);
     if(st) st.textContent = `共 ${SRV_CACHE.length} 台`;
   }catch(e){
+    CLUSTER_POOL = null;
     box.innerHTML = `<div class="sub" style="color:#f87171">加载失败：${esc(e.message)}</div>`;
   }
 }
@@ -2451,6 +2581,11 @@ function srvRender(list){
       <div class="sub" style="margin-top:6px">GPU：${esc(gsum)}</div>
       ${res ? `<div class="sub">驻留：${esc(res)}</div>` : ""}
       ${s.note ? `<div class="sub">${esc(s.note)}</div>` : ""}
+      <div style="margin-top:8px;padding-top:8px;border-top:1px solid #263042">${
+        (typeof poolServerHtml === "function" && typeof CLUSTER_POOL !== "undefined" && CLUSTER_POOL)
+          ? poolServerHtml(s.id, CLUSTER_POOL, Date.now() / 1000)
+          : '<div class="pool-server"><div class="sub">卡池观测不可用 unknown</div></div>'
+      }</div>
     </div>`;
   }).join("") + "</div>";
 }
@@ -5669,10 +5804,14 @@ async function loadDashboard(){
         leases += (v.leases || []).length;
         waiting += (v.waiting || []).length;
       });
+      const poolLine = typeof poolSummaryHtml === "function"
+        ? poolSummaryHtml(cd, Date.now() / 1000)
+        : '<span class="sub">卡池（只读）：unknown</span>';
       qbox.innerHTML = `<div class="card"><div class="cardhead"><b>队列 / 租约</b></div>
         <div class="sub">中心租约：${leases} 个 · 等待：${waiting} 个</div>
         <div class="sub">图像队列：${esc(q.current || "—")} · 等待 ${q.waiting ?? 0}</div>
-        <div class="sub">TTS 队列：${esc(tq.current || "—")} · 等待 ${tq.waiting ?? 0}</div></div>`;
+        <div class="sub">TTS 队列：${esc(tq.current || "—")} · 等待 ${tq.waiting ?? 0}</div>
+        ${poolLine}</div>`;
     } else qbox.innerHTML = "";
   }catch(e){ qbox.innerHTML = ""; }
   const up = document.getElementById("dbUpdated");

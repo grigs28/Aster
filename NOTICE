@@ -1,5 +1,13 @@
 ImageHub
 
+2026-12-15  v0.39.63 GPU 卡池 P0a（Task 4）服务器页只读卡池看板与 P0a 阶段验收（仅本地提交/测试，未 push、未部署生产）：
+- 服务器页现有卡片与仪表盘集群状态区扩展只读卡池展示（`index.html`：`loadServers` 额外 GET `/api/cluster/status`，`srvRender` 卡片内嵌只读槽位/域形状，仪表盘队列卡追加只读汇总）；不新增页面或写按钮，渲染不调用 acquire/release/unload/drain，不修改路由或任何调度状态。
+- 展示口径：槽位 `free/held/reserved/unknown`（未知值归一 unknown；`reserved` 与防御性 active 租约 holder 并存时保留并显示 holder/lease 且标注“保留租约(非空闲)”，不显示空闲）；逐模型原样展示 `gpus/workers/cards`（不合并并集）；按 `(server_id, domain)` 绑定心跳：缺心跳/字段不完整为 `unknown`（不伪造 0），旧心跳（>30s，基于 5s 目标节拍）为 `stale`，仅新鲜心跳展示真实 active/queue（可为 0）；空快照/在线无槽位均显示 unknown、不伪造 free；全部服务端字符串按既有 `esc` 转义。
+- 测试：新增 `tests/test_cluster_pool_ui.py`（Node `vm` 执行真实 `esc`/卡池渲染/`srvRender`/`loadServers`，覆盖四槽位状态、reserved+holder 防御组合、stale/新鲜/缺心跳、逐模型卡集、XSS 转义、空快照/在线无槽位、只读无控制/无路由修改、GET-only 刷新；旧前端 RED 7 failed，实现后 7 passed）；扩展 `tests/test_cluster_observability.py` 增加 P0a 行为基线（固定基线由 P0a 前 7281775 真实函数+mock 外部副作用生成：`_forward_target` 12 组输入、acquire/release/renew admin+node 完整事件/写租约序列、域内 `queue_sched` 顺序、直连 acquire/release 与 ComfyUI load/unload/free 调用序列；当前普通与穿插观测刷新运行均与基线一致）。聚焦回归全部通过，完整 pytest 10 known failures 基线不变、349 passed。
+- P0a 实际覆盖与边界：只读观测（slots/shapes/domains）、IMG/VID 可靠被动心跳与只读看板；TTS 与 ASR/OCR/PADDLEOCR 仍缺测 unknown（完整 TTS 适配、全域队列/业务位置/owner 矩阵与完整 P0 验收归 P0b 另立计划），不宣称“完整 P0 通过”或“所有域队列已覆盖”。未部署 50/70/71，不备份/重启任何生产服务，不触发 GPU 生成、不做生产验收；部署须等待独立完整统一 idle gate 前置计划完成并获批准后另行执行。
+- 顺带文档修正：GPU 方案 P0a 概述可靠心跳域改为仅 IMG/VID（TTS/ASR/OCR/PADDLEOCR 缺测）；Task 3 初版标题/NOTICE 指针改为“最终口径见 fix round 2”。
+
+
 2026-12-15  v0.39.62 GPU 卡池 P0a（Task 3 fix round 2）控制器裁定：P0a 可靠生产者缩小为 IMG/VID（仅本地提交/测试，未 push、未部署生产）：
 - 移除 TTS 数值上报与 TTS 网关快照采集：删除 `_node_obs_tts` 及其本地 TTS 汇总逻辑，生产者不再调用 `_gateway_queue_snapshot`、不发送 TTS 心跳；无论本地 TTS 或网关 idle/busy 都不产生 TTS 域观测、不伪造 0/空 loaded、不改动本地 TTS/Qwen 行为与准入；Task 2 通用心跳端点对 TTS payload 的校验/写入支持保留（仅 P0a 节点生产者不发送 TTS）。
 - 范围与文档：P0a 可靠域仅 IMG/VID；TTS 与 ASR/OCR/PADDLEOCR 全部保持 unknown/缺测；P0b 增加完整 TTS 统一适配器（async synth/design/clone、网关 `_gw_post` 租约等待、本地 load/preload、gateway `loading_total`、本地与网关双路径去重）。P0a 计划、GPU 方案、README、两级调度、INDEX 同步更新，仍不宣称完美全域或完整 P0/P0b，暂不部署 71/70/50。
@@ -14,7 +22,7 @@ ImageHub
 - 测试：更新/扩展 `tests/test_cluster_heartbeat.py`（fake 网络/快照/clock/sleep，不启动真实线程或生产网络），新增本地仅活动、网关仅活动、两边都 idle 真实 0、两边双活动歧义缺测、deadline 约束采集与发送/注入 clock+sleep 周期有界、ComfyUI 崩溃/加载未完成/free 残留/只读探测、k6b/c/d 分类覆盖；修复轮 RED 12 失败后实现，过滤 15 passed；`tests/test_cluster_heartbeat.py` 37 passed；聚焦回归 101 passed；完整 pytest `10 failed, 334 passed` 且失败集合仍为基线既有 10 项未增加。
 - 文档明确：5 秒是目标节拍+单轮有界而非完美定时；TTS 本地/网关双来源及歧义缺测边界；ComfyUI 需存活+加载确认否则字段缺测/unknown；仍只覆盖 P0a IMG/VID/TTS，不宣称完美全域/完整 P0/P0b；未部署 71/70/50，等待独立完整统一 idle gate 前置计划获批后另行执行。
 
-2026-12-15  v0.39.62 GPU 卡池 P0a（Task 3）节点 BFF 被动域心跳生产者初版（仅本地提交/测试，未 push、未部署生产；最终口径见上方 fix round 1）：
+2026-12-15  v0.39.62 GPU 卡池 P0a（Task 3）节点 BFF 被动域心跳生产者初版（仅本地提交/测试，未 push、未部署生产；最终口径见上方 fix round 2）：
 - 节点 BFF 新增独立被动守护线程：`_cluster_heartbeat_start()` 仅在 `IMAGEHUB_ROLE=node` 启动（幂等，startup 钩子接入），`_cluster_heartbeat_loop()` 每 5 秒一轮，`_cluster_heartbeat_once()` 逐域发送；复用既有 `_node_center_creds()` / `_center_lease_post()` 向 `POST /api/cluster/lease/heartbeat` 上报（HTTPS + `IMAGEHUB_AGENT_CA`、禁重定向客户端，单次超时 5s）。
 - `_node_domain_observation()` 仅返回有可靠来源的域观测：IMG/VID 取现有 `queue_sched` 快照（targets 的 active/waiting 按域汇总；loaded_models 取直连 `_state["loaded"]` 经健康缓存确认存活、以及 ComfyUI `_comfy_state["model"]`）；TTS 取现有 `_gateway_queue_snapshot()` 网关快照（active/waiting 汇总、hot 为 loaded_models，lease_id/epoch 取本地 `_TTS_LEASE`）。`gpu_usage` 本任务无可靠域级来源，上报 `{}`。
 - 缺测边界：ASR/OCR/PADDLEOCR 当前无可靠字段，保持缺测/unknown，不上报、不伪造 0；调度器未就绪/快照异常/字段非法时跳过对应域，TTS 网关不可达返回 None 或快照非法时跳过 TTS；单域采集异常不影响其它域；仅可达且为空的有效快照才上报真实 0。本任务只覆盖 P0a IMG/VID/TTS 心跳，不宣称全域心跳完成或完整 P0。
