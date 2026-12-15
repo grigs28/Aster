@@ -1,5 +1,13 @@
 ImageHub
 
+2026-12-15  v0.39.68 部署空闲闸门 CLI 与审查修复（覆盖并取代本版本早期“鉴权后计数/匿名不计数”记录）：
+- 新增 `tools/deploy_idle_gate.py`：engage/verify/release；HTTPS+CA、禁重定向、管理员令牌脱敏、0600 写前恢复状态；OCR 仅执行固定 iptables 参数。
+- engage 在任何 drain/防火墙副作用前写恢复清单；响应丢失、SSH 超时、回滚失败均保留可重试状态；回滚完全成功才删除状态文件。
+- verify 按总 deadline 限制单次请求，晚于 deadline 的成功拒绝；连续空闲才通过；先脱敏再截断原因/SSH 错误。
+- release 只忽略明确的 iptables 规则不存在，权限/锁/其它检查错误 fail-closed；CLI 与中心统一 enabled 缺省和 local=true 口径。
+- 中心路径命中即计入 active_forwards，覆盖 body 读取、鉴权与 401；外层结束后迟到 worker 不再重新计数或向上游派发。
+- 测试：中心+CLI 77 passed；完整 pytest 633 passed、10 个既有失败（test_library_perf 2、test_tts_bff 2、test_tts_history 6，未增加）。本地提交，待 push/部署。
+
 2026-12-15  v0.39.68 GPU 卡池部署空闲闸门 Task 1：中心在途转发计数与 deploy-gate 状态 API（只读；本地提交分支 feat/gpu-pool-idle-gate，未 push、未部署生产）：
 - `_center_forward` 新增短锁保护只读计数 `_FORWARD_ACTIVE/_FORWARD_ACTIVE_LOCK` 与 `_forward_active_count()`；路径匹配 `_FORWARD_PREFIXES` 后先在 `_center_forward_inner` 完成 `await request.body()` 与鉴权（或只读白名单判定），通过后才 `_forward_active_inc()` 并包裹 `_forward_target`/转发/本地 fallback 全过程；外层 `try/finally` 与 `_do` 线程通过 `_ForwardLease` 状态机幂等配对（`worker_start`/`worker_done`/`outer_done` 锁内状态转换；覆盖 503/本地 `call_next`/上游异常/成功；匿名 401 不计数；工作线程已启动则取消时计数保持到线程结束，未启动则外层释放、稍后启动重新计入并在线程结束归零）；只统计通过鉴权的转发请求，请求体读取超时另案；拆分不改变响应、状态码、鉴权顺序、body 读取或转发逻辑；`/api/cluster/deploy-gate/status` 不在 `_FORWARD_PREFIXES` 内不计入。
 - 新增管理员只读 `GET /api/cluster/deploy-gate/status`（`_require_admin`，`Cache-Control: no-store`）：使用 `_cluster_ensure()` + `_cluster_observation_snapshot()`，锁外经 `_agent_host/_agent_port/_agent_plain_tokens/_agent_get_json`（5s 超时）读取启用非 local 节点 `http://host:port/agent/proxy/5569/api/status`；节点查询完成后采集 `server_time` 与 `active_forwards`；返回 `ok/idle/reasons/server_time/active_forwards/active_leases/waiting/servers/domains`。

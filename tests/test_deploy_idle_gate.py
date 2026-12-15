@@ -724,6 +724,17 @@ class DeployGateReadOnlyTests(_IdleGateTestCase):
 
 
 # ==================== _center_forward 在途计数 ====================
+class GateLocalParityTests(_IdleGateTestCase):
+    def test_local_flag_is_ignored_even_with_nonlocal_id(self):
+        cfg = [{"id": "srv-local", "local": True, "enabled": True,
+                "drain": False}]
+        result = imagehub._deploy_gate_evaluate(
+            time.time(), 0, [], [], [], cfg, {"srv-local": None})
+        self.assertTrue(result["idle"], result)
+        self.assertNotIn("srv-local", result["servers"])
+
+
+# ==================== _center_forward 在途计数 ====================
 class _FakeOpener:
     def __init__(self, status=200, headers=None, body=b'{"ok":true}',
                  exc=None, on_open=None):
@@ -794,7 +805,7 @@ class CenterForwardCounterTests(_IdleGateTestCase):
             return await imagehub._center_forward(request, call_next)
         return asyncio.run(go())
 
-    def test_401_not_counted_and_returns_to_zero(self):
+    def test_401_counts_during_auth_and_returns_to_zero(self):
         seen = {}
 
         def fake_auth(req, body):
@@ -807,10 +818,11 @@ class CenterForwardCounterTests(_IdleGateTestCase):
             lambda req: (_ for _ in ()).throw(
                 AssertionError("call_next should not run")))
         self.assertEqual(r.status_code, 401)
-        self.assertEqual(seen["count"], 0)
+        # 进入转发范围即计入；鉴权尚未完成时不能假装空闲。
+        self.assertEqual(seen["count"], 1)
         self.assertEqual(imagehub._forward_active_count(), 0)
 
-    def test_slow_unauthenticated_body_not_counted_nor_blocks_gate(self):
+    def test_slow_body_counts_and_gate_is_not_idle(self):
         seen = {}
 
         def fake_auth(req, body):
@@ -838,16 +850,16 @@ class CenterForwardCounterTests(_IdleGateTestCase):
                     AssertionError("call_next should not run"))))
             await asyncio.sleep(0.05)
             self.assertFalse(task.done())
-            self.assertEqual(imagehub._forward_active_count(), 0)
+            self.assertEqual(imagehub._forward_active_count(), 1)
             r_gate = await asyncio.to_thread(
                 lambda: self.client.get(
                     "/api/cluster/deploy-gate/status", headers=ADMIN))
             self.assertEqual(r_gate.status_code, 200)
-            self.assertIs(r_gate.json()["idle"], True)
+            self.assertIs(r_gate.json()["idle"], False)
             release.set()
             r = await task
             self.assertEqual(r.status_code, 401)
-            self.assertEqual(seen["auth_count"], 0)
+            self.assertEqual(seen["auth_count"], 1)
             self.assertEqual(imagehub._forward_active_count(), 0)
 
         asyncio.run(go())
@@ -1049,7 +1061,8 @@ class CenterForwardCounterTests(_IdleGateTestCase):
         # _do 从未启动：外层 outer_done 必须释放计数
         self.assertEqual(imagehub._forward_active_count(), 0)
 
-    def test_worker_late_start_recounts_and_releases(self):
+    def test_cancelled_late_worker_never_dispatches(self):
+        """外层已结束时，迟到的线程不得重新计数或向上游发请求。"""
         opened = threading.Event()
         finish = threading.Event()
         captured = []
@@ -1058,13 +1071,13 @@ class CenterForwardCounterTests(_IdleGateTestCase):
             captured.append(func)
             raise asyncio.CancelledError()
 
+        opener = self._blocking_opener(opened, finish)
         imagehub._forward_auth_ok = lambda req, body: True
         imagehub._forward_target = lambda path: (
             "http://127.0.0.1:5578/agent/proxy/5569", "tok-a", "srv-a")
         with mock.patch.object(imagehub, "run_in_threadpool",
                                fake_run_in_threadpool), \
-                mock.patch.object(imagehub, "_AGENT_OPENER",
-                                  self._blocking_opener(opened, finish)):
+                mock.patch.object(imagehub, "_AGENT_OPENER", opener):
             async def go():
                 with self.assertRaises(asyncio.CancelledError):
                     await imagehub._center_forward(
@@ -1074,18 +1087,15 @@ class CenterForwardCounterTests(_IdleGateTestCase):
                         lambda req: (_ for _ in ()).throw(
                             AssertionError("call_next should not run")))
             asyncio.run(go())
-            # 外层先取消/释放，工作线程尚未启动
             self.assertEqual(imagehub._forward_active_count(), 0)
             self.assertEqual(len(captured), 1)
             t = threading.Thread(target=captured[0], daemon=True)
             t.start()
-            self.assertTrue(opened.wait(2))
-            # 线程稍后启动：worker_start 发现未计数则重新 inc
-            self.assertEqual(imagehub._forward_active_count(), 1)
-            finish.set()
             t.join(2)
             self.assertFalse(t.is_alive())
             self.assertEqual(imagehub._forward_active_count(), 0)
+            self.assertFalse(opened.is_set(),
+                             "取消后的迟到 worker 不得调用上游 opener")
 
     def test_forward_lease_repeated_idempotent(self):
         imagehub._forward_active_inc()
@@ -1094,9 +1104,10 @@ class CenterForwardCounterTests(_IdleGateTestCase):
         lease.outer_done()
         lease.outer_done()
         self.assertEqual(imagehub._forward_active_count(), 0)
-        lease.worker_start()
-        lease.worker_start()
-        self.assertEqual(imagehub._forward_active_count(), 1)
+        # 外层已结束后，迟到 worker 不得重新计入或派发
+        self.assertFalse(lease.worker_start())
+        self.assertFalse(lease.worker_start())
+        self.assertEqual(imagehub._forward_active_count(), 0)
         lease.worker_done()
         lease.worker_done()
         self.assertEqual(imagehub._forward_active_count(), 0)

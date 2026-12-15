@@ -999,8 +999,8 @@ _FORWARD_PREFIXES = (
 app = FastAPI(title="Aster")
 _FORWARD_READ_ONLY = ("/api/status", "/api/models", "/api/queue", "/api/gpu")
 
-# 中心在途转发计数：路径命中转发范围且通过鉴权（或只读白名单）后 +1，
-# 处理结束/工作线程返回后 finally 配对 -1；匿名 401 不计数。
+# 中心在途转发计数：路径命中转发范围即 +1（含 body 读取与鉴权），
+# 所有返回/异常 finally 配对 -1；401/匿名请求也必须先计入，避免慢请求造成假空闲。
 # 只读观测，供部署空闲闸门判断中心是否仍有在途转发；不参与路由/调度。
 _FORWARD_ACTIVE = 0
 _FORWARD_ACTIVE_LOCK = threading.Lock()
@@ -1025,13 +1025,12 @@ def _forward_active_dec():
 
 
 class _ForwardLease:
-    """单次中心转发的在途计数状态机（锁内幂等）。
+    """单次中心转发的在途计数与迟到 worker 防派发状态机（锁内幂等）。
 
-    初始由调用方 inc 并置 counted=True。`_do` 入口 `worker_start()` 若发现
-    外层已释放（counted=False）会重新 inc 并置 counted=True；`_do` 的
-    finally 调 `worker_done()` 释放在途计数。外层 finally 调 `outer_done()`：
-    工作线程尚未启动则由外层释放；已启动则交给 worker_done 释放。
-    这样取消/limiter checkpoint 不会导致计数永久泄漏，也不会重复 dec/inc。
+    进入转发范围即由调用方 inc 并置 counted=True。`_do` 入口调用
+    `worker_start()`：若外层已经结束而 worker 尚未启动，返回 False，
+    `_do` 不再向上游发请求。已启动 worker 在外层取消时继续计数到线程结束；
+    未启动则 outer_done 释放，迟到 worker 不会重新计入或转发。
     """
 
     def __init__(self):
@@ -1044,11 +1043,11 @@ class _ForwardLease:
     def worker_start(self):
         with self._lock:
             if self._worker_started or self._worker_done:
-                return
+                return False
+            if self._outer_done:
+                return False
             self._worker_started = True
-            if not self._counted:
-                self._counted = True
-                _forward_active_inc()
+            return True
 
     def worker_done(self):
         with self._lock:
@@ -1378,24 +1377,22 @@ async def _center_forward(request: Request, call_next):
                (p.endswith("/") and path.startswith(p))
                for p in _FORWARD_PREFIXES):
         return await call_next(request)
-    return await _center_forward_inner(request, call_next, path)
+    _forward_active_inc()
+    lease = _ForwardLease()
+    try:
+        return await _center_forward_inner(request, call_next, path, lease)
+    finally:
+        lease.outer_done()
 
 
-async def _center_forward_inner(request: Request, call_next, path: str):
+async def _center_forward_inner(request: Request, call_next, path: str,
+                               lease: _ForwardLease):
     body = await request.body()
     if (not _forward_is_read_only(path, request.method)
             and not _forward_auth_ok(request, body)):
         return JSONResponse({"error": "需要登录或 API Key"}, status_code=401)
-    # 只统计通过鉴权（或只读白名单）后的转发请求；匿名/401 不计数，
-    # 避免慢速未鉴权请求体占用 active_forwards 阻塞部署闸门。
-    # 请求体读取超时另案，不在此处引入新的超时/控制语义。
-    _forward_active_inc()
-    lease = _ForwardLease()
-    try:
-        return await _center_forward_authorized(
-            request, call_next, path, body, lease)
-    finally:
-        lease.outer_done()
+    # 计数由外层在进入转发范围时建立；此处只负责 body/鉴权与后续转发。
+    return await _center_forward_authorized(request, call_next, path, body, lease)
 
 
 async def _center_forward_authorized(request: Request, call_next, path: str,
@@ -1433,7 +1430,9 @@ async def _center_forward_authorized(request: Request, call_next, path: str,
 
     def _do():
         try:
-            lease.worker_start()
+            if not lease.worker_start():
+                # 外层已结束且 worker 尚未启动：禁止迟到的上游转发
+                return 0, [], b""
             req = urllib.request.Request(
                 url, data=body if body else None, headers=headers,
                 method=request.method)
@@ -7842,6 +7841,12 @@ def _deploy_gate_check_node_status(sid, st, reasons):
     return doms
 
 
+def _deploy_gate_is_local(sid, cfg):
+    """与 CLI 一致：id=local 或显式 local=true 均不参与节点闸门。"""
+    return sid == "local" or (isinstance(cfg, dict)
+                              and cfg.get("local") is True)
+
+
 def _deploy_gate_evaluate(server_time, active_forwards, leases, waiting,
                           heartbeat_domains, servers_cfg, node_statuses):
     """纯判定函数：fail-closed 汇总中心/节点/心跳，返回 idle 与 reasons。"""
@@ -7898,7 +7903,7 @@ def _deploy_gate_evaluate(server_time, active_forwards, leases, waiting,
         if not sid:
             _deploy_gate_add_reason(reasons, "server_cfg_invalid")
             continue
-        if sid == "local":
+        if _deploy_gate_is_local(sid, cfg):
             continue
         if not bool(cfg.get("enabled", True)):
             continue
@@ -7972,7 +7977,7 @@ def api_cluster_deploy_gate_status(request: Request):
         if not isinstance(s, dict):
             continue
         sid = str(s.get("id") or "")
-        if not sid or sid == "local":
+        if not sid or _deploy_gate_is_local(sid, s):
             continue
         if not bool(s.get("enabled", True)):
             continue
