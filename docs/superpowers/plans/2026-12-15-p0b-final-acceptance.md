@@ -40,3 +40,5 @@
 - [ ] 每启用域制造 1 个阻塞 active + 1 个 queued，保存同一窗口原生来源与中心 active/queue/oldest_wait/loaded，结束后归零。
 - [ ] OCR 包含 upload 返回后 MinerU active>0；PADDLEOCR 覆盖 UI pending；故障来源必须 unknown/stale。
 - [ ] 全部阻断关闭并经独立审查后才把验收结论改为通过；否则保持未通过并记录下一轮工作。
+
+执行记录（2026-12-16，0.39.77）：70 IMG/VID/TTS/ASR 与 71 TTS 已取得真实非零及归零样本；71 VID enabled=false，排除；71 IMG enabled=true 但 models={} 且无 ready 证据，保留；OCR/PADDLEOCR 的外部引擎/UI 任务集合仍阻断。五份证据已获独立 reviewer 只读 Approved，仅限证据内部一致性，不重放生产、不批准 Task 4 或完整 P0b，当前未通过结论不变。

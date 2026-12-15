@@ -1,5 +1,9 @@
 ImageHub
 
+2026-12-16  P0b Task 4 生产非零对账阶段证据（五份证据审查 Approved；Task 4/完整 P0b 仍未通过）：
+- 70 IMG/VID/TTS/ASR 与 71 TTS 均取得真实 active+queued、loaded 与 oldest_wait 样本，业务请求全部成功，结束后 active/queue/oldest 归零；71 VID enabled=false，按未启用域排除。
+- 71 IMG enabled=true 但 models={} 且无已声明且证实 ready 的模型，保留阻断；OCR/PADDLEOCR 仍缺 MinerU/UI 任务级只读契约，不制造假样本、不修改外部程序。详情见验收记录第九节。
+
 2026-12-16  P0b Task 3 逐接口回源矩阵（已审查 Approved，文档/工具，未部署）：
 - 新增 `docs/interface-origin-matrix.jsonl`（213 行）与 `docs/接口回源矩阵-2026-12-16.md`；逐 method+完整 path 记录 source/domain/entry/current_sid/storage/expected_origin/owner/on_target_switch/p2a_status/coverage。
 - 新增 `tools/interface_origin_matrix.py` 与 `tests/test_interface_origin_matrix.py`；纯 AST 路由/常量提取，不导入运行时网关、不创建或修改真实 tts_jobs.db；FastAPI 集合、多方法、内部回调、TTS 透传子路径、VID 管理聚合、OCR/PADDLEOCR 旁路均对账。
