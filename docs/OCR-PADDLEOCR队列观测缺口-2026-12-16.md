@@ -55,3 +55,13 @@ Agent `ocr.status` 当前有字段白名单；若未来允许新增这些只读�
 2. 生产 OCR 必须取得“upload HTTP 已结束、MinerU 仍 active”的同窗口样本；
 3. PADDLEOCR 必须覆盖 UI pending、controller ensure 等待和引擎 inflight；
 4. 在外部契约未提供前，P0b Task 2 保持阻断，不修改外部程序，也不签收完整 P0/P0b。
+
+## 五、Aster 适配边界只读审查（2026-12-16）
+
+team agent 对现有实现与数据类型核对后确认：
+
+- OCR/PADDLEOCR 网关当前只保存 serving/waiting 计数，没有可用于跨来源去重的共享任务 ID；Agent `ocr.status` 白名单也没有 active/waiting task IDs 与 oldest_wait_s。
+- 节点适配器当前把网关局部 serving/waiting 写入全域 active/queue；来源不可达时已有“跳过该域心跳”的隔离路径。队列来源不完整时，后续应沿用跳过心跳，让中心/前端呈现 unknown 或旧心跳 stale，不扩大 active/queue 的可空迁移。
+- 中心当前把缺失或 None 的 active/queue 规范化为 0，loaded_models 缺失/None 也变成 []。若后续需要显式表达 loaded unknown，应单独支持 JSON null；真实空列表仍用 []。该改动尚未实施，不在外部契约缺失时加入没有真实生产者的去重函数。
+- 原始任务 ID 不应直接暴露到绑定 0.0.0.0 的网关 health；未来应在网关内按 ID 去重，只公开聚合计数与 oldest_wait_s。
+- 当前未修改 Agent、ocr_gateway、app 或前端。真实 ID 去重、生产非零对账和 Task 2 通过仍依赖上述外部最小只读契约。
