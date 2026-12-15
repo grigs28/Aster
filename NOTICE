@@ -1,6 +1,9 @@
 ImageHub
 
-2026-12-15  v0.39.71 P1 租约 TTL 不得自动回填（本地实现，待 push/部署）：
+2026-12-15  v0.39.71 P1 租约 TTL 不得自动回填（已合并 main 并部署 50/70/71）：
+- main 快进至 `3aa516a`；三机 app.py 均为 0.39.71、BFF active，SHA-256 均为 `cc444f013c96d3ec6697ea9b1f1de95ed65c4ed4b797eb049ef30a7e9f60c7a2`。
+- 回滚备份：50 `/opt/Aster/app.py.bak-20261215-0.39.70-before-3aa516a`；70/71 `/opt/vLLM/imagehub/app.py.bak-20261215-0.39.70-before-3aa516a`。部署前只读检查历史过期 active=0。
+- CLI engage/verify/release 通过；部署前后均连续三次空闲采样，50→71→70 重启；release 恢复 drain，临时 OCR 规则全部清理。恢复后公开 version/models=200，`active_forwards=0`、`active_leases=0`、`unresolved_leases=0`、`waiting=0`，未 drain 按预期 idle=false；OCR/PADDLEOCR health=200、serving/waiting=0。未改 Agent 或其它服务，未触发真实 GPU 生成。
 - `_cluster_sweep_once()` 将过期 active 租约转为 `unknown` 并持久化，不再调用 release，也不把原 GPU 放回空闲池；中心重启先把数据库中过期 active 原子转 unknown，并恢复 active/unknown，避免丢失占卡事实。
 - `_cluster_free_gpus()` 与旧 `/api/cluster/status` 的 `free_gpus` 都将 active/unknown/draining/expired 视为占卡；同域存在未确认释放租约时拒绝新申请，即使申请另一张空卡也不另发租约；已过期 active 在 acquire/renew 入口先转 unknown，禁止 sweeper 间隙复用或续期。
 - 卡池槽位对 unknown/draining/expired 保留 holder/lease_id 并显示 unknown；显式节点 release（lease_id/epoch）或管理员人工强制 release 可解除 unknown，管理员释放不再要求服务器仍启用；renew 仍只允许 active，且所有权检查后持锁复核状态，不能复活 unknown。
