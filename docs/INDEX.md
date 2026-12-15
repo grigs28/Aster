@@ -81,6 +81,7 @@
 
 | 文档 | 内容 |
 |---|---|
+| [逐接口回源矩阵](接口回源矩阵-2026-12-16.md) | P0b Task 3 已 Approved：213 行结构化 JSONL、AST 路由对账、真实 middleware fallback、owner/P2A/expected-origin；54 passed。不表示现状权限合理或完整 P0b 通过 |
 | [API入库与临时文件](API入库与临时文件-2026-12-10.md) | API 入库开关、临时文件清理、ASR 保留策略、库批量操作 |
 
 ## 根目录

@@ -31,9 +31,9 @@
 
 ### Task 3: 逐接口回源矩阵
 
-- [ ] 建立结构化 `method + 完整 path` 清单：入口、当前 sid、存储位置、expected-origin、owner、换目标失败行为、P2A 状态；包含实际内部回调、VID 管理员聚合、OCR 旁路。
-- [ ] 测试 FastAPI/tts/asr/OCR 实际路由与矩阵集合一致；中心路径逐条断言 `_forward_target`，OCR/PADDLEOCR 断言不经中心。
-- [ ] 更新矩阵与验收记录，不改变权限或路由行为。
+- [x] 建立结构化 `method + 完整 path` 清单：入口、当前 sid、存储位置、expected-origin、owner、换目标失败行为、P2A 状态；包含实际内部回调、VID 管理员聚合、OCR 旁路。
+- [x] 测试 FastAPI/tts/asr/OCR 实际路由与矩阵集合一致；中心路径逐条断言 `_forward_target`，OCR/PADDLEOCR 断言不经中心。
+- [x] 更新矩阵与验收记录，不改变权限或路由行为。
 
 ### Task 4: 生产非零负载验收
 

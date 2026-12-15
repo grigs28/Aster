@@ -1,5 +1,11 @@
 ImageHub
 
+2026-12-16  P0b Task 3 逐接口回源矩阵（已审查 Approved，文档/工具，未部署）：
+- 新增 `docs/interface-origin-matrix.jsonl`（213 行）与 `docs/接口回源矩阵-2026-12-16.md`；逐 method+完整 path 记录 source/domain/entry/current_sid/storage/expected_origin/owner/on_target_switch/p2a_status/coverage。
+- 新增 `tools/interface_origin_matrix.py` 与 `tests/test_interface_origin_matrix.py`；纯 AST 路由/常量提取，不导入运行时网关、不创建或修改真实 tts_jobs.db；FastAPI 集合、多方法、内部回调、TTS 透传子路径、VID 管理聚合、OCR/PADDLEOCR 旁路均对账。
+- 真实 middleware 验证 70 fallback URL/token 与 center_local 不转发；权限按真实处理器记录，包括匿名 launch、普通 load/unload、adapter admin、LoRA 上游 403、BFF LoRA GET service:gateway 身份、本机 VID implicit local 与公开 install.sh。记录现状不代表认可或已修复。
+- 独立审查 Task 3 Approved；聚焦 54 passed，213 行校验通过。OCR 上游没有完整 route registry，保持 known_contract 阻断；P2A、Task 2/4 与完整 P0b 不因此通过。
+
 2026-12-16  v0.39.77 TTS 安全释放 v2 Task 1（本地实现，待审查/部署）：
 - `users` 只代表已 acquire 的执行权；keepalive 4xx 只标 releasing，users>0 时不停模型/不放卡；put 在 releasing 时也递减匹配 token，users=0 才启动回收。
 - 新 acquire 在 releasing 时等待新一代，不能复用旧票；首次回收即由后台 single-flight 执行，按 release_token+users 复核，旧代次不卸载新任务，失败每 5 秒重试且成功后才清状态。
