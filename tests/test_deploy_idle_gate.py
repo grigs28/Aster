@@ -864,6 +864,27 @@ class CenterForwardCounterTests(_IdleGateTestCase):
 
         asyncio.run(go())
 
+    def test_slow_body_times_out_and_releases_count(self):
+        async def go():
+            class SlowBodyRequest:
+                def __init__(self):
+                    self.url = SimpleNamespace(
+                        path="/v1/images/generations")
+                    self.method = "POST"
+
+                async def body(self):
+                    await asyncio.Event().wait()
+
+            with mock.patch.object(imagehub, "_FORWARD_BODY_TIMEOUT_S", 0.01):
+                r = await imagehub._center_forward(
+                    SlowBodyRequest(),
+                    lambda req: (_ for _ in ()).throw(
+                        AssertionError("call_next should not run")))
+            self.assertEqual(r.status_code, 408)
+            self.assertEqual(imagehub._forward_active_count(), 0)
+
+        asyncio.run(asyncio.wait_for(go(), timeout=1))
+
     def test_503_target_error_returns_to_zero(self):
         seen = {}
 

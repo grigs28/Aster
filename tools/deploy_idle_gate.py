@@ -27,6 +27,7 @@ import re
 import secrets
 import shlex
 import ssl
+import stat as statmod
 import subprocess
 import sys
 import tempfile
@@ -35,7 +36,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-DEFAULT_STATE_FILE = "/tmp/aster-deploy-gate.json"
+DEFAULT_STATE_FILE = "/run/aster/deploy-gate.json"
 DEFAULT_OCR_PORTS = "5555,5562"
 DEFAULT_HTTP_TIMEOUT = 30.0
 DEFAULT_VERIFY_SAMPLES = 3
@@ -45,6 +46,7 @@ MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 
 _HOST_RE = re.compile(r"^[A-Za-z0-9_.@-]+$")
 _COMMENT_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
+_SID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _PORT_TOKEN_RE = re.compile(r"^[0-9]+$")
 
 # 可在测试中替换的模块级注入点。
@@ -258,13 +260,15 @@ def build_ocr_remove_command(port: int, comment: str) -> str:
     tokens = _iptables_rule_args(port, comment)
     check = shlex.join(["iptables", "-C", "INPUT", *tokens])
     delete = shlex.join(["iptables", "-D", "INPUT", *tokens])
-    # 只忽略明确可识别的“规则不存在”；权限/锁/其他检查故障必须失败，
-    # 否则 release 会把残留规则误报为已恢复并删除恢复状态。
+    # 只忽略明确、锚定的“规则不存在”；权限/锁/不存在二进制均 fail-closed。
     absent = (
         "printf '%s\\n' \"$out\" | "
-        "grep -Eiq 'Bad rule|No chain/target/match|does not exist|not found'"
+        "grep -Eiq '^(iptables|ip6tables)( [^:]*)?: "
+        "(Bad rule( |$)|No chain/target/match by that name\\.?$)'"
     )
     return (
+        "command -v iptables >/dev/null 2>&1 || "
+        "{ printf '%s\\n' 'iptables 不可用' >&2; exit 127; }; "
         f"if out=$({check} 2>&1); then {delete}; "
         f"else rc=$?; if {absent}; then exit 0; "
         f"else printf '%s\\n' \"$out\" >&2; exit \"$rc\"; fi; fi"
@@ -336,7 +340,16 @@ def write_state_atomic(path: str, state: dict):
     abs_path = os.path.abspath(path)
     parent = os.path.dirname(abs_path) or "."
     if not os.path.isdir(parent):
-        raise CliError("状态文件所在目录不存在")
+        try:
+            os.makedirs(parent, mode=0o700, exist_ok=True)
+        except OSError as exc:
+            raise CliError(f"状态文件目录不可用（{type(exc).__name__}）")
+    try:
+        pst = os.stat(parent)
+        if pst.st_mode & 0o022 or pst.st_uid != os.geteuid():
+            raise CliError("状态文件目录必须为当前用户所有且禁止组/其他用户写入")
+    except OSError:
+        raise CliError("状态文件目录不可读")
     fd = -1
     tmp = None
     try:
@@ -373,7 +386,8 @@ def _validate_state(state) -> dict:
         raise CliError("状态文件格式错误：需要 JSON 对象")
     drained = state.get("drained_servers")
     if not isinstance(drained, list) or any(
-            not isinstance(sid, str) or not sid or sid == "local" for sid in drained):
+            not isinstance(sid, str) or not sid or sid == "local"
+            or not _SID_RE.fullmatch(sid) for sid in drained):
         raise CliError("状态文件格式错误：drained_servers 非法")
     host = state.get("ocr_ssh")
     ports = state.get("ocr_ports")
@@ -404,13 +418,28 @@ def _validate_state(state) -> dict:
 
 
 def read_state(path: str) -> dict:
-    if not os.path.exists(path):
-        raise CliError(f"状态文件不存在: {path}")
+    fd = None
     try:
-        with open(path, "r", encoding="utf-8") as handle:
+        # 禁止软链/非普通文件；只允许当前用户私有文件。
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        st = os.fstat(fd)
+        if (not statmod.S_ISREG(st.st_mode)
+                or st.st_uid != os.geteuid()
+                or (st.st_mode & 0o077)):
+            raise CliError("状态文件必须是当前用户所有、权限 0600 的普通文件")
+        with os.fdopen(fd, "r", encoding="utf-8") as handle:
+            fd = None
             raw = handle.read(MAX_RESPONSE_BYTES + 1)
+    except CliError:
+        raise
     except OSError as exc:
         raise CliError(f"读取状态文件失败（{type(exc).__name__}）")
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
     if len(raw) > MAX_RESPONSE_BYTES:
         raise CliError("状态文件过大")
     try:
@@ -691,6 +720,13 @@ def do_release(client, state_file: str, runner, reporter: Reporter,
     run = runner if runner is not None else ssh_runner
     failed = False
 
+    # 先验证服务器仍存在且属于当前中心，再执行任何恢复动作。
+    # 状态文件中的 sid 不可直接变成管理 PATCH 目标。
+    for sid in drained:
+        _request_checked(
+            client, "GET", f"/api/servers/{_quote_sid(sid)}/status",
+            None, timeout=http_timeout, purpose=f"校验服务器 {sid}")
+
     for sid in drained:
         try:
             _, pdata = _request_checked(
@@ -727,8 +763,13 @@ def do_release(client, state_file: str, runner, reporter: Reporter,
 # ---------------------------- CLI 入口 ----------------------------
 
 class _ArgParser(argparse.ArgumentParser):
+    def __init__(self, *args, **kwargs):
+        kwargs["allow_abbrev"] = False
+        super().__init__(*args, **kwargs)
+
     def error(self, message):
-        raise CliError(f"参数错误: {message}")
+        # 不回显未知参数，防止把误放在参数里的密钥写入日志。
+        raise CliError("参数错误：请使用 --help 查看用法")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -776,7 +817,7 @@ def build_parser() -> argparse.ArgumentParser:
 def _pre_scan_token(argv) -> str:
     token = os.environ.get("IMAGEHUB_ADMIN_TOKEN", "")
     if argv is None:
-        return token
+        argv = sys.argv[1:]
     items = list(argv)
     for idx, item in enumerate(items):
         if item == "--admin-token" and idx + 1 < len(items):

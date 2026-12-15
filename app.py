@@ -1004,6 +1004,11 @@ _FORWARD_READ_ONLY = ("/api/status", "/api/models", "/api/queue", "/api/gpu")
 # 只读观测，供部署空闲闸门判断中心是否仍有在途转发；不参与路由/调度。
 _FORWARD_ACTIVE = 0
 _FORWARD_ACTIVE_LOCK = threading.Lock()
+try:
+    _FORWARD_BODY_TIMEOUT_S = max(0.1, min(300.0, float(
+        os.environ.get("IMAGEHUB_FORWARD_BODY_TIMEOUT_S", "30"))))
+except (TypeError, ValueError):
+    _FORWARD_BODY_TIMEOUT_S = 30.0
 
 
 def _forward_active_count():
@@ -1387,7 +1392,12 @@ async def _center_forward(request: Request, call_next):
 
 async def _center_forward_inner(request: Request, call_next, path: str,
                                lease: _ForwardLease):
-    body = await request.body()
+    try:
+        # 慢速匿名请求也必须计入，但不能无限占住部署闸门。
+        body = await asyncio.wait_for(
+            request.body(), timeout=_FORWARD_BODY_TIMEOUT_S)
+    except asyncio.TimeoutError:
+        return JSONResponse({"error": "请求体读取超时"}, status_code=408)
     if (not _forward_is_read_only(path, request.method)
             and not _forward_auth_ok(request, body)):
         return JSONResponse({"error": "需要登录或 API Key"}, status_code=401)

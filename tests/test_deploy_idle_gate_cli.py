@@ -13,6 +13,7 @@ import re
 import shlex
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 import urllib.error
@@ -456,7 +457,7 @@ class EngageTests(unittest.TestCase):
             self.assertIn("iptables -C INPUT", remove_cmd)
             self.assertIn("iptables -D INPUT", remove_cmd)
             self.assertIn("--dport 5555", remove_cmd)
-            self.assertIn("not found", remove_cmd)
+            self.assertIn("Bad rule", remove_cmd)
             patches = [c for c in client.calls if c["method"] == "PATCH"]
             self.assertEqual(len(patches), 1)
             self.assertEqual(patches[0]["path"], "/api/servers/srv70")
@@ -730,7 +731,7 @@ class ReleaseTests(unittest.TestCase):
                 self.assertIn(check_cmd, cmd)
                 self.assertIn(delete_cmd, cmd)
                 self.assertIn(f"--dport {port}", cmd)
-                self.assertIn("not found", cmd)
+                self.assertIn("Bad rule", cmd)
             self.assertNotIn(TOKEN, out + err)
 
     def test_release_without_ocr_skips_runner(self):
@@ -745,7 +746,9 @@ class ReleaseTests(unittest.TestCase):
             self.assertEqual(code, 0, out + err)
             self.assertFalse(os.path.exists(state))
             self.assertEqual(runner.calls, [])
-            self.assertEqual(client.calls[0]["body"], {"drain": False})
+            patches = [c for c in client.calls if c["method"] == "PATCH"]
+            self.assertEqual(len(patches), 1)
+            self.assertEqual(patches[0]["body"], {"drain": False})
 
     def test_release_partial_failure_keeps_state_and_returns_nonzero(self):
         comment = "aster-idle-gate-feedface"
@@ -847,21 +850,30 @@ class ReleaseTests(unittest.TestCase):
         self.assertNotEqual(code, 0)
         self.assertNotIn(TOKEN, out.getvalue() + err.getvalue())
 
+    def test_argv_none_uses_sys_argv_and_never_echoes_unknown_secret(self):
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(sys, "argv",
+                               ["deploy_idle_gate.py", "--unknown", TOKEN]):
+            code = dg.main(None, out=out, err=err)
+        self.assertNotEqual(code, 0)
+        self.assertNotIn(TOKEN, out.getvalue() + err.getvalue())
+
 
 class ReleaseCheckFailureTests(unittest.TestCase):
-    def _release_with_stderr(self, stderr):
+    def _release_with_stderr(self, stderr, with_binary=True):
         with tempfile_dir() as tmp:
             bindir = os.path.join(tmp, "bin")
             os.mkdir(bindir)
-            fake = os.path.join(bindir, "iptables")
-            pathlib.Path(fake).write_text(
-                "#!/bin/sh\n"
-                "if [ \"$1\" = \"-C\" ]; then\n"
-                f"  printf '%s\\n' {shlex.quote(stderr)} >&2\n"
-                "  exit 1\n"
-                "fi\n"
-                "exit 0\n", encoding="utf-8")
-            os.chmod(fake, 0o755)
+            if with_binary:
+                fake = os.path.join(bindir, "iptables")
+                pathlib.Path(fake).write_text(
+                    "#!/bin/sh\n"
+                    "if [ \"$1\" = \"-C\" ]; then\n"
+                    f"  printf '%s\\n' {shlex.quote(stderr)} >&2\n"
+                    "  exit 1\n"
+                    "fi\n"
+                    "exit 0\n", encoding="utf-8")
+                os.chmod(fake, 0o755)
             path = os.path.join(tmp, "gate.json")
             dg.write_state_atomic(path, {
                 "drained_servers": [], "ocr_ssh": "root@71",
@@ -891,6 +903,69 @@ class ReleaseCheckFailureTests(unittest.TestCase):
             "iptables: Bad rule (does a matching rule exist in that chain?).")
         self.assertEqual(code, 0, output)
         self.assertFalse(exists)
+
+    def test_generic_not_found_is_not_treated_as_absence(self):
+        code, exists, output = self._release_with_stderr(
+            "iptables: rule not found")
+        self.assertNotEqual(code, 0)
+        self.assertTrue(exists)
+
+    def test_missing_iptables_binary_keeps_state(self):
+        code, exists, output = self._release_with_stderr(
+            "", with_binary=False)
+        self.assertNotEqual(code, 0)
+        self.assertTrue(exists)
+
+
+class StateSecurityTests(unittest.TestCase):
+    def _state(self, tmp):
+        path = os.path.join(tmp, "state.json")
+        dg.write_state_atomic(path, {
+            "drained_servers": ["srv70"], "ocr_ssh": None,
+            "ocr_ports": [], "comment": None,
+            "created_at": "2026-12-15T00:00:00Z",
+        })
+        return path
+
+    def test_read_rejects_symlink(self):
+        with tempfile_dir() as tmp:
+            real = self._state(tmp)
+            link = os.path.join(tmp, "link.json")
+            os.symlink(real, link)
+            with self.assertRaises(dg.CliError):
+                dg.read_state(link)
+
+    def test_read_rejects_group_or_world_permissions(self):
+        with tempfile_dir() as tmp:
+            path = self._state(tmp)
+            os.chmod(path, 0o640)
+            with self.assertRaises(dg.CliError):
+                dg.read_state(path)
+
+    def test_release_rejects_unknown_server_before_patch(self):
+        with tempfile_dir() as tmp:
+            path = self._state(tmp)
+
+            def handler(method, api_path, body):
+                if api_path.endswith("/status"):
+                    return 404, {"detail": "not found"}
+                return 200, {"ok": True}
+
+            code, out, err = run_cli(
+                base_argv() + ["--state-file", path, "release"],
+                client=FakeClient(handler), runner=FakeRunner())
+            self.assertNotEqual(code, 0)
+            self.assertTrue(os.path.exists(path))
+
+    def test_state_rejects_path_traversal_server_id(self):
+        with tempfile_dir() as tmp:
+            path = self._state(tmp)
+            data = json.load(open(path, encoding="utf-8"))
+            data["drained_servers"] = ["../evil"]
+            pathlib.Path(path).write_text(json.dumps(data), encoding="utf-8")
+            os.chmod(path, 0o600)
+            with self.assertRaises(dg.CliError):
+                dg.read_state(path)
 
 
 class tempfile_dir:
