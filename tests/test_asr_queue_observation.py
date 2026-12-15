@@ -291,6 +291,7 @@ def test_asr_valid_empty_queue_reports_real_zero(monkeypatch):
         "queue_depth": 0,
         "loaded_models": [],
         "gpu_usage": {},
+        "oldest_wait_s": 0.0,
     }
     assert warn == []
 
@@ -314,6 +315,7 @@ def test_asr_counts_active_waiting_loading_and_hot(monkeypatch):
     asr = _by_domain(obs)["ASR"]
     assert asr["active_jobs"] == 3
     assert asr["queue_depth"] == 3 + 4 + 2
+    assert asr["oldest_wait_s"] == 1.0
     assert asr["loaded_models"] == ["qwen3-asr-1.7b"]
     assert asr["lease_id"] == ""
     assert asr["epoch"] == 0

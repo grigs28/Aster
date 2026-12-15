@@ -290,6 +290,7 @@ def test_health_counts_waiting_then_serving_and_releases(setup):
     port, _ctrl, _up = setup
     assert _get_health(port)["serving"] == 0
     assert _get_health(port)["waiting"] == 0
+    assert _get_health(port)["oldest_wait_s"] == 0.0
     STATE["ensure_delay"] = 1.5
     STATE["up_delay"] = 1.5
     result = []
@@ -302,10 +303,12 @@ def test_health_counts_waiting_then_serving_and_releases(setup):
         th.start()
         h = _wait_health(port, lambda x: x["waiting"] >= 1)
         assert h["serving"] == 0
+        assert h["oldest_wait_s"] > 0
         assert h["controller"]["ok"] is True
         # ensure 等待期间只计 waiting；接单后 waiting 退出、serving 计入
         h = _wait_health(port, lambda x: x["serving"] >= 1)
         assert h["waiting"] == 0
+        assert h["oldest_wait_s"] == 0.0
         th.join(timeout=30)
         assert result == [(200, '{"up": "/ocr/hold"}')]
     finally:

@@ -348,7 +348,7 @@ class ClusterPoolUITests(unittest.TestCase):
             "fresh": {"server_id": "srv-a", "domain": "IMG",
                       "active_jobs": 0, "queue_depth": 0,
                       "loaded": ["qwen"], "lease_id": "lease-1",
-                      "updated": 995},
+                      "oldest_wait_s": 2.5, "updated": 995},
             "stale": {"server_id": "srv-a", "domain": "VID",
                       "active_jobs": 3, "queue_depth": 4,
                       "loaded": ["tela"], "lease_id": "lease-2",
@@ -364,6 +364,9 @@ class ClusterPoolUITests(unittest.TestCase):
             "missing_loaded": {"server_id": "srv-a", "domain": "OCR",
                                "active_jobs": 0, "queue_depth": 0,
                                "updated": 999},
+            "missing_oldest": {"server_id": "srv-a", "domain": "IMG",
+                               "active_jobs": 0, "queue_depth": 0,
+                               "loaded": [], "updated": 995},
         }
         body = """  calls.result = {
     fresh: sandbox.poolHeartbeatHtml(snapshot.fresh, now, 30),
@@ -373,6 +376,7 @@ class ClusterPoolUITests(unittest.TestCase):
     bad_loaded_str: sandbox.poolHeartbeatHtml(snapshot.bad_loaded_str, now, 30),
     bad_loaded_obj: sandbox.poolHeartbeatHtml(snapshot.bad_loaded_obj, now, 30),
     missing_loaded: sandbox.poolHeartbeatHtml(snapshot.missing_loaded, now, 30),
+    missing_oldest: sandbox.poolHeartbeatHtml(snapshot.missing_oldest, now, 30),
     freshness: [
       sandbox.poolFreshState(snapshot.fresh, now, 30),
       sandbox.poolFreshState(snapshot.stale, now, 30),
@@ -387,6 +391,10 @@ class ClusterPoolUITests(unittest.TestCase):
         self.assertIn("active=0", res["fresh"])
         self.assertIn("queue=0", res["fresh"])
         self.assertIn("loaded=qwen", res["fresh"])
+        self.assertIn("oldest=2.5s", res["fresh"])
+        self.assertIn('data-pool-hb="ok"', res["missing_oldest"])
+        self.assertIn("oldest=unknown", res["missing_oldest"])
+        self.assertIn("active=0", res["missing_oldest"])
         self.assertIn('data-pool-hb="stale"', res["stale"])
         self.assertIn("stale", res["stale"])
         self.assertNotIn("active=3", res["stale"])

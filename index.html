@@ -2339,8 +2339,9 @@ function poolHeartbeatHtml(row, nowSec, staleSec){
   const active = String(row.active_jobs);
   const queue = String(row.queue_depth);
   const loaded = Array.isArray(row.loaded) ? row.loaded.map(esc).join(",") : "";
+  const oldest = (typeof row.oldest_wait_s === "number" && Number.isFinite(row.oldest_wait_s) && row.oldest_wait_s >= 0) ? ` · oldest=${esc(String(row.oldest_wait_s))}s` : " · oldest=unknown";
   const lease = row.lease_id ? ` · lease=${esc(row.lease_id)}` : "";
-  return `<span class="pool-hb pool-hb-ok" data-pool-hb="ok">active=${esc(active)} · queue=${esc(queue)}${loaded ? " · loaded=" + loaded : ""}${lease}</span>`;
+  return `<span class="pool-hb pool-hb-ok" data-pool-hb="ok">active=${esc(active)} · queue=${esc(queue)}${oldest}${loaded ? " · loaded=" + loaded : ""}${lease}</span>`;
 }
 function poolShapeHtml(shape, domains, nowSec, staleSec){
   const sid = shape && shape.server_id != null ? String(shape.server_id) : "unknown";

@@ -236,6 +236,7 @@ _lease_state = {"unloading": False}
 _serving = 0                 # 已拿到租约、正在加载/转发/读上传体的请求数
 _waiting = 0                 # 尚未进入 serving 的等待数（租约/卸载/ensure/touch）
 _serving_since = 0.0         # 最早的 serving 请求开始时间（用于卡死判定）
+_waiting_since = 0.0         # 最早 waiting 请求开始时间（用于 oldest_wait_s）
 _unreachable = 0             # 引擎控制面连续不可达次数（用于释放僵尸租约）
 _stats = {"acquired": 0, "released": 0, "timeouts": 0, "loads": 0,
           "stalled": 0}
@@ -258,21 +259,28 @@ def _serving_exit():
 
 
 def _waiting_enter():
-    global _waiting
+    global _waiting, _waiting_since
     with _lease_lock:
+        if _waiting == 0:
+            _waiting_since = time.time()
         _waiting += 1
 
 
 def _waiting_exit():
-    global _waiting
+    global _waiting, _waiting_since
     with _lease_lock:
         _waiting = max(0, _waiting - 1)
+        if _waiting == 0:
+            _waiting_since = 0.0
 
 
 def _serving_waiting_snapshot():
-    """只读快照：返回 (serving, waiting) 非负整数，用于 /health。"""
+    """同一锁内返回 serving/waiting/最早等待秒数，供 /health。"""
     with _lease_lock:
-        return max(0, int(_serving)), max(0, int(_waiting))
+        waiting = max(0, int(_waiting))
+        oldest = (max(0.0, time.time() - _waiting_since)
+                  if waiting and _waiting_since > 0 else 0.0)
+        return max(0, int(_serving)), waiting, oldest
 
 
 def _lease_valid():
@@ -700,7 +708,7 @@ class Handler(BaseHTTPRequestHandler):
             # 用规范化路径转发，保证“门控看到的路径”与上游执行的是同一个
             self.path = norm + self.path[len(raw):]
         if norm == "/health":
-            obs_serving, obs_waiting = _serving_waiting_snapshot()
+            obs_serving, obs_waiting, obs_oldest_wait = _serving_waiting_snapshot()
             if CONTROLLER_URL:
                 ch = _controller_call("GET", "/health", timeout=5,
                                       need_token=False)
@@ -744,6 +752,7 @@ class Handler(BaseHTTPRequestHandler):
                     "engines_state": "known" if known else "unknown",
                     "serving": obs_serving,
                     "waiting": obs_waiting,
+                    "oldest_wait_s": obs_oldest_wait,
                 }).encode()
             else:
                 body = json.dumps({"ok": True, "gateway": GATEWAY_VERSION,
@@ -751,6 +760,7 @@ class Handler(BaseHTTPRequestHandler):
                                    "lease": bool(_lease["id"]),
                                    "serving": obs_serving,
                                    "waiting": obs_waiting,
+                                   "oldest_wait_s": obs_oldest_wait,
                                    "stats": dict(_stats)}).encode()
             self.send_response(200)
             self.send_header("Content-Type",

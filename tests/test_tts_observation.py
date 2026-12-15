@@ -132,8 +132,10 @@ def env(monkeypatch):
     if obs_existed:
         with imagehub._TTS_OBS_LOCK:
             old_obs = copy.deepcopy(imagehub._TTS_OBS)
+            old_waits = copy.deepcopy(imagehub._TTS_OBS_WAIT_TIMES)
             imagehub._TTS_OBS.update({
                 "lease_waiters": 0, "extra_load_active": 0})
+            imagehub._TTS_OBS_WAIT_TIMES.clear()
     with imagehub._cond:
         imagehub._tts.update({
             "state": "stopped", "active": 0, "pending": 0, "error": None})
@@ -189,6 +191,8 @@ def env(monkeypatch):
             with imagehub._TTS_OBS_LOCK:
                 imagehub._TTS_OBS.clear()
                 imagehub._TTS_OBS.update(old_obs)
+                imagehub._TTS_OBS_WAIT_TIMES.clear()
+                imagehub._TTS_OBS_WAIT_TIMES.update(old_waits)
 
 
 # ── 适配器：基础 idle / 本地 / 计数 ─────────────────────────────
@@ -204,6 +208,7 @@ def test_adapter_idle_true_zero_and_loaded_models(env, monkeypatch):
         "queue_depth": 0,
         "loaded_models": [],
         "gpu_usage": {},
+        "oldest_wait_s": 0.0,
     }
 
     # 本地 state=ready 映射 qwen3-tts
@@ -236,6 +241,32 @@ def test_adapter_idle_true_zero_and_loaded_models(env, monkeypatch):
                         lambda timeout=2: copy.deepcopy(hot_gw))
     out = imagehub._node_obs_tts_payload()
     assert out["loaded_models"] == ["cosyvoice3"]
+
+
+def test_adapter_oldest_wait_combines_scheduler_gateway_and_async(env, monkeypatch):
+    imagehub._sched = _FakeSched({
+        "targets": {"tts": {"active": 0, "waiting": 1,
+                            "oldest_wait_s": 2.5}}})
+    gateway = {"targets": {"cosyvoice3": {
+        "active": 0, "waiting": 1, "oldest_wait_s": 4.0}},
+        "hot": None, "loading": {}, "loading_total": 0}
+    monkeypatch.setattr(imagehub, "_gateway_queue_snapshot",
+                        lambda timeout=2: copy.deepcopy(gateway))
+    with imagehub._tts_synth_jobs_lock:
+        imagehub._tts_synth_jobs.update({
+            "old": {"status": "queued", "created": time.time() - 8.0,
+                    "items": [{"status": "queued"}]},
+        })
+    out = imagehub._node_obs_tts_payload()
+    assert 7.0 <= out["oldest_wait_s"] <= 10.0
+
+
+def test_adapter_oldest_wait_includes_lease_waiter(env):
+    with imagehub._TTS_OBS_LOCK:
+        imagehub._TTS_OBS_WAIT_TIMES["wait-1"] = time.monotonic() - 6.0
+        imagehub._TTS_OBS["lease_waiters"] = 1
+    out = imagehub._node_obs_tts_payload()
+    assert 5.0 <= out["oldest_wait_s"] <= 8.0
 
 
 def test_adapter_local_qwen_active_waiting_and_counters(env, monkeypatch):

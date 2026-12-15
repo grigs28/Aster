@@ -16,6 +16,7 @@
 import asyncio
 import copy
 import json
+import math
 import os
 import tempfile
 import time
@@ -149,7 +150,7 @@ class _TempDBTestCase(unittest.TestCase):
         try:
             return conn.execute(
                 "SELECT server_id,domain,lease_id,epoch,active_jobs,"
-                "queue_depth,loaded,gpu_usage,updated "
+                "queue_depth,loaded,gpu_usage,updated,oldest_wait_s "
                 "FROM cluster_status ORDER BY server_id,domain").fetchall()
         finally:
             conn.close()
@@ -227,6 +228,35 @@ class ClusterHeartbeatAuthTests(_TempDBTestCase):
         self.assertEqual(json.loads(st["loaded"]), [])
         self.assertEqual(json.loads(st["gpu_usage"]), {})
         self.assertEqual(len(self._db_rows()), 1)
+
+    def test_oldest_wait_nullable_and_strictly_validated(self):
+        # 旧来源缺字段：保留 unknown，不伪造 0。
+        r = self._admin_post(self._base_payload(server_id="srv-a"))
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertIsNone(imagehub._cluster_status[("srv-a", "IMG")]["oldest_wait_s"])
+
+        imagehub._cluster_status.clear()
+        r = self._admin_post(self._base_payload(server_id="srv-a",
+                                                oldest_wait_s=1.25))
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(imagehub._cluster_status[("srv-a", "IMG")]["oldest_wait_s"],
+                         1.25)
+        row = self._db_rows()[0]
+        self.assertEqual(row[9], 1.25)
+
+        for bad in (True, -0.1, "1.0", float("nan"), float("inf")):
+            with self.subTest(bad=bad):
+                imagehub._cluster_status.clear()
+                if isinstance(bad, float) and not math.isfinite(bad):
+                    literal = "NaN" if math.isnan(bad) else "Infinity"
+                    r = self._node_raw(
+                        content='{"domain":"IMG","oldest_wait_s":' + literal + '}',
+                        headers={"X-Agent-Token": "tok-a"})
+                else:
+                    r = self._admin_post(self._base_payload(server_id="srv-a",
+                                                            oldest_wait_s=bad))
+                self.assertEqual(r.status_code, 400, r.text)
+                self.assertEqual(imagehub._cluster_status, {})
 
     def test_admin_endpoint_requires_admin_not_node_token(self):
         """管理端点保留管理员鉴权；节点 token 不能替代管理员。"""
@@ -897,6 +927,24 @@ class _ProducerTestBase(unittest.TestCase):
 
 
 class ClusterDomainObservationTests(_ProducerTestBase):
+    def test_oldest_wait_is_max_of_matching_targets_only(self):
+        targets = {
+            "direct:qwen": {"active": 1, "waiting": 1,
+                            "oldest_wait_s": 1.2},
+            "direct:edit": {"active": 0, "waiting": 2,
+                            "oldest_wait_s": 4.5},
+            "direct:h3v": {"active": 0, "waiting": 1,
+                           "oldest_wait_s": 3.25},
+            "tts": {"active": 0, "waiting": 5,
+                    "oldest_wait_s": 99.0},
+        }
+        with mock.patch.object(imagehub, "_node_obs_loaded_models",
+                               return_value=[]):
+            img = imagehub._node_obs_from_targets("IMG", targets)
+            vid = imagehub._node_obs_from_targets("VID", targets)
+        self.assertEqual(img["oldest_wait_s"], 4.5)
+        self.assertEqual(vid["oldest_wait_s"], 3.25)
+
     def test_observation_maps_img_vid_without_tts(self):
         """IMG/VID 取调度快照；TTS/ASR 被隔离；OCR/PADDLEOCR 来自 fake health。"""
         self._use_sched({"targets": {

@@ -60,7 +60,7 @@ from starlette.concurrency import run_in_threadpool
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.39.75"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.39.76"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-15"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -6538,7 +6538,13 @@ def _cluster_ensure():
                 server_id TEXT, domain TEXT, lease_id TEXT, epoch BIGINT,
                 active_jobs INTEGER, queue_depth INTEGER,
                 loaded TEXT, gpu_usage TEXT, updated DOUBLE PRECISION,
+                oldest_wait_s DOUBLE PRECISION,
                 PRIMARY KEY(server_id, domain))""")
+            try:
+                conn.execute("ALTER TABLE cluster_status "
+                             "ADD COLUMN oldest_wait_s DOUBLE PRECISION")
+            except Exception:
+                pass  # 已存在列；沿用现有增量迁移方式
             # 过期只转 unknown，绝不转 released；重启后仍须恢复原卡占用。
             conn.execute(
                 "UPDATE cluster_leases SET state='unknown', updated=? "
@@ -6880,6 +6886,7 @@ def _cluster_observation_snapshot():
                 "epoch": _cluster_as_int(st.get("epoch"), 0),
                 "active_jobs": _cluster_as_int(st.get("active_jobs"), 0),
                 "queue_depth": _cluster_as_int(st.get("queue_depth"), 0),
+                "oldest_wait_s": st.get("oldest_wait_s"),
                 "loaded_raw": st.get("loaded"),
                 "gpu_usage_raw": st.get("gpu_usage"),
                 "updated": _cluster_as_float(st.get("updated"), 0.0),
@@ -7384,6 +7391,17 @@ def _cluster_hb_nonneg_int(req, key):
     return val
 
 
+def _cluster_hb_oldest_wait(req):
+    """缺字段/None=unknown；提供时仅接受非负有限 int/float。"""
+    value = req.get("oldest_wait_s")
+    if value is None:
+        return None
+    if (isinstance(value, bool) or not isinstance(value, (int, float))
+            or not math.isfinite(float(value)) or value < 0):
+        raise HTTPException(400, "oldest_wait_s 必须是非负有限数值")
+    return float(value)
+
+
 def _cluster_hb_payload(req):
     """校验并规范化心跳负载；错误输入明确 400，不写内存/DB。"""
     if not isinstance(req, dict):
@@ -7422,6 +7440,7 @@ def _cluster_hb_payload(req):
         "epoch": _cluster_hb_nonneg_int(req, "epoch"),
         "active_jobs": _cluster_hb_nonneg_int(req, "active_jobs"),
         "queue_depth": _cluster_hb_nonneg_int(req, "queue_depth"),
+        "oldest_wait_s": _cluster_hb_oldest_wait(req),
         "loaded": json.dumps(loaded),
         "gpu_usage": json.dumps(gpu_usage),
     }
@@ -7445,6 +7464,7 @@ def _cluster_heartbeat_put(server_id: str, req: dict) -> dict:
           "lease_id": hb["lease_id"], "epoch": hb["epoch"],
           "active_jobs": hb["active_jobs"],
           "queue_depth": hb["queue_depth"],
+          "oldest_wait_s": hb["oldest_wait_s"],
           "loaded": hb["loaded"], "gpu_usage": hb["gpu_usage"],
           "updated": time.time()}
     with _cluster_cv:
@@ -7454,18 +7474,19 @@ def _cluster_heartbeat_put(server_id: str, req: dict) -> dict:
         try:
             vals = (st["lease_id"], st["epoch"], st["active_jobs"],
                     st["queue_depth"], st["loaded"], st["gpu_usage"],
-                    st["updated"], sid, dom)
+                    st["updated"], st["oldest_wait_s"], sid, dom)
             cur = conn.execute(
                 "UPDATE cluster_status SET lease_id=?, epoch=?, active_jobs=?, "
-                "queue_depth=?, loaded=?, gpu_usage=?, updated=? "
+                "queue_depth=?, loaded=?, gpu_usage=?, updated=?, oldest_wait_s=? "
                 "WHERE server_id=? AND domain=?", vals)
             if cur.rowcount == 0:
                 conn.execute(
                     "INSERT INTO cluster_status(server_id,domain,lease_id,epoch,"
-                    "active_jobs,queue_depth,loaded,gpu_usage,updated) "
-                    "VALUES(?,?,?,?,?,?,?,?,?)",
+                    "active_jobs,queue_depth,loaded,gpu_usage,updated,oldest_wait_s) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?)",
                     (sid, dom, st["lease_id"], st["epoch"], st["active_jobs"],
-                     st["queue_depth"], st["loaded"], st["gpu_usage"], st["updated"]))
+                     st["queue_depth"], st["loaded"], st["gpu_usage"], st["updated"],
+                     st["oldest_wait_s"]))
             conn.commit()
         finally:
             conn.close()
@@ -10099,6 +10120,7 @@ _TTS_LEASE_THREAD = {"t": None}
 # TTS 只读观测计数（不参与任何控制/准入；短锁保护，观测只读取快照）
 _TTS_OBS_LOCK = threading.Lock()
 _TTS_OBS = {"lease_waiters": 0, "extra_load_active": 0}
+_TTS_OBS_WAIT_TIMES = {}
 
 
 def _tts_obs_adjust(name, delta):
@@ -10116,6 +10138,27 @@ def _tts_obs_snapshot():
                 _TTS_OBS.get("extra_load_active", 0),
                 "obs.extra_load_active"),
         }
+
+
+def _tts_obs_wait_enter(key):
+    with _TTS_OBS_LOCK:
+        if key in _TTS_OBS_WAIT_TIMES:
+            return
+        _TTS_OBS_WAIT_TIMES[key] = time.monotonic()
+        _TTS_OBS["lease_waiters"] = len(_TTS_OBS_WAIT_TIMES)
+
+
+def _tts_obs_wait_exit(key):
+    with _TTS_OBS_LOCK:
+        if _TTS_OBS_WAIT_TIMES.pop(key, None) is not None:
+            _TTS_OBS["lease_waiters"] = len(_TTS_OBS_WAIT_TIMES)
+
+
+def _tts_lease_oldest_wait():
+    with _TTS_OBS_LOCK:
+        if not _TTS_OBS_WAIT_TIMES:
+            return None
+        return max(0.0, time.monotonic() - min(_TTS_OBS_WAIT_TIMES.values()))
 
 
 @contextlib.contextmanager
@@ -10193,6 +10236,25 @@ def _node_obs_nonneg_int(value, name):
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         raise ValueError(f"观测字段 {name} 不是非负整数")
     return value
+
+
+def _node_obs_oldest_wait(value, name):
+    """None=unknown；否则仅接受非负有限 int/float。"""
+    if value is None:
+        return None
+    if (isinstance(value, bool) or not isinstance(value, (int, float))
+            or not math.isfinite(float(value)) or value < 0):
+        raise ValueError(f"观测字段 {name} 不是非负有限等待时长")
+    return float(value)
+
+
+def _node_obs_oldest_max(values, waiting=0):
+    if waiting and any(v is None for v in values):
+        return None
+    values = [v for v in values if v is not None]
+    if values:
+        return max(values)
+    return None if waiting else 0.0
 
 
 def _node_obs_comfy_loaded(deadline=None, clock=None):
@@ -10302,6 +10364,8 @@ def _node_obs_ocr_payload(health):
         "queue_depth": waiting,
         "loaded_models": [],
         "gpu_usage": {},
+        "oldest_wait_s": _node_obs_oldest_wait(
+            health.get("oldest_wait_s"), "OCR.oldest_wait_s"),
     }
 
 
@@ -10350,6 +10414,8 @@ def _node_obs_paddle_payload(health):
         "queue_depth": waiting,
         "loaded_models": sorted(set(loaded)),
         "gpu_usage": {},
+        "oldest_wait_s": _node_obs_oldest_wait(
+            health.get("oldest_wait_s"), "PADDLEOCR.oldest_wait_s"),
     }
 
 
@@ -10380,6 +10446,7 @@ def _node_obs_asr_payload(snap):
         raise ValueError("ASR 队列快照缺少 targets")
     active = 0
     waiting = 0
+    oldest_values = []
     for target, node in targets.items():
         if not isinstance(target, str):
             raise ValueError("ASR 调度目标名不是字符串")
@@ -10391,8 +10458,13 @@ def _node_obs_asr_payload(snap):
             raise ValueError("ASR 调度目标快照不是对象")
         active += _node_obs_nonneg_int(node.get("active"),
                                        target + ".active")
-        waiting += _node_obs_nonneg_int(node.get("waiting"),
-                                        target + ".waiting")
+        node_waiting = _node_obs_nonneg_int(node.get("waiting"),
+                                            target + ".waiting")
+        waiting += node_waiting
+        oldest = _node_obs_oldest_wait(
+            node.get("oldest_wait_s"), target + ".oldest_wait_s")
+        if node_waiting or oldest is not None:
+            oldest_values.append(oldest)
     hot = snap.get("hot") if "hot" in snap else None
     loaded = _node_obs_asr_loaded(hot)
     if "loading" in snap:
@@ -10415,6 +10487,7 @@ def _node_obs_asr_payload(snap):
         "queue_depth": waiting + loading_total,
         "loaded_models": sorted(set(loaded)),
         "gpu_usage": {},
+        "oldest_wait_s": _node_obs_oldest_max(oldest_values, waiting),
     }
 
 
@@ -10449,6 +10522,7 @@ def _node_obs_tts_payload(deadline=None, clock=None, sched_targets=None,
         raise ValueError("TTS 本地调度快照不可用")
     local_sched_active = 0
     local_sched_waiting = 0
+    local_oldest = []
     for target, node in sched_targets.items():
         if not isinstance(target, str):
             raise ValueError("调度目标名不是字符串")
@@ -10458,22 +10532,35 @@ def _node_obs_tts_payload(deadline=None, clock=None, sched_targets=None,
             raise ValueError("调度目标快照不是对象")
         local_sched_active += _node_obs_nonneg_int(
             node.get("active"), target + ".active")
-        local_sched_waiting += _node_obs_nonneg_int(
+        node_waiting = _node_obs_nonneg_int(
             node.get("waiting"), target + ".waiting")
+        local_sched_waiting += node_waiting
+        oldest = _node_obs_oldest_wait(
+            node.get("oldest_wait_s"), target + ".oldest_wait_s")
+        if node_waiting or oldest is not None:
+            local_oldest.append(oldest)
 
     with _cond:
         local_state = _tts.get("state", "stopped")
     if not isinstance(local_state, str):
         raise ValueError("本地 TTS state 不是字符串")
+    async_oldest = []
     with _tts_synth_jobs_lock:
         async_queued = 0
         between_items_active = 0
+        now_wall = time.time()
         for job in _tts_synth_jobs.values():
             if not isinstance(job, dict):
                 raise ValueError("async TTS 任务不是对象")
             status = job.get("status")
             if status == "queued":
                 async_queued += 1
+                created = job.get("created")
+                if isinstance(created, bool) or not isinstance(created, (int, float)):
+                    async_oldest.append(None)
+                else:
+                    async_oldest.append(_node_obs_oldest_wait(
+                        now_wall - float(created), "async.created"))
             elif status == "running":
                 items = job.get("items") or []
                 if not isinstance(items, list):
@@ -10510,6 +10597,7 @@ def _node_obs_tts_payload(deadline=None, clock=None, sched_targets=None,
     gw_qwen_active = 0
     gw_nonqwen_active = 0
     gw_waiting = 0
+    gw_oldest = []
     for model, node in targets.items():
         if not isinstance(model, str) or not model:
             raise ValueError("TTS 网关目标名不是非空字符串")
@@ -10519,6 +10607,10 @@ def _node_obs_tts_payload(deadline=None, clock=None, sched_targets=None,
                                    f"gateway.{model}.active")
         wait = _node_obs_nonneg_int(node.get("waiting"),
                                     f"gateway.{model}.waiting")
+        oldest = _node_obs_oldest_wait(
+            node.get("oldest_wait_s"), f"gateway.{model}.oldest_wait_s")
+        if wait or oldest is not None:
+            gw_oldest.append(oldest)
         if model == "qwen3-tts":
             gw_qwen_active += act
         else:
@@ -10551,12 +10643,17 @@ def _node_obs_tts_payload(deadline=None, clock=None, sched_targets=None,
                    + gw_nonqwen_active + between_items_active)
     queue_depth = (local_sched_waiting + lease_waiters + async_queued
                    + gw_waiting + loading_extra)
+    oldest_values = local_oldest + gw_oldest + async_oldest
+    if lease_waiters:
+        oldest_values.append(_tts_lease_oldest_wait())
+    oldest_wait_s = _node_obs_oldest_max(oldest_values, queue_depth)
     return {
         "domain": "TTS",
         "lease_id": lease_id,
         "epoch": lease_epoch,
         "active_jobs": active_jobs,
         "queue_depth": queue_depth,
+        "oldest_wait_s": oldest_wait_s,
         "loaded_models": sorted(set(loaded)),
         "gpu_usage": {},
     }
@@ -10618,6 +10715,7 @@ def _node_obs_target_domain(target):
 def _node_obs_from_targets(domain, targets, deadline=None, clock=None):
     active = 0
     waiting = 0
+    oldest_values = []
     for target, node in targets.items():
         if not isinstance(target, str):
             raise ValueError("调度目标名不是字符串")
@@ -10627,8 +10725,13 @@ def _node_obs_from_targets(domain, targets, deadline=None, clock=None):
             raise ValueError("调度目标快照不是对象")
         active += _node_obs_nonneg_int(node.get("active"),
                                        target + ".active")
-        waiting += _node_obs_nonneg_int(node.get("waiting"),
-                                        target + ".waiting")
+        node_waiting = _node_obs_nonneg_int(node.get("waiting"),
+                                            target + ".waiting")
+        waiting += node_waiting
+        oldest = _node_obs_oldest_wait(
+            node.get("oldest_wait_s"), target + ".oldest_wait_s")
+        if node_waiting or oldest is not None:
+            oldest_values.append(oldest)
     return {
         "domain": domain,
         "lease_id": "",
@@ -10637,6 +10740,7 @@ def _node_obs_from_targets(domain, targets, deadline=None, clock=None):
         "queue_depth": waiting,
         "loaded_models": _node_obs_loaded_models(domain, deadline, clock),
         "gpu_usage": {},
+        "oldest_wait_s": _node_obs_oldest_max(oldest_values, waiting),
     }
 
 
@@ -11300,11 +11404,12 @@ def _tts_lease_acquire(wait_s=600, observe_wait=False):
     wait = max(30, min(int(wait_s), 600))
     deadline = time.time() + wait + 30
     waited = False
+    obs_wait_key = uuid.uuid4().hex
 
     def _mark_wait():
         nonlocal waited
         if observe_wait and not waited:
-            _tts_obs_adjust("lease_waiters", 1)
+            _tts_obs_wait_enter(obs_wait_key)
             waited = True
 
     try:
@@ -11378,7 +11483,7 @@ def _tts_lease_acquire(wait_s=600, observe_wait=False):
             time.sleep(1)
     finally:
         if waited:
-            _tts_obs_adjust("lease_waiters", -1)
+            _tts_obs_wait_exit(obs_wait_key)
 
 
 def _tts_lease_put(token):

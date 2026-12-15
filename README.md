@@ -3,7 +3,7 @@
 > Aster：中心调度 + 多机 Agent + IMG/VID/TTS/ASR/OCR/PADDLEOCR 各域的统一内容平台（原 ImageHub）；域数量不固定。
 > 支持两条执行后端：**直连 diffusers 服务**（推荐）或 **ComfyUI**；ImageHub 负责后端切换、模型驻留调度、并发排队、历史记录与鉴权。
 
-![version](https://img.shields.io/badge/version-0.39.75-blue)
+![version](https://img.shields.io/badge/version-0.39.76-blue)
 
 ## 访问入口（2026-12-11 起）
 
@@ -732,6 +732,8 @@ curl -H "X-Api-Key: ih-..." -X POST http://<IP>:5576/api/speak \
 | TTS 请求时图像已加载 | 停直连服务 / ComfyUI 后再加载 TTS |
 | 图像与 TTS 同时请求 | 按到达顺序 FIFO 排队，不共存 |
 | 空闲 | 不自动卸载 |
+
+> **P0b oldest_wait_s（2026-12-15，0.39.76，本地实现，待部署）**：IMG/VID/ASR/TTS 与 OCR/PADDLEOCR 网关均传递最长等待；中心可空持久化，缺字段=unknown、空队列=0，前端显示 oldest 秒数或 unknown。相关 286 passed，完整 pytest 676 passed、10 个既有失败。完整 P0/P0b 仍未通过，Task 2–4 待完成。
 
 > **P1 同域扩容原子性（2026-12-15，0.39.75，已部署 50/70/71）**：写库成功后才发布扩容后的 GPU/workers/mem/TTL；失败保持旧租约不变。相关 143 passed，完整 pytest 672 passed、10 个既有失败。0.39.73/0.39.74 未通过审查、已撤回且未部署，TTS 安全释放另做 v2。
 

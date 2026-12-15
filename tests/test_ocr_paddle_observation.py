@@ -157,14 +157,16 @@ def test_ocr_payload_idle_real_zero_and_active():
     assert idle == {
         "domain": "OCR", "lease_id": "", "epoch": 0,
         "active_jobs": 0, "queue_depth": 0,
-        "loaded_models": [], "gpu_usage": {},
+        "loaded_models": [], "gpu_usage": {}, "oldest_wait_s": None,
     }
     assert "secret" not in json.dumps(idle)
 
     active = imagehub._node_obs_ocr_payload(
-        {"ok": True, "domain": "OCR", "serving": 2, "waiting": 5})
+        {"ok": True, "domain": "OCR", "serving": 2, "waiting": 5,
+         "oldest_wait_s": 2.5})
     assert active["active_jobs"] == 2
     assert active["queue_depth"] == 5
+    assert active["oldest_wait_s"] == 2.5
     # domain 缺省可接受（兼容精简 fake），存在时必须匹配
     assert imagehub._node_obs_ocr_payload(
         {"ok": True, "serving": 1, "waiting": 1})["active_jobs"] == 1
@@ -205,11 +207,12 @@ def test_paddle_payload_idle_empty_engines_and_ready_models():
     assert idle == {
         "domain": "PADDLEOCR", "lease_id": "", "epoch": 0,
         "active_jobs": 0, "queue_depth": 0,
-        "loaded_models": [], "gpu_usage": {},
+        "loaded_models": [], "gpu_usage": {}, "oldest_wait_s": None,
     }
 
     out = imagehub._node_obs_paddle_payload({
         "ok": True, "domain": "PADDLEOCR", "serving": 2, "waiting": 3,
+        "oldest_wait_s": 1.75,
         "controller": {"ok": True, "state": "idle", "request_id": "secret"},
         "engines_state": "known",
         "engines": {
@@ -220,6 +223,7 @@ def test_paddle_payload_idle_empty_engines_and_ready_models():
     })
     assert out["active_jobs"] == 2
     assert out["queue_depth"] == 3
+    assert out["oldest_wait_s"] == 1.75
     assert out["loaded_models"] == ["tbl", "vl"]
     assert out["lease_id"] == "" and out["epoch"] == 0
     assert out["gpu_usage"] == {}
@@ -342,12 +346,12 @@ def test_domain_observation_includes_ocr_paddle_and_preserves_others():
     assert by["OCR"] == {
         "domain": "OCR", "lease_id": "", "epoch": 0,
         "active_jobs": 3, "queue_depth": 2,
-        "loaded_models": [], "gpu_usage": {},
+        "loaded_models": [], "gpu_usage": {}, "oldest_wait_s": None,
     }
     assert by["PADDLEOCR"] == {
         "domain": "PADDLEOCR", "lease_id": "", "epoch": 0,
         "active_jobs": 1, "queue_depth": 4,
-        "loaded_models": ["vl"], "gpu_usage": {},
+        "loaded_models": ["vl"], "gpu_usage": {}, "oldest_wait_s": None,
     }
     assert by["IMG"]["active_jobs"] == 1
     assert by["ASR"]["active_jobs"] == 0
