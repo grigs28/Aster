@@ -28,16 +28,19 @@ from tts_multi.common import gpu_mem, list_voices, delete_voice
 BFF = os.environ.get("IMAGEHUB_BFF", "https://127.0.0.1:5569")
 CA = os.environ.get("IMAGEHUB_CA", "/etc/imagehub/tls/imagehub.crt")
 NODE_TOKEN = os.environ.get("IMAGEHUB_NODE_TOKEN", "").strip()
+TTS_GATEWAY_KEY = os.environ.get("TTS_GATEWAY_KEY", "").strip()
 USER_KEY = os.environ.get("QWEN_TTS_USER_KEY", "")     # BFF user key（speak/design/clone）
 ADMIN_KEY = os.environ.get("QWEN_TTS_ADMIN_KEY", "")   # BFF admin key（preload/unload）
 
 
-def _bff_headers(extra=None):
-    """同机节点鉴权 + 已由 tts_multi 入队的可信标记。"""
+def _bff_headers(extra=None, dispatched=False):
+    """节点鉴权；dispatch 标记只用于实际已由网关入队的回调。"""
     h = dict(extra or {})
     if NODE_TOKEN:
         h["X-Node-Token"] = NODE_TOKEN
-    h["X-TTS-Gateway-Dispatched"] = "1"
+    if dispatched and TTS_GATEWAY_KEY:
+        h["X-TTS-Gateway-Dispatched"] = "1"
+        h["X-TTS-Gateway-Key"] = TTS_GATEWAY_KEY
     return h
 
 app = FastAPI(title="Qwen3-TTS Proxy Worker")
@@ -73,7 +76,11 @@ class AdapterReq(BaseModel):
 def _post(path, payload, key, timeout=1800, bearer=False):
     # BFF 管理员接口（preload/unload）只认 Authorization: Bearer；
     # speak/design/clone 等用户接口认 body 里的 apikey 字段（调用方负责放入）
-    headers = _bff_headers({"Authorization": f"Bearer {key}"} if bearer else {})
+    dispatched = path in ("/api/tts/speak", "/api/tts/voices/design",
+                          "/api/tts/adapter_speak")
+    headers = _bff_headers(
+        {"Authorization": f"Bearer {key}"} if bearer else {},
+        dispatched=dispatched)
     return requests.post(BFF + path, json=payload, timeout=timeout,
                          headers=headers, verify=CA)
 
@@ -246,7 +253,8 @@ def _clone_speak(req: SpeakReq, voice_id: str):
     t0 = time.time()
     resp = requests.post(BFF + "/api/tts/clone", data=data,
                          files={"ref_audio": ("ref.wav", ref, "audio/wav")},
-                         headers=_bff_headers(), verify=CA, timeout=1800)
+                         headers=_bff_headers(dispatched=True), verify=CA,
+                         timeout=1800)
     dt = time.time() - t0
     if resp.status_code != 200:
         raise HTTPException(resp.status_code, resp.text[:400])

@@ -1420,7 +1420,8 @@ async def _center_forward_authorized(request: Request, call_next, path: str,
     for k, v in request.headers.items():
         # 身份 payload/签名只允许中心生成：先剥离客户端自带同名头，防止伪造
         if k.lower() in ("host", "content-length", "connection",
-                         "x-agent-token", "cookie",
+                         "x-agent-token", "x-node-token",
+                         "x-tts-gateway-dispatched", "cookie",
                          FORWARD_USER_HEADER.lower(),
                          FORWARD_SIG_HEADER.lower()):
             continue
@@ -11346,13 +11347,22 @@ def _tts_lease_put(token):
         _TTS_LEASE_CV.notify_all()
 
 
+TTS_DISPATCH_KEY = os.environ.get("TTS_GATEWAY_KEY", "").strip()
+
+
 def _tts_gateway_dispatched(request):
-    """仅同机、有效节点令牌的 tts_multi 代理可使用已入队快速路径。"""
-    if APP_ROLE != "node" or not NODE_TOKEN:
+    """仅同机、有效节点令牌 + 独立网关凭据的 tts_multi 代理可快速回调。"""
+    if APP_ROLE != "node" or not NODE_TOKEN or not TTS_DISPATCH_KEY:
+        return False
+    host = getattr(getattr(request, "client", None), "host", "") or ""
+    if host not in ("127.0.0.1", "::1", "localhost"):
         return False
     got = (request.headers.get("x-node-token") or "").strip()
     marker = (request.headers.get("x-tts-gateway-dispatched") or "").strip()
-    return (hmac.compare_digest(got, NODE_TOKEN) and marker == "1")
+    key = (request.headers.get("x-tts-gateway-key") or "").strip()
+    return (hmac.compare_digest(got, NODE_TOKEN)
+            and hmac.compare_digest(key, TTS_DISPATCH_KEY)
+            and marker == "1")
 
 
 def _tts_generation(call, weight=1, gateway_dispatched=False):
@@ -11366,15 +11376,23 @@ def _tts_generation(call, weight=1, gateway_dispatched=False):
     waiting = True
     try:
         if gateway_dispatched:
-            if not _tts_begin_request(timeout=600):
-                raise HTTPException(503, _tts.get("error") or "TTS 资源繁忙，请稍后重试")
-            waiting = False
-            with _cond:
-                _tts["pending"] = max(0, _tts["pending"] - 1)
+            # 网关已入队：只去掉重复的本地 _admit；中心租约仍由 BFF 负责。
+            tok = _tts_lease_acquire(
+                int(_settings.get("queue_timeout") or 600))
+            if not tok:
+                raise HTTPException(503, "TTS 等待 GPU 租约超时")
             try:
-                return call()
+                if not _tts_begin_request(timeout=600):
+                    raise HTTPException(503, _tts.get("error") or "TTS 资源繁忙，请稍后重试")
+                waiting = False
+                with _cond:
+                    _tts["pending"] = max(0, _tts["pending"] - 1)
+                try:
+                    return call()
+                finally:
+                    _tts_end_request()
             finally:
-                _tts_end_request()
+                _tts_lease_put(tok)
         with _admit("tts", weight):
             tok = _tts_lease_acquire(
                 int(_settings.get("queue_timeout") or 600))

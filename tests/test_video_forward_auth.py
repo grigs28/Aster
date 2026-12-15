@@ -217,6 +217,18 @@ class CenterIdentityForwardTests(unittest.TestCase):
         self.assertNotEqual(hdrs["x-imagehub-user-signature"],
                             _sign(payload, AGENT_TOKEN))
 
+    def test_client_gateway_dispatch_header_is_stripped(self):
+        user = {"id": "42", "username": "alice", "is_admin": False}
+        r = self.client.post(
+            "/api/video/generations", json=VIDEO_BODY,
+            cookies={SESSION_COOKIE: _session_cookie(user)},
+            headers={"X-TTS-Gateway-Dispatched": "1",
+                     "X-Node-Token": "client-forged-node-token"})
+        self.assertEqual(r.status_code, 200)
+        hdrs = _lower_headers(self.opener.requests[0])
+        self.assertNotIn("x-tts-gateway-dispatched", hdrs)
+        self.assertNotIn("x-node-token", hdrs)
+
     def test_missing_identity_key_fails_closed(self):
         # 专用密钥缺失：网页身份失败关闭，不注入 payload/签名；会话鉴权仍可用
         user = {"id": "42", "username": "alice", "is_admin": False}

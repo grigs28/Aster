@@ -12,8 +12,8 @@
 
 ## Global Constraints
 
-- 只允许同一节点、有效 `X-Node-Token` + `X-TTS-Gateway-Dispatched: 1` 使用快速路径。
-- 普通用户、伪造头、错误令牌不得绕过队列或租约。
+- 只允许同一节点回环来源、有效 `X-Node-Token` + 独立 `TTS_GATEWAY_KEY` + `X-TTS-Gateway-Dispatched: 1` 使用快速路径。
+- 中心和 Agent 必须剥离客户端同名伪造头；快速路径仍保留租约 acquire/put，只跳过重复 `_admit`。
 - 不改变 speak/design/clone/adapter 的参数、响应或入库语义。
 - 不改 Agent、不改中心路由、不动其它程序。
 - 测试先行、独立审查、push、维护窗口部署、更新 NOTICE/docs。
@@ -31,14 +31,15 @@
 
 **Files:**
 - Modify: `app.py`（判定函数、`_tts_generation` 参数、speak/clone/design/adapter 调用点）
-- Modify: `tts_multi/workers/qwen3_tts_proxy_worker.py`（统一 BFF 请求头）
+- Modify: `tts_multi/workers/qwen3_tts_proxy_worker.py`（按实际回调携带独立网关凭据与 dispatch 标记）
+- Modify: `agent.py`（剥离客户端节点/dispatch 头，版本 0.7.3，离线签名）
 - Create: `tests/test_tts_gateway_double_admission.py`
 - Modify: `NOTICE`、`README.md`、`docs/GPU卡池多机调度方案-2026-12-14.md`、`docs/两级调度设计-2026-12-11.md`、`docs/INDEX.md`
 
 **Interfaces:**
 - Produces: `_tts_gateway_dispatched(request) -> bool`。
-- `_tts_generation(call, weight=1, gateway_dispatched=False)`：True 时跳过 `_admit` 与 `_tts_lease_acquire`，仍调用 begin/end；False 保持现状。
-- 代理 BFF 请求统一带 `X-TTS-Gateway-Dispatched: 1` 与已有节点令牌。
+- `_tts_generation(call, weight=1, gateway_dispatched=False)`：True 时跳过重复 `_admit`，仍调用 `_tts_lease_acquire`/`_tts_lease_put` 与 begin/end；False 保持现状。
+- 代理仅在 speak/design/clone/adapter 实际回调携带 `X-TTS-Gateway-Key` 与 dispatch 标记。
 
 - [ ] **Step 1: 写失败测试**
 

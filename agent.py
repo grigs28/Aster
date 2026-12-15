@@ -35,7 +35,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlsplit
 
-AGENT_VERSION = "0.7.2"
+AGENT_VERSION = "0.7.3"
 SCHEMA_VERSION = 2
 TOKEN = os.environ.get("IMAGEHUB_AGENT_TOKEN", "").strip()
 NODE_TOKEN = os.environ.get("IMAGEHUB_NODE_TOKEN", "").strip()
@@ -530,6 +530,12 @@ def _path_exists(paths):
             raise ValueError(f"路径不在白名单: {p}")
         out.append({"path": p, "exists": os.path.exists(p)})
     return {"paths": out}
+
+
+_PROXY_STRIP_HEADERS = {
+    "host", "x-agent-token", "x-node-token", "x-tts-gateway-dispatched",
+    "content-length", "connection", "accept-encoding", "transfer-encoding",
+}
 
 
 def _proxy_ports():
@@ -1556,9 +1562,7 @@ class Handler(BaseHTTPRequestHandler):
             body = self.rfile.read(n)
         headers = {}
         for k, v in self.headers.items():
-            if k.lower() in ("host", "x-agent-token",
-                             "content-length", "connection",
-                             "accept-encoding", "transfer-encoding"):
+            if k.lower() in _PROXY_STRIP_HEADERS:
                 continue
             headers[k] = v
         if NODE_TOKEN and port in _proxy_node_ports():
