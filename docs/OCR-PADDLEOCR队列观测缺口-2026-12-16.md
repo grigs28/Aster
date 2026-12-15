@@ -1,0 +1,57 @@
+# OCR/PADDLEOCR 队列观测缺口与外部只读契约（2026-12-16）
+
+> 关联：[P0b 收尾计划](superpowers/plans/2026-12-15-p0b-final-acceptance.md) · [OCR 网关](OCR网关-2026-12-11.md) · [PaddleOCR UI 接入要求](PaddleOCR-UI接入要求-2026-12-11.md)
+> 本文只读记录，不修改 MinerU、PaddleOCR 控制器、08 UI 或 Agent。
+
+## 一、当前可用来源
+
+### OCR / MinerU
+
+- Aster 网关 `/health`：`serving/waiting/oldest_wait_s`，只代表网关 HTTP 在途和租约/卸载等待。
+- Agent `ocr.status` 当前只读实测：
+
+```json
+{"ok": true, "active_requests": 0, "waiting_requests": 0,
+ "model": "mineru", "model_loaded": false, "state": "unloaded"}
+```
+
+这证明字段链路存在，但只是全零样本。尚不能证明 upload HTTP 返回后引擎 active 的采集，也没有 active+queued 的生产对账。
+
+### PADDLEOCR
+
+- 网关 `/health`：serving/waiting/oldest_wait_s、控制器可达性和引擎 ready。
+- 控制器已有 ensure/touch/health 路径；08 UI 的 `pending_count` 尚未进入 Aster 网关健康视图。
+- 不把网关 serving/waiting 当成 UI 待处理、控制器 ensure 等待和引擎执行的总和。
+
+## 二、不能直接相加的原因
+
+同一个 OCR 请求可能先出现在网关 waiting，再在 serving，同时 MinerU 已存在活动任务。只有计数而没有任务/请求 ID 时，简单相加会双计，简单取 max 又可能漏掉不同请求。
+
+PADDLEOCR 还跨 UI、网关、控制器和引擎；`pending_count`、ensure_waiters、inflight 必须按同一任务集合对账，不能把四层数字相加。
+
+## 三、需要外部提供的最小只读契约
+
+### MinerU 控制健康
+
+在不改变现有控制行为的前提下，健康信息需能安全提供：
+
+- `active_task_ids`、`waiting_task_ids`：字符串数组，用于与网关请求对账；
+- `oldest_wait_s`：非负有限数值，基于 monotonic；无等待为 0；
+- 保留 `active_requests/waiting_requests/model_loaded/state/model`；
+- 来源异常、字段缺失或任务集合不可用时明确 unknown，不返回伪造空数组。
+
+Agent `ocr.status` 当前有字段白名单；若未来允许新增这些只读字段，必须走既有离线签名发布流程，不在本记录中直接修改。
+
+### PADDLEOCR 控制器 / 08 UI
+
+- 控制器健康需区分 `ensure_waiters/inflight` 的任务 ID 和 oldest_wait_s；
+- 08 UI 需提供或经只读接口暴露 `pending_count` 及对应任务 ID；
+- 网关 health 只读聚合这些字段，并说明与本地 serving/waiting 的 ID 去重规则；
+- 任一必需来源 unknown 时，全域队列状态为 unknown，不能降级成 0。
+
+## 四、Aster 侧后续验收
+
+1. 先由 fake 来源测试 ID 去重、unknown、非零/归零，不访问生产；
+2. 生产 OCR 必须取得“upload HTTP 已结束、MinerU 仍 active”的同窗口样本；
+3. PADDLEOCR 必须覆盖 UI pending、controller ensure 等待和引擎 inflight；
+4. 在外部契约未提供前，P0b Task 2 保持阻断，不修改外部程序，也不签收完整 P0/P0b。
