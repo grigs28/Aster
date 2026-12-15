@@ -7163,7 +7163,7 @@ def _cluster_hb_payload(req):
         raise HTTPException(400, "心跳负载必须是 JSON 对象")
     dom = str(req.get("domain") or "").upper()
     if dom not in _CLUSTER_DOMAINS:
-        raise HTTPException(400, "domain 必须是 IMG/VID/TTS/ASR")
+        raise HTTPException(400, "domain 必须是 " + "/".join(_CLUSTER_DOMAINS))
     lease_id = req.get("lease_id")
     if lease_id is None:
         lease_id = ""
@@ -7256,10 +7256,19 @@ def api_cluster_heartbeat(req: dict, request: Request):
 
 
 @app.post("/api/cluster/lease/heartbeat")
-def api_cluster_lease_heartbeat(req: dict, request: Request):
-    """节点侧心跳入口（X-Agent-Token，server_id 由令牌决定，忽略 body）。"""
+async def api_cluster_lease_heartbeat(request: Request):
+    """节点侧心跳入口（X-Agent-Token，server_id 由令牌决定，忽略 body）。
+
+    先鉴权再解析 JSON：坏/缺失/禁用 token 无论请求体形态都返回 401，
+    避免 FastAPI 请求体预解析在鉴权前返回 422；合法 token 下坏 JSON/
+    非对象负载返回明确 400，且不回显请求体内容。
+    """
     sid = _node_lease_auth(request)
-    return _cluster_heartbeat_put(sid, req)
+    try:
+        payload = await request.json()
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        raise HTTPException(400, "请求体不是合法 JSON")
+    return await run_in_threadpool(_cluster_heartbeat_put, sid, payload)
 
 
 def _agent_server_cfg(sid):

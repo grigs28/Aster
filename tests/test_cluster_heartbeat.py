@@ -160,6 +160,12 @@ class _TempDBTestCase(unittest.TestCase):
         return self.client.post(
             "/api/cluster/lease/heartbeat", json=payload, headers=headers)
 
+    def _node_raw(self, content=None, headers=None):
+        kwargs = {"headers": headers or {}}
+        if content is not None:
+            kwargs["content"] = content
+        return self.client.post("/api/cluster/lease/heartbeat", **kwargs)
+
     @staticmethod
     def _base_payload(**overrides):
         p = {
@@ -288,10 +294,69 @@ class ClusterHeartbeatAuthTests(_TempDBTestCase):
         self.assertNotIn(("local", "IMG"), imagehub._cluster_status)
 
     def test_auth_precedes_payload_validation(self):
-        """鉴权失败先返回 401，不因坏 domain 泄漏字段校验信息。"""
+        """鉴权失败先返回 401，不因坏 domain/坏 body 泄漏字段校验信息。"""
         r = self._node_post(self._base_payload(domain="BAD"),
                             headers={"X-Agent-Token": "nope"})
         self.assertEqual(r.status_code, 401, r.text)
+        r = self._node_raw(b'["BAD-TOKEN-BODY"]',
+                           headers={"X-Agent-Token": "nope",
+                                    "Content-Type": "application/json"})
+        self.assertEqual(r.status_code, 401, r.text)
+        self.assertNotIn("BAD-TOKEN-BODY", r.text)
+
+    def test_bad_token_401_for_all_body_shapes_before_parse(self):
+        """缺失/错误/禁用 token × 非对象/坏 JSON/无 body/标量均 401。
+
+        节点端点必须先鉴权再解析 JSON，避免 FastAPI 预解析返回 422；错误响应
+        不回显请求体内容，不写内存/DB。
+        """
+        auth_cases = [
+            ("missing", {}),
+            ("wrong", {"X-Agent-Token": "wrong-SECRET-TOKEN"}),
+            ("disabled", {"X-Agent-Token": "tok-disabled"}),
+        ]
+        body_cases = [
+            ("non_object", b'["BODY-ECHO-NONOBJECT"]'),
+            ("invalid_json", b'{"bad": "BODY-ECHO-BADJSON"'),
+            ("no_body", None),
+            ("scalar", b'"BODY-ECHO-SCALAR"'),
+        ]
+        for auth_name, auth_headers in auth_cases:
+            for body_name, content in body_cases:
+                with self.subTest(auth=auth_name, body=body_name):
+                    headers = dict(auth_headers)
+                    if content is not None:
+                        headers["Content-Type"] = "application/json"
+                    r = self._node_raw(content=content, headers=headers)
+                    self.assertEqual(r.status_code, 401, r.text)
+                    for marker in ("BODY-ECHO", "wrong-SECRET-TOKEN",
+                                   "tok-disabled", "tok-a",
+                                   imagehub._agent_hash("tok-a")):
+                        self.assertNotIn(marker, r.text)
+        self.assertEqual(imagehub._cluster_status, {})
+        self.assertEqual(self._db_rows(), [])
+
+    def test_valid_token_bad_body_400_no_echo_no_write(self):
+        """合法 token 下坏 JSON/非对象/标量/无 body 为明确 400，且不写状态。"""
+        body_cases = [
+            ("invalid_json", b'{bad "BODY-ECHO-VALID-INVALID"'),
+            ("non_object_list", b'["BODY-ECHO-VALID-LIST"]'),
+            ("non_object_null", b'null'),
+            ("scalar_string", b'"BODY-ECHO-VALID-SCALAR"'),
+            ("scalar_number", b'123'),
+            ("no_body", None),
+        ]
+        for body_name, content in body_cases:
+            with self.subTest(body=body_name):
+                headers = {"X-Agent-Token": "tok-a"}
+                if content is not None:
+                    headers["Content-Type"] = "application/json"
+                r = self._node_raw(content=content, headers=headers)
+                self.assertEqual(r.status_code, 400, r.text)
+                self.assertNotIn("BODY-ECHO", r.text)
+                self.assertNotIn("tok-a", r.text)
+                self.assertEqual(imagehub._cluster_status, {})
+                self.assertEqual(self._db_rows(), [])
 
 
 class ClusterHeartbeatValidationTests(_TempDBTestCase):
@@ -306,6 +371,38 @@ class ClusterHeartbeatValidationTests(_TempDBTestCase):
         # 缺省 domain 同样拒绝
         r = self._node_post({})
         self.assertEqual(r.status_code, 400, r.text)
+        self.assertEqual(imagehub._cluster_status, {})
+        self.assertEqual(self._db_rows(), [])
+
+    def test_invalid_domain_message_lists_all_cluster_domains(self):
+        """domain 错误文案须包含实际 _CLUSTER_DOMAINS 全部域（动态生成）。"""
+        r = self._node_post(self._base_payload(domain="BAD"))
+        self.assertEqual(r.status_code, 400, r.text)
+        detail = str(r.json().get("detail") or "")
+        for dom in imagehub._CLUSTER_DOMAINS:
+            self.assertIn(dom, detail)
+        self.assertNotIn("BAD", detail.replace("domain", ""))
+
+    def test_gpu_usage_non_finite_400(self):
+        """gpu_usage 的 NaN/Inf/-Inf 必须 400，且不写内存/DB。"""
+        for literal in (b"NaN", b"Infinity", b"-Infinity"):
+            with self.subTest(literal=literal):
+                body = (b'{"domain":"IMG","gpu_usage":{"0":'
+                        + literal + b"}}")
+                r = self._node_raw(
+                    content=body,
+                    headers={"X-Agent-Token": "tok-a",
+                             "Content-Type": "application/json"})
+                self.assertEqual(r.status_code, 400, r.text)
+                self.assertNotIn(literal.decode(), r.text)
+                self.assertEqual(imagehub._cluster_status, {})
+                self.assertEqual(self._db_rows(), [])
+        for value in (float("nan"), float("inf"), float("-inf")):
+            with self.subTest(value=value):
+                with self.assertRaises(HTTPException) as cm:
+                    imagehub._cluster_heartbeat_put(
+                        "local", self._base_payload(gpu_usage={"0": value}))
+                self.assertEqual(cm.exception.status_code, 400)
         self.assertEqual(imagehub._cluster_status, {})
         self.assertEqual(self._db_rows(), [])
 
