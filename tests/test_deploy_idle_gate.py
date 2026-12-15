@@ -8,8 +8,10 @@ import asyncio
 import copy
 import os
 import tempfile
+import threading
 import time
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 import app as imagehub  # noqa: E402
@@ -248,6 +250,17 @@ class DeployGateAuthAndShapeTests(_IdleGateTestCase):
         self.assertNotIn(imagehub._agent_hash("SECRET-AGENT-TOKEN-A"), text)
         self.assertNotIn("agent_token", text.lower())
         self.assertNotIn("sha256", text.lower())
+
+    def test_non_dict_server_cfg_reported_not_filtered(self):
+        self._set_servers("broken", self._server())
+        self._tokens({"srv-a": "SECRET-AGENT-TOKEN-A"})
+        calls = self._mock_node_status({"srv-a": self._bff_status()})
+        d = self._json()
+        self.assertFalse(d["idle"])
+        self.assertIn("server_cfg_invalid", d["reasons"])
+        self.assertEqual(d["servers"]["srv-a"]["node_status"], "ok")
+        self.assertEqual(len(calls), 1)
+        self.assertNotIn("SECRET-AGENT-TOKEN-A", self._status().text)
 
     def test_local_and_disabled_servers_skipped(self):
         self._set_servers(
@@ -496,19 +509,21 @@ class DeployGateNodeTests(_IdleGateTestCase):
             self._bff_status(pools={"tela": {"h3v": "0"}}),
             self._bff_status(pools={"tela": None}),
             self._bff_status(pools="bad"),
+            self._bff_status(pools={}),
+            self._bff_status(pools={"tela": {"h3v": 10 ** 400}}),
         ):
             d = self._with_status(st)
             self._assert_has_reason(self, d, "node_tela_")
-        # 缺失 pools / tela（含空对象）可视为无
+        # fail-closed：缺失 pools / pools.tela 均为 reason；tela 空 dict 允许
         st = self._bff_status()
         st.pop("pools", None)
         d = self._with_status(st)
-        self.assertIs(d["idle"], True, d)
-        st = self._bff_status(pools={})
-        d = self._with_status(st)
-        self.assertIs(d["idle"], True, d)
+        self._assert_has_reason(self, d, "node_tela_")
         st = self._bff_status()
-        st["pools"].pop("tela")
+        del st["pools"]["tela"]
+        d = self._with_status(st)
+        self._assert_has_reason(self, d, "node_tela_")
+        st = self._bff_status(pools={"tela": {}})
         d = self._with_status(st)
         self.assertIs(d["idle"], True, d)
 
@@ -539,6 +554,30 @@ class DeployGateHeartbeatTests(_IdleGateTestCase):
         self._set_servers(self._server())
         self._tokens({"srv-a": "SECRET-AGENT-TOKEN-A"})
         self._mock_node_status({"srv-a": self._bff_status()})
+
+    def test_overflow_values_do_not_500(self):
+        big = 10 ** 400
+        res = imagehub._deploy_gate_evaluate(
+            server_time=time.time(), active_forwards=0, leases=[],
+            waiting=[],
+            heartbeat_domains=[{
+                "server_id": "srv-a", "domain": "IMG",
+                "updated": big, "active_jobs": 0, "queue_depth": 0,
+            }],
+            servers_cfg=[], node_statuses={})
+        self.assertFalse(res["idle"])
+        self.assertIn("stale_heartbeat:srv-a:IMG", res["reasons"])
+        self.assertIsNone(res["domains"][0]["updated"])
+        res2 = imagehub._deploy_gate_evaluate(
+            server_time=big, active_forwards=0, leases=[], waiting=[],
+            heartbeat_domains=[{
+                "server_id": "srv-a", "domain": "VID",
+                "updated": time.time(), "active_jobs": 0,
+                "queue_depth": 0,
+            }],
+            servers_cfg=[], node_statuses={})
+        self.assertFalse(res2["idle"])
+        self.assertIn("stale_heartbeat:srv-a:VID", res2["reasons"])
 
     def test_heartbeat_stale_or_future_blocks(self):
         self._heartbeat("srv-a", "IMG", updated=time.time() - 31)
@@ -755,7 +794,7 @@ class CenterForwardCounterTests(_IdleGateTestCase):
             return await imagehub._center_forward(request, call_next)
         return asyncio.run(go())
 
-    def test_401_increments_before_auth_and_returns_to_zero(self):
+    def test_401_not_counted_and_returns_to_zero(self):
         seen = {}
 
         def fake_auth(req, body):
@@ -768,8 +807,50 @@ class CenterForwardCounterTests(_IdleGateTestCase):
             lambda req: (_ for _ in ()).throw(
                 AssertionError("call_next should not run")))
         self.assertEqual(r.status_code, 401)
-        self.assertEqual(seen["count"], 1)
+        self.assertEqual(seen["count"], 0)
         self.assertEqual(imagehub._forward_active_count(), 0)
+
+    def test_slow_unauthenticated_body_not_counted_nor_blocks_gate(self):
+        seen = {}
+
+        def fake_auth(req, body):
+            seen["auth_count"] = imagehub._forward_active_count()
+            return False
+
+        imagehub._forward_auth_ok = fake_auth
+
+        async def go():
+            release = asyncio.Event()
+
+            class SlowBodyRequest:
+                def __init__(self):
+                    self.url = SimpleNamespace(
+                        path="/v1/images/generations")
+                    self.method = "POST"
+
+                async def body(self):
+                    await release.wait()
+                    return b"{}"
+
+            task = asyncio.create_task(imagehub._center_forward(
+                SlowBodyRequest(),
+                lambda req: (_ for _ in ()).throw(
+                    AssertionError("call_next should not run"))))
+            await asyncio.sleep(0.05)
+            self.assertFalse(task.done())
+            self.assertEqual(imagehub._forward_active_count(), 0)
+            r_gate = await asyncio.to_thread(
+                lambda: self.client.get(
+                    "/api/cluster/deploy-gate/status", headers=ADMIN))
+            self.assertEqual(r_gate.status_code, 200)
+            self.assertIs(r_gate.json()["idle"], True)
+            release.set()
+            r = await task
+            self.assertEqual(r.status_code, 401)
+            self.assertEqual(seen["auth_count"], 0)
+            self.assertEqual(imagehub._forward_active_count(), 0)
+
+        asyncio.run(go())
 
     def test_503_target_error_returns_to_zero(self):
         seen = {}
@@ -860,6 +941,63 @@ class CenterForwardCounterTests(_IdleGateTestCase):
             call_next)
         self.assertEqual(r.status_code, 200)
         self.assertEqual(seen["count"], 0)
+        self.assertEqual(imagehub._forward_active_count(), 0)
+
+    def test_cancelled_outer_keeps_count_until_thread_finishes(self):
+        opened = threading.Event()
+        finish = threading.Event()
+        threads = []
+
+        class BlockingOpener:
+            def open(self, req, timeout=None):
+                opened.set()
+                if not finish.wait(2):
+                    raise RuntimeError("test opener timeout")
+
+                class _R:
+                    status = 200
+                    headers = {"content-type": "application/json"}
+
+                    def read(self):
+                        return b'{"ok":true}'
+
+                    def __enter__(self):
+                        return self
+
+                    def __exit__(self, *a):
+                        return False
+
+                return _R()
+
+        async def fake_run_in_threadpool(func):
+            t = threading.Thread(target=func, daemon=True)
+            t.start()
+            threads.append(t)
+            if not opened.wait(2):
+                raise RuntimeError("worker did not start")
+            raise asyncio.CancelledError()
+
+        imagehub._forward_auth_ok = lambda req, body: True
+        imagehub._forward_target = lambda path: (
+            "http://127.0.0.1:5578/agent/proxy/5569", "tok-a", "srv-a")
+        with mock.patch.object(imagehub, "run_in_threadpool",
+                               fake_run_in_threadpool), \
+                mock.patch.object(imagehub, "_AGENT_OPENER",
+                                  BlockingOpener()):
+            async def go():
+                with self.assertRaises(asyncio.CancelledError):
+                    await imagehub._center_forward(
+                        self._request(
+                            "/v1/images/generations", method="POST",
+                            body=b'{"p":1}'),
+                        lambda req: (_ for _ in ()).throw(
+                            AssertionError("call_next should not run")))
+            asyncio.run(go())
+            # 外层已取消，但工作线程仍在上游请求：计数必须保持 1
+            self.assertEqual(imagehub._forward_active_count(), 1)
+            finish.set()
+            threads[0].join(2)
+            self.assertEqual(imagehub._forward_active_count(), 0)
         self.assertEqual(imagehub._forward_active_count(), 0)
 
     def test_inner_helper_exception_still_decrements(self):

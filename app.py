@@ -999,7 +999,8 @@ _FORWARD_PREFIXES = (
 app = FastAPI(title="Aster")
 _FORWARD_READ_ONLY = ("/api/status", "/api/models", "/api/queue", "/api/gpu")
 
-# 中心在途转发计数：路径命中转发范围即 +1，整个处理 finally 配对 -1。
+# 中心在途转发计数：路径命中转发范围且通过鉴权（或只读白名单）后 +1，
+# 处理结束/工作线程返回后 finally 配对 -1；匿名 401 不计数。
 # 只读观测，供部署空闲闸门判断中心是否仍有在途转发；不参与路由/调度。
 _FORWARD_ACTIVE = 0
 _FORWARD_ACTIVE_LOCK = threading.Lock()
@@ -1021,6 +1022,39 @@ def _forward_active_dec():
     with _FORWARD_ACTIVE_LOCK:
         if _FORWARD_ACTIVE > 0:
             _FORWARD_ACTIVE -= 1
+
+
+class _ForwardLease:
+    """单次中心转发的在途计数租约。
+
+    早退（目标不可用/本地 fallback 等未进入工作线程）由外层 finally
+    立即释放；一旦 handoff 给 `_do` 工作线程，改由 `_do` 的 finally 在
+    实际返回/异常后释放。这样即使外层 await 被取消，计数仍覆盖真实在途
+    的上游请求。
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._released = False
+        self._handed = False
+
+    def handoff(self):
+        with self._lock:
+            self._handed = True
+
+    def release(self):
+        with self._lock:
+            if self._released:
+                return
+            self._released = True
+        _forward_active_dec()
+
+    def release_if_not_handed(self):
+        with self._lock:
+            if self._released or self._handed:
+                return
+            self._released = True
+        _forward_active_dec()
 
 # 路径 -> 域；domain_targets（settings）可显式指定域落到哪台服务器
 _FORWARD_DOMAIN_RULES = (
@@ -1332,11 +1366,7 @@ async def _center_forward(request: Request, call_next):
                (p.endswith("/") and path.startswith(p))
                for p in _FORWARD_PREFIXES):
         return await call_next(request)
-    _forward_active_inc()
-    try:
-        return await _center_forward_inner(request, call_next, path)
-    finally:
-        _forward_active_dec()
+    return await _center_forward_inner(request, call_next, path)
 
 
 async def _center_forward_inner(request: Request, call_next, path: str):
@@ -1344,6 +1374,20 @@ async def _center_forward_inner(request: Request, call_next, path: str):
     if (not _forward_is_read_only(path, request.method)
             and not _forward_auth_ok(request, body)):
         return JSONResponse({"error": "需要登录或 API Key"}, status_code=401)
+    # 只统计通过鉴权（或只读白名单）后的转发请求；匿名/401 不计数，
+    # 避免慢速未鉴权请求体占用 active_forwards 阻塞部署闸门。
+    # 请求体读取超时另案，不在此处引入新的超时/控制语义。
+    _forward_active_inc()
+    lease = _ForwardLease()
+    try:
+        return await _center_forward_authorized(
+            request, call_next, path, body, lease)
+    finally:
+        lease.release_if_not_handed()
+
+
+async def _center_forward_authorized(request: Request, call_next, path: str,
+                                     body: bytes, lease: _ForwardLease):
     target, token, tsid = _forward_target(path)
     if target == "ERR":
         return JSONResponse({"error": "域目标不可用",
@@ -1376,18 +1420,27 @@ async def _center_forward_inner(request: Request, call_next, path: str):
         url += "?" + request.url.query
 
     def _do():
-        req = urllib.request.Request(
-            url, data=body if body else None, headers=headers,
-            method=request.method)
         try:
-            with _AGENT_OPENER.open(req, timeout=900) as r:
-                return r.status, list(r.headers.items()), r.read()
-        except urllib.error.HTTPError as e:
-            return e.code, list(e.headers.items()) if e.headers else [], e.read()
+            req = urllib.request.Request(
+                url, data=body if body else None, headers=headers,
+                method=request.method)
+            try:
+                with _AGENT_OPENER.open(req, timeout=900) as r:
+                    return r.status, list(r.headers.items()), r.read()
+            except urllib.error.HTTPError as e:
+                return (e.code,
+                        list(e.headers.items()) if e.headers else [],
+                        e.read())
+        finally:
+            lease.release()
 
+    lease.handoff()
     try:
         status, hdrs, data = await run_in_threadpool(_do)
     except Exception:
+        # 工作线程未启动即失败时兜底释放；已由 _do finally 释放则为幂等 no-op。
+        # CancelledError 不在此捕获，继续向上传播；工作线程结束时由 _do 释放。
+        lease.release()
         return JSONResponse({"error": "域 API 不可达", "reason": "domain_unreachable"},
                             status_code=503)
     skip = {"content-length", "transfer-encoding", "connection", "set-cookie"}
@@ -7632,15 +7685,25 @@ def _deploy_gate_is_zero_int(value):
     return _deploy_gate_is_int(value) and value == 0
 
 
+def _deploy_gate_is_finite_number(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
 def _deploy_gate_hb_fresh(updated, server_time):
-    if isinstance(updated, bool) or not isinstance(updated, (int, float)):
+    if not (_deploy_gate_is_finite_number(updated)
+            and _deploy_gate_is_finite_number(server_time)):
         return False
     try:
         u = float(updated)
         now = float(server_time)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return False
-    if not (math.isfinite(u) and math.isfinite(now)) or u <= 0:
+    if u <= 0:
         return False
     age = now - u
     return (-_DEPLOY_GATE_HB_FUTURE_SKEW_S
@@ -7656,8 +7719,7 @@ def _deploy_gate_domains_summary(rows):
             continue
         item = dict(row)
         upd = item.get("updated")
-        if (isinstance(upd, bool) or not isinstance(upd, (int, float))
-                or not math.isfinite(float(upd))):
+        if not _deploy_gate_is_finite_number(upd):
             item["updated"] = None
         out.append(item)
     return out
@@ -7738,19 +7800,19 @@ def _deploy_gate_check_node_status(sid, st, reasons):
             elif v != 0:
                 _deploy_gate_add_reason(reasons, f"node_tts_busy:{sid}")
 
-    if "pools" in st:
+    if "pools" not in st:
+        _deploy_gate_add_reason(reasons, f"node_tela_invalid:{sid}")
+    else:
         pools = st.get("pools")
-        if not isinstance(pools, dict):
+        if not isinstance(pools, dict) or "tela" not in pools:
             _deploy_gate_add_reason(reasons, f"node_tela_invalid:{sid}")
-        elif "tela" in pools:
+        else:
             tela = pools.get("tela")
             if not isinstance(tela, dict):
                 _deploy_gate_add_reason(reasons, f"node_tela_invalid:{sid}")
             else:
                 for val in tela.values():
-                    if (isinstance(val, bool)
-                            or not isinstance(val, (int, float))
-                            or not math.isfinite(float(val))):
+                    if not _deploy_gate_is_finite_number(val):
                         _deploy_gate_add_reason(
                             reasons, f"node_tela_invalid:{sid}")
                     elif val != 0:
@@ -7889,14 +7951,14 @@ def api_cluster_deploy_gate_status(request: Request):
     with _cluster_cv:
         _cluster_ensure()
     snap = _cluster_observation_snapshot()
-    server_time = time.time()
-    active_forwards = _forward_active_count()
-    servers_cfg = [s for s in _servers_cfg() if isinstance(s, dict)]
+    servers_cfg = list(_servers_cfg())
     tokens = _agent_plain_tokens()
     if not isinstance(tokens, dict):
         tokens = {}
     node_statuses = {}
     for s in servers_cfg:
+        if not isinstance(s, dict):
+            continue
         sid = str(s.get("id") or "")
         if not sid or sid == "local":
             continue
@@ -7917,6 +7979,9 @@ def api_cluster_deploy_gate_status(request: Request):
         except Exception:
             d = None
         node_statuses[sid] = d if isinstance(d, dict) else None
+    # 节点查询完成后再采集时间与在途计数，心跳新鲜度按同一时刻判定。
+    server_time = time.time()
+    active_forwards = _forward_active_count()
     result = _deploy_gate_evaluate(
         server_time=server_time,
         active_forwards=active_forwards,
