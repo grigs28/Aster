@@ -43,7 +43,8 @@
 
 **Files:** `app.py`、`tests/test_tts_lease_release.py`
 
-- [ ] 写 RED：users>0 的续租撤销不 release；releasing 下 put 递减；users=0 才启动回收；新 acquire 等待而非取得旧租约；双条目端到端无 503；旧 release_token 不执行。
+- [ ] 写 RED：users>0 的续租撤销不 release；releasing 下 put 递减；users=0 才启动回收；新 acquire 等待而非取得旧租约；同步 synth_group 与异步 job 各至少两条并强制条目间完成 release，不得 503；旧 release_token 不执行。
+- [ ] 写 RED：async api_tts_gw 等待租约时健康请求仍可处理；中心 acquire 在途撤销后的迟到 grant 不安装，并按新 lease_id/epoch 独立回收。
 - [ ] 最小实现：统一引用计数、条件等待与后台 single-flight；释放判定以 users + 实际执行计数为准，不看 pending/父 job 猜测。
 - [ ] 联合现有 TTS 回归，审查引用配对与事件循环行为，提交并 push。
 
@@ -52,7 +53,8 @@
 **Files:** `tts_multi/gateway.py`、`queue_sched.py`、`tests/test_tts_gateway_release.py`
 
 - [ ] 写 RED：默认软卸载兼容；hard 退出并验证受跟踪/旧 draining 进程及 worker/aux 端口；异常不得清跟踪或报告释放。
-- [ ] 写 RED：hold 返回随机 token；错误 token/软 unload 不得解除；所有 worker-start 旁路在 blocked 时拒绝。
+- [ ] 写 RED：hold 校验、持久保存并幂等回显 BFF 预生成 token；hold 响应丢失后用原 token resume；同 token 幂等，异 token 与第二个 hard/soft unload 不覆盖，错误 token 不得解除；中心 release 成功但 unblock 失败可按原 token 重试。
+- [ ] 写 RED：check-and-start 与 hold 并发时 `_start`/ensure/`Popen` 均不调用；枚举 speak/load/clone/design/preload/LoRA/adapter/Qwen proxy/后台 reconcile。
 - [ ] 实现全局释放操作锁、持票 hold registry、严格 terminate/kill/wait/ss 核验与 `is_blocked` 门控。
 - [ ] BFF 卸载 timeout 必须大于网关 drain+终止预算；超时后的重试由网关操作锁/代次保证不并发破坏。
 - [ ] 联合回归、独立审查、提交并 push。
