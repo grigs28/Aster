@@ -60,7 +60,7 @@ from starlette.concurrency import run_in_threadpool
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.39.71"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.39.72"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-15"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -7036,6 +7036,22 @@ def _cluster_dispatch_waiters_locked():
         # drain 期间不授予存量 waiter：保留在队列，由原 wait_s 超时自然退出；
         # 解除 drain 后下一轮 dispatch 可正常授予。
         if _cluster_server_draining(w["server_id"]):
+            remain.append(w)
+            continue
+        # 与新 acquire 同一道门：禁用/删除服务器的存量 waiter 不得授予；
+        # 同域 unknown 未解除时也不能换张卡绕过。
+        if not _cluster_server_ok(w["server_id"]):
+            remain.append(w)
+            continue
+        now = time.time()
+        blocked = False
+        for l in _cluster_leases.values():
+            if l["server_id"] != w["server_id"] or l["domain"] != w["domain"]:
+                continue
+            _cluster_expire_locked(l, now)
+            if l["state"] in ("unknown", "draining", "expired"):
+                blocked = True
+        if blocked:
             remain.append(w)
             continue
         if w["gpus"] and w["gpus"] <= set(_cluster_free_gpus(w["server_id"])):

@@ -569,7 +569,9 @@ class ClusterLeaseExpiryTests(_TempDBTestCase):
         self._p_write = mock.patch.object(
             imagehub, "_cluster_write_lease", return_value=None)
         self._p_servers = mock.patch.dict(
-            imagehub._settings, {"servers": []}, clear=False)
+            imagehub._settings,
+            {"servers": [{"id": "srv-exp", "enabled": True, "drain": False}]},
+            clear=False)
         self._p_managed.start()
         self._p_write.start()
         self._p_servers.start()
@@ -628,6 +630,31 @@ class ClusterLeaseExpiryTests(_TempDBTestCase):
             imagehub._cluster_acquire("srv-exp", "TTS", [0], 1, 0, 60, 0)
         self.assertEqual(lease["state"], "unknown")
         self.assertNotIn(0, imagehub._cluster_free_gpus("srv-exp"))
+
+    def test_expired_same_domain_waiter_not_granted_on_other_gpu(self):
+        lease = self._expired_lease()
+        waiter = self._waiter(domain="TTS")
+        waiter["gpus"] = {1}
+        imagehub._cluster_sweep_once()
+        self.assertEqual(lease["state"], "unknown")
+        self.assertIsNone(waiter["lease"])
+        self.assertIn(waiter, imagehub._cluster_waiters)
+        self.assertEqual(list(imagehub._cluster_leases), [lease["lease_id"]])
+
+    def test_disabled_server_waiter_not_granted_after_release(self):
+        lease = self._expired_lease()
+        lease["state"] = "unknown"
+        waiter = self._waiter(domain="VID")
+        imagehub._settings["servers"] = [
+            {"id": "srv-exp", "enabled": False, "drain": False}]
+        with mock.patch.object(imagehub, "_require_admin", return_value=None):
+            imagehub.api_cluster_release(
+                {"lease_id": lease["lease_id"], "domain": "TTS",
+                 "epoch": lease["epoch"]}, None)
+        self.assertEqual(lease["state"], "released")
+        self.assertIsNone(waiter["lease"])
+        self.assertIn(waiter, imagehub._cluster_waiters)
+        self.assertEqual(list(imagehub._cluster_leases), [lease["lease_id"]])
 
     def test_expired_active_renew_is_rejected(self):
         lease = self._expired_lease()
