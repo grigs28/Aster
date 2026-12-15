@@ -60,7 +60,7 @@ from starlette.concurrency import run_in_threadpool
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.39.60"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.39.61"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-15"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -7147,22 +7147,78 @@ def api_cluster_config(request: Request):
     return resp
 
 
-@app.post("/api/cluster/heartbeat")
-def api_cluster_heartbeat(req: dict, request: Request):
-    _require_admin(request)
-    sid = str(req.get("server_id") or "local")
+def _cluster_hb_nonneg_int(req, key):
+    """心跳计数字段：缺省/None=0；只接受非负整数（拒绝布尔/负数/其它类型）。"""
+    val = req.get(key)
+    if val is None:
+        return 0
+    if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+        raise HTTPException(400, f"{key} 必须是非负整数")
+    return val
+
+
+def _cluster_hb_payload(req):
+    """校验并规范化心跳负载；错误输入明确 400，不写内存/DB。"""
+    if not isinstance(req, dict):
+        raise HTTPException(400, "心跳负载必须是 JSON 对象")
     dom = str(req.get("domain") or "").upper()
-    if not _cluster_server_ok(sid):
-        raise HTTPException(400, "阶段 A 仅支持 server_id=local")
     if dom not in _CLUSTER_DOMAINS:
         raise HTTPException(400, "domain 必须是 IMG/VID/TTS/ASR")
+    lease_id = req.get("lease_id")
+    if lease_id is None:
+        lease_id = ""
+    elif not isinstance(lease_id, str):
+        raise HTTPException(400, "lease_id 必须是字符串")
+    loaded = req.get("loaded_models")
+    if loaded is None:
+        loaded = []
+    elif (not isinstance(loaded, list)
+          or any(not isinstance(x, str) for x in loaded)):
+        raise HTTPException(400, "loaded_models 必须是字符串数组")
+    gpu_usage = req.get("gpu_usage")
+    if gpu_usage is None:
+        gpu_usage = {}
+    elif not isinstance(gpu_usage, dict):
+        raise HTTPException(400, "gpu_usage 必须是对象")
+    for k, v in gpu_usage.items():
+        if not isinstance(k, str):
+            raise HTTPException(400, "gpu_usage 键必须是字符串")
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            raise HTTPException(400, "gpu_usage 值必须是非负数值")
+        if isinstance(v, float) and not math.isfinite(v):
+            raise HTTPException(400, "gpu_usage 值必须是非负数值")
+        if v < 0:
+            raise HTTPException(400, "gpu_usage 值必须是非负数值")
+    return {
+        "domain": dom,
+        "lease_id": lease_id,
+        "epoch": _cluster_hb_nonneg_int(req, "epoch"),
+        "active_jobs": _cluster_hb_nonneg_int(req, "active_jobs"),
+        "queue_depth": _cluster_hb_nonneg_int(req, "queue_depth"),
+        "loaded": json.dumps(loaded),
+        "gpu_usage": json.dumps(gpu_usage),
+    }
+
+
+def _cluster_heartbeat_put(server_id: str, req: dict) -> dict:
+    """统一校验并写入心跳内存/现有 cluster_status 表（观测值，不参与控制）。
+
+    server_id 由调用方给定：管理端取 body（默认 local），节点端只取 token
+    映射结果，忽略 body 中的 server_id。DB 失败语义与旧端点一致：内存状态
+    已更新、记录日志并仍返回 ok，不抛 500。
+    """
+    if not isinstance(req, dict):
+        raise HTTPException(400, "心跳负载必须是 JSON 对象")
+    sid = str(server_id or "")
+    if not _cluster_server_ok(sid):
+        raise HTTPException(400, "阶段 A 仅支持 server_id=local")
+    hb = _cluster_hb_payload(req)
+    dom = hb["domain"]
     st = {"server_id": sid, "domain": dom,
-          "lease_id": req.get("lease_id") or "",
-          "epoch": int(req.get("epoch") or 0),
-          "active_jobs": int(req.get("active_jobs") or 0),
-          "queue_depth": int(req.get("queue_depth") or 0),
-          "loaded": json.dumps(req.get("loaded_models") or []),
-          "gpu_usage": json.dumps(req.get("gpu_usage") or {}),
+          "lease_id": hb["lease_id"], "epoch": hb["epoch"],
+          "active_jobs": hb["active_jobs"],
+          "queue_depth": hb["queue_depth"],
+          "loaded": hb["loaded"], "gpu_usage": hb["gpu_usage"],
           "updated": time.time()}
     with _cluster_cv:
         _cluster_status[(sid, dom)] = st
@@ -7189,6 +7245,21 @@ def api_cluster_heartbeat(req: dict, request: Request):
     except Exception:
         logger.warning("cluster heartbeat 写入失败", exc_info=True)
     return {"ok": True}
+
+
+@app.post("/api/cluster/heartbeat")
+def api_cluster_heartbeat(req: dict, request: Request):
+    """旧管理员心跳入口（保留管理员鉴权与 body server_id 语义）。"""
+    _require_admin(request)
+    sid = str(req.get("server_id") or "local") if isinstance(req, dict) else "local"
+    return _cluster_heartbeat_put(sid, req)
+
+
+@app.post("/api/cluster/lease/heartbeat")
+def api_cluster_lease_heartbeat(req: dict, request: Request):
+    """节点侧心跳入口（X-Agent-Token，server_id 由令牌决定，忽略 body）。"""
+    sid = _node_lease_auth(request)
+    return _cluster_heartbeat_put(sid, req)
 
 
 def _agent_server_cfg(sid):
