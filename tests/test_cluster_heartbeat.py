@@ -704,12 +704,16 @@ class _ProducerTestBase(unittest.TestCase):
             imagehub, "_gateway_queue_snapshot",
             side_effect=AssertionError("gateway snapshot must not be called"))
         self._mock_gw = self._p_gw.start()
+        self._p_asr = mock.patch.object(
+            imagehub, "_asr_queue_snapshot", return_value=None)
+        self._mock_asr = self._p_asr.start()
         self._p_comfy = mock.patch.object(
             imagehub, "_comfy_running", return_value=False)
         self._mock_comfy = self._p_comfy.start()
 
     def tearDown(self):
         self._p_comfy.stop()
+        self._p_asr.stop()
         self._p_gw.stop()
         self._p_alive.stop()
         imagehub.APP_ROLE = self._old_role

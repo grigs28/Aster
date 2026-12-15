@@ -893,6 +893,29 @@ def health():
     return {"ok": True, "models": {m: bool(_loaded_workers(m)) for m in WORKERS}}
 
 
+@app.get("/api/queue")
+def queue(request: Request = None):
+    """只读队列观测：当前目标、各目标 active/waiting、防抖剩余。
+
+    与 tts_multi /api/queue 同构；ASR 网关无独立 loading 计数，附加空
+    loading / loading_total=0。调度器不可用或快照异常返回 503，便于观测方
+    按缺测跳过而不是误报 0。本端点不修改调度器或任何模型状态。
+    """
+    _check_key(request)
+    if _sched is None:
+        raise HTTPException(503, "ASR 调度器不可用")
+    try:
+        snap = _sched.snapshot()
+    except Exception as e:
+        raise HTTPException(503, f"ASR 队列快照不可用: {str(e)[:120]}")
+    if not isinstance(snap, dict):
+        raise HTTPException(503, "ASR 队列快照格式异常")
+    out = dict(snap)
+    out["loading"] = {}
+    out["loading_total"] = 0
+    return out
+
+
 @app.get("/api/models")
 def models():
     out = {}

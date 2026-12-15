@@ -3,7 +3,7 @@
 > Aster：中心调度 + 多机 Agent + IMG/VID/TTS/ASR/OCR/PADDLEOCR 各域的统一内容平台（原 ImageHub）；域数量不固定。
 > 支持两条执行后端：**直连 diffusers 服务**（推荐）或 **ComfyUI**；ImageHub 负责后端切换、模型驻留调度、并发排队、历史记录与鉴权。
 
-![version](https://img.shields.io/badge/version-0.39.63-blue)
+![version](https://img.shields.io/badge/version-0.39.64-blue)
 
 ## 访问入口（2026-12-11 起）
 
@@ -327,7 +327,8 @@ VoxCPM2 LoRA：`/api/lora` 列表/上传/删除，`/api/speak` 传 `adapter_id`�
 - ASR 空闲超过 `asr_idle_ttl_s`（默认 300 秒）自动卸载，给其它类让路；0=常驻；
 - 兜底默认 `paraformer-zh`（220M，最小）；请求模型不可用时自动切换，响应带 `fallback_from`；
 - 单卡 worker 上限：Qwen3 4、Paraformer 16、SenseVoice 16、Whisper 10、Granite 4（实测值见接入文档）；
-- 对外接口：`POST /v1/audio/transcriptions`（OpenAI 兼容）；
+- 对外接口：`POST /v1/audio/transcriptions`（OpenAI 兼容）；只读观测接口 `GET /api/queue`（使用 `ASR_GATEWAY_KEY` 鉴权，返回 `queue_sched` 快照 + `loading={}`/`loading_total=0`，不改调度）；节点心跳可只读观测 ASR 队列 active/waiting+loading_total 与 hot 已加载模型（不可达/非法快照跳过 ASR，不伪造 0；0.39.64 已提交功能分支，未部署生产）；
+- ASR 观测边界：当前只覆盖同步转写经网关 `queue_sched` 的队列与 hot；OCR/PADDLEOCR 队列仍未覆盖，完整 TTS 统一适配、P0b 阶段验收与部署仍未完成；
 - 安装、API 与实测见 `docs/ASR接入与实测-2026-12-09.md`；
 - 调度层级与各域规则见 `docs/调度模型总览-2026-12-11.md` 与 `docs/多域调度规则-2026-12-10.md`。
 
@@ -688,7 +689,7 @@ curl -H "X-Api-Key: ih-..." -X POST http://<IP>:5576/api/speak \
 | `GET /api/history` · `DELETE /api/history/{id}` · `POST /api/history/batch-delete` | 历史记录 |
 | `GET /api/version` | 版本号 |
 | `GET /api/cluster/status` | 管理员：中心租约/等待 + P0a 只读 `slots`/`shapes` 观测快照（0.39.60）+ 服务器页只读卡池看板数据来源（0.39.63，已push远端 feat/gpu-pool-p0-observability，未部署生产） |
-| `POST /api/cluster/heartbeat` · `POST /api/cluster/lease/heartbeat` | 域心跳：旧管理端（管理员鉴权，body `server_id`）与节点专用端（`X-Agent-Token` → sid，忽略 body sid）；P0a Task 2（0.39.61）+ Task 3 节点被动生产者（0.39.62 含 fix round 2，5s 目标节拍+单轮有界，仅可靠生产 IMG/VID，TTS 缺测留 P0b，已push远端 feat/gpu-pool-p0-observability，未部署生产） |
+| `POST /api/cluster/heartbeat` · `POST /api/cluster/lease/heartbeat` | 域心跳：旧管理端（管理员鉴权，body `server_id`）与节点专用端（`X-Agent-Token` → sid，忽略 body sid）；P0a Task 2（0.39.61）+ Task 3 节点被动生产者（0.39.62 含 fix round 2，5s 目标节拍+单轮有界，仅可靠生产 IMG/VID，TTS 缺测留 P0b，已push远端 feat/gpu-pool-p0-observability，未部署生产）；P0b Task 1（0.39.64，ASR 仅只读观测覆盖：ASR 网关 `GET /api/queue` + 心跳 ASR 域，未部署） |
 | `GET /api/settings` · `POST /api/settings` | 后端/门控/锁频设置（持久化到 settings.json） |
 | `POST /api/stress36/start` · `POST /api/stress36/stop` · `GET /api/stress36/status` | 3.6 对话压测 |
 
@@ -716,6 +717,8 @@ curl -H "X-Api-Key: ih-..." -X POST http://<IP>:5576/api/speak \
 > **GPU 卡池 P0a 只读看板（0.39.63，已push远端 feat/gpu-pool-p0-observability，未部署生产）**：现有「服务器」页卡片与「仪表盘」集群状态区扩展只读卡池展示，不新增页面或写按钮：展示 `slots` 的 `free/held/reserved/unknown` 槽位状态、health/holder/lease（`reserved` 与防御性保留租约同时存在时仍显示 holder/lease 并标注“保留租约(非空闲)”，不显示为空闲）；逐模型展示原始 `gpus/workers/cards`，不合并卡集；域心跳绑定同一 `(server_id, domain)`：缺心跳/字段不完整显示 `unknown` 且不伪造 0，心跳超过 30 秒（5 秒目标节拍的容错阈值）显示 `stale`，仅新鲜心跳才展示真实 active/queue（可为 0）；空快照、在线但无槽位显示 `unknown`，不伪造 `free`；所有服务端字符串经现有 `esc` 转义。刷新仅 GET `/api/servers` 与 `/api/cluster/status`，渲染不调用 acquire/release/unload/drain、不修改路由。P0a 实际覆盖仅为只读观测 + IMG/VID 可靠心跳（TTS/ASR/OCR/PADDLEOCR 仍缺测 unknown），行为基线断言确认 `_forward_target`、acquire/release/renew 调用序列、域内 `queue_sched` 顺序与模型加载/unload 调用与改造前一致且观测刷新不改变调用；不代表完整 P0/P0b，未部署生产。
 >
 > **GPU 卡池 P0a 最终审查 fix wave（0.39.63 最终修复，版本不变）**：本机 `shapes` 补齐 `OCR`/`PADDLEOCR` 只读域（`enabled`/`managed`/`models={}`，不推导 GPU）；只读 GPU 清洗跳过负整数；`poolHeartbeatHtml` 对 `loaded` 非数组判字段不完整 `unknown`；删除未使用 `poolBoardHtml`；`loadServers` 先渲染 `/api/servers` 再异步加载 `/api/cluster/status`（4 秒 AbortController 超时、防重叠、失败/非 JSON/慢请求降级不影响原列表），仪表盘仍用只读 `poolSummaryHtml`。已知限制（只文档说明）：released 租约长期 unknown 与租约历史线性增长留 P0b 清理；浏览器/服务器时钟偏差影响 stale 阈值（本轮不加 `server_time`）；心跳请求体流式上限留 P0b（不做 Content-Length 假防护）；无 IMG/VID 形状节点可能上报 0，消费者需结合 `shapes`，P0b 再在生产者过滤。
+>
+> **GPU 卡池 P0b Task 1（0.39.64，已提交功能分支 feat/gpu-pool-p0b-observability，未 push、未部署生产）**：ASR 网关新增只读 `GET /api/queue`（复用现有 `_check_key`/`X-Api-Key: ASR_GATEWAY_KEY`，返回 `_sched.snapshot()` + `loading={}`/`loading_total=0`；`_sched` 缺失或异常返回 503，不改调度器）；BFF 新增只读 `_asr_queue_snapshot(timeout)`，使用 `ASR_GATEWAY_URL`/`ASR_GATEWAY_KEY` 与现有禁重定向 opener，timeout 上限 2s 且受心跳 deadline 剩余预算约束（剩余 ≤0 不请求）；心跳新增 `domain="ASR"`：`active_jobs`=ASR targets active 总和、`queue_depth`=waiting 总和+`loading_total`、`loaded_models` 由 `hot` 解析 `asr:<model>`（None/缺失为空列表）、`lease_id=""`/`epoch=0`/`gpu_usage={}`。严格校验 dict/非负 int（拒绝 bool/负/字符串/浮点/缺字段）；网关不可达、非 200、非法 JSON、结构或字段非法一律跳过 ASR 并限频日志，不伪造 0；仅合法且为空的 targets 才上报真实 0；单域异常不影响其它域，观测全程只读不调用 ASR load/unload/路由/租约控制。**边界**：TTS 完整统一适配、OCR/PADDLEOCR 队列、`server_time`、心跳请求体上限、形状过滤均未在本任务完成；不代表完整 P0b 或可部署状态。
 
 ---
 

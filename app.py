@@ -60,7 +60,7 @@ from starlette.concurrency import run_in_threadpool
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.39.63"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.39.64"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-15"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -9595,6 +9595,95 @@ def _node_obs_comfy_loaded(deadline=None, clock=None):
     return [confirmed]
 
 
+def _asr_queue_snapshot(timeout=2.0):
+    """只读读取 ASR 网关队列快照；受调用方 timeout 限制，最多 2s。
+
+    不可达/非 200/非法 JSON/非对象均返回 None，由观测方跳过 ASR，不伪造 0。
+    不跟随重定向（复用 _AGENT_OPENER），不调用任何控制接口。
+    """
+    try:
+        timeout = float(timeout)
+    except (TypeError, ValueError):
+        return None
+    if timeout <= 0:
+        return None
+    timeout = min(2.0, timeout)
+    try:
+        rq = urllib.request.Request(
+            ASR_GATEWAY_URL + "/api/queue",
+            headers={"X-Api-Key": ASR_GATEWAY_KEY})
+        with _AGENT_OPENER.open(rq, timeout=timeout) as r:
+            data = json.loads(r.read())
+    except Exception:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _node_obs_asr_loaded(hot):
+    """从 ASR 队列快照 hot 解析已加载模型；None/缺失为空列表。"""
+    if hot is None:
+        return []
+    if not isinstance(hot, str) or not hot.startswith("asr:"):
+        raise ValueError("ASR hot 不是 asr:<model>")
+    model = hot[len("asr:"):]
+    if not model:
+        raise ValueError("ASR hot 缺少模型名")
+    return [model]
+
+
+def _node_obs_asr_payload(snap):
+    """严格校验 ASR 队列快照并转换为域心跳 payload。
+
+    targets 必须为对象；asr:<model> 目标的 active/waiting 必须存在且为
+    非负整数（拒绝 bool/负/字符串/浮点，缺字段不猜）。hot 为 None/缺失时
+    loaded_models=[]，其余非法结构跳过 ASR。loading_total 必须存在且为
+    非负整数；loading 若出现必须为 str→非负整数对象。
+    """
+    if not isinstance(snap, dict):
+        raise ValueError("ASR 队列快照不是对象")
+    targets = snap.get("targets")
+    if not isinstance(targets, dict):
+        raise ValueError("ASR 队列快照缺少 targets")
+    active = 0
+    waiting = 0
+    for target, node in targets.items():
+        if not isinstance(target, str):
+            raise ValueError("ASR 调度目标名不是字符串")
+        if not target.startswith("asr:"):
+            continue
+        if not target[len("asr:"):]:
+            raise ValueError("ASR 调度目标缺少模型名")
+        if not isinstance(node, dict):
+            raise ValueError("ASR 调度目标快照不是对象")
+        active += _node_obs_nonneg_int(node.get("active"),
+                                       target + ".active")
+        waiting += _node_obs_nonneg_int(node.get("waiting"),
+                                        target + ".waiting")
+    hot = snap.get("hot") if "hot" in snap else None
+    loaded = _node_obs_asr_loaded(hot)
+    if "loading" in snap:
+        loading = snap["loading"]
+        if not isinstance(loading, dict):
+            raise ValueError("ASR loading 不是对象")
+        for model, n in loading.items():
+            if not isinstance(model, str):
+                raise ValueError("ASR loading 模型名不是字符串")
+            _node_obs_nonneg_int(n, f"loading.{model}")
+    if "loading_total" not in snap:
+        raise ValueError("ASR 队列快照缺少 loading_total")
+    loading_total = _node_obs_nonneg_int(snap["loading_total"],
+                                         "loading_total")
+    return {
+        "domain": "ASR",
+        "lease_id": "",
+        "epoch": 0,
+        "active_jobs": active,
+        "queue_depth": waiting + loading_total,
+        "loaded_models": sorted(set(loaded)),
+        "gpu_usage": {},
+    }
+
+
 def _node_obs_loaded_models(domain, deadline=None, clock=None):
     """只从现有快照映射已驻留模型；直连需健康确认，ComfyUI 需存活+加载确认。"""
     models = []
@@ -9674,12 +9763,15 @@ def _node_obs_from_targets(domain, targets, deadline=None, clock=None):
 
 
 def _node_domain_observation(deadline=None, clock=None):
-    """仅返回有可靠来源的域观测（P0a：仅 IMG/VID 调度快照）。
+    """仅返回有可靠来源的域观测（P0b Task 1：IMG/VID + ASR 只读观测）。
 
-    TTS 与 ASR/OCR/PADDLEOCR 暂无可靠完整来源（TTS 异步 synth/design/
-    clone、租约等待、load/preload、网关 loading 与双路径去重待 P0b 统一
-    适配器），本轮全部保持缺测，不读网关、不发 TTS 心跳、不伪造 0；
-    单域采集或解析异常仅跳过该域。本函数只读，不改变队列/模型/租约/路由。
+    IMG/VID 取自本地 queue_sched 快照；ASR 只读读取 ASR 网关 /api/queue，
+    映射 active/waiting（含 loading_total）与 hot 已加载模型。TTS 与
+    OCR/PADDLEOCR 暂无可靠完整来源（TTS 异步 synth/design/clone、租约
+    等待、load/preload、网关 loading 与双路径去重待统一适配器），保持
+    缺测、不读网关、不伪造 0。网关不可达/非 200/非法 JSON/结构或字段
+    非法时跳过 ASR；单域采集或解析异常仅跳过该域。本函数只读，不改变
+    队列/模型/租约/路由。
     """
     clock = clock or time.monotonic
     out = []
@@ -9702,6 +9794,21 @@ def _node_domain_observation(deadline=None, clock=None):
         _cluster_hb_warn(
             f"节点域观测跳过 IMG/VID: {type(sched_error).__name__}: "
             f"{str(sched_error)[:120]}")
+    # ASR：只读网关队列快照；与 IMG/VID 单域隔离，失败跳过不伪造 0
+    try:
+        timeout = 2.0
+        if deadline is not None:
+            remaining = deadline - clock()
+            if remaining <= 0:
+                raise ValueError("心跳 deadline 已过，跳过 ASR 网关快照")
+            timeout = min(timeout, remaining)
+        snap = _asr_queue_snapshot(timeout=timeout)
+        if snap is None:
+            raise ValueError("ASR 网关队列快照不可达或响应非法")
+        out.append(_node_obs_asr_payload(snap))
+    except Exception as e:
+        _cluster_hb_warn(
+            f"节点域观测跳过 ASR: {type(e).__name__}: {str(e)[:120]}")
     return out
 
 

@@ -1,5 +1,12 @@
 ImageHub
 
+2026-12-15  v0.39.64 GPU 卡池 P0b Task 1：ASR 网关只读队列观测与节点心跳 ASR 覆盖（已提交功能分支 feat/gpu-pool-p0b-observability，未 push、未部署生产）：
+- ASR 网关（`asr_multi/gateway.py`）新增只读 `GET /api/queue`：复用现有 `_check_key`（`X-Api-Key: ASR_GATEWAY_KEY`），返回 `_sched.snapshot()` + `loading={}`/`loading_total=0`；`_sched` 缺失、snapshot 异常或非对象返回可控 503，不修改调度器状态，不触发 load/unload/admit。
+- 节点 BFF（`app.py`）新增只读 `_asr_queue_snapshot(timeout)`：使用 `ASR_GATEWAY_URL`/`ASR_GATEWAY_KEY` 与现有禁重定向 opener；timeout 最多 2s，且受心跳 deadline 剩余预算约束（剩余 ≤0 不请求）；不可达/非 200/非法 JSON/非对象返回 None。
+- 心跳 `_node_domain_observation()` 新增 `domain="ASR"`：`active_jobs` 为 ASR targets active 总和，`queue_depth` 为 waiting 总和 + `loading_total`，`loaded_models` 从 `hot` 解析 `asr:<model>`（None/缺失为空列表），`lease_id=""`、`epoch=0`、`gpu_usage={}`。严格校验 dict/非负 int（拒绝 bool/负/字符串/浮点/缺字段）；不可达、非 200、非法 JSON、结构或字段非法跳过 ASR 并限频日志，不伪造 0；仅合法且为空的 targets 才上报真实 0；单域异常不影响 IMG/VID/ASR 其它域。观测只读，不改路由/租约/队列/模型控制，不改 `agent.py`、`_tts_lease_acquire`、TTS/OCR/PADDLEOCR 或 Qwen 双准入。
+- 测试：新增 `tests/test_asr_queue_observation.py`（fake HTTP/opener/clock/scheduler，覆盖鉴权、可控 503、空队列真实 0、active/waiting/loading 计数、hot→loaded、非法字段/不可达跳过、deadline 限制、限频日志、被动性）；扩展 `tests/test_cluster_heartbeat.py` 隔离 ASR 快照。聚焦测试通过；完整 pytest 402 passed、10 个既有失败（失败集合相对基线不增加）。
+- 覆盖边界与状态：本轮仅补齐 ASR 队列观测；TTS 完整统一适配、OCR/PADDLEOCR 队列、`server_time`、心跳请求体失败/大小加固、形状过滤与 P0b 阶段验收仍未完成；不宣称完整 P0b。未 push、未部署 50/70/71，不做生产验收。
+
 2026-12-15  v0.39.63 GPU 卡池 P0a 已合并 main 并部署 50/70/71：
 - `main` 从 `fd13224` 快进至已审查提交 `080c55d` 并推送；部署文件与提交一致：app.py SHA-256 `f6f859f1e11da09a8b0c3fc5551127ba011ea13595d426f668ce28ad6afb1b99`，50 的 index.html 为 `2b938d9dd8a291b183e3d9c78658de1edcb7a21bfdd0456d96881135f36d1111`。
 - 一次性部署窗口先备份新文件就位，再 drain `srv-70`/`srv-d314847b`，并在 71 临时阻断 5555/5562 外部 NEW 连接（既有连接与回环不受影响）；连续三次采样确认中心无转发/异步痕迹、70/71 同步与 TTS 队列空闲、OCR/PADDLEOCR 空闲且无外部 OCR 连接，随后按 50→71→70 滚动重启。验收后解除 drain、删除临时防火墙规则并恢复入口。
