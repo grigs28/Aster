@@ -60,7 +60,7 @@ from starlette.concurrency import run_in_threadpool
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.39.72"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.39.73"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-15"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -11229,6 +11229,154 @@ def api_config_status(request: Request):
                 "effective": effective}
 
 
+def _tts_gateway_json(path, method="GET", timeout=5):
+    """释放路径的严格网关请求：禁重定向，非对象响应一律失败。"""
+    gw = os.environ.get("TTS_GATEWAY_URL", "http://127.0.0.1:5576")
+    key = os.environ.get("TTS_GATEWAY_KEY", "")
+    data = b"{}" if method.upper() != "GET" else None
+    headers = {"X-Api-Key": key}
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(f"{gw}{path}", data=data, method=method.upper(),
+                                 headers=headers)
+    with _AGENT_OPENER.open(req, timeout=timeout) as response:
+        payload = json.loads(response.read())
+    if not isinstance(payload, dict):
+        raise RuntimeError("TTS 网关返回非对象")
+    return payload
+
+
+def _tts_domain_idle_for_release():
+    """本地 BFF 同步、异步与调度队列均明确空闲才允许卸载。"""
+    with _cond:
+        if (_tts.get("active") or _tts.get("pending")
+                or _tts.get("state") == "loading"):
+            return False
+    try:
+        if _sched is None:
+            return False
+        target = (_sched.snapshot().get("targets", {}) or {}).get("tts", {})
+        if target.get("active") or target.get("waiting"):
+            return False
+    except Exception:
+        return False
+    with _tts_synth_jobs_lock:
+        for job in _tts_synth_jobs.values():
+            if job.get("status") in ("queued", "running"):
+                return False
+            for item in job.get("items") or []:
+                if isinstance(item, dict) and item.get("status") in ("queued", "running"):
+                    return False
+    return True
+
+
+def _tts_local_workers_stopped():
+    """确认 BFF 托管 worker 状态和端口均已释放。"""
+    with _tts_lock:
+        if _tts.get("state") != "stopped":
+            return False
+        for w in TTS_WORKERS:
+            st = _tts_worker(w["port"])
+            proc = st.get("proc")
+            if st.get("state") != "stopped" or (proc and proc.poll() is None):
+                return False
+    return all(not _pid_on_port(w["port"]) for w in TTS_WORKERS)
+
+
+def _tts_release_domain_once(lid, ep):
+    """全域空闲、全部模型卸载且核验通过后，才释放中心共享租约。"""
+    if not _tts_domain_idle_for_release():
+        raise RuntimeError("TTS 本地/异步队列仍忙")
+    queue = _tts_gateway_json("/api/queue", timeout=5)
+    targets = queue.get("targets")
+    if not isinstance(targets, dict) or type(queue.get("loading_total")) is not int:
+        raise RuntimeError("TTS 网关队列状态不完整")
+    if queue["loading_total"] != 0:
+        raise RuntimeError("TTS 网关仍在加载")
+    for target in targets.values():
+        if not isinstance(target, dict):
+            raise RuntimeError("TTS 网关目标状态非法")
+        active, waiting = target.get("active"), target.get("waiting")
+        if (type(active) is not int or type(waiting) is not int
+                or active != 0 or waiting != 0):
+            raise RuntimeError("TTS 网关仍有在途/等待请求或计数非法")
+
+    # 网关 /api/unload 内部先 block 再 drain；skipped 非空表示仍有任务，
+    # 不能把响应当作已经释放。
+    result = _tts_gateway_json("/api/unload", method="POST", timeout=150)
+    skipped = result.get("skipped")
+    if result.get("ok") is not True or not isinstance(skipped, list) or skipped:
+        raise RuntimeError("TTS 网关卸载未全部确认")
+    _tts_stop()
+    health = _tts_gateway_json("/health", timeout=5)
+    workers = health.get("workers")
+    if health.get("ok") is not True or health.get("resident"):
+        raise RuntimeError("TTS 网关仍有驻留模型")
+    if (not isinstance(workers, dict) or not workers
+            or any(type(v) is not int or v != 0 for v in workers.values())):
+        raise RuntimeError("TTS 网关 worker 未全部退出")
+    if type(health.get("loading_total")) is not int or health["loading_total"] != 0:
+        raise RuntimeError("TTS 网关仍有加载任务")
+    if not _tts_local_workers_stopped():
+        raise RuntimeError("TTS 本地 worker/端口未全部释放")
+    try:
+        _center_lease_post("/api/cluster/lease/release",
+                           {"lease_id": lid, "epoch": ep, "domain": "TTS"},
+                           timeout=15)
+    except urllib.error.HTTPError as e:
+        # 只有卸载与端口核验全部完成后，中心已释放才可作为幂等成功。
+        if e.code != 404:
+            raise
+
+
+def _tts_lease_finish_release(lid, ep):
+    with _TTS_LEASE_CV:
+        if _TTS_LEASE.get("release_token") != f"{lid}:{ep}":
+            return
+        if (_TTS_LEASE["id"] == lid and int(_TTS_LEASE["epoch"]) == ep):
+            _TTS_LEASE.update(id="", epoch=0, expires=0.0, users=0)
+        _TTS_LEASE["releasing"] = False
+        _TTS_LEASE["release_token"] = ""
+        current = threading.current_thread()
+        for key in ("t", "release"):
+            if _TTS_LEASE_THREAD.get(key) is current:
+                _TTS_LEASE_THREAD[key] = None
+        _TTS_LEASE_CV.notify_all()
+
+
+def _tts_lease_release_retry(lid, ep):
+    while True:
+        try:
+            _tts_release_domain_once(lid, ep)
+        except Exception as e:
+            logger.warning(f"TTS 安全释放重试: {str(e)[:160]}")
+            time.sleep(5)
+            continue
+        _tts_lease_finish_release(lid, ep)
+        return
+
+
+def _tts_lease_start_release_retry(lid, ep):
+    with _TTS_LEASE_CV:
+        t = _TTS_LEASE_THREAD.get("release")
+        if t is not None and t.is_alive():
+            return
+        t = threading.Thread(target=_tts_lease_release_retry, args=(lid, ep),
+                             daemon=True, name="tts-lease-release")
+        _TTS_LEASE_THREAD["release"] = t
+        t.start()
+
+
+def _tts_lease_attempt_release(lid, ep):
+    try:
+        _tts_release_domain_once(lid, ep)
+    except Exception as e:
+        logger.warning(f"TTS 租约安全释放未完成，保留凭据并重试: {str(e)[:160]}")
+        _tts_lease_start_release_retry(lid, ep)
+        return
+    _tts_lease_finish_release(lid, ep)
+
+
 def _tts_lease_keepalive():
     while True:
         time.sleep(600)
@@ -11246,18 +11394,17 @@ def _tts_lease_keepalive():
                                    timeout=15)
         except urllib.error.HTTPError as e:
             if 400 <= e.code < 500:
-                logger.warning(f"TTS 租约被中心撤销（HTTP {e.code}），停止 TTS")
+                logger.warning(f"TTS 租约已过期/撤销（HTTP {e.code}），进入全域安全释放")
                 with _TTS_LEASE_CV:
-                    if _TTS_LEASE["id"] == lid:
-                        _TTS_LEASE.update(id="", epoch=0, expires=0.0,
-                                          users=0, releasing=False,
-                                          release_token="")
-                        _TTS_LEASE_THREAD["t"] = None
+                    matches = _TTS_LEASE["id"] == lid
+                    if matches:
+                        _TTS_LEASE["releasing"] = True
+                        _TTS_LEASE["release_token"] = f"{lid}:{epoch}"
+                        if _TTS_LEASE_THREAD.get("t") is threading.current_thread():
+                            _TTS_LEASE_THREAD["t"] = None
                         _TTS_LEASE_CV.notify_all()
-                try:
-                    _tts_stop()
-                except Exception:
-                    pass
+                if matches:
+                    _tts_lease_attempt_release(lid, epoch)
                 return
             continue
         except Exception:
@@ -11399,25 +11546,7 @@ def _tts_lease_put(token):
         _TTS_LEASE["releasing"] = True
         _TTS_LEASE["release_token"] = f"{lid}:{ep}"
         _TTS_LEASE_CV.notify_all()
-    try:
-        _tts_stop()
-    except Exception:
-        pass
-    try:
-        _center_lease_post("/api/cluster/lease/release",
-                           {"lease_id": lid, "epoch": ep,
-                            "domain": "TTS"}, timeout=15)
-    except Exception as e:
-        logger.warning(f"TTS 租约释放失败（等 TTL 回收）: {str(e)[:160]}")
-    with _TTS_LEASE_CV:
-        # 只有本次释放仍是 releasing 的持有者才收尾；过期释放不能清掉新释放的保护
-        if _TTS_LEASE.get("release_token") == f"{lid}:{ep}":
-            if (_TTS_LEASE["id"] == lid
-                    and int(_TTS_LEASE["epoch"]) == ep):
-                _TTS_LEASE.update(id="", epoch=0, expires=0.0, users=0)
-            _TTS_LEASE["releasing"] = False
-            _TTS_LEASE["release_token"] = ""
-        _TTS_LEASE_CV.notify_all()
+    _tts_lease_attempt_release(lid, ep)
 
 
 TTS_DISPATCH_KEY = os.environ.get("TTS_GATEWAY_KEY", "").strip()
