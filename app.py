@@ -60,7 +60,7 @@ from starlette.concurrency import run_in_threadpool
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.39.65"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.39.66"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-15"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -9140,14 +9140,16 @@ def _do_preload_tts(model):
         raise HTTPException(400, f"模型不存在: {model}")
     gw = os.environ.get("TTS_GATEWAY_URL", "http://127.0.0.1:5576")
     key = os.environ.get("TTS_GATEWAY_KEY", "")
-    tok = _tts_lease_acquire(int(_settings.get("queue_timeout") or 600))
+    tok = _tts_lease_acquire(int(_settings.get("queue_timeout") or 600),
+                             observe_wait=True)
     if not tok:
         raise HTTPException(503, "TTS 等待 GPU 租约超时")
     try:
         if model == "qwen3-tts":
-            ok = _tts_begin_request(timeout=600)
-            if ok:
-                _tts_end_request()
+            with _tts_obs_extra_load():
+                ok = _tts_begin_request(timeout=600)
+                if ok:
+                    _tts_end_request()
             if not ok:
                 raise HTTPException(503, _tts.get("error") or "Qwen3-TTS 加载失败")
             return {"ok": True, "model": model}
@@ -9478,13 +9480,15 @@ def api_tts_status():
 def api_tts_load(request: Request, apikey: Optional[str] = None):
     if not _tts_authed(apikey, request):
         raise HTTPException(401, "需要登录或 API Key")
-    tok = _tts_lease_acquire(int(_settings.get("queue_timeout") or 600))
+    tok = _tts_lease_acquire(int(_settings.get("queue_timeout") or 600),
+                             observe_wait=True)
     if not tok:
         raise HTTPException(503, "TTS 等待 GPU 租约超时")
     try:
-        ok = _tts_begin_request(timeout=600)
-        if ok:
-            _tts_end_request()
+        with _tts_obs_extra_load():
+            ok = _tts_begin_request(timeout=600)
+            if ok:
+                _tts_end_request()
         if not ok:
             raise HTTPException(503, _tts.get("error") or "TTS 启动失败")
         return {"ok": True, "state": _tts["state"]}
@@ -9520,6 +9524,36 @@ _TTS_LEASE = {"id": "", "epoch": 0, "expires": 0.0, "users": 0,
 _TTS_LEASE_LOCK = threading.Lock()
 _TTS_LEASE_CV = threading.Condition(_TTS_LEASE_LOCK)
 _TTS_LEASE_THREAD = {"t": None}
+
+# TTS 只读观测计数（不参与任何控制/准入；短锁保护，观测只读取快照）
+_TTS_OBS_LOCK = threading.Lock()
+_TTS_OBS = {"lease_waiters": 0, "extra_load_active": 0}
+
+
+def _tts_obs_adjust(name, delta):
+    with _TTS_OBS_LOCK:
+        cur = int(_TTS_OBS.get(name) or 0)
+        _TTS_OBS[name] = max(0, cur + int(delta))
+
+
+def _tts_obs_snapshot():
+    with _TTS_OBS_LOCK:
+        return {
+            "lease_waiters": _node_obs_nonneg_int(
+                _TTS_OBS.get("lease_waiters", 0), "obs.lease_waiters"),
+            "extra_load_active": _node_obs_nonneg_int(
+                _TTS_OBS.get("extra_load_active", 0),
+                "obs.extra_load_active"),
+        }
+
+
+@contextlib.contextmanager
+def _tts_obs_extra_load():
+    _tts_obs_adjust("extra_load_active", 1)
+    try:
+        yield
+    finally:
+        _tts_obs_adjust("extra_load_active", -1)
 
 
 class _LeaseNoRedirect(urllib.request.HTTPRedirectHandler):
@@ -9702,6 +9736,150 @@ def _node_obs_asr_payload(snap):
     }
 
 
+def _node_obs_tts_payload(deadline=None, clock=None, sched_targets=None,
+                          sched_error=None):
+    """严格只读组合 TTS 域心跳观测；不可靠/非法来源整体跳过（抛出由调用方处理）。
+
+    固定口径：
+    - active_jobs = max(本地 qwen active, 网关 qwen3-tts active)
+                    + 网关 non-qwen active + async running-between-items。
+      本地 qwen active = 本地 _sched tts target active + extra_load_active
+      （本地 qwen load/preload 不在本地 sched 中，加载期间计入 extra）。
+      网关 qwen3-tts 与本地 Qwen 存在嵌套/转交重叠，取 max 去重不双计。
+    - queue_depth = 本地 _sched tts target waiting + lease_waiters
+                    + async queued jobs + 网关所有 targets waiting
+                    + loading_extra；
+      loading_extra = max(0, loading_total - 网关 active 合计)，避免
+      loading_total 已计入 gateway active 时双计，同时确保持续加载不报空闲 0。
+    - async running job 只有在没有 item 处于 running（between items）时计入
+      active；item running 时由下层（本地 sched / 网关 / 租约等待）计数。
+    - loaded_models：本地 _tts state=ready -> qwen3-tts，合并 gateway hot
+      （合法非空字符串；None 表示无），排序去重，不猜测。
+    - lease_id/epoch 只读 _TTS_LEASE（无租约 id 时为空/0）；gpu_usage={}。
+    本地 _sched 与网关快照都必须可靠且字段严格合法，否则跳过 TTS、不伪造 0。
+    """
+    clock = clock or time.monotonic
+    if sched_targets is None:
+        if sched_error is not None:
+            raise sched_error
+        sched_targets = _node_sched_targets()
+    if not isinstance(sched_targets, dict):
+        raise ValueError("TTS 本地调度快照不可用")
+    local_sched_active = 0
+    local_sched_waiting = 0
+    for target, node in sched_targets.items():
+        if not isinstance(target, str):
+            raise ValueError("调度目标名不是字符串")
+        if not (_domain_for_target(target) == "TTS" or target == "tts"):
+            continue
+        if not isinstance(node, dict):
+            raise ValueError("调度目标快照不是对象")
+        local_sched_active += _node_obs_nonneg_int(
+            node.get("active"), target + ".active")
+        local_sched_waiting += _node_obs_nonneg_int(
+            node.get("waiting"), target + ".waiting")
+
+    with _cond:
+        local_state = _tts.get("state", "stopped")
+    if not isinstance(local_state, str):
+        raise ValueError("本地 TTS state 不是字符串")
+    with _tts_synth_jobs_lock:
+        async_queued = 0
+        between_items_active = 0
+        for job in _tts_synth_jobs.values():
+            if not isinstance(job, dict):
+                raise ValueError("async TTS 任务不是对象")
+            status = job.get("status")
+            if status == "queued":
+                async_queued += 1
+            elif status == "running":
+                items = job.get("items") or []
+                if not isinstance(items, list):
+                    raise ValueError("async TTS 任务 items 不是数组")
+                has_running = any(
+                    isinstance(it, dict) and it.get("status") == "running"
+                    for it in items)
+                if not has_running:
+                    between_items_active += 1
+    with _TTS_LEASE_CV:
+        lease_id = _TTS_LEASE.get("id", "")
+        lease_epoch = _TTS_LEASE.get("epoch", 0)
+    if not isinstance(lease_id, str):
+        raise ValueError("TTS 租约 id 不是字符串")
+    lease_epoch = _node_obs_nonneg_int(lease_epoch, "_TTS_LEASE.epoch")
+    if not lease_id:
+        lease_epoch = 0
+    obs = _tts_obs_snapshot()
+    lease_waiters = obs["lease_waiters"]
+    extra_load_active = obs["extra_load_active"]
+
+    timeout = 2.0
+    if deadline is not None:
+        remaining = deadline - clock()
+        if remaining <= 0:
+            raise ValueError("心跳 deadline 已过，跳过 TTS 网关快照")
+        timeout = min(timeout, remaining)
+    snap = _gateway_queue_snapshot(timeout=timeout)
+    if not isinstance(snap, dict):
+        raise ValueError("TTS 网关队列快照不可达或响应非法")
+    targets = snap.get("targets")
+    if not isinstance(targets, dict):
+        raise ValueError("TTS 队列快照缺少 targets")
+    gw_qwen_active = 0
+    gw_nonqwen_active = 0
+    gw_waiting = 0
+    for model, node in targets.items():
+        if not isinstance(model, str) or not model:
+            raise ValueError("TTS 网关目标名不是非空字符串")
+        if not isinstance(node, dict):
+            raise ValueError("TTS 网关目标快照不是对象")
+        act = _node_obs_nonneg_int(node.get("active"),
+                                   f"gateway.{model}.active")
+        wait = _node_obs_nonneg_int(node.get("waiting"),
+                                    f"gateway.{model}.waiting")
+        if model == "qwen3-tts":
+            gw_qwen_active += act
+        else:
+            gw_nonqwen_active += act
+        gw_waiting += wait
+    if "loading" in snap:
+        loading = snap["loading"]
+        if not isinstance(loading, dict):
+            raise ValueError("TTS loading 不是对象")
+        for model, n in loading.items():
+            if not isinstance(model, str) or not model:
+                raise ValueError("TTS loading 模型名不是非空字符串")
+            _node_obs_nonneg_int(n, f"loading.{model}")
+    if "loading_total" not in snap:
+        raise ValueError("TTS 队列快照缺少 loading_total")
+    loading_total = _node_obs_nonneg_int(snap["loading_total"],
+                                         "loading_total")
+    hot = snap.get("hot") if "hot" in snap else None
+    loaded = []
+    if hot is not None:
+        if not isinstance(hot, str) or not hot:
+            raise ValueError("TTS hot 不是合法非空字符串")
+        loaded.append(hot)
+    if local_state == "ready":
+        loaded.append("qwen3-tts")
+    gw_active_total = gw_qwen_active + gw_nonqwen_active
+    loading_extra = max(0, loading_total - gw_active_total)
+    local_qwen_active = local_sched_active + extra_load_active
+    active_jobs = (max(local_qwen_active, gw_qwen_active)
+                   + gw_nonqwen_active + between_items_active)
+    queue_depth = (local_sched_waiting + lease_waiters + async_queued
+                   + gw_waiting + loading_extra)
+    return {
+        "domain": "TTS",
+        "lease_id": lease_id,
+        "epoch": lease_epoch,
+        "active_jobs": active_jobs,
+        "queue_depth": queue_depth,
+        "loaded_models": sorted(set(loaded)),
+        "gpu_usage": {},
+    }
+
+
 def _node_obs_loaded_models(domain, deadline=None, clock=None):
     """只从现有快照映射已驻留模型；直连需健康确认，ComfyUI 需存活+加载确认。"""
     models = []
@@ -9803,11 +9981,12 @@ def _node_domain_observation(deadline=None, clock=None):
     IMG/VID 仅在本机只读 shapes 中对应域存在且 enabled 时上报（取自本地
     queue_sched 快照）；缺失/禁用跳过，不伪造 0。ASR 只读读取 ASR 网关
     /api/queue，映射 active/waiting（含 loading_total）与 hot 已加载模型。
-    TTS 与 OCR/PADDLEOCR 暂无可靠完整来源（TTS 异步 synth/design/clone、
-    租约等待、load/preload、网关 loading 与双路径去重待统一适配器），保持
-    缺测、不读网关、不伪造 0。网关不可达/非 200/非法 JSON/结构或字段
-    非法时跳过 ASR；单域采集或解析异常仅跳过该域。本函数只读，不改变
-    队列/模型/租约/路由。
+    TTS 由只读统一适配器组合本地 _sched tts target、租约等待、加载 active、
+    异步 synth 任务、网关 targets/loading 与本地/网关 Qwen 去重；本地 sched
+    或网关快照不可达/结构或字段非法时跳过 TTS、不伪造 0。OCR/PADDLEOCR 仍
+    无可靠完整来源，保持缺测、不读网关、不伪造 0。网关不可达/非 200/非法
+    JSON/结构或字段非法时跳过对应域；单域采集或解析异常仅跳过该域。本函数
+    只读，不改变队列/模型/租约/路由。
     """
     clock = clock or time.monotonic
     out = []
@@ -9855,6 +10034,16 @@ def _node_domain_observation(deadline=None, clock=None):
     except Exception as e:
         _cluster_hb_warn(
             f"节点域观测跳过 ASR: {type(e).__name__}: {str(e)[:120]}")
+    # TTS：只读统一适配器；与 IMG/VID/ASR 单域隔离，失败跳过不伪造 0
+    try:
+        payload = _node_obs_tts_payload(
+            deadline=deadline, clock=clock, sched_targets=sched_targets,
+            sched_error=sched_error)
+        if payload is not None:
+            out.append(payload)
+    except Exception as e:
+        _cluster_hb_warn(
+            f"节点域观测跳过 TTS: {type(e).__name__}: {str(e)[:120]}")
     return out
 
 
@@ -10389,8 +10578,13 @@ def _tts_lease_start_renewer_locked():
         t.start()
 
 
-def _tts_lease_acquire(wait_s=600):
-    """TTS 请求前拿 (本机, TTS) 租约；成功返回租约 token（id:epoch）。"""
+def _tts_lease_acquire(wait_s=600, observe_wait=False):
+    """TTS 请求前拿 (本机, TTS) 租约；成功返回租约 token（id:epoch）。
+
+    observe_wait=True 仅用于本地 sched 未覆盖的入口（_gw_post/api_tts_gw/
+    /api/tts/load/preload）：只在真正进入条件等待、向中心申请或重试 sleep
+    时计入只读观测 lease_waiters；快速命中已有租约不计，finally 保证配对。
+    """
     if APP_ROLE != "node":
         return "local"
     center, token = _node_center_creds()
@@ -10399,68 +10593,86 @@ def _tts_lease_acquire(wait_s=600):
         return ""
     wait = max(30, min(int(wait_s), 600))
     deadline = time.time() + wait + 30
-    while True:
-        with _TTS_LEASE_CV:
-            while True:
-                if _TTS_LEASE.get("releasing") or _TTS_LEASE.get("acquiring"):
-                    left = deadline - time.time()
-                    if left <= 0:
-                        return ""
-                    _TTS_LEASE_CV.wait(min(1.0, left))
-                    continue
-                if _TTS_LEASE["id"] and time.time() < _TTS_LEASE["expires"]:
-                    _TTS_LEASE["users"] = int(
-                        _TTS_LEASE.get("users") or 0) + 1
-                    _tts_lease_start_renewer_locked()
-                    return _tts_lease_token()
-                _TTS_LEASE["acquiring"] = True
-                break
-        gpus = sorted({int(w.get("gpu") or 0) for w in TTS_WORKERS}) or [0]
-        workers = max(1, len(TTS_WORKERS))
-        ok = False
-        d = {}
-        try:
-            d = _center_lease_post(
-                "/api/cluster/lease/acquire",
-                {"domain": "TTS", "gpus": gpus, "workers": workers,
-                 "ttl_s": 1800, "wait_s": wait},
-                timeout=wait + 30)
-            ok = bool(d.get("lease_id"))
-        except urllib.error.HTTPError as e:
-            logger.warning(f"TTS 租约申请失败: HTTP {e.code}")
-        except Exception as e:
-            logger.warning(f"TTS 租约申请失败: {str(e)[:160]}")
-        token = ""
-        rel_token = ""
-        with _TTS_LEASE_CV:
-            _TTS_LEASE["acquiring"] = False
-            if ok and not _TTS_LEASE.get("releasing"):
-                _TTS_LEASE.update(id=str(d.get("lease_id") or ""),
-                                  epoch=int(d.get("epoch") or 0),
-                                  expires=float(d.get("expires_at") or
-                                                time.time() + 1800),
-                                  users=1)
-                _tts_lease_start_renewer_locked()
-                token = _tts_lease_token()
-            else:
-                ok = False   # 释放进行中：不安装刚拿到的租约，退回并重试
-                rel_token = str(_TTS_LEASE.get("release_token") or "")
-            _TTS_LEASE_CV.notify_all()
-        if token:
-            return token
-        granted = f"{d.get('lease_id')}:{int(d.get('epoch') or 0)}"
-        if not ok and d.get("lease_id") and granted != rel_token:
+    waited = False
+
+    def _mark_wait():
+        nonlocal waited
+        if observe_wait and not waited:
+            _tts_obs_adjust("lease_waiters", 1)
+            waited = True
+
+    try:
+        while True:
+            with _TTS_LEASE_CV:
+                while True:
+                    if (_TTS_LEASE.get("releasing")
+                            or _TTS_LEASE.get("acquiring")):
+                        left = deadline - time.time()
+                        if left <= 0:
+                            return ""
+                        _mark_wait()
+                        _TTS_LEASE_CV.wait(min(1.0, left))
+                        continue
+                    if (_TTS_LEASE["id"]
+                            and time.time() < _TTS_LEASE["expires"]):
+                        _TTS_LEASE["users"] = int(
+                            _TTS_LEASE.get("users") or 0) + 1
+                        _tts_lease_start_renewer_locked()
+                        return _tts_lease_token()
+                    _TTS_LEASE["acquiring"] = True
+                    break
+            gpus = sorted({int(w.get("gpu") or 0)
+                           for w in TTS_WORKERS}) or [0]
+            workers = max(1, len(TTS_WORKERS))
+            ok = False
+            d = {}
+            _mark_wait()
             try:
-                _center_lease_post(
-                    "/api/cluster/lease/release",
-                    {"lease_id": str(d.get("lease_id") or ""),
-                     "epoch": int(d.get("epoch") or 0),
-                     "domain": "TTS"}, timeout=15)
+                d = _center_lease_post(
+                    "/api/cluster/lease/acquire",
+                    {"domain": "TTS", "gpus": gpus, "workers": workers,
+                     "ttl_s": 1800, "wait_s": wait},
+                    timeout=wait + 30)
+                ok = bool(d.get("lease_id"))
+            except urllib.error.HTTPError as e:
+                logger.warning(f"TTS 租约申请失败: HTTP {e.code}")
             except Exception as e:
-                logger.warning(f"TTS 回退刚授予的租约失败: {str(e)[:160]}")
-        if time.time() >= deadline:
-            return ""
-        time.sleep(1)
+                logger.warning(f"TTS 租约申请失败: {str(e)[:160]}")
+            token = ""
+            rel_token = ""
+            with _TTS_LEASE_CV:
+                _TTS_LEASE["acquiring"] = False
+                if ok and not _TTS_LEASE.get("releasing"):
+                    _TTS_LEASE.update(id=str(d.get("lease_id") or ""),
+                                      epoch=int(d.get("epoch") or 0),
+                                      expires=float(d.get("expires_at") or
+                                                    time.time() + 1800),
+                                      users=1)
+                    _tts_lease_start_renewer_locked()
+                    token = _tts_lease_token()
+                else:
+                    ok = False   # 释放进行中：不安装刚拿到的租约，退回并重试
+                    rel_token = str(_TTS_LEASE.get("release_token") or "")
+                _TTS_LEASE_CV.notify_all()
+            if token:
+                return token
+            granted = f"{d.get('lease_id')}:{int(d.get('epoch') or 0)}"
+            if not ok and d.get("lease_id") and granted != rel_token:
+                try:
+                    _center_lease_post(
+                        "/api/cluster/lease/release",
+                        {"lease_id": str(d.get("lease_id") or ""),
+                         "epoch": int(d.get("epoch") or 0),
+                         "domain": "TTS"}, timeout=15)
+                except Exception as e:
+                    logger.warning(f"TTS 回退刚授予的租约失败: {str(e)[:160]}")
+            if time.time() >= deadline:
+                return ""
+            _mark_wait()
+            time.sleep(1)
+    finally:
+        if waited:
+            _tts_obs_adjust("lease_waiters", -1)
 
 
 def _tts_lease_put(token):
@@ -11130,7 +11342,8 @@ async def api_tts_gw(path: str, request: Request):
     need_lease = any(p == x or p.startswith(x) for x in _GW_LEASE_PATHS)
     lease = ""
     if need_lease:
-        lease = _tts_lease_acquire(int(_settings.get("queue_timeout") or 600))
+        lease = _tts_lease_acquire(
+            int(_settings.get("queue_timeout") or 600), observe_wait=True)
         if not lease:
             raise HTTPException(503, "TTS 等待 GPU 租约超时")
     try:
@@ -11447,7 +11660,8 @@ def _voice_label_of(v):
 def _gw_post(path, data, content_type, timeout=1800):
     gw = os.environ.get("TTS_GATEWAY_URL", "http://127.0.0.1:5576")
     key = os.environ.get("TTS_GATEWAY_KEY", "")
-    tok = _tts_lease_acquire(int(_settings.get("queue_timeout") or 600))
+    tok = _tts_lease_acquire(int(_settings.get("queue_timeout") or 600),
+                             observe_wait=True)
     if not tok:
         raise HTTPException(503, "TTS 等待 GPU 租约超时")
     try:

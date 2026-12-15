@@ -241,6 +241,8 @@ def _observe(monkeypatch, snap=None, snap_exc=None, deadline=None,
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(imagehub, "_node_sched_targets", lambda: targets)
         mp.setattr(imagehub, "_asr_queue_snapshot", fake_snapshot)
+        # 本文件聚焦 ASR；TTS 适配器由 test_tts_observation.py 覆盖
+        mp.setattr(imagehub, "_node_obs_tts_payload", lambda **kw: None)
         if warn_mock is not None:
             mp.setattr(imagehub, "_cluster_hb_warn", warn_mock)
         if deadline is None:
@@ -393,6 +395,7 @@ def test_asr_skip_does_not_affect_img_vid_and_vice_versa(monkeypatch):
                    lambda timeout=2.0: {
                        "targets": {"asr:m": {"active": 1, "waiting": 2}},
                        "hot": "asr:m", "loading_total": 0})
+        mp.setattr(imagehub, "_node_obs_tts_payload", lambda **kw: None)
         mp.setattr(imagehub, "_cluster_hb_warn", warn2.append)
         obs2 = imagehub._node_domain_observation()
     assert [x["domain"] for x in obs2] == ["ASR"]
@@ -435,6 +438,7 @@ def test_asr_observation_warning_is_rate_limited(monkeypatch):
                        lambda: _IMG_VID_TARGETS)
             mp.setattr(imagehub, "_asr_queue_snapshot",
                        lambda timeout=2.0: None)
+            mp.setattr(imagehub, "_node_obs_tts_payload", lambda **kw: None)
             mp.setattr(imagehub.logger, "warning",
                        lambda msg, *a, **k: logged.append(str(msg)))
             imagehub._node_domain_observation()

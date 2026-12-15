@@ -826,12 +826,18 @@ class _ProducerTestBase(unittest.TestCase):
         self._p_asr = mock.patch.object(
             imagehub, "_asr_queue_snapshot", return_value=None)
         self._mock_asr = self._p_asr.start()
+        # 本文件聚焦 IMG/VID/ASR 与被动性；TTS 统一适配器由
+        # tests/test_tts_observation.py 覆盖，此处隔离以免域名/告警串扰
+        self._p_tts_obs = mock.patch.object(
+            imagehub, "_node_obs_tts_payload", return_value=None)
+        self._mock_tts_obs = self._p_tts_obs.start()
         self._p_comfy = mock.patch.object(
             imagehub, "_comfy_running", return_value=False)
         self._mock_comfy = self._p_comfy.start()
 
     def tearDown(self):
         self._p_comfy.stop()
+        self._p_tts_obs.stop()
         self._p_asr.stop()
         self._p_gw.stop()
         self._p_alive.stop()

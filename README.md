@@ -3,7 +3,7 @@
 > Aster：中心调度 + 多机 Agent + IMG/VID/TTS/ASR/OCR/PADDLEOCR 各域的统一内容平台（原 ImageHub）；域数量不固定。
 > 支持两条执行后端：**直连 diffusers 服务**（推荐）或 **ComfyUI**；ImageHub 负责后端切换、模型驻留调度、并发排队、历史记录与鉴权。
 
-![version](https://img.shields.io/badge/version-0.39.65-blue)
+![version](https://img.shields.io/badge/version-0.39.66-blue)
 
 ## 访问入口（2026-12-11 起）
 
@@ -328,7 +328,7 @@ VoxCPM2 LoRA：`/api/lora` 列表/上传/删除，`/api/speak` 传 `adapter_id`�
 - 兜底默认 `paraformer-zh`（220M，最小）；请求模型不可用时自动切换，响应带 `fallback_from`；
 - 单卡 worker 上限：Qwen3 4、Paraformer 16、SenseVoice 16、Whisper 10、Granite 4（实测值见接入文档）；
 - 对外接口：`POST /v1/audio/transcriptions`（OpenAI 兼容）；只读观测接口 `GET /api/queue`（使用 `ASR_GATEWAY_KEY` 鉴权，返回 `queue_sched` 快照 + `loading={}`/`loading_total=0`，不改调度）；节点心跳可只读观测 ASR 队列 active/waiting+loading_total 与 hot 已加载模型（不可达/非法快照跳过 ASR，不伪造 0；0.39.64 已 push 功能分支，未部署生产）；
-- ASR 观测边界：当前只覆盖同步转写经网关 `queue_sched` 的队列与 hot；OCR/PADDLEOCR 队列仍未覆盖，完整 TTS 统一适配与生产部署仍未完成；全业务位置/owner 只读矩阵与 P0b 阶段验收记录见 `docs/GPU卡池业务位置与权限矩阵-2026-12-15.md`（不代表完整 P0/P0b）；
+- ASR/TTS 观测边界：ASR 只覆盖同步转写经网关 `queue_sched` 的队列与 hot；TTS 完整统一适配器（0.39.66，本地 sched/租约等待/load-preload active/async 任务/网关 targets+loading_total/Qwen 双路径去重，任意来源不可靠跳过不伪造 0）已实现但仅在本地功能分支提交、未 push 未部署；OCR/PADDLEOCR 队列与状态仍未覆盖，完整 P0/P0b 与生产部署仍未完成；全业务位置/owner 只读矩阵与 P0b 阶段验收记录见 `docs/GPU卡池业务位置与权限矩阵-2026-12-15.md`（不代表完整 P0/P0b）；
 - 安装、API 与实测见 `docs/ASR接入与实测-2026-12-09.md`；
 - 调度层级与各域规则见 `docs/调度模型总览-2026-12-11.md` 与 `docs/多域调度规则-2026-12-10.md`。
 
@@ -689,7 +689,7 @@ curl -H "X-Api-Key: ih-..." -X POST http://<IP>:5576/api/speak \
 | `GET /api/history` · `DELETE /api/history/{id}` · `POST /api/history/batch-delete` | 历史记录 |
 | `GET /api/version` | 版本号 |
 | `GET /api/cluster/status` | 管理员：中心租约/等待 + P0a 只读 `slots`/`shapes` 观测快照（0.39.60）+ 服务器页只读卡池看板数据来源（0.39.63，已push远端 feat/gpu-pool-p0-observability，未部署生产） |
-| `POST /api/cluster/heartbeat` · `POST /api/cluster/lease/heartbeat` | 域心跳：旧管理端（管理员鉴权，body `server_id`）与节点专用端（`X-Agent-Token` → sid，忽略 body sid）；P0a Task 2（0.39.61）+ Task 3 节点被动生产者（0.39.62 含 fix round 2，5s 目标节拍+单轮有界，仅可靠生产 IMG/VID，TTS 缺测留 P0b，已push远端 feat/gpu-pool-p0-observability，未部署生产）；P0b Task 1（0.39.64，ASR 仅只读观测覆盖：ASR 网关 `GET /api/queue` + 心跳 ASR 域，未部署）；P0b Task 2（0.39.65，P0a 加固：节点心跳 64 KiB 流式上限且先鉴权后解析、`/api/cluster/status` 新增只读 `server_time`、前端 stale 使用服务端时间校正、生产者按本机只读 shapes 过滤 IMG/VID，未部署） |
+| `POST /api/cluster/heartbeat` · `POST /api/cluster/lease/heartbeat` | 域心跳：旧管理端（管理员鉴权，body `server_id`）与节点专用端（`X-Agent-Token` → sid，忽略 body sid）；P0a Task 2（0.39.61）+ Task 3 节点被动生产者（0.39.62 含 fix round 2，5s 目标节拍+单轮有界，仅可靠生产 IMG/VID，TTS 缺测留 P0b，已push远端 feat/gpu-pool-p0-observability，未部署生产）；P0b Task 1（0.39.64，ASR 仅只读观测覆盖：ASR 网关 `GET /api/queue` + 心跳 ASR 域，未部署）；P0b Task 2（0.39.65，P0a 加固：节点心跳 64 KiB 流式上限且先鉴权后解析、`/api/cluster/status` 新增只读 `server_time`、前端 stale 使用服务端时间校正、生产者按本机只读 shapes 过滤 IMG/VID，未部署）；P0b 第二阶段 Task 1（0.39.66，TTS 完整统一观测适配器：租约等待/加载 active/async/网关 loading_total/Qwen 去重，OCR/PADDLEOCR 仍缺测；本地提交未 push 未部署） |
 | `GET /api/settings` · `POST /api/settings` | 后端/门控/锁频设置（持久化到 settings.json） |
 | `POST /api/stress36/start` · `POST /api/stress36/stop` · `GET /api/stress36/status` | 3.6 对话压测 |
 
@@ -706,7 +706,9 @@ curl -H "X-Api-Key: ih-..." -X POST http://<IP>:5576/api/speak \
 | 图像与 TTS 同时请求 | 按到达顺序 FIFO 排队，不共存 |
 | 空闲 | 不自动卸载 |
 
-> **P0b 阶段一当前部署状态（2026-12-15）**：0.39.65 已合并 `main`（提交 `65d2e22`）并部署 50/70/71；生产实测 ASR 心跳与 `server_time` 正常，心跳坏 token 大请求 401、有效 token 大请求 413，公开 8443/模型转发通过，drain 与临时 OCR 防火墙均已恢复。完整测试 412 passed、10 个既有失败，未触发真实 GPU 生成。TTS 完整统一适配器、OCR/PADDLEOCR 队列、完整 P0 验收与 P2A 权限修复仍未完成；回滚与验收见 NOTICE。
+> **P0b 阶段一当前部署状态（2026-12-15）**：0.39.65 已合并 `main`（提交 `65d2e22`）并部署 50/70/71；生产实测 ASR 心跳与 `server_time` 正常，心跳坏 token 大请求 401、有效 token 大请求 413，公开 8443/模型转发通过，drain 与临时 OCR 防火墙均已恢复。完整测试 412 passed、10 个既有失败，未触发真实 GPU 生成。TTS 完整统一适配器、OCR/PADDLEOCR 队列、完整 P0 验收与 P2A 权限修复仍未完成（TTS 适配器后续在 0.39.66 分支补齐，但 OCR/PADDLEOCR、完整 P0/P0b 与 P2A 仍未完成）；回滚与验收见 NOTICE。
+>
+> **GPU 卡池 P0b 第二阶段 Task 1（0.39.66，TTS 完整统一观测适配器，只读；本地提交分支 feat/gpu-pool-p0b-stage2，未 push、未部署生产）**：`_node_obs_tts_payload` 严格只读组合本地 `_sched` TTS targets、租约等待计数（仅 `_gw_post`/`api_tts_gw`/`/api/tts/load`/`_do_preload_tts` 真正等待时计入，快速路径不计；`_tts_generation`/batch 由本地 sched 覆盖不重复）、本地 qwen load/preload 加载 active（`extra_load_active`）、async `_tts_synth_jobs` queued 与 running-between-items（running item 由下层计数不双计）、gateway targets active/waiting 与 `loading_total`（`loading_extra=max(0, loading_total - gateway_active_total)` 入 queue_depth，不双计且不空闲假 0）；Qwen active 取本地与网关 `max` 去重，non-qwen gateway active 独立累加；`loaded_models` 合并本地 ready `qwen3-tts` 与 gateway hot；`lease_id/epoch` 只读 `_TTS_LEASE`、`gpu_usage={}`。本地 sched/网关快照不可达或结构/字段非法（bool/负/字符串/浮点/缺字段/非法 hot/loading）、lease 异常均整体跳过 TTS，不伪造 0；deadline 剩余 <=0 不请求网关；单域异常不影响 IMG/VID/ASR。只读不改 `_forward_target`/租约控制/TTL/`queue_sched`/模型与 TTS 准入/`agent.py`/Qwen 双准入，不调用任何控制函数。测试新增 `tests/test_tts_observation.py`（73 passed）；完整 pytest 485 passed、10 个既有失败（失败名单相对基线不增加）。**边界**：仅完成 TTS 观测；OCR/PADDLEOCR 队列/状态观测（Task 2）未完成，完整 P0/P0b、完整 P0 验收与 P2A 权限修复未完成；未 push、未部署 50/70/71，生产仍为 0.39.65。
 >
 > **P0a 当前部署状态（2026-12-15）**：0.39.63 已合并 `main`（代码提交 `080c55d`）并部署 50/70/71；生产实测 5 个 slots、18 个 shapes，70/71 的 IMG/VID 心跳正常，公开 8443/version 与模型转发通过，drain 和临时 OCR 防火墙均已恢复。完整测试为 358 passed、10 个既有失败，未触发真实 GPU 生成。回滚备份与部署窗口见 NOTICE；以下各 Task 的“未部署”文字保留其实施时历史状态。
 >
