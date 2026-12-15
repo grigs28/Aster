@@ -1,0 +1,206 @@
+# GPU 卡池 P0 只读事实源与观测实施计划
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** 在不改变任何路由、租约、域内队列或模型生命周期行为的前提下，展示全服务器 GPU 槽位、逐模型资源形状和租约差异，并建立节点被动心跳与只读看板。
+
+**Architecture:** 中心从现有服务器配置、Agent 缓存和租约账本构造独立影子视图；节点 BFF 通过每机 Agent token 上报现有可观测指标。观测只读、失败只标记 unknown/stale，不进入任何控制决策；看板扩展既有服务器页，不新增调度按钮。
+
+**Tech Stack:** Python 3.12、FastAPI/Starlette、SQLite/openGauss 兼容层、unittest/pytest、Node `vm`、systemd。
+
+**Spec:** `docs/GPU卡池多机调度方案-2026-12-14.md` 第十二节 P0；关联 `docs/调度模型总览-2026-12-11.md`、`docs/两级调度设计-2026-12-11.md`。
+
+## Global Constraints
+
+- 中心只管 `(server_id,gpu)`、域 GPU 配置和租约；不解析模型、不新增模型路由或任务执行队列。
+- 通用规则是同卡互斥、同机异卡可并行；P0 只展示目标视图，**不启用**同机异卡并行，也不删除现有同机 unload。
+- 冻结 `_forward_target`、`_cluster_acquire`、`_cluster_dispatch_waiters_locked`、`_cluster_sweep_loop`、`queue_sched`、`acquire_model`、`_tts_begin_request`、`_image_session` 的行为。
+- 不修改 `agent.py`，不提升 Agent 版本、不重新签名或重启 Agent；心跳生产者位于节点 BFF。
+- 不自动排除 GPU2/3 或改变 `reserved_gpus` 语义；P0 如实显示配置与账本差距。
+- 不修改业务结果路由、历史聚合、owner、请求 spool、中心放置等待或 TTL 回收。
+- 不提交既有无关修改：`docs/PaddleOCR-*`、`tts_multi/workers/qwen3_tts_proxy_worker.py`、`.sbot`。
+- 在干净工作树实施；Task 1 写测试前先运行 `python3 -m pytest -q` 并保存完整失败名单；每任务先记录新测试 RED，再最小实现 GREEN；完整测试失败集合与当次基线逐项比较，不能沿用历史“10 个失败”冒充新基线。
+- 每任务由独立 reviewer 审查，主线程处理后依次提交、push、部署、更新 NOTICE/方案/两级设计；版本依次为 0.39.60、0.39.61、0.39.62、0.39.63。
+- 部署顺序为 50 → 71 → 70（无节点文件的步骤只部署 50）；仅在本机确认无在途任务后重启，不能中止生产任务。记录哈希、健康和真实回滚文件。
+
+## Review Focus
+
+- 离线、reserved、released/expired、unknown 不能被展示成确定 free（Task 1 状态矩阵测试）。
+- 域形状必须逐模型保留原始 `gpus/workers/cards`，不能求并集后伪造成域需求（Task 1 多模型形状测试）。
+- 节点 token 只能写自己的 `server_id`，旧管理员心跳保持兼容（Task 2 鉴权测试）。
+- 采集失败、中心不可达或 401 不得伪造 0，也不得触发租约/模型动作（Task 3 被动性测试）。
+- 看板内容必须转义，且观测刷新不得调用 acquire/release/unload/drain（Task 4 UI 与主流程冻结测试）。
+
+---
+
+### Task 1: 全服务器只读槽位与资源形状快照
+
+**Files:**
+- Modify: `app.py:63-64,5352-5382,5512-5528,6336-6469,7037-7075`
+- Create: `tests/test_cluster_observability.py`
+- Modify: `README.md`、`NOTICE`、`docs/GPU卡池多机调度方案-2026-12-14.md`、`docs/两级调度设计-2026-12-11.md`、`docs/INDEX.md`
+
+**Interfaces:**
+- Consumes: `_servers_cfg()`、`_agent_status_get(sid)`、`_cluster_leases`、`_cluster_waiters`、`_cluster_status`、`_cluster_managed(server_id)`。
+- Produces: `_cluster_domain_shapes(server: dict) -> list[dict]`，逐模型返回 `domain/enabled/managed/source/models`，不合并卡集。
+- Produces: `_cluster_slot_view(server_id: str, agent_status: dict, leases: list[dict]) -> list[dict]`，每槽含 `server_id/gpu/state/holder/lease_id/health`。
+- Produces: `_cluster_observation_snapshot() -> dict`，返回 `slots/shapes/leases/waiting/domains`；`GET /api/cluster/status` 向后兼容增加 `slots/shapes`，原字段不变。
+
+- [ ] **Step 1: 写失败测试**
+
+在 `tests/test_cluster_observability.py` 使用独立临时 SQLite、隔离 PG 环境和集群内存态。覆盖：无租约的已配置服务器出现；跨服同号 GPU 不串 holder；active/released 租约显示正确；离线为 unknown；reserved 不为 free；多模型卡集不求并集；无 token/hash 泄漏；构造快照不调用 acquire/release/grant 或写 settings。
+
+- [ ] **Step 2: 验证 RED**
+
+Run: `python3 -m pytest -q tests/test_cluster_observability.py`
+Expected: 因缺少 `slots/shapes` 或新函数而失败；保护用例保持通过。
+
+- [ ] **Step 3: 最小实现**
+
+在锁内复制租约、waiter、心跳快照，锁外读取 Agent 缓存并构造视图。离线槽位显示 unknown，reserved 独立显示；不硬编码排除 GPU2/3，不修改租约或配置。扩展现有 `/api/cluster/status`，不新增第二套租约计算。
+
+- [ ] **Step 4: 验证 GREEN 与冻结行为**
+
+Run: `python3 -m pytest -q tests/test_cluster_observability.py tests/test_cluster_leases.py tests/test_cluster_config_center.py tests/test_domain_routing.py tests/test_queue_sched.py`
+Expected: 全部通过；`_forward_target` 和租约行为测试无变化。
+
+Run: `python3 -m pytest -q`
+Expected: 新测试通过，失败集合相对当次基线不增加。
+
+- [ ] **Step 5: 版本、文档、独立审查**
+
+版本改为 0.39.60，README badge 同步；NOTICE 和方案记录实际字段、已知 unknown 边界及“只读不参与控制”。独立 reviewer 检查秘密泄漏、锁内网络、状态误报和冻结区 diff。
+
+- [ ] **Step 6: 提交、push、部署 50**
+
+仅暂存本任务文件，提交 `feat: 增加GPU卡池只读观测快照（0.39.60）` 并附 Claude Code attribution。push 后备份 50 `/opt/Aster/app.py`，在无在途任务时重启 `imagehub-center.service`；验证版本、active、`/api/cluster/status` 原字段和新增快照，记录回滚文件。
+
+---
+
+### Task 2: 节点心跳专用鉴权入口
+
+**Files:**
+- Modify: `app.py:63-64,6785-6826,7445` 附近
+- Create: `tests/test_cluster_heartbeat.py`
+- Modify: `README.md`、`NOTICE`、`docs/GPU卡池多机调度方案-2026-12-14.md`、`docs/两级调度设计-2026-12-11.md`、`docs/INDEX.md`
+
+**Interfaces:**
+- Consumes: `_node_lease_auth(request) -> server_id`、现有 `api_cluster_heartbeat(req, request)` 管理端语义。
+- Produces: `_cluster_heartbeat_put(server_id: str, req: dict) -> dict`，统一校验并写内存/现有 `cluster_status` 表。
+- Produces: `POST /api/cluster/lease/heartbeat`，由 `api_cluster_lease_heartbeat(req: dict, request: Request)` 处理；sid 只来自 token，忽略 body 自报 sid。
+
+- [ ] **Step 1: 写失败测试**
+
+覆盖旧管理员端点的有效请求兼容；节点 token 写自身 sid；伪造其它 sid 无效；错误/缺失/禁用 token 为 401；非法 domain、负数/布尔计数和错误负载为明确 4xx；数据库失败语义与旧端点一致；重启后数据库旧心跳不冒充新鲜内存状态。
+
+- [ ] **Step 2: 验证 RED**
+
+Run: `python3 -m pytest -q tests/test_cluster_heartbeat.py`
+Expected: 节点别名不存在或尚未使用 token 绑定 sid，相关用例失败。
+
+- [ ] **Step 3: 最小实现**
+
+提取共用 `_cluster_heartbeat_put`，保留管理端鉴权；新增节点别名并复用 `_node_lease_auth`。不改变 acquire/release/renew，不从心跳推导 slot 控制状态，不把 DB 历史恢复为实时状态。
+
+- [ ] **Step 4: 验证 GREEN 与回归**
+
+Run: `python3 -m pytest -q tests/test_cluster_heartbeat.py tests/test_cluster_observability.py tests/test_cluster_leases.py tests/test_cluster_config_node.py tests/test_cluster_config_center.py`
+Expected: 全部通过。
+
+Run: `python3 -m pytest -q`
+Expected: 失败集合不增加。
+
+- [ ] **Step 5: 版本、文档、独立审查**
+
+版本改为 0.39.61；记录两个入口的鉴权差异和 payload 契约。reviewer 重点检查 token→sid 绑定、旧管理端兼容、输入类型和错误路径不泄漏秘密。
+
+- [ ] **Step 6: 提交、push、部署 50**
+
+提交 `feat: 增加节点心跳专用鉴权入口（0.39.61）`，push 后部署 50；先验证新端点可用，再进入节点生产者任务。记录健康、鉴权探测与回滚文件。
+
+---
+
+### Task 3: 节点 BFF 被动心跳生产者
+
+**Files:**
+- Modify: `app.py:63-64,8604,9024-9060,9438-9465` 附近
+- Modify: `tests/test_cluster_heartbeat.py`
+- Modify: `README.md`、`NOTICE`、`docs/GPU卡池多机调度方案-2026-12-14.md`、`docs/两级调度设计-2026-12-11.md`、`docs/INDEX.md`
+
+**Interfaces:**
+- Consumes: Task 2 节点端点；`_node_center_creds()`、`_center_lease_post()`；现有 IMG/VID 调度快照与 TTS 网关快照。
+- Produces: `_node_domain_observation() -> list[dict]`，仅返回有可靠来源的域观测。
+- Produces: `_cluster_heartbeat_loop() -> None`，每 5 秒被动上报；`_cluster_heartbeat_start() -> None` 仅在 `APP_ROLE=node` 启动。
+
+- [ ] **Step 1: 写失败测试**
+
+用 fake 网络与快照覆盖：仅 node 启动；路径为 `/api/cluster/lease/heartbeat` 且使用既有 HTTPS/CA 客户端；IMG/VID/TTS 的 active/waiting/loaded 映射；采集异常跳过该域而非报 0；ASR/OCR/PADDLEOCR 无可靠字段时保持缺测/unknown；401、超时、中心重启不调用 acquire/release/renew/unload，不清队列或停模型。
+
+- [ ] **Step 2: 验证 RED**
+
+Run: `python3 -m pytest -q tests/test_cluster_heartbeat.py -k 'producer or observation or passive'`
+Expected: 生产者函数不存在或未启动，相关用例失败。
+
+- [ ] **Step 3: 最小实现**
+
+实现独立被动线程，复用既有中心凭据与禁止重定向的客户端。首版只上报有可靠来源的指标；缺测域不伪造 0。线程异常仅限频日志并等待下轮，不改变租约、路由、模型或队列。
+
+- [ ] **Step 4: 验证 GREEN 与完整回归**
+
+Run: `python3 -m pytest -q tests/test_cluster_heartbeat.py tests/test_cluster_observability.py tests/test_cluster_leases.py tests/test_cluster_config_node.py tests/test_domain_routing.py tests/test_queue_sched.py`
+Expected: 全部通过。
+
+Run: `python3 -m pytest -q`
+Expected: 失败集合不增加。
+
+- [ ] **Step 5: 版本、文档、独立审查**
+
+版本改为 0.39.62；文档明确本任务实际覆盖的域和仍缺测的域，不能写“全域心跳完成”。reviewer 检查线程生命周期、异常被动性、零值真实性和部署顺序。
+
+- [ ] **Step 6: 提交、push、依次部署 71、70**
+
+提交 `feat: 增加节点被动域心跳（0.39.62）` 并 push。50 已具备兼容端点；分别在 71、70 无在途任务时备份 `/opt/vLLM/imagehub/app.py` 并重启 `imagehub.service`。验证心跳只写自身 sid、失败不影响业务；若某机有在途任务则暂缓该机并如实记录，不强行重启。
+
+---
+
+### Task 4: 服务器页只读卡池看板与 P0 总验收
+
+**Files:**
+- Modify: `app.py:63-64`
+- Modify: `index.html:2291,2408,5664-5675` 附近
+- Modify: `tests/test_cluster_observability.py`
+- Create: `tests/test_cluster_pool_ui.py`
+- Modify: `README.md`、`NOTICE`、`docs/GPU卡池多机调度方案-2026-12-14.md`、`docs/两级调度设计-2026-12-11.md`、`docs/INDEX.md`
+
+**Interfaces:**
+- Consumes: 既有 `/api/cluster/status` 及 Task 1 `slots/shapes`、Task 3 `domains`。
+- Produces: 服务器页只读 `free/held/reserved/unknown/stale` 与逐模型形状展示；不新增写操作。
+
+- [ ] **Step 1: 写失败 UI 测试**
+
+沿用 Node `vm` 执行真实前端函数。覆盖四种槽位状态、stale、逐模型卡集、HTML 转义、空快照和无心跳；断言渲染不调用 acquire/release/unload/drain 或修改路由。
+
+- [ ] **Step 2: 验证 RED**
+
+Run: `python3 -m pytest -q tests/test_cluster_pool_ui.py`
+Expected: 旧前端缺少槽位/形状渲染，相关用例失败。
+
+- [ ] **Step 3: 最小实现**
+
+扩展现有服务器/集群状态区域，不新增页面和控制按钮。无数据显示 unknown，旧心跳显示 stale；所有服务端字符串按现有安全转义方式处理。
+
+- [ ] **Step 4: 验证 GREEN 与 P0 行为基线**
+
+Run: `python3 -m pytest -q tests/test_cluster_pool_ui.py tests/test_cluster_observability.py tests/test_cluster_heartbeat.py tests/test_cluster_leases.py tests/test_domain_routing.py tests/test_server_drain_ui.py tests/test_queue_sched.py`
+Expected: 全部通过。
+
+Run: `python3 -m pytest -q`
+Expected: 失败集合不增加；保存失败名称对比。
+
+- [ ] **Step 5: 版本、文档、整分支独立审查**
+
+版本改为 0.39.63；NOTICE/方案记录 P0 实际覆盖、缺测域、测试与部署结果。独立 reviewer 做整分支审查，确认新增观测从未进入路由、租约、TTL、队列或模型控制路径。
+
+- [ ] **Step 6: 提交、push、部署 50 与生产验收**
+
+提交 `feat: 增加只读GPU卡池看板（0.39.63）` 并 push。50 无在途任务时部署 `app.py/index.html`，核对文件哈希、版本、active、错误日志、槽位/形状/stale 展示和原租约字段。无需主动触发 GPU 生成；记录真实备份、验收结果及未完成边界。
