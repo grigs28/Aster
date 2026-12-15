@@ -733,7 +733,7 @@ curl -H "X-Api-Key: ih-..." -X POST http://<IP>:5576/api/speak \
 | 图像与 TTS 同时请求 | 按到达顺序 FIFO 排队，不共存 |
 | 空闲 | 不自动卸载 |
 
-> **P0b 租约历史清理（2026-12-15，0.39.69，本地实现，待 push/部署）**：新增每日 released 历史清理，保留每服务器最大 epoch；active 与未知时间行不删；不改活动租约、内存观测或模型行为。默认保留 7 天，`IMAGEHUB_CLUSTER_HISTORY_TTL_S` 可覆盖（最小 3600s）。
+> **P0b 租约历史清理（2026-12-15，0.39.69，已合并 main `7a66235` 并部署 50/70/71）**：新增每日 released 历史清理，保留每服务器最大 epoch；active 与未知时间行不删；不改活动租约、内存观测或模型行为。默认保留 7 天，`IMAGEHUB_CLUSTER_HISTORY_TTL_S` 可覆盖（最小 3600s）。生产 CLI 三次空闲采样与恢复验收通过，完整 pytest 646 passed、10 个既有失败。
 
 > **部署空闲闸门当前状态（2026-12-15，0.39.68）**：已合并 `main`（`691f65a`）并部署 50/70/71。生产使用 CLI engage/verify/release：三次连续空闲采样通过，50→71→70 滚动重启后版本一致；release 恢复 drain 并移除 OCR 临时规则，恢复后未 drain 状态的 verify 正确非零。中心+CLI 85 passed，完整 pytest 641 passed、10 个既有失败；回滚备份与哈希见 NOTICE。
 
