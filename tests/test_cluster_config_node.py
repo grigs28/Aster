@@ -65,6 +65,32 @@ class ClusterConfigNodeTests(unittest.TestCase):
         with open(imagehub.CLUSTER_CONFIG_CACHE, encoding="utf-8") as f:
             self.assertEqual(json.load(f)["applied"]["revision"], 2)
 
+    def test_apply_img_preserves_unmanaged_k6_and_h3v(self):
+        imagehub._settings["img_models"] = {
+            "qwen": {"gpus": [0], "workers": 1},
+            "k6": {"gpus": [0], "workers": 1},
+            "h3v": {"gpus": [0], "workers": 1},
+        }
+        d = _snap(2, domains={"IMG": {"enabled": True, "models": {
+            "qwen": {"gpus": [0], "workers": 2}}}})
+        self.assertEqual(imagehub._cluster_cfg_apply(d), "applied")
+        self.assertEqual(imagehub._settings["img_models"]["k6"],
+                         {"gpus": [0], "workers": 1})
+        self.assertEqual(imagehub._settings["img_models"]["h3v"],
+                         {"gpus": [0], "workers": 1})
+
+    def test_apply_vid_empty_models_clears_k6_and_vid_models(self):
+        imagehub._settings["img_models"] = {
+            "qwen": {"gpus": [0], "workers": 1},
+            "k6": {"gpus": [0], "workers": 1},
+            "h3v": {"gpus": [0], "workers": 1},
+            "h3ray": {"gpus": [0, 1], "workers": 1},
+        }
+        d = _snap(2, domains={"VID": {"enabled": True, "models": {}}})
+        self.assertEqual(imagehub._cluster_cfg_apply(d), "applied")
+        self.assertEqual(imagehub._settings["img_models"], {
+            "qwen": {"gpus": [0], "workers": 1}})
+
     def test_same_revision_unchanged(self):
         d = _snap(2, domains={"IMG": {"enabled": True, "models": {
             "qwen": {"gpus": [0], "workers": 1}}}})

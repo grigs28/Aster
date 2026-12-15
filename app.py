@@ -65,7 +65,7 @@ except ImportError:
     # 中心 50 不部署节点 TTS 包；节点缺失该能力时停止路径必须失败关闭。
     safe_kill = None
 
-APP_VERSION = "0.39.77"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.39.78"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-15"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -11513,11 +11513,11 @@ def _cluster_cfg_apply(data):
             if "IMG" in cleaned or "VID" in cleaned:
                 img = dict(_settings.get("img_models") or {})
                 if "IMG" in cleaned:
-                    for m in [x for x in img if x not in ("h3v", "h3ray")]:
+                    for m in _CLUSTER_MODEL_DOMAINS["IMG"]:
                         img.pop(m, None)
                     img.update(cleaned["IMG"]["models"])
                 if "VID" in cleaned:
-                    for m in ("h3v", "h3ray"):
+                    for m in _CLUSTER_MODEL_DOMAINS["VID"]:
                         img.pop(m, None)
                     img.update(cleaned["VID"]["models"])
                 _settings["img_models"] = img

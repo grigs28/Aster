@@ -34,11 +34,11 @@
 
 **Interfaces:** `_cluster_cfg_apply(data)` 保持现有返回 `applied/unchanged`；`_CLUSTER_MODEL_DOMAINS["VID"]=("h3v","h3ray","k6")` 为 VID 清理集合。
 
-- [ ] 写 RED：已有 k6+h3v+qwen 时，仅应用 IMG 不得删除 k6/h3v；仅应用 VID `models:{}` 必须删除 k6/h3v/h3ray 且保留 qwen。
-- [ ] 运行 `python -m pytest tests/test_cluster_config_node.py -k 'k6' -q`，确认旧实现分别误删/漏删。
-- [ ] 最小修改 `_cluster_cfg_apply`：IMG 只清理 `_CLUSTER_MODEL_DOMAINS["IMG"]` 中的旧键，VID 清理其完整集合；未知/其它域键不误删。
-- [ ] 重跑 RED 与整个 `test_cluster_config_node.py`，确认通过。
-- [ ] 独立审查后提交 Task 1，不带无关改动。
+- [x] 写 RED：已有 k6+h3v+qwen 时，仅应用 IMG 不得删除 k6/h3v；仅应用 VID `models:{}` 必须删除 k6/h3v/h3ray 且保留 qwen。
+- [x] 运行 `python -m pytest tests/test_cluster_config_node.py -k 'k6' -q`，确认旧实现分别误删/漏删。实测 2 failed（KeyError/k6 残留）。
+- [x] 最小修改 `_cluster_cfg_apply`：IMG 只清理 `_CLUSTER_MODEL_DOMAINS["IMG"]` 中的旧键，VID 清理其完整集合；未知/其它域键不误删。
+- [x] 重跑 RED 与整个 `test_cluster_config_node.py`，确认通过。实测 2 passed、整文件 18 passed；主会话复验相同。
+- [x] 独立审查后提交 Task 1，不带无关改动。原审核 agent 明确 Approved。
 
 ### Task 2: 按域生效状态、重试持久化与写前回滚点
 

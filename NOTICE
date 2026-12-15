@@ -1,5 +1,8 @@
 ImageHub
 
+2026-12-16  v0.39.78 配置下拉审核修复 Task 1（已审查 Approved，未部署）：
+- k6 明确归入 VID：仅应用 IMG 不再误删未托管 k6/h3v；VID `models:{}` 可完整清除 h3v/h3ray/k6 且保留 IMG。修复 `_cluster_cfg_apply` 的域清理集合，不改接口或 pending 行为。
+- 新增 IMG 保留 VID/k6、VID 空表清理两个回归；实测 RED 2 failed→GREEN 2 passed，目标文件 18 passed；原审核 agent Approved。其它 Task 与完整部署仍在进行。
 2026-12-16  P0b Task 4 生产非零对账阶段证据（五份证据审查 Approved；Task 4/完整 P0b 仍未通过）：
 - 70 IMG/VID/TTS/ASR 与 71 TTS 均取得真实 active+queued、loaded 与 oldest_wait 样本，业务请求全部成功，结束后 active/queue/oldest 归零；71 VID enabled=false，按未启用域排除。
 - 71 IMG enabled=true 但 models={} 且无已声明且证实 ready 的模型，保留阻断；OCR/PADDLEOCR 仍缺 MinerU/UI 任务级只读契约，不制造假样本、不修改外部程序。详情见验收记录第九节。
