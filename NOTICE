@@ -1,6 +1,9 @@
 ImageHub
 
-2026-12-15  v0.39.75 P1 同域扩容写库原子性（本地实现，待部署）：
+2026-12-15  v0.39.75 P1 同域扩容写库原子性（已部署 50/70/71）：
+- main 代码提交 `566441c`；三机 app.py SHA-256 均为 `57fc5dcc644dae91d55cca4ce03cf98d2631c0454650387d8286914436462826`。
+- 回滚备份：50 `/opt/Aster/app.py.bak-20261215-0.39.72-before-566441c`；70/71 `/opt/vLLM/imagehub/app.py.bak-20261215-0.39.72-before-566441c`。
+- 团队独立复核通过；部署前后 CLI 均连续三次空闲采样，50→71→70 重启，release 与临时 OCR 规则清理通过；恢复后公开 version=0.39.75。
 - `_cluster_acquire()` 同域扩容改为构造 updated 副本，`_cluster_write_lease(updated)` 成功后才发布 `gpus/workers/mem_budget_mb/expires_at`；写库失败不再改变旧租约或延长 TTL。
 - 新增 `test_expand_write_failure_preserves_original_lease`，已复现旧行为并 RED→GREEN；相关 143 passed，完整 pytest 672 passed、10 个既有失败，未增加。
 - 0.39.73/0.39.74 的 TTS 释放中间实现经团队审查未通过，已从 main revert 且从未部署；恢复后的旧释放风险是已知待办，将在重新设计的 v2 中处理，不视为本项已解决。
