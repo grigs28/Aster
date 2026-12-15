@@ -1,5 +1,7 @@
 # GPU 卡池 P0a 基础只读事实源与观测实施计划
 
+> **2026-12-15 部署补充**：四个任务及最终 fix wave 均已完成、审查并推送；`main` 已快进至代码提交 `080c55d`，50/70/71 已部署 0.39.63。生产验收、一次性部署窗口、回滚文件和完整测试结果见 NOTICE。下文各 Step 的“暂不部署”为实施期间历史约束；P0b 与后续生产部署仍需完整可靠 idle gate。
+
 > **当前状态（2026-12-15 最终）**：本分支已push远端 `feat/gpu-pool-p0-observability`，未部署生产；Task 1–4 与最终审查 fix wave 已完成，版本保持 0.39.63。计划中的“暂不部署/不部署生产”均指不部署 50/70/71，不代表未 push。
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
