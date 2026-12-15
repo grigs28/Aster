@@ -3,7 +3,7 @@
 > Aster：中心调度 + 多机 Agent + IMG/VID/TTS/ASR/OCR/PADDLEOCR 各域的统一内容平台（原 ImageHub）；域数量不固定。
 > 支持两条执行后端：**直连 diffusers 服务**（推荐）或 **ComfyUI**；ImageHub 负责后端切换、模型驻留调度、并发排队、历史记录与鉴权。
 
-![version](https://img.shields.io/badge/version-0.39.59-blue)
+![version](https://img.shields.io/badge/version-0.39.60-blue)
 
 ## 访问入口（2026-12-11 起）
 
@@ -687,6 +687,7 @@ curl -H "X-Api-Key: ih-..." -X POST http://<IP>:5576/api/speak \
 | `GET /api/power` · `POST /api/power` | GPU 功耗查询/设置 |
 | `GET /api/history` · `DELETE /api/history/{id}` · `POST /api/history/batch-delete` | 历史记录 |
 | `GET /api/version` | 版本号 |
+| `GET /api/cluster/status` | 管理员：中心租约/等待 + P0a 只读 `slots`/`shapes` 观测快照（0.39.60，暂未部署） |
 | `GET /api/settings` · `POST /api/settings` | 后端/门控/锁频设置（持久化到 settings.json） |
 | `POST /api/stress36/start` · `POST /api/stress36/stop` · `GET /api/stress36/status` | 3.6 对话压测 |
 
@@ -702,6 +703,8 @@ curl -H "X-Api-Key: ih-..." -X POST http://<IP>:5576/api/speak \
 | TTS 请求时图像已加载 | 停直连服务 / ComfyUI 后再加载 TTS |
 | 图像与 TTS 同时请求 | 按到达顺序 FIFO 排队，不共存 |
 | 空闲 | 不自动卸载 |
+
+> **GPU 卡池 P0a 只读观测（0.39.60，仅代码提交/测试，未部署生产）**：`GET /api/cluster/status` 向后兼容增加 `slots`（每槽 `server_id/gpu/state/holder/lease_id/health`，另有 `reserved`）与 `shapes`（逐域逐模型保留原始 `gpus/workers/cards`，不求并集）；离线/未知槽位显示 `unknown`，`reserved` 独立显示且不显示空闲，已释放/过期租约槽位保守显示 `unknown` 而非确定 `free`。快照只读，不调用 acquire/release/grant、不写 settings，不进入路由/租约/队列/模型控制；仅覆盖 P0a 基础观测，不代表完整 P0/P0b，缺测域与心跳仍保持 unknown。前端看板与节点心跳生产者为后续任务。
 
 ---
 

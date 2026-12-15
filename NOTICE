@@ -1,5 +1,13 @@
 ImageHub
 
+2026-12-15  v0.39.60 GPU 卡池 P0a（Task 1）全服务器只读槽位与资源形状快照（仅提交/测试，暂未部署生产）：
+- 新增只读观测函数：`_cluster_domain_shapes(server)` 逐域逐模型返回 `domain/enabled/managed/source/models`（`source` 为 `server`/`local`），保留每个模型原始 `gpus/workers/cards/concurrency/workers_map/instances/lora_reserve_base` 深拷贝，不合并卡集、不解析模型；`_cluster_slot_view(server_id, agent_status, leases)` 每槽返回 `server_id/gpu/state/holder/lease_id/health`（另含 `reserved` 布尔），跨服务器同号 GPU 按 `server_id` 隔离；`_cluster_observation_snapshot()` 返回 `slots/shapes/leases/waiting/domains`，`waiting` 仅复制现有 `_cluster_waiters`（P0/P1/扩容租约 waiter，不含 P2C HTTP 放置 waiter，也不代表全域任务队列）。
+- `GET /api/cluster/status` 向后兼容增加 `slots`/`shapes`，原 `ok/servers/domains` 字段口径不变（`servers` 仍只含 local、账本中任意状态租约的 server_id 与租约 waiter server_id；`domains` 复制现有 `_cluster_status` 心跳）。在 `_cluster_cv` 锁内只复制租约、waiter、心跳快照，锁外读取 Agent 缓存并构造视图；不新增第二套租约账本/控制路径。
+- 状态与已知 unknown 边界：`state` 为 `free/held/reserved/unknown`，`health` 为 `ok/offline/unknown`；无租约的已配置服务器仍出现在 `slots`/`shapes`；离线或缺少状态/GPU 上报的槽位显示 `unknown`，不显示 `free`；`reserved_gpus` 独立显示为 `reserved` 且不显示 `free`；已释放租约清空 holder/lease_id，但槽位保守显示 `unknown`，过期 active 租约保留 holder/lease_id 且显示 `unknown`，均不显示为确定空闲；不硬编码排除 GPU2/3、不改变 `reserved_gpus` 语义。缺测域（当前无可靠节点心跳生产者的域）与 P0b 全域队列/业务位置/owner 矩阵仍保持 unknown/未覆盖，本版本仅 P0a 基础观测，不得视为完整 P0。
+- 只读不参与控制：快照不调用 acquire/release/grant/write_lease/dispatch/sweep 或 `_save_settings`/`_save_servers`，不修改租约、waiter、settings、路由、队列或模型生命周期；`_forward_target`、`_cluster_acquire`、`_cluster_dispatch_waiters_locked`、`_cluster_sweep_loop`、`queue_sched`、`acquire_model`、`_tts_begin_request`、`_image_session` 行为冻结不变；响应仅白名单字段，不泄漏 Agent token/hash。
+- 测试：新增 `tests/test_cluster_observability.py`（独立临时 SQLite、隔离 PG 环境与集群内存态），RED 阶段 1 个保护用例通过、10 个新用例因缺少函数/字段失败；实现后本文件 12 项通过；聚焦回归 78 项通过；完整 pytest 失败集合与 Task 1 前基线一致（不增加）。
+- 未部署：本任务只提交代码/文档/测试，不 push、不部署 50、不备份/重启 `imagehub-center.service`、不做生产验收；实际部署须等待独立“完整统一 idle gate”前置计划完成并获批准后另行执行。前端只读看板、节点心跳鉴权入口与生产者属后续任务。
+
 2026-12-15  文档：GPU 卡池实施前契约预检（仅文档，不改业务代码、不改 APP_VERSION、不操作生产、不 push）：
 - 明确 P0/P1 现行中心静态转发、域提出初始 GPU 需求并 acquire、中心授予；P2C 中心唯一选择 server 和初始卡组、管理放置等待、create/reuse lease 后携带 lease_id/epoch 转发，节点初始只能 adopt(carried_lease) 不得再次 acquire；中心不做模型/执行/worker 调度；修正各文档未限定的申请/使用/翻译 acquire 通用句，OCR/PADDLEOCR 未来目标只保留 P2C 单一路径；
 - P2C 初始 shape mismatch 定义为未接单交接失败（不是扩容），任何阶段都不得补救成扩容；P0/P1 真实扩容沿用现有同域 acquire/补租协议（逻辑扩容，不声称存在独立 amend 端点），P2C 真实扩容才新增显式基于 lease_id/epoch 的 amend，两者均并集保留旧卡、整组授予；请求状态成功路径单向 CENTER_PLACEMENT_WAITING→CENTER_DISPATCHING→DOMAIN_OWNED，仅节点明确未接单且未执行的拒绝允许 CENTER_DISPATCHING→CENTER_PLACEMENT_WAITING（结束旧尝试、创建新尝试），DOMAIN_OWNED 绝不回退；中心等待时节点无任务，节点采用租约并完成入域队列后才确认接单，接单后中心不得重新放置；

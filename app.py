@@ -60,8 +60,8 @@ from starlette.concurrency import run_in_threadpool
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.39.59"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
-APP_BUILD = "2026-12-13"
+APP_VERSION = "0.39.60"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_BUILD = "2026-12-15"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
 logger = logging.getLogger("imagehub")
@@ -6467,6 +6467,371 @@ def _cluster_free_gpus(server_id, need=None):
     return sorted(free)
 
 
+# ---- P0a 只读观测：槽位 / 域资源形状快照（不参与任何控制决策） ----
+# 仅从现有配置、Agent 缓存与租约账本构造独立影子视图；不调用 acquire/
+# release/grant，不写租约或 settings，不修改调度/路由/模型生命周期。
+_CLUSTER_SHAPE_MODEL_KEYS = (
+    "gpus", "workers", "cards", "concurrency", "workers_map",
+    "instances", "lora_reserve_base",
+)
+
+
+def _cluster_as_int(value, default=0):
+    if isinstance(value, bool):
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _cluster_as_float(value, default=0.0):
+    if isinstance(value, bool):
+        return default
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _cluster_gpu_int_list(raw):
+    """把 GPU 列表/gpus 字段归一化为去重升序整数列表（失败项忽略）。"""
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except Exception:
+            raw = []
+    if not isinstance(raw, (list, tuple, set)):
+        return []
+    out = []
+    for item in raw:
+        if isinstance(item, dict):
+            item = item.get("index")
+        if isinstance(item, bool):
+            continue
+        try:
+            g = int(item)
+        except (TypeError, ValueError):
+            continue
+        if g not in out:
+            out.append(g)
+    out.sort()
+    return out
+
+
+def _cluster_copy_shape_models(raw):
+    """逐模型复制资源形状字段；白名单字段，保留原始 gpus/workers/cards。"""
+    if not isinstance(raw, dict):
+        return {}
+    out = {}
+    for model, cfg in raw.items():
+        if not isinstance(cfg, dict):
+            continue
+        item = {}
+        for key in _CLUSTER_SHAPE_MODEL_KEYS:
+            if key not in cfg:
+                continue
+            val = cfg[key]
+            if key == "gpus" and isinstance(val, (list, tuple)):
+                item[key] = list(val)
+            else:
+                item[key] = copy.deepcopy(val)
+        out[str(model)] = item
+    return out
+
+
+def _cluster_domain_shapes(server):
+    """按域逐模型返回资源形状：不合并各模型卡集，不解析/调度模型。"""
+    server = server if isinstance(server, dict) else {}
+    sid = str(server.get("id") or "")
+    source = "local" if sid == "local" else "server"
+    domains = server.get("domains")
+    if not isinstance(domains, dict):
+        return []
+    out = []
+    for dom, cfg in domains.items():
+        if not isinstance(cfg, dict):
+            continue
+        out.append({
+            "server_id": sid,
+            "domain": str(dom),
+            "enabled": bool(cfg.get("enabled")),
+            "managed": bool(cfg.get("managed")),
+            "source": source,
+            "models": _cluster_copy_shape_models(cfg.get("models")),
+        })
+    return out
+
+
+def _cluster_local_server_cfg():
+    """把本机 settings 整理成与远端 server 同构的只读形状来源。"""
+    img_models = _settings.get("img_models")
+    img_models = img_models if isinstance(img_models, dict) else {}
+    tts_models = _settings.get("tts_models")
+    tts_models = tts_models if isinstance(tts_models, dict) else {}
+    asr_models = _settings.get("asr_models")
+    asr_models = asr_models if isinstance(asr_models, dict) else {}
+
+    def _subset(src, domain):
+        allowed = _CLUSTER_MODEL_DOMAINS.get(domain, ())
+        return {m: cfg for m, cfg in src.items() if m in allowed}
+
+    return {
+        "id": "local",
+        "reserved_gpus": list(_settings.get("reserved_gpus") or []),
+        "domains": {
+            "IMG": {"enabled": _local_domain_on("IMG"), "managed": True,
+                    "models": _subset(img_models, "IMG")},
+            "VID": {"enabled": _local_domain_on("VID"), "managed": True,
+                    "models": _subset(img_models, "VID")},
+            "TTS": {"enabled": _local_domain_on("TTS"), "managed": True,
+                    "models": copy.deepcopy(tts_models)},
+            "ASR": {"enabled": _local_domain_on("ASR"), "managed": True,
+                    "models": copy.deepcopy(asr_models)},
+        },
+    }
+
+
+def _cluster_slot_view(server_id, agent_status, leases):
+    """构造单服务器只读槽位视图；跨服同号 GPU 按 server_id 隔离。
+
+    state: free / held / reserved / unknown；health: ok / offline / unknown。
+    离线、reserved、过期或已释放租约涉及的槽位都不展示为确定 free。
+    """
+    sid = str(server_id or "")
+    status = agent_status if isinstance(agent_status, dict) else {}
+    online = bool(status.get("online"))
+    has_status = bool(status)
+    live = _cluster_gpu_int_list(status.get("gpus") or [])
+    live_set = set(live)
+
+    srv = None if sid == "local" else _server_cfg_by_id(sid)
+    if sid == "local":
+        reserved_raw = _settings.get("reserved_gpus") or []
+        cached_raw = []
+    else:
+        reserved_raw = (srv or {}).get("reserved_gpus") or []
+        cached_raw = list((srv or {}).get("gpus_cached") or [])
+        mgc = (srv or {}).get("managed_gpus_cached")
+        if isinstance(mgc, list):
+            cached_raw.extend(mgc)
+    reserved = set(_cluster_gpu_int_list(reserved_raw))
+
+    rel_leases = []
+    for l in (leases or []):
+        if not isinstance(l, dict):
+            continue
+        if str(l.get("server_id") or "") != sid:
+            continue
+        rel_leases.append({
+            "lease_id": str(l.get("lease_id") or ""),
+            "domain": str(l.get("domain") or ""),
+            "gpus": set(_cluster_gpu_int_list(l.get("gpus"))),
+            "state": str(l.get("state") or ""),
+            "expires_at": _cluster_as_float(l.get("expires_at"), 0.0),
+        })
+
+    indices = set()
+    if online:
+        indices.update(live)
+    else:
+        indices.update(_cluster_gpu_int_list(cached_raw))
+    indices.update(reserved)
+    for l in rel_leases:
+        indices.update(l["gpus"])
+
+    now = time.time()
+    active_by_gpu = {}
+    nonactive_gpus = set()
+    expired_gpus = set()
+    for l in rel_leases:
+        expired = (l["state"] == "active"
+                   and l["expires_at"] > 0
+                   and l["expires_at"] <= now)
+        if l["state"] == "active":
+            for g in l["gpus"]:
+                active_by_gpu.setdefault(g, []).append(l)
+                if expired:
+                    expired_gpus.add(g)
+        else:
+            nonactive_gpus.update(l["gpus"])
+
+    slots = []
+    for gpu in sorted(indices):
+        active = sorted(active_by_gpu.get(gpu, []),
+                        key=lambda x: (x["lease_id"], x["domain"]))
+        lease = active[0] if active else None
+        is_reserved = gpu in reserved
+        if online:
+            health = "ok" if gpu in live_set else "unknown"
+        elif has_status:
+            health = "offline"
+        else:
+            health = "unknown"
+        holder = None
+        lease_id = None
+        if lease is not None:
+            holder = lease["domain"] or None
+            lease_id = lease["lease_id"] or None
+        if is_reserved:
+            state = "reserved"
+        elif lease is not None and gpu not in expired_gpus:
+            state = "held"
+        elif lease is not None and gpu in expired_gpus:
+            state = "unknown"
+        elif gpu in nonactive_gpus:
+            state = "unknown"
+        elif not online:
+            state = "unknown"
+        elif gpu not in live_set:
+            state = "unknown"
+        else:
+            state = "free"
+        slots.append({
+            "server_id": sid,
+            "gpu": gpu,
+            "state": state,
+            "holder": holder,
+            "lease_id": lease_id,
+            "health": health,
+            "reserved": is_reserved,
+        })
+    return slots
+
+
+def _cluster_observation_snapshot():
+    """只读观测快照：slots / shapes / leases / waiting / domains。
+
+    锁内只复制租约、waiter、心跳状态；锁外读取 Agent 缓存并构造视图。
+    waiting 只来自现有 _cluster_waiters（P0/P1/扩容租约 waiter），不包含
+    P2C HTTP 放置 waiter，也不代表全域任务队列。
+    """
+    with _cluster_cv:
+        raw_leases = []
+        for l in _cluster_leases.values():
+            if not isinstance(l, dict):
+                continue
+            raw_leases.append({
+                "lease_id": str(l.get("lease_id") or ""),
+                "server_id": str(l.get("server_id") or ""),
+                "domain": str(l.get("domain") or ""),
+                "gpus": _cluster_gpu_int_list(l.get("gpus")),
+                "workers": _cluster_as_int(l.get("workers"), 0),
+                "mem_budget_mb": _cluster_as_int(
+                    l.get("mem_budget_mb"), 0),
+                "epoch": _cluster_as_int(l.get("epoch"), 0),
+                "state": str(l.get("state") or ""),
+                "expires_at": _cluster_as_float(l.get("expires_at"), 0.0),
+                "created": _cluster_as_float(l.get("created"), 0.0),
+            })
+        raw_waiters = []
+        for w in list(_cluster_waiters):
+            if not isinstance(w, dict):
+                continue
+            raw_waiters.append({
+                "id": str(w.get("id") or ""),
+                "server_id": str(w.get("server_id") or ""),
+                "domain": str(w.get("domain") or ""),
+                "gpus": _cluster_gpu_int_list(w.get("gpus")),
+                "workers": _cluster_as_int(w.get("workers"), 0),
+                "mem_budget_mb": _cluster_as_int(w.get("mem"), 0),
+                "enqueued_at": _cluster_as_float(
+                    w.get("enqueued_at"), 0.0),
+                "granted": w.get("lease") is not None,
+            })
+        raw_status = []
+        for (sid, dom), st in list(_cluster_status.items()):
+            st = dict(st) if isinstance(st, dict) else {}
+            raw_status.append({
+                "server_id": str(st.get("server_id") or sid),
+                "domain": str(st.get("domain") or dom),
+                "lease_id": str(st.get("lease_id") or ""),
+                "epoch": _cluster_as_int(st.get("epoch"), 0),
+                "active_jobs": _cluster_as_int(st.get("active_jobs"), 0),
+                "queue_depth": _cluster_as_int(st.get("queue_depth"), 0),
+                "loaded_raw": st.get("loaded"),
+                "gpu_usage_raw": st.get("gpu_usage"),
+                "updated": _cluster_as_float(st.get("updated"), 0.0),
+            })
+
+    leases_copy = sorted(raw_leases,
+                         key=lambda x: (x["server_id"], x["lease_id"]))
+    waiting_copy = []
+    for pos, w in enumerate(sorted(
+            raw_waiters, key=lambda x: x["enqueued_at"])):
+        if w["granted"]:
+            continue
+        waiting_copy.append({
+            "id": w["id"],
+            "server_id": w["server_id"],
+            "domain": w["domain"],
+            "gpus": list(w["gpus"]),
+            "workers": w["workers"],
+            "mem_budget_mb": w["mem_budget_mb"],
+            "enqueued_at": w["enqueued_at"],
+            "position": pos + 1,
+        })
+
+    domains_copy = []
+    for row in raw_status:
+        try:
+            loaded = json.loads(row.pop("loaded_raw") or "[]")
+        except Exception:
+            loaded = []
+        try:
+            gpu_usage = json.loads(row.pop("gpu_usage_raw") or "{}")
+        except Exception:
+            gpu_usage = {}
+        row["loaded"] = loaded
+        row["gpu_usage"] = gpu_usage
+        domains_copy.append(row)
+
+    servers_cfg = [s for s in _servers_cfg() if isinstance(s, dict)]
+    order = []
+    seen = set()
+
+    def _add_sid(sid):
+        sid = str(sid or "")
+        if not sid or sid in seen:
+            return
+        seen.add(sid)
+        order.append(sid)
+
+    _add_sid("local")
+    for s in servers_cfg:
+        _add_sid(s.get("id"))
+    for l in leases_copy:
+        _add_sid(l["server_id"])
+    for w in raw_waiters:
+        _add_sid(w["server_id"])
+
+    slots = []
+    for sid in order:
+        agent_status = _agent_status_get(sid)
+        slots.extend(_cluster_slot_view(sid, agent_status, leases_copy))
+
+    cfg_by_id = {}
+    for s in servers_cfg:
+        sid = str(s.get("id") or "")
+        if sid and sid not in cfg_by_id:
+            cfg_by_id[sid] = s
+    local_cfg = _cluster_local_server_cfg()
+    shapes = []
+    for sid in order:
+        if sid == "local":
+            shapes.extend(_cluster_domain_shapes(local_cfg))
+        elif sid in cfg_by_id:
+            shapes.extend(_cluster_domain_shapes(cfg_by_id[sid]))
+
+    return {
+        "slots": slots,
+        "shapes": shapes,
+        "leases": leases_copy,
+        "waiting": waiting_copy,
+        "domains": domains_copy,
+    }
+
+
 def _cluster_write_lease(l):
     conn = db()
     try:
@@ -7039,41 +7404,63 @@ def api_cluster_status(request: Request):
     _require_admin(request)
     with _cluster_cv:
         _cluster_ensure()
-        servers = {}
-        for sid in {l["server_id"] for l in _cluster_leases.values()} | {"local"}:
-            servers[sid] = {"managed_gpus": _cluster_managed(sid),
-                            "free_gpus": _cluster_free_gpus(sid),
-                            "leases": [], "waiting": []}
-        for l in _cluster_leases.values():
-            if l["state"] != "active":
-                continue
-            servers.setdefault(l["server_id"], {"managed_gpus": _cluster_managed(l["server_id"]),
-                                                "free_gpus": _cluster_free_gpus(l["server_id"]),
-                                                "leases": [], "waiting": []})
-            servers[l["server_id"]]["leases"].append({
+    snap = _cluster_observation_snapshot()
+
+    # 旧字段保持原口径与结构：local、账本中任意状态租约 server_id、租约 waiter server_id
+    active_by_sid = {}
+    for l in snap["leases"]:
+        if l["state"] != "active":
+            continue
+        active_by_sid.setdefault(l["server_id"], []).append(l)
+    # 旧口径：账本中任意状态的租约 server_id 与 local 都出现
+    sids = {l["server_id"] for l in snap["leases"]} | {"local"}
+    for w in snap["waiting"]:
+        sids.add(w["server_id"])
+    servers = {}
+    for sid in list(sids):
+        managed = _cluster_managed(sid)
+        busy = set()
+        for l in active_by_sid.get(sid, []):
+            busy.update(l["gpus"])
+        servers[sid] = {
+            "managed_gpus": managed,
+            "free_gpus": sorted(set(managed) - busy),
+            "leases": [], "waiting": [],
+        }
+    for sid, rows in active_by_sid.items():
+        if sid not in servers:
+            managed = _cluster_managed(sid)
+            busy = set()
+            for l in rows:
+                busy.update(l["gpus"])
+            servers[sid] = {
+                "managed_gpus": managed,
+                "free_gpus": sorted(set(managed) - busy),
+                "leases": [], "waiting": [],
+            }
+        for l in rows:
+            servers[sid]["leases"].append({
                 "lease_id": l["lease_id"], "domain": l["domain"],
                 "gpus": sorted(l["gpus"]), "workers": l["workers"],
                 "mem_budget_mb": l["mem_budget_mb"], "epoch": l["epoch"],
                 "expires_at": l["expires_at"]})
-        for pos, w in enumerate(sorted(_cluster_waiters, key=lambda x: x["enqueued_at"])):
-            if w.get("lease") is not None:
-                continue        # 已授予（等待线程尚未返回）不算 waiting
-            servers.setdefault(w["server_id"], {"managed_gpus": _cluster_managed(w["server_id"]),
-                                                "free_gpus": _cluster_free_gpus(w["server_id"]),
-                                                "leases": [], "waiting": []})
-            servers[w["server_id"]]["waiting"].append({
-                "domain": w["domain"], "position": pos + 1,
-                "gpus": sorted(w["gpus"]), "enqueued_at": w["enqueued_at"]})
-        domains = []
-        for (sid, dom), st in _cluster_status.items():
-            domains.append({"server_id": sid, "domain": dom,
-                            "active_jobs": st["active_jobs"],
-                            "queue_depth": st["queue_depth"],
-                            "lease_id": st["lease_id"], "epoch": st["epoch"],
-                            "loaded": json.loads(st["loaded"] or "[]"),
-                            "gpu_usage": json.loads(st["gpu_usage"] or "{}"),
-                            "updated": st["updated"]})
-    return {"ok": True, "servers": servers, "domains": domains}
+    for w in snap["waiting"]:
+        sid = w["server_id"]
+        if sid not in servers:
+            managed = _cluster_managed(sid)
+            busy = set()
+            for l in active_by_sid.get(sid, []):
+                busy.update(l["gpus"])
+            servers[sid] = {
+                "managed_gpus": managed,
+                "free_gpus": sorted(set(managed) - busy),
+                "leases": [], "waiting": [],
+            }
+        servers[sid]["waiting"].append({
+            "domain": w["domain"], "position": w["position"],
+            "gpus": sorted(w["gpus"]), "enqueued_at": w["enqueued_at"]})
+    return {"ok": True, "servers": servers, "domains": snap["domains"],
+            "slots": snap["slots"], "shapes": snap["shapes"]}
 
 
 # ==================== 每机 Agent：安装与分发（阶段 B 基础） ====================
