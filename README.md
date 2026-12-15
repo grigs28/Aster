@@ -688,7 +688,7 @@ curl -H "X-Api-Key: ih-..." -X POST http://<IP>:5576/api/speak \
 | `GET /api/history` · `DELETE /api/history/{id}` · `POST /api/history/batch-delete` | 历史记录 |
 | `GET /api/version` | 版本号 |
 | `GET /api/cluster/status` | 管理员：中心租约/等待 + P0a 只读 `slots`/`shapes` 观测快照（0.39.60，暂未部署） |
-| `POST /api/cluster/heartbeat` · `POST /api/cluster/lease/heartbeat` | 域心跳：旧管理端（管理员鉴权，body `server_id`）与节点专用端（`X-Agent-Token` → sid，忽略 body sid）；P0a Task 2（0.39.61）+ Task 3 节点被动生产者 5s 上报（0.39.62，仅 IMG/VID/TTS，暂未部署） |
+| `POST /api/cluster/heartbeat` · `POST /api/cluster/lease/heartbeat` | 域心跳：旧管理端（管理员鉴权，body `server_id`）与节点专用端（`X-Agent-Token` → sid，忽略 body sid）；P0a Task 2（0.39.61）+ Task 3 节点被动生产者（0.39.62 含 fix round 1，5s 目标节拍+单轮有界，仅 IMG/VID/TTS，暂未部署） |
 | `GET /api/settings` · `POST /api/settings` | 后端/门控/锁频设置（持久化到 settings.json） |
 | `POST /api/stress36/start` · `POST /api/stress36/stop` · `GET /api/stress36/status` | 3.6 对话压测 |
 
@@ -709,7 +709,7 @@ curl -H "X-Api-Key: ih-..." -X POST http://<IP>:5576/api/speak \
 >
 > **GPU 卡池 P0a 心跳鉴权入口（0.39.61，仅代码提交/测试，未部署生产）**：新增 `POST /api/cluster/lease/heartbeat`，复用 `_node_lease_auth`（`X-Agent-Token` 或 `Authorization: Bearer`），`server_id` 只来自 token 且忽略 body 自报 sid；缺失/错误/禁用 token 一律 401，错误响应不泄漏 token/hash。旧管理员 `POST /api/cluster/heartbeat` 保留管理员鉴权与 body `server_id`（缺省 `local`，须为 `local` 或已注册启用服务器）语义。两入口共用 `_cluster_heartbeat_put`：`domain` 必填且为合法域（归一为大写）；`lease_id` 字符串（缺省 `""`）；`epoch/active_jobs/queue_depth` 非负整数（缺省 0，拒绝负数/布尔/其它类型）；`loaded_models` 字符串数组（缺省 `[]`）；`gpu_usage` 对象且值为非负有限数值（缺省 `{}`）；非法负载明确 4xx 且不写内存/DB。仅写观测内存 `_cluster_status` 与现有 `cluster_status` 表，DB 失败语义与旧端点一致（内存更新、记录 warning、返回 `{"ok": true}`）；重启后 DB 旧心跳不恢复为实时内存状态；不改变 acquire/release/renew，不从心跳推导 slot 控制状态，不进入路由/租约/TTL/队列/模型控制。节点端点先鉴权后解析请求体：合法 token 下非法 JSON/非对象/标量/无 body 统一 400，坏 token 仍 401；旧管理员端点仍由 FastAPI 预解析，非对象请求体保持 422、字段校验 400。节点生产者与生产可用性验证属后续任务，暂未部署。
 >
-> **GPU 卡池 P0a 节点被动心跳生产者（0.39.62，仅代码提交/测试，未部署生产）**：节点 BFF 仅在 `IMAGEHUB_ROLE=node` 启动独立被动守护线程，每 5 秒复用既有中心凭据与 HTTPS/CA 禁重定向客户端向 `POST /api/cluster/lease/heartbeat` 上报。实际覆盖域：IMG/VID（现有 `queue_sched` 快照 active/waiting + 已驻留模型）与 TTS（现有 `tts_multi` 网关队列快照 active/waiting/hot + 本地 TTS `lease_id/epoch`）；`gpu_usage` 暂上报 `{}`。缺测域：ASR/OCR/PADDLEOCR 无可靠字段，保持缺测/unknown，不上报也不伪造 0；调度器未就绪/快照异常或字段非法跳过对应域，TTS 网关不可达或快照非法跳过 TTS，单域采集异常不影响其它域；只有可达且为空的有效快照才上报真实 0。401、超时、中心重启等仅限频日志（60s 窗口）并在下轮重试，不调用 acquire/release/renew/unload、不清队列、不停模型、不改路由。本任务只覆盖 P0a IMG/VID/TTS 心跳，不代表全域队列或完整 P0/P0b，暂未部署。
+> **GPU 卡池 P0a 节点被动心跳生产者（0.39.62，含 fix round 1，仅代码提交/测试，未部署生产）**：节点 BFF 仅在 `IMAGEHUB_ROLE=node` 启动独立被动守护线程，复用既有中心凭据与 HTTPS/CA 禁重定向客户端向 `POST /api/cluster/lease/heartbeat` 上报。5 秒为目标节拍而非硬实时保证：每轮有独立 deadline/剩余时间预算，同时约束采集（TTS 网关快照、ComfyUI 只读存活探测）与逐域发送（单次发送 timeout 取剩余预算），超过截止跳过本轮剩余发送，完成后按固定节拍 sleep 剩余时间；中心超时等故障不会串行堆积成长轮或忙循环。实际覆盖域：IMG/VID（现有 `queue_sched` 快照 active/waiting；直连 `loaded_models` 需健康缓存存活确认，ComfyUI `loaded_models` 需只读 `_comfy_running` 存活探测 + 加载确认，崩溃/加载未完成/free 残留及与直连冲突时不报旧模型或重复，edit 路径未确认时缺测；k6b/c/d 归入 VID）与 TTS（同时纳入本地 BFF `_sched` 的 `tts` 目标（`/api/tts/speak`/batch）与现有 `tts_multi` 网关队列快照；任一来源不可用则缺测；只有本地与网关都可靠且空闲才上报真实 0；两边同时有活动可能因 Qwen 嵌套双计数而无法区分，按域缺测跳过、不求和猜数；本地 `_tts` ready 时 loaded 可含 `qwen3-tts`，lease_id/epoch 取本地 `_TTS_LEASE`）；`gpu_usage` 暂上报 `{}`。缺测域：ASR/OCR/PADDLEOCR 无可靠字段，保持缺测/unknown，不上报也不伪造 0；调度器未就绪/快照异常或字段非法跳过对应域，单域采集异常不影响其它域。401、超时、中心重启等仅限频日志（60s 窗口）并在下轮重试，不调用 acquire/release/renew/unload/ensure/start/free、不清队列、不停模型、不改路由。本任务只覆盖 P0a IMG/VID/TTS 心跳（并非完美全域），不代表全域队列或完整 P0/P0b，暂未部署。
 
 ---
 

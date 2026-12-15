@@ -844,7 +844,8 @@ def _domain_for_target(target):
     t = str(target or "")
     if t.startswith("direct:"):
         m = t.split(":", 1)[1]
-        return "VID" if m in ("h3v", "h3v2", "h3ray", "k6") else "IMG"
+        return ("VID" if (m in ("h3v", "h3v2", "h3ray")
+                          or m.startswith("k6")) else "IMG")
     if t == "tts" or t.startswith("tts"):
         return "TTS"
     if "asr" in t:
@@ -3187,8 +3188,11 @@ def ensure_comfy(timeout=240):
             while time.time() - t_stop < 60 and _comfy_alive():
                 time.sleep(2)             # 等旧进程真正退出，避免误判就绪
             _comfy_state["model"] = None  # 重启后底座模型状态清零
+            _comfy_state["confirmed_model"] = None
         else:
             return True
+    _comfy_state["model"] = None
+    _comfy_state["confirmed_model"] = None
     logger.info("ComfyUI 未运行，正在启动 comfyui-h3.service ...")
     try:
         subprocess.run(["systemctl", "start", "comfyui-h3.service"],
@@ -3209,6 +3213,7 @@ def ensure_comfy(timeout=240):
 
 def comfy_free():
     """卸载 ComfyUI 已加载模型（仅在切换模型时调用）"""
+    _comfy_state["confirmed_model"] = None
     try:
         comfy_post("/free", {"unload_models": True, "free_memory": True})
     except Exception:
@@ -3530,7 +3535,7 @@ def _sdcpp_generate(port, prompt, w, h, seed, timeout=1800):
 
 
 _comfy_lock = threading.Lock()
-_comfy_state = {"model": None}
+_comfy_state = {"model": None, "confirmed_model": None}
 
 # ==================== 入队调度器（严格优先 + 人多优先） ====================
 _sched = None
@@ -3625,6 +3630,7 @@ def _comfy_prepare(model_key):
         logger.info(f"ComfyUI 切换底座模型 {_comfy_state['model']} -> {model_key}，卸载后重载")
         comfy_free()
         _comfy_state["model"] = model_key
+        _comfy_state["confirmed_model"] = None
 
 
 def _req_backend(backend=None, legacy=None):
@@ -3637,9 +3643,10 @@ def _req_backend(backend=None, legacy=None):
     return _settings.get("backend", "comfy")
 
 
-def _comfy_running():
+def _comfy_running(timeout=2):
     try:
-        with urllib.request.urlopen(f"{COMFY}/system_stats", timeout=2) as r:
+        with urllib.request.urlopen(f"{COMFY}/system_stats",
+                                    timeout=timeout) as r:
             return r.status == 200
     except Exception:
         return False
@@ -3647,6 +3654,7 @@ def _comfy_running():
 
 def _stop_comfy():
     """直连模式下停掉 ComfyUI，避免显存冲突"""
+    _comfy_state["confirmed_model"] = None
     if not _comfy_running():
         return
     _comfy_state["model"] = None
@@ -3686,6 +3694,7 @@ def _run_comfy(model_key, prompt, w, h, seed):
         name = imgs[0] if imgs else None
         with _cond:
             _state["comfy_loaded"] = model_key if name else None
+        _comfy_state["confirmed_model"] = model_key if name else None
         return {"model": model_key, "status": "ok", "image": name,
                 "duration": dur, "size": f"{w}x{h}", "seed": seed}
 
@@ -8382,6 +8391,7 @@ def _design_generate_impl(prompt, control_b64, control_type, strength, w, h, see
         _comfy_lock.release()
     if not ok:
         raise HTTPException(500, err)
+    _comfy_state["confirmed_model"] = "qwen"
     return (imgs[0] if imgs else None), dur
 
 
@@ -9529,7 +9539,9 @@ def _center_lease_post(path, body, timeout=30):
 
 
 # ---- 节点被动域心跳（P0a Task 3）：只读观测，不参与任何控制 ----
-_CLUSTER_HB_INTERVAL_S = 5
+_CLUSTER_HB_INTERVAL_S = 5.0
+_CLUSTER_HB_CYCLE_BUDGET_S = 5.0
+_CLUSTER_HB_POST_TIMEOUT_S = 5.0
 _CLUSTER_HB_LOG_INTERVAL_S = 60.0
 _CLUSTER_HB_LOG = {"ts": 0.0}
 _CLUSTER_HB_LOG_LOCK = threading.Lock()
@@ -9554,12 +9566,34 @@ def _node_obs_nonneg_int(value, name):
     return value
 
 
-def _node_obs_loaded_models(domain):
-    """只从现有内存快照映射已驻留模型；直连需健康缓存确认存活。"""
+def _node_obs_comfy_loaded(deadline=None, clock=None):
+    """只读确认 ComfyUI 当前已加载模型：需存活探测 + 加载确认均可靠。"""
+    model = _comfy_state.get("model")
+    confirmed = _comfy_state.get("confirmed_model")
+    if (not isinstance(confirmed, str) or not confirmed
+            or not isinstance(model, str) or model != confirmed):
+        return []
+    timeout = 2.0
+    if deadline is not None:
+        clock = clock or time.monotonic
+        remaining = deadline - clock()
+        if remaining <= 0:
+            return []
+        timeout = min(timeout, remaining)
+    try:
+        alive = _comfy_running(timeout=timeout)
+    except Exception:
+        alive = False
+    if not alive:
+        return []
+    return [confirmed]
+
+
+def _node_obs_loaded_models(domain, deadline=None, clock=None):
+    """只从现有快照映射已驻留模型；直连需健康确认，ComfyUI 需存活+加载确认。"""
     models = []
     with _cond:
         loaded_svc = _state.get("loaded")
-    comfy_model = _comfy_state.get("model")
     if domain == "IMG":
         if (loaded_svc and _svc_alive_cached(loaded_svc)
                 and _domain_for_target("direct:" + str(loaded_svc)) == "IMG"):
@@ -9568,9 +9602,10 @@ def _node_obs_loaded_models(domain):
                         and not spec.get("comfy_only")
                         and _domain_for_target("direct:" + mk) == "IMG"):
                     models.append(mk)
-        if comfy_model and isinstance(comfy_model, str):
-            if _domain_for_target("comfy:" + comfy_model) == "IMG":
-                models.append(comfy_model)
+        if models:
+            return sorted(set(str(m) for m in models))
+        # 直连未确认存活时才看 ComfyUI，避免同时报旧 Comfy 模型或重复
+        return sorted(set(_node_obs_comfy_loaded(deadline, clock)))
     elif domain == "VID":
         if (loaded_svc and _svc_alive_cached(loaded_svc)
                 and _domain_for_target("direct:" + str(loaded_svc)) == "VID"):
@@ -9607,7 +9642,7 @@ def _node_obs_target_domain(target):
     return dom if dom in ("IMG", "VID") else None
 
 
-def _node_obs_from_targets(domain, targets):
+def _node_obs_from_targets(domain, targets, deadline=None, clock=None):
     active = 0
     waiting = 0
     for target, node in targets.items():
@@ -9627,13 +9662,39 @@ def _node_obs_from_targets(domain, targets):
         "epoch": 0,
         "active_jobs": active,
         "queue_depth": waiting,
-        "loaded_models": _node_obs_loaded_models(domain),
+        "loaded_models": _node_obs_loaded_models(domain, deadline, clock),
         "gpu_usage": {},
     }
 
 
-def _node_obs_tts():
-    q = _gateway_queue_snapshot()
+def _node_obs_tts(sched_targets, deadline=None, clock=None):
+    """TTS 观测：合并本地调度器 tts 目标与 tts_multi 网关快照。
+
+    本地与网关任一不可用即缺测；两者都可靠且都有活动时，Qwen 嵌套可能
+    造成同一请求双计数且无法可靠区分，按缺测跳过而不求和猜数；仅两者
+    都可靠为空才上报真实 0。
+    """
+    if not isinstance(sched_targets, dict):
+        return None
+    local_node = sched_targets.get("tts")
+    if local_node is None:
+        local_active = local_waiting = 0
+    else:
+        if not isinstance(local_node, dict):
+            raise ValueError("本地 TTS 快照不是对象")
+        local_active = _node_obs_nonneg_int(local_node.get("active"),
+                                            "tts.active")
+        local_waiting = _node_obs_nonneg_int(local_node.get("waiting"),
+                                             "tts.waiting")
+    local_loaded = ["qwen3-tts"] if _tts.get("state") == "ready" else []
+    gw_timeout = 2.0
+    if deadline is not None:
+        clock = clock or time.monotonic
+        remaining = deadline - clock()
+        if remaining <= 0:
+            return None
+        gw_timeout = min(gw_timeout, remaining)
+    q = _gateway_queue_snapshot(timeout=gw_timeout)
     if q is None:
         return None
     if not isinstance(q, dict):
@@ -9641,24 +9702,34 @@ def _node_obs_tts():
     targets = q.get("targets")
     if not isinstance(targets, dict):
         raise ValueError("TTS 网关快照缺少 targets")
-    active = 0
-    waiting = 0
+    gw_active = 0
+    gw_waiting = 0
     for target, node in targets.items():
         if not isinstance(target, str):
             raise ValueError("TTS 目标名不是字符串")
         if not isinstance(node, dict):
             raise ValueError("TTS 目标快照不是对象")
-        active += _node_obs_nonneg_int(node.get("active"),
-                                       target + ".active")
-        waiting += _node_obs_nonneg_int(node.get("waiting"),
-                                        target + ".waiting")
+        gw_active += _node_obs_nonneg_int(node.get("active"),
+                                          target + ".active")
+        gw_waiting += _node_obs_nonneg_int(node.get("waiting"),
+                                           target + ".waiting")
     hot = q.get("hot")
     if hot is None or hot == "":
-        loaded = []
+        gw_loaded = []
     elif isinstance(hot, str):
-        loaded = [hot]
+        gw_loaded = [hot]
     else:
         raise ValueError("TTS hot 字段类型错误")
+    local_busy = (local_active + local_waiting) > 0
+    gw_busy = (gw_active + gw_waiting) > 0
+    if local_busy and gw_busy:
+        return None
+    if local_busy:
+        active, waiting = local_active, local_waiting
+    elif gw_busy:
+        active, waiting = gw_active, gw_waiting
+    else:
+        active, waiting = 0, 0
     with _TTS_LEASE_CV:
         lease_id = _TTS_LEASE.get("id") or ""
         epoch = _TTS_LEASE.get("epoch") or 0
@@ -9671,17 +9742,18 @@ def _node_obs_tts():
         "epoch": epoch,
         "active_jobs": active,
         "queue_depth": waiting,
-        "loaded_models": loaded,
+        "loaded_models": sorted(set(local_loaded + gw_loaded)),
         "gpu_usage": {},
     }
 
 
-def _node_domain_observation():
-    """仅返回有可靠来源的域观测（P0a：IMG/VID 调度快照、TTS 网关快照）。
+def _node_domain_observation(deadline=None, clock=None):
+    """仅返回有可靠来源的域观测（P0a：IMG/VID 调度快照、TTS 本地+网关）。
 
     ASR/OCR/PADDLEOCR 暂无可靠字段，保持缺测不返回、不伪造 0；单域采集
     或解析异常仅跳过该域。本函数只读，不改变队列/模型/租约/路由。
     """
+    clock = clock or time.monotonic
     out = []
     sched_targets = None
     sched_error = None
@@ -9692,32 +9764,41 @@ def _node_domain_observation():
     if sched_targets is not None:
         for domain in ("IMG", "VID"):
             try:
-                out.append(_node_obs_from_targets(domain, sched_targets))
+                out.append(_node_obs_from_targets(
+                    domain, sched_targets, deadline=deadline, clock=clock))
             except Exception as e:
                 _cluster_hb_warn(
                     f"节点域观测跳过 {domain}: {type(e).__name__}: "
                     f"{str(e)[:120]}")
     elif sched_error is not None:
         _cluster_hb_warn(
-            f"节点域观测跳过 IMG/VID: {type(sched_error).__name__}: "
+            f"节点域观测跳过 IMG/VID/TTS: {type(sched_error).__name__}: "
             f"{str(sched_error)[:120]}")
-    try:
-        tts = _node_obs_tts()
-        if tts is not None:
-            out.append(tts)
-    except Exception as e:
-        _cluster_hb_warn(
-            f"节点域观测跳过 TTS: {type(e).__name__}: {str(e)[:120]}")
+    if sched_targets is not None:
+        try:
+            tts = _node_obs_tts(sched_targets, deadline=deadline, clock=clock)
+            if tts is not None:
+                out.append(tts)
+        except Exception as e:
+            _cluster_hb_warn(
+                f"节点域观测跳过 TTS: {type(e).__name__}: {str(e)[:120]}")
     return out
 
 
-def _cluster_heartbeat_once():
+def _cluster_heartbeat_once(deadline=None, clock=None):
     """被动发送一轮域心跳；网络/鉴权/中心故障只限频记录，不抛出、不控制。"""
-    for payload in _node_domain_observation():
+    clock = clock or time.monotonic
+    for payload in _node_domain_observation(deadline=deadline, clock=clock):
+        timeout = _CLUSTER_HB_POST_TIMEOUT_S
+        if deadline is not None:
+            remaining = deadline - clock()
+            if remaining <= 0:
+                break
+            timeout = min(timeout, remaining)
         dom = payload.get("domain") if isinstance(payload, dict) else "?"
         try:
             _center_lease_post("/api/cluster/lease/heartbeat", payload,
-                               timeout=5)
+                               timeout=timeout)
         except urllib.error.HTTPError as e:
             _cluster_hb_warn(f"节点心跳失败 domain={dom}: HTTP {e.code}")
         except Exception as e:
@@ -9726,17 +9807,23 @@ def _cluster_heartbeat_once():
                 f"{str(e)[:120]}")
 
 
-def _cluster_heartbeat_loop():
-    """独立被动守护循环：每 5 秒上报一次；任何异常不影响业务。"""
+def _cluster_heartbeat_loop(clock=None, sleep=None):
+    """独立被动守护循环：5s 目标节拍；单轮含采集/发送均受 deadline 约束。"""
     if APP_ROLE != "node":
         return
+    clock = clock or time.monotonic
+    sleep = sleep or time.sleep
     while True:
+        start = clock()
+        deadline = start + _CLUSTER_HB_CYCLE_BUDGET_S
         try:
-            _cluster_heartbeat_once()
+            _cluster_heartbeat_once(deadline=deadline, clock=clock)
         except Exception as e:
             _cluster_hb_warn(
                 f"节点心跳循环异常: {type(e).__name__}: {str(e)[:120]}")
-        time.sleep(_CLUSTER_HB_INTERVAL_S)
+        elapsed = clock() - start
+        delay = _CLUSTER_HB_INTERVAL_S - elapsed
+        sleep(delay if delay > 0 else 0.0)
 
 
 def _cluster_heartbeat_start():
