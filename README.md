@@ -307,6 +307,8 @@ TTS 的部署/调用能力见 `GET /api/models` 的 `capabilities` 字段；`/ap
 
 0.39.77 的 TTS 租约释放采用全域安全闭环：已 acquire 的请求由 `users` 配对计数，撤销只阻止新代次，已持票请求继续完成；最后 `put` 后才由后台 single-flight 执行本地停止、网关 hard+hold、队列/进程/端口/健康核验、中心 release 与同 token unblock。任何终态未知都保持 blocked 和租约，不把无监听端口直接当作旧进程已退出。hold registry 当前为进程内状态，不包含网关重启恢复；本项不改变公开 API，也不代表其它域租约或完整 P1 已完成。
 
+生产状态（2026-12-16）：0.39.77 已部署 50/70/71，两条受控 Qwen 请求均成功，71 完成 released/unblock，中心租约与 unresolved 均为 0；OCR/PADDLEOCR 与公开接口恢复正常。
+
 网关与图像调度共用 `queue_sched`（号牌队列、多数派切换、防抖），与图像模型互斥：
 图像请求到达时先调网关 `/api/drain` 让等待中的 TTS 请求让位并全卸其模型。
 接口与参数详见 `docs/TTS多模型API调用说明.md`，调度逻辑见 `docs/TTS调度逻辑说明.md`；
