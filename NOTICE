@@ -1,11 +1,14 @@
 ImageHub
 
-2026-12-15  v0.39.73 P1 TTS 全域卸载确认与释放重试（本地实现，待 push/部署）：
-- `_tts_lease_put()` 在 users=0 时先置 releasing，停止新租约复用；`_tts_release_domain_once()` 要求本地同步/调度/异步队列和 tts_multi 所有模型 active/waiting/loading 明确为 0，再调用网关全模型 `/api/unload` 并停止 BFF Qwen worker。
-- 释放前核验网关 resident 为空、所有 worker=0、loading_total=0，以及 BFF worker 状态和 TTS 端口均释放；队列/卸载/核验失败不调用中心 release。中心 404 仅在上述核验全部完成后作为幂等已释放接受。
-- 续租 4xx 不再先清除本地租约；正常释放或 4xx 后失败均保留 lease_id/epoch 与 release_token，后台每 5 秒重新执行全域空闲/卸载/核验/release，成功才清状态。卸载接口 `skipped` 非空或字段非法均 fail-closed。
-- 新增 `tests/test_tts_lease_release.py`，覆盖全域忙、异步 running、waiting/loading/非法计数、驻留未清、释放重试、404 幂等与成功清理；TTS 相关 115 passed、5 subtests passed，完整 pytest 681 passed、98 subtests passed、10 个既有失败，失败集合未增加。
-- 边界：本项不含空闲宽限、BFF 重启后的租约凭据持久化、其它域租约接入或独立显存采样；不宣称 P1 全部完成。
+2026-12-15  v0.39.74 P1 TTS 全域安全释放（本地实现，待部署）：
+- 释放从最后一次 `_tts_lease_put()` 起即由唯一后台 worker 执行，不阻塞 async 事件循环；single-flight + release_token 代次复核防止旧重试误卸新任务。releasing 期间新 acquire 快速失败，避免 pending 与释放互等。
+- 本地队列/实际 running item 与网关 active/waiting/loading 均须为 0；异步父 job 在条目之间不阻断释放。BFF Qwen 本地停止不依赖网关可达，端口探测使用 strict 版本，失败=未知，不得释放中心租约。
+- tts_multi `/api/unload` 新增 `hard=true,hold=true`：退出全部 worker，并在健康复核与中心 release 完成前保持全域 block；`/api/unblock` 显式恢复。 skipped 非空、驻留/worker/loading 未清、计数类型非法均失败。
+- 失败保留 lease_id/epoch/release_token，每 5 秒重试；续租 4xx 不再先遗忘租约。中心 404 仅在全部核验完成后作为幂等成功；响应丢失后的重试可安全收敛。
+- 新增 `tests/test_tts_lease_release.py` 与 `tests/test_tts_gateway_release.py`；联合 202 passed、5 subtests passed，完整 pytest 688 passed、98 subtests passed；10 个既有失败未增加，另有一次既有 OCR health 时序抖动，单独复跑通过。
+- 边界：不含空闲宽限、BFF 重启后的租约凭据持久化、其它域租约接入或独立显存采样；不宣称 P1 全部完成。
+
+2026-12-15  v0.39.73 中间实现已推送（`91b7673`）但未部署，审查发现的问题已由 0.39.74 全面改写，不应单独部署。
 
 2026-12-15  v0.39.72 P1 waiter 授予门控补齐（已合并 main 并部署 50/70/71）：
 - main 快进至 `3b80663`；三机 app.py 均为 0.39.72、BFF active，SHA-256 均为 `f8b5684b940683e80dd5dadf1ce4e8b9fdd34262f29eb9f55110cf91f4542b9e`。

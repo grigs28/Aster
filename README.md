@@ -3,7 +3,7 @@
 > Aster：中心调度 + 多机 Agent + IMG/VID/TTS/ASR/OCR/PADDLEOCR 各域的统一内容平台（原 ImageHub）；域数量不固定。
 > 支持两条执行后端：**直连 diffusers 服务**（推荐）或 **ComfyUI**；ImageHub 负责后端切换、模型驻留调度、并发排队、历史记录与鉴权。
 
-![version](https://img.shields.io/badge/version-0.39.73-blue)
+![version](https://img.shields.io/badge/version-0.39.74-blue)
 
 ## 访问入口（2026-12-11 起）
 
@@ -733,7 +733,7 @@ curl -H "X-Api-Key: ih-..." -X POST http://<IP>:5576/api/speak \
 | 图像与 TTS 同时请求 | 按到达顺序 FIFO 排队，不共存 |
 | 空闲 | 不自动卸载 |
 
-> **P1 TTS 全域安全释放（2026-12-15，0.39.73，本地实现，待 push/部署）**：共享租约在全域同步/异步/网关队列明确空闲后，卸载全部 tts_multi 模型与 BFF Qwen；确认 resident、worker、loading 和本地端口均释放后才 release。失败保留 lease_id/epoch 并每 5 秒重试，续租 4xx 不再先遗忘租约。TTS 相关 115 passed，完整 pytest 681 passed、10 个既有失败；不含空闲宽限、重启凭据持久化或其它域接入。
+> **P1 TTS 全域安全释放（2026-12-15，0.39.74，本地实现，待部署）**：唯一后台 worker 按 release_token 代次执行；releasing 新申请快速失败。本地 Qwen 独立停止，tts_multi 以 `hard+hold` 退出全部 worker 并保持准入阻塞，健康/端口核验与中心 release 后显式 unblock。失败保留租约并每 5 秒重试，续租 4xx 不再遗忘凭据。联合 202 passed，完整 pytest 688 passed、10 个既有失败；不含空闲宽限、重启凭据持久化或其它域接入。
 
 > **P1 waiter 授予门控（2026-12-15，0.39.72，已合并 main `3b80663` 并部署 50/70/71）**：禁用/删除服务器的存量 waiter 不得获票；同域 unknown/draining/expired 未解除时，不得换另一张空卡绕过。派发前先把过期 active 转 unknown。完整 pytest 671 passed、10 个既有失败；P0b 完整验收记录见 `docs/GPU卡池P0b完整验收记录-2026-12-15.md`，不代表 P1/P2A 已全部完成。
 
