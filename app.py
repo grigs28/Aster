@@ -60,7 +60,7 @@ from starlette.concurrency import run_in_threadpool
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.39.67"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.39.68"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-15"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -999,6 +999,29 @@ _FORWARD_PREFIXES = (
 app = FastAPI(title="Aster")
 _FORWARD_READ_ONLY = ("/api/status", "/api/models", "/api/queue", "/api/gpu")
 
+# 中心在途转发计数：路径命中转发范围即 +1，整个处理 finally 配对 -1。
+# 只读观测，供部署空闲闸门判断中心是否仍有在途转发；不参与路由/调度。
+_FORWARD_ACTIVE = 0
+_FORWARD_ACTIVE_LOCK = threading.Lock()
+
+
+def _forward_active_count():
+    with _FORWARD_ACTIVE_LOCK:
+        return int(_FORWARD_ACTIVE)
+
+
+def _forward_active_inc():
+    global _FORWARD_ACTIVE
+    with _FORWARD_ACTIVE_LOCK:
+        _FORWARD_ACTIVE += 1
+
+
+def _forward_active_dec():
+    global _FORWARD_ACTIVE
+    with _FORWARD_ACTIVE_LOCK:
+        if _FORWARD_ACTIVE > 0:
+            _FORWARD_ACTIVE -= 1
+
 # 路径 -> 域；domain_targets（settings）可显式指定域落到哪台服务器
 _FORWARD_DOMAIN_RULES = (
     # 先精确分类 /v1/audio/*，再收窄图像前缀，避免 /v1/ 一刀切把 TTS/ASR 送到 IMG
@@ -1309,6 +1332,14 @@ async def _center_forward(request: Request, call_next):
                (p.endswith("/") and path.startswith(p))
                for p in _FORWARD_PREFIXES):
         return await call_next(request)
+    _forward_active_inc()
+    try:
+        return await _center_forward_inner(request, call_next, path)
+    finally:
+        _forward_active_dec()
+
+
+async def _center_forward_inner(request: Request, call_next, path: str):
     body = await request.body()
     if (not _forward_is_read_only(path, request.method)
             and not _forward_auth_ok(request, body)):
@@ -7578,6 +7609,335 @@ def api_cluster_status(request: Request):
     return {"ok": True, "servers": servers, "domains": snap["domains"],
             "slots": snap["slots"], "shapes": snap["shapes"],
             "server_time": time.time()}
+
+
+# ==================== 部署空闲闸门：只读聚合状态 ====================
+_DEPLOY_GATE_BASE_DOMAINS = ("IMG", "VID", "TTS", "ASR")
+_DEPLOY_GATE_EXTRA_DOMAINS = ("OCR", "PADDLEOCR")
+_DEPLOY_GATE_HB_MAX_AGE_S = 30.0
+_DEPLOY_GATE_HB_FUTURE_SKEW_S = 5.0
+_DEPLOY_GATE_NODE_TIMEOUT_S = 5
+
+
+def _deploy_gate_add_reason(reasons, reason):
+    if reason not in reasons:
+        reasons.append(reason)
+
+
+def _deploy_gate_is_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _deploy_gate_is_zero_int(value):
+    return _deploy_gate_is_int(value) and value == 0
+
+
+def _deploy_gate_hb_fresh(updated, server_time):
+    if isinstance(updated, bool) or not isinstance(updated, (int, float)):
+        return False
+    try:
+        u = float(updated)
+        now = float(server_time)
+    except (TypeError, ValueError):
+        return False
+    if not (math.isfinite(u) and math.isfinite(now)) or u <= 0:
+        return False
+    age = now - u
+    return (-_DEPLOY_GATE_HB_FUTURE_SKEW_S
+            <= age <= _DEPLOY_GATE_HB_MAX_AGE_S)
+
+
+def _deploy_gate_domains_summary(rows):
+    out = []
+    if not isinstance(rows, list):
+        return out
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        item = dict(row)
+        upd = item.get("updated")
+        if (isinstance(upd, bool) or not isinstance(upd, (int, float))
+                or not math.isfinite(float(upd))):
+            item["updated"] = None
+        out.append(item)
+    return out
+
+
+def _deploy_gate_check_node_status(sid, st, reasons):
+    """检查节点 BFF /api/status；返回 domains dict（缺失/非法返回 None）。"""
+    if st.get("busy") is not False:
+        _deploy_gate_add_reason(reasons, f"node_busy:{sid}")
+    if st.get("switching") is not False:
+        _deploy_gate_add_reason(reasons, f"node_switching:{sid}")
+
+    q = st.get("queue")
+    if not isinstance(q, dict):
+        _deploy_gate_add_reason(reasons, f"node_queue_invalid:{sid}")
+    else:
+        w = q.get("waiting")
+        if not _deploy_gate_is_int(w):
+            _deploy_gate_add_reason(reasons, f"node_queue_invalid:{sid}")
+        elif w != 0:
+            _deploy_gate_add_reason(reasons, f"node_queue_busy:{sid}")
+        targets = q.get("targets")
+        if not isinstance(targets, dict):
+            _deploy_gate_add_reason(reasons, f"node_queue_invalid:{sid}")
+        else:
+            for node in targets.values():
+                if not isinstance(node, dict):
+                    _deploy_gate_add_reason(
+                        reasons, f"node_queue_invalid:{sid}")
+                    continue
+                for field in ("active", "waiting"):
+                    v = node.get(field)
+                    if not _deploy_gate_is_int(v):
+                        _deploy_gate_add_reason(
+                            reasons, f"node_queue_invalid:{sid}")
+                    elif v != 0:
+                        _deploy_gate_add_reason(
+                            reasons, f"node_queue_busy:{sid}")
+
+    tq = st.get("tts_queue")
+    if not isinstance(tq, dict):
+        _deploy_gate_add_reason(reasons, f"node_tts_queue_invalid:{sid}")
+    else:
+        for field in ("waiting", "loading_total"):
+            v = tq.get(field)
+            if not _deploy_gate_is_int(v):
+                _deploy_gate_add_reason(
+                    reasons, f"node_tts_queue_invalid:{sid}")
+            elif v != 0:
+                _deploy_gate_add_reason(
+                    reasons, f"node_tts_queue_busy:{sid}")
+        targets = tq.get("targets")
+        if not isinstance(targets, dict):
+            _deploy_gate_add_reason(reasons, f"node_tts_queue_invalid:{sid}")
+        else:
+            for node in targets.values():
+                if not isinstance(node, dict):
+                    _deploy_gate_add_reason(
+                        reasons, f"node_tts_queue_invalid:{sid}")
+                    continue
+                for field in ("active", "waiting"):
+                    v = node.get(field)
+                    if not _deploy_gate_is_int(v):
+                        _deploy_gate_add_reason(
+                            reasons, f"node_tts_queue_invalid:{sid}")
+                    elif v != 0:
+                        _deploy_gate_add_reason(
+                            reasons, f"node_tts_queue_busy:{sid}")
+
+    tts = st.get("tts")
+    if not isinstance(tts, dict):
+        _deploy_gate_add_reason(reasons, f"node_tts_invalid:{sid}")
+    else:
+        for field in ("active", "pending"):
+            v = tts.get(field)
+            if not _deploy_gate_is_int(v):
+                _deploy_gate_add_reason(reasons, f"node_tts_invalid:{sid}")
+            elif v != 0:
+                _deploy_gate_add_reason(reasons, f"node_tts_busy:{sid}")
+
+    if "pools" in st:
+        pools = st.get("pools")
+        if not isinstance(pools, dict):
+            _deploy_gate_add_reason(reasons, f"node_tela_invalid:{sid}")
+        elif "tela" in pools:
+            tela = pools.get("tela")
+            if not isinstance(tela, dict):
+                _deploy_gate_add_reason(reasons, f"node_tela_invalid:{sid}")
+            else:
+                for val in tela.values():
+                    if (isinstance(val, bool)
+                            or not isinstance(val, (int, float))
+                            or not math.isfinite(float(val))):
+                        _deploy_gate_add_reason(
+                            reasons, f"node_tela_invalid:{sid}")
+                    elif val != 0:
+                        _deploy_gate_add_reason(
+                            reasons, f"node_tela_busy:{sid}")
+
+    doms = st.get("domains")
+    if not isinstance(doms, dict):
+        _deploy_gate_add_reason(reasons, f"node_domains_invalid:{sid}")
+        return None
+    for dom, val in doms.items():
+        if val not in ("stopped", "ready"):
+            _deploy_gate_add_reason(
+                reasons, f"node_domain_not_idle:{sid}:{dom}")
+    return doms
+
+
+def _deploy_gate_evaluate(server_time, active_forwards, leases, waiting,
+                          heartbeat_domains, servers_cfg, node_statuses):
+    """纯判定函数：fail-closed 汇总中心/节点/心跳，返回 idle 与 reasons。"""
+    reasons = []
+    if not _deploy_gate_is_int(active_forwards):
+        _deploy_gate_add_reason(reasons, "active_forwards_invalid")
+    elif active_forwards != 0:
+        _deploy_gate_add_reason(
+            reasons, f"active_forwards={active_forwards}")
+
+    leases_list = leases if isinstance(leases, list) else []
+    if not isinstance(leases, list):
+        _deploy_gate_add_reason(reasons, "leases_invalid")
+    active_leases = sum(
+        1 for l in leases_list
+        if isinstance(l, dict) and l.get("state") == "active")
+    if active_leases:
+        _deploy_gate_add_reason(reasons, f"active_leases={active_leases}")
+
+    waiting_list = waiting if isinstance(waiting, list) else []
+    if not isinstance(waiting, list):
+        _deploy_gate_add_reason(reasons, "waiting_invalid")
+    waiting_count = len(waiting_list)
+    if waiting_count:
+        _deploy_gate_add_reason(reasons, f"waiting={waiting_count}")
+
+    hb_rows = heartbeat_domains if isinstance(heartbeat_domains, list) else []
+    if not isinstance(heartbeat_domains, list):
+        _deploy_gate_add_reason(reasons, "heartbeat_domains_invalid")
+    hb_by_key = {}
+    for row in hb_rows:
+        if not isinstance(row, dict):
+            _deploy_gate_add_reason(reasons, "heartbeat_domains_invalid")
+            continue
+        sid = str(row.get("server_id") or "")
+        dom = str(row.get("domain") or "")
+        hb_by_key[(sid, dom)] = row
+        if not _deploy_gate_hb_fresh(row.get("updated"), server_time):
+            _deploy_gate_add_reason(
+                reasons, f"stale_heartbeat:{sid}:{dom}")
+        if not (_deploy_gate_is_zero_int(row.get("active_jobs"))
+                and _deploy_gate_is_zero_int(row.get("queue_depth"))):
+            _deploy_gate_add_reason(
+                reasons, f"heartbeat_busy:{sid}:{dom}")
+
+    status_map = node_statuses if isinstance(node_statuses, dict) else {}
+    servers_summary = {}
+    cfg_list = servers_cfg if isinstance(servers_cfg, list) else []
+    for cfg in cfg_list:
+        if not isinstance(cfg, dict):
+            _deploy_gate_add_reason(reasons, "server_cfg_invalid")
+            continue
+        sid = str(cfg.get("id") or "")
+        if not sid:
+            _deploy_gate_add_reason(reasons, "server_cfg_invalid")
+            continue
+        if sid == "local":
+            continue
+        if not bool(cfg.get("enabled", True)):
+            continue
+        s_reasons = []
+        drained = cfg.get("drain") is True
+        if not drained:
+            _deploy_gate_add_reason(
+                s_reasons, f"server_not_drained:{sid}")
+        st = status_map.get(sid)
+        bff_domains = None
+        if not isinstance(st, dict):
+            node_state = "unreachable"
+            _deploy_gate_add_reason(
+                s_reasons, f"node_status_unreachable:{sid}")
+        else:
+            node_state = "ok"
+            bff_domains = _deploy_gate_check_node_status(
+                sid, st, s_reasons)
+        required = []
+        if isinstance(bff_domains, dict):
+            for dom in _DEPLOY_GATE_BASE_DOMAINS:
+                if dom not in bff_domains:
+                    _deploy_gate_add_reason(
+                        s_reasons, f"node_domain_invalid:{sid}:{dom}")
+                    required.append(dom)
+                elif bff_domains.get(dom) != "stopped":
+                    required.append(dom)
+        s_domains_cfg = cfg.get("domains")
+        if not isinstance(s_domains_cfg, dict):
+            s_domains_cfg = {}
+        for dom in _DEPLOY_GATE_EXTRA_DOMAINS:
+            dcfg = s_domains_cfg.get(dom)
+            enabled = isinstance(dcfg, dict) and bool(dcfg.get("enabled"))
+            if enabled or (sid, dom) in hb_by_key:
+                required.append(dom)
+        for dom in required:
+            if (sid, dom) not in hb_by_key:
+                _deploy_gate_add_reason(
+                    s_reasons, f"missing_heartbeat:{sid}:{dom}")
+        for r in s_reasons:
+            _deploy_gate_add_reason(reasons, r)
+        servers_summary[sid] = {
+            "drained": drained,
+            "node_status": node_state,
+            "reasons": list(s_reasons),
+        }
+
+    return {
+        "idle": not reasons,
+        "reasons": reasons,
+        "active_leases": active_leases,
+        "waiting": waiting_count,
+        "servers": servers_summary,
+        "domains": _deploy_gate_domains_summary(heartbeat_domains),
+    }
+
+
+@app.get("/api/cluster/deploy-gate/status")
+def api_cluster_deploy_gate_status(request: Request):
+    """管理员只读部署空闲闸门：聚合中心在途/租约/等待/心跳与节点 BFF。"""
+    _require_admin(request)
+    with _cluster_cv:
+        _cluster_ensure()
+    snap = _cluster_observation_snapshot()
+    server_time = time.time()
+    active_forwards = _forward_active_count()
+    servers_cfg = [s for s in _servers_cfg() if isinstance(s, dict)]
+    tokens = _agent_plain_tokens()
+    if not isinstance(tokens, dict):
+        tokens = {}
+    node_statuses = {}
+    for s in servers_cfg:
+        sid = str(s.get("id") or "")
+        if not sid or sid == "local":
+            continue
+        if not bool(s.get("enabled", True)):
+            continue
+        if sid in node_statuses:
+            continue
+        host = _agent_host(s)
+        tok = str(tokens.get(sid) or "")
+        if not host or not tok:
+            node_statuses[sid] = None
+            continue
+        url = (f"http://{host}:{_agent_port(s)}"
+               "/agent/proxy/5569/api/status")
+        try:
+            d = _agent_get_json(url, tok,
+                                timeout=_DEPLOY_GATE_NODE_TIMEOUT_S)
+        except Exception:
+            d = None
+        node_statuses[sid] = d if isinstance(d, dict) else None
+    result = _deploy_gate_evaluate(
+        server_time=server_time,
+        active_forwards=active_forwards,
+        leases=snap.get("leases"),
+        waiting=snap.get("waiting"),
+        heartbeat_domains=snap.get("domains"),
+        servers_cfg=servers_cfg,
+        node_statuses=node_statuses,
+    )
+    payload = {
+        "ok": True,
+        "idle": result["idle"],
+        "reasons": result["reasons"],
+        "server_time": server_time,
+        "active_forwards": active_forwards,
+        "active_leases": result["active_leases"],
+        "waiting": result["waiting"],
+        "servers": result["servers"],
+        "domains": result["domains"],
+    }
+    return JSONResponse(payload, headers={"Cache-Control": "no-store"})
 
 
 # ==================== 每机 Agent：安装与分发（阶段 B 基础） ====================
