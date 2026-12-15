@@ -733,7 +733,7 @@ curl -H "X-Api-Key: ih-..." -X POST http://<IP>:5576/api/speak \
 | 图像与 TTS 同时请求 | 按到达顺序 FIFO 排队，不共存 |
 | 空闲 | 不自动卸载 |
 
-> **P1 Qwen TTS 双重准入修复（2026-12-15，0.39.70，本地实现，待 push/部署）**：tts_multi 仅在实际入队回调携带节点令牌、独立 `TTS_GATEWAY_KEY` 与 dispatch 标记；BFF 要求回环来源并校验全部凭据，中心和 Agent 剥离伪造头；快速路径只跳重复 `_admit`，仍保留租约与 begin/end。Agent 升至 0.7.3 并需离线签名发布。新增 `tests/test_tts_gateway_double_admission.py`。
+> **P1 Qwen TTS 双重准入修复（2026-12-15，0.39.70，已合并 main `82a68a5` 并部署 50/70/71）**：tts_multi 仅在实际入队回调携带节点令牌、独立 `TTS_GATEWAY_KEY` 与 dispatch 标记；BFF 要求 node 角色、回环来源并校验全部凭据，中心和 Agent 剥离伪造头；快速路径只跳重复 `_admit`，仍保留租约与 begin/end。Agent 0.7.3 已离线签名、验签并发布，70/71 实际运行版本与哈希一致。生产 CLI 三次空闲采样、滚动重启、release 与 OCR 临时规则清理均通过；恢复后公开接口正常，OCR/PADDLEOCR serving/waiting=0。完整 pytest 654 passed、10 个既有失败，未增加；本项不代表 P1 全部完成。
 
 > **P0b 租约历史清理（2026-12-15，0.39.69，已合并 main `7a66235` 并部署 50/70/71）**：新增每日 released 历史清理，保留每服务器最大 epoch；active 与未知时间行不删；不改活动租约、内存观测或模型行为。默认保留 7 天，`IMAGEHUB_CLUSTER_HISTORY_TTL_S` 可覆盖（最小 3600s）。生产 CLI 三次空闲采样与恢复验收通过，完整 pytest 646 passed、10 个既有失败。
 

@@ -1,11 +1,19 @@
 ImageHub
 
-2026-12-15  v0.39.70 P1 Qwen TTS 双重准入修复（本地实现，待 push/部署）：
+2026-12-15  v0.39.70 P1 Qwen TTS 双重准入修复已合并 main 并部署 50/70/71：
+- main 快进至 `82a68a5`；三机 `/api/status` 或部署文件版本均为 0.39.70、BFF 服务 active，app.py SHA-256 均为 `308a85c28decb92ddda844fde7b6712990b3f1352036076cc74412d163397030`。
+- 70/71 实际运行 `/opt/Aster/agent/agent.py`，Agent 均为 0.7.3、服务 active，SHA-256 均为 `a6c44e0d3331aea6e1466a68e361144f94921536c1d369c2249b2aa484f504b5`；中心 `/opt/Aster/agent.py`、`agent-release.json`、`agent-services.json` 已发布，离线签名与中心公钥验签通过。
+- 回滚备份：50 `/opt/Aster/app.py.bak-20261215-0.39.69-before-82a68a5`；70/71 `/opt/vLLM/imagehub/app.py.bak-20261215-0.39.69-before-82a68a5`。
+- CLI engage/verify/release 全流程通过；连续三次空闲采样，50→71→70 重启并完成 Agent 更新后复验；release 恢复两节点 drain，71 的 5555/5562 临时规则全部删除。
+- 恢复后中心公开 `/api/version`、`/api/models` 均为 HTTP 200，版本 0.39.70；`active_forwards=0`、`active_leases=0`、`waiting=0`，未 drain 状态按预期 `idle=false`；OCR/PADDLEOCR health 均为 HTTP 200、serving/waiting=0。未触发真实 GPU 生成。
+- 聚焦 51 passed（其中既有 `test_tts_bff` 2 项失败保持）；完整 pytest 654 passed、10 个既有失败，失败集合未增加。本项只完成 Qwen 双重准入专项，不代表 P1 全部完成。
+
+2026-12-15  v0.39.70 P1 Qwen TTS 双重准入修复实现记录：
 - `tts_multi` 代理 worker 在实际入队的 speak/design/clone/adapter 回调携带 `X-Node-Token`、`X-TTS-Gateway-Key`（独立 `TTS_GATEWAY_KEY`）与 `X-TTS-Gateway-Dispatched: 1`；状态/注册请求不带标记。
 - BFF 要求 node 角色 + 回环来源 + 节点令牌 + 独立网关凭据 + 标记同时匹配；中心与 Agent 均剥离客户端伪造的同名头。
 - `_tts_generation(..., gateway_dispatched=True)` 只跳过重复 `_admit`，仍执行 `_tts_lease_acquire`/`_tts_lease_put` 与 begin/end；普通请求不变。
 - Agent 0.7.3：代理转发剥离 `X-Node-Token` 与 `X-TTS-Gateway-Dispatched`，随后才按白名单注入节点令牌；按离线签名流程发布。
-- 新增 `tests/test_tts_gateway_double_admission.py` 与中心转发剥离测试；聚焦 51 passed（既有 `test_tts_bff` 2 项失败保持）；完整回归与生产验收待完成。
+- 新增 `tests/test_tts_gateway_double_admission.py` 与中心转发剥离测试；聚焦 51 passed（其中既有 `test_tts_bff` 2 项失败保持）；完整 pytest 654 passed、10 个既有失败，失败集合未增加。生产部署与恢复验收见上条。
 
 2026-12-15  v0.39.69 P0b 租约历史清理已合并 main 并部署 50/70/71：
 - main 快进至 `7a66235`；三机 `/api/version=0.39.69`、服务 active。app.py SHA-256 均为 `cc01cde5f87c55ab1ba912712c7dfcec78e06c1aed6e8b77685d9d0a32ce5de5`。
