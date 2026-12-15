@@ -59,6 +59,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from starlette.concurrency import run_in_threadpool
 from urllib.parse import quote
 from pydantic import BaseModel
+from tts_multi.common import safe_kill
 
 APP_VERSION = "0.39.77"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-15"
@@ -2052,6 +2053,8 @@ def _pid_on_port_strict(port):
     if result.returncode != 0:
         raise RuntimeError(f"端口 {port} 探测失败")
     m = re.search(r"pid=(\d+)", result.stdout)
+    if result.stdout.strip() and not m:
+        raise RuntimeError(f"端口 {port} 存在监听但无法确认 PID")
     return int(m.group(1)) if m else None
 
 
@@ -2105,7 +2108,169 @@ def _tts_detail(body):
 
 def _tts_worker(port):
     return _tts["workers"].setdefault(
-        port, {"proc": None, "state": "stopped", "error": None})
+        port, {"proc": None, "pid": None, "state": "stopped", "error": None})
+
+
+def _proc_state_starttime(pid):
+    pid = int(pid)
+    if pid <= 0:
+        raise ValueError("invalid pid")
+    with open(f"/proc/{pid}/stat", "rb") as f:
+        data = f.read()
+    tail = data[data.rindex(b")") + 2:].split()
+    return tail[0].decode("ascii", "ignore"), tail[19].decode("ascii", "ignore")
+
+
+def _pid_exited(pid, starttime=None):
+    """不存在、starttime 已变化或 zombie 表示原进程消失；未知失败。"""
+    try:
+        state, current_starttime = _proc_state_starttime(pid)
+    except FileNotFoundError:
+        return True
+    except (OSError, ValueError, TypeError, IndexError, AttributeError):
+        return False
+    if starttime is not None and current_starttime != str(starttime):
+        return True
+    return state == "Z"
+
+
+def _read_proc_argv(pid):
+    with open(f"/proc/{int(pid)}/cmdline", "rb") as f:
+        return [x.decode("utf-8", "ignore")
+                for x in f.read().split(b"\0") if x]
+
+
+def _tts_cmdline_matches(argv, port):
+    joined = " ".join(argv)
+    if "tts_service.app" not in joined:
+        return False
+    port = str(int(port))
+    for i, arg in enumerate(argv):
+        if arg == "--port" and i + 1 < len(argv) and argv[i + 1] == port:
+            return True
+        if arg == f"--port={port}":
+            return True
+    return False
+
+
+def _tts_track_adopted_pid(pid, port):
+    """先尝试 pidfd 固定身份，再复核命令行、UID 与 starttime。"""
+    fd = None
+    try:
+        try:
+            fd = os.pidfd_open(int(pid))
+        except (AttributeError, OSError):
+            # 与 safe_kill 一致：无 pidfd 时用前后一致的 starttime fencing。
+            fd = None
+        _state, starttime = _proc_state_starttime(pid)
+        argv = _read_proc_argv(pid)
+        if not _tts_cmdline_matches(argv, port):
+            raise ValueError("not a matching TTS worker")
+        if os.stat(f"/proc/{int(pid)}").st_uid != os.getuid():
+            raise ValueError("TTS worker UID mismatch")
+        _state, current_starttime = _proc_state_starttime(pid)
+        if current_starttime != starttime:
+            raise ValueError("TTS worker PID reused during adoption")
+        return {"pid": int(pid), "pidfd": fd, "starttime": starttime}
+    except (OSError, ValueError, TypeError, AttributeError, IndexError):
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        return None
+
+
+def _tts_scan_worker_pids(port):
+    """扫描本机同端口 TTS cmdline，包括尚未/不再监听的进程。"""
+    try:
+        names = os.listdir("/proc")
+    except OSError:
+        return None
+    pids = []
+    for name in names:
+        if not name.isdigit() or int(name) == os.getpid():
+            continue
+        try:
+            argv = _read_proc_argv(int(name))
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except OSError:
+            try:
+                if os.stat(f"/proc/{int(name)}").st_uid != os.getuid():
+                    continue
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            except OSError:
+                return None
+            return None
+        if _tts_cmdline_matches(argv, port):
+            pids.append(int(name))
+    return pids
+
+
+def _tts_adopted_record_exited(record):
+    """已复用的 PID 不是可释放的旧进程；等复用进程也消失后再确认。"""
+    if not record.get("starttime"):
+        return False
+    try:
+        state, starttime = _proc_state_starttime(record["pid"])
+    except FileNotFoundError:
+        return True
+    except (OSError, ValueError, TypeError, IndexError, AttributeError):
+        return False
+    if starttime != str(record["starttime"]):
+        return False
+    return state == "Z"
+
+
+def _tts_port_pid_adopt_conflict(st, pid):
+    """监听 PID 若已是 adopted 记录的新进程，禁止端口兜底误杀。"""
+    for record in st.get("adopted") or []:
+        if int(record.get("pid") or 0) != int(pid):
+            continue
+        expected = record.get("starttime")
+        if not expected:
+            return True
+        try:
+            _state, current = _proc_state_starttime(pid)
+        except (OSError, ValueError, TypeError, IndexError, AttributeError):
+            return True
+        if current != str(expected):
+            return True
+    return False
+
+
+def _tts_close_adopted(records):
+    for record in records:
+        try:
+            os.close(record["pidfd"])
+        except (OSError, KeyError, TypeError):
+            pass
+
+
+def _tts_worker_release_confirmed(port, st):
+    """Popen、/proc 与 strict 端口三路都确认，才允许释放执行权。"""
+    if st.get("adopt_scan_unknown"):
+        return False
+    proc = st.get("proc")
+    try:
+        if proc is not None and proc.poll() is None:
+            return False
+    except Exception:
+        return False
+    pid = st.get("pid")
+    if pid is None and proc is not None:
+        pid = getattr(proc, "pid", None)
+    adopted = st.get("adopted") or []
+    if any(not _tts_adopted_record_exited(record) for record in adopted):
+        return False
+    if not adopted and pid is not None and not _pid_exited(pid):
+        return False
+    try:
+        return _pid_on_port_strict(port) is None
+    except Exception:
+        return False
 
 
 def _asr_gateway_unload():
@@ -2283,6 +2448,29 @@ def _asr_resource_session(timeout=900):
         _asr_active_dec()
 
 
+def _tts_ready_reuse_safe(st, port):
+    """ready 快速复用仅限身份唯一且与当前监听完全一致的 adopted。"""
+    if st.get("adopt_scan_unknown"):
+        return False
+    adopted = st.get("adopted") or []
+    if not adopted:
+        return True
+    if st.get("proc") is not None or len(adopted) != 1:
+        return False
+    record = adopted[0]
+    expected = record.get("starttime")
+    if not expected:
+        return False
+    try:
+        pid = int(record["pid"])
+        if _pid_on_port_strict(port) != pid:
+            return False
+        state, current = _proc_state_starttime(pid)
+    except (OSError, ValueError, TypeError, IndexError, AttributeError):
+        return False
+    return current == str(expected) and state != "Z"
+
+
 def _tts_start(timeout=300):
     """启动 2 个 TTS worker（GPU0/1），每个都加载三个模型。"""
     with _tts_lock:
@@ -2292,9 +2480,12 @@ def _tts_start(timeout=300):
             st = _tts_worker(w["port"])
             health = _tts_json("/health", timeout=2, port=w["port"])
             if health and health.get("state") == "ready":
-                st["state"] = "ready"
-                st["error"] = None
-                continue
+                if _tts_ready_reuse_safe(st, w["port"]):
+                    st["state"] = "ready"
+                    st["error"] = None
+                    continue
+                st["state"] = "error"
+                st["error"] = "TTS adopted worker ready 身份不安全"
             if health and health.get("state") == "error":
                 st["state"] = "error"
                 st["error"] = health.get("error") or "TTS 加载失败"
@@ -2308,6 +2499,17 @@ def _tts_start(timeout=300):
             _tts["error"] = None
             return True
 
+        # adopted 非 ready 或扫描身份未知时，先完整停止；未确认绝不启动新 proc。
+        if any((_tts_worker(w["port"]).get("adopt_scan_unknown")
+                or (_tts_worker(w["port"]).get("adopted")
+                    and _tts_worker(w["port"]).get("state") != "ready"))
+               for w in TTS_WORKERS):
+            _tts_stop(reset_error=False)
+            if not _tts_local_workers_stopped():
+                _tts["state"] = "stopping"
+                _tts["error"] = "TTS adopted worker 停止未确认，禁止启动新 worker"
+                return False
+
         # 只有确实要启动 worker 时才释放 ASR
         _asr_gateway_unload()
         if not os.path.exists(TTS_PY):
@@ -2320,9 +2522,11 @@ def _tts_start(timeout=300):
                 _tts["error"] = f"模型目录不存在: {path}"
                 return False
 
-        # 2) 启动缺失的 worker
+        # 2) 启动缺失的 worker；已健康的 adopted/直连 worker 直接复用
         for w in TTS_WORKERS:
             st = _tts_worker(w["port"])
+            if st.get("state") == "ready":
+                continue
             proc = st.get("proc")
             if proc and proc.poll() is None:
                 continue
@@ -2361,6 +2565,7 @@ def _tts_start(timeout=300):
             finally:
                 log.close()
             st["proc"] = proc
+            st["pid"] = proc.pid
             st["state"] = "loading"
             st["error"] = None
 
@@ -2406,17 +2611,37 @@ def _tts_start(timeout=300):
 
 
 def _tts_stop(timeout=60, reset_error=True):
-    """停止所有 TTS worker，并清理仍占用端口的残留进程。"""
+    """停止所有 TTS worker；未经进程与端口复核不得丢弃身份或报告 stopped。"""
     with _tts_lock:
         procs = []
+        adopted = []
+        legacy_adopted = []
+        proc_pids = set()
+        adopted_pids = set()
         for w in TTS_WORKERS:
             st = _tts_worker(w["port"])
             proc = st.get("proc")
-            if proc and proc.poll() is None:
-                proc.terminate()
-                procs.append(proc)
-            st["proc"] = None
-            st["state"] = "stopped"
+            st["state"] = "stopping"
+            if proc is not None:
+                st["pid"] = st.get("pid") or getattr(proc, "pid", None)
+                try:
+                    if proc.poll() is None:
+                        proc.terminate()
+                        procs.append(proc)
+                        proc_pids.add(int(proc.pid))
+                except Exception as e:
+                    logger.warning(f"TTS worker {w['port']} 终止失败: {e}")
+            # proc 与 adopted 是独立所有权记录；同 PID 才由 proc 路径去重。
+            for record in st.get("adopted") or []:
+                pid = int(record["pid"])
+                if pid in proc_pids or pid in adopted_pids:
+                    continue
+                adopted.append((w["port"], record))
+                adopted_pids.add(pid)
+            if (proc is None and not st.get("adopted")
+                    and st.get("pid") is not None
+                    and int(st["pid"]) not in proc_pids):
+                legacy_adopted.append((w["port"], int(st["pid"])))
         for proc in procs:
             try:
                 proc.wait(timeout)
@@ -2425,32 +2650,108 @@ def _tts_stop(timeout=60, reset_error=True):
                 try:
                     proc.wait(10)
                 except subprocess.TimeoutExpired:
-                    pass
+                    logger.warning(f"TTS worker PID {proc.pid} SIGKILL 后仍未退出")
+        for port, record in adopted:
+            pid = int(record["pid"])
+            starttime = record.get("starttime")
+            if not starttime:
+                logger.warning(
+                    f"TTS worker {port} PID {pid} 缺少原始 starttime，禁止发信号")
+                continue
+            if _pid_exited(pid, starttime):
+                continue
+            if not safe_kill(pid, signal.SIGTERM,
+                             expect_substr="tts_service.app",
+                             expect_uid=os.getuid(), pidfd=record.get("pidfd")):
+                logger.warning(f"TTS worker {port} PID {pid} 身份复核失败，未发信号")
+                continue
+            t0 = time.time()
+            while (time.time() - t0 < timeout
+                   and not _pid_exited(pid, starttime)):
+                time.sleep(1)
+            if not _pid_exited(pid, starttime):
+                safe_kill(pid, signal.SIGKILL,
+                          expect_substr="tts_service.app",
+                          expect_uid=os.getuid(), pidfd=record.get("pidfd"))
+        for port, pid in legacy_adopted:
+            if _pid_exited(pid):
+                continue
+            if not safe_kill(pid, signal.SIGTERM,
+                             expect_substr="tts_service.app",
+                             expect_uid=os.getuid()):
+                continue
+            t0 = time.time()
+            while time.time() - t0 < timeout and not _pid_exited(pid):
+                time.sleep(1)
+            if not _pid_exited(pid):
+                safe_kill(pid, signal.SIGKILL,
+                          expect_substr="tts_service.app",
+                          expect_uid=os.getuid())
         for w in TTS_WORKERS:
-            pid = _pid_on_port(w["port"])
+            try:
+                pid = _pid_on_port_strict(w["port"])
+            except Exception as e:
+                logger.warning(f"TTS worker {w['port']} 端口复核失败: {e}")
+                continue
             if pid:
-                try:
-                    os.kill(pid, signal.SIGTERM)
-                except Exception:
-                    pass
+                st = _tts_worker(w["port"])
+                if _tts_port_pid_adopt_conflict(st, pid):
+                    logger.warning(
+                        f"TTS 端口 {w['port']} PID {pid} 已复用或身份未知，"
+                        "禁止端口兜底发信号")
+                    continue
+                if not safe_kill(pid, signal.SIGTERM,
+                                 expect_substr="tts_service.app",
+                                 expect_uid=os.getuid()):
+                    logger.warning(f"TTS 端口 {w['port']} PID {pid} 身份不符，未发信号")
+                    continue
                 t0 = time.time()
-                while time.time() - t0 < timeout and _pid_on_port(w["port"]):
-                    time.sleep(1)
-                pid = _pid_on_port(w["port"])
-                if pid:
+                while time.time() - t0 < timeout:
                     try:
-                        os.kill(pid, signal.SIGKILL)
+                        if _pid_on_port_strict(w["port"]) is None:
+                            break
                     except Exception:
                         pass
-        _tts["proc"] = None
-        _tts["state"] = "stopped"
-        if reset_error:
+                    time.sleep(1)
+                try:
+                    pid = _pid_on_port_strict(w["port"])
+                except Exception:
+                    continue
+                if pid:
+                    if _tts_port_pid_adopt_conflict(st, pid):
+                        logger.warning(
+                            f"TTS 端口 {w['port']} PID {pid} 在 TERM 后已复用"
+                            "或身份未知，禁止 SIGKILL")
+                        continue
+                    safe_kill(pid, signal.SIGKILL,
+                              expect_substr="tts_service.app",
+                              expect_uid=os.getuid())
+        all_stopped = True
+        for w in TTS_WORKERS:
+            st = _tts_worker(w["port"])
+            if _tts_worker_release_confirmed(w["port"], st):
+                _tts_close_adopted(st.get("adopted") or [])
+                st["adopted"] = []
+                st["proc"] = None
+                st["pid"] = None
+                st["state"] = "stopped"
+                st["error"] = None
+            else:
+                st["state"] = "stopping"
+                st["error"] = "TTS worker 停止未确认"
+                all_stopped = False
+        _tts["proc"] = (None if all_stopped or not TTS_WORKERS else
+                        _tts_worker(TTS_WORKERS[0]["port"]).get("proc"))
+        _tts["state"] = "stopped" if all_stopped else "stopping"
+        if reset_error and all_stopped:
             _tts["error"] = None
+        elif not all_stopped:
+            _tts["error"] = "TTS worker 停止未确认"
 
 
 def _tts_config_busy():
     if (_tts.get("active", 0) > 0 or _tts.get("pending", 0) > 0
-            or _tts.get("state") == "loading"):
+            or _tts.get("state") in ("loading", "stopping")):
         return True
     try:
         if _sched is not None:
@@ -2468,13 +2769,19 @@ def _apply_tts_worker_specs(specs):
         return False
     if _tts_config_busy():
         raise HTTPException(409, "TTS 正在加载/生成，请先释放 TTS 再修改 GPU 配置")
-    if _tts.get("state") != "stopped" or any(
-            _tts_worker(w["port"]).get("proc") for w in TTS_WORKERS):
+    if (_tts.get("state") != "stopped" or any(
+            _tts_worker(w["port"]).get("proc")
+            or _tts_worker(w["port"]).get("pid")
+            or _tts_worker(w["port"]).get("adopted")
+            for w in TTS_WORKERS)):
         _tts_stop()
+        if not _tts_local_workers_stopped():
+            raise HTTPException(409, "TTS worker 停止未确认，保留原 GPU 配置")
     TTS_WORKERS[:] = specs
     with _tts_lock:
         _tts["workers"] = {
-            w["port"]: {"proc": None, "state": "stopped", "error": None}
+            w["port"]: {"proc": None, "pid": None,
+                        "state": "stopped", "error": None}
             for w in specs
         }
         _tts["proc"] = None
@@ -2487,16 +2794,60 @@ def _apply_tts_worker_specs(specs):
 
 
 def _tts_adopt():
-    """BFF 重启后接管仍在运行的 TTS worker。"""
+    """接管全部匹配 worker；pidfd、cmdline、UID、starttime 均需核验。"""
     for w in TTS_WORKERS:
-        health = _tts_json("/health", timeout=2, port=w["port"])
-        st = _tts_worker(w["port"])
-        if health and health.get("ok"):
-            st["state"] = "ready"
+        port = w["port"]
+        health = _tts_json("/health", timeout=2, port=port)
+        st = _tts_worker(port)
+        records = st.setdefault("adopted", [])
+        by_pid = {int(record["pid"]): record for record in records}
+        unknown = False
+        scanned = _tts_scan_worker_pids(port)
+        st["adopt_scan_unknown"] = scanned is None
+        if scanned is None:
+            unknown = True
+            candidates = []
+        else:
+            candidates = list(scanned)
+        listener_pid = None
+        try:
+            listener_pid = _pid_on_port_strict(port)
+        except Exception as e:
+            if health:
+                unknown = True
+                st["error"] = f"TTS worker {port} PID 探测失败: {e}"
+        if health and listener_pid is None:
+            unknown = True
+            st["error"] = st.get("error") or f"TTS worker {port} PID 未知"
+        if listener_pid is not None and listener_pid not in candidates:
+            candidates.append(listener_pid)
+        for pid in candidates:
+            if pid in by_pid:
+                continue
+            record = _tts_track_adopted_pid(pid, port)
+            if record is None:
+                unknown = True
+                # 未核验身份也必须留下不可释放记录，不能被最终确认顺手清掉。
+                record = {"pid": int(pid), "pidfd": None, "starttime": None}
+            records.append(record)
+            by_pid[pid] = record
+        st["pid"] = records[0]["pid"] if records else None
+        if health:
+            if unknown or listener_pid not in by_pid:
+                st["state"] = "error"
+                st["error"] = st.get("error") or "TTS worker 身份未完整核验"
+            elif health.get("ok"):
+                st["state"] = "ready"
+                st["error"] = None
+            else:
+                st["state"] = health.get("state", "error")
+                st["error"] = health.get("error")
+        elif unknown or records or st.get("proc") is not None:
+            st["state"] = "error"
+            st["error"] = "TTS worker 进程仍存在但未确认健康/监听"
+        else:
+            st["state"] = "stopped"
             st["error"] = None
-        elif health:
-            st["state"] = health.get("state", "error")
-            st["error"] = health.get("error")
     states = [_tts_worker(w["port"])["state"] for w in TTS_WORKERS]
     if all(s == "ready" for s in states):
         _tts["state"] = "ready"
@@ -2508,6 +2859,9 @@ def _tts_adopt():
                               if _tts_worker(w["port"])["state"] == "error"), None)
     elif any(s == "loading" for s in states):
         _tts["state"] = "loading"
+    elif all(s == "stopped" for s in states):
+        _tts["state"] = "stopped"
+        _tts["error"] = None
 
 
 def _wav_duration_bytes(data):
@@ -11464,7 +11818,9 @@ def _tts_lease_acquire(wait_s=600, observe_wait=False):
                         _TTS_LEASE_CV.wait(min(1.0, left))
                         continue
                     if (_TTS_LEASE["id"]
-                            and time.time() < _TTS_LEASE["expires"]):
+                            and time.time() < _TTS_LEASE["expires"]
+                            and _tts_lease_token() not in _TTS_LEASE.get(
+                                "late_releases", {})):
                         _TTS_LEASE["users"] = int(
                             _TTS_LEASE.get("users") or 0) + 1
                         _tts_lease_start_renewer_locked()
@@ -11490,14 +11846,24 @@ def _tts_lease_acquire(wait_s=600, observe_wait=False):
                 logger.warning(f"TTS 租约申请失败: {str(e)[:160]}")
             token = ""
             rel_token = ""
+            late_pending = False
             with _TTS_LEASE_CV:
                 _TTS_LEASE["acquiring"] = False
-                if ok and not _TTS_LEASE.get("releasing"):
-                    _TTS_LEASE.update(id=str(d.get("lease_id") or ""),
-                                      epoch=int(d.get("epoch") or 0),
+                granted_key = f"{d.get('lease_id')}:{int(d.get('epoch') or 0)}"
+                late_pending = granted_key in _TTS_LEASE.get("late_releases", {})
+                if (ok and not _TTS_LEASE.get("releasing")
+                        and not late_pending):
+                    lid = str(d.get("lease_id") or "")
+                    epoch = int(d.get("epoch") or 0)
+                    same_generation = (
+                        _TTS_LEASE["id"] == lid
+                        and int(_TTS_LEASE["epoch"] or 0) == epoch)
+                    users = (int(_TTS_LEASE.get("users") or 0) + 1
+                             if same_generation else 1)
+                    _TTS_LEASE.update(id=lid, epoch=epoch,
                                       expires=float(d.get("expires_at") or
                                                     time.time() + 1800),
-                                      users=1)
+                                      users=users)
                     _tts_lease_start_renewer_locked()
                     token = _tts_lease_token()
                 else:
@@ -11507,15 +11873,31 @@ def _tts_lease_acquire(wait_s=600, observe_wait=False):
             if token:
                 return token
             granted = f"{d.get('lease_id')}:{int(d.get('epoch') or 0)}"
-            if not ok and d.get("lease_id") and granted != rel_token:
+            if (not ok and d.get("lease_id") and granted != rel_token
+                    and not late_pending):
+                lid = str(d.get("lease_id") or "")
+                epoch = int(d.get("epoch") or 0)
+                # 首次同步网络前登记，但不启动后台，覆盖在途竞态窗口。
+                _tts_late_release_mark(lid, epoch, first_sync=True)
                 try:
                     _center_lease_post(
                         "/api/cluster/lease/release",
-                        {"lease_id": str(d.get("lease_id") or ""),
-                         "epoch": int(d.get("epoch") or 0),
+                        {"lease_id": lid, "epoch": epoch,
                          "domain": "TTS"}, timeout=15)
+                except urllib.error.HTTPError as e:
+                    if e.code == 404:
+                        _tts_late_release_clear(lid, epoch)
+                    else:
+                        logger.warning(f"TTS 回退刚授予的租约失败: HTTP {e.code}")
+                        _tts_late_release_defer(lid, epoch)
                 except Exception as e:
                     logger.warning(f"TTS 回退刚授予的租约失败: {str(e)[:160]}")
+                    _tts_late_release_defer(lid, epoch)
+                else:
+                    _tts_late_release_clear(lid, epoch)
+            elif late_pending:
+                # 同一迟到代次只能等原 pending 释放，不能取消 pending 后复用。
+                _tts_late_release_start_retry()
             if time.time() >= deadline:
                 return ""
             _mark_wait()
@@ -11525,6 +11907,94 @@ def _tts_lease_acquire(wait_s=600, observe_wait=False):
             _tts_obs_wait_exit(obs_wait_key)
 
 
+def _tts_late_release_mark(lid, ep, first_sync=False):
+    with _TTS_LEASE_CV:
+        key = f"{lid}:{ep}"
+        pending = _TTS_LEASE.setdefault("late_releases", {})
+        pending[key] = (lid, ep)
+        if first_sync:
+            _TTS_LEASE.setdefault("late_release_sync", set()).add(key)
+        else:
+            _TTS_LEASE.setdefault("late_release_sync", set()).discard(key)
+
+
+def _tts_late_release_clear(lid, ep):
+    with _TTS_LEASE_CV:
+        key = f"{lid}:{ep}"
+        if _TTS_LEASE.get("late_releases", {}).get(key) == (lid, ep):
+            _TTS_LEASE["late_releases"].pop(key, None)
+        _TTS_LEASE.setdefault("late_release_sync", set()).discard(key)
+        _TTS_LEASE_CV.notify_all()
+
+
+def _tts_late_release_defer(lid, ep):
+    """独立保存迟到 grant；失败重试不得改写当前代次的 release_token。"""
+    _tts_late_release_mark(lid, ep)
+    _tts_late_release_start_retry()
+
+
+def _tts_late_release_start_retry():
+    with _TTS_LEASE_CV:
+        pending = _TTS_LEASE.get("late_releases", {})
+        first_sync = _TTS_LEASE.get("late_release_sync", set())
+        if not any(key not in first_sync for key in pending):
+            return
+        t = _TTS_LEASE_THREAD.get("late_release")
+        if t is not None and t.is_alive():
+            return
+        t = threading.Thread(target=_tts_late_release_retry, daemon=True,
+                             name="tts-late-lease-release")
+        _TTS_LEASE_THREAD["late_release"] = t
+        t.start()
+
+
+def _tts_late_release_retry():
+    while True:
+        with _TTS_LEASE_CV:
+            pending = _TTS_LEASE.setdefault("late_releases", {})
+            first_sync = _TTS_LEASE.get("late_release_sync", set())
+            items = [value for key, value in pending.items()
+                     if key not in first_sync]
+            if not items:
+                if (_TTS_LEASE_THREAD.get("late_release")
+                        is threading.current_thread()):
+                    _TTS_LEASE_THREAD["late_release"] = None
+                _TTS_LEASE_CV.notify_all()
+                return
+        failed = False
+        for lid, ep in items:
+            with _TTS_LEASE_CV:
+                current_same = (_TTS_LEASE.get("id") == lid
+                                and int(_TTS_LEASE.get("epoch") or 0) == ep)
+                current_users = int(_TTS_LEASE.get("users") or 0)
+                if _TTS_LEASE.get("late_releases", {}).get(
+                        f"{lid}:{ep}") != (lid, ep):
+                    continue
+                if current_same:
+                    # 防御已安装代次：users>0 会释放执行权，users=0 也可能正在 hard。
+                    logger.warning(
+                        f"TTS 迟到租约 {lid}:{ep} 已安装(users={current_users})，"
+                        "跳过直接 release")
+                    failed = True
+                    continue
+            try:
+                _center_lease_post(
+                    "/api/cluster/lease/release",
+                    {"lease_id": lid, "epoch": ep, "domain": "TTS"},
+                    timeout=15)
+            except urllib.error.HTTPError as e:
+                if e.code != 404:
+                    failed = True
+                    continue
+            except Exception as e:
+                failed = True
+                logger.warning(f"TTS 迟到租约重试释放失败: {str(e)[:160]}")
+                continue
+            _tts_late_release_clear(lid, ep)
+        if failed:
+            time.sleep(5)
+
+
 def _tts_domain_idle_for_release():
     """pending/父 job 不代表执行；single-flight 已保证 users=0。"""
     with _cond:
@@ -11532,19 +12002,16 @@ def _tts_domain_idle_for_release():
 
 
 def _tts_local_workers_stopped():
-    """确认 BFF 托管 worker 状态和端口均已释放；未知失败。"""
+    """确认 BFF 托管 worker 的 Popen、/proc 与端口均已释放；未知失败。"""
     with _tts_lock:
         if _tts.get("state") != "stopped":
             return False
         for w in TTS_WORKERS:
             st = _tts_worker(w["port"])
-            proc = st.get("proc")
-            if st.get("state") != "stopped" or (proc and proc.poll() is None):
+            if (st.get("state") != "stopped"
+                    or not _tts_worker_release_confirmed(w["port"], st)):
                 return False
-    try:
-        return all(_pid_on_port_strict(w["port"]) is None for w in TTS_WORKERS)
-    except Exception:
-        return False
+    return True
 
 
 def _tts_gateway_json(path, method="GET", timeout=10, payload=None):
@@ -11565,6 +12032,17 @@ def _tts_gateway_json(path, method="GET", timeout=10, payload=None):
     return result
 
 
+def _tts_gateway_unblock(hold_token):
+    """unblock 必须明确 ok；若回显 token 则必须与当前代次一致。"""
+    result = _tts_gateway_json(
+        "/api/unblock", method="POST", timeout=15,
+        payload={"hold_token": hold_token})
+    if (result.get("ok") is not True
+            or ("hold_token" in result
+                and result.get("hold_token") != hold_token)):
+        raise RuntimeError("TTS 网关未确认 unblock")
+
+
 def _tts_release_domain_once(lid, ep):
     """本地停止→网关 hard+hold→健康核验→中心 release→同 token unblock。"""
     with _TTS_LEASE_CV:
@@ -11573,8 +12051,7 @@ def _tts_release_domain_once(lid, ep):
                            and bool(resume_token))
     if unblock_pending:
         # 中心已确认释放：响应丢失后只重试同 token unblock，不再 hard 卸载。
-        _tts_gateway_json("/api/unblock", method="POST", timeout=15,
-                          payload={"hold_token": resume_token})
+        _tts_gateway_unblock(resume_token)
         return
     if not _tts_domain_idle_for_release():
         raise RuntimeError("TTS 本地仍有执行任务")
@@ -11595,8 +12072,13 @@ def _tts_release_domain_once(lid, ep):
                 or active != 0 or waiting != 0):
             raise RuntimeError("TTS 网关仍有在途/等待请求或计数非法")
 
+    budget_health = _tts_gateway_json("/health", timeout=10)
+    budget = budget_health.get("hard_release_budget_s")
+    # 保留原 1800s 下限；预算必须完整覆盖并额外留 60s，上限 86400s。
+    if type(budget) is not int or not 1 <= budget <= 86340:
+        raise RuntimeError("TTS 网关 hard_release_budget_s 缺失或非法")
+    hard_timeout = max(1800, budget + 60)
     with _TTS_LEASE_CV:
-        # 首次响应丢失后必须沿用同一 token，不能换主或遗留网关 hold。
         hold_token = _TTS_LEASE.get("hold_token") or uuid.uuid4().hex
         _TTS_LEASE["hold_token"] = hold_token
         _TTS_LEASE["operation_id"] = hold_token
@@ -11604,7 +12086,7 @@ def _tts_release_domain_once(lid, ep):
     released = False
     try:
         result = _tts_gateway_json(
-            "/api/unload", method="POST", timeout=1800,
+            "/api/unload", method="POST", timeout=hard_timeout,
             payload={"hard": True, "hold": True,
                      "hold_token": hold_token, "operation_id": hold_token})
         held = (result.get("hold") is True
@@ -11615,11 +12097,20 @@ def _tts_release_domain_once(lid, ep):
             raise RuntimeError("TTS 网关 hard/hold 未全部确认")
         health = _tts_gateway_json("/health", timeout=10)
         workers = health.get("workers")
-        if health.get("ok") is not True or health.get("resident"):
-            raise RuntimeError("TTS 网关仍有驻留模型")
+        if health.get("ok") is not True or health.get("resident") is not None:
+            raise RuntimeError("TTS 网关仍有驻留模型或健康状态未知")
         if (not isinstance(workers, dict) or not workers
                 or any(type(v) is not int or v != 0 for v in workers.values())):
             raise RuntimeError("TTS 网关 worker 未全部退出")
+        generation = result.get("generation")
+        blocked = health.get("blocked")
+        if (type(generation) is not int
+                or health.get("hold_state") != "held"
+                or health.get("hold_generation") != generation
+                or not isinstance(blocked, dict)
+                or set(blocked) != set(workers)
+                or any(v is not True for v in blocked.values())):
+            raise RuntimeError("TTS 网关 hold 代次或阻塞状态不匹配")
         if type(health.get("loading_total")) is not int or health["loading_total"] != 0:
             raise RuntimeError("TTS 网关仍有加载任务")
         try:
@@ -11637,8 +12128,7 @@ def _tts_release_domain_once(lid, ep):
     finally:
         # 中心未确认释放时保留 hold 与 token，供同代次重试，绝不提前放人。
         if held and released:
-            _tts_gateway_json("/api/unblock", method="POST", timeout=15,
-                              payload={"hold_token": hold_token})
+            _tts_gateway_unblock(hold_token)
 
 
 def _tts_lease_finish_release(lid, ep):

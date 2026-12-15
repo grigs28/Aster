@@ -12,9 +12,11 @@ try:
 except Exception:                      # 兼容非包方式运行
     safe_kill = None
 import contextlib
+import contextvars
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import shutil
@@ -199,6 +201,14 @@ _draining = {}       # (model, port) -> {"since", "pid", "warned"}，缩池待�
 _rr = {}             # model -> round-robin 计数
 _rr_lock = threading.Lock()
 _pool_lock = threading.RLock()
+# 全域释放代次：hold_token 属于调用方 BFF；锁同时串行化 check-and-start。
+_release_op_lock = threading.RLock()
+_release_op = {"generation": 0, "token": "", "operation_id": "",
+               "state": "idle", "models": [], "result": None}
+_HOLD_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+HARD_TERM_TIMEOUT_S = max(0.1, float(os.environ.get("TTS_HARD_TERM_TIMEOUT_S", "20")))
+HARD_KILL_TIMEOUT_S = max(0.1, float(os.environ.get("TTS_HARD_KILL_TIMEOUT_S", "5")))
+HARD_WAIT_IDLE_S = 300
 # 端口复用等待旧进程退出的上限（秒）。旧进程忙时会由对账在任务结束后停止，
 # 加载线程在此上限内等待，避免把旧配置进程直接当新池实例复用。
 REUSE_WAIT_S = 120.0
@@ -380,18 +390,73 @@ def _with_switch_locks(model):
             lk.release()
 
 
+_admission_ticket = contextvars.ContextVar("tts_admission_ticket", default=None)
+
+
+@contextlib.contextmanager
+def _admission_scope(ticket):
+    """标记 block 前已 ADMITTED 的当前请求；ticket release 后授权自动失效。"""
+    token = _admission_ticket.set(ticket)
+    try:
+        yield ticket
+    finally:
+        _admission_ticket.reset(token)
+
+
+def _has_active_admission(model):
+    ticket = _admission_ticket.get()
+    return bool(ticket is not None and ticket.target == model
+                and ticket.state == "admitted")
+
+
+@contextlib.contextmanager
+def _admit_scoped(target, weight=1):
+    """submit 后立即关联 ticket；queued 不授权，ADMITTED 动态生效。"""
+    ticket = _sched.submit(target, weight)
+    with _admission_scope(ticket):
+        try:
+            ticket.wait()
+            yield ticket
+        finally:
+            ticket.release()
+
+
+def _start_blocked(model):
+    """所有直接/间接 worker 启动路径共用的 fail-closed 门。"""
+    try:
+        state = _release_op["state"]
+        targeted = model in _release_op["models"]
+        # held/failed 不允许任何启动，即使调用方还残留旧 ticket 上下文。
+        if state in ("failed", "held") and targeted:
+            return True
+        blocked = ((state == "draining" and targeted)
+                   or bool(_sched.is_blocked(model)))
+        if blocked and _has_active_admission(model):
+            return False       # block 前已 active 的请求必须能完成必需启动
+        return blocked
+    except Exception:
+        return True
+
+
 def _ensure_worker(model):
     """只确保 worker 进程存活（不加载模型），用于 clone 这类不需要推理的操作。"""
-    _reconcile_draining(model)
-    workers = _alive_workers(model)
-    if workers:
-        return workers[0]
-    pool = _pool(model)
-    if not pool:
+    if _start_blocked(model):
         return None
-    if not _start(model, pool[0]):
-        return None
-    return pool[0]
+    with _release_op_lock:
+        if _start_blocked(model):
+            return None
+        _reconcile_draining(model)
+        if _start_blocked(model):
+            return None
+        workers = _alive_workers(model)
+        if workers:
+            return workers[0]
+        pool = _pool(model)
+        if not pool:
+            return None
+        if not _start(model, pool[0]):
+            return None
+        return pool[0]
 
 
 # 由 BFF 托管的模型：显存/进程由 BFF 负责（它会停图像后端腾卡），网关不做显存门控
@@ -439,7 +504,11 @@ def _service_ready(model):
     已加载直接复用；未加载则拿 GPU 锁串行加载（同目标并发 admit 时
     靠锁 + 二次检查避免重复加载）。返回是否可用。
     """
+    if _start_blocked(model):
+        return False
     _reconcile_draining(model)      # 请求派活前对账，缩池端口不再参与派活
+    if _start_blocked(model):
+        return False
     if _loaded_workers(model):
         # 整池还在加载（如网关重启后 4 个 worker 并行加载）：等加载结束再派活。
         # 否则并发请求会全部压到第一个就绪的 worker（实测 4 个并发全进
@@ -928,32 +997,43 @@ def _proc_reusable_locked(key, w):
 def _start(model, w):
     key = (model, w["port"])
     info = WORKERS[model]
-    # 检查与 Popen 必须原子，避免并行 load 重复拉起同一 worker。
-    # draining/换卡的旧进程仍在时立即返回失败（由后台对账在任务结束后停），
-    # 不在请求线程里同步等待，避免长任务把加载线程卡住 120s。
-    with _pool_lock:
-        p = _procs.get(key)
-        if p is not None and p.poll() is not None:
-            _procs.pop(key, None)
-            _proc_gpus.pop(key, None)
+    if _start_blocked(model):
+        return False
+    # blocked 检查与 Popen/登记在同一把全域释放锁内，hold 不得插入其间。
+    with _release_op_lock:
+        if _start_blocked(model):
+            return False
+        # 检查与 Popen 必须原子，避免并行 load 重复拉起同一 worker。
+        # draining/换卡的旧进程仍在时立即返回失败（由后台对账在任务结束后停），
+        # 不在请求线程里同步等待，避免长任务把加载线程卡住 120s。
+        with _pool_lock:
+            if _start_blocked(model):
+                return False
+            p = _procs.get(key)
+            ent = _draining.get(key)
+            if ent is not None and not _draining_process_gone(ent, p):
+                return False       # 同 key 退出/新 Popen 均不能掩盖旧裸 PID
+            if p is not None and p.poll() is not None:
+                _procs.pop(key, None)
+                _proc_gpus.pop(key, None)
+                _draining.pop(key, None)
+                p = None
+            if p is not None:
+                return _proc_reusable_locked(key, w)
+            env = os.environ.copy()
+            # 身份签名密钥只留在 BFF，不能传给 TTS worker
+            env.pop("IMAGEHUB_IDENTITY_KEY", None)
+            env["CUDA_VISIBLE_DEVICES"] = ",".join(str(g) for g in w["gpus"])
+            log = open(f"/tmp/tts_{model}_{w['port']}.log", "ab")
+            extra = [str(x) for x in info.get("args", [])]
+            if info.get("srv_port"):
+                extra += ["--srv-port", str(w["port"] + 1)]
+            p = subprocess.Popen(
+                [info["py"], "-m", info["mod"], "--port", str(w["port"])] + extra,
+                cwd=REPO, env=env, stdout=log, stderr=log, start_new_session=True)
+            _procs[key] = p
+            _proc_gpus[key] = tuple(w["gpus"])
             _draining.pop(key, None)
-            p = None
-        if p is not None:
-            return _proc_reusable_locked(key, w)
-        env = os.environ.copy()
-        # 身份签名密钥只留在 BFF，不能传给 TTS worker
-        env.pop("IMAGEHUB_IDENTITY_KEY", None)
-        env["CUDA_VISIBLE_DEVICES"] = ",".join(str(g) for g in w["gpus"])
-        log = open(f"/tmp/tts_{model}_{w['port']}.log", "ab")
-        extra = [str(x) for x in info.get("args", [])]
-        if info.get("srv_port"):
-            extra += ["--srv-port", str(w["port"] + 1)]
-        p = subprocess.Popen(
-            [info["py"], "-m", info["mod"], "--port", str(w["port"])] + extra,
-            cwd=REPO, env=env, stdout=log, stderr=log, start_new_session=True)
-        _procs[key] = p
-        _proc_gpus[key] = tuple(w["gpus"])
-        _draining.pop(key, None)
     t0 = time.time()
     while time.time() - t0 < 120:
         if _alive_port(w["port"], model):
@@ -991,7 +1071,11 @@ def _ensure_model(model):
     最多 TTS_LOAD_PARALLEL（默认 2）个 worker 并行加载；返回是否至少一个可用。"""
     lock = _ensure_lock(model)
     with lock:
+        if _start_blocked(model):
+            return False
         _reconcile_draining(model)      # 缩池/换卡：先把旧配置端口对账出去
+        if _start_blocked(model):
+            return False
         if not _loaded_workers(model):
             _unload_asr()
         pool = _pool(model)
@@ -999,13 +1083,19 @@ def _ensure_model(model):
             return False
 
         def load_one(w):
+            if _start_blocked(model):
+                return False
             # 同一张卡串行启动+加载，跨卡才并行；避免同卡并发抢占显存
             with _gpu_load_lock(w["gpus"][0]):
+                if _start_blocked(model):
+                    return False
                 # draining 端口即使还活着也不能复用（旧配置进程），由 _start
                 # 等旧进程退出后按新配置重启。
                 if _is_draining(model, w["port"]) or not _alive_port(w["port"]):
                     if not _start(model, w):
                         return False
+                if _start_blocked(model):
+                    return False
                 try:
                     r = requests.post(_url(w["port"], "/load"),
                                       timeout=TIMEOUT["load"])
@@ -1027,7 +1117,8 @@ def _ensure_model(model):
                     order.append(by_gpu[g].pop(0))
         ok = False
         with ThreadPoolExecutor(max_workers=min(LOAD_PARALLEL, len(pool))) as ex:
-            futs = [ex.submit(load_one, w) for w in order]
+            futs = [ex.submit(contextvars.copy_context().run, load_one, w)
+                    for w in order]
             for f in as_completed(futs):
                 try:
                     ok = f.result() or ok
@@ -1074,6 +1165,159 @@ def _kill_port(port):
         finally:
             try:
                 os.close(pidfd)
+            except Exception:
+                pass
+
+
+def _port_pids_strict(port):
+    """返回监听 PID；ss 失败或监听者身份未知一律失败，不能当作已退出。"""
+    out = subprocess.check_output(
+        ["ss", "-H", "-lntp"], text=True, stderr=subprocess.DEVNULL)
+    pids = []
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) < 4:
+            continue
+        try:
+            if int(parts[3].rsplit(":", 1)[1]) != int(port):
+                continue
+        except (ValueError, IndexError):
+            continue
+        m = re.search(r"pid=(\d+)", line)
+        if not m:
+            raise RuntimeError(f"端口 {port} 监听者 PID 未知")
+        pids.append(int(m.group(1)))
+    return sorted(set(pids))
+
+
+def _pid_gone(pid):
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as f:
+            data = f.read()
+        state = data[data.rindex(b")") + 2:].split()[0]
+        return state == b"Z"
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+
+
+def _pid_owned_tts(pid):
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            cmd = f.read().decode("utf-8", "ignore")
+        return (("tts_multi.workers" in cmd or "audiocpp_server" in cmd)
+                and os.stat(f"/proc/{pid}").st_uid == os.getuid())
+    except OSError:
+        return False
+
+
+def _kill_port_strict(port):
+    """终止未受 _procs 跟踪的端口监听者，并核验进程和端口终态。"""
+    pids = _port_pids_strict(port)
+    if not pids:
+        return True
+    if safe_kill is None:
+        raise RuntimeError(f"端口 {port} 需要 strict kill，但 safe_kill 不可用")
+    owned = []
+    try:
+        for pid in pids:
+            if _pid_gone(pid):
+                continue
+            if not _pid_owned_tts(pid):
+                raise RuntimeError(f"端口 {port} 的 PID {pid} 身份校验失败")
+            try:
+                fd = os.pidfd_open(pid)
+            except (AttributeError, OSError) as e:
+                raise RuntimeError(f"端口 {port} 的 PID {pid} 无法打开 pidfd: {e}")
+            owned.append((pid, fd))
+    except Exception:
+        for _pid, fd in owned:
+            try:
+                os.close(fd)
+            except Exception:
+                pass
+        raise
+    if not owned:
+        if _port_pids_strict(port):
+            raise RuntimeError(f"端口 {port} 仍有未知监听者")
+        return True
+    try:
+        for sig, budget in ((signal.SIGTERM, HARD_TERM_TIMEOUT_S),
+                            (signal.SIGKILL, HARD_KILL_TIMEOUT_S)):
+            for pid, fd in owned:
+                if _pid_gone(pid):
+                    continue
+                cmd = _proc_cmdline(pid)
+                audio = any(os.path.basename(a) == "audiocpp_server" for a in cmd[:1])
+                sent = safe_kill(pid, sig,
+                                 expect_argv0="audiocpp_server" if audio else None,
+                                 expect_substr=None if audio else "tts_multi.workers",
+                                 expect_uid=os.getuid(), pidfd=fd)
+                if not sent and not _pid_gone(pid):
+                    raise RuntimeError(f"向端口 {port} 的 PID {pid} 发信号失败")
+            deadline = time.monotonic() + budget
+            while time.monotonic() < deadline:
+                if all(_pid_gone(pid) for pid, _fd in owned):
+                    break
+                time.sleep(0.1)
+            if all(_pid_gone(pid) for pid, _fd in owned):
+                break
+        left = [pid for pid, _fd in owned if not _pid_gone(pid)]
+        listeners = _port_pids_strict(port)
+        if left or listeners:
+            raise RuntimeError(
+                f"端口 {port} 终态核验失败: alive={left}, listeners={listeners}")
+        return True
+    finally:
+        for _pid, fd in owned:
+            try:
+                os.close(fd)
+            except Exception:
+                pass
+
+
+def _terminate_draining_pid_strict(pid):
+    """draining 裸 PID 无 Popen 可 wait：用 pidfd 发信号并轮询 /proc 终态。"""
+    if pid is None:
+        raise RuntimeError("draining 记录缺少 PID，无法确认进程终态")
+    pid = int(pid)
+    if _pid_gone(pid):
+        return True
+    if safe_kill is None:
+        raise RuntimeError(f"draining PID {pid} 需要 strict kill，但 safe_kill 不可用")
+    fd = None
+    try:
+        try:
+            fd = os.pidfd_open(pid)
+        except (AttributeError, OSError) as e:
+            raise RuntimeError(f"draining PID {pid} 无法打开 pidfd: {e}")
+        if not _pid_owned_tts(pid):
+            raise RuntimeError(f"draining PID {pid} 身份校验失败")
+        cmd = _proc_cmdline(pid)
+        audio = any(os.path.basename(a) == "audiocpp_server" for a in cmd[:1])
+        for sig, budget in ((signal.SIGTERM, HARD_TERM_TIMEOUT_S),
+                            (signal.SIGKILL, HARD_KILL_TIMEOUT_S)):
+            if _pid_gone(pid):
+                break
+            sent = safe_kill(pid, sig,
+                             expect_argv0="audiocpp_server" if audio else None,
+                             expect_substr=None if audio else "tts_multi.workers",
+                             expect_uid=os.getuid(), pidfd=fd)
+            if not sent and not _pid_gone(pid):
+                raise RuntimeError(f"向 draining PID {pid} 发信号失败")
+            deadline = time.monotonic() + budget
+            while not _pid_gone(pid) and time.monotonic() < deadline:
+                time.sleep(0.1)
+            if _pid_gone(pid):
+                break
+        if not _pid_gone(pid):
+            raise RuntimeError(f"draining PID {pid} 在 SIGKILL 后仍未消失")
+        return True
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
             except Exception:
                 pass
 
@@ -1173,7 +1417,38 @@ def _drain_stop_worker(model, port):
     return p.poll() is not None
 
 
-def _reconcile_draining(model):
+def _draining_process_gone(ent, p):
+    """只认 draining 记录所属旧 PID；同 key 的新 Popen 不代表旧进程退出。"""
+    pid = ent.get("pid")
+    if pid is not None:
+        try:
+            pid = int(pid)
+        except (TypeError, ValueError):
+            return False
+        if p is None or int(p.pid) != pid:
+            try:
+                return _pid_gone(pid) is True
+            except Exception:
+                return False
+    if p is not None:
+        return p.poll() is not None
+    return False
+
+
+def _draining_owns_popen(ent, p):
+    """仅旧记录所代表的 Popen 才可随 draining 一起清理。"""
+    if p is None:
+        return False
+    pid = ent.get("pid")
+    if pid is None:
+        return True
+    try:
+        return int(pid) == int(p.pid)
+    except (TypeError, ValueError, AttributeError):
+        return False
+
+
+def _reconcile_draining_unlocked(model):
     """按模型对账：跟踪表里不属于当前 pool 的端口标记 draining，空闲即回收。
 
     - 配置不变时 stale 为空，不探测、不停止（行为与旧版一致）；
@@ -1191,6 +1466,7 @@ def _reconcile_draining(model):
     cur = {w["port"]: tuple(w["gpus"]) for w in pool}
     now = time.time()
     timeout = _drain_timeout_s()
+    skip_pending = set()
     with _pool_lock:
         # 清理已退出或已被新进程替换的 draining 记录
         for key in list(_draining):
@@ -1198,14 +1474,19 @@ def _reconcile_draining(model):
                 continue
             ent = _draining[key]
             p = _procs.get(key)
-            if p is None or p.poll() is not None:
+            if _draining_process_gone(ent, p):
                 _draining.pop(key, None)
-                if p is not None and _procs.get(key) is p:
+                if (p is not None and _draining_owns_popen(ent, p)
+                        and _procs.get(key) is p):
                     _procs.pop(key, None)
                     _proc_gpus.pop(key, None)
                 continue
+            if p is None:
+                skip_pending.add(key)   # 裸 PID 未确认消失，保留到后续对账/hard
+                continue
             if ent.get("pid") is not None and p.pid != ent["pid"]:
-                _draining.pop(key, None)
+                skip_pending.add(key)   # 新 Popen 不得掩盖旧 PID，也不得误停新进程
+                continue
         tracked = {k[1] for k in _procs if k[0] == model}
         for port in tracked - set(cur):
             key = (model, port)
@@ -1225,7 +1506,8 @@ def _reconcile_draining(model):
                     and tuple(old) != gpus and key not in _draining):
                 _draining[key] = {"since": now, "pid": p.pid, "warned": False}
                 print(f"[drain] {model}:{port} 卡配置变化 -> draining", flush=True)
-        pending = [(k, dict(_draining[k])) for k in _draining if k[0] == model]
+        pending = [(k, dict(_draining[k])) for k in _draining
+                   if k[0] == model and k not in skip_pending]
 
     for key, ent in pending:
         model_, port = key
@@ -1234,9 +1516,9 @@ def _reconcile_draining(model):
             p = _procs.get(key)
         if ent is None:
             continue
-        if p is None or p.poll() is not None:
+        if _draining_process_gone(ent, p):
             with _pool_lock:
-                if _procs.get(key) is p:
+                if _draining_owns_popen(ent, p) and _procs.get(key) is p:
                     _procs.pop(key, None)
                     _proc_gpus.pop(key, None)
                 _draining.pop(key, None)
@@ -1253,86 +1535,179 @@ def _reconcile_draining(model):
                 print(f"[drain] {model_}:{port} 超过 {timeout:.0f}s 仍未空闲"
                       f"(active={act})，仅告警保留", flush=True)
             continue
-        if _drain_stop_worker(model_, port):
+        if _drain_stop_worker(model_, port) and _draining_process_gone(ent, p):
             with _pool_lock:
-                if _procs.get(key) is None or p.poll() is not None:
-                    _draining.pop(key, None)
-            print(f"[drain] {model_}:{port} 已空闲 -> 已停止并回收", flush=True)
+                _draining.pop(key, None)
+            print(f"[drain] {model_}:{port} 已空闲且旧 PID 已退出 -> 回收", flush=True)
 
 
 
-def _bff_tts_unload():
-    """让 BFF 停掉其自管的 Qwen3-TTS 服务（释放在 GPU0 的显存）。"""
-    key = os.environ.get("QWEN_TTS_ADMIN_KEY", "")
-    if not key:
-        return
-    bff = os.environ.get("IMAGEHUB_BFF", "https://127.0.0.1:5569")
-    ca = os.environ.get("IMAGEHUB_CA", "/etc/imagehub/tls/imagehub.crt")
-    # 只有「明确确认全部 worker stopped 且未加载」才跳过回调；
-    # 状态未知、异常、字段缺失、部分加载一律按原逻辑卸载（fail-closed，
-    # 否则可能漏停仍在占显存的 TTS，破坏图像/视频的显存互斥）。
-    try:
-        r = requests.get(bff + "/api/tts/status", headers=_bff_headers(),
-                         verify=ca, timeout=3)
-        r.raise_for_status()
-        st = r.json()
-    except Exception:
-        st = None
-    definitely_stopped = False
-    if isinstance(st, dict):
-        workers = st.get("workers")
-        if (isinstance(workers, list) and workers
+def _reconcile_draining(model):
+    """后台对账与 unload/check-and-start 互斥；hold 中不得改跟踪或停新代次。"""
+    with _release_op_lock:
+        if _start_blocked(model):
+            return
+        return _reconcile_draining_unlocked(model)
+
+
+def _bff_stopped_status(bff, ca):
+    """只有完整、明确的 stopped 状态才可作为 BFF 托管 worker 的终态。"""
+    r = requests.get(bff + "/api/tts/status", headers=_bff_headers(),
+                     verify=ca, timeout=3)
+    r.raise_for_status()
+    st = r.json()
+    workers = st.get("workers") if isinstance(st, dict) else None
+    return bool(isinstance(workers, list) and workers
                 and all(isinstance(w, dict) and w.get("state") == "stopped"
                         for w in workers)
-                and not st.get("loaded")):
-            definitely_stopped = True
-    if definitely_stopped:
-        return
+                and not st.get("loaded"))
+
+
+def _bff_tts_unload(strict=False):
+    """让 BFF 停掉其自管的 Qwen3-TTS；strict 要求响应与终态均可信。"""
+    key = os.environ.get("QWEN_TTS_ADMIN_KEY", "")
+    bff = os.environ.get("IMAGEHUB_BFF", "https://127.0.0.1:5569")
+    ca = os.environ.get("IMAGEHUB_CA", "/etc/imagehub/tls/imagehub.crt")
     try:
-        requests.post(bff + "/api/tts/unload", json={}, timeout=120,
-                      headers=_bff_headers(
-                          {"Authorization": f"Bearer {key}"}), verify=ca)
+        if _bff_stopped_status(bff, ca):
+            return True
     except Exception:
-        pass
+        if strict:
+            # 初始状态未知仍可尝试 unload，最终还要再核验一次。
+            pass
+    if not key and not NODE_TOKEN:
+        if strict:
+            raise RuntimeError("Qwen BFF 卸载缺少管理/节点凭据")
+        return True
+    try:
+        r = requests.post(bff + "/api/tts/unload", json={}, timeout=120,
+                          headers=_bff_headers(
+                              {"Authorization": f"Bearer {key}"} if key else {}),
+                          verify=ca)
+        if strict:
+            r.raise_for_status()
+            body = r.json()
+            if not isinstance(body, dict) or body.get("ok") is not True:
+                raise RuntimeError("Qwen BFF 卸载响应未确认 ok")
+    except Exception:
+        if strict:
+            raise
+    if strict and not _bff_stopped_status(bff, ca):
+        raise RuntimeError("Qwen BFF worker 未确认全部 stopped")
+    return True
+
+
+def _terminate_tracked_strict(model):
+    """terminate/kill/wait 所有受跟踪进程；任何异常都保留跟踪并上抛。"""
+    with _pool_lock:
+        procs = [(k, _procs.get(k)) for k in list(_procs) if k[0] == model]
+    errors = []
+    for key, p in procs:
+        if p is None:
+            errors.append(f"{key}: 跟踪进程为空")
+            continue
+        problem = None
+        owned = False
+        try:
+            running = p.poll() is None
+            owned = not running or _proc_owned_tts(p)
+            if running and not owned:
+                raise RuntimeError("进程身份校验失败")
+            if running:
+                p.terminate()
+            p.wait(timeout=HARD_TERM_TIMEOUT_S)
+        except Exception as e:
+            problem = e
+        if p.poll() is None and owned:
+            try:
+                p.kill()
+                p.wait(timeout=HARD_KILL_TIMEOUT_S)
+            except Exception as e:
+                problem = e if problem is None else RuntimeError(f"{problem}; {e}")
+        if p.poll() is None:
+            problem = RuntimeError("进程在 SIGKILL 后仍未退出")
+        if problem is not None:
+            errors.append(f"{key} pid={getattr(p, 'pid', '?')}: {problem}")
+    if errors:
+        raise RuntimeError("strict 终止失败: " + " | ".join(errors))
+
+
+def _hard_release_model(model, initial_errors=()):
+    """核验受跟踪/旧 draining/worker/aux 的全部终态后再清跟踪。"""
+    errors = list(initial_errors)
+    with _pool_lock:
+        tracked_ports = [k[1] for k in _procs if k[0] == model]
+        tracked_ports += [k[1] for k in _draining if k[0] == model]
+        draining = [(k, dict(_draining[k]), _procs.get(k))
+                    for k in _draining if k[0] == model]
+    ports = set(WORKERS[model].get("aux", ()))
+    for w in _pool(model):
+        ports.add(w["port"])
+        ports.update(w.get("aux") or ())
+    for port in tracked_ports:
+        ports.add(port)
+        if WORKERS[model].get("srv_port"):
+            ports.add(port + 1)
+    try:
+        _terminate_tracked_strict(model)
+    except Exception as e:
+        errors.append(str(e))
+    for key, ent, p in draining:
+        pid = ent.get("pid")
+        try:
+            # 同一 Popen 已由上面的 terminate/kill/wait 核验；其余 draining
+            # PID 即使不监听任何端口，也必须独立确认消失。
+            if p is not None and (pid is None or int(pid) == p.pid):
+                continue
+            _terminate_draining_pid_strict(pid)
+        except Exception as e:
+            errors.append(f"{key} draining pid={pid}: {e}")
+    for port in sorted(ports):
+        try:
+            _kill_port_strict(port)
+        except Exception as e:
+            errors.append(f"port={port}: {e}")
+    if errors:
+        raise RuntimeError(f"{model} hard 卸载未完成: " + " | ".join(errors))
+    with _pool_lock:
+        # 先整体复核，再一次性清理；异常/迟到进程不能造成半清理。
+        for key, ent, p in draining:
+            pid = ent.get("pid")
+            if p is not None and (pid is None or int(pid) == p.pid):
+                continue
+            if pid is None or not _pid_gone(int(pid)):
+                raise RuntimeError(f"{key} draining PID {pid} 终态未知，拒绝清除跟踪")
+        for key, p in list(_procs.items()):
+            if key[0] == model and (p is None or p.poll() is None):
+                raise RuntimeError(f"{key} 仍在运行或状态未知，拒绝清除跟踪")
+        for key in list(_procs):
+            if key[0] == model:
+                _procs.pop(key, None)
+        for key in list(_draining):
+            if key[0] == model:
+                _draining.pop(key, None)
+        for key in list(_proc_gpus):
+            if key[0] == model:
+                _proc_gpus.pop(key, None)
 
 
 def _unload_model(model, hard=False):
+    errors = []
     if model == "qwen3-tts":
-        _bff_tts_unload()            # BFF 自管的 tts_service 必须先停，否则显存不释放
+        try:
+            _bff_tts_unload(strict=hard)  # 先停 BFF 自管 worker，否则显存不释放
+        except Exception as e:
+            if hard:
+                errors.append(f"Qwen BFF: {e}")
     for w in _pool(model):
         if _alive_port(w["port"]):
             try:
                 requests.post(_url(w["port"], "/unload"), timeout=120)
             except Exception:
+                # hard 的最终保证来自进程/端口终态，而不是健康计 0 或软响应。
                 pass
     if hard:
-        # 进程退出才能保证 CUDA 上下文释放（模型对象残留时 empty_cache 不够）
-        with _pool_lock:
-            procs = [(k, _procs.pop(k)) for k in list(_procs) if k[0] == model]
-            for k in list(_draining):
-                if k[0] == model:
-                    _draining.pop(k, None)
-            for k in list(_proc_gpus):
-                if k[0] == model:
-                    _proc_gpus.pop(k, None)
-        for _, p in procs:
-            if p is not None and p.poll() is None:
-                try:
-                    p.terminate()
-                    p.wait(timeout=20)
-                except Exception:
-                    try:
-                        p.kill()
-                    except Exception:
-                        pass
-        # 兜底：按端口找 PID（gateway 重启后 _procs 可能不含旧进程）
-        for w in _pool(model):
-            _kill_port(w["port"])
-        for w in _pool(model):
-            for ap in (w.get("aux") or ()):        # audio.cpp server 等辅助进程
-                _kill_port(ap)
-        for ap in WORKERS[model].get("aux", ()):   # 兼容旧的静态 aux 定义
-            _kill_port(ap)
+        _hard_release_model(model, errors)
 
 
 _pending = {}          # model -> {port: 已派活但 worker /health 还没反映的预留数}
@@ -1437,6 +1812,47 @@ def _pick_worker_for(model, adapter_id=""):
 
 
 
+def _hard_release_budget_s(models=None):
+    """当前配置下 hard 全链路的保守串行上限，供 BFF 设置更大的 HTTP timeout。"""
+    selected = list(WORKERS) if models is None else list(models)
+    selected_set = set(selected)
+    workers = 0
+    ports = set()
+    for model in selected:
+        ports.update(WORKERS[model].get("aux", ()))
+        for w in _pool(model):
+            workers += 1
+            ports.add(w["port"])
+            ports.update(w.get("aux") or ())
+    with _pool_lock:
+        tracked = [(k, p) for k, p in _procs.items() if k[0] in selected_set]
+        draining = [(k, dict(ent), _procs.get(k))
+                    for k, ent in _draining.items() if k[0] in selected_set]
+    for (model, port), _p in tracked:
+        ports.add(port)
+        if WORKERS[model].get("srv_port"):
+            ports.add(port + 1)
+    bare = 0
+    for (model, port), ent, p in draining:
+        ports.add(port)
+        if WORKERS[model].get("srv_port"):
+            ports.add(port + 1)
+        pid = ent.get("pid")
+        try:
+            tracked_same = p is not None and (pid is None or int(pid) == p.pid)
+        except (TypeError, ValueError):
+            tracked_same = False
+        if not tracked_same:
+            bare += 1
+    per_pid = HARD_TERM_TIMEOUT_S + HARD_KILL_TIMEOUT_S
+    total = HARD_WAIT_IDLE_S + 60  # drain + ss/proc/调度等合理余量
+    total += workers * (120 + TIMEOUT["health"])
+    total += per_pid * (len(tracked) + bare + len(ports))
+    if "qwen3-tts" in selected_set:
+        total += 120 + 2 * 3       # BFF unload + 前后状态探测
+    return int(math.ceil(total))
+
+
 @app.get("/health")
 def health():
     now = time.time()
@@ -1445,6 +1861,10 @@ def health():
                    for m, v in _loading.items() if v.get("n", 0) > 0}
     return {"ok": True, "resident": _resident["model"], "loading_format": 2,
             "loading": loading, "loading_total": sum(v["n"] for v in loading.values()),
+            "blocked": {m: _sched.is_blocked(m) for m in WORKERS},
+            "hold_state": _release_op["state"],
+            "hold_generation": _release_op["generation"],
+            "hard_release_budget_s": _hard_release_budget_s(),
             "workers": {m: len(_alive_workers(m)) for m in WORKERS}}
 
 
@@ -1718,6 +2138,8 @@ def lora_preload(req: dict):
     model = (req.get("model") or "voxcpm2").strip()
     if model not in LORA_CAPABLE:
         raise HTTPException(400, f"{model} 不支持 LoRA")
+    if _start_blocked(model):
+        raise HTTPException(503, f"{model} 正在释放，禁止 adapter preload")
     if not LORA_ID_RE.fullmatch(adapter_id):
         raise HTTPException(400, "adapter_id 非法")
     _lora_meta(adapter_id, model)  # 校验存在
@@ -2170,13 +2592,13 @@ def load(req: dict):
         raise HTTPException(400, f"model 必须是 {list(WORKERS)}")
     if not _pool(model):
         raise HTTPException(409, f"{model} 未在 settings.json 的 tts_models 中配置并发数")
-    with _sched.admit(model):              # 预热同样拿票排队
+    with _admit_scoped(model):
         if not _service_ready(model):
             raise HTTPException(503, f"{model} 加载失败（显存不足或服务异常），见 /tmp/tts_{model}_*.log")
     return {"ok": True, "workers": len(_alive_workers(model))}
 
 
-def _wait_idle(models, timeout=300):
+def _wait_idle(models, timeout=HARD_WAIT_IDLE_S):
     """等待目标 active=0 且无等待请求（原子判断），避免卸载打断在途生成。
     调用前应先 _sched.block(target) 阻止新请求进入。返回仍忙的模型列表。"""
     deadline = time.monotonic() + timeout
@@ -2190,9 +2612,15 @@ def _wait_idle(models, timeout=300):
     return busy
 
 
-@app.post("/api/unload", dependencies=[Depends(require_admin)])
-def unload(req: dict | None = None):
-    model = (req or {}).get("model") or ""
+def _valid_hold_token(value):
+    token = str(value or "").strip()
+    if not _HOLD_TOKEN_RE.fullmatch(token):
+        raise HTTPException(400, "hard unload 需要有效的 hold_token")
+    return token
+
+
+def _soft_unload(model):
+    """旧版默认软卸载：成功后解除临时 block，不建立 hold 代次。"""
     if model and model in WORKERS:
         _sched.block(model)                # 原子：先拒绝新请求，再 drain 后卸载
         try:
@@ -2221,6 +2649,125 @@ def unload(req: dict | None = None):
         for m in WORKERS:
             _sched.unblock(m)
     return {"ok": True, "skipped": busy}
+
+
+@app.post("/api/unload", dependencies=[Depends(require_admin)])
+def unload(req: dict | None = None):
+    req = req or {}
+    model = (req.get("model") or "").strip()
+    hard = bool(req.get("hard"))
+    if not hard:
+        with _release_op_lock:
+            if _release_op["state"] in ("draining", "failed", "held"):
+                raise HTTPException(409, "存在持票释放代次，soft unload 不得覆盖或解除")
+            return _soft_unload(model)
+
+    token = _valid_hold_token(req.get("hold_token"))
+    operation_id = str(req.get("operation_id") or token).strip()
+    if not _HOLD_TOKEN_RE.fullmatch(operation_id):
+        raise HTTPException(400, "operation_id 非法")
+    if model and model not in WORKERS:
+        raise HTTPException(400, f"未知 model: {model}")
+    models = [model] if model else list(WORKERS)
+    attempt = uuid.uuid4().hex
+    with _release_op_lock:
+        state = _release_op["state"]
+        if state in ("draining", "failed", "held"):
+            if not hmac.compare_digest(token, _release_op["token"]):
+                raise HTTPException(409, "hold_token 与当前释放代次不匹配")
+            if operation_id != _release_op["operation_id"]:
+                raise HTTPException(409, "operation_id 与当前释放代次不匹配")
+            if models != _release_op["models"]:
+                raise HTTPException(409, "同 token 不得改变释放范围")
+            if state == "held":
+                return dict(_release_op["result"])
+            if state == "draining":
+                raise HTTPException(409, "当前释放代次仍在 drain，禁止并发卸载")
+            # failed：同 token、同 operation 从原代次续跑。
+        else:
+            if state == "released" and hmac.compare_digest(
+                    token, _release_op["token"]):
+                raise HTTPException(409, "旧 hold_token 不得卸载新代次")
+            _release_op["generation"] = int(_release_op["generation"]) + 1
+        _release_op.update(token=token, operation_id=operation_id,
+                           models=models, result=None, attempt=attempt)
+        _release_op["state"] = "draining"
+        for m in models:
+            _sched.block(m)
+
+    def own_draining_locked():
+        return (_release_op["state"] == "draining"
+                and _release_op.get("attempt") == attempt
+                and hmac.compare_digest(token, _release_op["token"])
+                and operation_id == _release_op["operation_id"]
+                and models == _release_op["models"])
+
+    try:
+        # 等已准入请求完成时不能持操作锁：其 reconcile/_start 也需要该锁。
+        busy = _wait_idle(models)
+        with _release_op_lock:
+            if not own_draining_locked():
+                raise HTTPException(409, "释放代次在 drain 期间发生变化")
+            if busy:
+                raise HTTPException(409, "仍有在途请求: " + ",".join(busy))
+            if any(not _sched.target_idle(m) for m in models):
+                raise HTTPException(409, "active 尚未归零，取消本次 hard")
+            for m in models:
+                if model:
+                    with _with_switch_locks(m):
+                        _unload_model(m, hard=True)
+                else:
+                    _unload_model(m, hard=True)
+                if _resident["model"] in models:
+                    _resident["model"] = None
+            result = {"ok": True, "hard": True, "hold": True, "blocked": True,
+                      "skipped": [], "hold_token": token,
+                      "operation_id": operation_id,
+                      "generation": _release_op["generation"],
+                      "models": list(models)}
+            _release_op.update(state="held", result=result)
+            return dict(result)
+    except HTTPException:
+        with _release_op_lock:
+            if own_draining_locked():
+                _release_op["state"] = "failed"
+        raise
+    except Exception as e:
+        with _release_op_lock:
+            if own_draining_locked():
+                _release_op["state"] = "failed"
+        raise HTTPException(503, f"hard 卸载失败，保持 blocked: {e}")
+
+
+@app.post("/api/unblock", dependencies=[Depends(require_admin)])
+def unblock(req: dict | None = None):
+    req = req or {}
+    token = _valid_hold_token(req.get("hold_token"))
+    with _release_op_lock:
+        current = _release_op["token"]
+        if not current or not hmac.compare_digest(token, current):
+            raise HTTPException(403, "hold_token 不是当前代次所有者")
+        if _release_op["state"] == "released":
+            return dict(_release_op["result"])
+        if _release_op["state"] != "held":
+            raise HTTPException(409, "hard 终态尚未确认，不能 unblock")
+        try:
+            for m in _release_op["models"]:
+                _sched.unblock(m)
+        except Exception as e:
+            # unblock 可能部分生效；回滚全部目标，hold 失败绝不半解除。
+            for m in _release_op["models"]:
+                try:
+                    _sched.block(m)
+                except Exception:
+                    pass
+            raise HTTPException(503, f"unblock 失败，可按原 token 重试: {e}")
+        result = {"ok": True, "blocked": False, "hold_token": token,
+                  "operation_id": _release_op["operation_id"],
+                  "generation": _release_op["generation"],
+                  "models": list(_release_op["models"])}
+        _release_op.update(state="released", result=result)
+        return dict(result)
 
 
 @app.post("/api/speak", dependencies=[Depends(require_key)])
@@ -2261,6 +2808,7 @@ def speak(req: dict, request: Request = None):
     ticket = _sched.submit(model)          # 先拿号牌（满则 429，不落库）
     jid = None
     ok = False
+    admission_token = _admission_ticket.set(ticket)
     try:
         jid = _tts_job_start(model, "speak", len(text))
         ticket.wait()                      # 排队（超时 504，调度器已回收该票）
@@ -2296,6 +2844,8 @@ def speak(req: dict, request: Request = None):
             _release_worker(model, w["port"])
     finally:
         # submit 之后的任何异常都不许让票悬空（未 ADMITTED 时 release 为 no-op）
+        if admission_token is not None:
+            _admission_ticket.reset(admission_token)
         ticket.release()
         _tts_job_status(jid, "done" if ok else "interrupted")
 
@@ -2481,6 +3031,7 @@ def _do_design(target, req, requested):
     ticket = _sched.submit(target)         # 先拿号牌（满则 429，不落库）
     jid = None
     ok = False
+    admission_token = _admission_ticket.set(ticket)
     try:
         jid = _tts_job_start(target, "design", len(text))
         ticket.wait()
@@ -2500,6 +3051,8 @@ def _do_design(target, req, requested):
             _release_worker(target, w["port"])
     finally:
         # submit 之后的任何异常都不许让票悬空（未 ADMITTED 时 release 为 no-op）
+        if admission_token is not None:
+            _admission_ticket.reset(admission_token)
         ticket.release()
         _tts_job_status(jid, "done" if ok else "interrupted")
     resp = JSONResponse(r.json(), status_code=r.status_code)
@@ -2552,7 +3105,7 @@ def train(req: dict):
     m = (req.get("model") or "").strip()
     if m not in WORKERS:
         raise HTTPException(400, f"model 必须是 {list(WORKERS)}")
-    with _sched.admit(m):
+    with _admit_scoped(m):
         if not _service_ready(m):
             raise HTTPException(503, f"{m} 加载失败")
         w = _pick_worker(m)

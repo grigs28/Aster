@@ -155,10 +155,17 @@ class Scheduler:
         """暂停该目标的新请求（用于 drain 后原子卸载）。"""
         with self._lock:
             self._blocked.add(str(target))
+            self._cv.notify()
 
     def unblock(self, target: str) -> None:
         with self._lock:
             self._blocked.discard(str(target))
+            self._cv.notify()
+
+    def is_blocked(self, target: str) -> bool:
+        """目标是否禁止新准入；供 worker 原子 check-and-start 复用同一状态。"""
+        with self._lock:
+            return str(target) in self._blocked
 
     def target_idle(self, target: str) -> bool:
         """active=0 且无等待请求才算空闲。"""
@@ -267,6 +274,8 @@ class Scheduler:
         t._event.set()
 
     def _can_admit(self, target: str, t: Ticket) -> bool:
+        if target in self._blocked:
+            return False
         active = int(self._active.get(target, 0) or 0)
         conc = self._conc(target)
         # 第一个请求即使 weight 大于并发数也放行，避免批量任务永远排不到
@@ -275,7 +284,8 @@ class Scheduler:
         return active + t.weight <= conc
 
     def _pick_majority_locked(self) -> Optional[str]:
-        candidates = {name: len(q) for name, q in self._queues.items() if q}
+        candidates = {name: len(q) for name, q in self._queues.items()
+                      if q and name not in self._blocked}
         if not candidates:
             return None
         # 人数最多；平票取队首最早（seq 最小）
@@ -306,16 +316,22 @@ class Scheduler:
         self._sweep_stranded_locked(now)
         hot = self._hot()
 
-        # 当前目标空闲且无等待时，跟随已加载目标
+        # 当前目标空闲且无等待时，跟随已加载目标；blocked 目标不能成为 hot。
         if self._current is not None:
             cur_q = self._queues.get(self._current)
             cur_active = int(self._active.get(self._current, 0) or 0)
             if not cur_q and cur_active == 0:
-                self._current = hot
-        elif hot is not None:
+                self._current = hot if hot not in self._blocked else None
+        elif hot is not None and hot not in self._blocked:
             self._current = hot
 
         cur = self._current
+        if cur in self._blocked:
+            if int(self._active.get(cur, 0) or 0) > 0:
+                # 已准入请求继续完成，但 block 前排队的票不得再准入。
+                return False
+            self._current = None
+            cur = None
         if cur is not None:
             q = self._queues.get(cur)
             if q:
