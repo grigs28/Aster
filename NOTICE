@@ -5,7 +5,7 @@ ImageHub
 - 本地队列/实际 running item 与网关 active/waiting/loading 均须为 0；异步父 job 在条目之间不阻断释放。BFF Qwen 本地停止不依赖网关可达，端口探测使用 strict 版本，失败=未知，不得释放中心租约。
 - tts_multi `/api/unload` 新增 `hard=true,hold=true`：退出全部 worker，并在健康复核与中心 release 完成前保持全域 block；`/api/unblock` 显式恢复。 skipped 非空、驻留/worker/loading 未清、计数类型非法均失败。
 - 失败保留 lease_id/epoch/release_token，每 5 秒重试；续租 4xx 不再先遗忘租约。中心 404 仅在全部核验完成后作为幂等成功；响应丢失后的重试可安全收敛。
-- 新增 `tests/test_tts_lease_release.py` 与 `tests/test_tts_gateway_release.py`；联合 202 passed、5 subtests passed，完整 pytest 688 passed、98 subtests passed；10 个既有失败未增加，另有一次既有 OCR health 时序抖动，单独复跑通过。
+- 新增 `tests/test_tts_lease_release.py` 与 `tests/test_tts_gateway_release.py`；联合 202 passed、5 subtests passed，完整 pytest 689 passed、98 subtests passed；10 个既有失败未增加，前一轮另有一次既有 OCR health 时序抖动，单独复跑及最终完整复跑均通过。
 - 边界：不含空闲宽限、BFF 重启后的租约凭据持久化、其它域租约接入或独立显存采样；不宣称 P1 全部完成。
 
 2026-12-15  v0.39.73 中间实现已推送（`91b7673`）但未部署，审查发现的问题已由 0.39.74 全面改写，不应单独部署。
