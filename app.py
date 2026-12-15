@@ -60,7 +60,7 @@ from starlette.concurrency import run_in_threadpool
 from urllib.parse import quote
 from pydantic import BaseModel
 
-APP_VERSION = "0.39.72"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.39.75"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-15"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -7148,11 +7148,13 @@ def _cluster_acquire(server_id, domain, gpus, workers, mem, ttl_s, wait_s):
                     return l
                 expanded = l["gpus"] | gpus
                 if expanded <= (set(_cluster_free_gpus(server_id)) | l["gpus"]):
-                    l["gpus"] = expanded
-                    l["workers"] = max(int(workers or 0), l["workers"])
-                    l["mem_budget_mb"] = max(int(mem or 0), l["mem_budget_mb"])
-                    l["expires_at"] = (time.time() + ttl_s) if ttl_s else 0.0
-                    _cluster_write_lease(l)
+                    updated = dict(l)
+                    updated["gpus"] = expanded
+                    updated["workers"] = max(int(workers or 0), l["workers"])
+                    updated["mem_budget_mb"] = max(int(mem or 0), l["mem_budget_mb"])
+                    updated["expires_at"] = (time.time() + ttl_s) if ttl_s else 0.0
+                    _cluster_write_lease(updated)
+                    l.update(updated)
                     return l
                 raise ValueError("扩容所需 GPU 被其它域占用")
         if _cluster_free_gpus(server_id, gpus):

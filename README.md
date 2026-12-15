@@ -3,7 +3,7 @@
 > Aster：中心调度 + 多机 Agent + IMG/VID/TTS/ASR/OCR/PADDLEOCR 各域的统一内容平台（原 ImageHub）；域数量不固定。
 > 支持两条执行后端：**直连 diffusers 服务**（推荐）或 **ComfyUI**；ImageHub 负责后端切换、模型驻留调度、并发排队、历史记录与鉴权。
 
-![version](https://img.shields.io/badge/version-0.39.72-blue)
+![version](https://img.shields.io/badge/version-0.39.75-blue)
 
 ## 访问入口（2026-12-11 起）
 
@@ -732,6 +732,8 @@ curl -H "X-Api-Key: ih-..." -X POST http://<IP>:5576/api/speak \
 | TTS 请求时图像已加载 | 停直连服务 / ComfyUI 后再加载 TTS |
 | 图像与 TTS 同时请求 | 按到达顺序 FIFO 排队，不共存 |
 | 空闲 | 不自动卸载 |
+
+> **P1 同域扩容原子性（2026-12-15，0.39.75，本地实现，待部署）**：写库成功后才发布扩容后的 GPU/workers/mem/TTL；失败保持旧租约不变。相关 143 passed，完整 pytest 672 passed、10 个既有失败。0.39.73/0.39.74 未通过审查、已撤回且未部署，TTS 安全释放另做 v2。
 
 > **P1 waiter 授予门控（2026-12-15，0.39.72，已合并 main `3b80663` 并部署 50/70/71）**：禁用/删除服务器的存量 waiter 不得获票；同域 unknown/draining/expired 未解除时，不得换另一张空卡绕过。派发前先把过期 active 转 unknown。完整 pytest 671 passed、10 个既有失败；P0b 验收审查记录见 `docs/GPU卡池P0b完整验收记录-2026-12-15.md`（**未通过**，oldest_wait、真实业务队列、逐接口矩阵和非零生产对账待补），不代表 P1/P2A 已全部完成。
 

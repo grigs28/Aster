@@ -32,7 +32,7 @@
 | [GPU卡池业务位置与权限矩阵](GPU卡池业务位置与权限矩阵-2026-12-15.md) | **只读事实矩阵（0.39.65，已合并 main `65d2e22` 并部署 50/70/71（0.39.65））**：IMG/VID/TTS/ASR/OCR/PADDLEOCR 的入口/中心转发 vs 直连、任务/队列/历史/文件/音色存储位置、读取/下载/删除/轮询接口、当前 owner/管理员过滤、多机亲和风险；明确 TTS owner 缺口、ASR batch-delete 身份不一致、OCR/PADDLEOCR 无 Aster owner/任务库；记录 P0b 已完成/未完成清单与行为基线引用；不修改权限/存储，不代表完整 P0/P0b |
 | [中心租约修复实施计划](superpowers/plans/2026-12-13-center-lease-fixes.md) | 同域扩容、epoch 恢复与 drain 的 TDD 步骤；逐步审查、测试、push、部署与验收 |
 | [P0b 租约历史清理计划](superpowers/plans/2026-12-15-gpu-pool-p0b-cleanup.md) | 0.39.69 已合并 main `7a66235` 并部署 50/70/71：只清理过期 released 历史行、保留每服务器最大 epoch；不改活动租约/展示语义 |
-| [P1 租约 TTL 与 unknown 状态](GPU卡池多机调度方案-2026-12-14.md) | 0.39.71 已合并 main `3aa516a` 并部署 50/70/71：过期只转 unknown 并持久化，重启不丢占卡事实，不回填；同域禁止复用/另发，显式 release 才解除，部署闸门阻断 unresolved 租约 |
+| [P1 租约 TTL 与 unknown 状态](GPU卡池多机调度方案-2026-12-14.md) | 0.39.71/0.39.72 已部署；0.39.75 补同域扩容 copy-then-publish，写库失败不污染旧租约或延长 TTL |
 | [P1 Qwen 双重准入修复计划](superpowers/plans/2026-12-15-qwen-double-admission.md) | 0.39.70 已合并 main `82a68a5` 并部署 50/70/71：网关已入队的 Qwen 回调在 BFF 不重复入队，仍保留租约 acquire/put 与 begin/end；独立网关凭据、伪造头剥离、Agent 0.7.3 离线签名发布及生产恢复验收完成 |
 | [中心配置下拉方案](中心配置下拉方案-2026-12-12.md) | **已部署（0.39.7，pull 默认关、70/71 已启用）**：server-first GPU 调度表存中心；节点 BFF 按 `(server_id, domain)` 主动拉取、校验、原子落盘并回报 revision；Agent 只做代理与执行 |
 | [OCR-MinerU接入改造要求](OCR-MinerU接入改造要求-2026-12-11.md) | **给对方改**：对外 5555 不变、新增 127.0.0.1 控制口、`/control/unload` 卸模型释放显存、验收清单 |

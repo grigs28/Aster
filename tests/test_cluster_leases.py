@@ -11,6 +11,7 @@
   读库或启动真实 sweeper。
 """
 import json
+import copy
 import os
 import re
 import tempfile
@@ -178,6 +179,14 @@ class ClusterLeaseExpandTests(_TempDBTestCase):
         expanded = self._acquire("srv-a", "IMG", [1])
         self.assertEqual(expanded["gpus"], {0, 1})
         self.assertEqual(self._active("IMG", "local")[0]["gpus"], {0})
+    def test_expand_write_failure_preserves_original_lease(self):
+        """写库失败不得改变旧租约的卡、并发、内存或 TTL。"""
+        lease = self._acquire("local", "IMG", [0])
+        original = copy.deepcopy(lease)
+        imagehub._cluster_write_lease.side_effect = RuntimeError("db down")
+        with self.assertRaises(RuntimeError):
+            self._acquire("local", "IMG", [1], workers=2, mem=123, ttl_s=60)
+        self.assertEqual(lease, original)
 
 
 class ClusterEpochRestoreTests(_TempDBTestCase):
