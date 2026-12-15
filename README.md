@@ -733,7 +733,7 @@ curl -H "X-Api-Key: ih-..." -X POST http://<IP>:5576/api/speak \
 | 图像与 TTS 同时请求 | 按到达顺序 FIFO 排队，不共存 |
 | 空闲 | 不自动卸载 |
 
-> **P1 waiter 授予门控（2026-12-15，0.39.72，本地实现，待 push/部署）**：禁用/删除服务器的存量 waiter 不得获票；同域 unknown/draining/expired 未解除时，不得换另一张空卡绕过。派发前先把过期 active 转 unknown。完整 pytest 671 passed、10 个既有失败；P0b 完整验收记录见 `docs/GPU卡池P0b完整验收记录-2026-12-15.md`，不代表 P1/P2A 已全部完成。
+> **P1 waiter 授予门控（2026-12-15，0.39.72，已合并 main `3b80663` 并部署 50/70/71）**：禁用/删除服务器的存量 waiter 不得获票；同域 unknown/draining/expired 未解除时，不得换另一张空卡绕过。派发前先把过期 active 转 unknown。完整 pytest 671 passed、10 个既有失败；P0b 完整验收记录见 `docs/GPU卡池P0b完整验收记录-2026-12-15.md`，不代表 P1/P2A 已全部完成。
 
 > **P1 租约 TTL 修复（2026-12-15，0.39.71，已合并 main `3aa516a` 并部署 50/70/71）**：过期 active 只转 `unknown` 并持久化，重启后继续占卡，不再自动 release/回填；同域不得复用已过期租约或在旧 unknown 未解除时另发新租约。旧 `free_gpus`、卡池槽位与部署闸门同步按 unknown 阻断；显式节点 release 或管理员人工强制 release 才能解除，renew 不得复活。grant/release/到期/续期先写库再发布内存状态。生产维护窗口与恢复验收通过，完整 pytest 669 passed、10 个既有失败；本项不代表卸载确认或 P1 全部完成。
 

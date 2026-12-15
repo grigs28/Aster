@@ -1,6 +1,9 @@
 ImageHub
 
-2026-12-15  v0.39.72 P1 waiter 授予门控补齐（本地实现，待 push/部署）：
+2026-12-15  v0.39.72 P1 waiter 授予门控补齐（已合并 main 并部署 50/70/71）：
+- main 快进至 `3b80663`；三机 app.py 均为 0.39.72、BFF active，SHA-256 均为 `f8b5684b940683e80dd5dadf1ce4e8b9fdd34262f29eb9f55110cf91f4542b9e`。
+- 回滚备份：50 `/opt/Aster/app.py.bak-20261215-0.39.71-before-3b80663`；70/71 `/opt/vLLM/imagehub/app.py.bak-20261215-0.39.71-before-3b80663`。部署前后 CLI 均连续三次空闲采样，50→71→70 重启，release 与临时 OCR 规则清理通过。
+- 恢复后公开 version/models=200，`active_forwards=0`、`active_leases=0`、`unresolved_leases=0`、`waiting=0`，未 drain 按预期 idle=false；OCR/PADDLEOCR health=200、serving/waiting=0。未改 Agent 或其它服务，未触发真实 GPU 生成。
 - `_cluster_dispatch_waiters_locked()` 与新 acquire 使用同一道门：禁用/删除服务器的存量 waiter 不授予；同域存在 unknown/draining/expired 时保留等待，不得换另一张空卡绕过；已过期 active 在派发前先转 unknown。
 - 新增同域其它卡 waiter、禁用服务器 release 后旧 waiter 两项 RED→GREEN；完整 pytest 671 passed、10 个既有失败，失败集合未增加。
 - 节点失联后的全域卸载与自动安全释放仍属 P1 后续专项；unknown 不由 TTL 自动释放，管理员可对禁用/退役服务器显式强制 release。
