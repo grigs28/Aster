@@ -65,11 +65,11 @@
 - `srvGpuUnion(s)` 返回排序后的可用物理 GPU：在线只用实时 `gpus`（空即空）；离线仅用未超过 86400 秒且非未来时间的 `gpus_cached`；不再回退 managed_gpus；始终扣除 `reserved_gpus`。
 - 新增纯函数 `srvDrawerStatusText(applied)`，包含 revision、pending_restart 和非空 `last_error`；`srvDrawerMergeEffective` 用其 `textContent` 展示。
 
-- [ ] 写 Node vm RED：在线空列表、过期/未来缓存、reserved=[2,3]、合法离线缓存等输入均满足上述结果。
-- [ ] 写 RED：applied.last_error 必须出现在状态文本，且赋值使用 textContent 而非 innerHTML。
-- [ ] 实现两个函数并接入现有抽屉，保持其它渲染与保存行为不变。
-- [ ] 运行 `python -m pytest tests/test_cluster_config_ui.py tests/test_cluster_pool_ui.py -q`，确认通过。
-- [ ] 独立审查后提交 Task 3。
+- [x] 写 Node vm RED：在线空列表、过期/未来缓存、reserved=[2,3]、合法离线缓存等输入均满足上述结果。
+- [x] 写 RED：applied.last_error 必须出现在状态文本，且赋值使用 textContent 而非 innerHTML。
+- [x] 实现两个函数并接入现有抽屉，保持其它渲染与保存行为不变。
+- [x] 运行 `python -m pytest tests/test_cluster_config_ui.py tests/test_cluster_pool_ui.py -q`，确认通过。实测 RED 3 failed→GREEN 3 passed，联合 19 passed、8 subtests；主会话复验相同。
+- [x] 独立审查后提交 Task 3。原审核 agent 明确 Approved。
 
 ### Task 4: 文档、完整回归与生产验收
 

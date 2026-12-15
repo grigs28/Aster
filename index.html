@@ -2707,16 +2707,41 @@ const SRV_TIPS = {
 let SRV_DRW = null;
 
 function srvGpuUnion(s){
+  s = s || {};
   const set = new Set();
-  // 简化口径：抽屉直接列节点实际 GPU（Agent/本机探测）
-  (s.gpus || []).forEach(g => { const n = Number(g && g.index); if(Number.isInteger(n) && n >= 0) set.add(n); });
-  (s.gpus_cached || []).forEach(g => { g = Number(g); if(Number.isInteger(g) && g >= 0) set.add(g); });
-  // 无实际信息时才回退到历史受管列表
-  if(!set.size){
-    (s.managed_gpus || []).forEach(g => { g = Number(g); if(Number.isInteger(g) && g >= 0) set.add(g); });
-    (s.managed_gpus_cached || []).forEach(g => { g = Number(g); if(Number.isInteger(g) && g >= 0) set.add(g); });
+  let actual = [];
+  if(s.online){
+    // 在线只信实时探测；空列表不能用旧缓存或受管配置补卡
+    actual = (Array.isArray(s.gpus) ? s.gpus : []).map(g => g && g.index);
+  }else{
+    const ts = Number(s.gpus_cached_at);
+    const age = Date.now() / 1000 - ts;
+    // 离线预配只接受 [0, 86400] 秒内的缓存，未来时间同样无效
+    if(Number.isFinite(ts) && age >= 0 && age <= 86400){
+      actual = Array.isArray(s.gpus_cached) ? s.gpus_cached : [];
+    }
   }
-  return [...set].sort((a, b) => a - b);
+  actual.forEach(g => {
+    const n = Number(g);
+    if(Number.isInteger(n) && n >= 0) set.add(n);
+  });
+  const reserved = new Set();
+  (Array.isArray(s.reserved_gpus) ? s.reserved_gpus : []).forEach(g => {
+    const n = Number(g);
+    if(Number.isInteger(n) && n >= 0) reserved.add(n);
+  });
+  return [...set].filter(g => !reserved.has(g)).sort((a, b) => a - b);
+}
+function srvDrawerStatusText(applied){
+  applied = applied || {};
+  const bits = [];
+  const rev = applied.revision;
+  if(rev !== undefined && rev !== null && rev !== "") bits.push("节点配置 r" + rev);
+  const pr = Array.isArray(applied.pending_restart) ? applied.pending_restart : [];
+  if(pr.length) bits.push("待重启：" + pr.join(" / "));
+  const err = String(applied.last_error || "").trim();
+  if(err) bits.push("最近错误：" + err);
+  return bits.join(" · ");
 }
 function srvModelMax(dom, m){
   if(dom === "TTS" || dom === "ASR") return SRV_PER_CARD_MAX[m] || 64;
@@ -3009,12 +3034,7 @@ function srvDrawerMergeEffective(d){
   }
   const st = document.getElementById("srvDrvStatus");
   if(st && !srvDrawerAnyDirty()){
-    const bits = [];
-    const rev = applied.revision;
-    if(rev !== undefined && rev !== null && rev !== "") bits.push("节点配置 r" + rev);
-    const pr = Array.isArray(applied.pending_restart) ? applied.pending_restart : [];
-    if(pr.length) bits.push("待重启：" + pr.join(" / "));
-    st.textContent = bits.join(" · ");
+    st.textContent = srvDrawerStatusText(applied);
   }
 }
 async function srvDrawerPrefill(id){

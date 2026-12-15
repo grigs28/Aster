@@ -1,5 +1,9 @@
 ImageHub
 
+2026-12-16  v0.39.78 配置下拉审核修复 Task 3（已审查 Approved，未部署）：
+- 抽屉 GPU 只使用在线实时列表或 0~86400 秒的有效离线缓存；在线空即空，过期/未来/缺时间不回退 managed_gpus，并始终扣除 reserved_gpus，避免把保留卡展示为可选。
+- 新增 `srvDrawerStatusText` 展示 revision/pending_restart/last_error，经 `textContent` 写入，错误文本不作为 HTML 注入。
+- 3 个 Node vm 用例 RED→GREEN；与卡池 UI 联合回归 19 passed、8 subtests passed，原审核 agent Approved。Task 2 与生产部署仍未完成。
 2026-12-16  v0.39.78 配置下拉审核修复 Task 1（已审查 Approved，未部署）：
 - k6 明确归入 VID：仅应用 IMG 不再误删未托管 k6/h3v；VID `models:{}` 可完整清除 h3v/h3ray/k6 且保留 IMG。修复 `_cluster_cfg_apply` 的域清理集合，不改接口或 pending 行为。
 - 新增 IMG 保留 VID/k6、VID 空表清理两个回归；实测 RED 2 failed→GREEN 2 passed，目标文件 18 passed；原审核 agent Approved。其它 Task 与完整部署仍在进行。
