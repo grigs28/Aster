@@ -1,5 +1,11 @@
 ImageHub
 
+2026-12-16  v0.39.82 独立单卡/多卡租约组（验证中，未部署）：
+- 同域支持多个以 `(server_id,domain,group_id)` 标识的不可变租约组；单卡逐组申请/续期/释放，多卡仅同机整组原子申请/续期/释放，不跨机、不自动扩容、不缩容、不部分退租。
+- `group_id` 持久化并在重启恢复，旧行/缺省调用为 `default`；同组仅 gpus/workers/mem 完全相同幂等复用，形状变化原子 400。不同组独立等待，不再求并集。
+- 保留 `(server_id,gpu)` 互斥、epoch、drain/reserved、TTL→unknown 继续占卡与同域未确认时 acquire 400；共享 waiter 增加订阅生命周期和返回前 active/账本对象校验，防止超时退订与已释放租约误返回。
+- 管理员/节点 API 返回 group_id；release 携带任何 gpus 键原子 400。Task 1 文档、Task 2 核心、Task 3 HTTP 安全均经独立审查 Approved；主会话最近联合复测 161 passed、27 subtests。完整 pytest 967 passed、243 subtests、10 个既有失败（library_perf 2、tts_bff 2、tts_history 6），失败集合未增加；全分支终审与部署待完成。
+- 中心支持多组不等于外部 OCR/PADDLEOCR 控制器已自动多组运行；未传 group_id 的现有客户端仍为 default。本项不修改外部引擎、P2C、业务路由或真实模型用卡。
 2026-12-16  v0.39.81 标准 GPU 表模型启用与 Agent 身份防护已部署 50/70/71：
 - 六域标准表按 Agent 实际 GPU 全量出列；reserved 可见但禁用，伪造输入不进入内存或保存。OCR=`mineru`、PADDLEOCR=`vl/v6` 首列启用为模型行独立 enabled，缺省 false；域 enabled、模型 enabled、worker=0 与 GPU 预配置分离。
 - 中心保存/GET 下发显式模型 enabled，兼容 0.39.80 旧存储缺省 false；非法布尔原子拒绝、重复保存幂等。失效/保留配置在整表保存时 fail-closed，避免编辑兄弟行静默删配。

@@ -3,9 +3,9 @@
 > Aster：中心调度 + 多机 Agent + IMG/VID/TTS/ASR/OCR/PADDLEOCR 各域的统一内容平台（原 ImageHub）；域数量不固定。
 > 支持两条执行后端：**直连 diffusers 服务**（推荐）或 **ComfyUI**；ImageHub 负责后端切换、模型驻留调度、并发排队、历史记录与鉴权。
 
-![version](https://img.shields.io/badge/version-0.39.81-blue)
+![version](https://img.shields.io/badge/version-0.39.82-blue)
 
-> 2026-12-16：0.39.81 已部署 50/70/71。OCR/MinerU 与 PADDLEOCR 沿用标准 GPU 模型表，补充 Agent 实际 GPU 全量列、reserved 可见禁用和模型行独立启用；中心保存与真实引擎换卡仍严格区分，规则见 `docs/中心GPU调度配置-OCR-MinerU与PaddleOCR接入要求-2026-12-16.md`。
+> 2026-12-16：0.39.82 独立单卡/多卡租约组正在验证，尚未部署。同域允许多个不可变组：单卡逐组申请/释放，多卡仅同机整组原子申请/释放，不再自动扩容或部分退租；现有客户端缺省使用 `default` 组。详见 `docs/superpowers/specs/2026-12-16-independent-lease-groups-design.md`。
 
 ## 访问入口（2026-12-11 起）
 
