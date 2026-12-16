@@ -1,5 +1,10 @@
 ImageHub
 
+2026-12-16  v0.39.78 配置安全复审修复（已 Approved，待部署）：
+- 健康复用需同域 epoch/revision 且进程启动时间不早于该域 applied_at；普通直连/k6 不能证明则安全停止后重启。启动健康绑定 Popen/子代 PGID/SID 或 Docker 容器身份，VID 池所有必需实例收齐后才清域。
+- ComfyUI GPU 同步区分失败/未变更并读 systemd NeedDaemonReload，restart 只接受真实新代次；TTS ready 必须绑定受跟踪 proc/listener 或已核验 adopted，未知记录仅在进程消失后自愈。
+- TTS managed=false 清旧 retry/pending 且不改本地配置；retry 只允许同 epoch、同 revision、完全相同的缓存快照，旧 revision/不同快照不回放。
+- 每组均 RED→GREEN；节点 70 passed+5 subtests，相关联合 272 passed+111 subtests（含既有2失败）；完整 870 passed、111 subtests、10 个既有失败。独立安全终审 Approved，无剩余阻断。
 2026-12-16  v0.39.78 配置下拉审核修复 Task 2（已审查 Approved，未部署）：
 - pending_restart 按 IMG/VID 分开并记录 pending_revisions；直连、父子进程、ComfyUI 健康复用均按启动时的域+epoch+revision 清理，迟到旧代次不误清；ASR 不再永久 pending。
 - 0600 缓存持久化 last_error/retry_pending/pending_revisions/snapshot；TTS 重启后强制对 adopted 与旧端口进程做真实停止对账，不能因 specs 相等假成功；unchanged 成功响应清旧网络错误，后台不再绕过 401 退避。

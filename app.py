@@ -1614,7 +1614,7 @@ SERVICES = {
         "port": 5572, "cwd": BASE_DIR,
         "cmd": [os.path.join(BASE_DIR, "tools", "tela_h3.sh")],
         "health_path": "/health", "api": "tela",
-        "container": "imagehub-h3t",
+        "container": "imagehub-h3t", "container_port": 8765,
         "needs": ["/opt/tela-models/diffusion_models/minimax-h3-image-int4.safetensors",
                   "/opt/tela-models/text_encoders/qwen3vl_32b_minimax_h3_int4.safetensors",
                   "/opt/tela-models/vae/ostris_h3_image_vae_fp16.safetensors"],
@@ -1623,7 +1623,7 @@ SERVICES = {
         "port": 5573, "cwd": BASE_DIR,
         "cmd": [os.path.join(BASE_DIR, "tools", "tela_h3v.sh")],
         "health_path": "/health", "api": "tela",
-        "container": "imagehub-h3v",
+        "container": "imagehub-h3v", "container_port": 8765,
         "needs": ["/opt/tela-models/diffusion_models/minimax-h3-fl2va-int4.safetensors",
                   "/opt/tela-models/text_encoders/qwen3vl_32b_minimax_h3_int4.safetensors",
                   "/opt/tela-models/vae/minimax_h3_video_vae_int8_convrot.safetensors",
@@ -1633,7 +1633,7 @@ SERVICES = {
         "port": 5575, "cwd": BASE_DIR,
         "cmd": [os.path.join(BASE_DIR, "tools", "tela_h3v2.sh")],
         "health_path": "/health", "api": "tela",
-        "container": "imagehub-h3v2",
+        "container": "imagehub-h3v2", "container_port": 8765,
         "needs": ["/opt/tela-models/diffusion_models/minimax-h3-fl2va-int4.safetensors",
                   "/opt/tela-models/text_encoders/qwen3vl_32b_minimax_h3_int4.safetensors",
                   "/opt/tela-models/vae/minimax_h3_video_vae_int8_convrot.safetensors",
@@ -1643,7 +1643,7 @@ SERVICES = {
         "port": 8190, "cwd": BASE_DIR,
         "cmd": [os.path.join(BASE_DIR, "tools", "raylight_h3.sh")],
         "health_path": "/system_stats", "api": "raylight",
-        "container": "raylight-h3",
+        "container": "raylight-h3", "container_port": 8189,
         "needs": ["/opt/raylight-models/diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors",
                   "/opt/raylight-models/text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
                   "/opt/raylight-models/vae/minimax_h3_video_vae_fp16.safetensors",
@@ -2138,6 +2138,40 @@ def _proc_state_starttime(pid):
     return tail[0].decode("ascii", "ignore"), tail[19].decode("ascii", "ignore")
 
 
+def _proc_relation(pid):
+    """读取 PPid/PGID/SID；调用方据此做进程组亲缘 fencing。"""
+    pid = int(pid)
+    if pid <= 0:
+        raise ValueError("invalid pid")
+    with open(f"/proc/{pid}/stat", "rb") as f:
+        data = f.read()
+    tail = data[data.rindex(b")") + 2:].split()
+    return {"ppid": int(tail[1]), "pgid": int(tail[2]), "sid": int(tail[3])}
+
+
+def _proc_start_epoch(pid, starttime=None):
+    """把 /proc 的启动刻度换成 wall-clock；任何未知都返回 None。"""
+    try:
+        if starttime is None:
+            _state, starttime = _proc_state_starttime(pid)
+        ticks = int(starttime)
+        hz = int(os.sysconf("SC_CLK_TCK"))
+        if ticks < 0 or hz <= 0:
+            return None
+        btime = None
+        with open("/proc/stat", encoding="ascii") as f:
+            for line in f:
+                if line.startswith("btime "):
+                    btime = int(line.split()[1])
+                    break
+        if btime is None or btime <= 0:
+            return None
+        started = btime + ticks / float(hz)
+        return started if math.isfinite(started) else None
+    except (OSError, ValueError, TypeError, IndexError, AttributeError):
+        return None
+
+
 def _pid_exited(pid, starttime=None):
     """不存在、starttime 已变化或 zombie 表示原进程消失；未知失败。"""
     try:
@@ -2159,7 +2193,7 @@ def _read_proc_argv(pid):
 
 def _tts_cmdline_port(argv):
     """从完整命令行提取 TTS worker 端口，用于发现已不在新 specs 的进程。"""
-    if "tts_service.app" not in " ".join(argv):
+    if "tts_service.app" not in argv:
         return None
     for i, arg in enumerate(argv):
         value = None
@@ -2179,8 +2213,7 @@ def _tts_cmdline_port(argv):
 
 
 def _tts_cmdline_matches(argv, port):
-    joined = " ".join(argv)
-    if "tts_service.app" not in joined:
+    if "tts_service.app" not in argv:
         return False
     port = str(int(port))
     for i, arg in enumerate(argv):
@@ -2219,6 +2252,18 @@ def _tts_track_adopted_pid(pid, port):
         return None
 
 
+def _tts_scan_own_argv(pid):
+    """扫描只接受本 UID 进程；None=读取/验证未知，空列表=跳过。"""
+    try:
+        if os.stat(f"/proc/{int(pid)}").st_uid != os.getuid():
+            return []
+        return _read_proc_argv(pid)
+    except (FileNotFoundError, ProcessLookupError):
+        return []
+    except (OSError, ValueError, TypeError):
+        return None
+
+
 def _tts_scan_worker_pids(port):
     """扫描本机同端口 TTS cmdline，包括尚未/不再监听的进程。"""
     try:
@@ -2229,20 +2274,10 @@ def _tts_scan_worker_pids(port):
     for name in names:
         if not name.isdigit() or int(name) == os.getpid():
             continue
-        try:
-            argv = _read_proc_argv(int(name))
-        except (FileNotFoundError, ProcessLookupError):
-            continue
-        except OSError:
-            try:
-                if os.stat(f"/proc/{int(name)}").st_uid != os.getuid():
-                    continue
-            except (FileNotFoundError, ProcessLookupError):
-                continue
-            except OSError:
-                return None
+        argv = _tts_scan_own_argv(int(name))
+        if argv is None:
             return None
-        if _tts_cmdline_matches(argv, port):
+        if argv and _tts_cmdline_matches(argv, port):
             pids.append(int(name))
     return pids
 
@@ -2257,19 +2292,11 @@ def _tts_scan_all_worker_pids():
     for name in names:
         if not name.isdigit() or int(name) == os.getpid():
             continue
-        try:
-            argv = _read_proc_argv(int(name))
-        except (FileNotFoundError, ProcessLookupError):
-            continue
-        except OSError:
-            try:
-                if os.stat(f"/proc/{int(name)}").st_uid != os.getuid():
-                    continue
-            except (FileNotFoundError, ProcessLookupError):
-                continue
-            except OSError:
-                return None
+        argv = _tts_scan_own_argv(int(name))
+        if argv is None:
             return None
+        if not argv:
+            continue
         port = _tts_cmdline_port(argv)
         if port is not None:
             found.setdefault(port, []).append(int(name))
@@ -2516,12 +2543,20 @@ def _asr_resource_session(timeout=900):
 
 
 def _tts_ready_reuse_safe(st, port):
-    """ready 快速复用仅限身份唯一且与当前监听完全一致的 adopted。"""
+    """ready 复用必须绑定当前 proc，或唯一且身份已核验的 adopted listener。"""
     if st.get("adopt_scan_unknown"):
         return False
     adopted = st.get("adopted") or []
     if not adopted:
-        return True
+        proc = st.get("proc")
+        if proc is None:
+            return False
+        try:
+            if proc.poll() is not None:
+                return False
+            return _pid_on_port_strict(port) == int(proc.pid)
+        except (OSError, ValueError, TypeError, AttributeError):
+            return False
     if st.get("proc") is not None or len(adopted) != 1:
         return False
     record = adopted[0]
@@ -2648,8 +2683,12 @@ def _tts_start(timeout=300):
                 st = _tts_worker(w["port"])
                 health = _tts_json("/health", timeout=2, port=w["port"])
                 if health and health.get("state") == "ready":
-                    st["state"] = "ready"
-                    st["error"] = None
+                    if _tts_ready_reuse_safe(st, w["port"]):
+                        st["state"] = "ready"
+                        st["error"] = None
+                    else:
+                        st["state"] = "error"
+                        st["error"] = "TTS worker ready 身份与监听不一致"
                 elif health and health.get("state") == "error":
                     st["state"] = "error"
                     st["error"] = health.get("error") or "TTS 加载失败"
@@ -2894,6 +2933,19 @@ def _tts_adopt():
             candidates = []
         else:
             candidates = list(scanned)
+            # 不可核验记录不能永久卡死：只在后续扫描已消失且 /proc 也不存在时自愈。
+            for old_pid, record in list(by_pid.items()):
+                if old_pid in candidates or record.get("starttime"):
+                    continue
+                try:
+                    _proc_state_starttime(old_pid)
+                except FileNotFoundError:
+                    records[:] = [item for item in records
+                                  if int(item.get("pid") or 0) != old_pid]
+                    by_pid.pop(old_pid, None)
+                    _tts_close_adopted([record])
+                except (OSError, ValueError, TypeError, IndexError, AttributeError):
+                    pass
         listener_pid = None
         try:
             listener_pid = _pid_on_port_strict(port)
@@ -2908,6 +2960,18 @@ def _tts_adopt():
             candidates.append(listener_pid)
         for pid in candidates:
             if pid in by_pid:
+                continue
+            try:
+                foreign_uid = os.stat(f"/proc/{int(pid)}").st_uid != os.getuid()
+            except (FileNotFoundError, ProcessLookupError):
+                # 让原有 track 再 fencing；进程消失不等同于已证明外 UID。
+                foreign_uid = False
+            except OSError:
+                unknown = True
+                continue
+            if foreign_uid:
+                # 外 UID 进程不属于本 BFF，跳过而非留下永久不可释放记录。
+                unknown = True
                 continue
             record = _tts_track_adopted_pid(pid, port)
             if record is None:
@@ -3084,6 +3148,8 @@ def _tts_all_ready():
     for w in TTS_WORKERS:
         h = _tts_json("/health", timeout=2, port=w["port"])
         if not (h and h.get("state") == "ready"):
+            return False
+        if not _tts_ready_reuse_safe(_tts_worker(w["port"]), w["port"]):
             return False
     return True
 
@@ -3437,6 +3503,108 @@ def stop_service(svc_key):
     _svc_health_set(svc_key, False)
 
 
+def _service_pid_identity(pid, allow_zombie=False):
+    try:
+        pid = int(pid)
+        state, starttime = _proc_state_starttime(pid)
+        if state == "Z" and not allow_zombie:
+            return None
+        started_at = _proc_start_epoch(pid, starttime)
+        if started_at is None:
+            return None
+        return {"pid": pid, "starttime": str(starttime),
+                "started_at": started_at}
+    except (OSError, ValueError, TypeError, IndexError, AttributeError):
+        return None
+
+
+def _service_listener_identity(svc_key):
+    try:
+        pid = _pid_on_port_strict(SERVICES[svc_key]["port"])
+        return _service_pid_identity(pid) if pid is not None else None
+    except Exception:
+        return None
+
+
+def _service_process_started_at(svc_key):
+    """仅凭健康端口不能复用 pending；pidfile、命令身份和启动时间缺一不可。"""
+    try:
+        pid = _read_pid(svc_key)
+        if not pid or not _pid_matches(pid, svc_key):
+            return None
+        identity = _service_pid_identity(pid)
+        return identity.get("started_at") if identity else None
+    except (OSError, ValueError, TypeError, IndexError, AttributeError):
+        return None
+
+
+def _docker_container_identity(svc_key):
+    """返回容器代次及端口身份；无法证明运行/映射关系时失败关闭。"""
+    svc = SERVICES.get(svc_key) or {}
+    container = svc.get("container")
+    container_port = svc.get("container_port")
+    if not container or not container_port:
+        return None
+    try:
+        import datetime
+        result = subprocess.run(
+            ["/usr/bin/docker", "inspect", "--format",
+             "{{.Id}} {{.State.StartedAt}} {{.State.Running}} "
+             "{{.State.Pid}} {{.NetworkSettings.IPAddress}}", container],
+            capture_output=True, text=True, timeout=10)
+        if result.returncode != 0:
+            return None
+        parts = (result.stdout or "").strip().split()
+        if len(parts) != 5:
+            return None
+        cid, raw_started, running, raw_pid, ip = parts
+        if running.lower() != "true" or int(raw_pid) <= 0 or not ip:
+            return None
+        started_at = datetime.datetime.fromisoformat(
+            raw_started.replace("Z", "+00:00")).timestamp()
+        mapped = subprocess.run(
+            ["/usr/bin/docker", "port", container, f"{container_port}/tcp"],
+            capture_output=True, text=True, timeout=10)
+        if mapped.returncode != 0:
+            return None
+        port_ok = False
+        for line in (mapped.stdout or "").splitlines():
+            host, sep, raw_port = line.strip().rpartition(":")
+            if (sep and host.strip("[]") in ("127.0.0.1", "::1")
+                    and int(raw_port) == int(svc["port"])):
+                port_ok = True
+        if not port_ok:
+            return None
+        return {"id": cid, "started_at": started_at, "pid": int(raw_pid),
+                "ip": ip, "container_port": int(container_port)}
+    except (OSError, ValueError, TypeError, IndexError, AttributeError):
+        return None
+
+
+def _docker_listener_matches(svc_key, listener, popen_wall):
+    container = _docker_container_identity(svc_key)
+    if not container or popen_wall is None:
+        return False
+    try:
+        if float(container["started_at"]) < float(popen_wall):
+            return False
+        if int(listener["pid"]) == int(container["pid"]):
+            return True
+        argv = _read_proc_argv(listener["pid"])
+        if not argv or os.path.basename(argv[0]) != "docker-proxy":
+            return False
+
+        def flag(name):
+            return argv[argv.index(name) + 1] if name in argv else None
+
+        return (flag("-host-ip") in ("127.0.0.1", "::1")
+                and int(flag("-host-port")) == int(SERVICES[svc_key]["port"])
+                and flag("-container-ip") == container["ip"]
+                and int(flag("-container-port")) == int(container["container_port"]))
+    except (OSError, ValueError, TypeError, IndexError, AttributeError):
+        return False
+
+
 def start_service(svc_key, timeout=600):
     """启动直连服务并等待 /health 就绪"""
     svc = SERVICES[svc_key]
@@ -3447,24 +3615,45 @@ def start_service(svc_key, timeout=600):
         start_epoch = str(_CLUSTER_CFG.get("epoch") or "")
         start_revision = (_CLUSTER_CFG.get("pending_revisions") or {}).get(
             start_domain)
+        start_applied_at = (_CLUSTER_CFG.get("pending_applied_at") or {}).get(
+            start_domain)
+        start_pending = bool(start_domain and (
+            start_domain in (_CLUSTER_CFG.get("pending_restart") or [])
+            or start_revision is not None))
+
+    def _process_satisfies_pending():
+        if not start_pending:
+            return True
+        if start_revision is None:
+            return False
+        try:
+            applied_at = float(start_applied_at)
+        except (TypeError, ValueError):
+            return False
+        if not math.isfinite(applied_at) or applied_at <= 0:
+            return False
+        started_at = _service_process_started_at(svc_key)
+        return started_at is not None and started_at >= applied_at
+
     if svc_alive(svc_key):
+        verified = True
         if str(svc_key).startswith("k6"):
             # 只复用能同时通过回环与令牌 HMAC 校验的实例
-            if (_k6_loopback_ok(svc["port"])
-                    and _k6_proc_ok(svc_key, svc["port"])
-                    and _k6_health_ok(svc["port"])):
-                _svc_health_set(svc_key, True)
-                _cluster_cfg_mark_ready(
-                    start_domain, start_epoch, start_revision)
-                return True
-            logger.warning("k6 实例无法验证来源/令牌，停止后重启")
-            stop_service(svc_key)
-            if svc_alive(svc_key):
-                raise RuntimeError("k6 旧实例仍在监听，无法安全停止")
-        else:
+            verified = (_k6_loopback_ok(svc["port"])
+                        and _k6_proc_ok(svc_key, svc["port"])
+                        and _k6_health_ok(svc["port"]))
+            if not verified:
+                logger.warning("k6 实例无法验证来源/令牌，停止后重启")
+        if verified and _process_satisfies_pending():
             _svc_health_set(svc_key, True)
-            _cluster_cfg_mark_ready(start_domain, start_epoch, start_revision)
+            _cluster_cfg_mark_ready(start_domain, start_epoch, start_revision,
+                                    svc_key=svc_key)
             return True
+        if verified:
+            logger.warning("%s 进程早于配置应用时间或身份未知，停止后重启", svc_key)
+        stop_service(svc_key)
+        if svc_alive(svc_key):
+            raise RuntimeError(f"{svc_key} 旧实例仍在监听，无法安全停止")
     env = os.environ.copy()
     env.update({k: str(v) for k, v in svc.get("env", {}).items()})
     # 身份签名密钥只留在 BFF，不能传给模型子进程（也防止 svc env 重新带入）
@@ -3551,17 +3740,71 @@ def start_service(svc_key, timeout=600):
                 break
             time.sleep(2)
     logger.info(f"启动服务 {svc_key}: {' '.join(cmd)} (cwd={svc['cwd']})")
+    previous_listener = (_service_listener_identity(svc_key)
+                         if svc.get("container") or svc_key == "h3" else None)
+    popen_wall = time.time() if svc.get("container") else None
     p = subprocess.Popen(cmd, cwd=svc["cwd"], env=env, stdout=log, stderr=log,
                          start_new_session=True)
+    popen_identity = _service_pid_identity(p.pid, allow_zombie=True)
+    popen_relation = _proc_relation(p.pid) if svc_key == "h3" else None
     with open(_pidfile(svc_key), "w") as f:
         f.write(str(p.pid))
+
+    def _listener_matches_popen(allow_descendant=False):
+        current = _service_listener_identity(svc_key)
+        if current is None or popen_identity is None:
+            return False
+        try:
+            if float(current["started_at"]) < float(popen_identity["started_at"]):
+                return False
+        except (KeyError, TypeError, ValueError):
+            return False
+        same_popen = (
+            current["pid"] == int(p.pid)
+            and current["starttime"] == popen_identity["starttime"])
+        if not allow_descendant:
+            # 普通服务：健康必须来自本次仍在运行的 Popen 本身。
+            try:
+                return same_popen and p.poll() is None
+            except (TypeError, ValueError, AttributeError):
+                return False
+        if same_popen:
+            return p.poll() is None
+        if current["pid"] == int(p.pid):
+            # 父进程已退出后，同 PID 不同刻度是不可接受的 PID 复用。
+            return False
+        if previous_listener and (
+                current["pid"] == previous_listener["pid"]
+                and current["starttime"] == previous_listener["starttime"]):
+            return False
+        if svc.get("container"):
+            return _docker_listener_matches(svc_key, current, popen_wall)
+        if svc_key != "h3":
+            return False
+        try:
+            relation = _proc_relation(current["pid"])
+            if (not popen_relation
+                    or int(popen_relation["pgid"]) != int(p.pid)
+                    or int(popen_relation["sid"]) != int(p.pid)
+                    or int(relation["pgid"]) != int(p.pid)
+                    or int(relation["sid"]) != int(p.pid)):
+                return False
+            # 父进程存活时必须是直接子代；退出后允许被重新收养，但 PGID/SID 不变。
+            if int(relation["ppid"]) != int(p.pid) and p.poll() is None:
+                return False
+            return _pid_matches(current["pid"], svc_key)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            return False
+
     t0 = time.time()
     while time.time() - t0 < timeout:
         time.sleep(3)
-        if svc_alive(svc_key):
+        if svc_alive(svc_key) and _listener_matches_popen(
+                allow_descendant=bool(svc.get("container"))):
             _k6_verify_or_stop(svc_key, svc["port"])
             _svc_health_set(svc_key, True)
-            _cluster_cfg_mark_ready(start_domain, start_epoch, start_revision)
+            _cluster_cfg_mark_ready(start_domain, start_epoch, start_revision,
+                                    svc_key=svc_key)
             logger.info(f"服务 {svc_key} 就绪（{time.time()-t0:.0f}s）")
             return True
         if p.poll() is not None:
@@ -3570,11 +3813,13 @@ def start_service(svc_key, timeout=600):
             if p.returncode == 0:
                 for _ in range(6):
                     time.sleep(2)
-                    if svc_alive(svc_key):
+                    if svc_alive(svc_key) and _listener_matches_popen(
+                            allow_descendant=True):
                         _k6_verify_or_stop(svc_key, svc["port"])
                         _svc_health_set(svc_key, True)
                         _cluster_cfg_mark_ready(
-                            start_domain, start_epoch, start_revision)
+                            start_domain, start_epoch, start_revision,
+                            svc_key=svc_key)
                         logger.info(f"服务 {svc_key} 就绪（父进程已退出，端口可用）")
                         return True
             _svc_health_set(svc_key, False)
@@ -3716,8 +3961,27 @@ def _comfy_visible_gpus():
     return sorted(gpus) or [0, 1]
 
 
+def _comfy_need_daemon_reload():
+    """以 systemd 实际状态判断 drop-in 是否尚未生效；未知必须失败关闭。"""
+    try:
+        result = subprocess.run(
+            ["systemctl", "show", "comfyui-h3.service",
+             "--property=NeedDaemonReload", "--value"],
+            capture_output=True, text=True, timeout=60)
+        if result.returncode != 0:
+            return None
+        value = (result.stdout or "").strip().lower()
+        if value == "yes":
+            return True
+        if value == "no":
+            return False
+    except Exception:
+        pass
+    return None
+
+
 def _comfy_sync_gpus():
-    """按设置写 systemd drop-in（CUDA_VISIBLE_DEVICES），返回是否变更。"""
+    """写 GPU drop-in；True=变更，False=未变更，None=失败。"""
     want = ('[Service]\nEnvironment="CUDA_VISIBLE_DEVICES='
             + ",".join(str(g) for g in _comfy_visible_gpus()) + '"\n')
     try:
@@ -3725,55 +3989,139 @@ def _comfy_sync_gpus():
             cur = f.read()
     except OSError:
         cur = ""
-    if cur.strip() == want.strip():
+    need_reload = _comfy_need_daemon_reload()
+    if need_reload is None:
+        return None
+    if cur.strip() == want.strip() and not need_reload:
         return False
     try:
-        os.makedirs(os.path.dirname(COMFY_DROPIN), exist_ok=True)
-        with open(COMFY_DROPIN, "w", encoding="utf-8") as f:
-            f.write(want)
-        subprocess.run(["systemctl", "daemon-reload"],
-                       capture_output=True, timeout=60)
+        if cur.strip() != want.strip():
+            os.makedirs(os.path.dirname(COMFY_DROPIN), exist_ok=True)
+            with open(COMFY_DROPIN, "w", encoding="utf-8") as f:
+                f.write(want)
+        result = subprocess.run(["systemctl", "daemon-reload"],
+                                capture_output=True, timeout=60)
+        if result.returncode != 0:
+            raise RuntimeError("systemctl daemon-reload 失败")
         logger.info(f"ComfyUI 可见 GPU 更新为 {_comfy_visible_gpus()}")
         return True
     except Exception as e:
         logger.warning(f"写入 ComfyUI GPU drop-in 失败: {e}")
-        return False
+        return None
+
+
+def _comfy_process_identity():
+    """systemd MainPID + /proc 启动刻度共同标识一个 ComfyUI 进程代次。"""
+    try:
+        result = subprocess.run(
+            ["systemctl", "show", "comfyui-h3.service",
+             "--property=MainPID", "--value"],
+            capture_output=True, text=True, timeout=10, check=True)
+        pid = int((result.stdout or "").strip())
+        if pid <= 0:
+            return None
+        state, starttime = _proc_state_starttime(pid)
+        if state == "Z":
+            return None
+        started_at = _proc_start_epoch(pid, starttime)
+        if started_at is None:
+            return None
+        return {"pid": pid, "starttime": str(starttime),
+                "started_at": started_at}
+    except Exception:
+        return None
 
 
 def ensure_comfy(timeout=240):
-    """确保 ComfyUI 在运行；未运行时通过 systemd 拉起（ImageHub 统一管理图像服务）"""
+    """确保 ComfyUI 在运行；pending 只能由配置后的真实新进程代次确认。"""
     with _CLUSTER_CFG_LOCK:
         start_epoch = str(_CLUSTER_CFG.get("epoch") or "")
         start_revision = (_CLUSTER_CFG.get("pending_revisions") or {}).get("IMG")
+        start_applied_at = (_CLUSTER_CFG.get("pending_applied_at") or {}).get("IMG")
+        start_pending = bool(
+            "IMG" in (_CLUSTER_CFG.get("pending_restart") or [])
+            or start_revision is not None)
+
+    def _identity_satisfies_pending(identity):
+        if not start_pending:
+            return True
+        if start_revision is None or identity is None:
+            return False
+        try:
+            applied_at = float(start_applied_at)
+            started_at = float(identity.get("started_at"))
+        except (TypeError, ValueError, AttributeError):
+            return False
+        return (math.isfinite(applied_at) and math.isfinite(started_at)
+                and applied_at > 0 and started_at >= applied_at)
+
     changed = _comfy_sync_gpus()
+    if changed is None:
+        logger.error("ComfyUI GPU 配置同步失败，保留 IMG pending")
+        return False
+    restarted = False
+    old_identity = None
     if _comfy_alive():
-        if changed:                       # GPU 集合变了：重启让它按新设置加载
-            logger.info("ComfyUI GPU 配置变更，重启服务")
-            subprocess.run(["systemctl", "restart", "comfyui-h3.service"],
-                           capture_output=True, timeout=120)
-            t_stop = time.time()
-            while time.time() - t_stop < 60 and _comfy_alive():
-                time.sleep(2)             # 等旧进程真正退出，避免误判就绪
-            _comfy_state["model"] = None  # 重启后底座模型状态清零
-            _comfy_state["confirmed_model"] = None
-        else:
+        if not changed and not start_pending:
+            return True
+        old_identity = _comfy_process_identity()
+        if not changed and _identity_satisfies_pending(old_identity):
             _cluster_cfg_mark_ready("IMG", start_epoch, start_revision)
             return True
+        logger.info("ComfyUI GPU 配置或进程代次需要更新，重启服务")
+        if old_identity is None:
+            logger.error("无法确认 ComfyUI 当前进程代次，拒绝直接复用/重启确认")
+            return False
+        try:
+            subprocess.run(["systemctl", "restart", "comfyui-h3.service"],
+                           capture_output=True, timeout=120, check=True)
+        except Exception as e:
+            logger.warning(f"重启 ComfyUI 失败: {e}")
+            return False
+        restarted = True
+        for _ in range(30):
+            if _pid_exited(old_identity["pid"], old_identity["starttime"]):
+                break
+            time.sleep(2)
+        else:
+            logger.error("ComfyUI 旧进程未退出，拒绝确认新配置")
+            return False
+        _comfy_state["model"] = None
+        _comfy_state["confirmed_model"] = None
     _comfy_state["confirmed_model"] = None
-    logger.info("ComfyUI 未运行，正在启动 comfyui-h3.service ...")
-    try:
-        subprocess.run(["systemctl", "start", "comfyui-h3.service"],
-                       capture_output=True, timeout=60)
-    except Exception as e:
-        logger.warning(f"启动 ComfyUI 失败: {e}")
-        return False
+    if not restarted:
+        logger.info("ComfyUI 未运行，正在启动 comfyui-h3.service ...")
+        try:
+            subprocess.run(["systemctl", "start", "comfyui-h3.service"],
+                           capture_output=True, timeout=60, check=True)
+        except Exception as e:
+            logger.warning(f"启动 ComfyUI 失败: {e}")
+            return False
     t0 = time.time()
     while time.time() - t0 < timeout:
         time.sleep(2)
-        if _comfy_alive():
-            _cluster_cfg_mark_ready("IMG", start_epoch, start_revision)
-            logger.info(f"ComfyUI 已就绪（{time.time()-t0:.0f}s）")
-            return True
+        if not _comfy_alive():
+            continue
+        identity = (_comfy_process_identity()
+                    if restarted or start_pending else None)
+        if (restarted or start_pending) and identity is None:
+            continue
+        if restarted:
+            same_pid = identity.get("pid") == old_identity.get("pid")
+            try:
+                not_newer = float(identity.get("started_at")) <= float(
+                    old_identity.get("started_at"))
+            except (TypeError, ValueError):
+                not_newer = True
+            if same_pid or not_newer:
+                logger.error("ComfyUI restart 后进程代次未更新，保留 IMG pending")
+                return False
+        if not _identity_satisfies_pending(identity):
+            logger.error("ComfyUI 进程早于 IMG 配置应用时间，保留 pending")
+            return False
+        _cluster_cfg_mark_ready("IMG", start_epoch, start_revision)
+        logger.info(f"ComfyUI 已就绪（{time.time()-t0:.0f}s）")
+        return True
     logger.error("ComfyUI 启动超时")
     return False
 
@@ -6087,7 +6435,7 @@ def _clean_cluster_tts_workers(raw, allowed_gpus):
 
 
 def _cluster_config_payload(s):
-    """只输出本服务器 managed 域，白名单字段，供节点拉取。"""
+    """只输出 managed 域配置；TTS 非受管标记用于取消节点旧重试。"""
     sid = str((s or {}).get("id") or "")
     doms = {}
     for k, v in ((s or {}).get("domains") or {}).items():
@@ -6103,7 +6451,11 @@ def _cluster_config_payload(s):
                 item["retention_days"] = v["retention_days"]
             doms[str(k)] = item
             continue
-        if k not in _CLUSTER_MODEL_DOMAINS or not v.get("managed"):
+        if k not in _CLUSTER_MODEL_DOMAINS:
+            continue
+        if not v.get("managed"):
+            if k == "TTS":
+                doms[str(k)] = {"managed": False}
             continue
         item = {"enabled": bool(v.get("enabled")),
                 "models": v.get("models") if isinstance(v.get("models"), dict)
@@ -11413,7 +11765,8 @@ CLUSTER_CONFIG_CACHE = os.path.join(RUN_DIR, "cluster-config.json")
 
 _CLUSTER_CFG = {"epoch": "", "revision": 0, "applied_at": 0.0,
                 "last_try": 0.0, "last_error": "", "pending_restart": [],
-                "pending_revisions": {}, "retry_pending": False,
+                "pending_revisions": {}, "pending_applied_at": {},
+                "pending_ready_instances": {}, "retry_pending": False,
                 "snapshot": None, "loaded": False}
 _CLUSTER_CFG_LOCK = threading.RLock()
 
@@ -11443,12 +11796,26 @@ def _cluster_cfg_cache_load():
             for dom in pending:
                 if pending_revisions.get(dom) is None:
                     pending_revisions[dom] = rev
+            applied_at = float(ap.get("applied_at") or 0)
+            raw_applied_at = ap.get("pending_applied_at")
+            pending_applied_at = {}
+            for dom in pending:
+                raw_value = (raw_applied_at.get(dom)
+                             if isinstance(raw_applied_at, dict) else None)
+                try:
+                    pending_applied_at[dom] = float(
+                        applied_at if raw_value is None else raw_value)
+                except (TypeError, ValueError):
+                    pending_applied_at[dom] = 0.0
             with _CLUSTER_CFG_LOCK:
                 _CLUSTER_CFG["epoch"] = str(ap.get("epoch") or "")
                 _CLUSTER_CFG["revision"] = rev
-                _CLUSTER_CFG["applied_at"] = float(ap.get("applied_at") or 0)
+                _CLUSTER_CFG["applied_at"] = applied_at
                 _CLUSTER_CFG["pending_restart"] = pending
                 _CLUSTER_CFG["pending_revisions"] = pending_revisions
+                _CLUSTER_CFG["pending_applied_at"] = pending_applied_at
+                # 实例级 ready 只对本进程内的代次确认有效，重启后必须重验。
+                _CLUSTER_CFG["pending_ready_instances"] = {}
                 _CLUSTER_CFG["last_error"] = str(ap.get("last_error") or "")[:200]
                 _CLUSTER_CFG["retry_pending"] = bool(ap.get(
                     "retry_pending", "TTS" in pending))
@@ -11473,12 +11840,20 @@ def _cluster_cfg_cache_save(snapshot=None):
                 for dom in pending
                 if (_CLUSTER_CFG.get("pending_revisions") or {}).get(dom) is not None
             }
+            pending_applied_at = {}
+            for dom in pending:
+                try:
+                    value = float((_CLUSTER_CFG.get("pending_applied_at") or {}).get(dom))
+                    pending_applied_at[dom] = value if math.isfinite(value) else 0.0
+                except (TypeError, ValueError):
+                    pending_applied_at[dom] = 0.0
             data = {"applied": {
                 "epoch": _CLUSTER_CFG["epoch"],
                 "revision": _CLUSTER_CFG["revision"],
                 "applied_at": _CLUSTER_CFG["applied_at"],
                 "pending_restart": pending,
                 "pending_revisions": pending_revisions,
+                "pending_applied_at": pending_applied_at,
                 "last_error": _CLUSTER_CFG["last_error"],
                 "retry_pending": bool(_CLUSTER_CFG.get("retry_pending")),
             }, "snapshot": copy.deepcopy(_CLUSTER_CFG.get("snapshot"))}
@@ -11502,17 +11877,50 @@ def _cluster_cfg_service_domain(svc_key):
     return None
 
 
-def _cluster_cfg_mark_ready(domain, epoch, revision):
-    """服务就绪只确认启动时的同域 epoch/revision，不能清掉新配置。"""
+def _cluster_cfg_required_instances(domain, svc_key):
+    if domain == "VID" and svc_key in ("k6", "k6b", "k6c", "k6d"):
+        return list(_k6_pool_services())
+    if domain == "VID" and svc_key in ("h3v", "h3v2"):
+        return list(_tela_pool_services())
+    return [svc_key] if svc_key else []
+
+
+def _cluster_cfg_mark_ready(domain, epoch, revision, svc_key=None):
+    """同域同代次就绪；VID 池必须本次要求的实例全部确认后才清 pending。"""
     if not domain or revision is None:
         return
+    required = _cluster_cfg_required_instances(domain, svc_key)
     with _CLUSTER_CFG_LOCK:
         revisions = dict(_CLUSTER_CFG.get("pending_revisions") or {})
         if (str(_CLUSTER_CFG.get("epoch") or "") != epoch
                 or revisions.get(domain) != revision):
             return
+        progress_map = dict(_CLUSTER_CFG.get("pending_ready_instances") or {})
+        if required and svc_key not in required:
+            return
+        if len(required) > 1:
+            if svc_key not in required:
+                return
+            progress = progress_map.get(domain) or {}
+            if (str(progress.get("epoch") or "") != epoch
+                    or progress.get("revision") != revision
+                    or list(progress.get("required") or []) != required):
+                progress = {"epoch": epoch, "revision": revision,
+                            "required": required, "ready": []}
+            ready = set(progress.get("ready") or [])
+            ready.add(svc_key)
+            progress["ready"] = sorted(ready)
+            progress_map[domain] = progress
+            _CLUSTER_CFG["pending_ready_instances"] = progress_map
+            if not set(required).issubset(ready):
+                return
+        progress_map.pop(domain, None)
+        _CLUSTER_CFG["pending_ready_instances"] = progress_map
         revisions.pop(domain, None)
         _CLUSTER_CFG["pending_revisions"] = revisions
+        applied_at = dict(_CLUSTER_CFG.get("pending_applied_at") or {})
+        applied_at.pop(domain, None)
+        _CLUSTER_CFG["pending_applied_at"] = applied_at
         _CLUSTER_CFG["pending_restart"] = [
             item for item in (_CLUSTER_CFG.get("pending_restart") or [])
             if item != domain]
@@ -11643,16 +12051,28 @@ def _cluster_cfg_apply(data):
     except (TypeError, ValueError):
         raise ValueError("revision 非法")
     domains = data.get("domains") or {}
+    unmanaged = set()
+    if isinstance(domains, dict):
+        unmanaged = {str(k) for k, v in domains.items()
+                     if isinstance(v, dict) and v.get("managed") is False}
+        if unmanaged:
+            # 非受管域保留节点最后配置，只取消该中心域遗留的应用状态。
+            domains = {k: v for k, v in domains.items()
+                       if str(k) not in unmanaged}
     with _CLUSTER_CFG_LOCK:
         retry_tts = bool(_CLUSTER_CFG.get("retry_pending"))
-        unchanged = (_CLUSTER_CFG["epoch"] == epoch
-                     and rev <= _CLUSTER_CFG["revision"]
-                     and not retry_tts)
+        same_epoch = _CLUSTER_CFG["epoch"] == epoch
+        retry_current = bool(
+            retry_tts and same_epoch
+            and rev == _CLUSTER_CFG["revision"]
+            and data == _CLUSTER_CFG.get("snapshot"))
+        unchanged = (same_epoch and rev <= _CLUSTER_CFG["revision"]
+                     and not retry_current)
         had_error = bool(_CLUSTER_CFG.get("last_error"))
-        if unchanged:
+        if unchanged and not retry_tts:
             _CLUSTER_CFG["last_error"] = ""
     if unchanged:
-        if had_error:
+        if had_error and not retry_tts:
             _cluster_cfg_cache_save()
         return "unchanged"
     cleaned = _cluster_cfg_validate(domains)
@@ -11744,7 +12164,7 @@ def _cluster_cfg_apply(data):
                     tos[dom] = int(item["timeout_s"])
             if tos != (_settings.get("domain_timeouts") or {}):
                 _settings["domain_timeouts"] = tos
-            if not _save_settings():
+            if (cleaned or not unmanaged) and not _save_settings():
                 raise RuntimeError("写 settings.json 失败")
         except Exception:
             for k, v in old.items():
@@ -11758,6 +12178,7 @@ def _cluster_cfg_apply(data):
         except Exception as e:
             # 忙时 409：保留 pending，下个 TTL 重试
             last_error = str(getattr(e, "detail", e))[:200]
+    now = time.time()
     with _CLUSTER_CFG_LOCK:
         pending = []
         for item in _CLUSTER_CFG.get("pending_restart") or []:
@@ -11766,32 +12187,45 @@ def _cluster_cfg_apply(data):
                 if dom != "ASR" and dom and dom not in pending:
                     pending.append(dom)
         pending_revisions = dict(_CLUSTER_CFG.get("pending_revisions") or {})
+        pending_applied_at = dict(_CLUSTER_CFG.get("pending_applied_at") or {})
+        pending_ready_instances = dict(
+            _CLUSTER_CFG.get("pending_ready_instances") or {})
         for dom in ("IMG", "VID", "TTS", "ASR"):
-            if dom in changed:
+            if dom in changed or dom in unmanaged:
                 pending = [item for item in pending if item != dom]
                 pending_revisions.pop(dom, None)
+                pending_applied_at.pop(dom, None)
+                pending_ready_instances.pop(dom, None)
         for dom in ("IMG", "VID"):
             if dom in changed:
                 pending.append(dom)
                 pending_revisions[dom] = rev
+                pending_applied_at[dom] = now
         if "TTS" in changed and last_error:
             pending.append("TTS")
             pending_revisions["TTS"] = rev
-        retry_pending = (bool(last_error) if "TTS" in changed
-                         else bool(_CLUSTER_CFG.get("retry_pending")))
-        effective_error = (last_error if "TTS" in changed else
-                           (_CLUSTER_CFG.get("last_error") or ""
-                            if retry_pending else ""))
+            pending_applied_at["TTS"] = now
+        if "TTS" in unmanaged:
+            retry_pending = False
+            effective_error = ""
+        else:
+            retry_pending = (bool(last_error) if "TTS" in changed
+                             else bool(_CLUSTER_CFG.get("retry_pending")))
+            effective_error = (last_error if "TTS" in changed else
+                               (_CLUSTER_CFG.get("last_error") or ""
+                                if retry_pending else ""))
         _CLUSTER_CFG.update({
-            "epoch": epoch, "revision": rev, "applied_at": time.time(),
+            "epoch": epoch, "revision": rev, "applied_at": now,
             "last_error": effective_error, "pending_restart": pending,
             "pending_revisions": pending_revisions,
+            "pending_applied_at": pending_applied_at,
+            "pending_ready_instances": pending_ready_instances,
             "retry_pending": retry_pending, "loaded": True})
     _cluster_cfg_cache_save(data)
     logger.info(f"应用中心配置 epoch={epoch or '-'} revision={rev} "
                 f"changed={','.join(changed) or '-'} "
                 f"pending={','.join(pending) or '-'}")
-    return "applied" if changed else "unchanged"
+    return "applied" if changed or unmanaged else "unchanged"
 
 
 def _center_get_json(path, timeout=3):

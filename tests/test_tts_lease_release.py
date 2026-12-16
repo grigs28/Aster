@@ -1151,7 +1151,9 @@ assert app.safe_kill is None
                 mock.patch.object(imagehub, "_tts_scan_worker_pids",
                                   return_value=[4321]), \
                 mock.patch.object(imagehub, "_tts_track_adopted_pid",
-                                  return_value=None):
+                                  return_value=None), \
+                mock.patch.object(imagehub.os, "stat",
+                                  return_value=mock.Mock(st_uid=os.getuid())):
             imagehub._tts_adopt()
             self.assertNotEqual(worker["state"], "stopped")
             imagehub._tts_stop(timeout=0)
@@ -1268,7 +1270,9 @@ assert app.safe_kill is None
                 mock.patch.object(imagehub, "_tts_scan_worker_pids",
                                   return_value=[]), \
                 mock.patch.object(imagehub, "_tts_track_adopted_pid",
-                                  return_value=record):
+                                  return_value=record), \
+                mock.patch.object(imagehub.os, "stat",
+                                  return_value=mock.Mock(st_uid=os.getuid())):
             imagehub._tts_adopt()
         self.assertEqual(worker["pid"], 4321)
         self.assertEqual(worker["state"], "ready")

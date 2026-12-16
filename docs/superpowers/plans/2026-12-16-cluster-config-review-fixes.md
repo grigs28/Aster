@@ -59,6 +59,8 @@
 
 审查过程（均已关闭）：启动就绪绑定域级 `(epoch,pending_revision)`，不使用全局 revision；ComfyUI 健康复用确认同域同代次；TTS 重启重试对 adopted 与旧端口真实对账，不因 specs 相等清错。父子参数与 k6/非 k6 健康复用也已补 RED→GREEN，最终 reviewer Approved。
 
+安全审查追加（均已 RED→GREEN 并 Approved）：健康复用需证明进程启动时间不早于该域 applied_at；ComfyUI 同步失败/未换代次不得 ready；TTS 扫描严格 UID+精确模块。后续补充 TTS ready 身份、未知记录消失后自愈、daemon-reload 实际状态、同 PID 拒绝、启动健康绑定新进程、VID 多实例全域就绪、managed=false 清理及严格防旧 revision/不同快照回放。安全 reviewer 明确 Approved；完整回归 870 passed、111 subtests、10 个既有失败，待部署。
+
 ### Task 3: 抽屉保留卡、缓存时效与错误回报
 
 **Files:** `index.html`、创建 `tests/test_cluster_config_ui.py`

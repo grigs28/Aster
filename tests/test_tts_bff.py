@@ -4,6 +4,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 TMP = tempfile.mkdtemp(prefix="imagehub-tts-bff-")
@@ -85,6 +86,23 @@ class TTSBFFTests(unittest.TestCase):
         conn.commit()
         conn.close()
         self.c = TestClient(imagehub.app)
+        # 生产入口只接受受跟踪且与监听一致的 worker；本测试用真实 HTTP 服务，
+        # 但仍需显式建立 proc/listener 身份，不能只靠 ready health 冒充接管。
+        self._proc = mock.Mock(pid=os.getpid())
+        self._proc.poll.return_value = None
+        workers = {w["port"]: {"proc": self._proc, "pid": self._proc.pid,
+                               "state": "ready", "error": None}
+                   for w in imagehub.TTS_WORKERS}
+        self._workers_patch = mock.patch.dict(
+            imagehub._tts, {"proc": self._proc, "workers": workers}, clear=False)
+        self._workers_patch.start()
+        self._port_patch = mock.patch.object(
+            imagehub, "_pid_on_port_strict", return_value=self._proc.pid)
+        self._port_patch.start()
+
+    def tearDown(self):
+        self._port_patch.stop()
+        self._workers_patch.stop()
 
     def speak_body(self, apikey=None):
         return {"variant": "custom", "text": "你好", "language": "Chinese",
