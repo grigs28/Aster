@@ -79,9 +79,9 @@
 
 **Files:** `NOTICE`、`README.md`、`docs/中心配置下拉方案-2026-12-12.md`、`docs/INDEX.md`、本计划。
 
-- [ ] 文档新增简明当前流程：如何下载、如何回报、applied≠生效、实际用卡公式与物理/容器编号；修正旧状态表、401 退避、缓存、304、Tela 与 epoch 回滚口径。
-- [ ] 主会话顺序运行完整 pytest，记录全部失败；既有失败集合不得增加。
-- [ ] 对整个 0.39.78 差异做独立终审，Critical/Important 修复后重跑。
+- [x] 文档新增简明当前流程：如何下载、如何回报、applied≠生效、实际用卡公式与物理/容器编号；修正旧状态表、401 退避、缓存、304、Tela 与 epoch 回滚口径。原审核 reviewer 复核五处修正后 Approved。
+- [x] 主会话顺序运行完整 pytest，记录全部失败；既有失败集合不得增加。最终 870 passed、111 subtests、10 个既有失败。
+- [x] 对整个 0.39.78 差异做独立终审，Critical/Important 修复后重跑。多轮代码与安全审查最终 Approved，无剩余阻断。
 - [ ] 维护窗口部署 50→71→70；验证公开 version/models、节点 config/status、无配置变更时无写入，OCR/PADDLEOCR 正常。
 - [ ] 用不改生产的测试配置/状态样本验收 k6、pending、重启重试和 UI；若需真实配置写入，必须另行 drain 并恢复原值，不擅改 managed_gpus/GPU2/3。
 - [ ] 更新 NOTICE/README/docs/INDEX，提交 push 并同步三机文档。
