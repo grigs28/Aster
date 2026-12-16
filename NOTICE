@@ -1,10 +1,14 @@
 ImageHub
 
-2026-12-16  v0.39.81 标准 GPU 表模型启用与 Agent 身份防护（代码/安全/文档审查 Approved，待部署）：
+2026-12-16  v0.39.81 标准 GPU 表模型启用与 Agent 身份防护已部署 50/70/71：
 - 六域标准表按 Agent 实际 GPU 全量出列；reserved 可见但禁用，伪造输入不进入内存或保存。OCR=`mineru`、PADDLEOCR=`vl/v6` 首列启用为模型行独立 enabled，缺省 false；域 enabled、模型 enabled、worker=0 与 GPU 预配置分离。
 - 中心保存/GET 下发显式模型 enabled，兼容 0.39.80 旧存储缺省 false；非法布尔原子拒绝、重复保存幂等。失效/保留配置在整表保存时 fail-closed，避免编辑兄弟行静默删配。
 - Agent 状态绑定 address/agent_port/config_epoch 与轮询新鲜度；删除、改名、重建、禁用及慢旧响应均不得复用旧身份。轮询改为 8 路有界并行，时效覆盖实际轮询周期；禁用与显式清空不再管理锁死，TTS 中心/节点空表规则一致。
-- 主会话联合聚焦 270 passed、211 subtests；完整 pytest 939 passed、223 subtests、10 个既有失败（library_perf 2、tts_bff 2、tts_history 6），失败集合未增加。代码/安全/文档独立审查均 Approved；提交 push 与维护窗口部署尚待完成。本项仍不代表真实 OCR/PADDLEOCR 引擎已换卡。
+- 主会话联合聚焦 270 passed、211 subtests；完整 pytest 939 passed、223 subtests、10 个既有失败（library_perf 2、tts_bff 2、tts_history 6），失败集合未增加。代码/安全/文档独立审查均 Approved；本项仍不代表真实 OCR/PADDLEOCR 引擎已换卡。
+- 代码提交 `768fd82`；三机 app.py SHA-256=`da971baaa65aa74937987951342e426bd1053b8b934eeb23d7c550c4cc35072f`，50 index.html=`fc2021329c79c6bd1b6f728c4c880163edb88636894bcfa3d90d80c5aa62a4af`。回滚备份为对应部署路径 `*.bak-20261216-0.39.80-before-768fd82`。
+- 维护窗口 drain 双节点并临时阻断 71 OCR 5555/5562；部署前及部署后 release 前均连续三次空闲。50 首次即时探测在启动监听前返回 502，日志确认随后正常启动，公开 version=0.39.81/models=200；50/71/70 均 active。
+- 70/71 使用各自现有凭据真实 GET `/api/cluster/config` 均 200：71 revision=7、OCR enabled=true、PADDLEOCR=false；70 revision=14、两域=false；既有模型行均显式 enabled=false，GPU/cards/并发保持原值，未改引擎或租约。
+- release 后双节点 drained=false、node_status=ok，active_forwards/active_leases/waiting=0，九条域心跳 active/queue/oldest=0；OCR/PADDLEOCR health=200 且 serving/waiting=0，临时 iptables 规则=0。恢复后曾误用要求 drain 的 verify 做常态检查，其 server_not_drained 属预期；已改用只读状态接口核实，未再次改变生产状态。
 2026-12-16  v0.39.80 标准化 OCR/PADDLEOCR GPU 调度已部署 50/70/71：
 - 最终代码提交 `e5a3428`（此前安全 `aa003e5`）；取消特殊下拉，OCR=`mineru`、PADDLEOCR=`vl/v6` 均使用标准模型表，支持多卡、可编辑 workers/workers_map/cards/concurrency，不再固定单卡或固定为 1。
 - 70 可预配置且保持 enabled=false；71 已有 enabled 不变。旧 domains.gpus 仅用于预填，写 models 后删除；显式 models:{}、重复保存与 revision 语义均通过 RED→GREEN。

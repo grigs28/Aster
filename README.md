@@ -5,7 +5,7 @@
 
 ![version](https://img.shields.io/badge/version-0.39.81-blue)
 
-> 2026-12-16：0.39.81 已完成代码/安全/文档审查，待维护窗口部署。OCR/MinerU 与 PADDLEOCR 沿用标准 GPU 模型表，补充 Agent 实际 GPU 全量列、reserved 可见禁用和模型行独立启用；中心保存与真实引擎换卡仍严格区分，规则见 `docs/中心GPU调度配置-OCR-MinerU与PaddleOCR接入要求-2026-12-16.md`。
+> 2026-12-16：0.39.81 已部署 50/70/71。OCR/MinerU 与 PADDLEOCR 沿用标准 GPU 模型表，补充 Agent 实际 GPU 全量列、reserved 可见禁用和模型行独立启用；中心保存与真实引擎换卡仍严格区分，规则见 `docs/中心GPU调度配置-OCR-MinerU与PaddleOCR接入要求-2026-12-16.md`。
 
 ## 访问入口（2026-12-11 起）
 

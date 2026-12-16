@@ -33,7 +33,7 @@
 | [GPU卡池业务位置与权限矩阵](GPU卡池业务位置与权限矩阵-2026-12-15.md) | **只读事实矩阵（0.39.65，已合并 main `65d2e22` 并部署 50/70/71（0.39.65））**：IMG/VID/TTS/ASR/OCR/PADDLEOCR 的入口/中心转发 vs 直连、任务/队列/历史/文件/音色存储位置、读取/下载/删除/轮询接口、当前 owner/管理员过滤、多机亲和风险；明确 TTS owner 缺口、ASR batch-delete 身份不一致、OCR/PADDLEOCR 无 Aster owner/任务库；记录 P0b 已完成/未完成清单与行为基线引用；不修改权限/存储，不代表完整 P0/P0b |
 | [中心租约修复实施计划](superpowers/plans/2026-12-13-center-lease-fixes.md) | 同域扩容、epoch 恢复与 drain 的 TDD 步骤；逐步审查、测试、push、部署与验收 |
 | [P0b 租约历史清理计划](superpowers/plans/2026-12-15-gpu-pool-p0b-cleanup.md) | 0.39.69 已合并 main `7a66235` 并部署 50/70/71：只清理过期 released 历史行、保留每服务器最大 epoch；不改活动租约/展示语义 |
-| [OCR/PADDLEOCR GPU UI 实施计划](superpowers/plans/2026-12-16-ocr-gpu-ui.md) | 0.39.81 已审查、待部署：全量实际 GPU、reserved 可见禁用、模型行独立 enabled 与 Agent 身份防护；UI/中心/文档审查 Approved，完整 939 passed、223 subtests、10 个既有失败。0.39.80 标准多卡表已部署 |
+| [OCR/PADDLEOCR GPU UI 实施计划](superpowers/plans/2026-12-16-ocr-gpu-ui.md) | 0.39.81 已部署 50/70/71：全量实际 GPU、reserved 可见禁用、模型行独立 enabled 与 Agent 身份防护；UI/中心/文档审查 Approved，完整 939 passed、223 subtests、10 个既有失败；实际引擎消费仍属后续接入 |
 | [配置下拉审核修复计划](superpowers/plans/2026-12-16-cluster-config-review-fixes.md) | k6 VID 域替换、按域/revision 生效状态、TTS 重试持久化、reserved_gpus/last_error UI 与文档纠偏；代码/安全/文档审查 Approved，完整 870 passed+10 既有失败；已部署 50/70/71 |
 | [P1 TTS 安全释放 v2 计划](superpowers/plans/2026-12-15-tts-lease-release-v2.md) | 0.39.77 BFF 引用/后台 single-flight、hard+hold 代次、严格进程/端口终态与同 token 恢复已实现；draining 裸 PID 已补 RED→GREEN，TTS 聚焦 37 passed、完整 774 passed+10 个既有失败；多轮审查及中心兼容补丁均 Approved；合并聚焦 97 passed+7 subtests，完整 813 passed+106 subtests+10 个既有失败；已部署 50/70/71 并完成两条真实 Qwen 与释放验收 |
 | [P1 租约 TTL 与 unknown 状态](GPU卡池多机调度方案-2026-12-14.md) | 0.39.71/0.39.72/0.39.75 已部署；0.39.75 同域扩容 copy-then-publish，写库失败不污染旧租约或延长 TTL |
