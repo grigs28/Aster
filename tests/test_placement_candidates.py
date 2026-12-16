@@ -166,7 +166,7 @@ class ModelHeartbeatContractTests(unittest.TestCase):
 
 
 class CandidateFilterTests(unittest.TestCase):
-    def test_cold_node_explicit_zero_is_candidate(self):
+    def test_cold_node_explicit_zero_passes_filter(self):
         out = placement.filter_candidates([_cand()], NOW)
         self.assertEqual(len(out), 1)
         self.assertEqual(out[0]["server_id"], "srv-a")
@@ -178,7 +178,10 @@ class CandidateFilterTests(unittest.TestCase):
             ("domain disabled", {"domain_enabled": False}),
             ("model disabled", {"model_enabled": False}),
             ("drain", {"drain": True}),
-            ("drain invalid", {"drain": 0}),
+            ("drain invalid 0", {"drain": 0}),
+            ("drain nonbool int", {"drain": 1}),
+            ("drain nonbool str", {"drain": "false"}),
+            ("drain None", {"drain": None}),
             ("agent offline", {"agent_online": False}),
             ("token missing", {"token_ok": False}),
             ("adopt capability missing", {"placement_adopt": 0}),
@@ -231,6 +234,12 @@ class CandidateFilterTests(unittest.TestCase):
             placement.filter_candidates([a, b], NOW, input_servers=set()), [])
         # None 表示无输入数据位置约束
         self.assertEqual(len(placement.filter_candidates([a, b], NOW)), 2)
+        # 字符串按单个 server_id 处理，不得按字符拆
+        out = placement.filter_candidates(
+            [a, b], NOW, input_servers="srv-b")
+        self.assertEqual([c["server_id"] for c in out], ["srv-b"])
+        self.assertEqual(placement.filter_candidates(
+            [a, b], NOW, input_servers="srv-a"), [a])
 
     def test_missing_or_invalid_heartbeat_fields_never_fake_zero_in_candidates(self):
         cases = [
@@ -254,7 +263,31 @@ class CandidateFilterTests(unittest.TestCase):
         self.assertEqual(placement.filter_candidates(
             [_cand(remaining_capacity=True)], NOW), [])
 
-    def test_filter_does_not_mutate_input_or_require_control_state(self):
+    def test_inflated_effective_workers_or_remaining_capacity_rejected(self):
+        # effective_workers 不得超过 min(workers, capacity)
+        self.assertEqual(placement.filter_candidates(
+            [_cand(workers=4, capacity=2, effective_workers=4,
+                   remaining_capacity=2)], NOW), [])
+        self.assertEqual(placement.filter_candidates(
+            [_cand(workers=4, capacity=2, effective_workers=3,
+                   remaining_capacity=2)], NOW), [])
+        # remaining_capacity 不得超过 effective_workers - active
+        self.assertEqual(placement.filter_candidates(
+            [_cand(workers=4, capacity=4, active=2,
+                   effective_workers=4, remaining_capacity=3)], NOW), [])
+        # 缺失 effective_workers 时按 min(workers, capacity) 推导后同样校验
+        c = _cand(workers=4, capacity=2, active=0, remaining_capacity=3)
+        c.pop("effective_workers")
+        self.assertEqual(placement.filter_candidates([c], NOW), [])
+        # 合法上限内仍可通过
+        ok = _cand(workers=4, capacity=2, active=0,
+                   effective_workers=2, remaining_capacity=2)
+        self.assertEqual(len(placement.filter_candidates([ok], NOW)), 1)
+        ok2 = _cand(workers=4, capacity=4, active=2,
+                    effective_workers=4, remaining_capacity=2)
+        self.assertEqual(len(placement.filter_candidates([ok2], NOW)), 1)
+
+    def test_rank_does_not_mutate_candidates(self):
         cands = [_cand(), _cand(server_id="srv-b", group_id="grp-b")]
         before = copy.deepcopy(cands)
         out = placement.rank_candidates(cands, NOW)

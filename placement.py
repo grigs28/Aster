@@ -534,6 +534,19 @@ def selectable_model_heartbeat(entry: Any, updated: Any, now: Any):
 
 # ==================== 候选硬过滤与动态打分（设计 §5 / §7.1 / §7.2） ====================
 
+def input_server_set(input_servers: Any):
+    """归一化输入数据位置约束：None=无约束；字符串按单个 server_id；
+    其它可迭代对象转字符串集合；非法类型返回空集（fail-closed）。"""
+    if input_servers is None:
+        return None
+    if isinstance(input_servers, str):
+        return {input_servers}
+    try:
+        return {str(s) for s in input_servers if s is not None}
+    except TypeError:
+        return set()
+
+
 def filter_candidates(candidates: Any, now: Any, *, input_servers=None):
     """过滤掉不满足放置条件的候选；输入候选不被修改。
 
@@ -550,13 +563,7 @@ def filter_candidates(candidates: Any, now: Any, *, input_servers=None):
     """
     if not isinstance(candidates, (list, tuple)):
         return []
-    required_servers = None
-    if input_servers is not None:
-        try:
-            required_servers = set(
-                str(s) for s in input_servers if s is not None)
-        except TypeError:
-            return []
+    required_servers = input_server_set(input_servers)
     out = []
     for raw in candidates:
         if not isinstance(raw, dict):
@@ -611,13 +618,15 @@ def filter_candidates(candidates: Any, now: Any, *, input_servers=None):
             cap = _strict_pos_int(cap)
             if cap is None:
                 continue
+        ew_max = min(workers, cap) if cap is not None else workers
         eff_raw = raw.get("effective_workers")
         if eff_raw is not None:
             ew = _strict_pos_int(eff_raw)
-            if ew is None:
+            if ew is None or ew > ew_max:
                 continue
         else:
-            ew = min(workers, cap) if cap is not None else workers
+            ew = ew_max
+        rem_max = ew - hb["active"]
         rem_raw = raw.get("remaining_capacity")
         if rem_raw is not None:
             rem = _strict_nonneg_int(rem_raw)
@@ -625,8 +634,8 @@ def filter_candidates(candidates: Any, now: Any, *, input_servers=None):
                 continue
             remaining = rem
         else:
-            remaining = max(0, ew - hb["active"])
-        if remaining <= 0:
+            remaining = max(0, rem_max)
+        if remaining <= 0 or remaining > rem_max:
             continue
         hot = raw.get("hot", False)
         if not isinstance(hot, bool):

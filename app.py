@@ -8730,13 +8730,39 @@ def _cluster_hb_oldest_wait(req):
 
 
 _CLUSTER_HB_MAX_MODELS = 256
+_CLUSTER_HB_MAX_BODY = 65536
+_CLUSTER_HB_MAX_DEPTH = 32
+
+
+def _cluster_hb_json_check(value, depth=0):
+    """递归校验严格 JSON 值：拒绝 NaN/Infinity 与非 JSON 对象/非字符串键。"""
+    if depth > _CLUSTER_HB_MAX_DEPTH:
+        raise HTTPException(400, "models 嵌套过深")
+    if value is None or isinstance(value, (str, bool, int)):
+        return
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise HTTPException(400, "models 包含非有限数值")
+        return
+    if isinstance(value, list):
+        for item in value:
+            _cluster_hb_json_check(item, depth + 1)
+        return
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise HTTPException(400, "models 对象键必须是字符串")
+            _cluster_hb_json_check(item, depth + 1)
+        return
+    raise HTTPException(400, "models 包含非法 JSON 值")
 
 
 def _cluster_hb_models(req):
-    """校验可选 models 数组结构；控制字段合法性由候选解析严格判定。
+    """校验可选 models 数组结构并递归校验严格 JSON/有限数值/大小上限。
 
-    缺字段/非法控制字段不在这里伪造默认值，原样保存在心跳状态中，
-    后续候选/就绪判定会 fail-closed 排除，不会当作 0/False 可选。
+    结构非法或含 NaN/Infinity/超大载荷在入口直接 400，不写内存/DB；
+    控制字段缺失/非法不在此伪造默认值，原样保存在心跳状态中，由候选/
+    就绪判定 fail-closed 排除，不会当作 0/False 可选。
     """
     raw = req.get("models")
     if raw is None:
@@ -8745,12 +8771,19 @@ def _cluster_hb_models(req):
         raise HTTPException(400, "models 必须是数组")
     if len(raw) > _CLUSTER_HB_MAX_MODELS:
         raise HTTPException(400, "models 数量超出上限")
-    out = []
     for item in raw:
         if not isinstance(item, dict):
             raise HTTPException(400, "models 元素必须是对象")
-        out.append(copy.deepcopy(item))
-    return out
+    _cluster_hb_json_check(raw)
+    try:
+        encoded = json.dumps(
+            raw, ensure_ascii=False, allow_nan=False,
+            separators=(",", ":")).encode("utf-8")
+    except (TypeError, ValueError, OverflowError):
+        raise HTTPException(400, "models 不是合法 JSON 数据")
+    if len(encoded) > _CLUSTER_HB_MAX_BODY:
+        raise HTTPException(400, "models 超过大小上限")
+    return copy.deepcopy(raw)
 
 
 def _cluster_hb_payload(req):
@@ -8939,13 +8972,7 @@ def _cluster_placement_candidates(domain, model, *, now=None,
     if (isinstance(now, bool) or not isinstance(now, (int, float))
             or not math.isfinite(float(now))):
         return []
-    allowed_servers = None
-    if input_servers is not None:
-        try:
-            allowed_servers = set(
-                str(s) for s in input_servers if s is not None)
-        except TypeError:
-            allowed_servers = set()
+    allowed_servers = placement.input_server_set(input_servers)
     leases = _cluster_candidate_leases_snapshot()
     candidates = []
     for sid, server in _cluster_server_entries():
@@ -8953,7 +8980,7 @@ def _cluster_placement_candidates(domain, model, *, now=None,
             continue
         if server.get("enabled", True) is not True:
             continue
-        if server.get("drain") is True:
+        if server.get("drain", False) is not False:
             continue
         if not _cluster_domain_cfg_enabled(server, dom):
             continue
@@ -9086,12 +9113,14 @@ def _cluster_placement_candidates(domain, model, *, now=None,
 
 
 def _cluster_multi_server_ready(domain, now=None):
-    """域多机就绪：至少两台启用且 Agent/token 可用的服务器有有效模型配置，
-    且上报新鲜、完整、available=true、placement_adopt=1/center_placement=1
-    的模型级心跳（group_id 与配置组形状一致）。
+    """域多机就绪：同一 (domain, model) 至少两个不同服务器当前可选。
 
-    只有旧域级心跳、模型心跳缺失/非法/过期/无能力标志时一律 false；
-    不把框架/配置存在冒充为多机就绪。本函数只读，不参与控制。
+    直接复用 `_cluster_placement_candidates` 的同一单服务器模型资格链：
+    服务器/域/模型 enabled、drain、Agent/token、同域 unknown/draining/
+    expired fail-closed、模型心跳新鲜完整且 available+双能力、reserved、
+    actual_gpus/loaded 形状、Agent 实际 GPU 与整组/组容量。只有旧域级心跳、
+    模型心跳缺失/非法/过期/无能力标志或不同模型各一台时一律 false；不把
+    框架/配置存在冒充为多机就绪。本函数只读，不参与控制。
     """
     dom = str(domain or "").upper()
     if dom not in _CLUSTER_DOMAINS:
@@ -9101,62 +9130,29 @@ def _cluster_multi_server_ready(domain, now=None):
     if (isinstance(now, bool) or not isinstance(now, (int, float))
             or not math.isfinite(float(now))):
         return False
-    with _cluster_cv:
-        snapshot = {}
-        for key, st in list(_cluster_status.items()):
-            if not isinstance(st, dict):
-                continue
-            raw_models = st.get("models")
-            snapshot[key] = (
-                st.get("updated"),
-                copy.deepcopy(raw_models)
-                if isinstance(raw_models, list) else [])
-    ready = set()
-    for sid, server in _cluster_server_entries():
+    models = set()
+    for _sid, server in _cluster_server_entries():
         if not isinstance(server, dict):
             continue
-        if server.get("enabled", True) is not True:
-            continue
-        if server.get("drain") is True:
-            continue
-        if not _cluster_domain_cfg_enabled(server, dom):
-            continue
-        online, token_ok = _cluster_candidate_agent_ready(sid, server)
-        if not online or not token_ok:
-            continue
         try:
-            eff_models = {row["model"]: row
-                          for row in placement.effective_models(server, dom)}
+            rows = placement.effective_models(server, dom)
         except Exception:
-            eff_models = {}
-        enabled_models = {m for m, row in eff_models.items()
-                          if isinstance(row, dict)
-                          and row.get("enabled") is True}
-        if not enabled_models:
-            continue
-        updated, raw_models = snapshot.get((sid, dom), (None, []))
-        if not raw_models:
-            continue
-        group_ids = {}
-        for entry in raw_models:
-            hb = placement.selectable_model_heartbeat(entry, updated, now)
-            if hb is None or hb["model"] not in enabled_models:
-                continue
-            model = hb["model"]
-            if model not in group_ids:
-                try:
-                    groups = placement.group_candidates(
-                        server, dom, model, None)
-                except Exception:
-                    groups = []
-                group_ids[model] = {
-                    g.get("group_id") for g in groups
-                    if isinstance(g, dict)}
-            if hb["group_id"] in group_ids[model]:
-                ready.add(sid)
-                break
-    return len(ready) >= 2
-
+            rows = []
+        for row in rows:
+            if (isinstance(row, dict) and row.get("enabled") is True
+                    and isinstance(row.get("model"), str)
+                    and row.get("model")):
+                models.add(row["model"])
+    for model in sorted(models):
+        try:
+            cands = _cluster_placement_candidates(dom, model, now=now)
+        except Exception:
+            cands = []
+        servers = {c.get("server_id") for c in cands
+                   if isinstance(c, dict)}
+        if len(servers) >= 2:
+            return True
+    return False
 
 @app.post("/api/cluster/heartbeat")
 def api_cluster_heartbeat(req: dict, request: Request):
@@ -9164,9 +9160,6 @@ def api_cluster_heartbeat(req: dict, request: Request):
     _require_admin(request)
     sid = str(req.get("server_id") or "local") if isinstance(req, dict) else "local"
     return _cluster_heartbeat_put(sid, req)
-
-
-_CLUSTER_HB_MAX_BODY = 65536
 
 
 @app.post("/api/cluster/lease/heartbeat")
@@ -11981,8 +11974,8 @@ def _center_lease_post(path, body, timeout=30):
 
 
 # ---- 节点被动域心跳（P0a Task 3）：只读观测，不参与任何控制 ----
-_CLUSTER_HB_INTERVAL_S = 5.0
-_CLUSTER_HB_CYCLE_BUDGET_S = 5.0
+_CLUSTER_HB_INTERVAL_S = placement.HEARTBEAT_INTERVAL_S
+_CLUSTER_HB_CYCLE_BUDGET_S = placement.HEARTBEAT_INTERVAL_S
 _CLUSTER_HB_POST_TIMEOUT_S = 5.0
 _CLUSTER_HB_LOG_INTERVAL_S = 60.0
 _CLUSTER_HB_LOG = {"ts": 0.0}
