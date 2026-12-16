@@ -2764,6 +2764,32 @@ function srvDrawerStatusText(applied){
   if(err) bits.push("最近错误：" + err);
   return bits.join(" · ");
 }
+function modelCfgPositiveWorker(cfg, fallbackMap){
+  const fallbackPos = !!(fallbackMap && typeof fallbackMap === "object"
+    && !Array.isArray(fallbackMap)
+    && Object.keys(fallbackMap).some(k => /^\d+$/.test(k)
+      && Number(fallbackMap[k]) > 0));
+  if(!cfg || typeof cfg !== "object" || Array.isArray(cfg)){
+    return fallbackPos;
+  }
+  const hasStd = ("gpus" in cfg) || ("workers" in cfg)
+    || ("cards" in cfg) || ("instances" in cfg);
+  const map = cfg.workers_map;
+  const gpus = Array.isArray(cfg.gpus) ? cfg.gpus : null;
+  if(map && typeof map === "object" && !Array.isArray(map)
+     && Object.keys(map).length){
+    const anyPos = Object.values(map).some(v => Number(v) > 0);
+    if(!anyPos) return false;
+    return !gpus || gpus.length > 0;
+  }
+  if(hasStd){
+    return !!(gpus && gpus.length > 0 && Number(cfg.workers) > 0);
+  }
+  if(Object.keys(cfg).some(k => /^\d+$/.test(k) && Number(cfg[k]) > 0)){
+    return true;
+  }
+  return fallbackPos;
+}
 function srvModelMax(dom, m){
   if(dom === "TTS" || dom === "ASR") return SRV_PER_CARD_MAX[m] || 64;
   return 16;
@@ -2802,18 +2828,34 @@ function srvDrawerOpen(s){
       if(k === "VID" && !useG.length && (m === "h3v" || m === "k6")){
         useG = [1].filter(g => gpus.includes(g));
       }
-      const w = Math.max(1, Number(cfg.workers) || 1);
+      const flatCfg = !!(cfg && typeof cfg === "object" && !Array.isArray(cfg)
+        && !("gpus" in cfg) && !("workers" in cfg) && !("cards" in cfg)
+        && !("instances" in cfg) && !("workers_map" in cfg)
+        && Object.keys(cfg).some(key => /^\d+$/.test(key)));
+      const rawWorkers = Number(cfg.workers);
+      const w = (k === "TTS" || k === "ASR")
+        ? Math.max(0, Number.isFinite(rawWorkers) ? rawWorkers : 0)
+        : Math.max(1, Number.isFinite(rawWorkers) && rawWorkers > 0
+            ? rawWorkers : 1);
       const per = {};
       useG.forEach(g => {
         let n = w;
-        if(cfg.workers_map && cfg.workers_map[String(g)] !== undefined){
+        if(flatCfg && /^\d+$/.test(String(g))){
+          n = Math.max(0, Number(cfg[String(g)]) || 0);
+        } else if(cfg.workers_map && cfg.workers_map[String(g)] !== undefined){
           n = Math.max(0, Number(cfg.workers_map[String(g)]) || 0);
         }
         n = Math.min(n, srvModelMax(k, m));
         if(n > 0) per[g] = n;
       });
+      const standardCfg = !!(cfg && typeof cfg === "object" && (
+        Array.isArray(cfg.gpus) || typeof cfg.enabled === "boolean"
+        || "workers" in cfg || "cards" in cfg || "instances" in cfg));
+      const hasCfg = !!(cfg && (Array.isArray(cfg.gpus)
+        ? (cfg.gpus.length > 0 || standardCfg)
+        : Object.keys(cfg).length));
       const tw0 = ((s.domains || {}).TTS || {}).tts_gpu_workers || {};
-      if(k === "TTS" && m === "qwen3-tts" && !useG.length
+      if(k === "TTS" && m === "qwen3-tts" && !useG.length && !hasCfg
          && Object.keys(tw0).length){
         Object.keys(tw0).forEach(g => {
           const gi = Number(g), ni = Math.min(1, Number(tw0[g]) || 0);
@@ -2823,16 +2865,26 @@ function srvDrawerOpen(s){
       }
       const needCards = (k === "IMG" || m === "h3v" || m === "k6")
         ? Math.max(SRV_NEED[m] || 1, useG.length || 1) : 1;
-      const hasCfg = !!(cfg && (Array.isArray(cfg.gpus)
-        ? cfg.gpus.length : Object.keys(cfg).length));
       const synthetic = SRV_FIXED.has(m) || !hasCfg;
       const legacyMe = (k === "IMG" || k === "VID")
         ? (((s.domains || {}).IMG || {}).model_enabled || {}) : {};
-      const rawWorkers = Number(cfg.workers);
-      const mapPositive = !!(cfg.workers_map && typeof cfg.workers_map === "object"
-        && Object.values(cfg.workers_map).some(v => Number(v) > 0));
-      const legacyPositive = (Number.isFinite(rawWorkers) && rawWorkers > 0)
-        || mapPositive;
+      const cfgMap = cfg.workers_map;
+      const hasMapVals = !!(cfgMap && typeof cfgMap === "object"
+        && !Array.isArray(cfgMap) && Object.keys(cfgMap).length);
+      const hasStdCfg = ("gpus" in cfg) || ("workers" in cfg)
+        || ("cards" in cfg) || ("instances" in cfg);
+      const flatPositive = Object.keys(cfg).some(k => /^\d+$/.test(k)
+        && Number(cfg[k]) > 0);
+      let legacyPositive;
+      if(hasMapVals){
+        legacyPositive = Object.values(cfgMap).some(v => Number(v) > 0)
+          && (!Array.isArray(cfg.gpus) || cfg.gpus.length > 0);
+      } else if(hasStdCfg){
+        legacyPositive = !!(Array.isArray(cfg.gpus) && cfg.gpus.length > 0
+          && Number(cfg.workers) > 0);
+      } else {
+        legacyPositive = flatPositive;
+      }
       let rowEnabled;
       if (typeof cfg.enabled === "boolean") rowEnabled = cfg.enabled;
       else if (k === "OCR" || k === "PADDLEOCR") rowEnabled = false;
@@ -2995,6 +3047,9 @@ function srvDrawerMergeEffective(d){
       }
       const w = Math.max(1, Math.min(srvModelMax(k, m), Number(cfg.workers) || 1));
       const per = {};
+      const hasMap = !!(cfg.workers_map && typeof cfg.workers_map === "object"
+        && !Array.isArray(cfg.workers_map)
+        && Object.keys(cfg.workers_map).length);
       gs.forEach(g => {
         if(k === "TTS" && m === "qwen3-tts" && eff.tts_gpu_workers
            && eff.tts_gpu_workers[String(g)] !== undefined){
@@ -3003,6 +3058,8 @@ function srvDrawerMergeEffective(d){
         } else if(cfg.workers_map && cfg.workers_map[String(g)] !== undefined){
           per[g] = Math.max(0, Math.min(srvModelMax(k, m),
             Number(cfg.workers_map[String(g)]) || 0));
+        } else if(hasMap){
+          per[g] = 0;
         } else {
           per[g] = w;
         }
@@ -3012,11 +3069,37 @@ function srvDrawerMergeEffective(d){
         : Math.max(1, Math.min(16, Number(cfg.concurrency) || w));
       const needCards = (k === "IMG" || m === "h3v" || m === "k6")
         ? Math.max(SRV_NEED[m] || 1, gs.length || 1) : 1;
-      const effEnabled = typeof cfg.enabled === "boolean" ? cfg.enabled
-        : ((k === "TTS" || k === "ASR")
-          ? (gs.length > 0 || Object.values(cfg.workers_map || {})
-              .some(v => Number(v) > 0))
-          : (k === "OCR" || k === "PADDLEOCR") ? false : gs.length > 0);
+      const effMe = ((k === "IMG" || k === "VID")
+        && eff.model_enabled && typeof eff.model_enabled === "object")
+        ? eff.model_enabled : null;
+      let effEnabled;
+      if(typeof cfg.enabled === "boolean") effEnabled = cfg.enabled;
+      else if(effMe && Object.prototype.hasOwnProperty.call(effMe, m))
+        effEnabled = !!effMe[m];
+      else if(k === "TTS" || k === "ASR"){
+        const cfgMap = cfg.workers_map;
+        const hasMapVals = !!(cfgMap && typeof cfgMap === "object"
+          && !Array.isArray(cfgMap) && Object.keys(cfgMap).length);
+        const hasStdCfg = ("gpus" in cfg) || ("workers" in cfg)
+          || ("cards" in cfg) || ("instances" in cfg);
+        if(hasMapVals){
+          effEnabled = Object.values(cfgMap).some(v => Number(v) > 0)
+            && (!Array.isArray(cfg.gpus) || cfg.gpus.length > 0);
+        } else if(hasStdCfg){
+          effEnabled = !!(Array.isArray(cfg.gpus) && cfg.gpus.length > 0
+            && Number(cfg.workers) > 0);
+        } else {
+          const flatPositive = Object.keys(cfg).some(k => /^\d+$/.test(k)
+            && Number(cfg[k]) > 0);
+          const fb = (k === "TTS" && m === "qwen3-tts")
+            ? eff.tts_gpu_workers : null;
+          effEnabled = flatPositive || !!(fb && typeof fb === "object"
+            && !Array.isArray(fb) && Object.keys(fb).some(k => /^\d+$/.test(k)
+              && Number(fb[k]) > 0));
+        }
+      }
+      else if(k === "OCR" || k === "PADDLEOCR") effEnabled = false;
+      else effEnabled = gs.length > 0;
       SRV_DRW.models[k][m] = {gpus: gs, per, workers: w,
         synthetic: false, fromCenter: false,
         enabled: effEnabled,
@@ -3482,7 +3565,13 @@ function srvDrawerBody(){
         hasReal = true;
         const per = cfg.per || {};
         const gpus = SRV_DRW.gpus.filter(g => (Number(per[g]) || 0) > 0);
-        if(!gpus.length) return;
+        if(!gpus.length){
+          if((k === "TTS" || k === "ASR") && cfg.fromCenter){
+            models[m] = {enabled: cfg.enabled === true, gpus: [],
+                         workers: 0, cards: 1, concurrency: 0};
+          }
+          return;
+        }
         const vals = gpus.map(g => Math.max(1, Math.min(srvModelMax(k, m), Number(per[g]) || 1)));
         const wm = {};
         gpus.forEach((g, idx) => { wm[String(g)] = vals[idx]; });
@@ -4032,8 +4121,11 @@ function renderModelTable(d){
   </td></tr>`;
   for(const [m, name, need, tip] of imgRows){
     const cfg = im[m] || {};
+    const meMap = d.model_enabled || {};
     const imgEn = (typeof cfg.enabled === "boolean")
-      ? cfg.enabled : ((d.model_enabled || {})[m] !== false);
+      ? cfg.enabled
+      : (Object.prototype.hasOwnProperty.call(meMap, m)
+          ? !!meMap[m] : (Array.isArray(cfg.gpus) && cfg.gpus.length > 0));
     if(need === 0){
       html += `<tr data-domain="IMG" data-grp="img" data-model="${m}" style="border-top:1px solid #2d3445">
         <td style="text-align:center"><input type="checkbox" class="mEn" data-grp="img" data-model="${m}" ${imgEn ? "checked" : ""}></td>
@@ -4078,7 +4170,9 @@ function renderModelTable(d){
     const cfg = im[m] || {};
     const sel = (cfg.gpus && cfg.gpus.length) ? cfg.gpus.map(Number) : (need === 2 ? [0,1] : [1]);
     const vidEn = (typeof cfg.enabled === "boolean")
-      ? cfg.enabled : ((d.model_enabled || {})[m] !== false);
+      ? cfg.enabled
+      : (Object.prototype.hasOwnProperty.call(meMap, m)
+          ? !!meMap[m] : (Array.isArray(cfg.gpus) && cfg.gpus.length > 0));
     html += `<tr data-domain="VID" data-grp="img" data-vid="1" data-model="${m}" style="border-top:1px solid #2d3445">
       <td style="text-align:center"><input type="checkbox" class="mEn" data-grp="img" data-model="${m}" ${vidEn ? "checked" : ""}></td>
       <td style="padding:6px 10px">${name}<span style="margin-left:6px;padding:0 4px;border:1px solid #2f6f78;border-radius:3px;color:#7dd3fc;font-size:10px;font-weight:600;line-height:15px;vertical-align:1px">VID</span><input type="hidden" class="mConc" value="1"></td>
@@ -4100,13 +4194,16 @@ function renderModelTable(d){
   for(const [m, name, tip, canD, sr] of ttsRows){
     if(m === "qwen3-tts"){
       const qcfg = tm[m] || {};
-      const sel = (qcfg.gpus && qcfg.gpus.length)
+      const qsel0 = (qcfg.gpus && qcfg.gpus.length)
         ? qcfg.gpus.map(Number)
+        : (Array.isArray(qcfg.gpus) ? [] :
+          Object.keys(qcfg).filter(k => /^\d+$/.test(k)
+            && Number(qcfg[k]) > 0).map(Number).sort((a, b) => a - b));
+      const sel = qsel0.length ? qsel0
         : Object.keys(gw).map(Number).filter(g => (parseInt(gw[g]) || 0) > 0);
       const qk = 1;                       // 每卡 worker 数：单卡 18G，固定 1
       const qEn = (typeof qcfg.enabled === "boolean")
-        ? qcfg.enabled
-        : ((qcfg.gpus || []).length > 0 || Object.keys(gw).length > 0);
+        ? qcfg.enabled : modelCfgPositiveWorker(qcfg, gw);
       html += `<tr data-domain="TTS" data-grp="tts" data-model="${m}" style="border-top:1px solid #2d3445">
         <td style="text-align:center"><input type="checkbox" class="mEn" data-grp="tts" data-model="${m}" ${qEn ? "checked" : ""}></td>
         <td style="padding:6px 10px">${name}${srBadge(sr)}${pronBadge(m)}</td>${gpuCells("tts", m, sel)}
@@ -4119,7 +4216,10 @@ function renderModelTable(d){
         <td style="text-align:center"><span data-tip="${tip}" style="color:#a9b3c6">ⓘ</span></td></tr>`;
     } else {
       const cfg = tm[m] || {};
-      const sel = (cfg.gpus || []).map(Number);
+      const sel = Array.isArray(cfg.gpus)
+        ? cfg.gpus.map(Number)
+        : Object.keys(cfg).filter(k => /^\d+$/.test(k)
+            && Number(cfg[k]) > 0).map(Number).sort((a, b) => a - b);
       const cap = ttsPerCardMax[m] || 1;
       const locked = ttsPerCardLocked.has(m);
       let k = parseInt(cfg.workers) || 0;
@@ -4127,9 +4227,7 @@ function renderModelTable(d){
       k = locked ? 1 : Math.max(1, Math.min(cap, k));
       const total = sel.length * k;
       const ttsEn = (typeof cfg.enabled === "boolean")
-        ? cfg.enabled
-        : (sel.length > 0 && (Number(cfg.workers) > 0
-            || Object.values(cfg.workers_map || {}).some(v => Number(v) > 0)));
+        ? cfg.enabled : modelCfgPositiveWorker(cfg);
       html += `<tr data-domain="TTS" data-grp="tts" data-model="${m}" data-wm="${encodeURIComponent(JSON.stringify(cfg.workers_map || null))}" data-wmg="${encodeURIComponent(JSON.stringify((cfg.gpus || []).map(Number)))}" data-wmw="${Number(cfg.workers) || 1}" style="border-top:1px solid #2d3445">
         <td style="text-align:center"><input type="checkbox" class="mEn" data-grp="tts" data-model="${m}" ${ttsEn ? "checked" : ""}></td>
         <td style="padding:6px 10px">${name}${srBadge(sr)}${pronBadge(m)}</td>${gpuCells("tts", m, sel)}
@@ -4147,16 +4245,17 @@ function renderModelTable(d){
     <span data-tip="worker 数＝每卡 worker 数；并发＝勾选卡数 × worker 数。卡数固定 1。ASR 同类一次只驻留一个模型；ASR 与 TTS/IMG 互斥，切换前必须等在途任务完成，再卸载。ASR 空闲超过设置的 TTL 会自动卸载给其它类让路。" style="font-weight:400;color:#a9b3c6;font-size:13px;margin-left:8px;cursor:help">ⓘ 说明</span></td></tr>`;
   for(const [m, name, tip, available] of asrRows){
     const cfg = am[m] || {};
-    const sel = (cfg.gpus || []).map(Number);
+    const sel = Array.isArray(cfg.gpus)
+      ? cfg.gpus.map(Number)
+      : Object.keys(cfg).filter(k => /^\d+$/.test(k)
+          && Number(cfg[k]) > 0).map(Number).sort((a, b) => a - b);
     const cap = asrPerCardMax[m] || 1;
     let k = parseInt(cfg.workers) || 0;
     k = k > 0 ? k : 1;
     k = Math.max(1, Math.min(cap, k));
     const total = sel.length * k;
     const asrEn = (typeof cfg.enabled === "boolean")
-      ? cfg.enabled
-      : (sel.length > 0 && (Number(cfg.workers) > 0
-          || Object.values(cfg.workers_map || {}).some(v => Number(v) > 0)));
+      ? cfg.enabled : modelCfgPositiveWorker(cfg);
     html += `<tr data-domain="ASR" data-grp="asr" data-model="${m}" data-wm="${encodeURIComponent(JSON.stringify(cfg.workers_map || null))}" data-wmg="${encodeURIComponent(JSON.stringify((cfg.gpus || []).map(Number)))}" data-wmw="${Number(cfg.workers) || 1}" style="border-top:1px solid #2d3445${available ? "" : ";opacity:.72"}">
       <td style="text-align:center"><input type="checkbox" class="mEn" data-grp="asr" data-model="${m}" ${asrEn ? "checked" : ""}></td>
       <td style="padding:6px 10px">${name}${asrBadge}${available ? "" : '<span style="margin-left:6px;color:var(--muted);font-size:12px">待接入</span>'}</td>${gpuCells("asr", m, sel)}
@@ -4174,7 +4273,10 @@ function renderModelTable(d){
   if(cg){
     const me = d.model_enabled || {}, set = new Set();
     Object.entries(im).forEach(([k,v])=>{
-      if(me[k] === false) return;
+      const en = (v && typeof v.enabled === "boolean") ? v.enabled
+        : (Object.prototype.hasOwnProperty.call(me, k) ? !!me[k]
+          : !!(v && ((v.gpus || []).length > 0 || v.workers)));
+      if(!en) return;
       ((v && v.gpus) || []).forEach(g=>set.add(Number(g)));
     });
     const list = set.size ? [...set].sort((a,b)=>a-b) : [0,1];

@@ -1623,3 +1623,271 @@ class ClusterConfigModelEnabledTests(unittest.TestCase):
             payload["domains"]["PADDLEOCR"]["models"]["vl"]["enabled"], True)
         self.assertIs(
             payload["domains"]["PADDLEOCR"]["models"]["v6"]["enabled"], False)
+
+
+class ClusterConfigRound1FixTests(unittest.TestCase):
+    """Task2 fix round1：C1/I1/I2/I3 中心保存与下发边界。"""
+
+    def setUp(self):
+        self._old_servers = imagehub._settings.get("servers")
+        self._old_settings_file = imagehub.SETTINGS_FILE
+        self._dir = tempfile.mkdtemp(prefix="imagehub-cluster-r1-")
+        imagehub.SETTINGS_FILE = os.path.join(self._dir, "settings.json")
+        imagehub._settings["servers"] = [
+            _server("srv-a", "tok-a", mg=(0, 1, 2))]
+        self.c = TestClient(imagehub.app)
+
+    def tearDown(self):
+        imagehub.SETTINGS_FILE = self._old_settings_file
+        imagehub._settings["servers"] = self._old_servers or []
+
+    def _patch(self, body):
+        return self.c.patch("/api/servers/srv-a", json=body, headers=ADMIN)
+
+    def _payload(self):
+        return self.c.get("/api/cluster/config",
+                          headers={"X-Agent-Token": "tok-a"}).json()
+
+    def test_c1_existing_old_img_vid_rows_preserve_legacy_enabled_on_patch(self):
+        srv = imagehub._settings["servers"][0]
+        srv["gpus_cached"] = [0, 1, 2]
+        old_models = {
+            "qwen": {"gpus": [0], "workers": 1, "cards": 1,
+                     "concurrency": 1}}
+        for legacy_me in (None, {}, {"zimage": True}):
+            with self.subTest(legacy_me=legacy_me):
+                srv = _server("srv-a", "tok-a", mg=(0, 1, 2))
+                srv["domains"] = {"IMG": {
+                    "enabled": True, "managed": True,
+                    "models": copy.deepcopy(old_models)}}
+                if legacy_me is not None:
+                    srv["domains"]["IMG"]["model_enabled"] = dict(legacy_me)
+                imagehub._settings["servers"] = [srv]
+                before = copy.deepcopy(srv)
+                payload = self._payload()
+                self.assertIs(
+                    payload["domains"]["IMG"]["models"]["qwen"]["enabled"],
+                    True)
+                self.assertEqual(imagehub._settings["servers"][0], before)
+                # 旧客户端：原样 PATCH 同一 models（不带 enabled）
+                r = self._patch({"domains": {"IMG": {
+                    "enabled": True, "managed": True,
+                    "models": copy.deepcopy(old_models),
+                    "model_enabled": {"zimage": False}}}})
+                self.assertEqual(r.status_code, 200, r.text)
+                saved = imagehub._server_cfg_by_id("srv-a")
+                self.assertIs(
+                    saved["domains"]["IMG"]["models"]["qwen"]["enabled"],
+                    True)
+                # 新增行没有旧有效 enabled：默认 false，不自动启用
+                r = self._patch({"domains": {"IMG": {
+                    "enabled": True, "managed": True,
+                    "models": {
+                        "qwen": copy.deepcopy(old_models["qwen"]),
+                        "moss": {"gpus": [1], "workers": 1,
+                                 "cards": 1, "concurrency": 1},
+                    }}}})
+                self.assertEqual(r.status_code, 200, r.text)
+                saved = imagehub._server_cfg_by_id("srv-a")
+                self.assertIs(
+                    saved["domains"]["IMG"]["models"]["qwen"]["enabled"],
+                    True)
+                self.assertIs(
+                    saved["domains"]["IMG"]["models"]["moss"]["enabled"],
+                    False)
+
+    def test_c1_existing_old_vid_row_preserves_enabled_on_patch(self):
+        srv = imagehub._settings["servers"][0]
+        srv["gpus_cached"] = [0, 1]
+        srv["domains"] = {"VID": {
+            "enabled": True, "managed": True,
+            "models": {"h3v": {"gpus": [1], "workers": 1,
+                               "cards": 1, "concurrency": 1}}}}
+        old = copy.deepcopy(srv)
+        payload = self._payload()
+        self.assertIs(payload["domains"]["VID"]["models"]["h3v"]["enabled"],
+                      True)
+        r = self._patch({"domains": {"VID": {
+            "enabled": True, "managed": True,
+            "models": {"h3v": {"gpus": [1], "workers": 1,
+                               "cards": 1, "concurrency": 1}}}}})
+        self.assertEqual(r.status_code, 200, r.text)
+        saved = imagehub._server_cfg_by_id("srv-a")
+        self.assertIs(
+            saved["domains"]["VID"]["models"]["h3v"]["enabled"], True)
+        self.assertEqual(saved["config_revision"], 1)
+        self.assertEqual(old["domains"]["VID"]["models"]["h3v"].get("enabled"),
+                         None)
+
+    def test_i1_tts_asr_saved_rows_all_explicit_bool_and_roundtrip(self):
+        srv = imagehub._settings["servers"][0]
+        srv["gpus_cached"] = [0, 1]
+        r = self._patch({"domains": {
+            "TTS": {"enabled": True, "managed": True,
+                    "tts_gpu_workers": {"0": 1},
+                    "models": {"cosyvoice3": {
+                        "enabled": True, "gpus": [0], "workers": 2,
+                        "cards": 1, "concurrency": 2}}},
+            "ASR": {"enabled": True, "managed": True,
+                    "models": {"paraformer-zh": {
+                        "enabled": True, "gpus": [1], "workers": 2,
+                        "cards": 1, "concurrency": 2}}},
+        }})
+        self.assertEqual(r.status_code, 200, r.text)
+        saved = imagehub._server_cfg_by_id("srv-a")
+        for domain in ("TTS", "ASR"):
+            rows = saved["domains"][domain]["models"]
+            self.assertGreater(len(rows), 1)
+            for m, row in rows.items():
+                self.assertIsInstance(row.get("enabled"), bool,
+                                      f"{domain}.{m} enabled 缺失")
+                if m not in ("cosyvoice3", "paraformer-zh"):
+                    self.assertIs(row["enabled"], False)
+        # 共享 cleaner 缺省行也必须显式 enabled=false
+        tts_clean = imagehub._clean_tts_models({
+            "cosyvoice3": {"enabled": True, "gpus": [0], "workers": 2}},
+            allowed_gpus=[0, 1], base={})
+        asr_clean = imagehub._clean_asr_models({
+            "paraformer-zh": {"enabled": True, "gpus": [1], "workers": 2}},
+            allowed_gpus=[0, 1], base={})
+        for clean in (tts_clean, asr_clean):
+            for m, row in clean.items():
+                self.assertIsInstance(row.get("enabled"), bool,
+                                      f"cleaner {m} enabled 缺失")
+        payload = self._payload()
+        for domain in ("TTS", "ASR"):
+            for m, row in payload["domains"][domain]["models"].items():
+                self.assertIsInstance(row.get("enabled"), bool,
+                                      f"payload {domain}.{m}")
+        # GET 后原样 PATCH 必须 200 且幂等
+        body = {"domains": {d: {
+            "enabled": payload["domains"][d]["enabled"],
+            "managed": True,
+            "models": copy.deepcopy(payload["domains"][d]["models"]),
+            **({"tts_gpu_workers":
+                payload["domains"][d]["tts_gpu_workers"]}
+               if d == "TTS" else {}),
+        } for d in ("TTS", "ASR")}}
+        rev_before = saved["config_revision"]
+        r = self._patch(body)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(imagehub._server_cfg_by_id("srv-a")
+                         ["config_revision"], rev_before)
+
+    def test_i2_img_row_enabled_conflicts_with_legacy_model_enabled_400(self):
+        srv = imagehub._settings["servers"][0]
+        srv["gpus_cached"] = [0]
+        srv["config_revision"] = 4
+        original = copy.deepcopy(srv)
+        for row_enabled, legacy in ((True, False), (False, True)):
+            with self.subTest(row=row_enabled, legacy=legacy):
+                imagehub._settings["servers"][0] = copy.deepcopy(original)
+                r = self._patch({"domains": {"IMG": {
+                    "enabled": True, "managed": True,
+                    "models": {"qwen": {
+                        "enabled": row_enabled, "gpus": [0],
+                        "workers": 1, "cards": 1, "concurrency": 1}},
+                    "model_enabled": {"qwen": legacy}}}})
+                self.assertEqual(r.status_code, 400, r.text)
+                self.assertEqual(imagehub._settings["servers"][0], original)
+
+    def test_i3_img_default_concurrency_derived_and_group_capacity(self):
+        import placement
+        srv = imagehub._settings["servers"][0]
+        srv["gpus_cached"] = [0, 1]
+        r = self._patch({"domains": {"IMG": {
+            "enabled": True, "managed": True,
+            "models": {"qwen": {
+                "enabled": True, "gpus": [0, 1], "workers": 4,
+                "workers_map": {"0": 4, "1": 2}, "cards": 2}}}}})
+        self.assertEqual(r.status_code, 200, r.text)
+        saved = imagehub._server_cfg_by_id("srv-a")
+        cfg = saved["domains"]["IMG"]["models"]["qwen"]
+        self.assertEqual(cfg["concurrency"], 3)
+        groups = placement.group_candidates(saved, "IMG", "qwen", [0, 1])
+        self.assertEqual(len(groups), 1)
+        self.assertEqual(groups[0]["workers"], 6)
+        self.assertEqual(groups[0]["capacity"], 3)
+        self.assertEqual(groups[0]["workers_map"], {"0": 4, "1": 2})
+
+
+class LocalSettingsEnabledSyncTests(unittest.TestCase):
+    """Task2 fix round1 I4：本机 /api/settings 两表示同步与 comfy 统一开关。"""
+
+    def setUp(self):
+        self._old_settings = copy.deepcopy(imagehub._settings)
+        self._old_settings_file = imagehub.SETTINGS_FILE
+        self._dir = tempfile.mkdtemp(prefix="imagehub-local-enabled-")
+        imagehub.SETTINGS_FILE = os.path.join(self._dir, "settings.json")
+        imagehub._settings.update({
+            "img_models": {}, "model_enabled": {}, "tts_models": {},
+            "asr_models": {}, "tts_gpu_workers": {"0": 1},
+            "servers": [], "local_domains": {}})
+        self.c = TestClient(imagehub.app)
+        self.p_gpu = mock.patch.object(imagehub, "_gpu_indices",
+                                       return_value=[0, 1])
+        self.p_tts = mock.patch.object(imagehub, "_apply_tts_worker_specs")
+        self.p_gpu.start()
+        self.p_tts.start()
+
+    def tearDown(self):
+        self.p_gpu.stop()
+        self.p_tts.stop()
+        imagehub._settings.clear()
+        imagehub._settings.update(self._old_settings)
+        imagehub.SETTINGS_FILE = self._old_settings_file
+
+    def test_i4_img_row_enabled_syncs_model_enabled_and_comfy_visible(self):
+        r = self.c.post("/api/settings", headers=ADMIN, json={
+            "img_models": {
+                "qwen": {"gpus": [0], "workers": 1, "cards": 1,
+                         "enabled": False},
+                "zimage": {"gpus": [1], "workers": 1, "cards": 1,
+                           "enabled": True},
+            }})
+        self.assertEqual(r.status_code, 200, r.text)
+        g = self.c.get("/api/settings").json()
+        self.assertIs(g["model_enabled"].get("qwen"), False)
+        self.assertIs(g["model_enabled"].get("zimage"), True)
+        self.assertFalse(imagehub._model_enabled("qwen"))
+        self.assertTrue(imagehub._model_enabled("zimage"))
+        self.assertEqual(imagehub._comfy_visible_gpus(), [1])
+
+    def test_i4_old_client_model_enabled_only_syncs_row(self):
+        r = self.c.post("/api/settings", headers=ADMIN, json={
+            "img_models": {"qwen": {"gpus": [0], "workers": 1,
+                                    "cards": 1, "enabled": False},
+                           "zimage": {"gpus": [1], "workers": 1,
+                                      "cards": 1, "enabled": False}}})
+        self.assertEqual(r.status_code, 200, r.text)
+        r = self.c.post("/api/settings", headers=ADMIN,
+                        json={"model_enabled": {"qwen": True}})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertTrue(imagehub._model_enabled("qwen"))
+        self.assertIs(
+            imagehub._settings["img_models"]["qwen"].get("enabled"), True)
+        g = self.c.get("/api/settings").json()
+        self.assertIs(g["model_enabled"].get("qwen"), True)
+        self.assertEqual(imagehub._comfy_visible_gpus(), [0])
+
+    def test_i4_same_request_conflict_400_atomic(self):
+        r = self.c.post("/api/settings", headers=ADMIN, json={
+            "img_models": {"qwen": {"gpus": [0], "workers": 1,
+                                    "cards": 1, "enabled": False}}})
+        self.assertEqual(r.status_code, 200, r.text)
+        before = copy.deepcopy(imagehub._settings)
+        r = self.c.post("/api/settings", headers=ADMIN, json={
+            "img_models": {"qwen": {"gpus": [0], "workers": 1,
+                                    "cards": 1, "enabled": False}},
+            "model_enabled": {"qwen": True}})
+        self.assertEqual(r.status_code, 400, r.text)
+        self.assertEqual(imagehub._settings, before)
+
+    def test_local_unconfigured_default_disabled_legacy_row_enabled(self):
+        self.assertFalse(imagehub._model_enabled("qwen"))
+        self.assertFalse(imagehub._model_enabled("flux2klein"))
+        imagehub._settings["img_models"] = {
+            "qwen": {"gpus": [0], "workers": 1}}
+        self.assertTrue(imagehub._model_enabled("qwen"))
+        imagehub._settings["model_enabled"] = {"flux2klein": True}
+        self.assertTrue(imagehub._model_enabled("flux2klein"))

@@ -94,7 +94,7 @@ const sandbox = {
   SRV_DOMAINS: ['IMG', 'VID', 'TTS', 'ASR', 'OCR', 'PADDLEOCR'],
   SRV_MODELS: {
     IMG: ['qwen'], VID: ['h3v'],
-    TTS: ['qwen3-tts', 'cosyvoice3'], ASR: ['paraformer-zh', 'sensevoice-small'],
+    TTS: ['qwen3-tts', 'cosyvoice3', 'indextts2', 'moss-vg'], ASR: ['paraformer-zh', 'sensevoice-small'],
     OCR: ['mineru'], PADDLEOCR: ['vl', 'v6'],
   },
   SRV_FALLBACK_KEY: {IMG: 'img_fallback', TTS: 'tts_fallback', ASR: 'asr_fallback'},
@@ -1035,6 +1035,102 @@ class ClusterConfigOcrUITests(unittest.TestCase):
         self.assertEqual(result["vid"]["models"]["h3v"]["gpus"], [1])
         self.assertIs(result["tts"]["models"]["qwen3-tts"]["enabled"], False)
         self.assertEqual(result["tts"]["models"]["qwen3-tts"]["gpus"], [0])
+
+    def test_i6_remote_positive_worker_rule_flat_and_qwen_zero(self):
+        server = {
+            "id": "srv-pos", "label": "正值", "online": True,
+            "gpus": [{"index": 0}, {"index": 1}], "reserved_gpus": [],
+            "domains": {"TTS": {
+                "enabled": True, "managed": True,
+                "models": {
+                    "qwen3-tts": {"gpus": [0], "workers": 0, "cards": 1,
+                                  "concurrency": 0},
+                    "cosyvoice3": {"0": 1},
+                    "indextts2": {"0": 1, "enabled": True},
+                    "moss-vg": {"gpus": [1], "workers": 1,
+                                "workers_map": {"1": 0}, "cards": 1,
+                                "concurrency": 0},
+                }}},
+        }
+        body = """
+  sandbox.srvDrawerOpen(%(server)s);
+  const html = calls.html.srvDrvPane;
+  sandbox.srvDrawerTab('ASR');
+  calls.result = {html};
+""" % {"server": json.dumps(server, ensure_ascii=False)}
+        out = self._run_functions(self.OPEN_FUNCS, body)
+        html = out["result"]["html"]
+        for model in ("qwen3-tts", "moss-vg"):
+            row = self._row(html, "TTS", model)
+            self.assertNotIn(
+                "checked", self._model_enable_input(row, "TTS", model))
+        for model in ("cosyvoice3", "indextts2"):
+            row = self._row(html, "TTS", model)
+            self.assertIn(
+                "checked", self._model_enable_input(row, "TTS", model))
+
+    def test_i6_model_cfg_positive_worker_unified_helper(self):
+        body = """
+  calls.result = {
+    zeroGpus: sandbox.modelCfgPositiveWorker(
+      {gpus: [0], workers: 0, cards: 1, concurrency: 0}),
+    zeroMap: sandbox.modelCfgPositiveWorker(
+      {gpus: [0], workers: 1, workers_map: {0: 0}, cards: 1}),
+    posStd: sandbox.modelCfgPositiveWorker(
+      {gpus: [0], workers: 1, cards: 1}),
+    posMap: sandbox.modelCfgPositiveWorker(
+      {gpus: [0], workers: 0, workers_map: {0: 2}, cards: 1}),
+    flatPos: sandbox.modelCfgPositiveWorker({0: 1}),
+    flatZero: sandbox.modelCfgPositiveWorker({0: 0}),
+    flatEnabled: sandbox.modelCfgPositiveWorker({0: 1, enabled: true}),
+    fallbackMap: sandbox.modelCfgPositiveWorker(
+      {}, {0: 1}),
+    fallbackZero: sandbox.modelCfgPositiveWorker(
+      {}, {0: 0}),
+    empty: sandbox.modelCfgPositiveWorker({}),
+  };
+"""
+        out = self._run_functions(("modelCfgPositiveWorker",), body)
+        self.assertEqual(out["result"], {
+            "zeroGpus": False, "zeroMap": False, "posStd": True,
+            "posMap": True, "flatPos": True, "flatZero": False,
+            "flatEnabled": True, "fallbackMap": True,
+            "fallbackZero": False, "empty": False,
+        })
+
+    def test_i7_remote_empty_gpu_enabled_rows_preserved_on_save(self):
+        server = {
+            "id": "srv-empty", "label": "空卡", "online": True,
+            "gpus": [{"index": 0}, {"index": 1}], "reserved_gpus": [],
+            "domains": {
+                "TTS": {"enabled": True, "managed": True,
+                        "tts_gpu_workers": {"0": 1},
+                        "models": {"cosyvoice3": {
+                            "enabled": True, "gpus": [], "workers": 0,
+                            "cards": 1, "concurrency": 0}}},
+                "ASR": {"enabled": True, "managed": True,
+                        "models": {"paraformer-zh": {
+                            "enabled": True, "gpus": [], "workers": 0,
+                            "cards": 1, "concurrency": 0}}},
+            },
+        }
+        body = """
+  sandbox.srvDrawerOpen(%(server)s);
+  sandbox.srvDrawerTimeout({dataset: {drvtimeout: 'TTS'}, value: '30'});
+  sandbox.srvDrawerTimeout({dataset: {drvtimeout: 'ASR'}, value: '30'});
+  const saved = sandbox.srvDrawerBody();
+  calls.result = {tts: saved.domains.TTS, asr: saved.domains.ASR};
+""" % {"server": json.dumps(server, ensure_ascii=False)}
+        out = self._run_functions(self.BODY_FUNCS, body)
+        result = out["result"]
+        self.assertEqual(result["tts"]["models"]["cosyvoice3"], {
+            "enabled": True, "gpus": [], "workers": 0, "cards": 1,
+            "concurrency": 0,
+        })
+        self.assertEqual(result["asr"]["models"]["paraformer-zh"], {
+            "enabled": True, "gpus": [], "workers": 0, "cards": 1,
+            "concurrency": 0,
+        })
 
     def test_local_drawer_hint_stays_unchanged(self):
         server = self._server()

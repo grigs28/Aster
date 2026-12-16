@@ -250,6 +250,39 @@ class ClusterConfigUITests(unittest.TestCase):
         self.assertIn(evil, out["result"]["text"])
         self.assertNotIn("html", out["result"])
 
+    def test_merge_effective_img_reads_model_enabled_before_gs_fallback(self):
+        """I5：旧 effective.img_models 无 enabled 时先读 eff.model_enabled 显式值。"""
+        body = """
+  sandbox.SRV_MODELS.IMG = ['qwen'];
+  sandbox.SRV_DRW = {
+    gpus: [0, 1], dirty: {},
+    models: {IMG: {qwen: {gpus: [0], per: {0: 1}, workers: 1,
+                           concurrency: 1, synthetic: true,
+                           fromCenter: false, enabled: true}},
+             VID: {}, TTS: {}, ASR: {}, OCR: {}, PADDLEOCR: {}},
+    fallback: {}, ttsWorkers: {},
+    modelEnabled: {IMG: {qwen: true}}, modelEnabledFromCenter: {IMG: false},
+    apiStore: {}, apiStoreFromCenter: {},
+    timeouts: {}, timeoutsFromCenter: {},
+    retentions: {}, retentionsFromCenter: {},
+  };
+  sandbox.srvDrawerMergeEffective({
+    effective: {img_models: {qwen: {gpus: [0], workers: 1, cards: 1,
+                                      concurrency: 1}},
+                model_enabled: {qwen: false}},
+    applied: {revision: 3, pending_restart: [], last_error: ''},
+  });
+  calls.result = {enabled: sandbox.SRV_DRW.models.IMG.qwen.enabled,
+                  modelEnabled: sandbox.SRV_DRW.modelEnabled.IMG.qwen};
+"""
+        out = self._run_functions(
+            ("srvDrawerStatusText", "srvDrawerAnyDirty", "srvModelMax",
+             "srvDrawerCfgGpus", "srvDrawerMergeEffective"),
+            body,
+        )
+        self.assertIs(out["result"]["enabled"], False)
+        self.assertIs(out["result"]["modelEnabled"], False)
+
 
 if __name__ == "__main__":
     unittest.main()

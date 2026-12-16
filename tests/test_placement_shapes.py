@@ -171,8 +171,11 @@ class GroupShapeTests(unittest.TestCase):
         for group in groups:
             self.assertEqual(
                 set(group),
-                {"group_id", "gpus", "workers", "cards", "mem", "capacity"})
+                {"group_id", "gpus", "workers", "cards", "mem", "capacity",
+                 "workers_map"})
             self.assertRegex(group["group_id"], GROUP_ID_RE)
+        self.assertEqual([g["workers_map"] for g in groups],
+                         [{"0": 3}, {"1": 2}, {"2": 1}])
 
     def test_free_gpus_and_zero_worker_cards_are_excluded(self):
         cfg = {"enabled": True, "gpus": [0, 1, 2], "workers": 2,
@@ -313,6 +316,92 @@ class GroupShapeTests(unittest.TestCase):
         placement.group_candidates(srv, "IMG", "qwen", [0, 1])
         self.assertEqual(srv, before)
 
+
+    def test_partial_workers_map_missing_gpu_is_zero_authoritative(self):
+        # C2：workers_map 非空时每卡权威，缺 key 的配置卡=0，不回退 workers
+        for domain, model in (("TTS", "qwen3-tts"),
+                              ("ASR", "paraformer-zh")):
+            cfg = {"enabled": True, "gpus": [0, 1], "workers": 2,
+                   "workers_map": {"0": 2}, "cards": 1, "concurrency": 2}
+            srv = self._model_server(cfg, domain=domain, model=model)
+            eff = placement.effective_models(srv, domain)[0]
+            self.assertEqual(eff["gpus"], [0, 1])
+            self.assertEqual(eff["workers_map"], {"0": 2})
+            groups = placement.group_candidates(
+                srv, domain, model, [0, 1])
+            self.assertEqual([g["gpus"] for g in groups], [[0]])
+            self.assertEqual(groups[0]["workers"], 2)
+            self.assertEqual(groups[0]["capacity"], 2)
+            self.assertEqual(groups[0]["workers_map"], {"0": 2})
+        # 非空 map 全 0 时 workers 也不得回填正容量
+        cfg0 = {"enabled": True, "gpus": [0, 1], "workers": 2,
+                "workers_map": {"0": 0}, "cards": 1, "concurrency": 2}
+        srv0 = self._model_server(cfg0, domain="TTS", model="qwen3-tts")
+        self.assertEqual(
+            placement.group_candidates(srv0, "TTS", "qwen3-tts", [0, 1]), [])
+
+    def test_reserved_gpus_excluded_even_when_free_gpus_none(self):
+        # C3：server.reserved_gpus 在函数内部必须排除
+        cfg = {"enabled": True, "gpus": [0, 1], "workers": 1,
+               "workers_map": {"0": 1, "1": 1}, "cards": 1,
+               "concurrency": 2}
+        srv = self._model_server(cfg)
+        srv["reserved_gpus"] = [1]
+        groups = placement.group_candidates(srv, "IMG", "qwen", None)
+        self.assertEqual([g["gpus"] for g in groups], [[0]])
+        groups = placement.group_candidates(srv, "IMG", "qwen", [0, 1])
+        self.assertEqual([g["gpus"] for g in groups], [[0]])
+        cfg2 = dict(cfg, cards=2, concurrency=1)
+        srv2 = self._model_server(cfg2)
+        srv2["reserved_gpus"] = [1]
+        self.assertEqual(
+            placement.group_candidates(srv2, "IMG", "qwen", [0, 1]), [])
+        self.assertEqual(
+            placement.group_candidates(srv2, "IMG", "qwen", None), [])
+
+    def test_old_flat_with_enabled_still_recognizes_numeric_gpus(self):
+        srv = _server({"TTS": _domain({"cosyvoice3": {
+            "0": 2, "enabled": True}})})
+        eff = placement.effective_models(srv, "TTS")
+        self.assertEqual(len(eff), 1)
+        self.assertEqual(eff[0]["gpus"], [0])
+        self.assertIs(eff[0]["enabled"], True)
+        self.assertEqual(eff[0]["workers_map"], {"0": 2})
+        groups = placement.group_candidates(srv, "TTS", "cosyvoice3", [0])
+        self.assertEqual([g["gpus"] for g in groups], [[0]])
+        self.assertEqual(groups[0]["workers"], 2)
+        self.assertEqual(groups[0]["capacity"], 2)
+        # enabled 缺省 false 的旧扁平也能正 worker 迁移
+        srv2 = _server({"TTS": _domain({"cosyvoice3": {"0": 1}})})
+        eff2 = placement.effective_models(srv2, "TTS")[0]
+        self.assertEqual(eff2["gpus"], [0])
+        self.assertIs(eff2["enabled"], True)
+
+    def test_capacity_never_exceeds_group_total_workers(self):
+        cfg = {"enabled": True, "gpus": [0, 1], "workers": 2,
+               "workers_map": {"0": 2, "1": 1}, "cards": 2,
+               "concurrency": 99}
+        srv = self._model_server(cfg)
+        group = placement.group_candidates(srv, "IMG", "qwen", [0, 1])[0]
+        self.assertEqual(group["workers"], 3)
+        self.assertEqual(group["capacity"], 3)
+        self.assertEqual(group["workers_map"], {"0": 2, "1": 1})
+        cfg0 = dict(cfg, concurrency=1)
+        g0 = placement.group_candidates(
+            self._model_server(cfg0), "IMG", "qwen", [0, 1])[0]
+        self.assertEqual(g0["capacity"], 1)
+
+    def test_group_id_normalizes_domain_case(self):
+        cfg = {"enabled": True, "gpus": [0], "workers": 1,
+               "workers_map": {"0": 1}, "cards": 1, "concurrency": 1}
+        srv = self._model_server(cfg)
+        upper = placement.group_candidates(srv, "IMG", "qwen", [0])
+        lower = placement.group_candidates(srv, "img", "qwen", [0])
+        self.assertEqual([g["group_id"] for g in upper],
+                         [g["group_id"] for g in lower])
+        self.assertEqual(
+            placement.make_group_id("IMG", "qwen", [0]),
+            placement.make_group_id("img", "qwen", [0]))
 
 if __name__ == "__main__":
     unittest.main()

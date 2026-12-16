@@ -1376,6 +1376,45 @@ class ClusterConfigNodeTests(unittest.TestCase):
         self.assertNotIn("enabled", imagehub._settings["img_models"]["qwen"])
 
 
+    def test_apply_ocr_paddleocr_standard_models_enabled_and_effective(self):
+        """I8：节点校验/保存 OCR/PA 标准 rows enabled 并在 effective 展示。"""
+        import placement
+        d = _snap(2, domains={
+            "OCR": {"enabled": True, "models": {
+                "mineru": {"enabled": True, "gpus": [0], "workers": 1,
+                           "cards": 1, "concurrency": 1}}},
+            "PADDLEOCR": {"enabled": True, "models": {
+                "vl": {"enabled": False, "gpus": [0], "workers": 1,
+                       "cards": 1, "concurrency": 1},
+                "v6": {"gpus": [0], "workers": 1, "cards": 1,
+                       "concurrency": 1}}},
+        })
+        with mock.patch.object(imagehub, "_apply_tts_worker_specs"):
+            self.assertEqual(imagehub._cluster_cfg_apply(d), "applied")
+        self.assertIs(imagehub._settings["ocr_models"]["mineru"]["enabled"],
+                      True)
+        self.assertIs(
+            imagehub._settings["paddleocr_models"]["vl"]["enabled"], False)
+        self.assertIs(
+            imagehub._settings["paddleocr_models"]["v6"]["enabled"], False)
+        eff = imagehub._effective_cfg_snapshot()
+        self.assertIn("ocr_models", eff)
+        self.assertIn("paddleocr_models", eff)
+        local_cfg = imagehub._cluster_local_server_cfg()
+        ocr = placement.effective_models(local_cfg, "OCR")
+        self.assertEqual([(r["model"], r["enabled"]) for r in ocr],
+                         [("mineru", True)])
+        pa = {r["model"]: r["enabled"]
+              for r in placement.effective_models(local_cfg, "PADDLEOCR")}
+        self.assertEqual(pa, {"v6": False, "vl": False})
+        # 非法 enabled 原子拒绝
+        before = json.dumps(imagehub._settings, sort_keys=True)
+        bad = _snap(3, domains={"OCR": {"enabled": True, "models": {
+            "mineru": {"enabled": "true", "gpus": [0], "workers": 1}}}})
+        with self.assertRaises(ValueError):
+            imagehub._cluster_cfg_apply(bad)
+        self.assertEqual(json.dumps(imagehub._settings, sort_keys=True), before)
+
 class RefreshTests(unittest.TestCase):
     def setUp(self):
         self._old_cfg = dict(imagehub._CLUSTER_CFG)

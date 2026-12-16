@@ -567,6 +567,14 @@ def _clean_tts_gpu_workers(raw, allowed_gpus=None):
     return {k: out[k] for k in sorted(out, key=int)}
 
 
+def _derive_conc(cards, per, workers, gpu_count, minimum=1):
+    """标准并发缺省：sum(worker 配额) / cards（不固定 1）。"""
+    total = sum(int(v) for v in per.values()) if per else int(workers) * int(gpu_count)
+    if total <= 0:
+        return minimum
+    return max(minimum, total // max(1, int(cards)))
+
+
 def _clean_img_models(raw, allowed_gpus=None):
     """图像模型 GPU 配置：{model: {gpus: [卡...]}}，空 = 用 SERVICES 默认。"""
     allowed = set(allowed_gpus if allowed_gpus is not None
@@ -610,15 +618,21 @@ def _clean_img_models(raw, allowed_gpus=None):
                 if per:
                     workers = max(per.values())
             try:
-                conc = int((cfg or {}).get("concurrency") or 1)
-            except (TypeError, ValueError):
-                conc = 1
-            conc = max(1, min(16, conc))
-            try:
                 cards = int((cfg or {}).get("cards") or len(gpus) or 1)
             except (TypeError, ValueError):
                 cards = len(gpus) or 1
             cards = max(1, min(16, cards))
+            raw_conc = (cfg or {}).get("concurrency")
+            if raw_conc is None or isinstance(raw_conc, bool):
+                conc = _derive_conc(cards, per, workers, len(gpus), 1)
+            else:
+                try:
+                    conc = int(raw_conc)
+                except (TypeError, ValueError):
+                    conc = 0
+                if conc <= 0:
+                    conc = _derive_conc(cards, per, workers, len(gpus), 1)
+            conc = max(1, min(16, conc))
             if "enabled" in (cfg or {}):
                 ev = (cfg or {}).get("enabled")
                 if not isinstance(ev, bool):
@@ -627,6 +641,10 @@ def _clean_img_models(raw, allowed_gpus=None):
                     "cards": cards, "concurrency": conc}
             if isinstance((cfg or {}).get("enabled"), bool):
                 item["enabled"] = bool((cfg or {})["enabled"])
+            for mem_key in ("mem", "mem_budget_mb"):
+                mem_v = (cfg or {}).get(mem_key)
+                if isinstance(mem_v, int) and not isinstance(mem_v, bool) and mem_v >= 0:
+                    item[mem_key] = mem_v
             if per:
                 item["workers_map"] = {k: per[k] for k in sorted(per, key=int)}
             out[m] = item
@@ -688,17 +706,24 @@ def _clean_tts_models(raw, allowed_gpus=None, base=None):
                 if per:
                     workers = max(per.values())
             try:
-                conc = int(cfg.get("concurrency") or 0)
-            except (TypeError, ValueError):
-                conc = 0
-            conc = max(0, min(64, conc))
-            if per and conc <= 0:
-                conc = min(64, sum(per.values()))
-            try:
                 cards = int(cfg.get("cards") or 1)
             except (TypeError, ValueError):
                 cards = 1
             cards = max(1, min(16, cards))
+            raw_conc = cfg.get("concurrency")
+            if raw_conc is None or isinstance(raw_conc, bool):
+                conc = 0
+            else:
+                try:
+                    conc = int(raw_conc)
+                except (TypeError, ValueError):
+                    conc = 0
+            conc = max(0, min(64, conc))
+            if conc <= 0:
+                total = (sum(per.values()) if per
+                         else workers * len(gpus))
+                if total > 0:
+                    conc = min(64, max(1, total // cards))
             enabled = cfg.get("enabled")
             if not gpus or workers <= 0:
                 item = {"gpus": [], "cards": cards, "workers": 0,
@@ -711,6 +736,10 @@ def _clean_tts_models(raw, allowed_gpus=None, base=None):
                         k: per[k] for k in sorted(per, key=int)}
             if isinstance(enabled, bool):
                 item["enabled"] = enabled
+            for mem_key in ("mem", "mem_budget_mb"):
+                mem_v = cfg.get(mem_key)
+                if isinstance(mem_v, int) and not isinstance(mem_v, bool) and mem_v >= 0:
+                    item[mem_key] = mem_v
             out[m] = item
         else:
             # 旧格式 {gpu: worker数}：等价于「每卡 worker 数」
@@ -734,8 +763,9 @@ def _clean_tts_models(raw, allowed_gpus=None, base=None):
             if isinstance(cfg.get("enabled"), bool):
                 out[m]["enabled"] = cfg["enabled"]
     for m in TTS_CFG_MODELS:
-        out.setdefault(m, {"gpus": [], "cards": 1, "workers": 0,
-                           "concurrency": 0})
+        if m not in out:
+            out[m] = {"gpus": [], "cards": 1, "workers": 0,
+                      "concurrency": 0, "enabled": False}
     for m in TTS_CFG_MODELS:
         if "lora_reserve_base" in (base.get(m) or {}):
             out[m].setdefault("lora_reserve_base",
@@ -813,12 +843,17 @@ def _clean_asr_models(raw, allowed_gpus=None, base=None):
                 "concurrency": conc}
         if isinstance(cfg.get("enabled"), bool):
             item["enabled"] = cfg["enabled"]
+        for mem_key in ("mem", "mem_budget_mb"):
+            mem_v = cfg.get(mem_key)
+            if isinstance(mem_v, int) and not isinstance(mem_v, bool) and mem_v >= 0:
+                item[mem_key] = mem_v
         if per:
             item["workers_map"] = {k: per[k] for k in sorted(per, key=int)}
         out[m] = item
     for m in ASR_CFG_MODELS:
-        out.setdefault(m, {"gpus": [], "cards": 1, "workers": 0,
-                           "concurrency": 0})
+        if m not in out:
+            out[m] = {"gpus": [], "cards": 1, "workers": 0,
+                      "concurrency": 0, "enabled": False}
     for m, c in out.items():
         wm = c.get("workers_map")
         total = (sum(int(v) for v in wm.values())
@@ -911,13 +946,16 @@ def _switch_debounce_s():
 
 
 def _model_enabled(model_key):
-    """标准模型行 enabled 优先；未配置的旧模型回退 model_enabled（默认启用）。"""
+    """标准模型行 enabled 优先；旧 model_enabled 次之；未配置模型不自动启用。"""
     im = _settings.get("img_models") or {}
     cfg = im.get(model_key)
     if isinstance(cfg, dict) and isinstance(cfg.get("enabled"), bool):
         return bool(cfg["enabled"])
     m = _settings.get("model_enabled") or {}
-    return bool(m.get(model_key, True))
+    if model_key in m:
+        return bool(m[model_key])
+    # 旧本机配置：已有 GPU/worker 行且两处均无显式标记时保留旧启用语义
+    return isinstance(cfg, dict) and bool(cfg.get("gpus") or cfg.get("workers"))
 
 
 def _first_enabled_model():
@@ -3970,10 +4008,9 @@ COMFY_DROPIN = "/etc/systemd/system/comfyui-h3.service.d/gpu.conf"
 def _comfy_visible_gpus():
     """ComfyUI 进程可见 GPU = 设置里已启用图像模型 gpus 的并集（默认 0,1）。"""
     im = _settings.get("img_models") or {}
-    me = _settings.get("model_enabled") or {}
     gpus = set()
     for k, v in im.items():
-        if me.get(k) is False:
+        if not _model_enabled(k):
             continue
         for g in (v or {}).get("gpus") or []:
             try:
@@ -6466,9 +6503,12 @@ def _clean_cluster_models(domain, raw, allowed_gpus, legacy_enabled=None,
                 item["enabled"] = bool(legacy[m])
             else:
                 old_row = existing.get(m)
-                if isinstance(old_row, dict) and isinstance(
-                        old_row.get("enabled"), bool):
-                    item["enabled"] = old_row["enabled"]
+                if isinstance(old_row, dict):
+                    if isinstance(old_row.get("enabled"), bool):
+                        item["enabled"] = old_row["enabled"]
+                    else:
+                        # 旧配置已有行无 enabled：保留旧有效语义（启用）
+                        item["enabled"] = True
                 else:
                     item["enabled"] = False
         return out
@@ -6484,8 +6524,11 @@ def _clean_cluster_models(domain, raw, allowed_gpus, legacy_enabled=None,
             if (cfg or {}).get("gpus") and not (out.get(m) or {}).get("gpus"):
                 raise HTTPException(
                     400, f"TTS.{m}: GPU 不在该服务器受管范围")
-            if m in out:
-                out[m]["enabled"] = bool(cfg["enabled"])
+        for m, item in out.items():
+            if m in raw and isinstance(raw[m].get("enabled"), bool):
+                item["enabled"] = bool(raw[m]["enabled"])
+            else:
+                item["enabled"] = False
         return out
     for m, cfg in raw.items():
         if not isinstance(cfg, dict):
@@ -6497,8 +6540,11 @@ def _clean_cluster_models(domain, raw, allowed_gpus, legacy_enabled=None,
     for m, cfg in raw.items():
         if (cfg or {}).get("gpus") and not (out.get(m) or {}).get("gpus"):
             raise HTTPException(400, f"ASR.{m}: GPU 不在该服务器受管范围")
-        if m in out:
-            out[m]["enabled"] = bool(cfg["enabled"])
+    for m, item in out.items():
+        if m in raw and isinstance(raw[m].get("enabled"), bool):
+            item["enabled"] = bool(raw[m]["enabled"])
+        else:
+            item["enabled"] = False
     return out
 
 
@@ -6570,17 +6616,27 @@ def _clean_cluster_ocr_models(domain, raw, allowed_gpus):
         if per:
             workers = max(per.values())
         try:
-            concurrency = int(config.get("concurrency") or 1)
-        except (TypeError, ValueError):
-            concurrency = 1
-        concurrency = max(1, min(16, concurrency))
-        try:
             cards = int(config.get("cards") or len(gpus) or 1)
         except (TypeError, ValueError):
             cards = len(gpus) or 1
         cards = max(1, min(16, cards))
+        raw_conc = config.get("concurrency")
+        if raw_conc is None or isinstance(raw_conc, bool):
+            concurrency = _derive_conc(cards, per, workers, len(gpus), 1)
+        else:
+            try:
+                concurrency = int(raw_conc)
+            except (TypeError, ValueError):
+                concurrency = 0
+            if concurrency <= 0:
+                concurrency = _derive_conc(cards, per, workers, len(gpus), 1)
+        concurrency = max(1, min(16, concurrency))
         item = {"enabled": enabled, "gpus": sorted(gpus), "workers": workers,
                 "cards": cards, "concurrency": concurrency}
+        for mem_key in ("mem", "mem_budget_mb"):
+            mem_v = config.get(mem_key)
+            if isinstance(mem_v, int) and not isinstance(mem_v, bool) and mem_v >= 0:
+                item[mem_key] = mem_v
         if per:
             item["workers_map"] = {
                 gpu: per[gpu] for gpu in sorted(per, key=int)}
@@ -7436,6 +7492,22 @@ def api_server_patch(sid: str, req: dict, request: Request):
                             changed = True
                     if "models" in v:
                         raw_models = v.get("models") or {}
+                        if (k == "IMG"
+                                and isinstance(v.get("model_enabled"), dict)
+                                and isinstance(raw_models, dict)):
+                            me_in = v.get("model_enabled") or {}
+                            for mm, mcfg in raw_models.items():
+                                if (mm in _MODEL_ENABLED_KEYS
+                                        and mm in me_in
+                                        and isinstance(mcfg, dict)
+                                        and isinstance(mcfg.get("enabled"),
+                                                       bool)
+                                        and bool(me_in[mm])
+                                        != mcfg["enabled"]):
+                                    raise HTTPException(
+                                        400,
+                                        f"IMG.{mm}: 模型行 enabled 与 "
+                                        "model_enabled 冲突")
                         cleaned = _clean_cluster_models(
                             k, raw_models, mg,
                             legacy_enabled=(cur.get("model_enabled")
@@ -7870,6 +7942,11 @@ def _cluster_local_server_cfg():
     tts_models = tts_models if isinstance(tts_models, dict) else {}
     asr_models = _settings.get("asr_models")
     asr_models = asr_models if isinstance(asr_models, dict) else {}
+    ocr_models = _settings.get("ocr_models")
+    ocr_models = ocr_models if isinstance(ocr_models, dict) else {}
+    paddleocr_models = _settings.get("paddleocr_models")
+    paddleocr_models = (paddleocr_models
+                        if isinstance(paddleocr_models, dict) else {})
 
     def _subset(src, domain):
         allowed = _CLUSTER_MODEL_DOMAINS.get(domain, ())
@@ -7892,9 +7969,10 @@ def _cluster_local_server_cfg():
             "ASR": {"enabled": _local_domain_on("ASR"), "managed": True,
                     "models": copy.deepcopy(asr_models)},
             "OCR": {"enabled": _local_domain_on("OCR"), "managed": True,
-                    "models": {}},
+                    "models": copy.deepcopy(ocr_models)},
             "PADDLEOCR": {"enabled": _local_domain_on("PADDLEOCR"),
-                          "managed": True, "models": {}},
+                          "managed": True,
+                          "models": copy.deepcopy(paddleocr_models)},
         },
     }
 
@@ -10762,6 +10840,16 @@ def api_set_settings(req: SettingsReq, request: Request):
 
 def _api_set_settings_locked(req: SettingsReq, request: Request):
     _require_admin(request)
+    clean_img = (_clean_img_models(req.img_models)
+                 if req.img_models is not None else None)
+    if clean_img is not None and req.model_enabled is not None:
+        for mm, row in clean_img.items():
+            if (isinstance(row, dict)
+                    and isinstance(row.get("enabled"), bool)
+                    and mm in req.model_enabled
+                    and bool(req.model_enabled.get(mm)) != row["enabled"]):
+                raise HTTPException(
+                    400, f"{mm}: img_models.enabled 与 model_enabled 冲突")
     if req.backend in ("direct", "comfy"):
         if req.backend != _settings.get("backend"):
             with _cond:
@@ -10789,12 +10877,6 @@ def _api_set_settings_locked(req: SettingsReq, request: Request):
             except (TypeError, ValueError):
                 continue
         _settings["model_concurrency"] = clean
-    if req.model_enabled is not None:
-        clean = dict(_settings.get("model_enabled") or {})
-        for k, v in (req.model_enabled or {}).items():
-            if k in MODELS:
-                clean[str(k)] = bool(v)
-        _settings["model_enabled"] = clean
     new_map = _clean_tts_gpu_workers(
         req.tts_gpu_workers if req.tts_gpu_workers is not None
         else _settings.get("tts_gpu_workers"))
@@ -10813,8 +10895,37 @@ def _api_set_settings_locked(req: SettingsReq, request: Request):
     if req.asr_fallback is not None:
         fb = str(req.asr_fallback or "").strip()
         _settings["asr_fallback"] = fb if fb in ASR_CFG_MODELS else ""
-    if req.img_models is not None:
-        _settings["img_models"] = _clean_img_models(req.img_models)
+    if clean_img is not None:
+        me = dict(_settings.get("model_enabled") or {})
+        req_me = req.model_enabled or {}
+        for mm, row in clean_img.items():
+            if not isinstance(row, dict):
+                continue
+            if isinstance(row.get("enabled"), bool):
+                target = row["enabled"]
+            elif (mm in req_me
+                  and (mm in MODELS or mm in _MODEL_ENABLED_KEYS)):
+                target = bool(req_me[mm])
+            elif isinstance(me.get(mm), bool):
+                target = bool(me[mm])
+            else:
+                target = None
+            if target is not None:
+                row["enabled"] = target
+                if mm in MODELS or mm in _MODEL_ENABLED_KEYS:
+                    me[mm] = target
+        _settings["img_models"] = clean_img
+        _settings["model_enabled"] = me
+    elif req.model_enabled is not None:
+        me = dict(_settings.get("model_enabled") or {})
+        im = copy.deepcopy(_settings.get("img_models") or {})
+        for k, v in (req.model_enabled or {}).items():
+            if k in MODELS or k in _MODEL_ENABLED_KEYS:
+                me[str(k)] = bool(v)
+                if isinstance(im.get(k), dict):
+                    im[k]["enabled"] = bool(v)
+        _settings["model_enabled"] = me
+        _settings["img_models"] = im
     if req.tts_fallback is not None:
         fb = str(req.tts_fallback or "").strip()
         _settings["tts_fallback"] = fb if fb in TTS_CFG_MODELS else ""
@@ -12426,6 +12537,18 @@ def _cluster_cfg_validate(domains):
                 if not 0 <= tv <= 14400:
                     raise ValueError("timeout_s 需为 0~14400")
                 item["timeout_s"] = tv
+            if isinstance(v.get("models"), dict):
+                raw_models = v.get("models")
+                if raw_models:
+                    if allowed is None:
+                        allowed = _cluster_cfg_allowed_gpus()
+                    try:
+                        item["models"] = _clean_cluster_ocr_models(
+                            k, raw_models, allowed)
+                    except HTTPException as e:
+                        raise ValueError(str(e.detail))
+                else:
+                    item["models"] = {}
             out[k] = item
             continue
         if k not in _CLUSTER_MODEL_DOMAINS:
@@ -12554,6 +12677,7 @@ def _cluster_cfg_apply(data):
             shutil.copy2(SETTINGS_FILE, SETTINGS_FILE + ".pullprev")
         old = {k: _settings.get(k) for k in
                ("img_models", "tts_models", "tts_gpu_workers", "asr_models",
+                "ocr_models", "paddleocr_models",
                 "img_fallback", "tts_fallback", "asr_fallback", "api_store",
                 "video_timeout_s", "domain_timeouts",
                 "domain_retention_days", "video_ttl_days", "model_enabled",
@@ -12606,6 +12730,17 @@ def _cluster_cfg_apply(data):
                 _settings["asr_models"] = (cleaned["ASR"]["models"]
                                            if cleaned["ASR"]["models"] else {})
                 changed.append("ASR")
+            if "OCR" in cleaned:
+                _settings["ocr_models"] = (cleaned["OCR"].get("models")
+                                           if isinstance(cleaned["OCR"].get(
+                                               "models"), dict) else {})
+                changed.append("OCR")
+            if "PADDLEOCR" in cleaned:
+                _settings["paddleocr_models"] = (
+                    cleaned["PADDLEOCR"].get("models")
+                    if isinstance(cleaned["PADDLEOCR"].get("models"), dict)
+                    else {})
+                changed.append("PADDLEOCR")
             for dom, key in (("IMG", "img_fallback"),
                              ("TTS", "tts_fallback"),
                              ("ASR", "asr_fallback")):
@@ -12778,7 +12913,8 @@ def _cluster_config_loop():
 
 
 _EFFECTIVE_CFG_KEYS = ("img_models", "tts_models", "tts_gpu_workers",
-                       "asr_models", "img_fallback", "tts_fallback",
+                       "asr_models", "ocr_models", "paddleocr_models",
+                       "img_fallback", "tts_fallback",
                        "asr_fallback", "api_store", "video_timeout_s",
                        "domain_timeouts", "domain_retention_days",
                        "video_ttl_days", "model_enabled", "tts_enabled")

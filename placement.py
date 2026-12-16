@@ -48,7 +48,7 @@ def _as_optional_int(value: Any):
 
 
 def _normalize_domain(domain: Any) -> str:
-    return str(domain or "")
+    return str(domain or "").upper()
 
 
 def _server_domains(server: Any) -> dict:
@@ -103,8 +103,8 @@ def _parse_model_row(domain: str, model: str, raw_cfg: Any) -> dict | None:
     legacy_flat = (
         raw_gpus is None
         and not any(k in cfg for k in ("cards", "instances", "workers",
-                                       "workers_map", "enabled",
-                                       "concurrency", "gpus"))
+                                       "workers_map", "concurrency",
+                                       "gpus"))
         and any(str(k).isdigit() for k in cfg)
     )
     if legacy_flat:
@@ -142,17 +142,18 @@ def _parse_model_row(domain: str, model: str, raw_cfg: Any) -> dict | None:
         if not gpus and raw_gpus is None and map_vals:
             gpus = sorted(g for g, n in map_vals.items() if n > 0)
     workers = _as_optional_int(cfg.get("workers"))
-    if worker_map_positive(map_vals):
-        # 与现有配置清洗语义一致：workers 记录每卡最大 worker 数
-        workers = max(n for n in map_vals.values() if n > 0)
+    has_authoritative_map = bool(map_vals)
+    if has_authoritative_map:
+        # workers_map 非空时每卡权威：缺 key 的配置卡=0，不回退到 workers
+        workers = max((n for n in map_vals.values() if n > 0), default=0)
     elif workers is None:
         workers = _WORKER_DEFAULT.get(domain, 0)
     if workers is None or workers < 0:
         workers = 0
     per = {}
     for g in gpus:
-        if g in map_vals:
-            n = map_vals[g]
+        if has_authoritative_map:
+            n = map_vals.get(g, 0)
         else:
             n = workers
         if n and n > 0:
@@ -253,7 +254,7 @@ def effective_models(server: Any, domain: str) -> list[dict]:
 
 def make_group_id(domain: str, model: str, gpus: Iterable[int]) -> str:
     """按域、模型和成员卡集生成稳定合法的 1~64 位 group_id。"""
-    key = json.dumps([str(domain), str(model),
+    key = json.dumps([str(domain or "").upper(), str(model),
                       sorted(int(g) for g in gpus)],
                      ensure_ascii=False, separators=(",", ":"))
     return "grp-" + hashlib.sha256(key.encode("utf-8")).hexdigest()[:40]
@@ -344,8 +345,9 @@ def group_candidates(server: Any, domain: str, model: str,
         if g is None or g < 0 or n is None or n <= 0:
             continue
         per[g] = n
+    reserved = set(_gpu_list(server.get("reserved_gpus") or []))
     eligible = sorted(g for g in effective.get("gpus", [])
-                      if per.get(g, 0) > 0)
+                      if per.get(g, 0) > 0 and g not in reserved)
     if not eligible:
         return []
     free = _free_gpu_set(free_gpus)
@@ -364,7 +366,7 @@ def group_candidates(server: Any, domain: str, model: str,
         if cards == 1:
             capacity = per[member[0]]
         elif raw_concurrency is not None and raw_concurrency > 0:
-            capacity = int(raw_concurrency)
+            capacity = min(int(raw_concurrency), total_workers)
         else:
             capacity = max(1, total_workers // cards)
         groups.append({
@@ -374,6 +376,7 @@ def group_candidates(server: Any, domain: str, model: str,
             "cards": int(cards),
             "mem": _mem_for_group(raw_cfg, member),
             "capacity": int(capacity),
+            "workers_map": {str(g): per[g] for g in member},
         })
     groups.sort(key=lambda item: (item["gpus"], item["group_id"]))
     return groups
