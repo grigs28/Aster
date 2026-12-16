@@ -144,6 +144,201 @@ class ClusterConfigCenterTests(unittest.TestCase):
         self.assertEqual(d["domains"]["OCR"]["api_store"], False)
         self.assertEqual(d["domains"]["OCR"]["timeout_s"], 120)
 
+    def test_ocr_paddleocr_standard_models_roundtrip(self):
+        srv = imagehub._settings["servers"][0]
+        srv["gpus_cached"] = list(range(8))
+        srv["reserved_gpus"] = [6]
+        models = {
+            "OCR": {"mineru": {
+                "gpus": [1, 3], "workers": 2, "cards": 2, "concurrency": 6,
+                "workers_map": {"1": 1, "3": 2}}},
+            "PADDLEOCR": {
+                "vl": {"gpus": [2, 4], "workers": 3, "cards": 2,
+                       "concurrency": 5},
+                "v6": {"gpus": [7], "workers": 4, "cards": 1,
+                       "concurrency": 2}},
+        }
+        r = self._patch("srv-a", {"domains": {
+            "OCR": {"enabled": True, "api_store": False,
+                    "timeout_s": 120, "retention_days": 7,
+                    "models": models["OCR"], "managed": True},
+            "PADDLEOCR": {"enabled": True, "models": models["PADDLEOCR"],
+                          "managed": True},
+        }})
+        self.assertEqual(r.status_code, 200, r.text)
+        saved = imagehub._server_cfg_by_id("srv-a")
+        self.assertEqual(saved["config_revision"], 1)
+        payload = self.c.get("/api/cluster/config",
+                             headers={"X-Agent-Token": "tok-a"}).json()
+        for domain in ("OCR", "PADDLEOCR"):
+            self.assertEqual(saved["domains"][domain]["models"], models[domain])
+            self.assertEqual(payload["domains"][domain]["models"],
+                             models[domain])
+            self.assertNotIn("managed", saved["domains"][domain])
+            self.assertNotIn("managed", payload["domains"][domain])
+            self.assertNotIn("gpus", saved["domains"][domain])
+            self.assertNotIn("gpus", payload["domains"][domain])
+        self.assertEqual(payload["domains"]["OCR"]["api_store"], False)
+        self.assertEqual(payload["domains"]["OCR"]["timeout_s"], 120)
+        self.assertEqual(payload["domains"]["OCR"]["retention_days"], 7)
+
+    def test_ocr_paddleocr_standard_models_default_disabled_preserves_enabled(self):
+        imagehub._settings["servers"] = [
+            _server("srv-a", "tok-a", mg=(0, 1), domains={
+                "OCR": {"enabled": True},
+                "PADDLEOCR": {"enabled": False}}),
+            _server("srv-b", "tok-b", mg=(2, 3)),
+        ]
+        r = self._patch("srv-a", {"domains": {
+            "OCR": {"models": {"mineru": {"gpus": [1]}}},
+            "PADDLEOCR": {"models": {"vl": {"gpus": [0]}}}}})
+        self.assertEqual(r.status_code, 200, r.text)
+        r = self._patch("srv-b", {"domains": {
+            "OCR": {"models": {"mineru": {"gpus": [2]}}},
+            "PADDLEOCR": {"models": {"v6": {"gpus": [3]}}}}})
+        self.assertEqual(r.status_code, 200, r.text)
+        saved_a = imagehub._server_cfg_by_id("srv-a")
+        self.assertIs(saved_a["domains"]["OCR"]["enabled"], True)
+        self.assertIs(saved_a["domains"]["PADDLEOCR"]["enabled"], False)
+        payload_a = self.c.get("/api/cluster/config",
+                               headers={"X-Agent-Token": "tok-a"}).json()
+        self.assertIs(payload_a["domains"]["OCR"]["enabled"], True)
+        self.assertIs(payload_a["domains"]["PADDLEOCR"]["enabled"], False)
+        saved_b = imagehub._server_cfg_by_id("srv-b")
+        payload_b = self.c.get("/api/cluster/config",
+                               headers={"X-Agent-Token": "tok-b"}).json()
+        for domain in ("OCR", "PADDLEOCR"):
+            self.assertFalse(saved_b["domains"][domain].get("enabled"))
+            self.assertIs(payload_b["domains"][domain]["enabled"], False)
+            self.assertNotIn("managed", saved_b["domains"][domain])
+
+    def test_ocr_paddleocr_standard_models_migrate_legacy_gpus(self):
+        srv = imagehub._settings["servers"][0]
+        srv["gpus_cached"] = [0, 1]
+        srv["domains"] = {"OCR": {"enabled": True, "gpus": [0]}}
+        model = {"gpus": [1], "workers": 1, "cards": 1,
+                 "concurrency": 1, "workers_map": {"1": 1}}
+        r = self._patch("srv-a", {"domains": {"OCR": {
+            "models": {"mineru": model}}}})
+        self.assertEqual(r.status_code, 200, r.text)
+        saved = imagehub._server_cfg_by_id("srv-a")
+        self.assertEqual(saved["config_revision"], 1)
+        self.assertEqual(saved["domains"]["OCR"]["models"], {"mineru": model})
+        self.assertNotIn("gpus", saved["domains"]["OCR"])
+        payload = self.c.get("/api/cluster/config",
+                             headers={"X-Agent-Token": "tok-a"}).json()
+        self.assertEqual(payload["domains"]["OCR"]["models"],
+                         {"mineru": model})
+        self.assertNotIn("gpus", payload["domains"]["OCR"])
+        r = self._patch("srv-a", {"domains": {"OCR": {
+            "models": {"mineru": model}}}})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(imagehub._server_cfg_by_id("srv-a")
+                         ["config_revision"], 1)
+
+    def test_ocr_paddleocr_standard_models_empty_clears_without_gpu_cache(self):
+        srv = imagehub._settings["servers"][0]
+        srv["domains"] = {"PADDLEOCR": {
+            "enabled": True, "gpus": [0],
+            "models": {"vl": {"gpus": [0], "workers": 1, "cards": 1,
+                              "concurrency": 1}}}}
+        srv["gpus_cached_at"] = 0
+        srv["config_revision"] = 4
+        r = self._patch("srv-a", {"domains": {
+            "PADDLEOCR": {"models": {}}}})
+        self.assertEqual(r.status_code, 200, r.text)
+        saved = imagehub._server_cfg_by_id("srv-a")
+        self.assertEqual(saved["config_revision"], 5)
+        self.assertEqual(saved["domains"]["PADDLEOCR"]["models"], {})
+        self.assertNotIn("gpus", saved["domains"]["PADDLEOCR"])
+        payload = self.c.get("/api/cluster/config",
+                             headers={"X-Agent-Token": "tok-a"}).json()
+        self.assertEqual(payload["domains"]["PADDLEOCR"]["models"], {})
+        self.assertNotIn("gpus", payload["domains"]["PADDLEOCR"])
+        r = self._patch("srv-a", {"domains": {
+            "PADDLEOCR": {"models": {}}}})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(imagehub._server_cfg_by_id("srv-a")
+                         ["config_revision"], 5)
+
+    def test_ocr_paddleocr_standard_models_empty_migrates_legacy_gpus(self):
+        srv = imagehub._settings["servers"][0]
+        srv["config_revision"] = 4
+        original = copy.deepcopy(srv)
+        for domain in ("OCR", "PADDLEOCR"):
+            with self.subTest(domain=domain):
+                migrated = copy.deepcopy(original)
+                migrated["domains"] = {domain: {
+                    "enabled": True, "gpus": [0]}}
+                imagehub._settings["servers"][0] = migrated
+                r = self._patch("srv-a", {"domains": {
+                    domain: {"models": {}}}})
+                self.assertEqual(r.status_code, 200, r.text)
+                saved = imagehub._server_cfg_by_id("srv-a")
+                self.assertEqual(saved["config_revision"], 5)
+                self.assertEqual(saved["domains"][domain]["models"], {})
+                self.assertNotIn("gpus", saved["domains"][domain])
+                payload = self.c.get(
+                    "/api/cluster/config",
+                    headers={"X-Agent-Token": "tok-a"}).json()
+                self.assertEqual(payload["domains"][domain]["models"], {})
+                self.assertNotIn("gpus", payload["domains"][domain])
+                r = self._patch("srv-a", {"domains": {
+                    domain: {"models": {}}}})
+                self.assertEqual(r.status_code, 200, r.text)
+                self.assertEqual(imagehub._server_cfg_by_id("srv-a")
+                                 ["config_revision"], 5)
+
+    def test_ocr_paddleocr_standard_models_reject_invalid_atomically(self):
+        srv = imagehub._settings["servers"][0]
+        srv["gpus_cached"] = [0, 1]
+        original_models = {
+            "OCR": {"mineru": {"gpus": [0], "workers": 1, "cards": 1,
+                               "concurrency": 1}},
+            "PADDLEOCR": {"vl": {"gpus": [0], "workers": 1, "cards": 1,
+                                 "concurrency": 1}},
+        }
+        srv["domains"] = {
+            domain: {"enabled": False, "gpus": [0],
+                     "models": copy.deepcopy(models)}
+            for domain, models in original_models.items()}
+        srv["config_revision"] = 4
+        original = copy.deepcopy(srv)
+        invalid_rows = (
+            ("outside", {"gpus": [3]}),
+            ("bool", {"gpus": [True]}),
+            ("map_gpu", {"gpus": [1], "workers_map": {"0": 1}}),
+            ("map_workers_zero", {"gpus": [1], "workers_map": {"1": 0}}),
+            ("map_workers_high", {"gpus": [1], "workers_map": {"1": 17}}),
+            ("row_type", None),
+        )
+        for domain, model in (("OCR", "mineru"), ("PADDLEOCR", "vl")):
+            cases = [(label, {model: row}) for label, row in invalid_rows]
+            cases.extend((("unknown", {"unknown": {"gpus": [1]}}),
+                          ("models_type", [])))
+            for label, models in cases:
+                with self.subTest(domain=domain, case=label):
+                    imagehub._settings["servers"][0] = copy.deepcopy(original)
+                    r = self._patch("srv-a", {"domains": {domain: {
+                        "enabled": True, "models": models}}})
+                    self.assertEqual(r.status_code, 400, r.text)
+                    self.assertEqual(imagehub._settings["servers"][0], original)
+
+    def test_ocr_paddleocr_standard_models_identity_guard_unchanged(self):
+        srv = imagehub._settings["servers"][0]
+        srv["config_revision"] = 4
+        original = copy.deepcopy(srv)
+        for domain, model in (("OCR", "mineru"), ("PADDLEOCR", "vl")):
+            with self.subTest(domain=domain):
+                imagehub._settings["servers"][0] = copy.deepcopy(original)
+                r = self._patch("srv-a", {
+                    "address": "192.168.0.100",
+                    "domains": {domain: {"models": {model: {
+                        "gpus": [0], "workers": 1, "cards": 1,
+                        "concurrency": 1}}}}})
+                self.assertEqual(r.status_code, 400, r.text)
+                self.assertEqual(imagehub._settings["servers"][0], original)
+
     def test_ocr_paddleocr_gpu_roundtrip_preserves_existing_fields(self):
         srv = imagehub._settings["servers"][0]
         srv["managed_gpus_cached"] = [0]

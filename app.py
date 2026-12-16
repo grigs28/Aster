@@ -6303,6 +6303,11 @@ _CLUSTER_MODEL_DOMAINS = {
     "ASR": ASR_CFG_MODELS,
 }
 
+_CLUSTER_OCR_MODEL_DOMAINS = {
+    "OCR": ("mineru",),
+    "PADDLEOCR": ("vl", "v6"),
+}
+
 
 def _server_cfg_by_id(sid):
     for s in _servers_cfg():
@@ -6392,6 +6397,8 @@ def _clean_cluster_models(domain, raw, allowed_gpus):
         raise HTTPException(400, "models 需为对象")
     allowed_keys = _CLUSTER_MODEL_DOMAINS.get(domain)
     if allowed_keys is None:
+        allowed_keys = _CLUSTER_OCR_MODEL_DOMAINS.get(domain)
+    if allowed_keys is None:
         raise HTTPException(400, f"{domain} 不支持下发模型表")
     for m in raw:
         if m not in allowed_keys:
@@ -6401,6 +6408,8 @@ def _clean_cluster_models(domain, raw, allowed_gpus):
     if not allowed_gpus:
         raise HTTPException(
             400, "该服务器暂无受管 GPU 信息（Agent 未上报/离线），无法配置")
+    if domain in _CLUSTER_OCR_MODEL_DOMAINS:
+        return _clean_cluster_ocr_models(domain, raw, allowed_gpus)
     if domain in ("IMG", "VID"):
         out = _clean_img_models(raw, allowed_gpus=allowed_gpus)
         for m, cfg in raw.items():
@@ -6448,6 +6457,61 @@ def _clean_cluster_domain_gpus(domain, raw, allowed_gpus):
     return [gpu]
 
 
+def _clean_cluster_ocr_models(domain, raw, allowed_gpus):
+    out = {}
+    allowed = set(allowed_gpus)
+    for model, config in raw.items():
+        if not isinstance(config, dict):
+            raise HTTPException(400, f"{domain}.{model}: 配置需为对象")
+        raw_gpus = config.get("gpus")
+        if not isinstance(raw_gpus, list) or not raw_gpus:
+            raise HTTPException(400, f"{domain}.{model}: gpus 需为非空数组")
+        gpus = []
+        for gpu in raw_gpus:
+            if (isinstance(gpu, bool) or not isinstance(gpu, int)
+                    or gpu < 0 or gpu not in allowed):
+                raise HTTPException(
+                    400, f"{domain}.{model}: GPU {gpu} 不在该服务器受管范围")
+            if gpu not in gpus:
+                gpus.append(gpu)
+        try:
+            workers = int(config.get("workers") or 1)
+        except (TypeError, ValueError):
+            workers = 1
+        workers = max(1, min(16, workers))
+        per = {}
+        raw_per = config.get("workers_map")
+        if raw_per is not None and not isinstance(raw_per, dict):
+            raise HTTPException(400, f"{domain}.{model}: workers_map 需为对象")
+        for gpu, count in (raw_per or {}).items():
+            try:
+                gpu, count = int(gpu), int(count)
+            except (TypeError, ValueError):
+                raise HTTPException(400, f"{domain}.{model}: workers_map 非法")
+            if gpu not in gpus or count < 1 or count > 16:
+                raise HTTPException(400, f"{domain}.{model}: workers_map 非法")
+            per[str(gpu)] = count
+        if per:
+            workers = max(per.values())
+        try:
+            concurrency = int(config.get("concurrency") or 1)
+        except (TypeError, ValueError):
+            concurrency = 1
+        concurrency = max(1, min(16, concurrency))
+        try:
+            cards = int(config.get("cards") or len(gpus) or 1)
+        except (TypeError, ValueError):
+            cards = len(gpus) or 1
+        cards = max(1, min(16, cards))
+        item = {"gpus": sorted(gpus), "workers": workers,
+                "cards": cards, "concurrency": concurrency}
+        if per:
+            item["workers_map"] = {
+                gpu: per[gpu] for gpu in sorted(per, key=int)}
+        out[model] = item
+    return out
+
+
 def _cluster_domains_have_gpu_config(domains):
     if not isinstance(domains, dict):
         return False
@@ -6475,11 +6539,14 @@ def _cluster_config_payload(s):
                 item["timeout_s"] = v["timeout_s"]
             if isinstance(v.get("retention_days"), int):
                 item["retention_days"] = v["retention_days"]
-            gpus = v.get("gpus")
-            if (isinstance(gpus, list) and len(gpus) == 1
-                    and not isinstance(gpus[0], bool)
-                    and isinstance(gpus[0], int) and gpus[0] >= 0):
-                item["gpus"] = [gpus[0]]
+            if isinstance(v.get("models"), dict):
+                item["models"] = v["models"]
+            else:
+                gpus = v.get("gpus")
+                if (isinstance(gpus, list) and len(gpus) == 1
+                        and not isinstance(gpus[0], bool)
+                        and isinstance(gpus[0], int) and gpus[0] >= 0):
+                    item["gpus"] = [gpus[0]]
             doms[str(k)] = item
             continue
         if k not in _CLUSTER_MODEL_DOMAINS:
@@ -7179,6 +7246,17 @@ def api_server_patch(sid: str, req: dict, request: Request):
                             k, v.get("gpus"), _server_managed_gpus(new))
                         if cur.get("gpus") != cleaned:
                             cur["gpus"] = cleaned
+                            changed = True
+                    if "models" in v:
+                        cleaned = _clean_cluster_models(
+                            k, v.get("models"), _server_managed_gpus(new))
+                        current_models = cur.get("models")
+                        if (not isinstance(current_models, dict)
+                                or current_models != cleaned):
+                            cur["models"] = cleaned
+                            changed = True
+                        if "gpus" in cur:
+                            cur.pop("gpus")
                             changed = True
                     if "timeout_s" in v:
                         try:
