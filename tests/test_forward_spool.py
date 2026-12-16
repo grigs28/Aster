@@ -1969,61 +1969,337 @@ class CenterForwardSpoolTests(_SeedKeyMixin, unittest.TestCase):
         self.assertNotEqual(p2.returncode, 0)
         self.assertIn("memory_threshold", p2.stderr)
 
-    def test_forward_close_pool_saturation_never_drops(self):
-        workers = imagehub._FORWARD_CLOSE_WORKERS
+    def test_forward_inflight_hard_cap_503_bounded_pending_and_all_closed(self):
+        before = imagehub._forward_active_count()
+        limit = before + 8
         release = threading.Event()
         lock = threading.Lock()
-        blocked = {"n": 0}
+        close_calls = {"n": 0}
+        opened = {"n": 0}
 
-        class _Blocker:
+        class _BlockingCloseResp:
+            status = 200
+            headers = {"Content-Type": "application/json"}
+
+            def __init__(self):
+                self._chunks = [b'{"ok":true}']
+
+            def read(self, n=-1):
+                assert isinstance(n, int) and n > 0
+                if self._chunks:
+                    return self._chunks.pop(0)
+                return b""
+
             def close(self):
                 with lock:
-                    blocked["n"] += 1
+                    close_calls["n"] += 1
                 release.wait(5)
 
-        class _CounterClose:
-            def __init__(self, i):
-                self.i = i
-                self.done = False
+        class _PerReqOpener:
+            def open(self, req, timeout=None):
+                with lock:
+                    opened["n"] += 1
+                return _BlockingCloseResp()
+
+        async def run():
+            ticks = {"n": 0}
+            stop_tick = asyncio.Event()
+
+            async def ticker():
+                while not stop_tick.is_set():
+                    ticks["n"] += 1
+                    await asyncio.sleep(0.005)
+
+            tick_task = asyncio.create_task(ticker())
+            try:
+                with mock.patch.object(
+                        imagehub, "_FORWARD_INFLIGHT_MAX", limit), \
+                        mock.patch.object(imagehub, "_AGENT_OPENER",
+                                          _PerReqOpener()):
+                    for _ in range(limit - before):
+                        req, _ = _make_request(
+                            "/v1/images/generations", method="POST",
+                            chunks=[b'{"prompt":"x"}'],
+                            headers={"Content-Type": "application/json"},
+                            session={"user": {"id": "1",
+                                              "username": "alice"}})
+                        r = await imagehub._center_forward(
+                            req, lambda r: (_ for _ in ()).throw(
+                                AssertionError("call_next should not run")))
+                        body = await _collect_response(r)
+                        self.assertEqual(r.status_code, 200)
+                        self.assertEqual(body, b'{"ok":true}')
+                        self.assertLessEqual(
+                            imagehub._forward_active_count(), limit)
+                    self.assertEqual(opened["n"], limit - before)
+                    self.assertEqual(imagehub._forward_active_count(), limit)
+                    # 等待 worker 进入阻塞 close
+                    await _wait_until(
+                        lambda: close_calls["n"] >= imagehub._FORWARD_CLOSE_WORKERS,
+                        timeout=3.0)
+                    self.assertGreaterEqual(
+                        close_calls["n"], imagehub._FORWARD_CLOSE_WORKERS)
+                    status = imagehub._forward_close_status()
+                    self.assertEqual(status["inflight_limit"], limit)
+                    self.assertLessEqual(status["pending_close"],
+                                         limit - before)
+                    self.assertGreaterEqual(status["pending_close"], 1)
+                    self.assertEqual(imagehub._forward_close_pending_count(),
+                                     status["pending_close"])
+                    # 达到硬上限后新转发受控 503，不再产生新上游响应
+                    for _ in range(5):
+                        req, _ = _make_request(
+                            "/v1/images/generations", method="POST",
+                            chunks=[b'{"prompt":"x"}'],
+                            headers={"Content-Type": "application/json"},
+                            session={"user": {"id": "1",
+                                              "username": "alice"}})
+                        r = await imagehub._center_forward(
+                            req, lambda r: (_ for _ in ()).throw(
+                                AssertionError("call_next should not run")))
+                        self.assertEqual(r.status_code, 503)
+                    self.assertEqual(opened["n"], limit - before)
+                    self.assertEqual(imagehub._forward_active_count(), limit)
+                    # close 阻塞期间 active/pending 不提前归零，事件循环不冻结
+                    start_ticks = ticks["n"]
+                    await asyncio.sleep(0.06)
+                    self.assertGreater(ticks["n"], start_ticks)
+                    self.assertEqual(imagehub._forward_active_count(), limit)
+                    self.assertGreaterEqual(
+                        imagehub._forward_close_pending_count(), 1)
+                    release.set()
+                    self.assertTrue(await _wait_until(
+                        lambda: (imagehub._forward_active_count() == before
+                                 and close_calls["n"] >= limit - before),
+                        timeout=3.0))
+                    self.assertGreaterEqual(close_calls["n"], limit - before)
+                    self.assertEqual(imagehub._forward_active_count(), before)
+                    self.assertEqual(
+                        imagehub._forward_close_pending_count(), 0)
+            finally:
+                release.set()
+                stop_tick.set()
+                await tick_task
+
+        asyncio.run(run())
+
+    def test_forward_admission_is_atomic_reservation(self):
+        before = imagehub._forward_active_count()
+        limit = before + 5
+        results = []
+        rlock = threading.Lock()
+        barrier = threading.Barrier(20)
+
+        def worker():
+            barrier.wait(2)
+            ok = imagehub._forward_try_admit()
+            with rlock:
+                results.append(ok)
+
+        with mock.patch.object(imagehub, "_FORWARD_INFLIGHT_MAX", limit):
+            try:
+                threads = [threading.Thread(target=worker, daemon=True)
+                           for _ in range(20)]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join(2)
+                self.assertEqual(sum(1 for r in results if r), 5)
+                self.assertEqual(imagehub._forward_active_count(), limit)
+            finally:
+                for _ in range(imagehub._forward_active_count() - before):
+                    imagehub._forward_active_dec()
+        self.assertEqual(imagehub._forward_active_count(), before)
+
+    def test_fallback_close_pool_bounded_under_admission(self):
+        before = imagehub._forward_active_count()
+        limit = before + 4
+        release = threading.Event()
+        lock = threading.Lock()
+        close_calls = {"n": 0}
+        close_started = threading.Event()
+        opened = {"n": 0}
+
+        class _BlockingCloseResp:
+            status = 200
+            headers = {"Content-Type": "application/json"}
+
+            def __init__(self):
+                self._chunks = [b'{"ok":true}']
+
+            def read(self, n=-1):
+                assert isinstance(n, int) and n > 0
+                if self._chunks:
+                    return self._chunks.pop(0)
+                return b""
 
             def close(self):
-                self.done = True
-
-        try:
-            blockers = [_Blocker() for _ in range(workers)]
-            for b in blockers:
-                self.assertTrue(imagehub._forward_schedule_close(b))
-            deadline = time.monotonic() + 2.0
-            while time.monotonic() < deadline:
                 with lock:
-                    if blocked["n"] >= workers:
-                        break
-                time.sleep(0.005)
-            with lock:
-                self.assertGreaterEqual(blocked["n"], workers)
-            # 超过旧有界队列容量：每个提交都必须被接受且最终显式 close
-            objs = [_CounterClose(i) for i in range(320)]
-            t0 = time.monotonic()
-            results = [imagehub._forward_schedule_close(o) for o in objs]
-            self.assertLess(time.monotonic() - t0, 1.0)
-            self.assertTrue(all(results),
-                            "关闭任务不得因队列饱和被丢弃")
+                    close_calls["n"] += 1
+                close_started.set()
+                release.wait(5)
+
+        class _PerReqOpener:
+            def open(self, req, timeout=None):
+                with lock:
+                    opened["n"] += 1
+                return _BlockingCloseResp()
+
+        async def run():
+            ticks = {"n": 0}
+            stop_tick = asyncio.Event()
+
+            async def ticker():
+                while not stop_tick.is_set():
+                    ticks["n"] += 1
+                    await asyncio.sleep(0.005)
+
+            tick_task = asyncio.create_task(ticker())
+            try:
+                with mock.patch.object(
+                        imagehub, "_FORWARD_INFLIGHT_MAX", limit), \
+                        mock.patch.object(
+                            imagehub._FORWARD_CLOSE_POOL, "submit",
+                            side_effect=RuntimeError("main pool down")), \
+                        mock.patch.object(imagehub, "_AGENT_OPENER",
+                                          _PerReqOpener()):
+                    for _ in range(limit - before):
+                        req, _ = _make_request(
+                            "/v1/images/generations", method="POST",
+                            chunks=[b'{"prompt":"x"}'],
+                            headers={"Content-Type": "application/json"},
+                            session={"user": {"id": "1",
+                                              "username": "alice"}})
+                        r = await imagehub._center_forward(
+                            req, lambda r: (_ for _ in ()).throw(
+                                AssertionError("call_next should not run")))
+                        body = await _collect_response(r)
+                        self.assertEqual(r.status_code, 200)
+                        self.assertEqual(body, b'{"ok":true}')
+                    self.assertEqual(opened["n"], limit - before)
+                    self.assertEqual(imagehub._forward_active_count(), limit)
+                    self.assertTrue(await _wait_until(
+                        lambda: close_started.is_set(), timeout=0.5))
+                    self.assertLessEqual(
+                        imagehub._forward_close_pending_count(),
+                        limit - before)
+                    start_ticks = ticks["n"]
+                    await asyncio.sleep(0.06)
+                    self.assertGreater(ticks["n"], start_ticks)
+                    self.assertEqual(imagehub._forward_active_count(), limit)
+                    req, _ = _make_request(
+                        "/v1/images/generations", method="POST",
+                        chunks=[b'{"prompt":"x"}'],
+                        headers={"Content-Type": "application/json"},
+                        session={"user": {"id": "1", "username": "alice"}})
+                    r = await imagehub._center_forward(
+                        req, lambda r: (_ for _ in ()).throw(
+                            AssertionError("call_next should not run")))
+                    self.assertEqual(r.status_code, 503)
+                    self.assertEqual(opened["n"], limit - before)
+                    release.set()
+                    self.assertTrue(await _wait_until(
+                        lambda: (imagehub._forward_active_count() == before
+                                 and close_calls["n"] >= limit - before),
+                        timeout=3.0))
+                    self.assertGreaterEqual(close_calls["n"], limit - before)
+                    self.assertEqual(imagehub._forward_active_count(), before)
+                    self.assertEqual(
+                        imagehub._forward_close_pending_count(), 0)
+            finally:
+                release.set()
+                stop_tick.set()
+                await tick_task
+
+        asyncio.run(run())
+        self.assertEqual(imagehub._forward_active_count(), before)
+
+    def test_thread_creation_failure_close_not_run_on_event_loop(self):
+        before = imagehub._forward_active_count()
+        release = threading.Event()
+        close_started = threading.Event()
+        close_calls = {"n": 0}
+
+        class _BlockingCloseResp:
+            status = 200
+            headers = {"Content-Type": "application/json"}
+
+            def __init__(self):
+                self._chunks = [b'{"ok":true}']
+
+            def read(self, n=-1):
+                assert isinstance(n, int) and n > 0
+                if self._chunks:
+                    return self._chunks.pop(0)
+                return b""
+
+            def close(self):
+                close_calls["n"] += 1
+                close_started.set()
+                release.wait(5)
+
+        resp_obj = _BlockingCloseResp()
+
+        def watchdog():
+            time.sleep(1.5)
             release.set()
-            deadline = time.monotonic() + 5.0
-            while time.monotonic() < deadline:
-                if all(o.done for o in objs):
-                    break
-                time.sleep(0.005)
-            self.assertTrue(all(o.done for o in objs),
-                            "每个响应最终必须由关闭线程显式 close")
-            close_threads = [
-                t for t in threading.enumerate()
-                if t.name.startswith("aster-fwd-close-")
-            ]
-            self.assertLessEqual(len(close_threads), workers)
-        finally:
-            release.set()
-            time.sleep(0.05)
+
+        threading.Thread(target=watchdog, daemon=True).start()
+
+        async def run():
+            with mock.patch.object(
+                    imagehub, "_AGENT_OPENER", _Opener(resp_obj)):
+                req, _ = _make_request(
+                    "/v1/images/generations", method="POST",
+                    chunks=[b'{"prompt":"x"}'],
+                    headers={"Content-Type": "application/json"},
+                    session={"user": {"id": "1", "username": "alice"}})
+                response = await imagehub._center_forward(
+                    req, lambda r: (_ for _ in ()).throw(
+                        AssertionError("call_next should not run")))
+            self.assertEqual(imagehub._forward_active_count(), before + 1)
+            ticks = {"n": 0}
+            stop_tick = asyncio.Event()
+
+            async def ticker():
+                while not stop_tick.is_set():
+                    ticks["n"] += 1
+                    await asyncio.sleep(0.005)
+
+            tick_task = asyncio.create_task(ticker())
+            try:
+                with mock.patch.object(
+                        imagehub._FORWARD_CLOSE_POOL, "_ensure_started",
+                        side_effect=RuntimeError("thread start failed")), \
+                        mock.patch.object(
+                            imagehub._FORWARD_CLOSE_FALLBACK_POOL,
+                            "_ensure_started",
+                            side_effect=RuntimeError("thread start failed")), \
+                        mock.patch.object(
+                            imagehub.threading, "Thread",
+                            side_effect=RuntimeError("thread start failed")):
+                    t0 = time.monotonic()
+                    await response.body_iterator.aclose()
+                    self.assertLess(time.monotonic() - t0, 0.2)
+                    self.assertTrue(await _wait_until(
+                        lambda: close_started.is_set(), timeout=0.5))
+                    start_ticks = ticks["n"]
+                    await asyncio.sleep(0.06)
+                    self.assertGreater(ticks["n"], start_ticks)
+                    self.assertEqual(imagehub._forward_active_count(),
+                                     before + 1)
+                    release.set()
+                    self.assertTrue(await _wait_until(
+                        lambda: imagehub._forward_active_count() == before,
+                        timeout=2.0))
+            finally:
+                release.set()
+                stop_tick.set()
+                await tick_task
+
+        asyncio.run(run())
+        self.assertGreaterEqual(close_calls["n"], 1)
+        self.assertEqual(imagehub._forward_active_count(), before)
 
     def test_close_pool_startup_failure_falls_back_and_keeps_count(self):
         class BlockingCloseResp(_StreamResp):

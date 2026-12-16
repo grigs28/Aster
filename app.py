@@ -1158,6 +1158,21 @@ _FORWARD_HOP_BY_HOP = frozenset({
 })
 
 
+def _forward_inflight_env_limit():
+    for name in ("IMAGEHUB_FORWARD_MAX_INFLIGHT",
+                 "IMAGEHUB_FORWARD_INFLIGHT_MAX",
+                 "IMAGEHUB_FORWARD_INFLIGHT_LIMIT"):
+        raw = os.environ.get(name)
+        if raw is not None and str(raw).strip() != "":
+            return max(1, min(100000, _forward_env_int(
+                name, 512, minimum=1)))
+    return 512
+
+
+# 全局「转发中 + 待关闭」硬上限：准入原子预留，满则新转发 503 不产生新上游响应
+_FORWARD_INFLIGHT_MAX = _forward_inflight_env_limit()
+
+
 def _forward_active_count():
     with _FORWARD_ACTIVE_LOCK:
         return int(_FORWARD_ACTIVE)
@@ -1174,6 +1189,17 @@ def _forward_active_dec():
     with _FORWARD_ACTIVE_LOCK:
         if _FORWARD_ACTIVE > 0:
             _FORWARD_ACTIVE -= 1
+
+
+def _forward_try_admit():
+    """原子检查并预留一个全局转发/待关闭名额；满则返回 False。"""
+    global _FORWARD_ACTIVE
+    limit = max(1, int(_FORWARD_INFLIGHT_MAX))
+    with _FORWARD_ACTIVE_LOCK:
+        if _FORWARD_ACTIVE >= limit:
+            return False
+        _FORWARD_ACTIVE += 1
+        return True
 
 
 class _ForwardLease:
@@ -1876,7 +1902,11 @@ async def _center_forward(request: Request, call_next):
                (p.endswith("/") and path.startswith(p))
                for p in _FORWARD_PREFIXES):
         return await call_next(request)
-    _forward_active_inc()
+    if not _forward_try_admit():
+        return JSONResponse(
+            {"error": "转发并发已满", "reason": "forward_inflight_limit",
+             "limit": int(_FORWARD_INFLIGHT_MAX)},
+            status_code=503)
     lease = _ForwardLease()
     try:
         return await _center_forward_inner(request, call_next, path, lease)
@@ -1961,15 +1991,13 @@ _FORWARD_CLOSE_WORKERS = max(
 
 
 class _ForwardClosePool:
-    """固定数量 daemon 线程 + 可 drain pending 的后台响应关闭池。
+    """固定数量 daemon 线程 + 有界（受全局准入上限约束）的后台响应关闭池。
 
-    - 提交绝不因队列饱和而丢弃：pending 使用无界 deque，由固定 worker 逐个
-      drain；work 函数在 finally 中释放 lease 计数，保证 deploy gate 在响应
-      真正 close 完成前不会假空闲。
-    - 固定 daemon 线程数量，不为每个响应新建线程；关闭即使阻塞也不会阻止
-      进程退出。
-    - submit 在启动线程异常时抛出，由 _forward_dispatch_close 走保底路径；
-      不会在事件循环同步等待 close。
+    - pending 可 drain、不丢弃提交；生产路径中每个响应来自已通过全局
+      ``_FORWARD_INFLIGHT_MAX`` 准入的转发，lease 计数保持到显式 close 完成，
+      因此主池与 fallback 池的 pending 总数均受该硬上限约束。
+    - 固定 daemon 线程数量；预启动后即使后续线程创建失败，仍可把关闭任务
+      放入已有 worker 的 pending 队列，由非事件循环线程执行。
     """
 
     def __init__(self, workers, name_prefix="aster-fwd-close-"):
@@ -2011,15 +2039,86 @@ class _ForwardClosePool:
             self._cond.notify()
         return True
 
+    def enqueue_existing(self, task):
+        """不创建新线程：仅当已有预启动 worker 时入 pend 并通知。"""
+        with self._cond:
+            if not self._threads:
+                return False
+            self._pending.append(task)
+            self._cond.notify()
+            return True
+
     def pending_count(self):
         with self._cond:
             return len(self._pending)
 
+    def worker_count(self):
+        return len(self._threads)
+
 
 _FORWARD_CLOSE_POOL = _ForwardClosePool(_FORWARD_CLOSE_WORKERS)
-# 主池启动异常时的有界保底池（固定 1 个 daemon worker，同样不丢弃任务）
 _FORWARD_CLOSE_FALLBACK_POOL = _ForwardClosePool(
     1, name_prefix="aster-close-fallback-")
+
+
+def _forward_prestart_close_pools():
+    for pool in (_FORWARD_CLOSE_POOL, _FORWARD_CLOSE_FALLBACK_POOL):
+        try:
+            pool._ensure_started()
+        except Exception:
+            pass
+
+
+# 预启动固定 daemon workers：线程创建失败发生后仍可由已有 worker 关闭响应
+_forward_prestart_close_pools()
+
+
+def _forward_close_pending_count():
+    return (_FORWARD_CLOSE_POOL.pending_count()
+            + _FORWARD_CLOSE_FALLBACK_POOL.pending_count())
+
+
+def _forward_close_status():
+    return {
+        "inflight_limit": max(1, int(_FORWARD_INFLIGHT_MAX)),
+        "active_forwards": _forward_active_count(),
+        "pending_close": _forward_close_pending_count(),
+        "close_workers": _FORWARD_CLOSE_POOL.worker_count(),
+        "fallback_close_workers": _FORWARD_CLOSE_FALLBACK_POOL.worker_count(),
+        "close_pool_pending": _FORWARD_CLOSE_POOL.pending_count(),
+        "close_fallback_pending": _FORWARD_CLOSE_FALLBACK_POOL.pending_count(),
+    }
+
+
+_FORWARD_CLOSE_LOG_LOCK = threading.Lock()
+_FORWARD_CLOSE_LOG_LAST = [0.0]
+_FORWARD_CLOSE_FALLBACK_LOG_LAST = [0.0]
+
+
+def _forward_log_close_backlog():
+    pending = _forward_close_pending_count()
+    if pending <= 0:
+        return
+    limit = max(1, int(_FORWARD_INFLIGHT_MAX))
+    threshold = max(1, min(64, limit))
+    if pending < threshold:
+        return
+    now = time.monotonic()
+    with _FORWARD_CLOSE_LOG_LOCK:
+        if now - _FORWARD_CLOSE_LOG_LAST[0] < 5.0:
+            return
+        _FORWARD_CLOSE_LOG_LAST[0] = now
+    logger.warning("转发响应后台关闭积压 pending_close=%d inflight_limit=%d",
+                   pending, limit)
+
+
+def _forward_log_close_fallback_used():
+    now = time.monotonic()
+    with _FORWARD_CLOSE_LOG_LOCK:
+        if now - _FORWARD_CLOSE_FALLBACK_LOG_LAST[0] < 5.0:
+            return
+        _FORWARD_CLOSE_FALLBACK_LOG_LAST[0] = now
+    logger.warning("转发响应用主关闭池不可用，使用保底关闭路径")
 
 
 def _forward_run_close_task(resp, on_done):
@@ -2036,11 +2135,29 @@ def _forward_run_close_task(resp, on_done):
                 pass
 
 
-def _forward_dispatch_close(resp, on_done=None):
-    """保证每个 resp 最终由工作线程显式 close，并把 on_done 放到 close 后。
+def _forward_try_shutdown_socket(resp):
+    """最后兜底前尽力非阻塞 shutdown 底层 socket，帮助打断阻塞 read。"""
+    try:
+        sock = getattr(resp, "_sock", None)
+        if sock is None:
+            fp = getattr(resp, "fp", None)
+            if fp is not None:
+                sock = getattr(fp, "_sock", None)
+                if sock is None:
+                    raw = getattr(fp, "raw", None)
+                    sock = getattr(raw, "_sock", None)
+        shutdown = getattr(sock, "shutdown", None)
+        if callable(shutdown):
+            shutdown(socket.SHUT_RDWR)
+    except Exception:
+        pass
 
-    事件循环只做常数时间入队；任何入队/启动异常都走一次性 daemon 线程保底，
-    线程也无法启动时才在当前线程做最后兜底（正常运行不可达）。
+
+def _forward_dispatch_close(resp, on_done=None):
+    """调度后台显式 close，close 完成后回调 on_done；任何路径不丢弃。
+
+    顺序：主池 submit -> fallback 池 submit -> 已预启动 worker 直接入 pend ->
+    一次性 daemon 线程 -> 事件循环内绝不阻塞（保留计数并限频重试）。
     """
     if resp is None:
         if on_done is not None:
@@ -2052,14 +2169,27 @@ def _forward_dispatch_close(resp, on_done=None):
     task = lambda: _forward_run_close_task(resp, on_done)
     try:
         _FORWARD_CLOSE_POOL.submit(task)
+        _forward_log_close_backlog()
         return True
     except Exception:
         pass
     try:
+        if _FORWARD_CLOSE_FALLBACK_POOL.worker_count() > 0:
+            _forward_log_close_fallback_used()
         _FORWARD_CLOSE_FALLBACK_POOL.submit(task)
+        _forward_log_close_backlog()
         return True
     except Exception:
         pass
+    # 启动/入队异常：仍可利用模块加载时预启动的 worker（不创建新线程）
+    for pool in (_FORWARD_CLOSE_POOL, _FORWARD_CLOSE_FALLBACK_POOL):
+        try:
+            if pool.enqueue_existing(task):
+                _forward_log_close_fallback_used()
+                _forward_log_close_backlog()
+                return True
+        except Exception:
+            pass
     try:
         t = threading.Thread(
             target=_forward_run_close_task,
@@ -2067,11 +2197,30 @@ def _forward_dispatch_close(resp, on_done=None):
             name="aster-close-fallback-once",
             daemon=True)
         t.start()
+        _forward_log_close_backlog()
         return True
     except Exception:
-        # 极端：无法创建任何线程时仍必须保底 close 并释放计数
+        pass
+    # 无法创建任何线程：事件循环内绝不同步 close（会冻结事件循环）；
+    # 非事件循环线程（如 GC 线程）可直接执行。
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
         _forward_run_close_task(resp, on_done)
         return True
+    _forward_try_shutdown_socket(resp)
+    try:
+        loop.run_in_executor(None, _forward_run_close_task, resp, on_done)
+        return True
+    except Exception:
+        pass
+
+    def _retry_close():
+        _forward_dispatch_close(resp, on_done)
+
+    loop.call_later(0.1, _retry_close)
+    _forward_log_close_backlog()
+    return True
 
 
 def _forward_schedule_close(resp, on_done=None):
@@ -2080,7 +2229,7 @@ def _forward_schedule_close(resp, on_done=None):
 
 
 def _forward_close_and_release(resp, on_done):
-    """调度 close+回调；若调度函数本身异常/返回 False 仍走线程保底。"""
+    """调度 close+回调；若 schedule 被替换/返回 False 仍走安全 dispatch。"""
     ok = False
     try:
         ok = bool(_forward_schedule_close(resp, on_done))
@@ -2088,17 +2237,7 @@ def _forward_close_and_release(resp, on_done):
         ok = False
     if ok:
         return True
-    try:
-        t = threading.Thread(
-            target=_forward_run_close_task,
-            args=(resp, on_done),
-            name="aster-fwd-close-fallback",
-            daemon=True)
-        t.start()
-        return True
-    except Exception:
-        _forward_run_close_task(resp, on_done)
-        return True
+    return _forward_dispatch_close(resp, on_done)
 
 def _forward_read_response(resp, size):
     # 有界分块读取；禁止 r.read() 无参整体缓冲 ZIP/大响应
@@ -11435,6 +11574,8 @@ def api_cluster_deploy_gate_status(request: Request):
         "reasons": result["reasons"],
         "server_time": server_time,
         "active_forwards": active_forwards,
+        "forward_inflight_limit": max(1, int(_FORWARD_INFLIGHT_MAX)),
+        "forward_close_pending": _forward_close_pending_count(),
         "active_leases": result["active_leases"],
         "unresolved_leases": result["unresolved_leases"],
         "waiting": result["waiting"],
