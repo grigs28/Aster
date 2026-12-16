@@ -4828,9 +4828,24 @@ def _api_key_user(request):
     return {"name": row[0], "role": row[1], "is_admin": row[1] == "admin"}
 
 
-def _is_admin(request):
+def _admin_token_ok(request):
+    """常量时间校验 X-Admin-Token；未配置或空请求头一律 False。"""
     tok = os.environ.get("IMAGEHUB_ADMIN_TOKEN", "")
-    if tok and request.headers.get("x-admin-token") == tok:
+    if not tok:
+        return False
+    got = request.headers.get("x-admin-token", "")
+    if not got:
+        return False
+    try:
+        got_b = str(got).encode("utf-8")
+        tok_b = str(tok).encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return hmac.compare_digest(got_b, tok_b)
+
+
+def _is_admin(request):
+    if _admin_token_ok(request):
         return True
     u = _api_key_user(request)
     if u and u.get("is_admin"):
@@ -9284,8 +9299,7 @@ def _cluster_objects_register_sync(server_id, payload):
         raise HTTPException(400, "请求体必须是 JSON 对象")
     extra = set(payload) - {"placement_id", "objects"}
     if extra:
-        raise HTTPException(
-            400, "不支持的字段: " + ",".join(sorted(str(k) for k in extra)))
+        raise HTTPException(400, "请求体包含不支持的字段")
     pid = payload.get("placement_id")
     if not isinstance(pid, str) or not _PLACEMENT_ID_RE.fullmatch(pid):
         raise HTTPException(400, "placement_id 非法")
@@ -9314,8 +9328,7 @@ def _cluster_objects_report_sync(server_id, payload):
         raise HTTPException(400, "请求体必须是 JSON 对象")
     extra = set(payload) - {"objects"}
     if extra:
-        raise HTTPException(
-            400, "不支持的字段: " + ",".join(sorted(str(k) for k in extra)))
+        raise HTTPException(400, "请求体包含不支持的字段")
     if "objects" not in payload:
         raise HTTPException(400, "缺少 objects")
     objects = payload.get("objects")
@@ -9412,20 +9425,22 @@ def _cluster_objects_viewer(request):
     if query_key and bearer_key and query_key != bearer_key:
         raise HTTPException(400, "API 凭据冲突")
     explicit_key = query_key or bearer_key
+    admin_token = _admin_token_ok(request)
     if explicit_key:
         ok, info = _key_valid(explicit_key)
         if not ok or not info or info.get("name") == "anonymous":
             raise HTTPException(401, "API Key 无效")
         owner = "key:" + _hash_key(explicit_key)
-        admin = bool(info.get("is_admin") or info.get("role") == "admin")
+        admin = (bool(info.get("is_admin") or info.get("role") == "admin")
+                 or admin_token)
         return owner, admin
     user = _request_user(request)
     if user:
         owner = _request_identity(request, None)
         if not owner or owner.endswith(":anonymous"):
             raise HTTPException(401, "需要登录或 API Key")
-        return owner, bool(user.get("is_admin"))
-    if _is_admin(request):
+        return owner, bool(user.get("is_admin")) or admin_token
+    if admin_token or _is_admin(request):
         return _request_identity(request, None), True
     raise HTTPException(401, "需要登录或 API Key")
 
@@ -9436,7 +9451,7 @@ def _cluster_objects_list_params(request):
                "order", "limit", "offset"}
     for key in qp.keys():
         if key not in allowed:
-            raise HTTPException(400, f"不支持参数: {key}")
+            raise HTTPException(400, "包含不支持的查询参数")
         if len(qp.getlist(key)) != 1:
             raise HTTPException(400, f"参数重复: {key}")
     domain = qp.get("domain")
@@ -9525,15 +9540,23 @@ def _cluster_objects_resolve_viewer(object_id, *, viewer_owner=None,
     return _cluster_objects_call(fn, write=False)
 
 
+def _cluster_objects_no_store_json(payload, status_code=200):
+    resp = JSONResponse(payload, status_code=status_code)
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
 @app.get("/api/cluster/objects/{object_id}")
 @app.get("/api/objects/{object_id}")
 def api_cluster_object_get(object_id: str, request: Request):
-    viewer_owner, admin = _cluster_objects_viewer(request)
-    obj = _cluster_objects_resolve_viewer(
-        object_id, viewer_owner=viewer_owner, is_admin=admin)
-    resp = JSONResponse({"ok": True, "object": obj})
-    resp.headers["Cache-Control"] = "no-store"
-    return resp
+    try:
+        viewer_owner, admin = _cluster_objects_viewer(request)
+        obj = _cluster_objects_resolve_viewer(
+            object_id, viewer_owner=viewer_owner, is_admin=admin)
+        return _cluster_objects_no_store_json({"ok": True, "object": obj})
+    except HTTPException as exc:
+        return _cluster_objects_no_store_json(
+            {"detail": exc.detail}, exc.status_code)
 
 
 def _cluster_object_remote_delete(obj):
@@ -9547,15 +9570,19 @@ def _cluster_object_remote_delete(obj):
 @app.delete("/api/cluster/objects/{object_id}")
 @app.delete("/api/objects/{object_id}")
 def api_cluster_object_delete(object_id: str, request: Request):
-    viewer_owner, admin = _cluster_objects_viewer(request)
-    obj = _cluster_objects_resolve_viewer(
-        object_id, viewer_owner=viewer_owner, is_admin=admin)
-    # 先按真实 server_id 回源并确认删除成功，之后才允许删除中心索引
-    _cluster_object_remote_delete(obj)
-    deleted = _cluster_objects_delete_record(
-        object_id, viewer_owner=viewer_owner, is_admin=admin,
-        expected_server_id=obj.get("server_id"))
-    return {"ok": True, "object": deleted}
+    try:
+        viewer_owner, admin = _cluster_objects_viewer(request)
+        obj = _cluster_objects_resolve_viewer(
+            object_id, viewer_owner=viewer_owner, is_admin=admin)
+        # 先按真实 server_id 回源并确认删除成功，之后才允许删除中心索引
+        _cluster_object_remote_delete(obj)
+        deleted = _cluster_objects_delete_record(
+            object_id, viewer_owner=viewer_owner, is_admin=admin,
+            expected_server_id=obj.get("server_id"))
+        return _cluster_objects_no_store_json({"ok": True, "object": deleted})
+    except HTTPException as exc:
+        return _cluster_objects_no_store_json(
+            {"detail": exc.detail}, exc.status_code)
 
 
 def _cluster_objects_delete_record(object_id, *, viewer_owner=None,

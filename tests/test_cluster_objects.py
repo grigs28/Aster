@@ -402,6 +402,26 @@ class ObjectRegistrationTests(_TempDBTestCase):
             {"kind": "task", "local_id": "x",
              "local_path": "/api/task?x=%250d%250a"},
             {"kind": "task", "local_id": "x",
+             "local_path": "/api/task?next=.."},
+            {"kind": "task", "local_id": "x",
+             "local_path": "/api/task?next=..&x=1"},
+            {"kind": "task", "local_id": "x",
+             "local_path": "/api/task?a=..;b=1"},
+            {"kind": "task", "local_id": "x",
+             "local_path": "/api/task?x=%2e%2e"},
+            {"kind": "task", "local_id": "x",
+             "local_path": "/api/task?next=%2e%2e&x=1"},
+            {"kind": "task", "local_id": "x",
+             "local_path": "/api/task?a=%2e%2e;b=1"},
+            {"kind": "task", "local_id": "x",
+             "local_path": "/api/task?next=%252e%252e&x=1"},
+            {"kind": "task", "local_id": "x",
+             "local_path": "/api/task?a=%252e%252e;b=1"},
+            {"kind": "task", "local_id": "x",
+             "local_path": "/api/task?x=..%2fadmin"},
+            {"kind": "task", "local_id": "x",
+             "local_path": "/api/task?x=%252e%252e%252fadmin"},
+            {"kind": "task", "local_id": "x",
              "local_path": "/api\\secret"},
             {"kind": "task", "local_id": "x",
              "local_path": "/api/a b"},
@@ -590,11 +610,15 @@ class ObjectRegistrationTests(_TempDBTestCase):
             "local_path": "/api/中文/对象",
         }])
         self.assertEqual(r.status_code, 200, r.text)
-        r = self._register("tok-a", "plc_cn", [{
-            "kind": "task", "local_id": "query-1",
-            "local_path": "/api/task/query-1?name=a%20b",
-        }])
-        self.assertEqual(r.status_code, 200, r.text)
+        for lid, path in (
+            ("query-1", "/api/task/query-1?name=a%20b"),
+            ("query-2", "/api/task/query-2?a=1&b=2"),
+            ("query-3", "/api/task/query-3?a=1;b=2"),
+        ):
+            r = self._register("tok-a", "plc_cn", [{
+                "kind": "task", "local_id": lid, "local_path": path,
+            }])
+            self.assertEqual(r.status_code, 200, r.text)
 
         # 孤立 surrogate（JSON \\ud800 转义）不得 500
         hdr = {"X-Agent-Token": "tok-a",
@@ -624,6 +648,42 @@ class ObjectRegistrationTests(_TempDBTestCase):
             "local_path": "/api/task/ok2",
         }])
         self.assertIn(r.status_code, (400, 410), r.text)
+
+        # 未知 JSON 字段名含孤立 surrogate：400 且响应体可 UTF-8 解码/解析
+        self._install_placements({
+            "plc_a": {"server_id": "srv-a", "domain": "OCR",
+                      "owner": "user:alice"},
+        })
+        hdr = {"X-Agent-Token": "tok-a",
+               "Content-Type": "application/json"}
+        for content in (
+            b'{"placement_id":"plc_a","objects":[{"kind":"task",'
+            b'"local_id":"x","\\ud800":1}]}',
+            b'{"placement_id":"plc_a","objects":[{"kind":"task",'
+            b'"local_id":"x"}],"\\ud800":1}',
+        ):
+            r = self.client.post(
+                "/api/cluster/objects/register", content=content, headers=hdr)
+            self.assertEqual(r.status_code, 400, r.text)
+            self.assertIsInstance(json.loads(r.content.decode("utf-8")),
+                                  dict)
+        r = self._register("tok-a", "plc_a", [{
+            "kind": "task", "local_id": "surr-report",
+            "local_path": "/api/task/surr-report",
+        }])
+        self.assertEqual(r.status_code, 200, r.text)
+        rep_id = r.json()["objects"][0]["object_id"]
+        for content in (
+            b'{"objects":[{"object_id":"' + rep_id.encode() +
+            b'","status":"done","\\ud800":1}]}',
+            b'{"objects":[{"object_id":"' + rep_id.encode() +
+            b'","status":"done"}],"\\ud800":1}',
+        ):
+            r = self.client.post(
+                "/api/cluster/objects/report", content=content, headers=hdr)
+            self.assertEqual(r.status_code, 400, r.text)
+            self.assertIsInstance(json.loads(r.content.decode("utf-8")),
+                                  dict)
 
     def test_cross_process_unique_conflict_returns_existing_global_id(self):
         r = self._register("tok-a", "plc_a", [{
@@ -904,6 +964,60 @@ class ObjectPermissionTests(_TempDBTestCase):
         r = self.client.get("/api/cluster/objects", cookies=cookies)
         self.assertEqual(r.status_code, 200, r.text)
 
+    def test_admin_token_combines_with_session_and_non_admin_key(self):
+        admin_tok = {"X-Admin-Token": "test-admin-token"}
+        # 非管理员 API Key + 正确管理员令牌：按管理员权限，但仍显式 key 校验
+        r = self._list({**self.alice_headers, **admin_tok})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["total"], 3)
+        self.assertEqual(self._get(self.legacy_id,
+                                   {**self.alice_headers, **admin_tok})
+                         .status_code, 200)
+        # query 非管理员 key + 正确管理员令牌
+        r = self.client.get(
+            "/api/cluster/objects?apikey=" + self.ALICE,
+            headers=admin_tok)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["total"], 3)
+        # 非管理员 session + 正确管理员令牌
+        cookies = {SESSION_COOKIE: _session_cookie({
+            "id": "sess-a", "username": "alice_s", "is_admin": False})}
+        r = self._list(cookies=cookies, headers=admin_tok)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["total"], 3)
+        self.assertEqual(
+            self._get(self.legacy_id, headers=admin_tok,
+                      cookies=cookies).status_code, 200)
+        # 错误管理员令牌仍按原普通身份隔离
+        r = self._list({**self.alice_headers,
+                        "X-Admin-Token": "wrong-token"})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["total"], 1)
+        r = self.client.get(
+            "/api/cluster/objects", cookies=cookies,
+            headers={"X-Admin-Token": "wrong-token"})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["total"], 0)
+        # 非 ASCII/孤立 surrogate 管理员令牌按不匹配处理，不得抛异常
+        class _HdrReq:
+            def __init__(self, value):
+                self.headers = {"x-admin-token": value}
+
+        self.assertFalse(imagehub._admin_token_ok(_HdrReq("错误令牌")))
+        self.assertFalse(imagehub._admin_token_ok(_HdrReq("\ud800")))
+        self.assertTrue(
+            imagehub._admin_token_ok(_HdrReq("test-admin-token")))
+        # 显式无效 key + 正确管理员令牌仍 401，不回退
+        r = self._list({"Authorization": "Bearer bad-key", **admin_tok})
+        self.assertEqual(r.status_code, 401, r.text)
+        r = self.client.get(
+            "/api/cluster/objects?apikey=bad-key", headers=admin_tok)
+        self.assertEqual(r.status_code, 401, r.text)
+        # 仅管理员令牌无 session/key：保持管理员可用
+        r = self._list(headers=admin_tok)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["total"], 3)
+
     def test_wrong_node_is_404_but_correct_server_resolves(self):
         # 错节点 404，即使管理员也不能把对象当成另一节点对象读取
         with self.assertRaises(HTTPException) as cm:
@@ -934,16 +1048,20 @@ class ObjectPermissionTests(_TempDBTestCase):
         # HTTP 删除先鉴权：匿名 401，越权 403/旧无 owner 403，均不触发回源删除
         r = self.client.delete(f"/api/cluster/objects/{self.alice_id}")
         self.assertEqual(r.status_code, 401, r.text)
+        self.assertEqual(r.headers.get("cache-control"), "no-store")
         r = self.client.delete(f"/api/cluster/objects/{self.alice_id}",
                                headers=self.bob_headers)
         self.assertEqual(r.status_code, 403, r.text)
+        self.assertEqual(r.headers.get("cache-control"), "no-store")
         r = self.client.delete(f"/api/cluster/objects/{self.legacy_id}",
                                headers=self.alice_headers)
         self.assertEqual(r.status_code, 403, r.text)
+        self.assertEqual(r.headers.get("cache-control"), "no-store")
         # 合法 owner 在回源删除未接入前 fail-closed 503，且索引不得先删
         r = self.client.delete(f"/api/cluster/objects/{self.alice_id}",
                                headers=self.alice_headers)
         self.assertEqual(r.status_code, 503, r.text)
+        self.assertEqual(r.headers.get("cache-control"), "no-store")
         self.assertEqual(self._count_objects(), 3)
         self.assertEqual(self._get(self.alice_id,
                                    self.alice_headers).status_code, 200)

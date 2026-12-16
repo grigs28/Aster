@@ -208,13 +208,15 @@ def _validate_path_layer(text: str, *, is_path: bool) -> None:
         raise ObjectValidationError("local_path 非法")
     if "//" in text:
         raise ObjectValidationError("local_path 非法")
-    for seg in text.split("/"):
-        if seg in (".", ".."):
+    if is_path:
+        if any(seg in (".", "..") for seg in text.split("/")):
             raise ObjectValidationError("local_path 不允许路径穿越")
-        if not is_path and "=" in seg:
-            for component in seg.split("="):
-                if component in (".", ".."):
-                    raise ObjectValidationError("local_path 不允许路径穿越")
+        return
+    # 查询串每层先按 &、; 拆分量，再按 = 拆键值，再按 / 检查穿越段
+    for item in re.split(r"[&;]", text):
+        for component in item.split("="):
+            if any(seg in (".", "..") for seg in component.split("/")):
+                raise ObjectValidationError("local_path 不允许路径穿越")
 
 
 def _validate_encoded_layers(raw: str, *, is_path: bool) -> None:
@@ -409,8 +411,7 @@ def _validate_register_object(raw, index: int, now: float) -> dict:
     extra = set(raw) - _REGISTER_KEYS
     if extra:
         raise ObjectValidationError(
-            f"objects[{index}] 包含不支持的字段: "
-            + ",".join(sorted(str(k) for k in extra)))
+            f"objects[{index}] 包含不支持的字段")
     if "kind" not in raw or "local_id" not in raw:
         raise ObjectValidationError(
             f"objects[{index}] 必须提供 kind 与 local_id")
@@ -536,8 +537,7 @@ def _validate_report_object(raw, index: int) -> dict:
     extra = set(raw) - _REPORT_KEYS
     if extra:
         raise ObjectValidationError(
-            f"objects[{index}] 包含不支持的字段: "
-            + ",".join(sorted(str(k) for k in extra)))
+            f"objects[{index}] 包含不支持的字段")
     if "object_id" not in raw:
         raise ObjectValidationError(f"objects[{index}] 必须提供 object_id")
     object_id = validate_object_id(raw.get("object_id"))
@@ -793,8 +793,7 @@ def resolve_input_servers(conn, fields, *, viewer_owner=None,
         raise ObjectValidationError("位置字段必须是对象")
     extra = set(fields) - set(LOCATOR_FIELDS)
     if extra:
-        raise ObjectValidationError(
-            "不支持的位置字段: " + ",".join(sorted(str(k) for k in extra)))
+        raise ObjectValidationError("不支持的位置字段")
     present = [(key, fields[key]) for key in LOCATOR_FIELDS
                if key in fields and fields[key] is not None]
     if not present:
