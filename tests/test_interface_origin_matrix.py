@@ -649,6 +649,45 @@ def test_known_tts_async_and_asr_history_rows_exact():
     }
 
 
+def test_cluster_object_and_adopt_rows_match_implementation():
+    node_token_only = (
+        "仅节点X-Agent-Token（令牌映射server_id，忽略请求体自报；"
+        "管理员会话/令牌不可替代）"
+    )
+    for path in ("/api/cluster/objects", "/api/objects"):
+        r = row("bff", "GET", path)
+        assert r["entry"] == "center_local"
+        assert r["current_sid"] == "local"
+        assert r["expected_origin"] == "per_object_server_id"
+        assert "cluster_objects" in r["storage"]
+        assert "按owner过滤" in r["owner"]
+        assert r["p2a_status"] == "pending_origin"
+    for path in ("/api/cluster/objects/{object_id}",
+                 "/api/objects/{object_id}"):
+        get_r = row("bff", "GET", path)
+        del_r = row("bff", "DELETE", path)
+        assert get_r["expected_origin"] == "object_server_id"
+        assert get_r["p2a_status"] == "pending_origin"
+        assert del_r["expected_origin"] == "object_server_id"
+        assert del_r["p2a_status"] == "pending_origin"
+        assert "503" in del_r["on_target_switch"]
+    reg = row("bff", "POST", "/api/cluster/objects/register")
+    rep = row("bff", "POST", "/api/cluster/objects/report")
+    adopt = row("bff", "POST", "/api/cluster/lease/adopt")
+    for r in (reg, rep, adopt):
+        assert r["owner"].startswith(node_token_only)
+        assert r["p2a_status"] == "not_applicable"
+        assert r["entry"] == "center_local"
+        assert r["current_sid"] == "local"
+    assert reg["expected_origin"] == "token_server_id"
+    assert "DOMAIN_OWNED" in reg["owner"]
+    assert rep["expected_origin"] == "object_server_id"
+    assert "不依赖placement" in rep["storage"]
+    assert adopt["expected_origin"] == "local"
+    assert "_placements" in adopt["storage"]
+    assert "410" in adopt["on_target_switch"]
+
+
 def production_routing():
     settings = {
         "domain_targets": {"TTS": "srv-d314847b"},

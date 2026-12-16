@@ -546,7 +546,98 @@ def _multi_fallback_row(method, path):
     )
 
 
+OBJECTS_STORAGE = (
+    "中心DB cluster_objects表（SQLite/openGauss）：object_id主键与"
+    "(server_id,domain,kind,local_id)唯一映射、local_path/owner/status；"
+    "只存索引不存节点文件内容"
+)
+NODE_TOKEN_ONLY = (
+    "仅节点X-Agent-Token（令牌映射server_id，忽略请求体自报；"
+    "管理员会话/令牌不可替代）"
+)
+OBJECT_VIEWER_OWNER = (
+    "显式API Key（query apikey或Bearer，冲突400、无效401不回退）或登录会话；"
+    "管理员Key/会话/X-Admin-Token可见全部，普通用户仅按owner过滤，"
+    "旧无owner行仅管理员；匿名401"
+)
+
+
+def _cluster_object_row(method, path):
+    if path in {"/api/cluster/objects", "/api/objects"}:
+        return _base(
+            "bff", method, path, "CENTER", "center_local", "local",
+            OBJECTS_STORAGE,
+            "per_object_server_id",
+            OBJECT_VIEWER_OWNER,
+            "不适用：只读中心对象索引，不按域目标转发；对象记录带server_id，"
+            "后续内容读取须按原节点回源，源不可达不得换节点假查",
+            "pending_origin",
+        )
+    if path in {"/api/cluster/objects/{object_id}", "/api/objects/{object_id}"}:
+        if method == "GET":
+            return _base(
+                "bff", method, path, "CENTER", "center_local", "local",
+                OBJECTS_STORAGE, "object_server_id", OBJECT_VIEWER_OWNER,
+                "不适用：按全局object_id只读中心对象索引，不按域目标转发；"
+                "返回元数据与命名空间URL，后续内容/删除须按object.server_id回源原节点，"
+                "源不可达失败，禁止换机假查",
+                "pending_origin",
+            )
+        return _base(
+            "bff", method, path, "CENTER", "center_local", "local",
+            "中心DB cluster_objects表（SQLite/openGauss）索引；原节点文件/内容不在中心",
+            "object_server_id",
+            OBJECT_VIEWER_OWNER + "；越权403，错节点/不存在404",
+            "不受域目标影响：先按对象server_id回源原节点、再次鉴权并确认删除成功后才删中心索引；"
+            "当前_cluster_object_remote_delete固定503 fail-closed且保留索引，"
+            "禁止只删索引或换节点重试",
+            "pending_origin",
+        )
+    if path == "/api/cluster/objects/register":
+        return _base(
+            "bff", method, path, "CENTER", "center_local", "local",
+            "中心DB cluster_objects表（写入全局object_id与本地四元组映射）；"
+            "校验依赖中心进程placement（内存+cluster_placement_attempts）与"
+            "cluster_leases表/内存租约",
+            "token_server_id",
+            NODE_TOKEN_ONLY + "；owner/domain由DOMAIN_OWNED placement推导，请求体不可指定",
+            "不适用：节点凭令牌向中心注册对象索引，不按域目标转发；"
+            "server_id由令牌且必须与placement归属一致，无效placement/错节点fail-closed",
+            "not_applicable",
+        )
+    return _base(
+        "bff", method, path, "CENTER", "center_local", "local",
+        "中心DB cluster_objects表（SQLite/openGauss，按全局object_id更新"
+        "status/local_path/updated_at）；不依赖placement",
+        "object_server_id",
+        NODE_TOKEN_ONLY + "；仅可更新server_id匹配的对象，不能改owner/server_id/domain",
+        "不适用：只按全局object_id更新中心索引，不按域目标转发；"
+        "token server_id与对象不匹配返回404且不变更，禁止跨节点改状态",
+        "not_applicable",
+    )
+
+
+def _cluster_adopt_row(method, path):
+    return _base(
+        "bff", method, path, "CENTER", "center_local", "local",
+        "中心进程placement状态（内存_placements与防重放cluster_placement_attempts表）"
+        "及cluster_leases表/内存租约；不写节点业务结果",
+        "local",
+        NODE_TOKEN_ONLY,
+        "不适用：中心本地放置/租约兑换，不按域目标转发；adopt幂等，"
+        "过期/撤销410、形状不符400、错节点/owner404、租约存储故障503",
+        "not_applicable",
+    )
+
+
 def make_bff_row(method, path, domain_rules):
+    if path.startswith("/api/cluster/objects") \
+            or path.startswith("/api/objects/"):
+        return _cluster_object_row(method, path)
+    if path == "/api/objects":
+        return _cluster_object_row(method, path)
+    if path == "/api/cluster/lease/adopt":
+        return _cluster_adopt_row(method, path)
     if path.startswith("/api/internal/video/"):
         return _vid_internal_row(method, path)
     if path == "/api/servers/videos" or path.startswith("/api/servers/videos/") \
