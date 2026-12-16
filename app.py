@@ -8302,6 +8302,8 @@ def api_cluster_acquire(req: dict, request: Request):
 @app.post("/api/cluster/release")
 def api_cluster_release(req: dict, request: Request):
     _require_admin(request)
+    if "gpus" in req:
+        raise HTTPException(400, "release 必须整组释放，不接受 gpus")
     lid = str(req.get("lease_id") or "")
     dom = str(req.get("domain") or "").upper()
     epoch = req.get("epoch")
@@ -8400,6 +8402,8 @@ def _node_lease_owned(lid, epoch, dom, sid, allow_unknown=False):
 @app.post("/api/cluster/lease/release")
 def api_cluster_lease_release(req: dict, request: Request):
     sid = _node_lease_auth(request)
+    if "gpus" in req:
+        raise HTTPException(400, "release 必须整组释放，不接受 gpus")
     lid = str(req.get("lease_id") or "")
     dom = str(req.get("domain") or "").upper()
     epoch = req.get("epoch")
