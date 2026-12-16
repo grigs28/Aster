@@ -7117,6 +7117,14 @@ def api_server_patch(sid: str, req: dict, request: Request):
                 if g not in rg:
                     rg.append(g)
             new["reserved_gpus"] = sorted(rg)
+        # 身份变化或禁用后，旧 GPU 缓存必须在域配置校验前失效
+        identity_changed = (new.get("address") != s.get("address")
+                            or not new.get("enabled", True)
+                            or new.get("id") != sid)
+        if identity_changed:
+            new.pop("gpus_cached", None)
+            new.pop("gpus_cached_at", None)
+            new.pop("managed_gpus_cached", None)
         if isinstance(req.get("domains"), dict):
             d = dict(new.get("domains") or {})
             changed = False
@@ -7149,6 +7157,9 @@ def api_server_patch(sid: str, req: dict, request: Request):
                         changed = True
                 if k in ("OCR", "PADDLEOCR"):
                     if "gpus" in v:
+                        if identity_changed:
+                            raise HTTPException(
+                                400, "服务器身份已变化，请先保存并等待节点重新上报 GPU")
                         cleaned = _clean_cluster_domain_gpus(
                             k, v.get("gpus"), _server_managed_gpus(new))
                         if cur.get("gpus") != cleaned:
@@ -7240,13 +7251,6 @@ def api_server_patch(sid: str, req: dict, request: Request):
                 new.setdefault("config_epoch", _server_config_epoch(new))
                 new["config_updated_at"] = time.strftime(
                     "%Y-%m-%dT%H:%M:%S%z")
-        # 地址/启用/ID 变化或禁用后，旧的 GPU 缓存不再可信
-        if (new.get("address") != s.get("address")
-                or not new.get("enabled", True)
-                or new.get("id") != sid):
-            new.pop("gpus_cached", None)
-            new.pop("gpus_cached_at", None)
-            new.pop("managed_gpus_cached", None)
         with _SETTINGS_LOCK:
             lst[idx] = new
             _save_servers(lst)

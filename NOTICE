@@ -1,5 +1,9 @@
 ImageHub
 
+2026-12-16  v0.39.79 OCR/PADDLEOCR 保存安全加固（已 Approved，待部署）：
+- 身份变化缓存失效前移到 domains 校验前；同 PATCH 修改地址、ID 或 enabled=false 且携带 OCR/PADDLEOCR gpus 时明确 400，要求先保存身份并等待重新上报，在线旧状态也不得绕过。
+- 身份不变时仍按当前副本的实际 GPU/reserved 校验；非法组合不写原对象。在线/离线、地址/ID/禁用、两域均有原子性回归。
+- 身份修复 RED 4 failed→GREEN 2 passed；在线旁路 RED 6 failed→GREEN 2 passed。中心最终 42 passed、38 subtests；完整 pytest 890 passed、149 subtests、10 个既有失败，失败集合未增加。reviewer 最终 Approved。
 2026-12-16  v0.39.79 OCR/PADDLEOCR GPU 抽屉 UI Task 2（已审查 Approved，待部署）：
 - 两个域 tab 新增单卡下拉；选项来自实际 GPU 且排除 reserved，未配置保持 null、不默认 GPU0，已保存值正确预选，失效卡显式要求重选。
 - 仅实际编辑的域下发 `gpus`，两域互不影响；空/失效/保留卡拒绝保存，成功后清 dirty，后续保存不重复携带。GPU-only 保存不夹带默认 api_store/timeout/retention，本机提示不变。
