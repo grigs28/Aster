@@ -83,9 +83,9 @@ Aster 中心 50
 
 要点：
 
-1. **租约组是“域/服务”级的不可变资源组，不是模型级**。组标识 `(server_id,domain,group_id)`，组内 `gpus/workers/mem_budget_mb` 创建后不变，无扩容/缩容/部分退租/补租/amend；Aster 给一个租约组，等于把这段时间的 GPU 交给我们，我们内部加载几个模型、几个 worker 由我们决定。
-2. MinerU 和我们的 PaddleOCR 网关**各自持有自己的租约组**，互斥单位是 `(server_id,gpu)`，同一张卡同一时刻只能有一个 active 租约；谁拿到谁用，另一个等。同域可存在多个独立组（独立等待/释放），但本网关当前只使用默认组 `default`，不自动多组。
-3. TTS 的先例：**一个 TTS 租约组可以加载 2 个模型，最多 16 个模型 / 16 个 worker**；说明租约组内部模型/worker 数量由域自己管理，Aster 不管；增减容量须新建或释放整个独立组，不能对现有组扩容/部分退租。
+1. **历史（0.39.82 及之前方案）**租约组曾按“域/服务”级管理；**0.39.83 目标**：VL 与 v6 是独立模型行和独立不可变 `group_id`，中心按 `(server_id,domain,model)` 选择并预分配组，节点向中心 adopt 兑换租约；组内 `gpus/workers/mem_budget_mb` 创建后不变，无扩容/缩容/部分退租/补租/amend；域内加载/卸载/worker 仍由执行器管理。
+2. MinerU 和 PaddleOCR 网关**各自持有自己的不可变租约组**，互斥单位是 `(server_id,gpu)`，同一张卡同一时刻只能有一个 active 租约；谁拿到谁用，另一个等。**历史（0.39.82 及之前）**本网关只用默认组 `default`；**0.39.83 目标** VL/v6 分别独立组、可分别放置/不同卡运行，不要求整个 PADDLEOCR 域共用 `default` 组。
+3. TTS 的租约组先例说明组内执行细节由域自己管理，Aster 不接管；增减容量须新建或释放整个独立组，不能对现有组扩容/部分退租（0.39.82 不可变组规则在 0.39.83 保留）。
 4. 我们和 MinerU **互不管理**：
    - 我们不调用 MinerU 的 control/load/unload；
    - MinerU 不调用我们的控制口；
@@ -265,7 +265,7 @@ UI 的 `vl16` 是 HPS API：
   - `/layout-parsing` → VL（HPS 兼容或翻译）
   - `/ocr` → PP-OCRv6
   - `/health`
-- 按默认组 `default`（省略 `group_id`）向 Aster `acquire` 一个租约组；不自动创建多个独立组；
+- **历史（0.39.82 及之前）**：按默认组 `default`（省略 `group_id`）向 Aster `acquire` 一个租约组，不自动创建多个独立组；**0.39.83 目标**：中心携带随机 `placement_id` 转发，控制器/网关向中心 `adopt` 兑换当前 VL/v6 独立模型租约组，不得本地 `acquire(default)`；
 - 拿到租约后按策略 start/load 引擎；
 - 空闲/释放：stop/unload 引擎，`release`；
 - **不调用 MinerU 的任何 control/API**（业务上需要 MinerU 的请求由 UI 直接走 5555）。
@@ -276,13 +276,9 @@ UI 的 `vl16` 是 HPS API：
 
 ## 七、调度规则
 
-1. Aster 的互斥单位是**卡 `(server_id,gpu)`**；租约按不可变组 `(server_id,domain,group_id)` 管理，不是模型；同一张卡同一时刻一个 active 租约。同域可有多个独立组，但本网关当前只用默认组 `default`，不按请求拆分、不自动多组。
-2. MinerU 和我们的网关各自申请租约组；谁先拿到谁用，另一个等；同组同形状（`gpus/workers/mem_budget_mb` 完全一致）acquire 幂等，同组形状不同 400；`group_id` 为 1～64 位字母/数字/点/下划线/短横线、首字符字母或数字，非法 400，省略用 `default`（详见[设计](superpowers/specs/2026-12-16-independent-lease-groups-design.md)）；不同组独立等待不合并。
-3. 我们的租约组内部：
-   - VL + PP-OCRv6 可同时加载；
-   - 可同时/先后/按需加载；
-   - 空闲一起或分别卸载；
-   - 不做“模型级租约”，也不向 Aster 拆 VL/v6。
+1. Aster 的互斥单位是**卡 `(server_id,gpu)`**；租约组标识 `(server_id,domain,group_id)`，组内创建后不可变；同一张卡同一时刻一个 active 租约。**历史（0.39.82 及之前）**：调用方不传 `group_id` 使用默认组 `default`、不按请求拆分；**0.39.83 目标**：VL/v6 为独立模型行/独立组，中心按 `(server_id,domain,model)` 候选并预分配/adopt。
+2. MinerU 和 PaddleOCR 网关各自持有租约组；谁先拿到谁用，另一个等；同组同形状（`gpus/workers/mem_budget_mb` 完全一致）幂等，同组形状不同 400；`group_id` 为 1～64 位字母/数字/点/下划线/短横线、首字符字母或数字，非法 400（详见[设计](superpowers/specs/2026-12-16-independent-lease-groups-design.md)）；不同组独立等待不合并。**历史**域按组 `acquire`；**0.39.83 目标**节点按中心 `placement_id` adopt，不得再次 acquire。
+3. **历史（0.39.82 及之前）**：PaddleOCR 曾将 VL+v6 放在同一个默认组内同时/先后/按需加载与卸载，不向 Aster 拆 VL/v6。**0.39.83 目标（与外部契约一致）**：VL 与 v6 是独立模型行和独立 `group_id`，可分别放置/不同卡运行、分别 adopt 与生命周期管理；域内控制器仍负责队列/引擎启停细节。
 4. 不抢占：当前有在途任务时不卸载；切换/让卡等任务自然结束。
 5. 失败：
    - 租约等待超时 → `504 queue_timeout`；
@@ -305,7 +301,7 @@ UI 的 `vl16` 是 HPS API：
 ## 九、验收清单
 
 - [ ] 71 同一时刻最多一个大引擎（MinerU 或我们的 VL）；
-- [ ] 我们的网关只持有一个 PaddleOCR 租约组（默认组 `default`，不自动多组）；VL + PP-OCRv6 可在同一租约组内同时/按需加载；
+- [ ] **历史（0.39.82 及之前）**：网关只持有一个 PaddleOCR 租约组（默认组 `default`，不自动多组）；VL + PP-OCRv6 可在同一租约组内同时/按需加载；**0.39.83 目标**：VL/v6 分别使用独立模型组并经中心 adopt 兑换，不使用域共用 default 组；
 - [ ] 我们释放租约后，VL + v6 卸载，GPU 0；
 - [ ] UI 的 `mineru`、`vl16`、`ppocrv6` 三个引擎各跑一份 PDF，结果正确；
 - [ ] MinerU 和我们的网关互不调用 control；MinerU 需要卡时自己向 Aster 申请并等待；
@@ -342,9 +338,7 @@ UI 的 `vl16` 是 HPS API：
 
 ## 十一、2026-12-12 定稿：PADDLEOCR 域边界与 MinerU 范围
 
-- **5562 纯转发、PaddleOCR 侧保活**：PADDLEOCR 域的租约与 VL/v6 生命周期由 PaddleOCR 侧
-  的域控制器负责；Aster 的 5562 只做转发与 health，不 acquire/release、不启停容器。
-  该形态与分析见 [PaddleOCR-UI接入要求](PaddleOCR-UI接入要求-2026-12-11.md) §十四、§十五。
+- **5562 纯转发、PaddleOCR 侧保活**：**历史（0.39.82 及之前）**PADDLEOCR 域的租约与 VL/v6 生命周期由 PaddleOCR 侧域控制器负责，Aster 的 5562 只做转发与 health、不 acquire/release、不启停容器；**0.39.83 目标**中心按 `(server_id,domain,model)` 为 VL/v6 分别预分配/复用独立不可变组并携带随机 `placement_id` 转发，控制器向中心 `adopt` 兑换当前 `lease_id/epoch` 并负责真实 GPU 绑定、VL/v6 启停与生命周期，不得再次 acquire；域内执行细节仍归控制器。该形态与分析见 [PaddleOCR-UI接入要求](PaddleOCR-UI接入要求-2026-12-11.md) §十四、§十五与[外部契约](OCR-PADDLEOCR中心多机接入改造要求-2026-12-17.md)。
 - **当前实现仍是过渡态**：5562 网关（0.3.x）仍在申请 PADDLEOCR 租约并按 ROUTES 启停 VL 容器；
   在没有明确指令前不改，避免影响现有业务。
 - **MinerU 只保留结果展示**：不做 MinerU 的调度，也不做块级（元素级）联动；OCR 的调度

@@ -26,8 +26,8 @@ WORK_MODELS = {
     "PADDLEOCR": {"vl", "v6"},
 }
 NON_WORK_MODELS = {
-    "OCR": {"mineru"},
-    "PADDLEOCR": {"vl", "v6", "gateway"},
+    "OCR": {None, "mineru"},
+    "PADDLEOCR": {None, "vl", "v6"},
 }
 REQUIRED_KNOWN_ROUTES = {
     ("POST", "/ocr/mineru/file_parse"): ("OCR", "mineru", "work", 5555),
@@ -35,7 +35,6 @@ REQUIRED_KNOWN_ROUTES = {
     ("POST", "/ocr/mineru/api/queue/start"): ("OCR", "mineru", "work", 5555),
     ("GET", "/ocr/mineru/api/tasks"): ("OCR", "mineru", "aggregate", 5555),
     ("GET", "/ocr/mineru/api/task/{id}"): ("OCR", "mineru", "read", 5555),
-    ("DELETE", "/ocr/mineru/api/task/{id}"): ("OCR", "mineru", "delete", 5555),
     ("GET", "/ocr/mineru/api/download_zip"): ("OCR", "mineru", "read", 5555),
     ("GET", "/ocr/mineru/api/v1/files/{id}/assets"): ("OCR", "mineru", "read", 5555),
     ("GET", "/ocr/mineru/asset"): ("OCR", "mineru", "read", 5555),
@@ -45,7 +44,7 @@ REQUIRED_KNOWN_ROUTES = {
     ("GET", "/ocr/mineru/"): ("OCR", "mineru", "static", 5555),
     ("POST", "/paddleocr/layout-parsing"): ("PADDLEOCR", "vl", "work", 5562),
     ("POST", "/paddleocr/ocr"): ("PADDLEOCR", "v6", "work", 5562),
-    ("GET", "/paddleocr/health"): ("PADDLEOCR", "gateway", "health", 5562),
+    ("GET", "/paddleocr/health"): ("PADDLEOCR", None, "health", 5562),
 }
 
 
@@ -80,8 +79,11 @@ def test_each_route_has_all_required_fields_with_valid_values():
         assert route["method"] in ALLOWED_METHODS, label
         assert isinstance(route["path"], str) and route["path"].startswith("/"), label
         assert route["domain"] in DOMAIN_PORTS, label
-        assert isinstance(route["model"], str) and route["model"], label
         assert route["kind"] in ALLOWED_KINDS, label
+        if route["kind"] == "work":
+            assert route["model"] in WORK_MODELS[route["domain"]], label
+        else:
+            assert route["model"] in NON_WORK_MODELS[route["domain"]], label
         assert type(route["target_port"]) is int, label
         assert route["target_port"] == DOMAIN_PORTS[route["domain"]], label
         assert route["auth"] == "sso_or_api_key", label
@@ -128,7 +130,7 @@ def test_work_routes_declare_explicit_model_and_correct_port():
     assert mapping[("POST", "/paddleocr/ocr")] == "v6"
 
 
-def test_non_work_routes_use_domain_valid_model_names():
+def test_non_work_routes_allow_null_model_and_only_known_model_names():
     _, routes = _routes()
     for route in routes:
         if route["kind"] == "work":
@@ -136,12 +138,31 @@ def test_non_work_routes_use_domain_valid_model_names():
         assert route["model"] in NON_WORK_MODELS[route["domain"]], (
             f"{route['method']} {route['path']} model={route['model']} 非法"
         )
+        assert route["model"] != "gateway", "非工作路由不得固化 gateway，模型未知/不适用应为 null"
+
+
+def test_pa_health_model_is_null_and_work_models_are_explicit():
+    _, routes = _routes()
+    health = next(r for r in routes if r["method"] == "GET" and r["path"] == "/paddleocr/health")
+    assert health["model"] is None
+    pa_work = {
+        (r["method"], r["path"]): r["model"]
+        for r in routes if r["domain"] == "PADDLEOCR" and r["kind"] == "work"
+    }
+    assert pa_work == {
+        ("POST", "/paddleocr/layout-parsing"): "vl",
+        ("POST", "/paddleocr/ocr"): "v6",
+    }
 
 
 def test_known_contract_covers_all_kinds_and_required_routes():
-    _, routes = _routes()
+    data, routes = _routes()
     kinds = {r["kind"] for r in routes}
-    assert kinds == ALLOWED_KINDS, f"未覆盖全部 kind: {ALLOWED_KINDS - kinds}"
+    assert kinds == ALLOWED_KINDS - {"delete"}, f"已知可执行 kind 不完整: {kinds}"
+    pending = data.get("pending_external_contract")
+    assert isinstance(pending, list) and pending
+    assert {r["kind"] for r in pending} == {"delete"}
+    assert kinds | {r["kind"] for r in pending} == ALLOWED_KINDS
 
     by_key = {(r["method"], r["path"]): r for r in routes}
     for key, (domain, model, kind, port) in REQUIRED_KNOWN_ROUTES.items():
@@ -152,6 +173,28 @@ def test_known_contract_covers_all_kinds_and_required_routes():
         ), key
 
     assert {r["domain"] for r in routes} == {"OCR", "PADDLEOCR"}
+
+
+def test_pending_delete_route_is_not_executable_known_contract():
+    data, routes = _routes()
+    executable = {(r["method"], r["path"]) for r in routes}
+    pending = data.get("pending_external_contract")
+    assert isinstance(pending, list) and pending
+    for route in pending:
+        label = f"{route.get('method')} {route.get('path')}"
+        missing = REQUIRED_FIELDS - set(route)
+        assert not missing, f"{label} 缺少字段 {missing}"
+        assert route["contract_status"] == "pending_external_contract", label
+        assert route["method"] in ALLOWED_METHODS, label
+        assert route["kind"] in ALLOWED_KINDS, label
+        assert (route["method"], route["path"]) not in executable, (
+            f"pending 路由 {label} 不得进入已知可执行集合"
+        )
+        assert route["path"].startswith(DOMAIN_PREFIXES[route["domain"]] + "/"), label
+    assert ("DELETE", "/ocr/mineru/api/task/{id}") in {
+        (r["method"], r["path"]) for r in pending
+    }
+    assert not any(r["kind"] == "delete" for r in routes), "未确认删除路由不得作为已知可执行路由"
 
 
 def test_unknown_paths_are_not_claimed_as_catch_all_upstream():

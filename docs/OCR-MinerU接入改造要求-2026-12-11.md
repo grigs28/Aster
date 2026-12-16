@@ -37,7 +37,7 @@ docker-compose 修改示例：
 services:
   mineru-web:
     ports:
-      - "5555:7860"                 # 对外，保持不变
+      - "5555:7860"                 # 0.39.82 及之前历史对外直连；0.39.83 目标改中心命名空间 /ocr/mineru/*
       - "127.0.0.1:5557:7861"       # 仅本机 Agent
     environment:
       - MINERU_CONTROL_TOKEN=${MINERU_CONTROL_TOKEN:?控制口令牌未设置}
@@ -182,10 +182,10 @@ chmod 600 /etc/imagehub/agent.env
 ### 4.5 MinerU 不需要做的事
 
 - 不需要知道中心地址、不需要连 5578、不需要装 Agent；
-- 不需要改对外 5555 的行为和路径；
+- **历史（0.39.82 及之前直连方案）**不需要改对外 5555 的行为和路径；**0.39.83 目标**外部改走中心 `/ocr/mineru/*`，节点 5555 只经 Agent 代理，不再对外暴露；
 - 不需要自己停容器来释放显存（由 `/control/unload` 完成，容器保持运行）。
 
-## 五、验收清单（在 71 上执行）
+## 五、验收清单（在 71 上执行；0.39.82 及之前历史直连验收）
 
 ```bash
 # 1. 控制口只在本机可达
@@ -193,7 +193,7 @@ curl -s -H "X-Control-Token: $MINERU_CONTROL_TOKEN" http://127.0.0.1:5557/contro
 # 从 70 访问 71:5557 必须失败（Connection refused / timeout）
 curl -s --max-time 3 http://192.168.0.71:5557/control/health ; echo "上一条必须失败"
 
-# 2. 对外端口不变
+# 2. 历史（0.39.82 及之前）对外端口不变；0.39.83 目标改验证中心 /ocr/mineru/* 入口
 curl -s -o /dev/null -w '%{http_code}\n' http://192.168.0.71:5555/
 
 # 3. 卸载前显存
@@ -213,7 +213,7 @@ curl -s -X POST -H "X-Control-Token: $MINERU_CONTROL_TOKEN" http://127.0.0.1:555
 
 验收通过标准：
 
-- [ ] 5555 对外行为与改造前一致；
+- [ ] **历史（0.39.82 及之前直连验收）**5555 对外行为与改造前一致；0.39.83 目标改为中心 `/ocr/mineru/*`（SSO/API Key，匿名 401）与节点 5555 仅内部/Agent 代理；
 - [ ] 5557 只在 127.0.0.1 可达，无令牌返回 401；
 - [ ] unload 后 `model_loaded=false` 且显存实测已释放；
 - [ ] 重复 unload 返回 200/幂等；
@@ -360,7 +360,7 @@ curl -s -X POST -H "X-Control-Token: $MINERU_CONTROL_TOKEN" http://127.0.0.1:555
    - ✅ **v0.10.3 已实现** `GET /api/task/{id}` 的 `waiting/queued/queue_position`（PENDING/QUEUED → `waiting=true`；QUEUED 带 1-based FCFS 队列位置）；
    - 切换时关闭默认自动加载（`MINERU_CONTROL_AUTO_LOAD=0`）；
    - 配合把 5555 映射改为只绑回环（`127.0.0.1`），由 OCR 网关对外监听。
-   阶段一（当前）保持现状，无阻塞。
+   历史阶段一（0.39.82 及之前）曾保持现状、无阻塞；0.39.83 目标按外部契约改为中心放置/adopt 与中心命名空间入口。
 2. **5556 旧引用已清理**：控制口统一为 5557；本文档除 7.5 的端口冲突说明外，不再使用 5556。
 3. **令牌交接与 Agent 部署**：令牌需线下交给 Aster 运维；Agent 0.7.0 写入 `/etc/imagehub/agent.env` 并重启，需用户确认。
 4. **PP-OCRv6（5561）与 HPS（.70 GPU0）**：属于 Aster/调度归属问题，不是 MinerU 控制面阻塞项，等待 Aster 结论。

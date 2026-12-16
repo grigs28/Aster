@@ -42,7 +42,7 @@ POST https://192.168.0.50:8443/paddleocr/ocr              # PP-OCRv6
 - 回源必须保留原始百分号编码、query、Content-Type 和流式 body；中文/空格路径不得重复 decode/encode 后变成上游 502。
 - 上游响应中的任务/文件 URL 应使用相对的命名空间路径，或注册为对象由中心生成；不得向外部暴露动态节点地址。
 - 外部提供完整 route registry，区分工作请求、只读回源、聚合读、静态/UI 和健康；未知新接口不得默认绕过权限或放置。
-- 机器可读契约为版本化 `docs/contracts/ocr-paddleocr-routes.json`。每条至少含 `version/method/path/domain/model/kind/target_port/auth/object_kind`；kind 为 `work|read|aggregate|static|health|delete`。工作路径必须明确 mineru/vl/v6，Aster 测试逐条核对该 JSON 与实际映射，生产不动态下载外部注册表。**当前 JSON 标记 `completeness=known_contract`、`unknown_path_policy=fail_closed_404`**：只登记已知契约，不冒充完整上游；未登记路径中心/网关 fail-closed，不默认透传；外部新增上游接口须先更新契约与对齐测试。
+- 机器可读契约为版本化 `docs/contracts/ocr-paddleocr-routes.json`。每条至少含 `version/method/path/domain/model/kind/target_port/auth/object_kind`；kind 为 `work|read|aggregate|static|health|delete`。工作路径必须明确 mineru/vl/v6，Aster 测试逐条核对该 JSON 与实际映射，生产不动态下载外部注册表。**当前 JSON 标记 `completeness=known_contract`、`unknown_path_policy=fail_closed_404`**：只登记已知契约，不冒充完整上游；未登记路径中心/网关 fail-closed，不默认透传；外部新增上游接口须先更新契约与对齐测试。**非工作路由（health/static/aggregate/read）不对应单一业务模型时 `model=null`；PADDLEOCR 工作路径只能是 `vl` 或 `v6`，OCR 工作路径为 `mineru`。** 未经外部确认的路径（如候选 MinerU `DELETE /api/task/{id}`）列入 `pending_external_contract`，不得算作已知可执行路由；确认前中心/网关 fail-closed。
 - 网页一律 Aster SSO，脚本使用 Aster API Key（Authorization Bearer 或既有 apikey 兼容路径）；匿名请求 401。切换后旧无鉴权直连停用，旧无 owner 数据仅管理员可见。
 
 ### 2.1 多请求输入位置
@@ -210,7 +210,7 @@ Content-Type: application/json
 
 外部实施方需提交：
 
-- 完整已知 route registry 和工作/只读/聚合/静态/健康/删除分类（与 `docs/contracts/ocr-paddleocr-routes.json` 对齐；未登记路径 fail-closed，不冒充完整上游）；
+- 完整已知 route registry 和工作/只读/聚合/静态/健康/删除分类（与 `docs/contracts/ocr-paddleocr-routes.json` 对齐；未登记路径 fail-closed，不冒充完整上游；未确认的删除等候选路径放 `pending_external_contract`，确认后才可纳入可执行集合）；
 - adopt、真实 GPU 绑定、任务/结果注册、生命周期实现及版本/提交；
 - Agent 新版本的离线签名、验签和发布记录；
 - 不含凭据的配置示例与回滚说明。

@@ -5,7 +5,23 @@
   "status": "target",
   "completeness": "known_contract",
   "unknown_path_policy": "fail_closed_404",
-  "notes": "Aster 0.39.83 外部 OCR/PADDLEOCR 中心命名空间路由契约。路径为对外中心路径，回源时剥去 /ocr/mineru 或 /paddleocr 前缀后按 upstream_path 转发到目标节点网关端口；只登记已知契约，未知路径不得默认绕过权限或冒充完整上游。",
+  "notes": "Aster 0.39.83 外部 OCR/PADDLEOCR 中心命名空间路由契约。路径为对外中心路径，回源时剥去 /ocr/mineru 或 /paddleocr 前缀后按 upstream_path 转发到目标节点网关端口；只登记已知契约，未知路径不得默认绕过权限或冒充完整上游。health/static/aggregate/read 不对应单一业务模型时 model=null；PADDLEOCR 工作路径只能为 vl/v6，OCR 工作路径为 mineru。",
+  "pending_external_contract": [
+    {
+      "version": 1,
+      "method": "DELETE",
+      "path": "/ocr/mineru/api/task/{id}",
+      "upstream_path": "/api/task/{id}",
+      "domain": "OCR",
+      "model": "mineru",
+      "kind": "delete",
+      "target_port": 5555,
+      "auth": "sso_or_api_key",
+      "object_kind": "task",
+      "contract_status": "pending_external_contract",
+      "description": "候选 MinerU 任务删除路径，未经 MinerU 外部实施方确认；不得作为已知可执行路由，确认并更新契约前中心/网关 fail-closed。"
+    }
+  ],
   "routes": [
     {
       "version": 1,
@@ -71,19 +87,6 @@
       "auth": "sso_or_api_key",
       "object_kind": "task",
       "description": "任务轮询/查询；全局对象 ID 需还原为原节点 local_id。"
-    },
-    {
-      "version": 1,
-      "method": "DELETE",
-      "path": "/ocr/mineru/api/task/{id}",
-      "upstream_path": "/api/task/{id}",
-      "domain": "OCR",
-      "model": "mineru",
-      "kind": "delete",
-      "target_port": 5555,
-      "auth": "sso_or_api_key",
-      "object_kind": "task",
-      "description": "删除 MinerU 任务；必须先定位原节点并鉴权，成功后再删除索引。"
     },
     {
       "version": 1,
@@ -208,7 +211,7 @@
       "path": "/paddleocr/health",
       "upstream_path": "/health",
       "domain": "PADDLEOCR",
-      "model": "gateway",
+      "model": null,
       "kind": "health",
       "target_port": 5562,
       "auth": "sso_or_api_key",

@@ -43,31 +43,33 @@ PPOCRV6_SERVICE_URL=http://192.168.0.71:5562  # PP-OCRv6（2026-12-12 已切到�
 **`ppocrv6_service_url` 不在管理面板，只在 `.env`。** 切换时它也要改，改完需要重启；
 或者把它加进管理面板。
 
-## 二、阶段一 / 阶段二
+## 二、阶段一 / 阶段二（0.39.82 及之前历史直连方案；0.39.83 目标改中心命名空间）
 
-### 阶段一（当前，回滚基线）
+> 下表 `71:5555` / `71:5562` / `71:5561` 均为 **0.39.82 及之前历史直连**，不是 0.39.83 现行目标。**0.39.83 目标**（用户已确认设计，实施中、未部署）：外部 UI 指向中心命名空间 `/ocr/mineru/*`（MinerU）与 `/paddleocr/*`（VL=`layout-parsing`、v6=`ocr`），入口 50:8443，Aster SSO/API Key、匿名 401，中心放置/adopt 与全局对象定位；旧 5555/5562 直连在整域切换后退出，禁止与中心 adopt 双轨。
+
+### 阶段一（0.39.82 及之前历史回滚基线）
 
 | 配置 | 值 |
 |---|---|
-| `MINERU_SERVICE_URL` | `71:5555`（Aster 已有租约） |
-| `OCR_SERVICE_URL` | `70:5564`（HPS VL，当前停用） |
-| `PPOCRV6_SERVICE_URL` | `71:5561`（旧 `paddleocr-gpu`；**已切 5562**） |
+| `MINERU_SERVICE_URL` | `71:5555`（历史直连；当前目标为中心 `/ocr/mineru/*`） |
+| `OCR_SERVICE_URL` | `70:5564`（HPS VL，历史停用） |
+| `PPOCRV6_SERVICE_URL` | `71:5561`（旧 `paddleocr-gpu`；历史曾切 5562） |
 
-- UI 现有行为不变；
+- 历史 UI 行为不变；
 - vl16 因 HPS 停用暂不可用；
-- ppocrv6 直连 5561，不经过我们的网关。
+- ppocrv6 历史上直连 5561，不经过旧网关。
 
-### 阶段二（目标）
+### 阶段二（0.39.82 及之前历史目标；0.39.83 目标见上方中心命名空间）
 
 | 配置 | 值 |
 |---|---|
-| `MINERU_SERVICE_URL` | `71:5555`（不变） |
-| `OCR_SERVICE_URL` | **`71:5562`**（VL） |
-| `PPOCRV6_SERVICE_URL` | **`71:5562`**（PP-OCRv6） |
+| `MINERU_SERVICE_URL` | `71:5555`（历史直连；0.39.83 目标改中心 `/ocr/mineru/*`） |
+| `OCR_SERVICE_URL` | **`71:5562`**（VL，历史直连；0.39.83 目标改中心 `/paddleocr/`） |
+| `PPOCRV6_SERVICE_URL` | **`71:5562`**（PP-OCRv6，历史直连；0.39.83 目标改中心 `/paddleocr/`） |
 
-- 5562 是我们的 PaddleOCR 网关，UI 对两个引擎都只连它；
-- 旧 `paddleocr-gpu`（5561）在切换后停用；
-- 回滚：两个地址改回阶段一，启动旧容器。
+- 5562 历史上是 PaddleOCR 网关，历史 UI 对两个引擎都只连它；0.39.83 目标改由中心命名空间统一入口；
+- 旧 `paddleocr-gpu`（5561）在历史切换后停用；
+- 历史回滚：两个地址改回阶段一，启动旧容器（仅适用于 0.39.82 及之前直连方案；0.39.83 目标按整域维护窗口回滚，不恢复旧直连与中心 adopt 双轨）。
 
 ## 三、网络路径
 
@@ -545,7 +547,7 @@ OCR_VL_VERSION=PaddleOCR-VL-1.8-0.9B
 | PADDLEOCR acquire/renew/release、VL/v6 启停、保活、GPU 校验 | PaddleOCR 域控制器（我方） |
 | 旧 v6 `paddleocr-gpu`、5561 监听与后续是否迁移 | PaddleOCR 侧（我方），Aster 不替选 |
 | 5562 路由转发、请求活动通知、health 聚合 | Aster |
-| 08 UI | 仍只调 `71:5562`，不改地址、不接 Agent |
+| 08 UI | **历史（0.39.82 及之前）**：原直连方案仍只调 `71:5562`、不改地址、不接 Agent；**0.39.83 目标**：外部改走中心命名空间 `/ocr/mineru/*`、`/paddleocr/*`（50:8443，SSO/API Key，匿名 401），旧直连切换后退出 |
 | MinerU/OCR 域 | 不改 |
 
 ### 18.2 Aster 需要修改的配置和行为
@@ -650,7 +652,7 @@ OCR_VL_VERSION=PaddleOCR-VL-1.8-0.9B
 - 等待 ensure 或 inflight 非零时不释放；队列全完后 5 秒执行 sleep/release。
 - 195 页及更长任务持续 heartbeat/renew，不被 idle 中断。
 - 控制器或 5562 崩溃、续租失败、中心不可达时 fail-closed；MinerU 切换不抢卡。
-- 回滚：先停/禁用控制器，恢复 Aster 旧租约+containers+路由配置；08 UI 地址不变。
+- **历史（0.39.82 及之前直连/控制器方案）**回滚：先停/禁用控制器，恢复 Aster 旧租约+containers+路由配置；08 UI 地址不变。**0.39.83 目标**：外部 UI 指向中心命名空间 `/paddleocr/*`、`/ocr/mineru/*`（旧 5555/5562 直连切换后退出，禁止与中心 adopt 双轨）；回滚按整域维护窗口切换版本/入口，不在同域同时运行新旧两套管理路径。
 
 Aster 侧完成后请提供：网关版本、配置 diff（脱敏）、`/health` 示例、ensure/touch 请求日志示例（脱敏）和回滚说明。控制器 P1 未验收前，以上仅用于并行开发，**不得创建 takeover.ok 或执行真实接管**。
 
@@ -806,7 +808,7 @@ POST /ocr
    - **prepare**：维护窗口活跃任务为 0，停旧 0.3.2，部署并启动 0.4.x；控制器保持 DRY_RUN，业务 ensure 应 fail-closed，但 5562 `/health` 必须满足 `lifecycle_owner=paddleocr-controller`、`lease_management=false`、`container_management=false`。
    - **activate**：创建 takeover.ok，我方控制器改真实配置并重启；脚本再检查 token、write_operations_available、owner 和业务冷/热请求，通过后开放流量，失败按约定回滚。
 3. **回滚顺序固定**：我方先 `DRY_RUN=1/TAKEOVER=0` 并重启、移除 takeover.ok，再由 Aster 恢复 0.3.2；不得让旧网关与我方控制器同时管理租约/容器。
-4. 已直接核对 08 生产配置：`OCR_SERVICE_URL=http://192.168.0.71:5562`、`PPOCRV6_SERVICE_URL=http://192.168.0.71:5562`，**两个地址无需再改**。开发机 `.env` 的旧直连地址不代表 08 生产。
+4. **历史（0.39.82 及之前直连/控制器方案）**已直接核对 08 生产配置：`OCR_SERVICE_URL=http://192.168.0.71:5562`、`PPOCRV6_SERVICE_URL=http://192.168.0.71:5562`，当时两个地址无需再改；**0.39.83 目标**外部 UI 指向中心命名空间 `/ocr/mineru/*`、`/paddleocr/*`（SSO/API Key），旧 5555/5562 直连切换后退出。开发机 `.env` 的旧直连地址不代表 08 生产。
 5. 我方将在 **prepare 阶段、创建 takeover.ok 之前**把 5561/7862/8118 收口为仅本机可达，防止激活后出现绕过窗口；v6 容器重建保留模型缓存，Aster 不操作容器。
 6. Aster 请回写两阶段脚本的使用方式与门禁实测；未解决循环依赖前不得执行现有单阶段 switch.sh。
 7. **Aster 落地（2026-12-12 23:43）**：`prepare.sh` / `activate.sh` /
