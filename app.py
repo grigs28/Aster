@@ -9524,7 +9524,24 @@ def _cluster_lease_history_cleanup_once(now=None):
                 "AND epoch < ?",
                 (sid, cutoff, int(max_epoch or 0)))
             deleted += max(0, int(cur.rowcount or 0))
+        # 联动清理不存在 lease 的形状行（保留 active/unknown/当前待处理记录）
+        orphan_shape_ids = []
+        try:
+            conn.execute(_CLUSTER_LEASE_SHAPES_DDL)
+            orphan_shape_ids = [r[0] for r in conn.execute(
+                "SELECT s.lease_id FROM cluster_lease_shapes s "
+                "WHERE NOT EXISTS (SELECT 1 FROM cluster_leases l "
+                "WHERE l.lease_id=s.lease_id)").fetchall()]
+            conn.execute(
+                "DELETE FROM cluster_lease_shapes WHERE NOT EXISTS ("
+                "SELECT 1 FROM cluster_leases l "
+                "WHERE l.lease_id=cluster_lease_shapes.lease_id)")
+        except Exception:
+            logger.warning(
+                "cluster lease shape history cleanup failed", exc_info=True)
         conn.commit()
+        for lid in orphan_shape_ids:
+            _cluster_lease_shapes.pop(str(lid), None)
         return deleted
     finally:
         conn.close()
@@ -9694,7 +9711,7 @@ def api_cluster_release(req: dict, request: Request):
         if ok:
             _cluster_dispatch_waiters_locked()
     if ok:
-        _cluster_placement_notify()
+        _cluster_placement_on_lease_released(lid)
     return {"ok": True}
 
 
@@ -9865,8 +9882,13 @@ def _placement_acquire_candidate(candidate, ttl_s):
 
 
 def _placement_release_lease(lease_id, epoch):
+    """放置预分配撤销：只释放仍 active 的新组；unknown/过期租约须走显式
+    节点/管理员 release，禁止由 sweep 自动当成空闲卡回填。"""
     with _cluster_cv:
         _cluster_ensure()
+        l = _cluster_leases.get(str(lease_id or ""))
+        if not l or l.get("state") != "active":
+            return False
         ok = _cluster_release_locked(lease_id, epoch)
         if ok:
             _cluster_dispatch_waiters_locked()
@@ -9874,31 +9896,70 @@ def _placement_release_lease(lease_id, epoch):
 
 
 def _placement_lease_get(lease_id):
+    try:
+        with _cluster_cv:
+            _cluster_ensure()
+            l = _cluster_leases.get(str(lease_id or ""))
+            if not l:
+                return None
+            now = time.time()
+            if l["state"] == "active":
+                _cluster_expire_locked(l, now)
+            out = {
+                "lease_id": l["lease_id"],
+                "server_id": l["server_id"],
+                "domain": l["domain"],
+                "group_id": _cluster_stored_group_id(l.get("group_id")),
+                "gpus": sorted(int(g) for g in l["gpus"]),
+                "workers": int(l["workers"]),
+                "mem_budget_mb": int(l["mem_budget_mb"]),
+                "epoch": int(l["epoch"]),
+                "state": l["state"],
+                "expires_at": float(l.get("expires_at") or 0.0),
+                "created": float(l.get("created") or 0.0),
+            }
+            shape = _cluster_lease_shapes.get(l["lease_id"])
+            if shape is not None:
+                out["shape"] = copy.deepcopy(shape)
+            return out
+    except placement_runtime.PlacementError:
+        raise
+    except Exception as exc:
+        # DB/ensure/expire 写失败不得被映射成 410；状态未被 _cluster_expire_locked
+        # 发布修改，保持 active 并返回 503。
+        logger.warning("placement lease lookup failed", exc_info=True)
+        raise placement_runtime.PlacementStorageError(
+            "租约存储故障") from exc
+
+
+def _placement_lease_tx(fn):
+    """adopt/对象解析的租约校验事务：在 manager._lock -> _cluster_cv 锁序
+    下持 cluster 锁执行 fn，防止校验与并发 release 交错。"""
     with _cluster_cv:
         _cluster_ensure()
-        l = _cluster_leases.get(str(lease_id or ""))
-        if not l:
-            return None
-        now = time.time()
-        if l["state"] == "active":
-            _cluster_expire_locked(l, now)
-        out = {
-            "lease_id": l["lease_id"],
-            "server_id": l["server_id"],
-            "domain": l["domain"],
-            "group_id": _cluster_stored_group_id(l.get("group_id")),
-            "gpus": sorted(int(g) for g in l["gpus"]),
-            "workers": int(l["workers"]),
-            "mem_budget_mb": int(l["mem_budget_mb"]),
-            "epoch": int(l["epoch"]),
-            "state": l["state"],
-            "expires_at": float(l.get("expires_at") or 0.0),
-            "created": float(l.get("created") or 0.0),
-        }
-        shape = _cluster_lease_shapes.get(l["lease_id"])
-        if shape is not None:
-            out["shape"] = copy.deepcopy(shape)
-        return out
+        return fn()
+
+
+def _placement_lease_cleanup(lease_id):
+    lid = str(lease_id or "")
+    if not lid:
+        return
+    with _cluster_cv:
+        l = _cluster_leases.get(lid)
+        if l and l.get("state") in ("active", "unknown"):
+            return
+        _cluster_lease_shapes.pop(lid, None)
+    try:
+        conn = db()
+        try:
+            conn.execute(_CLUSTER_LEASE_SHAPES_DDL)
+            conn.execute(
+                "DELETE FROM cluster_lease_shapes WHERE lease_id=?", (lid,))
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception:
+        logger.warning("cluster lease shape cleanup failed", exc_info=True)
 
 
 def _get_placement_manager():
@@ -9909,17 +9970,30 @@ def _get_placement_manager():
                 _placement_candidates_for, _placement_acquire_candidate,
                 release_fn=_placement_release_lease,
                 lease_lookup_fn=_placement_lease_get,
+                lease_tx_fn=_placement_lease_tx,
+                lease_cleanup_fn=_placement_lease_cleanup,
                 queue_limit=lambda: _queue_limit(),
                 queue_timeout=lambda: _queue_timeout(),
-                placement_ttl_s=_CLUSTER_PLACEMENT_TTL_S)
+                placement_ttl_s=_CLUSTER_PLACEMENT_TTL_S,
+                pump_workers=1)
         return _placement_manager_instance
 
 
 def _cluster_placement_reset_state():
     global _placement_manager_instance
+    old = None
     with _placement_manager_lock:
+        old = _placement_manager_instance
         _placement_manager_instance = None
-    _cluster_lease_shapes.clear()
+        with _cluster_cv:
+            _cluster_lease_shapes.clear()
+    if old is not None:
+        shutdown = getattr(old, "shutdown", None)
+        if callable(shutdown):
+            try:
+                shutdown(wait=False)
+            except Exception:
+                pass
 
 
 def _cluster_placement_notify():
@@ -9930,6 +10004,32 @@ def _cluster_placement_notify():
         mgr.notify()
     except Exception:
         logger.warning("placement notify failed", exc_info=True)
+
+
+def _cluster_placement_on_lease_released(lease_id):
+    lid = str(lease_id or "")
+    mgr = _placement_manager_instance
+    if mgr is not None:
+        try:
+            mgr.on_lease_released(lid)
+            return
+        except Exception:
+            logger.warning(
+                "placement lease release cleanup failed", exc_info=True)
+    try:
+        _placement_lease_cleanup(lid)
+    except Exception:
+        pass
+
+
+@contextlib.contextmanager
+def _cluster_placement_registration_guard():
+    """对象注册路径统一持 manager._lock -> _cluster_cv，确保 placement
+    租约校验与对象落库之间不被并发 release 插入。"""
+    mgr = _get_placement_manager()
+    with mgr.placement_lock():
+        with _cluster_cv:
+            yield
 
 
 async def _cluster_place(domain, model, owner=None, **kwargs):
@@ -9976,7 +10076,7 @@ def api_cluster_lease_release(req: dict, request: Request):
         if ok:
             _cluster_dispatch_waiters_locked()
     if ok:
-        _cluster_placement_notify()
+        _cluster_placement_on_lease_released(l["lease_id"])
     return {"ok": bool(ok)}
 
 
@@ -10608,12 +10708,16 @@ def _cluster_objects_call(fn, *, write=False):
 
 
 def _cluster_object_resolve_placement(placement_id, server_id):
-    """placement 运行时 resolver：由真实 placement 记录推导 server/domain/owner。
+    """placement 运行时 resolver：仅已确认 DOMAIN_OWNED 的 placement 可注册对象。
 
-    过期、撤销、未派发或租约失效的 placement 一律 fail-closed 410；server 归属
-    由 Task4 按令牌映射结果再次 404 校验。Task4 测试仍可对明确 seam 做 mock。
+    过期、撤销、未派发/未 adopt 或租约失效 fail-closed 410；租约存储故障保持
+    503，不误映射 410。server 归属由 Task4 按令牌映射结果再次 404 校验。
     """
-    res = _get_placement_manager().resolve_placement(placement_id, server_id)
+    try:
+        res = _get_placement_manager().resolve_placement(
+            placement_id, server_id)
+    except placement_runtime.PlacementError as exc:
+        raise HTTPException(exc.status_code, exc.detail)
     if not isinstance(res, dict):
         raise HTTPException(410, "placement 不存在或已过期")
     return res
@@ -10630,22 +10734,25 @@ def _cluster_objects_register_sync(server_id, payload):
         raise HTTPException(400, "placement_id 非法")
     if "objects" not in payload:
         raise HTTPException(400, "缺少 objects")
-    placement = _cluster_object_resolve_placement(pid, server_id)
-    if not isinstance(placement, dict):
-        raise HTTPException(410, "placement 无效或已过期")
-    if placement.get("server_id") != server_id:
-        raise HTTPException(404, "placement 不属于当前节点")
-    try:
-        domain = cluster_objects.validate_domain(placement.get("domain"))
-        owner = cluster_objects.validate_owner(placement.get("owner"))
-    except cluster_objects.ObjectValidationError as exc:
-        raise HTTPException(410, "placement 数据无效") from exc
     objects = payload.get("objects")
-    return _cluster_objects_call(
-        lambda conn: cluster_objects.register_objects(
-            conn, server_id=server_id, domain=domain, owner=owner,
-            objects=objects, now=time.time(), pg=_pg_enabled()),
-        write=True)
+    # manager._lock -> _cluster_cv 持锁覆盖 placement 解析与对象落库，禁止
+    # 校验后释放锁再注册导致并发 release 插入。
+    with _cluster_placement_registration_guard():
+        placement = _cluster_object_resolve_placement(pid, server_id)
+        if not isinstance(placement, dict):
+            raise HTTPException(410, "placement 无效或已过期")
+        if placement.get("server_id") != server_id:
+            raise HTTPException(404, "placement 不属于当前节点")
+        try:
+            domain = cluster_objects.validate_domain(placement.get("domain"))
+            owner = cluster_objects.validate_owner(placement.get("owner"))
+        except cluster_objects.ObjectValidationError as exc:
+            raise HTTPException(410, "placement 数据无效") from exc
+        return _cluster_objects_call(
+            lambda conn: cluster_objects.register_objects(
+                conn, server_id=server_id, domain=domain, owner=owner,
+                objects=objects, now=time.time(), pg=_pg_enabled()),
+            write=True)
 
 
 def _cluster_objects_report_sync(server_id, payload):
