@@ -289,7 +289,7 @@ UI 的 `vl16` 是 HPS API：
    - 租约等待超时 → `504 queue_timeout`；
    - VL/v6 启动失败 → `503 engine_unavailable`；
    - 租约释放失败 → 重试并告警，不能假装已释放。
-6. TTL 到期只转 unknown/draining、整组卡继续占用、不自动回填；空闲/释放时卸载引擎并核验后，以正确 `lease_id/epoch` 显式整组释放 → GPU 0；同域未确认租约期间新 acquire 立即 400、不入队。
+6. TTL 到期只转 `unknown`（`draining/expired` 仅防御性检查、无写入路径）、整组卡继续占用、不自动回填；空闲/释放时卸载引擎并核验后，以正确 `lease_id/epoch` 显式整组释放 → GPU 0；同域未确认租约期间新 acquire（含同组重试）立即 400、不入队。
 
 ## 八、风险
 
