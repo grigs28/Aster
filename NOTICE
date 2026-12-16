@@ -1,10 +1,14 @@
 ImageHub
 
-2026-12-16  v0.39.82 独立单卡/多卡租约组（独立终审 Approved，待部署）：
+2026-12-16  v0.39.82 独立单卡/多卡租约组已部署 50/70/71：
 - 同域支持多个以 `(server_id,domain,group_id)` 标识的不可变租约组；单卡逐组申请/续期/释放，多卡仅同机整组原子申请/续期/释放，不跨机、不自动扩容、不缩容、不部分退租。
 - `group_id` 持久化并在重启恢复，旧行/缺省调用为 `default`；同组仅 gpus/workers/mem 完全相同幂等复用，形状变化原子 400。不同组独立等待，不再求并集。
 - 保留 `(server_id,gpu)` 互斥、epoch、drain/reserved、TTL→unknown 继续占卡与同域未确认时 acquire 400；共享 waiter 增加订阅生命周期和返回前 active/账本对象校验，防止超时退订与已释放租约误返回。
-- 管理员/节点 API 返回 group_id；release 携带任何 gpus 键原子 400。Task 1 文档、Task 2 核心、Task 3 HTTP 安全均经独立审查 Approved；主会话最近联合复测 161 passed、27 subtests。完整 pytest 967 passed、243 subtests、10 个既有失败（library_perf 2、tts_bff 2、tts_history 6），失败集合未增加；最终全差异修复经原 reviewer 复审 Approved，维护窗口部署待完成。
+- 管理员/节点 API 返回 group_id；release 携带任何 gpus 键原子 400。Task 1 文档、Task 2 核心、Task 3 HTTP 安全均经独立审查 Approved；主会话最近联合复测 161 passed、27 subtests。完整 pytest 967 passed、243 subtests、10 个既有失败（library_perf 2、tts_bff 2、tts_history 6），失败集合未增加；最终全差异修复经原 reviewer 复审 Approved。
+- 代码提交 `188f279`，最终文档/审查提交 `38326b2`、`2077d88`；三机 app.py SHA-256=`bfcf8795829de2a39210f49f5b0d08ee60cd1f80e66b07f48ef351cbf8e39616`，50 index.html=`fc2021329c79c6bd1b6f728c4c880163edb88636894bcfa3d90d80c5aa62a4af`；回滚备份 `*.bak-20261216-0.39.81-before-2077d88`。
+- 首次维护窗口因其它变更已将70 OCR/PA enabled=true、但70未安装对应服务而 fail-closed 于 missing_heartbeat；未部署并立即恢复。经用户确认，第二次窗口仅将70两域改回 disabled，revision=20，模型预配置及其它域不动；70/71 原 revision 19/11 中其它配置未被本任务改写。
+- 第二次窗口在禁用后及部署后 release 前均连续三次 active_forwards/active_leases/waiting=0；50→71→70 部署完成。生产 openGauss 只读确认 group_id TEXT NOT NULL DEFAULT 'default'，208 条现有记录均 released/default；未创建生产测试租约。
+- release 后双节点 drained=false、node_status=ok，active_forwards/active_leases/unresolved/waiting=0，九条域心跳 active/queue/oldest=0；OCR/PADDLEOCR health=200、serving/waiting=0，临时规则=0，公开 version=0.39.82/models=200。
 - 中心支持多组不等于外部 OCR/PADDLEOCR 控制器已自动多组运行；未传 group_id 的现有客户端仍为 default。本项不修改外部引擎、P2C、业务路由或真实模型用卡。
 2026-12-16  v0.39.81 标准 GPU 表模型启用与 Agent 身份防护已部署 50/70/71：
 - 六域标准表按 Agent 实际 GPU 全量出列；reserved 可见但禁用，伪造输入不进入内存或保存。OCR=`mineru`、PADDLEOCR=`vl/v6` 首列启用为模型行独立 enabled，缺省 false；域 enabled、模型 enabled、worker=0 与 GPU 预配置分离。

@@ -33,7 +33,7 @@
 | [GPU卡池业务位置与权限矩阵](GPU卡池业务位置与权限矩阵-2026-12-15.md) | **只读事实矩阵（0.39.65，已合并 main `65d2e22` 并部署 50/70/71（0.39.65））**：IMG/VID/TTS/ASR/OCR/PADDLEOCR 的入口/中心转发 vs 直连、任务/队列/历史/文件/音色存储位置、读取/下载/删除/轮询接口、当前 owner/管理员过滤、多机亲和风险；明确 TTS owner 缺口、ASR batch-delete 身份不一致、OCR/PADDLEOCR 无 Aster owner/任务库；记录 P0b 已完成/未完成清单与行为基线引用；不修改权限/存储，不代表完整 P0/P0b |
 | [中心租约修复实施计划](superpowers/plans/2026-12-13-center-lease-fixes.md) | 同域扩容、epoch 恢复与 drain 的 TDD 步骤；逐步审查、测试、push、部署与验收 |
 | [独立单卡/多卡租约组设计](superpowers/specs/2026-12-16-independent-lease-groups-design.md) | **0.39.82 现行设计**：同域多个不可变独立租约组；单卡独立申请/续期/释放，多卡仅同机整组原子申请/续期/释放；不跨机、不扩容、不缩容 |
-| [独立单卡/多卡租约组实施计划](superpowers/plans/2026-12-16-independent-lease-groups.md) | 0.39.82 已终审 Approved、待部署：现行文档纠偏、持久化 group_id、独立等待/释放、兼容默认组；完整 967 passed、243 subtests、10 个既有失败，未增加 |
+| [独立单卡/多卡租约组实施计划](superpowers/plans/2026-12-16-independent-lease-groups.md) | 0.39.82 已部署 50/70/71：现行文档纠偏、持久化 group_id、独立等待/释放、兼容默认组；终审 Approved，完整 967 passed、243 subtests、10 个既有失败，未增加 |
 | [P0b 租约历史清理计划](superpowers/plans/2026-12-15-gpu-pool-p0b-cleanup.md) | 0.39.69 已合并 main `7a66235` 并部署 50/70/71：只清理过期 released 历史行、保留每服务器最大 epoch；不改活动租约/展示语义 |
 | [OCR/PADDLEOCR GPU UI 实施计划](superpowers/plans/2026-12-16-ocr-gpu-ui.md) | 0.39.81 已部署 50/70/71：全量实际 GPU、reserved 可见禁用、模型行独立 enabled 与 Agent 身份防护；UI/中心/文档审查 Approved，完整 939 passed、223 subtests、10 个既有失败；实际引擎消费仍属后续接入 |
 | [配置下拉审核修复计划](superpowers/plans/2026-12-16-cluster-config-review-fixes.md) | k6 VID 域替换、按域/revision 生效状态、TTS 重试持久化、reserved_gpus/last_error UI 与文档纠偏；代码/安全/文档审查 Approved，完整 870 passed+10 既有失败；已部署 50/70/71 |

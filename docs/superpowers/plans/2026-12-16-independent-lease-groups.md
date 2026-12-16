@@ -88,7 +88,9 @@
 
 - [x] 主会话合并聚焦复测，顺序运行完整 pytest；逐项对比 0.39.81 的 10 个既有失败，不得隐藏新增失败。实测 967 passed、243 subtests、10 failed，失败仍为 library_perf 2、tts_bff 2、tts_history 6，集合未增加。
 - [x] 独立代码、安全、文档全差异终审；Critical/Important 必须 RED→GREEN 后复验。最终文档顺序修复提交 `38326b2`，原终审 reviewer 明确“0.39.82 Approved / Ready to deploy Yes”。
-- [ ] 更新 0.39.82 文档/NOTICE/README，提交并 push。
-- [ ] 维护窗口部署 50→71→70；验证公开 version/models、三机哈希、现有租约/配置与全域健康的只读状态、default 旧行兼容所需的迁移日志。独立单卡/多卡组的 acquire/release 在隔离测试中验收，生产不制造测试租约、不写测试数据。
-- [ ] 不加载无关模型、不修改外部控制器；release 后清理临时规则并同步三机文档。
-- [ ] 如实记录：中心多组能力、现有 default 调用兼容与外部控制器实际多组支持之间的边界。
+- [x] 更新 0.39.82 文档/NOTICE/README，提交并 push。
+- [x] 维护窗口部署 50→71→70；验证公开 version/models、三机哈希、现有租约/配置与全域健康的只读状态、default 旧行兼容所需的迁移日志。独立单卡/多卡组的 acquire/release 在隔离测试中验收，生产不制造测试租约、不写测试数据。
+- [x] 不加载无关模型、不修改外部控制器；release 后清理临时规则并同步三机文档。
+- [x] 如实记录：中心多组能力、现有 default 调用兼容与外部控制器实际多组支持之间的边界。
+
+部署结果：代码 `188f279`、最终审查 `38326b2`、push 基线 `2077d88`。第一次窗口因70未安装OCR/PA却被其它配置变更启用而中止并恢复；经用户明确选择，第二次窗口仅将70两域恢复 disabled（revision=20），保留模型预配置，随后三次空闲→50→71→70→三次空闲→release 完成。生产 group_id 字段与208条 released/default 历史通过只读 SQL 核验，未制造测试租约。恢复后公开 version=0.39.82、models=200，全域 active/queue/oldest=0，OCR/PA health=200，临时规则=0。三机 app.py 哈希一致；NOTICE 记录完整哈希和回滚备份。
