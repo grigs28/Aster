@@ -676,6 +676,75 @@ class ClusterLeaseGroupTests(_TempDBTestCase):
                          ("shared-grant", {1}))
         self.assertNotIn(waiter, imagehub._cluster_waiters)
 
+    def test_shared_waiter_second_subscriber_never_returns_released_lease(self):
+        """Round2：首个订阅者授予后立即释放时，第二订阅者不得返回已释放租约。
+
+        通过替换第二订阅者的 _cluster_cv.wait：释放条件锁并停在 Event 上，
+        由主线程在首个订阅者释放租约后才放行其重新抢锁返回，消除概率竞态。
+        """
+        holder = self._acquire("ai04", "IMG", [0], group_id="hold-r2")
+        a_entered = threading.Event()
+        b_entered = threading.Event()
+        allow_b = threading.Event()
+        real_wait = self._real_cluster_wait
+
+        def fake_wait(timeout=None):
+            name = threading.current_thread().name
+            if name == "round2-a":
+                a_entered.set()
+                return real_wait(timeout)
+            if name == "round2-b":
+                b_entered.set()
+                imagehub._cluster_cv.release()
+                allow_b.wait(timeout=5)
+                imagehub._cluster_cv.acquire()
+                return True
+            return real_wait(timeout)
+
+        ta = tb = None
+        outa = outb = {}
+        try:
+            with mock.patch.object(imagehub._cluster_cv, "wait",
+                                   side_effect=fake_wait):
+                ta, outa = self._start_acquire(
+                    "ai04", "IMG", [0], 1, 0, 0, 5, "round2-g",
+                    name="round2-a")
+                self.assertTrue(a_entered.wait(timeout=2))
+                tb, outb = self._start_acquire(
+                    "ai04", "IMG", [0], 1, 0, 0, 5, "round2-g",
+                    name="round2-b")
+                self.assertTrue(b_entered.wait(timeout=2))
+                # 释放原持有者：waiter 被授予，A 醒来，B 被停在 allow_b
+                self._release_lease(holder)
+                ta.join(timeout=3)
+                self.assertFalse(ta.is_alive())
+                self.assertNotIn("error", outa)
+                lease_a = outa["lease"]
+                self.assertEqual(lease_a["state"], "active")
+                self.assertEqual(lease_a["gpus"], {0})
+                epoch_before = copy.deepcopy(imagehub._cluster_epoch)
+                # 首个订阅者在 B 重新抢锁前释放该租约
+                self._release_lease(lease_a)
+                self.assertEqual(lease_a["state"], "released")
+                allow_b.set()
+                tb.join(timeout=3)
+                self.assertFalse(tb.is_alive())
+            self.assertEqual(imagehub._cluster_leases[lease_a["lease_id"]]
+                             ["state"], "released")
+            self.assertNotIn("lease", outb)
+            self.assertIsInstance(outb.get("error"), TimeoutError)
+            self.assertEqual(imagehub._cluster_epoch, epoch_before)
+            self.assertEqual(self._active_for_group(
+                "ai04", "IMG", "round2-g"), [])
+            self.assertFalse([
+                w for w in imagehub._cluster_waiters
+                if w.get("group_id") == "round2-g"])
+        finally:
+            allow_b.set()
+            for thread in (ta, tb):
+                if thread is not None and thread.is_alive():
+                    thread.join(timeout=3)
+
     def test_granted_waiter_still_in_queue_not_reused_after_release(self):
         """已授予但订阅者尚未移除的旧 waiter 不得被同组新 acquire 复用。"""
         old = self._acquire("ai04", "IMG", [0], group_id="gw")

@@ -8264,6 +8264,11 @@ def _cluster_acquire(server_id, domain, gpus, workers, mem, ttl_s, wait_s,
                 pass
         if lease is None:
             raise TimeoutError("等待 GPU 租约超时")
+        # 共享 waiter 的其它订阅者可能已先返回并释放该租约；必须在锁内
+        # 确认仍是当前 active 租约后才可返回，禁止返回 released/unknown 等。
+        if (lease.get("state") != "active"
+                or _cluster_leases.get(lease.get("lease_id")) is not lease):
+            raise TimeoutError("等待的 GPU 租约已释放或失效")
         return lease
 
 
