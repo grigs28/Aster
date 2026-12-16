@@ -254,6 +254,79 @@ class ClusterConfigCenterTests(unittest.TestCase):
                     self.assertEqual(r.status_code, 400, r.text)
                     self.assertEqual(imagehub._settings["servers"][0], original)
 
+    def test_identity_gpu_config_rejects_incoming_configs_for_all_domains(self):
+        srv = imagehub._settings["servers"][0]
+        srv["gpus_cached"] = [0, 1]
+        srv["config_revision"] = 4
+        original = copy.deepcopy(srv)
+        online = {"online": True,
+                  "gpus": [{"index": 0}, {"index": 1}]}
+        cases = (
+            ("IMG", {"models": {"qwen": {"gpus": [1], "workers": 1}}}),
+            ("VID", {"models": {"h3v": {"gpus": [1], "workers": 1}}}),
+            ("TTS", {"tts_gpu_workers": {"1": 1}}),
+            ("ASR", {"models": {"paraformer-zh": {
+                "gpus": [1], "workers": 1}}}),
+            ("OCR", {"gpus": [1]}),
+            ("PADDLEOCR", {"gpus": [1]}),
+        )
+        for domain, config in cases:
+            with self.subTest(domain=domain):
+                imagehub._settings["servers"][0] = copy.deepcopy(original)
+                with mock.patch.object(imagehub, "_agent_status_get",
+                                       return_value=online):
+                    r = self._patch("srv-a", {
+                        "address": "192.168.0.100",
+                        "domains": {domain: config}})
+                self.assertEqual(r.status_code, 400, r.text)
+                self.assertEqual(imagehub._settings["servers"][0], original)
+
+    def test_identity_gpu_config_rejects_persisted_config_without_domains(self):
+        srv = imagehub._settings["servers"][0]
+        srv["domains"] = {"OCR": {"enabled": True, "gpus": [1]}}
+        srv["config_revision"] = 4
+        original = copy.deepcopy(srv)
+        online = {"online": True,
+                  "gpus": [{"index": 0}, {"index": 1}]}
+        with mock.patch.object(imagehub, "_agent_status_get",
+                               return_value=online):
+            r = self._patch("srv-a", {
+                "label": " renamed ", "address": "192.168.0.100"})
+        self.assertEqual(r.status_code, 400, r.text)
+        self.assertEqual(imagehub._settings["servers"][0], original)
+
+    def test_identity_gpu_config_rejects_agent_port_change_atomically(self):
+        srv = imagehub._settings["servers"][0]
+        srv["config_revision"] = 4
+        original = copy.deepcopy(srv)
+        online = {"online": True,
+                  "gpus": [{"index": 0}, {"index": 1}]}
+        with mock.patch.object(imagehub, "_agent_status_get",
+                               return_value=online):
+            r = self._patch("srv-a", {
+                "agent_port": 5599, "domains": {"OCR": {"gpus": [1]}}})
+        self.assertEqual(r.status_code, 400, r.text)
+        self.assertEqual(imagehub._settings["servers"][0], original)
+
+    def test_identity_gpu_config_allows_clean_server_identity_changes(self):
+        srv = imagehub._settings["servers"][0]
+        srv["domains"] = {}
+        original = copy.deepcopy(srv)
+        changes = (("address", {"address": "192.168.0.100"}),
+                   ("id", {"id": "srv-clean-renamed"}),
+                   ("agent_port", {"agent_port": 5599}),
+                   ("enabled", {"enabled": False}))
+        for change, fields in changes:
+            with self.subTest(change=change):
+                imagehub._settings["servers"][0] = copy.deepcopy(original)
+                r = self._patch("srv-a", dict(fields))
+                self.assertEqual(r.status_code, 200, r.text)
+                saved = imagehub._settings["servers"][0]
+                for key, value in fields.items():
+                    self.assertEqual(saved[key], value)
+                self.assertEqual(saved["domains"], {})
+                self.assertEqual(saved["config_revision"], 0)
+
     def test_ocr_paddleocr_gpu_online_identity_changes_rejected_atomically(self):
         srv = imagehub._settings["servers"][0]
         srv["gpus_cached"] = [0, 1]

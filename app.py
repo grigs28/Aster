@@ -65,7 +65,7 @@ except ImportError:
     # 中心 50 不部署节点 TTS 包；节点缺失该能力时停止路径必须失败关闭。
     safe_kill = None
 
-APP_VERSION = "0.39.79"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.39.80"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-15"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -6448,6 +6448,18 @@ def _clean_cluster_domain_gpus(domain, raw, allowed_gpus):
     return [gpu]
 
 
+def _cluster_domains_have_gpu_config(domains):
+    if not isinstance(domains, dict):
+        return False
+    for domain, config in domains.items():
+        if domain not in _DOMAINS or not isinstance(config, dict):
+            continue
+        if ("gpus" in config or config.get("models")
+                or config.get("tts_gpu_workers")):
+            return True
+    return False
+
+
 def _cluster_config_payload(s):
     """只输出 managed 域配置；TTS 非受管标记用于取消节点旧重试。"""
     sid = str((s or {}).get("id") or "")
@@ -7120,11 +7132,17 @@ def api_server_patch(sid: str, req: dict, request: Request):
         # 身份变化或禁用后，旧 GPU 缓存必须在域配置校验前失效
         identity_changed = (new.get("address") != s.get("address")
                             or not new.get("enabled", True)
-                            or new.get("id") != sid)
+                            or new.get("id") != sid
+                            or _agent_port(new) != _agent_port(s))
         if identity_changed:
             new.pop("gpus_cached", None)
             new.pop("gpus_cached_at", None)
             new.pop("managed_gpus_cached", None)
+        if identity_changed and (
+                _cluster_domains_have_gpu_config(new.get("domains"))
+                or _cluster_domains_have_gpu_config(req.get("domains"))):
+            raise HTTPException(
+                400, "服务器身份已变化，请先清空域 GPU/模型配置并等待节点重新上报")
         if isinstance(req.get("domains"), dict):
             d = dict(new.get("domains") or {})
             changed = False
@@ -7157,9 +7175,6 @@ def api_server_patch(sid: str, req: dict, request: Request):
                         changed = True
                 if k in ("OCR", "PADDLEOCR"):
                     if "gpus" in v:
-                        if identity_changed:
-                            raise HTTPException(
-                                400, "服务器身份已变化，请先保存并等待节点重新上报 GPU")
                         cleaned = _clean_cluster_domain_gpus(
                             k, v.get("gpus"), _server_managed_gpus(new))
                         if cur.get("gpus") != cleaned:

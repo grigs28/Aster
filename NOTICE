@@ -1,5 +1,9 @@
 ImageHub
 
+2026-12-16  v0.39.80 开发中：OCR/PADDLEOCR 标准化模型表与统一身份防护：
+- 根据用户复核取消特殊下拉，返工为 MinerU、VL、v6 的标准模型/GPU 表；支持多卡服务器，不把中心保存冒充引擎已换卡。
+- 六域统一身份变化防护：identity_changed 包含 agent_port；身份变化时，持久化或传入的 gpus、非空 models、非空 tts_gpu_workers 均在所有域校验与旧 Agent 状态读取前 400，原对象不变；清洁服务器可正常修改身份。
+- 身份防护新增 RED 6 failed→GREEN 4 passed，整文件 46 passed、48 subtests，独立审查 Approved。标准化 UI/模型保存仍在进行，未部署。
 2026-12-16  v0.39.79 OCR/PADDLEOCR 保存安全加固（已 Approved，待部署）：
 - 身份变化缓存失效前移到 domains 校验前；同 PATCH 修改地址、ID 或 enabled=false 且携带 OCR/PADDLEOCR gpus 时明确 400，要求先保存身份并等待重新上报，在线旧状态也不得绕过。
 - 身份不变时仍按当前副本的实际 GPU/reserved 校验；非法组合不写原对象。在线/离线、地址/ID/禁用、两域均有原子性回归。
