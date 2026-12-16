@@ -1,0 +1,318 @@
+"""0.39.83 Task 2：统一模型 enabled 与有效不可变组形状的纯函数测试。
+
+覆盖：
+- IMG 旧 domain.model_enabled 读取、OCR/PA 行 enabled 缺省 false、
+  TTS/ASR 旧行按正 worker 迁移；域/模型禁用、worker=0、未配置模型不自动启用；
+- cards=1 每张正 worker 卡独立单组；cards=N 从同机可用配置卡选 N 张；
+  cards 来自模型配置而非服务器 GPU 数，缺 N 卡不授予半组；
+- 相同成员卡生成稳定合法 group_id，不同域/模型/卡集不冲突；
+- workers_map 与 capacity 不被压成固定 1，多卡组容量不简单翻倍。
+"""
+import copy
+import re
+import unittest
+
+import placement
+
+
+GROUP_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+def _server(domains=None, enabled=True, drain=False, sid="srv-a"):
+    return {"id": sid, "enabled": enabled, "drain": drain,
+            "domains": domains or {}}
+
+
+def _domain(models=None, enabled=True, **extra):
+    d = {"enabled": enabled, "models": models or {}}
+    d.update(extra)
+    return d
+
+
+class EffectiveModelsTests(unittest.TestCase):
+    def test_img_legacy_model_enabled_read_and_unconfigured_not_enabled(self):
+        models = {
+            "qwen": {"gpus": [0, 1], "workers": 1, "cards": 2,
+                     "concurrency": 1},
+            "zimage": {"gpus": [2], "workers": 1, "cards": 1,
+                       "concurrency": 1},
+        }
+        srv = _server({"IMG": _domain(
+            models, model_enabled={"qwen": False, "moss": True})})
+        eff = {m["model"]: m for m in placement.effective_models(srv, "IMG")}
+        self.assertEqual(set(eff), {"qwen", "zimage"})
+        self.assertIs(eff["qwen"]["enabled"], False)
+        # 未配置的 moss 即使 model_enabled=True 也不得出现/自动启用
+        self.assertNotIn("moss", eff)
+        # 旧 IMG 配置行缺 enabled 且 model_enabled 未提及：保留旧语义启用
+        self.assertIs(eff["zimage"]["enabled"], True)
+
+    def test_img_explicit_row_enabled_overrides_legacy_map(self):
+        srv = _server({"IMG": _domain({
+            "qwen": {"enabled": True, "gpus": [0], "workers": 1},
+            "zimage": {"enabled": False, "gpus": [1], "workers": 1}},
+            model_enabled={"qwen": False, "zimage": True})})
+        eff = {m["model"]: m
+               for m in placement.effective_models(srv, "IMG")}
+        self.assertIs(eff["qwen"]["enabled"], True)
+        self.assertIs(eff["zimage"]["enabled"], False)
+
+    def test_ocr_paddleocr_row_enabled_defaults_false(self):
+        srv = _server({
+            "OCR": _domain({
+                "mineru": {"gpus": [0], "workers": 1, "cards": 1,
+                           "concurrency": 1}}),
+            "PADDLEOCR": _domain({
+                "vl": {"enabled": True, "gpus": [1], "workers": 2,
+                       "cards": 1, "concurrency": 2},
+                "v6": {"gpus": [2], "workers": 1, "cards": 1,
+                       "concurrency": 1}}),
+        })
+        ocr = {m["model"]: m for m in placement.effective_models(srv, "OCR")}
+        pa = {m["model"]: m
+              for m in placement.effective_models(srv, "PADDLEOCR")}
+        self.assertIs(ocr["mineru"]["enabled"], False)
+        self.assertIs(pa["vl"]["enabled"], True)
+        self.assertIs(pa["v6"]["enabled"], False)
+
+    def test_tts_asr_legacy_rows_migrate_by_positive_worker(self):
+        srv = _server({
+            "TTS": _domain({
+                "qwen3-tts": {"gpus": [0], "workers": 1, "cards": 1,
+                              "concurrency": 1},
+                "cosyvoice3": {"gpus": [], "workers": 0, "cards": 1,
+                               "concurrency": 0},
+                "indextts2": {"gpus": [1], "workers": 0, "cards": 1,
+                              "concurrency": 0,
+                              "workers_map": {"1": 0}},
+                "moss-vg": {"enabled": False, "gpus": [1], "workers": 2,
+                            "cards": 1, "concurrency": 2},
+            }),
+            "ASR": _domain({
+                "paraformer-zh": {"gpus": [0], "workers": 2,
+                                  "card": 1, "cards": 1,
+                                  "concurrency": 2},
+                "sensevoice-small": {"gpus": [1], "workers": 1,
+                                     "cards": 1, "concurrency": 1,
+                                     "workers_map": {"1": 3}},
+                "whisper-large-v3-turbo": {"gpus": [], "workers": 0,
+                                           "cards": 1, "concurrency": 0},
+            }),
+        })
+        tts = {m["model"]: m for m in placement.effective_models(srv, "TTS")}
+        asr = {m["model"]: m for m in placement.effective_models(srv, "ASR")}
+        self.assertIs(tts["qwen3-tts"]["enabled"], True)
+        self.assertIs(tts["cosyvoice3"]["enabled"], False)
+        self.assertIs(tts["indextts2"]["enabled"], False)
+        self.assertIs(tts["moss-vg"]["enabled"], False)
+        self.assertIs(asr["paraformer-zh"]["enabled"], True)
+        self.assertIs(asr["sensevoice-small"]["enabled"], True)
+        self.assertIs(asr["whisper-large-v3-turbo"]["enabled"], False)
+
+    def test_enabled_worker_zero_and_domain_model_disable_are_separate(self):
+        srv = _server({
+            "IMG": _domain({
+                "qwen": {"enabled": True, "gpus": [0], "workers": 0,
+                         "cards": 1, "concurrency": 0},
+                "zimage": {"enabled": False, "gpus": [1], "workers": 1,
+                           "cards": 1, "concurrency": 1},
+            }, enabled=False),
+        })
+        eff = {m["model"]: m
+               for m in placement.effective_models(srv, "IMG")}
+        # 模型 enabled 与域 enabled / worker=0 分离
+        self.assertIs(eff["qwen"]["enabled"], True)
+        self.assertIs(eff["zimage"]["enabled"], False)
+        # 域禁用：即便模型 enabled 也没有候选组
+        self.assertEqual(
+            placement.group_candidates(srv, "IMG", "qwen", [0, 1]), [])
+        # 模型禁用：有空闲卡也不给组
+        self.assertEqual(
+            placement.group_candidates(srv, "IMG", "zimage", [0, 1]), [])
+        # 模型启用但 worker=0：有卡也不给组
+        srv["domains"]["IMG"]["enabled"] = True
+        self.assertEqual(
+            placement.group_candidates(srv, "IMG", "qwen", [0, 1]), [])
+
+    def test_unconfigured_model_and_disabled_server_have_no_groups(self):
+        srv = _server({"IMG": _domain({
+            "qwen": {"enabled": True, "gpus": [0], "workers": 1,
+                     "cards": 1, "concurrency": 1}})})
+        self.assertEqual(placement.effective_models(srv, "TTS"), [])
+        self.assertEqual(
+            placement.group_candidates(srv, "IMG", "zimage", [0]), [])
+        self.assertEqual(
+            placement.group_candidates(_server(srv["domains"], enabled=False),
+                                       "IMG", "qwen", [0]), [])
+        self.assertEqual(
+            placement.group_candidates(_server(srv["domains"], drain=True),
+                                       "IMG", "qwen", [0]), [])
+
+
+class GroupShapeTests(unittest.TestCase):
+    def _model_server(self, model_cfg, domain="IMG", model="qwen",
+                      gpus_cached=None):
+        srv = _server({domain: _domain({model: model_cfg})})
+        srv["gpus_cached"] = list(gpus_cached or [])
+        srv["reserved_gpus"] = []
+        return srv
+
+    def test_cards_one_creates_one_group_per_positive_worker_gpu(self):
+        cfg = {"enabled": True, "gpus": [0, 1, 2], "workers": 1,
+               "workers_map": {"0": 3, "1": 2, "2": 1}, "cards": 1,
+               "concurrency": 6}
+        srv = self._model_server(cfg)
+        groups = placement.group_candidates(srv, "IMG", "qwen", [0, 1, 2])
+        self.assertEqual([g["gpus"] for g in groups], [[0], [1], [2]])
+        self.assertEqual([g["workers"] for g in groups], [3, 2, 1])
+        self.assertEqual([g["capacity"] for g in groups], [3, 2, 1])
+        self.assertTrue(all(g["cards"] == 1 for g in groups))
+        self.assertTrue(all(isinstance(g["mem"], int) for g in groups))
+        for group in groups:
+            self.assertEqual(
+                set(group),
+                {"group_id", "gpus", "workers", "cards", "mem", "capacity"})
+            self.assertRegex(group["group_id"], GROUP_ID_RE)
+
+    def test_free_gpus_and_zero_worker_cards_are_excluded(self):
+        cfg = {"enabled": True, "gpus": [0, 1, 2], "workers": 2,
+               "workers_map": {"0": 0, "1": 2, "2": 4}, "cards": 1,
+               "concurrency": 6}
+        srv = self._model_server(cfg)
+        groups = placement.group_candidates(srv, "IMG", "qwen", [1, 2])
+        self.assertEqual([g["gpus"] for g in groups], [[1], [2]])
+        self.assertEqual([g["workers"] for g in groups], [2, 4])
+        self.assertEqual([g["capacity"] for g in groups], [2, 4])
+        # 全部卡都有配置但 worker=0：不给组
+        zero = dict(cfg, workers=0, workers_map={"0": 0, "1": 0, "2": 0})
+        self.assertEqual(
+            placement.group_candidates(
+                self._model_server(zero), "IMG", "qwen", [0, 1, 2]), [])
+
+    def test_cards_n_selects_n_free_configured_cards_no_half_group(self):
+        cfg = {"enabled": True, "gpus": [0, 1, 2], "workers": 1,
+               "workers_map": {"0": 3, "1": 2, "2": 1}, "cards": 2,
+               "concurrency": 2}
+        srv = self._model_server(cfg)
+        groups = placement.group_candidates(srv, "IMG", "qwen", [0, 1, 2])
+        self.assertEqual(
+            [g["gpus"] for g in groups], [[0, 1], [0, 2], [1, 2]])
+        for group in groups:
+            self.assertEqual(group["cards"], 2)
+            self.assertEqual(group["capacity"], 2)
+        by = {tuple(g["gpus"]): g for g in groups}
+        self.assertEqual(by[(0, 1)]["workers"], 5)
+        self.assertEqual(by[(0, 2)]["workers"], 4)
+        self.assertEqual(by[(1, 2)]["workers"], 3)
+        # 任意满足 N 的同机空闲组合可用，而非固定静态分组
+        only = placement.group_candidates(srv, "IMG", "qwen", [0, 2])
+        self.assertEqual([g["gpus"] for g in only], [[0, 2]])
+        # 缺一张卡不得授予半组、不得缩容为单卡
+        self.assertEqual(
+            placement.group_candidates(srv, "IMG", "qwen", [1]), [])
+        self.assertEqual(
+            placement.group_candidates(srv, "IMG", "qwen", []), [])
+        # 缺 N 张配置卡也无组
+        few = dict(cfg, gpus=[0], workers_map={"0": 3})
+        self.assertEqual(
+            placement.group_candidates(
+                self._model_server(few), "IMG", "qwen", [0, 1]), [])
+
+    def test_cards_not_equal_to_server_gpu_count(self):
+        cfg = {"enabled": True, "gpus": [0, 1], "workers": 1,
+               "workers_map": {"0": 2, "1": 2}, "cards": 2,
+               "concurrency": 1}
+        srv = self._model_server(cfg, gpus_cached=list(range(8)))
+        groups = placement.group_candidates(
+            srv, "IMG", "qwen", list(range(8)))
+        self.assertEqual([g["gpus"] for g in groups], [[0, 1]])
+        self.assertEqual(groups[0]["cards"], 2)
+        # 服务器 GPU 多也不得按服务器总数扩卡/拼卡
+        single = dict(cfg, cards=1, gpus=[0, 1],
+                      workers_map={"0": 2, "1": 2})
+        groups = placement.group_candidates(
+            self._model_server(single, gpus_cached=list(range(8))),
+            "IMG", "qwen", list(range(8)))
+        self.assertEqual(sorted(g["gpus"][0] for g in groups), [0, 1])
+        self.assertTrue(all(g["cards"] == 1 for g in groups))
+
+    def test_group_id_stable_valid_and_unique_across_domain_model_cards(self):
+        cfg = {"enabled": True, "gpus": [0, 1], "workers": 1,
+               "workers_map": {"0": 2, "1": 2}, "cards": 1,
+               "concurrency": 2}
+        srv = self._model_server(cfg)
+        first = placement.group_candidates(srv, "IMG", "qwen", [0, 1])
+        second = placement.group_candidates(srv, "IMG", "qwen", [1, 0])
+        self.assertEqual([g["group_id"] for g in first],
+                         [g["group_id"] for g in second])
+        # 配置形状变化但成员卡相同 -> group_id 稳定
+        cfg2 = dict(cfg, workers=3, workers_map={"0": 3, "1": 1},
+                    concurrency=4)
+        third = placement.group_candidates(
+            self._model_server(cfg2), "IMG", "qwen", [0, 1])
+        self.assertEqual([g["group_id"] for g in first],
+                         [g["group_id"] for g in third])
+        ids = {g["group_id"] for g in first}
+        # 不同域/模型/卡集不冲突
+        for domain in ("TTS", "OCR", "PADDLEOCR"):
+            gs = placement.group_candidates(
+                self._model_server(cfg, domain=domain), domain, "qwen",
+                [0, 1])
+            ids.update(g["group_id"] for g in gs)
+        gs_model = placement.group_candidates(
+            self._model_server(cfg, model="zimage"), "IMG", "zimage", [0, 1])
+        ids.update(g["group_id"] for g in gs_model)
+        self.assertEqual(len(ids), 2 + 3 * 2 + 2)
+        # 卡集不同也不冲突
+        cfg_pair = dict(cfg, cards=2)
+        pair = placement.group_candidates(
+            self._model_server(cfg_pair), "IMG", "qwen", [0, 1])
+        self.assertNotEqual(pair[0]["group_id"], first[0]["group_id"])
+        for gid in [g["group_id"] for g in pair]:
+            self.assertRegex(gid, GROUP_ID_RE)
+        # 超长名称也生成合法 1~64 位 id
+        long_model = "m" * 100
+        long_srv = self._model_server(cfg, model=long_model)
+        long_gs = placement.group_candidates(
+            long_srv, "IMG", long_model, [0])
+        self.assertEqual(len(long_gs), 1)
+        self.assertRegex(long_gs[0]["group_id"], GROUP_ID_RE)
+
+    def test_workers_map_and_capacity_not_flattened_to_one(self):
+        cfg = {"enabled": True, "gpus": [0], "workers": 2,
+               "workers_map": {"0": 5}, "cards": 1, "concurrency": 5}
+        srv = self._model_server(cfg)
+        g = placement.group_candidates(srv, "IMG", "qwen", [0])[0]
+        self.assertEqual(g["workers"], 5)
+        self.assertEqual(g["capacity"], 5)
+        # 多卡无显式 concurrency：按总 worker 配额 / 卡数，不翻倍
+        cfg2 = {"enabled": True, "gpus": [0, 1], "workers": 2,
+                "workers_map": {"0": 4, "1": 2}, "cards": 2,
+                "concurrency": 0}
+        g2 = placement.group_candidates(
+            self._model_server(cfg2), "IMG", "qwen", [0, 1])[0]
+        self.assertEqual(g2["workers"], 6)
+        self.assertEqual(g2["capacity"], 3)
+        # 显式并发配额按组生效
+        cfg3 = dict(cfg2, concurrency=2)
+        g3 = placement.group_candidates(
+            self._model_server(cfg3), "IMG", "qwen", [0, 1])[0]
+        self.assertEqual(g3["workers"], 6)
+        self.assertEqual(g3["capacity"], 2)
+
+    def test_mem_from_config_is_exposed_per_group(self):
+        cfg = {"enabled": True, "gpus": [0, 1], "workers": 2,
+               "workers_map": {"0": 2, "1": 2}, "cards": 1,
+               "concurrency": 2, "mem": 12000}
+        srv = self._model_server(cfg)
+        groups = placement.group_candidates(srv, "IMG", "qwen", [0, 1])
+        self.assertEqual([g["mem"] for g in groups], [12000, 12000])
+        # 原始配置对象不得被修改
+        before = copy.deepcopy(srv)
+        placement.effective_models(srv, "IMG")
+        placement.group_candidates(srv, "IMG", "qwen", [0, 1])
+        self.assertEqual(srv, before)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1331,6 +1331,51 @@ class ClusterConfigNodeTests(unittest.TestCase):
         self.assertEqual(imagehub._CLUSTER_CFG["revision"], 0)
 
 
+    def test_apply_standard_enabled_rows_to_local_settings(self):
+        """Task 2：中心下发标准 enabled 字段在节点校验/应用中的落盘与兼容。"""
+        d = _snap(2, domains={
+            "IMG": {"enabled": True, "models": {
+                "qwen": {"enabled": False, "gpus": [0], "workers": 1},
+                "zimage": {"enabled": True, "gpus": [0], "workers": 1}}},
+            "TTS": {"enabled": True, "tts_gpu_workers": {"0": 1},
+                    "models": {
+                        "cosyvoice3": {"enabled": False, "gpus": [0],
+                                       "workers": 2},
+                        "qwen3-tts": {"enabled": True, "gpus": [0],
+                                      "workers": 1}}},
+            "ASR": {"enabled": True, "models": {
+                "paraformer-zh": {"enabled": False, "gpus": [0],
+                                  "workers": 1}}},
+        })
+        with mock.patch.object(imagehub, "_apply_tts_worker_specs"), \
+                mock.patch.object(imagehub, "_tts_config_busy",
+                                  return_value=False):
+            self.assertEqual(imagehub._cluster_cfg_apply(d), "applied")
+        self.assertIs(imagehub._settings["img_models"]["qwen"]["enabled"],
+                      False)
+        self.assertIs(imagehub._settings["img_models"]["zimage"]["enabled"],
+                      True)
+        self.assertFalse(imagehub._model_enabled("qwen"))
+        self.assertTrue(imagehub._model_enabled("zimage"))
+        self.assertIs(
+            imagehub._settings["tts_models"]["cosyvoice3"]["enabled"], False)
+        self.assertEqual(
+            imagehub._settings["tts_models"]["cosyvoice3"]["gpus"], [0])
+        self.assertIs(
+            imagehub._settings["tts_models"]["qwen3-tts"]["enabled"], True)
+        self.assertFalse(imagehub._tts_model_enabled("cosyvoice3"))
+        self.assertTrue(imagehub._tts_model_enabled("qwen3-tts"))
+        self.assertIs(
+            imagehub._settings["asr_models"]["paraformer-zh"]["enabled"],
+            False)
+        # 旧快照缺 enabled 仍兼容读取
+        old = _snap(3, domains={"IMG": {"enabled": True, "models": {
+            "qwen": {"gpus": [0], "workers": 1}}}})
+        with mock.patch.object(imagehub, "_save_settings", return_value=True):
+            self.assertEqual(imagehub._cluster_cfg_apply(old), "applied")
+        self.assertNotIn("enabled", imagehub._settings["img_models"]["qwen"])
+
+
 class RefreshTests(unittest.TestCase):
     def setUp(self):
         self._old_cfg = dict(imagehub._CLUSTER_CFG)

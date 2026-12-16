@@ -93,7 +93,8 @@ const sandbox = {
   SRV_DRW: null,
   SRV_DOMAINS: ['IMG', 'VID', 'TTS', 'ASR', 'OCR', 'PADDLEOCR'],
   SRV_MODELS: {
-    IMG: ['qwen'], VID: [], TTS: ['qwen3-tts'], ASR: [],
+    IMG: ['qwen'], VID: ['h3v'],
+    TTS: ['qwen3-tts', 'cosyvoice3'], ASR: ['paraformer-zh', 'sensevoice-small'],
     OCR: ['mineru'], PADDLEOCR: ['vl', 'v6'],
   },
   SRV_FALLBACK_KEY: {IMG: 'img_fallback', TTS: 'tts_fallback', ASR: 'asr_fallback'},
@@ -915,6 +916,125 @@ class ClusterConfigOcrUITests(unittest.TestCase):
         self.assertNotIn("models", result["after"])
         self.assertFalse(result["dirty"])
         self.assertFalse(result["managedDirty"])
+
+    def test_standard_first_column_enabled_all_domains_and_preserves_gpu_config(self):
+        server = {
+            "id": "srv-all", "label": "全部域", "online": True,
+            "gpus": [{"index": g} for g in range(4)], "reserved_gpus": [],
+            "domains": {
+                "IMG": {"enabled": True, "managed": True, "models": {
+                    "qwen": {"gpus": [0], "workers": 1, "cards": 1,
+                             "concurrency": 1}}},
+                "VID": {"enabled": True, "managed": True, "models": {
+                    "h3v": {"gpus": [1], "workers": 1, "cards": 1,
+                            "concurrency": 1}}},
+                "TTS": {"enabled": True, "managed": True,
+                        "tts_gpu_workers": {"2": 1}, "models": {
+                    "qwen3-tts": {"gpus": [2], "workers": 1, "cards": 1,
+                                  "concurrency": 1},
+                    "cosyvoice3": {"gpus": [1], "workers": 0, "cards": 1,
+                                   "concurrency": 0,
+                                   "workers_map": {"1": 0}}}},
+                "ASR": {"enabled": True, "managed": True, "models": {
+                    "paraformer-zh": {"gpus": [3], "workers": 2,
+                                      "cards": 1, "concurrency": 2},
+                    "sensevoice-small": {"gpus": [1], "workers": 0,
+                                         "cards": 1, "concurrency": 0,
+                                         "workers_map": {"1": 0}}}},
+                "OCR": {"enabled": True, "managed": True, "models": {
+                    "mineru": {"enabled": True, "gpus": [0], "workers": 1,
+                               "cards": 1, "concurrency": 1}}},
+                "PADDLEOCR": {"enabled": True, "managed": True,
+                              "models": {}},
+            },
+        }
+        body = """
+  sandbox.srvDrawerOpen(%(server)s);
+  const imgHtml = calls.html.srvDrvPane;
+  sandbox.srvDrawerTab('VID');
+  const vidHtml = calls.html.srvDrvPane;
+  sandbox.srvDrawerTab('TTS');
+  const ttsHtml = calls.html.srvDrvPane;
+  sandbox.srvDrawerTab('ASR');
+  const asrHtml = calls.html.srvDrvPane;
+  sandbox.srvDrawerEnabled({dataset: {drven: 'IMG|qwen'}, checked: false});
+  sandbox.srvDrawerEnabled({dataset: {drven: 'VID|h3v'}, checked: false});
+  sandbox.srvDrawerEnabled({dataset: {drven: 'TTS|qwen3-tts'}, checked: false});
+  sandbox.srvDrawerEnabled({dataset: {drven: 'ASR|paraformer-zh'}, checked: false});
+  const saved = sandbox.srvDrawerBody();
+  calls.result = {imgHtml, vidHtml, ttsHtml, asrHtml,
+                  img: saved.domains.IMG, vid: saved.domains.VID,
+                  tts: saved.domains.TTS, asr: saved.domains.ASR};
+""" % {"server": json.dumps(server, ensure_ascii=False)}
+        out = self._run_functions(self.BODY_FUNCS, body)
+        result = out["result"]
+        img_row = self._row(result["imgHtml"], "IMG", "qwen")
+        self.assertIn("checked", self._model_enable_input(img_row, "IMG", "qwen"))
+        vid_row = self._row(result["vidHtml"], "VID", "h3v")
+        self.assertIn("checked", self._model_enable_input(vid_row, "VID", "h3v"))
+        tts_row = self._row(result["ttsHtml"], "TTS", "qwen3-tts")
+        self.assertIn("checked", self._model_enable_input(tts_row, "TTS", "qwen3-tts"))
+        tts_zero = self._row(result["ttsHtml"], "TTS", "cosyvoice3")
+        self.assertNotIn("checked",
+                         self._model_enable_input(tts_zero, "TTS", "cosyvoice3"))
+        asr_row = self._row(result["asrHtml"], "ASR", "paraformer-zh")
+        self.assertIn("checked",
+                      self._model_enable_input(asr_row, "ASR", "paraformer-zh"))
+        asr_zero = self._row(result["asrHtml"], "ASR", "sensevoice-small")
+        self.assertNotIn("checked",
+                         self._model_enable_input(asr_zero, "ASR", "sensevoice-small"))
+        self.assertIs(result["img"]["models"]["qwen"]["enabled"], False)
+        self.assertIn(0, result["img"]["models"]["qwen"]["gpus"])
+        self.assertIs(result["vid"]["models"]["h3v"]["enabled"], False)
+        self.assertEqual(result["vid"]["models"]["h3v"]["gpus"], [1])
+        self.assertIs(result["tts"]["models"]["qwen3-tts"]["enabled"], False)
+        self.assertEqual(result["tts"]["models"]["qwen3-tts"]["gpus"], [2])
+        self.assertEqual(result["tts"]["models"]["qwen3-tts"]["workers_map"],
+                         {"2": 1})
+        self.assertIs(result["asr"]["models"]["paraformer-zh"]["enabled"], False)
+        self.assertEqual(result["asr"]["models"]["paraformer-zh"]["gpus"], [3])
+
+    def test_unconfigured_models_not_auto_enabled_and_gpu_edit_keeps_disabled(self):
+        fresh = {
+            "id": "srv-fresh", "label": "全新", "online": True,
+            "gpus": [{"index": g} for g in range(2)], "reserved_gpus": [],
+            "domains": {k: {"enabled": True, "managed": True}
+                        for k in ("IMG", "VID", "TTS", "ASR", "OCR",
+                                  "PADDLEOCR")},
+        }
+        body = """
+  sandbox.srvDrawerOpen(%(server)s);
+  const imgHtml = calls.html.srvDrvPane;
+  sandbox.srvDrawerTab('VID');
+  const vidHtml = calls.html.srvDrvPane;
+  sandbox.srvDrawerTab('TTS');
+  const ttsHtml = calls.html.srvDrvPane;
+  sandbox.srvDrawerTab('IMG');
+  sandbox.srvDrawerGpuNum({dataset: {drvgpu: 'IMG|qwen|0'}, value: '1'});
+  sandbox.srvDrawerTab('VID');
+  sandbox.srvDrawerGpuNum({dataset: {drvgpu: 'VID|h3v|1'}, value: '1'});
+  sandbox.srvDrawerTab('TTS');
+  sandbox.srvDrawerGpuNum({dataset: {drvgpu: 'TTS|qwen3-tts|0'}, value: '1'});
+  const saved = sandbox.srvDrawerBody();
+  calls.result = {imgHtml, vidHtml, ttsHtml,
+                  img: saved.domains.IMG, vid: saved.domains.VID,
+                  tts: saved.domains.TTS};
+""" % {"server": json.dumps(fresh, ensure_ascii=False)}
+        out = self._run_functions(self.BODY_FUNCS, body)
+        result = out["result"]
+        for html, domain, model in (
+                (result["imgHtml"], "IMG", "qwen"),
+                (result["vidHtml"], "VID", "h3v"),
+                (result["ttsHtml"], "TTS", "qwen3-tts")):
+            row = self._row(html, domain, model)
+            self.assertNotIn(
+                "checked", self._model_enable_input(row, domain, model))
+        self.assertIs(result["img"]["models"]["qwen"]["enabled"], False)
+        self.assertIn(0, result["img"]["models"]["qwen"]["gpus"])
+        self.assertIs(result["vid"]["models"]["h3v"]["enabled"], False)
+        self.assertEqual(result["vid"]["models"]["h3v"]["gpus"], [1])
+        self.assertIs(result["tts"]["models"]["qwen3-tts"]["enabled"], False)
+        self.assertEqual(result["tts"]["models"]["qwen3-tts"]["gpus"], [0])
 
     def test_local_drawer_hint_stays_unchanged(self):
         server = self._server()
