@@ -87,7 +87,7 @@
 **Files:** `app.py` 版本、`README.md`、`NOTICE`、`docs/INDEX.md`、本计划与实施记录。
 
 - [x] 主会话合并聚焦复测，顺序运行完整 pytest；逐项对比 0.39.81 的 10 个既有失败，不得隐藏新增失败。实测 967 passed、243 subtests、10 failed，失败仍为 library_perf 2、tts_bff 2、tts_history 6，集合未增加。
-- [ ] 独立代码、安全、文档全差异终审；Critical/Important 必须 RED→GREEN 后复验。
+- [x] 独立代码、安全、文档全差异终审；Critical/Important 必须 RED→GREEN 后复验。最终文档顺序修复提交 `38326b2`，原终审 reviewer 明确“0.39.82 Approved / Ready to deploy Yes”。
 - [ ] 更新 0.39.82 文档/NOTICE/README，提交并 push。
 - [ ] 维护窗口部署 50→71→70；验证公开 version/models、三机哈希、现有租约/配置与全域健康的只读状态、default 旧行兼容所需的迁移日志。独立单卡/多卡组的 acquire/release 在隔离测试中验收，生产不制造测试租约、不写测试数据。
 - [ ] 不加载无关模型、不修改外部控制器；release 后清理临时规则并同步三机文档。

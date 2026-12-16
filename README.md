@@ -5,7 +5,7 @@
 
 ![version](https://img.shields.io/badge/version-0.39.82-blue)
 
-> 2026-12-16：0.39.82 独立单卡/多卡租约组正在验证，尚未部署。同域允许多个不可变组：单卡逐组申请/释放，多卡仅同机整组原子申请/释放，不再自动扩容或部分退租；现有客户端缺省使用 `default` 组。详见 `docs/superpowers/specs/2026-12-16-independent-lease-groups-design.md`。
+> 2026-12-16：0.39.82 独立单卡/多卡租约组已通过独立审查，待维护窗口部署。同域允许多个不可变组：单卡逐组申请/释放，多卡仅同机整组原子申请/释放，不再自动扩容或部分退租；现有客户端缺省使用 `default` 组。详见 `docs/superpowers/specs/2026-12-16-independent-lease-groups-design.md`。
 
 ## 访问入口（2026-12-11 起）
 
