@@ -128,6 +128,7 @@ CENTER_PLACEMENT_WAITING → CENTER_DISPATCHING → DOMAIN_OWNED
 - 一旦 adopt 或执行状态不明，组交由域生命周期管理，不按请求释放。
 - 正常释放仍须停止该组新放置、active/queue=0、卸载与显存核验后整组 release。
 - TTL 到期实际只转 unknown，卡继续占用；同域未确认租约时新 acquire/adopt 新组 fail-closed。
+- 中心放置的自动撤销/回收仅适用于 active 租约；unknown 只能经节点或管理员显式确认释放，重启后不得凭进程内 sent/adopted 标志自动释放或误回填。
 
 ## 7. 请求/响应流式与身份
 

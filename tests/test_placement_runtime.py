@@ -1510,7 +1510,7 @@ class _ManagerAsyncTests(unittest.IsolatedAsyncioTestCase):
                      or "lease" in line.lower()) for line in cm.output),
                 f"{mode} orphan 元数据缺失/异常未记录告警: {cm.output}")
 
-    async def test_red4_orphan_retry_beyond_five_and_unknown_release(self):
+    async def test_red4_orphan_retry_beyond_five_active_release(self):
         backend = _FakeLeaseBackend(reuse=False)
         backend.add("IMG", "qwen", server_id="srv-a", group_id="grp-a",
                     gpus=(0,), workers=1, cards=1, capacity=1)
@@ -1525,21 +1525,16 @@ class _ManagerAsyncTests(unittest.IsolatedAsyncioTestCase):
             return orig_acquire(cand, ttl)
 
         release_calls = {"n": 0}
-        lease_became_unknown = {"on": False}
         orig_release = backend.release_fn
 
-        def flaky_unknown_release(lid, epoch):
+        def flaky_active_release(lid, epoch):
             release_calls["n"] += 1
             if release_calls["n"] <= 6:
-                if not lease_became_unknown["on"]:
-                    with backend.lock:
-                        backend.leases[lid]["state"] = "unknown"
-                    lease_became_unknown["on"] = True
                 raise RuntimeError("release transient")
             return orig_release(lid, epoch)
 
         backend.acquire_fn = slow_acquire
-        backend.release_fn = flaky_unknown_release
+        backend.release_fn = flaky_active_release
         mgr = self._manager(backend, orphan_retry_delay_s=0.005)
         task = asyncio.create_task(
             mgr.place("IMG", "qwen", "user:a", wait_s=5.0))
@@ -1558,12 +1553,64 @@ class _ManagerAsyncTests(unittest.IsolatedAsyncioTestCase):
         released = [l for l in backend.leases.values()
                     if l["state"] == "released"]
         self.assertTrue(
-            released,
-            "orphan 重试仍受旧 5 次上限/active-only 限制，未释放 unknown")
+            released, "active 孤儿重试仍受旧 5 次上限截断，未回收")
         self.assertGreater(
             release_calls["n"], 5,
-            "orphan 重试次数仍被过短的 5 次上限截断")
+            "active 孤儿重试次数仍被过短的 5 次上限截断")
         self.assertEqual(mgr._orphan_releases, {})
+
+    async def test_red4_orphan_unknown_not_auto_released(self):
+        backend = _FakeLeaseBackend(reuse=False)
+        backend.add("IMG", "qwen", server_id="srv-a", group_id="grp-a",
+                    gpus=(0,), workers=1, cards=1, capacity=1)
+        started = threading.Event()
+        allow = threading.Event()
+        orig_acquire = backend.acquire_fn
+
+        def slow_acquire(cand, ttl):
+            if not started.is_set():
+                started.set()
+                allow.wait(2.0)
+            return orig_acquire(cand, ttl)
+
+        release_calls = {"n": 0}
+        orig_release = backend.release_fn
+
+        def flaky_to_unknown(lid, epoch):
+            release_calls["n"] += 1
+            with backend.lock:
+                backend.leases[lid]["state"] = "unknown"
+            raise RuntimeError("release connection lost")
+
+        backend.acquire_fn = slow_acquire
+        backend.release_fn = flaky_to_unknown
+        mgr = self._manager(backend, orphan_retry_delay_s=0.005)
+        task = asyncio.create_task(
+            mgr.place("IMG", "qwen", "user:a", wait_s=5.0))
+        await asyncio.sleep(0)
+        self.assertTrue(started.wait(2.0))
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        allow.set()
+        deadline = time.time() + 2.0
+        while time.time() < deadline:
+            with mgr._lock:
+                if not mgr._orphan_releases and release_calls["n"]:
+                    break
+            await asyncio.sleep(0.02)
+        lease = next(iter(backend.leases.values()))
+        self.assertEqual(
+            lease["state"], "unknown",
+            "placement 自动回收不得仅凭内存 sent/adopted 释放 unknown")
+        self.assertEqual(release_calls["n"], 1,
+                         "unknown 租约不应被自动重试释放")
+        # 既有显式释放路径仍可确认 unknown 整组释放
+        self.assertTrue(backend.release_fn is flaky_to_unknown)
+        with backend.lock:
+            lease["state"] = "unknown"
+        self.assertTrue(orig_release(lease["lease_id"], lease["epoch"]))
+        self.assertEqual(lease["state"], "released")
 
     async def test_red5_timeout_async_tombstone_flush_keeps_loop_ticking(self):
         backend = _FakeLeaseBackend()
@@ -1677,6 +1724,225 @@ class _ManagerAsyncTests(unittest.IsolatedAsyncioTestCase):
             await mgr.place("IMG", "qwen", "user:a",
                             request_id="req-r5-cancel",
                             attempt_id="att-r5-cancel", wait_s=0)
+
+    async def test_sec1_commit_tombstone_quota_429_releases_new_lease(self):
+        backend = _FakeLeaseBackend(reuse=False)
+        backend.add("IMG", "qwen", group_id="grp-a",
+                    gpus=(0,), workers=1, cards=1, capacity=1)
+
+        def quota_put(rec):
+            raise placement_runtime.PlacementQuotaExceeded(
+                "placement 防重放记录配额已满")
+
+        mgr = self._manager(backend, attempt_check_fn=lambda *a: None,
+                            attempt_put_fn=quota_put)
+        with self.assertRaises(
+                placement_runtime.PlacementQuotaExceeded) as ctx:
+            await mgr.place("IMG", "qwen", "user:a",
+                            request_id="req-q-commit",
+                            attempt_id="att-q-commit", wait_s=0)
+        self.assertEqual(ctx.exception.status_code, 429)
+        self.assertEqual(
+            [l for l in backend.leases.values() if l["state"] == "active"],
+            [], "配额写失败不得残留新租约")
+        self.assertTrue(backend.releases, "配额 429 必须回收已授予的新组")
+        self.assertEqual(mgr.waiting_count(), 0)
+
+    async def test_sec2_timeout_flush_failure_maps_503_pending_rejects_key(self):
+        backend = _FakeLeaseBackend()
+        recorded = []
+        fail = {"on": True}
+
+        def flaky_put(rec):
+            if fail["on"]:
+                raise RuntimeError("attempt db down")
+            recorded.append((rec.get("request_id"), rec.get("attempt_id")))
+
+        mgr = self._manager(backend, attempt_put_fn=flaky_put)
+        with self.assertRaises(
+                placement_runtime.PlacementStorageError) as ctx:
+            await mgr.place("IMG", "qwen", "user:a",
+                            request_id="req-to-fail",
+                            attempt_id="att-to-fail", wait_s=0)
+        self.assertEqual(ctx.exception.status_code, 503)
+        key = ("user:a", "req-to-fail", "att-to-fail")
+        with mgr._lock:
+            self.assertIn(key, mgr._pending_tombstones)
+        # pending 期间同 key 明确拒绝复用
+        with self.assertRaises(placement_runtime.PlacementAttemptConflict):
+            await mgr.place("IMG", "qwen", "user:a",
+                            request_id="req-to-fail",
+                            attempt_id="att-to-fail", wait_s=0)
+        # 显式检查 _flush_tombstones_async 返回失败 key，不把失败当成功
+        failed = await mgr._flush_tombstones_async()
+        self.assertIn(key, failed)
+        with mgr._lock:
+            self.assertIn(key, mgr._pending_tombstones)
+        # 存储恢复后 pending 重试成功
+        fail["on"] = False
+        self.assertEqual(await mgr._flush_tombstones_async(), set())
+        with mgr._lock:
+            self.assertNotIn(key, mgr._pending_tombstones)
+        self.assertIn(("req-to-fail", "att-to-fail"), recorded)
+
+    async def test_sec2_timeout_slow_storage_bounded_503_pending_retry(self):
+        backend = _FakeLeaseBackend()
+        release = threading.Event()
+        started = threading.Event()
+        recorded = []
+
+        def slow_put(rec):
+            started.set()
+            release.wait(2.0)
+            recorded.append((rec.get("request_id"), rec.get("attempt_id")))
+
+        mgr = self._manager(backend, attempt_put_fn=slow_put,
+                            tombstone_flush_timeout_s=0.15)
+        t0 = time.monotonic()
+        with self.assertRaises(
+                placement_runtime.PlacementStorageError) as ctx:
+            await mgr.place("IMG", "qwen", "user:a",
+                            request_id="req-to-slow",
+                            attempt_id="att-to-slow", wait_s=0)
+        elapsed = time.monotonic() - t0
+        self.assertEqual(ctx.exception.status_code, 503)
+        self.assertLess(elapsed, 1.0, "慢存储超时等待必须有界")
+        self.assertTrue(started.is_set())
+        key = ("user:a", "req-to-slow", "att-to-slow")
+        with mgr._lock:
+            self.assertIn(key, mgr._pending_tombstones)
+        with self.assertRaises(placement_runtime.PlacementAttemptConflict):
+            await mgr.place("IMG", "qwen", "user:a",
+                            request_id="req-to-slow",
+                            attempt_id="att-to-slow", wait_s=0)
+        release.set()
+        deadline = time.time() + 2.0
+        while time.time() < deadline:
+            with mgr._lock:
+                if key not in mgr._pending_tombstones:
+                    break
+            await asyncio.sleep(0.01)
+        with mgr._lock:
+            self.assertNotIn(key, mgr._pending_tombstones)
+        self.assertIn(("req-to-slow", "att-to-slow"), recorded)
+
+    async def test_sec2_stream_store_executor_closed_explicit_failure(self):
+        backend = _FakeLeaseBackend()
+        mgr = self._manager(backend, attempt_put_fn=lambda rec: None)
+        mgr._store_executor.shutdown(wait=False)
+        with self.assertRaises(placement_runtime.PlacementStorageError):
+            await mgr._flush_tombstones_async()
+        with self.assertRaises(
+                placement_runtime.PlacementStorageError) as ctx:
+            await mgr.place("IMG", "qwen", "user:a",
+                            request_id="req-closed",
+                            attempt_id="att-closed", wait_s=0)
+        self.assertEqual(ctx.exception.status_code, 503)
+        key = ("user:a", "req-closed", "att-closed")
+        with mgr._lock:
+            self.assertIn(key, mgr._pending_tombstones)
+        with self.assertRaises(placement_runtime.PlacementAttemptConflict):
+            await mgr.place("IMG", "qwen", "user:a",
+                            request_id="req-closed",
+                            attempt_id="att-closed", wait_s=0)
+
+    async def test_sec2_cancel_slow_pending_rejects_key_without_blocking_loop(self):
+        backend = _FakeLeaseBackend()
+        release = threading.Event()
+        started = threading.Event()
+        recorded = []
+
+        def slow_put(rec):
+            started.set()
+            release.wait(2.0)
+            recorded.append((rec.get("request_id"), rec.get("attempt_id")))
+
+        mgr = self._manager(backend, attempt_put_fn=slow_put,
+                            tombstone_flush_timeout_s=2.0)
+        task = asyncio.create_task(
+            mgr.place("IMG", "qwen", "user:a",
+                      request_id="req-cancel-slow",
+                      attempt_id="att-cancel-slow", wait_s=5.0))
+        await asyncio.sleep(0.03)
+        self.assertEqual(mgr.waiting_count(), 1)
+        t0 = time.monotonic()
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        cancel_elapsed = time.monotonic() - t0
+        self.assertLess(cancel_elapsed, 0.2,
+                        "取消路径不得同步等待慢存储")
+        self.assertTrue(started.wait(2.0))
+        key = ("user:a", "req-cancel-slow", "att-cancel-slow")
+        with mgr._lock:
+            self.assertIn(key, mgr._pending_tombstones)
+        # 后台写未完成期间，同 key 明确 409 拒绝（不留下静默重放窗口）
+        with self.assertRaises(placement_runtime.PlacementAttemptConflict):
+            await mgr.place("IMG", "qwen", "user:a",
+                            request_id="req-cancel-slow",
+                            attempt_id="att-cancel-slow", wait_s=0)
+        release.set()
+        deadline = time.time() + 2.0
+        while time.time() < deadline:
+            with mgr._lock:
+                if key not in mgr._pending_tombstones:
+                    break
+            await asyncio.sleep(0.01)
+        with mgr._lock:
+            self.assertNotIn(key, mgr._pending_tombstones)
+        self.assertIn(("req-cancel-slow", "att-cancel-slow"), recorded)
+
+    async def test_sec2_bounded_tombstone_queue_concurrent_timeouts(self):
+        backend = _FakeLeaseBackend()
+        release = threading.Event()
+        started = threading.Event()
+        recorded = []
+        rec_lock = threading.Lock()
+
+        def slow_put(rec):
+            started.set()
+            release.wait(2.0)
+            with rec_lock:
+                recorded.append(
+                    (rec.get("request_id"), rec.get("attempt_id")))
+
+        mgr = self._manager(
+            backend, attempt_put_fn=slow_put, tombstone_queue_limit=1,
+            tombstone_flush_timeout_s=0.15)
+        t0 = time.monotonic()
+        first = asyncio.create_task(
+            mgr.place("IMG", "qwen", "user:a",
+                      request_id="req-q1", attempt_id="att-q1", wait_s=0))
+        self.assertTrue(await asyncio.to_thread(started.wait, 2.0))
+        second = asyncio.create_task(
+            mgr.place("IMG", "qwen", "user:b",
+                      request_id="req-q2", attempt_id="att-q2", wait_s=0))
+        for t in (first, second):
+            with self.assertRaises(
+                    placement_runtime.PlacementStorageError) as ctx:
+                await t
+            self.assertEqual(ctx.exception.status_code, 503)
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 1.5,
+                        "有界队列满/慢存储时超时等待不得无界")
+        keys = {("user:a", "req-q1", "att-q1"),
+                ("user:b", "req-q2", "att-q2")}
+        with mgr._lock:
+            self.assertTrue(keys.issubset(set(mgr._pending_tombstones)))
+        release.set()
+        deadline = time.time() + 3.0
+        while time.time() < deadline:
+            with mgr._lock:
+                if not mgr._pending_tombstones:
+                    break
+            await asyncio.sleep(0.02)
+        with mgr._lock:
+            self.assertFalse(mgr._pending_tombstones)
+        with rec_lock:
+            self.assertEqual(
+                {rid for rid, _aid in recorded},
+                {"req-q1", "req-q2"})
+
 
 class _RuntimeAppTestCase(unittest.TestCase):
     PG_ENV = ("IMAGEHUB_PG_HOST", "IMAGEHUB_PG_PORT", "IMAGEHUB_PG_USER",
@@ -2692,18 +2958,286 @@ class _RuntimeAppHttpTests(_RuntimeAppTestCase):
                             request_id="req-r4-ab", attempt_id="att-r4-ab",
                             wait_s=0)
 
-    def test_red4_new_group_unknown_explicit_release_with_shape(self):
+    def test_red4_new_group_unknown_not_auto_released_explicit_ok(self):
         self._setup_model("OCR", "mineru", gpus=(0,), workers=1, cards=1)
         p = self._place("OCR", "mineru", owner="user:alice", wait_s=0)
         self.assertTrue(p["created_new_group"])
         # 模拟新组未 adopt/未发送但租约 TTL 到期转 unknown
         imagehub._cluster_leases[p["lease_id"]]["state"] = "unknown"
         mgr = imagehub._get_placement_manager()
-        # 从未 adopt/sent 的新组终态化：相同 lease/epoch/完整形状显式释放 unknown
+        # 未发送/未 adopt 的新组终态化也不得自动释放 unknown
         mgr.finish_placement(p["placement_id"])
         self.assertEqual(
-            imagehub._cluster_leases[p["lease_id"]]["state"], "released",
-            "从未 adopt/sent 的新组 unknown 被 active-only 永久占卡")
+            imagehub._cluster_leases[p["lease_id"]]["state"], "unknown",
+            "placement 自动回收不得依赖内存 sent/adopted 释放 unknown")
+        # 同域 unknown 阻断新放置/不误回填
+        with self.assertRaises(placement_runtime.PlacementTimeout):
+            self._place("OCR", "mineru", owner="user:bob", wait_s=0)
+        # 既有显式节点释放仍可确认 unknown（整组、正确 epoch）
+        r = self.client.post(
+            "/api/cluster/lease/release",
+            json={"lease_id": p["lease_id"], "domain": "OCR",
+                  "epoch": p["epoch"]},
+            headers={"X-Agent-Token": TOK_A})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(
+            imagehub._cluster_leases[p["lease_id"]]["state"], "released")
+
+    def test_sec1_tombstone_caps_per_owner_global_429_no_lease_restart(self):
+        self._setup_model("OCR", "mineru", gpus=(0,), workers=1, cards=1)
+        cap_env = {"per_owner": 2, "global": 3}
+        with mock.patch.object(
+                imagehub, "_CLUSTER_PLACEMENT_ATTEMPT_MAX_PER_OWNER",
+                cap_env["per_owner"]), mock.patch.object(
+                imagehub, "_CLUSTER_PLACEMENT_ATTEMPT_MAX_GLOBAL",
+                cap_env["global"]):
+            mgr = imagehub._get_placement_manager()
+            for i in range(2):
+                p = self._place(
+                    "OCR", "mineru", owner="user:alice",
+                    request_id=f"req-cap-a{i}",
+                    attempt_id=f"att-cap-a{i}", wait_s=0)
+                mgr.finish_placement(p["placement_id"])
+            conn = imagehub.db()
+            try:
+                n_rows = conn.execute(
+                    "SELECT COUNT(*) FROM cluster_placement_attempts"
+                ).fetchone()[0]
+            finally:
+                conn.close()
+            self.assertEqual(n_rows, 2)
+            leases_before = len(imagehub._cluster_leases)
+            with self.assertRaises(
+                    placement_runtime.PlacementQuotaExceeded) as ctx:
+                self._place("OCR", "mineru", owner="user:alice",
+                            request_id="req-cap-a2",
+                            attempt_id="att-cap-a2", wait_s=0)
+            self.assertEqual(ctx.exception.status_code, 429)
+            self.assertEqual(len(imagehub._cluster_leases), leases_before,
+                             "配额满不得产生新租约")
+            self.assertEqual(mgr.waiting_count(), 0)
+            conn = imagehub.db()
+            try:
+                self.assertEqual(conn.execute(
+                    "SELECT COUNT(*) FROM cluster_placement_attempts"
+                ).fetchone()[0], 2)
+            finally:
+                conn.close()
+            # owner 隔离：另一 owner 仍可用剩余全局额
+            p_b = self._place("OCR", "mineru", owner="user:bob",
+                              request_id="req-cap-b0",
+                              attempt_id="att-cap-b0", wait_s=0)
+            mgr.finish_placement(p_b["placement_id"])
+            # 全局上限满：新 owner 也 429 且不产生租约
+            leases_before = len(imagehub._cluster_leases)
+            with self.assertRaises(
+                    placement_runtime.PlacementQuotaExceeded) as ctx:
+                self._place("OCR", "mineru", owner="user:carol",
+                            request_id="req-cap-c0",
+                            attempt_id="att-cap-c0", wait_s=0)
+            self.assertEqual(ctx.exception.status_code, 429)
+            self.assertEqual(len(imagehub._cluster_leases), leases_before)
+            # 同 attempt 永不复用仍优先返回 409（仍有记录）
+            with self.assertRaises(
+                    placement_runtime.PlacementAttemptConflict):
+                self._place("OCR", "mineru", owner="user:alice",
+                            request_id="req-cap-a0",
+                            attempt_id="att-cap-a0", wait_s=0)
+            # 模拟中心重启：DB 配额记录保留，满额仍 429 且无新租约
+            imagehub._cluster_placement_reset_state()
+            leases_before = len(imagehub._cluster_leases)
+            with self.assertRaises(
+                    placement_runtime.PlacementQuotaExceeded):
+                self._place("OCR", "mineru", owner="user:alice",
+                            request_id="req-cap-a3",
+                            attempt_id="att-cap-a3", wait_s=0)
+            with self.assertRaises(
+                    placement_runtime.PlacementQuotaExceeded):
+                self._place("OCR", "mineru", owner="user:carol",
+                            request_id="req-cap-c1",
+                            attempt_id="att-cap-c1", wait_s=0)
+            self.assertEqual(len(imagehub._cluster_leases), leases_before)
+            with self.assertRaises(
+                    placement_runtime.PlacementAttemptConflict):
+                self._place("OCR", "mineru", owner="user:alice",
+                            request_id="req-cap-a0",
+                            attempt_id="att-cap-a0", wait_s=0)
+
+    def test_sec1_tombstone_expired_cleanup_frees_capacity_and_sweep(self):
+        self._setup_model("OCR", "mineru", gpus=(0,), workers=1, cards=1)
+        now = time.time()
+        with mock.patch.object(
+                imagehub, "_CLUSTER_PLACEMENT_ATTEMPT_MAX_PER_OWNER", 1), \
+                mock.patch.object(
+                    imagehub, "_CLUSTER_PLACEMENT_ATTEMPT_MAX_GLOBAL", 1):
+            p = self._place("OCR", "mineru", owner="user:alice",
+                            request_id="req-exp-old",
+                            attempt_id="att-exp-old", wait_s=0)
+            imagehub._get_placement_manager().finish_placement(
+                p["placement_id"])
+            # 老化记录为过期；现有 5s sweep 必须频繁清理过期 tombstone
+            conn = imagehub.db()
+            try:
+                conn.execute(
+                    "UPDATE cluster_placement_attempts SET updated=?, "
+                    "expires_at=? WHERE request_id=?",
+                    (now - 1000, now - 10, "req-exp-old"))
+                conn.commit()
+            finally:
+                conn.close()
+            imagehub._cluster_sweep_once(now)
+            conn = imagehub.db()
+            try:
+                left = conn.execute(
+                    "SELECT COUNT(*) FROM cluster_placement_attempts"
+                ).fetchone()[0]
+            finally:
+                conn.close()
+            self.assertEqual(left, 0, "过期 tombstone 未被频繁清理")
+            # 容量释放后同 owner 新 attempt 正常获得租约
+            p2 = self._place("OCR", "mineru", owner="user:alice",
+                             request_id="req-exp-new",
+                             attempt_id="att-exp-new", wait_s=0)
+            self.assertTrue(p2["created_new_group"])
+            imagehub._get_placement_manager().finish_placement(
+                p2["placement_id"])
+            # 未到期记录不得被清理，仍占配额
+            with self.assertRaises(
+                    placement_runtime.PlacementQuotaExceeded):
+                self._place("OCR", "mineru", owner="user:alice",
+                            request_id="req-exp-new2",
+                            attempt_id="att-exp-new2", wait_s=0)
+
+    def test_sec1_tombstone_put_hard_cap_update_existing_allowed(self):
+        now = time.time()
+        with mock.patch.object(
+                imagehub, "_CLUSTER_PLACEMENT_ATTEMPT_MAX_PER_OWNER", 2), \
+                mock.patch.object(
+                    imagehub, "_CLUSTER_PLACEMENT_ATTEMPT_MAX_GLOBAL", 3):
+            def rec(owner, rid, aid, state="CENTER_PLACEMENT_FINISHED"):
+                return {"owner": owner, "request_id": rid,
+                        "attempt_id": aid, "state": state,
+                        "placement_id": "plc_" + aid,
+                        "updated": now, "expires_at": now + 600}
+
+            imagehub._placement_attempt_put_sync(rec("user:a", "r1", "t1"))
+            imagehub._placement_attempt_put_sync(rec("user:a", "r2", "t2"))
+            with self.assertRaises(
+                    placement_runtime.PlacementQuotaExceeded):
+                imagehub._placement_attempt_put_sync(rec(
+                    "user:a", "r3", "t3"))
+            # 已存在 key 的状态更新不被配额阻断（正常 ABORTED 等）
+            imagehub._placement_attempt_put_sync(rec(
+                "user:a", "r1", "t1", "CENTER_PLACEMENT_ABORTED"))
+            imagehub._placement_attempt_put_sync(rec("user:b", "r1", "t1"))
+            with self.assertRaises(
+                    placement_runtime.PlacementQuotaExceeded):
+                imagehub._placement_attempt_put_sync(rec(
+                    "user:b", "r2", "t2"))
+            with self.assertRaises(
+                    placement_runtime.PlacementQuotaExceeded):
+                imagehub._placement_attempt_check_sync(
+                    "user:c", "r1", "t1", now)
+            conn = imagehub.db()
+            try:
+                rows = conn.execute(
+                    "SELECT owner,request_id,attempt_id,state "
+                    "FROM cluster_placement_attempts ORDER BY owner,"
+                    "request_id").fetchall()
+            finally:
+                conn.close()
+            self.assertEqual(len(rows), 3)
+            self.assertIn(("user:a", "r1", "t1",
+                           "CENTER_PLACEMENT_ABORTED"), rows)
+            self.assertIn(("user:a", "r2", "t2",
+                           "CENTER_PLACEMENT_FINISHED"), rows)
+            self.assertIn(("user:b", "r1", "t1",
+                           "CENTER_PLACEMENT_FINISHED"), rows)
+
+    def test_sec1_normal_aborted_new_attempt_unaffected_by_cap(self):
+        self._setup_model("OCR", "mineru", gpus=(0,), workers=1, cards=1)
+        with mock.patch.object(
+                imagehub, "_CLUSTER_PLACEMENT_ATTEMPT_MAX_PER_OWNER", 2), \
+                mock.patch.object(
+                    imagehub, "_CLUSTER_PLACEMENT_ATTEMPT_MAX_GLOBAL", 2):
+            p1 = self._place("OCR", "mineru", owner="user:alice",
+                             request_id="req-ab-cap",
+                             attempt_id="att-ab-cap1", wait_s=0)
+            mgr = imagehub._get_placement_manager()
+            r = mgr.reject_placement(p1["placement_id"], 429, {
+                "error": "not_admitted", "executed": False,
+                "placement_id": p1["placement_id"]})
+            self.assertTrue(r["retryable"])
+            # 正常 ABORTED 后同 request 新 attempt 不受配额逻辑破坏
+            p2 = self._place("OCR", "mineru", owner="user:alice",
+                             request_id="req-ab-cap",
+                             attempt_id="att-ab-cap2", wait_s=0)
+            self.assertEqual(p2["attempt_id"], "att-ab-cap2")
+            mgr.finish_placement(p2["placement_id"])
+            # 占用达到 per-owner=2 后新请求才 429（p2 已 FINISHED，同 request
+            # 新 attempt 按既有规则先 409；这里用新 request 验证配额 429）
+            with self.assertRaises(
+                    placement_runtime.PlacementQuotaExceeded):
+                self._place("OCR", "mineru", owner="user:alice",
+                            request_id="req-ab-cap-other",
+                            attempt_id="att-ab-cap3", wait_s=0)
+            # 同 attempt 永不复用规则保持
+            with self.assertRaises(
+                    placement_runtime.PlacementAttemptConflict):
+                self._place("OCR", "mineru", owner="user:alice",
+                            request_id="req-ab-cap",
+                            attempt_id="att-ab-cap1", wait_s=0)
+
+    def test_sec2_restart_unknown_held_no_backfill_active_orphan_ok(self):
+        self._setup_model("OCR", "mineru", gpus=(0,), workers=1, cards=1)
+        p = self._place("OCR", "mineru", owner="user:alice",
+                        request_id="req-sec2-unk", attempt_id="att-sec2-unk",
+                        wait_s=0)
+        self.assertTrue(p["created_new_group"])
+        # TTL 到期转 unknown（未 adopt/未发送，但重启后无法证明）
+        imagehub._cluster_leases[p["lease_id"]]["expires_at"] = (
+            time.time() - 5)
+        imagehub._cluster_sweep_once()
+        self.assertEqual(
+            imagehub._cluster_leases[p["lease_id"]]["state"], "unknown")
+        # 模拟中心进程重启：清空内存 placement runtime/管理器
+        imagehub._cluster_placement_reset_state()
+        imagehub._cluster_sweep_once()
+        deadline = time.time() + 0.5
+        while time.time() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(
+            imagehub._cluster_leases[p["lease_id"]]["state"], "unknown",
+            "重启后 unknown 组不得自动释放")
+        # 不误回填/不新建绕过 unknown 的同域组
+        with self.assertRaises(placement_runtime.PlacementTimeout):
+            self._place("OCR", "mineru", owner="user:bob",
+                        request_id="req-sec2-new", attempt_id="att-sec2-new",
+                        wait_s=0)
+        self.assertEqual(
+            [l for l in imagehub._cluster_leases.values()
+             if l["state"] == "active"], [])
+        self.assertEqual(imagehub._cluster_waiters, [])
+        # 显式管理员确认释放 unknown 后才恢复
+        r = self.client.post(
+            "/api/cluster/release",
+            json={"lease_id": p["lease_id"], "domain": "OCR",
+                  "epoch": p["epoch"]},
+            headers=self.admin_headers)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(
+            imagehub._cluster_leases[p["lease_id"]]["state"], "released")
+        # 正常 active 孤儿仍按原路径回收
+        p2 = self._place("OCR", "mineru", owner="user:bob",
+                         request_id="req-sec2-act", attempt_id="att-sec2-act",
+                         wait_s=0)
+        self.assertTrue(p2["created_new_group"])
+        self.assertEqual(
+            imagehub._cluster_leases[p2["lease_id"]]["state"], "active")
+        imagehub._get_placement_manager().finish_placement(
+            p2["placement_id"])
+        self.assertEqual(
+            imagehub._cluster_leases[p2["lease_id"]]["state"], "released")
 
     def _acquire_admin(self, body):
         r = self.client.post("/api/cluster/acquire", json=body,

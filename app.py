@@ -9807,13 +9807,23 @@ def _cluster_lease_history_cleanup_once(now=None):
 
 def _cluster_sweep_once(now=None):
     """执行一轮 TTL 与 waiter 对账；过期只转 unknown，不产生空闲卡。
-    同步触发中心放置 sweep/notify（有界工作线程执行），不依赖心跳/API。"""
+    同步触发中心放置 sweep/notify（有界工作线程执行），并按时（默认每小时，
+    挂在现有 5s sweep 上）清理过期防重放 tombstone，不依赖心跳/API。"""
+    global _cluster_placement_attempts_next_cleanup
     now = time.time() if now is None else float(now)
     with _cluster_cv:
         for l in list(_cluster_leases.values()):
             _cluster_expire_locked(l, now)
         _cluster_dispatch_waiters_locked()
     _cluster_placement_notify()
+    if now >= _cluster_placement_attempts_next_cleanup:
+        try:
+            _cluster_placement_attempts_cleanup_once(now)
+            _cluster_placement_attempts_next_cleanup = (
+                now + float(_CLUSTER_PLACEMENT_ATTEMPT_CLEANUP_INTERVAL_S))
+        except Exception:
+            logger.warning(
+                "cluster placement attempt cleanup failed", exc_info=True)
 
 
 def _cluster_sweep_loop():
@@ -10143,13 +10153,13 @@ def _placement_acquire_candidate(candidate, ttl_s):
 
 def _placement_release_lease(lease_id, epoch):
     """放置预分配撤销：manager 已复验新组从未 adopt/sent（或明确 not_admitted）
-    且无其它引用/adopt/pending、lease/epoch/完整形状一致；可释放 active 或
-    TTL 已转 unknown 的同组租约，避免从未 adopt/sent 的新组因 active-only
-    永久占卡。其它 unknown/过期组仍由显式节点/管理员 release 路径处理。"""
+    且无其它引用/adopt/pending、lease/epoch/完整形状一致；自动释放仅允许
+    active 租约。unknown 只能走既有显式节点/管理员确认释放路径，不得仅凭
+    进程内 sent/adopted 标志（进程重启后无法证明未发送）自动释放。"""
     with _cluster_cv:
         _cluster_ensure()
         l = _cluster_leases.get(str(lease_id or ""))
-        if not l or l.get("state") not in ("active", "unknown"):
+        if not l or l.get("state") != "active":
             return False
         ok = _cluster_release_locked(lease_id, epoch)
         if ok:
@@ -10252,6 +10262,83 @@ except (TypeError, ValueError):
     _CLUSTER_PLACEMENT_ATTEMPT_RETENTION_S = 604800.0
 
 
+def _bounded_env_int(name, default, minimum, maximum):
+    """有界数值配置：无效值回退 default，越界夹紧到 [minimum, maximum]。"""
+    raw = os.environ.get(name)
+    if raw is None:
+        return int(default)
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return int(default)
+    return max(int(minimum), min(int(maximum), value))
+
+
+def _bounded_config_int(value, default, minimum, maximum):
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        number = int(default)
+    return max(int(minimum), min(int(maximum), number))
+
+
+_CLUSTER_PLACEMENT_ATTEMPT_MAX_PER_OWNER_DEFAULT = 1024
+_CLUSTER_PLACEMENT_ATTEMPT_MAX_GLOBAL_DEFAULT = 100000
+_CLUSTER_PLACEMENT_ATTEMPT_MAX_PER_OWNER = _bounded_env_int(
+    "IMAGEHUB_PLACEMENT_ATTEMPT_MAX_PER_OWNER",
+    _CLUSTER_PLACEMENT_ATTEMPT_MAX_PER_OWNER_DEFAULT, 1, 100000)
+_CLUSTER_PLACEMENT_ATTEMPT_MAX_GLOBAL = _bounded_env_int(
+    "IMAGEHUB_PLACEMENT_ATTEMPT_MAX_GLOBAL",
+    _CLUSTER_PLACEMENT_ATTEMPT_MAX_GLOBAL_DEFAULT, 1, 1000000)
+_CLUSTER_PLACEMENT_ATTEMPT_CLEANUP_INTERVAL_S = _bounded_env_int(
+    "IMAGEHUB_PLACEMENT_ATTEMPT_CLEANUP_INTERVAL_S", 3600, 5, 86400)
+_cluster_placement_attempts_next_cleanup = 0.0
+
+
+def _placement_attempt_max_per_owner():
+    raw = os.environ.get("IMAGEHUB_PLACEMENT_ATTEMPT_MAX_PER_OWNER")
+    if raw is not None:
+        return _bounded_env_int(
+            "IMAGEHUB_PLACEMENT_ATTEMPT_MAX_PER_OWNER",
+            _CLUSTER_PLACEMENT_ATTEMPT_MAX_PER_OWNER, 1, 100000)
+    return _bounded_config_int(
+        _CLUSTER_PLACEMENT_ATTEMPT_MAX_PER_OWNER,
+        _CLUSTER_PLACEMENT_ATTEMPT_MAX_PER_OWNER_DEFAULT, 1, 100000)
+
+
+def _placement_attempt_max_global():
+    raw = os.environ.get("IMAGEHUB_PLACEMENT_ATTEMPT_MAX_GLOBAL")
+    if raw is not None:
+        return _bounded_env_int(
+            "IMAGEHUB_PLACEMENT_ATTEMPT_MAX_GLOBAL",
+            _CLUSTER_PLACEMENT_ATTEMPT_MAX_GLOBAL, 1, 1000000)
+    return _bounded_config_int(
+        _CLUSTER_PLACEMENT_ATTEMPT_MAX_GLOBAL,
+        _CLUSTER_PLACEMENT_ATTEMPT_MAX_GLOBAL_DEFAULT, 1, 1000000)
+
+
+def _placement_attempts_delete_expired_conn(conn, now):
+    """按保留期删除过期 tombstone（不删除未到期行；调用方持共享锁）。"""
+    now = float(now)
+    cutoff = now - _CLUSTER_PLACEMENT_ATTEMPT_RETENTION_S
+    cur = conn.execute(
+        "DELETE FROM cluster_placement_attempts "
+        "WHERE (expires_at > 0 AND expires_at <= ?) "
+        "OR ((expires_at IS NULL OR expires_at <= 0) "
+        "AND updated > 0 AND updated <= ?)", (now, cutoff))
+    return max(0, int(cur.rowcount or 0))
+
+
+def _placement_attempts_counts_conn(conn, owner):
+    total = conn.execute(
+        "SELECT COUNT(*) FROM cluster_placement_attempts"
+    ).fetchone()[0]
+    own = conn.execute(
+        "SELECT COUNT(*) FROM cluster_placement_attempts WHERE owner=?",
+        (owner,)).fetchone()[0]
+    return int(total or 0), int(own or 0)
+
+
 def _placement_attempts_schema_key():
     if _pg_enabled():
         return ("pg", os.environ.get("IMAGEHUB_PG_HOST", ""),
@@ -10279,7 +10366,8 @@ def _placement_attempt_check_sync(owner, request_id, attempt_id, now):
     """持久化防重放查询（按 owner 隔离）：同 owner 下同一
     (request_id,attempt_id) 在任何状态（含 ABORTED）且未过期即冲突；同
     request_id 仅存在非 ABORTED 且未过期记录时冲突（允许新 attempt_id）。
-    不同 owner 不冲突且不泄露。"""
+    不同 owner 不冲突且不泄露。新 key 受 per-owner/全局硬上限约束，满额
+    返回 429（优先清理已过期 tombstone，但不淘汰未到期防重放记录）。"""
     own = str(owner or "")
     rid = str(request_id or "")
     aid = str(attempt_id or "")
@@ -10307,7 +10395,21 @@ def _placement_attempt_check_sync(owner, request_id, attempt_id, now):
                 (own, rid,
                  placement_runtime.STATE_CENTER_ABORTED, now)
             ).fetchone()
-            return str(row[0]) if row else None
+            if row:
+                return str(row[0])
+            max_owner = _placement_attempt_max_per_owner()
+            max_global = _placement_attempt_max_global()
+            total, own_count = _placement_attempts_counts_conn(conn, own)
+            if own_count >= max_owner or total >= max_global:
+                # 仅在触顶时机会性清理过期 tombstone；未到期行绝不淘汰。
+                if _placement_attempts_delete_expired_conn(conn, now):
+                    conn.commit()
+                    total, own_count = _placement_attempts_counts_conn(
+                        conn, own)
+                if own_count >= max_owner or total >= max_global:
+                    raise placement_runtime.PlacementQuotaExceeded(
+                        "placement 防重放记录配额已满")
+            return None
         finally:
             conn.close()
 
@@ -10315,8 +10417,10 @@ def _placement_attempt_check_sync(owner, request_id, attempt_id, now):
 def _placement_attempt_put_sync(record):
     """持久化 attempt 防重放记录（owner,request_id,attempt_id 键；任何状态
     含 ABORTED 均不可复用，终态淘汰/重启后仍 409；重试须新 attempt_id）。
-    使用共享锁+单连接事务，兼容 openGauss/SQLite 的 UPDATE→INSERT
-    （不使用 ON CONFLICT）。"""
+    新 key 插入必须同时满足 per-owner 与全局硬上限（满额抛 429，不插入、
+    不淘汰未到期防重放行）；已有 key 的状态更新不受上限阻断，保证正常
+    ABORTED/终态落盘。使用共享锁+单连接事务，兼容 openGauss/SQLite 的
+    UPDATE→INSERT（不使用 ON CONFLICT）。"""
     if not isinstance(record, dict):
         return
     own = str(record.get("owner") or "")
@@ -10334,6 +10438,7 @@ def _placement_attempt_put_sync(record):
         expires = float(record.get("expires_at") or 0.0)
     except (TypeError, ValueError):
         expires = 0.0
+    now = time.time()
     with _CLUSTER_PLACEMENT_ATTEMPTS_LOCK:
         conn = db()
         try:
@@ -10342,23 +10447,36 @@ def _placement_attempt_put_sync(record):
                 "SELECT updated FROM cluster_placement_attempts "
                 "WHERE owner=? AND request_id=? AND attempt_id=?",
                 (own, rid, aid)).fetchone()
-            if row and row[0] is not None:
-                try:
-                    if float(row[0]) > updated:
-                        return
-                except (TypeError, ValueError):
-                    pass
+            if row is not None:
+                if row[0] is not None:
+                    try:
+                        if float(row[0]) > updated:
+                            return
+                    except (TypeError, ValueError):
+                        pass
                 conn.execute(
                     "UPDATE cluster_placement_attempts SET state=?, "
                     "placement_id=?, updated=?, expires_at=? "
                     "WHERE owner=? AND request_id=? AND attempt_id=?",
                     (state, pid, updated, expires, own, rid, aid))
-            else:
-                conn.execute(
-                    "INSERT INTO cluster_placement_attempts(owner,request_id,"
-                    "attempt_id,state,placement_id,updated,expires_at) "
-                    "VALUES(?,?,?,?,?,?,?)",
-                    (own, rid, aid, state, pid, updated, expires))
+                conn.commit()
+                return
+            max_owner = _placement_attempt_max_per_owner()
+            max_global = _placement_attempt_max_global()
+            total, own_count = _placement_attempts_counts_conn(conn, own)
+            if own_count >= max_owner or total >= max_global:
+                if _placement_attempts_delete_expired_conn(conn, now):
+                    conn.commit()
+                    total, own_count = _placement_attempts_counts_conn(
+                        conn, own)
+                if own_count >= max_owner or total >= max_global:
+                    raise placement_runtime.PlacementQuotaExceeded(
+                        "placement 防重放记录配额已满")
+            conn.execute(
+                "INSERT INTO cluster_placement_attempts(owner,request_id,"
+                "attempt_id,state,placement_id,updated,expires_at) "
+                "VALUES(?,?,?,?,?,?,?)",
+                (own, rid, aid, state, pid, updated, expires))
             conn.commit()
         finally:
             conn.close()
@@ -10366,19 +10484,13 @@ def _placement_attempt_put_sync(record):
 
 def _cluster_placement_attempts_cleanup_once(now=None):
     """按时间保留期清理防重放 tombstone（与 put 共用锁/事务；不按数量洪流
-    提前淘汰）。"""
+    提前淘汰未到期记录）。"""
     now = time.time() if now is None else float(now)
-    cutoff = now - _CLUSTER_PLACEMENT_ATTEMPT_RETENTION_S
     with _CLUSTER_PLACEMENT_ATTEMPTS_LOCK:
         conn = db()
         try:
             _placement_attempts_ensure(conn)
-            cur = conn.execute(
-                "DELETE FROM cluster_placement_attempts "
-                "WHERE (expires_at > 0 AND expires_at <= ?) "
-                "OR ((expires_at IS NULL OR expires_at <= 0) "
-                "AND updated > 0 AND updated <= ?)", (now, cutoff))
-            deleted = max(0, int(cur.rowcount or 0))
+            deleted = _placement_attempts_delete_expired_conn(conn, now)
             conn.commit()
             return deleted
         finally:
@@ -10409,12 +10521,14 @@ def _cluster_placement_reset_state():
     global _placement_manager_instance
     old = None
     global _CLUSTER_PLACEMENT_ATTEMPTS_SCHEMA_KEY
+    global _cluster_placement_attempts_next_cleanup
     with _placement_manager_lock:
         old = _placement_manager_instance
         _placement_manager_instance = None
         with _cluster_cv:
             _cluster_lease_shapes.clear()
         _CLUSTER_PLACEMENT_ATTEMPTS_SCHEMA_KEY = None
+        _cluster_placement_attempts_next_cleanup = 0.0
     if old is not None:
         shutdown = getattr(old, "shutdown", None)
         if callable(shutdown):

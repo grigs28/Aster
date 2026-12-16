@@ -374,6 +374,8 @@ class PlacementManager:
                  id_factory=None, pump_workers=1,
                  attempt_check_fn=None, attempt_put_fn=None,
                  attempt_retention_s=604800.0,
+                 tombstone_queue_limit=64,
+                 tombstone_flush_timeout_s=2.0,
                  orphan_max_attempts=None,
                  orphan_retry_delay_s=0.5):
         if not callable(candidates_fn) or not callable(acquire_fn):
@@ -391,6 +393,16 @@ class PlacementManager:
                 1.0, float(attempt_retention_s))
         except (TypeError, ValueError):
             self._attempt_retention_s = 604800.0
+        try:
+            self._tombstone_queue_limit = max(
+                1, min(1024, int(tombstone_queue_limit or 64)))
+        except (TypeError, ValueError):
+            self._tombstone_queue_limit = 64
+        try:
+            self._tombstone_flush_timeout_s = max(
+                0.05, min(60.0, float(tombstone_flush_timeout_s)))
+        except (TypeError, ValueError):
+            self._tombstone_flush_timeout_s = 2.0
         if orphan_max_attempts in (None, 0):
             self._orphan_max_attempts = None
         else:
@@ -425,6 +437,7 @@ class PlacementManager:
         self._pending_tombstones = {}  # (owner,rid,aid) -> record
         self._tombstone_seq = 0
         self._tombstone_flush_scheduled = False
+        self._flush_errors = {}        # key -> 最近一次持久化异常（如配额 429）
         self._orphan_releases = {}     # lease_id -> retry record
         self._flush_lock = threading.Lock()
         self._seq = 0
@@ -438,8 +451,17 @@ class PlacementManager:
             workers = 1
         self._executor = ThreadPoolExecutor(
             max_workers=workers, thread_name_prefix="aster-placement")
-        self._store_executor = ThreadPoolExecutor(
-            max_workers=1, thread_name_prefix="aster-placement-store")
+        # attempt 查询与 tombstone 持久化解耦：查询走独立有界线程，
+        # tombstone 持久化走专用有界执行器（信号量限制排队上限，调用方
+        # 有界等待；不再与查询共享单 worker 导致超时/取消排队无界）。
+        self._check_executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="aster-placement-check")
+        self._tombstone_executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="aster-placement-tombstone")
+        # 兼容旧属性名：指向专用 tombstone 执行器，不再与 attempt 查询共享。
+        self._store_executor = self._tombstone_executor
+        self._tombstone_slots = threading.BoundedSemaphore(
+            self._tombstone_queue_limit)
 
     @staticmethod
     def _new_placement_id():
@@ -472,18 +494,80 @@ class PlacementManager:
         p["attempt_persisted"] = True
         p["tombstone_seq"] = seq
 
+    @staticmethod
+    def _run_tombstone_task(fn):
+        return fn()
+
+    def _release_tombstone_slot(self):
+        try:
+            self._tombstone_slots.release()
+        except ValueError:
+            pass
+
+    def _submit_tombstone_task(self, fn):
+        """非阻塞提交到专用有界 tombstone 执行器；满/关闭返回 None。"""
+        if self._closed:
+            return None
+        if not self._tombstone_slots.acquire(blocking=False):
+            return None
+        try:
+            fut = self._tombstone_executor.submit(
+                self._run_tombstone_task, fn)
+        except RuntimeError:
+            self._release_tombstone_slot()
+            return None
+        fut.add_done_callback(lambda _f: self._release_tombstone_slot())
+        return fut
+
+    async def _submit_tombstone_task_async(self, fn, timeout):
+        """异步有界获取队列槽并提交；不阻塞事件循环，关闭/超时显式失败。"""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max(0.0, float(timeout))
+        while True:
+            if self._closed:
+                raise PlacementStorageError("tombstone 持久化执行器已关闭")
+            if self._tombstone_slots.acquire(blocking=False):
+                try:
+                    fut = self._tombstone_executor.submit(
+                        self._run_tombstone_task, fn)
+                except RuntimeError as exc:
+                    self._release_tombstone_slot()
+                    raise PlacementStorageError(
+                        "tombstone 持久化执行器已关闭") from exc
+                fut.add_done_callback(
+                    lambda _f: self._release_tombstone_slot())
+                return fut
+            if loop.time() >= deadline:
+                raise PlacementStorageError(
+                    "tombstone 持久化队列已满或等待超时")
+            await asyncio.sleep(0.01)
+
     async def _flush_tombstones_async(self):
-        """事件循环异步路径：在专用有界 store 执行器上完成一次同步 flush，
-        不阻塞事件循环；执行器已关闭时退回后台调度。"""
+        """事件循环异步路径：在专用有界 tombstone 执行器上完成同步 flush，
+        有界等待且不阻塞事件循环；执行器关闭/等待超时/执行异常显式抛
+        PlacementStorageError（不得回退到已关闭执行器或当成功）。成功仍
+        返回失败 key 集合，调用方必须检查，不能把 failed keys 当成功。"""
         if self._attempt_put_fn is None:
             return set()
         loop = asyncio.get_running_loop()
+        timeout = float(self._tombstone_flush_timeout_s)
+        deadline = loop.time() + timeout
+        fut = await self._submit_tombstone_task_async(
+            lambda: self._flush_tombstones(sync=True), timeout)
+        while not fut.done():
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                raise PlacementStorageError(
+                    "tombstone 持久化等待超时，pending 已保留待重试")
+            await asyncio.sleep(min(0.01, remaining))
         try:
-            return await loop.run_in_executor(
-                self._store_executor, self._flush_tombstones, True)
-        except RuntimeError:
-            self._flush_tombstones(sync=False)
-            return set()
+            result = fut.result()
+        except PlacementStorageError:
+            raise
+        except Exception as exc:
+            raise PlacementStorageError(
+                "tombstone 持久化执行失败") from exc
+        return result if isinstance(result, set) else set()
 
     def _flush_tombstones(self, sync=True):
         """逐条写入，成功后删除；失败保留/恢复同 key 较新记录并返回失败 key
@@ -520,9 +604,7 @@ class PlacementManager:
                 except BaseException:
                     with self._lock:
                         self._tombstone_flush_scheduled = False
-            try:
-                self._store_executor.submit(task)
-            except RuntimeError:
+            if self._submit_tombstone_task(task) is None:
                 with self._lock:
                     self._tombstone_flush_scheduled = False
             return set()
@@ -532,10 +614,12 @@ class PlacementManager:
                 items = list(self._pending_tombstones.items())
             for key, rec in items:
                 ok = True
+                err = None
                 try:
                     self._attempt_put_fn(dict(rec))
-                except Exception:
+                except Exception as exc:
                     ok = False
+                    err = exc
                 with self._lock:
                     cur = self._pending_tombstones.get(key)
                     cur_seq = int(cur.get("_seq") or 0) if cur else -1
@@ -543,6 +627,7 @@ class PlacementManager:
                     if ok:
                         if cur is not None and cur_seq == rec_seq:
                             self._pending_tombstones.pop(key, None)
+                        self._flush_errors.pop(key, None)
                         pid = rec.get("_placement_id")
                         p = self._placements.get(pid) if pid else None
                         if p is not None:
@@ -555,6 +640,8 @@ class PlacementManager:
                     else:
                         if cur is None or cur_seq <= rec_seq:
                             self._pending_tombstones[key] = rec
+                            if err is not None:
+                                self._flush_errors[key] = err
                         failed_keys.add(key)
         return failed_keys
 
@@ -564,7 +651,12 @@ class PlacementManager:
             self._closed = True
             self._pump_pending = False
             self._pump_queued = False
-        for pool in (self._executor, self._store_executor):
+        pools = []
+        for pool in (self._executor, self._check_executor,
+                     self._tombstone_executor):
+            if not any(pool is seen for seen in pools):
+                pools.append(pool)
+        for pool in pools:
             try:
                 pool.shutdown(wait=wait, cancel_futures=False)
             except TypeError:  # 兼容旧 Python
@@ -704,7 +796,7 @@ class PlacementManager:
             if self._attempt_check_fn is not None:
                 try:
                     conflict_state = await loop.run_in_executor(
-                        self._store_executor, self._attempt_check_fn,
+                        self._check_executor, self._attempt_check_fn,
                         owner, rid, aid, self._clock())
                 except PlacementError:
                     raise
@@ -1045,8 +1137,8 @@ class PlacementManager:
                           "placement": self._public_placement(p)}
         if waiting_waiter is not None:
             self._deliver_waiter(waiting_waiter, exc=delivered_exc)
-        outcomes = (self._perform_release_claims(
-            claims, allow_unknown=True) if claims else {})
+        outcomes = (self._perform_release_claims(claims)
+                    if claims else {})
         with self._lock:
             p2 = self._placements.get(pid)
             if result.get("accepted") and "placement" in result and p2:
@@ -1143,8 +1235,8 @@ class PlacementManager:
                               "placement": self._public_placement(p)}
         if waiting_waiter is not None:
             self._deliver_waiter(waiting_waiter, exc=delivered_exc)
-        outcomes = (self._perform_release_claims(
-            claims, allow_unknown=True) if claims else {})
+        outcomes = (self._perform_release_claims(claims)
+                    if claims else {})
         with self._lock:
             p2 = self._placements.get(pid)
             if result.get("closed") and "placement" in result and p2:
@@ -1191,7 +1283,7 @@ class PlacementManager:
             if waiting_waiter is not None:
                 self._deliver_waiter(waiting_waiter, exc=delivered_exc)
             if claims:
-                self._perform_release_claims(claims, allow_unknown=True)
+                self._perform_release_claims(claims)
             self._flush_tombstones(sync=True)
         with self._lock:
             p = self._placements.get(pid)
@@ -1404,7 +1496,13 @@ class PlacementManager:
                     failed_keys = self._flush_tombstones(sync=True)
                     if key in failed_keys:
                         # 首次 DISPATCHING 防重放 tombstone 写失败：不得静默
-                        # 成功投递；取消该 placement、安全回收新组并 503。
+                        # 成功投递；取消该 placement、安全回收新组并返回
+                        # 对应错误（配额满 429 / 其它存储失败 503）。
+                        quota_failed = False
+                        with self._lock:
+                            quota_failed = isinstance(
+                                self._flush_errors.get(key),
+                                PlacementQuotaExceeded)
                         claim = None
                         with self._lock:
                             p_del = self._placements.get(
@@ -1416,16 +1514,21 @@ class PlacementManager:
                                     and not p_del.get("sent")):
                                 p_del["state"] = STATE_CENTER_ABORTED
                                 p_del["failed_reason"] = (
-                                    "tombstone_store_failed")
+                                    "tombstone_quota_exceeded"
+                                    if quota_failed
+                                    else "tombstone_store_failed")
                                 p_del["closed_at"] = self._clock()
                                 self._queue_tombstone_locked(p_del)
                                 claim = self._claim_release_locked(p_del)
                         if claim is not None:
                             self._perform_release_claims([claim])
                         self._flush_tombstones(sync=False)
-                        self._deliver_waiter(
-                            w, exc=PlacementStorageError(
+                        fail_exc = (
+                            PlacementQuotaExceeded(
+                                "placement 防重放记录配额已满")
+                            if quota_failed else PlacementStorageError(
                                 "attempt 防重放记录写入失败"))
+                        self._deliver_waiter(w, exc=fail_exc)
                         progress = True
                         placed = True
                         break
@@ -1502,7 +1605,7 @@ class PlacementManager:
                     if claim:
                         claims.append(claim)
         if claims:
-            self._schedule_release_claims(claims, allow_unknown=True)
+            self._schedule_release_claims(claims)
         if defer_flush and queued_tombstone:
             # 异步超时路径由调用方在 raise 前 await 专用执行器完成持久化
             return True
@@ -1512,11 +1615,19 @@ class PlacementManager:
         return queued_tombstone
 
     async def _cancel_waiter_timed_out(self, w):
-        """超时路径：内存清理后异步等待 tombstone 持久化再抛 504，
-        期间不阻塞事件循环。"""
+        """超时路径：内存清理后异步有界等待 tombstone 持久化再返回；
+        持久化失败/超时/执行器关闭映射 503 而非假成功 504，pending 记录
+        保留重试且同 key 在内存中继续拒绝复用；期间不阻塞事件循环。"""
         queued = self._cancel_waiter(w, timed_out=True, defer_flush=True)
-        if queued:
-            await self._flush_tombstones_async()
+        if queued and self._attempt_put_fn is not None:
+            key = (w.get("owner"), w.get("request_id"),
+                   w.get("attempt_id"))
+            failed = await self._flush_tombstones_async()
+            with self._lock:
+                still_pending = key in self._pending_tombstones
+            if key in (failed or set()) or still_pending:
+                raise PlacementStorageError(
+                    "超时 attempt 防重放记录持久化失败（pending 已保留）")
         raise PlacementTimeout("等待放置超时")
 
     def _fail_waiter(self, w, exc):
@@ -1582,7 +1693,7 @@ class PlacementManager:
                     else:
                         fut.set_result(result)
         if claim:
-            self._schedule_release_claims([claim], allow_unknown=True)
+            self._schedule_release_claims([claim])
         self._flush_tombstones(sync=False)
 
     def _signal_waiter_ready(self, w):
@@ -1678,6 +1789,11 @@ class PlacementManager:
 
     def _check_attempt_allowed_locked(self, owner, request_id, attempt_id):
         key = (owner, request_id, attempt_id)
+        # 防重放 tombstone 仍在 pending（后台/超时/取消写未完成）期间，
+        # 同 key 明确拒绝复用，避免只依赖后台写留下重启重放窗口。
+        if key in self._pending_tombstones:
+            raise PlacementAttemptConflict(
+                "同一 request/attempt 的防重放记录正在持久化，禁止复用")
         pid = self._attempt_index.get(key)
         if pid:
             p = self._placements.get(pid)
@@ -1879,12 +1995,11 @@ class PlacementManager:
         self._pending_release_groups.setdefault(key, set()).add(pid)
         return (pid, lease_id, int(epoch))
 
-    def _perform_release_claims(self, claims, notify=True,
-                                allow_unknown=False):
+    def _perform_release_claims(self, claims, notify=True):
         """最终释放：manager._lock -> lease_tx(_cluster_cv) 同一临界区复验
-        pending/终态/引用/adopt/epoch/lease 状态；显式 finish/abort/reject
-        取消路径允许从未 adopt/sent 新组按相同 lease/epoch/完整形状释放
-        TTL 转 unknown 的租约，自动 sweep 仍仅 active（unknown 保守占卡）。"""
+        pending/终态/引用/adopt/epoch/lease 状态；自动回收（含 finish/abort/
+        reject/取消/sweep）仅允许 active 租约。unknown 只能经既有显式节点/
+        管理员确认释放，不凭进程内 sent/adopted 推断。"""
         outcomes = {}
         released_any = False
         cleanup_leases = []
@@ -1942,11 +2057,8 @@ class PlacementManager:
                             lw = lm = -1
                         lshape = normalize_group_shape(lease.get("shape"))
                         lstate = str(lease.get("state") or "")
-                        allowed_states = (
-                            ("active", "unknown") if allow_unknown
-                            else ("active",))
                         if (lease.get("lease_id") != lease_id
-                                or lstate not in allowed_states
+                                or lstate != "active"
                                 or lepoch != int(epoch)
                                 or lease.get("server_id")
                                 != p.get("server_id")
@@ -2000,14 +2112,13 @@ class PlacementManager:
             self._schedule_pump()
         return outcomes
 
-    def _schedule_release_claims(self, claims, allow_unknown=False):
+    def _schedule_release_claims(self, claims):
         if not claims:
             return
 
         def run():
             try:
-                self._perform_release_claims(
-                    claims, allow_unknown=allow_unknown)
+                self._perform_release_claims(claims)
             except Exception:
                 # 任何未预期异常都解除 pending，允许后续 sweep 重试，避免永久卡
                 with self._lock:
@@ -2082,7 +2193,8 @@ class PlacementManager:
     def _release_orphan_lease(self, lease_id, epoch, expected):
         """孤儿新组回收与常规 claim 同路径：manager._lock -> _cluster_cv 下
         复验无引用/adopt/pending、lease active/epoch、server/domain/group/
-        gpus/workers/mem/完整 shape；lookup 缺失 fail-closed。
+        gpus/workers/mem/完整 shape；lookup 缺失 fail-closed；仅 active
+        可自动释放，unknown 返回 rejected 交既有显式确认路径。
         返回 "released" / "retryable" / "rejected"。"""
         if self._release_fn is None or self._lease_lookup_fn is None:
             return "rejected"
@@ -2121,8 +2233,7 @@ class PlacementManager:
                     lw = lm = -1
                 lshape = normalize_group_shape(lease.get("shape"))
                 if (lease.get("lease_id") != lease_id
-                        or str(lease.get("state") or "")
-                        not in ("active", "unknown")
+                        or str(lease.get("state") or "") != "active"
                         or lepoch != int(epoch)
                         or lease.get("server_id") != sid
                         or str(lease.get("domain") or "").upper() != dom
@@ -2153,8 +2264,8 @@ class PlacementManager:
         return status
 
     def _orphan_deadline(self, expected, now):
-        """按 placement/租约 TTL 设置有界重试窗口，至少覆盖租约到期
-        （转 unknown）后再重试一次以允许显式释放 unknown。"""
+        """按 placement/租约 TTL 设置有界重试窗口（仅用于 active 自动回收；
+        unknown 不自动重试，由显式确认路径处理）。"""
         pttl = max(float(self._placement_ttl_s), 1.0)
         deadline = float(now) + pttl
         if isinstance(expected, dict):
@@ -2166,7 +2277,7 @@ class PlacementManager:
     def _handle_orphan_release(self, lease_id, epoch, expected):
         """孤儿释放失败登记 pending 并有界退避重试（指数退避、上限受
         placement/租约 TTL 约束，timer + pump/sweep notify）；租约转
-        unknown 后仍可按相同 lease/epoch/完整 shape 显式释放。"""
+        unknown 后停止自动重试并保持占卡，仅由显式节点/管理员确认释放。"""
         if lease_id is None or epoch is None:
             return False
         status = self._release_orphan_lease(lease_id, epoch, expected)
