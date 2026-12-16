@@ -1811,6 +1811,37 @@ class ClusterConfigRound1FixTests(unittest.TestCase):
         self.assertEqual(groups[0]["workers_map"], {"0": 4, "1": 2})
 
 
+class ClusterConfigCleanerBaseCompatTests(unittest.TestCase):
+    """Minor5：共享 cleaner 对 base 已有旧行无 enabled 也补显式 bool。"""
+
+    def test_cleaner_base_old_rows_get_explicit_enabled(self):
+        tts = imagehub._clean_tts_models(
+            {"cosyvoice3": {"enabled": True, "gpus": [0], "workers": 2}},
+            allowed_gpus=[0, 1, 2],
+            base={"indextts2": {"gpus": [1], "workers": 2,
+                                "cards": 1, "concurrency": 2},
+                  "moss": {"gpus": [2], "workers": 0,
+                           "cards": 1, "concurrency": 0}})
+        for m, row in tts.items():
+            self.assertIsInstance(row.get("enabled"), bool, m)
+        self.assertIs(tts["indextts2"]["enabled"], True)
+        self.assertIs(tts["moss"]["enabled"], False)
+        self.assertIs(tts["cosyvoice3"]["enabled"], True)
+        asr = imagehub._clean_asr_models(
+            {"paraformer-zh": {"enabled": False, "gpus": [0],
+                               "workers": 1}},
+            allowed_gpus=[0, 1],
+            base={"sensevoice-small": {"gpus": [1], "workers": 2,
+                                       "cards": 1, "concurrency": 2},
+                  "whisper-large-v3-turbo": {"gpus": [], "workers": 0,
+                                             "cards": 1, "concurrency": 0}})
+        for m, row in asr.items():
+            self.assertIsInstance(row.get("enabled"), bool, m)
+        self.assertIs(asr["sensevoice-small"]["enabled"], True)
+        self.assertIs(asr["whisper-large-v3-turbo"]["enabled"], False)
+        self.assertIs(asr["paraformer-zh"]["enabled"], False)
+
+
 class LocalSettingsEnabledSyncTests(unittest.TestCase):
     """Task2 fix round1 I4：本机 /api/settings 两表示同步与 comfy 统一开关。"""
 

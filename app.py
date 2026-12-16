@@ -273,7 +273,7 @@ _DEF_SETTINGS = {"backend": "direct", "gate": False, "clocks": False,
                  "tts_models": {"qwen3-tts": {}, "cosyvoice3": {},
                                 "indextts2": {}, "moss": {}},
                  "tts_enabled": True, "img_models": {},
-                 "asr_models": {},
+                 "asr_models": {}, "ocr_models": {}, "paddleocr_models": {},
                  "asr_idle_ttl_s": 300, "asr_fallback": "paraformer-zh",
                  "tts_fallback": "", "img_fallback": "",
                  "api_store": {"image": True, "video": True, "voice": True,
@@ -664,6 +664,7 @@ def _clean_tts_models(raw, allowed_gpus=None, base=None):
     # 以现有配置为底，避免部分更新时清空其他模型
     if base is None:
         base = dict(_settings.get("tts_models") or {})
+    raw_keys = set((raw or {}).keys())
     out = {}
     for m in TTS_CFG_MODELS:
         cfg = base.get(m) or {}
@@ -770,6 +771,16 @@ def _clean_tts_models(raw, allowed_gpus=None, base=None):
         if "lora_reserve_base" in (base.get(m) or {}):
             out[m].setdefault("lora_reserve_base",
                               base[m]["lora_reserve_base"])
+    for m, item in out.items():
+        if m in raw_keys or isinstance(item.get("enabled"), bool):
+            continue
+        wm = item.get("workers_map")
+        if isinstance(wm, dict) and wm:
+            positive = any(isinstance(v, int) and not isinstance(v, bool)
+                           and v > 0 for v in wm.values())
+        else:
+            positive = (int(item.get("workers") or 0) > 0)
+        item["enabled"] = bool(positive)
     for m, c in out.items():
         wm = c.get("workers_map")
         total = (sum(int(v) for v in wm.values())
@@ -788,6 +799,7 @@ def _clean_asr_models(raw, allowed_gpus=None, base=None):
                   else _gpu_indices())
     if base is None:
         base = dict(_settings.get("asr_models") or {})
+    raw_keys = set((raw or {}).keys())
     out = {}
     for m in ASR_CFG_MODELS:
         cfg = base.get(m) or {}
@@ -854,6 +866,16 @@ def _clean_asr_models(raw, allowed_gpus=None, base=None):
         if m not in out:
             out[m] = {"gpus": [], "cards": 1, "workers": 0,
                       "concurrency": 0, "enabled": False}
+    for m, item in out.items():
+        if m in raw_keys or isinstance(item.get("enabled"), bool):
+            continue
+        wm = item.get("workers_map")
+        if isinstance(wm, dict) and wm:
+            positive = any(isinstance(v, int) and not isinstance(v, bool)
+                           and v > 0 for v in wm.values())
+        else:
+            positive = (int(item.get("workers") or 0) > 0)
+        item["enabled"] = bool(positive)
     for m, c in out.items():
         wm = c.get("workers_map")
         total = (sum(int(v) for v in wm.values())
@@ -6886,6 +6908,16 @@ def _local_server_payload(request):
                     "api_store": _api_store("asr"),
                     "timeout_s": (_settings.get("domain_timeouts") or {}).get("ASR"),
                     "retention_days": (_settings.get("domain_retention_days") or {}).get("ASR")},
+            "OCR": {"enabled": _local_domain_on("OCR"), "state": _dst.get("OCR", "stopped"),
+                    "models": copy.deepcopy(_settings.get("ocr_models") or {}),
+                    "api_store": _api_store("ocr"),
+                    "timeout_s": (_settings.get("domain_timeouts") or {}).get("OCR"),
+                    "retention_days": (_settings.get("domain_retention_days") or {}).get("OCR")},
+            "PADDLEOCR": {"enabled": _local_domain_on("PADDLEOCR"), "state": _dst.get("PADDLEOCR", "stopped"),
+                    "models": copy.deepcopy(_settings.get("paddleocr_models") or {}),
+                    "api_store": _api_store("paddleocr"),
+                    "timeout_s": (_settings.get("domain_timeouts") or {}).get("PADDLEOCR"),
+                    "retention_days": (_settings.get("domain_retention_days") or {}).get("PADDLEOCR")},
         },
         "gpus": gpus,
         "resident": {"img": _state.get("loaded"), "tts": _tts.get("state"),
@@ -12731,15 +12763,18 @@ def _cluster_cfg_apply(data):
                                            if cleaned["ASR"]["models"] else {})
                 changed.append("ASR")
             if "OCR" in cleaned:
-                _settings["ocr_models"] = (cleaned["OCR"].get("models")
-                                           if isinstance(cleaned["OCR"].get(
-                                               "models"), dict) else {})
+                if "models" in cleaned["OCR"]:
+                    _settings["ocr_models"] = (
+                        cleaned["OCR"].get("models")
+                        if isinstance(cleaned["OCR"].get("models"), dict)
+                        else {})
                 changed.append("OCR")
             if "PADDLEOCR" in cleaned:
-                _settings["paddleocr_models"] = (
-                    cleaned["PADDLEOCR"].get("models")
-                    if isinstance(cleaned["PADDLEOCR"].get("models"), dict)
-                    else {})
+                if "models" in cleaned["PADDLEOCR"]:
+                    _settings["paddleocr_models"] = (
+                        cleaned["PADDLEOCR"].get("models")
+                        if isinstance(cleaned["PADDLEOCR"].get("models"), dict)
+                        else {})
                 changed.append("PADDLEOCR")
             for dom, key in (("IMG", "img_fallback"),
                              ("TTS", "tts_fallback"),

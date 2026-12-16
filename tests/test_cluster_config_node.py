@@ -1,3 +1,4 @@
+import copy
 import json
 import os
 import stat
@@ -1414,6 +1415,113 @@ class ClusterConfigNodeTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             imagehub._cluster_cfg_apply(bad)
         self.assertEqual(json.dumps(imagehub._settings, sort_keys=True), before)
+
+    def test_n1_save_load_restart_same_revision_keeps_ocr_paddle_effective(self):
+        """N1：ocr_models/paddleocr_models 入默认配置，重启同 rev 仍有效。"""
+        import placement
+        d = _snap(2, domains={
+            "OCR": {"enabled": True, "models": {
+                "mineru": {"enabled": True, "gpus": [0], "workers": 1,
+                           "cards": 1, "concurrency": 1}}},
+            "PADDLEOCR": {"enabled": True, "models": {
+                "vl": {"enabled": True, "gpus": [0], "workers": 1,
+                       "cards": 1, "concurrency": 1}}},
+        })
+        with mock.patch.object(imagehub, "_apply_tts_worker_specs"):
+            self.assertEqual(imagehub._cluster_cfg_apply(d), "applied")
+        self.assertIn("ocr_models", imagehub._DEF_SETTINGS)
+        self.assertIn("paddleocr_models", imagehub._DEF_SETTINGS)
+        # 模拟重启：从磁盘重载 settings 与 cluster-config 缓存
+        reloaded = imagehub._load_settings()
+        self.assertIn("ocr_models", reloaded)
+        self.assertIn("paddleocr_models", reloaded)
+        self.assertIs(reloaded["ocr_models"]["mineru"]["enabled"], True)
+        self.assertIs(
+            reloaded["paddleocr_models"]["vl"]["enabled"], True)
+        imagehub._settings = reloaded
+        imagehub._CLUSTER_CFG.update({
+            "epoch": "", "revision": 0, "applied_at": 0.0,
+            "last_error": "", "pending_restart": [], "pending_revisions": {},
+            "retry_pending": False, "snapshot": None, "loaded": False})
+        imagehub._cluster_cfg_cache_load()
+        self.assertEqual(imagehub._cluster_cfg_apply(d), "unchanged")
+        eff = imagehub._effective_cfg_snapshot()
+        self.assertTrue(eff["ocr_models"]["mineru"]["enabled"])
+        self.assertTrue(eff["paddleocr_models"]["vl"]["enabled"])
+        local_cfg = imagehub._cluster_local_server_cfg()
+        self.assertEqual(
+            placement.effective_models(local_cfg, "OCR")[0]["enabled"], True)
+        self.assertEqual(
+            placement.effective_models(local_cfg, "PADDLEOCR")[0]["enabled"],
+            True)
+
+    def test_minor1_local_server_payload_includes_ocr_paddle_models(self):
+        """Minor1：/api/servers local payload 含 OCR/PA 域与标准 models。"""
+        d = _snap(2, domains={
+            "OCR": {"enabled": True, "models": {
+                "mineru": {"enabled": True, "gpus": [0], "workers": 1,
+                           "cards": 1, "concurrency": 1}}},
+            "PADDLEOCR": {"enabled": True, "models": {
+                "vl": {"enabled": False, "gpus": [0], "workers": 1,
+                       "cards": 1, "concurrency": 1}}},
+        })
+        with mock.patch.object(imagehub, "_apply_tts_worker_specs"):
+            self.assertEqual(imagehub._cluster_cfg_apply(d), "applied")
+        req = mock.Mock(headers={})
+        with mock.patch.object(imagehub, "api_gpu", return_value=[]), \
+                mock.patch.object(imagehub, "_domain_state",
+                                  return_value={}), \
+                mock.patch.object(imagehub, "_primary_ip",
+                                  return_value="127.0.0.1"):
+            payload = imagehub._local_server_payload(req)
+        self.assertIn("OCR", payload["domains"])
+        self.assertIn("PADDLEOCR", payload["domains"])
+        self.assertEqual(payload["domains"]["OCR"]["models"],
+                         imagehub._settings["ocr_models"])
+        self.assertEqual(payload["domains"]["PADDLEOCR"]["models"],
+                         imagehub._settings["paddleocr_models"])
+        self.assertIs(
+            payload["domains"]["OCR"]["models"]["mineru"]["enabled"], True)
+        self.assertIs(
+            payload["domains"]["PADDLEOCR"]["models"]["vl"]["enabled"], False)
+        local_cfg = imagehub._cluster_local_server_cfg()
+        self.assertEqual(payload["domains"]["OCR"]["models"],
+                         local_cfg["domains"]["OCR"]["models"])
+        self.assertEqual(payload["domains"]["PADDLEOCR"]["models"],
+                         local_cfg["domains"]["PADDLEOCR"]["models"])
+
+    def test_minor3_old_snapshot_without_ocr_models_key_preserves_rows(self):
+        """Minor3：旧快照 OCR/PA 无 models 键不得把本地标准行清成 {}。"""
+        first = _snap(2, domains={
+            "OCR": {"enabled": True, "models": {
+                "mineru": {"enabled": True, "gpus": [0], "workers": 1,
+                           "cards": 1, "concurrency": 1}}},
+            "PADDLEOCR": {"enabled": True, "models": {
+                "vl": {"enabled": False, "gpus": [0], "workers": 1,
+                       "cards": 1, "concurrency": 1}}},
+        })
+        with mock.patch.object(imagehub, "_apply_tts_worker_specs"):
+            self.assertEqual(imagehub._cluster_cfg_apply(first), "applied")
+        saved_ocr = copy.deepcopy(imagehub._settings["ocr_models"])
+        saved_pa = copy.deepcopy(imagehub._settings["paddleocr_models"])
+        old = _snap(3, domains={
+            "OCR": {"enabled": False, "api_store": False},
+            "PADDLEOCR": {"enabled": False, "timeout_s": 30},
+        })
+        with mock.patch.object(imagehub, "_apply_tts_worker_specs"):
+            self.assertEqual(imagehub._cluster_cfg_apply(old), "applied")
+        self.assertEqual(imagehub._settings["ocr_models"], saved_ocr)
+        self.assertEqual(imagehub._settings["paddleocr_models"], saved_pa)
+        self.assertFalse(imagehub._settings["local_domains"]["OCR"])
+        # 显式 models:{} 仍允许清空
+        clear = _snap(4, domains={
+            "OCR": {"enabled": False, "models": {}},
+            "PADDLEOCR": {"enabled": False, "models": {}},
+        })
+        with mock.patch.object(imagehub, "_apply_tts_worker_specs"):
+            self.assertEqual(imagehub._cluster_cfg_apply(clear), "applied")
+        self.assertEqual(imagehub._settings["ocr_models"], {})
+        self.assertEqual(imagehub._settings["paddleocr_models"], {})
 
 class RefreshTests(unittest.TestCase):
     def setUp(self):

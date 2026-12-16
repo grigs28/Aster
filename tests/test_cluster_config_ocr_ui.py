@@ -1087,6 +1087,10 @@ class ClusterConfigOcrUITests(unittest.TestCase):
       {}, {0: 1}),
     fallbackZero: sandbox.modelCfgPositiveWorker(
       {}, {0: 0}),
+    emptyGpuPos: sandbox.modelCfgPositiveWorker(
+      {gpus: [], workers: 2, cards: 1, concurrency: 2}),
+    emptyGpuZero: sandbox.modelCfgPositiveWorker(
+      {gpus: [], workers: 0, cards: 1, concurrency: 0}),
     empty: sandbox.modelCfgPositiveWorker({}),
   };
 """
@@ -1095,7 +1099,8 @@ class ClusterConfigOcrUITests(unittest.TestCase):
             "zeroGpus": False, "zeroMap": False, "posStd": True,
             "posMap": True, "flatPos": True, "flatZero": False,
             "flatEnabled": True, "fallbackMap": True,
-            "fallbackZero": False, "empty": False,
+            "fallbackZero": False, "emptyGpuPos": True,
+            "emptyGpuZero": False, "empty": False,
         })
 
     def test_i7_remote_empty_gpu_enabled_rows_preserved_on_save(self):
@@ -1121,6 +1126,59 @@ class ClusterConfigOcrUITests(unittest.TestCase):
   const saved = sandbox.srvDrawerBody();
   calls.result = {tts: saved.domains.TTS, asr: saved.domains.ASR};
 """ % {"server": json.dumps(server, ensure_ascii=False)}
+        out = self._run_functions(self.BODY_FUNCS, body)
+        result = out["result"]
+        self.assertEqual(result["tts"]["models"]["cosyvoice3"], {
+            "enabled": True, "gpus": [], "workers": 0, "cards": 1,
+            "concurrency": 0,
+        })
+        self.assertEqual(result["asr"]["models"]["paraformer-zh"], {
+            "enabled": True, "gpus": [], "workers": 0, "cards": 1,
+            "concurrency": 0,
+        })
+
+    def test_minor2_remote_empty_gpu_positive_worker_row_enabled(self):
+        server = {
+            "id": "srv-oldempty", "label": "极旧行", "online": True,
+            "gpus": [{"index": 0}], "reserved_gpus": [],
+            "domains": {"TTS": {
+                "enabled": True, "managed": True,
+                "tts_gpu_workers": {"0": 1},
+                "models": {"cosyvoice3": {
+                    "gpus": [], "workers": 2, "cards": 1,
+                    "concurrency": 2}}}},
+        }
+        body = """
+  sandbox.srvDrawerOpen(%(server)s);
+  const html = calls.html.srvDrvPane;
+  calls.result = {html};
+""" % {"server": json.dumps(server, ensure_ascii=False)}
+        out = self._run_functions(self.OPEN_FUNCS, body)
+        row = self._row(out["result"]["html"], "TTS", "cosyvoice3")
+        self.assertIn(
+            "checked", self._model_enable_input(row, "TTS", "cosyvoice3"))
+
+    def test_minor4_fresh_tts_asr_enabled_empty_gpu_rows_save(self):
+        fresh = {
+            "id": "srv-fresh-empty", "label": "新建空行", "online": True,
+            "gpus": [{"index": 0}, {"index": 1}], "reserved_gpus": [],
+            "domains": {
+                "TTS": {"enabled": True, "managed": True,
+                        "tts_gpu_workers": {"0": 1}},
+                "ASR": {"enabled": True, "managed": True},
+            },
+        }
+        body = """
+  sandbox.srvDrawerOpen(%(server)s);
+  sandbox.srvDrawerTab('TTS');
+  sandbox.srvDrawerEnabled({dataset: {drven: 'TTS|cosyvoice3'},
+                            checked: true});
+  sandbox.srvDrawerTab('ASR');
+  sandbox.srvDrawerEnabled({dataset: {drven: 'ASR|paraformer-zh'},
+                            checked: true});
+  const saved = sandbox.srvDrawerBody();
+  calls.result = {tts: saved.domains.TTS, asr: saved.domains.ASR};
+""" % {"server": json.dumps(fresh, ensure_ascii=False)}
         out = self._run_functions(self.BODY_FUNCS, body)
         result = out["result"]
         self.assertEqual(result["tts"]["models"]["cosyvoice3"], {

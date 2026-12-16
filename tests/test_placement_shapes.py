@@ -403,5 +403,17 @@ class GroupShapeTests(unittest.TestCase):
             placement.make_group_id("IMG", "qwen", [0]),
             placement.make_group_id("img", "qwen", [0]))
 
+    def test_extreme_old_empty_gpu_positive_workers_enabled_true(self):
+        # Minor2：极旧 TTS/ASR 行 {gpus: [], workers: 2} 正 worker 迁移 true
+        for domain, model in (("TTS", "qwen3-tts"),
+                              ("ASR", "paraformer-zh")):
+            srv = _server({domain: _domain({model: {
+                "gpus": [], "workers": 2, "cards": 1, "concurrency": 2}})})
+            eff = placement.effective_models(srv, domain)[0]
+            self.assertIs(eff["enabled"], True)
+            self.assertEqual(eff["workers"], 2)
+            self.assertEqual(
+                placement.group_candidates(srv, domain, model, None), [])
+
 if __name__ == "__main__":
     unittest.main()

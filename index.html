@@ -2778,12 +2778,10 @@ function modelCfgPositiveWorker(cfg, fallbackMap){
   const gpus = Array.isArray(cfg.gpus) ? cfg.gpus : null;
   if(map && typeof map === "object" && !Array.isArray(map)
      && Object.keys(map).length){
-    const anyPos = Object.values(map).some(v => Number(v) > 0);
-    if(!anyPos) return false;
-    return !gpus || gpus.length > 0;
+    return Object.values(map).some(v => Number(v) > 0);
   }
   if(hasStd){
-    return !!(gpus && gpus.length > 0 && Number(cfg.workers) > 0);
+    return Number(cfg.workers) > 0;
   }
   if(Object.keys(cfg).some(k => /^\d+$/.test(k) && Number(cfg[k]) > 0)){
     return true;
@@ -2877,11 +2875,9 @@ function srvDrawerOpen(s){
         && Number(cfg[k]) > 0);
       let legacyPositive;
       if(hasMapVals){
-        legacyPositive = Object.values(cfgMap).some(v => Number(v) > 0)
-          && (!Array.isArray(cfg.gpus) || cfg.gpus.length > 0);
+        legacyPositive = Object.values(cfgMap).some(v => Number(v) > 0);
       } else if(hasStdCfg){
-        legacyPositive = !!(Array.isArray(cfg.gpus) && cfg.gpus.length > 0
-          && Number(cfg.workers) > 0);
+        legacyPositive = Number(cfg.workers) > 0;
       } else {
         legacyPositive = flatPositive;
       }
@@ -3083,11 +3079,9 @@ function srvDrawerMergeEffective(d){
         const hasStdCfg = ("gpus" in cfg) || ("workers" in cfg)
           || ("cards" in cfg) || ("instances" in cfg);
         if(hasMapVals){
-          effEnabled = Object.values(cfgMap).some(v => Number(v) > 0)
-            && (!Array.isArray(cfg.gpus) || cfg.gpus.length > 0);
+          effEnabled = Object.values(cfgMap).some(v => Number(v) > 0);
         } else if(hasStdCfg){
-          effEnabled = !!(Array.isArray(cfg.gpus) && cfg.gpus.length > 0
-            && Number(cfg.workers) > 0);
+          effEnabled = Number(cfg.workers) > 0;
         } else {
           const flatPositive = Object.keys(cfg).some(k => /^\d+$/.test(k)
             && Number(cfg[k]) > 0);
@@ -3566,7 +3560,8 @@ function srvDrawerBody(){
         const per = cfg.per || {};
         const gpus = SRV_DRW.gpus.filter(g => (Number(per[g]) || 0) > 0);
         if(!gpus.length){
-          if((k === "TTS" || k === "ASR") && cfg.fromCenter){
+          if((k === "TTS" || k === "ASR")
+             && (cfg.fromCenter || !cfg.synthetic)){
             models[m] = {enabled: cfg.enabled === true, gpus: [],
                          workers: 0, cards: 1, concurrency: 0};
           }
