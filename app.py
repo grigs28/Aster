@@ -29,6 +29,7 @@ import os
 import queue
 import queue_sched
 import placement
+import cluster_objects
 try:
     import pgdb
 except Exception:            # psycopg2 未安装时保持本地 SQLite
@@ -9190,6 +9191,394 @@ async def api_cluster_lease_heartbeat(request: Request):
     if not isinstance(payload, dict):
         raise HTTPException(400, "心跳负载必须是 JSON 对象")
     return await run_in_threadpool(_cluster_heartbeat_put, sid, payload)
+
+
+# ==================== 全局对象注册、定位与权限（0.39.83 Task4） ====================
+_CLUSTER_OBJECTS_SCHEMA_LOCK = threading.Lock()
+_CLUSTER_OBJECTS_WRITE_LOCK = threading.RLock()
+_CLUSTER_OBJECTS_SCHEMA_KEY = None
+_CLUSTER_OBJECTS_MAX_BODY = 1024 * 1024
+_PLACEMENT_ID_RE = re.compile(r"^plc_[A-Za-z0-9._:-]{1,127}$")
+
+
+def _cluster_objects_schema_key():
+    if _pg_enabled():
+        return ("pg", os.environ.get("IMAGEHUB_PG_HOST", ""),
+                os.environ.get("IMAGEHUB_PG_DB", ""),
+                os.environ.get("IMAGEHUB_PG_SCHEMA", ""),
+                "dsn" if os.environ.get("IMAGEHUB_PG_DSN") else "")
+    return ("sqlite", os.path.realpath(DB_PATH))
+
+
+def _cluster_objects_ensure_schema(conn):
+    """建表/迁移 cluster_objects；按后端+库位置缓存，不触碰生产库配置以外路径。"""
+    global _CLUSTER_OBJECTS_SCHEMA_KEY
+    key = _cluster_objects_schema_key()
+    if _CLUSTER_OBJECTS_SCHEMA_KEY == key:
+        return
+    with _CLUSTER_OBJECTS_SCHEMA_LOCK:
+        if _CLUSTER_OBJECTS_SCHEMA_KEY == key:
+            return
+        cluster_objects.ensure_schema(conn, pg=_pg_enabled())
+        conn.commit()
+        _CLUSTER_OBJECTS_SCHEMA_KEY = key
+
+
+def _cluster_objects_http_error(exc):
+    if isinstance(exc, HTTPException):
+        return exc
+    if isinstance(exc, cluster_objects.ObjectValidationError):
+        return HTTPException(400, str(exc))
+    if isinstance(exc, (cluster_objects.ObjectConflict,
+                        cluster_objects.ObjectAmbiguous)):
+        return HTTPException(409, str(exc))
+    if isinstance(exc, cluster_objects.ObjectNotFound):
+        return HTTPException(404, str(exc))
+    if isinstance(exc, cluster_objects.ObjectForbidden):
+        return HTTPException(403, str(exc))
+    return None
+
+
+def _cluster_objects_call(fn, *, write=False):
+    """执行对象 DB 操作；写操作串行化并在同一事务内提交/回滚。"""
+    ctx = _CLUSTER_OBJECTS_WRITE_LOCK if write else contextlib.nullcontext()
+    with ctx:
+        conn = None
+        try:
+            conn = db()
+            _cluster_objects_ensure_schema(conn)
+            result = fn(conn)
+            if write:
+                conn.commit()
+            return result
+        except Exception as exc:
+            if conn is not None:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+            mapped = _cluster_objects_http_error(exc)
+            if mapped is not None and mapped is not exc:
+                raise mapped from exc
+            raise
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+
+def _cluster_object_resolve_placement(placement_id, server_id):
+    """placement 运行时 seam：Task6 实现真实 lookup。
+
+    约定返回 {"server_id", "domain", "owner"}；当前默认 fail-closed，避免在
+    Task6 接入前接受任何伪造 placement。Task4 测试只 mock 此函数，鉴权/DB/
+    对象核心均为真实执行。
+    """
+    raise HTTPException(410, "placement 不存在或已过期")
+
+
+def _cluster_objects_register_sync(server_id, payload):
+    if not isinstance(payload, dict):
+        raise HTTPException(400, "请求体必须是 JSON 对象")
+    extra = set(payload) - {"placement_id", "objects"}
+    if extra:
+        raise HTTPException(
+            400, "不支持的字段: " + ",".join(sorted(str(k) for k in extra)))
+    pid = payload.get("placement_id")
+    if not isinstance(pid, str) or not _PLACEMENT_ID_RE.fullmatch(pid):
+        raise HTTPException(400, "placement_id 非法")
+    if "objects" not in payload:
+        raise HTTPException(400, "缺少 objects")
+    placement = _cluster_object_resolve_placement(pid, server_id)
+    if not isinstance(placement, dict):
+        raise HTTPException(410, "placement 无效或已过期")
+    if placement.get("server_id") != server_id:
+        raise HTTPException(404, "placement 不属于当前节点")
+    try:
+        domain = cluster_objects.validate_domain(placement.get("domain"))
+        owner = cluster_objects.validate_owner(placement.get("owner"))
+    except cluster_objects.ObjectValidationError as exc:
+        raise HTTPException(410, "placement 数据无效") from exc
+    objects = payload.get("objects")
+    return _cluster_objects_call(
+        lambda conn: cluster_objects.register_objects(
+            conn, server_id=server_id, domain=domain, owner=owner,
+            objects=objects, now=time.time()),
+        write=True)
+
+
+def _cluster_objects_report_sync(server_id, payload):
+    if not isinstance(payload, dict):
+        raise HTTPException(400, "请求体必须是 JSON 对象")
+    extra = set(payload) - {"objects"}
+    if extra:
+        raise HTTPException(
+            400, "不支持的字段: " + ",".join(sorted(str(k) for k in extra)))
+    if "objects" not in payload:
+        raise HTTPException(400, "缺少 objects")
+    objects = payload.get("objects")
+    return _cluster_objects_call(
+        lambda conn: cluster_objects.report_objects(
+            conn, server_id=server_id, objects=objects, now=time.time()),
+        write=True)
+
+
+def _cluster_json_no_constants(_value):
+    raise ValueError("非有限数值")
+
+
+def _cluster_json_unique_pairs(pairs):
+    out = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError("JSON 键重复")
+        out[key] = value
+    return out
+
+
+def _cluster_json_depth_check(value, depth=0):
+    if depth > 16:
+        raise ValueError("JSON 嵌套过深")
+    if isinstance(value, dict):
+        for item in value.values():
+            _cluster_json_depth_check(item, depth + 1)
+    elif isinstance(value, list):
+        for item in value:
+            _cluster_json_depth_check(item, depth + 1)
+
+
+async def _cluster_object_read_json(request):
+    chunks = []
+    total = 0
+    async for chunk in request.stream():
+        if not chunk:
+            continue
+        total += len(chunk)
+        if total > _CLUSTER_OBJECTS_MAX_BODY:
+            raise HTTPException(413, "请求体超过 1 MiB 上限")
+        chunks.append(chunk)
+    if total == 0:
+        raise HTTPException(400, "请求体不是合法 JSON")
+    try:
+        text = b"".join(chunks).decode("utf-8")
+        payload = json.loads(
+            text, parse_constant=_cluster_json_no_constants,
+            object_pairs_hook=_cluster_json_unique_pairs)
+        _cluster_json_depth_check(payload)
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError,
+            RecursionError):
+        raise HTTPException(400, "请求体不是合法 JSON")
+    if not isinstance(payload, dict):
+        raise HTTPException(400, "请求体必须是 JSON 对象")
+    return payload
+
+
+@app.post("/api/cluster/objects/register")
+async def api_cluster_objects_register(request: Request):
+    """节点令牌注册对象；server 由令牌映射，domain/owner 由 placement 推导。"""
+    sid = _node_lease_auth(request)
+    payload = await _cluster_object_read_json(request)
+    objects = await run_in_threadpool(
+        _cluster_objects_register_sync, sid, payload)
+    return {"ok": True, "objects": objects}
+
+
+@app.post("/api/cluster/objects/report")
+async def api_cluster_objects_report(request: Request):
+    """节点令牌按全局对象 ID 更新状态/路径；不依赖长期 placement。"""
+    sid = _node_lease_auth(request)
+    payload = await _cluster_object_read_json(request)
+    objects = await run_in_threadpool(
+        _cluster_objects_report_sync, sid, payload)
+    return {"ok": True, "objects": objects}
+
+
+def _cluster_objects_viewer(request):
+    """网页/API Key 统一身份；匿名 401。返回 (owner, is_admin)。"""
+    values = request.query_params.getlist("apikey")
+    if len(values) > 1:
+        raise HTTPException(400, "参数重复: apikey")
+    raw_key = str(values[0] or "").strip() if values else ""
+    admin = _is_admin(request)
+    if raw_key:
+        ok, info = _key_valid(raw_key)
+        authed = bool(ok and info and info.get("name") != "anonymous")
+    else:
+        authed = bool(_api_authed(None, request))
+    if not authed and not admin:
+        raise HTTPException(401, "需要登录或 API Key")
+    owner = _request_identity(request, raw_key or None)
+    if not admin and (not owner or owner.endswith(":anonymous")):
+        raise HTTPException(401, "需要登录或 API Key")
+    return owner, admin
+
+
+def _cluster_objects_list_params(request):
+    qp = request.query_params
+    allowed = {"apikey", "domain", "kind", "status", "server_id", "sort",
+               "order", "limit", "offset"}
+    for key in qp.keys():
+        if key not in allowed:
+            raise HTTPException(400, f"不支持参数: {key}")
+        if len(qp.getlist(key)) != 1:
+            raise HTTPException(400, f"参数重复: {key}")
+    domain = qp.get("domain")
+    kind = qp.get("kind")
+    status = qp.get("status")
+    server_id = qp.get("server_id")
+    sort = qp.get("sort") if "sort" in qp else "created_at"
+    order = qp.get("order") if "order" in qp else "desc"
+    try:
+        if domain is not None:
+            domain = cluster_objects.validate_domain(domain)
+        if kind is not None:
+            kind = cluster_objects.validate_kind(kind)
+        if status is not None:
+            status = cluster_objects.validate_status(status)
+        if server_id is not None:
+            server_id = cluster_objects.validate_server_id(server_id)
+    except cluster_objects.ObjectValidationError as exc:
+        raise HTTPException(400, str(exc))
+    limit_raw = qp.get("limit")
+    offset_raw = qp.get("offset")
+    if limit_raw is None:
+        limit = cluster_objects.DEFAULT_LIST_LIMIT
+    else:
+        if not re.fullmatch(r"[0-9]{1,6}", limit_raw):
+            raise HTTPException(400, "limit 非法")
+        limit = int(limit_raw)
+        if not 1 <= limit <= cluster_objects.MAX_LIST_LIMIT:
+            raise HTTPException(
+                400, f"limit 必须在 1~{cluster_objects.MAX_LIST_LIMIT} 之间")
+    if offset_raw is None:
+        offset = 0
+    else:
+        if not re.fullmatch(r"[0-9]{1,7}", offset_raw):
+            raise HTTPException(400, "offset 非法")
+        offset = int(offset_raw)
+        if not 0 <= offset <= cluster_objects.MAX_LIST_OFFSET:
+            raise HTTPException(
+                400, f"offset 必须在 0~{cluster_objects.MAX_LIST_OFFSET} 之间")
+    if sort not in ("created_at", "updated_at", "object_id", "kind",
+                    "domain", "status"):
+        raise HTTPException(400, "sort 非法")
+    if not isinstance(order, str) or order.lower() not in ("asc", "desc"):
+        raise HTTPException(400, "order 必须是 asc/desc")
+    return {
+        "domain": domain, "kind": kind, "status": status,
+        "server_id": server_id, "sort": sort, "order": order.lower(),
+        "limit": limit, "offset": offset,
+    }
+
+
+@app.get("/api/cluster/objects")
+@app.get("/api/objects")
+def api_cluster_objects_list(request: Request):
+    viewer_owner, admin = _cluster_objects_viewer(request)
+    params = _cluster_objects_list_params(request)
+    data = _cluster_objects_call(
+        lambda conn: cluster_objects.list_objects(
+            conn, viewer_owner=viewer_owner, is_admin=admin, **params),
+        write=False)
+    resp = JSONResponse({"ok": True, **data})
+    resp.headers["X-Total-Count"] = str(data["total"])
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+def _cluster_objects_resolve_viewer(object_id, *, viewer_owner=None,
+                                    is_admin=False,
+                                    expected_server_id=None):
+    if (not isinstance(object_id, str)
+            or not cluster_objects.OBJECT_ID_RE.fullmatch(object_id)):
+        raise HTTPException(404, "对象不存在")
+
+    def fn(conn):
+        if expected_server_id is not None:
+            obj = cluster_objects.locate_for_server(
+                conn, object_id, expected_server_id)
+            cluster_objects.authorize_object(
+                obj, viewer_owner=viewer_owner, is_admin=is_admin)
+        else:
+            obj = cluster_objects.get_authorized(
+                conn, object_id, viewer_owner=viewer_owner,
+                is_admin=is_admin)
+        return cluster_objects.public_object(obj)
+
+    return _cluster_objects_call(fn, write=False)
+
+
+@app.get("/api/cluster/objects/{object_id}")
+@app.get("/api/objects/{object_id}")
+def api_cluster_object_get(object_id: str, request: Request):
+    viewer_owner, admin = _cluster_objects_viewer(request)
+    obj = _cluster_objects_resolve_viewer(
+        object_id, viewer_owner=viewer_owner, is_admin=admin)
+    return {"ok": True, "object": obj}
+
+
+def _cluster_object_remote_delete(obj):
+    """Task10 原节点回源删除 seam；未接入前 fail-closed，禁止只删索引。
+
+    Task10 必须按 obj["server_id"] 回源原节点、再次鉴权并确认删除成功后才返回。
+    """
+    raise HTTPException(503, "原节点回源删除尚未接入")
+
+
+@app.delete("/api/cluster/objects/{object_id}")
+@app.delete("/api/objects/{object_id}")
+def api_cluster_object_delete(object_id: str, request: Request):
+    viewer_owner, admin = _cluster_objects_viewer(request)
+    obj = _cluster_objects_resolve_viewer(
+        object_id, viewer_owner=viewer_owner, is_admin=admin)
+    # 先按真实 server_id 回源并确认删除成功，之后才允许删除中心索引
+    _cluster_object_remote_delete(obj)
+    deleted = _cluster_objects_delete_record(
+        object_id, viewer_owner=viewer_owner, is_admin=admin,
+        expected_server_id=obj.get("server_id"))
+    return {"ok": True, "object": deleted}
+
+
+def _cluster_objects_delete_record(object_id, *, viewer_owner=None,
+                                   is_admin=False,
+                                   expected_server_id=None):
+    """节点回源删除已确认成功后，删除中心索引记录（真实鉴权/DB）。
+
+    Task4 只提供核心记录删除入口，不伪造节点文件已删除；Task10 回源流程须先完成
+    原节点定位、鉴权与远端删除，再调用本函数。
+    """
+    if (not isinstance(object_id, str)
+            or not cluster_objects.OBJECT_ID_RE.fullmatch(object_id)):
+        raise HTTPException(404, "对象不存在")
+
+    def fn(conn):
+        obj = cluster_objects.delete_object_record(
+            conn, object_id, viewer_owner=viewer_owner,
+            is_admin=is_admin, expected_server_id=expected_server_id)
+        return cluster_objects.public_object(obj)
+
+    return _cluster_objects_call(fn, write=True)
+
+
+def _cluster_object_input_servers(fields, *, viewer_owner=None,
+                                  is_admin=False):
+    return _cluster_objects_call(
+        lambda conn: cluster_objects.resolve_input_servers(
+            conn, fields, viewer_owner=viewer_owner, is_admin=is_admin),
+        write=False)
+
+
+def _cluster_object_resolve_legacy(local_id, *, viewer_owner=None,
+                                   is_admin=False, kind=None, domain=None):
+    def fn(conn):
+        obj = cluster_objects.resolve_legacy_object(
+            conn, local_id, viewer_owner=viewer_owner, is_admin=is_admin,
+            kind=kind, domain=domain)
+        return cluster_objects.public_object(obj)
+
+    return _cluster_objects_call(fn, write=False)
 
 
 def _agent_server_cfg(sid):
