@@ -59,11 +59,49 @@ class NewModelTests(unittest.TestCase):
             calls.append((model_key, prompt, w, h, seed))
             return {"model": model_key, "status": "ok", "image": "x.png"}
 
-        with mock.patch.object(imagehub, "_run_comfy", side_effect=fake_comfy):
+        with mock.patch.dict(imagehub._settings,
+                             {"model_enabled": {"nemotron": True}}), \
+                mock.patch.object(imagehub, "_run_comfy",
+                                  side_effect=fake_comfy):
             res = imagehub._run_model_impl("nemotron", "a cat", 1024, 1024,
                                            42, backend="direct")
         self.assertEqual(res["status"], "ok")
         self.assertEqual(calls, [("nemotron", "a cat", 1024, 1024, 42)])
+
+    def test_local_model_enabled_unconfigured_defaults_disabled(self):
+        with mock.patch.dict(imagehub._settings,
+                             {"img_models": {}, "model_enabled": {}}):
+            self.assertFalse(imagehub._model_enabled("qwen"))
+            self.assertFalse(imagehub._model_enabled("flux2klein"))
+            self.assertFalse(imagehub._model_enabled("nemotron"))
+
+    def test_local_model_enabled_explicit_true(self):
+        with mock.patch.dict(imagehub._settings,
+                             {"img_models": {},
+                              "model_enabled": {"qwen": True}}):
+            self.assertTrue(imagehub._model_enabled("qwen"))
+            self.assertFalse(imagehub._model_enabled("zimage"))
+
+    def test_local_model_enabled_legacy_configured_row_stays_enabled(self):
+        with mock.patch.dict(imagehub._settings, {
+            "img_models": {
+                "qwen": {"gpus": [0], "workers": 1},
+                "moss": {"workers": 2},
+            },
+            "model_enabled": {},
+        }):
+            self.assertTrue(imagehub._model_enabled("qwen"))
+            self.assertTrue(imagehub._model_enabled("moss"))
+            self.assertFalse(imagehub._model_enabled("zimage"))
+
+    def test_local_model_enabled_explicit_false_disables(self):
+        with mock.patch.dict(imagehub._settings, {
+            "img_models": {"qwen": {"gpus": [0], "workers": 1,
+                                    "enabled": False}},
+            "model_enabled": {"qwen": True, "flux2klein": False},
+        }):
+            self.assertFalse(imagehub._model_enabled("qwen"))
+            self.assertFalse(imagehub._model_enabled("flux2klein"))
 
     def test_aliases(self):
         self.assertEqual(imagehub.MODEL_ALIASES["flux"], "flux2klein")
