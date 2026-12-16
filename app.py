@@ -30,6 +30,7 @@ import os
 import queue
 import queue_sched
 import placement
+import placement_runtime
 import cluster_objects
 import forward_spool
 try:
@@ -8537,6 +8538,7 @@ def api_server_drain(sid: str, request: Request):
 _CLUSTER_DOMAINS = ("IMG", "VID", "TTS", "ASR", "OCR", "PADDLEOCR")
 _cluster_cv = threading.Condition()
 _cluster_leases = {}      # lease_id -> dict
+_cluster_lease_shapes = {}  # lease_id -> 不可变组完整形状（gpus/workers/mem/cards/capacity/workers_map）
 _cluster_waiters = []     # [{id, server_id, domain, group_id, gpus:set, workers, mem, enqueued_at, lease}]
 _cluster_epoch = {}       # server_id -> int
 _cluster_status = {}      # (server_id, domain) -> dict
@@ -8619,6 +8621,46 @@ def _cluster_managed(server_id):
         return []
 
 
+_CLUSTER_LEASE_SHAPES_DDL = """CREATE TABLE IF NOT EXISTS cluster_lease_shapes(
+    lease_id TEXT PRIMARY KEY, server_id TEXT, domain TEXT, group_id TEXT,
+    shape TEXT, updated DOUBLE PRECISION)"""
+
+
+def _cluster_lease_shape_put(lease, shape):
+    """持久化不可变组完整形状（不改 cluster_leases 既有列协议）。
+
+    写库成功后才发布内存形状；失败抛出，由调用方回滚新组并返回 503。
+    """
+    norm = placement_runtime.normalize_group_shape(shape)
+    if norm is None:
+        raise ValueError("group shape 非法")
+    lid = str(lease.get("lease_id") or "")
+    if not lid:
+        raise ValueError("lease_id 非法")
+    raw = json.dumps(norm, sort_keys=True, separators=(",", ":"))
+    sid = str(lease.get("server_id") or "")
+    dom = str(lease.get("domain") or "")
+    gid = _cluster_stored_group_id(lease.get("group_id"))
+    now = time.time()
+    conn = db()
+    try:
+        conn.execute(_CLUSTER_LEASE_SHAPES_DDL)
+        cur = conn.execute(
+            "UPDATE cluster_lease_shapes SET server_id=?, domain=?, "
+            "group_id=?, shape=?, updated=? WHERE lease_id=?",
+            (sid, dom, gid, raw, now, lid))
+        if cur.rowcount == 0:
+            conn.execute(
+                "INSERT INTO cluster_lease_shapes(lease_id,server_id,domain,"
+                "group_id,shape,updated) VALUES(?,?,?,?,?,?)",
+                (lid, sid, dom, gid, raw, now))
+        conn.commit()
+    finally:
+        conn.close()
+    _cluster_lease_shapes[lid] = norm
+    return norm
+
+
 def _cluster_ensure():
     global _cluster_ready, _cluster_sweeper
     with _cluster_cv:
@@ -8666,6 +8708,7 @@ def _cluster_ensure():
                         "group_id TEXT NOT NULL DEFAULT 'default'")
             except Exception:
                 pass  # SQLite 已有 group_id 列；旧行由 ALTER 默认值回填为 default
+            conn.execute(_CLUSTER_LEASE_SHAPES_DDL)
             # 过期只转 unknown，绝不转 released；重启后仍须恢复原卡占用。
             conn.execute(
                 "UPDATE cluster_leases SET state='unknown', updated=? "
@@ -8683,6 +8726,10 @@ def _cluster_ensure():
                 "SELECT lease_id,server_id,domain,gpus,workers,mem_budget_mb,"
                 "epoch,state,expires_at,created,group_id FROM cluster_leases "
                 "WHERE state='active' OR state='unknown'").fetchall()
+            shape_rows = conn.execute(
+                "SELECT s.lease_id, s.shape FROM cluster_lease_shapes s "
+                "JOIN cluster_leases l ON l.lease_id=s.lease_id "
+                "WHERE l.state IN ('active','unknown')").fetchall()
         finally:
             conn.close()
         for sid, max_epoch in epoch_rows:
@@ -8703,6 +8750,15 @@ def _cluster_ensure():
                 "epoch": int(epoch or 0),
                 "state": state, "expires_at": float(exp or 0),
                 "created": float(created or 0)}
+        _cluster_lease_shapes.clear()
+        for lid, raw_shape in shape_rows:
+            try:
+                parsed = json.loads(raw_shape or "")
+            except Exception:
+                continue
+            norm = placement_runtime.normalize_group_shape(parsed)
+            if norm is not None:
+                _cluster_lease_shapes[str(lid)] = norm
         _cluster_ready = True
         _cluster_sweeper = threading.Thread(target=_cluster_sweep_loop,
                                             name="cluster-sweep", daemon=True)
@@ -9420,6 +9476,8 @@ def api_cluster_release(req: dict, request: Request):
         ok = _cluster_release_locked(lid, int(epoch))
         if ok:
             _cluster_dispatch_waiters_locked()
+    if ok:
+        _cluster_placement_notify()
     return {"ok": True}
 
 
@@ -9478,6 +9536,197 @@ def api_cluster_lease_acquire(req: dict, request: Request):
             "workers": l["workers"], "expires_at": l["expires_at"]}
 
 
+# ==================== 中心放置运行时（0.39.83 Task6） ====================
+_placement_manager_instance = None
+_placement_manager_lock = threading.RLock()
+_CLUSTER_PLACEMENT_TTL_S = 600.0
+
+
+def _placement_candidates_for(domain, model, input_servers, now):
+    return _cluster_placement_candidates(
+        domain, model, now=now, input_servers=input_servers)
+
+
+def _placement_acquire_candidate(candidate, ttl_s):
+    """创建或复用不可变租约组；复用必须匹配完整形状（含 workers_map/
+    cards/capacity），不复用形状不明或变化的历史组。"""
+    if not isinstance(candidate, dict):
+        return None
+    shape = placement_runtime.normalize_group_shape({
+        "gpus": candidate.get("gpus"),
+        "workers": candidate.get("group_workers",
+                                 candidate.get("workers")),
+        "mem_budget_mb": candidate.get("mem",
+                                       candidate.get("mem_budget_mb", 0)),
+        "cards": candidate.get("cards"),
+        "capacity": candidate.get("capacity"),
+        "workers_map": candidate.get("workers_map"),
+    })
+    if shape is None:
+        return None
+    sid = candidate.get("server_id")
+    dom = str(candidate.get("domain") or "").upper()
+    gid = candidate.get("group_id")
+    if (not isinstance(sid, str) or not sid or dom not in _CLUSTER_DOMAINS
+            or not isinstance(gid, str) or not gid):
+        return None
+    try:
+        _cluster_group_id(gid)
+    except ValueError:
+        return None
+    gpus = list(shape["gpus"])
+    workers = int(shape["workers"])
+    mem = int(shape["mem_budget_mb"])
+    ttl = int(ttl_s or 0)
+    with _cluster_cv:
+        _cluster_ensure()
+        now = time.time()
+        for l in list(_cluster_leases.values()):
+            if l["server_id"] != sid or l["domain"] != dom:
+                continue
+            _cluster_expire_locked(l, now)
+        existing = None
+        for l in _cluster_leases.values():
+            if (l["server_id"] == sid and l["domain"] == dom
+                    and _cluster_stored_group_id(l.get("group_id")) == gid
+                    and l["state"] == "active"):
+                if existing is not None:
+                    return None
+                existing = l
+        created = existing is None
+        if not created:
+            l = existing
+            if (set(l.get("gpus") or []) != set(gpus)
+                    or int(l.get("workers") or 0) != workers
+                    or int(l.get("mem_budget_mb") or 0) != mem):
+                return None
+            stored = _cluster_lease_shapes.get(l["lease_id"])
+            if stored is None or stored != shape:
+                return None
+        try:
+            lease = _cluster_acquire(
+                sid, dom, gpus, workers, mem, ttl, 0, group_id=gid)
+        except (TimeoutError, ValueError):
+            return None
+        except placement_runtime.PlacementError:
+            raise
+        except Exception as exc:
+            logger.warning("placement lease acquire failed", exc_info=True)
+            raise placement_runtime.PlacementStorageError(
+                "租约存储故障") from exc
+        if not created:
+            if lease.get("lease_id") != existing.get("lease_id"):
+                return None
+        else:
+            try:
+                _cluster_lease_shape_put(lease, shape)
+            except Exception as exc:
+                logger.warning(
+                    "placement lease shape store failed", exc_info=True)
+                try:
+                    if _cluster_release_locked(
+                            lease["lease_id"], lease["epoch"]):
+                        _cluster_dispatch_waiters_locked()
+                except Exception:
+                    pass
+                raise placement_runtime.PlacementStorageError(
+                    "租约形状存储故障") from exc
+        return {
+            "lease_id": lease["lease_id"],
+            "server_id": lease["server_id"],
+            "domain": lease["domain"],
+            "group_id": _cluster_stored_group_id(lease.get("group_id")),
+            "gpus": sorted(int(g) for g in lease["gpus"]),
+            "workers": int(lease["workers"]),
+            "mem_budget_mb": int(lease["mem_budget_mb"]),
+            "epoch": int(lease["epoch"]),
+            "state": lease["state"],
+            "expires_at": float(lease.get("expires_at") or 0.0),
+            "created_new": bool(created),
+            "shape": copy.deepcopy(shape),
+        }
+
+
+def _placement_release_lease(lease_id, epoch):
+    with _cluster_cv:
+        _cluster_ensure()
+        ok = _cluster_release_locked(lease_id, epoch)
+        if ok:
+            _cluster_dispatch_waiters_locked()
+        return bool(ok)
+
+
+def _placement_lease_get(lease_id):
+    with _cluster_cv:
+        _cluster_ensure()
+        l = _cluster_leases.get(str(lease_id or ""))
+        if not l:
+            return None
+        now = time.time()
+        if l["state"] == "active":
+            _cluster_expire_locked(l, now)
+        out = {
+            "lease_id": l["lease_id"],
+            "server_id": l["server_id"],
+            "domain": l["domain"],
+            "group_id": _cluster_stored_group_id(l.get("group_id")),
+            "gpus": sorted(int(g) for g in l["gpus"]),
+            "workers": int(l["workers"]),
+            "mem_budget_mb": int(l["mem_budget_mb"]),
+            "epoch": int(l["epoch"]),
+            "state": l["state"],
+            "expires_at": float(l.get("expires_at") or 0.0),
+            "created": float(l.get("created") or 0.0),
+        }
+        shape = _cluster_lease_shapes.get(l["lease_id"])
+        if shape is not None:
+            out["shape"] = copy.deepcopy(shape)
+        return out
+
+
+def _get_placement_manager():
+    global _placement_manager_instance
+    with _placement_manager_lock:
+        if _placement_manager_instance is None:
+            _placement_manager_instance = placement_runtime.PlacementManager(
+                _placement_candidates_for, _placement_acquire_candidate,
+                release_fn=_placement_release_lease,
+                lease_lookup_fn=_placement_lease_get,
+                queue_limit=lambda: _queue_limit(),
+                queue_timeout=lambda: _queue_timeout(),
+                placement_ttl_s=_CLUSTER_PLACEMENT_TTL_S)
+        return _placement_manager_instance
+
+
+def _cluster_placement_reset_state():
+    global _placement_manager_instance
+    with _placement_manager_lock:
+        _placement_manager_instance = None
+    _cluster_lease_shapes.clear()
+
+
+def _cluster_placement_notify():
+    mgr = _placement_manager_instance
+    if mgr is None:
+        return
+    try:
+        mgr.notify()
+    except Exception:
+        logger.warning("placement notify failed", exc_info=True)
+
+
+async def _cluster_place(domain, model, owner=None, **kwargs):
+    return await _get_placement_manager().place(
+        domain, model, owner, **kwargs)
+
+
+def _cluster_adopt_sync(server_id, payload):
+    try:
+        return _get_placement_manager().adopt(payload, server_id=server_id)
+    except placement_runtime.PlacementError as exc:
+        raise HTTPException(exc.status_code, exc.detail)
+
+
 def _node_lease_owned(lid, epoch, dom, sid, allow_unknown=False):
     with _cluster_cv:
         _cluster_ensure()
@@ -9509,6 +9758,8 @@ def api_cluster_lease_release(req: dict, request: Request):
         ok = _cluster_release_locked(l["lease_id"], int(epoch))
         if ok:
             _cluster_dispatch_waiters_locked()
+    if ok:
+        _cluster_placement_notify()
     return {"ok": bool(ok)}
 
 
@@ -9532,6 +9783,19 @@ def api_cluster_lease_renew(req: dict, request: Request):
         _cluster_write_lease(updated)
         l["expires_at"] = updated["expires_at"]
     return {"ok": True, "expires_at": l["expires_at"]}
+
+
+@app.post("/api/cluster/lease/adopt")
+async def api_cluster_lease_adopt(request: Request):
+    """节点按 placement_id 兑换预分配租约（X-Agent-Token，严格外部契约）。
+
+    先鉴权再读严格 JSON；server_id 只来自令牌，请求体自报 server_id 被忽略。
+    成功返回当前 lease_id/epoch 并进入 DOMAIN_OWNED；过期/撤销 410，
+    形状/域/模型/组不符 400，错误节点/owner 404。
+    """
+    sid = _node_lease_auth(request)
+    payload = await _cluster_object_read_json(request)
+    return await run_in_threadpool(_cluster_adopt_sync, sid, payload)
 
 
 @app.get("/api/cluster/config")
@@ -9732,6 +9996,7 @@ def _cluster_heartbeat_put(server_id: str, req: dict) -> dict:
             conn.close()
     except Exception:
         logger.warning("cluster heartbeat 写入失败", exc_info=True)
+    _cluster_placement_notify()
     return {"ok": True}
 
 
@@ -9939,6 +10204,9 @@ def _cluster_placement_candidates(domain, model, *, now=None,
                 "model": model,
                 "group_id": gid,
                 "gpus": sorted(group_gpus),
+                "group_workers": int(group_workers),
+                "mem": int(group_mem),
+                "workers_map": copy.deepcopy(group.get("workers_map") or {}),
                 "cards": int(group.get("cards") or len(group_gpus)),
                 "capacity": group_capacity,
                 "effective_workers": ew,
@@ -10123,13 +10391,15 @@ def _cluster_objects_call(fn, *, write=False):
 
 
 def _cluster_object_resolve_placement(placement_id, server_id):
-    """placement 运行时 seam：Task6 实现真实 lookup。
+    """placement 运行时 resolver：由真实 placement 记录推导 server/domain/owner。
 
-    约定返回 {"server_id", "domain", "owner"}；当前默认 fail-closed，避免在
-    Task6 接入前接受任何伪造 placement。Task4 测试只 mock 此函数，鉴权/DB/
-    对象核心均为真实执行。
+    过期、撤销、未派发或租约失效的 placement 一律 fail-closed 410；server 归属
+    由 Task4 按令牌映射结果再次 404 校验。Task4 测试仍可对明确 seam 做 mock。
     """
-    raise HTTPException(410, "placement 不存在或已过期")
+    res = _get_placement_manager().resolve_placement(placement_id, server_id)
+    if not isinstance(res, dict):
+        raise HTTPException(410, "placement 不存在或已过期")
+    return res
 
 
 def _cluster_objects_register_sync(server_id, payload):
