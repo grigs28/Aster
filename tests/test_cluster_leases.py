@@ -137,11 +137,24 @@ class ClusterLeaseGroupTests(_TempDBTestCase):
             side_effect=lambda lease: self.writes.append(copy.deepcopy(lease)))
         self._p_servers = mock.patch.dict(
             imagehub._settings, {"servers": self._servers}, clear=False)
+        self._wait_events = {}
+        self._real_cluster_wait = imagehub._cluster_cv.wait
+
+        def _wait_spy(timeout=None):
+            ev = self._wait_events.get(threading.current_thread().name)
+            if ev is not None:
+                ev.set()
+            return self._real_cluster_wait(timeout)
+
+        self._p_wait = mock.patch.object(
+            imagehub._cluster_cv, "wait", side_effect=_wait_spy)
         self._p_managed.start()
         self._p_write.start()
         self._p_servers.start()
+        self._p_wait.start()
 
     def tearDown(self):
+        self._p_wait.stop()
         self._p_servers.stop()
         self._p_write.stop()
         self._p_managed.stop()
@@ -175,7 +188,7 @@ class ClusterLeaseGroupTests(_TempDBTestCase):
             time.sleep(0.01)
         return pred()
 
-    def _start_acquire(self, *args, **kwargs):
+    def _start_acquire(self, *args, name=None, **kwargs):
         out = {}
 
         def run():
@@ -184,9 +197,15 @@ class ClusterLeaseGroupTests(_TempDBTestCase):
             except BaseException as exc:  # noqa: BLE001 - 测试记录异常
                 out["error"] = exc
 
-        thread = threading.Thread(target=run, daemon=True)
+        thread = threading.Thread(target=run, daemon=True, name=name)
         thread.start()
         return thread, out
+
+    def _wait_entered_event(self, name):
+        """等待线程进入 _cluster_cv.wait 的条件事件（替代固定 sleep 猜测）。"""
+        ev = threading.Event()
+        self._wait_events[name] = ev
+        return ev
 
     def test_four_single_card_groups_across_servers_independent_release(self):
         """ai04/ai05 四张卡各自成独立单卡组，可逐组独立释放。"""
@@ -376,9 +395,10 @@ class ClusterLeaseGroupTests(_TempDBTestCase):
         self.assertTrue(self._wait_until(
             lambda: len(imagehub._cluster_waiters) == 2))
         # 同组并发重试共享同组 waiter，不新增 waiter、不并集
+        t3_entered = self._wait_entered_event("same-group-retry")
         t3, out3 = self._start_acquire(
-            "ai04", "IMG", [0], 1, 0, 0, 5, "i1")
-        time.sleep(0.1)
+            "ai04", "IMG", [0], 1, 0, 0, 5, "i1", name="same-group-retry")
+        self.assertTrue(t3_entered.wait(timeout=2))
         self.assertEqual(len(imagehub._cluster_waiters), 2)
         by_group = {w["group_id"]: w for w in imagehub._cluster_waiters}
         self.assertEqual(set(by_group), {"i1", "i2"})
@@ -551,6 +571,192 @@ class ClusterLeaseGroupTests(_TempDBTestCase):
         new = self._acquire("ai04", "IMG", [2], group_id="new-g")
         self.assertEqual(new["gpus"], {2})
 
+    def test_same_domain_unknown_blocks_active_group_idempotent_acquire(self):
+        """Important1：同域 unknown/draining/expired 检查先于同组 active 幂等复用。
+
+        g1 active GPU0 + g2 unknown GPU1 时，g1 同形状 acquire 必须立即 400，
+        租约、epoch 与等待队列保持完全不变。
+        """
+        g1 = self._acquire("ai04", "IMG", [0], group_id="g1")
+        holder_vid = self._acquire("ai04", "VID", [2], group_id="vid-hold")
+        g3_entered = self._wait_entered_event("g3-waiter")
+        t3, out3 = self._start_acquire(
+            "ai04", "IMG", [2], 1, 0, 0, 5, "g3", name="g3-waiter")
+        self.assertTrue(g3_entered.wait(timeout=2))
+        g2 = imagehub._cluster_grant(
+            "ai04", "IMG", {1}, 1, 0, 60, group_id="g2")
+        g2["state"] = "unknown"
+        leases_before = copy.deepcopy(imagehub._cluster_leases)
+        waiters_before = copy.deepcopy(imagehub._cluster_waiters)
+        epoch_before = copy.deepcopy(imagehub._cluster_epoch)
+        writes_before = len(self.writes)
+
+        with self.assertRaises(ValueError):
+            self._acquire("ai04", "IMG", [0], group_id="g1")
+        self.assertEqual(imagehub._cluster_leases, leases_before)
+        self.assertEqual(imagehub._cluster_waiters, waiters_before)
+        self.assertEqual(imagehub._cluster_epoch, epoch_before)
+        self.assertEqual(len(self.writes), writes_before)
+        self.assertEqual(g1["state"], "active")
+        self.assertEqual(g2["state"], "unknown")
+        self.assertNotIn("lease", out3)
+
+        # 清理：释放 unknown g2 与占用卡 2 的 VID，让等待线程正常结束
+        with imagehub._cluster_cv:
+            self.assertTrue(imagehub._cluster_release_locked(
+                g2["lease_id"], g2["epoch"]))
+            self.assertTrue(imagehub._cluster_release_locked(
+                holder_vid["lease_id"], holder_vid["epoch"]))
+            imagehub._cluster_dispatch_waiters_locked()
+        t3.join(timeout=3)
+        self.assertFalse(t3.is_alive())
+        self.assertEqual(out3["lease"]["group_id"], "g3")
+        self.assertEqual(out3["lease"]["gpus"], {2})
+
+    def test_shared_waiter_survives_short_timeout_subscriber(self):
+        """Important2：短超时订阅者离开不得删除仍被长超时订阅者使用的 waiter。"""
+        holder = self._acquire("ai04", "IMG", [0], group_id="hold-shared")
+        a_entered = self._wait_entered_event("sub-a")
+        ta, outa = self._start_acquire(
+            "ai04", "IMG", [0], 1, 0, 0, 1, "shared-waiter", name="sub-a")
+        self.assertTrue(a_entered.wait(timeout=2))
+        self.assertEqual(len(imagehub._cluster_waiters), 1)
+        waiter = imagehub._cluster_waiters[0]
+        b_entered = self._wait_entered_event("sub-b")
+        tb, outb = self._start_acquire(
+            "ai04", "IMG", [0], 1, 0, 0, 5, "shared-waiter", name="sub-b")
+        self.assertTrue(b_entered.wait(timeout=2))
+
+        # A 短超时先离开；waiter 必须继续保留给 B
+        ta.join(timeout=3)
+        self.assertFalse(ta.is_alive())
+        self.assertIsInstance(outa.get("error"), TimeoutError)
+        self.assertNotIn("lease", outa)
+        self.assertIn(waiter, imagehub._cluster_waiters)
+        self.assertIsNone(waiter["lease"])
+
+        # 中途释放 GPU：B 必须被唤醒并拿到完整租约
+        self._release_lease(holder)
+        tb.join(timeout=3)
+        self.assertFalse(tb.is_alive())
+        self.assertNotIn("error", outb)
+        lease = outb["lease"]
+        self.assertEqual(lease["group_id"], "shared-waiter")
+        self.assertEqual(lease["gpus"], {0})
+        self.assertIs(self._active_for_group(
+            "ai04", "IMG", "shared-waiter")[0], lease)
+        self.assertNotIn(waiter, imagehub._cluster_waiters)
+
+    def test_shared_waiter_grant_returns_same_lease_to_all_subscribers(self):
+        """同组共享 waiter 授予后所有订阅者读取同一 lease_id/epoch。"""
+        holder = self._acquire("ai04", "IMG", [1], group_id="hold-shared2")
+        e1 = self._wait_entered_event("sub-1")
+        t1, out1 = self._start_acquire(
+            "ai04", "IMG", [1], 1, 0, 0, 5, "shared-grant", name="sub-1")
+        self.assertTrue(e1.wait(timeout=2))
+        e2 = self._wait_entered_event("sub-2")
+        t2, out2 = self._start_acquire(
+            "ai04", "IMG", [1], 1, 0, 0, 5, "shared-grant", name="sub-2")
+        self.assertTrue(e2.wait(timeout=2))
+        self.assertEqual(len(imagehub._cluster_waiters), 1)
+        waiter = imagehub._cluster_waiters[0]
+
+        self._release_lease(holder)
+        t1.join(timeout=3)
+        t2.join(timeout=3)
+        self.assertFalse(t1.is_alive())
+        self.assertFalse(t2.is_alive())
+        self.assertNotIn("error", out1)
+        self.assertNotIn("error", out2)
+        l1, l2 = out1["lease"], out2["lease"]
+        self.assertIs(l1, l2)
+        self.assertEqual(l1["lease_id"], l2["lease_id"])
+        self.assertEqual(l1["epoch"], l2["epoch"])
+        self.assertEqual((l1["group_id"], l1["gpus"]),
+                         ("shared-grant", {1}))
+        self.assertNotIn(waiter, imagehub._cluster_waiters)
+
+    def test_granted_waiter_still_in_queue_not_reused_after_release(self):
+        """已授予但订阅者尚未移除的旧 waiter 不得被同组新 acquire 复用。"""
+        old = self._acquire("ai04", "IMG", [0], group_id="gw")
+        self._release_lease(old)
+        self.assertEqual(old["state"], "released")
+        stale = {
+            "id": "req-stale", "server_id": "ai04", "domain": "IMG",
+            "group_id": "gw", "gpus": {0}, "workers": 1, "mem": 0,
+            "enqueued_at": time.time() - 1, "lease": old, "ttl_s": 60,
+            "refs": 1,
+        }
+        imagehub._cluster_waiters.append(stale)
+        new = self._acquire("ai04", "IMG", [0], group_id="gw")
+        self.assertIsNot(new, old)
+        self.assertEqual(new["state"], "active")
+        self.assertEqual(new["gpus"], {0})
+        self.assertEqual(new["group_id"], "gw")
+        self.assertNotEqual(new["lease_id"], old["lease_id"])
+
+    def test_dispatch_grant_write_failure_preserves_waiters_epoch_and_cards(self):
+        """dispatch 授予写库失败不得改动 waiter 列表/顺序、epoch 或租约卡状态。"""
+        now = time.time()
+        w_new = {
+            "id": "req-new", "server_id": "ai04", "domain": "IMG",
+            "group_id": "wg-new", "gpus": {2}, "workers": 1, "mem": 0,
+            "enqueued_at": now, "lease": None, "ttl_s": 60, "refs": 1,
+        }
+        w_old = {
+            "id": "req-old", "server_id": "ai04", "domain": "IMG",
+            "group_id": "wg-old", "gpus": {1}, "workers": 1, "mem": 0,
+            "enqueued_at": now - 10, "lease": None, "ttl_s": 60, "refs": 1,
+        }
+        # 故意乱序放入，验证失败分支不会原地 sort 改变 waiter 状态
+        imagehub._cluster_waiters[:] = [w_new, w_old]
+        waiters_before = copy.deepcopy(imagehub._cluster_waiters)
+        leases_before = copy.deepcopy(imagehub._cluster_leases)
+        epoch_before = copy.deepcopy(imagehub._cluster_epoch)
+        imagehub._cluster_write_lease.side_effect = RuntimeError("db down")
+        with imagehub._cluster_cv:
+            with self.assertRaises(RuntimeError):
+                imagehub._cluster_dispatch_waiters_locked()
+        self.assertEqual(imagehub._cluster_waiters, waiters_before)
+        self.assertEqual(imagehub._cluster_leases, leases_before)
+        self.assertEqual(imagehub._cluster_epoch, epoch_before)
+        self.assertIsNone(w_old["lease"])
+        self.assertIsNone(w_new["lease"])
+
+        # 恢复写库后按 FCFS 授予，epoch 仅在写成功后推进
+        imagehub._cluster_write_lease.side_effect = (
+            lambda lease: self.writes.append(copy.deepcopy(lease)))
+        with imagehub._cluster_cv:
+            self.assertTrue(imagehub._cluster_dispatch_waiters_locked())
+        self.assertEqual(w_old["lease"]["epoch"], 1)
+        self.assertEqual(w_new["lease"]["epoch"], 2)
+        self.assertEqual(w_old["lease"]["group_id"], "wg-old")
+        self.assertEqual(w_new["lease"]["group_id"], "wg-new")
+        self.assertEqual(w_old["lease"]["gpus"], {1})
+        self.assertEqual(w_new["lease"]["gpus"], {2})
+
+    def test_multicard_renew_extends_whole_group_expiry(self):
+        """多卡租约 renew 只续整个组，不改形状/卡集合/group_id。"""
+        lease = self._acquire(
+            "ai04", "IMG", [0, 1], 2, 128, 60, 0, "renew-pair")
+        old_exp = lease["expires_at"]
+        writes_before = len(self.writes)
+        with mock.patch.object(imagehub, "_require_admin", return_value=None):
+            res = imagehub.api_cluster_renew(
+                {"lease_id": lease["lease_id"], "domain": "IMG",
+                 "epoch": lease["epoch"], "ttl_s": 900}, None)
+        self.assertTrue(res["ok"])
+        self.assertGreater(lease["expires_at"], old_exp)
+        self.assertEqual(lease["gpus"], {0, 1})
+        self.assertEqual((lease["workers"], lease["mem_budget_mb"]),
+                         (2, 128))
+        self.assertEqual(lease["group_id"], "renew-pair")
+        self.assertEqual(lease["state"], "active")
+        self.assertEqual(len(self.writes), writes_before + 1)
+        self.assertEqual(self.writes[-1]["lease_id"], lease["lease_id"])
+        self.assertEqual(self.writes[-1]["group_id"], "renew-pair")
+        self.assertEqual(self.writes[-1]["gpus"], {0, 1})
+
     def test_old_expand_conflict_with_other_domain_rejected(self):
         """旧自动扩容冲突场景：同组形状变化拒绝，旧租约保持原样；跨域占卡无法绕过。"""
         img = self._acquire("local", "IMG", [0])
@@ -670,6 +876,48 @@ class ClusterLeaseGroupPersistenceTests(_TempDBTestCase):
                 (lease_id,)).fetchone()
         finally:
             conn.close()
+
+    def test_opengauss_group_id_migration_explicit_and_idempotent(self):
+        """openGauss 迁移显式使用 ADD COLUMN IF NOT EXISTS group_id ... default。"""
+        statements = []
+
+        class _Recorder:
+            rowcount = 1
+
+            def execute(self, sql, *args):
+                statements.append(sql)
+                return self
+
+            def fetchall(self):
+                return []
+
+            def commit(self):
+                pass
+
+            def close(self):
+                pass
+
+        recorder = _Recorder()
+        with mock.patch.object(imagehub, "_pg_enabled", return_value=True), \
+                mock.patch.object(imagehub, "db", return_value=recorder), \
+                mock.patch.object(imagehub, "_cluster_sweep_loop",
+                                  return_value=None):
+            for _ in range(2):
+                imagehub._cluster_leases.clear()
+                imagehub._cluster_epoch.clear()
+                imagehub._cluster_ready = False
+                imagehub._cluster_sweeper = None
+                imagehub._cluster_ensure()
+        migrations = [s for s in statements
+                      if "ADD COLUMN" in s and "group_id" in s]
+        self.assertEqual(len(migrations), 2)
+        for sql in migrations:
+            self.assertIn(
+                "ALTER TABLE cluster_leases ADD COLUMN IF NOT EXISTS", sql)
+            self.assertIn("group_id TEXT NOT NULL DEFAULT 'default'", sql)
+        self.assertFalse([
+            s for s in statements
+            if "UPDATE cluster_leases" in s and "group_id" in s])
 
     def test_legacy_rows_migrate_to_default_and_restore_idempotent(self):
         self._drop_to_legacy_table()

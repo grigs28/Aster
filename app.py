@@ -8094,9 +8094,9 @@ def _cluster_release_locked(lease_id, epoch=None):
 def _cluster_dispatch_waiters_locked():
     """回填：按 enqueued_at 顺序，能放下的就授予。"""
     changed = False
-    _cluster_waiters.sort(key=lambda w: w["enqueued_at"])
+    ordered = sorted(_cluster_waiters, key=lambda w: w["enqueued_at"])
     remain = []
-    for w in _cluster_waiters:
+    for w in ordered:
         if w["lease"] is not None:
             remain.append(w)
             continue
@@ -8208,6 +8208,12 @@ def _cluster_acquire(server_id, domain, gpus, workers, mem, ttl_s, wait_s,
             if l["server_id"] != server_id or l["domain"] != domain:
                 continue
             _cluster_expire_locked(l, now)
+        # 同域未确认释放的租约（任意组）保守阻断新 acquire，不入队；
+        # 该检查必须先于同组 active 幂等复用，避免同域 unknown 期间返回 200。
+        if any(l["server_id"] == server_id and l["domain"] == domain
+               and l["state"] in ("unknown", "draining", "expired")
+               for l in _cluster_leases.values()):
+            raise ValueError("同域存在未确认释放的租约")
         # 同组已有 active 租约：同形状幂等返回；形状不同原子 400，不改旧组。
         for l in _cluster_leases.values():
             if (l["server_id"] != server_id or l["domain"] != domain
@@ -8218,16 +8224,12 @@ def _cluster_acquire(server_id, domain, gpus, workers, mem, ttl_s, wait_s,
                     and int(l["mem_budget_mb"]) == mem):
                 return l
             raise ValueError("同组已有租约但形状不一致")
-        # 同域未确认释放的租约（任意组）保守阻断新 acquire，不入队。
-        if any(l["server_id"] == server_id and l["domain"] == domain
-               and l["state"] in ("unknown", "draining", "expired")
-               for l in _cluster_leases.values()):
-            raise ValueError("同域存在未确认释放的租约")
         # 同组并发/重试共享本组 waiter；不同组各自独立，不得合并/求并集。
         w = None
         for x in _cluster_waiters:
             if (x["server_id"] == server_id and x["domain"] == domain
-                    and _cluster_stored_group_id(x.get("group_id")) == gid):
+                    and _cluster_stored_group_id(x.get("group_id")) == gid
+                    and x.get("lease") is None):
                 w = x
                 break
         if w is not None:
@@ -8236,6 +8238,7 @@ def _cluster_acquire(server_id, domain, gpus, workers, mem, ttl_s, wait_s,
                           and int(w.get("mem") or 0) == mem)
             if not same_shape:
                 raise ValueError("同组已有等待请求但形状不一致")
+            w["refs"] = int(w.get("refs") or 0) + 1
         else:
             if _cluster_free_gpus(server_id, gpus):
                 return _cluster_grant(
@@ -8245,24 +8248,23 @@ def _cluster_acquire(server_id, domain, gpus, workers, mem, ttl_s, wait_s,
                  "group_id": gid, "gpus": set(gpus),
                  "workers": workers, "mem": mem,
                  "enqueued_at": time.time(), "lease": None,
-                 "ttl_s": int(ttl_s or 0)}
+                 "ttl_s": int(ttl_s or 0), "refs": 1}
             _cluster_waiters.append(w)
         deadline = time.time() + max(0.0, float(wait_s or 0))
         while w["lease"] is None and time.time() < deadline:
             _cluster_cv.wait(min(1.0, max(0.05, deadline - time.time())))
-        if w["lease"] is None:
+        lease = w["lease"]
+        # 只有最后一个订阅者离开且未授予时才移除 waiter；已授予或仍有其它
+        # 订阅者等待时保留（授予后所有订阅者读取同一 lease_id/epoch）。
+        w["refs"] = max(0, int(w.get("refs") or 1) - 1)
+        if w["refs"] == 0:
             try:
                 _cluster_waiters.remove(w)
             except ValueError:
                 pass
+        if lease is None:
             raise TimeoutError("等待 GPU 租约超时")
-        # 已授予：从等待队列移除，避免 status 永远显示 waiting（同组并发/重试
-        # 共用同一个 w，重复移除会 ValueError，静默即可）
-        try:
-            _cluster_waiters.remove(w)
-        except ValueError:
-            pass
-        return w["lease"]
+        return lease
 
 
 @app.post("/api/cluster/acquire")
