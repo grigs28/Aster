@@ -278,7 +278,7 @@ UI 的 `vl16` 是 HPS API：
 ## 七、调度规则
 
 1. Aster 的互斥单位是**卡 `(server_id,gpu)`**；租约按不可变组 `(server_id,domain,group_id)` 管理，不是模型；同一张卡同一时刻一个 active 租约。同域可有多个独立组，但本网关当前只用默认组 `default`，不按请求拆分、不自动多组。
-2. MinerU 和我们的网关各自申请租约组；谁先拿到谁用，另一个等；同组同形状 acquire 幂等，同组形状不同 400，不同组独立等待不合并。
+2. MinerU 和我们的网关各自申请租约组；谁先拿到谁用，另一个等；同组同形状（`gpus/workers/mem_budget_mb` 完全一致）acquire 幂等，同组形状不同 400；`group_id` 为 1～64 位字母/数字/点/下划线/短横线、首字符字母或数字，非法 400，省略用 `default`（详见[设计](superpowers/specs/2026-12-16-independent-lease-groups-design.md)）；不同组独立等待不合并。
 3. 我们的租约组内部：
    - VL + PP-OCRv6 可同时加载；
    - 可同时/先后/按需加载；
@@ -289,7 +289,7 @@ UI 的 `vl16` 是 HPS API：
    - 租约等待超时 → `504 queue_timeout`；
    - VL/v6 启动失败 → `503 engine_unavailable`；
    - 租约释放失败 → 重试并告警，不能假装已释放。
-6. 空闲 TTL 到期 → 卸载引擎 → 释放租约 → GPU 0。
+6. TTL 到期只转 unknown/draining、整组卡继续占用、不自动回填；空闲/释放时卸载引擎并核验后，以正确 `lease_id/epoch` 显式整组释放 → GPU 0；同域未确认租约期间新 acquire 立即 400、不入队。
 
 ## 八、风险
 
