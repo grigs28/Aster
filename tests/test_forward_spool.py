@@ -16,6 +16,8 @@ import hmac
 import json
 import os
 import stat
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -161,6 +163,15 @@ async def _collect_response(resp):
     else:
         chunks.append(getattr(resp, "body", b""))
     return b"".join(chunks)
+
+
+async def _wait_until(predicate, timeout=1.0, interval=0.005):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        await asyncio.sleep(interval)
+    return bool(predicate())
 
 
 class _SeedKeyMixin:
@@ -974,7 +985,6 @@ class CenterForwardSpoolTests(_SeedKeyMixin, unittest.TestCase):
         self.assertEqual(self.budget.memory_used, 0)
 
     def test_timeout_408_cleanup(self):
-        fs = _fs()
         self.budget.memory_threshold = 4
 
         async def slow_receive():
@@ -1013,7 +1023,6 @@ class CenterForwardSpoolTests(_SeedKeyMixin, unittest.TestCase):
         self.assertEqual(os.listdir(self.dir), [])
 
     def test_cancel_during_slow_body_cleans_quota_and_count(self):
-        fs = _fs()
         self.budget.memory_threshold = 4
         before = imagehub._forward_active_count()
         started = asyncio.Event()
@@ -1073,6 +1082,7 @@ class CenterForwardSpoolTests(_SeedKeyMixin, unittest.TestCase):
             first = await it.__anext__()
             self.assertTrue(first)
             await it.aclose()
+            self.assertTrue(await _wait_until(lambda: resp.closed))
             return r
 
         with mock.patch.object(imagehub, "_AGENT_OPENER", opener):
@@ -1098,6 +1108,7 @@ class CenterForwardSpoolTests(_SeedKeyMixin, unittest.TestCase):
                 req, lambda r: (_ for _ in ()).throw(
                     AssertionError("call_next should not run")))
             body = await _collect_response(r)
+            self.assertTrue(await _wait_until(lambda: resp.closed))
             return r, body
 
         with mock.patch.object(imagehub, "_AGENT_OPENER", opener):
@@ -1110,7 +1121,6 @@ class CenterForwardSpoolTests(_SeedKeyMixin, unittest.TestCase):
         self.assertTrue(resp.closed)
 
     def test_deferred_signing_and_resign_per_attempt(self):
-        fs = _fs()
         calls = []
 
         def fake_encode(user, key):
@@ -1167,7 +1177,6 @@ class CenterForwardSpoolTests(_SeedKeyMixin, unittest.TestCase):
         self.assertNotEqual(h1["x-imagehub-user"], h2["x-imagehub-user"])
 
     def test_disk_spool_uses_filelike_body_with_actual_content_length(self):
-        fs = _fs()
         self.budget.memory_threshold = 8
         body = b"x" * 4096 + b"end"
         seen = {}
@@ -1292,7 +1301,8 @@ class CenterForwardSpoolTests(_SeedKeyMixin, unittest.TestCase):
                 }
                 await asyncio.wait_for(
                     response(scope, receive, send), timeout=1.0)
-                self.assertTrue(resp_obj.closed)
+                self.assertTrue(await _wait_until(
+                    lambda: resp_obj.closed))
                 self.assertEqual(imagehub._forward_active_count(), before)
                 self.assertEqual(self.budget.memory_used, 0)
                 self.assertEqual(self.budget.disk_used, 0)
@@ -1346,7 +1356,7 @@ class CenterForwardSpoolTests(_SeedKeyMixin, unittest.TestCase):
                 await asyncio.wait_for(
                     imagehub.app(scope, receive, send), timeout=2.0)
             self.assertIn("http.response.start", sent_types)
-            self.assertTrue(resp_obj.closed)
+            self.assertTrue(await _wait_until(lambda: resp_obj.closed))
             self.assertEqual(imagehub._forward_active_count(), before)
             self.assertEqual(self.budget.memory_used, 0)
             self.assertEqual(self.budget.disk_used, 0)
@@ -1397,7 +1407,8 @@ class CenterForwardSpoolTests(_SeedKeyMixin, unittest.TestCase):
                 await asyncio.wait_for(first_blocked.wait(), timeout=1.0)
                 disconnect.set()
                 await asyncio.wait_for(task, timeout=1.0)
-                self.assertTrue(resp_obj.closed)
+                self.assertTrue(await _wait_until(
+                    lambda: resp_obj.closed))
                 self.assertEqual(imagehub._forward_active_count(), before)
                 self.assertEqual(self.budget.memory_used, 0)
                 self.assertEqual(self.budget.disk_used, 0)
@@ -1405,7 +1416,6 @@ class CenterForwardSpoolTests(_SeedKeyMixin, unittest.TestCase):
         asyncio.run(run())
 
     def test_asgi_blocking_read_cancel_is_prompt_and_cleans_up(self):
-        fs = _fs()
         before = imagehub._forward_active_count()
 
         class BlockingReadResp:
@@ -1481,7 +1491,8 @@ class CenterForwardSpoolTests(_SeedKeyMixin, unittest.TestCase):
                         pass
                 self.assertFalse(timed_out,
                                  "取消不得等待阻塞 read 到超时")
-                self.assertTrue(resp_obj.closed)
+                self.assertTrue(await _wait_until(
+                    lambda: resp_obj.closed))
                 self.assertEqual(imagehub._forward_active_count(), before)
                 self.assertEqual(self.budget.memory_used, 0)
                 self.assertEqual(self.budget.disk_used, 0)
@@ -1525,7 +1536,9 @@ class CenterForwardSpoolTests(_SeedKeyMixin, unittest.TestCase):
             r = await imagehub._center_forward(
                 req, lambda r: (_ for _ in ()).throw(
                     AssertionError("call_next should not run")))
-            return r, await _collect_response(r)
+            body = await _collect_response(r)
+            self.assertTrue(await _wait_until(lambda: err.close_called))
+            return r, body
 
         with mock.patch.object(imagehub, "_AGENT_OPENER", opener):
             r, body = asyncio.run(go())
@@ -1718,6 +1731,224 @@ class CenterForwardSpoolTests(_SeedKeyMixin, unittest.TestCase):
 
         with self.assertRaises(fs.SpoolStorageError):
             imagehub._forward_spool_apikey(_BrokenSpool())
+
+    def test_blocking_read_and_close_do_not_freeze_event_loop(self):
+        before = imagehub._forward_active_count()
+
+        class BlockingReadCloseResp:
+            status = 200
+            headers = {"Content-Type": "application/json"}
+
+            def __init__(self):
+                self.read_started = threading.Event()
+                self.read_release = threading.Event()
+                self.close_started = threading.Event()
+                self.close_release = threading.Event()
+                self.close_calls = 0
+
+            def read(self, n=-1):
+                assert isinstance(n, int) and n > 0
+                self.read_started.set()
+                self.read_release.wait(5)
+                return b""
+
+            def close(self):
+                self.close_calls += 1
+                self.close_started.set()
+                self.close_release.wait(5)
+
+        resp_obj = BlockingReadCloseResp()
+        opener = _Opener(resp_obj)
+
+        # 旧实现会在事件循环同步 close；看门狗避免 RED 运行时永久卡死
+        def watchdog():
+            time.sleep(1.5)
+            resp_obj.read_release.set()
+            resp_obj.close_release.set()
+
+        threading.Thread(target=watchdog, daemon=True).start()
+
+        async def run():
+            try:
+                with mock.patch.object(imagehub, "_AGENT_OPENER", opener):
+                    req, _ = _make_request(
+                        "/v1/images/generations", method="POST",
+                        chunks=[b'{"prompt":"x"}'],
+                        headers={"Content-Type": "application/json"},
+                        session={"user": {"id": "1", "username": "alice"}})
+                    response = await imagehub._center_forward(
+                        req, lambda r: (_ for _ in ()).throw(
+                            AssertionError("call_next should not run")))
+
+                    async def receive():
+                        await asyncio.Event().wait()
+                        return {"type": "http.disconnect"}
+
+                    async def send(msg):
+                        return None
+
+                    scope = {
+                        "type": "http", "asgi": {"version": "3.0",
+                                                 "spec_version": "2.3"},
+                        "http_version": "1.1", "method": "GET",
+                        "scheme": "http", "path": "/", "raw_path": b"/",
+                        "query_string": b"", "headers": [],
+                        "client": ("127.0.0.1", 1),
+                        "server": ("127.0.0.1", 5569),
+                    }
+                    task = asyncio.create_task(
+                        response(scope, receive, send))
+                    for _ in range(200):
+                        if resp_obj.read_started.is_set():
+                            break
+                        await asyncio.sleep(0.005)
+                    self.assertTrue(resp_obj.read_started.is_set())
+
+                    ticks = {"n": 0}
+                    stop_tick = asyncio.Event()
+
+                    async def ticker():
+                        while not stop_tick.is_set():
+                            ticks["n"] += 1
+                            await asyncio.sleep(0.01)
+
+                    tick_task = asyncio.create_task(ticker())
+                    t0 = time.monotonic()
+                    task.cancel()
+                    timed_out = False
+                    try:
+                        await asyncio.wait_for(task, timeout=0.5)
+                    except asyncio.CancelledError:
+                        pass
+                    except asyncio.TimeoutError:
+                        timed_out = True
+                    elapsed = time.monotonic() - t0
+                    self.assertFalse(timed_out,
+                                     "取消不得等待 read/close 阻塞")
+                    self.assertLess(elapsed, 0.5)
+                    # _FORWARD_ACTIVE 立即归零，不等待后台 close
+                    self.assertEqual(imagehub._forward_active_count(), before)
+                    self.assertTrue(task.done())
+                    self.assertTrue(await _wait_until(
+                        lambda: resp_obj.close_started.is_set(),
+                        timeout=0.5))
+                    # close 仍阻塞，但事件循环 ticker 必须持续运行
+                    self.assertFalse(resp_obj.close_release.is_set())
+                    start_ticks = ticks["n"]
+                    await asyncio.sleep(0.15)
+                    self.assertGreater(ticks["n"], start_ticks + 2)
+                    self.assertEqual(imagehub._forward_active_count(), before)
+                    stop_tick.set()
+                    await tick_task
+            finally:
+                resp_obj.read_release.set()
+                resp_obj.close_release.set()
+                await asyncio.sleep(0.05)
+
+        asyncio.run(run())
+        self.assertGreaterEqual(resp_obj.close_calls, 1)
+        self.assertEqual(imagehub._forward_active_count(), before)
+
+    def test_aclose_returns_promptly_when_close_blocks(self):
+        class BlockingCloseResp(_StreamResp):
+            def __init__(self):
+                super().__init__([b"chunk1", b"chunk2"],
+                                 headers={"Content-Type": "text/plain"})
+                self.close_started = threading.Event()
+                self.close_release = threading.Event()
+
+            def close(self):
+                self.close_started.set()
+                self.close_release.wait(5)
+
+        resp_obj = BlockingCloseResp()
+        opener = _Opener(resp_obj)
+        before = imagehub._forward_active_count()
+
+        def watchdog():
+            time.sleep(1.5)
+            resp_obj.close_release.set()
+
+        threading.Thread(target=watchdog, daemon=True).start()
+
+        async def run():
+            try:
+                with mock.patch.object(imagehub, "_AGENT_OPENER", opener):
+                    req, _ = _make_request(
+                        "/v1/images/generations", method="POST",
+                        chunks=[b'{"prompt":"x"}'],
+                        headers={"Content-Type": "application/json"},
+                        session={"user": {"id": "1", "username": "alice"}})
+                    response = await imagehub._center_forward(
+                        req, lambda r: (_ for _ in ()).throw(
+                            AssertionError("call_next should not run")))
+                    t0 = time.monotonic()
+                    await response.body_iterator.aclose()
+                    self.assertLess(time.monotonic() - t0, 0.2)
+                    self.assertEqual(imagehub._forward_active_count(),
+                                     before)
+                    self.assertTrue(await _wait_until(
+                        lambda: resp_obj.close_started.is_set(),
+                        timeout=0.5))
+            finally:
+                resp_obj.close_release.set()
+                await asyncio.sleep(0.05)
+
+        asyncio.run(run())
+
+    def test_forward_close_pool_is_bounded(self):
+        start = threading.Event()
+        release = threading.Event()
+
+        class _SlowClose:
+            def close(self):
+                start.set()
+                release.wait(5)
+
+        try:
+            objs = [_SlowClose() for _ in range(12)]
+            for o in objs:
+                self.assertTrue(imagehub._forward_schedule_close(o))
+            self.assertTrue(start.wait(1.0))
+            close_threads = [
+                t for t in threading.enumerate()
+                if t.name.startswith("aster-fwd-close-")
+            ]
+            self.assertGreater(len(close_threads), 0)
+            self.assertLessEqual(len(close_threads),
+                                 imagehub._FORWARD_CLOSE_WORKERS)
+        finally:
+            release.set()
+            time.sleep(0.05)
+
+    def test_env_lowering_max_without_threshold_auto_converges(self):
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        tmp = tempfile.mkdtemp(prefix="imagehub-spool-env-")
+        env = dict(os.environ)
+        env.pop("IMAGEHUB_FORWARD_SPOOL_MEMORY_THRESHOLD", None)
+        env.update({
+            "IMAGEHUB_DB": os.path.join(tmp, "db.sqlite"),
+            "IMAGEHUB_THUMBS": os.path.join(tmp, "thumbs"),
+            "IMAGEHUB_RUN": os.path.join(tmp, "run"),
+            "IMAGEHUB_OUTPUT": os.path.join(tmp, "output"),
+            "IMAGEHUB_SETTINGS": os.path.join(tmp, "settings.json"),
+            "IMAGEHUB_FORWARD_SPOOL_MAX_BYTES": "1024",
+        })
+        code = ("import app; b=app._FORWARD_SPOOL_BUDGET; "
+                "print(b.memory_threshold, b.max_request_bytes)")
+        p = subprocess.run([sys.executable, "-c", code], cwd=root,
+                           env=env, capture_output=True, text=True,
+                           timeout=30)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        vals = p.stdout.strip().splitlines()[-1].split()
+        self.assertEqual(vals, ["1024", "1024"])
+        # 显式设置非法 threshold > max 仍必须失败
+        env["IMAGEHUB_FORWARD_SPOOL_MEMORY_THRESHOLD"] = "2048"
+        p2 = subprocess.run([sys.executable, "-c", "import app"], cwd=root,
+                            env=env, capture_output=True, text=True,
+                            timeout=30)
+        self.assertNotEqual(p2.returncode, 0)
+        self.assertIn("memory_threshold", p2.stderr)
 
 
 if __name__ == "__main__":

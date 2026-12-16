@@ -1117,7 +1117,7 @@ if not _FORWARD_SPOOL_DIR:
     else:
         _FORWARD_SPOOL_DIR = os.path.join(RUN_DIR, "forward_spool")
 # 中心转发请求体有界暂存（设计 §7 / 方案 §8.4 初始默认值）
-_FORWARD_SPOOL_BUDGET = forward_spool.SpoolBudget(
+_FORWARD_SPOOL_KWARGS = dict(
     memory_budget=_forward_env_int(
         "IMAGEHUB_FORWARD_SPOOL_MEMORY_BUDGET",
         forward_spool.DEFAULT_MEMORY_BUDGET),
@@ -1131,9 +1131,6 @@ _FORWARD_SPOOL_BUDGET = forward_spool.SpoolBudget(
         "IMAGEHUB_FORWARD_SPOOL_MIN_FREE",
         forward_spool.DEFAULT_MIN_FREE_BYTES),
     spool_dir=_FORWARD_SPOOL_DIR,
-    memory_threshold=_forward_env_int(
-        "IMAGEHUB_FORWARD_SPOOL_MEMORY_THRESHOLD",
-        forward_spool.DEFAULT_MEMORY_THRESHOLD, minimum=1),
     max_request_bytes=_forward_env_int(
         "IMAGEHUB_FORWARD_SPOOL_MAX_BYTES",
         forward_spool.DEFAULT_MAX_BYTES, minimum=1),
@@ -1141,6 +1138,13 @@ _FORWARD_SPOOL_BUDGET = forward_spool.SpoolBudget(
         "IMAGEHUB_FORWARD_SPOOL_CHUNK_SIZE",
         forward_spool.DEFAULT_CHUNK_SIZE, minimum=1),
 )
+if os.environ.get("IMAGEHUB_FORWARD_SPOOL_MEMORY_THRESHOLD", "").strip():
+    # 显式配置仍严格校验 threshold <= max（非法 import 失败）
+    _FORWARD_SPOOL_KWARGS["memory_threshold"] = _forward_env_int(
+        "IMAGEHUB_FORWARD_SPOOL_MEMORY_THRESHOLD",
+        forward_spool.DEFAULT_MEMORY_THRESHOLD, minimum=1)
+# 未显式设置 threshold 时省略参数，由 SpoolBudget 以 max 自动收敛默认阈值
+_FORWARD_SPOOL_BUDGET = forward_spool.SpoolBudget(**_FORWARD_SPOOL_KWARGS)
 _FORWARD_RESPONSE_CHUNK_SIZE = _forward_env_int(
     "IMAGEHUB_FORWARD_RESPONSE_CHUNK_SIZE",
     forward_spool.DEFAULT_CHUNK_SIZE, minimum=1)
@@ -1950,6 +1954,84 @@ def _forward_close_response(resp):
             pass
 
 
+_FORWARD_CLOSE_WORKERS = max(
+    1, min(16, _forward_env_int(
+        "IMAGEHUB_FORWARD_CLOSE_WORKERS", 4, minimum=1)))
+_FORWARD_CLOSE_QUEUE_MAX = max(
+    1, min(4096, _forward_env_int(
+        "IMAGEHUB_FORWARD_CLOSE_QUEUE_MAX", 256, minimum=1)))
+
+
+class _ForwardClosePool:
+    """固定数量 daemon 线程 + 有界队列的后台响应关闭池。
+
+    finalizer 在事件循环中先立即 worker_done，再提交关闭任务；真实 urllib
+    read 阻塞时 close 也可能等锁，因此绝不在事件循环同步等待 close。
+    """
+
+    def __init__(self, workers, max_queue):
+        self._workers = int(workers)
+        self._queue = queue.Queue(maxsize=int(max_queue))
+        self._start_lock = threading.Lock()
+        self._started = False
+
+    def _ensure_started(self):
+        if self._started:
+            return
+        with self._start_lock:
+            if self._started:
+                return
+            self._started = True
+            for i in range(self._workers):
+                t = threading.Thread(
+                    target=self._run,
+                    name=f"aster-fwd-close-{i}",
+                    daemon=True)
+                t.start()
+
+    def _run(self):
+        while True:
+            task = self._queue.get()
+            try:
+                if task is not None:
+                    fn, arg = task
+                    try:
+                        fn(arg)
+                    except Exception:
+                        pass
+            finally:
+                self._queue.task_done()
+
+    def submit(self, fn, arg):
+        try:
+            self._ensure_started()
+            self._queue.put_nowait((fn, arg))
+            return True
+        except queue.Full:
+            logger.warning("转发响应关闭队列已满，关闭任务丢弃")
+            return False
+        except Exception:
+            return False
+
+
+_FORWARD_CLOSE_POOL = _ForwardClosePool(
+    _FORWARD_CLOSE_WORKERS, _FORWARD_CLOSE_QUEUE_MAX)
+
+
+def _forward_close_response_task(resp):
+    try:
+        _forward_close_response(resp)
+    except Exception:
+        pass
+
+
+def _forward_schedule_close(resp):
+    """把上游响应关闭提交到有界后台池；绝不阻塞事件循环。"""
+    if resp is None:
+        return False
+    return _FORWARD_CLOSE_POOL.submit(_forward_close_response_task, resp)
+
+
 def _forward_read_response(resp, size):
     # 有界分块读取；禁止 r.read() 无参整体缓冲 ZIP/大响应
     chunk = resp.read(size)
@@ -1993,13 +2075,14 @@ class _ForwardUpstreamFinalizer:
             if self._done:
                 return
             self._done = True
+            resp = self._resp
+            self._resp = None
+        # 先立即幂等释放在途计数，关闭上游响应完全解耦到后台有界线程池
         try:
-            _forward_close_response(self._resp)
-        finally:
-            try:
-                self._lease.worker_done()
-            except Exception:
-                pass
+            self._lease.worker_done()
+        except Exception:
+            pass
+        _forward_schedule_close(resp)
 
 
 class _ForwardBodyIterator:
@@ -2261,15 +2344,15 @@ async def _center_forward_authorized(request: Request, call_next, path: str,
                 status = e.code
                 hdrs = list(e.headers.items()) if e.headers else []
             if not lease.response_handoff():
-                # 外层已取消/结束：关闭响应并释放计数，不再交给响应流
-                _forward_close_response(resp)
+                # 外层已取消/结束：先释放计数，关闭响应交后台池，不阻塞 worker
                 lease.worker_done()
+                _forward_schedule_close(resp)
                 return _FORWARD_WORKER_SKIPPED
             return status, hdrs, resp
         except BaseException:
-            if resp is not None:
-                _forward_close_response(resp)
             lease.worker_done()
+            if resp is not None:
+                _forward_schedule_close(resp)
             raise
         finally:
             if close_data is not None:
