@@ -110,6 +110,7 @@ PADDLEOCR 的 domain 为 `PADDLEOCR`，model 为 `vl` 或 `v6`。server_id 只�
 ```
 
 - 同一 request/attempt 重试 adopt 必须幂等返回同一租约；同一逻辑组的多请求可共享，但不得新建第二组。
+- 同一 `(owner, request_id, attempt_id)` 的放置尝试一旦使用即不可复用（含未接单/撤销/拒绝等 ABORTED 终态）；中心重试必须使用新的 `attempt_id` 创建新 placement。
 - 节点校验 server/domain/model/group 和完整形状。shape mismatch 返回 400 且不得执行；错误 owner 返回 404。adopt 输入不含 epoch，中心按 placement 返回当前 lease_id/epoch；过期/撤销 placement 返回 410。renew/release 的旧 epoch 才返回 409。
 - placement 仅用于转发、adopt 和首次对象注册，响应结束或 10 分钟宽限后过期；后续 report/read/delete 使用全局对象 ID，不长期持有 placement。
 - 未 adopt、队列满或不支持模型时，必须在执行前用 429/400/503 返回 JSON `{"error":"not_admitted","executed":false,"placement_id":"..."}`。缺字段、响应不符或已开始执行都视为结果不明，中心不得换机重放。

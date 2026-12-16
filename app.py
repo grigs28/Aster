@@ -9822,7 +9822,6 @@ def _cluster_sweep_loop():
         time.sleep(5)
         try:
             _cluster_sweep_once()
-            _cluster_placement_notify()
             # 历史清理不持有租约锁，不阻塞授予/释放；失败留到次日重试。
             now = time.time()
             if now >= next_history:
@@ -10143,12 +10142,14 @@ def _placement_acquire_candidate(candidate, ttl_s):
 
 
 def _placement_release_lease(lease_id, epoch):
-    """放置预分配撤销：只释放仍 active 的新组；unknown/过期租约须走显式
-    节点/管理员 release，禁止由 sweep 自动当成空闲卡回填。"""
+    """放置预分配撤销：manager 已复验新组从未 adopt/sent（或明确 not_admitted）
+    且无其它引用/adopt/pending、lease/epoch/完整形状一致；可释放 active 或
+    TTL 已转 unknown 的同组租约，避免从未 adopt/sent 的新组因 active-only
+    永久占卡。其它 unknown/过期组仍由显式节点/管理员 release 路径处理。"""
     with _cluster_cv:
         _cluster_ensure()
         l = _cluster_leases.get(str(lease_id or ""))
-        if not l or l.get("state") != "active":
+        if not l or l.get("state") not in ("active", "unknown"):
             return False
         ok = _cluster_release_locked(lease_id, epoch)
         if ok:
@@ -10275,9 +10276,10 @@ def _placement_attempts_ensure(conn):
 
 
 def _placement_attempt_check_sync(owner, request_id, attempt_id, now):
-    """持久化防重放查询（按 owner 隔离）：同 owner 下同
-    (request_id,attempt_id) 或同 request_id 存在非 ABORTED 且未过期记录
-    时返回其 state；不同 owner 不冲突且不泄露。"""
+    """持久化防重放查询（按 owner 隔离）：同 owner 下同一
+    (request_id,attempt_id) 在任何状态（含 ABORTED）且未过期即冲突；同
+    request_id 仅存在非 ABORTED 且未过期记录时冲突（允许新 attempt_id）。
+    不同 owner 不冲突且不泄露。"""
     own = str(owner or "")
     rid = str(request_id or "")
     aid = str(attempt_id or "")
@@ -10291,10 +10293,9 @@ def _placement_attempt_check_sync(owner, request_id, attempt_id, now):
             row = conn.execute(
                 "SELECT state FROM cluster_placement_attempts "
                 "WHERE owner=? AND request_id=? AND attempt_id=? "
-                "AND state != ? AND (expires_at IS NULL OR expires_at <= 0 "
+                "AND (expires_at IS NULL OR expires_at <= 0 "
                 "OR expires_at > ?)",
-                (own, rid, aid,
-                 placement_runtime.STATE_CENTER_ABORTED, now)
+                (own, rid, aid, now)
             ).fetchone()
             if row:
                 return str(row[0])
@@ -10312,9 +10313,10 @@ def _placement_attempt_check_sync(owner, request_id, attempt_id, now):
 
 
 def _placement_attempt_put_sync(record):
-    """持久化 attempt 防重放记录（owner,request_id,attempt_id 键；终态淘汰/
-    重启后仍 409；ABORTED 允许显式重试）。使用共享锁+单连接事务，兼容
-    openGauss/SQLite 的 UPDATE→INSERT（不使用 ON CONFLICT）。"""
+    """持久化 attempt 防重放记录（owner,request_id,attempt_id 键；任何状态
+    含 ABORTED 均不可复用，终态淘汰/重启后仍 409；重试须新 attempt_id）。
+    使用共享锁+单连接事务，兼容 openGauss/SQLite 的 UPDATE→INSERT
+    （不使用 ON CONFLICT）。"""
     if not isinstance(record, dict):
         return
     own = str(record.get("owner") or "")

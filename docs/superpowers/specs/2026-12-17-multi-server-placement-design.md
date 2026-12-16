@@ -117,6 +117,7 @@ CENTER_PLACEMENT_WAITING → CENTER_DISPATCHING → DOMAIN_OWNED
 - 转发携带随机、不可猜测的 `placement_id`；客户端伪造同名头一律剥离。
 - 节点通过自身令牌向中心 adopt 兑换租约，完成入域队列/活动登记后才确认接单。
 - 只有尚未向节点发送时可直接换候选；节点明确未接单且未执行的拒绝，可选择立即换候选或重新中心等待，旧尝试必须结束。
+- 同一 `(owner, request_id, attempt_id)` 一旦使用即永久不可复用（包括未接单/撤销/拒绝等 ABORTED 终态）；任何重试都必须创建新 placement 并使用新的 `attempt_id`，同 `request_id` 仅在旧尝试均已结束为可重试终态时允许新 `attempt_id`。
 - 已发送后的超时、断连、结果不明不得重放；DOMAIN_OWNED 后不得重新放置。
 - 每个请求/尝试有稳定 `request_id` 与独立 `attempt_id`，节点 adopt 幂等，不得产生重复任务或第二个资源等待。
 
