@@ -1096,6 +1096,8 @@ _FORWARD_READ_ONLY = ("/api/status", "/api/models", "/api/queue", "/api/gpu")
 # 所有返回/异常 finally 配对 -1；401/匿名请求也必须先计入，避免慢请求造成假空闲。
 # 只读观测，供部署空闲闸门判断中心是否仍有在途转发；不参与路由/调度。
 _FORWARD_ACTIVE = 0
+_FORWARD_ANON_ACTIVE = 0
+_FORWARD_IP_ACTIVE = {}
 _FORWARD_ACTIVE_LOCK = threading.Lock()
 try:
     _FORWARD_BODY_TIMEOUT_S = max(0.1, min(300.0, float(
@@ -1169,8 +1171,27 @@ def _forward_inflight_env_limit():
     return 512
 
 
+def _forward_env_int_first(names, default, minimum=0, maximum=None):
+    for name in names:
+        raw = os.environ.get(name)
+        if raw is not None and str(raw).strip() != "":
+            val = _forward_env_int(name, default, minimum=minimum)
+            if maximum is not None:
+                val = min(maximum, val)
+            return val
+    return default
+
+
 # 全局「转发中 + 待关闭」硬上限：准入原子预留，满则新转发 503 不产生新上游响应
 _FORWARD_INFLIGHT_MAX = _forward_inflight_env_limit()
+# 匿名/body-key 慢请求按 client IP 的独立上限（默认 32）与为认证请求保留的全局名额
+_FORWARD_ANON_PER_IP_MAX = max(1, min(10000, _forward_env_int_first((
+    "IMAGEHUB_FORWARD_ANON_PER_IP_MAX",
+    "IMAGEHUB_FORWARD_PER_IP_MAX",
+    "IMAGEHUB_FORWARD_PER_IP_LIMIT"), 32, minimum=1)))
+_FORWARD_AUTH_RESERVE = max(0, min(100000, _forward_env_int_first((
+    "IMAGEHUB_FORWARD_AUTH_RESERVE",
+    "IMAGEHUB_FORWARD_AUTH_RESERVED"), 64, minimum=0)))
 
 
 def _forward_active_count():
@@ -1191,15 +1212,77 @@ def _forward_active_dec():
             _FORWARD_ACTIVE -= 1
 
 
-def _forward_try_admit():
-    """原子检查并预留一个全局转发/待关闭名额；满则返回 False。"""
-    global _FORWARD_ACTIVE
+def _forward_anon_global_limit(limit=None):
+    """匿名/body-key 可用的全局名额：为认证请求保留一部分全局槽位。"""
+    lim = max(1, int(_FORWARD_INFLIGHT_MAX if limit is None else limit))
+    reserve = max(0, int(_FORWARD_AUTH_RESERVE))
+    # 小上限配置下保留额度不超过 1/4，避免匿名/body-key 在测试或小容量场景被饿死
+    reserve = min(reserve, max(0, lim // 4))
+    return max(0, lim - reserve)
+
+
+def _forward_try_admit_ex(authenticated=True, client_ip=None):
+    """原子分类准入：认证请求占全局槽；匿名/body-key 同时受 per-IP 与
+    匿名全局保留额度约束。返回 (ok, reason)。"""
+    global _FORWARD_ACTIVE, _FORWARD_ANON_ACTIVE
     limit = max(1, int(_FORWARD_INFLIGHT_MAX))
     with _FORWARD_ACTIVE_LOCK:
         if _FORWARD_ACTIVE >= limit:
-            return False
+            return False, "forward_inflight_limit"
+        if authenticated:
+            _FORWARD_ACTIVE += 1
+            return True, ""
+        anon_limit = _forward_anon_global_limit(limit)
+        if anon_limit <= 0 or _FORWARD_ANON_ACTIVE >= anon_limit:
+            return False, "forward_anon_reserved"
+        ip_key = str(client_ip or "unknown")
+        per_ip = max(1, int(_FORWARD_ANON_PER_IP_MAX))
+        if _FORWARD_IP_ACTIVE.get(ip_key, 0) >= per_ip:
+            return False, "forward_source_limit"
         _FORWARD_ACTIVE += 1
-        return True
+        _FORWARD_ANON_ACTIVE += 1
+        _FORWARD_IP_ACTIVE[ip_key] = _FORWARD_IP_ACTIVE.get(ip_key, 0) + 1
+        return True, ""
+
+
+def _forward_try_admit(authenticated=True, client_ip=None):
+    """原子检查并预留名额；默认保持旧调用方式（认证/全局上限）。"""
+    ok, _ = _forward_try_admit_ex(authenticated=authenticated,
+                                  client_ip=client_ip)
+    return ok
+
+
+def _forward_release_admit(authenticated=True, client_ip=None):
+    """与 _forward_try_admit_ex 配对释放全局/匿名/per-IP 计数并清理零桶。"""
+    global _FORWARD_ACTIVE, _FORWARD_ANON_ACTIVE
+    with _FORWARD_ACTIVE_LOCK:
+        if _FORWARD_ACTIVE > 0:
+            _FORWARD_ACTIVE -= 1
+        if not authenticated:
+            if _FORWARD_ANON_ACTIVE > 0:
+                _FORWARD_ANON_ACTIVE -= 1
+            ip_key = str(client_ip or "unknown")
+            cur = _FORWARD_IP_ACTIVE.get(ip_key, 0) - 1
+            if cur > 0:
+                _FORWARD_IP_ACTIVE[ip_key] = cur
+            else:
+                _FORWARD_IP_ACTIVE.pop(ip_key, None)
+
+
+def _forward_anon_active_count():
+    with _FORWARD_ACTIVE_LOCK:
+        return int(_FORWARD_ANON_ACTIVE)
+
+
+def _forward_per_ip_active(client_ip):
+    key = str(client_ip or "unknown")
+    with _FORWARD_ACTIVE_LOCK:
+        return int(_FORWARD_IP_ACTIVE.get(key, 0))
+
+
+def _forward_ip_active_total():
+    with _FORWARD_ACTIVE_LOCK:
+        return sum(int(v) for v in _FORWARD_IP_ACTIVE.values())
 
 
 class _ForwardLease:
@@ -1211,12 +1294,22 @@ class _ForwardLease:
     未启动则 outer_done 释放，迟到 worker 不会重新计入或转发。
     """
 
-    def __init__(self):
+    def __init__(self, admission=None):
         self._lock = threading.Lock()
         self._counted = True
         self._worker_started = False
         self._worker_done = False
         self._outer_done = False
+        self._admission = (dict(admission)
+                           if isinstance(admission, dict) else None)
+
+    def _release_counted(self):
+        if self._admission is None:
+            _forward_active_dec()
+        else:
+            _forward_release_admit(
+                bool(self._admission.get("authed", True)),
+                self._admission.get("ip"))
 
     def worker_start(self):
         with self._lock:
@@ -1234,7 +1327,7 @@ class _ForwardLease:
             self._worker_done = True
             if self._counted:
                 self._counted = False
-                _forward_active_dec()
+                self._release_counted()
 
     def outer_done(self):
         with self._lock:
@@ -1243,7 +1336,7 @@ class _ForwardLease:
             self._outer_done = True
             if not self._worker_started and self._counted:
                 self._counted = False
-                _forward_active_dec()
+                self._release_counted()
 
     def response_handoff(self):
         """worker 已拿到上游响应，是否可交给响应流继续持有计数。"""
@@ -1893,6 +1986,26 @@ async def _node_gate(request: Request, call_next):
     return await call_next(request)
 
 
+def _forward_client_ip(request):
+    """取 ASGI client 源地址（不信任可伪造转发头）；缺失归入 unknown。"""
+    client = None
+    try:
+        client = request.scope.get("client")
+    except Exception:
+        client = None
+    if not client:
+        try:
+            client = getattr(request, "client", None)
+        except Exception:
+            client = None
+    host = ""
+    if isinstance(client, (tuple, list)) and client:
+        host = str(client[0] or "").strip()
+    elif client is not None:
+        host = str(getattr(client, "host", "") or "").strip()
+    return host[:128] if host else "unknown"
+
+
 @app.middleware("http")
 async def _center_forward(request: Request, call_next):
     if APP_ROLE != "center":
@@ -1902,14 +2015,32 @@ async def _center_forward(request: Request, call_next):
                (p.endswith("/") and path.startswith(p))
                for p in _FORWARD_PREFIXES):
         return await call_next(request)
-    if not _forward_try_admit():
+    # 1) 先做廉价身份分类（不读取请求体、不占任何名额）
+    is_read_only = _forward_is_read_only(path, request.method)
+    real_authed = bool(_forward_auth_ok(request, None))
+    client_ip = "" if real_authed else _forward_client_ip(request)
+    # 2) 再原子占用名额：认证走全局512；匿名/body-key 走 per-IP + 保留额度
+    admitted, reason = _forward_try_admit_ex(
+        authenticated=real_authed, client_ip=client_ip)
+    if not admitted:
+        if reason == "forward_source_limit":
+            return JSONResponse(
+                {"error": "来源转发并发已满",
+                 "reason": reason,
+                 "limit": int(_FORWARD_ANON_PER_IP_MAX)},
+                status_code=429)
+        limit = (int(_forward_anon_global_limit())
+                 if reason == "forward_anon_reserved"
+                 else int(_FORWARD_INFLIGHT_MAX))
         return JSONResponse(
-            {"error": "转发并发已满", "reason": "forward_inflight_limit",
-             "limit": int(_FORWARD_INFLIGHT_MAX)},
+            {"error": "转发并发已满", "reason": reason, "limit": limit},
             status_code=503)
-    lease = _ForwardLease()
+    admission = {"authed": real_authed, "ip": client_ip}
+    lease = _ForwardLease(admission=admission)
     try:
-        return await _center_forward_inner(request, call_next, path, lease)
+        return await _center_forward_inner(
+            request, call_next, path, lease,
+            identity=(real_authed, is_read_only))
     finally:
         lease.outer_done()
 
@@ -2087,6 +2218,10 @@ def _forward_close_status():
         "fallback_close_workers": _FORWARD_CLOSE_FALLBACK_POOL.worker_count(),
         "close_pool_pending": _FORWARD_CLOSE_POOL.pending_count(),
         "close_fallback_pending": _FORWARD_CLOSE_FALLBACK_POOL.pending_count(),
+        "anon_active": _forward_anon_active_count(),
+        "anon_global_limit": _forward_anon_global_limit(),
+        "anon_per_ip_limit": max(1, int(_FORWARD_ANON_PER_IP_MAX)),
+        "anon_ip_buckets": _forward_ip_active_total(),
     }
 
 
@@ -2396,16 +2531,19 @@ class _ForwardCleanupResponse:
 
 
 async def _center_forward_inner(request: Request, call_next, path: str,
-                               lease: _ForwardLease):
+                               lease: _ForwardLease, identity=None):
     """预鉴权 -> 流式有界暂存 -> 转发/本地重放；所有路径 finally 清理。"""
-    is_read_only = _forward_is_read_only(path, request.method)
+    if identity is not None:
+        real_authed, is_read_only = identity
+    else:
+        is_read_only = _forward_is_read_only(path, request.method)
+        # 1) 先做不读请求体的预鉴权（session/Bearer/X-Api-Key/query）
+        real_authed = bool(_forward_auth_ok(request, None))
     domain = _path_domain(path)
     budget = _FORWARD_SPOOL_BUDGET
     spool = None
     state = {"transferred": False}
     try:
-        # 1) 先做不读请求体的预鉴权（session/Bearer/X-Api-Key/query）
-        real_authed = bool(_forward_auth_ok(request, None))
         pre_ok = True if is_read_only else real_authed
         body_auth = False
         anon_readonly_body = False
@@ -11683,6 +11821,8 @@ def api_cluster_deploy_gate_status(request: Request):
         "active_forwards": active_forwards,
         "forward_inflight_limit": max(1, int(_FORWARD_INFLIGHT_MAX)),
         "forward_close_pending": _forward_close_pending_count(),
+        "forward_anon_active": _forward_anon_active_count(),
+        "forward_anon_per_ip_limit": max(1, int(_FORWARD_ANON_PER_IP_MAX)),
         "active_leases": result["active_leases"],
         "unresolved_leases": result["unresolved_leases"],
         "waiting": result["waiting"],

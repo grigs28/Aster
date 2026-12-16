@@ -57,7 +57,7 @@ def _session_cookie(user):
 
 
 def _make_request(path, method="POST", chunks=(), headers=None, session=None,
-                  query_string=b""):
+                  query_string=b"", client=None):
     """构造真实 Starlette Request；receive 每次返回一个分块并记录调用次数。"""
     state = {"calls": 0}
     chunk_list = list(chunks)
@@ -83,7 +83,7 @@ def _make_request(path, method="POST", chunks=(), headers=None, session=None,
         "query_string": query_string,
         "headers": [(k.lower().encode("latin-1"), str(v).encode("latin-1"))
                     for k, v in (headers or {}).items()],
-        "client": ("127.0.0.1", 12345),
+        "client": client or ("127.0.0.1", 12345),
         "server": ("127.0.0.1", 5569),
         "session": session if session is not None else {},
     }
@@ -163,6 +163,35 @@ async def _collect_response(resp):
     else:
         chunks.append(getattr(resp, "body", b""))
     return b"".join(chunks)
+
+
+def _make_slow_anon_request(path, ip, started, release, method="POST",
+                            headers=None, session=None):
+    """构造真实 Request，body 首个分块后阻塞在 asyncio.Event（慢 body）。"""
+    async def receive():
+        await asyncio.Event().wait()
+        return {"type": "http.disconnect"}
+
+    scope = {
+        "type": "http", "asgi": {"version": "3.0"},
+        "http_version": "1.1", "method": method,
+        "scheme": "http", "path": path, "raw_path": path.encode(),
+        "query_string": b"",
+        "headers": [(k.lower().encode("latin-1"),
+                     str(v).encode("latin-1"))
+                    for k, v in (headers or {}).items()],
+        "client": (ip, 50000),
+        "server": ("127.0.0.1", 5569),
+        "session": session if session is not None else {},
+    }
+
+    class _SlowRequest(Request):
+        async def stream(self):
+            started.set()
+            yield b'{"prompt":"x"}'
+            await release.wait()
+
+    return _SlowRequest(scope, receive)
 
 
 async def _wait_until(predicate, timeout=1.0, interval=0.005):
@@ -2450,6 +2479,286 @@ class CenterForwardSpoolTests(_SeedKeyMixin, unittest.TestCase):
         self.assertEqual(self.budget.memory_used, 0)
         self.assertEqual(self.budget.disk_used, 0)
         self.assertEqual(os.listdir(self.dir), [])
+
+    def test_anonymous_slow_body_per_ip_cap_not_global_and_auth_admitted(self):
+        before = imagehub._forward_active_count()
+        ip1 = "10.9.8.7"
+        ip2 = "10.9.8.8"
+        per_ip = 3
+        release = asyncio.Event()
+        started = []
+
+        class _OpenerAuth:
+            def __init__(self):
+                self.calls = 0
+
+            def open(self, req, timeout=None):
+                self.calls += 1
+                return _StreamResp([b'{"ok":true}'],
+                                   headers={"Content-Type": "application/json"})
+
+        opener = _OpenerAuth()
+
+        async def run():
+            tasks = []
+            try:
+                with mock.patch.object(
+                        imagehub, "_FORWARD_INFLIGHT_MAX", before + 10), \
+                        mock.patch.object(
+                            imagehub, "_FORWARD_ANON_PER_IP_MAX", per_ip), \
+                        mock.patch.object(imagehub, "_AGENT_OPENER", opener):
+                    for _ in range(per_ip):
+                        ev = asyncio.Event()
+                        started.append(ev)
+                        req = _make_slow_anon_request(
+                            "/v1/images/generations", ip1, ev, release,
+                            headers={"Content-Type": "application/json"})
+                        tasks.append(asyncio.create_task(
+                            imagehub._center_forward(
+                                req, lambda r: (_ for _ in ()).throw(
+                                    AssertionError("call_next should not run")))))
+                        self.assertTrue(await _wait_until(ev.is_set))
+                    self.assertEqual(imagehub._forward_active_count(),
+                                     before + per_ip)
+                    self.assertEqual(imagehub._forward_anon_active_count(),
+                                     per_ip)
+                    self.assertEqual(
+                        imagehub._forward_per_ip_active(ip1), per_ip)
+                    # 同一 IP 超出匿名/body-key 来源上限：503/429，且不读体、不建上游
+                    req_over, state_over = _make_request(
+                        "/v1/images/generations", method="POST",
+                        chunks=[b'{"prompt":"x"}'],
+                        headers={"Content-Type": "application/json"},
+                        client=(ip1, 50001))
+                    r_over = await imagehub._center_forward(
+                        req_over, lambda r: (_ for _ in ()).throw(
+                            AssertionError("call_next should not run")))
+                    self.assertIn(r_over.status_code, (429, 503))
+                    self.assertEqual(state_over["calls"], 0)
+                    self.assertEqual(imagehub._forward_active_count(),
+                                     before + per_ip)
+                    self.assertEqual(
+                        imagehub._forward_per_ip_active(ip1), per_ip)
+                    # 另一 IP 独立桶仍可准入
+                    ev2 = asyncio.Event()
+                    started.append(ev2)
+                    req_ip2 = _make_slow_anon_request(
+                        "/v1/images/generations", ip2, ev2, release,
+                        headers={"Content-Type": "application/json"})
+                    tasks.append(asyncio.create_task(
+                        imagehub._center_forward(
+                            req_ip2, lambda r: (_ for _ in ()).throw(
+                                AssertionError("call_next should not run")))))
+                    self.assertTrue(await _wait_until(ev2.is_set))
+                    self.assertEqual(imagehub._forward_per_ip_active(ip2), 1)
+                    self.assertEqual(imagehub._forward_active_count(),
+                                     before + per_ip + 1)
+                    # 认证请求即使来自同一满额 IP 仍按全局512准入
+                    req_auth, _ = _make_request(
+                        "/v1/images/generations", method="POST",
+                        chunks=[b'{"prompt":"x"}'],
+                        headers={"Content-Type": "application/json"},
+                        client=(ip1, 50002),
+                        session={"user": {"id": "1", "username": "alice"}})
+                    r_auth = await imagehub._center_forward(
+                        req_auth, lambda r: (_ for _ in ()).throw(
+                            AssertionError("call_next should not run")))
+                    body_auth = await _collect_response(r_auth)
+                    self.assertEqual(r_auth.status_code, 200)
+                    self.assertEqual(body_auth, b'{"ok":true}')
+                    self.assertTrue(await _wait_until(
+                        lambda: imagehub._forward_active_count()
+                        == before + per_ip + 1))
+                    self.assertEqual(opener.calls, 1)
+            finally:
+                release.set()
+                if tasks:
+                    results = await asyncio.gather(*tasks,
+                                                   return_exceptions=True)
+                    for r in results:
+                        self.assertIsNotNone(r)
+            self.assertTrue(await _wait_until(
+                lambda: imagehub._forward_active_count() == before))
+            self.assertEqual(imagehub._forward_anon_active_count(), 0)
+            self.assertEqual(imagehub._forward_per_ip_active(ip1), 0)
+            self.assertEqual(imagehub._forward_per_ip_active(ip2), 0)
+            self.assertEqual(imagehub._forward_ip_active_total(), 0)
+
+        asyncio.run(run())
+
+    def test_anonymous_readonly_no_body_per_ip_release_after_close(self):
+        before = imagehub._forward_active_count()
+        ip = "10.9.8.9"
+        release = threading.Event()
+        close_started = threading.Event()
+        close_calls = {"n": 0}
+
+        class _BlockingCloseResp:
+            status = 200
+            headers = {"Content-Type": "application/json"}
+
+            def __init__(self):
+                self._chunks = [b'{"ok":true}']
+
+            def read(self, n=-1):
+                assert isinstance(n, int) and n > 0
+                if self._chunks:
+                    return self._chunks.pop(0)
+                return b""
+
+            def close(self):
+                close_calls["n"] += 1
+                close_started.set()
+                release.wait(5)
+
+        resp_obj = _BlockingCloseResp()
+        opener = _Opener(resp_obj)
+
+        async def run():
+            try:
+                with mock.patch.object(
+                        imagehub, "_FORWARD_ANON_PER_IP_MAX", 2), \
+                        mock.patch.object(imagehub, "_AGENT_OPENER", opener):
+                    req, _ = _make_request(
+                        "/api/status", method="GET", chunks=[],
+                        client=(ip, 50003))
+                    r = await imagehub._center_forward(
+                        req, lambda r: (_ for _ in ()).throw(
+                            AssertionError("call_next should not run")))
+                    body = await _collect_response(r)
+                    self.assertEqual(r.status_code, 200)
+                    self.assertEqual(body, b'{"ok":true}')
+                    self.assertTrue(await _wait_until(
+                        lambda: close_started.is_set(), timeout=0.5))
+                    # close 完成前 per-IP 与 global 计数都不释放
+                    self.assertEqual(imagehub._forward_per_ip_active(ip), 1)
+                    self.assertEqual(imagehub._forward_anon_active_count(), 1)
+                    self.assertEqual(imagehub._forward_active_count(),
+                                     before + 1)
+                    release.set()
+                    self.assertTrue(await _wait_until(
+                        lambda: (imagehub._forward_active_count() == before
+                                 and close_calls["n"] >= 1), timeout=2.0))
+                    self.assertEqual(imagehub._forward_per_ip_active(ip), 0)
+                    self.assertEqual(imagehub._forward_anon_active_count(), 0)
+                    self.assertEqual(imagehub._forward_ip_active_total(), 0)
+            finally:
+                release.set()
+                await asyncio.sleep(0.05)
+
+        asyncio.run(run())
+
+    def test_per_ip_atomic_race_and_release_cleanup(self):
+        before = imagehub._forward_active_count()
+        ip = "10.9.8.10"
+        results = []
+        rlock = threading.Lock()
+        barrier = threading.Barrier(20)
+
+        def worker():
+            barrier.wait(2)
+            ok = imagehub._forward_try_admit(
+                authenticated=False, client_ip=ip)
+            with rlock:
+                results.append(ok)
+
+        with mock.patch.object(imagehub, "_FORWARD_ANON_PER_IP_MAX", 5):
+            try:
+                threads = [threading.Thread(target=worker, daemon=True)
+                           for _ in range(20)]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join(2)
+                self.assertEqual(sum(1 for r in results if r), 5)
+                self.assertEqual(imagehub._forward_active_count(), before + 5)
+                self.assertEqual(imagehub._forward_anon_active_count(), 5)
+                self.assertEqual(imagehub._forward_per_ip_active(ip), 5)
+            finally:
+                for _ in range(imagehub._forward_anon_active_count()):
+                    imagehub._forward_release_admit(
+                        authenticated=False, client_ip=ip)
+        self.assertEqual(imagehub._forward_active_count(), before)
+        self.assertEqual(imagehub._forward_anon_active_count(), 0)
+        self.assertEqual(imagehub._forward_per_ip_active(ip), 0)
+        self.assertEqual(imagehub._forward_ip_active_total(), 0)
+
+    def test_anonymous_many_ips_reserve_global_for_authenticated(self):
+        before = imagehub._forward_active_count()
+        limit = before + 8
+        release = asyncio.Event()
+        started = []
+
+        async def run():
+            tasks = []
+            try:
+                with mock.patch.object(
+                        imagehub, "_FORWARD_INFLIGHT_MAX", limit), \
+                        mock.patch.object(
+                            imagehub, "_FORWARD_ANON_PER_IP_MAX", 32), \
+                        mock.patch.object(
+                            imagehub, "_FORWARD_AUTH_RESERVE", 2), \
+                        mock.patch.object(
+                            imagehub, "_AGENT_OPENER",
+                            _Opener(_StreamResp([b'{"ok":true}']))):
+                    for i in range(6):
+                        ip = f"10.20.0.{i + 1}"
+                        ev = asyncio.Event()
+                        started.append(ev)
+                        req = _make_slow_anon_request(
+                            "/v1/images/generations", ip, ev, release,
+                            headers={"Content-Type": "application/json"})
+                        tasks.append(asyncio.create_task(
+                            imagehub._center_forward(
+                                req, lambda r: (_ for _ in ()).throw(
+                                    AssertionError("call_next should not run")))))
+                        self.assertTrue(await _wait_until(ev.is_set))
+                    self.assertEqual(imagehub._forward_active_count(), limit - 2)
+                    self.assertEqual(imagehub._forward_anon_active_count(), 6)
+                    # 第 7 个不同来源匿名请求被保留额度拒绝
+                    req7, state7 = _make_request(
+                        "/v1/images/generations", method="POST",
+                        chunks=[b'{"prompt":"x"}'],
+                        headers={"Content-Type": "application/json"},
+                        client=("10.20.0.99", 50000))
+                    r7 = await imagehub._center_forward(
+                        req7, lambda r: (_ for _ in ()).throw(
+                            AssertionError("call_next should not run")))
+                    self.assertIn(r7.status_code, (429, 503))
+                    self.assertEqual(state7["calls"], 0)
+                    # 认证请求仍可使用保留名额，且全局 8 上限仍生效
+                    auth_resp = _Opener(_StreamResp([b'{"ok":true}']))
+                    with mock.patch.object(imagehub, "_AGENT_OPENER",
+                                           auth_resp):
+                        req_a, _ = _make_request(
+                            "/v1/images/generations", method="POST",
+                            chunks=[b'{"prompt":"x"}'],
+                            headers={"Content-Type": "application/json"},
+                            session={"user": {"id": "1",
+                                              "username": "alice"}})
+                        ra = await imagehub._center_forward(
+                            req_a, lambda r: (_ for _ in ()).throw(
+                                AssertionError("call_next should not run")))
+                        body_a = await _collect_response(ra)
+                        self.assertEqual(ra.status_code, 200)
+                        self.assertEqual(body_a, b'{"ok":true}')
+                        self.assertEqual(len(auth_resp.requests), 1)
+                    self.assertTrue(await _wait_until(
+                        lambda: imagehub._forward_active_count()
+                        == before + 6))
+            finally:
+                release.set()
+                if tasks:
+                    await asyncio.gather(*tasks, return_exceptions=True)
+            self.assertTrue(await _wait_until(
+                lambda: imagehub._forward_active_count() == before))
+            self.assertEqual(imagehub._forward_anon_active_count(), 0)
+            self.assertEqual(imagehub._forward_ip_active_total(), 0)
+
+        asyncio.run(run())
+
+    def test_global_inflight_default_512_still_configured(self):
+        self.assertEqual(imagehub._FORWARD_INFLIGHT_MAX, 512)
 
 
 if __name__ == "__main__":
