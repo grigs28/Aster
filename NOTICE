@@ -1,5 +1,11 @@
 ImageHub
 
+2026-12-16  v0.39.78 配置下拉审核修复已部署 50/70/71：
+- 最终提交：Task 1 `818c4c8`、Task 3 `52ec3d4`、Task 2 `e966679`、安全修复 `e4c228b`、文档 `cc7fd7f`；代码/安全/文档独立审查均 Approved。
+- 三机 app.py SHA-256=`473d451c330a33c1293756f020ea9d3667a3993604164ea6eed55f1cb2d4494e`，index.html=`795b8d98a1bbc5df3c451b9d90aa0179dfeb6bd7a2fc98a94ad30099b0e482dd`；回滚备份为各部署目录 `*.bak-20261216-0.39.77-before-cc7fd7f`。
+- 维护窗口 drain、ASR 空载残留卸载、连续三次空闲、50→71→70 部署与 release 恢复完成；公开 version=0.39.78、models=200，相关服务 active，OCR/PADDLEOCR health=200、serving/waiting=0，全域 active/queue/oldest=0，临时规则=0。
+- 两节点 `/api/config/status` 均无 last_error；71 revision=5/pending=[]，70 revision=12 的 IMG/VID pending 为重启后等待对应服务就绪确认，不冒充已生效。未改 Agent、managed_gpus、GPU2/3 或外部 OCR 程序。
+- 完整 pytest 870 passed、111 subtests、10 个既有失败；失败集合未增加。P0b Task 2/4 的外部契约与 71 IMG 阻断仍不因此关闭。
 2026-12-16  v0.39.78 配置安全复审修复（已 Approved，待部署）：
 - 健康复用需同域 epoch/revision 且进程启动时间不早于该域 applied_at；普通直连/k6 不能证明则安全停止后重启。启动健康绑定 Popen/子代 PGID/SID 或 Docker 容器身份，VID 池所有必需实例收齐后才清域。
 - ComfyUI GPU 同步区分失败/未变更并读 systemd NeedDaemonReload，restart 只接受真实新代次；TTS ready 必须绑定受跟踪 proc/listener 或已核验 adopted，未知记录仅在进程消失后自愈。
