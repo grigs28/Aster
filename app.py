@@ -1221,28 +1221,126 @@ def _forward_anon_global_limit(limit=None):
     return max(0, lim - reserve)
 
 
-def _forward_try_admit_ex(authenticated=True, client_ip=None):
-    """原子分类准入：认证请求占全局槽；匿名/body-key 同时受 per-IP 与
-    匿名全局保留额度约束。返回 (ok, reason)。"""
-    global _FORWARD_ACTIVE, _FORWARD_ANON_ACTIVE
+def _forward_reserve_temp():
+    """原子预留临时全局槽（先于便宜分类，覆盖鉴权 DB 工作）；返回 (token, reason)。"""
+    global _FORWARD_ACTIVE
     limit = max(1, int(_FORWARD_INFLIGHT_MAX))
     with _FORWARD_ACTIVE_LOCK:
         if _FORWARD_ACTIVE >= limit:
+            return None, "forward_inflight_limit"
+        _FORWARD_ACTIVE += 1
+        return {"mode": "temp", "ip": ""}, ""
+
+
+def _forward_release_admission(token):
+    """幂等释放 admission token 持有的全局/匿名/per-IP 计数（只释放一次）。"""
+    global _FORWARD_ACTIVE, _FORWARD_ANON_ACTIVE
+    if not isinstance(token, dict):
+        return False
+    with _FORWARD_ACTIVE_LOCK:
+        mode = token.get("mode")
+        if mode in (None, "released"):
+            return False
+        if _FORWARD_ACTIVE > 0:
+            _FORWARD_ACTIVE -= 1
+        if mode == "anon":
+            if _FORWARD_ANON_ACTIVE > 0:
+                _FORWARD_ANON_ACTIVE -= 1
+            ip_key = str(token.get("ip") or "unknown")
+            cur = _FORWARD_IP_ACTIVE.get(ip_key, 0) - 1
+            if cur > 0:
+                _FORWARD_IP_ACTIVE[ip_key] = cur
+            else:
+                _FORWARD_IP_ACTIVE.pop(ip_key, None)
+        token["mode"] = "released"
+        token["ip"] = ""
+        return True
+
+
+def _forward_upgrade_admission_to_auth(token):
+    """把匿名/per-IP token 原子升级为认证全局 token（不改变全局计数、不双份）。"""
+    global _FORWARD_ANON_ACTIVE
+    if not isinstance(token, dict):
+        return False
+    with _FORWARD_ACTIVE_LOCK:
+        mode = token.get("mode")
+        if mode == "auth":
+            return True
+        if mode != "anon":
+            return False
+        ip_key = str(token.get("ip") or "unknown")
+        if _FORWARD_ANON_ACTIVE > 0:
+            _FORWARD_ANON_ACTIVE -= 1
+        cur = _FORWARD_IP_ACTIVE.get(ip_key, 0) - 1
+        if cur > 0:
+            _FORWARD_IP_ACTIVE[ip_key] = cur
+        else:
+            _FORWARD_IP_ACTIVE.pop(ip_key, None)
+        token["mode"] = "auth"
+        token["ip"] = ""
+        return True
+
+
+def _forward_admit_after_identity(token, authenticated=True, client_ip=None):
+    """临时槽 -> 认证全局槽或匿名/per-IP 槽。
+
+    - 认证：保留同一全局槽，仅标记 auth；
+    - 匿名/body-key：检查匿名保留额度与 per-IP 上限后原子转换；失败立即
+      释放临时槽且只释放一次，返回 (False, reason)。
+    """
+    global _FORWARD_ACTIVE, _FORWARD_ANON_ACTIVE
+    if not isinstance(token, dict):
+        return False, "forward_inflight_limit"
+    with _FORWARD_ACTIVE_LOCK:
+        mode = token.get("mode")
+        if mode == "released":
             return False, "forward_inflight_limit"
         if authenticated:
-            _FORWARD_ACTIVE += 1
+            if mode == "anon":
+                ip_key = str(token.get("ip") or "unknown")
+                if _FORWARD_ANON_ACTIVE > 0:
+                    _FORWARD_ANON_ACTIVE -= 1
+                cur = _FORWARD_IP_ACTIVE.get(ip_key, 0) - 1
+                if cur > 0:
+                    _FORWARD_IP_ACTIVE[ip_key] = cur
+                else:
+                    _FORWARD_IP_ACTIVE.pop(ip_key, None)
+            token["mode"] = "auth"
+            token["ip"] = ""
             return True, ""
-        anon_limit = _forward_anon_global_limit(limit)
+        if mode == "anon":
+            return True, ""
+        if mode != "temp":
+            return False, "forward_inflight_limit"
+        anon_limit = _forward_anon_global_limit()
         if anon_limit <= 0 or _FORWARD_ANON_ACTIVE >= anon_limit:
+            if _FORWARD_ACTIVE > 0:
+                _FORWARD_ACTIVE -= 1
+            token["mode"] = "released"
+            token["ip"] = ""
             return False, "forward_anon_reserved"
         ip_key = str(client_ip or "unknown")
         per_ip = max(1, int(_FORWARD_ANON_PER_IP_MAX))
         if _FORWARD_IP_ACTIVE.get(ip_key, 0) >= per_ip:
+            if _FORWARD_ACTIVE > 0:
+                _FORWARD_ACTIVE -= 1
+            token["mode"] = "released"
+            token["ip"] = ""
             return False, "forward_source_limit"
-        _FORWARD_ACTIVE += 1
         _FORWARD_ANON_ACTIVE += 1
         _FORWARD_IP_ACTIVE[ip_key] = _FORWARD_IP_ACTIVE.get(ip_key, 0) + 1
+        token["mode"] = "anon"
+        token["ip"] = ip_key
         return True, ""
+
+
+def _forward_try_admit_ex(authenticated=True, client_ip=None):
+    """兼容包装：临时槽 -> 分类转换；返回 (ok, reason)。"""
+    token, reason = _forward_reserve_temp()
+    if token is None:
+        return False, reason
+    return _forward_admit_after_identity(
+        token, authenticated=authenticated, client_ip=client_ip)
 
 
 def _forward_try_admit(authenticated=True, client_ip=None):
@@ -1300,16 +1398,18 @@ class _ForwardLease:
         self._worker_started = False
         self._worker_done = False
         self._outer_done = False
-        self._admission = (dict(admission)
-                           if isinstance(admission, dict) else None)
+        self._admission = admission if isinstance(admission, dict) else None
 
     def _release_counted(self):
         if self._admission is None:
             _forward_active_dec()
         else:
-            _forward_release_admit(
-                bool(self._admission.get("authed", True)),
-                self._admission.get("ip"))
+            _forward_release_admission(self._admission)
+
+    def upgrade_to_authenticated(self):
+        """body apikey 验证成功后把匿名/IP 预留原子升级为认证全局槽。"""
+        if self._admission is not None:
+            _forward_upgrade_admission_to_auth(self._admission)
 
     def worker_start(self):
         with self._lock:
@@ -2006,6 +2106,21 @@ def _forward_client_ip(request):
     return host[:128] if host else "unknown"
 
 
+def _forward_admission_reject(reason):
+    if reason == "forward_source_limit":
+        return JSONResponse(
+            {"error": "来源转发并发已满",
+             "reason": reason,
+             "limit": int(_FORWARD_ANON_PER_IP_MAX)},
+            status_code=429)
+    limit = (int(_forward_anon_global_limit())
+             if reason == "forward_anon_reserved"
+             else int(_FORWARD_INFLIGHT_MAX))
+    return JSONResponse(
+        {"error": "转发并发已满", "reason": reason, "limit": limit},
+        status_code=503)
+
+
 @app.middleware("http")
 async def _center_forward(request: Request, call_next):
     if APP_ROLE != "center":
@@ -2015,28 +2130,25 @@ async def _center_forward(request: Request, call_next):
                (p.endswith("/") and path.startswith(p))
                for p in _FORWARD_PREFIXES):
         return await call_next(request)
-    # 1) 先做廉价身份分类（不读取请求体、不占任何名额）
-    is_read_only = _forward_is_read_only(path, request.method)
-    real_authed = bool(_forward_auth_ok(request, None))
-    client_ip = "" if real_authed else _forward_client_ip(request)
-    # 2) 再原子占用名额：认证走全局512；匿名/body-key 走 per-IP + 保留额度
-    admitted, reason = _forward_try_admit_ex(
-        authenticated=real_authed, client_ip=client_ip)
-    if not admitted:
-        if reason == "forward_source_limit":
-            return JSONResponse(
-                {"error": "来源转发并发已满",
-                 "reason": reason,
-                 "limit": int(_FORWARD_ANON_PER_IP_MAX)},
-                status_code=429)
-        limit = (int(_forward_anon_global_limit())
-                 if reason == "forward_anon_reserved"
-                 else int(_FORWARD_INFLIGHT_MAX))
-        return JSONResponse(
-            {"error": "转发并发已满", "reason": reason, "limit": limit},
-            status_code=503)
-    admission = {"authed": real_authed, "ip": client_ip}
-    lease = _ForwardLease(admission=admission)
+    # 1) 先原子预留临时全局槽：鉴权 DB 工作也受全局 512 约束且 deploy gate 不空闲
+    token, reason = _forward_reserve_temp()
+    if token is None:
+        return _forward_admission_reject(reason)
+    try:
+        # 2) 廉价身份分类（不读请求体；临时槽已占）
+        is_read_only = _forward_is_read_only(path, request.method)
+        real_authed = bool(_forward_auth_ok(request, None))
+        client_ip = "" if real_authed else _forward_client_ip(request)
+        # 3) 临时槽原子转换为认证槽或匿名/per-IP 槽；转换失败立即释放
+        ok, reason = _forward_admit_after_identity(
+            token, authenticated=real_authed, client_ip=client_ip)
+        if not ok:
+            return _forward_admission_reject(reason)
+        lease = _ForwardLease(admission=token)
+    except BaseException:
+        # 分类/转换异常：幂等释放临时槽（只释放一次）
+        _forward_release_admission(token)
+        raise
     try:
         return await _center_forward_inner(
             request, call_next, path, lease,
@@ -2623,6 +2735,9 @@ async def _center_forward_inner(request: Request, call_next, path: str,
             if not ok:
                 return JSONResponse({"error": "需要登录或 API Key"},
                                     status_code=401)
+            # body apikey 验证成功：匿名/IP 预留原子升级为认证全局槽
+            if lease is not None:
+                lease.upgrade_to_authenticated()
         # 计数由外层在进入转发范围时建立；此处只负责 body/鉴权与后续转发。
         return await _center_forward_authorized(
             request, call_next, path, spool, lease, state)
