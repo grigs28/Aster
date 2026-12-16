@@ -1,8 +1,8 @@
 # Aster 多服务器模型级放置设计
 
-日期：2026-12-17  
-状态：**用户已确认，实施中；0.39.83 未部署**。0.39.82 独立不可变租约组规则已部署 50/70/71 并继续保留。  
-权威来源：用户最新决定 + `docs/GPU卡池多机调度方案-2026-12-14.md`；旧静态路由条款（`domain_targets`、固定节点、受管域 `DOMAIN_URL` 回退、中心无模型知识、OCR/PA 直连排除）被本设计取代。  
+日期：2026-12-17
+状态：**用户已确认，实施中；0.39.83 未部署**。0.39.82 独立不可变租约组规则已部署 50/70/71 并继续保留。
+权威来源：用户最新决定 + `docs/GPU卡池多机调度方案-2026-12-14.md`；旧静态路由条款（`domain_targets`、固定节点、受管域 `DOMAIN_URL` 回退、中心无模型知识、OCR/PA 直连排除）被本设计取代。
 配套外部契约：[OCR/PADDLEOCR 中心多机接入改造要求](../../OCR-PADDLEOCR中心多机接入改造要求-2026-12-17.md)；机器路由契约：[ocr-paddleocr-routes.json](../../contracts/ocr-paddleocr-routes.json)
 
 ## 1. 目标
@@ -251,4 +251,3 @@ Aster 实现命名空间路由、候选、placement/adopt、对象索引和权�
 - 网页使用 Aster SSO；脚本使用现有 Aster API Key（Authorization Bearer 或既有 apikey 兼容路径）；匿名请求一律 401。
 - 切换后旧 5555/5562 无鉴权直连停用；旧无 owner 对象仅管理员可见。
 - 对象注册由 placement 和节点令牌推导 owner/server，外部不得指定其它 owner/server。
-
