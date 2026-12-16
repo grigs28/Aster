@@ -1247,7 +1247,10 @@ def test_adopt_post_center_conflict_not_not_admitted_and_entry_preserved(
     assert not isinstance(ei.value, imagehub._TTSNotAdmitted)
     entry = imagehub._tts_group_snapshot(lease_id="lease-a")
     assert entry is not None and entry["users"] == 1
-    assert imagehub._tts_group_snapshot(lease_id="lease-b") is None
+    orphan = imagehub._tts_group_snapshot(lease_id="lease-b")
+    assert orphan is not None
+    assert orphan["users"] == 0 and orphan["stopping"] is True
+    assert orphan["releasing"] is True and orphan["accepting"] is False
 
 
 def test_adopt_post_center_bad_shape_preserves_stopping_entry(monkeypatch):
@@ -1800,3 +1803,311 @@ def test_qwen_gateway_proxy_callback_to_bff_group_e2e(monkeypatch):
     assert seen["ports"] == [5571]
     assert seen["gd"] is True
     assert imagehub._tts_group_snapshot(lease_id="lease-e2e")["users"] == 1
+
+
+# ---------------------------------------------------------------------------
+# Task7 fix round2 RED：I6 / N1 / N2 / Minor
+# ---------------------------------------------------------------------------
+
+def _assert_not_admitted(fn, pid):
+    with pytest.raises(imagehub._TTSNotAdmitted) as ei:
+        fn()
+    exc = ei.value
+    assert exc.status_code == 400
+    assert exc.placement_id == pid
+    assert imagehub._tts_not_admitted_body(exc) == {
+        "error": "not_admitted", "executed": False, "placement_id": pid}
+    return exc
+
+
+def test_i6_pre_adopt_invalid_inputs_return_not_admitted(monkeypatch):
+    import asyncio
+    pid = "plc_i6"
+    hdr = _placement_headers(model="qwen3-tts", gpus=(0,), workers=1,
+                             placement_id=pid)
+    monkeypatch.setattr(imagehub, "_center_lease_post",
+                        lambda *a, **k: (_ for _ in ()).throw(
+                            AssertionError("invalid input must reject before adopt")))
+    monkeypatch.setattr(imagehub, "_tts_lease_acquire",
+                        lambda *a, **k: (_ for _ in ()).throw(
+                            AssertionError("invalid input must not acquire")))
+    monkeypatch.setattr(imagehub, "_tts_authed", lambda *a, **k: True)
+    monkeypatch.setattr(imagehub, "_require_admin", lambda r: None)
+
+    # /api/tts/speak
+    _assert_not_admitted(
+        lambda: imagehub.api_tts_speak(
+            imagehub.TTSSpeakReq(variant="bad", text="", language="",
+                                 speaker=None),
+            _request(hdr)), pid)
+    # /v1/audio/speech
+    _assert_not_admitted(
+        lambda: imagehub.v1_audio_speech(
+            imagehub.TTSSpeechReq(input="", voice="Vivian"),
+            _request(hdr)), pid)
+    # /api/tts/adapter_speak（adapter_id 非法/文本非法）
+    _assert_not_admitted(
+        lambda: imagehub.api_tts_adapter_speak(
+            imagehub.TTSAdapterSpeakReq(adapter_id="../bad", text="你好"),
+            _request(hdr)), pid)
+    # /api/tts/clone（text 为空）
+    _assert_not_admitted(
+        lambda: imagehub.api_tts_clone(
+            request=_request(hdr), text="", language="Chinese",
+            ref_text="x", ref_audio=None, apikey="k"), pid)
+    # /api/tts/design_voice（description 为空）
+    _assert_not_admitted(
+        lambda: imagehub.api_tts_design_voice(
+            imagehub.TTSDesignReq(model="qwen3-tts", description="",
+                                  sample_text="x"),
+            _request(hdr)), pid)
+    # /api/tts/adapter/load、preload、load 不支持 placement 也必须 not_admitted
+    _assert_not_admitted(
+        lambda: imagehub.api_tts_adapter_load(
+            imagehub.TTSAdapterReq(adapter_id="bad"), _request(hdr)), pid)
+    _assert_not_admitted(
+        lambda: imagehub.api_tts_preload({"model": "bad"}, _request(hdr)), pid)
+    _assert_not_admitted(
+        lambda: imagehub.api_tts_load(_request(hdr)), pid)
+
+    # /api/tts/gw 非法 JSON / 不支持模型
+    monkeypatch.setattr(imagehub, "_gw_caller",
+                        lambda request: {"name": "admin", "role": "admin"})
+
+    def gw_call(body, path="api/speak"):
+        hd = _placement_headers(model="cosyvoice3", gpus=(0,), workers=1,
+                                placement_id=pid)
+        raw_hdrs = [(k.lower().encode(), str(v).encode())
+                    for k, v in hd.items()]
+        raw_hdrs.append((b"content-type", b"application/json"))
+
+        async def _recv():
+            return {"type": "http.request", "body": body, "more_body": False}
+
+        scope = {
+            "type": "http", "asgi": {"version": "3.0"},
+            "http_version": "1.1", "method": "POST", "scheme": "https",
+            "path": "/api/tts/gw/" + path,
+            "raw_path": ("/api/tts/gw/" + path).encode(),
+            "query_string": b"", "headers": raw_hdrs,
+            "client": ("127.0.0.1", 1), "server": ("127.0.0.1", 5569),
+            "session": {},
+        }
+        return asyncio.run(imagehub.api_tts_gw(path, Request(scope, _recv)))
+
+    _assert_not_admitted(lambda: gw_call(b"{bad json"), pid)
+    _assert_not_admitted(
+        lambda: gw_call(b'{"model":"nope","text":"hi"}'), pid)
+    _assert_not_admitted(
+        lambda: gw_call(b'{"model":"cosyvoice3","text":""}'), pid)
+
+
+def test_i6_adopt_center_404_409_410_mapped_to_contract_status(monkeypatch):
+    _configure_model(monkeypatch, "qwen3-tts", [0], {"0": 1}, 1)
+    monkeypatch.setattr(imagehub, "TTS_WORKERS",
+                        [{"port": 5570, "gpu": 0}])
+    monkeypatch.setattr(imagehub, "_node_center_creds",
+                        lambda: ("https://center", "agent-token"))
+    import urllib.error
+    for code in (404, 409, 410):
+        def fail(*a, _code=code, **k):
+            raise urllib.error.HTTPError("https://center", _code, "x", {}, None)
+        monkeypatch.setattr(imagehub, "_center_lease_post", fail)
+        with pytest.raises(imagehub._TTSNotAdmitted) as ei:
+            imagehub._tts_adopt_placement(
+                _request(_placement_headers(placement_id=f"plc_{code}")),
+                "qwen3-tts")
+        assert ei.value.status_code in (400, 503)
+        assert ei.value.status_code not in (404, 409, 410)
+        assert ei.value.placement_id == f"plc_{code}"
+
+
+def test_i6_fastapi_validation_error_with_placement_is_not_admitted(monkeypatch):
+    from fastapi.testclient import TestClient
+    c = TestClient(imagehub.app)
+    hdr = _placement_headers(placement_id="plc_422")
+    r = c.post("/v1/audio/speech", headers=hdr,
+               json={"input": {"bad": "type"}, "voice": "Vivian"})
+    assert r.status_code == 400
+    assert r.json() == {"error": "not_admitted", "executed": False,
+                        "placement_id": "plc_422"}
+
+
+def test_n1_internal_adapter_load_invalid_adapter_does_not_leak_ref(
+        monkeypatch):
+    _configure_model(monkeypatch, "qwen3-tts", [1], {"1": 1}, 1)
+    monkeypatch.setattr(imagehub, "TTS_WORKERS",
+                        [{"port": 5571, "gpu": 1}])
+    ctx, _ = _install_via_adopt(monkeypatch, "qwen3-tts", [1], 1,
+                                "lease-n1", 2, "plc_n1")
+    monkeypatch.setattr(imagehub, "NODE_TOKEN", "node-tok")
+    monkeypatch.setattr(imagehub, "TTS_DISPATCH_KEY", "gw-key")
+    monkeypatch.setattr(imagehub, "_require_admin", lambda r: None)
+    monkeypatch.setattr(
+        imagehub, "_tts_lease_acquire",
+        lambda *a, **k: (_ for _ in ()).throw(
+            AssertionError("must not acquire")))
+    with pytest.raises(imagehub.HTTPException):
+        imagehub.api_tts_adapter_load(
+            imagehub.TTSAdapterReq(adapter_id="../bad"),
+            _request(_trusted_internal_headers(gpus=(1,))))
+    entry = imagehub._tts_group_snapshot(lease_id="lease-n1")
+    assert entry["users"] == 1
+    assert entry["stopping"] is False and entry["releasing"] is False
+
+
+def test_n2_install_group_conflict_creates_releasable_orphan(monkeypatch):
+    _configure_model(monkeypatch, "qwen3-tts", [0], {"0": 1}, 1)
+    monkeypatch.setattr(imagehub, "TTS_WORKERS",
+                        [{"port": 5570, "gpu": 0}])
+    ctx, _ = _install_via_adopt(monkeypatch, "qwen3-tts", [0], 1,
+                                "lease-old", 1, "plc_old")
+    retries = []
+    monkeypatch.setattr(imagehub, "_tts_group_start_release_retry",
+                        lambda entry=None: retries.append(entry))
+    calls = []
+    resp = _adopt_response(model="qwen3-tts", gpus=(0,), workers=1,
+                           lease_id="lease-new", epoch=3)
+    _patch_center_adopt(monkeypatch, resp, calls)
+    with pytest.raises(imagehub.HTTPException) as ei:
+        imagehub._tts_adopt_placement(
+            _request(_placement_headers(placement_id="plc_new",
+                                        request_id="req-new",
+                                        attempt_id="att-new")),
+            "qwen3-tts")
+    assert not isinstance(ei.value, imagehub._TTSNotAdmitted)
+    # 原 active 组保留
+    old = imagehub._tts_group_snapshot(lease_id="lease-old")
+    assert old is not None and old["users"] == 1
+    assert old["accepting"] is True and old["stopping"] is False
+    # 新 lease 有独立可释放 stopping entry
+    orphan = None
+    with imagehub._TTS_LEASE_CV:
+        for item in imagehub._TTS_GROUPS.values():
+            if item.get("id") == "lease-new" and item.get("epoch") == 3:
+                orphan = copy.deepcopy(item)
+    assert orphan is not None
+    assert orphan["users"] == 0
+    assert orphan["accepting"] is False
+    assert orphan["stopping"] is True and orphan["releasing"] is True
+    assert any(e.get("id") == "lease-new" for e in retries)
+
+
+def test_n2_same_lease_old_epoch_preserved_and_new_epoch_released(
+        monkeypatch):
+    _configure_model(monkeypatch, "cosyvoice3", [0], {"0": 1}, 1)
+    ctx, _ = _install_via_adopt(monkeypatch, "cosyvoice3", [0], 1,
+                                "lease-a", 1, "plc_a")
+    retries = []
+    monkeypatch.setattr(imagehub, "_tts_group_start_release_retry",
+                        lambda entry=None: retries.append(entry))
+    calls = []
+    resp = _adopt_response(model="cosyvoice3", gpus=(0,), workers=1,
+                           lease_id="lease-a", epoch=2)
+    _patch_center_adopt(monkeypatch, resp, calls)
+    with pytest.raises(imagehub.HTTPException) as ei:
+        imagehub._tts_adopt_placement(
+            _request(_placement_headers(model="cosyvoice3", gpus=(0,),
+                                        workers=1, placement_id="plc_a2",
+                                        request_id="req-a2",
+                                        attempt_id="att-a2")),
+            "cosyvoice3")
+    assert not isinstance(ei.value, imagehub._TTSNotAdmitted)
+    old = imagehub._tts_group_snapshot(lease_id="lease-a")
+    assert old["epoch"] == 1 and old["users"] == 1
+    assert old["stopping"] is False
+    orphan = None
+    with imagehub._TTS_LEASE_CV:
+        for item in imagehub._TTS_GROUPS.values():
+            if item.get("id") == "lease-a" and item.get("epoch") == 2:
+                orphan = copy.deepcopy(item)
+    assert orphan is not None and orphan["stopping"] is True
+    assert orphan["users"] == 0
+    assert any(e.get("epoch") == 2 for e in retries)
+
+    # 释放新 epoch 必须只回收新 lease 记录，保留旧 active 组
+    released = []
+
+    def gw_json(path, method="GET", timeout=10, payload=None):
+        if path.startswith("/api/queue"):
+            return {"targets": {"cosyvoice3": {"active": 0,
+                                               "waiting": 0}},
+                    "loading_total": 0}
+        if path == "/health" or path.startswith("/health?"):
+            return {"ok": True, "resident": None,
+                    "workers": {"cosyvoice3": 0}, "loading_total": 0,
+                    "hard_release_budget_s": 120,
+                    "hold_state": "held", "hold_generation": 1,
+                    "blocked": {"cosyvoice3": True}}
+        if path == "/api/unload":
+            return {"ok": True, "hold": True, "blocked": True,
+                    "hold_token": payload["hold_token"],
+                    "generation": 1, "skipped": []}
+        if path == "/api/unblock":
+            return {"ok": True}
+        raise AssertionError(path)
+
+    monkeypatch.setattr(imagehub, "_tts_gateway_json", gw_json)
+    monkeypatch.setattr(imagehub, "_tts_gpu_release_verified",
+                        lambda _e: True)
+    monkeypatch.setattr(
+        imagehub, "_center_lease_post",
+        lambda path, payload, timeout=15: (
+            released.append((path, copy.deepcopy(payload))) or {"ok": True}))
+    assert imagehub._tts_group_release_current("lease-a", 2) is True
+    assert any(p.endswith("/release") and b["epoch"] == 2
+               for p, b in released)
+    old2 = imagehub._tts_group_snapshot(lease_id="lease-a")
+    assert old2 is not None and old2["epoch"] == 1 and old2["users"] == 1
+    with imagehub._TTS_LEASE_CV:
+        assert not any(item.get("id") == "lease-a"
+                       and item.get("epoch") == 2
+                       for item in imagehub._TTS_GROUPS.values())
+
+
+def test_minor_qwen_heartbeat_loaded_requires_actual_gpus_equal(monkeypatch):
+    _configure_model(monkeypatch, "qwen3-tts", [0, 1],
+                     {"0": 1, "1": 1}, 2, cards=2, concurrency=1)
+    monkeypatch.setattr(imagehub, "TTS_WORKERS",
+                        [{"port": 5570, "gpu": 0},
+                         {"port": 5571, "gpu": 0}])
+    with imagehub._TTS_LEASE_CV:
+        imagehub._TTS_GROUPS.clear()
+    workers = {}
+    for port in (5570, 5571):
+        workers[port] = {"proc": _fake_proc(9000 + port), "pid": 9000 + port,
+                         "state": "ready", "error": None, "gpu": 0,
+                         "adopted": [], "adopt_scan_unknown": False}
+    monkeypatch.setitem(imagehub._tts, "workers", workers)
+    monkeypatch.setitem(imagehub._tts, "state", "ready")
+    entries = imagehub._node_obs_tts_models({
+        "targets": {}, "hot": None, "loading": {}, "loading_total": 0,
+        "groups": []})
+    q = [e for e in entries if e["model"] == "qwen3-tts"]
+    assert q
+    assert q[0]["actual_gpus"] == [0]
+    assert q[0]["gpus"] if "gpus" in q[0] else True
+    assert q[0]["loaded"] is False
+
+
+def test_minor_release_retry_does_not_recreate_stop_event_after_finish(
+        monkeypatch):
+    with imagehub._TTS_LEASE_CV:
+        imagehub._TTS_GROUPS.clear()
+        imagehub._TTS_GROUP_STOP.clear()
+    # 组已 finish/不存在时，重试线程入口不得重建 stop event
+    imagehub._tts_group_release_retry("lease-gone", 9)
+    assert "lease-gone" not in imagehub._TTS_GROUP_STOP
+    # 已 finish 的组：finish 清理 stop event 后再次 retry 也不重建
+    _configure_model(monkeypatch, "qwen3-tts", [0], {"0": 1}, 1)
+    ctx, _ = _install_via_adopt(monkeypatch, "qwen3-tts", [0], 1,
+                                "lease-fin", 1, "plc_fin")
+    with imagehub._TTS_LEASE_CV:
+        imagehub._TTS_GROUPS["lease-fin"].update(
+            stopping=True, accepting=False, releasing=True,
+            release_token="lease-fin:1", users=0)
+        imagehub._TTS_GROUP_STOP["lease-fin"] = threading.Event()
+    imagehub._tts_group_finish_release("lease-fin", 1)
+    assert "lease-fin" not in imagehub._TTS_GROUP_STOP
+    imagehub._tts_group_release_retry("lease-fin", 1)
+    assert "lease-fin" not in imagehub._TTS_GROUP_STOP

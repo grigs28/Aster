@@ -59,6 +59,8 @@ import zipfile
 from typing import List, Optional
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, Response, UploadFile
+from fastapi.exceptions import RequestValidationError
+from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.responses import (FileResponse, JSONResponse, HTMLResponse,
                               RedirectResponse, StreamingResponse)
 from starlette.middleware.sessions import SessionMiddleware
@@ -4708,9 +4710,9 @@ def _tts_end_request(group=None):
     if group is not None:
         ready_entry = None
         with _TTS_LEASE_CV:
-            cur = _TTS_GROUPS.get(group.get("id"))
-            if cur is not None and int(cur.get("epoch") or 0) == int(
-                    group.get("epoch") or 0):
+            cur = _tts_group_lookup_locked(group.get("id"),
+                                           group.get("epoch"))
+            if cur is not None:
                 cur["active"] = max(0, int(cur.get("active") or 0) - 1)
                 if (cur.get("stopping") and not cur.get("users")
                         and not cur.get("active") and not cur.get("pending")):
@@ -14592,6 +14594,19 @@ async def _tts_not_admitted_handler(request, exc):
     resp.headers["Cache-Control"] = "no-store"
     return resp
 
+
+@app.exception_handler(RequestValidationError)
+async def _tts_request_validation_handler(request, exc):
+    pid = _tts_header_str(request, _TTS_PLACE_HEADER)
+    if pid:
+        resp = JSONResponse(
+            _tts_not_admitted_body(_TTSNotAdmitted(400, pid[:256],
+                                                   "输入格式校验失败")),
+            status_code=400)
+        resp.headers["Cache-Control"] = "no-store"
+        return resp
+    return await request_validation_exception_handler(request, exc)
+
 # TTS 只读观测计数（不参与任何控制/准入；短锁保护，观测只读取快照）
 _TTS_OBS_LOCK = threading.Lock()
 _TTS_OBS = {"lease_waiters": 0, "extra_load_active": 0}
@@ -15270,7 +15285,8 @@ def _node_obs_tts_models(gateway_snap=None):
             active = sum(max(0, e["active"]) for e in matching)
             pending = sum(max(0, e["pending"]) for e in matching)
             oldest = max([e["oldest"] for e in matching] or [0.0])
-            stopping = any(e["stopping"] for e in matching)
+            stopping = bool(matching) and all(e["stopping"]
+                                              for e in matching)
             if model == "qwen3-tts":
                 specs = [w for w in TTS_WORKERS
                          if int(w.get("gpu") or 0) in set(gpus)]
@@ -15319,7 +15335,8 @@ def _node_obs_tts_models(gateway_snap=None):
                     if gpu is not None and gpu in set(gpus):
                         actual.append(gpu)
                 actual_gpus = sorted(set(actual))
-                loaded = bool(ready_all and len(specs) == workers)
+                loaded = bool(ready_all and len(specs) == workers
+                              and actual_gpus == gpus)
                 worker_count = workers
                 available = not stopping and bool(specs)
                 oldest_wait_s = round(float(oldest), 3)
@@ -16772,8 +16789,8 @@ def _tts_lease_put(token):
     group_entry = None
     group_need_release = False
     with _TTS_LEASE_CV:
-        entry = _TTS_GROUPS.get(lid)
-        if entry is not None and int(entry.get("epoch") or 0) == ep:
+        entry = _tts_group_lookup_locked(lid, ep)
+        if entry is not None:
             entry["users"] = max(0, int(entry.get("users") or 0) - 1)
             if entry["users"] > 0:
                 _TTS_LEASE_CV.notify_all()
@@ -16998,11 +17015,44 @@ def _tts_group_binding_plan(meta):
     return specs
 
 
-def _tts_group_snapshot(lease_id=None, group_id=None):
+def _tts_group_key(entry):
+    if not isinstance(entry, dict):
+        return ""
+    return str(entry.get("_store_key") or entry.get("id") or "")
+
+
+def _tts_group_lookup_locked(lease_id, epoch=None):
+    """按 (lease_id, epoch) 定位组记录；支持同 lease_id 的孤儿隔离 key。"""
+    key = str(lease_id or "")
+    primary = _TTS_GROUPS.get(key)
+    if epoch is None:
+        return primary
+    try:
+        ep = int(epoch)
+    except (TypeError, ValueError):
+        return None
+    if primary is not None and int(primary.get("epoch") or 0) == ep:
+        return primary
+    for item in _TTS_GROUPS.values():
+        if (item is not primary and str(item.get("id") or "") == key
+                and int(item.get("epoch") or 0) == ep):
+            return item
+    return None
+
+
+def _tts_group_snapshot(lease_id=None, group_id=None, epoch=None):
     with _TTS_LEASE_CV:
         entry = None
         if lease_id is not None:
-            entry = _TTS_GROUPS.get(str(lease_id))
+            if epoch is not None:
+                entry = _tts_group_lookup_locked(lease_id, epoch)
+            else:
+                entry = _TTS_GROUPS.get(str(lease_id))
+                if entry is None:
+                    for item in _TTS_GROUPS.values():
+                        if str(item.get("id") or "") == str(lease_id):
+                            entry = item
+                            break
         elif group_id is not None:
             gid = str(group_id)
             for item in _TTS_GROUPS.values():
@@ -17017,31 +17067,34 @@ def _tts_group_snapshot(lease_id=None, group_id=None):
 def _tts_group_start_renewer_locked(entry):
     if not isinstance(entry, dict) or not entry.get("id"):
         return
-    _tts_group_stop_event_locked(entry["id"])
-    threads = _TTS_GROUP_THREADS.setdefault(entry["id"], {})
+    key = _tts_group_key(entry)
+    _tts_group_stop_event_locked(key)
+    threads = _TTS_GROUP_THREADS.setdefault(key, {})
     t = threads.get("renew")
     if t is not None and t.is_alive():
         return
     t = threading.Thread(target=_tts_group_keepalive,
-                         args=(entry["id"], int(entry.get("epoch") or 0)),
+                         args=(entry["id"], int(entry.get("epoch") or 0), key),
                          daemon=True,
                          name=f"tts-group-renew-{str(entry.get('group_id'))[:12]}")
     threads["renew"] = t
     t.start()
 
 
-def _tts_group_keepalive(lid, ep):
+def _tts_group_keepalive(lid, ep, key=None):
+    key = key or str(lid)
     with _TTS_LEASE_CV:
-        stop_ev = _tts_group_stop_event_locked(lid)
+        stop_ev = _tts_group_stop_event_locked(key)
     while True:
         if stop_ev.wait(600):
             return
         with _TTS_LEASE_CV:
             if stop_ev.is_set():
                 return
-            entry = _TTS_GROUPS.get(lid)
-            if (entry is None or int(entry.get("epoch") or 0) != int(ep)):
-                threads = _TTS_GROUP_THREADS.get(lid)
+            entry = _TTS_GROUPS.get(key)
+            if (entry is None or str(entry.get("id") or "") != str(lid)
+                    or int(entry.get("epoch") or 0) != int(ep)):
+                threads = _TTS_GROUP_THREADS.get(key)
                 if threads and threads.get("renew") is threading.current_thread():
                     threads.pop("renew", None)
                 return
@@ -17058,13 +17111,15 @@ def _tts_group_keepalive(lid, ep):
                     f"TTS 组租约已撤销（HTTP {e.code}）：{lid}:{ep}，停止新放置")
                 ready_entry = None
                 with _TTS_LEASE_CV:
-                    entry = _TTS_GROUPS.get(lid)
-                    if entry is not None and int(entry.get("epoch") or 0) == int(ep):
+                    entry = _TTS_GROUPS.get(key)
+                    if (entry is not None
+                            and str(entry.get("id") or "") == str(lid)
+                            and int(entry.get("epoch") or 0) == int(ep)):
                         entry["accepting"] = False
                         entry["stopping"] = True
                         entry["releasing"] = True
                         entry["release_token"] = f"{lid}:{int(ep)}"
-                        threads = _TTS_GROUP_THREADS.get(lid)
+                        threads = _TTS_GROUP_THREADS.get(key)
                         if threads and threads.get("renew") is threading.current_thread():
                             threads.pop("renew", None)
                         if (not entry.get("users") and not entry.get("active")
@@ -17078,8 +17133,10 @@ def _tts_group_keepalive(lid, ep):
         except Exception:
             continue
         with _TTS_LEASE_CV:
-            entry = _TTS_GROUPS.get(lid)
-            if entry is not None and int(entry.get("epoch") or 0) == int(ep):
+            entry = _TTS_GROUPS.get(key)
+            if (entry is not None
+                    and str(entry.get("id") or "") == str(lid)
+                    and int(entry.get("epoch") or 0) == int(ep)):
                 try:
                     exp = float((d or {}).get("expires_at") or 0.0)
                 except (TypeError, ValueError):
@@ -17090,7 +17147,8 @@ def _tts_group_keepalive(lid, ep):
 
 def _tts_group_new_entry_locked(lid, ep, exp, meta, specs, users=1,
                                 accepting=True, stopping=False,
-                                releasing=False):
+                                releasing=False, store_key=None,
+                                orphan_only=False):
     entry = {
         "id": lid, "epoch": ep, "expires": exp, "users": int(users),
         "acquiring": False, "releasing": bool(releasing),
@@ -17104,9 +17162,30 @@ def _tts_group_new_entry_locked(lid, ep, exp, meta, specs, users=1,
         "hold_token": None, "operation_id": None, "center_released": None,
         "created": time.time(),
     }
-    _TTS_GROUPS[lid] = entry
-    _TTS_GROUP_STOP.pop(lid, None)
+    key = str(store_key) if store_key is not None else str(lid)
+    if store_key is not None:
+        entry["_store_key"] = key
+    if orphan_only:
+        entry["orphan_only"] = True
+    _TTS_GROUPS[key] = entry
+    _TTS_GROUP_STOP.pop(key, None)
     return entry
+
+
+def _tts_group_new_orphan_locked(meta, specs, lid, ep, exp):
+    """为中心已 adopt 成功但本地无法安装的 lease 建可释放隔离 entry。"""
+    store_key = None
+    if str(lid) in _TTS_GROUPS:
+        base = f"{lid}:{ep}"
+        store_key = base
+        idx = 1
+        while store_key in _TTS_GROUPS:
+            store_key = f"{base}:{idx}"
+            idx += 1
+    return _tts_group_new_entry_locked(
+        lid, ep, exp, meta, specs, users=0, accepting=False,
+        stopping=True, releasing=True, store_key=store_key,
+        orphan_only=True)
 
 
 def _tts_group_stop_event_locked(lid):
@@ -17126,16 +17205,25 @@ def _tts_group_install_adopt_locked(d, meta, specs, pid):
     existing = _TTS_GROUPS.get(lid)
     if existing is not None:
         if int(existing.get("epoch") or 0) != ep:
-            raise HTTPException(409, "同 lease_id epoch 不匹配")
+            # 旧 epoch 账本保留；为新 epoch 建隔离可释放 entry
+            orphan = _tts_group_new_orphan_locked(meta, specs, lid, ep, exp)
+            exc = HTTPException(409, "同 lease_id epoch 不匹配")
+            exc.orphan_entry = orphan
+            raise exc
         if (not existing.get("accepting", True)
                 or existing.get("stopping") or existing.get("releasing")):
             raise HTTPException(503, "TTS 组已停止新放置")
         existing["users"] = int(existing.get("users") or 0) + 1
         existing["expires"] = max(float(existing.get("expires") or 0.0), exp)
         return existing
-    for other in _TTS_GROUPS.values():
+    if _tts_group_lookup_locked(lid, ep) is not None:
+        raise HTTPException(503, "TTS 组已停止新放置")
+    for other in list(_TTS_GROUPS.values()):
         if other.get("group_id") == meta["group_id"]:
-            raise HTTPException(409, "同组已存在其它 active 租约")
+            orphan = _tts_group_new_orphan_locked(meta, specs, lid, ep, exp)
+            exc = HTTPException(409, "同组已存在其它 active 租约")
+            exc.orphan_entry = orphan
+            raise exc
     return _tts_group_new_entry_locked(
         lid, ep, exp, meta, specs, users=1)
 
@@ -17162,8 +17250,14 @@ def _tts_adopt_placement(request, model=None):
     try:
         d = _center_lease_post("/api/cluster/lease/adopt", payload, timeout=15)
     except urllib.error.HTTPError as e:
-        # 中心明确返回错误：adopt 未成功，节点未执行；按外部契约给出拒绝信号
-        status = e.code if e.code in (400, 404, 409, 410, 429, 503) else 503
+        # 中心明确返回错误：adopt 未成功，节点未执行；节点契约只允许
+        # 400/429/503，404/409/410 映射为 400（不原样透传）。
+        if e.code in (404, 409, 410):
+            status = 400
+        elif e.code in (400, 429, 503):
+            status = e.code
+        else:
+            status = 503
         logger.warning(f"TTS adopt 失败: HTTP {e.code}")
         raise _TTSNotAdmitted(status, pid, f"adopt HTTP {e.code}") from e
     except Exception as e:
@@ -17193,11 +17287,10 @@ def _tts_adopt_placement(request, model=None):
         orphan = None
         if lid_ok and ep_ok:
             with _TTS_LEASE_CV:
-                if lid not in _TTS_GROUPS:
-                    orphan = _tts_group_new_entry_locked(
-                        lid, ep, float(exp) if exp_ok else 0.0, meta, specs,
-                        users=0, accepting=False, stopping=True,
-                        releasing=True)
+                if _tts_group_lookup_locked(lid, ep) is None:
+                    orphan = _tts_group_new_orphan_locked(
+                        meta, specs, lid, ep,
+                        float(exp) if exp_ok else 0.0)
         if orphan is not None:
             _tts_group_start_release_retry(orphan)
         raise HTTPException(502, "TTS adopt 响应形状不匹配，已保留本地待释放记录")
@@ -17206,11 +17299,40 @@ def _tts_adopt_placement(request, model=None):
              "group_id": meta["group_id"], "gpus": list(meta["gpus"]),
              "workers": int(meta["workers"]),
              "mem_budget_mb": int(meta["mem_budget_mb"])}
-    with _TTS_LEASE_CV:
-        entry = _tts_group_install_adopt_locked(clean, meta, specs, pid)
-        _tts_group_start_renewer_locked(entry)
-        _TTS_LEASE_CV.notify_all()
+    orphan = None
+    try:
+        with _TTS_LEASE_CV:
+            entry = _tts_group_install_adopt_locked(clean, meta, specs, pid)
+            _tts_group_start_renewer_locked(entry)
+            _TTS_LEASE_CV.notify_all()
+    except HTTPException as exc:
+        orphan = getattr(exc, "orphan_entry", None)
+        if orphan is not None:
+            _tts_group_start_release_retry(orphan)
+        raise
     return {"entry": entry, "token": f"{lid}:{ep}", "model": meta["model"]}
+
+
+@contextlib.contextmanager
+def _tts_pre_adopt_errors(request):
+    """携带 placement 的请求在 adopt 前的输入/绑定/格式校验失败统一转
+    not_admitted(400, executed=false, placement_id)；adopt 之后不进入此上下文。"""
+    pid = _tts_header_str(request, _TTS_PLACE_HEADER)
+    if not pid:
+        yield
+        return
+    try:
+        yield
+    except _TTSNotAdmitted:
+        raise
+    except HTTPException as exc:
+        detail = getattr(exc, "detail", "")
+        if not isinstance(detail, str):
+            try:
+                detail = json.dumps(detail, ensure_ascii=False)
+            except Exception:
+                detail = str(detail)
+        raise _TTSNotAdmitted(400, pid[:256], detail[:200]) from exc
 
 
 def _tts_reject_unhandled_placement(request, reason="该 TTS 入口尚未支持 placement"):
@@ -17371,32 +17493,45 @@ def _tts_group_start_release_retry(entry=None):
         return
     lid = str(entry.get("id") or "")
     ep = int(entry.get("epoch") or 0)
+    key = _tts_group_key(entry)
     with _TTS_LEASE_CV:
-        cur = _TTS_GROUPS.get(lid)
-        if (cur is None or int(cur.get("epoch") or 0) != ep
+        cur = _TTS_GROUPS.get(key)
+        if (cur is None or str(cur.get("id") or "") != lid
+                or int(cur.get("epoch") or 0) != ep
                 or not cur.get("stopping") or not cur.get("releasing")
                 or cur.get("release_token") != f"{lid}:{ep}"
                 or cur.get("users") or cur.get("active") or cur.get("pending")):
             return
-        _tts_group_stop_event_locked(lid)
-        threads = _TTS_GROUP_THREADS.setdefault(lid, {})
+        _tts_group_stop_event_locked(key)
+        threads = _TTS_GROUP_THREADS.setdefault(key, {})
         t = threads.get("release")
         if t is not None and t.is_alive():
             return
-        t = threading.Thread(target=_tts_group_release_retry, args=(lid, ep),
-                             daemon=True,
+        t = threading.Thread(target=_tts_group_release_retry,
+                             args=(lid, ep, key), daemon=True,
                              name=f"tts-group-release-{str(cur.get('group_id'))[:12]}")
         threads["release"] = t
         t.start()
 
 
-def _tts_group_release_retry(lid, ep):
+def _tts_group_release_retry(lid, ep, key=None):
+    key = key or str(lid)
     with _TTS_LEASE_CV:
-        stop_ev = _tts_group_stop_event_locked(lid)
+        if key in _TTS_GROUPS:
+            cur = _TTS_GROUPS.get(key)
+        else:
+            cur = _tts_group_lookup_locked(lid, ep)
+        if (cur is None or str(cur.get("id") or "") != str(lid)
+                or int(cur.get("epoch") or 0) != int(ep)):
+            # 组已 finish/不存在：绝不重建孤儿 stop event/线程
+            return
+        stop_ev = _TTS_GROUP_STOP.get(key)
+        if stop_ev is None:
+            stop_ev = _tts_group_stop_event_locked(key)
     while True:
         if stop_ev.is_set():
             return
-        if _tts_group_release_current(lid, ep):
+        if _tts_group_release_current(lid, ep, key=key):
             return
         if stop_ev.wait(5):
             return
@@ -17487,9 +17622,11 @@ def _tts_group_release_once(entry):
     """组空闲后：停止/卸载组 worker -> 显存核验 -> 中心整组 release -> 同 token unblock。"""
     lid = entry["id"]
     ep = int(entry["epoch"])
+    key = _tts_group_key(entry)
     with _TTS_LEASE_CV:
-        cur = _TTS_GROUPS.get(lid)
-        if (cur is None or int(cur.get("epoch") or 0) != ep
+        cur = _TTS_GROUPS.get(key)
+        if (cur is None or str(cur.get("id") or "") != str(lid)
+                or int(cur.get("epoch") or 0) != ep
                 or cur.get("release_token") != f"{lid}:{ep}"
                 or not cur.get("releasing")):
             return
@@ -17501,6 +17638,11 @@ def _tts_group_release_once(entry):
                            and bool(resume_token))
     if unblock_pending:
         _tts_gateway_unblock(resume_token)
+        return
+    if snap.get("orphan_only"):
+        # 本地安装冲突/形状失败的孤儿：未绑定真实资源，只回收中心租约，
+        # 不触碰同组/同 lease 的既有 active 账本与 worker。
+        _center_release_group_lease(lid, ep)
         return
     model = snap["model"]
     gid = snap["group_id"]
@@ -17536,8 +17678,9 @@ def _tts_group_release_once(entry):
         raise RuntimeError("TTS 网关 hard_release_budget_s 缺失或非法")
     hard_timeout = max(1800, budget + 60)
     with _TTS_LEASE_CV:
-        cur = _TTS_GROUPS.get(lid)
-        if (cur is None or int(cur.get("epoch") or 0) != ep
+        cur = _TTS_GROUPS.get(key)
+        if (cur is None or str(cur.get("id") or "") != str(lid)
+                or int(cur.get("epoch") or 0) != ep
                 or cur.get("release_token") != f"{lid}:{ep}"):
             return
         hold_token = cur.get("hold_token") or uuid.uuid4().hex
@@ -17582,8 +17725,9 @@ def _tts_group_release_once(entry):
         _center_release_group_lease(lid, ep)
         released = True
         with _TTS_LEASE_CV:
-            cur = _TTS_GROUPS.get(lid)
-            if (cur is not None and cur.get("release_token") == f"{lid}:{ep}"):
+            cur = _TTS_GROUPS.get(key)
+            if (cur is not None and str(cur.get("id") or "") == str(lid)
+                    and cur.get("release_token") == f"{lid}:{ep}"):
                 cur["center_released"] = True
     finally:
         if held and released:
@@ -17603,23 +17747,31 @@ def _center_release_group_lease(lid, ep):
 def _tts_group_finish_release(lid, ep):
     stop_ev = None
     with _TTS_LEASE_CV:
-        cur = _TTS_GROUPS.get(lid)
-        if cur is None or int(cur.get("epoch") or 0) != int(ep):
+        cur = _tts_group_lookup_locked(lid, ep)
+        if cur is None:
             return
         if cur.get("release_token") != f"{lid}:{int(ep)}":
             return
-        _TTS_GROUPS.pop(lid, None)
-        _TTS_GROUP_THREADS.pop(lid, None)
-        stop_ev = _TTS_GROUP_STOP.pop(lid, None)
+        key = _tts_group_key(cur)
+        _TTS_GROUPS.pop(key, None)
+        _TTS_GROUP_THREADS.pop(key, None)
+        stop_ev = _TTS_GROUP_STOP.pop(key, None)
         _TTS_LEASE_CV.notify_all()
     if stop_ev is not None:
         stop_ev.set()
 
 
-def _tts_group_release_current(lid, ep):
+def _tts_group_release_current(lid, ep, key=None):
     with _TTS_RELEASE_LOCK:
         with _TTS_LEASE_CV:
-            cur = _TTS_GROUPS.get(lid)
+            cur = None
+            if key is not None:
+                cand = _TTS_GROUPS.get(key)
+                if (cand is not None and str(cand.get("id") or "") == str(lid)
+                        and int(cand.get("epoch") or 0) == int(ep)):
+                    cur = cand
+            if cur is None:
+                cur = _tts_group_lookup_locked(lid, ep)
             if cur is None:
                 return True
             if int(cur.get("epoch") or 0) != int(ep):
@@ -17630,7 +17782,8 @@ def _tts_group_release_current(lid, ep):
             if cur.get("users") or cur.get("active") or cur.get("pending"):
                 return False
             snap = copy.deepcopy(cur)
-            threads = _TTS_GROUP_THREADS.setdefault(lid, {})
+            key = _tts_group_key(cur)
+            threads = _TTS_GROUP_THREADS.setdefault(key, {})
             threads["release"] = threading.current_thread()
         try:
             _tts_group_release_once(snap)
@@ -17675,9 +17828,9 @@ def _tts_generation(call, weight=1, gateway_dispatched=False, group=None,
         with _cond:
             _tts["pending"] += 1
         with _TTS_LEASE_CV:
-            cur = _TTS_GROUPS.get(lid)
-            if cur is not None and int(cur.get("epoch") or 0) == ep \
-                    and cur.get("accepting", True) and not cur.get("stopping"):
+            cur = _tts_group_lookup_locked(lid, ep)
+            if cur is not None and cur.get("accepting", True) \
+                    and not cur.get("stopping"):
                 cur["pending"] = int(cur.get("pending") or 0) + 1
                 cur.setdefault("waiting_since", {})[wait_key] = time.monotonic()
                 _TTS_LEASE_CV.notify_all()
@@ -17705,8 +17858,8 @@ def _tts_generation(call, weight=1, gateway_dispatched=False, group=None,
                 with _cond:
                     _tts["pending"] = max(0, _tts["pending"] - 1)
                 with _TTS_LEASE_CV:
-                    cur = _TTS_GROUPS.get(lid)
-                    if cur is not None and int(cur.get("epoch") or 0) == ep:
+                    cur = _tts_group_lookup_locked(lid, ep)
+                    if cur is not None:
                         cur["pending"] = max(0, int(cur.get("pending") or 0) - 1)
                         (cur.get("waiting_since") or {}).pop(wait_key, None)
                         _TTS_LEASE_CV.notify_all()
@@ -18355,33 +18508,33 @@ async def api_tts_gw(path: str, request: Request):
     API Key 在这里校验后丢弃，改用网关服务 Key（节点网关不读中心 PG）。
     """
     caller = _gw_caller(request)
-    if not _gw_path_allowed(path):
-        raise HTTPException(404, "网关路径不在白名单")
-    p = path.strip("/")
-    if _gw_requires_admin(request.method, p) \
-            and caller.get("role") != "admin":
-        raise HTTPException(403, "该网关操作需要管理员 Key")
-    try:
-        clen = int(request.headers.get("content-length") or 0)
-    except (TypeError, ValueError):
-        clen = 0
-    if clen > _GW_MAX_BODY:
-        raise HTTPException(413, "请求体过大")
-    body = await request.body()
-    if len(body) > _GW_MAX_BODY:
-        raise HTTPException(413, "请求体过大")
-    if request.method != "GET":
-        _gw_validate_body(p, body)
+    has_placement = bool(_tts_header_str(request, _TTS_PLACE_HEADER))
+    body = b""
+    with _tts_pre_adopt_errors(request):
+        if not _gw_path_allowed(path):
+            raise HTTPException(404, "网关路径不在白名单")
+        p = path.strip("/")
+        if _gw_requires_admin(request.method, p) \
+                and caller.get("role") != "admin":
+            raise HTTPException(403, "该网关操作需要管理员 Key")
+        try:
+            clen = int(request.headers.get("content-length") or 0)
+        except (TypeError, ValueError):
+            clen = 0
+        if clen > _GW_MAX_BODY:
+            raise HTTPException(413, "请求体过大")
+        body = await request.body()
+        if len(body) > _GW_MAX_BODY:
+            raise HTTPException(413, "请求体过大")
+        if request.method != "GET":
+            _gw_validate_body(p, body)
+        if has_placement and p not in ("api/speak", "api/load"):
+            _tts_reject_unhandled_placement(
+                request, "该网关路径不支持 placement 组")
     need_lease = any(p == x or p.startswith(x) for x in _GW_LEASE_PATHS)
     lease = ""
     placement_ctx = None
-    has_placement = bool(_tts_header_str(request, _TTS_PLACE_HEADER))
     if has_placement:
-        # 仅支持按单模型组表达的工作路径；其余 design/clone/lora 等路径
-        # 在 adopt 前明确 not_admitted，禁止把组头转发到未接组作用域的网关路径。
-        if p not in ("api/speak", "api/load"):
-            _tts_reject_unhandled_placement(
-                request, "该网关路径不支持 placement 组")
         body_model = None
         try:
             if body:
@@ -18519,9 +18672,12 @@ async def api_tts_gw(path: str, request: Request):
 def api_tts_speak(req: TTSSpeakReq, request: Request):
     if not _tts_authed(req.apikey, request):
         raise HTTPException(401, "需要登录或 API Key")
-    _validate_tts_speak(req.variant, req.text, req.language, req.speaker, req.instruct)
-    payload = {"variant": req.variant, "text": req.text, "language": req.language,
-               "speaker": req.speaker, "instruct": req.instruct}
+    with _tts_pre_adopt_errors(request):
+        _validate_tts_speak(req.variant, req.text, req.language,
+                            req.speaker, req.instruct)
+        payload = {"variant": req.variant, "text": req.text,
+                   "language": req.language, "speaker": req.speaker,
+                   "instruct": req.instruct}
     placement_ctx = _tts_request_group_context(request, "qwen3-tts")
     if placement_ctx is not None:
         entry = placement_ctx["entry"]
@@ -18557,8 +18713,8 @@ def api_tts_adapter_load(req: TTSAdapterReq, request: Request):
     """把 Qwen3-TTS LoRA adapter 加载到所有 TTS worker（管理员）。"""
     _require_admin(request)
     _tts_reject_unhandled_placement(request)
-    group_ctx = _tts_request_group_context(request, "qwen3-tts")
     meta = _tts_lora_meta(req.adapter_id)
+    group_ctx = _tts_request_group_context(request, "qwen3-tts")
     specs = ([dict(w) for w in (group_ctx["entry"].get("worker_specs") or [])]
              if group_ctx is not None else list(TTS_WORKERS))
 
@@ -18644,14 +18800,15 @@ def api_tts_adapter_status(request: Request):
 def api_tts_adapter_speak(req: TTSAdapterSpeakReq, request: Request):
     """用 Qwen3-TTS LoRA adapter 合成。管理员专用，供 TTS 网关代理调用。"""
     _require_admin(request)
-    meta = _tts_lora_meta(req.adapter_id)
-    text = (req.text or "").strip()
-    if not text:
-        raise HTTPException(400, "text 不能为空")
-    if len(text) > 2000:
-        raise HTTPException(400, "text 不能超过 2000 字")
-    language = (req.language or "Auto").strip() or "Auto"
-    n = max(64, min(8192, int(req.max_new_tokens or 4096)))
+    with _tts_pre_adopt_errors(request):
+        meta = _tts_lora_meta(req.adapter_id)
+        text = (req.text or "").strip()
+        if not text:
+            raise HTTPException(400, "text 不能为空")
+        if len(text) > 2000:
+            raise HTTPException(400, "text 不能超过 2000 字")
+        language = (req.language or "Auto").strip() or "Auto"
+        n = max(64, min(8192, int(req.max_new_tokens or 4096)))
     group_ctx = _tts_request_group_context(request, "qwen3-tts")
 
     def call():
@@ -18711,23 +18868,24 @@ def api_tts_clone(request: Request,
                   ref_audio: UploadFile = File(...)):
     if not _tts_authed(apikey, request):
         raise HTTPException(401, "需要登录或 API Key")
-    if not (text or "").strip():
-        raise HTTPException(400, "text 不能为空")
-    if len(text) > 2000:
-        raise HTTPException(400, "text 不能超过 2000 字")
-    if not (language or "").strip():
-        raise HTTPException(400, "language 不能为空")
-    xv = (x_vector_only_mode or "").lower() in ("1", "true", "yes", "on")
-    if not xv and not (ref_text or "").strip():
-        raise HTTPException(400, "克隆需要 ref_text，或启用 x_vector_only_mode")
-    data = ref_audio.file.read(TTS_MAX_UPLOAD + 1)
-    if len(data) > TTS_MAX_UPLOAD:
-        raise HTTPException(400, f"参考音频超过 {TTS_MAX_UPLOAD // (1024 * 1024)}MB")
-    body, ctype = _multipart_encode(
-        {"text": text, "language": language, "ref_text": ref_text,
-         "x_vector_only_mode": x_vector_only_mode},
-        {"ref_audio": (ref_audio.filename or "ref.wav", data,
-                       ref_audio.content_type or "application/octet-stream")})
+    with _tts_pre_adopt_errors(request):
+        if not (text or "").strip():
+            raise HTTPException(400, "text 不能为空")
+        if len(text) > 2000:
+            raise HTTPException(400, "text 不能超过 2000 字")
+        if not (language or "").strip():
+            raise HTTPException(400, "language 不能为空")
+        xv = (x_vector_only_mode or "").lower() in ("1", "true", "yes", "on")
+        if not xv and not (ref_text or "").strip():
+            raise HTTPException(400, "克隆需要 ref_text，或启用 x_vector_only_mode")
+        data = ref_audio.file.read(TTS_MAX_UPLOAD + 1)
+        if len(data) > TTS_MAX_UPLOAD:
+            raise HTTPException(400, f"参考音频超过 {TTS_MAX_UPLOAD // (1024 * 1024)}MB")
+        body, ctype = _multipart_encode(
+            {"text": text, "language": language, "ref_text": ref_text,
+             "x_vector_only_mode": x_vector_only_mode},
+            {"ref_audio": (ref_audio.filename or "ref.wav", data,
+                           ref_audio.content_type or "application/octet-stream")})
     t0 = time.time()
     placement_ctx = _tts_request_group_context(request, "qwen3-tts")
     if placement_ctx is not None:
@@ -19433,12 +19591,13 @@ def api_tts_groups(request: Request, limit: int = 50,
 def v1_audio_speech(req: TTSSpeechReq, request: Request):
     if not _tts_authed(req.apikey, request):
         raise HTTPException(401, "需要 API Key（网页登录状态可直接调用）")
-    if req.response_format not in ("wav",):
-        raise HTTPException(400, "只支持 response_format=wav")
-    if not (req.input or "").strip():
-        raise HTTPException(400, "input 不能为空")
-    if len(req.input) > 2000:
-        raise HTTPException(400, "input 不能超过 2000 字")
+    with _tts_pre_adopt_errors(request):
+        if req.response_format not in ("wav",):
+            raise HTTPException(400, "只支持 response_format=wav")
+        if not (req.input or "").strip():
+            raise HTTPException(400, "input 不能为空")
+        if len(req.input) > 2000:
+            raise HTTPException(400, "input 不能超过 2000 字")
     placement_ctx = _tts_request_group_context(request, "qwen3-tts")
     if placement_ctx is not None:
         # placement 请求直接走 BFF 组内生成（真实绑定组卡/组 worker），
