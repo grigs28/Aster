@@ -185,12 +185,20 @@ def test_pending_delete_route_is_not_executable_known_contract():
         missing = REQUIRED_FIELDS - set(route)
         assert not missing, f"{label} 缺少字段 {missing}"
         assert route["contract_status"] == "pending_external_contract", label
+        assert isinstance(route["version"], int) and route["version"] >= 1, label
         assert route["method"] in ALLOWED_METHODS, label
         assert route["kind"] in ALLOWED_KINDS, label
+        assert route["domain"] in DOMAIN_PORTS, label
+        assert type(route["target_port"]) is int, label
+        assert route["target_port"] == DOMAIN_PORTS[route["domain"]], label
+        assert route["auth"] == "sso_or_api_key", label
+        assert route["object_kind"] in ALLOWED_OBJECT_KINDS, label
         assert (route["method"], route["path"]) not in executable, (
             f"pending 路由 {label} 不得进入已知可执行集合"
         )
-        assert route["path"].startswith(DOMAIN_PREFIXES[route["domain"]] + "/"), label
+        prefix = DOMAIN_PREFIXES[route["domain"]]
+        assert route["path"].startswith(prefix + "/"), label
+        assert route.get("upstream_path") == route["path"][len(prefix):], label
     assert ("DELETE", "/ocr/mineru/api/task/{id}") in {
         (r["method"], r["path"]) for r in pending
     }

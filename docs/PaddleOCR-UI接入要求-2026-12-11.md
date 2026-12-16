@@ -26,13 +26,15 @@ UI 代码实际是两条地址：
 | `vl16` | `backend/services/ocr_client.py:17`、`:70` | `ocr_service_url` | `/layout-parsing`（HPS 形态） |
 | `ppocrv6` | `backend/services/ocr_client.py:195` | `ppocrv6_service_url` | `/ocr`（PaddleX 形态） |
 
-生产 `.env` 当前值：
+**历史（0.39.82 及之前直连方案）生产 `.env` 值**（不得作为 0.39.83 当前操作指引）：
 
 ```
 MINERU_SERVICE_URL=http://192.168.0.71:5555
-OCR_SERVICE_URL=http://192.168.0.70:5564      # VL/HPS，当前停用
-PPOCRV6_SERVICE_URL=http://192.168.0.71:5562  # PP-OCRv6（2026-12-12 已切到网关）
+OCR_SERVICE_URL=http://192.168.0.70:5564      # VL/HPS，历史停用
+PPOCRV6_SERVICE_URL=http://192.168.0.71:5562  # PP-OCRv6（历史直连；0.39.83 目标改中心命名空间）
 ```
+
+**0.39.83 目标（用户已确认设计，实施中、未部署）**：外部 UI 指向中心命名空间 `https://192.168.0.50:8443/ocr/mineru`（MinerU，原路径后缀 `/api/...`、`/file_parse` 等保持）与 `https://192.168.0.50:8443/paddleocr`（VL `/layout-parsing`、v6 `/ocr`），使用 Aster SSO 或 API Key（匿名 401），由中心按 `(server_id,domain,model)` 放置并携带 `placement_id` 转发、节点 adopt、任务/结果按全局对象定位；旧 5555/5562 直连切换后退出。
 
 管理面板（`backend/api/admin_settings_router.py:41-43`）只暴露：
 
@@ -73,30 +75,42 @@ PPOCRV6_SERVICE_URL=http://192.168.0.71:5562  # PP-OCRv6（2026-12-12 已切到�
 
 ## 三、网络路径
 
+**0.39.83 目标（用户已确认设计，实施中、未部署）**：
+
+```text
+浏览器 → 08:5553（UI 前后端）
+08 后端 → https://192.168.0.50:8443（Aster SSO / API Key；匿名 401）
+  ├→ /ocr/mineru/*                     → 中心候选/放置/adopt → 目标节点 MinerU 网关 5555
+  └→ /paddleocr/layout-parsing         → VL 独立模型组 → 目标节点网关 5562
+     /paddleocr/ocr                    → v6 独立模型组 → 目标节点网关 5562
+中心 → 节点 Agent 单端口（5578）→ 回环节点网关/控制面；旧 5555/5562 外部直连切换后退出
+```
+
+**历史（0.39.82 及之前直连网络路径，仅作历史记录，不得作为当前操作指引）**：
+
 ```text
 浏览器 → 08:5553（UI 前后端）
 
-08 后端 → 71:5555  MinerU（Aster 已有租约，UI 只调业务 API）
-08 后端 → 71:5562  我们的 PaddleOCR 网关
+08 后端 → 71:5555  MinerU（历史直连，UI 只调业务 API）
+08 后端 → 71:5562  历史 PaddleOCR 网关
                       ├→ /layout-parsing → VL 1.8   ~6–7G
                       ├→ /ocr            → PP-OCRv6  ~0.5G
                       └→ /health
 
-50 中心 → 71 Agent → 本机控制（租约/引擎启停）
+50 中心 → 71 Agent → 本机控制（历史租约/引擎启停）
 ```
 
-- UI 只调用 5555 和 5562 的业务 API；
-- UI 不调用 `5578`、不调用任何 `127.0.0.1` 控制口、不持有控制令牌；
-- 我们的网关不调用 MinerU 的 control/load/unload；MinerU 也不调用我们的。
+- **历史（0.39.82 及之前）**：UI 只调用 `71:5555` 和 `71:5562` 业务 API；**0.39.83 目标**：UI 只调用中心 `50:8443` 命名空间 `/ocr/mineru/*`、`/paddleocr/*`，旧直连切换后退出；
+- UI 不调用 `5578`、不调用任何 `127.0.0.1` 控制口、不持有控制令牌（两阶段均适用）；
+- 域控制器/网关与 MinerU 互不直接调用对方 control/load/unload；0.39.83 目标统一经中心放置/adopt 与域内执行。
 
-## 四、接口契约（保持不变）
+## 四、接口契约（路径后缀与 payload 保持；0.39.83 外侧加中心命名空间）
 
-### 4.1 MinerU（不在本文范围，但 UI 仍在用）
+### 4.1 MinerU（0.39.83 目标经 `/ocr/mineru/*`）
 
-`POST /api/upload_with_progress` → `GET /api/task/{id}` → `GET /api/download_zip`；
-路径、参数、结果结构不变。
+`POST /ocr/mineru/api/upload_with_progress` → `GET /ocr/mineru/api/task/{id}` → `GET /ocr/mineru/api/download_zip`（以及 `/ocr/mineru/file_parse`、`/api/tasks`、assets/output 等，按 `docs/contracts/ocr-paddleocr-routes.json`）；旧 5555 直连路径后缀与参数/结果结构保持仅作历史兼容，全局对象 ID/中心 URL 以对象注册为准。
 
-### 4.2 我们的 PaddleOCR 网关（5562）
+### 4.2 PaddleOCR 网关（0.39.83 目标：`/paddleocr/*` → 节点网关 5562）
 
 | 接口 | 形态 | 说明 |
 |---|---|---|
@@ -115,33 +129,47 @@ PPOCRV6_SERVICE_URL=http://192.168.0.71:5562  # PP-OCRv6（2026-12-12 已切到�
 | 71 GPU | 1 张 RTX 3090 24GB |
 | VL 工作 | ~6.7G |
 | PP-OCRv6 | ~0.5G |
-| 我们租约内 VL + v6 | ~7.2G |
+| 历史（0.39.82 及之前）单租约内 VL + v6 | ~7.2G |
 | 我们空闲/释放 | 0G（网关继续跑，但 0 GPU） |
-| MinerU 工作 | ~11–12G（3.4.5 实测；4.4.4 待复测，独立租约） |
+| MinerU 工作 | ~11–12G（3.4.5 实测；4.4.4 待复测，独立模型组） |
 
-规则：
+规则（0.39.83 目标，用户已确认设计、实施中未部署）：
 
-1. **租约是域/服务级，不是模型级**。Aster 给我们一个租约后，v6/VL 怎么加载、几个 worker，由我们决定；
-2. 我们和 MinerU **各自持有自己的租约**；同一张卡同一时刻一个 active 租约，谁拿到谁用，另一个等；
-3. MinerU 与 PaddleOCR **不能同时**：按用户定稿的整卡互斥策略串行（即使 VL 6.7G + MinerU ~11G 能放下，也不共存）；
-4. PP-OCRv6 0.5G 可以和 VL 在**同一个 PADDLEOCR 租约**内共存（~7.2G）；
-5. 我们正用 VL 时，业务要 MinerU 就直接调 `71:5555`；MinerU 自己向 Aster 申请并等我们释放；
-6. 反过来 MinerU 用卡时，我们的网关向 Aster 申请并等待。
+1. **0.39.83 目标：VL 与 v6 是独立模型行和独立不可变 `group_id`**，中心按 `(server_id,domain,model)` 选择候选、预分配/复用组并携带随机 `placement_id` 转发，节点/控制器向中心 adopt 兑换 `lease_id/epoch` 并完成入域队列后才确认接单；不得本地 `acquire(default)`。**历史（0.39.82 及之前）**曾按域/服务级租约、一个 PADDLEOCR 默认组承载 VL+v6，仅作历史记录；域内加载、worker 与引擎启停细节仍由域控制器决定；
+2. 互斥单位仍是 `(server_id,gpu)`；VL/v6/MinerU 的独立组互不重叠卡，同卡同时仅一个 active 租约；谁被放置谁使用，其它候选/组等待。历史（0.39.82 及之前）调用方不传 `group_id` 使用默认组 `default`；
+3. MinerU 与 PaddleOCR **不能在同一张卡同时工作**：按整卡互斥策略串行（即使 VL 6.7G + MinerU ~11G 能放下，也不共卡，除非配置/调度选择不同卡）；
+4. **历史（0.39.82 及之前）**VL+v6 可在一个 `default` 租约内共存（~7.2G）；**0.39.83 目标**VL 与 v6 独立组、可分别放置/不同卡运行，是否同时在线由各自组与资源决定，不要求整个 PADDLEOCR 域共用 `default`；
+5. **历史（0.39.82 及之前）**业务要 MinerU 时直接调 `71:5555`；**0.39.83 目标**所有业务统一经中心命名空间 `/ocr/mineru/*` 与 `/paddleocr/*`，由中心按有效配置/模型心跳/输入数据位置统一放置，旧直连切换后退出；
+6. **0.39.83 目标**无可用候选时请求在中心放置等待（有界、超时 504），节点尚无该任务；获配后节点 adopt 并在域内队列执行；旧域内自行 acquire/wait 仅作历史。
 
 ## 六、调度行为（UI 视角）
 
+**0.39.83 目标**：
+
 ```text
-UI 5562 请求 → 我们的网关
+UI → 中心 8443 /ocr/mineru/* 或 /paddleocr/*
+  ├─ 中心鉴权（Aster SSO/API Key，匿名 401）+ 输入对象亲和（upload/file/object_id）
+  ├─ 按 (server_id,domain,model) 有效配置/模型心跳筛选候选
+  ├─ 有候选：预分配/复用不可变组（mineru / vl / v6 独立组）+ 随机 placement_id 转发
+  ├─ 无候选：中心放置等待（有界/按域公平/超时 504）
+  └─ 节点网关/控制器 adopt 兑换 lease_id/epoch → 入域队列/加载 → 处理
+       → 任务/结果注册全局对象，响应替换为中心全局 ID/URL；空闲整组释放
+```
+
+**历史（0.39.82 及之前直连调度，仅作历史记录）**：
+
+```text
+UI 5562 请求 → 历史网关
   ├─ 已持有租约：按策略加载/复用 VL 或 v6 → 处理
-  ├─ 未持有租约：向 Aster 申请
+  ├─ 未持有租约：向 Aster acquire（旧路径）
   │     ├─ 有卡：加载目标引擎 → 处理
-  │     └─ 没卡：请求 waiting，不加载、不抢卡
+  │     └─ 没卡：域内 waiting，不加载、不抢卡
   └─ 空闲/释放：卸载引擎 → release → GPU 0
 ```
 
 - UI 只需要识别 `waiting / loading / processing / done`；
-- UI 不实现租约、不做引擎互斥、不调用 MinerU 的 control；
-- 等待期间任务不能失败；等待上限和错误码见第七节。
+- **0.39.83 目标**：UI 不实现租约/放置/引擎互斥/对象索引，不直连节点或调用控制口；历史（0.39.82 及之前）UI 也不实现本地租约、不做引擎互斥、不调用 MinerU control；
+- 等待期间任务不能失败；0.39.83 中心等待超时 504、配额满 429、存储故障 503，旧网关错误见第七节历史说明。
 
 ## 七、超时、错误与上传
 
@@ -207,43 +235,48 @@ UI 5562 请求 → 我们的网关
 - 如果网关在 `GET /api/task/{id}`（或等价接口）返回 `waiting/queued`，UI 展示等待；
 - 不需要 Aster 的 Agent token 或控制口。
 
-## 九、阻塞项（确认后才能切换）
+## 九、历史阻塞项（0.39.82 及之前确认记录；不得作为当前操作指引）
 
-1. **VL 接口兼容性**：UI 的 `/layout-parsing` 是 HPS 形态；PaddleX VL 后端是否接受，
-   必须先 PoC；不兼容则由网关翻译，**不能假设 UI 只改地址就一定能用**。
-2. **跨机租约（已解决）**：网关在 71、中心在 50；`/api/cluster/lease/*` 已启用，X-Agent-Token 映射
-   server_id（71 = `srv-d314847b`），PADDLEOCR 租约已上线。
-3. **VL 加载时间**：加载/卸载数十秒，`queue_timeout`、上传超时、轮询超时要对齐。
-4. **网关 owner / SPOF**：0 GPU 网关是新服务，谁部署、谁重启、挂了怎么办。
-5. **`ppocrv6_service_url` 配置方式**：现在只在 `.env`，不在管理面板；切换要改 `.env`
-   并重启，或先把它加进管理面板。
-6. **VL 路线二选一**：本方案是 PaddleX VL on 71；另有 HPS VL on .70 GPU0 的旧计划，
-   两者不能同时维护。
-7. **旧 5561**：切换后必须停 `paddleocr-gpu`，否则绕过网关和租约。
-8. **页数上限/超时**：服务端必须 `max_num_input_imgs: null`；超时必须 ≥ UI
-   `recognize_pdf` 超时（195 页约 1560s/2340s）；当前 HPS 600s 不够。
+> 以下 1～8 项为 0.39.82 及之前历史记录：其中 `71:5555/5562` 直连、`/api/cluster/lease/*` 域级租约、旧容器切换均已被 0.39.83 目标取代；0.39.83 目标改中心命名空间、VL/v6 独立模型组、中心 placement/adopt 与对象亲和。
+
+1. **VL 接口兼容性**：UI 的 `/layout-parsing` 是 HPS 形态；PaddleX VL 后端是否接受，必须先 PoC；不兼容则由网关翻译（历史记录；0.39.83 目标仍保持 `/paddleocr/layout-parsing` payload 兼容）。
+2. **跨机租约（0.39.82 及之前历史，已解决）**：当时网关在 71、中心在 50；`/api/cluster/lease/*` 启用，X-Agent-Token 映射 server_id（71 = `srv-d314847b`），PADDLEOCR 租约上线。**0.39.83 目标**：中心预分配/复用不可变组，节点 adopt；不得本地 `acquire(default)`。
+3. **VL 加载时间**：加载/卸载数十秒，0.39.83 中心 `queue_timeout`、上传超时、轮询超时要对齐。
+4. **网关 owner / SPOF**：0 GPU 网关/控制器是新服务，谁部署、谁重启、挂了怎么办；0.39.83 外部实施方按契约交付。
+5. **`ppocrv6_service_url` 配置方式**：0.39.82 及之前历史只在 `.env`，不在管理面板；**0.39.83 目标**外部地址改中心命名空间配置，不依赖旧直连 `.env` 地址。
+6. **VL 路线二选一（0.39.82 及之前历史）**：当时 PaddleX VL on 71 与 HPS VL on .70 GPU0 二选一；0.39.83 目标把 PaddleOCR 纳入统一模型级放置，不再写死主机路线。
+7. **旧 5561（历史）**：0.39.82 及之前切换后停 `paddleocr-gpu`；0.39.83 目标旧 5555/5562/5561 外部直连整体退出，节点端口仅经 Agent 代理。
+8. **页数上限/超时**：服务端必须 `max_num_input_imgs: null`；超时必须 ≥ UI `recognize_pdf` 超时（195 页约 1560s/2340s）；历史 HPS 600s 不够。
 
 ## 十、验收清单（UI 侧）
 
-- [ ] `MINERU_SERVICE_URL` 仍为 `71:5555`；
-- [ ] `OCR_SERVICE_URL` 和 `PPOCRV6_SERVICE_URL` 都为 `71:5562`；
-- [ ] 旧 `paddleocr-gpu`（5561）已停用；
-- [ ] UI 的 `vl16`、`ppocrv6` 各跑一份 PDF，结果正确；
-- [ ] UI 只调用 5555/5562，不调用 `5578`、不碰 `127.0.0.1`、不持有控制令牌；
-- [ ] 等待租约/加载时 UI 能识别 waiting，不误判失败；
-- [ ] 195 页 PDF 全量返回，不被 `max_num_input_imgs` 截断；
-- [ ] 服务端/网关超时 ≥ UI `recognize_pdf` 超时（195 页约 1560s/2340s），UI 不先超时；
-- [ ] 多页 PDF 的 `restructurePages` / `mergeTables` / `relevelTitles` 生效；
-- [ ] 我们释放租约后，VL + v6 卸载，GPU 0；
-- [ ] 回滚：两个地址改回阶段一，启动旧容器，UI 无感。
+**0.39.83 目标验收（实施中、未部署）**：
 
-## 十一、UI 侧反馈与 Aster 待办（2026-12-12，实测）
+- [ ] UI 外部地址指向中心命名空间：`MINERU_SERVICE_URL` → `50:8443/ocr/mineru`、`OCR_SERVICE_URL` 与 `PPOCRV6_SERVICE_URL` → `50:8443/paddleocr`；SSO/API Key 鉴权，匿名 401；
+- [ ] `/paddleocr/layout-parsing`→VL、`/paddleocr/ocr`→v6 在中心模型级独立组放置；节点 adopt 兑换当前 lease，不得本地 acquire/default；
+- [ ] UI 只访问中心 `50:8443` 命名空间，不直连节点 5555/5562、不调用 `5578`、不碰控制口、不持有控制令牌；旧直连已退出且无双轨；
+- [ ] 任务/上传/结果按全局对象定位与 owner 过滤回原节点；输入对象位置为硬约束；
+- [ ] VL/v6 分别冷/热启动、中心放置等待（504/429/503）与域内排队行为符合设计；
+- [ ] `vl16`、`ppocrv6` 各跑一份 PDF，结果正确；195 页全量返回、不被 `max_num_input_imgs` 截断；
+- [ ] 服务端/中心/网关超时 ≥ UI `recognize_pdf` 超时（195 页约 1560s/2340s），UI 不先超时；
+- [ ] 多页 PDF 的 `restructurePages` / `mergeTables` / `relevelTitles` 生效；
+- [ ] 释放按整组空闲→停止新放置→卸载与显存核验→整组 release；VL/v6 独立组分别释放，GPU 0；
+- [ ] 回滚按整域维护窗口切换版本/入口，不恢复旧 5555/5562 直连与中心 adopt 双轨。
+
+**历史（0.39.82 及之前直连验收，仅作历史记录）**：
+
+- [x] 历史：`MINERU_SERVICE_URL` 曾为 `71:5555`；`OCR_SERVICE_URL`、`PPOCRV6_SERVICE_URL` 曾为 `71:5562`；旧 `paddleocr-gpu`（5561）停用；
+- [x] 历史：UI 曾只调用 `5555/5562`，不调用 `5578`、不碰 `127.0.0.1`、不持有控制令牌；
+- [x] 历史：等待租约/加载时 UI 识别 waiting；释放后 VL + v6 卸载、GPU 0；
+- [x] 历史回滚：曾把两个地址改回阶段一（`71:5561/70:5564`）并启动旧容器；不得作为 0.39.83 当前操作指引。
+
+## 十一、UI 侧反馈与 Aster 待办（2026-12-12，历史实测；0.39.83 目标见顶部）
 
 > 本节由 PaddleOCR UI 维护方（08/19）在 VL 1.8 升级后补充，供 Aster 改造。UI 侧已按本文阶段二把
 > `OCR_SERVICE_URL` 指向 `71:5562`，但实测 5562 目前不是本文描述的 PaddleOCR 网关，**阶段二尚不成立**。
 > 本节只写问题与待办，不改 UI 之外的任何服务/配置。
 
-### 11.1 现网实测（2026-12-12 01:45）
+### 11.1 现网实测（2026-12-12 01:45；0.39.82 及之前历史直连实测）
 
 | 项 | 实测 |
 |---|---|
@@ -255,7 +288,7 @@ UI 5562 请求 → 我们的网关
 | 租约 | 中心账本有 `srv-d314847b/OCR` 的 acquire/renew/release（epoch 15–19，均 released）；快照无 active |
 | 08 生产 | UI **1.3.11** / PaddleOCR-VL-1.8-0.9B；`OCR_SERVICE_URL`、`PPOCRV6_SERVICE_URL` **都已是 71:5562** |
 
-### 11.2 按本文阶段二直接切换不成立的原因
+### 11.2 按本文阶段二直接切换不成立的原因（0.39.82 及之前历史直连分析）
 
 1. **5562 不是网关**：当前是 VL 直连，只有 `/layout-parsing`，没有 `/ocr`。把
    `PPOCRV6_SERVICE_URL` 也指向 5562 会让 PP-OCRv6 全部 404。
@@ -267,7 +300,9 @@ UI 5562 请求 → 我们的网关
    但实际只有 GPU0（中心 cluster status 已修正为 `[0]`，配置仍是 `[0,1]`）。
 6. **远端域无心跳**：`/api/cluster/status` 的 `domains=[]`，中心看不到远端域的 active/waiting/loaded。
 
-### 11.3 Aster 待办（按优先级）
+### 11.3 Aster 待办（按优先级；0.39.82 及之前历史待办，0.39.83 目标见顶部设计）
+
+> 以下涉及 5562 旧网关 `/api/cluster/lease/acquire`、Agent 加载 VL+v6、空闲 unload/release 与旧端口切换均为 0.39.82 及之前历史操作，不得作为 0.39.83 当前指引；0.39.83 目标为中心命名空间 + VL/v6 独立模型组 + placement/adopt + 全局对象/owner。
 
 1. **新增 PADDLEOCR 域**：`srv-d314847b.domains` 增加 `PADDLEOCR`；`managed_gpus=[0]`
    （不要 `[0,1]`）。
@@ -288,7 +323,7 @@ UI 5562 请求 → 我们的网关
 8. **策略决定**：按 Aster 规则 PADDLEOCR 与 OCR（MinerU）整卡互斥、串行；若要保持
    VL 6.7GB + MinerU 11.4GB 共存（MinerU 3.4.5 实测，约 18.3GB），需要中心支持**内存切片租约**，属于策略变更。
 
-### 11.4 超时与等待
+### 11.4 超时与等待（0.39.82 及之前历史观测；0.39.83 目标中心等待超时见设计）
 
 - 195 页：UI 传实际页数后超时 5910s（高精度 8865s）；网关/服务端不得更短。
 - vLLM 首次加载约 2–3 分钟；网关/Agent 的加载超时、`wait_s`、UI 600s/1800s 要对齐。
@@ -300,21 +335,23 @@ UI 5562 请求 → 我们的网关
 - UI **1.3.11**；`vl16` 与 `vl18` 别名都走 VL 流程；`OCRClient` 每次读 `OCR_SERVICE_URL`；
 - `high_precision`、`maxPixels`、`vlmExtraArgs.table_max_pixels` 保留；
 - PDF 实际页数与 2000 页/10800s 上限；195 页实测 116.1s（vLLM）；
-- 08 当前 `OCR_SERVICE_URL`、`PPOCRV6_SERVICE_URL` **都已指向 71:5562**（5561 为旧直连，已不再使用）。
+- **历史（0.39.82 及之前直连实测）**：08 当时 `OCR_SERVICE_URL`、`PPOCRV6_SERVICE_URL` **都已指向 `71:5562`**（5561 为旧直连，已不再使用）；**0.39.83 目标**改指向中心命名空间 `/ocr/mineru/*`、`/paddleocr/*`，旧直连切换后退出。
 
-### 11.6 验收（Aster 完成后 UI 侧执行）
+### 11.6 验收（0.39.82 及之前历史记录；0.39.83 目标验收见第十节）
 
-- [ ] 5562 `/layout-parsing` 与 `/ocr` 都 200；
-- [ ] 中心账本出现 PADDLEOCR 租约（acquire/renew/release），无租约不加载；
-- [ ] 空闲后 VL/PP-OCRv6 卸载、租约释放、GPU 归零；
-- [ ] 195 页全量返回；网关/服务端不先于 UI 超时；
-- [x] 08 两个地址都已改为 5562；`vl16`/`vl18`/`ppocrv6` 各跑一份成功；
-- [ ] 回滚：地址改回 5561/5564，旧容器启动。
+- [x] **历史（0.39.82 及之前）**：5562 `/layout-parsing` 与 `/ocr` 都 200；
+- [x] **历史**：中心账本出现 PADDLEOCR 域默认组租约（旧 acquire/renew/release），无租约不加载；0.39.83 目标改中心放置/adopt、VL/v6 独立模型组，旧默认组 acquire/release 不得作为当前操作指引；
+- [x] **历史**：空闲后 VL/PP-OCRv6 卸载、旧租约释放、GPU 归零；
+- [x] 195 页全量返回；网关/服务端不先于 UI 超时（历史验收仍有效）；
+- [x] **历史**：08 两个地址都已改为 5562；`vl16`/`vl18`/`ppocrv6` 各跑一份成功；
+- [x] **历史回滚（0.39.82 及之前）**：地址改回 5561/5564，旧容器启动；0.39.83 目标按整域维护窗口回滚，不恢复旧直连与中心 adopt 双轨。
 
 
 ---
 
-## 十二、Aster 答复（2026-12-12）
+## 十二、Aster 答复（2026-12-12，历史记录）
+
+> **以下第十二～十九节均为 0.39.82 及之前历史联调/控制器/接管记录**：其中 `71:5555`/`71:5562` 直连、域级/default 租约、`/api/cluster/lease/acquire|renew|release`、旧容器回滚与“仅改 .env”均为当时历史证据，**不得作为 0.39.83 当前操作指引**。0.39.83 目标统一为中心命名空间 `/ocr/mineru/*`、`/paddleocr/*`，VL/v6 独立模型行/独立组，中心 placement/adopt、全局对象定位与 owner 权限；旧直连切换后退出、不得新旧双轨。
 
 1. **接受 PADDLEOCR 独立域、独立租约**：`(srv-d314847b, PADDLEOCR)`；VL 和 PP-OCRv6
    在网关内部由 Aster 自理（几个 worker、同时/先后/按需加载、一起/分别卸载），
@@ -342,7 +379,7 @@ UI 5562 请求 → 我们的网关
    + Agent 控制 + GPU 账本修正 → 停 5561 旧容器 → 08 把 `PPOCRV6_SERVICE_URL` 改 5562
    → 按 11.6 验收。任何一步不满足就不切。
 
-## 十三、PaddleOCR 侧执行记录（2026-12-12）
+## 十三、PaddleOCR 侧执行记录（2026-12-12，0.39.82 及之前历史记录）
 
 ### 13.1 已执行：VL 迁出 5562
 
@@ -362,7 +399,7 @@ curl 127.0.0.1:7862/health → 200
 1 页 PDF 经 7862 /layout-parsing → pages=1，7396 字符，3.8s
 ```
 
-### 13.2 当前影响
+### 13.2 当前影响（0.39.82 及之前历史直连影响）
 
 - 08 生产 `OCR_SERVICE_URL=71:5562`：在 Aster 网关起来前会 connection refused/503；
   UI 已做 503/504 退避重试（`OCR_RETRY_ATTEMPTS` / `OCR_RETRY_BACKOFF` / `OCR_RETRY_MAX_TOTAL`）；
@@ -432,7 +469,7 @@ OCR_VL_VERSION=PaddleOCR-VL-1.8-0.9B
 - 剩余：v6 新容器（7861）后再切换并停 5561；
   50 `local` GPU 账本修正；195 页上限/超时按 UI 文档配置。
 
-## 十四、PADDLEOCR 独立域职责复核与 v6 生命周期待办（2026-12-12）
+## 十四、PADDLEOCR 独立域职责复核与 v6 生命周期待办（2026-12-12，0.39.82 及之前历史记录；0.39.83 目标 VL/v6 独立模型组/adopt）
 
 ### 14.1 “租约给你，你自己管 VL/v6”的口径
 
@@ -458,7 +495,7 @@ OCR_VL_VERSION=PaddleOCR-VL-1.8-0.9B
 
 本节仅为 UI 侧只读复核与接入要求，未修改 Aster、容器或网络配置。
 
-## 十五、5562 纯转发与 PaddleOCR 侧保活方案分析（2026-12-12）
+## 十五、5562 纯转发与 PaddleOCR 侧保活方案分析（2026-12-12，0.39.82 及之前历史分析；其中域级 acquire/release 已被 0.39.83 中心 placement/adopt 取代）
 
 ### 15.1 可行形态
 
@@ -487,7 +524,7 @@ OCR_VL_VERSION=PaddleOCR-VL-1.8-0.9B
 
 ---
 
-## 十六、Aster 答复（2026-12-12，仅文档，未动服务）
+## 十六、Aster 答复（2026-12-12，历史记录，仅文档，未动服务）
 
 ### 16.1 边界确认
 
@@ -521,7 +558,7 @@ OCR_VL_VERSION=PaddleOCR-VL-1.8-0.9B
 - 未修改 5562 网关 `/etc/imagehub/paddleocr-gateway.env`、未重启网关；
 - 未修改 MinerU、PaddleOCR 侧服务、08 UI 或 Agent 配置。
 
-## 十七、PaddleOCR 侧 GPU 加载/sleep 实测（2026-12-12）
+## 十七、PaddleOCR 侧 GPU 加载/sleep 实测（2026-12-12，0.39.82 及之前历史实测）
 
 通过 5562 发起 1 页 `/layout-parsing`（HTTP 200），仅测量，不改配置：
 
@@ -534,7 +571,7 @@ OCR_VL_VERSION=PaddleOCR-VL-1.8-0.9B
 结论：VL 本次加载增量约 **5748 MiB（5.61 GiB）**；旧 v6 常驻约 **6072 MiB（5.93 GiB）**。
 现有网关能让 VL sleep/release，但旧 v6 不随之释放，与 §16.2 的责任划分一致。
 
-## 十八、Aster 5562 纯转发改造实施清单（2026-12-12，目标契约）
+## 十八、Aster 5562 纯转发改造实施清单（2026-12-12，0.39.82 及之前历史控制器契约；0.39.83 目标领域模型组与中心 placement/adopt/对象亲和）
 
 > PaddleOCR 侧已选择 §16.3 的 **B**：71 域控制器统一持 PADDLEOCR 租约并管理 VL/旧 v6。
 > 控制器正在本仓库实现与 mock/DRY_RUN 验证，**本节允许 Aster 并行开发，但不允许提前切换生产**。
@@ -681,7 +718,7 @@ Aster 侧完成后请提供：网关版本、配置 diff（脱敏）、`/health`
     生产 5562 仍为 0.3.2。完整成功链路仅由 mock 覆盖（14 项测试通过），
     真实 acquire/start 留待 P2 维护窗口。
 
-## 十九、VL/v6 独立域真实接管：Aster 生产切换清单（2026-12-12，最新决定）
+## 十九、VL/v6 独立域真实接管：Aster 生产切换清单（2026-12-12，0.39.82 及之前历史接管记录；不代表 0.39.83 多机上线）
 
 > 用户最新明确：**PADDLEOCR 是独立域，71 上我方域控制器统一持有域租约并管理 VL 和旧 v6**。
 > 此前讨论过的“v6-only 接管”方向作废，不实施。Aster 不替我方决定加载、sleep/stop 或租约释放。
@@ -775,7 +812,7 @@ POST /ocr
 - 能区分 `waiting_lease/loading/ready/draining/lease_lost/error`。
 - 不暴露 token、内部堆栈或完整活动 request_id。
 
-### 19.6 切换顺序与回滚
+### 19.6 切换顺序与回滚（0.39.82 及之前历史控制器接管记录；0.39.83 目标见顶部中心命名空间）
 
 1. 我方先完成“VL/v6 引擎级 5 秒回收、GPU 失败重试、启动失败恢复”代码、mock 和 71 DRY_RUN 验收，再通知 Aster 可切生产。
 2. Aster 准备 0.4.x 生产配置和回滚包；双方确认活跃任务为 0，保留旧 0.3.2 配置。
@@ -783,7 +820,7 @@ POST /ocr
 4. 运维确认后创建 `/etc/paddleocr/takeover.ok`；我方开启 `ENABLED=1,DRY_RUN=0,TAKEOVER=1`。禁止缺少 owner 健康信号时开启。
 5. 我方将旧 v6 Docker RestartPolicy 改为不自启；是否停止当前实例由控制器启动对账和空闲规则接管，Aster 不手动操作。
 6. 联合验收：VL/v6 分别冷/热启动、ensure 失败不转发、长请求 heartbeat、单引擎空闲 stop、另一引擎活跃时租约保持、全空后 GPU 校验与 release。
-7. 回滚：我方先切回 DRY_RUN 并退出接管；Aster 恢复 0.3.2 租约/容器管理配置。08 地址不变，MinerU 不动。回滚后按需要恢复旧 v6 自启策略。
+7. **历史回滚（0.39.82 及之前控制器方案）**：我方先切回 DRY_RUN 并退出接管；Aster 恢复 0.3.2 租约/容器管理配置；当时 08 地址不变、MinerU 不动，按需恢复旧 v6 自启策略。**0.39.83 目标**外部 UI 指向中心命名空间 `/paddleocr/*`、`/ocr/mineru/*`，旧 5555/5562 直连切换后退出；回滚按整域维护窗口切版本/入口，不恢复旧直连与中心 adopt 双轨。
 
 ### 19.7 Aster 完成后回写证据
 
@@ -817,7 +854,7 @@ POST /ocr
 
 **本节取代 §19.6 中“先新 5562、后控制器”的单阶段表述；其余责任边界、ensure/touch 和回收语义不变。**
 
-### 19.9 Aster 两阶段落地与门禁实测（2026-12-12 23:43，已准备、未应用）
+### 19.9 Aster 两阶段落地与门禁实测（2026-12-12 23:43，0.39.82 及之前历史记录，已准备、未应用）
 
 > 本节同时回写 §19.7 要求的证据与 §19.8 的脚本使用方式。**未重启生产
 > 5562、未创建 `takeover.ok`、未修改控制器 env/重启控制器、未执行真实接管，
