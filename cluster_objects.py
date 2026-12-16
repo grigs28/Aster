@@ -219,9 +219,23 @@ def _validate_path_layer(text: str, *, is_path: bool) -> None:
                 raise ObjectValidationError("local_path 不允许路径穿越")
 
 
-def _validate_encoded_layers(raw: str, *, is_path: bool) -> None:
-    """最多 4 层循环解码直到稳定；每层拒绝控制/反斜杠/穿越/双斜杠。"""
-    _validate_path_layer(raw, is_path=is_path)
+def _validate_path_and_query_layer(text: str) -> None:
+    """校验单个解码层：重新 partition('?') 分别校验 path 与 query。"""
+    if "\\" in text or _has_control(text) or "#" in text:
+        raise ObjectValidationError("local_path 非法")
+    path_part, sep, query = text.partition("?")
+    if not path_part or path_part == "/":
+        raise ObjectValidationError("local_path 非法")
+    _validate_path_layer(path_part, is_path=True)
+    if sep:
+        if not query or "?" in query:
+            raise ObjectValidationError("local_path 查询串非法")
+        _validate_path_layer(query, is_path=False)
+
+
+def _validate_encoded_layers(raw: str) -> None:
+    """最多 4 层循环解码直到稳定；每层重新 partition 并校验 path/query。"""
+    _validate_path_and_query_layer(raw)
     current = raw
     for _ in range(4):
         try:
@@ -230,7 +244,7 @@ def _validate_encoded_layers(raw: str, *, is_path: bool) -> None:
             raise ObjectValidationError("local_path 百分号编码非法")
         if nxt == current:
             return
-        _validate_path_layer(nxt, is_path=is_path)
+        _validate_path_and_query_layer(nxt)
         current = nxt
     try:
         extra = unquote(current, errors="strict")
@@ -250,18 +264,9 @@ def validate_path(value):
         raise ObjectValidationError("local_path 必须是以单个 / 开头的相对路径")
     if _has_control(value) or " " in value or "\\" in value or "#" in value:
         raise ObjectValidationError("local_path 非法")
-    path_part, sep, query = value.partition("?")
-    if not path_part or path_part == "/":
-        raise ObjectValidationError("local_path 非法")
     if _BAD_PERCENT_RE.search(value):
         raise ObjectValidationError("local_path 百分号编码非法")
-    if sep and not query:
-        raise ObjectValidationError("local_path 查询串非法")
-    if sep and _has_control(query):
-        raise ObjectValidationError("local_path 查询串非法")
-    _validate_encoded_layers(path_part, is_path=True)
-    if sep:
-        _validate_encoded_layers(query, is_path=False)
+    _validate_encoded_layers(value)
     return value
 
 
