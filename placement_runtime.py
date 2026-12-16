@@ -120,6 +120,10 @@ class PlacementGone(PlacementError):
     status_code = 410
 
 
+class _StaleLease(Exception):
+    """候选租约在提交前已释放/代次或形状失效（按候选不可用重试）。"""
+
+
 def _strict_int(value: Any, *, minimum: int | None = None):
     if isinstance(value, bool) or not isinstance(value, int):
         return None
@@ -360,7 +364,9 @@ class PlacementManager:
                  lease_cleanup_fn=None, queue_limit=500,
                  queue_timeout=600.0, placement_ttl_s=600.0,
                  clock=time.time, mono_clock=time.monotonic,
-                 id_factory=None, pump_workers=1):
+                 id_factory=None, pump_workers=1,
+                 attempt_check_fn=None, attempt_put_fn=None,
+                 attempt_retention_s=604800.0):
         if not callable(candidates_fn) or not callable(acquire_fn):
             raise TypeError("candidates_fn/acquire_fn 必须可调用")
         self._candidates_fn = candidates_fn
@@ -369,6 +375,13 @@ class PlacementManager:
         self._lease_lookup_fn = lease_lookup_fn
         self._lease_tx_fn = lease_tx_fn
         self._lease_cleanup_fn = lease_cleanup_fn
+        self._attempt_check_fn = attempt_check_fn
+        self._attempt_put_fn = attempt_put_fn
+        try:
+            self._attempt_retention_s = max(
+                1.0, float(attempt_retention_s))
+        except (TypeError, ValueError):
+            self._attempt_retention_s = 604800.0
         self._queue_limit = queue_limit
         self._queue_timeout = queue_timeout
         self._placement_ttl_s = float(placement_ttl_s)
@@ -385,6 +398,10 @@ class PlacementManager:
         self._request_index = {}       # request_id -> set(pid)
         self._lease_placements = {}    # lease_id -> set(pid)
         self._lease_adoptions = {}     # lease_id -> set(pid)
+        self._pending_release_leases = {}  # lease_id -> set(pid)
+        self._pending_release_groups = {}  # (sid,dom,gid) -> set(pid)
+        self._pending_tombstones = {}  # (rid,aid) -> record
+        self._flush_lock = threading.Lock()
         self._seq = 0
         self._pump_running = False
         self._pump_queued = False
@@ -396,10 +413,58 @@ class PlacementManager:
             workers = 1
         self._executor = ThreadPoolExecutor(
             max_workers=workers, thread_name_prefix="aster-placement")
+        self._store_executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="aster-placement-store")
 
     @staticmethod
     def _new_placement_id():
         return "plc_" + secrets.token_urlsafe(24)
+
+    # ---- 防重放 tombstone 持久化 ----
+    def _queue_tombstone_locked(self, p, force=False):
+        if self._attempt_put_fn is None or not isinstance(p, dict):
+            return
+        state = p.get("state")
+        if not force:
+            if state == STATE_CENTER_WAITING:
+                return
+            if state == STATE_CENTER_ABORTED and not p.get(
+                    "attempt_persisted"):
+                return
+        now = self._clock()
+        rec = {
+            "request_id": p.get("request_id"),
+            "attempt_id": p.get("attempt_id"),
+            "state": state,
+            "owner": p.get("owner"),
+            "placement_id": p.get("placement_id"),
+            "updated": now,
+            "expires_at": now + float(self._attempt_retention_s),
+        }
+        self._pending_tombstones[
+            (p.get("request_id"), p.get("attempt_id"))] = rec
+        p["attempt_persisted"] = True
+
+    def _flush_tombstones(self, sync=True):
+        if self._attempt_put_fn is None:
+            return
+        if not sync:
+            def task():
+                self._flush_tombstones(sync=True)
+            try:
+                self._store_executor.submit(task)
+            except RuntimeError:
+                pass
+            return
+        with self._flush_lock:
+            with self._lock:
+                recs = list(self._pending_tombstones.values())
+                self._pending_tombstones.clear()
+            for rec in recs:
+                try:
+                    self._attempt_put_fn(dict(rec))
+                except Exception:
+                    pass
 
     # ---- 生命周期/锁辅助 ----
     def shutdown(self, wait: bool = True):
@@ -407,10 +472,11 @@ class PlacementManager:
             self._closed = True
             self._pump_pending = False
             self._pump_queued = False
-        try:
-            self._executor.shutdown(wait=wait, cancel_futures=False)
-        except TypeError:  # 兼容旧 Python
-            self._executor.shutdown(wait=wait)
+        for pool in (self._executor, self._store_executor):
+            try:
+                pool.shutdown(wait=wait, cancel_futures=False)
+            except TypeError:  # 兼容旧 Python
+                pool.shutdown(wait=wait)
 
     close = shutdown
 
@@ -429,6 +495,11 @@ class PlacementManager:
             p = self._placements.get(str(placement_id or ""))
         if claims:
             self._perform_release_claims(claims)
+        with self._lock:
+            extra = self._sweep_placements_locked(self._clock())
+        if extra:
+            self._perform_release_claims(extra)
+        self._flush_tombstones(sync=True)
         with self._lock:
             p = self._placements.get(str(placement_id or ""))
             return self._public_placement(p) if p else None
@@ -483,6 +554,7 @@ class PlacementManager:
                 exc = err
         if claims:
             self._perform_release_claims(claims)
+        self._flush_tombstones(sync=True)
         if exc is not None:
             raise exc
         return result
@@ -532,6 +604,22 @@ class PlacementManager:
         norm_exclude = _norm_exclude(exclude)
 
         loop = asyncio.get_running_loop()
+        # 持久化防重放记录检查在专用有界线程执行，不阻塞事件循环；
+        # 与进程内索引共同防止终态淘汰/重启后同 attempt/request 重放。
+        if self._attempt_check_fn is not None:
+            try:
+                conflict_state = await loop.run_in_executor(
+                    self._store_executor, self._attempt_check_fn,
+                    rid, aid, self._clock())
+            except PlacementError:
+                raise
+            except Exception as exc:
+                raise PlacementStorageError("attempt 防重放记录读取失败") \
+                    from exc
+            if (conflict_state
+                    and conflict_state != STATE_CENTER_ABORTED):
+                raise PlacementAttemptConflict(
+                    "request_id/attempt_id 已存在于防重放记录")
         claims = []
         with self._lock:
             if self._closed:
@@ -586,6 +674,7 @@ class PlacementManager:
                 if dom not in self._domain_order:
                     self._domain_order.append(dom)
             dq.append(w)
+        self._flush_tombstones(sync=False)
         if claims:
             self._schedule_release_claims(claims)
         self._schedule_pump()
@@ -648,6 +737,7 @@ class PlacementManager:
                 exc = err
         if claims:
             self._perform_release_claims(claims)
+        self._flush_tombstones(sync=True)
         if exc is not None:
             raise exc
         return result
@@ -698,6 +788,8 @@ class PlacementManager:
                 or int(p.get("mem_budget_mb") or 0)
                 != data["mem_budget_mb"]):
             raise PlacementValidationError("placement 形状不匹配")
+        # 新 adopt 引用出现：取消同租约待执行释放 claim 并清 pending
+        self._cancel_pending_claims_for_lease_locked(p["lease_id"])
         if not p.get("adopted"):
             p["adopted"] = True
             p["state"] = STATE_DOMAIN_OWNED
@@ -709,6 +801,7 @@ class PlacementManager:
                 "lease_id": p["lease_id"], "epoch": p["epoch"], "at": now,
             })
             self._lease_adoptions.setdefault(p["lease_id"], set()).add(pid)
+            self._queue_tombstone_locked(p)
         epoch = p["epoch"]
         expires_at = 0.0
         if isinstance(lease, dict):
@@ -792,6 +885,7 @@ class PlacementManager:
                     p["failed_reason"] = "unconfirmed_failure"
                     p["closed_at"] = now
                     p["sent"] = True  # 已收到响应，结果不明不可安全按请求释放
+                    self._queue_tombstone_locked(p)
                 result = {
                     "accepted": False, "retryable": False,
                     "released": False,
@@ -820,6 +914,7 @@ class PlacementManager:
                 p["failed_reason"] = "not_admitted"
                 p["closed_at"] = now
                 p["sent"] = True
+                self._queue_tombstone_locked(p)
                 claim = self._claim_release_locked(p)
                 if claim:
                     claims.append(claim)
@@ -834,6 +929,7 @@ class PlacementManager:
                 if pid in outcomes:
                     result["released"] = bool(outcomes[pid])
                 result["placement"] = self._public_placement(p2)
+        self._flush_tombstones(sync=True)
         return result
 
     def mark_sent(self, placement_id):
@@ -902,6 +998,7 @@ class PlacementManager:
                     p["state"] = STATE_CENTER_FAILED
                     p["failed_reason"] = "uncertain"
                     p["closed_at"] = now
+                    self._queue_tombstone_locked(p)
                     result = {"closed": True, "released": False,
                               "retryable": False, "uncertain": True,
                               "placement": self._public_placement(p)}
@@ -909,6 +1006,7 @@ class PlacementManager:
                     p["state"] = STATE_CENTER_ABORTED
                     p["failed_reason"] = "aborted"
                     p["closed_at"] = now
+                    self._queue_tombstone_locked(p)
                     claim = self._claim_release_locked(p)
                     if claim:
                         claims.append(claim)
@@ -927,6 +1025,7 @@ class PlacementManager:
                     result["released"] = bool(outcomes[pid])
                 result["retryable"] = p2["state"] == STATE_CENTER_ABORTED
                 result["placement"] = self._public_placement(p2)
+        self._flush_tombstones(sync=True)
         return result
 
     def finish_placement(self, placement_id):
@@ -945,8 +1044,10 @@ class PlacementManager:
                 p["failed_reason"] = "finished"
                 p["finished_at"] = now
                 p["closed_at"] = now
+                self._queue_tombstone_locked(p)
         if claims:
             self._schedule_release_claims(claims)
+        self._flush_tombstones(sync=True)
         with self._lock:
             p = self._placements.get(pid)
             return self._public_placement(p) if p else None
@@ -1000,6 +1101,7 @@ class PlacementManager:
                 with self._lock:
                     self._pump_pending = False
                 progress = self._pump_pass()
+                self._flush_tombstones(sync=True)
                 with self._lock:
                     if self._pump_pending:
                         continue
@@ -1096,6 +1198,7 @@ class PlacementManager:
                     continue
                 orphan = None
                 commit_exc = None
+                stale = False
                 deliver = None
                 with self._lock:
                     cur = self._waiters.get(pid)
@@ -1113,6 +1216,15 @@ class PlacementManager:
                         try:
                             p = self._commit_placement_locked(
                                 w, cand, result)
+                        except _StaleLease:
+                            stale = True
+                            if result.get("created_new") is True:
+                                lid = result.get("lease_id")
+                                ep = result.get("epoch")
+                                if (isinstance(lid, str) and lid
+                                        and isinstance(ep, int)
+                                        and not isinstance(ep, bool)):
+                                    orphan = (lid, ep)
                         except PlacementError as exc:
                             commit_exc = exc
                             if result.get("created_new") is True:
@@ -1127,20 +1239,17 @@ class PlacementManager:
                             w["assigned"] = True
                             self._last_served_domain = dom
                             deliver = self._public_placement(p)
-                if orphan is not None and self._release_fn is not None:
-                    ok = False
-                    try:
-                        ok = bool(self._release_fn(orphan[0], orphan[1]))
-                    except Exception:
-                        ok = False
-                    if ok:
-                        self._cleanup_released_lease(orphan[0])
+                if orphan is not None:
+                    self._release_orphan_lease(orphan[0], orphan[1])
                 if commit_exc is not None:
                     self._fail_waiter(w, commit_exc)
                     progress = True
                     placed = True
                     break
+                if stale:
+                    continue
                 if deliver is not None:
+                    self._flush_tombstones(sync=True)
                     self._deliver_waiter(w, result=deliver)
                     progress = True
                     placed = True
@@ -1204,11 +1313,13 @@ class PlacementManager:
                     p["failed_reason"] = (
                         "timeout" if timed_out else "cancelled")
                     p["closed_at"] = self._clock()
+                    self._queue_tombstone_locked(p)
                     claim = self._claim_release_locked(p)
                     if claim:
                         claims.append(claim)
         if claims:
             self._schedule_release_claims(claims)
+        self._flush_tombstones(sync=False)
 
     def _fail_waiter(self, w, exc):
         pid = w["placement_id"]
@@ -1222,6 +1333,8 @@ class PlacementManager:
                 p["state"] = STATE_CENTER_FAILED
                 p["failed_reason"] = "storage_error"
                 p["closed_at"] = self._clock()
+                self._queue_tombstone_locked(p)
+        self._flush_tombstones(sync=True)
         self._deliver_waiter(w, exc=exc)
 
     def _deliver_waiter(self, w, result=None, exc=None):
@@ -1253,6 +1366,7 @@ class PlacementManager:
                     p["state"] = STATE_CENTER_ABORTED
                     p["failed_reason"] = "cancelled"
                     p["closed_at"] = self._clock()
+                    self._queue_tombstone_locked(p)
                     claim = self._claim_release_locked(p)
             else:
                 fut = w.get("future")
@@ -1263,6 +1377,7 @@ class PlacementManager:
                         fut.set_result(result)
         if claim:
             self._schedule_release_claims([claim])
+        self._flush_tombstones(sync=False)
 
     def _signal_waiter_ready(self, w):
         ready = w.get("ready")
@@ -1328,6 +1443,7 @@ class PlacementManager:
             "reservation_release_pending": False,
             "reservation_released": False,
             "release_error": False,
+            "attempt_persisted": False,
         }
 
     def _index_placement_locked(self, pid, p):
@@ -1433,6 +1549,7 @@ class PlacementManager:
                     p["failed_reason"] = "expired"
                     if not p.get("closed_at"):
                         p["closed_at"] = cutoff
+                    self._queue_tombstone_locked(p)
             if p["state"] in TERMINAL_STATES:
                 claim = self._claim_release_locked(p)
                 if claim:
@@ -1443,9 +1560,13 @@ class PlacementManager:
         for pid, p in list(self._placements.items()):
             if p["state"] not in TERMINAL_STATES:
                 continue
+            if p.get("reservation_release_pending"):
+                # 释放 claim 执行中不得淘汰记录（否则无法复验/完成回收）
+                continue
             ts = (p.get("closed_at") or p.get("finished_at")
                   or p.get("expires_at") or p.get("created_at") or 0.0)
             if cutoff - float(ts or 0.0) > retention:
+                self._queue_tombstone_locked(p, force=True)
                 self._placements.pop(pid, None)
                 self._unlink_placement_index_locked(pid, p)
                 continue
@@ -1455,11 +1576,49 @@ class PlacementManager:
             for _ts, pid in terminal[:-_MAX_TERMINAL_PLACEMENTS]:
                 p = self._placements.pop(pid, None)
                 if p:
+                    self._queue_tombstone_locked(p, force=True)
                     self._unlink_placement_index_locked(pid, p)
         return claims
 
+    def _clear_pending_claim_locked(self, p):
+        if not isinstance(p, dict):
+            return
+        pid = p.get("placement_id")
+        lid = p.get("lease_id")
+        p["reservation_release_pending"] = False
+        if lid:
+            bucket = self._pending_release_leases.get(lid)
+            if bucket is not None:
+                bucket.discard(pid)
+                if not bucket:
+                    self._pending_release_leases.pop(lid, None)
+        key = (p.get("server_id"), p.get("domain"), p.get("group_id"))
+        bucket = self._pending_release_groups.get(key)
+        if bucket is not None:
+            bucket.discard(pid)
+            if not bucket:
+                self._pending_release_groups.pop(key, None)
+
+    def _cancel_pending_claims_for_lease_locked(self, lease_id):
+        if not lease_id:
+            return
+        pids = list(self._pending_release_leases.get(lease_id, ()))
+        for pid in pids:
+            p = self._placements.get(pid)
+            if p is not None:
+                self._clear_pending_claim_locked(p)
+            else:
+                bucket = self._pending_release_leases.get(lease_id)
+                if bucket is not None:
+                    bucket.discard(pid)
+                    if not bucket:
+                        self._pending_release_leases.pop(lease_id, None)
+        if lease_id in self._pending_release_leases:
+            self._pending_release_leases.pop(lease_id, None)
+
     def _claim_release_locked(self, p):
-        """决定是否可撤销新组预留（仅锁内标记 pending，不执行回调）。"""
+        """决定是否可撤销新组预留（锁内发布 pending claim；最终释放前必须
+        在 manager._lock -> _cluster_cv 复验全部引用/adopt/epoch/active）。"""
         if p.get("reservation_release_pending") or p.get(
                 "reservation_released"):
             return None
@@ -1482,30 +1641,115 @@ class PlacementManager:
         if self._release_fn is None:
             return None
         p["reservation_release_pending"] = True
-        return (p["placement_id"], lease_id, int(epoch))
+        pid = p["placement_id"]
+        self._pending_release_leases.setdefault(lease_id, set()).add(pid)
+        key = (p.get("server_id"), p.get("domain"), p.get("group_id"))
+        self._pending_release_groups.setdefault(key, set()).add(pid)
+        return (pid, lease_id, int(epoch))
 
     def _perform_release_claims(self, claims, notify=True):
+        """最终释放：manager._lock -> lease_tx(_cluster_cv) 同一临界区复验
+        pending/终态/引用/adopt/epoch/lease active，随后持锁调用 _release_fn。"""
         outcomes = {}
         released_any = False
+        cleanup_leases = []
         for pid, lease_id, epoch in claims:
             ok = False
-            err = False
-            try:
-                ok = bool(self._release_fn(lease_id, epoch))
-            except Exception:
-                err = True
+            p_ref = None
             with self._lock:
-                p = self._placements.get(pid)
-                if p is not None:
-                    p["reservation_release_pending"] = False
-                    if ok:
-                        p["reservation_released"] = True
-                    elif err:
-                        p["release_error"] = True
+                try:
+                    def inner():
+                        nonlocal ok, p_ref
+                        p = self._placements.get(pid)
+                        if p is None:
+                            self._cancel_pending_claims_for_lease_locked(
+                                lease_id)
+                            return
+                        p_ref = p
+                        if not p.get("reservation_release_pending"):
+                            return
+                        if (p["state"] not in TERMINAL_STATES
+                                or not p.get("created_new_group")
+                                or p.get("adopted")
+                                or (p.get("sent")
+                                    and p.get("failed_reason")
+                                    != "not_admitted")
+                                or p.get("lease_id") != lease_id
+                                or p.get("epoch") != int(epoch)):
+                            self._clear_pending_claim_locked(p)
+                            return
+                        refs = self._lease_placements.get(lease_id, set())
+                        if refs - {pid} or self._lease_adoptions.get(
+                                lease_id):
+                            self._clear_pending_claim_locked(p)
+                            return
+                        if self._lease_lookup_fn is not None:
+                            try:
+                                lease = self._lease_lookup_fn(lease_id)
+                            except Exception:
+                                self._clear_pending_claim_locked(p)
+                                p["release_error"] = True
+                                return
+                            if not isinstance(lease, dict):
+                                self._clear_pending_claim_locked(p)
+                                return
+                            lepoch = _strict_int(
+                                lease.get("epoch"), minimum=0)
+                            lgpus = _normalize_gpus(lease.get("gpus"))
+                            try:
+                                lw = int(lease.get("workers"))
+                                lm = int(lease.get("mem_budget_mb", 0))
+                            except (TypeError, ValueError):
+                                lw = lm = -1
+                            lshape = normalize_group_shape(
+                                lease.get("shape"))
+                            if (lease.get("lease_id") != lease_id
+                                    or str(lease.get("state") or "")
+                                    != "active"
+                                    or lepoch != int(epoch)
+                                    or lease.get("server_id")
+                                    != p.get("server_id")
+                                    or str(lease.get("domain") or "").upper()
+                                    != p.get("domain")
+                                    or lease.get("group_id")
+                                    != p.get("group_id")
+                                    or lgpus != list(p.get("gpus") or [])
+                                    or lw != int(p.get("workers") or 0)
+                                    or lm != int(p.get("mem_budget_mb") or 0)
+                                    or (lshape is not None
+                                        and lshape != p.get("shape"))):
+                                self._clear_pending_claim_locked(p)
+                                return
+                        if self._release_fn is None:
+                            self._clear_pending_claim_locked(p)
+                            return
+                        # 从验证完成到 release_fn 期间不得释放 manager._lock
+                        # 与 _cluster_cv（lease_tx_fn 外层持锁）。
+                        try:
+                            ok = bool(self._release_fn(lease_id, int(epoch)))
+                        except Exception:
+                            ok = False
+                            p["release_error"] = True
+                        self._clear_pending_claim_locked(p)
+                        if ok:
+                            p["reservation_released"] = True
+                            self._lease_placements.pop(lease_id, None)
+                            self._lease_adoptions.pop(lease_id, None)
+                    if self._lease_tx_fn is not None:
+                        self._lease_tx_fn(inner)
+                    else:
+                        inner()
+                except Exception:
+                    if p_ref is not None:
+                        self._clear_pending_claim_locked(p_ref)
+                        p_ref["release_error"] = True
+                    ok = False
             outcomes[pid] = ok
             if ok:
                 released_any = True
-                self._cleanup_released_lease(lease_id)
+                cleanup_leases.append(lease_id)
+        for lid in cleanup_leases:
+            self._run_lease_cleanup(lid)
         if released_any and notify:
             self._schedule_pump()
         return outcomes
@@ -1524,6 +1768,51 @@ class PlacementManager:
             self._executor.submit(run)
         except RuntimeError:
             pass
+
+    def _release_orphan_lease(self, lease_id, epoch):
+        """孤儿新组回收与常规 claim 同路径：manager._lock -> _cluster_cv 下
+        复验无引用/adopt/pending + lease active/epoch，再持锁调用 release_fn。"""
+        if self._release_fn is None:
+            return False
+        ok = False
+        with self._lock:
+            def inner():
+                nonlocal ok
+                if self._lease_placements.get(lease_id):
+                    return
+                if self._lease_adoptions.get(lease_id):
+                    return
+                if self._pending_release_leases.get(lease_id):
+                    return
+                if self._lease_lookup_fn is not None:
+                    try:
+                        lease = self._lease_lookup_fn(lease_id)
+                    except Exception:
+                        return
+                    if not isinstance(lease, dict):
+                        return
+                    lepoch = _strict_int(lease.get("epoch"), minimum=0)
+                    if (lease.get("lease_id") != lease_id
+                            or str(lease.get("state") or "") != "active"
+                            or lepoch != int(epoch)):
+                        return
+                try:
+                    ok = bool(self._release_fn(lease_id, int(epoch)))
+                except Exception:
+                    ok = False
+            try:
+                if self._lease_tx_fn is not None:
+                    self._lease_tx_fn(inner)
+                else:
+                    inner()
+            except Exception:
+                ok = False
+        if ok:
+            with self._lock:
+                self._lease_placements.pop(lease_id, None)
+                self._lease_adoptions.pop(lease_id, None)
+            self._run_lease_cleanup(lease_id)
+        return ok
 
     def _cleanup_released_lease(self, lease_id):
         with self._lock:
@@ -1583,33 +1872,72 @@ class PlacementManager:
         )
         if not valid:
             raise PlacementStorageError("租约与候选形状不一致")
-        now = self._clock()
-        p = self._placements.get(w["placement_id"])
-        if p is None:
-            raise PlacementStorageError("placement 记录丢失")
-        p.update({
-            "server_id": sid,
-            "domain": dom,
-            "model": model,
-            "group_id": gid,
-            "gpus": list(shape["gpus"]),
-            "workers": shape["workers"],
-            "mem_budget_mb": shape["mem_budget_mb"],
-            "cards": shape["cards"],
-            "capacity": shape["capacity"],
-            "workers_map": copy.deepcopy(shape["workers_map"]),
-            "shape": copy.deepcopy(shape),
-            "lease_id": lease_id,
-            "epoch": epoch,
-            "created_new_group": created_new,
-            "state": STATE_CENTER_DISPATCHING,
-            "dispatched_at": now,
-            "expires_at": now + float(w["placement_ttl_s"]),
-            "sent": False,
-        })
-        self._lease_placements.setdefault(lease_id, set()).add(
-            p["placement_id"])
-        return p
+
+        def inner():
+            # 新引用提交检查：lease 必须仍 active 且代次/形状匹配；若旧
+            # 终态 placement 的释放 claim 尚 pending，出现新引用则取消 claim
+            # 并清 pending，绝不允许之后释放被复用的租约。
+            if self._lease_lookup_fn is not None:
+                try:
+                    lease = self._lease_lookup_fn(lease_id)
+                except PlacementStorageError:
+                    raise
+                except Exception as exc:
+                    raise PlacementStorageError("租约存储故障") from exc
+                if not isinstance(lease, dict):
+                    raise _StaleLease()
+                lepoch = _strict_int(lease.get("epoch"), minimum=0)
+                lgpus = _normalize_gpus(lease.get("gpus"))
+                try:
+                    lw = int(lease.get("workers"))
+                    lm = int(lease.get("mem_budget_mb", 0))
+                except (TypeError, ValueError):
+                    lw = lm = -1
+                lshape = normalize_group_shape(lease.get("shape"))
+                if (lease.get("lease_id") != lease_id
+                        or str(lease.get("state") or "") != "active"
+                        or lepoch != epoch
+                        or lease.get("server_id") != sid
+                        or str(lease.get("domain") or "").upper() != dom
+                        or lease.get("group_id") != gid
+                        or lgpus != shape["gpus"]
+                        or lw != shape["workers"]
+                        or lm != shape["mem_budget_mb"]
+                        or (lshape is not None and lshape != shape)):
+                    raise _StaleLease()
+            self._cancel_pending_claims_for_lease_locked(lease_id)
+            now = self._clock()
+            p = self._placements.get(w["placement_id"])
+            if p is None:
+                raise PlacementStorageError("placement 记录丢失")
+            p.update({
+                "server_id": sid,
+                "domain": dom,
+                "model": model,
+                "group_id": gid,
+                "gpus": list(shape["gpus"]),
+                "workers": shape["workers"],
+                "mem_budget_mb": shape["mem_budget_mb"],
+                "cards": shape["cards"],
+                "capacity": shape["capacity"],
+                "workers_map": copy.deepcopy(shape["workers_map"]),
+                "shape": copy.deepcopy(shape),
+                "lease_id": lease_id,
+                "epoch": epoch,
+                "created_new_group": created_new,
+                "state": STATE_CENTER_DISPATCHING,
+                "dispatched_at": now,
+                "expires_at": now + float(w["placement_ttl_s"]),
+                "sent": False,
+            })
+            self._lease_placements.setdefault(lease_id, set()).add(
+                p["placement_id"])
+            self._queue_tombstone_locked(p)
+            return p
+
+        if self._lease_tx_fn is not None:
+            return self._lease_tx_fn(inner)
+        return inner()
 
     def _validate_lease_locked(self, p, lease, now):
         if not isinstance(lease, dict):

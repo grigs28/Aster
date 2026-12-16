@@ -9677,6 +9677,18 @@ def _cluster_lease_history_cleanup_once(now=None):
         except Exception:
             logger.warning(
                 "cluster lease shape history cleanup failed", exc_info=True)
+        try:
+            conn.execute(_CLUSTER_PLACEMENT_ATTEMPTS_DDL)
+            attempt_cutoff = (
+                now - _CLUSTER_PLACEMENT_ATTEMPT_RETENTION_S)
+            conn.execute(
+                "DELETE FROM cluster_placement_attempts "
+                "WHERE (expires_at > 0 AND expires_at <= ?) "
+                "OR ((expires_at IS NULL OR expires_at <= 0) "
+                "AND updated > 0 AND updated <= ?)", (now, attempt_cutoff))
+        except Exception:
+            logger.warning(
+                "cluster placement attempt cleanup failed", exc_info=True)
         conn.commit()
         for lid in orphan_shape_ids:
             _cluster_lease_shapes.pop(str(lid), None)
@@ -10100,6 +10112,123 @@ def _placement_lease_cleanup(lease_id):
         logger.warning("cluster lease shape cleanup failed", exc_info=True)
 
 
+_CLUSTER_PLACEMENT_ATTEMPTS_LOCK = threading.RLock()
+_CLUSTER_PLACEMENT_ATTEMPTS_DDL = """CREATE TABLE IF NOT EXISTS cluster_placement_attempts(
+    request_id TEXT NOT NULL,
+    attempt_id TEXT NOT NULL,
+    state TEXT NOT NULL,
+    owner TEXT,
+    placement_id TEXT,
+    updated DOUBLE PRECISION,
+    expires_at DOUBLE PRECISION,
+    PRIMARY KEY(request_id, attempt_id))"""
+try:
+    _CLUSTER_PLACEMENT_ATTEMPT_RETENTION_S = max(
+        86400.0, float(os.environ.get(
+            "IMAGEHUB_PLACEMENT_ATTEMPT_RETENTION_S",
+            str(max(_CLUSTER_HISTORY_TTL_S, 86400)))))
+except (TypeError, ValueError):
+    _CLUSTER_PLACEMENT_ATTEMPT_RETENTION_S = 604800.0
+
+
+def _placement_attempt_check_sync(request_id, attempt_id, now):
+    """持久化防重放查询：同 (request,attempt) 或同 request 存在非 ABORTED
+    且未过期记录时返回其 state；ABORTED 允许显式重试。"""
+    rid = str(request_id or "")
+    aid = str(attempt_id or "")
+    if not rid or not aid:
+        return None
+    now = float(now)
+    conn = db()
+    try:
+        conn.execute(_CLUSTER_PLACEMENT_ATTEMPTS_DDL)
+        row = conn.execute(
+            "SELECT state FROM cluster_placement_attempts "
+            "WHERE request_id=? AND attempt_id=? AND state != ? "
+            "AND (expires_at IS NULL OR expires_at <= 0 OR expires_at > ?)",
+            (rid, aid, placement_runtime.STATE_CENTER_ABORTED, now)
+        ).fetchone()
+        if row:
+            return str(row[0])
+        row = conn.execute(
+            "SELECT state FROM cluster_placement_attempts "
+            "WHERE request_id=? AND state != ? "
+            "AND (expires_at IS NULL OR expires_at <= 0 OR expires_at > ?)",
+            (rid, placement_runtime.STATE_CENTER_ABORTED, now)
+        ).fetchone()
+        return str(row[0]) if row else None
+    finally:
+        conn.close()
+
+
+def _placement_attempt_put_sync(record):
+    """持久化 attempt 防重放记录（终态淘汰/重启后仍 409；ABORTED 可重试）。"""
+    if not isinstance(record, dict):
+        return
+    rid = str(record.get("request_id") or "")
+    aid = str(record.get("attempt_id") or "")
+    state = str(record.get("state") or "")
+    if not rid or not aid or not state:
+        return
+    owner = str(record.get("owner") or "")
+    pid = str(record.get("placement_id") or "")
+    try:
+        updated = float(record.get("updated") or time.time())
+    except (TypeError, ValueError):
+        updated = time.time()
+    try:
+        expires = float(record.get("expires_at") or 0.0)
+    except (TypeError, ValueError):
+        expires = 0.0
+    with _CLUSTER_PLACEMENT_ATTEMPTS_LOCK:
+        conn = db()
+        try:
+            conn.execute(_CLUSTER_PLACEMENT_ATTEMPTS_DDL)
+            row = conn.execute(
+                "SELECT updated FROM cluster_placement_attempts "
+                "WHERE request_id=? AND attempt_id=?", (rid, aid)).fetchone()
+            if row and row[0] is not None:
+                try:
+                    if float(row[0]) > updated:
+                        return
+                except (TypeError, ValueError):
+                    pass
+                conn.execute(
+                    "UPDATE cluster_placement_attempts SET state=?, owner=?, "
+                    "placement_id=?, updated=?, expires_at=? "
+                    "WHERE request_id=? AND attempt_id=?",
+                    (state, owner, pid, updated, expires, rid, aid))
+            else:
+                conn.execute(
+                    "INSERT INTO cluster_placement_attempts(request_id,"
+                    "attempt_id,state,owner,placement_id,updated,expires_at) "
+                    "VALUES(?,?,?,?,?,?,?)",
+                    (rid, aid, state, owner, pid, updated, expires))
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def _cluster_placement_attempts_cleanup_once(now=None):
+    """按时间保留期清理防重放 tombstone（不按数量洪流提前淘汰）。"""
+    now = time.time() if now is None else float(now)
+    with _CLUSTER_PLACEMENT_ATTEMPTS_LOCK:
+        conn = db()
+        try:
+            conn.execute(_CLUSTER_PLACEMENT_ATTEMPTS_DDL)
+            cutoff = now - _CLUSTER_PLACEMENT_ATTEMPT_RETENTION_S
+            cur = conn.execute(
+                "DELETE FROM cluster_placement_attempts "
+                "WHERE (expires_at > 0 AND expires_at <= ?) "
+                "OR ((expires_at IS NULL OR expires_at <= 0) "
+                "AND updated > 0 AND updated <= ?)", (now, cutoff))
+            deleted = max(0, int(cur.rowcount or 0))
+            conn.commit()
+            return deleted
+        finally:
+            conn.close()
+
+
 def _get_placement_manager():
     global _placement_manager_instance
     with _placement_manager_lock:
@@ -10110,6 +10239,9 @@ def _get_placement_manager():
                 lease_lookup_fn=_placement_lease_get,
                 lease_tx_fn=_placement_lease_tx,
                 lease_cleanup_fn=_placement_lease_cleanup,
+                attempt_check_fn=_placement_attempt_check_sync,
+                attempt_put_fn=_placement_attempt_put_sync,
+                attempt_retention_s=_CLUSTER_PLACEMENT_ATTEMPT_RETENTION_S,
                 queue_limit=lambda: _queue_limit(),
                 queue_timeout=lambda: _queue_timeout(),
                 placement_ttl_s=_CLUSTER_PLACEMENT_TTL_S,
