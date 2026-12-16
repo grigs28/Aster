@@ -93,8 +93,17 @@ class _FakeResponse:
     status = 200
     headers = {"Content-Type": "application/json"}
 
-    def read(self):
-        return b'{"ok": true}'
+    def __init__(self, body=b'{"ok": true}'):
+        self._buf = body
+
+    def read(self, n=-1):
+        if not self._buf:
+            return b""
+        if n is None or n < 0 or n >= len(self._buf):
+            out, self._buf = self._buf, b""
+            return out
+        out, self._buf = self._buf[:n], self._buf[n:]
+        return out
 
     def __enter__(self):
         return self

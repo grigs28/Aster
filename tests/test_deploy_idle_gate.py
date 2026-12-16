@@ -772,8 +772,14 @@ class _FakeOpener:
                 self.headers = headers
                 self._body = body
 
-            def read(self):
-                return self._body
+            def read(self, n=-1):
+                if not self._body:
+                    return b""
+                if n is None or n < 0 or n >= len(self._body):
+                    out, self._body = self._body, b""
+                    return out
+                out, self._body = self._body[:n], self._body[n:]
+                return out
 
             def __enter__(self):
                 return self
@@ -852,10 +858,11 @@ class CenterForwardCounterTests(_IdleGateTestCase):
                     self.url = SimpleNamespace(
                         path="/v1/images/generations")
                     self.method = "POST"
+                    self.headers = {"content-type": "application/json"}
 
-                async def body(self):
+                async def stream(self):
                     await release.wait()
-                    return b"{}"
+                    yield b"{}"
 
             task = asyncio.create_task(imagehub._center_forward(
                 SlowBodyRequest(),
@@ -884,9 +891,11 @@ class CenterForwardCounterTests(_IdleGateTestCase):
                     self.url = SimpleNamespace(
                         path="/v1/images/generations")
                     self.method = "POST"
+                    self.headers = {"content-type": "application/json"}
 
-                async def body(self):
+                async def stream(self):
                     await asyncio.Event().wait()
+                    yield b"{}"
 
             with mock.patch.object(imagehub, "_FORWARD_BODY_TIMEOUT_S", 0.01):
                 r = await imagehub._center_forward(
@@ -944,14 +953,20 @@ class CenterForwardCounterTests(_IdleGateTestCase):
         imagehub._forward_target = lambda path: (
             "http://127.0.0.1:5578/agent/proxy/5569", "tok-a", "srv-a")
         with mock.patch.object(imagehub, "_AGENT_OPENER", opener):
-            r = self._run(
-                self._request("/v1/images/generations", method="POST",
-                              body=b'{"p":1}',
-                              headers={"content-type": "application/json"}),
-                lambda req: (_ for _ in ()).throw(
-                    AssertionError("call_next should not run")))
+            async def go():
+                r = await imagehub._center_forward(
+                    self._request("/v1/images/generations", method="POST",
+                                  body=b'{"p":1}',
+                                  headers={"content-type": "application/json"}),
+                    lambda req: (_ for _ in ()).throw(
+                        AssertionError("call_next should not run")))
+                chunks = []
+                async for c in r.body_iterator:
+                    chunks.append(c)
+                return r, b"".join(chunks)
+            r, body = asyncio.run(go())
         self.assertEqual(r.status_code, 200)
-        self.assertEqual(r.body, b'{"ok":true}')
+        self.assertEqual(body, b'{"ok":true}')
         self.assertEqual(opener.calls, 1)
         self.assertEqual(seen["count"], 1)
         self.assertEqual(imagehub._forward_active_count(), 0)
@@ -1003,8 +1018,12 @@ class CenterForwardCounterTests(_IdleGateTestCase):
                 class _R:
                     status = 200
                     headers = {"content-type": "application/json"}
+                    _sent = False
 
-                    def read(self):
+                    def read(self, n=-1):
+                        if self._sent:
+                            return b""
+                        self._sent = True
                         return b'{"ok":true}'
 
                     def __enter__(self):
@@ -1051,8 +1070,12 @@ class CenterForwardCounterTests(_IdleGateTestCase):
         class _Resp:
             status = 200
             headers = {"content-type": "application/json"}
+            _sent = False
 
-            def read(self):
+            def read(self, n=-1):
+                if self._sent:
+                    return b""
+                self._sent = True
                 return b'{"ok":true}'
 
             def __enter__(self):

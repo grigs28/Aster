@@ -1,0 +1,863 @@
+"""0.39.83 多服务器模型级放置：有界请求暂存与可重放请求体。
+
+本模块只处理“中心转发请求体”的内存/磁盘有界暂存、配额记账、安全目录、
+可重放 ASGI receive 与文件型请求体；不处理放置选择、鉴权策略、签名头或
+响应策略（由 app.py 编排）。
+
+约束（设计 §7 / 方案 §8.4）：
+- 单请求默认内存阈值 1 MiB；超过后整体 rollover 到专用临时目录；
+- 单请求硬上限 64 MiB，按实际接收字节累计（Content-Length 仅作拒收预检）；
+- 全局内存预算 256 MiB（内存满转磁盘，不挤爆内存/磁盘任一方）；
+- 全局磁盘配额 8 GiB、单域 2 GiB，配额满/低于空闲水位返回 429；
+- 目录权限 0700、临时文件 0600；磁盘创建/写入/读取失败返回 503，绝不回退为
+  无界内存；
+- 暂存句柄 close() 幂等，finally/超时/取消/异常路径释放字节记账并删除临时文件；
+- ``RequestSpool.make_receive()`` 每次调用都从偏移 0 重放，供本地 call_next、
+  重试或流式发送使用；``install_replay_receive`` 用于替换已消费流的 Request；
+- 磁盘 I/O 走有界线程池，避免大量同步写阻塞中心事件循环。
+
+边界说明（Task 5，2026-12-17）：本模块只保证**中心**接收/等待阶段的请求体
+有界暂存与响应流式转发；当前外部 Agent 仍会完整缓冲请求体/响应，未改造前
+不得宣称转发全链路有界。Agent 流式化由外部改造解决，不修改其代码。
+"""
+from __future__ import annotations
+
+import asyncio
+import os
+import stat
+import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
+
+MIB = 1024 * 1024
+DEFAULT_MEMORY_THRESHOLD = 1 * MIB
+DEFAULT_MAX_BYTES = 64 * MIB
+DEFAULT_MEMORY_BUDGET = 256 * MIB
+DEFAULT_DISK_BUDGET = 8 * 1024 * MIB
+DEFAULT_DOMAIN_DISK_BUDGET = 2 * 1024 * MIB
+DEFAULT_MIN_FREE_BYTES = 10 * 1024 * MIB
+DEFAULT_CHUNK_SIZE = 64 * 1024
+DEFAULT_IO_WORKERS = 4
+SPOOL_DIR_MODE = 0o700
+SPOOL_FILE_MODE = 0o600
+
+# 有界磁盘 I/O 执行器；不随并发请求无限创建线程。
+_IO_EXECUTOR = ThreadPoolExecutor(
+    max_workers=max(1, int(os.environ.get(
+        "IMAGEHUB_FORWARD_SPOOL_IO_WORKERS", DEFAULT_IO_WORKERS))),
+    thread_name_prefix="aster-spool-io")
+
+
+async def _run_io(func, *args):
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(_IO_EXECUTOR, func, *args)
+
+
+class SpoolError(Exception):
+    """暂存错误基类，status_code 供 HTTP 层映射。"""
+
+    status_code = 500
+    error = "spool_error"
+
+    def __init__(self, message="", *, reason=None, limit=None, received=None,
+                 status_code=None, error=None):
+        super().__init__(message or self.error)
+        self.reason = reason
+        self.limit = limit
+        self.received = received
+        if status_code is not None:
+            self.status_code = status_code
+        if error is not None:
+            self.error = error
+
+
+class SpoolTooLarge(SpoolError):
+    status_code = 413
+    error = "request_too_large"
+
+
+class SpoolQuotaExceeded(SpoolError):
+    status_code = 429
+    error = "spool_quota_exceeded"
+
+
+class SpoolStorageError(SpoolError):
+    status_code = 503
+    error = "spool_storage_unavailable"
+
+
+class SpoolTimeout(SpoolError):
+    status_code = 408
+    error = "request_body_timeout"
+
+
+class SpoolAborted(SpoolError):
+    status_code = 400
+    error = "request_aborted"
+
+
+# 常用别名，便于调用方/测试以更通用命名引用
+RequestTooLarge = SpoolTooLarge
+QuotaExceeded = SpoolQuotaExceeded
+DiskError = SpoolStorageError
+
+
+def _as_int(value, default, *, minimum=0):
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        return default
+    return n if n >= minimum else default
+
+
+def ensure_spool_dir(path):
+    """创建并校验中心专用暂存目录（0700）；失败映射 503。"""
+    if not path:
+        raise SpoolStorageError("spool directory not configured",
+                                reason="spool_dir_unset")
+    try:
+        os.makedirs(path, mode=SPOOL_DIR_MODE, exist_ok=True)
+        st = os.lstat(path)
+        if not stat.S_ISDIR(st.st_mode):
+            raise SpoolStorageError("spool path is not a directory",
+                                    reason="spool_dir_invalid")
+        mode = stat.S_IMODE(st.st_mode)
+        # 去掉 group/other 权限（安全目录）；不修复属主自身不可写目录，
+        # 让磁盘故障按 503 fail-closed 暴露而不是擅自改权限。
+        if mode & 0o077:
+            os.chmod(path, SPOOL_DIR_MODE)
+    except SpoolError:
+        raise
+    except OSError as e:
+        raise SpoolStorageError("cannot prepare spool directory",
+                                reason="spool_dir_failed") from e
+    return path
+
+
+class SpoolBudget:
+    """跨请求共享的内存/磁盘/域磁盘配额与空闲水位记账。"""
+
+    def __init__(self, memory_budget=DEFAULT_MEMORY_BUDGET,
+                 disk_budget=DEFAULT_DISK_BUDGET,
+                 domain_disk_budget=DEFAULT_DOMAIN_DISK_BUDGET,
+                 min_free_bytes=DEFAULT_MIN_FREE_BYTES,
+                 spool_dir=None, *, memory_threshold=DEFAULT_MEMORY_THRESHOLD,
+                 max_request_bytes=DEFAULT_MAX_BYTES,
+                 chunk_size=DEFAULT_CHUNK_SIZE):
+        self.memory_budget = max(0, int(memory_budget))
+        self.disk_budget = max(0, int(disk_budget))
+        self.domain_disk_budget = max(0, int(domain_disk_budget))
+        self.min_free_bytes = max(0, int(min_free_bytes))
+        self.memory_threshold = max(0, int(memory_threshold))
+        self.max_request_bytes = max(0, int(max_request_bytes))
+        self.chunk_size = _as_int(chunk_size, DEFAULT_CHUNK_SIZE, minimum=1)
+        self.spool_dir = spool_dir
+        self.lock = threading.RLock()
+        self.memory_used = 0
+        self.disk_used = 0
+        self.domain_disk = {}
+
+    # ---- 内存记账 ----
+    def try_reserve_memory(self, n):
+        n = int(n)
+        if n <= 0:
+            return True
+        with self.lock:
+            if self.memory_used + n > self.memory_budget:
+                return False
+            self.memory_used += n
+            return True
+
+    def reserve_memory(self, n):
+        n = int(n)
+        if n <= 0:
+            return
+        with self.lock:
+            if self.memory_used + n > self.memory_budget:
+                raise SpoolQuotaExceeded(
+                    "spool memory budget exceeded", reason="memory_quota",
+                    limit=self.memory_budget, received=self.memory_used + n)
+            self.memory_used += n
+
+    def release_memory(self, n):
+        n = int(n)
+        if n <= 0:
+            return
+        with self.lock:
+            self.memory_used = max(0, self.memory_used - n)
+
+    # ---- 磁盘记账 ----
+    def free_bytes(self):
+        if not self.spool_dir:
+            raise SpoolStorageError("spool directory not configured",
+                                    reason="spool_dir_unset")
+        try:
+            st = os.statvfs(self.spool_dir)
+        except OSError as e:
+            raise SpoolStorageError("cannot stat spool filesystem",
+                                    reason="spool_statvfs_failed") from e
+        return int(st.f_bavail) * int(st.f_frsize)
+
+    def reserve_disk(self, domain, n):
+        n = int(n)
+        if n <= 0:
+            return
+        key = str(domain or "")
+        with self.lock:
+            cur_dom = self.domain_disk.get(key, 0)
+            if cur_dom + n > self.domain_disk_budget:
+                raise SpoolQuotaExceeded(
+                    "spool domain disk quota exceeded",
+                    reason="domain_disk_quota",
+                    limit=self.domain_disk_budget, received=cur_dom + n)
+            if self.disk_used + n > self.disk_budget:
+                raise SpoolQuotaExceeded(
+                    "spool global disk quota exceeded", reason="disk_quota",
+                    limit=self.disk_budget, received=self.disk_used + n)
+            if self.min_free_bytes > 0:
+                free = self.free_bytes()
+                if free - n < self.min_free_bytes:
+                    raise SpoolQuotaExceeded(
+                        "spool disk free space below watermark",
+                        reason="disk_low_space",
+                        limit=self.min_free_bytes, received=n)
+            self.disk_used += n
+            self.domain_disk[key] = cur_dom + n
+
+    def release_disk(self, domain, n):
+        n = int(n)
+        if n <= 0:
+            return
+        key = str(domain or "")
+        with self.lock:
+            self.disk_used = max(0, self.disk_used - n)
+            cur = self.domain_disk.get(key, 0) - n
+            if cur > 0:
+                self.domain_disk[key] = cur
+            else:
+                self.domain_disk.pop(key, None)
+
+    def domain_used(self, domain):
+        key = str(domain or "")
+        with self.lock:
+            return int(self.domain_disk.get(key, 0))
+
+    domain_disk_used = domain_used
+
+    def snapshot(self):
+        with self.lock:
+            return {
+                "memory_used": self.memory_used,
+                "memory_budget": self.memory_budget,
+                "disk_used": self.disk_used,
+                "disk_budget": self.disk_budget,
+                "domain_disk": dict(self.domain_disk),
+                "domain_disk_budget": self.domain_disk_budget,
+                "min_free_bytes": self.min_free_bytes,
+                "memory_threshold": self.memory_threshold,
+                "max_request_bytes": self.max_request_bytes,
+                "spool_dir": self.spool_dir,
+            }
+
+
+class _MemoryReader:
+    """从内存分片列表中按偏移读取，避免复制整个请求体。"""
+
+    is_file = False
+
+    def __init__(self, spool, parts):
+        self._spool = spool
+        self._parts = parts
+        self._idx = 0
+        self._off = 0
+        self._closed = False
+        self._lock = threading.Lock()
+
+    def read(self, n=-1):
+        with self._lock:
+            if self._closed:
+                return b""
+            if n is None or n < 0:
+                n = None
+            out = bytearray()
+            while self._idx < len(self._parts):
+                part = self._parts[self._idx]
+                avail = len(part) - self._off
+                if avail <= 0:
+                    self._idx += 1
+                    self._off = 0
+                    continue
+                if n is None:
+                    take = avail
+                else:
+                    take = min(avail, n - len(out))
+                if take <= 0:
+                    break
+                if self._off == 0 and take == len(part):
+                    out.extend(part)
+                else:
+                    out.extend(part[self._off:self._off + take])
+                self._off += take
+                if self._off >= len(part):
+                    self._idx += 1
+                    self._off = 0
+                if n is not None and len(out) >= n:
+                    break
+            return bytes(out)
+
+    def close(self):
+        with self._lock:
+            self._closed = True
+            self._parts = []
+        self._spool._forget_reader(self)
+
+
+class _FileReader:
+    """磁盘暂存文件的独立只读句柄（每次重放/发送新开，互不干扰）。"""
+
+    is_file = True
+
+    def __init__(self, spool, path):
+        self._spool = spool
+        self._lock = threading.Lock()
+        try:
+            self._fp = open(path, "rb")
+        except OSError as e:
+            self._fp = None
+            raise SpoolStorageError("cannot open spool file for reading",
+                                    reason="spool_read_open_failed") from e
+        self._closed = False
+
+    def read(self, n=-1):
+        with self._lock:
+            if self._closed or self._fp is None:
+                return b""
+            try:
+                if n is None or n < 0:
+                    return self._fp.read()
+                return self._fp.read(int(n))
+            except OSError as e:
+                raise SpoolStorageError("cannot read spool file",
+                                        reason="spool_read_failed") from e
+
+    def close(self):
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            fp = self._fp
+            self._fp = None
+        if fp is not None:
+            try:
+                fp.close()
+            except OSError:
+                pass
+        self._spool._forget_reader(self)
+
+
+class RequestSpool:
+    """单次请求体的有界暂存（内存 <= 阈值，超出整体 rollover 到磁盘）。"""
+
+    def __init__(self, budget, domain="",
+                 memory_threshold=None, max_bytes=None, chunk_size=None,
+                 allow_disk=True, prefer_disk=False):
+        if not isinstance(budget, SpoolBudget):
+            raise TypeError("budget must be SpoolBudget")
+        self.budget = budget
+        self.domain = str(domain or "")
+        self.memory_threshold = int(
+            budget.memory_threshold if memory_threshold is None
+            else memory_threshold)
+        self.max_bytes = int(
+            budget.max_request_bytes if max_bytes is None else max_bytes)
+        self.chunk_size = _as_int(
+            budget.chunk_size if chunk_size is None else chunk_size,
+            DEFAULT_CHUNK_SIZE, minimum=1)
+        self.allow_disk = bool(allow_disk)
+        # 已知 Content-Length 明显超过内存阈值时可从第一块直接落盘
+        self._prefer_disk = bool(prefer_disk)
+        self._lock = threading.RLock()
+        self._closed = False
+        self._parts = []
+        self._size = 0
+        self._received = 0
+        self._disk_fp = None
+        self._disk_path = None
+        self._mem_reserved = 0
+        self._disk_reserved = 0
+        self._readers = set()
+
+    # ---- 状态属性 ----
+    @property
+    def size(self):
+        with self._lock:
+            return self._size
+
+    @property
+    def received(self):
+        with self._lock:
+            return self._received
+
+    @property
+    def closed(self):
+        with self._lock:
+            return self._closed
+
+    @property
+    def on_disk(self):
+        with self._lock:
+            return self._disk_fp is not None and not self._closed
+
+    @property
+    def in_memory(self):
+        with self._lock:
+            return self._disk_fp is None and not self._closed
+
+    @property
+    def disk_path(self):
+        with self._lock:
+            return self._disk_path
+
+    def _check_size_locked(self, incoming):
+        new_size = self._size + incoming
+        self._received = new_size
+        if new_size > self.max_bytes:
+            raise SpoolTooLarge(
+                "request body exceeds limit",
+                limit=self.max_bytes, received=new_size)
+        return new_size
+
+    def _forget_reader(self, reader):
+        with self._lock:
+            self._readers.discard(reader)
+
+    # ---- 写入 ----
+    async def write(self, chunk):
+        """追加一个实际接收分块（保持原始字节，不解析/不重编码）。"""
+        if chunk is None:
+            return
+        if not isinstance(chunk, (bytes, bytearray, memoryview)):
+            chunk = bytes(chunk)
+        if not chunk:
+            return
+        if isinstance(chunk, memoryview):
+            chunk = chunk.tobytes()
+        elif isinstance(chunk, bytearray):
+            chunk = bytes(chunk)
+        with self._lock:
+            if self._closed:
+                raise SpoolStorageError("spool closed", reason="spool_closed")
+            # 快路径：仍在内存阈值与内存预算内，无需线程切换
+            if self._disk_fp is None and not self.allow_disk:
+                new_size = self._size + len(chunk)
+                if new_size > self.max_bytes:
+                    self._received = new_size
+                    raise SpoolTooLarge(
+                        "request body exceeds limit",
+                        limit=self.max_bytes, received=new_size)
+                if new_size > self.memory_threshold:
+                    self._received = new_size
+                    raise SpoolQuotaExceeded(
+                        "spool disk disabled", reason="disk_disabled",
+                        limit=self.memory_threshold, received=new_size)
+                if self.budget.try_reserve_memory(len(chunk)):
+                    self._parts.append(chunk)
+                    self._mem_reserved += len(chunk)
+                    self._size = new_size
+                    self._received = new_size
+                    return
+                self._received = new_size
+                raise SpoolQuotaExceeded(
+                    "spool memory budget exceeded", reason="memory_quota",
+                    limit=self.budget.memory_budget,
+                    received=self.budget.memory_used + len(chunk))
+            if (self._disk_fp is None and not self._prefer_disk
+                    and self._size + len(chunk) <= self.memory_threshold):
+                if self.budget.try_reserve_memory(len(chunk)):
+                    self._size += len(chunk)
+                    self._received = self._size
+                    self._parts.append(chunk)
+                    self._mem_reserved += len(chunk)
+                    return
+            # 需要磁盘（首次 rollover 或已在磁盘）：放到有界 I/O 线程池
+        await _run_io(self._write_disk_path_sync, chunk)
+
+    def _write_disk_path_sync(self, chunk):
+        with self._lock:
+            if self._closed:
+                raise SpoolStorageError("spool closed", reason="spool_closed")
+            new_size = self._size + len(chunk)
+            if new_size > self.max_bytes:
+                self._received = new_size
+                raise SpoolTooLarge(
+                    "request body exceeds limit",
+                    limit=self.max_bytes, received=new_size)
+            self._received = new_size
+            if self._disk_fp is None:
+                if not self._prefer_disk and \
+                        new_size <= self.memory_threshold:
+                    if self.budget.try_reserve_memory(len(chunk)):
+                        self._parts.append(chunk)
+                        self._mem_reserved += len(chunk)
+                        self._size = new_size
+                        return
+                if not self.allow_disk:
+                    raise SpoolQuotaExceeded(
+                        "spool disk disabled", reason="disk_disabled",
+                        limit=self.memory_threshold, received=new_size)
+                self._spill_locked(chunk)
+                return
+            # 已落盘：先预留配额，再写文件；写失败释放本块并报 503
+            self.budget.reserve_disk(self.domain, len(chunk))
+            try:
+                self._disk_fp.write(chunk)
+                self._disk_fp.flush()
+            except OSError as e:
+                self.budget.release_disk(self.domain, len(chunk))
+                raise SpoolStorageError("cannot write spool file",
+                                        reason="spool_write_failed") from e
+            self._disk_reserved += len(chunk)
+            self._size = new_size
+
+    def _spill_locked(self, chunk):
+        total = self._size + len(chunk)
+        ensure_spool_dir(self.budget.spool_dir)
+        self.budget.reserve_disk(self.domain, total)
+        fd = None
+        path = None
+        fp = None
+        try:
+            fd, path = tempfile.mkstemp(prefix="fhspool-",
+                                        dir=self.budget.spool_dir)
+            os.fchmod(fd, SPOOL_FILE_MODE)
+            fp = os.fdopen(fd, "w+b")
+            fd = None
+            for part in self._parts:
+                fp.write(part)
+            fp.write(chunk)
+            fp.flush()
+        except OSError as e:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            if fp is not None:
+                try:
+                    fp.close()
+                except OSError:
+                    pass
+            if path is not None:
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+            self.budget.release_disk(self.domain, total)
+            raise SpoolStorageError("cannot create spool file",
+                                    reason="spool_create_failed") from e
+        except BaseException:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            if fp is not None:
+                try:
+                    fp.close()
+                except OSError:
+                    pass
+            if path is not None:
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+            self.budget.release_disk(self.domain, total)
+            raise
+        self._disk_fp = fp
+        self._disk_path = path
+        self._parts = []
+        if self._mem_reserved:
+            self.budget.release_memory(self._mem_reserved)
+            self._mem_reserved = 0
+        self._disk_reserved = total
+        self._size = total
+
+    # ---- 读取/重放 ----
+    def _open_reader_locked(self):
+        if self._closed:
+            raise SpoolStorageError("spool closed", reason="spool_closed")
+        if self._disk_fp is not None:
+            reader = _FileReader(self, self._disk_path)
+        else:
+            reader = _MemoryReader(self, list(self._parts))
+        self._readers.add(reader)
+        return reader
+
+    def open_reader(self):
+        with self._lock:
+            return self._open_reader_locked()
+
+    def make_request_data(self):
+        """返回 (data, closer) 供 urllib 作为请求体；文件型只在落盘时使用。"""
+        with self._lock:
+            if self._closed:
+                raise SpoolStorageError("spool closed", reason="spool_closed")
+            if self._size == 0:
+                return None, None
+            if self._disk_fp is None:
+                # 内存请求体 <= 1 MiB，有界
+                return b"".join(self._parts), None
+            reader = self._open_reader_locked()
+            return reader, reader.close
+
+    def iter_chunks_sync(self, chunk_size=None):
+        size = _as_int(chunk_size or self.chunk_size, DEFAULT_CHUNK_SIZE,
+                       minimum=1)
+        reader = self.open_reader()
+        try:
+            while True:
+                if reader.is_file:
+                    b = reader.read(size)
+                else:
+                    b = reader.read(size)
+                if not b:
+                    break
+                yield b
+        finally:
+            reader.close()
+
+    def read_all(self):
+        return b"".join(self.iter_chunks_sync())
+
+    def make_receive(self, chunk_size=None):
+        """返回可重放的 ASGI receive；每次调用都从 offset 0 重新读取。"""
+        size = _as_int(chunk_size or self.chunk_size, DEFAULT_CHUNK_SIZE,
+                       minimum=1)
+        with self._lock:
+            total = self._size
+            reader = self._open_reader_locked()
+        state = {"done": False, "pos": 0}
+
+        async def receive():
+            if state["done"]:
+                return {"type": "http.disconnect"}
+            try:
+                if reader.is_file:
+                    chunk = await _run_io(reader.read, size)
+                else:
+                    chunk = reader.read(size)
+            except BaseException:
+                reader.close()
+                state["done"] = True
+                raise
+            if not chunk:
+                reader.close()
+                state["done"] = True
+                return {"type": "http.request", "body": b"",
+                        "more_body": False}
+            state["pos"] += len(chunk)
+            more = state["pos"] < total
+            if not more:
+                reader.close()
+                state["done"] = True
+            return {"type": "http.request", "body": chunk, "more_body": more}
+
+        return receive
+
+    replay_receive = make_receive
+    receive = make_receive
+
+    def close(self):
+        """幂等清理：关闭句柄/重放读取器、删除临时文件、释放全部配额。"""
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            readers = list(self._readers)
+            self._readers.clear()
+            fp = self._disk_fp
+            self._disk_fp = None
+            path = self._disk_path
+            self._disk_path = None
+            self._parts = []
+            mem_reserved = self._mem_reserved
+            disk_reserved = self._disk_reserved
+            self._mem_reserved = 0
+            self._disk_reserved = 0
+        for reader in readers:
+            try:
+                reader.close()
+            except Exception:
+                pass
+        if fp is not None:
+            try:
+                fp.close()
+            except OSError:
+                pass
+        if path is not None:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+        if mem_reserved:
+            self.budget.release_memory(mem_reserved)
+        if disk_reserved:
+            self.budget.release_disk(self.domain, disk_reserved)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+def install_replay_receive(request, spool, chunk_size=None):
+    """把已消费请求流的 Request 替换为 spool 的可重放 receive。
+
+    同时复位 Starlette ``_CachedRequest`` 的消费状态，使 BaseHTTPMiddleware
+    的 ``call_next`` 能在本地路由路径继续流式读取请求体。
+    """
+    receive = spool.make_receive(chunk_size=chunk_size)
+    try:
+        request._receive = receive
+    except Exception:
+        pass
+    for attr, value in (("_stream_consumed", False),
+                        ("_wrapped_rcv_consumed", False),
+                        ("_wrapped_rcv_disconnected", False)):
+        if hasattr(request, attr) or attr.startswith("_wrapped_rcv"):
+            try:
+                setattr(request, attr, value)
+            except Exception:
+                pass
+    for attr in ("_body", "_json"):
+        if hasattr(request, attr):
+            try:
+                delattr(request, attr)
+            except Exception:
+                pass
+    if hasattr(request, "_form"):
+        try:
+            request._form = None
+        except Exception:
+            pass
+    return receive
+
+
+def replay_receive(spool, chunk_size=None):
+    return spool.make_receive(chunk_size=chunk_size)
+
+
+def _iter_async(chunks):
+    """把同步可迭代对象包装为异步迭代器（bytes 本身视为单个块）。"""
+    if hasattr(chunks, "__aiter__"):
+        return chunks
+
+    async def gen():
+        if isinstance(chunks, (bytes, bytearray, memoryview)):
+            yield chunks
+            return
+        for item in chunks:
+            yield item
+
+    return gen()
+
+
+async def spool_stream(chunks, *, budget, domain="", max_bytes=None,
+                       memory_threshold=None, content_length=None,
+                       timeout=None, allow_disk=True, chunk_size=None):
+    """从异步/同步分块流读取请求体到有界 spool。
+
+    任何异常（超时、取消、读错、413/429/503）都会在本函数内清理暂存并释放
+    配额；成功时返回的 RequestSpool 由调用方负责 close()。
+    """
+    limit = int(budget.max_request_bytes if max_bytes is None else max_bytes)
+    declared = None
+    if content_length is not None:
+        try:
+            declared = int(content_length)
+        except (TypeError, ValueError):
+            declared = None
+        if declared is not None and declared > limit:
+            raise SpoolTooLarge("declared Content-Length exceeds limit",
+                                limit=limit, received=declared)
+    threshold = (budget.memory_threshold if memory_threshold is None
+                 else int(memory_threshold))
+    prefer_disk = declared is not None and declared > threshold
+    spool = RequestSpool(budget, domain, memory_threshold=threshold,
+                         max_bytes=limit, chunk_size=chunk_size,
+                         allow_disk=allow_disk, prefer_disk=prefer_disk)
+
+    async def _consume():
+        try:
+            async for chunk in _iter_async(chunks):
+                await spool.write(chunk)
+            return spool
+        except BaseException:
+            spool.close()
+            raise
+
+    try:
+        if timeout is not None:
+            try:
+                return await asyncio.wait_for(_consume(), timeout=timeout)
+            except asyncio.TimeoutError:
+                spool.close()
+                raise SpoolTimeout("request body read timeout") from None
+        return await _consume()
+    except BaseException:
+        spool.close()
+        raise
+
+
+def _content_length_from_request(request):
+    headers = getattr(request, "headers", None)
+    if headers is None:
+        return None
+    try:
+        raw = headers.get("content-length")
+    except Exception:
+        raw = None
+    if raw is None:
+        try:
+            for k, v in headers.items():
+                if str(k).lower() == "content-length":
+                    raw = v
+                    break
+        except Exception:
+            raw = None
+    if raw is None or raw == "":
+        return None
+    try:
+        n = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    return n if n >= 0 else None
+
+
+async def spool_request(request, *, budget, domain="", max_bytes=None,
+                        memory_threshold=None, timeout=None,
+                        allow_disk=True, chunk_size=None,
+                        content_length=None):
+    """按 request.stream() 分块暂存请求体（不使用完整 request.body()）。"""
+    if content_length is None:
+        content_length = _content_length_from_request(request)
+    stream = request.stream()
+    return await spool_stream(
+        stream, budget=budget, domain=domain, max_bytes=max_bytes,
+        memory_threshold=memory_threshold, content_length=content_length,
+        timeout=timeout, allow_disk=allow_disk, chunk_size=chunk_size)
