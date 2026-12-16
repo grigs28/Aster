@@ -9,8 +9,9 @@
 > 1. 71 只有 **1 张 RTX 3090 24GB**；
 > 2. MinerU 与 PaddleOCR-VL 都是大引擎（VL 1.8 实测约 6.7G，MinerU 以实测为准）；按各域整卡互斥策略**不并发**；
 > 3. **MinerU 已经有自己的 Aster 租约**，我们不管理它的 load/unload/control；
-> 4. **PP-OCRv6 + VL 是我们自己的一个租约/服务**，Aster 视同我们是一个租约；
->   租约内部加载几个模型、几个 worker、同时/先后/按需加载，全部由我们自己管理；
+> 4. **PP-OCRv6 + VL 是我们自己的一个租约组/服务**，Aster 视同一个租约组；
+>   当前调用方不传 `group_id`，使用持久化默认组 `default`（中心支持同域多个独立不可变租约组，见[设计](superpowers/specs/2026-12-16-independent-lease-groups-design.md)，0.39.82 实施中、未部署；本网关/控制器不会自动建多组）；
+>   租约组内加载几个模型、几个 worker、同时/先后/按需加载，全部由我们自己管理；
 > 5. 我们正用 VL 时，如果要用 MinerU，**直接调 MinerU 的 5555 API**；
 >   MinerU 会自己向 Aster 申请，看到我们占着卡就等我们释放；
 > 6. 我们空闲/释放租约时，VL + PP-OCRv6 一起或分别卸载，做到 **GPU 0**。
@@ -83,9 +84,9 @@ Aster 中心 50
 
 要点：
 
-1. **租约是“域/服务”级，不是模型级**。Aster 给一个租约，等于把这段时间的 GPU 交给我们；我们内部加载几个模型、几个 worker，由我们决定。
-2. MinerU 和我们的 PaddleOCR 网关**各自持有自己的租约**，同一张卡同一时刻只能有一个 active 租约；谁拿到谁用，另一个等。
-3. TTS 的先例：**一个 TTS 租约可以加载 2 个模型，最多 16 个模型 / 16 个 worker**；说明租约内部模型/worker 数量由域自己管理，Aster 不管。
+1. **租约组是“域/服务”级的不可变资源组，不是模型级**。组标识 `(server_id,domain,group_id)`，组内 `gpus/workers/mem_budget_mb` 创建后不变，无扩容/缩容/部分退租/补租/amend；Aster 给一个租约组，等于把这段时间的 GPU 交给我们，我们内部加载几个模型、几个 worker 由我们决定。
+2. MinerU 和我们的 PaddleOCR 网关**各自持有自己的租约组**，互斥单位是 `(server_id,gpu)`，同一张卡同一时刻只能有一个 active 租约；谁拿到谁用，另一个等。同域可存在多个独立组（独立等待/释放），但本网关当前只使用默认组 `default`，不自动多组。
+3. TTS 的先例：**一个 TTS 租约组可以加载 2 个模型，最多 16 个模型 / 16 个 worker**；说明租约组内部模型/worker 数量由域自己管理，Aster 不管；增减容量须新建或释放整个独立组，不能对现有组扩容/部分退租。
 4. 我们和 MinerU **互不管理**：
    - 我们不调用 MinerU 的 control/load/unload；
    - MinerU 不调用我们的控制口；
@@ -265,7 +266,7 @@ UI 的 `vl16` 是 HPS API：
   - `/layout-parsing` → VL（HPS 兼容或翻译）
   - `/ocr` → PP-OCRv6
   - `/health`
-- 向 Aster `acquire` 一个租约（我们是一个租约）；
+- 按默认组 `default`（省略 `group_id`）向 Aster `acquire` 一个租约组；不自动创建多个独立组；
 - 拿到租约后按策略 start/load 引擎；
 - 空闲/释放：stop/unload 引擎，`release`；
 - **不调用 MinerU 的任何 control/API**（业务上需要 MinerU 的请求由 UI 直接走 5555）。
@@ -276,9 +277,9 @@ UI 的 `vl16` 是 HPS API：
 
 ## 七、调度规则
 
-1. Aster 的互斥单位是**租约/域**，不是模型；同一张卡同一时刻一个 active 租约。
-2. MinerU 和我们的网关各自申请租约；谁先拿到谁用，另一个等。
-3. 我们的租约内部：
+1. Aster 的互斥单位是**卡 `(server_id,gpu)`**；租约按不可变组 `(server_id,domain,group_id)` 管理，不是模型；同一张卡同一时刻一个 active 租约。同域可有多个独立组，但本网关当前只用默认组 `default`，不按请求拆分、不自动多组。
+2. MinerU 和我们的网关各自申请租约组；谁先拿到谁用，另一个等；同组同形状 acquire 幂等，同组形状不同 400，不同组独立等待不合并。
+3. 我们的租约组内部：
    - VL + PP-OCRv6 可同时加载；
    - 可同时/先后/按需加载；
    - 空闲一起或分别卸载；
@@ -305,7 +306,7 @@ UI 的 `vl16` 是 HPS API：
 ## 九、验收清单
 
 - [ ] 71 同一时刻最多一个大引擎（MinerU 或我们的 VL）；
-- [ ] 我们的网关只持有一个 PaddleOCR 租约；VL + PP-OCRv6 可在同一租约内同时/按需加载；
+- [ ] 我们的网关只持有一个 PaddleOCR 租约组（默认组 `default`，不自动多组）；VL + PP-OCRv6 可在同一租约组内同时/按需加载；
 - [ ] 我们释放租约后，VL + v6 卸载，GPU 0；
 - [ ] UI 的 `mineru`、`vl16`、`ppocrv6` 三个引擎各跑一份 PDF，结果正确；
 - [ ] MinerU 和我们的网关互不调用 control；MinerU 需要卡时自己向 Aster 申请并等待；
