@@ -385,6 +385,54 @@ class ClusterObservabilityTests(_TempDBTestCase):
         for secret in secrets:
             self.assertNotIn(secret, r.text)
 
+    def test_group_id_in_snapshot_and_status_observation(self):
+        """0.39.82：租约/waiter 观测与 /api/cluster/status 返回 group_id；旧无字段归 default。"""
+        self._set_servers(self._server("srv-a"))
+        self._agent("srv-a", True, [0, 1])
+        default_lease = self._lease(
+            "lease-default", "srv-a", "IMG", [0],
+            expires_at=time.time() + 600)
+        grouped = self._lease(
+            "lease-grouped", "srv-a", "VID", [1],
+            expires_at=time.time() + 600)
+        grouped["group_id"] = "gpu-vid-1"
+        now = time.time()
+        imagehub._cluster_waiters.extend([
+            {"id": "req-grouped", "server_id": "srv-a", "domain": "TTS",
+             "gpus": {0}, "workers": 1, "mem": 0, "enqueued_at": now,
+             "lease": None, "ttl_s": 60, "group_id": "gpu-tts-1"},
+            {"id": "req-legacy", "server_id": "srv-a", "domain": "ASR",
+             "gpus": {1}, "workers": 1, "mem": 0, "enqueued_at": now + 0.1,
+             "lease": None, "ttl_s": 60},
+        ])
+        snap = imagehub._cluster_observation_snapshot()
+        leases = {l["lease_id"]: l for l in snap["leases"]}
+        self.assertEqual(leases["lease-default"]["group_id"], "default")
+        self.assertEqual(leases["lease-grouped"]["group_id"], "gpu-vid-1")
+        waiting = {w["id"]: w for w in snap["waiting"]}
+        self.assertEqual(waiting["req-grouped"]["group_id"], "gpu-tts-1")
+        self.assertEqual(waiting["req-legacy"]["group_id"], "default")
+
+        with mock.patch.object(imagehub, "_require_admin", return_value=None), \
+                mock.patch.object(imagehub, "_cluster_managed",
+                                  side_effect=lambda sid: [0, 1]):
+            r = TestClient(imagehub.app).get("/api/cluster/status")
+        self.assertEqual(r.status_code, 200, r.text)
+        d = r.json()
+        status_leases = {l["lease_id"]: l
+                         for l in d["servers"]["srv-a"]["leases"]}
+        self.assertEqual(status_leases["lease-default"]["group_id"],
+                         "default")
+        self.assertEqual(status_leases["lease-grouped"]["group_id"],
+                         "gpu-vid-1")
+        status_waiting = {w["domain"]: w
+                          for w in d["servers"]["srv-a"]["waiting"]}
+        self.assertEqual(status_waiting["TTS"]["group_id"], "gpu-tts-1")
+        self.assertEqual(status_waiting["ASR"]["group_id"], "default")
+        # 只读观测不得改写内存租约/waiter
+        self.assertEqual(default_lease["gpus"], {0})
+        self.assertEqual(grouped["gpus"], {1})
+
     def test_snapshot_is_read_only_no_control_or_settings_write(self):
         self._set_servers(self._server(
             "srv-a",
@@ -623,7 +671,7 @@ import types  # noqa: E402
 
 import queue_sched  # noqa: E402
 
-P0A_BASELINE = json.loads(r"""{"forward":[["no_domain",[null,null,""]],["no_targets",[null,null,""]],["no_server",["ERR","no_server","srv-a"]],["img_ok",["http://10.0.0.10:5578/agent/proxy/5569","tok","srv-a"]],["vid_ok",["http://10.0.0.10:5578/agent/proxy/5569","tok","srv-a"]],["tts_ok",["http://10.0.0.10:5578/agent/proxy/5569","tok","srv-a"]],["drain",["ERR","server_draining","srv-a"]],["domain_disabled",["ERR","domain_disabled","srv-a"]],["no_address",["ERR","no_address","srv-a"]],["disabled_server",["ERR","no_server","srv-a"]],["no_token",["ERR","no_agent_token","srv-a"]],["url_shortcut",["https://center.example","domtok","srv-a"]]],"lease":{"admin":[["http","acquire_img",200],["body","acquire_img",{"epoch":1,"gpus":[0],"lease_id":"lease-000000000001","mem_budget_mb":0,"workers":1}],["http","acquire_img_reuse",200],["body","acquire_img_reuse",{"epoch":1,"gpus":[0],"lease_id":"lease-000000000001","mem_budget_mb":0,"workers":1}],["http","acquire_img_expand",200],["body","acquire_img_expand",{"epoch":1,"gpus":[0,1],"lease_id":"lease-000000000001","mem_budget_mb":64,"workers":2}],["http","renew_img",200],["body","renew_img",{"ok":true}],["http","acquire_vid_conflict",504],["body","acquire_vid_conflict",{"detail":"等待 GPU 租约超时"}],["http","acquire_vid_other_card",200],["body","acquire_vid_other_card",{"epoch":2,"gpus":[2],"lease_id":"lease-000000000003","mem_budget_mb":0,"workers":1}],["http","release_img",200],["body","release_img",{"ok":true}],["http","release_img_again",404],["body","release_img_again",{"detail":"租约不存在或已释放"}],["http","renew_vid",200],["body","renew_vid",{"ok":true}],["http","release_vid",200],["body","release_vid",{"ok":true}],["http","renew_released",404],["body","renew_released",{"detail":"租约不存在或已释放"}],["writes",[["write","lease-000000000001","active",[0],1,0,1],["write","lease-000000000001","active",[0,1],2,64,1],["write","lease-000000000001","active",[0,1],2,64,1],["write","lease-000000000003","active",[2],1,0,2],["write","lease-000000000001","released",[0,1],2,64,1],["write","lease-000000000003","active",[2],1,0,2],["write","lease-000000000003","released",[2],1,0,2]]]],"node":[["http","node_acquire",200],["body","node_acquire",{"epoch":1,"gpus":[0],"lease_id":"lease-000000000001","server_id":"srv-a","workers":1}],["http","node_renew",200],["body","node_renew",{"ok":true}],["http","node_renew_bad_epoch",409],["body","node_renew_bad_epoch",{"detail":"epoch 不匹配"}],["http","node_release",200],["body","node_release",{"ok":true}],["http","node_release_again",404],["body","node_release_again",{"detail":"租约不存在或已释放"}],["writes",[["write","lease-000000000001","active",[0],1,0,1],["write","lease-000000000001","active",[0],1,0,1],["write","lease-000000000001","released",[0],1,0,1]]]]},"model":{"comfy":[["stop","qwen"],["stop","zimage"],["stop","moss"],["stop","edit"],["stop","h3"],["stop","h3t"],["stop","h3v"],["stop","h3v2"],["stop","h3ray"],["stop","k6"],["stop","k6b"],["stop","k6c"],["stop","k6d"],["save_state",null],["ensure_comfy"],["comfy_post","/free",{"free_memory":true,"unload_models":true}],["sleep",3],["apply_devices","qwen"],["submit_wait"],["result",{"duration":1.0,"image":"out.png","model":"qwen","seed":1,"size":"64x64","status":"ok"},"qwen"],["stop","qwen"],["stop","zimage"],["stop","moss"],["stop","edit"],["stop","h3"],["stop","h3t"],["stop","h3v"],["stop","h3v2"],["stop","h3ray"],["stop","k6"],["stop","k6b"],["stop","k6c"],["stop","k6d"],["save_state",null],["ensure_comfy"],["apply_devices","qwen"],["submit_wait"],["result",{"duration":1.0,"image":"out.png","model":"qwen","seed":1,"size":"64x64","status":"ok"},"qwen"],["stop","qwen"],["stop","zimage"],["stop","moss"],["stop","edit"],["stop","h3"],["stop","h3t"],["stop","h3v"],["stop","h3v2"],["stop","h3ray"],["stop","k6"],["stop","k6b"],["stop","k6c"],["stop","k6d"],["save_state",null],["ensure_comfy"],["comfy_post","/free",{"free_memory":true,"unload_models":true}],["sleep",3],["apply_devices","zimage"],["submit_wait"],["result",{"duration":1.0,"image":"out.png","model":"zimage","seed":2,"size":"64x64","status":"ok"},"zimage"]],"direct":[["config_refresh"],["asr_release"],["stop","zimage"],["stop","moss"],["stop","edit"],["stop","h3"],["stop","h3t"],["stop","h3v"],["stop","h3v2"],["stop","h3ray"],["stop","k6"],["stop","k6b"],["stop","k6c"],["stop","k6d"],["start","qwen"],["save_state","qwen"],["state","qwen",1],["config_refresh"],["asr_release"],["state","qwen",2],["state","qwen",1],["state","qwen",0],["config_refresh"],["asr_release"],["stop","qwen"],["stop","moss"],["stop","edit"],["stop","h3"],["stop","h3t"],["stop","h3v"],["stop","h3v2"],["stop","h3ray"],["stop","k6"],["stop","k6b"],["stop","k6c"],["stop","k6d"],["start","zimage"],["save_state","zimage"],["state","zimage",1],["state","zimage",0]]},"queue":[{"admitted":["a0","a1","b1","b2","c1"],"events":[["submit","a0","A","waiting",0],["d1","dispatch",true,"A",0,0,{"A":[1,0]}],["submit","a1","A","waiting",0],["submit","b1","B","waiting",0],["submit","b2","B","waiting",1],["submit","c1","C","waiting",0],["d2","dispatch",false,"A",4,0,{"A":[1,1],"B":[0,2],"C":[0,1]}],["release","a0","released"],["d3","dispatch",true,"A",3,0,{"A":[1,0],"B":[0,2],"C":[0,1]}],["release","a1","released"],["d4","dispatch",true,"B",2,0,{"A":[0,0],"B":[1,1],"C":[0,1]}],["release","b1","released"],["d5","dispatch",true,"B",1,0,{"A":[0,0],"B":[1,0],"C":[0,1]}],["release","b2","released"],["d6","dispatch",true,"C",0,0,{"A":[0,0],"B":[0,0],"C":[1,0]}],["release","c1","released"],["d7","dispatch",false,"A",0,0,{"A":[0,0],"B":[0,0],"C":[0,0]}]],"name":"q1"},{"admitted":["c1","c2","c3","b1","b2"],"events":[["submit","b1","B","waiting",0],["submit","b2","B","waiting",1],["submit","c1","C","waiting",0],["submit","c2","C","waiting",1],["submit","c3","C","waiting",2],["d1","dispatch",true,"C",4,0,{"B":[0,2],"C":[1,2]}],["d2","dispatch",false,"C",4,0,{"B":[0,2],"C":[1,2]}],["release","c1","released"],["d3","dispatch",true,"C",3,0,{"B":[0,2],"C":[1,1]}],["release","c2","released"],["d4","dispatch",true,"C",2,0,{"B":[0,2],"C":[1,0]}],["release","c3","released"],["d5","dispatch",true,"B",1,0,{"B":[1,1],"C":[0,0]}],["release","b1","released"],["d6","dispatch",true,"B",0,0,{"B":[1,0],"C":[0,0]}],["release","b2","released"],["d7","dispatch",false,null,0,0,{"B":[0,0],"C":[0,0]}]],"name":"q2"},{"admitted":["a1","b1"],"events":[["submit","b1","B","waiting",0],["d1","dispatch",false,"A",1,5000,{"B":[0,1]}],["clock",4.0],["d2","dispatch",false,"A",1,1000,{"B":[0,1]}],["submit","a1","A","waiting",0],["d3","dispatch",true,"A",1,0,{"A":[1,0],"B":[0,1]}],["release","a1","released"],["d4","dispatch",false,"A",1,5000,{"A":[0,0],"B":[0,1]}],["clock",8.0],["d5","dispatch",false,"A",1,1000,{"A":[0,0],"B":[0,1]}],["clock",9.0],["d6","dispatch",true,"B",0,0,{"A":[0,0],"B":[1,0]}]],"name":"q3"}]}""")
+P0A_BASELINE = json.loads(r"""{"forward":[["no_domain",[null,null,""]],["no_targets",[null,null,""]],["no_server",["ERR","no_server","srv-a"]],["img_ok",["http://10.0.0.10:5578/agent/proxy/5569","tok","srv-a"]],["vid_ok",["http://10.0.0.10:5578/agent/proxy/5569","tok","srv-a"]],["tts_ok",["http://10.0.0.10:5578/agent/proxy/5569","tok","srv-a"]],["drain",["ERR","server_draining","srv-a"]],["domain_disabled",["ERR","domain_disabled","srv-a"]],["no_address",["ERR","no_address","srv-a"]],["disabled_server",["ERR","no_server","srv-a"]],["no_token",["ERR","no_agent_token","srv-a"]],["url_shortcut",["https://center.example","domtok","srv-a"]]],"lease":{"admin":[["http","acquire_img",200],["body","acquire_img",{"epoch":1,"gpus":[0],"group_id":"default","lease_id":"lease-000000000001","mem_budget_mb":0,"workers":1}],["http","acquire_img_reuse",200],["body","acquire_img_reuse",{"epoch":1,"gpus":[0],"group_id":"default","lease_id":"lease-000000000001","mem_budget_mb":0,"workers":1}],["http","acquire_img_shape_mismatch",400],["body","acquire_img_shape_mismatch",{"detail":"同组已有租约但形状不一致"}],["http","acquire_img_group2",200],["body","acquire_img_group2",{"epoch":2,"gpus":[1],"group_id":"img-g2","lease_id":"lease-000000000002","mem_budget_mb":0,"workers":1}],["http","renew_img",200],["body","renew_img",{"ok":true}],["http","acquire_vid_conflict",504],["body","acquire_vid_conflict",{"detail":"等待 GPU 租约超时"}],["http","acquire_vid_other_card",200],["body","acquire_vid_other_card",{"epoch":3,"gpus":[2],"group_id":"default","lease_id":"lease-000000000004","mem_budget_mb":0,"workers":1}],["http","release_img",200],["body","release_img",{"ok":true}],["http","release_img_again",404],["body","release_img_again",{"detail":"租约不存在或已释放"}],["http","renew_vid",200],["body","renew_vid",{"ok":true}],["http","release_vid",200],["body","release_vid",{"ok":true}],["http","renew_released",404],["body","renew_released",{"detail":"租约不存在或已释放"}],["writes",[["write","lease-000000000001","active",[0],1,0,1],["write","lease-000000000002","active",[1],1,0,2],["write","lease-000000000001","active",[0],1,0,1],["write","lease-000000000004","active",[2],1,0,3],["write","lease-000000000001","released",[0],1,0,1],["write","lease-000000000004","active",[2],1,0,3],["write","lease-000000000004","released",[2],1,0,3]]]],"node":[["http","node_acquire",200],["body","node_acquire",{"epoch":1,"gpus":[0],"group_id":"default","lease_id":"lease-000000000001","server_id":"srv-a","workers":1}],["http","node_renew",200],["body","node_renew",{"ok":true}],["http","node_renew_bad_epoch",409],["body","node_renew_bad_epoch",{"detail":"epoch 不匹配"}],["http","node_release",200],["body","node_release",{"ok":true}],["http","node_release_again",404],["body","node_release_again",{"detail":"租约不存在或已释放"}],["writes",[["write","lease-000000000001","active",[0],1,0,1],["write","lease-000000000001","active",[0],1,0,1],["write","lease-000000000001","released",[0],1,0,1]]]]},"model":{"comfy":[["stop","qwen"],["stop","zimage"],["stop","moss"],["stop","edit"],["stop","h3"],["stop","h3t"],["stop","h3v"],["stop","h3v2"],["stop","h3ray"],["stop","k6"],["stop","k6b"],["stop","k6c"],["stop","k6d"],["save_state",null],["ensure_comfy"],["comfy_post","/free",{"free_memory":true,"unload_models":true}],["sleep",3],["apply_devices","qwen"],["submit_wait"],["result",{"duration":1.0,"image":"out.png","model":"qwen","seed":1,"size":"64x64","status":"ok"},"qwen"],["stop","qwen"],["stop","zimage"],["stop","moss"],["stop","edit"],["stop","h3"],["stop","h3t"],["stop","h3v"],["stop","h3v2"],["stop","h3ray"],["stop","k6"],["stop","k6b"],["stop","k6c"],["stop","k6d"],["save_state",null],["ensure_comfy"],["apply_devices","qwen"],["submit_wait"],["result",{"duration":1.0,"image":"out.png","model":"qwen","seed":1,"size":"64x64","status":"ok"},"qwen"],["stop","qwen"],["stop","zimage"],["stop","moss"],["stop","edit"],["stop","h3"],["stop","h3t"],["stop","h3v"],["stop","h3v2"],["stop","h3ray"],["stop","k6"],["stop","k6b"],["stop","k6c"],["stop","k6d"],["save_state",null],["ensure_comfy"],["comfy_post","/free",{"free_memory":true,"unload_models":true}],["sleep",3],["apply_devices","zimage"],["submit_wait"],["result",{"duration":1.0,"image":"out.png","model":"zimage","seed":2,"size":"64x64","status":"ok"},"zimage"]],"direct":[["config_refresh"],["asr_release"],["stop","zimage"],["stop","moss"],["stop","edit"],["stop","h3"],["stop","h3t"],["stop","h3v"],["stop","h3v2"],["stop","h3ray"],["stop","k6"],["stop","k6b"],["stop","k6c"],["stop","k6d"],["start","qwen"],["save_state","qwen"],["state","qwen",1],["config_refresh"],["asr_release"],["state","qwen",2],["state","qwen",1],["state","qwen",0],["config_refresh"],["asr_release"],["stop","qwen"],["stop","moss"],["stop","edit"],["stop","h3"],["stop","h3t"],["stop","h3v"],["stop","h3v2"],["stop","h3ray"],["stop","k6"],["stop","k6b"],["stop","k6c"],["stop","k6d"],["start","zimage"],["save_state","zimage"],["state","zimage",1],["state","zimage",0]]},"queue":[{"admitted":["a0","a1","b1","b2","c1"],"events":[["submit","a0","A","waiting",0],["d1","dispatch",true,"A",0,0,{"A":[1,0]}],["submit","a1","A","waiting",0],["submit","b1","B","waiting",0],["submit","b2","B","waiting",1],["submit","c1","C","waiting",0],["d2","dispatch",false,"A",4,0,{"A":[1,1],"B":[0,2],"C":[0,1]}],["release","a0","released"],["d3","dispatch",true,"A",3,0,{"A":[1,0],"B":[0,2],"C":[0,1]}],["release","a1","released"],["d4","dispatch",true,"B",2,0,{"A":[0,0],"B":[1,1],"C":[0,1]}],["release","b1","released"],["d5","dispatch",true,"B",1,0,{"A":[0,0],"B":[1,0],"C":[0,1]}],["release","b2","released"],["d6","dispatch",true,"C",0,0,{"A":[0,0],"B":[0,0],"C":[1,0]}],["release","c1","released"],["d7","dispatch",false,"A",0,0,{"A":[0,0],"B":[0,0],"C":[0,0]}]],"name":"q1"},{"admitted":["c1","c2","c3","b1","b2"],"events":[["submit","b1","B","waiting",0],["submit","b2","B","waiting",1],["submit","c1","C","waiting",0],["submit","c2","C","waiting",1],["submit","c3","C","waiting",2],["d1","dispatch",true,"C",4,0,{"B":[0,2],"C":[1,2]}],["d2","dispatch",false,"C",4,0,{"B":[0,2],"C":[1,2]}],["release","c1","released"],["d3","dispatch",true,"C",3,0,{"B":[0,2],"C":[1,1]}],["release","c2","released"],["d4","dispatch",true,"C",2,0,{"B":[0,2],"C":[1,0]}],["release","c3","released"],["d5","dispatch",true,"B",1,0,{"B":[1,1],"C":[0,0]}],["release","b1","released"],["d6","dispatch",true,"B",0,0,{"B":[1,0],"C":[0,0]}],["release","b2","released"],["d7","dispatch",false,null,0,0,{"B":[0,0],"C":[0,0]}]],"name":"q2"},{"admitted":["a1","b1"],"events":[["submit","b1","B","waiting",0],["d1","dispatch",false,"A",1,5000,{"B":[0,1]}],["clock",4.0],["d2","dispatch",false,"A",1,1000,{"B":[0,1]}],["submit","a1","A","waiting",0],["d3","dispatch",true,"A",1,0,{"A":[1,0],"B":[0,1]}],["release","a1","released"],["d4","dispatch",false,"A",1,5000,{"A":[0,0],"B":[0,1]}],["clock",8.0],["d5","dispatch",false,"A",1,1000,{"A":[0,0],"B":[0,1]}],["clock",9.0],["d6","dispatch",true,"B",0,0,{"A":[0,0],"B":[1,0]}]],"name":"q3"}]}""")
 
 
 class P0aBehaviorBaselineTests(_TempDBTestCase):
@@ -759,7 +807,7 @@ class P0aBehaviorBaselineTests(_TempDBTestCase):
                 if isinstance(data, dict) and "lease_id" in data:
                     events.append(["body", label, {
                         k: data.get(k) for k in
-                        ("lease_id", "epoch", "gpus", "workers",
+                        ("lease_id", "epoch", "group_id", "gpus", "workers",
                          "mem_budget_mb")}])
                 elif isinstance(data, dict) and "expires_at" in data:
                     events.append(["body", label, {"ok": data.get("ok")}])
@@ -775,17 +823,22 @@ class P0aBehaviorBaselineTests(_TempDBTestCase):
             post("acquire_img_reuse", "/api/cluster/acquire", {
                 "server_id": "srv-a", "domain": "IMG", "gpus": [0],
                 "workers": 1, "ttl_s": 300, "wait_s": 0})
-            post("acquire_img_expand", "/api/cluster/acquire", {
+            # 0.39.82：同组不可变，形状变化必须原子 400，不再自动扩容。
+            post("acquire_img_shape_mismatch", "/api/cluster/acquire", {
                 "server_id": "srv-a", "domain": "IMG", "gpus": [0, 1],
                 "workers": 2, "mem_budget_mb": 64, "ttl_s": 300,
-                "wait_s": 0})
+                "wait_s": 0}, expect=400)
+            post("acquire_img_group2", "/api/cluster/acquire", {
+                "server_id": "srv-a", "domain": "IMG", "gpus": [1],
+                "workers": 1, "ttl_s": 300, "wait_s": 0,
+                "group_id": "img-g2"})
             post("renew_img", "/api/cluster/renew", {
                 "lease_id": l1["lease_id"], "domain": "IMG",
                 "epoch": l1["epoch"], "ttl_s": 600})
             # wait_s=-1：admin 入口用 `wait_s or 30`，0 会退回 30s；
             # -1 使其立即走 _cluster_acquire 的 timeout 分支，保持基线事件不变。
             post("acquire_vid_conflict", "/api/cluster/acquire", {
-                "server_id": "srv-a", "domain": "VID", "gpus": [1],
+                "server_id": "srv-a", "domain": "VID", "gpus": [0],
                 "workers": 1, "ttl_s": 300, "wait_s": -1}, expect=504)
             l2 = post("acquire_vid_other_card", "/api/cluster/acquire", {
                 "server_id": "srv-a", "domain": "VID", "gpus": [2],
@@ -845,7 +898,8 @@ class P0aBehaviorBaselineTests(_TempDBTestCase):
                 if isinstance(data, dict) and "lease_id" in data:
                     events2.append(["body", label, {
                         k: data.get(k) for k in
-                        ("lease_id", "epoch", "server_id", "gpus", "workers")}])
+                        ("lease_id", "epoch", "server_id", "group_id",
+                         "gpus", "workers")}])
                 elif isinstance(data, dict) and "expires_at" in data:
                     events2.append(["body", label, {"ok": data.get("ok")}])
                 elif isinstance(data, dict):
