@@ -49,13 +49,15 @@
 - `_cluster_cfg_cache_save(snapshot=None)` 在未传 snapshot 时复用已保存快照；所有 pending/error 清理都回写 0600 缓存。
 - `start_service()` 在启动前记录 revision；就绪后仅清除同服务域且同 revision 的 pending。
 
-- [ ] 写 RED：IMG 与 VID 分别标记/清除；迟到旧 revision 启动不得清新 revision；ASR 写入后不再永久 pending。
-- [ ] 写 RED：TTS 409→缓存保存→重新 `_cluster_cfg_cache_load()` 后同 revision 仍重试；成功后清 retry/last_error；网络错误后成功取得 unchanged 快照会清旧网络错误。
-- [ ] 写 RED：`.pullprev` 复制失败必须在任何设置写入前抛错；现有内存/文件均不变。
-- [ ] 实现 pending 域/revision 与缓存字段恢复；ASR 的“下次请求生效”不写入 pending_restart。ComfyUI/直连的就绪路径不得互相清域。
-- [ ] 将 `.pullprev` 复制移入 `_SETTINGS_LOCK` 且失败中止；后台 refresh 不再用 `force=True` 绕过 401 退避。
-- [ ] 运行 `python -m pytest tests/test_cluster_config_node.py -q`，所有新增与既有测试通过。
-- [ ] 独立审查后提交 Task 2。
+- [x] 写 RED：IMG 与 VID 分别标记/清除；迟到旧 revision 启动不得清新 revision；ASR 写入后不再永久 pending。
+- [x] 写 RED：TTS 409→缓存保存→重新 `_cluster_cfg_cache_load()` 后同 revision 仍重试；成功后清 retry/last_error；网络错误后成功取得 unchanged 快照会清旧网络错误。
+- [x] 写 RED：`.pullprev` 复制失败必须在任何设置写入前抛错；现有内存/文件均不变。
+- [x] 实现 pending 域/revision 与缓存字段恢复；ASR 的“下次请求生效”不写入 pending_restart。ComfyUI/直连的就绪路径不得互相清域。
+- [x] 将 `.pullprev` 复制移入 `_SETTINGS_LOCK` 且失败中止；后台 refresh 不再用 `force=True` 绕过 401 退避。
+- [x] 运行 `python -m pytest tests/test_cluster_config_node.py -q`，所有新增与既有测试通过。最终 35 passed，主会话复验相同。
+- [x] 独立审查后提交 Task 2。审查曾发现跨域/epoch、ComfyUI 复用、TTS 重启假成功、父子参数与健康复用问题，均 RED→GREEN；最终明确 Approved。
+
+审查过程（均已关闭）：启动就绪绑定域级 `(epoch,pending_revision)`，不使用全局 revision；ComfyUI 健康复用确认同域同代次；TTS 重启重试对 adopted 与旧端口真实对账，不因 specs 相等清错。父子参数与 k6/非 k6 健康复用也已补 RED→GREEN，最终 reviewer Approved。
 
 ### Task 3: 抽屉保留卡、缓存时效与错误回报
 

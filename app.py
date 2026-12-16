@@ -242,7 +242,7 @@ TTS_MODELS = {
     "clone": os.environ.get("IMAGEHUB_TTS_CLONE", "/opt/models/Qwen3-TTS/Base"),
 }
 _tts = {"proc": None, "state": "stopped", "error": None, "active": 0,
-        "pending": 0, "workers": {}}
+        "pending": 0, "workers": {}, "adopted_ports": []}
 _tts_lock = threading.RLock()
 _tts_rr = {"i": 0}
 _tts_rr_lock = threading.Lock()
@@ -838,6 +838,7 @@ def _rebuild_tts_workers():
             w["port"]: {"proc": None, "state": "stopped", "error": None}
             for w in TTS_WORKERS
         }
+        _tts["adopted_ports"] = []
 
 
 _rebuild_tts_workers()
@@ -2115,6 +2116,18 @@ def _tts_worker(port):
         port, {"proc": None, "pid": None, "state": "stopped", "error": None})
 
 
+def _tts_all_worker_specs():
+    """当前 specs 与全量扫描发现的旧端口并集，停止/确认不得漏掉。"""
+    by_port = {int(w["port"]): w for w in TTS_WORKERS}
+    for port in _tts.get("adopted_ports") or []:
+        try:
+            port = int(port)
+        except (TypeError, ValueError):
+            continue
+        by_port.setdefault(port, {"port": port})
+    return [by_port[port] for port in sorted(by_port)]
+
+
 def _proc_state_starttime(pid):
     pid = int(pid)
     if pid <= 0:
@@ -2142,6 +2155,27 @@ def _read_proc_argv(pid):
     with open(f"/proc/{int(pid)}/cmdline", "rb") as f:
         return [x.decode("utf-8", "ignore")
                 for x in f.read().split(b"\0") if x]
+
+
+def _tts_cmdline_port(argv):
+    """从完整命令行提取 TTS worker 端口，用于发现已不在新 specs 的进程。"""
+    if "tts_service.app" not in " ".join(argv):
+        return None
+    for i, arg in enumerate(argv):
+        value = None
+        if arg == "--port" and i + 1 < len(argv):
+            value = argv[i + 1]
+        elif arg.startswith("--port="):
+            value = arg.split("=", 1)[1]
+        if value is None:
+            continue
+        try:
+            port = int(value)
+        except (TypeError, ValueError):
+            continue
+        if 1 <= port <= 65535:
+            return port
+    return None
 
 
 def _tts_cmdline_matches(argv, port):
@@ -2211,6 +2245,35 @@ def _tts_scan_worker_pids(port):
         if _tts_cmdline_matches(argv, port):
             pids.append(int(name))
     return pids
+
+
+def _tts_scan_all_worker_pids():
+    """一次扫描全部 tts_service.app，返回 {port: [pid]}；扫描未知则失败关闭。"""
+    try:
+        names = os.listdir("/proc")
+    except OSError:
+        return None
+    found = {}
+    for name in names:
+        if not name.isdigit() or int(name) == os.getpid():
+            continue
+        try:
+            argv = _read_proc_argv(int(name))
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except OSError:
+            try:
+                if os.stat(f"/proc/{int(name)}").st_uid != os.getuid():
+                    continue
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            except OSError:
+                return None
+            return None
+        port = _tts_cmdline_port(argv)
+        if port is not None:
+            found.setdefault(port, []).append(int(name))
+    return found
 
 
 def _tts_adopted_record_exited(record):
@@ -2617,12 +2680,13 @@ def _tts_start(timeout=300):
 def _tts_stop(timeout=60, reset_error=True):
     """停止所有 TTS worker；未经进程与端口复核不得丢弃身份或报告 stopped。"""
     with _tts_lock:
+        workers = _tts_all_worker_specs()
         procs = []
         adopted = []
         legacy_adopted = []
         proc_pids = set()
         adopted_pids = set()
-        for w in TTS_WORKERS:
+        for w in workers:
             st = _tts_worker(w["port"])
             proc = st.get("proc")
             st["state"] = "stopping"
@@ -2691,7 +2755,7 @@ def _tts_stop(timeout=60, reset_error=True):
                 safe_kill(pid, signal.SIGKILL,
                           expect_substr="tts_service.app",
                           expect_uid=os.getuid())
-        for w in TTS_WORKERS:
+        for w in workers:
             try:
                 pid = _pid_on_port_strict(w["port"])
             except Exception as e:
@@ -2731,7 +2795,7 @@ def _tts_stop(timeout=60, reset_error=True):
                               expect_substr="tts_service.app",
                               expect_uid=os.getuid())
         all_stopped = True
-        for w in TTS_WORKERS:
+        for w in workers:
             st = _tts_worker(w["port"])
             if _tts_worker_release_confirmed(w["port"], st):
                 _tts_close_adopted(st.get("adopted") or [])
@@ -2747,6 +2811,8 @@ def _tts_stop(timeout=60, reset_error=True):
         _tts["proc"] = (None if all_stopped or not TTS_WORKERS else
                         _tts_worker(TTS_WORKERS[0]["port"]).get("proc"))
         _tts["state"] = "stopped" if all_stopped else "stopping"
+        if all_stopped:
+            _tts["adopted_ports"] = []
         if reset_error and all_stopped:
             _tts["error"] = None
         elif not all_stopped:
@@ -2767,17 +2833,20 @@ def _tts_config_busy():
     return False
 
 
-def _apply_tts_worker_specs(specs):
-    """应用新的 TTS GPU/worker 配置；旧 worker 先停，空闲时自动释放。"""
-    if specs == TTS_WORKERS:
+def _apply_tts_worker_specs(specs, force=False):
+    """应用新的 TTS GPU/worker 配置；重试时强制对实际进程与旧端口对账。"""
+    if specs == TTS_WORKERS and not force:
         return False
     if _tts_config_busy():
         raise HTTPException(409, "TTS 正在加载/生成，请先释放 TTS 再修改 GPU 配置")
-    if (_tts.get("state") != "stopped" or any(
+    if force and _tts_adopt() is False:
+        raise HTTPException(409, "TTS worker 进程扫描未知，保留重试")
+    workers = _tts_all_worker_specs()
+    if (force or _tts.get("state") != "stopped" or any(
             _tts_worker(w["port"]).get("proc")
             or _tts_worker(w["port"]).get("pid")
             or _tts_worker(w["port"]).get("adopted")
-            for w in TTS_WORKERS)):
+            for w in workers)):
         _tts_stop()
         if not _tts_local_workers_stopped():
             raise HTTPException(409, "TTS worker 停止未确认，保留原 GPU 配置")
@@ -2790,6 +2859,7 @@ def _apply_tts_worker_specs(specs):
         }
         _tts["proc"] = None
         _tts["state"] = "stopped"
+        _tts["adopted_ports"] = []
         _tts["active"] = 0
         _tts["pending"] = 0
         _tts["error"] = None
@@ -2798,8 +2868,19 @@ def _apply_tts_worker_specs(specs):
 
 
 def _tts_adopt():
-    """接管全部匹配 worker；pidfd、cmdline、UID、starttime 均需核验。"""
-    for w in TTS_WORKERS:
+    """接管全部匹配 worker（含旧端口）；pidfd、cmdline、UID、starttime 均需核验。"""
+    discovered = _tts_scan_all_worker_pids()
+    workers = list(TTS_WORKERS)
+    known_ports = {int(w["port"]) for w in workers}
+    extra_ports = []
+    for port in sorted(discovered or {}):
+        if port not in known_ports:
+            workers.append({"port": port})
+            known_ports.add(port)
+            extra_ports.append(port)
+    if discovered is not None:
+        _tts["adopted_ports"] = extra_ports
+    for w in workers:
         port = w["port"]
         health = _tts_json("/health", timeout=2, port=port)
         st = _tts_worker(port)
@@ -2866,6 +2947,7 @@ def _tts_adopt():
     elif all(s == "stopped" for s in states):
         _tts["state"] = "stopped"
         _tts["error"] = None
+    return discovered is not None
 
 
 def _wav_duration_bytes(data):
@@ -3360,6 +3442,11 @@ def start_service(svc_key, timeout=600):
     svc = SERVICES[svc_key]
     if svc.get("pending") or not (svc.get("app") or svc.get("cmd")):
         raise RuntimeError(f"服务 {svc_key} 尚未接入")
+    start_domain = _cluster_cfg_service_domain(svc_key)
+    with _CLUSTER_CFG_LOCK:
+        start_epoch = str(_CLUSTER_CFG.get("epoch") or "")
+        start_revision = (_CLUSTER_CFG.get("pending_revisions") or {}).get(
+            start_domain)
     if svc_alive(svc_key):
         if str(svc_key).startswith("k6"):
             # 只复用能同时通过回环与令牌 HMAC 校验的实例
@@ -3367,6 +3454,8 @@ def start_service(svc_key, timeout=600):
                     and _k6_proc_ok(svc_key, svc["port"])
                     and _k6_health_ok(svc["port"])):
                 _svc_health_set(svc_key, True)
+                _cluster_cfg_mark_ready(
+                    start_domain, start_epoch, start_revision)
                 return True
             logger.warning("k6 实例无法验证来源/令牌，停止后重启")
             stop_service(svc_key)
@@ -3374,6 +3463,7 @@ def start_service(svc_key, timeout=600):
                 raise RuntimeError("k6 旧实例仍在监听，无法安全停止")
         else:
             _svc_health_set(svc_key, True)
+            _cluster_cfg_mark_ready(start_domain, start_epoch, start_revision)
             return True
     env = os.environ.copy()
     env.update({k: str(v) for k, v in svc.get("env", {}).items()})
@@ -3471,11 +3561,7 @@ def start_service(svc_key, timeout=600):
         if svc_alive(svc_key):
             _k6_verify_or_stop(svc_key, svc["port"])
             _svc_health_set(svc_key, True)
-            with _CLUSTER_CFG_LOCK:
-                pr = _CLUSTER_CFG.get("pending_restart") or []
-                if "IMG/VID" in pr:
-                    _CLUSTER_CFG["pending_restart"] = [
-                        x for x in pr if x != "IMG/VID"]
+            _cluster_cfg_mark_ready(start_domain, start_epoch, start_revision)
             logger.info(f"服务 {svc_key} 就绪（{time.time()-t0:.0f}s）")
             return True
         if p.poll() is not None:
@@ -3487,6 +3573,8 @@ def start_service(svc_key, timeout=600):
                     if svc_alive(svc_key):
                         _k6_verify_or_stop(svc_key, svc["port"])
                         _svc_health_set(svc_key, True)
+                        _cluster_cfg_mark_ready(
+                            start_domain, start_epoch, start_revision)
                         logger.info(f"服务 {svc_key} 就绪（父进程已退出，端口可用）")
                         return True
             _svc_health_set(svc_key, False)
@@ -3654,6 +3742,9 @@ def _comfy_sync_gpus():
 
 def ensure_comfy(timeout=240):
     """确保 ComfyUI 在运行；未运行时通过 systemd 拉起（ImageHub 统一管理图像服务）"""
+    with _CLUSTER_CFG_LOCK:
+        start_epoch = str(_CLUSTER_CFG.get("epoch") or "")
+        start_revision = (_CLUSTER_CFG.get("pending_revisions") or {}).get("IMG")
     changed = _comfy_sync_gpus()
     if _comfy_alive():
         if changed:                       # GPU 集合变了：重启让它按新设置加载
@@ -3666,6 +3757,7 @@ def ensure_comfy(timeout=240):
             _comfy_state["model"] = None  # 重启后底座模型状态清零
             _comfy_state["confirmed_model"] = None
         else:
+            _cluster_cfg_mark_ready("IMG", start_epoch, start_revision)
             return True
     _comfy_state["confirmed_model"] = None
     logger.info("ComfyUI 未运行，正在启动 comfyui-h3.service ...")
@@ -3679,6 +3771,7 @@ def ensure_comfy(timeout=240):
     while time.time() - t0 < timeout:
         time.sleep(2)
         if _comfy_alive():
+            _cluster_cfg_mark_ready("IMG", start_epoch, start_revision)
             logger.info(f"ComfyUI 已就绪（{time.time()-t0:.0f}s）")
             return True
     logger.error("ComfyUI 启动超时")
@@ -11320,7 +11413,8 @@ CLUSTER_CONFIG_CACHE = os.path.join(RUN_DIR, "cluster-config.json")
 
 _CLUSTER_CFG = {"epoch": "", "revision": 0, "applied_at": 0.0,
                 "last_try": 0.0, "last_error": "", "pending_restart": [],
-                "retry_pending": False, "loaded": False}
+                "pending_revisions": {}, "retry_pending": False,
+                "snapshot": None, "loaded": False}
 _CLUSTER_CFG_LOCK = threading.RLock()
 
 
@@ -11330,12 +11424,37 @@ def _cluster_cfg_cache_load():
             d = json.load(f)
         ap = d.get("applied") if isinstance(d, dict) else None
         if isinstance(ap, dict):
+            rev = int(ap.get("revision") or 0)
+            pending = []
+            for item in ap.get("pending_restart") or []:
+                domains = ("IMG", "VID") if item == "IMG/VID" else (str(item),)
+                for dom in domains:
+                    # ASR 由网关在下次请求重读，不需要永久待重启标记。
+                    if dom != "ASR" and dom and dom not in pending:
+                        pending.append(dom)
+            pending_revisions = {}
+            raw_revisions = ap.get("pending_revisions")
+            if isinstance(raw_revisions, dict):
+                for dom in pending:
+                    try:
+                        pending_revisions[dom] = int(raw_revisions.get(dom))
+                    except (TypeError, ValueError):
+                        pass
+            for dom in pending:
+                if pending_revisions.get(dom) is None:
+                    pending_revisions[dom] = rev
             with _CLUSTER_CFG_LOCK:
                 _CLUSTER_CFG["epoch"] = str(ap.get("epoch") or "")
-                _CLUSTER_CFG["revision"] = int(ap.get("revision") or 0)
+                _CLUSTER_CFG["revision"] = rev
                 _CLUSTER_CFG["applied_at"] = float(ap.get("applied_at") or 0)
-                _CLUSTER_CFG["pending_restart"] = list(
-                    ap.get("pending_restart") or [])
+                _CLUSTER_CFG["pending_restart"] = pending
+                _CLUSTER_CFG["pending_revisions"] = pending_revisions
+                _CLUSTER_CFG["last_error"] = str(ap.get("last_error") or "")[:200]
+                _CLUSTER_CFG["retry_pending"] = bool(ap.get(
+                    "retry_pending", "TTS" in pending))
+                snap = d.get("snapshot")
+                _CLUSTER_CFG["snapshot"] = (copy.deepcopy(snap)
+                                             if isinstance(snap, dict) else None)
                 _CLUSTER_CFG["loaded"] = True
     except OSError:
         pass
@@ -11343,15 +11462,26 @@ def _cluster_cfg_cache_load():
         logger.warning(f"读取 cluster-config 缓存失败：{e}")
 
 
-def _cluster_cfg_cache_save(snapshot):
+def _cluster_cfg_cache_save(snapshot=None):
     try:
         with _CLUSTER_CFG_LOCK:
+            if snapshot is not None:
+                _CLUSTER_CFG["snapshot"] = copy.deepcopy(snapshot)
+            pending = list(_CLUSTER_CFG["pending_restart"])
+            pending_revisions = {
+                dom: int((_CLUSTER_CFG.get("pending_revisions") or {}).get(dom))
+                for dom in pending
+                if (_CLUSTER_CFG.get("pending_revisions") or {}).get(dom) is not None
+            }
             data = {"applied": {
                 "epoch": _CLUSTER_CFG["epoch"],
                 "revision": _CLUSTER_CFG["revision"],
                 "applied_at": _CLUSTER_CFG["applied_at"],
-                "pending_restart": list(_CLUSTER_CFG["pending_restart"]),
-            }, "snapshot": snapshot}
+                "pending_restart": pending,
+                "pending_revisions": pending_revisions,
+                "last_error": _CLUSTER_CFG["last_error"],
+                "retry_pending": bool(_CLUSTER_CFG.get("retry_pending")),
+            }, "snapshot": copy.deepcopy(_CLUSTER_CFG.get("snapshot"))}
         tmp = (f"{CLUSTER_CONFIG_CACHE}.{os.getpid()}."
                f"{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp")
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -11362,6 +11492,31 @@ def _cluster_cfg_cache_save(snapshot):
         os.replace(tmp, CLUSTER_CONFIG_CACHE)
     except Exception as e:
         logger.warning(f"写 cluster-config 缓存失败：{e}")
+
+
+def _cluster_cfg_service_domain(svc_key):
+    if svc_key in ("h3v", "h3v2", "h3ray", "k6", "k6b", "k6c", "k6d"):
+        return "VID"
+    if svc_key in _CLUSTER_MODEL_DOMAINS["IMG"]:
+        return "IMG"
+    return None
+
+
+def _cluster_cfg_mark_ready(domain, epoch, revision):
+    """服务就绪只确认启动时的同域 epoch/revision，不能清掉新配置。"""
+    if not domain or revision is None:
+        return
+    with _CLUSTER_CFG_LOCK:
+        revisions = dict(_CLUSTER_CFG.get("pending_revisions") or {})
+        if (str(_CLUSTER_CFG.get("epoch") or "") != epoch
+                or revisions.get(domain) != revision):
+            return
+        revisions.pop(domain, None)
+        _CLUSTER_CFG["pending_revisions"] = revisions
+        _CLUSTER_CFG["pending_restart"] = [
+            item for item in (_CLUSTER_CFG.get("pending_restart") or [])
+            if item != domain]
+    _cluster_cfg_cache_save()
 
 
 def _cluster_cfg_allowed_gpus():
@@ -11489,20 +11644,23 @@ def _cluster_cfg_apply(data):
         raise ValueError("revision 非法")
     domains = data.get("domains") or {}
     with _CLUSTER_CFG_LOCK:
-        if (_CLUSTER_CFG["epoch"] == epoch
-                and rev <= _CLUSTER_CFG["revision"]
-                and not _CLUSTER_CFG.get("retry_pending")):
-            return "unchanged"
+        retry_tts = bool(_CLUSTER_CFG.get("retry_pending"))
+        unchanged = (_CLUSTER_CFG["epoch"] == epoch
+                     and rev <= _CLUSTER_CFG["revision"]
+                     and not retry_tts)
+        had_error = bool(_CLUSTER_CFG.get("last_error"))
+        if unchanged:
+            _CLUSTER_CFG["last_error"] = ""
+    if unchanged:
+        if had_error:
+            _cluster_cfg_cache_save()
+        return "unchanged"
     cleaned = _cluster_cfg_validate(domains)
     changed = []
-    pending = []
-    # pull 专用回滚点：只在真正应用前保存，避免被日常保存覆盖
-    try:
+    with _SETTINGS_LOCK:
+        # 回滚点是写入前置条件；复制失败必须保留现有内存和 settings 文件。
         if os.path.exists(SETTINGS_FILE):
             shutil.copy2(SETTINGS_FILE, SETTINGS_FILE + ".pullprev")
-    except OSError:
-        pass
-    with _SETTINGS_LOCK:
         old = {k: _settings.get(k) for k in
                ("img_models", "tts_models", "tts_gpu_workers", "asr_models",
                 "img_fallback", "tts_fallback", "asr_fallback", "api_store",
@@ -11521,7 +11679,10 @@ def _cluster_cfg_apply(data):
                         img.pop(m, None)
                     img.update(cleaned["VID"]["models"])
                 _settings["img_models"] = img
-                changed.append("IMG")
+                if "IMG" in cleaned:
+                    changed.append("IMG")
+                if "VID" in cleaned:
+                    changed.append("VID")
             if "TTS" in cleaned:
                 _settings["tts_enabled"] = bool(
                     cleaned["TTS"].get("enabled", True))
@@ -11593,20 +11754,39 @@ def _cluster_cfg_apply(data):
     if "TTS" in changed:
         try:
             _apply_tts_worker_specs(
-                _tts_worker_specs(_settings["tts_gpu_workers"]))
+                _tts_worker_specs(_settings["tts_gpu_workers"]), force=retry_tts)
         except Exception as e:
             # 忙时 409：保留 pending，下个 TTL 重试
             last_error = str(getattr(e, "detail", e))[:200]
-            pending.append("TTS")
-    if "IMG" in changed:
-        pending.append("IMG/VID")
-    if "ASR" in changed:
-        pending.append("ASR")
     with _CLUSTER_CFG_LOCK:
+        pending = []
+        for item in _CLUSTER_CFG.get("pending_restart") or []:
+            domains = ("IMG", "VID") if item == "IMG/VID" else (str(item),)
+            for dom in domains:
+                if dom != "ASR" and dom and dom not in pending:
+                    pending.append(dom)
+        pending_revisions = dict(_CLUSTER_CFG.get("pending_revisions") or {})
+        for dom in ("IMG", "VID", "TTS", "ASR"):
+            if dom in changed:
+                pending = [item for item in pending if item != dom]
+                pending_revisions.pop(dom, None)
+        for dom in ("IMG", "VID"):
+            if dom in changed:
+                pending.append(dom)
+                pending_revisions[dom] = rev
+        if "TTS" in changed and last_error:
+            pending.append("TTS")
+            pending_revisions["TTS"] = rev
+        retry_pending = (bool(last_error) if "TTS" in changed
+                         else bool(_CLUSTER_CFG.get("retry_pending")))
+        effective_error = (last_error if "TTS" in changed else
+                           (_CLUSTER_CFG.get("last_error") or ""
+                            if retry_pending else ""))
         _CLUSTER_CFG.update({
             "epoch": epoch, "revision": rev, "applied_at": time.time(),
-            "last_error": last_error, "pending_restart": pending,
-            "retry_pending": bool(last_error), "loaded": True})
+            "last_error": effective_error, "pending_restart": pending,
+            "pending_revisions": pending_revisions,
+            "retry_pending": retry_pending, "loaded": True})
     _cluster_cfg_cache_save(data)
     logger.info(f"应用中心配置 epoch={epoch or '-'} revision={rev} "
                 f"changed={','.join(changed) or '-'} "
@@ -11664,17 +11844,19 @@ def _cluster_config_refresh(force=False):
                 _CLUSTER_CFG["last_try"] = now + max(
                     0, 600 - CLUSTER_CONFIG_TTL_S)
         logger.warning(f"拉取中心配置失败：{msg}")
+        _cluster_cfg_cache_save()
     except Exception as e:
         with _CLUSTER_CFG_LOCK:
             _CLUSTER_CFG["last_error"] = str(e)[:200]
         logger.warning(f"拉取中心配置失败：{e}")
+        _cluster_cfg_cache_save()
 
 
 def _cluster_config_loop():
     _cluster_cfg_cache_load()
     while True:
         try:
-            _cluster_config_refresh(force=True)
+            _cluster_config_refresh()
         except Exception:
             pass
         time.sleep(CLUSTER_CONFIG_TTL_S)
@@ -12010,7 +12192,7 @@ def _tts_local_workers_stopped():
     with _tts_lock:
         if _tts.get("state") != "stopped":
             return False
-        for w in TTS_WORKERS:
+        for w in _tts_all_worker_specs():
             st = _tts_worker(w["port"])
             if (st.get("state") != "stopped"
                     or not _tts_worker_release_confirmed(w["port"], st)):

@@ -1,5 +1,9 @@
 ImageHub
 
+2026-12-16  v0.39.78 配置下拉审核修复 Task 2（已审查 Approved，未部署）：
+- pending_restart 按 IMG/VID 分开并记录 pending_revisions；直连、父子进程、ComfyUI 健康复用均按启动时的域+epoch+revision 清理，迟到旧代次不误清；ASR 不再永久 pending。
+- 0600 缓存持久化 last_error/retry_pending/pending_revisions/snapshot；TTS 重启后强制对 adopted 与旧端口进程做真实停止对账，不能因 specs 相等假成功；unchanged 成功响应清旧网络错误，后台不再绕过 401 退避。
+- `.pullprev` 在 settings 锁内创建，复制失败在写入前中止。多组 RED→GREEN，目标文件最终 35 passed；独立审查所有就绪旁路后明确 Approved。
 2026-12-16  v0.39.78 配置下拉审核修复 Task 3（已审查 Approved，未部署）：
 - 抽屉 GPU 只使用在线实时列表或 0~86400 秒的有效离线缓存；在线空即空，过期/未来/缺时间不回退 managed_gpus，并始终扣除 reserved_gpus，避免把保留卡展示为可选。
 - 新增 `srvDrawerStatusText` 展示 revision/pending_restart/last_error，经 `textContent` 写入，错误文本不作为 HTML 注入。
