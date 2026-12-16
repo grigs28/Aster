@@ -1565,6 +1565,119 @@ class _ManagerAsyncTests(unittest.IsolatedAsyncioTestCase):
             "orphan 重试次数仍被过短的 5 次上限截断")
         self.assertEqual(mgr._orphan_releases, {})
 
+    async def test_red5_timeout_async_tombstone_flush_keeps_loop_ticking(self):
+        backend = _FakeLeaseBackend()
+        mgr = self._manager(backend)
+        recorded = []
+        started = threading.Event()
+
+        def slow_put(rec):
+            recorded.append((rec.get("request_id"), rec.get("attempt_id")))
+            started.set()
+            time.sleep(0.25)
+
+        mgr._attempt_put_fn = slow_put
+        ticks = []
+
+        async def ticker():
+            while True:
+                ticks.append(time.monotonic())
+                await asyncio.sleep(0.01)
+
+        tick_task = asyncio.create_task(ticker())
+        try:
+            await asyncio.sleep(0.03)
+            t0 = time.monotonic()
+            with self.assertRaises(placement_runtime.PlacementTimeout):
+                await mgr.place("IMG", "qwen", "user:a",
+                                request_id="req-r5-to",
+                                attempt_id="att-r5-to", wait_s=0)
+            elapsed = time.monotonic() - t0
+        finally:
+            tick_task.cancel()
+            try:
+                await tick_task
+            except asyncio.CancelledError:
+                pass
+        # 超时 tombstone 必须在返回 504 前已持久化（异步等待专用执行器）
+        self.assertTrue(started.is_set())
+        self.assertIn(("req-r5-to", "att-r5-to"), recorded)
+        self.assertGreaterEqual(elapsed, 0.2)
+        ticks.append(time.monotonic())
+        gaps = [b - a for a, b in zip(ticks, ticks[1:])]
+        self.assertGreaterEqual(len(ticks), 10,
+                                "超时路径阻塞事件循环导致 ticker 停滞")
+        self.assertLess(max(gaps), 0.08,
+                        f"超时 tombstone flush 阻塞事件循环: {max(gaps):.3f}s")
+
+    async def test_red5_cancel_schedules_flush_without_blocking_loop(self):
+        backend = _FakeLeaseBackend()
+        backend.add("IMG", "qwen", group_id="grp-a")
+        backend.hold("IMG", "qwen")
+        mgr = self._manager(backend, queue_timeout=5.0)
+        recorded = []
+        put_started = threading.Event()
+        rec_lock = threading.Lock()
+
+        def slow_put(rec):
+            with rec_lock:
+                recorded.append(
+                    (rec.get("request_id"), rec.get("attempt_id")))
+            put_started.set()
+            time.sleep(0.25)
+
+        mgr._attempt_put_fn = slow_put
+        task = asyncio.create_task(
+            mgr.place("IMG", "qwen", "user:a",
+                      request_id="req-r5-cancel",
+                      attempt_id="att-r5-cancel", wait_s=5.0))
+        await asyncio.sleep(0.05)
+        self.assertEqual(mgr.waiting_count(), 1)
+        ticks = []
+
+        async def ticker():
+            while True:
+                ticks.append(time.monotonic())
+                await asyncio.sleep(0.01)
+
+        tick_task = asyncio.create_task(ticker())
+        try:
+            await asyncio.sleep(0.03)
+            t0 = time.monotonic()
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            cancel_elapsed = time.monotonic() - t0
+            await asyncio.sleep(0.06)
+        finally:
+            tick_task.cancel()
+            try:
+                await tick_task
+            except asyncio.CancelledError:
+                pass
+        self.assertLess(cancel_elapsed, 0.1,
+                        "取消路径在事件循环内同步 flush 阻塞了取消返回")
+        self.assertGreaterEqual(len(ticks), 5)
+        self.assertLess(max(b - a for a, b in zip(ticks, ticks[1:])), 0.08,
+                        "取消路径 tombstone flush 阻塞事件循环")
+        # 专用执行器在后台完成持久化，取消后的 ABORTED 不可复用
+        self.assertTrue(put_started.wait(2.0),
+                        "取消后未在专用线程执行 tombstone flush")
+        deadline = time.time() + 2.0
+        while time.time() < deadline:
+            with mgr._lock:
+                pending_empty = not mgr._pending_tombstones
+            if pending_empty:
+                break
+            await asyncio.sleep(0.01)
+        self.assertTrue(pending_empty, "取消后台 tombstone flush 未完成")
+        with rec_lock:
+            self.assertIn(("req-r5-cancel", "att-r5-cancel"), recorded)
+        with self.assertRaises(placement_runtime.PlacementAttemptConflict):
+            await mgr.place("IMG", "qwen", "user:a",
+                            request_id="req-r5-cancel",
+                            attempt_id="att-r5-cancel", wait_s=0)
+
 class _RuntimeAppTestCase(unittest.TestCase):
     PG_ENV = ("IMAGEHUB_PG_HOST", "IMAGEHUB_PG_PORT", "IMAGEHUB_PG_USER",
               "IMAGEHUB_PG_PASSWORD", "IMAGEHUB_PG_DB", "IMAGEHUB_PG_SCHEMA",

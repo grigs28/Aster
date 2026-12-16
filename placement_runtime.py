@@ -472,6 +472,19 @@ class PlacementManager:
         p["attempt_persisted"] = True
         p["tombstone_seq"] = seq
 
+    async def _flush_tombstones_async(self):
+        """事件循环异步路径：在专用有界 store 执行器上完成一次同步 flush，
+        不阻塞事件循环；执行器已关闭时退回后台调度。"""
+        if self._attempt_put_fn is None:
+            return set()
+        loop = asyncio.get_running_loop()
+        try:
+            return await loop.run_in_executor(
+                self._store_executor, self._flush_tombstones, True)
+        except RuntimeError:
+            self._flush_tombstones(sync=False)
+            return set()
+
     def _flush_tombstones(self, sync=True):
         """逐条写入，成功后删除；失败保留/恢复同 key 较新记录并返回失败 key
         集合（不提前 clear、不静默吞掉）。"""
@@ -782,18 +795,15 @@ class PlacementManager:
                 except BaseException:
                     self._cancel_waiter(w)
                     raise
-            self._cancel_waiter(w, timed_out=True)
-            raise PlacementTimeout("等待放置超时")
+            await self._cancel_waiter_timed_out(w)
         remaining = max(0.0, w["deadline"] - self._mono_clock())
         if remaining <= 0:
-            self._cancel_waiter(w, timed_out=True)
-            raise PlacementTimeout("等待放置超时")
+            await self._cancel_waiter_timed_out(w)
         try:
             return await asyncio.wait_for(
                 asyncio.shield(fut), timeout=remaining)
         except asyncio.TimeoutError:
-            self._cancel_waiter(w, timed_out=True)
-            raise PlacementTimeout("等待放置超时")
+            await self._cancel_waiter_timed_out(w)
         except asyncio.CancelledError:
             self._cancel_waiter(w)
             raise
@@ -1463,7 +1473,7 @@ class PlacementManager:
                 except ValueError:
                     pass
 
-    def _cancel_waiter(self, w, timed_out=False):
+    def _cancel_waiter(self, w, timed_out=False, *, defer_flush=False):
         claims = []
         queued_tombstone = False
         with self._lock:
@@ -1493,11 +1503,21 @@ class PlacementManager:
                         claims.append(claim)
         if claims:
             self._schedule_release_claims(claims, allow_unknown=True)
-        if queued_tombstone:
-            # 超时/取消转 ABORTED 也是已使用 attempt，返回前持久化 tombstone
-            self._flush_tombstones(sync=True)
-        else:
-            self._flush_tombstones(sync=False)
+        if defer_flush and queued_tombstone:
+            # 异步超时路径由调用方在 raise 前 await 专用执行器完成持久化
+            return True
+        # 取消分支/无新 tombstone：走专用有界执行器后台 flush，绝不阻塞
+        # 事件循环；超时/取消转 ABORTED 仍是已使用 attempt，不得跳过持久化。
+        self._flush_tombstones(sync=False)
+        return queued_tombstone
+
+    async def _cancel_waiter_timed_out(self, w):
+        """超时路径：内存清理后异步等待 tombstone 持久化再抛 504，
+        期间不阻塞事件循环。"""
+        queued = self._cancel_waiter(w, timed_out=True, defer_flush=True)
+        if queued:
+            await self._flush_tombstones_async()
+        raise PlacementTimeout("等待放置超时")
 
     def _fail_waiter(self, w, exc):
         pid = w["placement_id"]
