@@ -1250,6 +1250,32 @@ class _ManagerAsyncTests(unittest.IsolatedAsyncioTestCase):
                          "二元 list 应与 tuple pair 语义一致，不得按 server 通配")
 
 
+    async def test_red3_place_conflict_still_executes_sweep_claims(self):
+        backend = _FakeLeaseBackend(reuse=True)
+        backend.add("IMG", "qwen", server_id="srv-a", group_id="grp-a",
+                    gpus=(0,), workers=1, cards=1, capacity=1)
+        mgr = self._manager(backend)
+        p = await mgr.place("IMG", "qwen", "user:a",
+                            request_id="req-c", attempt_id="att-c",
+                            wait_s=0)
+        rec = mgr._placements[p["placement_id"]]
+        with mgr._lock:
+            rec["state"] = placement_runtime.STATE_CENTER_FINISHED
+            rec["failed_reason"] = "finished"
+            rec["closed_at"] = time.time()
+            rec["sent"] = False
+        with self.assertRaises(placement_runtime.PlacementAttemptConflict):
+            await mgr.place("IMG", "qwen", "user:a",
+                            request_id="req-c", attempt_id="att-c",
+                            wait_s=0)
+        deadline = time.time() + 2.0
+        while (time.time() < deadline
+               and backend.leases[p["lease_id"]]["state"] == "active"):
+            await asyncio.sleep(0.02)
+        self.assertEqual(backend.leases[p["lease_id"]]["state"], "released",
+                         "place 异常路径丢失 sweep claims，pending 永久卡")
+        self.assertFalse(rec["reservation_release_pending"])
+        self.assertEqual(mgr._pending_release_leases, {})
 
 class _RuntimeAppTestCase(unittest.TestCase):
     PG_ENV = ("IMAGEHUB_PG_HOST", "IMAGEHUB_PG_PORT", "IMAGEHUB_PG_USER",
@@ -2183,33 +2209,6 @@ class _RuntimeAppHttpTests(_RuntimeAppTestCase):
             time.sleep(0.01)
         self.assertEqual(imagehub._cluster_leases[p["lease_id"]]["state"],
                          "released")
-
-    async def test_red3_place_conflict_still_executes_sweep_claims(self):
-        backend = _FakeLeaseBackend(reuse=True)
-        backend.add("IMG", "qwen", server_id="srv-a", group_id="grp-a",
-                    gpus=(0,), workers=1, cards=1, capacity=1)
-        mgr = self._manager(backend)
-        p = await mgr.place("IMG", "qwen", "user:a",
-                            request_id="req-c", attempt_id="att-c",
-                            wait_s=0)
-        rec = mgr._placements[p["placement_id"]]
-        with mgr._lock:
-            rec["state"] = placement_runtime.STATE_CENTER_FINISHED
-            rec["failed_reason"] = "finished"
-            rec["closed_at"] = time.time()
-            rec["sent"] = False
-        with self.assertRaises(placement_runtime.PlacementAttemptConflict):
-            await mgr.place("IMG", "qwen", "user:a",
-                            request_id="req-c", attempt_id="att-c",
-                            wait_s=0)
-        deadline = time.time() + 2.0
-        while (time.time() < deadline
-               and backend.leases[p["lease_id"]]["state"] == "active"):
-            await asyncio.sleep(0.02)
-        self.assertEqual(backend.leases[p["lease_id"]]["state"], "released",
-                         "place 异常路径丢失 sweep claims，pending 永久卡")
-        self.assertFalse(rec["reservation_release_pending"])
-        self.assertEqual(mgr._pending_release_leases, {})
 
     def test_red3_owner_isolated_tombstone_same_request_attempt(self):
         self._setup_model("OCR", "mineru", gpus=(0,), workers=1, cards=1)
