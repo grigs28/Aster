@@ -9792,33 +9792,28 @@ def _cluster_lease_history_cleanup_once(now=None):
         except Exception:
             logger.warning(
                 "cluster lease shape history cleanup failed", exc_info=True)
-        try:
-            conn.execute(_CLUSTER_PLACEMENT_ATTEMPTS_DDL)
-            attempt_cutoff = (
-                now - _CLUSTER_PLACEMENT_ATTEMPT_RETENTION_S)
-            conn.execute(
-                "DELETE FROM cluster_placement_attempts "
-                "WHERE (expires_at > 0 AND expires_at <= ?) "
-                "OR ((expires_at IS NULL OR expires_at <= 0) "
-                "AND updated > 0 AND updated <= ?)", (now, attempt_cutoff))
-        except Exception:
-            logger.warning(
-                "cluster placement attempt cleanup failed", exc_info=True)
         conn.commit()
         for lid in orphan_shape_ids:
             _cluster_lease_shapes.pop(str(lid), None)
-        return deleted
     finally:
         conn.close()
+    try:
+        _cluster_placement_attempts_cleanup_once(now)
+    except Exception:
+        logger.warning(
+            "cluster placement attempt cleanup failed", exc_info=True)
+    return deleted
 
 
 def _cluster_sweep_once(now=None):
-    """执行一轮 TTL 与 waiter 对账；过期只转 unknown，不产生空闲卡。"""
+    """执行一轮 TTL 与 waiter 对账；过期只转 unknown，不产生空闲卡。
+    同步触发中心放置 sweep/notify（有界工作线程执行），不依赖心跳/API。"""
     now = time.time() if now is None else float(now)
     with _cluster_cv:
         for l in list(_cluster_leases.values()):
             _cluster_expire_locked(l, now)
         _cluster_dispatch_waiters_locked()
+    _cluster_placement_notify()
 
 
 def _cluster_sweep_loop():
@@ -9827,6 +9822,7 @@ def _cluster_sweep_loop():
         time.sleep(5)
         try:
             _cluster_sweep_once()
+            _cluster_placement_notify()
             # 历史清理不持有租约锁，不阻塞授予/释放；失败留到次日重试。
             now = time.time()
             if now >= next_history:
@@ -10198,10 +10194,18 @@ def _placement_lease_get(lease_id):
 
 
 def _placement_lease_tx(fn):
-    """adopt/对象解析的租约校验事务：在 manager._lock -> _cluster_cv 锁序
-    下持 cluster 锁执行 fn，防止校验与并发 release 交错。"""
+    """adopt/对象解析/commit 的租约事务：在 manager._lock -> _cluster_cv
+    锁序下持 cluster 锁执行 fn；入口 _cluster_ensure 异常包 503，防止
+    adopt/对象注册落 500。"""
     with _cluster_cv:
-        _cluster_ensure()
+        try:
+            _cluster_ensure()
+        except placement_runtime.PlacementError:
+            raise
+        except Exception as exc:
+            logger.warning("placement lease tx ensure failed", exc_info=True)
+            raise placement_runtime.PlacementStorageError(
+                "租约存储故障") from exc
         return fn()
 
 
@@ -10228,15 +10232,16 @@ def _placement_lease_cleanup(lease_id):
 
 
 _CLUSTER_PLACEMENT_ATTEMPTS_LOCK = threading.RLock()
+_CLUSTER_PLACEMENT_ATTEMPTS_SCHEMA_KEY = None
 _CLUSTER_PLACEMENT_ATTEMPTS_DDL = """CREATE TABLE IF NOT EXISTS cluster_placement_attempts(
+    owner TEXT NOT NULL,
     request_id TEXT NOT NULL,
     attempt_id TEXT NOT NULL,
     state TEXT NOT NULL,
-    owner TEXT,
     placement_id TEXT,
     updated DOUBLE PRECISION,
     expires_at DOUBLE PRECISION,
-    PRIMARY KEY(request_id, attempt_id))"""
+    PRIMARY KEY(owner, request_id, attempt_id))"""
 try:
     _CLUSTER_PLACEMENT_ATTEMPT_RETENTION_S = max(
         86400.0, float(os.environ.get(
@@ -10246,46 +10251,78 @@ except (TypeError, ValueError):
     _CLUSTER_PLACEMENT_ATTEMPT_RETENTION_S = 604800.0
 
 
-def _placement_attempt_check_sync(request_id, attempt_id, now):
-    """持久化防重放查询：同 (request,attempt) 或同 request 存在非 ABORTED
-    且未过期记录时返回其 state；ABORTED 允许显式重试。"""
+def _placement_attempts_schema_key():
+    if _pg_enabled():
+        return ("pg", os.environ.get("IMAGEHUB_PG_HOST", ""),
+                os.environ.get("IMAGEHUB_PG_DB", ""),
+                os.environ.get("IMAGEHUB_PG_SCHEMA", ""),
+                "dsn" if os.environ.get("IMAGEHUB_PG_DSN") else "")
+    return ("sqlite", os.path.realpath(DB_PATH))
+
+
+def _placement_attempts_ensure(conn):
+    """按后端+库位置缓存 schema-ready，避免每次检查/写入重复 DDL。"""
+    global _CLUSTER_PLACEMENT_ATTEMPTS_SCHEMA_KEY
+    key = _placement_attempts_schema_key()
+    if _CLUSTER_PLACEMENT_ATTEMPTS_SCHEMA_KEY == key:
+        return
+    with _CLUSTER_PLACEMENT_ATTEMPTS_LOCK:
+        if _CLUSTER_PLACEMENT_ATTEMPTS_SCHEMA_KEY == key:
+            return
+        conn.execute(_CLUSTER_PLACEMENT_ATTEMPTS_DDL)
+        conn.commit()
+        _CLUSTER_PLACEMENT_ATTEMPTS_SCHEMA_KEY = key
+
+
+def _placement_attempt_check_sync(owner, request_id, attempt_id, now):
+    """持久化防重放查询（按 owner 隔离）：同 owner 下同
+    (request_id,attempt_id) 或同 request_id 存在非 ABORTED 且未过期记录
+    时返回其 state；不同 owner 不冲突且不泄露。"""
+    own = str(owner or "")
     rid = str(request_id or "")
     aid = str(attempt_id or "")
-    if not rid or not aid:
+    if not own or not rid or not aid:
         return None
     now = float(now)
-    conn = db()
-    try:
-        conn.execute(_CLUSTER_PLACEMENT_ATTEMPTS_DDL)
-        row = conn.execute(
-            "SELECT state FROM cluster_placement_attempts "
-            "WHERE request_id=? AND attempt_id=? AND state != ? "
-            "AND (expires_at IS NULL OR expires_at <= 0 OR expires_at > ?)",
-            (rid, aid, placement_runtime.STATE_CENTER_ABORTED, now)
-        ).fetchone()
-        if row:
-            return str(row[0])
-        row = conn.execute(
-            "SELECT state FROM cluster_placement_attempts "
-            "WHERE request_id=? AND state != ? "
-            "AND (expires_at IS NULL OR expires_at <= 0 OR expires_at > ?)",
-            (rid, placement_runtime.STATE_CENTER_ABORTED, now)
-        ).fetchone()
-        return str(row[0]) if row else None
-    finally:
-        conn.close()
+    with _CLUSTER_PLACEMENT_ATTEMPTS_LOCK:
+        conn = db()
+        try:
+            _placement_attempts_ensure(conn)
+            row = conn.execute(
+                "SELECT state FROM cluster_placement_attempts "
+                "WHERE owner=? AND request_id=? AND attempt_id=? "
+                "AND state != ? AND (expires_at IS NULL OR expires_at <= 0 "
+                "OR expires_at > ?)",
+                (own, rid, aid,
+                 placement_runtime.STATE_CENTER_ABORTED, now)
+            ).fetchone()
+            if row:
+                return str(row[0])
+            row = conn.execute(
+                "SELECT state FROM cluster_placement_attempts "
+                "WHERE owner=? AND request_id=? AND state != ? "
+                "AND (expires_at IS NULL OR expires_at <= 0 "
+                "OR expires_at > ?)",
+                (own, rid,
+                 placement_runtime.STATE_CENTER_ABORTED, now)
+            ).fetchone()
+            return str(row[0]) if row else None
+        finally:
+            conn.close()
 
 
 def _placement_attempt_put_sync(record):
-    """持久化 attempt 防重放记录（终态淘汰/重启后仍 409；ABORTED 可重试）。"""
+    """持久化 attempt 防重放记录（owner,request_id,attempt_id 键；终态淘汰/
+    重启后仍 409；ABORTED 允许显式重试）。使用共享锁+单连接事务，兼容
+    openGauss/SQLite 的 UPDATE→INSERT（不使用 ON CONFLICT）。"""
     if not isinstance(record, dict):
         return
+    own = str(record.get("owner") or "")
     rid = str(record.get("request_id") or "")
     aid = str(record.get("attempt_id") or "")
     state = str(record.get("state") or "")
-    if not rid or not aid or not state:
-        return
-    owner = str(record.get("owner") or "")
+    if not own or not rid or not aid or not state:
+        raise ValueError("attempt tombstone 字段不完整")
     pid = str(record.get("placement_id") or "")
     try:
         updated = float(record.get("updated") or time.time())
@@ -10298,10 +10335,11 @@ def _placement_attempt_put_sync(record):
     with _CLUSTER_PLACEMENT_ATTEMPTS_LOCK:
         conn = db()
         try:
-            conn.execute(_CLUSTER_PLACEMENT_ATTEMPTS_DDL)
+            _placement_attempts_ensure(conn)
             row = conn.execute(
                 "SELECT updated FROM cluster_placement_attempts "
-                "WHERE request_id=? AND attempt_id=?", (rid, aid)).fetchone()
+                "WHERE owner=? AND request_id=? AND attempt_id=?",
+                (own, rid, aid)).fetchone()
             if row and row[0] is not None:
                 try:
                     if float(row[0]) > updated:
@@ -10309,29 +10347,30 @@ def _placement_attempt_put_sync(record):
                 except (TypeError, ValueError):
                     pass
                 conn.execute(
-                    "UPDATE cluster_placement_attempts SET state=?, owner=?, "
+                    "UPDATE cluster_placement_attempts SET state=?, "
                     "placement_id=?, updated=?, expires_at=? "
-                    "WHERE request_id=? AND attempt_id=?",
-                    (state, owner, pid, updated, expires, rid, aid))
+                    "WHERE owner=? AND request_id=? AND attempt_id=?",
+                    (state, pid, updated, expires, own, rid, aid))
             else:
                 conn.execute(
-                    "INSERT INTO cluster_placement_attempts(request_id,"
-                    "attempt_id,state,owner,placement_id,updated,expires_at) "
+                    "INSERT INTO cluster_placement_attempts(owner,request_id,"
+                    "attempt_id,state,placement_id,updated,expires_at) "
                     "VALUES(?,?,?,?,?,?,?)",
-                    (rid, aid, state, owner, pid, updated, expires))
+                    (own, rid, aid, state, pid, updated, expires))
             conn.commit()
         finally:
             conn.close()
 
 
 def _cluster_placement_attempts_cleanup_once(now=None):
-    """按时间保留期清理防重放 tombstone（不按数量洪流提前淘汰）。"""
+    """按时间保留期清理防重放 tombstone（与 put 共用锁/事务；不按数量洪流
+    提前淘汰）。"""
     now = time.time() if now is None else float(now)
+    cutoff = now - _CLUSTER_PLACEMENT_ATTEMPT_RETENTION_S
     with _CLUSTER_PLACEMENT_ATTEMPTS_LOCK:
         conn = db()
         try:
-            conn.execute(_CLUSTER_PLACEMENT_ATTEMPTS_DDL)
-            cutoff = now - _CLUSTER_PLACEMENT_ATTEMPT_RETENTION_S
+            _placement_attempts_ensure(conn)
             cur = conn.execute(
                 "DELETE FROM cluster_placement_attempts "
                 "WHERE (expires_at > 0 AND expires_at <= ?) "
@@ -10367,11 +10406,13 @@ def _get_placement_manager():
 def _cluster_placement_reset_state():
     global _placement_manager_instance
     old = None
+    global _CLUSTER_PLACEMENT_ATTEMPTS_SCHEMA_KEY
     with _placement_manager_lock:
         old = _placement_manager_instance
         _placement_manager_instance = None
         with _cluster_cv:
             _cluster_lease_shapes.clear()
+        _CLUSTER_PLACEMENT_ATTEMPTS_SCHEMA_KEY = None
     if old is not None:
         shutdown = getattr(old, "shutdown", None)
         if callable(shutdown):
