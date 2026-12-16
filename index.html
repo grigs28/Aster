@@ -2845,12 +2845,20 @@ function srvDrawerOpen(s){
   gpus.forEach(g => { const n = Number(tw[String(g)]) || 0; if(n > 0) ttsWorkers[g] = n; });
   const doms = {};
   SRV_DOMAINS.forEach(k => { doms[k] = !!(((s.domains || {})[k] || {}).enabled); });
+  const domainGpus = {}, domainGpuDirty = {};
+  ["OCR", "PADDLEOCR"].forEach(k => {
+    const gs = ((s.domains || {})[k] || {}).gpus;
+    const g = Array.isArray(gs) && gs.length === 1 ? gs[0] : null;
+    domainGpus[k] = typeof g === "number" && Number.isInteger(g) && g >= 0 ? g : null;
+    domainGpuDirty[k] = false;
+  });
   const managed = {}, managedDirty = {};
   ["IMG", "VID", "TTS", "ASR"].forEach(k => {
     managed[k] = !!(((s.domains || {})[k] || {}).managed);
     managedDirty[k] = false;
   });
   SRV_DRW = {id: s.id, isLocal: !!s.local, gpus, doms, dirty: {},
+             domainGpus, domainGpuDirty,
              managed, managedDirty,
              models, ttsWorkers, fallback, apiStore, apiStoreFromCenter,
              modelEnabled, modelEnabledFromCenter,
@@ -3132,9 +3140,26 @@ function srvDrawerRenderPane(){
     return;
   }
   if(k === "OCR" || k === "PADDLEOCR"){
+    const selected = (SRV_DRW.domainGpus || {})[k];
+    const hasSelected = typeof selected === "number" && Number.isInteger(selected) && selected >= 0;
+    const validSelected = hasSelected && SRV_DRW.gpus.includes(selected);
+    const options = [`<option value="" ${hasSelected ? "" : "selected"}>未配置（跟随节点本地值）</option>`];
+    SRV_DRW.gpus.forEach(g => {
+      options.push(`<option value="${g}" ${selected === g ? "selected" : ""}>GPU${g}</option>`);
+    });
+    if(hasSelected && !validSelected){
+      options.push(`<option value="${selected}" selected>GPU${selected}（已失效，请重新选择）</option>`);
+    }
+    const invalidHint = hasSelected && !validSelected
+      ? `<div class="sub" style="color:#f5c451;margin-top:6px">已保存的 GPU${selected} 已失效，请重新选择；未编辑保存不会改写原配置。</div>` : "";
+    const emptyHint = !SRV_DRW.gpus.length
+      ? '<div class="sub" style="color:#f5c451;margin-top:6px">该服务器暂无可用 GPU 信息，待节点上报后再配置。</div>' : "";
     box.innerHTML = `<div class="sub" style="line-height:1.8">
-      <b style="color:var(--text)">${k}</b> 域由 OCR 网关/租约按需调度（起停容器），没有按模型的 GPU 表。<br>
-      当前：${SRV_DRW.doms[k] ? "已启用（保存后该节点作为 " + k + " 候选）" : "未启用"}。</div>`;
+      <b style="color:var(--text)">${esc(k)}</b> 域由 OCR 网关/租约按需调度（起停容器），每个域使用 1 张物理 GPU。<br>
+      当前：${SRV_DRW.doms[k] ? "已启用（保存后该节点作为 " + esc(k) + " 候选）" : "未启用"}。</div>
+      <div style="margin-top:12px"><label class="small" style="flex-direction:row;align-items:center;gap:8px">
+        调度 GPU<select data-drvdomgpu="${esc(k)}" onchange="srvDrawerDomainGpu(this)" style="min-width:230px">${options.join("")}</select>
+      </label></div>${invalidHint}${emptyHint}`;
     return;
   }
   const gpus = SRV_DRW.gpus;
@@ -3352,6 +3377,18 @@ function srvDrawerConc(inp){
   SRV_DRW.dirty[k] = true;
   srvDrawerTabs();
 }
+function srvDrawerDomainGpu(inp){
+  if(!SRV_DRW || SRV_DRW.isLocal) return;
+  const k = inp.dataset.drvdomgpu;
+  if(k !== "OCR" && k !== "PADDLEOCR") return;
+  const raw = String(inp.value ?? "");
+  const n = raw === "" ? null : Number(raw);
+  SRV_DRW.domainGpus[k] = raw !== "" && Number.isInteger(n) && n >= 0 ? n : null;
+  SRV_DRW.domainGpuDirty[k] = true;
+  SRV_DRW.dirty[k] = true;
+  srvDrawerTabs();
+  srvDrawerRenderPane();
+}
 function srvDrawerTimeout(inp){
   if(!SRV_DRW) return;
   const k = inp.dataset.drvtimeout;
@@ -3407,6 +3444,7 @@ function srvDrawerApiStore(inp){
   if(!SRV_DRW) return;
   const k = inp.dataset.drvapi;
   SRV_DRW.apiStore[k] = !!inp.checked;
+  if(k === "OCR" || k === "PADDLEOCR") SRV_DRW.apiStoreFromCenter[k] = true;
   SRV_DRW.dirty[k] = true;
   srvDrawerTabs();
 }
@@ -3427,6 +3465,12 @@ function srvDrawerBody(){
   SRV_DOMAINS.forEach(k => {
     const enabled = !!SRV_DRW.doms[k];
     const item = {enabled};
+    const ocrDomain = k === "OCR" || k === "PADDLEOCR";
+    if(!SRV_DRW.isLocal && ocrDomain
+       && (SRV_DRW.domainGpuDirty || {})[k]){
+      const g = (SRV_DRW.domainGpus || {})[k];
+      if(typeof g === "number" && Number.isInteger(g) && g >= 0) item.gpus = [g];
+    }
     if(!SRV_DRW.isLocal && enabled && SRV_MODELS[k] && SRV_DRW.managed[k]
        && SRV_DRW.dirty[k]){
       const models = {};
@@ -3478,15 +3522,15 @@ function srvDrawerBody(){
       item.managed = !!SRV_DRW.managed[k];
     }
     // 只下发实际加载到或用户改过的值，避免默认值覆盖节点设置
-    if(SRV_DRW.dirty[k] || SRV_DRW.apiStoreFromCenter[k]){
+    if(SRV_DRW.apiStoreFromCenter[k] || (!ocrDomain && SRV_DRW.dirty[k])){
       item.api_store = !!SRV_DRW.apiStore[k];
     }
-    if(SRV_DRW.dirty[k] || SRV_DRW.timeoutsFromCenter[k]){
+    if(SRV_DRW.timeoutsFromCenter[k] || (!ocrDomain && SRV_DRW.dirty[k])){
       item.timeout_s = Math.max(0,
         Math.min(14400, Number(SRV_DRW.timeouts[k]) || 0));
       if(k === "VID") item.video_timeout_s = item.timeout_s;
     }
-    if(SRV_DRW.dirty[k] || SRV_DRW.retentionsFromCenter[k]){
+    if(SRV_DRW.retentionsFromCenter[k] || (!ocrDomain && SRV_DRW.dirty[k])){
       item.retention_days = Math.max(0,
         Math.min(365, Number(SRV_DRW.retentions[k]) || 0));
     }
@@ -3497,6 +3541,14 @@ function srvDrawerBody(){
 }
 function srvDrawerValidate(body){
   if(!SRV_DRW || SRV_DRW.isLocal) return "";
+  for(const k of ["OCR", "PADDLEOCR"]){
+    if(!(SRV_DRW.domainGpuDirty || {})[k]) continue;
+    const g = (SRV_DRW.domainGpus || {})[k];
+    if(typeof g !== "number" || !Number.isInteger(g) || g < 0)
+      return `${k}: 请选择 1 张可用 GPU；未配置状态不能作为已编辑配置保存`;
+    if(!SRV_DRW.gpus.includes(g))
+      return `${k}: GPU${g} 已失效或不在可选范围，请重新选择`;
+  }
   for(const k of ["IMG", "VID", "TTS", "ASR"]){
     const item = (body.domains || {})[k];
     if(!item) continue;
@@ -3611,6 +3663,11 @@ async function srvDrawerSave(){
           }
         });
       }
+    });
+    ["OCR", "PADDLEOCR"].forEach(k => {
+      if(!saved[k]) return;
+      SRV_DRW.dirty[k] = false;
+      SRV_DRW.domainGpuDirty[k] = false;
     });
     if(st) st.textContent = "已保存";
     showToast("已保存", "ok");

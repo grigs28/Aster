@@ -1,5 +1,9 @@
 ImageHub
 
+2026-12-16  v0.39.79 OCR/PADDLEOCR GPU 抽屉 UI Task 2（已审查 Approved，待部署）：
+- 两个域 tab 新增单卡下拉；选项来自实际 GPU 且排除 reserved，未配置保持 null、不默认 GPU0，已保存值正确预选，失效卡显式要求重选。
+- 仅实际编辑的域下发 `gpus`，两域互不影响；空/失效/保留卡拒绝保存，成功后清 dirty，后续保存不重复携带。GPU-only 保存不夹带默认 api_store/timeout/retention，本机提示不变。
+- 8 个 Node vm 用例覆盖上述行为；首轮 RED 5 failed/1 passed，补充保存清理与旧字段用例也分别 RED；最终联合 27 passed、8 subtests，独立审查 Approved。
 2026-12-16  v0.39.79 OCR/PADDLEOCR 中心 GPU 配置 Task 1（已审查 Approved，待 UI/部署）：
 - `domains.OCR/PADDLEOCR.gpus` 支持长度 1 的物理卡配置；拒绝 bool、字符串、浮点、负数、空/多卡、超范围、reserved 与过期缓存。省略字段保留原值，仅实际变化递增 revision。
 - PATCH 在深副本上校验，非法不落盘；同请求修改 reserved_gpus 时按新副本校验，避免保留与分配冲突。`/api/cluster/config` 按服务器白名单下发，不新增 managed，原字段行为不变。
