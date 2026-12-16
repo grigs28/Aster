@@ -1,0 +1,254 @@
+# Aster 多服务器模型级放置设计
+
+日期：2026-12-17  
+状态：**用户已确认，实施中；0.39.83 未部署**。0.39.82 独立不可变租约组规则已部署 50/70/71 并继续保留。  
+权威来源：用户最新决定 + `docs/GPU卡池多机调度方案-2026-12-14.md`；旧静态路由条款（`domain_targets`、固定节点、受管域 `DOMAIN_URL` 回退、中心无模型知识、OCR/PA 直连排除）被本设计取代。  
+配套外部契约：[OCR/PADDLEOCR 中心多机接入改造要求](../../OCR-PADDLEOCR中心多机接入改造要求-2026-12-17.md)；机器路由契约：[ocr-paddleocr-routes.json](../../contracts/ocr-paddleocr-routes.json)
+
+## 1. 目标
+
+实现真正的多服务器调度，而非静态转发：
+
+1. 请求按 `(domain,model)` 找齐所有服务器候选，再按有效不可变租约组、容量、队列和数据位置选择 `(server_id,domain,model)`。
+2. 同一域在两台或多台服务器有有效配置时，必须自动参与分流；禁止写死 70/71 或固定比例。
+3. 删除 `domain_targets` 现行机制。被管理域不得通过全局 `DOMAIN_URL` 静默退回固定单机。
+4. 无可用候选时请求在中心有界等待；获得整组资源后中心预分配租约再转发，节点 adopt，禁止二次 acquire。
+5. IMG/VID/TTS/ASR/OCR/PADDLEOCR 使用同一套候选、放置、等待和防重复执行规则；OCR/PA 的外部网关、控制器与 Agent 改造由外部实施方按配套文档完成。
+6. 保留 0.39.82 不可变租约组：单卡独立组，多卡同机整组；不跨机、不扩容、不缩容、不多卡部分退租。
+
+## 2. 非目标与边界
+
+- 中心不执行模型、不接管域内 `queue_sched`，不决定节点内部如何切换已放置模型。
+- 不引入 Kubernetes/Ray/Redis 等新基础设施；优先复用 openGauss 与现有 Agent。
+- 不抢占、不杀在途；结果不确定的请求不在另一台重放。
+- 本轮只修改 Aster 中心、Aster 节点 BFF、测试与文档，不修改外部 MinerU/PADDLEOCR/Agent 代码。
+- 中心支持 OCR/PA 接口和 adopt 协议，不等于外部引擎已完成接入；生产启用须以真实验收为准。
+- 多机能力按域验收和启用；某域真实租约、数据亲和或权限未通过时，不得伪装成该域已多机运行。
+
+## 3. 方案选择
+
+### 采用：统一放置器替代静态转发
+
+新增候选解析、动态打分、中心放置等待、预分配和 adopt 协议。`_forward_target` 可替换为放置器接口，无需保留其返回形状。
+
+### 不采用
+
+- **保留 domain_targets 作为偏好**：仍会把旧配置变成隐性单目标/优先级，违背用户删除决定。
+- **仅遍历服务器后随机/轮询**：会选中未启用模型、无数据或无实际容量的节点，且不能激活冷节点容量。
+- **中心租约等待与节点 acquire 双轨**：会产生双管理方、重复等待和重复组，禁止。
+- **OCR/PA 根路径原样挂载**：与 Aster `/`、`/api/version`、`/api/queue` 等冲突，采用命名空间。
+
+## 4. 统一有效配置与租约组形状
+
+### 4.1 模型启用统一
+
+中心唯一事实源为 `servers[].domains[domain].models[model]`。候选生成必须同时检查：
+
+- `server.enabled=true`、`server.drain=false`；
+- 域 `enabled=true`；
+- 模型行 `enabled=true`；
+- 模型存在有效 worker/GPU 配置；
+- 服务器在线、Agent/token 可用，目标业务服务已声明可用。
+
+模型启用需要统一为模型行 `enabled`，兼容旧存储：
+
+- IMG 旧 `domain.model_enabled` 继续读取，写标准 models 时同步生成模型行 enabled；未配置模型不得自动启用。
+- OCR/PADDLEOCR 使用现有模型行 enabled，缺省 false。
+- TTS/ASR 旧行没有 enabled 时，仅用于迁移显示：有正 worker 的旧配置视为 true、无 worker 为 false；新保存必须显式布尔。
+- 域 enabled、模型 enabled、worker=0 分离；配 GPU 不自动启用。
+- `managed` 不再作为额外路由开关；是否进入候选由上述有效配置决定。
+
+### 4.2 不可变组生成
+
+通用字段：`gpus`、`workers_map`、`workers`、`cards`、`concurrency`。中心只解析通用资源形状，不写模型专用分支。
+
+- `cards=1`：每张正 worker GPU 可形成独立单卡组。
+- `cards=N>1`：从该模型在该服务器可用配置卡中选择同一台机器的 N 张卡形成一个组；缺 N 张就不能授予半组。
+- 不固定静态分组顺序。组由成员卡集合标识，使任意满足 N 的同机空闲组合都可被使用。
+- `group_id` 由中心按域、模型和成员卡稳定生成，格式沿用 1～64 位规则；同组同形状幂等，形状变化原子 400。
+- 组的资源记录至少含 gpus、workers 总量、mem、cards、并发配额；续期/释放/TTL 都按整组。
+- 配置中的卡数、worker=0、reserved 与实际 Agent GPU 清单严格分离。
+
+### 4.3 有效容量
+
+- 单卡组有效容量是该卡 worker 配额；多卡组按该组可用实例/worker 配额，不把双卡简单算成两倍。
+- 同域同模型可在同一服务器存在多个独立组；组不得因请求结束而自动 release。
+- 同组已持卡但容量已满时，可继续寻找其它组；A 热组不能压过 B 的空闲容量。
+
+## 5. 候选过滤与动态打分
+
+候选依次满足：
+
+1. 服务器、域、模型启用，未 drain；
+2. 请求模型在目标节点有效配置且节点声明可用；
+3. Agent 在线、令牌可用、目标端口契约已就绪；
+4. 已有同形状租约组仍有容量，或当前能满足整组空闲卡；
+5. 输入资产位置允许，例如已有 `voice_id` 只能去持有该音色的节点；
+6. 请求所需结果/任务读取必须定位原节点，不参与普通负载打分。
+
+排序因子：
+
+1. 预计等待压力 `(active+queue)/有效 worker 配额`，低者优先；
+2. 可满足形状的剩余有效容量，高者优先；
+3. 最老等待与公平保护；
+4. 热租约只在容量/等待相近时作平局加分。
+
+候选不超过 3 个时全量比较，更多时使用 Power of Two Choices。禁止按服务器 ID、IP 或固定 50:50/2:1 配额分支；2:1 只能是受控等同容量测试的自然结果。
+
+心跳缺失、过期或字段非法时不得伪造 0。用于控制的字段须明确升级为控制输入；缺失的容量/队列信息不得让节点获得不公平优先，具体采用保守不可选或显式降权并在文档/测试中固定。
+
+## 6. 中心放置、等待与状态机
+
+### 6.1 独立放置等待队列
+
+- HTTP 放置等待对象不得混入 `_cluster_waiters`；后者只处理租约组授予。
+- 新队列有界，沿用 `queue_limit/queue_timeout`；超限 429、超时 504、存储故障 503。
+- 按域公平、FCFS+回填；客户端断开/取消必须清理。
+- 不持久化任务；中心重启不恢复等待请求。
+- 请求体按第 7 节完整暂收后才占等待位，避免慢上传长期占票。
+
+### 6.2 状态互斥
+
+```text
+CENTER_PLACEMENT_WAITING → CENTER_DISPATCHING → DOMAIN_OWNED
+```
+
+- 中心唯一选择 `(server_id,domain,model,group_id)` 和初始卡组，create/reuse 不可变组。
+- 转发携带随机、不可猜测的 `placement_id`；客户端伪造同名头一律剥离。
+- 节点通过自身令牌向中心 adopt 兑换租约，完成入域队列/活动登记后才确认接单。
+- 只有尚未向节点发送时可直接换候选；节点明确未接单且未执行的拒绝，可选择立即换候选或重新中心等待，旧尝试必须结束。
+- 已发送后的超时、断连、结果不明不得重放；DOMAIN_OWNED 后不得重新放置。
+- 每个请求/尝试有稳定 `request_id` 与独立 `attempt_id`，节点 adopt 幂等，不得产生重复任务或第二个资源等待。
+
+### 6.3 预分配组清理
+
+- 复用已有组时，单个请求失败绝不释放组。
+- 新组在尚未 adopt、未发送、明确未接单时，可作为失败的放置预留撤销；必须证明没有其它 adopt/任务。
+- 一旦 adopt 或执行状态不明，组交由域生命周期管理，不按请求释放。
+- 正常释放仍须停止该组新放置、active/queue=0、卸载与显存核验后整组 release。
+- TTL 到期实际只转 unknown，卡继续占用；同域未确认租约时新 acquire/adopt 新组 fail-closed。
+
+## 7. 请求/响应流式与身份
+
+- 替换中心选目标前 `await request.body()` 全量读取：先预鉴权，再按 `request.stream()` 分块接收。
+- 小请求驻内存，大请求使用有上限的 `SpooledTemporaryFile`/专用临时目录；按实际字节计数，Content-Length 仅作预检。
+- 初始默认沿用方案：1 MiB 单请求内存阈值、64 MiB 请求硬上限、全局/域磁盘配额、目录 0700、文件 0600、finally 清理；生产以全链路最小限制为准。
+- 磁盘故障 fail-closed 503，不回退无界内存；配额满 429。
+- 本地 `call_next` 必须使用可重放 ASGI receive，或仅对确定需要远程放置的路径启用 spool。
+- 网页身份 60 秒签名和一次性 nonce 必须在等待结束、实际发送前生成；允许的每次事前重试重新签名。
+- 响应按流式转发实现，ZIP/大文件不得因中心新增 `r.read()` 被完整缓冲；当前 Agent 完整缓冲的边界由外部 Agent 改造解决，未改造前不得宣称全链路有界。
+
+## 8. 数据、结果与权限
+
+采用共享轻量元数据 + 节点文件回源：
+
+- openGauss 记录通用 `object_id/kind/domain/server_id/owner/created_at/status/path`；文件仍留执行节点。
+- 业务记录能与定位同事务写入时必须同事务；内存 job 必须先持久化定位再返回成功。
+- 列表查共享元数据并统一 owner 过滤、排序、分页；下载/删除按 server_id 回源原节点并再次鉴权。
+- 客户端传入 server_id 不作为信任依据；同名冲突 fail-closed。
+- 旧无 owner 数据默认仅管理员可见，不能因多机聚合变成全用户共享；后续如需回填另行迁移。
+- IMG/VID 覆盖任务、历史、图片、缩略图、视频与批量操作。
+- TTS 覆盖同步/异步 job、WAV、批次、历史和音色；已有 voice_id 是候选硬约束。
+- ASR 覆盖历史、批量删除/清空和 owner 过滤；同步转写响应无需 job 映射。
+- OCR 覆盖 task 列表/轮询、ZIP、assets、output；PADDLEOCR 同步响应若含本地文件 URL 同样注册定位。
+
+跨节点权限验收使用两个普通用户和一个管理员，验证错节点 404、越权不可读/不可删、列表不串用户。
+
+## 9. OCR/PADDLEOCR 中心入口
+
+新增命名空间，中心剥前缀后回源：
+
+- `https://192.168.0.50:8443/ocr/mineru/...` → 目标节点 MinerU 网关 5555；
+- `https://192.168.0.50:8443/paddleocr/...` → 目标节点 PADDLEOCR 网关 5562。
+
+示例：
+
+- `/ocr/mineru/file_parse`、`/ocr/mineru/api/upload_with_progress`、`/ocr/mineru/api/queue/start`；
+- `/ocr/mineru/api/tasks`、`/ocr/mineru/api/task/{id}`、`/ocr/mineru/api/download_zip`、`/ocr/mineru/output/...`；
+- `/paddleocr/layout-parsing` → VL，`/paddleocr/ocr` → v6。
+
+中心 `/` 与 `/api/version` 永远保留 Aster 语义；MinerU 对应 UI/版本只在命名空间内。保留原始百分号编码、query 和流式 body，不重复解码中文/空格路径。
+
+Aster 实现命名空间路由、候选、placement/adopt、对象索引和权限。外部实施方负责真实 GPU 绑定、adopt 调用、结果注册、Agent 端口/流式改造及旧直连退出，详见 `docs/OCR-PADDLEOCR中心多机接入改造要求-2026-12-17.md`。
+
+## 10. 迁移与回滚
+
+- 删除默认配置、路由、测试和现行文档对 `domain_targets` 的依赖；旧 settings 中残留字段不再读取，不自动变成偏好。
+- 被管理域不再使用 DOMAIN_URL 单机兜底；非中心管理的本地路由保持原行为。
+- 现有 default 组仅用于旧调用兼容和迁移，不与 P2C 同域双轨管理。每个域切换时停止旧本地 acquire，再启用中心放置。
+- 先完成模型配置迁移和只读候选预览，再逐域完成 P1/P2A/P2B/P2C 验收与生产切换。
+- 回滚按域恢复旧版本和旧入口；禁止在新旧两版同时接收同一域请求。生产部署始终使用维护窗口。
+
+## 11. 验收
+
+1. 同域两节点均自动成为候选，无需任何 domain_targets；不同 server ID/GPU 数量/workers_map/cards 可异构。
+2. 持续请求可激活冷节点；容量、队列变化会改变选择，热卡不形成永久粘滞。
+3. 单卡逐组退、多卡同机整组退；无半组、无跨机、无自动扩缩容。
+4. 无候选中心等待、超时 504、配额 429；释放后唤醒，客户端取消无泄漏。
+5. adopt 幂等、shape mismatch 拒绝、无二次 acquire；已发送失败不重复执行。
+6. 两节点任务/历史/文件/音色查询稳定，权限隔离通过；OCR 任务和产物回原节点。
+7. 大请求/响应、超时、取消、磁盘故障和配额均有界；不隐瞒 Agent 尚未流式化的边界。
+8. 完整 pytest、独立代码/安全/文档审查、push、维护窗口部署和真实双节点验收全部通过后，才可宣称对应域多机上线。
+
+## 12. Builder 审查后的确定裁定
+
+### 12.1 全局对象 ID 与 URL
+
+- 上游 task/file/asset ID 只在 `(server_id,domain,kind,local_id)` 内唯一，不要求不同节点本地 ID 不冲突。
+- 中心注册时生成全局 `obj_<uuid>`；对象表以全局 ID 为主键，并保存上述本地唯一四元组。
+- 注册响应返回全局 ID 和对应中心命名空间 URL。外部网关在向上游响应客户端之前完成注册并替换为全局 ID/中心 URL；若响应已开始流式发送仍未注册，则该响应不得宣称支持中心回源。
+- 新客户端一律使用全局对象路径，例如 `/api/objects/{obj_id}/content` 或命名空间任务路径中的全局 ID。中心转发时把全局 ID 映射回原节点 local_id/path。
+- 旧只带本地 ID/文件名的路径仅在 owner 可见范围内唯一匹配时兼容；重复即 fail-closed。全局 ID 不参与打分，不泄露节点选择凭据。
+
+### 12.2 机器可读路由契约
+
+- 新增版本化 `docs/contracts/ocr-paddleocr-routes.json`，字段至少含 `version/method/path/domain/model/kind/target_port/auth/object_kind`。
+- kind 为 `work|read|aggregate|static|health|delete`；工作路径必须明确 OCR=mineru、PA=vl/v6，禁止靠含糊前缀猜模型。
+- 该 JSON 是外部交付和测试契约；Aster app 中的实际映射必须与它由测试逐条对齐，不要求生产动态下载外部注册表。
+
+### 12.3 多请求输入亲和
+
+- 上传本身产生带 home server 的全局 file/upload 对象；后续 queue/start、编辑、识别必须使用返回的全局对象 ID。
+- 通用定位字段支持 `object_id/upload_id/file_id/voice_id`；命中已有对象时，节点位置是硬约束，无卡则等待，不去其它节点报不存在。
+- 上游只认本地 ID 时，由外部网关使用中心注册响应完成全局↔本地映射。无法提供稳定 ID 的多步上游流程不得开启多机。
+- 上传/输入对象按既有保留期清理；执行结果不明不触发换机或删除原对象。
+
+### 12.4 模型级控制心跳
+
+在现有节点心跳增加可选 `models` 数组，元素为：
+
+```json
+{
+  "model": "vl", "group_id": "...",
+  "active": 0, "queue": 0, "oldest_wait_s": 0.0,
+  "workers": 1, "available": true,
+  "loaded": false, "actual_gpus": [0],
+  "placement_adopt": 1, "center_placement": 1
+}
+```
+
+- 原域级字段保持兼容；候选打分只使用新鲜、字段完整的模型/组数据。
+- 心跳目标节拍 5 秒，超过 15 秒或未来超过 5 秒视为失效；非法/缺失控制字段时对应模型/组不可选，不伪造 0。
+- 冷节点也必须上报 available=true、active/queue=0 和能力标志，才能获得首次放置；未接入模型心跳的域不得开启多机。
+- OCR/PA 可由外部控制器经节点令牌产生该字段；Aster IMG/VID/TTS/ASR 由节点 BFF 产生。
+
+### 12.5 adopt 与拒绝信号
+
+- adopt 输入不包含 epoch；中心按 placement 找到当前租约并校验完整形状，响应返回当前 lease_id/epoch。过期/已撤销 placement 返回 410；renew/release 才使用 epoch 409。
+- placement 只在转发/adopt/首次对象注册期间有效，响应结束或 10 分钟宽限后过期。后续 report/read/delete 使用全局对象 ID，不长期保存放置凭据。
+- 节点明确未接单且未执行时，响应必须为 429/400/503 之一，并包含 JSON `{"error":"not_admitted","executed":false,"placement_id":"..."}`。缺字段、响应不符或已开始执行都视为结果不明，禁止换机。
+- owner 归属最初请求 placement 的用户；同组其它请求不改变既有对象 owner。
+
+### 12.6 上线能力与配置变更
+
+- 中心只选择模型心跳中 `placement_adopt=1` 且 `center_placement=1` 的节点/组；旧节点缺少能力不会被选中。
+- 节点收到 `X-Aster-Placement-Id` 后必须 adopt；不支持该能力的节点明确拒绝，禁止回退本地 default acquire。
+- 禁用模型、移除 GPU、修改 cards/workers_map 只停止旧形状的新放置，不修改/释放 active/unknown 旧组。旧组按停止放置→在途归零→卸载核验→整组释放退出。
+- 同域存在 unknown/draining/expired 时，该域新组与新放置均 fail-closed；vl/v6 虽为独立组，也遵守该保守规则。
+
+### 12.7 OCR/PA 鉴权与旧数据（用户已确认）
+
+- 网页使用 Aster SSO；脚本使用现有 Aster API Key（Authorization Bearer 或既有 apikey 兼容路径）；匿名请求一律 401。
+- 切换后旧 5555/5562 无鉴权直连停用；旧无 owner 对象仅管理员可见。
+- 对象注册由 placement 和节点令牌推导 owner/server，外部不得指定其它 owner/server。
+

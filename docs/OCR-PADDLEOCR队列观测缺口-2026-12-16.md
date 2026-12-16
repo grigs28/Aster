@@ -1,7 +1,7 @@
 # OCR/PADDLEOCR 队列观测缺口与外部只读契约（2026-12-16）
 
-> 关联：[P0b 收尾计划](superpowers/plans/2026-12-15-p0b-final-acceptance.md) · [OCR 网关](OCR网关-2026-12-11.md) · [PaddleOCR UI 接入要求](PaddleOCR-UI接入要求-2026-12-11.md)
-> 本文只读记录，不修改 MinerU、PaddleOCR 控制器、08 UI 或 Agent。
+> 关联：[P0b 收尾计划](superpowers/plans/2026-12-15-p0b-final-acceptance.md) · [OCR 网关](OCR网关-2026-12-11.md) · [PaddleOCR UI 接入要求](PaddleOCR-UI接入要求-2026-12-11.md) · [多服务器模型级放置设计](superpowers/specs/2026-12-17-multi-server-placement-design.md) · [OCR/PADDLEOCR 中心多机接入改造要求](OCR-PADDLEOCR中心多机接入改造要求-2026-12-17.md)
+> **状态：0.39.83 前只读观测缺口快照（历史基线）**。0.39.83 目标已把 OCR/PADDLEOCR 纳入中心命名空间、模型级心跳与外部契约：控制器/网关需在心跳 `models` 数组上报 `model/group_id/active/queue/oldest_wait_s/workers/available/loaded/actual_gpus/placement_adopt/center_placement`（5s 节拍，缺字段不可选，不伪造 0）；本文“直连 5555/5562、网关无 owner/任务库”等为旧现状，0.39.83 未部署前生产仍旧直连。本文只读记录，不修改 MinerU、PaddleOCR 控制器、08 UI 或 Agent。
 
 ## 一、当前可用来源
 

@@ -1,6 +1,6 @@
 # ImageHub 文档索引
 
-最后更新：2026-12-16
+最后更新：2026-12-17
 
 用途：快速定位文档，避免遗忘。**新增文档必须先修改本索引，再写文档内容。**
 
@@ -20,19 +20,23 @@
 
 | 文档 | 内容 |
 |---|---|
-| [调度模型总览](调度模型总览-2026-12-11.md) | **术语与关系基准（含关系图）**：中心/服务器/域/GPU 层级、入口与任务路径、租约队列与任务队列、单端口原则、不变式、现状与作废清单 |
+| [调度模型总览](调度模型总览-2026-12-11.md) | **术语与关系基准（含关系图，2026-12-17 对齐多机放置）**：中心/服务器/域/GPU 层级、入口与任务路径、租约/中心放置等待/域内任务队列、单端口原则、不变式、现状与作废清单；0.39.82 不可变组已部署；0.39.83 删除 domain_targets、按 (server,domain,model) 自动候选、OCR/PA 纳入中心命名空间（实施中未部署） |
 | [TTS调度逻辑说明](TTS调度逻辑说明.md) | TTS 号牌调度、每卡 worker、切换与门控 |
 | [ASR-TTS-IMG统一协调规则](ASR-TTS-IMG统一协调规则-2026-12-09.md) | **已作废（历史参考）**：按卡显存准入/分类驻留的设计稿，已被按 `(server_id,gpu)` 卡级互斥（含 OCR）规则取代 |
 | [多域调度规则](多域调度规则-2026-12-10.md) | **域内规则（仍有效）**：hot 对账、同模型插队、拿票≠运行、等待上限、切换顺序 |
 | [2026-12-10 视频调度与 Kandinsky 修复](2026-12-10-视频调度与Kandinsky修复.md) | Tela 双实例 SlotPool、k6 修复、端口地图、待办 |
 | [跨机调度方案](跨机调度方案-2026-12-11.md) | **已作废（历史参考）**：server-first 结构设计，已被两级调度取代 |
-| [两级调度设计](两级调度设计-2026-12-11.md) | **调度实现方案**：中心租约/等待队列、域内任务队列、Agent 白名单执行与单端口反代、分阶段实施与加固；0.39.62 节点被动域心跳生产者（含 fix round 2：5s 目标节拍/单轮有界、可靠生产者仅 IMG/VID、TTS/ASR/OCR/PADDLEOCR 全部 unknown 缺测留 P0b 完整 TTS 适配、Comfy 存活+加载确认）+ 0.39.63 只读卡池看板与 P0a 行为基线验收（已合并 main `080c55d` 并部署 50/70/71（0.39.63）；不代表完整 P0/P0b）+ 0.39.64 P0b Task 1 ASR 网关只读 `/api/queue` 与心跳 ASR 观测（仅 ASR 只读覆盖；TTS/OCR/PADDLEOCR 仍缺测，已合并 main `65d2e22` 并部署 50/70/71（0.39.65），不代表完整 P0b）+ 0.39.65 P0b Task 2 P0a 加固（心跳端点先鉴权后流式读取且 64 KiB 上限、`/api/cluster/status` 只读 `server_time` 与前端 stale 时间校正、生产者按本机只读 shapes 过滤 IMG/VID；TTS/OCR/PADDLEOCR 队列仍未完成，已合并 main `65d2e22` 并部署 50/70/71（0.39.65））+ P0b Task 3 业务位置/owner 只读矩阵与阶段验收记录（docs/GPU卡池业务位置与权限矩阵-2026-12-15.md；已合并 main `65d2e22` 并部署 50/70/71（0.39.65））+ 0.39.66 P0b 第二阶段 Task 1 TTS 完整统一观测适配器（租约等待/加载 active/async/网关 loading_total/Qwen 去重；已合并 main `09af5c6` 并部署 50/70/71（0.39.67））+ 0.39.67 P0b 第二阶段 Task 2 OCR/PADDLEOCR 只读 health 观测（`/health` serving/waiting、BFF 读 5555/5562 映射心跳，控制器不可达/unknown/非法跳过不伪造 0；仅 health 观测视图，完整 P0/P0b 与 P2A 仍未完成；已合并 main `09af5c6` 并部署 50/70/71（0.39.67）） + 0.39.68 部署空闲闸门 Task 1（中心 `_center_forward` 进入转发范围即在途计数 + 管理员只读 `GET /api/cluster/deploy-gate/status` fail-closed 聚合（含 fix round 1/2 安全/取消状态机/缺失字段修复）；已合并 main `691f65a` 并部署 50/70/71；含 CLI engage/verify/release 与审查修复；详细见 README/NOTICE） |
-| [GPU卡池多机调度方案](GPU卡池多机调度方案-2026-12-14.md) | **方案稿（P0a Task 1 只读快照 0.39.60 + Task 2 心跳鉴权入口 0.39.61 + Task 3 节点被动域心跳生产者 0.39.62（含 fix round 2） + Task 4 服务器页只读卡池看板与 P0a 阶段验收 0.39.63 已合并 main `080c55d` 并部署 50/70/71 + P0b Task 1 ASR 网关只读队列观测 0.39.64 + Task 2 P0a 加固 0.39.65 已合并 main `65d2e22` 并部署 50/70/71（0.39.65） + Task 3 业务位置/owner 只读矩阵与 P0b 阶段验收记录）**：中心只做 GPU 卡池记账与放置；同卡互斥、同机异卡可跨域并行，支持多机并发、整组分配、公平/配额、卸载确认后回收；含全业务结果/输入数据亲和与大请求内存/磁盘混合暂存；P0a 仅基础只读观测（slots/shapes/租约/心跳快照）、IMG/VID 可靠被动心跳与只读卡池看板（free/held/reserved/unknown/stale、逐模型形状、缺心跳 unknown 不伪造 0；5s 目标节拍+单轮有界；ComfyUI 需存活+加载确认）；0.39.64 增补 ASR 网关只读 `/api/queue` 与心跳 ASR 域（active/waiting+loading_total、hot→loaded_models，不可达/非法跳过不伪造 0），TTS 完整适配（异步/租约等待/loading/双路径去重）与 OCR/PADDLEOCR 队列仍缺测留后续；含 P0a 行为基线断言，不代表完整 P0/P0b；0.39.64/0.39.65 已合并 main `65d2e22` 并部署 50/70/71（0.39.65）；0.39.65 增补 P0a 加固（心跳 64 KiB 流式上限、status `server_time` 前端 stale 校正、按本机 shapes 过滤 IMG/VID），TTS 完整适配与 OCR/PADDLEOCR 队列仍缺测留后续，不代表完整 P0/P0b；0.39.65 业务位置/owner 只读矩阵见新文档；0.39.66 TTS 完整统一观测适配器已实现并部署（已合并 main `09af5c6` 并部署 50/70/71（0.39.67））；0.39.67 OCR/PADDLEOCR 只读 health 观测已实现并部署（serving/waiting、OCR loaded 未知不猜测、PADDLE engines ready→loaded、控制器不可达/unknown 跳过不伪造 0；仅网关 health 视图，非完整业务队列，完整 P0/P0b 与 P2A 仍未完成） + 0.39.68 部署空闲闸门 Task 1（中心 `_center_forward` 进入转发范围即在途计数 + 管理员只读 `GET /api/cluster/deploy-gate/status` fail-closed 聚合（含 fix round 1/2 安全/取消状态机/缺失字段修复）；已合并 main `691f65a` 并部署 50/70/71；含 CLI engage/verify/release 与审查修复；详细见 README/NOTICE） |
+| [两级调度设计](两级调度设计-2026-12-11.md) | **调度实现方案（2026-12-17 目标已对齐多服务器模型级放置）**：中心租约/等待队列、域内任务队列、Agent 白名单执行与单端口反代、分阶段实施与加固；0.39.62 节点被动域心跳生产者（含 fix round 2：5s 目标节拍/单轮有界、可靠生产者仅 IMG/VID、TTS/ASR/OCR/PADDLEOCR 全部 unknown 缺测留 P0b 完整 TTS 适配、Comfy 存活+加载确认）+ 0.39.63 只读卡池看板与 P0a 行为基线验收（已合并 main `080c55d` 并部署 50/70/71（0.39.63）；不代表完整 P0/P0b）+ 0.39.64 P0b Task 1 ASR 网关只读 `/api/queue` 与心跳 ASR 观测（仅 ASR 只读覆盖；TTS/OCR/PADDLEOCR 仍缺测，已合并 main `65d2e22` 并部署 50/70/71（0.39.65），不代表完整 P0b）+ 0.39.65 P0b Task 2 P0a 加固（心跳端点先鉴权后流式读取且 64 KiB 上限、`/api/cluster/status` 只读 `server_time` 与前端 stale 时间校正、生产者按本机只读 shapes 过滤 IMG/VID；TTS/OCR/PADDLEOCR 队列仍未完成，已合并 main `65d2e22` 并部署 50/70/71（0.39.65））+ P0b Task 3 业务位置/owner 只读矩阵与阶段验收记录（docs/GPU卡池业务位置与权限矩阵-2026-12-15.md；已合并 main `65d2e22` 并部署 50/70/71（0.39.65））+ 0.39.66 P0b 第二阶段 Task 1 TTS 完整统一观测适配器（租约等待/加载 active/async/网关 loading_total/Qwen 去重；已合并 main `09af5c6` 并部署 50/70/71（0.39.67））+ 0.39.67 P0b 第二阶段 Task 2 OCR/PADDLEOCR 只读 health 观测（`/health` serving/waiting、BFF 读 5555/5562 映射心跳，控制器不可达/unknown/非法跳过不伪造 0；仅 health 观测视图，完整 P0/P0b 与 P2A 仍未完成；已合并 main `09af5c6` 并部署 50/70/71（0.39.67）） + 0.39.68 部署空闲闸门 Task 1（中心 `_center_forward` 进入转发范围即在途计数 + 管理员只读 `GET /api/cluster/deploy-gate/status` fail-closed 聚合（含 fix round 1/2 安全/取消状态机/缺失字段修复）；已合并 main `691f65a` 并部署 50/70/71；含 CLI engage/verify/release 与审查修复；详细见 README/NOTICE）；0.39.82 不可变租约组已部署；**0.39.83 目标删除 domain_targets/固定节点与受管域 DOMAIN_URL 回退，按 (server,domain,model) 自动候选、中心等待、预分配/adopt，OCR/PA 纳入中心命名空间（实施中未部署）** |
+| [GPU卡池多机调度方案](GPU卡池多机调度方案-2026-12-14.md) | **方案稿（2026-12-17 对齐已确认的多服务器模型级放置设计）**：中心做 GPU 卡池记账与模型级放置（按 (server,domain,model) 有效配置、心跳与容量动态候选，不做域内任务队列/模型切换）；同卡互斥、同机异卡可跨域并行，支持多机并发、整组分配、公平/配额、卸载确认后回收；含全业务结果/输入数据亲和与大请求内存/磁盘混合暂存；P0a/P0b 只读观测与部署历史如上；0.39.82 不可变租约组已部署 50/70/71；0.39.83 目标删除 domain_targets/固定节点与受管域 DOMAIN_URL 回退，中心放置等待、预分配/adopt，OCR/PA 纳入中心命名空间（实施中未部署） |
 | [P0b 完整验收收尾计划](superpowers/plans/2026-12-15-p0b-final-acceptance.md) | Task 1 0.39.76 已审查并部署；真实业务队列、逐接口矩阵、生产非零对账待完成，完整验收仍未通过 |
 | [GPU卡池 P0b 完整验收记录](GPU卡池P0b完整验收记录-2026-12-15.md) | **审查未通过**：保留 0.39.72 的 slots、观测、矩阵和测试证据；阻断项为 oldest_wait、OCR/PADDLEOCR 真实业务队列、逐接口回源矩阵与生产非零对账；P2A 未开启 |
-| [GPU卡池业务位置与权限矩阵](GPU卡池业务位置与权限矩阵-2026-12-15.md) | **只读事实矩阵（0.39.65，已合并 main `65d2e22` 并部署 50/70/71（0.39.65））**：IMG/VID/TTS/ASR/OCR/PADDLEOCR 的入口/中心转发 vs 直连、任务/队列/历史/文件/音色存储位置、读取/下载/删除/轮询接口、当前 owner/管理员过滤、多机亲和风险；明确 TTS owner 缺口、ASR batch-delete 身份不一致、OCR/PADDLEOCR 无 Aster owner/任务库；记录 P0b 已完成/未完成清单与行为基线引用；不修改权限/存储，不代表完整 P0/P0b |
+| [GPU卡池业务位置与权限矩阵](GPU卡池业务位置与权限矩阵-2026-12-15.md) | **0.39.65 历史只读事实快照**：IMG/VID/TTS/ASR/OCR/PADDLEOCR 的入口/中心转发 vs 直连、任务/队列/历史/文件/音色存储位置、读取/下载/删除/轮询接口、当前 owner/管理员过滤、多机亲和风险；明确 TTS owner 缺口、ASR batch-delete 身份不一致、OCR/PADDLEOCR 无 Aster owner/任务库；不修改权限/存储，不代表完整 P0/P0b。**其中 domain_targets/固定节点/OCR-PA 直连排除已被 0.39.83 多服务器模型级放置设计取代（未部署）** |
 | [中心租约修复实施计划](superpowers/plans/2026-12-13-center-lease-fixes.md) | 同域扩容、epoch 恢复与 drain 的 TDD 步骤；逐步审查、测试、push、部署与验收 |
-| [独立单卡/多卡租约组设计](superpowers/specs/2026-12-16-independent-lease-groups-design.md) | **0.39.82 现行设计**：同域多个不可变独立租约组；单卡独立申请/续期/释放，多卡仅同机整组原子申请/续期/释放；不跨机、不扩容、不缩容 |
+| [独立单卡/多卡租约组设计](superpowers/specs/2026-12-16-independent-lease-groups-design.md) | **0.39.82 现行规则，已实现并部署 50/70/71**：同域多个不可变独立租约组；单卡独立申请/续期/释放，多卡仅同机整组原子申请/续期/释放；不跨机、不扩容、不缩容 |
+| [多服务器模型级放置设计](superpowers/specs/2026-12-17-multi-server-placement-design.md) | **用户已确认，实施中；0.39.83 未部署**：删除 domain_targets 与固定节点/DOMAIN_URL 受管域回退；同域多机按 (server,domain,model) 自动候选、动态分流、中心等待、预分配不可变组与节点 adopt；保留 0.39.82 不可变组规则；OCR/PA 纳入中心命名空间与统一对象/权限 |
+| [多服务器模型级放置实施计划](superpowers/plans/2026-12-17-multi-server-placement.md) | 0.39.83：统一模型启用/形状、候选打分、放置等待、spool、adopt、对象定位、OCR/PA命名空间、独立审查与维护窗口部署（实施中，未部署） |
+| [OCR/PADDLEOCR 中心多机接入改造要求](OCR-PADDLEOCR中心多机接入改造要求-2026-12-17.md) | **交给外部 MinerU/PADDLEOCR/Agent 实施方；设计已确认、联调中；0.39.83 未部署**：中心命名空间、placement/adopt、真实GPU绑定、流式代理、任务/结果注册与整组生命周期；Aster不负责外部代码 |
+| [OCR/PADDLEOCR 机器路由契约](contracts/ocr-paddleocr-routes.json) | **版本化 JSON 契约（version=1）**：逐条登记已知 MinerU/PA 路由 method/path/domain/model/kind/target_port/auth/object_kind；覆盖 work/read/aggregate/static/health/delete；未知路径 fail-closed，不冒充完整上游；测试 `tests/test_ocr_route_contract.py`，app 逐条对齐留 Task 10 |
 | [独立单卡/多卡租约组实施计划](superpowers/plans/2026-12-16-independent-lease-groups.md) | 0.39.82 已部署 50/70/71：现行文档纠偏、持久化 group_id、独立等待/释放、兼容默认组；终审 Approved，完整 967 passed、243 subtests、10 个既有失败，未增加 |
 | [P0b 租约历史清理计划](superpowers/plans/2026-12-15-gpu-pool-p0b-cleanup.md) | 0.39.69 已合并 main `7a66235` 并部署 50/70/71：只清理过期 released 历史行、保留每服务器最大 epoch；不改活动租约/展示语义 |
 | [OCR/PADDLEOCR GPU UI 实施计划](superpowers/plans/2026-12-16-ocr-gpu-ui.md) | 0.39.81 已部署 50/70/71：全量实际 GPU、reserved 可见禁用、模型行独立 enabled 与 Agent 身份防护；UI/中心/文档审查 Approved，完整 939 passed、223 subtests、10 个既有失败；实际引擎消费仍属后续接入 |
@@ -40,14 +44,14 @@
 | [P1 TTS 安全释放 v2 计划](superpowers/plans/2026-12-15-tts-lease-release-v2.md) | 0.39.77 BFF 引用/后台 single-flight、hard+hold 代次、严格进程/端口终态与同 token 恢复已实现；draining 裸 PID 已补 RED→GREEN，TTS 聚焦 37 passed、完整 774 passed+10 个既有失败；多轮审查及中心兼容补丁均 Approved；合并聚焦 97 passed+7 subtests，完整 813 passed+106 subtests+10 个既有失败；已部署 50/70/71 并完成两条真实 Qwen 与释放验收 |
 | [P1 租约 TTL 与 unknown 状态](GPU卡池多机调度方案-2026-12-14.md) | 0.39.71/0.39.72/0.39.75 已部署；0.39.75 同域扩容 copy-then-publish，写库失败不污染旧租约或延长 TTL |
 | [P1 Qwen 双重准入修复计划](superpowers/plans/2026-12-15-qwen-double-admission.md) | 0.39.70 已合并 main `82a68a5` 并部署 50/70/71：网关已入队的 Qwen 回调在 BFF 不重复入队，仍保留租约 acquire/put 与 begin/end；独立网关凭据、伪造头剥离、Agent 0.7.3 离线签名发布及生产恢复验收完成 |
-| [中心GPU调度配置：OCR/MinerU 与 PADDLEOCR 接入要求](中心GPU调度配置-OCR-MinerU与PaddleOCR接入要求-2026-12-16.md) | **当前统一规则见第 12 节**：六域共用标准 `models` 表；Agent 提供实际 GPU 全量清单，每模型每卡配置 worker，首列启用只控制当前模型；reserved 可见但不可分配；70/71 均可预配置。第 1～10 节仅保留单卡 `gpus` 历史方案；中心保存/下发不等于真实引擎换卡，不改租约与生命周期 |
+| [中心GPU调度配置：OCR/MinerU 与 PADDLEOCR 接入要求](中心GPU调度配置-OCR-MinerU与PaddleOCR接入要求-2026-12-16.md) | **当前统一规则见第 12 节**：六域共用标准 `models` 表；Agent 提供实际 GPU 全量清单，每模型每卡配置 worker，首列启用只控制当前模型；reserved 可见但不可分配；不按主机写死。第 1～10 节仅保留单卡 `gpus` 历史方案；中心保存/下发不等于真实引擎换卡。**0.39.83 目标对齐多服务器模型级放置设计（模型 enabled、模型级心跳、adopt；未部署）** |
 | [中心配置下拉方案](中心配置下拉方案-2026-12-12.md) | **已部署（0.39.7，pull 默认关、70/71 已启用）**：server-first GPU 调度表存中心；节点 BFF 按 `(server_id, domain)` 主动拉取、校验、原子落盘并回报 revision；Agent 只做代理与执行 |
 | [OCR-MinerU接入改造要求](OCR-MinerU接入改造要求-2026-12-11.md) | **给对方改**：对外 5555 不变、新增 127.0.0.1 控制口、`/control/unload` 卸模型释放显存、验收清单 |
-| [TTS 上 71 部署](TTS上71部署-2026-12-12.md) | **已上线**：中心 `domain_targets` 按域路由，TTS→71 BFF/tts-multi/Qwen worker；验收与回滚 |
-| [OCR/PADDLEOCR 队列观测缺口](OCR-PADDLEOCR队列观测缺口-2026-12-16.md) | P0b Task 2 只读核查：现有来源、非零对账缺口、去重所需任务 ID/时间戳及外部程序最小契约；不擅自修改外部程序 |
-| [OCR网关](OCR网关-2026-12-11.md) | **网关实现与部署**：`ocr_gateway.py` 模式/配置、租约流程、中心节点租约接口、错误码、切换与回滚、验收 |
-| [PaddleOCR UI 接入要求](PaddleOCR-UI接入要求-2026-12-11.md) | **PP-OCRv6 / VL 1.8**：UI 改 `ocr_service_url`/`PPOCRV6_SERVICE_URL` 到 5562；不含 MinerU（已接入） |
-| [PaddleOCR 三引擎部署方案](PaddleOCR-三引擎部署方案-2026-12-11.md) | **已实施（2026-12-12）**：VL 1.8 + PP-OCRv6 走 5562 网关；OCR（MinerU）与 PADDLEOCR 两个独立租约、整卡互斥 |
+| [TTS 上 71 部署](TTS上71部署-2026-12-12.md) | **历史部署记录（旧 `domain_targets` 静态路由；2026-12-17 起多服务器模型级放置已确认取代，0.39.83 未部署）**：TTS→71 BFF/tts-multi/Qwen worker；验收与回滚 |
+| [OCR/PADDLEOCR 队列观测缺口](OCR-PADDLEOCR队列观测缺口-2026-12-16.md) | **0.39.83 前历史观测快照**：现有来源、非零对账缺口、去重所需任务 ID/时间戳及外部程序最小契约；目标已并入模型级心跳 `models` 与外部契约，0.39.83 未部署 |
+| [OCR网关](OCR网关-2026-12-11.md) | **网关实现与部署（0.39.82 及之前）**：`ocr_gateway.py` 模式/配置、租约流程、中心节点租约接口、错误码、切换与回滚、验收；**0.39.83 目标改由中心命名空间 `/ocr/mineru/*` 入口（未部署）** |
+| [PaddleOCR UI 接入要求](PaddleOCR-UI接入要求-2026-12-11.md) | **PP-OCRv6 / VL 1.8（0.39.82 及之前直连 5562 方案）**：UI 改 `ocr_service_url`/`PPOCRV6_SERVICE_URL` 到 5562；**0.39.83 目标改为中心命名空间 `/paddleocr/*`（未部署）** |
+| [PaddleOCR 三引擎部署方案](PaddleOCR-三引擎部署方案-2026-12-11.md) | **已实施（2026-12-12）**：VL 1.8 + PP-OCRv6 走 5562 网关；OCR（MinerU）与 PADDLEOCR 两个独立租约、整卡互斥；0.39.82 已部署不可变组；**0.39.83 目标纳入中心命名空间/模型级放置（未部署）** |
 
 ## 视频（H3 / Raylight / Kandinsky）
 
@@ -86,7 +90,7 @@
 
 | 文档 | 内容 |
 |---|---|
-| [逐接口回源矩阵](接口回源矩阵-2026-12-16.md) | P0b Task 3 已 Approved：213 行结构化 JSONL、AST 路由对账、真实 middleware fallback、owner/P2A/expected-origin；54 passed。不表示现状权限合理或完整 P0b 通过 |
+| [逐接口回源矩阵](接口回源矩阵-2026-12-16.md) | **0.39.65/0.39.66 历史基线快照（Approved）**：213 行结构化 JSONL、AST 路由对账、真实 middleware fallback、owner/P2A/expected-origin；54 passed。其中旧 `domain_targets`/`DOMAIN_URL` 与 OCR/PA 直连描述仅属该基线；0.39.83 目标改为统一模型级放置与中心命名空间（未部署），不表示现状权限合理或完整 P0b 通过 |
 | [API入库与临时文件](API入库与临时文件-2026-12-10.md) | API 入库开关、临时文件清理、ASR 保留策略、库批量操作 |
 
 ## 根目录

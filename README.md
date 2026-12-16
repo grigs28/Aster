@@ -6,19 +6,22 @@
 ![version](https://img.shields.io/badge/version-0.39.82-blue)
 
 > 2026-12-16：0.39.82 独立单卡/多卡租约组已部署 50/70/71。同域允许多个不可变组：单卡逐组申请/释放，多卡仅同机整组原子申请/释放，不再自动扩容或部分退租；现有客户端缺省使用 `default` 组。详见 `docs/superpowers/specs/2026-12-16-independent-lease-groups-design.md`。
+>
+> 2026-12-17：**0.39.83 多服务器模型级放置：用户已确认设计，实施中、未部署**。目标为删除 `domain_targets` 现行机制与受管域固定节点/`DOMAIN_URL` 回退；同域多机按 `(server_id, domain, model)` 自动候选与动态分流，中心等待、预分配不可变租约组并由节点 adopt；OCR/PADDLEOCR 纳入中心命名空间 `/ocr/mineru/*`、`/paddleocr/*` 与统一对象/权限。0.39.82 不可变租约组规则继续有效。详见 `docs/superpowers/specs/2026-12-17-multi-server-placement-design.md`、外部契约 `docs/OCR-PADDLEOCR中心多机接入改造要求-2026-12-17.md` 与机器路由契约 `docs/contracts/ocr-paddleocr-routes.json`。生产 0.39.82 仍是旧静态路由/直连现状，0.39.83 未部署前不得宣称多机放置或 OCR/PA 中心入口已上线。
 
 ## 访问入口（2026-12-11 起）
 
 | 用途 | 地址 |
 |---|---|
-| 网页 | **https://192.168.0.50:8443**（50 nginx → 本机中心 `127.0.0.1:5569`；中心再按 `domain_targets` 把域请求转发到对应节点（当前 TTS→71，其余→70）；SSO 回调指向 50） |
-| API | `https://192.168.0.50:8443`（中心）；节点域 API `https://192.168.0.70:5569` 仅供运维/直连 |
+| 网页 | **https://192.168.0.50:8443**（50 nginx → 本机中心 `127.0.0.1:5569`；SSO 回调指向 50） |
+| API | `https://192.168.0.50:8443`（中心）；节点域 API（各节点 5569）仅供运维/回环，不对外 |
 | 每机 Agent | `http://<内网IP>:5578`（只对中心 50 放行；节点服务只经 Agent 反代，不单独开端口） |
 
-> 50 只做 Web 入口，不跑生成服务；产出仍在 70 的 `/opt/vLLM/imagehub/output`。
-> 调度关系图见 `docs/调度模型总览-2026-12-11.md` 关系图（定稿）一节。
-> 任务路径（目标）：客户端 → 中心（50）→ 按 `(server_id, domain)` 经 Agent 单端口转发到节点域 API（当前 TTS→71，其余→70）；
-> 中心不直调模型服务端口。“70 只有 Agent”= 无中心/BFF/Web，保留 Agent + 域服务 + 模型服务。
+> 50 只做 Web 入口，不跑生成服务；产出留在执行节点输出目录（例如 70 的 `/opt/vLLM/imagehub/output`）。
+> 调度关系图与术语基准见 `docs/调度模型总览-2026-12-11.md`。
+> 任务路径（0.39.83 目标，实施中未部署）：客户端 → 中心（50）→ 按有效模型配置与动态候选选择 `(server_id, domain, model)` → 经 Agent 单端口转发到节点域 API / 网关；无候选时中心有界等待；中心不直调模型服务端口。
+> **历史状态（0.39.82 及之前，0.39.83 删除）**：`domain_targets` 静态单目标 + 受管域 `DOMAIN_URL` 回退（当时 TTS→71，其余→70）；迁移期文档保留该描述仅作历史说明。
+> “70 只有 Agent”= 该节点无中心/BFF/Web，保留 Agent + 域服务 + 模型服务（部署形态说明，不是固定路由目标）。
 > 50 上 80 为投标系统专用、443 预留，ImageHub 用 8443。
 > 证书：50 使用 **TProxy Root CA 签发**的证书（`/etc/nginx/ssl/imagehub.crt`，SAN=IP:192.168.0.50，2029-03 到期）；
 > 装过 TProxy 根 CA 的机器（`tools` 客户端/系统信任库）访问时不再报证书错误，其它机器需导入 `tproxy-ca.crt`。
@@ -725,6 +728,7 @@ curl -H "X-Api-Key: ih-..." -X POST http://<IP>:5576/api/speak \
 | `POST /api/cluster/heartbeat` · `POST /api/cluster/lease/heartbeat` | 域心跳：旧管理端（管理员鉴权，body `server_id`）与节点专用端（`X-Agent-Token` → sid，忽略 body sid）；P0a Task 2（0.39.61）+ Task 3 节点被动生产者（0.39.62 含 fix round 2，5s 目标节拍+单轮有界，仅可靠生产 IMG/VID，TTS 缺测留 P0b，已push远端 feat/gpu-pool-p0-observability，未部署生产）；P0b Task 1（0.39.64，ASR 仅只读观测覆盖：ASR 网关 `GET /api/queue` + 心跳 ASR 域，未部署）；P0b Task 2（0.39.65，P0a 加固：节点心跳 64 KiB 流式上限且先鉴权后解析、`/api/cluster/status` 新增只读 `server_time`、前端 stale 使用服务端时间校正、生产者按本机只读 shapes 过滤 IMG/VID，未部署）；P0b 第二阶段 Task 1（0.39.66，TTS 完整统一观测适配器：租约等待/加载 active/async/网关 loading_total/Qwen 去重；本地提交未 push 未部署）；P0b 第二阶段 Task 2（0.39.67，OCR/PADDLEOCR 只读 health 观测：`/health` 增加 serving/waiting，BFF 读 5555/5562 映射 OCR/PADDLEOCR 心跳，控制器不可达/unknown/非法跳过不伪造 0；仅 health 观测视图，本地提交未 push 未部署） |
 | `GET /api/settings` · `POST /api/settings` | 后端/门控/锁频设置（持久化到 settings.json） |
 | `POST /api/stress36/start` · `POST /api/stress36/stop` · `GET /api/stress36/status` | 3.6 对话压测 |
+| `/ocr/mineru/*` · `/paddleocr/*` | **0.39.83 目标中心 OCR/PADDLEOCR 命名空间（实施中，未部署）**：`/ocr/mineru/*` 剥前缀回源节点 MinerU 网关 5555，`/paddleocr/layout-parsing`→VL、`/paddleocr/ocr`→v6（节点网关 5562）；Aster 根 `/` 与 `/api/version` 保留平台语义；SSO/API Key，匿名 401；路由/模型/端口/auth/object_kind 以 `docs/contracts/ocr-paddleocr-routes.json` 为准。旧直连 5555/5562 在切换后退出，当前生产 0.39.82 未切换。 |
 
 ### 调度行为
 

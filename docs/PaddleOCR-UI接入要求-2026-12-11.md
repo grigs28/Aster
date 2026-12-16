@@ -3,17 +3,19 @@
 日期：2026-12-11（**2026-12-12 阶段二修订**）  
 对象：PaddleOCR Web UI 维护方（08，`http://192.168.0.8:5553/`）  
 范围：UI 的 `ppocrv6` 和 `vl16` 两个引擎。MinerU 已接入 Aster，不在本文范围。  
-关联：[PaddleOCR 三引擎部署方案](PaddleOCR-三引擎部署方案-2026-12-11.md) · [调度模型总览](调度模型总览-2026-12-11.md)
+关联：[PaddleOCR 三引擎部署方案](PaddleOCR-三引擎部署方案-2026-12-11.md) · [调度模型总览](调度模型总览-2026-12-11.md) · [多服务器模型级放置设计](superpowers/specs/2026-12-17-multi-server-placement-design.md) · [OCR/PADDLEOCR 中心多机接入改造要求](OCR-PADDLEOCR中心多机接入改造要求-2026-12-17.md) · [机器路由契约](contracts/ocr-paddleocr-routes.json)
 
-> **阶段二结论：UI 不改调用代码，只改两个地址。**
+> **2026-12-17 目标状态（用户已确认设计，0.39.83 实施中、未部署）**：PADDLEOCR 纳入中心命名空间 `/paddleocr/*`：`layout-parsing`→VL、`ocr`→v6 为独立模型行/组，中心按 `(server_id,domain,model)` 放置并携带随机 `placement_id` 转发，节点 adopt 兑换租约；外部 UI 配置目标改为中心入口（50:8443），SSO/API Key，匿名 401；旧 5562 直连切换后退出。外部改造按[外部契约](OCR-PADDLEOCR中心多机接入改造要求-2026-12-17.md)；0.39.83 未部署前生产仍为旧直连，不得宣称已中心多机上线。
 >
-> - `OCR_SERVICE_URL` → `http://192.168.0.71:5562`（VL）
-> - `PPOCRV6_SERVICE_URL` → `http://192.168.0.71:5562`（PP-OCRv6）
-> - `MINERU_SERVICE_URL` 保持 `http://192.168.0.71:5555`
+> **历史阶段二结论（0.39.82 及之前）：UI 不改调用代码，只改两个地址。**
 >
-> 5562 是我们的 PaddleOCR 网关；Aster 视同我们**一个租约**。网关内部加载
-> VL/v6、几个 worker、同时/先后/按需加载、一起/分别卸载，全部由我们自理。
-> UI 不实现租约、不接 Agent、不碰 127 控制口。
+> - `OCR_SERVICE_URL` → `http://192.168.0.71:5562`（VL，历史直连）
+> - `PPOCRV6_SERVICE_URL` → `http://192.168.0.71:5562`（PP-OCRv6，历史直连）
+> - `MINERU_SERVICE_URL` 保持 `http://192.168.0.71:5555`（历史直连；0.39.83 目标改中心 `/ocr/mineru/*`）
+>
+> 5562 是我们的 PaddleOCR 网关（历史）；Aster 当时视同我们**一个租约**。网关内部加载
+> VL/v6、几个 worker、同时/先后/按需加载、一起/分别卸载，全部由我们自理（域内执行语义；0.39.83 目标 VL/v6 独立模型行/独立组）。
+> UI 历史上不实现租约、不接 Agent、不碰 127 控制口；0.39.83 目标中心入口负责 Aster SSO/API Key、放置/adopt 与对象定位。
 
 ## 一、先纠正一个事实：UI 不是“一个 ocr_service_url 共用”
 
