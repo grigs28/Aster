@@ -1,9 +1,17 @@
-"""0.39.83 多服务器模型级放置：纯函数形状解析。
+"""0.39.83 多服务器模型级放置：纯函数形状解析、模型心跳与候选打分。
 
 本模块只做纯计算，不读写 settings/数据库/网络：
 - `effective_models(server, domain)`：统一模型行 enabled 并解析通用资源形状；
 - `group_candidates(server, domain, model, free_gpus)`：按配置 cards 生成
-  不可变租约组候选（单卡逐组、多卡同机整组，缺卡不给半组）。
+  不可变租约组候选（单卡逐组、多卡同机整组，缺卡不给半组）；
+- `parse_model_heartbeat(entry)` / `model_heartbeat_fresh(updated, now)` /
+  `selectable_model_heartbeat(entry, updated, now)`：严格解析 §12.4 模型级
+  心跳，缺字段/非法字段不伪造 0，5s 目标节拍、15s 失效、未来 5s 容差；
+- `filter_candidates(candidates, now, input_servers=None)`：候选硬过滤
+  （服务器/域/模型启用、drain、Agent/token、reserved、adopt 能力、
+  available、容量与输入数据位置）；
+- `rank_candidates(candidates, now, rng=None)`：按等待压力、剩余有效容量、
+  最老等待、热卡仅平局排序；≤3 全量比较，>3 用 Power of Two Choices。
 
 enabled 迁移规则（设计 §4.1）：
 - 行内显式布尔 enabled 始终优先；
@@ -19,7 +27,10 @@ from __future__ import annotations
 import hashlib
 import itertools
 import json
+import math
+import random
 import re
+from fractions import Fraction
 from typing import Any, Iterable
 
 GROUP_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -380,3 +391,314 @@ def group_candidates(server: Any, domain: str, model: str,
         })
     groups.sort(key=lambda item: (item["gpus"], item["group_id"]))
     return groups
+
+
+# ==================== 模型级控制心跳（设计 §12.4） ====================
+
+HEARTBEAT_INTERVAL_S = 5.0
+HEARTBEAT_TTL_S = 15.0
+HEARTBEAT_FUTURE_TOLERANCE_S = 5.0
+
+
+def _strict_bool(value: Any):
+    return value if isinstance(value, bool) else None
+
+
+def _strict_nonneg_int(value: Any):
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if value >= 0 else None
+
+
+def _strict_flag01(value: Any):
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if value in (0, 1) else None
+
+
+def _strict_pos_int(value: Any):
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if value > 0 else None
+
+
+def _strict_nonneg_number(value: Any):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(number) or number < 0:
+        return None
+    return number
+
+
+def _strict_gpu_list(value: Any, *, allow_empty: bool):
+    if not isinstance(value, list):
+        return None
+    out = []
+    for item in value:
+        if isinstance(item, bool) or not isinstance(item, int) or item < 0:
+            return None
+        if item not in out:
+            out.append(item)
+    if not allow_empty and not out:
+        return None
+    out.sort()
+    return out
+
+
+def _strict_timestamp(value: Any):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def parse_model_heartbeat(entry: Any):
+    """严格解析 §12.4 模型级心跳元素；任何控制字段缺失/非法返回 None。
+
+    不伪造 0：缺字段不会按 0/False/[] 补齐；`available`/`loaded` 必须严格
+    布尔；能力标志必须严格整数 0/1（放置要求二者均为 1）；`workers` 必须
+    为正整数。
+    """
+    if not isinstance(entry, dict):
+        return None
+    model = entry.get("model")
+    if not isinstance(model, str) or not model:
+        return None
+    group_id = entry.get("group_id")
+    if not isinstance(group_id, str) or not GROUP_ID_RE.fullmatch(group_id):
+        return None
+    active = _strict_nonneg_int(entry.get("active"))
+    queue = _strict_nonneg_int(entry.get("queue"))
+    oldest = _strict_nonneg_number(entry.get("oldest_wait_s"))
+    workers = _strict_pos_int(entry.get("workers"))
+    available = _strict_bool(entry.get("available"))
+    loaded = _strict_bool(entry.get("loaded"))
+    actual_gpus = _strict_gpu_list(entry.get("actual_gpus"),
+                                   allow_empty=True)
+    adopt = _strict_flag01(entry.get("placement_adopt"))
+    center = _strict_flag01(entry.get("center_placement"))
+    if (active is None or queue is None or oldest is None
+            or workers is None or available is None or loaded is None
+            or actual_gpus is None or adopt is None or center is None):
+        return None
+    return {
+        "model": model,
+        "group_id": group_id,
+        "active": active,
+        "queue": queue,
+        "oldest_wait_s": oldest,
+        "workers": workers,
+        "available": available,
+        "loaded": loaded,
+        "actual_gpus": actual_gpus,
+        "placement_adopt": adopt,
+        "center_placement": center,
+    }
+
+
+def model_heartbeat_fresh(updated: Any, now: Any,
+                          ttl_s: float = HEARTBEAT_TTL_S,
+                          future_tolerance_s: float =
+                          HEARTBEAT_FUTURE_TOLERANCE_S):
+    """心跳时间新鲜度：超过 15s 或未来超过 5s 视为失效；非法时间失效。"""
+    u = _strict_timestamp(updated)
+    n = _strict_timestamp(now)
+    if u is None or n is None:
+        return False
+    age = n - u
+    if not math.isfinite(age):
+        return False
+    return -float(future_tolerance_s) <= age <= float(ttl_s)
+
+
+def selectable_model_heartbeat(entry: Any, updated: Any, now: Any):
+    """可参与候选/就绪判定：完整合法、新鲜、available=true 且双能力=1。"""
+    parsed = parse_model_heartbeat(entry)
+    if parsed is None:
+        return None
+    if not model_heartbeat_fresh(updated, now):
+        return None
+    if parsed["available"] is not True:
+        return None
+    if parsed["placement_adopt"] != 1 or parsed["center_placement"] != 1:
+        return None
+    return parsed
+
+
+# ==================== 候选硬过滤与动态打分（设计 §5 / §7.1 / §7.2） ====================
+
+def filter_candidates(candidates: Any, now: Any, *, input_servers=None):
+    """过滤掉不满足放置条件的候选；输入候选不被修改。
+
+    候选 dict 需包含：
+    - 心跳 §12.4 字段（model/group_id/active/queue/oldest_wait_s/workers/
+      available/loaded/actual_gpus/placement_adopt/center_placement）与
+      updated 接收时间戳；
+    - 候选身份/配置：server_id/domain/model/gpus/reserved_gpus；
+    - 硬过滤标记：server_enabled/domain_enabled/model_enabled/drain/
+      agent_online/token_ok/data_allowed（缺字段 fail-closed）；
+    - 可选容量/热度：capacity/effective_workers/remaining_capacity/hot。
+    input_servers=None 表示无输入数据位置约束；集合（含空集）为硬约束，
+    绑定输入但位置未知时返回空候选（等待而非去其它节点报不存在）。
+    """
+    if not isinstance(candidates, (list, tuple)):
+        return []
+    required_servers = None
+    if input_servers is not None:
+        try:
+            required_servers = set(
+                str(s) for s in input_servers if s is not None)
+        except TypeError:
+            return []
+    out = []
+    for raw in candidates:
+        if not isinstance(raw, dict):
+            continue
+        sid = raw.get("server_id")
+        domain = raw.get("domain")
+        model = raw.get("model")
+        if not isinstance(sid, str) or not sid:
+            continue
+        if not isinstance(domain, str) or not domain:
+            continue
+        dom = _normalize_domain(domain)
+        if dom not in _DOMAINS:
+            continue
+        if not isinstance(model, str) or not model:
+            continue
+        hb = selectable_model_heartbeat(raw, raw.get("updated"), now)
+        if hb is None or hb["model"] != model:
+            continue
+        # 服务器/域/模型启用、drain、Agent/token 与数据位置为硬约束；
+        # 缺字段同样 fail-closed，不默认放行。
+        if raw.get("server_enabled") is not True:
+            continue
+        if raw.get("domain_enabled") is not True:
+            continue
+        if raw.get("model_enabled") is not True:
+            continue
+        if raw.get("drain") is not False:
+            continue
+        if raw.get("agent_online") is not True:
+            continue
+        if raw.get("token_ok") is not True:
+            continue
+        if raw.get("data_allowed") is not True:
+            continue
+        if required_servers is not None and sid not in required_servers:
+            continue
+        gpus = _strict_gpu_list(raw.get("gpus"), allow_empty=False)
+        if gpus is None:
+            continue
+        raw_reserved = raw.get("reserved_gpus")
+        if not isinstance(raw_reserved, list):
+            continue
+        reserved = _strict_gpu_list(raw_reserved, allow_empty=True)
+        if reserved is None:
+            continue
+        if set(gpus) & set(reserved) or set(hb["actual_gpus"]) & set(reserved):
+            continue
+        workers = hb["workers"]
+        cap = raw.get("capacity")
+        if cap is not None:
+            cap = _strict_pos_int(cap)
+            if cap is None:
+                continue
+        eff_raw = raw.get("effective_workers")
+        if eff_raw is not None:
+            ew = _strict_pos_int(eff_raw)
+            if ew is None:
+                continue
+        else:
+            ew = min(workers, cap) if cap is not None else workers
+        rem_raw = raw.get("remaining_capacity")
+        if rem_raw is not None:
+            rem = _strict_nonneg_int(rem_raw)
+            if rem is None:
+                continue
+            remaining = rem
+        else:
+            remaining = max(0, ew - hb["active"])
+        if remaining <= 0:
+            continue
+        hot = raw.get("hot", False)
+        if not isinstance(hot, bool):
+            continue
+        item = dict(raw)
+        item.update({
+            "server_id": sid,
+            "domain": dom,
+            "model": model,
+            "group_id": hb["group_id"],
+            "gpus": list(gpus),
+            "actual_gpus": list(hb["actual_gpus"]),
+            "active": hb["active"],
+            "queue": hb["queue"],
+            "oldest_wait_s": hb["oldest_wait_s"],
+            "workers": workers,
+            "available": hb["available"],
+            "loaded": hb["loaded"],
+            "placement_adopt": hb["placement_adopt"],
+            "center_placement": hb["center_placement"],
+            "effective_workers": int(ew),
+            "remaining_capacity": int(remaining),
+            "hot": hot,
+        })
+        out.append(item)
+    return out
+
+
+def _candidate_rank_key(item: dict):
+    """排序键（越小越优）：
+    1. 预计等待压力 (active+queue)/有效 worker 配额，低者优先；
+    2. 剩余有效容量，高者优先；
+    3. 最老等待，低者优先（公平/避免加剧已有长等待）；
+    4. 热模型/热租约仅在前三项平局时加分；不包含服务器 ID/IP。
+    """
+    pressure = Fraction(
+        int(item["active"]) + int(item["queue"]),
+        int(item["effective_workers"]))
+    try:
+        oldest = Fraction(item["oldest_wait_s"])
+    except (TypeError, ValueError):
+        oldest = Fraction(str(item["oldest_wait_s"]))
+    is_hot = bool(item.get("hot") is True or item.get("loaded") is True)
+    return (
+        pressure,
+        -int(item["remaining_capacity"]),
+        oldest,
+        0 if is_hot else 1,
+    )
+
+
+def rank_candidates(candidates: Any, now: Any, rng=None):
+    """过滤并按动态打分排序候选；≤3 全量比较，>3 使用 Power of Two Choices。
+
+    排序只使用等待压力、剩余有效容量、最老等待与热卡平局加分，不按服务器
+    ID/IP 或固定比例分支。rng 为可选扩展（测试/采样用）；默认以 now 派生
+    确定性随机源，保证相同 (candidates, now) 纯函数结果一致。
+    """
+    valid = filter_candidates(candidates, now)
+    if len(valid) <= 3:
+        return sorted(valid, key=_candidate_rank_key)
+    if rng is None:
+        # 纯函数：相同 (candidates, now) 得到相同排序；生产 time.time() 变化。
+        rng = random.Random(repr(now))
+    remaining = list(valid)
+    ordered = []
+    while remaining:
+        if len(remaining) == 1:
+            ordered.append(remaining.pop())
+            break
+        i, j = rng.sample(range(len(remaining)), 2)
+        best = i if (_candidate_rank_key(remaining[i])
+                     <= _candidate_rank_key(remaining[j])) else j
+        ordered.append(remaining.pop(best))
+    return ordered

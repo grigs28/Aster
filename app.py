@@ -8169,6 +8169,7 @@ def _cluster_observation_snapshot():
         raw_status = []
         for (sid, dom), st in list(_cluster_status.items()):
             st = dict(st) if isinstance(st, dict) else {}
+            raw_models = st.get("models")
             raw_status.append({
                 "server_id": str(st.get("server_id") or sid),
                 "domain": str(st.get("domain") or dom),
@@ -8179,6 +8180,7 @@ def _cluster_observation_snapshot():
                 "oldest_wait_s": st.get("oldest_wait_s"),
                 "loaded_raw": st.get("loaded"),
                 "gpu_usage_raw": st.get("gpu_usage"),
+                "models_raw": raw_models if isinstance(raw_models, list) else [],
                 "updated": _cluster_as_float(st.get("updated"), 0.0),
             })
 
@@ -8213,6 +8215,7 @@ def _cluster_observation_snapshot():
             gpu_usage = {}
         row["loaded"] = loaded
         row["gpu_usage"] = gpu_usage
+        row["models"] = copy.deepcopy(row.pop("models_raw", []))
         domains_copy.append(row)
 
     servers_cfg = [s for s in _servers_cfg() if isinstance(s, dict)]
@@ -8726,6 +8729,30 @@ def _cluster_hb_oldest_wait(req):
     return number
 
 
+_CLUSTER_HB_MAX_MODELS = 256
+
+
+def _cluster_hb_models(req):
+    """校验可选 models 数组结构；控制字段合法性由候选解析严格判定。
+
+    缺字段/非法控制字段不在这里伪造默认值，原样保存在心跳状态中，
+    后续候选/就绪判定会 fail-closed 排除，不会当作 0/False 可选。
+    """
+    raw = req.get("models")
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise HTTPException(400, "models 必须是数组")
+    if len(raw) > _CLUSTER_HB_MAX_MODELS:
+        raise HTTPException(400, "models 数量超出上限")
+    out = []
+    for item in raw:
+        if not isinstance(item, dict):
+            raise HTTPException(400, "models 元素必须是对象")
+        out.append(copy.deepcopy(item))
+    return out
+
+
 def _cluster_hb_payload(req):
     """校验并规范化心跳负载；错误输入明确 400，不写内存/DB。"""
     if not isinstance(req, dict):
@@ -8767,6 +8794,7 @@ def _cluster_hb_payload(req):
         "oldest_wait_s": _cluster_hb_oldest_wait(req),
         "loaded": json.dumps(loaded),
         "gpu_usage": json.dumps(gpu_usage),
+        "models": _cluster_hb_models(req),
     }
 
 
@@ -8790,6 +8818,7 @@ def _cluster_heartbeat_put(server_id: str, req: dict) -> dict:
           "queue_depth": hb["queue_depth"],
           "oldest_wait_s": hb["oldest_wait_s"],
           "loaded": hb["loaded"], "gpu_usage": hb["gpu_usage"],
+          "models": hb["models"],
           "updated": time.time()}
     with _cluster_cv:
         _cluster_status[(sid, dom)] = st
@@ -8817,6 +8846,316 @@ def _cluster_heartbeat_put(server_id: str, req: dict) -> dict:
     except Exception:
         logger.warning("cluster heartbeat 写入失败", exc_info=True)
     return {"ok": True}
+
+
+def _cluster_domain_cfg_enabled(server, domain):
+    if not isinstance(server, dict):
+        return False
+    domains = server.get("domains")
+    if not isinstance(domains, dict):
+        return False
+    dom = str(domain or "").upper()
+    cfg = domains.get(dom)
+    if not isinstance(cfg, dict):
+        for key, value in domains.items():
+            if str(key).upper() == dom and isinstance(value, dict):
+                cfg = value
+                break
+    return isinstance(cfg, dict) and cfg.get("enabled") is True
+
+
+def _cluster_candidate_agent_ready(sid, server):
+    """候选要求：Agent 在线新鲜（身份匹配）且本节点 Agent token 已配置。"""
+    if sid == "local":
+        cfg = _agent_local_cfg()
+        token_ok = bool(_settings.get("local_agent_token_hash"))
+    else:
+        cfg = server
+        token_ok = bool((server or {}).get("agent_token_hash"))
+    try:
+        st = _agent_status_get(sid, cfg)
+    except Exception:
+        st = {}
+    online = isinstance(st, dict) and st.get("online") is True
+    return online, token_ok
+
+
+def _cluster_candidate_leases_snapshot():
+    with _cluster_cv:
+        out = []
+        for l in list(_cluster_leases.values()):
+            if not isinstance(l, dict):
+                continue
+            gpus = set(_cluster_gpu_int_list(l.get("gpus")))
+            out.append({
+                "lease_id": str(l.get("lease_id") or ""),
+                "server_id": str(l.get("server_id") or ""),
+                "domain": str(l.get("domain") or "").upper(),
+                "group_id": _cluster_stored_group_id(l.get("group_id")),
+                "gpus": gpus,
+                "workers": _cluster_as_int(l.get("workers"), 0),
+                "mem_budget_mb": _cluster_as_int(
+                    l.get("mem_budget_mb"), 0),
+                "state": str(l.get("state") or ""),
+            })
+        return out
+
+
+def _cluster_server_entries():
+    """返回 (sid, server_cfg) 只读视图：含本机 local 与中心配置服务器。"""
+    out = []
+    seen = set()
+    local = _cluster_local_server_cfg()
+    local_sid = str(local.get("id") or "local")
+    out.append((local_sid, local))
+    seen.add(local_sid)
+    for s in _servers_cfg():
+        if not isinstance(s, dict):
+            continue
+        sid = str(s.get("id") or "")
+        if not sid or sid in seen:
+            continue
+        seen.add(sid)
+        out.append((sid, s))
+    return out
+
+
+def _cluster_placement_candidates(domain, model, *, now=None,
+                                  input_servers=None):
+    """按 (domain, model) 生成过滤并排序后的中心放置候选（只读）。
+
+    过滤链：服务器/域/模型 enabled、drain、Agent/token、同域 unknown/
+    draining/expired fail-closed、模型级心跳新鲜完整且 available+双能力、
+    reserved、组容量/整组空闲卡、输入数据位置硬约束。
+    未接模型心跳（无 models 或全部非法/过期）的域返回空，不进入多机放置。
+    """
+    dom = str(domain or "").upper()
+    if dom not in _CLUSTER_DOMAINS:
+        return []
+    if not isinstance(model, str) or not model:
+        return []
+    if now is None:
+        now = time.time()
+    if (isinstance(now, bool) or not isinstance(now, (int, float))
+            or not math.isfinite(float(now))):
+        return []
+    allowed_servers = None
+    if input_servers is not None:
+        try:
+            allowed_servers = set(
+                str(s) for s in input_servers if s is not None)
+        except TypeError:
+            allowed_servers = set()
+    leases = _cluster_candidate_leases_snapshot()
+    candidates = []
+    for sid, server in _cluster_server_entries():
+        if not isinstance(server, dict):
+            continue
+        if server.get("enabled", True) is not True:
+            continue
+        if server.get("drain") is True:
+            continue
+        if not _cluster_domain_cfg_enabled(server, dom):
+            continue
+        try:
+            eff_models = {row["model"]: row
+                          for row in placement.effective_models(server, dom)}
+        except Exception:
+            eff_models = {}
+        eff_row = eff_models.get(model)
+        if not isinstance(eff_row, dict) or eff_row.get("enabled") is not True:
+            continue
+        online, token_ok = _cluster_candidate_agent_ready(sid, server)
+        if not online or not token_ok:
+            continue
+        sid_leases = [l for l in leases
+                      if l["server_id"] == sid and l["domain"] == dom]
+        if any(l["state"] in ("unknown", "draining", "expired")
+               for l in sid_leases):
+            continue
+        with _cluster_cv:
+            st = _cluster_status.get((sid, dom))
+            if not isinstance(st, dict):
+                continue
+            updated = st.get("updated")
+            raw_models = st.get("models")
+            raw_models = (copy.deepcopy(raw_models)
+                          if isinstance(raw_models, list) else [])
+        if not raw_models:
+            continue
+        try:
+            groups = placement.group_candidates(server, dom, model, None)
+        except Exception:
+            groups = []
+        by_gid = {}
+        for g in groups:
+            if isinstance(g, dict) and isinstance(g.get("group_id"), str):
+                by_gid.setdefault(g["group_id"], g)
+        if not by_gid:
+            continue
+        try:
+            free = set(int(g) for g in _cluster_free_gpus(sid))
+        except Exception:
+            free = set()
+        reserved_raw = server.get("reserved_gpus")
+        if reserved_raw is None:
+            reserved_raw = []
+        data_allowed = (allowed_servers is None or sid in allowed_servers)
+        seen_gids = set()
+        for entry in raw_models:
+            hb = placement.selectable_model_heartbeat(entry, updated, now)
+            if hb is None or hb["model"] != model:
+                continue
+            gid = hb["group_id"]
+            if gid in seen_gids:
+                continue
+            seen_gids.add(gid)
+            group = by_gid.get(gid)
+            if group is None:
+                continue
+            try:
+                group_gpus = {int(g) for g in (group.get("gpus") or [])}
+                group_workers = int(group.get("workers") or 0)
+                group_capacity = int(group.get("capacity") or 0)
+                group_mem = int(group.get("mem") or 0)
+            except (TypeError, ValueError):
+                continue
+            if not group_gpus or group_workers <= 0 or group_capacity <= 0:
+                continue
+            actual = set(hb["actual_gpus"])
+            if actual and actual != group_gpus:
+                continue
+            if hb["loaded"] and actual != group_gpus:
+                continue
+            ew = min(group_capacity, hb["workers"])
+            if ew <= 0:
+                continue
+            active_leases = [l for l in sid_leases
+                             if l["group_id"] == gid
+                             and l["state"] == "active"]
+            if len(active_leases) > 1:
+                continue
+            if active_leases:
+                lease = active_leases[0]
+                if (set(lease["gpus"]) != group_gpus
+                        or int(lease["workers"]) != group_workers
+                        or int(lease["mem_budget_mb"]) != group_mem):
+                    continue
+                remaining = ew - hb["active"]
+                if remaining <= 0:
+                    continue
+                hot = True
+            else:
+                if not group_gpus <= free:
+                    continue
+                remaining = ew - hb["active"]
+                if remaining <= 0:
+                    continue
+                hot = False
+            candidates.append({
+                "server_id": sid,
+                "domain": dom,
+                "model": model,
+                "group_id": gid,
+                "gpus": sorted(group_gpus),
+                "cards": int(group.get("cards") or len(group_gpus)),
+                "capacity": group_capacity,
+                "effective_workers": ew,
+                "remaining_capacity": remaining,
+                "hot": hot,
+                "active": hb["active"],
+                "queue": hb["queue"],
+                "oldest_wait_s": hb["oldest_wait_s"],
+                "workers": hb["workers"],
+                "available": hb["available"],
+                "loaded": hb["loaded"],
+                "actual_gpus": list(hb["actual_gpus"]),
+                "placement_adopt": hb["placement_adopt"],
+                "center_placement": hb["center_placement"],
+                "updated": updated,
+                "server_enabled": True,
+                "domain_enabled": True,
+                "model_enabled": True,
+                "drain": False,
+                "agent_online": online,
+                "token_ok": token_ok,
+                "reserved_gpus": copy.deepcopy(reserved_raw),
+                "data_allowed": data_allowed,
+            })
+    return placement.rank_candidates(candidates, now)
+
+
+def _cluster_multi_server_ready(domain, now=None):
+    """域多机就绪：至少两台启用且 Agent/token 可用的服务器有有效模型配置，
+    且上报新鲜、完整、available=true、placement_adopt=1/center_placement=1
+    的模型级心跳（group_id 与配置组形状一致）。
+
+    只有旧域级心跳、模型心跳缺失/非法/过期/无能力标志时一律 false；
+    不把框架/配置存在冒充为多机就绪。本函数只读，不参与控制。
+    """
+    dom = str(domain or "").upper()
+    if dom not in _CLUSTER_DOMAINS:
+        return False
+    if now is None:
+        now = time.time()
+    if (isinstance(now, bool) or not isinstance(now, (int, float))
+            or not math.isfinite(float(now))):
+        return False
+    with _cluster_cv:
+        snapshot = {}
+        for key, st in list(_cluster_status.items()):
+            if not isinstance(st, dict):
+                continue
+            raw_models = st.get("models")
+            snapshot[key] = (
+                st.get("updated"),
+                copy.deepcopy(raw_models)
+                if isinstance(raw_models, list) else [])
+    ready = set()
+    for sid, server in _cluster_server_entries():
+        if not isinstance(server, dict):
+            continue
+        if server.get("enabled", True) is not True:
+            continue
+        if server.get("drain") is True:
+            continue
+        if not _cluster_domain_cfg_enabled(server, dom):
+            continue
+        online, token_ok = _cluster_candidate_agent_ready(sid, server)
+        if not online or not token_ok:
+            continue
+        try:
+            eff_models = {row["model"]: row
+                          for row in placement.effective_models(server, dom)}
+        except Exception:
+            eff_models = {}
+        enabled_models = {m for m, row in eff_models.items()
+                          if isinstance(row, dict)
+                          and row.get("enabled") is True}
+        if not enabled_models:
+            continue
+        updated, raw_models = snapshot.get((sid, dom), (None, []))
+        if not raw_models:
+            continue
+        group_ids = {}
+        for entry in raw_models:
+            hb = placement.selectable_model_heartbeat(entry, updated, now)
+            if hb is None or hb["model"] not in enabled_models:
+                continue
+            model = hb["model"]
+            if model not in group_ids:
+                try:
+                    groups = placement.group_candidates(
+                        server, dom, model, None)
+                except Exception:
+                    groups = []
+                group_ids[model] = {
+                    g.get("group_id") for g in groups
+                    if isinstance(g, dict)}
+            if hb["group_id"] in group_ids[model]:
+                ready.add(sid)
+                break
+    return len(ready) >= 2
 
 
 @app.post("/api/cluster/heartbeat")

@@ -31,6 +31,7 @@ from fastapi.testclient import TestClient
 from starlette.requests import Request
 
 import app as imagehub  # noqa: E402
+import placement  # noqa: E402
 
 ADMIN_TOKEN = "test-admin-token"
 
@@ -1830,6 +1831,392 @@ class ComfyControlOrderTests(_ProducerTestBase):
         self.assertIsNone(holder[-1]["confirmed_model"])
         self.assertEqual(seen_locked, [])
         self.assertFalse(imagehub._comfy_lock.locked())
+
+
+class ClusterModelHeartbeatTests(_TempDBTestCase):
+    """0.39.83 Task 3：模型级心跳、候选过滤/打分与域级兼容。"""
+
+    DOMAIN = "IMG"
+    MODEL = "qwen"
+
+    def _model_server(self, sid, token, gpus=(0,), workers=1, cards=1,
+                      enabled=True, drain=False, token_ok=True,
+                      domain_enabled=True, model_enabled=True,
+                      reserved=None):
+        s = _server(sid, token, enabled=enabled)
+        s["drain"] = drain
+        if not token_ok:
+            s["agent_token_hash"] = ""
+        s["reserved_gpus"] = list(reserved or [])
+        s["domains"] = {
+            self.DOMAIN: {
+                "enabled": domain_enabled,
+                "managed": True,
+                "models": {
+                    self.MODEL: {
+                        "enabled": model_enabled,
+                        "gpus": list(gpus),
+                        "workers": workers,
+                        "cards": cards,
+                        "concurrency": max(1, workers),
+                    },
+                },
+            },
+        }
+        return s
+
+    def _publish_agent(self, sid, gpus=(0,), online=True):
+        s = imagehub._server_cfg_by_id(sid)
+        st = {
+            "online": bool(online),
+            "gpus": [{"index": int(g)} for g in gpus],
+            "managed_gpus": [int(g) for g in gpus],
+            "checked": time.time(),
+            "address": str((s or {}).get("address") or ""),
+            "agent_port": imagehub._agent_port(s),
+            "config_epoch": imagehub._server_config_epoch(s),
+        }
+        with imagehub._agent_status_lock:
+            imagehub._agent_status[sid] = st
+
+    def _set_two_servers(self, **overrides):
+        a = self._model_server("srv-a", "tok-a", **overrides)
+        b = self._model_server("srv-b", "tok-b", **overrides)
+        imagehub._settings["servers"] = [a, b]
+        self._publish_agent("srv-a")
+        self._publish_agent("srv-b")
+        return a, b
+
+    def _mhb(self, **overrides):
+        h = {
+            "model": self.MODEL,
+            "group_id": placement.make_group_id(
+                self.DOMAIN, self.MODEL, [0]),
+            "active": 0,
+            "queue": 0,
+            "oldest_wait_s": 0.0,
+            "workers": 1,
+            "available": True,
+            "loaded": False,
+            "actual_gpus": [0],
+            "placement_adopt": 1,
+            "center_placement": 1,
+        }
+        h.update(overrides)
+        return h
+
+    def _post_models(self, sid="srv-a", token="tok-a", models=None,
+                     **payload_overrides):
+        p = self._base_payload(domain=self.DOMAIN,
+                               **payload_overrides)
+        if models is not None:
+            p["models"] = models
+        return self._node_post(p, token=token)
+
+    def _status_now(self, sid="srv-a"):
+        return imagehub._cluster_status[(sid, self.DOMAIN)]["updated"]
+
+    def test_models_accepted_domain_fields_compatible_and_legacy_clears(self):
+        a, _ = self._set_two_servers()
+        hb = self._mhb(active=1, queue=2, oldest_wait_s=3.5)
+        r = self._post_models(models=[hb], active_jobs=1, queue_depth=2,
+                              oldest_wait_s=3.5)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json(), {"ok": True})
+        st = imagehub._cluster_status[("srv-a", "IMG")]
+        # 域级字段保持原语义
+        self.assertEqual(st["active_jobs"], 1)
+        self.assertEqual(st["queue_depth"], 2)
+        self.assertEqual(st["oldest_wait_s"], 3.5)
+        self.assertEqual(st["lease_id"], "lease-1")
+        self.assertEqual(st["epoch"], 2)
+        # 模型心跳按 §12.4 原始字段保存
+        self.assertEqual(len(st["models"]), 1)
+        self.assertEqual(st["models"][0]["model"], self.MODEL)
+        self.assertEqual(st["models"][0]["group_id"], hb["group_id"])
+        self.assertEqual(st["models"][0]["active"], 1)
+        self.assertEqual(st["models"][0]["queue"], 2)
+        self.assertEqual(st["models"][0]["oldest_wait_s"], 3.5)
+        self.assertEqual(st["models"][0]["workers"], 1)
+        self.assertIs(st["models"][0]["available"], True)
+        self.assertIs(st["models"][0]["loaded"], False)
+        self.assertEqual(st["models"][0]["actual_gpus"], [0])
+        self.assertEqual(st["models"][0]["placement_adopt"], 1)
+        self.assertEqual(st["models"][0]["center_placement"], 1)
+        rows = self._db_rows()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0][4], 1)
+        self.assertEqual(rows[0][5], 2)
+
+        # 旧节点/旧载荷不带 models：域级字段兼容且旧模型心跳必须清除，
+        # 不能把上一次的模型心跳永久沿用。
+        r = self._post_models(models=None, active_jobs=0, queue_depth=0)
+        self.assertEqual(r.status_code, 200, r.text)
+        st = imagehub._cluster_status[("srv-a", "IMG")]
+        self.assertEqual(st["models"], [])
+        self.assertEqual(st["active_jobs"], 0)
+
+        # 旧管理员端点同样兼容 models 字段
+        r = self._admin_post(dict(
+            self._base_payload(server_id="srv-a"), models=[hb]))
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(
+            len(imagehub._cluster_status[("srv-a", "IMG")]["models"]), 1)
+
+    def test_models_malformed_structure_400_without_write(self):
+        self._set_two_servers()
+        bad_models = [
+            "not-a-list",
+            {"model": self.MODEL},
+            123,
+            [1],
+            ["not-object"],
+            [None],
+            [{"model": "qwen"}] * 257,
+        ]
+        for bad in bad_models:
+            with self.subTest(models=bad):
+                r = self._post_models(models=bad)
+                self.assertEqual(r.status_code, 400, r.text)
+                self.assertEqual(imagehub._cluster_status, {})
+                self.assertEqual(self._db_rows(), [])
+
+    def test_missing_or_illegal_control_fields_not_faked_or_selectable(self):
+        self._set_two_servers()
+        # 缺字段：心跳可写入，但不得补默认 0，且该模型/组不可选
+        incomplete = self._mhb()
+        incomplete.pop("active")
+        r = self._post_models(models=[incomplete])
+        self.assertEqual(r.status_code, 200, r.text)
+        st = imagehub._cluster_status[("srv-a", "IMG")]
+        self.assertNotIn("active", st["models"][0])
+        now = st["updated"]
+        self.assertEqual(imagehub._cluster_placement_candidates(
+            self.DOMAIN, self.MODEL, now=now), [])
+        self.assertFalse(imagehub._cluster_multi_server_ready(
+            self.DOMAIN, now=now))
+
+        # 非法字段：原样保存但不伪造 0，仍不可选
+        bad_values = [
+            {"active": -1}, {"queue": True}, {"oldest_wait_s": None},
+            {"workers": 0}, {"available": 1}, {"loaded": "no"},
+            {"actual_gpus": ["0"]}, {"placement_adopt": True},
+            {"center_placement": 0},
+        ]
+        for override in bad_values:
+            with self.subTest(override=override):
+                bad = self._mhb(**override)
+                r = self._post_models(models=[bad])
+                self.assertEqual(r.status_code, 200, r.text)
+                st = imagehub._cluster_status[("srv-a", "IMG")]
+                now = st["updated"]
+                # 写入值保持原样（未伪造 0/布尔转换）
+                key = next(iter(override))
+                self.assertEqual(st["models"][0][key], override[key])
+                self.assertEqual(imagehub._cluster_placement_candidates(
+                    self.DOMAIN, self.MODEL, now=now), [])
+
+        # 冷节点显式 available=true、active/queue=0 与两个能力标志才可候选
+        r = self._post_models(models=[self._mhb()])
+        self.assertEqual(r.status_code, 200, r.text)
+        now = self._status_now()
+        cands = imagehub._cluster_placement_candidates(
+            self.DOMAIN, self.MODEL, now=now)
+        self.assertEqual([c["server_id"] for c in cands], ["srv-a"])
+        self.assertFalse(imagehub._cluster_multi_server_ready(
+            self.DOMAIN, now=now))
+
+    def test_cold_model_heartbeat_candidates_and_multi_server_readiness(self):
+        self._set_two_servers()
+        # 仅域级心跳（无 models）：域级兼容但候选为空、不得标记多机就绪
+        for sid, tok in (("srv-a", "tok-a"), ("srv-b", "tok-b")):
+            self.assertEqual(self._post_models(sid, tok).status_code, 200)
+        now = time.time()
+        self.assertEqual(imagehub._cluster_placement_candidates(
+            self.DOMAIN, self.MODEL, now=now), [])
+        self.assertFalse(imagehub._cluster_multi_server_ready(
+            self.DOMAIN, now=now))
+
+        # 两节点显式上报冷节点完整模型心跳 -> 两候选 + 多机就绪
+        hb = self._mhb()
+        self.assertEqual(self._post_models(
+            "srv-a", "tok-a", models=[hb]).status_code, 200)
+        self.assertEqual(self._post_models(
+            "srv-b", "tok-b", models=[hb]).status_code, 200)
+        now = max(self._status_now("srv-a"), self._status_now("srv-b"))
+        # 对齐两节点接收时间，精确验证 15s/5s 边界
+        for sid in ("srv-a", "srv-b"):
+            imagehub._cluster_status[(sid, "IMG")]["updated"] = now
+        cands = imagehub._cluster_placement_candidates(
+            self.DOMAIN, self.MODEL, now=now)
+        self.assertEqual({c["server_id"] for c in cands},
+                         {"srv-a", "srv-b"})
+        for c in cands:
+            self.assertEqual(c["active"], 0)
+            self.assertEqual(c["queue"], 0)
+            self.assertEqual(c["remaining_capacity"], 1)
+            self.assertEqual(c["gpus"], [0])
+        self.assertTrue(imagehub._cluster_multi_server_ready(
+            self.DOMAIN, now=now))
+
+        # 15s 失效边界：恰好 15s 仍有效，>15s 失效
+        self.assertEqual(len(imagehub._cluster_placement_candidates(
+            self.DOMAIN, self.MODEL, now=now + 15.0)), 2)
+        self.assertEqual(imagehub._cluster_placement_candidates(
+            self.DOMAIN, self.MODEL, now=now + 15.01), [])
+        self.assertFalse(imagehub._cluster_multi_server_ready(
+            self.DOMAIN, now=now + 15.01))
+
+        # 未来 5s 容差边界：恰好 5s 有效，>5s 失效（单节点失效即不多机就绪）
+        old = imagehub._cluster_status[("srv-b", "IMG")]["updated"]
+        imagehub._cluster_status[("srv-b", "IMG")]["updated"] = now + 5.0
+        cands = imagehub._cluster_placement_candidates(
+            self.DOMAIN, self.MODEL, now=now)
+        self.assertEqual({c["server_id"] for c in cands},
+                         {"srv-a", "srv-b"})
+        imagehub._cluster_status[("srv-b", "IMG")]["updated"] = now + 5.01
+        cands = imagehub._cluster_placement_candidates(
+            self.DOMAIN, self.MODEL, now=now)
+        self.assertEqual([c["server_id"] for c in cands], ["srv-a"])
+        self.assertFalse(imagehub._cluster_multi_server_ready(
+            self.DOMAIN, now=now))
+        imagehub._cluster_status[("srv-b", "IMG")]["updated"] = old
+
+    def test_candidate_filters_config_agent_token_reserved_caps_and_data(self):
+        self._set_two_servers()
+        hb = self._mhb()
+        for sid, tok in (("srv-a", "tok-a"), ("srv-b", "tok-b")):
+            self.assertEqual(self._post_models(
+                sid, tok, models=[hb]).status_code, 200)
+        now = max(self._status_now("srv-a"), self._status_now("srv-b"))
+
+        def sids():
+            return [c["server_id"] for c in
+                    imagehub._cluster_placement_candidates(
+                        self.DOMAIN, self.MODEL, now=now)]
+
+        self.assertEqual(set(sids()), {"srv-a", "srv-b"})
+
+        # 数据位置硬约束：已有输入对象只允许去持有节点；未知位置 fail-closed
+        self.assertEqual(
+            [c["server_id"] for c in imagehub._cluster_placement_candidates(
+                self.DOMAIN, self.MODEL, now=now,
+                input_servers={"srv-b"})],
+            ["srv-b"])
+        self.assertEqual(imagehub._cluster_placement_candidates(
+            self.DOMAIN, self.MODEL, now=now, input_servers=set()), [])
+
+        # 各过滤条件逐一使对应服务器退出候选
+        cases = [
+            ("server_disabled", {"enabled": False}, False),
+            ("drain", {"drain": True}, False),
+            ("domain_disabled", {"domain_enabled": False}, False),
+            ("model_disabled", {"model_enabled": False}, False),
+            ("token_missing", {"token_ok": False}, False),
+            ("reserved", {"reserved": [0]}, False),
+        ]
+        base_a = copy.deepcopy(imagehub._settings["servers"][0])
+        for name, override, _ in cases:
+            with self.subTest(case=name):
+                imagehub._settings["servers"][0] = self._model_server(
+                    "srv-a", "tok-a", **override)
+                self.assertEqual(sids(), ["srv-b"])
+                imagehub._settings["servers"][0] = copy.deepcopy(base_a)
+
+        # Agent 离线：无 Agent 状态，候选与多机就绪均不得放行
+        self.assertTrue(imagehub._cluster_multi_server_ready(
+            self.DOMAIN, now=now))
+        with imagehub._agent_status_lock:
+            saved_agent = dict(imagehub._agent_status["srv-a"])
+            imagehub._agent_status["srv-a"] = dict(saved_agent, online=False)
+        self.assertEqual(sids(), ["srv-b"])
+        self.assertFalse(imagehub._cluster_multi_server_ready(
+            self.DOMAIN, now=now))
+        with imagehub._agent_status_lock:
+            imagehub._agent_status.pop("srv-a")
+        self.assertEqual(sids(), ["srv-b"])
+        self.assertFalse(imagehub._cluster_multi_server_ready(
+            self.DOMAIN, now=now))
+        with imagehub._agent_status_lock:
+            imagehub._agent_status["srv-a"] = saved_agent
+        self.assertTrue(imagehub._cluster_multi_server_ready(
+            self.DOMAIN, now=now))
+
+        # 能力标志/available/实际 GPU 不一致：对应服务器不可选
+        bad_hb_cases = [
+            {"placement_adopt": 0},
+            {"center_placement": 0},
+            {"available": False},
+            {"loaded": True, "actual_gpus": [1]},
+        ]
+        for override in bad_hb_cases:
+            with self.subTest(model_hb=override):
+                bad = self._mhb(**override)
+                self.assertEqual(self._post_models(
+                    "srv-a", "tok-a", models=[bad]).status_code, 200)
+                now = self._status_now("srv-a")
+                got = imagehub._cluster_placement_candidates(
+                    self.DOMAIN, self.MODEL, now=now)
+                self.assertEqual({c["server_id"] for c in got}, {"srv-b"})
+                # 恢复完整心跳
+                self.assertEqual(self._post_models(
+                    "srv-a", "tok-a", models=[hb]).status_code, 200)
+                now = max(self._status_now("srv-a"),
+                          self._status_now("srv-b"))
+
+    def test_existing_group_capacity_hot_reuse_and_unknown_fail_closed(self):
+        self._set_two_servers()
+        hb = self._mhb()
+        self.assertEqual(self._post_models(
+            "srv-a", "tok-a", models=[hb]).status_code, 200)
+        now = self._status_now("srv-a")
+        gid = hb["group_id"]
+        # 同形状 active 组占卡但仍有容量（active=0 workers=1）：可复用为候选
+        imagehub._cluster_leases["lease-g"] = {
+            "lease_id": "lease-g", "server_id": "srv-a", "domain": "IMG",
+            "group_id": gid, "gpus": {0}, "workers": 1,
+            "mem_budget_mb": 0, "epoch": 1, "state": "active",
+            "expires_at": now + 600, "created": now,
+        }
+        cands = imagehub._cluster_placement_candidates(
+            self.DOMAIN, self.MODEL, now=now)
+        self.assertEqual([c["server_id"] for c in cands], ["srv-a"])
+        self.assertTrue(cands[0]["hot"])
+
+        # 组容量已满（active>=有效 worker）：即使租约 active 也不可再选
+        self.assertEqual(self._post_models(
+            "srv-a", "tok-a",
+            models=[self._mhb(active=1)]).status_code, 200)
+        now = self._status_now("srv-a")
+        self.assertEqual(imagehub._cluster_placement_candidates(
+            self.DOMAIN, self.MODEL, now=now), [])
+
+        # 同域存在 unknown 租约：新放置 fail-closed
+        imagehub._cluster_leases["lease-g"]["state"] = "unknown"
+        self.assertEqual(self._post_models(
+            "srv-a", "tok-a", models=[self._mhb()]).status_code, 200)
+        now = self._status_now("srv-a")
+        self.assertEqual(imagehub._cluster_placement_candidates(
+            self.DOMAIN, self.MODEL, now=now), [])
+
+    def test_snapshot_copies_model_heartbeats_and_constants_match_design(self):
+        self.assertEqual(imagehub._CLUSTER_HB_INTERVAL_S, 5.0)
+        self.assertEqual(placement.HEARTBEAT_INTERVAL_S, 5.0)
+        self.assertEqual(placement.HEARTBEAT_TTL_S, 15.0)
+        self.assertEqual(placement.HEARTBEAT_FUTURE_TOLERANCE_S, 5.0)
+        self._set_two_servers()
+        hb = self._mhb()
+        self.assertEqual(self._post_models(
+            "srv-a", "tok-a", models=[hb]).status_code, 200)
+        snap = imagehub._cluster_observation_snapshot()
+        domain = [d for d in snap["domains"] if d["server_id"] == "srv-a"][0]
+        self.assertEqual(len(domain["models"]), 1)
+        self.assertEqual(domain["models"][0]["model"], self.MODEL)
+        # 快照副本隔离：修改快照不污染内存心跳
+        domain["models"][0]["active"] = 99
+        self.assertEqual(
+            imagehub._cluster_status[("srv-a", "IMG")]["models"][0]["active"],
+            0)
 
 
 if __name__ == "__main__":
