@@ -9305,7 +9305,7 @@ def _cluster_objects_register_sync(server_id, payload):
     return _cluster_objects_call(
         lambda conn: cluster_objects.register_objects(
             conn, server_id=server_id, domain=domain, owner=owner,
-            objects=objects, now=time.time()),
+            objects=objects, now=time.time(), pg=_pg_enabled()),
         write=True)
 
 
@@ -9396,23 +9396,38 @@ async def api_cluster_objects_report(request: Request):
 
 
 def _cluster_objects_viewer(request):
-    """网页/API Key 统一身份；匿名 401。返回 (owner, is_admin)。"""
+    """网页/API Key 统一身份；匿名 401。返回 (owner, is_admin)。
+
+    显式凭据（query apikey 或 Bearer）必须有效且不匿名，且不因无效而回退
+    session；query 与 Bearer 的 owner/admin 角色判定完全一致，二者同时给出
+    不同凭据时按冲突 400 拒绝。
+    """
     values = request.query_params.getlist("apikey")
     if len(values) > 1:
         raise HTTPException(400, "参数重复: apikey")
-    raw_key = str(values[0] or "").strip() if values else ""
-    admin = _is_admin(request)
-    if raw_key:
-        ok, info = _key_valid(raw_key)
-        authed = bool(ok and info and info.get("name") != "anonymous")
-    else:
-        authed = bool(_api_authed(None, request))
-    if not authed and not admin:
-        raise HTTPException(401, "需要登录或 API Key")
-    owner = _request_identity(request, raw_key or None)
-    if not admin and (not owner or owner.endswith(":anonymous")):
-        raise HTTPException(401, "需要登录或 API Key")
-    return owner, admin
+    query_key = str(values[0] or "").strip() if values else ""
+    auth = request.headers.get("authorization", "")
+    bearer_key = (auth[7:].strip()
+                  if auth.lower().startswith("bearer ") else "")
+    if query_key and bearer_key and query_key != bearer_key:
+        raise HTTPException(400, "API 凭据冲突")
+    explicit_key = query_key or bearer_key
+    if explicit_key:
+        ok, info = _key_valid(explicit_key)
+        if not ok or not info or info.get("name") == "anonymous":
+            raise HTTPException(401, "API Key 无效")
+        owner = "key:" + _hash_key(explicit_key)
+        admin = bool(info.get("is_admin") or info.get("role") == "admin")
+        return owner, admin
+    user = _request_user(request)
+    if user:
+        owner = _request_identity(request, None)
+        if not owner or owner.endswith(":anonymous"):
+            raise HTTPException(401, "需要登录或 API Key")
+        return owner, bool(user.get("is_admin"))
+    if _is_admin(request):
+        return _request_identity(request, None), True
+    raise HTTPException(401, "需要登录或 API Key")
 
 
 def _cluster_objects_list_params(request):
@@ -9516,7 +9531,9 @@ def api_cluster_object_get(object_id: str, request: Request):
     viewer_owner, admin = _cluster_objects_viewer(request)
     obj = _cluster_objects_resolve_viewer(
         object_id, viewer_owner=viewer_owner, is_admin=admin)
-    return {"ok": True, "object": obj}
+    resp = JSONResponse({"ok": True, "object": obj})
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
 
 
 def _cluster_object_remote_delete(obj):

@@ -7,7 +7,9 @@
 - openGauss 兼容性用 SQL 形态/迁移语句测试验证（临时假连接记录 SQL），不冒充真实
   openGauss 端到端运行；删除记录测试验证的是中心侧“节点已确认删除后再删索引”核心。
 """
+import base64
 import copy
+import json
 import os
 import sqlite3
 import tempfile
@@ -19,6 +21,7 @@ from unittest import mock
 
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
+from itsdangerous import TimestampSigner
 
 import app as imagehub  # noqa: E402
 import cluster_objects  # noqa: E402
@@ -39,6 +42,14 @@ def _server(sid, token, enabled=True):
 
 def _obj_id(uid):
     return "obj_" + uid.hex
+
+
+SESSION_COOKIE = "imagehub_session"
+
+
+def _session_cookie(user):
+    data = base64.b64encode(json.dumps({"user": user}).encode("utf-8"))
+    return TimestampSigner(str(imagehub.SESSION_SECRET)).sign(data).decode()
 
 
 class _TempDBTestCase(unittest.TestCase):
@@ -254,28 +265,36 @@ class ObjectRegistrationTests(_TempDBTestCase):
         }])
         self.assertEqual(r1.status_code, 200, r1.text)
         first_id = r1.json()["objects"][0]["object_id"]
-        colliding = uuid.UUID(hex=first_id[4:])
 
-        with mock.patch.object(cluster_objects.uuid, "uuid4",
-                               return_value=colliding):
-            r2 = self._register("tok-a", "plc_a", [{
-                "kind": "task", "local_id": "second",
-                "local_path": "/api/task/second",
-            }])
-        self.assertEqual(r2.status_code, 409, r2.text)
-        self.assertEqual(self._count_objects(), 1)
-
-        # 批次内先插入后冲突必须整体回滚
-        fresh = uuid.UUID(int=123456789)
-        with mock.patch.object(cluster_objects.uuid, "uuid4",
-                               side_effect=[fresh, colliding]):
-            r3 = self._register("tok-a", "plc_a", [
-                {"kind": "task", "local_id": "third",
-                 "local_path": "/api/task/third"},
-                {"kind": "task", "local_id": "fourth",
-                 "local_path": "/api/task/fourth"},
-            ])
-        self.assertEqual(r3.status_code, 409, r3.text)
+        # 使用既有 id_factory seam（不 patch 全局 uuid）验证全局 ID 冲突
+        conn = imagehub.db()
+        try:
+            imagehub._cluster_objects_ensure_schema(conn)
+            with self.assertRaises(cluster_objects.ObjectConflict):
+                cluster_objects.register_objects(
+                    conn, server_id="srv-a", domain="OCR",
+                    owner="user:alice",
+                    objects=[{"kind": "task", "local_id": "second",
+                              "local_path": "/api/task/second"}],
+                    now=time.time(), id_factory=lambda: first_id)
+            conn.rollback()
+            # 批次内先插入后冲突必须整体回滚
+            fresh = _obj_id(uuid.UUID(int=123456789))
+            with self.assertRaises(cluster_objects.ObjectConflict):
+                cluster_objects.register_objects(
+                    conn, server_id="srv-a", domain="OCR",
+                    owner="user:alice",
+                    objects=[
+                        {"kind": "task", "local_id": "third",
+                         "local_path": "/api/task/third"},
+                        {"kind": "task", "local_id": "fourth",
+                         "local_path": "/api/task/fourth"},
+                    ],
+                    now=time.time(),
+                    id_factory=iter([fresh, first_id]).__next__)
+            conn.rollback()
+        finally:
+            conn.close()
         self.assertEqual(self._count_objects(), 1)
 
     def test_owner_server_domain_only_derived_from_placement_and_token(self):
@@ -366,6 +385,22 @@ class ObjectRegistrationTests(_TempDBTestCase):
              "local_path": "/api/../secret"},
             {"kind": "task", "local_id": "x",
              "local_path": "/api/%2e%2e/secret"},
+            {"kind": "task", "local_id": "x",
+             "local_path": "/api/%252e%252e/%252e%252e/admin"},
+            {"kind": "task", "local_id": "x",
+             "local_path": "/api/%250d%250aX-Injected:1"},
+            {"kind": "task", "local_id": "x",
+             "local_path": "/api/%252f%252fevil"},
+            {"kind": "task", "local_id": "x",
+             "local_path": "/api/%252525252e%252525252e/admin"},
+            {"kind": "task", "local_id": "x",
+             "local_path": "/api/%25252e%25252e/admin"},
+            {"kind": "task", "local_id": "x",
+             "local_path": "/api/a//b"},
+            {"kind": "task", "local_id": "x",
+             "local_path": "/api/task?next=%252e%252e/admin"},
+            {"kind": "task", "local_id": "x",
+             "local_path": "/api/task?x=%250d%250a"},
             {"kind": "task", "local_id": "x",
              "local_path": "/api\\secret"},
             {"kind": "task", "local_id": "x",
@@ -527,6 +562,113 @@ class ObjectRegistrationTests(_TempDBTestCase):
         self.assertEqual(r.status_code, 400, r.text)
         self.assertEqual(self._count_objects(), 1)
 
+    def test_utf8_ids_paths_ok_and_surrogates_400_not_500(self):
+        # 合法 UTF-8 ID/路径可存可查
+        r = self._register("tok-a", "plc_a", [{
+            "kind": "task", "local_id": "任务-一",
+            "local_path": "/api/任务/一",
+            "status": "done", "created_at": 1000.0,
+        }])
+        self.assertEqual(r.status_code, 200, r.text)
+        oid = r.json()["objects"][0]["object_id"]
+        r = self._report("tok-a", [{
+            "object_id": oid, "status": "done",
+            "local_path": "/api/结果/一",
+        }])
+        self.assertEqual(r.status_code, 200, r.text)
+        r = imagehub._cluster_objects_resolve_viewer(
+            oid, viewer_owner="user:alice", is_admin=False)
+        self.assertEqual(r["local_id"], "任务-一")
+        self.assertEqual(r["local_path"], "/api/结果/一")
+        # 合法 UTF-8 owner
+        self._install_placements({
+            "plc_cn": {"server_id": "srv-a", "domain": "OCR",
+                       "owner": "用户:爱丽丝"},
+        })
+        r = self._register("tok-a", "plc_cn", [{
+            "kind": "task", "local_id": "中文对象",
+            "local_path": "/api/中文/对象",
+        }])
+        self.assertEqual(r.status_code, 200, r.text)
+        r = self._register("tok-a", "plc_cn", [{
+            "kind": "task", "local_id": "query-1",
+            "local_path": "/api/task/query-1?name=a%20b",
+        }])
+        self.assertEqual(r.status_code, 200, r.text)
+
+        # 孤立 surrogate（JSON \\ud800 转义）不得 500
+        hdr = {"X-Agent-Token": "tok-a",
+               "Content-Type": "application/json"}
+        payloads = [
+            b'{"placement_id":"plc_cn","objects":[{"kind":"task",'
+            b'"local_id":"\\ud800","local_path":"/api/task/a"}]}',
+            b'{"placement_id":"plc_cn","objects":[{"kind":"task",'
+            b'"local_id":"ok","local_path":"/api/\\ud800/a"}]}',
+            b'{"placement_id":"plc_cn","objects":[{"kind":"task",'
+            b'"local_id":"ok","status":"\\ud800"}]}',
+            b'{"placement_id":"plc_cn","objects":[{"kind":"task",'
+            b'"local_id":"ok","local_path":"/api/%ED%A0%80"}]}',
+        ]
+        for content in payloads:
+            with self.subTest(content=content):
+                r = self.client.post(
+                    "/api/cluster/objects/register",
+                    content=content, headers=hdr)
+                self.assertEqual(r.status_code, 400, r.text)
+        self._install_placements({
+            "plc_bad_owner": {"server_id": "srv-a", "domain": "OCR",
+                              "owner": "user:\ud800"},
+        })
+        r = self._register("tok-a", "plc_bad_owner", [{
+            "kind": "task", "local_id": "ok2",
+            "local_path": "/api/task/ok2",
+        }])
+        self.assertIn(r.status_code, (400, 410), r.text)
+
+    def test_cross_process_unique_conflict_returns_existing_global_id(self):
+        r = self._register("tok-a", "plc_a", [{
+            "kind": "task", "local_id": "race-proc",
+            "local_path": "/api/task/race-proc",
+        }])
+        self.assertEqual(r.status_code, 200, r.text)
+        existing_id = r.json()["objects"][0]["object_id"]
+        self._ensure_object_schema()
+        raw = sqlite3.connect(imagehub.DB_PATH, timeout=5)
+        hidden = {"done": False}
+
+        class HideFirstLocalSelect:
+            def __init__(self, conn):
+                self._c = conn
+
+            def execute(self, sql, params=()):
+                if (not hidden["done"]
+                        and "WHERE server_id=? AND domain=? AND kind=? "
+                            "AND local_id=?" in sql):
+                    hidden["done"] = True
+                    return self._c.execute(
+                        "SELECT " + cluster_objects._SELECT_COLS +
+                        " FROM cluster_objects WHERE 0")
+                return self._c.execute(sql, params)
+
+            def __getattr__(self, name):
+                return getattr(self._c, name)
+
+        try:
+            wrapper = HideFirstLocalSelect(raw)
+            res = cluster_objects.register_objects(
+                wrapper, server_id="srv-a", domain="OCR",
+                owner="user:alice",
+                objects=[{"kind": "task", "local_id": "race-proc",
+                          "local_path": "/api/task/race-proc"}],
+                now=time.time(),
+                id_factory=lambda: _obj_id(uuid.UUID(int=999)))
+            raw.commit()
+        finally:
+            raw.close()
+        self.assertTrue(hidden["done"])
+        self.assertEqual(res[0]["object_id"], existing_id)
+        self.assertEqual(self._count_objects(), 1)
+
     def test_concurrent_same_local_register_is_idempotent(self):
         payload = {"placement_id": "plc_a", "objects": [{
             "kind": "task", "local_id": "race-1",
@@ -600,13 +742,13 @@ class ObjectPermissionTests(_TempDBTestCase):
         self.bob_headers = {"Authorization": f"Bearer {self.BOB}"}
         self.admin_headers = {"Authorization": f"Bearer {self.ADMIN}"}
 
-    def _get(self, obj_id, headers=None):
+    def _get(self, obj_id, headers=None, cookies=None):
         return self.client.get(f"/api/cluster/objects/{obj_id}",
-                               headers=headers or {})
+                               headers=headers or {}, cookies=cookies)
 
-    def _list(self, headers=None, query=""):
+    def _list(self, headers=None, query="", cookies=None):
         return self.client.get("/api/cluster/objects" + query,
-                               headers=headers or {})
+                               headers=headers or {}, cookies=cookies)
 
     def test_anonymous_and_invalid_key_401(self):
         self.assertEqual(self._list().status_code, 401)
@@ -619,8 +761,9 @@ class ObjectPermissionTests(_TempDBTestCase):
 
     def test_owner_isolation_read_and_list(self):
         # 读：owner 可读；其它普通用户 403；管理员可读；旧无 owner 仅管理员
-        self.assertEqual(self._get(self.alice_id,
-                                   self.alice_headers).status_code, 200)
+        g = self._get(self.alice_id, self.alice_headers)
+        self.assertEqual(g.status_code, 200)
+        self.assertEqual(g.headers.get("cache-control"), "no-store")
         self.assertEqual(self._get(self.alice_id,
                                    self.bob_headers).status_code, 403)
         self.assertEqual(self._get(self.bob_id,
@@ -660,6 +803,106 @@ class ObjectPermissionTests(_TempDBTestCase):
         self.assertEqual({o["object_id"] for o in dr["objects"]},
                          {self.alice_id, self.bob_id, self.legacy_id})
         self.assertTrue(any(o["owner"] is None for o in dr["objects"]))
+
+    def test_real_session_regular_and_admin_isolation(self):
+        # 真实 SessionMiddleware 签名 Cookie：普通用户/管理员
+        sess_alice = {"id": "sess-a", "username": "alice_s",
+                      "is_admin": False}
+        sess_bob = {"id": "sess-b", "username": "bob_s",
+                    "is_admin": False}
+        sess_admin = {"id": "sess-root", "username": "root_s",
+                      "is_admin": True}
+        self._install_placements({
+            "plc_sa": {"server_id": "srv-a", "domain": "OCR",
+                       "owner": "user:sess-a"},
+            "plc_sb": {"server_id": "srv-b", "domain": "OCR",
+                       "owner": "user:sess-b"},
+        })
+        r = self._register("tok-a", "plc_sa", [{
+            "kind": "task", "local_id": "session-a",
+            "local_path": "/api/task/session-a",
+        }])
+        self.assertEqual(r.status_code, 200, r.text)
+        sa_id = r.json()["objects"][0]["object_id"]
+        r = self._register("tok-b", "plc_sb", [{
+            "kind": "task", "local_id": "session-b",
+            "local_path": "/api/task/session-b",
+        }])
+        self.assertEqual(r.status_code, 200, r.text)
+        sb_id = r.json()["objects"][0]["object_id"]
+        ca = {SESSION_COOKIE: _session_cookie(sess_alice)}
+        cb = {SESSION_COOKIE: _session_cookie(sess_bob)}
+        cr = {SESSION_COOKIE: _session_cookie(sess_admin)}
+        self.assertEqual(self._get(sa_id, cookies=ca).status_code, 200)
+        self.assertEqual(self._get(sb_id, cookies=ca).status_code, 403)
+        self.assertEqual(self._get(self.legacy_id, cookies=ca).status_code, 403)
+        self.assertEqual(self._get(self.legacy_id, cookies=cr).status_code, 200)
+        ra = self._list(cookies=ca).json()
+        self.assertEqual({o["object_id"] for o in ra["objects"]},
+                         {sa_id})
+        rb = self._list(cookies=cb).json()
+        self.assertEqual({o["object_id"] for o in rb["objects"]},
+                         {sb_id})
+        rr = self._list(cookies=cr).json()
+        self.assertTrue({sa_id, sb_id, self.legacy_id}
+                        <= {o["object_id"] for o in rr["objects"]})
+        # 会话写删除：越权 403、管理员可删旧无 owner 对象
+        r = self.client.delete(f"/api/cluster/objects/{self.legacy_id}",
+                               cookies=ca)
+        self.assertEqual(r.status_code, 403, r.text)
+        # 管理员会话通过删除鉴权（回源 seam 暂 503，索引保留）
+        r = self.client.delete(f"/api/cluster/objects/{self.legacy_id}",
+                               cookies=cr)
+        self.assertEqual(r.status_code, 503, r.text)
+        self.assertEqual(self._get(self.legacy_id, cookies=cr).status_code, 200)
+
+    def test_query_apikey_admin_role_matches_bearer_and_explicit_invalid_unified(self):
+        # query apikey 管理员角色与 Bearer 一致：可看全部含旧无 owner
+        r = self.client.get(
+            "/api/cluster/objects?apikey=" + self.ADMIN)
+        self.assertEqual(r.status_code, 200, r.text)
+        d = r.json()
+        self.assertEqual(d["total"], 3)
+        self.assertTrue(any(o["object_id"] == self.legacy_id
+                            for o in d["objects"]))
+        r = self.client.get(
+            f"/api/cluster/objects/{self.legacy_id}?apikey=" + self.ADMIN)
+        self.assertEqual(r.status_code, 200, r.text)
+        # 普通用户 query apikey 与 Bearer 同一 owner 视图
+        r = self.client.get(
+            "/api/cluster/objects?apikey=" + self.ALICE)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["total"], 1)
+        # 显式无效凭据（query 或 Bearer）不得回退到有效 session
+        cookies = {SESSION_COOKIE: _session_cookie({
+            "id": "sess-a", "username": "alice_s", "is_admin": False})}
+        r = self.client.get("/api/cluster/objects?apikey=bad-key",
+                            cookies=cookies)
+        self.assertEqual(r.status_code, 401, r.text)
+        r = self.client.get(
+            "/api/cluster/objects",
+            headers={"Authorization": "Bearer bad-key"}, cookies=cookies)
+        self.assertEqual(r.status_code, 401, r.text)
+        for args in (
+            {"headers": {"Authorization": "Bearer anonymous"}},
+            {"headers": {"Authorization": "Bearer "}},
+            {"params": {"apikey": "anonymous"}},
+        ):
+            with self.subTest(args=args):
+                r = self.client.get("/api/cluster/objects",
+                                    cookies=cookies, **args)
+                if args.get("headers", {}).get("Authorization") == "Bearer ":
+                    self.assertEqual(r.status_code, 200, r.text)
+                else:
+                    self.assertEqual(r.status_code, 401, r.text)
+        # query 与 Bearer 同时给出不同凭据按冲突拒绝
+        r = self.client.get(
+            "/api/cluster/objects?apikey=" + self.ALICE,
+            headers={"Authorization": "Bearer " + self.BOB})
+        self.assertEqual(r.status_code, 400, r.text)
+        # 无显式凭据时 session 正常
+        r = self.client.get("/api/cluster/objects", cookies=cookies)
+        self.assertEqual(r.status_code, 200, r.text)
 
     def test_wrong_node_is_404_but_correct_server_resolves(self):
         # 错节点 404，即使管理员也不能把对象当成另一节点对象读取
@@ -1052,6 +1295,34 @@ class ObjectListPaginationTests(_TempDBTestCase):
                              headers=admin)
         self.assertEqual(r6.json()["total"], 2)
 
+    def test_sort_nulls_last_and_updated_at_sort(self):
+        admin = {"Authorization": "Bearer k-admin"}
+        # 插入 updated_at/status 为 NULL 的旧行，验证 NULLS LAST 统一
+        self._insert_legacy(_obj_id(uuid.uuid4()), server_id="srv-a",
+                            domain="OCR", kind="task",
+                            local_id="null-row", owner=None,
+                            status=None, created_at=1500.0)
+        conn = imagehub.db()
+        try:
+            conn.execute(
+                "UPDATE cluster_objects SET updated_at=NULL "
+                "WHERE local_id='null-row'")
+            conn.commit()
+        finally:
+            conn.close()
+        for order in ("asc", "desc"):
+            r = self.client.get(
+                f"/api/cluster/objects?sort=updated_at&order={order}&limit=10",
+                headers=admin)
+            self.assertEqual(r.status_code, 200, r.text)
+            objs = r.json()["objects"]
+            self.assertEqual(objs[-1]["local_id"], "null-row")
+            self.assertIsNone(objs[-1]["updated_at"])
+        r = self.client.get(
+            "/api/cluster/objects?sort=status&order=asc&limit=10",
+            headers=admin)
+        self.assertEqual(r.json()["objects"][-1]["local_id"], "null-row")
+
     def test_invalid_list_parameters_rejected(self):
         admin = {"Authorization": "Bearer k-admin"}
         bad_queries = [
@@ -1125,6 +1396,27 @@ class ObjectSchemaMigrationTests(_TempDBTestCase):
         self.assertEqual(got["object_id"], legacy_id)
         self.assertIsNone(got["owner"])
         self.assertEqual(got["status"], "done")
+        # 旧表 created_at 可为 NULL：排序显式 NULLS LAST（asc/desc 均置后）
+        conn = sqlite3.connect(imagehub.DB_PATH)
+        try:
+            null_id = _obj_id(uuid.uuid4())
+            conn.execute(
+                "INSERT INTO cluster_objects(object_id,server_id,domain,"
+                "kind,local_id,local_path,owner,status,created_at,updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (null_id, "srv-a", "OCR", "task", "null-created",
+                 "/api/task/null-created", None, "done", None, None))
+            conn.commit()
+        finally:
+            conn.close()
+        for order in ("asc", "desc"):
+            listed = imagehub._cluster_objects_call(
+                lambda c: cluster_objects.list_objects(
+                    c, viewer_owner=None, is_admin=True,
+                    sort="created_at", order=order, limit=10, offset=0),
+                write=False)
+            self.assertEqual(listed["objects"][-1]["object_id"], null_id)
+            self.assertIsNone(listed["objects"][-1]["created_at"])
 
     def test_opengauss_sql_shape_and_migration_statements(self):
         class FakeCursor:
@@ -1173,13 +1465,15 @@ class ObjectSchemaMigrationTests(_TempDBTestCase):
             conn2, server_id="srv-a", domain="OCR", owner="user:alice",
             objects=[{"kind": "task", "local_id": "pg-1",
                       "local_path": "/api/task/pg-1"}],
-            now=1000.0, id_factory=lambda: rid)
+            now=1000.0, id_factory=lambda: rid, pg=True)
         self.assertEqual(res[0]["object_id"], rid)
         cluster_objects.list_objects(
             conn2, viewer_owner="user:alice", is_admin=False,
             limit=10, offset=0)
         runtime_sql = "\n".join(sql for sql, _ in conn2.statements)
         self.assertIn("INSERT INTO cluster_objects", runtime_sql)
+        self.assertIn("SAVEPOINT cluster_obj_insert", runtime_sql)
+        self.assertIn("RELEASE SAVEPOINT cluster_obj_insert", runtime_sql)
         for bad in ("INSERT OR", "ON CONFLICT", "AUTOINCREMENT", "PRAGMA",
                     "%s"):
             self.assertNotIn(bad, runtime_sql)

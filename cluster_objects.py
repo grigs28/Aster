@@ -123,6 +123,17 @@ def _has_control(value: str) -> bool:
     return any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
 
 
+def _ensure_utf8(value, field: str) -> str:
+    """校验字符串可编码为 UTF-8（拒绝孤立 surrogate，避免落库 500）。"""
+    if not isinstance(value, str):
+        raise ObjectValidationError(f"{field} 非法")
+    try:
+        value.encode("utf-8")
+    except (UnicodeEncodeError, UnicodeDecodeError):
+        raise ObjectValidationError(f"{field} 非法")
+    return value
+
+
 def _finite_number(value, field: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ObjectValidationError(f"{field} 必须是有限数值")
@@ -136,7 +147,8 @@ def _finite_number(value, field: str) -> float:
 
 
 def validate_server_id(value) -> str:
-    if not isinstance(value, str) or not value or len(value) > MAX_SERVER_ID_LEN:
+    value = _ensure_utf8(value, "server_id")
+    if not value or len(value) > MAX_SERVER_ID_LEN:
         raise ObjectValidationError("server_id 非法")
     if not _SERVER_ID_RE.fullmatch(value):
         raise ObjectValidationError("server_id 非法")
@@ -144,8 +156,7 @@ def validate_server_id(value) -> str:
 
 
 def validate_domain(value) -> str:
-    if not isinstance(value, str):
-        raise ObjectValidationError("domain 非法")
+    value = _ensure_utf8(value, "domain")
     dom = value.strip().upper()
     if dom not in DOMAINS:
         raise ObjectValidationError("domain 必须是 IMG/VID/TTS/ASR/OCR/PADDLEOCR")
@@ -153,14 +164,14 @@ def validate_domain(value) -> str:
 
 
 def validate_kind(value) -> str:
-    if not isinstance(value, str) or value not in KINDS:
+    value = _ensure_utf8(value, "kind")
+    if value not in KINDS:
         raise ObjectValidationError("kind 非法")
     return value
 
 
 def validate_owner(value) -> str:
-    if not isinstance(value, str):
-        raise ObjectValidationError("owner 非法")
+    value = _ensure_utf8(value, "owner")
     if (not value or len(value) > MAX_OWNER_LEN
             or value != value.strip() or _has_control(value)):
         raise ObjectValidationError("owner 非法")
@@ -169,30 +180,68 @@ def validate_owner(value) -> str:
     return value
 
 
-def validate_local_id(value) -> str:
-    if not isinstance(value, str):
-        raise ObjectValidationError("local_id 非法")
+def _validate_identifier(value, field: str) -> str:
+    value = _ensure_utf8(value, field)
     if (not value or len(value) > MAX_LOCAL_ID_LEN
             or value != value.strip() or _has_control(value)):
-        raise ObjectValidationError("local_id 非法")
+        raise ObjectValidationError(f"{field} 非法")
     if any(ch in value for ch in ("/", "\\", "?", "#")):
-        raise ObjectValidationError("local_id 非法")
+        raise ObjectValidationError(f"{field} 非法")
     if value in (".", ".."):
-        raise ObjectValidationError("local_id 非法")
+        raise ObjectValidationError(f"{field} 非法")
     return value
+
+
+def validate_local_id(value) -> str:
+    return _validate_identifier(value, "local_id")
 
 
 def validate_object_id(value) -> str:
-    if not isinstance(value, str) or not OBJECT_ID_RE.fullmatch(value):
+    value = _ensure_utf8(value, "object_id")
+    if not OBJECT_ID_RE.fullmatch(value):
         raise ObjectValidationError("object_id 非法")
     return value
+
+
+def _validate_path_layer(text: str, *, is_path: bool) -> None:
+    if "\\" in text or _has_control(text):
+        raise ObjectValidationError("local_path 非法")
+    if "//" in text:
+        raise ObjectValidationError("local_path 非法")
+    for seg in text.split("/"):
+        if seg in (".", ".."):
+            raise ObjectValidationError("local_path 不允许路径穿越")
+        if not is_path and "=" in seg:
+            for component in seg.split("="):
+                if component in (".", ".."):
+                    raise ObjectValidationError("local_path 不允许路径穿越")
+
+
+def _validate_encoded_layers(raw: str, *, is_path: bool) -> None:
+    """最多 4 层循环解码直到稳定；每层拒绝控制/反斜杠/穿越/双斜杠。"""
+    _validate_path_layer(raw, is_path=is_path)
+    current = raw
+    for _ in range(4):
+        try:
+            nxt = unquote(current, errors="strict")
+        except (UnicodeDecodeError, UnicodeEncodeError):
+            raise ObjectValidationError("local_path 百分号编码非法")
+        if nxt == current:
+            return
+        _validate_path_layer(nxt, is_path=is_path)
+        current = nxt
+    try:
+        extra = unquote(current, errors="strict")
+    except (UnicodeDecodeError, UnicodeEncodeError):
+        raise ObjectValidationError("local_path 百分号编码非法")
+    if extra != current:
+        raise ObjectValidationError("local_path 编码层数过多")
 
 
 def validate_path(value):
     if value is None:
         return None
-    if not isinstance(value, str):
-        raise ObjectValidationError("local_path 必须是字符串路径")
+    value = _ensure_utf8(value, "local_path")
     if not value or len(value) > MAX_PATH_LEN:
         raise ObjectValidationError("local_path 非法")
     if not value.startswith("/") or value.startswith("//"):
@@ -208,20 +257,15 @@ def validate_path(value):
         raise ObjectValidationError("local_path 查询串非法")
     if sep and _has_control(query):
         raise ObjectValidationError("local_path 查询串非法")
-    for label, text in (("path", path_part), ("query", query)):
-        decoded = unquote(text)
-        if "\\" in decoded or _has_control(decoded):
-            raise ObjectValidationError("local_path 非法")
-        if label == "path":
-            if decoded.startswith("//"):
-                raise ObjectValidationError("local_path 非法")
-            if any(seg in (".", "..") for seg in decoded.split("/")):
-                raise ObjectValidationError("local_path 不允许路径穿越")
+    _validate_encoded_layers(path_part, is_path=True)
+    if sep:
+        _validate_encoded_layers(query, is_path=False)
     return value
 
 
 def validate_status(value) -> str:
-    if not isinstance(value, str) or not _STATUS_RE.fullmatch(value):
+    value = _ensure_utf8(value, "status")
+    if not _STATUS_RE.fullmatch(value):
         raise ObjectValidationError("status 非法")
     return value
 
@@ -308,11 +352,11 @@ def _row_to_obj(row):
     if row is None:
         return None
     data = dict(zip(_COLS, row))
-    try:
-        data["created_at"] = (float(data["created_at"])
-                              if data["created_at"] is not None else 0.0)
-    except (TypeError, ValueError, OverflowError):
-        data["created_at"] = 0.0
+    if data.get("created_at") is not None:
+        try:
+            data["created_at"] = float(data["created_at"])
+        except (TypeError, ValueError, OverflowError):
+            data["created_at"] = None
     if data.get("updated_at") is not None:
         try:
             data["updated_at"] = float(data["updated_at"])
@@ -323,7 +367,8 @@ def _row_to_obj(row):
 
 def public_object(obj: dict) -> dict:
     out = {key: obj.get(key) for key in _COLS}
-    out["created_at"] = float(obj.get("created_at") or 0.0)
+    if obj.get("created_at") is not None:
+        out["created_at"] = float(obj["created_at"])
     if obj.get("updated_at") is not None:
         out["updated_at"] = float(obj["updated_at"])
     out["url"] = build_object_url(
@@ -388,8 +433,13 @@ def _validate_register_object(raw, index: int, now: float) -> dict:
 
 
 def register_objects(conn, *, server_id, domain, owner, objects, now=None,
-                     id_factory=None) -> list[dict]:
-    """注册对象批次（不 commit）；幂等键为本地四元组，全局 ID 冲突 409。"""
+                     id_factory=None, pg: bool = False) -> list[dict]:
+    """注册对象批次（不 commit）；幂等键为本地四元组，全局 ID 冲突 409。
+
+    pg=True 时在 SAVEPOINT 内执行 INSERT：openGauss/PostgreSQL 唯一冲突会使
+    事务进入 aborted 状态，必须回滚到 savepoint 才能重新查询既有本地四元组。
+    SQLite 约束错误不中止事务，无需 savepoint，避免最外层 RELEASE 提前提交批次。
+    """
     sid = validate_server_id(server_id)
     dom = validate_domain(domain)
     own = validate_owner(owner)
@@ -425,16 +475,43 @@ def register_objects(conn, *, server_id, domain, owner, objects, now=None,
             (object_id,)).fetchone()
         if collision is not None:
             raise ObjectConflict("全局对象 ID 冲突")
+        insert_params = (
+            object_id, sid, dom, item["kind"], item["local_id"],
+            item["local_path"], own, item["status"],
+            item["created_at"], now_v)
+        insert_sql = (
+            "INSERT INTO cluster_objects(object_id,server_id,domain,kind,"
+            "local_id,local_path,owner,status,created_at,updated_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?)")
         try:
-            conn.execute(
-                "INSERT INTO cluster_objects(object_id,server_id,domain,kind,"
-                "local_id,local_path,owner,status,created_at,updated_at) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?)",
-                (object_id, sid, dom, item["kind"], item["local_id"],
-                 item["local_path"], own, item["status"],
-                 item["created_at"], now_v))
+            if pg:
+                conn.execute("SAVEPOINT cluster_obj_insert")
+                try:
+                    conn.execute(insert_sql, insert_params)
+                except Exception:
+                    try:
+                        conn.execute("ROLLBACK TO SAVEPOINT cluster_obj_insert")
+                        conn.execute("RELEASE SAVEPOINT cluster_obj_insert")
+                    except Exception:
+                        pass
+                    raise
+                conn.execute("RELEASE SAVEPOINT cluster_obj_insert")
+            else:
+                conn.execute(insert_sql, insert_params)
         except Exception as exc:
             if _is_unique_violation(exc):
+                # 跨进程并发：若另一个进程已用同一本地四元组注册，返回既有全局 ID
+                row = conn.execute(
+                    f"SELECT {_SELECT_COLS} FROM cluster_objects WHERE "
+                    "server_id=? AND domain=? AND kind=? AND local_id=?",
+                    (sid, dom, item["kind"], item["local_id"])).fetchone()
+                existing = _row_to_obj(row)
+                if existing is not None:
+                    if (not existing.get("owner")
+                            or existing["owner"] != own):
+                        raise ObjectConflict("本地对象已存在但 owner 不一致")
+                    results.append(_register_result(existing))
+                    continue
                 raise ObjectConflict("全局对象 ID 冲突")
             raise
         created = {
@@ -642,9 +719,9 @@ def list_objects(conn, *, viewer_owner=None, is_admin=False, domain=None,
         tuple(params)).fetchone()
     total = int(total_row[0] or 0) if total_row else 0
     column = _SORT_COLUMNS[sort]
-    order_sql = f" ORDER BY {column} {direction}"
+    order_sql = f" ORDER BY {column} {direction} NULLS LAST"
     if column != "object_id":
-        order_sql += f", object_id {direction}"
+        order_sql += f", object_id {direction} NULLS LAST"
     rows = conn.execute(
         f"SELECT {_SELECT_COLS} FROM cluster_objects{where_sql}"
         f"{order_sql} LIMIT ? OFFSET ?",
@@ -699,17 +776,7 @@ def resolve_legacy_object(conn, local_id, *, viewer_owner=None,
 
 
 def _validate_locator_value(value) -> str:
-    if not isinstance(value, str):
-        raise ObjectValidationError("位置字段必须是字符串")
-    if not value or len(value) > MAX_LOCAL_ID_LEN:
-        raise ObjectValidationError("位置字段非法")
-    if value != value.strip() or _has_control(value):
-        raise ObjectValidationError("位置字段非法")
-    if any(ch in value for ch in ("/", "\\", "?", "#")):
-        raise ObjectValidationError("位置字段非法")
-    if value in (".", ".."):
-        raise ObjectValidationError("位置字段非法")
-    return value
+    return _validate_identifier(value, "位置字段")
 
 
 def resolve_input_servers(conn, fields, *, viewer_owner=None,
