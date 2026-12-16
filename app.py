@@ -1154,6 +1154,8 @@ _FORWARD_RESPONSE_CHUNK_SIZE = _forward_env_int(
     "IMAGEHUB_FORWARD_RESPONSE_CHUNK_SIZE",
     forward_spool.DEFAULT_CHUNK_SIZE, minimum=1)
 _FORWARD_WORKER_SKIPPED = object()
+# 仅用于匿名只读 GET/HEAD 带 body 的 ≤1MiB 内存探测上限；
+# 不再限制 JSON/无 Content-Type 的请求体 apikey 大请求（走通用暂存）
 _FORWARD_AUTH_BODY_MAX = 1 * forward_spool.MIB
 _FORWARD_HOP_BY_HOP = frozenset({
     "connection", "keep-alive", "proxy-authenticate",
@@ -2664,16 +2666,14 @@ async def _center_forward_inner(request: Request, call_next, path: str,
         auth_limit = min(_FORWARD_AUTH_BODY_MAX,
                          int(budget.max_request_bytes))
         if not pre_ok:
-            # 未预鉴权且非 JSON body-key 兼容路径（如大 multipart）：401 前不读体不落盘
+            # 未预鉴权且非 JSON body-key 兼容路径（如 multipart/二进制）：
+            # 401 前不读体不落盘；JSON/无 Content-Type 走与其它请求相同的
+            # 通用暂存（1MiB 内存阈值 / 磁盘配额 / 64MiB 硬上限），接收完整后
+            # 再从暂存校验 body apikey（落盘用流式扫描，不整体读回内存）
             if not _forward_body_auth_supported(request):
                 return JSONResponse({"error": "需要登录或 API Key"},
                                     status_code=401)
             body_auth = True
-            declared = _forward_declared_content_length(request)
-            if declared is not None and declared > auth_limit:
-                # body apikey 仅兼容 <=1MiB；先拒绝再占资源，大请求用 Bearer/session
-                return JSONResponse({"error": "需要登录或 API Key"},
-                                    status_code=401)
         elif is_read_only and not real_authed:
             # 只读 GET/HEAD 匿名无 body 兼容保持；声明有 body 直接拒绝，
             # 未声明时仅以 <=1MiB 内存暂存探测，任何实际 body 也拒绝（不落盘）
@@ -2684,19 +2684,22 @@ async def _center_forward_inner(request: Request, call_next, path: str,
             anon_readonly_body = True
         # 2) request.stream() 分块写入有界 spool；413/429/503/408 均清理
         try:
-            if body_auth or anon_readonly_body:
+            if anon_readonly_body:
+                # 匿名只读 GET/HEAD 带 body 仍拒绝：仅 <=1MiB 内存探测不落盘
                 spool = await forward_spool.spool_request(
                     request, budget=budget, domain=domain,
                     memory_threshold=auth_limit, max_bytes=auth_limit,
                     timeout=_FORWARD_BODY_TIMEOUT_S, allow_disk=False)
             else:
+                # 认证请求与未预鉴权 JSON/无 Content-Type body-key 路径使用
+                # 相同通用暂存配额与 64MiB 上限
                 spool = await forward_spool.spool_request(
                     request, budget=budget, domain=domain,
                     timeout=_FORWARD_BODY_TIMEOUT_S)
         except forward_spool.SpoolTimeout:
             return JSONResponse({"error": "请求体读取超时"}, status_code=408)
         except forward_spool.SpoolTooLarge as e:
-            if body_auth or anon_readonly_body:
+            if anon_readonly_body:
                 return JSONResponse({"error": "需要登录或 API Key"},
                                     status_code=401)
             return JSONResponse(
@@ -2716,7 +2719,8 @@ async def _center_forward_inner(request: Request, call_next, path: str,
             if spool.size > 0:
                 return JSONResponse({"error": "需要登录或 API Key"},
                                     status_code=401)
-        # 3) body apikey 兼容：仅 <=1MiB 内存暂存后校验；读盘故障按 503
+        # 3) body apikey 兼容：接收完整后从暂存校验；落盘用流式扫描，
+        #    不整体读回内存；读盘故障按 503
         if body_auth:
             try:
                 if spool.on_disk:

@@ -829,55 +829,143 @@ class CenterForwardSpoolTests(_SeedKeyMixin, unittest.TestCase):
         sent = json.loads(_read_req_data(opener.requests[0]).decode())
         self.assertEqual(sent["apikey"], self.KEY)
 
-    def test_anonymous_large_json_body_key_rejected_without_spooling(self):
+    def test_body_key_large_json_2mib_and_10mib_forwarded_byte_identical(self):
+        fs = _fs()
+        self.budget.memory_threshold = fs.MIB
+        self.budget.disk_budget = 32 * fs.MIB
+        self.budget.domain_disk_budget = 32 * fs.MIB
+        before = imagehub._forward_active_count()
+
+        class _CaptureOpener:
+            def __init__(self):
+                self.requests = []
+                self.bodies = []
+
+            def open(self, req, timeout=None):
+                self.bodies.append(_read_req_data(req))
+                self.requests.append(req)
+                return _StreamResp([b'{"ok":true}'],
+                                   headers={"Content-Type": "application/json"})
+
+        for mebibytes in (2, 10):
+            obj = {"image": "A" * (mebibytes * fs.MIB), "apikey": self.KEY}
+            body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self.assertGreater(len(body), mebibytes * fs.MIB)
+            chunks = [body[i:i + 262144]
+                      for i in range(0, len(body), 262144)]
+            opener = _CaptureOpener()
+
+            async def go():
+                req, _ = _make_request(
+                    "/v1/images/generations", method="POST", chunks=chunks,
+                    headers={"Content-Type": "application/json"})
+                r = await imagehub._center_forward(
+                    req, lambda r: (_ for _ in ()).throw(
+                        AssertionError("call_next should not run")))
+                out = await _collect_response(r)
+                self.assertTrue(await _wait_until(
+                    lambda: imagehub._forward_active_count() == before))
+                return r, out
+
+            with mock.patch.object(imagehub, "_AGENT_OPENER", opener):
+                r, out = asyncio.run(go())
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual(out, b'{"ok":true}')
+            self.assertEqual(len(opener.bodies), 1)
+            self.assertEqual(opener.bodies[0], body)
+            headers = {k.lower(): v for k, v in
+                       opener.requests[0].header_items()}
+            self.assertEqual(headers.get("content-length"), str(len(body)))
+            self.assertEqual(self.budget.memory_used, 0)
+            self.assertEqual(self.budget.disk_used, 0)
+            self.assertEqual(self.budget.domain_used("IMG"), 0)
+            self.assertEqual(os.listdir(self.dir), [])
+            self.assertEqual(imagehub._forward_anon_active_count(), 0)
+            self.assertEqual(imagehub._forward_ip_active_total(), 0)
+
+    def test_body_key_large_json_missing_or_wrong_key_401_quota_zero(self):
         fs = _fs()
         self.budget.memory_threshold = fs.MIB
         self.budget.disk_budget = 16 * fs.MIB
         self.budget.domain_disk_budget = 16 * fs.MIB
-        obj = {"prompt": "x" * (fs.MIB + 100), "apikey": self.KEY}
-        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        before = imagehub._forward_active_count()
         opener = _Opener(_StreamResp([b'{"ok":true}']))
+        for obj in (
+            {"image": "A" * (2 * fs.MIB)},
+            {"image": "A" * (2 * fs.MIB), "apikey": "wrong-key"},
+        ):
+            body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            chunks = [body[i:i + 262144]
+                      for i in range(0, len(body), 262144)]
 
-        async def go():
-            req, _ = _make_request(
-                "/v1/images/generations", method="POST",
-                chunks=[body[:400000], body[400000:900000],
-                        body[900000:]],
-                headers={"Content-Type": "application/json"})
-            return await imagehub._center_forward(
-                req, lambda r: (_ for _ in ()).throw(
-                    AssertionError("call_next should not run")))
+            async def go():
+                req, _ = _make_request(
+                    "/v1/images/generations", method="POST", chunks=chunks,
+                    headers={"Content-Type": "application/json"})
+                r = await imagehub._center_forward(
+                    req, lambda r: (_ for _ in ()).throw(
+                        AssertionError("call_next should not run")))
+                self.assertTrue(await _wait_until(
+                    lambda: imagehub._forward_active_count() == before))
+                return r
 
+            with mock.patch.object(imagehub, "_AGENT_OPENER", opener):
+                r = asyncio.run(go())
+            self.assertEqual(r.status_code, 401)
+            self.assertEqual(opener.requests, [])
+            self.assertEqual(self.budget.memory_used, 0)
+            self.assertEqual(self.budget.disk_used, 0)
+            self.assertEqual(self.budget.domain_used("IMG"), 0)
+            self.assertEqual(os.listdir(self.dir), [])
+            self.assertEqual(imagehub._forward_anon_active_count(), 0)
+            self.assertEqual(imagehub._forward_ip_active_total(), 0)
+
+    def test_body_key_large_json_over_64mib_returns_413(self):
+        fs = _fs()
+        self.budget.disk_budget = 128 * fs.MIB
+        self.budget.domain_disk_budget = 128 * fs.MIB
+        before = imagehub._forward_active_count()
+        opener = _Opener(_StreamResp([b'{"ok":true}']))
+        # 声明超限：读取前 413
+        req, state = _make_request(
+            "/v1/images/generations", method="POST",
+            chunks=[b"x" * 1024],
+            headers={"Content-Type": "application/json",
+                     "Content-Length": str(64 * fs.MIB + 1)})
         with mock.patch.object(imagehub, "_AGENT_OPENER", opener):
-            r = asyncio.run(go())
-        self.assertIn(r.status_code, (401, 413))
+            async def go_declared():
+                return await imagehub._center_forward(
+                    req, lambda r: (_ for _ in ()).throw(
+                        AssertionError("call_next should not run")))
+            r = asyncio.run(go_declared())
+        self.assertEqual(r.status_code, 413)
+        self.assertEqual(state["calls"], 0)
+        self.assertEqual(opener.requests, [])
+        self.assertEqual(self.budget.memory_used, 0)
+        self.assertEqual(self.budget.disk_used, 0)
+        self.assertEqual(imagehub._forward_active_count(), before)
+
+        # 实际流超 64MiB：按实际字节 413 并清理
+        chunk = b"x" * fs.MIB
+        req2, _ = _make_request(
+            "/v1/images/generations", method="POST",
+            chunks=[chunk] * 64 + [b"y"],
+            headers={"Content-Type": "application/json"})
+        with mock.patch.object(imagehub, "_AGENT_OPENER", opener):
+            async def go_actual():
+                return await imagehub._center_forward(
+                    req2, lambda r: (_ for _ in ()).throw(
+                        AssertionError("call_next should not run")))
+            r2 = asyncio.run(go_actual())
+        self.assertEqual(r2.status_code, 413)
         self.assertEqual(opener.requests, [])
         self.assertEqual(self.budget.memory_used, 0)
         self.assertEqual(self.budget.disk_used, 0)
         self.assertEqual(self.budget.domain_used("IMG"), 0)
         self.assertEqual(os.listdir(self.dir), [])
+        self.assertEqual(imagehub._forward_active_count(), before)
 
-    def test_anonymous_declared_large_json_rejected_before_reading_body(self):
-        opener = _Opener(_StreamResp([b'{"ok":true}']))
-        req, state = _make_request(
-            "/v1/images/generations", method="POST",
-            chunks=[b"x" * 1024],
-            headers={"Content-Type": "application/json",
-                     "Content-Length": str(2 * 1024 * 1024)})
-        with mock.patch.object(imagehub, "_AGENT_OPENER", opener):
-            async def go():
-                return await imagehub._center_forward(
-                    req, lambda r: (_ for _ in ()).throw(
-                        AssertionError("call_next should not run")))
-            r = asyncio.run(go())
-        self.assertIn(r.status_code, (401, 413))
-        self.assertEqual(state["calls"], 0)
-        self.assertEqual(opener.requests, [])
-        self.assertEqual(self.budget.memory_used, 0)
-        self.assertEqual(self.budget.disk_used, 0)
-        self.assertEqual(os.listdir(self.dir), [])
-
-    def test_anonymous_chunked_large_json_cannot_consume_disk_quota(self):
+    def test_body_key_large_json_respects_disk_quota_429(self):
         fs = _fs()
         self.budget.memory_budget = 4 * fs.MIB
         self.budget.disk_budget = 512
@@ -893,7 +981,7 @@ class CenterForwardSpoolTests(_SeedKeyMixin, unittest.TestCase):
                     req, lambda r: (_ for _ in ()).throw(
                         AssertionError("call_next should not run")))
             r = asyncio.run(go())
-        self.assertIn(r.status_code, (401, 413))
+        self.assertEqual(r.status_code, 429)
         self.assertEqual(opener.requests, [])
         self.assertEqual(self.budget.memory_used, 0)
         self.assertEqual(self.budget.disk_used, 0)
@@ -3045,6 +3133,111 @@ class CenterForwardSpoolTests(_SeedKeyMixin, unittest.TestCase):
             self.assertEqual(imagehub._forward_ip_active_total(), 0)
 
         asyncio.run(run())
+
+    def test_body_key_large_json_anon_until_validated_then_auth_counts(self):
+        fs = _fs()
+        self.budget.memory_threshold = fs.MIB
+        self.budget.disk_budget = 16 * fs.MIB
+        self.budget.domain_disk_budget = 16 * fs.MIB
+        before = imagehub._forward_active_count()
+        ip = "10.41.0.1"
+        release_close = threading.Event()
+        close_started = threading.Event()
+        opened = {}
+
+        class _BlockingCloseResp:
+            status = 200
+            headers = {"Content-Type": "application/json"}
+
+            def __init__(self):
+                self._chunks = [b'{"ok":true}']
+
+            def read(self, n=-1):
+                assert isinstance(n, int) and n > 0
+                if self._chunks:
+                    return self._chunks.pop(0)
+                return b""
+
+            def close(self):
+                close_started.set()
+                release_close.wait(5)
+
+        class _CaptureOpener:
+            def open(self, req, timeout=None):
+                opened["body"] = _read_req_data(req)
+                return _BlockingCloseResp()
+
+        first = b'{"image":"' + b"A" * (1500 * 1024)
+        second = b'","apikey":"' + self.KEY.encode() + b'"}'
+        full_body = first + second
+        started = asyncio.Event()
+        release_body = asyncio.Event()
+
+        async def receive():
+            await asyncio.Event().wait()
+            return {"type": "http.disconnect"}
+
+        scope = {
+            "type": "http", "asgi": {"version": "3.0"},
+            "http_version": "1.1", "method": "POST",
+            "scheme": "http", "path": "/v1/images/generations",
+            "raw_path": b"/v1/images/generations",
+            "query_string": b"",
+            "headers": [(b"content-type", b"application/json")],
+            "client": (ip, 50000), "server": ("127.0.0.1", 5569),
+            "session": {},
+        }
+
+        class _SlowLargeRequest(Request):
+            async def stream(self):
+                started.set()
+                yield first
+                await release_body.wait()
+                yield second
+
+        async def run():
+            try:
+                with mock.patch.object(imagehub, "_AGENT_OPENER",
+                                       _CaptureOpener()):
+                    req = _SlowLargeRequest(scope, receive)
+                    task = asyncio.create_task(imagehub._center_forward(
+                        req, lambda r: (_ for _ in ()).throw(
+                            AssertionError("call_next should not run"))))
+                    self.assertTrue(await _wait_until(started.is_set))
+                    # 校验前按匿名/IP 计数
+                    self.assertEqual(imagehub._forward_active_count(),
+                                     before + 1)
+                    self.assertEqual(imagehub._forward_anon_active_count(), 1)
+                    self.assertEqual(imagehub._forward_per_ip_active(ip), 1)
+                    release_body.set()
+                    r = await task
+                    self.assertEqual(r.status_code, 200)
+                    rb = await _collect_response(r)
+                    self.assertEqual(rb, b'{"ok":true}')
+                    self.assertTrue(await _wait_until(
+                        lambda: close_started.is_set(), timeout=1.0))
+                    # 验证成功后转认证：anon/IP 归零但 active 保持1
+                    self.assertEqual(imagehub._forward_active_count(),
+                                     before + 1)
+                    self.assertEqual(imagehub._forward_anon_active_count(), 0)
+                    self.assertEqual(imagehub._forward_per_ip_active(ip), 0)
+                    self.assertEqual(imagehub._forward_ip_active_total(), 0)
+                    self.assertEqual(opened.get("body"), full_body)
+                    release_close.set()
+                    self.assertTrue(await _wait_until(
+                        lambda: imagehub._forward_active_count() == before,
+                        timeout=2.0))
+            finally:
+                release_body.set()
+                release_close.set()
+                await asyncio.sleep(0.05)
+
+        asyncio.run(run())
+        self.assertEqual(imagehub._forward_active_count(), before)
+        self.assertEqual(self.budget.memory_used, 0)
+        self.assertEqual(self.budget.disk_used, 0)
+        self.assertEqual(self.budget.domain_used("IMG"), 0)
+        self.assertEqual(os.listdir(self.dir), [])
 
 
 if __name__ == "__main__":
