@@ -65,7 +65,7 @@ except ImportError:
     # 中心 50 不部署节点 TTS 包；节点缺失该能力时停止路径必须失败关闭。
     safe_kill = None
 
-APP_VERSION = "0.39.78"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.39.79"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-15"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -6434,6 +6434,20 @@ def _clean_cluster_tts_workers(raw, allowed_gpus):
     return out
 
 
+def _clean_cluster_domain_gpus(domain, raw, allowed_gpus):
+    """OCR/PADDLEOCR 首版仅允许选择一张当前可用物理卡。"""
+    if not isinstance(raw, list) or len(raw) != 1:
+        raise HTTPException(400, f"{domain}.gpus 需为单卡 GPU 编号数组")
+    gpu = raw[0]
+    if isinstance(gpu, bool) or not isinstance(gpu, int) or gpu < 0:
+        raise HTTPException(400, f"{domain}.gpus 需为非负整数")
+    if gpu not in allowed_gpus:
+        if not allowed_gpus:
+            raise HTTPException(400, "待节点上报 GPU，且缓存未过期")
+        raise HTTPException(400, f"{domain}: GPU {gpu} 不在该服务器受管范围")
+    return [gpu]
+
+
 def _cluster_config_payload(s):
     """只输出 managed 域配置；TTS 非受管标记用于取消节点旧重试。"""
     sid = str((s or {}).get("id") or "")
@@ -6449,6 +6463,11 @@ def _cluster_config_payload(s):
                 item["timeout_s"] = v["timeout_s"]
             if isinstance(v.get("retention_days"), int):
                 item["retention_days"] = v["retention_days"]
+            gpus = v.get("gpus")
+            if (isinstance(gpus, list) and len(gpus) == 1
+                    and not isinstance(gpus[0], bool)
+                    and isinstance(gpus[0], int) and gpus[0] >= 0):
+                item["gpus"] = [gpus[0]]
             doms[str(k)] = item
             continue
         if k not in _CLUSTER_MODEL_DOMAINS:
@@ -7129,6 +7148,12 @@ def api_server_patch(sid: str, req: dict, request: Request):
                         cur["retention_days"] = rd
                         changed = True
                 if k in ("OCR", "PADDLEOCR"):
+                    if "gpus" in v:
+                        cleaned = _clean_cluster_domain_gpus(
+                            k, v.get("gpus"), _server_managed_gpus(new))
+                        if cur.get("gpus") != cleaned:
+                            cur["gpus"] = cleaned
+                            changed = True
                     if "timeout_s" in v:
                         try:
                             tv = int(v.get("timeout_s") or 0)

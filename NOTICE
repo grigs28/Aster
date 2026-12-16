@@ -1,5 +1,9 @@
 ImageHub
 
+2026-12-16  v0.39.79 OCR/PADDLEOCR 中心 GPU 配置 Task 1（已审查 Approved，待 UI/部署）：
+- `domains.OCR/PADDLEOCR.gpus` 支持长度 1 的物理卡配置；拒绝 bool、字符串、浮点、负数、空/多卡、超范围、reserved 与过期缓存。省略字段保留原值，仅实际变化递增 revision。
+- PATCH 在深副本上校验，非法不落盘；同请求修改 reserved_gpus 时按新副本校验，避免保留与分配冲突。`/api/cluster/config` 按服务器白名单下发，不新增 managed，原字段行为不变。
+- 新增用例 RED 23 failed→GREEN 7 passed；同请求保留卡补 RED 4 failed→GREEN 2 passed；最终整文件 39 passed、24 subtests，独立审查 Approved。本项只完成中心保存/下发，不表示节点引擎已换卡。
 2026-12-16  v0.39.78 配置下拉审核修复已部署 50/70/71：
 - 最终提交：Task 1 `818c4c8`、Task 3 `52ec3d4`、Task 2 `e966679`、安全修复 `e4c228b`、文档 `cc7fd7f`；代码/安全/文档独立审查均 Approved。
 - 三机 app.py SHA-256=`473d451c330a33c1293756f020ea9d3667a3993604164ea6eed55f1cb2d4494e`，index.html=`795b8d98a1bbc5df3c451b9d90aa0179dfeb6bd7a2fc98a94ad30099b0e482dd`；回滚备份为各部署目录 `*.bak-20261216-0.39.77-before-cc7fd7f`。

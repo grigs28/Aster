@@ -33,10 +33,12 @@
 | [GPU卡池业务位置与权限矩阵](GPU卡池业务位置与权限矩阵-2026-12-15.md) | **只读事实矩阵（0.39.65，已合并 main `65d2e22` 并部署 50/70/71（0.39.65））**：IMG/VID/TTS/ASR/OCR/PADDLEOCR 的入口/中心转发 vs 直连、任务/队列/历史/文件/音色存储位置、读取/下载/删除/轮询接口、当前 owner/管理员过滤、多机亲和风险；明确 TTS owner 缺口、ASR batch-delete 身份不一致、OCR/PADDLEOCR 无 Aster owner/任务库；记录 P0b 已完成/未完成清单与行为基线引用；不修改权限/存储，不代表完整 P0/P0b |
 | [中心租约修复实施计划](superpowers/plans/2026-12-13-center-lease-fixes.md) | 同域扩容、epoch 恢复与 drain 的 TDD 步骤；逐步审查、测试、push、部署与验收 |
 | [P0b 租约历史清理计划](superpowers/plans/2026-12-15-gpu-pool-p0b-cleanup.md) | 0.39.69 已合并 main `7a66235` 并部署 50/70/71：只清理过期 released 历史行、保留每服务器最大 epoch；不改活动租约/展示语义 |
+| [OCR/PADDLEOCR GPU UI 实施计划](superpowers/plans/2026-12-16-ocr-gpu-ui.md) | 0.39.79 中心单卡保存/下发、抽屉预填与保存、RED→GREEN、审查和维护窗口部署；Task 1 已 Approved，UI 进行中；不改租约流程 |
 | [配置下拉审核修复计划](superpowers/plans/2026-12-16-cluster-config-review-fixes.md) | k6 VID 域替换、按域/revision 生效状态、TTS 重试持久化、reserved_gpus/last_error UI 与文档纠偏；代码/安全/文档审查 Approved，完整 870 passed+10 既有失败；已部署 50/70/71 |
 | [P1 TTS 安全释放 v2 计划](superpowers/plans/2026-12-15-tts-lease-release-v2.md) | 0.39.77 BFF 引用/后台 single-flight、hard+hold 代次、严格进程/端口终态与同 token 恢复已实现；draining 裸 PID 已补 RED→GREEN，TTS 聚焦 37 passed、完整 774 passed+10 个既有失败；多轮审查及中心兼容补丁均 Approved；合并聚焦 97 passed+7 subtests，完整 813 passed+106 subtests+10 个既有失败；已部署 50/70/71 并完成两条真实 Qwen 与释放验收 |
 | [P1 租约 TTL 与 unknown 状态](GPU卡池多机调度方案-2026-12-14.md) | 0.39.71/0.39.72/0.39.75 已部署；0.39.75 同域扩容 copy-then-publish，写库失败不污染旧租约或延长 TTL |
 | [P1 Qwen 双重准入修复计划](superpowers/plans/2026-12-15-qwen-double-admission.md) | 0.39.70 已合并 main `82a68a5` 并部署 50/70/71：网关已入队的 Qwen 回调在 BFF 不重复入队，仍保留租约 acquire/put 与 begin/end；独立网关凭据、伪造头剥离、Agent 0.7.3 离线签名发布及生产恢复验收完成 |
+| [中心GPU调度配置：OCR/MinerU 与 PADDLEOCR 接入要求](中心GPU调度配置-OCR-MinerU与PaddleOCR接入要求-2026-12-16.md) | **Aster 与 PaddleOCR 侧配合**：中心抽屉为 OCR/PADDLEOCR 增加单卡 GPU 选择，`/api/cluster/config` 下发 `gpus`；先用于 71，70 后续复用同一接口；节点只替换租约与实际引擎运行卡号，不改生命周期 |
 | [中心配置下拉方案](中心配置下拉方案-2026-12-12.md) | **已部署（0.39.7，pull 默认关、70/71 已启用）**：server-first GPU 调度表存中心；节点 BFF 按 `(server_id, domain)` 主动拉取、校验、原子落盘并回报 revision；Agent 只做代理与执行 |
 | [OCR-MinerU接入改造要求](OCR-MinerU接入改造要求-2026-12-11.md) | **给对方改**：对外 5555 不变、新增 127.0.0.1 控制口、`/control/unload` 卸模型释放显存、验收清单 |
 | [TTS 上 71 部署](TTS上71部署-2026-12-12.md) | **已上线**：中心 `domain_targets` 按域路由，TTS→71 BFF/tts-multi/Qwen worker；验收与回滚 |

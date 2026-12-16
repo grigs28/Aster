@@ -3,7 +3,7 @@
 > Aster：中心调度 + 多机 Agent + IMG/VID/TTS/ASR/OCR/PADDLEOCR 各域的统一内容平台（原 ImageHub）；域数量不固定。
 > 支持两条执行后端：**直连 diffusers 服务**（推荐）或 **ComfyUI**；ImageHub 负责后端切换、模型驻留调度、并发排队、历史记录与鉴权。
 
-![version](https://img.shields.io/badge/version-0.39.78-blue)
+![version](https://img.shields.io/badge/version-0.39.79-blue)
 
 > 2026-12-16：0.39.78 配置下拉审核修复已部署 50/70/71；下载、回报、生效语义与实际用卡说明见 `docs/中心配置下拉方案-2026-12-12.md`。
 
