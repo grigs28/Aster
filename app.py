@@ -1958,80 +1958,147 @@ def _forward_close_response(resp):
 _FORWARD_CLOSE_WORKERS = max(
     1, min(16, _forward_env_int(
         "IMAGEHUB_FORWARD_CLOSE_WORKERS", 4, minimum=1)))
-_FORWARD_CLOSE_QUEUE_MAX = max(
-    1, min(4096, _forward_env_int(
-        "IMAGEHUB_FORWARD_CLOSE_QUEUE_MAX", 256, minimum=1)))
 
 
 class _ForwardClosePool:
-    """固定数量 daemon 线程 + 有界队列的后台响应关闭池。
+    """固定数量 daemon 线程 + 可 drain pending 的后台响应关闭池。
 
-    finalizer 在事件循环中先立即 worker_done，再提交关闭任务；真实 urllib
-    read 阻塞时 close 也可能等锁，因此绝不在事件循环同步等待 close。
+    - 提交绝不因队列饱和而丢弃：pending 使用无界 deque，由固定 worker 逐个
+      drain；work 函数在 finally 中释放 lease 计数，保证 deploy gate 在响应
+      真正 close 完成前不会假空闲。
+    - 固定 daemon 线程数量，不为每个响应新建线程；关闭即使阻塞也不会阻止
+      进程退出。
+    - submit 在启动线程异常时抛出，由 _forward_dispatch_close 走保底路径；
+      不会在事件循环同步等待 close。
     """
 
-    def __init__(self, workers, max_queue):
+    def __init__(self, workers, name_prefix="aster-fwd-close-"):
         self._workers = int(workers)
-        self._queue = queue.Queue(maxsize=int(max_queue))
+        self._name_prefix = name_prefix
+        self._cond = threading.Condition()
+        self._pending = collections.deque()
+        self._threads = []
         self._start_lock = threading.Lock()
-        self._started = False
 
     def _ensure_started(self):
-        if self._started:
+        if len(self._threads) >= self._workers:
             return
         with self._start_lock:
-            if self._started:
-                return
-            self._started = True
-            for i in range(self._workers):
+            while len(self._threads) < self._workers:
+                idx = len(self._threads)
                 t = threading.Thread(
                     target=self._run,
-                    name=f"aster-fwd-close-{i}",
+                    name=f"{self._name_prefix}{idx}",
                     daemon=True)
                 t.start()
+                self._threads.append(t)
 
     def _run(self):
         while True:
-            task = self._queue.get()
+            with self._cond:
+                while not self._pending:
+                    self._cond.wait()
+                task = self._pending.popleft()
             try:
-                if task is not None:
-                    fn, arg = task
-                    try:
-                        fn(arg)
-                    except Exception:
-                        pass
-            finally:
-                self._queue.task_done()
+                task()
+            except BaseException:
+                pass
 
-    def submit(self, fn, arg):
-        try:
-            self._ensure_started()
-            self._queue.put_nowait((fn, arg))
-            return True
-        except queue.Full:
-            logger.warning("转发响应关闭队列已满，关闭任务丢弃")
-            return False
-        except Exception:
-            return False
+    def submit(self, task):
+        self._ensure_started()
+        with self._cond:
+            self._pending.append(task)
+            self._cond.notify()
+        return True
+
+    def pending_count(self):
+        with self._cond:
+            return len(self._pending)
 
 
-_FORWARD_CLOSE_POOL = _ForwardClosePool(
-    _FORWARD_CLOSE_WORKERS, _FORWARD_CLOSE_QUEUE_MAX)
+_FORWARD_CLOSE_POOL = _ForwardClosePool(_FORWARD_CLOSE_WORKERS)
+# 主池启动异常时的有界保底池（固定 1 个 daemon worker，同样不丢弃任务）
+_FORWARD_CLOSE_FALLBACK_POOL = _ForwardClosePool(
+    1, name_prefix="aster-close-fallback-")
 
 
-def _forward_close_response_task(resp):
+def _forward_run_close_task(resp, on_done):
     try:
-        _forward_close_response(resp)
+        try:
+            _forward_close_response(resp)
+        except Exception:
+            pass
+    finally:
+        if on_done is not None:
+            try:
+                on_done()
+            except Exception:
+                pass
+
+
+def _forward_dispatch_close(resp, on_done=None):
+    """保证每个 resp 最终由工作线程显式 close，并把 on_done 放到 close 后。
+
+    事件循环只做常数时间入队；任何入队/启动异常都走一次性 daemon 线程保底，
+    线程也无法启动时才在当前线程做最后兜底（正常运行不可达）。
+    """
+    if resp is None:
+        if on_done is not None:
+            try:
+                on_done()
+            except Exception:
+                pass
+        return True
+    task = lambda: _forward_run_close_task(resp, on_done)
+    try:
+        _FORWARD_CLOSE_POOL.submit(task)
+        return True
     except Exception:
         pass
+    try:
+        _FORWARD_CLOSE_FALLBACK_POOL.submit(task)
+        return True
+    except Exception:
+        pass
+    try:
+        t = threading.Thread(
+            target=_forward_run_close_task,
+            args=(resp, on_done),
+            name="aster-close-fallback-once",
+            daemon=True)
+        t.start()
+        return True
+    except Exception:
+        # 极端：无法创建任何线程时仍必须保底 close 并释放计数
+        _forward_run_close_task(resp, on_done)
+        return True
 
 
-def _forward_schedule_close(resp):
-    """把上游响应关闭提交到有界后台池；绝不阻塞事件循环。"""
-    if resp is None:
-        return False
-    return _FORWARD_CLOSE_POOL.submit(_forward_close_response_task, resp)
+def _forward_schedule_close(resp, on_done=None):
+    """兼容包装：调度后台显式 close，可选 close 完成后回调 on_done。"""
+    return _forward_dispatch_close(resp, on_done)
 
+
+def _forward_close_and_release(resp, on_done):
+    """调度 close+回调；若调度函数本身异常/返回 False 仍走线程保底。"""
+    ok = False
+    try:
+        ok = bool(_forward_schedule_close(resp, on_done))
+    except Exception:
+        ok = False
+    if ok:
+        return True
+    try:
+        t = threading.Thread(
+            target=_forward_run_close_task,
+            args=(resp, on_done),
+            name="aster-fwd-close-fallback",
+            daemon=True)
+        t.start()
+        return True
+    except Exception:
+        _forward_run_close_task(resp, on_done)
+        return True
 
 def _forward_read_response(resp, size):
     # 有界分块读取；禁止 r.read() 无参整体缓冲 ZIP/大响应
@@ -2078,12 +2145,9 @@ class _ForwardUpstreamFinalizer:
             self._done = True
             resp = self._resp
             self._resp = None
-        # 先立即幂等释放在途计数，关闭上游响应完全解耦到后台有界线程池
-        try:
-            self._lease.worker_done()
-        except Exception:
-            pass
-        _forward_schedule_close(resp)
+        # close 与计数解耦：后台线程显式 close 完成后才释放 lease，避免
+        # close 阻塞期间 deploy gate 误判空闲；事件循环本身不等待 close。
+        _forward_close_and_release(resp, self._lease.worker_done)
 
 
 class _ForwardBodyIterator:
@@ -2202,8 +2266,10 @@ async def _center_forward_inner(request: Request, call_next, path: str,
     state = {"transferred": False}
     try:
         # 1) 先做不读请求体的预鉴权（session/Bearer/X-Api-Key/query）
-        pre_ok = True if is_read_only else _forward_auth_ok(request, None)
+        real_authed = bool(_forward_auth_ok(request, None))
+        pre_ok = True if is_read_only else real_authed
         body_auth = False
+        anon_readonly_body = False
         auth_limit = min(_FORWARD_AUTH_BODY_MAX,
                          int(budget.max_request_bytes))
         if not pre_ok:
@@ -2217,9 +2283,17 @@ async def _center_forward_inner(request: Request, call_next, path: str,
                 # body apikey 仅兼容 <=1MiB；先拒绝再占资源，大请求用 Bearer/session
                 return JSONResponse({"error": "需要登录或 API Key"},
                                     status_code=401)
+        elif is_read_only and not real_authed:
+            # 只读 GET/HEAD 匿名无 body 兼容保持；声明有 body 直接拒绝，
+            # 未声明时仅以 <=1MiB 内存暂存探测，任何实际 body 也拒绝（不落盘）
+            declared = _forward_declared_content_length(request)
+            if declared is not None and declared > 0:
+                return JSONResponse({"error": "需要登录或 API Key"},
+                                    status_code=401)
+            anon_readonly_body = True
         # 2) request.stream() 分块写入有界 spool；413/429/503/408 均清理
         try:
-            if body_auth:
+            if body_auth or anon_readonly_body:
                 spool = await forward_spool.spool_request(
                     request, budget=budget, domain=domain,
                     memory_threshold=auth_limit, max_bytes=auth_limit,
@@ -2231,7 +2305,7 @@ async def _center_forward_inner(request: Request, call_next, path: str,
         except forward_spool.SpoolTimeout:
             return JSONResponse({"error": "请求体读取超时"}, status_code=408)
         except forward_spool.SpoolTooLarge as e:
-            if body_auth:
+            if body_auth or anon_readonly_body:
                 return JSONResponse({"error": "需要登录或 API Key"},
                                     status_code=401)
             return JSONResponse(
@@ -2247,6 +2321,10 @@ async def _center_forward_inner(request: Request, call_next, path: str,
             raise
         except Exception:
             return JSONResponse({"error": "请求体读取失败"}, status_code=400)
+        if anon_readonly_body:
+            if spool.size > 0:
+                return JSONResponse({"error": "需要登录或 API Key"},
+                                    status_code=401)
         # 3) body apikey 兼容：仅 <=1MiB 内存暂存后校验；读盘故障按 503
         if body_auth:
             try:
@@ -2345,15 +2423,15 @@ async def _center_forward_authorized(request: Request, call_next, path: str,
                 status = e.code
                 hdrs = list(e.headers.items()) if e.headers else []
             if not lease.response_handoff():
-                # 外层已取消/结束：先释放计数，关闭响应交后台池，不阻塞 worker
-                lease.worker_done()
-                _forward_schedule_close(resp)
+                # 外层已取消/结束：关闭与计数交后台 close 完成后一起释放
+                _forward_close_and_release(resp, lease.worker_done)
                 return _FORWARD_WORKER_SKIPPED
             return status, hdrs, resp
         except BaseException:
-            lease.worker_done()
             if resp is not None:
-                _forward_schedule_close(resp)
+                _forward_close_and_release(resp, lease.worker_done)
+            else:
+                lease.worker_done()
             raise
         finally:
             if close_data is not None:

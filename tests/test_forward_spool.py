@@ -1067,6 +1067,7 @@ class CenterForwardSpoolTests(_SeedKeyMixin, unittest.TestCase):
         chunks = [b"a" * 1000, b"b" * 1000, b"c" * 1000]
         resp = _StreamResp(chunks, headers={"Content-Type": "application/zip"})
         opener = _Opener(resp)
+        before = imagehub._forward_active_count()
 
         async def run():
             req, _ = _make_request(
@@ -1083,6 +1084,8 @@ class CenterForwardSpoolTests(_SeedKeyMixin, unittest.TestCase):
             self.assertTrue(first)
             await it.aclose()
             self.assertTrue(await _wait_until(lambda: resp.closed))
+            self.assertTrue(await _wait_until(
+                lambda: imagehub._forward_active_count() == before))
             return r
 
         with mock.patch.object(imagehub, "_AGENT_OPENER", opener):
@@ -1303,7 +1306,8 @@ class CenterForwardSpoolTests(_SeedKeyMixin, unittest.TestCase):
                     response(scope, receive, send), timeout=1.0)
                 self.assertTrue(await _wait_until(
                     lambda: resp_obj.closed))
-                self.assertEqual(imagehub._forward_active_count(), before)
+                self.assertTrue(await _wait_until(
+                    lambda: imagehub._forward_active_count() == before))
                 self.assertEqual(self.budget.memory_used, 0)
                 self.assertEqual(self.budget.disk_used, 0)
                 self.assertEqual(os.listdir(self.dir), [])
@@ -1357,7 +1361,8 @@ class CenterForwardSpoolTests(_SeedKeyMixin, unittest.TestCase):
                     imagehub.app(scope, receive, send), timeout=2.0)
             self.assertIn("http.response.start", sent_types)
             self.assertTrue(await _wait_until(lambda: resp_obj.closed))
-            self.assertEqual(imagehub._forward_active_count(), before)
+            self.assertTrue(await _wait_until(
+                lambda: imagehub._forward_active_count() == before))
             self.assertEqual(self.budget.memory_used, 0)
             self.assertEqual(self.budget.disk_used, 0)
             self.assertEqual(os.listdir(self.dir), [])
@@ -1409,7 +1414,8 @@ class CenterForwardSpoolTests(_SeedKeyMixin, unittest.TestCase):
                 await asyncio.wait_for(task, timeout=1.0)
                 self.assertTrue(await _wait_until(
                     lambda: resp_obj.closed))
-                self.assertEqual(imagehub._forward_active_count(), before)
+                self.assertTrue(await _wait_until(
+                    lambda: imagehub._forward_active_count() == before))
                 self.assertEqual(self.budget.memory_used, 0)
                 self.assertEqual(self.budget.disk_used, 0)
 
@@ -1493,7 +1499,8 @@ class CenterForwardSpoolTests(_SeedKeyMixin, unittest.TestCase):
                                  "取消不得等待阻塞 read 到超时")
                 self.assertTrue(await _wait_until(
                     lambda: resp_obj.closed))
-                self.assertEqual(imagehub._forward_active_count(), before)
+                self.assertTrue(await _wait_until(
+                    lambda: imagehub._forward_active_count() == before))
                 self.assertEqual(self.budget.memory_used, 0)
                 self.assertEqual(self.budget.disk_used, 0)
 
@@ -1538,6 +1545,8 @@ class CenterForwardSpoolTests(_SeedKeyMixin, unittest.TestCase):
                     AssertionError("call_next should not run")))
             body = await _collect_response(r)
             self.assertTrue(await _wait_until(lambda: err.close_called))
+            self.assertTrue(await _wait_until(
+                lambda: imagehub._forward_active_count() == before))
             return r, body
 
         with mock.patch.object(imagehub, "_AGENT_OPENER", opener):
@@ -1826,18 +1835,23 @@ class CenterForwardSpoolTests(_SeedKeyMixin, unittest.TestCase):
                     self.assertFalse(timed_out,
                                      "取消不得等待 read/close 阻塞")
                     self.assertLess(elapsed, 0.5)
-                    # _FORWARD_ACTIVE 立即归零，不等待后台 close
-                    self.assertEqual(imagehub._forward_active_count(), before)
                     self.assertTrue(task.done())
                     self.assertTrue(await _wait_until(
                         lambda: resp_obj.close_started.is_set(),
                         timeout=0.5))
-                    # close 仍阻塞，但事件循环 ticker 必须持续运行
+                    # close 仍阻塞：deploy gate 不能假空闲，计数保持非0 且 ticker 不停
                     self.assertFalse(resp_obj.close_release.is_set())
+                    self.assertEqual(imagehub._forward_active_count(),
+                                     before + 1)
                     start_ticks = ticks["n"]
                     await asyncio.sleep(0.15)
                     self.assertGreater(ticks["n"], start_ticks + 2)
-                    self.assertEqual(imagehub._forward_active_count(), before)
+                    self.assertEqual(imagehub._forward_active_count(),
+                                     before + 1)
+                    resp_obj.close_release.set()
+                    self.assertTrue(await _wait_until(
+                        lambda: imagehub._forward_active_count() == before,
+                        timeout=1.0))
                     stop_tick.set()
                     await tick_task
             finally:
@@ -1885,11 +1899,16 @@ class CenterForwardSpoolTests(_SeedKeyMixin, unittest.TestCase):
                     t0 = time.monotonic()
                     await response.body_iterator.aclose()
                     self.assertLess(time.monotonic() - t0, 0.2)
-                    self.assertEqual(imagehub._forward_active_count(),
-                                     before)
                     self.assertTrue(await _wait_until(
                         lambda: resp_obj.close_started.is_set(),
                         timeout=0.5))
+                    # close 阻塞期间计数不得提前归零
+                    self.assertEqual(imagehub._forward_active_count(),
+                                     before + 1)
+                    resp_obj.close_release.set()
+                    self.assertTrue(await _wait_until(
+                        lambda: imagehub._forward_active_count() == before,
+                        timeout=1.0))
             finally:
                 resp_obj.close_release.set()
                 await asyncio.sleep(0.05)
@@ -1949,6 +1968,212 @@ class CenterForwardSpoolTests(_SeedKeyMixin, unittest.TestCase):
                             timeout=30)
         self.assertNotEqual(p2.returncode, 0)
         self.assertIn("memory_threshold", p2.stderr)
+
+    def test_forward_close_pool_saturation_never_drops(self):
+        workers = imagehub._FORWARD_CLOSE_WORKERS
+        release = threading.Event()
+        lock = threading.Lock()
+        blocked = {"n": 0}
+
+        class _Blocker:
+            def close(self):
+                with lock:
+                    blocked["n"] += 1
+                release.wait(5)
+
+        class _CounterClose:
+            def __init__(self, i):
+                self.i = i
+                self.done = False
+
+            def close(self):
+                self.done = True
+
+        try:
+            blockers = [_Blocker() for _ in range(workers)]
+            for b in blockers:
+                self.assertTrue(imagehub._forward_schedule_close(b))
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                with lock:
+                    if blocked["n"] >= workers:
+                        break
+                time.sleep(0.005)
+            with lock:
+                self.assertGreaterEqual(blocked["n"], workers)
+            # 超过旧有界队列容量：每个提交都必须被接受且最终显式 close
+            objs = [_CounterClose(i) for i in range(320)]
+            t0 = time.monotonic()
+            results = [imagehub._forward_schedule_close(o) for o in objs]
+            self.assertLess(time.monotonic() - t0, 1.0)
+            self.assertTrue(all(results),
+                            "关闭任务不得因队列饱和被丢弃")
+            release.set()
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                if all(o.done for o in objs):
+                    break
+                time.sleep(0.005)
+            self.assertTrue(all(o.done for o in objs),
+                            "每个响应最终必须由关闭线程显式 close")
+            close_threads = [
+                t for t in threading.enumerate()
+                if t.name.startswith("aster-fwd-close-")
+            ]
+            self.assertLessEqual(len(close_threads), workers)
+        finally:
+            release.set()
+            time.sleep(0.05)
+
+    def test_close_pool_startup_failure_falls_back_and_keeps_count(self):
+        class BlockingCloseResp(_StreamResp):
+            def __init__(self):
+                super().__init__([b"ok"],
+                                 headers={"Content-Type": "text/plain"})
+                self.close_started = threading.Event()
+                self.close_release = threading.Event()
+                self.close_calls = 0
+
+            def close(self):
+                self.close_calls += 1
+                self.close_started.set()
+                self.close_release.wait(5)
+
+        resp_obj = BlockingCloseResp()
+        opener = _Opener(resp_obj)
+        before = imagehub._forward_active_count()
+
+        def watchdog():
+            time.sleep(1.5)
+            resp_obj.close_release.set()
+
+        threading.Thread(target=watchdog, daemon=True).start()
+
+        async def run():
+            try:
+                with mock.patch.object(
+                        imagehub._FORWARD_CLOSE_POOL, "_ensure_started",
+                        side_effect=RuntimeError("thread start failed")), \
+                        mock.patch.object(imagehub, "_AGENT_OPENER", opener):
+                    req, _ = _make_request(
+                        "/v1/images/generations", method="POST",
+                        chunks=[b'{"prompt":"x"}'],
+                        headers={"Content-Type": "application/json"},
+                        session={"user": {"id": "1", "username": "alice"}})
+                    r = await imagehub._center_forward(
+                        req, lambda r: (_ for _ in ()).throw(
+                            AssertionError("call_next should not run")))
+                    body = await _collect_response(r)
+                    self.assertEqual(body, b"ok")
+                    # 启动故障也要保底后台 close；close 阻塞时计数不得归零
+                    self.assertTrue(await _wait_until(
+                        lambda: resp_obj.close_started.is_set(),
+                        timeout=1.0))
+                    self.assertEqual(imagehub._forward_active_count(),
+                                     before + 1)
+                    resp_obj.close_release.set()
+                    self.assertTrue(await _wait_until(
+                        lambda: imagehub._forward_active_count() == before,
+                        timeout=1.0))
+            finally:
+                resp_obj.close_release.set()
+                await asyncio.sleep(0.05)
+
+        asyncio.run(run())
+        self.assertEqual(resp_obj.close_calls, 1)
+        self.assertEqual(imagehub._forward_active_count(), before)
+
+    def test_anonymous_readonly_declared_body_rejected_before_read(self):
+        opener = _Opener(_StreamResp([b'{"ok":true}']))
+        req, state = _make_request(
+            "/api/status", method="GET", chunks=[b"x" * 1024],
+            headers={"Content-Type": "application/json",
+                     "Content-Length": str(2 * 1024 * 1024)})
+        with mock.patch.object(imagehub, "_AGENT_OPENER", opener):
+            async def go():
+                return await imagehub._center_forward(
+                    req, lambda r: (_ for _ in ()).throw(
+                        AssertionError("call_next should not run")))
+            r = asyncio.run(go())
+        self.assertIn(r.status_code, (401, 413))
+        self.assertEqual(state["calls"], 0)
+        self.assertEqual(opener.requests, [])
+        self.assertEqual(self.budget.memory_used, 0)
+        self.assertEqual(self.budget.disk_used, 0)
+        self.assertEqual(os.listdir(self.dir), [])
+
+    def test_anonymous_readonly_actual_body_rejected_without_disk(self):
+        fs = _fs()
+        self.budget.disk_budget = 4 * fs.MIB
+        self.budget.domain_disk_budget = 4 * fs.MIB
+        opener = _Opener(_StreamResp([b'{"ok":true}']))
+        req, _ = _make_request(
+            "/api/status", method="GET",
+            chunks=[b"a" * fs.MIB, b"b" * 100],
+            headers={"Content-Type": "application/json"})
+        with mock.patch.object(imagehub, "_AGENT_OPENER", opener):
+            async def go():
+                return await imagehub._center_forward(
+                    req, lambda r: (_ for _ in ()).throw(
+                        AssertionError("call_next should not run")))
+            r = asyncio.run(go())
+        self.assertIn(r.status_code, (401, 413))
+        self.assertEqual(opener.requests, [])
+        self.assertEqual(self.budget.memory_used, 0)
+        self.assertEqual(self.budget.disk_used, 0)
+        self.assertEqual(os.listdir(self.dir), [])
+
+        # 小实际 body 也不得匿名转发
+        req2, _ = _make_request(
+            "/api/status", method="GET", chunks=[b"abc"],
+            headers={"Content-Type": "application/json"})
+        with mock.patch.object(imagehub, "_AGENT_OPENER", opener):
+            async def go2():
+                return await imagehub._center_forward(
+                    req2, lambda r: (_ for _ in ()).throw(
+                        AssertionError("call_next should not run")))
+            r2 = asyncio.run(go2())
+        self.assertIn(r2.status_code, (401, 413))
+        self.assertEqual(opener.requests, [])
+        self.assertEqual(self.budget.memory_used, 0)
+        self.assertEqual(self.budget.disk_used, 0)
+
+    def test_anonymous_readonly_no_body_still_allowed(self):
+        opened = []
+        before = imagehub._forward_active_count()
+
+        async def go(method, path, chunks, headers=None):
+            resp = _StreamResp([b'{"ok":true}'],
+                               headers={"Content-Type": "application/json"})
+            opener = _Opener(resp)
+            req, _ = _make_request(path, method=method, chunks=chunks,
+                                   headers=headers or {})
+            with mock.patch.object(imagehub, "_AGENT_OPENER", opener):
+                r = await imagehub._center_forward(
+                    req, lambda r: (_ for _ in ()).throw(
+                        AssertionError("call_next should not run")))
+                body = await _collect_response(r)
+                self.assertTrue(await _wait_until(
+                    lambda: imagehub._forward_active_count() == before))
+                self.assertEqual(openers_count := len(opener.requests), 1)
+                opened.append(openers_count)
+                return r, body
+
+        r, body = asyncio.run(go("GET", "/api/status", []))
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(body, b'{"ok":true}')
+        r2, body2 = asyncio.run(go(
+            "GET", "/api/status", [],
+            headers={"Content-Length": "0"}))
+        self.assertEqual(r2.status_code, 200)
+        self.assertEqual(body2, b'{"ok":true}')
+        r3, body3 = asyncio.run(go("HEAD", "/api/models", []))
+        self.assertEqual(r3.status_code, 200)
+        self.assertEqual(body3, b'{"ok":true}')
+        self.assertEqual(opened, [1, 1, 1])
+        self.assertEqual(self.budget.memory_used, 0)
+        self.assertEqual(self.budget.disk_used, 0)
+        self.assertEqual(os.listdir(self.dir), [])
 
 
 if __name__ == "__main__":

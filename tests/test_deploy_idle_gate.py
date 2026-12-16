@@ -969,6 +969,11 @@ class CenterForwardCounterTests(_IdleGateTestCase):
         self.assertEqual(body, b'{"ok":true}')
         self.assertEqual(opener.calls, 1)
         self.assertEqual(seen["count"], 1)
+        # close 完成前计数保持，完成后归零（后台关闭）
+        deadline = time.monotonic() + 1.0
+        while (imagehub._forward_active_count() != 0
+               and time.monotonic() < deadline):
+            time.sleep(0.005)
         self.assertEqual(imagehub._forward_active_count(), 0)
 
     def test_upstream_exception_returns_to_zero(self):
@@ -1062,6 +1067,10 @@ class CenterForwardCounterTests(_IdleGateTestCase):
             self.assertEqual(imagehub._forward_active_count(), 1)
             finish.set()
             threads[0].join(2)
+            deadline = time.monotonic() + 1.0
+            while (imagehub._forward_active_count() != 0
+                   and time.monotonic() < deadline):
+                time.sleep(0.005)
             self.assertEqual(imagehub._forward_active_count(), 0)
         self.assertEqual(imagehub._forward_active_count(), 0)
 
