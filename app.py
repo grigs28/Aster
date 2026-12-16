@@ -63,7 +63,7 @@ from fastapi.responses import (FileResponse, JSONResponse, HTMLResponse,
                               RedirectResponse, StreamingResponse)
 from starlette.middleware.sessions import SessionMiddleware
 from starlette.concurrency import run_in_threadpool
-from urllib.parse import quote, quote_from_bytes
+from urllib.parse import quote, quote_from_bytes, urlencode
 from pydantic import BaseModel
 try:
     from tts_multi.common import safe_kill
@@ -3965,18 +3965,21 @@ def _tts_ready_reuse_safe(st, port):
     return current == str(expected) and state != "Z"
 
 
-def _tts_start(timeout=300):
-    """启动 2 个 TTS worker（GPU0/1），每个都加载三个模型。"""
+def _tts_start(timeout=300, specs=None):
+    """启动 TTS worker（默认全部；specs 仅启动指定 placement 组 worker）。"""
+    target_specs = list(TTS_WORKERS) if specs is None else [dict(w) for w in specs]
     with _tts_lock:
         # 1) 先看现有 worker
         all_ready = True
-        for w in TTS_WORKERS:
+        for w in target_specs:
             st = _tts_worker(w["port"])
             health = _tts_json("/health", timeout=2, port=w["port"])
             if health and health.get("state") == "ready":
                 if _tts_ready_reuse_safe(st, w["port"]):
                     st["state"] = "ready"
                     st["error"] = None
+                    if "gpu" in w:
+                        st["gpu"] = int(w.get("gpu") or 0)
                     continue
                 st["state"] = "error"
                 st["error"] = "TTS adopted worker ready 身份不安全"
@@ -3985,7 +3988,10 @@ def _tts_start(timeout=300):
                 st["error"] = health.get("error") or "TTS 加载失败"
                 _tts["state"] = "error"
                 _tts["error"] = st["error"]
-                _tts_stop(reset_error=False)
+                if specs is None:
+                    _tts_stop(reset_error=False)
+                else:
+                    _tts_stop(reset_error=False, specs=target_specs)
                 return False
             all_ready = False
         if all_ready:
@@ -3997,9 +4003,14 @@ def _tts_start(timeout=300):
         if any((_tts_worker(w["port"]).get("adopt_scan_unknown")
                 or (_tts_worker(w["port"]).get("adopted")
                     and _tts_worker(w["port"]).get("state") != "ready"))
-               for w in TTS_WORKERS):
-            _tts_stop(reset_error=False)
-            if not _tts_local_workers_stopped():
+               for w in target_specs):
+            if specs is None:
+                _tts_stop(reset_error=False)
+                stopped_ok = _tts_local_workers_stopped()
+            else:
+                _tts_stop(reset_error=False, specs=target_specs)
+                stopped_ok = _tts_local_workers_stopped(specs=target_specs)
+            if not stopped_ok:
                 _tts["state"] = "stopping"
                 _tts["error"] = "TTS adopted worker 停止未确认，禁止启动新 worker"
                 return False
@@ -4017,7 +4028,7 @@ def _tts_start(timeout=300):
                 return False
 
         # 2) 启动缺失的 worker；已健康的 adopted/直连 worker 直接复用
-        for w in TTS_WORKERS:
+        for w in target_specs:
             st = _tts_worker(w["port"])
             if st.get("state") == "ready":
                 continue
@@ -4062,8 +4073,10 @@ def _tts_start(timeout=300):
             st["pid"] = proc.pid
             st["state"] = "loading"
             st["error"] = None
+            if "gpu" in w:
+                st["gpu"] = int(w.get("gpu") or 0)
 
-        _tts["proc"] = _tts_worker(TTS_WORKERS[0]["port"]).get("proc")
+        _tts["proc"] = _tts_worker(target_specs[0]["port"]).get("proc")
         _tts["state"] = "loading"
         _tts["error"] = None
 
@@ -4071,7 +4084,7 @@ def _tts_start(timeout=300):
         t0 = time.time()
         while time.time() - t0 < timeout:
             states = []
-            for w in TTS_WORKERS:
+            for w in target_specs:
                 st = _tts_worker(w["port"])
                 health = _tts_json("/health", timeout=2, port=w["port"])
                 if health and health.get("state") == "ready":
@@ -4095,23 +4108,29 @@ def _tts_start(timeout=300):
                 _tts["error"] = None
                 return True
             if any(s == "error" for s in states):
-                bad = next(_tts_worker(w["port"]) for w in TTS_WORKERS
+                bad = next(_tts_worker(w["port"]) for w in target_specs
                            if _tts_worker(w["port"])["state"] == "error")
                 _tts["state"] = "error"
                 _tts["error"] = bad.get("error") or "TTS 加载失败"
-                _tts_stop(reset_error=False)
+                if specs is None:
+                    _tts_stop(reset_error=False)
+                else:
+                    _tts_stop(reset_error=False, specs=target_specs)
                 return False
             time.sleep(2)
         _tts["state"] = "error"
         _tts["error"] = "TTS 加载超时"
-        _tts_stop(reset_error=False)
+        if specs is None:
+            _tts_stop(reset_error=False)
+        else:
+            _tts_stop(reset_error=False, specs=target_specs)
         return False
 
 
-def _tts_stop(timeout=60, reset_error=True):
-    """停止所有 TTS worker；未经进程与端口复核不得丢弃身份或报告 stopped。"""
+def _tts_stop(timeout=60, reset_error=True, specs=None):
+    """停止 TTS worker；未经进程与端口复核不得丢弃身份或报告 stopped。"""
     with _tts_lock:
-        workers = _tts_all_worker_specs()
+        workers = _tts_all_worker_specs() if specs is None else [dict(w) for w in specs]
         procs = []
         adopted = []
         legacy_adopted = []
@@ -4239,15 +4258,41 @@ def _tts_stop(timeout=60, reset_error=True):
                 st["state"] = "stopping"
                 st["error"] = "TTS worker 停止未确认"
                 all_stopped = False
-        _tts["proc"] = (None if all_stopped or not TTS_WORKERS else
-                        _tts_worker(TTS_WORKERS[0]["port"]).get("proc"))
-        _tts["state"] = "stopped" if all_stopped else "stopping"
-        if all_stopped:
-            _tts["adopted_ports"] = []
-        if reset_error and all_stopped:
-            _tts["error"] = None
-        elif not all_stopped:
-            _tts["error"] = "TTS worker 停止未确认"
+        if specs is None:
+            _tts["proc"] = (None if all_stopped or not TTS_WORKERS else
+                            _tts_worker(TTS_WORKERS[0]["port"]).get("proc"))
+            _tts["state"] = "stopped" if all_stopped else "stopping"
+            if all_stopped:
+                _tts["adopted_ports"] = []
+            if reset_error and all_stopped:
+                _tts["error"] = None
+            elif not all_stopped:
+                _tts["error"] = "TTS worker 停止未确认"
+        else:
+            if not all_stopped:
+                _tts["state"] = "stopping"
+                _tts["error"] = "TTS worker 停止未确认"
+            else:
+                remaining = [_tts_worker(w["port"]).get("state")
+                             for w in TTS_WORKERS]
+                if all(s == "stopped" for s in remaining):
+                    _tts["state"] = "stopped"
+                    _tts["proc"] = None
+                    _tts["adopted_ports"] = []
+                    if reset_error:
+                        _tts["error"] = None
+                elif any(s == "ready" for s in remaining):
+                    _tts["state"] = "ready"
+                    _tts["proc"] = next(
+                        (_tts_worker(w["port"]).get("proc")
+                         for w in TTS_WORKERS
+                         if _tts_worker(w["port"]).get("state") == "ready"),
+                        None)
+                else:
+                    _tts["state"] = "stopped"
+                    _tts["proc"] = None
+                if reset_error:
+                    _tts["error"] = None
 
 
 def _tts_config_busy():
@@ -4536,8 +4581,11 @@ def _wait_image_idle(timeout):
     return True
 
 
-def _tts_all_ready():
-    for w in TTS_WORKERS:
+def _tts_all_ready(specs=None):
+    workers = list(TTS_WORKERS) if specs is None else list(specs)
+    if not workers:
+        return False
+    for w in workers:
         h = _tts_json("/health", timeout=2, port=w["port"])
         if not (h and h.get("state") == "ready"):
             return False
@@ -4546,9 +4594,9 @@ def _tts_all_ready():
     return True
 
 
-def _tts_pick_worker(lane=None):
+def _tts_pick_worker(lane=None, ports=None):
     """选一个 TTS worker：lane 指定优先，否则轮询。"""
-    ports = [w["port"] for w in TTS_WORKERS]
+    ports = [w["port"] for w in TTS_WORKERS] if ports is None else list(ports)
     try:
         lane = int(lane) if lane is not None else None
     except (TypeError, ValueError):
@@ -4593,13 +4641,16 @@ def _tts_lora_meta(adapter_id):
             "wrap": wrap}
 
 
-def _tts_begin_request(timeout=600):
+def _tts_begin_request(timeout=600, group=None):
     """TTS 请求入口：确保 TTS 已加载；必要时等图像任务结束并停掉图像后端。
 
     等图像空闲时**不持有仲裁票**，否则多模型对比的下一张图会拿不到票而死锁。
+    group 不为空时只启动/校验该 placement 组的 worker（绑组卡/模型）。
     """
     if not _settings.get("tts_enabled", True):
         raise HTTPException(403, "TTS 已禁用（设置页「启用模型」可开启）")
+    if group is not None:
+        return _tts_group_begin_request(timeout, group)
     deadline = time.time() + timeout
     while True:
         left = deadline - time.time()
@@ -4647,10 +4698,114 @@ def _tts_begin_request(timeout=600):
             _arbiter_release()
 
 
-def _tts_end_request():
+def _tts_end_request(group=None):
     with _cond:
         _tts["active"] = max(0, _tts["active"] - 1)
         _cond.notify_all()
+    if group is not None:
+        ready_entry = None
+        with _TTS_LEASE_CV:
+            cur = _TTS_GROUPS.get(group.get("id"))
+            if cur is not None and int(cur.get("epoch") or 0) == int(
+                    group.get("epoch") or 0):
+                cur["active"] = max(0, int(cur.get("active") or 0) - 1)
+                if (cur.get("stopping") and not cur.get("users")
+                        and not cur.get("active") and not cur.get("pending")):
+                    ready_entry = cur
+                _TTS_LEASE_CV.notify_all()
+        if ready_entry is not None:
+            _tts_group_start_release_retry(ready_entry)
+
+
+def _tts_group_begin_request(timeout, entry):
+    """仅确保 placement 组对应的 worker/模型就绪并登记 active。"""
+    lid = entry.get("id")
+    ep = int(entry.get("epoch") or 0)
+    specs = list(entry.get("worker_specs") or [])
+    if not specs:
+        _tts["state"] = "error"
+        _tts["error"] = "TTS 组缺少本地 worker 绑定"
+        return False
+    deadline = time.time() + timeout
+    while True:
+        with _TTS_LEASE_CV:
+            cur = _TTS_GROUPS.get(lid)
+            if (cur is None or int(cur.get("epoch") or 0) != ep
+                    or not cur.get("accepting", True) or cur.get("stopping")):
+                _tts["state"] = "error"
+                _tts["error"] = "TTS 组已停止新放置"
+                return False
+        left = deadline - time.time()
+        if left <= 0 or not _wait_asr_idle(left):
+            _tts["state"] = "error"
+            _tts["error"] = "等待 ASR 任务结束超时"
+            return False
+        left = deadline - time.time()
+        if left <= 0 or not _wait_image_idle(left):
+            _tts["state"] = "error"
+            _tts["error"] = "等待图像任务结束超时"
+            return False
+        left = deadline - time.time()
+        if left <= 0 or not _arbiter_acquire(left):
+            _tts["state"] = "error"
+            _tts["error"] = "等待 TTS 切换排队超时"
+            return False
+        try:
+            if _tts_all_ready(specs):
+                with _TTS_LEASE_CV:
+                    cur = _TTS_GROUPS.get(lid)
+                    if (cur is None or int(cur.get("epoch") or 0) != ep
+                            or not cur.get("accepting", True)
+                            or cur.get("stopping")):
+                        _tts["state"] = "error"
+                        _tts["error"] = "TTS 组已停止新放置"
+                        return False
+                    cur["pending"] = max(0, int(cur.get("pending") or 0) - 1)
+                    waiting = cur.get("waiting_since") or {}
+                    if waiting:
+                        oldest_key = min(waiting, key=waiting.get)
+                        waiting.pop(oldest_key, None)
+                    cur["active"] = int(cur.get("active") or 0) + 1
+                with _cond:
+                    _tts["state"] = "ready"
+                    _tts["active"] += 1
+                return True
+            if _image_busy():
+                continue
+            for k in SERVICES:
+                try:
+                    stop_service(k)
+                except Exception:
+                    pass
+            try:
+                _stop_comfy()
+            except Exception:
+                pass
+            with _cond:
+                _state["loaded"] = None
+                _state["comfy_loaded"] = None
+            _save_state(None)
+            if not _tts_start(timeout=300, specs=specs):
+                return False
+            with _TTS_LEASE_CV:
+                cur = _TTS_GROUPS.get(lid)
+                if (cur is None or int(cur.get("epoch") or 0) != ep
+                        or not cur.get("accepting", True)
+                        or cur.get("stopping")):
+                    _tts["state"] = "error"
+                    _tts["error"] = "TTS 组已停止新放置"
+                    return False
+                cur["pending"] = max(0, int(cur.get("pending") or 0) - 1)
+                waiting = cur.get("waiting_since") or {}
+                if waiting:
+                    oldest_key = min(waiting, key=waiting.get)
+                    waiting.pop(oldest_key, None)
+                cur["active"] = int(cur.get("active") or 0) + 1
+            with _cond:
+                _tts["active"] += 1
+            return True
+        finally:
+            _arbiter_release()
 
 
 def _gateway_idle(timeout=10):
@@ -13937,6 +14092,7 @@ def _do_preload_tts(model):
 @app.post("/api/tts/preload")
 def api_tts_preload(req: dict, request: Request):
     _require_admin(request)
+    _tts_reject_unhandled_placement(request)
     return _do_preload_tts((req or {}).get("model"))
 
 
@@ -14246,6 +14402,7 @@ def api_tts_status():
 def api_tts_load(request: Request, apikey: Optional[str] = None):
     if not _tts_authed(apikey, request):
         raise HTTPException(401, "需要登录或 API Key")
+    _tts_reject_unhandled_placement(request)
     tok = _tts_lease_acquire(int(_settings.get("queue_timeout") or 600),
                              observe_wait=True)
     if not tok:
@@ -14266,6 +14423,7 @@ def api_tts_load(request: Request, apikey: Optional[str] = None):
 def api_tts_unload(request: Request, apikey: Optional[str] = None):
     if not _tts_authed(apikey, request):
         raise HTTPException(401, "需要登录或 API Key")
+    _tts_reject_unhandled_placement(request)
     _tts_stop()
     return {"ok": True, "state": _tts["state"]}
 
@@ -14285,12 +14443,38 @@ def _tts_audio_response(body):
 
 
 # ---- TTS 域租约（node 角色，经中心 /api/cluster/lease/*） ----
+# 0.39.83 Task7：placement 预分配租约按 lease_id/group_id 管理多个不可变组；
+# `_TTS_LEASE` 仅保留为历史 default acquire 路径的 legacy 槽位，组路径不得串写。
 _TTS_LEASE = {"id": "", "epoch": 0, "expires": 0.0, "users": 0,
               "acquiring": False, "releasing": False, "release_token": ""}
+_TTS_GROUPS = {}          # lease_id -> group lease entry (adopt 后持久组)
 _TTS_LEASE_LOCK = threading.Lock()
 _TTS_LEASE_CV = threading.Condition(_TTS_LEASE_LOCK)
 _TTS_LEASE_THREAD = {"t": None, "release": None}
 _TTS_RELEASE_LOCK = threading.Lock()
+
+
+class _TTSNotAdmitted(Exception):
+    """节点在未接单且未执行时返回外部契约的 not_admitted 拒绝信号。"""
+
+    def __init__(self, status_code, placement_id, reason=""):
+        self.status_code = int(status_code)
+        self.placement_id = str(placement_id or "")
+        self.reason = str(reason or "")
+        super().__init__(self.reason or "not_admitted")
+
+
+def _tts_not_admitted_body(exc):
+    return {"error": "not_admitted", "executed": False,
+            "placement_id": exc.placement_id}
+
+
+@app.exception_handler(_TTSNotAdmitted)
+async def _tts_not_admitted_handler(request, exc):
+    resp = JSONResponse(_tts_not_admitted_body(exc),
+                        status_code=exc.status_code)
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
 
 # TTS 只读观测计数（不参与任何控制/准入；短锁保护，观测只读取快照）
 _TTS_OBS_LOCK = threading.Lock()
@@ -14679,7 +14863,7 @@ def _node_obs_asr_payload(snap):
 
 
 def _node_obs_tts_payload(deadline=None, clock=None, sched_targets=None,
-                          sched_error=None):
+                          sched_error=None, _obs_ctx=None):
     """严格只读组合 TTS 域心跳观测；不可靠/非法来源整体跳过（抛出由调用方处理）。
 
     固定口径：
@@ -14842,6 +15026,8 @@ def _node_obs_tts_payload(deadline=None, clock=None, sched_targets=None,
     if loading_extra:
         oldest_values.append(None)
     oldest_wait_s = _node_obs_oldest_max(oldest_values, queue_depth)
+    if isinstance(_obs_ctx, dict):
+        _obs_ctx["gateway_snap"] = copy.deepcopy(snap)
     return {
         "domain": "TTS",
         "lease_id": lease_id,
@@ -14852,6 +15038,231 @@ def _node_obs_tts_payload(deadline=None, clock=None, sched_targets=None,
         "loaded_models": sorted(set(loaded)),
         "gpu_usage": {},
     }
+
+
+def _node_obs_tts_models(gateway_snap=None):
+    """按本地配置不可变组生成 §12.4 模型级心跳（只读；不伪造缺失字段）。
+
+    qwen3-tts 以 BFF 本地真实 worker 进程/状态与其 GPU 绑定生成 actual_gpus；
+    网关模型以网关 /api/queue 返回的 groups 实际状态为准，冷节点无组快照时
+    仅显式上报冷态（actual_gpus=[]、loaded=false、active/queue=0）。缺失/
+    非法控制字段不猜测；所有新节点组声明 placement_adopt=1/center_placement=1。
+    """
+    try:
+        cfg = _cluster_local_server_cfg()
+    except Exception:
+        return []
+    dom_cfg = (cfg.get("domains") or {}).get("TTS") if isinstance(cfg, dict) else None
+    if not isinstance(dom_cfg, dict) or dom_cfg.get("enabled") is not True:
+        return []
+    try:
+        eff_rows = placement.effective_models(cfg, "TTS")
+    except Exception:
+        eff_rows = []
+    group_entries = []
+    with _TTS_LEASE_CV:
+        for cur in _TTS_GROUPS.values():
+            if not isinstance(cur, dict):
+                continue
+            waiting = cur.get("waiting_since") or {}
+            oldest = 0.0
+            if isinstance(waiting, dict) and waiting:
+                vals = []
+                for ts in waiting.values():
+                    if isinstance(ts, (int, float)) and not isinstance(ts, bool):
+                        vals.append(max(0.0, time.monotonic() - float(ts)))
+                if vals:
+                    oldest = max(vals)
+            group_entries.append({
+                "model": cur.get("model"), "group_id": cur.get("group_id"),
+                "active": int(cur.get("active") or 0),
+                "pending": int(cur.get("pending") or 0),
+                "oldest": oldest,
+                "stopping": bool(cur.get("stopping") or cur.get("releasing")),
+            })
+    snap = gateway_snap if isinstance(gateway_snap, dict) else {}
+    raw_groups = snap.get("groups")
+    snap_groups = {}
+    if isinstance(raw_groups, list):
+        for item in raw_groups:
+            if isinstance(item, dict):
+                key = (item.get("model"), item.get("group_id"))
+                snap_groups.setdefault(key, item)
+    targets = snap.get("targets") if isinstance(snap.get("targets"), dict) else {}
+    loading = snap.get("loading") if isinstance(snap.get("loading"), dict) else {}
+    out = []
+    for row in eff_rows:
+        if not isinstance(row, dict) or row.get("enabled") is not True:
+            continue
+        model = row.get("model")
+        if model not in TTS_CFG_MODELS:
+            continue
+        try:
+            groups = placement.group_candidates(cfg, "TTS", model, None)
+        except Exception:
+            groups = []
+        for g in groups:
+            if not isinstance(g, dict):
+                continue
+            gid = g.get("group_id")
+            gpus = [int(x) for x in (g.get("gpus") or [])]
+            workers = int(g.get("workers") or 0)
+            if (not isinstance(gid, str) or not gid or not gpus
+                    or workers <= 0):
+                continue
+            matching = [e for e in group_entries
+                        if e["model"] == model and e["group_id"] == gid]
+            active = sum(max(0, e["active"]) for e in matching)
+            pending = sum(max(0, e["pending"]) for e in matching)
+            oldest = max([e["oldest"] for e in matching] or [0.0])
+            stopping = any(e["stopping"] for e in matching)
+            if model == "qwen3-tts":
+                specs = [w for w in TTS_WORKERS
+                         if int(w.get("gpu") or 0) in set(gpus)]
+                specs.sort(key=lambda w: int(w.get("port") or 0))
+                actual = []
+                ready_all = bool(specs)
+                for w in specs:
+                    port = int(w["port"])
+                    st = (_tts.get("workers") or {}).get(port)
+                    if not isinstance(st, dict):
+                        ready_all = False
+                        continue
+                    state = st.get("state")
+                    proc = st.get("proc")
+                    alive = (state in ("ready", "loading", "stopping")
+                             or any(not _tts_adopted_record_exited(r)
+                                    for r in (st.get("adopted") or [])))
+                    if proc is not None:
+                        try:
+                            if proc.poll() is None:
+                                alive = True
+                        except Exception:
+                            pass
+                    if not alive:
+                        ready_all = False
+                        continue
+                    if state != "ready":
+                        ready_all = False
+                    gpu = st.get("gpu")
+                    if isinstance(gpu, bool) or not isinstance(gpu, int):
+                        gpu = None
+                    if gpu is None:
+                        try:
+                            pid = int(st.get("pid") or getattr(proc, "pid"))
+                            with open(f"/proc/{pid}/environ", "rb") as f:
+                                env = f.read().split(b"\0")
+                            for item in env:
+                                if item.startswith(b"CUDA_VISIBLE_DEVICES="):
+                                    val = item.split(b"=", 1)[1].decode(
+                                        "ascii", "ignore").strip()
+                                    if val.isdigit():
+                                        gpu = int(val)
+                                    break
+                        except Exception:
+                            gpu = None
+                    if gpu is not None and gpu in set(gpus):
+                        actual.append(gpu)
+                actual_gpus = sorted(set(actual))
+                loaded = bool(ready_all and len(specs) == workers)
+                worker_count = workers
+                available = not stopping and bool(specs)
+                oldest_wait_s = round(float(oldest), 3)
+            else:
+                item = snap_groups.get((model, gid))
+                if item is None:
+                    # 网关没有给出组级数据时：若该模型正忙/加载则不可归因，
+                    # fail-closed 不上报该组；空闲冷态可显式上报 0/available。
+                    tgt = targets.get(model)
+                    busy = False
+                    if isinstance(tgt, dict):
+                        try:
+                            busy = bool(int(tgt.get("active") or 0)
+                                        or int(tgt.get("waiting") or 0))
+                        except (TypeError, ValueError):
+                            busy = True
+                    elif tgt is not None:
+                        busy = True
+                    try:
+                        if int(loading.get(model) or 0) > 0:
+                            busy = True
+                    except (TypeError, ValueError):
+                        busy = True
+                    if busy or stopping:
+                        continue
+                    actual_gpus = []
+                    loaded = False
+                    worker_count = workers
+                    active = 0
+                    pending = 0
+                    oldest_wait_s = 0.0
+                    available = True
+                else:
+                    try:
+                        if (item.get("model") != model
+                                or item.get("group_id") != gid
+                                or list(item.get("gpus") or []) != gpus):
+                            continue
+                        w_cnt = item.get("workers")
+                        if isinstance(w_cnt, bool) or not isinstance(w_cnt, int)                                 or w_cnt <= 0:
+                            continue
+                        n_active = item.get("active")
+                        n_queue = item.get("queue")
+                        if (isinstance(n_active, bool) or not isinstance(n_active, int)
+                                or n_active < 0):
+                            continue
+                        if (isinstance(n_queue, bool) or not isinstance(n_queue, int)
+                                or n_queue < 0):
+                            continue
+                        n_loaded = item.get("loaded")
+                        n_avail = item.get("available")
+                        if not isinstance(n_loaded, bool) or not isinstance(n_avail, bool):
+                            continue
+                        n_old = item.get("oldest_wait_s")
+                        if (isinstance(n_old, bool)
+                                or not isinstance(n_old, (int, float))
+                                or not math.isfinite(float(n_old))
+                                or float(n_old) < 0):
+                            continue
+                        raw_actual = item.get("actual_gpus")
+                        if not isinstance(raw_actual, list):
+                            continue
+                        actual_gpus = []
+                        for x in raw_actual:
+                            if isinstance(x, bool) or not isinstance(x, int)                                     or x < 0 or x not in gpus:
+                                raise ValueError("actual_gpus 非法")
+                            if x not in actual_gpus:
+                                actual_gpus.append(x)
+                        actual_gpus.sort()
+                        if n_loaded and actual_gpus != gpus:
+                            continue
+                        adopt_flag = item.get("placement_adopt")
+                        center_flag = item.get("center_placement")
+                        if adopt_flag != 1 or center_flag != 1:
+                            continue
+                    except Exception:
+                        continue
+                    worker_count = w_cnt
+                    active = n_active
+                    pending = n_queue
+                    oldest_wait_s = round(float(n_old), 3)
+                    loaded = n_loaded
+                    available = bool(n_avail and not stopping)
+            entry = {
+                "model": model, "group_id": gid,
+                "active": int(active), "queue": int(pending),
+                "oldest_wait_s": float(oldest_wait_s),
+                "workers": int(worker_count),
+                "available": bool(available),
+                "loaded": bool(loaded),
+                "actual_gpus": list(actual_gpus),
+                "placement_adopt": 1, "center_placement": 1,
+            }
+            # 自身至少保证严格 §12.4 形状；不合法则不上报该组
+            if placement.parse_model_heartbeat(entry) is not None:
+                out.append(entry)
+    out.sort(key=lambda e: (e["model"], e["group_id"]))
+    return out
 
 
 def _node_obs_loaded_models(domain, deadline=None, clock=None):
@@ -15019,10 +15430,13 @@ def _node_domain_observation(deadline=None, clock=None):
             f"节点域观测跳过 ASR: {type(e).__name__}: {str(e)[:120]}")
     # TTS：只读统一适配器；与 IMG/VID/ASR 单域隔离，失败跳过不伪造 0
     try:
+        tts_ctx = {}
         payload = _node_obs_tts_payload(
             deadline=deadline, clock=clock, sched_targets=sched_targets,
-            sched_error=sched_error)
+            sched_error=sched_error, _obs_ctx=tts_ctx)
         if payload is not None:
+            payload["models"] = _node_obs_tts_models(
+                tts_ctx.get("gateway_snap"))
             out.append(payload)
     except Exception as e:
         _cluster_hb_warn(
@@ -16016,12 +16430,16 @@ def _tts_domain_idle_for_release():
         return not (_tts.get("active") or _tts.get("state") == "loading")
 
 
-def _tts_local_workers_stopped():
+def _tts_local_workers_stopped(specs=None):
     """确认 BFF 托管 worker 的 Popen、/proc 与端口均已释放；未知失败。"""
     with _tts_lock:
-        if _tts.get("state") != "stopped":
-            return False
-        for w in _tts_all_worker_specs():
+        if specs is None:
+            if _tts.get("state") != "stopped":
+                return False
+            workers = _tts_all_worker_specs()
+        else:
+            workers = list(specs)
+        for w in workers:
             st = _tts_worker(w["port"])
             if (st.get("state") != "stopped"
                     or not _tts_worker_release_confirmed(w["port"], st)):
@@ -16206,7 +16624,12 @@ def _tts_lease_start_release_retry(lid, ep):
 
 
 def _tts_lease_put(token):
-    """匹配 token 即减 users；即使 releasing 也不能丢失最后一次 put。"""
+    """匹配 token 即减 users；即使 releasing 也不能丢失最后一次 put。
+
+    0.39.83：组租约（placement adopt 的持久不可变组）按 lease_id/group_id
+    独立记账；普通请求结束只释放引用，绝不按请求自动 release 整组。
+    legacy default `_TTS_LEASE` 保持原 P1 安全释放 v2 行为不变。
+    """
     if APP_ROLE != "node" or not token or token == "local":
         return
     try:
@@ -16214,16 +16637,671 @@ def _tts_lease_put(token):
         ep = int(ep)
     except (ValueError, AttributeError):
         return
+    group_entry = None
+    group_need_release = False
     with _TTS_LEASE_CV:
-        if _TTS_LEASE["id"] != lid or int(_TTS_LEASE["epoch"]) != ep:
+        entry = _TTS_GROUPS.get(lid)
+        if entry is not None and int(entry.get("epoch") or 0) == ep:
+            entry["users"] = max(0, int(entry.get("users") or 0) - 1)
+            if entry["users"] > 0:
+                _TTS_LEASE_CV.notify_all()
+                return
+            group_need_release = bool(
+                entry.get("stopping") or entry.get("releasing"))
+            if group_need_release and not entry.get("active") \
+                    and not entry.get("pending"):
+                group_entry = entry
+            _TTS_LEASE_CV.notify_all()
+            if group_entry is None:
+                return
+        elif _TTS_LEASE["id"] != lid or int(_TTS_LEASE["epoch"]) != ep:
             return
-        _TTS_LEASE["users"] = max(0, int(_TTS_LEASE.get("users") or 0) - 1)
-        if _TTS_LEASE["users"] > 0:
-            return
-        _TTS_LEASE["releasing"] = True
-        _TTS_LEASE["release_token"] = f"{lid}:{ep}"
-        _TTS_LEASE_CV.notify_all()
+        else:
+            _TTS_LEASE["users"] = max(0, int(_TTS_LEASE.get("users") or 0) - 1)
+            if _TTS_LEASE["users"] > 0:
+                return
+            _TTS_LEASE["releasing"] = True
+            _TTS_LEASE["release_token"] = f"{lid}:{ep}"
+            _TTS_LEASE_CV.notify_all()
+    if group_entry is not None:
+        _tts_group_start_release_retry(group_entry)
+        return
     _tts_lease_start_release_retry(lid, ep)
+
+
+# ==================== TTS 多组租约与节点 adopt（0.39.83 Task7） ====================
+_TTS_PLACE_HEADER = "x-aster-placement-id"
+_TTS_PLACE_REQ_HEADER = "x-aster-request-id"
+_TTS_PLACE_ATTEMPT_HEADER = "x-aster-attempt-id"
+_TTS_PLACE_MODEL_HEADER = "x-aster-model"
+_TTS_PLACE_GROUP_HEADER = "x-aster-group-id"
+_TTS_PLACE_GPUS_HEADER = "x-aster-gpus"
+_TTS_PLACE_WORKERS_HEADER = "x-aster-workers"
+_TTS_PLACE_MEM_HEADER = "x-aster-mem-budget-mb"
+_TTS_GROUP_THREADS = {}   # lease_id -> {"renew": Thread, "release": Thread}
+
+
+def _tts_parse_gpus_header(raw):
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    value = None
+    try:
+        value = json.loads(text)
+    except Exception:
+        parts = [p.strip() for p in text.split(",") if p.strip()]
+        try:
+            value = [int(p) for p in parts]
+        except (TypeError, ValueError):
+            return None
+    if isinstance(value, int) and not isinstance(value, bool):
+        value = [value]
+    elif isinstance(value, str):
+        parts = [p.strip() for p in value.split(",") if p.strip()]
+        try:
+            value = [int(p) for p in parts]
+        except (TypeError, ValueError):
+            return None
+    if not isinstance(value, list) or not value or len(value) > 64:
+        return None
+    out = []
+    for item in value:
+        if isinstance(item, bool) or not isinstance(item, int) or item < 0:
+            return None
+        if item in out:
+            return None
+        out.append(item)
+    out.sort()
+    return out
+
+
+def _tts_header_str(request, name):
+    """安全读取单个请求头为 str；测试 mock/缺失头一律返回空串。"""
+    if request is None:
+        return ""
+    headers = getattr(request, "headers", None)
+    if headers is None:
+        return ""
+    try:
+        val = headers.get(name)
+    except Exception:
+        val = None
+    if not isinstance(val, str):
+        return ""
+    return val.strip()
+
+
+def _tts_placement_meta_from_request(request, model=None):
+    """解析受信 X-Aster-* placement 头；无 placement 头返回 None（legacy 路径）。"""
+    if request is None:
+        return None
+    pid = _tts_header_str(request, _TTS_PLACE_HEADER)
+    if not pid:
+        return None
+
+    def bad(reason):
+        raise _TTSNotAdmitted(400, pid[:256], reason)
+
+    if not re.fullmatch(r"plc_[A-Za-z0-9._:-]{1,127}", pid):
+        bad("placement_id 非法")
+    rid = _tts_header_str(request, _TTS_PLACE_REQ_HEADER)
+    aid = _tts_header_str(request, _TTS_PLACE_ATTEMPT_HEADER)
+    if (not rid or len(rid) > 256 or rid != rid.strip()
+            or any(ord(c) < 32 or ord(c) == 127 for c in rid)):
+        bad("request_id 非法")
+    if (not aid or len(aid) > 256 or aid != aid.strip()
+            or any(ord(c) < 32 or ord(c) == 127 for c in aid)):
+        bad("attempt_id 非法")
+    hmodel = _tts_header_str(request, _TTS_PLACE_MODEL_HEADER)
+    target_model = (model or "").strip()
+    if hmodel and target_model and hmodel != target_model:
+        bad("模型与 placement 不匹配")
+    eff_model = hmodel or target_model
+    if (not eff_model or len(eff_model) > 128
+            or any(ord(c) < 32 or ord(c) == 127 for c in eff_model)):
+        bad("缺少或非法 model")
+    gid = _tts_header_str(request, _TTS_PLACE_GROUP_HEADER)
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", gid):
+        bad("group_id 非法")
+    gpus = _tts_parse_gpus_header((_tts_header_str(request, _TTS_PLACE_GPUS_HEADER) or None))
+    if gpus is None:
+        bad("gpus 非法")
+    raw_workers = (_tts_header_str(request, _TTS_PLACE_WORKERS_HEADER) or None)
+    if raw_workers is None:
+        bad("缺少 workers")
+    try:
+        workers = int(str(raw_workers).strip())
+    except (TypeError, ValueError):
+        bad("workers 非法")
+    if str(workers) != str(raw_workers).strip() or workers <= 0:
+        bad("workers 非法")
+    raw_mem = (_tts_header_str(request, _TTS_PLACE_MEM_HEADER) or None)
+    mem = 0
+    if raw_mem is not None and str(raw_mem).strip() != "":
+        try:
+            mem = int(str(raw_mem).strip())
+        except (TypeError, ValueError):
+            bad("mem_budget_mb 非法")
+        if mem < 0:
+            bad("mem_budget_mb 非法")
+    return {
+        "placement_id": pid, "request_id": rid, "attempt_id": aid,
+        "model": eff_model, "group_id": gid, "gpus": gpus,
+        "workers": workers, "mem_budget_mb": mem,
+    }
+
+
+def _tts_group_binding_plan(meta):
+    """校验本地 TTS 模型/组形状并返回 qwen 本地 worker specs（网关模型为 []）。"""
+    pid = meta["placement_id"]
+    model = meta["model"]
+    gid = meta["group_id"]
+    gpus = meta["gpus"]
+    if model not in TTS_CFG_MODELS:
+        raise _TTSNotAdmitted(400, pid, "不支持的 TTS 模型")
+    cfg = _cluster_local_server_cfg()
+    try:
+        groups = placement.group_candidates(cfg, "TTS", model, None)
+    except Exception:
+        groups = []
+    matched = None
+    for g in groups:
+        if isinstance(g, dict) and g.get("group_id") == gid:
+            matched = g
+            break
+    if matched is not None:
+        if (list(matched.get("gpus") or []) != list(gpus)
+                or int(matched.get("workers") or 0) != int(meta["workers"])
+                or int(matched.get("mem") or 0) != int(meta["mem_budget_mb"])):
+            raise _TTSNotAdmitted(400, pid, "配置组形状与 placement 不匹配")
+    elif model == "qwen3-tts" and not groups:
+        # 兼容旧部署：qwen3-tts 本地 worker 由 tts_gpu_workers/TTS_WORKERS 控制，
+        # tts_models 行可能尚未同步；仍要求 group_id/形状完全匹配真实 worker。
+        expected_gid = placement.make_group_id("TTS", model, gpus)
+        if gid != expected_gid:
+            raise _TTSNotAdmitted(400, pid, "group_id 与组形状不匹配")
+        if int(meta["mem_budget_mb"]) != 0:
+            raise _TTSNotAdmitted(400, pid, "配置组形状与 placement 不匹配")
+    else:
+        raise _TTSNotAdmitted(400, pid, "模型/组未在本节点配置")
+    if model != "qwen3-tts":
+        return []
+    specs = [dict(w) for w in TTS_WORKERS
+             if int(w.get("gpu") or 0) in set(gpus)]
+    specs.sort(key=lambda w: int(w.get("port") or 0))
+    actual_gpus = sorted({int(w.get("gpu") or 0) for w in specs})
+    if len(specs) != int(meta["workers"]) or actual_gpus != list(gpus):
+        raise _TTSNotAdmitted(400, pid, "本地 worker 无法绑定 placement 组卡/数量")
+    return specs
+
+
+def _tts_group_snapshot(lease_id=None, group_id=None):
+    with _TTS_LEASE_CV:
+        entry = None
+        if lease_id is not None:
+            entry = _TTS_GROUPS.get(str(lease_id))
+        elif group_id is not None:
+            gid = str(group_id)
+            for item in _TTS_GROUPS.values():
+                if item.get("group_id") == gid:
+                    entry = item
+                    break
+        if entry is None:
+            return None
+        return copy.deepcopy(entry)
+
+
+def _tts_group_start_renewer_locked(entry):
+    if not isinstance(entry, dict) or not entry.get("id"):
+        return
+    threads = _TTS_GROUP_THREADS.setdefault(entry["id"], {})
+    t = threads.get("renew")
+    if t is not None and t.is_alive():
+        return
+    t = threading.Thread(target=_tts_group_keepalive,
+                         args=(entry["id"], int(entry.get("epoch") or 0)),
+                         daemon=True,
+                         name=f"tts-group-renew-{str(entry.get('group_id'))[:12]}")
+    threads["renew"] = t
+    t.start()
+
+
+def _tts_group_keepalive(lid, ep):
+    while True:
+        time.sleep(600)
+        with _TTS_LEASE_CV:
+            entry = _TTS_GROUPS.get(lid)
+            if (entry is None or int(entry.get("epoch") or 0) != int(ep)):
+                threads = _TTS_GROUP_THREADS.get(lid)
+                if threads and threads.get("renew") is threading.current_thread():
+                    threads.pop("renew", None)
+                return
+            if entry.get("releasing") or entry.get("stopping"):
+                continue
+        try:
+            d = _center_lease_post(
+                "/api/cluster/lease/renew",
+                {"lease_id": lid, "epoch": int(ep), "domain": "TTS",
+                 "ttl_s": 1800}, timeout=15)
+        except urllib.error.HTTPError as e:
+            if 400 <= e.code < 500:
+                logger.warning(
+                    f"TTS 组租约已撤销（HTTP {e.code}）：{lid}:{ep}，停止新放置")
+                ready_entry = None
+                with _TTS_LEASE_CV:
+                    entry = _TTS_GROUPS.get(lid)
+                    if entry is not None and int(entry.get("epoch") or 0) == int(ep):
+                        entry["accepting"] = False
+                        entry["stopping"] = True
+                        entry["releasing"] = True
+                        entry["release_token"] = f"{lid}:{int(ep)}"
+                        threads = _TTS_GROUP_THREADS.get(lid)
+                        if threads and threads.get("renew") is threading.current_thread():
+                            threads.pop("renew", None)
+                        if (not entry.get("users") and not entry.get("active")
+                                and not entry.get("pending")):
+                            ready_entry = entry
+                        _TTS_LEASE_CV.notify_all()
+                if ready_entry is not None:
+                    _tts_group_start_release_retry(ready_entry)
+                return
+            continue
+        except Exception:
+            continue
+        with _TTS_LEASE_CV:
+            entry = _TTS_GROUPS.get(lid)
+            if entry is not None and int(entry.get("epoch") or 0) == int(ep):
+                try:
+                    exp = float((d or {}).get("expires_at") or 0.0)
+                except (TypeError, ValueError):
+                    exp = 0.0
+                if exp > 0:
+                    entry["expires"] = exp
+
+
+def _tts_group_install_adopt_locked(d, meta, specs, pid):
+    lid = d["lease_id"]
+    ep = d["epoch"]
+    exp = float(d["expires_at"])
+    existing = _TTS_GROUPS.get(lid)
+    if existing is not None:
+        if int(existing.get("epoch") or 0) != ep:
+            raise _TTSNotAdmitted(400, pid, "同 lease_id epoch 不匹配")
+        if (not existing.get("accepting", True)
+                or existing.get("stopping") or existing.get("releasing")):
+            raise _TTSNotAdmitted(503, pid, "组已停止新放置")
+        existing["users"] = int(existing.get("users") or 0) + 1
+        existing["expires"] = max(float(existing.get("expires") or 0.0), exp)
+        return existing
+    for other in _TTS_GROUPS.values():
+        if other.get("group_id") == meta["group_id"]:
+            raise _TTSNotAdmitted(409, pid, "同组已存在其它 active 租约")
+    entry = {
+        "id": lid, "epoch": ep, "expires": exp, "users": 1,
+        "acquiring": False, "releasing": False, "release_token": "",
+        "group_id": meta["group_id"], "model": meta["model"],
+        "gpus": list(meta["gpus"]), "workers": int(meta["workers"]),
+        "mem_budget_mb": int(meta["mem_budget_mb"]), "persistent": True,
+        "accepting": True, "stopping": False, "active": 0, "pending": 0,
+        "waiting_since": {}, "worker_specs": [dict(w) for w in specs],
+        "hold_token": None, "operation_id": None, "center_released": None,
+        "created": time.time(),
+    }
+    _TTS_GROUPS[lid] = entry
+    return entry
+
+
+def _tts_adopt_placement(request, model=None):
+    """携带 X-Aster-Placement-Id 时只向中心 adopt，绝不回退 acquire(default)。"""
+    meta = _tts_placement_meta_from_request(request, model)
+    if meta is None:
+        return None
+    pid = meta["placement_id"]
+    specs = _tts_group_binding_plan(meta)
+    if APP_ROLE != "node":
+        raise _TTSNotAdmitted(503, pid, "仅节点角色支持 placement adopt")
+    center, token = _node_center_creds()
+    if not center or not token:
+        raise _TTSNotAdmitted(503, pid, "节点缺少中心地址或 Agent 令牌")
+    payload = {
+        "placement_id": pid, "request_id": meta["request_id"],
+        "attempt_id": meta["attempt_id"], "domain": "TTS",
+        "model": meta["model"], "group_id": meta["group_id"],
+        "gpus": list(meta["gpus"]), "workers": int(meta["workers"]),
+        "mem_budget_mb": int(meta["mem_budget_mb"]),
+    }
+    try:
+        d = _center_lease_post("/api/cluster/lease/adopt", payload, timeout=15)
+    except urllib.error.HTTPError as e:
+        status = e.code if e.code in (400, 404, 410, 429, 503) else 503
+        logger.warning(f"TTS adopt 失败: HTTP {e.code}")
+        raise _TTSNotAdmitted(status, pid, f"adopt HTTP {e.code}") from e
+    except Exception as e:
+        logger.warning(f"TTS adopt 失败: {str(e)[:160]}")
+        raise _TTSNotAdmitted(503, pid, "adopt 不可达") from e
+    if not isinstance(d, dict) or d.get("ok") is not True:
+        raise _TTSNotAdmitted(400, pid, "adopt 响应非法")
+    lid = d.get("lease_id")
+    ep = d.get("epoch")
+    exp = d.get("expires_at")
+    if (not isinstance(lid, str) or not lid
+            or len(lid) > 128 or any(ord(c) < 32 or ord(c) == 127 for c in lid)):
+        raise _TTSNotAdmitted(400, pid, "adopt lease_id 非法")
+    if isinstance(ep, bool) or not isinstance(ep, int) or ep < 0:
+        raise _TTSNotAdmitted(400, pid, "adopt epoch 非法")
+    if (isinstance(exp, bool) or not isinstance(exp, (int, float))
+            or not math.isfinite(float(exp)) or float(exp) < 0):
+        raise _TTSNotAdmitted(400, pid, "adopt expires_at 非法")
+    if (str(d.get("domain") or "").upper() != "TTS"
+            or d.get("model") != meta["model"]
+            or d.get("group_id") != meta["group_id"]
+            or d.get("gpus") != list(meta["gpus"])
+            or d.get("workers") != int(meta["workers"])
+            or d.get("mem_budget_mb") != int(meta["mem_budget_mb"])):
+        raise _TTSNotAdmitted(400, pid, "adopt 响应形状不匹配")
+    clean = {"lease_id": lid, "epoch": ep, "expires_at": float(exp),
+             "domain": "TTS", "model": meta["model"],
+             "group_id": meta["group_id"], "gpus": list(meta["gpus"]),
+             "workers": int(meta["workers"]),
+             "mem_budget_mb": int(meta["mem_budget_mb"])}
+    with _TTS_LEASE_CV:
+        entry = _tts_group_install_adopt_locked(clean, meta, specs, pid)
+        _tts_group_start_renewer_locked(entry)
+        _TTS_LEASE_CV.notify_all()
+    return {"entry": entry, "token": f"{lid}:{ep}", "model": meta["model"]}
+
+
+def _tts_reject_unhandled_placement(request, reason="该 TTS 入口尚未支持 placement"):
+    pid = _tts_header_str(request, _TTS_PLACE_HEADER)
+    if pid:
+        raise _TTSNotAdmitted(400, pid[:256], reason)
+
+
+def _tts_group_request_release(group_id_or_lid):
+    """停止组新放置；仅当组引用/active/pending 全 0 时才启动整组释放重试。"""
+    ready_entry = None
+    with _TTS_LEASE_CV:
+        entry = _TTS_GROUPS.get(str(group_id_or_lid))
+        if entry is None:
+            for item in _TTS_GROUPS.values():
+                if item.get("group_id") == str(group_id_or_lid):
+                    entry = item
+                    break
+        if entry is None:
+            return False
+        entry["accepting"] = False
+        entry["stopping"] = True
+        entry["releasing"] = True
+        entry["release_token"] = f"{entry['id']}:{int(entry.get('epoch') or 0)}"
+        if (not entry.get("users") and not entry.get("active")
+                and not entry.get("pending")):
+            ready_entry = entry
+        _TTS_LEASE_CV.notify_all()
+    if ready_entry is None:
+        return False
+    _tts_group_start_release_retry(ready_entry)
+    return True
+
+
+def _tts_group_start_release_retry(entry=None):
+    if not isinstance(entry, dict):
+        return
+    lid = str(entry.get("id") or "")
+    ep = int(entry.get("epoch") or 0)
+    with _TTS_LEASE_CV:
+        cur = _TTS_GROUPS.get(lid)
+        if (cur is None or int(cur.get("epoch") or 0) != ep
+                or not cur.get("stopping") or not cur.get("releasing")
+                or cur.get("release_token") != f"{lid}:{ep}"
+                or cur.get("users") or cur.get("active") or cur.get("pending")):
+            return
+        threads = _TTS_GROUP_THREADS.setdefault(lid, {})
+        t = threads.get("release")
+        if t is not None and t.is_alive():
+            return
+        t = threading.Thread(target=_tts_group_release_retry, args=(lid, ep),
+                             daemon=True,
+                             name=f"tts-group-release-{str(cur.get('group_id'))[:12]}")
+        threads["release"] = t
+        t.start()
+
+
+def _tts_group_release_retry(lid, ep):
+    while True:
+        if _tts_group_release_current(lid, ep):
+            return
+        time.sleep(5)
+
+
+def _tts_group_gateway_path(path, entry):
+    query = urllib.parse.urlencode({
+        "model": entry.get("model") or "",
+        "group_id": entry.get("group_id") or "",
+        "gpus": ",".join(str(g) for g in (entry.get("gpus") or [])),
+        "workers": str(int(entry.get("workers") or 0)),
+    })
+    return f"{path}?{query}"
+
+
+def _tts_gpu_compute_apps():
+    """查询 GPU 计算进程 [(pid, gpu_index)]；nvidia-smi 不可用返回 None。"""
+    try:
+        gpu_out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=index,uuid",
+             "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=5)
+        if gpu_out.returncode != 0:
+            return None
+        uuid_to_idx = {}
+        for line in gpu_out.stdout.splitlines():
+            parts = [p.strip() for p in line.split(",")]
+            if len(parts) >= 2 and parts[0].isdigit():
+                uuid_to_idx[parts[1]] = int(parts[0])
+        app_out = subprocess.run(
+            ["nvidia-smi", "--query-compute-apps=pid,gpu_uuid",
+             "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=5)
+        if app_out.returncode != 0:
+            return None
+        out = []
+        for line in app_out.stdout.splitlines():
+            parts = [p.strip() for p in line.split(",")]
+            if len(parts) < 2:
+                continue
+            try:
+                pid = int(parts[0])
+            except ValueError:
+                continue
+            idx = uuid_to_idx.get(parts[1])
+            if idx is None:
+                continue
+            out.append((pid, idx))
+        return out
+    except Exception:
+        return None
+
+
+def _tts_gpu_release_verified(entry):
+    """整组释放前的显存/进程核验：BFF worker 已停且组卡上无残留 TTS 计算进程。"""
+    specs = entry.get("worker_specs") or []
+    if specs and not _tts_local_workers_stopped(specs=specs):
+        return False
+    apps = _tts_gpu_compute_apps()
+    if apps is None:
+        return False
+    gpus = set(int(g) for g in (entry.get("gpus") or []))
+    markers = ("tts_service.app", "tts_multi.workers", "audiocpp_server")
+    for pid, idx in apps:
+        if idx not in gpus:
+            continue
+        argv = _read_proc_argv(pid)
+        if not argv:
+            continue
+        joined = " ".join(str(a) for a in argv)
+        if any(marker in joined for marker in markers):
+            return False
+    return True
+
+
+def _tts_group_release_once(entry):
+    """组空闲后：停止/卸载组 worker -> 显存核验 -> 中心整组 release -> 同 token unblock。"""
+    lid = entry["id"]
+    ep = int(entry["epoch"])
+    with _TTS_LEASE_CV:
+        cur = _TTS_GROUPS.get(lid)
+        if (cur is None or int(cur.get("epoch") or 0) != ep
+                or cur.get("release_token") != f"{lid}:{ep}"
+                or not cur.get("releasing")):
+            return
+        if cur.get("users") or cur.get("active") or cur.get("pending"):
+            raise RuntimeError("TTS 组仍存在在途引用，禁止释放")
+        snap = copy.deepcopy(cur)
+        resume_token = cur.get("hold_token")
+        unblock_pending = (cur.get("center_released") is True
+                           and bool(resume_token))
+    if unblock_pending:
+        _tts_gateway_unblock(resume_token)
+        return
+    model = snap["model"]
+    gid = snap["group_id"]
+    gpus = list(snap["gpus"])
+    workers = int(snap["workers"])
+    specs = list(snap.get("worker_specs") or [])
+    if model == "qwen3-tts" and specs:
+        _tts_stop(specs=specs, reset_error=False)
+        if not _tts_local_workers_stopped(specs=specs):
+            raise RuntimeError("TTS 本地组 worker/端口未全部释放")
+        if not _tts_gpu_release_verified(snap):
+            raise RuntimeError("TTS 组显存未确认释放")
+        _center_release_group_lease(lid, ep)
+        return
+
+    path = _tts_group_gateway_path("/api/queue", snap)
+    queue = _tts_gateway_json(path, timeout=10)
+    targets = queue.get("targets")
+    if not isinstance(targets, dict) or type(queue.get("loading_total")) is not int:
+        raise RuntimeError("TTS 网关组队列状态不完整")
+    if queue["loading_total"] != 0:
+        raise RuntimeError("TTS 网关组仍在加载")
+    for target in targets.values():
+        if not isinstance(target, dict):
+            raise RuntimeError("TTS 网关组目标状态非法")
+        active, waiting = target.get("active"), target.get("waiting")
+        if (type(active) is not int or type(waiting) is not int
+                or active != 0 or waiting != 0):
+            raise RuntimeError("TTS 网关组仍有在途/等待请求或计数非法")
+    health_path = _tts_group_gateway_path("/health", snap)
+    budget_health = _tts_gateway_json(health_path, timeout=10)
+    budget = budget_health.get("hard_release_budget_s")
+    if type(budget) is not int or not 1 <= budget <= 86340:
+        raise RuntimeError("TTS 网关 hard_release_budget_s 缺失或非法")
+    hard_timeout = max(1800, budget + 60)
+    with _TTS_LEASE_CV:
+        cur = _TTS_GROUPS.get(lid)
+        if (cur is None or int(cur.get("epoch") or 0) != ep
+                or cur.get("release_token") != f"{lid}:{ep}"):
+            return
+        hold_token = cur.get("hold_token") or uuid.uuid4().hex
+        cur["hold_token"] = hold_token
+        cur["operation_id"] = hold_token
+    held = False
+    released = False
+    try:
+        result = _tts_gateway_json(
+            "/api/unload", method="POST", timeout=hard_timeout,
+            payload={"hard": True, "hold": True, "hold_token": hold_token,
+                     "operation_id": hold_token, "model": model,
+                     "group_id": gid, "gpus": gpus, "workers": workers})
+        held = (result.get("hold") is True
+                and result.get("blocked") is True)
+        if (result.get("ok") is not True or not held
+                or result.get("hold_token") != hold_token
+                or result.get("skipped") != []):
+            raise RuntimeError("TTS 网关组 hard/hold 未全部确认")
+        health = _tts_gateway_json(health_path, timeout=10)
+        worker_map = health.get("workers")
+        if health.get("ok") is not True or health.get("resident") is not None:
+            raise RuntimeError("TTS 网关组仍有驻留模型或健康状态未知")
+        if (not isinstance(worker_map, dict) or not worker_map
+                or any(type(v) is not int or v != 0
+                       for v in worker_map.values())):
+            raise RuntimeError("TTS 网关组 worker 未全部退出")
+        generation = result.get("generation")
+        blocked = health.get("blocked")
+        if (type(generation) is not int
+                or health.get("hold_state") != "held"
+                or health.get("hold_generation") != generation
+                or not isinstance(blocked, dict)
+                or set(blocked) != set(worker_map)
+                or any(v is not True for v in blocked.values())):
+            raise RuntimeError("TTS 网关组 hold 代次或阻塞状态不匹配")
+        if type(health.get("loading_total")) is not int                 or health["loading_total"] != 0:
+            raise RuntimeError("TTS 网关组仍有加载任务")
+        if not _tts_gpu_release_verified(snap):
+            raise RuntimeError("TTS 组显存未确认释放")
+        _center_release_group_lease(lid, ep)
+        released = True
+        with _TTS_LEASE_CV:
+            cur = _TTS_GROUPS.get(lid)
+            if (cur is not None and cur.get("release_token") == f"{lid}:{ep}"):
+                cur["center_released"] = True
+    finally:
+        if held and released:
+            _tts_gateway_unblock(hold_token)
+
+
+def _center_release_group_lease(lid, ep):
+    try:
+        _center_lease_post("/api/cluster/lease/release",
+                           {"lease_id": lid, "epoch": int(ep),
+                            "domain": "TTS"}, timeout=15)
+    except urllib.error.HTTPError as e:
+        if e.code != 404:
+            raise
+
+
+def _tts_group_finish_release(lid, ep):
+    with _TTS_LEASE_CV:
+        cur = _TTS_GROUPS.get(lid)
+        if cur is None or int(cur.get("epoch") or 0) != int(ep):
+            return
+        if cur.get("release_token") != f"{lid}:{int(ep)}":
+            return
+        _TTS_GROUPS.pop(lid, None)
+        threads = _TTS_GROUP_THREADS.get(lid)
+        if threads is not None:
+            if threads.get("release") is threading.current_thread():
+                threads.pop("release", None)
+            if not threads:
+                _TTS_GROUP_THREADS.pop(lid, None)
+        _TTS_LEASE_CV.notify_all()
+
+
+def _tts_group_release_current(lid, ep):
+    with _TTS_RELEASE_LOCK:
+        with _TTS_LEASE_CV:
+            cur = _TTS_GROUPS.get(lid)
+            if cur is None:
+                return True
+            if int(cur.get("epoch") or 0) != int(ep):
+                return True
+            if (not cur.get("stopping") or not cur.get("releasing")
+                    or cur.get("release_token") != f"{lid}:{int(ep)}"):
+                return True
+            if cur.get("users") or cur.get("active") or cur.get("pending"):
+                return False
+            snap = copy.deepcopy(cur)
+            threads = _TTS_GROUP_THREADS.setdefault(lid, {})
+            threads["release"] = threading.current_thread()
+        try:
+            _tts_group_release_once(snap)
+        except Exception as e:
+            logger.warning(f"TTS 组安全释放未完成: {str(e)[:160]}")
+            return False
+        _tts_group_finish_release(lid, int(ep))
+        return True
 
 
 TTS_DISPATCH_KEY = os.environ.get("TTS_GATEWAY_KEY", "").strip()
@@ -16244,12 +17322,58 @@ def _tts_gateway_dispatched(request):
             and marker == "1")
 
 
-def _tts_generation(call, weight=1, gateway_dispatched=False):
+def _tts_generation(call, weight=1, gateway_dispatched=False, group=None,
+                    group_token=""):
     """TTS 生成统一入口：pending 只统计“还在等待”的请求。
 
     可信 tts_multi 代理已在网关 queue_sched 入队，回调 BFF 时不再重复
     `_admit`；中心租约仍由本函数 acquire/put，并保留 begin/end 生命周期。
+    group 不为空时为 placement 已 adopt 组：只引用该组租约（不再 acquire），
+    请求结束只减 users，不按请求 release 整组。
     """
+    if group is not None:
+        lid = group.get("id")
+        ep = int(group.get("epoch") or 0)
+        wait_key = uuid.uuid4().hex
+        with _cond:
+            _tts["pending"] += 1
+        with _TTS_LEASE_CV:
+            cur = _TTS_GROUPS.get(lid)
+            if cur is not None and int(cur.get("epoch") or 0) == ep \
+                    and cur.get("accepting", True) and not cur.get("stopping"):
+                cur["pending"] = int(cur.get("pending") or 0) + 1
+                cur.setdefault("waiting_since", {})[wait_key] = time.monotonic()
+                _TTS_LEASE_CV.notify_all()
+            else:
+                cur = None
+        if cur is None:
+            with _cond:
+                _tts["pending"] = max(0, _tts["pending"] - 1)
+            _tts_lease_put(group_token)
+            raise HTTPException(503, "TTS 组已停止新放置")
+        pending_cleared = False
+        try:
+            if not _tts_begin_request(timeout=600, group=group):
+                raise HTTPException(
+                    503, _tts.get("error") or "TTS 资源繁忙，请稍后重试")
+            pending_cleared = True
+            with _cond:
+                _tts["pending"] = max(0, _tts["pending"] - 1)
+            try:
+                return call()
+            finally:
+                _tts_end_request(group=group)
+        finally:
+            if not pending_cleared:
+                with _cond:
+                    _tts["pending"] = max(0, _tts["pending"] - 1)
+                with _TTS_LEASE_CV:
+                    cur = _TTS_GROUPS.get(lid)
+                    if cur is not None and int(cur.get("epoch") or 0) == ep:
+                        cur["pending"] = max(0, int(cur.get("pending") or 0) - 1)
+                        (cur.get("waiting_since") or {}).pop(wait_key, None)
+                        _TTS_LEASE_CV.notify_all()
+            _tts_lease_put(group_token)
     with _cond:
         _tts["pending"] += 1
     waiting = True
@@ -16563,6 +17687,7 @@ def _run_tts_batch(req):
 def api_tts_batch(req: TTSBatchReq, request: Request):
     if not _tts_authed(req.apikey, request):
         raise HTTPException(401, "需要登录或 API Key")
+    _tts_reject_unhandled_placement(request)
     # 批量任务同时占用所有 TTS worker 槽位
     with _admit("tts", weight=max(1, len(TTS_WORKERS))):
         tok = _tts_lease_acquire(
@@ -16657,6 +17782,7 @@ def api_tts_design_voice(req: TTSDesignReq, request: Request):
     """Design 一次 → 存为 Clone 音色，后续所有 lane 复用同一参考音频。"""
     if not _tts_authed(req.apikey, request):
         raise HTTPException(401, "需要登录或 API Key")
+    _tts_reject_unhandled_placement(request)
     model = (req.model or "qwen3-tts").strip()
     if model not in DESIGN_CAPABLE_MODELS:
         raise HTTPException(400, f"模型 {model} 不支持声音设计")
@@ -16892,12 +18018,52 @@ async def api_tts_gw(path: str, request: Request):
         _gw_validate_body(p, body)
     need_lease = any(p == x or p.startswith(x) for x in _GW_LEASE_PATHS)
     lease = ""
-    if need_lease:
+    placement_ctx = None
+    has_placement = bool(_tts_header_str(request, _TTS_PLACE_HEADER))
+    if has_placement:
+        body_model = None
+        try:
+            if body:
+                parsed = json.loads(body.decode("utf-8"))
+                if isinstance(parsed, dict) and isinstance(parsed.get("model"), str):
+                    body_model = parsed.get("model").strip() or None
+        except Exception:
+            body_model = None
+        placement_ctx = await run_in_threadpool(
+            _tts_adopt_placement, request, body_model)
+        if placement_ctx is not None:
+            place_model = placement_ctx["model"]
+            if body_model is not None and body_model != place_model:
+                raise _TTSNotAdmitted(
+                    400, placement_ctx["token"].split(":", 1)[0],
+                    "请求 model 与 placement 不一致")
+            lease = placement_ctx["token"]
+    elif need_lease:
         lease = await run_in_threadpool(
             _tts_lease_acquire,
             int(_settings.get("queue_timeout") or 600), observe_wait=True)
         if not lease:
             raise HTTPException(503, "TTS 等待 GPU 租约超时")
+    group_active_entry = None
+    if placement_ctx is not None:
+        entry = placement_ctx["entry"]
+        rejected = False
+        with _TTS_LEASE_CV:
+            cur = _TTS_GROUPS.get(entry.get("id"))
+            if (cur is not None
+                    and int(cur.get("epoch") or 0)
+                    == int(entry.get("epoch") or 0)):
+                if not cur.get("accepting", True) or cur.get("stopping"):
+                    rejected = True
+                else:
+                    cur["active"] = int(cur.get("active") or 0) + 1
+                    group_active_entry = cur
+            else:
+                rejected = True
+        if rejected:
+            _tts_lease_put(lease)
+            raise _TTSNotAdmitted(
+                503, lease.split(":", 1)[0], "组已停止新放置")
     try:
         gw = os.environ.get("TTS_GATEWAY_URL", "http://127.0.0.1:5576")
         key = os.environ.get("TTS_GATEWAY_KEY", "")
@@ -16906,15 +18072,23 @@ async def api_tts_gw(path: str, request: Request):
             url += "?" + request.url.query
         headers = {}
         for k, v in request.headers.items():
-            if k.lower() in ("host", "content-length", "connection",
-                             "cookie", "authorization", "x-api-key",
-                             "x-node-token", "x-agent-token",
-                             "x-lora-key", "x-principal",
-                             "accept-encoding"):
+            lk = k.lower()
+            if lk in ("host", "content-length", "connection",
+                      "cookie", "authorization", "x-api-key",
+                      "x-node-token", "x-agent-token",
+                      "x-lora-key", "x-principal",
+                      "accept-encoding") or lk.startswith("x-aster-"):
                 continue
             headers[k] = v
         if key:
             headers["X-Api-Key"] = key
+        if placement_ctx is not None:
+            entry = placement_ctx["entry"]
+            headers["X-Aster-Group-Id"] = entry["group_id"]
+            headers["X-Aster-Model"] = entry["model"]
+            headers["X-Aster-Gpus"] = ",".join(
+                str(g) for g in entry["gpus"])
+            headers["X-Aster-Workers"] = str(entry["workers"])
         rq = urllib.request.Request(
             url, data=body if body else None, headers=headers,
             method=request.method)
@@ -16930,6 +18104,22 @@ async def api_tts_gw(path: str, request: Request):
 
         status, hdrs, data = await run_in_threadpool(_do)
     finally:
+        if group_active_entry is not None:
+            ready_entry = None
+            with _TTS_LEASE_CV:
+                cur = _TTS_GROUPS.get(group_active_entry.get("id"))
+                if (cur is not None
+                        and int(cur.get("epoch") or 0)
+                        == int(group_active_entry.get("epoch") or 0)):
+                    cur["active"] = max(0, int(cur.get("active") or 0) - 1)
+                    if (cur.get("stopping") and not cur.get("users")
+                            and not cur.get("active")
+                            and not cur.get("pending")):
+                        ready_entry = cur
+                    _TTS_LEASE_CV.notify_all()
+            if ready_entry is not None:
+                await run_in_threadpool(
+                    _tts_group_start_release_retry, ready_entry)
         if lease:
             _tts_lease_put(lease)
     skip = {"content-length", "content-type", "transfer-encoding",
@@ -16947,12 +18137,24 @@ def api_tts_speak(req: TTSSpeakReq, request: Request):
     _validate_tts_speak(req.variant, req.text, req.language, req.speaker, req.instruct)
     payload = {"variant": req.variant, "text": req.text, "language": req.language,
                "speaker": req.speaker, "instruct": req.instruct}
-    port = _tts_pick_worker(req.lane)
-    t0 = time.time()
-    code, body, _ = _tts_generation(
-        lambda: _tts_call("POST", "/api/tts/speak", body=payload, timeout=1800,
-                          port=port),
-        gateway_dispatched=_tts_gateway_dispatched(request))
+    placement_ctx = _tts_adopt_placement(request, "qwen3-tts")
+    if placement_ctx is not None:
+        entry = placement_ctx["entry"]
+        ports = [int(w["port"]) for w in (entry.get("worker_specs") or [])]
+        port = _tts_pick_worker(req.lane, ports=ports)
+        t0 = time.time()
+        code, body, _ = _tts_generation(
+            lambda: _tts_call("POST", "/api/tts/speak", body=payload,
+                              timeout=1800, port=port),
+            gateway_dispatched=_tts_gateway_dispatched(request),
+            group=entry, group_token=placement_ctx["token"])
+    else:
+        port = _tts_pick_worker(req.lane)
+        t0 = time.time()
+        code, body, _ = _tts_generation(
+            lambda: _tts_call("POST", "/api/tts/speak", body=payload, timeout=1800,
+                              port=port),
+            gateway_dispatched=_tts_gateway_dispatched(request))
     elapsed = time.time() - t0
     if code != 200:
         raise HTTPException(code if code >= 400 else 503, _tts_detail(body))
@@ -16969,6 +18171,7 @@ def api_tts_speak(req: TTSSpeakReq, request: Request):
 def api_tts_adapter_load(req: TTSAdapterReq, request: Request):
     """把 Qwen3-TTS LoRA adapter 加载到所有 TTS worker（管理员）。"""
     _require_admin(request)
+    _tts_reject_unhandled_placement(request)
     meta = _tts_lora_meta(req.adapter_id)
 
     def call():
@@ -17106,11 +18309,22 @@ def api_tts_clone(request: Request,
         {"ref_audio": (ref_audio.filename or "ref.wav", data,
                        ref_audio.content_type or "application/octet-stream")})
     t0 = time.time()
-    port = _tts_pick_worker()
-    code, resp, _ = _tts_generation(
-        lambda: _tts_call("POST", "/api/tts/clone", data=body,
-                          content_type=ctype, timeout=1800, port=port),
-        gateway_dispatched=_tts_gateway_dispatched(request))
+    placement_ctx = _tts_adopt_placement(request, "qwen3-tts")
+    if placement_ctx is not None:
+        entry = placement_ctx["entry"]
+        ports = [int(w["port"]) for w in (entry.get("worker_specs") or [])]
+        port = _tts_pick_worker(ports=ports)
+        code, resp, _ = _tts_generation(
+            lambda: _tts_call("POST", "/api/tts/clone", data=body,
+                              content_type=ctype, timeout=1800, port=port),
+            gateway_dispatched=_tts_gateway_dispatched(request),
+            group=entry, group_token=placement_ctx["token"])
+    else:
+        port = _tts_pick_worker()
+        code, resp, _ = _tts_generation(
+            lambda: _tts_call("POST", "/api/tts/clone", data=body,
+                              content_type=ctype, timeout=1800, port=port),
+            gateway_dispatched=_tts_gateway_dispatched(request))
     elapsed = time.time() - t0
     if code != 200:
         raise HTTPException(code if code >= 400 else 503, _tts_detail(resp))
@@ -17444,6 +18658,7 @@ def api_tts_synth_group(req: TTSSynthReq, request: Request):
     """按「音色 × 模型」多选整组合成，结果同一 grp 落语音库。"""
     if not _tts_authed(req.apikey, request):
         raise HTTPException(401, "需要登录或 API Key")
+    _tts_reject_unhandled_placement(request)
     text = (req.text or "").strip()
     if not text:
         raise HTTPException(400, "text 不能为空")
@@ -17592,6 +18807,7 @@ def api_tts_synth_job(req: TTSSynthReq, request: Request):
     """异步整组合成：立即返回 job_id，前端轮询逐条出结果。"""
     if not _tts_authed(req.apikey, request):
         raise HTTPException(401, "需要登录或 API Key")
+    _tts_reject_unhandled_placement(request)
     text = (req.text or "").strip()
     if not text:
         raise HTTPException(400, "text 不能为空")
@@ -17643,6 +18859,7 @@ def api_tts_design_job(req: TTSDesignJobReq, request: Request):
     """声音设计（多模型）：描述 + 文本，逐模型合成一条。"""
     if not _tts_authed(req.apikey, request):
         raise HTTPException(401, "需要登录或 API Key")
+    _tts_reject_unhandled_placement(request)
     text = (req.text or "").strip()
     description = (req.description or "").strip()
     if not text:
@@ -17685,6 +18902,7 @@ async def api_tts_clone_job(request: Request, text: str = Form(""),
     """声音克隆（多模型）：上传参考音频，逐模型克隆合成一条。"""
     if not _tts_authed(apikey, request):
         raise HTTPException(401, "需要登录或 API Key")
+    _tts_reject_unhandled_placement(request)
     text = (text or "").strip()
     if not text:
         raise HTTPException(400, "text 不能为空")
@@ -17799,25 +19017,68 @@ def v1_audio_speech(req: TTSSpeechReq, request: Request):
         raise HTTPException(400, "input 不能超过 2000 字")
     # 统一经 TTS 网关（5576）调度：队列/切换/互斥由网关负责，
     # 网关代理 worker 再回调 BFF /api/tts/speak（那里负责生成与语音库落库）。
-    gw = os.environ.get("TTS_GATEWAY_URL", "http://127.0.0.1:5576")
-    key = os.environ.get("TTS_GATEWAY_KEY", "")
-    body = json.dumps({"model": "qwen3-tts", "text": req.input,
-                       "language": req.language, "speaker": req.voice}).encode()
-    hdrs = {"Content-Type": "application/json", "X-Api-Key": key}
-    if not _api_store("voice"):
-        hdrs["X-Store-Library"] = "0"
-    rq = urllib.request.Request(
-        f"{gw}/api/speak", data=body, method="POST", headers=hdrs)
+    placement_ctx = _tts_adopt_placement(request, "qwen3-tts")
+    group_entry = None
+    if placement_ctx is not None:
+        group_entry = placement_ctx["entry"]
+        rejected = False
+        with _TTS_LEASE_CV:
+            cur = _TTS_GROUPS.get(group_entry.get("id"))
+            if (cur is None or int(cur.get("epoch") or 0)
+                    != int(group_entry.get("epoch") or 0)
+                    or not cur.get("accepting", True) or cur.get("stopping")):
+                rejected = True
+            else:
+                cur["active"] = int(cur.get("active") or 0) + 1
+        if rejected:
+            _tts_lease_put(placement_ctx["token"])
+            raise _TTSNotAdmitted(503, placement_ctx["token"].split(":")[0],
+                                  "组已停止新放置")
     try:
-        with urllib.request.urlopen(rq, timeout=1800) as r:
-            audio = r.read()
-    except urllib.error.HTTPError as e:
-        detail = e.read().decode("utf-8", "ignore")[:300]
-        raise HTTPException(e.code if e.code >= 400 else 503, detail)
-    except Exception:
-        logger.warning("TTS 网关不可达", exc_info=True)
-        raise HTTPException(503, "TTS 网关不可达")
-    return _tts_audio_response(audio)
+        gw = os.environ.get("TTS_GATEWAY_URL", "http://127.0.0.1:5576")
+        key = os.environ.get("TTS_GATEWAY_KEY", "")
+        body = json.dumps({"model": "qwen3-tts", "text": req.input,
+                           "language": req.language,
+                           "speaker": req.voice}).encode()
+        hdrs = {"Content-Type": "application/json", "X-Api-Key": key}
+        if placement_ctx is not None:
+            entry = placement_ctx["entry"]
+            hdrs.update({
+                "X-Aster-Group-Id": entry["group_id"],
+                "X-Aster-Model": entry["model"],
+                "X-Aster-Gpus": ",".join(str(g) for g in entry["gpus"]),
+                "X-Aster-Workers": str(entry["workers"]),
+            })
+        if not _api_store("voice"):
+            hdrs["X-Store-Library"] = "0"
+        rq = urllib.request.Request(
+            f"{gw}/api/speak", data=body, method="POST", headers=hdrs)
+        try:
+            with urllib.request.urlopen(rq, timeout=1800) as r:
+                audio = r.read()
+        except urllib.error.HTTPError as e:
+            detail = e.read().decode("utf-8", "ignore")[:300]
+            raise HTTPException(e.code if e.code >= 400 else 503, detail)
+        except Exception:
+            logger.warning("TTS 网关不可达", exc_info=True)
+            raise HTTPException(503, "TTS 网关不可达")
+        return _tts_audio_response(audio)
+    finally:
+        if placement_ctx is not None:
+            ready_entry = None
+            with _TTS_LEASE_CV:
+                cur = _TTS_GROUPS.get(group_entry.get("id"))
+                if (cur is not None and int(cur.get("epoch") or 0)
+                        == int(group_entry.get("epoch") or 0)):
+                    cur["active"] = max(0, int(cur.get("active") or 0) - 1)
+                    if (cur.get("stopping") and not cur.get("users")
+                            and not cur.get("active")
+                            and not cur.get("pending")):
+                        ready_entry = cur
+                    _TTS_LEASE_CV.notify_all()
+            if ready_entry is not None:
+                _tts_group_start_release_retry(ready_entry)
+            _tts_lease_put(placement_ctx["token"])
 
 
 @app.get("/api/asr/models")

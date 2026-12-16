@@ -40,6 +40,7 @@ REPO = os.path.dirname(BASE)
 if REPO not in sys.path:
     sys.path.insert(0, REPO)
 import queue_sched  # ImageHub 统一入队调度器（号牌 + 多数派 + 防抖可取消）
+import placement      # 0.39.83 TTS placement 组形状（纯函数，不读写配置/网络）
 PY_COSY = "/opt/conda3/envs/cosyvoice/bin/python"
 PY_IDX = "/opt/vLLM/indextts-test/.venv/bin/python"
 PY_MOSS = "/opt/conda3/envs/moss-tts/bin/python"
@@ -829,7 +830,7 @@ def _lora_reserve(model):
     return max(0, n)
 
 
-def _pool(model):
+def _pool_base(model):
     """[{port, gpus}]，来自 settings 的 {gpus: [...], workers: 每卡 worker 数}。
 
     TTS 每个实例只占一张卡（cards 固定 1）；总实例 = 勾选卡数 × 每卡 worker，
@@ -898,6 +899,175 @@ def _pool(model):
         return []
     return [{"port": base + i, "gpus": [items[0][0]]}
             for i in range(items[0][1])]
+
+
+# ---- 0.39.83 Task7：TTS placement 组作用域（真实 worker 绑组卡/模型） ----
+_GROUP_SCOPE = contextvars.ContextVar("tts_group_scope", default=None)
+_GROUP_METRICS = {}          # (model, group_id) -> {active, waiting, oldest_wait_s}
+_GROUP_METRICS_LOCK = threading.Lock()
+_GROUP_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+def _parse_group_gpus(raw):
+    if isinstance(raw, (list, tuple)):
+        vals = list(raw)
+    else:
+        text = str(raw or "").strip()
+        if not text:
+            return None
+        if text.startswith("["):
+            try:
+                vals = json.loads(text)
+            except Exception:
+                return None
+        else:
+            try:
+                vals = [int(x.strip()) for x in text.split(",") if x.strip()]
+            except ValueError:
+                return None
+    if not isinstance(vals, list) or not vals or len(vals) > 64:
+        return None
+    out = []
+    for x in vals:
+        if isinstance(x, bool) or not isinstance(x, int) or x < 0:
+            return None
+        if x not in out:
+            out.append(x)
+    out.sort()
+    return out
+
+
+def _normalize_group_scope(model=None, group_id=None, gpus=None, workers=None):
+    if group_id is None or str(group_id).strip() == "":
+        return None
+    gid = str(group_id).strip()
+    if not _GROUP_ID_RE.fullmatch(gid):
+        raise HTTPException(400, "group_id 非法")
+    mdl = str(model or "").strip()
+    if not mdl:
+        raise HTTPException(400, "group scope 缺少 model")
+    gpu_list = _parse_group_gpus(gpus)
+    if gpu_list is None:
+        raise HTTPException(400, "group scope gpus 非法")
+    try:
+        if isinstance(workers, bool):
+            raise ValueError
+        wk = int(str(workers).strip())
+    except (TypeError, ValueError):
+        raise HTTPException(400, "group scope workers 非法")
+    if wk <= 0:
+        raise HTTPException(400, "group scope workers 非法")
+    return {"group_id": gid, "model": mdl, "gpus": gpu_list, "workers": wk}
+
+
+def _group_scope_from_headers(headers):
+    if not headers:
+        return None
+    def _get(name):
+        # requests/fastapi headers 大小写不敏感；普通 dict 也兼容
+        try:
+            val = headers.get(name)
+        except Exception:
+            val = None
+        if val is None:
+            low = name.lower()
+            for k, v in getattr(headers, "items", lambda: [])():
+                if str(k).lower() == low:
+                    val = v
+                    break
+        return val
+    gid = _get("X-Aster-Group-Id")
+    if gid is None or str(gid).strip() == "":
+        return None
+    return _normalize_group_scope(
+        model=_get("X-Aster-Model"), group_id=gid,
+        gpus=_get("X-Aster-Gpus"), workers=_get("X-Aster-Workers"))
+
+
+def _scope_from_payload(req):
+    if not isinstance(req, dict):
+        return None
+    gid = req.get("group_id")
+    if gid is None or str(gid).strip() == "":
+        return None
+    return _normalize_group_scope(
+        model=req.get("model"), group_id=gid, gpus=req.get("gpus"),
+        workers=req.get("workers"))
+
+
+def _scope_from_query(request):
+    if request is None:
+        return None
+    q = getattr(request, "query_params", None) or {}
+    gid = q.get("group_id")
+    if gid is None or str(gid).strip() == "":
+        return None
+    return _normalize_group_scope(
+        model=q.get("model"), group_id=gid, gpus=q.get("gpus"),
+        workers=q.get("workers"))
+
+
+def _apply_group_scope(model, pool):
+    scope = _GROUP_SCOPE.get()
+    if not isinstance(scope, dict):
+        return pool
+    if scope.get("model") != model:
+        # 其它模型仍按原全池执行卸载/状态检查；请求入口另行校验 model 一致，
+        # 不会把其它模型请求误路由到本组。
+        return pool
+    gpus = set(scope.get("gpus") or [])
+    need = int(scope.get("workers") or 0)
+    filtered = [w for w in pool
+                if set(int(g) for g in (w.get("gpus") or [])) <= gpus
+                and w.get("gpus")]
+    if len(filtered) != need:
+        return []
+    covered = set()
+    for w in filtered:
+        covered.update(int(g) for g in (w.get("gpus") or []))
+    if covered != gpus:
+        return []
+    return filtered
+
+
+def _pool(model):
+    return _apply_group_scope(model, _pool_base(model))
+
+
+def _group_metrics_inc(scope, key, delta=1):
+    if not isinstance(scope, dict):
+        return
+    gid = scope.get("group_id")
+    with _GROUP_METRICS_LOCK:
+        ent = _GROUP_METRICS.setdefault((scope.get("model"), gid), {
+            "active": 0, "waiting": 0, "waiting_since": []})
+        ent[key] = max(0, int(ent.get(key) or 0) + int(delta))
+        if key == "waiting":
+            if delta > 0:
+                ent.setdefault("waiting_since", []).append(time.monotonic())
+            elif delta < 0 and ent.get("waiting_since"):
+                ent["waiting_since"].pop(0)
+
+
+def _group_metrics_snapshot(model, gid):
+    with _GROUP_METRICS_LOCK:
+        ent = _GROUP_METRICS.get((model, gid))
+        if not ent:
+            return {"active": 0, "waiting": 0, "oldest_wait_s": 0.0}
+        waiting = ent.get("waiting") or 0
+        oldest = 0.0
+        if ent.get("waiting_since"):
+            oldest = max(0.0, time.monotonic()
+                         - float(ent["waiting_since"][0]))
+        else:
+            raw_old = ent.get("oldest_wait_s")
+            if (not isinstance(raw_old, bool)
+                    and isinstance(raw_old, (int, float))
+                    and raw_old >= 0):
+                oldest = float(raw_old)
+        return {"active": int(ent.get("active") or 0),
+                "waiting": int(waiting),
+                "oldest_wait_s": round(oldest, 3)}
 
 
 def _url(port, path):
@@ -1597,10 +1767,13 @@ def _bff_tts_unload(strict=False):
     return True
 
 
-def _terminate_tracked_strict(model):
-    """terminate/kill/wait 所有受跟踪进程；任何异常都保留跟踪并上抛。"""
+def _terminate_tracked_strict(model, ports=None):
+    """terminate/kill/wait 受跟踪进程；任何异常都保留跟踪并上抛。"""
+    port_filter = None if ports is None else set(int(p) for p in ports)
     with _pool_lock:
-        procs = [(k, _procs.get(k)) for k in list(_procs) if k[0] == model]
+        procs = [(k, _procs.get(k)) for k in list(_procs)
+                 if k[0] == model
+                 and (port_filter is None or int(k[1]) in port_filter)]
     errors = []
     for key, p in procs:
         if p is None:
@@ -1633,23 +1806,51 @@ def _terminate_tracked_strict(model):
 
 
 def _hard_release_model(model, initial_errors=()):
-    """核验受跟踪/旧 draining/worker/aux 的全部终态后再清跟踪。"""
+    """核验受跟踪/旧 draining/worker/aux 的全部终态后再清跟踪。
+
+    在 placement 组作用域内只处理该组池子对应的进程/端口，不得误杀同模型
+    其它卡的独立组。
+    """
     errors = list(initial_errors)
+    scope = _GROUP_SCOPE.get()
+    scoped = isinstance(scope, dict) and scope.get("model") == model
+    pool_workers = _pool(model)
+    scope_ports = None
+    if scoped:
+        scope_ports = set()
+        for w in pool_workers:
+            scope_ports.add(int(w["port"]))
+            scope_ports.update(int(x) for x in (w.get("aux") or ()))
+        if not scope_ports:
+            raise RuntimeError(f"{model} group scope 无可释放 worker")
     with _pool_lock:
-        tracked_ports = [k[1] for k in _procs if k[0] == model]
-        tracked_ports += [k[1] for k in _draining if k[0] == model]
+        tracked_ports = [k[1] for k in _procs
+                         if k[0] == model
+                         and (scope_ports is None or int(k[1]) in scope_ports)]
+        tracked_ports += [k[1] for k in _draining
+                          if k[0] == model
+                          and (scope_ports is None or int(k[1]) in scope_ports)]
         draining = [(k, dict(_draining[k]), _procs.get(k))
-                    for k in _draining if k[0] == model]
-    ports = set(WORKERS[model].get("aux", ()))
-    for w in _pool(model):
+                    for k in _draining
+                    if k[0] == model
+                    and (scope_ports is None or int(k[1]) in scope_ports)]
+    ports = set() if scoped else set(WORKERS[model].get("aux", ()))
+    for w in pool_workers:
         ports.add(w["port"])
-        ports.update(w.get("aux") or ())
+        if not scoped:
+            ports.update(w.get("aux") or ())
+    if scoped:
+        for w in pool_workers:
+            ports.update(int(x) for x in (w.get("aux") or ()))
     for port in tracked_ports:
         ports.add(port)
         if WORKERS[model].get("srv_port"):
             ports.add(port + 1)
     try:
-        _terminate_tracked_strict(model)
+        if scoped:
+            _terminate_tracked_strict(model, ports=scope_ports)
+        else:
+            _terminate_tracked_strict(model)
     except Exception as e:
         errors.append(str(e))
     for key, ent, p in draining:
@@ -1677,17 +1878,21 @@ def _hard_release_model(model, initial_errors=()):
                 continue
             if pid is None or not _pid_gone(int(pid)):
                 raise RuntimeError(f"{key} draining PID {pid} 终态未知，拒绝清除跟踪")
-        for key, p in list(_procs.items()):
-            if key[0] == model and (p is None or p.poll() is None):
+        check_keys = [k for k in list(_procs) if k[0] == model
+                      and (scope_ports is None or int(k[1]) in scope_ports)]
+        for key in check_keys:
+            p = _procs.get(key)
+            if p is None or p.poll() is None:
                 raise RuntimeError(f"{key} 仍在运行或状态未知，拒绝清除跟踪")
-        for key in list(_procs):
-            if key[0] == model:
-                _procs.pop(key, None)
+        for key in check_keys:
+            _procs.pop(key, None)
         for key in list(_draining):
-            if key[0] == model:
+            if key[0] == model and (scope_ports is None
+                                    or int(key[1]) in scope_ports):
                 _draining.pop(key, None)
         for key in list(_proc_gpus):
-            if key[0] == model:
+            if key[0] == model and (scope_ports is None
+                                    or int(key[1]) in scope_ports):
                 _proc_gpus.pop(key, None)
 
 
@@ -1854,18 +2059,43 @@ def _hard_release_budget_s(models=None):
 
 
 @app.get("/health")
-def health():
-    now = time.time()
-    with _loading_lock:
-        loading = {m: {"n": v["n"], "age_s": round(now - v["since"], 1)}
-                   for m, v in _loading.items() if v.get("n", 0) > 0}
-    return {"ok": True, "resident": _resident["model"], "loading_format": 2,
-            "loading": loading, "loading_total": sum(v["n"] for v in loading.values()),
-            "blocked": {m: _sched.is_blocked(m) for m in WORKERS},
-            "hold_state": _release_op["state"],
-            "hold_generation": _release_op["generation"],
-            "hard_release_budget_s": _hard_release_budget_s(),
-            "workers": {m: len(_alive_workers(m)) for m in WORKERS}}
+def health(request: Request = None):
+    scope = _scope_from_query(request)
+    tok = _GROUP_SCOPE.set(scope) if scope is not None else None
+    try:
+        now = time.time()
+        with _loading_lock:
+            loading = {m: {"n": v["n"], "age_s": round(now - v["since"], 1)}
+                       for m, v in _loading.items() if v.get("n", 0) > 0}
+        if scope is not None:
+            model = scope["model"]
+            pool = _pool(model)
+            if not pool:
+                raise HTTPException(400, "group scope 与模型配置不匹配")
+            alive = _alive_workers(model)
+            loaded = _loaded_workers(model)
+            scoped_loading = {k: v for k, v in loading.items() if k == model}
+            return {
+                "ok": True, "resident": model if loaded else None,
+                "loading_format": 2, "loading": scoped_loading,
+                "loading_total": sum(v["n"] for v in scoped_loading.values()),
+                "blocked": {model: _sched.is_blocked(model)},
+                "hold_state": _release_op["state"],
+                "hold_generation": _release_op["generation"],
+                "hard_release_budget_s": _hard_release_budget_s([model]),
+                "workers": {model: len(alive)},
+            }
+        return {"ok": True, "resident": _resident["model"],
+                "loading_format": 2, "loading": loading,
+                "loading_total": sum(v["n"] for v in loading.values()),
+                "blocked": {m: _sched.is_blocked(m) for m in WORKERS},
+                "hold_state": _release_op["state"],
+                "hold_generation": _release_op["generation"],
+                "hard_release_budget_s": _hard_release_budget_s(),
+                "workers": {m: len(_alive_workers(m)) for m in WORKERS}}
+    finally:
+        if tok is not None:
+            _GROUP_SCOPE.reset(tok)
 
 
 @app.get("/api/tts/jobs", dependencies=[Depends(require_key)])
@@ -1884,16 +2114,111 @@ def tts_jobs(limit: int = 20):
 
 
 @app.get("/api/queue", dependencies=[Depends(require_key)])
-def queue():
+def queue(request: Request = None):
     """队列观测：当前目标、各目标 active/waiting、防抖剩余（与 ImageHub 一致）。
-    附 loading/loading_total，供 UI 区分「加载中 / 等图像 / 排队」——模型加载
-    期间 hot 仍为空，只看 hot 会把正在加载的请求误显示成排队。"""
-    snap = _sched.snapshot()
-    with _loading_lock:
-        loading = {m: v["n"] for m, v in _loading.items() if v.get("n", 0) > 0}
-    snap["loading"] = loading
-    snap["loading_total"] = sum(loading.values())
-    return snap
+    附 loading/loading_total 与 groups（各 placement 组真实 worker/GPU 状态）。
+    带组查询参数时只返回该组作用域数据。"""
+    scope = _scope_from_query(request)
+    tok = _GROUP_SCOPE.set(scope) if scope is not None else None
+    try:
+        snap = _sched.snapshot()
+        with _loading_lock:
+            loading = {m: v["n"] for m, v in _loading.items()
+                       if v.get("n", 0) > 0}
+        if scope is not None:
+            model = scope["model"]
+            pool = _pool(model)
+            if not pool:
+                raise HTTPException(400, "group scope 与模型配置不匹配")
+            metrics = _group_metrics_snapshot(model, scope["group_id"])
+            scoped_loading = {k: v for k, v in loading.items() if k == model}
+            snap["targets"] = {model: {
+                "active": metrics["active"],
+                "waiting": metrics["waiting"],
+                "oldest_wait_s": metrics["oldest_wait_s"],
+                "concurrency": max(1, len(pool)),
+            }}
+            snap["hot"] = model if _loaded_workers(model) else None
+            snap["loading"] = scoped_loading
+            snap["loading_total"] = sum(scoped_loading.values())
+            snap["group"] = dict(scope)
+            return snap
+        snap["loading"] = loading
+        snap["loading_total"] = sum(loading.values())
+        snap["groups"] = _group_status_entries()
+        return snap
+    finally:
+        if tok is not None:
+            _GROUP_SCOPE.reset(tok)
+
+
+def _group_status_entries():
+    """网关侧按配置不可变组上报实际 worker/GPU/队列（供节点模型心跳）。"""
+    try:
+        cfg_map = _tts_models_cfg()
+    except Exception:
+        return []
+    server = {"id": "local", "domains": {
+        "TTS": {"enabled": True, "models": cfg_map}}}
+    out = []
+    for model in WORKERS:
+        try:
+            groups = placement.group_candidates(server, "TTS", model, None)
+        except Exception:
+            groups = []
+        if not groups:
+            continue
+        try:
+            alive_ports = {int(w["port"]) for w in _alive_workers(model)}
+            loaded_ports = {int(w["port"]) for w in _loaded_workers(model)}
+        except Exception:
+            alive_ports, loaded_ports = set(), set()
+        base_pool = _pool_base(model)
+        for g in groups:
+            gid = g.get("group_id")
+            gpus = [int(x) for x in (g.get("gpus") or [])]
+            workers = int(g.get("workers") or 0)
+            if (not isinstance(gid, str) or not gid or not gpus
+                    or workers <= 0):
+                continue
+            gpu_set = set(gpus)
+            pool_for_group = [w for w in base_pool
+                              if set(int(x) for x in (w.get("gpus") or []))
+                              <= gpu_set]
+            if len(pool_for_group) != workers:
+                continue
+            live = [w for w in pool_for_group
+                    if int(w["port"]) in alive_ports]
+            loaded_w = [w for w in pool_for_group
+                        if int(w["port"]) in loaded_ports]
+            actual = set()
+            for w in live:
+                key = (model, int(w["port"]))
+                with _pool_lock:
+                    pg = _proc_gpus.get(key)
+                src = pg if pg is not None else (w.get("gpus") or [])
+                for x in src:
+                    if int(x) in gpu_set:
+                        actual.add(int(x))
+            loaded = (bool(pool_for_group)
+                      and len(loaded_w) == len(pool_for_group))
+            metrics = _group_metrics_snapshot(model, gid)
+            available = (not _sched.is_blocked(model)
+                         and bool(pool_for_group)
+                         and _release_op["state"] not in ("draining", "held",
+                                                          "failed"))
+            out.append({
+                "model": model, "group_id": gid, "gpus": gpus,
+                "workers": workers, "actual_gpus": sorted(actual),
+                "loaded": bool(loaded),
+                "active": int(metrics["active"]),
+                "queue": int(metrics["waiting"]),
+                "oldest_wait_s": float(metrics["oldest_wait_s"]),
+                "available": bool(available),
+                "placement_adopt": 1, "center_placement": 1,
+            })
+    out.sort(key=lambda e: (e["model"], e["group_id"]))
+    return out
 
 
 @app.get("/v1/models", dependencies=[Depends(require_key)])
@@ -2651,8 +2976,7 @@ def _soft_unload(model):
     return {"ok": True, "skipped": busy}
 
 
-@app.post("/api/unload", dependencies=[Depends(require_admin)])
-def unload(req: dict | None = None):
+def _unload_inner(req):
     req = req or {}
     model = (req.get("model") or "").strip()
     hard = bool(req.get("hard"))
@@ -2739,6 +3063,30 @@ def unload(req: dict | None = None):
         raise HTTPException(503, f"hard 卸载失败，保持 blocked: {e}")
 
 
+@app.post("/api/unload", dependencies=[Depends(require_admin)])
+def unload(req: dict | None = None):
+    req = req or {}
+    scope = _scope_from_payload(req)
+    if scope is None:
+        return _unload_inner(req)
+    model = (req.get("model") or "").strip()
+    if model != scope["model"]:
+        raise HTTPException(400, "group scope model 与卸载目标不一致")
+    tok = _GROUP_SCOPE.set(scope)
+    try:
+        if not _pool(model):
+            raise HTTPException(400, "group scope 与模型配置不匹配")
+        result = _unload_inner(req)
+    finally:
+        _GROUP_SCOPE.reset(tok)
+    if isinstance(result, dict):
+        result = dict(result)
+        result.update({"group_id": scope["group_id"],
+                       "gpus": list(scope["gpus"]),
+                       "workers": scope["workers"]})
+    return result
+
+
 @app.post("/api/unblock", dependencies=[Depends(require_admin)])
 def unblock(req: dict | None = None):
     req = req or {}
@@ -2770,8 +3118,7 @@ def unblock(req: dict | None = None):
         return dict(result)
 
 
-@app.post("/api/speak", dependencies=[Depends(require_key)])
-def speak(req: dict, request: Request = None):
+def _speak_inner(req, request=None):
     model = (req.get("model") or "").strip()
     if model not in WORKERS:
         raise HTTPException(400, f"model 必须是 {list(WORKERS)}")
@@ -2805,13 +3152,27 @@ def speak(req: dict, request: Request = None):
     if len(text) > 20000:
         raise HTTPException(400, "text 不能超过 20000 字")
     pron_mode, pron_applied = "homophone_only", 0
+    scope = _GROUP_SCOPE.get()
     ticket = _sched.submit(model)          # 先拿号牌（满则 429，不落库）
     jid = None
     ok = False
     admission_token = _admission_ticket.set(ticket)
+    waited_counted = False
+    active_counted = False
     try:
         jid = _tts_job_start(model, "speak", len(text))
-        ticket.wait()                      # 排队（超时 504，调度器已回收该票）
+        if isinstance(scope, dict):
+            _group_metrics_inc(scope, "waiting", 1)
+            waited_counted = True
+        try:
+            ticket.wait()                  # 排队（超时 504，调度器已回收该票）
+        finally:
+            if waited_counted:
+                _group_metrics_inc(scope, "waiting", -1)
+                waited_counted = False
+        if isinstance(scope, dict):
+            _group_metrics_inc(scope, "active", 1)
+            active_counted = True
         _tts_job_status(jid, "running")
         if not _service_ready(model):
             raise HTTPException(503, f"{model} 加载失败（显存不足或服务异常）")
@@ -2843,11 +3204,31 @@ def speak(req: dict, request: Request = None):
         finally:
             _release_worker(model, w["port"])
     finally:
+        if active_counted:
+            _group_metrics_inc(scope, "active", -1)
         # submit 之后的任何异常都不许让票悬空（未 ADMITTED 时 release 为 no-op）
         if admission_token is not None:
             _admission_ticket.reset(admission_token)
         ticket.release()
         _tts_job_status(jid, "done" if ok else "interrupted")
+
+
+@app.post("/api/speak", dependencies=[Depends(require_key)])
+def speak(req: dict, request: Request = None):
+    scope = _group_scope_from_headers(
+        getattr(request, "headers", None)) if request is not None else None
+    if scope is None:
+        return _speak_inner(req, request)
+    model = (req.get("model") or "").strip()
+    if model != scope["model"]:
+        raise HTTPException(400, "placement 组 model 与请求不一致")
+    tok = _GROUP_SCOPE.set(scope)
+    try:
+        if not _pool(model):
+            raise HTTPException(400, "placement 组 gpus/workers 与网关配置不一致")
+        return _speak_inner(req, request)
+    finally:
+        _GROUP_SCOPE.reset(tok)
 
 
 @app.post("/api/voices/clone", dependencies=[Depends(require_key)])
