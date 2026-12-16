@@ -1,6 +1,7 @@
 import copy
 import os
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -150,13 +151,14 @@ class ClusterConfigCenterTests(unittest.TestCase):
         srv["reserved_gpus"] = [6]
         models = {
             "OCR": {"mineru": {
-                "gpus": [1, 3], "workers": 2, "cards": 2, "concurrency": 6,
+                "enabled": False, "gpus": [1, 3], "workers": 2,
+                "cards": 2, "concurrency": 6,
                 "workers_map": {"1": 1, "3": 2}}},
             "PADDLEOCR": {
-                "vl": {"gpus": [2, 4], "workers": 3, "cards": 2,
-                       "concurrency": 5},
-                "v6": {"gpus": [7], "workers": 4, "cards": 1,
-                       "concurrency": 2}},
+                "vl": {"enabled": False, "gpus": [2, 4], "workers": 3,
+                       "cards": 2, "concurrency": 5},
+                "v6": {"enabled": False, "gpus": [7], "workers": 4,
+                       "cards": 1, "concurrency": 2}},
         }
         r = self._patch("srv-a", {"domains": {
             "OCR": {"enabled": True, "api_store": False,
@@ -212,11 +214,86 @@ class ClusterConfigCenterTests(unittest.TestCase):
             self.assertIs(payload_b["domains"][domain]["enabled"], False)
             self.assertNotIn("managed", saved_b["domains"][domain])
 
+    def test_ocr_paddleocr_model_row_enabled_roundtrip_and_idempotent(self):
+        imagehub._settings["servers"][0]["gpus_cached"] = [0, 1, 2]
+        models = {
+            "OCR": {"mineru": {
+                "enabled": True, "gpus": [0, 1], "workers": 2,
+                "cards": 2, "concurrency": 3,
+                "workers_map": {"0": 1, "1": 2}}},
+            "PADDLEOCR": {
+                "vl": {"enabled": False, "gpus": [1], "workers": 2,
+                       "cards": 1, "concurrency": 2},
+                "v6": {"enabled": True, "gpus": [2], "workers": 3,
+                       "cards": 1, "concurrency": 4}},
+        }
+        body = {"domains": {domain: {"models": value}
+                            for domain, value in models.items()}}
+        r = self._patch("srv-a", body)
+        self.assertEqual(r.status_code, 200, r.text)
+        saved = imagehub._server_cfg_by_id("srv-a")
+        self.assertEqual(saved["config_revision"], 1)
+        payload = self.c.get("/api/cluster/config",
+                             headers={"X-Agent-Token": "tok-a"}).json()
+        for domain in ("OCR", "PADDLEOCR"):
+            self.assertEqual(saved["domains"][domain]["models"], models[domain])
+            self.assertEqual(payload["domains"][domain]["models"],
+                             models[domain])
+        self.assertIs(saved["domains"]["OCR"]["models"]["mineru"]["enabled"],
+                      True)
+        self.assertIs(saved["domains"]["PADDLEOCR"]["models"]["vl"]["enabled"],
+                      False)
+        r = self._patch("srv-a", body)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(imagehub._server_cfg_by_id("srv-a")
+                         ["config_revision"], 1)
+
+    def test_ocr_paddleocr_model_row_enabled_defaults_false(self):
+        imagehub._settings["servers"][0]["gpus_cached"] = [0, 1, 2]
+        r = self._patch("srv-a", {"domains": {
+            "OCR": {"models": {"mineru": {"gpus": [0]}}},
+            "PADDLEOCR": {"models": {
+                "vl": {"gpus": [1]}, "v6": {"gpus": [2]}}}}})
+        self.assertEqual(r.status_code, 200, r.text)
+        saved = imagehub._server_cfg_by_id("srv-a")
+        payload = self.c.get("/api/cluster/config",
+                             headers={"X-Agent-Token": "tok-a"}).json()
+        for domain, model in (("OCR", "mineru"),
+                              ("PADDLEOCR", "vl"),
+                              ("PADDLEOCR", "v6")):
+            self.assertIs(saved["domains"][domain]["models"][model]["enabled"],
+                          False)
+            self.assertIs(payload["domains"][domain]["models"][model]["enabled"],
+                          False)
+
+    def test_ocr_paddleocr_model_row_enabled_rejects_non_bool_atomically(self):
+        srv = imagehub._settings["servers"][0]
+        srv["gpus_cached"] = [0, 1, 2]
+        srv["domains"] = {
+            "OCR": {"models": {"mineru": {
+                "enabled": True, "gpus": [0], "workers": 1}}},
+            "PADDLEOCR": {"models": {"vl": {
+                "enabled": False, "gpus": [1], "workers": 1}}},
+        }
+        srv["config_revision"] = 4
+        original = copy.deepcopy(srv)
+        for domain, model in (("OCR", "mineru"),
+                              ("PADDLEOCR", "vl"),
+                              ("PADDLEOCR", "v6")):
+            for value in ("false", "true", 0, 1, None):
+                with self.subTest(domain=domain, model=model, value=value):
+                    imagehub._settings["servers"][0] = copy.deepcopy(original)
+                    r = self._patch("srv-a", {"domains": {domain: {
+                        "enabled": True, "models": {model: {
+                            "enabled": value, "gpus": [0], "workers": 1}}}}})
+                    self.assertEqual(r.status_code, 400, r.text)
+                    self.assertEqual(imagehub._settings["servers"][0], original)
+
     def test_ocr_paddleocr_standard_models_migrate_legacy_gpus(self):
         srv = imagehub._settings["servers"][0]
         srv["gpus_cached"] = [0, 1]
         srv["domains"] = {"OCR": {"enabled": True, "gpus": [0]}}
-        model = {"gpus": [1], "workers": 1, "cards": 1,
+        model = {"enabled": False, "gpus": [1], "workers": 1, "cards": 1,
                  "concurrency": 1, "workers_map": {"1": 1}}
         r = self._patch("srv-a", {"domains": {"OCR": {
             "models": {"mineru": model}}}})
@@ -406,10 +483,11 @@ class ClusterConfigCenterTests(unittest.TestCase):
             for domain in ("OCR", "PADDLEOCR")}
         srv["config_revision"] = 4
         original = copy.deepcopy(srv)
-        invalid = ([], [0, 1], "1", ["1"], [-1], [True], [1.0], [3])
+        invalid = ([0, 1], "1", ["1"], [-1], [True], [1.0], [3])
         for domain in ("OCR", "PADDLEOCR"):
             for gpus in invalid:
                 with self.subTest(domain=domain, gpus=gpus):
+                    imagehub._settings["servers"][0] = copy.deepcopy(original)
                     r = self._patch("srv-a", {"domains": {domain: {
                         "enabled": True, "gpus": gpus}}})
                     self.assertEqual(r.status_code, 400, r.text)
@@ -755,7 +833,8 @@ class ClusterGpuCacheTests(unittest.TestCase):
         with imagehub._agent_status_lock:
             imagehub._agent_status["srv-a"] = {
                 "online": True, "gpus": [], "managed_gpus": [],
-                "checked": time.time()}
+                "checked": time.time(), "address": srv["address"],
+                "agent_port": imagehub._agent_port(srv)}
         self.assertEqual(imagehub._server_managed_gpus(srv), [])
 
     def test_lease_managed_requires_live_agent(self):
@@ -895,3 +974,477 @@ class ServerConfigEndpointTests(unittest.TestCase):
     def test_requires_admin(self):
         r = self.c.get("/api/servers/local/config")
         self.assertEqual(r.status_code, 403)
+
+
+class ClusterAgentIdentityAndClearTests(unittest.TestCase):
+    def setUp(self):
+        self._old_servers = imagehub._settings.get("servers")
+        self._old_settings_file = imagehub.SETTINGS_FILE
+        self._dir = tempfile.mkdtemp(prefix="imagehub-agent-identity-")
+        imagehub.SETTINGS_FILE = os.path.join(self._dir, "settings.json")
+        imagehub._settings["servers"] = [_server("srv-a", "tok-a")]
+        with imagehub._agent_status_lock:
+            self._old_status = copy.deepcopy(imagehub._agent_status)
+            imagehub._agent_status.clear()
+        self.c = TestClient(imagehub.app)
+
+    def tearDown(self):
+        imagehub.SETTINGS_FILE = self._old_settings_file
+        imagehub._settings["servers"] = self._old_servers or []
+        with imagehub._agent_status_lock:
+            imagehub._agent_status.clear()
+            imagehub._agent_status.update(self._old_status)
+
+    def _patch(self, body):
+        return self.c.patch("/api/servers/srv-a", json=body, headers=ADMIN)
+
+    def _status(self, srv, **updates):
+        status = {"online": True, "gpus": [{"index": 0}, {"index": 1}],
+                  "managed_gpus": [], "checked": time.time(),
+                  "address": srv["address"],
+                  "agent_port": imagehub._agent_port(srv),
+                  "config_epoch": srv.get("config_epoch") or ""}
+        status.update(updates)
+        return status
+
+    def _put_status(self, sid, status):
+        with imagehub._agent_status_lock:
+            imagehub._agent_status[sid] = status
+
+    def test_model_domains_reserved_changes_use_request_copy(self):
+        cases = (
+            ("IMG", {"models": {"qwen": {"gpus": [1], "workers": 1}}}),
+            ("VID", {"models": {"h3v": {"gpus": [1], "workers": 1}}}),
+            ("TTS", {"models": {"cosyvoice3": {
+                "gpus": [1], "workers": 1}}, "tts_gpu_workers": {"1": 1}}),
+            ("ASR", {"models": {"paraformer-zh": {
+                "gpus": [1], "workers": 1}}}),
+        )
+        original = _server("srv-a", "tok-a", mg=(0, 1))
+        for domain, config in cases:
+            for action in ("add", "remove", "disable", "clear"):
+                with self.subTest(domain=domain, action=action):
+                    srv = copy.deepcopy(original)
+                    if action in ("remove", "clear"):
+                        srv["reserved_gpus"] = [1] if action == "remove" else []
+                        srv["domains"] = {domain: copy.deepcopy(config)}
+                    imagehub._settings["servers"] = [srv]
+                    before = copy.deepcopy(srv)
+                    body = {"domains": {domain: copy.deepcopy(config)}}
+                    expected = 200
+                    if action == "add":
+                        body["reserved_gpus"] = [1]
+                        expected = 400
+                    elif action == "remove":
+                        body["reserved_gpus"] = []
+                    elif action == "disable":
+                        body["enabled"] = False
+                        expected = 400
+                    else:
+                        body["enabled"] = False
+                        body["reserved_gpus"] = []
+                        body["domains"][domain]["models"] = {}
+                        if domain == "TTS":
+                            body["domains"][domain]["tts_gpu_workers"] = {}
+                        expected = 200
+                    r = self._patch(body)
+                    self.assertEqual(r.status_code, expected, r.text)
+                    saved = imagehub._settings["servers"][0]
+                    if expected == 400:
+                        self.assertEqual(saved, before)
+                    elif action == "clear":
+                        self.assertFalse(saved["enabled"])
+                        self.assertFalse(
+                            imagehub._cluster_domains_have_gpu_config(
+                                saved["domains"]))
+                    else:
+                        self.assertTrue(
+                            imagehub._cluster_domains_have_gpu_config(
+                                saved["domains"]))
+
+    def test_tts_real_models_empty_workers_rejected_atomically(self):
+        srv = imagehub._settings["servers"][0]
+        original = copy.deepcopy(srv)
+        body = {"domains": {"TTS": {
+            "models": {"cosyvoice3": {"gpus": [0], "workers": 1}},
+            "tts_gpu_workers": {}}}}
+        r = self._patch(body)
+        self.assertEqual(r.status_code, 400, r.text)
+        self.assertEqual(imagehub._settings["servers"][0], original)
+        with self.assertRaises(ValueError):
+            imagehub._cluster_cfg_validate(body["domains"])
+
+    def test_tts_empty_payload_validate_apply_preserves_other_domains(self):
+        r = self._patch({"domains": {
+            "IMG": {"models": {"qwen": {"gpus": [0], "workers": 1}}},
+            "TTS": {"models": {}, "tts_gpu_workers": {}},
+        }})
+        self.assertEqual(r.status_code, 200, r.text)
+        payload = imagehub._cluster_config_payload(
+            imagehub._server_cfg_by_id("srv-a"))
+        with mock.patch.object(imagehub, "_cluster_cfg_allowed_gpus",
+                               return_value=[0, 1, 2, 3]):
+            cleaned = imagehub._cluster_cfg_validate(payload["domains"])
+        self.assertEqual(cleaned["TTS"]["tts_gpu_workers"], {})
+        self.assertIn("qwen", cleaned["IMG"]["models"])
+        settings_before = copy.deepcopy(imagehub._settings)
+        with imagehub._CLUSTER_CFG_LOCK:
+            cfg_before = copy.deepcopy(imagehub._CLUSTER_CFG)
+            imagehub._CLUSTER_CFG["epoch"] = ""
+            imagehub._CLUSTER_CFG["revision"] = 0
+            imagehub._CLUSTER_CFG["snapshot"] = None
+        try:
+            imagehub._settings["img_models"] = {
+                "h3v": {"gpus": [3], "workers": 1}}
+            imagehub._settings["asr_models"] = {
+                "paraformer-zh": {"gpus": [3], "workers": 1}}
+            with mock.patch.object(imagehub, "_cluster_cfg_allowed_gpus",
+                                   return_value=[0, 1, 2, 3]), \
+                    mock.patch.object(imagehub, "_apply_tts_worker_specs"), \
+                    mock.patch.object(imagehub, "_cluster_cfg_cache_save"):
+                result = imagehub._cluster_cfg_apply(payload)
+            self.assertEqual(result, "applied")
+            self.assertIn("h3v", imagehub._settings["img_models"])
+            self.assertIn("qwen", imagehub._settings["img_models"])
+            self.assertIn("paraformer-zh", imagehub._settings["asr_models"])
+            self.assertEqual(imagehub._settings["tts_gpu_workers"], {})
+        finally:
+            imagehub._settings.clear()
+            imagehub._settings.update(settings_before)
+            with imagehub._CLUSTER_CFG_LOCK:
+                imagehub._CLUSTER_CFG.clear()
+                imagehub._CLUSTER_CFG.update(cfg_before)
+
+    def test_payload_normalizes_legacy_model_enabled_without_mutation(self):
+        srv = imagehub._settings["servers"][0]
+        srv["domains"] = {
+            "OCR": {"models": {"mineru": {"gpus": [0], "workers": 1}}},
+            "PADDLEOCR": {"models": {
+                "vl": {"enabled": True, "gpus": [0]},
+                "v6": {"enabled": False, "gpus": [1]}}},
+        }
+        original = copy.deepcopy(srv)
+        payload = imagehub._cluster_config_payload(srv)
+        self.assertIs(payload["domains"]["OCR"]["models"]["mineru"]["enabled"],
+                      False)
+        self.assertIs(payload["domains"]["PADDLEOCR"]["models"]["vl"]["enabled"],
+                      True)
+        self.assertIs(payload["domains"]["PADDLEOCR"]["models"]["v6"]["enabled"],
+                      False)
+        payload["domains"]["OCR"]["models"]["mineru"]["gpus"].append(1)
+        self.assertEqual(srv, original)
+        response = self.c.get("/api/cluster/config",
+                              headers={"X-Agent-Token": "tok-a"})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertIs(response.json()["domains"]["OCR"]["models"]["mineru"]
+                      ["enabled"], False)
+
+    def test_legacy_gpus_clear_rejects_remaining_model_binding(self):
+        srv = imagehub._settings["servers"][0]
+        srv["domains"] = {"OCR": {
+            "gpus": [0],
+            "models": {"mineru": {"enabled": True, "gpus": [0], "workers": 1}}}}
+        original = copy.deepcopy(srv)
+        r = self._patch({"domains": {"OCR": {"gpus": []}}})
+        self.assertEqual(r.status_code, 400, r.text)
+        self.assertEqual(imagehub._settings["servers"][0], original)
+        r = self._patch({"domains": {"OCR": {"gpus": [], "models": {}}}})
+        self.assertEqual(r.status_code, 200, r.text)
+        saved = imagehub._server_cfg_by_id("srv-a")
+        self.assertEqual(saved["domains"]["OCR"]["models"], {})
+        self.assertNotIn("gpus", saved["domains"]["OCR"])
+
+    def test_agent_status_requires_matching_identity_and_freshness(self):
+        srv = imagehub._settings["servers"][0]
+        srv["gpus_cached"] = []
+        srv["gpus_cached_at"] = time.time()
+        cases = (("matching", {}, [0, 1]),
+                 ("old_address", {"address": "192.168.0.100"}, []),
+                 ("old_port", {"agent_port": 5599}, []),
+                 ("stale", {"checked": 0}, []))
+        for name, updates, expected in cases:
+            with self.subTest(case=name):
+                self._put_status("srv-a", self._status(srv, **updates))
+                direct = imagehub._agent_status_get("srv-a")
+                if expected:
+                    self.assertEqual(len(direct.get("gpus") or []), 2)
+                else:
+                    self.assertEqual(direct, {})
+                self.assertEqual(imagehub._server_managed_gpus(srv), expected)
+
+    def test_agent_poll_records_server_identity(self):
+        srv = imagehub._settings["servers"][0]
+        response = {"gpus": [{"index": 1}], "managed_gpus": [1],
+                    "resident": {}, "services": {}, "version": "test"}
+        with mock.patch.object(imagehub, "_agent_plain_tokens",
+                               return_value={"srv-a": "tok-a"}), \
+                mock.patch.object(imagehub, "_agent_get_json",
+                                  return_value=response):
+            imagehub._agent_poll_once(srv)
+        status = imagehub._agent_status_get("srv-a")
+        self.assertEqual(status["address"], srv["address"])
+        self.assertEqual(status["agent_port"], imagehub._agent_port(srv))
+        self.assertEqual(status["config_epoch"], srv["config_epoch"])
+        self.assertGreater(status["checked"], time.time() - 5)
+        self.assertEqual(imagehub._server_managed_gpus(srv), [1])
+
+    def test_old_agent_poll_does_not_write_back_new_identity(self):
+        old = copy.deepcopy(imagehub._settings["servers"][0])
+        current = copy.deepcopy(old)
+        current["address"] = "192.168.0.100"
+        current["gpus_cached"] = []
+        current["gpus_cached_at"] = time.time()
+        imagehub._settings["servers"][0] = current
+        response = {"gpus": [{"index": 1}], "managed_gpus": [1]}
+        with mock.patch.object(imagehub, "_agent_plain_tokens",
+                               return_value={"srv-a": "tok-a"}), \
+                mock.patch.object(imagehub, "_agent_get_json",
+                                  return_value=response):
+            imagehub._agent_poll_once(old)
+        saved = imagehub._server_cfg_by_id("srv-a")
+        self.assertEqual(saved["gpus_cached"], [])
+        self.assertEqual(imagehub._server_managed_gpus(saved), [])
+
+    def test_inflight_poll_cannot_republish_after_delete_or_rename(self):
+        for action in ("delete", "rename"):
+            with self.subTest(action=action):
+                old = _server("srv-a", "tok-a")
+                imagehub._settings["servers"] = [old]
+                started = threading.Event()
+                release = threading.Event()
+
+                def slow_get(*args, **kwargs):
+                    started.set()
+                    release.wait(2)
+                    return {"gpus": [{"index": 1}], "managed_gpus": [1]}
+
+                with mock.patch.object(imagehub, "_agent_plain_tokens",
+                                       return_value={"srv-a": "tok-a"}), \
+                        mock.patch.object(imagehub, "_agent_get_json",
+                                          side_effect=slow_get):
+                    thread = threading.Thread(
+                        target=imagehub._agent_poll_once, args=(old,))
+                    thread.start()
+                    self.assertTrue(started.wait(1))
+                    if action == "delete":
+                        r = self.c.delete("/api/servers/srv-a", headers=ADMIN)
+                    else:
+                        r = self._patch({"id": "srv-renamed"})
+                    self.assertEqual(r.status_code, 200, r.text)
+                    release.set()
+                    thread.join(2)
+                self.assertFalse(thread.is_alive())
+                self.assertEqual(imagehub._agent_status_get("srv-a"), {})
+                self.assertEqual(imagehub._agent_status_get("srv-renamed"), {})
+                self.assertEqual(imagehub._cluster_managed("srv-a"), [])
+                self.assertEqual(imagehub._cluster_managed("srv-renamed"), [])
+
+    def test_old_poll_cannot_republish_after_readd_same_identity(self):
+        old = _server("srv-a", "tok-a")
+        old["config_epoch"] = "ep-old"
+        current = copy.deepcopy(old)
+        current["config_epoch"] = "ep-new"
+        imagehub._settings["servers"] = [current]
+        response = {"gpus": [{"index": 1}], "managed_gpus": [1]}
+        with mock.patch.object(imagehub, "_agent_plain_tokens",
+                               return_value={"srv-a": "tok-a"}), \
+                mock.patch.object(imagehub, "_agent_get_json",
+                                  return_value=response):
+            imagehub._agent_poll_once(old)
+        self.assertEqual(imagehub._agent_status_get("srv-a"), {})
+        self.assertEqual(imagehub._cluster_managed("srv-a"), [])
+
+    def test_slow_poll_cannot_overwrite_newer_checked_status(self):
+        srv = imagehub._settings["servers"][0]
+        newer = self._status(srv, checked=time.time() + 1,
+                             gpus=[{"index": 0}])
+        self._put_status("srv-a", newer)
+        with mock.patch.object(imagehub, "_agent_plain_tokens",
+                               return_value={"srv-a": "tok-a"}), \
+                mock.patch.object(imagehub, "_agent_get_json",
+                                  return_value={"gpus": [{"index": 1}]}):
+            imagehub._agent_poll_once(srv)
+        status = imagehub._agent_status_get("srv-a")
+        self.assertEqual(status["checked"], newer["checked"])
+        self.assertEqual(status["gpus"], [{"index": 0}])
+
+    def test_disabled_poll_and_reenable_wait_for_new_report(self):
+        srv = imagehub._settings["servers"][0]
+        self._put_status("srv-a", self._status(srv))
+        r = self._patch({"enabled": False})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(imagehub._agent_status_get("srv-a"), {})
+        response = {"gpus": [{"index": 1}], "managed_gpus": [1]}
+        with mock.patch.object(imagehub, "_agent_plain_tokens",
+                               return_value={"srv-a": "tok-a"}), \
+                mock.patch.object(imagehub, "_agent_get_json",
+                                  return_value=response):
+            imagehub._agent_poll_once(imagehub._server_cfg_by_id("srv-a"))
+        self.assertEqual(imagehub._agent_status_get("srv-a"), {})
+        self.assertEqual(imagehub._cluster_managed("srv-a"), [])
+        self.assertEqual(imagehub._settings["servers"][0].get(
+            "gpus_cached") or [], [])
+        slots = imagehub._cluster_slot_view(
+            "srv-a", self._status(srv), [])
+        self.assertFalse(any(slot["state"] == "free" for slot in slots))
+        r = self._patch({"enabled": True})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(imagehub._server_managed_gpus(
+            imagehub._server_cfg_by_id("srv-a")), [])
+        self.assertEqual(imagehub._cluster_managed("srv-a"), [])
+        with mock.patch.object(imagehub, "_agent_plain_tokens",
+                               return_value={"srv-a": "tok-a"}), \
+                mock.patch.object(imagehub, "_agent_get_json",
+                                  return_value=response):
+            imagehub._agent_poll_once(imagehub._server_cfg_by_id("srv-a"))
+        self.assertEqual(imagehub._cluster_managed("srv-a"), [1])
+
+    def test_expired_online_status_does_not_fallback_to_cache(self):
+        srv = imagehub._settings["servers"][0]
+        srv["gpus_cached"] = [0]
+        srv["gpus_cached_at"] = time.time()
+        self._put_status("srv-a", self._status(srv, checked=0))
+        self.assertEqual(imagehub._server_managed_gpus(srv), [])
+
+    def test_parallel_poll_cycle_and_scaled_freshness(self):
+        self.assertTrue(hasattr(imagehub, "_agent_poll_batch"))
+        targets = [_server(f"srv-{i}", f"tok-{i}") for i in range(20)]
+        lock = threading.Lock()
+        active = [0, 0]
+        calls = []
+
+        def fake_poll(srv):
+            with lock:
+                active[0] += 1
+                active[1] = max(active[1], active[0])
+            time.sleep(0.03)
+            with lock:
+                calls.append(srv["id"])
+                active[0] -= 1
+
+        with mock.patch.object(imagehub, "_agent_poll_once",
+                               side_effect=fake_poll):
+            imagehub._agent_poll_batch(targets)
+        self.assertEqual(len(calls), len(targets))
+        self.assertGreater(active[1], 1)
+        self.assertLessEqual(active[1], 8)
+        imagehub._settings["servers"] = [
+            _server(f"srv-{i}", f"tok-{i}") for i in range(40)]
+        srv = imagehub._settings["servers"][0]
+        status = self._status(srv, checked=time.time() - 35)
+        self._put_status(srv["id"], status)
+        self.assertEqual(imagehub._agent_status_get(srv["id"])["gpus"],
+                         status["gpus"])
+
+    def test_identity_changes_clear_agent_status(self):
+        changes = (("address", {"address": "192.168.0.100"}),
+                   ("agent_port", {"agent_port": 5599}),
+                   ("id", {"id": "srv-renamed"}))
+        original = _server("srv-a", "tok-a")
+        for name, fields in changes:
+            with self.subTest(change=name):
+                imagehub._settings["servers"] = [copy.deepcopy(original)]
+                self._put_status("srv-a", self._status(original))
+                self._put_status("srv-renamed", self._status(original))
+                r = self._patch(dict(fields))
+                self.assertEqual(r.status_code, 200, r.text)
+                with imagehub._agent_status_lock:
+                    self.assertNotIn("srv-a", imagehub._agent_status)
+                    if name == "id":
+                        self.assertNotIn("srv-renamed", imagehub._agent_status)
+
+    def test_delete_clears_agent_status(self):
+        srv = imagehub._settings["servers"][0]
+        self._put_status("srv-a", self._status(srv))
+        r = self.c.delete("/api/servers/srv-a", headers=ADMIN)
+        self.assertEqual(r.status_code, 200, r.text)
+        with imagehub._agent_status_lock:
+            self.assertNotIn("srv-a", imagehub._agent_status)
+
+    def test_disabled_server_managed_gpus_empty_even_online(self):
+        srv = imagehub._settings["servers"][0]
+        srv["enabled"] = False
+        srv["gpus_cached"] = [0, 1]
+        srv["gpus_cached_at"] = time.time()
+        self._put_status("srv-a", self._status(srv))
+        self.assertEqual(imagehub._server_managed_gpus(srv), [])
+
+    def test_disable_only_does_not_reject_real_config(self):
+        srv = imagehub._settings["servers"][0]
+        srv["domains"] = {"OCR": {"enabled": True, "gpus": [0]}}
+        r = self._patch({"enabled": False})
+        self.assertEqual(r.status_code, 200, r.text)
+        saved = imagehub._server_cfg_by_id("srv-a")
+        self.assertFalse(saved["enabled"])
+        self.assertEqual(saved["domains"]["OCR"]["gpus"], [0])
+        self.assertEqual(saved["config_revision"], 0)
+
+    def test_disable_and_clear_legacy_gpus(self):
+        original = _server("srv-a", "tok-a")
+        for domain in ("OCR", "PADDLEOCR"):
+            with self.subTest(domain=domain):
+                srv = copy.deepcopy(original)
+                srv["domains"] = {domain: {"enabled": True, "gpus": [0]}}
+                imagehub._settings["servers"] = [srv]
+                r = self._patch({"enabled": False, "domains": {
+                    domain: {"gpus": []}}})
+                self.assertEqual(r.status_code, 200, r.text)
+                saved = imagehub._server_cfg_by_id("srv-a")
+                self.assertFalse(saved["enabled"])
+                self.assertEqual(saved["domains"][domain]["gpus"], [])
+                self.assertEqual(saved["config_revision"], 1)
+                payload = imagehub._cluster_config_payload(saved)
+                self.assertEqual(payload["domains"][domain]["gpus"], [])
+
+    def test_identity_change_allows_post_merge_clear(self):
+        original = _server("srv-a", "tok-a")
+        cases = (("legacy", {"gpus": [0]}, {"gpus": []}),
+                 ("models", {"models": {"engine": {
+                     "gpus": [0], "workers": 1}}}, {"models": {}}))
+        for domain in ("OCR", "PADDLEOCR"):
+            for name, old_config, clear in cases:
+                with self.subTest(domain=domain, case=name):
+                    srv = copy.deepcopy(original)
+                    srv["domains"] = {domain: dict(old_config)}
+                    imagehub._settings["servers"] = [srv]
+                    body = {"address": "192.168.0.100",
+                            "domains": {domain: clear}}
+                    r = self._patch(body)
+                    self.assertEqual(r.status_code, 200, r.text)
+                    saved = imagehub._server_cfg_by_id("srv-a")
+                    self.assertEqual(saved["config_revision"], 1)
+                    self.assertFalse(imagehub._cluster_domains_have_gpu_config(
+                        saved["domains"]))
+                    if name == "legacy":
+                        self.assertEqual(saved["domains"][domain]["gpus"], [])
+                    else:
+                        self.assertEqual(saved["domains"][domain]["models"], {})
+
+    def test_empty_configs_do_not_block_identity_change(self):
+        srv = imagehub._settings["servers"][0]
+        srv["domains"] = {
+            "OCR": {"gpus": []},
+            "PADDLEOCR": {"models": {}},
+            "IMG": {"models": {"qwen": {"gpus": [], "workers_map": {}}}},
+            "TTS": {"models": {}, "tts_gpu_workers": {"0": 0}},
+        }
+        r = self._patch({"address": "192.168.0.100"})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(imagehub._server_cfg_by_id("srv-a")["address"],
+                         "192.168.0.100")
+
+    def test_tts_disable_and_clear_models_and_workers(self):
+        srv = imagehub._settings["servers"][0]
+        srv["domains"] = {"TTS": {
+            "enabled": True, "managed": True,
+            "models": {"cosyvoice3": {"gpus": [0], "workers": 1,
+                                      "cards": 1, "concurrency": 1}},
+            "tts_gpu_workers": {"0": 1}}}
+        r = self._patch({"enabled": False, "domains": {"TTS": {
+            "models": {}, "tts_gpu_workers": {}}}})
+        self.assertEqual(r.status_code, 200, r.text)
+        saved = imagehub._server_cfg_by_id("srv-a")
+        self.assertFalse(saved["enabled"])
+        self.assertEqual(saved["domains"]["TTS"]["tts_gpu_workers"], {})
+        self.assertFalse(imagehub._cluster_domains_have_gpu_config(
+            saved["domains"]))

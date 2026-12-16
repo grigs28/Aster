@@ -1,5 +1,17 @@
 ImageHub
 
+2026-12-16  v0.39.81 标准 GPU 表模型启用与 Agent 身份防护（代码/安全/文档审查 Approved，待部署）：
+- 六域标准表按 Agent 实际 GPU 全量出列；reserved 可见但禁用，伪造输入不进入内存或保存。OCR=`mineru`、PADDLEOCR=`vl/v6` 首列启用为模型行独立 enabled，缺省 false；域 enabled、模型 enabled、worker=0 与 GPU 预配置分离。
+- 中心保存/GET 下发显式模型 enabled，兼容 0.39.80 旧存储缺省 false；非法布尔原子拒绝、重复保存幂等。失效/保留配置在整表保存时 fail-closed，避免编辑兄弟行静默删配。
+- Agent 状态绑定 address/agent_port/config_epoch 与轮询新鲜度；删除、改名、重建、禁用及慢旧响应均不得复用旧身份。轮询改为 8 路有界并行，时效覆盖实际轮询周期；禁用与显式清空不再管理锁死，TTS 中心/节点空表规则一致。
+- 主会话联合聚焦 270 passed、211 subtests；完整 pytest 939 passed、223 subtests、10 个既有失败（library_perf 2、tts_bff 2、tts_history 6），失败集合未增加。代码/安全/文档独立审查均 Approved；提交 push 与维护窗口部署尚待完成。本项仍不代表真实 OCR/PADDLEOCR 引擎已换卡。
+2026-12-16  v0.39.80 标准化 OCR/PADDLEOCR GPU 调度已部署 50/70/71：
+- 最终代码提交 `e5a3428`（此前安全 `aa003e5`）；取消特殊下拉，OCR=`mineru`、PADDLEOCR=`vl/v6` 均使用标准模型表，支持多卡、可编辑 workers/workers_map/cards/concurrency，不再固定单卡或固定为 1。
+- 70 可预配置且保持 enabled=false；71 已有 enabled 不变。旧 domains.gpus 仅用于预填，写 models 后删除；显式 models:{}、重复保存与 revision 语义均通过 RED→GREEN。
+- 三机 app.py SHA-256=`e2d4f3fb01aefb8c8e4ee2919402c9f61d2292d4439c150653cdde976e62238b`，index.html=`09d9b69ef2fc2c133e2ff4620996617066adb13fb76dc86c69c3f93e427d708b`；回滚备份为 `*.bak-20261216-0.39.79-before-e5a3428`。
+- 生产 71 revision=7：mineru/vl/v6 均配置现有 GPU0，OCR enabled=true、PADDLEOCR=false；70 revision=13：mineru/vl=[0,1]、v6=[1]，两域均 disabled。PATCH、GET servers 与各节点 `/api/cluster/config` 均验证通过，未改引擎或租约流程。
+- 维护窗口 drain/三次空闲/50→71→70/release 完成；公开 version=0.39.80、models=200，OCR/PADDLEOCR health=200、全域 active/queue/oldest=0、临时规则=0。
+- 完整 pytest 907 passed、179 subtests、10 个既有失败；代码/安全/文档审查均 Approved。实际节点引擎消费仍属后续接入，不以中心保存冒充真实换卡。
 2026-12-16  v0.39.80 标准化模型表与统一身份防护（已 Approved，待部署）：
 - 根据用户复核取消特殊下拉，返工为 MinerU、VL、v6 的标准模型/GPU 表；支持多卡服务器，不把中心保存冒充引擎已换卡。
 - 六域统一身份变化防护：identity_changed 包含 agent_port；身份变化时，持久化或传入的 gpus、非空 models、非空 tts_gpu_workers 均在所有域校验与旧 Agent 状态读取前 400，原对象不变；清洁服务器可正常修改身份。

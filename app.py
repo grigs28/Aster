@@ -65,7 +65,7 @@ except ImportError:
     # 中心 50 不部署节点 TTS 包；节点缺失该能力时停止路径必须失败关闭。
     safe_kill = None
 
-APP_VERSION = "0.39.80"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.39.81"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-15"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -6334,13 +6334,18 @@ def _server_managed_gpus(s):
     租约路径不使用缓存（见 _cluster_managed）。
     """
     sid = str((s or {}).get("id") or "")
+    if not (s or {}).get("enabled", True):
+        return []
     if sid == "local":
         try:
             actual = sorted(int(g) for g in _gpu_indices())
         except Exception:
             return []
     else:
-        st = _agent_status_get(sid)
+        raw = _agent_status_raw(sid)
+        st = _agent_status_get(sid, s)
+        if raw.get("online") and not st:
+            return []
         actual = _agent_gpu_indices(st)
         if (st or {}).get("online"):
             # Agent 在线：以实时结果为准，哪怕报告 0 张卡，也不能用旧缓存翻盘
@@ -6432,6 +6437,8 @@ def _clean_cluster_models(domain, raw, allowed_gpus):
 
 
 def _clean_cluster_tts_workers(raw, allowed_gpus):
+    if raw == {}:
+        return {}
     out = _clean_tts_gpu_workers(raw, allowed_gpus=allowed_gpus)
     for k, v in (raw or {}).items():
         try:
@@ -6463,6 +6470,9 @@ def _clean_cluster_ocr_models(domain, raw, allowed_gpus):
     for model, config in raw.items():
         if not isinstance(config, dict):
             raise HTTPException(400, f"{domain}.{model}: 配置需为对象")
+        enabled = config.get("enabled", False)
+        if not isinstance(enabled, bool):
+            raise HTTPException(400, f"{domain}.{model}: enabled 需为布尔值")
         raw_gpus = config.get("gpus")
         if not isinstance(raw_gpus, list) or not raw_gpus:
             raise HTTPException(400, f"{domain}.{model}: gpus 需为非空数组")
@@ -6503,7 +6513,7 @@ def _clean_cluster_ocr_models(domain, raw, allowed_gpus):
         except (TypeError, ValueError):
             cards = len(gpus) or 1
         cards = max(1, min(16, cards))
-        item = {"gpus": sorted(gpus), "workers": workers,
+        item = {"enabled": enabled, "gpus": sorted(gpus), "workers": workers,
                 "cards": cards, "concurrency": concurrency}
         if per:
             item["workers_map"] = {
@@ -6512,15 +6522,42 @@ def _clean_cluster_ocr_models(domain, raw, allowed_gpus):
     return out
 
 
+def _cluster_models_have_gpu_config(models):
+    if not isinstance(models, dict):
+        return bool(models)
+    for config in models.values():
+        if not isinstance(config, dict):
+            continue
+        if config.get("gpus"):
+            return True
+        workers_map = config.get("workers_map")
+        if isinstance(workers_map, dict):
+            for count in workers_map.values():
+                try:
+                    if int(count) > 0:
+                        return True
+                except (TypeError, ValueError):
+                    continue
+    return False
+
+
 def _cluster_domains_have_gpu_config(domains):
     if not isinstance(domains, dict):
         return False
     for domain, config in domains.items():
         if domain not in _DOMAINS or not isinstance(config, dict):
             continue
-        if ("gpus" in config or config.get("models")
-                or config.get("tts_gpu_workers")):
+        if config.get("gpus") or _cluster_models_have_gpu_config(
+                config.get("models") or {}):
             return True
+        workers = config.get("tts_gpu_workers")
+        if isinstance(workers, dict):
+            for count in workers.values():
+                try:
+                    if int(count) > 0:
+                        return True
+                except (TypeError, ValueError):
+                    continue
     return False
 
 
@@ -6540,10 +6577,16 @@ def _cluster_config_payload(s):
             if isinstance(v.get("retention_days"), int):
                 item["retention_days"] = v["retention_days"]
             if isinstance(v.get("models"), dict):
-                item["models"] = v["models"]
+                models = copy.deepcopy(v["models"])
+                for config in models.values():
+                    if isinstance(config, dict):
+                        config.setdefault("enabled", False)
+                item["models"] = models
             else:
                 gpus = v.get("gpus")
-                if (isinstance(gpus, list) and len(gpus) == 1
+                if isinstance(gpus, list) and not gpus:
+                    item["gpus"] = []
+                elif (isinstance(gpus, list) and len(gpus) == 1
                         and not isinstance(gpus[0], bool)
                         and isinstance(gpus[0], int) and gpus[0] >= 0):
                     item["gpus"] = [gpus[0]]
@@ -7196,20 +7239,28 @@ def api_server_patch(sid: str, req: dict, request: Request):
                 if g not in rg:
                     rg.append(g)
             new["reserved_gpus"] = sorted(rg)
-        # 身份变化或禁用后，旧 GPU 缓存必须在域配置校验前失效
+        # 身份变化使旧缓存失效；单纯禁用不视为身份变化
         identity_changed = (new.get("address") != s.get("address")
-                            or not new.get("enabled", True)
                             or new.get("id") != sid
                             or _agent_port(new) != _agent_port(s))
-        if identity_changed:
+        if identity_changed or not new.get("enabled", True):
             new.pop("gpus_cached", None)
             new.pop("gpus_cached_at", None)
             new.pop("managed_gpus_cached", None)
-        if identity_changed and (
-                _cluster_domains_have_gpu_config(new.get("domains"))
-                or _cluster_domains_have_gpu_config(req.get("domains"))):
-            raise HTTPException(
-                400, "服务器身份已变化，请先清空域 GPU/模型配置并等待节点重新上报")
+        if identity_changed:
+            merged = copy.deepcopy(new.get("domains") or {})
+            if isinstance(req.get("domains"), dict):
+                for k, v in req["domains"].items():
+                    if k not in _DOMAINS or not isinstance(v, dict):
+                        continue
+                    cur = dict(merged.get(k) or {})
+                    cur.update(v)
+                    if "models" in v:
+                        cur.pop("gpus", None)
+                    merged[k] = cur
+            if _cluster_domains_have_gpu_config(merged):
+                raise HTTPException(
+                    400, "服务器身份已变化，请先清空域 GPU/模型配置并等待节点重新上报")
         if isinstance(req.get("domains"), dict):
             d = dict(new.get("domains") or {})
             changed = False
@@ -7242,8 +7293,17 @@ def api_server_patch(sid: str, req: dict, request: Request):
                         changed = True
                 if k in ("OCR", "PADDLEOCR"):
                     if "gpus" in v:
-                        cleaned = _clean_cluster_domain_gpus(
-                            k, v.get("gpus"), _server_managed_gpus(new))
+                        raw_gpus = v.get("gpus")
+                        if (isinstance(raw_gpus, list) and not raw_gpus
+                                and "models" not in v
+                                and _cluster_models_have_gpu_config(
+                                    cur.get("models"))):
+                            raise HTTPException(
+                                400, "models 仍有 GPU 绑定，请同时提供 models:{}")
+                        cleaned = ([] if isinstance(raw_gpus, list)
+                                   and not raw_gpus else
+                                   _clean_cluster_domain_gpus(
+                                       k, raw_gpus, _server_managed_gpus(new)))
                         if cur.get("gpus") != cleaned:
                             cur["gpus"] = cleaned
                             changed = True
@@ -7276,7 +7336,7 @@ def api_server_patch(sid: str, req: dict, request: Request):
                     d[k] = cur
                     continue
                 if k in _CLUSTER_MODEL_DOMAINS:
-                    mg = _server_managed_gpus(s)
+                    mg = _server_managed_gpus(new)
                     if "managed" in v:
                         bv = bool(v.get("managed"))
                         if cur.get("managed") != bv:
@@ -7284,9 +7344,6 @@ def api_server_patch(sid: str, req: dict, request: Request):
                             changed = True
                     if "models" in v:
                         raw_models = v.get("models") or {}
-                        if k == "TTS" and not raw_models:
-                            raise HTTPException(
-                                400, "TTS 暂不支持整域清空；如需停用请关闭 enabled")
                         cleaned = _clean_cluster_models(k, raw_models, mg)
                         if cur.get("models") != cleaned:
                             cur["models"] = cleaned
@@ -7297,11 +7354,16 @@ def api_server_patch(sid: str, req: dict, request: Request):
                         if k == "TTS":
                             tw = v.get("tts_gpu_workers")
                             if isinstance(tw, dict):
+                                if (not tw and _cluster_models_have_gpu_config(
+                                        cleaned)):
+                                    raise HTTPException(
+                                        400, "TTS 有模型 GPU 绑定时不能清空 tts_gpu_workers")
                                 twc = _clean_cluster_tts_workers(tw, mg)
                                 if cur.get("tts_gpu_workers") != twc:
                                     cur["tts_gpu_workers"] = twc
                                     changed = True
-                            elif not cur.get("tts_gpu_workers") and cur["models"]:
+                            elif (not cur.get("tts_gpu_workers")
+                                    and _cluster_models_have_gpu_config(cur["models"])):
                                 raise HTTPException(
                                     400, "TTS 需同时提供 tts_gpu_workers")
                     if "timeout_s" in v:
@@ -7347,6 +7409,10 @@ def api_server_patch(sid: str, req: dict, request: Request):
         with _SETTINGS_LOCK:
             lst[idx] = new
             _save_servers(lst)
+            if identity_changed or not new.get("enabled", True):
+                with _agent_status_lock:
+                    _agent_status.pop(sid, None)
+                    _agent_status.pop(str(new.get("id") or sid), None)
         _audit((request.session.get("user") or {}).get("username", "admin"),
                "server.config", {"sid": sid,
                                  "revision": new.get("config_revision")})
@@ -7362,6 +7428,8 @@ def api_server_del(sid: str, request: Request):
     with _SETTINGS_LOCK:
         lst = [s for s in _servers_cfg() if (s or {}).get("id") != sid]
         _save_servers(lst)
+        with _agent_status_lock:
+            _agent_status.pop(sid, None)
     return {"ok": True}
 
 
@@ -7434,8 +7502,10 @@ def _cluster_managed(server_id):
                 continue
         return [g for g in actual if g not in reserved]
     try:
-        actual = _agent_gpu_indices(_agent_status_get(sid))
         s = _server_cfg_by_id(sid)
+        if not s or not s.get("enabled", True):
+            return []
+        actual = _agent_gpu_indices(_agent_status_get(sid, s))
         reserved = set()
         for g in ((s or {}).get("reserved_gpus") or []):
             try:
@@ -7680,6 +7750,12 @@ def _cluster_slot_view(server_id, agent_status, leases):
     live_set = set(live)
 
     srv = None if sid == "local" else _server_cfg_by_id(sid)
+    disabled = sid != "local" and (not srv or not srv.get("enabled", True))
+    if disabled:
+        online = False
+        has_status = False
+        live = []
+        live_set = set()
     if sid == "local":
         reserved_raw = _settings.get("reserved_gpus") or []
         cached_raw = []
@@ -7690,6 +7766,8 @@ def _cluster_slot_view(server_id, agent_status, leases):
         if isinstance(mgc, list):
             cached_raw.extend(mgc)
     reserved = set(_cluster_gpu_int_list(reserved_raw))
+    if disabled:
+        cached_raw = []
 
     rel_leases = []
     for l in (leases or []):
@@ -9201,6 +9279,61 @@ def _agent_get_json(url, tok, timeout=3):
         return json.loads(r.read().decode("utf-8"))
 
 
+def _agent_config_identity_matches(server, res):
+    return (str((server or {}).get("address") or "")
+            == str((res or {}).get("address") or "")
+            and _agent_port(server) == int((res or {}).get("agent_port") or 0)
+            and _server_config_epoch(server)
+            == str((res or {}).get("config_epoch") or ""))
+
+
+def _agent_publish_status(s, res):
+    """在统一锁顺序下发布仍属于当前服务器身份的最新状态。"""
+    sid = str((s or {}).get("id") or "")
+    with _SETTINGS_LOCK:
+        current = (_agent_local_cfg() if sid == "local"
+                   else _server_cfg_by_id(sid))
+        if (not current or not current.get("enabled", True)
+                or not _agent_config_identity_matches(current, res)):
+            return False, {}
+        with _agent_status_lock:
+            prev = _agent_status.get(sid) or {}
+            try:
+                newer = (str(prev.get("config_epoch") or "")
+                         == str(res.get("config_epoch") or "")
+                         and float(prev.get("checked") or 0)
+                         > float(res.get("checked") or 0))
+            except (TypeError, ValueError):
+                newer = False
+            if newer:
+                return False, prev
+            _agent_status[sid] = res
+        if sid and sid != "local" and res.get("online"):
+            try:
+                actual = _agent_gpu_indices(res)
+                dirty = False
+                if (res.get("managed_gpus")
+                        and current.get("managed_gpus_cached")
+                        != res["managed_gpus"]):
+                    current["managed_gpus_cached"] = res["managed_gpus"]
+                    dirty = True
+                if current.get("gpus_cached") != actual:
+                    current["gpus_cached"] = actual
+                    dirty = True
+                try:
+                    old_ts = float(current.get("gpus_cached_at") or 0)
+                except (TypeError, ValueError):
+                    old_ts = 0.0
+                if time.time() - old_ts > 300:
+                    current["gpus_cached_at"] = time.time()
+                    dirty = True
+                if dirty:
+                    _save_settings()
+            except Exception:
+                pass
+        return True, prev
+
+
 def _agent_poll_once(s):
     """探测一台服务器的 Agent，返回归一化状态（不抛异常）。"""
     sid = str((s or {}).get("id") or "")
@@ -9208,6 +9341,8 @@ def _agent_poll_once(s):
     port = _agent_port(s)
     tok = str(_agent_plain_tokens().get(sid) or "")
     res = {"id": sid, "online": False, "checked": time.time(),
+           "address": str((s or {}).get("address") or ""),
+           "agent_port": port, "config_epoch": _server_config_epoch(s),
            "url": f"http://{host}:{port}" if host else "",
            "error": "", "gpus": [], "managed_gpus": [],
            "resident": {}, "loading": [], "services": {}, "version": ""}
@@ -9260,36 +9395,8 @@ def _agent_poll_once(s):
                 res["error"] = f"Agent 返回 HTTP {e.code}"
         except Exception as e:
             res["error"] = f"连接失败：{e}"
-    with _agent_status_lock:
-        prev = _agent_status.get(sid) or {}
-        _agent_status[sid] = res
-    if sid and sid != "local" and res["online"]:
-        try:
-            actual = _agent_gpu_indices(res)
-            with _SETTINGS_LOCK:
-                srv = _server_cfg_by_id(sid)
-                dirty = False
-                if srv is not None:
-                    if (res["managed_gpus"]
-                            and srv.get("managed_gpus_cached") != res["managed_gpus"]):
-                        srv["managed_gpus_cached"] = res["managed_gpus"]
-                        dirty = True
-                    if srv.get("gpus_cached") != actual:
-                        srv["gpus_cached"] = actual
-                        dirty = True
-                    try:
-                        old_ts = float(srv.get("gpus_cached_at") or 0)
-                    except (TypeError, ValueError):
-                        old_ts = 0.0
-                    # 每 5 分钟落一次时间戳，避免每 5s 轮询都写盘
-                    if time.time() - old_ts > 300:
-                        srv["gpus_cached_at"] = time.time()
-                        dirty = True
-                if dirty:
-                    _save_settings()
-        except Exception:
-            pass
-    if (not prev or prev.get("online") != res["online"]
+    published, prev = _agent_publish_status(s, res)
+    if published and (not prev or prev.get("online") != res["online"]
             or (res.get("error") and res["error"] != prev.get("error"))):
         if res["online"]:
             logger.info(f"Agent {sid} 在线 {res['url']}")
@@ -9298,10 +9405,46 @@ def _agent_poll_once(s):
     return res
 
 
-def _agent_status_get(sid):
+def _agent_status_fresh_window_s():
+    count = len(_servers_cfg()) + 1
+    waves = max(1, (count + 7) // 8)
+    return max(30.0, 2 * waves * 4 + 10.0)
+
+
+def _agent_status_matches_server(st, server):
+    if (not isinstance(st, dict) or not isinstance(server, dict)
+            or not server.get("enabled", True)):
+        return False
+    try:
+        checked = float(st.get("checked") or 0)
+        port = int(st.get("agent_port") or 0)
+    except (TypeError, ValueError):
+        return False
+    now = time.time()
+    if (not checked or checked > now + 5
+            or now - checked > _agent_status_fresh_window_s()):
+        return False
+    return (str(st.get("address") or "")
+            == str(server.get("address") or "")
+            and port == _agent_port(server)
+            and str(st.get("config_epoch") or "")
+            == _server_config_epoch(server))
+
+
+def _agent_status_raw(sid):
     with _agent_status_lock:
         st = _agent_status.get(str(sid))
         return dict(st) if st else {}
+
+
+def _agent_status_get(sid, server=None):
+    st = _agent_status_raw(sid)
+    if server is None:
+        server = (_agent_local_cfg() if str(sid) == "local"
+                  else _server_cfg_by_id(sid))
+    if server is None or not _agent_status_matches_server(st, server):
+        return {}
+    return st
 
 
 def _agent_local_cfg():
@@ -9313,13 +9456,20 @@ def _agent_local_cfg():
             "agent_port": _AGENT_DEFAULT_PORT}
 
 
+def _agent_poll_batch(targets):
+    from concurrent.futures import ThreadPoolExecutor
+    targets = [s for s in targets if isinstance(s, dict)]
+    if not targets:
+        return []
+    with ThreadPoolExecutor(max_workers=min(8, len(targets))) as pool:
+        return list(pool.map(_agent_poll_once, targets))
+
+
 def _agent_poll_loop(interval=5.0):
     while True:
         try:
             targets = list(_servers_cfg()) + [_agent_local_cfg()]
-            for s in targets:
-                if isinstance(s, dict):
-                    _agent_poll_once(s)
+            _agent_poll_batch(targets)
         except Exception:
             pass
         time.sleep(interval)
@@ -12116,7 +12266,10 @@ def _cluster_cfg_validate(domains):
                 tw = v.get("tts_gpu_workers")
                 if not isinstance(tw, dict):
                     raise ValueError("TTS: 缺少 tts_gpu_workers")
-                tw = _clean_tts_gpu_workers(tw, allowed_gpus=allowed)
+                if not tw and _cluster_models_have_gpu_config(clean):
+                    raise ValueError("TTS 有模型 GPU 绑定时不能清空 tts_gpu_workers")
+                tw = ({} if not tw else
+                      _clean_tts_gpu_workers(tw, allowed_gpus=allowed))
                 out[k] = {"enabled": bool(v.get("enabled", True)),
                           "models": clean, "tts_gpu_workers": tw,
                           "fallback": fb}

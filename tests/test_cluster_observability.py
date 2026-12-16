@@ -100,12 +100,18 @@ class _TempDBTestCase(unittest.TestCase):
         imagehub._settings["servers"] = list(servers)
 
     def _agent(self, sid, online=True, gpus=(), **extra):
+        srv = (imagehub._agent_local_cfg() if str(sid) == "local"
+               else imagehub._server_cfg_by_id(sid))
         st = {
             "online": bool(online),
             "gpus": [{"index": int(g)} for g in gpus],
             "managed_gpus": [int(g) for g in gpus],
             "checked": time.time(),
         }
+        if srv:
+            st.update({"address": str(srv.get("address") or ""),
+                       "agent_port": imagehub._agent_port(srv),
+                       "config_epoch": imagehub._server_config_epoch(srv)})
         st.update(extra)
         with imagehub._agent_status_lock:
             imagehub._agent_status[str(sid)] = st
@@ -587,13 +593,7 @@ class ClusterObservabilityTests(_TempDBTestCase):
             [{"index": -3}, {"index": 1}, {"index": -1}]), [1])
         self._set_servers(self._server(
             "srv-neg", gpus_cached=[-5, 0], reserved_gpus=[-6, 2]))
-        with imagehub._agent_status_lock:
-            imagehub._agent_status["srv-neg"] = {
-                "online": True,
-                "gpus": [{"index": -1}, {"index": 0},
-                         {"index": -2}, {"index": 2}],
-                "checked": time.time(),
-            }
+        self._agent("srv-neg", gpus=(-1, 0, -2, 2))
         self._lease("lease-neg", "srv-neg", "IMG", [-3, 1],
                     expires_at=time.time() + 600)
         imagehub._cluster_waiters.append({
