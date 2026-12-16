@@ -5,6 +5,8 @@
 
 ![version](https://img.shields.io/badge/version-0.39.82-blue)
 
+> 2026-12-17：**0.39.83 多服务器模型级放置实施中（未部署）**：任务 1–6 已审查通过，任务 7 复审中；实测证据、提交与待办见 `docs/superpowers/plans/2026-12-17-multi-server-placement.md`。
+
 > 2026-12-16：0.39.82 独立单卡/多卡租约组已部署 50/70/71。同域允许多个不可变组：单卡逐组申请/释放，多卡仅同机整组原子申请/释放，不再自动扩容或部分退租；现有客户端缺省使用 `default` 组。详见 `docs/superpowers/specs/2026-12-16-independent-lease-groups-design.md`。
 >
 > 2026-12-17：**0.39.83 多服务器模型级放置：用户已确认设计，实施中、未部署**。目标为删除 `domain_targets` 现行机制与受管域固定节点/`DOMAIN_URL` 回退；同域多机按 `(server_id, domain, model)` 自动候选与动态分流，中心等待、预分配不可变租约组并由节点 adopt；OCR/PADDLEOCR 纳入中心命名空间 `/ocr/mineru/*`、`/paddleocr/*` 与统一对象/权限。0.39.82 不可变租约组规则继续有效。详见 `docs/superpowers/specs/2026-12-17-multi-server-placement-design.md`、外部契约 `docs/OCR-PADDLEOCR中心多机接入改造要求-2026-12-17.md` 与机器路由契约 `docs/contracts/ocr-paddleocr-routes.json`。生产 0.39.82 仍是旧静态路由/直连现状，0.39.83 未部署前不得宣称多机放置或 OCR/PA 中心入口已上线。

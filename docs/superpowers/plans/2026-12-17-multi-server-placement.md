@@ -35,10 +35,13 @@
 
 **Files:** `README.md`、`docs/INDEX.md`、`docs/调度模型总览-2026-12-11.md`、`docs/两级调度设计-2026-12-11.md`、`docs/GPU卡池多机调度方案-2026-12-14.md`、相关 OCR/PA 现行文档、已批准 spec 与外部契约；创建 `docs/contracts/ocr-paddleocr-routes.json` 与 `tests/test_ocr_route_contract.py`。
 
-- [ ] 删除当前目标中的 domain_targets、固定70/71、中心无模型知识和 OCR/PA 直连排除；历史记录明确标旧。
-- [ ] 保留 0.39.82 不可变组规则并纠正其实施/部署状态；新增多机设计/外部契约链接。
-- [ ] JSON 逐条登记 MinerU/PA 的 method/path/domain/model/kind/target_port/auth/object_kind，覆盖 work/read/aggregate/static/health/delete。
-- [ ] 写测试验证 JSON 可解析及字段/路径/model 映射完整；app 实际路由逐条对齐测试在 Task 10 扩展，Task 1 不保留红测试。独立文档审查后提交。
+- [x] 删除当前目标中的 domain_targets、固定70/71、中心无模型知识和 OCR/PA 直连排除；历史记录明确标旧。
+- [x] 保留 0.39.82 不可变组规则并纠正其实施/部署状态；新增多机设计/外部契约链接。
+- [x] JSON 逐条登记 MinerU/PA 的 method/path/domain/model/kind/target_port/auth/object_kind，覆盖 work/read/aggregate/static/health/delete。
+- [x] 写测试验证 JSON 可解析及字段/路径/model 映射完整；app 实际路由逐条对齐测试在 Task 10 扩展，Task 1 不保留红测试。独立文档审查后提交。
+
+**实测证据：** 提交 `1e37d92..a970918`（`8009c06`、`72900d8`、`506b835`、`a970918`）；主会话复测 11 passed；独立审查 Spec ✅ / Task quality Approved（round2，0 open）。遗留：MinerU `DELETE /api/task/{id}` 仅在 `pending_external_contract`，非可执行；app 路由逐条对齐留 Task 10。
+
 
 ### Task 2: 统一模型 enabled 与有效不可变组形状
 
@@ -46,10 +49,13 @@
 
 **Interfaces:** `placement.effective_models(server, domain) -> list[dict]`；`placement.group_candidates(server, domain, model, free_gpus) -> list[dict]`，每组含稳定 group_id、gpus、workers、cards、mem、capacity。
 
-- [ ] RED：IMG model_enabled、OCR/PA 行 enabled、TTS/ASR 旧行迁移；域/模型禁用、worker=0、未配置不自动启用。
-- [ ] RED：cards=1 每卡独立组；cards=N 从同机可用配置选 N 卡；cards 不等于服务器 GPU 数；缺 N 卡无半组。
-- [ ] RED：相同成员卡生成稳定 group_id，不同域/模型/卡集不冲突；workers_map/capacity 不被压成固定 1。
-- [ ] 实现标准保存/下发/UI 与纯形状函数，保留旧配置兼容；运行相关聚焦并独立审查后提交。
+- [x] RED：IMG model_enabled、OCR/PA 行 enabled、TTS/ASR 旧行迁移；域/模型禁用、worker=0、未配置不自动启用。
+- [x] RED：cards=1 每卡独立组；cards=N 从同机可用配置选 N 卡；cards 不等于服务器 GPU 数；缺 N 卡无半组。
+- [x] RED：相同成员卡生成稳定 group_id，不同域/模型/卡集不冲突；workers_map/capacity 不被压成固定 1。
+- [x] 实现标准保存/下发/UI 与纯形状函数，保留旧配置兼容；运行相关聚焦并独立审查后提交。
+
+**实测证据：** 提交 `a970918..aa575ad`（`f0f4b59`、`8ec174a`、`aa575ad`）；主会话复测 287 passed、134 subtests；独立审查 Spec ✅ / Approved（round2，0 open）。
+
 
 ### Task 3: 模型级心跳、候选过滤与动态打分
 
@@ -57,10 +63,13 @@
 
 **Interfaces:** `placement.rank_candidates(candidates, now) -> list[dict]`；心跳 models 元素使用设计 §12.4 字段。
 
-- [ ] RED：5 秒节拍、15 秒失效、未来 5 秒容差、缺字段/非法不伪造 0；冷节点显式 available=true、active/queue=0 可候选。
-- [ ] RED：服务器/域/模型启用、drain、Agent/token、reserved、adopt 能力、输入数据位置过滤。
-- [ ] RED：等待压力、容量、最老等待、热卡仅平局；A 热 B 冷有容量时持续请求可激活 B；无固定主机/比例分支。
-- [ ] 实现并保留域级心跳兼容；未接模型心跳的域不得标记多机就绪。审查后提交。
+- [x] RED：5 秒节拍、15 秒失效、未来 5 秒容差、缺字段/非法不伪造 0；冷节点显式 available=true、active/queue=0 可候选。
+- [x] RED：服务器/域/模型启用、drain、Agent/token、reserved、adopt 能力、输入数据位置过滤。
+- [x] RED：等待压力、容量、最老等待、热卡仅平局；A 热 B 冷有容量时持续请求可激活 B；无固定主机/比例分支。
+- [x] 实现并保留域级心跳兼容；未接模型心跳的域不得标记多机就绪。审查后提交。
+
+**实测证据：** 提交 `aa575ad..ea6f443`（`d9c4336`、`ea6f443`）；主会话复测 337 passed、393 subtests；独立审查 Spec ✅ / Approved（round1，0 open）。延期次要项：合成 2:1/ID 排序测试可再补真实多候选 P2C 分布；极深 JSON 解析阶段 RecursionError 属既有端点边界。
+
 
 ### Task 4: 全局对象注册、定位与权限
 
@@ -68,11 +77,14 @@
 
 **Interfaces:** `POST /api/cluster/objects/register`、`POST /api/cluster/objects/report`；中心生成 `obj_<uuid>`，保存 `(server,domain,kind,local_id)` 与全局 ID 映射。
 
-- [ ] RED：不同节点同 local_id 不冲突；同节点重复注册幂等；全局 ID 冲突 409。
-- [ ] RED：register 返回全局 ID/命名空间 URL；report 使用全局 ID，不依赖长期 placement。
-- [ ] RED：两个普通用户+管理员，owner 隔离、错节点 404、越权不可读删；旧无 owner 仅管理员。
-- [ ] RED：上传/任务/voice_id 位置约束、聚合列表排序分页、同名旧文件 fail-closed。
-- [ ] 实现临时 SQLite/openGauss 兼容迁移和路由，不写生产库；审查后提交。
+- [x] RED：不同节点同 local_id 不冲突；同节点重复注册幂等；全局 ID 冲突 409。
+- [x] RED：register 返回全局 ID/命名空间 URL；report 使用全局 ID，不依赖长期 placement。
+- [x] RED：两个普通用户+管理员，owner 隔离、错节点 404、越权不可读删；旧无 owner 仅管理员。
+- [x] RED：上传/任务/voice_id 位置约束、聚合列表排序分页、同名旧文件 fail-closed。
+- [x] 实现临时 SQLite/openGauss 兼容迁移和路由，不写生产库；审查后提交。
+
+**实测证据：** 提交 `ea6f443..be3c7d5`（`79113d7`、`102e14d`、`be3c7d5`），安全回补 `77f4895`（主会话复测 29 passed、102 subtests，Approved）；主会话复测 227 passed、360 subtests，另有 Task 10 归属的接口矩阵 1 项失败（新增 8 条对象路由未登记）；独立审查 Spec ✅ / Approved（round2，0 open）。延期次要项：openGauss/SQLite 真实跨进程竞争仅保留披露，单 worker + 写锁当前可接受；query 全层拒绝 `//` 偏严格 fail-closed。
+
 
 ### Task 5: 有界请求暂存与流式转发
 
@@ -80,10 +92,13 @@
 
 **Interfaces:** 可重放 ASGI receive + 文件型请求体；`SpoolBudget` 记录内存/磁盘/域配额；身份签名在实际发送前调用。
 
-- [ ] RED：1 MiB 阈值、64 MiB+1=413、实际字节而非 Content-Length、全局/域配额 429、磁盘故障 503。
-- [ ] RED：multipart 内容/文件名/编码路径一致；超时、取消、异常 finally 清理；本地 call_next 可重放。
-- [ ] RED：响应不新增完整 `r.read()`；等待期间不生成 nonce，发送前才签名，每次允许重试重签。
-- [ ] 实现并记录 Agent 尚未流式化的边界；不得宣称全链路有界。审查后提交。
+- [x] RED：1 MiB 阈值、64 MiB+1=413、实际字节而非 Content-Length、全局/域配额 429、磁盘故障 503。
+- [x] RED：multipart 内容/文件名/编码路径一致；超时、取消、异常 finally 清理；本地 call_next 可重放。
+- [x] RED：响应不新增完整 `r.read()`；等待期间不生成 nonce，发送前才签名，每次允许重试重签。
+- [x] 实现并记录 Agent 尚未流式化的边界；不得宣称全链路有界。审查后提交。
+
+**实测证据：** 提交 `be3c7d5..8fdab3c`（`4fca9f3`、`ad9320f`、`8fdab3c`），安全回补 `ca4011d`、`85f8493`、`3f46386`、`bdcbb76`；主会话最终复测 310 passed、234 subtests（`bdcbb76`），另有同一 Task 10 矩阵失败；独立审查 Spec ✅ / Approved（round2，安全回补全部 ADDRESSED/Approved）。延期次要项：生产 nginx→uvicorn 可信 client IP 链需在部署验收确认，否则匿名桶折叠为更严格单桶；本地小响应名额早释、内部测试 inc 旁路/状态字段属非阻断。
+
 
 ### Task 6: 放置运行时、独立等待与 adopt API
 
@@ -91,21 +106,27 @@
 
 **Interfaces:** `PlacementManager.place(...) -> placement`；`POST /api/cluster/lease/adopt` 按外部契约；状态 `CENTER_PLACEMENT_WAITING→CENTER_DISPATCHING→DOMAIN_OWNED`。
 
-- [ ] RED：无候选中心有界等待、超时 504、配额 429、取消清理；释放后 FCFS+公平唤醒，不复用租约 waiter。
-- [ ] RED：create/reuse 不可变组、随机 placement、adopt 幂等、形状/owner/节点校验；过期 410，renew/release epoch 409。
-- [ ] RED：新组未 adopt 可撤销；复用组/已 adopt/状态不明绝不按请求释放。
-- [ ] RED：仅带 `error=not_admitted,executed=false,placement_id` 的 400/429/503 可换候选或重新等待；其它失败不重放。
-- [ ] 实现独立异步等待、放置记录和 API，保持 unknown/drain/reserved/epoch/TTS 安全回归。审查后提交。
+- [x] RED：无候选中心有界等待、超时 504、配额 429、取消清理；释放后 FCFS+公平唤醒，不复用租约 waiter。
+- [x] RED：create/reuse 不可变组、随机 placement、adopt 幂等、形状/owner/节点校验；过期 410，renew/release epoch 409。
+- [x] RED：新组未 adopt 可撤销；复用组/已 adopt/状态不明绝不按请求释放。
+- [x] RED：仅带 `error=not_admitted,executed=false,placement_id` 的 400/429/503 可换候选或重新等待；其它失败不重放。
+- [x] 实现独立异步等待、放置记录和 API，保持 unknown/drain/reserved/epoch/TTS 安全回归。审查后提交。
+
+**实测证据：** 提交 `8fdab3c..f44c9b3`（`8d42114`、`d80d1c5`、`7d9fc47`、`9060b45`、`9d4475b`、`5f2380e`、`f44c9b3`），另 `7eb45ac` 修正 `test_placement_runtime.py` 条件等待上限 5s；主会话复测 459 passed、436 subtests + 矩阵同一 9 路由失败，runtime 70 passed、35 subtests；独立审查 Spec ✅ / Approved（final security wave，无开放 Critical/Important）。延期次要项：运行时 tombstone 队列参数默认 64/2s；公开同步 API flush 失败不立即 503 但 pending 保留且同 key 409；高流量配额/保留期可调；openGauss 真实联测留部署；request/attempt 索引为内存态（1h/4096 保留上限），ensure 故障个别路径 500 而非 503，adopt/对象注册跨锁 DB 写为原子性取舍。
+
 
 ### Task 7: TTS 节点 adopt 与多组生命周期
 
-**Files:** `app.py`、TTS 租约/网关相关 Aster 测试。
+**Files:** `app.py`、Aster 自有 `tts_multi/gateway.py`（如确需）、TTS 租约/网关相关测试。
 
 - [ ] RED：携带 placement 时只 adopt，不 acquire(default)；旧节点无能力不被中心选中。
 - [ ] RED：按 lease_id/group_id 管理并发引用，禁止单全局 `_TTS_LEASE` 串组；同组重授予保留 users。
 - [ ] RED：迟到 grant、短超时、同 token unblock、release 重试不回归；不按请求 release 组。
 - [ ] RED：voice_id 位置、worker/actual_gpus/模型心跳；组空闲+卸载核验后整组释放。
 - [ ] 最小实现并跑 TTS 全套聚焦，独立安全审查后提交。
+
+**状态：** 实现与一轮修复已提交（`b09f64d`、`5fde9e5`），复审中；实现阶段主会话复测 616 passed、436 subtests，失败为既有 8 项 + Task 10 矩阵 1 项（`7eb45ac`）；任务未勾选。
+
 
 ### Task 8: IMG/VID 节点 adopt 与结果回源
 

@@ -1,5 +1,10 @@
 ImageHub
 
+2026-12-17  v0.39.83 多服务器模型级放置（任务 1–6 已审查通过，任务 7 复审中，未部署）：
+- 已实现（分支 `feat/gpu-pool-p1`，未推送/未部署）：`placement.py` 统一模型 enabled 与有效不可变组形状；模型级心跳、候选过滤与动态打分；`cluster_objects.py` 全局对象注册、定位与 owner 权限；`forward_spool.py` 有界请求暂存与流式转发；`placement_runtime.py` 中心放置运行时、独立等待与 adopt API；TTS 节点 adopt 与多组生命周期（含一轮安全修复，涉及 `app.py` 与 `tts_multi/gateway.py`，任务 7 复审中）。
+- 测试证据：任务 1–6 经逐任务独立审查通过（Spec ✅/Approved，无开放 Critical/Important）；主会话最终复测 459 passed、436 subtests + runtime 70 passed、35 subtests，失败为 Task 10 归属的接口矩阵 1 项（9 条新增路由未登记）及既有 8 项（tts_bff 2、tts_history 6）。任务 7 一轮修复后主会话复测 616 passed、436 subtests，失败为既有 8 项 + 同一矩阵 1 项，无新增。
+- 尚未部署：未 push、未部署生产，生产仍为 0.39.82 旧静态路由/直连现状；业务路由尚未切换，中心仍按 `domain_targets` 转发。
+- 已知待办：接口矩阵有 9 条新路由（Task 4 对象路由 8 条 + Task 6 adopt 1 条）待 Task 10 登记；openGauss 上的新表和 SQL 未真实联测；生产 nginx 到 uvicorn 的可信代理 IP 链待验收；外部 MinerU、PADDLEOCR、Agent 未接入。
 2026-12-16  v0.39.82 独立单卡/多卡租约组已部署 50/70/71：
 - 同域支持多个以 `(server_id,domain,group_id)` 标识的不可变租约组；单卡逐组申请/续期/释放，多卡仅同机整组原子申请/续期/释放，不跨机、不自动扩容、不缩容、不部分退租。
 - `group_id` 持久化并在重启恢复，旧行/缺省调用为 `default`；同组仅 gpus/workers/mem 完全相同幂等复用，形状变化原子 400。不同组独立等待，不再求并集。
