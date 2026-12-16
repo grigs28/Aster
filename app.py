@@ -16,6 +16,7 @@ ImageHub BFF：直连 diffusers 图像服务（不再经过 ComfyUI）
 """
 import base64
 import asyncio
+import anyio
 import collections
 import copy
 import contextlib
@@ -1144,6 +1145,12 @@ _FORWARD_RESPONSE_CHUNK_SIZE = _forward_env_int(
     "IMAGEHUB_FORWARD_RESPONSE_CHUNK_SIZE",
     forward_spool.DEFAULT_CHUNK_SIZE, minimum=1)
 _FORWARD_WORKER_SKIPPED = object()
+_FORWARD_AUTH_BODY_MAX = 1 * forward_spool.MIB
+_FORWARD_HOP_BY_HOP = frozenset({
+    "connection", "keep-alive", "proxy-authenticate",
+    "proxy-authorization", "proxy-connection", "te", "trailer",
+    "transfer-encoding", "upgrade",
+})
 
 
 def _forward_active_count():
@@ -1307,7 +1314,7 @@ def _forward_header(request, name, default=""):
     if headers is None:
         return default
     try:
-        val = headers.get(name, default)
+        val = headers.get(name)
     except Exception:
         val = None
     if val is not None:
@@ -1320,6 +1327,17 @@ def _forward_header(request, name, default=""):
     except Exception:
         pass
     return default
+
+
+def _forward_declared_content_length(request):
+    raw = _forward_header(request, "content-length", "")
+    if raw is None or raw == "":
+        return None
+    try:
+        n = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    return n if n >= 0 else None
 
 
 def _forward_session_user(request):
@@ -1633,8 +1651,22 @@ def _forward_extract_json_string_stream(spool, field="apikey"):
 def _forward_spool_apikey(spool):
     try:
         return _forward_extract_json_string_stream(spool, "apikey")
+    except forward_spool.SpoolError:
+        raise
     except Exception:
         return ""
+
+
+def _forward_spool_error_response(exc):
+    status = int(getattr(exc, "status_code", 503) or 503)
+    payload = {"error": getattr(exc, "error", "spool_error")}
+    reason = getattr(exc, "reason", None)
+    if reason:
+        payload["reason"] = reason
+    limit = getattr(exc, "limit", None)
+    if limit is not None:
+        payload["limit"] = limit
+    return JSONResponse(payload, status_code=status)
 
 
 _NODE_ALLOW_EXACT = ("/api/status", "/api/models", "/api/queue", "/api/gpu",
@@ -1658,6 +1690,11 @@ def _node_allowed(path):
 # 才把身份写入 request.scope["forwarded_user"]（仅本请求有效，不写 session）。
 FORWARD_USER_HEADER = "X-Imagehub-User"
 FORWARD_SIG_HEADER = "X-Imagehub-User-Signature"
+_FORWARD_REQUEST_DROP = frozenset({
+    "host", "content-length", "x-agent-token", "x-node-token",
+    "x-tts-gateway-dispatched", "cookie",
+    FORWARD_USER_HEADER.lower(), FORWARD_SIG_HEADER.lower(),
+}) | _FORWARD_HOP_BY_HOP
 _FORWARD_USER_FIELDS = ("id", "username", "display_name")
 _FORWARD_USER_STR_MAX = 200
 _FORWARD_USER_B64_MAX = 4096
@@ -1855,9 +1892,9 @@ def _forward_raw_path(request, fallback_path):
         except Exception:
             pass
     if isinstance(fallback_path, str):
-        return quote(fallback_path, safe="/:@!$&'()*+,;=-._~%")
+        return quote(fallback_path, safe="/:@!$&'()*+,;=-._~")
     try:
-        return quote(request.url.path, safe="/:@!$&'()*+,;=-._~%")
+        return quote(request.url.path, safe="/:@!$&'()*+,;=-._~")
     except Exception:
         return fallback_path or "/"
 
@@ -1925,31 +1962,194 @@ def _forward_read_response(resp, size):
     return chunk
 
 
+async def _forward_read_response_async(resp, size):
+    # 上游阻塞 read 放在可放弃的线程池任务里：客户端取消/断连不等待 900s
+    return await anyio.to_thread.run_sync(
+        _forward_read_response, resp, size, abandon_on_cancel=True)
+
+
+def _forward_connection_tokens(items):
+    tokens = set()
+    for k, v in items:
+        if str(k).lower() == "connection":
+            for tok in str(v).split(","):
+                tok = tok.strip().lower()
+                if tok:
+                    tokens.add(tok)
+    return tokens
+
+
+class _ForwardUpstreamFinalizer:
+    """幂等释放上游响应与在途转发计数（响应 __call__ finally 兜底）。"""
+
+    def __init__(self, resp, lease: _ForwardLease):
+        self._resp = resp
+        self._lease = lease
+        self._lock = threading.Lock()
+        self._done = False
+
+    def __call__(self):
+        with self._lock:
+            if self._done:
+                return
+            self._done = True
+        try:
+            _forward_close_response(self._resp)
+        finally:
+            try:
+                self._lease.worker_done()
+            except Exception:
+                pass
+
+
+class _ForwardBodyIterator:
+    """可显式 aclose 的上游响应分块迭代器；关闭/异常也触发幂等清理。"""
+
+    def __init__(self, resp, finalizer, chunk_size):
+        self._resp = resp
+        self._finalizer = finalizer
+        self._chunk_size = int(chunk_size)
+        self._done = False
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        if self._done:
+            raise StopAsyncIteration
+        try:
+            chunk = await _forward_read_response_async(
+                self._resp, self._chunk_size)
+        except BaseException:
+            self._done = True
+            self._finalizer()
+            raise
+        if not chunk:
+            self._done = True
+            self._finalizer()
+            raise StopAsyncIteration
+        return chunk
+
+    async def aclose(self):
+        self._done = True
+        self._finalizer()
+
+    def __del__(self):
+        try:
+            self._finalizer()
+        except Exception:
+            pass
+
+
+class _ForwardStreamingResponse(StreamingResponse):
+    """在最外层 ASGI __call__ 的 finally 幂等关闭上游并释放 lease。
+
+    即使客户端在首 chunk 前断连、下游背压取消或阻塞 read 被取消，也不依赖
+    body_iterator 的 finally 是否执行，避免 resp 与 _FORWARD_ACTIVE 永久泄漏。
+    """
+
+    def __init__(self, *args, finalizer, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._forward_finalizer = finalizer
+
+    def finalize(self):
+        fin = getattr(self, "_forward_finalizer", None)
+        if fin is not None:
+            try:
+                fin()
+            except Exception:
+                pass
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self.finalize()
+
+    def __del__(self):
+        try:
+            self.finalize()
+        except Exception:
+            pass
+
+
+class _ForwardCleanupResponse:
+    """本地 call_next 响应包装：响应真正完成后才关闭请求 spool。"""
+
+    def __init__(self, inner, finalizer):
+        self._inner = inner
+        self._finalizer = finalizer
+        self._lock = threading.Lock()
+        self._done = False
+
+    def finalize(self):
+        with self._lock:
+            if self._done:
+                return
+            self._done = True
+        try:
+            self._finalizer()
+        except Exception:
+            pass
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await self._inner(scope, receive, send)
+        finally:
+            self.finalize()
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+    def __del__(self):
+        try:
+            self.finalize()
+        except Exception:
+            pass
+
+
 async def _center_forward_inner(request: Request, call_next, path: str,
                                lease: _ForwardLease):
     """预鉴权 -> 流式有界暂存 -> 转发/本地重放；所有路径 finally 清理。"""
     is_read_only = _forward_is_read_only(path, request.method)
     domain = _path_domain(path)
+    budget = _FORWARD_SPOOL_BUDGET
     spool = None
+    state = {"transferred": False}
     try:
         # 1) 先做不读请求体的预鉴权（session/Bearer/X-Api-Key/query）
         pre_ok = True if is_read_only else _forward_auth_ok(request, None)
         body_auth = False
+        auth_limit = min(_FORWARD_AUTH_BODY_MAX,
+                         int(budget.max_request_bytes))
         if not pre_ok:
             # 未预鉴权且非 JSON body-key 兼容路径（如大 multipart）：401 前不读体不落盘
             if not _forward_body_auth_supported(request):
                 return JSONResponse({"error": "需要登录或 API Key"},
                                     status_code=401)
             body_auth = True
+            declared = _forward_declared_content_length(request)
+            if declared is not None and declared > auth_limit:
+                # body apikey 仅兼容 <=1MiB；先拒绝再占资源，大请求用 Bearer/session
+                return JSONResponse({"error": "需要登录或 API Key"},
+                                    status_code=401)
         # 2) request.stream() 分块写入有界 spool；413/429/503/408 均清理
-        budget = _FORWARD_SPOOL_BUDGET
         try:
-            spool = await forward_spool.spool_request(
-                request, budget=budget, domain=domain,
-                timeout=_FORWARD_BODY_TIMEOUT_S)
+            if body_auth:
+                spool = await forward_spool.spool_request(
+                    request, budget=budget, domain=domain,
+                    memory_threshold=auth_limit, max_bytes=auth_limit,
+                    timeout=_FORWARD_BODY_TIMEOUT_S, allow_disk=False)
+            else:
+                spool = await forward_spool.spool_request(
+                    request, budget=budget, domain=domain,
+                    timeout=_FORWARD_BODY_TIMEOUT_S)
         except forward_spool.SpoolTimeout:
             return JSONResponse({"error": "请求体读取超时"}, status_code=408)
         except forward_spool.SpoolTooLarge as e:
+            if body_auth:
+                return JSONResponse({"error": "需要登录或 API Key"},
+                                    status_code=401)
             return JSONResponse(
                 {"error": "请求体过大", "limit": e.limit}, status_code=413)
         except forward_spool.SpoolQuotaExceeded as e:
@@ -1963,34 +2163,38 @@ async def _center_forward_inner(request: Request, call_next, path: str,
             raise
         except Exception:
             return JSONResponse({"error": "请求体读取失败"}, status_code=400)
-        # 3) body apikey 兼容：在受配额保护的暂存后按既有规则校验
+        # 3) body apikey 兼容：仅 <=1MiB 内存暂存后校验；读盘故障按 503
         if body_auth:
-            ok = False
-            if spool.in_memory and spool.size <= forward_spool.DEFAULT_MEMORY_THRESHOLD:
-                try:
-                    ok = bool(_forward_auth_ok(request, spool.read_all()))
-                except Exception:
+            try:
+                if spool.on_disk:
+                    apikey = await run_in_threadpool(
+                        _forward_spool_apikey, spool)
                     ok = False
-            else:
-                apikey = await run_in_threadpool(_forward_spool_apikey, spool)
-                if apikey:
-                    try:
-                        ok, _ = _key_valid(apikey)
-                    except Exception:
-                        ok = False
+                    if apikey:
+                        try:
+                            ok, _ = _key_valid(apikey)
+                        except Exception:
+                            ok = False
+                else:
+                    ok = bool(_forward_auth_ok(request, spool.read_all()))
+            except forward_spool.SpoolError as e:
+                return _forward_spool_error_response(e)
+            except Exception:
+                ok = False
             if not ok:
                 return JSONResponse({"error": "需要登录或 API Key"},
                                     status_code=401)
         # 计数由外层在进入转发范围时建立；此处只负责 body/鉴权与后续转发。
         return await _center_forward_authorized(
-            request, call_next, path, spool, lease)
+            request, call_next, path, spool, lease, state)
     finally:
-        if spool is not None:
+        if spool is not None and not state.get("transferred"):
             spool.close()
 
 
 async def _center_forward_authorized(request: Request, call_next, path: str,
-                                     spool, lease: _ForwardLease):
+                                     spool, lease: _ForwardLease,
+                                     state=None):
     target, token, tsid = _forward_target(path)
     if target == "ERR":
         return JSONResponse({"error": "域目标不可用",
@@ -1998,19 +2202,26 @@ async def _center_forward_authorized(request: Request, call_next, path: str,
                             status_code=503)
     if not target:
         if not DOMAIN_URL:
-            # 本地路由：请求流已被 spool 消费，必须安装可重放 ASGI receive
+            # 本地路由：请求流已被 spool 消费，必须安装可重放 ASGI receive；
+            # spool 清理挂到响应真正完成（而非中间件返回响应头即关闭）。
             forward_spool.install_replay_receive(request, spool)
-            return await call_next(request)
+            response = await call_next(request)
+            try:
+                wrapped = _ForwardCleanupResponse(response, spool.close)
+            except BaseException:
+                spool.close()
+                raise
+            if isinstance(state, dict):
+                state["transferred"] = True
+            return wrapped
         target, token = DOMAIN_URL, DOMAIN_TOKEN
+    request_items = list(request.headers.items())
+    conn_tokens = _forward_connection_tokens(request_items)
     base_headers = {}
-    for k, v in request.headers.items():
-        # 身份 payload/签名只允许中心生成：先剥离客户端自带同名头，防止伪造
-        if k.lower() in ("host", "content-length", "connection",
-                         "transfer-encoding",
-                         "x-agent-token", "x-node-token",
-                         "x-tts-gateway-dispatched", "cookie",
-                         FORWARD_USER_HEADER.lower(),
-                         FORWARD_SIG_HEADER.lower()):
+    for k, v in request_items:
+        lk = k.lower()
+        # 身份 payload/签名只允许中心生成：剥离客户端伪造头与标准 hop-by-hop 头
+        if lk in _FORWARD_REQUEST_DROP or lk in conn_tokens:
             continue
         base_headers[k] = v
     sess_user = request.session.get("user") or {}
@@ -2081,7 +2292,9 @@ async def _center_forward_authorized(request: Request, call_next, path: str,
         return JSONResponse({"error": "域 API 不可达", "reason": "domain_unreachable"},
                             status_code=503)
     status, hdrs, resp = result
-    skip = {"content-length", "transfer-encoding", "connection", "set-cookie"}
+    resp_conn_tokens = _forward_connection_tokens(hdrs)
+    skip = _FORWARD_HOP_BY_HOP | resp_conn_tokens | {
+        "content-length", "set-cookie"}
     out_headers = {}
     ctype = None
     for k, v in hdrs:
@@ -2092,28 +2305,16 @@ async def _center_forward_authorized(request: Request, call_next, path: str,
         if lk == "content-type":
             ctype = v
 
-    async def _body_iter():
-        try:
-            while True:
-                chunk = await run_in_threadpool(
-                    _forward_read_response, resp, _FORWARD_RESPONSE_CHUNK_SIZE)
-                if not chunk:
-                    break
-                yield chunk
-        finally:
-            try:
-                _forward_close_response(resp)
-            finally:
-                lease.worker_done()
-
+    finalizer = _ForwardUpstreamFinalizer(resp, lease)
+    body_iterator = _ForwardBodyIterator(
+        resp, finalizer, _FORWARD_RESPONSE_CHUNK_SIZE)
     try:
-        return StreamingResponse(_body_iter(), status_code=status,
-                                 headers=out_headers, media_type=ctype)
+        return _ForwardStreamingResponse(
+            body_iterator, status_code=status, headers=out_headers,
+            media_type=ctype, finalizer=finalizer)
     except BaseException:
-        _forward_close_response(resp)
-        lease.worker_done()
+        finalizer()
         raise
-
 
 app.add_middleware(SessionMiddleware, secret_key=SESSION_SECRET,
                    session_cookie="imagehub_session", max_age=8 * 3600,
