@@ -55,6 +55,7 @@ def clean_gateway(monkeypatch, tmp_path):
     tg._proc_gpus.clear()
     tg._draining.clear()
     tg._GROUP_METRICS.clear()
+    tg._GROUP_HOLDS.clear()
     tg._sched.unblock("cosyvoice3")
     tg._sched.unblock("moss")
     registry = tg._release_op
@@ -67,6 +68,7 @@ def clean_gateway(monkeypatch, tmp_path):
     tg._proc_gpus.clear()
     tg._draining.clear()
     tg._GROUP_METRICS.clear()
+    tg._GROUP_HOLDS.clear()
     tg._sched.unblock("cosyvoice3")
     tg._sched.unblock("moss")
     registry.clear()
@@ -281,3 +283,215 @@ def test_speak_group_headers_scope_real_pool_and_reject_mismatch(monkeypatch):
         tg.speak({"model": "cosyvoice3", "text": "hi"}, bad)
     assert ei2.value.status_code == 400
     assert tg._GROUP_SCOPE.get() is None
+
+
+# ---------------------------------------------------------------------------
+# Task7 fix round1 RED：I2/I5/C1 网关组作用域
+# ---------------------------------------------------------------------------
+
+def test_scoped_unload_group_holds_are_isolated_same_model_dual_groups(
+        monkeypatch):
+    gid0 = placement.make_group_id("TTS", "cosyvoice3", [0])
+    gid1 = placement.make_group_id("TTS", "cosyvoice3", [1])
+    seen = []
+    monkeypatch.setattr(tg, "_with_switch_locks",
+                        lambda _m: contextlib.nullcontext())
+
+    def fake_unload_model(model, hard=False):
+        seen.append((model, hard,
+                     [(w["port"], w["gpus"]) for w in tg._pool(model)]))
+
+    monkeypatch.setattr(tg, "_unload_model", fake_unload_model)
+    r0 = tg.unload({
+        "model": "cosyvoice3", "hard": True, "hold": True,
+        "hold_token": "lease-0:1", "operation_id": "lease-0:1",
+        "group_id": gid0, "gpus": [0], "workers": 1})
+    assert r0["ok"] is True and r0["group_id"] == gid0
+    # 全局 legacy 释放/调度 block 不得被组作用域使用
+    assert tg._sched.is_blocked("cosyvoice3") is False
+    assert tg._release_op["state"] == "idle"
+    # group A held 不得阻断同模型 group B 的池/请求/卸载
+    r1 = tg.unload({
+        "model": "cosyvoice3", "hard": True, "hold": True,
+        "hold_token": "lease-1:2", "operation_id": "lease-1:2",
+        "group_id": gid1, "gpus": [1], "workers": 1})
+    assert r1["ok"] is True and r1["group_id"] == gid1
+    assert seen == [("cosyvoice3", True, [(5580, [0])]),
+                    ("cosyvoice3", True, [(5581, [1])])]
+    # 组 A held 期间 group B 作用域不被 block，group A 被 block
+    h0 = tg.health(_req(query={
+        "model": "cosyvoice3", "group_id": gid0, "gpus": "0",
+        "workers": "1"}))
+    h1 = tg.health(_req(query={
+        "model": "cosyvoice3", "group_id": gid1, "gpus": "1",
+        "workers": "1"}))
+    assert h0["blocked"] == {"cosyvoice3": True}
+    assert h1["blocked"] == {"cosyvoice3": True}  # gid1 也已 held
+    # 先 unblock A 后 A 解除、B 仍 held
+    u0 = tg.unblock({"hold_token": "lease-0:1"})
+    assert u0["ok"] is True and u0["blocked"] is False
+    h0b = tg.health(_req(query={
+        "model": "cosyvoice3", "group_id": gid0, "gpus": "0",
+        "workers": "1"}))
+    h1b = tg.health(_req(query={
+        "model": "cosyvoice3", "group_id": gid1, "gpus": "1",
+        "workers": "1"}))
+    assert h0b["blocked"] == {"cosyvoice3": False}
+    assert h1b["blocked"] == {"cosyvoice3": True}
+    u1 = tg.unblock({"hold_token": "lease-1:2"})
+    assert u1["ok"] is True and u1["blocked"] is False
+    # 重复 unblock 同 token 幂等
+    assert tg.unblock({"hold_token": "lease-1:2"}) == u1
+
+
+def test_scoped_qwen_unload_skips_global_bff_unload_and_scopes_headers(
+        monkeypatch):
+    gid1 = placement.make_group_id("TTS", "qwen3-tts", [1])
+    scope = {
+        "group_id": gid1, "model": "qwen3-tts", "gpus": [1],
+        "workers": 1, "mem_budget_mb": 0,
+    }
+    monkeypatch.setattr(
+        tg, "_pool_base",
+        lambda m: ([{"port": 5941, "gpus": [1]}]
+                   if m == "qwen3-tts" else []))
+    monkeypatch.setattr(tg, "_bff_tts_unload",
+                        lambda strict=False: (_ for _ in ()).throw(
+                            AssertionError("scoped unload must not call global BFF unload")))
+    monkeypatch.setattr(tg, "_alive_port", lambda *a, **k: True)
+    posted = []
+
+    def fake_post(url, **kw):
+        posted.append((url, dict(kw.get("headers") or {})))
+
+        class R:
+            status_code = 200
+        return R()
+
+    monkeypatch.setattr(tg.requests, "post", fake_post)
+    tok = tg._GROUP_SCOPE.set(scope)
+    try:
+        tg._unload_model("qwen3-tts", hard=False)
+    finally:
+        tg._GROUP_SCOPE.reset(tok)
+    assert len(posted) == 1
+    assert posted[0][0].endswith(":5941/unload")
+    h = {k.lower(): v for k, v in posted[0][1].items()}
+    assert h["x-aster-group-id"] == gid1
+    assert h["x-aster-model"] == "qwen3-tts"
+    assert h["x-aster-gpus"] == "1"
+    assert h["x-aster-workers"] == "1"
+
+
+def test_group_status_entries_requires_full_gpu_coverage(monkeypatch):
+    gid = placement.make_group_id("TTS", "cosyvoice3", [0, 1])
+    cfg = {"cosyvoice3": {"enabled": True, "gpus": [0, 1],
+                          "workers": 1,
+                          "workers_map": {"0": 1, "1": 1},
+                          "cards": 2, "concurrency": 1}}
+    monkeypatch.setattr(tg, "_tts_models_cfg", lambda: cfg)
+    # 两个 worker 都落在 GPU0，未覆盖组卡 GPU1：不得上报该组
+    monkeypatch.setattr(tg, "_pool_base", lambda m: [
+        {"port": 5580, "gpus": [0]}, {"port": 5581, "gpus": [0]}])
+    monkeypatch.setattr(tg, "_alive_workers", lambda m: [])
+    monkeypatch.setattr(tg, "_loaded_workers", lambda m: [])
+    assert tg._group_status_entries() == []
+    # 覆盖完整组卡才上报
+    monkeypatch.setattr(tg, "_pool_base", lambda m: [
+        {"port": 5580, "gpus": [0]}, {"port": 5581, "gpus": [1]}])
+    entries = tg._group_status_entries()
+    assert [e["group_id"] for e in entries] == [gid]
+
+
+def test_gateway_scope_model_mismatch_rejected_for_load_design_clone(
+        monkeypatch):
+    gid1 = placement.make_group_id("TTS", "cosyvoice3", [1])
+    hdr = _headers(Group_Id=gid1, Model="cosyvoice3", Gpus="1", Workers="1")
+    req = _req(headers=hdr)
+    with pytest.raises(tg.HTTPException) as ei:
+        tg.load({"model": "moss"}, req)
+    assert ei.value.status_code == 400
+    with pytest.raises(tg.HTTPException) as ei2:
+        tg.design({"model": "moss", "description": "d", "text": "t"}, req)
+    assert ei2.value.status_code == 400
+    with pytest.raises(tg.HTTPException) as ei3:
+        tg.clone(file=SimpleNamespace(), model="moss", request=req)
+    assert ei3.value.status_code == 400
+
+
+def test_gateway_lora_scope_model_mismatch_rejected(monkeypatch):
+    gid1 = placement.make_group_id("TTS", "cosyvoice3", [1])
+    hdr = _headers(Group_Id=gid1, Model="cosyvoice3", Gpus="1", Workers="1")
+    req = _req(headers=hdr)
+    with pytest.raises(tg.HTTPException) as ei:
+        tg.lora_preload({"model": "voxcpm2", "adapter_id": "a1"}, req)
+    assert ei.value.status_code == 400
+    with pytest.raises(tg.HTTPException) as ei2:
+        tg.lora_unload({"model": "voxcpm2", "adapter_id": "a1"}, req)
+    assert ei2.value.status_code == 400
+
+
+def test_gateway_ensure_model_group_load_headers(monkeypatch):
+    gid1 = placement.make_group_id("TTS", "qwen3-tts", [1])
+    scope = tg._group_scope_from_headers(_headers(
+        Group_Id=gid1, Model="qwen3-tts", Gpus="1", Workers="1"))
+    monkeypatch.setattr(tg, "_pool_base",
+                        lambda m: ([{"port": 5941, "gpus": [1]}]
+                                   if m == "qwen3-tts" else []))
+    monkeypatch.setattr(tg, "_loaded_workers", lambda m: [])
+    monkeypatch.setattr(tg, "_unload_asr", lambda: None)
+    monkeypatch.setattr(tg, "_start_blocked", lambda m: False)
+    monkeypatch.setattr(tg, "_reconcile_draining", lambda m: None)
+    monkeypatch.setattr(tg, "_alive_port", lambda *a, **k: True)
+    monkeypatch.setattr(tg, "_start", lambda m, w: True)
+    monkeypatch.setattr(tg, "_is_draining", lambda m, p: False)
+    posted = []
+
+    class R:
+        status_code = 200
+    monkeypatch.setattr(tg.requests, "post",
+                        lambda url, **kw: posted.append(
+                            (url, {k.lower(): v
+                                   for k, v in (kw.get("headers") or {}).items()})) or R())
+    tok = tg._GROUP_SCOPE.set(scope)
+    try:
+        assert tg._ensure_model("qwen3-tts") is True
+    finally:
+        tg._GROUP_SCOPE.reset(tok)
+    assert posted
+    url, h = posted[0]
+    assert url.endswith(":5941/load")
+    assert h["x-aster-group-id"] == gid1
+    assert h["x-aster-model"] == "qwen3-tts"
+    assert h["x-aster-gpus"] == "1"
+
+
+def test_scoped_health_reports_group_hold_generation():
+    gid0 = placement.make_group_id("TTS", "cosyvoice3", [0])
+    req = {
+        "model": "cosyvoice3", "hard": True, "hold": True,
+        "hold_token": "lease-h:1", "operation_id": "lease-h:1",
+        "group_id": gid0, "gpus": [0], "workers": 1,
+    }
+    # 用真实 _unload_model? 这里只验证 health 读组 hold 状态；先构造 hold 记录
+    with tg._GROUP_HOLDS_LOCK:
+        tg._GROUP_HOLDS[("cosyvoice3", gid0)] = {
+            "state": "held", "token": "lease-h:1",
+            "operation_id": "lease-h:1",
+            "scope": tg._scope_from_payload(req),
+            "attempt": "x", "generation": 7,
+            "result": {"ok": True, "hard": True, "hold": True,
+                       "blocked": True, "skipped": [],
+                       "hold_token": "lease-h:1",
+                       "operation_id": "lease-h:1", "generation": 7,
+                       "models": ["cosyvoice3"], "group_id": gid0,
+                       "gpus": [0], "workers": 1},
+        }
+    h = tg.health(_req(query={
+        "model": "cosyvoice3", "group_id": gid0, "gpus": "0",
+        "workers": "1"}))
+    assert h["hold_state"] == "held"
+    assert h["hold_generation"] == 7
+    assert h["blocked"] == {"cosyvoice3": True}
+    # 全局 legacy 状态仍为 idle（组释放不影响）
+    assert tg._release_op["state"] == "idle"

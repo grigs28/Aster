@@ -425,6 +425,10 @@ def _admit_scoped(target, weight=1):
 def _start_blocked(model):
     """所有直接/间接 worker 启动路径共用的 fail-closed 门。"""
     try:
+        scope = _GROUP_SCOPE.get()
+        if (isinstance(scope, dict) and scope.get("model") == model
+                and _group_scope_blocked(scope)):
+            return True
         state = _release_op["state"]
         targeted = model in _release_op["models"]
         # held/failed 不允许任何启动，即使调用方还残留旧 ticket 上下文。
@@ -937,7 +941,8 @@ def _parse_group_gpus(raw):
     return out
 
 
-def _normalize_group_scope(model=None, group_id=None, gpus=None, workers=None):
+def _normalize_group_scope(model=None, group_id=None, gpus=None, workers=None,
+                           mem_budget_mb=None):
     if group_id is None or str(group_id).strip() == "":
         return None
     gid = str(group_id).strip()
@@ -957,7 +962,18 @@ def _normalize_group_scope(model=None, group_id=None, gpus=None, workers=None):
         raise HTTPException(400, "group scope workers 非法")
     if wk <= 0:
         raise HTTPException(400, "group scope workers 非法")
-    return {"group_id": gid, "model": mdl, "gpus": gpu_list, "workers": wk}
+    mem = 0
+    if mem_budget_mb is not None and str(mem_budget_mb).strip() != "":
+        try:
+            if isinstance(mem_budget_mb, bool):
+                raise ValueError
+            mem = int(str(mem_budget_mb).strip())
+        except (TypeError, ValueError):
+            raise HTTPException(400, "group scope mem_budget_mb 非法")
+        if mem < 0:
+            raise HTTPException(400, "group scope mem_budget_mb 非法")
+    return {"group_id": gid, "model": mdl, "gpus": gpu_list,
+            "workers": wk, "mem_budget_mb": mem}
 
 
 def _group_scope_from_headers(headers):
@@ -981,7 +997,8 @@ def _group_scope_from_headers(headers):
         return None
     return _normalize_group_scope(
         model=_get("X-Aster-Model"), group_id=gid,
-        gpus=_get("X-Aster-Gpus"), workers=_get("X-Aster-Workers"))
+        gpus=_get("X-Aster-Gpus"), workers=_get("X-Aster-Workers"),
+        mem_budget_mb=_get("X-Aster-Mem-Budget-Mb"))
 
 
 def _scope_from_payload(req):
@@ -992,7 +1009,8 @@ def _scope_from_payload(req):
         return None
     return _normalize_group_scope(
         model=req.get("model"), group_id=gid, gpus=req.get("gpus"),
-        workers=req.get("workers"))
+        workers=req.get("workers"),
+        mem_budget_mb=req.get("mem_budget_mb"))
 
 
 def _scope_from_query(request):
@@ -1004,7 +1022,8 @@ def _scope_from_query(request):
         return None
     return _normalize_group_scope(
         model=q.get("model"), group_id=gid, gpus=q.get("gpus"),
-        workers=q.get("workers"))
+        workers=q.get("workers"),
+        mem_budget_mb=q.get("mem_budget_mb"))
 
 
 def _apply_group_scope(model, pool):
@@ -1032,6 +1051,66 @@ def _apply_group_scope(model, pool):
 
 def _pool(model):
     return _apply_group_scope(model, _pool_base(model))
+
+
+_GROUP_HOLDS = {}             # (model, group_id) -> 组级释放代次状态
+_GROUP_HOLDS_LOCK = threading.RLock()
+
+
+def _group_scope_blocked(scope):
+    if not isinstance(scope, dict):
+        return False
+    key = (scope.get("model"), scope.get("group_id"))
+    with _GROUP_HOLDS_LOCK:
+        ent = _GROUP_HOLDS.get(key)
+        return bool(ent and ent.get("state") in ("draining", "failed",
+                                                 "held"))
+
+
+def _group_hold_lookup_token(token):
+    with _GROUP_HOLDS_LOCK:
+        for key, ent in _GROUP_HOLDS.items():
+            if ent.get("token") == token:
+                return key, ent
+    return None
+
+
+def _worker_headers(model=None, extra=None):
+    """按当前组作用域构造发给 worker 的受信组形状头；无作用域时仅 extra。"""
+    h = dict(extra or {})
+    scope = _GROUP_SCOPE.get()
+    if isinstance(scope, dict) and (
+            model is None or scope.get("model") == model):
+        h.update({
+            "X-Aster-Group-Id": scope["group_id"],
+            "X-Aster-Model": scope["model"],
+            "X-Aster-Gpus": ",".join(str(g) for g in scope["gpus"]),
+            "X-Aster-Workers": str(int(scope["workers"])),
+            "X-Aster-Mem-Budget-Mb": str(int(scope.get("mem_budget_mb") or 0)),
+        })
+    return h
+
+
+def _request_group_scope(request):
+    if request is None:
+        return None
+    return _group_scope_from_headers(getattr(request, "headers", None))
+
+
+@app.middleware("http")
+async def _group_scope_middleware(request: Request, call_next):
+    try:
+        scope = _group_scope_from_headers(request.headers)
+    except HTTPException as exc:
+        return JSONResponse(status_code=exc.status_code,
+                            content={"detail": exc.detail})
+    if scope is None:
+        return await call_next(request)
+    tok = _GROUP_SCOPE.set(scope)
+    try:
+        return await call_next(request)
+    finally:
+        _GROUP_SCOPE.reset(tok)
 
 
 def _group_metrics_inc(scope, key, delta=1):
@@ -1076,7 +1155,8 @@ def _url(port, path):
 
 def _alive_port(port, model=None):
     try:
-        r = requests.get(_url(port, "/health"), timeout=TIMEOUT["health"])
+        r = requests.get(_url(port, "/health"), timeout=TIMEOUT["health"],
+                         headers=_worker_headers(model))
         if r.status_code != 200:
             return False
         data = r.json()
@@ -1103,7 +1183,8 @@ def _alive_workers(model):
 
 def _is_loaded(port, model):
     try:
-        r = requests.get(_url(port, "/health"), timeout=5)
+        r = requests.get(_url(port, "/health"), timeout=5,
+                         headers=_worker_headers(model))
         d = r.json()
         return bool(d.get("ok") and d.get("model") == model and d.get("loaded"))
     except Exception:
@@ -1125,7 +1206,8 @@ def _loaded_states(model):
             continue
         try:
             r = requests.get(_url(w["port"], "/health"),
-                             timeout=TIMEOUT["health"])
+                             timeout=TIMEOUT["health"],
+                             headers=_worker_headers(model))
             if r.status_code != 200:
                 continue
             d = r.json()
@@ -1268,7 +1350,8 @@ def _ensure_model(model):
                     return False
                 try:
                     r = requests.post(_url(w["port"], "/load"),
-                                      timeout=TIMEOUT["load"])
+                                      timeout=TIMEOUT["load"],
+                                      headers=_worker_headers(model))
                     return r.status_code == 200
                 except Exception:
                     return False
@@ -1822,6 +1905,8 @@ def _hard_release_model(model, initial_errors=()):
             scope_ports.add(int(w["port"]))
             scope_ports.update(int(x) for x in (w.get("aux") or ()))
         if not scope_ports:
+            if model == "qwen3-tts":
+                return
             raise RuntimeError(f"{model} group scope 无可释放 worker")
     with _pool_lock:
         tracked_ports = [k[1] for k in _procs
@@ -1898,16 +1983,20 @@ def _hard_release_model(model, initial_errors=()):
 
 def _unload_model(model, hard=False):
     errors = []
-    if model == "qwen3-tts":
+    scope = _GROUP_SCOPE.get()
+    scoped_qwen = (model == "qwen3-tts" and isinstance(scope, dict)
+                   and scope.get("model") == model)
+    if model == "qwen3-tts" and not scoped_qwen:
         try:
             _bff_tts_unload(strict=hard)  # 先停 BFF 自管 worker，否则显存不释放
         except Exception as e:
             if hard:
                 errors.append(f"Qwen BFF: {e}")
     for w in _pool(model):
-        if _alive_port(w["port"]):
+        if _alive_port(w["port"], model):
             try:
-                requests.post(_url(w["port"], "/unload"), timeout=120)
+                requests.post(_url(w["port"], "/unload"), timeout=120,
+                              headers=_worker_headers(model))
             except Exception:
                 # hard 的最终保证来自进程/端口终态，而不是健康计 0 或软响应。
                 pass
@@ -1980,7 +2069,8 @@ def _pick_worker_for(model, adapter_id=""):
     for w in _loaded_workers(model):
         try:
             h = requests.get(_url(w["port"], "/health"),
-                             timeout=TIMEOUT["health"]).json()
+                             timeout=TIMEOUT["health"],
+                             headers=_worker_headers(model)).json()
         except Exception:
             continue
         try:
@@ -2070,18 +2160,31 @@ def health(request: Request = None):
         if scope is not None:
             model = scope["model"]
             pool = _pool(model)
-            if not pool:
+            if not pool and model != "qwen3-tts":
                 raise HTTPException(400, "group scope 与模型配置不匹配")
-            alive = _alive_workers(model)
+            alive = _alive_workers(model) if pool else []
             loaded = _loaded_workers(model)
             scoped_loading = {k: v for k, v in loading.items() if k == model}
+            key = (model, scope["group_id"])
+            with _GROUP_HOLDS_LOCK:
+                gent = _GROUP_HOLDS.get(key)
+                gstate = gent.get("state") if gent else None
+                ggen = int(gent.get("generation") or 0) if gent else 0
+            if gstate in ("draining", "failed", "held"):
+                hold_state = gstate
+                hold_gen = ggen
+            else:
+                hold_state = "idle"
+                hold_gen = ggen
             return {
                 "ok": True, "resident": model if loaded else None,
                 "loading_format": 2, "loading": scoped_loading,
                 "loading_total": sum(v["n"] for v in scoped_loading.values()),
-                "blocked": {model: _sched.is_blocked(model)},
-                "hold_state": _release_op["state"],
-                "hold_generation": _release_op["generation"],
+                "blocked": {model: bool(
+                    _sched.is_blocked(model)
+                    or _group_scope_blocked(scope))},
+                "hold_state": hold_state,
+                "hold_generation": hold_gen,
                 "hard_release_budget_s": _hard_release_budget_s([model]),
                 "workers": {model: len(alive)},
             }
@@ -2128,7 +2231,7 @@ def queue(request: Request = None):
         if scope is not None:
             model = scope["model"]
             pool = _pool(model)
-            if not pool:
+            if not pool and model != "qwen3-tts":
                 raise HTTPException(400, "group scope 与模型配置不匹配")
             metrics = _group_metrics_snapshot(model, scope["group_id"])
             scoped_loading = {k: v for k, v in loading.items() if k == model}
@@ -2187,6 +2290,11 @@ def _group_status_entries():
                               <= gpu_set]
             if len(pool_for_group) != workers:
                 continue
+            covered = set()
+            for w in pool_for_group:
+                covered.update(int(x) for x in (w.get("gpus") or []))
+            if covered != gpu_set:
+                continue
             live = [w for w in pool_for_group
                     if int(w["port"]) in alive_ports]
             loaded_w = [w for w in pool_for_group
@@ -2200,16 +2308,20 @@ def _group_status_entries():
                 for x in src:
                     if int(x) in gpu_set:
                         actual.add(int(x))
+            actual_gpus = sorted(actual)
             loaded = (bool(pool_for_group)
-                      and len(loaded_w) == len(pool_for_group))
+                      and len(loaded_w) == len(pool_for_group)
+                      and actual_gpus == gpus)
             metrics = _group_metrics_snapshot(model, gid)
             available = (not _sched.is_blocked(model)
+                         and not _group_scope_blocked(
+                             {"model": model, "group_id": gid})
                          and bool(pool_for_group)
                          and _release_op["state"] not in ("draining", "held",
                                                           "failed"))
             out.append({
                 "model": model, "group_id": gid, "gpus": gpus,
-                "workers": workers, "actual_gpus": sorted(actual),
+                "workers": workers, "actual_gpus": actual_gpus,
                 "loaded": bool(loaded),
                 "active": int(metrics["active"]),
                 "queue": int(metrics["waiting"]),
@@ -2457,8 +2569,7 @@ def lora_status(model: str = "voxcpm2", request: Request = None):
     return {"ok": True, "reserve_base": reserve, "workers": out}
 
 
-@app.post("/api/lora/preload", dependencies=[Depends(require_lora_write)])
-def lora_preload(req: dict):
+def _lora_preload_inner(req):
     adapter_id = (req.get("adapter_id") or "").strip()
     model = (req.get("model") or "voxcpm2").strip()
     if model not in LORA_CAPABLE:
@@ -2480,7 +2591,8 @@ def lora_preload(req: dict):
             raise HTTPException(409, "没有可用的 qwen3-tts worker")
         w = workers[0]
         r = requests.post(_url(w["port"], "/adapter/load"),
-                          json={"adapter_id": adapter_id}, timeout=900)
+                          json={"adapter_id": adapter_id}, timeout=900,
+                          headers=_worker_headers(model))
         if r.status_code != 200:
             raise HTTPException(503, r.text[:200])
         return {"ok": True, "adapter_id": adapter_id, "model": model,
@@ -2498,8 +2610,7 @@ def lora_preload(req: dict):
     return {"ok": True, "adapter_id": adapter_id, "port": w["port"]}
 
 
-@app.post("/api/lora/unload", dependencies=[Depends(require_lora_write)])
-def lora_unload(req: dict):
+def _lora_unload_inner(req):
     adapter_id = (req.get("adapter_id") or "").strip()
     model = (req.get("model") or "voxcpm2").strip()
     if model not in LORA_CAPABLE:
@@ -2509,7 +2620,7 @@ def lora_unload(req: dict):
         if not workers or not adapter_id:
             return {"ok": True, "unloaded": 0}
         r = requests.post(_url(workers[0]["port"], "/adapter/unload"),
-                          timeout=900)
+                          timeout=900, headers=_worker_headers(model))
         if r.status_code != 200:
             raise HTTPException(r.status_code, r.text[:300])
         return {"ok": True, "unloaded": 1}
@@ -2523,7 +2634,8 @@ def lora_unload(req: dict):
             continue
         if not h.get("adapter"):
             continue
-        r = requests.post(_url(w["port"], "/adapter/unload"), timeout=900)
+        r = requests.post(_url(w["port"], "/adapter/unload"), timeout=900,
+                          headers=_worker_headers(model))
         if r.status_code == 200:
             n += 1
     return {"ok": True, "unloaded": n}
@@ -2534,6 +2646,44 @@ _NATIVE_LORA_RE = re.compile(
     r"(?:q|k|v|o)_proj|feat_decoder\.estimator\.decoder\.layers\.\d+\."
     r"self_attn\.(?:q|k|v|o)_proj|(?:enc_to_lm_proj|lm_to_dit_proj|"
     r"res_to_dit_proj|fusion_concat_proj))\.lora_[AB]$")
+
+
+@app.post("/api/lora/preload", dependencies=[Depends(require_lora_write)])
+def lora_preload(req: dict, request: Request = None):
+    scope = _request_group_scope(request)
+    if scope is None:
+        return _lora_preload_inner(req)
+    model = (req.get("model") or "voxcpm2").strip()
+    if model != scope["model"]:
+        raise HTTPException(400, "placement 组 model 与请求不一致")
+    tok = _GROUP_SCOPE.set(scope)
+    try:
+        if _group_scope_blocked(scope):
+            raise HTTPException(409, "placement 组正在释放")
+        if not _pool(model):
+            raise HTTPException(400, "placement 组 gpus/workers 与网关配置不一致")
+        return _lora_preload_inner(req)
+    finally:
+        _GROUP_SCOPE.reset(tok)
+
+
+@app.post("/api/lora/unload", dependencies=[Depends(require_lora_write)])
+def lora_unload(req: dict, request: Request = None):
+    scope = _request_group_scope(request)
+    if scope is None:
+        return _lora_unload_inner(req)
+    model = (req.get("model") or "voxcpm2").strip()
+    if model != scope["model"]:
+        raise HTTPException(400, "placement 组 model 与请求不一致")
+    tok = _GROUP_SCOPE.set(scope)
+    try:
+        if _group_scope_blocked(scope):
+            raise HTTPException(409, "placement 组正在释放")
+        if not _pool(model):
+            raise HTTPException(400, "placement 组 gpus/workers 与网关配置不一致")
+        return _lora_unload_inner(req)
+    finally:
+        _GROUP_SCOPE.reset(tok)
 
 
 def _normalize_lora_keys(d):
@@ -2910,8 +3060,7 @@ def drain(req: dict | None = None):
     return {"ok": True, "until": _drain_until[0]}
 
 
-@app.post("/api/load", dependencies=[Depends(require_admin)])
-def load(req: dict):
+def _load_inner(req):
     model = (req.get("model") or "").strip()
     if model not in WORKERS:
         raise HTTPException(400, f"model 必须是 {list(WORKERS)}")
@@ -2921,6 +3070,31 @@ def load(req: dict):
         if not _service_ready(model):
             raise HTTPException(503, f"{model} 加载失败（显存不足或服务异常），见 /tmp/tts_{model}_*.log")
     return {"ok": True, "workers": len(_alive_workers(model))}
+
+
+@app.post("/api/load", dependencies=[Depends(require_admin)])
+def load(req: dict, request: Request = None):
+    scope = _request_group_scope(request)
+    if scope is None:
+        return _load_inner(req)
+    model = (req.get("model") or "").strip()
+    if model != scope["model"]:
+        raise HTTPException(400, "placement 组 model 与请求不一致")
+    tok = _GROUP_SCOPE.set(scope)
+    try:
+        if _group_scope_blocked(scope):
+            raise HTTPException(409, "placement 组正在释放")
+        if not _pool(model):
+            raise HTTPException(400, "placement 组 gpus/workers 与网关配置不一致")
+        result = _load_inner(req)
+        if isinstance(result, dict):
+            result = dict(result)
+            result.update({"group_id": scope["group_id"],
+                           "gpus": list(scope["gpus"]),
+                           "workers": scope["workers"]})
+        return result
+    finally:
+        _GROUP_SCOPE.reset(tok)
 
 
 def _wait_idle(models, timeout=HARD_WAIT_IDLE_S):
@@ -3063,6 +3237,131 @@ def _unload_inner(req):
         raise HTTPException(503, f"hard 卸载失败，保持 blocked: {e}")
 
 
+def _wait_idle_group(model, scope, timeout=HARD_WAIT_IDLE_S):
+    """组级空闲等待：只看该组 active/waiting 与该组端口 pending，不受同模型别组影响。"""
+    deadline = time.monotonic() + timeout
+    while True:
+        metrics = _group_metrics_snapshot(model, scope["group_id"])
+        pool = _pool(model)
+        with _pending_lock:
+            pend = sum((_pending.get(model) or {}).get(int(w["port"]), 0)
+                       for w in pool)
+        if metrics["active"] == 0 and metrics["waiting"] == 0 and pend == 0:
+            return False
+        if time.monotonic() >= deadline:
+            return True
+        time.sleep(0.2)
+
+
+def _refresh_resident_after_group_unload(model):
+    scope = _GROUP_SCOPE.get()
+    if not isinstance(scope, dict):
+        return
+    tok = _GROUP_SCOPE.set(None)
+    try:
+        loaded = bool(_loaded_workers(model))
+    finally:
+        _GROUP_SCOPE.reset(tok)
+    if loaded:
+        _resident["model"] = model
+    elif _resident["model"] == model:
+        _resident["model"] = None
+
+
+def _soft_unload_group(scope):
+    model = scope["model"]
+    if _group_scope_blocked(scope):
+        raise HTTPException(409, "TTS 组正在释放/阻塞")
+    if _wait_idle_group(model, scope):
+        raise HTTPException(409, f"{model} 组仍有在途请求，稍后再试")
+    with _with_switch_locks(model):
+        _unload_model(model, hard=False)
+    _refresh_resident_after_group_unload(model)
+    return {"ok": True, "group_id": scope["group_id"],
+            "gpus": list(scope["gpus"]), "workers": scope["workers"]}
+
+
+def _unload_group_inner(req, scope):
+    """组级 hard/hold 卸载：block/hold 键为 (model, group_id)，不触碰全局
+    _release_op/_sched.block，也不全局停止 BFF。"""
+    model = scope["model"]
+    gid = scope["group_id"]
+    if not bool(req.get("hard")):
+        return _soft_unload_group(scope)
+    token = _valid_hold_token(req.get("hold_token"))
+    operation_id = str(req.get("operation_id") or token).strip()
+    if not _HOLD_TOKEN_RE.fullmatch(operation_id):
+        raise HTTPException(400, "operation_id 非法")
+    key = (model, gid)
+    attempt = uuid.uuid4().hex
+    with _GROUP_HOLDS_LOCK:
+        ent = _GROUP_HOLDS.get(key)
+        state = ent.get("state") if ent else None
+        if state in ("draining", "failed", "held"):
+            if not hmac.compare_digest(token, ent["token"]):
+                raise HTTPException(409, "hold_token 与当前组释放代次不匹配")
+            if operation_id != ent["operation_id"]:
+                raise HTTPException(409, "operation_id 与当前组释放代次不匹配")
+            if ent.get("scope") != scope:
+                raise HTTPException(409, "同 token 不得改变组释放范围")
+            if state == "held":
+                return dict(ent["result"])
+            if state == "draining":
+                raise HTTPException(409, "组释放代次仍在 drain，禁止并发卸载")
+            gen = int(ent.get("generation") or 1)
+        else:
+            if (state == "released" and ent
+                    and hmac.compare_digest(token, ent["token"])):
+                raise HTTPException(409, "旧 hold_token 不得卸载新组代次")
+            gen = int((ent or {}).get("generation") or 0) + 1
+        _GROUP_HOLDS[key] = {
+            "state": "draining", "token": token,
+            "operation_id": operation_id, "scope": dict(scope),
+            "attempt": attempt, "generation": gen, "result": None,
+        }
+
+    def own_draining_locked():
+        cur = _GROUP_HOLDS.get(key)
+        return bool(cur and cur.get("state") == "draining"
+                    and cur.get("attempt") == attempt
+                    and hmac.compare_digest(token, cur["token"])
+                    and cur.get("operation_id") == operation_id
+                    and cur.get("scope") == scope)
+
+    try:
+        busy = _wait_idle_group(model, scope)
+        with _GROUP_HOLDS_LOCK:
+            if not own_draining_locked():
+                raise HTTPException(409, "组释放代次在 drain 期间发生变化")
+            if busy:
+                _GROUP_HOLDS[key]["state"] = "failed"
+                raise HTTPException(409, f"{model} 组仍有在途请求")
+        with _with_switch_locks(model):
+            _unload_model(model, hard=True)
+        _refresh_resident_after_group_unload(model)
+        result = {
+            "ok": True, "hard": True, "hold": True, "blocked": True,
+            "skipped": [], "hold_token": token, "operation_id": operation_id,
+            "generation": gen, "models": [model], "group_id": gid,
+            "gpus": list(scope["gpus"]), "workers": scope["workers"],
+        }
+        with _GROUP_HOLDS_LOCK:
+            if own_draining_locked():
+                _GROUP_HOLDS[key]["state"] = "held"
+                _GROUP_HOLDS[key]["result"] = result
+        return dict(result)
+    except HTTPException:
+        with _GROUP_HOLDS_LOCK:
+            if own_draining_locked():
+                _GROUP_HOLDS[key]["state"] = "failed"
+        raise
+    except Exception as e:
+        with _GROUP_HOLDS_LOCK:
+            if own_draining_locked():
+                _GROUP_HOLDS[key]["state"] = "failed"
+        raise HTTPException(503, f"{model} 组 hard 卸载失败，保持 blocked: {e}")
+
+
 @app.post("/api/unload", dependencies=[Depends(require_admin)])
 def unload(req: dict | None = None):
     req = req or {}
@@ -3074,23 +3373,43 @@ def unload(req: dict | None = None):
         raise HTTPException(400, "group scope model 与卸载目标不一致")
     tok = _GROUP_SCOPE.set(scope)
     try:
-        if not _pool(model):
+        if not _pool(model) and model != "qwen3-tts":
             raise HTTPException(400, "group scope 与模型配置不匹配")
-        result = _unload_inner(req)
+        return _unload_group_inner(req, scope)
     finally:
         _GROUP_SCOPE.reset(tok)
-    if isinstance(result, dict):
-        result = dict(result)
-        result.update({"group_id": scope["group_id"],
-                       "gpus": list(scope["gpus"]),
-                       "workers": scope["workers"]})
-    return result
+
+
+def _unblock_group_hold(token):
+    with _GROUP_HOLDS_LOCK:
+        match = None
+        for key, ent in _GROUP_HOLDS.items():
+            if ent.get("token") == token:
+                match = (key, ent)
+                break
+        if match is None:
+            return None
+        key, ent = match
+        if ent.get("state") == "released" and ent.get("result"):
+            return dict(ent["result"])
+        if ent.get("state") != "held":
+            raise HTTPException(409, "组 hard 终态尚未确认，不能 unblock")
+        result = {"ok": True, "blocked": False, "hold_token": token,
+                  "operation_id": ent["operation_id"],
+                  "generation": ent["generation"],
+                  "models": [key[0]], "group_id": key[1]}
+        ent["state"] = "released"
+        ent["result"] = result
+        return dict(result)
 
 
 @app.post("/api/unblock", dependencies=[Depends(require_admin)])
 def unblock(req: dict | None = None):
     req = req or {}
     token = _valid_hold_token(req.get("hold_token"))
+    group_res = _unblock_group_hold(token)
+    if group_res is not None:
+        return group_res
     with _release_op_lock:
         current = _release_op["token"]
         if not current or not hmac.compare_digest(token, current):
@@ -3191,7 +3510,8 @@ def _speak_inner(req, request=None):
             body.pop("pronunciations", None)
             try:
                 r = requests.post(_url(w["port"], "/speak"), json=body,
-                                  timeout=TIMEOUT["speak"])
+                                  timeout=TIMEOUT["speak"],
+                                  headers=_worker_headers(model))
             except requests.Timeout:
                 raise HTTPException(504, "推理超时")
             if r.status_code != 200:
@@ -3224,6 +3544,8 @@ def speak(req: dict, request: Request = None):
         raise HTTPException(400, "placement 组 model 与请求不一致")
     tok = _GROUP_SCOPE.set(scope)
     try:
+        if _group_scope_blocked(scope):
+            raise HTTPException(409, "placement 组正在释放")
         if not _pool(model):
             raise HTTPException(400, "placement 组 gpus/workers 与网关配置不一致")
         return _speak_inner(req, request)
@@ -3231,12 +3553,7 @@ def speak(req: dict, request: Request = None):
         _GROUP_SCOPE.reset(tok)
 
 
-@app.post("/api/voices/clone", dependencies=[Depends(require_key)])
-def clone(file: UploadFile = File(...),
-          name: str = Form("", max_length=256),
-          ref_text: str = Form("", max_length=2000),
-          model: str = Form("", max_length=64)):
-    m = (model or "").strip()
+def _clone_inner(file, name, ref_text, m):
     if m not in WORKERS:
         raise HTTPException(400, f"model 必须是 {list(WORKERS)}")
     w = _ensure_worker(m)
@@ -3250,8 +3567,32 @@ def clone(file: UploadFile = File(...),
         raise HTTPException(400, "音频文件超过 20MB")
     r = requests.post(_url(w["port"], "/voices/clone"),
                       files={"file": (file.filename or "ref.wav", data)},
-                      data={"name": name, "ref_text": ref_text}, timeout=120)
+                      data={"name": name, "ref_text": ref_text}, timeout=120,
+                      headers=_worker_headers(m))
     return JSONResponse(r.json(), status_code=r.status_code)
+
+
+@app.post("/api/voices/clone", dependencies=[Depends(require_key)])
+def clone(file: UploadFile = File(...),
+          name: str = Form("", max_length=256),
+          ref_text: str = Form("", max_length=2000),
+          model: str = Form("", max_length=64),
+          request: Request = None):
+    m = (model or "").strip()
+    scope = _request_group_scope(request)
+    if scope is None:
+        return _clone_inner(file, name, ref_text, m)
+    if m != scope["model"]:
+        raise HTTPException(400, "placement 组 model 与请求不一致")
+    tok = _GROUP_SCOPE.set(scope)
+    try:
+        if _group_scope_blocked(scope):
+            raise HTTPException(409, "placement 组正在释放")
+        if not _pool(m):
+            raise HTTPException(400, "placement 组 gpus/workers 与网关配置不一致")
+        return _clone_inner(file, name, ref_text, m)
+    finally:
+        _GROUP_SCOPE.reset(tok)
 
 
 def _tts_fallback():
@@ -3426,7 +3767,7 @@ def _do_design(target, req, requested):
             req2 = dict(req)
             req2["model"] = target
             r = requests.post(_url(w["port"], "/voices/design"), json=req2,
-                              timeout=1800)
+                              timeout=1800, headers=_worker_headers(target))
             ok = r.status_code == 200
         finally:
             _release_worker(target, w["port"])
@@ -3442,12 +3783,16 @@ def _do_design(target, req, requested):
     return resp
 
 
-@app.post("/api/voices/design", dependencies=[Depends(require_key)])
-def design(req: dict):
+def _design_inner(req, request=None):
     m = (req.get("model") or "").strip()
     if m not in WORKERS:
         raise HTTPException(400, f"model 必须是 {list(WORKERS)}")
+    scope = _GROUP_SCOPE.get()
+    if isinstance(scope, dict) and m != scope.get("model"):
+        raise HTTPException(400, "placement 组 model 与请求不一致")
     if m not in DESIGN_CAPABLE:
+        if isinstance(scope, dict):
+            raise HTTPException(501, f"{m} 在 placement 组内不支持音色设计")
         # 无设计能力的模型（indextts2/moss）：进队列之前目标直接改写为兜底模型，
         # 不加载自身；该请求与兜底模型的其他请求同队攒批。
         fb = _tts_fallback()
@@ -3457,13 +3802,32 @@ def design(req: dict):
                      f"{sorted(DESIGN_CAPABLE)} 之一")
         return _do_design(fb, req, requested=m)
     resp = _do_design(m, req, requested=m)
-    if resp.status_code == 200:
+    if resp.status_code == 200 or isinstance(scope, dict):
         return resp
     # 白名单模型自身失败：兜底为另一个设计模型（重新拿票，原票已释放）
     fb = _tts_fallback()
     if fb and fb in DESIGN_CAPABLE and fb != m:
         return _do_design(fb, req, requested=m)
     return resp
+
+
+@app.post("/api/voices/design", dependencies=[Depends(require_key)])
+def design(req: dict, request: Request = None):
+    scope = _request_group_scope(request)
+    if scope is None:
+        return _design_inner(req, request)
+    m = (req.get("model") or "").strip()
+    if m != scope["model"]:
+        raise HTTPException(400, "placement 组 model 与请求不一致")
+    tok = _GROUP_SCOPE.set(scope)
+    try:
+        if _group_scope_blocked(scope):
+            raise HTTPException(409, "placement 组正在释放")
+        if not _pool(m):
+            raise HTTPException(400, "placement 组 gpus/workers 与网关配置不一致")
+        return _design_inner(req, request)
+    finally:
+        _GROUP_SCOPE.reset(tok)
 
 
 @app.get("/api/voices", dependencies=[Depends(require_key)])

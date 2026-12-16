@@ -454,13 +454,14 @@ def test_group_release_waits_idle_then_unload_verify_and_release_whole_group(
     assert entry["stopping"] is True
     assert entry["accepting"] is False
     assert entry["releasing"] is True
-    # 停止新放置：同组再次 adopt 被拒
-    with pytest.raises(imagehub._TTSNotAdmitted) as ei:
+    # 停止新放置：同组再次 adopt 被拒（adopt 已成功后为普通错误）
+    with pytest.raises(imagehub.HTTPException) as ei:
         imagehub._tts_adopt_placement(
             _request(_placement_headers(
                 model="cosyvoice3", gpus=(0, 1), workers=2,
                 placement_id="plc_new")), "cosyvoice3")
-    assert ei.value.status_code in (400, 409, 503)
+    assert not isinstance(ei.value, imagehub._TTSNotAdmitted)
+    assert ei.value.status_code in (409, 503)
 
     # 空闲后：先核验卸载，再中心整组 release，再同 token unblock
     seen = []
@@ -989,11 +990,34 @@ def test_qwen_local_group_release_stops_only_group_worker_and_verifies(
     monkeypatch.setattr(
         imagehub, "_tts_gpu_release_verified",
         lambda entry: verified.append(entry["group_id"]) or True)
-    monkeypatch.setattr(
-        imagehub, "_tts_gateway_json",
-        lambda *a, **k: (_ for _ in ()).throw(
-            AssertionError("qwen local group release must not call gateway")))
+    gid_paths = []
+
+    def gw_json(path, method="GET", timeout=10, payload=None):
+        gid_paths.append(path if method == "GET" else (path, payload))
+        if path.startswith("/api/queue"):
+            return {"targets": {"qwen3-tts": {"active": 0, "waiting": 0}},
+                    "loading_total": 0}
+        if path == "/health" or path.startswith("/health?"):
+            return {"ok": True, "resident": None,
+                    "workers": {"qwen3-tts": 0}, "loading_total": 0,
+                    "hard_release_budget_s": 120,
+                    "hold_state": "held", "hold_generation": 1,
+                    "blocked": {"qwen3-tts": True}}
+        if path == "/api/unload":
+            return {"ok": True, "hold": True, "blocked": True,
+                    "hold_token": payload["hold_token"],
+                    "generation": 1, "skipped": []}
+        if path == "/api/unblock":
+            return {"ok": True}
+        raise AssertionError(path)
+
+    monkeypatch.setattr(imagehub, "_tts_gateway_json", gw_json)
     assert imagehub._tts_group_release_current("lease-q1", 4) is True
+    unload_payloads = [p for p in gid_paths
+                       if isinstance(p, tuple) and p[0] == "/api/unload"]
+    assert len(unload_payloads) == 1
+    assert unload_payloads[0][1]["model"] == "qwen3-tts"
+    assert unload_payloads[0][1]["gpus"] == [1]
     assert len(stopped) == 1
     specs = stopped[0][1].get("specs")
     assert [w["port"] for w in specs] == [5571]
@@ -1060,3 +1084,719 @@ def test_center_tts_candidates_consume_model_heartbeat_and_voice_location(
         imagehub._cluster_status[("srv-tts", "TTS")], "models", [])
     assert imagehub._cluster_placement_candidates(
         "TTS", "qwen3-tts", now=now + 1.0) == []
+
+
+# ---------------------------------------------------------------------------
+# Task7 fix round1 RED：review C1/I1-I6/Minor
+# ---------------------------------------------------------------------------
+
+def test_qwen_binding_plan_explicit_config_disabled_worker0_reserved_rejected(
+        monkeypatch):
+    # 显式 disabled 行不得走 legacy fallback
+    _configure_model(monkeypatch, "qwen3-tts", [0], {"0": 1}, 1,
+                     enabled=False)
+    monkeypatch.setattr(imagehub, "TTS_WORKERS",
+                        [{"port": 5570, "gpu": 0}])
+    calls = []
+    _patch_center_adopt(monkeypatch, _adopt_response(), calls)
+    with pytest.raises(imagehub._TTSNotAdmitted) as ei:
+        imagehub._tts_adopt_placement(
+            _request(_placement_headers()), "qwen3-tts")
+    assert ei.value.status_code == 400 and calls == []
+
+    # 显式 worker=0 行不得 fallback
+    monkeypatch.setattr(imagehub, "TTS_WORKERS",
+                        [{"port": 5570, "gpu": 0}])
+    _configure_model(monkeypatch, "qwen3-tts", [0], {"0": 0}, 0,
+                     concurrency=1, enabled=True)
+    with pytest.raises(imagehub._TTSNotAdmitted) as ei:
+        imagehub._tts_adopt_placement(
+            _request(_placement_headers()), "qwen3-tts")
+    assert ei.value.status_code == 400 and calls == []
+
+    # 显式配置命中 reserved_gpus 不得 fallback
+    _configure_model(monkeypatch, "qwen3-tts", [1], {"1": 1}, 1)
+    monkeypatch.setattr(imagehub, "TTS_WORKERS",
+                        [{"port": 5571, "gpu": 1}])
+    monkeypatch.setitem(imagehub._settings, "reserved_gpus", [1])
+    hdr = _placement_headers(gpus=(1,), workers=1)
+    _patch_center_adopt(monkeypatch, _adopt_response(
+        gpus=(1,), workers=1), calls)
+    with pytest.raises(imagehub._TTSNotAdmitted) as ei:
+        imagehub._tts_adopt_placement(_request(hdr), "qwen3-tts")
+    assert ei.value.status_code == 400 and calls == []
+
+    # 旧部署模型行确实缺失：允许 legacy TTS_WORKERS 绑定（但仍排除 reserved）
+    tts_models = dict(imagehub._settings.get("tts_models") or {})
+    tts_models.pop("qwen3-tts", None)
+    monkeypatch.setitem(imagehub._settings, "tts_models", tts_models)
+    with pytest.raises(imagehub._TTSNotAdmitted):
+        imagehub._tts_adopt_placement(_request(hdr), "qwen3-tts")
+    monkeypatch.setitem(imagehub._settings, "reserved_gpus", [])
+    monkeypatch.setattr(imagehub, "TTS_WORKERS",
+                        [{"port": 5571, "gpu": 1}])
+    ctx = imagehub._tts_adopt_placement(_request(hdr), "qwen3-tts")
+    assert ctx["entry"]["worker_specs"][0]["port"] == 5571
+
+
+def test_tts_start_popen_failure_stops_only_target_specs(monkeypatch):
+    a = {"port": 5571, "gpu": 1}
+    b = {"port": 5570, "gpu": 0}
+    real_exists = os.path.exists
+    monkeypatch.setattr(imagehub, "TTS_WORKERS", [b, a])
+    monkeypatch.setattr(
+        imagehub.os.path, "exists",
+        lambda p: True if "qwen-tts" in str(p) else real_exists(p))
+    monkeypatch.setattr(imagehub.os.path, "isdir", lambda p: True)
+    monkeypatch.setattr(imagehub, "_asr_gateway_unload", lambda: None)
+    monkeypatch.setattr(
+        imagehub.subprocess, "Popen",
+        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("spawn boom")))
+    stops = []
+    monkeypatch.setattr(
+        imagehub, "_tts_stop",
+        lambda *args, **kwargs: stops.append((args, kwargs)))
+    workers = {
+        5570: {"proc": _fake_proc(100), "pid": 100, "state": "ready",
+               "error": None, "gpu": 0},
+        5571: {"proc": None, "pid": None, "state": "stopped",
+               "error": None},
+    }
+    with mock.patch.dict(imagehub._tts, {
+            "workers": workers, "state": "ready", "error": None}, clear=False):
+        ok = imagehub._tts_start(timeout=5, specs=[a])
+    assert ok is False
+    assert len(stops) == 1
+    kwargs = stops[0][1]
+    assert kwargs.get("specs") == [a]
+    assert kwargs.get("reset_error") is False
+    assert workers[5570]["state"] == "ready"
+
+
+def test_gpu_release_verify_unreadable_argv_fails_closed(monkeypatch):
+    entry = {"model": "qwen3-tts", "gpus": [0], "group_id": "g",
+             "worker_specs": [], "workers": 1}
+    monkeypatch.setattr(imagehub, "_tts_local_workers_stopped",
+                        lambda specs=None: True)
+    monkeypatch.setattr(imagehub, "_tts_gpu_compute_apps",
+                        lambda: [(9001, 0)])
+    monkeypatch.setattr(imagehub, "_read_proc_argv", lambda pid: [])
+    assert imagehub._tts_gpu_release_verified(entry) is False
+    monkeypatch.setattr(imagehub, "_read_proc_argv",
+                        lambda pid: ["python", "other_service.py"])
+    assert imagehub._tts_gpu_release_verified(entry) is True
+    monkeypatch.setattr(imagehub, "_read_proc_argv",
+                        lambda pid: ["python", "-m", "tts_multi.workers.moss"])
+    assert imagehub._tts_gpu_release_verified(entry) is False
+
+
+def test_group_release_finish_clears_threads_and_signals_stop(monkeypatch):
+    _configure_model(monkeypatch, "qwen3-tts", [0], {"0": 1}, 1)
+    ctx, _ = _install_via_adopt(monkeypatch, "qwen3-tts", [0], 1,
+                                "lease-th", 1, "plc_th")
+    lid = "lease-th"
+    with imagehub._TTS_LEASE_CV:
+        imagehub._TTS_GROUPS[lid].update(
+            stopping=True, accepting=False, releasing=True,
+            release_token="lease-th:1")
+        ev = threading.Event()
+        imagehub._TTS_GROUP_STOP[lid] = ev
+        imagehub._TTS_GROUP_THREADS[lid] = {
+            "renew": mock.Mock(), "release": mock.Mock()}
+    imagehub._tts_group_finish_release(lid, 1)
+    assert ev.is_set()
+    assert lid not in imagehub._TTS_GROUP_STOP
+    assert lid not in imagehub._TTS_GROUP_THREADS
+
+
+def test_adopt_network_failure_is_not_not_admitted(monkeypatch):
+    _configure_model(monkeypatch, "qwen3-tts", [0], {"0": 1}, 1)
+    monkeypatch.setattr(imagehub, "TTS_WORKERS",
+                        [{"port": 5570, "gpu": 0}])
+    monkeypatch.setattr(imagehub, "_node_center_creds",
+                        lambda: ("https://center", "agent-token"))
+
+    def boom(path, payload, timeout=15):
+        raise ConnectionError("response lost")
+
+    monkeypatch.setattr(imagehub, "_center_lease_post", boom)
+    with pytest.raises(imagehub.HTTPException) as ei:
+        imagehub._tts_adopt_placement(
+            _request(_placement_headers()), "qwen3-tts")
+    assert not isinstance(ei.value, imagehub._TTSNotAdmitted)
+    assert ei.value.status_code == 503
+
+
+def test_adopt_post_center_conflict_not_not_admitted_and_entry_preserved(
+        monkeypatch):
+    _configure_model(monkeypatch, "qwen3-tts", [0], {"0": 1}, 1)
+    monkeypatch.setattr(imagehub, "TTS_WORKERS",
+                        [{"port": 5570, "gpu": 0}])
+    ctx, _ = _install_via_adopt(monkeypatch, "qwen3-tts", [0], 1,
+                                "lease-a", 1, "plc_a")
+    calls = []
+    resp = _adopt_response(model="qwen3-tts", gpus=(0,), workers=1,
+                           lease_id="lease-b", epoch=2)
+    _patch_center_adopt(monkeypatch, resp, calls)
+    with pytest.raises(imagehub.HTTPException) as ei:
+        imagehub._tts_adopt_placement(
+            _request(_placement_headers(placement_id="plc_b",
+                                        request_id="req-b",
+                                        attempt_id="att-b")),
+            "qwen3-tts")
+    assert not isinstance(ei.value, imagehub._TTSNotAdmitted)
+    entry = imagehub._tts_group_snapshot(lease_id="lease-a")
+    assert entry is not None and entry["users"] == 1
+    assert imagehub._tts_group_snapshot(lease_id="lease-b") is None
+
+
+def test_adopt_post_center_bad_shape_preserves_stopping_entry(monkeypatch):
+    _configure_model(monkeypatch, "qwen3-tts", [0], {"0": 1}, 1)
+    monkeypatch.setattr(imagehub, "TTS_WORKERS",
+                        [{"port": 5570, "gpu": 0}])
+    calls = []
+    resp = _adopt_response(lease_id="lease-bad", epoch=3)
+    resp["workers"] = 9  # center 已返回成功但形状不匹配
+    _patch_center_adopt(monkeypatch, resp, calls)
+    with pytest.raises(imagehub.HTTPException) as ei:
+        imagehub._tts_adopt_placement(
+            _request(_placement_headers(placement_id="plc_bad")),
+            "qwen3-tts")
+    assert not isinstance(ei.value, imagehub._TTSNotAdmitted)
+    entry = imagehub._tts_group_snapshot(lease_id="lease-bad")
+    assert entry is not None
+    assert entry["accepting"] is False and entry["stopping"] is True
+    assert entry["releasing"] is True
+    assert entry["users"] == 0
+
+
+def _trusted_internal_headers(model="qwen3-tts", gpus=(0,), workers=1,
+                              mem=0):
+    h = {
+        "X-Aster-Model": model,
+        "X-Aster-Group-Id": _group_id(model, list(gpus)),
+        "X-Aster-Gpus": json.dumps(list(gpus)),
+        "X-Aster-Workers": str(workers),
+        "X-Aster-Mem-Budget-Mb": str(mem),
+        "X-Node-Token": "node-tok",
+        "X-TTS-Gateway-Dispatched": "1",
+        "X-TTS-Gateway-Key": "gw-key",
+    }
+    return h
+
+
+def test_internal_qwen_callback_resolves_group_without_acquire(monkeypatch):
+    _configure_model(monkeypatch, "qwen3-tts", [0, 1],
+                     {"0": 1, "1": 1}, 2, cards=1)
+    monkeypatch.setattr(imagehub, "TTS_WORKERS",
+                        [{"port": 5570, "gpu": 0},
+                         {"port": 5571, "gpu": 1}])
+    ctx, _ = _install_via_adopt(monkeypatch, "qwen3-tts", [1], 1,
+                                "lease-cb", 2, "plc_cb")
+    monkeypatch.setattr(imagehub, "NODE_TOKEN", "node-tok")
+    monkeypatch.setattr(imagehub, "TTS_DISPATCH_KEY", "gw-key")
+    monkeypatch.setattr(imagehub, "_tts_authed", lambda *a, **k: True)
+    monkeypatch.setattr(
+        imagehub, "_center_lease_post",
+        lambda *a, **k: (_ for _ in ()).throw(
+            AssertionError("callback must not adopt/acquire")))
+    seen = {}
+
+    def fake_gen(call, weight=1, gateway_dispatched=False, group=None,
+                 group_token=""):
+        seen.update(group=group, token=group_token,
+                    ports=[w["port"] for w in group["worker_specs"]])
+        imagehub._tts_lease_put(group_token)
+        return 200, b"RIFFwav", "audio/wav"
+
+    monkeypatch.setattr(imagehub, "_tts_generation", fake_gen)
+    monkeypatch.setattr(
+        imagehub, "_tts_lease_acquire",
+        lambda *a, **k: (_ for _ in ()).throw(
+            AssertionError("callback must not acquire(default)")))
+    req = imagehub.TTSSpeakReq(
+        variant="custom", text="你好", language="Chinese", speaker="Vivian")
+    hdr = _trusted_internal_headers(gpus=(1,))
+    resp = imagehub.api_tts_speak(req, _request(hdr))
+    assert resp.status_code == 200
+    assert seen["token"] == "lease-cb:2"
+    assert seen["group"]["group_id"] == _group_id("qwen3-tts", [1])
+    assert seen["ports"] == [5571]
+    assert imagehub._tts_group_snapshot(lease_id="lease-cb")["users"] == 1
+
+
+def test_untrusted_group_headers_rejected_before_legacy_acquire(monkeypatch):
+    monkeypatch.setattr(imagehub, "_tts_authed", lambda *a, **k: True)
+    monkeypatch.setattr(
+        imagehub, "_tts_lease_acquire",
+        lambda *a, **k: (_ for _ in ()).throw(
+            AssertionError("untrusted group headers must not acquire")))
+    req = imagehub.TTSSpeakReq(
+        variant="custom", text="你好", language="Chinese", speaker="Vivian")
+    hdr = _trusted_internal_headers()
+    hdr.pop("X-Node-Token")
+    hdr.pop("X-TTS-Gateway-Key")
+    hdr.pop("X-TTS-Gateway-Dispatched")
+    with pytest.raises(imagehub.HTTPException) as ei:
+        imagehub.api_tts_speak(req, _request(hdr))
+    assert ei.value.status_code in (400, 403)
+
+
+def test_internal_preload_group_starts_only_group_without_acquire(
+        monkeypatch):
+    _configure_model(monkeypatch, "qwen3-tts", [0, 1],
+                     {"0": 1, "1": 1}, 2, cards=1)
+    monkeypatch.setattr(imagehub, "TTS_WORKERS",
+                        [{"port": 5570, "gpu": 0},
+                         {"port": 5571, "gpu": 1}])
+    ctx, _ = _install_via_adopt(monkeypatch, "qwen3-tts", [1], 1,
+                                "lease-pre", 2, "plc_pre")
+    monkeypatch.setattr(imagehub, "NODE_TOKEN", "node-tok")
+    monkeypatch.setattr(imagehub, "TTS_DISPATCH_KEY", "gw-key")
+    monkeypatch.setattr(imagehub, "_require_admin", lambda r: None)
+    monkeypatch.setattr(
+        imagehub, "_tts_lease_acquire",
+        lambda *a, **k: (_ for _ in ()).throw(
+            AssertionError("internal preload must not acquire(default)")))
+    begun = []
+    ended = []
+    monkeypatch.setattr(
+        imagehub, "_tts_begin_request",
+        lambda timeout=600, group=None: begun.append(group) or True)
+    monkeypatch.setattr(
+        imagehub, "_tts_end_request",
+        lambda group=None: ended.append(group))
+    hdr = _trusted_internal_headers(gpus=(1,))
+    req = _request(hdr)
+    req.scope["path"] = "/api/tts/preload"
+    resp = imagehub.api_tts_preload({"model": "qwen3-tts"}, req)
+    assert resp["ok"] is True
+    assert len(begun) == 1 and begun[0]["group_id"] == _group_id(
+        "qwen3-tts", [1])
+    assert len(ended) == 1
+    assert imagehub._tts_group_snapshot(lease_id="lease-pre")["users"] == 1
+
+
+def test_internal_unload_group_stops_only_group_specs(monkeypatch):
+    _configure_model(monkeypatch, "qwen3-tts", [0, 1],
+                     {"0": 1, "1": 1}, 2, cards=1)
+    monkeypatch.setattr(imagehub, "TTS_WORKERS",
+                        [{"port": 5570, "gpu": 0},
+                         {"port": 5571, "gpu": 1}])
+    ctx, _ = _install_via_adopt(monkeypatch, "qwen3-tts", [1], 1,
+                                "lease-un", 2, "plc_un")
+    monkeypatch.setattr(imagehub, "NODE_TOKEN", "node-tok")
+    monkeypatch.setattr(imagehub, "TTS_DISPATCH_KEY", "gw-key")
+    monkeypatch.setattr(imagehub, "_tts_authed", lambda *a, **k: True)
+    stops = []
+    monkeypatch.setattr(
+        imagehub, "_tts_stop",
+        lambda *a, **k: stops.append((a, k)))
+    monkeypatch.setattr(imagehub, "_tts_local_workers_stopped",
+                        lambda specs=None: True)
+    resp = imagehub.api_tts_unload(_request(
+        _trusted_internal_headers(gpus=(1,))))
+    assert resp["ok"] is True
+    assert len(stops) == 1
+    specs = stops[0][1].get("specs")
+    assert [w["port"] for w in specs] == [5571]
+
+
+def test_v1_audio_speech_placement_uses_local_group_generation(monkeypatch):
+    _configure_model(monkeypatch, "qwen3-tts", [1], {"1": 1}, 1)
+    monkeypatch.setattr(imagehub, "TTS_WORKERS",
+                        [{"port": 5571, "gpu": 1}])
+    calls = []
+    _patch_center_adopt(monkeypatch, _adopt_response(
+        gpus=(1,), workers=1, lease_id="lease-v1", epoch=1), calls)
+    monkeypatch.setattr(imagehub, "_tts_authed", lambda *a, **k: True)
+    seen = {}
+
+    def fake_gen(call, weight=1, gateway_dispatched=False, group=None,
+                 group_token=""):
+        seen.update(group=group, token=group_token,
+                    ports=[w["port"] for w in group["worker_specs"]])
+        return 200, b"RIFFwav", "audio/wav"
+
+    monkeypatch.setattr(imagehub, "_tts_generation", fake_gen)
+    monkeypatch.setattr(
+        imagehub.urllib.request, "urlopen",
+        lambda *a, **k: (_ for _ in ()).throw(
+            AssertionError("v1 placement must not go through gateway")))
+    hdr = _placement_headers(model="qwen3-tts", gpus=(1,), workers=1,
+                             placement_id="plc_v1")
+    req = imagehub.TTSSpeechReq(
+        model="qwen3-tts", input="你好", voice="Vivian", language="Chinese")
+    resp = imagehub.v1_audio_speech(req, _request(hdr))
+    assert resp.status_code == 200
+    assert seen["token"] == "lease-v1:1"
+    assert seen["group"]["group_id"] == _group_id("qwen3-tts", [1])
+    assert seen["ports"] == [5571]
+
+
+def test_adapter_speak_placement_adopts_group_and_unload_rejects(monkeypatch):
+    _configure_model(monkeypatch, "qwen3-tts", [1], {"1": 1}, 1)
+    monkeypatch.setattr(imagehub, "TTS_WORKERS",
+                        [{"port": 5571, "gpu": 1}])
+    calls = []
+    _patch_center_adopt(monkeypatch, _adopt_response(
+        gpus=(1,), workers=1, lease_id="lease-ad", epoch=5), calls)
+    monkeypatch.setattr(imagehub, "_require_admin", lambda r: None)
+    monkeypatch.setattr(
+        imagehub, "_tts_lora_meta",
+        lambda aid: {"adapter_id": "a1", "dir": "/tmp", "speaker": "s",
+                     "speaker_id": 1, "scale": 0.3, "wrap": "talker"})
+    seen = {}
+
+    def fake_gen(call, weight=1, gateway_dispatched=False, group=None,
+                 group_token=""):
+        seen.update(group=group, token=group_token,
+                    ports=[w["port"] for w in group["worker_specs"]])
+        return b"RIFFwav"
+
+    monkeypatch.setattr(imagehub, "_tts_generation", fake_gen)
+    hdr = _placement_headers(model="qwen3-tts", gpus=(1,), workers=1,
+                             placement_id="plc_ad")
+    req = imagehub.TTSAdapterSpeakReq(
+        adapter_id="a1", text="你好", language="Chinese", max_new_tokens=64)
+    resp = imagehub.api_tts_adapter_speak(req, _request(hdr))
+    assert resp.status_code == 200
+    assert seen["token"] == "lease-ad:5"
+    assert seen["ports"] == [5571]
+    # adapter/unload 携带 placement 必须 not_admitted，不得 legacy 执行
+    hdr2 = _placement_headers(model="qwen3-tts", gpus=(1,), workers=1,
+                              placement_id="plc_ad2")
+    with pytest.raises(imagehub._TTSNotAdmitted) as ei:
+        imagehub.api_tts_adapter_unload(_request(hdr2))
+    assert ei.value.status_code == 400
+
+
+def test_tts_gw_placement_rejects_unsupported_paths_before_adopt(monkeypatch):
+    import asyncio
+    _configure_model(monkeypatch, "cosyvoice3", [0], {"0": 1}, 1)
+    monkeypatch.setattr(imagehub, "_gw_caller",
+                        lambda request: {"name": "admin", "role": "admin"})
+    monkeypatch.setattr(
+        imagehub, "_center_lease_post",
+        lambda *a, **k: (_ for _ in ()).throw(
+            AssertionError("unsupported placement path must reject pre-adopt")))
+    for p, body in (
+            ("api/voices/design",
+             b'{"model":"cosyvoice3","description":"d","text":"t"}'),
+            ("api/lora/preload",
+             b'{"model":"voxcpm2","adapter_id":"a1"}'),
+            ("api/voices/clone", b"")):
+        hdr = _placement_headers(model="cosyvoice3", gpus=(0,), workers=1,
+                                 placement_id="plc_" + p.replace("/", "_"))
+        headers = [(k.lower().encode(), str(v).encode())
+                   for k, v in hdr.items()]
+        if body:
+            headers.append((b"content-type", b"application/json"))
+
+        async def _recv(b=body):
+            return {"type": "http.request", "body": b, "more_body": False}
+
+        scope = {
+            "type": "http", "asgi": {"version": "3.0"},
+            "http_version": "1.1", "method": "POST", "scheme": "https",
+            "path": "/api/tts/gw/" + p, "raw_path": ("/api/tts/gw/" + p).encode(),
+            "query_string": b"", "headers": headers,
+            "client": ("127.0.0.1", 1), "server": ("127.0.0.1", 5569),
+            "session": {},
+        }
+        req = Request(scope, _recv)
+        with pytest.raises(imagehub._TTSNotAdmitted) as ei:
+            asyncio.run(imagehub.api_tts_gw(p, req))
+        assert ei.value.status_code == 400
+
+
+def test_heartbeat_gateway_missing_groups_not_fabricated(monkeypatch):
+    _configure_model(monkeypatch, "cosyvoice3", [0], {"0": 1}, 1)
+    entries = imagehub._node_obs_tts_models({
+        "targets": {}, "hot": None, "loading": {}, "loading_total": 0,
+        "groups": []})
+    assert entries == []
+    gid = _group_id("cosyvoice3", [0])
+    # loaded=true 但 actual_gpus 与组卡不一致：不得上报该组
+    bad = {"targets": {}, "hot": "cosyvoice3", "loading": {},
+           "loading_total": 0, "groups": [{
+               "model": "cosyvoice3", "group_id": gid, "gpus": [0],
+               "workers": 1, "actual_gpus": [], "loaded": True,
+               "active": 0, "queue": 0, "oldest_wait_s": 0.0,
+               "available": True, "placement_adopt": 1,
+               "center_placement": 1}]}
+    assert imagehub._node_obs_tts_models(bad) == []
+    cold = {"targets": {}, "hot": None, "loading": {},
+            "loading_total": 0, "groups": [{
+                "model": "cosyvoice3", "group_id": gid, "gpus": [0],
+                "workers": 1, "actual_gpus": [], "loaded": False,
+                "active": 0, "queue": 0, "oldest_wait_s": 0.0,
+                "available": True, "placement_adopt": 1,
+                "center_placement": 1}]}
+    got = imagehub._node_obs_tts_models(cold)
+    assert len(got) == 1 and got[0]["loaded"] is False
+
+
+def test_domain_observation_includes_group_active_pending(monkeypatch):
+    _configure_model(monkeypatch, "qwen3-tts", [0], {"0": 1}, 1)
+    monkeypatch.setattr(imagehub, "TTS_WORKERS",
+                        [{"port": 5570, "gpu": 0}])
+    ctx, _ = _install_via_adopt(monkeypatch, "qwen3-tts", [0], 1,
+                                "lease-obs", 1, "plc_obs")
+    with imagehub._TTS_LEASE_CV:
+        imagehub._TTS_GROUPS["lease-obs"].update(
+            active=2, pending=1,
+            waiting_since={"w": time.monotonic() - 3.0})
+    monkeypatch.setattr(imagehub, "_node_sched_targets", lambda: {})
+    monkeypatch.setattr(imagehub, "_tts_synth_jobs", {})
+    monkeypatch.setattr(imagehub, "_gateway_queue_snapshot",
+                        lambda timeout=2: {
+                            "targets": {}, "hot": None, "loading": {},
+                            "loading_total": 0, "groups": []})
+    with imagehub._TTS_OBS_LOCK:
+        imagehub._TTS_OBS_WAIT_TIMES.clear()
+        imagehub._TTS_OBS.update({"lease_waiters": 0,
+                                  "extra_load_active": 0})
+    with imagehub._cond:
+        imagehub._tts.update({"state": "stopped", "active": 0,
+                              "pending": 0})
+    out = imagehub._node_obs_tts_payload()
+    assert out["active_jobs"] >= 2
+    assert out["queue_depth"] >= 1
+    assert 2.0 <= out["oldest_wait_s"] <= 5.0
+
+
+def test_tts_gw_qwen_placement_prepares_group_and_forwards_headers(
+        monkeypatch):
+    import asyncio
+    _configure_model(monkeypatch, "qwen3-tts", [1], {"1": 1}, 1)
+    monkeypatch.setattr(imagehub, "TTS_WORKERS",
+                        [{"port": 5571, "gpu": 1}])
+    calls = []
+    _patch_center_adopt(monkeypatch, _adopt_response(
+        model="qwen3-tts", gpus=(1,), workers=1, lease_id="lease-gwq",
+        epoch=2), calls)
+    monkeypatch.setattr(imagehub, "_gw_caller",
+                        lambda request: {"name": "admin", "role": "admin"})
+    monkeypatch.setattr(
+        imagehub, "_tts_lease_acquire",
+        lambda *a, **k: (_ for _ in ()).throw(
+            AssertionError("must not acquire(default)")))
+    prepared = []
+
+    def fake_prepare(entry):
+        prepared.append((entry["group_id"], [w["port"]
+                                             for w in entry["worker_specs"]]))
+        return True
+
+    monkeypatch.setattr(imagehub, "_tts_group_prepare_ready", fake_prepare)
+    sent = {}
+
+    class Resp:
+        status = 200
+        headers = type("H", (), {"items": lambda self: [
+            ("Content-Type", "audio/wav")]})()
+
+        def read(self, n=None):
+            return b"RIFFwav"
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def fake_open(req, timeout=None):
+        sent["headers"] = {k.lower(): v for k, v in req.header_items()}
+        sent["body"] = req.data
+        return Resp()
+
+    monkeypatch.setattr(imagehub._AGENT_OPENER, "open", fake_open)
+    body = json.dumps({"model": "qwen3-tts", "text": "hi"}).encode()
+    hdr = _placement_headers(model="qwen3-tts", gpus=(1,), workers=1,
+                             placement_id="plc_gwq")
+    hdr["X-Api-Key"] = "key"
+
+    async def _recv():
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    scope = {
+        "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1",
+        "method": "POST", "scheme": "https",
+        "path": "/api/tts/gw/api/speak", "raw_path": b"/api/tts/gw/api/speak",
+        "query_string": b"", "headers": [
+            (k.lower().encode(), str(v).encode()) for k, v in hdr.items()
+        ], "client": ("127.0.0.1", 1), "server": ("127.0.0.1", 5569),
+        "session": {},
+    }
+    req = Request(scope, _recv)
+    resp = asyncio.run(imagehub.api_tts_gw("api/speak", req))
+    assert resp.status_code == 200
+    assert prepared == [(_group_id("qwen3-tts", [1]), [5571])]
+    h = sent["headers"]
+    assert h["x-aster-group-id"] == _group_id("qwen3-tts", [1])
+    assert h["x-aster-gpus"] == "1"
+    assert h["x-aster-workers"] == "1"
+    assert h["x-aster-mem-budget-mb"] == "0"
+    entry = imagehub._tts_group_snapshot(lease_id="lease-gwq")
+    assert entry["users"] == 0 and entry["active"] == 0
+    assert entry["releasing"] is False
+    assert [p for p, _ in calls] == ["/api/cluster/lease/adopt"]
+
+
+def test_internal_status_group_reports_only_group_workers(monkeypatch):
+    _configure_model(monkeypatch, "qwen3-tts", [0, 1],
+                     {"0": 1, "1": 1}, 2, cards=1)
+    monkeypatch.setattr(imagehub, "TTS_WORKERS",
+                        [{"port": 5570, "gpu": 0},
+                         {"port": 5571, "gpu": 1}])
+    ctx, _ = _install_via_adopt(monkeypatch, "qwen3-tts", [1], 1,
+                                "lease-st", 2, "plc_st")
+    monkeypatch.setattr(imagehub, "NODE_TOKEN", "node-tok")
+    monkeypatch.setattr(imagehub, "TTS_DISPATCH_KEY", "gw-key")
+    ports_seen = []
+
+    def fake_tts_json(path, timeout=5, port=None):
+        ports_seen.append(port)
+        return {"state": "ready", "active": 1, "pending": 0,
+                "models": {"custom": "ready"}}
+
+    monkeypatch.setattr(imagehub, "_tts_json", fake_tts_json)
+    def fake_worker(w):
+        return {"state": "ready", "proc": None, "pid": None, "error": None}
+    monkeypatch.setattr(imagehub, "_tts_worker", fake_worker)
+    monkeypatch.setattr(imagehub, "_image_busy", lambda: False)
+    req = _request(_trusted_internal_headers(gpus=(1,)))
+    req.scope["path"] = "/api/tts/status"
+    st = imagehub.api_tts_status(req)
+    assert st["loaded"] is True and st["state"] == "ready"
+    assert [w["port"] for w in st["workers"]] == [5571]
+    assert ports_seen == [5571]
+    assert st["group"]["group_id"] == _group_id("qwen3-tts", [1])
+
+
+def test_internal_adapter_speak_group_callback_no_acquire(monkeypatch):
+    _configure_model(monkeypatch, "qwen3-tts", [1], {"1": 1}, 1)
+    monkeypatch.setattr(imagehub, "TTS_WORKERS",
+                        [{"port": 5571, "gpu": 1}])
+    ctx, _ = _install_via_adopt(monkeypatch, "qwen3-tts", [1], 1,
+                                "lease-ias", 2, "plc_ias")
+    monkeypatch.setattr(imagehub, "NODE_TOKEN", "node-tok")
+    monkeypatch.setattr(imagehub, "TTS_DISPATCH_KEY", "gw-key")
+    monkeypatch.setattr(imagehub, "_require_admin", lambda r: None)
+    monkeypatch.setattr(
+        imagehub, "_tts_lora_meta",
+        lambda aid: {"adapter_id": "a1", "dir": "/tmp", "speaker": "s",
+                     "speaker_id": 1, "scale": 0.3, "wrap": "talker"})
+    monkeypatch.setattr(
+        imagehub, "_tts_lease_acquire",
+        lambda *a, **k: (_ for _ in ()).throw(
+            AssertionError("must not acquire(default)")))
+    seen = {}
+
+    def fake_gen(call, weight=1, gateway_dispatched=False, group=None,
+                 group_token=""):
+        seen.update(group=group, token=group_token,
+                    ports=[w["port"] for w in group["worker_specs"]])
+        imagehub._tts_lease_put(group_token)
+        return b"RIFFwav"
+
+    monkeypatch.setattr(imagehub, "_tts_generation", fake_gen)
+    req = imagehub.TTSAdapterSpeakReq(
+        adapter_id="a1", text="你好", language="Chinese", max_new_tokens=64)
+    resp = imagehub.api_tts_adapter_speak(
+        req, _request(_trusted_internal_headers(gpus=(1,))))
+    assert resp.status_code == 200
+    assert seen["token"] == "lease-ias:2"
+    assert seen["ports"] == [5571]
+    assert imagehub._tts_group_snapshot(lease_id="lease-ias")["users"] == 1
+
+
+def test_qwen_gateway_proxy_callback_to_bff_group_e2e(monkeypatch):
+    from types import SimpleNamespace
+    from tts_multi.workers import qwen3_tts_proxy_worker as pw
+    _configure_model(monkeypatch, "qwen3-tts", [1], {"1": 1}, 1)
+    monkeypatch.setattr(imagehub, "TTS_WORKERS",
+                        [{"port": 5571, "gpu": 1}])
+    ctx, _ = _install_via_adopt(monkeypatch, "qwen3-tts", [1], 1,
+                                "lease-e2e", 3, "plc_e2e")
+    monkeypatch.setattr(imagehub, "NODE_TOKEN", "node-tok")
+    monkeypatch.setattr(imagehub, "TTS_DISPATCH_KEY", "gw-key")
+    monkeypatch.setattr(imagehub, "_tts_authed", lambda *a, **k: True)
+    monkeypatch.setattr(
+        imagehub, "_tts_lease_acquire",
+        lambda *a, **k: (_ for _ in ()).throw(
+            AssertionError("qwen callback must not acquire(default)")))
+    seen = {}
+
+    def fake_gen(call, weight=1, gateway_dispatched=False, group=None,
+                 group_token=""):
+        seen.update(group=group, token=group_token,
+                    ports=[w["port"] for w in group["worker_specs"]],
+                    gd=gateway_dispatched)
+        imagehub._tts_lease_put(group_token)
+        return 200, b"RIFFwav", "audio/wav"
+
+    monkeypatch.setattr(imagehub, "_tts_generation", fake_gen)
+    monkeypatch.setattr(pw, "NODE_TOKEN", "node-tok")
+    monkeypatch.setattr(pw, "TTS_GATEWAY_KEY", "gw-key")
+    monkeypatch.setattr(pw, "USER_KEY", "user-key")
+    monkeypatch.setattr(pw, "ADMIN_KEY", "admin-key")
+    monkeypatch.setattr(pw, "BFF", "https://127.0.0.1:5569")
+    monkeypatch.setattr(pw, "CA", "/tmp/ca.crt")
+    captured = {}
+
+    class PwResp:
+        status_code = 200
+        content = b"RIFFwav"
+        text = ""
+        headers = {}
+
+    def bridge_post(url, **kw):
+        headers = dict(kw.get("headers") or {})
+        captured.update(url=url, headers=headers)
+        body = json.dumps(kw.get("json") or {}).encode()
+        breq = imagehub.TTSSpeakReq(
+            variant="custom", text=(kw.get("json") or {}).get("text", ""),
+            language=(kw.get("json") or {}).get("language", "Auto"),
+            speaker=(kw.get("json") or {}).get("speaker", "Vivian"),
+            apikey=(kw.get("json") or {}).get("apikey"))
+        async def _recv():
+            return {"type": "http.request", "body": body,
+                    "more_body": False}
+        bff_req = Request({
+            "type": "http", "asgi": {"version": "3.0"},
+            "http_version": "1.1", "method": "POST", "scheme": "https",
+            "path": "/api/tts/speak", "raw_path": b"/api/tts/speak",
+            "query_string": b"",
+            "headers": [(k.lower().encode(), str(v).encode())
+                        for k, v in headers.items()],
+            "client": ("127.0.0.1", 1), "server": ("127.0.0.1", 5569),
+            "session": {},
+        }, lambda: _async_return({"type": "http.request", "body": body,
+                                  "more_body": False}))
+        imagehub.api_tts_speak(breq, bff_req)
+        return PwResp()
+
+    async def _async_return(val):
+        return val
+
+    monkeypatch.setattr(pw.requests, "post", bridge_post)
+    hdr = {
+        "x-aster-group-id": _group_id("qwen3-tts", [1]),
+        "x-aster-model": "qwen3-tts",
+        "x-aster-gpus": "1",
+        "x-aster-workers": "1",
+        "x-aster-mem-budget-mb": "0",
+    }
+    preq = pw.SpeakReq(text="你好", language="Chinese", speaker="Vivian")
+    presp = pw.speak(preq, SimpleNamespace(headers=hdr, method="POST"))
+    assert presp.status_code == 200
+    assert captured["url"] == pw.BFF + "/api/tts/speak"
+    h = {k.lower(): v for k, v in captured["headers"].items()}
+    assert h["x-tts-gateway-dispatched"] == "1"
+    assert h["x-aster-group-id"] == _group_id("qwen3-tts", [1])
+    assert seen["token"] == "lease-e2e:3"
+    assert seen["ports"] == [5571]
+    assert seen["gd"] is True
+    assert imagehub._tts_group_snapshot(lease_id="lease-e2e")["users"] == 1

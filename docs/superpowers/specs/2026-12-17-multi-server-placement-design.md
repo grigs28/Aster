@@ -237,8 +237,9 @@ Aster 实现命名空间路由、候选、placement/adopt、对象索引和权�
 ### 12.5 adopt 与拒绝信号
 
 - adopt 输入不包含 epoch；中心按 placement 找到当前租约并校验完整形状，响应返回当前 lease_id/epoch。过期/已撤销 placement 返回 410；renew/release 才使用 epoch 409。
+- 中心在转发请求时除 `X-Aster-Placement-Id / Request-Id / Attempt-Id` 外，必须从已选 placement 记录注入完整受信形状头：`X-Aster-Model`、`X-Aster-Group-Id`、`X-Aster-Gpus`（JSON 数组或逗号分隔非负整数）、`X-Aster-Workers`（正整数）、`X-Aster-Mem-Budget-Mb`（非负整数，缺省 0）。节点凭 placement_id 向中心 adopt，并使用这些受信头填写 adopt 请求体完整形状；中心/节点的所有客户端入站同名 `X-Aster-*` 头一律剥离，只允许中心从 placement 记录生成，禁止客户端伪造。Task10 每条中心转发路径都必须注入这 5 个形状头并有逐条测试，否则节点无法在 adopt 前确定选中组形状。
 - placement 只在转发/adopt/首次对象注册期间有效，响应结束或 10 分钟宽限后过期。后续 report/read/delete 使用全局对象 ID，不长期保存放置凭据。
-- 节点明确未接单且未执行时，响应必须为 429/400/503 之一，并包含 JSON `{"error":"not_admitted","executed":false,"placement_id":"..."}`。缺字段、响应不符或已开始执行都视为结果不明，禁止换机。
+- 节点明确未接单且未执行时，响应必须为 429/400/503 之一，并包含 JSON `{"error":"not_admitted","executed":false,"placement_id":"..."}`。缺字段、响应不符或已开始执行都视为结果不明，禁止换机。adopt 已成功（或中心响应结果不明）后的失败不得再返回 `not_admitted`，节点须保留可释放本地组记录并返回普通错误，避免中心误判未接单重试或遗留租约。
 - owner 归属最初请求 placement 的用户；同组其它请求不改变既有对象 owner。
 
 ### 12.6 上线能力与配置变更

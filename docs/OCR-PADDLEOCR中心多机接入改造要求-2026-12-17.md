@@ -59,7 +59,14 @@ POST https://192.168.0.50:8443/paddleocr/ocr              # PP-OCRv6
 X-Aster-Placement-Id: 随机不可猜测的放置 ID
 X-Aster-Request-Id:   逻辑请求 ID
 X-Aster-Attempt-Id:   单次转发尝试 ID
+X-Aster-Model:        已选 placement 的模型（与 adopt 请求体 model 一致）
+X-Aster-Group-Id:     已选 placement 的稳定 group_id（与 adopt 请求体 group_id 一致）
+X-Aster-Gpus:         placement 组卡集（JSON 数组或逗号分隔非负整数，如 [0] 或 0,1）
+X-Aster-Workers:      placement 组 worker 总数（正整数）
+X-Aster-Mem-Budget-Mb: placement 组内存预算 MB（非负整数，缺省 0）
 ```
+
+中心只从已选 placement 记录生成上述形状头，不信任客户端同名头；中心/节点/Agent 必须剥离所有客户端入站 `X-Aster-*` 头（包含 placement/request/attempt/shape）。外部节点收到这些受信头后，按 `X-Aster-Placement-Id` 向中心 adopt 时用 shape 头填写完整 adopt 请求体（`model/group_id/gpus/workers/mem_budget_mb`），不得仅凭 placement_id 猜测形状或回退 acquire(default)；Task10 中心每条转发路径都必须注入并测试这些形状头，否则节点 adopt 会因缺少完整形状被拒绝（中心 400/节点无法接单）。Aster 本机网关/代理回调向后端转发组上下文时复用同一组受信形状头，且只允许本机受信网关凭据携带。
 
 网页用户身份仍走 Aster 既有签名机制。`placement_id` 只是兑换凭据的索引，不是自证明租约；外部节点必须用本机 Agent token 向中心 adopt 校验。
 
