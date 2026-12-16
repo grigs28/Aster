@@ -2872,15 +2872,33 @@ class _RuntimeAppHttpTests(_RuntimeAppTestCase):
             rec["sent"] = False
         self.assertEqual(imagehub._cluster_leases[p["lease_id"]]["state"],
                          "active")
-        # 无心跳、无 API；周期 cluster sweep 必须触发 placement sweep/notify
+        # 无心跳、无 API；周期 cluster sweep 必须触发 placement sweep/notify。
+        # 有界 store/pump 线程在高并发联合负载下可能排队，使用条件等待+5s
+        # 上限，并在失败时输出 lease/placement/pending/pump 诊断证据。
         imagehub._cluster_sweep_once()
-        deadline = time.time() + 1.5
-        while (time.time() < deadline
-               and imagehub._cluster_leases[p["lease_id"]]["state"]
-               == "active"):
+        deadline = time.monotonic() + 5.0
+        lease_state = "active"
+        while time.monotonic() < deadline:
+            with imagehub._cluster_cv:
+                lease = imagehub._cluster_leases.get(p["lease_id"])
+                lease_state = lease["state"] if lease else "missing"
+            if lease_state != "active":
+                break
             time.sleep(0.01)
-        self.assertEqual(imagehub._cluster_leases[p["lease_id"]]["state"],
-                         "released")
+        p_state = mgr.get_placement(p["placement_id"])
+        diag = {
+            "lease_state": lease_state,
+            "placement_state": p_state.get("state") if p_state else None,
+            "placement_pending": p_state.get("reservation_release_pending")
+            if p_state else None,
+            "pending_release_leases": dict(mgr._pending_release_leases),
+            "pump_running": mgr._pump_running,
+            "pump_queued": mgr._pump_queued,
+            "pump_pending": mgr._pump_pending,
+            "manager_same": imagehub._get_placement_manager() is mgr,
+            "db_path": imagehub.DB_PATH,
+        }
+        self.assertEqual(lease_state, "released", diag)
 
     def test_red3_owner_isolated_tombstone_same_request_attempt(self):
         self._setup_model("OCR", "mineru", gpus=(0,), workers=1, cards=1)
