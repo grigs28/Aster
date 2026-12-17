@@ -107,12 +107,14 @@ class Scheduler:
                  debounce_fn: Callable[[], float],
                  hot_fn: Callable[[], Optional[str]],
                  concurrency_fn: Callable[[str], int],
-                 clock: Callable[[], float] = time.monotonic):
+                 clock: Callable[[], float] = time.monotonic,
+                 gpu_set_fn: Optional[Callable[[str], Optional[set]]] = None):
         self._limit_fn = limit_fn
         self._timeout_fn = timeout_fn
         self._debounce_fn = debounce_fn
         self._hot_fn = hot_fn
         self._concurrency_fn = concurrency_fn
+        self._gpu_set_fn = gpu_set_fn
         self._clock = clock
 
         self._lock = threading.RLock()
@@ -244,6 +246,40 @@ class Scheduler:
         except Exception:
             return 1
 
+    def _target_gpus(self, target: str):
+        fn = self._gpu_set_fn
+        if fn is None:
+            return None
+        try:
+            val = fn(target)
+        except Exception:
+            return None
+        if val is None:
+            return None
+        try:
+            out = {int(g) for g in val if not isinstance(g, bool)}
+        except (TypeError, ValueError):
+            return None
+        return out or None
+
+    def _gpu_conflict(self, a: str, b: str) -> bool:
+        """不同目标 GPU 集合相交或任一未知一律视为冲突（fail-closed）。"""
+        if a == b:
+            return False
+        ga = self._target_gpus(a)
+        gb = self._target_gpus(b)
+        if not ga or not gb:
+            return True
+        return bool(ga & gb)
+
+    def _conflicts_active_locked(self, target: str) -> bool:
+        for name, active in self._active.items():
+            if name == target or int(active or 0) <= 0:
+                continue
+            if self._gpu_conflict(target, name):
+                return True
+        return False
+
     def _waiting_locked(self) -> int:
         return sum(len(q) for q in self._queues.values())
 
@@ -291,6 +327,9 @@ class Scheduler:
 
     def _can_admit(self, target: str, t: Ticket) -> bool:
         if target in self._blocked:
+            return False
+        # 不同目标的 GPU 集合相交/未知互斥；同目标共享容量
+        if self._conflicts_active_locked(target):
             return False
         active = int(self._active.get(target, 0) or 0)
         conc = self._conc(target)

@@ -130,7 +130,8 @@ def test_node_comfy_only_implicit_heartbeat_and_binding_plan(clean):
     gid = placement.make_group_id("IMG", "flux2klein", [0, 1])
     assert ("flux2klein", gid) in by
     e = by[("flux2klein", gid)]
-    assert e["workers"] == 2 and e["available"] is True
+    # 心跳 workers 与本地真实并发一致（ComfyUI 单进程串行=1）
+    assert e["workers"] == 1 and e["available"] is True
     assert e["loaded"] is False and e["actual_gpus"] == []
     # 无 ComfyUI 能力时即使显式配置也保持心跳 available=false
     clean.setattr(imagehub, "_comfy_capable", lambda: False)
