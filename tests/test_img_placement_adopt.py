@@ -421,17 +421,32 @@ def test_v1_generate_with_placement_adopts_and_never_acquires(monkeypatch):
 
 
 def test_v1_generate_validation_error_before_adopt_is_not_admitted(monkeypatch):
+    """I4 新契约：adopt 前确定性认证/校验错误保留原状态码与 detail，
+    不转 not_admitted、不换组、不触达中心。"""
     _configure_model(monkeypatch, "zimage", [0], {"0": 1}, 1)
     center = _Center()
     _patch_center(monkeypatch, center)
     from fastapi.testclient import TestClient
     client = TestClient(imagehub.app)
+    # (a) 无认证：原 401 认证错误
     r = client.post("/v1/images/generations",
                     json={"prompt": "t", "model": "no-such-model"},
                     headers=_headers())
-    assert r.status_code == 400
-    assert r.json() == {"error": "not_admitted", "executed": False,
-                        "placement_id": "plc_task8"}
+    assert r.status_code == 401, r.text
+    assert "detail" in r.json()
+    assert "placement_id" not in r.json()
+    assert r.json().get("error") != "not_admitted"
+    assert center.calls == []
+    # (b) 已认证 + 非法模型：原 400 校验 detail（非 not_admitted 契约体）
+    monkeypatch.setattr(imagehub, "_api_authed", lambda *_a, **_k: True)
+    r = client.post("/v1/images/generations",
+                    json={"prompt": "t", "model": "no-such-model"},
+                    headers=_headers())
+    assert r.status_code == 400, r.text
+    assert "detail" in r.json()
+    assert "no-such-model" in str(r.json()["detail"])
+    assert "placement_id" not in r.json()
+    assert r.json().get("error") != "not_admitted"
     assert center.calls == []
 
 
