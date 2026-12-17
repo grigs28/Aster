@@ -7474,6 +7474,7 @@ async def _center_forward_authorized(request: Request, call_next, path: str,
         placement_guard = None
         extra_guards = []
         extra_placements = []
+        plan = None
         placement = None
         placement_id = ""
         url_path = None
@@ -7581,7 +7582,7 @@ async def _center_forward_authorized(request: Request, call_next, path: str,
                     _forward_extra_placement_headers(extra_placements))
         else:
             # direct_single 等非 placement 计划只能注入中心签发的受信头
-            for _hk, _hv in (plan.get("trusted_headers") or {}).items():
+            for _hk, _hv in ((plan or {}).get("trusted_headers") or {}).items():
                 if (isinstance(_hk, str) and isinstance(_hv, str)
                         and _hk.lower().startswith("x-aster-") and _hv):
                     attempt_headers[_hk] = _hv

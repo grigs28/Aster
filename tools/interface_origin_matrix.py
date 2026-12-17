@@ -103,7 +103,9 @@ IMG_STORAGE = (
 )
 IMG_OWNER = "无owner；中心仅要求登录/有效Key，节点处理不过滤属主"
 TTS_STORAGE = (
-    "srv-d314847b：TTS_OUT_DIR/TTS_VOICES_DIR；tts_audio（无owner/server_id）；"
+    "共享 cluster_objects（domain=TTS，owner/server_id）+ 执行节点 "
+    "TTS_OUT_DIR/TTS_VOICES_DIR/tts_audio（有owner、server_id；节点按owner+"
+    "本机server_id过滤，旧无owner仅管理员、旧无server_id行仅本机文件存在时归属）；"
     "_tts_synth_jobs节点内存；网关tts_jobs.db/VOICES_DIR"
 )
 VID_STORAGE = "srv-70：_VIDEO_JOBS节点内存；VIDEO_DIR MP4+sidecar JSON（无server_id）"
@@ -253,146 +255,155 @@ def _vid_row(method, path):
 def _tts_row(method, path):
     if path == "/api/tts/history/clear":
         return _base(
-            "bff", method, path, "TTS", "center_domain_target", "srv-d314847b",
-            TTS_STORAGE, "srv-d314847b",
-            "仅管理员；清空当前节点全部tts_audio及音频文件，非普通owner操作",
-            "当前只清srv-d314847b；多机时不得把单节点清空当作全集群清空，需按原执行节点逐项定位",
-            "pending_owner_and_origin",
+            "bff", method, path, "TTS", "center_tts_data_fanout",
+            "live_tts_servers", TTS_STORAGE, "live_tts_servers",
+            "仅管理员；中心 fanout 到各 live TTS 节点，节点仅清本机 server_id 行及本机文件（含本机旧无来源行），不跨节点删行",
+            "按 server_id 回源各节点分别清理；任节点失败明确返回 unavailable/错误，不静默丢文件",
+            "implemented",
         )
     if path == "/api/tts/gw/{path:path}":
         return _base(
-            "bff", method, path, "TTS", "center_domain_target", "srv-d314847b",
-            "动态透传srv-d314847b网关；租约按子路径获取或不获取，见known_contract子路径行",
-            "srv-d314847b",
+            "bff", method, path, "TTS", "center_placement_adopt_or_state",
+            "placement_selected_or_tts_servers", TTS_STORAGE,
+            "placement_selected_or_tts_servers",
             "动态按子路径/method：api/load、api/unload及非GET api/lora需管理员，其余白名单需有效调用方；见known_contract子路径行",
-            "按具体子路径回源srv-d314847b；管理员权限、租约和失败行为见known_contract行，禁止把catch-all视为统一普通用户写接口",
-            "pending_owner_and_origin",
+            "GET 走 live TTS 节点状态 fanout；非 GET 由中心 placement/adopt 选择组并注入受信组头透传节点网关；具体权限/租约见known_contract行",
+            "implemented",
         )
     if path == "/api/tts/synth_job/{job_id}":
         return _base(
-            "bff", method, path, "TTS", "center_domain_target", "srv-d314847b",
-            "srv-d314847b：_tts_synth_jobs节点内存；结果另写TTS_OUT_DIR/tts_audio（无server_id）",
-            "srv-d314847b",
-            "内存job校验owner；_tts_caller未读forwarded_user；持久音频无owner",
-            "换TTS目标会404；必须按job原执行srv-d314847b回源，源不可达或进程重启均失败，禁止换机重新合成",
-            "pending_owner_and_origin",
+            "bff", method, path, "TTS", "center_tts_object_origin",
+            "object_server_id_or_live_tts_servers",
+            "节点 _tts_synth_jobs 内存 job + 持久 tts_audio/cluster_objects（owner/server_id）",
+            "object_server_id_or_live_tts_servers",
+            "内存job校验owner；持久音频/历史按owner+本机server_id；旧无owner仅管理员",
+            "按对象 server_id 回源原执行节点；多节点无对象定位时拒绝跨节点猜测，源不可达失败",
+            "implemented",
         )
-    state_paths = {"/api/tts/status", "/api/tts/voices"}
+    state_paths = {"/api/tts/status", "/api/tts/voices",
+                   "/api/tts/adapter/status", "/api/tts/groups"}
     admin_paths = {
         "/api/tts/preload", "/api/tts/adapter/load", "/api/tts/adapter/unload",
     }
     regular_control_paths = {"/api/tts/load", "/api/tts/unload"}
     if path == "/api/tts/adapter_speak":
-        storage = TTS_STORAGE
-        owner = "仅管理员；合成结果仍无持久业务owner"
-        switch = "输入adapter与输出均绑定srv-d314847b；只能到资产原节点，缺失/不可达失败，禁止换机重试"
-        p2a = "pending_owner_and_origin"
+        storage = ("共享 cluster_objects（owner/server_id）+ 执行节点 tts_audio/"
+                   "TTS_OUT_DIR；placement/adopt 组租约")
+        owner = "仅管理员；合成结果按owner写入 tts_audio（旧无owner仅管理员）"
+        switch = "输入adapter与输出绑定placement所选组/节点；按对象server_id回源，缺失/不可达失败，禁止换机重试"
+        entry, sid, p2a = "center_placement_adopt", "placement_selected", "implemented"
     elif path == "/api/tts/adapter/status":
-        storage = "srv-d314847b：BFF/TTS worker与LoRA驻留状态；无业务结果写入"
+        storage = "live TTS 节点 BFF/TTS worker与LoRA驻留状态（组作用域只读）；无业务结果写入"
         owner = "仅管理员；无业务owner"
-        switch = "只反映当前srv-d314847b，不是集群状态；切换后看不到原节点状态"
-        p2a = "pending_origin"
+        switch = "中心按 live 节点 fanout/确定性状态读取；只反映节点状态，不是全局单一实例"
+        entry, sid, p2a = "center_tts_state_fanout", "dynamic_tts_servers", "implemented"
     elif path in regular_control_paths:
-        storage = "srv-d314847b：BFF/TTS worker进程与驻留状态"
-        owner = "有效用户或管理员Key/会话；无业务owner"
-        switch = "只操作当前srv-d314847b；切换不会迁移原节点模型状态"
-        p2a = "not_applicable"
+        storage = "placement/adopt 组租约：节点 BFF/TTS worker进程与驻留状态"
+        owner = "有效用户或管理员Key/会话；placement/adopt 组作用域；无业务owner"
+        switch = "由中心 placement/adopt 选组并分配租约，不写死单节点；已发出请求不得换机重放"
+        entry, sid, p2a = "center_placement_adopt", "placement_selected", "implemented"
     elif path in state_paths:
-        storage = "srv-d314847b：BFF/TTS网关/worker进程状态；无业务结果写入"
-        owner = "状态读取或已认证调用；无业务owner"
-        switch = "只反映当前srv-d314847b，不是集群状态；切换后看不到原节点状态"
-        p2a = "pending_origin"
+        storage = "live TTS 节点 BFF/TTS网关/worker进程只读状态（组/节点作用域）；无业务结果写入"
+        owner = "已认证调用；只读节点/组状态，无业务owner"
+        switch = "中心按 live TTS 节点 fanout 聚合并标注 unavailable；不是固定单节点"
+        entry, sid, p2a = "center_tts_state_fanout", "dynamic_tts_servers", "implemented"
     elif path in admin_paths:
-        storage = "srv-d314847b：BFF/TTS网关/worker与LoRA驻留状态"
-        owner = "管理员；无业务owner"
-        switch = "只操作当前srv-d314847b；切换不会迁移原节点模型或适配器状态"
-        p2a = "not_applicable"
+        storage = "placement/adopt 组租约：节点 BFF/TTS网关/worker与LoRA驻留状态"
+        owner = "管理员；placement/adopt 组作用域；无业务owner"
+        switch = "由中心 placement/adopt 选组分配租约；不迁移原节点模型或适配器状态"
+        entry, sid, p2a = "center_placement_adopt", "placement_selected", "implemented"
     else:
         storage = TTS_STORAGE
         if path.startswith(("/api/tts/synth_job", "/api/tts/design_job", "/api/tts/clone_job")):
-            owner = "内存job有owner；_tts_caller未读forwarded_user；持久音频无owner"
-        else:
-            owner = "无持久owner；任意已认证用户可访问/修改当前节点数据"
-        if any(x in path for x in (
+            owner = "内存job校验owner；持久音频/历史按owner+本机server_id；旧无owner仅管理员；placement/adopt组作用域"
+        elif any(x in path for x in (
                 "history", "audio", "groups", "synth_job", "clone_voices", "voice_library")):
-            switch = (
-                "换TTS目标会漏数据或404；必须按对象原执行srv-d314847b回源，"
-                "源不可达则失败，禁止换机重新合成"
-            )
-        elif any(x in path for x in ("clone", "design", "adapter_speak", "speak", "synth")):
-            switch = (
-                "输入voice_id与输出均绑定srv-d314847b；未来只能到资产原节点，"
-                "缺失/不可达失败，禁止换机重试"
-            )
+            owner = "owner按中心身份隔离：普通用户仅自己记录/音色，旧无owner仅管理员；管理员可全局；节点按owner+本机server_id过滤"
         else:
-            switch = "同步WAV/ZIP本身无需回查；落历史/音色仍须记录srv-d314847b并按原节点读取"
-        p2a = "pending_owner_and_origin"
-    return _base("bff", method, path, "TTS", "center_domain_target",
-                 "srv-d314847b", storage, "srv-d314847b", owner, switch, p2a)
-
+            owner = "owner按中心身份写入 tts_audio；普通用户仅自己对象，旧无owner仅管理员；placement/adopt 组作用域"
+        if path == "/api/tts/history":
+            entry, sid = "center_tts_data_fanout", "shared_cluster_objects_or_live_tts_servers"
+            switch = "共享 cluster_objects 按 owner 过滤 + live 节点旧数据分页 fanout/去重；节点按本机 server_id 返回"
+        elif path.startswith("/api/tts/audio/") or path.startswith("/api/tts/clone_voices/"):
+            entry, sid = "center_tts_object_origin", "object_server_id_or_live_tts_servers"
+            switch = "按全局对象 server_id 回源原节点并再次鉴权；无对象旧标识仅单活节点兼容，多节点 fail-closed"
+        elif any(x in path for x in ("history", "clone_voices", "voice_library", "groups")):
+            entry, sid = "center_tts_data_fanout", "shared_cluster_objects_or_live_tts_servers"
+            switch = "共享元数据/ live 节点 fanout 按 owner 过滤合并；节点按 owner+本机 server_id 定位"
+        elif any(x in path for x in ("clone", "design", "adapter_speak", "speak", "synth", "batch")):
+            entry, sid = "center_placement_adopt", "placement_selected"
+            switch = "输入 voice_id/ref_audio 校验 owner/visibility 并参与候选亲和；输出经 placement/adopt 组租约落到执行节点"
+        else:
+            entry, sid = "center_placement_adopt", "placement_selected"
+            switch = "placement/adopt 组作用域；结果对象按 server_id 注册，历史/下载按原节点回源"
+        p2a = "implemented"
+    return _base("bff", method, path, "TTS", entry, sid,
+                 storage, sid, owner, switch, p2a)
 
 def make_tts_gw_contract_row(method, gateway_path, admin_paths, lease_paths):
     """展开BFF catch-all内实际允许且真实存在的网关业务子路径。"""
     subpath = gateway_path.strip("/")
     path = "/api/tts/gw" + gateway_path
     admin = _gw_requires_admin(method, subpath, admin_paths)
-    lease_prefix = next((x for x in lease_paths
-                         if subpath == x or subpath.startswith(x)), "")
-    lease = f"租约=需要（{lease_prefix}）" if lease_prefix else "租约=不获取"
+    is_get = str(method).upper() == "GET"
+    lease = ("组作用域=只读（不建租约）" if is_get
+             else "组作用域=需要（中心 placement/adopt 组租约）")
     if admin and gateway_path.startswith("/api/lora"):
         owner = "仅管理员Key通过BFF；但X-Lora-Key被剥离，上游require_lora_write返回403，当前端到端不可用；LoRA资产另有owner/visibility元数据"
     elif admin:
         owner = "仅管理员Key；普通用户Key返回403且不转发上游"
     elif gateway_path == "/api/models":
-        owner = "有效用户或管理员Key；只读模型状态，无业务owner"
+        owner = "有效用户或管理员Key；只读模型/组状态，无业务owner"
     elif gateway_path == "/api/speak":
-        owner = "有效用户或管理员Key；同步任务与tts_jobs无持久owner"
+        owner = "有效用户或管理员Key；同步任务与tts_jobs无持久owner；结果按owner写 tts_audio/cluster_objects"
     elif gateway_path.startswith("/api/voices"):
-        owner = "有效用户或管理员Key；音色无持久owner"
+        owner = "有效用户或管理员Key；网关音色资产按owner/visibility与组作用域定位"
     elif gateway_path.startswith("/api/lora"):
-        owner = "有效用户或管理员Key；中心剥离原caller并统一使用TTS_GATEWAY_KEY，上游service:gateway admin可见全部，不按原caller owner/visibility过滤"
+        owner = "有效用户或管理员Key；中心剥离原caller并统一使用TTS_GATEWAY_KEY，上游service:gateway admin可见全部，不按原caller owner/visibility过滤（已知待办）"
     else:
         owner = "有效用户或管理员Key；只读状态/元数据，无业务owner过滤"
 
     if gateway_path == "/api/load":
-        storage = f"srv-d314847b：TTS网关模型加载与worker进程；{lease}"
-        switch = "只操作当前srv-d314847b；切换不会迁移原节点模型状态，已发出的请求不得换机重放"
-        p2a = "not_applicable"
+        storage = f"节点 TTS网关模型加载与worker进程；{lease}"
+        switch = "中心 placement/adopt 选组分配租约后透传节点网关；已发出的请求不得换机重放"
+        p2a = "implemented"
     elif gateway_path == "/api/unload":
-        storage = f"srv-d314847b：TTS网关模型卸载与worker进程；{lease}"
-        switch = "只操作当前srv-d314847b；切换不会迁移原节点模型状态，已发出的请求不得换机重放"
-        p2a = "not_applicable"
+        storage = f"节点 TTS网关模型卸载与worker进程；{lease}"
+        switch = "仅按已选组作用域卸载；无关 GPU 组保留，已发出的请求不得换机重放"
+        p2a = "implemented"
     elif gateway_path == "/api/models":
-        storage = f"srv-d314847b：TTS网关模型/worker只读状态；{lease}"
-        switch = "只读当前srv-d314847b；换目标不会保留原节点模型视图"
-        p2a = "pending_origin"
+        storage = f"live TTS 节点网关模型/worker只读状态；{lease}"
+        switch = "中心按 live 节点 fanout/状态聚合并标注 unavailable；不是固定单节点"
+        p2a = "implemented"
     elif gateway_path == "/api/speak":
-        storage = f"srv-d314847b：同步WAV、worker进程与tts_jobs.db；{lease}"
-        switch = "同步WAV无需回查；任务只在srv-d314847b执行，已发出失败禁止换机重放；tts_jobs仍按原节点读取"
-        p2a = "pending_owner_and_origin"
+        storage = f"节点同步WAV、worker进程、tts_jobs.db 与 tts_audio/cluster_objects；{lease}"
+        switch = "同步WAV无需回查；任务只在 placement 所选节点执行，已发出失败禁止换机重放；结果对象按 server_id 回源"
+        p2a = "implemented"
     elif gateway_path.startswith("/api/voices"):
-        storage = f"srv-d314847b：tts_multi VOICES_DIR音色音频与元数据；{lease}"
-        switch = "音色绑定srv-d314847b；必须回源资产原节点，缺失/不可达失败，禁止换机重试"
-        p2a = "pending_owner_and_origin"
+        storage = f"节点 tts_multi VOICES_DIR音色音频与元数据（含owner/组作用域）；{lease}"
+        switch = "音色绑定资产原节点/组；按 owner/visibility 鉴权并回源，缺失/不可达失败，禁止换机重试"
+        p2a = "implemented"
     elif gateway_path.startswith("/api/lora"):
-        storage = f"srv-d314847b：LORA_ROOT适配器文件、owner/visibility元数据与worker状态；{lease}"
-        switch = (
-            "LoRA文件绑定srv-d314847b；未来必须回源资产原节点，缺失/不可达失败，禁止换机重试"
-            if method == "GET" else
-            "当前端到端403不可用，修复跨层写身份前不得当作可用接口；LoRA文件绑定srv-d314847b，禁止换机重试"
-        )
-        p2a = "pending_owner_and_origin" if method == "GET" else "pending_origin"
+        storage = f"节点 LORA_ROOT适配器文件、owner/visibility元数据与worker状态；{lease}"
+        if method == "GET":
+            switch = "LoRA资产按 owner/visibility 过滤；中心当前统一以网关服务身份转发（已知待办）"
+            p2a = "pending_lora_caller_identity"
+        else:
+            switch = "当前端到端403不可用，修复跨层写身份前不得当作可用接口；LoRA文件绑定原节点，禁止换机重试"
+            p2a = "pending_lora_write_identity"
     elif gateway_path == "/api/pronunciation/capabilities":
-        storage = f"srv-d314847b：模型发音能力只读配置；{lease}"
-        switch = "只读当前srv-d314847b模型能力；换目标可能得到不同能力视图"
-        p2a = "pending_origin"
+        storage = f"节点模型发音能力只读配置；{lease}"
+        switch = "只读 live 节点/组模型能力；换目标可能得到不同能力视图"
+        p2a = "implemented"
     else:
-        storage = f"srv-d314847b：queue_sched/worker/tts_jobs统计只读状态；{lease}"
-        switch = "只读当前srv-d314847b；换目标不会保留原节点状态或任务视图"
-        p2a = "pending_origin"
+        storage = f"节点 queue_sched/worker/tts_jobs统计只读状态；{lease}"
+        switch = "只读 live 节点/组状态；换目标不会保留原节点状态或任务视图"
+        p2a = "implemented"
+    entry = "center_tts_state_fanout" if is_get else "center_placement_adopt"
+    sid = "dynamic_tts_servers" if is_get else "placement_selected"
     return _base(
-        "bff", method, path, "TTS", "center_domain_target", "srv-d314847b",
-        storage, "srv-d314847b", owner, switch, p2a, coverage="known_contract",
+        "bff", method, path, "TTS", entry, sid,
+        storage, sid, owner, switch, p2a, coverage="known_contract",
     )
 
 
@@ -818,27 +829,28 @@ def make_tts_gateway_row(method, path):
     admin_paths = {"/api/drain", "/api/load", "/api/unload", "/api/train", "/api/unblock"}
     lora_path = path.startswith("/api/lora")
     object_path = path.startswith(("/api/tts/jobs", "/api/voices", "/api/speak")) or lora_path
+    sid = "node_local"
     if path == "/api/tts/jobs":
-        storage = "srv-d314847b：网关tts_jobs.db（无owner/server_id）"
+        storage = "当前节点：网关tts_jobs.db（无owner/server_id）"
         owner = "有效API Key/网关服务Key；任务记录无owner过滤"
-        p2a = "pending_owner_and_origin"
+        p2a = "not_applicable"
     elif path.startswith("/api/voices"):
-        storage = "srv-d314847b：tts_multi VOICES_DIR音色音频与元数据（无owner/server_id）"
-        owner = "有效API Key/网关服务Key；音色无owner过滤"
-        p2a = "pending_owner_and_origin"
+        storage = "当前节点：tts_multi VOICES_DIR音色音频与元数据（组作用域）"
+        owner = "有效API Key/网关服务Key；音色按组作用域/调用方定位"
+        p2a = "implemented"
     elif lora_path:
-        storage = "srv-d314847b：LORA_ROOT适配器文件及owner/visibility元数据（无server_id）"
+        storage = "当前节点：LORA_ROOT适配器文件及owner/visibility元数据（无server_id）"
         if method == "GET":
             owner = "有效API Key/网关服务Key；按adapter owner/visibility过滤"
         else:
             owner = "仅X-Lora-Key匹配LORA_WRITE_KEY的服务写身份；普通API/admin Key不能替代"
-        p2a = "pending_origin"
+        p2a = "implemented"
     elif path == "/api/speak":
-        storage = "srv-d314847b：同步WAV响应、worker进程与tts_jobs.db；Qwen回调BFF另落tts_audio"
-        owner = "有效API Key/网关服务Key；同步任务与tts_jobs无owner"
-        p2a = "pending_owner_and_origin"
+        storage = "当前节点：同步WAV响应、worker进程与tts_jobs.db；Qwen回调BFF另落tts_audio（owner/server_id）"
+        owner = "有效API Key/网关服务Key；同步任务与tts_jobs无owner；placement 组作用域"
+        p2a = "implemented"
     else:
-        storage = "srv-d314847b：tts_multi进程、queue_sched、worker池与驻留状态"
+        storage = "当前节点：tts_multi进程、queue_sched、worker池与驻留状态（placement 组作用域）"
         if path in admin_paths:
             owner = "网关服务Key或admin API Key；普通用户Key返回403"
         elif path == "/health":
@@ -847,14 +859,14 @@ def make_tts_gateway_row(method, path):
             owner = "有效API Key/网关服务Key；只读无业务对象owner"
         p2a = "not_applicable"
     if lora_path:
-        switch = "LoRA资产绑定srv-d314847b；按owner/visibility鉴权并回源原节点，缺失/不可达失败，禁止换机重试"
+        switch = "LoRA资产绑定当前节点；按owner/visibility鉴权并回源原节点，缺失/不可达失败，禁止换机重试"
     elif object_path:
-        switch = "不经过中心domain_targets；只能调用srv-d314847b同节点网关，跨节点不得重放；任务/音色仍按原节点回源"
+        switch = "按中心 placement/adopt 组作用域定向到执行节点网关，跨节点不得重放；任务/音色按原节点回源"
     else:
-        switch = "不适用：srv-d314847b同节点网关控制/观测，不经中心域目标切换"
+        switch = "不适用：当前节点网关控制/观测，按组作用域隔离，不经静态域目标切换"
     return _base(
-        "tts_gateway", method, path, "TTS", "node_gateway", "srv-d314847b",
-        storage, "srv-d314847b", owner, switch, p2a,
+        "tts_gateway", method, path, "TTS", "node_gateway", sid,
+        storage, sid, owner, switch, p2a,
     )
 
 

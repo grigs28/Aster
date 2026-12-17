@@ -157,10 +157,8 @@ def test_tts_gw_catchall_rows_defer_to_subpath_contract():
             "动态按子路径/method：api/load、api/unload及非GET api/lora需管理员，"
             "其余白名单需有效调用方；见known_contract子路径行"
         )
-        assert r["storage"] == (
-            "动态透传srv-d314847b网关；租约按子路径获取或不获取，"
-            "见known_contract子路径行"
-        )
+        assert "共享 cluster_objects" in r["storage"]
+        assert r["entry"] == "center_placement_adopt_or_state"
 
 
 def test_tts_gw_known_contract_matches_allowlist_and_gateway_routes():
@@ -220,59 +218,64 @@ def test_tts_gw_known_contract_matches_allowlist_and_gateway_routes():
         elif subpath.startswith("api/lora"):
             assert r["owner"] == (
                 "有效用户或管理员Key；中心剥离原caller并统一使用TTS_GATEWAY_KEY，"
-                "上游service:gateway admin可见全部，不按原caller owner/visibility过滤"
+                "上游service:gateway admin可见全部，不按原caller owner/visibility过滤（已知待办）"
             )
-            assert r["p2a_status"] == "pending_owner_and_origin"
+            assert r["p2a_status"] == "pending_lora_caller_identity"
         else:
             assert r["owner"].startswith("有效用户或管理员Key；")
-        lease_marker = "租约=需要" if path in lease_paths else "租约=不获取"
-        assert lease_marker in r["storage"], key
+        if method == "GET":
+            assert "组作用域=只读" in r["storage"], key
+            assert r["entry"] == "center_tts_state_fanout"
+            assert r["current_sid"] == "dynamic_tts_servers"
+            assert r["expected_origin"] == "dynamic_tts_servers"
+        else:
+            assert "组作用域=需要" in r["storage"], key
+            assert r["entry"] == "center_placement_adopt"
+            assert r["current_sid"] == "placement_selected"
+            assert r["expected_origin"] == "placement_selected"
         assert r["coverage"] == "known_contract"
-        assert r["entry"] == "center_domain_target"
-        assert r["current_sid"] == "srv-d314847b"
-        assert r["expected_origin"] == "srv-d314847b"
 
 
 def test_tts_gw_admin_and_regular_rows_exact():
     assert row("bff", "POST", "/api/tts/gw/api/load") == {
         "source": "bff", "method": "POST", "path": "/api/tts/gw/api/load",
-        "domain": "TTS", "entry": "center_domain_target",
-        "current_sid": "srv-d314847b",
-        "storage": "srv-d314847b：TTS网关模型加载与worker进程；租约=需要（api/load）",
-        "expected_origin": "srv-d314847b",
+        "domain": "TTS", "entry": "center_placement_adopt",
+        "current_sid": "placement_selected",
+        "storage": "节点 TTS网关模型加载与worker进程；组作用域=需要（中心 placement/adopt 组租约）",
+        "expected_origin": "placement_selected",
         "owner": "仅管理员Key；普通用户Key返回403且不转发上游",
-        "on_target_switch": "只操作当前srv-d314847b；切换不会迁移原节点模型状态，已发出的请求不得换机重放",
-        "p2a_status": "not_applicable", "coverage": "known_contract",
+        "on_target_switch": "中心 placement/adopt 选组分配租约后透传节点网关；已发出的请求不得换机重放",
+        "p2a_status": "implemented", "coverage": "known_contract",
     }
     assert row("bff", "POST", "/api/tts/gw/api/lora/upload") == {
         "source": "bff", "method": "POST", "path": "/api/tts/gw/api/lora/upload",
-        "domain": "TTS", "entry": "center_domain_target",
-        "current_sid": "srv-d314847b",
-        "storage": "srv-d314847b：LORA_ROOT适配器文件、owner/visibility元数据与worker状态；租约=不获取",
-        "expected_origin": "srv-d314847b",
+        "domain": "TTS", "entry": "center_placement_adopt",
+        "current_sid": "placement_selected",
+        "storage": "节点 LORA_ROOT适配器文件、owner/visibility元数据与worker状态；组作用域=需要（中心 placement/adopt 组租约）",
+        "expected_origin": "placement_selected",
         "owner": "仅管理员Key通过BFF；但X-Lora-Key被剥离，上游require_lora_write返回403，当前端到端不可用；LoRA资产另有owner/visibility元数据",
-        "on_target_switch": "当前端到端403不可用，修复跨层写身份前不得当作可用接口；LoRA文件绑定srv-d314847b，禁止换机重试",
-        "p2a_status": "pending_origin", "coverage": "known_contract",
+        "on_target_switch": "当前端到端403不可用，修复跨层写身份前不得当作可用接口；LoRA文件绑定原节点，禁止换机重试",
+        "p2a_status": "pending_lora_write_identity", "coverage": "known_contract",
     }
     assert row("bff", "GET", "/api/tts/gw/api/models") == {
         "source": "bff", "method": "GET", "path": "/api/tts/gw/api/models",
-        "domain": "TTS", "entry": "center_domain_target",
-        "current_sid": "srv-d314847b",
-        "storage": "srv-d314847b：TTS网关模型/worker只读状态；租约=不获取",
-        "expected_origin": "srv-d314847b",
-        "owner": "有效用户或管理员Key；只读模型状态，无业务owner",
-        "on_target_switch": "只读当前srv-d314847b；换目标不会保留原节点模型视图",
-        "p2a_status": "pending_origin", "coverage": "known_contract",
+        "domain": "TTS", "entry": "center_tts_state_fanout",
+        "current_sid": "dynamic_tts_servers",
+        "storage": "live TTS 节点网关模型/worker只读状态；组作用域=只读（不建租约）",
+        "expected_origin": "dynamic_tts_servers",
+        "owner": "有效用户或管理员Key；只读模型/组状态，无业务owner",
+        "on_target_switch": "中心按 live 节点 fanout/状态聚合并标注 unavailable；不是固定单节点",
+        "p2a_status": "implemented", "coverage": "known_contract",
     }
     assert row("bff", "POST", "/api/tts/gw/api/speak") == {
         "source": "bff", "method": "POST", "path": "/api/tts/gw/api/speak",
-        "domain": "TTS", "entry": "center_domain_target",
-        "current_sid": "srv-d314847b",
-        "storage": "srv-d314847b：同步WAV、worker进程与tts_jobs.db；租约=需要（api/speak）",
-        "expected_origin": "srv-d314847b",
-        "owner": "有效用户或管理员Key；同步任务与tts_jobs无持久owner",
-        "on_target_switch": "同步WAV无需回查；任务只在srv-d314847b执行，已发出失败禁止换机重放；tts_jobs仍按原节点读取",
-        "p2a_status": "pending_owner_and_origin", "coverage": "known_contract",
+        "domain": "TTS", "entry": "center_placement_adopt",
+        "current_sid": "placement_selected",
+        "storage": "节点同步WAV、worker进程、tts_jobs.db 与 tts_audio/cluster_objects；组作用域=需要（中心 placement/adopt 组租约）",
+        "expected_origin": "placement_selected",
+        "owner": "有效用户或管理员Key；同步任务与tts_jobs无持久owner；结果按owner写 tts_audio/cluster_objects",
+        "on_target_switch": "同步WAV无需回查；任务只在 placement 所选节点执行，已发出失败禁止换机重放；结果对象按 server_id 回源",
+        "p2a_status": "implemented", "coverage": "known_contract",
     }
 
 
@@ -281,29 +284,29 @@ def test_bff_lora_get_uses_gateway_service_admin_not_original_caller():
         r = row("bff", "GET", path)
         assert r["owner"] == (
             "有效用户或管理员Key；中心剥离原caller并统一使用TTS_GATEWAY_KEY，"
-            "上游service:gateway admin可见全部，不按原caller owner/visibility过滤"
+            "上游service:gateway admin可见全部，不按原caller owner/visibility过滤（已知待办）"
         )
-        assert r["p2a_status"] == "pending_owner_and_origin"
+        assert r["p2a_status"] == "pending_lora_caller_identity"
         assert "owner/visibility元数据" in r["storage"]
     # 同一上游接口直连时才按原请求身份过滤；两层不能共用一句owner描述。
     direct = row("tts_gateway", "GET", "/api/lora")
     assert direct["owner"] == "有效API Key/网关服务Key；按adapter owner/visibility过滤"
-    assert direct["p2a_status"] == "pending_origin"
+    assert direct["p2a_status"] == "implemented"
 
 
 def test_tts_gateway_lora_assets_and_admin_rows_exact():
     read_lora = row("tts_gateway", "GET", "/api/lora")
     assert read_lora["owner"] == "有效API Key/网关服务Key；按adapter owner/visibility过滤"
     assert read_lora["storage"] == (
-        "srv-d314847b：LORA_ROOT适配器文件及owner/visibility元数据（无server_id）"
+        "当前节点：LORA_ROOT适配器文件及owner/visibility元数据（无server_id）"
     )
-    assert read_lora["p2a_status"] == "pending_origin"
+    assert read_lora["p2a_status"] == "implemented"
     write_lora = row("tts_gateway", "POST", "/api/lora/upload")
     assert write_lora["owner"] == (
         "仅X-Lora-Key匹配LORA_WRITE_KEY的服务写身份；普通API/admin Key不能替代"
     )
     assert write_lora["storage"] == read_lora["storage"]
-    assert write_lora["p2a_status"] == "pending_origin"
+    assert write_lora["p2a_status"] == "implemented"
     for method, path in (
             ("POST", "/api/load"), ("POST", "/api/unload"),
             ("POST", "/api/drain"), ("POST", "/api/train"),
@@ -337,9 +340,10 @@ def test_tts_load_unload_accept_regular_session_but_preload_is_admin():
     assert exc.value.status_code == 403
     for path in ("/api/tts/load", "/api/tts/unload"):
         r = row("bff", "POST", path)
-        assert r["owner"] == "有效用户或管理员Key/会话；无业务owner"
-        assert r["p2a_status"] == "not_applicable"
-    assert row("bff", "POST", "/api/tts/preload")["owner"] == "管理员；无业务owner"
+        assert r["owner"] == "有效用户或管理员Key/会话；placement/adopt 组作用域；无业务owner"
+        assert r["p2a_status"] == "implemented"
+        assert r["entry"] == "center_placement_adopt"
+    assert row("bff", "POST", "/api/tts/preload")["owner"] == "管理员；placement/adopt 组作用域；无业务owner"
 
 
 def test_adapter_status_and_speak_require_admin_in_behavior_and_matrix():
@@ -353,8 +357,9 @@ def test_adapter_status_and_speak_require_admin_in_behavior_and_matrix():
     status = row("bff", "GET", "/api/tts/adapter/status")
     assert status["owner"] == "仅管理员；无业务owner"
     speak = row("bff", "POST", "/api/tts/adapter_speak")
-    assert speak["owner"] == "仅管理员；合成结果仍无持久业务owner"
-    assert speak["p2a_status"] == "pending_owner_and_origin"
+    assert speak["owner"] == "仅管理员；合成结果按owner写入 tts_audio（旧无owner仅管理员）"
+    assert speak["p2a_status"] == "implemented"
+    assert speak["entry"] == "center_placement_adopt"
 
 
 def test_launch_is_anonymous_center_local_and_matrix_matches():
@@ -454,13 +459,14 @@ def test_agent_public_downloads_and_dynamic_install_contract_exact():
 
 def test_tts_and_vid_library_clear_are_admin_only():
     tts_clear = row("bff", "POST", "/api/tts/history/clear")
-    assert tts_clear["owner"] == "仅管理员；清空当前节点全部tts_audio及音频文件，非普通owner操作"
-    assert tts_clear["p2a_status"] == "pending_owner_and_origin"
+    assert "仅管理员" in tts_clear["owner"]
+    assert "本机 server_id" in tts_clear["owner"]
+    assert tts_clear["p2a_status"] == "implemented"
     vid_clear = row("bff", "POST", "/api/video/library/clear")
     assert vid_clear["owner"] == "仅管理员；清空当前srv-70视频库，非普通owner操作"
     assert vid_clear["p2a_status"] == "pending_origin"
     # 普通列表仍保留各自owner语义，不能被clear的管理员分支覆盖。
-    assert "任意已认证用户" in row("bff", "GET", "/api/tts/history")["owner"]
+    assert "普通用户仅自己" in row("bff", "GET", "/api/tts/history")["owner"]
     assert "普通用户按owner" in row("bff", "GET", "/api/video/library")["owner"]
 
 
@@ -625,13 +631,13 @@ def test_known_tts_async_and_asr_history_rows_exact():
         "method": "GET",
         "path": "/api/tts/synth_job/{job_id}",
         "domain": "TTS",
-        "entry": "center_domain_target",
-        "current_sid": "srv-d314847b",
-        "storage": "srv-d314847b：_tts_synth_jobs节点内存；结果另写TTS_OUT_DIR/tts_audio（无server_id）",
-        "expected_origin": "srv-d314847b",
-        "owner": "内存job校验owner；_tts_caller未读forwarded_user；持久音频无owner",
-        "on_target_switch": "换TTS目标会404；必须按job原执行srv-d314847b回源，源不可达或进程重启均失败，禁止换机重新合成",
-        "p2a_status": "pending_owner_and_origin",
+        "entry": "center_tts_object_origin",
+        "current_sid": "object_server_id_or_live_tts_servers",
+        "storage": "节点 _tts_synth_jobs 内存 job + 持久 tts_audio/cluster_objects（owner/server_id）",
+        "expected_origin": "object_server_id_or_live_tts_servers",
+        "owner": "内存job校验owner；持久音频/历史按owner+本机server_id；旧无owner仅管理员",
+        "on_target_switch": "按对象 server_id 回源原执行节点；多节点无对象定位时拒绝跨节点猜测，源不可达失败",
+        "p2a_status": "implemented",
         "coverage": "fastapi_exact",
     }
     assert row("bff", "GET", "/api/asr/history") == {
@@ -727,7 +733,9 @@ def _matches_forward_prefixes(path):
 
 def test_every_bff_entry_agrees_with_forward_prefixes():
     forwarded_entries = {"center_domain_target", "center_domain_url_fallback",
-                         "center_namespace_placement"}
+                         "center_namespace_placement", "center_placement_adopt",
+                         "center_placement_adopt_or_state", "center_tts_state_fanout",
+                         "center_tts_data_fanout", "center_tts_object_origin"}
     for r in (x for x in ROWS if x["source"] == "bff"):
         label = f"{r['method']} {r['path']} entry={r['entry']}"
         matched = _matches_forward_prefixes(r["path"])
@@ -835,7 +843,18 @@ def test_ocr_paddleocr_center_namespace_uses_center_placement():
 def test_matrix_does_not_claim_p2a_or_multi_node_completion():
     assert not any(r["p2a_status"] in {"done", "complete", "enabled"}
                    for r in ROWS)
-    assert {r["current_sid"] for r in ROWS
-            if r["entry"] == "center_domain_target"} == {"srv-d314847b"}
+    assert not any(r["current_sid"] == "srv-d314847b"
+                   for r in ROWS if r["domain"] == "TTS")
+    tts_sids = {r["current_sid"] for r in ROWS
+                if r["domain"] == "TTS"}
+    assert tts_sids <= {"placement_selected",
+                        "placement_selected_or_tts_servers",
+                        "dynamic_tts_servers", "live_tts_servers",
+                        "shared_cluster_objects_or_live_tts_servers",
+                        "object_server_id_or_live_tts_servers", "node_local"}
+    assert {r["entry"] for r in ROWS if r["domain"] == "TTS"} <= {
+        "center_placement_adopt", "center_placement_adopt_or_state",
+        "center_tts_state_fanout", "center_tts_data_fanout",
+        "center_tts_object_origin", "node_gateway", "node_internal"}
     assert {r["current_sid"] for r in ROWS
             if r["entry"] == "center_domain_url_fallback"} == {"srv-70"}
