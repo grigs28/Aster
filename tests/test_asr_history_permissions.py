@@ -54,6 +54,8 @@ def env(monkeypatch):
     old_cfg = copy.deepcopy(getattr(imagehub, "_CLUSTER_CFG", {}))
     old_settings = copy.deepcopy(imagehub._settings)
     old_groups = copy.deepcopy(getattr(imagehub, "_ASR_GROUPS", {}))
+    old_threads = dict(getattr(imagehub, "_ASR_GROUP_THREADS", {}) or {})
+    old_stop = dict(getattr(imagehub, "_ASR_GROUP_STOP", {}) or {})
     imagehub.APP_ROLE = "node"
     imagehub.NODE_TOKEN = ""
     if hasattr(imagehub, "_CLUSTER_CFG"):
@@ -61,6 +63,14 @@ def env(monkeypatch):
     if hasattr(imagehub, "_ASR_GROUPS"):
         with imagehub._ASR_GROUPS_LOCK:
             imagehub._ASR_GROUPS.clear()
+            imagehub._ASR_GROUP_THREADS.clear()
+            imagehub._ASR_GROUP_STOP.clear()
+    monkeypatch.setattr(imagehub, "_asr_group_start_renewer",
+                        lambda entry=None: None, raising=False)
+    monkeypatch.setattr(imagehub, "_asr_group_start_release_retry",
+                        lambda entry=None: None, raising=False)
+    monkeypatch.setattr(imagehub, "_cluster_cfg_cache_save",
+                        lambda *a, **k: None)
 
     key_u1 = "ak-u1-" + os.urandom(6).hex()
     key_u2 = "ak-u2-" + os.urandom(6).hex()
@@ -99,6 +109,10 @@ def env(monkeypatch):
         with imagehub._ASR_GROUPS_LOCK:
             imagehub._ASR_GROUPS.clear()
             imagehub._ASR_GROUPS.update(old_groups)
+            imagehub._ASR_GROUP_THREADS.clear()
+            imagehub._ASR_GROUP_THREADS.update(old_threads)
+            imagehub._ASR_GROUP_STOP.clear()
+            imagehub._ASR_GROUP_STOP.update(old_stop)
 
 
 def _seed(env, rows):
@@ -117,6 +131,14 @@ def _auth(key):
     return {"Authorization": "Bearer " + key}
 
 
+def _db_ids():
+    conn = imagehub.db(readonly=True)
+    try:
+        return {r[0] for r in conn.execute("SELECT id FROM asr_results")}
+    finally:
+        conn.close()
+
+
 def test_history_list_owner_and_no_owner_isolation(env):
     u1 = env["u1_owner"]
     u2 = env["u2_owner"]
@@ -129,44 +151,51 @@ def test_history_list_owner_and_no_owner_isolation(env):
         ("h-emptyowner", "", "srv-a", 410.0),
     ])
     c = TestClient(imagehub.app)
+    # 节点角色：列表也按本节点 server_id（含旧空 server_id）定位 + owner 过滤
     r = c.get("/api/asr/history?limit=50", headers=_auth(env["u1"]))
     assert r.status_code == 200, r.text
+    assert r.headers.get("cache-control") == "private, no-store"
     body = r.json()
     ids = [row["id"] for row in body["rows"]]
-    assert ids == ["h-u1-b", "h-u1-a", "h-legacy-owner"]
-    assert body["total"] == 3
+    assert ids == ["h-u1-a", "h-legacy-owner"]
+    assert body["total"] == 2
     assert all("server_id" in row for row in body["rows"])
     by_id = {row["id"]: row for row in body["rows"]}
-    assert by_id["h-u1-b"]["server_id"] == "srv-b"
+    assert by_id["h-u1-a"]["server_id"] == "srv-a"
     assert by_id["h-legacy-owner"]["server_id"] is None
-
-    # 普通用户按 server_id 只收窄自己的记录，不扩大权限
+    # 普通用户按 server_id 只收窄自己的记录，不扩大权限；跨节点行节点侧不可见
     r = c.get("/api/asr/history?server_id=srv-b", headers=_auth(env["u1"]))
     assert r.status_code == 200
-    assert [x["id"] for x in r.json()["rows"]] == ["h-u1-b"]
-    assert r.json()["total"] == 1
+    assert r.json()["rows"] == [] and r.json()["total"] == 0
     r = c.get("/api/asr/history?server_id=srv-a", headers=_auth(env["u1"]))
     assert [x["id"] for x in r.json()["rows"]] == ["h-u1-a"]
     r = c.get("/api/asr/history?server_id=bad/id",
               headers=_auth(env["u1"]))
     assert r.status_code == 400
+    # 节点管理员：只见本节点 + 旧空 server_id 行（含无 owner 旧行）
+    r = c.get("/api/asr/history?limit=50", headers=_auth(env["admin"]))
+    assert r.status_code == 200
+    assert r.json()["total"] == 5
+    assert {x["id"] for x in r.json()["rows"]} == {
+        "h-u1-a", "h-u2-a", "h-legacy-owner", "h-noowner", "h-emptyowner"}
 
-    # query apikey 与 Bearer 同一身份
-    r = c.get("/api/asr/history?apikey=" + env["u1"])
+    # 中心角色（共享元数据聚合）：按 owner 过滤全局并稳定排序，管理员看全局
+    imagehub.APP_ROLE = "center"
+    r = c.get("/api/asr/history?limit=50", headers=_auth(env["u1"]))
     assert r.status_code == 200
     assert [x["id"] for x in r.json()["rows"]] == [
         "h-u1-b", "h-u1-a", "h-legacy-owner"]
-
-    # 管理员看全局（含旧无 owner 行）
     r = c.get("/api/asr/history?limit=50", headers=_auth(env["admin"]))
     assert r.status_code == 200
     assert r.json()["total"] == 6
     assert {x["id"] for x in r.json()["rows"]} == {
         "h-u1-a", "h-u1-b", "h-u2-a", "h-legacy-owner",
         "h-noowner", "h-emptyowner"}
+    imagehub.APP_ROLE = "node"
 
-    # 匿名/无效凭据 401
+    # 匿名/无效凭据 401；GET 不再接受 query apikey
     assert c.get("/api/asr/history").status_code == 401
+    assert c.get("/api/asr/history?apikey=" + env["u1"]).status_code == 401
     assert c.get("/api/asr/history",
                  headers=_auth("bad-key")).status_code == 401
 
@@ -183,6 +212,7 @@ def test_history_stable_order_and_pagination_with_ties(env):
         ("h-other", u2, "srv-a", 150.0),
     ]
     _seed(env, rows)
+    imagehub.APP_ROLE = "center"
     c = TestClient(imagehub.app)
     full = c.get("/api/asr/history?limit=50",
                  headers=_auth(env["u1"])).json()["rows"]
@@ -225,9 +255,7 @@ def test_history_batch_delete_owner_server_and_legacy_rules(env):
                      "apikey": env["u1"]})
     assert r.status_code == 200, r.text
     assert r.json() == {"ok": True, "deleted": 2}
-    admin_rows = c.get("/api/asr/history?limit=50",
-                       headers=_auth(env["admin"])).json()["rows"]
-    remaining = {x["id"] for x in admin_rows}
+    remaining = _db_ids()
     assert "h-d-u1-a" not in remaining and "h-d-u1-legacy" not in remaining
     assert {"h-d-u1-b", "h-d-u2-a", "h-d-noowner"} <= remaining
     # u2 记录未被 u1 影响，u2 仍只见自己的
@@ -246,15 +274,14 @@ def test_history_batch_delete_owner_server_and_legacy_rules(env):
                headers=_auth(env["admin"]),
                json={"ids": ["h-d-u2-a", "h-d-noowner", "h-d-u1-b"]})
     assert r.status_code == 200 and r.json() == {"ok": True, "deleted": 2}
-    remaining = {x["id"] for x in c.get(
-        "/api/asr/history?limit=50",
-        headers=_auth(env["admin"])).json()["rows"]}
+    remaining = _db_ids()
     assert "h-d-u1-b" in remaining
     assert "h-d-u2-a" not in remaining and "h-d-noowner" not in remaining
-    # 管理员操作不改变 owner 隔离：u1 仍只看到自己的（srv-b）行
+    # 管理员操作不改变 owner 隔离：u1 节点视角只见本节点行（srv-b 行仍留在 DB）
     u1_left = c.get("/api/asr/history?limit=50",
                     headers=_auth(env["u1"])).json()["rows"]
-    assert [x["id"] for x in u1_left] == ["h-d-u1-b"]
+    assert u1_left == []
+    assert "h-d-u1-b" in _db_ids()
     # 切到 srv-b 的身份后管理员才能删 srv-b 行
     imagehub._CLUSTER_CFG["server_id"] = "srv-b"
     r = c.post("/api/asr/history/batch-delete",
@@ -282,14 +309,11 @@ def test_history_clear_admin_only_and_server_scoped(env):
     assert r.status_code == 200, r.text
     # srv-a 行 + legacy 空 server_id 清空；srv-b 行保留
     assert r.json() == {"ok": True, "deleted": 4}
-    left = c.get("/api/asr/history?limit=50",
-                 headers=_auth(env["admin"])).json()["rows"]
-    assert [x["id"] for x in left] == ["h-c-u1-b"]
+    assert _db_ids() == {"h-c-u1-b"}
     imagehub._CLUSTER_CFG["server_id"] = "srv-b"
     r = c.post("/api/asr/history/clear", headers=_auth(env["admin"]))
     assert r.status_code == 200 and r.json()["deleted"] == 1
-    assert c.get("/api/asr/history?limit=50",
-                 headers=_auth(env["admin"])).json()["rows"] == []
+    assert _db_ids() == set()
 
 
 def test_sync_transcription_no_job_mapping_and_history_origin(monkeypatch, env):
@@ -413,15 +437,10 @@ def test_history_unknown_node_server_fails_closed_to_legacy_rows_only(env):
                headers=_auth(env["u1"]),
                json={"ids": ["h-u-a", "h-u-legacy", "h-u-legacy-other"]})
     assert r.status_code == 200 and r.json()["deleted"] == 1
-    left = {x["id"] for x in c.get(
-        "/api/asr/history?limit=50",
-        headers=_auth(env["admin"])).json()["rows"]}
+    left = _db_ids()
     assert "h-u-a" in left and "h-u-b" in left
     assert "h-u-legacy-other" in left and "h-u-legacy" not in left
     # 管理员清空同样只清无来源旧行
     r = c.post("/api/asr/history/clear", headers=_auth(env["admin"]))
     assert r.status_code == 200 and r.json()["deleted"] == 1
-    left = {x["id"] for x in c.get(
-        "/api/asr/history?limit=50",
-        headers=_auth(env["admin"])).json()["rows"]}
-    assert left == {"h-u-a", "h-u-b"}
+    assert _db_ids() == {"h-u-a", "h-u-b"}

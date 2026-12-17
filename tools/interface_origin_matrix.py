@@ -108,7 +108,8 @@ TTS_STORAGE = (
 )
 VID_STORAGE = "srv-70：_VIDEO_JOBS节点内存；VIDEO_DIR MP4+sidecar JSON（无server_id）"
 ASR_STORAGE = (
-    "srv-70：ASR网关内存队列；asr_results（有owner、无server_id）；"
+    "srv-70：ASR网关内存队列；asr_results（有owner、server_id；"
+    "节点角色按owner+本节点server_id定位，空server_id旧行按本机旧记录）；"
     "同步音频不落结果文件"
 )
 
@@ -397,28 +398,37 @@ def _asr_row(method, path):
     if path == "/api/asr/history":
         return _base(
             "bff", method, path, "ASR", "center_domain_url_fallback", "srv-70",
-            "srv-70：asr_results（SQLite/openGauss，有owner、无server_id）；输入音频不作为结果文件保存",
+            "srv-70：asr_results（SQLite/openGauss，有owner、server_id）；"
+            "节点角色按owner+本节点server_id（含空server_id旧行）过滤并按"
+            "created DESC,id DESC稳定排序；输入音频不作为结果文件保存",
             "srv-70",
-            "普通用户按owner过滤，管理员看全局；body apikey身份问题仅影响batch-delete",
-            "共享DB也只能看到无来源元数据；P2A须补server_id并按owner聚合，不能切节点冒充完整历史",
+            "普通用户按owner过滤（不可见他人/旧无owner行），管理员在节点范围内看全局；"
+            "GET仅Bearer/session，响应Cache-Control private,no-store",
+            "节点按本机server_id定位；中心切换路由后需按owner聚合/指定server_id，"
+            "不能切节点冒充完整历史",
             "pending_origin",
         )
     if path == "/api/asr/history/batch-delete":
-        owner = "按owner或管理员删除；body apikey鉴权与owner身份不一致是既有缺口"
-        storage = "srv-70：asr_results（SQLite/openGauss，有owner、无server_id）"
-        switch = "换节点不能定位原记录；P2A须修owner身份并补server_id/聚合删除，禁止跨节点盲删"
+        owner = ("普通用户仅删自己的且属于本节点server_id的行；管理员可删他人/无owner"
+                 "但仍按本节点server_id定位；节点身份未知时仅限空server_id旧行；"
+                 "body/header apikey身份一致")
+        storage = ("srv-70：asr_results（SQLite/openGauss，有owner、server_id）；"
+                   "按owner+本节点server_id（含空server_id旧行）定位")
+        switch = "节点按本机server_id定位并禁止跨节点盲删；换节点不能定位原记录"
     elif path == "/api/asr/history/clear":
-        owner = "仅管理员清空全局；无普通owner操作"
-        storage = "srv-70：asr_results（SQLite/openGauss，有owner、无server_id）"
-        switch = "当前只清srv-70；多机聚合前不得把单节点清空当作全集群清空"
+        owner = ("仅管理员；按本节点server_id（含空server_id旧行）清空，不误删他节点行；"
+                 "节点身份未知时只清空server_id旧行")
+        storage = ("srv-70：asr_results（SQLite/openGauss，有owner、server_id）；"
+                   "按本节点server_id（含空server_id旧行）定位")
+        switch = "单节点清空只作用于本节点范围，不得当作全集群清空"
     elif path in {"/api/asr/models", "/api/asr/preload"}:
-        owner = "模型只读或管理员预热；无业务owner"
+        owner = "模型只读或管理员预热；无业务owner；带placement头明确拒绝"
         storage = "srv-70：ASR网关worker/模型进程状态；无业务结果"
         switch = "只反映或操作srv-70；切换不会迁移原节点worker状态"
     else:
-        owner = "写入asr_results时owner=_request_identity；网关同步任务无独立owner"
+        owner = "写入asr_results时owner=_request_identity、server_id来自placement/本节点身份；网关同步任务无独立owner"
         storage = ASR_STORAGE
-        switch = "同步响应无结果回查；历史写哪个节点DB取决于执行节点，需记录server_id"
+        switch = "同步响应不建job映射/无结果回查；历史按执行节点记录server_id"
     return _base("bff", method, path, "ASR", "center_domain_url_fallback",
                  "srv-70", storage, "srv-70", owner, switch, "pending_origin")
 

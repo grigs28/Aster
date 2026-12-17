@@ -640,10 +640,14 @@ def test_known_tts_async_and_asr_history_rows_exact():
         "domain": "ASR",
         "entry": "center_domain_url_fallback",
         "current_sid": "srv-70",
-        "storage": "srv-70：asr_results（SQLite/openGauss，有owner、无server_id）；输入音频不作为结果文件保存",
+        "storage": "srv-70：asr_results（SQLite/openGauss，有owner、server_id）；"
+                   "节点角色按owner+本节点server_id（含空server_id旧行）过滤并按"
+                   "created DESC,id DESC稳定排序；输入音频不作为结果文件保存",
         "expected_origin": "srv-70",
-        "owner": "普通用户按owner过滤，管理员看全局；body apikey身份问题仅影响batch-delete",
-        "on_target_switch": "共享DB也只能看到无来源元数据；P2A须补server_id并按owner聚合，不能切节点冒充完整历史",
+        "owner": "普通用户按owner过滤（不可见他人/旧无owner行），管理员在节点范围内看全局；"
+                 "GET仅Bearer/session，响应Cache-Control private,no-store",
+        "on_target_switch": "节点按本机server_id定位；中心切换路由后需按owner聚合/指定server_id，"
+                            "不能切节点冒充完整历史",
         "p2a_status": "pending_origin",
         "coverage": "fastapi_exact",
     }
