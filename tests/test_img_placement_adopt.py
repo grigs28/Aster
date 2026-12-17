@@ -231,6 +231,7 @@ def img_env(monkeypatch):
                                 "target": None, "image_pending": 0})
     imagehub._comfy_state.clear()
     imagehub._comfy_state.update({"model": None, "confirmed_model": None})
+    imagehub._IMG_COMFY_STOPPED_CACHE["ts"] = 0.0
     with imagehub._IMG_GROUPS_LOCK:
         imagehub._IMG_GROUPS.clear()
     imagehub._IMG_STOPPING_SVCS.clear()
@@ -270,6 +271,7 @@ def img_env(monkeypatch):
         imagehub._state.update(old_state)
     imagehub._comfy_state.clear()
     imagehub._comfy_state.update(old_comfy)
+    imagehub._IMG_COMFY_STOPPED_CACHE["ts"] = 0.0
     _shutdown_img_group_threads()
     with imagehub._IMG_GROUPS_LOCK:
         imagehub._IMG_GROUPS.clear()
@@ -4392,17 +4394,18 @@ def test_idle_release_pool_slot_active_and_legacy_acquire_not_stopped(
     """SlotPool 槽位活跃/legacy 排队获槽窗口：不得误停活跃池槽服务。"""
     ctx, center, alive = _pool_setup_slot1(
         monkeypatch, "plc_pool_act", "lease-pool-act")
-    # 槽位→模型/池占用映射保护
+    # 兄弟槽/全局 active 不再阻塞本槽状态判定；仅本槽 SlotPool 占用才 BUSY
     with imagehub._cond:
         imagehub._state["loaded"] = "h3v"
         imagehub._state["active"] = 1
-    assert imagehub._img_state_svc_busy("h3v2") is True
+    assert imagehub._img_state_svc_busy("h3v2") is False
     with imagehub._cond:
         imagehub._state["loaded"] = None
         imagehub._state["active"] = 0
     # legacy 任务先占住 h3v2 槽位（模拟排队获槽窗口内开始运行）
     holder = imagehub._TELA_POOL.acquire(
         timeout=1, match=lambda s: s == "h3v2")
+    assert imagehub._img_state_svc_busy("h3v2") is True
     acquired = {}
     waiter_ready = threading.Event()
 
@@ -4945,3 +4948,123 @@ def test_gpu_residual_probe_unknown_or_empty_argv_fail_closed(monkeypatch):
         imagehub, "_read_proc_argv",
         lambda _pid: ["python3", "gradio_app.py", "--port", "7860"])
     assert imagehub._img_group_gpu_residual(snap) is False
+
+
+def test_pool_sibling_slot_active_does_not_block_idle_release(monkeypatch):
+    """兄弟槽 h3v 活跃/全局 active>0 时，本槽 h3v2 idle 释放不得被阻塞。"""
+    ctx, center, alive = _pool_setup_slot1(
+        monkeypatch, "plc_pool_sib", "lease-pool-sib")
+    sibling = imagehub._TELA_POOL.acquire(
+        timeout=1, match=lambda s: s == "h3v")
+    try:
+        with imagehub._cond:
+            imagehub._state["loaded"] = "h3v"
+            imagehub._state["active"] = 1
+        assert imagehub._img_state_svc_busy("h3v2") is False
+        assert imagehub._img_pool_slot_active("h3v") is True
+        stopped = []
+        _fake_stop_recorder(monkeypatch, alive, stopped)
+        imagehub._img_group_release_ref("lease-pool-sib")
+        assert stopped == ["h3v2"]
+        assert alive["h3v"] is True
+        assert imagehub._img_pool_slot_active("h3v") is True
+        assert [b for p, b in center.calls if p.endswith("/release")] == [
+            {"lease_id": "lease-pool-sib", "epoch": 1, "domain": "VID"}]
+        assert imagehub._img_group_snapshot("lease-pool-sib") is None
+    finally:
+        imagehub._TELA_POOL.release(sibling)
+        with imagehub._cond:
+            imagehub._state["loaded"] = None
+            imagehub._state["active"] = 0
+
+
+def test_gpu_residual_shared_pool_token_fallback(monkeypatch):
+    """共享池模型（k6/k6b 共用 app token）残留不能因单槽 markers 空而忽略。"""
+    snap = {"svc": "k6b", "model": "k6", "gpus": [1]}
+    monkeypatch.setattr(imagehub, "_img_group_service_owner_pids",
+                        lambda _s: set())
+    monkeypatch.setattr(imagehub, "_tts_gpu_compute_apps",
+                        lambda: [(4321, 1)])
+    monkeypatch.setattr(
+        imagehub, "_read_proc_argv",
+        lambda _pid: ["python", "-m", "uvicorn",
+                      "kandinsky6_service:app"])
+    assert imagehub._img_group_gpu_residual(snap) is True
+    monkeypatch.setattr(
+        imagehub, "_read_proc_argv",
+        lambda _pid: ["python", "-m", "uvicorn", "zimage_server:app"])
+    assert imagehub._img_group_gpu_residual(snap) is None
+    monkeypatch.setattr(
+        imagehub, "_read_proc_argv",
+        lambda _pid: ["python3", "gradio_app.py", "--port", "7860"])
+    assert imagehub._img_group_gpu_residual(snap) is False
+
+
+def test_port_listening_attribution_errors_return_none(monkeypatch):
+    """端口监听归属检查异常返回 None（fail-closed），不得当作他进程返回 False。"""
+    monkeypatch.setattr(imagehub, "_pid_on_port_strict", lambda _p: 7777)
+    monkeypatch.setattr(
+        imagehub, "_pid_matches",
+        lambda pid, key: (_ for _ in ()).throw(RuntimeError("proc error")))
+    monkeypatch.setattr(imagehub, "_read_proc_argv",
+                        lambda _pid: ["python", "other_app.py"])
+    assert imagehub._img_service_port_listening("h3") is None
+    monkeypatch.setattr(imagehub, "_pid_matches", lambda pid, key: False)
+    monkeypatch.setattr(
+        imagehub, "_img_group_argv_matches_service",
+        lambda argv, key: (_ for _ in ()).throw(RuntimeError("match error")))
+    assert imagehub._img_service_port_listening("h3") is None
+
+
+def test_h3_shared_port_health_200_not_trusted_for_comfy_listener(monkeypatch):
+    """ComfyUI 监听 5568 且 /v1/models 返回 200：不得采信为 h3 存活。"""
+    monkeypatch.setattr(imagehub, "svc_alive", lambda k, timeout=2: True)
+    monkeypatch.setattr(imagehub, "_read_pid", lambda _k: None)
+    monkeypatch.setattr(imagehub, "_pid_on_port_strict", lambda _p: 7777)
+    monkeypatch.setattr(imagehub, "_pid_matches", lambda pid, key: False)
+    monkeypatch.setattr(
+        imagehub, "_read_proc_argv",
+        lambda _pid: ["/opt/conda3/envs/imagegen/bin/python",
+                      "/opt/ComfyUI/main.py", "--port", "5568"])
+    st = imagehub._img_service_runtime_state("h3")
+    assert st["health"] is False
+    assert st["stopped"] is True and st["present"] is False
+    # 监听进程确属 h3（sd-server）时才采信 health 200
+    monkeypatch.setattr(imagehub, "_pid_matches",
+                        lambda pid, key: key == "h3")
+    st2 = imagehub._img_service_runtime_state("h3")
+    assert st2["health"] is True and st2["stopped"] is False
+    assert st2["present"] is True
+
+
+def test_comfy_stopped_probe_short_ttl_cache(monkeypatch):
+    """unit/proc 明确 stopped 时短 TTL 缓存，避免每次 direct 请求重复探测。"""
+    imagehub._img_comfy_stopped_cache_clear()
+    clock = {"t": 1000.0}
+    monkeypatch.setattr(imagehub.time, "time", lambda: clock["t"])
+    monkeypatch.setattr(imagehub, "_comfy_running", lambda timeout=2: False)
+    monkeypatch.setattr(imagehub, "_img_comfy_unit_state", lambda: False)
+    monkeypatch.setattr(imagehub, "_img_comfy_proc_scan", lambda: False)
+    calls = {"n": 0}
+    real_state = imagehub._img_comfy_process_state
+
+    def counting_state():
+        calls["n"] += 1
+        return real_state()
+
+    monkeypatch.setattr(imagehub, "_img_comfy_process_state", counting_state)
+    monkeypatch.setattr(
+        imagehub, "_img_comfy_process_present",
+        lambda: counting_state() != "stopped")
+    imagehub._stop_comfy_impl()
+    n1 = calls["n"]
+    assert n1 >= 1
+    imagehub._stop_comfy_impl()
+    assert calls["n"] == n1          # TTL 内命中缓存，不重复探测
+    clock["t"] += imagehub._IMG_COMFY_STOPPED_TTL_S + 0.5
+    imagehub._stop_comfy_impl()
+    assert calls["n"] > n1           # TTL 过期后重新探测
+    imagehub._img_comfy_stopped_cache_clear()
+    n2 = calls["n"]
+    imagehub._stop_comfy_impl()
+    assert calls["n"] > n2           # 显式清除缓存后重新探测

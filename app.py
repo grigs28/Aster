@@ -11927,11 +11927,12 @@ def _img_service_port_listening(svc_key):
         return None
     if pid is None:
         return False
+    match_error = False
     try:
         if _pid_matches(pid, svc_key):
             return True
     except Exception:
-        pass
+        match_error = True
     try:
         argv = _read_proc_argv(pid)
     except Exception:
@@ -11942,7 +11943,9 @@ def _img_service_port_listening(svc_key):
         if _img_group_argv_matches_service(argv, svc_key):
             return True
     except Exception:
-        pass
+        return None
+    if match_error:
+        return None          # 归属检查异常且 argv 未正向命中：fail-closed 未知
     # argv 可读且明确不是本服务（例如共享 5568 的 ComfyUI 进程）：端口非本服务占用
     return False
 
@@ -11969,6 +11972,13 @@ def _img_service_runtime_state(svc_key):
         container_stopped = True
     pid_alive = _img_group_pid_alive(svc_key)
     port_listening = _img_service_port_listening(svc_key)
+    if health is True and svc_key == "h3":
+        # h3 与 ComfyUI 共用 5568：健康 200 必须由 h3 自身监听进程背书，
+        # ComfyUI/代理返回 200 不采信；监听归属未知时 fail-closed 按未知。
+        if port_listening is False:
+            health = False
+        elif port_listening is None:
+            health = None
     stopped = (health is False and container_stopped
                and not pid_alive and port_listening is False)
     return {
@@ -12666,6 +12676,7 @@ def _comfy_process_identity():
 
 def ensure_comfy(timeout=240):
     """确保 ComfyUI 在运行；pending 只能由配置后的真实新进程代次确认。"""
+    _img_comfy_stopped_cache_clear()
     with _CLUSTER_CFG_LOCK:
         start_epoch = str(_CLUSTER_CFG.get("epoch") or "")
         start_revision = (_CLUSTER_CFG.get("pending_revisions") or {}).get("IMG")
@@ -13239,6 +13250,12 @@ def _comfy_running(timeout=2):
 
 _IMG_COMFY_WARN_LOCK = threading.Lock()
 _IMG_COMFY_WARN_LAST = {}
+_IMG_COMFY_STOPPED_CACHE = {"ts": 0.0}
+_IMG_COMFY_STOPPED_TTL_S = 2.0
+
+
+def _img_comfy_stopped_cache_clear():
+    _IMG_COMFY_STOPPED_CACHE["ts"] = 0.0
 
 
 def _img_comfy_warn_throttled(key, msg):
@@ -13362,8 +13379,13 @@ def _stop_comfy_impl():
     with _comfy_lock:
         _comfy_state["confirmed_model"] = None
         _comfy_state["model"] = None
+        now = time.time()
+        cached_ts = float(_IMG_COMFY_STOPPED_CACHE.get("ts") or 0.0)
+        if cached_ts > 0 and 0.0 <= now - cached_ts < _IMG_COMFY_STOPPED_TTL_S:
+            return
         state = _img_comfy_process_state()
         if not _img_comfy_process_present():
+            _IMG_COMFY_STOPPED_CACHE["ts"] = now
             return
         try:
             subprocess.run(["systemctl", "stop", "comfyui-h3"],
@@ -13374,8 +13396,10 @@ def _stop_comfy_impl():
         t0 = time.time()
         while time.time() - t0 < wait_s:
             if not _comfy_running() and not _img_comfy_process_present():
+                _IMG_COMFY_STOPPED_CACHE["ts"] = time.time()
                 return
             time.sleep(2)
+        _IMG_COMFY_STOPPED_CACHE["ts"] = 0.0
         _img_comfy_warn_throttled(
             "stop",
             f"ComfyUI 停止未在 {int(wait_s)}s 内确认（state={state}）")
@@ -29870,8 +29894,9 @@ def _img_pool_slot_active(svc_key):
 def _img_state_svc_busy(svc_key):
     """直接服务/实例池槽位是否仍有在途请求/切换启动中。
 
-    实例池的 `_state.loaded` 记录模型键（h3v/k6），槽位键（h3v2/k6b）需映射到
-    模型并检查 SlotPool 槽位占用与 `_state.active`。
+    实例池每槽互斥且 SlotPool._active 覆盖任务全生命周期：池槽仅按本槽
+    `_img_pool_slot_active(svc_key)`（及本槽 starting）判定，不因兄弟槽或全局
+    `_state.active` 阻塞本槽干完退租。
     """
     try:
         with _cond:
@@ -29886,8 +29911,6 @@ def _img_state_svc_busy(svc_key):
                 break
         if pool_model is not None:
             if _img_pool_slot_active(svc_key):
-                return True
-            if active > 0 and loaded in (svc_key, pool_model):
                 return True
         elif active > 0 and loaded == svc_key:
             return True
@@ -30125,6 +30148,34 @@ def _img_group_gpu_residual(snap):
         try:
             if _img_group_argv_matches_service(argv, svc):
                 return True
+        except Exception:
+            return None
+        # 共享池模型（如 k6/k6b 共用 kandinsky6_service:app）单槽 markers 无法唯一
+        # 归属：fallback 到该模型槽位 token；命中其它 IMG/VID 服务 token 无法归属时
+        # 返回未知 fail-closed，绝不忽略组卡上的残留计算进程。
+        try:
+            model = snap.get("model")
+            if _img_group_is_pool_slot(svc):
+                model = model or next(
+                    (m for m, slots in _IMG_POOL_SERVICES.items()
+                     if svc in slots), None)
+                pool_tokens = set()
+                for slot in _IMG_POOL_SERVICES.get(model, ()):
+                    pool_tokens.update(_img_group_service_markers(slot))
+                    slot_svc = SERVICES.get(slot) or {}
+                    app = slot_svc.get("app")
+                    if app:
+                        pool_tokens.add(str(app))
+                    cmd = slot_svc.get("cmd") or []
+                    if cmd and cmd[0]:
+                        pool_tokens.add(str(cmd[0]))
+                        base = os.path.basename(str(cmd[0]))
+                        if base:
+                            pool_tokens.add(base)
+                if any(str(a) in pool_tokens for a in argv):
+                    return True
+            if any(str(a) in _img_all_service_tokens() for a in argv):
+                return None
         except Exception:
             return None
     return False
