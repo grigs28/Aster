@@ -2181,10 +2181,78 @@ async def _node_gate(request: Request, call_next):
             IDENTITY_KEY)
         if forwarded:
             request.scope["forwarded_user"] = forwarded
-    path = request.url.path
+    # 白名单判定与 Starlette 路由同源：用不受 Host 头影响的 scope["path"]
+    confusion = _forward_target_confusion(request)
+    if confusion:
+        return _forward_target_confusion_response(confusion)
+    path = _forward_scope_path(request)
     if not _node_allowed(path):
         return JSONResponse({"error": "not found"}, status_code=404)
     return await call_next(request)
+
+
+_FORWARD_HOST_BAD_CHARS = frozenset("/?#")
+_FORWARD_PATH_BAD_CHARS = frozenset("?#")
+
+
+def _forward_scope_path(request):
+    """不受 Host 头影响的规范化请求路径：ASGI ``scope["path"]``（服务端已
+    解码、不含 query）。前缀/只读/域判定与本地路由同源；转发仍用原始
+    ``scope["raw_path"]``（见 ``_forward_raw_path``）。"""
+    try:
+        scope = request.scope
+        path = scope.get("path") if isinstance(scope, dict) else None
+    except Exception:
+        path = None
+    if path is None or not str(path):
+        # 没有 scope 的请求对象（真实 ASGI Request 必有 scope）：退回 url.path
+        try:
+            return str(request.url.path or "")
+        except Exception:
+            return ""
+    return str(path)
+
+
+def _forward_has_scope_path(request):
+    try:
+        scope = request.scope
+    except Exception:
+        return False
+    return isinstance(scope, dict) and scope.get("path") is not None
+
+
+def _forward_target_confusion(request):
+    """判定串与转发串是否可能分歧；返回原因字符串（调用方 400）或空串。
+
+    Starlette 的 ``request.url`` 用 ``Host`` 头 + ``scope["path"]`` 重拼后再
+    切分：Host 含路径分隔符或 ``?`` ``#`` 时 ``request.url.path`` 会偏离
+    ``scope["path"]``；路径解码后含 ``?`` ``#``（原请求的 ``%3F`` ``%23``）
+    同样会在重拼时被切开。转发用 ``scope["raw_path"]``，两者一旦分歧，
+    以 ``request.url.path`` 做的前缀/只读/域判定就可被绕过。
+    """
+    host = str(_forward_header(request, "host", "") or "")
+    for c in host:
+        if (c in _FORWARD_HOST_BAD_CHARS or c == chr(92)
+                or ord(c) < 0x20 or ord(c) == 0x7f):
+            return "bad_host"
+    path = _forward_scope_path(request)
+    for c in path:
+        if c in _FORWARD_PATH_BAD_CHARS or ord(c) == 0 or ord(c) == 0x7f:
+            return "bad_path"
+    if not _forward_has_scope_path(request):
+        # 判定串即 request.url.path，无转发串可比（无 scope 的请求对象）
+        return ""
+    try:
+        if request.url.path != path:
+            return "path_mismatch"
+    except Exception:
+        return "path_mismatch"
+    return ""
+
+
+def _forward_target_confusion_response(reason):
+    return JSONResponse({"error": "非法请求目标", "reason": reason},
+                        status_code=400)
 
 
 def _forward_client_ip(request):
@@ -2226,7 +2294,13 @@ def _forward_admission_reject(reason):
 async def _center_forward(request: Request, call_next):
     if APP_ROLE != "center":
         return await call_next(request)
-    path = request.url.path
+    # 判定与转发同源：前缀/只读/域判定一律用不受 Host 影响的 scope["path"]；
+    # Host 或编码 ? / # 会让 request.url.path 偏离转发串（scope["raw_path"]），
+    # 此类请求失败关闭——既不转发，也不落到中心本地路由
+    confusion = _forward_target_confusion(request)
+    if confusion:
+        return _forward_target_confusion_response(confusion)
+    path = _forward_scope_path(request)
     if not any(path == p or path.startswith(p.rstrip("/") + "/") or
                (p.endswith("/") and path.startswith(p))
                for p in _FORWARD_PREFIXES):
@@ -2259,7 +2333,11 @@ async def _center_forward(request: Request, call_next):
 
 
 def _forward_raw_path(request, fallback_path):
-    """保留客户端原始百分号编码路径；未编码中文/字节按 UTF-8 百分号编码。"""
+    """保留客户端原始百分号编码路径；未编码中文/字节按 UTF-8 百分号编码。
+
+    回退用 ``scope["path"]``（解码路径）而不是 ``request.url.path``：后者
+    受 Host 头影响，可能与判定串不同源。
+    """
     raw = None
     try:
         raw = request.scope.get("raw_path")
@@ -2270,15 +2348,18 @@ def _forward_raw_path(request, fallback_path):
             return quote_from_bytes(raw, safe=b"/:@!$&'()*+,;=-._~%")
         except Exception:
             pass
-    if isinstance(fallback_path, str):
-        return quote(fallback_path, safe="/:@!$&'()*+,;=-._~")
+    path = fallback_path if isinstance(fallback_path, str) else None
+    if path is None:
+        path = _forward_scope_path(request)
     try:
-        return quote(request.url.path, safe="/:@!$&'()*+,;=-._~")
+        return quote(path, safe="/:@!$&'()*+,;=-._~")
     except Exception:
-        return fallback_path or "/"
+        return path or "/"
 
 
 def _forward_raw_query(request):
+    # 只信 scope["query_string"]：request.url.query 由 Host 头重拼而来，Host
+    # 含 ? 时会被带偏；scope 缺失时视为无 query
     try:
         raw = request.scope.get("query_string")
     except Exception:
@@ -2291,10 +2372,7 @@ def _forward_raw_query(request):
                                     safe=b"/?:@!$&'()*+,;=-._~%[]")
         except Exception:
             pass
-    try:
-        return request.url.query or ""
-    except Exception:
-        return ""
+    return ""
 
 
 def _forward_signed_headers(base_headers, sess_user, token):
@@ -18764,8 +18842,11 @@ async def api_tts_gw(path: str, request: Request):
         gw = os.environ.get("TTS_GATEWAY_URL", "http://127.0.0.1:5576")
         key = os.environ.get("TTS_GATEWAY_KEY", "")
         url = gw + "/" + p
-        if request.url.query:
-            url += "?" + request.url.query
+        # query 只信 scope["query_string"]（request.url.query 由 Host 头重拼，
+        # Host 含 ? 时会被带偏）
+        raw_query = _forward_raw_query(request)
+        if raw_query:
+            url += "?" + raw_query
         headers = {}
         for k, v in request.headers.items():
             lk = k.lower()
