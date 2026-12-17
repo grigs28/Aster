@@ -292,6 +292,7 @@ def test_asr_valid_empty_queue_reports_real_zero(monkeypatch):
         "loaded_models": [],
         "gpu_usage": {},
         "oldest_wait_s": 0.0,
+        "models": [],
     }
     assert warn == []
 

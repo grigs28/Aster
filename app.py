@@ -16689,6 +16689,219 @@ def _node_obs_img_models(domain, sched_targets=None, deadline=None, clock=None):
     return out
 
 
+def _node_obs_asr_models(queue_snap=None, *, gateway_models=None,
+                         gateway_detail=None, deadline=None, clock=None):
+    """按本地有效 ASR 配置不可变组生成 §12.4 模型级心跳（只读、不伪造）。
+
+    - 冷节点（网关可达且配置组存在）也上报 available=true、active/queue=0、
+      loaded=false、actual_gpus=[] 与双能力标志；
+    - active/queue/oldest_wait_s 来自 ASR 网关 /api/queue；queue 为模型级
+      共享值，active 仅在组真实已加载（完整 worker 集）时上报；
+    - loaded/actual_gpus 来自网关真实 worker 状态（/api/models 与
+      /api/status/detail），按实际加载 worker 的 GPU 归属到对应组；实际 GPU
+      不在组卡或与组卡不符时不得声称已加载；
+    - 网关状态/队列快照缺失、非法或 oldest 缺测时跳过对应模型/全部模型，
+      不伪造 0、不把缺测当多机就绪。
+    """
+    try:
+        cfg = _cluster_local_server_cfg()
+    except Exception:
+        return []
+    dcfg = ((cfg.get("domains") or {}).get("ASR")
+            if isinstance(cfg, dict) else None)
+    if not isinstance(dcfg, dict) or dcfg.get("enabled") is not True:
+        return []
+    try:
+        eff_rows = placement.effective_models(cfg, "ASR")
+    except Exception:
+        return []
+    model_groups = []
+    for row in eff_rows:
+        if not isinstance(row, dict) or row.get("enabled") is not True:
+            continue
+        model = row.get("model")
+        if model not in ASR_CFG_MODELS:
+            continue
+        try:
+            groups = placement.group_candidates(cfg, "ASR", model, None)
+        except Exception:
+            groups = []
+        valid = []
+        for g in groups:
+            if not isinstance(g, dict):
+                continue
+            gid = g.get("group_id")
+            if not isinstance(gid, str) or not gid:
+                continue
+            try:
+                gpus = sorted(set(int(x) for x in (g.get("gpus") or [])))
+                workers = int(g.get("workers") or 0)
+            except (TypeError, ValueError):
+                continue
+            if not gpus or workers <= 0:
+                continue
+            valid.append((gid, gpus, workers))
+        if valid:
+            model_groups.append((model, valid))
+    if not model_groups:
+        return []
+    if not isinstance(queue_snap, dict):
+        return []
+    try:
+        _node_obs_asr_payload(queue_snap)
+    except Exception:
+        return []
+    targets = queue_snap.get("targets")
+    if not isinstance(targets, dict):
+        return []
+    stats = {}
+    for target, node in targets.items():
+        if not isinstance(target, str):
+            return []
+        if not target.startswith("asr:"):
+            continue
+        mname = target[len("asr:"):]
+        if not mname or not isinstance(node, dict):
+            return []
+        try:
+            active = _node_obs_nonneg_int(node.get("active"),
+                                          target + ".active")
+            waiting = _node_obs_nonneg_int(node.get("waiting"),
+                                           target + ".waiting")
+            oldest = _node_obs_oldest_wait(
+                node.get("oldest_wait_s"), target + ".oldest_wait_s")
+        except Exception:
+            return []
+        stats[mname] = {"active": active, "waiting": waiting,
+                        "oldest": oldest}
+    clock = clock or time.monotonic
+
+    def _timeout():
+        if deadline is None:
+            return 2.0
+        rem = deadline - clock()
+        if not math.isfinite(rem) or rem <= 0:
+            return 0.0
+        return min(2.0, float(rem))
+
+    if gateway_models is None:
+        t = _timeout()
+        if t <= 0:
+            return []
+        gateway_models = _asr_gateway_models_snapshot(timeout=t)
+    if gateway_detail is None:
+        t = _timeout()
+        if t <= 0:
+            return []
+        gateway_detail = _asr_gateway_detail_snapshot(timeout=t)
+    if (not isinstance(gateway_models, dict)
+            or gateway_models.get("ok") is not True):
+        return []
+    gm_models = gateway_models.get("models")
+    if not isinstance(gm_models, dict):
+        return []
+    if (not isinstance(gateway_detail, dict)
+            or gateway_detail.get("ok") is not True):
+        return []
+    dm_models = gateway_detail.get("models")
+    if not isinstance(dm_models, dict):
+        return []
+    with _ASR_GROUPS_LOCK:
+        ledger = [copy.deepcopy(e) for e in _ASR_GROUPS.values()
+                  if isinstance(e, dict)]
+    out = []
+    for model, groups in model_groups:
+        mrow = gm_models.get(model)
+        if not isinstance(mrow, dict):
+            continue
+        available_field = mrow.get("available")
+        if not isinstance(available_field, bool):
+            continue
+        m_workers = mrow.get("workers")
+        if not isinstance(m_workers, list) or not m_workers:
+            continue
+        workers_ok = True
+        for w in m_workers:
+            if not isinstance(w, dict):
+                workers_ok = False
+                break
+            wg = w.get("gpus")
+            alive = w.get("alive")
+            if (not isinstance(wg, list) or not wg
+                    or any(isinstance(g, bool) or not isinstance(g, int)
+                           or g < 0 for g in wg)
+                    or not isinstance(alive, bool)):
+                workers_ok = False
+                break
+        if not workers_ok:
+            continue
+        loaded_field = mrow.get("loaded")
+        if (isinstance(loaded_field, bool)
+                or not isinstance(loaded_field, int) or loaded_field < 0):
+            continue
+        drow = dm_models.get(model)
+        if not isinstance(drow, list):
+            continue
+        loaded_units = []
+        detail_ok = True
+        for item in drow:
+            if not isinstance(item, dict):
+                detail_ok = False
+                break
+            ig = item.get("gpus")
+            if (not isinstance(ig, list) or not ig
+                    or any(isinstance(g, bool) or not isinstance(g, int)
+                           or g < 0 for g in ig)):
+                detail_ok = False
+                break
+            loaded_units.append(tuple(sorted(set(ig))))
+        if not detail_ok:
+            continue
+        st = stats.get(model, {"active": 0, "waiting": 0, "oldest": None})
+        waiting = int(st.get("waiting") or 0)
+        if waiting > 0:
+            oldest = st.get("oldest")
+            if oldest is None:
+                continue
+            oldest_val = float(oldest)
+        else:
+            oldest_val = 0.0
+        for gid, gpus, workers in groups:
+            gset = set(gpus)
+            matching = [u for u in loaded_units if u and set(u) <= gset]
+            actual = set()
+            for u in matching:
+                actual.update(u)
+            loaded = bool(len(matching) >= workers
+                          and actual == gset)
+            matches = [e for e in ledger
+                       if e.get("model") == model
+                       and e.get("group_id") == gid]
+            orphan_block = any(bool(e.get("orphan_only")) for e in matches)
+            stopping = orphan_block or (bool(matches) and all(
+                bool(e.get("stopping") or e.get("releasing")
+                     or e.get("accepting") is False)
+                for e in matches))
+            available = bool(available_field and not stopping)
+            entry = {
+                "model": model,
+                "group_id": gid,
+                "active": int(st.get("active") or 0) if loaded else 0,
+                "queue": int(waiting),
+                "oldest_wait_s": round(oldest_val, 3),
+                "workers": int(workers),
+                "available": available,
+                "loaded": bool(loaded),
+                "actual_gpus": sorted(actual),
+                "placement_adopt": 1,
+                "center_placement": 1,
+            }
+            if placement.parse_model_heartbeat(entry) is not None:
+                out.append(entry)
+    out.sort(key=lambda e: (e["model"], e["group_id"]))
+    return out
+
+
 def _node_obs_loaded_models(domain, deadline=None, clock=None):
     """只从现有快照映射已驻留模型；直连需健康确认，ComfyUI 需存活+加载确认。"""
     models = []
@@ -16852,7 +17065,10 @@ def _node_domain_observation(deadline=None, clock=None):
         snap = _asr_queue_snapshot(timeout=timeout)
         if snap is None:
             raise ValueError("ASR 网关队列快照不可达或响应非法")
-        out.append(_node_obs_asr_payload(snap))
+        payload = _node_obs_asr_payload(snap)
+        payload["models"] = _node_obs_asr_models(
+            queue_snap=snap, deadline=deadline, clock=clock)
+        out.append(payload)
     except Exception as e:
         _cluster_hb_warn(
             f"节点域观测跳过 ASR: {type(e).__name__}: {str(e)[:120]}")
