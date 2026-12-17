@@ -1741,6 +1741,20 @@ def _do_transcribe(file: UploadFile, model: str, language: str,
         slot_acquired = False
         try:
             if scope is not None:
+                try:
+                    limit_s = int(_sched_params()[0])
+                except (TypeError, ValueError):
+                    limit_s = 0
+                if limit_s > 0:
+                    try:
+                        sw = int(_sched.snapshot().get("waiting") or 0)
+                    except Exception:
+                        sw = 0
+                    with _GROUP_METRICS_LOCK:
+                        gw = sum(int(e.get("waiting") or 0)
+                                 for e in _GROUP_METRICS.values())
+                    if sw + gw >= limit_s:
+                        raise queue_sched.QueueFull(limit_s, sw + gw)
                 _group_metrics_inc(scope, "waiting", 1)
                 waited = True
                 try:
