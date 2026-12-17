@@ -9841,6 +9841,16 @@ def _tts_config_busy():
             or _tts.get("state") in ("loading", "stopping")):
         return True
     try:
+        with _TTS_LEASE_CV:
+            for _e in _TTS_GROUPS.values():
+                if isinstance(_e, dict) and (
+                        int(_e.get("users") or 0) > 0
+                        or int(_e.get("active") or 0) > 0
+                        or int(_e.get("pending") or 0) > 0):
+                    return True
+    except Exception:
+        pass
+    try:
         if _sched is not None:
             t = _sched.snapshot().get("targets", {}).get("tts", {})
             if t.get("active") or t.get("waiting"):
@@ -23634,6 +23644,14 @@ def _cluster_heartbeat_once(deadline=None, clock=None):
         _asr_rearm_releasing_groups()
     except Exception:
         logger.warning("ASR 组释放重入失败", exc_info=True)
+    try:
+        _img_groups_converge_config()
+    except Exception:
+        logger.warning("IMG/VID 旧组配置收敛失败", exc_info=True)
+    try:
+        _tts_groups_converge_config()
+    except Exception:
+        logger.warning("TTS 旧组配置收敛失败", exc_info=True)
     for payload in _node_domain_observation(deadline=deadline, clock=clock):
         timeout = _CLUSTER_HB_POST_TIMEOUT_S
         if deadline is not None:
@@ -24167,6 +24185,16 @@ def _cluster_cfg_apply(data):
         except Exception as e:
             # 忙时 409：保留 pending，下个 TTL 重试
             last_error = str(getattr(e, "detail", e))[:200]
+    if ("IMG" in changed or "VID" in changed):
+        try:
+            _img_groups_converge_config()
+        except Exception:
+            logger.warning("IMG/VID 配置变更旧组收敛失败", exc_info=True)
+    if "TTS" in changed:
+        try:
+            _tts_groups_converge_config()
+        except Exception:
+            logger.warning("TTS 配置变更旧组收敛失败", exc_info=True)
     now = time.time()
     with _CLUSTER_CFG_LOCK:
         pending = []
@@ -25771,6 +25799,106 @@ def _tts_group_request_release(group_id_or_lid):
     return True
 
 
+def _tts_current_group_shapes(cfg):
+    """按当前本地配置（含 qwen legacy 回退）计算允许的 TTS 组形状集合。"""
+    allowed = {}
+    dom_cfg = ((cfg.get("domains") or {}).get("TTS")
+               if isinstance(cfg, dict) else None)
+    if not isinstance(dom_cfg, dict) or dom_cfg.get("enabled") is not True:
+        return allowed
+    models = dom_cfg.get("models")
+    models = models if isinstance(models, dict) else {}
+    try:
+        rows = placement.effective_models(cfg, "TTS")
+    except Exception:
+        rows = []
+    for row in rows:
+        if not isinstance(row, dict) or row.get("enabled") is not True:
+            continue
+        model = row.get("model")
+        if model not in TTS_CFG_MODELS:
+            continue
+        try:
+            groups = placement.group_candidates(cfg, "TTS", model, None)
+        except Exception:
+            groups = []
+        for g in groups:
+            if not isinstance(g, dict):
+                continue
+            gid = g.get("group_id")
+            if not isinstance(gid, str) or not gid:
+                continue
+            try:
+                gpus = sorted({int(x) for x in (g.get("gpus") or [])})
+                workers = int(g.get("workers") or 0)
+                mem = int(g.get("mem") or 0)
+            except (TypeError, ValueError):
+                continue
+            allowed[(model, gid)] = (gpus, workers, mem)
+    # 旧部署兼容：qwen3-tts 模型行缺失/空占位时由 TTS_WORKERS 决定组形状
+    raw_row = models.get("qwen3-tts")
+    if not (isinstance(raw_row, dict) and raw_row):
+        by_gpu = {}
+        for w in TTS_WORKERS:
+            try:
+                g = int(w.get("gpu") or 0)
+            except (TypeError, ValueError):
+                continue
+            if g < 0:
+                continue
+            by_gpu.setdefault(g, 0)
+            by_gpu[g] += 1
+        for g, n in by_gpu.items():
+            if n <= 0:
+                continue
+            gpus = [g]
+            gid = placement.make_group_id("TTS", "qwen3-tts", gpus)
+            allowed[("qwen3-tts", gid)] = (gpus, int(n), 0)
+    return allowed
+
+
+def _tts_groups_converge_config():
+    """配置变更收敛：不再符合当前配置的旧 TTS 组停止新放置 → 在途归零 →
+    停 worker/网关卸载核验 → 整组释放；已释放/符合配置的组不动。"""
+    try:
+        cfg = _cluster_local_server_cfg()
+    except Exception:
+        return 0
+    allowed = _tts_current_group_shapes(cfg)
+    ready = []
+    with _TTS_LEASE_CV:
+        for key, entry in list(_TTS_GROUPS.items()):
+            if not isinstance(entry, dict) or entry.get("orphan_only"):
+                continue
+            model = entry.get("model")
+            gid = entry.get("group_id")
+            try:
+                gpus = sorted({int(g) for g in (entry.get("gpus") or [])})
+                workers = int(entry.get("workers") or 0)
+                mem = int(entry.get("mem_budget_mb") or 0)
+            except (TypeError, ValueError):
+                gpus, workers, mem = [], -1, -1
+            if allowed.get((model, gid)) == (gpus, workers, mem):
+                continue
+            if not (entry.get("stopping") and entry.get("releasing")):
+                entry["accepting"] = False
+                entry["stopping"] = True
+                entry["releasing"] = True
+                entry["release_reason"] = entry.get("release_reason") or "config_changed"
+                entry["release_token"] = (
+                    f"{entry.get('id')}:{int(entry.get('epoch') or 0)}")
+                _TTS_LEASE_CV.notify_all()
+            if (not entry.get("users") and not entry.get("active")
+                    and not entry.get("pending")):
+                ready.append(copy.deepcopy(entry))
+    for item in ready:
+        try:
+            _tts_group_start_release_retry(item)
+        except Exception:
+            logger.warning("TTS 配置变更旧组释放重试启动失败", exc_info=True)
+    return len(ready)
+
+
 def _tts_group_start_release_retry(entry=None):
     if not isinstance(entry, dict):
         return
@@ -27022,6 +27150,131 @@ def _img_group_start_release_retry(entry):
         t.start()
 
 
+def _img_current_group_shapes(cfg):
+    """按当前本地配置计算允许的 IMG/VID 组形状集合。"""
+    allowed = {}
+    for dom in ("IMG", "VID"):
+        dcfg = ((cfg.get("domains") or {}).get(dom)
+                if isinstance(cfg, dict) else None)
+        if not isinstance(dcfg, dict) or dcfg.get("enabled") is not True:
+            continue
+        try:
+            rows = placement.effective_models(cfg, dom)
+        except Exception:
+            rows = []
+        for row in rows:
+            if not isinstance(row, dict) or row.get("enabled") is not True:
+                continue
+            model = row.get("model")
+            if model not in _CLUSTER_MODEL_DOMAINS.get(dom, ()):
+                continue
+            try:
+                groups = placement.group_candidates(cfg, dom, model, None)
+            except Exception:
+                groups = []
+            for g in groups:
+                if not isinstance(g, dict):
+                    continue
+                gid = g.get("group_id")
+                if not isinstance(gid, str) or not gid:
+                    continue
+                try:
+                    gpus = sorted({int(x) for x in (g.get("gpus") or [])})
+                    workers = int(g.get("workers") or 0)
+                    mem = int(g.get("mem") or 0)
+                except (TypeError, ValueError):
+                    continue
+                allowed[(dom, model, gid)] = (gpus, workers, mem)
+    return allowed
+
+
+def _img_groups_converge_config():
+    """配置变更收敛：不再符合当前配置的旧 IMG/VID 组停止新放置并在在途归零
+    后卸载核验→整组释放；仍符合当前配置的组不动。"""
+    try:
+        cfg = _cluster_local_server_cfg()
+    except Exception:
+        return 0
+    allowed = _img_current_group_shapes(cfg)
+    ready = []
+    with _IMG_GROUPS_LOCK:
+        for key, entry in list(_IMG_GROUPS.items()):
+            if not isinstance(entry, dict) or entry.get("orphan_only"):
+                continue
+            dom = str(entry.get("domain") or "IMG").upper()
+            model = entry.get("model")
+            gid = entry.get("group_id")
+            try:
+                gpus = sorted({int(g) for g in (entry.get("gpus") or [])})
+                workers = int(entry.get("workers") or 0)
+                mem = int(entry.get("mem_budget_mb") or 0)
+            except (TypeError, ValueError):
+                gpus, workers, mem = [], -1, -1
+            if allowed.get((dom, model, gid)) == (gpus, workers, mem):
+                continue
+            if not (entry.get("stopping") and entry.get("releasing")):
+                entry["accepting"] = False
+                entry["stopping"] = True
+                entry["releasing"] = True
+                entry["release_pending"] = True
+                entry["release_reason"] = entry.get("release_reason") or "config_changed"
+                _img_group_bump_locked(entry)
+                _img_group_stop_keepalive_locked(entry)
+            if not entry.get("users"):
+                ready.append(copy.deepcopy(entry))
+    for item in ready:
+        try:
+            _img_group_start_release_retry(item)
+        except Exception:
+            logger.warning("IMG/VID 配置变更旧组释放重试启动失败", exc_info=True)
+    return len(ready)
+
+
+_IMG_CONFIG_RELEASE_REASONS = frozenset(("config_changed", "config_disabled"))
+
+
+def _img_group_config_release_stop(lid, ep, key=None):
+    """配置变更释放：停止仍绑定在旧组上的驻留服务（同服务已被新组接管时跳过），
+    供后续卸载核验与整组释放收敛。"""
+    with _IMG_GROUPS_LOCK:
+        cur = None
+        if key is not None:
+            cand = _IMG_GROUPS.get(key)
+            if (cand is not None and str(cand.get("id") or "") == str(lid)
+                    and int(cand.get("epoch") or 0) == int(ep)):
+                cur = cand
+        if cur is None:
+            cur = _img_group_lookup_locked(lid, ep)
+        if cur is None or not cur.get("releasing") or cur.get("users"):
+            return False
+        if cur.get("orphan_only"):
+            return False
+        if cur.get("release_reason") not in _IMG_CONFIG_RELEASE_REASONS:
+            return False
+        svc = cur.get("svc")
+        if not svc:
+            return False
+        for other in _IMG_GROUPS.values():
+            if other is cur or not isinstance(other, dict):
+                continue
+            if (other.get("svc") == svc and other.get("resident")
+                    and not other.get("releasing")
+                    and not other.get("stopping")):
+                return False          # 同服务已由新组接管，不误停
+    try:
+        if svc == "comfy":
+            if _comfy_running(timeout=2):
+                _stop_comfy()
+                return True
+        else:
+            if svc_alive(svc, timeout=2):
+                stop_service(svc)
+                return True
+    except Exception:
+        logger.warning(f"IMG/VID 配置变更停止旧服务 {svc} 失败", exc_info=True)
+    return False
+
+
 def _img_group_release_retry(lid, ep, key=None, stop_ev=None):
     key = key or str(lid)
     if stop_ev is None:
@@ -27029,6 +27282,10 @@ def _img_group_release_retry(lid, ep, key=None, stop_ev=None):
     for _ in range(720):          # 最多约 1 小时；失败保留账本等待下次停止再试
         if stop_ev.is_set():
             return
+        try:
+            _img_group_config_release_stop(lid, ep, key)
+        except Exception:
+            logger.warning("IMG/VID 配置变更停止旧服务失败", exc_info=True)
         if _img_group_release_current(lid, ep):
             return
         with _IMG_GROUPS_LOCK:
@@ -27422,7 +27679,25 @@ def _img_group_release_verified(entry):
         if cur is None or set(int(g) for g in cur) & gpus:
             return False                   # 仍在组卡上运行，或用卡未知
     if containers and _img_containers_stopped(containers) is not True:
-        return False
+        # 配置变更/跨卡重启后同一容器可能已由同服务的其它 resident 组接管：
+        # 仅当旧组卡已无任何计算进程且确有权重的新 resident 组绑定时放行。
+        other_owner = False
+        lid0, ep0 = str(entry.get("id") or ""), int(entry.get("epoch") or 0)
+        with _IMG_GROUPS_LOCK:
+            for other in _IMG_GROUPS.values():
+                if not isinstance(other, dict):
+                    continue
+                if (str(other.get("id") or "") == lid0
+                        and int(other.get("epoch") or 0) == ep0):
+                    continue
+                if (other.get("svc") == svc_key
+                        and other.get("resident")
+                        and not other.get("releasing")
+                        and not other.get("stopping")):
+                    other_owner = True
+                    break
+        if not (other_owner and _img_group_gpus_clear(gpus)):
+            return False
     return _img_group_gpus_clear(gpus)
 
 

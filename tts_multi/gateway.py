@@ -1026,14 +1026,69 @@ def _scope_from_query(request):
         mem_budget_mb=q.get("mem_budget_mb"))
 
 
-def _apply_group_scope(model, pool):
-    scope = _GROUP_SCOPE.get()
+_KNOWN_GROUPS = {}            # scope shape key -> {"scope", "pool"}（旧配置组端口记录）
+_KNOWN_GROUPS_LOCK = threading.RLock()
+_KNOWN_GROUPS_MAX = 256
+
+
+def _copy_pool(pool):
+    out = []
+    for w in pool or ():
+        if not isinstance(w, dict):
+            continue
+        item = dict(w)
+        if "gpus" in item:
+            item["gpus"] = list(item.get("gpus") or [])
+        if "aux" in item:
+            item["aux"] = tuple(item.get("aux") or ())
+        out.append(item)
+    return out
+
+
+def _group_scope_shape_key(scope):
     if not isinstance(scope, dict):
-        return pool
-    if scope.get("model") != model:
-        # 其它模型仍按原全池执行卸载/状态检查；请求入口另行校验 model 一致，
-        # 不会把其它模型请求误路由到本组。
-        return pool
+        return None
+    try:
+        gpus = tuple(sorted(int(g) for g in (scope.get("gpus") or [])))
+        workers = int(scope.get("workers") or 0)
+        mem = int(scope.get("mem_budget_mb") or 0)
+    except (TypeError, ValueError):
+        return None
+    return (str(scope.get("model") or ""), str(scope.get("group_id") or ""),
+            gpus, workers, mem)
+
+
+def _known_group_record(scope, pool):
+    """记录已解析成功的组作用域端口映射，供配置变更后旧 scope 卸载/核验。"""
+    if not isinstance(scope, dict) or not pool:
+        return
+    key = _group_scope_shape_key(scope)
+    if key is None or not key[0] or not key[1] or not key[2]:
+        return
+    rec = {"scope": dict(scope), "pool": _copy_pool(pool)}
+    with _KNOWN_GROUPS_LOCK:
+        _KNOWN_GROUPS.pop(key, None)
+        _KNOWN_GROUPS[key] = rec
+        while len(_KNOWN_GROUPS) > _KNOWN_GROUPS_MAX:
+            _KNOWN_GROUPS.pop(next(iter(_KNOWN_GROUPS)))
+
+
+def _known_group_pool(model, scope):
+    if not isinstance(scope, dict) or scope.get("model") != model:
+        return []
+    key = _group_scope_shape_key(scope)
+    if key is None:
+        return []
+    with _KNOWN_GROUPS_LOCK:
+        rec = _KNOWN_GROUPS.get(key)
+        if not isinstance(rec, dict):
+            return []
+        return _copy_pool(rec.get("pool"))
+
+
+def _filter_scope_pool(model, pool, scope):
+    if not isinstance(scope, dict) or scope.get("model") != model:
+        return []
     gpus = set(scope.get("gpus") or [])
     need = int(scope.get("workers") or 0)
     filtered = [w for w in pool
@@ -1049,8 +1104,30 @@ def _apply_group_scope(model, pool):
     return filtered
 
 
+def _apply_group_scope(model, pool):
+    scope = _GROUP_SCOPE.get()
+    if not isinstance(scope, dict):
+        return pool
+    if scope.get("model") != model:
+        # 其它模型仍按原全池执行卸载/状态检查；请求入口另行校验 model 一致，
+        # 不会把其它模型请求误路由到本组。
+        return pool
+    filtered = _filter_scope_pool(model, pool, scope)
+    if filtered:
+        _known_group_record(scope, filtered)
+    return filtered
+
+
 def _pool(model):
     return _apply_group_scope(model, _pool_base(model))
+
+
+def _scope_known_or_pool(model, scope):
+    """当前配置可解析则用当前池；配置变更后旧 scope 回落已记录端口。"""
+    pool = _pool(model)
+    if pool:
+        return pool
+    return _known_group_pool(model, scope)
 
 
 _GROUP_HOLDS = {}             # (model, group_id) -> 组级释放代次状态
@@ -1175,10 +1252,14 @@ def _is_draining(model, port):
         return (model, port) in _draining
 
 
-def _alive_workers(model):
-    return [w for w in _pool(model)
+def _alive_workers_in(model, pool):
+    return [w for w in (pool or [])
             if not _is_draining(model, w["port"])
             and _alive_port(w["port"], model)]
+
+
+def _alive_workers(model):
+    return _alive_workers_in(model, _pool(model))
 
 
 def _is_loaded(port, model):
@@ -1191,10 +1272,14 @@ def _is_loaded(port, model):
         return False
 
 
-def _loaded_workers(model):
-    return [w for w in _pool(model)
+def _loaded_workers_in(model, pool):
+    return [w for w in (pool or [])
             if not _is_draining(model, w["port"])
             and _is_loaded(w["port"], model)]
+
+
+def _loaded_workers(model):
+    return _loaded_workers_in(model, _pool(model))
 
 
 def _loaded_states(model):
@@ -1888,22 +1973,39 @@ def _terminate_tracked_strict(model, ports=None):
         raise RuntimeError("strict 终止失败: " + " | ".join(errors))
 
 
-def _hard_release_model(model, initial_errors=()):
+def _hard_release_model(model, initial_errors=(), pool_override=None):
     """核验受跟踪/旧 draining/worker/aux 的全部终态后再清跟踪。
 
     在 placement 组作用域内只处理该组池子对应的进程/端口，不得误杀同模型
-    其它卡的独立组。
+    其它卡的独立组；配置变更后旧 scope 按已记录端口/已跟踪进程定位。
     """
     errors = list(initial_errors)
     scope = _GROUP_SCOPE.get()
     scoped = isinstance(scope, dict) and scope.get("model") == model
-    pool_workers = _pool(model)
+    if pool_override is not None:
+        pool_workers = _copy_pool(pool_override)
+    elif scoped:
+        pool_workers = _scope_known_or_pool(model, scope)
+    else:
+        pool_workers = _pool(model)
     scope_ports = None
     if scoped:
         scope_ports = set()
         for w in pool_workers:
             scope_ports.add(int(w["port"]))
             scope_ports.update(int(x) for x in (w.get("aux") or ()))
+        if not scope_ports:
+            # 无已知端口记录时按该模型已跟踪/draining 进程端口定位（旧配置残留）
+            with _pool_lock:
+                tracked_model_ports = sorted({
+                    int(k[1]) for k in _procs if k[0] == model}
+                    | {int(k[1]) for k in _draining if k[0] == model})
+            for port in tracked_model_ports:
+                scope_ports.add(port)
+                if WORKERS[model].get("srv_port"):
+                    scope_ports.add(port + 1)
+                scope_ports.update(int(x) for x in
+                                   WORKERS[model].get("aux", ()))
         if not scope_ports:
             if model == "qwen3-tts":
                 return
@@ -1927,6 +2029,7 @@ def _hard_release_model(model, initial_errors=()):
     if scoped:
         for w in pool_workers:
             ports.update(int(x) for x in (w.get("aux") or ()))
+        ports.update(scope_ports or ())
     for port in tracked_ports:
         ports.add(port)
         if WORKERS[model].get("srv_port"):
@@ -1986,13 +2089,16 @@ def _unload_model(model, hard=False):
     scope = _GROUP_SCOPE.get()
     scoped_qwen = (model == "qwen3-tts" and isinstance(scope, dict)
                    and scope.get("model") == model)
+    scoped_model = isinstance(scope, dict) and scope.get("model") == model
+    pool = (_scope_known_or_pool(model, scope) if scoped_model
+            else _pool(model))
     if model == "qwen3-tts" and not scoped_qwen:
         try:
             _bff_tts_unload(strict=hard)  # 先停 BFF 自管 worker，否则显存不释放
         except Exception as e:
             if hard:
                 errors.append(f"Qwen BFF: {e}")
-    for w in _pool(model):
+    for w in pool:
         if _alive_port(w["port"], model):
             try:
                 requests.post(_url(w["port"], "/unload"), timeout=120,
@@ -2001,7 +2107,8 @@ def _unload_model(model, hard=False):
                 # hard 的最终保证来自进程/端口终态，而不是健康计 0 或软响应。
                 pass
     if hard:
-        _hard_release_model(model, errors)
+        _hard_release_model(model, errors,
+                            pool_override=pool if scoped_model else None)
 
 
 _pending = {}          # model -> {port: 已派活但 worker /health 还没反映的预留数}
@@ -2113,9 +2220,14 @@ def _hard_release_budget_s(models=None):
     selected_set = set(selected)
     workers = 0
     ports = set()
+    scope_b = _GROUP_SCOPE.get()
     for model in selected:
         ports.update(WORKERS[model].get("aux", ()))
-        for w in _pool(model):
+        pool_b = _pool(model)
+        if (not pool_b and isinstance(scope_b, dict)
+                and scope_b.get("model") == model):
+            pool_b = _known_group_pool(model, scope_b)
+        for w in pool_b:
             workers += 1
             ports.add(w["port"])
             ports.update(w.get("aux") or ())
@@ -2159,11 +2271,16 @@ def health(request: Request = None):
                        for m, v in _loading.items() if v.get("n", 0) > 0}
         if scope is not None:
             model = scope["model"]
-            pool = _pool(model)
+            current_pool = _pool(model)
+            pool = current_pool or _known_group_pool(model, scope)
             if not pool and model != "qwen3-tts":
                 raise HTTPException(400, "group scope 与模型配置不匹配")
-            alive = _alive_workers(model) if pool else []
-            loaded = _loaded_workers(model)
+            if current_pool:
+                alive = _alive_workers(model)
+                loaded = _loaded_workers(model)
+            else:
+                alive = _alive_workers_in(model, pool) if pool else []
+                loaded = _loaded_workers_in(model, pool)
             scoped_loading = {k: v for k, v in loading.items() if k == model}
             key = (model, scope["group_id"])
             with _GROUP_HOLDS_LOCK:
@@ -2230,7 +2347,8 @@ def queue(request: Request = None):
                        if v.get("n", 0) > 0}
         if scope is not None:
             model = scope["model"]
-            pool = _pool(model)
+            current_pool = _pool(model)
+            pool = current_pool or _known_group_pool(model, scope)
             if not pool and model != "qwen3-tts":
                 raise HTTPException(400, "group scope 与模型配置不匹配")
             metrics = _group_metrics_snapshot(model, scope["group_id"])
@@ -2241,7 +2359,11 @@ def queue(request: Request = None):
                 "oldest_wait_s": metrics["oldest_wait_s"],
                 "concurrency": max(1, len(pool)),
             }}
-            snap["hot"] = model if _loaded_workers(model) else None
+            if current_pool:
+                snap["hot"] = model if _loaded_workers(model) else None
+            else:
+                snap["hot"] = (model if _loaded_workers_in(model, pool)
+                               else None)
             snap["loading"] = scoped_loading
             snap["loading_total"] = sum(scoped_loading.values())
             snap["group"] = dict(scope)
@@ -2295,6 +2417,10 @@ def _group_status_entries():
                 covered.update(int(x) for x in (w.get("gpus") or []))
             if covered != gpu_set:
                 continue
+            _known_group_record(
+                {"model": model, "group_id": gid, "gpus": gpus,
+                 "workers": workers,
+                 "mem_budget_mb": int(g.get("mem") or 0)}, pool_for_group)
             live = [w for w in pool_for_group
                     if int(w["port"]) in alive_ports]
             loaded_w = [w for w in pool_for_group
@@ -3242,7 +3368,7 @@ def _wait_idle_group(model, scope, timeout=HARD_WAIT_IDLE_S):
     deadline = time.monotonic() + timeout
     while True:
         metrics = _group_metrics_snapshot(model, scope["group_id"])
-        pool = _pool(model)
+        pool = _scope_known_or_pool(model, scope)
         with _pending_lock:
             pend = sum((_pending.get(model) or {}).get(int(w["port"]), 0)
                        for w in pool)
@@ -3373,7 +3499,8 @@ def unload(req: dict | None = None):
         raise HTTPException(400, "group scope model 与卸载目标不一致")
     tok = _GROUP_SCOPE.set(scope)
     try:
-        if not _pool(model) and model != "qwen3-tts":
+        if (not _pool(model) and not _known_group_pool(model, scope)
+                and model != "qwen3-tts"):
             raise HTTPException(400, "group scope 与模型配置不匹配")
         return _unload_group_inner(req, scope)
     finally:

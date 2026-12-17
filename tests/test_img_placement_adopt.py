@@ -2913,3 +2913,94 @@ def test_rebind_aborts_when_superseded_during_probe(monkeypatch):
     assert entry["releasing"] is True
     assert entry["release_pending"] is True
     assert entry["release_reason"] == "superseded"
+
+
+# ---------------------------------------------------------------------------
+# Task11 FN2：IMG/VID 配置变更旧组收敛
+# ---------------------------------------------------------------------------
+
+def test_fn2_img_config_change_converges_old_group(monkeypatch):
+    _configure_model(monkeypatch, "zimage", [0], {"0": 1}, 1)
+    center = _Center()
+    _patch_center(monkeypatch, center)
+    monkeypatch.setattr(imagehub, "_svc_alive_cached", lambda _k: False)
+    ctx = imagehub._img_placement_ensure(
+        _request(_headers(model="zimage", gpus=(0,))), "IMG", "zimage")
+    assert ctx is not None and ctx["lease_id"] == "lease-img-a"
+    retries = []
+    monkeypatch.setattr(imagehub, "_img_group_start_release_retry",
+                        lambda entry=None: retries.append(copy.deepcopy(entry)))
+    # 配置变更：模型移出 GPU0 / 禁用
+    _configure_model(monkeypatch, "zimage", [1], {"1": 1}, 1)
+    imagehub._img_groups_converge_config()
+    entry = imagehub._img_group_snapshot("lease-img-a")
+    assert entry is not None
+    assert entry["accepting"] is False
+    assert entry["stopping"] is True and entry["releasing"] is True
+    assert entry["release_reason"] == "config_changed"
+    assert retries == []          # users=1 在途未归零
+    imagehub._img_group_release_ref("lease-img-a")
+    assert len(retries) == 1 and retries[0]["id"] == "lease-img-a"
+    # 心跳不再把旧组报告为可用（旧组 shape 已不在配置）
+    models = imagehub._node_obs_img_models("IMG", sched_targets={})
+    old_gid = ctx["group_id"]
+    assert all(e.get("group_id") != old_gid for e in models)
+
+
+def test_fn2_img_config_release_stops_bound_service(monkeypatch):
+    _configure_model(monkeypatch, "zimage", [0], {"0": 1}, 1)
+    center = _Center()
+    _patch_center(monkeypatch, center)
+    monkeypatch.setattr(imagehub, "_svc_alive_cached", lambda _k: False)
+    ctx = imagehub._img_placement_ensure(
+        _request(_headers(model="zimage", gpus=(0,))), "IMG", "zimage")
+    with imagehub._IMG_GROUPS_LOCK:
+        ent = imagehub._IMG_GROUPS["lease-img-a"]
+        ent.update(users=0, resident=True, svc="zimage", svc_gpus=[0],
+                   accepting=False, stopping=True, releasing=True,
+                   release_reason="config_changed",
+                   release_pending=True)
+    order = []
+    monkeypatch.setattr(imagehub, "svc_alive",
+                        lambda key, timeout=2: key == "zimage")
+    monkeypatch.setattr(imagehub, "stop_service",
+                        lambda key: order.append(("stop", key)))
+    monkeypatch.setattr(imagehub, "_img_group_release_current",
+                        lambda lid, ep: (order.append(("release", lid)),
+                                         True)[1])
+    ev = threading.Event()
+    imagehub._img_group_release_retry("lease-img-a", 1, "lease-img-a", ev)
+    assert order == [("stop", "zimage"), ("release", "lease-img-a")]
+
+
+def test_fn2_img_release_verified_allows_container_takeover_by_new_group(
+        monkeypatch):
+    _configure_model(monkeypatch, "zimage", [0], {"0": 1}, 1)
+    center = _Center()
+    _patch_center(monkeypatch, center)
+    monkeypatch.setattr(imagehub, "_svc_alive_cached", lambda _k: False)
+    # 旧组（绑定容器服务）与新组（同服务新卡）并存
+    old = imagehub._img_group_new_entry_locked(
+        {"placement_id": "plc_old", "model": "zimage", "group_id": "g-old",
+         "gpus": [0], "workers": 1, "mem_budget_mb": 0},
+        "IMG", {"svc": "zimage", "pool": False, "gpus": [0], "slots": []},
+        "lease-old", 1, time.time() + 1800, users=0)
+    old.update(resident=True, svc="zimage", svc_gpus=[0], never_bound=False,
+               accepting=False, stopping=True, releasing=True,
+               release_reason="config_changed")
+    new = imagehub._img_group_new_entry_locked(
+        {"placement_id": "plc_new", "model": "zimage", "group_id": "g-new",
+         "gpus": [1], "workers": 1, "mem_budget_mb": 0},
+        "IMG", {"svc": "zimage", "pool": False, "gpus": [1], "slots": []},
+        "lease-new", 1, time.time() + 1800, users=1)
+    new.update(resident=True, svc="zimage", svc_gpus=[1], never_bound=False)
+    # 服务在本组旧卡上已不在驻留；容器仍被新组运行
+    with imagehub._SERVICE_GPUS_LOCK:
+        imagehub._SERVICE_GPUS["zimage"] = [1]
+    monkeypatch.setattr(imagehub, "svc_alive",
+                        lambda key, timeout=2: key == "zimage")
+    monkeypatch.setattr(imagehub, "_img_containers_stopped", lambda _c: False)
+    monkeypatch.setattr(imagehub, "_img_group_gpus_clear", lambda _g: True)
+    ok = imagehub._img_group_release_verified(old)
+    # 等容器仍运行但旧组卡无计算进程且新 resident 组接管同服务 → 放行
+    assert ok is True

@@ -495,3 +495,62 @@ def test_scoped_health_reports_group_hold_generation():
     assert h["blocked"] == {"cosyvoice3": True}
     # 全局 legacy 状态仍为 idle（组释放不影响）
     assert tg._release_op["state"] == "idle"
+
+
+def test_fn2_gateway_old_scope_unload_and_observe_after_config_change(
+        monkeypatch, tmp_path):
+    gid1 = placement.make_group_id("TTS", "cosyvoice3", [1])
+    scope = tg._group_scope_from_headers(_headers(
+        Group_Id=gid1, Model="cosyvoice3", Gpus="1", Workers="1"))
+    tok = tg._GROUP_SCOPE.set(scope)
+    try:
+        assert [(w["port"], w["gpus"]) for w in tg._pool("cosyvoice3")] == [
+            (5581, [1])]
+    finally:
+        tg._GROUP_SCOPE.reset(tok)
+    # 模拟中心配置变更：移除 GPU1 worker 配置（旧组不再出现在当前配置）
+    p = tmp_path / "settings-old.json"
+    p.write_text(json.dumps({"tts_models": {
+        "cosyvoice3": {"enabled": True, "gpus": [0], "workers": 1,
+                       "workers_map": {"0": 1}, "cards": 1,
+                       "concurrency": 1},
+        "moss": {"enabled": True, "gpus": [0], "workers": 1,
+                 "workers_map": {"0": 1}, "cards": 1, "concurrency": 1},
+    }}), encoding="utf-8")
+    monkeypatch.setattr(tg, "SETTINGS_FILE", str(p))
+    tok = tg._GROUP_SCOPE.set(scope)
+    try:
+        assert tg._pool("cosyvoice3") == []
+        known = tg._known_group_pool("cosyvoice3", scope)
+        assert [(w["port"], w["gpus"]) for w in known] == [(5581, [1])]
+    finally:
+        tg._GROUP_SCOPE.reset(tok)
+    # 旧 scope 查询/健康不再 400
+    monkeypatch.setattr(tg, "_alive_port", lambda port, model=None: False)
+    monkeypatch.setattr(tg, "_is_loaded", lambda port, model: False)
+    q = tg.queue(_req(query={"model": "cosyvoice3", "group_id": gid1,
+                             "gpus": "1", "workers": "1"}))
+    assert q["targets"]["cosyvoice3"]["active"] == 0
+    h = tg.health(_req(query={"model": "cosyvoice3", "group_id": gid1,
+                              "gpus": "1", "workers": "1"}))
+    assert h["ok"] is True
+    assert h["workers"] == {"cosyvoice3": 0}
+    # 旧 scope 卸载不 400：按已记录端口 5581 卸载与核验
+    killed = []
+    monkeypatch.setattr(tg, "_wait_idle_group", lambda model, scope, timeout=0:
+                        False)
+    monkeypatch.setattr(tg, "_with_switch_locks",
+                        lambda _m: contextlib.nullcontext())
+    monkeypatch.setattr(tg, "_terminate_tracked_strict",
+                        lambda model, ports=None: None)
+    monkeypatch.setattr(tg, "_kill_port_strict",
+                        lambda port: killed.append(port))
+    monkeypatch.setattr(tg, "_loaded_workers",
+                        lambda m: [])
+    res = tg.unload({"model": "cosyvoice3", "hard": True, "hold": True,
+                     "hold_token": "lease-old:1",
+                     "operation_id": "lease-old:1",
+                     "group_id": gid1, "gpus": [1], "workers": 1,
+                     "mem_budget_mb": 0})
+    assert res["ok"] is True and res["group_id"] == gid1
+    assert 5581 in killed

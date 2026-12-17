@@ -3240,3 +3240,68 @@ def test_fn1_keepalive_stops_renewing_when_stopping(monkeypatch):
     imagehub._tts_group_keepalive("lease-ka", 1, key)
     assert renews == []
     assert ev.calls == 1
+
+
+# ---------------------------------------------------------------------------
+# Task11 FN2：配置变更后旧组收敛（停止放置→在途归零→卸载核验→整组释放）
+# ---------------------------------------------------------------------------
+
+def test_fn2_tts_config_change_converges_active_old_group(monkeypatch):
+    _configure_model(monkeypatch, "qwen3-tts", [0], {"0": 1}, 1)
+    monkeypatch.setattr(imagehub, "TTS_WORKERS",
+                        [{"port": 5570, "gpu": 0}])
+    ctx, _ = _install_via_adopt(
+        monkeypatch, "qwen3-tts", [0], 1, "lease-cfg", 2, "plc_cfg")
+    retries = []
+    monkeypatch.setattr(imagehub, "_tts_group_start_release_retry",
+                        lambda entry=None: retries.append(copy.deepcopy(entry)))
+    # 配置变更：不再包含旧组（改为其它 GPU）
+    _configure_model(monkeypatch, "qwen3-tts", [1], {"1": 1}, 1)
+    monkeypatch.setattr(imagehub, "TTS_WORKERS",
+                        [{"port": 5571, "gpu": 1}])
+    imagehub._tts_groups_converge_config()
+    entry = imagehub._tts_group_snapshot(lease_id="lease-cfg")
+    assert entry is not None
+    assert entry["accepting"] is False
+    assert entry["stopping"] is True and entry["releasing"] is True
+    assert entry["release_reason"] == "config_changed"
+    # 仍在途（users=1）：不得立即启动释放
+    assert retries == []
+    # 请求结束 users→0：触发整组释放重试
+    imagehub._tts_lease_put(ctx["token"])
+    assert len(retries) == 1
+    assert retries[0]["id"] == "lease-cfg"
+
+
+def test_fn2_tts_config_apply_triggers_convergence(monkeypatch):
+    called = []
+    monkeypatch.setattr(imagehub, "_tts_groups_converge_config",
+                        lambda: called.append("TTS"))
+    monkeypatch.setattr(imagehub, "_img_groups_converge_config",
+                        lambda: called.append("IMG"))
+    monkeypatch.setattr(imagehub, "_apply_tts_worker_specs",
+                        lambda *a, **k: False)
+    monkeypatch.setattr(imagehub, "_save_settings", lambda: True)
+    monkeypatch.setattr(imagehub, "_cluster_cfg_cache_save", lambda _d: None)
+    monkeypatch.setattr(imagehub, "_cluster_cfg_validate", lambda d: {
+        "IMG": {"enabled": True, "models": {}, "fallback": ""},
+        "TTS": {"enabled": True, "models": {}, "tts_gpu_workers": {},
+                "fallback": ""},
+    })
+    old_cfg = copy.deepcopy(imagehub._CLUSTER_CFG)
+    try:
+        imagehub._CLUSTER_CFG.update({"epoch": "", "revision": 0,
+                                      "pending_restart": [],
+                                      "pending_revisions": {},
+                                      "pending_applied_at": {},
+                                      "pending_ready_instances": {},
+                                      "last_error": "", "retry_pending": False,
+                                      "loaded": False})
+        out = imagehub._cluster_cfg_apply({
+            "epoch": "e1", "revision": 1, "server_id": "srv-x",
+            "domains": {"IMG": {}, "TTS": {}}})
+        assert out == "applied"
+        assert "IMG" in called and "TTS" in called
+    finally:
+        imagehub._CLUSTER_CFG.clear()
+        imagehub._CLUSTER_CFG.update(old_cfg)
