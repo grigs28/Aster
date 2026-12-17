@@ -19647,28 +19647,31 @@ def _img_adopt_placement(request, domain, model=None, backend=None):
                     entry = _img_group_new_entry_locked(
                         meta, dom, plan, lid, ep, float(exp), users=1)
                 else:
-                    # 中心已确认该租约有效：取消进行中的释放，恢复接单
-                    stale = bool(
-                        entry.get("stopping") or entry.get("releasing")
-                        or entry.get("release_pending")
-                        or entry.get("superseded_by")
-                        or (entry.get("resident")
-                            and not _img_group_bound_service_live(entry)))
+                    # 中心已确认该租约有效：恢复接单。只有确认旧绑定服务仍真实
+                    # 存活且用卡==组卡（且未被新组接管）才可清释放标记并保持驻留；
+                    # 否则清除 stale resident 并保留 release_pending 以便失败时释放。
+                    service_live = bool(
+                        entry.get("resident")
+                        and not entry.get("superseded_by")
+                        and _img_group_bound_service_live(entry))
                     entry["users"] = int(entry.get("users") or 0) + 1
                     entry["expires"] = max(float(entry.get("expires") or 0.0),
                                            float(exp))
                     entry["accepting"] = True
+                    _img_group_cancel_release_retry_locked(entry)
                     entry["stopping"] = False
                     entry["releasing"] = False
-                    entry["release_pending"] = False
-                    if stale:
-                        # 旧绑定服务已停/处于停服释放窗口/已被新组接管：
-                        # 清除 stale resident，后续失败可按非驻留释放
+                    if service_live:
+                        entry["release_pending"] = False
+                        entry["superseded_by"] = None
+                    else:
+                        # 旧绑定服务已停/未起/处于停服释放窗口/被新组接管：
+                        # 重置 stale resident，保留 release_pending 重新推进释放
+                        entry["release_pending"] = True
                         entry["superseded_by"] = None
                         entry["resident"] = False
                         entry["svc"] = None
                         entry["svc_gpus"] = []
-                    _img_group_cancel_release_retry_locked(entry)
     finally:
         while pending_orphans:
             _img_group_start_release_retry(pending_orphans.pop(0))

@@ -2026,12 +2026,73 @@ def test_readopt_during_stop_window_resets_state_and_releases(monkeypatch):
     assert entry["resident"] is False and entry["svc"] is None
     assert entry["svc_gpus"] == []
     assert entry["releasing"] is False and entry["stopping"] is False
-    assert entry["release_pending"] is False
+    assert entry["release_pending"] is True     # 旧绑定服务已死：保留待释放
     imagehub._img_group_release_ref("lease-img-a")
     assert "/api/cluster/lease/release" not in center.paths()
     imagehub._img_group_release_ref("lease-img-a")
     assert "/api/cluster/lease/release" in center.paths()
     assert imagehub._img_group_snapshot("lease-img-a") is None
+
+
+def test_readopt_when_resident_service_dead_resets_and_releases(monkeypatch):
+    """I7：重 adopt 时原绑定服务已不存活但无停服标记，也重置 stale resident 并可释放。"""
+    _configure_model(monkeypatch, "zimage", [0], {"0": 1}, 1)
+    center = _Center()
+    _patch_center(monkeypatch, center)
+    ctx, center = _adopt_ctx(monkeypatch, "zimage", [0],
+                             placement_id="plc_rd", center=center)
+    started, stopped = [], []
+    _acquire_mocks(monkeypatch, started, stopped)
+    with imagehub._img_placement_scope(ctx):
+        imagehub.acquire_model("zimage")
+    assert imagehub._img_group_snapshot("lease-img-a")["resident"] is True
+    # 服务外部死亡：svc_alive False 且 _SERVICE_GPUS 已无记录
+    monkeypatch.setattr(imagehub, "svc_alive", lambda _k, timeout=2: False)
+    imagehub._SERVICE_GPUS.pop("zimage", None)
+    imagehub._img_adopt_placement(
+        _request(_headers(placement_id="plc_rd")), "IMG", "zimage",
+        backend="direct")
+    imagehub._img_placement_tls_clear()
+    entry = imagehub._img_group_snapshot("lease-img-a")
+    assert entry["resident"] is False and entry["svc"] is None
+    assert entry["svc_gpus"] == []
+    assert entry["release_pending"] is True and entry["releasing"] is False
+    imagehub._img_group_release_ref("lease-img-a")
+    assert "/api/cluster/lease/release" not in center.paths()
+    imagehub._img_group_release_ref("lease-img-a")
+    assert "/api/cluster/lease/release" in center.paths()
+    assert imagehub._img_group_snapshot("lease-img-a") is None
+
+
+def test_bind_comfy_dead_service_does_not_clear_release_pending(monkeypatch):
+    """I7：ComfyUI 未存活或可见卡不符时 bind 拒绝且不清 release_pending。"""
+    monkeypatch.setitem(imagehub._settings, "img_models", {})
+    _configure_model(monkeypatch, "qwen", [0, 1], {"0": 1, "1": 1}, 2,
+                     cards=2)
+    monkeypatch.setattr(imagehub, "_comfy_visible_gpus", lambda: [0, 1])
+    monkeypatch.setattr(imagehub, "_comfy_running", lambda timeout=2: False)
+    center = _Center()
+    _patch_center(monkeypatch, center)
+    ctx = imagehub._img_adopt_placement(
+        _request(_headers(model="qwen", gpus=(0, 1), workers=2),
+                 path="/api/edit"),
+        "IMG", "qwen", backend="comfy")
+    imagehub._img_placement_tls_clear()
+    with imagehub._IMG_GROUPS_LOCK:
+        imagehub._IMG_GROUPS["lease-img-a"]["release_pending"] = True
+    with imagehub._img_placement_scope(ctx):
+        imagehub._img_group_bind_ctx("comfy")
+    entry = imagehub._img_group_snapshot("lease-img-a")
+    assert entry["resident"] is False
+    assert entry["never_bound"] is True
+    assert entry["release_pending"] is True
+    # ComfyUI 存活但可见卡与组卡不一致同样拒绝
+    monkeypatch.setattr(imagehub, "_comfy_running", lambda timeout=2: True)
+    monkeypatch.setattr(imagehub, "_comfy_visible_gpus", lambda: [0])
+    with imagehub._img_placement_scope(ctx):
+        imagehub._img_group_bind_ctx("comfy")
+    entry = imagehub._img_group_snapshot("lease-img-a")
+    assert entry["resident"] is False and entry["release_pending"] is True
 
 
 def test_release_ref_releases_stale_resident_when_service_dead(monkeypatch):
