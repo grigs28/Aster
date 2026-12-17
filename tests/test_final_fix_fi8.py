@@ -16,18 +16,14 @@ class _NodeEnv:
     def __init__(self, monkeypatch):
         self.m = monkeypatch
         self.tmp = tempfile.TemporaryDirectory(prefix="fi8-tts-hist-")
-        self.old = {
-            "DB_PATH": imagehub.DB_PATH,
-            "schema": imagehub._schema_ready,
-            "role": imagehub.APP_ROLE,
-            "cfg": copy.deepcopy(imagehub._CLUSTER_CFG),
-            "tts_out": imagehub.TTS_OUT_DIR,
-            "objkey": imagehub._CLUSTER_OBJECTS_SCHEMA_KEY,
-        }
+        self.m.setattr(imagehub, "DB_PATH",
+                       os.path.join(self.tmp.name, "imagehub.db"))
         self.m.setattr(imagehub, "_schema_ready", False)
         self.m.setattr(imagehub, "_CLUSTER_OBJECTS_SCHEMA_KEY", None)
-        imagehub.DB_PATH = os.path.join(self.tmp.name, "imagehub.db")
-        imagehub.APP_ROLE = "node"
+        self.m.setattr(imagehub, "APP_ROLE", "node")
+        self.m.setattr(imagehub, "_CLUSTER_CFG",
+                       copy.deepcopy(imagehub._CLUSTER_CFG))
+        self.m.setattr(imagehub, "TTS_OUT_DIR", imagehub.TTS_OUT_DIR)
         self.dir_a = os.path.join(self.tmp.name, "out-a")
         self.dir_b = os.path.join(self.tmp.name, "out-b")
         os.makedirs(self.dir_a, exist_ok=True)
@@ -63,13 +59,6 @@ class _NodeEnv:
             f.write(b"RIFF" + name.encode())
 
     def close(self):
-        imagehub.DB_PATH = self.old["DB_PATH"]
-        imagehub._schema_ready = self.old["schema"]
-        imagehub.APP_ROLE = self.old["role"]
-        imagehub._CLUSTER_CFG.clear()
-        imagehub._CLUSTER_CFG.update(self.old["cfg"])
-        imagehub.TTS_OUT_DIR = self.old["tts_out"]
-        imagehub._CLUSTER_OBJECTS_SCHEMA_KEY = self.old["objkey"]
         self.tmp.cleanup()
 
 

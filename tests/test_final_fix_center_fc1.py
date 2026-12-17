@@ -96,43 +96,26 @@ class _CompatConn:
 
 @pytest.fixture
 def env(tmp_path, monkeypatch):
-    old = {
-        "DB_PATH": imagehub.DB_PATH,
-        "OUTPUT_DIR": imagehub.OUTPUT_DIR,
-        "APP_ROLE": imagehub.APP_ROLE,
-        "schema_ready": imagehub._schema_ready,
-        "obj_key": imagehub._CLUSTER_OBJECTS_SCHEMA_KEY,
-        "settings": copy.deepcopy(imagehub._settings),
-        "jobs": copy.deepcopy(imagehub._jobs),
-    }
     for k in PG_ENV:
         monkeypatch.delenv(k, raising=False)
-    imagehub.DB_PATH = str(tmp_path / "imagehub.db")
-    imagehub.OUTPUT_DIR = str(tmp_path / "output")
-    os.makedirs(imagehub.OUTPUT_DIR, exist_ok=True)
-    imagehub._schema_ready = False
-    imagehub._CLUSTER_OBJECTS_SCHEMA_KEY = None
-    imagehub._settings.clear()
-    imagehub._settings.update({
+    out_dir = str(tmp_path / "output")
+    os.makedirs(out_dir, exist_ok=True)
+    monkeypatch.setattr(imagehub, "DB_PATH", str(tmp_path / "imagehub.db"))
+    monkeypatch.setattr(imagehub, "OUTPUT_DIR", out_dir)
+    monkeypatch.setattr(imagehub, "_schema_ready", False)
+    monkeypatch.setattr(imagehub, "_CLUSTER_OBJECTS_SCHEMA_KEY", None)
+    monkeypatch.setattr(imagehub, "_settings", {
         "servers": [], "reserved_gpus": [], "local_domains": {},
         "img_models": {}, "tts_models": {}, "asr_models": {},
         "local_agent_token_hash": "",
     })
-    imagehub.APP_ROLE = "center"
+    monkeypatch.setattr(imagehub, "_jobs", copy.deepcopy(imagehub._jobs))
+    monkeypatch.setattr(imagehub, "APP_ROLE", "center")
     imagehub._ensure_schema()
     real_db = imagehub.db
     monkeypatch.setattr(imagehub, "db",
                         lambda readonly=False: _CompatConn(real_db(readonly=readonly)))
     yield monkeypatch
-    imagehub.DB_PATH = old["DB_PATH"]
-    imagehub.OUTPUT_DIR = old["OUTPUT_DIR"]
-    imagehub.APP_ROLE = old["APP_ROLE"]
-    imagehub._schema_ready = old["schema_ready"]
-    imagehub._CLUSTER_OBJECTS_SCHEMA_KEY = old["obj_key"]
-    imagehub._settings.clear()
-    imagehub._settings.update(old["settings"])
-    imagehub._jobs.clear()
-    imagehub._jobs.update(old["jobs"])
 
 
 def _make_center_node(monkeypatch, opener, sid="srv-70", token="tok-70"):

@@ -11,22 +11,13 @@ import placement
 
 @pytest.fixture
 def clean(monkeypatch):
-    old_settings = copy.deepcopy(imagehub._settings)
-    old_status = copy.deepcopy(imagehub._cluster_status)
-    old_agent = copy.deepcopy(imagehub._agent_status)
-    old_role = imagehub.APP_ROLE
-    imagehub._cluster_status.clear()
+    monkeypatch.setattr(imagehub, "_settings", copy.deepcopy(imagehub._settings))
+    monkeypatch.setattr(imagehub, "_cluster_status", {})
     with imagehub._agent_status_lock:
-        imagehub._agent_status.clear()
+        monkeypatch.setattr(imagehub, "_agent_status", {})
+    # 注册恢复点：测试内直接赋 APP_ROLE 也会在 teardown 还原
+    monkeypatch.setattr(imagehub, "APP_ROLE", imagehub.APP_ROLE)
     yield monkeypatch
-    imagehub._settings.clear()
-    imagehub._settings.update(old_settings)
-    imagehub._cluster_status.clear()
-    imagehub._cluster_status.update(old_status)
-    with imagehub._agent_status_lock:
-        imagehub._agent_status.clear()
-        imagehub._agent_status.update(old_agent)
-    imagehub.APP_ROLE = old_role
 
 
 def test_comfy_only_models_allowed_in_img_domain_and_validation(clean):

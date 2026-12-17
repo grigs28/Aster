@@ -11,18 +11,11 @@ import placement
 
 @pytest.fixture
 def center_env(monkeypatch):
-    old = {
-        "settings": copy.deepcopy(imagehub._settings),
-        "status": copy.deepcopy(imagehub._cluster_status),
-        "agent": copy.deepcopy(imagehub._agent_status),
-        "role": imagehub.APP_ROLE,
-    }
-    imagehub.APP_ROLE = "center"
-    imagehub._cluster_status.clear()
+    monkeypatch.setattr(imagehub, "APP_ROLE", "center")
+    monkeypatch.setattr(imagehub, "_cluster_status", {})
     with imagehub._agent_status_lock:
-        imagehub._agent_status.clear()
-    imagehub._settings.clear()
-    imagehub._settings.update({
+        monkeypatch.setattr(imagehub, "_agent_status", {})
+    monkeypatch.setattr(imagehub, "_settings", {
         "servers": [], "reserved_gpus": [], "local_domains": {"IMG": True},
         "img_models": {"qwen": {"enabled": True, "gpus": [0, 1],
                                 "workers": 1, "cards": 2, "concurrency": 1}},
@@ -30,14 +23,6 @@ def center_env(monkeypatch):
         "local_agent_token_hash": imagehub._agent_hash("tok-local"),
     })
     yield monkeypatch
-    imagehub._settings.clear()
-    imagehub._settings.update(old["settings"])
-    imagehub._cluster_status.clear()
-    imagehub._cluster_status.update(old["status"])
-    with imagehub._agent_status_lock:
-        imagehub._agent_status.clear()
-        imagehub._agent_status.update(old["agent"])
-    imagehub.APP_ROLE = old["role"]
 
 
 def _heartbeat(sid, model="qwen", gpus=(0, 1)):

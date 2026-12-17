@@ -11,10 +11,8 @@ import app as imagehub
 @pytest.fixture
 def voices_env(monkeypatch):
     tmp = tempfile.TemporaryDirectory(prefix="fi9-voices-")
-    old = imagehub.TTS_VOICES_DIR
     monkeypatch.setattr(imagehub, "TTS_VOICES_DIR", tmp.name)
     yield tmp.name
-    imagehub.TTS_VOICES_DIR = old
     tmp.cleanup()
 
 

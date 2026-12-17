@@ -95,37 +95,30 @@ def test_asr_models_state_route_not_legacy_gated(monkeypatch):
     assert out["ok"] is True
 
 
-def test_resolve_input_servers_restricts_domain_and_kinds():
-    tmp = tempfile.mkdtemp(prefix="minor-resolve-")
-    old = imagehub.DB_PATH
-    imagehub.DB_PATH = os.path.join(tmp, "x.db")
-    imagehub._schema_ready = False
-    imagehub._CLUSTER_OBJECTS_SCHEMA_KEY = None
+def test_resolve_input_servers_restricts_domain_and_kinds(monkeypatch, tmp_path):
+    monkeypatch.setattr(imagehub, "DB_PATH", os.path.join(str(tmp_path), "x.db"))
+    monkeypatch.setattr(imagehub, "_schema_ready", False)
+    monkeypatch.setattr(imagehub, "_CLUSTER_OBJECTS_SCHEMA_KEY", None)
+    imagehub._ensure_schema()
+    conn = imagehub.db()
     try:
-        imagehub._ensure_schema()
-        conn = imagehub.db()
-        try:
-            imagehub._cluster_objects_ensure_schema(conn)
-            conn.execute(
-                "INSERT INTO cluster_objects(object_id,server_id,domain,"
-                "kind,local_id,local_path,owner,status,created_at,updated_at)"
-                " VALUES(?,?,?,?,?,?,?,?,?,?)",
-                ("obj_" + "a" * 32, "srv-a", "IMG", "image", "x.png",
-                 "/image/x.png", "user:1", "done", 1.0, 1.0))
-            conn.commit()
-            oid = "obj_" + "a" * 32
-            assert cluster_objects.resolve_input_servers(
-                conn, {"object_id": oid}, viewer_owner="user:1",
-                is_admin=False, domain="IMG", kinds=("image",)) == {"srv-a"}
-            assert cluster_objects.resolve_input_servers(
-                conn, {"object_id": oid}, viewer_owner="user:1",
-                is_admin=False, domain="TTS", kinds=("image",)) == set()
-            assert cluster_objects.resolve_input_servers(
-                conn, {"object_id": oid}, viewer_owner="user:1",
-                is_admin=False, domain="IMG", kinds=("voice",)) == set()
-        finally:
-            conn.close()
+        imagehub._cluster_objects_ensure_schema(conn)
+        conn.execute(
+            "INSERT INTO cluster_objects(object_id,server_id,domain,"
+            "kind,local_id,local_path,owner,status,created_at,updated_at)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?)",
+            ("obj_" + "a" * 32, "srv-a", "IMG", "image", "x.png",
+             "/image/x.png", "user:1", "done", 1.0, 1.0))
+        conn.commit()
+        oid = "obj_" + "a" * 32
+        assert cluster_objects.resolve_input_servers(
+            conn, {"object_id": oid}, viewer_owner="user:1",
+            is_admin=False, domain="IMG", kinds=("image",)) == {"srv-a"}
+        assert cluster_objects.resolve_input_servers(
+            conn, {"object_id": oid}, viewer_owner="user:1",
+            is_admin=False, domain="TTS", kinds=("image",)) == set()
+        assert cluster_objects.resolve_input_servers(
+            conn, {"object_id": oid}, viewer_owner="user:1",
+            is_admin=False, domain="IMG", kinds=("voice",)) == set()
     finally:
-        imagehub.DB_PATH = old
-        imagehub._schema_ready = False
-        imagehub._CLUSTER_OBJECTS_SCHEMA_KEY = None
+        conn.close()

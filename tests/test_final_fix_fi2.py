@@ -12,21 +12,11 @@ import placement_runtime
 
 @pytest.fixture
 def center_env(monkeypatch, tmp_path):
-    old = {
-        "DB_PATH": imagehub.DB_PATH,
-        "APP_ROLE": imagehub.APP_ROLE,
-        "schema": imagehub._schema_ready,
-        "settings": copy.deepcopy(imagehub._settings),
-        "leases": copy.deepcopy(imagehub._cluster_leases),
-        "mgr": imagehub._placement_manager_instance,
-        "objkey": imagehub._CLUSTER_OBJECTS_SCHEMA_KEY,
-    }
-    imagehub.DB_PATH = str(tmp_path / "imagehub.db")
-    imagehub.APP_ROLE = "center"
-    imagehub._schema_ready = False
-    imagehub._CLUSTER_OBJECTS_SCHEMA_KEY = None
-    imagehub._settings.clear()
-    imagehub._settings.update({
+    monkeypatch.setattr(imagehub, "DB_PATH", str(tmp_path / "imagehub.db"))
+    monkeypatch.setattr(imagehub, "APP_ROLE", "center")
+    monkeypatch.setattr(imagehub, "_schema_ready", False)
+    monkeypatch.setattr(imagehub, "_CLUSTER_OBJECTS_SCHEMA_KEY", None)
+    monkeypatch.setattr(imagehub, "_settings", {
         "servers": [{
             "id": "srv-a", "address": "192.168.0.70", "agent_port": 5578,
             "enabled": True, "drain": False,
@@ -38,18 +28,11 @@ def center_env(monkeypatch, tmp_path):
         "reserved_gpus": [], "local_domains": {}, "img_models": {},
         "tts_models": {}, "asr_models": {}, "local_agent_token_hash": "",
     })
+    monkeypatch.setattr(imagehub, "_cluster_leases", {})
+    monkeypatch.setattr(imagehub, "_placement_manager_instance",
+                        imagehub._placement_manager_instance)
     imagehub._ensure_schema()
-    imagehub._cluster_leases.clear()
     yield monkeypatch
-    imagehub.DB_PATH = old["DB_PATH"]
-    imagehub.APP_ROLE = old["APP_ROLE"]
-    imagehub._schema_ready = old["schema"]
-    imagehub._settings.clear()
-    imagehub._settings.update(old["settings"])
-    imagehub._cluster_leases.clear()
-    imagehub._cluster_leases.update(old["leases"])
-    imagehub._placement_manager_instance = old["mgr"]
-    imagehub._CLUSTER_OBJECTS_SCHEMA_KEY = old["objkey"]
 
 
 class _FakeMgr:

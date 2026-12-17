@@ -10,42 +10,34 @@ import app as imagehub
 
 @pytest.fixture
 def bff_env(monkeypatch):
-    old_groups = copy.deepcopy(imagehub._TTS_GROUPS)
-    old_workers = list(imagehub.TTS_WORKERS)
-    old_tts = copy.deepcopy(imagehub._tts)
-    old_state = copy.deepcopy(imagehub._state)
-    old_pending = imagehub._state.get("image_pending", 0)
-    with imagehub._TTS_LEASE_CV:
-        imagehub._TTS_GROUPS.clear()
-        imagehub._TTS_GROUPS["lease-conf"] = {
+    groups = {
+        "lease-conf": {
             "id": "lease-conf", "epoch": 1, "gpus": [1], "users": 0,
             "active": 0, "pending": 0, "group_id": "g-conf",
             "model": "qwen3-tts", "workers": 1, "mem_budget_mb": 0,
             "accepting": True, "stopping": False, "releasing": False,
             "release_token": "", "worker_specs": [{"port": 5601, "gpu": 1}],
             "waiting_since": {}, "placement_id": "plc-c",
-        }
-        imagehub._TTS_GROUPS["lease-other"] = {
+        },
+        "lease-other": {
             "id": "lease-other", "epoch": 1, "gpus": [0], "users": 0,
             "active": 0, "pending": 0, "group_id": "g-other",
             "model": "qwen3-tts", "workers": 1, "mem_budget_mb": 0,
             "accepting": True, "stopping": False, "releasing": False,
             "release_token": "", "worker_specs": [{"port": 5600, "gpu": 0}],
             "waiting_since": {}, "placement_id": "plc-o",
-        }
-    imagehub.TTS_WORKERS[:] = [{"port": 5600, "gpu": 0},
-                               {"port": 5601, "gpu": 1}]
-    imagehub._tts.update({"active": 0, "pending": 0, "state": "ready"})
-    yield monkeypatch
+        },
+    }
     with imagehub._TTS_LEASE_CV:
-        imagehub._TTS_GROUPS.clear()
-        imagehub._TTS_GROUPS.update(old_groups)
-    imagehub.TTS_WORKERS[:] = old_workers
-    imagehub._tts.clear()
-    imagehub._tts.update(old_tts)
-    imagehub._state.clear()
-    imagehub._state.update(old_state)
-    imagehub._state["image_pending"] = old_pending
+        monkeypatch.setattr(imagehub, "_TTS_GROUPS", groups)
+    monkeypatch.setattr(imagehub, "TTS_WORKERS", [
+        {"port": 5600, "gpu": 0}, {"port": 5601, "gpu": 1}])
+    monkeypatch.setattr(imagehub, "_tts",
+                        {"active": 0, "pending": 0, "state": "ready"})
+    state = copy.deepcopy(imagehub._state)
+    state.setdefault("image_pending", 0)
+    monkeypatch.setattr(imagehub, "_state", state)
+    yield monkeypatch
 
 
 def test_bff_release_for_image_gpus_only_conflict_group_and_worker(bff_env):
