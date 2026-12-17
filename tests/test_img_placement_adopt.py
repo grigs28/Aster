@@ -26,6 +26,7 @@ import app as imagehub  # noqa: E402
 import placement  # noqa: E402
 import queue_sched  # noqa: E402
 from starlette.requests import Request  # noqa: E402
+from fastapi.testclient import TestClient  # noqa: E402
 
 
 def _request(headers, path="/v1/images/generations", method="POST"):
@@ -419,7 +420,8 @@ def test_video_generation_adopts_with_handoff_to_worker(monkeypatch):
                     json={"prompt": "t", "model": "tela"},
                     headers=_headers(domain="VID", model="h3v"))
     assert r.status_code == 200, r.text
-    assert center.paths() == ["/api/cluster/lease/adopt"]
+    assert center.paths() == ["/api/cluster/lease/adopt",
+                              "/api/cluster/objects/register"]
     jid = r.json()["id"]
     with imagehub._VIDEO_JOBS_LOCK:
         job = dict(imagehub._VIDEO_JOBS[jid])
@@ -1342,3 +1344,4 @@ def test_superseded_same_gpu_entry_releases_while_new_binding_runs(monkeypatch):
     assert entry_b["resident"] is True
     assert "/api/cluster/lease/release" in center.paths()
     imagehub._img_group_release_ref("lease-b")
+

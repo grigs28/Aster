@@ -589,8 +589,29 @@ def _cluster_object_row(method, path):
             "object_server_id",
             OBJECT_VIEWER_OWNER + "；越权403，错节点/不存在404",
             "不受域目标影响：先按对象server_id回源原节点、再次鉴权并确认删除成功后才删中心索引；"
-            "当前_cluster_object_remote_delete固定503 fail-closed且保留索引，"
-            "禁止只删索引或换节点重试",
+            "非IMG/VID或未支持kind固定503 fail-closed且保留索引，原节点404视为已删，"
+            "原节点故障502保留索引，禁止只删索引或换节点重试",
+            "pending_origin",
+        )
+    if path in {"/api/cluster/objects/{object_id}/content",
+                "/api/objects/{object_id}/content"}:
+        return _base(
+            "bff", method, path, "CENTER", "center_local", "local",
+            OBJECTS_STORAGE + "；按对象定位的原节点文件内容由server_id回源读取",
+            "object_server_id", OBJECT_VIEWER_OWNER,
+            "不适用：仅IMG/VID的image/thumbnail/job/task/video按object.server_id回源"
+            "原节点内部对象接口；本机server_id=local直接读取；原节点404透传、"
+            "不可达502，不换节点假查；非IMG/VID/未支持kind 404",
+            "pending_origin",
+        )
+    if path in {"/api/cluster/objects/batch-delete",
+                "/api/objects/batch-delete"}:
+        return _base(
+            "bff", method, path, "CENTER", "center_local", "local",
+            OBJECTS_STORAGE + "；批量项分散在不同原节点，内容/文件仍在原节点",
+            "per_object_server_id", OBJECT_VIEWER_OWNER + "；逐ID owner过滤，越权/不存在计failed",
+            "不适用：逐object_id按object.server_id回源原节点删除并确认后才删各自索引；"
+            "非IMG/VID fail-closed 503、原节点故障保留索引并计failed，禁止只删索引或换节点重试",
             "pending_origin",
         )
     if path == "/api/cluster/objects/register":
@@ -617,6 +638,34 @@ def _cluster_object_row(method, path):
     )
 
 
+def _obj_internal_row(method, path):
+    if path == "/api/internal/objects/delete":
+        storage = (
+            "节点OUTPUT_DIR/THUMB_DIR/jobs/_jobs/VIDEO_DIR/_VIDEO_JOBS；"
+            "按(domain,kind,local_id)删除本机IMG/VID对象及关联文件/缩略图/任务"
+        )
+        switch = (
+            "不受domain_targets影响；仅由中心按对象原server_id回源调用，"
+            "运行中视频任务409、不存在404，失败不得换节点重试"
+        )
+    else:
+        storage = (
+            "节点OUTPUT_DIR/THUMB_DIR/jobs/_jobs/VIDEO_DIR/_VIDEO_JOBS；"
+            "按(domain,kind,local_id)读取本机IMG/VID元素（图片/缩略图/job/任务/视频）"
+        )
+        switch = (
+            "不受domain_targets影响；仅由中心按对象原server_id回源调用，"
+            "源节点不可达失败，禁止换节点假查"
+        )
+    return _base(
+        "bff", method, path, "MULTI", "node_internal", "node_local", storage,
+        "node_local",
+        "仅节点X-Node-Token（中心/单机管理员）内部调用；无普通owner语义，"
+        "owner由上层对象索引与回源定位保证",
+        switch, "partial_admin_aggregate_only",
+    )
+
+
 def _cluster_adopt_row(method, path):
     return _base(
         "bff", method, path, "CENTER", "center_local", "local",
@@ -640,6 +689,8 @@ def make_bff_row(method, path, domain_rules):
         return _cluster_adopt_row(method, path)
     if path.startswith("/api/internal/video/"):
         return _vid_internal_row(method, path)
+    if path.startswith("/api/internal/objects/"):
+        return _obj_internal_row(method, path)
     if path == "/api/servers/videos" or path.startswith("/api/servers/videos/") \
             or (path.startswith("/api/servers/{sid}/video/")):
         return _vid_admin_row(method, path)

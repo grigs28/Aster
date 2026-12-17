@@ -1997,7 +1997,8 @@ _NODE_ALLOW_EXACT = ("/api/status", "/api/models", "/api/queue", "/api/gpu",
                      "/api/internal/preload")
 _NODE_ALLOW_PREFIX = ("/v1/", "/api/design/", "/api/video/", "/api/tts/",
                       "/api/asr/", "/api/history", "/api/jobs/", "/image/",
-                      "/thumb/", "/video/", "/api/internal/video/")
+                      "/thumb/", "/video/", "/api/internal/video/",
+                      "/api/internal/objects/")
 
 
 def _node_allowed(path):
@@ -6900,9 +6901,21 @@ def _v1_generate_impl(req: OAIImageRequest, request: Request):
         src = _find_source(res["image"])
         if src:
             _api_temp_add(src)
-    return {"created": int(time.time()), "data": data,
-            "model": key, "duration_s": res.get("duration"),
-            "size": res.get("size"), "job_id": job_id}
+    out = {"created": int(time.time()), "data": data,
+           "model": key, "duration_s": res.get("duration"),
+           "size": res.get("size"), "job_id": job_id}
+    ctx = _img_placement_current()
+    if ctx is not None:
+        # placement 请求：结果注册为全局对象并把图片 URL 指向中心对象路径
+        reg = _img_register_generated_objects(
+            ctx, image_name=res["image"], job_id=job_id)
+        img_obj = reg.get("image")
+        if img_obj:
+            data[0]["object_id"] = img_obj["object_id"]
+            if "url" in data[0]:
+                data[0]["url"] = img_obj["url"]
+        out["objects"] = reg
+    return out
 
 
 # ==================== 图片编辑（Qwen-Image-Edit-2511 直连服务） ====================
@@ -6921,7 +6934,7 @@ class EditReq(BaseModel):
     steps: int = 20
 
 
-def _api_edit_impl(req: EditReq):
+def _api_edit_impl(req: EditReq, with_job_id=False):
     if not _model_enabled("edit"):
         raise HTTPException(403, {"error": "编辑模型已禁用"})
     if not all(os.path.exists(p) for p in EDIT_NEEDS):
@@ -6949,11 +6962,14 @@ def _api_edit_impl(req: EditReq):
                              req.seed if req.seed is not None else 42, req.steps))
         if not ok:
             return {"status": "error", "error": err, "duration": dur}
-        record_job(req.prompt, ["edit"],
-                   [{"model": "edit", "status": "ok",
-                     "image": imgs[0] if imgs else None, "duration": dur}])
-        return {"status": "ok", "image": imgs[0] if imgs else None,
+        _jid = record_job(req.prompt, ["edit"],
+                          [{"model": "edit", "status": "ok",
+                            "image": imgs[0] if imgs else None, "duration": dur}])
+        _out = {"status": "ok", "image": imgs[0] if imgs else None,
                 "duration": dur, "model": EDIT_LABEL}
+        if with_job_id:
+            _out["job_id"] = _jid
+        return _out
     try:
         acquire_model("edit")
     except Exception as e:
@@ -6974,11 +6990,14 @@ def _api_edit_impl(req: EditReq):
         name = f"hub_edit_{uuid.uuid4().hex[:8]}.png"
         with open(os.path.join(OUTPUT_DIR, name), "wb") as f:
             f.write(base64.b64decode(b64))
-        record_job(req.prompt, ["edit"],
-                   [{"model": "edit", "status": "ok", "image": name,
-                     "duration": round(time.time() - t0, 1)}])
-        return {"status": "ok", "image": name,
+        _jid = record_job(req.prompt, ["edit"],
+                          [{"model": "edit", "status": "ok", "image": name,
+                            "duration": round(time.time() - t0, 1)}])
+        _out = {"status": "ok", "image": name,
                 "duration": round(time.time() - t0, 1), "model": EDIT_LABEL}
+        if with_job_id:
+            _out["job_id"] = _jid
+        return _out
     except Exception as e:
         return {"status": "error", "error": str(e)[:300],
                 "duration": round(time.time() - t0, 1)}
@@ -6990,11 +7009,22 @@ def _api_edit_impl(req: EditReq):
 def api_edit(req: EditReq, request: Request):
     with _img_placement_guard(request, "IMG"):
         be = (_settings.get("backend", "comfy") or "comfy").lower()
-        _img_placement_ensure(request, "IMG", "edit", backend=be)
+        ctx = _img_placement_ensure(request, "IMG", "edit", backend=be)
         target = "comfy:qwen" if be == "comfy" else "direct:edit"
         with _admit(target):
             with _image_session():
-                return _api_edit_impl(req)
+                res = (_api_edit_impl(req, with_job_id=True)
+                       if ctx is not None else _api_edit_impl(req))
+        if (ctx is not None and isinstance(res, dict)
+                and res.get("status") == "ok" and res.get("image")):
+            reg = _img_register_generated_objects(
+                ctx, image_name=res["image"], job_id=res.get("job_id"))
+            img_obj = reg.get("image")
+            if img_obj:
+                res["object_id"] = img_obj["object_id"]
+                res["url"] = img_obj["url"]
+            res["objects"] = reg
+        return res
 
 
 @app.get("/api/edit/model")
@@ -7262,6 +7292,11 @@ def _video_worker(job_id, req):
             cancelled = False
     if cancelled:
         if _pctx is not None:
+            try:
+                _video_placement_finish(job_id)
+            except Exception:
+                logger.warning("视频任务取消失败状态上报异常: %s", job_id,
+                               exc_info=True)
             _img_group_release_ref(_pctx.get("lease_id"))
         return
     try:
@@ -7271,6 +7306,11 @@ def _video_worker(job_id, req):
             return _video_worker_dispatch(job_id, req, _vmodel)
     finally:
         if _pctx is not None:
+            try:
+                _video_placement_finish(job_id)
+            except Exception:
+                logger.warning("视频任务结果状态上报异常: %s", job_id,
+                               exc_info=True)
             _img_group_release_ref(_pctx.get("lease_id"))
 
 
@@ -7520,6 +7560,9 @@ def _video_public(job):
            ("id", "model", "status", "progress", "prompt", "size", "seconds",
             "frames", "steps", "audio", "seed", "created", "file", "url",
             "duration", "bytes", "error", "tela")}
+    for _k in ("object_id", "objects"):
+        if job.get(_k) is not None:
+            out[_k] = job.get(_k)
     return out
 
 
@@ -7730,6 +7773,25 @@ def _api_video_generations_impl(req: VideoReq, request: Request):
                                 "created": time.time()}
             if _pctx is not None:
                 _VIDEO_JOBS[jid]["placement"] = _pctx
+        if _pctx is not None:
+            # 内存 job 必须先持久化定位对象再返回成功；失败回滚 job 与租约引用
+            video_name = f"vid_{jid}.mp4" if store else None
+            obj_reqs = [{"kind": "task", "local_id": jid,
+                         "local_path": f"/api/video/jobs/{jid}",
+                         "status": "queued"}]
+            if video_name:
+                obj_reqs.append({"kind": "video", "local_id": video_name,
+                                 "local_path": f"/video/{video_name}",
+                                 "status": "queued"})
+            reg = _node_objects_register(_pctx, obj_reqs)
+            ids = {kind: item["object_id"]
+                   for (kind, _lid), item in reg.items()}
+            with _VIDEO_JOBS_LOCK:
+                job = _VIDEO_JOBS.get(jid)
+                if job is not None:
+                    job["objects"] = ids
+                    if ids.get("task"):
+                        job["object_id"] = ids["task"]
         threading.Thread(target=_video_worker, args=(jid, req),
                          daemon=True).start()
     except BaseException:
@@ -12024,11 +12086,61 @@ def api_cluster_object_get(object_id: str, request: Request):
 
 
 def _cluster_object_remote_delete(obj):
-    """Task10 原节点回源删除 seam；未接入前 fail-closed，禁止只删索引。
+    """按对象 server_id 回源原节点删除并确认成功；非 IMG/VID 仍 fail-closed 503。"""
+    _center_object_delete_origin(obj)
 
-    Task10 必须按 obj["server_id"] 回源原节点、再次鉴权并确认删除成功后才返回。
-    """
-    raise HTTPException(503, "原节点回源删除尚未接入")
+
+@app.get("/api/cluster/objects/{object_id}/content")
+@app.get("/api/objects/{object_id}/content")
+def api_cluster_object_content(object_id: str, request: Request,
+                               w: Optional[int] = None):
+    try:
+        viewer_owner, admin = _cluster_objects_viewer(request)
+        obj = _cluster_objects_resolve_viewer(
+            object_id, viewer_owner=viewer_owner, is_admin=admin)
+        return _center_object_content(obj, w=w)
+    except HTTPException as exc:
+        return _cluster_objects_no_store_json(
+            {"detail": exc.detail}, exc.status_code)
+
+
+class ObjectBatchDeleteReq(BaseModel):
+    object_ids: List[str] = []
+
+
+@app.post("/api/cluster/objects/batch-delete")
+@app.post("/api/objects/batch-delete")
+def api_cluster_objects_batch_delete(req: ObjectBatchDeleteReq, request: Request):
+    try:
+        viewer_owner, admin = _cluster_objects_viewer(request)
+        ids = req.object_ids
+        if not isinstance(ids, list) or not ids:
+            raise HTTPException(400, "object_ids 不能为空")
+        if len(ids) > 200:
+            raise HTTPException(400, "object_ids 一次最多 200 个")
+        if any(not isinstance(oid, str)
+               or not cluster_objects.OBJECT_ID_RE.fullmatch(oid)
+               for oid in ids):
+            raise HTTPException(400, "object_id 非法")
+        deleted = 0
+        failed = 0
+        for oid in ids:
+            try:
+                obj = _cluster_objects_resolve_viewer(
+                    oid, viewer_owner=viewer_owner, is_admin=admin)
+                _cluster_object_remote_delete(obj)
+                _cluster_objects_delete_record(
+                    oid, viewer_owner=viewer_owner, is_admin=admin,
+                    expected_server_id=obj.get("server_id"))
+                deleted += 1
+            except HTTPException:
+                failed += 1
+            except Exception:
+                failed += 1
+        return {"ok": True, "deleted": deleted, "failed": failed}
+    except HTTPException as exc:
+        return _cluster_objects_no_store_json(
+            {"detail": exc.detail}, exc.status_code)
 
 
 @app.delete("/api/cluster/objects/{object_id}")
@@ -12087,6 +12199,478 @@ def _cluster_object_resolve_legacy(local_id, *, viewer_owner=None,
         return cluster_objects.public_object(obj)
 
     return _cluster_objects_call(fn, write=False)
+
+
+# ==================== IMG/VID 结果对象注册、回源与删除（0.39.83 Task8） ====================
+_OBJ_ORIGIN_KINDS = {
+    "IMG": ("image", "thumbnail", "job"),
+    "VID": ("video", "task"),
+}
+_CENTER_OBJECT_MAX_BYTES = 512 * 1024 * 1024
+
+
+def _job_row_exists(jid):
+    try:
+        conn = db(readonly=True)
+        try:
+            row = conn.execute("SELECT 1 FROM jobs WHERE id=?",
+                               (str(jid),)).fetchone()
+            return row is not None
+        finally:
+            conn.close()
+    except Exception:
+        return False
+
+
+def _node_objects_register(ctx, objects):
+    """节点：把 placement 请求产出对象注册到中心；失败抛普通 503。
+
+    adopt 已完成，注册失败不得包装成 not_admitted（由调用方保持普通错误）。
+    返回 {(kind, local_id): 注册结果}。
+    """
+    if ctx is None:
+        return {}
+    objects = list(objects or [])
+    if not objects:
+        return {}
+    pid = str(ctx.get("placement_id") or "")
+    if not pid:
+        raise HTTPException(503, "缺少 placement_id，无法注册结果对象")
+    try:
+        d = _center_lease_post(
+            "/api/cluster/objects/register",
+            {"placement_id": pid, "objects": objects}, timeout=15)
+    except Exception as e:
+        logger.warning(f"节点结果对象注册失败: {str(e)[:160]}")
+        raise HTTPException(503, "结果对象注册失败") from e
+    if not isinstance(d, dict) or d.get("ok") is not True:
+        raise HTTPException(503, "结果对象注册响应非法")
+    entries = d.get("objects")
+    if not isinstance(entries, list) or len(entries) != len(objects):
+        raise HTTPException(503, "结果对象注册响应形状不匹配")
+    by_key = {}
+    for req, res in zip(objects, entries):
+        if not isinstance(res, dict):
+            raise HTTPException(503, "结果对象注册响应非法")
+        oid = res.get("object_id")
+        if (not isinstance(oid, str)
+                or not cluster_objects.OBJECT_ID_RE.fullmatch(oid)
+                or res.get("kind") != req.get("kind")
+                or res.get("local_id") != req.get("local_id")):
+            raise HTTPException(503, "结果对象注册响应形状不匹配")
+        item = dict(res)
+        if not isinstance(item.get("url"), str) or not item["url"]:
+            item["url"] = f"/api/objects/{oid}/content"
+        by_key[(req.get("kind"), req.get("local_id"))] = item
+    return by_key
+
+
+def _node_objects_report(objects):
+    """节点：按全局对象 ID 上报状态/路径（不依赖 placement）。"""
+    objects = list(objects or [])
+    if not objects:
+        return None
+    try:
+        return _center_lease_post(
+            "/api/cluster/objects/report", {"objects": objects}, timeout=15)
+    except Exception as e:
+        logger.warning(f"节点结果对象状态上报失败: {str(e)[:160]}")
+        return None
+
+
+def _img_register_generated_objects(ctx, *, image_name, job_id=None,
+                                    job_status="done"):
+    """IMG 生成结果（v1/edit/design）：job（已落库才可回源）+ image + thumbnail。"""
+    if ctx is None or not image_name:
+        return {}
+    name = str(image_name)
+    objects = []
+    if job_id and _job_row_exists(job_id):
+        objects.append({"kind": "job", "local_id": str(job_id),
+                        "local_path": f"/api/jobs/{job_id}",
+                        "status": job_status})
+    objects.append({"kind": "image", "local_id": name,
+                    "local_path": f"/image/{name}", "status": "done"})
+    objects.append({"kind": "thumbnail", "local_id": name,
+                    "local_path": f"/thumb/{name}", "status": "done"})
+    by_key = _node_objects_register(ctx, objects)
+    return {kind: item for (kind, _lid), item in by_key.items()}
+
+
+def _video_placement_finish(job_id):
+    """视频任务结束（成功/失败/取消）：按已注册全局对象 ID 上报最终状态与路径。"""
+    with _VIDEO_JOBS_LOCK:
+        job = _VIDEO_JOBS.get(job_id)
+        job = dict(job) if isinstance(job, dict) else {}
+    if not job:
+        return None
+    objects = job.get("objects")
+    if not isinstance(objects, dict):
+        return None
+    status = str(job.get("status") or "failed")
+    items = []
+    task_oid = objects.get("task")
+    if isinstance(task_oid, str) and task_oid:
+        items.append({"object_id": task_oid, "status": status,
+                      "local_path": f"/api/video/jobs/{job_id}"})
+    video_oid = objects.get("video")
+    if isinstance(video_oid, str) and video_oid:
+        name = os.path.basename(str(job.get("file") or f"vid_{job_id}.mp4"))
+        items.append({"object_id": video_oid, "status": status,
+                      "local_path": f"/video/{name}"})
+    if not items:
+        return None
+    return _node_objects_report(items)
+
+
+def _internal_object_validate(domain, kind, local_id):
+    try:
+        dom = cluster_objects.validate_domain(domain)
+        cluster_objects.validate_local_id(local_id)
+        cluster_objects.validate_kind(kind)
+    except cluster_objects.ObjectValidationError:
+        raise HTTPException(404, "对象不存在")
+    if kind not in _OBJ_ORIGIN_KINDS.get(dom, ()):
+        raise HTTPException(404, "对象不存在")
+    return dom, kind, local_id
+
+
+def _remove_thumb_files(image_name):
+    stem = os.path.splitext(os.path.basename(str(image_name or "")))[0]
+    if not stem:
+        return 0
+    try:
+        names = os.listdir(THUMB_DIR)
+    except OSError:
+        return 0
+    removed = 0
+    for fn in names:
+        if fn == f"{stem}.jpg" or (fn.startswith(stem + "_")
+                                   and fn.endswith(".jpg")):
+            try:
+                os.remove(os.path.join(THUMB_DIR, fn))
+                removed += 1
+            except OSError:
+                pass
+    return removed
+
+
+def _internal_video_job(jid):
+    with _VIDEO_JOBS_LOCK:
+        job = _VIDEO_JOBS.get(jid)
+        if isinstance(job, dict):
+            out = dict(job)
+            out.setdefault("id", jid)
+            return out
+    for name in (f"vid_{jid}.mp4", f"tmp_api_vid_{jid}.mp4"):
+        meta = _video_read_meta(name)
+        if meta:
+            meta.setdefault("id", jid)
+            meta.setdefault("file", name)
+            return meta
+    raise HTTPException(404, "任务不存在")
+
+
+def _internal_delete_job(jid):
+    with _lock:
+        mem_job = dict(_jobs.get(jid) or {}) if isinstance(_jobs.get(jid), dict) else {}
+    conn = db()
+    try:
+        row = conn.execute("SELECT results FROM jobs WHERE id=?", (jid,)).fetchone()
+        if row is None and not mem_job:
+            raise HTTPException(404, "job not found")
+        if row is None:
+            results = mem_job.get("results") or []
+        else:
+            try:
+                results = json.loads(row[0] or "[]")
+            except Exception:
+                results = []
+            conn.execute("DELETE FROM jobs WHERE id=?", (jid,))
+            conn.commit()
+    finally:
+        conn.close()
+    with _lock:
+        _jobs.pop(jid, None)
+    for r in results if isinstance(results, list) else []:
+        img = r.get("image") if isinstance(r, dict) else None
+        if not img:
+            continue
+        path = _find_source(img)
+        if path:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+        _remove_thumb_files(img)
+    return {"ok": True}
+
+
+def _internal_delete_image_file(name):
+    path = _find_source(name)
+    if not path:
+        raise HTTPException(404, "not found")
+    try:
+        os.remove(path)
+    except OSError:
+        raise HTTPException(404, "not found")
+    _remove_thumb_files(name)
+    return {"ok": True}
+
+
+def _internal_delete_thumbnail_file(name):
+    removed = _remove_thumb_files(name)
+    if not removed:
+        raise HTTPException(404, "not found")
+    return {"ok": True}
+
+
+def _internal_delete_video_task(jid):
+    with _VIDEO_JOBS_LOCK:
+        job = _VIDEO_JOBS.get(jid)
+        job = dict(job) if isinstance(job, dict) else None
+    name = os.path.basename((job or {}).get("file") or f"vid_{jid}.mp4")
+    meta = _video_read_meta(name)
+    path = os.path.join(VIDEO_DIR, name)
+    if job is None and not meta and not os.path.isfile(path):
+        raise HTTPException(404, "任务不存在")
+    status = (job or meta or {}).get("status")
+    if status in ("queued", "running", "starting", "waiting"):
+        raise HTTPException(409, "视频正在生成，不能删除")
+    with _VIDEO_JOBS_LOCK:
+        _VIDEO_JOBS.pop(jid, None)
+    for p in (path, _video_meta_path(name)):
+        if p:
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+    return {"ok": True}
+
+
+def _internal_delete_video_file(name):
+    base = os.path.basename(str(name or ""))
+    if (not base or base != name or not base.endswith(".mp4")
+            or "/" in name or "\\" in name):
+        raise HTTPException(404, "视频不存在")
+    path = os.path.join(VIDEO_DIR, base)
+    if not os.path.isfile(path):
+        raise HTTPException(404, "视频不存在")
+    with _VIDEO_JOBS_LOCK:
+        for _jid, job in _VIDEO_JOBS.items():
+            if isinstance(job, dict) and job.get("file") == base and \
+                    job.get("status") in ("queued", "running", "starting",
+                                          "waiting"):
+                raise HTTPException(409, "视频正在生成，不能删除")
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+    meta_path = _video_meta_path(base)
+    if meta_path:
+        try:
+            os.remove(meta_path)
+        except OSError:
+            pass
+    with _VIDEO_JOBS_LOCK:
+        for jid, job in list(_VIDEO_JOBS.items()):
+            if isinstance(job, dict) and job.get("file") == base:
+                _VIDEO_JOBS.pop(jid, None)
+    return {"ok": True}
+
+
+def _internal_object_delete(dom, kind, local_id):
+    if dom == "IMG":
+        if kind == "job":
+            return _internal_delete_job(local_id)
+        if kind == "image":
+            return _internal_delete_image_file(local_id)
+        if kind == "thumbnail":
+            return _internal_delete_thumbnail_file(local_id)
+    elif dom == "VID":
+        if kind == "task":
+            return _internal_delete_video_task(local_id)
+        if kind == "video":
+            return _internal_delete_video_file(local_id)
+    raise HTTPException(404, "对象不存在")
+
+
+@app.get("/api/internal/objects/{domain}/{kind}/{local_id}")
+def api_internal_object_content(domain: str, kind: str, local_id: str,
+                                request: Request, w: int = 160):
+    """节点内部内容回源（节点令牌）：按 (domain, kind, local_id) 直接取本机对象。"""
+    _internal_node_auth(request)
+    dom, kind, local_id = _internal_object_validate(domain, kind, local_id)
+    if dom == "IMG":
+        if kind == "image":
+            path = _find_source(local_id)
+            if not path:
+                raise HTTPException(404, "not found")
+            return FileResponse(path)
+        if kind == "thumbnail":
+            try:
+                out = _ensure_thumb(local_id, w)
+            except Exception as e:
+                raise HTTPException(500, f"缩略图生成失败: {str(e)[:120]}")
+            if not out:
+                raise HTTPException(404, "not found")
+            return FileResponse(out, media_type="image/jpeg",
+                                headers={"Cache-Control": "public, max-age=86400"})
+        if kind == "job":
+            return api_job(local_id)
+    elif dom == "VID":
+        if kind == "task":
+            return _video_public(_internal_video_job(local_id))
+        if kind == "video":
+            base = os.path.basename(local_id)
+            if base != local_id or not base.endswith(".mp4"):
+                raise HTTPException(404, "视频不存在")
+            path = os.path.join(VIDEO_DIR, base)
+            if not os.path.isfile(path):
+                raise HTTPException(404, "视频不存在")
+            return FileResponse(path, media_type="video/mp4")
+    raise HTTPException(404, "对象不存在")
+
+
+@app.post("/api/internal/objects/delete")
+async def api_internal_object_delete(request: Request):
+    """节点内部删除（节点令牌）：按 (domain, kind, local_id) 删除本机对象。"""
+    _internal_node_auth(request)
+    payload = await _cluster_object_read_json(request)
+    extra = set(payload) - {"domain", "kind", "local_id"}
+    if extra:
+        raise HTTPException(400, "请求体包含不支持的字段")
+    domain = payload.get("domain")
+    kind = payload.get("kind")
+    local_id = payload.get("local_id")
+    if not all(isinstance(v, str) for v in (domain, kind, local_id)):
+        raise HTTPException(400, "domain/kind/local_id 必须是字符串")
+    dom, kind, local_id = _internal_object_validate(domain, kind, local_id)
+    return await run_in_threadpool(_internal_object_delete, dom, kind, local_id)
+
+
+def _center_object_origin_request(server_id):
+    base = _agent_base_for(server_id)
+    tok = str(_agent_plain_tokens().get(server_id) or "")
+    if not base or not tok:
+        raise HTTPException(503, "缺少 Agent 令牌或地址")
+    return base, tok
+
+
+def _center_object_content(obj, w=None):
+    dom = str(obj.get("domain") or "")
+    kind = str(obj.get("kind") or "")
+    local_id = str(obj.get("local_id") or "")
+    if (dom not in _OBJ_ORIGIN_KINDS
+            or kind not in _OBJ_ORIGIN_KINDS[dom]):
+        raise HTTPException(404, "对象内容不支持")
+    sid = str(obj.get("server_id") or "")
+    if sid == "local":
+        if dom == "IMG":
+            if kind == "image":
+                path = _find_source(local_id)
+                if not path:
+                    raise HTTPException(404, "not found")
+                return FileResponse(path)
+            if kind == "thumbnail":
+                try:
+                    out = _ensure_thumb(local_id, w or 160)
+                except Exception as e:
+                    raise HTTPException(500, f"缩略图生成失败: {str(e)[:120]}")
+                if not out:
+                    raise HTTPException(404, "not found")
+                return FileResponse(out, media_type="image/jpeg",
+                                    headers={"Cache-Control": "public, max-age=86400"})
+            if kind == "job":
+                return api_job(local_id)
+        elif dom == "VID":
+            if kind == "task":
+                return _video_public(_internal_video_job(local_id))
+            if kind == "video":
+                base = os.path.basename(local_id)
+                if base != local_id or not base.endswith(".mp4"):
+                    raise HTTPException(404, "视频不存在")
+                path = os.path.join(VIDEO_DIR, base)
+                if not os.path.isfile(path):
+                    raise HTTPException(404, "视频不存在")
+                return FileResponse(path, media_type="video/mp4")
+        raise HTTPException(404, "对象不存在")
+    base, tok = _center_object_origin_request(sid)
+    url = (base + "/agent/proxy/5569/api/internal/objects/"
+           f"{dom}/{kind}/{quote(local_id, safe='')}")
+    if kind == "thumbnail" and w is not None:
+        url += f"?w={int(w)}"
+    req = urllib.request.Request(url, headers={"X-Agent-Token": tok},
+                                 method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            _status = int(getattr(r, "status", 200) or 200)
+            if _status == 404:
+                raise HTTPException(404, "原节点对象不存在")
+            if _status >= 400 or _status < 200:
+                raise HTTPException(502, f"原节点内容接口 HTTP {_status}")
+            body = r.read(_CENTER_OBJECT_MAX_BYTES + 1)
+            ctype = (r.headers.get("Content-Type")
+                     if getattr(r, "headers", None) is not None
+                     else None) or "application/octet-stream"
+    except urllib.error.HTTPError as e:
+        try:
+            e.read(1024)
+        except Exception:
+            pass
+        raise HTTPException(404 if e.code == 404 else 502,
+                            f"原节点内容接口 HTTP {e.code}")
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(502, f"原节点不可达: {str(e)[:120]}")
+    if len(body) > _CENTER_OBJECT_MAX_BYTES:
+        raise HTTPException(413, "对象过大")
+    return Response(content=body, media_type=ctype)
+
+
+def _center_object_delete_origin(obj):
+    """按对象 server_id 回源原节点删除；确认成功后调用方才可删除中心索引。
+
+    非 IMG/VID 域保持 fail-closed 503；原节点 404 视为已删除；节点故障 502 且保留索引。
+    """
+    dom = str(obj.get("domain") or "")
+    kind = str(obj.get("kind") or "")
+    local_id = str(obj.get("local_id") or "")
+    if (dom not in _OBJ_ORIGIN_KINDS
+            or kind not in _OBJ_ORIGIN_KINDS[dom]):
+        raise HTTPException(503, "原节点回源删除尚未接入")
+    sid = str(obj.get("server_id") or "")
+    if sid == "local":
+        _internal_object_delete(dom, kind, local_id)
+        return
+    base, tok = _center_object_origin_request(sid)
+    url = base + "/agent/proxy/5569/api/internal/objects/delete"
+    body = json.dumps({"domain": dom, "kind": kind,
+                       "local_id": local_id}).encode("utf-8")
+    req = urllib.request.Request(
+        url, data=body, method="POST",
+        headers={"X-Agent-Token": tok, "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            _status = int(getattr(r, "status", 200) or 200)
+            if _status == 404:
+                return
+            if _status >= 400 or _status < 200:
+                raise HTTPException(502, f"原节点删除失败 HTTP {_status}")
+            r.read(64 * 1024)
+    except urllib.error.HTTPError as e:
+        try:
+            e.read(1024)
+        except Exception:
+            pass
+        if e.code == 404:
+            return                    # 原节点已无该对象：视为已删除
+        raise HTTPException(502, f"原节点删除失败 HTTP {e.code}")
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(502, f"原节点不可达: {str(e)[:120]}")
 
 
 def _agent_server_cfg(sid):
@@ -13686,10 +14270,20 @@ def _design_response(prompt, image, dur, w, h, seed, control_type, strength, wor
                        "duration": dur, "size": f"{w}x{h}", "seed": seed,
                        "workflow": workflow, "control_type": control_type}],
                      project=project)
-    return {"created": int(time.time()), "job_id": jid, "image": image,
+    resp = {"created": int(time.time()), "job_id": jid, "image": image,
             "url": f"/image/{image}", "duration_s": dur, "size": f"{w}x{h}",
             "seed": seed, "control_type": control_type,
             "control_strength": strength, "workflow": workflow}
+    ctx = _img_placement_current()
+    if ctx is not None and image:
+        reg = _img_register_generated_objects(
+            ctx, image_name=image, job_id=jid)
+        img_obj = reg.get("image")
+        if img_obj:
+            resp["url"] = img_obj["url"]
+            resp["object_id"] = img_obj["object_id"]
+        resp["objects"] = reg
+    return resp
 
 
 @app.post("/v1/design/render")
