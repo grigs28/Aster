@@ -8987,7 +8987,7 @@ def _asr_gateway_worker_entries(timeout=10):
     if not isinstance(data, dict) or data.get("ok") is not True:
         return None
     models = data.get("models")
-    if not isinstance(models, dict):
+    if not isinstance(models, dict) or not models:
         return None
     entries = []
     for m, row in models.items():
@@ -9069,7 +9069,8 @@ def _asr_parse_gateway_models_payload(data):
     if not isinstance(data, dict) or data.get("ok") is not True:
         return None
     models = data.get("models")
-    if not isinstance(models, dict):
+    if not isinstance(models, dict) or not models:
+        # 空 models 映射属畸形/缺测，不得当作“全部空闲”
         return None
     loaded_any = False
     for m, row in models.items():
@@ -9099,7 +9100,7 @@ def _asr_fetch_gateway_models(timeout=10):
     return _asr_parse_gateway_models_payload(data)
 
 
-def _asr_gateway_unload(mark_groups=True, gpus=None):
+def _asr_gateway_unload(mark_groups=True, gpus=None, summary=None):
     """释放 ASR；ASR 有活动任务时返回 409，不强行卸载。
 
     图像/TTS 入口每次都会调用本函数；ASR 明确空闲（无 loaded/running）时
@@ -9179,7 +9180,9 @@ def _asr_gateway_unload(mark_groups=True, gpus=None):
         return True
 
     def _done():
-        if mark_groups and _asr_active == 0 and _ASR_GROUPS:
+        with _cond:
+            idle = (_asr_active == 0)
+        if mark_groups and idle and _ASR_GROUPS:
             try:
                 _asr_groups_mark_unloaded()
             except Exception:
@@ -9193,7 +9196,8 @@ def _asr_gateway_unload(mark_groups=True, gpus=None):
                 return False
         return True
 
-    summary = _asr_fetch_gateway_models(timeout=5)
+    if summary is None:
+        summary = _asr_fetch_gateway_models(timeout=5)
     models_failed = summary is None
     if not models_failed and not summary["loaded_any"]:
         return _done()
@@ -9360,9 +9364,9 @@ def _scan_asr_worker_processes(target_gpus=None):
     """扫描本机 /proc 中的 ASR worker 进程。
 
     返回 True=正向确认目标 GPU（None=任意 GPU）无 ASR worker 进程；
-    False=发现目标/无法归属 ASR worker；None=扫描失败/argv 不可读/空 argv
-    （非内核线程/僵尸）等不确定状态（fail-closed）。
-    仅 FileNotFoundError/ProcessLookupError（进程已退出）可跳过。
+    False=发现目标/无法归属的 ASR worker（可用 ASR 身份但 GPU 归属未知）；
+    None=扫描失败等不确定状态。
+    普通无归属进程（不可读/空 argv/非 ASR）跳过，不永久阻塞跨域让路。
     """
     target = None if target_gpus is None else set(int(g) for g in target_gpus)
     try:
@@ -9378,21 +9382,14 @@ def _scan_asr_worker_processes(target_gpus=None):
         except (FileNotFoundError, ProcessLookupError):
             continue      # 进程在扫描间隙已退出
         except Exception:
-            return None   # PermissionError/OSError 等不可读 -> 不确定 fail-closed
+            # 普通进程不可读且无法归属 GPU/ASR：不阻塞让路（仅可归属进程 fail-closed）
+            continue
         if not argv:
             kz = _proc_is_kernel_or_zombie(pid)
             if kz is True:
                 continue   # 内核线程/僵尸不可能占用 GPU 计算
-            if kz is False:
-                return None  # 存活用户进程但 argv 空：不确定 fail-closed
-            # 进程已退出按可跳过；否则不确定
-            try:
-                os.stat(f"/proc/{int(pid)}")
-                return None
-            except (FileNotFoundError, ProcessLookupError):
-                continue
-            except Exception:
-                return None
+            # 无 argv 且无法归属 ASR/GPU 的普通进程：跳过，不永久阻塞让路
+            continue
         is_asr = any("asr_multi.workers" in str(a)
                      or "asr_multi/workers" in str(a) for a in argv)
         if not is_asr:
@@ -9542,6 +9539,21 @@ def _asr_release_for_image(timeout=900, gpus=None):
     if gpus is not None:
         return _asr_release_for_image_gpus(timeout, gpus)
     deadline = time.time() + timeout
+
+    def _mark_under_arbiter():
+        """持 arbiter 且 _cond 下复核 _asr_active==0 后推进组释放标记（消 TOCTOU）。"""
+        left = deadline - time.time()
+        if left <= 0 or not _arbiter_acquire(left):
+            raise HTTPException(504, "等待 ASR 资源排队超时")
+        try:
+            with _cond:
+                if _asr_active > 0:
+                    return False
+            _asr_mark_groups_unloaded_or_raise()
+            return True
+        finally:
+            _arbiter_release()
+
     while True:
         left = deadline - time.time()
         if left <= 0 or not _wait_asr_idle(left):
@@ -9552,6 +9564,7 @@ def _asr_release_for_image(timeout=900, gpus=None):
         models_failed = False
         cleared = False
         unloaded = False
+        mark_now = False
         try:
             # 拿到票后复核，防止等待期间又有 ASR 请求进入
             with _cond:
@@ -9562,8 +9575,14 @@ def _asr_release_for_image(timeout=900, gpus=None):
                 models_failed = True
             elif not summary["loaded_any"]:
                 cleared = True
+                mark_now = True
             else:
-                unloaded = _asr_gateway_unload()
+                unloaded = _asr_gateway_unload(
+                    mark_groups=False, summary=summary)
+            if mark_now:
+                # 组标记在 arbiter 持有内 + _cond 复核 _asr_active==0 后执行
+                _asr_mark_groups_unloaded_or_raise()
+                return
         finally:
             _arbiter_release()
         if models_failed:
@@ -9571,8 +9590,9 @@ def _asr_release_for_image(timeout=900, gpus=None):
             if (not _asr_has_occupancy_evidence()
                     and _asr_positive_no_process_probe(
                         None, allow_proc_fallback=True)):
-                _asr_mark_groups_unloaded_or_raise()
-                return
+                if _mark_under_arbiter():
+                    return
+                continue
             if time.time() >= deadline:
                 raise HTTPException(
                     504, "ASR 网关状态不可达/非法，无法确认释放，拒绝加载图像")
@@ -9580,8 +9600,10 @@ def _asr_release_for_image(timeout=900, gpus=None):
             time.sleep(min(2.0, max(0.05, rem)))
             continue
         if cleared:
-            _asr_mark_groups_unloaded_or_raise()
-            return
+            # 理论上 mark_now 分支已 return；保持兜底
+            if _mark_under_arbiter():
+                return
+            continue
         if unloaded:
             # 网关返回成功不代表显存已释放：轮询 loaded 全部归零；轮询异常/
             # 畸形不视为 cleared，超时 fail-closed 504。
@@ -9605,7 +9627,9 @@ def _asr_release_for_image(timeout=900, gpus=None):
             if not cleared_after:
                 raise HTTPException(
                     504, "ASR 卸载后仍占用/状态不可测，拒绝加载图像")
-            _asr_mark_groups_unloaded_or_raise()
+            # 重新持 arbiter + _cond 复核无新 ASR active 后才标记组释放
+            if not _mark_under_arbiter():
+                continue
             time.sleep(2)   # 给 CUDA 分配器留一点释放时间
             return
         if time.time() >= deadline:

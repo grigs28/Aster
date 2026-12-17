@@ -265,7 +265,8 @@ def test_asr_release_for_image_legacy_without_ctx_keeps_whole_model_semantics(
     monkeypatch.setattr(imagehub.time, "sleep", lambda _s: None)
     imagehub._asr_release_for_image(timeout=3)
     assert len(calls) == 1
-    assert calls[0] == ((), {})      # 无 gpus 参数：legacy 整模型语义
+    assert calls[0][0] == ()          # 无位置 gpus 参数：legacy 整模型语义
+    assert calls[0][1].get("mark_groups") is False  # 组标记由 arbiter 内统一执行
 
 
 # ---------------------------------------------------------------------------
@@ -883,6 +884,7 @@ def test_legacy_release_fail_closed_on_gateway_error_or_malformed(monkeypatch):
                                                 "loaded": 0}}},
                 {"ok": True, "models": {MODEL: {"running": 0}}},
                 {"ok": True, "models": []},
+                {"ok": True, "models": {}},
                 {"ok": False, "models": {}}):
         monkeypatch.setattr(imagehub, "_AGENT_OPENER", _Op(payload=bad))
         with pytest.raises(imagehub.HTTPException) as ei2:
@@ -971,18 +973,28 @@ def test_probe_strict_permission_empty_argv_and_scan(monkeypatch):
     assert imagehub._asr_proc_is_worker(123) is None
     monkeypatch.setattr(imagehub, "_read_proc_argv", lambda pid: [])
     assert imagehub._asr_proc_is_worker(123) is None
-    # _scan: 权限不可读 / 存活用户进程空 argv 均 fail-closed（None）
+    # _scan: 普通无归属进程（不可读/空 argv）跳过，不永久阻塞让路；
+    # 可归属 ASR 但 GPU 归属未知仍 fail-closed False
     monkeypatch.setattr(imagehub.os, "listdir", lambda p: ["123"])
     monkeypatch.setattr(imagehub, "_read_proc_argv",
                         lambda pid: (_ for _ in ()).throw(
                             PermissionError("denied")))
-    assert imagehub._scan_asr_worker_processes(None) is None
+    assert imagehub._scan_asr_worker_processes(None) is True
     monkeypatch.setattr(imagehub, "_read_proc_argv", lambda pid: [])
     monkeypatch.setattr(imagehub, "_proc_is_kernel_or_zombie",
                         lambda pid: False)
-    assert imagehub._scan_asr_worker_processes(None) is None
+    assert imagehub._scan_asr_worker_processes(None) is True
+    monkeypatch.setattr(imagehub, "_read_proc_argv",
+                        lambda pid: ["python", "-m", "asr_multi.workers.x"])
+    monkeypatch.setattr(imagehub, "_asr_proc_gpu_indices", lambda pid: None)
+    assert imagehub._scan_asr_worker_processes(None) is False
+    monkeypatch.setattr(imagehub, "_asr_proc_gpu_indices",
+                        lambda pid: {1})
+    assert imagehub._scan_asr_worker_processes([0]) is True
+    assert imagehub._scan_asr_worker_processes([1]) is False
     monkeypatch.setattr(imagehub, "_proc_is_kernel_or_zombie",
                         lambda pid: True)
+    monkeypatch.setattr(imagehub, "_read_proc_argv", lambda pid: [])
     assert imagehub._scan_asr_worker_processes(None) is True
     # _asr_positive_no_process_probe 严格要求 scan 结果 is True
     monkeypatch.setattr(imagehub, "_tts_gpu_compute_apps", lambda: [])
@@ -1075,3 +1087,54 @@ def test_fi7_asr_session_stops_legacy_tts_before_asr_and_fails_closed(
         with imagehub._asr_resource_session(gpus=[1]):
             pass
     assert ei.value.status_code == 503
+
+
+# ---------------------------------------------------------------------------
+# 自动安全审查：legacy 释放组标记在 arbiter 内且复核 _asr_active==0
+# ---------------------------------------------------------------------------
+
+def test_sec_legacy_release_marks_under_arbiter_and_rechecks_active(
+        monkeypatch):
+    _configure(monkeypatch)
+    events = []
+    monkeypatch.setattr(imagehub, "_wait_asr_idle",
+                        lambda timeout, gpus=None: True)
+    monkeypatch.setattr(imagehub, "_arbiter_acquire",
+                        lambda t: events.append("acquire") or True)
+    monkeypatch.setattr(imagehub, "_arbiter_release",
+                        lambda: events.append("release"))
+
+    class _R:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self, n=-1):
+            return json.dumps({"ok": True, "models": {MODEL: {
+                "running": 0, "loaded": 0, "workers": []}}}).encode()
+
+    monkeypatch.setattr(imagehub, "_AGENT_OPENER", type(
+        "_Op", (), {"open": staticmethod(lambda rq, timeout=None: _R())})())
+    monkeypatch.setattr(
+        imagehub, "_asr_groups_mark_unloaded",
+        lambda *a, **k: events.append(
+            ("mark", "acquire" in events and events[-1] == "acquire",
+             imagehub._asr_active)))
+    monkeypatch.setattr(imagehub, "_asr_rearm_releasing_groups", lambda: 0)
+    imagehub._asr_release_for_image(timeout=1)
+    assert ("mark", True, 0) in events
+    # arbiter 内复核 active>0：不得标记组释放（超时 504，mark 未调用）
+    events.clear()
+    imagehub._asr_active = 1
+    monkeypatch.setattr(imagehub, "_wait_asr_idle",
+                        lambda timeout, gpus=None: True)
+    monkeypatch.setattr(imagehub, "_arbiter_acquire",
+                        lambda t: events.append("acquire") or True)
+    monkeypatch.setattr(imagehub, "_arbiter_release",
+                        lambda: events.append("release"))
+    with pytest.raises(imagehub.HTTPException) as ei:
+        imagehub._asr_release_for_image(timeout=0.05)
+    assert ei.value.status_code == 504
+    assert not any(isinstance(e, tuple) and e[0] == "mark" for e in events)
