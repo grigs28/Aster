@@ -159,17 +159,21 @@
 
 ### Task 10: 替换静态路由并接入 OCR/PA 命名空间
 
-**状态：** 进行中（未提交、未部署）。
 
 **Files:** `app.py`、`tests/test_domain_routing.py`、`tests/test_cluster_observability.py`、`tests/test_interface_origin_matrix.py`、新建 OCR/PA 中心路由测试、`tools/interface_origin_matrix.py`、`docs/interface-origin-matrix.jsonl`。
 
-- [ ] RED：同一域两服务器自动候选；删除 domain_targets 读取和 DOMAIN_URL 被管理域回退，无配置/无能力不多机。
-- [ ] RED：`/ocr/mineru/*`→5555、`/paddleocr/layout-parsing`→VL/5562、`/paddleocr/ocr`→v6/5562；剥前缀且保留编码/query。
-- [ ] RED：MinerU 工作/轮询/下载/聚合/UI 分类与 JSON 契约一致；SSO/API Key，匿名 401，客户端伪造头剥离。
-- [ ] RED：Aster `/` 与 `/api/version` 不变；已发送失败不重复执行；旧直连不与 adopt 双轨。
-- [ ] 集成全部运行时并更新旧行为基线/矩阵；独立代码/安全审查后提交。
+- [x] RED：同一域两服务器自动候选；删除 domain_targets 读取和 DOMAIN_URL 被管理域回退，无配置/无能力不多机。
+- [x] RED：`/ocr/mineru/*`→5555、`/paddleocr/layout-parsing`→VL/5562、`/paddleocr/ocr`→v6/5562；剥前缀且保留编码/query。
+- [x] RED：MinerU 工作/轮询/下载/聚合/UI 分类与 JSON 契约一致；SSO/API Key，匿名 401，客户端伪造头剥离。
+- [x] RED：Aster `/` 与 `/api/version` 不变；已发送失败不重复执行；旧直连不与 adopt 双轨。
+- [x] 集成全部运行时并更新旧行为基线/矩阵；独立代码/安全审查后提交。
+
+**实测证据：** 拣选后提交链 `36f9cae`（组1 删除 `domain_targets`/`DOMAIN_URL` 回退、受管域改中心放置候选）→ `6aded97`（组2 OCR/PA 命名空间路由/前缀剥离/放置转发）→ `7714f43`（组3 对象回源/任务聚合/鉴权/受信头测试）→ `3f79c82`（组4 失败不重放/not_admitted 重试/adopt 契约/旧直连阻断）→ `20e6569`（组5 历史共享元数据闭环/回填/矩阵更新/注册容量语义）→ `0ce00f1`（旧直连无头请求门控补齐）→ `488112a`（fix round1）→ `8f6aba9`（fix round2）→ `7937eb4`（fix round3）→ `391ab21`（fix round4）→ `1b7e225`（旧测试按 I4 更新）→ `8e34abf`（fix round5 多模型全部 distinct 模型按字典序真实受管放置 + `X-Aster-Extra-Placements` + 节点逐 placement adopt）→ `ca527c0`（帽点 breaker：extras 释放、同节点 Critical 约束、失败全量 abort、grant 绑定 2h/600s、pre-admit 标记）→ `f3dc299`（收尾 I-R6-1）→ `23078a4`（APP_VERSION 0.39.86）→ `bec7767`（根页面版本断言测试改用 `APP_VERSION`）。首轮 4 Critical（非 adopt 入口强放置挂起/租约泄漏、DOMAIN_OWNED 后 `not_admitted` 重放、ASR/OCR/PA 无候选挂 600s、TTS/视频数据亲和缺失）+ 7 Important；后续各轮 Critical/Important 均修复；最终第 8 次复审 Spec ✅ / Approved，无 Critical/Important。完整 pytest（`bec7767`）10 failed / 1621 passed / 580 subtests，失败恰为既有基线（library_perf 2、tts_bff 2、tts_history 6），无新增；矩阵 244 行通过。最终延期 Minor 与上线前置见文末 0.39.86 记录。
+
 
 ### Task 11: 全量终审与维护窗口部署
+
+**状态：** 待办（部署前置包含 Task 9b（ASR 按卡分组运行，进行中、未提交）与中心 ASR 配置；任务 10 部署不得早于这些前置）。
 
 **Files:** `app.py` 版本、`README.md`、`NOTICE`、`docs/INDEX.md`、本计划及实际验收记录。
 
@@ -226,3 +230,14 @@
 - 部署后只读验收：公开 `/api/version`=0.39.85、`/api/models`=200 且 7 模型 enabled/ready=true；闸门 reasons 只剩正常 `server_not_drained:srv-d314847b`、`server_not_drained:srv-70`，active_forwards=0、active_leases=0、unresolved=0；71/70 全部域（含 OCR/PADDLEOCR）心跳 3.7–4.9s 新鲜、active/queue=0；70/71 日志仅有既有 `_node_bind_check` 的 `ss` 命令不存在警告，50 日志无 Traceback；节点配置 last_error 空（71 rev11、70 rev21）。
 - 已知观察与待办：`srv-70` 的 5 个 ASR 模型心跳 `available=false`（因多卡配置 gpus[0,1] + 整池 fail-closed；任务 10 切换 ASR 路由前需把 ASR 模型改单卡配置或等外部网关支持按卡加载，否则 ASR 无候选）；业务路由仍是静态 `domain_targets`（任务 10 切换）；外部 OCR/PA/Agent 仍未接入中心多机调度（未宣称上线）。
 - 未制造测试租约/测试业务数据；未改 70/71 启用配置。
+
+---
+
+## 任务 10（0.39.86）实现与审查记录（2026-12-17，HEAD `bec7767`，已推送未部署）
+
+- 范围与关键行为：删除 `domain_targets` 与受管域 `DOMAIN_URL` 回退，按配置自动候选；节点对无 placement 头的旧直连在域有活跃 placement 占用时拒绝（legacy 门控）；仅节点真正支持 adopt 的提交/工作接口走中心放置 + 8 个受信头注入（注入在过滤循环后、客户端 `x-aster-*` 剥离）；多模型 TTS 全部 distinct 模型按字典序真实受管放置（同节点硬约束、`X-Aster-Extra-Placements` 中心注入、节点逐 placement adopt、失败安全撤销/释放）；确定性 pre-admit 错误保留原状态/detail，不转 `not_admitted`、不换组，中心安全撤销并释放新建组、内部头剥离；无候选/无能力快速 503（不挂 600s）；OCR/PA 命名空间 `/ocr/mineru/*`→5555、`/paddleocr/*`→VL/v6 5562，仅 work 路由 adopt，read/health/static 不建租约；历史接口共享元数据 owner 闭环与旧数据回填；在途 placement 计入组剩余容量 `remaining=ew-max(active,inflight)`。
+- 提交链：`36f9cae` → `6aded97` → `7714f43` → `3f79c82` → `20e6569` → `0ce00f1` → `488112a` → `8f6aba9` → `7937eb4` → `391ab21` → `1b7e225` → `8e34abf` → `ca527c0` → `f3dc299` → `23078a4` → `bec7767`（含 7 轮修复、帽点 breaker 与收尾修复）。
+- 审查与测试：首轮 4 Critical + 7 Important，后续各轮 Critical/Important 均修复，最终第 8 次复审 Spec ✅ / Approved，无 Critical/Important。完整 pytest（`bec7767`）10 failed / 1621 passed / 580 subtests，失败恰为既有基线（library_perf 2、tts_bff 2、tts_history 6），无新增；矩阵 244 行通过（新增登记若干路由）。
+- 最终延期 Minor：剩余回归测试缺口（多入口 extras/auto_release 真实停组、双 server 分裂、base/busy 全量 abort、节点 500/门禁 401、grant disabled/drain/expiry/epoch、local grant 等）；状态字符串硬编码；schema 缓存 key 未含 PG DSN/ALTER 异常仍缓存；`_tts_release_ctx_tokens` 清理顺序；grant 未校验具体模型 enabled；保留口径（probe lora 默认 voxcpm2、历史 max_pages/5000 截断、流式 models 混合元素、`_tts_caller` 双轨、单条 job 15s）。
+- 尚未部署与上线前置：生产仍 0.39.85（任务 1–9），业务路由仍静态。任务 10 部署不得早于 Task 9b + 中心 ASR 配置（70 每卡 workers，如需 3 卡给 71 加 ASR 模型行，否则 ASR 无候选会快速 503）；OCR/PA 中心命名空间为新增接口，在外部 MinerU/PADDLEOCR/Agent 改造交付前返回明确 503，不宣称多机上线；需维护窗口按流程部署并验收（另见 `docs/ASR多卡按组运行与租约容量规则-2026-12-17.md`）。
+- Task 9b（ASR 按卡分组运行）已派出实现者（基于 `bec7767`，未提交）；规则文档已登记 INDEX（提交 `3d3c895`）。
