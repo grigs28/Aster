@@ -1233,9 +1233,16 @@ def test_gpu_release_verify_unreadable_argv_fails_closed(monkeypatch):
                         lambda: [(9001, 0)])
     monkeypatch.setattr(imagehub, "_read_proc_argv", lambda pid: [])
     assert imagehub._tts_gpu_release_verified(entry) is False
+    # Minor 严格性：组卡上存在任何其它计算进程也拒绝释放（非仅 TTS marker）
     monkeypatch.setattr(imagehub, "_read_proc_argv",
                         lambda pid: ["python", "other_service.py"])
+    assert imagehub._tts_gpu_release_verified(entry) is False
+    # 仅其它 GPU 有进程不影响本组核验
+    monkeypatch.setattr(imagehub, "_tts_gpu_compute_apps",
+                        lambda: [(9002, 1)])
     assert imagehub._tts_gpu_release_verified(entry) is True
+    monkeypatch.setattr(imagehub, "_tts_gpu_compute_apps",
+                        lambda: [(9001, 0)])
     monkeypatch.setattr(imagehub, "_read_proc_argv",
                         lambda pid: ["python", "-m", "tts_multi.workers.moss"])
     assert imagehub._tts_gpu_release_verified(entry) is False
@@ -3367,3 +3374,49 @@ def test_fi11_qwen_heartbeat_available_requires_shape_match(monkeypatch):
         {"targets": {}, "hot": None, "loading": {}, "loading_total": 0,
          "groups": []})
     assert len(entries) == 1 and entries[0]["available"] is False
+
+
+# ---------------------------------------------------------------------------
+# Node Minor：prepare_ready/preload/load 不误减并发请求的 pending/waiting
+# ---------------------------------------------------------------------------
+
+def test_minor_group_begin_without_pending_key_keeps_pending_counts(
+        monkeypatch):
+    _configure_model(monkeypatch, "qwen3-tts", [0], {"0": 1}, 1)
+    monkeypatch.setattr(imagehub, "TTS_WORKERS",
+                        [{"port": 5570, "gpu": 0}])
+    monkeypatch.setattr(imagehub, "_wait_asr_idle",
+                        lambda timeout, gpus=None: True)
+    monkeypatch.setattr(imagehub, "_wait_image_idle",
+                        lambda timeout, gpus=None: True)
+    monkeypatch.setattr(imagehub, "_arbiter_acquire", lambda t: True)
+    monkeypatch.setattr(imagehub, "_arbiter_release", lambda: None)
+    monkeypatch.setattr(imagehub, "_asr_active_on_gpus", lambda gpus: 0)
+    monkeypatch.setattr(imagehub, "_asr_groups_users_on_gpus",
+                        lambda gpus: 0)
+    monkeypatch.setattr(imagehub, "_tts_all_ready", lambda specs=None: True)
+    with imagehub._TTS_LEASE_CV:
+        entry = imagehub._tts_group_new_entry_locked(
+            "lease-pk", 1, time.time() + 1800,
+            {"placement_id": "plc-pk", "model": "qwen3-tts",
+             "group_id": _group_id("qwen3-tts", [0]), "gpus": [0],
+             "workers": 1, "mem_budget_mb": 0},
+            [{"port": 5570, "gpu": 0}], users=2)
+        entry["pending"] = 2
+        entry["waiting_since"] = {"w1": time.monotonic(),
+                                  "w2": time.monotonic()}
+    # prepare_ready/preload/load 不带 pending_key：不得误减并发等待请求计数
+    assert imagehub._tts_group_begin_request(1, entry) is True
+    with imagehub._TTS_LEASE_CV:
+        cur = imagehub._TTS_GROUPS["lease-pk"]
+        assert cur["pending"] == 2
+        assert set(cur["waiting_since"]) == {"w1", "w2"}
+        cur["active"] = 0
+    # 带 pending_key 的生成请求只清自己那个等待 key
+    assert imagehub._tts_group_begin_request(
+        1, entry, pending_key="w1") is True
+    with imagehub._TTS_LEASE_CV:
+        cur = imagehub._TTS_GROUPS["lease-pk"]
+        assert cur["pending"] == 1
+        assert set(cur["waiting_since"]) == {"w2"}
+        cur["active"] = 0

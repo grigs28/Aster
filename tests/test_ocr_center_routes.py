@@ -1892,8 +1892,15 @@ class RouteClassificationTests(_CenterBase):
             self.assertEqual(len(self.opener.requests), before + 1, path)
             rh = {k.lower(): v
                   for k, v in self.opener.requests[-1].header_items()}
-            self.assertFalse(any(k.startswith("x-aster-") for k in rh),
-                             (path, rh))
+            if path in ("/api/compare", "/v1/design/async"):
+                # FC1：direct_single legacy 结果注册需中心签发短时 grant
+                self.assertTrue(rh.get("x-aster-legacy-grant"), (path, rh))
+                self.assertFalse(any(
+                    k.startswith("x-aster-") and
+                    k != "x-aster-legacy-grant" for k in rh), (path, rh))
+            else:
+                self.assertFalse(any(k.startswith("x-aster-") for k in rh),
+                                 (path, rh))
         self.assertEqual(list(mgr._placements.values()), [])
         self.assertEqual(imagehub._cluster_leases, {})
         # 无任何该域节点：快速 503，不等待 600s
@@ -1908,7 +1915,8 @@ class RouteClassificationTests(_CenterBase):
     def test_direct_single_routes_no_lease_and_multi_node_failclosed(self):
         self._multi_server()
         headers = self._session_headers()
-        # 仍为 direct_single 的旧入口：单活无租约无受信头直连
+        # 仍为 direct_single 的旧入口：单活无租约直连；compare/design async
+        # 需中心签发 legacy 结果注册 grant（FC1），其余不注入受信头
         for method, path, body in (
                 ("POST", "/api/compare", b'{"prompt":"x","models":["qwen"]}'),
                 ("POST", "/v1/design/async", b'{"prompt":"x"}'),
@@ -1922,8 +1930,14 @@ class RouteClassificationTests(_CenterBase):
             self.assertEqual(len(self.opener.requests), before + 1, path)
             rh = {k.lower(): v
                   for k, v in self.opener.requests[-1].header_items()}
-            self.assertFalse(any(k.startswith("x-aster-") for k in rh),
-                             (path, rh))
+            if path in ("/api/compare", "/v1/design/async"):
+                self.assertTrue(rh.get("x-aster-legacy-grant"), (path, rh))
+                self.assertFalse(any(
+                    k.startswith("x-aster-") and
+                    k != "x-aster-legacy-grant" for k in rh), (path, rh))
+            else:
+                self.assertFalse(any(k.startswith("x-aster-") for k in rh),
+                                 (path, rh))
         imagehub._cluster_leases.clear()
         # R1：TTS 全部既有入口改走中心 placement + 受信头（单活/多活一致）
         tts_cases = [
@@ -3149,7 +3163,7 @@ class FixRound3CenterTests(_CenterBase):
                           {"cosyvoice3", "moss-vg", "voxcpm2"}, (path, rh))
             if path == "/api/tts/synth_job":
                 self.assertEqual(rh["x-aster-model"], "cosyvoice3")
-        # 混合模型含 qwen：中心选 qwen3-tts 组，节点侧对网关项使用各自组头
+        # 混合模型：全部 distinct 模型按字典序，主模型取 cosyvoice3（< qwen3-tts）
         before = len(self.opener.requests)
         r = self.client.post("/api/tts/synth_job", json={
             "text": "hi", "items": [
@@ -3159,7 +3173,7 @@ class FixRound3CenterTests(_CenterBase):
                  "speaker": "Vivian"}]}, headers=h)
         self.assertEqual(r.status_code, 200, r.text)
         rh = {k.lower(): v for k, v in self.opener.requests[before].header_items()}
-        self.assertEqual(rh.get("x-aster-model"), "qwen3-tts")
+        self.assertEqual(rh.get("x-aster-model"), "cosyvoice3")
 
     def test_n2_legacy_tts_batch_delete_and_download_dual_active(self):
         self._multi_server("srv-a")
@@ -3418,7 +3432,8 @@ class FixRound4CenterTests(_CenterBase):
                  "speaker": "Vivian"}]}, headers=h)
         self.assertEqual(r.status_code, 200, r.text)
         rh = {k.lower(): v for k, v in self.opener.requests[-1].header_items()}
-        self.assertEqual(rh.get("x-aster-model"), "qwen3-tts")
+        # 多模型 distinct 按字典序选择主模型：cosyvoice3 < moss-vg < qwen3-tts
+        self.assertEqual(rh.get("x-aster-model"), "cosyvoice3")
 
     def test_i1_object_register_allowed_after_placement_finished_grace(self):
         self._tts_multi_model_server = FixRound3CenterTests._tts_multi_model_server.__get__(self)
@@ -3459,19 +3474,25 @@ class FixRound4CenterTests(_CenterBase):
                 "local_path": "/api/tts/audio/async.wav",
                 "status": "done"}]})
         self.assertEqual(res[0]["local_id"], "async.wav")
-        # 超过 600s 宽限后（TTS 长时异步）：由有界 grant 回落注册成功
+        # 超过 600s 宽限的 FINISHED 拒绝注册（终态 grant 在后台 finalizer 清理）
         p["finished_at"] = time.time() - 10000
         p["closed_at"] = p["finished_at"]
-        res2 = imagehub._cluster_objects_register_sync(
-            "srv-a", {"placement_id": pids[0], "objects": [{
-                "kind": "audio", "local_id": "late.wav",
-                "local_path": "/api/tts/audio/late.wav",
-                "status": "done"}]})
-        self.assertEqual(res2[0]["local_id"], "late.wav")
-        # I-R6-1：已 adopt 的 TTS placement 超 600s 被 sweep 置 EXPIRED，
-        # lease 仍 active/epoch/server 匹配/grant 有效时 grant 回退成功
+        with self.assertRaises(imagehub.HTTPException) as ei_late:
+            imagehub._cluster_objects_register_sync(
+                "srv-a", {"placement_id": pids[0], "objects": [{
+                    "kind": "audio", "local_id": "late.wav",
+                    "local_path": "/api/tts/audio/late.wav",
+                    "status": "done"}]})
+        self.assertEqual(ei_late.exception.status_code, 410)
+        # 已 adopt 的同步长请求：placement 被 sweep 置 EXPIRED 但仍在
+        # 有界宽限窗口内且 lease active/shape 匹配/grant 有效 -> grant 回落成功
         p["state"] = "CENTER_PLACEMENT_EXPIRED"
         p["adopted"] = True
+        p["closed_at"] = time.time()
+        p["expires_at"] = time.time()
+        with mgr._lock:
+            mgr._placements[pids[0]] = p
+        imagehub._cluster_object_grant_put(pids[0], p)
         res3 = imagehub._cluster_objects_register_sync(
             "srv-a", {"placement_id": pids[0], "objects": [{
                 "kind": "audio", "local_id": "expired-adopted.wav",

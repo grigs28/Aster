@@ -785,7 +785,7 @@ def _validate_locator_value(value) -> str:
 
 
 def resolve_input_servers(conn, fields, *, viewer_owner=None,
-                          is_admin=False):
+                          is_admin=False, domain=None, kinds=None):
     """解析输入定位字段 -> 硬约束 server 集合。
 
     返回 None 表示未提供任何位置字段（无约束）；返回空集合表示已绑定输入但
@@ -815,6 +815,10 @@ def resolve_input_servers(conn, fields, *, viewer_owner=None,
                                  is_admin=is_admin)
             except ObjectForbidden:
                 return set()
+            if domain is not None and str(obj.get("domain") or "").upper() != str(domain).upper():
+                return set()
+            if kinds is not None and obj.get("kind") not in tuple(kinds):
+                return set()
             server_id = obj.get("server_id")
             if not isinstance(server_id, str) or not server_id:
                 return set()
@@ -829,8 +833,10 @@ def resolve_input_servers(conn, fields, *, viewer_owner=None,
                 kinds = ("voice",)
             rows = _visible_local_rows(
                 conn, value, viewer_owner=viewer_owner, is_admin=is_admin,
-                kinds=kinds)
+                kinds=kinds, domain=domain)
             if len(rows) != 1:
+                return set()
+            if domain is not None and str(rows[0].get("domain") or "").upper() != str(domain).upper():
                 return set()
             server_id = rows[0].get("server_id")
             if not isinstance(server_id, str) or not server_id:

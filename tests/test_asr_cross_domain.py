@@ -973,17 +973,26 @@ def test_probe_strict_permission_empty_argv_and_scan(monkeypatch):
     assert imagehub._asr_proc_is_worker(123) is None
     monkeypatch.setattr(imagehub, "_read_proc_argv", lambda pid: [])
     assert imagehub._asr_proc_is_worker(123) is None
-    # _scan: 普通无归属进程（不可读/空 argv）跳过，不永久阻塞让路；
-    # 可归属 ASR 但 GPU 归属未知仍 fail-closed False
+    # _scan 最终口径：仅内核线程/僵尸或明确不同 uid 可跳过；同 uid live
+    # 进程不可读/空 argv 仍 fail-closed None；ASR 身份但 GPU 未知 False
     monkeypatch.setattr(imagehub.os, "listdir", lambda p: ["123"])
     monkeypatch.setattr(imagehub, "_read_proc_argv",
                         lambda pid: (_ for _ in ()).throw(
                             PermissionError("denied")))
+    monkeypatch.setattr(imagehub, "_proc_owner_status", lambda pid: True)
+    assert imagehub._scan_asr_worker_processes(None) is None
+    monkeypatch.setattr(imagehub, "_proc_owner_status", lambda pid: False)
     assert imagehub._scan_asr_worker_processes(None) is True
+    monkeypatch.setattr(imagehub, "_proc_owner_status", lambda pid: "gone")
+    assert imagehub._scan_asr_worker_processes(None) is True
+    monkeypatch.setattr(imagehub, "_proc_owner_status", lambda pid: True)
     monkeypatch.setattr(imagehub, "_read_proc_argv", lambda pid: [])
     monkeypatch.setattr(imagehub, "_proc_is_kernel_or_zombie",
                         lambda pid: False)
+    assert imagehub._scan_asr_worker_processes(None) is None
+    monkeypatch.setattr(imagehub, "_proc_owner_status", lambda pid: False)
     assert imagehub._scan_asr_worker_processes(None) is True
+    monkeypatch.setattr(imagehub, "_proc_owner_status", lambda pid: True)
     monkeypatch.setattr(imagehub, "_read_proc_argv",
                         lambda pid: ["python", "-m", "asr_multi.workers.x"])
     monkeypatch.setattr(imagehub, "_asr_proc_gpu_indices", lambda pid: None)

@@ -104,6 +104,10 @@ def test_fi8_history_list_and_index_scoped_per_node(node_env):
     finally:
         conn.close()
     assert "idx_tts_audio_server_owner" in idx
+    # 回填前、server_id 未知：只允许 null/'' 且本机文件存在的旧行（有界扫描）
+    node_env.use_node("", node_env.dir_a)
+    d = node_env.client.get("/api/tts/history?limit=50").json()
+    assert {x["id"] for x in d["rows"]} == {"la"}
     # 节点 A 仅见 A 行 + 本机文件 legacy-a（不见 B 行/legacy-b）
     node_env.use_node("srv-a", node_env.dir_a)
     r = node_env.client.get("/api/tts/history?limit=50")
@@ -119,11 +123,17 @@ def test_fi8_history_list_and_index_scoped_per_node(node_env):
     assert {x["id"] for x in d["rows"]} == {"b1", "lb"}
     assert d["total"] == 2
     assert all(x["server_id"] == "srv-b" for x in d["rows"])
-    # server_id 未知：只允许 null/'' 且本机文件存在的旧行（fail-closed）
+    # 已回填后旧行均已归属各自节点；未知 server_id 节点不再看到其它节点行
     node_env.use_node("", node_env.dir_a)
-    r = node_env.client.get("/api/tts/history?limit=50")
-    d = r.json()
-    assert {x["id"] for x in d["rows"]} == {"la"}
+    d = node_env.client.get("/api/tts/history?limit=50").json()
+    assert {x["id"] for x in d["rows"]} == set()
+    conn = imagehub.db(readonly=True)
+    try:
+        sids = dict(conn.execute(
+            "SELECT id,server_id FROM tts_audio WHERE id IN ('la','lb')"))
+    finally:
+        conn.close()
+    assert sids == {"la": "srv-a", "lb": "srv-b"}
 
 
 def test_fi8_delete_and_batch_delete_do_not_cross_node(node_env):
@@ -251,3 +261,20 @@ def test_fi8_batch_download_scoped_and_center_preserves_server_id(
     body = resp.body.decode("utf-8")
     assert '"server_id": "srv-a"' in body or '"server_id":"srv-a"' in body
     assert '"server_id": "srv-b"' in body or '"server_id":"srv-b"' in body
+
+
+def test_fi8_security_delete_where_normalizes_non_node_ids(node_env):
+    node_env.m.setattr(imagehub, "APP_ROLE", "center")
+    where, params = imagehub._tts_history_delete_where(
+        [("jid1", "f.wav", "srv-a")], None, True, None)
+    assert "id IN (?)" in where and params == ["jid1"]
+    assert imagehub._tts_history_delete_where([], None, True, None) == (
+        None, None)
+
+
+def test_fi8_security_legacy_scan_cap_fails_closed(node_env, monkeypatch):
+    _setup_two_nodes(node_env)
+    node_env.use_node("", node_env.dir_a)
+    monkeypatch.setattr(imagehub, "_TTS_HISTORY_LEGACY_SCAN_CAP", 1)
+    r = node_env.client.get("/api/tts/history?limit=50")
+    assert r.status_code == 503

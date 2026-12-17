@@ -3588,7 +3588,7 @@ async def _forward_voice_resolve_servers(value, *, owner, is_admin,
         servers = _cluster_objects_call(
             lambda conn: cluster_objects.resolve_input_servers(
                 conn, {"voice_id": value}, viewer_owner=owner,
-                is_admin=is_admin),
+                is_admin=is_admin, domain="TTS", kinds=("voice",)),
             write=False)
     except HTTPException as exc:
         raise _ForwardRouteError(
@@ -3676,9 +3676,13 @@ async def _forward_resolve_input_servers(fields, *, owner, is_admin,
                     domain=domain, state=state)
             else:
                 try:
+                    _kind_map = {"upload_id": ("upload",),
+                                 "file_id": ("file", "upload")}
+                    _kinds = _kind_map.get(key)
                     servers = _cluster_objects_call(
-                        lambda conn, k=key, v=value: cluster_objects.resolve_input_servers(
-                            conn, {k: v}, viewer_owner=owner, is_admin=is_admin),
+                        lambda conn, k=key, v=value, kd=_kinds: cluster_objects.resolve_input_servers(
+                            conn, {k: v}, viewer_owner=owner,
+                            is_admin=is_admin, domain=domain, kinds=kd),
                         write=False)
                 except HTTPException as exc:
                     raise _ForwardRouteError(
@@ -4670,11 +4674,37 @@ def _forward_rewrite_query_voice_map(raw_query, voice_map):
     return "".join(out)
 
 
+def _forward_split_multipart_strict(raw, delim):
+    """仅按行首 boundary（起始或 CRLF 之后）切分，避免二进制体误命中。"""
+    if not isinstance(raw, (bytes, bytearray)) or not raw:
+        return None
+    raw = bytes(raw)
+    if not raw.startswith(delim):
+        return None
+    starts = [0]
+    pos = 0
+    while True:
+        idx = raw.find(delim, pos)
+        if idx < 0:
+            break
+        if idx == 0 or raw[idx - 2:idx] == b"\r\n":
+            if idx != 0:
+                starts.append(idx)
+            pos = idx + len(delim)
+            continue
+        pos = idx + 1
+    chunks = [b""]
+    for i, start in enumerate(starts):
+        end = starts[i + 1] if i + 1 < len(starts) else len(raw)
+        chunks.append(raw[start + len(delim):end])
+    return chunks
+
+
 def _forward_rewrite_multipart_voice_ids(raw, ct, voice_map):
     boundary = _forward_strict_ct_params(ct)
     delim = b"--" + boundary.encode("ascii")
-    chunks = raw.split(delim)
-    if len(chunks) < 2:
+    chunks = _forward_split_multipart_strict(raw, delim)
+    if not chunks or len(chunks) < 2:
         return None
     changed = False
     out_parts = [chunks[0]]
@@ -6199,6 +6229,10 @@ async def _forward_build_plan(request, path, method, spool, state, *,
             "placement": None, "owner": owner, "is_admin": is_admin,
         }
 
+    if (len(str(path or "")) > 1 and str(path).endswith("/")
+            and dom not in ("OCR", "PADDLEOCR")):
+        raise _ForwardRouteError(
+            400, "接口路径不支持尾斜杠", reason="trailing_slash")
     cl = _forward_route_classify(method_u, path)
     if cl is None:
         raise _ForwardRouteError(
@@ -6259,7 +6293,7 @@ async def _forward_build_plan(request, path, method, spool, state, *,
                 raise _ForwardRouteError(
                     503, "没有单一节点可同时承载请求的全部模型",
                     reason="no_candidate")
-            primary_model = model or uniq[0]
+            primary_model = uniq[0]   # 全部 distinct 模型按字典序，主模型取最小
             try:
                 # 先放主模型，再以主 placement.server_id 为硬约束逐一放 extras；
                 # 有界等待（不 600s 空等、无跨节点分裂）。
@@ -6527,6 +6561,16 @@ def _forward_rewrite_exact(raw, old, new_encoded, *, required):
     if required:
         raise _ForwardRouteError(400, "对象定位编码不一致",
                                  reason="object_encoding")
+    # 非 required（如 query 串）：若存在百分号编码形式的同一对象 ID，同样
+    # 视为编码不一致 fail-closed 400，避免上游收到未映射 obj_ 而 404。
+    try:
+        if old in unquote(str(raw or "")):
+            raise _ForwardRouteError(400, "对象定位编码不一致",
+                                     reason="object_encoding")
+    except _ForwardRouteError:
+        raise
+    except Exception:
+        pass
     return raw
 
 
@@ -7827,6 +7871,8 @@ async def _center_forward_authorized(request: Request, call_next, path: str,
             out_headers[k] = v
             if lk == "content-type":
                 ctype = v
+        if str(path or "").rstrip("/") == "/api/tts/history/batch-download":
+            out_headers["Cache-Control"] = "private, no-store"
         pre_admit = False
         for _hk, _hv in (hdrs or ()):
             if (str(_hk).lower() == "x-aster-pre-admit-rejected"
@@ -9333,6 +9379,20 @@ def _asr_proc_gpu_indices(pid):
     return None
 
 
+def _proc_owner_status(pid):
+    """返回 True=同服务 uid，False=其它 uid，'gone'=已退出，None=不可判定。"""
+    try:
+        st = os.stat(f"/proc/{int(pid)}")
+    except (FileNotFoundError, ProcessLookupError):
+        return "gone"
+    except Exception:
+        return None
+    try:
+        return int(st.st_uid) == os.getuid()
+    except Exception:
+        return None
+
+
 def _proc_is_kernel_or_zombie(pid):
     """空 cmdline 进程是否为内核线程/僵尸（无用户可执行映像）；不确定返回 None。"""
     try:
@@ -9365,8 +9425,8 @@ def _scan_asr_worker_processes(target_gpus=None):
 
     返回 True=正向确认目标 GPU（None=任意 GPU）无 ASR worker 进程；
     False=发现目标/无法归属的 ASR worker（可用 ASR 身份但 GPU 归属未知）；
-    None=扫描失败等不确定状态。
-    普通无归属进程（不可读/空 argv/非 ASR）跳过，不永久阻塞跨域让路。
+    None=扫描失败/同 uid live 进程不可读或空 argv 等不确定状态（fail-closed）。
+    仅内核线程/僵尸或明确不同 uid（非本服务进程）可跳过。
     """
     target = None if target_gpus is None else set(int(g) for g in target_gpus)
     try:
@@ -9382,14 +9442,24 @@ def _scan_asr_worker_processes(target_gpus=None):
         except (FileNotFoundError, ProcessLookupError):
             continue      # 进程在扫描间隙已退出
         except Exception:
-            # 普通进程不可读且无法归属 GPU/ASR：不阻塞让路（仅可归属进程 fail-closed）
-            continue
+            owner = _proc_owner_status(pid)
+            if owner == "gone":
+                continue
+            if owner is False:
+                continue   # 非本服务 uid：不可能属于本服务 GPU/ASR worker
+            # 同 uid 或归属未知的 live 进程不可读 -> 不确定 fail-closed
+            return None
         if not argv:
             kz = _proc_is_kernel_or_zombie(pid)
             if kz is True:
                 continue   # 内核线程/僵尸不可能占用 GPU 计算
-            # 无 argv 且无法归属 ASR/GPU 的普通进程：跳过，不永久阻塞让路
-            continue
+            owner = _proc_owner_status(pid)
+            if owner == "gone":
+                continue
+            if owner is False:
+                continue   # 其它 uid 普通进程：不阻塞本服务让路
+            # 同 uid 的 live 非内核非僵尸进程空 argv -> 不确定 fail-closed
+            return None
         is_asr = any("asr_multi.workers" in str(a)
                      or "asr_multi/workers" in str(a) for a in argv)
         if not is_asr:
@@ -10861,7 +10931,7 @@ def _tts_lora_meta(adapter_id):
             "wrap": wrap}
 
 
-def _tts_begin_request(timeout=600, group=None):
+def _tts_begin_request(timeout=600, group=None, pending_key=None):
     """TTS 请求入口：确保 TTS 已加载；必要时等图像任务结束并停掉图像后端。
 
     等图像空闲时**不持有仲裁票**，否则多模型对比的下一张图会拿不到票而死锁。
@@ -10870,7 +10940,8 @@ def _tts_begin_request(timeout=600, group=None):
     if not _settings.get("tts_enabled", True):
         raise HTTPException(403, "TTS 已禁用（设置页「启用模型」可开启）")
     if group is not None:
-        return _tts_group_begin_request(timeout, group)
+        return _tts_group_begin_request(timeout, group,
+                                        pending_key=pending_key)
     deadline = time.time() + timeout
     while True:
         left = deadline - time.time()
@@ -10941,7 +11012,7 @@ def _tts_end_request(group=None):
             _tts_group_start_release_retry(ready_entry)
 
 
-def _tts_group_begin_request(timeout, entry):
+def _tts_group_begin_request(timeout, entry, pending_key=None):
     """仅确保 placement 组对应的 worker/模型就绪并登记 active。"""
     lid = entry.get("id")
     ep = int(entry.get("epoch") or 0)
@@ -10999,11 +11070,9 @@ def _tts_group_begin_request(timeout, entry):
                         _tts["state"] = "error"
                         _tts["error"] = "TTS 组已停止新放置"
                         return False
-                    cur["pending"] = max(0, int(cur.get("pending") or 0) - 1)
-                    waiting = cur.get("waiting_since") or {}
-                    if waiting:
-                        oldest_key = min(waiting, key=waiting.get)
-                        waiting.pop(oldest_key, None)
+                    if pending_key:
+                        cur["pending"] = max(0, int(cur.get("pending") or 0) - 1)
+                        (cur.get("waiting_since") or {}).pop(pending_key, None)
                     cur["active"] = int(cur.get("active") or 0) + 1
                 with _cond:
                     _tts["state"] = "ready"
@@ -11042,11 +11111,9 @@ def _tts_group_begin_request(timeout, entry):
                     _tts["state"] = "error"
                     _tts["error"] = "TTS 组已停止新放置"
                     return False
-                cur["pending"] = max(0, int(cur.get("pending") or 0) - 1)
-                waiting = cur.get("waiting_since") or {}
-                if waiting:
-                    oldest_key = min(waiting, key=waiting.get)
-                    waiting.pop(oldest_key, None)
+                if pending_key:
+                    cur["pending"] = max(0, int(cur.get("pending") or 0) - 1)
+                    (cur.get("waiting_since") or {}).pop(pending_key, None)
                 cur["active"] = int(cur.get("active") or 0) + 1
             with _cond:
                 _tts["active"] += 1
@@ -19005,6 +19072,10 @@ def _cluster_object_resolve_placement(placement_id, server_id):
                        if _raw_p else None)
     except Exception:
         p_state = None
+    if not isinstance(p_state, dict):
+        # placement 记录不存在/已淘汰/管理器重启：不再接受持久 grant（终态应已
+        # 删除 grant；合法注册只允许 DOMAIN_OWNED/宽限 FINISHED/EXPIRED+adopted）
+        raise HTTPException(410, "placement 不存在或已过期")
     if isinstance(p_state, dict):
         st = p_state.get("state")
         adopted = p_state.get("adopted") is True
@@ -19247,9 +19318,12 @@ def _cluster_objects_viewer(request):
     auth = request.headers.get("authorization", "")
     bearer_key = (auth[7:].strip()
                   if auth.lower().startswith("bearer ") else "")
+    x_key = str(request.headers.get("x-api-key") or "").strip()
     if query_key and bearer_key and query_key != bearer_key:
         raise HTTPException(400, "API 凭据冲突")
-    explicit_key = query_key or bearer_key
+    if x_key and (query_key or bearer_key) and x_key != (query_key or bearer_key):
+        raise HTTPException(400, "API 凭据冲突")
+    explicit_key = query_key or bearer_key or x_key
     admin_token = _admin_token_ok(request)
     if explicit_key:
         ok, info = _key_valid(explicit_key)
@@ -19482,10 +19556,11 @@ def _cluster_objects_delete_record(object_id, *, viewer_owner=None,
 
 
 def _cluster_object_input_servers(fields, *, viewer_owner=None,
-                                  is_admin=False):
+                                  is_admin=False, domain=None, kinds=None):
     return _cluster_objects_call(
         lambda conn: cluster_objects.resolve_input_servers(
-            conn, fields, viewer_owner=viewer_owner, is_admin=is_admin),
+            conn, fields, viewer_owner=viewer_owner, is_admin=is_admin,
+            domain=domain, kinds=kinds),
         write=False)
 
 
@@ -27233,15 +27308,10 @@ def _tts_gpu_release_verified(entry):
     if apps is None:
         return False
     gpus = set(int(g) for g in (entry.get("gpus") or []))
-    markers = ("tts_service.app", "tts_multi.workers", "audiocpp_server")
+    # 严格 fail-closed：整组释放后目标卡上不得残留任何计算进程（不区分进程名；
+    # 与 IMG/ASR 释放核验口径一致），argv 不可读同样拒绝。
     for pid, idx in apps:
-        if idx not in gpus:
-            continue
-        argv = _read_proc_argv(pid)
-        if not argv:
-            return False
-        joined = " ".join(str(a) for a in argv)
-        if any(marker in joined for marker in markers):
+        if idx in gpus:
             return False
     return True
 
@@ -30232,7 +30302,8 @@ def _tts_generation(call, weight=1, gateway_dispatched=False, group=None,
             raise HTTPException(503, "TTS 组已停止新放置")
         pending_cleared = False
         try:
-            if not _tts_begin_request(timeout=600, group=group):
+            if not _tts_begin_request(timeout=600, group=group,
+                                      pending_key=wait_key):
                 raise HTTPException(
                     503, _tts.get("error") or "TTS 资源繁忙，请稍后重试")
             pending_cleared = True
@@ -32533,7 +32604,10 @@ def v1_audio_speech(req: TTSSpeechReq, request: Request):
 @app.get("/api/asr/models")
 def api_asr_models(request: Request):
     """ASR 网关模型与 worker 状态（设置页 / 前端选择用）。"""
-    _asr_reject_unhandled_placement(request)
+    # 只读 state 路由：仅拒绝显式伪造 placement 头；不受 legacy 门控 503 影响
+    pid = _tts_header_str(request, _TTS_PLACE_HEADER)
+    if pid:
+        raise _TTSNotAdmitted(400, pid[:256], "该 ASR 入口尚未支持 placement")
     try:
         rq = urllib.request.Request(ASR_GATEWAY_URL + "/api/models")
         with urllib.request.urlopen(rq, timeout=10) as r:
@@ -32912,45 +32986,62 @@ def api_tts_history(request: Request, limit: int = 10, offset: int = 0,
     if APP_ROLE == "node" and not admin:
         where.append("owner=?")
         params.append(owner_id)
-    if APP_ROLE == "node":
-        _lsid = _node_local_server_id()
-        if _lsid:
-            where.append("(server_id=? OR server_id IS NULL OR server_id='')")
-            params.append(_lsid)
-        else:
-            where.append("(server_id IS NULL OR server_id='')")
-    wsql = (" WHERE " + " AND ".join(where)) if where else ""
     keys = ["id", "created", "variant", "text", "language", "speaker", "instruct",
             "file", "duration", "elapsed", "size", "model", "grp", "voice",
             "server_id"]
-    conn = db(readonly=True)
-    try:
-        if APP_ROLE == "node":
-            # 共享 DB：节点只列出本机 server_id 行，以及文件确实在本机的旧无来源行
+    if APP_ROLE == "node":
+        _lsid = _node_local_server_id()
+        if _lsid:
+            # 一次性把本机旧行回填 server_id 后，查询完全走 SQL 索引过滤与分页
+            if not _tts_history_backfill_legacy(_lsid):
+                raise HTTPException(503, "TTS 历史旧记录回填未完成，请稍后重试")
+            where.append("server_id=?")
+            params.append(_lsid)
+            wsql = " WHERE " + " AND ".join(where)
+            conn = db(readonly=True)
+            try:
+                total = conn.execute(
+                    "SELECT COUNT(*) FROM tts_audio" + wsql,
+                    params).fetchone()[0]
+                rows = conn.execute(
+                    "SELECT id,created,variant,text,language,speaker,instruct,"
+                    "file,duration,elapsed,size,model,grp,voice,server_id "
+                    "FROM tts_audio" + wsql +
+                    " ORDER BY created DESC, id DESC LIMIT ? OFFSET ?",
+                    (*params, limit, offset)).fetchall()
+            finally:
+                conn.close()
+            return {"rows": [dict(zip(keys, r)) for r in rows],
+                    "total": total, "limit": limit, "offset": offset}
+        # server_id 未知：只允许旧无来源行，有界扫描本机文件集合后 fail-closed
+        where.append("(server_id IS NULL OR server_id='')")
+        wsql = " WHERE " + " AND ".join(where)
+        conn = db(readonly=True)
+        try:
             rows_all = conn.execute(
                 "SELECT id,created,variant,text,language,speaker,instruct,file,"
                 "duration,elapsed,size,model,grp,voice,server_id FROM tts_audio" +
-                wsql + " ORDER BY created DESC, id DESC", params).fetchall()
-            lsid = _node_local_server_id()
-            filtered = []
-            for r in rows_all:
-                item = dict(zip(keys, r))
-                rs = str(item.get("server_id") or "").strip()
-                if rs:
-                    if not lsid or rs != lsid:
-                        continue
-                    item["server_id"] = lsid
-                else:
-                    # 旧无来源行：仅当音频文件在本节点时归属本节点（防跨节点
-                    # 重复列出/错标 server_id，也避免中心回源到错误节点）
-                    if not _tts_history_audio(item.get("file")):
-                        continue
-                    item["server_id"] = lsid or None
-                filtered.append(item)
-            total = len(filtered)
-            page = filtered[offset:offset + limit]
-            return {"rows": page, "total": total, "limit": limit,
-                    "offset": offset}
+                wsql + " ORDER BY created DESC, id DESC LIMIT ?",
+                (*params, _TTS_HISTORY_LEGACY_SCAN_CAP + 1)).fetchall()
+        finally:
+            conn.close()
+        if len(rows_all) > _TTS_HISTORY_LEGACY_SCAN_CAP:
+            raise HTTPException(503, "TTS 历史旧记录过多且节点身份未知，拒绝扫描")
+        local_files = _tts_history_local_files()
+        filtered = []
+        for r in rows_all:
+            item = dict(zip(keys, r))
+            if str(item.get("file") or "") not in local_files:
+                continue
+            item["server_id"] = None
+            filtered.append(item)
+        total = len(filtered)
+        page = filtered[offset:offset + limit]
+        return {"rows": page, "total": total, "limit": limit,
+                "offset": offset}
+    wsql = (" WHERE " + " AND ".join(where)) if where else ""
+    conn = db(readonly=True)
+    try:
         total = conn.execute("SELECT COUNT(*) FROM tts_audio" + wsql,
                              params).fetchone()[0]
         rows = conn.execute(
@@ -32995,6 +33086,85 @@ def _tts_history_node_row_owned(row_server_id, lsid, file_name):
     return bool(_tts_history_audio(file_name))
 
 
+_TTS_HISTORY_BACKFILL_LOCK = threading.RLock()
+_TTS_HISTORY_BACKFILL_DONE = set()
+try:
+    _TTS_HISTORY_BACKFILL_MAX_ROWS = max(100, min(
+        1000000, int(os.environ.get(
+            "IMAGEHUB_TTS_HISTORY_BACKFILL_MAX_ROWS", "200000"))))
+except (TypeError, ValueError):
+    _TTS_HISTORY_BACKFILL_MAX_ROWS = 200000
+try:
+    _TTS_HISTORY_LEGACY_SCAN_CAP = max(100, min(
+        100000, int(os.environ.get(
+            "IMAGEHUB_TTS_HISTORY_LEGACY_SCAN_CAP", "5000"))))
+except (TypeError, ValueError):
+    _TTS_HISTORY_LEGACY_SCAN_CAP = 5000
+
+
+def _tts_history_local_files():
+    try:
+        return set(os.listdir(TTS_OUT_DIR))
+    except OSError:
+        return set()
+
+
+def _tts_history_backfill_legacy(lsid):
+    """把本机文件存在的旧无 server_id 行一次性回填本机 server_id（有界 keyset）。"""
+    sid = str(lsid or "").strip()
+    if not sid:
+        return False
+    try:
+        dbkey = ("pg", os.environ.get("IMAGEHUB_PG_HOST", ""),
+                 os.environ.get("IMAGEHUB_PG_DB", ""),
+                 os.environ.get("IMAGEHUB_PG_SCHEMA", "")) \
+            if _pg_enabled() else ("sqlite", os.path.realpath(str(DB_PATH)))
+    except Exception:
+        dbkey = ("unknown",)
+    key = ("tts-legacy", sid, dbkey)
+    with _TTS_HISTORY_BACKFILL_LOCK:
+        if key in _TTS_HISTORY_BACKFILL_DONE:
+            return True
+        local_files = _tts_history_local_files()
+        conn = db()
+        try:
+            last_id = ""
+            scanned = 0
+            while True:
+                rows = conn.execute(
+                    "SELECT id,file FROM tts_audio WHERE "
+                    "(server_id IS NULL OR server_id='') AND id>? "
+                    "ORDER BY id LIMIT 500", (last_id,)).fetchall()
+                if not rows:
+                    break
+                last_id = str(rows[-1][0] or "")
+                scanned += len(rows)
+                if scanned > _TTS_HISTORY_BACKFILL_MAX_ROWS:
+                    conn.rollback()
+                    logger.warning("TTS 历史旧行回填超过上限，暂不回填")
+                    return False
+                local_ids = [str(r[0]) for r in rows
+                             if str(r[1] or "") in local_files]
+                if local_ids:
+                    q = ",".join("?" * len(local_ids))
+                    conn.execute(
+                        f"UPDATE tts_audio SET server_id=? WHERE id IN ({q}) "
+                        "AND (server_id IS NULL OR server_id='')",
+                        (sid, *local_ids))
+                conn.commit()
+            _TTS_HISTORY_BACKFILL_DONE.add(key)
+            return True
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            logger.warning("TTS 历史旧行回填失败", exc_info=True)
+            return False
+        finally:
+            conn.close()
+
+
 def _tts_history_delete_where(ids, owner_id, admin, lsid):
     """按节点归属拆分删除条件（严格本机 server_id 行 / 本机旧无来源文件行）。"""
     conds = []
@@ -33003,9 +33173,13 @@ def _tts_history_delete_where(ids, owner_id, admin, lsid):
         conds.append("owner=?")
         params.append(owner_id)
     if APP_ROLE != "node":
-        q = ",".join("?" * len(ids))
+        pure_ids = [str(x[0]) if isinstance(x, (tuple, list)) else str(x)
+                    for x in ids]
+        if not pure_ids:
+            return None, None
+        q = ",".join("?" * len(pure_ids))
         conds.append(f"id IN ({q})")
-        params.extend(ids)
+        params.extend(pure_ids)
         return " WHERE " + " AND ".join(conds), params
     strict_ids = []
     legacy_ids = []
@@ -33048,11 +33222,20 @@ def api_tts_audio(filename: str, request: Request,
         raise HTTPException(401, "需要登录或 API Key")
     owner_id, admin = _req_api_identity(request, apikey)
     lsid = _node_local_server_id() if APP_ROLE == "node" else None
+    if APP_ROLE == "node" and lsid:
+        if not _tts_history_backfill_legacy(lsid):
+            raise HTTPException(503, "TTS 历史旧记录回填未完成，请稍后重试")
     conn = db(readonly=True)
     try:
-        row = conn.execute(
-            "SELECT owner,server_id FROM tts_audio WHERE file=? LIMIT 1",
-            (os.path.basename(filename or ""),)).fetchone()
+        if APP_ROLE == "node" and lsid:
+            row = conn.execute(
+                "SELECT owner,server_id FROM tts_audio WHERE file=? AND "
+                "server_id=? LIMIT 1",
+                (os.path.basename(filename or ""), lsid)).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT owner,server_id FROM tts_audio WHERE file=? LIMIT 1",
+                (os.path.basename(filename or ""),)).fetchone()
     except Exception:
         row = None
     finally:
@@ -33082,22 +33265,35 @@ def api_tts_history_delete(jid: str, request: Request,
         raise HTTPException(401, "需要登录或 API Key")
     owner_id, admin = _req_api_identity(request, apikey)
     lsid = _node_local_server_id() if APP_ROLE == "node" else None
+    if APP_ROLE == "node" and lsid:
+        if not _tts_history_backfill_legacy(lsid):
+            raise HTTPException(503, "TTS 历史旧记录回填未完成，请稍后重试")
     conn = db()
     try:
-        row = conn.execute(
-            "SELECT file,owner,server_id FROM tts_audio WHERE id=?",
-            (jid,)).fetchone()
+        if APP_ROLE == "node" and lsid:
+            row = conn.execute(
+                "SELECT file,owner,server_id FROM tts_audio "
+                "WHERE id=? AND server_id=?", (jid, lsid)).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT file,owner,server_id FROM tts_audio WHERE id=?",
+                (jid,)).fetchone()
         if not row:
             raise HTTPException(404, "记录不存在")
         if not _tts_history_row_visible(row[1], owner_id, admin):
             raise HTTPException(404, "记录不存在")
-        if not _tts_history_node_row_owned(row[2], lsid, row[0]):
-            raise HTTPException(404, "记录不存在")
-        where, params = _tts_history_delete_where(
-            [(jid, row[2], row[0])], owner_id, admin, lsid)
-        if not where:
-            raise HTTPException(404, "记录不存在")
-        conn.execute("DELETE FROM tts_audio" + where, params)
+        if APP_ROLE == "node" and not lsid:
+            if not _tts_history_node_row_owned(row[2], lsid, row[0]):
+                raise HTTPException(404, "记录不存在")
+        if APP_ROLE == "node" and lsid:
+            conn.execute("DELETE FROM tts_audio WHERE id=? AND server_id=?",
+                         (jid, lsid))
+        else:
+            where, params = _tts_history_delete_where(
+                [(jid, row[2], row[0])], owner_id, admin, lsid)
+            if not where:
+                raise HTTPException(404, "记录不存在")
+            conn.execute("DELETE FROM tts_audio" + where, params)
         conn.commit()
     finally:
         conn.close()
@@ -33124,22 +33320,38 @@ def api_tts_history_batch_delete(req: TTSDeleteReq, request: Request):
     if not ids:
         return {"ok": True, "deleted": 0}
     lsid = _node_local_server_id() if APP_ROLE == "node" else None
+    if APP_ROLE == "node" and lsid:
+        if not _tts_history_backfill_legacy(lsid):
+            raise HTTPException(503, "TTS 历史旧记录回填未完成，请稍后重试")
     conn = db()
     try:
         q = ",".join("?" * len(ids))
-        rows = conn.execute(
-            f"SELECT id,file,owner,server_id FROM tts_audio WHERE id IN ({q})",
-            ids).fetchall()
+        if APP_ROLE == "node" and lsid:
+            rows = conn.execute(
+                f"SELECT id,file,owner,server_id FROM tts_audio "
+                f"WHERE id IN ({q}) AND server_id=?", (*ids, lsid)).fetchall()
+        else:
+            rows = conn.execute(
+                f"SELECT id,file,owner,server_id FROM tts_audio "
+                f"WHERE id IN ({q})", ids).fetchall()
         allowed = [r for r in rows
                    if _tts_history_row_visible(r[2], owner_id, admin)
-                   and _tts_history_node_row_owned(r[3], lsid, r[1])]
+                   and (APP_ROLE != "node" or lsid or
+                        _tts_history_node_row_owned(r[3], lsid, r[1]))]
         if allowed:
-            where, params = _tts_history_delete_where(
-                [(r[0], r[3], r[1]) for r in allowed],
-                owner_id, admin, lsid)
-            if where:
-                conn.execute("DELETE FROM tts_audio" + where, params)
-                conn.commit()
+            if APP_ROLE == "node" and lsid:
+                del_ids = [r[0] for r in allowed]
+                dq = ",".join("?" * len(del_ids))
+                conn.execute(
+                    f"DELETE FROM tts_audio WHERE id IN ({dq}) AND "
+                    "server_id=?", (*del_ids, lsid))
+            else:
+                where, params = _tts_history_delete_where(
+                    [(r[0], r[3], r[1]) for r in allowed],
+                    owner_id, admin, lsid)
+                if where:
+                    conn.execute("DELETE FROM tts_audio" + where, params)
+            conn.commit()
     finally:
         conn.close()
     for row in allowed:
@@ -33155,6 +33367,9 @@ def api_tts_history_batch_delete(req: TTSDeleteReq, request: Request):
 def api_tts_history_clear(request: Request):
     _require_admin(request)
     lsid = _node_local_server_id() if APP_ROLE == "node" else None
+    if APP_ROLE == "node" and lsid:
+        if not _tts_history_backfill_legacy(lsid):
+            raise HTTPException(503, "TTS 历史旧记录回填未完成，请稍后重试")
     conn = db()
     try:
         if APP_ROLE != "node":
@@ -33162,23 +33377,34 @@ def api_tts_history_clear(request: Request):
                                 ).fetchall()
             conn.execute("DELETE FROM tts_audio")
             conn.commit()
-        else:
-            # 共享 DB：只清本机 server_id 行 + 文件确在本机的旧无来源行，避免
-            # 第一个节点删空共享表导致其它节点音频成为孤儿文件。
-            where, params = _tts_history_scope_where(
-                None, True, server_scope=lsid)
+        elif lsid:
+            # 共享 DB：回填后严格只清本机 server_id 行与本机文件
             cand = conn.execute(
-                "SELECT id,file,server_id FROM tts_audio" + where,
-                params).fetchall()
+                "SELECT id,file,server_id FROM tts_audio "
+                "WHERE server_id=?", (lsid,)).fetchall()
+            rows = [(r[0], r[1], r[2]) for r in cand]
+            if rows:
+                conn.execute("DELETE FROM tts_audio WHERE server_id=?", (lsid,))
+                conn.commit()
+        else:
+            # server_id 未知：仅清理旧无来源且文件确在本机的行（有界扫描）
+            cand = conn.execute(
+                "SELECT id,file,server_id FROM tts_audio WHERE "
+                "server_id IS NULL OR server_id='' LIMIT ?",
+                (_TTS_HISTORY_LEGACY_SCAN_CAP + 1,)).fetchall()
+            if len(cand) > _TTS_HISTORY_LEGACY_SCAN_CAP:
+                raise HTTPException(503, "TTS 历史旧记录过多且节点身份未知，拒绝清空")
+            local_files = _tts_history_local_files()
             owned = [r for r in cand
-                     if _tts_history_node_row_owned(r[2], lsid, r[1])]
+                     if str(r[1] or "") in local_files]
             rows = [(r[0], r[1], r[2]) for r in owned]
             if rows:
-                w2, p2 = _tts_history_delete_where(
-                    [(r[0], r[2], r[1]) for r in rows], None, True, lsid)
-                if w2:
-                    conn.execute("DELETE FROM tts_audio" + w2, p2)
-                    conn.commit()
+                ids = [r[0] for r in rows]
+                q = ",".join("?" * len(ids))
+                conn.execute(
+                    f"DELETE FROM tts_audio WHERE id IN ({q}) AND "
+                    "(server_id IS NULL OR server_id='')", ids)
+                conn.commit()
     finally:
         conn.close()
     for row in rows:
@@ -33201,17 +33427,26 @@ def api_tts_history_batch_download(req: TTSDeleteReq, request: Request):
     if not ids:
         raise HTTPException(400, "请选择要下载的记录")
     lsid = _node_local_server_id() if APP_ROLE == "node" else None
+    if APP_ROLE == "node" and lsid:
+        if not _tts_history_backfill_legacy(lsid):
+            raise HTTPException(503, "TTS 历史旧记录回填未完成，请稍后重试")
     conn = db(readonly=True)
     try:
         q = ",".join("?" * len(ids))
-        rows = conn.execute(
-            f"SELECT id,created,variant,file,owner,server_id FROM tts_audio "
-            f"WHERE id IN ({q})", ids).fetchall()
+        if APP_ROLE == "node" and lsid:
+            rows = conn.execute(
+                f"SELECT id,created,variant,file,owner,server_id FROM tts_audio "
+                f"WHERE id IN ({q}) AND server_id=?", (*ids, lsid)).fetchall()
+        else:
+            rows = conn.execute(
+                f"SELECT id,created,variant,file,owner,server_id FROM tts_audio "
+                f"WHERE id IN ({q})", ids).fetchall()
     finally:
         conn.close()
     rows = [r for r in rows
             if _tts_history_row_visible(r[4], owner_id, admin)
-            and _tts_history_node_row_owned(r[5], lsid, r[3])]
+            and (APP_ROLE != "node" or lsid or
+                 _tts_history_node_row_owned(r[5], lsid, r[3]))]
     buf = io.BytesIO()
     count = 0
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
@@ -33227,7 +33462,8 @@ def api_tts_history_batch_download(req: TTSDeleteReq, request: Request):
         raise HTTPException(404, "没有可下载的音频")
     fn = f"tts-audio-{time.strftime('%Y%m%d-%H%M%S')}.zip"
     return Response(content=buf.getvalue(), media_type="application/zip",
-                    headers={"Content-Disposition": f'attachment; filename="{fn}"'})
+                    headers={"Content-Disposition": f'attachment; filename="{fn}"',
+                             "Cache-Control": "private, no-store"})
 
 
 @app.get("/api/docs")
@@ -33533,7 +33769,7 @@ def _gateway_queue_snapshot(timeout=2):
     try:
         rq = urllib.request.Request(f"{gw}/api/queue",
                                     headers={"X-Api-Key": key})
-        with urllib.request.urlopen(rq, timeout=timeout) as r:
+        with _AGENT_OPENER.open(rq, timeout=timeout) as r:
             return json.loads(r.read())
     except Exception:
         return None
