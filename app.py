@@ -12603,16 +12603,7 @@ def _center_object_content(obj, w=None):
     req = urllib.request.Request(url, headers={"X-Agent-Token": tok},
                                  method="GET")
     try:
-        with urllib.request.urlopen(req, timeout=60) as r:
-            _status = int(getattr(r, "status", 200) or 200)
-            if _status == 404:
-                raise HTTPException(404, "原节点对象不存在")
-            if _status >= 400 or _status < 200:
-                raise HTTPException(502, f"原节点内容接口 HTTP {_status}")
-            body = r.read(_CENTER_OBJECT_MAX_BYTES + 1)
-            ctype = (r.headers.get("Content-Type")
-                     if getattr(r, "headers", None) is not None
-                     else None) or "application/octet-stream"
+        r = urllib.request.urlopen(req, timeout=60)
     except urllib.error.HTTPError as e:
         try:
             e.read(1024)
@@ -12620,13 +12611,71 @@ def _center_object_content(obj, w=None):
             pass
         raise HTTPException(404 if e.code == 404 else 502,
                             f"原节点内容接口 HTTP {e.code}")
-    except HTTPException:
-        raise
     except Exception as e:
         raise HTTPException(502, f"原节点不可达: {str(e)[:120]}")
-    if len(body) > _CENTER_OBJECT_MAX_BYTES:
-        raise HTTPException(413, "对象过大")
-    return Response(content=body, media_type=ctype)
+    try:
+        _status = int(getattr(r, "status", 200) or 200)
+        if _status == 404:
+            raise HTTPException(404, "原节点对象不存在")
+        if _status >= 400 or _status < 200:
+            raise HTTPException(502, f"原节点内容接口 HTTP {_status}")
+        _cl = None
+        try:
+            _cl = (r.headers.get("Content-Length")
+                   if getattr(r, "headers", None) is not None else None)
+        except Exception:
+            _cl = None
+        if _cl is not None:
+            try:
+                if int(_cl) > _CENTER_OBJECT_MAX_BYTES:
+                    raise HTTPException(413, "对象过大")
+            except (TypeError, ValueError):
+                pass
+        ctype = (r.headers.get("Content-Type")
+                 if getattr(r, "headers", None) is not None
+                 else None) or "application/octet-stream"
+    except HTTPException:
+        try:
+            r.close()
+        except Exception:
+            pass
+        raise
+    except Exception as e:
+        try:
+            r.close()
+        except Exception:
+            pass
+        raise HTTPException(502, f"原节点内容响应非法: {str(e)[:120]}")
+
+    def _iter_origin():
+        total = 0
+        try:
+            while True:
+                try:
+                    chunk = r.read(1024 * 1024)
+                except Exception:
+                    break
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > _CENTER_OBJECT_MAX_BYTES:
+                    break
+                yield chunk
+        finally:
+            close = getattr(r, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
+            exit_fn = getattr(r, "__exit__", None)
+            if callable(exit_fn):
+                try:
+                    exit_fn(None, None, None)
+                except Exception:
+                    pass
+
+    return StreamingResponse(_iter_origin(), media_type=ctype)
 
 
 def _center_object_delete_origin(obj):
@@ -12642,7 +12691,12 @@ def _center_object_delete_origin(obj):
         raise HTTPException(503, "原节点回源删除尚未接入")
     sid = str(obj.get("server_id") or "")
     if sid == "local":
-        _internal_object_delete(dom, kind, local_id)
+        try:
+            _internal_object_delete(dom, kind, local_id)
+        except HTTPException as exc:
+            if exc.status_code == 404:
+                return                # 本机对象已不存在：视为已删除
+            raise
         return
     base, tok = _center_object_origin_request(sid)
     url = base + "/agent/proxy/5569/api/internal/objects/delete"
@@ -12656,6 +12710,8 @@ def _center_object_delete_origin(obj):
             _status = int(getattr(r, "status", 200) or 200)
             if _status == 404:
                 return
+            if _status == 409:
+                raise HTTPException(409, "原节点对象正在使用，不能删除")
             if _status >= 400 or _status < 200:
                 raise HTTPException(502, f"原节点删除失败 HTTP {_status}")
             r.read(64 * 1024)
@@ -12666,6 +12722,8 @@ def _center_object_delete_origin(obj):
             pass
         if e.code == 404:
             return                    # 原节点已无该对象：视为已删除
+        if e.code == 409:
+            raise HTTPException(409, "原节点对象正在使用，不能删除")
         raise HTTPException(502, f"原节点删除失败 HTTP {e.code}")
     except HTTPException:
         raise
@@ -19493,7 +19551,10 @@ def _img_adopt_placement(request, domain, model=None, backend=None):
                 orphan = None
                 if lid_ok and ep_ok:
                     with _IMG_GROUPS_LOCK:
-                        if lid not in _IMG_GROUPS:
+                        if not any(
+                                isinstance(e, dict)
+                                and str(e.get("id") or "") == lid
+                                for e in _IMG_GROUPS.values()):
                             orphan = _img_group_new_entry_locked(
                                 meta, dom, plan, lid, ep,
                                 float(exp) if exp_ok else 0.0, users=0,
@@ -19503,19 +19564,25 @@ def _img_adopt_placement(request, domain, model=None, backend=None):
                 raise _ImgAdoptUncertain(
                     502, "adopt 响应形状不匹配，已保留本地待释放记录")
             with _IMG_GROUPS_LOCK:
-                entry = _IMG_GROUPS.get(lid)
-                if entry is not None and entry.get("orphan_only"):
-                    # 同租约的孤儿（中心已成功但形状/epoch 不符）尚待回收：不得复用其标志，
+                same_lid = [e for e in _IMG_GROUPS.values()
+                            if isinstance(e, dict)
+                            and str(e.get("id") or "") == lid]
+                if any(e.get("orphan_only") for e in same_lid):
+                    # 同租约的孤儿（含隔离 key 的待释放记录）：不得复用其标志，
                     # 拒绝本次 adopt（中心已成功 → 普通错误，不回 not_admitted）
                     raise _ImgAdoptUncertain(503, "同租约本地待释放记录尚未回收")
+                entry = next(
+                    (e for e in same_lid
+                     if int(e.get("epoch") or 0) == int(ep)), None)
                 if (entry is not None
                         and (entry.get("domain") != dom
                              or entry.get("model") != meta["model"]
                              or entry.get("group_id") != meta["group_id"])):
                     # 同 lease_id 在本地对应另一个组：账本冲突，拒绝复用
                     raise _ImgAdoptUncertain(509, "同 lease_id 对应不同组，拒绝复用")
-                if entry is not None and int(entry.get("epoch") or 0) != int(ep):
-                    # 旧 epoch 账本保留；为新 epoch 建隔离可释放 entry
+                if entry is None and same_lid:
+                    # 本地存在同 lease_id 的其它 epoch 记录：保留旧账本，
+                    # 为新 epoch 建隔离可释放 entry 并拒绝复用
                     orphan = _img_group_new_entry_locked(
                         meta, dom, plan, lid, ep, float(exp), users=0,
                         resident=False, orphan_only=True,
@@ -19809,7 +19876,8 @@ def _img_group_release_verified(entry):
     gpus = set(int(g) for g in (entry.get("gpus") or []))
     svc_key = entry.get("svc") or entry.get("plan_svc")
     if not svc_key:
-        return True                      # 无绑定方案（孤儿）：从未触碰资源
+        # 仅明确标注的孤儿 entry 从未触碰资源；方案/服务未知的组不得 fail-open
+        return bool(entry.get("orphan_only"))
     sup = entry.get("superseded_by")
     if sup:
         with _IMG_GROUPS_LOCK:

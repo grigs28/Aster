@@ -1500,3 +1500,45 @@ def test_vid_pool_model_heartbeat_attributes_real_alive_slots(monkeypatch):
     g1b = [e for e in entries2
            if e["group_id"] == _group_id("VID", "h3v", [1])][0]
     assert g1b["loaded"] is True and g1b["actual_gpus"] == [1]
+
+
+def test_release_refuses_entry_with_unknown_plan(monkeypatch):
+    """方案/服务未知的非孤儿条目不得 fail-open 释放中心租约。"""
+    center = _Center()
+    _patch_center(monkeypatch, center)
+    with imagehub._IMG_GROUPS_LOCK:
+        imagehub._img_group_new_entry_locked(
+            {"placement_id": "plc_u", "model": "zimage",
+             "group_id": _group_id("IMG", "zimage", [0]), "gpus": [0],
+             "workers": 1, "mem_budget_mb": 0},
+            "IMG", {}, "lease-u", 1, time.time() + 1800, users=0,
+            resident=True)
+        imagehub._IMG_GROUPS["lease-u"]["releasing"] = True
+    monkeypatch.setattr(imagehub, "svc_alive", lambda _k, timeout=3: False)
+    monkeypatch.setattr(imagehub, "_tts_gpu_compute_apps", lambda: [])
+    assert imagehub._img_group_release_current("lease-u", 1) is False
+    assert "/api/cluster/lease/release" not in center.paths()
+
+
+def test_isolated_orphan_entry_for_same_lease_is_never_adopted(monkeypatch):
+    """隔离 key 的 orphan_only 记录（同 lease_id 另一 epoch）不得被新 epoch adopt 复用。"""
+    _configure_model(monkeypatch, "zimage", [0], {"0": 1}, 1)
+    resp = _adopt_response(lease_id="lease-x", epoch=2)
+    center = _Center(adopt=resp)
+    _patch_center(monkeypatch, center)
+    meta = {"placement_id": "plc_iso", "model": "zimage",
+            "group_id": _group_id("IMG", "zimage", [0]), "gpus": [0],
+            "workers": 1, "mem_budget_mb": 0}
+    plan = {"svc": "zimage", "pool": False, "gpus": [0], "slots": []}
+    with imagehub._IMG_GROUPS_LOCK:
+        imagehub._img_group_new_entry_locked(
+            meta, "IMG", plan, "lease-x", 1, time.time() + 1800, users=0,
+            resident=False, orphan_only=True, store_key="lease-x:1")
+    with pytest.raises(imagehub.HTTPException) as ei:
+        imagehub._img_adopt_placement(
+            _request(_headers(placement_id="plc_iso")), "IMG", "zimage")
+    assert not isinstance(ei.value, imagehub.PlacementNotAdmitted)
+    assert ei.value.status_code == 503
+    orphan = imagehub._IMG_GROUPS["lease-x:1"]
+    assert orphan["orphan_only"] is True and orphan["users"] == 0
+    assert "lease-x" not in imagehub._IMG_GROUPS

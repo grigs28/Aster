@@ -93,7 +93,16 @@ class _Upstream:
                 r.status = status
                 r.headers = {"Content-Type": "application/json" if ctype_json
                              else (ctype or "application/octet-stream")}
-                r.read = lambda n=-1, b=body: b if n is None or n < 0 else b[:n]
+                rv = {"buf": body if isinstance(body, bytes) else bytes(body)}
+
+                def _read(n=-1, _rv=rv):
+                    if n is None or n < 0:
+                        out, _rv["buf"] = _rv["buf"], b""
+                        return out
+                    out, _rv["buf"] = _rv["buf"][:n], _rv["buf"][n:]
+                    return out
+
+                r.read = _read
                 r.__enter__ = lambda s: r
                 r.__exit__ = lambda s, *a: False
                 return r
