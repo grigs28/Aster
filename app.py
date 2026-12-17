@@ -19384,6 +19384,8 @@ def _img_group_new_entry_locked(meta, dom, plan, lid, ep, exp, users=1,
         "accepting": True, "stopping": bool(orphan_only),
         "releasing": bool(orphan_only),
         "release_pending": False, "center_released": False,
+        "release_reason": "orphan" if orphan_only else None,
+        "state_gen": 0,
         "orphan_only": bool(orphan_only), "created": time.time(),
     }
     key = str(store_key) if store_key is not None else str(lid)
@@ -19416,6 +19418,36 @@ def _img_group_key(entry):
     if not isinstance(entry, dict):
         return ""
     return str(entry.get("_store_key") or entry.get("id") or "")
+
+
+def _img_group_bump_locked(entry):
+    """在 _IMG_GROUPS_LOCK 下递增条目的状态代次（可变身份状态变更均需调用）。"""
+    if isinstance(entry, dict):
+        entry["state_gen"] = int(entry.get("state_gen") or 0) + 1
+
+
+_IMG_GROUP_STATE_FIELDS = (
+    "resident", "svc", "svc_gpus", "releasing", "stopping",
+    "release_pending", "superseded_by", "accepting", "release_reason",
+    "never_bound", "center_released",
+)
+
+
+def _img_group_state(entry):
+    """可变身份状态快照（用于锁外探针后 TOCTOU 复核与 generation 校验）。"""
+    if not isinstance(entry, dict):
+        return None
+    out = {}
+    for field in _IMG_GROUP_STATE_FIELDS:
+        val = entry.get(field)
+        if field == "svc_gpus":
+            val = copy.deepcopy(list(val or []))
+        out[field] = val
+    out["users"] = int(entry.get("users") or 0)
+    out["epoch"] = int(entry.get("epoch") or 0)
+    out["store_key"] = _img_group_key(entry)
+    out["state_gen"] = int(entry.get("state_gen") or 0)
+    return out
 
 
 def _img_group_snapshot(lease_id):
@@ -19517,6 +19549,8 @@ def _img_group_keepalive(lid, ep, stop_ev=None):
                         entry["accepting"] = False
                         entry["stopping"] = True
                         entry["releasing"] = True
+                        entry["release_reason"] = "revoked"
+                        _img_group_bump_locked(entry)
                         if not entry.get("users") and not entry.get("resident"):
                             ready = copy.deepcopy(entry)
                 if ready is not None:
@@ -19655,6 +19689,7 @@ def _img_adopt_placement(request, domain, model=None, backend=None):
                         meta, dom, plan, lid, ep, float(exp), users=1)
                 else:
                     probe_snap = copy.deepcopy(entry)
+                probe_state = _img_group_state(entry)
             if probe_snap is not None:
                 # 存活探测在锁外执行（confirm=True 二次确认，避免假阴性不可逆标死）
                 service_live = bool(
@@ -19664,11 +19699,9 @@ def _img_adopt_placement(request, domain, model=None, backend=None):
                 with _IMG_GROUPS_LOCK:
                     cur = _img_group_lookup_locked(lid, ep)
                     if (cur is None
-                            or _img_group_key(cur)
-                            != _img_group_key(probe_snap)
-                            or int(cur.get("epoch") or 0) != int(ep)
-                            or int(cur.get("users") or 0)
-                            != int(probe_snap.get("users") or 0)):
+                            or _img_group_state(cur) != probe_state):
+                        # 探测窗口内并发 bind/stop/release_svc 等改变状态：
+                        # 放弃本次探测结论，不覆盖新状态
                         raise _ImgAdoptUncertain(
                             409, "adopt 探测期间本地组账本发生变化")
                     entry = cur
@@ -19685,14 +19718,17 @@ def _img_adopt_placement(request, domain, model=None, backend=None):
                     if service_live:
                         entry["release_pending"] = False
                         entry["superseded_by"] = None
+                        entry["release_reason"] = None
                     else:
                         # 旧绑定服务已停/未起/处于停服释放窗口/被新组接管：
                         # 重置 stale resident，保留 release_pending 重新推进释放
                         entry["release_pending"] = True
                         entry["superseded_by"] = None
+                        entry["release_reason"] = None
                         entry["resident"] = False
                         entry["svc"] = None
                         entry["svc_gpus"] = []
+                    _img_group_bump_locked(entry)
     finally:
         while pending_orphans:
             _img_group_start_release_retry(pending_orphans.pop(0))
@@ -19780,11 +19816,15 @@ def _img_group_release_ref(lease_id):
         if entry is None:
             return
         entry["users"] = max(0, int(entry.get("users") or 0) - 1)
+        _img_group_bump_locked(entry)
         if entry["users"] == 0:
             if (entry.get("release_pending") or entry.get("releasing")
                     or not entry.get("resident")):
                 entry["releasing"] = True
                 entry["stopping"] = True
+                if not entry.get("release_reason"):
+                    entry["release_reason"] = "pending"
+                _img_group_bump_locked(entry)
                 ready = copy.deepcopy(entry)
             else:
                 resident_snap = copy.deepcopy(entry)
@@ -19792,13 +19832,19 @@ def _img_group_release_ref(lease_id):
         # 驻留条目绑定的服务若已死/不在 _SERVICE_GPUS 或组卡不符：
         # 发起释放（仍由 fail-closed 卸载核验决定能否真正 release）
         if not _img_group_bound_service_live(resident_snap, confirm=True):
+            snap_state = _img_group_state(resident_snap)
             with _IMG_GROUPS_LOCK:
                 cur = _img_group_lookup_locked(lid)
-                if (cur is not None and int(cur.get("users") or 0) == 0
+                if (cur is not None
+                        and _img_group_state(cur) == snap_state
+                        and int(cur.get("users") or 0) == 0
                         and cur.get("resident")
                         and not cur.get("releasing")):
                     cur["releasing"] = True
                     cur["stopping"] = True
+                    # 显式标记释放由瞬时探针确认失败触发（release_once 仅可恢复该原因）
+                    cur["release_reason"] = "probe"
+                    _img_group_bump_locked(cur)
                     _img_group_stop_keepalive_locked(cur)
                     ready = copy.deepcopy(cur)
     if ready is not None:
@@ -19836,31 +19882,37 @@ def _img_group_bind_ctx(svc_key):
             return
         actual = list(actual)
     replaced = []
-    with _IMG_GROUPS_LOCK:
-        entry = _img_group_lookup_locked(lid, ctx.get("epoch"))
-        if entry is None or entry.get("orphan_only"):
-            return
-        new_key = _img_group_key(entry)
-        for other in list(_IMG_GROUPS.values()):
-            if other is entry or other.get("svc") != svc_key:
-                continue
-            if svc_key == "comfy" and other.get("model") == entry.get("model"):
-                continue          # ComfyUI 同模型同进程：同一服务的既有绑定
-            other["releasing"] = True
-            other["stopping"] = True
-            other["release_pending"] = True
-            other["superseded_by"] = new_key
-            _img_group_stop_keepalive_locked(other)
-            _img_group_cancel_release_retry_locked(other)
-            replaced.append(copy.deepcopy(other))
-        entry["resident"] = True
-        entry["never_bound"] = False
-        entry["release_pending"] = False
-        entry["stopping"] = False
-        entry["releasing"] = False
-        entry["superseded_by"] = None
-        entry["svc"] = svc_key
-        entry["svc_gpus"] = list(actual)
+    # 与 adopt 探针窗口串行化：状态变更在 _IMG_GROUP_RELEASE_LOCK 下进行
+    with _IMG_GROUP_RELEASE_LOCK:
+        with _IMG_GROUPS_LOCK:
+            entry = _img_group_lookup_locked(lid, ctx.get("epoch"))
+            if entry is None or entry.get("orphan_only"):
+                return
+            new_key = _img_group_key(entry)
+            for other in list(_IMG_GROUPS.values()):
+                if other is entry or other.get("svc") != svc_key:
+                    continue
+                if svc_key == "comfy" and other.get("model") == entry.get("model"):
+                    continue          # ComfyUI 同模型同进程：同一服务的既有绑定
+                other["releasing"] = True
+                other["stopping"] = True
+                other["release_pending"] = True
+                other["superseded_by"] = new_key
+                other["release_reason"] = "superseded"
+                _img_group_bump_locked(other)
+                _img_group_stop_keepalive_locked(other)
+                _img_group_cancel_release_retry_locked(other)
+                replaced.append(copy.deepcopy(other))
+            entry["resident"] = True
+            entry["never_bound"] = False
+            entry["release_pending"] = False
+            entry["stopping"] = False
+            entry["releasing"] = False
+            entry["superseded_by"] = None
+            entry["release_reason"] = None
+            entry["svc"] = svc_key
+            entry["svc_gpus"] = list(actual)
+            _img_group_bump_locked(entry)
     for item in replaced:
         _img_group_start_release_retry(item)
 
@@ -19870,15 +19922,19 @@ def _img_group_release_svc(svc_key):
     if not _IMG_GROUPS:
         return
     ready = []
-    with _IMG_GROUPS_LOCK:
-        for entry in _IMG_GROUPS.values():
-            if entry.get("svc") != svc_key:
-                continue
-            entry["releasing"] = True
-            entry["stopping"] = True
-            entry["release_pending"] = True   # 引用归零后由 release_ref 继续推进
-            _img_group_stop_keepalive_locked(entry)
-            ready.append(copy.deepcopy(entry))
+    # 与 adopt 探针窗口串行化：状态变更在 _IMG_GROUP_RELEASE_LOCK 下进行
+    with _IMG_GROUP_RELEASE_LOCK:
+        with _IMG_GROUPS_LOCK:
+            for entry in _IMG_GROUPS.values():
+                if entry.get("svc") != svc_key:
+                    continue
+                entry["releasing"] = True
+                entry["stopping"] = True
+                entry["release_pending"] = True   # 引用归零后由 release_ref 继续推进
+                entry["release_reason"] = "svc_stop"
+                _img_group_bump_locked(entry)
+                _img_group_stop_keepalive_locked(entry)
+                ready.append(copy.deepcopy(entry))
     for item in ready:
         _img_group_start_release_retry(item)
 
@@ -20339,25 +20395,47 @@ def _img_group_release_once(entry):
             return False
         snap = copy.deepcopy(cur)
     if not snap.get("orphan_only"):
-        # 已标 releasing/stopping 的条目若绑定服务重探确认仍存活且租约仍接单：
-        # 不应永久重试释放；恢复接单/续期状态并重启 keepalive
-        if (snap.get("resident") and snap.get("svc")
-                and not snap.get("superseded_by")
-                and snap.get("accepting", True) is not False
-                and _img_group_bound_service_live(snap, confirm=True)):
+        # 仅恢复“由瞬时探针失败标记的释放”（release_reason=="probe"）；
+        # stop_service/superseded/revoked 等主动释放禁止恢复。锁外探针前记录
+        # 完整可变状态+generation，重加锁后任一字段变化都放弃恢复且不修改 entry。
+        can_recover = bool(
+            snap.get("release_reason") == "probe"
+            and snap.get("resident") and snap.get("svc")
+            and not snap.get("superseded_by")
+            and snap.get("accepting", True) is not False)
+        if can_recover and _img_group_bound_service_live(snap, confirm=True):
+            snap_state = _img_group_state(snap)
+            restored = None
             with _IMG_GROUPS_LOCK:
                 cur = _img_group_lookup_locked(lid, ep)
-                if (cur is None or not cur.get("releasing")
-                        or cur.get("users")
-                        or int(cur.get("epoch") or 0) != ep):
-                    return False
-                cur["releasing"] = False
-                cur["stopping"] = False
-                cur["release_pending"] = False
-                cur["resident"] = True
-                restored = copy.deepcopy(cur)
-            _img_group_start_renewer(restored)
-            return False
+                if (cur is not None
+                        and _img_group_state(cur) == snap_state
+                        and cur.get("releasing")
+                        and not cur.get("users")
+                        and cur.get("resident")
+                        and cur.get("svc") == snap.get("svc")
+                        and cur.get("superseded_by") is None
+                        and cur.get("accepting", True) is not False
+                        and cur.get("release_reason") == "probe"):
+                    cur["releasing"] = False
+                    cur["stopping"] = False
+                    cur["release_pending"] = False
+                    cur["resident"] = True
+                    cur["release_reason"] = None
+                    _img_group_bump_locked(cur)
+                    restored = copy.deepcopy(cur)
+                else:
+                    # 探测窗口内状态已变化（或被并发 bind/stop/supersede）：
+                    # 放弃恢复、不改 entry，使用最新状态继续正常释放流程
+                    cur = _img_group_lookup_locked(lid, ep)
+                    if (cur is None or not cur.get("releasing")
+                            or cur.get("users")
+                            or int(cur.get("epoch") or 0) != ep):
+                        return False
+                    snap = copy.deepcopy(cur)
+            if restored is not None:
+                _img_group_start_renewer(restored)
+                return False
         if not _img_group_release_verified(snap):
             raise RuntimeError("IMG/VID 组服务/显存未确认释放")
     with _IMG_GROUPS_LOCK:
@@ -20365,13 +20443,17 @@ def _img_group_release_once(entry):
         if (cur is None or not cur.get("releasing") or cur.get("users")
                 or int(cur.get("epoch") or 0) != ep):
             return False                    # 已被重新 adopt/撤销释放：放弃
+        if _img_group_state(cur) != _img_group_state(snap):
+            return False                    # 核验期间状态变化：放弃本次释放
         if snap.get("resident") and not snap.get("orphan_only"):
             cur["resident"] = False         # TOCTOU 重检通过后再清驻留标记
+            _img_group_bump_locked(cur)
     _img_center_release_group_lease(snap)
     with _IMG_GROUPS_LOCK:
         cur = _img_group_lookup_locked(lid, ep)
         if cur is not None:
             cur["center_released"] = True
+            _img_group_bump_locked(cur)
     return True
 
 

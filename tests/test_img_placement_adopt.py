@@ -2522,3 +2522,242 @@ def test_tela_stale_readopt_preserves_plan_slot_for_release(monkeypatch):
     imagehub._img_group_release_ref("lease-0")
     assert "/api/cluster/lease/release" in center.paths()
     assert imagehub._img_group_snapshot("lease-0") is None
+
+
+# ---------------------------------------------------------------------------
+# 审查 fix round 3：锁外探针 TOCTOU（release_once 恢复 / adopt 探测状态 token）
+# ---------------------------------------------------------------------------
+
+def _blocking_svc_alive(entered, proceed):
+    def probe(_k, timeout=2):
+        entered.set()
+        proceed.wait(3)
+        return True
+    return probe
+
+
+def test_release_recovery_aborts_when_state_changes_during_probe(monkeypatch):
+    """round3-1：恢复探针期间并发改 superseded/releasing/accepting → 不恢复不覆盖。"""
+    _configure_model(monkeypatch, "zimage", [0], {"0": 1}, 1)
+    center = _Center()
+    _patch_center(monkeypatch, center)
+    ctx = imagehub._img_adopt_placement(
+        _request(_headers(placement_id="plc_r3a")), "IMG", "zimage",
+        backend="direct")
+    imagehub._img_placement_tls_clear()
+    monkeypatch.setattr(imagehub, "svc_alive", lambda _k, timeout=2: True)
+    imagehub._SERVICE_GPUS["zimage"] = [0]
+    with imagehub._img_placement_scope(ctx):
+        imagehub._img_group_bind_ctx("zimage")
+    with imagehub._IMG_GROUPS_LOCK:
+        entry = imagehub._IMG_GROUPS["lease-img-a"]
+        entry.update(users=0, releasing=True, stopping=True,
+                     release_pending=True, release_reason="probe")
+        imagehub._img_group_bump_locked(entry)
+    renew_calls = []
+    monkeypatch.setattr(imagehub, "_img_group_start_renewer",
+                        lambda e: renew_calls.append(e))
+    entered = threading.Event()
+    proceed = threading.Event()
+    monkeypatch.setattr(imagehub, "svc_alive",
+                        _blocking_svc_alive(entered, proceed))
+    result = {}
+
+    def worker():
+        try:
+            result["done"] = imagehub._img_group_release_current(
+                "lease-img-a", 1)
+        except Exception as exc:  # noqa: BLE001
+            result["err"] = exc
+
+    t = threading.Thread(target=worker)
+    t.start()
+    assert entered.wait(2)
+    with imagehub._IMG_GROUPS_LOCK:
+        cur = imagehub._IMG_GROUPS["lease-img-a"]
+        cur["superseded_by"] = "lease-other"
+        cur["releasing"] = True
+        cur["stopping"] = True
+        cur["accepting"] = False
+        cur["release_reason"] = "svc_stop"
+        imagehub._img_group_bump_locked(cur)
+    proceed.set()
+    t.join(3)
+    entry = imagehub._img_group_snapshot("lease-img-a")
+    assert entry is not None
+    assert entry["releasing"] is True and entry["stopping"] is True
+    assert entry["superseded_by"] == "lease-other"
+    assert entry["accepting"] is False
+    assert entry["release_reason"] == "svc_stop"
+    assert entry["resident"] is True
+    assert renew_calls == []
+    assert "/api/cluster/lease/release" not in center.paths()
+
+
+def test_release_recovery_only_for_probe_reason(monkeypatch):
+    """round3-1：stop_service/superseded 等主动释放即使服务可探活也不得恢复。"""
+    _configure_model(monkeypatch, "zimage", [0], {"0": 1}, 1)
+    center = _Center()
+    _patch_center(monkeypatch, center)
+    ctx = imagehub._img_adopt_placement(
+        _request(_headers(placement_id="plc_r3b")), "IMG", "zimage",
+        backend="direct")
+    imagehub._img_placement_tls_clear()
+    monkeypatch.setattr(imagehub, "svc_alive", lambda _k, timeout=2: True)
+    imagehub._SERVICE_GPUS["zimage"] = [0]
+    with imagehub._img_placement_scope(ctx):
+        imagehub._img_group_bind_ctx("zimage")
+    for reason in ("svc_stop", "superseded", "revoked", "pending"):
+        with imagehub._IMG_GROUPS_LOCK:
+            entry = imagehub._IMG_GROUPS["lease-img-a"]
+            entry.update(users=0, releasing=True, stopping=True,
+                         release_pending=True, release_reason=reason,
+                         resident=True, svc="zimage", svc_gpus=[0],
+                         superseded_by=None, accepting=True)
+            imagehub._img_group_bump_locked(entry)
+        renew_calls = []
+        monkeypatch.setattr(imagehub, "_img_group_start_renewer",
+                            lambda e: renew_calls.append(e))
+        assert imagehub._img_group_release_current("lease-img-a", 1) is False
+        entry = imagehub._img_group_snapshot("lease-img-a")
+        assert entry is not None
+        assert entry["releasing"] is True
+        assert entry["release_reason"] == reason
+        assert renew_calls == []
+        assert "/api/cluster/lease/release" not in center.paths()
+
+
+def test_bind_and_release_svc_mark_release_reason(monkeypatch):
+    """round3-1：bind 抢占记 superseded 并清自身 reason；release_svc 记 svc_stop。"""
+    _configure_model(monkeypatch, "zimage", [0], {"0": 1}, 1)
+    center = _Center(lease_for=lambda p: "lease-" + p["placement_id"])
+    _patch_center(monkeypatch, center)
+    monkeypatch.setattr(imagehub, "_img_group_start_release_retry",
+                        lambda entry: None)
+    hdr_a = _headers(placement_id="plc_rr_a", request_id="req-rra",
+                     attempt_id="att-rra", gpus=(0,))
+    ctx_a = imagehub._img_adopt_placement(_request(hdr_a), "IMG", "zimage",
+                                          backend="direct")
+    imagehub._img_placement_tls_clear()
+    hdr_b = _headers(placement_id="plc_rr_b", request_id="req-rrb",
+                     attempt_id="att-rrb", gpus=(0,))
+    ctx_b = imagehub._img_adopt_placement(_request(hdr_b), "IMG", "zimage",
+                                          backend="direct")
+    imagehub._img_placement_tls_clear()
+    monkeypatch.setattr(imagehub, "svc_alive", lambda _k, timeout=2: True)
+    imagehub._SERVICE_GPUS["zimage"] = [0]
+    with imagehub._img_placement_scope(ctx_a):
+        imagehub._img_group_bind_ctx("zimage")
+    imagehub._img_group_release_ref("lease-plc_rr_a")
+    with imagehub._img_placement_scope(ctx_b):
+        imagehub._img_group_bind_ctx("zimage")
+    old = imagehub._img_group_snapshot("lease-plc_rr_a")
+    new = imagehub._img_group_snapshot("lease-plc_rr_b")
+    assert old is not None and old["release_reason"] == "superseded"
+    assert old["superseded_by"] == "lease-plc_rr_b"
+    assert new["release_reason"] is None and new["resident"] is True
+    imagehub._img_group_release_svc("zimage")
+    new = imagehub._img_group_snapshot("lease-plc_rr_b")
+    assert new is not None and new["release_reason"] == "svc_stop"
+
+
+def test_adopt_aborts_when_state_changes_during_probe(monkeypatch):
+    """round3-2：adopt 锁外探针期间状态变化 → 409 冲突且不覆盖新状态。"""
+    _configure_model(monkeypatch, "zimage", [0], {"0": 1}, 1)
+    center = _Center()
+    _patch_center(monkeypatch, center)
+    ctx, center = _adopt_ctx(monkeypatch, "zimage", [0],
+                             placement_id="plc_r3c", center=center)
+    started, stopped = [], []
+    _acquire_mocks(monkeypatch, started, stopped)
+    with imagehub._img_placement_scope(ctx):
+        imagehub.acquire_model("zimage")
+    entered = threading.Event()
+    proceed = threading.Event()
+    monkeypatch.setattr(imagehub, "svc_alive",
+                        _blocking_svc_alive(entered, proceed))
+    result = {}
+
+    def worker():
+        try:
+            result["ctx"] = imagehub._img_adopt_placement(
+                _request(_headers(placement_id="plc_r3c")), "IMG", "zimage",
+                backend="direct")
+        except Exception as exc:  # noqa: BLE001
+            result["err"] = exc
+
+    t = threading.Thread(target=worker)
+    t.start()
+    assert entered.wait(2)
+    with imagehub._IMG_GROUPS_LOCK:
+        cur = imagehub._IMG_GROUPS["lease-img-a"]
+        cur["superseded_by"] = "lease-new"
+        cur["releasing"] = True
+        cur["stopping"] = True
+        cur["release_pending"] = True
+        cur["accepting"] = False
+        cur["release_reason"] = "superseded"
+        imagehub._img_group_bump_locked(cur)
+        before = imagehub._img_group_state(cur)
+    proceed.set()
+    t.join(3)
+    err = result.get("err")
+    assert isinstance(err, imagehub.HTTPException)
+    assert err.status_code == 409
+    assert not isinstance(err, imagehub.PlacementNotAdmitted)
+    after = imagehub._img_group_state(
+        imagehub._img_group_snapshot("lease-img-a"))
+    assert after == before
+    assert after["superseded_by"] == "lease-new"
+    assert after["releasing"] is True and after["accepting"] is False
+    assert after["users"] == before["users"]
+
+
+def test_bind_and_release_svc_serialize_with_release_lock(monkeypatch):
+    """round3-2：bind_ctx/release_svc 状态变更与 adopt 探针窗口共用释放锁串行。"""
+    _configure_model(monkeypatch, "zimage", [0], {"0": 1}, 1)
+    center = _Center()
+    _patch_center(monkeypatch, center)
+    ctx = imagehub._img_adopt_placement(
+        _request(_headers(placement_id="plc_r3d")), "IMG", "zimage",
+        backend="direct")
+    imagehub._img_placement_tls_clear()
+    monkeypatch.setattr(imagehub, "svc_alive", lambda _k, timeout=2: True)
+    imagehub._SERVICE_GPUS["zimage"] = [0]
+    lock = imagehub._IMG_GROUP_RELEASE_LOCK
+    lock.acquire()
+    started = threading.Event()
+
+    def do_bind():
+        started.set()
+        with imagehub._img_placement_scope(ctx):
+            imagehub._img_group_bind_ctx("zimage")
+
+    t = threading.Thread(target=do_bind)
+    t.start()
+    assert started.wait(2)
+    time.sleep(0.15)
+    entry = imagehub._img_group_snapshot("lease-img-a")
+    assert entry["resident"] is False          # 等待释放锁，尚未变更
+    lock.release()
+    t.join(3)
+    assert imagehub._img_group_snapshot("lease-img-a")["resident"] is True
+    # release_svc 同样必须等释放锁
+    lock.acquire()
+    started2 = threading.Event()
+
+    def do_release_svc():
+        started2.set()
+        imagehub._img_group_release_svc("zimage")
+
+    t2 = threading.Thread(target=do_release_svc)
+    t2.start()
+    assert started2.wait(2)
+    time.sleep(0.15)
+    entry = imagehub._img_group_snapshot("lease-img-a")
+    assert entry["releasing"] is False
+    lock.release()
+    t2.join(3)
+    entry = imagehub._img_group_snapshot("lease-img-a")
+    assert entry is not None and entry["releasing"] is True
+    assert entry["release_reason"] == "svc_stop"
