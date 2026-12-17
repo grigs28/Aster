@@ -376,9 +376,15 @@ class Scheduler:
 
         # 组/实例目标各自独立准入（多组并行，互不阻塞）
         admitted_parallel = False
-        for name in list(self._queues.keys()):
-            if not _is_parallel_target(name) or name in self._blocked:
-                continue
+        parallel_names = [
+            n for n in self._queues
+            if _is_parallel_target(n) and n not in self._blocked
+            and self._queues.get(n)]
+        # 按队首等待最早优先，降低 GPU 相交目标的饥饿概率
+        parallel_names.sort(
+            key=lambda n: self._queues[n][0].seq
+            if self._queues.get(n) else float("inf"))
+        for name in parallel_names:
             q = self._queues.get(name)
             if not q:
                 continue
