@@ -4848,6 +4848,107 @@ def _forward_direct_http_sync(request, server_id, method, url_path, query,
             pass
 
 
+try:
+    _TTS_BATCH_NODE_MAX_BYTES = max(
+        8 * 1024, min(2 * 1024 * 1024 * 1024, int(os.environ.get(
+            "IMAGEHUB_TTS_BATCH_DOWNLOAD_NODE_MAX_BYTES",
+            str(512 * 1024 * 1024)))))
+except (TypeError, ValueError):
+    _TTS_BATCH_NODE_MAX_BYTES = 512 * 1024 * 1024
+try:
+    _TTS_BATCH_TOTAL_MAX_BYTES = max(
+        _TTS_BATCH_NODE_MAX_BYTES, min(
+            4 * 1024 * 1024 * 1024, int(os.environ.get(
+                "IMAGEHUB_TTS_BATCH_DOWNLOAD_MAX_BYTES",
+                str(1024 * 1024 * 1024)))))
+except (TypeError, ValueError):
+    _TTS_BATCH_TOTAL_MAX_BYTES = 1024 * 1024 * 1024
+
+
+def _forward_direct_http_to_file(request, server_id, method, url_path, query,
+                                 body, dest_path, timeout=4.0,
+                                 max_bytes=None, extra_headers=None):
+    """中心 → Agent → 节点直接请求并流式写入临时文件（有界内存与字节上限）。
+
+    返回 (status, headers, err_body, error_kind)；error_kind 为 None/too_large/error。
+    """
+    base, token = _forward_target_base(server_id, 5569)
+    url = base + url_path
+    if query:
+        url += "?" + query
+    sess_user = {}
+    try:
+        sess_user = dict(request.session.get("user") or {})
+    except Exception:
+        sess_user = {}
+    base_headers = {}
+    try:
+        items = list(request.headers.items())
+    except Exception:
+        items = []
+    for k, v in items:
+        lk = k.lower()
+        if lk in _FORWARD_REQUEST_DROP or lk.startswith(
+                _FORWARD_TRUSTED_HEADER_PREFIX):
+            continue
+        if lk in ("authorization", "x-api-key", "content-type", "accept",
+                  "x-admin-token"):
+            base_headers[k] = v
+    if isinstance(extra_headers, dict):
+        for k, v in extra_headers.items():
+            if isinstance(k, str) and isinstance(v, str) and v:
+                base_headers[k] = v
+    if body is not None:
+        base_headers.setdefault("Content-Type", "application/json")
+    headers = _forward_signed_headers(base_headers, sess_user, token)
+    if body is not None:
+        headers["Content-Length"] = str(len(body))
+    req = urllib.request.Request(
+        url, data=body, headers=headers, method=method)
+    limit = _TTS_BATCH_NODE_MAX_BYTES if max_bytes is None else int(max_bytes)
+    try:
+        resp = _AGENT_OPENER.open(req, timeout=timeout)
+    except urllib.error.HTTPError as e:
+        try:
+            b = e.read(65536)
+        except Exception:
+            b = b""
+        return e.code, list(e.headers.items()) if e.headers else [], b, None
+    except Exception as exc:
+        return 502, [], str(exc).encode("utf-8", "ignore"), "error"
+    try:
+        status = int(getattr(resp, "status", 200) or 200)
+        hdrs = list(resp.headers.items()) if resp.headers else []
+        cl = None
+        for k, v in hdrs:
+            if str(k).lower() == "content-length":
+                try:
+                    cl = int(v)
+                except (TypeError, ValueError):
+                    cl = None
+                break
+        if cl is not None and cl > limit:
+            return 502, hdrs, b"node_response_too_large", "too_large"
+        total = 0
+        with open(dest_path, "wb") as f:
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > limit:
+                    return 502, hdrs, b"node_response_too_large", "too_large"
+                f.write(chunk)
+        return status, hdrs, b"", None
+    except Exception as exc:
+        return 502, [], str(exc).encode("utf-8", "ignore"), "error"
+    finally:
+        try:
+            resp.close()
+        except Exception:
+            pass
+
+
 async def _forward_fanout_http(request, domain, url_path, *, method="GET",
                                body=None, timeout=4.0, query=None,
                                require_capability=True, servers=None):
@@ -5547,70 +5648,162 @@ async def _forward_build_data_batch_response(request, path, cl, spool,
             raise _ForwardRouteError(
                 503, "多节点批量下载暂不支持中心聚合",
                 reason="multi_node_batch_download_unsupported")
-        async def _fetch_zip(sid, local_ids):
-            new_payload = dict(payload)
-            new_payload["ids"] = local_ids
-            body = json.dumps(new_payload, ensure_ascii=False).encode("utf-8")
+        tmpdir = tempfile.mkdtemp(prefix="imagehub-tts-batch-")
+        def _cleanup_tmp():
             try:
-                return sid, await run_in_threadpool(
-                    _forward_direct_http_sync, request, sid, "POST", path,
-                    _forward_raw_query(request), body, 8.0)
-            except Exception as exc:
-                return sid, (502, [], str(exc).encode("utf-8", "ignore"))
-        zip_results = await asyncio.gather(
-            *(_fetch_zip(sid, lids) for sid, lids in groups.items()))
-        combined = io.BytesIO()
-        seen_names = {}
-        entry_count = 0
-        last_status, last_body = 502, b"{}"
-        unavailable = []
-        with zipfile.ZipFile(combined, "w", zipfile.ZIP_DEFLATED) as zout:
-            for sid, (status, _hdrs, body) in zip_results:
-                last_status, last_body = status, body
-                if status != 200 or not body:
-                    if status not in (403, 404):
+                shutil.rmtree(tmpdir, ignore_errors=True)
+            except Exception:
+                pass
+        try:
+            async def _fetch_zip(idx, sid, local_ids):
+                new_payload = dict(payload)
+                new_payload["ids"] = local_ids
+                body = json.dumps(new_payload, ensure_ascii=False).encode("utf-8")
+                dest = os.path.join(tmpdir, f"node-{idx}.zip")
+                try:
+                    return sid, dest, await run_in_threadpool(
+                        _forward_direct_http_to_file, request, sid, "POST",
+                        path, _forward_raw_query(request), body, dest, 8.0,
+                        _TTS_BATCH_NODE_MAX_BYTES)
+                except Exception as exc:
+                    return sid, dest, (502, [],
+                                       str(exc).encode("utf-8", "ignore"),
+                                       "error")
+            zip_results = await asyncio.gather(*(
+                _fetch_zip(i, sid, lids)
+                for i, (sid, lids) in enumerate(groups.items())))
+            hard_errors = []
+            unavailable = []
+            ok_files = []
+            total_fetched = 0
+            last_status, last_body = 502, b"{}"
+            for sid, dest, (status, _hdrs, err_body, err_kind) in zip_results:
+                last_status, last_body = status, err_body or b"{}"
+                if err_kind is not None:
+                    hard_errors.append({"server_id": sid, "status": 502,
+                                        "error": err_kind})
+                    continue
+                if status != 200:
+                    if status in (403, 404):
                         unavailable.append({"server_id": sid,
                                             "status": status})
+                    else:
+                        hard_errors.append({"server_id": sid, "status": status})
                     continue
                 try:
-                    with zipfile.ZipFile(io.BytesIO(body)) as zin:
-                        for info in zin.infolist():
-                            if info.is_dir():
-                                continue
-                            data = zin.read(info)
-                            digest = hashlib.sha256(data).hexdigest()
-                            base_name = info.filename
-                            name = base_name
-                            if name in seen_names:
-                                if seen_names[name] == digest:
-                                    # 共享 DB 两节点返回同一文件：去重
-                                    continue
-                                name = f"{sid}/{base_name}"
-                                idx = 1
-                                while name in seen_names:
-                                    name = f"{sid}/{idx}_{base_name}"
-                                    idx += 1
-                            seen_names[name] = digest
-                            zout.writestr(name, data)
-                            entry_count += 1
+                    sz = os.path.getsize(dest)
+                except OSError:
+                    sz = 0
+                if sz <= 0:
+                    hard_errors.append({"server_id": sid, "status": 502,
+                                        "error": "empty_zip"})
+                    continue
+                total_fetched += sz
+                if total_fetched > _TTS_BATCH_TOTAL_MAX_BYTES:
+                    hard_errors.append({"server_id": sid, "status": 502,
+                                        "error": "total_too_large"})
+                    continue
+                ok_files.append((sid, dest))
+            if hard_errors:
+                return _forward_json_response_private(
+                    {"error": "多节点批量下载失败",
+                     "unavailable": hard_errors}, 502)
+            if not ok_files:
+                try:
+                    d = json.loads(last_body.decode("utf-8") or "{}")
                 except Exception:
-                    unavailable.append({"server_id": sid,
-                                        "error": "invalid_zip"})
-        if entry_count == 0:
+                    d = {"error": "没有可下载的音频"}
+                if unavailable:
+                    d = dict(d) if isinstance(d, dict) else {"detail": d}
+                    d["unavailable"] = unavailable
+                return _forward_json_response_private(
+                    d, 404 if all(u.get("status") in (403, 404)
+                                  for u in (unavailable or [{"status": 200}])
+                                  ) else last_status)
+            out_path = os.path.join(tmpdir, "combined.zip")
+            seen_names = {}
+            entry_count = 0
             try:
-                d = json.loads(last_body.decode("utf-8") or "{}")
+                with zipfile.ZipFile(out_path, "w",
+                                     zipfile.ZIP_DEFLATED) as zout:
+                    for sid, src_path in ok_files:
+                        with zipfile.ZipFile(src_path) as zin:
+                            for info in zin.infolist():
+                                if info.is_dir():
+                                    continue
+                                h = hashlib.sha256()
+                                with zin.open(info) as fsrc:
+                                    while True:
+                                        chunk = fsrc.read(65536)
+                                        if not chunk:
+                                            break
+                                        h.update(chunk)
+                                digest = h.hexdigest()
+                                base_name = info.filename
+                                name = base_name
+                                if name in seen_names:
+                                    if seen_names[name] == digest:
+                                        continue  # 共享 DB 两节点同一文件去重
+                                    name = f"{sid}/{base_name}"
+                                    idx = 1
+                                    while name in seen_names:
+                                        name = f"{sid}/{idx}_{base_name}"
+                                        idx += 1
+                                seen_names[name] = digest
+                                zi = zipfile.ZipInfo(name)
+                                zi.compress_type = zipfile.ZIP_DEFLATED
+                                with zin.open(info) as fsrc, \
+                                        zout.open(zi, "w") as fdst:
+                                    while True:
+                                        chunk = fsrc.read(65536)
+                                        if not chunk:
+                                            break
+                                        fdst.write(chunk)
+                                entry_count += 1
+                    if unavailable:
+                        manifest = json.dumps(
+                            {"unavailable": unavailable},
+                            ensure_ascii=False).encode("utf-8")
+                        zi = zipfile.ZipInfo("_unavailable.json")
+                        zi.compress_type = zipfile.ZIP_DEFLATED
+                        with zout.open(zi, "w") as fman:
+                            fman.write(manifest)
             except Exception:
-                d = {"error": "没有可下载的音频"}
-            return _forward_json_response_private(
-                d, 404 if all(st in (403, 404) for _s, (st, _h, _b)
-                              in zip_results) else last_status)
-        resp = Response(content=combined.getvalue(),
-                        media_type="application/zip")
-        fn = f"tts-audio-{time.strftime('%Y%m%d-%H%M%S')}.zip"
-        resp.headers["Content-Disposition"] = (
-            f'attachment; filename="{fn}"')
-        resp.headers["Cache-Control"] = "private, no-store"
-        return resp
+                logger.warning("多节点批量下载合并 ZIP 失败", exc_info=True)
+                return _forward_json_response_private(
+                    {"error": "多节点 ZIP 合并失败"}, 502)
+            if entry_count == 0:
+                if unavailable:
+                    return _forward_json_response_private(
+                        {"error": "没有可下载的音频",
+                         "unavailable": unavailable}, 404)
+                return _forward_json_response_private(
+                    {"error": "没有可下载的音频"}, 404)
+
+            def _iter_zip_file():
+                try:
+                    with open(out_path, "rb") as f:
+                        while True:
+                            chunk = f.read(65536)
+                            if not chunk:
+                                break
+                            yield chunk
+                finally:
+                    _cleanup_tmp()
+
+            fn = f"tts-audio-{time.strftime('%Y%m%d-%H%M%S')}.zip"
+            resp = StreamingResponse(_iter_zip_file(),
+                                     media_type="application/zip")
+            resp.headers["Content-Disposition"] = (
+                f'attachment; filename="{fn}"')
+            resp.headers["Cache-Control"] = "private, no-store"
+            if unavailable:
+                resp.headers["X-Aster-Unavailable-Nodes"] = ",".join(
+                    str(u.get("server_id") or "") for u in unavailable)
+            return resp
+        except BaseException:
+            _cleanup_tmp()
+            raise
     total_deleted = 0
     ok_nodes = 0
     last_status = 502

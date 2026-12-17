@@ -3646,3 +3646,84 @@ class FixRound4CenterTests(_CenterBase):
                             for l in imagehub._cluster_leases.values()),
                         imagehub._cluster_leases)
         self.assertEqual(imagehub._get_placement_manager().group_occupancy(), {})
+
+
+class Fi5BatchDownloadTests(_CenterBase):
+    def _tts_server(self, sid, address, token):
+        domains = {"TTS": {"enabled": True, "models": {
+            "qwen3-tts": {"enabled": True, "gpus": [2], "workers": 1,
+                          "cards": 1, "concurrency": 1,
+                          "workers_map": {"2": 1}}}}}
+        srv = self._server(sid, address, token, gpus=(0, 1, 2, 3, 4),
+                           domains=domains)
+        imagehub._settings["servers"].append(srv)
+        self._agent(sid)
+        self._heartbeat(sid, "TTS", "qwen3-tts", gpus=(2,), workers=1)
+
+    def _two_nodes(self):
+        self._tts_server("srv-a", "192.168.0.70", "tok-a")
+        self._tts_server("srv-b", "192.168.0.71", "tok-b")
+        return self._session_headers()
+
+    @staticmethod
+    def _zip_bytes(name="audio/old.wav", data=b"RIFFOLD"):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            z.writestr(name, data)
+        return buf.getvalue()
+
+    def test_fi5_node_502_fails_explicitly_not_partial_200(self):
+        h = self._two_nodes()
+        good = self._zip_bytes()
+        def fake(req, timeout=None):
+            if "192.168.0.70" in req.full_url:
+                return _Resp(b'{"detail":"gateway error"}', status=502)
+            return _Resp(good, headers={"Content-Type": "application/zip"})
+        self.opener.response = fake
+        r = self.client.post("/api/tts/history/batch-download",
+                             json={"ids": ["old-audio-id"]}, headers=h)
+        self.assertEqual(r.status_code, 502, r.text)
+        d = r.json()
+        self.assertIn("unavailable", d)
+        self.assertEqual(d["unavailable"][0]["server_id"], "srv-a")
+        self.assertNotEqual(r.headers.get("content-type", "").split(";")[0],
+                            "application/zip")
+
+    def test_fi5_node_oversize_fails_explicitly(self):
+        h = self._two_nodes()
+        big = self._zip_bytes(name="audio/big.wav", data=b"x" * 4096)
+        small = self._zip_bytes()
+        def fake(req, timeout=None):
+            if "192.168.0.70" in req.full_url:
+                return _Resp(big, headers={"Content-Type": "application/zip"})
+            return _Resp(small, headers={"Content-Type": "application/zip"})
+        self.opener.response = fake
+        with mock.patch.object(imagehub, "_TTS_BATCH_NODE_MAX_BYTES", 512):
+            r = self.client.post("/api/tts/history/batch-download",
+                                 json={"ids": ["old-audio-id"]}, headers=h)
+        self.assertEqual(r.status_code, 502, r.text)
+        d = r.json()
+        self.assertEqual(d["unavailable"][0]["server_id"], "srv-a")
+        self.assertIn("too_large", str(d))
+
+    def test_fi5_streaming_merge_and_unavailable_manifest(self):
+        h = self._two_nodes()
+        payload = b"R" * (128 * 1024)
+        good = self._zip_bytes(name="audio/old.wav", data=payload)
+        def fake(req, timeout=None):
+            if "192.168.0.70" in req.full_url:
+                return _Resp(b'{"detail":"no"}', status=404)
+            return _Resp(good, headers={"Content-Type": "application/zip"})
+        self.opener.response = fake
+        r = self.client.post("/api/tts/history/batch-download",
+                             json={"ids": ["old-audio-id"]}, headers=h)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.headers.get("cache-control"), "private, no-store")
+        self.assertEqual(r.headers.get("x-aster-unavailable-nodes"), "srv-a")
+        z = zipfile.ZipFile(io.BytesIO(r.content))
+        names = set(z.namelist())
+        self.assertIn("audio/old.wav", names)
+        self.assertIn("_unavailable.json", names)
+        self.assertEqual(z.read("audio/old.wav"), payload)
+        man = json.loads(z.read("_unavailable.json").decode("utf-8"))
+        self.assertEqual(man["unavailable"][0]["server_id"], "srv-a")
