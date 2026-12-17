@@ -5474,7 +5474,9 @@ async def _forward_build_data_list_response(request, path, cl, owner, is_admin):
                     if not isinstance(row, dict):
                         continue
                     row = dict(row)
-                    row["server_id"] = sid
+                    row_sid = str(row.get("server_id") or "").strip()
+                    # 节点如实返回本机 server_id 时保留（修复统一标成查询节点 sid）
+                    row["server_id"] = row_sid or sid
                     local = str(row.get("local_id") or row.get("id")
                                 or row.get("file") or "")
                     row["local_id"] = local
@@ -8241,6 +8243,12 @@ def _ensure_schema():
                          "ON jobs(project, created DESC)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_tts_audio_created "
                          "ON tts_audio(created DESC)")
+            try:
+                conn.execute("CREATE INDEX IF NOT EXISTS "
+                             "idx_tts_audio_server_owner ON tts_audio("
+                             "server_id, owner, created DESC)")
+            except Exception:
+                pass
             conn.execute("UPDATE jobs SET status='interrupted' "
                          "WHERE status IN ('running','queued')")
             conn.commit()
@@ -32133,6 +32141,8 @@ def api_tts_groups(request: Request, limit: int = 50,
                 clauses.append(
                     "(server_id=? OR server_id IS NULL OR server_id='')")
                 params.append(lsid)
+            else:
+                clauses.append("(server_id IS NULL OR server_id='')")
         wsql = " AND ".join(clauses)
         rows = conn.execute(
             "SELECT grp, COUNT(*), MIN(created), GROUP_CONCAT(DISTINCT model), "
@@ -32598,22 +32608,119 @@ def api_tts_history(request: Request, limit: int = 10, offset: int = 0,
         if _lsid:
             where.append("(server_id=? OR server_id IS NULL OR server_id='')")
             params.append(_lsid)
+        else:
+            where.append("(server_id IS NULL OR server_id='')")
     wsql = (" WHERE " + " AND ".join(where)) if where else ""
+    keys = ["id", "created", "variant", "text", "language", "speaker", "instruct",
+            "file", "duration", "elapsed", "size", "model", "grp", "voice",
+            "server_id"]
     conn = db(readonly=True)
     try:
+        if APP_ROLE == "node":
+            # 共享 DB：节点只列出本机 server_id 行，以及文件确实在本机的旧无来源行
+            rows_all = conn.execute(
+                "SELECT id,created,variant,text,language,speaker,instruct,file,"
+                "duration,elapsed,size,model,grp,voice,server_id FROM tts_audio" +
+                wsql + " ORDER BY created DESC, id DESC", params).fetchall()
+            lsid = _node_local_server_id()
+            filtered = []
+            for r in rows_all:
+                item = dict(zip(keys, r))
+                rs = str(item.get("server_id") or "").strip()
+                if rs:
+                    if not lsid or rs != lsid:
+                        continue
+                    item["server_id"] = lsid
+                else:
+                    # 旧无来源行：仅当音频文件在本节点时归属本节点（防跨节点
+                    # 重复列出/错标 server_id，也避免中心回源到错误节点）
+                    if not _tts_history_audio(item.get("file")):
+                        continue
+                    item["server_id"] = lsid or None
+                filtered.append(item)
+            total = len(filtered)
+            page = filtered[offset:offset + limit]
+            return {"rows": page, "total": total, "limit": limit,
+                    "offset": offset}
         total = conn.execute("SELECT COUNT(*) FROM tts_audio" + wsql,
                              params).fetchone()[0]
         rows = conn.execute(
             "SELECT id,created,variant,text,language,speaker,instruct,file,"
-            "duration,elapsed,size,model,grp,voice FROM tts_audio" + wsql +
-            " ORDER BY created DESC LIMIT ? OFFSET ?",
+            "duration,elapsed,size,model,grp,voice,server_id FROM tts_audio" +
+            wsql + " ORDER BY created DESC LIMIT ? OFFSET ?",
             (*params, limit, offset)).fetchall()
     finally:
         conn.close()
-    keys = ["id", "created", "variant", "text", "language", "speaker", "instruct",
-            "file", "duration", "elapsed", "size", "model", "grp", "voice"]
     return {"rows": [dict(zip(keys, r)) for r in rows], "total": total,
             "limit": limit, "offset": offset}
+
+
+def _tts_history_scope_where(owner, admin, *, base_where=None,
+                             base_params=None, server_scope=None):
+    """TTS 历史 SQL 作用域：owner + 节点本机 server_id（与 ASR 历史同模式）。"""
+    where = list(base_where or [])
+    params = list(base_params or [])
+    if not admin:
+        where.append("owner=?")
+        params.append(owner)
+    if server_scope is None and APP_ROLE == "node":
+        server_scope = _node_local_server_id()
+    if server_scope is not None:
+        if server_scope:
+            where.append(
+                "(server_id=? OR server_id IS NULL OR server_id='')")
+            params.append(server_scope)
+        else:
+            where.append("(server_id IS NULL OR server_id='')")
+    sql = (" WHERE " + " AND ".join(where)) if where else ""
+    return sql, tuple(params)
+
+
+def _tts_history_node_row_owned(row_server_id, lsid, file_name):
+    """节点行归属：本机 server_id 行；旧无来源行仅当本机文件存在时归本节点。"""
+    if APP_ROLE != "node":
+        return True
+    rs = str(row_server_id or "").strip()
+    if rs:
+        return bool(lsid) and rs == lsid
+    return bool(_tts_history_audio(file_name))
+
+
+def _tts_history_delete_where(ids, owner_id, admin, lsid):
+    """按节点归属拆分删除条件（严格本机 server_id 行 / 本机旧无来源文件行）。"""
+    conds = []
+    params = []
+    if not admin:
+        conds.append("owner=?")
+        params.append(owner_id)
+    if APP_ROLE != "node":
+        q = ",".join("?" * len(ids))
+        conds.append(f"id IN ({q})")
+        params.extend(ids)
+        return " WHERE " + " AND ".join(conds), params
+    strict_ids = []
+    legacy_ids = []
+    for rid, rs, fname in ids:
+        if _tts_history_node_row_owned(rs, lsid, fname):
+            if str(rs or "").strip():
+                strict_ids.append(rid)
+            else:
+                legacy_ids.append(rid)
+    parts = []
+    if strict_ids:
+        q = ",".join("?" * len(strict_ids))
+        parts.append(f"(id IN ({q}) AND server_id=?)")
+        params.extend(strict_ids)
+        params.append(lsid)
+    if legacy_ids:
+        q = ",".join("?" * len(legacy_ids))
+        parts.append(
+            f"(id IN ({q}) AND (server_id IS NULL OR server_id=''))")
+        params.extend(legacy_ids)
+    if not parts:
+        return None, None
+    conds.append("(" + " OR ".join(parts) + ")")
+    return " WHERE " + " AND ".join(conds), params
 
 
 def _tts_history_row_visible(row_owner, owner_id, admin):
@@ -32631,10 +32738,11 @@ def api_tts_audio(filename: str, request: Request,
     if not _tts_authed(apikey, request):
         raise HTTPException(401, "需要登录或 API Key")
     owner_id, admin = _req_api_identity(request, apikey)
+    lsid = _node_local_server_id() if APP_ROLE == "node" else None
     conn = db(readonly=True)
     try:
         row = conn.execute(
-            "SELECT owner FROM tts_audio WHERE file=? LIMIT 1",
+            "SELECT owner,server_id FROM tts_audio WHERE file=? LIMIT 1",
             (os.path.basename(filename or ""),)).fetchone()
     except Exception:
         row = None
@@ -32644,6 +32752,10 @@ def api_tts_audio(filename: str, request: Request,
         if row is None:
             raise HTTPException(404, "音频不存在")
         if not _tts_history_row_visible(row[0], owner_id, admin):
+            raise HTTPException(404, "音频不存在")
+    if row is not None and APP_ROLE == "node":
+        if not _tts_history_node_row_owned(
+                row[1], lsid, os.path.basename(filename or "")):
             raise HTTPException(404, "音频不存在")
     elif row is not None and not _tts_history_row_visible(
             row[0], owner_id, admin):
@@ -32660,15 +32772,23 @@ def api_tts_history_delete(jid: str, request: Request,
     if not _tts_authed(apikey, request):
         raise HTTPException(401, "需要登录或 API Key")
     owner_id, admin = _req_api_identity(request, apikey)
+    lsid = _node_local_server_id() if APP_ROLE == "node" else None
     conn = db()
     try:
-        row = conn.execute("SELECT file,owner FROM tts_audio WHERE id=?",
-                           (jid,)).fetchone()
+        row = conn.execute(
+            "SELECT file,owner,server_id FROM tts_audio WHERE id=?",
+            (jid,)).fetchone()
         if not row:
             raise HTTPException(404, "记录不存在")
         if not _tts_history_row_visible(row[1], owner_id, admin):
             raise HTTPException(404, "记录不存在")
-        conn.execute("DELETE FROM tts_audio WHERE id=?", (jid,))
+        if not _tts_history_node_row_owned(row[2], lsid, row[0]):
+            raise HTTPException(404, "记录不存在")
+        where, params = _tts_history_delete_where(
+            [(jid, row[2], row[0])], owner_id, admin, lsid)
+        if not where:
+            raise HTTPException(404, "记录不存在")
+        conn.execute("DELETE FROM tts_audio" + where, params)
         conn.commit()
     finally:
         conn.close()
@@ -32694,19 +32814,23 @@ def api_tts_history_batch_delete(req: TTSDeleteReq, request: Request):
     ids = list(dict.fromkeys(req.ids or []))[:200]
     if not ids:
         return {"ok": True, "deleted": 0}
+    lsid = _node_local_server_id() if APP_ROLE == "node" else None
     conn = db()
     try:
         q = ",".join("?" * len(ids))
         rows = conn.execute(
-            f"SELECT id,file,owner FROM tts_audio WHERE id IN ({q})",
+            f"SELECT id,file,owner,server_id FROM tts_audio WHERE id IN ({q})",
             ids).fetchall()
         allowed = [r for r in rows
-                   if _tts_history_row_visible(r[2], owner_id, admin)]
-        del_ids = [r[0] for r in allowed]
-        if del_ids:
-            dq = ",".join("?" * len(del_ids))
-            conn.execute(f"DELETE FROM tts_audio WHERE id IN ({dq})", del_ids)
-            conn.commit()
+                   if _tts_history_row_visible(r[2], owner_id, admin)
+                   and _tts_history_node_row_owned(r[3], lsid, r[1])]
+        if allowed:
+            where, params = _tts_history_delete_where(
+                [(r[0], r[3], r[1]) for r in allowed],
+                owner_id, admin, lsid)
+            if where:
+                conn.execute("DELETE FROM tts_audio" + where, params)
+                conn.commit()
     finally:
         conn.close()
     for row in allowed:
@@ -32721,15 +32845,35 @@ def api_tts_history_batch_delete(req: TTSDeleteReq, request: Request):
 @app.post("/api/tts/history/clear")
 def api_tts_history_clear(request: Request):
     _require_admin(request)
+    lsid = _node_local_server_id() if APP_ROLE == "node" else None
     conn = db()
     try:
-        rows = conn.execute("SELECT file FROM tts_audio").fetchall()
-        conn.execute("DELETE FROM tts_audio")
-        conn.commit()
+        if APP_ROLE != "node":
+            rows = conn.execute("SELECT id,file,server_id FROM tts_audio"
+                                ).fetchall()
+            conn.execute("DELETE FROM tts_audio")
+            conn.commit()
+        else:
+            # 共享 DB：只清本机 server_id 行 + 文件确在本机的旧无来源行，避免
+            # 第一个节点删空共享表导致其它节点音频成为孤儿文件。
+            where, params = _tts_history_scope_where(
+                None, True, server_scope=lsid)
+            cand = conn.execute(
+                "SELECT id,file,server_id FROM tts_audio" + where,
+                params).fetchall()
+            owned = [r for r in cand
+                     if _tts_history_node_row_owned(r[2], lsid, r[1])]
+            rows = [(r[0], r[1], r[2]) for r in owned]
+            if rows:
+                w2, p2 = _tts_history_delete_where(
+                    [(r[0], r[2], r[1]) for r in rows], None, True, lsid)
+                if w2:
+                    conn.execute("DELETE FROM tts_audio" + w2, p2)
+                    conn.commit()
     finally:
         conn.close()
     for row in rows:
-        path = _tts_history_audio(row[0])
+        path = _tts_history_audio(row[1])
         if path:
             try:
                 os.remove(path)
@@ -32747,20 +32891,22 @@ def api_tts_history_batch_download(req: TTSDeleteReq, request: Request):
     ids = list(dict.fromkeys(req.ids or []))[:200]
     if not ids:
         raise HTTPException(400, "请选择要下载的记录")
+    lsid = _node_local_server_id() if APP_ROLE == "node" else None
     conn = db(readonly=True)
     try:
         q = ",".join("?" * len(ids))
         rows = conn.execute(
-            f"SELECT id,created,variant,file,owner FROM tts_audio "
+            f"SELECT id,created,variant,file,owner,server_id FROM tts_audio "
             f"WHERE id IN ({q})", ids).fetchall()
     finally:
         conn.close()
     rows = [r for r in rows
-            if _tts_history_row_visible(r[4], owner_id, admin)]
+            if _tts_history_row_visible(r[4], owner_id, admin)
+            and _tts_history_node_row_owned(r[5], lsid, r[3])]
     buf = io.BytesIO()
     count = 0
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
-        for jid, created, variant, name in rows:
+        for jid, created, variant, name, _row_owner, _row_sid in rows:
             path = _tts_history_audio(name)
             if not path:
                 continue

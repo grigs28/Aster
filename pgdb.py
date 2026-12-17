@@ -257,6 +257,7 @@ _DDL = [
     "CREATE INDEX IF NOT EXISTS idx_jobs_created ON jobs(created DESC)",
     "CREATE INDEX IF NOT EXISTS idx_jobs_project_created ON jobs(project, created DESC)",
     "CREATE INDEX IF NOT EXISTS idx_tts_audio_created ON tts_audio(created DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_tts_audio_server_owner ON tts_audio(server_id, owner, created DESC)",
     "CREATE INDEX IF NOT EXISTS idx_asr_results_created ON asr_results(created DESC)",
     "CREATE INDEX IF NOT EXISTS idx_asr_results_owner ON asr_results(owner, created DESC)",
     "CREATE INDEX IF NOT EXISTS idx_asr_results_server_owner ON asr_results(server_id, owner, created DESC)",
