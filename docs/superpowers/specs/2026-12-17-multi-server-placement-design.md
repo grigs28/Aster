@@ -1,7 +1,7 @@
 # Aster 多服务器模型级放置设计
 
 日期：2026-12-17
-状态：**用户已确认，实施中；生产 0.39.87 已部署 50/71/70（2026-12-17 21:30；含 0.39.86 任务 10、Task 9b、Task 11 final fix、VID 禁用行修复与 `f3b079c` 域禁用校验；代码 HEAD `f3b079c`）；任务 10 业务路由已上线；OCR/PADDLEOCR 外部未接入（新命名空间按设计返回 503，不宣称 OCR/PA 多机上线）；三侧终审均通过（文档/节点/中心 Approved，无 Critical/Important）；文档提交 `eb15990`、`d34b0ae` 等**。0.39.82 独立不可变租约组规则继续保留。
+状态：**用户已确认，实施中；生产 0.39.93 已部署 50/71/70（2026-12-18 00:30–01:15，代码 HEAD `1cc9069`；含 0.39.83–0.39.93 已上线内容：多服务器模型级放置、ASR 按卡分组、0.39.88 释放核验、0.39.89/0.39.90 IMG/VID 多实例并行与干完退租、0.39.91–0.39.93 容器/直连健康身份修复、70/71 `backend=direct` 切换与主要真实节点验收通过；逐版部署记录见 §15–§24，此前 0.39.87 三侧终审 Approved 无 Critical/Important）；OCR/PADDLEOCR 外部未接入（新命名空间按设计返回 503，不宣称 OCR/PA 多机上线）**。0.39.82 独立不可变租约组规则继续保留。
 权威来源：用户最新决定 + `docs/GPU卡池多机调度方案-2026-12-14.md`；旧静态路由条款（`domain_targets`、固定节点、受管域 `DOMAIN_URL` 回退、中心无模型知识、OCR/PA 直连排除）被本设计取代。
 配套外部契约：[OCR/PADDLEOCR 中心多机接入改造要求](../../OCR-PADDLEOCR中心多机接入改造要求-2026-12-17.md)；机器路由契约：[ocr-paddleocr-routes.json](../../contracts/ocr-paddleocr-routes.json)
 
@@ -367,4 +367,22 @@ Aster 实现命名空间路由、候选、placement/adopt、对象索引和权�
 - 71 依赖补齐与配置清理（已完成）：从 70 只读复制 `/opt/sd.cpp`（1.4G，`sd-server` SHA-256 前缀 `ce7efc76…` 与 70 一致）；加载 Docker 镜像 `tela:0.5.18-ffmpeg`/`tela:0.5.18`/`raylight:2x3090`（ID 前缀 `3d162bee`/`2a2d521c`/`4e4293b5` 与 70 一致）；未复制 ComfyUI-only 依赖；71 原有 zimage/kandinsky6/tela-models/raylight-models 权重与 `tools` 脚本核对一致；71 `/opt/vLLM/asr/.venv` 修复为 `huggingface-hub 0.34.4`、`numpy 2.2.6`、`soundfile 0.13.1`（及 `hf-xet 1.8.2`），`qwen_asr`/worker 导入通过，0.39.89 部署重启 `asr-multi` 后生效；中心 71 IMG `model_enabled` `flux2klein`/`nemotron=false`（rev17）；71 缺 `/opt/tela-cache`（首次 docker run 自动创建）。
 - 维护窗口部署：0.39.89 状态目录 `/tmp/aster-win-03989.xBqkBi`（已 release 清理）；50/71/70 落位 `app.py`、`queue_sched.py`、`tts_multi/gateway.py`（50 无 tts），备份 `.bak-20261218-0.39.88-before-9bbd24e`；三机 `/api/version=0.39.89`，哈希一致，日志仅既有 `ss` 警告。0.39.90 状态目录 `/tmp/aster-win-03990.jBqyIL`（已 release 清理）；仅 `app.py` 落位三机，备份 `.bak-20261218-0.39.89-before-a8a1ee8`；三机 `/api/version=0.39.90`，11/11/8 文件哈希一致；`imagehub-center` Traceback 0，节点仅既有 `ss` 警告 2 行。
 - 部署后只读验收（0.39.90）：心跳新鲜（2–3s）全部 `available=true` 无 false：71 IMG 3（h3、h3t、zimage）、VID 2（h3v、k6）、ASR 5、TTS 12；70 IMG 5（flux2klein、nemotron、qwen、h3t×2）、VID 5（h3ray/h3v/k6 等）、ASR 10、TTS 24；`leases=[]` 无租约。70 `settings.backend=comfy` 使非 `direct_only` 单卡组（zimage/moss/edit/h3）按设计被心跳过滤；71 `backend=comfy` 但可见卡 `[0]` 与 zimage/h3/h3t 单卡组一致故 3 组可见。
-- 边界与待办：真实节点动态容器（h3t/h3ray）多组启动/停止/重启接管、71 单卡 h3（约 34G 权重）/h3t（约 26G 权重）显存可行性、TTS 多组端到端、跨域释放仍待实测验收；OCR/PADDLEOCR 外部契约未接入仍返回 503，不宣称全部业务多机上线。
+- 边界与待办：真实节点动态容器（h3t/h3ray）多组启动/停止/重启接管、71 单卡 h3（约 34G 权重）/h3t（约 26G 权重）显存可行性、TTS 多组端到端、跨域释放仍待实测验收；OCR/PADDLEOCR 外部契约未接入仍返回 503，不宣称全部业务多机上线。**后续：0.39.91–0.39.93 修复与真实节点验收记录见 §24。**
+
+## 24. 0.39.91–0.39.93 修复、backend=direct 与真实节点验收记录（2026-12-18 00:30–01:15）
+
+- 版本/提交：`990603b`（0.39.91）、`34c837b`（0.39.92）、`1cc9069`（0.39.93，代码 HEAD），已部署 50/71/70（`APP_VERSION=0.39.93`、`APP_BUILD=2026-12-17`）。
+- 修复内容：
+  - 0.39.91 `990603b`：Docker 28 容器身份 IP 修复——`_docker_container_identity` 改用 `NetworkSettings.Networks` 枚举 IP（Docker 28 无顶层 `IPAddress`），修复 h3t/h3v/h3ray 容器服务 `start_service` 永久等待就绪超时（实测 71 h3t 曾超时 6min 卡租约，已清理）；补测试。
+  - 0.39.92 `34c837b`：基础键直连服务 `svc_alive` 增加端口监听归属校验，避免 71 上外部 `laya-serve` 占用 5560 被误判为 edit 存活（曾导致 71 启动时错误“接管 edit”、视频/驱逐报“停止冲突图像实例 edit 未确认”）；补测试。
+  - 0.39.93 `1cc9069`：容器服务 `svc_alive` 要求 `_docker_container_identity` 成功（运行 + 端口映射），未知 fail-closed（自动安全审查收尾）；补测试。
+- 节点配置：70/71 本地 `settings.json` `backend` 由 `comfy` 改为 `direct`（备份 `/opt/vLLM/imagehub/settings.json.bak-20261218-before-backend-direct`，维护窗口目录 `/tmp/aster-win-backend.PYDoMR`，仅重启 71/70 `imagehub`）；71 不运行 ComfyUI、direct 服务按组卡执行；70 单卡组重新进入心跳/候选。变更后心跳：71 IMG 3（h3/h3t/zimage）/VID 2（h3v/k6）；70 IMG 13 组（edit×2、h3×2、h3t×2、moss×2、zimage×2、qwen、flux2klein、nemotron）/VID 5 组（h3ray、h3v×2、k6×2），全部 `available=true`。
+- 维护窗口部署（均 engage→verify 3 次空闲→部署→verify 3 次空闲→release）：0.39.91 目录 `/tmp/aster-win-03991.Zk1Hn5`（已 release 删除 state），仅 `app.py` 落位 50/71/70，备份 `.bak-20261218-0.39.90-before-990603b`，三机版本 0.39.91；0.39.92 目录 `/tmp/aster-win-03992.RqCXmo`，仅 `app.py`，备份 `.bak-20261218-0.39.91-before-34c837b`，三机版本 0.39.92；0.39.93 目录 `/tmp/aster-win-03993.muwy42`，仅 `app.py`，备份 `.bak-20261218-0.39.92-before-1cc9069`，三机版本 0.39.93。
+- 真实节点验收（均经中心 placement，测试后清理历史/视频/图片输出，最终 `lease=[]`）：
+  - 71 IMG：`zimage` 512x512 HTTP 200 24.5s；`h3`（sd.cpp 单卡，约 34G 权重）512x512 200 141.2s（显存风险解除）；`h3t`（Tela）512x512 200 7.1s（首次因 Docker 28 IP bug 卡 6min，0.39.91 修复后通过）；VID `h3v`（Tela）480x480 1s 200 16.6s；VID `k6` 480x480 1s 200 33.4s。均观测到对应组租约（如 grp-6ceb6d/077156/6580ab/259c85/e215d4），完成后清空。
+  - 71 ASR：`qwen3-asr-1.7b` 真实转写 HTTP 200 13.9s（venv 修复生效，租约 grp-74ef8b），完成后清空，无 `asr_results` 测试残留。
+  - 70 TTS：`qwen3-tts` 2 并发（`store=false`）同时租 GPU0/GPU1 两组（grp-93d8ba、grp-9f2510，各 `workers=1`），两请求均 200（24.6s/35.3s），先完成组释放后另一组继续，最终 `leases=[]`。
+  - 70 IMG `h3t` 动态容器 2 并发：分别启动 `imagehub-h3t-g0`（GPU0 端口 16037）与 `imagehub-h3t-g1`（GPU1 端口 16015）独立动态容器，两请求均 200（24.8s/25.7s），两组租约并行后清空，容器自动移除。
+  - 70 VID `h3ray` 双卡整组：`raylight-h3` 容器 GPU(0,1) 整组，480x480 1s 视频 200 181.8s，完成后租约清空、容器移除。
+  - 70 base 服务重启接管：unit 测试覆盖；真实 `systemctl restart imagehub` 会停止 cgroup 内子服务，未形成真实接管场景（如实记录）。
+- 测试与剩余项：`1cc9069` 聚焦 276 passed / 16 subtests；完整 pytest 待主会话复测（此前 0.39.90 `a8a1ee8` 基线 10 failed / 1870 passed / 598 subtests，失败恰为既有基线 library_perf 2、tts_bff 2、tts_history 6）。待验/剩余：71 其余 4 个 ASR 模型真实转写、TTS 其余 11 模型多组/容量复用、跨 70/71 同模型并行与跨域并发组合、base 真实重启接管；动态 store 性能/损坏 pidfile 人工清理等非阻塞 Minor 保留；OCR/PADDLEOCR 外部契约未接入仍 503。
