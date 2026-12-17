@@ -8186,7 +8186,8 @@ def _save_state(model_key):
 
 
 _state = {"loaded": None, "comfy_loaded": None, "active": 0, "switching": False,
-          "target": None, "image_pending": 0}
+          "target": None, "image_pending": 0,
+          "inst_active": {}, "inst_loading": {}, "inst_loaded": {}}
 _cond = threading.Condition()
 
 # ---- 健康快照（小黑板）：后台刷新，状态/调度只读内存，不再实时探测 ----
@@ -8869,6 +8870,7 @@ except Exception:
 # ==================== 工具函数 ====================
 _schema_lock = threading.Lock()
 _schema_ready = False
+_schema_ready_path = None
 
 
 def _pg_enabled():
@@ -8882,16 +8884,17 @@ def _pg_enabled():
 
 
 def _ensure_schema():
-    """建表、WAL、迁移、索引、启动中断标记，只执行一次。"""
-    global _schema_ready
-    if _schema_ready:
+    """建表、WAL、迁移、索引、启动中断标记，只执行一次（按 DB_PATH 缓存）。"""
+    global _schema_ready, _schema_ready_path
+    if _schema_ready and _schema_ready_path == DB_PATH:
         return
     if _pg_enabled():
         pgdb.ensure_schema()
         _schema_ready = True
+        _schema_ready_path = DB_PATH
         return
     with _schema_lock:
-        if _schema_ready:
+        if _schema_ready and _schema_ready_path == DB_PATH:
             return
         conn = sqlite3.connect(DB_PATH, timeout=5)
         try:
@@ -8995,6 +8998,7 @@ def _ensure_schema():
         finally:
             conn.close()
         _schema_ready = True
+        _schema_ready_path = DB_PATH
 
 
 def db(readonly=False):
@@ -12442,6 +12446,13 @@ def _img_service_finalize_stopped(svc_key, expected_gpus=None):
                     _SERVICE_GPUS.pop(svc_key, None)
             except (TypeError, ValueError):
                 pass
+    try:
+        with _cond:
+            inst_loaded = _state.get("inst_loaded")
+            if isinstance(inst_loaded, dict):
+                inst_loaded.pop(svc_key, None)
+    except Exception:
+        pass
 
 
 def stop_service(svc_key):
@@ -13106,6 +13117,9 @@ def acquire_model(model_key):
             _state["target"] = model_key
             break
     if reuse:
+        with _cond:
+            inst_loaded = _state.setdefault("inst_loaded", {})
+            inst_loaded[inst_key] = True
         _IMG_PLACEMENT_TLS.active_inst_stack = (
             list(getattr(_IMG_PLACEMENT_TLS, "active_inst_stack", None) or [])
             + [inst_key])
@@ -13153,6 +13167,8 @@ def acquire_model(model_key):
                 _state["active"] += 1
                 inst_active[inst_key] = int(
                     inst_active.get(inst_key) or 0) + 1
+                inst_loaded = _state.setdefault("inst_loaded", {})
+                inst_loaded[inst_key] = True
             _cond.notify_all()
         if ok:
             _save_state(inst_key)
@@ -26748,9 +26764,10 @@ def _node_obs_loaded_models(domain, deadline=None, clock=None):
     models = []
     with _cond:
         loaded_svc = _state.get("loaded")
-        keys = set(str(k) for k in (_state.get("inst_active") or {}))
-    with _SERVICE_GPUS_LOCK:
-        keys.update(str(k) for k in _SERVICE_GPUS)
+        # 只认显式驻留记录（legacy loaded 字段 + acquire 记录的实例集合），
+        # 不把可能残留的 _SERVICE_GPUS 条目当成已加载服务
+        keys = set(str(k) for k in (_state.get("inst_loaded") or {})
+                   if (_state.get("inst_loaded") or {}).get(k))
     if loaded_svc:
         keys.add(str(loaded_svc))
     alive_keys = []
@@ -29758,7 +29775,7 @@ def _img_placement_current():
 
 
 def _img_placement_tls_clear():
-    for name in ("ctx", "adopting", "adopted"):
+    for name in ("ctx", "adopting", "adopted", "active_inst_stack"):
         try:
             delattr(_IMG_PLACEMENT_TLS, name)
         except AttributeError:
@@ -30966,6 +30983,9 @@ def _img_group_clear_stopped_state(snap):
             return
         changed = False
         with _cond:
+            inst_loaded = _state.get("inst_loaded")
+            if isinstance(inst_loaded, dict):
+                inst_loaded.pop(svc, None)
             if _state.get("loaded") == model:
                 _state["loaded"] = None
                 changed = True
@@ -30984,6 +31004,9 @@ def _img_group_clear_stopped_state(snap):
         inst_loading = _state.get("inst_loading")
         if isinstance(inst_loading, dict) and not inst_loading.get(svc):
             inst_loading.pop(svc, None)
+        inst_loaded = _state.get("inst_loaded")
+        if isinstance(inst_loaded, dict):
+            inst_loaded.pop(svc, None)
         if _state.get("loaded") == svc:
             _state["loaded"] = None
             changed = True

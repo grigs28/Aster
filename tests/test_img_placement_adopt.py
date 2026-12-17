@@ -219,6 +219,8 @@ def img_env(monkeypatch):
     old_comfy = copy.deepcopy(imagehub._comfy_state)
     old_groups = copy.deepcopy(imagehub._IMG_GROUPS)
     old_svc_gpus = copy.deepcopy(imagehub._SERVICE_GPUS)
+    old_svc_instances = copy.deepcopy(
+        getattr(imagehub, "_SVC_INSTANCES", {}) or {})
     old_svc_stop_gen = dict(getattr(imagehub, "_IMG_SVC_STOP_GEN", {}) or {})
     with imagehub._VIDEO_JOBS_LOCK:
         old_video_jobs = dict(imagehub._VIDEO_JOBS)
@@ -228,7 +230,9 @@ def img_env(monkeypatch):
     with imagehub._cond:
         imagehub._state.update({"loaded": None, "comfy_loaded": None,
                                 "active": 0, "switching": False,
-                                "target": None, "image_pending": 0})
+                                "target": None, "image_pending": 0,
+                                "inst_active": {}, "inst_loading": {},
+                                "inst_loaded": {}})
     imagehub._comfy_state.clear()
     imagehub._comfy_state.update({"model": None, "confirmed_model": None})
     imagehub._IMG_COMFY_STOPPED_CACHE["ts"] = 0.0
@@ -238,6 +242,9 @@ def img_env(monkeypatch):
     with imagehub._IMG_SVC_STARTING_LOCK:
         imagehub._IMG_SVC_STARTING.clear()
     imagehub._SERVICE_GPUS.clear()
+    if hasattr(imagehub, "_SVC_INSTANCES"):
+        with imagehub._SVC_INSTANCES_LOCK:
+            imagehub._SVC_INSTANCES.clear()
     if hasattr(imagehub, "_IMG_SVC_STOP_GEN"):
         imagehub._IMG_SVC_STOP_GEN.clear()
     monkeypatch.setattr(imagehub, "_img_group_start_renewer",
@@ -281,6 +288,10 @@ def img_env(monkeypatch):
         imagehub._IMG_SVC_STARTING.clear()
     imagehub._SERVICE_GPUS.clear()
     imagehub._SERVICE_GPUS.update(old_svc_gpus)
+    if hasattr(imagehub, "_SVC_INSTANCES"):
+        with imagehub._SVC_INSTANCES_LOCK:
+            imagehub._SVC_INSTANCES.clear()
+            imagehub._SVC_INSTANCES.update(old_svc_instances)
     if hasattr(imagehub, "_IMG_SVC_STOP_GEN"):
         imagehub._IMG_SVC_STOP_GEN.clear()
         imagehub._IMG_SVC_STOP_GEN.update(old_svc_stop_gen)
@@ -5298,6 +5309,11 @@ def test_queue_sched_group_targets_capacity_and_parallel():
 
 def test_img_heartbeat_loaded_groups_and_queue_metrics_per_group(monkeypatch):
     """多组并行时心跳按组上报 loaded/actual_gpus 与组级 active/queue。"""
+    monkeypatch.setitem(imagehub._settings, "img_models", {})
+    monkeypatch.setitem(imagehub._settings, "local_domains",
+                        {"IMG": True, "VID": True})
+    monkeypatch.setitem(imagehub._settings, "reserved_gpus", [])
+    monkeypatch.setitem(imagehub._settings, "model_enabled", {})
     _configure_model(monkeypatch, "zimage", [0, 1], {"0": 1, "1": 1}, 2)
     monkeypatch.setattr(imagehub, "_model_ready", lambda _k: True)
     monkeypatch.setattr(
