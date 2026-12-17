@@ -5,7 +5,7 @@
 
 ![version](https://img.shields.io/badge/version-0.39.85-blue)
 
-> 2026-12-17：**0.39.87（Task 9b ASR 按卡分组运行，含 0.39.86 任务 10 与 Task 11 final fix）已实现、审查通过并推送（代码 HEAD `5598790`，文档提交另行，待部署）**：0.39.86 与 0.39.87 均未部署；生产仍为 0.39.85（`c97a000`，任务 1–9），业务路由仍静态 `domain_targets`。终审：文档终审 Approved、节点侧终核 Approved、中心侧终核 FC1 已由 `5598790` 修复待最终确认；最终完整 pytest 10 failed / 1741 passed / 580 subtests（既有基线），矩阵 248 行（bff 205）通过。上线前置：中心 ASR 配置（70 每卡 workers，如需 3 卡给 71 配 ASR 模型行——71 ASR 模型表现为空）；`asr-multi` 与 imagehub/tts 同步维护窗口升级（网关端口按 `(model,gpu)` 固定块变化）；OCR/PA 中心命名空间在外部 MinerU/PADDLEOCR/Agent 交付前返回明确 503，不宣称多机上线。详见 `docs/superpowers/plans/2026-12-17-multi-server-placement.md` 与 `docs/ASR多卡按组运行与租约容量规则-2026-12-17.md`。
+> 2026-12-17：**0.39.87（Task 9b ASR 按卡分组运行，含 0.39.86 任务 10 与 Task 11 final fix）已实现、审查通过并推送（代码 HEAD `5598790`，文档提交另行，待部署）**：0.39.86 与 0.39.87 均未部署；生产仍为 0.39.85（`c97a000`，任务 1–9），业务路由仍静态 `domain_targets`。终审：文档终审 Approved、节点侧终核 Approved、中心侧复核 Approved（无 Critical/Important）（三侧终审均通过）；最终代码 HEAD `5598790`，文档提交 `eb15990` 及本次终审收尾文档提交；最终完整 pytest 10 failed / 1741 passed / 580 subtests（既有基线 10：library_perf 2、tts_bff 2、tts_history 6），矩阵 248 行（BFF 205）通过；openGauss 只回滚探针通过零残留。上线前置：中心 ASR 配置（70 每卡 workers，如需 3 卡给 71 配 ASR 模型行——71 ASR 模型表现为空）；`asr-multi` 与 imagehub/tts 同步维护窗口升级（网关端口按 `(model,gpu)` 固定块变化）；OCR/PA 中心命名空间在外部 MinerU/PADDLEOCR/Agent 交付前返回明确 503，不宣称多机上线。详见 `docs/superpowers/plans/2026-12-17-multi-server-placement.md` 与 `docs/ASR多卡按组运行与租约容量规则-2026-12-17.md`。
 >
 > 模型启用语义（0.39.83 起）：标准行 `enabled` > `model_enabled` > 旧行含 gpus/workers 才启用，否则未配置不自动启用（`CLAUDE.md` 旧描述已过时）。
 
