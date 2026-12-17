@@ -99,6 +99,8 @@
 
 **实测证据：** 提交 `be3c7d5..8fdab3c`（`4fca9f3`、`ad9320f`、`8fdab3c`），安全回补 `ca4011d`、`85f8493`、`3f46386`、`bdcbb76`；主会话最终复测 310 passed、234 subtests（`bdcbb76`），另有同一 Task 10 矩阵失败；独立审查 Spec ✅ / Approved（round2，安全回补全部 ADDRESSED/Approved）。延期次要项：生产 nginx→uvicorn 可信 client IP 链需在部署验收确认，否则匿名桶折叠为更严格单桶；本地小响应名额早释、内部测试 inc 旁路/状态字段属非阻断。
 
+**任务 5b 安全回补实测证据：** 提交 `55d69f8`（撤回 1MiB 限制：未预鉴权 JSON/无 Content-Type 请求体 apikey 恢复通用暂存后校验）、`875f85e`、`b1695a4`、`51e25a8`（中心/节点剥离客户端 `x-aster-*`；未鉴权暂存独立磁盘计量：全局/每域 50%、每来源 IP 256MiB，超限 429；apikey 提取线性扫描 + 10s 总时限；R5 判定与转发同源使用 `scope["path"]`，Host/编码 `?`/`#`/控制字符混淆 400；C0/DEL/C1 控制字符失败关闭；R2b 预检仅豁免 ≤memory_threshold 的内存型请求）。任务 5 回补与 5b fix 轮均 Spec ✅ / Approved，无开放 Critical/Important；聚焦转发四文件 183 passed、R5 波及五文件 156 passed；32MiB 含大 base64 JSON 请求体 apikey 提取 1970–2072ms → 10–12ms。
+
 
 ### Task 6: 放置运行时、独立等待与 adopt API
 
@@ -119,16 +121,18 @@
 
 **Files:** `app.py`、Aster 自有 `tts_multi/gateway.py`（如确需）、TTS 租约/网关相关测试。
 
-- [ ] RED：携带 placement 时只 adopt，不 acquire(default)；旧节点无能力不被中心选中。
-- [ ] RED：按 lease_id/group_id 管理并发引用，禁止单全局 `_TTS_LEASE` 串组；同组重授予保留 users。
-- [ ] RED：迟到 grant、短超时、同 token unblock、release 重试不回归；不按请求 release 组。
-- [ ] RED：voice_id 位置、worker/actual_gpus/模型心跳；组空闲+卸载核验后整组释放。
-- [ ] 最小实现并跑 TTS 全套聚焦，独立安全审查后提交。
+- [x] RED：携带 placement 时只 adopt，不 acquire(default)；旧节点无能力不被中心选中。
+- [x] RED：按 lease_id/group_id 管理并发引用，禁止单全局 `_TTS_LEASE` 串组；同组重授予保留 users。
+- [x] RED：迟到 grant、短超时、同 token unblock、release 重试不回归；不按请求 release 组。
+- [x] RED：voice_id 位置、worker/actual_gpus/模型心跳；组空闲+卸载核验后整组释放。
+- [x] 最小实现并跑 TTS 全套聚焦，独立安全审查后提交。
 
-**状态：** 实现与一轮修复已提交（`b09f64d`、`5fde9e5`），复审中；实现阶段主会话复测 616 passed、436 subtests，失败为既有 8 项 + Task 10 矩阵 1 项（`7eb45ac`）；任务未勾选。
+**实测证据：** 提交 `b09f64d`、`5fde9e5`（Task 7 实现 + 一轮修复）、`75d6c90`（round2：拒绝信号、adapter_load 引用泄漏与 adopt 冲突孤儿回收）、`3147b62`、`6bf51be`（Task 7b：TTS 组 adopt 孤儿幂等复用与清理键贯穿，含非孤儿占用不新增孤儿存储用例）；`7eb45ac` 修正测试时序、`f475458` 显式启用 nemotron。任务 1–7 逐任务审查通过，任务 7 两轮复审及 7b 均 Spec ✅ / Approved，无开放 Critical/Important；聚焦 TTS 组三文件 75 passed；最终 HEAD `51e25a8` 完整 pytest 10 failed / 1333 passed / 570 subtests，失败恰为既有基线（library_perf 2、tts_bff 2、tts_history 6），无新增。
 
 
 ### Task 8: IMG/VID 节点 adopt 与结果回源
+
+**状态：** 进行中（未提交）。
 
 **Files:** `app.py`、IMG/VID 转发/历史/文件测试。
 
@@ -167,3 +171,14 @@
 - [ ] 维护窗口部署 50→71→70，验证公开 version/models、三机哈希、迁移、现有配置/租约和健康。
 - [ ] 生产只读核验，不制造测试租约或业务数据；双节点功能在隔离集成测试验收，生产仅观察经批准的正常业务或自然流量，不加载无关模型。
 - [ ] 按域记录实际上线范围；外部 OCR/PA/Agent 未交付部分明确留待外部，不冒充完成。同步三机文档。
+
+---
+
+## Step 1 核验记录与已知项（2026-12-17，HEAD `51e25a8`，已推送未部署）
+
+- 独立核验确认 0.39.46 起既有问题：普通用户经 `/api/tts/gw` 可列/用他人 private 音色适配器（BFF 用网关服务 Key 转发，网关按 admin 判定）；本分支未扩大，生产现有适配器仅 fdspeech（public）；用户未指示本次修复，记为待办（报告 `.superpowers/sdd/2026-12-17-multi-server-placement/verify-p2-report.md`）。
+- 本分支 Task 5 曾引入的 Host 头路径判定绕过（`Host: x/api/status` + 匿名 `GET /api/history`）已由 Task 5b R5 修复并有 10 条测试；P3 核验的路径编码差异不可利用（报告 `verify-p3-report.md`）。
+- 既有文档与实现不一致（0.39.82 中心即不支持）：multipart 表单 apikey（`/v1/audio/transcriptions`、`/api/tts/voices/clone`、`/api/tts/clone`、`/api/tts/clone_job`）经中心原本就 401，而 `docs/ImageHub调用说明.md`、`index.html` 示例写成支持；本次不改实现，待后续修正文档或实现。
+- 模型启用语义：标准行 `enabled` > `model_enabled` > 旧行含 gpus/workers 才启用，否则未配置不自动启用（`CLAUDE.md` 旧描述已过时，仅在此说明）。
+- 尚未部署：生产仍为 0.39.82；部署待 70 OCR 心跳恢复（对方正在 70 部署 PADDLEOCR/MinerU 并保持该两域启用，用户指示不改其配置）与维护窗口。部署将一并带上 70/71 的 `index.html` 更新到 0.39.81+ 版本，以及 70/71 的 `tts_multi/workers/qwen3_tts_proxy_worker.py` 带上 0.39.70 网关回调信任边界改动。
+- 已知待办：Task 10 才切换业务路由并登记/注入受信头；节点纵深（无身份无 Key 只放行只读）未做；外部 MinerU/PADDLEOCR/Agent 未接入；openGauss 新表已在 50 只回滚探针验证，生产首次建表待部署后观察日志；每来源 IP 口径沿用 ASGI client 地址（nginx XFF 信任链已核实）；网关 `main()` `--host` 默认 0.0.0.0 留待任务 10。

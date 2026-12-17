@@ -1,7 +1,7 @@
 # Aster 多服务器模型级放置设计
 
 日期：2026-12-17
-状态：**用户已确认，实施中；0.39.83 未部署；任务 1–6 已审查通过，任务 7 复审中**。0.39.82 独立不可变租约组规则已部署 50/70/71 并继续保留。
+状态：**用户已确认，实施中；0.39.83 未部署；任务 1–7 及安全回补（7b、5b）已审查通过并推送（`697d2f0..51e25a8`），待维护窗口部署；任务 8 起进行中**。0.39.82 独立不可变租约组规则已部署 50/70/71 并继续保留。
 权威来源：用户最新决定 + `docs/GPU卡池多机调度方案-2026-12-14.md`；旧静态路由条款（`domain_targets`、固定节点、受管域 `DOMAIN_URL` 回退、中心无模型知识、OCR/PA 直连排除）被本设计取代。
 配套外部契约：[OCR/PADDLEOCR 中心多机接入改造要求](../../OCR-PADDLEOCR中心多机接入改造要求-2026-12-17.md)；机器路由契约：[ocr-paddleocr-routes.json](../../contracts/ocr-paddleocr-routes.json)
 
@@ -254,3 +254,12 @@ Aster 实现命名空间路由、候选、placement/adopt、对象索引和权�
 - 网页使用 Aster SSO；脚本使用现有 Aster API Key（Authorization Bearer 或既有 apikey 兼容路径）；匿名请求一律 401。
 - 切换后旧 5555/5562 无鉴权直连停用；旧无 owner 对象仅管理员可见。
 - 对象注册由 placement 和节点令牌推导 owner/server，外部不得指定其它 owner/server。
+
+## 13. Step 1 核验记录与已知项（2026-12-17）
+
+- 独立核验确认 0.39.46 起既有问题：普通用户经 `/api/tts/gw` 可列/用他人 private 音色适配器（BFF 用网关服务 Key 转发，网关按 admin 判定）；本分支未扩大，生产现有适配器仅 fdspeech（public）；用户未指示本次修复，记为待办（报告 `verify-p2-report.md`）。
+- 本分支 Task 5 曾引入的 Host 头路径判定绕过（`Host: x/api/status` + 匿名 `GET /api/history`）已由 Task 5b R5 修复，并有 10 条测试；P3 核验的路径编码差异不可利用（报告 `verify-p3-report.md`）。
+- 既有文档与实现不一致（0.39.82 中心即不支持）：multipart 表单 apikey（`/v1/audio/transcriptions`、`/api/tts/voices/clone`、`/api/tts/clone`、`/api/tts/clone_job`）经中心原本就 401，而 `docs/ImageHub调用说明.md`、`index.html` 示例写成支持；本次不改实现，待后续修正文档或实现。
+- 模型启用语义：标准行 `enabled` > `model_enabled` > 旧行含 gpus/workers 才启用，否则未配置不自动启用（`CLAUDE.md` 旧描述已过时）。
+- 尚未部署：生产仍为 0.39.82；部署待 70 OCR 心跳恢复（对方正在 70 部署 PADDLEOCR/MinerU 并保持该两域启用，用户指示不改其配置）与维护窗口。部署将一并带上 70/71 的 `index.html` 更新到 0.39.81+ 版本，以及 70/71 的 `tts_multi/workers/qwen3_tts_proxy_worker.py` 带上 0.39.70 网关回调信任边界改动。
+- 已知待办：Task 10 才切换业务路由并登记/注入受信头；节点纵深（无身份无 Key 只放行只读）未做；外部 MinerU/PADDLEOCR/Agent 未接入；openGauss 新表已在 50 只回滚探针验证，生产首次建表待部署后观察日志；每来源 IP 口径沿用 ASGI client 地址（nginx XFF 信任链已核实）；网关 `main()` `--host` 默认 0.0.0.0 留待任务 10。
