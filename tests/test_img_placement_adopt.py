@@ -6159,6 +6159,15 @@ def test_heartbeat_backend_comfy_hides_unexecutable_groups(monkeypatch):
     zs = [e for e in entries2 if e["model"] == "zimage"]
     assert len(zs) == 1
     assert zs[0]["group_id"] == _group_id("IMG", "zimage", [0, 1])
+    # direct_only 模型（Tela h3t）不受节点默认 backend=comfy 过滤：
+    # 它由 Tela 直连执行，单卡组应正常暴露
+    _configure_model(monkeypatch, "h3t", [0, 1], {"0": 1, "1": 1}, 2,
+                     cards=1)
+    entries3 = imagehub._node_obs_img_models("IMG", sched_targets={})
+    h3ts = [e for e in entries3 if e["model"] == "h3t"]
+    assert len(h3ts) == 2
+    assert {tuple(e["actual_gpus"] or ()) for e in h3ts} == {()}
+    assert len({e["group_id"] for e in h3ts}) == 2
 
 
 def test_image_busy_includes_inst_stopping_cross_domain(monkeypatch):
