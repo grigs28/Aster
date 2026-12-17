@@ -16831,8 +16831,11 @@ _TTS_PLACE_GROUP_HEADER = "x-aster-group-id"
 _TTS_PLACE_GPUS_HEADER = "x-aster-gpus"
 _TTS_PLACE_WORKERS_HEADER = "x-aster-workers"
 _TTS_PLACE_MEM_HEADER = "x-aster-mem-budget-mb"
-_TTS_GROUP_THREADS = {}   # lease_id -> {"renew": Thread, "release": Thread}
-_TTS_GROUP_STOP = {}      # lease_id -> threading.Event（唤醒/终止组后台线程）
+# 以下两项的键是组 entry 自己的 store key（_tts_group_key）：普通组为
+# lease_id，孤儿隔离组为 lease_id:epoch[:N]。释放/完成清理必须按该键弹出，
+# 不得按 lease_id 猜测。
+_TTS_GROUP_THREADS = {}   # store key -> {"renew": Thread, "release": Thread}
+_TTS_GROUP_STOP = {}      # store key -> threading.Event（唤醒/终止组后台线程）
 
 
 def _tts_parse_gpus_header(raw):
@@ -17177,9 +17180,22 @@ def _tts_group_new_entry_locked(lid, ep, exp, meta, specs, users=1,
 
 
 def _tts_group_new_orphan_locked(meta, specs, lid, ep, exp):
-    """为中心已 adopt 成功但本地无法安装的 lease 建可释放隔离 entry。"""
+    """为中心已 adopt 成功但本地无法安装的 lease 建可释放隔离 entry。
+
+    幂等：同 (lease_id, epoch) 的孤儿已存在时直接复用同一 entry，绝不
+    再分配 `:N` 副本；调用方据此重入释放重试不会重复、也不会丢失。
+    该 (lease_id, epoch) 已被非孤儿 entry 占用时返回 None 且不新增任何
+    存储，由调用方失败关闭。
+    """
+    lid = str(lid)
+    ep = int(ep)
+    existing = _tts_group_lookup_locked(lid, ep)
+    if existing is not None:
+        return existing if existing.get("orphan_only") else None
     store_key = None
-    if str(lid) in _TTS_GROUPS:
+    if lid in _TTS_GROUPS:
+        # 同 lease_id 旧账本占着主键：用 lease_id:epoch 隔离；此时已确认
+        # 没有同 (lid, ep) 的 entry，仍冲突只可能是 key 空间碰撞，递增 :N
         base = f"{lid}:{ep}"
         store_key = base
         idx = 1
@@ -17190,6 +17206,20 @@ def _tts_group_new_orphan_locked(meta, specs, lid, ep, exp):
         lid, ep, exp, meta, specs, users=0, accepting=False,
         stopping=True, releasing=True, store_key=store_key,
         orphan_only=True)
+
+
+def _tts_group_orphan_conflict_locked(meta, specs, lid, ep, exp, detail):
+    """本地安装冲突：取/建该 lease 的可释放孤儿并挂到 409 异常上。
+
+    孤儿无法建立（同 (lid, ep) 被非孤儿占用）时失败关闭：抛普通
+    HTTPException 且不新增任何存储；绝不再是 not_admitted。
+    """
+    orphan = _tts_group_new_orphan_locked(meta, specs, lid, ep, exp)
+    if orphan is None:
+        raise HTTPException(503, "TTS 组 lease 已被占用，未新增待释放记录")
+    exc = HTTPException(409, detail)
+    exc.orphan_entry = orphan
+    return exc
 
 
 def _tts_group_stop_event_locked(lid):
@@ -17209,11 +17239,10 @@ def _tts_group_install_adopt_locked(d, meta, specs, pid):
     existing = _TTS_GROUPS.get(lid)
     if existing is not None:
         if int(existing.get("epoch") or 0) != ep:
-            # 旧 epoch 账本保留；为新 epoch 建隔离可释放 entry
-            orphan = _tts_group_new_orphan_locked(meta, specs, lid, ep, exp)
-            exc = HTTPException(409, "同 lease_id epoch 不匹配")
-            exc.orphan_entry = orphan
-            raise exc
+            # 旧 epoch 账本保留；为新 epoch 建隔离可释放 entry（同
+            # (lid, ep) 重复触发时复用既有孤儿，不再分配 :N 副本）
+            raise _tts_group_orphan_conflict_locked(
+                meta, specs, lid, ep, exp, "同 lease_id epoch 不匹配")
         if (not existing.get("accepting", True)
                 or existing.get("stopping") or existing.get("releasing")):
             raise HTTPException(503, "TTS 组已停止新放置")
@@ -17224,10 +17253,8 @@ def _tts_group_install_adopt_locked(d, meta, specs, pid):
         raise HTTPException(503, "TTS 组已停止新放置")
     for other in list(_TTS_GROUPS.values()):
         if other.get("group_id") == meta["group_id"]:
-            orphan = _tts_group_new_orphan_locked(meta, specs, lid, ep, exp)
-            exc = HTTPException(409, "同组已存在其它 active 租约")
-            exc.orphan_entry = orphan
-            raise exc
+            raise _tts_group_orphan_conflict_locked(
+                meta, specs, lid, ep, exp, "同组已存在其它 active 租约")
     return _tts_group_new_entry_locked(
         lid, ep, exp, meta, specs, users=1)
 
@@ -17287,14 +17314,14 @@ def _tts_adopt_placement(request, model=None):
         and d.get("workers") == int(meta["workers"])
         and d.get("mem_budget_mb") == int(meta["mem_budget_mb"]))
     if not (lid_ok and ep_ok and exp_ok and shape_ok):
-        # 中心已返回成功，节点必须保留可释放本地 entry 并安排回收，不能回 not_admitted
+        # 中心已返回成功，节点必须保留可释放本地 entry 并安排回收，不能回 not_admitted。
+        # 同 (lid, ep) 已有孤儿时幂等复用并重入释放重试（不重复、不丢失）；
+        # 被非孤儿占用时 orphan 为 None，不新增任何存储。
         orphan = None
         if lid_ok and ep_ok:
             with _TTS_LEASE_CV:
-                if _tts_group_lookup_locked(lid, ep) is None:
-                    orphan = _tts_group_new_orphan_locked(
-                        meta, specs, lid, ep,
-                        float(exp) if exp_ok else 0.0)
+                orphan = _tts_group_new_orphan_locked(
+                    meta, specs, lid, ep, float(exp) if exp_ok else 0.0)
         if orphan is not None:
             _tts_group_start_release_retry(orphan)
         raise HTTPException(502, "TTS adopt 响应形状不匹配，已保留本地待释放记录")
@@ -17519,16 +17546,19 @@ def _tts_group_start_release_retry(entry=None):
 
 
 def _tts_group_release_retry(lid, ep, key=None):
-    key = key or str(lid)
     with _TTS_LEASE_CV:
-        if key in _TTS_GROUPS:
+        if key is not None and key in _TTS_GROUPS:
             cur = _TTS_GROUPS.get(key)
         else:
+            # 有保护的回退：按 (id, epoch) 精确定位，不碰同 lease 的其它 epoch
             cur = _tts_group_lookup_locked(lid, ep)
         if (cur is None or str(cur.get("id") or "") != str(lid)
                 or int(cur.get("epoch") or 0) != int(ep)):
             # 组已 finish/不存在：绝不重建孤儿 stop event/线程
             return
+        # 清理键贯穿：stop event 必须挂在 entry 自己的 store key 上，
+        # 否则完成清理按该键弹出后会留下残留
+        key = _tts_group_key(cur)
         stop_ev = _TTS_GROUP_STOP.get(key)
         if stop_ev is None:
             stop_ev = _tts_group_stop_event_locked(key)
@@ -17748,13 +17778,31 @@ def _center_release_group_lease(lid, ep):
             raise
 
 
-def _tts_group_finish_release(lid, ep):
+def _tts_group_finish_release(lid, ep, key=None):
+    """整组释放完成后的清理：按该 entry 自己的 store key 弹出三个映射。
+
+    key 给定时只认该 key 且 (id, epoch) 匹配的 entry，不匹配即视为已清理，
+    绝不回退去猜别的 key；key 缺省才按 (id, epoch) 回退，且只清理
+    release_token 匹配、处于 releasing 的 entry——不会弹掉同 lease_id 的
+    其它 epoch，也不触碰同 group_id 的原 active 组。
+    """
+    lid = str(lid)
+    ep = int(ep)
+    token = f"{lid}:{ep}"
     stop_ev = None
     with _TTS_LEASE_CV:
-        cur = _tts_group_lookup_locked(lid, ep)
+        cur = None
+        if key is not None:
+            cand = _TTS_GROUPS.get(key)
+            if (cand is not None and str(cand.get("id") or "") == lid
+                    and int(cand.get("epoch") or 0) == ep):
+                cur = cand
+        else:
+            cur = _tts_group_lookup_locked(lid, ep)
         if cur is None:
             return
-        if cur.get("release_token") != f"{lid}:{int(ep)}":
+        if (cur.get("release_token") != token
+                or not cur.get("releasing")):
             return
         key = _tts_group_key(cur)
         _TTS_GROUPS.pop(key, None)
@@ -17794,7 +17842,8 @@ def _tts_group_release_current(lid, ep, key=None):
         except Exception as e:
             logger.warning(f"TTS 组安全释放未完成: {str(e)[:160]}")
             return False
-        _tts_group_finish_release(lid, int(ep))
+        # 清理键贯穿：完成清理只认刚释放的 entry 自己的 store key
+        _tts_group_finish_release(lid, int(ep), key=key)
         return True
 
 

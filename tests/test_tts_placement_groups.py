@@ -1,5 +1,6 @@
 """0.39.83 Task7：TTS 节点 adopt、多租约组生命周期与模型心跳。"""
 
+import contextlib
 import copy
 import json
 import os
@@ -21,6 +22,10 @@ os.environ.setdefault("IMAGEHUB_SETTINGS", os.path.join(TMP, "settings.json"))
 import app as imagehub  # noqa: E402
 import placement  # noqa: E402
 from starlette.requests import Request  # noqa: E402
+
+# autouse fixture 会把释放重试入口替换成 no-op；Task7b 的用例需要真实
+# 启动重试线程，故在模块导入时（fixture 生效前）保存原始函数。
+_REAL_START_RELEASE_RETRY = imagehub._tts_group_start_release_retry
 
 
 def _request(headers):
@@ -81,6 +86,10 @@ def tts_env(monkeypatch):
     old_groups = copy.deepcopy(imagehub._TTS_GROUPS)
     old_lease = copy.deepcopy(imagehub._TTS_LEASE)
     old_threads = dict(imagehub._TTS_LEASE_THREAD)
+    # Task7b：组后台线程/stop event 按 store key 登记，必须与组账本同隔离，
+    # 否则用例间残留会让“精确键集合”断言失真。
+    old_group_threads = dict(imagehub._TTS_GROUP_THREADS)
+    old_group_stop = dict(imagehub._TTS_GROUP_STOP)
     old_settings = copy.deepcopy(imagehub._settings)
     try:
         old_tts = copy.deepcopy(imagehub._tts)
@@ -91,6 +100,8 @@ def tts_env(monkeypatch):
     imagehub.APP_ROLE = "node"
     with imagehub._TTS_LEASE_CV:
         imagehub._TTS_GROUPS.clear()
+        imagehub._TTS_GROUP_THREADS.clear()
+        imagehub._TTS_GROUP_STOP.clear()
         imagehub._TTS_LEASE.update({
             "id": "", "epoch": 0, "expires": 0.0, "users": 0,
             "acquiring": False, "releasing": False, "release_token": "",
@@ -106,6 +117,10 @@ def tts_env(monkeypatch):
     with imagehub._TTS_LEASE_CV:
         imagehub._TTS_GROUPS.clear()
         imagehub._TTS_GROUPS.update(old_groups)
+        imagehub._TTS_GROUP_THREADS.clear()
+        imagehub._TTS_GROUP_THREADS.update(old_group_threads)
+        imagehub._TTS_GROUP_STOP.clear()
+        imagehub._TTS_GROUP_STOP.update(old_group_stop)
         imagehub._TTS_LEASE.clear()
         imagehub._TTS_LEASE.update(old_lease)
         imagehub._TTS_LEASE_THREAD.clear()
@@ -2111,3 +2126,298 @@ def test_minor_release_retry_does_not_recreate_stop_event_after_finish(
     assert "lease-fin" not in imagehub._TTS_GROUP_STOP
     imagehub._tts_group_release_retry("lease-fin", 1)
     assert "lease-fin" not in imagehub._TTS_GROUP_STOP
+
+
+# ---------------------------------------------------------------------------
+# Task7b（自动安全审查回补）：孤儿记录幂等 + 清理键贯穿
+# ---------------------------------------------------------------------------
+
+def _gated_center(monkeypatch, adopt_resp, gate, releases, gated_epoch=None):
+    """中心 mock：adopt 恒返回 adopt_resp；release 记账后返回。
+
+    gated_epoch 给定时，该 epoch 的 release 阻塞在 gate 上，把“孤儿释放
+    完成前”的窗口固定住，让重复触发确定性落在窗口内。
+    """
+    def center(path, payload, timeout=15):
+        if path.endswith("/adopt"):
+            return copy.deepcopy(adopt_resp)
+        if path.endswith("/release"):
+            if (gated_epoch is not None
+                    and int(payload.get("epoch") or 0) == gated_epoch):
+                assert gate.wait(timeout=10), "release gate 未放行"
+            releases.append(copy.deepcopy(payload))
+            return {"ok": True}
+        if path.endswith("/renew"):
+            return {"ok": True}
+        raise AssertionError(path)
+
+    monkeypatch.setattr(imagehub, "_node_center_creds",
+                        lambda: ("https://center", "agent-token"))
+    monkeypatch.setattr(imagehub, "_center_lease_post", center)
+
+
+def _gateway_ok_json(path, method="GET", timeout=10, payload=None):
+    """整组释放所需的网关应答（cosyvoice3，无本地 worker）。"""
+    if path.startswith("/api/queue"):
+        return {"targets": {"cosyvoice3": {"active": 0, "waiting": 0}},
+                "loading_total": 0}
+    if path == "/health" or path.startswith("/health?"):
+        return {"ok": True, "resident": None, "workers": {"cosyvoice3": 0},
+                "loading_total": 0, "hard_release_budget_s": 120,
+                "hold_state": "held", "hold_generation": 1,
+                "blocked": {"cosyvoice3": True}}
+    if path == "/api/unload":
+        return {"ok": True, "hold": True, "blocked": True,
+                "hold_token": payload["hold_token"], "generation": 1,
+                "skipped": []}
+    if path == "/api/unblock":
+        return {"ok": True}
+    raise AssertionError(path)
+
+
+def _adopt_new_epoch(monkeypatch, model, lease_id, epoch, pid):
+    """再次 adopt（中心返回 lease_id:epoch），返回抛出的 HTTPException。"""
+    with pytest.raises(imagehub.HTTPException) as ei:
+        imagehub._tts_adopt_placement(
+            _request(_placement_headers(
+                model=model, gpus=(0,), workers=1, placement_id=pid,
+                request_id=f"req-{pid}", attempt_id=f"att-{pid}")),
+            model)
+    assert not isinstance(ei.value, imagehub._TTSNotAdmitted)
+    return ei.value
+
+
+def _group_state_keys():
+    with imagehub._TTS_LEASE_CV:
+        return (set(imagehub._TTS_GROUPS), set(imagehub._TTS_GROUP_THREADS),
+                set(imagehub._TTS_GROUP_STOP))
+
+
+@contextlib.contextmanager
+def _joined(gate):
+    """无论断言是否通过都放行闸门，并 join 本用例启动的全部组后台线程，
+    避免失败用例的 daemon 线程泄漏到后续用例。"""
+    try:
+        yield
+    finally:
+        gate.set()
+        with imagehub._TTS_LEASE_CV:
+            pending = [t for d in imagehub._TTS_GROUP_THREADS.values()
+                       for t in d.values()
+                       if isinstance(t, threading.Thread)]
+        for t in pending:
+            t.join(timeout=10)
+
+
+def test_7b_t1_duplicate_orphan_trigger_keeps_single_record_and_cleans_all(
+        monkeypatch):
+    _configure_model(monkeypatch, "cosyvoice3", [0], {"0": 1}, 1)
+    _install_via_adopt(monkeypatch, "cosyvoice3", [0], 1, "lease-t1", 1,
+                       "plc_t1a")
+    gate = threading.Event()
+    releases = []
+    retries = []
+
+    def start_retry(entry=None):
+        retries.append(entry)
+        _REAL_START_RELEASE_RETRY(entry)
+
+    monkeypatch.setattr(imagehub, "_tts_group_start_release_retry", start_retry)
+    _gated_center(monkeypatch, _adopt_response(
+        model="cosyvoice3", gpus=(0,), workers=1, lease_id="lease-t1", epoch=2),
+        gate, releases, gated_epoch=2)
+    with _joined(gate):
+        # 第一次触发：新 epoch 孤儿 + 真实释放重试线程（阻塞在中心 release 闸门）
+        first = _adopt_new_epoch(monkeypatch, "cosyvoice3", "lease-t1", 2,
+                                 "plc_t1b")
+        assert first.status_code == 409
+        with imagehub._TTS_LEASE_CV:
+            release_thread = imagehub._TTS_GROUP_THREADS["lease-t1:2"]["release"]
+        assert release_thread.is_alive()
+
+        # 第二次触发（释放完成前）：必须复用同一孤儿，不得再分配 :N 副本
+        second = _adopt_new_epoch(monkeypatch, "cosyvoice3", "lease-t1", 2,
+                                  "plc_t1c")
+        assert second.status_code == 409
+        assert second.detail == first.detail
+        with imagehub._TTS_LEASE_CV:
+            orphans = [k for k, v in imagehub._TTS_GROUPS.items()
+                       if v.get("id") == "lease-t1" and v.get("epoch") == 2]
+            assert orphans == ["lease-t1:2"]
+            assert (imagehub._TTS_GROUP_THREADS["lease-t1:2"]["release"]
+                    is release_thread)
+        assert len(retries) == 2
+        assert retries[0] is retries[1]
+        assert retries[0].get("_store_key") == "lease-t1:2"
+
+        # 放行释放：两条路径都返回后，该 key 必须从三个映射全部消失
+        gate.set()
+        release_thread.join(timeout=10)
+        assert not release_thread.is_alive()
+        assert releases == [{"lease_id": "lease-t1", "epoch": 2, "domain": "TTS"}]
+        assert _group_state_keys() == ({"lease-t1"}, set(), set())
+
+
+def test_7b_t1_bad_shape_duplicate_trigger_reuses_orphan_and_retries(
+        monkeypatch):
+    """形状不匹配分支同样幂等：重复触发不新增记录，且每次都重入释放
+    重试（已有孤儿时补启，不丢失回收机会）。"""
+    _configure_model(monkeypatch, "qwen3-tts", [0], {"0": 1}, 1)
+    monkeypatch.setattr(imagehub, "TTS_WORKERS", [{"port": 5570, "gpu": 0}])
+    bad = _adopt_response(lease_id="lease-bs", epoch=3)
+    bad["workers"] = 9  # 中心已返回成功但形状不匹配
+    _patch_center_adopt(monkeypatch, bad, [])
+    retries = []
+    monkeypatch.setattr(imagehub, "_tts_group_start_release_retry",
+                        lambda entry=None: retries.append(entry))
+
+    def trigger(pid):
+        with pytest.raises(imagehub.HTTPException) as ei:
+            imagehub._tts_adopt_placement(
+                _request(_placement_headers(
+                    placement_id=pid, request_id=f"req-{pid}",
+                    attempt_id=f"att-{pid}")),
+                "qwen3-tts")
+        assert not isinstance(ei.value, imagehub._TTSNotAdmitted)
+        assert ei.value.status_code == 502
+
+    trigger("plc_bs1")
+    trigger("plc_bs2")
+    with imagehub._TTS_LEASE_CV:
+        assert set(imagehub._TTS_GROUPS) == {"lease-bs"}
+        orphan = imagehub._TTS_GROUPS["lease-bs"]
+        assert orphan["orphan_only"] is True and orphan["epoch"] == 3
+    assert len(retries) == 2
+    assert retries[0] is retries[1] is orphan
+
+
+def test_7b_t2_release_new_epoch_orphan_leaves_old_epoch_entry_intact(
+        monkeypatch):
+    _configure_model(monkeypatch, "cosyvoice3", [0], {"0": 1}, 1)
+    _install_via_adopt(monkeypatch, "cosyvoice3", [0], 1, "lease-t2a", 1,
+                       "plc_t2aa")
+    gate = threading.Event()
+    releases = []
+    _gated_center(monkeypatch, _adopt_response(
+        model="cosyvoice3", gpus=(0,), workers=1, lease_id="lease-t2a", epoch=2),
+        gate, releases, gated_epoch=2)
+    with _joined(gate):
+        exc = _adopt_new_epoch(monkeypatch, "cosyvoice3", "lease-t2a", 2,
+                               "plc_t2ab")
+        assert exc.status_code == 409
+        with imagehub._TTS_LEASE_CV:
+            old_before = copy.deepcopy(imagehub._TTS_GROUPS["lease-t2a"])
+            orphan = imagehub._TTS_GROUPS["lease-t2a:2"]
+        _REAL_START_RELEASE_RETRY(orphan)
+        with imagehub._TTS_LEASE_CV:
+            release_thread = imagehub._TTS_GROUP_THREADS["lease-t2a:2"]["release"]
+
+        # 清理键贯穿：显式 key 与 (lid, ep) 不匹配时不得弹任何 entry；
+        # 旧 epoch 的无 key 回退因 token/releasing 保护也不得被弹
+        imagehub._tts_group_finish_release("lease-t2a", 2, key="lease-t2a")
+        imagehub._tts_group_finish_release("lease-t2a", 1)
+        with imagehub._TTS_LEASE_CV:
+            assert set(imagehub._TTS_GROUPS) == {"lease-t2a", "lease-t2a:2"}
+            assert imagehub._TTS_GROUPS["lease-t2a"] == old_before
+
+        gate.set()
+        release_thread.join(timeout=10)
+        assert not release_thread.is_alive()
+        assert releases == [{"lease_id": "lease-t2a", "epoch": 2,
+                             "domain": "TTS"}]
+        with imagehub._TTS_LEASE_CV:
+            assert set(imagehub._TTS_GROUPS) == {"lease-t2a"}
+            assert imagehub._TTS_GROUPS["lease-t2a"] == old_before
+            old = imagehub._TTS_GROUPS["lease-t2a"]
+            assert old["users"] == 1 and old["active"] == 0
+            assert old["stopping"] is False and old["accepting"] is True
+        assert _group_state_keys() == ({"lease-t2a"}, set(), set())
+
+
+def test_7b_t2_release_same_group_orphan_leaves_active_group_intact(
+        monkeypatch):
+    _configure_model(monkeypatch, "qwen3-tts", [0], {"0": 1}, 1)
+    monkeypatch.setattr(imagehub, "TTS_WORKERS", [{"port": 5570, "gpu": 0}])
+    _install_via_adopt(monkeypatch, "qwen3-tts", [0], 1, "lease-old-t2b", 1,
+                       "plc_t2ba")
+    gate = threading.Event()
+    releases = []
+    _gated_center(monkeypatch, _adopt_response(
+        model="qwen3-tts", gpus=(0,), workers=1, lease_id="lease-new-t2b",
+        epoch=3), gate, releases, gated_epoch=3)
+    with _joined(gate):
+        exc = _adopt_new_epoch(monkeypatch, "qwen3-tts", "lease-new-t2b", 3,
+                               "plc_t2bb")
+        assert exc.status_code == 409
+        with imagehub._TTS_LEASE_CV:
+            old_before = copy.deepcopy(imagehub._TTS_GROUPS["lease-old-t2b"])
+            orphan = imagehub._TTS_GROUPS["lease-new-t2b"]
+            assert orphan["orphan_only"] is True
+        _REAL_START_RELEASE_RETRY(orphan)
+        with imagehub._TTS_LEASE_CV:
+            release_thread = imagehub._TTS_GROUP_THREADS[
+                "lease-new-t2b"]["release"]
+        # 显式传成同组原 active 组的 key：不得弹掉它
+        imagehub._tts_group_finish_release("lease-new-t2b", 3,
+                                           key="lease-old-t2b")
+        with imagehub._TTS_LEASE_CV:
+            assert imagehub._TTS_GROUPS["lease-old-t2b"] == old_before
+
+        gate.set()
+        release_thread.join(timeout=10)
+        assert not release_thread.is_alive()
+        assert releases == [{"lease_id": "lease-new-t2b", "epoch": 3,
+                             "domain": "TTS"}]
+        with imagehub._TTS_LEASE_CV:
+            assert set(imagehub._TTS_GROUPS) == {"lease-old-t2b"}
+            assert imagehub._TTS_GROUPS["lease-old-t2b"] == old_before
+            old = imagehub._TTS_GROUPS["lease-old-t2b"]
+            assert old["users"] == 1 and old["active"] == 0
+            assert old["stopping"] is False and old["accepting"] is True
+        assert _group_state_keys() == ({"lease-old-t2b"}, set(), set())
+
+
+def test_7b_t3_legacy_keyless_retry_leaves_no_residual_keys(monkeypatch):
+    """旧式无 key 的重试入口：孤儿 store key 与 lease_id 不同、且 lease_id
+    主键已被旧 epoch 完成清理弹掉时，stop event/线程必须挂在孤儿自己的
+    store key 上；释放后三个映射不得残留任何键。"""
+    _configure_model(monkeypatch, "cosyvoice3", [0], {"0": 1}, 1)
+    _install_via_adopt(monkeypatch, "cosyvoice3", [0], 1, "lease-t3", 1,
+                       "plc_t3a")
+    gate = threading.Event()
+    releases = []
+    _gated_center(monkeypatch, _adopt_response(
+        model="cosyvoice3", gpus=(0,), workers=1, lease_id="lease-t3", epoch=2),
+        gate, releases, gated_epoch=2)
+    t = threading.Thread(target=imagehub._tts_group_release_retry,
+                         args=("lease-t3", 2), daemon=True)
+    try:
+        assert _adopt_new_epoch(monkeypatch, "cosyvoice3", "lease-t3", 2,
+                                "plc_t3b").status_code == 409
+        assert _group_state_keys() == ({"lease-t3", "lease-t3:2"}, set(), set())
+
+        # 旧 epoch 组真实整组释放完成：主键 lease-t3 被弹掉，只剩孤儿
+        # lease-t3:2（fixture 的重试入口是 no-op，孤儿尚无后台线程）
+        monkeypatch.setattr(imagehub, "_tts_gateway_json", _gateway_ok_json)
+        monkeypatch.setattr(imagehub, "_tts_gpu_release_verified",
+                            lambda _e: True)
+        with imagehub._TTS_LEASE_CV:
+            imagehub._TTS_GROUPS["lease-t3"].update(
+                users=0, stopping=True, accepting=False, releasing=True,
+                release_token="lease-t3:1")
+        assert imagehub._tts_group_release_current("lease-t3", 1) is True
+        assert _group_state_keys() == ({"lease-t3:2"}, set(), set())
+
+        # 无 key 回退：不得把 stop event 建在 lease_id 上
+        t.start()
+        gate.set()
+        t.join(timeout=10)
+        assert not t.is_alive()
+        assert releases == [
+            {"lease_id": "lease-t3", "epoch": 1, "domain": "TTS"},
+            {"lease_id": "lease-t3", "epoch": 2, "domain": "TTS"}]
+        assert _group_state_keys() == (set(), set(), set())
+    finally:
+        gate.set()
+        if t.ident is not None:
+            t.join(timeout=10)
