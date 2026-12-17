@@ -82,6 +82,9 @@ class _Upstream:
         self.responses[(method, path_prefix)] = (status, body, ctype,
                                                  ctype_json)
 
+    def open(self, req, timeout=None):
+        return self(req, timeout)
+
     def __call__(self, req, timeout=None):
         method = req.get_method()
         url = req.full_url
@@ -660,6 +663,7 @@ def _center_env(monkeypatch, tokens=None, servers=None):
                         lambda: dict(tokens or {}))
     monkeypatch.setitem(imagehub._settings, "servers", servers or [])
     up = _Upstream()
+    monkeypatch.setattr(imagehub, "_AGENT_OPENER", up)
     monkeypatch.setattr(imagehub.urllib.request, "urlopen", up)
     return up
 
@@ -697,7 +701,8 @@ def test_center_content_proxies_origin_server_with_owner_check(monkeypatch):
     # 原节点不可达 → 502
     def boom(*_a, **_k):
         raise OSError("refused")
-    monkeypatch.setattr(imagehub.urllib.request, "urlopen", boom)
+    monkeypatch.setattr(imagehub, "_AGENT_OPENER",
+                        mock.Mock(open=boom))
     assert c.get(f"/api/objects/{obj['object_id']}/content",
                  headers={"Authorization": "Bearer k-u1"}).status_code == 502
 
@@ -950,3 +955,154 @@ def test_video_handoff_exception_before_the_try_does_not_leak_lease(monkeypatch)
     with imagehub._VIDEO_JOBS_LOCK:
         assert imagehub._VIDEO_JOBS == {}
     assert imagehub._img_placement_current() is None
+
+
+# ---------------------------------------------------------------------------
+# 推送后安全审查修复：no-redirect opener 与私有缓存头
+# ---------------------------------------------------------------------------
+
+class _TrackBody:
+    def __init__(self):
+        self.reads = 0
+
+    def read(self, *_a):
+        self.reads += 1
+        return b"redirect-body"
+
+    def close(self):
+        return None
+
+
+def test_center_object_origin_refuses_redirect_for_content_and_delete(monkeypatch):
+    """3xx（HTTPError）不得跟随：GET/POST 回源均 502，令牌不转发到 Location。"""
+    up = _center_env(
+        monkeypatch, tokens={"srv-b": "tok-b"},
+        servers=[{"id": "srv-b", "address": "10.0.0.2", "agent_port": 5578,
+                  "enabled": True}])
+    reqs = []
+    body = _TrackBody()
+
+    class RedirectOpener:
+        def open(self, req, timeout=None):
+            reqs.append((req.get_method(), req.full_url,
+                         dict(req.header_items())))
+            raise urllib.error.HTTPError(
+                req.full_url, 302, "Found",
+                {"Location": "http://evil.invalid/steal"}, body)
+
+    monkeypatch.setattr(imagehub, "_AGENT_OPENER", RedirectOpener())
+    obj = _register_object("srv-b", "IMG", "image", "hub_redir.png",
+                           _owner("k-u1"))
+    c = TestClient(imagehub.app)
+    r = c.get(f"/api/objects/{obj['object_id']}/content",
+              headers={"Authorization": "Bearer k-u1"})
+    assert r.status_code == 502
+    r = c.delete(f"/api/objects/{obj['object_id']}",
+                 headers={"Authorization": "Bearer k-u1"})
+    assert r.status_code == 502
+    assert len(reqs) == 2
+    methods = [m for m, _u, _h in reqs]
+    assert methods == ["GET", "POST"]
+    for _m, url, headers in reqs:
+        assert url.startswith(
+            "http://10.0.0.2:5578/agent/proxy/5569/api/internal/objects/")
+        assert headers.get("X-agent-token") == "tok-b"
+        assert "evil.invalid" not in url
+    assert body.reads == 0                    # 3xx 不读出响应体
+    assert up.requests == []                  # 其它地址未收到任何请求
+    # 删除失败保留中心索引
+    assert c.get(f"/api/objects/{obj['object_id']}",
+                 headers={"Authorization": "Bearer k-u1"}).status_code == 200
+
+
+def test_center_object_origin_3xx_response_status_is_502_without_reading(
+        monkeypatch):
+    """假 opener 直接返回 3xx 响应（未抛 HTTPError）同样按 502 且不读体。"""
+    up = _center_env(
+        monkeypatch, tokens={"srv-b": "tok-b"},
+        servers=[{"id": "srv-b", "address": "10.0.0.2", "agent_port": 5578,
+                  "enabled": True}])
+    reqs = []
+
+    class Resp:
+        status = 302
+        headers = {"Location": "http://evil.invalid/steal",
+                   "Content-Type": "text/html"}
+        closed = False
+
+        def read(self, *_a):
+            raise AssertionError("must not read 3xx response body")
+
+        def close(self):
+            self.closed = True
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            self.closed = True
+            return False
+
+    resp = Resp()
+
+    class Opener:
+        def open(self, req, timeout=None):
+            reqs.append((req.get_method(), req.full_url,
+                         dict(req.header_items())))
+            return resp
+
+    monkeypatch.setattr(imagehub, "_AGENT_OPENER", Opener())
+    obj = _register_object("srv-b", "IMG", "image", "hub_redir2.png",
+                           _owner("k-u1"))
+    c = TestClient(imagehub.app)
+    assert c.get(f"/api/objects/{obj['object_id']}/content",
+                 headers={"Authorization": "Bearer k-u1"}).status_code == 502
+    assert c.delete(f"/api/objects/{obj['object_id']}",
+                    headers={"Authorization": "Bearer k-u1"}).status_code == 502
+    assert [m for m, _u, _h in reqs] == ["GET", "POST"]
+    for _m, url, headers in reqs:
+        assert "evil.invalid" not in url
+        assert headers.get("X-agent-token") == "tok-b"
+    assert resp.closed is True
+    assert up.requests == []
+
+
+def test_center_object_delete_origin_409_conflict_keeps_index(monkeypatch):
+    up = _center_env(
+        monkeypatch, tokens={"srv-b": "tok-b"},
+        servers=[{"id": "srv-b", "address": "10.0.0.2", "enabled": True}])
+    obj = _register_object("srv-b", "VID", "task", "running1", _owner("k-u1"))
+    up.set("POST", "/agent/proxy/5569/api/internal/objects/delete", 409,
+           body=b'{"detail":"busy"}', ctype_json=True)
+    c = TestClient(imagehub.app)
+    r = c.delete(f"/api/objects/{obj['object_id']}",
+                 headers={"Authorization": "Bearer k-u1"})
+    assert r.status_code == 409
+    assert c.get(f"/api/objects/{obj['object_id']}",
+                 headers={"Authorization": "Bearer k-u1"}).status_code == 200
+
+
+def test_internal_object_content_cache_control_private_no_store(monkeypatch):
+    """内部对象接口图片/缩略图响应不得使用 public 缓存头。"""
+    _jid, img = _seed_local_objects(monkeypatch)
+    c = _node_client(monkeypatch)
+    h = {"X-Node-Token": "node-token"}
+    for path in (f"/api/internal/objects/IMG/image/{img}",
+                 f"/api/internal/objects/IMG/thumbnail/{img}?w=64"):
+        r = c.get(path, headers=h)
+        assert r.status_code == 200, (path, r.text)
+        cc = r.headers.get("cache-control", "").lower()
+        assert "private" in cc and "no-store" in cc, (path, cc)
+        assert "public" not in cc
+    # 中心本机对象内容响应同样使用 private, no-store
+    up = _center_env(monkeypatch, tokens={},
+                     servers=[{"id": "local", "address": "127.0.0.1",
+                               "enabled": True}])
+    obj = _register_object("local", "IMG", "image", img, _owner("k-u1"))
+    r = TestClient(imagehub.app).get(
+        f"/api/objects/{obj['object_id']}/content",
+        headers={"Authorization": "Bearer k-u1"})
+    assert r.status_code == 200
+    cc = r.headers.get("cache-control", "").lower()
+    assert "private" in cc and "no-store" in cc
+    assert up.requests == []

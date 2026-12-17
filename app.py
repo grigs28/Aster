@@ -12521,7 +12521,7 @@ def api_internal_object_content(domain: str, kind: str, local_id: str,
             path = _find_source(local_id)
             if not path:
                 raise HTTPException(404, "not found")
-            return FileResponse(path)
+            return FileResponse(path, headers={"Cache-Control": "private, no-store"})
         if kind == "thumbnail":
             try:
                 out = _ensure_thumb(local_id, w)
@@ -12530,7 +12530,7 @@ def api_internal_object_content(domain: str, kind: str, local_id: str,
             if not out:
                 raise HTTPException(404, "not found")
             return FileResponse(out, media_type="image/jpeg",
-                                headers={"Cache-Control": "public, max-age=86400"})
+                                headers={"Cache-Control": "private, no-store"})
         if kind == "job":
             return api_job(local_id)
     elif dom == "VID":
@@ -12543,7 +12543,8 @@ def api_internal_object_content(domain: str, kind: str, local_id: str,
             path = os.path.join(VIDEO_DIR, base)
             if not os.path.isfile(path):
                 raise HTTPException(404, "视频不存在")
-            return FileResponse(path, media_type="video/mp4")
+            return FileResponse(path, media_type="video/mp4",
+                                headers={"Cache-Control": "private, no-store"})
     raise HTTPException(404, "对象不存在")
 
 
@@ -12586,7 +12587,7 @@ def _center_object_content(obj, w=None):
                 path = _find_source(local_id)
                 if not path:
                     raise HTTPException(404, "not found")
-                return FileResponse(path)
+                return FileResponse(path, headers={"Cache-Control": "private, no-store"})
             if kind == "thumbnail":
                 try:
                     out = _ensure_thumb(local_id, w or 160)
@@ -12595,7 +12596,7 @@ def _center_object_content(obj, w=None):
                 if not out:
                     raise HTTPException(404, "not found")
                 return FileResponse(out, media_type="image/jpeg",
-                                    headers={"Cache-Control": "public, max-age=86400"})
+                                    headers={"Cache-Control": "private, no-store"})
             if kind == "job":
                 return api_job(local_id)
         elif dom == "VID":
@@ -12608,7 +12609,8 @@ def _center_object_content(obj, w=None):
                 path = os.path.join(VIDEO_DIR, base)
                 if not os.path.isfile(path):
                     raise HTTPException(404, "视频不存在")
-                return FileResponse(path, media_type="video/mp4")
+                return FileResponse(path, media_type="video/mp4",
+                                    headers={"Cache-Control": "private, no-store"})
         raise HTTPException(404, "对象不存在")
     base, tok = _center_object_origin_request(sid)
     url = (base + "/agent/proxy/5569/api/internal/objects/"
@@ -12618,21 +12620,26 @@ def _center_object_content(obj, w=None):
     req = urllib.request.Request(url, headers={"X-Agent-Token": tok},
                                  method="GET")
     try:
-        r = urllib.request.urlopen(req, timeout=60)
+        r = _AGENT_OPENER.open(req, timeout=60)
     except urllib.error.HTTPError as e:
+        if 300 <= e.code < 400:
+            # 禁止跟随重定向：不读出响应体、不向 Location 转发节点令牌
+            raise HTTPException(502, f"原节点内容接口 HTTP {e.code}")
         try:
             e.read(1024)
         except Exception:
             pass
         raise HTTPException(404 if e.code == 404 else 502,
                             f"原节点内容接口 HTTP {e.code}")
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(502, f"原节点不可达: {str(e)[:120]}")
     try:
         _status = int(getattr(r, "status", 200) or 200)
         if _status == 404:
             raise HTTPException(404, "原节点对象不存在")
-        if _status >= 400 or _status < 200:
+        if _status >= 300 or _status < 200:
             raise HTTPException(502, f"原节点内容接口 HTTP {_status}")
         _cl = None
         try:
@@ -12721,16 +12728,19 @@ def _center_object_delete_origin(obj):
         url, data=body, method="POST",
         headers={"X-Agent-Token": tok, "Content-Type": "application/json"})
     try:
-        with urllib.request.urlopen(req, timeout=30) as r:
+        with _AGENT_OPENER.open(req, timeout=30) as r:
             _status = int(getattr(r, "status", 200) or 200)
             if _status == 404:
                 return
             if _status == 409:
                 raise HTTPException(409, "原节点对象正在使用，不能删除")
-            if _status >= 400 or _status < 200:
+            if _status >= 300 or _status < 200:
                 raise HTTPException(502, f"原节点删除失败 HTTP {_status}")
             r.read(64 * 1024)
     except urllib.error.HTTPError as e:
+        if 300 <= e.code < 400:
+            # 禁止跟随重定向：不读出响应体、不向 Location 转发节点令牌
+            raise HTTPException(502, f"原节点删除失败 HTTP {e.code}")
         try:
             e.read(1024)
         except Exception:
