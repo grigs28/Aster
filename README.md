@@ -3,15 +3,15 @@
 > Aster：中心调度 + 多机 Agent + IMG/VID/TTS/ASR/OCR/PADDLEOCR 各域的统一内容平台（原 ImageHub）；域数量不固定。
 > 支持两条执行后端：**直连 diffusers 服务**（推荐）或 **ComfyUI**；ImageHub 负责后端切换、模型驻留调度、并发排队、历史记录与鉴权。
 
-![version](https://img.shields.io/badge/version-0.39.85-blue)
+![version](https://img.shields.io/badge/version-0.39.87-blue)
 
-> 2026-12-17：**0.39.87（Task 9b ASR 按卡分组运行，含 0.39.86 任务 10 与 Task 11 final fix）已实现、审查通过并推送（代码 HEAD `3c7e1ea`，文档提交另行，待部署）**：0.39.86 与 0.39.87 均未部署；生产仍为 0.39.85（`c97a000`，任务 1–9），业务路由仍静态 `domain_targets`。终审：文档终审 Approved、节点侧终核 Approved、中心侧复核 Approved（无 Critical/Important）（三侧终审均通过）；最终代码 HEAD `3c7e1ea`，文档提交 `eb15990` 及本次终审收尾文档提交；最终完整 pytest 10 failed / 1752 passed / 598 subtests（既有基线 10：library_perf 2、tts_bff 2、tts_history 6），矩阵 248 行（BFF 205）通过；openGauss 只回滚探针通过零残留。上线前置：中心 ASR 配置（70 每卡 workers，如需 3 卡给 71 配 ASR 模型行——71 ASR 模型表现为空）；`asr-multi` 与 imagehub/tts 同步维护窗口升级（网关端口按 `(model,gpu)` 固定块变化）；OCR/PA 中心命名空间在外部 MinerU/PADDLEOCR/Agent 交付前返回明确 503，不宣称多机上线。详见 `docs/superpowers/plans/2026-12-17-multi-server-placement.md` 与 `docs/ASR多卡按组运行与租约容量规则-2026-12-17.md`。
+> 2026-12-17：**0.39.87 已部署 50/71/70（2026-12-17 21:30；Task 9b ASR 按卡分组运行，含 0.39.86 任务 10、Task 11 final fix、VID 禁用行修复与 `f3b079c` 域禁用校验；代码 HEAD `f3b079c`）**：0.39.86 未单独部署、随 0.39.87 上线；任务 10 业务路由已上线（受管域按模型级候选/中心放置）；三侧终审 Approved。最终完整 pytest（`f3b079c`）10 failed / 1754 passed / 598 subtests（既有基线 10：library_perf 2、tts_bff 2、tts_history 6；`tests/test_cluster_config_ocr_ui.py` 31 passed），矩阵 248 行（BFF 205）通过；openGauss 只回滚探针通过零残留。部署后 70+71 ASR 3 卡候选就绪（70 GPU0/1 共 10 组 + 71 GPU0 5 组全部 `available=true`）、70+71 TTS 各 12 模型 `available=true`；OCR/PADDLEOCR 外部 MinerU/PADDLEOCR/Agent 未接入，新命名空间按设计返回 503，不宣称 OCR/PA 多机上线。详见 `docs/superpowers/plans/2026-12-17-multi-server-placement.md` 与 `docs/ASR多卡按组运行与租约容量规则-2026-12-17.md`。
 >
 > 模型启用语义（0.39.83 起）：标准行 `enabled` > `model_enabled` > 旧行含 gpus/workers 才启用，否则未配置不自动启用（`CLAUDE.md` 旧描述已过时）。
 
 > 2026-12-16：0.39.82 独立单卡/多卡租约组已部署 50/70/71。同域允许多个不可变组：单卡逐组申请/释放，多卡仅同机整组原子申请/释放，不再自动扩容或部分退租；现有客户端缺省使用 `default` 组。详见 `docs/superpowers/specs/2026-12-16-independent-lease-groups-design.md`。
 >
-> 2026-12-17：**0.39.87 多服务器模型级放置：任务 1–10、Task 9b 与 Task 11 final fix 与 VID 禁用行修复已实现审查通过并推送（代码 HEAD `3c7e1ea`），其中任务 1–9 已上线（0.39.84 `44edba4` 上线任务 1–8，0.39.85 `c97a000` 上线任务 9）；0.39.86/0.39.87 待部署**。目标为删除 `domain_targets` 现行机制与受管域固定节点/`DOMAIN_URL` 回退；同域多机按 `(server_id, domain, model)` 自动候选与动态分流，中心等待、预分配不可变租约组并由节点 adopt；OCR/PADDLEOCR 纳入中心命名空间 `/ocr/mineru/*`、`/paddleocr/*` 与统一对象/权限。0.39.82 不可变租约组规则继续有效。详见 `docs/superpowers/specs/2026-12-17-multi-server-placement-design.md`、外部契约 `docs/OCR-PADDLEOCR中心多机接入改造要求-2026-12-17.md` 与机器路由契约 `docs/contracts/ocr-paddleocr-routes.json`。生产 0.39.85 业务路由仍是旧静态路由/直连现状；0.39.86/0.39.87 部署前不得宣称多机放置或 OCR/PA 中心入口已上线。
+> 2026-12-17：**0.39.87 多服务器模型级放置：任务 1–10、Task 9b、Task 11 final fix、VID 禁用行修复与 `f3b079c` 域禁用校验已随 0.39.87 部署 50/71/70（2026-12-17 21:30；代码 HEAD `f3b079c`）；0.39.84 `44edba4` 上线任务 1–8，0.39.85 `c97a000` 上线任务 9，0.39.86 任务 10 含于 0.39.87**。目标为删除 `domain_targets` 现行机制与受管域固定节点/`DOMAIN_URL` 回退；同域多机按 `(server_id, domain, model)` 自动候选与动态分流，中心等待、预分配不可变租约组并由节点 adopt；OCR/PADDLEOCR 纳入中心命名空间 `/ocr/mineru/*`、`/paddleocr/*` 与统一对象/权限。0.39.82 不可变租约组规则继续有效。详见 `docs/superpowers/specs/2026-12-17-multi-server-placement-design.md`、外部契约 `docs/OCR-PADDLEOCR中心多机接入改造要求-2026-12-17.md` 与机器路由契约 `docs/contracts/ocr-paddleocr-routes.json`。0.39.87 已部署任务 10 路由（受管域按模型级候选/中心放置；旧 `domain_targets` 静态路由退出）；OCR/PADDLEOCR 外部未接入，新命名空间返回明确 503，不宣称 OCR/PA 多机上线。
 
 ## 访问入口（2026-12-11 起）
 
@@ -23,7 +23,7 @@
 
 > 50 只做 Web 入口，不跑生成服务；产出留在执行节点输出目录（例如 70 的 `/opt/vLLM/imagehub/output`）。
 > 调度关系图与术语基准见 `docs/调度模型总览-2026-12-11.md`。
-> 任务路径（0.39.83 起目标；任务 1–9 已随 0.39.85 上线，0.39.86/0.39.87 已实现待部署，生产业务路由仍静态 `domain_targets`）：客户端 → 中心（50）→ 按有效模型配置与动态候选选择 `(server_id, domain, model)` → 经 Agent 单端口转发到节点域 API / 网关；无候选时中心有界等待；中心不直调模型服务端口。
+> 任务路径（0.39.87 已部署：任务 1–10 + Task 9b + final fix；受管域按模型级候选/中心放置，旧静态路由已退出）：客户端 → 中心（50）→ 按有效模型配置与动态候选选择 `(server_id, domain, model)` → 经 Agent 单端口转发到节点域 API / 网关；无候选时中心有界等待；中心不直调模型服务端口。
 > **历史状态（0.39.82 及之前，0.39.83 删除）**：`domain_targets` 静态单目标 + 受管域 `DOMAIN_URL` 回退（当时 TTS→71，其余→70）；迁移期文档保留该描述仅作历史说明。
 > “70 只有 Agent”= 该节点无中心/BFF/Web，保留 Agent + 域服务 + 模型服务（部署形态说明，不是固定路由目标）。
 > 50 上 80 为投标系统专用、443 预留，ImageHub 用 8443。
@@ -31,17 +31,17 @@
 > 装过 TProxy 根 CA 的机器（`tools` 客户端/系统信任库）访问时不再报证书错误，其它机器需导入 `tproxy-ca.crt`。
 > 70 的证书 SAN 只有 `192.168.0.70/127.0.0.1`，不能直接用于 50。
 
-### 0.39.86/0.39.87 维护窗口部署前置（2026-12-17，待部署）
+### 0.39.87 维护窗口部署记录（2026-12-17 21:28–21:31，已部署 50/71/70）
 
-> 相对生产 0.39.85（`c97a000`）的变更文件：`app.py`、`asr_multi/gateway.py`、`pgdb.py`、`placement.py`、`placement_runtime.py`、`tts_multi/gateway.py`、`tools/migrate_sqlite_pg.py`。逐文件→主机：中心 50 `/opt/Aster` 放 `app.py`、`index.html`、`pgdb.py`、`placement.py`、`placement_runtime.py`、`cluster_objects.py`、`forward_spool.py`；节点 70/71 `/opt/vLLM/imagehub` 放上述 7 个文件 + `tts_multi/gateway.py` + `tts_multi/workers/qwen3_tts_proxy_worker.py`；`asr_multi/gateway.py` 仅 70（71 不运行 asr-multi，不复制 asr_multi）；`tools/migrate_sqlite_pg.py` 仅迁移/运维侧；50 不运行 asr-multi/tts-multi。逐机 `sha256sum` 核对后重启。
+> 前置配置：用户在中心将 71 `managed` 勾选并保存（中心 rev14，21:25:35 节点 71 应用 epoch `ea794498d144` rev14）：71 ASR `managed=true`，5 模型 `enabled=true, gpus:[0]`、`workers_map {"0":2/8/8/8/3}`、`cards:1`、fallback paraformer-zh；71 TTS `managed=true`，12 模型 `gpus:[0]`、`tts_gpu_workers {"0":1}`、fallback moss-vg；71 IMG `managed=true`，6 模型（qwen `enabled=false`；zimage/h3/h3t `cards=1`；moss/edit 仍 `cards=2` 且仅 `gpus[0]`，已知不会成为 0.39.87 组候选，部署未改动，需用户另决定是否改 `cards=1`）；71 VID `enabled=false` 未改；OCR/PADDLEOCR `enabled=true` 有中心模型表。71 `asr-multi`：21:28 复制 70 的 `/etc/systemd/system/asr-multi.service` 到 71，`daemon-reload` + `enable --now asr-multi`，active/enabled、监听 `127.0.0.1:5577`，21:30 随 0.39.87 重启；71 现运行 asr-multi，部署包含 `asr_multi/gateway.py`。
 >
-> 重启服务：50 `imagehub-center`；71 `imagehub` + `tts-multi`；70 `imagehub` + `tts-multi` + `asr-multi`。`asr-multi` 端口按 `(model,gpu)` 固定 `per_card_max` 块分配，注意 qwen GPU1（5754/5755）、paraformer GPU1（5776）等端口变化，与 imagehub/tts 同步窗口升级。
+> 窗口流程：`deploy_idle_gate.py engage --no-ocr-block`（21:29 左右）→ verify 连续三次空闲 → 50→71→70 install/restart/verify → 部署后 verify 连续三次空闲 → release 恢复 drain 并删除状态文件（目录 `/tmp/aster-win-03987.6zmSfX`）。
 >
-> 回滚备份：部署前备份 50/71/70 旧文件（建议后缀 `.bak-20261217-0.39.85-before-<部署提交短哈希>`），回滚时恢复备份并重启同组服务。
+> 文件与备份：50 `/opt/Aster` 落位 `app.py`、`index.html`、`pgdb.py`、`placement.py`、`placement_runtime.py`、`cluster_objects.py`（`forward_spool.py` 已一致跳过），py_compile/新模块导入通过，`/api/version=0.39.87`、`/api/models` 200。71 `/opt/vLLM/imagehub`：上述 7 + `tts_multi/gateway.py` 落位 + `tts_multi/workers/qwen3_tts_proxy_worker.py` 跳过 + `asr_multi/gateway.py` 落位，10 文件哈希一致，imagehub/tts-multi/asr-multi 全部 active、版本 0.39.87。70 同 71（10 文件哈希一致、三服务 active、版本 0.39.87）。备份后缀 `.bak-20261217-0.39.85-before-f3b079c`（50：6 个文件；71/70：8 个文件，含 `asr_multi/gateway.py` 与 `tts_multi/gateway.py`）。
 >
-> 数据库迁移：`pgdb.py` 新增 `jobs.owner`、`tts_audio.owner/server_id` 列及 `idx_tts_audio_server_owner`；`app.py` 新增 `cluster_object_grants`、`cluster_legacy_grants` 表及索引（另有既有 `asr_results.server_id`、`cluster_objects`、`cluster_lease_shapes`、`cluster_placement_attempts`）。部署前在 openGauss 用只回滚探针验证 DDL 幂等、零残留；部署后核对列/表与旧无 owner 数据仅管理员可见。
+> 日志与验收：tts-multi/asr-multi 无 Traceback；71/70 imagehub 仅既有 `ss` 不存在绑定自检警告 traceback；50 imagehub 启动有“旧 IMG 历史回填失败（保留旧数据，稍后重试）: 多个 IMG 节点且未指定 server_id，拒绝猜测旧历史归属”的既有多 IMG 保护警告（非致命）。三机 `/api/version=0.39.87`；心跳新鲜（约 3–5s）：70 ASR 5 模型 × GPU0/1 共 10 个单卡组全部 `available=true`，71 ASR 5 模型 GPU0 单卡组全部 `available=true`，70+71 TTS 各 12 模型全部 `available=true`（ASR 3 卡候选就绪：71 GPU0 + 70 GPU0/1）。openGauss 只读核对：`cluster_lease_shapes`、`cluster_object_grants`、`cluster_objects`、`cluster_placement_attempts` 存在；`tts_audio.owner`、`tts_audio.server_id`、`jobs.owner`、`asr_results.server_id` 列与 `idx_tts_audio_server_owner` 索引存在；`cluster_legacy_grants` 为懒创建（首次 IMG legacy grant 签发时建表，当前未建，属设计行为）。
 >
-> 窗口流程：`deploy_idle_gate.py engage --no-ocr-block`（drain 两节点）→ 连续 3 次空闲 → 按 50→71→70 部署重启 → 只读验收（`/api/version`、`/api/models`、哈希、心跳、`/health`、日志）→ `verify` 三次空闲 → `release`。上线前置另需中心 ASR 配置（70 每卡 workers；如需 3 卡给 71 配 ASR 模型行）；OCR/PA 外部未交付前新命名空间返回明确 503。
+> 边界：未动 23/34/GPU2/3/managed_gpus；未改 `agent.py`；OCR/PADDLEOCR 外部 MinerU/PADDLEOCR/Agent 未接入，新命名空间返回明确 503，不宣称 OCR/PA 多机上线。
 
 ## 鉴权（外部调用必须带 Key）
 
@@ -347,7 +347,7 @@ VoxCPM2 LoRA：`/api/lora` 列表/上传/删除，`/api/speak` 传 `adapter_id`�
 | `granite-speech-4.1-2b` | Granite Speech 4.1 2B | 约 4.7G | RTF 0.095（25s 样例） | 英语/翻译 |
 
 - 设置页新增「ASR 运行」分组，语义与 TTS 一致：worker 数＝每卡 worker 数，并发＝勾选卡数 × worker；
-- **0.39.87 起（待部署；当前生产 0.39.85 仍为旧行为）**：ASR 组按 GPU 冲突准入——同卡互斥，异卡不同 ASR 模型可并行；跨域（图像/TTS）按目标 GPU 冲突只让路/停止冲突的 ASR 组，不冲突组继续运行；详见 `docs/ASR多卡按组运行与租约容量规则-2026-12-17.md`。**历史（0.39.85 及之前）**：ASR / TTS / IMG 三类互斥、ASR 同类一次只驻留一个模型；模型级 legacy 行为仅在无组上下文时保持。
+- **0.39.87 起（已部署）**：ASR 组按 GPU 冲突准入——同卡互斥，异卡不同 ASR 模型可并行；跨域（图像/TTS）按目标 GPU 冲突只让路/停止冲突的 ASR 组，不冲突组继续运行；详见 `docs/ASR多卡按组运行与租约容量规则-2026-12-17.md`。**历史（0.39.85 及之前）**：ASR / TTS / IMG 三类互斥、ASR 同类一次只驻留一个模型；模型级 legacy 行为仅在无组上下文时保持。
 - ASR 空闲超过 `asr_idle_ttl_s`（默认 300 秒）自动卸载，给其它类让路；0=常驻；
 - 兜底默认 `paraformer-zh`（220M，最小）；请求模型不可用时自动切换，响应带 `fallback_from`；
 - 单卡 worker 上限：Qwen3 4、Paraformer 16、SenseVoice 16、Whisper 10、Granite 4（实测值见接入文档）；
@@ -743,7 +743,7 @@ curl -H "X-Api-Key: ih-..." -X POST http://<IP>:5576/api/speak \
 | `POST /api/cluster/heartbeat` · `POST /api/cluster/lease/heartbeat` | 域心跳：旧管理端（管理员鉴权，body `server_id`）与节点专用端（`X-Agent-Token` → sid，忽略 body sid）；P0a Task 2（0.39.61）+ Task 3 节点被动生产者（0.39.62 含 fix round 2，5s 目标节拍+单轮有界，仅可靠生产 IMG/VID，TTS 缺测留 P0b，已push远端 feat/gpu-pool-p0-observability，未部署生产）；P0b Task 1（0.39.64，ASR 仅只读观测覆盖：ASR 网关 `GET /api/queue` + 心跳 ASR 域，未部署）；P0b Task 2（0.39.65，P0a 加固：节点心跳 64 KiB 流式上限且先鉴权后解析、`/api/cluster/status` 新增只读 `server_time`、前端 stale 使用服务端时间校正、生产者按本机只读 shapes 过滤 IMG/VID，未部署）；P0b 第二阶段 Task 1（0.39.66，TTS 完整统一观测适配器：租约等待/加载 active/async/网关 loading_total/Qwen 去重；本地提交未 push 未部署）；P0b 第二阶段 Task 2（0.39.67，OCR/PADDLEOCR 只读 health 观测：`/health` 增加 serving/waiting，BFF 读 5555/5562 映射 OCR/PADDLEOCR 心跳，控制器不可达/unknown/非法跳过不伪造 0；仅 health 观测视图，本地提交未 push 未部署） |
 | `GET /api/settings` · `POST /api/settings` | 后端/门控/锁频设置（持久化到 settings.json） |
 | `POST /api/stress36/start` · `POST /api/stress36/stop` · `GET /api/stress36/status` | 3.6 对话压测 |
-| `/ocr/mineru/*` · `/paddleocr/*` | **中心 OCR/PADDLEOCR 命名空间（0.39.83 起目标；0.39.86 任务 10 已实现审查通过并推送，待部署；生产仍 0.39.85）**：`/ocr/mineru/*` 剥前缀回源节点 MinerU 网关 5555，`/paddleocr/layout-parsing`→VL、`/paddleocr/ocr`→v6（节点网关 5562）；Aster 根 `/` 与 `/api/version` 保留平台语义；SSO/API Key，匿名 401；路由/模型/端口/auth/object_kind 以 `docs/contracts/ocr-paddleocr-routes.json` 为准。旧直连 5555/5562 在 0.39.86 部署切换后退出，当前生产 0.39.85 未切换；外部 MinerU/PADDLEOCR/Agent 未交付前新命名空间返回明确 503，不宣称多机上线。 |
+| `/ocr/mineru/*` · `/paddleocr/*` | **中心 OCR/PADDLEOCR 命名空间（0.39.86 任务 10 已随 0.39.87 部署 50/71/70；OCR/PA 外部未接入）**：`/ocr/mineru/*` 剥前缀回源节点 MinerU 网关 5555，`/paddleocr/layout-parsing`→VL、`/paddleocr/ocr`→v6（节点网关 5562）；Aster 根 `/` 与 `/api/version` 保留平台语义；SSO/API Key，匿名 401；路由/模型/端口/auth/object_kind 以 `docs/contracts/ocr-paddleocr-routes.json` 为准。旧直连 5555/5562 随 0.39.87 部署切换退出；外部 MinerU/PADDLEOCR/Agent 未接入前新命名空间返回明确 503，不宣称多机上线。 |
 
 ### 调度行为
 

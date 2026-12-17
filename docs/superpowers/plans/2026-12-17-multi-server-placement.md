@@ -12,7 +12,7 @@
 
 ## Global Constraints
 
-- 版本 0.39.83–0.39.87（生产 0.39.85 已上线任务 1–9；0.39.86 任务 10 与 0.39.87 Task 9b 已实现审查通过并推送、待部署；生产路由仍静态）；同域多机有效配置必须自动候选，不写死 70/71、不固定分流比例、不保留 domain_targets 偏好或 DOMAIN_URL 被管理域单机兜底。
+- 版本 0.39.83–0.39.87（0.39.87 已部署 50/71/70，任务 1–10、Task 9b 与 final fix 上线；任务 10 路由已切换；OCR/PA 外部未接入返回 503）；同域多机有效配置必须自动候选，不写死 70/71、不固定分流比例、不保留 domain_targets 偏好或 DOMAIN_URL 被管理域单机兜底。
 - 组键 `(server_id,domain,group_id)`，互斥键 `(server_id,gpu)`；单卡独立组，多卡同机整组，不跨机、不扩缩容、不部分退租。
 - 中心配置包含模型 enabled、gpus、workers_map、cards、并发；域/模型启用与 worker=0 分离，配 GPU 不自动启用。
 - 放置 waiter 与 `_cluster_waiters` 分离；已发送超时/断连/结果不明不得换机重放，DOMAIN_OWNED 后不得重新放置。
@@ -173,15 +173,15 @@
 
 ### Task 11: 全量终审与维护窗口部署
 
-**状态：** 文档终审 Approved、节点侧终核 Approved、中心侧复核 Approved（无 Critical/Important）（三侧终审均通过）；部署待办（生产 0.39.85 已部署 50/70/71（任务 1–9 已上线：0.39.84 `44edba4` 上线任务 1–8、0.39.85 `c97a000` 上线任务 9）；0.39.86（任务 10）与 0.39.87（Task 9b + Task 11 final fix + VID 禁用行修复，代码 HEAD `3c7e1ea`）已实现审查通过并推送、待部署；生产业务路由仍静态 `domain_targets`）。维护窗口前置：相对 `c97a000` 的变更文件 `app.py`、`asr_multi/gateway.py`、`pgdb.py`、`placement.py`、`placement_runtime.py`、`tts_multi/gateway.py`、`tools/migrate_sqlite_pg.py`；重启 50 `imagehub-center`、71 `imagehub`+`tts-multi`、70 `imagehub`+`tts-multi`+`asr-multi`；`asr-multi` 端口按 `(model,gpu)` 固定 `per_card_max` 块（qwen GPU1 5754/5755、paraformer GPU1 5776 等）；部署前备份旧文件（`.bak-20261217-0.39.85-before-<提交短哈希>`）并保留回滚；openGauss 用只回滚探针核验 `jobs.owner`、`tts_audio.owner/server_id` 列与 `cluster_object_grants`、`cluster_legacy_grants` 等新表/索引（含 `idx_tts_audio_server_owner` 与既有 `asr_results.server_id` 等）DDL 幂等、零残留；窗口按 engage→3 次空闲→50→71→70→只读验收→verify→release。上线前置另需中心 ASR 配置（70 每卡 workers；如需 3 卡给 71 配 ASR 模型行）。
+**状态：** 三侧终审均通过；生产 0.39.87 已部署 50/71/70（2026-12-17 21:30；含 0.39.86 任务 10、Task 9b、Task 11 final fix、VID 禁用行修复与 `f3b079c` 域禁用校验；代码 HEAD `f3b079c`）；任务 10 业务路由已上线；OCR/PADDLEOCR 外部未接入（新命名空间按设计返回 503，不宣称 OCR/PA 多机上线）。部署与生产只读核验已完成；剩余：外部 OCR/PA/Agent 未接入（新命名空间 503，不宣称多机上线），71 IMG 的 moss/edit `cards=2` 是否改 1 待用户决定，及终审延期 Minor。维护窗口前置：相对 `c97a000` 的变更文件 `app.py`、`asr_multi/gateway.py`、`pgdb.py`、`placement.py`、`placement_runtime.py`、`tts_multi/gateway.py`、`tools/migrate_sqlite_pg.py`；重启 50 `imagehub-center`、71 `imagehub`+`tts-multi`、70 `imagehub`+`tts-multi`+`asr-multi`；`asr-multi` 端口按 `(model,gpu)` 固定 `per_card_max` 块（qwen GPU1 5754/5755、paraformer GPU1 5776 等）；部署前备份旧文件（`.bak-20261217-0.39.85-before-<提交短哈希>`）并保留回滚；openGauss 用只回滚探针核验 `jobs.owner`、`tts_audio.owner/server_id` 列与 `cluster_object_grants`、`cluster_legacy_grants` 等新表/索引（含 `idx_tts_audio_server_owner` 与既有 `asr_results.server_id` 等）DDL 幂等、零残留；窗口按 engage→3 次空闲→50→71→70→只读验收→verify→release。上线前置另需中心 ASR 配置（70 每卡 workers；如需 3 卡给 71 配 ASR 模型行）。
 
 **Files:** `app.py` 版本、`README.md`、`NOTICE`、`docs/INDEX.md`、本计划及实际验收记录。
 
-- [ ] 主会话顺序合并聚焦与完整 pytest，对比 0.39.82 的 10 个既有失败，不得隐藏新增失败。
+- [x] 主会话顺序合并聚焦与完整 pytest，对比 0.39.82 的 10 个既有失败，不得隐藏新增失败（`f3b079c`：10 failed / 1754 passed / 598 subtests，失败恰为既有基线）。
 - [x] 独立全差异代码/安全/文档终审；所有 Critical/Important 修复并复验（代码/安全/文档三侧 Approved；文档终审、节点侧终核、中心侧复核均通过，无 Critical/Important）。
 - [ ] 更新 0.39.86/0.39.87 NOTICE/README/docs，提交并 push。
-- [ ] 维护窗口部署 50→71→70，验证公开 version/models、三机哈希、迁移、现有配置/租约和健康。
-- [ ] 生产只读核验，不制造测试租约或业务数据；双节点功能在隔离集成测试验收，生产仅观察经批准的正常业务或自然流量，不加载无关模型。
+- [x] 维护窗口部署 50→71→70，验证公开 version/models、三机哈希、迁移、现有配置/租约和健康（2026-12-17 21:28–21:31 已部署 0.39.87/`f3b079c`；三机 version=0.39.87，10 文件哈希一致，备份 `.bak-20261217-0.39.85-before-f3b079c`）。
+- [x] 生产只读核验，不制造测试租约或业务数据；双节点功能在隔离集成测试验收，生产仅观察经批准的正常业务或自然流量，不加载无关模型（已核验心跳：70 ASR 10 组 + 71 ASR 5 组、70/71 TTS 各 12 模型全部 `available=true`；ASR 3 卡候选就绪；openGauss 列/表/索引核对通过，`cluster_legacy_grants` 懒创建属设计行为）。
 - [ ] 按域记录实际上线范围；外部 OCR/PA/Agent 未交付部分明确留待外部，不冒充完成。同步三机文档。
 
 ---
@@ -233,34 +233,47 @@
 
 ---
 
-## 任务 10（0.39.86）实现与审查记录（2026-12-17，HEAD `bec7767`，已推送未部署）
+## 任务 10（0.39.86）实现与审查记录（2026-12-17，HEAD `bec7767`；含于 0.39.87，已随 0.39.87 部署）
 
 - 范围与关键行为：删除 `domain_targets` 与受管域 `DOMAIN_URL` 回退，按配置自动候选；节点对无 placement 头的旧直连在域有活跃 placement 占用时拒绝（legacy 门控）；仅节点真正支持 adopt 的提交/工作接口走中心放置 + 8 个受信头注入（注入在过滤循环后、客户端 `x-aster-*` 剥离）；多模型 TTS 全部 distinct 模型按字典序真实受管放置（同节点硬约束、`X-Aster-Extra-Placements` 中心注入、节点逐 placement adopt、失败安全撤销/释放）；确定性 pre-admit 错误保留原状态/detail，不转 `not_admitted`、不换组，中心安全撤销并释放新建组、内部头剥离；无候选/无能力快速 503（不挂 600s）；OCR/PA 命名空间 `/ocr/mineru/*`→5555、`/paddleocr/*`→VL/v6 5562，仅 work 路由 adopt，read/health/static 不建租约；历史接口共享元数据 owner 闭环与旧数据回填；在途 placement 计入组剩余容量 `remaining=ew-max(active,inflight)`。
 - 提交链：`36f9cae` → `6aded97` → `7714f43` → `3f79c82` → `20e6569` → `0ce00f1` → `488112a` → `8f6aba9` → `7937eb4` → `391ab21` → `1b7e225` → `8e34abf` → `ca527c0` → `f3dc299` → `23078a4` → `bec7767`（含 7 轮修复、帽点 breaker 与收尾修复）。
 - 审查与测试：首轮 4 Critical + 7 Important，后续各轮 Critical/Important 均修复，最终第 8 次复审 Spec ✅ / Approved，无 Critical/Important。完整 pytest（`bec7767`）10 failed / 1621 passed / 580 subtests，失败恰为既有基线（library_perf 2、tts_bff 2、tts_history 6），无新增；矩阵 244 行通过（当时；最终 248 行见文末 final fix 记录）。
 - 最终延期 Minor：剩余回归测试缺口（多入口 extras/auto_release 真实停组、双 server 分裂、base/busy 全量 abort、节点 500/门禁 401、grant disabled/drain/expiry/epoch、local grant 等）；状态字符串硬编码；schema 缓存 key 未含 PG DSN/ALTER 异常仍缓存；`_tts_release_ctx_tokens` 清理顺序；grant 未校验具体模型 enabled；保留口径（probe lora 默认 voxcpm2、历史 max_pages/5000 截断、流式 models 混合元素、`_tts_caller` 双轨、单条 job 15s）。
-- 尚未部署与上线前置：生产仍 0.39.85（任务 1–9），业务路由仍静态。任务 10 部署不得早于 Task 9b + 中心 ASR 配置（70 每卡 workers，如需 3 卡给 71 加 ASR 模型行，否则 ASR 无候选会快速 503）；OCR/PA 中心命名空间为新增接口，在外部 MinerU/PADDLEOCR/Agent 改造交付前返回明确 503，不宣称多机上线；需维护窗口按流程部署并验收（另见 `docs/ASR多卡按组运行与租约容量规则-2026-12-17.md`）。
+- 部署前状态与上线前置（后已随 0.39.87 部署）：当时生产 0.39.85，业务路由静态。任务 10 部署不得早于 Task 9b + 中心 ASR 配置（70 每卡 workers，如需 3 卡给 71 加 ASR 模型行，否则 ASR 无候选会快速 503）；OCR/PA 中心命名空间为新增接口，在外部 MinerU/PADDLEOCR/Agent 改造交付前返回明确 503，不宣称多机上线；需维护窗口按流程部署并验收（另见 `docs/ASR多卡按组运行与租约容量规则-2026-12-17.md`）。
 - Task 9b（ASR 按卡分组运行）已派出实现者（基于 `bec7767`，未提交）；规则文档已登记 INDEX（提交 `3d3c895`）。
 
 ---
 
-## Task 9b（0.39.87）实现与审查记录（2026-12-17，阶段代码 HEAD `3287009`；最终代码 HEAD `3c7e1ea` 含 Task 11 final fix 与 VID 禁用行修复见文末，已推送未部署）
+## Task 9b（0.39.87）实现与审查记录（2026-12-17，阶段代码 HEAD `3287009`；最终代码 HEAD `f3b079c` 含 Task 11 final fix、VID 禁用行修复与域禁用校验，已随 0.39.87 部署 50/71/70）
 
-- 范围：0.39.87（`APP_VERSION=0.39.87`、`APP_BUILD=2026-12-17`）为 Task 9b ASR 按卡分组运行，包含 0.39.86 全部内容；0.39.86 与 0.39.87 均未部署，生产仍为 0.39.85，业务路由静态。
+- 范围：0.39.87（`APP_VERSION=0.39.87`、`APP_BUILD=2026-12-17`）为 Task 9b ASR 按卡分组运行，包含 0.39.86 全部内容；后于 2026-12-17 21:30 部署 50/71/70（见文末部署记录）。
 - 提交链（拣选后哈希）：`be2bcec`（组1 `asr_multi` 网关按卡分组加载/路由/卸载与并发隔离）→ `74f0732`（组2/3 BFF 单卡组绑定、组加载/组头转写、按组释放与组级心跳）→ `03b82d9`（组4 ASR 跨域让路按 GPU 冲突收敛）→ `d11870f`（组网关排队计入 `queue_limit`）→ `0925055`（fix round1：C1 配置变更旧组按托管端口卸载、历史组保留视图、`queue_idle` loading 守卫、I1–I10 及自动审查项）→ `97f3fbf`（回归修复：`_asr_has_occupancy_evidence` 无占用证据时网关不可达视为无占用，修复 `tts_arbiter` 4 用例）→ `50c3f47`（fix round2：C2 端口按 `(model,gpu)` 固定 `per_card_max` 块分配/不重叠/实际归属；I11 tri-state 卸载+正向 GPU 进程探针+deny-by-default；I12 `_KNOWN_GROUPS` 清理/缩容对账）→ `7314d4c`（版本 0.39.87）→ `3287009`（推送前安全收尾：legacy `_asr_release_for_image` 严格解析+统一 fail-closed 门控、进程探针仅进程退出可跳过/权限 fail-closed、models 严格解析、workers_map 规范化/越界重叠返回 `[]`）。
 - 关键行为：ASR 单卡组按 GPU 独立组（如 GPU0 组 `workers=4` 容量 4）；前 N 并发复用同组，第 N+1 个中心才租下一张卡；不同 ASR 模型不同 GPU 可并发（按 GPU 冲突准入）；组级心跳 active/queue/oldest/loaded/actual_gpus/available 准确；跨域（图像/TTS）按目标 GPU 冲突只停冲突 ASR 组；网关固定 `(model,gpu)` 端口块导致 qwen GPU1（5754/5755）、paraformer GPU1（5776）等端口变化，部署 `asr-multi` 需维护窗口同步；legacy 无 placement 行为保持；网关不可达且无占用证据时需正向 GPU 进程探针确认无 ASR 进程才让路，否则 fail-closed。
 - 审查与裁定：首轮 Spec ❌：Critical C1（配置变更旧组释放永久失败）+ Important I1–I10；fix round1 后 C2（端口按配置顺序漂移重叠）+ I11（占用证据只凭账本，网关不可达而 legacy worker 仍占卡时放行）+ I12（`_KNOWN_GROUPS` 不清理致缩容后心跳永久不可用）；fix round2 复审 Spec ✅ / Quality Approved，无 Critical/Important。推送前自动安全审查 4 项已收尾修复（`3287009`）。主会话裁定：I7——ASR 保留 `users==0` 即 stopping→卸载核验→release（用户明确“干完退租”，规则文档为验收依据；任务 7 TTS 同模式；设计 §4.3 该句对 ASR 单卡非驻留组不适用）。
 - 测试证据（`3287009` 阶段）：完整 pytest 10 failed / 1678 passed / 580 subtests，失败恰为既有基线（library_perf 2、tts_bff 2、tts_history 6），无新增；矩阵 244 行通过（当时；最终 248 行见文末）。
 - 延期 Minor：成功分支 mark_unloaded/rearm 异常仅 log；`/proc` 扫描依赖 `PF_KTHREAD` 识别内核线程、`/proc` 不可读会 fail-closed 阻塞让路（保守）；`_group_ports_for_scope` 同卡配置变化并发越界理论多停；GPU≥2 固定块可能越界返回 `[]`；`_KNOWN_GROUPS` LRU/256；`_asr_group_queue_idle` 前缀保守误判；`models()` GET 触发 reconcile 读副作用；`/proc` environ 路径缺独立单测；端口块变更部署说明。
-- 部署状态与上线前置：生产仍 0.39.85（任务 1–9），业务路由静态；0.39.86/0.39.87 均未部署，Task 11 终审进行中。上线前置：中心 ASR 配置（70 每卡 workers，如需 3 卡给 71 配 ASR 模型行——71 ASR 模型表现为空）；`asr-multi` 与 imagehub/tts 同步维护窗口升级；OCR/PA 外部未接入新命名空间返回明确 503；不宣称 OCR/PA 多机上线。
+- 部署状态：0.39.87 已部署 50/71/70（2026-12-17 21:30）；71 ASR/TTS 已受管、71 `asr-multi` 已启用（127.0.0.1:5577），70+71 ASR 3 卡候选就绪；任务 10 路由已上线；OCR/PA 外部未接入，新命名空间返回 503，不宣称 OCR/PA 多机上线。
 
 ---
 
-## Task 11 终审与 final fix 记录（0.39.87 内容扩展，代码 HEAD `3c7e1ea`，已推送未部署）
+## Task 11 终审与 final fix 记录（0.39.87 内容扩展，最终代码 HEAD `f3b079c`，已随 0.39.87 部署）
 
-- 代码提交链（拣选后）：`3287009` → 文档 `91d3bd4`/`f810513`/`e0db31e` → final fix 提交 `a2b1bc6`、`35d0991`、`f536d5e`、`3df76e7`、`ee07c66`、`ed58e0a`、`d62fb6f`、`feaa6c4`、`5148f96`、`7eb7cfe`、`1a2c9aa`、`f39a246`、`70f19d2`、`551b769`、`33274e8`、`8037eca`、`4f1abf9`、`898ef7d`（+ 测试隔离 `8dca2fa`）→ 终核 R1 `5598790` → VID 禁用行修复 `3c7e1ea`（原 `7b1e5ad`）。
-- VID 禁用行修复（`3c7e1ea`，原 `7b1e5ad`）：修复 VID 域取消启用 h3ray（enabled=false）后保存仍提示需要双卡——前后端（`index.html` `srvDrawerValidate`、`app.py` `_clean_img_models`/`_clean_cluster_models`）现在只在模型行 `enabled!==false` 时校验 h3ray 正好 2 卡 / h3v 1~2 / k6 1~4 及受管 GPU 范围；明确禁用的行放宽数量/范围校验但仍规范化并保留 enabled=false；启用行与旧无 enabled 行严格校验不变。经 review-task10 独立审查 Approved（无 Critical/Important）。版本仍 0.39.87，包含 0.39.86 全部内容；0.39.86/0.39.87 均未部署，生产仍 0.39.85。
-- 终审结果：**三侧终审均通过**——文档终审 Approved、节点侧终核 Approved、中心侧复核 Approved（无 Critical/Important）；VID 禁用行修复经 review-task10 独立审查 Approved（无 Critical/Important）；中心侧原剩 FC1 legacy grant 无续期已由 `5598790` 修复（新增 `/api/cluster/objects/register-legacy/renew|revoke`，节点在途 compare/design async 后台周期续期、终态 revoke、重启标记 interrupted；节点 `/api/cluster/lease/renew` 联动 placement/grant 续期；TTS 异步宽限与 6h 任务期一致）并复核通过。最终代码 HEAD `3c7e1ea`；文档提交 `eb15990`、`d34b0ae` 及本次文档提交；最终完整 pytest 10 failed / 1752 passed / 598 subtests（既有基线 10：library_perf 2、tts_bff 2、tts_history 6）、矩阵 248 行（BFF 205）、openGauss 只回滚探针通过。
+- 代码提交链（拣选后）：`3287009` → 文档 `91d3bd4`/`f810513`/`e0db31e` → final fix 提交 `a2b1bc6`、`35d0991`、`f536d5e`、`3df76e7`、`ee07c66`、`ed58e0a`、`d62fb6f`、`feaa6c4`、`5148f96`、`7eb7cfe`、`1a2c9aa`、`f39a246`、`70f19d2`、`551b769`、`33274e8`、`8037eca`、`4f1abf9`、`898ef7d`（+ 测试隔离 `8dca2fa`）→ 终核 R1 `5598790` → VID 禁用行修复 `3c7e1ea`（原 `7b1e5ad`）→ 域禁用校验修复 `f3b079c`。
+- VID 禁用行修复（`3c7e1ea`，原 `7b1e5ad`）：修复 VID 域取消启用 h3ray（enabled=false）后保存仍提示需要双卡——前后端（`index.html` `srvDrawerValidate`、`app.py` `_clean_img_models`/`_clean_cluster_models`）现在只在模型行 `enabled!==false` 时校验 h3ray 正好 2 卡 / h3v 1~2 / k6 1~4 及受管 GPU 范围；明确禁用的行放宽数量/范围校验但仍规范化并保留 enabled=false；启用行与旧无 enabled 行严格校验不变。经 review-task10 独立审查 Approved（无 Critical/Important）。
+- 域禁用校验修复（`f3b079c`）：前端 `srvDrawerValidate` 在非 OCR/PA 域 `enabled!==true` 时直接跳过模型表/卡数校验（域整体未勾选时即使旧 dirty 模型行也不会再被「必须正好选择 2 张 GPU / 无模型表」阻断），并补充 2 个前端行为测试。独立审查（review-vid-guard）进行中；主会话复核与测试通过（`tests/test_cluster_config_ocr_ui.py` 31 passed）。版本为 0.39.87，包含 0.39.86 全部内容；已随 0.39.87 部署 50/71/70（见文末部署记录，部署提交 `f3b079c`）。
+- 终审结果：**三侧终审均通过**——文档终审 Approved、节点侧终核 Approved、中心侧复核 Approved（无 Critical/Important）；VID 禁用行修复经 review-task10 独立审查 Approved（无 Critical/Important）；中心侧原剩 FC1 legacy grant 无续期已由 `5598790` 修复（新增 `/api/cluster/objects/register-legacy/renew|revoke`，节点在途 compare/design async 后台周期续期、终态 revoke、重启标记 interrupted；节点 `/api/cluster/lease/renew` 联动 placement/grant 续期；TTS 异步宽限与 6h 任务期一致）并复核通过。最终代码 HEAD `f3b079c`；文档提交 `eb15990`、`d34b0ae` 等；最终完整 pytest（`f3b079c`）10 failed / 1754 passed / 598 subtests（既有基线 10：library_perf 2、tts_bff 2、tts_history 6）、矩阵 248 行（BFF 205）、openGauss 只回滚探针通过。
 - final fix 主要内容：FC1——`/api/compare` 与 `/v1/design/async` 结果注册共享对象（含 legacy 注册路径、中心签发短期 grant、队列满回滚），legacy grant 周期续期/终态清理（见上）。FN1——TTS 主组/额外组 `users==0` 即停止放置并整组释放（与 ASR I7 一致）；FN2——配置禁用/删行/移除 GPU/修改形状后旧 IMG/VID/TTS 组按停止放置→在途归零→卸载核验→整组释放退出，TTS 网关旧 scope 仍可按已记录端口卸载。FI2——非 TTS 已 adopt 长请求（edit/design/OCR/PA）placement 续期/占用保留与有界 grant 回落（不再 600s 强制过期丢结果）。FI1——ComfyUI-only flux2klein/nemotron 纳入 IMG 域受管模型与候选。FI3——节点白名单放行 `/api/edit/model`、`/api/edit/ready`；FI4——中心显式排除 local 候选/转发（防本机 Agent 回环）。FI5——TTS 批量下载流式落盘合并、明确 502/限制失败、临时目录与解压/条目/预算有界。FI6/FI7——跨域让路按目标 GPU 冲突收敛（只停/等冲突卡组或 legacy worker、不误停无关组、卸载返回值检查 fail-closed、arbiter 后复核）；legacy 本地 qwen worker 停止/核验覆盖。FI8——`tts_audio` 增加 `server_id`（pgdb ALTER + SQLite 迁移 + 回填/回退规则），共享 DB 下 TTS 历史列表/删除/批量/清空按节点/server_id 隔离。FI9——TTS batch clone `ref_audio` 目录按音色 owner/public 校验。FI10——接口矩阵更新（248 行，bff 205）与真实 placement/owner/server_id/fanout 实现一致。FI11——qwen TTS 心跳 `available` 严格校验 specs/workers/gpus 形状。其他——新表 `cluster_object_grants`、`cluster_legacy_grants`（openGauss/SQLite 兼容 DDL，只回滚探针已通过）；TTS 关键路径非归属进程探针、空 models fail-closed、arbiter 内组标记等安全收尾。
-- 测试与迁移证据：主会话最终完整 pytest（`3c7e1ea`）10 failed / 1752 passed / 598 subtests，失败恰为既有基线（library_perf 2、tts_bff 2、tts_history 6）；矩阵 248 行（BFF 205）通过；`py_compile` 通过；openGauss 只回滚探针（新表/新列/索引/幂等/唯一冲突回滚）全部通过零残留。数据库迁移新增：`cluster_object_grants`、`cluster_legacy_grants` 表及索引、`tts_audio.server_id` 列与 `idx_tts_audio_server_owner`（另有既有 `asr_results.server_id`、`cluster_objects`、`cluster_lease_shapes`、`cluster_placement_attempts`）。
+- 测试与迁移证据：主会话最终完整 pytest（`f3b079c`）10 failed / 1754 passed / 598 subtests，失败恰为既有基线（library_perf 2、tts_bff 2、tts_history 6；比 `3c7e1ea` 多 2 个新前端测试）；`tests/test_cluster_config_ocr_ui.py` 31 passed；矩阵 248 行（BFF 205）通过；`py_compile` 通过；openGauss 只回滚探针（新表/新列/索引/幂等/唯一冲突回滚）全部通过零残留。数据库迁移新增：`cluster_object_grants`、`cluster_legacy_grants` 表及索引、`tts_audio.server_id` 列与 `idx_tts_audio_server_owner`（另有既有 `asr_results.server_id`、`cluster_objects`、`cluster_lease_shapes`、`cluster_placement_attempts`）。
 - 终审延期 Minor：节点侧（`_img_group_release_svc` `release_reason`、TTS 网关 `_KNOWN_GROUPS` 仅内存重启丢旧 scope、`_tts_stop_local_workers_for_gpus` markers 与 legacy ASR 503 边缘、`_unload_asr` 空 models `{}`、TTS 直连 group token 与对象注册竞态、gpus 释放最终组 mark 在 arbiter 外、同 uid 空 argv fail-closed）；中心侧复核残留有界/延期 Minor：legacy grant `not_after` 默认 24h 可调、TTS FINISHED 记录仍受全局 4096 终态上限、续期网络失败日志刷 warning、schema 缓存 key 未含 DSN/ALTER 异常缓存、guard 同步 DB、`_node_gate` 未自剥 `X-Aster-*`。
+
+---
+
+## 0.39.87 生产部署记录（2026-12-17 21:28–21:31，部署提交 `f3b079c`）
+
+- 部署提交/代码 HEAD `f3b079c`（`APP_VERSION=0.39.87`、`APP_BUILD=2026-12-17`），含 0.39.86 任务 10、Task 9b、Task 11 final fix、`3c7e1ea` VID 禁用行修复与 `f3b079c` 域禁用校验；0.39.86 未单独部署，已随 0.39.87 上线。
+- 前置配置：71 `managed` 已在中心勾选保存（中心 rev14，21:25:35 节点 71 应用 epoch `ea794498d144` rev14）：71 ASR 5 模型 `gpus:[0]`、`workers_map {"0":2/8/8/8/3}`、`cards:1`、fallback paraformer-zh；71 TTS 12 模型 `gpus:[0]`、`tts_gpu_workers {"0":1}`、fallback moss-vg；71 IMG 6 模型（qwen `enabled=false`；zimage/h3/h3t `cards=1`；moss/edit `cards=2` 仅 `gpus[0]`，不会成为 0.39.87 组候选，待用户另决定是否改 `cards=1`）；71 VID `enabled=false`；OCR/PADDLEOCR `enabled=true`。71 `asr-multi` 21:28 复制 70 服务文件并 enable/start，监听 `127.0.0.1:5577`，21:30 随 0.39.87 重启。
+- 维护窗口：`deploy_idle_gate.py engage --no-ocr-block` → verify 三次空闲 → 50→71→70 install/restart/verify → 部署后 verify 三次空闲 → release；状态目录 `/tmp/aster-win-03987.6zmSfX`。
+- 部署文件/备份：50 `/opt/Aster` 6 文件落位（`forward_spool.py` 跳过）；71/70 `/opt/vLLM/imagehub` 上述 7 + `tts_multi/gateway.py` + `asr_multi/gateway.py` 落位（`qwen3_tts_proxy_worker.py` 跳过），10 文件哈希一致，各服务 active、版本 0.39.87；备份后缀 `.bak-20261217-0.39.85-before-f3b079c`（50：6 个文件；71/70：8 个文件）。
+- 验收：三机 `/api/version=0.39.87`；70 ASR 10 组（GPU0/1 × 5 模型）与 71 ASR 5 组（GPU0）全部 `available=true`，70+71 TTS 各 12 模型全部 `available=true`，ASR 3 卡候选就绪；openGauss 列/表/索引核对通过，`cluster_legacy_grants` 懒创建属设计行为；50 旧 IMG 历史回填多节点保护警告非致命。
+- 测试：`f3b079c` 完整 pytest 10 failed / 1754 passed / 598 subtests（既有基线）；`tests/test_cluster_config_ocr_ui.py` 31 passed；矩阵 248 行（BFF 205）。
+- 边界：未动 23/34/GPU2/3/managed_gpus；未改 `agent.py`；OCR/PADDLEOCR 外部 MinerU/PADDLEOCR/Agent 未接入，新命名空间返回 503，不宣称 OCR/PA 多机上线。
