@@ -78,7 +78,7 @@ except ImportError:
     # 中心 50 不部署节点 TTS 包；节点缺失该能力时停止路径必须失败关闭。
     safe_kill = None
 
-APP_VERSION = "0.39.90"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.39.91"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-17"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -13103,16 +13103,19 @@ def _docker_container_identity(svc_key):
         result = subprocess.run(
             ["/usr/bin/docker", "inspect", "--format",
              "{{.Id}} {{.State.StartedAt}} {{.State.Running}} "
-             "{{.State.Pid}} {{.NetworkSettings.IPAddress}}", container],
+             "{{.State.Pid}} {{range .NetworkSettings.Networks}}"
+             "{{.IPAddress}} {{end}}", container],
             capture_output=True, text=True, timeout=10)
         if result.returncode != 0:
             return None
         parts = (result.stdout or "").strip().split()
-        if len(parts) != 5:
+        if len(parts) < 5:
             return None
-        cid, raw_started, running, raw_pid, ip = parts
-        if running.lower() != "true" or int(raw_pid) <= 0 or not ip:
+        cid, raw_started, running, raw_pid = parts[:4]
+        ips = [x for x in parts[4:] if x and x not in ("<no value>", "none")]
+        if running.lower() != "true" or int(raw_pid) <= 0 or not ips:
             return None
+        ip = ips[0]
         started_at = datetime.datetime.fromisoformat(
             raw_started.replace("Z", "+00:00")).timestamp()
         mapped = subprocess.run(
@@ -13129,7 +13132,7 @@ def _docker_container_identity(svc_key):
         if not port_ok:
             return None
         return {"id": cid, "started_at": started_at, "pid": int(raw_pid),
-                "ip": ip, "container_port": int(container_port)}
+                "ip": ip, "ips": ips, "container_port": int(container_port)}
     except (OSError, ValueError, TypeError, IndexError, AttributeError):
         return None
 
@@ -13152,7 +13155,8 @@ def _docker_listener_matches(svc_key, listener, popen_wall):
 
         return (flag("-host-ip") in ("127.0.0.1", "::1")
                 and int(flag("-host-port")) == int(_svc_port(svc_key))
-                and flag("-container-ip") == container["ip"]
+                and flag("-container-ip") in (
+                    container.get("ips") or [container.get("ip")])
                 and int(flag("-container-port")) == int(container["container_port"]))
     except (OSError, ValueError, TypeError, IndexError, AttributeError):
         return False

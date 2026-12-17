@@ -6315,3 +6315,32 @@ def test_discover_proc_instance_marker_keys_fallback(monkeypatch):
         return _F(b"")
     monkeypatch.setattr("builtins.open", fake_open)
     assert imagehub._discover_proc_instance_marker_keys() == {"h3t@0"}
+
+
+def test_docker_container_identity_supports_docker28_networks(monkeypatch):
+    """Docker 28 无顶层 NetworkSettings.IPAddress：从 Networks 枚举获取容器 IP。"""
+    calls = []
+
+    class R:
+        def __init__(self, rc, out):
+            self.returncode = rc
+            self.stdout = out
+            self.stderr = ""
+
+    def fake_run(cmd, **kw):
+        calls.append(cmd)
+        if cmd[:2] == ["/usr/bin/docker", "inspect"]:
+            assert "NetworkSettings.Networks" in cmd[3]
+            return R(0, "cid123 2026-12-18T00:00:00Z true 456 "
+                       "172.18.0.5 \n")
+        if cmd[:2] == ["/usr/bin/docker", "port"]:
+            return R(0, "127.0.0.1:5572\n")
+        return R(1, "")
+
+    monkeypatch.setattr(imagehub.subprocess, "run", fake_run)
+    ident = imagehub._docker_container_identity("h3t")
+    assert ident is not None
+    assert ident["pid"] == 456
+    assert ident["ip"] == "172.18.0.5"
+    assert ident["ips"] == ["172.18.0.5"]
+    assert ident["container_port"] == 8765
