@@ -277,3 +277,37 @@
 - 验收：三机 `/api/version=0.39.87`；70 ASR 10 组（GPU0/1 × 5 模型）与 71 ASR 5 组（GPU0）全部 `available=true`，70+71 TTS 各 12 模型全部 `available=true`，ASR 3 卡候选就绪；openGauss 列/表/索引核对通过，`cluster_legacy_grants` 懒创建属设计行为；50 旧 IMG 历史回填多节点保护警告非致命。
 - 测试：`f3b079c` 完整 pytest 10 failed / 1754 passed / 598 subtests（既有基线）；`tests/test_cluster_config_ocr_ui.py` 31 passed；矩阵 248 行（BFF 205）。
 - 边界：未动 23/34/GPU2/3/managed_gpus；未改 `agent.py`；OCR/PADDLEOCR 外部 MinerU/PADDLEOCR/Agent 未接入，新命名空间返回 503，不宣称 OCR/PA 多机上线。
+
+---
+
+## 0.39.88 生产部署记录（2026-12-17）
+
+- 部署提交/代码 HEAD `7338f2f`（`APP_VERSION=0.39.88`、`APP_BUILD=2026-12-17`）：域组释放核验仅判定本域残留进程——`_asr_group_release_verified` 按 ASR worker 标记、`_tts_gpu_release_verified` 按 TTS 标记、IMG `_img_group_gpus_clear` 按 IMG/VID 服务 argv 标记判定；同卡常驻外部 MinerU/PaddleOCR/ComfyUI 不再误阻塞本域组释放；`nvidia-smi` 不可用/argv 不可读/为空/标记异常 fail-closed。
+- 部署与验证：维护窗口 50→71→70 仅 `app.py` 落位（备份 `.bak-20261217-0.39.87-before-7338f2f`）→ 重启 `imagehub`/`tts-multi`/`asr-multi`；三机 `/api/version=0.39.88`；ASR 多任务实测 3 卡分配（71 GPU0 + 70 GPU0/1）、结束后 `LEASES_AFTER=[]` 干完退租恢复。
+- 测试与已知项：完整 pytest（`7338f2f`）10 failed / 1755 passed / 598 subtests（既有基线）；71 `/opt/vLLM/asr/.venv` `huggingface-hub==0.32.0` 不满足 transformers `>=0.34,<1.0` 导致 qwen3-asr worker ImportError/503（待补依赖）；70 外部 ComfyUI 与 MinerU/PaddleOCR 共用 GPU，0.39.88 仅修复释放核验不误判。
+- 状态：0.39.88 已部署 50/71/70；以下后续计划尚未实施/未部署新代码。
+
+---
+
+## Task 12 规划：IMG/VID/TTS 统一按组租卡与 71 依赖补齐（用户已确认，待实施/实施中；2026-12-17）
+
+**Files（预计）:** `app.py`、`index.html`、`placement.py`、`placement_runtime.py`、`tts_multi/gateway.py`、相关 tests/docs；71 运维持久化依赖补齐（只读复制/venv 升级），不改 70、不改外部 MinerU/PADDLEOCR/Agent。
+
+**规则文档:** `docs/IMG-VID-TTS按组租卡运行规则-2026-12-17.md`（已登记 `docs/INDEX.md`）。
+
+**用户已确认口径:**
+
+1. 所有 IMG/VID/TTS 模型按组租卡：同模型可在不同 GPU 并行不同组；一个任务只租一个组；组内容量按 `workers_map`/`concurrency`；超容量中心租下一组；干完退租（`users==0` 停止本组→卸载核验→整组 release）。
+2. 多卡模型 `cards>1` 必须整组租同一服务器多卡（qwen/moss/edit/h3ray `cards=2`）；缺卡无候选；71 单卡不候选。
+3. 71 不运行 ComfyUI：移除/禁用 `flux2klein`/`nemotron`（中心 71 IMG `model_enabled=false`，中心 IMG `models` 表本来也无它们）；不补 ComfyUI 依赖。
+4. 71 IMG/VID 依赖补齐：从 70 只读复制 `/opt/sd.cpp`、Docker 镜像 `tela:0.5.18*`/`raylight:2x3090`；71 已有 zimage/kandinsky6/tela-models 权重与 `tools` 脚本；同时修复 71 `/opt/vLLM/asr/.venv` `huggingface-hub` 0.32.0→0.34.4。
+5. 71 最终运行范围：IMG `zimage`/`h3`/`h3t`（`cards=1`）；VID `h3v`/`k6`（`cards=1`；`h3ray` `cards=2` 不候选）；TTS 12 模型（原生无 Docker）；ASR 5 模型；OCR/PADDLEOCR 保持；qwen/moss/edit 在 71 单卡不候选。
+
+**状态：待实施/实施中（截至 2026-12-17 仅 0.39.88 已部署；本次未部署新代码；以下均未完成，不得标记已实现）**
+
+- [ ] Task 12A（71 清理与依赖补齐）：中心 71 IMG 移除/禁用 `flux2klein`/`nemotron`；只读复制 `/opt/sd.cpp`、`tela:0.5.18*`、`raylight:2x3090`；核对 zimage/kandinsky6/tela-models 权重与 `tools` 脚本；升级 71 ASR venv `huggingface-hub==0.34.4` 并验证 `transformers` 导入与 qwen3-asr 加载/转写；71 IMG/VID 配置校正（zimage/h3/h3t、h3v/k6 cards=1；qwen/moss/edit、h3ray cards=2 不候选）；不安装 ComfyUI。
+- [ ] Task 12B（IMG/VID 按组并行与干完退租）：同模型多组服务/容器/端口/槽位隔离（解决 `svc_key` 单实例、ComfyUI/容器固定容器名）；`_img_group_release_ref` 按 `users==0` 停止本组→卸载核验→整组 release（不再保留 resident 组）；组级心跳 active/queue/oldest/loaded/actual_gpus；中心候选不超额放置/不静默 supersede 在途组。
+- [ ] Task 12C（TTS 同模型多组/容量验证）：验证 12 模型组容量、同模型多组隔离、网关 group scope 卸载/核验/`users==0` 释放、组级心跳；发现问题修复。
+- [ ] Task 12D（审查/部署/验收）：按任务逐项 RED→GREEN、独立审查、维护窗口部署 50/71/70 与规则文档 §8 验收清单逐项勾选。
+
+**与现有计划的关系：** 任务 1–11/0.39.88 历史记录保持不变；§4.3 通用“请求结束不自动 release”对 IMG/VID/TTS 按组租卡组以用户确认的“干完退租”口径与规则文档为准（与 ASR I7/TTS FN1 一致）。

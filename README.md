@@ -1,6 +1,8 @@
 # Aster（原 ImageHub）
 
 > 2026-12-17：**0.39.88 已部署 50/71/70（修复 ASR/TTS/IMG 组释放核验被同卡常驻外部 OCR/PA 进程误阻塞；代码 HEAD `7338f2f`）**；ASR 多任务实测 3 卡分配并干完退租恢复；71 qwen3-asr 因 `/opt/vLLM/asr/.venv` huggingface-hub/transformers 版本不匹配仍 503（见 NOTICE）。
+>
+> 2026-12-17：**IMG/VID/TTS 统一按组租卡与 71 依赖补齐已确认、实施中（未部署新代码）**：0.39.88 已部署；新规则（同模型多组并行、干完退租、多卡同机整组、71 移除 ComfyUI-only 模型并补齐 `/opt/sd.cpp`/tela/raylight 镜像与 ASR venv）尚未上线，详见 `docs/IMG-VID-TTS按组租卡运行规则-2026-12-17.md`。
 
 > Aster：中心调度 + 多机 Agent + IMG/VID/TTS/ASR/OCR/PADDLEOCR 各域的统一内容平台（原 ImageHub）；域数量不固定。
 > 支持两条执行后端：**直连 diffusers 服务**（推荐）或 **ComfyUI**；ImageHub 负责后端切换、模型驻留调度、并发排队、历史记录与鉴权。

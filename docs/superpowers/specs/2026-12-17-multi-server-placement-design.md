@@ -343,3 +343,16 @@ Aster 实现命名空间路由、候选、placement/adopt、对象索引和权�
 - 日志与验收：tts-multi/asr-multi 无 Traceback；71/70 imagehub 仅既有 `ss` 不存在绑定自检警告 traceback；50 imagehub 启动有“旧 IMG 历史回填失败（保留旧数据，稍后重试）: 多个 IMG 节点且未指定 server_id，拒绝猜测旧历史归属”的既有多 IMG 保护警告（非致命）。部署后只读验收：三机 `/api/version=0.39.87`；心跳新鲜（约 3–5s）：70 ASR 5 模型 × GPU0/1 共 10 个单卡组全部 `available=true`（qwen 每卡 2、paraformer/sensevoice/whisper 每卡 8、granite 每卡 3），71 ASR 5 模型 GPU0 单卡组全部 `available=true`（workers 2/8/8/8/3），70+71 TTS 各 12 模型全部 `available=true`（ASR 3 卡候选就绪：71 GPU0 + 70 GPU0/1）。openGauss 只读核对：`cluster_lease_shapes`、`cluster_object_grants`、`cluster_objects`、`cluster_placement_attempts` 存在；列 `tts_audio.owner`、`tts_audio.server_id`、`jobs.owner`、`asr_results.server_id` 存在；索引 `idx_tts_audio_server_owner` 存在；`cluster_legacy_grants` 为懒创建（首次 IMG legacy grant 签发时 `_cluster_legacy_grant_ensure` 建表，当前未建，属设计行为）。
 - 测试证据：主会话在 `f3b079c` 顺序跑完整 pytest 10 failed / 1754 passed / 598 subtests（失败恰为既有基线：library_perf 2、tts_bff 2、tts_history 6；比 `3c7e1ea` 的 1752 passed 多 2 个新前端测试）；`tests/test_cluster_config_ocr_ui.py` 31 passed；矩阵 248 行（BFF 205）。
 - 边界：未动 23/34/GPU2/3/managed_gpus；未改 `agent.py`；OCR/PADDLEOCR 命名空间外部 MinerU/PADDLEOCR/Agent 尚未接入，新命名空间按设计返回 503，不宣称 OCR/PA 多机上线。
+
+## 22. 0.39.88 现状与 IMG/VID/TTS 按组租卡口径（2026-12-17 用户确认，规划/实施中）
+
+- 部署事实：截至 2026-12-17，仅 0.39.88 已部署 50/71/70（代码 HEAD `7338f2f`），内容为域组释放核验仅判定本域残留进程（`_asr_group_release_verified`/`_tts_gpu_release_verified`/`_img_group_gpus_clear` 按本域工具标记判定，`nvidia-smi`/argv 异常 fail-closed）；**本轮 IMG/VID/TTS 规则与 71 依赖补齐尚未实施/部署新代码**。
+- 用户确认口径（IMG/VID/TTS 与 ASR 同一套按组语义，规则文档 `docs/IMG-VID-TTS按组租卡运行规则-2026-12-17.md`）：
+  1. 所有 IMG/VID/TTS 模型按组租卡：同模型可在不同 GPU 上并行不同组；一个任务只租一个组；组内容量按 `workers_map`/`concurrency`；超容量时中心租下一组；干完退租（`users==0` 停止本组→卸载核验→整组 release）。
+  2. 多卡模型 `cards>1` 必须整组租同一服务器上的多卡（qwen/moss/edit/h3ray `cards=2`）；缺卡无候选；71 单卡不候选。
+  3. 71 不运行 ComfyUI：移除/禁用 ComfyUI-only `flux2klein`/`nemotron`（中心 71 IMG `model_enabled=false`；中心 IMG models 表本来也无它们），不补 ComfyUI 依赖。
+  4. 71 先补齐非 ComfyUI 依赖后上线 IMG/VID：从 70 只读复制 `/opt/sd.cpp`、Docker 镜像 `tela:0.5.18*`/`raylight:2x3090`；71 已有 zimage/kandinsky6/tela-models 权重与 tools 脚本；同时将 71 `/opt/vLLM/asr/.venv` 的 `huggingface-hub` 0.32.0 升至 0.34.4 修复 qwen3-asr 503。
+  5. 71 最终可运行范围：IMG `zimage`/`h3`/`h3t`（`cards=1`）；VID `h3v`/`k6`（`cards=1`，`h3ray` `cards=2` 不候选）；TTS 12 模型（原生无 Docker）；ASR 5 模型；OCR/PADDLEOCR 保持；qwen/moss/edit 在 71 单卡不候选。
+- 与 §4.3 的关系：§4.3“组不得因请求结束而自动 release”的通用句对 IMG/VID/TTS 非驻留/按组租卡组按用户“干完退租”口径不适用，具体验收以 `docs/IMG-VID-TTS按组租卡运行规则-2026-12-17.md` 为准（与 ASR I7/TTS FN1 一致）；IMG/VID 当前 `_img_group_release_ref` 保留 resident 组为待修复缺口，不得当作已满足。
+- 已确认但未实施/未验证的缺口：IMG/VID 直连服务单实例/端口按 `svc_key`（同模型多组并行受限）、ComfyUI/容器单实例命名、IMG/VID `users==0` 干完退租未落地、IMG/VID 组级心跳指标仍为模型级汇总、TTS 同模型多组/容量待端到端验证、71 依赖与配置清理。
+- 状态标注：规划/实施中（截至 2026-12-17；0.39.88 已部署；本次未部署新代码；§8 验收清单全部待实施后验证）。

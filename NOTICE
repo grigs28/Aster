@@ -1,5 +1,8 @@
 ImageHub
 
+2026-12-17  状态（规划/实施中，未部署新代码）：
+- 0.39.88 已部署 50/71/70（代码 HEAD `7338f2f`）。用户已确认 IMG/VID/TTS 统一按组租卡规则（同模型多组并行、组内容量按 workers_map/concurrency、超容量租下一组、干完退租、多卡同机整组、71 单卡对 cards=2 不候选）与 71 依赖补齐/清理范围（移除 ComfyUI-only flux2klein/nemotron、只读复制 /opt/sd.cpp 与 tela/raylight 镜像、修复 ASR venv huggingface-hub 0.34.4），详见 `docs/IMG-VID-TTS按组租卡运行规则-2026-12-17.md`。截至本记录本轮规则实施与 71 依赖补齐尚未上线，不宣称已完成。
+
 2026-12-17  v0.39.88 域组释放核验仅判定本域残留进程（代码 HEAD `7338f2f`，已部署 50/71/70 2026-12-17 21:5x）：
 - 背景：生产 70/71 的 GPU0/1 上常驻外部 MinerU（gradio_app.py :7860）、PaddleOCR（VLLM::EngineCore）及 ComfyUI 进程；0.39.87 的 ASR/TTS/IMG 组释放核验以“目标卡存在任何计算进程”拒绝释放，实测 ASR 多任务完成后租约卡在 active/unknown、qwen3-asr-1.7b 心跳 available=false、释放重试循环反复 `/api/unload`。
 - 修复：`_asr_group_release_verified` 仅按 `asr_multi.workers` 标记判定 ASR 残留；`_tts_gpu_release_verified` 按 TTS 标记（含 `tts_service.tools`/`tools.api_server`/`api_v2.py` 等）；IMG `_img_group_gpus_clear` 按全部 IMG/VID 服务 argv 标记（含共享 `kandinsky6_service:app`、ComfyUI 路径）判定；同卡其它域/外部进程不再阻塞释放；nvidia-smi 不可用、argv 不可读/为空、标记计算异常均 fail-closed 拒绝释放。自动安全审查 3 项（共享模块标记、异常 fail-closed、TTS 标记范围）已在 `7338f2f` 收尾。
