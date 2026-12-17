@@ -6159,3 +6159,150 @@ def test_heartbeat_backend_comfy_hides_unexecutable_groups(monkeypatch):
     zs = [e for e in entries2 if e["model"] == "zimage"]
     assert len(zs) == 1
     assert zs[0]["group_id"] == _group_id("IMG", "zimage", [0, 1])
+
+
+def test_image_busy_includes_inst_stopping_cross_domain(monkeypatch):
+    """inst_stopping 窗口内跨域 _image_busy(gpus) 为 True；释放后归零。"""
+    monkeypatch.setattr(imagehub, "_sched", None)
+    with imagehub._SERVICE_GPUS_LOCK:
+        imagehub._SERVICE_GPUS.clear()
+        imagehub._SERVICE_GPUS["zimage@0"] = [0]
+    with imagehub._cond:
+        imagehub._state["active"] = 0
+        imagehub._state["switching"] = False
+        imagehub._state["image_pending"] = 0
+        imagehub._state["inst_active"] = {}
+        imagehub._state["inst_loading"] = {}
+        imagehub._state["inst_stopping"] = {"zimage@0": 1}
+    assert imagehub._image_busy(gpus=[0]) is True
+    assert imagehub._image_busy_target_gpus() == [0]
+    assert imagehub._image_busy(gpus=[1]) is False
+    # 释放 stopping 后归零
+    with imagehub._cond:
+        imagehub._state["inst_stopping"] = {}
+        imagehub._cond.notify_all()
+    assert imagehub._image_busy(gpus=[0]) is False
+    # 停止中实例用卡未知 fail-closed -> 全部冲突
+    with imagehub._cond:
+        imagehub._state["inst_stopping"] = {"mystery": 1}
+    assert imagehub._image_busy_target_gpus() is None
+    assert imagehub._image_busy(gpus=[0]) is True
+    with imagehub._cond:
+        imagehub._state["inst_stopping"] = {}
+
+
+def test_run_comfy_ensure_failure_marks_started_before_attempt(monkeypatch):
+    """ensure_comfy 尝试前（未存活时）即置 started，失败后可清理已拉起进程。"""
+    monkeypatch.setitem(imagehub._settings, "img_models", {})
+    _configure_model(monkeypatch, "qwen", [0, 1], {"0": 1, "1": 1}, 2,
+                     cards=2)
+    monkeypatch.setattr(imagehub, "_comfy_visible_gpus", lambda: [0, 1])
+    center = _Center()
+    _patch_center(monkeypatch, center)
+    ctx = imagehub._img_adopt_placement(
+        _request(_headers(model="qwen", gpus=(0, 1), workers=2,
+                          placement_id="plc_cf", request_id="req-cf",
+                          attempt_id="att-cf")),
+        "IMG", "qwen", backend="comfy")
+    imagehub._img_placement_tls_clear()
+    monkeypatch.setattr(imagehub, "_comfy_running",
+                        lambda timeout=2: False)
+    monkeypatch.setattr(imagehub, "ensure_comfy", lambda *a, **k: False)
+    with imagehub._img_placement_scope(ctx):
+        res = imagehub._run_comfy("qwen", "p", 64, 64, 1)
+    assert res.get("status") == "error"
+    entry = imagehub._img_group_snapshot(ctx["lease_id"])
+    assert entry is not None and entry.get("started") is True
+
+
+def test_gc_and_hydrate_do_not_resurrect_released_instance(monkeypatch):
+    """hydrate/gc 同一锁内删 store：已回收动态 key 不会被只读查询写回。"""
+    monkeypatch.setattr(imagehub, "_dyn_port_reserved", lambda p: False)
+    monkeypatch.setattr(imagehub, "_dyn_port_occupied", lambda p: False)
+    with mock.patch.object(imagehub, "_SVC_INSTANCES", {}):
+        d = imagehub._ensure_svc_instance("h3t@0")
+        assert d is not None
+        # 无 ledger/active 引用时 GC 同时清注册表与 store
+        imagehub._gc_svc_instance_key("h3t@0")
+        assert "h3t@0" not in imagehub._SVC_INSTANCES
+        assert "h3t@0" not in imagehub._svc_instance_store_load(strict=False)
+        # 之后只读查询不得复活旧定义
+        assert imagehub._svc_def("h3t@0") is None
+        assert "h3t@0" not in imagehub._SVC_INSTANCES
+
+
+def test_stop_instance_if_idle_gc_after_clearing_stopping(monkeypatch):
+    """_stop_instance_if_idle 清 inst_stopping 后补做动态实例 GC。"""
+    monkeypatch.setitem(imagehub._settings, "img_models", {})
+    _configure_model(monkeypatch, "h3t", [0], {"0": 1}, 1, cards=1)
+    monkeypatch.setattr(imagehub, "_dyn_port_reserved", lambda p: False)
+    monkeypatch.setattr(imagehub, "_dyn_port_occupied", lambda p: False)
+    with mock.patch.object(imagehub, "_SVC_INSTANCES", {}):
+        d = imagehub._ensure_svc_instance("h3t@0")
+        assert d is not None
+        with imagehub._SERVICE_GPUS_LOCK:
+            imagehub._SERVICE_GPUS.clear()
+            imagehub._SERVICE_GPUS["h3t@0"] = [0]
+        with imagehub._cond:
+            imagehub._state["inst_active"] = {}
+            imagehub._state["inst_loading"] = {}
+            imagehub._state["inst_stopping"] = {}
+        def fake_stop(k):
+            with imagehub._SERVICE_GPUS_LOCK:
+                imagehub._SERVICE_GPUS.pop(k, None)
+            return True
+        monkeypatch.setattr(imagehub, "stop_service", fake_stop)
+        assert imagehub._stop_instance_if_idle("h3t@0") is True
+        assert "h3t@0" not in imagehub._SVC_INSTANCES
+        assert "h3t@0" not in imagehub._svc_instance_store_load(strict=False)
+        with imagehub._cond:
+            assert not (imagehub._state.get("inst_stopping") or {}).get("h3t@0")
+
+
+def test_adopt_base_service_fallback_gpu_record_when_pid_env_missing(
+        monkeypatch):
+    """base 服务接管时 pid env 读取失败需按配置补 fallback GPU 记录。"""
+    monkeypatch.setitem(imagehub._settings, "img_models", {})
+    _configure_model(monkeypatch, "qwen", [1], {"1": 1}, 1)
+    monkeypatch.setattr(imagehub, "svc_alive",
+                        lambda k, timeout=3: k == "qwen")
+    monkeypatch.setattr(imagehub, "_img_record_service_gpus",
+                        lambda *a, **k: None)
+    monkeypatch.setattr(imagehub, "_save_state", lambda *_a: None)
+    monkeypatch.setattr(imagehub, "_discover_running_image_instance_keys",
+                        lambda: [])
+    with imagehub._SERVICE_GPUS_LOCK:
+        imagehub._SERVICE_GPUS.clear()
+    with imagehub._cond:
+        imagehub._state["inst_loaded"] = {}
+        imagehub._state["inst_active"] = {}
+        imagehub._state["inst_loading"] = {}
+        imagehub._state["loaded"] = None
+    imagehub._adopt_running_services()
+    with imagehub._SERVICE_GPUS_LOCK:
+        assert imagehub._SERVICE_GPUS.get("qwen") == [1]
+    with imagehub._cond:
+        assert (imagehub._state.get("inst_loaded") or {}).get("qwen") is True
+
+
+def test_discover_proc_instance_marker_keys_fallback(monkeypatch):
+    """store 损坏兜底：从 /proc 环境唯一标识发现动态实例键。"""
+    class _F:
+        def __init__(self, b):
+            self._b = b
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+        def read(self):
+            return self._b
+    real_listdir = os.listdir
+    monkeypatch.setattr(
+        imagehub.os, "listdir",
+        lambda p: ["123", "self"] if p == "/proc" else real_listdir(p))
+    def fake_open(path, *a, **k):
+        if str(path) == "/proc/123/environ":
+            return _F(b"PATH=/x\x00IMAGEHUB_SVC_INSTANCE=h3t@0\x00")
+        return _F(b"")
+    monkeypatch.setattr("builtins.open", fake_open)
+    assert imagehub._discover_proc_instance_marker_keys() == {"h3t@0"}
