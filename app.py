@@ -66,7 +66,7 @@ from fastapi.responses import (FileResponse, JSONResponse, HTMLResponse,
                               RedirectResponse, StreamingResponse)
 from starlette.middleware.sessions import SessionMiddleware
 from starlette.concurrency import run_in_threadpool
-from urllib.parse import quote, quote_from_bytes
+from urllib.parse import quote, quote_from_bytes, unquote, unquote_plus
 from pydantic import BaseModel
 try:
     from tts_multi.common import safe_kill
@@ -1088,7 +1088,7 @@ _FORWARD_PREFIXES = (
     "/v1/", "/api/compare", "/api/edit", "/api/design/", "/api/video/",
     "/api/tts/", "/api/asr/", "/api/status", "/api/models", "/api/queue",
     "/api/gpu", "/api/history", "/api/jobs/", "/image/", "/thumb/",
-    "/video/",
+    "/video/", "/ocr/mineru/", "/paddleocr/",
 )
 
 app = FastAPI(title="Aster")
@@ -1455,6 +1455,16 @@ class _ForwardLease:
             if not self._worker_started and self._counted:
                 self._counted = False
                 self._release_counted()
+
+    def retry_reset(self):
+        """节点明确 not_admitted 后进入新放置尝试：保留请求级准入计数，
+        仅重置本轮 worker 状态机（不释放 admission）。"""
+        with self._lock:
+            if self._outer_done or not self._worker_started:
+                return False
+            self._worker_started = False
+            self._worker_done = False
+            return True
 
     def response_handoff(self):
         """worker 已拿到上游响应，是否可交给响应流继续持有计数。"""
@@ -1906,11 +1916,15 @@ def _forward_extract_json_string_stream(spool, field="apikey", stop=None):
             d = json.loads(spool.read_all() or b"{}")
         except Exception:
             return ""
-        if isinstance(d, dict) and d.get("apikey"):
-            try:
-                return str(d.get("apikey"))
-            except Exception:
-                return ""
+        if isinstance(d, dict):
+            val = d.get(field)
+            if isinstance(val, str):
+                return val
+            if field == "apikey" and val:
+                try:
+                    return str(val)
+                except Exception:
+                    return ""
         return ""
     cur = _ForwardChunkCursor(spool.iter_chunks_sync(64 * 1024), stop=stop)
     try:
@@ -2368,6 +2382,651 @@ def _forward_raw_query(request):
     return ""
 
 
+# ==================== Task10：OCR/PADDLEOCR 命名空间与中心放置路由 ====================
+# 机器契约为 docs/contracts/ocr-paddleocr-routes.json；这里是中心实际映射表，
+# 测试逐条对齐（路径模式/方法/域/模型/kind/端口/object_kind/upstream_path）。
+_OCR_TARGET_PORTS = {"OCR": 5555, "PADDLEOCR": 5562}
+_OCR_NAMESPACE_PREFIX = {"OCR": "/ocr/mineru", "PADDLEOCR": "/paddleocr"}
+_OCR_PADDLE_ROUTE_TABLE = (
+    {"version": 1, "method": "POST", "path": "/ocr/mineru/file_parse",
+     "upstream_path": "/file_parse", "domain": "OCR", "model": "mineru",
+     "kind": "work", "target_port": 5555, "auth": "sso_or_api_key",
+     "object_kind": "task"},
+    {"version": 1, "method": "POST",
+     "path": "/ocr/mineru/api/upload_with_progress",
+     "upstream_path": "/api/upload_with_progress", "domain": "OCR",
+     "model": "mineru", "kind": "work", "target_port": 5555,
+     "auth": "sso_or_api_key", "object_kind": "upload"},
+    {"version": 1, "method": "POST", "path": "/ocr/mineru/api/queue/start",
+     "upstream_path": "/api/queue/start", "domain": "OCR",
+     "model": "mineru", "kind": "work", "target_port": 5555,
+     "auth": "sso_or_api_key", "object_kind": "task"},
+    {"version": 1, "method": "GET", "path": "/ocr/mineru/api/tasks",
+     "upstream_path": "/api/tasks", "domain": "OCR", "model": "mineru",
+     "kind": "aggregate", "target_port": 5555, "auth": "sso_or_api_key",
+     "object_kind": "task_collection"},
+    {"version": 1, "method": "GET", "path": "/ocr/mineru/api/task/{id}",
+     "upstream_path": "/api/task/{id}", "domain": "OCR", "model": "mineru",
+     "kind": "read", "target_port": 5555, "auth": "sso_or_api_key",
+     "object_kind": "task"},
+    {"version": 1, "method": "GET", "path": "/ocr/mineru/api/download_zip",
+     "upstream_path": "/api/download_zip", "domain": "OCR",
+     "model": "mineru", "kind": "read", "target_port": 5555,
+     "auth": "sso_or_api_key", "object_kind": "zip"},
+    {"version": 1, "method": "GET",
+     "path": "/ocr/mineru/api/v1/files/{id}/assets",
+     "upstream_path": "/api/v1/files/{id}/assets", "domain": "OCR",
+     "model": "mineru", "kind": "read", "target_port": 5555,
+     "auth": "sso_or_api_key", "object_kind": "asset"},
+    {"version": 1, "method": "GET", "path": "/ocr/mineru/asset",
+     "upstream_path": "/asset", "domain": "OCR", "model": "mineru",
+     "kind": "read", "target_port": 5555, "auth": "sso_or_api_key",
+     "object_kind": "asset"},
+    {"version": 1, "method": "GET",
+     "path": "/ocr/mineru/output/raw/{path:path}",
+     "upstream_path": "/output/raw/{path:path}", "domain": "OCR",
+     "model": "mineru", "kind": "read", "target_port": 5555,
+     "auth": "sso_or_api_key", "object_kind": "output"},
+    {"version": 1, "method": "GET", "path": "/ocr/mineru/api/version",
+     "upstream_path": "/api/version", "domain": "OCR", "model": "mineru",
+     "kind": "read", "target_port": 5555, "auth": "sso_or_api_key",
+     "object_kind": "none"},
+    {"version": 1, "method": "GET", "path": "/ocr/mineru/health",
+     "upstream_path": "/health", "domain": "OCR", "model": "mineru",
+     "kind": "health", "target_port": 5555, "auth": "sso_or_api_key",
+     "object_kind": "none"},
+    {"version": 1, "method": "GET", "path": "/ocr/mineru/",
+     "upstream_path": "/", "domain": "OCR", "model": "mineru",
+     "kind": "static", "target_port": 5555, "auth": "sso_or_api_key",
+     "object_kind": "none"},
+    {"version": 1, "method": "POST", "path": "/paddleocr/layout-parsing",
+     "upstream_path": "/layout-parsing", "domain": "PADDLEOCR",
+     "model": "vl", "kind": "work", "target_port": 5562,
+     "auth": "sso_or_api_key", "object_kind": "response_file"},
+    {"version": 1, "method": "POST", "path": "/paddleocr/ocr",
+     "upstream_path": "/ocr", "domain": "PADDLEOCR", "model": "v6",
+     "kind": "work", "target_port": 5562, "auth": "sso_or_api_key",
+     "object_kind": "response_file"},
+    {"version": 1, "method": "GET", "path": "/paddleocr/health",
+     "upstream_path": "/health", "domain": "PADDLEOCR", "model": None,
+     "kind": "health", "target_port": 5562, "auth": "sso_or_api_key",
+     "object_kind": "none"},
+)
+_OCR_ROUTE_REGEX_CACHE = {}
+
+
+def _ocr_route_regex(pattern):
+    rx = _OCR_ROUTE_REGEX_CACHE.get(pattern)
+    if rx is not None:
+        return rx
+    out = []
+    pos = 0
+    for m in re.finditer(r"\{([A-Za-z_][A-Za-z0-9_]*)(?::([A-Za-z]+))?\}", pattern):
+        out.append(re.escape(pattern[pos:m.start()]))
+        name, conv = m.group(1), m.group(2)
+        if conv == "path":
+            out.append(f"(?P<{name}>.+)")
+        else:
+            out.append(f"(?P<{name}>[^/]+)")
+        pos = m.end()
+    out.append(re.escape(pattern[pos:]))
+    rx = re.compile("^" + "".join(out) + "$")
+    _OCR_ROUTE_REGEX_CACHE[pattern] = rx
+    return rx
+
+
+def _forward_path_has_bad_segments(decoded_path):
+    if not isinstance(decoded_path, str) or not decoded_path.startswith("/"):
+        return True
+    if "\\" in decoded_path:
+        return True
+    # 只禁止路径穿越/空段；OCR output/raw 的其余编码内容保持原样
+    for seg in decoded_path.split("/"):
+        if seg in (".", ".."):
+            return True
+    return "//" in decoded_path
+
+
+def _ocr_route_match(method, path):
+    """按机器契约精确匹配中心 OCR/PADDLEOCR 路径（未知/未确认删除 fail-closed None）。"""
+    meth = str(method or "").upper()
+    if not isinstance(path, str) or _forward_path_has_bad_segments(path):
+        return None
+    for spec in _OCR_PADDLE_ROUTE_TABLE:
+        if spec["method"] != meth:
+            continue
+        if "{" in spec["path"]:
+            m = _ocr_route_regex(spec["path"]).match(path)
+            if not m:
+                continue
+            params = {k: m.group(k) for k in m.groupdict()}
+            if any(not v for v in params.values()):
+                return None
+            out = dict(spec)
+            out["params"] = params
+            return out
+        if spec["path"] == path:
+            out = dict(spec)
+            out["params"] = {}
+            return out
+    return None
+
+
+class _ForwardRouteError(Exception):
+    def __init__(self, status_code, detail="", *, reason="", headers=None):
+        self.status_code = int(status_code)
+        self.detail = str(detail or "forward route error")
+        self.reason = str(reason or "")
+        self.headers = headers or {}
+        super().__init__(self.detail)
+
+
+def _forward_route_error_response(exc):
+    payload = {"error": exc.detail}
+    if exc.reason:
+        payload["reason"] = exc.reason
+    return JSONResponse(payload, status_code=int(exc.status_code),
+                        headers=exc.headers or None)
+
+
+def _forward_namespace_raw_path(request, prefix, expected_decoded_path):
+    """剥离命名空间前缀并保留原始百分号编码；编码/解码不一致一律 400。"""
+    try:
+        raw = request.scope.get("raw_path")
+    except Exception:
+        raw = None
+    path = _forward_scope_path(request)
+    if not isinstance(raw, bytes) or not raw.startswith(b"/"):
+        raw = path.encode("utf-8")
+    prefix_b = prefix.encode("ascii")
+    if not path.startswith(prefix):
+        raise _ForwardRouteError(400, "非法命名空间路径", reason="namespace_prefix")
+    if not raw.startswith(prefix_b):
+        raise _ForwardRouteError(400, "命名空间路径编码不一致", reason="namespace_encoding")
+    rest = raw[len(prefix_b):]
+    try:
+        raw_up = quote_from_bytes(rest, safe=b"/:@!$&'()*+,;=-._~%")
+        decoded_rest = unquote(raw_up)
+    except Exception:
+        raise _ForwardRouteError(400, "命名空间路径编码非法", reason="namespace_encoding")
+    if decoded_rest != expected_decoded_path:
+        raise _ForwardRouteError(400, "命名空间路径解码不一致", reason="namespace_encoding")
+    if not raw_up.startswith("/"):
+        raw_up = "/" + raw_up
+    return raw_up
+
+
+# ---- 请求体字段读取（受现有有界暂存约束，不新增整包内存缓冲） ----
+def _forward_json_object_small(spool, limit=1024 * 1024):
+    if spool is None or getattr(spool, "size", 0) <= 0:
+        return {}
+    if spool.size > limit:
+        return None
+    try:
+        d = json.loads(spool.read_all() or b"{}")
+    except Exception:
+        return None
+    return d if isinstance(d, dict) else None
+
+
+def _forward_json_string_field(spool, field):
+    if spool is None or getattr(spool, "size", 0) <= 0:
+        return ""
+    if spool.size <= 1024 * 1024:
+        d = _forward_json_object_small(spool)
+        if isinstance(d, dict) and isinstance(d.get(field), str):
+            return d.get(field)
+        return ""
+    try:
+        return _forward_extract_json_string_stream(spool, field)
+    except Exception:
+        return ""
+
+
+def _forward_form_or_query_field(spool, request, field, max_scan=262144):
+    q = ""
+    try:
+        q = request.query_params.get(field) or ""
+    except Exception:
+        q = ""
+    if q:
+        return str(q)
+    if spool is None or getattr(spool, "size", 0) <= 0:
+        return ""
+    ct = str(_forward_header(request, "content-type", "")).lower()
+    try:
+        first = spool.iter_chunks_sync(65536)
+        buf = b""
+        try:
+            for chunk in first:
+                buf += chunk
+                if len(buf) >= max_scan:
+                    break
+        finally:
+            try:
+                first.close()
+            except Exception:
+                pass
+    except Exception:
+        return ""
+    if "multipart/form-data" in ct:
+        marker = ('name="%s"' % field).encode("utf-8")
+        idx = buf.find(marker)
+        if idx < 0:
+            return ""
+        head_end = buf.find(b"\r\n\r\n", idx)
+        if head_end < 0:
+            return ""
+        val_start = head_end + 4
+        val_end = buf.find(b"\r\n", val_start)
+        if val_end < 0:
+            val_end = len(buf)
+        try:
+            return buf[val_start:val_end].decode("utf-8", "strict").strip()
+        except Exception:
+            return ""
+    if "application/x-www-form-urlencoded" in ct:
+        m = re.search(rb"(?:^|&)" + re.escape(field.encode()) + rb"=([^&]+)", buf)
+        if m:
+            try:
+                return unquote_plus(m.group(1).decode("ascii", "ignore")).strip()
+            except Exception:
+                return ""
+    return ""
+
+
+def _forward_read_json_fields(spool, fields):
+    if spool is None or getattr(spool, "size", 0) <= 0:
+        return {}
+    if spool.size <= 1024 * 1024:
+        d = _forward_json_object_small(spool)
+        if not isinstance(d, dict):
+            return {}
+        return {k: d[k] for k in fields if k in d}
+    out = {}
+    for f in fields:
+        v = _forward_json_string_field(spool, f)
+        if v:
+            out[f] = v
+    return out
+
+
+# ---- 受管域模型解析与中心放置 ----
+_VIDEO_MODEL_TO_CONFIG = {"tela": "h3v", "h3ray": "h3ray",
+                          "h3v": "h3v", "raylight": "h3ray", "k6": "k6"}
+_DOMAIN_DEFAULT_MODEL = {
+    "IMG": "qwen", "VID": "h3v", "TTS": "qwen3-tts",
+    "ASR": "qwen3-asr-1.7b", "OCR": "mineru", "PADDLEOCR": "vl",
+}
+
+
+def _forward_domain_request_meta(domain, path, method, request, spool):
+    """返回 (model_or_None, input_servers_or_None) 供中心放置选候选。"""
+    dom = str(domain or "").upper()
+    body_field = ""
+    if method not in ("GET", "HEAD", "OPTIONS"):
+        ct = str(_forward_header(request, "content-type", "")).lower()
+        if "application/json" in ct or not ct or "+json" in ct:
+            body_field = _forward_json_string_field(spool, "model")
+        else:
+            body_field = _forward_form_or_query_field(spool, request, "model")
+    q_model = ""
+    try:
+        q_model = str(request.query_params.get("model") or "").strip()
+    except Exception:
+        q_model = ""
+    raw_model = str(body_field or q_model or "").strip()
+    if dom == "IMG":
+        if path in ("/api/edit",):
+            return "edit", None
+        if path.startswith("/v1/design/") or path.startswith("/api/design/"):
+            low = raw_model.lower()
+            key = "qwen" if not low else MODEL_ALIASES.get(low, raw_model)
+            return key, None
+        if path == "/v1/images/generations":
+            low = raw_model.lower()
+            if low in ("auto", "loaded", "current"):
+                return None, None
+            key = "qwen" if not low else MODEL_ALIASES.get(low, raw_model)
+            return key, None
+        if path == "/api/compare":
+            if raw_model:
+                low = raw_model.lower()
+                return MODEL_ALIASES.get(low, raw_model), None
+            return None, None
+        if raw_model:
+            low = raw_model.lower()
+            return MODEL_ALIASES.get(low, raw_model), None
+        return None, None
+    if dom == "VID":
+        if raw_model:
+            return _VIDEO_MODEL_TO_CONFIG.get(raw_model.lower(), raw_model), None
+        if path == "/api/video/generations":
+            return "h3v", None
+        return None, None
+    if dom == "TTS":
+        return (raw_model or "qwen3-tts"), None
+    if dom == "ASR":
+        if raw_model:
+            return raw_model, None
+        if path == "/v1/audio/transcriptions":
+            return "qwen3-asr-1.7b", None
+        return None, None
+    return None, None
+
+
+def _forward_domain_configured_models(domain, input_servers=None):
+    dom = str(domain or "").upper()
+    allowed = placement.input_server_set(input_servers)
+    models = set()
+    for sid, server in _cluster_server_entries():
+        if allowed is not None and sid not in allowed:
+            continue
+        if not isinstance(server, dict):
+            continue
+        try:
+            rows = placement.effective_models(server, dom)
+        except Exception:
+            rows = []
+        for row in rows:
+            if (isinstance(row, dict) and row.get("enabled") is True
+                    and isinstance(row.get("model"), str)
+                    and row.get("model")):
+                models.add(row["model"])
+    return sorted(models)
+
+
+def _forward_pick_model(domain, input_servers=None, now=None):
+    dom = str(domain or "").upper()
+    if now is None:
+        now = time.time()
+    models = _forward_domain_configured_models(dom, input_servers)
+    cands = []
+    for m in models:
+        try:
+            cands.extend(_cluster_placement_candidates(
+                dom, m, now=now, input_servers=input_servers))
+        except Exception:
+            continue
+    if cands:
+        try:
+            ranked = placement.rank_candidates(cands, now)
+        except Exception:
+            ranked = []
+        if ranked:
+            return ranked[0]["model"]
+    default = _DOMAIN_DEFAULT_MODEL.get(dom, "")
+    if default and (not models or default in models):
+        return default
+    return models[0] if models else default
+
+
+def _forward_make_request_ids(owner):
+    """生成按字节限长的 request_id/attempt_id（三列复合主键 openGauss B-tree 安全）。
+
+    默认各 34 字节；当 owner 较长时自动缩短，使 owner+request_id+attempt_id
+    总字节不超过 200。
+    """
+    try:
+        owner_b = len(str(owner).encode("utf-8"))
+    except Exception:
+        owner_b = 9999
+    budget = 200 - owner_b
+    if budget < 12:
+        raise _ForwardRouteError(401, "身份标识过长", reason="owner_too_long")
+    each = budget // 2
+    n_hex = min(16, max(1, (each - 2) // 2))
+    rid = "r_" + secrets.token_hex(n_hex)
+    aid = "a_" + secrets.token_hex(n_hex)
+    return rid, aid
+
+
+def _forward_new_attempt_id(owner, used=()):
+    try:
+        owner_b = len(str(owner).encode("utf-8"))
+    except Exception:
+        owner_b = 9999
+    budget = 200 - owner_b
+    if budget < 12:
+        raise _ForwardRouteError(401, "身份标识过长", reason="owner_too_long")
+    each = budget // 2
+    n_hex = min(16, max(1, (each - 2) // 2))
+    for _ in range(8):
+        aid = "a_" + secrets.token_hex(n_hex)
+        if aid not in used:
+            return aid
+    raise _ForwardRouteError(503, "无法生成唯一 attempt_id", reason="id_exhausted")
+
+
+async def _forward_place_for_route(domain, model, owner, input_servers,
+                                   request_id, attempt_id, exclude=None):
+    dom = str(domain or "").upper()
+    if not owner or not placement_runtime._valid_owner(owner):
+        raise _ForwardRouteError(401, "需要登录或 API Key", reason="owner")
+    rid = request_id or _forward_make_request_ids(owner)[0]
+    aid = attempt_id or _forward_make_request_ids(owner)[1]
+    chosen = model
+    if not chosen:
+        chosen = _forward_pick_model(dom, input_servers)
+    if not chosen:
+        raise _ForwardRouteError(400, "未知模型", reason="model")
+    try:
+        return await _cluster_place(
+            dom, chosen, owner, request_id=rid, attempt_id=aid,
+            input_servers=input_servers, exclude=exclude, ttl_s=900)
+    except placement_runtime.PlacementError as exc:
+        raise _ForwardRouteError(
+            getattr(exc, "status_code", 503) or 503,
+            getattr(exc, "detail", str(exc)) or "放置失败",
+            reason="placement_" + type(exc).__name__.lower()) from exc
+    except Exception as exc:
+        logger.warning("center placement failed", exc_info=True)
+        raise _ForwardRouteError(503, "放置存储故障", reason="placement_storage") from exc
+
+
+def _forward_target_base(server_id, target_port):
+    s = _agent_server_cfg(server_id)
+    host = _agent_host(s) if isinstance(s, dict) else ""
+    if not s or not host:
+        raise _ForwardRouteError(503, "域目标不可用", reason="no_address")
+    tok = str(_fwd_tokens().get(server_id) or "")
+    if not tok:
+        raise _ForwardRouteError(503, "域目标不可用", reason="no_agent_token")
+    port = _agent_port(s)
+    return f"http://{host}:{port}/agent/proxy/{int(target_port)}", tok
+
+
+def _forward_principal(request, state=None):
+    """统一转发身份 -> (owner, is_admin)；owner 与对象/历史权限口径一致。"""
+    state = state if isinstance(state, dict) else {}
+    try:
+        admin_token = _admin_token_ok(request)
+    except Exception:
+        admin_token = False
+    if request is not None:
+        try:
+            user = _request_user(request)
+        except Exception:
+            user = {}
+        if isinstance(user, dict) and user:
+            try:
+                owner = _request_identity(request, None)
+            except Exception:
+                owner = ""
+            if owner and not owner.endswith(":anonymous"):
+                return owner, bool(user.get("is_admin")) or admin_token
+    candidates = []
+    if request is not None:
+        try:
+            auth = request.headers.get("authorization", "")
+        except Exception:
+            auth = ""
+        if auth.lower().startswith("bearer "):
+            candidates.append(auth[7:].strip())
+        try:
+            qvals = request.query_params.getlist("apikey")
+        except Exception:
+            qvals = []
+        if qvals:
+            candidates.append(str(qvals[0] or "").strip())
+        try:
+            xk = str(request.headers.get("x-api-key") or "").strip()
+        except Exception:
+            xk = ""
+        if xk:
+            candidates.append(xk)
+    bk = str(state.get("body_apikey") or "").strip()
+    if bk:
+        candidates.append(bk)
+    for key in candidates:
+        if not key:
+            continue
+        try:
+            ok, info = _key_valid(key)
+        except Exception:
+            ok, info = False, None
+        if ok and info and info.get("name") != "anonymous":
+            owner = "key:" + _hash_key(key)
+            admin = (bool(info.get("is_admin") or info.get("role") == "admin")
+                     or admin_token)
+            return owner, admin
+    if admin_token:
+        return "token:admin", True
+    return "", False
+
+
+def _forward_select_placement_model_headers(placement):
+    if not isinstance(placement, dict):
+        return {}
+    gpus = placement.get("gpus")
+    try:
+        gpus_json = json.dumps(sorted(int(g) for g in (gpus or [])),
+                               separators=(",", ":"))
+    except Exception:
+        gpus_json = "[]"
+    return {
+        "X-Aster-Placement-Id": str(placement.get("placement_id") or ""),
+        "X-Aster-Request-Id": str(placement.get("request_id") or ""),
+        "X-Aster-Attempt-Id": str(placement.get("attempt_id") or ""),
+        "X-Aster-Model": str(placement.get("model") or ""),
+        "X-Aster-Group-Id": str(placement.get("group_id") or ""),
+        "X-Aster-Gpus": gpus_json,
+        "X-Aster-Workers": str(int(placement.get("workers") or 0)),
+        "X-Aster-Mem-Budget-Mb": str(int(placement.get("mem_budget_mb") or 0)),
+    }
+
+
+async def _forward_build_plan(request, path, method, spool, state, *,
+                              request_id, attempt_id, exclude=None):
+    """为受管域解析 (domain, model, upstream path/query, input_servers) 并预分配 placement。"""
+    dom = _path_domain(path)
+    if not dom:
+        raise _ForwardRouteError(503, "域目标不可用", reason="no_domain")
+    owner, is_admin = _forward_principal(request, state)
+    upstream_raw_path = None
+    query_override = None
+    input_servers = None
+    model = None
+    target_port = 5569
+    if dom in ("OCR", "PADDLEOCR"):
+        route = _ocr_route_match(method, path)
+        if route is None:
+            raise _ForwardRouteError(404, "not found", reason="unknown_ocr_route")
+        if not owner and not is_admin:
+            raise _ForwardRouteError(401, "需要登录或 API Key", reason="auth")
+        if route["kind"] == "aggregate":
+            resp = _forward_ocr_aggregate_response(
+                request, owner=owner, is_admin=is_admin)
+            return {"mode": "response", "response": resp}
+        prepared = _forward_ocr_prepare_request(
+            request, route, path, spool, owner=owner, is_admin=is_admin)
+        if prepared.get("mode") == "response":
+            return prepared
+        upstream_raw_path = prepared["upstream_raw_path"]
+        query_override = prepared.get("query_override")
+        input_servers = prepared.get("input_servers")
+        model = route["model"]
+        target_port = route["target_port"]
+        domain = route["domain"]
+    else:
+        domain = dom
+        if not owner and not is_admin:
+            raise _ForwardRouteError(401, "需要登录或 API Key", reason="auth")
+        model, input_servers = _forward_domain_request_meta(
+            dom, path, method, request, spool)
+    if not owner:
+        # 仅有管理员令牌等无普通 owner 时使用稳定系统 owner
+        owner = "token:admin"
+    placement = await _forward_place_for_route(
+        domain, model, owner, input_servers, request_id, attempt_id, exclude)
+    sid = str(placement.get("server_id") or "")
+    base, token = _forward_target_base(sid, target_port)
+    if upstream_raw_path is None:
+        upstream_raw_path = _forward_raw_path(request, path)
+    if query_override is None:
+        query_override = _forward_raw_query(request)
+    return {
+        "mode": "forward", "domain": domain,
+        "model": placement.get("model"), "target_port": int(target_port),
+        "url_prefix": base, "token": token, "server_id": sid,
+        "url_path": upstream_raw_path, "query": query_override,
+        "placement": placement, "owner": owner, "is_admin": is_admin,
+    }
+
+
+def _forward_ocr_prepare_request(request, route, path, spool, *, owner, is_admin):
+    """OCR/PA 命名空间请求预处理（prefix strip；对象定位/重写在 Task10 组3实现）。"""
+    domain = route["domain"]
+    prefix = _OCR_NAMESPACE_PREFIX[domain]
+    upstream_decoded = path[len(prefix):] or "/"
+    upstream_raw = _forward_namespace_raw_path(request, prefix, upstream_decoded)
+    kind = route["kind"]
+    if kind == "work" or route.get("object_kind") == "none" or kind in ("health", "static"):
+        # work 路由仍解析定位字段作为候选硬约束（无定位字段则 None）
+        fields = {}
+        if kind == "work":
+            jd = _forward_read_json_fields(spool, [
+                "object_id", "upload_id", "file_id", "voice_id"])
+            for k in ("object_id", "upload_id", "file_id", "voice_id"):
+                v = jd.get(k)
+                if not isinstance(v, str) or not v:
+                    qv = _forward_form_or_query_field(spool, request, k)
+                    v = qv
+                if isinstance(v, str) and v:
+                    fields[k] = v
+            input_servers = None
+            if fields:
+                try:
+                    input_servers = _cluster_objects_call(
+                        lambda conn: cluster_objects.resolve_input_servers(
+                            conn, fields, viewer_owner=owner,
+                            is_admin=is_admin), write=False)
+                except Exception as exc:
+                    raise _ForwardRouteError(
+                        404, "输入对象不存在或无权访问",
+                        reason="input_location") from exc
+                if input_servers == set():
+                    raise _ForwardRouteError(
+                        404, "输入对象不存在或无权访问",
+                        reason="input_location")
+        else:
+            input_servers = None
+        return {"upstream_raw_path": upstream_raw, "query_override": None,
+                "input_servers": input_servers}
+    return _forward_ocr_prepare_object(
+        request, route, path, upstream_raw, owner=owner, is_admin=is_admin)
+
+
+def _forward_ocr_aggregate_response(request, *, owner, is_admin):
+    return JSONResponse({"ok": False, "detail": "aggregate 未实现"},
+                        status_code=503)
+
+
+def _forward_ocr_prepare_object(request, route, path, upstream_raw, *,
+                                owner, is_admin):
+    raise _ForwardRouteError(404, "对象不存在", reason="object_location")
+
+
 def _forward_signed_headers(base_headers, sess_user, token):
     """每次实际发送尝试前重新生成身份签名（60s exp + 一次性 nonce）。"""
     headers = dict(base_headers)
@@ -2690,9 +3349,10 @@ def _forward_connection_tokens(items):
 class _ForwardUpstreamFinalizer:
     """幂等释放上游响应与在途转发计数（响应 __call__ finally 兜底）。"""
 
-    def __init__(self, resp, lease: _ForwardLease):
+    def __init__(self, resp, lease: _ForwardLease, on_done=None):
         self._resp = resp
         self._lease = lease
+        self._on_done = on_done
         self._lock = threading.Lock()
         self._done = False
 
@@ -2703,9 +3363,19 @@ class _ForwardUpstreamFinalizer:
             self._done = True
             resp = self._resp
             self._resp = None
+
+        def _done():
+            try:
+                self._lease.worker_done()
+            finally:
+                if self._on_done is not None:
+                    try:
+                        self._on_done()
+                    except Exception:
+                        pass
         # close 与计数解耦：后台线程显式 close 完成后才释放 lease，避免
         # close 阻塞期间 deploy gate 误判空闲；事件循环本身不等待 close。
-        _forward_close_and_release(resp, self._lease.worker_done)
+        _forward_close_and_release(resp, _done)
 
 
 class _ForwardBodyIterator:
@@ -2910,6 +3580,7 @@ async def _center_forward_inner(request: Request, call_next, path: str,
         #    不整体读回内存，且受总时限约束；读盘故障/提取超时按 503
         if body_auth:
             try:
+                apikey = ""
                 if spool.on_disk:
                     apikey = await _forward_extract_apikey_bounded(spool)
                     ok = False
@@ -2919,7 +3590,18 @@ async def _center_forward_inner(request: Request, call_next, path: str,
                         except Exception:
                             ok = False
                 else:
-                    ok = bool(_forward_auth_ok(request, spool.read_all()))
+                    body_raw = spool.read_all()
+                    ok = bool(_forward_auth_ok(request, body_raw))
+                    if ok:
+                        try:
+                            bd = json.loads(body_raw or b"{}")
+                        except Exception:
+                            bd = {}
+                        if isinstance(bd, dict) and isinstance(bd.get("apikey"), str):
+                            apikey = bd["apikey"].strip()
+                if ok and apikey:
+                    if isinstance(state, dict):
+                        state["body_apikey"] = apikey
             except _ForwardExtractTimeout:
                 return JSONResponse(
                     {"error": "请求体校验超时", "reason": "body_auth_timeout"},
@@ -2944,9 +3626,109 @@ async def _center_forward_inner(request: Request, call_next, path: str,
             spool.close()
 
 
+class _ForwardPlacementGuard:
+    """单次转发尝试的 placement 生命周期（sent/abort/finish 幂等、不阻塞事件循环持锁）。"""
+
+    def __init__(self, manager, placement_id):
+        self._manager = manager
+        self._pid = str(placement_id or "")
+        self._lock = threading.Lock()
+        self._started = False
+        self._sent = False
+        self._done = False
+
+    def begin(self):
+        with self._lock:
+            if self._done or self._started:
+                return False
+            self._started = True
+            return True
+
+    def is_done(self):
+        with self._lock:
+            return self._done
+
+    def sent(self):
+        with self._lock:
+            return self._sent
+
+    def abort_if_not_started(self):
+        with self._lock:
+            if self._done or self._started:
+                return False
+            self._done = True
+        try:
+            self._manager.abort_placement(self._pid, sent=False)
+        except Exception:
+            logger.warning("placement abort(unsent) failed", exc_info=True)
+        return True
+
+    def mark_sent(self):
+        with self._lock:
+            if self._done:
+                return False
+            self._sent = True
+        try:
+            self._manager.mark_sent(self._pid)
+        except Exception:
+            logger.warning("placement mark_sent failed", exc_info=True)
+        return True
+
+    def abort(self, sent=None):
+        with self._lock:
+            if self._done:
+                return False
+            self._done = True
+            use_sent = bool(self._sent or sent)
+        try:
+            self._manager.abort_placement(self._pid, sent=use_sent)
+        except Exception:
+            logger.warning("placement abort failed", exc_info=True)
+        return True
+
+    def reject(self, status_code, body):
+        with self._lock:
+            if self._done:
+                return None
+            self._done = True
+        try:
+            return self._manager.reject_placement(self._pid, status_code, body)
+        except Exception:
+            logger.warning("placement reject failed", exc_info=True)
+            return None
+
+    def finish(self):
+        with self._lock:
+            if self._done:
+                return False
+            self._done = True
+        try:
+            self._manager.finish_placement(self._pid)
+        except Exception:
+            logger.warning("placement finish failed", exc_info=True)
+        return True
+
+
+def _forward_read_body_bounded_sync(resp, limit=65536):
+    """有界读取上游错误响应体（用于识别 not_admitted JSON）；超限返回 None。"""
+    buf = bytearray()
+    while True:
+        want = min(65536, int(limit) - len(buf) + 1)
+        if want <= 0:
+            return None
+        chunk = _forward_read_response(resp, want)
+        if not chunk:
+            break
+        buf.extend(chunk)
+        if len(buf) > int(limit):
+            return None
+    return bytes(buf)
+
+
 async def _center_forward_authorized(request: Request, call_next, path: str,
                                      spool, lease: _ForwardLease,
                                      state=None):
+    state = state if isinstance(state, dict) else {}
     target, token, tsid = _forward_target(path)
     if target == "ERR":
         return JSONResponse({"error": "域目标不可用",
@@ -2976,7 +3758,7 @@ async def _center_forward_authorized(request: Request, call_next, path: str,
         if lk in _FORWARD_REQUEST_DROP or lk in conn_tokens:
             continue
         # 受信放置头（x-aster-*，大小写不敏感）客户端一律不得自带：与域/路径
-        # 无关地在此剥离；中心注入只能发生在本过滤之后（见上方常量说明）
+        # 无关地在此剥离；中心注入只能发生在本过滤之后
         if lk.startswith(_FORWARD_TRUSTED_HEADER_PREFIX):
             continue
         base_headers[k] = v
@@ -2985,92 +3767,226 @@ async def _center_forward_authorized(request: Request, call_next, path: str,
         sess_user = {}
     else:
         sess_user = dict(sess_user)
-    url_path = _forward_raw_path(request, path)
-    url = target + url_path
-    query = _forward_raw_query(request)
-    if query:
-        url += "?" + query
-    method = request.method
     body_size = spool.size
+    fixed_request_id = None
+    used_attempts = set()
+    exclude = []
+    placement_manager = None
 
-    def _do():
-        if not lease.worker_start():
-            # 外层已结束且 worker 尚未启动：禁止迟到的上游转发/签名
-            return _FORWARD_WORKER_SKIPPED
-        data = None
-        close_data = None
-        resp = None
-        try:
-            data, close_data = spool.make_request_data()
-            # 实际发送前才签身份（等待期间不生成 nonce）
-            headers = _forward_signed_headers(base_headers, sess_user, token)
-            if body_size > 0:
-                headers["Content-Length"] = str(body_size)
-            req = urllib.request.Request(
-                url, data=data, headers=headers, method=method)
+    for _attempt_no in range(8):
+        placement_guard = None
+        placement = None
+        placement_id = ""
+        url_path = None
+        query = None
+        target_base = target
+        if target == _FORWARD_PLACE:
+            owner_hint, _adm = _forward_principal(request, state)
+            if not owner_hint:
+                owner_hint = "token:admin"
+            if fixed_request_id is None:
+                fixed_request_id, _aid0 = _forward_make_request_ids(owner_hint)
             try:
-                resp = _AGENT_OPENER.open(req, timeout=900)
-                status = getattr(resp, "status", 0)
-                hdrs = list(resp.headers.items()) if resp.headers else []
-            except urllib.error.HTTPError as e:
-                resp = e
-                status = e.code
-                hdrs = list(e.headers.items()) if e.headers else []
-            if not lease.response_handoff():
-                # 外层已取消/结束：关闭与计数交后台 close 完成后一起释放
-                _forward_close_and_release(resp, lease.worker_done)
+                attempt_id = _forward_new_attempt_id(owner_hint, used_attempts)
+                plan = await _forward_build_plan(
+                    request, path, request.method, spool, state,
+                    request_id=fixed_request_id, attempt_id=attempt_id,
+                    exclude=tuple(exclude) if exclude else None)
+            except _ForwardRouteError as exc:
+                if placement_guard is not None:
+                    placement_guard.abort_if_not_started()
+                return _forward_route_error_response(exc)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.warning("forward route plan failed", exc_info=True)
+                return JSONResponse({"error": "域目标不可用",
+                                     "reason": "route_plan_failed"},
+                                    status_code=503)
+            if not isinstance(plan, dict):
+                return JSONResponse({"error": "域目标不可用",
+                                     "reason": "route_plan_failed"},
+                                    status_code=503)
+            if plan.get("mode") == "response":
+                resp = plan.get("response")
+                if resp is not None:
+                    return resp
+                return JSONResponse({"error": "域目标不可用",
+                                     "reason": "route_plan_failed"},
+                                    status_code=503)
+            placement = plan.get("placement")
+            if not isinstance(placement, dict) or not placement.get("placement_id"):
+                return JSONResponse({"error": "域目标不可用",
+                                     "reason": "placement_missing"},
+                                    status_code=503)
+            placement_id = str(placement.get("placement_id") or "")
+            placement_manager = _get_placement_manager()
+            placement_guard = _ForwardPlacementGuard(
+                placement_manager, placement_id)
+            target_base = plan.get("url_prefix") or ""
+            token = plan.get("token") or ""
+            tsid = plan.get("server_id") or ""
+            url_path = plan.get("url_path")
+            query = plan.get("query")
+            used_attempts.add(placement.get("attempt_id") or "")
+        if url_path is None:
+            url_path = _forward_raw_path(request, path)
+        if query is None:
+            query = _forward_raw_query(request)
+        url = target_base + url_path
+        if query:
+            url += "?" + query
+        attempt_headers = dict(base_headers)
+        if placement is not None:
+            # 受信头只能来自已选 placement 记录；在客户端头过滤完成之后注入
+            attempt_headers.update(
+                _forward_select_placement_model_headers(placement))
+        method = request.method
+
+        def _do(headers_base=attempt_headers, req_url=url,
+                req_token=token, guard=placement_guard):
+            if not lease.worker_start():
+                if guard is not None:
+                    guard.abort_if_not_started()
                 return _FORWARD_WORKER_SKIPPED
-            return status, hdrs, resp
-        except BaseException:
-            if resp is not None:
-                _forward_close_and_release(resp, lease.worker_done)
-            else:
+            if guard is not None and not guard.begin():
                 lease.worker_done()
-            raise
-        finally:
-            if close_data is not None:
+                return _FORWARD_WORKER_SKIPPED
+            data = None
+            close_data = None
+            resp = None
+            sent_attempt = False
+            try:
+                data, close_data = spool.make_request_data()
+                # 实际发送前才签身份（等待期间不生成 nonce）
+                headers = _forward_signed_headers(
+                    headers_base, sess_user, req_token)
+                if body_size > 0:
+                    headers["Content-Length"] = str(body_size)
+                req = urllib.request.Request(
+                    req_url, data=data, headers=headers, method=method)
+                sent_attempt = True
+                if guard is not None:
+                    guard.mark_sent()
                 try:
-                    close_data()
+                    resp = _AGENT_OPENER.open(req, timeout=900)
+                    status = getattr(resp, "status", 0)
+                    hdrs = list(resp.headers.items()) if resp.headers else []
+                except urllib.error.HTTPError as e:
+                    resp = e
+                    status = e.code
+                    hdrs = list(e.headers.items()) if e.headers else []
+                if not lease.response_handoff():
+                    if guard is not None:
+                        guard.abort(sent=True)
+                    # 外层已取消/结束：关闭与计数交后台 close 完成后一起释放
+                    _forward_close_and_release(resp, lease.worker_done)
+                    return _FORWARD_WORKER_SKIPPED
+                return status, hdrs, resp
+            except BaseException:
+                if guard is not None:
+                    try:
+                        guard.abort(sent=bool(sent_attempt or guard.sent()))
+                    except Exception:
+                        pass
+                if resp is not None:
+                    _forward_close_and_release(resp, lease.worker_done)
+                else:
+                    lease.worker_done()
+                raise
+            finally:
+                if close_data is not None:
+                    try:
+                        close_data()
+                    except Exception:
+                        pass
+
+        try:
+            result = await run_in_threadpool(_do)
+        except asyncio.CancelledError:
+            if placement_guard is not None:
+                placement_guard.abort_if_not_started()
+            raise
+        except Exception:
+            if placement_guard is not None:
+                placement_guard.abort_if_not_started()
+                if not placement_guard.is_done():
+                    placement_guard.abort(sent=placement_guard.sent())
+            # 工作线程未启动即失败时由外层 outer_done 释放；已由 _do 的
+            # worker_done 释放则为幂等 no-op。
+            return JSONResponse({"error": "域 API 不可达",
+                                 "reason": "domain_unreachable"},
+                                status_code=503)
+        if result is _FORWARD_WORKER_SKIPPED:
+            if placement_guard is not None:
+                placement_guard.abort_if_not_started()
+                if not placement_guard.is_done():
+                    placement_guard.abort(sent=placement_guard.sent())
+            return JSONResponse({"error": "域 API 不可达",
+                                 "reason": "domain_unreachable"},
+                                status_code=503)
+        status, hdrs, resp = result
+        resp_conn_tokens = _forward_connection_tokens(hdrs)
+        skip = _FORWARD_HOP_BY_HOP | resp_conn_tokens | {
+            "content-length", "set-cookie"}
+        out_headers = {}
+        ctype = None
+        for k, v in hdrs:
+            lk = k.lower()
+            if lk in skip:
+                continue
+            out_headers[k] = v
+            if lk == "content-type":
+                ctype = v
+        if placement_guard is not None and int(status or 0) in (400, 429, 503):
+            body = await run_in_threadpool(
+                _forward_read_body_bounded_sync, resp, 65536)
+            if body is not None and placement_runtime.is_not_admitted_rejection(
+                    status, body, placement_id):
+                # 节点明确未接单且未执行：结束旧尝试并换候选/重新等待（新 attempt_id）
+                placement_guard.reject(status, body)
+                try:
+                    _forward_close_response(resp)
                 except Exception:
                     pass
-
-    try:
-        result = await run_in_threadpool(_do)
-    except asyncio.CancelledError:
-        # 工作线程若已启动，结束时会由 response_handoff()/worker_done 释放
-        raise
-    except Exception:
-        # 工作线程未启动即失败时由外层 outer_done 释放；已由 _do 的
-        # worker_done 释放则为幂等 no-op。
-        return JSONResponse({"error": "域 API 不可达", "reason": "domain_unreachable"},
-                            status_code=503)
-    if result is _FORWARD_WORKER_SKIPPED:
-        return JSONResponse({"error": "域 API 不可达", "reason": "domain_unreachable"},
-                            status_code=503)
-    status, hdrs, resp = result
-    resp_conn_tokens = _forward_connection_tokens(hdrs)
-    skip = _FORWARD_HOP_BY_HOP | resp_conn_tokens | {
-        "content-length", "set-cookie"}
-    out_headers = {}
-    ctype = None
-    for k, v in hdrs:
-        lk = k.lower()
-        if lk in skip:
-            continue
-        out_headers[k] = v
-        if lk == "content-type":
-            ctype = v
-
-    finalizer = _ForwardUpstreamFinalizer(resp, lease)
-    body_iterator = _ForwardBodyIterator(
-        resp, finalizer, _FORWARD_RESPONSE_CHUNK_SIZE)
-    try:
-        return _ForwardStreamingResponse(
-            body_iterator, status_code=status, headers=out_headers,
-            media_type=ctype, finalizer=finalizer)
-    except BaseException:
-        finalizer()
-        raise
+                lease.retry_reset()
+                exclude.append((placement.get("server_id"),
+                                placement.get("group_id")))
+                continue
+            if body is not None:
+                # 未携带完整 not_admitted 信号：结果不明，不重放/不按请求释放
+                placement_guard.reject(status, body)
+                try:
+                    _forward_close_response(resp)
+                except Exception:
+                    pass
+                lease.worker_done()
+                return Response(content=body, status_code=status,
+                                headers=out_headers, media_type=ctype)
+            placement_guard.abort(sent=True)
+            try:
+                _forward_close_response(resp)
+            except Exception:
+                pass
+            lease.worker_done()
+            return JSONResponse({"error": "上游响应非法",
+                                 "reason": "unconfirmed_failure"},
+                                status_code=502)
+        finalizer = _ForwardUpstreamFinalizer(
+            resp, lease,
+            on_done=(placement_guard.finish
+                     if placement_guard is not None else None))
+        body_iterator = _ForwardBodyIterator(
+            resp, finalizer, _FORWARD_RESPONSE_CHUNK_SIZE)
+        try:
+            return _ForwardStreamingResponse(
+                body_iterator, status_code=status, headers=out_headers,
+                media_type=ctype, finalizer=finalizer)
+        except BaseException:
+            finalizer()
+            raise
+    return JSONResponse({"error": "放置重试次数超限",
+                         "reason": "not_admitted_limit"}, status_code=502)
 
 app.add_middleware(SessionMiddleware, secret_key=SESSION_SECRET,
                    session_cookie="imagehub_session", max_age=8 * 3600,
