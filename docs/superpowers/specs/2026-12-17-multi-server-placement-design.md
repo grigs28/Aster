@@ -1,7 +1,7 @@
 # Aster 多服务器模型级放置设计
 
 日期：2026-12-17
-状态：**用户已确认，实施中；0.39.83 未部署；任务 1–7 及安全回补（7b、5b）已审查通过并推送（`697d2f0..51e25a8`），待维护窗口部署；任务 8 起进行中**。0.39.82 独立不可变租约组规则已部署 50/70/71 并继续保留。
+状态：**用户已确认，实施中；0.39.83/0.39.84 未部署；任务 1–8 及安全回补（7b、5b、任务 8 fix round 1–4）已审查通过并推送（至 `2608c52`），待维护窗口部署；任务 9 起进行中**。0.39.82 独立不可变租约组规则已部署 50/70/71 并继续保留。
 权威来源：用户最新决定 + `docs/GPU卡池多机调度方案-2026-12-14.md`；旧静态路由条款（`domain_targets`、固定节点、受管域 `DOMAIN_URL` 回退、中心无模型知识、OCR/PA 直连排除）被本设计取代。
 配套外部契约：[OCR/PADDLEOCR 中心多机接入改造要求](../../OCR-PADDLEOCR中心多机接入改造要求-2026-12-17.md)；机器路由契约：[ocr-paddleocr-routes.json](../../contracts/ocr-paddleocr-routes.json)
 
@@ -263,3 +263,12 @@ Aster 实现命名空间路由、候选、placement/adopt、对象索引和权�
 - 模型启用语义：标准行 `enabled` > `model_enabled` > 旧行含 gpus/workers 才启用，否则未配置不自动启用（`CLAUDE.md` 旧描述已过时）。
 - 尚未部署：生产仍为 0.39.82；部署待 70 OCR 心跳恢复（对方正在 70 部署 PADDLEOCR/MinerU 并保持该两域启用，用户指示不改其配置）与维护窗口。部署将一并带上 70/71 的 `index.html` 更新到 0.39.81+ 版本，以及 70/71 的 `tts_multi/workers/qwen3_tts_proxy_worker.py` 带上 0.39.70 网关回调信任边界改动。
 - 已知待办：Task 10 才切换业务路由并登记/注入受信头；节点纵深（无身份无 Key 只放行只读）未做；外部 MinerU/PADDLEOCR/Agent 未接入；openGauss 新表已在 50 只回滚探针验证，生产首次建表待部署后观察日志；每来源 IP 口径沿用 ASGI client 地址（nginx XFF 信任链已核实）；网关 `main()` `--host` 默认 0.0.0.0 留待任务 10。
+
+## 14. Step 2 任务 8 记录（2026-12-17，HEAD `2608c52`，已推送未部署）
+
+- 任务 8 实现 IMG/VID 节点 adopt（只 adopt 不二次 acquire、形状不符未执行拒绝）、组卡与真实服务用卡一致（queue_sched 同模型插队/不抢占保持）、结果按全局对象注册与 server 回源、模型心跳如实保留共享 BFF 单驻留限制。
+- 首轮独立审查 Spec ❌ / Needs fixes（Critical 3：释放事件复用致中心 release 从不发出、孤儿条目不标 releasing、`/api/edit` ComfyUI 未绑定组；Important 6：视频 placement 凭据落盘、handoff 泄漏窗口、Tela 池槽容器误并用、重 adopt renewer/状态、superseded 捷径不可达、既有 `/api/history` 等未走共享元数据）。fix round 1–4（`d15a3af`、`df60034`、`f029357`、`11c82cb`、`2608c52`）后 Spec ✅ / Approved，无开放 Critical/Important。
+- I6 由主会话裁定延后到任务 10（生产在任务 10 前无 cluster_objects 历史数据，现在切换会让现有历史变空），已写入任务 10 上下文。
+- 测试：`dad0898` 完整 pytest 10 failed / 1425 passed / 570 subtests；HEAD `2608c52` 10 failed / 1433 passed / 570 subtests，失败恰为既有基线（library_perf 2、tts_bff 2、tts_history 6）；宽聚焦 18 文件 720 passed / 555 subtests；矩阵校验 228 行通过（新增登记 6 条路由）。
+- 延期 Minor：`ensure_comfy` restart 未递增停服代次；adopt 持释放锁做探测/中心 HTTP；bind 探测窗口外部崩溃短暂 resident（`release_ref` 兜底）；service owner pid 未核启动时间；历史接口与部分悬空对象索引等（详见实施计划文末）。
+- 尚未部署：生产仍 0.39.82；Step 1（0.39.83）与 Step 2（0.39.84）均待维护窗口；闸门当前仅剩 `missing_heartbeat:srv-70:OCR`（70 MinerU 心跳未出现，对方部署中；保持 70 OCR/PADDLEOCR 启用）。

@@ -132,17 +132,21 @@
 
 ### Task 8: IMG/VID 节点 adopt 与结果回源
 
-**状态：** 进行中（未提交）。
 
 **Files:** `app.py`、IMG/VID 转发/历史/文件测试。
 
-- [ ] RED：中心选择模型和组后节点 adopt，不二次 acquire；shape mismatch 未执行拒绝。
-- [ ] RED：现有 queue_sched 同模型插队/不抢占保持；单卡/多卡组与真实服务用卡一致。
-- [ ] RED：jobs、历史、图片、缩略图、编辑设计、视频任务/内容/批量操作按全局对象和 server 回源。
-- [ ] RED：共享 BFF 单驻留限制如实保留，不把账本并行冒充运行并行。
-- [ ] 实现并独立审查后提交。
+- [x] RED：中心选择模型和组后节点 adopt，不二次 acquire；shape mismatch 未执行拒绝。
+- [x] RED：现有 queue_sched 同模型插队/不抢占保持；单卡/多卡组与真实服务用卡一致。
+- [x] RED：jobs、历史、图片、缩略图、编辑设计、视频任务/内容/批量操作按全局对象和 server 回源。
+- [x] RED：共享 BFF 单驻留限制如实保留，不把账本并行冒充运行并行。
+- [x] 实现并独立审查后提交。
+
+**实测证据：** 提交 `e7aa03d`（组1 节点 adopt）、`24745b6`（组2 组卡与真实服务用卡一致）、`7fa8e83`（安全审查修复）、`568b9df`（组3 全局对象注册与 server 回源）、`e2ca171`（组4 模型心跳保留共享 BFF 单驻留限制）、`e03adf5`、`8686594`、`dad0898`（APP_VERSION 0.39.84）；审查 fix round 1（`d15a3af`、`df60034`）→ round 2（`f029357`）→ round 3（`11c82cb`）→ round 4（`2608c52`）全部通过，Spec ✅ / Approved，无开放 Critical/Important。首轮 Spec ❌ / Needs fixes（Critical 3、Important 6）的逐项修复与 I6 延后任务 10 的裁定见文末 Step 2 记录。`dad0898` 完整 pytest 10 failed / 1425 passed / 570 subtests；最终 HEAD `2608c52` 10 failed / 1433 passed / 570 subtests，失败恰为既有基线（library_perf 2、tts_bff 2、tts_history 6），无新增；宽聚焦 18 文件 720 passed / 555 subtests；矩阵校验 228 行通过（新增登记 6 条路由）。延期 Minor 见文末。
+
 
 ### Task 9: ASR 节点 adopt 与历史权限
+
+**状态：** 进行中（未提交）。
 
 **Files:** `app.py`、ASR 转发/历史测试。
 
@@ -182,3 +186,14 @@
 - 模型启用语义：标准行 `enabled` > `model_enabled` > 旧行含 gpus/workers 才启用，否则未配置不自动启用（`CLAUDE.md` 旧描述已过时，仅在此说明）。
 - 尚未部署：生产仍为 0.39.82；部署待 70 OCR 心跳恢复（对方正在 70 部署 PADDLEOCR/MinerU 并保持该两域启用，用户指示不改其配置）与维护窗口。部署将一并带上 70/71 的 `index.html` 更新到 0.39.81+ 版本，以及 70/71 的 `tts_multi/workers/qwen3_tts_proxy_worker.py` 带上 0.39.70 网关回调信任边界改动。
 - 已知待办：Task 10 才切换业务路由并登记/注入受信头；节点纵深（无身份无 Key 只放行只读）未做；外部 MinerU/PADDLEOCR/Agent 未接入；openGauss 新表已在 50 只回滚探针验证，生产首次建表待部署后观察日志；每来源 IP 口径沿用 ASGI client 地址（nginx XFF 信任链已核实）；网关 `main()` `--host` 默认 0.0.0.0 留待任务 10。
+
+---
+
+## Step 2 实测与已知项（2026-12-17，HEAD `2608c52`，已推送未部署）
+
+- 任务 8 实现 IMG/VID 节点 adopt（只 adopt 不二次 acquire、形状不符未执行拒绝）、组卡与真实服务用卡一致（queue_sched 同模型插队/不抢占保持）、结果按全局对象注册与 server 回源、模型心跳如实保留共享 BFF 单驻留限制。
+- 首轮独立审查 Spec ❌ / Needs fixes：Critical 3（C1 释放事件被复用使中心 release 从不发出、C2 孤儿条目不标 releasing、C3 `/api/edit` ComfyUI 未绑定组）；Important 6（I1 视频 placement 凭据落盘、I2 handoff 泄漏窗口、I3 Tela 池槽容器误并用、I4 重 adopt renewer/状态、I5 superseded 捷径不可达、I6 既有 `/api/history` 等未走共享元数据）。经 fix round 1（`d15a3af`、`df60034`）→ round 2（`f029357`）→ round 3（`11c82cb`）→ round 4（`2608c52`）全部通过：Spec ✅ / Approved，无开放 Critical/Important。
+- I6 由主会话裁定延后到任务 10（生产在任务 10 前无 cluster_objects 历史数据，现在切换会让现有历史变空），已写入任务 10 上下文；Task 10 需一并处理历史接口与共享元数据。
+- 测试证据：`dad0898` 完整 pytest 10 failed / 1425 passed / 570 subtests；最终 HEAD `2608c52` 10 failed / 1433 passed / 570 subtests，失败恰为既有基线（library_perf 2、tts_bff 2、tts_history 6），无新增；宽聚焦 18 文件 720 passed / 555 subtests；矩阵校验 228 行通过（新增登记 6 条路由）。
+- 延期 Minor：`ensure_comfy` restart 未递增停服代次；adopt 持释放锁做探测/中心 HTTP；bind 探测窗口外部崩溃短暂 resident（`release_ref` 兜底）；service owner pid 未核启动时间；历史接口与部分悬空对象索引等。
+- 尚未部署：生产仍 0.39.82；Step 1（0.39.83）与 Step 2（0.39.84）均待维护窗口；部署闸门当前仅剩 `missing_heartbeat:srv-70:OCR`（70 MinerU 心跳未出现，对方部署中；保持 70 OCR/PADDLEOCR 启用）。
