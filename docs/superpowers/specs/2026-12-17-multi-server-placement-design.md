@@ -1,7 +1,7 @@
 # Aster 多服务器模型级放置设计
 
 日期：2026-12-17
-状态：**用户已确认，实施中；生产 0.39.85 已部署 50/70/71（`c97a000`，任务 1–9 已上线）；0.39.86（任务 10）已实现、审查通过并推送（HEAD `bec7767`），待部署；Task 9b（ASR 按卡分组运行）进行中（未提交）**。0.39.82 独立不可变租约组规则继续保留。
+状态：**用户已确认，实施中；生产 0.39.85 已部署 50/70/71（`c97a000`，任务 1–9 已上线）；0.39.87（Task 9b ASR 按卡分组运行，含 0.39.86 任务 10）已实现、审查通过并推送（HEAD `3287009`），待部署；Task 11 终审进行中**。0.39.82 独立不可变租约组规则继续保留。
 权威来源：用户最新决定 + `docs/GPU卡池多机调度方案-2026-12-14.md`；旧静态路由条款（`domain_targets`、固定节点、受管域 `DOMAIN_URL` 回退、中心无模型知识、OCR/PA 直连排除）被本设计取代。
 配套外部契约：[OCR/PADDLEOCR 中心多机接入改造要求](../../OCR-PADDLEOCR中心多机接入改造要求-2026-12-17.md)；机器路由契约：[ocr-paddleocr-routes.json](../../contracts/ocr-paddleocr-routes.json)
 
@@ -302,3 +302,13 @@ Aster 实现命名空间路由、候选、placement/adopt、对象索引和权�
 - 最终延期 Minor：剩余回归测试缺口（多入口 extras/auto_release 真实停组、双 server 分裂、base/busy 全量 abort、节点 500/门禁 401、grant disabled/drain/expiry/epoch、local grant 等）；状态字符串硬编码；schema 缓存 key 未含 PG DSN/ALTER 异常仍缓存；`_tts_release_ctx_tokens` 清理顺序；grant 未校验具体模型 enabled；保留口径（probe lora 默认 voxcpm2、历史 max_pages/5000 截断、流式 models 混合元素、`_tts_caller` 双轨、单条 job 15s）。
 - 尚未部署与上线前置：生产仍 0.39.85（任务 1–9），业务路由仍静态。任务 10 部署不得早于 Task 9b + 中心 ASR 配置（70 每卡 workers，如需 3 卡给 71 加 ASR 模型行，否则 ASR 无候选会快速 503）；OCR/PA 中心命名空间为新增接口，在外部 MinerU/PADDLEOCR/Agent 改造交付前返回明确 503，不宣称多机上线；需维护窗口按流程部署并验收（另见 `docs/ASR多卡按组运行与租约容量规则-2026-12-17.md`）。
 - Task 9b（ASR 按卡分组运行）已派出实现者（基于 `bec7767`，未提交）；规则文档已登记 INDEX（提交 `3d3c895`）。
+
+## 18. Task 9b（0.39.87）实现与审查记录（2026-12-17，HEAD `3287009`，已推送未部署）
+
+- 范围：0.39.87（`APP_VERSION=0.39.87`、`APP_BUILD=2026-12-17`）为 Task 9b ASR 按卡分组运行，包含 0.39.86 全部内容；0.39.86 与 0.39.87 均未部署，生产仍为 0.39.85。
+- 提交链（拣选后哈希）：`be2bcec` → `74f0732` → `03b82d9` → `d11870f` → `0925055` → `97f3fbf` → `50c3f47` → `7314d4c` → `3287009`（含 fix round1/2 与推送前安全收尾）。
+- 关键行为：ASR 单卡组按 GPU 独立组（如 GPU0 组 `workers=4` 容量 4）；前 N 并发复用同组，第 N+1 个中心才租下一张卡；不同 ASR 模型不同 GPU 可并发（按 GPU 冲突准入）；组级心跳 active/queue/oldest/loaded/actual_gpus/available 准确；跨域（图像/TTS）按目标 GPU 冲突只停冲突 ASR 组；网关固定 `(model,gpu)` 端口块导致 qwen GPU1（5754/5755）、paraformer GPU1（5776）等端口变化，部署 `asr-multi` 需维护窗口同步；legacy 无 placement 行为保持；网关不可达且无占用证据时需正向 GPU 进程探针确认无 ASR 进程才让路，否则 fail-closed。
+- 审查与裁定：首轮 Spec ❌：Critical C1（配置变更旧组释放永久失败）+ Important I1–I10；fix round1 后 C2（端口按配置顺序漂移重叠）+ I11（占用证据只凭账本，网关不可达而 legacy worker 仍占卡时放行）+ I12（`_KNOWN_GROUPS` 不清理致缩容后心跳永久不可用）；fix round2 复审 Spec ✅ / Quality Approved，无 Critical/Important。推送前自动安全审查 4 项已收尾修复（`3287009`）。主会话裁定：I7——ASR 保留 `users==0` 即 stopping→卸载核验→release（用户明确“干完退租”，规则文档为验收依据；任务 7 TTS 同模式；设计 §4.3 该句对 ASR 单卡非驻留组不适用）。
+- 测试证据：完整 pytest（`3287009`）10 failed / 1678 passed / 580 subtests，失败恰为既有基线（library_perf 2、tts_bff 2、tts_history 6），无新增；矩阵 244 行通过。
+- 延期 Minor：成功分支 mark_unloaded/rearm 异常仅 log；`/proc` 扫描依赖 `PF_KTHREAD` 识别内核线程、`/proc` 不可读会 fail-closed 阻塞让路（保守）；`_group_ports_for_scope` 同卡配置变化并发越界理论多停；GPU≥2 固定块可能越界返回 `[]`；`_KNOWN_GROUPS` LRU/256；`_asr_group_queue_idle` 前缀保守误判；`models()` GET 触发 reconcile 读副作用；`/proc` environ 路径缺独立单测；端口块变更部署说明。
+- 部署状态与上线前置：生产仍 0.39.85（任务 1–9），业务路由静态；0.39.86/0.39.87 均未部署，Task 11 终审进行中。上线前置：中心 ASR 配置（70 每卡 workers，如需 3 卡给 71 配 ASR 模型行——71 ASR 模型表现为空）；`asr-multi` 与 imagehub/tts 同步维护窗口升级；OCR/PA 外部未接入新命名空间返回明确 503；不宣称 OCR/PA 多机上线。
