@@ -8992,7 +8992,7 @@ def _server_video_delete_one(sid, vid):
         req = urllib.request.Request(url, data=b"{}", method="POST",
                                      headers={"X-Agent-Token": tok,
                                               "Content-Type": "application/json"})
-        with urllib.request.urlopen(req, timeout=15) as r:
+        with _AGENT_OPENER.open(req, timeout=15) as r:
             r.read(65536)
         return True
     except Exception:
@@ -9062,7 +9062,7 @@ def api_servers_videos_clear(request: Request):
             req = urllib.request.Request(url, data=b"{}", method="POST",
                                          headers={"X-Agent-Token": tok,
                                                   "Content-Type": "application/json"})
-            with urllib.request.urlopen(req, timeout=15) as r:
+            with _AGENT_OPENER.open(req, timeout=15) as r:
                 d = json.loads(r.read(65536))
                 removed += int(d.get("removed") or 0)
         except Exception as e:
@@ -9093,7 +9093,7 @@ def api_server_video(sid: str, name: str, request: Request):
            f"/agent/proxy/5569/api/internal/video/file/{nm}")
     try:
         req = urllib.request.Request(url, headers={"X-Agent-Token": tok})
-        with urllib.request.urlopen(req, timeout=60) as r:
+        with _AGENT_OPENER.open(req, timeout=60) as r:
             body = r.read(512 * 1024 * 1024 + 1)
     except urllib.error.HTTPError as e:
         raise HTTPException(404 if e.code == 404 else 502,
@@ -9103,7 +9103,8 @@ def api_server_video(sid: str, name: str, request: Request):
     if len(body) > 512 * 1024 * 1024:
         raise HTTPException(413, "视频过大")
     return Response(content=body, media_type="video/mp4",
-                    headers={"Content-Disposition": f'inline; filename="{nm}"'})
+                    headers={"Content-Disposition": f'inline; filename="{nm}"',
+                             "Cache-Control": "private, no-store"})
 
 
 @app.delete("/api/servers/{sid}/video/{video_id}")
@@ -9135,7 +9136,7 @@ def api_server_video_delete(sid: str, video_id: str, request: Request):
         req = urllib.request.Request(url, method="POST", data=b"{}",
                                      headers={"X-Agent-Token": tok,
                                               "Content-Type": "application/json"})
-        with urllib.request.urlopen(req, timeout=15) as r:
+        with _AGENT_OPENER.open(req, timeout=15) as r:
             r.read(65536)
     except urllib.error.HTTPError as e:
         raise HTTPException(404 if e.code == 404 else 502,
@@ -12055,7 +12056,7 @@ def api_cluster_objects_list(request: Request):
         write=False)
     resp = JSONResponse({"ok": True, **data})
     resp.headers["X-Total-Count"] = str(data["total"])
-    resp.headers["Cache-Control"] = "no-store"
+    resp.headers["Cache-Control"] = "private, no-store"
     return resp
 
 
@@ -12083,7 +12084,7 @@ def _cluster_objects_resolve_viewer(object_id, *, viewer_owner=None,
 
 def _cluster_objects_no_store_json(payload, status_code=200):
     resp = JSONResponse(payload, status_code=status_code)
-    resp.headers["Cache-Control"] = "no-store"
+    resp.headers["Cache-Control"] = "private, no-store"
     return resp
 
 
@@ -12494,6 +12495,11 @@ def _internal_delete_video_file(name):
     return {"ok": True}
 
 
+def _object_json_private_no_store(payload, status_code=200):
+    return JSONResponse(payload, status_code=status_code,
+                        headers={"Cache-Control": "private, no-store"})
+
+
 def _internal_object_delete(dom, kind, local_id):
     if dom == "IMG":
         if kind == "job":
@@ -12532,10 +12538,11 @@ def api_internal_object_content(domain: str, kind: str, local_id: str,
             return FileResponse(out, media_type="image/jpeg",
                                 headers={"Cache-Control": "private, no-store"})
         if kind == "job":
-            return api_job(local_id)
+            return _object_json_private_no_store(api_job(local_id))
     elif dom == "VID":
         if kind == "task":
-            return _video_public(_internal_video_job(local_id))
+            return _object_json_private_no_store(
+                _video_public(_internal_video_job(local_id)))
         if kind == "video":
             base = os.path.basename(local_id)
             if base != local_id or not base.endswith(".mp4"):
@@ -12562,7 +12569,8 @@ async def api_internal_object_delete(request: Request):
     if not all(isinstance(v, str) for v in (domain, kind, local_id)):
         raise HTTPException(400, "domain/kind/local_id 必须是字符串")
     dom, kind, local_id = _internal_object_validate(domain, kind, local_id)
-    return await run_in_threadpool(_internal_object_delete, dom, kind, local_id)
+    result = await run_in_threadpool(_internal_object_delete, dom, kind, local_id)
+    return _object_json_private_no_store(result)
 
 
 def _center_object_origin_request(server_id):
@@ -12598,10 +12606,11 @@ def _center_object_content(obj, w=None):
                 return FileResponse(out, media_type="image/jpeg",
                                     headers={"Cache-Control": "private, no-store"})
             if kind == "job":
-                return api_job(local_id)
+                return _object_json_private_no_store(api_job(local_id))
         elif dom == "VID":
             if kind == "task":
-                return _video_public(_internal_video_job(local_id))
+                return _object_json_private_no_store(
+                    _video_public(_internal_video_job(local_id)))
             if kind == "video":
                 base = os.path.basename(local_id)
                 if base != local_id or not base.endswith(".mp4"):
@@ -12697,7 +12706,8 @@ def _center_object_content(obj, w=None):
                 except Exception:
                     pass
 
-    return StreamingResponse(_iter_origin(), media_type=ctype)
+    return StreamingResponse(_iter_origin(), media_type=ctype,
+                             headers={"Cache-Control": "private, no-store"})
 
 
 def _center_object_delete_origin(obj):

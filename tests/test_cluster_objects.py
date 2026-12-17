@@ -851,7 +851,7 @@ class ObjectPermissionTests(_TempDBTestCase):
         # 读：owner 可读；其它普通用户 403；管理员可读；旧无 owner 仅管理员
         g = self._get(self.alice_id, self.alice_headers)
         self.assertEqual(g.status_code, 200)
-        self.assertEqual(g.headers.get("cache-control"), "no-store")
+        self.assertEqual(g.headers.get("cache-control"), "private, no-store")
         self.assertEqual(self._get(self.alice_id,
                                    self.bob_headers).status_code, 403)
         self.assertEqual(self._get(self.bob_id,
@@ -1076,20 +1076,20 @@ class ObjectPermissionTests(_TempDBTestCase):
         # HTTP 删除先鉴权：匿名 401，越权 403/旧无 owner 403，均不触发回源删除
         r = self.client.delete(f"/api/cluster/objects/{self.alice_id}")
         self.assertEqual(r.status_code, 401, r.text)
-        self.assertEqual(r.headers.get("cache-control"), "no-store")
+        self.assertEqual(r.headers.get("cache-control"), "private, no-store")
         r = self.client.delete(f"/api/cluster/objects/{self.alice_id}",
                                headers=self.bob_headers)
         self.assertEqual(r.status_code, 403, r.text)
-        self.assertEqual(r.headers.get("cache-control"), "no-store")
+        self.assertEqual(r.headers.get("cache-control"), "private, no-store")
         r = self.client.delete(f"/api/cluster/objects/{self.legacy_id}",
                                headers=self.alice_headers)
         self.assertEqual(r.status_code, 403, r.text)
-        self.assertEqual(r.headers.get("cache-control"), "no-store")
+        self.assertEqual(r.headers.get("cache-control"), "private, no-store")
         # 合法 owner 在回源删除未接入前 fail-closed 503，且索引不得先删
         r = self.client.delete(f"/api/cluster/objects/{self.alice_id}",
                                headers=self.alice_headers)
         self.assertEqual(r.status_code, 503, r.text)
-        self.assertEqual(r.headers.get("cache-control"), "no-store")
+        self.assertEqual(r.headers.get("cache-control"), "private, no-store")
         self.assertEqual(self._count_objects(), 3)
         self.assertEqual(self._get(self.alice_id,
                                    self.alice_headers).status_code, 200)

@@ -1106,3 +1106,156 @@ def test_internal_object_content_cache_control_private_no_store(monkeypatch):
     cc = r.headers.get("cache-control", "").lower()
     assert "private" in cc and "no-store" in cc
     assert up.requests == []
+
+
+# ---------------------------------------------------------------------------
+# 推送后安全审查修复 round 2：流式/JSON 缓存头与旧视频 Agent 接口 no-redirect
+# ---------------------------------------------------------------------------
+
+def test_center_object_streaming_response_forces_private_no_store(monkeypatch):
+    up = _center_env(
+        monkeypatch, tokens={"srv-b": "tok-b"},
+        servers=[{"id": "srv-b", "address": "10.0.0.2", "agent_port": 5578,
+                  "enabled": True}])
+    obj = _register_object("srv-b", "IMG", "image", "hub_stream.png",
+                           _owner("k-u1"))
+
+    class Resp:
+        status = 200
+        headers = {"Content-Type": "image/png",
+                   "Cache-Control": "public, max-age=3600",
+                   "Content-Length": str(len(PNG))}
+        closed = False
+
+        def __init__(self):
+            self.buf = PNG
+
+        def read(self, n=-1):
+            if n is None or n < 0:
+                out, self.buf = self.buf, b""
+                return out
+            out, self.buf = self.buf[:n], self.buf[n:]
+            return out
+
+        def close(self):
+            self.closed = True
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            self.closed = True
+            return False
+
+    resp = Resp()
+
+    class Opener:
+        def open(self, req, timeout=None):
+            return resp
+
+    monkeypatch.setattr(imagehub, "_AGENT_OPENER", Opener())
+    r = TestClient(imagehub.app).get(
+        f"/api/objects/{obj['object_id']}/content",
+        headers={"Authorization": "Bearer k-u1"})
+    assert r.status_code == 200 and r.content == PNG
+    assert r.headers.get("cache-control") == "private, no-store"
+    assert "public" not in r.headers.get("cache-control", "")
+    assert resp.closed is True
+    assert up.requests == []
+
+
+def test_internal_object_json_and_video_cache_control(monkeypatch):
+    jid, img = _seed_local_objects(monkeypatch)
+    vid_jid = "vjobcache01"
+    vid = f"vid_{vid_jid}.mp4"
+    with open(os.path.join(imagehub.VIDEO_DIR, vid), "wb") as f:
+        f.write(b"MP4DATA")
+    with imagehub._VIDEO_JOBS_LOCK:
+        imagehub._VIDEO_JOBS[vid_jid] = {
+            "id": vid_jid, "model": "tela", "status": "completed",
+            "progress": 100, "store": True, "prompt": "t", "size": "1x1",
+            "seconds": 3, "frames": None, "steps": 6, "audio": "generate",
+            "seed": 1, "owner": "key:x", "created": time.time(), "file": vid,
+            "url": f"/video/{vid}", "duration": 1, "bytes": 7, "tela": {}}
+    c = _node_client(monkeypatch)
+    h = {"X-Node-Token": "node-token"}
+    for path in (f"/api/internal/objects/IMG/job/{jid}",
+                 f"/api/internal/objects/VID/task/{vid_jid}",
+                 f"/api/internal/objects/VID/video/{vid}"):
+        r = c.get(path, headers=h)
+        assert r.status_code == 200, (path, r.text)
+        assert r.headers.get("cache-control") == "private, no-store", (
+            path, r.headers.get("cache-control"))
+
+
+def test_legacy_video_agent_endpoints_refuse_redirect_3xx(monkeypatch):
+    up = _center_env(
+        monkeypatch, tokens={"srv-b": "tok-b"},
+        servers=[{"id": "srv-b", "address": "10.0.0.2", "agent_port": 5578,
+                  "enabled": True,
+                  "domains": {"VID": {"enabled": True}}}])
+    monkeypatch.setenv("IMAGEHUB_ADMIN_TOKEN", "adm-token")
+    reqs = []
+    body = _TrackBody()
+
+    class RedirectOpener:
+        def open(self, req, timeout=None):
+            reqs.append((req.get_method(), req.full_url,
+                         dict(req.header_items())))
+            raise urllib.error.HTTPError(
+                req.full_url, 302, "Found",
+                {"Location": "http://evil.invalid/video"}, body)
+
+    monkeypatch.setattr(imagehub, "_AGENT_OPENER", RedirectOpener())
+    adm = {"X-Admin-Token": "adm-token"}
+    c = TestClient(imagehub.app)
+    # 1) 单节点视频删除 helper：异常返回 False
+    assert imagehub._server_video_delete_one("srv-b", "abc123") is False
+    # 2) 批量 clear：异常记入 errors
+    r = c.post("/api/servers/videos/clear", headers=adm)
+    assert r.status_code == 200
+    assert any("srv-b" in str(e) for e in r.json()["errors"])
+    # 3) 视频文件 GET：3xx → 502
+    r = c.get("/api/servers/srv-b/video/vid_abc.mp4", headers=adm)
+    assert r.status_code == 502
+    # 4) 中心→节点删除 POST：3xx → 502
+    r = c.delete("/api/servers/srv-b/video/abc123", headers=adm)
+    assert r.status_code == 502
+    assert [m for m, _u, _h in reqs] == ["POST", "POST", "GET", "POST"]
+    for _m, url, headers in reqs:
+        assert url.startswith(
+            "http://10.0.0.2:5578/agent/proxy/5569/api/internal/video/")
+        assert "evil.invalid" not in url
+        lower = {str(k).lower(): v for k, v in headers.items()}
+        assert lower.get("x-agent-token") == "tok-b"
+    assert body.reads == 0
+    assert up.requests == []
+
+
+def test_legacy_video_agent_endpoints_normal_200_regression(monkeypatch):
+    up = _center_env(
+        monkeypatch, tokens={"srv-b": "tok-b"},
+        servers=[{"id": "srv-b", "address": "10.0.0.2", "agent_port": 5578,
+                  "enabled": True,
+                  "domains": {"VID": {"enabled": True}}}])
+    monkeypatch.setenv("IMAGEHUB_ADMIN_TOKEN", "adm-token")
+    up.set("POST", "/agent/proxy/5569/api/internal/video/delete/abc123", 200,
+           body=b'{"ok": true}', ctype_json=True)
+    up.set("POST", "/agent/proxy/5569/api/internal/video/clear", 200,
+           body=b'{"ok": true, "removed": 2}', ctype_json=True)
+    up.set("GET", "/agent/proxy/5569/api/internal/video/file/vid_abc.mp4", 200,
+           body=b"MP4DATA", ctype="video/mp4")
+    adm = {"X-Admin-Token": "adm-token"}
+    c = TestClient(imagehub.app)
+    assert imagehub._server_video_delete_one("srv-b", "abc123") is True
+    r = c.post("/api/servers/videos/clear", headers=adm)
+    assert r.status_code == 200
+    assert r.json()["removed"] >= 2
+    assert r.json()["errors"] == []
+    r = c.get("/api/servers/srv-b/video/vid_abc.mp4", headers=adm)
+    assert r.status_code == 200 and r.content == b"MP4DATA"
+    assert r.headers["content-type"].startswith("video/mp4")
+    assert r.headers.get("cache-control") == "private, no-store"
+    r = c.delete("/api/servers/srv-b/video/abc123", headers=adm)
+    assert r.status_code == 200 and r.json()["ok"] is True
+    assert len(up.requests) >= 3
