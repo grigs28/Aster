@@ -3421,7 +3421,10 @@ class FixRound4CenterTests(_CenterBase):
         self.assertEqual(rh.get("x-aster-model"), "qwen3-tts")
 
     def test_i1_object_register_allowed_after_placement_finished_grace(self):
-        self._multi_server("srv-a")
+        self._tts_multi_model_server = FixRound3CenterTests._tts_multi_model_server.__get__(self)
+        self._tts_multi_model_server(sid="srv-a", address="192.168.0.70",
+                                     token="tok-a",
+                                     models=("qwen3-tts",))
         h = self._session_headers()
         pids = []
 
@@ -3433,18 +3436,17 @@ class FixRound4CenterTests(_CenterBase):
                 "placement_id": pid,
                 "request_id": t["x-aster-request-id"],
                 "attempt_id": t["x-aster-attempt-id"],
-                "domain": "IMG", "model": t["x-aster-model"],
+                "domain": "TTS", "model": t["x-aster-model"],
                 "group_id": t["x-aster-group-id"],
                 "gpus": json.loads(t["x-aster-gpus"]),
                 "workers": int(t["x-aster-workers"]),
                 "mem_budget_mb": int(t["x-aster-mem-budget-mb"]),
             }
-            imagehub._get_placement_manager().adopt(payload,
-                                                    server_id="srv-a")
+            imagehub._cluster_adopt_sync("srv-a", payload)
             return _Resp(b'{"ok":true}')
         self.opener.response = fake
         r = self.client.post(
-            "/v1/images/generations", json={"prompt": "x", "model": "qwen"},
+            "/api/tts/speak", json={"text": "hi", "speaker": "Vivian"},
             headers={**h, "Content-Type": "application/json"})
         self.assertEqual(r.status_code, 200, r.text)
         mgr = imagehub._get_placement_manager()
@@ -3457,16 +3459,23 @@ class FixRound4CenterTests(_CenterBase):
                 "local_path": "/api/tts/audio/async.wav",
                 "status": "done"}]})
         self.assertEqual(res[0]["local_id"], "async.wav")
-        # 超过宽限期后拒绝
+        # 超过 600s 宽限后（长异步任务）：仍由管理器权威记录解析并注册成功
         p["finished_at"] = time.time() - 10000
         p["closed_at"] = p["finished_at"]
+        res2 = imagehub._cluster_objects_register_sync(
+            "srv-a", {"placement_id": pids[0], "objects": [{
+                "kind": "audio", "local_id": "late.wav",
+                "local_path": "/api/tts/audio/late.wav",
+                "status": "done"}]})
+        self.assertEqual(res2[0]["local_id"], "late.wav")
+        # 非法节点（server_id 不匹配）拒绝
         with self.assertRaises(imagehub.HTTPException) as ei:
             imagehub._cluster_objects_register_sync(
-                "srv-a", {"placement_id": pids[0], "objects": [{
-                    "kind": "audio", "local_id": "late.wav",
-                    "local_path": "/api/tts/audio/late.wav",
+                "srv-b", {"placement_id": pids[0], "objects": [{
+                    "kind": "audio", "local_id": "evil.wav",
+                    "local_path": "/api/tts/audio/evil.wav",
                     "status": "done"}]})
-        self.assertEqual(ei.exception.status_code, 410)
+        self.assertIn(ei.exception.status_code, (404, 410))
 
     def test_i2_global_obj_voice_id_rewritten_to_local_json_multipart_query(self):
         self._multi_server("srv-a")
@@ -3611,3 +3620,8 @@ class FixRound4CenterTests(_CenterBase):
         self.assertEqual(r.status_code, 403, r.text)
         self.assertEqual(r.json().get("detail"), "该网关操作需要管理员 Key")
         self.assertEqual(len(calls), 1)
+        # C2：pre-admit 403 安全撤销并释放新建组租约（不转 unknown）
+        self.assertTrue(all(l.get("state") == "released"
+                            for l in imagehub._cluster_leases.values()),
+                        imagehub._cluster_leases)
+        self.assertEqual(imagehub._get_placement_manager().group_occupancy(), {})

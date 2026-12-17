@@ -752,15 +752,11 @@ class PlacementManager:
                       and p.get("adopted") is True
                       and server_id is not None
                       and p.get("server_id") == server_id):
-                    fin = p.get("finished_at")
-                    if fin is None:
-                        fin = p.get("closed_at")
-                    try:
-                        fin_v = float(fin)
-                    except (TypeError, ValueError):
-                        return None
-                    if fin_v <= 0 or now > fin_v + grace:
-                        return None
+                    # 异步任务可能在响应结束 >宽限期后才产出结果：只要该
+                    # placement 权威记录仍在管理器且已 adopt/同节点，允许该
+                    # 节点继续注册结果对象（不返回/保存放置租约凭据）；
+                    # 记录被清理后即过期 410。
+                    pass
                 else:
                     return None
                 if not _valid_owner(p.get("owner")):

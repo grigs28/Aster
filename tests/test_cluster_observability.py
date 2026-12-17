@@ -37,7 +37,8 @@ class _TempDBTestCase(unittest.TestCase):
         for key in self.PG_ENV:
             os.environ.pop(key, None)
         self._tmpdir = tempfile.TemporaryDirectory(
-            prefix="imagehub-cluster-obs-case-")
+            prefix="imagehub-cluster-obs-case-",
+            ignore_cleanup_errors=True)
         imagehub.DB_PATH = os.path.join(self._tmpdir.name, "imagehub.db")
         imagehub._schema_ready = False
         imagehub._cluster_leases.clear()

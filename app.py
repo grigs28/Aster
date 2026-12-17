@@ -63,6 +63,7 @@ from typing import List, Optional
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, Response, UploadFile
 from fastapi.exceptions import RequestValidationError
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.responses import (FileResponse, JSONResponse, HTMLResponse,
                               RedirectResponse, StreamingResponse)
@@ -2717,6 +2718,12 @@ def _forward_json_scan_small(raw, stop):
                     elif isinstance(val, str):
                         occ["models"].append(val)
                     continue
+                if k == "items" and isinstance(val, list):
+                    for item in val:
+                        if isinstance(item, dict) and "model" not in item:
+                            occ["models"].append("qwen3-tts")
+                        walk(item, depth + 1, False)
+                    continue
                 walk(val, depth + 1, False)
         elif isinstance(v, list):
             for item in v:
@@ -4184,10 +4191,12 @@ def _forward_domain_request_meta(domain, path, method, request, body_scan):
                     candidates.append(mapped)
         if not candidates:
             return "qwen3-tts", None
+        if isinstance(body_scan, dict):
+            body_scan["_tts_models"] = list(candidates)
         if len(candidates) == 1:
             return candidates[0], None
-        # 多模型：优先 qwen3-tts（节点本地组有真实 adopt 组），其余模型由节点按
-        # 各自模型组头/组配置逐项路由；否则取首个实际模型。
+        # 多模型：主模型优先 qwen3-tts（否则首个实际模型）；全部 distinct 模型
+        # 由中心分别走 PlacementManager 受管放置（C1）。
         if "qwen3-tts" in candidates:
             return "qwen3-tts", None
         return candidates[0], None
@@ -4284,7 +4293,8 @@ def _forward_new_attempt_id(owner, used=()):
 
 
 async def _forward_place_for_route(domain, model, owner, input_servers,
-                                   request_id, attempt_id, exclude=None):
+                                   request_id, attempt_id, exclude=None,
+                                   wait_s=None):
     dom = str(domain or "").upper()
     if not owner or not placement_runtime._valid_owner(owner):
         raise _ForwardRouteError(401, "需要登录或 API Key", reason="owner")
@@ -4323,7 +4333,8 @@ async def _forward_place_for_route(domain, model, owner, input_servers,
     try:
         return await _cluster_place(
             dom, chosen, owner, request_id=rid, attempt_id=aid,
-            input_servers=input_servers, exclude=exclude, ttl_s=900)
+            input_servers=input_servers, exclude=exclude, ttl_s=900,
+            wait_s=wait_s)
     except placement_runtime.PlacementError as exc:
         raise _ForwardRouteError(
             getattr(exc, "status_code", 503) or 503,
@@ -5704,6 +5715,30 @@ def _forward_select_placement_model_headers(placement):
     }
 
 
+def _forward_extra_placement_headers(extras):
+    out = []
+    for p in extras or []:
+        if not isinstance(p, dict):
+            continue
+        try:
+            gpus = sorted(int(g) for g in (p.get("gpus") or []))
+        except Exception:
+            gpus = []
+        out.append({
+            "placement_id": str(p.get("placement_id") or ""),
+            "request_id": str(p.get("request_id") or ""),
+            "attempt_id": str(p.get("attempt_id") or ""),
+            "model": str(p.get("model") or ""),
+            "group_id": str(p.get("group_id") or ""),
+            "gpus": gpus,
+            "workers": int(p.get("workers") or 0),
+            "mem_budget_mb": int(p.get("mem_budget_mb") or 0),
+        })
+    if not out:
+        return ""
+    return json.dumps(out, separators=(",", ":"), ensure_ascii=True)
+
+
 async def _forward_build_plan(request, path, method, spool, state, *,
                               request_id, attempt_id, exclude=None):
     """按路由分类生成转发计划：仅受支持工作入口走中心放置；其余按
@@ -5791,9 +5826,64 @@ async def _forward_build_plan(request, path, method, spool, state, *,
             raw_query = _forward_rewrite_query_voice_map(raw_query, voice_map)
             body_override = await run_in_threadpool(
                 _forward_rewrite_body_voice_ids, request, spool, voice_map)
-        placement = await _forward_place_for_route(
-            dom, model, owner, input_servers, request_id, attempt_id,
-            exclude)
+        tts_models = []
+        if dom == "TTS" and isinstance(body_scan, dict):
+            tts_models = [str(m) for m in (body_scan.get("_tts_models") or [])
+                          if m]
+        extra_placements = []
+        if dom == "TTS" and len(set(tts_models)) > 1:
+            # C1 方案 A：全部 distinct 模型由中心 PlacementManager 按全局
+            # 字典序依次放置，全部约束在能承载全部模型的同一节点；任一失败
+            # 立即撤销已建未发送 placement（释放新建组）并返回错误，不空等。
+            uniq = sorted(set(tts_models))
+            per_groups = {}
+            allowed_sids = None
+            for m in uniq:
+                gs = _forward_capable_groups(
+                    dom, m, input_servers=input_servers)
+                if not gs:
+                    raise _ForwardRouteError(
+                        503, f"域 {dom} 模型 {m} 无可用放置候选",
+                        reason="no_candidate")
+                sids = {sid for sid, _g in gs}
+                allowed_sids = (sids if allowed_sids is None
+                                else allowed_sids & sids)
+            if not allowed_sids:
+                raise _ForwardRouteError(
+                    503, "没有单一节点可同时承载请求的全部模型",
+                    reason="no_candidate")
+            primary_model = model or uniq[0]
+            placed_map = {}
+            created = []
+            try:
+                for m in uniq:
+                    if m == primary_model:
+                        rid, aid = request_id, attempt_id
+                    else:
+                        rid, aid = _forward_make_request_ids(owner)
+                    p = await _forward_place_for_route(
+                        dom, m, owner, allowed_sids, rid, aid,
+                        exclude, wait_s=0)
+                    placed_map[m] = p
+                    created.append(p)
+            except BaseException:
+                mgr = _get_placement_manager()
+                for cp in created:
+                    try:
+                        mgr.abort_placement(
+                            str(cp.get("placement_id") or ""), sent=False)
+                    except Exception:
+                        logger.warning("混合模型放置失败后撤销失败",
+                                       exc_info=True)
+                raise
+            placement = placed_map.get(primary_model) or next(iter(
+                placed_map.values()))
+            extra_placements = [p for m, p in placed_map.items()
+                                if p is not placement]
+        else:
+            placement = await _forward_place_for_route(
+                dom, model, owner, input_servers, request_id, attempt_id,
+                exclude)
         sid = str(placement.get("server_id") or "")
         base, token = _forward_base_for_placement(placement, 5569)
         return {
@@ -5802,7 +5892,9 @@ async def _forward_build_plan(request, path, method, spool, state, *,
             "url_prefix": base, "token": token, "server_id": sid,
             "url_path": _forward_raw_path(request, path),
             "query": raw_query, "body_override": body_override,
-            "placement": placement, "owner": owner, "is_admin": is_admin,
+            "placement": placement,
+            "extra_placements": extra_placements,
+            "owner": owner, "is_admin": is_admin,
         }
     if mode == "state":
         if dom == "TTS":
@@ -6923,6 +7015,16 @@ class _ForwardPlacementGuard:
         with self._lock:
             return self._sent
 
+    def placement_id(self):
+        return self._pid
+
+    def is_adopted(self):
+        try:
+            p = self._manager.get_placement(self._pid)
+            return bool(isinstance(p, dict) and p.get("adopted"))
+        except Exception:
+            return False
+
     def abort_if_not_started(self):
         with self._lock:
             if self._done or self._started:
@@ -7064,6 +7166,8 @@ async def _center_forward_authorized(request: Request, call_next, path: str,
 
     for _attempt_no in range(8):
         placement_guard = None
+        extra_guards = []
+        extra_placements = []
         placement = None
         placement_id = ""
         url_path = None
@@ -7132,6 +7236,22 @@ async def _center_forward_authorized(request: Request, call_next, path: str,
                 placement_guard = _ForwardPlacementGuard(
                     placement_manager, placement_id)
                 used_attempts.add(placement.get("attempt_id") or "")
+                extra_placements = list(plan.get("extra_placements") or [])
+                for ep in extra_placements:
+                    if not isinstance(ep, dict) or not ep.get(
+                            "placement_id"):
+                        for g in extra_guards:
+                            g.abort_if_not_started()
+                        placement_guard.abort_if_not_started()
+                        return JSONResponse(
+                            {"error": "域目标不可用",
+                             "reason": "placement_missing"},
+                            status_code=503)
+                    eg = _ForwardPlacementGuard(
+                        placement_manager,
+                        str(ep.get("placement_id") or ""))
+                    extra_guards.append(eg)
+                    used_attempts.add(ep.get("attempt_id") or "")
             target_base = plan.get("url_prefix") or ""
             token = plan.get("token") or ""
             tsid = plan.get("server_id") or ""
@@ -7150,6 +7270,9 @@ async def _center_forward_authorized(request: Request, call_next, path: str,
             # 受信头只能来自已选 placement 记录；在客户端头过滤完成之后注入
             attempt_headers.update(
                 _forward_select_placement_model_headers(placement))
+            if extra_placements:
+                attempt_headers["X-Aster-Extra-Placements"] = (
+                    _forward_extra_placement_headers(extra_placements))
         method = request.method
 
         def _do(headers_base=attempt_headers, req_url=url,
@@ -7221,12 +7344,16 @@ async def _center_forward_authorized(request: Request, call_next, path: str,
         except asyncio.CancelledError:
             if placement_guard is not None:
                 placement_guard.abort_if_not_started()
+            for g in extra_guards:
+                g.abort_if_not_started()
             raise
         except Exception:
             if placement_guard is not None:
                 placement_guard.abort_if_not_started()
                 if not placement_guard.is_done():
                     placement_guard.abort(sent=placement_guard.sent())
+            for g in extra_guards:
+                g.abort_if_not_started()
             # 工作线程未启动即失败时由外层 outer_done 释放；已由 _do 的
             # worker_done 释放则为幂等 no-op。
             return JSONResponse({"error": "域 API 不可达",
@@ -7237,6 +7364,8 @@ async def _center_forward_authorized(request: Request, call_next, path: str,
                 placement_guard.abort_if_not_started()
                 if not placement_guard.is_done():
                     placement_guard.abort(sent=placement_guard.sent())
+            for g in extra_guards:
+                g.abort_if_not_started()
             return JSONResponse({"error": "域 API 不可达",
                                  "reason": "domain_unreachable"},
                                 status_code=503)
@@ -7259,31 +7388,38 @@ async def _center_forward_authorized(request: Request, call_next, path: str,
                     and str(_hv).strip() == "1"):
                 pre_admit = True
                 break
+        def _reject_all_pre_admit():
+            guards = ([placement_guard] if placement_guard is not None
+                      else []) + list(extra_guards)
+            for g in guards:
+                synth = json.dumps({
+                    "error": "not_admitted", "executed": False,
+                    "placement_id": g.placement_id()}).encode("utf-8")
+                # C2：统一用契约允许的 400 做安全未接单撤销/释放；对已 adopt
+                # DOMAIN_OWNED 由 runtime 返回 domain_owned，不释放已 adopt 租约。
+                g.reject(400, synth)
         if placement_guard is not None and pre_admit:
             try:
                 body = await run_in_threadpool(
                     _forward_read_body_bounded_sync, resp, 65536)
             except asyncio.CancelledError:
-                placement_guard.abort(sent=True)
+                _reject_all_pre_admit()
                 _forward_close_and_release(resp, lease.worker_done)
                 raise
             except Exception:
-                placement_guard.abort(sent=True)
+                _reject_all_pre_admit()
                 _forward_close_and_release(resp, lease.worker_done)
                 return JSONResponse({"error": "上游响应读取失败",
                                      "reason": "unconfirmed_failure"},
                                     status_code=502)
             if body is None:
-                placement_guard.abort(sent=True)
+                _reject_all_pre_admit()
                 _forward_close_and_release(resp, None)
                 lease.worker_done()
                 return JSONResponse({"error": "上游确定性错误响应过大",
                                      "reason": "pre_admit_error_too_large"},
                                     status_code=502)
-            synth = json.dumps({
-                "error": "not_admitted", "executed": False,
-                "placement_id": placement_id}).encode("utf-8")
-            placement_guard.reject(int(status or 400), synth)
+            _reject_all_pre_admit()
             _forward_close_and_release(resp, None)
             lease.worker_done()
             return Response(content=body, status_code=status,
@@ -7317,6 +7453,8 @@ async def _center_forward_authorized(request: Request, call_next, path: str,
                     if str(_hk).lower() == "x-aster-not-admitted-retryable":
                         retry_hdr = str(_hv).strip()
                         break
+                for g in extra_guards:
+                    g.abort_if_not_started()
                 if retryable and retry_hdr != "0":
                     lease.retry_reset()
                     last_not_admitted = (status, bytes(body), dict(out_headers),
@@ -7330,20 +7468,31 @@ async def _center_forward_authorized(request: Request, call_next, path: str,
             if body is not None:
                 # 未携带完整 not_admitted 信号：结果不明，不重放/不按请求释放
                 placement_guard.reject(status, body)
+                for g in extra_guards:
+                    g.abort_if_not_started()
                 _forward_close_and_release(resp, None)
                 lease.worker_done()
                 return Response(content=body, status_code=status,
                                 headers=out_headers, media_type=ctype)
             placement_guard.abort(sent=True)
+            for g in extra_guards:
+                g.abort_if_not_started()
             _forward_close_and_release(resp, None)
             lease.worker_done()
             return JSONResponse({"error": "上游响应非法",
                                  "reason": "unconfirmed_failure"},
                                 status_code=502)
+        _all_guards = ([placement_guard] if placement_guard is not None
+                       else []) + list(extra_guards)
+        def _finish_all_guards(_gs=_all_guards):
+            for g in _gs:
+                try:
+                    g.finish()
+                except Exception:
+                    pass
         finalizer = _ForwardUpstreamFinalizer(
             resp, lease,
-            on_done=(placement_guard.finish
-                     if placement_guard is not None else None))
+            on_done=(_finish_all_guards if _all_guards else None))
         body_iterator = _ForwardBodyIterator(
             resp, finalizer, _FORWARD_RESPONSE_CHUNK_SIZE)
         try:
@@ -15635,7 +15784,16 @@ async def _cluster_place(domain, model, owner=None, **kwargs):
 
 def _cluster_adopt_sync(server_id, payload):
     try:
-        return _get_placement_manager().adopt(payload, server_id=server_id)
+        mgr = _get_placement_manager()
+        d = mgr.adopt(payload, server_id=server_id)
+        try:
+            pid = str((d or {}).get("placement_id")
+                      or (payload or {}).get("placement_id") or "")
+            p = mgr.get_placement(pid)
+            _cluster_object_grant_put(pid, p)
+        except Exception:
+            logger.debug("placement 注册授权持久化失败", exc_info=True)
+        return d
     except placement_runtime.PlacementError as exc:
         raise HTTPException(exc.status_code, exc.detail)
 
@@ -16343,21 +16501,102 @@ def _cluster_objects_call(fn, *, write=False):
 _CLUSTER_OBJECT_REGISTER_GRACE_S = 600.0
 
 
-def _cluster_object_resolve_placement(placement_id, server_id):
-    """placement 运行时 resolver：仅已确认 DOMAIN_OWNED 的 placement 可注册对象。
+_CLUSTER_OBJECT_GRANT_DDL = """CREATE TABLE IF NOT EXISTS cluster_object_grants(
+    placement_id TEXT PRIMARY KEY, server_id TEXT NOT NULL,
+    domain TEXT NOT NULL, owner TEXT NOT NULL,
+    expires_at DOUBLE PRECISION NOT NULL)"""
+_CLUSTER_OBJECT_GRANT_TTL_S = 7 * 86400.0
 
-    过期、撤销、未派发/未 adopt 或租约失效 fail-closed 410；租约存储故障保持
-    503，不误映射 410。server 归属由 Task4 按令牌映射结果再次 404 校验。
-    """
+
+def _cluster_object_grant_put(placement_id, placement):
+    """持久化 placement→owner/server/domain 结果注册授权（不含租约凭据）。"""
+    try:
+        pid = str(placement_id or "")
+        sid = str((placement or {}).get("server_id") or "")
+        dom = str((placement or {}).get("domain") or "").upper()
+        owner = str((placement or {}).get("owner") or "")
+        if not pid or not sid or not dom or not owner:
+            return
+        now = time.time()
+        exp = now + _CLUSTER_OBJECT_GRANT_TTL_S
+        conn = db()
+        try:
+            conn.execute(_CLUSTER_OBJECT_GRANT_DDL)
+            cur = conn.execute(
+                "UPDATE cluster_object_grants SET server_id=?, domain=?, "
+                "owner=?, expires_at=? WHERE placement_id=?",
+                (sid, dom, owner, exp, pid))
+            if cur.rowcount == 0:
+                try:
+                    conn.execute(
+                        "INSERT INTO cluster_object_grants(placement_id,"
+                        "server_id,domain,owner,expires_at) "
+                        "VALUES(?,?,?,?,?)", (pid, sid, dom, owner, exp))
+                except Exception:
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
+                    conn.execute(_CLUSTER_OBJECT_GRANT_DDL)
+                    conn.execute(
+                        "UPDATE cluster_object_grants SET server_id=?, "
+                        "domain=?, owner=?, expires_at=? WHERE placement_id=?",
+                        (sid, dom, owner, exp, pid))
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception:
+        logger.debug("placement object grant 写入失败", exc_info=True)
+
+
+def _cluster_object_grant_get(placement_id, server_id):
+    try:
+        pid = str(placement_id or "")
+        sid = str(server_id or "")
+        if not pid or not sid:
+            return None
+        now = time.time()
+        conn = db()
+        try:
+            conn.execute(_CLUSTER_OBJECT_GRANT_DDL)
+            row = conn.execute(
+                "SELECT server_id,domain,owner,expires_at "
+                "FROM cluster_object_grants WHERE placement_id=?",
+                (pid,)).fetchone()
+        finally:
+            conn.close()
+        if not row:
+            return None
+        if str(row[0] or "") != sid:
+            return None
+        if float(row[3] or 0.0) <= now:
+            return None
+        return {"placement_id": pid, "server_id": sid,
+                "domain": str(row[1] or "").upper(),
+                "owner": str(row[2] or "")}
+    except Exception:
+        return None
+
+
+def _cluster_object_resolve_placement(placement_id, server_id):
+    """placement 运行时 resolver：仅已确认 DOMAIN_OWNED/已 adopt FINISHED
+    的 placement 可注册对象；管理器记录淘汰后以持久化 grant 按同节点解析
+    （长时异步结果，不保存租约凭据）。"""
     try:
         res = _get_placement_manager().resolve_placement(
             placement_id, server_id,
             allow_finished_grace_s=_CLUSTER_OBJECT_REGISTER_GRACE_S)
     except placement_runtime.PlacementError as exc:
         raise HTTPException(exc.status_code, exc.detail)
-    if not isinstance(res, dict):
-        raise HTTPException(410, "placement 不存在或已过期")
-    return res
+    if isinstance(res, dict):
+        return res
+    grant = _cluster_object_grant_get(placement_id, server_id)
+    # 长时异步 TTS 结果在 placement 记录过期后仍按持久化 grant 同节点注册；
+    # 其它域保持 placement TTL 过期即 410 的既有语义。
+    if (isinstance(grant, dict)
+            and str(grant.get("domain") or "").upper() == "TTS"):
+        return grant
+    raise HTTPException(410, "placement 不存在或已过期")
 
 
 def _cluster_objects_register_sync(server_id, payload):
@@ -20414,6 +20653,27 @@ async def _tts_not_admitted_handler(request, exc):
     return resp
 
 
+@app.exception_handler(StarletteHTTPException)
+async def _http_exception_pre_admit_handler(request, exc):
+    """节点所有带 placement 头的 HTTPException 响应都带内部 pre-admit 标记，
+    中心据此安全释放新建未 adopt 组（含鉴权/管理员/校验上下文外错误）。"""
+    headers = {}
+    try:
+        headers.update(dict(getattr(exc, "headers", None) or {}))
+    except Exception:
+        pass
+    try:
+        if (_tts_header_str(request, _TTS_PLACE_HEADER)
+                and not any(str(k).lower() == _PRE_ADMIT_REJECT_HEADER.lower()
+                            for k in headers)):
+            headers[_PRE_ADMIT_REJECT_HEADER] = "1"
+    except Exception:
+        pass
+    return JSONResponse({"detail": getattr(exc, "detail", "")},
+                        status_code=int(getattr(exc, "status_code", 500)),
+                        headers=headers or None)
+
+
 @app.exception_handler(RequestValidationError)
 async def _tts_request_validation_handler(request, exc):
     pid = _tts_header_str(request, _TTS_PLACE_HEADER)
@@ -23552,9 +23812,79 @@ def _tts_group_install_adopt_locked(d, meta, specs, pid):
         lid, ep, exp, meta, specs, users=1)
 
 
-def _tts_adopt_placement(request, model=None):
-    """携带 X-Aster-Placement-Id 时只向中心 adopt，绝不回退 acquire(default)。"""
-    meta = _tts_placement_meta_from_request(request, model)
+_TTS_EXTRA_PLACE_HEADER = "x-aster-extra-placements"
+
+
+def _tts_extra_placement_metas(request, primary_model=None):
+    raw = _tts_header_str(request, _TTS_EXTRA_PLACE_HEADER)
+    if not raw:
+        return []
+    if not _tts_header_str(request, _TTS_PLACE_HEADER):
+        raise HTTPException(400, "额外放置头缺少主 placement")
+    try:
+        data = json.loads(raw)
+    except Exception:
+        raise HTTPException(400, "额外放置头不是合法 JSON")
+    if not isinstance(data, list) or len(data) > 16:
+        raise HTTPException(400, "额外放置头必须是数组且不超过 16 项")
+    out = []
+    seen_models = {str(primary_model or "")} if primary_model else set()
+    keys = {"placement_id", "request_id", "attempt_id", "model",
+            "group_id", "gpus", "workers", "mem_budget_mb"}
+    for item in data:
+        if not isinstance(item, dict) or set(item) != keys:
+            raise HTTPException(400, "额外放置项字段非法")
+        pid = item.get("placement_id")
+        rid = item.get("request_id")
+        aid = item.get("attempt_id")
+        model = item.get("model")
+        gid = item.get("group_id")
+        gpus = item.get("gpus")
+        workers = item.get("workers")
+        mem = item.get("mem_budget_mb")
+        if (not isinstance(pid, str)
+                or not re.fullmatch(r"plc_[A-Za-z0-9._:-]{1,127}", pid)):
+            raise HTTPException(400, "额外 placement_id 非法")
+        for val in (rid, aid):
+            if (not isinstance(val, str) or not val or len(val) > 256
+                    or val != val.strip()
+                    or any(ord(c) < 32 or ord(c) == 127 for c in val)):
+                raise HTTPException(400, "额外 request_id/attempt_id 非法")
+        if (not isinstance(model, str) or not model or len(model) > 128
+                or any(ord(c) < 32 or ord(c) == 127 for c in model)):
+            raise HTTPException(400, "额外 model 非法")
+        if (not isinstance(gid, str) or not gid
+                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", gid)):
+            raise HTTPException(400, "额外 group_id 非法")
+        if (not isinstance(gpus, list) or not gpus or len(gpus) > 64):
+            raise HTTPException(400, "额外 gpus 非法")
+        ng = []
+        for g in gpus:
+            if isinstance(g, bool) or not isinstance(g, int) or g < 0 or g in ng:
+                raise HTTPException(400, "额外 gpus 非法")
+            ng.append(g)
+        ng.sort()
+        if (isinstance(workers, bool) or not isinstance(workers, int)
+                or workers <= 0 or workers > 64):
+            raise HTTPException(400, "额外 workers 非法")
+        if (isinstance(mem, bool) or not isinstance(mem, int) or mem < 0):
+            raise HTTPException(400, "额外 mem_budget_mb 非法")
+        if model in seen_models:
+            raise HTTPException(400, "额外放置模型重复")
+        seen_models.add(model)
+        out.append({
+            "placement_id": pid, "request_id": rid, "attempt_id": aid,
+            "model": model, "group_id": gid, "gpus": ng,
+            "workers": workers, "mem_budget_mb": mem,
+        })
+    return out
+
+
+def _tts_adopt_placement(request, model=None, meta_override=None):
+    """携带 X-Aster-Placement-Id（或受信额外 placement meta）时只向中心 adopt，
+    绝不回退 acquire(default)。"""
+    meta = (dict(meta_override) if isinstance(meta_override, dict)
+            else _tts_placement_meta_from_request(request, model))
     if meta is None:
         return None
     pid = meta["placement_id"]
@@ -23821,10 +24151,50 @@ def _node_legacy_placement_blocked(domain):
 
 
 def _tts_request_group_context(request, model=None):
-    """返回受信组上下文：中心 placement 走 adopt；本机网关代理回调按已 adopt
-    的本地组引用，绝不走 legacy acquire(default)。"""
+    """返回受信组上下文：中心 placement（含 X-Aster-Extra-Placements 额外
+    模型组）走 adopt；本机网关代理回调按已 adopt 的本地组引用，绝不走 legacy
+    acquire(default)。"""
     if _tts_header_str(request, _TTS_PLACE_HEADER):
-        return _tts_adopt_placement(request, model)
+        primary_meta = _tts_placement_meta_from_request(request, model)
+        if primary_meta is None:
+            raise _TTSNotAdmitted(
+                400, _tts_header_str(request, _TTS_PLACE_HEADER)[:256],
+                "placement 头非法")
+        extras_meta = _tts_extra_placement_metas(
+            request, primary_meta.get("model"))
+        primary_ctx = _tts_adopt_placement(request, model)
+        if primary_ctx is None:
+            raise _TTSNotAdmitted(
+                400, primary_meta["placement_id"], "placement adopt 失败")
+        adopted = []
+        try:
+            for em in extras_meta:
+                ec = _tts_adopt_placement(request, None, meta_override=em)
+                if ec is None:
+                    raise HTTPException(503, "额外 placement adopt 失败")
+                adopted.append(ec)
+        except BaseException:
+            for ec in adopted:
+                try:
+                    _tts_lease_put(ec["token"])
+                except Exception:
+                    pass
+            try:
+                _tts_lease_put(primary_ctx["token"])
+            except Exception:
+                pass
+            raise
+        gmap = {primary_ctx["entry"].get("model"): primary_ctx["entry"]}
+        for ec in adopted:
+            gmap[ec["entry"].get("model")] = ec["entry"]
+        primary_ctx["extra_contexts"] = adopted
+        primary_ctx["extra_groups"] = {
+            ec["entry"].get("model"): ec["entry"] for ec in adopted}
+        primary_ctx["extra_tokens"] = [ec["token"] for ec in adopted]
+        primary_ctx["group_map"] = gmap
+        return primary_ctx
+    if _tts_header_str(request, _TTS_EXTRA_PLACE_HEADER):
+        raise HTTPException(400, "额外放置头缺少主 placement")
     resolved = _tts_internal_group_resolve(
         request, model, require_accepting=True, add_ref=True)
     if resolved is None:
@@ -23835,7 +24205,10 @@ def _tts_request_group_context(request, model=None):
     entry = resolved["entry"]
     return {"entry": entry, "token": resolved["token"],
             "model": entry["model"],
-            "placement_id": entry.get("placement_id") or ""}
+            "placement_id": entry.get("placement_id") or "",
+            "extra_contexts": [], "extra_groups": {},
+            "extra_tokens": [],
+            "group_map": {entry.get("model"): entry}}
 
 
 def _tts_reject_unhandled_group_context(request, reason="该 TTS 入口尚未支持组上下文"):
@@ -27968,159 +28341,6 @@ def _voice_label_of(v):
             else "克隆音色 · ") + (v.get("name") or v.get("id") or "")
 
 
-def _tts_config_group_meta(model):
-    """按本地配置返回模型首个不可变组形状（无 lease/无伪造）。"""
-    model = str(model or "").strip()
-    if not model:
-        return None
-    try:
-        cfg = _cluster_local_server_cfg()
-        dom_cfg = ((cfg.get("domains") or {}).get("TTS")
-                   if isinstance(cfg, dict) else None)
-        if not isinstance(dom_cfg, dict) or dom_cfg.get("enabled") is not True:
-            return None
-        eff = {row["model"]: row
-               for row in placement.effective_models(cfg, "TTS")}
-        row = eff.get(model)
-        if not isinstance(row, dict) or row.get("enabled") is not True:
-            return None
-        groups = placement.group_candidates(cfg, "TTS", model, None)
-    except Exception:
-        return None
-    for g in groups or []:
-        if not isinstance(g, dict):
-            continue
-        try:
-            gpus = [int(x) for x in (g.get("gpus") or [])]
-            workers = int(g.get("workers") or 0)
-            mem = int(g.get("mem") or 0)
-        except (TypeError, ValueError):
-            continue
-        gid = g.get("group_id") or placement.make_group_id(
-            "TTS", model, gpus)
-        if not isinstance(gid, str) or not gid or not gpus or workers <= 0:
-            continue
-        return {"group_id": gid, "model": model, "gpus": gpus,
-                "workers": workers, "mem_budget_mb": mem,
-                "placement_id": ""}
-    return None
-
-
-def _tts_acquire_leased_group(model):
-    """为混合模型请求中的非主模型取得真实租用组（C1）。
-    优先复用本机同模型同组 active 账本条目并递增 users 引用（防并发释放）；
-    否则用节点令牌向中心 /api/cluster/lease/acquire 申请真实租约并纳入
-    _TTS_GROUPS 账本、续期与自动释放核验；绝不构造无租约 scope。"""
-    model = str(model or "").strip()
-    meta = _tts_config_group_meta(model)
-    if meta is None:
-        raise HTTPException(503, f"模型 {model} 未配置可用 TTS 组")
-    gid = meta["group_id"]
-    blocked = False
-    with _TTS_LEASE_CV:
-        existing = None
-        for ent in _TTS_GROUPS.values():
-            if not isinstance(ent, dict) or ent.get("orphan_only"):
-                continue
-            if ent.get("model") != model or ent.get("group_id") != gid:
-                continue
-            if (ent.get("accepting", True) and not ent.get("stopping")
-                    and not ent.get("releasing")):
-                existing = ent
-                break
-            blocked = True
-            break
-        if blocked:
-            raise HTTPException(503, "TTS 组正在释放")
-        if existing is not None:
-            existing["users"] = int(existing.get("users") or 0) + 1
-            token = (f"{existing.get('id')}:"
-                     f"{int(existing.get('epoch') or 0)}")
-            _tts_group_start_renewer_locked(existing)
-            _TTS_LEASE_CV.notify_all()
-            return existing, token
-    if APP_ROLE != "node":
-        raise HTTPException(503, "仅节点支持 TTS 模型组租约申请")
-    center, cred = _node_center_creds()
-    if not center or not cred:
-        raise HTTPException(503, "节点缺少中心地址或 Agent 令牌")
-    wait_s = max(1, min(int(_settings.get("queue_timeout") or 600), 600))
-    payload = {
-        "domain": "TTS", "gpus": list(meta["gpus"]),
-        "workers": int(meta["workers"]),
-        "mem_budget_mb": int(meta["mem_budget_mb"]),
-        "group_id": gid, "ttl_s": 1800, "wait_s": wait_s,
-    }
-    try:
-        d = _center_lease_post("/api/cluster/lease/acquire", payload,
-                               timeout=wait_s + 30)
-    except urllib.error.HTTPError as e:
-        if e.code == 504:
-            raise HTTPException(504, f"模型 {model} 等待 TTS 组租约超时") from e
-        raise HTTPException(503, f"模型 {model} TTS 组租约申请失败: HTTP {e.code}") from e
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(503, f"模型 {model} TTS 组租约申请失败") from e
-    if not isinstance(d, dict) or d.get("ok") is not True:
-        raise HTTPException(503, "TTS 组租约响应非法")
-    lid = d.get("lease_id")
-    ep = d.get("epoch")
-    exp = d.get("expires_at")
-    if (not isinstance(lid, str) or not lid or isinstance(ep, bool)
-            or not isinstance(ep, int) or ep < 0
-            or isinstance(exp, bool) or not isinstance(exp, (int, float))
-            or not math.isfinite(float(exp)) or float(exp) < 0):
-        raise HTTPException(502, "TTS 组租约响应形状不匹配")
-    with _TTS_LEASE_CV:
-        cur = _tts_group_lookup_locked(lid, ep)
-        if cur is not None and not cur.get("orphan_only"):
-            if (cur.get("stopping") or cur.get("releasing")
-                    or not cur.get("accepting", True)):
-                raise HTTPException(503, "TTS 组正在释放")
-            cur["users"] = int(cur.get("users") or 0) + 1
-            token = f"{lid}:{ep}"
-            _tts_group_start_renewer_locked(cur)
-            _TTS_LEASE_CV.notify_all()
-            return cur, token
-        ent_meta = dict(meta)
-        ent_meta["placement_id"] = ""
-        entry = _tts_group_new_entry_locked(
-            lid, ep, float(exp), ent_meta, [], users=1,
-            accepting=True, stopping=False, releasing=False)
-        entry["auto_release"] = True
-        entry["gateway_group"] = True
-        _tts_group_start_renewer_locked(entry)
-        _TTS_LEASE_CV.notify_all()
-    return entry, f"{lid}:{ep}"
-
-
-def _tts_acquire_extra_groups(primary_group, models):
-    """为一次请求/任务中非主模型预取真实租用组，返回 (map, tokens)。"""
-    if not isinstance(primary_group, dict):
-        return {}, []
-    primary_model = str(primary_group.get("model") or "")
-    out = {}
-    tokens = []
-    try:
-        for raw in models:
-            model = str(raw or "").strip()
-            if not model or model == primary_model or model in out:
-                continue
-            entry, tok = _tts_acquire_leased_group(model)
-            out[model] = entry
-            if tok:
-                tokens.append(tok)
-        return out, tokens
-    except BaseException:
-        for tok in tokens:
-            try:
-                _tts_lease_put(tok)
-            except Exception:
-                pass
-        raise
-
-
 def _tts_release_tokens(tokens):
     for tok in list(tokens or []):
         if tok:
@@ -28130,17 +28350,35 @@ def _tts_release_tokens(tokens):
                 logger.warning("TTS 组引用释放失败", exc_info=True)
 
 
+def _tts_release_ctx_tokens(ctx):
+    if not isinstance(ctx, dict):
+        return
+    _tts_release_tokens(ctx.get("extra_tokens") or [])
+    tok = ctx.get("token")
+    if tok:
+        _tts_lease_put(tok)
+
+
 def _tts_item_group(model, group, group_map=None):
     """按 item 目标模型解析真实组上下文（C1）。
     只能使用当前请求/任务已持有引用的真实 _TTS_GROUPS 条目；legacy 无
     placement（group=None）保持旧直连行为，不构造任何无租约 scope。"""
     model = str(model or "").strip()
+    chosen = None
     if isinstance(group_map, dict) and model in group_map:
-        return group_map[model]
-    if group is not None and group.get("model") == model:
-        if not group.get("id") or not group.get("group_id"):
+        chosen = group_map[model]
+    elif group is not None and group.get("model") == model:
+        chosen = group
+    if chosen is not None:
+        if not chosen.get("id") or not chosen.get("group_id"):
             raise HTTPException(503, f"模型 {model} 组账本条目无效")
-        return group
+        with _TTS_LEASE_CV:
+            cur = _tts_group_lookup_locked(
+                chosen.get("id"), chosen.get("epoch"))
+            if (cur is None or cur.get("stopping") or cur.get("releasing")
+                    or not cur.get("accepting", True)):
+                raise HTTPException(503, f"模型 {model} 组正在释放或不可用")
+        return chosen
     if group is None:
         return None
     if model == "qwen3-tts":
@@ -28520,12 +28758,11 @@ def api_tts_synth_group(req: TTSSynthReq, request: Request):
     group_ctx = _tts_request_group_context(request, None)
     entry = group_ctx["entry"] if group_ctx is not None else None
     owner_id, _adm = _req_api_identity(request, req.apikey)
-    extra_groups = {}
-    extra_tokens = []
+    extra_groups = (dict(group_ctx.get("group_map") or {})
+                    if group_ctx is not None else {})
+    extra_tokens = (list(group_ctx.get("extra_tokens") or [])
+                    if group_ctx is not None else [])
     try:
-        if entry is not None:
-            extra_groups, extra_tokens = _tts_acquire_extra_groups(
-                entry, [it.model for it in items])
         grp = uuid.uuid4().hex[:6]
         out = []
         for it in items:
@@ -28742,7 +28979,8 @@ def api_tts_synth_job(req: TTSSynthReq, request: Request):
     group_ctx = _tts_request_group_context(request, None)
     owner_id, _adm = _req_api_identity(request, req.apikey)
     handed = False
-    extra_tokens = []
+    extra_tokens = (list(group_ctx.get("extra_tokens") or [])
+                    if group_ctx is not None else [])
     try:
         grp = uuid.uuid4().hex[:6]
         job_id = uuid.uuid4().hex[:12]
@@ -28765,13 +29003,12 @@ def api_tts_synth_job(req: TTSSynthReq, request: Request):
                "items": out, "record_owner": owner_id,
                "record_is_admin": _adm}
         if group_ctx is not None:
-            extra_groups, extra_tokens = _tts_acquire_extra_groups(
-                group_ctx["entry"], [it.model for it in items])
             job["group_ctx"] = group_ctx
             job["group_entry"] = group_ctx["entry"]
             job["group_token"] = group_ctx["token"]
-            job["extra_groups"] = extra_groups
-            job["extra_tokens"] = list(extra_tokens)
+            job["extra_groups"] = dict(group_ctx.get("group_map") or {})
+            job["extra_tokens"] = list(
+                group_ctx.get("extra_tokens") or [])
         res = _tts_job_submit(job, owner)
         handed = True
         # 仅在提交成功（已入队/线程启动）后注册 job 对象，避免失败悬空对象
@@ -28829,7 +29066,8 @@ def api_tts_design_job(req: TTSDesignJobReq, request: Request):
     group_ctx = _tts_request_group_context(request, None)
     owner_id, _adm = _req_api_identity(request, req.apikey)
     handed = False
-    extra_tokens = []
+    extra_tokens = (list(group_ctx.get("extra_tokens") or [])
+                    if group_ctx is not None else [])
     try:
         out = [{"model": m, "model_label": TTS_MODEL_LABELS.get(m, m),
                 "kind": "design", "voice_id": None, "speaker": None,
@@ -28844,13 +29082,12 @@ def api_tts_design_job(req: TTSDesignJobReq, request: Request):
                "items": out, "record_owner": owner_id,
                "record_is_admin": _adm}
         if group_ctx is not None:
-            extra_groups, extra_tokens = _tts_acquire_extra_groups(
-                group_ctx["entry"], models)
             job["group_ctx"] = group_ctx
             job["group_entry"] = group_ctx["entry"]
             job["group_token"] = group_ctx["token"]
-            job["extra_groups"] = extra_groups
-            job["extra_tokens"] = list(extra_tokens)
+            job["extra_groups"] = dict(group_ctx.get("group_map") or {})
+            job["extra_tokens"] = list(
+                group_ctx.get("extra_tokens") or [])
         res = _tts_job_submit(job, owner)
         handed = True
         if group_ctx is not None:
@@ -28931,7 +29168,8 @@ async def api_tts_clone_job(request: Request, text: str = Form(""),
         _tts_request_group_context, request, None)
     owner_id, _adm = _req_api_identity(request, apikey)
     handed = False
-    extra_tokens = []
+    extra_tokens = (list(group_ctx.get("extra_tokens") or [])
+                    if group_ctx is not None else [])
     try:
         job_id = uuid.uuid4().hex[:12]
         out = [{"model": m, "model_label": TTS_MODEL_LABELS.get(m, m),
@@ -28946,13 +29184,12 @@ async def api_tts_clone_job(request: Request, text: str = Form(""),
                "ref_text": ref_text or "", "xv": xv, "items": out,
                "record_owner": owner_id, "record_is_admin": _adm}
         if group_ctx is not None:
-            extra_groups, extra_tokens = await run_in_threadpool(
-                _tts_acquire_extra_groups, group_ctx["entry"], mlist)
             job["group_ctx"] = group_ctx
             job["group_entry"] = group_ctx["entry"]
             job["group_token"] = group_ctx["token"]
-            job["extra_groups"] = extra_groups
-            job["extra_tokens"] = list(extra_tokens)
+            job["extra_groups"] = dict(group_ctx.get("group_map") or {})
+            job["extra_tokens"] = list(
+                group_ctx.get("extra_tokens") or [])
         res = _tts_job_submit(job, owner)
         handed = True
         if group_ctx is not None:

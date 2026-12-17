@@ -2686,96 +2686,79 @@ def test_r1_post_adopt_failure_never_not_admitted_and_clone_registers_voice(
 def test_n1_gateway_item_uses_target_model_group_not_qwen(monkeypatch):
     _configure_model(monkeypatch, "qwen3-tts", [1], {"1": 1}, 1)
     _configure_model(monkeypatch, "cosyvoice3", [0], {"0": 1}, 1)
-    qwen_entry = {
-        "id": "lease-q", "epoch": 1, "model": "qwen3-tts",
-        "group_id": _group_id("qwen3-tts", [1]), "gpus": [1],
-        "workers": 1, "mem_budget_mb": 0,
-    }
-    with pytest.raises(imagehub.HTTPException) as ei:
-        imagehub._tts_item_group("cosyvoice3", qwen_entry)
-    assert ei.value.status_code == 503
-    assert imagehub._tts_item_group("cosyvoice3", None) is None
+    _configure_model(monkeypatch, "moss-vg", [2], {"2": 1}, 1)
+    monkeypatch.setattr(imagehub, "TTS_WORKERS",
+                        [{"port": 5571, "gpu": 1}])
+    # 中心注入额外 placement 头（真实 adopt 契约），节点逐模型 adopt
+    hdr = _placement_headers(model="cosyvoice3", gpus=(0,), workers=1,
+                             placement_id="plc_primary")
+    hdr["X-Aster-Extra-Placements"] = json.dumps([
+        {"placement_id": "plc_extra_q", "request_id": "rq", "attempt_id": "aq",
+         "model": "qwen3-tts", "group_id": _group_id("qwen3-tts", [1]),
+         "gpus": [1], "workers": 1, "mem_budget_mb": 0},
+        {"placement_id": "plc_extra_m", "request_id": "rm", "attempt_id": "am",
+         "model": "moss-vg", "group_id": _group_id("moss-vg", [2]),
+         "gpus": [2], "workers": 1, "mem_budget_mb": 0},
+    ])
     acquired = []
-    monkeypatch.setattr(imagehub, "_node_center_creds",
-                        lambda: ("https://center", "agent-token"))
     def fake_center(path, payload, timeout=15):
         acquired.append((path, payload))
-        if path.endswith("/acquire"):
-            return {"ok": True, "lease_id": "lease-gw-1", "epoch": 4,
-                    "group_id": payload["group_id"],
-                    "gpus": payload["gpus"], "workers": payload["workers"],
+        if path.endswith("/adopt"):
+            model = payload["model"]
+            gpus = payload["gpus"]
+            return {"ok": True, "lease_id": "lease-" + model,
+                    "epoch": 3, "server_id": "srv-tts",
+                    "domain": "TTS", "model": model,
+                    "group_id": payload["group_id"], "gpus": gpus,
+                    "workers": payload["workers"],
+                    "mem_budget_mb": payload["mem_budget_mb"],
                     "expires_at": time.time() + 1800}
         if path.endswith("/release") or path.endswith("/renew"):
             return {"ok": True}
         raise AssertionError(path)
+    monkeypatch.setattr(imagehub, "_node_center_creds",
+                        lambda: ("https://center", "agent-token"))
     monkeypatch.setattr(imagehub, "_center_lease_post", fake_center)
     monkeypatch.setattr(imagehub, "_tts_group_start_release_retry",
                         lambda *a, **k: None)
-    gmap, tokens = imagehub._tts_acquire_extra_groups(
-        qwen_entry, ["qwen3-tts", "cosyvoice3"])
-    assert set(gmap) == {"cosyvoice3"}
-    assert tokens == ["lease-gw-1:4"]
-    ent = gmap["cosyvoice3"]
-    with imagehub._TTS_LEASE_CV:
-        assert imagehub._tts_group_lookup_locked("lease-gw-1", 4) is ent
-        assert ent["users"] == 1 and ent.get("auto_release") is True
-        assert ent["model"] == "cosyvoice3"
-        assert ent["group_id"] == _group_id("cosyvoice3", [0])
-    assert acquired[0][0].endswith("/api/cluster/lease/acquire")
-    ent2, tok2 = imagehub._tts_acquire_leased_group("cosyvoice3")
-    assert ent2 is ent and tok2 == "lease-gw-1:4"
-    with imagehub._TTS_LEASE_CV:
-        assert ent["users"] == 2
-    imagehub._tts_lease_put(tokens[0])
-    with imagehub._TTS_LEASE_CV:
-        assert ent["users"] == 1 and not ent.get("releasing")
-    imagehub._tts_lease_put(tok2)
-    with imagehub._TTS_LEASE_CV:
-        assert ent["users"] == 0 and ent.get("releasing") is True
-    with pytest.raises(imagehub.HTTPException) as ei:
-        imagehub._tts_acquire_leased_group("cosyvoice3")
-    assert ei.value.status_code == 503
-    # active/释放中的账本条目不可复用；用未释放组验证 item 组头
-    imagehub._TTS_GROUPS.pop("lease-gw-1", None)
-    gmap2, tokens2 = imagehub._tts_acquire_extra_groups(
-        qwen_entry, ["cosyvoice3"])
-    ent3 = gmap2["cosyvoice3"]
+    ctx = imagehub._tts_request_group_context(_request(hdr), None)
+    gmap = ctx["group_map"]
+    assert set(gmap) == {"cosyvoice3", "qwen3-tts", "moss-vg"}
+    assert ctx["entry"]["model"] == "cosyvoice3"
+    qeg = gmap["qwen3-tts"]
+    assert qeg["worker_specs"] == [{"port": 5571, "gpu": 1}]
+    assert imagehub._tts_group_ports(qeg) == [5571]
+    assert len(ctx["extra_tokens"]) == 2
+    assert [p["placement_id"] for _, p in acquired
+            if _.endswith("/adopt")] == [
+        "plc_primary", "plc_extra_q", "plc_extra_m"]
+    # qwen 作为额外组使用本组端口；gateway 项使用对应模型真实组
     seen = {}
-    def fake_gw(path, data, content_type, timeout=1800, group=None):
-        seen["group"] = group
-        return 200, b"RIFF"
-    monkeypatch.setattr(imagehub, "_gw_post", fake_gw)
-    wav, variant, speaker, label = imagehub._tts_design_item(
-        "cosyvoice3", "hi", "Chinese", "desc", group=qwen_entry,
-        group_map=gmap2)
-    assert wav == b"RIFF"
-    assert seen["group"]["model"] == "cosyvoice3"
-    assert seen["group"]["group_id"] == _group_id("cosyvoice3", [0])
-    with pytest.raises(imagehub.HTTPException):
-        imagehub._tts_item_group("qwen3-tts", dict(qwen_entry,
-                                                   model="cosyvoice3"))
-    captured = {}
-
-    class _R:
-        status = 200
-        headers = {"Content-Type": "application/json"}
-        def read(self, n=-1):
-            return b"{}"
-        def close(self):
-            pass
-        def __enter__(self):
-            return self
-        def __exit__(self, *a):
-            return False
-    def fake_open(rq, timeout=None):
-        captured.update({k.lower(): v for k, v in rq.header_items()})
-        return _R()
-    monkeypatch.setattr(imagehub._AGENT_OPENER, "open", fake_open)
-    imagehub._gw_post_group("/api/speak", b"{}", "application/json",
-                            group=ent3)
-    assert captured["x-aster-model"] == "cosyvoice3"
-    assert captured["x-aster-group-id"] == _group_id("cosyvoice3", [0])
-    imagehub._tts_release_tokens(tokens2)
+    monkeypatch.setattr(
+        imagehub, "_tts_generation",
+        lambda call, weight=1, gateway_dispatched=False, group=None,
+        group_token="": (seen.update(group=group) or (200, b"RIFF", "")))
+    imagehub._tts_synth_item(
+        imagehub.TTSSynthItem(model="qwen3-tts", kind="preset",
+                              speaker="Vivian"),
+        "hi", "Chinese", group=ctx["entry"], group_map=gmap)
+    assert seen["group"] is qeg
+    seen["gw"] = []
+    monkeypatch.setattr(imagehub, "_gw_post",
+                        lambda path, data, ct, timeout=1800, group=None:
+                        (seen["gw"].append(group), (200, b"RIFF"))[1])
+    imagehub._tts_item_group("moss-vg", ctx["entry"], gmap)
+    with imagehub._TTS_LEASE_CV:
+        assert imagehub._tts_group_lookup_locked(
+            "lease-qwen3-tts", 3)["users"] == 1
+    # 释放上下文引用后 users 归零
+    imagehub._tts_release_ctx_tokens(ctx)
+    with imagehub._TTS_LEASE_CV:
+        for m, lid in (("cosyvoice3", "lease-cosyvoice3"),
+                       ("qwen3-tts", "lease-qwen3-tts"),
+                       ("moss-vg", "lease-moss-vg")):
+            e = imagehub._tts_group_lookup_locked(lid, 3)
+            assert e is not None and e["users"] == 0
 
 
 def test_n2_voice_visibility_ownerless_admin_only(monkeypatch):
@@ -2941,20 +2924,38 @@ def test_n3_forwarded_session_submit_job_and_poll(monkeypatch):
     imagehub._tts_synth_jobs.pop(out["job_id"], None)
 
 
-def test_c1_synth_group_mixed_models_real_group_acquire_and_release(monkeypatch):
+def test_c1_synth_group_mixed_models_uses_extra_adopted_groups(monkeypatch):
     import tempfile
     _configure_model(monkeypatch, "qwen3-tts", [1], {"1": 1}, 1)
     _configure_model(monkeypatch, "cosyvoice3", [0], {"0": 1}, 1)
     _configure_model(monkeypatch, "moss-vg", [2], {"2": 1}, 1)
     monkeypatch.setattr(imagehub, "TTS_WORKERS",
                         [{"port": 5571, "gpu": 1}])
-    primary = {"id": "lease-q", "epoch": 1, "model": "qwen3-tts",
+    q_entry = {"id": "lease-q", "epoch": 1, "model": "qwen3-tts",
                "group_id": _group_id("qwen3-tts", [1]), "gpus": [1],
-               "workers": 1, "mem_budget_mb": 0}
+               "workers": 1, "mem_budget_mb": 0, "accepting": True,
+               "stopping": False, "releasing": False}
+    c_entry = {"id": "lease-c", "epoch": 1, "model": "cosyvoice3",
+               "group_id": _group_id("cosyvoice3", [0]), "gpus": [0],
+               "workers": 1, "mem_budget_mb": 0, "accepting": True,
+               "stopping": False, "releasing": False}
+    m_entry = {"id": "lease-m", "epoch": 1, "model": "moss-vg",
+               "group_id": _group_id("moss-vg", [2]), "gpus": [2],
+               "workers": 1, "mem_budget_mb": 0, "accepting": True,
+               "stopping": False, "releasing": False}
+    with imagehub._TTS_LEASE_CV:
+        imagehub._tts_group_install_adopt_locked = getattr(
+            imagehub, "_tts_group_install_adopt_locked")
+        imagehub._TTS_GROUPS["lease-q"] = dict(q_entry)
+        imagehub._TTS_GROUPS["lease-c"] = dict(c_entry)
+        imagehub._TTS_GROUPS["lease-m"] = dict(m_entry)
+    ctx = {"entry": q_entry, "token": "lease-q:1", "model": "qwen3-tts",
+           "placement_id": "plc_primary",
+           "extra_tokens": ["lease-c:1", "lease-m:1"],
+           "group_map": {"qwen3-tts": q_entry, "cosyvoice3": c_entry,
+                         "moss-vg": m_entry}}
     monkeypatch.setattr(imagehub, "_tts_request_group_context",
-                        lambda request, model=None: {
-                            "entry": primary, "token": "",
-                            "model": "qwen3-tts", "placement_id": "plc_m"})
+                        lambda request, model=None: ctx)
     monkeypatch.setattr(imagehub, "_tts_authed", lambda *a, **k: True)
     monkeypatch.setattr(imagehub, "_req_api_identity",
                         lambda *a, **k: ("user:1", False))
@@ -2972,29 +2973,6 @@ def test_c1_synth_group_mixed_models_real_group_acquire_and_release(monkeypatch)
     monkeypatch.setattr(imagehub, "_tts_save_result",
                         lambda *a, **k: ("jid", "f.wav"))
     monkeypatch.setattr(imagehub, "_wav_duration_bytes", lambda b: 0.1)
-    acquired = []
-    def fake_center(path, payload, timeout=15):
-        acquired.append((path, payload))
-        if path.endswith("/acquire"):
-            # 按 payload group_id 区分模型
-            if payload["group_id"] == _group_id("cosyvoice3", [0]):
-                lid = "lease-c"
-            elif payload["group_id"] == _group_id("moss-vg", [2]):
-                lid = "lease-m"
-            else:
-                raise AssertionError(payload)
-            return {"ok": True, "lease_id": lid, "epoch": 2,
-                    "group_id": payload["group_id"],
-                    "gpus": payload["gpus"], "workers": payload["workers"],
-                    "expires_at": time.time() + 1800}
-        if path.endswith("/release") or path.endswith("/renew"):
-            return {"ok": True}
-        raise AssertionError(path)
-    monkeypatch.setattr(imagehub, "_node_center_creds",
-                        lambda: ("https://center", "agent-token"))
-    monkeypatch.setattr(imagehub, "_center_lease_post", fake_center)
-    monkeypatch.setattr(imagehub, "_tts_group_start_release_retry",
-                        lambda *a, **k: None)
     gw_groups = []
     def fake_gw(path, data, content_type, timeout=1800, group=None):
         if path == "/api/voices/clone":
@@ -3014,20 +2992,12 @@ def test_c1_synth_group_mixed_models_real_group_acquire_and_release(monkeypatch)
         imagehub.TTSSynthItem(model="moss-vg", kind="clone",
                               voice_id="v_moss")])
     out = imagehub.api_tts_synth_group(req, _request(_placement_headers(
-        model="qwen3-tts", gpus=(1,), workers=1, placement_id="plc_m")))
+        model="qwen3-tts", gpus=(1,), workers=1, placement_id="plc_primary")))
     assert len(out["items"]) == 3
-    acq = [p for path, p in acquired if path.endswith("/acquire")]
-    assert len(acq) == 2
-    assert {p["group_id"] for p in acq} == {
-        _group_id("cosyvoice3", [0]), _group_id("moss-vg", [2])}
     assert {g["model"] for g in gw_groups} == {"cosyvoice3", "moss-vg"}
-    with imagehub._TTS_LEASE_CV:
-        c = imagehub._tts_group_lookup_locked("lease-c", 2)
-        m = imagehub._tts_group_lookup_locked("lease-m", 2)
-        assert c is not None and m is not None
-        assert c["users"] == 0 and c.get("releasing") is True
-        assert m["users"] == 0 and m.get("releasing") is True
-        assert c["model"] == "cosyvoice3" and m["model"] == "moss-vg"
+    # 后端不再调用 legacy /api/cluster/lease/acquire
+    assert not hasattr(imagehub, "_tts_acquire_leased_group")
+    assert not hasattr(imagehub, "_tts_acquire_extra_groups")
 
 
 def test_i3_node_synthesis_voice_visibility(monkeypatch):
@@ -3056,3 +3026,17 @@ def test_i3_node_synthesis_voice_visibility(monkeypatch):
     assert ei.value.status_code == 404
     assert imagehub._resolve_batch_items(
         [item2], viewer_owner="user:1", is_admin=False)
+
+
+def test_i4_node_http_exception_carries_pre_admit_marker(monkeypatch):
+    from fastapi.testclient import TestClient
+    _configure_model(monkeypatch, "qwen3-tts", [1], {"1": 1}, 1)
+    c = TestClient(imagehub.app)
+    hdr = _placement_headers(model="qwen3-tts", gpus=(1,), workers=1,
+                             placement_id="plc_i4_node")
+    # 非管理员调用管理员接口：原 403 detail 保留 + 内部 pre-admit 标记头
+    r = c.post("/api/tts/adapter/load", json={"adapter_id": "a1"},
+               headers=hdr)
+    assert r.status_code == 403, r.text
+    assert "管理员" in str(r.json().get("detail"))
+    assert r.headers.get("X-Aster-Pre-Admit-Rejected") == "1"
