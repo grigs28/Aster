@@ -825,6 +825,8 @@ def test_group_worker_binding_starts_only_group_gpu_with_real_env(monkeypatch):
     # 真实启动该组 worker：只拉起端口 5571，环境 CUDA_VISIBLE_DEVICES=1
     launched = {}
     proc = _fake_proc(8801)
+    monkeypatch.setattr(imagehub, "_asr_gateway_unload",
+                        lambda *a, **k: True)
 
     def fake_popen(cmd, **kwargs):
         launched["cmd"] = cmd
@@ -1175,7 +1177,7 @@ def test_tts_start_popen_failure_stops_only_target_specs(monkeypatch):
         lambda p: True if "qwen-tts" in str(p) else real_exists(p))
     monkeypatch.setattr(imagehub.os.path, "isdir", lambda p: True)
     monkeypatch.setattr(imagehub, "_asr_gateway_unload",
-                        lambda *a, **k: None)
+                        lambda *a, **k: True)
     monkeypatch.setattr(
         imagehub.subprocess, "Popen",
         lambda *a, **k: (_ for _ in ()).throw(RuntimeError("spawn boom")))

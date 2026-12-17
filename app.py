@@ -8602,37 +8602,95 @@ def _asr_ledger_groups_for_gpus(gpus):
                 and set(int(g) for g in (e.get("gpus") or [])) & target]
 
 
-def _asr_gateway_loaded_on_gpus(gpus):
-    """查询网关 /api/models：目标卡上仍在运行/加载的 worker（缺测返回 None）。"""
-    target = set(int(g) for g in (gpus or []))
+def _asr_gateway_worker_entries(timeout=10):
+    """查询网关 /api/models 并解析 workers；带 API Key、禁重定向。
+
+    gpus/结构无法归因时返回 None（fail-closed）。单个 worker 的 alive/loaded
+    字段非法保留标志，由调用方只对相关/无法归属项 fail-closed，避免不相关
+    GPU 的畸形行毒化目标卡状态。
+    """
     try:
-        with urllib.request.urlopen(
-                ASR_GATEWAY_URL + "/api/models", timeout=10) as r:
+        rq = urllib.request.Request(
+            ASR_GATEWAY_URL + "/api/models",
+            headers=({"X-Api-Key": ASR_GATEWAY_KEY}
+                     if ASR_GATEWAY_KEY else {}))
+        with _AGENT_OPENER.open(rq, timeout=timeout) as r:
             data = json.loads(r.read().decode("utf-8"))
-        models = data.get("models") if isinstance(data, dict) else None
-        if not isinstance(models, dict):
-            return None
-        out = []
-        for m, row in models.items():
-            if not isinstance(row, dict):
-                return None
-            workers = row.get("workers")
-            if not isinstance(workers, list):
-                return None
-            for w in workers:
-                if not isinstance(w, dict):
-                    return None
-                wg = w.get("gpus")
-                if (not isinstance(wg, list) or not wg
-                        or any(isinstance(g, bool) or not isinstance(g, int)
-                               or g < 0 for g in wg)):
-                    return None
-                if wg and set(wg) & target and (
-                        w.get("alive") is True or w.get("loaded") is True):
-                    out.append((m, w.get("port"), list(wg)))
-        return out
     except Exception:
         return None
+    if not isinstance(data, dict) or data.get("ok") is not True:
+        return None
+    models = data.get("models")
+    if not isinstance(models, dict):
+        return None
+    entries = []
+    for m, row in models.items():
+        if not isinstance(row, dict):
+            return None
+        workers = row.get("workers")
+        if not isinstance(workers, list):
+            return None
+        for w in workers:
+            if not isinstance(w, dict):
+                return None
+            wg = w.get("gpus")
+            if (not isinstance(wg, list) or not wg
+                    or any(isinstance(g, bool) or not isinstance(g, int)
+                           or g < 0 for g in wg)):
+                return None
+            alive = w.get("alive")
+            loaded = w.get("loaded")
+            valid = (isinstance(alive, bool)
+                     and (loaded is None or isinstance(loaded, bool)))
+            entries.append({
+                "model": str(m),
+                "port": w.get("port"),
+                "gpus": sorted(set(int(g) for g in wg)),
+                "alive": alive if isinstance(alive, bool) else None,
+                "loaded": loaded if isinstance(loaded, bool) else None,
+                "valid": bool(valid),
+            })
+    return entries
+
+
+def _asr_gateway_loaded_on_gpus(gpus):
+    """查询网关 /api/models：目标卡上仍在运行/加载的 worker（缺测返回 None）。
+
+    仅校验/归因与目标 GPU 相交的 worker 行；不相关 GPU 的畸形行不毒化目标卡。
+    目标行 alive/loaded 字段非法无法确认空闲 -> None（fail-closed）。
+    """
+    target = set(int(g) for g in (gpus or []))
+    entries = _asr_gateway_worker_entries()
+    if entries is None:
+        return None
+    out = []
+    for e in entries:
+        if not (set(e["gpus"]) & target):
+            continue
+        if not e["valid"]:
+            return None
+        if e["alive"] is True or e["loaded"] is True:
+            out.append((e["model"], e["port"], list(e["gpus"])))
+    return out
+
+
+def _asr_gateway_off_target_busy(gpus):
+    """非目标 GPU 是否有 loaded/alive worker（或状态未知）。
+
+    返回 False=确认非目标卡干净；True=有占用；None=状态不可达/行非法无法确认。
+    """
+    target = set(int(g) for g in (gpus or []))
+    entries = _asr_gateway_worker_entries()
+    if entries is None:
+        return None
+    for e in entries:
+        if set(e["gpus"]) & target:
+            continue
+        if not e["valid"]:
+            return None
+        if e["alive"] is True or e["loaded"] is True:
+            return True
+    return False
 
 
 def _asr_gateway_unload(mark_groups=True, gpus=None):
@@ -8657,22 +8715,18 @@ def _asr_gateway_unload(mark_groups=True, gpus=None):
                 return False
             if not _asr_gateway_unload_group(entry):
                 ok = False
-        # 组账本外的 legacy workers 若仍占目标卡，无法局部卸载则按旧语义
-        # 整网关卸载兜底（避免图像加载 OOM）；仅在没有其它带引用组时允许。
+        if not ok:
+            # 冲突组卸载失败不得回落全局卸载（会误停其它卡上无关组）
+            return False
+        # 组账本外的 legacy workers 若仍占目标卡：仅确认非目标 GPU 无任何
+        # loaded/alive worker（且状态可测）才允许旧整网关卸载兜底；否则
+        # fail-closed（不误停非目标卡/其它模型）。
         loaded_extra = _asr_gateway_loaded_on_gpus(target)
         if loaded_extra is None:
             return False
         if loaded_extra:
-            conflict_keys = {
-                (str(e.get("id") or ""), int(e.get("epoch") or 0))
-                for e in conflict}
-            with _ASR_GROUPS_LOCK:
-                others_present = any(
-                    not (str(e.get("id") or ""),
-                         int(e.get("epoch") or 0)) in conflict_keys
-                    for e in _ASR_GROUPS.values())
-            if others_present:
-                # 组账本外仍有 legacy worker 且存在其它组：不得整网关误停无关组
+            off_busy = _asr_gateway_off_target_busy(target)
+            if off_busy is not False:
                 return False
             try:
                 rq = urllib.request.Request(
@@ -8684,8 +8738,9 @@ def _asr_gateway_unload(mark_groups=True, gpus=None):
                     r.read()
             except Exception:
                 return False
-        if not ok:
-            return False
+            after = _asr_gateway_loaded_on_gpus(target)
+            if after is None or after:
+                return False
         if mark_groups and _ASR_GROUPS:
             try:
                 _asr_groups_mark_unloaded(gpus=target)
@@ -8791,13 +8846,24 @@ def _asr_groups_users_on_gpus(gpus):
             and set(int(g) for g in (e.get("gpus") or [])) & target)
 
 
+def _asr_groups_users_all():
+    try:
+        groups = _ASR_GROUPS
+        lock = _ASR_GROUPS_LOCK
+    except NameError:
+        return 0
+    with lock:
+        return sum(max(0, int(e.get("users") or 0))
+                   for e in groups.values() if isinstance(e, dict))
+
+
 def _wait_asr_idle(timeout, gpus=None):
     deadline = time.time() + timeout
     while True:
         if gpus is None:
             with _cond:
                 active_busy = _asr_active > 0
-            groups_busy = 0
+            groups_busy = _asr_groups_users_all()
         else:
             with _cond:
                 active_busy = _asr_active_on_gpus(gpus) > 0
@@ -8906,15 +8972,23 @@ def _asr_release_for_image(timeout=900, gpus=None):
 
 
 def _asr_release_for_image_gpus(timeout, gpus):
-    """按 GPU 冲突释放 ASR：只等/卸载目标卡上的组，非冲突组保留。"""
+    """按 GPU 冲突释放 ASR：只等/卸载目标卡上的组，非冲突组保留。
+
+    fail-closed：网关状态不可达/畸形、卸载失败、或卸载后目标卡仍 loaded 时
+    重试至 deadline 后抛 504（绝不当作成功放行图像后端）。
+    """
     target = sorted({int(g) for g in gpus if not isinstance(g, bool)})
     if not target:
         return
-    deadline = time.time() + timeout
+    deadline = time.time() + max(0.0, float(timeout))
+
+    def _remaining():
+        return deadline - time.time()
+
     while True:
         # 先等目标卡上的 ASR 在途请求与组引用归零（非目标卡不阻塞）
         while True:
-            if time.time() >= deadline:
+            if _remaining() <= 0:
                 raise HTTPException(504, "等待 ASR 任务结束超时，暂时无法加载图像模型")
             conflict = _asr_ledger_groups_for_gpus(target)
             users_busy = any(int(e.get("users") or 0) > 0
@@ -8922,10 +8996,11 @@ def _asr_release_for_image_gpus(timeout, gpus):
             if not users_busy and _asr_active_on_gpus(target) == 0:
                 break
             time.sleep(0.05)
-        left = deadline - time.time()
+        left = _remaining()
         if left <= 0 or not _arbiter_acquire(left):
             raise HTTPException(504, "等待 ASR 资源排队超时")
         unloaded = False
+        loaded_unknown = False
         try:
             conflict = _asr_ledger_groups_for_gpus(target)
             if (any(int(e.get("users") or 0) > 0 for e in conflict)
@@ -8933,26 +9008,39 @@ def _asr_release_for_image_gpus(timeout, gpus):
                 continue
             loaded = _asr_gateway_loaded_on_gpus(target)
             if loaded is None:
-                return
-            if not loaded:
+                loaded_unknown = True
+            elif not loaded:
                 try:
                     _asr_groups_mark_unloaded(gpus=target)
                     _asr_rearm_releasing_groups()
                 except Exception:
                     logger.warning("ASR 组释放标记失败", exc_info=True)
                 return
-            unloaded = _asr_gateway_unload(gpus=target)
+            else:
+                unloaded = _asr_gateway_unload(gpus=target)
         finally:
             _arbiter_release()
+        if loaded_unknown:
+            if _remaining() <= 0:
+                raise HTTPException(
+                    504, "ASR 网关状态不可达，无法确认释放，拒绝加载图像模型")
+            time.sleep(min(1.0, max(0.05, _remaining())))
+            continue
         if unloaded:
-            wait_until = time.time() + 60
+            wait_until = min(time.time() + 60.0, deadline)
+            cleared = False
             while time.time() < wait_until:
                 left2 = _asr_gateway_loaded_on_gpus(target)
                 if left2 is None:
-                    break
+                    time.sleep(min(1.0, max(0.05, wait_until - time.time())))
+                    continue
                 if not left2:
+                    cleared = True
                     break
-                time.sleep(2)
+                time.sleep(min(1.0, max(0.05, wait_until - time.time())))
+            if not cleared:
+                raise HTTPException(
+                    504, "ASR 卸载后目标 GPU 仍被占用/状态不可测，拒绝加载图像模型")
             try:
                 _asr_groups_mark_unloaded(gpus=target)
                 _asr_rearm_releasing_groups()
@@ -8960,9 +9048,9 @@ def _asr_release_for_image_gpus(timeout, gpus):
                 logger.warning("ASR 组释放标记失败", exc_info=True)
             time.sleep(2)
             return
-        if time.time() >= deadline:
+        if _remaining() <= 0:
             raise HTTPException(504, "ASR 仍在卸载，请稍后重试")
-        time.sleep(2)
+        time.sleep(min(2.0, max(0.05, _remaining())))
 
 
 def _image_release_for_asr(gpus=None):
@@ -9172,12 +9260,14 @@ def _tts_start(timeout=300, specs=None):
             tg = sorted({int(w.get("gpu")) for w in target_specs
                          if w.get("gpu") is not None
                          and not isinstance(w.get("gpu"), bool)})
-            if tg:
-                _asr_gateway_unload(gpus=tg)
-            else:
-                _asr_gateway_unload()
+            asr_ok = (_asr_gateway_unload(gpus=tg) if tg
+                      else _asr_gateway_unload())
         else:
-            _asr_gateway_unload()
+            asr_ok = _asr_gateway_unload()
+        if not asr_ok:
+            _tts["state"] = "error"
+            _tts["error"] = "ASR 未确认释放，拒绝启动 TTS worker"
+            return False
         if not os.path.exists(TTS_PY):
             _tts["state"] = "error"
             _tts["error"] = f"TTS Python 不存在: {TTS_PY}"
@@ -9791,18 +9881,29 @@ def _image_service_current_gpus(svc_key):
         return []
 
 
+def _busy_model_gpus(mk):
+    spec = MODELS.get(str(mk)) or {}
+    svc = spec.get("svc")
+    if not svc:
+        svc = _VIDEO_MODEL_TO_CONFIG.get(str(mk).lower())
+    if not svc:
+        return None
+    kg = _image_service_current_gpus(svc)
+    return sorted(int(g) for g in kg) if kg else None
+
+
 def _image_busy_target_gpus():
-    """忙图像请求涉及的目标 GPU；无法归属返回 None（保守=全部冲突）。"""
+    """忙图像请求涉及的目标 GPU；任一忙来源无法归属返回 None（保守=全部冲突）。"""
     gpus = set()
     targets = {}
     try:
         if _sched is not None:
             targets = (_sched.snapshot() or {}).get("targets") or {}
     except Exception:
-        targets = {}
+        return None
     for target, node in targets.items():
         if not isinstance(target, str) or not isinstance(node, dict):
-            continue
+            return None
         try:
             if int(node.get("active") or 0) <= 0:
                 continue
@@ -9810,33 +9911,67 @@ def _image_busy_target_gpus():
             return None
         if target.startswith("direct:"):
             mk = target.split(":", 1)[1]
-            svc = (MODELS.get(mk) or {}).get("svc")
-            if not svc:
-                return None
-            kg = _image_service_current_gpus(svc)
+            kg = _busy_model_gpus(mk)
             if not kg:
                 return None
             gpus.update(kg)
         elif target.startswith("comfy:"):
-            gpus.update(_comfy_visible_gpus())
+            try:
+                cg = _comfy_visible_gpus()
+            except Exception:
+                return None
+            if not cg:
+                return None
+            gpus.update(int(g) for g in cg)
         else:
             return None
     with _cond:
         active = _state.get("active", 0)
         switching = _state.get("switching")
+        image_pending = _state.get("image_pending", 0)
         target_mk = _state.get("target")
+    if image_pending:
+        return None      # pending 请求目标未知：fail-closed
     if active or switching:
-        svc = (MODELS.get(str(target_mk)) or {}).get("svc") if target_mk else None
-        if svc:
-            kg = _image_service_current_gpus(svc)
-            if kg:
-                gpus.update(kg)
-            else:
-                return None
-        elif switching or active:
+        if not target_mk:
             return None
+        kg = _busy_model_gpus(target_mk)
+        if not kg:
+            return None
+        gpus.update(kg)
+    # 对比任务 _jobs running：models 列表映射 GPU，未知则 fail-closed
+    with _lock:
+        running_jobs = [dict(j) for j in _jobs.values()
+                        if isinstance(j, dict)
+                        and j.get("status") == "running"]
+    for job in running_jobs:
+        models = job.get("models")
+        if not isinstance(models, list) or not models:
+            return None
+        for mk in models:
+            kg = _busy_model_gpus(mk)
+            if not kg:
+                return None
+            gpus.update(kg)
+    # 异步设计队列 _dq（qwen 设计走 ComfyUI）
+    with _dq["lock"]:
+        dq_busy = bool(_dq.get("running") or _dq.get("queue"))
+    if dq_busy:
+        try:
+            cg = _comfy_visible_gpus()
+        except Exception:
+            return None
+        if not cg:
+            return None
+        gpus.update(int(g) for g in cg)
     if _comfy_lock.locked():
-        gpus.update(_comfy_visible_gpus())
+        try:
+            cg = _comfy_visible_gpus()
+        except Exception:
+            return None
+        if not cg:
+            return None
+        gpus.update(int(g) for g in cg)
     if not gpus:
         return None
     return sorted(gpus)
@@ -9958,6 +10093,10 @@ def _tts_begin_request(timeout=600, group=None):
             _tts["error"] = "等待 TTS 切换排队超时"
             return False
         try:
+            with _cond:
+                asr_busy = _asr_active > 0
+            if asr_busy or _asr_groups_users_all() > 0:
+                continue
             if _tts_all_ready():
                 with _cond:
                     _tts["state"] = "ready"
@@ -10035,7 +10174,7 @@ def _tts_group_begin_request(timeout, entry):
             _tts["error"] = "等待 ASR 任务结束超时"
             return False
         left = deadline - time.time()
-        if left <= 0 or not _wait_image_idle(left):
+        if left <= 0 or not _wait_image_idle(left, gpus=tgpu if tgpu else None):
             _tts["state"] = "error"
             _tts["error"] = "等待图像任务结束超时"
             return False
@@ -10045,6 +10184,16 @@ def _tts_group_begin_request(timeout, entry):
             _tts["error"] = "等待 TTS 切换排队超时"
             return False
         try:
+            # 拿 arbiter 后复核 ASR 状态，防 wait→acquire 之间新 ASR 请求进入
+            if tgpu:
+                if (_asr_active_on_gpus(tgpu) > 0
+                        or _asr_groups_users_on_gpus(tgpu) > 0):
+                    continue
+            else:
+                with _cond:
+                    asr_busy = _asr_active > 0
+                if asr_busy or _asr_groups_users_all() > 0:
+                    continue
             if _tts_all_ready(specs):
                 with _TTS_LEASE_CV:
                     cur = _TTS_GROUPS.get(lid)
@@ -10064,21 +10213,27 @@ def _tts_group_begin_request(timeout, entry):
                     _tts["state"] = "ready"
                     _tts["active"] += 1
                 return True
-            if _image_busy():
+            if _image_busy(gpus=tgpu if tgpu else None):
                 continue
-            for k in SERVICES:
+            if tgpu:
                 try:
-                    stop_service(k)
+                    _image_release_for_asr(gpus=tgpu)
                 except Exception:
                     pass
-            try:
-                _stop_comfy()
-            except Exception:
-                pass
-            with _cond:
-                _state["loaded"] = None
-                _state["comfy_loaded"] = None
-            _save_state(None)
+            else:
+                for k in SERVICES:
+                    try:
+                        stop_service(k)
+                    except Exception:
+                        pass
+                try:
+                    _stop_comfy()
+                except Exception:
+                    pass
+                with _cond:
+                    _state["loaded"] = None
+                    _state["comfy_loaded"] = None
+                _save_state(None)
             if not _tts_start(timeout=300, specs=specs):
                 return False
             with _TTS_LEASE_CV:
@@ -10227,14 +10382,25 @@ def _tts_release_for_image(timeout=900):
         raise RuntimeError("等待图像任务排队超时")
     try:
         tg = _asr_release_target_gpus()
-        if not (_wait_asr_idle(timeout, gpus=tg) if tg
-                else _wait_asr_idle(timeout)):
-            raise RuntimeError("等待 ASR 任务结束超时")
-        if tg:
-            _asr_gateway_unload(gpus=tg)
-        else:
-            _asr_gateway_unload()
         deadline = time.time() + timeout
+        asr_deadline = deadline
+        tried_unload = False
+        while True:
+            left = min(asr_deadline, deadline) - time.time()
+            if left <= 0 or not (_wait_asr_idle(left, gpus=tg) if tg
+                                 else _wait_asr_idle(left)):
+                if tried_unload:
+                    raise RuntimeError("ASR 卸载失败/超时，拒绝加载图像")
+                raise RuntimeError("等待 ASR 任务结束超时")
+            tried_unload = True
+            asr_ok = (_asr_gateway_unload(gpus=tg) if tg
+                      else _asr_gateway_unload())
+            if asr_ok:
+                break
+            rem = min(asr_deadline, deadline) - time.time()
+            if rem <= 0:
+                raise RuntimeError("ASR 卸载失败/超时，拒绝加载图像")
+            time.sleep(min(2.0, max(0.05, rem)))
         while True:
             with _cond:
                 active = _tts["active"]
@@ -27661,11 +27827,12 @@ def _asr_gateway_detail_snapshot(timeout=2.0):
 
 
 def _asr_group_queue_idle(entry, snap):
-    """校验网关队列快照并确认该组 active/waiting 均为 0（缺测/非法 fail-closed）。
+    """校验网关队列快照并确认该组 active/waiting/loading 均为 0（fail-closed）。
 
-    其它组/模型的 active/waiting 不影响本组判定（跨组并行）。孤儿组若不在
-    配置组列表中，仅要求快照结构合法（其从未按组加载，另由 detail/models/
-    nvidia-smi 核验组卡无残留）。
+    - loading_total 缺失/非整/非零、loading 中本模型/组有 pending → False；
+    - groups[] 含该组：active/waiting 必须为 0（其它组不阻塞本组）；
+    - 配置变更/禁用后旧组不在 groups[]：不要求出现，但顶层 targets 中本
+      模型/组 active/waiting 必须为 0，否则 False（缺测/畸形 fail-closed）。
     """
     if not isinstance(entry, dict) or not isinstance(snap, dict):
         return False
@@ -27673,8 +27840,8 @@ def _asr_group_queue_idle(entry, snap):
         _node_obs_asr_payload(snap)
     except Exception:
         return False
-    groups = snap.get("groups")
-    if not isinstance(groups, list):
+    lt = snap.get("loading_total")
+    if isinstance(lt, bool) or not isinstance(lt, int) or lt != 0:
         return False
     model = str(entry.get("model") or "")
     gid = str(entry.get("group_id") or "")
@@ -27683,6 +27850,21 @@ def _asr_group_queue_idle(entry, snap):
     except (TypeError, ValueError):
         return False
     if not model or not gid or not gpus:
+        return False
+    loading = snap.get("loading")
+    if not isinstance(loading, dict):
+        return False
+    for key, val in loading.items():
+        if not isinstance(key, str):
+            return False
+        if (isinstance(val, bool) or not isinstance(val, int) or val < 0):
+            return False
+        if val > 0 and (key == model or key == gid
+                        or key.startswith(model + ":")
+                        or key.startswith(model + "/")):
+            return False
+    groups = snap.get("groups")
+    if not isinstance(groups, list):
         return False
     found = None
     seen = set()
@@ -27717,8 +27899,28 @@ def _asr_group_queue_idle(entry, snap):
                 return False
             found = item
     if found is not None:
-        return int(found.get("active") or 0) == 0 and int(found.get("waiting") or 0) == 0
-    return bool(entry.get("orphan_only"))
+        return (int(found.get("active") or 0) == 0
+                and int(found.get("waiting") or 0) == 0)
+    # 旧组不在 groups[]（配置变更/禁用/移除 GPU 或孤儿）：按顶层 targets
+    # 本模型/组 active/waiting 复核；无法确认非零即 fail-closed。
+    targets = snap.get("targets")
+    if not isinstance(targets, dict):
+        return False
+    for target, node in targets.items():
+        if not isinstance(target, str) or not isinstance(node, dict):
+            return False
+        if (target == f"asr:{model}"
+                or target == f"asr:{model}:{gid}"):
+            try:
+                active = _node_obs_nonneg_int(node.get("active"),
+                                              target + ".active")
+                waiting = _node_obs_nonneg_int(node.get("waiting"),
+                                               target + ".waiting")
+            except Exception:
+                return False
+            if active != 0 or waiting != 0:
+                return False
+    return True
 
 
 def _asr_group_release_verified(entry):
@@ -27747,14 +27949,19 @@ def _asr_group_release_verified(entry):
         if not isinstance(w, dict):
             return False
         wg = w.get("gpus")
-        alive = w.get("alive")
-        if (not isinstance(wg, list)
+        if (not isinstance(wg, list) or not wg
                 or any(isinstance(g, bool) or not isinstance(g, int) or g < 0
                        for g in wg)):
             return False
+        if not (set(wg) & gpus):
+            continue          # 其它卡行不毒化本组释放核验
+        alive = w.get("alive")
+        loaded = w.get("loaded")
         if not isinstance(alive, bool):
             return False
-        if set(wg) & gpus and alive:
+        if loaded is not None and not isinstance(loaded, bool):
+            return False
+        if alive or loaded is True:
             return False
     detail = _asr_gateway_detail_snapshot(timeout=2.0)
     if not isinstance(detail, dict) or detail.get("ok") is not True:
@@ -27769,15 +27976,12 @@ def _asr_group_release_verified(entry):
         if not isinstance(item, dict):
             return False
         ig = item.get("gpus")
-        if (not isinstance(ig, list)
+        if (not isinstance(ig, list) or not ig
                 or any(isinstance(g, bool) or not isinstance(g, int) or g < 0
                        for g in ig)):
             return False
-        act = item.get("active")
-        if (isinstance(act, bool) or not isinstance(act, int) or act < 0):
-            return False
         if set(ig) & gpus:
-            return False
+            return False      # 组卡仍有已加载 worker（无需再校验其它字段）
     apps = _tts_gpu_compute_apps()
     if apps is None:
         return False
@@ -27788,18 +27992,28 @@ def _asr_group_release_verified(entry):
 
 
 def _asr_group_try_unload_group(entry):
-    """只卸载/停该组卡 workers（不误停其它组）。
+    """只卸载/停该组卡 workers（不误停其它组/主条目/在途请求）。
 
-    常规组严格只走网关组作用域卸载；仅从未按组加载过的孤儿组（形状可能
-    不在网关配置组内）才在它是唯一账本条目且网关完全空闲时回落整网关
-    空闲卸载（失败关闭）。
+    - 卸载前预检：目标 GPU 无 BFF 在途（含 legacy unknown）、其它账本组
+      无在途 users；任一非零返回 False 等重试；
+    - 孤儿组：若存在其它账本条目（尤其同 model/group 主条目）不得调用组
+      作用域卸载（网关无法区分 lease），fail-closed；仅唯一孤儿且空闲才
+      回落旧空闲整网关卸载；
+    - 常规组严格只走网关组作用域卸载（配置形状变化由网关按托管端口定位）。
     """
     if not isinstance(entry, dict):
         return False
-    if _asr_gateway_unload_group(entry):
-        return True
-    if not entry.get("orphan_only"):
+    model = str(entry.get("model") or "")
+    try:
+        gpus = sorted({int(g) for g in (entry.get("gpus") or [])})
+    except (TypeError, ValueError):
         return False
+    if not model or not gpus:
+        return False
+    # I10：目标 GPU 在途（含 adopt→session 的组 users 与 legacy unknown）
+    if _asr_active_on_gpus(gpus) > 0:
+        return False
+    gset = set(gpus)
     try:
         with _ASR_GROUPS_LOCK:
             others = [
@@ -27810,9 +28024,27 @@ def _asr_group_try_unload_group(entry):
                          == int(entry.get("epoch") or 0))]
     except Exception:
         return False
-    if others:
-        return False
-    return bool(_asr_group_try_unload_idle(entry))
+    for other in others:
+        og = set()
+        for g in (other.get("gpus") or []):
+            if isinstance(g, bool):
+                continue
+            try:
+                og.add(int(g))
+            except (TypeError, ValueError):
+                return False
+        if og & gset and int(other.get("users") or 0) > 0:
+            return False
+    if entry.get("orphan_only"):
+        for other in others:
+            if (str(other.get("model") or "") == model
+                    and str(other.get("group_id") or "")
+                    == str(entry.get("group_id") or "")):
+                return False
+        if others:
+            return False
+        return bool(_asr_group_try_unload_idle(entry))
+    return bool(_asr_gateway_unload_group(entry))
 
 
 def _asr_group_release_once(entry):
@@ -30976,34 +31208,50 @@ def _image_release_core(gpus=None):
         _comfy_lock.release()
 
 
-def _release_gpus_from_request(request):
-    """解析内部图像释放接口的可选 JSON body {"gpus":[...]}。"""
-    async def _parse():
+async def _release_gpus_from_request(request):
+    """解析内部图像释放接口的可选 JSON body {"gpus":[...]}（≤4KiB）。"""
+    limit = 4096
+    cl = request.headers.get("content-length")
+    if cl is not None and str(cl).strip() != "":
         try:
-            raw = await request.body()
-        except Exception:
-            return None
-        if not raw:
-            return None
-        try:
-            obj = json.loads(raw.decode("utf-8"))
-        except Exception:
-            raise HTTPException(400, "请求体 JSON 非法")
-        if not isinstance(obj, dict) or "gpus" not in obj:
-            return None
-        raw_g = obj.get("gpus")
-        if not isinstance(raw_g, list) or not raw_g or len(raw_g) > 64:
+            n = int(str(cl).strip())
+        except (TypeError, ValueError):
+            raise HTTPException(400, "Content-Length 非法")
+        if n > limit:
+            raise HTTPException(413, "请求体过大")
+    chunks = []
+    total = 0
+    try:
+        async for chunk in request.stream():
+            total += len(chunk)
+            if total > limit:
+                raise HTTPException(413, "请求体过大")
+            chunks.append(chunk)
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(400, "请求体读取失败")
+    raw = b"".join(chunks)
+    if not raw:
+        return None
+    try:
+        obj = json.loads(raw.decode("utf-8"))
+    except Exception:
+        raise HTTPException(400, "请求体 JSON 非法")
+    if not isinstance(obj, dict) or "gpus" not in obj:
+        return None
+    raw_g = obj.get("gpus")
+    if not isinstance(raw_g, list) or not raw_g or len(raw_g) > 64:
+        raise HTTPException(400, "gpus 非法")
+    out = []
+    for g in raw_g:
+        if isinstance(g, bool) or not isinstance(g, int) or g < 0:
             raise HTTPException(400, "gpus 非法")
-        out = []
-        for g in raw_g:
-            if isinstance(g, bool) or not isinstance(g, int) or g < 0:
-                raise HTTPException(400, "gpus 非法")
-            if g not in out:
-                out.append(g)
-        if not out:
-            raise HTTPException(400, "gpus 非法")
-        return sorted(out)
-    return _parse()
+        if g not in out:
+            out.append(g)
+    if not out:
+        raise HTTPException(400, "gpus 非法")
+    return sorted(out)
 
 
 def _require_local(request):
@@ -31023,7 +31271,7 @@ async def api_internal_image_release(request: Request):
     _internal_node_auth(request)
     _require_local(request)
     gpus = await _release_gpus_from_request(request)
-    return _image_release_core(gpus=gpus)
+    return await run_in_threadpool(_image_release_core, gpus=gpus)
 
 
 @app.post("/api/image/release")
@@ -31032,7 +31280,7 @@ async def api_image_release(request: Request):
     _require_admin(request)
     _require_local(request)
     gpus = await _release_gpus_from_request(request)
-    return _image_release_core(gpus=gpus)
+    return await run_in_threadpool(_image_release_core, gpus=gpus)
 
 
 @app.post("/api/servers/{sid}/preload")

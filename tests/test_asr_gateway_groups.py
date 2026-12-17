@@ -84,7 +84,8 @@ class _Upload:
 @pytest.fixture(autouse=True)
 def gw_env(monkeypatch):
     old = {
-        "_slots": dict(ag._GROUP_SLOTS),
+        "_known": dict(ag._KNOWN_GROUPS),
+        "_owners": {k: dict(v) for k, v in ag._GPU_OWNERS.items()},
         "_procs": dict(ag._procs),
         "_proc_gpus": dict(ag._proc_gpus),
         "_draining": dict(ag._draining),
@@ -101,10 +102,13 @@ def gw_env(monkeypatch):
         ag._proc_gpus.clear()
         ag._draining.clear()
         ag._MANAGED_GROUPS.clear()
+        ag._KNOWN_GROUPS.clear()
+    with ag._ADMIT_CV:
+        ag._ADMIT_QUEUE.clear()
+        ag._GPU_OWNERS.clear()
+        ag._ADMIT_WAITING = 0
     with ag._GROUP_METRICS_LOCK:
         ag._GROUP_METRICS.clear()
-    with ag._GROUP_SLOT_CV:
-        ag._GROUP_SLOTS.clear()
     with ag._pending_lock:
         ag._pending.clear()
     with ag._rr_lock:
@@ -131,12 +135,16 @@ def gw_env(monkeypatch):
         ag._draining.update(old["_draining"])
         ag._MANAGED_GROUPS.clear()
         ag._MANAGED_GROUPS.update(old["_managed"])
+        ag._KNOWN_GROUPS.clear()
+        ag._KNOWN_GROUPS.update(old["_known"])
+    with ag._ADMIT_CV:
+        ag._ADMIT_QUEUE.clear()
+        ag._GPU_OWNERS.clear()
+        ag._GPU_OWNERS.update(old["_owners"])
+        ag._ADMIT_WAITING = 0
     with ag._GROUP_METRICS_LOCK:
         ag._GROUP_METRICS.clear()
         ag._GROUP_METRICS.update(old["_metrics"])
-    with ag._GROUP_SLOT_CV:
-        ag._GROUP_SLOTS.clear()
-        ag._GROUP_SLOTS.update(old["_slots"])
     with ag._pending_lock:
         ag._pending.clear()
         ag._pending.update(old["_pending"])
@@ -163,6 +171,7 @@ class _GatewayHarness:
         self.block_event = None
         self.entered_event = None
         self.entered_count = 0
+        self.entered_threshold = 2
         self.active_override = {}
         self.lock = threading.Lock()
 
@@ -205,7 +214,7 @@ class _GatewayHarness:
                 self.transcribe_posts.append(port)
                 self.entered_count += 1
                 if (self.entered_event is not None
-                        and self.entered_count >= 2):
+                        and self.entered_count >= self.entered_threshold):
                     self.entered_event.set()
             if self.barrier is not None:
                 self.barrier.wait(timeout=5)
@@ -237,6 +246,8 @@ def _install(monkeypatch, h):
     def fake_get(url, **kw):
         if url.endswith("/api/queue") and ag.TTS_GATEWAY_URL in url:
             return _Resp(200, {"ok": True, "groups": []})
+        if url.endswith("/api/models") and ag.TTS_GATEWAY_URL in url:
+            return _Resp(200, {"ok": True, "models": {}})
         if url.endswith("/health") and ag.TTS_GATEWAY_URL in url:
             return _Resp(200, {"ok": True, "resident": None,
                                "workers": {}, "loading_total": 0})
@@ -524,9 +535,18 @@ def test_ensure_image_free_targets_only_group_gpus(monkeypatch):
     assert ag._bff_image_busy_on_gpus([0]) is True
 
 
-def test_unload_tts_only_conflicting_group_and_no_misstop_on_missing(
-        monkeypatch):
+def _tts_group_entry(model, gid, gpus, workers=1, loaded=False,
+                     active=0, queue=0, actual=None):
+    return {"model": model, "group_id": gid, "gpus": list(gpus),
+            "workers": workers, "loaded": loaded, "active": active,
+            "queue": queue, "actual_gpus": list(gpus if actual is None else actual),
+            "mem_budget_mb": 0}
+
+
+def test_unload_tts_only_conflicting_group_and_fail_closed(monkeypatch):
     calls = []
+    state = {"loaded": False, "queue_groups": None, "models": None,
+             "unload_status": 200, "queue_status": 200}
 
     class _R:
         def __init__(self, data=None, status=200):
@@ -535,71 +555,270 @@ def test_unload_tts_only_conflicting_group_and_no_misstop_on_missing(
 
         def json(self):
             return self._d
-    queue = {"ok": True, "groups": [
-        {"model": "qwen3-tts", "group_id": "grp-a", "gpus": [0],
-         "workers": 1, "mem_budget_mb": 0},
-        {"model": "qwen3-tts", "group_id": "grp-b", "gpus": [1],
-         "workers": 1, "mem_budget_mb": 0},
-    ]}
-    monkeypatch.setattr(ag.requests, "get", lambda url, **k: _R(queue))
-    monkeypatch.setattr(
-        ag.requests, "post",
-        lambda url, **k: calls.append((url, k.get("json"), k.get("headers")))
-        or _Resp(200, {}))
-    ag._unload_tts([0])
+
+    def fake_get(url, **kw):
+        if url.endswith("/api/queue"):
+            if state["queue_groups"] is None:
+                return _R({"ok": True, "groups": []}, state["queue_status"])
+            return _R({"ok": True, "groups": state["queue_groups"]},
+                      state["queue_status"])
+        if url.endswith("/api/models"):
+            return _R({"ok": True, "models": state["models"] or {}})
+        if url.endswith("/health"):
+            return _R({"ok": True})
+        raise AssertionError(url)
+
+    def fake_post(url, **kw):
+        calls.append((url, kw.get("json"), kw.get("headers")))
+        if url.endswith("/api/unload"):
+            if state["unload_status"] == 200:
+                state["loaded"] = False
+                for g in (state["queue_groups"] or []):
+                    g["loaded"] = False
+                    g["active"] = 0
+                    g["queue"] = 0
+            return _Resp(state["unload_status"], {"ok": True})
+        return _Resp(200, {})
+
+    monkeypatch.setattr(ag.requests, "get", fake_get)
+    monkeypatch.setattr(ag.requests, "post", fake_post)
+    state["queue_groups"] = [
+        _tts_group_entry("m1", "grp-a", [0]),
+        _tts_group_entry("m2", "grp-b", [1]),
+    ]
+    state["models"] = {
+        "m1": {"workers": [{"port": 1, "gpus": [0], "alive": True}]},
+        "m2": {"workers": [{"port": 2, "gpus": [1], "alive": True}]},
+    }
+    assert ag._unload_tts([0]) is True
     assert len(calls) == 1
     url, payload, headers = calls[0]
     assert url.endswith("/api/unload")
     assert payload["group_id"] == "grp-a" and payload["gpus"] == [0]
     assert headers["X-Aster-Group-Id"] == "grp-a"
-    # 队列缺测：按目标 GPU 让路不误停任何无关组（不调用全局卸载）
+    # 队列缺 groups / 缺字段：fail-closed False，不误停
     calls.clear()
-    monkeypatch.setattr(ag.requests, "get",
-                        lambda url, **k: _R({"ok": True}, status=200))
-    ag._unload_tts([0])
+    state["queue_groups"] = []
+    assert ag._unload_tts([0]) is False
     assert calls == []
+    state["queue_groups"] = [{"model": "m1", "group_id": "grp-a"}]
+    assert ag._unload_tts([0]) is False
+    assert calls == []
+    # TTS 忙碌 409：卸载失败 fail-closed
+    state["queue_groups"] = [_tts_group_entry("m1", "grp-a", [0],
+                                              loaded=True, active=1)]
+    state["unload_status"] = 409
+    assert ag._unload_tts([0]) is False
+    assert len(calls) == 1
+    # 形状裁剪省略冲突组但目标卡有存活 worker：无法归属 -> fail-closed
+    calls.clear()
+    state["queue_groups"] = []
+    state["models"] = {"m1": {"workers": [{"port": 1, "gpus": [0],
+                                           "alive": True}]}}
+    assert ag._unload_tts([0]) is False
+    assert calls == []
+    # 目标卡无可归属/无冲突：通过
+    state["models"] = {"m1": {"workers": []}}
+    assert ag._unload_tts([0]) is True
+    # 不可达：fail-closed
+    monkeypatch.setattr(ag.requests, "get",
+                        lambda *a, **k: (_ for _ in ()).throw(
+                            RuntimeError("down")))
+    assert ag._unload_tts([0]) is False
 
 
-def test_group_capacity_queues_extra_request_and_reports_waiting(
+def test_group_load_fails_closed_when_tts_unload_unavailable(monkeypatch):
+    h = _install(monkeypatch, _GatewayHarness())
+    # TTS 状态缺测 -> _ensure 拒绝启动组 workers
+    monkeypatch.setattr(ag, "_unload_tts", lambda target_gpus=None: False)
+    h.started.clear()
+    with pytest.raises(ag.HTTPException) as ei:
+        ag.load({"model": MODEL},
+                request=_request(_headers(gpus=(0,), workers=2)))
+    assert ei.value.status_code == 503
+    assert h.started == []
+
+
+def test_group_load_partial_failure_is_503(monkeypatch):
+    h = _install(monkeypatch, _GatewayHarness())
+    orig_post = h.post
+    fail_port = {"p": 5751}
+
+    def flaky_post(url, **kw):
+        if url.endswith("/load") and f":{fail_port['p']}/" in url:
+            return _Resp(500, {"detail": "boom"})
+        return orig_post(url, **kw)
+
+    monkeypatch.setattr(ag.requests, "post", flaky_post)
+    with pytest.raises(ag.HTTPException) as ei:
+        ag.load({"model": MODEL},
+                request=_request(_headers(gpus=(0,), workers=2)))
+    assert ei.value.status_code == 503
+
+
+def test_group_unload_after_config_disabled_or_gpu_removed(monkeypatch):
+    holder = {"cfg": copy.deepcopy(CFG)}
+    monkeypatch.setattr(ag, "_settings", lambda: copy.deepcopy(holder["cfg"]))
+    for mode in ("disabled", "deleted", "gpu_removed"):
+        with ag._pool_lock:
+            ag._procs.clear(); ag._proc_gpus.clear(); ag._draining.clear()
+            ag._MANAGED_GROUPS.clear(); ag._KNOWN_GROUPS.clear()
+        with ag._GROUP_METRICS_LOCK:
+            ag._GROUP_METRICS.clear()
+        with ag._ADMIT_CV:
+            ag._ADMIT_QUEUE.clear(); ag._GPU_OWNERS.clear()
+            ag._ADMIT_WAITING = 0
+        holder["cfg"] = copy.deepcopy(CFG)
+        h = _install(monkeypatch, _GatewayHarness())
+        assert ag.load({"model": MODEL},
+                       request=_request(_headers(gpus=(0,), workers=2)))["ok"]
+        if mode == "disabled":
+            holder["cfg"]["asr_models"][MODEL]["enabled"] = False
+        elif mode == "deleted":
+            holder["cfg"]["asr_models"].pop(MODEL)
+        else:
+            holder["cfg"]["asr_models"][MODEL]["gpus"] = [1]
+            holder["cfg"]["asr_models"][MODEL]["workers_map"] = {"1": 2}
+        # 配置变更后旧组仍可被组作用域卸载（按托管端口定位）
+        h.unload_posts.clear()
+        h.stopped_ports.clear()
+        r = ag.unload(
+            {"model": MODEL, "group_id": _gid((0,)), "gpus": [0],
+             "workers": 2},
+            request=_request(_headers(gpus=(0,), workers=2),
+                             path="/api/unload"))
+        assert r["ok"] is True and r["ports"] == [5750, 5751]
+        assert sorted(h.unload_posts) == [5750, 5751]
+        assert sorted(h.stopped_ports) == [5750, 5751]
+        assert 5750 not in h.state and 5751 not in h.state
+        # 历史组仍在 /api/queue groups[]（active/waiting=0）可被 BFF 核验
+        q = ag.queue(_request(method="GET", path="/api/queue"))
+        old = [g for g in q["groups"]
+               if g["model"] == MODEL and g["group_id"] == _gid((0,))]
+        assert len(old) == 1 and old[0]["active"] == 0
+        assert old[0]["waiting"] == 0
+
+
+def test_different_models_different_gpus_transcribe_concurrently_and_same_gpu_mutex(
         monkeypatch):
+    # 两模型都配置为 GPU0/1；A 用 GPU0，B 用 GPU1：真实并发
     h = _install(monkeypatch, _GatewayHarness())
     assert ag.load({"model": MODEL},
                    request=_request(_headers(gpus=(0,), workers=2)))["ok"]
-    gid = _gid((0,))
-    sc = ag._normalize_group_scope(MODEL, gid, [0], 2, 0)
+    assert ag.load(
+        {"model": OTHER},
+        request=_request(_headers(model=OTHER, gpus=(1,), workers=1)))["ok"]
+    h.barrier = threading.Barrier(2, timeout=5)
+    sc_a = ag._normalize_group_scope(MODEL, _gid((0,)), [0], 2, 0)
+    sc_b = ag._normalize_group_scope(
+        OTHER, _gid((1,), OTHER), [1], 1, 0)
+    res = {}
+
+    def run(key, model, sc):
+        res[key] = ag._do_transcribe(_Upload(), model, "auto", "", "json",
+                                     scope=sc)
+
+    t1 = threading.Thread(target=run, args=("a", MODEL, sc_a))
+    t2 = threading.Thread(target=run, args=("b", OTHER, sc_b))
+    t1.start(); t2.start()
+    t1.join(6); t2.join(6)
+    assert not t1.is_alive() and not t2.is_alive()
+    assert res["a"]["port"] in (5750, 5751)
+    assert res["b"]["port"] == 5761   # OTHER gpu1 端口（5760 gpu0, 5761 gpu1）
+    # 同 GPU 冲突：A 占 GPU0 时 B 的 GPU0 组请求必须在准入排队等待
+    sc_b0 = ag._normalize_group_scope(
+        OTHER, _gid((0,), OTHER), [0], 1, 0)
+    h.barrier = None
     h.block_event = threading.Event()
     h.entered_event = threading.Event()
-    results = []
-    lock = threading.Lock()
-
-    def worker():
-        out = ag._do_transcribe(_Upload(), MODEL, "auto", "", "json",
-                                scope=sc)
-        with lock:
-            results.append(out)
-
-    t1 = threading.Thread(target=worker)
-    t2 = threading.Thread(target=worker)
-    t1.start(); t2.start()
+    h.entered_count = 0
+    h.entered_threshold = 1
+    out_a = {}
+    t_a = threading.Thread(
+        target=lambda: out_a.update(
+            ag._do_transcribe(_Upload(), MODEL, "auto", "", "json",
+                              scope=sc_a)))
+    t_a.start()
     assert h.entered_event.wait(3)
-    t3 = threading.Thread(target=worker)
-    t3.start()
+    out_b = {}
+    err_b = {}
+
+    def run_b():
+        try:
+            out_b["r"] = ag._do_transcribe(_Upload(), OTHER, "auto", "",
+                                           "json", scope=sc_b0)
+        except Exception as e:
+            err_b["e"] = e
+
+    t_b = threading.Thread(target=run_b)
+    t_b.start()
     deadline = time.time() + 3
     while time.time() < deadline:
-        m = ag._group_metrics_snapshot(MODEL, gid)
-        if m["active"] == 2 and m["waiting"] == 1:
+        m = ag._group_metrics_snapshot(OTHER, _gid((0,), OTHER))
+        if m["waiting"] == 1:
             break
         time.sleep(0.02)
-    m = ag._group_metrics_snapshot(MODEL, gid)
-    assert m["active"] == 2 and m["waiting"] == 1
-    snap = ag.queue(_request(method="GET", path="/api/queue"))
-    qg = {g["group_id"]: g for g in snap["groups"]}[gid]
-    assert qg["active"] == 2 and qg["waiting"] == 1
-    assert qg["oldest_wait_s"] >= 0.0
+    m = ag._group_metrics_snapshot(OTHER, _gid((0,), OTHER))
+    assert m["waiting"] == 1 and m["active"] == 0
+    assert 5760 not in h.transcribe_posts
     h.block_event.set()
-    for t in (t1, t2, t3):
-        t.join(5)
-        assert not t.is_alive()
-    assert len(results) == 3
-    m2 = ag._group_metrics_snapshot(MODEL, gid)
-    assert m2["active"] == 0 and m2["waiting"] == 0
+    t_a.join(5); t_b.join(5)
+    assert not t_a.is_alive() and not t_b.is_alive()
+    assert out_b.get("r", {}).get("port") == 5760
+    assert "e" not in err_b
+    assert ag._group_metrics_snapshot(OTHER, _gid((0,), OTHER))["waiting"] == 0
+
+
+def test_group_queue_limit_atomic_and_no_double_count(monkeypatch):
+    holder = {"cfg": copy.deepcopy(CFG)}
+    holder["cfg"]["queue_limit"] = 1
+    holder["cfg"]["asr_models"][MODEL]["workers_map"] = {"0": 1, "1": 1}
+    holder["cfg"]["asr_models"][MODEL]["workers"] = 1
+    monkeypatch.setattr(ag, "_settings", lambda: copy.deepcopy(holder["cfg"]))
+    h = _install(monkeypatch, _GatewayHarness())
+    assert ag.load({"model": MODEL},
+                   request=_request(_headers(gpus=(0,), workers=1)))["ok"]
+    sc = ag._normalize_group_scope(MODEL, _gid((0,)), [0], 1, 0)
+    h.block_event = threading.Event()
+    h.entered_event = threading.Event()
+    h.entered_count = 0
+    h.entered_threshold = 1
+    first = {}
+    t1 = threading.Thread(
+        target=lambda: first.update(
+            ag._do_transcribe(_Upload(), MODEL, "auto", "", "json",
+                              scope=sc)))
+    t1.start()
+    assert h.entered_event.wait(3)
+    second = {}
+    t2 = threading.Thread(
+        target=lambda: second.update(
+            ag._do_transcribe(_Upload(), MODEL, "auto", "", "json",
+                              scope=sc)))
+    t2.start()
+    deadline = time.time() + 3
+    while time.time() < deadline:
+        if ag._group_metrics_snapshot(MODEL, _gid((0,)))["waiting"] == 1:
+            break
+        time.sleep(0.02)
+    assert ag._group_metrics_snapshot(MODEL, _gid((0,)))["waiting"] == 1
+    # 第三个等待者超过 queue_limit=1 应 429（QueueFull），不双计
+    with pytest.raises(ag.queue_sched.QueueFull):
+        ag._do_transcribe(_Upload(), MODEL, "auto", "", "json", scope=sc)
+    h.block_event.set()
+    t1.join(5); t2.join(5)
+    assert first.get("port") in (5750, 5751)
+    assert second.get("port") in (5750, 5751)
+    assert ag._group_metrics_snapshot(MODEL, _gid((0,)))["waiting"] == 0
+
+
+def test_group_key_defense_headers_with_api_key(monkeypatch):
+    h = _install(monkeypatch, _GatewayHarness())
+    ag.ASR_GATEWAY_KEY = "asr-secret"
+    hdr = _headers(gpus=(0,), workers=2)
+    with pytest.raises(ag.HTTPException) as ei:
+        ag.load({"model": MODEL}, request=_request(hdr))
+    assert ei.value.status_code == 403
+    assert h.started == []
+    hdr2 = dict(hdr, **{"X-Api-Key": "asr-secret"})
+    assert ag.load({"model": MODEL}, request=_request(hdr2))["ok"] is True

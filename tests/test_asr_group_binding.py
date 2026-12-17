@@ -214,6 +214,8 @@ class _FakeGateway:
     def __init__(self):
         self.calls = []
         self.workers = {}   # port -> {model,gpus,alive,loaded,active}
+        self.known_groups = {}   # (model,gid)->{gpus,workers,ports}
+        self.known_ports = {}    # (model,port)->gpus
         self.group_waiting = {}  # (model,gid)->(waiting,oldest)
         self.lease_hook = None
         self.barrier = None
@@ -248,6 +250,31 @@ class _FakeGateway:
         if len(sel) != workers:
             return []
         return [w["port"] for w in sel]
+
+    def _worker_specs_for(self, model):
+        specs = {}
+        for w in self._layout(model):
+            specs[int(w["port"])] = list(w["gpus"])
+        for (m, port), gs in self.known_ports.items():
+            if m == model:
+                specs.setdefault(int(port), list(gs))
+        for (m, gid), ent in self.known_groups.items():
+            if m != model:
+                continue
+            for port in ent.get("ports") or []:
+                specs.setdefault(int(port), [])
+        return specs
+
+    def _remember_group(self, model, gid, gpus, workers, ports):
+        self.known_groups[(model, gid)] = {
+            "model": model, "group_id": gid, "gpus": list(gpus),
+            "workers": int(workers), "ports": list(ports)}
+        for lay in self._layout(model):
+            if int(lay["port"]) in ports:
+                self.known_ports[(model, int(lay["port"]))] = list(lay["gpus"])
+        for (m, port), gs in list(self.known_ports.items()):
+            if m == model and port in ports:
+                pass
 
     def _groups_for(self, model):
         cfg = {
@@ -284,9 +311,15 @@ class _FakeGateway:
                                "body": body})
         if method == "GET" and path == "/api/models":
             models = {}
-            rows = self._all_layout()
-            for m in (imagehub._settings.get("asr_models") or {}):
-                mw = [w for w in rows if w["model"] == m]
+            self._all_layout()
+            all_models = set(imagehub._settings.get("asr_models") or {})
+            all_models.update(m for (m, _k) in self.known_groups)
+            for m in all_models:
+                specs = self._worker_specs_for(m)
+                mw = []
+                for port in sorted(specs):
+                    self._ensure_worker(m, port, specs[port])
+                    mw.append(self.workers[port])
                 models[m] = {
                     "available": True, "configured": len(mw),
                     "running": sum(1 for w in mw if w["alive"]),
@@ -299,23 +332,44 @@ class _FakeGateway:
                 {"ok": True, "models": models}).encode())
         if method == "GET" and path == "/api/status/detail":
             models = {}
-            rows = self._all_layout()
-            for m in (imagehub._settings.get("asr_models") or {}):
-                models[m] = [
-                    {"port": w["port"], "gpus": w["gpus"],
-                     "active": w["active"], "mem": 1}
-                    for w in rows if w["model"] == m and w["loaded"]]
+            self._all_layout()
+            all_models = set(imagehub._settings.get("asr_models") or {})
+            all_models.update(m for (m, _k) in self.known_groups)
+            for m in all_models:
+                specs = self._worker_specs_for(m)
+                loaded_items = []
+                for port in sorted(specs):
+                    self._ensure_worker(m, port, specs[port])
+                    w = self.workers[port]
+                    if w["loaded"]:
+                        loaded_items.append({
+                            "port": w["port"], "gpus": w["gpus"],
+                            "active": w["active"], "mem": 1})
+                models[m] = loaded_items
             return _HttpResp(200, json.dumps(
                 {"ok": True, "models": models}).encode())
         if method == "GET" and path == "/api/queue":
             targets = {}
             groups = []
-            for m in (imagehub._settings.get("asr_models") or {}):
+            seen = set()
+            models_known = set(imagehub._settings.get("asr_models") or {})
+            models_known.update(m for (m, _k) in self.known_groups)
+            for m in models_known:
                 targets[f"asr:{m}"] = {
                     "active": 0, "waiting": 0, "concurrency": 4,
                     "oldest_wait_s": 0.0}
-                for g in self._groups_for(m):
+                gs = list(self._groups_for(m))
+                gids = {g["group_id"] for g in gs}
+                for (mm, gid), ent in self.known_groups.items():
+                    if mm == m and gid not in gids:
+                        gs.append({"model": m, "group_id": gid,
+                                   "gpus": ent["gpus"],
+                                   "workers": ent["workers"]})
+                for g in gs:
                     gid = g["group_id"]
+                    if (m, gid) in seen:
+                        continue
+                    seen.add((m, gid))
                     waiting, oldest = self.group_waiting.get((m, gid),
                                                              (0, 0.0))
                     groups.append({
@@ -342,6 +396,8 @@ class _FakeGateway:
                 for p in ports:
                     self.workers[p]["alive"] = True
                     self.workers[p]["loaded"] = True
+                self._remember_group(model, hdr.get("x-asr-group-id") or "",
+                                     gpus, workers, ports)
             return _HttpResp(200, b'{"ok":true}')
         if method == "POST" and path == "/api/unload":
             if self.fail_unload_times > 0:
@@ -350,12 +406,15 @@ class _FakeGateway:
             obj = json.loads((body or b"{}").decode())
             if obj.get("group_id") or hdr.get("x-asr-group-id"):
                 model = obj.get("model") or hdr.get("x-asr-model") or ""
+                gid = obj.get("group_id") or hdr.get("x-asr-group-id") or ""
                 gpus = obj.get("gpus") or [
                     int(x) for x in (hdr.get("x-asr-gpus") or "").split(",")
                     if x]
                 workers = int(obj.get("workers")
                               or hdr.get("x-asr-workers") or 0)
                 ports = self._ports_for_group(model, gpus, workers)
+                if not ports and (model, gid) in self.known_groups:
+                    ports = list(self.known_groups[(model, gid)]["ports"])
                 with self.lock:
                     for p in ports:
                         if p in self.workers:
@@ -682,7 +741,7 @@ def test_group_release_verified_fail_closed_group_scoped(monkeypatch):
             return {
                 "targets": {f"asr:{MODEL}": {
                     "active": 0, "waiting": 0, "oldest_wait_s": 0.0}},
-                "loading_total": 0,
+                "loading": {}, "loading_total": 0,
                 "groups": [
                     {"model": MODEL, "group_id": _gid(MODEL, (0,)),
                      "gpus": [0], "workers": 1,
@@ -729,7 +788,7 @@ def test_group_release_verified_fail_closed_group_scoped(monkeypatch):
     state["queue"] = {
         "targets": {f"asr:{MODEL}": {
             "active": 0, "waiting": 0, "oldest_wait_s": 0.0}},
-        "loading_total": 0,
+        "loading": {}, "loading_total": 0,
         "groups": [{"model": MODEL, "group_id": _gid(MODEL, (0,)),
                     "gpus": [0], "workers": 1,
                     "active": 1, "waiting": 0, "oldest_wait_s": 0.0}]}
@@ -796,3 +855,214 @@ def test_group_release_retries_real_background_after_unload_failure(
     unloads = [c for c in gw.calls if c["path"] == "/api/unload"]
     assert len(unloads) >= 2      # 首次 409 失败后真实重试组卸载成功
     assert all(c["headers"].get("x-asr-gpus") == "0" for c in unloads)
+
+
+# ---------------------------------------------------------------------------
+# 审查 fix round 1：C1 配置变化旧组释放、I6/I10 卸载预检、I9 loading 守卫、I7 重放
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("mode", ["disabled", "deleted", "gpu_removed"])
+def test_group_release_succeeds_after_config_change(monkeypatch, mode):
+    _configure(monkeypatch, gpus=(0, 1), workers_map={"0": 1, "1": 1},
+               workers=1, cards=1)
+    gw = _FakeGateway()
+    _wire_gateway(monkeypatch, gw)
+    center = _Center(lambda p: "lease-old")
+    _patch_center(monkeypatch, center)
+    _use_real_threads(monkeypatch)
+    monkeypatch.setattr(imagehub, "_asr_group_release_retry_delay_s",
+                        lambda _n: 0.02)
+    ctx = imagehub._asr_adopt_placement(
+        _request(_headers(gpus=(0,), workers=1, placement_id="plc_cfg")),
+        MODEL)
+    with imagehub._asr_resource_session(gpus=[0]):
+        imagehub._asr_gateway_load_group(ctx)
+    assert gw.workers[5750]["loaded"] is True
+    # 形状变化：禁用模型 / 删除模型行 / 移除该 GPU
+    asr_models = dict(imagehub._settings.get("asr_models") or {})
+    row = dict(asr_models[MODEL])
+    if mode == "disabled":
+        row["enabled"] = False
+        asr_models[MODEL] = row
+    elif mode == "deleted":
+        asr_models.pop(MODEL, None)
+    else:
+        row["gpus"] = [1]
+        row["workers_map"] = {"1": 1}
+        asr_models[MODEL] = row
+    monkeypatch.setitem(imagehub._settings, "asr_models", asr_models)
+    imagehub._asr_group_release_ref("lease-old")
+    assert _wait_until(
+        lambda: any(r.get("lease_id") == "lease-old"
+                    for r in center.releases()), 4.0)
+    assert _wait_until(
+        lambda: imagehub._asr_group_snapshot("lease-old") is None, 3.0)
+    assert gw.workers[5750]["loaded"] is False
+    assert gw.workers[5750]["alive"] is False
+    unloads = [c for c in gw.calls if c["path"] == "/api/unload"]
+    assert unloads and unloads[0]["headers"].get("x-asr-gpus") == "0"
+
+
+def test_group_queue_idle_loading_guard_and_missing_group_targets(monkeypatch):
+    _configure(monkeypatch, gpus=(0, 1), workers_map={"0": 1, "1": 1},
+               workers=1)
+    entry = {"id": "l", "epoch": 1, "model": MODEL,
+             "group_id": _gid(MODEL, (0,)), "gpus": [0], "workers": 1,
+             "orphan_only": False}
+
+    def snap(groups=None, lt=0, loading=None, targets=None):
+        return {
+            "targets": targets if targets is not None else {
+                f"asr:{MODEL}": {"active": 0, "waiting": 0,
+                                 "oldest_wait_s": 0.0}},
+            "loading": {} if loading is None else loading,
+            "loading_total": lt,
+            "groups": groups if groups is not None else [
+                {"model": MODEL, "group_id": _gid(MODEL, (0,)),
+                 "gpus": [0], "workers": 1, "active": 0, "waiting": 0,
+                 "oldest_wait_s": 0.0}],
+        }
+
+    assert imagehub._asr_group_queue_idle(entry, snap()) is True
+    # I9 loading_total 非零 / 非整 / 缺失 / loading 本模型 pending -> False
+    assert imagehub._asr_group_queue_idle(entry, snap(lt=1)) is False
+    assert imagehub._asr_group_queue_idle(entry, snap(lt=True)) is False
+    assert imagehub._asr_group_queue_idle(entry, snap(lt="0")) is False
+    s_missing_lt = snap()
+    s_missing_lt.pop("loading_total")
+    assert imagehub._asr_group_queue_idle(entry, s_missing_lt) is False
+    assert imagehub._asr_group_queue_idle(
+        entry, snap(loading={MODEL: 1})) is False
+    # 组不在 groups[]（禁用/移除 GPU/旧组）：顶层 targets 必须全 0
+    assert imagehub._asr_group_queue_idle(entry, snap(groups=[])) is True
+    assert imagehub._asr_group_queue_idle(
+        entry, snap(groups=[], targets={
+            f"asr:{MODEL}": {"active": 1, "waiting": 0,
+                             "oldest_wait_s": 0.0}})) is False
+    assert imagehub._asr_group_queue_idle(
+        entry, snap(groups=[], targets={
+            f"asr:{MODEL}": {"active": 0, "waiting": 2,
+                             "oldest_wait_s": 1.0}})) is False
+    # 组存在且 idle，其它组 active 不影响本组
+    other = {"model": MODEL, "group_id": _gid(MODEL, (1,)),
+             "gpus": [1], "workers": 1, "active": 1, "waiting": 1,
+             "oldest_wait_s": 0.5}
+    assert imagehub._asr_group_queue_idle(
+        entry, snap(groups=snap()["groups"] + [other])) is True
+
+
+def test_orphan_unload_never_stops_main_group_and_prechecks(monkeypatch):
+    _configure(monkeypatch, gpus=(0, 1), workers_map={"0": 1, "1": 1},
+               workers=1)
+    meta = {"placement_id": "plc-main", "model": MODEL,
+            "group_id": _gid(MODEL, (0,)), "gpus": [0],
+            "workers": 1, "mem_budget_mb": 0}
+    with imagehub._ASR_GROUPS_LOCK:
+        main = imagehub._asr_group_new_entry_locked(
+            meta, "lease-main", 1, time.time() + 1800, users=1)
+        orphan = imagehub._asr_group_new_orphan_locked(
+            dict(meta, placement_id="plc-orph"), "lease-orph", 1,
+            time.time() + 1800)
+    calls = []
+    monkeypatch.setattr(imagehub, "_asr_gateway_unload_group",
+                        lambda entry, timeout=120: calls.append(
+                            entry.get("id")) or True)
+    monkeypatch.setattr(imagehub, "_asr_gateway_unload",
+                        lambda *a, **k: calls.append("global") or True)
+    # orphan 与主条目同 model/group/gpus：不得调用组作用域卸载
+    assert imagehub._asr_group_try_unload_group(orphan) is False
+    assert calls == []
+    assert imagehub._asr_group_snapshot("lease-main")["users"] == 1
+    # I10：目标 GPU 有 BFF 在途（含 legacy unknown）或其它组 users>0 -> 不卸载
+    with imagehub._ASR_GROUPS_LOCK:
+        imagehub._ASR_GROUPS.pop("lease-main", None)
+        imagehub._ASR_GROUPS.pop("lease-orph", None)
+    entry = {"id": "lease-x", "epoch": 1, "model": MODEL,
+             "group_id": _gid(MODEL, (0,)), "gpus": [0], "workers": 1,
+             "orphan_only": False, "users": 0}
+    calls.clear()
+    imagehub._asr_active_inc([0])
+    try:
+        assert imagehub._asr_group_try_unload_group(entry) is False
+        assert calls == []
+    finally:
+        imagehub._asr_active_dec([0])
+    calls.clear()
+    imagehub._asr_active_inc(None)   # legacy unknown 占卡
+    try:
+        assert imagehub._asr_group_try_unload_group(entry) is False
+        assert calls == []
+    finally:
+        imagehub._asr_active_dec(None)
+    # 其它账本组在同 GPU users>0 -> 不卸载
+    meta2 = dict(meta, placement_id="plc-other")
+    with imagehub._ASR_GROUPS_LOCK:
+        imagehub._asr_group_new_entry_locked(
+            meta2, "lease-other", 1, time.time() + 1800, users=1)
+    calls.clear()
+    assert imagehub._asr_group_try_unload_group(entry) is False
+    assert calls == []
+    with imagehub._ASR_GROUPS_LOCK:
+        imagehub._ASR_GROUPS.pop("lease-other", None)
+    # 全部预检通过才调用组作用域卸载
+    assert imagehub._asr_group_try_unload_group(entry) is True
+    assert calls == ["lease-x"]
+
+
+def test_release_window_readopt_rescue_heartbeat_and_sequential(monkeypatch):
+    _configure(monkeypatch, gpus=(0, 1), workers_map={"0": 1, "1": 1},
+               workers=1)
+    gw = _FakeGateway()
+    _wire_gateway(monkeypatch, gw)
+    center = _Center(lambda p: "lease-seq")
+    _patch_center(monkeypatch, center)
+    # a) 释放窗口内（release retry no-op）心跳 available=false；再 adopt 同
+    # lease/epoch 取消释放并恢复接单，不出现永久不可用
+    ctx1 = imagehub._asr_adopt_placement(
+        _request(_headers(gpus=(0,), workers=1, placement_id="plc_seq1")),
+        MODEL)
+    with imagehub._asr_resource_session(gpus=[0]):
+        imagehub._asr_gateway_load_group(ctx1)
+    imagehub._asr_group_release_ref("lease-seq")
+    entry = imagehub._asr_group_snapshot("lease-seq")
+    assert entry["releasing"] is True and entry["accepting"] is False
+    qsnap = json.loads(gw.handle("GET", imagehub.ASR_GATEWAY_URL +
+                                 "/api/queue", {}, b"{}").read())
+    msnap = json.loads(gw.handle("GET", imagehub.ASR_GATEWAY_URL +
+                                 "/api/models", {}, b"{}").read())
+    dsnap = json.loads(gw.handle("GET", imagehub.ASR_GATEWAY_URL +
+                                 "/api/status/detail", {}, b"{}").read())
+    hb = imagehub._node_obs_asr_models(
+        queue_snap=qsnap, gateway_models=msnap, gateway_detail=dsnap)
+    g0 = [e for e in hb if e["group_id"] == _gid(MODEL, (0,))]
+    assert g0 and g0[0]["available"] is False
+    # 同 lease/epoch 再 adopt（中心仍 active）恢复
+    ctx2 = imagehub._asr_adopt_placement(
+        _request(_headers(gpus=(0,), workers=1, placement_id="plc_seq2")),
+        MODEL)
+    entry = imagehub._asr_group_snapshot("lease-seq")
+    assert entry["accepting"] is True and entry["releasing"] is False
+    assert entry["users"] == 1
+    # b) 顺序释放后再次 adopt 新租约：真实后台释放完成后新租约成功并释放
+    _use_real_threads(monkeypatch)
+    monkeypatch.setattr(imagehub, "_asr_group_release_retry_delay_s",
+                        lambda _n: 0.02)
+    imagehub._asr_group_release_ref("lease-seq")
+    assert _wait_until(
+        lambda: any(r.get("lease_id") == "lease-seq"
+                    for r in center.releases()), 4.0)
+    assert _wait_until(
+        lambda: imagehub._asr_group_snapshot("lease-seq") is None, 3.0)
+    center.lease_for = lambda p: "lease-seq-2"
+    ctx3 = imagehub._asr_adopt_placement(
+        _request(_headers(gpus=(0,), workers=1, placement_id="plc_seq3")),
+        MODEL)
+    assert ctx3["lease_id"] == "lease-seq-2"
+    with imagehub._asr_resource_session(gpus=[0]):
+        imagehub._asr_gateway_load_group(ctx3)
+    imagehub._asr_group_release_ref("lease-seq-2")
+    assert _wait_until(
+        lambda: any(r.get("lease_id") == "lease-seq-2"
+                    for r in center.releases()), 4.0)
+    assert _wait_until(
+        lambda: imagehub._asr_group_snapshot("lease-seq-2") is None, 3.0)
