@@ -5224,6 +5224,7 @@ def _pid_matches(pid, svc_key):
 def stop_service(svc_key):
     """停止服务：Docker 容器按容器名停止，原生进程按进程组/端口兜底。"""
     import signal
+    _img_svc_stop_bump(svc_key)       # 先记停服代次，避免并发 bind 把已停服务标 resident
     svc = SERVICES.get(svc_key) or {}
     container = svc.get("container")
     if container:
@@ -6378,6 +6379,7 @@ def _comfy_running(timeout=2):
 
 def _stop_comfy():
     """直连模式下停掉 ComfyUI，避免显存冲突"""
+    _img_svc_stop_bump("comfy")       # 先记停服代次，避免并发 bind 误复活
     try:
         _stop_comfy_impl()
     finally:
@@ -19093,7 +19095,8 @@ _IMG_GROUPS = {}              # lease_id -> 组租约 entry（adopt 后安装）
 _IMG_GROUPS_LOCK = threading.RLock()
 _IMG_GROUP_RELEASE_LOCK = threading.Lock()
 _IMG_GROUP_THREADS = {}       # lease_id -> {"renew": Thread, "release": Thread}
-_IMG_GROUP_STOP = {}          # lease_id -> threading.Event
+_IMG_GROUP_STOP = {}          # store_key -> threading.Event（keepalive 停止事件）
+_IMG_SVC_STOP_GEN = {}        # svc_key -> 单调递增停服代次（bind 探测窗口 TOCTOU）
 _SERVICE_GPUS = {}            # svc_key -> start_service 实际使用的 GPU 列表（只读记录）
 _SERVICE_GPUS_LOCK = threading.RLock()
 _IMG_PLACEMENT_TLS = threading.local()
@@ -19424,6 +19427,19 @@ def _img_group_bump_locked(entry):
     """在 _IMG_GROUPS_LOCK 下递增条目的状态代次（可变身份状态变更均需调用）。"""
     if isinstance(entry, dict):
         entry["state_gen"] = int(entry.get("state_gen") or 0) + 1
+
+
+def _img_svc_stop_bump(svc_key):
+    """停服入口调用：单调递增该服务的停服代次（在真正停服/取释放锁之前调用）。"""
+    key = str(svc_key or "")
+    if not key:
+        return
+    with _IMG_GROUPS_LOCK:
+        _IMG_SVC_STOP_GEN[key] = int(_IMG_SVC_STOP_GEN.get(key) or 0) + 1
+
+
+def _img_svc_stop_gen_locked(svc_key):
+    return int(_IMG_SVC_STOP_GEN.get(str(svc_key or "")) or 0)
 
 
 _IMG_GROUP_STATE_FIELDS = (
@@ -19825,6 +19841,7 @@ def _img_group_release_ref(lease_id):
                 if not entry.get("release_reason"):
                     entry["release_reason"] = "pending"
                 _img_group_bump_locked(entry)
+                _img_group_stop_keepalive_locked(entry)
                 ready = copy.deepcopy(entry)
             else:
                 resident_snap = copy.deepcopy(entry)
@@ -19854,20 +19871,27 @@ def _img_group_release_ref(lease_id):
 def _img_group_bind_ctx(svc_key):
     """服务已为当前 placement 请求驻留：把组租约绑定到该服务（记录实际用卡）。
     只有请求线程内（placement 上下文存在）才生效；legacy 无上下文直接返回。
-    绑定前确认服务真实存活且实际用卡与组卡一致；失败时不得冒充驻留或清
-    release_pending；同一服务上先前的 resident 条目（换组重启遗留）标记释放。"""
+    绑定前确认服务真实存活且实际用卡与组卡一致；探测前记录条目完整状态与
+    服务停服代次，取锁后两者均未变化才绑定，避免把探测窗口内已停服/已被
+    接管/状态已变化的条目覆盖回来；失败时不得冒充驻留或清 release_pending。"""
     ctx = _img_placement_current()
     if ctx is None:
-        return
+        return False
     lid = str(ctx.get("lease_id") or "")
     group_gpus = sorted(int(g) for g in ctx.get("gpus") or [])
+    with _IMG_GROUPS_LOCK:
+        entry0 = _img_group_lookup_locked(lid, ctx.get("epoch"))
+        if entry0 is None or entry0.get("orphan_only"):
+            return False
+        bind_state = _img_group_state(entry0)
+        stop_gen0 = _img_svc_stop_gen_locked(svc_key)
     if svc_key == "comfy":
         # ComfyUI 不经 start_service 记录：bind 时复核存活与可见卡（失败二次确认）
         if not _img_group_comfy_live_probe(group_gpus, confirm=True):
             logger.warning(
                 "ComfyUI 未存活或可见用卡与 placement 组卡不一致/暂时不可达，"
                 "拒绝绑定组租约")
-            return
+            return False
         actual = list(group_gpus)
     else:
         with _SERVICE_GPUS_LOCK:
@@ -19876,10 +19900,10 @@ def _img_group_bind_ctx(svc_key):
             logger.warning(
                 f"{svc_key} 实际用卡 {actual} 与 placement 组卡 {ctx.get('gpus')} "
                 "不一致或未知，拒绝绑定组租约")
-            return
+            return False
         if not _img_group_svc_live_probe(svc_key, confirm=True):
             logger.warning(f"{svc_key} 服务未存活或暂时不可达，拒绝绑定组租约")
-            return
+            return False
         actual = list(actual)
     replaced = []
     # 与 adopt 探针窗口串行化：状态变更在 _IMG_GROUP_RELEASE_LOCK 下进行
@@ -19887,7 +19911,15 @@ def _img_group_bind_ctx(svc_key):
         with _IMG_GROUPS_LOCK:
             entry = _img_group_lookup_locked(lid, ctx.get("epoch"))
             if entry is None or entry.get("orphan_only"):
-                return
+                return False
+            if _img_group_state(entry) != bind_state:
+                logger.warning(
+                    f"{svc_key} 绑定探测期间条目状态发生变化，放弃绑定组租约")
+                return False
+            if _img_svc_stop_gen_locked(svc_key) != stop_gen0:
+                logger.warning(
+                    f"{svc_key} 绑定探测期间服务已停服，拒绝绑定组租约")
+                return False
             new_key = _img_group_key(entry)
             for other in list(_IMG_GROUPS.values()):
                 if other is entry or other.get("svc") != svc_key:
@@ -19915,10 +19947,12 @@ def _img_group_bind_ctx(svc_key):
             _img_group_bump_locked(entry)
     for item in replaced:
         _img_group_start_release_retry(item)
+    return True
 
 
 def _img_group_release_svc(svc_key):
     """服务已停止（或 ComfyUI 已停）：绑定在它上面的组整组释放（后台执行）。"""
+    _img_svc_stop_bump(svc_key)
     if not _IMG_GROUPS:
         return
     ready = []

@@ -117,6 +117,7 @@ def origin_env(monkeypatch):
     old_node_token = imagehub.NODE_TOKEN
     old_groups = copy.deepcopy(imagehub._IMG_GROUPS)
     old_svc_gpus = copy.deepcopy(imagehub._SERVICE_GPUS)
+    old_svc_stop_gen = dict(getattr(imagehub, "_IMG_SVC_STOP_GEN", {}) or {})
     old_jobs = dict(imagehub._jobs)
     old_vjobs = dict(imagehub._VIDEO_JOBS)
     with imagehub._IMG_GROUPS_LOCK:
@@ -133,6 +134,8 @@ def origin_env(monkeypatch):
                 pass
         imagehub._IMG_GROUP_STOP.clear()
         imagehub._IMG_GROUP_THREADS.clear()
+    if hasattr(imagehub, "_IMG_SVC_STOP_GEN"):
+        imagehub._IMG_SVC_STOP_GEN.clear()
     imagehub.APP_ROLE = "node"
     monkeypatch.setattr(imagehub, "_img_group_start_renewer", lambda e: None)
     monkeypatch.setattr(imagehub, "_tts_gpu_compute_apps", lambda: [])
@@ -168,6 +171,9 @@ def origin_env(monkeypatch):
         imagehub._IMG_GROUPS.update(old_groups)
     imagehub._SERVICE_GPUS.clear()
     imagehub._SERVICE_GPUS.update(old_svc_gpus)
+    if hasattr(imagehub, "_IMG_SVC_STOP_GEN"):
+        imagehub._IMG_SVC_STOP_GEN.clear()
+        imagehub._IMG_SVC_STOP_GEN.update(old_svc_stop_gen)
     imagehub._jobs.clear()
     imagehub._jobs.update(old_jobs)
     with imagehub._VIDEO_JOBS_LOCK:

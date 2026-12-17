@@ -219,6 +219,7 @@ def img_env(monkeypatch):
     old_comfy = copy.deepcopy(imagehub._comfy_state)
     old_groups = copy.deepcopy(imagehub._IMG_GROUPS)
     old_svc_gpus = copy.deepcopy(imagehub._SERVICE_GPUS)
+    old_svc_stop_gen = dict(getattr(imagehub, "_IMG_SVC_STOP_GEN", {}) or {})
     with imagehub._VIDEO_JOBS_LOCK:
         old_video_jobs = dict(imagehub._VIDEO_JOBS)
     _shutdown_img_group_threads()
@@ -233,6 +234,8 @@ def img_env(monkeypatch):
     with imagehub._IMG_GROUPS_LOCK:
         imagehub._IMG_GROUPS.clear()
     imagehub._SERVICE_GPUS.clear()
+    if hasattr(imagehub, "_IMG_SVC_STOP_GEN"):
+        imagehub._IMG_SVC_STOP_GEN.clear()
     monkeypatch.setattr(imagehub, "_img_group_start_renewer",
                         lambda entry: None)
     monkeypatch.setattr(imagehub, "_tts_gpu_compute_apps", lambda: [])
@@ -262,6 +265,9 @@ def img_env(monkeypatch):
         imagehub._IMG_GROUPS.update(old_groups)
     imagehub._SERVICE_GPUS.clear()
     imagehub._SERVICE_GPUS.update(old_svc_gpus)
+    if hasattr(imagehub, "_IMG_SVC_STOP_GEN"):
+        imagehub._IMG_SVC_STOP_GEN.clear()
+        imagehub._IMG_SVC_STOP_GEN.update(old_svc_stop_gen)
     with imagehub._VIDEO_JOBS_LOCK:
         imagehub._VIDEO_JOBS.clear()
         imagehub._VIDEO_JOBS.update(old_video_jobs)
@@ -2761,3 +2767,134 @@ def test_bind_and_release_svc_serialize_with_release_lock(monkeypatch):
     entry = imagehub._img_group_snapshot("lease-img-a")
     assert entry is not None and entry["releasing"] is True
     assert entry["release_reason"] == "svc_stop"
+
+
+# ---------------------------------------------------------------------------
+# 审查 fix round 4：N5 bind 锁外探针状态/停服代次复核
+# ---------------------------------------------------------------------------
+
+def test_bind_aborts_when_service_stopped_during_probe_new_entry(monkeypatch):
+    """N5：新 adopt 条目 svc=None 时探测期间 stop_service → bind 不得置 resident。"""
+    _configure_model(monkeypatch, "zimage", [0], {"0": 1}, 1)
+    center = _Center()
+    _patch_center(monkeypatch, center)
+    ctx, center = _adopt_ctx(monkeypatch, "zimage", [0],
+                             placement_id="plc_n5a", center=center)
+    imagehub._SERVICE_GPUS["zimage"] = [0]
+    entered = threading.Event()
+    proceed = threading.Event()
+    calls = {"n": 0}
+
+    def probe(_k, timeout=2):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            entered.set()
+            proceed.wait(3)
+            return True
+        return False
+
+    monkeypatch.setattr(imagehub, "svc_alive", probe)
+    monkeypatch.setattr(imagehub, "_read_pid", lambda _k: None)
+    monkeypatch.setattr(imagehub, "_svc_health_set", lambda *_a: None)
+    result = {}
+
+    def worker():
+        with imagehub._img_placement_scope(ctx):
+            result["bound"] = imagehub._img_group_bind_ctx("zimage")
+
+    t = threading.Thread(target=worker)
+    t.start()
+    assert entered.wait(2)
+    imagehub.stop_service("zimage")
+    proceed.set()
+    t.join(3)
+    assert not result.get("bound")
+    entry = imagehub._img_group_snapshot("lease-img-a")
+    assert entry["resident"] is False
+    assert entry["svc"] is None and entry["svc_gpus"] == []
+    assert entry["never_bound"] is True
+    assert entry["releasing"] is False
+
+
+def test_rebind_aborts_when_release_svc_runs_during_probe(monkeypatch):
+    """N5：已绑定条目重绑探测期间 stop/release_svc → bind 不覆盖新释放状态。"""
+    _configure_model(monkeypatch, "zimage", [0], {"0": 1}, 1)
+    center = _Center()
+    _patch_center(monkeypatch, center)
+    ctx, center = _adopt_ctx(monkeypatch, "zimage", [0],
+                             placement_id="plc_n5b", center=center)
+    monkeypatch.setattr(imagehub, "svc_alive", lambda _k, timeout=2: True)
+    imagehub._SERVICE_GPUS["zimage"] = [0]
+    with imagehub._img_placement_scope(ctx):
+        imagehub._img_group_bind_ctx("zimage")
+    assert imagehub._img_group_snapshot("lease-img-a")["resident"] is True
+    monkeypatch.setattr(imagehub, "_img_group_start_release_retry",
+                        lambda e: None)
+    entered = threading.Event()
+    proceed = threading.Event()
+    monkeypatch.setattr(imagehub, "svc_alive",
+                        _blocking_svc_alive(entered, proceed))
+    result = {}
+
+    def worker():
+        with imagehub._img_placement_scope(ctx):
+            result["bound"] = imagehub._img_group_bind_ctx("zimage")
+
+    t = threading.Thread(target=worker)
+    t.start()
+    assert entered.wait(2)
+    imagehub._img_group_release_svc("zimage")
+    proceed.set()
+    t.join(3)
+    assert not result.get("bound")
+    entry = imagehub._img_group_snapshot("lease-img-a")
+    assert entry["releasing"] is True and entry["stopping"] is True
+    assert entry["release_pending"] is True
+    assert entry["release_reason"] == "svc_stop"
+    assert entry["svc"] == "zimage"
+
+
+def test_rebind_aborts_when_superseded_during_probe(monkeypatch):
+    """N5：重绑探测期间条目被改 superseded → bind 不覆盖新状态。"""
+    _configure_model(monkeypatch, "zimage", [0], {"0": 1}, 1)
+    center = _Center()
+    _patch_center(monkeypatch, center)
+    ctx, center = _adopt_ctx(monkeypatch, "zimage", [0],
+                             placement_id="plc_n5c", center=center)
+    monkeypatch.setattr(imagehub, "svc_alive", lambda _k, timeout=2: True)
+    imagehub._SERVICE_GPUS["zimage"] = [0]
+    with imagehub._img_placement_scope(ctx):
+        imagehub._img_group_bind_ctx("zimage")
+    assert imagehub._img_group_snapshot("lease-img-a")["resident"] is True
+    entered = threading.Event()
+    proceed = threading.Event()
+    monkeypatch.setattr(imagehub, "svc_alive",
+                        _blocking_svc_alive(entered, proceed))
+    result = {}
+
+    def worker():
+        with imagehub._img_placement_scope(ctx):
+            result["bound"] = imagehub._img_group_bind_ctx("zimage")
+
+    t = threading.Thread(target=worker)
+    t.start()
+    assert entered.wait(2)
+    with imagehub._IMG_GROUPS_LOCK:
+        cur = imagehub._IMG_GROUPS["lease-img-a"]
+        cur["releasing"] = True
+        cur["stopping"] = True
+        cur["release_pending"] = True
+        cur["superseded_by"] = "lease-new"
+        cur["release_reason"] = "superseded"
+        cur["resident"] = True
+        imagehub._img_group_bump_locked(cur)
+        before = imagehub._img_group_state(cur)
+    proceed.set()
+    t.join(3)
+    assert not result.get("bound")
+    entry = imagehub._img_group_snapshot("lease-img-a")
+    assert imagehub._img_group_state(entry) == before
+    assert entry["superseded_by"] == "lease-new"
+    assert entry["releasing"] is True
+    assert entry["release_pending"] is True
+    assert entry["release_reason"] == "superseded"
