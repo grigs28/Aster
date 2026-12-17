@@ -20725,6 +20725,10 @@ def _tts_reject_unhandled_placement(request, reason="该 TTS 入口尚未支持 
     pid = _tts_header_str(request, _TTS_PLACE_HEADER)
     if pid:
         raise _TTSNotAdmitted(400, pid[:256], reason)
+    if (_node_legacy_placement_blocked("TTS")
+            and not _tts_shape_headers_present(request)):
+        raise HTTPException(
+            503, "TTS 已启用中心放置，拒绝无 placement 的旧直连请求")
 
 
 _TTS_SHAPE_HEADER_NAMES = (
@@ -21975,6 +21979,10 @@ def _img_reject_unhandled_placement(request,
     pid = _tts_header_str(request, _TTS_PLACE_HEADER)
     if pid:
         raise PlacementNotAdmitted(400, pid[:256], reason)
+    if (_node_legacy_placement_blocked("IMG")
+            or _node_legacy_placement_blocked("VID")):
+        raise HTTPException(
+            503, "IMG/VID 已启用中心放置，拒绝无 placement 的旧直连请求")
 
 
 def _img_group_release_ref(lease_id):
@@ -23194,6 +23202,9 @@ def _asr_reject_unhandled_placement(request,
     pid = _tts_header_str(request, _TTS_PLACE_HEADER)
     if pid:
         raise _TTSNotAdmitted(400, pid[:256], reason)
+    if _node_legacy_placement_blocked("ASR"):
+        raise HTTPException(
+            503, "ASR 已启用中心放置，拒绝无 placement 的旧直连请求")
 
 
 def _asr_group_start_renewer(entry):
