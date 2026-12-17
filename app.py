@@ -11847,15 +11847,39 @@ def _img_group_pid_alive(svc_key):
 
 
 def _img_service_port_listening(svc_key):
-    """服务端口是否仍有监听；None 表示探针不可用/未知（fail-closed）。"""
+    """服务端口是否由本服务监听；None 表示探针不可用/未知（fail-closed）。
+
+    共享端口（如 h3 与 ComfyUI 共用 5568）必须结合监听进程 argv 归属判断：
+    明确由其它进程监听（ComfyUI）时不视为本服务存活，避免 h3 停止永不确认。
+    """
     svc = SERVICES.get(svc_key) or {}
     port = svc.get("port")
     if not port:
         return False
     try:
-        return _pid_on_port_strict(int(port)) is not None
+        pid = _pid_on_port_strict(int(port))
     except Exception:
         return None
+    if pid is None:
+        return False
+    try:
+        if _pid_matches(pid, svc_key):
+            return True
+    except Exception:
+        pass
+    try:
+        argv = _read_proc_argv(pid)
+    except Exception:
+        return None
+    if not argv:
+        return None
+    try:
+        if _img_group_argv_matches_service(argv, svc_key):
+            return True
+    except Exception:
+        pass
+    # argv 可读且明确不是本服务（例如共享 5568 的 ComfyUI 进程）：端口非本服务占用
+    return False
 
 
 def _img_service_runtime_state(svc_key):
@@ -13111,12 +13135,27 @@ def _comfy_running(timeout=2):
         return False
 
 
-def _img_comfy_unit_active():
-    """systemd 单元是否仍处于活动/启停中；无法判断时按进程代次复核，未知 fail-closed。"""
+_IMG_COMFY_WARN_LOCK = threading.Lock()
+_IMG_COMFY_WARN_LAST = {}
+
+
+def _img_comfy_warn_throttled(key, msg):
+    now = time.time()
+    k = str(key or "")
+    with _IMG_COMFY_WARN_LOCK:
+        last = float(_IMG_COMFY_WARN_LAST.get(k) or 0.0)
+        if now - last < 60.0:
+            return
+        _IMG_COMFY_WARN_LAST[k] = now
+    logger.warning(msg)
+
+
+def _img_comfy_unit_state():
+    """systemd 单元三态：True=活动/启停中，False=明确未运行，None=无法判断。"""
     try:
         r = subprocess.run(
             ["systemctl", "is-active", "comfyui-h3.service"],
-            capture_output=True, text=True, timeout=10)
+            capture_output=True, text=True, timeout=5)
         out = (r.stdout or "").strip().lower()
         if out in ("active", "activating", "deactivating", "reloading",
                    "refreshing"):
@@ -13125,44 +13164,81 @@ def _img_comfy_unit_active():
             return False
     except Exception:
         pass
+    # is-active 不可用/异常：单次短超时查 MainPID，不再长时间等待
     try:
-        return _comfy_process_identity() is not None
+        r = subprocess.run(
+            ["systemctl", "show", "comfyui-h3.service",
+             "--property=MainPID", "--value"],
+            capture_output=True, text=True, timeout=5)
+        if r.returncode != 0:
+            return None
+        raw = (r.stdout or "").strip()
+        pid = int(raw) if raw else 0
+        if pid <= 0:
+            return False
+        try:
+            state, _st = _proc_state_starttime(pid)
+        except Exception:
+            return True
+        return state != "Z"
     except Exception:
-        return True
+        return None
+
+
+def _img_comfy_unit_active():
+    return _img_comfy_unit_state() is True
+
+
+def _img_comfy_proc_scan():
+    """扫描 /proc/*/cmdline 识别 ComfyUI 进程：True/False/None(扫描不可用)。"""
+    try:
+        names = os.listdir("/proc")
+    except Exception:
+        return None
+    for name in names:
+        if not name.isdigit():
+            continue
+        try:
+            with open(f"/proc/{int(name)}/cmdline", "rb") as f:
+                raw = f.read()
+        except OSError:
+            continue
+        if not raw:
+            continue
+        argv = [x.decode("utf-8", "ignore")
+                for x in raw.split(b"\0") if x]
+        if not argv:
+            continue
+        try:
+            if _img_group_argv_matches_service(argv, "comfy"):
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def _img_comfy_process_state():
+    """ComfyUI 进程三态：running / stopped / unknown（短探针、不依赖 nvidia-smi）。"""
+    try:
+        if _comfy_running(timeout=2):
+            return "running"
+    except Exception:
+        pass
+    unit = _img_comfy_unit_state()
+    if unit is True:
+        return "running"
+    proc = _img_comfy_proc_scan()
+    if proc is True:
+        return "running"
+    if unit is False or proc is False:
+        # unit 明确 inactive 或 /proc 明确无 ComfyUI 进程：快速判定已停止
+        return "stopped"
+    return "unknown"
 
 
 def _img_comfy_process_present():
-    """ComfyUI 是否仍可能存在（健康探针/systemd/进程或组卡进程任一成立即真）。
-
-    健康探针失败但进程卡死/在跑时仍返回 True，避免停止步骤跳过导致卡死。
-    """
-    try:
-        if _comfy_running(timeout=2):
-            return True
-    except Exception:
-        return True
-    if _img_comfy_unit_active():
-        return True
-    try:
-        apps = _tts_gpu_compute_apps()
-    except Exception:
-        return True
-    if apps is None or not isinstance(apps, list):
-        return True
-    for item in apps:
-        try:
-            pid = int(item[0])
-        except (TypeError, ValueError, IndexError):
-            return True
-        try:
-            argv = _read_proc_argv(pid)
-        except Exception:
-            return True
-        if not argv:
-            return True
-        if _img_group_argv_matches_service(argv, "comfy"):
-            return True
-    return False
+    """ComfyUI 是否仍可能存在；兼容布尔调用方，未知按存在（fail-closed）。"""
+    return _img_comfy_process_state() != "stopped"
 
 
 def _stop_comfy():
@@ -13176,9 +13252,14 @@ def _stop_comfy():
 
 
 def _stop_comfy_impl():
-    """直连模式下停掉 ComfyUI：健康探针失败但进程/单元仍在时仍 systemctl stop 并确认。"""
+    """直连模式下停掉 ComfyUI：健康探针失败但进程/单元仍在时仍 systemctl stop 并确认。
+
+    进程状态明确 stopped 时快速返回（不调用 nvidia-smi/systemctl stop）；探测未知时
+    仅短超时确认并节流告警，避免每次 direct 请求被阻塞 60s。
+    """
     _comfy_state["confirmed_model"] = None
     _comfy_state["model"] = None
+    state = _img_comfy_process_state()
     if not _img_comfy_process_present():
         return
     try:
@@ -13186,12 +13267,14 @@ def _stop_comfy_impl():
                        capture_output=True, timeout=60)
     except Exception:
         logger.warning("systemctl stop comfyui-h3 失败", exc_info=True)
+    wait_s = 60.0 if state == "running" else 3.0
     t0 = time.time()
-    while time.time() - t0 < 60:
+    while time.time() - t0 < wait_s:
         if not _comfy_running() and not _img_comfy_process_present():
             return
         time.sleep(2)
-    logger.warning("ComfyUI 停止未在 60s 内确认")
+    _img_comfy_warn_throttled(
+        "stop", f"ComfyUI 停止未在 {int(wait_s)}s 内确认（state={state}）")
 
 
 def _run_comfy(model_key, prompt, w, h, seed):
@@ -29678,14 +29761,28 @@ def _img_pool_slot_active(svc_key):
 
 
 def _img_state_svc_busy(svc_key):
-    """直接服务是否仍有在途请求/切换启动中（_state.loaded/active/switching/target）。"""
+    """直接服务/实例池槽位是否仍有在途请求/切换启动中。
+
+    实例池的 `_state.loaded` 记录模型键（h3v/k6），槽位键（h3v2/k6b）需映射到
+    模型并检查 SlotPool 槽位占用与 `_state.active`。
+    """
     try:
         with _cond:
             loaded = _state.get("loaded")
             active = int(_state.get("active") or 0)
             switching = bool(_state.get("switching"))
             target = _state.get("target")
-        if active > 0 and loaded == svc_key:
+        pool_model = None
+        for model, slots in _IMG_POOL_SERVICES.items():
+            if svc_key in slots:
+                pool_model = model
+                break
+        if pool_model is not None:
+            if _img_pool_slot_active(svc_key):
+                return True
+            if active > 0 and loaded in (svc_key, pool_model):
+                return True
+        elif active > 0 and loaded == svc_key:
             return True
         if switching:
             if target in (None, svc_key):
@@ -29877,32 +29974,73 @@ def _img_group_finalize_stopped_resource(snap):
     _img_group_clear_stopped_state(snap)
 
 
+def _img_group_gpu_residual(snap):
+    """组卡上是否存在可归属到本服务的 GPU 计算进程：True/False/None(未知)。
+
+    用于健康/容器/pidfile/端口全部无信号但本服务进程仍占卡（如 fork 子进程残留）
+    时强制走停止路径；只按本服务 argv/owner pid 归属，不误认外部进程。
+    """
+    if not isinstance(snap, dict):
+        return None
+    svc = str(snap.get("svc") or "")
+    try:
+        gpus = {int(g) for g in (snap.get("gpus") or [])}
+    except (TypeError, ValueError):
+        return None
+    if not gpus:
+        return None
+    try:
+        apps = _tts_gpu_compute_apps()
+    except Exception:
+        return None
+    if apps is None or not isinstance(apps, list):
+        return None
+    try:
+        owners = _img_group_service_owner_pids(svc)
+    except Exception:
+        owners = set()
+    for item in apps:
+        try:
+            pid = int(item[0])
+            idx = int(item[1])
+        except (TypeError, ValueError, IndexError):
+            return None
+        if idx not in gpus:
+            continue
+        if pid in owners:
+            return True
+        try:
+            argv = _read_proc_argv(pid)
+        except Exception:
+            continue
+        if not argv:
+            continue
+        try:
+            if _img_group_argv_matches_service(argv, svc):
+                return True
+        except Exception:
+            return None
+    return False
+
+
 def _img_group_release_stop_step(lid, ep, key=None):
     """停止本组绑定资源（干完退租 idle / 配置变更 / revoked 共用）。
 
     返回状态：not_applicable / busy / stop_ok / already_stopped / stop_failed。
     只有停止/确认在本轮完成（stop_ok/already_stopped）时才允许随后跑卸载核验；
-    busy/failed 跳过本轮核验以免每 5s 重复 nvidia-smi/docker。停止动作前在释放锁
-    内复核条目状态并置 stop_in_progress，adopt/bind 遇停止中资源会拒绝。
+    busy/failed 跳过本轮核验以免每 5s 重复 nvidia-smi/docker。统一在按服务锁
+    （ComfyUI 为 `_comfy_lock`）内完成探针/快速路径/停止，防止并发 start_service；
+    释放锁内复核条目状态并置 stop_in_progress，adopt/bind 遇停止中资源会拒绝。
     """
     st, snap = _img_group_stop_precheck(lid, ep, key)
     if st != "ok":
         return st
     svc = snap["svc"]
-    rt = _img_group_resource_runtime(snap)
-    if not _img_group_stop_gpus_ok(snap, rt):
+    pool_slot = bool(snap.get("pool_slot"))
+    if pool_slot and _img_pool_slot_active(svc):
         return _IMG_STOP_BUSY
-    if not rt.get("present"):
-        with _IMG_GROUP_RELEASE_LOCK:
-            st2, snap2 = _img_group_stop_precheck(lid, ep, key)
-            if st2 != "ok":
-                return st2
-            if snap2.get("state") != snap.get("state") or snap2["svc"] != svc:
-                return _IMG_STOP_BUSY
-            _img_group_finalize_stopped_resource(snap2)
-        return _IMG_STOP_ALREADY
     if svc == "comfy":
-        if not _comfy_lock.acquire(blocking=False):
+        if _comfy_lock.locked() or not _comfy_lock.acquire(blocking=False):
             return _IMG_STOP_BUSY
         held_lock = _comfy_lock
     else:
@@ -29912,19 +30050,52 @@ def _img_group_release_stop_step(lid, ep, key=None):
         if not lock.acquire(blocking=False):
             return _IMG_STOP_BUSY
         held_lock = lock
+        if _img_state_svc_busy(svc) or (pool_slot and _img_pool_slot_active(svc)):
+            held_lock.release()
+            return _IMG_STOP_BUSY
     set_flag = False
     try:
+        rt = _img_group_resource_runtime(snap)
+        if svc != "comfy":
+            residual = _img_group_gpu_residual(snap)
+            present = (bool(rt.get("present"))
+                       or residual is True or residual is None)
+            rt = dict(rt)
+            rt["present"] = present
+            rt["residual"] = residual
+            if not _img_group_stop_gpus_ok(snap, rt):
+                return _IMG_STOP_BUSY
+        if pool_slot and _img_pool_slot_active(svc):
+            return _IMG_STOP_BUSY
+        if not rt.get("present"):
+            # 已确认停止快速路径：同样复核 busy/starting/池占用/用卡，避免清掉新启动服务
+            with _IMG_GROUP_RELEASE_LOCK:
+                st2, snap2 = _img_group_stop_precheck(lid, ep, key)
+                if st2 != "ok":
+                    return st2
+                if (snap2.get("state") != snap.get("state")
+                        or snap2["svc"] != svc):
+                    return _IMG_STOP_BUSY
+                if svc != "comfy":
+                    if (_img_state_svc_busy(svc)
+                            or _img_service_starting(svc)
+                            or _img_pool_slot_active(svc)
+                            or not _img_group_stop_gpus_ok(snap2, rt)):
+                        return _IMG_STOP_BUSY
+                _img_group_finalize_stopped_resource(snap2)
+            return _IMG_STOP_ALREADY
         with _IMG_GROUP_RELEASE_LOCK:
             st2, snap2 = _img_group_stop_precheck(lid, ep, key)
             if (st2 != "ok" or snap2["svc"] != svc
                     or snap2.get("state") != snap.get("state")):
                 return _IMG_STOP_BUSY
             if svc != "comfy":
-                # 复用锁外探针结果做最终保护复核（不在此持全局释放锁跑慢探针）
-                if not _img_group_stop_gpus_ok(snap2, rt):
+                if (_img_state_svc_busy(svc)
+                        or _img_service_starting(svc)
+                        or not _img_group_stop_gpus_ok(snap2, rt)):
                     return _IMG_STOP_BUSY
-                if _img_state_svc_busy(svc):
-                    return _IMG_STOP_BUSY
+            if pool_slot and _img_pool_slot_active(svc):
+                return _IMG_STOP_BUSY
             with _IMG_GROUPS_LOCK:
                 cur = _img_group_lookup_key_locked(lid, ep, key)
                 if (cur is None
@@ -29943,20 +30114,26 @@ def _img_group_release_stop_step(lid, ep, key=None):
             else:
                 stop_service(svc)
                 rt_after = _img_group_resource_runtime(snap)
-                confirmed = bool(rt_after.get("stopped"))
+                res_after = _img_group_gpu_residual(snap)
+                confirmed = (bool(rt_after.get("stopped"))
+                             and res_after is False)
         except Exception:
             logger.warning(f"IMG/VID 释放停止资源 {svc} 失败", exc_info=True)
             try:
                 if svc == "comfy":
                     confirmed = not _img_comfy_process_present()
                 else:
-                    confirmed = bool(
-                        _img_group_resource_runtime(snap).get("stopped"))
+                    rt_after = _img_group_resource_runtime(snap)
+                    res_after = _img_group_gpu_residual(snap)
+                    confirmed = (bool(rt_after.get("stopped"))
+                                 and res_after is False)
             except Exception:
                 confirmed = False
         if confirmed:
-            if svc != "comfy" and (_img_state_svc_busy(svc)
-                                   or _img_service_starting(svc)):
+            if svc != "comfy" and (
+                    _img_state_svc_busy(svc)
+                    or _img_service_starting(svc)
+                    or (pool_slot and _img_pool_slot_active(svc))):
                 return _IMG_STOP_FAILED
             _img_group_finalize_stopped_resource(snap)
             return _IMG_STOP_OK
@@ -29969,7 +30146,10 @@ def _img_group_release_stop_step(lid, ep, key=None):
                     cur["stop_in_progress"] = False
                     _img_group_bump_locked(cur)
                 _IMG_STOPPING_SVCS.discard(svc)
-        held_lock.release()
+        try:
+            held_lock.release()
+        except Exception:
+            pass
 
 
 def _img_group_config_release_stop(lid, ep, key=None):

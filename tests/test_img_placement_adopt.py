@@ -2236,6 +2236,7 @@ def test_release_ref_releases_stale_resident_when_service_dead(monkeypatch):
     _acquire_mocks(monkeypatch, started, stopped)
     with imagehub._img_placement_scope(ctx):
         imagehub.acquire_model("zimage")
+    imagehub.release_model()
     assert imagehub._img_group_snapshot("lease-img-a")["resident"] is True
     # 服务外部死亡（未经 stop_service）：_SERVICE_GPUS 消失、svc_alive False
     monkeypatch.setattr(imagehub, "svc_alive", lambda _k, timeout=3: False)
@@ -2453,6 +2454,9 @@ def test_release_ref_transient_probe_failure_enters_idle_release_retry(
     monkeypatch.setattr(
         imagehub, "_pid_on_port_strict",
         lambda _p: 4321 if pstate["listening"] else None)
+    monkeypatch.setattr(
+        imagehub, "_read_proc_argv",
+        lambda pid: ["python", "-m", "uvicorn", "zimage_server:app"])
     stop_calls = []
     monkeypatch.setattr(
         imagehub, "stop_service", lambda k: stop_calls.append(k))
@@ -4351,3 +4355,326 @@ def test_idle_release_real_threads_concurrent_refs(monkeypatch):
         lambda: imagehub._img_group_snapshot("lease-img-a") is None, 3.0)
     assert stopped == ["zimage"]
     assert "/api/cluster/lease/release" in center.paths()
+
+
+# ---------------------------------------------------------------------------
+# 复审 fix 2：池槽占用恢复/快路径 busy/GPU 残留/Comfy 探测/h3 共享端口
+# ---------------------------------------------------------------------------
+
+def _pool_setup_slot1(monkeypatch, placement_id, lease_id):
+    monkeypatch.setitem(imagehub._settings, "img_models", {})
+    _configure_model(monkeypatch, "h3v", [0, 1], {"0": 1, "1": 1}, 2,
+                     cards=1)
+    center = _Center(lease_for=lambda _p: lease_id)
+    _patch_center(monkeypatch, center)
+    hdr = _headers(domain="VID", model="h3v", gpus=(1,),
+                   placement_id=placement_id, request_id="req-" + placement_id,
+                   attempt_id="att-" + placement_id)
+    ctx = imagehub._img_adopt_placement(
+        _request(hdr, path="/api/video/generations"), "VID", "h3v",
+        backend="direct")
+    imagehub._img_placement_tls_clear()
+    assert ctx["plan"]["slots"] == ["h3v2"]
+    alive = {"h3v": True, "h3v2": True}
+    monkeypatch.setattr(
+        imagehub, "svc_alive",
+        lambda k, timeout=2: bool(alive.get(k, False)))
+    with imagehub._SERVICE_GPUS_LOCK:
+        imagehub._SERVICE_GPUS["h3v"] = [0]
+        imagehub._SERVICE_GPUS["h3v2"] = [1]
+    with imagehub._img_placement_scope(ctx):
+        assert imagehub._img_group_bind_ctx("h3v2") is True
+    return ctx, center, alive
+
+
+def test_idle_release_pool_slot_active_and_legacy_acquire_not_stopped(
+        monkeypatch):
+    """SlotPool 槽位活跃/legacy 排队获槽窗口：不得误停活跃池槽服务。"""
+    ctx, center, alive = _pool_setup_slot1(
+        monkeypatch, "plc_pool_act", "lease-pool-act")
+    # 槽位→模型/池占用映射保护
+    with imagehub._cond:
+        imagehub._state["loaded"] = "h3v"
+        imagehub._state["active"] = 1
+    assert imagehub._img_state_svc_busy("h3v2") is True
+    with imagehub._cond:
+        imagehub._state["loaded"] = None
+        imagehub._state["active"] = 0
+    # legacy 任务先占住 h3v2 槽位（模拟排队获槽窗口内开始运行）
+    holder = imagehub._TELA_POOL.acquire(
+        timeout=1, match=lambda s: s == "h3v2")
+    acquired = {}
+    waiter_ready = threading.Event()
+
+    def legacy_waiter():
+        waiter_ready.set()
+        try:
+            acquired["slot"] = imagehub._TELA_POOL.acquire(
+                timeout=2, match=lambda s: s == "h3v2")
+        except Exception as exc:  # noqa: BLE001
+            acquired["err"] = exc
+
+    t = threading.Thread(target=legacy_waiter, daemon=True)
+    t.start()
+    assert waiter_ready.wait(1)
+    time.sleep(0.05)
+    stopped = []
+    _fake_stop_recorder(monkeypatch, alive, stopped)
+    try:
+        with imagehub._cond:
+            imagehub._state["loaded"] = "h3v"
+            imagehub._state["active"] = 1
+        imagehub._img_group_release_ref("lease-pool-act")
+        assert stopped == []
+        assert "/api/cluster/lease/release" not in center.paths()
+        entry = imagehub._img_group_snapshot("lease-pool-act")
+        assert entry is not None and entry["releasing"] is True
+        # 释放占槽后等待中的 legacy 立即获槽：窗口内仍不得误停该槽
+        imagehub._TELA_POOL.release(holder)
+        t.join(3)
+        assert acquired.get("slot") == "h3v2"
+        assert imagehub._img_pool_slot_active("h3v2") is True
+        with imagehub._cond:
+            imagehub._state["loaded"] = "h3v"
+            imagehub._state["active"] = 1
+        assert imagehub._img_group_config_release_stop(
+            "lease-pool-act", 1, "lease-pool-act") is False
+        assert stopped == []
+    finally:
+        imagehub._TELA_POOL.release(holder)
+        if acquired.get("slot"):
+            imagehub._TELA_POOL.release(acquired["slot"])
+        with imagehub._cond:
+            imagehub._state["loaded"] = None
+            imagehub._state["active"] = 0
+    # 池空闲后允许停止并释放（只停本组槽位）
+    assert imagehub._img_group_config_release_stop(
+        "lease-pool-act", 1, "lease-pool-act") is True
+    assert stopped == ["h3v2"]
+    assert imagehub._img_group_release_current("lease-pool-act", 1) is True
+    assert imagehub._img_group_snapshot("lease-pool-act") is None
+
+
+def test_idle_release_already_stopped_fast_path_respects_busy_and_lock(
+        monkeypatch):
+    """ALREADY 快速路径同样检查 switching/starting/服务锁，不得清理新启动服务状态。"""
+    ctx, center, alive = _idle_release_setup(
+        monkeypatch, placement_id="plc_already_busy")
+    # 所有资源信号均显示已停止
+    alive["zimage"] = False
+    monkeypatch.setattr(imagehub, "_read_pid", lambda _k: None)
+    monkeypatch.setattr(imagehub, "_pid_on_port_strict", lambda _p: None)
+    with imagehub._cond:
+        imagehub._state["loaded"] = "zimage"
+        imagehub._state["active"] = 0
+    stopped = []
+    _fake_stop_recorder(monkeypatch, alive, stopped)
+    with imagehub._cond:
+        imagehub._state["switching"] = True
+        imagehub._state["target"] = "zimage"
+    imagehub._img_group_release_ref("lease-img-a")
+    assert stopped == []
+    assert imagehub._SERVICE_GPUS.get("zimage") == [0]
+    with imagehub._cond:
+        assert imagehub._state["loaded"] == "zimage"
+        imagehub._state["switching"] = False
+        imagehub._state["target"] = None
+    # 服务锁被占（启动中）同样 BUSY，不清理状态
+    lock = imagehub._img_svc_lock("zimage")
+    held = threading.Event()
+    release = threading.Event()
+
+    def lock_holder():
+        with lock:
+            held.set()
+            release.wait(3)
+
+    t = threading.Thread(target=lock_holder, daemon=True)
+    t.start()
+    assert held.wait(2)
+    assert imagehub._img_group_config_release_stop(
+        "lease-img-a", 1, "lease-img-a") is False
+    assert imagehub._SERVICE_GPUS.get("zimage") == [0]
+    with imagehub._cond:
+        assert imagehub._state["loaded"] == "zimage"
+    release.set()
+    t.join(3)
+    # 启动计数保护
+    with imagehub._IMG_SVC_STARTING_LOCK:
+        imagehub._IMG_SVC_STARTING["zimage"] = 1
+    assert imagehub._img_group_config_release_stop(
+        "lease-img-a", 1, "lease-img-a") is False
+    assert imagehub._SERVICE_GPUS.get("zimage") == [0]
+    with imagehub._IMG_SVC_STARTING_LOCK:
+        imagehub._IMG_SVC_STARTING.pop("zimage", None)
+    # 空闲且确认停止：ALREADY 清理状态并允许释放
+    assert imagehub._img_group_config_release_stop(
+        "lease-img-a", 1, "lease-img-a") is True
+    assert imagehub._img_group_snapshot("lease-img-a") is not None
+    assert "zimage" not in imagehub._SERVICE_GPUS
+    with imagehub._cond:
+        assert imagehub._state["loaded"] is None
+    assert imagehub._img_group_release_current("lease-img-a", 1) is True
+    assert imagehub._img_group_snapshot("lease-img-a") is None
+    assert stopped == []
+
+
+def test_idle_release_gpu_residual_process_triggers_stop(monkeypatch):
+    """四类信号全停但组卡仍有本服务 GPU 进程：必须触发 stop，残留未清不 release。"""
+    ctx, center, alive = _idle_release_setup(
+        monkeypatch, placement_id="plc_gpu_residual")
+    alive["zimage"] = False
+    monkeypatch.setattr(imagehub, "_read_pid", lambda _k: None)
+    monkeypatch.setattr(imagehub, "_pid_on_port_strict", lambda _p: None)
+    monkeypatch.setattr(imagehub, "_img_group_service_owner_pids",
+                        lambda _s: set())
+    apps = {"v": [(4321, 0)]}
+    monkeypatch.setattr(imagehub, "_tts_gpu_compute_apps",
+                        lambda: list(apps["v"]))
+    monkeypatch.setattr(
+        imagehub, "_read_proc_argv",
+        lambda pid: ["python", "-m", "uvicorn", "zimage_server:app"]
+        if int(pid) == 4321 else [])
+    stopped = []
+
+    def stop_without_clearing(svc_key):
+        stopped.append(svc_key)
+        # 停止未确认：保留 _SERVICE_GPUS 记录（与真实 stop_service 失败一致）
+
+    monkeypatch.setattr(imagehub, "stop_service", stop_without_clearing)
+    imagehub._img_group_release_ref("lease-img-a")
+    assert stopped == ["zimage"]
+    assert "/api/cluster/lease/release" not in center.paths()
+    entry = imagehub._img_group_snapshot("lease-img-a")
+    assert entry is not None and entry["releasing"] is True
+
+    def stop_clearing_gpu(svc_key):
+        stopped.append(svc_key)
+        apps["v"] = []
+        with imagehub._SERVICE_GPUS_LOCK:
+            imagehub._SERVICE_GPUS.pop(svc_key, None)
+
+    monkeypatch.setattr(imagehub, "stop_service", stop_clearing_gpu)
+    assert imagehub._img_group_config_release_stop(
+        "lease-img-a", 1, "lease-img-a") is True
+    assert stopped == ["zimage", "zimage"]
+    assert imagehub._img_group_release_current("lease-img-a", 1) is True
+    assert imagehub._img_group_snapshot("lease-img-a") is None
+
+
+def test_idle_release_pool_already_fast_path_respects_pool_active(monkeypatch):
+    """池槽 ALREADY 快速路径在槽位被 legacy 占用时不得清理状态。"""
+    ctx, center, alive = _pool_setup_slot1(
+        monkeypatch, "plc_pool_already", "lease-pool-already")
+    alive["h3v2"] = False
+    monkeypatch.setattr(imagehub, "_read_pid", lambda _k: None)
+    monkeypatch.setattr(imagehub, "_pid_on_port_strict", lambda _p: None)
+    slot = imagehub._TELA_POOL.acquire(timeout=1, match=lambda s: s == "h3v2")
+    stopped = []
+    _fake_stop_recorder(monkeypatch, alive, stopped)
+    try:
+        imagehub._img_group_release_ref("lease-pool-already")
+        assert stopped == []
+        assert imagehub._SERVICE_GPUS.get("h3v2") == [1]
+        assert imagehub._img_group_snapshot("lease-pool-already") is not None
+    finally:
+        imagehub._TELA_POOL.release(slot)
+    assert imagehub._img_group_config_release_stop(
+        "lease-pool-already", 1, "lease-pool-already") is True
+    assert stopped == []
+    assert "h3v2" not in imagehub._SERVICE_GPUS
+    assert imagehub._img_group_release_current("lease-pool-already", 1) is True
+
+
+def test_comfy_process_present_fast_stopped_without_gpu_scan(monkeypatch):
+    """unit 明确 inactive 且 /proc 无 ComfyUI 进程：快速判停，不调 nvidia-smi/不 wait。"""
+    monkeypatch.setattr(imagehub, "_comfy_running", lambda timeout=2: False)
+    monkeypatch.setattr(imagehub, "_img_comfy_unit_state", lambda: False)
+    monkeypatch.setattr(imagehub, "_img_comfy_proc_scan", lambda: False)
+    monkeypatch.setattr(
+        imagehub, "_tts_gpu_compute_apps",
+        lambda: (_ for _ in ()).throw(AssertionError("不应调用 nvidia-smi")))
+    assert imagehub._img_comfy_process_state() == "stopped"
+    assert imagehub._img_comfy_process_present() is False
+    # unit 明确 inactive 但 /proc 发现 ComfyUI 进程（手工启动）仍判存在
+    monkeypatch.setattr(imagehub, "_img_comfy_proc_scan", lambda: True)
+    assert imagehub._img_comfy_process_state() == "running"
+    assert imagehub._img_comfy_process_present() is True
+    monkeypatch.setattr(imagehub, "_img_comfy_proc_scan", lambda: False)
+    calls = []
+    monkeypatch.setattr(
+        imagehub.subprocess, "run",
+        lambda *a, **k: calls.append(a) or mock.Mock(
+            returncode=0, stdout="", stderr=""))
+    monkeypatch.setattr(imagehub.time, "sleep",
+                        lambda t: calls.append(("sleep", t)))
+    imagehub._stop_comfy_impl()
+    assert calls == []
+
+
+def test_comfy_process_unknown_short_wait_not_60s(monkeypatch):
+    """ComfyUI 进程探测未知：systemctl stop 后短超时退出并节流告警，不等 60s。"""
+    monkeypatch.setattr(imagehub, "_comfy_running", lambda timeout=2: False)
+    monkeypatch.setattr(imagehub, "_img_comfy_unit_state", lambda: None)
+    monkeypatch.setattr(imagehub, "_img_comfy_proc_scan", lambda: None)
+    assert imagehub._img_comfy_process_state() == "unknown"
+    assert imagehub._img_comfy_process_present() is True
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(list(cmd))
+        return mock.Mock(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(imagehub.subprocess, "run", fake_run)
+    clock = {"t": 1000.0}
+    monkeypatch.setattr(imagehub.time, "time", lambda: clock["t"])
+    monkeypatch.setattr(
+        imagehub.time, "sleep", lambda dt: clock.__setitem__(
+            "t", clock["t"] + float(dt)))
+    warns = []
+    monkeypatch.setattr(imagehub.logger, "warning",
+                        lambda msg, *a, **k: warns.append(str(msg)))
+    imagehub._IMG_COMFY_WARN_LAST.clear()
+    imagehub._stop_comfy_impl()
+    assert any("stop" in c for c in calls)
+    assert clock["t"] - 1000.0 < 10.0      # 短超时，不阻塞 60s
+    assert len(warns) == 1                 # 未知状态短确认后只告警一次
+    # 重复调用告警节流（同一 key）
+    imagehub._img_comfy_warn_throttled("stop", "second")
+    assert len(warns) == 1
+
+
+def test_h3_port_shared_with_comfyui_attributed_by_argv(monkeypatch):
+    """h3 与 ComfyUI 共用 5568：ComfyUI 监听不算 h3 存活，h3 自身监听才算。"""
+    monkeypatch.setattr(imagehub, "svc_alive", lambda k, timeout=2: False)
+    monkeypatch.setattr(imagehub, "_read_pid", lambda _k: None)
+    monkeypatch.setattr(imagehub, "_pid_on_port_strict", lambda _p: 7777)
+    monkeypatch.setattr(imagehub, "_pid_matches", lambda pid, key: False)
+    monkeypatch.setattr(
+        imagehub, "_read_proc_argv",
+        lambda pid: ["/opt/conda3/envs/imagegen/bin/python",
+                     "/opt/ComfyUI/main.py", "--port", "5568"])
+    assert imagehub._img_service_port_listening("h3") is False
+    st = imagehub._img_service_runtime_state("h3")
+    assert st["stopped"] is True and st["present"] is False
+    called = []
+    monkeypatch.setattr(
+        imagehub.subprocess, "run",
+        lambda *a, **k: called.append(a) or mock.Mock(
+            returncode=0, stdout="", stderr=""))
+    notified = []
+    monkeypatch.setattr(imagehub, "_img_group_release_svc",
+                        lambda k: notified.append(k))
+    monkeypatch.setattr(imagehub, "_img_service_starting", lambda k: False)
+    with imagehub._SERVICE_GPUS_LOCK:
+        imagehub._SERVICE_GPUS["h3"] = [0, 1]
+    assert imagehub.stop_service("h3") is True
+    assert called == []                    # 已确认停止，不再 docker/systemctl/port fallback
+    assert notified == ["h3"]
+    assert "h3" not in imagehub._SERVICE_GPUS
+    # 本服务进程监听 5568（如 sd-server）才计为 h3 存活
+    monkeypatch.setattr(imagehub, "_pid_matches",
+                        lambda pid, key: key == "h3")
+    assert imagehub._img_service_port_listening("h3") is True
+    st2 = imagehub._img_service_runtime_state("h3")
+    assert st2["stopped"] is False and st2["present"] is True
