@@ -385,4 +385,4 @@ Aster 实现命名空间路由、候选、placement/adopt、对象索引和权�
   - 70 IMG `h3t` 动态容器 2 并发：分别启动 `imagehub-h3t-g0`（GPU0 端口 16037）与 `imagehub-h3t-g1`（GPU1 端口 16015）独立动态容器，两请求均 200（24.8s/25.7s），两组租约并行后清空，容器自动移除。
   - 70 VID `h3ray` 双卡整组：`raylight-h3` 容器 GPU(0,1) 整组，480x480 1s 视频 200 181.8s，完成后租约清空、容器移除。
   - 70 base 服务重启接管：unit 测试覆盖；真实 `systemctl restart imagehub` 会停止 cgroup 内子服务，未形成真实接管场景（如实记录）。
-- 测试与剩余项：`1cc9069` 聚焦 276 passed / 16 subtests；完整 pytest 待主会话复测（此前 0.39.90 `a8a1ee8` 基线 10 failed / 1870 passed / 598 subtests，失败恰为既有基线 library_perf 2、tts_bff 2、tts_history 6）。待验/剩余：71 其余 4 个 ASR 模型真实转写、TTS 其余 11 模型多组/容量复用、跨 70/71 同模型并行与跨域并发组合、base 真实重启接管；动态 store 性能/损坏 pidfile 人工清理等非阻塞 Minor 保留；OCR/PADDLEOCR 外部契约未接入仍 503。
+- 测试与剩余项：`1cc9069` 聚焦 276 passed / 16 subtests；完整 pytest `10 failed / 1873 passed / 598 subtests`（失败恰为既有基线 library_perf 2、tts_bff 2、tts_history 6；相对 0.39.90 `a8a1ee8` 的 1870 passed 新增 3 个通过用例）。待验/剩余：71 其余 4 个 ASR 模型真实转写、TTS 其余 11 模型多组/容量复用、跨 70/71 同模型并行与跨域并发组合、base 真实重启接管；动态 store 性能/损坏 pidfile 人工清理等非阻塞 Minor 保留；OCR/PADDLEOCR 外部契约未接入仍 503。

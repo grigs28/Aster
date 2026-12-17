@@ -231,7 +231,7 @@ group = {
 
 ## 8. 验收清单（0.39.93 更新：已实测项标通过，剩余项待验）
 
-> 0.39.89–0.39.93 已实现多实例并行、干完退租、组级心跳、Docker 28/健康身份补强与 `backend=direct` 切换，完成独立复审 Approved 与维护窗口部署；真实节点验收见 §3.3（均经中心 placement，测试后清理，最终 `lease=[]`）。`1cc9069` 聚焦 276 passed / 16 subtests；完整 pytest 待主会话复测（此前 0.39.90 基线 10 failed / 1870 passed / 598 subtests）。未勾选项不宣称通过。
+> 0.39.89–0.39.93 已实现多实例并行、干完退租、组级心跳、Docker 28/健康身份补强与 `backend=direct` 切换，完成独立复审 Approved 与维护窗口部署；真实节点验收见 §3.3（均经中心 placement，测试后清理，最终 `lease=[]`）。`1cc9069` 聚焦 276 passed / 16 subtests；完整 pytest `10 failed / 1873 passed / 598 subtests`（失败恰为既有基线 library_perf 2、tts_bff 2、tts_history 6）。未勾选项不宣称通过。
 
 - [x] 同模型 `cards=1` 同机多组：70 `h3t` 动态容器 2 并发（`imagehub-h3t-g0` GPU0 端口 16037、`imagehub-h3t-g1` GPU1 端口 16015）两请求均 200（24.8s/25.7s），两组租约并行后清空、容器自动移除，不互相 supersede。
 - [ ] 跨 70/71 同模型组同时并行压测（本轮未单独压测，待验）。
@@ -257,11 +257,11 @@ group = {
 | A | 71 清理 ComfyUI-only 模型 + 只读复制依赖 + ASR venv 修复 + 配置校正 | **已完成并实测通过（2026-12-18）：依赖复制/核对、venv 修复、rev17 配置；71 zimage/h3/h3t、h3v/k6 与 qwen3-asr 真实 200；其余 4 个 ASR 模型待验** |
 | B | IMG/VID 按组并行：同模型多组服务/容器/端口隔离、`users==0` 干完退租、组级心跳指标 | **已实现并随 0.39.89–0.39.93 部署（最终代码 HEAD `1cc9069`）；独立复审 Approved；真实节点 70 h3t 动态容器 2 并发、70 h3ray 双卡整组、70 TTS 双组已通过；跨 70/71 同模型/跨域并发/base 真实重启接管待验** |
 | C | TTS 同模型多组/容量、组级心跳与释放核验端到端验证 | **部分验收（`qwen3-tts` 2 并发双组通过）；其余 11 模型多组/容量复用待验** |
-| D | 测试、独立审查、维护窗口部署与 §8 验收 | **0.39.89–0.39.93 与 `backend=direct` 切换部署完成（`1cc9069` 聚焦 276 passed / 16 subtests；完整 pytest 待主会话复测）；独立复审 Approved；主要真实节点验收通过，剩余项见 §8** |
+| D | 测试、独立审查、维护窗口部署与 §8 验收 | **0.39.89–0.39.93 与 `backend=direct` 切换部署完成（`1cc9069` 聚焦 276 passed / 16 subtests；完整 pytest `10 failed / 1873 passed / 598 subtests`，失败恰为既有基线）；独立复审 Approved；主要真实节点验收通过，剩余项见 §8** |
 
 补充记录（2026-12-18）：
 - 0.39.89 部署：三机落位 `app.py`、`queue_sched.py`、`tts_multi/gateway.py`（50 无 tts），备份 `.bak-20261218-0.39.88-before-9bbd24e`；重启 `imagehub-center`，71/70 重启 `imagehub`/`tts-multi`/`asr-multi`；三机 `/api/version=0.39.89`、哈希一致，日志仅既有 `ss` 警告。
 - 0.39.90 部署：仅 `app.py` 落位三机，备份 `.bak-20261218-0.39.89-before-a8a1ee8`；三机 `/api/version=0.39.90`、11/11/8 文件哈希一致；`imagehub-center` Traceback 0，节点仅既有 `ss` 警告。
 - 0.39.91–0.39.93 部署（均维护窗口 engage→verify 3 次空闲→部署→verify 3 次空闲→release）：0.39.91（`990603b`）状态目录 `/tmp/aster-win-03991.Zk1Hn5`（已 release 删除 state），仅 `app.py` 落位 50/71/70，备份 `.bak-20261218-0.39.90-before-990603b`，三机版本 0.39.91；0.39.92（`34c837b`）目录 `/tmp/aster-win-03992.RqCXmo`，仅 `app.py`，备份 `.bak-20261218-0.39.91-before-34c837b`，三机版本 0.39.92；0.39.93（`1cc9069`）目录 `/tmp/aster-win-03993.muwy42`，仅 `app.py`，备份 `.bak-20261218-0.39.92-before-1cc9069`，三机版本 0.39.93。
 - 节点配置切换：70/71 `settings.json` `backend` 由 `comfy` 改为 `direct`（备份 `/opt/vLLM/imagehub/settings.json.bak-20261218-before-backend-direct`），维护窗口目录 `/tmp/aster-win-backend.PYDoMR`，仅重启 71/70 `imagehub`；变更后心跳 71 IMG 3/VID 2、70 IMG 13/VID 5，全部 `available=true`。
-- 真实节点验收见 §3.3（71 IMG/VID/ASR、70 TTS 双组、70 h3t 动态容器双组、70 h3ray 双卡整组；测试后清理，`lease=[]`）。本次（2026-12-18）仅更新文档，未部署新代码；`1cc9069` 聚焦 276 passed / 16 subtests；完整 pytest 待主会话复测（此前 `a8a1ee8` 基线 10 failed / 1870 passed / 598 subtests）；`py_compile` 通过；剩余非阻塞 Minor 见 §3.3。
+- 真实节点验收见 §3.3（71 IMG/VID/ASR、70 TTS 双组、70 h3t 动态容器双组、70 h3ray 双卡整组；测试后清理，`lease=[]`）。本次（2026-12-18）仅更新文档，未部署新代码；`1cc9069` 聚焦 276 passed / 16 subtests；完整 pytest `10 failed / 1873 passed / 598 subtests`（失败恰为既有基线 library_perf 2、tts_bff 2、tts_history 6；相对 0.39.90 `a8a1ee8` 的 1870 passed 新增 3 个通过用例）；`py_compile` 通过；剩余非阻塞 Minor 见 §3.3。
