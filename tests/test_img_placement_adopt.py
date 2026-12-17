@@ -6363,3 +6363,18 @@ def test_svc_alive_rejects_foreign_port_listener(monkeypatch):
     monkeypatch.setattr(imagehub, "_img_service_port_listening",
                         lambda k: None)
     assert imagehub.svc_alive("edit") is True
+
+
+def test_svc_alive_container_requires_container_identity(monkeypatch):
+    """容器服务 svc_alive 需 _docker_container_identity 背书，身份未知 fail-closed。"""
+    class R:
+        status = 200
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def read(self): return b'{"ok": true, "ready": true}'
+    monkeypatch.setattr(imagehub.urllib.request, "urlopen", lambda *a, **k: R())
+    monkeypatch.setattr(imagehub, "_docker_container_identity", lambda k: None)
+    assert imagehub.svc_alive("h3t") is False
+    monkeypatch.setattr(imagehub, "_docker_container_identity",
+                        lambda k: {"id": "cid", "pid": 1, "ip": "1.2.3.4"})
+    assert imagehub.svc_alive("h3t") is True

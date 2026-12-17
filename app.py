@@ -78,7 +78,7 @@ except ImportError:
     # 中心 50 不部署节点 TTS 包；节点缺失该能力时停止路径必须失败关闭。
     safe_kill = None
 
-APP_VERSION = "0.39.92"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.39.93"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-17"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -9473,7 +9473,16 @@ def svc_alive(svc_key, timeout=3):
             # 基础键直连服务：HTTP 200 还需端口监听归属本服务背书，
             # 避免同端口其它进程（如占用 5560 的外部服务）被误判为 edit 存活。
             # 容器服务由容器身份/端口映射链单独校验；探针未知(None)保持兼容。
-            if not svc.get("container"):
+            if svc.get("container"):
+                # 容器服务：HTTP 200 必须由运行中的同名容器及其端口映射背书，
+                # 容器身份未知/未运行一律 fail-closed 不视为本服务存活。
+                try:
+                    ident = _docker_container_identity(svc_key)
+                except Exception:
+                    ident = None
+                if ident is None:
+                    return False
+            else:
                 try:
                     owned = _img_service_port_listening(svc_key)
                 except Exception:
