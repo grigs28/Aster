@@ -24832,8 +24832,10 @@ def _tts_lease_put(token):
             if entry["users"] > 0:
                 _TTS_LEASE_CV.notify_all()
                 return
-            if entry.get("auto_release") and not entry.get("stopping") \
-                    and not entry.get("releasing"):
+            # I7 裁定：TTS 非驻留 placement 组 users==0 即停止新放置并进入
+            # 整组释放（停本组 worker → 网关 hard/hold 卸载 → 显存核验 →
+            # 中心 release）；主组与 extra 组一致，不再依赖 auto_release 标志。
+            if not entry.get("stopping") and not entry.get("releasing"):
                 entry["accepting"] = False
                 entry["stopping"] = True
                 entry["releasing"] = True
@@ -25145,7 +25147,11 @@ def _tts_group_keepalive(lid, ep, key=None):
                     threads.pop("renew", None)
                 return
             if entry.get("releasing") or entry.get("stopping"):
-                continue
+                # 停止放置/释放中：不得继续续租（停 worker/卸载核验后整组释放）
+                threads = _TTS_GROUP_THREADS.get(key)
+                if threads and threads.get("renew") is threading.current_thread():
+                    threads.pop("renew", None)
+                return
         try:
             d = _center_lease_post(
                 "/api/cluster/lease/renew",
