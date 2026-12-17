@@ -3023,6 +3023,11 @@ def test_img_gpu_release_clear_ignores_other_domain_processes(monkeypatch):
         imagehub, "_read_proc_argv",
         lambda pid: ["python", "-m", "uvicorn", "qwenimage_server:app"])
     assert imagehub._img_group_gpus_clear({0}) is False
+    # 共享模块（k6/k6b 共用 kandinsky6_service:app）也必须被拒绝释放
+    monkeypatch.setattr(
+        imagehub, "_read_proc_argv",
+        lambda pid: ["python", "-m", "uvicorn", "kandinsky6_service:app"])
+    assert imagehub._img_group_gpus_clear({0}) is False
     monkeypatch.setattr(imagehub, "_read_proc_argv", lambda pid: [])
     assert imagehub._img_group_gpus_clear({0}) is False
     monkeypatch.setattr(imagehub, "_tts_gpu_compute_apps",

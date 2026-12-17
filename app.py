@@ -27902,7 +27902,9 @@ def _tts_gpu_release_verified(entry):
     gpus = set(int(g) for g in (entry.get("gpus") or []))
     # 严格 fail-closed：目标卡上不得残留 TTS worker 进程（argv 不可读/为空拒绝）；
     # 同卡可常驻其它域或外部 MinerU/PaddleOCR 进程，不得误阻塞本组释放。
-    markers = ("tts_service.app", "tts_multi.workers", "audiocpp_server")
+    markers = ("tts_service.app", "tts_service.tools", "tts_multi.workers",
+               "audiocpp_server", "tools.api_server", "api_v2.py",
+               "tts_service/")
     for entry_pid in apps:
         try:
             pid, idx = int(entry_pid[0]), int(entry_pid[1])
@@ -29450,17 +29452,46 @@ def _img_group_argv_matches_service(argv, svc_key):
     return False
 
 
+def _img_all_service_tokens():
+    """全部 IMG/VID 服务 argv 标记（含共享 app 模块名，不要求单槽唯一）。"""
+    tokens = {"/opt/ComfyUI/main.py", "ComfyUI"}
+    for svc in SERVICES.values():
+        if not isinstance(svc, dict):
+            continue
+        if svc.get("app"):
+            tokens.add(str(svc["app"]))
+        cmd = svc.get("cmd") or []
+        if cmd:
+            tokens.add(str(cmd[0]))
+            base = os.path.basename(str(cmd[0]))
+            if base:
+                tokens.add(base)
+        if svc.get("container"):
+            tokens.add(str(svc["container"]))
+    return tokens
+
+
 def _img_proc_is_any_img_service(argv):
-    """argv 是否归属任一 IMG/VID 域服务（含 ComfyUI）；外部域进程返回 False。"""
+    """argv 是否归属任一 IMG/VID 域服务（含 ComfyUI/共享模块）；外部域进程返回
+    False；异常 fail-closed 视为 IMG 进程。"""
     if not isinstance(argv, (list, tuple)) or not argv:
         return False
-    keys = list(SERVICES.keys()) + ["comfy"]
-    for k in keys:
-        try:
-            if _img_group_argv_matches_service(argv, k):
+    try:
+        tokens = _img_all_service_tokens()
+        for raw in argv:
+            arg = str(raw)
+            if arg in tokens:
                 return True
-        except Exception:
-            return False
+            if "/" in arg:
+                try:
+                    norm = os.path.normpath(arg)
+                except Exception:
+                    return True
+                if norm.startswith("/opt/ComfyUI/") and os.path.basename(
+                        norm) in ("main.py", "ComfyUI"):
+                    return True
+    except Exception:
+        return True
     return False
 
 
