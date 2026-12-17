@@ -208,7 +208,8 @@ _DDL = [
     """CREATE TABLE IF NOT EXISTS jobs(
         id TEXT PRIMARY KEY, prompt TEXT, models TEXT,
         created DOUBLE PRECISION, results TEXT,
-        status TEXT DEFAULT 'done', project TEXT)""",
+        status TEXT DEFAULT 'done', project TEXT, owner TEXT)""",
+    "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS owner TEXT",
     """CREATE TABLE IF NOT EXISTS users(
         id TEXT PRIMARY KEY, username TEXT, display_name TEXT,
         is_admin INTEGER DEFAULT 0, source TEXT DEFAULT 'yz',
@@ -236,7 +237,8 @@ _DDL = [
         instruct TEXT, file TEXT, duration DOUBLE PRECISION,
         elapsed DOUBLE PRECISION, size INTEGER,
         status TEXT DEFAULT 'ok', error TEXT,
-        model TEXT, grp TEXT, voice TEXT)""",
+        model TEXT, grp TEXT, voice TEXT, owner TEXT)""",
+    "ALTER TABLE tts_audio ADD COLUMN IF NOT EXISTS owner TEXT",
     """CREATE TABLE IF NOT EXISTS asr_results(
         id TEXT PRIMARY KEY, created DOUBLE PRECISION NOT NULL,
         model TEXT, language TEXT, text TEXT, chars INTEGER,

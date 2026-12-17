@@ -1113,8 +1113,10 @@ class CenterPlacementBehaviorTests(_CenterBase):
             json={"prompt": "x", "model": "qwen"},
             headers={**self._session_headers(),
                      "Content-Type": "application/json"})
-        # 单候选被排除后无候选：504，但旧尝试仍 ABORTED 且 tombstone 已写
-        self.assertIn(r.status_code, (200, 504), r.text)
+        # 单候选被排除后无候选：快速失败（503，不进入 600s 等待），旧尝试仍
+        # ABORTED 且 tombstone 已写（I-R1）
+        self.assertEqual(r.status_code, 503, r.text)
+        self.assertEqual(r.json().get("reason"), "no_candidate")
         t1 = _trusted_from_request(calls[0])
         mgr = imagehub._get_placement_manager()
         p1 = mgr._placements[t1["x-aster-placement-id"]]
@@ -1208,6 +1210,7 @@ class CenterPlacementBehaviorTests(_CenterBase):
                 imagehub._TTS_GROUPS["lease-x"] = {
                     "id": "lease-x", "epoch": 1, "gpus": [0],
                     "model": "qwen3-tts", "group_id": "grp-x",
+                    "users": 1, "active": 0, "pending": 0,
                 }
             self.assertTrue(imagehub._node_legacy_placement_blocked("TTS"))
             with self.assertRaises(imagehub.HTTPException) as ei:
@@ -1218,6 +1221,7 @@ class CenterPlacementBehaviorTests(_CenterBase):
                 imagehub._IMG_GROUPS["lease-i"] = {
                     "id": "lease-i", "epoch": 1, "domain": "IMG",
                     "gpus": [0], "model": "qwen", "group_id": "grp-i",
+                    "users": 1, "active": 0, "pending": 0,
                 }
             self.assertTrue(imagehub._node_legacy_placement_blocked("IMG"))
             with self.assertRaises(imagehub.HTTPException) as ei:
@@ -1230,6 +1234,7 @@ class CenterPlacementBehaviorTests(_CenterBase):
                 imagehub._ASR_GROUPS["lease-a"] = {
                     "id": "lease-a", "epoch": 1, "gpus": [0],
                     "model": "qwen3-asr-1.7b", "group_id": "grp-a",
+                    "users": 1, "active": 0, "pending": 0,
                 }
             self.assertTrue(imagehub._node_legacy_placement_blocked("ASR"))
         finally:
@@ -1900,26 +1905,12 @@ class RouteClassificationTests(_CenterBase):
     def test_direct_single_routes_no_lease_and_multi_node_failclosed(self):
         self._multi_server()
         headers = self._session_headers()
-        cases = [
-            ("POST", "/api/compare", b'{"prompt":"x","models":["qwen"]}'),
-            ("POST", "/v1/design/async", b'{"prompt":"x"}'),
-            ("POST", "/v1/design/preprocess", b'{}'),
-            ("POST", "/api/tts/batch", b'{"items":[]}'),
-            ("POST", "/api/tts/voices/clone", b"{}"),
-            ("POST", "/api/tts/voices/design", b"{}"),
-            ("POST", "/api/tts/load", b"{}"),
-            ("POST", "/api/tts/unload", b"{}"),
-            ("POST", "/api/tts/preload", b"{}"),
-            ("POST", "/api/tts/adapter/load", b'{"adapter_id":"a"}'),
-            ("POST", "/api/tts/adapter/unload", b"{}"),
-            ("POST", "/api/tts/synth_group", b'{"text":"x","items":[]}'),
-            ("POST", "/api/tts/synth_job", b'{"text":"x","items":[]}'),
-            ("POST", "/api/tts/design_job", b'{"text":"x","description":"d"}'),
-            ("POST", "/api/tts/clone_job", b"{}"),
-            ("POST", "/api/asr/preload", b'{"model":"qwen3-asr-1.7b"}'),
-            ("POST", "/api/tts/gw/api/unload", b"{}"),
-        ]
-        for method, path, body in cases:
+        # 仍为 direct_single 的旧入口：单活无租约无受信头直连
+        for method, path, body in (
+                ("POST", "/api/compare", b'{"prompt":"x","models":["qwen"]}'),
+                ("POST", "/v1/design/async", b'{"prompt":"x"}'),
+                ("POST", "/v1/design/preprocess", b'{}'),
+                ("POST", "/api/asr/preload", b'{"model":"qwen3-asr-1.7b"}')):
             before = len(self.opener.requests)
             r = self.client.request(
                 method, path, content=body,
@@ -1930,20 +1921,67 @@ class RouteClassificationTests(_CenterBase):
                   for k, v in self.opener.requests[-1].header_items()}
             self.assertFalse(any(k.startswith("x-aster-") for k in rh),
                              (path, rh))
-        self.assertEqual(imagehub._cluster_leases, {})
-        # 多节点归属不确定：显式 503，不创建租约、不注入头、不触达上游
+        imagehub._cluster_leases.clear()
+        # R1：TTS 全部既有入口改走中心 placement + 受信头（单活/多活一致）
+        tts_cases = [
+            ("POST", "/api/tts/batch", b'{"items":[]}',
+             "application/json"),
+            ("POST", "/api/tts/voices/clone",
+             _mp_form("a", [("model", "qwen3-tts")]),
+             "multipart/form-data; boundary=a"),
+            ("POST", "/api/tts/voices/design",
+             b'{"model":"qwen3-tts","description":"d","sample_text":"x"}',
+             "application/json"),
+            ("POST", "/api/tts/load", b"{}", "application/json"),
+            ("POST", "/api/tts/unload", b"{}", "application/json"),
+            ("POST", "/api/tts/preload", b'{"model":"qwen3-tts"}',
+             "application/json"),
+            ("POST", "/api/tts/adapter/load", b'{"adapter_id":"a"}',
+             "application/json"),
+            ("POST", "/api/tts/adapter/unload", b"{}", "application/json"),
+            ("POST", "/api/tts/synth_group", b'{"text":"x","items":[]}',
+             "application/json"),
+            ("POST", "/api/tts/synth_job", b'{"text":"x","items":[]}',
+             "application/json"),
+            ("POST", "/api/tts/design_job",
+             b'{"text":"x","description":"d","models":["qwen3-tts"]}',
+             "application/json"),
+            ("POST", "/api/tts/clone_job",
+             _mp_form("a", [("model", "qwen3-tts")]),
+             "multipart/form-data; boundary=a"),
+            ("POST", "/api/tts/gw/api/unload", b'{"model":"qwen3-tts"}',
+             "application/json"),
+        ]
+        for method, path, body, ctype in tts_cases:
+            before = len(self.opener.requests)
+            r = self.client.request(
+                method, path, content=body,
+                headers={**headers, "Content-Type": ctype})
+            self.assertEqual(r.status_code, 200, (path, r.text))
+            self.assertEqual(len(self.opener.requests), before + 1, path)
+            rh = {k.lower(): v
+                  for k, v in self.opener.requests[-1].header_items()}
+            self.assertIn("x-aster-placement-id", rh, path)
+            self.assertIn("x-aster-group-id", rh, path)
+        # 双活 TTS：不再 503 multi_node_endpoint_unsupported / direct_single
         self._multi_server("srv-n")
         before = len(self.opener.requests)
-        for path, body in (("/api/tts/batch", b'{"items":[]}'),
-                           ("/api/compare", b'{"prompt":"x","models":["qwen"]}')):
-            r = self.client.post(
-                path, content=body,
-                headers={**headers, "Content-Type": "application/json"})
-            self.assertEqual(r.status_code, 503, (path, r.text))
-            self.assertEqual(r.json().get("reason"),
-                             "multi_node_endpoint_unsupported", path)
+        r = self.client.post(
+            "/api/tts/batch", content=b'{"items":[]}',
+            headers={**headers, "Content-Type": "application/json"})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(len(self.opener.requests), before + 1)
+        rh = {k.lower(): v for k, v in self.opener.requests[-1].header_items()}
+        self.assertIn("x-aster-placement-id", rh)
+        # 多节点 IMG direct_single 归属不确定仍显式 503（不触达上游）
+        before = len(self.opener.requests)
+        r = self.client.post(
+            "/api/compare", content=b'{"prompt":"x","models":["qwen"]}',
+            headers={**headers, "Content-Type": "application/json"})
+        self.assertEqual(r.status_code, 503, r.text)
+        self.assertEqual(r.json().get("reason"),
+                         "multi_node_endpoint_unsupported")
         self.assertEqual(len(self.opener.requests), before)
-        self.assertEqual(imagehub._cluster_leases, {})
         # 未知受管路径 fail-closed 503，不轮询
         r = self.client.get("/api/tts/does_not_exist", headers=headers)
         self.assertEqual(r.status_code, 503, r.text)
@@ -2194,7 +2232,12 @@ class RouteClassificationTests(_CenterBase):
         t1 = _trusted_from_request(calls[0])
         mgr = imagehub._get_placement_manager()
         p1 = mgr._placements[t1["x-aster-placement-id"]]
-        self.assertEqual(p1["state"], "DOMAIN_OWNED")
+        # I-R2：DOMAIN_OWNED 收到失败响应后 finish 释放组占用（已 adopt 租约保留）
+        self.assertEqual(p1["state"], "CENTER_PLACEMENT_FINISHED")
+        self.assertEqual(mgr.group_occupancy(), {})
+        self.assertEqual(
+            [l["state"] for l in imagehub._cluster_leases.values()],
+            ["active"])
 
     def test_i2_base_failure_aborts_placement_and_releases_new_group(self):
         self._img_server("srv-a", "192.168.0.70", "tok-a", gpus=(0, 1))
@@ -2450,3 +2493,553 @@ class MultipartAndSubpathSecurityTests(_CenterBase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FixRound2Tests(_CenterBase):
+    _multi_server = RouteClassificationTests._multi_server
+
+    def _fake_tts_multi(self, r):
+        host = r.full_url
+        if "/api/tts/clone_voices" in host:
+            if "192.168.0.71" in host:
+                return _Resp(b'{"voices":[{"id":"v_legacy5678"}]}')
+            return _Resp(b'{"voices":[]}')
+        return _Resp(b'{"ok":true}')
+
+    def test_r1_dual_active_tts_all_entries_placement_no_503(self):
+        self._multi_server("srv-a")
+        self._multi_server("srv-b")
+        self.opener.response = self._fake_tts_multi
+        headers = self._session_headers()
+        cases = [
+            ("POST", "/api/tts/batch", b'{"items":[]}',
+             "application/json"),
+            ("POST", "/api/tts/voices/clone",
+             _mp_form("a", [("model", "qwen3-tts")]),
+             "multipart/form-data; boundary=a"),
+            ("POST", "/api/tts/voices/design",
+             b'{"model":"qwen3-tts","description":"d","sample_text":"x"}',
+             "application/json"),
+            ("POST", "/api/tts/load", b'{"model":"qwen3-tts"}',
+             "application/json"),
+            ("POST", "/api/tts/unload", b'{"model":"qwen3-tts"}',
+             "application/json"),
+            ("POST", "/api/tts/preload", b'{"model":"qwen3-tts"}',
+             "application/json"),
+            ("POST", "/api/tts/adapter/load", b'{"adapter_id":"a"}',
+             "application/json"),
+            ("POST", "/api/tts/adapter/unload", b"{}", "application/json"),
+            ("POST", "/api/tts/synth_group", b'{"text":"x","items":[]}',
+             "application/json"),
+            ("POST", "/api/tts/synth_job", b'{"text":"x","items":[]}',
+             "application/json"),
+            ("POST", "/api/tts/design_job",
+             b'{"text":"x","description":"d","models":["qwen3-tts"]}',
+             "application/json"),
+            ("POST", "/api/tts/clone_job",
+             _mp_form("a", [("model", "qwen3-tts")]),
+             "multipart/form-data; boundary=a"),
+            ("POST", "/api/tts/gw/api/unload", b'{"model":"qwen3-tts"}',
+             "application/json"),
+        ]
+        for method, path, body, ctype in cases:
+            before = len(self.opener.requests)
+            r = self.client.request(
+                method, path, content=body,
+                headers={**headers, "Content-Type": ctype})
+            self.assertEqual(r.status_code, 200, (path, r.text))
+            self.assertNotIn("multi_node_endpoint_unsupported", r.text)
+            self.assertNotIn("data_origin_unknown", r.text)
+            new = self.opener.requests[before:]
+            self.assertEqual(len(new), 1, path)
+            rh = {k.lower(): v for k, v in new[0].header_items()}
+            self.assertIn("x-aster-placement-id", rh, path)
+            self.assertIn("x-aster-group-id", rh, path)
+
+    def test_r1_tts_status_history_audio_synth_job_fanout_merge(self):
+        self._multi_server("srv-a")
+        self._multi_server("srv-b")
+        headers = self._session_headers()
+        calls = []
+
+        def fake(req, timeout=None):
+            calls.append(req.full_url)
+            host = req.full_url
+            if "/api/tts/status" in host:
+                active = 2 if "192.168.0.70" in host else 3
+                return _Resp(json.dumps({
+                    "loaded": True, "state": "ready", "active": active,
+                    "pending": 0, "models": {"qwen3-tts": {}},
+                    "workers": [{"port": 5570, "gpu": 2, "state": "ready"}],
+                }).encode())
+            if "/api/tts/history" in host:
+                sid = "a" if "192.168.0.70" in host else "b"
+                return _Resp(json.dumps({
+                    "rows": [{
+                        "id": sid + "1", "created": 100 if sid == "a" else 200,
+                        "text": "t-" + sid, "file": "f-" + sid + ".wav",
+                        "model": "qwen3-tts" if sid == "a" else "cosyvoice3",
+                        "grp": "g1", "variant": "custom",
+                    }], "total": 1, "limit": 50, "offset": 0,
+                }).encode())
+            if "/api/tts/audio/old.wav" in host:
+                if "192.168.0.70" in host:
+                    return _Resp(b"no", status=404)
+                return _Resp(b"RIFFOLD", headers={"Content-Type": "audio/wav"})
+            if "/api/tts/synth_job/oldjob" in host:
+                if "192.168.0.70" in host:
+                    return _Resp(b'{"detail":"nope"}', status=404)
+                return _Resp(b'{"id":"oldjob","status":"done"}')
+            return _Resp(b'{"ok":true}')
+
+        self.opener.response = fake
+        r = self.client.get("/api/tts/status", headers=headers)
+        self.assertEqual(r.status_code, 200, r.text)
+        d = r.json()
+        self.assertEqual(d["active"], 5)
+        self.assertEqual(len(d["nodes"]), 2)
+        self.assertEqual({w["server_id"] for w in d["workers"]},
+                         {"srv-a", "srv-b"})
+        r = self.client.get("/api/tts/history", headers=headers)
+        self.assertEqual(r.status_code, 200, r.text)
+        d = r.json()
+        self.assertEqual(d["total"], 2)
+        self.assertEqual([x["server_id"] for x in d["rows"]],
+                         ["srv-b", "srv-a"])
+        self.assertEqual(d["rows"][0]["text"], "t-b")
+        r = self.client.get("/api/tts/history?model=cosyvoice3", headers=headers)
+        self.assertEqual(r.json()["total"], 1)
+        self.assertEqual(r.json()["rows"][0]["server_id"], "srv-b")
+        r = self.client.get("/api/tts/audio/old.wav", headers=headers)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.content, b"RIFFOLD")
+        r = self.client.get("/api/tts/synth_job/oldjob", headers=headers)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json().get("status"), "done")
+        # 单节点失败必须标注 unavailable，不静默丢弃
+        def partial(req, timeout=None):
+            if "192.168.0.71" in req.full_url:
+                return _Resp(b'{"error":"down"}', status=503)
+            return fake(req, timeout=timeout)
+        self.opener.response = partial
+        r = self.client.get("/api/tts/voices?apikey=", headers=headers)
+        # /api/tts/voices 是 worker 代理响应；直接测 status 的 unavailable 标记
+        r = self.client.get("/api/tts/status", headers=headers)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual([u["server_id"] for u in r.json()["unavailable"]],
+                         ["srv-b"])
+
+    def test_r2_node_legacy_gate_active_only_and_direct_single_compat(self):
+        import copy as _copy
+        old_role = imagehub.APP_ROLE
+        old_img = _copy.deepcopy(imagehub._IMG_GROUPS)
+        old_tts = _copy.deepcopy(imagehub._TTS_GROUPS)
+        old_asr = _copy.deepcopy(imagehub._ASR_GROUPS)
+        try:
+            imagehub.APP_ROLE = "node"
+            with imagehub._IMG_GROUPS_LOCK:
+                imagehub._IMG_GROUPS.clear()
+                imagehub._IMG_GROUPS["lease-r"] = {
+                    "id": "lease-r", "epoch": 1, "domain": "IMG",
+                    "gpus": [0], "model": "qwen", "group_id": "g-r",
+                    "users": 0, "active": 0, "pending": 0,
+                    "resident": True, "releasing": False, "stopping": False,
+                }
+            self.assertFalse(imagehub._node_legacy_placement_blocked("IMG"))
+            req = _make_request("/api/compare", method="POST")
+            imagehub._img_reject_unhandled_placement(req)
+            self.assertIsNone(imagehub._img_placement_ensure(
+                req, "IMG", "qwen"))
+            with imagehub._IMG_GROUPS_LOCK:
+                imagehub._IMG_GROUPS["lease-r"]["users"] = 1
+            self.assertTrue(imagehub._node_legacy_placement_blocked("IMG"))
+            with self.assertRaises(imagehub.HTTPException) as ei:
+                imagehub._img_reject_unhandled_placement(req)
+            self.assertEqual(ei.exception.status_code, 503)
+            # TTS：驻留/空闲组不阻塞 legacy 控制/批处理，仅活跃引用阻塞
+            with imagehub._TTS_LEASE_CV:
+                imagehub._TTS_GROUPS.clear()
+                imagehub._TTS_GROUPS["lease-t"] = {
+                    "id": "lease-t", "epoch": 1, "gpus": [2],
+                    "model": "qwen3-tts", "group_id": "g-t",
+                    "users": 0, "active": 0, "pending": 0,
+                    "resident": True, "releasing": False, "stopping": False,
+                }
+            self.assertIsNone(imagehub._tts_request_group_context(
+                _make_request("/api/tts/speak", method="POST")))
+            with imagehub._TTS_LEASE_CV:
+                imagehub._TTS_GROUPS["lease-t"]["active"] = 1
+            self.assertTrue(imagehub._node_legacy_placement_blocked("TTS"))
+            # ASR：空闲组不阻塞 preload/历史，活跃阻塞
+            with imagehub._ASR_GROUPS_LOCK:
+                imagehub._ASR_GROUPS.clear()
+                imagehub._ASR_GROUPS["lease-a"] = {
+                    "id": "lease-a", "epoch": 1, "gpus": [3],
+                    "model": "qwen3-asr-1.7b", "group_id": "g-a",
+                    "users": 0, "active": 0, "pending": 0,
+                    "releasing": False, "stopping": False,
+                }
+            self.assertFalse(imagehub._node_legacy_placement_blocked("ASR"))
+            with imagehub._ASR_GROUPS_LOCK:
+                imagehub._ASR_GROUPS["lease-a"]["users"] = 1
+            self.assertTrue(imagehub._node_legacy_placement_blocked("ASR"))
+        finally:
+            imagehub.APP_ROLE = old_role
+            with imagehub._IMG_GROUPS_LOCK:
+                imagehub._IMG_GROUPS.clear()
+                imagehub._IMG_GROUPS.update(old_img)
+            with imagehub._TTS_LEASE_CV:
+                imagehub._TTS_GROUPS.clear()
+                imagehub._TTS_GROUPS.update(old_tts)
+            with imagehub._ASR_GROUPS_LOCK:
+                imagehub._ASR_GROUPS.clear()
+                imagehub._ASR_GROUPS.update(old_asr)
+
+    def test_r3_single_live_owner_forbidden_no_fallback_and_null_admin_only(self):
+        self._multi_server("srv-a")
+        self.opener.response = _Resp(b"RIFF", headers={"Content-Type": "audio/wav"})
+        self._insert_object(server_id="srv-a", domain="TTS", kind="audio",
+                            local_id="legacy-audio.wav",
+                            local_path="/api/tts/audio/legacy-audio.wav",
+                            owner="user:1")
+        self._insert_object(server_id="srv-a", domain="TTS", kind="audio",
+                            local_id="legacy-null.wav",
+                            local_path="/api/tts/audio/legacy-null.wav",
+                            owner=None)
+        h1 = self._session_headers()
+        h2 = self._session_headers({"id": "2", "username": "bob",
+                                    "is_admin": False})
+        h_admin = self._session_headers({"id": "9", "username": "root",
+                                         "is_admin": True})
+        before = len(self.opener.requests)
+        for target, hdr in (
+                ("/api/tts/audio/legacy-audio.wav", h2),
+                ("/api/tts/audio/legacy-null.wav", h1),
+                ("/api/tts/audio/legacy-null.wav", h2)):
+            r = self.client.get(target, headers=hdr)
+            self.assertIn(r.status_code, (403, 404), (target, r.text))
+        self.assertEqual(len(self.opener.requests), before,
+                         "对象存在但无权不得走单活兼容透传")
+        r = self.client.get("/api/tts/audio/legacy-audio.wav", headers=h1)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.content, b"RIFF")
+        r = self.client.get("/api/tts/audio/legacy-null.wav", headers=h_admin)
+        self.assertEqual(r.status_code, 200, r.text)
+        # 完全无对象行的旧本地文件仍可单活兼容
+        before = len(self.opener.requests)
+        r = self.client.get("/api/tts/audio/legacy-unregistered.wav",
+                            headers=h1)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(len(self.opener.requests), before + 1)
+
+    def test_r3_node_direct_endpoints_min_auth_and_owner(self):
+        old_role = imagehub.APP_ROLE
+        old_voices_dir = imagehub.TTS_VOICES_DIR
+        tmpv = tempfile.mkdtemp(prefix="fixr2-voices-")
+        try:
+            imagehub.APP_ROLE = "node"
+            imagehub.TTS_VOICES_DIR = tmpv
+            conn = imagehub.db()
+            try:
+                now = time.time()
+                conn.execute(
+                    "INSERT INTO tts_audio(id,created,variant,text,language,"
+                    "speaker,instruct,file,duration,elapsed,size,status,model,"
+                    "grp,voice,owner) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    ("own-row", now, "custom", "hi", "Chinese", "V", "",
+                     "own.wav", 0.1, 0.1, 4, "ok", "qwen3-tts", None, "", "user:1"))
+                conn.execute(
+                    "INSERT INTO tts_audio(id,created,variant,text,language,"
+                    "speaker,instruct,file,duration,elapsed,size,status,model,"
+                    "grp,voice,owner) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    ("old-row", now, "custom", "hi", "Chinese", "V", "",
+                     "old.wav", 0.1, 0.1, 4, "ok", "qwen3-tts", None, "", None))
+                conn.execute(
+                    "INSERT INTO jobs(id,prompt,models,created,results,status,"
+                    "owner) VALUES(?,?,?,?,?,?,?)",
+                    ("job-own", "p", '["qwen"]', now, "[]", "done", "user:1"))
+                conn.execute(
+                    "INSERT INTO jobs(id,prompt,models,created,results,status,"
+                    "owner) VALUES(?,?,?,?,?,?,?)",
+                    ("job-old", "p", '["qwen"]', now, "[]", "done", None))
+                conn.commit()
+            finally:
+                conn.close()
+            open(os.path.join(imagehub.TTS_OUT_DIR, "own.wav"), "wb").write(b"RIFF")
+            open(os.path.join(imagehub.TTS_OUT_DIR, "old.wav"), "wb").write(b"RIFF")
+            open(os.path.join(tmpv, "v_12345678.wav"), "wb").write(b"RIFF")
+            with open(os.path.join(tmpv, "v_12345678.json"), "w",
+                      encoding="utf-8") as f:
+                json.dump({"id": "v_12345678", "owner": "user:1"}, f)
+            open(os.path.join(tmpv, "v_87654321.wav"), "wb").write(b"RIFF")
+            with open(os.path.join(tmpv, "v_87654321.json"), "w",
+                      encoding="utf-8") as f:
+                json.dump({"id": "v_87654321"}, f)
+
+            def nreq(path, method="GET", user=None):
+                r = _make_request(path, method=method)
+                if user:
+                    r.scope["forwarded_user"] = user
+                return r
+            u1 = {"id": "1", "username": "alice", "is_admin": False}
+            u2 = {"id": "2", "username": "bob", "is_admin": False}
+            adm = {"id": "9", "username": "root", "is_admin": True}
+            self.assertEqual(imagehub.v1_job("job-own", nreq("/v1/jobs/x", user=u1))["id"], "job-own")
+            with self.assertRaises(imagehub.HTTPException) as ei:
+                imagehub.v1_job("job-own", nreq("/v1/jobs/x", user=u2))
+            self.assertIn(ei.exception.status_code, (403, 404))
+            with self.assertRaises(imagehub.HTTPException):
+                imagehub.v1_job("job-old", nreq("/v1/jobs/x", user=u1))
+            self.assertEqual(imagehub.v1_job("job-old", nreq("/v1/jobs/x", user=adm))["id"], "job-old")
+            d1 = imagehub.api_tts_history(nreq("/api/tts/history", user=u1))
+            self.assertEqual([r["id"] for r in d1["rows"]], ["own-row"])
+            d2 = imagehub.api_tts_history(nreq("/api/tts/history", user=u2))
+            self.assertEqual(d2["rows"], [])
+            da = imagehub.api_tts_history(nreq("/api/tts/history", user=adm))
+            self.assertEqual({r["id"] for r in da["rows"]}, {"own-row", "old-row"})
+            with self.assertRaises(imagehub.HTTPException) as ei:
+                imagehub.api_tts_audio("own.wav", nreq("/x", user=u2))
+            self.assertEqual(ei.exception.status_code, 404)
+            self.assertEqual(imagehub.api_tts_audio("own.wav", nreq("/x", user=u1)).status_code, 200)
+            with self.assertRaises(imagehub.HTTPException) as ei:
+                imagehub.api_tts_history_delete("own-row", nreq("/x", user=u2))
+            self.assertEqual(ei.exception.status_code, 404)
+            with self.assertRaises(imagehub.HTTPException):
+                imagehub.api_tts_clone_voice_delete("v_12345678", nreq("/x", user=u2))
+            with self.assertRaises(imagehub.HTTPException):
+                imagehub.api_tts_clone_voice_delete("v_87654321", nreq("/x", user=u1))
+            self.assertEqual(imagehub.api_tts_clone_voice_delete(
+                "v_12345678", nreq("/x", user=u1)).get("ok"), True)
+            self.assertEqual(imagehub.api_tts_clone_voice_delete(
+                "v_87654321", nreq("/x", user=adm)).get("ok"), True)
+        finally:
+            imagehub.APP_ROLE = old_role
+            imagehub.TTS_VOICES_DIR = old_voices_dir
+
+    def test_r4_old_voice_id_single_multi_backfill_ambiguous(self):
+        # 单活旧未注册 voice_id：中心放置成功
+        self._multi_server("srv-a")
+        h = self._session_headers()
+        r = self.client.post("/api/tts/gw/api/speak",
+                             json={"model": "qwen3-tts", "text": "hi",
+                                   "voice_id": "v_legacy1234"}, headers=h)
+        self.assertEqual(r.status_code, 200, r.text)
+        rh = {k.lower(): v for k, v in self.opener.requests[-1].header_items()}
+        self.assertIn("x-aster-placement-id", rh)
+        # 多活：探测到唯一归属 srv-b 并回填
+        self._multi_server("srv-b")
+        self.opener.response = self._fake_tts_multi
+        before = len(self.opener.requests)
+        r = self.client.post("/api/tts/gw/api/speak",
+                             json={"model": "qwen3-tts", "text": "hi",
+                                   "voice_id": "v_legacy5678"}, headers=h)
+        self.assertEqual(r.status_code, 200, r.text)
+        new = self.opener.requests[before:]
+        final = [q for q in new
+                 if "/api/tts/gw/api/speak" in q.full_url]
+        self.assertEqual(len(final), 1)
+        self.assertIn("192.168.0.71", final[0].full_url)
+        rh = {k.lower(): v for k, v in final[0].header_items()}
+        self.assertIn("x-aster-placement-id", rh)
+        obj = self._insert_object  # noqa
+        conn = imagehub.db(readonly=True)
+        try:
+            row = conn.execute(
+                "SELECT server_id FROM cluster_objects WHERE domain='TTS' "
+                "AND kind='voice' AND local_id='v_legacy5678'").fetchone()
+        finally:
+            conn.close()
+        self.assertEqual(row[0], "srv-b")
+        # 多节点无法判定（两边都无）明确错误且不触达最终 speak
+        imagehub._ensure_schema()
+        conn = imagehub.db(); conn.execute(
+            "DELETE FROM cluster_objects WHERE local_id='v_legacy5678'")
+        conn.commit(); conn.close()
+        self.opener.response = lambda req, timeout=None: _Resp(
+            b'{"voices":[]}') if "/api/tts/clone_voices" in req.full_url else _Resp()
+        before = len(self.opener.requests)
+        r = self.client.post("/api/tts/gw/api/speak",
+                             json={"model": "qwen3-tts", "text": "hi",
+                                   "voice_id": "v_legacy5678"}, headers=h)
+        self.assertIn(r.status_code, (404, 409), r.text)
+        self.assertFalse(any("/api/tts/gw/api/speak" in q.full_url
+                             for q in self.opener.requests[before:]))
+        # /api/tts/speak 同样支持旧 voice_id
+        self.opener.response = self._fake_tts_multi
+        r = self.client.post("/api/tts/speak",
+                             json={"text": "hi", "speaker": "Vivian",
+                                   "voice_id": "v_legacy5678"}, headers=h)
+        self.assertEqual(r.status_code, 200, r.text)
+        # 新克隆/设计/LoRA 对象注册 helper（kind=voice）
+        captured = []
+        import app as _app
+        old_role = _app.APP_ROLE
+        try:
+            _app.APP_ROLE = "node"
+            with mock.patch.object(_app, "_node_objects_register",
+                                   side_effect=lambda ctx, objs: captured.append(
+                                       (ctx.get("placement_id"), objs)) or {}):
+                _app._tts_register_voice_object(
+                    {"placement_id": "plc_v"}, "v_new123456",
+                    "/api/tts/clone_voices/v_new123456/audio")
+            self.assertEqual(captured[0][0], "plc_v")
+            self.assertEqual(captured[0][1][0]["kind"], "voice")
+            self.assertEqual(captured[0][1][0]["local_id"], "v_new123456")
+        finally:
+            _app.APP_ROLE = old_role
+
+    def test_ir1_exclude_all_candidates_fast_503(self):
+        self._multi_server("srv-a")
+        self._multi_server("srv-b")
+        h = self._session_headers()
+        calls = []
+
+        def fake(req, timeout=None):
+            calls.append(req)
+            t = _trusted_from_request(req)
+            return _Resp(json.dumps({
+                "error": "not_admitted", "executed": False,
+                "placement_id": t["x-aster-placement-id"]}).encode(),
+                status=400)
+        self.opener.response = fake
+        with mock.patch.object(imagehub, "_queue_timeout", return_value=600.0):
+            t0 = time.monotonic()
+            r = self.client.post(
+                "/v1/images/generations",
+                json={"prompt": "x", "model": "qwen"},
+                headers={**h, "Content-Type": "application/json"})
+            elapsed = time.monotonic() - t0
+        self.assertEqual(r.status_code, 503, r.text)
+        self.assertEqual(r.json().get("reason"), "no_candidate")
+        self.assertLess(elapsed, 1.0)
+        self.assertEqual(len(calls), 2)
+        mgr = imagehub._get_placement_manager()
+        placements = list(mgr._placements.values())
+        self.assertEqual(len(placements), 2)
+        self.assertTrue(all(p["state"] == "CENTER_PLACEMENT_ABORTED"
+                            for p in placements))
+
+    def test_ir2_domain_owned_failure_releases_occupancy_immediately(self):
+        self._multi_server("srv-a")
+        h = self._session_headers()
+        calls = []
+
+        def fake(req, timeout=None):
+            calls.append(req)
+            t = _trusted_from_request(req)
+            payload = {
+                "placement_id": t["x-aster-placement-id"],
+                "request_id": t["x-aster-request-id"],
+                "attempt_id": t["x-aster-attempt-id"],
+                "domain": "IMG", "model": t["x-aster-model"],
+                "group_id": t["x-aster-group-id"],
+                "gpus": json.loads(t["x-aster-gpus"]),
+                "workers": int(t["x-aster-workers"]),
+                "mem_budget_mb": int(t["x-aster-mem-budget-mb"]),
+            }
+            imagehub._get_placement_manager().adopt(payload, server_id="srv-a")
+            if len(calls) == 1:
+                return _Resp(b'{"error":"bad input"}', status=400)
+            return _Resp(b'{"ok":true}')
+        self.opener.response = fake
+        r = self.client.post(
+            "/v1/images/generations", json={"prompt": "x", "model": "qwen"},
+            headers={**h, "Content-Type": "application/json"})
+        self.assertEqual(r.status_code, 400, r.text)
+        mgr = imagehub._get_placement_manager()
+        self.assertEqual(mgr.group_occupancy(), {})
+        self.assertEqual(list(mgr._placements.values())[0]["state"],
+                         "CENTER_PLACEMENT_FINISHED")
+        with mock.patch.object(imagehub, "_queue_timeout", return_value=600.0):
+            t0 = time.monotonic()
+            r = self.client.post(
+                "/v1/images/generations",
+                json={"prompt": "x", "model": "qwen"},
+                headers={**h, "Content-Type": "application/json"})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertLess(time.monotonic() - t0, 1.0)
+
+    def test_ir3_live_excludes_drain_empty_models_no_capability(self):
+        self._multi_server("srv-a")
+        srv_b = self._multi_server("srv-b")
+        srv_b["drain"] = True
+        empty = self._server(
+            "srv-empty", "192.168.0.73", "tok-empty", gpus=(0, 1),
+            domains={"TTS": {"enabled": True, "models": {}},
+                     "ASR": {"enabled": True, "models": {}}})
+        imagehub._settings["servers"].append(empty)
+        self._agent("srv-empty")
+        live_tts = imagehub._forward_live_domain_servers("TTS")
+        self.assertEqual([s for s, _ in live_tts], ["srv-a"])
+        live_asr = imagehub._forward_live_domain_servers("ASR")
+        self.assertEqual([s for s, _ in live_asr], ["srv-a"])
+        h = self._session_headers()
+        before = len(self.opener.requests)
+        r = self.client.get("/api/tts/status", headers=h)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(len(self.opener.requests), before + 1)
+        before = len(self.opener.requests)
+        r = self.client.post("/api/asr/preload",
+                             json={"model": "qwen3-asr-1.7b"}, headers=h)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(len(self.opener.requests), before + 1)
+
+    def test_ir4_non_ascii_multipart_filename_accepted(self):
+        self._ocr_server()
+        h = self._session_headers()
+        # 原始 UTF-8 中文 filename
+        body = _mp_form("a", [("model", "mineru")],
+                        [("file", "中文录音.wav", b"ZZZ", "audio/wav")])
+        r = self.client.post(
+            "/ocr/mineru/file_parse", content=body,
+            headers={**h, "Content-Type": "multipart/form-data; boundary=a"})
+        self.assertEqual(r.status_code, 200, r.text)
+        # RFC5987 filename*
+        body2 = (b"--a\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n"
+                 b"mineru\r\n--a\r\nContent-Disposition: form-data; "
+                 b"name=\"file\"; filename*=UTF-8''%E4%B8%AD%E6%96%87.wav\r\n"
+                 b"Content-Type: audio/wav\r\n\r\nZZZ\r\n--a--\r\n")
+        r = self.client.post(
+            "/ocr/mineru/file_parse", content=body2,
+            headers={**h, "Content-Type": "multipart/form-data; boundary=a"})
+        self.assertEqual(r.status_code, 200, r.text)
+        # 重复 filename 仍 fail-closed
+        body3 = (b"--a\r\nContent-Disposition: form-data; name=\"model\"; "
+                 b"filename=\"a.wav\"; filename=\"b.wav\"\r\n\r\nmineru\r\n"
+                 b"--a--\r\n")
+        r = self.client.post(
+            "/ocr/mineru/file_parse", content=body3,
+            headers={**h, "Content-Type": "multipart/form-data; boundary=a"})
+        self.assertEqual(r.status_code, 400, r.text)
+
+    def test_minor_percent_semicolon_admin_token_and_clear_size(self):
+        self._multi_server("srv-a")
+        self.assertEqual(
+            imagehub._forward_validate_query_subpath(
+                {"local_path": "/asset"}, "100%.png"), "100%.png")
+        with self.assertRaises(imagehub._ForwardRouteError):
+            imagehub._forward_validate_query_subpath(
+                {"local_path": "/asset"}, "%2e%2e/x")
+        q = imagehub._forward_rewrite_query_param(
+            "object_id=x;path=a%2fb.png&z=1", "path", "a/b.png")
+        self.assertIn(";", q)
+        self.assertIn("path=a%2Fb.png", q)
+        # 管理令牌透传到 fanout/直接回源
+        req = _make_request("/api/tts/history", headers={"x-admin-token": "adm"})
+        self.opener.response = _Resp(b'{"ok":true}')
+        imagehub._forward_direct_http_sync(
+            req, "srv-a", "GET", "/api/tts/history", "", None, 1.0)
+        rh = {k.lower(): v for k, v in self.opener.requests[-1].header_items()}
+        self.assertEqual(rh.get("x-admin-token"), "adm")
+        # data_clear 先检查 size，不读大 body
+        class _Spool:
+            size = 2 * 1024 * 1024
+            def read_all(self):
+                raise AssertionError("must not read oversized body")
+        import asyncio as _aio
+        with self.assertRaises(imagehub._ForwardRouteError) as ei:
+            _aio.run(imagehub._forward_build_data_clear_response(
+                _make_request("/api/tts/history/clear", method="POST"),
+                "/api/tts/history/clear", {"domain": "TTS"},
+                _Spool(), "user:1", False))
+        self.assertEqual(ei.exception.status_code, 400)

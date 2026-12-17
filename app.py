@@ -1490,6 +1490,7 @@ _FORWARD_DOMAIN_RULES = (
     ("/video/", "VID"),
     ("/api/design/", "IMG"),
     ("/v1/design/", "IMG"),
+    ("/v1/jobs/", "IMG"),
     ("/v1/images/", "IMG"),
     ("/api/compare", "IMG"),
     ("/api/edit", "IMG"),
@@ -2867,25 +2868,27 @@ def _forward_strict_ct_params(ct):
 
 
 def _forward_parse_part_headers(headers):
-    """严格解析 multipart part 头，拒绝折叠/重复/非规范参数/RFC5987 name*。"""
-    try:
-        text = headers.decode("ascii")
-    except Exception:
+    """严格解析 multipart part 头（字节级 latin-1 语义）：拒绝折叠/重复/
+    非规范参数/name*，但允许合法非 ASCII filename（原始 UTF-8 字节）与
+    RFC5987 filename*，不因中文文件名拒绝上传（I-R4）。"""
+    if not isinstance(headers, (bytes, bytearray)) or not headers:
         raise _ForwardBodyScanError("multipart_header")
-    if not text:
-        raise _ForwardBodyScanError("multipart_header")
-    lines = text.split("\r\n")
+    raw = bytes(headers)
+    token_re = re.compile(r"^[A-Za-z0-9!#$%&'*+.^_`|~-]+$")
     seen = set()
     cd_value = None
-    token_re = re.compile(r"^[A-Za-z0-9!#$%&'*+.^_`|~-]+$")
-    for line in lines:
-        if not line or line[0] in (" ", "\t"):
+    for line in raw.split(b"\r\n"):
+        if not line or line[:1] in (b" ", b"\t"):
             raise _ForwardBodyScanError("multipart_header")
-        if any(ord(c) < 32 or ord(c) == 127 for c in line):
+        if any(b < 0x20 or b == 0x7f for b in line):
             raise _ForwardBodyScanError("multipart_header")
-        if ":" not in line:
+        if b":" not in line:
             raise _ForwardBodyScanError("multipart_header")
-        name, val = line.split(":", 1)
+        name_b, val_b = line.split(b":", 1)
+        try:
+            name = name_b.decode("ascii")
+        except Exception:
+            raise _ForwardBodyScanError("multipart_header")
         if not token_re.fullmatch(name):
             raise _ForwardBodyScanError("multipart_header")
         lname = name.lower()
@@ -2893,10 +2896,9 @@ def _forward_parse_part_headers(headers):
             raise _ForwardBodyScanError("multipart_header")
         seen.add(lname)
         if lname == "content-disposition":
-            cd_value = val.strip()
+            cd_value = val_b.strip().decode("latin-1")
     if cd_value is None:
         raise _ForwardBodyScanError("multipart_header")
-    # 拆分 disposition 与参数（严格引号、拒绝转义/非规范）
     parts = []
     cur = []
     quoted = False
@@ -2915,39 +2917,53 @@ def _forward_parse_part_headers(headers):
     if not parts or parts[0].strip().lower() != "form-data":
         raise _ForwardBodyScanError("multipart_header")
     name_val = None
-    for raw in parts[1:]:
-        if not raw or "=" not in raw:
+    file_params = set()
+    for raw_part in parts[1:]:
+        if not raw_part or "=" not in raw_part:
             raise _ForwardBodyScanError("multipart_header")
-        k, v = raw.split("=", 1)
+        k, v = raw_part.split("=", 1)
         k = k.strip()
         v = v.strip()
         if not token_re.fullmatch(k):
             raise _ForwardBodyScanError("multipart_header")
         lk = k.lower()
-        if lk.endswith("*"):
-            # RFC5987 name*/filename* 与下游解析可能存在差分：fail-closed
+        if lk.endswith("*") and lk != "filename*":
+            # RFC5987 name* 等与下游解析可能存在差分：fail-closed
+            raise _ForwardBodyScanError("multipart_header")
+        if lk not in ("name", "filename", "filename*"):
+            raise _ForwardBodyScanError("multipart_header")
+        if len(v) >= 2 and v.startswith('"') and v.endswith('"'):
+            inner = v[1:-1]
+            if '"' in inner or "\\" in inner:
+                raise _ForwardBodyScanError("multipart_header")
+            v = inner
+        elif v.startswith('"') or v.endswith('"') or any(
+                c in v for c in ' \t"\\'):
+            raise _ForwardBodyScanError("multipart_header")
+        if any(ord(c) < 32 or ord(c) == 127 for c in v):
             raise _ForwardBodyScanError("multipart_header")
         if lk == "name":
             if name_val is not None:
                 raise _ForwardBodyScanError("multipart_header")
-            if len(v) >= 2 and v.startswith('"') and v.endswith('"'):
-                inner = v[1:-1]
-                if '"' in inner or "\\" in inner:
-                    raise _ForwardBodyScanError("multipart_header")
-                v = inner
-            elif v.startswith('"') or v.endswith('"') or (
-                    any(c in v for c in ' \t"\\')):
-                raise _ForwardBodyScanError("multipart_header")
-            if not v or any(ord(c) < 32 or ord(c) == 127 for c in v):
+            if not v:
                 raise _ForwardBodyScanError("multipart_header")
             name_val = v
-        elif lk not in ("filename",):
-            # 其它非标准参数（含重复 name 检测依赖 name_val；filename 允许）
-            raise _ForwardBodyScanError("multipart_header")
+        else:
+            if lk in file_params:
+                raise _ForwardBodyScanError("multipart_header")
+            file_params.add(lk)
+            if len(v) > 1024:
+                raise _ForwardBodyScanError("multipart_header")
+            if lk == "filename*":
+                if not re.fullmatch(
+                        r"[A-Za-z0-9!#$&+^_`{}~-]+'[A-Za-z0-9-]*'[^\x00-\x1f\x7f;]*",
+                        v):
+                    raise _ForwardBodyScanError("multipart_header")
+                if re.search(r"%(?![0-9A-Fa-f]{2})", v):
+                    raise _ForwardBodyScanError("multipart_header")
     if name_val is None:
         raise _ForwardBodyScanError("multipart_header")
     return name_val
-
 
 def _forward_multipart_scan(spool, ct, stop, max_bytes):
     boundary = _forward_strict_ct_params(ct)
@@ -3137,11 +3153,145 @@ def _forward_combine_locator_fields(request, body_scan):
     return fields
 
 
-def _forward_resolve_input_servers(fields, *, owner, is_admin):
+def _forward_voice_object_rows(value):
+    """查询任意 owner 下该 voice_id 的中心对象行（最多 2 行）。"""
+    def fn(conn):
+        return conn.execute(
+            "SELECT object_id,server_id,domain,kind,local_id,owner "
+            "FROM cluster_objects WHERE domain='TTS' AND kind='voice' "
+            "AND local_id=? LIMIT 2", (value,)).fetchall()
+    try:
+        return list(_cluster_objects_call(fn, write=False) or [])
+    except Exception:
+        return []
+
+
+def _forward_voice_backfill(server_id, value, owner):
+    """旧未注册 voice_id 探测到唯一归属后回填中心对象（失败不阻断主流程）。"""
+    try:
+        if not owner or not placement_runtime._valid_owner(owner):
+            return
+        _cluster_objects_call(
+            lambda conn: cluster_objects.register_objects(
+                conn, server_id=server_id, domain="TTS", owner=owner,
+                objects=[{
+                    "kind": "voice", "local_id": str(value),
+                    "local_path": f"/api/tts/clone_voices/{value}/audio",
+                    "status": "done",
+                }], now=time.time(), pg=_pg_enabled()),
+            write=True)
+    except Exception:
+        logger.debug("旧 voice_id 回填失败: %s", value, exc_info=True)
+
+
+def _forward_probe_node_has_voice(request, sid, value, timeout=3.0):
+    """只读探测节点本地克隆音色/网关 LoRA 等是否归属 value。"""
+    if request is None:
+        return False
+    paths = (
+        "/api/tts/clone_voices",
+        "/api/tts/voice_library",
+        "/api/tts/gw/api/lora",
+        "/api/tts/gw/api/voices",
+    )
+    for path in paths:
+        try:
+            status, _hdrs, body = _forward_direct_http_sync(
+                request, sid, "GET", path, "", None, timeout)
+        except Exception:
+            continue
+        if status != 200 or not body:
+            continue
+        try:
+            d = json.loads(body.decode("utf-8") or "{}")
+        except Exception:
+            continue
+        if _forward_json_contains_id(d, value):
+            return True
+    return False
+
+
+def _forward_json_contains_id(d, value):
+    """在只读列表/字典响应中确认目标 id 是否出现（仅精确比较 id 类字段）。"""
+    target = str(value)
+    stack = [d]
+    seen_nodes = 0
+    while stack and seen_nodes < 5000:
+        cur = stack.pop()
+        seen_nodes += 1
+        if isinstance(cur, dict):
+            for k, v in cur.items():
+                if k in ("id", "voice_id", "adapter_id") and isinstance(v, str):
+                    if v == target:
+                        return True
+                if isinstance(v, (dict, list)):
+                    stack.append(v)
+        elif isinstance(cur, list):
+            for item in cur:
+                if isinstance(item, (dict, list)):
+                    stack.append(item)
+                elif isinstance(item, str) and item == target:
+                    return True
+    return False
+
+
+def _forward_voice_resolve_servers(value, *, owner, is_admin, request=None,
+                                   domain="TTS"):
+    """旧未注册 voice_id（非 obj_）兼容解析：
+    - 存在对象行但当前身份不可见 -> 403（不得探测/透传）；
+    - 无任何对象行 -> 按 live 节点只读列表探测归属；唯一命中/单活节点可用并回填，
+      多节点无法唯一判定则明确错误，不伪造归属。"""
+    # 先按标准对象解析（已注册且可见直接返回）
+    try:
+        servers = _cluster_objects_call(
+            lambda conn: cluster_objects.resolve_input_servers(
+                conn, {"voice_id": value}, viewer_owner=owner,
+                is_admin=is_admin),
+            write=False)
+    except HTTPException as exc:
+        raise _ForwardRouteError(
+            exc.status_code, str(exc.detail or "输入对象不存在或无权访问"),
+            reason="input_location")
+    if servers:
+        return servers
+    rows = _forward_voice_object_rows(value)
+    if rows:
+        raise _ForwardRouteError(
+            403, "输入对象存在但无权访问", reason="input_location")
+    nodes = _forward_live_domain_servers(domain)
+    if not nodes:
+        raise _ForwardRouteError(
+            404, "输入对象不存在或无权访问", reason="input_location")
+    if len(nodes) == 1:
+        sid = nodes[0][0]
+        _forward_voice_backfill(sid, value, owner)
+        return {sid}
+    hits = []
+    for sid, _srv in nodes:
+        if _forward_probe_node_has_voice(request, sid, value):
+            hits.append(sid)
+    if len(hits) == 1:
+        _forward_voice_backfill(hits[0], value, owner)
+        return {hits[0]}
+    if len(hits) > 1:
+        raise _ForwardRouteError(
+            409, "旧 voice_id 归属不唯一，请先注册全局对象",
+            reason="input_location")
+    raise _ForwardRouteError(
+        404, "输入对象不存在或无法确定归属节点", reason="input_location")
+
+
+def _forward_resolve_input_servers(fields, *, owner, is_admin, request=None,
+                                   domain="TTS"):
     if not fields:
         return None
     singles = {}
     for key, value in fields.items():
+        if key == "voice_id" and not str(value).startswith("obj_"):
+            singles[key] = _forward_voice_resolve_servers(
+                value, owner=owner, is_admin=is_admin, request=request,
+                domain=domain)
+            continue
         try:
             servers = _cluster_objects_call(
                 lambda conn, k=key, v=value: cluster_objects.resolve_input_servers(
@@ -3194,6 +3344,20 @@ _FORWARD_PLACEMENT_ROUTES = {
     ("POST", "/v1/audio/speech"): "TTS",
     ("POST", "/api/tts/adapter_speak"): "TTS",
     ("POST", "/api/tts/clone"): "TTS",
+    # R1：所有既有 TTS 生成/控制/注册入口统一走中心 placement + 受信头，
+    # 节点侧全部 adopt 并持有组引用到任务结束；多活 TTS 不再 503/直连单节点。
+    ("POST", "/api/tts/batch"): "TTS",
+    ("POST", "/api/tts/voices/clone"): "TTS",
+    ("POST", "/api/tts/voices/design"): "TTS",
+    ("POST", "/api/tts/load"): "TTS",
+    ("POST", "/api/tts/unload"): "TTS",
+    ("POST", "/api/tts/preload"): "TTS",
+    ("POST", "/api/tts/adapter/load"): "TTS",
+    ("POST", "/api/tts/adapter/unload"): "TTS",
+    ("POST", "/api/tts/synth_group"): "TTS",
+    ("POST", "/api/tts/design_job"): "TTS",
+    ("POST", "/api/tts/synth_job"): "TTS",
+    ("POST", "/api/tts/clone_job"): "TTS",
     ("POST", "/api/tts/gw/api/speak"): "TTS",
     ("POST", "/api/tts/gw/api/load"): "TTS",
     ("POST", "/v1/audio/transcriptions"): "ASR",
@@ -3216,18 +3380,6 @@ _FORWARD_DIRECT_SINGLE_ROUTES = {
     ("POST", "/api/compare"): "IMG",
     ("POST", "/v1/design/async"): "IMG",
     ("POST", "/v1/design/preprocess"): "IMG",
-    ("POST", "/api/tts/batch"): "TTS",
-    ("POST", "/api/tts/voices/clone"): "TTS",
-    ("POST", "/api/tts/voices/design"): "TTS",
-    ("POST", "/api/tts/load"): "TTS",
-    ("POST", "/api/tts/unload"): "TTS",
-    ("POST", "/api/tts/preload"): "TTS",
-    ("POST", "/api/tts/adapter/load"): "TTS",
-    ("POST", "/api/tts/adapter/unload"): "TTS",
-    ("POST", "/api/tts/synth_group"): "TTS",
-    ("POST", "/api/tts/synth_job"): "TTS",
-    ("POST", "/api/tts/design_job"): "TTS",
-    ("POST", "/api/tts/clone_job"): "TTS",
     ("POST", "/api/asr/preload"): "ASR",
 }
 # 带明确标识的数据/结果端点：按全局/旧本地对象注册表确定原节点 server_id；
@@ -3299,12 +3451,20 @@ def _forward_route_classify(method, path):
     if path.startswith("/api/tts/gw/"):
         if key[0] == "GET":
             return {"mode": "state", "domain": "TTS"}
-        return {"mode": "direct_single", "domain": "TTS"}
+        # 非 GET 网关路径统一 placement（节点侧按白名单校验并转发组头）
+        return {"mode": "placement", "domain": "TTS"}
     for rx, spec in _FORWARD_DATA_ROUTES:
         if key[0] not in spec["methods"]:
             continue
         m = rx.match(path)
         if m:
+            sub = m.groupdict().get("sub")
+            if path.startswith("/api/video/jobs/"):
+                if sub == "/cancel":
+                    if key[0] != "POST":
+                        continue
+                elif key[0] != "GET":
+                    continue
             out = dict(spec)
             out["mode"] = "data_origin"
             out["params"] = {k: v for k, v in m.groupdict().items() if v}
@@ -3334,26 +3494,120 @@ def _forward_validate_domain_model(domain, model):
 
 def _forward_live_domain_servers(domain, *, require_capability=False,
                                  now=None):
-    """返回启用该域、Agent 在线且配置了 Agent 令牌的服务器列表（配置顺序）。"""
+    """返回真正可服务的同域节点：未禁用、非 drain、域启用、Agent/token 就绪、
+    有有效模型配置且具备新鲜完整能力心跳（I-R3）。配置顺序返回。"""
     dom = str(domain or "").upper()
     if now is None:
         now = time.time()
+    capable = _forward_capable_model_servers(dom, now=now)
     out = []
     for sid, server in _cluster_server_entries():
         if not isinstance(server, dict):
             continue
         if server.get("enabled", True) is not True:
             continue
+        if server.get("drain", False) is not False:
+            continue
         if not _cluster_domain_cfg_enabled(server, dom):
+            continue
+        if sid not in capable:
             continue
         online, token_ok = _cluster_candidate_agent_ready(sid, server)
         if not online or not token_ok:
             continue
         out.append((sid, server))
-    if require_capability:
-        capable = _forward_capable_model_servers(dom, now=now)
-        out = [(sid, s) for sid, s in out if sid in capable]
     return out
+
+
+def _forward_capable_groups(domain, model, *, input_servers=None,
+                            now=None):
+    """返回 (server_id, group_id) 能力集合（忽略剩余容量/等待，仅看配置、
+    心跳能力与租约形状），用于排除候选后的快速失败判定（I-R1）。"""
+    dom = str(domain or "").upper()
+    if now is None:
+        now = time.time()
+    allowed = placement.input_server_set(input_servers)
+    groups_out = set()
+    leases = _cluster_candidate_leases_snapshot()
+    for sid, server in _cluster_server_entries():
+        if not isinstance(server, dict):
+            continue
+        if server.get("enabled", True) is not True or server.get("drain", False) is not False:
+            continue
+        if allowed is not None and sid not in allowed:
+            continue
+        if not _cluster_domain_cfg_enabled(server, dom):
+            continue
+        online, token_ok = _cluster_candidate_agent_ready(sid, server)
+        if not online or not token_ok:
+            continue
+        sid_leases = [l for l in leases
+                      if l["server_id"] == sid and l["domain"] == dom]
+        if any(l["state"] in ("unknown", "draining", "expired")
+               for l in sid_leases):
+            continue
+        with _cluster_cv:
+            st = _cluster_status.get((sid, dom))
+            if not isinstance(st, dict):
+                continue
+            updated = st.get("updated")
+            raw_models = copy.deepcopy(st.get("models"))
+        if not isinstance(raw_models, list) or not raw_models:
+            continue
+        try:
+            eff_models = {row["model"]: row
+                          for row in placement.effective_models(server, dom)}
+        except Exception:
+            eff_models = {}
+        eff_row = eff_models.get(model)
+        if not isinstance(eff_row, dict) or eff_row.get("enabled") is not True:
+            continue
+        try:
+            mgroups = placement.group_candidates(server, dom, model, None)
+        except Exception:
+            mgroups = []
+        by_gid = {g["group_id"]: g for g in mgroups
+                  if isinstance(g, dict) and isinstance(g.get("group_id"), str)}
+        if not by_gid:
+            continue
+        for entry in raw_models:
+            hb = placement.selectable_model_heartbeat(entry, updated, now)
+            if hb is None or hb["model"] != model:
+                continue
+            gid = hb["group_id"]
+            group = by_gid.get(gid)
+            if group is None:
+                continue
+            try:
+                group_gpus = {int(g) for g in (group.get("gpus") or [])}
+                group_workers = int(group.get("workers") or 0)
+                group_capacity = int(group.get("capacity") or 0)
+                group_mem = int(group.get("mem") or 0)
+            except (TypeError, ValueError):
+                continue
+            if not group_gpus or group_workers <= 0 or group_capacity <= 0:
+                continue
+            actual = set(hb["actual_gpus"])
+            if actual and actual != group_gpus:
+                continue
+            if hb["loaded"] and actual != group_gpus:
+                continue
+            ew = min(group_capacity, hb["workers"])
+            if ew <= 0:
+                continue
+            active_leases = [l for l in sid_leases
+                             if l["group_id"] == gid
+                             and l["state"] == "active"]
+            if len(active_leases) > 1:
+                continue
+            if active_leases:
+                al = active_leases[0]
+                if (set(al["gpus"]) != group_gpus
+                        or int(al["workers"]) != group_workers
+                        or int(al["mem_budget_mb"]) != group_mem):
+                    continue
+            groups_out.add((sid, gid))
+    return groups_out
 
 
 def _forward_capable_model_servers(domain, *, now=None):
@@ -3656,16 +3910,34 @@ async def _forward_place_for_route(domain, model, owner, input_servers,
     rid = request_id or _forward_make_request_ids(owner)[0]
     aid = attempt_id or _forward_make_request_ids(owner)[1]
     capable = _forward_capable_models(dom, input_servers)
+    excluded = set()
+    for pair in (exclude or ()):
+        try:
+            excluded.add((str(pair[0]), str(pair[1])))
+        except Exception:
+            continue
+    def _has_remaining(m):
+        groups = _forward_capable_groups(dom, m, input_servers=input_servers)
+        if not groups:
+            return False
+        return any(pair not in excluded for pair in groups)
     if model:
         _forward_validate_domain_model(dom, model)
         chosen = model
     else:
         chosen = _DOMAIN_DEFAULT_MODEL.get(dom, "")
-        if chosen not in capable and capable:
-            chosen = sorted(capable)[0]
-    if not chosen or chosen not in capable:
+        if (chosen not in capable or not _has_remaining(chosen)) and capable:
+            candidates = [m for m in sorted(capable) if _has_remaining(m)]
+            if candidates:
+                chosen = (chosen if chosen in candidates else candidates[0])
+            elif chosen in capable:
+                # 全部候选被排除 -> 快速失败，不再进入 600s 等待
+                raise _ForwardRouteError(
+                    503, f"域 {dom} 可用放置候选已全部排除或暂无剩余候选",
+                    reason="no_candidate")
+    if not chosen or chosen not in capable or not _has_remaining(chosen):
         raise _ForwardRouteError(
-            503, f"域 {dom} 无可用放置候选（模型/心跳/能力未就绪）",
+            503, f"域 {dom} 无可用放置候选（模型/心跳/能力未就绪或候选已排除）",
             reason="no_candidate")
     try:
         return await _cluster_place(
@@ -3727,6 +3999,22 @@ def _forward_state_server(domain, *, require_capability=False):
         raise _ForwardRouteError(
             503, f"域 {domain} 无可用节点/能力心跳",
             reason="no_candidate")
+    if len(nodes) == 1:
+        return nodes[0][0]
+    # 多节点状态读不再盲取配置顺序第一个：按候选负载/容量确定选择；
+    # TTS 状态/数据端点应走 fanout 聚合（见 _forward_build_plan）。
+    dom = str(domain or "").upper()
+    try:
+        models = _forward_domain_configured_models(dom)
+        cands = []
+        for m in models:
+            cands.extend(_cluster_placement_candidates(dom, m))
+        ranked = placement.rank_candidates(cands, time.time()) if cands else []
+        for c in ranked:
+            if c.get("server_id") in {sid for sid, _ in nodes}:
+                return c["server_id"]
+    except Exception:
+        pass
     return nodes[0][0]
 
 
@@ -3742,8 +4030,33 @@ def _forward_single_domain_server(domain):
     return nodes[0][0]
 
 
+def _forward_data_any_object_exists(ident, *, domain, kinds):
+    """系统视角检查任意 owner 下是否存在该 (domain,kinds,local_id) 对象行。"""
+    try:
+        cluster_objects.validate_local_id(ident)
+    except cluster_objects.ObjectValidationError:
+        return False
+    klist = tuple(kinds or ())
+    if not klist:
+        return False
+
+    def fn(conn):
+        ph = ",".join("?" for _ in klist)
+        row = conn.execute(
+            "SELECT 1 FROM cluster_objects WHERE domain=? AND local_id=? "
+            f"AND kind IN ({ph}) LIMIT 1",
+            (domain, ident, *klist)).fetchone()
+        return row is not None
+    try:
+        return bool(_cluster_objects_call(fn, write=False))
+    except Exception:
+        # 数据库不可用按存在但不可判定处理（禁止兼容透传）
+        return True
+
+
 def _forward_data_object_lookup(ident, *, domain, kinds, owner, is_admin):
-    """返回对象或 None（仅旧本地标识未命中返回 None，可走单节点兼容）。"""
+    """返回对象或 None（仅完全无任何对象行的旧本地标识才返回 None，可走单节点
+    兼容；对象存在但当前身份无权访问必须 403，禁止误当未注册透传）。"""
     if not isinstance(ident, str) or not ident:
         return None
     if ident.startswith("obj_"):
@@ -3756,6 +4069,10 @@ def _forward_data_object_lookup(ident, *, domain, kinds, owner, is_admin):
             is_admin=is_admin)
     except _ForwardRouteError as exc:
         if exc.status_code == 404:
+            if _forward_data_any_object_exists(
+                    ident, domain=domain, kinds=kinds):
+                raise _ForwardRouteError(
+                    403, "对象存在但无权访问", reason="data_origin")
             return None
         raise
 
@@ -3818,10 +4135,22 @@ def _forward_rewrite_path_param(raw_path, old_value, local_id):
 def _forward_rewrite_query_param(raw_query, key, new_value):
     if not raw_query:
         return raw_query
-    parts = raw_query.split("&")
+    # 保留原始分隔符（& 与 ;），并解码键名后再比较，避免非标准编码键名绕过
     out = []
-    for part in parts:
-        k_raw, sep, _v = part.partition("=")
+    pos = 0
+    n = len(raw_query)
+    while pos <= n:
+        m = re.search(r"[&;]", raw_query[pos:])
+        if m is None:
+            part = raw_query[pos:]
+            tail = ""
+            nxt = n + 1
+        else:
+            idx = pos + m.start()
+            part = raw_query[pos:idx]
+            tail = raw_query[idx]
+            nxt = idx + 1
+        k_raw, _sep, _v = part.partition("=")
         try:
             k_dec = unquote_plus(k_raw)
         except Exception:
@@ -3831,7 +4160,14 @@ def _forward_rewrite_query_param(raw_query, key, new_value):
                        quote(str(new_value), safe=""))
         else:
             out.append(part)
-    return "&".join(out)
+        if m is None:
+            break
+        out.append(tail)
+        pos = nxt
+        if pos == n:
+            out.append("")
+            break
+    return "".join(out)
 
 
 def _forward_direct_http_sync(request, server_id, method, url_path, query,
@@ -3847,12 +4183,17 @@ def _forward_direct_http_sync(request, server_id, method, url_path, query,
     except Exception:
         sess_user = {}
     base_headers = {}
-    for k, v in request.headers.items():
+    try:
+        items = list(request.headers.items())
+    except Exception:
+        items = []
+    for k, v in items:
         lk = k.lower()
         if lk in _FORWARD_REQUEST_DROP or lk.startswith(
                 _FORWARD_TRUSTED_HEADER_PREFIX):
             continue
-        if lk in ("authorization", "x-api-key", "content-type", "accept"):
+        if lk in ("authorization", "x-api-key", "content-type", "accept",
+                  "x-admin-token"):
             base_headers[k] = v
     if body is not None:
         base_headers.setdefault("Content-Type", "application/json")
@@ -3891,12 +4232,13 @@ def _forward_direct_http_sync(request, server_id, method, url_path, query,
 
 
 async def _forward_fanout_http(request, domain, url_path, *, method="GET",
-                               body=None, timeout=4.0):
+                               body=None, timeout=4.0, query=None):
     nodes = _forward_live_domain_servers(domain)
     if not nodes:
         raise _ForwardRouteError(
             503, f"域 {domain} 无可用节点", reason="no_candidate")
-    query = _forward_raw_query(request)
+    if query is None:
+        query = _forward_raw_query(request)
     async def one(sid):
         try:
             return sid, await run_in_threadpool(
@@ -3908,10 +4250,258 @@ async def _forward_fanout_http(request, domain, url_path, *, method="GET",
     return results
 
 
+def _forward_merge_tts_state(path, results):
+    """合并 TTS 状态/只读端点的多节点 fanout 结果，并标注不可用节点。"""
+    ok = []
+    unavailable = []
+    for sid, (status, _hdrs, body) in results:
+        if status != 200:
+            unavailable.append({"server_id": sid, "status": status})
+            continue
+        try:
+            data = json.loads(body.decode("utf-8") or "{}")
+        except Exception:
+            unavailable.append({"server_id": sid, "status": status,
+                                "error": "invalid_json"})
+            continue
+        ok.append((sid, data))
+    if not ok:
+        return None, unavailable
+    if path == "/api/tts/status":
+        base = dict(ok[0][1])
+        states = []
+        active = pending = 0
+        models = {}
+        workers = []
+        adapter = None
+        errors = []
+        loaded_any = False
+        for sid, d in ok:
+            if not isinstance(d, dict):
+                continue
+            states.append(d.get("state") or "stopped")
+            loaded_any = loaded_any or bool(d.get("loaded"))
+            try:
+                active += int(d.get("active") or 0)
+                pending += int(d.get("pending") or 0)
+            except (TypeError, ValueError):
+                pass
+            if isinstance(d.get("models"), dict):
+                models.update(d["models"])
+            for w in (d.get("workers") or []):
+                if isinstance(w, dict):
+                    w = dict(w)
+                    w["server_id"] = sid
+                    workers.append(w)
+            if adapter is None and d.get("adapter"):
+                adapter = d["adapter"]
+            if d.get("error"):
+                errors.append(str(d.get("error")))
+        if any(s == "error" for s in states):
+            state = "error"
+        elif any(s == "loading" for s in states):
+            state = "loading"
+        elif states and all(s == "ready" for s in states):
+            state = "ready"
+        elif loaded_any:
+            state = "ready"
+        else:
+            state = "stopped"
+        base.update({
+            "loaded": state == "ready" or loaded_any,
+            "state": state, "active": active, "pending": pending,
+            "models": models, "workers": workers, "adapter": adapter,
+            "error": ("; ".join(errors) or None),
+            "nodes": [{"server_id": sid, "state": (d.get("state")
+                       if isinstance(d, dict) else None)}
+                      for sid, d in ok],
+            "unavailable": unavailable,
+        })
+        return base, unavailable
+    if path == "/api/tts/adapter/status":
+        workers = []
+        for sid, d in ok:
+            if not isinstance(d, dict):
+                continue
+            for w in (d.get("workers") or []):
+                if isinstance(w, dict):
+                    w = dict(w)
+                    w["server_id"] = sid
+                    workers.append(w)
+        return ({"ok": True, "workers": workers,
+                 "nodes": [{"server_id": sid} for sid, _ in ok],
+                 "unavailable": unavailable}, unavailable)
+    if path == "/api/tts/voices":
+        out = {}
+        speakers = []
+        seen = set()
+        for sid, d in ok:
+            if not isinstance(d, dict):
+                continue
+            for k, v in d.items():
+                if k == "speakers" and isinstance(v, list):
+                    for sp in v:
+                        if isinstance(sp, dict):
+                            key = sp.get("name") or sp.get("id") or repr(sp)
+                        else:
+                            key = str(sp)
+                        if key in seen:
+                            continue
+                        seen.add(key)
+                        sp = dict(sp) if isinstance(sp, dict) else sp
+                        if isinstance(sp, dict):
+                            sp["server_id"] = sid
+                        speakers.append(sp)
+                else:
+                    out.setdefault(k, v)
+        out["speakers"] = speakers
+        out["nodes"] = [{"server_id": sid} for sid, _ in ok]
+        out["unavailable"] = unavailable
+        return out, unavailable
+    if path == "/api/tts/groups":
+        merged = {}
+        for sid, d in ok:
+            if not isinstance(d, dict):
+                continue
+            for g in (d.get("groups") or []):
+                if not isinstance(g, dict):
+                    continue
+                grp = str(g.get("grp") or "")
+                if not grp:
+                    continue
+                cur = merged.get(grp)
+                if cur is None:
+                    cur = dict(g)
+                    cur["server_ids"] = [sid]
+                    merged[grp] = cur
+                else:
+                    try:
+                        cur["count"] = int(cur.get("count") or 0) + int(g.get("count") or 0)
+                    except (TypeError, ValueError):
+                        pass
+                    for field in ("models", "voices"):
+                        vals = [x for x in str(cur.get(field) or "").split(",") if x]
+                        for x in str(g.get(field) or "").split(","):
+                            if x and x not in vals:
+                                vals.append(x)
+                        cur[field] = ",".join(vals)
+                    if sid not in cur["server_ids"]:
+                        cur["server_ids"].append(sid)
+        groups = sorted(merged.values(),
+                        key=lambda x: x.get("created") or 0, reverse=True)
+        return ({"groups": groups,
+                 "nodes": [{"server_id": sid} for sid, _ in ok],
+                 "unavailable": unavailable}, unavailable)
+    # 通用网关 GET：合并 dict 键/list 唯一项，并保留每节点标记与不可用列表
+    first = ok[0][1]
+    if isinstance(first, dict):
+        merged = dict(first)
+        for sid, d in ok[1:]:
+            if not isinstance(d, dict):
+                continue
+            for k, v in d.items():
+                if k not in merged:
+                    merged[k] = v
+                elif isinstance(merged[k], dict) and isinstance(v, dict):
+                    for kk, vv in v.items():
+                        merged[k].setdefault(kk, vv)
+                elif isinstance(merged[k], list) and isinstance(v, list):
+                    seen = {json.dumps(x, sort_keys=True, ensure_ascii=False)
+                            for x in merged[k]}
+                    for x in v:
+                        key = json.dumps(x, sort_keys=True, ensure_ascii=False)
+                        if key not in seen:
+                            seen.add(key)
+                            merged[k].append(x)
+        merged["nodes"] = [{"server_id": sid} for sid, _ in ok]
+        merged["unavailable"] = unavailable
+        return merged, unavailable
+    if isinstance(first, list):
+        merged = []
+        seen = set()
+        for _sid, d in ok:
+            if not isinstance(d, list):
+                continue
+            for x in d:
+                key = json.dumps(x, sort_keys=True, ensure_ascii=False)
+                if key not in seen:
+                    seen.add(key)
+                    merged.append(x)
+        return {"items": merged, "nodes": [{"server_id": sid} for sid, _ in ok],
+                "unavailable": unavailable}, unavailable
+    return {"result": first, "nodes": [{"server_id": sid} for sid, _ in ok],
+            "unavailable": unavailable}, unavailable
+
+
+async def _forward_build_tts_state_response(request, path):
+    results = await _forward_fanout_http(request, "TTS", path, method="GET")
+    data, unavailable = _forward_merge_tts_state(path, results)
+    if data is None:
+        raise _ForwardRouteError(
+            502, "全部 TTS 节点不可用", reason="origin_unreachable")
+    return _forward_json_response_private(data)
+
+
 def _forward_json_response_private(payload, status_code=200):
     resp = JSONResponse(payload, status_code=status_code)
     resp.headers["Cache-Control"] = "private, no-store"
     return resp
+
+
+async def _forward_tts_legacy_fanout(request, path, method):
+    """旧未注册 TTS 本地标识（音频/任务/删除）：对全部 live TTS 节点有界
+    fan-out；节点侧 owner 复核保证不越权，返回首个成功/聚合结果并标注不可用。"""
+    raw_path = _forward_raw_path(request, path)
+    results = await _forward_fanout_http(
+        request, "TTS", raw_path, method=method, timeout=4.0,
+        query=_forward_raw_query(request))
+    unavailable = []
+    if method == "GET":
+        chosen = None
+        for sid, (status, hdrs, body) in results:
+            if status == 200:
+                chosen = (sid, hdrs, body)
+                break
+            unavailable.append({"server_id": sid, "status": status})
+        if chosen is not None:
+            _sid, hdrs, body = chosen
+            ctype = next((v for k, v in hdrs
+                          if k.lower() == "content-type"), None)
+            resp = Response(content=body, status_code=200, media_type=ctype)
+            resp.headers["Cache-Control"] = "private, no-store"
+            return {"mode": "response", "response": resp}
+        statuses = [st for _sid, (st, _h, _b) in results]
+        if all(st in (403, 404) for st in statuses):
+            raise _ForwardRouteError(404, "对象不存在或无权访问",
+                                     reason="data_origin")
+        raise _ForwardRouteError(
+            503, "TTS 旧数据节点不可用",
+            reason="origin_unreachable")
+    # DELETE（历史/克隆音色）：各节点内按 owner 复核后删除并聚合
+    total = 0
+    ok_nodes = 0
+    last_status, last_body = 502, b"{}"
+    for sid, (status, _hdrs, body) in results:
+        last_status, last_body = status, body
+        if status == 200:
+            ok_nodes += 1
+            try:
+                d = json.loads(body.decode("utf-8") or "{}")
+                total += int(d.get("deleted") or (1 if d.get("ok") else 0))
+            except Exception:
+                pass
+        elif status not in (403, 404):
+            unavailable.append({"server_id": sid, "status": status})
+    if ok_nodes:
+        return {"mode": "response", "response": _forward_json_response_private(
+            {"ok": True, "deleted": total, "unavailable": unavailable})}
+    try:
+        d = json.loads(last_body.decode("utf-8") or "{}")
+    except Exception:
+        d = {"error": "对象不存在或无权访问"}
+    return {"mode": "response", "response": _forward_json_response_private(
+        d, 404 if all(st in (403, 404) for _s, (st, _h, _b) in results)
+        else last_status)}
 
 
 async def _forward_build_data_origin_plan(request, path, cl, owner, is_admin):
@@ -3919,6 +4509,28 @@ async def _forward_build_data_origin_plan(request, path, cl, owner, is_admin):
     ident = str(params.get("id") or "")
     domain = cl["domain"]
     kinds = tuple(cl.get("kinds") or ())
+    is_tts_legacy_path = domain == "TTS" and (
+        path.startswith("/api/tts/audio/")
+        or path.startswith("/api/tts/clone_voices/")
+        or path.startswith("/api/tts/synth_job/")
+        or path.startswith("/api/tts/history/"))
+    if is_tts_legacy_path and not ident.startswith("obj_"):
+        # R1/R3：TTS 旧无对象本地标识多节点不再 503 data_origin_unknown，
+        # 对全部 live 节点有界 fanout；存在同名对象但无权由 lookup 直接 403。
+        obj = _forward_data_object_lookup(
+            ident, domain=domain, kinds=kinds, owner=owner,
+            is_admin=is_admin)
+        if obj is None:
+            return await _forward_tts_legacy_fanout(
+                request, path, str(request.method or "GET").upper())
+        sid = str(obj.get("server_id") or "")
+        if not sid:
+            raise _ForwardRouteError(404, "对象归属无效", reason="data_origin")
+        local_id = _forward_data_node_id(obj, path)
+        raw_path = _forward_rewrite_path_param(
+            _forward_raw_path(request, path), ident, local_id)
+        return _forward_direct_plan(
+            sid, 5569, raw_path, _forward_raw_query(request), domain=domain)
     sid, local_id, obj = _forward_data_origin_for_ident(
         ident, domain=domain, kinds=kinds, owner=owner, is_admin=is_admin)
     if obj is not None:
@@ -3938,12 +4550,16 @@ async def _forward_build_data_list_response(request, path, cl, owner, is_admin):
             request, "VID", "/api/video/library", method="GET")
         videos = []
         ok_nodes = 0
+        unavailable = []
         for sid, (status, _hdrs, body) in results:
             if status != 200:
+                unavailable.append({"server_id": sid, "status": status})
                 continue
             try:
                 d = json.loads(body.decode("utf-8") or "{}")
             except Exception:
+                unavailable.append({"server_id": sid, "status": status,
+                                    "error": "invalid_json"})
                 continue
             ok_nodes += 1
             for item in (d.get("videos") or []):
@@ -3953,7 +4569,8 @@ async def _forward_build_data_list_response(request, path, cl, owner, is_admin):
                     videos.append(item)
         if ok_nodes == 0:
             return _forward_json_response_private(
-                {"error": "原视频节点不可用", "reason": "origin_unreachable"},
+                {"error": "原视频节点不可用", "reason": "origin_unreachable",
+                 "unavailable": unavailable},
                 502)
         videos.sort(key=lambda x: x.get("created") or 0, reverse=True)
         try:
@@ -3961,19 +4578,23 @@ async def _forward_build_data_list_response(request, path, cl, owner, is_admin):
         except Exception:
             limit = 100
         return _forward_json_response_private(
-            {"ok": True, "videos": videos[:limit]})
+            {"ok": True, "videos": videos[:limit], "unavailable": unavailable})
     if path == "/api/tts/clone_voices":
         results = await _forward_fanout_http(
             request, "TTS", "/api/tts/clone_voices", method="GET")
         voices = []
         seen = set()
         ok_nodes = 0
+        unavailable = []
         for sid, (status, _hdrs, body) in results:
             if status != 200:
+                unavailable.append({"server_id": sid, "status": status})
                 continue
             try:
                 d = json.loads(body.decode("utf-8") or "{}")
             except Exception:
+                unavailable.append({"server_id": sid, "status": status,
+                                    "error": "invalid_json"})
                 continue
             ok_nodes += 1
             for item in (d.get("voices") or []):
@@ -3988,11 +4609,12 @@ async def _forward_build_data_list_response(request, path, cl, owner, is_admin):
                 voices.append(item)
         if ok_nodes == 0:
             return _forward_json_response_private(
-                {"error": "原 TTS 节点不可用", "reason": "origin_unreachable"},
+                {"error": "原 TTS 节点不可用", "reason": "origin_unreachable",
+                 "unavailable": unavailable},
                 502)
         voices.sort(key=lambda x: x.get("created") or 0, reverse=True)
         return _forward_json_response_private(
-            {"voices": voices}, 200)
+            {"voices": voices, "unavailable": unavailable}, 200)
     if path == "/api/tts/voice_library":
         results = await _forward_fanout_http(
             request, "TTS", "/api/tts/voice_library", method="GET")
@@ -4000,12 +4622,16 @@ async def _forward_build_data_list_response(request, path, cl, owner, is_admin):
         seen = set()
         models_out = []
         ok_nodes = 0
+        unavailable = []
         for sid, (status, _hdrs, body) in results:
             if status != 200:
+                unavailable.append({"server_id": sid, "status": status})
                 continue
             try:
                 d = json.loads(body.decode("utf-8") or "{}")
             except Exception:
+                unavailable.append({"server_id": sid, "status": status,
+                                    "error": "invalid_json"})
                 continue
             ok_nodes += 1
             if not models_out and isinstance(d.get("models"), list):
@@ -4022,72 +4648,124 @@ async def _forward_build_data_list_response(request, path, cl, owner, is_admin):
                 voices.append(item)
         if ok_nodes == 0:
             return _forward_json_response_private(
-                {"error": "原 TTS 节点不可用", "reason": "origin_unreachable"},
-                502)
+                {"error": "原 TTS 节点不可用", "reason": "origin_unreachable",
+                 "unavailable": unavailable}, 502)
         return _forward_json_response_private(
-            {"models": models_out, "voices": voices}, 200)
-    # TTS 历史：中心共享对象元数据 owner 过滤（旧数据未注册时多节点 fail-closed）
+            {"models": models_out, "voices": voices,
+             "unavailable": unavailable}, 200)
+    # TTS 历史：中心共享对象元数据（owner 过滤）+ 全部 live 节点旧数据 fanout
+    # 聚合合并；单个节点失败明确列入 unavailable，不静默丢弃。
     if path == "/api/tts/history":
-        limit = max(1, min(50, int(request.query_params.get("limit") or 10)))
-        offset = max(0, int(request.query_params.get("offset") or 0))
-        kinds = ("audio", "wav", "history")
         try:
-            total_any = _cluster_objects_call(
-                lambda conn: conn.execute(
-                    "SELECT COUNT(*) FROM cluster_objects WHERE "
-                    "domain='TTS' AND kind IN ('audio','wav','history')"
-                ).fetchone()[0], write=False)
-        except Exception:
-            total_any = 0
-        live = _forward_live_domain_servers("TTS")
-        if not total_any and len(live) == 1:
-            # 单节点旧数据兼容：直接回源该节点（不预分配租约）
-            sid = live[0][0]
-            status, hdrs, body = await run_in_threadpool(
-                _forward_direct_http_sync, request, sid, "GET",
-                "/api/tts/history", _forward_raw_query(request), None, 4.0)
-            ctype = next((v for k, v in hdrs if k.lower() == "content-type"),
-                         "application/json")
-            resp = Response(content=body, status_code=status,
-                            media_type=ctype)
-            resp.headers["Cache-Control"] = "private, no-store"
-            return resp
-        if not total_any:
-            raise _ForwardRouteError(
-                503, "TTS 历史旧数据归属未知，拒绝跨节点猜测",
-                reason="data_origin_unknown")
+            limit = max(1, min(50, int(request.query_params.get("limit") or 10)))
+            offset = max(0, int(request.query_params.get("offset") or 0))
+        except (TypeError, ValueError):
+            raise _ForwardRouteError(400, "limit/offset 非法")
+        grp_filter = request.query_params.get("grp") or None
+        model_filter = request.query_params.get("model") or None
+        kinds = ("audio", "wav", "history")
 
-        def _list_conn(conn):
+        def _objs_conn(conn):
             where = ["domain='TTS'", "kind IN ('audio','wav','history')"]
             params = []
             if not is_admin:
                 where.append("owner=?")
                 params.append(owner)
             wsql = " WHERE " + " AND ".join(where)
-            total = conn.execute(
-                "SELECT COUNT(*) FROM cluster_objects" + wsql,
-                tuple(params)).fetchone()[0]
             rows = conn.execute(
                 "SELECT object_id,server_id,kind,local_id,local_path,owner,"
                 "status,created_at FROM cluster_objects" + wsql +
-                " ORDER BY created_at DESC, object_id DESC LIMIT ? OFFSET ?",
-                tuple(params) + (limit, offset)).fetchall()
-            return int(total or 0), rows
+                " ORDER BY created_at DESC, object_id DESC LIMIT 500",
+                tuple(params)).fetchall()
+            return rows
 
-        total, rows = _cluster_objects_call(_list_conn, write=False)
-        out = []
-        for r in rows:
-            out.append({
-                "id": r[0], "object_id": r[0], "server_id": r[1],
-                "local_id": r[3], "file": r[3], "owner": r[5],
-                "status": r[6], "created": r[7],
+        try:
+            objrows = _cluster_objects_call(_objs_conn, write=False)
+        except Exception:
+            objrows = []
+        raw_q = _forward_raw_query(request)
+        keep_q = []
+        for part in (raw_q.split("&") if raw_q else []):
+            k = part.partition("=")[0]
+            try:
+                k_dec = unquote_plus(k)
+            except Exception:
+                k_dec = k
+            if k_dec in ("limit", "offset"):
+                continue
+            keep_q.append(part)
+        keep_q.extend(["limit=50", "offset=0"])
+        results = await _forward_fanout_http(
+            request, "TTS", "/api/tts/history", method="GET",
+            timeout=4.0, query="&".join(keep_q))
+        unavailable = []
+        unavailable_sids = set()
+        node_rows = []
+        for sid, (status, _hdrs, body) in results:
+            if status != 200:
+                unavailable.append({"server_id": sid, "status": status})
+                unavailable_sids.add(sid)
+                continue
+            try:
+                d = json.loads(body.decode("utf-8") or "{}")
+            except Exception:
+                unavailable.append({"server_id": sid, "status": status,
+                                    "error": "invalid_json"})
+                unavailable_sids.add(sid)
+                continue
+            for row in (d.get("rows") or []):
+                if not isinstance(row, dict):
+                    continue
+                row = dict(row)
+                row["server_id"] = sid
+                local = str(row.get("local_id") or row.get("id")
+                            or row.get("file") or "")
+                row["local_id"] = local
+                node_rows.append(row)
+        merged = {}
+        for row in node_rows:
+            merged[(row["server_id"], row["local_id"])] = row
+        for r in objrows:
+            oid, sid, _kind, local_id, _lp, obj_owner, status, created = r
+            local_id = str(local_id or "")
+            key = (sid, local_id)
+            hit = merged.get(key)
+            if hit is None:
+                hit = next(
+                    (row for k, row in merged.items()
+                     if k[0] == sid and row.get("file") == local_id), None)
+                if hit is not None:
+                    hit["object_id"] = oid
+                    hit.setdefault("owner", obj_owner)
+                    continue
+            if hit is not None:
+                hit["object_id"] = oid
+                hit["owner"] = obj_owner if obj_owner is not None else hit.get("owner")
+                if not hit.get("created"):
+                    hit["created"] = created
+                continue
+            merged[key] = {
+                "id": oid, "object_id": oid, "server_id": sid,
+                "local_id": local_id, "file": local_id,
+                "owner": obj_owner, "status": status, "created": created,
                 "variant": None, "text": "", "language": None,
                 "speaker": None, "instruct": None, "duration": None,
                 "elapsed": None, "size": None, "model": None,
                 "grp": None, "voice": None,
-            })
-        return _forward_json_response_private(
-            {"rows": out, "total": total, "limit": limit, "offset": offset})
+                "unavailable": sid in unavailable_sids,
+            }
+        rows_out = list(merged.values())
+        if grp_filter:
+            rows_out = [r for r in rows_out if r.get("grp") == grp_filter]
+        if model_filter:
+            rows_out = [r for r in rows_out if r.get("model") == model_filter]
+        rows_out.sort(key=lambda r: (r.get("created") or 0), reverse=True)
+        total = len(rows_out)
+        page = rows_out[offset:offset + limit]
+        return _forward_json_response_private({
+            "rows": page, "total": total, "limit": limit, "offset": offset,
+            "unavailable": unavailable,
+        })
     raise _ForwardRouteError(404, "not found", reason="unknown_route")
 
 
@@ -4186,6 +4864,8 @@ async def _forward_build_data_batch_response(request, path, cl, spool,
 async def _forward_build_data_clear_response(request, path, cl, spool,
                                              owner, is_admin):
     domain = cl["domain"]
+    if spool is None or getattr(spool, "size", 0) > 1024 * 1024:
+        raise _ForwardRouteError(400, "请求体过大")
     body_raw = spool.read_all() if getattr(spool, "size", 0) > 0 else b""
     if len(body_raw) > 1024 * 1024:
         raise _ForwardRouteError(400, "请求体过大")
@@ -4396,7 +5076,8 @@ async def _forward_build_plan(request, path, method, spool, state, *,
             dom, path, method_u, request, body_scan)
         fields = _forward_combine_locator_fields(request, body_scan)
         input_servers = _forward_resolve_input_servers(
-            fields, owner=owner, is_admin=is_admin)
+            fields, owner=owner, is_admin=is_admin, request=request,
+            domain=dom)
         placement = await _forward_place_for_route(
             dom, model, owner, input_servers, request_id, attempt_id,
             exclude)
@@ -4411,6 +5092,9 @@ async def _forward_build_plan(request, path, method, spool, state, *,
             "placement": placement, "owner": owner, "is_admin": is_admin,
         }
     if mode == "state":
+        if dom == "TTS":
+            resp = await _forward_build_tts_state_response(request, path)
+            return {"mode": "response", "response": resp}
         sid = _forward_state_server(dom, require_capability=False)
         return _forward_direct_plan(
             sid, 5569, _forward_raw_path(request, path),
@@ -4456,7 +5140,8 @@ async def _forward_ocr_prepare_request(request, route, path, spool, *,
                 request, spool, state)
             fields = _forward_combine_locator_fields(request, body_scan)
             input_servers = _forward_resolve_input_servers(
-                fields, owner=owner, is_admin=is_admin)
+                fields, owner=owner, is_admin=is_admin, request=request,
+                domain=domain)
         return {"upstream_raw_path": upstream_raw, "query_override": None,
                 "input_servers": input_servers}
     return _forward_ocr_prepare_object(
@@ -4681,7 +5366,7 @@ def _forward_validate_under_local_path(obj, request_path_decoded):
         raise _ForwardRouteError(400, "对象路径编码非法", reason="object_path")
     if not lp_dec.startswith("/") or not req_dec.startswith("/"):
         raise _ForwardRouteError(400, "对象路径非法", reason="object_path")
-    if "%" in req_dec:
+    if re.search(r"%[0-9A-Fa-f]{2}", req_dec):
         raise _ForwardRouteError(
             400, "对象路径存在二次编码残留", reason="object_subpath")
     if req_dec == lp_dec:
@@ -4695,11 +5380,12 @@ def _forward_validate_query_subpath(obj, rel_value):
     if rel_value is None:
         return None
     rel = str(rel_value)
-    if (not rel or rel.startswith("/") or "\\" in rel or "%" in rel
+    if (not rel or rel.startswith("/") or "\\" in rel
+            or re.search(r"%[0-9A-Fa-f]{2}", rel)
             or any(ord(c) < 32 or ord(c) == 127 for c in rel)):
         raise _ForwardRouteError(400, "对象子路径非法", reason="object_subpath")
     for dec in (unquote(rel),):
-        if "%" in dec or "\\" in dec or dec.startswith("/"):
+        if re.search(r"%[0-9A-Fa-f]{2}", dec) or "\\" in dec or dec.startswith("/"):
             raise _ForwardRouteError(
                 400, "对象子路径存在二次编码残留", reason="object_subpath")
         if any(seg in ("", ".", "..") for seg in dec.split("/")):
@@ -5530,7 +6216,9 @@ class _ForwardPlacementGuard:
                 return False
             self._done = True
         try:
-            self._manager.abort_placement(self._pid, sent=False)
+            res = self._manager.abort_placement(self._pid, sent=False)
+            if isinstance(res, dict) and res.get("reason") == "domain_owned":
+                self._manager.finish_placement(self._pid)
         except Exception:
             logger.warning("placement abort(unsent) failed", exc_info=True)
         return True
@@ -5553,7 +6241,10 @@ class _ForwardPlacementGuard:
             self._done = True
             use_sent = bool(self._sent or sent)
         try:
-            self._manager.abort_placement(self._pid, sent=use_sent)
+            res = self._manager.abort_placement(self._pid, sent=use_sent)
+            if isinstance(res, dict) and res.get("reason") == "domain_owned":
+                # DOMAIN_OWNED 已 adopt：不释放租约，但结束 placement 释放组占用
+                self._manager.finish_placement(self._pid)
         except Exception:
             logger.warning("placement abort failed", exc_info=True)
         return True
@@ -5564,10 +6255,22 @@ class _ForwardPlacementGuard:
                 return None
             self._done = True
         try:
-            return self._manager.reject_placement(self._pid, status_code, body)
+            res = self._manager.reject_placement(
+                self._pid, status_code, body)
         except Exception:
             logger.warning("placement reject failed", exc_info=True)
             return None
+        # I-R2：DOMAIN_OWNED 收到 400/429/503（含 not_admitted 或普通失败）后
+        # 必须结束 placement 终态以释放组容量占用；已 adopt 租约不随请求释放。
+        retryable = (isinstance(res, dict) and res.get("accepted") is True
+                     and res.get("retryable") is True)
+        if not retryable:
+            try:
+                self._manager.finish_placement(self._pid)
+            except Exception:
+                logger.warning("placement post-reject finish failed",
+                               exc_info=True)
+        return res
 
     def finish(self):
         with self._lock:
@@ -6282,12 +6985,18 @@ def _ensure_schema():
             except Exception:
                 pass
             # 语音记录：所属模型 / 生成批次（同批多音色为一组）/ 音色标签
-            for _col, _typ in (("model", "TEXT"), ("grp", "TEXT"), ("voice", "TEXT")):
+            for _col, _typ in (("model", "TEXT"), ("grp", "TEXT"),
+                               ("voice", "TEXT"), ("owner", "TEXT")):
                 try:
                     conn.execute(f"ALTER TABLE tts_audio ADD COLUMN {_col} {_typ}")
                     conn.commit()
                 except Exception:
                     pass
+            try:
+                conn.execute("ALTER TABLE jobs ADD COLUMN owner TEXT")
+                conn.commit()
+            except Exception:
+                pass
             conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_created ON jobs(created DESC)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_project_created "
                          "ON jobs(project, created DESC)")
@@ -7515,7 +8224,8 @@ def _wav_duration_bytes(data):
 
 
 def _tts_save_result(variant, text, language, speaker, instruct, data, elapsed,
-                     model="qwen3-tts", grp=None, voice=""):
+                     model="qwen3-tts", grp=None, voice="", owner=None,
+                     placement_ctx=None):
     """把合成结果写入 TTS 专用语音库（不写 jobs、不进图库）。"""
     name = f"tts_{uuid.uuid4().hex}.wav"
     path = os.path.join(TTS_OUT_DIR, name)
@@ -7527,12 +8237,12 @@ def _tts_save_result(variant, text, language, speaker, instruct, data, elapsed,
     try:
         conn.execute(
             "INSERT INTO tts_audio(id,created,variant,text,language,speaker,instruct,"
-            "file,duration,elapsed,size,status,model,grp,voice) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "file,duration,elapsed,size,status,model,grp,voice,owner) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (jid, time.time(), variant, text, language or "", speaker or "",
              instruct or "", name, _wav_duration_bytes(data),
              round(elapsed, 1), len(data), "ok", model or "qwen3-tts",
-             grp or None, voice or ""))
+             grp or None, voice or "", owner or None))
         conn.commit()
     finally:
         conn.close()
@@ -9466,32 +10176,34 @@ def _upsert_user(u):
     return is_admin
 
 
-def _upsert_job_result(job_id, prompt, models, created, results, status):
+def _upsert_job_result(job_id, prompt, models, created, results, status,
+                       owner=None):
     conn = db()
     try:
         conn.execute(
-            "INSERT INTO jobs(id,prompt,models,created,results,status) "
-            "VALUES(?,?,?,?,?,?) ON DUPLICATE KEY UPDATE "
+            "INSERT INTO jobs(id,prompt,models,created,results,status,owner) "
+            "VALUES(?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE "
             "results=VALUES(results), status=VALUES(status)",
             (job_id, prompt, json.dumps(models), created,
-             json.dumps(results), status),
+             json.dumps(results), status, owner),
         )
         conn.commit()
     finally:
         conn.close()
 
 
-def record_job(prompt, model_keys, results, status="done", project=None):
+def record_job(prompt, model_keys, results, status="done", project=None,
+               owner=None):
     """把单次生成写入历史（供 /v1 与 /api/edit 使用）"""
     jid = uuid.uuid4().hex[:12]
     try:
         conn = db()
-        conn.execute("INSERT INTO jobs(id,prompt,models,created,results,status,project) "
-                     "VALUES (?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE "
+        conn.execute("INSERT INTO jobs(id,prompt,models,created,results,status,project,owner) "
+                     "VALUES (?,?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE "
                      "prompt=VALUES(prompt), models=VALUES(models), created=VALUES(created), "
                      "results=VALUES(results), status=VALUES(status), project=VALUES(project)",
                      (jid, prompt, json.dumps(model_keys), time.time(),
-                      json.dumps(results), status, project))
+                      json.dumps(results), status, project, owner))
         conn.commit()
         conn.close()
         _prewarm_thumbs(results)
@@ -9507,6 +10219,7 @@ def run_job(job_id, prompt, model_keys, width, height, seed, backend=None):
     TTS 等其它目标无法插队；实际执行仍由 GPU 调度串行化。
     """
     created = _jobs.get(job_id, {}).get("created", time.time())
+    job_owner = _jobs.get(job_id, {}).get("owner") or None
     results = []
     lock = threading.Lock()
 
@@ -9521,7 +10234,7 @@ def run_job(job_id, prompt, model_keys, width, height, seed, backend=None):
                 _jobs[job_id]["results"] = list(results)
             try:
                 _upsert_job_result(job_id, prompt, model_keys, created,
-                                   list(results), "running")
+                                   list(results), "running", owner=job_owner)
             except Exception:
                 pass
 
@@ -9533,7 +10246,8 @@ def run_job(job_id, prompt, model_keys, width, height, seed, backend=None):
         t.join()
     with _lock:
         _jobs[job_id]["status"] = "done"
-    _upsert_job_result(job_id, prompt, model_keys, created, list(results), "done")
+    _upsert_job_result(job_id, prompt, model_keys, created, list(results), "done",
+                       owner=job_owner)
     _prewarm_thumbs(results)
 
 
@@ -9730,7 +10444,8 @@ def _v1_generate_impl(req: OAIImageRequest, request: Request):
         job_id = record_job(req.prompt, [key],
                             [{"model": key, "status": "ok", "image": res["image"],
                               "duration": res.get("duration"), "size": res.get("size"),
-                              "seed": res.get("seed")}])
+                              "seed": res.get("seed")}],
+                            owner=_request_identity(request, req.apikey))
     else:
         job_id = None
         src = _find_source(res["image"])
@@ -9769,7 +10484,7 @@ class EditReq(BaseModel):
     steps: int = 20
 
 
-def _api_edit_impl(req: EditReq, with_job_id=False):
+def _api_edit_impl(req: EditReq, with_job_id=False, owner=None):
     if not _model_enabled("edit"):
         raise HTTPException(403, {"error": "编辑模型已禁用"})
     if not all(os.path.exists(p) for p in EDIT_NEEDS):
@@ -9800,7 +10515,8 @@ def _api_edit_impl(req: EditReq, with_job_id=False):
             return {"status": "error", "error": err, "duration": dur}
         _jid = record_job(req.prompt, ["edit"],
                           [{"model": "edit", "status": "ok",
-                            "image": imgs[0] if imgs else None, "duration": dur}])
+                            "image": imgs[0] if imgs else None, "duration": dur}],
+                          owner=owner)
         _out = {"status": "ok", "image": imgs[0] if imgs else None,
                 "duration": dur, "model": EDIT_LABEL}
         if with_job_id:
@@ -9828,7 +10544,7 @@ def _api_edit_impl(req: EditReq, with_job_id=False):
             f.write(base64.b64decode(b64))
         _jid = record_job(req.prompt, ["edit"],
                           [{"model": "edit", "status": "ok", "image": name,
-                            "duration": round(time.time() - t0, 1)}])
+                            "duration": round(time.time() - t0, 1)}], owner=owner)
         _out = {"status": "ok", "image": name,
                 "duration": round(time.time() - t0, 1), "model": EDIT_LABEL}
         if with_job_id:
@@ -9849,8 +10565,9 @@ def api_edit(req: EditReq, request: Request):
         target = "comfy:qwen" if be == "comfy" else "direct:edit"
         with _admit(target):
             with _image_session():
-                res = (_api_edit_impl(req, with_job_id=True)
-                       if ctx is not None else _api_edit_impl(req))
+                res = (_api_edit_impl(req, with_job_id=True,
+                              owner=_request_identity(request))
+               if ctx is not None else _api_edit_impl(req))
         if (ctx is not None and isinstance(res, dict)
                 and res.get("status") == "ok" and res.get("image")):
             reg = _img_register_generated_objects(
@@ -10997,10 +11714,11 @@ def api_compare(req: CompareReq, request: Request):
         raise HTTPException(503, {"error": "所选模型均未就绪", "skipped": skipped,
                                   "disabled": disabled})
     job_id = uuid.uuid4().hex[:12]
+    owner_id, _adm = _req_api_identity(request)
     with _lock:
         _jobs[job_id] = {"id": job_id, "status": "running", "prompt": req.prompt,
                          "models": keys, "results": [], "created": time.time(),
-                         "skipped": skipped}
+                         "skipped": skipped, "owner": owner_id or None}
     seed = req.seed if req.seed is not None else 42
     threading.Thread(target=run_job, daemon=True,
                      args=(job_id, req.prompt, keys, req.width, req.height, seed,
@@ -17319,12 +18037,15 @@ def _design_generate(prompt, control_b64, control_type, strength, w, h, seed,
 
 
 def _design_response(prompt, image, dur, w, h, seed, control_type, strength, workflow,
-                     model="qwen", project=None):
+                     model="qwen", project=None, owner=None):
+    ctx = _img_placement_current()
+    if owner is None and ctx is not None:
+        owner = ctx.get("owner")
     jid = record_job(prompt, [model],
                      [{"model": model, "status": "ok", "image": image,
                        "duration": dur, "size": f"{w}x{h}", "seed": seed,
                        "workflow": workflow, "control_type": control_type}],
-                     project=project)
+                     project=project, owner=owner)
     resp = {"created": int(time.time()), "job_id": jid, "image": image,
             "url": f"/image/{image}", "duration_s": dur, "size": f"{w}x{h}",
             "seed": seed, "control_type": control_type,
@@ -17357,7 +18078,8 @@ def api_design_render(req: DesignRenderReq, request: Request):
     return _design_response(req.prompt, image, dur, w, h, req.seed,
                             req.control_type, req.control_strength,
                             "inpaint" if req.mask_image else "controlnet",
-                            project=req.project)
+                            project=req.project,
+                            owner=_request_identity(request, req.apikey))
 
 
 class ClayReq(BaseModel):
@@ -17386,7 +18108,9 @@ def api_clay2render(req: ClayReq, request: Request):
     _design_check_inputs("raw", w, h)
     _img_placement_ensure(request, "IMG", "qwen", backend="comfy")
     image, dur = _design_generate(prompt, req.image, "raw", req.strength, w, h, req.seed)
-    return _design_response(prompt, image, dur, w, h, req.seed, "raw", req.strength, "clay2render")
+    return _design_response(prompt, image, dur, w, h, req.seed, "raw", req.strength,
+                            "clay2render", project=req.project,
+                            owner=_request_identity(request, req.apikey))
 
 
 class SketchReq(BaseModel):
@@ -17412,7 +18136,8 @@ def api_sketch2render(req: SketchReq, request: Request):
     _design_check_inputs("lineart", w, h)
     _img_placement_ensure(request, "IMG", "qwen", backend="comfy")
     image, dur = _design_generate(prompt, req.sketch, "lineart", req.strength, w, h, req.seed)
-    return _design_response(prompt, image, dur, w, h, req.seed, "lineart", req.strength, "sketch2render")
+    return _design_response(prompt, image, dur, w, h, req.seed, "lineart", req.strength,
+                            "sketch2render", owner=_request_identity(request, req.apikey))
 
 
 class BatchReq(BaseModel):
@@ -17449,7 +18174,9 @@ def api_design_batch(req: BatchReq, request: Request):
             res = run_model("qwen", req.prompt, w, h, seed, backend="comfy")
             image, dur = res.get("image"), res.get("duration")
             workflow, ctype, strength = "batch-t2i", None, None
-        out.append(_design_response(req.prompt, image, dur, w, h, seed, ctype, strength, workflow))
+        out.append(_design_response(req.prompt, image, dur, w, h, seed, ctype,
+                                    strength, workflow, project=req.project,
+                                    owner=_request_identity(request, req.apikey)))
     return {"created": int(time.time()), "count": len(out),
             "jobs": out, "total_s": round(time.time() - t0, 1)}
 
@@ -17462,7 +18189,39 @@ def _parse_size(size):
 
 
 @app.get("/v1/jobs/{jid}")
-def v1_job(jid: str):
+def v1_job(jid: str, request: Request = None):
+    if request is not None and APP_ROLE == "center":
+        return _history_center_get_job(jid, request)
+    if request is not None:
+        owner_id, admin = _req_api_identity(request)
+        if not owner_id and not admin:
+            raise HTTPException(401, "需要登录或 API Key")
+        job_exists = False
+        row_owner = None
+        j = _jobs.get(jid)
+        if isinstance(j, dict):
+            job_exists = True
+            row_owner = j.get("owner") or None
+        try:
+            conn = db(readonly=True)
+            try:
+                row = conn.execute(
+                    "SELECT owner FROM jobs WHERE id=?", (jid,)).fetchone()
+            finally:
+                conn.close()
+            if row is not None:
+                job_exists = True
+                row_owner = (row[0] if row[0] else None) or row_owner
+        except Exception:
+            pass
+        if not admin:
+            if not job_exists:
+                raise HTTPException(404, "job not found")
+            # 旧无 owner 行仅管理员可读；其余按 owner 严格隔离
+            if not row_owner or row_owner != owner_id:
+                raise HTTPException(404, "job not found")
+        elif not job_exists:
+            raise HTTPException(404, "job not found")
     return api_job(jid)
 
 
@@ -17620,7 +18379,9 @@ def api_design_views(req: ViewsReq, request: Request):
         image, dur = _design_generate(prompt, req.image, "raw", req.strength,
                                       w, h, (req.seed or 42) + i)
         out.append(_design_response(prompt, image, dur, w, h, (req.seed or 42) + i,
-                                    "raw", req.strength, f"views-{v}", project=req.project))
+                                    "raw", req.strength, f"views-{v}",
+                                    project=req.project,
+                                    owner=_request_identity(request, req.apikey)))
     return {"created": int(time.time()), "count": len(out), "views": views,
             "jobs": out, "total_s": round(time.time() - t0, 1)}
 
@@ -17688,12 +18449,12 @@ def api_design_async(req: AsyncReq, request: Request):
         raise HTTPException(400, "需要 control_image（base64）")
     jid = uuid.uuid4().hex[:12]
     conn = db()
-    conn.execute("INSERT INTO jobs(id,prompt,models,created,results,status,project) "
-                 "VALUES (?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE "
+    conn.execute("INSERT INTO jobs(id,prompt,models,created,results,status,project,owner) "
+                 "VALUES (?,?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE "
                  "prompt=VALUES(prompt), models=VALUES(models), created=VALUES(created), "
                  "results=VALUES(results), status=VALUES(status), project=VALUES(project)",
                  (jid, req.prompt, json.dumps(["qwen"]), time.time(), "[]",
-                  "queued", req.project))
+                  "queued", req.project, _request_identity(request, req.apikey)))
     conn.commit()
     conn.close()
     with _dq["lock"]:
@@ -17755,7 +18516,8 @@ def api_design_outpaint(req: OutpaintReq, request: Request):
     image, dur = _design_generate(prompt, _b64(canvas), "raw", req.strength,
                                   W, H, req.seed, _b64(mask.convert("RGB")))
     return _design_response(prompt, image, dur, W, H, req.seed, "raw",
-                            req.strength, "outpaint", project=req.project)
+                            req.strength, "outpaint", project=req.project,
+                            owner=_request_identity(request, req.apikey))
 
 
 class SettingsReq(BaseModel):
@@ -18141,32 +18903,45 @@ def _do_preload_tts(model):
         _tts_lease_put(tok)
 
 
-def _do_preload_tts_group(entry, token):
-    """内部网关代理回调：只预热已 adopt 组，不 acquire(default)/不 put 租约。"""
+def _do_preload_tts_group(entry, token="", release_token=True):
+    """内部网关代理回调/placement 组：只预热已 adopt 组，不 acquire(default)。"""
     try:
-        if entry.get("model") != "qwen3-tts":
-            raise HTTPException(400, "preload 组模型必须为 qwen3-tts")
-        ok = _tts_begin_request(timeout=600, group=entry)
-        if ok:
-            _tts_end_request(group=entry)
-        if not ok:
-            raise HTTPException(503, _tts.get("error") or "Qwen3-TTS 加载失败")
-        return {"ok": True, "model": entry.get("model"),
+        model = entry.get("model")
+        if model == "qwen3-tts":
+            with _tts_obs_extra_load():
+                ok = _tts_begin_request(timeout=600, group=entry)
+                if ok:
+                    _tts_end_request(group=entry)
+            if not ok:
+                raise HTTPException(503, _tts.get("error") or "Qwen3-TTS 加载失败")
+        else:
+            code, resp = _gw_post_group(
+                "/api/load", json.dumps({"model": model}).encode(),
+                "application/json", timeout=900, group=entry)
+            if code != 200:
+                raise HTTPException(code if code >= 400 else 503,
+                                    resp.decode("utf-8", "ignore")[:200])
+        return {"ok": True, "model": model,
                 "group_id": entry.get("group_id")}
     finally:
-        _tts_lease_put(token)
+        if token and release_token:
+            _tts_lease_put(token)
 
 
 @app.post("/api/tts/preload")
 def api_tts_preload(req: dict, request: Request):
     _require_admin(request)
-    _tts_reject_unhandled_placement(request)
-    model = (req or {}).get("model")
-    if _tts_shape_headers_present(request):
-        resolved = _tts_internal_group_resolve(
-            request, model if isinstance(model, str) else None,
-            require_accepting=True, add_ref=True)
-        return _do_preload_tts_group(resolved["entry"], resolved["token"])
+    with _tts_pre_adopt_errors(request):
+        model = (req or {}).get("model") or _tts_header_str(
+            request, _TTS_PLACE_MODEL_HEADER) or None
+        if model not in TTS_CFG_MODELS:
+            raise HTTPException(400, f"模型不存在: {model}")
+    group_ctx = _tts_request_group_context(request, model)
+    if group_ctx is not None:
+        try:
+            return _do_preload_tts_group(group_ctx["entry"], release_token=False)
+        finally:
+            _tts_lease_put(group_ctx["token"])
     return _do_preload_tts(model)
 
 
@@ -18362,6 +19137,88 @@ def _tts_authed(apikey, request):
     return _api_authed(apikey, request) or bool(_api_key_user(request))
 
 
+def _req_header_str(request, name):
+    try:
+        v = request.headers.get(name)
+    except Exception:
+        return ""
+    return v.strip() if isinstance(v, str) else ""
+
+
+def _req_query_str(request, name):
+    try:
+        v = request.query_params.get(name)
+    except Exception:
+        return ""
+    return v.strip() if isinstance(v, str) else ""
+
+
+def _req_api_identity(request, apikey=None):
+    """统一调用方身份（owner 字符串）与管理员标记。
+    支持显式 apikey、query apikey、Bearer、X-Api-Key、转发签名会话/Ticket 会话。"""
+    if request is None and not apikey:
+        return "", False
+    admin = False
+    if request is not None:
+        try:
+            admin = bool(_is_admin(request))
+        except Exception:
+            admin = False
+    explicit = apikey.strip() if isinstance(apikey, str) else ""
+    q = _req_query_str(request, "apikey") if request is not None else ""
+    xk = _req_header_str(request, "x-api-key") if request is not None else ""
+    auth = _req_header_str(request, "authorization") if request is not None else ""
+    bearer = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+    if not explicit:
+        explicit = q or xk
+    if explicit:
+        try:
+            ok, info = _key_valid(explicit)
+        except Exception:
+            ok, info = False, None
+        if not ok or not info or info.get("name") == "anonymous":
+            return "", False
+        if info.get("is_admin") or info.get("role") == "admin":
+            admin = True
+        return "key:" + _hash_key(explicit), admin
+    if xk:
+        try:
+            ok, info = _key_valid(xk)
+        except Exception:
+            ok, info = False, None
+        if ok and info and info.get("name") != "anonymous":
+            if info.get("is_admin") or info.get("role") == "admin":
+                admin = True
+            return "key:" + _hash_key(xk), admin
+    if bearer:
+        try:
+            ok, info = _key_valid(bearer)
+        except Exception:
+            ok, info = False, None
+        if ok and info and info.get("name") != "anonymous":
+            if info.get("is_admin") or info.get("role") == "admin":
+                admin = True
+            return "key:" + _hash_key(bearer), admin
+    if request is not None:
+        try:
+            user = _request_user(request)
+        except Exception:
+            user = {}
+        if isinstance(user, dict) and user:
+            uid = str(user.get("id") or user.get("username") or "")
+            if uid:
+                if user.get("is_admin"):
+                    admin = True
+                return "user:" + uid, admin
+        try:
+            if _admin_token_ok(request):
+                return "token:admin", True
+        except Exception:
+            pass
+    return "", admin
+
+
+
 class TTSSpeakReq(BaseModel):
     variant: str = "custom"
     text: str = ""
@@ -18550,8 +19407,30 @@ def api_tts_status(request: Request = None):
 def api_tts_load(request: Request, apikey: Optional[str] = None):
     if not _tts_authed(apikey, request):
         raise HTTPException(401, "需要登录或 API Key")
-    _tts_reject_unhandled_placement(request)
-    _tts_reject_unhandled_group_context(request)
+    group_ctx = _tts_request_group_context(
+        request, _tts_header_str(request, _TTS_PLACE_MODEL_HEADER) or None)
+    if group_ctx is not None:
+        entry = group_ctx["entry"]
+        try:
+            model = entry.get("model")
+            if model == "qwen3-tts":
+                with _tts_obs_extra_load():
+                    ok = _tts_begin_request(timeout=600, group=entry)
+                    if ok:
+                        _tts_end_request(group=entry)
+                if not ok:
+                    raise HTTPException(503, _tts.get("error") or "TTS 启动失败")
+            else:
+                code, resp = _gw_post_group(
+                    "/api/load", json.dumps({"model": model}).encode(),
+                    "application/json", timeout=900, group=entry)
+                if code != 200:
+                    raise HTTPException(code if code >= 400 else 503,
+                                        resp.decode("utf-8", "ignore")[:200])
+            return {"ok": True, "state": _tts["state"],
+                    "group_id": entry.get("group_id")}
+        finally:
+            _tts_lease_put(group_ctx["token"])
     tok = _tts_lease_acquire(int(_settings.get("queue_timeout") or 600),
                              observe_wait=True)
     if not tok:
@@ -18572,23 +19451,63 @@ def api_tts_load(request: Request, apikey: Optional[str] = None):
 def api_tts_unload(request: Request, apikey: Optional[str] = None):
     if not _tts_authed(apikey, request):
         raise HTTPException(401, "需要登录或 API Key")
-    _tts_reject_unhandled_placement(request)
-    if _tts_shape_headers_present(request):
+    # 受信形状头（本机网关代理回调）无 placement 头时按组解析（不增加引用）
+    if (not _tts_header_str(request, _TTS_PLACE_HEADER)
+            and _tts_shape_headers_present(request)):
         resolved = _tts_internal_group_resolve(
             request, None, require_accepting=False, add_ref=False,
             allow_missing=True)
-        meta = resolved["meta"]
-        if meta["model"] != "qwen3-tts":
-            raise HTTPException(400, "unload 组模型必须为 qwen3-tts")
         entry = resolved["entry"]
         if entry is None:
             return {"ok": True, "already": True, "state": _tts["state"]}
+        if entry.get("model") != "qwen3-tts":
+            code, resp = _gw_post_group(
+                "/api/unload", json.dumps({
+                    "model": entry.get("model"),
+                    "group_id": entry.get("group_id"),
+                    "gpus": list(entry.get("gpus") or []),
+                    "workers": int(entry.get("workers") or 0),
+                    "mem_budget_mb": int(entry.get("mem_budget_mb") or 0),
+                }).encode(), "application/json", timeout=120, group=entry)
+            if code != 200:
+                raise HTTPException(code if code >= 400 else 503,
+                                    resp.decode("utf-8", "ignore")[:200])
+            return {"ok": True, "state": _tts["state"],
+                    "group_id": entry.get("group_id")}
         specs = [dict(w) for w in (entry.get("worker_specs") or [])]
         _tts_stop(specs=specs, reset_error=False)
         if not _tts_local_workers_stopped(specs=specs):
             raise HTTPException(503, "TTS 组 worker 停止未确认")
         return {"ok": True, "state": _tts["state"],
                 "group_id": entry.get("group_id")}
+    group_ctx = _tts_request_group_context(request, None)
+    if group_ctx is not None:
+        entry = group_ctx["entry"]
+        try:
+            if entry.get("model") != "qwen3-tts":
+                code, resp = _gw_post_group(
+                    "/api/unload", json.dumps({
+                        "model": entry.get("model"),
+                        "group_id": entry.get("group_id"),
+                        "gpus": list(entry.get("gpus") or []),
+                        "workers": int(entry.get("workers") or 0),
+                        "mem_budget_mb": int(entry.get("mem_budget_mb") or 0),
+                    }).encode(), "application/json", timeout=120,
+                    group=entry)
+                if code != 200:
+                    raise HTTPException(code if code >= 400 else 503,
+                                        resp.decode("utf-8", "ignore")[:200])
+                return {"ok": True, "state": _tts["state"],
+                        "group_id": entry.get("group_id")}
+            # 只停本组 worker specs，绝不调用 _tts_stop() 误伤其它组
+            specs = [dict(w) for w in (entry.get("worker_specs") or [])]
+            _tts_stop(specs=specs, reset_error=False)
+            if not _tts_local_workers_stopped(specs=specs):
+                raise HTTPException(503, "TTS 组 worker 停止未确认")
+            return {"ok": True, "state": _tts["state"],
+                    "group_id": entry.get("group_id")}
+        finally:
+            _tts_lease_put(group_ctx["token"])
     _tts_stop()
     return {"ok": True, "state": _tts["state"]}
 
@@ -21661,6 +22580,7 @@ def _tts_group_new_entry_locked(lid, ep, exp, meta, specs, users=1,
         "active": 0, "pending": 0,
         "waiting_since": {}, "worker_specs": [dict(w) for w in specs],
         "hold_token": None, "operation_id": None, "center_released": None,
+        "placement_id": str(meta.get("placement_id") or ""),
         "created": time.time(),
     }
     key = str(store_key) if store_key is not None else str(lid)
@@ -21742,6 +22662,8 @@ def _tts_group_install_adopt_locked(d, meta, specs, pid):
             raise HTTPException(503, "TTS 组已停止新放置")
         existing["users"] = int(existing.get("users") or 0) + 1
         existing["expires"] = max(float(existing.get("expires") or 0.0), exp)
+        if not existing.get("placement_id"):
+            existing["placement_id"] = str(pid or "")
         return existing
     if _tts_group_lookup_locked(lid, ep) is not None:
         raise HTTPException(503, "TTS 组已停止新放置")
@@ -21835,7 +22757,8 @@ def _tts_adopt_placement(request, model=None):
         if orphan is not None:
             _tts_group_start_release_retry(orphan)
         raise
-    return {"entry": entry, "token": f"{lid}:{ep}", "model": meta["model"]}
+    return {"entry": entry, "token": f"{lid}:{ep}", "model": meta["model"],
+            "placement_id": pid}
 
 
 @contextlib.contextmanager
@@ -21970,14 +22893,30 @@ def _tts_internal_group_resolve(request, model=None, *, require_accepting=True,
 
 
 def _node_legacy_placement_blocked(domain):
-    """节点域已有中心 placement 组租约/hold 时，拒绝无 placement 头的 legacy 请求，
-    防止旧直连绕过组 hold 使用同一张卡（不与 adopt 双轨）。"""
+    """仅当该域存在**活跃**中心 placement 组占用（有在途引用/active/pending 或
+    正在释放）时，拒绝会竞争的 legacy 提交；历史驻留条目（users=0 且无在途）
+    不再永久拒绝单活兼容的旧直连请求（R2）。"""
     if APP_ROLE != "node":
         return False
     dom = str(domain or "").upper()
+
+    def _active_entry(e):
+        if not isinstance(e, dict):
+            return False
+        try:
+            if int(e.get("users") or 0) > 0:
+                return True
+            if int(e.get("active") or 0) > 0:
+                return True
+            if int(e.get("pending") or 0) > 0:
+                return True
+        except (TypeError, ValueError):
+            return True
+        return bool(e.get("releasing") or e.get("stopping"))
+
     if dom == "TTS":
         with _TTS_LEASE_CV:
-            return any(isinstance(e, dict) for e in _TTS_GROUPS.values())
+            return any(_active_entry(e) for e in _TTS_GROUPS.values())
     if dom in ("IMG", "VID"):
         with _IMG_GROUPS_LOCK:
             for e in _IMG_GROUPS.values():
@@ -21985,11 +22924,12 @@ def _node_legacy_placement_blocked(domain):
                     continue
                 ed = str(e.get("domain") or "IMG").upper()
                 if (dom == "VID" and ed == "VID") or (dom == "IMG" and ed == "IMG"):
-                    return True
+                    if _active_entry(e):
+                        return True
             return False
     if dom == "ASR":
         with _ASR_GROUPS_LOCK:
-            return any(isinstance(e, dict) for e in _ASR_GROUPS.values())
+            return any(_active_entry(e) for e in _ASR_GROUPS.values())
     return False
 
 
@@ -22007,7 +22947,8 @@ def _tts_request_group_context(request, model=None):
         return None
     entry = resolved["entry"]
     return {"entry": entry, "token": resolved["token"],
-            "model": entry["model"]}
+            "model": entry["model"],
+            "placement_id": entry.get("placement_id") or ""}
 
 
 def _tts_reject_unhandled_group_context(request, reason="该 TTS 入口尚未支持组上下文"):
@@ -22016,6 +22957,25 @@ def _tts_reject_unhandled_group_context(request, reason="该 TTS 入口尚未支
     if not _tts_gateway_dispatched(request):
         raise HTTPException(403, "TTS 组上下文必须来自受信网关代理")
     raise HTTPException(400, reason)
+
+
+def _tts_register_voice_object(ctx, voice_id, local_path=None):
+    """节点：克隆/设计音色/LoRA 创建后按当前 placement 注册中心 kind=voice 对象。"""
+    if not isinstance(ctx, dict) or not voice_id:
+        return None
+    if not str(ctx.get("placement_id") or ""):
+        return None
+    try:
+        reg = _node_objects_register(ctx, [{
+            "kind": "voice", "local_id": str(voice_id),
+            "local_path": local_path or
+            f"/api/tts/clone_voices/{voice_id}/audio",
+            "status": "done",
+        }])
+        return reg.get(("voice", str(voice_id)))
+    except Exception:
+        logger.warning("TTS 音色对象注册失败: %s", voice_id, exc_info=True)
+        return None
 
 
 def _tts_group_request_release(group_id_or_lid):
@@ -24993,7 +25953,7 @@ def _list_voices():
 
 
 def _save_voice(wav_path, ref_text, name="", description="",
-                x_vector_only_mode=False):
+                x_vector_only_mode=False, owner=None):
     """把已转好的 24k 单声道 WAV 注册为可复用音色。"""
     voice_id = "v_" + uuid.uuid4().hex[:16]
     dst_wav, dst_meta = _voice_paths(voice_id)
@@ -25013,7 +25973,7 @@ def _save_voice(wav_path, ref_text, name="", description="",
             "ref_text": ref_text or "", "file": os.path.basename(dst_wav),
             "duration": duration, "created": time.time(),
             "x_vector_only_mode": bool(x_vector_only_mode),
-            "description": description or ""}
+            "description": description or "", "owner": owner or ""}
     with open(dst_meta, "w", encoding="utf-8") as f:
         json.dump(meta, f, ensure_ascii=False, indent=2)
     return meta
@@ -25104,7 +26064,7 @@ def _pack_batch_groups(items, max_tokens, max_items):
     return batches
 
 
-def _run_tts_batch(req):
+def _prepare_tts_batch(req):
     if not req.items:
         raise HTTPException(400, "items 不能为空")
     if len(req.items) > 200:
@@ -25130,8 +26090,13 @@ def _run_tts_batch(req):
     max_tokens = max(512, min(30000, int(req.max_batch_tokens)))
     max_items = max(1, min(16, int(req.max_batch_items)))
     batches = _pack_batch_groups(req.items, max_tokens, max_items)
+    return batches
 
-    if not _tts_begin_request(timeout=600):
+
+def _run_tts_batch(req, prepared=None, group_ctx=None):
+    batches = prepared if prepared is not None else _prepare_tts_batch(req)
+    group_entry = group_ctx["entry"] if group_ctx is not None else None
+    if not _tts_begin_request(timeout=600, group=group_entry):
         raise HTTPException(503, _tts.get("error") or "TTS 资源繁忙，请稍后重试")
     try:
         job_id = uuid.uuid4().hex
@@ -25171,8 +26136,13 @@ def _run_tts_batch(req):
                             results.append({"id": it.id, "file": None,
                                             "duration": 0, "error": err})
 
+        if group_entry is not None:
+            lane_workers = [dict(w) for w in (group_entry.get("worker_specs")
+                                              or [])]
+        else:
+            lane_workers = list(TTS_WORKERS)
         threads = [threading.Thread(target=_lane, args=(w["port"],), daemon=True)
-                   for w in TTS_WORKERS]
+                   for w in lane_workers]
         for t in threads:
             t.start()
         for t in threads:
@@ -25195,23 +26165,29 @@ def _run_tts_batch(req):
             headers={"Content-Disposition":
                      f'attachment; filename="tts_{job_id}.zip"'})
     finally:
-        _tts_end_request()
+        _tts_end_request(group=group_entry)
 
 
 @app.post("/api/tts/batch")
 def api_tts_batch(req: TTSBatchReq, request: Request):
     if not _tts_authed(req.apikey, request):
         raise HTTPException(401, "需要登录或 API Key")
-    _tts_reject_unhandled_placement(request)
-    _tts_reject_unhandled_group_context(request)
-    # 批量任务同时占用所有 TTS worker 槽位
+    with _tts_pre_adopt_errors(request):
+        prepared = _prepare_tts_batch(req)
+    group_ctx = _tts_request_group_context(request, "qwen3-tts")
+    if group_ctx is not None:
+        try:
+            return _run_tts_batch(req, prepared, group_ctx)
+        finally:
+            _tts_lease_put(group_ctx["token"])
+    # legacy 无 placement：同时占用所有 TTS worker 槽位
     with _admit("tts", weight=max(1, len(TTS_WORKERS))):
         tok = _tts_lease_acquire(
             int(_settings.get("queue_timeout") or 600))
         if not tok:
             raise HTTPException(503, "TTS 等待 GPU 租约超时")
         try:
-            return _run_tts_batch(req)
+            return _run_tts_batch(req, prepared)
         finally:
             _tts_lease_put(tok)
 
@@ -25225,49 +26201,71 @@ def api_tts_clone_voice(request: Request,
                         ref_audio: UploadFile = File(...)):
     if not _tts_authed(apikey, request):
         raise HTTPException(401, "需要登录或 API Key")
-    _tts_reject_unhandled_placement(request)
-    if _tts_shape_headers_present(request):
-        _tts_internal_group_resolve(
-            request, None, require_accepting=False, add_ref=False,
-            allow_missing=True)
-    xv = (x_vector_only_mode or "").lower() in ("1", "true", "yes", "on")
-    if not xv and not (ref_text or "").strip():
-        raise HTTPException(400, "注册克隆音色需要 ref_text，或启用 x_vector_only_mode")
-    if len(ref_text or "") > 2000:
-        raise HTTPException(400, "ref_text 不能超过 2000 字")
-    data = ref_audio.file.read(TTS_MAX_UPLOAD + 1)
-    if len(data) > TTS_MAX_UPLOAD:
-        raise HTTPException(400, f"参考音频超过 {TTS_MAX_UPLOAD // (1024 * 1024)}MB")
-    suffix = os.path.splitext(ref_audio.filename or "ref.wav")[1].lower()
-    if not re.fullmatch(r"\.[a-z0-9]{1,8}", suffix):
-        suffix = ".wav"
-    fd, tmp = tempfile.mkstemp(prefix="imagehub-voice-", suffix=suffix)
-    converted = tmp + ".wav"
+    with _tts_pre_adopt_errors(request):
+        xv = (x_vector_only_mode or "").lower() in ("1", "true", "yes", "on")
+        if not xv and not (ref_text or "").strip():
+            raise HTTPException(400, "注册克隆音色需要 ref_text，或启用 x_vector_only_mode")
+        if len(ref_text or "") > 2000:
+            raise HTTPException(400, "ref_text 不能超过 2000 字")
+        data = ref_audio.file.read(TTS_MAX_UPLOAD + 1)
+        if len(data) > TTS_MAX_UPLOAD:
+            raise HTTPException(400, f"参考音频超过 {TTS_MAX_UPLOAD // (1024 * 1024)}MB")
+        suffix = os.path.splitext(ref_audio.filename or "ref.wav")[1].lower()
+        if not re.fullmatch(r"\.[a-z0-9]{1,8}", suffix):
+            suffix = ".wav"
+    group_ctx = _tts_request_group_context(request, None)
     try:
-        with os.fdopen(fd, "wb") as f:
-            f.write(data)
-        _convert_ref_to_wav(tmp, converted)
-        meta = _save_voice(converted, ref_text, name, x_vector_only_mode=xv)
-        return JSONResponse({"ok": True, **meta})
+        # 提交/注册期间持有组引用；adopt 后失败不得返回 not_admitted
+        fd, tmp = tempfile.mkstemp(prefix="imagehub-voice-", suffix=suffix)
+        converted = tmp + ".wav"
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+            _convert_ref_to_wav(tmp, converted)
+            owner_id, _adm = _req_api_identity(request, apikey)
+            meta = _save_voice(converted, ref_text, name,
+                               x_vector_only_mode=xv, owner=owner_id)
+            if group_ctx is not None:
+                _tts_register_voice_object(
+                    group_ctx, meta["id"],
+                    f"/api/tts/clone_voices/{meta['id']}/audio")
+            return JSONResponse({"ok": True, **meta})
+        finally:
+            for p in (tmp, converted):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
     finally:
-        for p in (tmp, converted):
-            try:
-                os.remove(p)
-            except OSError:
-                pass
+        if group_ctx is not None:
+            _tts_lease_put(group_ctx["token"])
 
 
 @app.get("/api/tts/clone_voices")
 def api_tts_clone_voices(request: Request, apikey: Optional[str] = None):
     if not _tts_authed(apikey, request):
         raise HTTPException(401, "需要登录或 API Key")
-    # 只返回展示所需字段；ref_text / description / 路径不回传给调用方
+    owner_id, admin = _req_api_identity(request, apikey)
+    # 只返回展示所需字段；ref_text / description / 路径 / owner 不回传给调用方
     voices = []
     for v in _list_voices():
+        vowner = str(v.get("owner") or "")
+        if APP_ROLE == "node" and not admin and vowner and vowner != owner_id:
+            continue
         voices.append({k: v.get(k) for k in
                        ("id", "name", "duration", "created",
                         "x_vector_only_mode")})
     return {"voices": voices}
+
+
+def _tts_voice_visible(voice_meta, request, apikey):
+    owner_id, admin = _req_api_identity(request, apikey)
+    if admin:
+        return True
+    vowner = str((voice_meta or {}).get("owner") or "")
+    if APP_ROLE != "node" and not vowner:
+        return True
+    return bool(vowner) and vowner == owner_id
 
 
 @app.get("/api/tts/clone_voices/{voice_id}/audio")
@@ -25277,6 +26275,8 @@ def api_tts_clone_voice_audio(voice_id: str, request: Request,
         raise HTTPException(401, "需要登录或 API Key")
     wav, _ = _voice_paths(voice_id)
     if not wav or not os.path.isfile(wav):
+        raise HTTPException(404, "音色不存在")
+    if not _tts_voice_visible(_load_voice(voice_id), request, apikey):
         raise HTTPException(404, "音色不存在")
     return FileResponse(wav, media_type="audio/wav",
                         filename=f"{voice_id}.wav")
@@ -25289,6 +26289,8 @@ def api_tts_clone_voice_delete(voice_id: str, request: Request,
         raise HTTPException(401, "需要登录或 API Key")
     wav, meta = _voice_paths(voice_id)
     if not wav:
+        raise HTTPException(404, "音色不存在")
+    if not _tts_voice_visible(_load_voice(voice_id), request, apikey):
         raise HTTPException(404, "音色不存在")
     for p in (wav, meta):
         try:
@@ -25303,76 +26305,90 @@ def api_tts_design_voice(req: TTSDesignReq, request: Request):
     """Design 一次 → 存为 Clone 音色，后续所有 lane 复用同一参考音频。"""
     if not _tts_authed(req.apikey, request):
         raise HTTPException(401, "需要登录或 API Key")
-    _tts_reject_unhandled_placement(request)
-    model = (req.model or "qwen3-tts").strip()
-    if model not in DESIGN_CAPABLE_MODELS:
-        raise HTTPException(400, f"模型 {model} 不支持声音设计")
-    if not _tts_model_enabled(model):
-        raise HTTPException(400, f"模型 {model} 未启用")
-    if not (req.description or "").strip():
-        raise HTTPException(400, "description 不能为空")
-    if len(req.description) > 1000:
-        raise HTTPException(400, "description 不能超过 1000 字")
-    if not (req.sample_text or "").strip():
-        raise HTTPException(400, "sample_text 不能为空")
-    if len(req.sample_text) > 2000:
-        raise HTTPException(400, "sample_text 不能超过 2000 字")
-    if len(req.name or "") > 256:
-        raise HTTPException(400, "name 不能超过 256 字")
-    t0 = time.time()
-    if model == "qwen3-tts":
-        payload = {"variant": "design", "text": req.sample_text,
-                   "language": req.language, "speaker": None,
-                   "instruct": req.description}
-        group_ctx = _tts_request_group_context(request, "qwen3-tts")
-        if group_ctx is not None:
-            entry = group_ctx["entry"]
-            ports = [int(w["port"])
-                     for w in (entry.get("worker_specs") or [])]
-            port = _tts_pick_worker(0, ports=ports)
-            code, body, _ = _tts_generation(
-                lambda: _tts_call("POST", "/api/tts/speak", body=payload,
-                                  timeout=1800, port=port),
-                gateway_dispatched=_tts_gateway_dispatched(request),
-                group=entry, group_token=group_ctx["token"])
-        else:
-            port = _tts_pick_worker(0)
-            code, body, _ = _tts_generation(
-                lambda: _tts_call("POST", "/api/tts/speak", body=payload,
-                                  timeout=1800, port=port),
-                gateway_dispatched=_tts_gateway_dispatched(request))
-    else:
-        _tts_reject_unhandled_group_context(request)
-        # 网关设计（Breeze/CosyVoice3/MOSS-VG）：无参考音频，按描述生成样本，
-        # 保存为本地设计音色；后续合成复用同一参考音频，避免每卡音色漂移。
-        payload = json.dumps({"model": model, "text": req.sample_text,
-                              "language": req.language,
-                              "instruct": req.description}).encode()
-        code, body = _gw_post("/api/speak", payload, "application/json",
-                              timeout=1800)
-    elapsed = time.time() - t0
-    if code != 200:
-        detail = (_tts_detail(body) if model == "qwen3-tts"
-                  else body.decode("utf-8", "ignore")[:200])
-        raise HTTPException(code if code >= 400 else 503, detail)
-    voice_id = "v_" + uuid.uuid4().hex[:16]
-    wav, meta = _voice_paths(voice_id)
-    os.makedirs(TTS_VOICES_DIR, exist_ok=True)
-    with open(wav, "wb") as f:
-        f.write(body)
+    with _tts_pre_adopt_errors(request):
+        model = (req.model or "qwen3-tts").strip()
+        if model not in DESIGN_CAPABLE_MODELS:
+            raise HTTPException(400, f"模型 {model} 不支持声音设计")
+        if not _tts_model_enabled(model):
+            raise HTTPException(400, f"模型 {model} 未启用")
+        if not (req.description or "").strip():
+            raise HTTPException(400, "description 不能为空")
+        if len(req.description) > 1000:
+            raise HTTPException(400, "description 不能超过 1000 字")
+        if not (req.sample_text or "").strip():
+            raise HTTPException(400, "sample_text 不能为空")
+        if len(req.sample_text) > 2000:
+            raise HTTPException(400, "sample_text 不能超过 2000 字")
+        if len(req.name or "") > 256:
+            raise HTTPException(400, "name 不能超过 256 字")
+    group_ctx = _tts_request_group_context(request, model)
     try:
-        with wave.open(wav, "rb") as w:
-            duration = round(w.getnframes() / float(w.getframerate()), 2)
-    except Exception:
-        duration = 0.0
-    data = {"id": voice_id, "name": req.name or voice_id, "model": model,
-            "ref_text": req.sample_text, "file": os.path.basename(wav),
-            "duration": duration, "created": time.time(),
-            "x_vector_only_mode": False,
-            "description": req.description, "elapsed": round(elapsed, 1)}
-    with open(meta, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
-    return {"ok": True, **data}
+        t0 = time.time()
+        if model == "qwen3-tts":
+            payload = {"variant": "design", "text": req.sample_text,
+                       "language": req.language, "speaker": None,
+                       "instruct": req.description}
+            if group_ctx is not None:
+                entry = group_ctx["entry"]
+                ports = [int(w["port"])
+                         for w in (entry.get("worker_specs") or [])]
+                port = _tts_pick_worker(0, ports=ports)
+                code, body, _ = _tts_generation(
+                    lambda: _tts_call("POST", "/api/tts/speak", body=payload,
+                                      timeout=1800, port=port),
+                    gateway_dispatched=_tts_gateway_dispatched(request),
+                    group=entry, group_token="")
+            else:
+                port = _tts_pick_worker(0)
+                code, body, _ = _tts_generation(
+                    lambda: _tts_call("POST", "/api/tts/speak", body=payload,
+                                      timeout=1800, port=port),
+                    gateway_dispatched=_tts_gateway_dispatched(request))
+        else:
+            # 网关设计（Breeze/CosyVoice3/MOSS-VG）：无参考音频，按描述生成样本，
+            # 保存为本地设计音色；后续合成复用同一参考音频，避免每卡音色漂移。
+            payload = json.dumps({"model": model, "text": req.sample_text,
+                                  "language": req.language,
+                                  "instruct": req.description}).encode()
+            if group_ctx is not None:
+                code, body = _gw_post(
+                    "/api/speak", payload, "application/json", timeout=1800,
+                    group=group_ctx["entry"])
+            else:
+                code, body = _gw_post(
+                    "/api/speak", payload, "application/json", timeout=1800)
+        elapsed = time.time() - t0
+        if code != 200:
+            detail = (_tts_detail(body) if model == "qwen3-tts"
+                      else body.decode("utf-8", "ignore")[:200])
+            raise HTTPException(code if code >= 400 else 503, detail)
+        voice_id = "v_" + uuid.uuid4().hex[:16]
+        wav, meta = _voice_paths(voice_id)
+        os.makedirs(TTS_VOICES_DIR, exist_ok=True)
+        with open(wav, "wb") as f:
+            f.write(body)
+        try:
+            with wave.open(wav, "rb") as w:
+                duration = round(w.getnframes() / float(w.getframerate()), 2)
+        except Exception:
+            duration = 0.0
+        owner_id, _adm = _req_api_identity(request, req.apikey)
+        data = {"id": voice_id, "name": req.name or voice_id, "model": model,
+                "ref_text": req.sample_text, "file": os.path.basename(wav),
+                "duration": duration, "created": time.time(),
+                "x_vector_only_mode": False,
+                "description": req.description,
+                "elapsed": round(elapsed, 1), "owner": owner_id}
+        with open(meta, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        if group_ctx is not None:
+            _tts_register_voice_object(
+                group_ctx, voice_id,
+                f"/api/tts/clone_voices/{voice_id}/audio")
+        return {"ok": True, **data}
+    finally:
+        if group_ctx is not None:
+            _tts_lease_put(group_ctx["token"])
 
 
 _GW_PASSTHROUGH_PATHS = (
@@ -25527,13 +26543,8 @@ def _gw_validate_body(p, body):
 
 @app.api_route("/api/tts/gw/{path:path}", methods=["GET", "POST", "DELETE"])
 async def api_tts_gw(path: str, request: Request):
-    """网关透传：VoiceHub 的 /api/models、/api/speak、/api/voices/* 等。
-
-    只转发白名单路径与二进制响应；GPU 请求纳入 TTS 租约。调用方 ImageHub
-    API Key 在这里校验后丢弃，改用网关服务 Key（节点网关不读中心 PG）。
-    """
+    """网关透传：白名单路径与二进制响应；placement 组统一 adopt 并转发组头。"""
     caller = _gw_caller(request)
-    has_placement = bool(_tts_header_str(request, _TTS_PLACE_HEADER))
     body = b""
     with _tts_pre_adopt_errors(request):
         if not _gw_path_allowed(path):
@@ -25553,26 +26564,45 @@ async def api_tts_gw(path: str, request: Request):
             raise HTTPException(413, "请求体过大")
         if request.method != "GET":
             _gw_validate_body(p, body)
-        if has_placement and p not in ("api/speak", "api/load"):
-            _tts_reject_unhandled_placement(
-                request, "该网关路径不支持 placement 组")
+    body_model = None
+    try:
+        if body:
+            parsed = json.loads(body.decode("utf-8"))
+            if isinstance(parsed, dict) and isinstance(parsed.get("model"), str):
+                body_model = parsed.get("model").strip() or None
+    except Exception:
+        body_model = None
     need_lease = any(p == x or p.startswith(x) for x in _GW_LEASE_PATHS)
     lease = ""
-    placement_ctx = None
-    if has_placement:
-        body_model = None
-        try:
-            if body:
-                parsed = json.loads(body.decode("utf-8"))
-                if isinstance(parsed, dict) and isinstance(parsed.get("model"), str):
-                    body_model = parsed.get("model").strip() or None
-        except Exception:
-            body_model = None
+    if request.method == "GET":
+        placement_ctx = None
+    else:
+        ctx_model = body_model
+        if isinstance(ctx_model, str) and ctx_model:
+            ctx_model = _TTS_MODEL_ALIASES.get(ctx_model.lower(), ctx_model)
         placement_ctx = await run_in_threadpool(
-            _tts_adopt_placement, request, body_model)
-        if placement_ctx is not None:
-            lease = placement_ctx["token"]
-    elif need_lease:
+            _tts_request_group_context, request, ctx_model)
+    if placement_ctx is not None:
+        entry = placement_ctx["entry"]
+        lease = placement_ctx["token"]
+        # api/unload 网关按 body scope 识别组：补齐组字段（头部组头仍全量转发）
+        if p == "api/unload" and request.method != "GET":
+            try:
+                parsed = json.loads(body.decode("utf-8") or "{}")
+                if not isinstance(parsed, dict):
+                    parsed = {}
+            except Exception:
+                parsed = {}
+            parsed.update({
+                "model": entry.get("model"),
+                "group_id": entry.get("group_id"),
+                "gpus": list(entry.get("gpus") or []),
+                "workers": int(entry.get("workers") or 0),
+                "mem_budget_mb": int(entry.get("mem_budget_mb") or 0),
+            })
+            body = json.dumps(parsed, ensure_ascii=False).encode("utf-8")
+    elif request.method != "GET" and need_lease:
+        # placement 路径上由 _tts_request_group_context 放行；legacy 路径维持原 acquire
         lease = await run_in_threadpool(
             _tts_lease_acquire,
             int(_settings.get("queue_timeout") or 600), observe_wait=True)
@@ -25582,9 +26612,6 @@ async def api_tts_gw(path: str, request: Request):
     if placement_ctx is not None:
         entry = placement_ctx["entry"]
         rejected = False
-        # qwen3-tts 经网关代理时，真正的组活动由代理回调 /api/tts/speak
-        # （_tts_generation(group=...)）登记，父转发不得重复计数；
-        # 其它网关模型由父转发布记组 active。
         track_parent_active = placement_ctx["model"] != "qwen3-tts"
         with _TTS_LEASE_CV:
             cur = _TTS_GROUPS.get(entry.get("id"))
@@ -25600,13 +26627,10 @@ async def api_tts_gw(path: str, request: Request):
                 rejected = True
         if rejected:
             _tts_lease_put(lease)
-            # adopt 已成功后再停止属于已接单失败，不能回 not_admitted
             raise HTTPException(503, "TTS 组已停止新放置")
     try:
         if placement_ctx is not None and \
                 placement_ctx["model"] == "qwen3-tts":
-            # 确保 qwen 组本地 worker 就绪（真实绑定组卡），再转发网关；
-            # 网关 qwen 代理回调携带组头，不再二次 acquire(default)。
             ok_ready = await run_in_threadpool(
                 _tts_group_prepare_ready, placement_ctx["entry"])
             if not ok_ready:
@@ -25615,8 +26639,6 @@ async def api_tts_gw(path: str, request: Request):
         gw = os.environ.get("TTS_GATEWAY_URL", "http://127.0.0.1:5576")
         key = os.environ.get("TTS_GATEWAY_KEY", "")
         url = gw + "/" + p
-        # query 只信 scope["query_string"]（request.url.query 由 Host 头重拼，
-        # Host 含 ? 时会被带偏）
         raw_query = _forward_raw_query(request)
         if raw_query:
             url += "?" + raw_query
@@ -25633,17 +26655,10 @@ async def api_tts_gw(path: str, request: Request):
         if key:
             headers["X-Api-Key"] = key
         if placement_ctx is not None:
-            entry = placement_ctx["entry"]
-            headers["X-Aster-Group-Id"] = entry["group_id"]
-            headers["X-Aster-Model"] = entry["model"]
-            headers["X-Aster-Gpus"] = ",".join(
-                str(g) for g in entry["gpus"])
-            headers["X-Aster-Workers"] = str(entry["workers"])
-            headers["X-Aster-Mem-Budget-Mb"] = str(
-                int(entry.get("mem_budget_mb") or 0))
+            headers.update(_tts_group_forward_headers(placement_ctx["entry"]))
         rq = urllib.request.Request(
-            url, data=body if body else None, headers=headers,
-            method=request.method)
+            url, data=body if body and request.method != "GET" else None,
+            headers=headers, method=request.method)
 
         def _do():
             try:
@@ -25655,6 +26670,21 @@ async def api_tts_gw(path: str, request: Request):
                         e.read())
 
         status, hdrs, data = await run_in_threadpool(_do)
+        if placement_ctx is not None:
+            entry = placement_ctx["entry"]
+            if status == 200 and p in ("api/voices/clone",
+                                       "api/voices/design",
+                                       "api/lora/upload"):
+                try:
+                    rd = json.loads(data.decode("utf-8"))
+                    vid = str(rd.get("id") or rd.get("adapter_id") or "")
+                except Exception:
+                    vid = ""
+                if vid:
+                    path_hint = (f"/api/tts/clone_voices/{vid}/audio"
+                                 if p.startswith("api/voices")
+                                 else f"/api/tts/gw/api/lora/{vid}")
+                    _tts_register_voice_object(placement_ctx, vid, path_hint)
         if placement_ctx is not None and status in (400, 429, 503):
             try:
                 err_body = json.loads(data.decode("utf-8"))
@@ -25730,7 +26760,9 @@ def api_tts_speak(req: TTSSpeakReq, request: Request):
     if req.store:
         try:
             _tts_save_result(req.variant, req.text, req.language, req.speaker or "",
-                             req.instruct or "", body, elapsed)
+                             req.instruct or "", body, elapsed,
+                             owner=_request_identity(request, req.apikey),
+                             placement_ctx=placement_ctx)
         except Exception:
             logger.warning("TTS 记录写入失败", exc_info=True)
     return _tts_audio_response(body)
@@ -25740,8 +26772,8 @@ def api_tts_speak(req: TTSSpeakReq, request: Request):
 def api_tts_adapter_load(req: TTSAdapterReq, request: Request):
     """把 Qwen3-TTS LoRA adapter 加载到所有 TTS worker（管理员）。"""
     _require_admin(request)
-    _tts_reject_unhandled_placement(request)
-    meta = _tts_lora_meta(req.adapter_id)
+    with _tts_pre_adopt_errors(request):
+        meta = _tts_lora_meta(req.adapter_id)
     group_ctx = _tts_request_group_context(request, "qwen3-tts")
     specs = ([dict(w) for w in (group_ctx["entry"].get("worker_specs") or [])]
              if group_ctx is not None else list(TTS_WORKERS))
@@ -25778,7 +26810,6 @@ def api_tts_adapter_load(req: TTSAdapterReq, request: Request):
 @app.post("/api/tts/adapter/unload")
 def api_tts_adapter_unload(request: Request):
     _require_admin(request)
-    _tts_reject_unhandled_placement(request)
     group_ctx = _tts_request_group_context(request, "qwen3-tts")
     try:
         workers = ([dict(w) for w in (group_ctx["entry"].get("worker_specs")
@@ -25878,7 +26909,9 @@ def api_tts_adapter_speak(req: TTSAdapterSpeakReq, request: Request):
     elapsed = time.time() - t0
     try:
         _tts_save_result("adapter", text, language, meta["adapter_id"], "",
-                         data, elapsed, model="qwen3-tts")
+                         data, elapsed, model="qwen3-tts",
+                         owner=_request_identity(request),
+                         placement_ctx=group_ctx)
     except Exception:
         logger.warning("TTS adapter 记录写入失败", exc_info=True)
     resp = _tts_audio_response(data)
@@ -25935,7 +26968,9 @@ def api_tts_clone(request: Request,
     if code != 200:
         raise HTTPException(code if code >= 400 else 503, _tts_detail(resp))
     try:
-        _tts_save_result("clone", text, language, "", ref_text or "", resp, elapsed)
+        _tts_save_result("clone", text, language, "", ref_text or "", resp,
+                         elapsed, owner=_request_identity(request, apikey),
+                         placement_ctx=placement_ctx)
     except Exception:
         logger.warning("TTS 记录写入失败", exc_info=True)
     return _tts_audio_response(resp)
@@ -26034,7 +27069,39 @@ def _voice_label_of(v):
             else "克隆音色 · ") + (v.get("name") or v.get("id") or "")
 
 
-def _gw_post(path, data, content_type, timeout=1800):
+def _tts_group_forward_headers(entry):
+    return {
+        "X-Aster-Group-Id": str(entry.get("group_id") or ""),
+        "X-Aster-Model": str(entry.get("model") or ""),
+        "X-Aster-Gpus": ",".join(str(g) for g in (entry.get("gpus") or [])),
+        "X-Aster-Workers": str(int(entry.get("workers") or 0)),
+        "X-Aster-Mem-Budget-Mb": str(int(entry.get("mem_budget_mb") or 0)),
+    }
+
+
+def _gw_post_group(path, data, content_type, timeout=1800, group=None):
+    """组作用域网关 POST：携带 X-Aster 形状头，绝不 acquire legacy 默认租约。"""
+    gw = os.environ.get("TTS_GATEWAY_URL", "http://127.0.0.1:5576")
+    key = os.environ.get("TTS_GATEWAY_KEY", "")
+    headers = {"Content-Type": content_type, "X-Api-Key": key}
+    if group is not None:
+        headers.update(_tts_group_forward_headers(group))
+    rq = urllib.request.Request(gw + path, data=data, method="POST",
+                                headers=headers)
+    try:
+        with _AGENT_OPENER.open(rq, timeout=timeout) as r:
+            return r.status, r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read()
+    except Exception:
+        logger.warning("TTS 网关不可达", exc_info=True)
+        raise HTTPException(503, "TTS 网关不可达")
+
+
+def _gw_post(path, data, content_type, timeout=1800, group=None):
+    if group is not None:
+        return _gw_post_group(path, data, content_type, timeout=timeout,
+                              group=group)
     gw = os.environ.get("TTS_GATEWAY_URL", "http://127.0.0.1:5576")
     key = os.environ.get("TTS_GATEWAY_KEY", "")
     tok = _tts_lease_acquire(int(_settings.get("queue_timeout") or 600),
@@ -26057,16 +27124,21 @@ def _gw_post(path, data, content_type, timeout=1800):
         _tts_lease_put(tok)
 
 
-def _gw_register_wav(model, key, name, ref_wav_bytes, ref_text=""):
+def _gw_register_wav(model, key, name, ref_wav_bytes, ref_text="", group=None):
     """把参考音频注册到网关音色库，返回网关 voice_id（按 key 缓存，音色库共享）。"""
+    cache_key = (key, str((group or {}).get("id") or "")) if group else key
     with _gw_voice_lock:
-        hit = _gw_voice_cache.get(key)
+        hit = _gw_voice_cache.get(cache_key)
     if hit:
         return hit
     body, ctype = _multipart_encode(
         {"model": model, "name": name or key or "", "ref_text": ref_text or ""},
         {"file": ("ref.wav", ref_wav_bytes, "audio/wav")})
-    code, resp = _gw_post("/api/voices/clone", body, ctype, timeout=180)
+    if group is not None:
+        code, resp = _gw_post("/api/voices/clone", body, ctype, timeout=180,
+                              group=group)
+    else:
+        code, resp = _gw_post("/api/voices/clone", body, ctype, timeout=180)
     try:
         gid = json.loads(resp).get("id")
     except Exception:
@@ -26075,7 +27147,7 @@ def _gw_register_wav(model, key, name, ref_wav_bytes, ref_text=""):
         raise HTTPException(503, f"网关 {model} 音色注册失败: "
                                  + resp.decode("utf-8", "ignore")[:160])
     with _gw_voice_lock:
-        _gw_voice_cache[key] = gid
+        _gw_voice_cache[cache_key] = gid
     return gid
 
 
@@ -26085,34 +27157,65 @@ def _gw_register_voice(model, voice, ref_wav_bytes):
                             ref_wav_bytes, voice.get("ref_text") or "")
 
 
+def _gw_register_wav_group(model, key, name, ref_wav_bytes, ref_text,
+                           group):
+    return _gw_register_wav(model, key, name, ref_wav_bytes, ref_text,
+                            group=group)
+
+
+def _gw_register_voice_group(model, voice, ref_wav_bytes, group):
+    return _gw_register_wav(model, voice.get("id"),
+                            voice.get("name") or voice.get("id") or "",
+                            ref_wav_bytes, voice.get("ref_text") or "",
+                            group=group)
+
+
 # 以能力表为唯一事实来源，避免与 TTS_MODEL_CAPS 漂移（新增设计模型自动生效）
 DESIGN_CAPABLE_MODELS = tuple(m for m, c in TTS_MODEL_CAPS.items()
                               if c.get("design"))
 
 
-def _tts_design_item(model, text, language, description):
+def _tts_group_ports(group):
+    if not isinstance(group, dict):
+        return None
+    return [int(w["port"]) for w in (group.get("worker_specs") or [])] or None
+
+
+def _tts_design_item(model, text, language, description, group=None):
     """声音设计：qwen3-tts 走本地服务，其余走网关 instruct。"""
     label = "声音设计"
     if model == "qwen3-tts":
         payload = {"variant": "design", "text": text, "language": language,
                    "speaker": None, "instruct": description}
-        port = _tts_pick_worker()
-        code, body, _ = _tts_generation(
-            lambda: _tts_call("POST", "/api/tts/speak", body=payload,
-                              timeout=1800, port=port))
+        port = _tts_pick_worker(ports=_tts_group_ports(group))
+        if group is not None:
+            code, body, _ = _tts_generation(
+                lambda: _tts_call("POST", "/api/tts/speak", body=payload,
+                                  timeout=1800, port=port),
+                group=group, group_token="")
+        else:
+            code, body, _ = _tts_generation(
+                lambda: _tts_call("POST", "/api/tts/speak", body=payload,
+                                  timeout=1800, port=port))
         if code != 200:
             raise HTTPException(code if code >= 400 else 503, _tts_detail(body))
         return body, "design", "", label
     data = json.dumps({"model": model, "text": text, "language": language,
                        "instruct": description}).encode()
-    code, resp = _gw_post("/api/speak", data, "application/json", timeout=1800)
+    if group is not None:
+        code, resp = _gw_post("/api/speak", data, "application/json",
+                              timeout=1800, group=group)
+    else:
+        code, resp = _gw_post("/api/speak", data, "application/json",
+                              timeout=1800)
     if code != 200:
         raise HTTPException(code if code >= 400 else 503,
                             resp.decode("utf-8", "ignore")[:200])
     return resp, "design", "", label
 
 
-def _tts_clone_item(model, text, language, ref_bytes, ref_text, x_vector_only):
+def _tts_clone_item(model, text, language, ref_bytes, ref_text, x_vector_only,
+                    group=None):
     """声音克隆：qwen3-tts 走本地服务；其余模型注册到网关音色库后按 voice_id 合成。"""
     label = "声音克隆"
     if model == "qwen3-tts":
@@ -26120,19 +27223,34 @@ def _tts_clone_item(model, text, language, ref_bytes, ref_text, x_vector_only):
             {"text": text, "language": language, "ref_text": ref_text or "",
              "x_vector_only_mode": "true" if x_vector_only else "false"},
             {"ref_audio": ("ref.wav", ref_bytes, "audio/wav")})
-        port = _tts_pick_worker()
-        code, resp, _ = _tts_generation(
-            lambda: _tts_call("POST", "/api/tts/clone", data=body,
-                              content_type=ctype, timeout=1800, port=port))
+        port = _tts_pick_worker(ports=_tts_group_ports(group))
+        if group is not None:
+            code, resp, _ = _tts_generation(
+                lambda: _tts_call("POST", "/api/tts/clone", data=body,
+                                  content_type=ctype, timeout=1800, port=port),
+                group=group, group_token="")
+        else:
+            code, resp, _ = _tts_generation(
+                lambda: _tts_call("POST", "/api/tts/clone", data=body,
+                                  content_type=ctype, timeout=1800, port=port))
         if code != 200:
             raise HTTPException(code if code >= 400 else 503, _tts_detail(resp))
         return resp, "clone", "", label
     import hashlib as _hl
     key = "upload:" + _hl.sha256(ref_bytes).hexdigest()[:16]
-    gid = _gw_register_wav(model, key, label, ref_bytes, ref_text or "")
+    if group is not None:
+        gid = _gw_register_wav_group(model, key, label, ref_bytes, ref_text or "",
+                                     group)
+    else:
+        gid = _gw_register_wav(model, key, label, ref_bytes, ref_text or "")
     data = json.dumps({"model": model, "text": text, "language": language,
                        "voice_id": gid}).encode()
-    code, resp = _gw_post("/api/speak", data, "application/json", timeout=1800)
+    if group is not None:
+        code, resp = _gw_post("/api/speak", data, "application/json",
+                              timeout=1800, group=group)
+    else:
+        code, resp = _gw_post("/api/speak", data, "application/json",
+                              timeout=1800)
     if code != 200:
         raise HTTPException(code if code >= 400 else 503,
                             resp.decode("utf-8", "ignore")[:200])
@@ -26140,21 +27258,23 @@ def _tts_clone_item(model, text, language, ref_bytes, ref_text, x_vector_only):
 
 
 def _tts_job_item(kind, job, it):
+    group = job.get("group_entry")
     if kind == "design":
         return _tts_design_item(it["model"], job["text"], job["language"],
-                                job["description"])
+                                job["description"], group=group)
     if kind == "clone":
         return _tts_clone_item(it["model"], job["text"], job["language"],
                                job["ref_bytes"], job.get("ref_text", ""),
-                               job.get("xv", False))
+                               job.get("xv", False), group=group)
     req = TTSSynthItem(model=it["model"], kind=it["kind"],
                        voice_id=it.get("voice_id"), speaker=it.get("speaker"),
                        name=it.get("voice"))
-    return _tts_synth_item(req, job["text"], job["language"])
+    return _tts_synth_item(req, job["text"], job["language"], group=group)
 
 
-def _tts_synth_item(it, text, language):
+def _tts_synth_item(it, text, language, group=None):
     """按一条 {model,kind,voice_id,speaker} 合成，返回 (wav, variant, speaker, label)。"""
+    ports = _tts_group_ports(group)
     if it.model == "qwen3-tts":
         if it.kind == "preset":
             speaker = (it.speaker or it.name or "").strip()
@@ -26162,10 +27282,16 @@ def _tts_synth_item(it, text, language):
                 raise HTTPException(400, "预设音色缺少 speaker")
             payload = {"variant": "custom", "text": text, "language": language,
                        "speaker": speaker, "instruct": None}
-            port = _tts_pick_worker()
-            code, body, _ = _tts_generation(
-                lambda: _tts_call("POST", "/api/tts/speak", body=payload,
-                                  timeout=1800, port=port))
+            port = _tts_pick_worker(ports=ports)
+            if group is not None:
+                code, body, _ = _tts_generation(
+                    lambda: _tts_call("POST", "/api/tts/speak", body=payload,
+                                      timeout=1800, port=port),
+                    group=group, group_token="")
+            else:
+                code, body, _ = _tts_generation(
+                    lambda: _tts_call("POST", "/api/tts/speak", body=payload,
+                                      timeout=1800, port=port))
             if code != 200:
                 raise HTTPException(code if code >= 400 else 503, _tts_detail(body))
             return body, "custom", speaker, "自定义音色 · " + speaker
@@ -26179,10 +27305,16 @@ def _tts_synth_item(it, text, language):
             {"text": text, "language": language, "ref_text": ref_text,
              "x_vector_only_mode": "false" if ref_text else "true"},
             {"ref_audio": ("ref.wav", ref, "audio/wav")})
-        port = _tts_pick_worker()
-        code, resp, _ = _tts_generation(
-            lambda: _tts_call("POST", "/api/tts/clone", data=body,
-                              content_type=ctype, timeout=1800, port=port))
+        port = _tts_pick_worker(ports=ports)
+        if group is not None:
+            code, resp, _ = _tts_generation(
+                lambda: _tts_call("POST", "/api/tts/clone", data=body,
+                                  content_type=ctype, timeout=1800, port=port),
+                group=group, group_token="")
+        else:
+            code, resp, _ = _tts_generation(
+                lambda: _tts_call("POST", "/api/tts/clone", data=body,
+                                  content_type=ctype, timeout=1800, port=port))
         if code != 200:
             raise HTTPException(code if code >= 400 else 503, _tts_detail(resp))
         return resp, "clone", voice.get("name") or voice["id"], _voice_label_of(voice)
@@ -26193,10 +27325,18 @@ def _tts_synth_item(it, text, language):
             raise HTTPException(400, f"音色不存在: {it.voice_id}")
         with open(voice["ref_audio"], "rb") as f:
             ref = f.read()
-        gid = _gw_register_voice(it.model, voice, ref)
+        if group is not None:
+            gid = _gw_register_voice_group(it.model, voice, ref, group)
+        else:
+            gid = _gw_register_voice(it.model, voice, ref)
         payload = json.dumps({"model": it.model, "text": text,
                               "language": language, "voice_id": gid}).encode()
-        code, resp = _gw_post("/api/speak", payload, "application/json", timeout=1800)
+        if group is not None:
+            code, resp = _gw_post("/api/speak", payload, "application/json",
+                                  timeout=1800, group=group)
+        else:
+            code, resp = _gw_post("/api/speak", payload, "application/json",
+                                  timeout=1800)
         if code != 200:
             raise HTTPException(code if code >= 400 else 503,
                                 resp.decode("utf-8", "ignore")[:200])
@@ -26264,42 +27404,54 @@ def api_tts_synth_group(req: TTSSynthReq, request: Request):
     """按「音色 × 模型」多选整组合成，结果同一 grp 落语音库。"""
     if not _tts_authed(req.apikey, request):
         raise HTTPException(401, "需要登录或 API Key")
-    _tts_reject_unhandled_placement(request)
-    _tts_reject_unhandled_group_context(request)
-    text = (req.text or "").strip()
-    if not text:
-        raise HTTPException(400, "text 不能为空")
-    if len(text) > 2000:
-        raise HTTPException(400, "text 不能超过 2000 字")
-    items = req.items or []
-    if not items:
-        raise HTTPException(400, "请至少选择一个音色")
-    if len(items) > 32:
-        raise HTTPException(400, "一次最多 32 个音色组合")
-    for it in items:
-        if not _tts_model_enabled(it.model):
-            raise HTTPException(400, f"模型 {it.model} 未启用")
-    grp = uuid.uuid4().hex[:6]
-    out = []
-    for it in items:
-        t0 = time.time()
-        label = it.name or it.voice_id or it.speaker or ""
-        try:
-            wav, variant, speaker, label = _tts_synth_item(it, text, req.language)
-            elapsed = time.time() - t0
-            jid, name = _tts_save_result(
-                variant, text, req.language, speaker, "", wav, elapsed,
-                model=it.model, grp=grp, voice=label)
-            out.append({"id": jid, "model": it.model,
-                        "model_label": TTS_MODEL_LABELS.get(it.model, it.model),
-                        "voice": label, "file": name,
-                        "duration": _wav_duration_bytes(wav),
-                        "elapsed": round(elapsed, 1), "size": len(wav)})
-        except HTTPException as e:
-            out.append({"model": it.model, "voice": label, "error": str(e.detail)})
-        except Exception as e:
-            out.append({"model": it.model, "voice": label, "error": str(e)[:200]})
-    return {"grp": grp, "items": out}
+    with _tts_pre_adopt_errors(request):
+        text = (req.text or "").strip()
+        if not text:
+            raise HTTPException(400, "text 不能为空")
+        if len(text) > 2000:
+            raise HTTPException(400, "text 不能超过 2000 字")
+        items = req.items or []
+        if not items:
+            raise HTTPException(400, "请至少选择一个音色")
+        if len(items) > 32:
+            raise HTTPException(400, "一次最多 32 个音色组合")
+        for it in items:
+            if not _tts_model_enabled(it.model):
+                raise HTTPException(400, f"模型 {it.model} 未启用")
+    group_ctx = _tts_request_group_context(request, "qwen3-tts")
+    entry = group_ctx["entry"] if group_ctx is not None else None
+    owner_id, _adm = _req_api_identity(request, req.apikey)
+    try:
+        grp = uuid.uuid4().hex[:6]
+        out = []
+        for it in items:
+            t0 = time.time()
+            label = it.name or it.voice_id or it.speaker or ""
+            try:
+                if entry is not None:
+                    wav, variant, speaker, label = _tts_synth_item(
+                        it, text, req.language, group=entry)
+                else:
+                    wav, variant, speaker, label = _tts_synth_item(
+                        it, text, req.language)
+                elapsed = time.time() - t0
+                jid, name = _tts_save_result(
+                    variant, text, req.language, speaker, "", wav, elapsed,
+                    model=it.model, grp=grp, voice=label, owner=owner_id,
+                    placement_ctx=group_ctx)
+                out.append({"id": jid, "model": it.model,
+                            "model_label": TTS_MODEL_LABELS.get(it.model, it.model),
+                            "voice": label, "file": name,
+                            "duration": _wav_duration_bytes(wav),
+                            "elapsed": round(elapsed, 1), "size": len(wav)})
+            except HTTPException as e:
+                out.append({"model": it.model, "voice": label, "error": str(e.detail)})
+            except Exception as e:
+                out.append({"model": it.model, "voice": label, "error": str(e)[:200]})
+        return {"grp": grp, "items": out}
+    finally:
+        if group_ctx is not None:
+            _tts_lease_put(group_ctx["token"])
 
 
 _tts_synth_jobs = {}
@@ -26371,7 +27523,8 @@ def _tts_synth_worker(job_id):
                     elapsed = time.time() - t0
                     jid, name = _tts_save_result(
                         variant, text, language, speaker, "", wav, elapsed,
-                        model=it["model"], grp=job["grp"], voice=label)
+                        model=it["model"], grp=job["grp"], voice=label,
+                        owner=job.get("record_owner"))
                     with _tts_synth_jobs_lock:
                         it.update({"status": "ok", "id": jid, "file": name,
                                    "voice": label,
@@ -26390,6 +27543,15 @@ def _tts_synth_worker(job_id):
             job.pop("ref_bytes", None)      # 克隆上传的参考音频不长期驻留
             with _tts_synth_jobs_lock:
                 job["status"] = "done"
+            # R1：异步任务持有 placement 组引用到任务结束才释放
+            gtok = job.pop("group_token", "")
+            job.pop("group_entry", None)
+            job.pop("group_ctx", None)
+            if gtok:
+                try:
+                    _tts_lease_put(gtok)
+                except Exception:
+                    logger.warning("TTS 异步任务组引用释放失败", exc_info=True)
 
 
 def _tts_job_submit(job, owner):
@@ -26414,44 +27576,66 @@ def api_tts_synth_job(req: TTSSynthReq, request: Request):
     """异步整组合成：立即返回 job_id，前端轮询逐条出结果。"""
     if not _tts_authed(req.apikey, request):
         raise HTTPException(401, "需要登录或 API Key")
-    _tts_reject_unhandled_placement(request)
-    _tts_reject_unhandled_group_context(request)
-    text = (req.text or "").strip()
-    if not text:
-        raise HTTPException(400, "text 不能为空")
-    if len(text) > 2000:
-        raise HTTPException(400, "text 不能超过 2000 字")
-    items = req.items or []
-    if not items:
-        raise HTTPException(400, "请至少选择一个音色")
-    if len(items) > 32:
-        raise HTTPException(400, "一次最多 32 个音色组合")
-    for it in items:
-        if not _tts_model_enabled(it.model):
-            raise HTTPException(400, f"模型 {it.model} 未启用")
-    grp = uuid.uuid4().hex[:6]
-    job_id = uuid.uuid4().hex[:12]
-    out = []
-    for it in items:
-        if it.kind == "preset":
-            label = "自定义音色 · " + (it.speaker or it.name or "").strip()
-        else:
-            v = _load_voice(it.voice_id or "")
-            label = _voice_label_of(v) if v else (it.name or it.voice_id or "")
-        out.append({"model": it.model,
-                    "model_label": TTS_MODEL_LABELS.get(it.model, it.model),
-                    "kind": it.kind, "voice_id": it.voice_id,
-                    "speaker": it.speaker, "voice": label,
-                    "status": "queued", "id": None, "file": None,
-                    "duration": 0, "elapsed": 0, "size": 0, "error": None})
-    owner = _tts_caller(request, req.apikey)
-    if not owner:
-        raise HTTPException(401, "API Key 无效（不要同时混用无效 apikey 与 Bearer）")
-    job = {"id": job_id, "status": "queued", "created": time.time(),
-           "owner": owner, "kind": "compare",
-           "grp": grp, "text": text, "language": req.language,
-           "items": out}
-    return _tts_job_submit(job, owner)
+    with _tts_pre_adopt_errors(request):
+        text = (req.text or "").strip()
+        if not text:
+            raise HTTPException(400, "text 不能为空")
+        if len(text) > 2000:
+            raise HTTPException(400, "text 不能超过 2000 字")
+        items = req.items or []
+        if not items:
+            raise HTTPException(400, "请至少选择一个音色")
+        if len(items) > 32:
+            raise HTTPException(400, "一次最多 32 个音色组合")
+        for it in items:
+            if not _tts_model_enabled(it.model):
+                raise HTTPException(400, f"模型 {it.model} 未启用")
+        owner = _tts_caller(request, req.apikey)
+        if not owner:
+            raise HTTPException(401, "API Key 无效（不要同时混用无效 apikey 与 Bearer）")
+    group_ctx = _tts_request_group_context(request, "qwen3-tts")
+    owner_id, _adm = _req_api_identity(request, req.apikey)
+    try:
+        grp = uuid.uuid4().hex[:6]
+        job_id = uuid.uuid4().hex[:12]
+        out = []
+        for it in items:
+            if it.kind == "preset":
+                label = "自定义音色 · " + (it.speaker or it.name or "").strip()
+            else:
+                v = _load_voice(it.voice_id or "")
+                label = _voice_label_of(v) if v else (it.name or it.voice_id or "")
+            out.append({"model": it.model,
+                        "model_label": TTS_MODEL_LABELS.get(it.model, it.model),
+                        "kind": it.kind, "voice_id": it.voice_id,
+                        "speaker": it.speaker, "voice": label,
+                        "status": "queued", "id": None, "file": None,
+                        "duration": 0, "elapsed": 0, "size": 0, "error": None})
+        job = {"id": job_id, "status": "queued", "created": time.time(),
+               "owner": owner, "kind": "compare",
+               "grp": grp, "text": text, "language": req.language,
+               "items": out, "record_owner": owner_id}
+        if group_ctx is not None:
+            job["group_ctx"] = group_ctx
+            job["group_entry"] = group_ctx["entry"]
+            job["group_token"] = group_ctx["token"]
+            try:
+                _node_objects_register(group_ctx, [{
+                    "kind": "job", "local_id": job_id,
+                    "local_path": f"/api/tts/synth_job/{job_id}",
+                    "status": "queued"}])
+            except Exception:
+                logger.warning("TTS 任务对象注册失败", exc_info=True)
+        try:
+            res = _tts_job_submit(job, owner)
+        except BaseException:
+            if group_ctx is not None:
+                job.pop("group_token", None)
+                _tts_lease_put(group_ctx["token"])
+            raise
+        return res
+    finally:
+        pass
 
 
 class TTSDesignJobReq(BaseModel):
@@ -26467,38 +27651,57 @@ def api_tts_design_job(req: TTSDesignJobReq, request: Request):
     """声音设计（多模型）：描述 + 文本，逐模型合成一条。"""
     if not _tts_authed(req.apikey, request):
         raise HTTPException(401, "需要登录或 API Key")
-    _tts_reject_unhandled_placement(request)
-    _tts_reject_unhandled_group_context(request)
-    text = (req.text or "").strip()
-    description = (req.description or "").strip()
-    if not text:
-        raise HTTPException(400, "text 不能为空")
-    if len(text) > 2000:
-        raise HTTPException(400, "text 不能超过 2000 字")
-    if not description:
-        raise HTTPException(400, "声音描述不能为空")
-    if len(description) > 1000:
-        raise HTTPException(400, "声音描述不能超过 1000 字")
-    models = list(dict.fromkeys(m for m in (req.models or []) if m))
-    if not models:
-        raise HTTPException(400, "请至少选择一个模型")
-    for m in models:
-        if m not in DESIGN_CAPABLE_MODELS:
-            raise HTTPException(400, f"模型 {m} 不支持声音设计")
-        if not _tts_model_enabled(m):
-            raise HTTPException(400, f"模型 {m} 未启用")
-    owner = _tts_caller(request, req.apikey)
-    if not owner:
-        raise HTTPException(401, "API Key 无效")
+    with _tts_pre_adopt_errors(request):
+        text = (req.text or "").strip()
+        description = (req.description or "").strip()
+        if not text:
+            raise HTTPException(400, "text 不能为空")
+        if len(text) > 2000:
+            raise HTTPException(400, "text 不能超过 2000 字")
+        if not description:
+            raise HTTPException(400, "声音描述不能为空")
+        if len(description) > 1000:
+            raise HTTPException(400, "声音描述不能超过 1000 字")
+        models = list(dict.fromkeys(m for m in (req.models or []) if m))
+        if not models:
+            raise HTTPException(400, "请至少选择一个模型")
+        for m in models:
+            if m not in DESIGN_CAPABLE_MODELS:
+                raise HTTPException(400, f"模型 {m} 不支持声音设计")
+            if not _tts_model_enabled(m):
+                raise HTTPException(400, f"模型 {m} 未启用")
+        owner = _tts_caller(request, req.apikey)
+        if not owner:
+            raise HTTPException(401, "API Key 无效")
+    group_ctx = _tts_request_group_context(request, "qwen3-tts")
+    owner_id, _adm = _req_api_identity(request, req.apikey)
     out = [{"model": m, "model_label": TTS_MODEL_LABELS.get(m, m),
             "kind": "design", "voice_id": None, "speaker": None,
             "voice": "声音设计", "status": "queued", "id": None, "file": None,
             "duration": 0, "elapsed": 0, "size": 0, "error": None} for m in models]
-    job = {"id": uuid.uuid4().hex[:12], "status": "queued", "created": time.time(),
+    job_id = uuid.uuid4().hex[:12]
+    job = {"id": job_id, "status": "queued", "created": time.time(),
            "owner": owner, "kind": "design", "grp": uuid.uuid4().hex[:6],
            "text": text, "language": req.language, "description": description,
-           "items": out}
-    return _tts_job_submit(job, owner)
+           "items": out, "record_owner": owner_id}
+    if group_ctx is not None:
+        job["group_ctx"] = group_ctx
+        job["group_entry"] = group_ctx["entry"]
+        job["group_token"] = group_ctx["token"]
+        try:
+            _node_objects_register(group_ctx, [{
+                "kind": "job", "local_id": job_id,
+                "local_path": f"/api/tts/synth_job/{job_id}",
+                "status": "queued"}])
+        except Exception:
+            logger.warning("TTS 任务对象注册失败", exc_info=True)
+    try:
+        return _tts_job_submit(job, owner)
+    except BaseException:
+        if group_ctx is not None:
+            job.pop("group_token", None)
+            _tts_lease_put(group_ctx["token"])
+        raise
 
 
 @app.post("/api/tts/clone_job")
@@ -26511,64 +27714,85 @@ async def api_tts_clone_job(request: Request, text: str = Form(""),
     """声音克隆（多模型）：上传参考音频，逐模型克隆合成一条。"""
     if not _tts_authed(apikey, request):
         raise HTTPException(401, "需要登录或 API Key")
-    _tts_reject_unhandled_placement(request)
-    _tts_reject_unhandled_group_context(request)
-    text = (text or "").strip()
-    if not text:
-        raise HTTPException(400, "text 不能为空")
-    if len(text) > 2000:
-        raise HTTPException(400, "text 不能超过 2000 字")
-    if not (language or "").strip():
-        raise HTTPException(400, "language 不能为空")
-    xv = (x_vector_only_mode or "").lower() in ("1", "true", "yes", "on")
-    if not xv and not (ref_text or "").strip():
-        raise HTTPException(400, "克隆需要 ref_text，或启用 x_vector_only_mode")
-    if len(ref_text or "") > 2000:
-        raise HTTPException(400, "ref_text 不能超过 2000 字")
-    try:
-        mlist = json.loads(models)
-    except Exception:
-        mlist = [x.strip() for x in (models or "").split(",") if x.strip()]
-    if not isinstance(mlist, list):
-        raise HTTPException(400, "models 必须是字符串数组")
-    mlist = list(dict.fromkeys(str(m) for m in mlist if m))
-    if not mlist:
-        raise HTTPException(400, "请至少选择一个模型")
-    for m in mlist:
-        if not _tts_model_enabled(m):
-            raise HTTPException(400, f"模型 {m} 未启用")
-    data = ref_audio.file.read(TTS_MAX_UPLOAD + 1)
-    if len(data) > TTS_MAX_UPLOAD:
-        raise HTTPException(400, f"参考音频超过 {TTS_MAX_UPLOAD // (1024 * 1024)}MB")
-    suffix = os.path.splitext(ref_audio.filename or "ref.wav")[1].lower()
-    if not re.fullmatch(r"\.[a-z0-9]{1,8}", suffix):
-        suffix = ".wav"
-    fd, tmp = tempfile.mkstemp(prefix="imagehub-clonejob-", suffix=suffix)
-    converted = tmp + ".wav"
-    try:
-        with os.fdopen(fd, "wb") as f:
-            f.write(data)
-        _convert_ref_to_wav(tmp, converted)
-        with open(converted, "rb") as f:
-            ref_bytes = f.read()
-    finally:
-        for p in (tmp, converted):
-            try:
-                os.remove(p)
-            except OSError:
-                pass
-    owner = _tts_caller(request, apikey)
-    if not owner:
-        raise HTTPException(401, "API Key 无效")
+    with _tts_pre_adopt_errors(request):
+        text = (text or "").strip()
+        if not text:
+            raise HTTPException(400, "text 不能为空")
+        if len(text) > 2000:
+            raise HTTPException(400, "text 不能超过 2000 字")
+        if not (language or "").strip():
+            raise HTTPException(400, "language 不能为空")
+        xv = (x_vector_only_mode or "").lower() in ("1", "true", "yes", "on")
+        if not xv and not (ref_text or "").strip():
+            raise HTTPException(400, "克隆需要 ref_text，或启用 x_vector_only_mode")
+        if len(ref_text or "") > 2000:
+            raise HTTPException(400, "ref_text 不能超过 2000 字")
+        try:
+            mlist = json.loads(models)
+        except Exception:
+            mlist = [x.strip() for x in (models or "").split(",") if x.strip()]
+        if not isinstance(mlist, list):
+            raise HTTPException(400, "models 必须是字符串数组")
+        mlist = list(dict.fromkeys(str(m) for m in mlist if m))
+        if not mlist:
+            raise HTTPException(400, "请至少选择一个模型")
+        for m in mlist:
+            if not _tts_model_enabled(m):
+                raise HTTPException(400, f"模型 {m} 未启用")
+        data = ref_audio.file.read(TTS_MAX_UPLOAD + 1)
+        if len(data) > TTS_MAX_UPLOAD:
+            raise HTTPException(400, f"参考音频超过 {TTS_MAX_UPLOAD // (1024 * 1024)}MB")
+        suffix = os.path.splitext(ref_audio.filename or "ref.wav")[1].lower()
+        if not re.fullmatch(r"\.[a-z0-9]{1,8}", suffix):
+            suffix = ".wav"
+        fd, tmp = tempfile.mkstemp(prefix="imagehub-clonejob-", suffix=suffix)
+        converted = tmp + ".wav"
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+            _convert_ref_to_wav(tmp, converted)
+            with open(converted, "rb") as f:
+                ref_bytes = f.read()
+        finally:
+            for p in (tmp, converted):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+        owner = _tts_caller(request, apikey)
+        if not owner:
+            raise HTTPException(401, "API Key 无效")
+    group_ctx = await run_in_threadpool(
+        _tts_request_group_context, request, "qwen3-tts")
+    owner_id, _adm = _req_api_identity(request, apikey)
+    job_id = uuid.uuid4().hex[:12]
     out = [{"model": m, "model_label": TTS_MODEL_LABELS.get(m, m),
             "kind": "clone", "voice_id": None, "speaker": None,
             "voice": "声音克隆", "status": "queued", "id": None, "file": None,
             "duration": 0, "elapsed": 0, "size": 0, "error": None} for m in mlist]
-    job = {"id": uuid.uuid4().hex[:12], "status": "queued", "created": time.time(),
+    job = {"id": job_id, "status": "queued", "created": time.time(),
            "owner": owner, "kind": "clone", "grp": uuid.uuid4().hex[:6],
            "text": text, "language": language, "ref_bytes": ref_bytes,
-           "ref_text": ref_text or "", "xv": xv, "items": out}
-    return _tts_job_submit(job, owner)
+           "ref_text": ref_text or "", "xv": xv, "items": out,
+           "record_owner": owner_id}
+    if group_ctx is not None:
+        job["group_ctx"] = group_ctx
+        job["group_entry"] = group_ctx["entry"]
+        job["group_token"] = group_ctx["token"]
+        try:
+            await run_in_threadpool(_node_objects_register, group_ctx, [{
+                "kind": "job", "local_id": job_id,
+                "local_path": f"/api/tts/synth_job/{job_id}",
+                "status": "queued"}])
+        except Exception:
+            logger.warning("TTS 任务对象注册失败", exc_info=True)
+    try:
+        return _tts_job_submit(job, owner)
+    except BaseException:
+        if group_ctx is not None:
+            job.pop("group_token", None)
+            _tts_lease_put(group_ctx["token"])
+        raise
 
 
 @app.get("/api/tts/synth_job/{job_id}")
@@ -26584,7 +27808,9 @@ def api_tts_synth_job_get(job_id: str, request: Request,
         if job and job.get("owner") != caller:
             job = None                      # 归属不符按不存在处理，不泄露他人任务
         if job:
-            pub = {k: v for k, v in job.items() if k != "ref_bytes"}   # 二进制不外传
+            pub = {k: v for k, v in job.items()
+                   if k not in ("ref_bytes", "group_ctx", "group_entry",
+                                "group_token", "record_owner")}
             view = json.loads(json.dumps(pub, ensure_ascii=False))
         else:
             view = None
@@ -26601,14 +27827,22 @@ def api_tts_groups(request: Request, limit: int = 50,
     """语音库批次列表（最近 limit 个组）。"""
     if not _tts_authed(apikey, request):
         raise HTTPException(401, "需要登录或 API Key")
+    owner_id, admin = _req_api_identity(request, apikey)
     limit = max(1, min(int(limit), 200))
     conn = db(readonly=True)
     try:
-        rows = conn.execute(
-            "SELECT grp, COUNT(*), MIN(created), GROUP_CONCAT(DISTINCT model), "
-            "GROUP_CONCAT(DISTINCT voice) FROM tts_audio WHERE grp IS NOT NULL "
-            "AND grp<>'' GROUP BY grp ORDER BY MIN(created) DESC LIMIT ?",
-            (limit,)).fetchall()
+        if APP_ROLE == "node" and not admin:
+            rows = conn.execute(
+                "SELECT grp, COUNT(*), MIN(created), GROUP_CONCAT(DISTINCT model), "
+                "GROUP_CONCAT(DISTINCT voice) FROM tts_audio WHERE grp IS NOT NULL "
+                "AND grp<>'' AND owner=? GROUP BY grp ORDER BY MIN(created) DESC "
+                "LIMIT ?", (owner_id, limit)).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT grp, COUNT(*), MIN(created), GROUP_CONCAT(DISTINCT model), "
+                "GROUP_CONCAT(DISTINCT voice) FROM tts_audio WHERE grp IS NOT NULL "
+                "AND grp<>'' GROUP BY grp ORDER BY MIN(created) DESC LIMIT ?",
+                (limit,)).fetchall()
     finally:
         conn.close()
     return {"groups": [{"grp": r[0], "count": r[1], "created": r[2],
@@ -26650,7 +27884,9 @@ def v1_audio_speech(req: TTSSpeechReq, request: Request):
         if _api_store("voice"):
             try:
                 _tts_save_result("custom", req.input, language, speaker, "",
-                                 audio, time.time() - t0, model="qwen3-tts")
+                                 audio, time.time() - t0, model="qwen3-tts",
+                                 owner=_request_identity(request, req.apikey),
+                                 placement_ctx=placement_ctx)
             except Exception:
                 logger.warning("TTS 记录写入失败", exc_info=True)
         return _tts_audio_response(audio)
@@ -27025,6 +28261,7 @@ def api_tts_history(request: Request, limit: int = 10, offset: int = 0,
                     apikey: Optional[str] = None):
     if not _tts_authed(apikey, request):
         raise HTTPException(401, "需要登录或 API Key")
+    owner_id, admin = _req_api_identity(request, apikey)
     limit = max(1, min(int(limit), 50))
     offset = max(0, int(offset))
     where, params = [], []
@@ -27034,6 +28271,9 @@ def api_tts_history(request: Request, limit: int = 10, offset: int = 0,
     if model:
         where.append("model=?")
         params.append(model)
+    if APP_ROLE == "node" and not admin:
+        where.append("owner=?")
+        params.append(owner_id)
     wsql = (" WHERE " + " AND ".join(where)) if where else ""
     conn = db(readonly=True)
     try:
@@ -27052,11 +28292,38 @@ def api_tts_history(request: Request, limit: int = 10, offset: int = 0,
             "limit": limit, "offset": offset}
 
 
+def _tts_history_row_visible(row_owner, owner_id, admin):
+    """节点直连的 TTS 记录最小 owner 复核：旧 owner NULL/空仅管理员可见。"""
+    if admin:
+        return True
+    if APP_ROLE != "node" and not row_owner:
+        return True
+    return bool(row_owner) and row_owner == owner_id
+
+
 @app.get("/api/tts/audio/{filename}")
 def api_tts_audio(filename: str, request: Request,
                   apikey: Optional[str] = None):
     if not _tts_authed(apikey, request):
         raise HTTPException(401, "需要登录或 API Key")
+    owner_id, admin = _req_api_identity(request, apikey)
+    conn = db(readonly=True)
+    try:
+        row = conn.execute(
+            "SELECT owner FROM tts_audio WHERE file=? LIMIT 1",
+            (os.path.basename(filename or ""),)).fetchone()
+    except Exception:
+        row = None
+    finally:
+        conn.close()
+    if APP_ROLE == "node" and not admin:
+        if row is None:
+            raise HTTPException(404, "音频不存在")
+        if not _tts_history_row_visible(row[0], owner_id, admin):
+            raise HTTPException(404, "音频不存在")
+    elif row is not None and not _tts_history_row_visible(
+            row[0], owner_id, admin):
+        raise HTTPException(404, "音频不存在")
     path = _tts_history_audio(filename)
     if not path:
         raise HTTPException(404, "音频不存在")
@@ -27068,10 +28335,14 @@ def api_tts_history_delete(jid: str, request: Request,
                            apikey: Optional[str] = None):
     if not _tts_authed(apikey, request):
         raise HTTPException(401, "需要登录或 API Key")
+    owner_id, admin = _req_api_identity(request, apikey)
     conn = db()
     try:
-        row = conn.execute("SELECT file FROM tts_audio WHERE id=?", (jid,)).fetchone()
+        row = conn.execute("SELECT file,owner FROM tts_audio WHERE id=?",
+                           (jid,)).fetchone()
         if not row:
+            raise HTTPException(404, "记录不存在")
+        if not _tts_history_row_visible(row[1], owner_id, admin):
             raise HTTPException(404, "记录不存在")
         conn.execute("DELETE FROM tts_audio WHERE id=?", (jid,))
         conn.commit()
@@ -27095,26 +28366,33 @@ class TTSDeleteReq(BaseModel):
 def api_tts_history_batch_delete(req: TTSDeleteReq, request: Request):
     if not _tts_authed(req.apikey, request):
         raise HTTPException(401, "需要登录或 API Key")
+    owner_id, admin = _req_api_identity(request, req.apikey)
     ids = list(dict.fromkeys(req.ids or []))[:200]
     if not ids:
         return {"ok": True, "deleted": 0}
     conn = db()
     try:
         q = ",".join("?" * len(ids))
-        rows = conn.execute(f"SELECT file FROM tts_audio WHERE id IN ({q})",
-                            ids).fetchall()
-        conn.execute(f"DELETE FROM tts_audio WHERE id IN ({q})", ids)
-        conn.commit()
+        rows = conn.execute(
+            f"SELECT id,file,owner FROM tts_audio WHERE id IN ({q})",
+            ids).fetchall()
+        allowed = [r for r in rows
+                   if _tts_history_row_visible(r[2], owner_id, admin)]
+        del_ids = [r[0] for r in allowed]
+        if del_ids:
+            dq = ",".join("?" * len(del_ids))
+            conn.execute(f"DELETE FROM tts_audio WHERE id IN ({dq})", del_ids)
+            conn.commit()
     finally:
         conn.close()
-    for row in rows:
-        path = _tts_history_audio(row[0])
+    for row in allowed:
+        path = _tts_history_audio(row[1])
         if path:
             try:
                 os.remove(path)
             except OSError:
                 pass
-    return {"ok": True, "deleted": len(rows)}
+    return {"ok": True, "deleted": len(allowed)}
 
 @app.post("/api/tts/history/clear")
 def api_tts_history_clear(request: Request):
@@ -27141,6 +28419,7 @@ def api_tts_history_batch_download(req: TTSDeleteReq, request: Request):
     """把选中的语音打包成 zip；单条请直接用 /api/tts/audio/{file}。"""
     if not _tts_authed(req.apikey, request):
         raise HTTPException(401, "需要登录或 API Key")
+    owner_id, admin = _req_api_identity(request, req.apikey)
     ids = list(dict.fromkeys(req.ids or []))[:200]
     if not ids:
         raise HTTPException(400, "请选择要下载的记录")
@@ -27148,10 +28427,12 @@ def api_tts_history_batch_download(req: TTSDeleteReq, request: Request):
     try:
         q = ",".join("?" * len(ids))
         rows = conn.execute(
-            f"SELECT id,created,variant,file FROM tts_audio WHERE id IN ({q})",
-            ids).fetchall()
+            f"SELECT id,created,variant,file,owner FROM tts_audio "
+            f"WHERE id IN ({q})", ids).fetchall()
     finally:
         conn.close()
+    rows = [r for r in rows
+            if _tts_history_row_visible(r[4], owner_id, admin)]
     buf = io.BytesIO()
     count = 0
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
@@ -27945,6 +29226,20 @@ try:
 except (TypeError, ValueError):
     _HISTORY_LIST_ORIGIN_DEADLINE_S = 2.5
 _HISTORY_LIST_ORIGIN_WORKERS = 4
+_HISTORY_LIST_POOL = None
+_HISTORY_LIST_POOL_LOCK = threading.Lock()
+
+
+def _history_list_pool():
+    """历史列表回源共享有界线程池（不按请求新建，受全局并发预算约束）。"""
+    global _HISTORY_LIST_POOL
+    if _HISTORY_LIST_POOL is None:
+        with _HISTORY_LIST_POOL_LOCK:
+            if _HISTORY_LIST_POOL is None:
+                _HISTORY_LIST_POOL = concurrent.futures.ThreadPoolExecutor(
+                    max_workers=_HISTORY_LIST_ORIGIN_WORKERS,
+                    thread_name_prefix="history-list-origin-")
+    return _HISTORY_LIST_POOL
 
 
 def _history_item_for_list_deadline(obj, deadline):
@@ -27986,10 +29281,7 @@ def _history_center_list(request, response, limit, offset):
     elif len(objs) == 1:
         out = [_history_item_for_list_deadline(objs[0], deadline)]
     else:
-        workers = min(_HISTORY_LIST_ORIGIN_WORKERS, len(objs))
-        ex = concurrent.futures.ThreadPoolExecutor(
-            max_workers=workers,
-            thread_name_prefix="history-list-origin-")
+        ex = _history_list_pool()
         futs = [ex.submit(_history_item_for_list_deadline, o, deadline)
                 for o in objs]
         out = []
@@ -28010,7 +29302,6 @@ def _history_center_list(request, response, limit, offset):
                 "status": o.get("status") or "done", "images": [],
                 "unavailable": True, "error": "origin_timeout",
             })
-        ex.shutdown(wait=False, cancel_futures=True)
     response.headers["X-Total-Count"] = str(int(data.get("total") or 0))
     response.headers["Cache-Control"] = "private, no-store"
     return out
