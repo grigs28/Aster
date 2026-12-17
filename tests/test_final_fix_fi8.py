@@ -264,12 +264,13 @@ def test_fi8_batch_download_scoped_and_center_preserves_server_id(
 
 
 def test_fi8_security_delete_where_normalizes_non_node_ids(node_env):
-    node_env.m.setattr(imagehub, "APP_ROLE", "center")
-    where, params = imagehub._tts_history_delete_where(
-        [("jid1", "f.wav", "srv-a")], None, True, None)
-    assert "id IN (?)" in where and params == ["jid1"]
-    assert imagehub._tts_history_delete_where([], None, True, None) == (
-        None, None)
+    from unittest import mock
+    with mock.patch.object(imagehub, "APP_ROLE", "center"):
+        where, params = imagehub._tts_history_delete_where(
+            [("jid1", "f.wav", "srv-a")], None, True, None)
+        assert "id IN (?)" in where and params == ["jid1"]
+        assert imagehub._tts_history_delete_where([], None, True, None) == (
+            None, None)
 
 
 def test_fi8_security_legacy_scan_cap_fails_closed(node_env, monkeypatch):

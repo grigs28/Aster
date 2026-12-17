@@ -202,3 +202,45 @@ def test_grant_respects_placement_terminal_grace_and_finish_deletes(
     guard = imagehub._ForwardPlacementGuard(mgr, "plc_long")
     assert guard.finish() is True
     assert imagehub._cluster_object_grant_get("plc_long", "srv-a") is None
+
+
+def test_grant_extend_only_matching_placement_and_reconcile_terminals(
+        center_env):
+    _install_lease(domain="IMG")
+    mgr = _FakeMgr(placement_runtime.STATE_DOMAIN_OWNED, True, domain="IMG")
+    # 同 lease/epoch 下额外 placement：已 FINISHED 终态，不得被延长
+    other = dict(mgr._placements["plc_long"])
+    other.update(placement_id="plc_term", state="CENTER_PLACEMENT_FINISHED",
+                 finished_at=time.time() - 10000, closed_at=time.time() - 10000)
+    mgr._placements["plc_term"] = other
+    imagehub._placement_manager_instance = mgr
+    imagehub._cluster_object_grant_put(
+        "plc_term", dict(other, lease_id="lease-long", epoch=1))
+    conn = imagehub.db()
+    try:
+        imagehub._cluster_object_grant_ensure(conn)
+        conn.execute("UPDATE cluster_object_grants SET expires_at=1 "
+                     "WHERE placement_id IN ('plc_long','plc_term')")
+        conn.commit()
+    finally:
+        conn.close()
+    imagehub._cluster_object_grant_extend(
+        "lease-long", 1, manager=imagehub._placement_manager_instance)
+    conn = imagehub.db()
+    try:
+        rows = dict(conn.execute(
+            "SELECT placement_id,expires_at FROM cluster_object_grants")
+            .fetchall())
+    finally:
+        conn.close()
+    assert rows["plc_long"] > time.time()
+    assert rows["plc_term"] == 1
+    # sweep/终态 reconcile 清理终态 grant（保留 DOMAIN_OWNED）
+    imagehub._cluster_object_grants_reconcile()
+    conn = imagehub.db()
+    try:
+        rows = [r[0] for r in conn.execute(
+            "SELECT placement_id FROM cluster_object_grants").fetchall()]
+    finally:
+        conn.close()
+    assert rows == ["plc_long"]

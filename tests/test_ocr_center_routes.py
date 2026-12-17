@@ -3812,6 +3812,15 @@ class Fi5SecurityTests(_CenterBase):
                                  json={"ids": ["id"]}, headers=h)
         self.assertEqual(r.status_code, 502, r.text)
         self.assertIn("total_budget_exceeded", str(r.json()))
+        # 中央目录字节上限预检：超小中央目录上限明确 502，不进入 ZipFile 解析
+        tiny_ok = self._zip("a.wav", b"ok")
+        self.opener.response = lambda req: _Resp(
+            tiny_ok, headers={"Content-Type": "application/zip"})
+        with mock.patch.object(imagehub, "_TTS_BATCH_CD_MAX_BYTES", 16):
+            r = self.client.post("/api/tts/history/batch-download",
+                                 json={"ids": ["id"]}, headers=h)
+        self.assertEqual(r.status_code, 502, r.text)
+        self.assertIn("central_directory_too_large", str(r.json()))
         # 非法 ZIP 明确 502 不返回部分 200
         self.opener.response = lambda req: _Resp(
             b"not-a-zip", headers={"Content-Type": "application/zip"})

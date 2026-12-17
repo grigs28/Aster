@@ -4899,6 +4899,12 @@ try:
 except (TypeError, ValueError):
     _TTS_BATCH_MAX_ENTRIES = 2000
 try:
+    _TTS_BATCH_CD_MAX_BYTES = max(1024, min(16 * 1024 * 1024, int(
+        os.environ.get("IMAGEHUB_TTS_BATCH_DOWNLOAD_CD_MAX_BYTES",
+                       str(4 * 1024 * 1024)))))
+except (TypeError, ValueError):
+    _TTS_BATCH_CD_MAX_BYTES = 4 * 1024 * 1024
+try:
     _TTS_BATCH_MAX_UNCOMPRESSED_BYTES = max(1024, min(
         4 * 1024 * 1024 * 1024, int(os.environ.get(
             "IMAGEHUB_TTS_BATCH_DOWNLOAD_MAX_UNCOMPRESSED_BYTES",
@@ -4929,6 +4935,42 @@ class _SharedByteBudget:
     def cancel(self):
         with self._lock:
             self.cancelled = True
+
+
+def _zip_central_dir_precheck(path, max_entries, max_cd_bytes):
+    """有界读取 EOCD 预检中央目录条目数与字节数，防恶意超大目录解析 DoS。"""
+    import struct
+    with open(path, "rb") as f:
+        f.seek(0, 2)
+        size = f.tell()
+        if size < 22:
+            raise RuntimeError("invalid_zip")
+        tail_len = min(size, 65557)
+        f.seek(size - tail_len)
+        tail = f.read(tail_len)
+    pos = tail.rfind(b"PK\x05\x06")
+    if pos < 0 or pos + 22 > len(tail):
+        raise RuntimeError("invalid_zip")
+    try:
+        (_sig, disk, cd_disk, ent_disk, ent_total, cd_size, cd_off,
+         comment) = struct.unpack_from("<4s4H2LH", tail, pos)
+    except Exception:
+        raise RuntimeError("invalid_zip")
+    if comment != len(tail) - (pos + 22):
+        raise RuntimeError("invalid_zip")
+    if disk != 0 or cd_disk != 0 or ent_disk != ent_total:
+        raise RuntimeError("invalid_zip")
+    if (ent_total == 0xFFFF or cd_size == 0xFFFFFFFF
+            or cd_off == 0xFFFFFFFF):
+        raise RuntimeError("zip64_unsupported")
+    if int(ent_total) > int(max_entries):
+        raise RuntimeError("too_many_entries")
+    if int(cd_size) > int(max_cd_bytes):
+        raise RuntimeError("central_directory_too_large")
+    eocd_abs = size - tail_len + pos
+    if int(cd_off) + int(cd_size) > eocd_abs:
+        raise RuntimeError("invalid_zip")
+    return int(ent_total)
 
 
 class _TmpZipStreamingResponse(StreamingResponse):
@@ -5844,13 +5886,26 @@ async def _forward_build_data_batch_response(request, path, cl, spool,
             out_path = os.path.join(tmpdir, "combined.zip")
             seen_names = {}
             entry_count = 0
+            declared_entries = 0
             uncompressed_total = 0
             try:
                 with zipfile.ZipFile(out_path, "w",
                                      zipfile.ZIP_DEFLATED) as zout:
                     for sid, src_path in ok_files:
+                        remaining_entries = (max(
+                            0, _TTS_BATCH_MAX_ENTRIES - declared_entries))
+                        n_declared = _zip_central_dir_precheck(
+                            src_path, min(_TTS_BATCH_MAX_ENTRIES,
+                                          remaining_entries),
+                            _TTS_BATCH_CD_MAX_BYTES)
+                        declared_entries += n_declared
+                        if declared_entries > _TTS_BATCH_MAX_ENTRIES:
+                            raise RuntimeError("too_many_entries")
                         with zipfile.ZipFile(src_path) as zin:
-                            for info in zin.infolist():
+                            infos = zin.infolist()
+                            if len(infos) != n_declared:
+                                raise RuntimeError("invalid_zip")
+                            for info in infos:
                                 if info.is_dir():
                                     continue
                                 entry_count += 1
@@ -17020,6 +17075,10 @@ def _cluster_sweep_once(now=None):
         _cluster_object_grants_purge(now)
     except Exception:
         logger.warning("cluster object grants purge failed", exc_info=True)
+    try:
+        _cluster_object_grants_reconcile(now)
+    except Exception:
+        logger.warning("cluster object grants reconcile failed", exc_info=True)
     if now >= _cluster_placement_attempts_next_cleanup:
         try:
             _cluster_placement_attempts_cleanup_once(now)
@@ -18837,6 +18896,76 @@ def _cluster_object_grants_purge(now=None, server_id=None):
         pass
 
 
+def _cluster_object_grants_reconcile(now=None):
+    """按当前 placement 状态清理终态/已淘汰 grant（sweep/过期终态转换路径）。"""
+    try:
+        mgr = _placement_manager_instance
+        if mgr is None:
+            return 0
+        now_v = time.time() if now is None else float(now)
+        grace = float(_CLUSTER_OBJECT_REGISTER_GRACE_S)
+        snap = {}
+        with mgr._lock:
+            for pid, p in mgr._placements.items():
+                if not isinstance(p, dict):
+                    continue
+                try:
+                    snap[str(pid)] = {
+                        "state": p.get("state"),
+                        "adopted": p.get("adopted") is True,
+                        "finished_at": p.get("finished_at"),
+                        "closed_at": p.get("closed_at"),
+                        "expires_at": p.get("expires_at"),
+                    }
+                except Exception:
+                    continue
+        keep = set()
+        for pid, st in snap.items():
+            state = st.get("state")
+            adopted = st.get("adopted") is True
+            if state == placement_runtime.STATE_DOMAIN_OWNED:
+                keep.add(pid)
+            elif state == placement_runtime.STATE_CENTER_FINISHED:
+                fin = st.get("finished_at")
+                if fin is None:
+                    fin = st.get("closed_at")
+                try:
+                    if adopted and float(fin) + grace >= now_v:
+                        keep.add(pid)
+                except (TypeError, ValueError):
+                    pass
+            elif state == placement_runtime.STATE_CENTER_EXPIRED:
+                ev = st.get("closed_at")
+                if ev is None:
+                    ev = st.get("expires_at")
+                try:
+                    if adopted and float(ev) + grace >= now_v:
+                        keep.add(pid)
+                except (TypeError, ValueError):
+                    pass
+        conn = db()
+        try:
+            _cluster_object_grant_ensure(conn)
+            rows = conn.execute(
+                "SELECT placement_id FROM cluster_object_grants").fetchall()
+            deleted = 0
+            for (pid,) in rows:
+                if str(pid) in keep:
+                    continue
+                conn.execute(
+                    "DELETE FROM cluster_object_grants WHERE placement_id=?",
+                    (str(pid),))
+                deleted += 1
+            if deleted:
+                conn.commit()
+            return deleted
+        finally:
+            conn.close()
+    except Exception:
+        logger.debug("placement object grant 终态清理失败", exc_info=True)
+        return 0
+
+
 def _cluster_object_grant_put(placement_id, placement):
     """持久化 placement→owner/server/domain/组形状结果注册授权（不含租约凭据）。"""
     try:
@@ -18915,7 +19044,7 @@ def _cluster_object_grant_extend(lease_id, epoch, manager=None):
         ep = int(epoch)
         if manager is None:
             return
-        allowed = False
+        allowed_pids = set()
         try:
             with manager._lock:
                 for _pid, p in manager._placements.items():
@@ -18930,11 +19059,10 @@ def _cluster_object_grant_extend(lease_id, epoch, manager=None):
                             placement_runtime.STATE_CENTER_DISPATCHING,
                             placement_runtime.STATE_DOMAIN_OWNED):
                         continue
-                    allowed = True
-                    break
+                    allowed_pids.add(str(p.get("placement_id") or _pid))
         except Exception:
-            allowed = False
-        if not allowed:
+            allowed_pids = set()
+        if not allowed_pids:
             return
         now = time.time()
         conn = db()
@@ -18944,6 +19072,8 @@ def _cluster_object_grant_extend(lease_id, epoch, manager=None):
                 "SELECT placement_id,not_after FROM cluster_object_grants "
                 "WHERE lease_id=? AND epoch=?", (lid, ep)).fetchall()
             for pid, raw_not_after in rows:
+                if str(pid) not in allowed_pids:
+                    continue
                 try:
                     not_after = float(raw_not_after or 0.0)
                 except (TypeError, ValueError):
