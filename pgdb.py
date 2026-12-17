@@ -241,7 +241,8 @@ _DDL = [
         id TEXT PRIMARY KEY, created DOUBLE PRECISION NOT NULL,
         model TEXT, language TEXT, text TEXT, chars INTEGER,
         duration DOUBLE PRECISION, elapsed DOUBLE PRECISION,
-        rtf DOUBLE PRECISION, owner TEXT)""",
+        rtf DOUBLE PRECISION, owner TEXT, server_id TEXT)""",
+    "ALTER TABLE asr_results ADD COLUMN IF NOT EXISTS server_id TEXT",
     """CREATE TABLE IF NOT EXISTS tts_books(
         id TEXT PRIMARY KEY, name TEXT, source_path TEXT, encoding TEXT,
         chapters INTEGER, chars INTEGER, created DOUBLE PRECISION)""",
@@ -255,6 +256,7 @@ _DDL = [
     "CREATE INDEX IF NOT EXISTS idx_tts_audio_created ON tts_audio(created DESC)",
     "CREATE INDEX IF NOT EXISTS idx_asr_results_created ON asr_results(created DESC)",
     "CREATE INDEX IF NOT EXISTS idx_asr_results_owner ON asr_results(owner, created DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_asr_results_server_owner ON asr_results(server_id, owner, created DESC)",
 ]
 
 

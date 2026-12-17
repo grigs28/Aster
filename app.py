@@ -3443,7 +3443,8 @@ def _ensure_schema():
             conn.execute("""CREATE TABLE IF NOT EXISTS asr_results(
                 id TEXT PRIMARY KEY, created REAL NOT NULL, model TEXT,
                 language TEXT, text TEXT, chars INTEGER,
-                duration REAL, elapsed REAL, rtf REAL, owner TEXT)""")
+                duration REAL, elapsed REAL, rtf REAL, owner TEXT,
+                server_id TEXT)""")
             conn.execute("""CREATE INDEX IF NOT EXISTS idx_asr_results_created
                 ON asr_results(created DESC)""")
             try:
@@ -3453,10 +3454,18 @@ def _ensure_schema():
                 pass
             # owner 索引必须放在 ALTER 之后：旧库建表时没有 owner 列
             try:
+                conn.execute("ALTER TABLE asr_results ADD COLUMN server_id TEXT")
+                conn.commit()
+            except Exception:
+                pass
+            try:
                 conn.execute("""CREATE INDEX IF NOT EXISTS idx_asr_results_owner
                     ON asr_results(owner, created DESC)""")
+                conn.execute("""CREATE INDEX IF NOT EXISTS
+                    idx_asr_results_server_owner
+                    ON asr_results(server_id, owner, created DESC)""")
             except Exception:
-                logger.warning("ASR owner 索引创建失败", exc_info=True)
+                logger.warning("ASR owner/server 索引创建失败", exc_info=True)
             conn.execute("PRAGMA journal_mode=WAL")
             try:
                 conn.execute("ALTER TABLE jobs ADD COLUMN status TEXT DEFAULT 'done'")
@@ -16951,6 +16960,7 @@ except (TypeError, ValueError):
 CLUSTER_CONFIG_CACHE = os.path.join(RUN_DIR, "cluster-config.json")
 
 _CLUSTER_CFG = {"epoch": "", "revision": 0, "applied_at": 0.0,
+                "server_id": "",
                 "last_try": 0.0, "last_error": "", "pending_restart": [],
                 "pending_revisions": {}, "pending_applied_at": {},
                 "pending_ready_instances": {}, "retry_pending": False,
@@ -16995,6 +17005,10 @@ def _cluster_cfg_cache_load():
                 except (TypeError, ValueError):
                     pending_applied_at[dom] = 0.0
             with _CLUSTER_CFG_LOCK:
+                cached_sid = d.get("server_id")
+                if (isinstance(cached_sid, str) and cached_sid
+                        and _SERVER_ID_RE.fullmatch(cached_sid)):
+                    _CLUSTER_CFG["server_id"] = cached_sid
                 _CLUSTER_CFG["epoch"] = str(ap.get("epoch") or "")
                 _CLUSTER_CFG["revision"] = rev
                 _CLUSTER_CFG["applied_at"] = applied_at
@@ -17034,7 +17048,8 @@ def _cluster_cfg_cache_save(snapshot=None):
                     pending_applied_at[dom] = value if math.isfinite(value) else 0.0
                 except (TypeError, ValueError):
                     pending_applied_at[dom] = 0.0
-            data = {"applied": {
+            data = {"server_id": _CLUSTER_CFG.get("server_id") or "",
+                    "applied": {
                 "epoch": _CLUSTER_CFG["epoch"],
                 "revision": _CLUSTER_CFG["revision"],
                 "applied_at": _CLUSTER_CFG["applied_at"],
@@ -17261,6 +17276,9 @@ def _cluster_cfg_apply(data):
             # 非受管域保留节点最后配置，只取消该中心域遗留的应用状态。
             domains = {k: v for k, v in domains.items()
                        if str(k) not in unmanaged}
+    raw_sid = data.get("server_id")
+    new_sid = (raw_sid if isinstance(raw_sid, str) and raw_sid
+               and _SERVER_ID_RE.fullmatch(raw_sid) else None)
     with _CLUSTER_CFG_LOCK:
         retry_tts = bool(_CLUSTER_CFG.get("retry_pending"))
         same_epoch = _CLUSTER_CFG["epoch"] == epoch
@@ -17448,6 +17466,8 @@ def _cluster_cfg_apply(data):
             "pending_applied_at": pending_applied_at,
             "pending_ready_instances": pending_ready_instances,
             "retry_pending": retry_pending, "loaded": True})
+        if new_sid is not None:
+            _CLUSTER_CFG["server_id"] = new_sid
     _cluster_cfg_cache_save(data)
     logger.info(f"应用中心配置 epoch={epoch or '-'} revision={rev} "
                 f"changed={','.join(changed) or '-'} "
@@ -23324,13 +23344,16 @@ async def v1_audio_transcriptions(
                     text = out.decode("utf-8", "ignore")
                 conn = db()
                 try:
+                    origin_sid = _asr_origin_server_id(placement_ctx)
                     conn.execute(
                         "INSERT INTO asr_results(id,created,model,language,text,chars,"
-                        "duration,elapsed,rtf,owner) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                        "duration,elapsed,rtf,owner,server_id) "
+                        "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                         (uuid.uuid4().hex, time.time(), model,
                          language or "auto", text, len(text),
                          meta.get("duration"), meta.get("elapsed"),
-                         meta.get("rtf"), _request_identity(request, apikey)))
+                         meta.get("rtf"), _request_identity(request, apikey),
+                         origin_sid))
                     conn.commit()
                 finally:
                     conn.close()
@@ -23342,28 +23365,106 @@ async def v1_audio_transcriptions(
             _asr_group_release_ref(placement_ctx["lease_id"])
 
 
+def _node_local_server_id():
+    """本节点 server_id（由中心配置下发/缓存得知）；未知返回空串。"""
+    cfg = globals().get("_CLUSTER_CFG")
+    sid = str((cfg or {}).get("server_id") or "").strip()
+    if sid and _SERVER_ID_RE.fullmatch(sid):
+        return sid
+    return ""
+
+
+def _asr_local_server_id():
+    if APP_ROLE != "node":
+        return "local"
+    return _node_local_server_id()
+
+
+def _asr_origin_server_id(placement_ctx=None):
+    if isinstance(placement_ctx, dict):
+        sid = str(placement_ctx.get("server_id") or "").strip()
+        if sid and _SERVER_ID_RE.fullmatch(sid):
+            return sid
+    return _asr_local_server_id()
+
+
+def _asr_history_actor(request, apikey=None):
+    """ASR 历史调用方身份 (owner, is_admin)：权限按 owner 判定，凭据一致。
+
+    显式 apikey（body/query）若给出必须有效且不回退 session/Bearer；
+    无显式 apikey 时按 Bearer Key 或网页会话身份；匿名/无效一律 401。
+    """
+    admin_token = _admin_token_ok(request)
+    explicit = str(apikey or "").strip()
+    if explicit:
+        ok, info = _key_valid(explicit)
+        if not ok or not info or info.get("name") == "anonymous":
+            raise HTTPException(401, "API Key 无效")
+        admin = bool(info.get("is_admin") or info.get("role") == "admin"
+                     or admin_token)
+        return "key:" + _hash_key(explicit), admin
+    if request is not None:
+        auth = request.headers.get("authorization", "")
+        if auth.lower().startswith("bearer "):
+            raw = auth[7:].strip()
+            ok, info = _key_valid(raw)
+            if not ok or not info or info.get("name") == "anonymous":
+                raise HTTPException(401, "API Key 无效")
+            admin = bool(info.get("is_admin") or info.get("role") == "admin"
+                         or admin_token)
+            return "key:" + _hash_key(raw), admin
+        u = _request_user(request)
+        if u:
+            uid = str(u.get("id") or u.get("username") or "")
+            if uid and uid != "anonymous":
+                return "user:" + uid, bool(u.get("is_admin")) or admin_token
+    raise HTTPException(401, "需要登录或 API Key")
+
+
+def _asr_history_scope_where(owner, admin, local_sid, base_where=None,
+                             base_params=None):
+    where = list(base_where or [])
+    params = list(base_params or [])
+    if not admin:
+        where.append("owner=?")
+        params.append(owner)
+    if local_sid:
+        where.append("(server_id=? OR server_id IS NULL OR server_id='')")
+        params.append(local_sid)
+    sql = (" WHERE " + " AND ".join(where)) if where else ""
+    return sql, tuple(params)
+
+
 @app.get("/api/asr/history")
-def api_asr_history(request: Request, limit: int = 20, offset: int = 0):
-    if not _tts_authed(None, request):
-        raise HTTPException(401, "需要登录或 API Key")
+def api_asr_history(request: Request, limit: int = 20, offset: int = 0,
+                    apikey: Optional[str] = None,
+                    server_id: Optional[str] = None):
+    ident, admin = _asr_history_actor(request, apikey)
     limit = max(1, min(int(limit), 100))
     offset = max(0, int(offset))
-    admin = _is_admin(request)
-    ident = _request_identity(request)
-    where, params = ("", ()) if admin else (" WHERE owner=?", (ident,))
+    base_where, base_params = [], []
+    if server_id is not None:
+        try:
+            sid = cluster_objects.validate_server_id(server_id)
+        except cluster_objects.ObjectValidationError as exc:
+            raise HTTPException(400, str(exc))
+        base_where.append("server_id=?")
+        base_params.append(sid)
+    where, params = _asr_history_scope_where(
+        ident, admin, "", base_where, base_params)
     conn = db(readonly=True)
     try:
         total = conn.execute("SELECT COUNT(*) FROM asr_results" + where,
                              params).fetchone()[0]
         rows = conn.execute(
-            "SELECT id,created,model,language,text,chars,duration,elapsed,rtf "
-            "FROM asr_results" + where +
-            " ORDER BY created DESC LIMIT ? OFFSET ?",
+            "SELECT id,created,model,language,text,chars,duration,elapsed,rtf,"
+            "server_id FROM asr_results" + where +
+            " ORDER BY created DESC, id DESC LIMIT ? OFFSET ?",
             (*params, limit, offset)).fetchall()
     finally:
         conn.close()
     keys = ["id", "created", "model", "language", "text", "chars",
-            "duration", "elapsed", "rtf"]
+            "duration", "elapsed", "rtf", "server_id"]
     return {"rows": [dict(zip(keys, r)) for r in rows], "total": total,
             "limit": limit, "offset": offset}
 
@@ -23375,21 +23476,17 @@ class ASRHistoryReq(BaseModel):
 
 @app.post("/api/asr/history/batch-delete")
 def api_asr_history_batch_delete(req: ASRHistoryReq, request: Request):
-    if not _tts_authed(req.apikey, request):
-        raise HTTPException(401, "需要登录或 API Key")
+    ident, admin = _asr_history_actor(request, req.apikey)
     ids = list(dict.fromkeys(req.ids or []))[:200]
     if not ids:
         return {"ok": True, "deleted": 0}
+    local_sid = _asr_local_server_id()
+    q = ",".join("?" * len(ids))
+    where, params = _asr_history_scope_where(
+        ident, admin, local_sid, [f"id IN ({q})"], list(ids))
     conn = db()
     try:
-        q = ",".join("?" * len(ids))
-        if _is_admin(request):
-            cur = conn.execute(f"DELETE FROM asr_results WHERE id IN ({q})", ids)
-        else:
-            ident = _request_identity(request)
-            cur = conn.execute(
-                f"DELETE FROM asr_results WHERE owner=? AND id IN ({q})",
-                (ident, *ids))
+        cur = conn.execute("DELETE FROM asr_results" + where, params)
         conn.commit()
         n = cur.rowcount
     finally:
@@ -23400,9 +23497,15 @@ def api_asr_history_batch_delete(req: ASRHistoryReq, request: Request):
 @app.post("/api/asr/history/clear")
 def api_asr_history_clear(request: Request):
     _require_admin(request)
+    local_sid = _asr_local_server_id()
     conn = db()
     try:
-        cur = conn.execute("DELETE FROM asr_results")
+        if local_sid:
+            cur = conn.execute(
+                "DELETE FROM asr_results WHERE server_id=? "
+                "OR server_id IS NULL OR server_id=''", (local_sid,))
+        else:
+            cur = conn.execute("DELETE FROM asr_results")
         conn.commit()
         n = cur.rowcount
     finally:
