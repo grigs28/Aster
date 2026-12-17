@@ -272,7 +272,6 @@ os.makedirs(TTS_VOICES_DIR, exist_ok=True)
 SETTINGS_FILE = (os.environ.get("IMAGEHUB_SETTINGS")
                  or os.path.join(BASE_DIR, "settings.json"))
 _DEF_SETTINGS = {"backend": "direct", "gate": False, "clocks": False,
-                 "domain_targets": {},
                  "queue_limit": 500, "queue_timeout": 600,
                  "switch_debounce_ms": 300, "model_concurrency": {},
                  "model_enabled": {},
@@ -1464,7 +1463,7 @@ class _ForwardLease:
                 return False
             return True
 
-# 路径 -> 域；domain_targets（settings）可显式指定域落到哪台服务器
+# 路径 -> 域；受管域一律经中心放置器自动选 server/group（无 domain_targets 偏好）
 _FORWARD_DOMAIN_RULES = (
     # 先精确分类 /v1/audio/*，再收窄图像前缀，避免 /v1/ 一刀切把 TTS/ASR 送到 IMG
     ("/v1/audio/speech", "TTS"),
@@ -1482,6 +1481,8 @@ _FORWARD_DOMAIN_RULES = (
     ("/api/jobs/", "IMG"),
     ("/image/", "IMG"),
     ("/thumb/", "IMG"),
+    ("/ocr/mineru/", "OCR"),
+    ("/paddleocr/", "PADDLEOCR"),
 )
 
 
@@ -1505,43 +1506,25 @@ def _fwd_tokens():
     return _FWD_TOKEN_CACHE["tokens"]
 
 
-def _forward_target(path):
-    """按 (server_id, domain) 选目标；返回 (url_prefix, token, sid)。
+_FORWARD_PLACE = "PLACE"
 
-    - 没有 domain_targets 配置：返回 (None, None, "")，走全局 DOMAIN_URL；
-    - 配置了但服务器/域/token 不可用：返回 ("ERR", 原因, sid)，由调用方 503。
+
+def _forward_target(path):
+    """路由目标 seam：返回 (url_prefix_or_marker, token, sid)。
+
+    - 受管域（IMG/VID/TTS/ASR/OCR/PADDLEOCR）：一律返回
+      ``(_FORWARD_PLACE, None, "")``，必须由中心放置器按有效模型配置/心跳/
+      容量/数据位置自动选择 server/group 并预分配租约；不读取
+      ``domain_targets``，也不回退全局 ``IMAGEHUB_DOMAIN_URL`` 单机兜底。
+    - 非托管本地/多域状态路径（如 ``/api/status``）：保留原有全局
+      ``DOMAIN_URL`` 兜底（未配置时返回 ``(None, None, "")`` 走本地路由）。
     """
     dom = _path_domain(path)
-    if not dom:
-        return None, None, ""
-    targets = _settings.get("domain_targets")
-    sid = str((targets or {}).get(dom) or "") if isinstance(targets, dict) else ""
-    if not sid:
-        return None, None, ""
-    s = next((x for x in _servers_cfg()
-              if isinstance(x, dict) and str(x.get("id") or "") == sid), None)
-    if not s or not s.get("enabled", True):
-        return "ERR", "no_server", sid
-    # drain：只停止接收新任务，不影响该服务器已有租约的 release/renew
-    if bool(s.get("drain")):
-        return "ERR", "server_draining", sid
-    dcfg = (s.get("domains") or {}).get(dom)
-    if not isinstance(dcfg, dict) or not dcfg.get("enabled"):
-        return "ERR", "domain_disabled", sid
-    host = _agent_host(s)
-    if not host:
-        return "ERR", "no_address", sid
-    try:
-        from urllib.parse import urlsplit as _us
-        if DOMAIN_URL and _us(DOMAIN_URL).hostname == host:
-            return DOMAIN_URL, DOMAIN_TOKEN, sid
-    except Exception:
-        pass
-    tok = str(_fwd_tokens().get(sid) or "")
-    if not tok:
-        return "ERR", "no_agent_token", sid
-    port = _agent_port(s)
-    return f"http://{host}:{port}/agent/proxy/5569", tok, sid
+    if dom:
+        return _FORWARD_PLACE, None, ""
+    if DOMAIN_URL:
+        return DOMAIN_URL, DOMAIN_TOKEN, ""
+    return None, None, ""
 
 
 def _forward_is_read_only(path, method):
