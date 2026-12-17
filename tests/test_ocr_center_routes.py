@@ -815,7 +815,7 @@ class CenterPlacementBehaviorTests(_CenterBase):
         self.assertEqual(d["version"], imagehub.APP_VERSION)
         r = self.client.get("/")
         self.assertEqual(r.status_code, 200)
-        self.assertIn("0.39.85", r.text)
+        self.assertIn(imagehub.APP_VERSION, r.text)
         self.assertEqual(self.opener.requests, [])
 
     def test_sent_failure_never_retries_to_second_candidate_or_releases_group(self):
