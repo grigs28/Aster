@@ -318,6 +318,42 @@ ASR_PER_CARD_MAX = {"qwen3-asr-1.7b": 4, "paraformer-zh": 16,
 IMG_MODELS = ("qwen", "zimage", "moss", "edit", "h3", "h3t", "h3v", "h3ray")
 
 
+def _normalize_img_model_cards(models):
+    """幂等规范化 IMG/VID 模型行 cards（兼容旧持久化配置；不改启用/其它字段）。
+
+    - h3t/h3v 及 k6* 实例池每卡一组：cards=1；
+    - h3ray 启用/旧行双卡整组：cards=2；显式禁用行保持原语义不强制改造；
+    - moss/edit/qwen 等其它模型保持原样（含 cards=2、gpus=[0] 无候选状态）。
+    """
+    if not isinstance(models, dict):
+        return models
+    out = {}
+    for m, cfg in models.items():
+        if not isinstance(cfg, dict):
+            out[m] = cfg
+            continue
+        row = dict(cfg)
+        if m in ("h3t", "h3v") or (isinstance(m, str) and m.startswith("k6")):
+            row["cards"] = 1
+        elif m == "h3ray" and row.get("enabled") is not False:
+            row["cards"] = 2
+        out[m] = row
+    return out
+
+
+def _normalize_img_domains_cards(cfg):
+    """对服务器配置副本的 IMG/VID 域模型行做幂等 cards 规范化。"""
+    if not isinstance(cfg, dict):
+        return cfg
+    domains = cfg.get("domains")
+    if isinstance(domains, dict):
+        for dom in ("IMG", "VID"):
+            dcfg = domains.get(dom)
+            if isinstance(dcfg, dict) and isinstance(dcfg.get("models"), dict):
+                dcfg["models"] = _normalize_img_model_cards(dcfg["models"])
+    return cfg
+
+
 def _load_settings():
     try:
         with open(SETTINGS_FILE, encoding="utf-8") as f:
@@ -334,6 +370,8 @@ def _load_settings():
             except (TypeError, ValueError):
                 per = 1
             out["tts_gpu_workers"] = {str(int(g)): per for g in gpus}
+        if isinstance(out.get("img_models"), dict):
+            out["img_models"] = _normalize_img_model_cards(out["img_models"])
         return out
     except Exception:
         return dict(_DEF_SETTINGS)
@@ -648,8 +686,9 @@ def _clean_img_models(raw, allowed_gpus=None):
         except (TypeError, ValueError):
             cards = len(gpus) or 1
         cards = max(1, min(16, cards))
-        if m == "h3v" or (isinstance(m, str) and m.startswith("k6")):
-            # Tela/k6 实例池每卡一组：cards 固定 1（兼容旧配置自动规范化）
+        if (m in ("h3t", "h3v")
+                or (isinstance(m, str) and m.startswith("k6"))):
+            # 单卡 Tela / k6 实例池每卡一组：cards 固定 1（兼容旧配置自动规范化）
             cards = 1
         if m == "h3ray" and not disabled and cards != 2:
             raise HTTPException(400, "Raylight 双卡必须 cards=2")
@@ -8306,6 +8345,9 @@ _SERVICE_DOCKER_IMAGES = {
 _DOCKER_IMAGE_CACHE = {}
 _DOCKER_IMAGE_LOCK = threading.Lock()
 _DOCKER_IMAGE_TTL_S = 30.0
+_DOCKER_IMAGE_NEG_TTL_S = 3.0
+_DOCKER_IMAGE_TIMEOUT_S = 2.0
+_PREFLIGHT_BUDGET = threading.local()
 
 
 def _comfy_capable():
@@ -8317,20 +8359,58 @@ def _comfy_capable():
         return False
 
 
-def _docker_image_present(image, timeout=5.0):
-    """docker 镜像存在性检查：docker image inspect + TTL 缓存，异常 fail-closed。"""
+@contextlib.contextmanager
+def _preflight_deadline(deadline=None, clock=None):
+    """心跳预检预算上下文：约束 docker 等外部 preflight 的总耗时。"""
+    prev_deadline = getattr(_PREFLIGHT_BUDGET, "deadline", None)
+    prev_clock = getattr(_PREFLIGHT_BUDGET, "clock", None)
+    _PREFLIGHT_BUDGET.deadline = deadline
+    _PREFLIGHT_BUDGET.clock = clock
+    try:
+        yield
+    finally:
+        _PREFLIGHT_BUDGET.deadline = prev_deadline
+        _PREFLIGHT_BUDGET.clock = prev_clock
+
+
+def _docker_image_present(image, timeout=None):
+    """docker 镜像存在性检查：docker image inspect + 分 TTL 缓存，异常 fail-closed。
+
+    正缓存 30s、负缓存 3s（短失败重试）；心跳预检上下文有 deadline 时按剩余
+    预算限制超时，预算耗尽不调用 docker 也不缓存失败。
+    """
     name = str(image or "")
     if not name:
         return False
+    try:
+        base_timeout = (float(timeout) if timeout is not None
+                        else _DOCKER_IMAGE_TIMEOUT_S)
+    except (TypeError, ValueError):
+        base_timeout = _DOCKER_IMAGE_TIMEOUT_S
+    base_timeout = max(0.05, min(base_timeout, _DOCKER_IMAGE_TIMEOUT_S))
     now = time.monotonic()
     with _DOCKER_IMAGE_LOCK:
         hit = _DOCKER_IMAGE_CACHE.get(name)
-        if hit is not None and now - float(hit[0]) < _DOCKER_IMAGE_TTL_S:
-            return bool(hit[1])
+        if hit is not None:
+            ok_cached = bool(hit[1])
+            ttl = _DOCKER_IMAGE_TTL_S if ok_cached else _DOCKER_IMAGE_NEG_TTL_S
+            if now - float(hit[0]) < ttl:
+                return ok_cached
+    eff_timeout = base_timeout
+    deadline = getattr(_PREFLIGHT_BUDGET, "deadline", None)
+    if deadline is not None:
+        clock = getattr(_PREFLIGHT_BUDGET, "clock", None) or time.monotonic
+        try:
+            remaining = float(deadline) - float(clock())
+        except Exception:
+            remaining = 0.0
+        if remaining <= 0:
+            return False
+        eff_timeout = max(0.05, min(eff_timeout, remaining))
     try:
         res = subprocess.run(
             ["docker", "image", "inspect", name],
-            capture_output=True, text=True, timeout=timeout)
+            capture_output=True, text=True, timeout=eff_timeout)
         ok = res.returncode == 0
     except Exception:
         ok = False
@@ -15485,6 +15565,8 @@ def _cluster_config_payload(s):
         except Exception:
             eff_models = {}
         models_payload = copy.deepcopy(raw_models)
+        if k in ("IMG", "VID"):
+            models_payload = _normalize_img_model_cards(models_payload)
         for m, cfg in models_payload.items():
             if not isinstance(cfg, dict):
                 continue
@@ -16762,7 +16844,7 @@ def _cluster_copy_shape_models(raw):
             else:
                 item[key] = copy.deepcopy(val)
         out[str(model)] = item
-    return out
+    return _normalize_img_model_cards(out)
 
 
 def _cluster_domain_shapes(server):
@@ -16868,7 +16950,8 @@ def _enrich_comfy_only_img_cfg(cfg):
 def _cluster_local_server_cfg():
     """把本机 settings 整理成与远端 server 同构的只读形状来源。"""
     img_models = _settings.get("img_models")
-    img_models = img_models if isinstance(img_models, dict) else {}
+    img_models = _normalize_img_model_cards(
+        img_models if isinstance(img_models, dict) else {})
     tts_models = _settings.get("tts_models")
     tts_models = tts_models if isinstance(tts_models, dict) else {}
     asr_models = _settings.get("asr_models")
@@ -18601,7 +18684,8 @@ def _cluster_server_entries():
         if not sid or sid in seen:
             continue
         seen.add(sid)
-        out.append((sid, _enrich_comfy_only_img_cfg(copy.deepcopy(s))))
+        srv = _normalize_img_domains_cards(copy.deepcopy(s))
+        out.append((sid, _enrich_comfy_only_img_cfg(srv)))
     return out
 
 
@@ -24545,6 +24629,18 @@ def _tts_groups_obs_snapshot():
     return out
 
 
+def _tts_gateway_target_model(target):
+    """网关队列 target 还原基础模型名（组 target 形如 model@group:<gid>）。"""
+    if not isinstance(target, str) or not target:
+        raise ValueError("TTS 网关目标名不是非空字符串")
+    if "@group:" in target:
+        base, gid = target.split("@group:", 1)
+        if not base or not gid:
+            raise ValueError("TTS 网关组目标名非法")
+        return base
+    return target
+
+
 def _node_obs_tts_payload(deadline=None, clock=None, sched_targets=None,
                           sched_error=None, _obs_ctx=None):
     """严格只读组合 TTS 域心跳观测；不可靠/非法来源整体跳过（抛出由调用方处理）。
@@ -24658,17 +24754,16 @@ def _node_obs_tts_payload(deadline=None, clock=None, sched_targets=None,
     gw_nonqwen_active = 0
     gw_waiting = 0
     gw_oldest = []
-    for model, node in targets.items():
-        if not isinstance(model, str) or not model:
-            raise ValueError("TTS 网关目标名不是非空字符串")
+    for target, node in targets.items():
+        model = _tts_gateway_target_model(target)
         if not isinstance(node, dict):
             raise ValueError("TTS 网关目标快照不是对象")
         act = _node_obs_nonneg_int(node.get("active"),
-                                   f"gateway.{model}.active")
+                                   f"gateway.{target}.active")
         wait = _node_obs_nonneg_int(node.get("waiting"),
-                                    f"gateway.{model}.waiting")
+                                    f"gateway.{target}.waiting")
         oldest = _node_obs_oldest_wait(
-            node.get("oldest_wait_s"), f"gateway.{model}.oldest_wait_s")
+            node.get("oldest_wait_s"), f"gateway.{target}.oldest_wait_s")
         if wait:
             gw_oldest.append(oldest)
         if model == "qwen3-tts":
@@ -25096,7 +25191,8 @@ def _node_obs_img_models(domain, sched_targets=None, deadline=None, clock=None):
     def _model_preflight_ready(model):
         if model not in ready_cache:
             try:
-                ready_cache[model] = bool(_model_ready(model))
+                with _preflight_deadline(deadline, clock):
+                    ready_cache[model] = bool(_model_ready(model))
             except Exception:
                 ready_cache[model] = False
         return ready_cache[model]
@@ -25143,21 +25239,30 @@ def _node_obs_img_models(domain, sched_targets=None, deadline=None, clock=None):
                 all(bool(e.get("stopping") or e.get("releasing"))
                     for e in matches)
                 or orphan_block)
+            users = max([int(e.get("users") or 0) for e in matches] + [0])
             loaded, actual = _group_runtime(model, gpus)
             group_infos.append({
                 "gid": gid, "gpus": gpus, "workers": workers,
                 "stopping": stopping, "loaded": loaded, "actual": actual,
+                "users": users,
             })
         if not group_infos:
             continue
         ready = _model_preflight_ready(model)
-        # 模型级队列/active 无组维度：只归属当前实际加载组（多组加载时取
-        # 排序首个），其它组为 0，不得把模型级数值重复写入多组。
-        attributed_gid = None
-        for info in sorted(group_infos, key=lambda x: x["gid"]):
-            if info["loaded"]:
-                attributed_gid = info["gid"]
-                break
+        # 模型级 active/queue/oldest 来自 queue_sched 的模型聚合目标，没有组
+        # 维度：归属策略为「不丢失、不重复」——优先在实际加载组中选租约引用
+        # (ledger users) 最大者，无加载组时选首个候选组（同分按 gid 升序）；
+        # 仅该组携带模型级指标，其余组为 0。真组级拆分待队列目标带 group_id。
+        candidates = [i for i in group_infos if i["loaded"]]
+        if not candidates:
+            candidates = group_infos
+        ordered = sorted(candidates, key=lambda x: x["gid"])
+        max_users = max(i["users"] for i in ordered)
+        if max_users > 0:
+            attributed_gid = next(
+                i["gid"] for i in ordered if i["users"] == max_users)
+        else:
+            attributed_gid = ordered[0]["gid"]
         for info in group_infos:
             carries = info["gid"] == attributed_gid
             entry = {

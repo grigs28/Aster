@@ -1518,10 +1518,10 @@ def test_img_model_heartbeat_does_not_treat_ledger_parallel_as_running_parallel(
     assert z["loaded"] is True and z["actual_gpus"] == [0]
     assert z["active"] == 1 and z["queue"] == 0
     # 账本有 qwen resident，但 qwen 服务并未运行：不得冒充并行加载/占卡；
-    # 模型级 active/queue/oldest 只归属实际加载组，未加载组为 0
+    # 无 loaded 组时已知模型级 queue/oldest 归到首个候选组一次（不丢失、不重复）
     assert q["loaded"] is False and q["actual_gpus"] == []
-    assert q["active"] == 0 and q["queue"] == 0
-    assert q["oldest_wait_s"] == 0.0
+    assert q["active"] == 0 and q["queue"] == 2
+    assert q["oldest_wait_s"] == 4.5
     assert z["group_id"] != q["group_id"]
 
 

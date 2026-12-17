@@ -360,6 +360,41 @@ def test_adapter_gateway_nonqwen_and_qwen_overlap_dedup(env, monkeypatch):
     assert out["active_jobs"] == 8       # 5 + non-qwen 3
 
 
+def test_adapter_gateway_group_targets_restore_model_name(env, monkeypatch):
+    """网关组 target `model@group:<gid>` 必须按基础模型名分类：
+    qwen3-tts 组请求参与 qwen 去重 max，不能误计入 non-qwen 导致双计。"""
+    imagehub._sched = _FakeSched(_sched_active_waiting(0, 0))
+    gw = {
+        "targets": {
+            "qwen3-tts@group:grp-q1": {
+                "active": 2, "waiting": 3, "oldest_wait_s": 1.5},
+            "moss@group:grp-m1": {
+                "active": 1, "waiting": 2, "oldest_wait_s": 2.5},
+        },
+        "hot": None, "loading": {}, "loading_total": 0,
+    }
+    monkeypatch.setattr(imagehub, "_gateway_queue_snapshot",
+                        lambda timeout=2: copy.deepcopy(gw))
+    out = imagehub._node_obs_tts_payload()
+    # active = qwen 组 2 + non-qwen 组 1 = 3（若 qwen 误入 non-qwen 会是 4/双计）
+    assert out["active_jobs"] == 3
+    assert out["queue_depth"] == 5
+    assert out["oldest_wait_s"] == 2.5
+
+    # 本地 qwen active=4 与网关 qwen 组 active=2 取 max 去重：4 + moss 1 = 5
+    imagehub._sched = _FakeSched(_sched_active_waiting(4, 0))
+    out = imagehub._node_obs_tts_payload()
+    assert out["active_jobs"] == 5
+
+    # 非法组 target（空模型名）不猜测，跳过 TTS
+    gw["targets"] = {"@group:grp-q1": {
+        "active": 1, "waiting": 0, "oldest_wait_s": 0.0}}
+    monkeypatch.setattr(imagehub, "_gateway_queue_snapshot",
+                        lambda timeout=2: copy.deepcopy(gw))
+    with pytest.raises(ValueError):
+        imagehub._node_obs_tts_payload()
+
+
 def test_adapter_loading_total_extra_no_double_and_not_idle(env, monkeypatch):
     # loading_total > gateway active total -> extra 入 queue_depth
     gw = {

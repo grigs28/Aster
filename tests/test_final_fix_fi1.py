@@ -114,6 +114,7 @@ def test_node_comfy_only_implicit_heartbeat_and_binding_plan(clean):
         "reserved_gpus": [],
     })
     # 无 ComfyUI 能力时不合成隐式组、心跳不得声明 available=true
+    clean.setattr(imagehub, "_comfy_capable", lambda: False)
     cfg = imagehub._cluster_local_server_cfg()
     models = cfg["domains"]["IMG"]["models"]
     assert "flux2klein" not in models
