@@ -29,8 +29,11 @@ import uuid
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
+import logging
 import requests
 import uvicorn
+
+logger = logging.getLogger("tts_gateway")
 from fastapi import (Depends, FastAPI, HTTPException, Request,
                       UploadFile, File, Form)
 from fastapi.responses import JSONResponse, Response
@@ -297,6 +300,38 @@ def _bff_image_busy():
         return None
 
 
+def _bff_image_busy_on_gpus(gpus):
+    """图像后端是否仅在目标 GPU 上忙；None=不可达/状态不完整（fail-closed）。"""
+    try:
+        r = requests.get(BFF_STATUS, headers=_bff_headers(), verify=BFF_CA,
+                         timeout=5)
+        if r.status_code != 200:
+            return None
+        d = r.json()
+        if not isinstance(d, dict):
+            return None
+        busy = bool(d.get("busy") or d.get("switching")
+                    or int(d.get("active") or 0) > 0)
+        if not busy:
+            return False
+        info = d.get("image_gpus")
+        if isinstance(info, dict):
+            bg = info.get("busy_gpus")
+            if bg is None:
+                return True
+            try:
+                if isinstance(bg, bool) or not isinstance(bg, list):
+                    return True
+                bgset = {int(x) for x in bg
+                         if not isinstance(x, bool) and int(x) >= 0}
+            except (TypeError, ValueError):
+                return True
+            return bool(bgset & set(int(g) for g in gpus))
+        return True
+    except Exception:
+        return None
+
+
 def _gpu_total(idx):
     try:
         out = subprocess.check_output(
@@ -370,14 +405,23 @@ def _wait_free_for(gpus, need, timeout=120):
 
 @contextlib.contextmanager
 def _with_switch_locks(model):
-    """获取该模型切换涉及的全部 GPU 锁（目标 + 可能被驱逐模型），排序获取防死锁。"""
+    """获取该模型切换涉及的全部 GPU 锁（目标 + 可能被驱逐模型），排序获取防死锁。
+
+    组作用域下只锁该组目标 GPU，无关 GPU 不阻塞。
+    """
+    scope = _GROUP_SCOPE.get()
     gpus = set()
-    for w in _pool(model):
-        gpus.update(w["gpus"])
-    for other in WORKERS:
-        if other != model:
-            for w in _pool(other):
-                gpus.update(w["gpus"])
+    if isinstance(scope, dict) and scope.get("model") == model:
+        pool = _scope_known_or_pool(model, scope)
+        for w in (pool or _pool(model)):
+            gpus.update(int(g) for g in (w.get("gpus") or []))
+    else:
+        for w in _pool(model):
+            gpus.update(w["gpus"])
+        for other in WORKERS:
+            if other != model:
+                for w in _pool(other):
+                    gpus.update(w["gpus"])
     locks = [_gpu_switch_lock(g) for g in sorted(gpus)]
     acquired = []
     try:
@@ -468,19 +512,26 @@ def _ensure_worker(model):
 BFF_MANAGED = {"qwen3-tts"}
 
 
-def _bff_release_image_backends():
-    """让 BFF 停掉图像后端（ComfyUI/直连），释放其常驻显存。"""
+def _bff_release_image_backends(gpus=None):
+    """让 BFF 停掉图像后端（ComfyUI/直连）；gpus 指定时按目标卡收敛。
+
+    返回 True=已确认成功，False=失败/未确认（调用方 fail-closed）。
+    """
     key = os.environ.get("QWEN_TTS_ADMIN_KEY", "")
     if not key and not NODE_TOKEN:
-        return
+        return False
     bff = os.environ.get("IMAGEHUB_BFF", "https://127.0.0.1:5569")
     ca = os.environ.get("IMAGEHUB_CA", "/etc/imagehub/tls/imagehub.crt")
     hdrs = _bff_headers({"Authorization": f"Bearer {key}"} if key else {})
+    body = {}
+    if gpus is not None:
+        body = {"gpus": sorted(int(g) for g in gpus)}
     try:
-        requests.post(bff + "/api/internal/image/release", json={}, timeout=120,
-                      headers=hdrs, verify=ca)
+        r = requests.post(bff + "/api/internal/image/release", json=body,
+                          timeout=120, headers=hdrs, verify=ca)
+        return getattr(r, "status_code", None) == 200
     except Exception:
-        pass
+        return False
 
 
 def _wait_pool_loaded(model, cap=120):
@@ -499,6 +550,115 @@ def _wait_pool_loaded(model, cap=120):
         if n == 0:
             return
         time.sleep(0.5)
+
+
+def _model_gateway_gpus(model):
+    gpus = set()
+    try:
+        for w in _pool(model):
+            gpus.update(int(g) for g in (w.get("gpus") or []))
+    except Exception:
+        pass
+    with _KNOWN_GROUPS_LOCK:
+        for key, rec in _KNOWN_GROUPS.items():
+            if not isinstance(key, tuple) or key[0] != model:
+                continue
+            pool = (rec or {}).get("pool") if isinstance(rec, dict) else None
+            for w in pool or []:
+                if isinstance(w, dict):
+                    gpus.update(int(g) for g in (w.get("gpus") or []))
+    with _pool_lock:
+        for (m, _port), pg in _proc_gpus.items():
+            if m == model:
+                gpus.update(int(g) for g in (pg or []))
+    return gpus
+
+
+def _model_group_scopes(model):
+    """当前配置 + 历史已知的该模型组作用域（去重）。"""
+    scopes = []
+    seen = set()
+    try:
+        cfg_map = _tts_models_cfg()
+        server = {"id": "local", "domains": {
+            "TTS": {"enabled": True, "models": cfg_map}}}
+        groups = placement.group_candidates(server, "TTS", model, None)
+    except Exception:
+        groups = []
+    for g in groups:
+        if not isinstance(g, dict):
+            continue
+        scope = {"model": model, "group_id": str(g.get("group_id") or ""),
+                 "gpus": sorted(int(x) for x in (g.get("gpus") or [])),
+                 "workers": int(g.get("workers") or 0),
+                 "mem_budget_mb": int(g.get("mem") or 0)}
+        key = _group_scope_shape_key(scope)
+        if key and scope["group_id"] and scope["gpus"] and scope["workers"] > 0:
+            if key not in seen:
+                seen.add(key)
+                scopes.append(scope)
+    with _KNOWN_GROUPS_LOCK:
+        recs = list(_KNOWN_GROUPS.values())
+    for rec in recs:
+        scope = rec.get("scope") if isinstance(rec, dict) else None
+        if not isinstance(scope, dict) or scope.get("model") != model:
+            continue
+        key = _group_scope_shape_key(scope)
+        if key and key not in seen:
+            seen.add(key)
+            scopes.append(dict(scope))
+    return scopes
+
+
+def _unload_model_on_gpus(model, target_gpus, hard=True):
+    """只卸载该模型与目标 GPU 冲突的组/worker；无关 GPU 保留。"""
+    target = {int(g) for g in target_gpus if not isinstance(g, bool)}
+    if not target:
+        return True
+    scopes = [s for s in _model_group_scopes(model)
+              if set(int(g) for g in (s.get("gpus") or [])) & target]
+    covered_ports = set()
+    try:
+        for scope in scopes:
+            tok = _GROUP_SCOPE.set(scope)
+            try:
+                pool = _scope_known_or_pool(model, scope)
+                for w in pool:
+                    covered_ports.add(int(w["port"]))
+                _unload_model(model, hard=hard)
+            finally:
+                _GROUP_SCOPE.reset(tok)
+        # 未被任何组覆盖的冲突 worker（旧配置/跟踪进程兜底）
+        conflict_pool = []
+        for w in _pool(model):
+            if set(int(g) for g in (w.get("gpus") or [])) & target:
+                conflict_pool.append(w)
+        with _pool_lock:
+            tracked = [k[1] for k, pg in _proc_gpus.items()
+                       if k[0] == model and set(pg or ()) & target]
+        have_ports = {int(w["port"]) for w in conflict_pool} | covered_ports
+        for port in tracked:
+            if int(port) not in have_ports:
+                conflict_pool.append({"port": int(port),
+                                      "gpus": sorted({int(g) for g in
+                                                      (_proc_gpus.get(
+                                                          (model, port)) or ())})})
+        if conflict_pool:
+            gpus = sorted({int(g) for w in conflict_pool
+                           for g in (w.get("gpus") or [])} | target)
+            syn = {"model": model, "group_id": "internal-img-rel",
+                   "gpus": gpus, "workers": max(1, len(conflict_pool)),
+                   "mem_budget_mb": 0}
+            tok = _GROUP_SCOPE.set(syn)
+            try:
+                _hard_release_model(model, [], pool_override=conflict_pool)
+            finally:
+                _GROUP_SCOPE.reset(tok)
+        return True
+    except Exception as e:
+        logger.warning("%s 目标 GPU %s 让路卸载失败: %s",
+                       model, sorted(target), str(e)[:160])
+        return False
 
 
 def _service_ready(model):
@@ -524,6 +684,8 @@ def _service_ready(model):
     pool = _pool(model)
     if not pool:
         return False
+    target_gpus = sorted({int(g) for w in pool
+                          for g in (w.get("gpus") or [])})
     need = MODEL_MEM.get(model)
     if need is None:                 # 新增模型必须显式登记显存需求，避免按 8G 误放行
         print(f"[sched] {model} 未登记 MODEL_MEM，拒绝加载", flush=True)
@@ -531,8 +693,12 @@ def _service_ready(model):
     try:
         # 图像互斥等待放在 GPU 锁之外：避免长时间持锁阻塞其他模型加载
         deadline = time.time() + 600
+        scope_now = _GROUP_SCOPE.get()
+        scoped_now = (isinstance(scope_now, dict)
+                      and scope_now.get("model") == model)
         while True:
-            busy = _bff_image_busy()
+            busy = (_bff_image_busy_on_gpus(target_gpus)
+                    if (scoped_now and target_gpus) else _bff_image_busy())
             if busy is None:
                 print(f"[sched] {model} BFF 不可达 -> 503", flush=True)
                 return False             # BFF 不可达：不冒险驱逐图像后端
@@ -552,14 +718,24 @@ def _service_ready(model):
                 return True
             if model in BFF_MANAGED:
                 # BFF 托管：/load 会停图像后端（ComfyUI/直连）腾显存并加载。
-                # 网关仍需先卸载自己的其他模型（否则与 BFF 加载互相挤爆显存）；
-                # 但不等显存 gate——ComfyUI 的占用只有 BFF 能释放，等了会死锁。
+                # 只卸载与目标卡冲突的其它模型/组，无关 GPU 保留。
+                tset = set(target_gpus)
                 for other in WORKERS:
-                    if other != model and (
-                            _alive_workers(other)
-                            or (other in BFF_MANAGED
-                                and _resident["model"] == other)):
-                        _unload_model(other, hard=True)
+                    if other == model:
+                        continue
+                    og = _model_gateway_gpus(other)
+                    resident_other = (other in BFF_MANAGED
+                                      and _resident["model"] == other)
+                    if not ((og & tset) or (resident_other and not og)):
+                        continue
+                    if resident_other and not og:
+                        if not _unload_model_on_gpus(
+                                other, tset if not og else tset, hard=True):
+                            return False
+                        continue
+                    if not _unload_model_on_gpus(
+                            other, sorted(og & tset), hard=True):
+                        return False
                 _resident["model"] = None
                 _loading_inc(model)
                 try:
@@ -581,12 +757,23 @@ def _service_ready(model):
             for cg, _nd in checks:
                 if _free_mem_for(cg) is None:
                     return False             # 显存未知，不清 GPU
+            tset = set(target_gpus)
             for other in WORKERS:
-                if other != model and (
-                        _alive_workers(other)
-                        or (other in BFF_MANAGED
-                            and _resident["model"] == other)):
-                    _unload_model(other, hard=True)
+                if other == model:
+                    continue
+                og = _model_gateway_gpus(other)
+                resident_other = (other in BFF_MANAGED
+                                  and _resident["model"] == other)
+                if not ((og & tset) or (resident_other and not og)):
+                    continue
+                if resident_other and not og:
+                    if not _unload_model_on_gpus(other, target_gpus,
+                                                 hard=True):
+                        return False
+                    continue
+                if not _unload_model_on_gpus(other, sorted(og & tset),
+                                             hard=True):
+                    return False
             _resident["model"] = None
             for cg, nd in checks:
                 total = _gpu_total(cg[0])
@@ -598,7 +785,9 @@ def _service_ready(model):
             print(f"[sched] {model} 请求 BFF 释放图像后端 "
                   f"need={[nd for _g, nd in checks]} "
                   f"free={[_free_mem_for(cg) for cg, _ in checks]}", flush=True)
-            _bff_release_image_backends()
+            if _bff_release_image_backends(target_gpus) is False:
+                print(f"[sched] {model} BFF 释放图像后端失败 -> 503", flush=True)
+                return False
             if not _alive_workers(model):
                 # 目标完全无 worker：清残留后等显存再全新加载（总等待上限 120s）
                 _unload_model(model, hard=True)
@@ -1065,6 +1254,8 @@ def _known_group_record(scope, pool):
     key = _group_scope_shape_key(scope)
     if key is None or not key[0] or not key[1] or not key[2]:
         return
+    if str(key[1]).startswith("internal-"):
+        return
     rec = {"scope": dict(scope), "pool": _copy_pool(pool)}
     with _KNOWN_GROUPS_LOCK:
         _KNOWN_GROUPS.pop(key, None)
@@ -1381,26 +1572,130 @@ def _start(model, w):
     return False
 
 
-def _unload_asr():
-    """TTS 加载前释放 ASR；ASR 有活动任务时它会返回 409，不强行卸载。
+def _asr_gateway_get(path, timeout=5):
+    r = requests.get(ASR_GATEWAY_URL + path,
+                     headers=({"X-Api-Key": ASR_GATEWAY_KEY}
+                              if ASR_GATEWAY_KEY else {}),
+                     timeout=timeout)
+    if getattr(r, "status_code", None) != 200:
+        raise ValueError(f"ASR {path} HTTP {getattr(r, 'status_code', None)}")
+    d = r.json()
+    if not isinstance(d, dict):
+        raise ValueError(f"ASR {path} 非对象")
+    return d
 
-    ASR 明确空闲（无 loaded/running）时直接跳过，避免每次冷加载都在
-    网关日志里打一条 /api/unload。状态查不到时仍按原逻辑调用。
+
+def _unload_asr(target_gpus=None):
+    """TTS 加载前释放 ASR；返回 True=目标卡 ASR 已确认释放/无冲突。
+
+    - legacy/无目标卡：保持旧全局语义（失败仅记录，返回 False 供调用方感知）；
+    - target_gpus：只卸载与目标卡冲突的 ASR 组并复核目标卡无存活/loaded
+      worker；409/失败/状态缺测或非法均 fail-closed 返回 False，不误停无关 GPU。
     """
+    if target_gpus is None:
+        try:
+            d = requests.get(ASR_GATEWAY_URL + "/api/models", timeout=5).json()
+            models = d.get("models") or {}
+            if models and not any(
+                    int(m.get("running") or 0) or int(m.get("loaded") or 0)
+                    for m in models.values() if isinstance(m, dict)):
+                return True
+        except Exception:
+            pass
+        try:
+            r = requests.post(ASR_GATEWAY_URL + "/api/unload", json={},
+                              headers={"X-Api-Key": ASR_GATEWAY_KEY},
+                              timeout=30)
+            return getattr(r, "status_code", None) == 200
+        except Exception:
+            return False
+    tset = set(int(g) for g in target_gpus if not isinstance(g, bool))
+    if not tset:
+        return True
     try:
-        d = requests.get(ASR_GATEWAY_URL + "/api/models", timeout=5).json()
-        models = d.get("models") or {}
-        if models and not any(
-                int(m.get("running") or 0) or int(m.get("loaded") or 0)
-                for m in models.values() if isinstance(m, dict)):
-            return
-    except Exception:
-        pass
+        q = _asr_gateway_get("/api/queue")
+        raw_groups = q.get("groups")
+        if not isinstance(raw_groups, list):
+            raise ValueError("ASR queue 缺少 groups")
+        conflicts = []
+        for g in raw_groups:
+            if not isinstance(g, dict):
+                raise ValueError("ASR group 非对象")
+            model = str(g.get("model") or "")
+            gid = str(g.get("group_id") or "")
+            raw_gpus = g.get("gpus")
+            if (not model or not gid or not isinstance(raw_gpus, list)
+                    or not raw_gpus
+                    or any(isinstance(x, bool) or not isinstance(x, int)
+                           or x < 0 for x in raw_gpus)):
+                raise ValueError("ASR group 身份/卡非法")
+            try:
+                workers = int(g.get("workers") or 0)
+            except (TypeError, ValueError):
+                workers = 0
+            if workers <= 0:
+                raise ValueError("ASR group workers 非法")
+            if set(int(x) for x in raw_gpus) & tset:
+                conflicts.append({"model": model, "group_id": gid,
+                                  "gpus": sorted(int(x) for x in raw_gpus),
+                                  "workers": workers, "mem_budget_mb": 0})
+    except Exception as e:
+        logger.warning("ASR 组状态缺测/非法，按目标 GPU 让路失败: %s",
+                       str(e)[:120])
+        return False
+    for c in conflicts:
+        headers = {
+            "X-Api-Key": ASR_GATEWAY_KEY,
+            "X-Asr-Group-Id": c["group_id"],
+            "X-Asr-Model": c["model"],
+            "X-Asr-Gpus": ",".join(str(x) for x in c["gpus"]),
+            "X-Asr-Workers": str(c["workers"]),
+            "X-Asr-Mem-Budget-Mb": str(c["mem_budget_mb"]),
+        }
+        payload = {"model": c["model"], "group_id": c["group_id"],
+                   "gpus": list(c["gpus"]), "workers": int(c["workers"]),
+                   "mem_budget_mb": int(c["mem_budget_mb"])}
+        try:
+            r = requests.post(ASR_GATEWAY_URL + "/api/unload", json=payload,
+                              headers=headers, timeout=60)
+        except Exception:
+            return False
+        if getattr(r, "status_code", None) != 200:
+            logger.warning("ASR 组卸载失败（%s %s）: HTTP %s",
+                           c["model"], c["group_id"],
+                           getattr(r, "status_code", None))
+            return False
+    # 卸载后复核目标卡无存活/loaded ASR worker
     try:
-        requests.post(ASR_GATEWAY_URL + "/api/unload", json={},
-                          headers={"X-Api-Key": ASR_GATEWAY_KEY}, timeout=30)
-    except Exception:
-        pass
+        models_doc = _asr_gateway_get("/api/models")
+        mm = models_doc.get("models")
+        if not isinstance(mm, dict):
+            raise ValueError("ASR models 非法")
+        for m, row in mm.items():
+            if not isinstance(row, dict):
+                raise ValueError("ASR model row 非法")
+            workers = row.get("workers")
+            if not isinstance(workers, list):
+                raise ValueError("ASR workers 非法")
+            for w in workers:
+                if not isinstance(w, dict):
+                    raise ValueError("ASR worker 非法")
+                wg = w.get("gpus")
+                if (not isinstance(wg, list) or not wg
+                        or any(isinstance(x, bool) or not isinstance(x, int)
+                               or x < 0 for x in wg)):
+                    raise ValueError("ASR worker gpus 非法")
+                alive = w.get("alive")
+                loaded = w.get("loaded")
+                if not isinstance(alive, bool) or not isinstance(loaded, bool):
+                    raise ValueError("ASR worker 状态非法")
+                if set(int(x) for x in wg) & tset and (alive or loaded):
+                    raise ValueError(
+                        f"ASR 目标卡仍有 worker {m}:{w.get('port')}")
+    except Exception as e:
+        logger.warning("ASR 卸载后复核缺测/非法: %s", str(e)[:120])
+        return False
+    return True
 
 
 def _ensure_model(model):
@@ -1413,11 +1708,16 @@ def _ensure_model(model):
         _reconcile_draining(model)      # 缩池/换卡：先把旧配置端口对账出去
         if _start_blocked(model):
             return False
-        if not _loaded_workers(model):
-            _unload_asr()
         pool = _pool(model)
         if not pool:
             return False
+        if not _loaded_workers(model):
+            target_gpus = sorted({int(g) for w in pool
+                                  for g in (w.get("gpus") or [])})
+            if target_gpus and not _unload_asr(target_gpus):
+                logger.warning("%s 目标 GPU %s 的 ASR 让路失败",
+                               model, target_gpus)
+                return False
 
         def load_one(w):
             if _start_blocked(model):
@@ -1935,6 +2235,30 @@ def _bff_tts_unload(strict=False):
     return True
 
 
+def _bff_tts_unload_gpus(gpus, strict=False):
+    """让 BFF 按目标 GPU 停止/核验本地 TTS worker（含 legacy 无组条目 worker）。"""
+    bff = os.environ.get("IMAGEHUB_BFF", "https://127.0.0.1:5569")
+    ca = os.environ.get("IMAGEHUB_CA", "/etc/imagehub/tls/imagehub.crt")
+    if not NODE_TOKEN:
+        if strict:
+            raise RuntimeError("BFF 按 GPU 卸载 TTS 缺少节点令牌")
+        return False
+    try:
+        r = requests.post(bff + "/api/internal/tts/unload-gpus",
+                          json={"gpus": sorted(int(g) for g in gpus)},
+                          timeout=120, headers=_bff_headers(), verify=ca)
+        if strict:
+            r.raise_for_status()
+            body = r.json()
+            if not isinstance(body, dict) or body.get("ok") is not True:
+                raise RuntimeError("BFF 按 GPU 卸载 TTS 响应未确认 ok")
+        return getattr(r, "status_code", None) == 200
+    except Exception:
+        if strict:
+            raise
+        return False
+
+
 def _terminate_tracked_strict(model, ports=None):
     """terminate/kill/wait 受跟踪进程；任何异常都保留跟踪并上抛。"""
     port_filter = None if ports is None else set(int(p) for p in ports)
@@ -2098,6 +2422,19 @@ def _unload_model(model, hard=False):
         except Exception as e:
             if hard:
                 errors.append(f"Qwen BFF: {e}")
+    elif scoped_qwen:
+        # 组作用域：只按目标组卡停止/核验 BFF 本地 worker（含 legacy 无组条目
+        # worker），fail-closed，不误停无关 GPU。
+        try:
+            tg = sorted({int(g) for g in (scope.get("gpus") or [])
+                         if not isinstance(g, bool)})
+            if tg:
+                _bff_tts_unload_gpus(tg, strict=True)
+        except Exception as e:
+            if hard:
+                errors.append(f"Qwen BFF group: {e}")
+            else:
+                raise RuntimeError(f"Qwen BFF 组卡 TTS 未确认释放: {e}")
     for w in pool:
         if _alive_port(w["port"], model):
             try:

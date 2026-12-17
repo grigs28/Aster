@@ -48,6 +48,7 @@ def clean_gateway_state(monkeypatch):
     tg._procs.clear()
     tg._proc_gpus.clear()
     tg._draining.clear()
+    getattr(tg, "_KNOWN_GROUPS", {}).clear()
     registry = getattr(tg, "_release_op", None)
     if registry is not None:
         registry.clear()
@@ -62,6 +63,7 @@ def clean_gateway_state(monkeypatch):
     tg._procs.clear()
     tg._proc_gpus.clear()
     tg._draining.clear()
+    getattr(tg, "_KNOWN_GROUPS", {}).clear()
     tg._resident["model"] = None
     if registry is not None:
         registry.clear()
@@ -400,7 +402,7 @@ def test_direct_start_and_ensure_obey_blocked(monkeypatch):
     monkeypatch.setattr(tg, "_reconcile_draining", lambda _m: None)
     monkeypatch.setattr(tg, "_alive_workers", lambda _m: [])
     monkeypatch.setattr(tg, "_loaded_workers", lambda _m: [])
-    monkeypatch.setattr(tg, "_unload_asr", lambda: None)
+    monkeypatch.setattr(tg, "_unload_asr", lambda *a, **k: True)
     start = SimpleNamespace(calls=0)
 
     def forbidden_start(_model, _w):
@@ -433,7 +435,7 @@ def test_speak_load_clone_design_preload_and_reconcile_do_not_bypass_hold(monkey
     monkeypatch.setattr(tg, "_reconcile_draining", lambda _m: None)
     monkeypatch.setattr(tg, "_alive_workers", lambda _m: [])
     monkeypatch.setattr(tg, "_loaded_workers", lambda _m: [])
-    monkeypatch.setattr(tg, "_unload_asr", lambda: None)
+    monkeypatch.setattr(tg, "_unload_asr", lambda *a, **k: True)
     monkeypatch.setattr(tg, "_lora_meta", lambda *a, **k: {})
     monkeypatch.setattr(tg.os.path, "isdir", lambda _p: True)
     starts = []
@@ -765,7 +767,7 @@ def test_preblocked_admitted_load_can_start_before_hard(monkeypatch):
     monkeypatch.setattr(tg, "_free_mem_for", lambda _gpus: 64000)
     monkeypatch.setattr(tg, "_gpu_total", lambda _gpu: 64000)
     monkeypatch.setattr(tg, "_wait_free_for", lambda *_a: True)
-    monkeypatch.setattr(tg, "_bff_release_image_backends", lambda: None)
+    monkeypatch.setattr(tg, "_bff_release_image_backends", lambda *a, **k: None)
     monkeypatch.setattr(tg, "_reconcile_draining_unlocked", lambda _m: None)
     starts = []
     monkeypatch.setattr(tg, "_start", lambda *_a: starts.append(1) or True)

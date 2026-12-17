@@ -994,3 +994,84 @@ def test_probe_strict_permission_empty_argv_and_scan(monkeypatch):
                         lambda target_gpus=None: True)
     assert imagehub._asr_positive_no_process_probe(
         [0], allow_proc_fallback=False) is True
+
+
+# ---------------------------------------------------------------------------
+# Task11 FI7：ASR 让路停止/核验 legacy 本地 BFF qwen worker（无 _TTS_GROUPS）
+# ---------------------------------------------------------------------------
+
+def test_fi7_tts_stop_local_workers_for_gpus_only_target_and_fail_closed(
+        monkeypatch):
+    old_workers = list(imagehub.TTS_WORKERS)
+    old_tts = copy.deepcopy(imagehub._tts)
+    try:
+        imagehub.TTS_WORKERS[:] = [{"port": 5570, "gpu": 0},
+                                   {"port": 5571, "gpu": 1}]
+        imagehub._tts["workers"] = {
+            5570: {"state": "ready", "proc": None, "pid": None,
+                   "adopted": []},
+            5571: {"state": "ready", "proc": None, "pid": None,
+                   "adopted": []},
+        }
+        stopped = []
+        monkeypatch.setattr(imagehub, "_tts_json",
+                            lambda path, timeout=5, port=None:
+                            {"active": 0, "pending": 0})
+        monkeypatch.setattr(imagehub, "_tts_stop",
+                            lambda *a, **k: stopped.append(k.get("specs")))
+        monkeypatch.setattr(imagehub, "_tts_local_workers_stopped",
+                            lambda specs=None: True)
+        monkeypatch.setattr(imagehub, "_tts_gpu_compute_apps", lambda: [])
+        assert imagehub._tts_stop_local_workers_for_gpus([0]) is True
+        assert stopped and all(
+            [int(w["gpu"]) for w in specs] == [0] for specs in stopped)
+        # GPU 探针不可用 / 发现 TTS 进程 / argv 不可读 -> fail-closed
+        monkeypatch.setattr(imagehub, "_tts_gpu_compute_apps", lambda: None)
+        assert imagehub._tts_stop_local_workers_for_gpus([0]) is False
+        monkeypatch.setattr(imagehub, "_tts_gpu_compute_apps",
+                            lambda: [(700, 0)])
+        monkeypatch.setattr(imagehub, "_read_proc_argv",
+                            lambda pid: ["python", "-m", "tts_service.app"])
+        assert imagehub._tts_stop_local_workers_for_gpus([0]) is False
+        monkeypatch.setattr(imagehub, "_read_proc_argv", lambda pid: [])
+        assert imagehub._tts_stop_local_workers_for_gpus([0]) is False
+        # 仅其他 GPU 有 TTS 进程：不影响目标 GPU0
+        monkeypatch.setattr(imagehub, "_tts_gpu_compute_apps",
+                            lambda: [(700, 1)])
+        monkeypatch.setattr(imagehub, "_read_proc_argv",
+                            lambda pid: ["python", "-m", "tts_service.app"])
+        assert imagehub._tts_stop_local_workers_for_gpus([0]) is True
+        # 本地 worker 停止未确认 -> False
+        monkeypatch.setattr(imagehub, "_tts_gpu_compute_apps", lambda: [])
+        monkeypatch.setattr(imagehub, "_tts_local_workers_stopped",
+                            lambda specs=None: False)
+        assert imagehub._tts_stop_local_workers_for_gpus([0]) is False
+    finally:
+        imagehub.TTS_WORKERS[:] = old_workers
+        imagehub._tts.clear()
+        imagehub._tts.update(old_tts)
+
+
+def test_fi7_asr_session_stops_legacy_tts_before_asr_and_fails_closed(
+        monkeypatch):
+    _configure(monkeypatch)
+    calls = []
+    monkeypatch.setattr(imagehub, "_wait_image_idle",
+                        lambda timeout, gpus=None: True)
+    monkeypatch.setattr(imagehub, "_image_busy", lambda gpus=None: False)
+    monkeypatch.setattr(imagehub, "_image_release_for_asr",
+                        lambda gpus=None: calls.append(("img", gpus)))
+    monkeypatch.setattr(imagehub, "_tts_stop_local_workers_for_gpus",
+                        lambda gpus: calls.append(("tts", gpus)) or True)
+    monkeypatch.setattr(imagehub, "_arbiter_acquire", lambda t: True)
+    monkeypatch.setattr(imagehub, "_arbiter_release", lambda: None)
+    with imagehub._asr_resource_session(gpus=[0]):
+        pass
+    assert calls == [("img", [0]), ("tts", [0])]
+    # TTS 未确认释放 -> ASR 不得启动（503）
+    monkeypatch.setattr(imagehub, "_tts_stop_local_workers_for_gpus",
+                        lambda gpus: False)
+    with pytest.raises(imagehub.HTTPException) as ei:
+        with imagehub._asr_resource_session(gpus=[1]):
+            pass
+    assert ei.value.status_code == 503

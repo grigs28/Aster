@@ -54,6 +54,7 @@ def clean_gateway(monkeypatch, tmp_path):
     tg._procs.clear()
     tg._proc_gpus.clear()
     tg._draining.clear()
+    getattr(tg, "_KNOWN_GROUPS", {}).clear()
     tg._GROUP_METRICS.clear()
     tg._GROUP_HOLDS.clear()
     tg._sched.unblock("cosyvoice3")
@@ -67,6 +68,7 @@ def clean_gateway(monkeypatch, tmp_path):
     tg._procs.clear()
     tg._proc_gpus.clear()
     tg._draining.clear()
+    getattr(tg, "_KNOWN_GROUPS", {}).clear()
     tg._GROUP_METRICS.clear()
     tg._GROUP_HOLDS.clear()
     tg._sched.unblock("cosyvoice3")
@@ -358,14 +360,19 @@ def test_scoped_qwen_unload_skips_global_bff_unload_and_scopes_headers(
     monkeypatch.setattr(tg, "_bff_tts_unload",
                         lambda strict=False: (_ for _ in ()).throw(
                             AssertionError("scoped unload must not call global BFF unload")))
+    monkeypatch.setattr(tg, "NODE_TOKEN", "node-tok")
     monkeypatch.setattr(tg, "_alive_port", lambda *a, **k: True)
     posted = []
 
     def fake_post(url, **kw):
-        posted.append((url, dict(kw.get("headers") or {})))
+        posted.append((url, dict(kw.get("headers") or {}), kw.get("json")))
 
         class R:
             status_code = 200
+            def raise_for_status(self):
+                return None
+            def json(self):
+                return {"ok": True}
         return R()
 
     monkeypatch.setattr(tg.requests, "post", fake_post)
@@ -374,9 +381,13 @@ def test_scoped_qwen_unload_skips_global_bff_unload_and_scopes_headers(
         tg._unload_model("qwen3-tts", hard=False)
     finally:
         tg._GROUP_SCOPE.reset(tok)
-    assert len(posted) == 1
-    assert posted[0][0].endswith(":5941/unload")
-    h = {k.lower(): v for k, v in posted[0][1].items()}
+    # FI7：组作用域只按组卡停止 BFF 本地 worker（internal 接口），不调用全局
+    # BFF unload；随后按组头回调代理 worker /unload
+    bff_posts = [x for x in posted if "/api/internal/tts/unload-gpus" in x[0]]
+    worker_posts = [x for x in posted if x[0].endswith(":5941/unload")]
+    assert len(bff_posts) == 1 and bff_posts[0][2] == {"gpus": [1]}
+    assert len(worker_posts) == 1
+    h = {k.lower(): v for k, v in worker_posts[0][1].items()}
     assert h["x-aster-group-id"] == gid1
     assert h["x-aster-model"] == "qwen3-tts"
     assert h["x-aster-gpus"] == "1"
@@ -439,7 +450,7 @@ def test_gateway_ensure_model_group_load_headers(monkeypatch):
                         lambda m: ([{"port": 5941, "gpus": [1]}]
                                    if m == "qwen3-tts" else []))
     monkeypatch.setattr(tg, "_loaded_workers", lambda m: [])
-    monkeypatch.setattr(tg, "_unload_asr", lambda: None)
+    monkeypatch.setattr(tg, "_unload_asr", lambda *a, **k: True)
     monkeypatch.setattr(tg, "_start_blocked", lambda m: False)
     monkeypatch.setattr(tg, "_reconcile_draining", lambda m: None)
     monkeypatch.setattr(tg, "_alive_port", lambda *a, **k: True)
@@ -554,3 +565,133 @@ def test_fn2_gateway_old_scope_unload_and_observe_after_config_change(
                      "mem_budget_mb": 0})
     assert res["ok"] is True and res["group_id"] == gid1
     assert 5581 in killed
+
+
+def test_fi6_gateway_service_ready_only_image_busy_and_release_target_gpus(
+        monkeypatch):
+    gid1 = placement.make_group_id("TTS", "cosyvoice3", [1])
+    scope = tg._group_scope_from_headers(_headers(
+        Group_Id=gid1, Model="cosyvoice3", Gpus="1", Workers="1"))
+    monkeypatch.setattr(tg, "_pool_base",
+                        lambda m: ([{"port": 5581, "gpus": [1]}]
+                                   if m == "cosyvoice3" else []))
+    monkeypatch.setattr(tg, "_loaded_workers", lambda m: [])
+    monkeypatch.setattr(tg, "_start_blocked", lambda m: False)
+    monkeypatch.setattr(tg, "_reconcile_draining", lambda m: None)
+    monkeypatch.setattr(tg, "_free_mem_for", lambda gpus: 64000)
+    monkeypatch.setattr(tg, "_gpu_total", lambda gpu: 64000)
+    monkeypatch.setattr(tg, "_wait_free_for", lambda *a: True)
+    monkeypatch.setattr(tg, "_ensure_model", lambda m: True)
+    busy_gpus = []
+    release_gpus = []
+    unloaded = []
+    monkeypatch.setattr(tg, "_bff_image_busy_on_gpus",
+                        lambda gpus: busy_gpus.append(list(gpus)) or False)
+    monkeypatch.setattr(tg, "_bff_image_busy",
+                        lambda: (_ for _ in ()).throw(
+                            AssertionError("scoped service_ready must not use global busy")))
+    monkeypatch.setattr(tg, "_bff_release_image_backends",
+                        lambda gpus=None: (release_gpus.append(
+                            list(gpus) if gpus is not None else None) or True))
+    monkeypatch.setattr(tg, "_unload_model",
+                        lambda *a, **k: unloaded.append(a))
+    monkeypatch.setattr(tg, "_model_gateway_gpus",
+                        lambda m: {0} if m != "cosyvoice3" else {1})
+    tok = tg._GROUP_SCOPE.set(scope)
+    try:
+        assert tg._service_ready("cosyvoice3") is True
+    finally:
+        tg._GROUP_SCOPE.reset(tok)
+    assert busy_gpus and busy_gpus[0] == [1]
+    assert release_gpus == [[1]]
+    # 仅本模型自身残留硬卸载；其它无关 GPU0 的模型不得被卸载/等待
+    assert unloaded == [("cosyvoice3",)]
+
+
+def test_fi6_gateway_unload_other_only_conflict_group(monkeypatch):
+    scopes = [
+        {"model": "moss", "group_id": "g0", "gpus": [0], "workers": 1,
+         "mem_budget_mb": 0},
+        {"model": "moss", "group_id": "g1", "gpus": [1], "workers": 1,
+         "mem_budget_mb": 0},
+    ]
+    monkeypatch.setattr(tg, "_model_group_scopes", lambda m: list(scopes))
+    monkeypatch.setattr(tg, "_scope_known_or_pool",
+                        lambda m, s: [{"port": 5720 + s["gpus"][0],
+                                       "gpus": list(s["gpus"])}])
+    unloaded = []
+    def fake_unload(model, hard=False):
+        unloaded.append((model, hard, list(tg._GROUP_SCOPE.get()["gpus"])))
+    monkeypatch.setattr(tg, "_unload_model", fake_unload)
+    monkeypatch.setattr(tg, "_pool", lambda m: [])
+    tok = tg._GROUP_SCOPE.set({"model": "cosyvoice3", "group_id": "cur",
+                               "gpus": [1], "workers": 1,
+                               "mem_budget_mb": 0})
+    try:
+        assert tg._unload_model_on_gpus("moss", [1], hard=True) is True
+    finally:
+        tg._GROUP_SCOPE.reset(tok)
+    assert unloaded == [("moss", True, [1])]
+
+
+def test_fi6_gateway_unload_asr_only_target_gpu_fail_closed(monkeypatch):
+    groups = [
+        {"model": "m-a", "group_id": "ga", "gpus": [0], "workers": 1},
+        {"model": "m-b", "group_id": "gb", "gpus": [1], "workers": 2},
+    ]
+    monkeypatch.setattr(tg, "_asr_gateway_get",
+                        lambda path, timeout=5: {"groups": groups})
+    unloads = []
+    class R:
+        status_code = 200
+    monkeypatch.setattr(tg.requests, "post",
+                        lambda url, **kw: (unloads.append(
+                            (url, kw.get("json"), kw.get("headers")))
+                            or R()))
+    monkeypatch.setattr(tg, "_asr_gateway_get",
+                        lambda path, timeout=5: (
+                            {"groups": groups} if path == "/api/queue" else
+                            {"models": {
+                                "m-a": {"workers": [
+                                    {"port": 5750, "gpus": [0], "alive": True,
+                                     "loaded": True}]},
+                                "m-b": {"workers": [
+                                    {"port": 5754, "gpus": [1], "alive": False,
+                                     "loaded": False},
+                                    {"port": 5755, "gpus": [1], "alive": False,
+                                     "loaded": False}]}}}))
+    assert tg._unload_asr([1]) is True
+    assert len(unloads) == 1
+    assert unloads[0][1]["model"] == "m-b"
+    assert unloads[0][1]["group_id"] == "gb"
+    assert unloads[0][2]["X-Asr-Gpus"] == "1"
+    # 409/失败或卸载后目标卡仍有 loaded worker -> fail-closed False
+    unloads.clear()
+    class R409:
+        status_code = 409
+    monkeypatch.setattr(tg.requests, "post", lambda *a, **k: R409())
+    assert tg._unload_asr([1]) is False
+    monkeypatch.setattr(tg.requests, "post", lambda *a, **k: R())
+    monkeypatch.setattr(tg, "_asr_gateway_get",
+                        lambda path, timeout=5: (
+                            {"groups": groups} if path == "/api/queue" else
+                            {"models": {"m-b": {"workers": [
+                                {"port": 5754, "gpus": [1], "alive": True,
+                                 "loaded": True}]}}}))
+    assert tg._unload_asr([1]) is False
+
+
+def test_fi6_bff_release_image_backends_sends_gpus_and_returns_bool(
+        monkeypatch):
+    seen = {}
+    class R:
+        status_code = 200
+    monkeypatch.setattr(tg, "NODE_TOKEN", "node-tok")
+    monkeypatch.setattr(tg.requests, "post",
+                        lambda url, **kw: (seen.update(kw) or R()))
+    assert tg._bff_release_image_backends([1]) is True
+    assert seen.get("json") == {"gpus": [1]}
+    class R500:
+        status_code = 500
+    monkeypatch.setattr(tg.requests, "post", lambda *a, **k: R500())
+    assert tg._bff_release_image_backends([1]) is False

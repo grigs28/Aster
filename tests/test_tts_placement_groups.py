@@ -3305,3 +3305,35 @@ def test_fn2_tts_config_apply_triggers_convergence(monkeypatch):
     finally:
         imagehub._CLUSTER_CFG.clear()
         imagehub._CLUSTER_CFG.update(old_cfg)
+
+
+# ---------------------------------------------------------------------------
+# Task11 FI7：BFF /api/tts/unload 受信组头无本地组条目时停止/核验 legacy worker
+# ---------------------------------------------------------------------------
+
+def test_fi7_internal_group_unload_missing_entry_stops_legacy_or_fails(
+        monkeypatch):
+    _configure_model(monkeypatch, "qwen3-tts", [0, 1],
+                     {"0": 1, "1": 1}, 2, cards=1)
+    monkeypatch.setattr(imagehub, "TTS_WORKERS",
+                        [{"port": 5570, "gpu": 0},
+                         {"port": 5571, "gpu": 1}])
+    monkeypatch.setattr(imagehub, "NODE_TOKEN", "node-tok")
+    monkeypatch.setattr(imagehub, "TTS_DISPATCH_KEY", "gw-key")
+    monkeypatch.setattr(imagehub, "_tts_authed", lambda *a, **k: True)
+    monkeypatch.setattr(imagehub, "_tts_stop",
+                        lambda *a, **k: (_ for _ in ()).throw(
+                            AssertionError("must use gpu helper")))
+    calls = []
+    monkeypatch.setattr(imagehub, "_tts_stop_local_workers_for_gpus",
+                        lambda gpus: calls.append(list(gpus)) or True)
+    out = imagehub.api_tts_unload(_request(_trusted_internal_headers(gpus=(1,))))
+    assert out["ok"] is True and out.get("already") is True
+    assert out.get("stopped_local_gpus") == [1]
+    assert calls == [[1]]
+    # 核验失败不得返回 already，必须 503 fail-closed
+    monkeypatch.setattr(imagehub, "_tts_stop_local_workers_for_gpus",
+                        lambda gpus: False)
+    with pytest.raises(imagehub.HTTPException) as ei:
+        imagehub.api_tts_unload(_request(_trusted_internal_headers(gpus=(1,))))
+    assert ei.value.status_code == 503

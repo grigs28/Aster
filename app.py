@@ -9622,6 +9622,110 @@ def _image_release_for_asr(gpus=None):
     _save_state(None)
 
 
+def _tts_local_worker_specs_for_gpus(gpus):
+    """目标 GPU（None=全部）上的 BFF 本地 TTS worker specs（含已接管 worker 记录）。"""
+    target = (None if gpus is None
+              else {int(g) for g in gpus if not isinstance(g, bool)})
+    specs = {}
+    for w in TTS_WORKERS:
+        try:
+            gpu = int(w.get("gpu") or 0)
+        except (TypeError, ValueError):
+            continue
+        if target is None or gpu in target:
+            specs[int(w["port"])] = dict(w)
+    with _tts_lock:
+        workers = dict(_tts.get("workers") or {})
+    for port, st in workers.items():
+        if not isinstance(st, dict) or int(port) in specs:
+            continue
+        gpu = st.get("gpu")
+        if (isinstance(gpu, int) and not isinstance(gpu, bool)
+                and (target is None or gpu in target)):
+            specs[int(port)] = {"port": int(port), "gpu": gpu}
+    return [specs[p] for p in sorted(specs)]
+
+
+def _tts_stop_local_workers_for_gpus(gpus, timeout=60.0):
+    """停止并核验目标 GPU 上的 BFF 本地 TTS worker（legacy/组均适用）。
+
+    fail-closed：worker 在途等待超时、停止/端口未确认、GPU 进程探针不可用或
+    目标卡仍有 TTS 计算进程一律返回 False。
+    """
+    target = (None if gpus is None
+              else sorted({int(g) for g in gpus if not isinstance(g, bool)}))
+    if gpus is not None and not target:
+        return True
+    specs = _tts_local_worker_specs_for_gpus(target)
+    deadline = time.time() + max(0.0, float(timeout))
+    # 等目标卡 worker 在途/排队归零，绝不打断进行中的 TTS 生成
+    while specs:
+        busy = False
+        for w in specs:
+            st = _tts_worker(w["port"])
+            if (st.get("state") not in ("ready", "loading")
+                    and not st.get("proc") and not st.get("adopted")
+                    and st.get("pid") is None):
+                continue
+            h = _tts_json("/api/status", timeout=2, port=w["port"])
+            if isinstance(h, dict):
+                try:
+                    if (int(h.get("active") or 0) > 0
+                            or int(h.get("pending") or 0) > 0):
+                        busy = True
+                        break
+                except (TypeError, ValueError):
+                    busy = True
+                    break
+        if not busy:
+            break
+        if time.time() >= deadline:
+            return False
+        time.sleep(0.2)
+    need_stop = False
+    for w in specs:
+        st = _tts_worker(w["port"])
+        if (st.get("state") in ("ready", "loading", "stopping")
+                or st.get("proc") is not None or st.get("adopted")
+                or st.get("pid") is not None):
+            need_stop = True
+            break
+    if need_stop:
+        try:
+            _tts_stop(specs=specs, reset_error=False)
+        except Exception:
+            logger.warning("停止目标 GPU 本地 TTS worker 失败", exc_info=True)
+            return False
+    try:
+        if not _tts_local_workers_stopped(specs=specs):
+            return False
+    except Exception:
+        return False
+    # GPU 计算进程核验：探针不可用/argv 不可读/目标卡仍有 TTS 进程均 fail-closed
+    try:
+        apps = _tts_gpu_compute_apps()
+    except Exception:
+        apps = None
+    if apps is None or not isinstance(apps, list):
+        return False
+    markers = ("tts_service.app", "tts_multi.workers", "audiocpp_server")
+    tset = set(target) if target is not None else None
+    for entry in apps:
+        try:
+            pid, idx = int(entry[0]), int(entry[1])
+        except (TypeError, ValueError, IndexError):
+            return False
+        if tset is not None and idx not in tset:
+            continue
+        argv = _read_proc_argv(pid)
+        if not argv:
+            return False
+        joined = " ".join(str(a) for a in argv)
+        if any(m in joined for m in markers):
+            return False
+    return True
+
+
 @contextlib.contextmanager
 def _asr_resource_session(timeout=900, gpus=None):
     """ASR 资源窗口：拿票→停图像→放票→标记 ASR active；不长时间占票。
@@ -9673,6 +9777,11 @@ def _asr_resource_session(timeout=900, gpus=None):
                            else _asr_active_on_gpus(gpus) > 0)
             if not already:
                 _image_release_for_asr(gpus=gpus)
+                # FI7：ASR 启动前同样停止/核验目标卡上的 BFF 本地 TTS worker
+                #（含 legacy 无 _TTS_GROUPS 条目 worker），不因无组条目跳过。
+                if not _tts_stop_local_workers_for_gpus(gpus):
+                    raise HTTPException(
+                        503, "TTS 本地 worker 停止/核验未确认，无法加载 ASR")
             _asr_active_inc(gpus)
             _arbiter_release()
             acquired = False
@@ -10900,8 +11009,157 @@ def _gateway_drain(seconds=5):
         logger.warning(f"网关 drain 通知失败（忽略）: {e}")
 
 
-def _tts_release_for_image(timeout=900):
-    """图像请求入口：等 TTS 生成结束，停掉整个 TTS 服务，再让图像加载。"""
+def _gateway_request_json(path, method="GET", payload=None, timeout=10):
+    gw = os.environ.get("TTS_GATEWAY_URL", "http://127.0.0.1:5576")
+    key = os.environ.get("TTS_GATEWAY_KEY", "")
+    data = (json.dumps(payload or {}).encode()
+            if method.upper() != "GET" else None)
+    headers = {"X-Api-Key": key}
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    rq = urllib.request.Request(f"{gw}{path}", data=data,
+                                method=method.upper(), headers=headers)
+    with _AGENT_OPENER.open(rq, timeout=timeout) as r:
+        status = int(getattr(r, "status", 200) or 200)
+        body = r.read()
+    if status != 200:
+        raise RuntimeError(f"TTS 网关 HTTP {status}")
+    d = json.loads(body.decode("utf-8") or "{}")
+    if not isinstance(d, dict):
+        raise RuntimeError("TTS 网关响应非对象")
+    return d
+
+
+def _gateway_release_target_gpus(target, deadline):
+    """图像按目标 GPU 让路：只卸载/核验与目标卡冲突的 TTS 网关组。"""
+    try:
+        q = _gateway_request_json("/api/queue", timeout=5)
+    except Exception as e:
+        reason = getattr(e, "reason", e)
+        if isinstance(reason, (ConnectionRefusedError,
+                              ConnectionResetError, socket.gaierror)):
+            logger.warning("TTS 网关不可达（服务未运行），目标卡无需网关让路")
+            return
+        raise RuntimeError(f"TTS 网关队列状态不可用: {str(e)[:120]}")
+    raw_groups = q.get("groups")
+    if not isinstance(raw_groups, list):
+        raise RuntimeError("TTS 网关队列缺少 groups")
+    conflicts = []
+    for g in raw_groups:
+        if not isinstance(g, dict):
+            raise RuntimeError("TTS 网关组状态非法")
+        gpus = g.get("gpus")
+        if (not isinstance(gpus, list) or not gpus
+                or any(isinstance(x, bool) or not isinstance(x, int)
+                       or x < 0 for x in gpus)):
+            raise RuntimeError("TTS 网关组 gpus 非法")
+        model = str(g.get("model") or "")
+        gid = str(g.get("group_id") or "")
+        try:
+            workers = int(g.get("workers") or 0)
+            mem = int(g.get("mem_budget_mb") or 0)
+        except (TypeError, ValueError):
+            raise RuntimeError("TTS 网关组形状非法")
+        if not model or not gid or workers <= 0 or mem < 0:
+            raise RuntimeError("TTS 网关组形状非法")
+        if set(gpus) & set(target):
+            conflicts.append({"model": model, "group_id": gid,
+                              "gpus": sorted(int(x) for x in gpus),
+                              "workers": workers, "mem_budget_mb": mem})
+    if not conflicts:
+        return
+    # 等冲突组在途/排队归零
+    while True:
+        active_any = False
+        try:
+            q2 = _gateway_request_json("/api/queue", timeout=5)
+            raw2 = q2.get("groups")
+            if not isinstance(raw2, list):
+                raise RuntimeError("queue groups 非法")
+            by_key = {}
+            for g in raw2:
+                if not isinstance(g, dict):
+                    raise RuntimeError("group 非法")
+                by_key[(str(g.get("model") or ""),
+                        str(g.get("group_id") or ""))] = g
+            for c in conflicts:
+                g = by_key.get((c["model"], c["group_id"]))
+                if g is None:
+                    continue
+                a = g.get("active")
+                qn = g.get("queue", g.get("waiting", 0))
+                if (isinstance(a, bool) or not isinstance(a, int) or a < 0
+                        or isinstance(qn, bool) or not isinstance(qn, int)
+                        or qn < 0):
+                    active_any = True
+                    break
+                if a > 0 or qn > 0:
+                    active_any = True
+                    break
+        except RuntimeError:
+            raise
+        except Exception as e:
+            raise RuntimeError(f"TTS 网关队列复核失败: {str(e)[:120]}")
+        if not active_any:
+            break
+        if time.time() >= deadline:
+            raise RuntimeError("等待 TTS 冲突组在途生成结束超时")
+        time.sleep(0.2)
+    for c in conflicts:
+        payload = {"model": c["model"], "group_id": c["group_id"],
+                   "gpus": c["gpus"], "workers": c["workers"],
+                   "mem_budget_mb": c["mem_budget_mb"]}
+        try:
+            _gateway_request_json("/api/unload", method="POST",
+                                  payload=payload, timeout=120)
+        except Exception as e:
+            raise RuntimeError(
+                f"TTS 网关冲突组卸载失败 {c['model']} {c['group_id']}: "
+                f"{str(e)[:120]}")
+    # 卸载后复核目标卡已无 loaded worker
+    try:
+        models_doc = _gateway_request_json("/api/models", timeout=10)
+        mrow = models_doc.get("models")
+        if not isinstance(mrow, dict):
+            raise RuntimeError("models 非法")
+        tset = set(target)
+        for m, row in mrow.items():
+            if not isinstance(row, dict):
+                raise RuntimeError("model row 非法")
+            workers = row.get("workers")
+            if not isinstance(workers, list):
+                raise RuntimeError("workers 非法")
+            for w in workers:
+                if not isinstance(w, dict):
+                    raise RuntimeError("worker 非法")
+                wg = w.get("gpus")
+                if (not isinstance(wg, list) or not wg
+                        or any(isinstance(x, bool) or not isinstance(x, int)
+                               or x < 0 for x in wg)):
+                    raise RuntimeError("worker gpus 非法")
+                if (set(wg) & tset) and w.get("loaded") is True:
+                    raise RuntimeError(
+                        f"TTS 网关目标卡仍有 loaded worker: {m}:{w.get('port')}")
+    except RuntimeError:
+        raise
+    except Exception as e:
+        raise RuntimeError(f"TTS 网关卸载复核失败: {str(e)[:120]}")
+
+
+def _tts_release_for_image(timeout=900, gpus=None):
+    """图像请求入口：等 TTS 生成结束，停掉冲突 TTS 资源，再让图像加载。
+
+    gpus 指定（placement 图像/视频组）时只等待/停止/卸载目标卡冲突的 TTS
+    组与 legacy worker，无关 GPU 保留且不阻塞；无 gpus（legacy）保持旧全局语义。
+    """
+    if gpus is None:
+        gpus = _asr_release_target_gpus()
+    if gpus is None:
+        return _tts_release_for_image_legacy(timeout)
+    return _tts_release_for_image_gpus(timeout, gpus)
+
+
+def _tts_release_for_image_legacy(timeout=900):
     if not _arbiter_acquire(timeout):
         raise RuntimeError("等待图像任务排队超时")
     try:
@@ -10940,12 +11198,7 @@ def _tts_release_for_image(timeout=900):
                     _tts_json("/health", timeout=2, port=w["port"])
                     for w in TTS_WORKERS):
                 _tts_stop()
-            # 互斥：先通知网关让位（等待中的 TTS 保持等待），再等真正的在途生成结束并全卸。
-            # drain 窗口只留 5s 兜底：图像请求从进门起 BFF 就报 busy（仲裁队列非空），
-            # 网关靠 busy 就能挡住 TTS，不需要长窗口白等；若网关还有真实在途生成，
-            # 等它跑完（上限 60s），超时则放弃本次图像请求，绝不在 TTS 生成中强卸。
             _gateway_drain(5)
-            # 与排队超时共用同一个设置，避免视频等 TTS 只有 60s
             gw_deadline = time.time() + _queue_timeout()
             while not _gateway_idle():
                 if time.time() > gw_deadline:
@@ -10955,6 +11208,105 @@ def _tts_release_for_image(timeout=900):
             with _cond:
                 _state["image_pending"] = _state.get("image_pending", 0) + 1
             return
+    finally:
+        _arbiter_release()
+
+
+def _tts_release_for_image_gpus(timeout, gpus):
+    target = sorted({int(g) for g in gpus if not isinstance(g, bool)})
+    if not target:
+        return _tts_release_for_image_legacy(timeout)
+    tset = set(target)
+    if not _arbiter_acquire(timeout):
+        raise RuntimeError("等待图像任务排队超时")
+    try:
+        deadline = time.time() + timeout
+        # ASR 仍按目标 GPU 让路
+        asr_deadline = min(deadline, time.time() + timeout)
+        tried_unload = False
+        while True:
+            left = asr_deadline - time.time()
+            if left <= 0 or not _wait_asr_idle(left, gpus=target):
+                if tried_unload:
+                    raise RuntimeError("ASR 卸载失败/超时，拒绝加载图像")
+                raise RuntimeError("等待 ASR 任务结束超时")
+            tried_unload = True
+            if _asr_gateway_unload(gpus=target):
+                break
+            rem = asr_deadline - time.time()
+            if rem <= 0:
+                raise RuntimeError("ASR 卸载失败/超时，拒绝加载图像")
+            time.sleep(min(2.0, max(0.05, rem)))
+        # 1) 冲突的 placement TTS 组：停止新放置并等其整组释放
+        with _TTS_LEASE_CV:
+            conflict_gids = []
+            for e in _TTS_GROUPS.values():
+                if not isinstance(e, dict):
+                    continue
+                try:
+                    eg = {int(g) for g in (e.get("gpus") or [])}
+                except (TypeError, ValueError):
+                    eg = set()
+                if eg & tset and e.get("group_id"):
+                    conflict_gids.append(e.get("group_id"))
+        for gid in conflict_gids:
+            try:
+                _tts_group_request_release(gid)
+            except Exception:
+                logger.warning("触发冲突 TTS 组释放失败 %s", gid, exc_info=True)
+        while True:
+            with _TTS_LEASE_CV:
+                remain = []
+                for e in _TTS_GROUPS.values():
+                    if not isinstance(e, dict):
+                        continue
+                    try:
+                        eg = {int(g) for g in (e.get("gpus") or [])}
+                    except (TypeError, ValueError):
+                        eg = set()
+                    if eg & tset:
+                        remain.append(e.get("group_id"))
+            if not remain:
+                break
+            if time.time() >= deadline:
+                raise RuntimeError("等待 TTS 冲突组释放超时")
+            time.sleep(0.2)
+        # 2) 冲突 GPU 上的本地 TTS worker（legacy/组 spec）：等 active/pending 归零后仅停冲突 ports
+        conflict_specs = []
+        for w in TTS_WORKERS:
+            try:
+                gpu = int(w.get("gpu") or 0)
+            except (TypeError, ValueError):
+                continue
+            if gpu in tset:
+                conflict_specs.append(dict(w))
+        if conflict_specs:
+            while True:
+                busy = False
+                for w in conflict_specs:
+                    st = _tts_json("/api/status", timeout=2, port=w["port"])
+                    if isinstance(st, dict):
+                        try:
+                            if (int(st.get("active") or 0) > 0
+                                    or int(st.get("pending") or 0) > 0):
+                                busy = True
+                                break
+                        except (TypeError, ValueError):
+                            busy = True
+                            break
+                if not busy:
+                    break
+                if time.time() >= deadline:
+                    raise RuntimeError("等待 TTS 冲突 worker 在途生成结束超时")
+                time.sleep(0.2)
+            _tts_stop(specs=conflict_specs, reset_error=False)
+            if not _tts_local_workers_stopped(specs=conflict_specs):
+                raise RuntimeError("TTS 冲突 GPU worker 停止未确认")
+        # 3) TTS 网关仅卸载目标卡冲突组并复核
+        _gateway_release_target_gpus(target, deadline)
+        with _cond:
+            _state["image_pending"] = _state.get("image_pending", 0) + 1
+        return
     finally:
         _arbiter_release()
 
@@ -13798,6 +14150,31 @@ def _internal_node_auth(request):
             raise HTTPException(401, "unauthorized")
         return
     _require_admin(request)
+
+
+@app.post("/api/internal/tts/unload-gpus")
+async def api_internal_tts_unload_gpus(request: Request):
+    """内部接口（网关/ASR 让路）：按目标 GPU 停止并核验 BFF 本地 TTS worker。"""
+    _internal_node_auth(request)
+    _require_local(request)
+    payload = await _cluster_object_read_json(request)
+    extra = set(payload) - {"gpus"}
+    if extra:
+        raise HTTPException(400, "请求体包含不支持的字段")
+    raw = payload.get("gpus")
+    if not isinstance(raw, list) or not raw or len(raw) > 64:
+        raise HTTPException(400, "gpus 必须是非空数组")
+    gpus = []
+    for g in raw:
+        if isinstance(g, bool) or not isinstance(g, int) or g < 0:
+            raise HTTPException(400, "gpus 非法")
+        if g not in gpus:
+            gpus.append(g)
+    gpus.sort()
+    ok = await run_in_threadpool(_tts_stop_local_workers_for_gpus, gpus)
+    if not ok:
+        raise HTTPException(503, "TTS 本地 worker 停止/核验未确认")
+    return {"ok": True, "gpus": gpus, "state": _tts.get("state")}
 
 
 @app.get("/api/internal/tts/voice-probe")
@@ -22517,7 +22894,14 @@ def api_tts_unload(request: Request, apikey: Optional[str] = None):
             allow_missing=True)
         entry = resolved["entry"]
         if entry is None:
-            return {"ok": True, "already": True, "state": _tts["state"]}
+            # 无本地组条目：可能是 legacy 本地 qwen worker（例如 ASR/释放回调）。
+            # 不得直接返回 already，必须按目标组卡停止并核验本地 worker/GPU。
+            gpus = resolved["meta"].get("gpus") or []
+            if not _tts_stop_local_workers_for_gpus(gpus):
+                raise HTTPException(503, "TTS 本地 worker 停止/核验未确认")
+            return {"ok": True, "already": True,
+                    "stopped_local_gpus": list(gpus),
+                    "state": _tts["state"]}
         if entry.get("model") != "qwen3-tts":
             code, resp = _gw_post_group(
                 "/api/unload", json.dumps({
