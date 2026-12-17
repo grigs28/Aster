@@ -7,9 +7,11 @@
   {"qwen3-asr-1.7b": {"gpus": [0, 1], "cards": 1, "workers": 1}}
 """
 import argparse
+import contextlib
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -27,6 +29,7 @@ BASE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(BASE)
 if REPO not in sys.path:
     sys.path.insert(0, REPO)
+import placement  # noqa: E402
 
 PY_ASR = "/opt/vLLM/asr/.venv/bin/python"
 logger = logging.getLogger("asr_gateway")
@@ -109,6 +112,20 @@ _rr_lock = threading.Lock()
 _last_used = {}
 _last_lock = threading.Lock()
 ASR_SWITCH_WAIT = 600
+# 组作用域（Task9b）：仅接受本机 BFF 传入的 X-Asr-* 受信组头/载荷；
+# legacy 请求没有组上下文字段，照旧走整模型池。
+_GROUP_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_ASR_GROUP_HEADER_NAMES = (
+    "X-Asr-Group-Id", "X-Asr-Model", "X-Asr-Gpus",
+    "X-Asr-Workers", "X-Asr-Mem-Budget-Mb",
+)
+_MANAGED_GROUPS = {}          # (model, group_id) -> {gpus, workers, ports}
+_GROUP_METRICS = {}           # (model, group_id) -> {active, waiting, waiting_since}
+_GROUP_METRICS_LOCK = threading.Lock()
+_gpu_ensure_locks = {}
+_gpu_ensure_guard = threading.Lock()
+_GROUP_SLOTS = {}             # (model, group_id) -> 已占用组并发槽位数
+_GROUP_SLOT_CV = threading.Condition(threading.Lock())
 
 
 def _settings():
@@ -127,6 +144,315 @@ def _settings_readable():
         return True
     except Exception:
         return False
+
+
+def _header_str(headers, name):
+    if headers is None:
+        return ""
+    try:
+        val = headers.get(name)
+    except Exception:
+        val = None
+    if val is None:
+        low = str(name).lower()
+        try:
+            items = headers.items()
+        except Exception:
+            items = []
+        for k, v in items:
+            if str(k).lower() == low:
+                val = v
+                break
+    if not isinstance(val, str):
+        return ""
+    return val.strip()
+
+
+def _parse_group_gpus(raw):
+    if isinstance(raw, (list, tuple)):
+        vals = list(raw)
+    else:
+        text = str(raw or "").strip()
+        if not text:
+            return None
+        if text.startswith("["):
+            try:
+                vals = json.loads(text)
+            except Exception:
+                return None
+        else:
+            try:
+                vals = [int(x.strip()) for x in text.split(",") if x.strip()]
+            except ValueError:
+                return None
+    if not isinstance(vals, list) or not vals or len(vals) > 64:
+        return None
+    out = []
+    for x in vals:
+        if isinstance(x, bool) or not isinstance(x, int) or x < 0:
+            return None
+        if x not in out:
+            out.append(x)
+    out.sort()
+    return out
+
+
+def _normalize_group_scope(model=None, group_id=None, gpus=None, workers=None,
+                           mem_budget_mb=None):
+    if group_id is None or str(group_id).strip() == "":
+        return None
+    gid = str(group_id).strip()
+    if not _GROUP_ID_RE.fullmatch(gid):
+        raise HTTPException(400, "group_id 非法")
+    mdl = str(model or "").strip()
+    if not mdl:
+        raise HTTPException(400, "group scope 缺少 model")
+    gpu_list = _parse_group_gpus(gpus)
+    if gpu_list is None:
+        raise HTTPException(400, "group scope gpus 非法")
+    try:
+        if isinstance(workers, bool):
+            raise ValueError
+        wk = int(str(workers).strip())
+    except (TypeError, ValueError):
+        raise HTTPException(400, "group scope workers 非法")
+    if wk <= 0:
+        raise HTTPException(400, "group scope workers 非法")
+    mem = 0
+    if mem_budget_mb is not None and str(mem_budget_mb).strip() != "":
+        try:
+            if isinstance(mem_budget_mb, bool):
+                raise ValueError
+            mem = int(str(mem_budget_mb).strip())
+        except (TypeError, ValueError):
+            raise HTTPException(400, "group scope mem_budget_mb 非法")
+        if mem < 0:
+            raise HTTPException(400, "group scope mem_budget_mb 非法")
+    return {"group_id": gid, "model": mdl, "gpus": gpu_list,
+            "workers": wk, "mem_budget_mb": mem}
+
+
+def _group_scope_from_headers(headers):
+    if headers is None:
+        return None
+    vals = {name: _header_str(headers, name)
+            for name in _ASR_GROUP_HEADER_NAMES}
+    if not any(vals.values()):
+        return None
+    if not vals["X-Asr-Group-Id"]:
+        raise HTTPException(400, "group scope 缺少 group_id")
+    return _normalize_group_scope(
+        model=vals["X-Asr-Model"], group_id=vals["X-Asr-Group-Id"],
+        gpus=vals["X-Asr-Gpus"], workers=vals["X-Asr-Workers"],
+        mem_budget_mb=vals["X-Asr-Mem-Budget-Mb"])
+
+
+def _group_scope_from_payload(req):
+    if not isinstance(req, dict):
+        return None
+    gid = req.get("group_id")
+    if gid is None or str(gid).strip() == "":
+        return None
+    return _normalize_group_scope(
+        model=req.get("model"), group_id=gid, gpus=req.get("gpus"),
+        workers=req.get("workers"),
+        mem_budget_mb=req.get("mem_budget_mb"))
+
+
+def _client_loopback(request):
+    host = getattr(getattr(request, "client", None), "host", "") or ""
+    return host in ("127.0.0.1", "::1", "localhost", "::ffff:127.0.0.1")
+
+
+def _scopes_equal(a, b):
+    if not isinstance(a, dict) or not isinstance(b, dict):
+        return False
+    return (a.get("model") == b.get("model")
+            and a.get("group_id") == b.get("group_id")
+            and list(a.get("gpus") or []) == list(b.get("gpus") or [])
+            and int(a.get("workers") or 0) == int(b.get("workers") or 0)
+            and int(a.get("mem_budget_mb") or 0)
+            == int(b.get("mem_budget_mb") or 0))
+
+
+def _request_group_scope(request, req=None):
+    """解析并校验组上下文：仅本机回环 BFF 可携带受信 X-Asr-* 头/载荷。
+
+    客户端同名头不得被信任：非回环来源携带任何组字段一律 403；头与载荷
+    同时出现且形状不一致一律 400。无组上下文返回 None（legacy 整池路径）。
+    """
+    headers = getattr(request, "headers", None) if request is not None else None
+    raw_header_present = False
+    if headers is not None:
+        for name in _ASR_GROUP_HEADER_NAMES:
+            if _header_str(headers, name):
+                raw_header_present = True
+                break
+    payload_present = isinstance(req, dict) and any(
+        req.get(k) not in (None, "") for k in
+        ("group_id", "gpus", "workers", "mem_budget_mb"))
+    if not raw_header_present and not payload_present:
+        return None
+    if request is None or not _client_loopback(request):
+        raise HTTPException(403, "组上下文必须来自受信本机 BFF")
+    hscope = _group_scope_from_headers(headers) if raw_header_present else None
+    pscope = _group_scope_from_payload(req) if payload_present else None
+    if payload_present and pscope is None:
+        raise HTTPException(400, "group scope 缺少 group_id")
+    if hscope is not None and pscope is not None and not _scopes_equal(hscope, pscope):
+        raise HTTPException(400, "组头与组载荷不一致")
+    return hscope or pscope
+
+
+def _pool_for_scope(model, scope):
+    """按组形状从固定端口池筛出该组 workers；形状不符返回 []。"""
+    base = _pool(model)
+    if not isinstance(scope, dict):
+        return base
+    if scope.get("model") != model:
+        return []
+    gpus = set(int(g) for g in (scope.get("gpus") or []))
+    need = int(scope.get("workers") or 0)
+    if not gpus or need <= 0:
+        return []
+    filtered = [w for w in base
+                if w.get("gpus")
+                and set(int(g) for g in w["gpus"]) <= gpus]
+    if len(filtered) != need:
+        return []
+    covered = set()
+    for w in filtered:
+        covered.update(int(g) for g in w["gpus"])
+    if covered != gpus:
+        return []
+    return filtered
+
+
+def _mark_managed(model, scope, workers):
+    if not isinstance(scope, dict) or not workers:
+        return
+    with _pool_lock:
+        _MANAGED_GROUPS[(model, scope["group_id"])] = {
+            "gpus": tuple(sorted(int(g) for g in scope["gpus"])),
+            "workers": int(scope["workers"]),
+            "ports": sorted(int(w["port"]) for w in workers),
+        }
+
+
+def _managed_ports(model):
+    with _pool_lock:
+        out = set()
+        for (m, _gid), ent in _MANAGED_GROUPS.items():
+            if m == model:
+                out.update(ent.get("ports") or [])
+        return out
+
+
+def _group_metrics_inc(scope, key, delta=1):
+    if not isinstance(scope, dict):
+        return
+    gid = scope.get("group_id")
+    with _GROUP_METRICS_LOCK:
+        ent = _GROUP_METRICS.setdefault((scope.get("model"), gid), {
+            "active": 0, "waiting": 0, "waiting_since": []})
+        ent[key] = max(0, int(ent.get(key) or 0) + int(delta))
+        if key == "waiting":
+            if delta > 0:
+                ent.setdefault("waiting_since", []).append(time.monotonic())
+            elif delta < 0 and ent.get("waiting_since"):
+                ent["waiting_since"].pop(0)
+
+
+def _group_metrics_snapshot(model, gid):
+    with _GROUP_METRICS_LOCK:
+        ent = _GROUP_METRICS.get((model, gid))
+        if not ent:
+            return {"active": 0, "waiting": 0, "oldest_wait_s": 0.0}
+        waiting = int(ent.get("waiting") or 0)
+        oldest = 0.0
+        if ent.get("waiting_since"):
+            oldest = max(0.0, time.monotonic()
+                         - float(ent["waiting_since"][0]))
+        return {"active": int(ent.get("active") or 0),
+                "waiting": waiting,
+                "oldest_wait_s": round(oldest, 3)}
+
+
+def _group_slot_acquire(scope, deadline=None):
+    """按组容量（workers）获取并发槽位；超时返回 False。"""
+    key = (scope.get("model"), scope.get("group_id"))
+    need = max(1, int(scope.get("workers") or 1))
+    with _GROUP_SLOT_CV:
+        while int(_GROUP_SLOTS.get(key, 0) or 0) >= need:
+            if deadline is None:
+                _GROUP_SLOT_CV.wait(0.2)
+                continue
+            left = deadline - time.time()
+            if left <= 0:
+                return False
+            _GROUP_SLOT_CV.wait(min(left, 0.2))
+        _GROUP_SLOTS[key] = int(_GROUP_SLOTS.get(key, 0) or 0) + 1
+        return True
+
+
+def _group_slot_release(scope):
+    key = (scope.get("model"), scope.get("group_id"))
+    with _GROUP_SLOT_CV:
+        n = int(_GROUP_SLOTS.get(key, 0) or 0) - 1
+        if n > 0:
+            _GROUP_SLOTS[key] = n
+        else:
+            _GROUP_SLOTS.pop(key, None)
+        _GROUP_SLOT_CV.notify_all()
+
+
+def _configured_groups():
+    """从本机 settings 的 asr_models 推导不可变组列表（与中心同口径）。"""
+    try:
+        models = (_settings().get("asr_models") or {})
+    except Exception:
+        models = {}
+    if not isinstance(models, dict) or not models:
+        return []
+    server = {"id": "local", "enabled": True,
+              "domains": {"ASR": {"enabled": True, "models": models}}}
+    out = []
+    for model in WORKERS:
+        if model not in models:
+            continue
+        try:
+            groups = placement.group_candidates(server, "ASR", model, None)
+        except Exception:
+            groups = []
+        for g in groups or []:
+            if not isinstance(g, dict):
+                continue
+            gid = g.get("group_id")
+            gpus = g.get("gpus")
+            workers = g.get("workers")
+            if (not isinstance(gid, str) or not gid
+                    or not isinstance(gpus, list) or not gpus
+                    or not isinstance(workers, int) or isinstance(workers, bool)
+                    or workers <= 0):
+                continue
+            out.append({"model": model, "group_id": gid,
+                        "gpus": [int(x) for x in gpus],
+                        "workers": int(workers)})
+    out.sort(key=lambda e: (e["model"], e["group_id"]))
+    return out
+
+
+def _queue_groups_snapshot():
+    out = []
+    for g in _configured_groups():
+        m = _group_metrics_snapshot(g["model"], g["group_id"])
+        out.append({
+            "model": g["model"], "group_id": g["group_id"],
+            "gpus": list(g["gpus"]), "workers": int(g["workers"]),
+            "active": int(m["active"]), "waiting": int(m["waiting"]),
+            "oldest_wait_s": float(m["oldest_wait_s"]),
+        })
+    return out
 
 
 def _next_base(model):
@@ -199,14 +525,16 @@ def _is_draining(model, port):
         return (model, port) in _draining
 
 
-def _alive_workers(model):
-    return [w for w in _pool(model)
+def _alive_workers(model, workers=None):
+    pool = _pool(model) if workers is None else workers
+    return [w for w in pool
             if not _is_draining(model, w["port"])
             and _health(w["port"], model)]
 
 
-def _loaded_workers(model):
-    return [w for w in _pool(model)
+def _loaded_workers(model, workers=None):
+    pool = _pool(model) if workers is None else workers
+    return [w for w in pool
             if not _is_draining(model, w["port"])
             and (_health(w["port"], model) or {}).get("loaded")]
 
@@ -237,14 +565,52 @@ def _bff_image_busy():
         return None
 
 
-def _bff_release_image_backends():
-    """请 BFF 停掉图像后端（ComfyUI/直连），释放常驻显存。"""
+def _bff_image_busy_on_gpus(gpus):
+    """图像后端是否在目标 GPU 上忙；None=不可达/不完整（调用方保守处理）。"""
+    try:
+        r = requests.get(BFF_STATUS, headers=_bff_headers(), verify=BFF_CA,
+                         timeout=5)
+        if r.status_code != 200:
+            return None
+        d = r.json()
+        if not isinstance(d, dict):
+            return None
+        busy = bool(d.get("busy") or d.get("switching")
+                    or int(d.get("active") or 0) > 0)
+        if not busy:
+            return False
+        info = d.get("image_gpus")
+        if isinstance(info, dict):
+            bg = info.get("busy_gpus")
+            if bg is None:
+                return True
+            try:
+                if isinstance(bg, bool) or not isinstance(bg, list):
+                    return True
+                bgset = {int(x) for x in bg
+                         if not isinstance(x, bool) and int(x) >= 0}
+            except (TypeError, ValueError):
+                return True
+            return bool(bgset & set(int(g) for g in gpus))
+        return True
+    except Exception:
+        return None
+
+
+def _bff_release_image_backends(gpus=None):
+    """请 BFF 停掉图像后端（ComfyUI/直连），释放常驻显存。
+
+    带 gpus 时仅让目标卡上的图像服务让路（BFF 按 GPU 冲突收敛）。
+    """
     if not BFF_ADMIN_KEY and not NODE_TOKEN:
         return False
     hdrs = _bff_headers({"Authorization": f"Bearer {BFF_ADMIN_KEY}"}
                         if BFF_ADMIN_KEY else {})
+    body = {}
+    if gpus is not None:
+        body = {"gpus": sorted(int(g) for g in gpus)}
     try:
-        r = requests.post(BFF_BASE + "/api/internal/image/release", json={},
+        r = requests.post(BFF_BASE + "/api/internal/image/release", json=body,
                           timeout=120, verify=BFF_CA, headers=hdrs)
         return r.status_code == 200
     except Exception:
@@ -289,10 +655,11 @@ def _ensure_image_free(model, pool, wait_s=300):
             print(f"[sched] {model} GPU{g} 需求 {n}MB 超过总显存 {total}MB", flush=True)
             return
     # 等图像空闲后再释放，避免打断在途图像；一直忙则放弃（加载交给 503）
+    target_gpus = sorted(need)
     image_idle = False
     deadline = time.time() + wait_s
     while time.time() < deadline:
-        busy = _bff_image_busy()
+        busy = _bff_image_busy_on_gpus(target_gpus)
         if busy is None:                 # BFF 不可达：按原逻辑直接尝试
             return
         if not busy:
@@ -301,7 +668,7 @@ def _ensure_image_free(model, pool, wait_s=300):
         time.sleep(2)
     if not image_idle:
         return
-    _bff_release_image_backends()
+    _bff_release_image_backends(target_gpus)
     t2 = time.time() + 90
     while time.time() < t2:
         if ok():
@@ -310,11 +677,15 @@ def _ensure_image_free(model, pool, wait_s=300):
 
 
 def _evict_idle_asr(exclude):
-    """ASR 模型之间按需让位：只卸载 active=0 的其它 ASR 实例，不动 TTS/IMG。"""
+    """ASR 模型之间按需让位：只卸载 active=0 的其它 ASR 实例，不动 TTS/IMG。
+    租约托管组不被自动驱逐（仅 legacy 端口可被让位）。"""
     for other in WORKERS:
         if other == exclude or not WORKERS[other].get("available"):
             continue
+        managed = _managed_ports(other)
         for w in _pool(other):
+            if w["port"] in managed:
+                continue
             h = _health(w["port"], other) or {}
             if not h.get("loaded"):
                 continue
@@ -339,9 +710,31 @@ def _gpu_load_lock(gpu):
         return _gpu_load_locks.setdefault(int(gpu), threading.Lock())
 
 
-def _model_active(model):
+def _gpu_ensure_lock(gpu):
+    with _gpu_ensure_guard:
+        return _gpu_ensure_locks.setdefault(int(gpu), threading.RLock())
+
+
+@contextlib.contextmanager
+def _ensure_locks_for(workers):
+    """按目标 GPU 排序获取 ensure 锁（不是整模型锁）：不同卡组可并发加载。"""
+    gpus = sorted({int(g) for w in workers for g in (w.get("gpus") or [])})
+    locks = [_gpu_ensure_lock(g) for g in gpus]
+    acquired = []
+    try:
+        for lk in locks:
+            if not lk.acquire(timeout=ASR_SWITCH_WAIT):
+                raise TimeoutError("ensure lock busy")
+            acquired.append(lk)
+        yield
+    finally:
+        for lk in reversed(acquired):
+            lk.release()
+
+
+def _model_active(model, workers=None):
     total = 0
-    for w in _loaded_workers(model):
+    for w in _loaded_workers(model, workers):
         h = _health(w["port"], model) or {}
         try:
             total += max(0, int(h.get("active") or 0))
@@ -350,15 +743,38 @@ def _model_active(model):
     return total
 
 
-def _unload_model(model):
-    """卸载一个 ASR 模型；调用方必须确认 active=0。"""
-    for w in _pool(model):
+def _workers_active_checked(model, workers):
+    """目标 workers 的 active 合计；探针失败/字段非法返回 None（视为不确定忙）。"""
+    total = 0
+    for w in workers:
+        if _is_draining(model, w["port"]):
+            continue
+        h = _health(w["port"], model)
+        if not isinstance(h, dict):
+            continue
+        if not h.get("loaded"):
+            continue
+        act = _worker_active(h)
+        if act is None:
+            return None
+        total += act
+    return total
+
+
+def _unload_model(model, ports=None, clear_last=True):
+    """卸载 ASR 模型或指定端口 workers；调用方必须确认 active=0。"""
+    if ports is None:
+        target_ports = [w["port"] for w in _pool(model)]
+    else:
+        target_ports = sorted({int(p) for p in ports})
+    for port in target_ports:
         try:
-            requests.post(_url(w["port"], "/unload"), timeout=30)
+            requests.post(_url(port, "/unload"), timeout=30)
         except Exception:
             pass
-    with _last_lock:
-        _last_used.pop(model, None)
+    if clear_last:
+        with _last_lock:
+            _last_used.pop(model, None)
 
 
 def _proc_owned(p):
@@ -563,43 +979,97 @@ def _workers_alive(model):
     return False
 
 
-def _switch_to(model):
-    """ASR 同类一次只驻留一个模型：等其它模型任务结束后卸载。"""
+def _switch_to(model, target_gpus=None):
+    """加载前处理其它 ASR 模型冲突。
+
+    - 无组上下文（target_gpus=None）：保持旧语义，整模型独占，等其它模型
+      全部 active 归零后卸载整池；
+    - 组上下文：按 GPU 冲突收敛，只等并卸载与 target_gpus 有交集的其它模型
+      workers，不碰其它卡上的模型/组。
+    """
     deadline = time.time() + ASR_SWITCH_WAIT
+    target_set = (None if target_gpus is None
+                  else set(int(g) for g in target_gpus))
     for other in WORKERS:
         if other == model or not WORKERS[other].get("available"):
             continue
-        if not _loaded_workers(other):
+        base = _pool(other)
+        if target_set is None:
+            conf = base
+        else:
+            conf = [w for w in base
+                    if w.get("gpus")
+                    and set(int(g) for g in w["gpus"]) & target_set]
+        if not conf:
             continue
-        while _model_active(other) > 0:
-            if time.time() >= deadline:
-                return False
-            time.sleep(1)
-        _unload_model(other)
+        if target_set is None:
+            if not _loaded_workers(other, conf):
+                continue
+            while _model_active(other, conf) > 0:
+                if time.time() >= deadline:
+                    return False
+                time.sleep(1)
+            _unload_model(other)
+        else:
+            loaded_conf = _loaded_workers(other, conf)
+            if not loaded_conf:
+                continue
+            while True:
+                act = _workers_active_checked(other, loaded_conf)
+                if act == 0:
+                    break
+                if time.time() >= deadline:
+                    return False
+                time.sleep(1)
+                loaded_conf = _loaded_workers(other, conf) or loaded_conf
+            _unload_model(other, ports=[w["port"] for w in conf],
+                          clear_last=False)
+            _stop_workers(other, force=False,
+                          ports=[w["port"] for w in conf])
     return True
+
+
+def _ttl_once(now=None):
+    """单轮空闲 TTL 回收；租约托管组（X-Asr 组作用域加载的 workers）不回收。"""
+    try:
+        ttl = int(_settings().get("asr_idle_ttl_s", 300))
+    except (TypeError, ValueError):
+        ttl = 300
+    if ttl <= 0:
+        return 0
+    now = time.time() if now is None else float(now)
+    unloaded = 0
+    for model in list(WORKERS):
+        loaded = _loaded_workers(model)
+        if not loaded:
+            continue
+        managed = _managed_ports(model)
+        legacy_loaded = [w for w in loaded if int(w["port"]) not in managed]
+        if not legacy_loaded:
+            continue      # 全是租约托管组：不归网关 TTL 管
+        with _last_lock:
+            last = _last_used.get(model, 0)
+        # last 为 0 = 本次启动后还没服务过请求，刚加载完的 worker 不能
+        # 按「空闲 300s」回收（实测网关重启后首批请求加载到一半就被 TTL
+        # 全卸，其中一条请求卡 242s）。
+        if not last:
+            continue
+        if now - last < ttl:
+            continue
+        act = _workers_active_checked(model, legacy_loaded)
+        if act == 0:
+            _unload_model(model, ports=[w["port"] for w in legacy_loaded])
+            unloaded += 1
+    return unloaded
 
 
 def _ttl_loop():
     while True:
         time.sleep(15)
         try:
-            ttl = int(_settings().get("asr_idle_ttl_s", 300))
-        except (TypeError, ValueError):
-            ttl = 300
-        if ttl <= 0:
-            continue
-        for model in list(WORKERS):
-            if not _loaded_workers(model):
-                continue
-            with _last_lock:
-                last = _last_used.get(model, 0)
-            # last 为 0 = 本次启动后还没服务过请求，刚加载完的 worker 不能
-            # 按「空闲 300s」回收（实测网关重启后首批请求加载到一半就被 TTL
-            # 全卸，其中一条请求卡 242s）。
-            if not last:
-                continue
-            if time.time() - last >= ttl and _model_active(model) == 0:
-                _unload_model(model)
+            _ttl_once()
+        except Exception:
+            pass
 
 
 def _proc_reusable_locked(key, w):
@@ -663,12 +1133,68 @@ def _start(model, w):
     return False
 
 
-def _unload_tts():
+def _unload_tts(target_gpus=None):
     """ASR 加载前释放 TTS；TTS 有在途任务时网关会跳过，不强杀。
 
-    TTS 明确空闲（无驻留、无存活 worker、无加载）时直接跳过，避免每次
-    冷加载都在网关日志里打一条 /api/unload。状态查不到时仍按原逻辑调用。
+    - legacy/无目标卡：保持旧语义，健康明确空闲跳过，否则整网关卸载；
+    - 组上下文（target_gpus）：只按组卸载与目标卡冲突的 TTS 组，不误停
+      其它卡上的无关组；状态缺测时不动（fail-closed 不误停无关组）。
     """
+    if target_gpus is not None:
+        tset = set(int(g) for g in target_gpus)
+        if not tset:
+            return
+        try:
+            r = requests.get(TTS_GATEWAY_URL + "/api/queue",
+                             headers={"X-Api-Key": TTS_GATEWAY_KEY},
+                             timeout=3)
+            if r.status_code != 200:
+                raise ValueError(f"TTS queue HTTP {r.status_code}")
+            q = r.json()
+            if not isinstance(q, dict) or not isinstance(q.get("groups"), list):
+                raise ValueError("TTS queue 缺少 groups")
+            groups = q["groups"]
+        except Exception:
+            logger.warning("TTS 组状态缺测，按目标 GPU 让路跳过")
+            return
+        for g in groups:
+            if not isinstance(g, dict):
+                continue
+            raw_gpus = g.get("gpus")
+            if (not isinstance(raw_gpus, list) or not raw_gpus
+                    or any(isinstance(x, bool) or not isinstance(x, int)
+                           or x < 0 for x in raw_gpus)):
+                continue
+            if not (set(raw_gpus) & tset):
+                continue
+            model = str(g.get("model") or "").strip()
+            gid = str(g.get("group_id") or "").strip()
+            try:
+                workers = int(g.get("workers") or 0)
+            except (TypeError, ValueError):
+                continue
+            if not model or not gid or workers <= 0:
+                continue
+            payload = {
+                "model": model, "group_id": gid,
+                "gpus": list(raw_gpus), "workers": workers,
+                "mem_budget_mb": int(g.get("mem_budget_mb") or 0),
+            }
+            try:
+                requests.post(
+                    TTS_GATEWAY_URL + "/api/unload", json=payload,
+                    headers={
+                        "X-Api-Key": TTS_GATEWAY_KEY,
+                        "X-Aster-Group-Id": gid,
+                        "X-Aster-Model": model,
+                        "X-Aster-Gpus": ",".join(str(x) for x in raw_gpus),
+                        "X-Aster-Workers": str(workers),
+                        "X-Aster-Mem-Budget-Mb":
+                            str(payload["mem_budget_mb"]),
+                    }, timeout=60)
+            except Exception:
+                pass
+        return
     try:
         h = requests.get(TTS_GATEWAY_URL + "/health", timeout=3).json()
         # fail-closed：payload 完整且明确空闲才跳过，其余一律走卸载
@@ -734,22 +1260,28 @@ def _hot_target():
     return _hot_cache["model"]
 
 
+def _hot_refresh_once():
+    """单轮热点快照刷新（只读探测，不加载/不卸载租约托管组）。"""
+    found = None
+    for name in WORKERS:
+        if WORKERS[name].get("available") and _loaded_workers(name):
+            found = "asr:" + name
+            break
+    _hot_cache["model"] = found
+    # 缩池对账：配置不变时 stale 为空，不产生探测/停止
+    for name in WORKERS:
+        try:
+            _reconcile_draining(name)
+        except Exception:
+            pass
+    return found
+
+
 def _hot_loop():
     """锁外刷新已加载模型快照。"""
     while True:
         try:
-            found = None
-            for name in WORKERS:
-                if WORKERS[name].get("available") and _loaded_workers(name):
-                    found = "asr:" + name
-                    break
-            _hot_cache["model"] = found
-            # 缩池对账：配置不变时 stale 为空，不产生探测/停止
-            for name in WORKERS:
-                try:
-                    _reconcile_draining(name)
-                except Exception:
-                    pass
+            _hot_refresh_once()
         except Exception:
             pass
         time.sleep(2)
@@ -782,64 +1314,87 @@ async def _qtimeout(request, exc):
     return JSONResponse({"detail": str(exc)}, status_code=504)
 
 
-def _ensure(model):
-    """确保 worker 加载；整池已就绪时直接返回（热路径不拿锁、不重载）。"""
+def _ensure(model, scope=None):
+    """确保 worker 加载；整池/组已就绪时直接返回（热路径不拿锁、不重载）。
+
+    scope=None 为 legacy 整模型池；scope 为受信组上下文时只加载/检查该组
+    gpus 上的 workers，并使用按 GPU 的 ensure 锁（不同卡组可并发加载）。
+    """
     if not WORKERS[model].get("available"):
         return False
     _reconcile_draining(model)      # 缩池/换卡：先把旧配置端口对账出去
-    pool = _pool(model)
-    if not pool:
+    base = _pool(model)
+    if not base:
         return False
-    if len(_loaded_workers(model)) >= len(pool):
-        return True                      # 热路径：整池已加载
-    lock = _ensure_lock(model)
-    with lock:
-        if len(_loaded_workers(model)) >= len(pool):
-            return True                  # 等锁期间别人已加载好
-        _unload_tts()
-        pool = _pool(model)
-        if not pool:
-            return False
-        if not WORKERS[model].get("available"):
-            return False
-        if not _switch_to(model):
-            return False
-        # 跨域互斥：加载前无条件让图像后端让路（等空闲→释放）。
-        # 池已就绪的请求在上面的快速路径已返回，这里只在需要加载 worker 时执行。
-        _ensure_image_free(model, pool)
-
-        def load_one(w):
-            with _gpu_load_lock(w["gpus"][0]):
-                h = _health(w["port"], model)
-                # draining 端口即使还活着也不能复用（旧配置进程），由 _start
-                # 等旧进程退出后按新配置重启。
-                if _is_draining(model, w["port"]):
-                    if not _start(model, w):
-                        return False
-                elif (h or {}).get("loaded"):
-                    return True          # 已加载：不要重复 POST /load（会串行拖慢）
-                elif not h:
-                    if not _start(model, w):
-                        return False
-                try:
-                    r = requests.post(_url(w["port"], "/load"), timeout=900)
-                    return r.status_code == 200
-                except Exception:
+    workers = _pool_for_scope(model, scope) if scope is not None else base
+    if not workers:
+        return False
+    if scope is not None:
+        _mark_managed(model, scope, workers)
+    if len(_loaded_workers(model, workers)) >= len(workers):
+        return True                      # 热路径：目标 workers 已加载
+    try:
+        with _ensure_locks_for(workers):
+            if len(_loaded_workers(model, workers)) >= len(workers):
+                return True              # 等锁期间别人已加载好
+            target_gpus = sorted({int(g) for w in workers
+                                  for g in (w.get("gpus") or [])})
+            if scope is None:
+                _unload_tts()
+            else:
+                _unload_tts(target_gpus)
+            workers = (_pool_for_scope(model, scope) if scope is not None
+                       else _pool(model))
+            if not workers:
+                return False
+            if not WORKERS[model].get("available"):
+                return False
+            if scope is not None:
+                _mark_managed(model, scope, workers)
+                if not _switch_to(model, target_gpus):
                     return False
+            else:
+                if not _switch_to(model):
+                    return False
+            # 跨域互斥：加载前只让目标 GPU 上的图像后端让路（等空闲→释放）。
+            # 目标已就绪的请求在上面的快速路径已返回，这里只在需要加载时执行。
+            _ensure_image_free(model, workers)
 
-        ok = False
-        with ThreadPoolExecutor(max_workers=min(LOAD_PARALLEL, len(pool))) as ex:
-            futs = [ex.submit(load_one, w) for w in pool]
-            for f in as_completed(futs):
-                try:
-                    ok = f.result() or ok
-                except Exception:
-                    pass
-        if ok:
-            # 从加载完成开始计空闲时间，TTL 才能正常回收预加载但没请求的池
-            with _last_lock:
-                _last_used[model] = time.time()
-        return ok
+            def load_one(w):
+                with _gpu_load_lock(w["gpus"][0]):
+                    h = _health(w["port"], model)
+                    # draining 端口即使还活着也不能复用（旧配置进程），由 _start
+                    # 等旧进程退出后按新配置重启。
+                    if _is_draining(model, w["port"]):
+                        if not _start(model, w):
+                            return False
+                    elif (h or {}).get("loaded"):
+                        return True          # 已加载：不要重复 POST /load（会串行拖慢）
+                    elif not h:
+                        if not _start(model, w):
+                            return False
+                    try:
+                        r = requests.post(_url(w["port"], "/load"), timeout=900)
+                        return r.status_code == 200
+                    except Exception:
+                        return False
+
+            ok = False
+            with ThreadPoolExecutor(max_workers=min(LOAD_PARALLEL, len(workers))) as ex:
+                futs = [ex.submit(load_one, w) for w in workers]
+                for f in as_completed(futs):
+                    try:
+                        ok = f.result() or ok
+                    except Exception:
+                        pass
+            if ok:
+                # 从加载完成开始计空闲时间，TTL 才能正常回收预加载但没请求的池
+                # （托管组端口由 _ttl_once 排除，不受此影响）
+                with _last_lock:
+                    _last_used[model] = time.time()
+            return ok
+    except TimeoutError:
+        return False
 
 
 _pending = {}          # model -> {port: 已派活但 /health 还没反映的预留数}
@@ -860,14 +1415,17 @@ def _release_worker(model, port):
             _pending.pop(model, None)
 
 
-def _pick(model):
+def _pick(model, workers=None):
     """谁空谁接 + 轮询；选择与预留在同一把锁里，避免并发请求同一瞬间
-    都看到 active=0 而把多条派给同一个 worker（快照有滞后）。"""
-    workers = _loaded_workers(model)
-    if not workers:
+    都看到 active=0 而把多条派给同一个 worker（快照有滞后）。
+
+    workers 指定时只在该组 workers 内选（legacy 为 None 使用整池）。
+    """
+    pool = _loaded_workers(model) if workers is None else _loaded_workers(model, workers)
+    if not pool:
         return None
     states = []
-    for w in workers:
+    for w in pool:
         h = _health(w["port"], model) or {}
         try:
             active = max(0, int(h.get("active") or 0))
@@ -880,8 +1438,10 @@ def _pick(model):
         low = min(a for _w, a in adj)
         cand = [w for w, a in adj if a == low]
         with _rr_lock:
-            i = _rr.get(model, 0)
-            _rr[model] = i + 1
+            key = model if workers is None else (
+                model + ":" + str(workers[0].get("port")) if workers else model)
+            i = _rr.get(key, 0)
+            _rr[key] = i + 1
         w = cand[i % len(cand)]
         d = _pending.setdefault(model, {})
         d[w["port"]] = d.get(w["port"], 0) + 1
@@ -895,11 +1455,12 @@ def health():
 
 @app.get("/api/queue")
 def queue(request: Request = None):
-    """只读队列观测：当前目标、各目标 active/waiting、防抖剩余。
+    """只读队列观测：当前目标、各目标 active/waiting、防抖剩余 + 组级指标。
 
     与 tts_multi /api/queue 同构；ASR 网关无独立 loading 计数，附加空
-    loading / loading_total=0。调度器不可用或快照异常返回 503，便于观测方
-    按缺测跳过而不是误报 0。本端点不修改调度器或任何模型状态。
+    loading / loading_total=0；groups 列出各配置组的组级 active/waiting/
+    oldest（租约组心跳与释放核验使用）。调度器不可用或快照异常返回 503，
+    便于观测方按缺测跳过而不是误报 0。本端点不修改调度器或任何模型状态。
     """
     _check_key(request)
     if _sched is None:
@@ -913,6 +1474,56 @@ def queue(request: Request = None):
     out = dict(snap)
     out["loading"] = {}
     out["loading_total"] = 0
+    out["groups"] = _queue_groups_snapshot()
+    return out
+
+
+def _gateway_group_status(model, workers_out):
+    """按 worker 状态汇总各组 alive/loaded/active/ports（只读）。"""
+    groups = [g for g in _configured_groups() if g["model"] == model]
+    with _pool_lock:
+        managed = {
+            gid: dict(ent) for (m, gid), ent in _MANAGED_GROUPS.items()
+            if m == model}
+    by_gid = {g["group_id"]: g for g in groups}
+    for gid, ent in managed.items():
+        if gid not in by_gid:
+            by_gid[gid] = {
+                "model": model, "group_id": gid,
+                "gpus": list(ent.get("gpus") or []),
+                "workers": int(ent.get("workers") or 0),
+            }
+    out = []
+    for g in sorted(by_gid.values(), key=lambda e: e["group_id"]):
+        gpus = list(g["gpus"])
+        gset = set(int(x) for x in gpus)
+        need = int(g["workers"])
+        matched = [w for w in workers_out
+                   if w.get("gpus")
+                   and set(int(x) for x in w["gpus"]) <= gset]
+        covered = set()
+        for w in matched:
+            covered.update(int(x) for x in w["gpus"])
+        shape_ok = (len(matched) == need and covered == gset)
+        loaded = bool(shape_ok and matched
+                      and all(bool(w.get("loaded")) for w in matched))
+        active = 0
+        active_ok = True
+        for w in matched:
+            if w.get("active") is None:
+                active_ok = False
+                break
+            active += int(w["active"])
+        m = _group_metrics_snapshot(model, g["group_id"])
+        out.append({
+            "model": model, "group_id": g["group_id"], "gpus": gpus,
+            "workers": need, "ports": sorted(int(w["port"]) for w in matched),
+            "alive": any(bool(w.get("alive")) for w in matched),
+            "loaded": loaded,
+            "active": int(active) if active_ok else None,
+            "waiting": int(m["waiting"]),
+            "oldest_wait_s": float(m["oldest_wait_s"]),
+        })
     return out
 
 
@@ -921,15 +1532,30 @@ def models():
     out = {}
     for m, info in WORKERS.items():
         pool = _pool(m)
+        workers_out = []
+        for w in pool:
+            h = _health(w["port"], m)
+            alive = bool(h)
+            loaded = bool(isinstance(h, dict) and h.get("loaded"))
+            active = None
+            if isinstance(h, dict):
+                raw = h.get("active")
+                if (isinstance(raw, int) and not isinstance(raw, bool)
+                        and raw >= 0):
+                    active = raw
+            workers_out.append({
+                "port": w["port"], "gpus": list(w["gpus"]),
+                "alive": alive, "loaded": loaded, "active": active,
+            })
         out[m] = {
             "desc": info["desc"],
             "available": bool(info.get("available")),
             "capabilities": info.get("capabilities", {}),
             "configured": len(pool),
-            "running": len(_alive_workers(m)),
-            "loaded": len(_loaded_workers(m)),
-            "workers": [{"port": w["port"], "gpus": w["gpus"],
-                         "alive": bool(_health(w["port"], m))} for w in pool],
+            "running": sum(1 for w in workers_out if w["alive"]),
+            "loaded": sum(1 for w in workers_out if w["loaded"]),
+            "workers": workers_out,
+            "groups": _gateway_group_status(m, workers_out),
         }
     return {"ok": True, "models": out}
 
@@ -943,11 +1569,30 @@ def _check_key(request):
 @app.post("/api/load")
 def load(req: dict, request: Request = None):
     _check_key(request)
+    req = req or {}
+    scope = _request_group_scope(request, req)
     model = (req.get("model") or "").strip()
     if model not in WORKERS:
         raise HTTPException(400, f"model 必须是 {list(WORKERS)}")
     if not WORKERS[model].get("available"):
         raise HTTPException(501, f"{model} 尚未接入")
+    if scope is not None:
+        if scope.get("model") != model:
+            raise HTTPException(400, "placement 组 model 与请求不一致")
+        workers = _pool_for_scope(model, scope)
+        if not workers:
+            raise HTTPException(400, "placement 组 gpus/workers 与网关配置不一致")
+        _mark_managed(model, scope, workers)
+        with _last_lock:
+            _last_used[model] = time.time()
+        if not _ensure(model, scope):
+            raise HTTPException(503, f"{model} 组加载失败（显存不足或服务异常）")
+        with _last_lock:
+            _last_used[model] = time.time()
+        return {"ok": True, "running": len(_alive_workers(model, workers)),
+                "group_id": scope["group_id"],
+                "gpus": list(scope["gpus"]),
+                "workers": int(scope["workers"])}
     if not _pool(model):
         raise HTTPException(409, f"{model} 未在 settings.json 的 asr_models 中配置")
     with _last_lock:
@@ -962,7 +1607,57 @@ def load(req: dict, request: Request = None):
 @app.post("/api/unload")
 def unload(req: dict | None = None, request: Request = None):
     _check_key(request)
-    model = (req or {}).get("model") or ""
+    req = req or {}
+    scope = _request_group_scope(request, req)
+    model = req.get("model") or ""
+    if scope is not None:
+        if model and model != scope.get("model"):
+            raise HTTPException(400, "placement 组 model 与卸载目标不一致")
+        model = scope.get("model") or model
+        if model not in WORKERS:
+            raise HTTPException(400, "未知模型")
+        workers = _pool_for_scope(model, scope)
+        if not workers:
+            raise HTTPException(400, "placement 组 gpus/workers 与网关配置不一致")
+        ports = [int(w["port"]) for w in workers]
+        gm = _group_metrics_snapshot(model, scope["group_id"])
+        if int(gm.get("active") or 0) > 0 or int(gm.get("waiting") or 0) > 0:
+            raise HTTPException(409, "ASR 组仍有在途/排队转写，完成后再卸载")
+        act = _workers_active_checked(model, workers)
+        if act is None or act > 0:
+            raise HTTPException(409, "ASR 组仍有在途转写，完成后再卸载")
+        with _pending_lock:
+            pend = _pending.get(model) or {}
+            if any(int(pend.get(p, 0)) > 0 for p in ports):
+                raise HTTPException(409, "ASR 组仍有预留请求，完成后再卸载")
+        for port in ports:
+            try:
+                requests.post(_url(port, "/unload"), timeout=30)
+            except Exception:
+                pass
+        # 卸载模型可能耗时数秒，期间可能有新请求进入；逐个复核后再停进程
+        act2 = _workers_active_checked(model, workers)
+        if act2 is None or act2 > 0:
+            raise HTTPException(409, "ASR 组仍有在途转写，完成后再卸载")
+        _stop_workers(model, force=False, ports=ports)
+        still = []
+        alive_ports = []
+        for w in workers:
+            if _health(w["port"], model):
+                still.append(w["port"])
+        with _pool_lock:
+            for port in ports:
+                p = _procs.get((model, port))
+                if p is not None and p.poll() is None:
+                    alive_ports.append(port)
+        if still or alive_ports:
+            raise HTTPException(409, "ASR 组 worker 未退出或仍有在途请求")
+        with _pool_lock:
+            _MANAGED_GROUPS.pop((model, scope["group_id"]), None)
+        return {"ok": True, "group_id": scope["group_id"],
+                "gpus": list(scope["gpus"]),
+                "workers": int(scope["workers"]), "ports": ports}
+    # legacy 整模型卸载：保持旧语义
     if model and model not in WORKERS:
         raise HTTPException(400, "未知模型")
     targets = [model] if model else list(WORKERS)
@@ -985,26 +1680,42 @@ def unload(req: dict | None = None, request: Request = None):
 @app.get("/api/status/detail")
 def status_detail():
     out = {}
+    cfg_groups = _configured_groups()
     for m in WORKERS:
         out[m] = []
+        mgroups = [g for g in cfg_groups if g["model"] == m]
         for w in _loaded_workers(m):
             h = _health(w["port"], m) or {}
-            out[m].append({"port": w["port"], "gpus": w["gpus"],
-                           "active": h.get("active", 0),
-                           "mem": h.get("mem")})
+            wg = set(int(g) for g in (w.get("gpus") or []))
+            gids = sorted(g["group_id"] for g in mgroups
+                          if wg and wg <= set(g["gpus"]))
+            out[m].append({"port": w["port"], "gpus": list(w["gpus"]),
+                           "active": h.get("active"),
+                           "mem": h.get("mem"),
+                           "alive": True, "loaded": True,
+                           "group_ids": gids})
     return {"ok": True, "models": out}
 
 
 def _do_transcribe(file: UploadFile, model: str, language: str,
-                   prompt: str, response_format: str):
+                   prompt: str, response_format: str, scope=None):
     """同步执行：端点用 def 让 FastAPI 放到线程池。
 
     调度等待（`_sched.admit` 最长 queue_timeout）、加载 worker、转发
     `requests.post`（最长 1800s）都是阻塞调用；放在 async 端点里会把事件
     循环占死，转写期间 /health、/api/status 全部无法响应，BFF 会误判网关死亡。
+    scope 为受信组上下文时：只加载/选择该组 workers、不用兜底模型、组级
+    排队与 active 指标单独计数（未给 scope 为 legacy 整池不变）。
     """
     if model not in WORKERS:
         raise HTTPException(400, f"model 必须是 {list(WORKERS)}")
+    if scope is not None:
+        if scope.get("model") != model:
+            raise HTTPException(400, "placement 组 model 与请求不一致")
+        workers_scope = _pool_for_scope(model, scope)
+        if not workers_scope:
+            raise HTTPException(400, "placement 组 gpus/workers 与网关配置不一致")
+        _mark_managed(model, scope, workers_scope)
     requested = model
     data = file.file.read()
     files = {"file": (file.filename or "audio.wav", data,
@@ -1013,38 +1724,81 @@ def _do_transcribe(file: UploadFile, model: str, language: str,
             "prompt": prompt or "",
             "response_format": response_format or "json"}
     candidates = [model]
-    _st = _settings()
-    _raw_fb = _st.get("asr_fallback")
-    fb = "paraformer-zh" if _raw_fb is None else str(_raw_fb).strip()
-    if fb and fb in WORKERS and fb != model:
-        candidates.append(fb)
+    if scope is None:
+        _st = _settings()
+        _raw_fb = _st.get("asr_fallback")
+        fb = "paraformer-zh" if _raw_fb is None else str(_raw_fb).strip()
+        if fb and fb in WORKERS and fb != model:
+            candidates.append(fb)
     for cand in candidates:
         if not WORKERS[cand].get("available"):
             continue
-        # 与 IMG/VID/TTS 共用 queue_sched：已加载模型优先，租约持有到转写返回
-        with _sched.admit("asr:" + cand):
-            if not _ensure(cand):
-                continue
-            with _last_lock:
-                _last_used[cand] = time.time()
-            w = _pick(cand)
-            if not w:
-                continue
-            try:
-                r = requests.post(_url(w["port"], "/transcribe"), data=form,
-                                  files=files, timeout=1800)
-            except Exception:
-                raise HTTPException(503, "ASR worker 不可达")
-            finally:
-                _release_worker(cand, w["port"])
-            if r.status_code != 200:
-                raise HTTPException(r.status_code, r.text[:300])
-            if response_format == "text":
-                return PlainTextResponse(r.text)
-            out = r.json()
-            if requested != cand:
-                out["fallback_from"] = requested
-            return out
+        if scope is not None and cand != model:
+            continue
+        target = "asr:" + cand
+        waited = False
+        active_counted = False
+        slot_acquired = False
+        try:
+            if scope is not None:
+                _group_metrics_inc(scope, "waiting", 1)
+                waited = True
+                try:
+                    timeout_s = float(_sched_params()[1])
+                except (TypeError, ValueError):
+                    timeout_s = 600.0
+                deadline = (time.time() + timeout_s
+                            if timeout_s > 0 else None)
+                t0 = time.time()
+                if not _group_slot_acquire(scope, deadline):
+                    raise queue_sched.QueueTimeout(
+                        f"asr:{cand}:{scope.get('group_id')}",
+                        time.time() - t0, 0)
+                slot_acquired = True
+            # 与 IMG/VID/TTS 共用 queue_sched：已加载模型优先，租约持有到转写返回
+            with _sched.admit(target):
+                if scope is not None:
+                    _group_metrics_inc(scope, "waiting", -1)
+                    waited = False
+                    _group_metrics_inc(scope, "active", 1)
+                    active_counted = True
+                try:
+                    if not _ensure(cand, scope):
+                        continue
+                    with _last_lock:
+                        _last_used[cand] = time.time()
+                    if scope is not None:
+                        workers = _pool_for_scope(cand, scope)
+                        if not workers:
+                            continue
+                        w = _pick(cand, workers)
+                    else:
+                        w = _pick(cand)
+                    if not w:
+                        continue
+                    try:
+                        r = requests.post(_url(w["port"], "/transcribe"),
+                                          data=form, files=files, timeout=1800)
+                    except Exception:
+                        raise HTTPException(503, "ASR worker 不可达")
+                    finally:
+                        _release_worker(cand, w["port"])
+                    if r.status_code != 200:
+                        raise HTTPException(r.status_code, r.text[:300])
+                    if response_format == "text":
+                        return PlainTextResponse(r.text)
+                    out = r.json()
+                    if requested != cand:
+                        out["fallback_from"] = requested
+                    return out
+                finally:
+                    if active_counted:
+                        _group_metrics_inc(scope, "active", -1)
+        finally:
+            if slot_acquired:
+                _group_slot_release(scope)
+            if waited:
+                _group_metrics_inc(scope, "waiting", -1)
     raise HTTPException(501 if not WORKERS[requested].get("available") else 503,
                         f"{requested} 不可用，且没有可用兜底模型")
 
@@ -1057,7 +1811,9 @@ def api_transcribe(file: UploadFile = File(...),
                    response_format: str = Form("json"),
                    request: Request = None):
     _check_key(request)
-    return _do_transcribe(file, model, language, prompt, response_format)
+    scope = _request_group_scope(request)
+    return _do_transcribe(file, model, language, prompt, response_format,
+                          scope=scope)
 
 
 @app.post("/v1/audio/transcriptions")
@@ -1069,7 +1825,9 @@ def openai_transcribe(file: UploadFile = File(...),
                       temperature: float = Form(0.0),
                       request: Request = None):
     _check_key(request)
-    return _do_transcribe(file, model, language, prompt, response_format)
+    scope = _request_group_scope(request)
+    return _do_transcribe(file, model, language, prompt, response_format,
+                          scope=scope)
 
 
 @app.on_event("shutdown")
