@@ -3826,8 +3826,11 @@ def _wait_idle_group(model, scope, timeout=HARD_WAIT_IDLE_S):
                        for w in pool)
         sched_idle = _sched.target_idle(
             _group_target_name(model, scope["group_id"]))
+        # legacy 无组请求按整池并发执行，可能落在本组 GPU 上：组卸载/空闲
+        # 判定必须等同模型 legacy target 的 active/queue 归零，避免打断在途。
+        legacy_idle = _sched.legacy_idle(model)
         if (metrics["active"] == 0 and metrics["waiting"] == 0
-                and pend == 0 and sched_idle):
+                and pend == 0 and sched_idle and legacy_idle):
             return False
         if time.monotonic() >= deadline:
             return True
@@ -4593,6 +4596,24 @@ class _TtsScheduler(queue_sched.Scheduler):
                     return False
             return True
 
+    def legacy_idle(self, model):
+        """只检查同模型 plain-model legacy target（不含组 target）。
+
+        组级卸载用它判断 legacy 在途是否已清空，同时不受同模型其它组影响。
+        """
+        model = str(model)
+        with self._lock:
+            if int(self._active.get(model, 0) or 0) > 0:
+                return False
+            return not self._queues.get(model)
+
+    def _model_active_total(self, model):
+        """同模型所有 target（legacy + 各组）的 active 合计。"""
+        total = int(self._active.get(model, 0) or 0)
+        for name in self._group_targets_for_model(model):
+            total += int(self._active.get(name, 0) or 0)
+        return total
+
     def _admit_locked(self, t):
         t.state = queue_sched.Ticket.ADMITTED
         t._position_at_timeout = 0
@@ -4606,10 +4627,27 @@ class _TtsScheduler(queue_sched.Scheduler):
             return False
         active = int(self._active.get(target, 0) or 0)
         conc = self._conc(target)
-        # 与父类一致：第一个请求即使 weight 大于并发数也放行
+        parsed = _parse_group_target(target)
+        if parsed is None:
+            # legacy 整池目标：本 target active 与同模型各组 active 共用同一
+            # 物理 worker 容量账本，混合流量合计不超过整池 worker 数。
+            total = self._model_active_total(target)
+            if active == 0 and total == 0:
+                return True        # 与父类一致：首个请求即使 weight>并发也放行
+            return total + t.weight <= conc
+        # 组 target：先受本组 filtered worker 并发约束，再受整池合计约束。
         if active == 0:
+            group_ok = True        # 保留父类首请求放行语义
+        else:
+            group_ok = active + t.weight <= conc
+        if not group_ok:
+            return False
+        model = parsed[0]
+        pool_conc = self._conc(model)
+        total = self._model_active_total(model)
+        if total == 0:
             return True
-        return active + t.weight <= conc
+        return total + t.weight <= pool_conc
 
     def _pick_majority_locked(self):
         candidates = {
