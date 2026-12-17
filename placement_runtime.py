@@ -1183,6 +1183,7 @@ class PlacementManager:
                     result["released"] = bool(outcomes[pid])
                 result["placement"] = self._public_placement(p2)
         self._flush_tombstones(sync=True)
+        self._schedule_pump()
         return result
 
     def mark_sent(self, placement_id):
@@ -1281,6 +1282,7 @@ class PlacementManager:
                 result["retryable"] = p2["state"] == STATE_CENTER_ABORTED
                 result["placement"] = self._public_placement(p2)
         self._flush_tombstones(sync=True)
+        self._schedule_pump()
         return result
 
     def finish_placement(self, placement_id):

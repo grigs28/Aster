@@ -468,8 +468,13 @@ class OcrCenterForwardTests(_CenterBase):
         self.assertEqual(
             req.full_url,
             "http://192.168.0.70:5578/agent/proxy/5562/health")
+        # I4：read/health/static 不预分配租约、不注入要求 adopt 的 placement 头
         hdrs = {k.lower(): v for k, v in req.header_items()}
-        self.assertIn(hdrs.get("x-aster-model"), ("vl", "v6"))
+        self.assertFalse(any(k.startswith("x-aster-") for k in hdrs), hdrs)
+        mgr = imagehub._get_placement_manager()
+        self.assertEqual(mgr.waiting_count(), 0)
+        self.assertEqual(list(mgr._placements.values()), [])
+        self.assertEqual(imagehub._cluster_leases, {})
 
     def test_unknown_and_pending_delete_ocr_paths_fail_closed_404(self):
         self._ocr_server()
@@ -596,7 +601,7 @@ class OcrAuthAndObjectTests(_CenterBase):
             req.full_url,
             "http://192.168.0.71:5578/agent/proxy/5555/api/task/legacy-task-1")
         hdrs = {k.lower(): v for k, v in req.header_items()}
-        self.assertEqual(hdrs["x-aster-model"], "mineru")
+        self.assertFalse(any(k.startswith("x-aster-") for k in hdrs), hdrs)
         # 另一个普通用户越权不可读且不触达上游
         before = len(self.opener.requests)
         other = self._session_headers({"id": "2", "username": "bob",
@@ -1009,18 +1014,22 @@ class CenterPlacementBehaviorTests(_CenterBase):
         self.assertEqual(r3.status_code, 410)
 
 
-    def test_no_candidate_wait_timeout_504_cleans_waiter(self):
-        # 服务器配置存在但无模型心跳/能力：不多机、不静态回退，中心等待后 504
+    def test_no_candidate_fast_503_cleans_waiter(self):
+        # 服务器配置存在但无模型心跳/能力（C3）：快速 503，不等待 600s 队列/不占租约
         srv = self._img_server("srv-a", "192.168.0.70", "tok-a", gpus=(0, 1))
         imagehub._cluster_status.clear()
-        with mock.patch.object(imagehub, "_queue_timeout", return_value=0.15):
+        with mock.patch.object(imagehub, "_queue_timeout", return_value=600.0):
             imagehub._cluster_placement_reset_state()
+            t0 = time.monotonic()
             r = self.client.post(
                 "/v1/images/generations",
                 json={"prompt": "x", "model": "qwen"},
                 headers={**self._session_headers(),
                          "Content-Type": "application/json"})
-        self.assertEqual(r.status_code, 504, r.text)
+            elapsed = time.monotonic() - t0
+        self.assertEqual(r.status_code, 503, r.text)
+        self.assertEqual(r.json().get("reason"), "no_candidate")
+        self.assertLess(elapsed, 1.0)
         self.assertEqual(self.opener.requests, [])
         mgr = imagehub._get_placement_manager()
         self.assertEqual(mgr.waiting_count(), 0)
@@ -1030,7 +1039,8 @@ class CenterPlacementBehaviorTests(_CenterBase):
     def test_wait_cancellation_cleans_waiter_and_temp_placement(self):
         import asyncio as _aio
         self._img_server("srv-a", "192.168.0.70", "tok-a", gpus=(0, 1))
-        imagehub._cluster_status.clear()
+        # 能力心跳新鲜但容量已满（active=1/workers=1）：可进入等待队列后取消
+        self._heartbeat("srv-a", "IMG", "qwen", gpus=(0,), active=1)
         body = b'{"prompt":"x","model":"qwen"}'
         headers = [
             (b"host", b"192.168.0.50:8443"),
@@ -1540,7 +1550,7 @@ class OcrLocatorSecurityTests(_CenterBase):
 
 
 class OcrCenterHeaderAndAdoptTests(_CenterBase):
-    def test_every_forwarded_ocr_route_injects_trusted_shape_headers(self):
+    def test_every_ocr_route_classification_headers_and_no_lease_for_reads(self):
         self._ocr_server()
         owner = "user:1"
         task_oid = self._insert_object(
@@ -1560,11 +1570,13 @@ class OcrCenterHeaderAndAdoptTests(_CenterBase):
             local_path="/output/raw/res1/img a.png", owner=owner)
         headers = self._session_headers()
         contract = json.loads(CONTRACT.read_text(encoding="utf-8"))
-        forwarded = 0
+        work_n = read_n = 0
         for route in contract["routes"]:
             if route["kind"] == "aggregate":
+                before = len(self.opener.requests)
                 r = self.client.get(route["path"], headers=headers)
                 self.assertEqual(r.status_code, 200, r.text)
+                self.assertEqual(len(self.opener.requests), before)
                 continue
             path = route["path"]
             if path == "/ocr/mineru/api/task/{id}":
@@ -1577,6 +1589,15 @@ class OcrCenterHeaderAndAdoptTests(_CenterBase):
                 path = f"{path}?object_id={zip_oid}"
             elif path == "/ocr/mineru/asset":
                 path = f"{path}?object_id={asset_oid}"
+            mgr = imagehub._get_placement_manager()
+            leases_before = {k for k, v in imagehub._cluster_leases.items()
+                             if v.get("state") == "active"}
+            placements_before = {k for k, v in mgr._placements.items()
+                                 if v.get("state") not in (
+                                     "CENTER_PLACEMENT_FINISHED",
+                                     "CENTER_PLACEMENT_ABORTED",
+                                     "CENTER_PLACEMENT_FAILED",
+                                     "CENTER_PLACEMENT_EXPIRED")}
             before = len(self.opener.requests)
             if route["method"] == "POST":
                 r = self.client.post(
@@ -1587,32 +1608,48 @@ class OcrCenterHeaderAndAdoptTests(_CenterBase):
             self.assertEqual(r.status_code, 200, (path, r.text))
             self.assertEqual(len(self.opener.requests), before + 1, path)
             req = self.opener.requests[-1]
-            hdrs = {k.lower(): v for k, v in req.header_items()}
-            for name in ("x-aster-placement-id", "x-aster-request-id",
-                         "x-aster-attempt-id", "x-aster-model",
-                         "x-aster-group-id", "x-aster-gpus",
-                         "x-aster-workers", "x-aster-mem-budget-mb"):
-                self.assertIn(name, hdrs, (path, hdrs))
-                self.assertNotEqual(hdrs[name], "", (path, name))
-            mgr = imagehub._get_placement_manager()
-            pl = mgr.get_placement(hdrs["x-aster-placement-id"])
-            self.assertIsNotNone(pl, path)
-            self.assertEqual(hdrs["x-aster-request-id"], pl["request_id"], path)
-            self.assertEqual(hdrs["x-aster-attempt-id"], pl["attempt_id"], path)
-            self.assertEqual(hdrs["x-aster-model"], pl["model"], path)
-            self.assertEqual(hdrs["x-aster-group-id"], pl["group_id"], path)
-            self.assertEqual(json.loads(hdrs["x-aster-gpus"]),
-                             pl["gpus"], path)
-            self.assertEqual(int(hdrs["x-aster-workers"]),
-                             pl["workers"], path)
-            self.assertEqual(int(hdrs["x-aster-mem-budget-mb"]),
-                             pl["mem_budget_mb"], path)
-            if route["model"] is not None:
-                self.assertEqual(pl["model"], route["model"], path)
+            rh = {k.lower(): v for k, v in req.header_items()}
+            if route["kind"] == "work":
+                work_n += 1
+                for name in ("x-aster-placement-id", "x-aster-request-id",
+                             "x-aster-attempt-id", "x-aster-model",
+                             "x-aster-group-id", "x-aster-gpus",
+                             "x-aster-workers", "x-aster-mem-budget-mb"):
+                    self.assertIn(name, rh, (path, rh))
+                    self.assertNotEqual(rh[name], "", (path, name))
+                pl = mgr.get_placement(rh["x-aster-placement-id"])
+                self.assertIsNotNone(pl, path)
+                self.assertEqual(rh["x-aster-request-id"],
+                                 pl["request_id"], path)
+                self.assertEqual(rh["x-aster-attempt-id"],
+                                 pl["attempt_id"], path)
+                self.assertEqual(rh["x-aster-model"], pl["model"], path)
+                self.assertEqual(rh["x-aster-group-id"],
+                                 pl["group_id"], path)
+                self.assertEqual(json.loads(rh["x-aster-gpus"]),
+                                 pl["gpus"], path)
+                self.assertEqual(int(rh["x-aster-workers"]),
+                                 pl["workers"], path)
+                self.assertEqual(int(rh["x-aster-mem-budget-mb"]),
+                                 pl["mem_budget_mb"], path)
+                if route["model"] is not None:
+                    self.assertEqual(pl["model"], route["model"], path)
             else:
-                self.assertIn(pl["model"], ("vl", "v6"), path)
-            forwarded += 1
-        self.assertEqual(forwarded, 14)
+                read_n += 1
+                self.assertFalse(
+                    any(k.startswith("x-aster-") for k in rh), (path, rh))
+                leases_after = {k for k, v in imagehub._cluster_leases.items()
+                                if v.get("state") == "active"}
+                placements_after = {k for k, v in mgr._placements.items()
+                                    if v.get("state") not in (
+                                        "CENTER_PLACEMENT_FINISHED",
+                                        "CENTER_PLACEMENT_ABORTED",
+                                        "CENTER_PLACEMENT_FAILED",
+                                        "CENTER_PLACEMENT_EXPIRED")}
+                self.assertEqual(leases_after, leases_before, path)
+                self.assertEqual(placements_after, placements_before, path)
+        self.assertGreaterEqual(work_n, 5)
+        self.assertGreaterEqual(read_n, 9)
 
     def test_ocr_placement_adopt_object_register_and_namespace_url(self):
         import asyncio as _aio
@@ -1735,8 +1772,6 @@ class MultiDomainHeaderInjectionTests(_CenterBase):
             ("POST", "/v1/audio/speech",
              {"body": b'{"input":"hi"}',
               "ctype": "application/json"}, "qwen3-tts"),
-            ("GET", "/api/tts/voices", {}, "qwen3-tts"),
-            ("GET", "/api/asr/models", {}, "qwen3-asr-1.7b"),
         ]
         boundary = "MBOUND"
         mp_body = (
@@ -1779,6 +1814,638 @@ class MultiDomainHeaderInjectionTests(_CenterBase):
             self.assertEqual(int(rh["x-aster-mem-budget-mb"]),
                              pl["mem_budget_mb"], path)
             wait_idle()
+
+
+def _mp_form(boundary, fields, files=None):
+    out = []
+    for k, v in (fields or []):
+        out.append(f"--{boundary}\r\nContent-Disposition: form-data; "
+                   f"name=\"{k}\"\r\n\r\n{v}\r\n".encode())
+    for name, filename, data, ctype in (files or []):
+        out.append(f"--{boundary}\r\nContent-Disposition: form-data; "
+                   f"name=\"{name}\"; filename=\"{filename}\"\r\n"
+                   f"Content-Type: {ctype}\r\n\r\n".encode() + data +
+                   b"\r\n")
+    out.append(f"--{boundary}--\r\n".encode())
+    return b"".join(out)
+
+
+class RouteClassificationTests(_CenterBase):
+    def _multi_server(self, sid="srv-m", domain_extra=None, tts_workers=4):
+        token = "tok-" + sid
+        domains = {
+            "IMG": {"enabled": True, "models": {
+                "qwen": {"enabled": True, "gpus": [0], "workers": 1,
+                         "cards": 1, "concurrency": 1},
+                "edit": {"enabled": True, "gpus": [4], "workers": 1,
+                         "cards": 1, "concurrency": 1}}},
+            "VID": {"enabled": True, "models": {
+                "h3v": {"enabled": True, "gpus": [1], "workers": 1,
+                        "cards": 1, "concurrency": 1}}},
+            "TTS": {"enabled": True, "models": {
+                "qwen3-tts": {"enabled": True, "gpus": [2],
+                              "workers": tts_workers, "cards": 1,
+                              "concurrency": tts_workers,
+                              "workers_map": {"2": tts_workers}}}},
+            "ASR": {"enabled": True, "models": {
+                "qwen3-asr-1.7b": {"enabled": True, "gpus": [3],
+                                   "workers": 1, "cards": 1,
+                                   "concurrency": 1}}},
+        }
+        if domain_extra:
+            for k, v in domain_extra.items():
+                domains[k] = v
+        srv = self._server(sid, f"192.168.0.{70 + len(imagehub._settings['servers'])}",
+                           token, gpus=(0, 1, 2, 3, 4), domains=domains)
+        if imagehub._server_cfg_by_id(sid) is None:
+            imagehub._settings["servers"].append(srv)
+        self._agent(sid)
+        self._heartbeat(sid, "IMG", "qwen", gpus=(0,))
+        self._heartbeat(sid, "IMG", "edit", gpus=(4,))
+        self._heartbeat(sid, "VID", "h3v", gpus=(1,))
+        self._heartbeat(sid, "TTS", "qwen3-tts", gpus=(2,),
+                        workers=tts_workers)
+        self._heartbeat(sid, "ASR", "qwen3-asr-1.7b", gpus=(3,))
+        return srv
+
+    def test_state_routes_no_headers_or_lease_and_fast_fail_no_node(self):
+        self._multi_server()
+        headers = self._session_headers()
+        paths = ("/api/edit/model", "/api/edit/ready",
+                 "/v1/design/presets", "/api/tts/status",
+                 "/api/tts/adapter/status", "/api/tts/voices",
+                 "/api/tts/groups", "/api/asr/models",
+                 "/api/tts/gw/api/models")
+        mgr = imagehub._get_placement_manager()
+        for path in paths:
+            before = len(self.opener.requests)
+            r = self.client.get(path, headers=headers)
+            self.assertEqual(r.status_code, 200, (path, r.text))
+            self.assertEqual(len(self.opener.requests), before + 1, path)
+            rh = {k.lower(): v
+                  for k, v in self.opener.requests[-1].header_items()}
+            self.assertFalse(any(k.startswith("x-aster-") for k in rh),
+                             (path, rh))
+        self.assertEqual(list(mgr._placements.values()), [])
+        self.assertEqual(imagehub._cluster_leases, {})
+        # 无任何该域节点：快速 503，不等待 600s
+        imagehub._settings["servers"] = []
+        with mock.patch.object(imagehub, "_queue_timeout", return_value=600.0):
+            t0 = time.monotonic()
+            r = self.client.get("/api/tts/status", headers=headers)
+            self.assertLess(time.monotonic() - t0, 1.0)
+        self.assertEqual(r.status_code, 503, r.text)
+        self.assertEqual(r.json().get("reason"), "no_candidate")
+
+    def test_direct_single_routes_no_lease_and_multi_node_failclosed(self):
+        self._multi_server()
+        headers = self._session_headers()
+        cases = [
+            ("POST", "/api/compare", b'{"prompt":"x","models":["qwen"]}'),
+            ("POST", "/v1/design/async", b'{"prompt":"x"}'),
+            ("POST", "/v1/design/preprocess", b'{}'),
+            ("POST", "/api/tts/batch", b'{"items":[]}'),
+            ("POST", "/api/tts/voices/clone", b"{}"),
+            ("POST", "/api/tts/voices/design", b"{}"),
+            ("POST", "/api/tts/load", b"{}"),
+            ("POST", "/api/tts/unload", b"{}"),
+            ("POST", "/api/tts/preload", b"{}"),
+            ("POST", "/api/tts/adapter/load", b'{"adapter_id":"a"}'),
+            ("POST", "/api/tts/adapter/unload", b"{}"),
+            ("POST", "/api/tts/synth_group", b'{"text":"x","items":[]}'),
+            ("POST", "/api/tts/synth_job", b'{"text":"x","items":[]}'),
+            ("POST", "/api/tts/design_job", b'{"text":"x","description":"d"}'),
+            ("POST", "/api/tts/clone_job", b"{}"),
+            ("POST", "/api/asr/preload", b'{"model":"qwen3-asr-1.7b"}'),
+            ("POST", "/api/tts/gw/api/unload", b"{}"),
+        ]
+        for method, path, body in cases:
+            before = len(self.opener.requests)
+            r = self.client.request(
+                method, path, content=body,
+                headers={**headers, "Content-Type": "application/json"})
+            self.assertEqual(r.status_code, 200, (path, r.text))
+            self.assertEqual(len(self.opener.requests), before + 1, path)
+            rh = {k.lower(): v
+                  for k, v in self.opener.requests[-1].header_items()}
+            self.assertFalse(any(k.startswith("x-aster-") for k in rh),
+                             (path, rh))
+        self.assertEqual(imagehub._cluster_leases, {})
+        # 多节点归属不确定：显式 503，不创建租约、不注入头、不触达上游
+        self._multi_server("srv-n")
+        before = len(self.opener.requests)
+        for path, body in (("/api/tts/batch", b'{"items":[]}'),
+                           ("/api/compare", b'{"prompt":"x","models":["qwen"]}')):
+            r = self.client.post(
+                path, content=body,
+                headers={**headers, "Content-Type": "application/json"})
+            self.assertEqual(r.status_code, 503, (path, r.text))
+            self.assertEqual(r.json().get("reason"),
+                             "multi_node_endpoint_unsupported", path)
+        self.assertEqual(len(self.opener.requests), before)
+        self.assertEqual(imagehub._cluster_leases, {})
+        # 未知受管路径 fail-closed 503，不轮询
+        r = self.client.get("/api/tts/does_not_exist", headers=headers)
+        self.assertEqual(r.status_code, 503, r.text)
+        self.assertEqual(r.json().get("reason"), "unsupported_route")
+
+    def test_data_origin_owner_isolation_and_origin_rewrite(self):
+        self._multi_server("srv-a")
+        self._multi_server("srv-b")
+        owner = "user:1"
+        voice_oid = self._insert_object(
+            server_id="srv-b", domain="TTS", kind="voice", local_id="v1",
+            local_path="/api/tts/clone_voices/v1/audio", owner=owner)
+        audio_oid = self._insert_object(
+            server_id="srv-b", domain="TTS", kind="audio", local_id="a.wav",
+            local_path="/api/tts/audio/a.wav", owner=owner)
+        task_oid = self._insert_object(
+            server_id="srv-b", domain="VID", kind="task", local_id="jid1",
+            local_path="/api/video/jobs/jid1", owner=owner)
+        video_oid = self._insert_object(
+            server_id="srv-b", domain="VID", kind="video",
+            local_id="vid_jid1.mp4", local_path="/video/vid_jid1.mp4",
+            owner=owner)
+        h1 = self._session_headers()
+        h2 = self._session_headers({"id": "2", "username": "bob",
+                                    "is_admin": False})
+        h_admin = self._session_headers({"id": "9", "username": "root",
+                                         "is_admin": True})
+        cases = [
+            ("GET", f"/api/tts/audio/{audio_oid}",
+             "http://192.168.0.71:5578/agent/proxy/5569/api/tts/audio/a.wav"),
+            ("GET", f"/api/tts/clone_voices/{voice_oid}/audio",
+             "http://192.168.0.71:5578/agent/proxy/5569/api/tts/clone_voices/v1/audio"),
+            ("DELETE", f"/api/tts/clone_voices/{voice_oid}",
+             "http://192.168.0.71:5578/agent/proxy/5569/api/tts/clone_voices/v1"),
+            ("GET", f"/api/video/jobs/{task_oid}",
+             "http://192.168.0.71:5578/agent/proxy/5569/api/video/jobs/jid1"),
+            ("GET", f"/api/video/jobs/{video_oid}",
+             "http://192.168.0.71:5578/agent/proxy/5569/api/video/jobs/jid1"),
+            ("GET", f"/video/{video_oid}",
+             "http://192.168.0.71:5578/agent/proxy/5569/video/vid_jid1.mp4"),
+        ]
+        for method, target, expected_url in cases:
+            r = self.client.request(method, target, headers=h1)
+            self.assertEqual(r.status_code, 200, (method, target, r.text))
+            req = self.opener.requests[-1]
+            self.assertEqual(req.full_url, expected_url)
+            rh = {k.lower(): v for k, v in req.header_items()}
+            self.assertFalse(any(k.startswith("x-aster-") for k in rh))
+        self.assertEqual(imagehub._cluster_leases, {})
+        # 越权不可读/不可删且不触达上游
+        before = len(self.opener.requests)
+        for method, target in (("GET", f"/api/tts/audio/{audio_oid}"),
+                               ("DELETE", f"/api/tts/clone_voices/{voice_oid}"),
+                               ("GET", f"/api/video/jobs/{task_oid}")):
+            r = self.client.request(method, target, headers=h2)
+            self.assertIn(r.status_code, (403, 404), (method, target, r.text))
+        r_admin = self.client.get(f"/api/tts/audio/{audio_oid}",
+                                  headers=h_admin)
+        self.assertEqual(r_admin.status_code, 200, r_admin.text)
+        self.assertEqual(len(self.opener.requests), before + 1)
+        # 多节点下旧本地标识未注册 -> 503 data_origin_unknown，不猜测节点
+        r = self.client.get("/video/legacy.mp4", headers=h1)
+        self.assertEqual(r.status_code, 503, r.text)
+        self.assertEqual(r.json().get("reason"), "data_origin_unknown")
+        self.assertFalse(any("legacy.mp4" in q.full_url
+                             for q in self.opener.requests[before + 1:]))
+
+    def test_tts_history_owner_filter_and_video_library_fanout(self):
+        self._multi_server("srv-a")
+        self._multi_server("srv-b")
+        owner1 = "user:1"
+        owner2 = "user:2"
+        self._insert_object(server_id="srv-a", domain="TTS", kind="audio",
+                            local_id="a1", local_path="/api/tts/audio/a1",
+                            owner=owner1, created_at=200.0)
+        self._insert_object(server_id="srv-b", domain="TTS", kind="audio",
+                            local_id="b1", local_path="/api/tts/audio/b1",
+                            owner=owner2, created_at=100.0)
+        h1 = self._session_headers()
+        h2 = self._session_headers({"id": "2", "username": "bob",
+                                    "is_admin": False})
+        h_admin = self._session_headers({"id": "9", "username": "root",
+                                         "is_admin": True})
+        d1 = self.client.get("/api/tts/history", headers=h1).json()
+        self.assertEqual(d1["total"], 1)
+        self.assertEqual(d1["rows"][0]["local_id"], "a1")
+        self.assertEqual(d1["rows"][0]["server_id"], "srv-a")
+        self.assertEqual(self.client.get("/api/tts/history",
+                                         headers=h2).json()["total"], 1)
+        self.assertEqual(self.client.get("/api/tts/history",
+                                         headers=h_admin).json()["total"], 2)
+        # 视频库多节点并发聚合，不注入 placement 头、不建租约
+        def fake(req, timeout=None):
+            host = req.full_url
+            sid = "srv-a" if "192.168.0.70" in host else "srv-b"
+            return _Resp(json.dumps({"ok": True, "videos": [{
+                "id": sid + "-v", "file": f"vid_{sid}.mp4",
+                "created": 10 if sid == "srv-a" else 20}]}).encode())
+        self.opener.response = fake
+        before = len(self.opener.requests)
+        r = self.client.get("/api/video/library", headers=h1)
+        self.assertEqual(r.status_code, 200, r.text)
+        vids = r.json()["videos"]
+        self.assertEqual({v["server_id"] for v in vids}, {"srv-a", "srv-b"})
+        self.assertEqual([v["id"] for v in vids], ["srv-b-v", "srv-a-v"])
+        new_reqs = self.opener.requests[before:]
+        self.assertEqual(len(new_reqs), 2)
+        for req in new_reqs:
+            rh = {k.lower(): v for k, v in req.header_items()}
+            self.assertFalse(any(k.startswith("x-aster-") for k in rh))
+        self.assertEqual(imagehub._cluster_leases, {})
+
+    def test_tts_voice_id_input_affinity_routes_to_voice_home(self):
+        self._multi_server("srv-a", tts_workers=4)
+        self._multi_server("srv-b", tts_workers=4)
+        oid = self._insert_object(
+            server_id="srv-b", domain="TTS", kind="voice", local_id="v1",
+            local_path="/api/tts/clone_voices/v1/audio", owner="user:1")
+        h = self._session_headers()
+        cases = [
+            ("/api/tts/speak", {"text": "hi", "voice_id": oid}),
+            ("/v1/audio/speech", {"input": "hi", "voice_id": oid}),
+            ("/api/tts/gw/api/speak",
+             {"model": "qwen3-tts", "text": "hi", "voice_id": oid}),
+        ]
+        for path, body in cases:
+            before = len(self.opener.requests)
+            r = self.client.post(path, json=body, headers=h)
+            self.assertEqual(r.status_code, 200, (path, r.text))
+            req = self.opener.requests[-1]
+            self.assertIn("192.168.0.71", req.full_url, (path, req.full_url))
+            rh = {k.lower(): v for k, v in req.header_items()}
+            self.assertEqual(rh["x-aster-model"], "qwen3-tts", path)
+        # 未知/越权 voice_id fail-closed 无上游请求
+        before = len(self.opener.requests)
+        r = self.client.post("/api/tts/speak",
+                             json={"text": "hi", "voice_id": "obj_" + "0" * 32},
+                             headers=h)
+        self.assertEqual(r.status_code, 404, r.text)
+        h2 = self._session_headers({"id": "2", "username": "bob",
+                                    "is_admin": False})
+        r = self.client.post("/api/tts/speak",
+                             json={"text": "hi", "voice_id": oid}, headers=h2)
+        self.assertIn(r.status_code, (403, 404), r.text)
+        self.assertEqual(len(self.opener.requests), before)
+
+
+    def test_data_origin_synth_job_video_content_cancel_and_tts_batch_delete(self):
+        self._multi_server("srv-a")
+        self._multi_server("srv-b")
+        h1 = self._session_headers()
+        h2 = self._session_headers({"id": "2", "username": "bob",
+                                    "is_admin": False})
+        synth_oid = self._insert_object(
+            server_id="srv-b", domain="TTS", kind="job", local_id="sj1",
+            local_path="/api/tts/synth_job/sj1", owner="user:1")
+        task_oid = self._insert_object(
+            server_id="srv-b", domain="VID", kind="task", local_id="vidjob",
+            local_path="/api/video/jobs/vidjob", owner="user:1")
+        audio_oid = self._insert_object(
+            server_id="srv-a", domain="TTS", kind="audio", local_id="aud1",
+            local_path="/api/tts/audio/aud1", owner="user:1")
+        for method, target, expected in (
+                ("GET", f"/api/tts/synth_job/{synth_oid}",
+                 "http://192.168.0.71:5578/agent/proxy/5569/api/tts/synth_job/sj1"),
+                ("GET", f"/api/video/jobs/{task_oid}/content",
+                 "http://192.168.0.71:5578/agent/proxy/5569/api/video/jobs/vidjob/content"),
+                ("POST", f"/api/video/jobs/{task_oid}/cancel",
+                 "http://192.168.0.71:5578/agent/proxy/5569/api/video/jobs/vidjob/cancel")):
+            r = self.client.request(method, target, headers=h1)
+            self.assertEqual(r.status_code, 200, (target, r.text))
+            self.assertEqual(self.opener.requests[-1].full_url, expected)
+        # 越权合成任务读取不触达上游
+        before = len(self.opener.requests)
+        r = self.client.get(f"/api/tts/synth_job/{synth_oid}", headers=h2)
+        self.assertIn(r.status_code, (403, 404))
+        self.assertEqual(len(self.opener.requests), before)
+        # TTS 历史批量删除按对象原节点分组并重写为本地 ID
+        seen = []
+
+        def fake(req, timeout=None):
+            seen.append(req)
+            return _Resp(b'{"ok":true,"deleted":1}')
+        self.opener.response = fake
+        r = self.client.post("/api/tts/history/batch-delete",
+                             json={"ids": [audio_oid]}, headers=h1)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["deleted"], 1)
+        self.assertEqual(len(seen), 1)
+        self.assertIn("192.168.0.70", seen[0].full_url)
+        self.assertEqual(json.loads(seen[0].data.decode())["ids"], ["aud1"])
+        rh = {k.lower(): v for k, v in seen[0].header_items()}
+        self.assertFalse(any(k.startswith("x-aster-") for k in rh))
+
+    def test_principal_explicit_invalid_or_conflict_credentials(self):
+        self._ocr_server()
+        self._seed_key("k1", "key-one-2026")
+        self._seed_key("k2", "key-two-2026")
+        h = self._session_headers()
+        before = len(self.opener.requests)
+        # 显式无效 query key 不得回退网页会话 -> 401
+        r = self.client.get("/ocr/mineru/health?apikey=bad-key", headers=h)
+        self.assertEqual(r.status_code, 401, r.text)
+        # query 与 Bearer 冲突 -> 400
+        r = self.client.get(
+            "/ocr/mineru/health?apikey=key-one-2026",
+            headers={"Authorization": "Bearer key-two-2026"})
+        self.assertEqual(r.status_code, 400, r.text)
+        self.assertEqual(len(self.opener.requests), before)
+
+    def test_c2_domain_owned_not_admitted_not_retried(self):
+        self._img_server("srv-a", "192.168.0.70", "tok-a", gpus=(0, 1))
+        srv_b = self._img_server("srv-b", "192.168.0.71", "tok-b",
+                                 gpus=(2, 3))
+        imagehub._settings["servers"] = [
+            imagehub._server_cfg_by_id("srv-a"), srv_b]
+        calls = []
+
+        def fake(req, timeout=None):
+            calls.append(req)
+            t = _trusted_from_request(req)
+            payload = {
+                "placement_id": t["x-aster-placement-id"],
+                "request_id": t["x-aster-request-id"],
+                "attempt_id": t["x-aster-attempt-id"],
+                "domain": "IMG", "model": t["x-aster-model"],
+                "group_id": t["x-aster-group-id"],
+                "gpus": json.loads(t["x-aster-gpus"]),
+                "workers": int(t["x-aster-workers"]),
+                "mem_budget_mb": int(t["x-aster-mem-budget-mb"]),
+            }
+            # 模拟节点在 adopt 成功后仍返回契约形状的 not_admitted（缺陷/代理）
+            imagehub._get_placement_manager().adopt(payload, server_id="srv-a")
+            return _Resp(json.dumps({
+                "error": "not_admitted", "executed": False,
+                "placement_id": payload["placement_id"],
+            }).encode(), status=400)
+        self.opener.response = fake
+        r = self.client.post(
+            "/v1/images/generations",
+            json={"prompt": "x", "model": "qwen"},
+            headers={**self._session_headers(),
+                     "Content-Type": "application/json"})
+        self.assertEqual(r.status_code, 400)
+        self.assertEqual(r.json().get("error"), "not_admitted")
+        self.assertEqual(len(calls), 1)
+        self.assertNotIn("192.168.0.71", calls[0].full_url)
+        t1 = _trusted_from_request(calls[0])
+        mgr = imagehub._get_placement_manager()
+        p1 = mgr._placements[t1["x-aster-placement-id"]]
+        self.assertEqual(p1["state"], "DOMAIN_OWNED")
+
+    def test_i2_base_failure_aborts_placement_and_releases_new_group(self):
+        self._img_server("srv-a", "192.168.0.70", "tok-a", gpus=(0, 1))
+        self._tokens = {}
+        with mock.patch.object(imagehub, "_fwd_tokens", return_value={}):
+            r = self.client.post(
+                "/v1/images/generations",
+                json={"prompt": "x", "model": "qwen"},
+                headers={**self._session_headers(),
+                         "Content-Type": "application/json"})
+        self.assertEqual(r.status_code, 503, r.text)
+        self.assertEqual(self.opener.requests, [])
+        mgr = imagehub._get_placement_manager()
+        placements = list(mgr._placements.values())
+        self.assertEqual(len(placements), 1)
+        self.assertEqual(placements[0]["state"], "CENTER_PLACEMENT_ABORTED")
+        self.assertTrue(placements[0]["reservation_released"])
+        self.assertEqual(
+            [l["state"] for l in imagehub._cluster_leases.values()],
+            ["released"])
+
+    def test_i3_error_body_read_exception_releases_admission_and_marks_failed(self):
+        self._img_server("srv-a", "192.168.0.70", "tok-a", gpus=(0, 1))
+        self.opener.response = _Resp(b'{"detail":"bad"}', status=400)
+        with mock.patch.object(imagehub, "_forward_read_body_bounded_sync",
+                               side_effect=RuntimeError("read exploded")):
+            r = self.client.post(
+                "/v1/images/generations",
+                json={"prompt": "x", "model": "qwen"},
+                headers={**self._session_headers(),
+                         "Content-Type": "application/json"})
+        self.assertEqual(r.status_code, 502, r.text)
+        deadline = time.monotonic() + 2.0
+        while (imagehub._forward_active_count() != 0
+               and time.monotonic() < deadline):
+            time.sleep(0.01)
+        self.assertEqual(imagehub._forward_active_count(), 0)
+        mgr = imagehub._get_placement_manager()
+        p = list(mgr._placements.values())[0]
+        self.assertEqual(p["state"], "CENTER_PLACEMENT_FAILED")
+
+    def test_i7_unknown_model_fast_400_and_openai_tts_alias(self):
+        self._multi_server("srv-a", tts_workers=4)
+        h = self._session_headers()
+        with mock.patch.object(imagehub, "_queue_timeout", return_value=600.0):
+            for path, body in (
+                    ("/v1/images/generations",
+                     {"prompt": "x", "model": "no-such-model"}),
+                    ("/v1/audio/speech",
+                     {"input": "hi", "model": "no-such-tts"}),
+                    ("/api/video/generations",
+                     {"prompt": "x", "model": "bogus"})):
+                t0 = time.monotonic()
+                r = self.client.post(path, json=body, headers=h)
+                self.assertEqual(r.status_code, 400, (path, r.text))
+                self.assertLess(time.monotonic() - t0, 1.0, path)
+        # 表单 multipart ASR 未知模型
+        boundary = "MB"
+        body = _mp_form(boundary, [("model", "bogus-asr")],
+                        [("file", "a.wav", b"RIFF", "audio/wav")])
+        r = self.client.post(
+            "/v1/audio/transcriptions", content=body,
+            headers={**h, "Content-Type":
+                     f"multipart/form-data; boundary={boundary}"})
+        self.assertEqual(r.status_code, 400, r.text)
+        self.assertEqual(self.opener.requests, [])
+        self.assertEqual(imagehub._cluster_leases, {})
+        # OpenAI 常见模型名归一为 qwen3-tts 并走中心放置
+        r = self.client.post(
+            "/v1/audio/speech",
+            json={"input": "hi", "model": "tts-1"}, headers=h)
+        self.assertEqual(r.status_code, 200, r.text)
+        rh = {k.lower(): v
+              for k, v in self.opener.requests[-1].header_items()}
+        self.assertEqual(rh["x-aster-model"], "qwen3-tts")
+
+    def test_c3_asr_ocr_no_capability_fast_503(self):
+        self._multi_server("srv-a")
+        h = self._session_headers()
+        # ASR 心跳 available=false（现网 70 整池限制形态）
+        self._heartbeat("srv-a", "ASR", "qwen3-asr-1.7b", gpus=(3,),
+                        available=False)
+        boundary = "AB"
+        body = _mp_form(boundary, [("model", "qwen3-asr-1.7b")],
+                        [("file", "a.wav", b"RIFF", "audio/wav")])
+        with mock.patch.object(imagehub, "_queue_timeout", return_value=600.0):
+            t0 = time.monotonic()
+            r = self.client.post(
+                "/v1/audio/transcriptions", content=body,
+                headers={**h, "Content-Type":
+                         f"multipart/form-data; boundary={boundary}"})
+            self.assertLess(time.monotonic() - t0, 1.0)
+        self.assertEqual(r.status_code, 503, r.text)
+        self.assertEqual(r.json().get("reason"), "no_candidate")
+        self.assertEqual(self.opener.requests, [])
+        self.assertEqual(imagehub._cluster_leases, {})
+        # OCR/PADDLEOCR 外部未接入（无心跳）快速 503
+        imagehub._cluster_status.clear()
+        with mock.patch.object(imagehub, "_queue_timeout", return_value=600.0):
+            for path, body in (("/ocr/mineru/file_parse",
+                                b'{"x":1}'),
+                               ("/paddleocr/ocr", b'{"x":1}')):
+                t0 = time.monotonic()
+                r = self.client.post(
+                    path, content=body,
+                    headers={**h, "Content-Type": "application/json"})
+                self.assertLess(time.monotonic() - t0, 1.0)
+                self.assertEqual(r.status_code, 503, (path, r.text))
+                self.assertEqual(r.json().get("reason"), "no_candidate")
+            r = self.client.get("/ocr/mineru/health", headers=h)
+            self.assertEqual(r.status_code, 503, r.text)
+        self.assertEqual(self.opener.requests, [])
+        self.assertEqual(imagehub._cluster_leases, {})
+
+    def test_i5_center_asr_history_batch_delete_and_clear(self):
+        imagehub._ensure_schema()
+        conn = imagehub.db()
+        try:
+            for rid, owner, sid, created in (
+                    ("a1", "user:1", "srv-70", 100.0),
+                    ("a2", "user:2", "srv-71", 110.0),
+                    ("a3", None, "srv-70", 120.0)):
+                conn.execute(
+                    "INSERT INTO asr_results(id,created,model,language,text,"
+                    "chars,duration,elapsed,rtf,owner,server_id) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                    (rid, created, "qwen3-asr-1.7b", "auto", "t", 1, 1.0,
+                     0.5, 0.5, owner, sid))
+            conn.commit()
+        finally:
+            conn.close()
+        h1 = self._session_headers()
+        h_admin = self._session_headers({"id": "9", "username": "root",
+                                         "is_admin": True})
+        r = self.client.post("/api/asr/history/batch-delete",
+                             json={"ids": ["a1", "a2", "a3"]}, headers=h1)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["deleted"], 1)
+        r = self.client.post("/api/asr/history/batch-delete",
+                             json={"ids": ["a2", "a3"]}, headers=h_admin)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["deleted"], 2)
+        conn = imagehub.db()
+        try:
+            n = conn.execute("SELECT COUNT(*) FROM asr_results").fetchone()[0]
+        finally:
+            conn.close()
+        self.assertEqual(n, 0)
+        # 管理员 clear 删除各节点 server_id 行
+        conn = imagehub.db()
+        try:
+            conn.execute(
+                "INSERT INTO asr_results(id,created,model,language,text,"
+                "chars,duration,elapsed,rtf,owner,server_id) "
+                "VALUES('b1',1,'m','auto','t',1,1,0.5,0.5,'user:1','srv-70'),"
+                "('b2',2,'m','auto','t',1,1,0.5,0.5,'user:2','srv-71')")
+            conn.commit()
+        finally:
+            conn.close()
+        r = self.client.post("/api/asr/history/clear", headers=h_admin)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["deleted"], 2)
+
+
+class MultipartAndSubpathSecurityTests(_CenterBase):
+    def test_multipart_parser_differential_fail_closed(self):
+        self._ocr_server()
+        h = self._session_headers()
+        before = len(self.opener.requests)
+        bad_bodies = [
+            # 重复 boundary 参数
+            ("multipart/form-data; boundary=a; boundary=b",
+             _mp_form("a", [("model", "x")])),
+            # 非规范 boundary 参数名（旧正则误命中）
+            ("multipart/form-data; foo-boundary=a",
+             _mp_form("a", [("model", "x")])),
+            # quoted boundary 内含空格（非规范）
+            ('multipart/form-data; boundary="a b"',
+             _mp_form("a b", [("model", "x")])),
+            # RFC5987 name* 形式
+            ("multipart/form-data; boundary=a",
+             b"--a\r\nContent-Disposition: form-data; "
+             b"name*=UTF-8''object_id\r\n\r\nobj_" + b"0" * 32 +
+             b"\r\n--a--\r\n"),
+            # 非 form-data disposition
+            ("multipart/form-data; boundary=a",
+             b"--a\r\nContent-Disposition: attachment; name=\"model\""
+             b"\r\n\r\nqwen3-tts\r\n--a--\r\n"),
+            # 重复 Content-Disposition 头
+            ("multipart/form-data; boundary=a",
+             b"--a\r\nContent-Disposition: form-data; name=\"model\""
+             b"\r\nContent-Disposition: form-data; name=\"model\""
+             b"\r\n\r\nx\r\n--a--\r\n"),
+            # 重复 name 参数
+            ("multipart/form-data; boundary=a",
+             b"--a\r\nContent-Disposition: form-data; name=\"model\"; "
+             b"name=\"object_id\"\r\n\r\nx\r\n--a--\r\n"),
+            # 非空 preamble
+            ("multipart/form-data; boundary=a",
+             b"junk\r\n" + _mp_form("a", [("model", "x")])),
+            # 非空 epilogue
+            ("multipart/form-data; boundary=a",
+             _mp_form("a", [("model", "x")]) + b"junk"),
+        ]
+        for ct, body in bad_bodies:
+            r = self.client.post(
+                "/ocr/mineru/file_parse", content=body,
+                headers={**h, "Content-Type": ct})
+            self.assertEqual(r.status_code, 400, (ct, r.text))
+        self.assertEqual(len(self.opener.requests), before)
+        # 规范 multipart 仍可用
+        body = _mp_form("a", [("model", "x")],
+                        [("file", "a.bin", b"ZZZ", "application/octet-stream")])
+        r = self.client.post(
+            "/ocr/mineru/file_parse", content=body,
+            headers={**h, "Content-Type": "multipart/form-data; boundary=a"})
+        self.assertEqual(r.status_code, 200, r.text)
+
+    def test_asset_subpath_encoding_reject_and_query_rewrite(self):
+        self._ocr_server()
+        asset_oid = self._insert_object(
+            server_id="srv-70", kind="asset", local_id="file-3",
+            local_path="/asset?object_id=file-3", owner="user:1")
+        h = self._session_headers()
+        before = len(self.opener.requests)
+        for bad_path in ("%252e%252e%252fsecret", "%2e%2e%2fsecret",
+                         "a%5cb.png", "..%2Fsecret", "%252f"):
+            r = self.client.get(
+                f"/ocr/mineru/asset?object_id={asset_oid}&path={bad_path}",
+                headers=h)
+            self.assertEqual(r.status_code, 400, (bad_path, r.text))
+        self.assertEqual(len(self.opener.requests), before)
+        # 合法相对子路径：校验后重写规范 query（小写 %2f / 字面 / 统一编码）
+        r = self.client.get(
+            f"/ocr/mineru/asset?object_id={asset_oid}&path=a%2fb.png",
+            headers=h)
+        self.assertEqual(r.status_code, 200, r.text)
+        url = self.opener.requests[-1].full_url
+        self.assertIn("path=a%2Fb.png", url)
+
+    def test_streaming_json_duplicate_key_detected(self):
+        self._ocr_server()
+        h = self._session_headers()
+        big = 'B' * (1100 * 1024)
+        body = ('{"x":1,"x":2,"pad":"' + big + '","object_id":"x"}').encode()
+        before = len(self.opener.requests)
+        r = self.client.post(
+            "/ocr/mineru/file_parse", content=body,
+            headers={**h, "Content-Type": "application/json"})
+        self.assertEqual(r.status_code, 400, r.text)
+        self.assertEqual(len(self.opener.requests), before)
 
 
 if __name__ == "__main__":

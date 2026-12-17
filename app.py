@@ -18,6 +18,7 @@ import base64
 import asyncio
 import anyio
 import collections
+import concurrent.futures
 import copy
 import contextlib
 import functools
@@ -2643,6 +2644,16 @@ class _ForwardStreamReader:
             if not self._fill():
                 raise _ForwardBodyScanError("unexpected_eof")
 
+    def read_rest(self, limit=4096):
+        out = bytearray(self._buf)
+        self._buf.clear()
+        while self._fill():
+            out.extend(self._buf)
+            self._buf.clear()
+            if len(out) > limit:
+                raise _ForwardBodyScanError("multipart_epilogue")
+        return bytes(out)
+
 
 def _forward_new_occ():
     return {f: [] for f in _FORWARD_BODY_FIELDS}
@@ -2727,6 +2738,7 @@ def _forward_json_scan_stream(spool, stop, max_bytes):
         if b == 125:
             cur.get()
             return
+        seen_keys = set()
         while True:
             if b != 34:
                 raise _ForwardBodyScanError("malformed_json")
@@ -2734,6 +2746,11 @@ def _forward_json_scan_stream(spool, stop, max_bytes):
             key, ok = cur.read_string(max_collect=512)
             if not ok or not isinstance(key, str):
                 raise _ForwardBodyScanError("malformed_json")
+            if key in seen_keys:
+                raise _ForwardBodyScanError("duplicate_json_key")
+            seen_keys.add(key)
+            if len(seen_keys) > 10000:
+                raise _ForwardBodyScanError("json_too_many_keys")
             b = cur.skip_ws()
             if b != 58:
                 raise _ForwardBodyScanError("malformed_json")
@@ -2796,17 +2813,146 @@ def _forward_json_scan_stream(spool, stop, max_bytes):
             "invalid": invalid, "root_object": root_object}
 
 
-def _forward_multipart_scan(spool, ct, stop, max_bytes):
-    m = re.search(r'boundary\s*=\s*"([^"]+)"', ct, re.I)
-    if m is None:
-        m = re.search(r"boundary\s*=\s*([^;\s]+)", ct, re.I)
-    if m is None:
+def _forward_strict_ct_params(ct):
+    """严格解析 Content-Type（multipart/form-data）参数；重复/非规范 400 失败关闭。"""
+    text = str(ct or "")
+    if any(ord(c) < 32 or ord(c) == 127 for c in text):
         raise _ForwardBodyScanError("multipart_boundary")
-    boundary = m.group(1).strip()
-    if not boundary or len(boundary) > 200:
+    parts = []
+    cur = []
+    quoted = False
+    for ch in text:
+        if ch == '"':
+            quoted = not quoted
+            cur.append(ch)
+        elif ch == ";" and not quoted:
+            parts.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(ch)
+    if quoted:
         raise _ForwardBodyScanError("multipart_boundary")
+    parts.append("".join(cur).strip())
+    if not parts or parts[0].lower() != "multipart/form-data":
+        raise _ForwardBodyScanError("multipart_boundary")
+    params = {}
+    token_re = re.compile(r"^[A-Za-z0-9!#$%&'*+.^_`|~-]+$")
+    for raw in parts[1:]:
+        if not raw or "=" not in raw:
+            raise _ForwardBodyScanError("multipart_boundary")
+        k, v = raw.split("=", 1)
+        k = k.strip()
+        v = v.strip()
+        if not token_re.fullmatch(k):
+            raise _ForwardBodyScanError("multipart_boundary")
+        lk = k.lower()
+        if lk in params:
+            raise _ForwardBodyScanError("multipart_boundary")
+        if len(v) >= 2 and v.startswith('"') and v.endswith('"'):
+            inner = v[1:-1]
+            if '"' in inner or "\\" in inner:
+                raise _ForwardBodyScanError("multipart_boundary")
+            v = inner
+        elif v.startswith('"') or v.endswith('"') or any(
+                c in v for c in ' \t"\\'):
+            raise _ForwardBodyScanError("multipart_boundary")
+        if not v:
+            raise _ForwardBodyScanError("multipart_boundary")
+        params[lk] = v
+    boundary = params.get("boundary")
+    if not boundary or not re.fullmatch(
+            r"[0-9A-Za-z'()+_,\-./:=?]{1,70}", boundary):
+        raise _ForwardBodyScanError("multipart_boundary")
+    return boundary
+
+
+def _forward_parse_part_headers(headers):
+    """严格解析 multipart part 头，拒绝折叠/重复/非规范参数/RFC5987 name*。"""
     try:
-        boundary_b = boundary.encode("latin-1")
+        text = headers.decode("ascii")
+    except Exception:
+        raise _ForwardBodyScanError("multipart_header")
+    if not text:
+        raise _ForwardBodyScanError("multipart_header")
+    lines = text.split("\r\n")
+    seen = set()
+    cd_value = None
+    token_re = re.compile(r"^[A-Za-z0-9!#$%&'*+.^_`|~-]+$")
+    for line in lines:
+        if not line or line[0] in (" ", "\t"):
+            raise _ForwardBodyScanError("multipart_header")
+        if any(ord(c) < 32 or ord(c) == 127 for c in line):
+            raise _ForwardBodyScanError("multipart_header")
+        if ":" not in line:
+            raise _ForwardBodyScanError("multipart_header")
+        name, val = line.split(":", 1)
+        if not token_re.fullmatch(name):
+            raise _ForwardBodyScanError("multipart_header")
+        lname = name.lower()
+        if lname in seen:
+            raise _ForwardBodyScanError("multipart_header")
+        seen.add(lname)
+        if lname == "content-disposition":
+            cd_value = val.strip()
+    if cd_value is None:
+        raise _ForwardBodyScanError("multipart_header")
+    # 拆分 disposition 与参数（严格引号、拒绝转义/非规范）
+    parts = []
+    cur = []
+    quoted = False
+    for ch in cd_value:
+        if ch == '"':
+            quoted = not quoted
+            cur.append(ch)
+        elif ch == ";" and not quoted:
+            parts.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(ch)
+    if quoted:
+        raise _ForwardBodyScanError("multipart_header")
+    parts.append("".join(cur).strip())
+    if not parts or parts[0].strip().lower() != "form-data":
+        raise _ForwardBodyScanError("multipart_header")
+    name_val = None
+    for raw in parts[1:]:
+        if not raw or "=" not in raw:
+            raise _ForwardBodyScanError("multipart_header")
+        k, v = raw.split("=", 1)
+        k = k.strip()
+        v = v.strip()
+        if not token_re.fullmatch(k):
+            raise _ForwardBodyScanError("multipart_header")
+        lk = k.lower()
+        if lk.endswith("*"):
+            # RFC5987 name*/filename* 与下游解析可能存在差分：fail-closed
+            raise _ForwardBodyScanError("multipart_header")
+        if lk == "name":
+            if name_val is not None:
+                raise _ForwardBodyScanError("multipart_header")
+            if len(v) >= 2 and v.startswith('"') and v.endswith('"'):
+                inner = v[1:-1]
+                if '"' in inner or "\\" in inner:
+                    raise _ForwardBodyScanError("multipart_header")
+                v = inner
+            elif v.startswith('"') or v.endswith('"') or (
+                    any(c in v for c in ' \t"\\')):
+                raise _ForwardBodyScanError("multipart_header")
+            if not v or any(ord(c) < 32 or ord(c) == 127 for c in v):
+                raise _ForwardBodyScanError("multipart_header")
+            name_val = v
+        elif lk not in ("filename",):
+            # 其它非标准参数（含重复 name 检测依赖 name_val；filename 允许）
+            raise _ForwardBodyScanError("multipart_header")
+    if name_val is None:
+        raise _ForwardBodyScanError("multipart_header")
+    return name_val
+
+
+def _forward_multipart_scan(spool, ct, stop, max_bytes):
+    boundary = _forward_strict_ct_params(ct)
+    try:
+        boundary_b = boundary.encode("ascii")
     except Exception:
         raise _ForwardBodyScanError("multipart_boundary")
     delim = b"--" + boundary_b
@@ -2821,23 +2967,14 @@ def _forward_multipart_scan(spool, ct, stop, max_bytes):
     while True:
         tail = reader.read_exact(2)
         if tail == b"--":
+            epilogue = reader.read_rest(limit=4096)
+            if epilogue not in (b"", b"\r\n"):
+                raise _ForwardBodyScanError("multipart_epilogue")
             break
         if tail != b"\r\n":
             raise _ForwardBodyScanError("multipart_boundary")
         headers = reader.read_until(b"\r\n\r\n", limit=8192)
-        try:
-            text = headers.decode("utf-8")
-        except Exception:
-            raise _ForwardBodyScanError("multipart_header")
-        name = None
-        for line in text.split("\r\n"):
-            if line.lower().startswith("content-disposition:"):
-                mm = re.search(r'(?i)(?:^|;)\s*name\s*=\s*"([^"]*)"', line)
-                if mm is None:
-                    mm = re.search(r"(?i)(?:^|;)\s*name\s*=\s*([^;\s]+)",
-                                   line)
-                if mm is not None:
-                    name = mm.group(1).strip()
+        name = _forward_parse_part_headers(headers)
         if name in _FORWARD_BODY_FIELDS:
             if name in _FORWARD_LOCATOR_FIELDS or name == "model":
                 val_b = reader.read_until(sep, limit=4096)
@@ -3027,13 +3164,345 @@ def _forward_resolve_input_servers(fields, *, owner, is_admin):
     return inter
 
 
-# ---- 受管域模型解析与中心放置 ----
+# ---- 受管域模型解析、路由分类与中心放置 ----
 _VIDEO_MODEL_TO_CONFIG = {"tela": "h3v", "h3ray": "h3ray",
                           "h3v": "h3v", "raylight": "h3ray", "k6": "k6"}
+_TTS_MODEL_ALIASES = {
+    "tts-1": "qwen3-tts", "tts_1": "qwen3-tts",
+    "tts-1-hd": "qwen3-tts", "tts-1-hd-1106": "qwen3-tts",
+    "gpt-4o-mini-tts": "qwen3-tts",
+    "gpt-4o-mini-tts-2025-03-20": "qwen3-tts",
+    "openai-tts": "qwen3-tts",
+}
 _DOMAIN_DEFAULT_MODEL = {
     "IMG": "qwen", "VID": "h3v", "TTS": "qwen3-tts",
     "ASR": "qwen3-asr-1.7b", "OCR": "mineru", "PADDLEOCR": "vl",
 }
+# 只有节点侧真正实现 adopt 的提交/工作接口才进入中心放置并注入受信头。
+# key = (method, path) 精确匹配；其余入口分别走 state/data/direct/fail-closed。
+_FORWARD_PLACEMENT_ROUTES = {
+    ("POST", "/v1/images/generations"): "IMG",
+    ("POST", "/api/edit"): "IMG",
+    ("POST", "/v1/design/render"): "IMG",
+    ("POST", "/v1/design/clay2render"): "IMG",
+    ("POST", "/v1/design/sketch2render"): "IMG",
+    ("POST", "/v1/design/batch"): "IMG",
+    ("POST", "/v1/design/views"): "IMG",
+    ("POST", "/v1/design/outpaint"): "IMG",
+    ("POST", "/api/video/generations"): "VID",
+    ("POST", "/api/tts/speak"): "TTS",
+    ("POST", "/v1/audio/speech"): "TTS",
+    ("POST", "/api/tts/adapter_speak"): "TTS",
+    ("POST", "/api/tts/clone"): "TTS",
+    ("POST", "/api/tts/gw/api/speak"): "TTS",
+    ("POST", "/api/tts/gw/api/load"): "TTS",
+    ("POST", "/v1/audio/transcriptions"): "ASR",
+}
+# 节点只读/状态/管理入口：不创建/复用租约、不注入 placement 要求头；
+# 由中心确定性选一个已启用且 Agent 在线的同域节点转发（无候选快速 503）。
+_FORWARD_STATE_ROUTES = {
+    ("GET", "/api/edit/model"): "IMG",
+    ("GET", "/api/edit/ready"): "IMG",
+    ("GET", "/v1/design/presets"): "IMG",
+    ("GET", "/api/tts/status"): "TTS",
+    ("GET", "/api/tts/adapter/status"): "TTS",
+    ("GET", "/api/tts/voices"): "TTS",
+    ("GET", "/api/tts/groups"): "TTS",
+    ("GET", "/api/asr/models"): "ASR",
+}
+# 节点不支持中心 placement/adopt 的既有提交/控制入口：单活节点时直连该节点
+# （不注入 placement 头、不预分配租约）；多活节点归属不确定时显式 503。
+_FORWARD_DIRECT_SINGLE_ROUTES = {
+    ("POST", "/api/compare"): "IMG",
+    ("POST", "/v1/design/async"): "IMG",
+    ("POST", "/v1/design/preprocess"): "IMG",
+    ("POST", "/api/tts/batch"): "TTS",
+    ("POST", "/api/tts/voices/clone"): "TTS",
+    ("POST", "/api/tts/voices/design"): "TTS",
+    ("POST", "/api/tts/load"): "TTS",
+    ("POST", "/api/tts/unload"): "TTS",
+    ("POST", "/api/tts/preload"): "TTS",
+    ("POST", "/api/tts/adapter/load"): "TTS",
+    ("POST", "/api/tts/adapter/unload"): "TTS",
+    ("POST", "/api/tts/synth_group"): "TTS",
+    ("POST", "/api/tts/synth_job"): "TTS",
+    ("POST", "/api/tts/design_job"): "TTS",
+    ("POST", "/api/tts/clone_job"): "TTS",
+    ("POST", "/api/asr/preload"): "ASR",
+}
+# 带明确标识的数据/结果端点：按全局/旧本地对象注册表确定原节点 server_id；
+# 无对象时仅唯一活节点可兼容回源，多节点 fail-closed 不串数据。
+_FORWARD_DATA_ROUTES = (
+    (re.compile(r"^/api/video/jobs/(?P<id>[^/]+)(?P<sub>/content|/cancel)?$"),
+     {"methods": ("GET", "POST"), "domain": "VID",
+      "kinds": ("task", "video")}),
+    (re.compile(r"^/video/(?P<id>[^/]+)$"),
+     {"methods": ("GET",), "domain": "VID", "kinds": ("video",)}),
+    (re.compile(r"^/api/video/library/(?P<id>[^/]+)$"),
+     {"methods": ("DELETE",), "domain": "VID",
+      "kinds": ("video", "task")}),
+    (re.compile(r"^/api/tts/audio/(?P<id>[^/]+)$"),
+     {"methods": ("GET",), "domain": "TTS",
+      "kinds": ("audio", "wav", "voice", "file")}),
+    (re.compile(r"^/api/tts/clone_voices/(?P<id>[^/]+)(?P<sub>/audio)?$"),
+     {"methods": ("GET", "DELETE"), "domain": "TTS", "kinds": ("voice",)}),
+    (re.compile(r"^/api/tts/synth_job/(?P<id>[^/]+)$"),
+     {"methods": ("GET",), "domain": "TTS",
+      "kinds": ("job", "task", "audio")}),
+    (re.compile(r"^/api/tts/history/(?P<id>[^/]+)$"),
+     {"methods": ("DELETE",), "domain": "TTS",
+      "kinds": ("audio", "wav", "history")}),
+    (re.compile(r"^/v1/jobs/(?P<id>[^/]+)$"),
+     {"methods": ("GET",), "domain": "IMG", "kinds": ("job", "task")}),
+)
+_FORWARD_DATA_LIST_ROUTES = {
+    ("GET", "/api/video/library"): "VID",
+    ("GET", "/api/tts/history"): "TTS",
+    ("GET", "/api/tts/clone_voices"): "TTS",
+    ("GET", "/api/tts/voice_library"): "TTS",
+}
+_FORWARD_DATA_BATCH_ROUTES = {
+    ("POST", "/api/tts/history/batch-delete"):
+        {"domain": "TTS", "kinds": ("audio", "wav", "history")},
+    ("POST", "/api/video/library/batch-delete"):
+        {"domain": "VID", "kinds": ("video", "task")},
+    ("POST", "/api/tts/history/batch-download"):
+        {"domain": "TTS", "kinds": ("audio", "wav", "history"),
+         "download": True},
+}
+_FORWARD_DATA_CLEAR_ROUTES = {
+    ("POST", "/api/tts/history/clear"): "TTS",
+    ("POST", "/api/video/library/clear"): "VID",
+}
+
+
+def _forward_route_classify(method, path):
+    """非 OCR/PA 受管路径分类：placement/state/direct_single/data_origin/
+    data_list/data_batch/data_clear；未登记路径 fail-closed。"""
+    key = (str(method or "").upper(), str(path or ""))
+    if key in _FORWARD_PLACEMENT_ROUTES:
+        return {"mode": "placement", "domain": _FORWARD_PLACEMENT_ROUTES[key]}
+    if key in _FORWARD_STATE_ROUTES:
+        return {"mode": "state", "domain": _FORWARD_STATE_ROUTES[key]}
+    if key in _FORWARD_DIRECT_SINGLE_ROUTES:
+        return {"mode": "direct_single",
+                "domain": _FORWARD_DIRECT_SINGLE_ROUTES[key]}
+    if key in _FORWARD_DATA_LIST_ROUTES:
+        return {"mode": "data_list", "domain": _FORWARD_DATA_LIST_ROUTES[key]}
+    if key in _FORWARD_DATA_BATCH_ROUTES:
+        spec = dict(_FORWARD_DATA_BATCH_ROUTES[key])
+        spec["mode"] = "data_batch"
+        return spec
+    if key in _FORWARD_DATA_CLEAR_ROUTES:
+        return {"mode": "data_clear",
+                "domain": _FORWARD_DATA_CLEAR_ROUTES[key]}
+    if path.startswith("/api/tts/gw/"):
+        if key[0] == "GET":
+            return {"mode": "state", "domain": "TTS"}
+        return {"mode": "direct_single", "domain": "TTS"}
+    for rx, spec in _FORWARD_DATA_ROUTES:
+        if key[0] not in spec["methods"]:
+            continue
+        m = rx.match(path)
+        if m:
+            out = dict(spec)
+            out["mode"] = "data_origin"
+            out["params"] = {k: v for k, v in m.groupdict().items() if v}
+            return out
+    return None
+
+
+def _forward_domain_allowed_models(domain):
+    dom = str(domain or "").upper()
+    if dom in _CLUSTER_MODEL_DOMAINS:
+        return set(_CLUSTER_MODEL_DOMAINS[dom])
+    if dom in _CLUSTER_OCR_MODEL_DOMAINS:
+        return set(_CLUSTER_OCR_MODEL_DOMAINS[dom])
+    return set()
+
+
+def _forward_validate_domain_model(domain, model):
+    dom = str(domain or "").upper()
+    if not isinstance(model, str) or not model:
+        raise _ForwardRouteError(400, "未知模型", reason="unknown_model")
+    allowed = _forward_domain_allowed_models(dom)
+    if allowed and model not in allowed:
+        raise _ForwardRouteError(
+            400, f"未知模型 {model}", reason="unknown_model")
+    return model
+
+
+def _forward_live_domain_servers(domain, *, require_capability=False,
+                                 now=None):
+    """返回启用该域、Agent 在线且配置了 Agent 令牌的服务器列表（配置顺序）。"""
+    dom = str(domain or "").upper()
+    if now is None:
+        now = time.time()
+    out = []
+    for sid, server in _cluster_server_entries():
+        if not isinstance(server, dict):
+            continue
+        if server.get("enabled", True) is not True:
+            continue
+        if not _cluster_domain_cfg_enabled(server, dom):
+            continue
+        online, token_ok = _cluster_candidate_agent_ready(sid, server)
+        if not online or not token_ok:
+            continue
+        out.append((sid, server))
+    if require_capability:
+        capable = _forward_capable_model_servers(dom, now=now)
+        out = [(sid, s) for sid, s in out if sid in capable]
+    return out
+
+
+def _forward_capable_model_servers(domain, *, now=None):
+    """返回至少有一个可用模型组/新鲜完整双能力心跳/可放置形状的 server_id 集合。
+
+    忽略当前剩余容量（容量满仍可等待），但排除配置关闭、drain、Agent 离线、
+    心跳缺失/过期/available=false/缺能力、形状不符或同域 unknown 阻断。
+    """
+    dom = str(domain or "").upper()
+    if now is None:
+        now = time.time()
+    capable = set()
+    leases = _cluster_candidate_leases_snapshot()
+    for sid, server in _cluster_server_entries():
+        if not isinstance(server, dict):
+            continue
+        if server.get("enabled", True) is not True or server.get("drain", False) is not False:
+            continue
+        if not _cluster_domain_cfg_enabled(server, dom):
+            continue
+        online, token_ok = _cluster_candidate_agent_ready(sid, server)
+        if not online or not token_ok:
+            continue
+        sid_leases = [l for l in leases
+                      if l["server_id"] == sid and l["domain"] == dom]
+        if any(l["state"] in ("unknown", "draining", "expired")
+               for l in sid_leases):
+            continue
+        with _cluster_cv:
+            st = _cluster_status.get((sid, dom))
+            if not isinstance(st, dict):
+                continue
+            updated = st.get("updated")
+            raw_models = copy.deepcopy(st.get("models"))
+        if not isinstance(raw_models, list) or not raw_models:
+            continue
+        try:
+            eff_models = {row["model"]: row
+                          for row in placement.effective_models(server, dom)}
+        except Exception:
+            eff_models = {}
+        if not eff_models:
+            continue
+        for model in eff_models:
+            if eff_models[model].get("enabled") is not True:
+                continue
+            try:
+                mgroups = placement.group_candidates(server, dom, model, None)
+            except Exception:
+                mgroups = []
+            by_gid = {g["group_id"]: g for g in mgroups
+                      if isinstance(g, dict) and isinstance(g.get("group_id"), str)}
+            if not by_gid:
+                continue
+            for entry in raw_models:
+                hb = placement.selectable_model_heartbeat(entry, updated, now)
+                if hb is None or hb["model"] != model:
+                    continue
+                group = by_gid.get(hb["group_id"])
+                if group is None:
+                    continue
+                try:
+                    group_gpus = {int(g) for g in (group.get("gpus") or [])}
+                    group_workers = int(group.get("workers") or 0)
+                    group_capacity = int(group.get("capacity") or 0)
+                    group_mem = int(group.get("mem") or 0)
+                except (TypeError, ValueError):
+                    continue
+                if not group_gpus or group_workers <= 0 or group_capacity <= 0:
+                    continue
+                actual = set(hb["actual_gpus"])
+                if actual and actual != group_gpus:
+                    continue
+                if hb["loaded"] and actual != group_gpus:
+                    continue
+                ew = min(group_capacity, hb["workers"])
+                if ew <= 0:
+                    continue
+                active_leases = [l for l in sid_leases
+                                 if l["group_id"] == group["group_id"]
+                                 and l["state"] == "active"]
+                if len(active_leases) > 1:
+                    continue
+                if active_leases:
+                    al = active_leases[0]
+                    if (set(al["gpus"]) != group_gpus
+                            or int(al["workers"]) != group_workers
+                            or int(al["mem_budget_mb"]) != group_mem):
+                        continue
+                capable.add(sid)
+                break
+    return capable
+
+
+def _forward_capable_models(domain, input_servers=None, *, now=None):
+    """返回 (domain, input_servers 约束下) 有可用能力心跳的模型集合。"""
+    dom = str(domain or "").upper()
+    if now is None:
+        now = time.time()
+    allowed = placement.input_server_set(input_servers)
+    # 复用服务端能力检查，再按模型过滤
+    result = set()
+    sid_capable = _forward_capable_model_servers(dom, now=now)
+    if allowed is not None:
+        sid_capable = {sid for sid in sid_capable if sid in allowed}
+    if not sid_capable:
+        return result
+    for sid, server in _cluster_server_entries():
+        if sid not in sid_capable or not isinstance(server, dict):
+            continue
+        with _cluster_cv:
+            st = _cluster_status.get((sid, dom))
+            if not isinstance(st, dict):
+                continue
+            updated = st.get("updated")
+            raw_models = copy.deepcopy(st.get("models"))
+        if not isinstance(raw_models, list):
+            continue
+        try:
+            eff_models = {row["model"]: row
+                          for row in placement.effective_models(server, dom)}
+        except Exception:
+            eff_models = {}
+        for entry in raw_models:
+            hb = placement.selectable_model_heartbeat(entry, updated, now)
+            if hb is None or hb["model"] not in eff_models:
+                continue
+            if eff_models[hb["model"]].get("enabled") is not True:
+                continue
+            try:
+                mgroups = placement.group_candidates(
+                    server, dom, hb["model"], None)
+            except Exception:
+                mgroups = []
+            by_gid = {g["group_id"]: g for g in mgroups
+                      if isinstance(g, dict)}
+            group = by_gid.get(hb["group_id"])
+            if group is None:
+                continue
+            group_gpus = {int(g) for g in (group.get("gpus") or [])}
+            actual = set(hb["actual_gpus"])
+            if actual and actual != group_gpus:
+                continue
+            if hb["loaded"] and actual != group_gpus:
+                continue
+            if int(group.get("workers") or 0) <= 0 or int(group.get("capacity") or 0) <= 0:
+                continue
+            result.add(hb["model"])
+    return result
 
 
 def _forward_domain_request_meta(domain, path, method, request, body_scan):
@@ -3064,11 +3533,6 @@ def _forward_domain_request_meta(domain, path, method, request, body_scan):
                 return None, None
             key = "qwen" if not low else MODEL_ALIASES.get(low, raw_model)
             return key, None
-        if path == "/api/compare":
-            if raw_model:
-                low = raw_model.lower()
-                return MODEL_ALIASES.get(low, raw_model), None
-            return None, None
         if raw_model:
             low = raw_model.lower()
             return MODEL_ALIASES.get(low, raw_model), None
@@ -3080,7 +3544,18 @@ def _forward_domain_request_meta(domain, path, method, request, body_scan):
             return "h3v", None
         return None, None
     if dom == "TTS":
-        return (raw_model or "qwen3-tts"), None
+        low = raw_model.lower()
+        if low:
+            mapped = _TTS_MODEL_ALIASES.get(low, raw_model)
+            if path == "/v1/audio/speech":
+                # OpenAI TTS 端点节点侧固定 qwen3-tts（忽略 model 字段）；
+                # 常见别名归一，未知模型立即 400。
+                if low in _TTS_MODEL_ALIASES or mapped in TTS_CFG_MODELS:
+                    return "qwen3-tts", None
+                raise _ForwardRouteError(
+                    400, f"未知模型 {raw_model}", reason="unknown_model")
+            return mapped, None
+        return "qwen3-tts", None
     if dom == "ASR":
         if raw_model:
             return raw_model, None
@@ -3180,11 +3655,18 @@ async def _forward_place_for_route(domain, model, owner, input_servers,
         raise _ForwardRouteError(401, "需要登录或 API Key", reason="owner")
     rid = request_id or _forward_make_request_ids(owner)[0]
     aid = attempt_id or _forward_make_request_ids(owner)[1]
-    chosen = model
-    if not chosen:
-        chosen = _forward_pick_model(dom, input_servers)
-    if not chosen:
-        raise _ForwardRouteError(400, "未知模型", reason="model")
+    capable = _forward_capable_models(dom, input_servers)
+    if model:
+        _forward_validate_domain_model(dom, model)
+        chosen = model
+    else:
+        chosen = _DOMAIN_DEFAULT_MODEL.get(dom, "")
+        if chosen not in capable and capable:
+            chosen = sorted(capable)[0]
+    if not chosen or chosen not in capable:
+        raise _ForwardRouteError(
+            503, f"域 {dom} 无可用放置候选（模型/心跳/能力未就绪）",
+            reason="no_candidate")
     try:
         return await _cluster_place(
             dom, chosen, owner, request_id=rid, attempt_id=aid,
@@ -3211,49 +3693,592 @@ def _forward_target_base(server_id, target_port):
     return f"http://{host}:{port}/agent/proxy/{int(target_port)}", tok
 
 
+def _forward_base_for_placement(placement, target_port):
+    """解析已选 placement 的目标地址；失败时撤销未发送 placement/新组（I2）。"""
+    sid = str((placement or {}).get("server_id") or "")
+    try:
+        return _forward_target_base(sid, target_port)
+    except BaseException:
+        pid = str((placement or {}).get("placement_id") or "")
+        if pid:
+            try:
+                _get_placement_manager().abort_placement(pid, sent=False)
+            except Exception:
+                logger.warning("placement base 失败后撤销失败", exc_info=True)
+        raise
+
+
+def _forward_direct_plan(server_id, target_port, url_path, query, *,
+                         domain="", model=""):
+    base, token = _forward_target_base(server_id, target_port)
+    return {
+        "mode": "forward", "domain": domain, "model": model,
+        "target_port": int(target_port), "url_prefix": base,
+        "token": token, "server_id": server_id,
+        "url_path": url_path, "query": query,
+        "placement": None,
+    }
+
+
+def _forward_state_server(domain, *, require_capability=False):
+    nodes = _forward_live_domain_servers(
+        domain, require_capability=require_capability)
+    if not nodes:
+        raise _ForwardRouteError(
+            503, f"域 {domain} 无可用节点/能力心跳",
+            reason="no_candidate")
+    return nodes[0][0]
+
+
+def _forward_single_domain_server(domain):
+    nodes = _forward_live_domain_servers(domain)
+    if not nodes:
+        raise _ForwardRouteError(
+            503, f"域 {domain} 无可用节点", reason="no_candidate")
+    if len(nodes) > 1:
+        raise _ForwardRouteError(
+            503, "该接口尚未支持多节点中心调度",
+            reason="multi_node_endpoint_unsupported")
+    return nodes[0][0]
+
+
+def _forward_data_object_lookup(ident, *, domain, kinds, owner, is_admin):
+    """返回对象或 None（仅旧本地标识未命中返回 None，可走单节点兼容）。"""
+    if not isinstance(ident, str) or not ident:
+        return None
+    if ident.startswith("obj_"):
+        return _forward_ocr_lookup_global(
+            ident, domain=domain, kinds=kinds, owner=owner,
+            is_admin=is_admin)
+    try:
+        return _forward_ocr_lookup_legacy(
+            ident, domain=domain, kinds=kinds, owner=owner,
+            is_admin=is_admin)
+    except _ForwardRouteError as exc:
+        if exc.status_code == 404:
+            return None
+        raise
+
+
+def _forward_data_origin_for_ident(ident, *, domain, kinds, owner, is_admin):
+    obj = _forward_data_object_lookup(
+        ident, domain=domain, kinds=kinds, owner=owner, is_admin=is_admin)
+    if obj is not None:
+        sid = str(obj.get("server_id") or "")
+        local_id = str(obj.get("local_id") or "")
+        if not sid or not local_id:
+            raise _ForwardRouteError(
+                404, "对象归属无效", reason="data_origin")
+        return sid, local_id, obj
+    if ident.startswith("obj_"):
+        raise _ForwardRouteError(404, "对象不存在", reason="data_origin")
+    nodes = _forward_live_domain_servers(domain)
+    if len(nodes) == 1:
+        return nodes[0][0], ident, None
+    if not nodes:
+        raise _ForwardRouteError(
+            503, f"域 {domain} 无可用节点", reason="no_candidate")
+    raise _ForwardRouteError(
+        503, "数据归属未知：多节点下旧本地标识无对象注册，拒绝跨节点猜测",
+        reason="data_origin_unknown")
+
+
+def _forward_data_node_id(obj, url_path):
+    """对象 local_id 转为节点 API 路径/请求体使用的本地标识。"""
+    local_id = str(obj.get("local_id") or "")
+    if (url_path.startswith("/api/video/jobs/")
+            or url_path.startswith("/api/video/library/")):
+        if str(obj.get("kind") or "") == "video":
+            nm = local_id
+            if nm.startswith("vid_") and nm.endswith(".mp4"):
+                return nm[4:-4]
+            if nm.endswith(".mp4"):
+                return nm[:-4]
+            return nm
+    return local_id
+
+
+def _forward_rewrite_path_param(raw_path, old_value, local_id):
+    if old_value == local_id:
+        return raw_path
+    new_enc = quote(local_id, safe="")
+    if old_value not in raw_path:
+        # 若请求路径使用百分号编码形式，先解一层再判断并整体拒绝
+        try:
+            dec = unquote(raw_path)
+        except Exception:
+            dec = raw_path
+        if old_value not in dec:
+            return raw_path
+        raise _ForwardRouteError(
+            400, "对象定位编码不一致", reason="object_encoding")
+    return raw_path.replace(old_value, new_enc)
+
+
+def _forward_rewrite_query_param(raw_query, key, new_value):
+    if not raw_query:
+        return raw_query
+    parts = raw_query.split("&")
+    out = []
+    for part in parts:
+        k_raw, sep, _v = part.partition("=")
+        try:
+            k_dec = unquote_plus(k_raw)
+        except Exception:
+            k_dec = k_raw
+        if k_dec == key:
+            out.append(quote(key, safe="") + "=" +
+                       quote(str(new_value), safe=""))
+        else:
+            out.append(part)
+    return "&".join(out)
+
+
+def _forward_direct_http_sync(request, server_id, method, url_path, query,
+                              body, timeout=4.0):
+    """中心 → Agent → 节点域 API 的直接只读/聚合调用（不携带 placement 头）。"""
+    base, token = _forward_target_base(server_id, 5569)
+    url = base + url_path
+    if query:
+        url += "?" + query
+    sess_user = {}
+    try:
+        sess_user = dict(request.session.get("user") or {})
+    except Exception:
+        sess_user = {}
+    base_headers = {}
+    for k, v in request.headers.items():
+        lk = k.lower()
+        if lk in _FORWARD_REQUEST_DROP or lk.startswith(
+                _FORWARD_TRUSTED_HEADER_PREFIX):
+            continue
+        if lk in ("authorization", "x-api-key", "content-type", "accept"):
+            base_headers[k] = v
+    if body is not None:
+        base_headers.setdefault("Content-Type", "application/json")
+    headers = _forward_signed_headers(base_headers, sess_user, token)
+    if body is not None:
+        headers["Content-Length"] = str(len(body))
+    req = urllib.request.Request(
+        url, data=body, headers=headers, method=method)
+    try:
+        resp = _AGENT_OPENER.open(req, timeout=timeout)
+    except urllib.error.HTTPError as e:
+        try:
+            b = e.read(1024 * 1024)
+        except Exception:
+            b = b""
+        return e.code, list(e.headers.items()) if e.headers else [], b
+    try:
+        status = int(getattr(resp, "status", 200) or 200)
+        hdrs = list(resp.headers.items()) if resp.headers else []
+        chunks = []
+        total = 0
+        while True:
+            chunk = resp.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > 8 * 1024 * 1024:
+                raise HTTPException(502, "节点响应过大")
+            chunks.append(chunk)
+        return status, hdrs, b"".join(chunks)
+    finally:
+        try:
+            resp.close()
+        except Exception:
+            pass
+
+
+async def _forward_fanout_http(request, domain, url_path, *, method="GET",
+                               body=None, timeout=4.0):
+    nodes = _forward_live_domain_servers(domain)
+    if not nodes:
+        raise _ForwardRouteError(
+            503, f"域 {domain} 无可用节点", reason="no_candidate")
+    query = _forward_raw_query(request)
+    async def one(sid):
+        try:
+            return sid, await run_in_threadpool(
+                _forward_direct_http_sync, request, sid, method, url_path,
+                query, body, timeout)
+        except Exception as exc:
+            return sid, (502, [], str(exc).encode("utf-8", "ignore"))
+    results = await asyncio.gather(*(one(sid) for sid, _ in nodes))
+    return results
+
+
+def _forward_json_response_private(payload, status_code=200):
+    resp = JSONResponse(payload, status_code=status_code)
+    resp.headers["Cache-Control"] = "private, no-store"
+    return resp
+
+
+async def _forward_build_data_origin_plan(request, path, cl, owner, is_admin):
+    params = cl.get("params") or {}
+    ident = str(params.get("id") or "")
+    domain = cl["domain"]
+    kinds = tuple(cl.get("kinds") or ())
+    sid, local_id, obj = _forward_data_origin_for_ident(
+        ident, domain=domain, kinds=kinds, owner=owner, is_admin=is_admin)
+    if obj is not None:
+        local_id = _forward_data_node_id(obj, path)
+    raw_path = _forward_raw_path(request, path)
+    if obj is not None:
+        raw_path = _forward_rewrite_path_param(raw_path, ident, local_id)
+    return _forward_direct_plan(
+        sid, 5569, raw_path, _forward_raw_query(request),
+        domain=domain)
+
+
+async def _forward_build_data_list_response(request, path, cl, owner, is_admin):
+    domain = cl["domain"]
+    if path == "/api/video/library":
+        results = await _forward_fanout_http(
+            request, "VID", "/api/video/library", method="GET")
+        videos = []
+        ok_nodes = 0
+        for sid, (status, _hdrs, body) in results:
+            if status != 200:
+                continue
+            try:
+                d = json.loads(body.decode("utf-8") or "{}")
+            except Exception:
+                continue
+            ok_nodes += 1
+            for item in (d.get("videos") or []):
+                if isinstance(item, dict):
+                    item = dict(item)
+                    item["server_id"] = sid
+                    videos.append(item)
+        if ok_nodes == 0:
+            return _forward_json_response_private(
+                {"error": "原视频节点不可用", "reason": "origin_unreachable"},
+                502)
+        videos.sort(key=lambda x: x.get("created") or 0, reverse=True)
+        try:
+            limit = max(1, min(200, int(request.query_params.get("limit") or 100)))
+        except Exception:
+            limit = 100
+        return _forward_json_response_private(
+            {"ok": True, "videos": videos[:limit]})
+    if path == "/api/tts/clone_voices":
+        results = await _forward_fanout_http(
+            request, "TTS", "/api/tts/clone_voices", method="GET")
+        voices = []
+        seen = set()
+        ok_nodes = 0
+        for sid, (status, _hdrs, body) in results:
+            if status != 200:
+                continue
+            try:
+                d = json.loads(body.decode("utf-8") or "{}")
+            except Exception:
+                continue
+            ok_nodes += 1
+            for item in (d.get("voices") or []):
+                if not isinstance(item, dict):
+                    continue
+                item = dict(item)
+                item["server_id"] = sid
+                vid = str(item.get("id") or "")
+                if vid and vid in seen:
+                    continue
+                seen.add(vid)
+                voices.append(item)
+        if ok_nodes == 0:
+            return _forward_json_response_private(
+                {"error": "原 TTS 节点不可用", "reason": "origin_unreachable"},
+                502)
+        voices.sort(key=lambda x: x.get("created") or 0, reverse=True)
+        return _forward_json_response_private(
+            {"voices": voices}, 200)
+    if path == "/api/tts/voice_library":
+        results = await _forward_fanout_http(
+            request, "TTS", "/api/tts/voice_library", method="GET")
+        voices = []
+        seen = set()
+        models_out = []
+        ok_nodes = 0
+        for sid, (status, _hdrs, body) in results:
+            if status != 200:
+                continue
+            try:
+                d = json.loads(body.decode("utf-8") or "{}")
+            except Exception:
+                continue
+            ok_nodes += 1
+            if not models_out and isinstance(d.get("models"), list):
+                models_out = d.get("models")
+            for item in (d.get("voices") or []):
+                if not isinstance(item, dict):
+                    continue
+                key = str(item.get("key") or item.get("voice_id") or "")
+                if key and key in seen:
+                    continue
+                seen.add(key)
+                item = dict(item)
+                item["server_id"] = sid
+                voices.append(item)
+        if ok_nodes == 0:
+            return _forward_json_response_private(
+                {"error": "原 TTS 节点不可用", "reason": "origin_unreachable"},
+                502)
+        return _forward_json_response_private(
+            {"models": models_out, "voices": voices}, 200)
+    # TTS 历史：中心共享对象元数据 owner 过滤（旧数据未注册时多节点 fail-closed）
+    if path == "/api/tts/history":
+        limit = max(1, min(50, int(request.query_params.get("limit") or 10)))
+        offset = max(0, int(request.query_params.get("offset") or 0))
+        kinds = ("audio", "wav", "history")
+        try:
+            total_any = _cluster_objects_call(
+                lambda conn: conn.execute(
+                    "SELECT COUNT(*) FROM cluster_objects WHERE "
+                    "domain='TTS' AND kind IN ('audio','wav','history')"
+                ).fetchone()[0], write=False)
+        except Exception:
+            total_any = 0
+        live = _forward_live_domain_servers("TTS")
+        if not total_any and len(live) == 1:
+            # 单节点旧数据兼容：直接回源该节点（不预分配租约）
+            sid = live[0][0]
+            status, hdrs, body = await run_in_threadpool(
+                _forward_direct_http_sync, request, sid, "GET",
+                "/api/tts/history", _forward_raw_query(request), None, 4.0)
+            ctype = next((v for k, v in hdrs if k.lower() == "content-type"),
+                         "application/json")
+            resp = Response(content=body, status_code=status,
+                            media_type=ctype)
+            resp.headers["Cache-Control"] = "private, no-store"
+            return resp
+        if not total_any:
+            raise _ForwardRouteError(
+                503, "TTS 历史旧数据归属未知，拒绝跨节点猜测",
+                reason="data_origin_unknown")
+
+        def _list_conn(conn):
+            where = ["domain='TTS'", "kind IN ('audio','wav','history')"]
+            params = []
+            if not is_admin:
+                where.append("owner=?")
+                params.append(owner)
+            wsql = " WHERE " + " AND ".join(where)
+            total = conn.execute(
+                "SELECT COUNT(*) FROM cluster_objects" + wsql,
+                tuple(params)).fetchone()[0]
+            rows = conn.execute(
+                "SELECT object_id,server_id,kind,local_id,local_path,owner,"
+                "status,created_at FROM cluster_objects" + wsql +
+                " ORDER BY created_at DESC, object_id DESC LIMIT ? OFFSET ?",
+                tuple(params) + (limit, offset)).fetchall()
+            return int(total or 0), rows
+
+        total, rows = _cluster_objects_call(_list_conn, write=False)
+        out = []
+        for r in rows:
+            out.append({
+                "id": r[0], "object_id": r[0], "server_id": r[1],
+                "local_id": r[3], "file": r[3], "owner": r[5],
+                "status": r[6], "created": r[7],
+                "variant": None, "text": "", "language": None,
+                "speaker": None, "instruct": None, "duration": None,
+                "elapsed": None, "size": None, "model": None,
+                "grp": None, "voice": None,
+            })
+        return _forward_json_response_private(
+            {"rows": out, "total": total, "limit": limit, "offset": offset})
+    raise _ForwardRouteError(404, "not found", reason="unknown_route")
+
+
+async def _forward_read_small_json_body(spool, limit=1024 * 1024):
+    if spool is None or getattr(spool, "size", 0) > limit:
+        raise _ForwardRouteError(400, "请求体过大或非法")
+    raw = spool.read_all() if getattr(spool, "size", 0) > 0 else b"{}"
+    try:
+        d = json.loads(raw.decode("utf-8") or "{}")
+    except Exception:
+        raise _ForwardRouteError(400, "请求体不是合法 JSON")
+    if not isinstance(d, dict):
+        raise _ForwardRouteError(400, "请求体必须是 JSON 对象")
+    return d
+
+
+async def _forward_build_data_batch_response(request, path, cl, spool,
+                                             owner, is_admin):
+    domain = cl["domain"]
+    kinds = tuple(cl.get("kinds") or ())
+    payload = await _forward_read_small_json_body(spool)
+    ids = payload.get("ids")
+    if not isinstance(ids, list):
+        raise _ForwardRouteError(400, "ids 必须是数组")
+    ids = [str(x) for x in ids if isinstance(x, (str, int))]
+    if len(ids) > 200:
+        raise _ForwardRouteError(400, "一次最多 200 条")
+    if not ids:
+        return _forward_json_response_private({"ok": True, "deleted": 0})
+    groups = {}
+    unknown = []
+    for raw_id in ids:
+        try:
+            sid, local_id, obj = _forward_data_origin_for_ident(
+                raw_id, domain=domain, kinds=kinds, owner=owner,
+                is_admin=is_admin)
+        except _ForwardRouteError as exc:
+            if exc.reason == "data_origin_unknown":
+                unknown.append(raw_id)
+                continue
+            raise
+        if obj is not None:
+            local_id = _forward_data_node_id(obj, path)
+        groups.setdefault(sid, []).append(local_id)
+    if unknown:
+        raise _ForwardRouteError(
+            503, "部分待删除对象归属未知，拒绝跨节点猜测",
+            reason="data_origin_unknown")
+    if cl.get("download"):
+        if len(groups) != 1:
+            raise _ForwardRouteError(
+                503, "多节点批量下载暂不支持中心聚合",
+                reason="multi_node_batch_download_unsupported")
+        sid, local_ids = next(iter(groups.items()))
+        new_payload = dict(payload)
+        new_payload["ids"] = local_ids
+        body = json.dumps(new_payload, ensure_ascii=False).encode("utf-8")
+        return {
+            "mode": "forward_direct_override",
+            "url_prefix": _forward_target_base(sid, 5569)[0],
+            "token": _forward_target_base(sid, 5569)[1],
+            "server_id": sid, "url_path": _forward_raw_path(request, path),
+            "query": _forward_raw_query(request),
+            "body_override": body, "placement": None,
+        }
+    total_deleted = 0
+    ok_nodes = 0
+    last_status = 502
+    last_body = b"{}"
+    for sid, local_ids in groups.items():
+        new_payload = dict(payload)
+        new_payload["ids"] = local_ids
+        body = json.dumps(new_payload, ensure_ascii=False).encode("utf-8")
+        status, _hdrs, resp_body = await run_in_threadpool(
+            _forward_direct_http_sync, request, sid, "POST", path,
+            _forward_raw_query(request), body, 5.0)
+        last_status, last_body = status, resp_body
+        if status == 200:
+            ok_nodes += 1
+            try:
+                d = json.loads(resp_body.decode("utf-8") or "{}")
+                total_deleted += int(d.get("deleted") or 0)
+            except Exception:
+                pass
+    if ok_nodes == 0:
+        try:
+            return _forward_json_response_private(
+                json.loads(last_body.decode("utf-8") or "{}"), last_status)
+        except Exception:
+            return _forward_json_response_private(
+                {"error": "原节点删除失败"}, 502)
+    return _forward_json_response_private(
+        {"ok": True, "deleted": total_deleted})
+
+
+async def _forward_build_data_clear_response(request, path, cl, spool,
+                                             owner, is_admin):
+    domain = cl["domain"]
+    body_raw = spool.read_all() if getattr(spool, "size", 0) > 0 else b""
+    if len(body_raw) > 1024 * 1024:
+        raise _ForwardRouteError(400, "请求体过大")
+    body = body_raw or b"{}"
+    results = await _forward_fanout_http(
+        request, domain, path, method="POST", body=body, timeout=5.0)
+    total = 0
+    ok_nodes = 0
+    last_status = 502
+    last_body = b"{}"
+    for sid, (status, _hdrs, resp_body) in results:
+        last_status, last_body = status, resp_body
+        if status == 200:
+            ok_nodes += 1
+            try:
+                d = json.loads(resp_body.decode("utf-8") or "{}")
+                total += int(d.get("deleted") or d.get("removed") or 0)
+            except Exception:
+                pass
+        elif status == 403:
+            try:
+                return _forward_json_response_private(
+                    json.loads(resp_body.decode("utf-8") or "{}"), 403)
+            except Exception:
+                return _forward_json_response_private(
+                    {"error": "需要管理员权限"}, 403)
+    if ok_nodes == 0:
+        try:
+            return _forward_json_response_private(
+                json.loads(last_body.decode("utf-8") or "{}"), last_status)
+        except Exception:
+            return _forward_json_response_private(
+                {"error": "原节点清空失败"}, 502)
+    return _forward_json_response_private({"ok": True, "deleted": total})
+
+
 def _forward_principal(request, state=None):
-    """统一转发身份 -> (owner, is_admin)；显式 API Key 优先于网页会话，
-    owner 口径与对象/历史权限完全一致。"""
+    """统一转发身份 -> (owner, is_admin)；显式 API Key 优先且无效不回退会话，
+    冲突凭据 400；owner/admin 口径与历史/对象权限完全一致。"""
     state = state if isinstance(state, dict) else {}
     try:
         admin_token = _admin_token_ok(request)
     except Exception:
         admin_token = False
-    candidates = []
+    query_key = ""
+    bearer_key = ""
+    x_key = ""
     if request is not None:
+        try:
+            qvals = request.query_params.getlist("apikey")
+        except Exception:
+            qvals = []
+        if len(qvals) > 1:
+            raise _ForwardRouteError(400, "参数重复: apikey", reason="auth")
+        query_key = str(qvals[0] or "").strip() if qvals else ""
         try:
             auth = request.headers.get("authorization", "")
         except Exception:
             auth = ""
         if auth.lower().startswith("bearer "):
-            candidates.append(auth[7:].strip())
+            bearer_key = auth[7:].strip()
         try:
-            qvals = request.query_params.getlist("apikey")
+            x_key = str(request.headers.get("x-api-key") or "").strip()
         except Exception:
-            qvals = []
-        if qvals:
-            candidates.append(str(qvals[0] or "").strip())
+            x_key = ""
+    if query_key and bearer_key and query_key != bearer_key:
+        raise _ForwardRouteError(400, "API 凭据冲突", reason="auth")
+    if x_key and (query_key or bearer_key) and x_key != (query_key or bearer_key):
+        raise _ForwardRouteError(400, "API 凭据冲突", reason="auth")
+    explicit = query_key or bearer_key or x_key
+    body_key = str(state.get("body_apikey") or "").strip()
+    if explicit:
         try:
-            xk = str(request.headers.get("x-api-key") or "").strip()
-        except Exception:
-            xk = ""
-        if xk:
-            candidates.append(xk)
-    bk = str(state.get("body_apikey") or "").strip()
-    if bk:
-        candidates.append(bk)
-    for key in candidates:
-        if not key:
-            continue
-        try:
-            ok, info = _key_valid(key)
+            ok, info = _key_valid(explicit)
         except Exception:
             ok, info = False, None
-        if ok and info and info.get("name") != "anonymous":
-            owner = "key:" + _hash_key(key)
-            admin = (bool(info.get("is_admin") or info.get("role") == "admin")
-                     or admin_token)
-            return owner, admin
+        if not ok or not info or info.get("name") == "anonymous":
+            return "", False
+        owner = "key:" + _hash_key(explicit)
+        admin = (bool(info.get("is_admin") or info.get("role") == "admin")
+                 or admin_token)
+        return owner, admin
+    if body_key:
+        try:
+            ok, info = _key_valid(body_key)
+        except Exception:
+            ok, info = False, None
+        if not ok or not info or info.get("name") == "anonymous":
+            return "", False
+        owner = "key:" + _hash_key(body_key)
+        admin = (bool(info.get("is_admin") or info.get("role") == "admin")
+                 or admin_token)
+        return owner, admin
     if request is not None:
         try:
             user = _request_user(request)
@@ -3294,62 +4319,126 @@ def _forward_select_placement_model_headers(placement):
 
 async def _forward_build_plan(request, path, method, spool, state, *,
                               request_id, attempt_id, exclude=None):
-    """为受管域解析 (domain, model, upstream path/query, input_servers) 并预分配 placement。"""
+    """按路由分类生成转发计划：仅受支持工作入口走中心放置；其余按
+    state/data/direct 分类处理（不预分配租约、不注入 placement 要求头）。"""
     dom = _path_domain(path)
     if not dom:
         raise _ForwardRouteError(503, "域目标不可用", reason="no_domain")
     owner, is_admin = _forward_principal(request, state)
-    upstream_raw_path = None
-    query_override = None
-    input_servers = None
-    model = None
-    target_port = 5569
+    if not owner and not is_admin:
+        raise _ForwardRouteError(401, "需要登录或 API Key", reason="auth")
+    method_u = str(method or request.method or "").upper()
+
     if dom in ("OCR", "PADDLEOCR"):
-        route = _ocr_route_match(method, path)
+        route = _ocr_route_match(method_u, path)
         if route is None:
             raise _ForwardRouteError(404, "not found", reason="unknown_ocr_route")
-        if not owner and not is_admin:
-            raise _ForwardRouteError(401, "需要登录或 API Key", reason="auth")
         if route["kind"] == "aggregate":
             resp = _forward_ocr_aggregate_response(
                 request, owner=owner, is_admin=is_admin)
             return {"mode": "response", "response": resp}
-        prepared = await _forward_ocr_prepare_request(
-            request, route, path, spool, owner=owner, is_admin=is_admin,
-            state=state)
-        if prepared.get("mode") == "response":
-            return prepared
-        upstream_raw_path = prepared["upstream_raw_path"]
-        query_override = prepared.get("query_override")
-        input_servers = prepared.get("input_servers")
-        model = route["model"]
-        target_port = route["target_port"]
-        domain = route["domain"]
-    else:
-        domain = dom
-        if not owner and not is_admin:
-            raise _ForwardRouteError(401, "需要登录或 API Key", reason="auth")
+        prefix = _OCR_NAMESPACE_PREFIX[dom]
+        upstream_decoded = path[len(prefix):] or "/"
+        upstream_raw = _forward_namespace_raw_path(
+            request, prefix, upstream_decoded)
+        target_port = int(route["target_port"])
+        if route["kind"] == "work":
+            prepared = await _forward_ocr_prepare_request(
+                request, route, path, spool, owner=owner,
+                is_admin=is_admin, state=state)
+            placement = await _forward_place_for_route(
+                dom, route["model"], owner, prepared.get("input_servers"),
+                request_id, attempt_id, exclude)
+            sid = str(placement.get("server_id") or "")
+            base, token = _forward_base_for_placement(placement, target_port)
+            return {
+                "mode": "forward", "domain": dom,
+                "model": placement.get("model"),
+                "target_port": target_port, "url_prefix": base,
+                "token": token, "server_id": sid,
+                "url_path": prepared["upstream_raw_path"],
+                "query": _forward_raw_query(request),
+                "placement": placement, "owner": owner,
+                "is_admin": is_admin,
+            }
+        if route.get("object_kind") == "none" or route["kind"] in (
+                "health", "static"):
+            sid = _forward_state_server(dom, require_capability=True)
+            return _forward_direct_plan(
+                sid, target_port, upstream_raw, _forward_raw_query(request),
+                domain=dom)
+        prepared = _forward_ocr_prepare_object(
+            request, route, path, spool, upstream_raw,
+            owner=owner, is_admin=is_admin)
+        obj = prepared.get("object") or {}
+        sid = str(obj.get("server_id") or "")
+        if not sid:
+            raise _ForwardRouteError(404, "对象不存在", reason="object_location")
+        base, token = _forward_target_base(sid, target_port)
+        return {
+            "mode": "forward", "domain": dom,
+            "model": route.get("model"),
+            "target_port": target_port, "url_prefix": base,
+            "token": token, "server_id": sid,
+            "url_path": prepared["upstream_raw_path"],
+            "query": prepared["query_override"],
+            "placement": None, "owner": owner, "is_admin": is_admin,
+        }
+
+    cl = _forward_route_classify(method_u, path)
+    if cl is None:
+        raise _ForwardRouteError(
+            503, "该接口尚未支持中心多机路由", reason="unsupported_route")
+    mode = cl.get("mode")
+    if mode == "placement":
         body_scan = await _forward_body_fields_async(request, spool, state)
-        model, input_servers = _forward_domain_request_meta(
-            dom, path, method, request, body_scan)
-    if not owner:
-        # 仅有管理员令牌等无普通 owner 时使用稳定系统 owner
-        owner = "token:admin"
-    placement = await _forward_place_for_route(
-        domain, model, owner, input_servers, request_id, attempt_id, exclude)
-    sid = str(placement.get("server_id") or "")
-    base, token = _forward_target_base(sid, target_port)
-    if upstream_raw_path is None:
-        upstream_raw_path = _forward_raw_path(request, path)
-    if query_override is None:
-        query_override = _forward_raw_query(request)
-    return {
-        "mode": "forward", "domain": domain,
-        "model": placement.get("model"), "target_port": int(target_port),
-        "url_prefix": base, "token": token, "server_id": sid,
-        "url_path": upstream_raw_path, "query": query_override,
-        "placement": placement, "owner": owner, "is_admin": is_admin,
-    }
+        model, _ = _forward_domain_request_meta(
+            dom, path, method_u, request, body_scan)
+        fields = _forward_combine_locator_fields(request, body_scan)
+        input_servers = _forward_resolve_input_servers(
+            fields, owner=owner, is_admin=is_admin)
+        placement = await _forward_place_for_route(
+            dom, model, owner, input_servers, request_id, attempt_id,
+            exclude)
+        sid = str(placement.get("server_id") or "")
+        base, token = _forward_base_for_placement(placement, 5569)
+        return {
+            "mode": "forward", "domain": dom,
+            "model": placement.get("model"), "target_port": 5569,
+            "url_prefix": base, "token": token, "server_id": sid,
+            "url_path": _forward_raw_path(request, path),
+            "query": _forward_raw_query(request),
+            "placement": placement, "owner": owner, "is_admin": is_admin,
+        }
+    if mode == "state":
+        sid = _forward_state_server(dom, require_capability=False)
+        return _forward_direct_plan(
+            sid, 5569, _forward_raw_path(request, path),
+            _forward_raw_query(request), domain=dom)
+    if mode == "direct_single":
+        sid = _forward_single_domain_server(dom)
+        return _forward_direct_plan(
+            sid, 5569, _forward_raw_path(request, path),
+            _forward_raw_query(request), domain=dom)
+    if mode == "data_origin":
+        return await _forward_build_data_origin_plan(
+            request, path, cl, owner, is_admin)
+    if mode == "data_list":
+        resp = await _forward_build_data_list_response(
+            request, path, cl, owner, is_admin)
+        return {"mode": "response", "response": resp}
+    if mode == "data_batch":
+        res = await _forward_build_data_batch_response(
+            request, path, cl, spool, owner, is_admin)
+        if isinstance(res, dict) and res.get("mode"):
+            return res
+        return {"mode": "response", "response": res}
+    if mode == "data_clear":
+        resp = await _forward_build_data_clear_response(
+            request, path, cl, spool, owner, is_admin)
+        return {"mode": "response", "response": resp}
+    raise _ForwardRouteError(
+        503, "该接口尚未支持中心多机路由", reason="unsupported_route")
 
 
 async def _forward_ocr_prepare_request(request, route, path, spool, *,
@@ -3592,6 +4681,9 @@ def _forward_validate_under_local_path(obj, request_path_decoded):
         raise _ForwardRouteError(400, "对象路径编码非法", reason="object_path")
     if not lp_dec.startswith("/") or not req_dec.startswith("/"):
         raise _ForwardRouteError(400, "对象路径非法", reason="object_path")
+    if "%" in req_dec:
+        raise _ForwardRouteError(
+            400, "对象路径存在二次编码残留", reason="object_subpath")
     if req_dec == lp_dec:
         return
     if req_dec.startswith(lp_dec.rstrip("/") + "/"):
@@ -3603,9 +4695,16 @@ def _forward_validate_query_subpath(obj, rel_value):
     if rel_value is None:
         return None
     rel = str(rel_value)
-    if (not rel or rel.startswith("/") or "\\" in rel
+    if (not rel or rel.startswith("/") or "\\" in rel or "%" in rel
             or any(ord(c) < 32 or ord(c) == 127 for c in rel)):
         raise _ForwardRouteError(400, "对象子路径非法", reason="object_subpath")
+    for dec in (unquote(rel),):
+        if "%" in dec or "\\" in dec or dec.startswith("/"):
+            raise _ForwardRouteError(
+                400, "对象子路径存在二次编码残留", reason="object_subpath")
+        if any(seg in ("", ".", "..") for seg in dec.split("/")):
+            raise _ForwardRouteError(
+                400, "对象子路径非法", reason="object_subpath")
     segs = rel.split("/")
     if any(seg in ("", ".", "..") for seg in segs):
         raise _ForwardRouteError(400, "对象子路径非法", reason="object_subpath")
@@ -3632,14 +4731,13 @@ def _forward_ocr_prepare_object(request, route, path, spool, upstream_raw, *,
         "/ocr/mineru/asset": ("asset",),
         "/ocr/mineru/output/raw/{path:path}": ("output",),
         "/ocr/mineru/api/download_zip": ("zip",),
-        "/paddleocr/layout-parsing": ("response_file",),
-        "/paddleocr/ocr": ("response_file",),
     }
     kinds = kinds_map.get(route_path, ())
     params = route.get("params") or {}
     obj = None
     old_obj_ids = []
     in_path_global = False
+    path_option_rel = None
     raw_query = _forward_raw_query(request)
     qp = request.query_params
 
@@ -3747,7 +4845,8 @@ def _forward_ocr_prepare_object(request, route, path, spool, upstream_raw, *,
             if len(path_vals) > 1:
                 raise _ForwardRouteError(400, "参数重复: path")
             if path_vals:
-                _forward_validate_query_subpath(obj, path_vals[0])
+                path_option_rel = _forward_validate_query_subpath(
+                    obj, path_vals[0])
         else:
             # 兼容旧本地定位：仅允许单一完整 local_id（不含路径分隔符），
             # 禁止 basename 回退授权后透传其它字符串
@@ -3779,6 +4878,9 @@ def _forward_ocr_prepare_object(request, route, path, spool, upstream_raw, *,
         for oid in dict.fromkeys(old_obj_ids):
             rewritten_query = _forward_rewrite_exact(
                 rewritten_query, oid, new_enc, required=False)
+    if path_option_rel is not None:
+        rewritten_query = _forward_rewrite_query_param(
+            rewritten_query, "path", path_option_rel)
     # 重写后的前向路径必须落在对象注册 local_path 之下（防越权子路径）
     if route_path in ("/ocr/mineru/api/task/{id}",
                       "/ocr/mineru/api/v1/files/{id}/assets",
@@ -4549,13 +5651,21 @@ async def _center_forward_authorized(request: Request, call_next, path: str,
         placement_id = ""
         url_path = None
         query = None
+        body_override = None
         target_base = target
         if target == _FORWARD_PLACE:
-            owner_hint, _adm = _forward_principal(request, state)
+            try:
+                owner_hint, _adm = _forward_principal(request, state)
+            except _ForwardRouteError as exc:
+                return _forward_route_error_response(exc)
             if not owner_hint:
                 owner_hint = "token:admin"
             if fixed_request_id is None:
-                fixed_request_id, _aid0 = _forward_make_request_ids(owner_hint)
+                try:
+                    fixed_request_id, _aid0 = _forward_make_request_ids(
+                        owner_hint)
+                except _ForwardRouteError as exc:
+                    return _forward_route_error_response(exc)
             try:
                 attempt_id = _forward_new_attempt_id(owner_hint, used_attempts)
                 plan = await _forward_build_plan(
@@ -4585,20 +5695,23 @@ async def _center_forward_authorized(request: Request, call_next, path: str,
                                      "reason": "route_plan_failed"},
                                     status_code=503)
             placement = plan.get("placement")
-            if not isinstance(placement, dict) or not placement.get("placement_id"):
-                return JSONResponse({"error": "域目标不可用",
-                                     "reason": "placement_missing"},
-                                    status_code=503)
-            placement_id = str(placement.get("placement_id") or "")
-            placement_manager = _get_placement_manager()
-            placement_guard = _ForwardPlacementGuard(
-                placement_manager, placement_id)
+            if placement is not None:
+                if not isinstance(placement, dict) or not placement.get(
+                        "placement_id"):
+                    return JSONResponse({"error": "域目标不可用",
+                                         "reason": "placement_missing"},
+                                        status_code=503)
+                placement_id = str(placement.get("placement_id") or "")
+                placement_manager = _get_placement_manager()
+                placement_guard = _ForwardPlacementGuard(
+                    placement_manager, placement_id)
+                used_attempts.add(placement.get("attempt_id") or "")
             target_base = plan.get("url_prefix") or ""
             token = plan.get("token") or ""
             tsid = plan.get("server_id") or ""
             url_path = plan.get("url_path")
             query = plan.get("query")
-            used_attempts.add(placement.get("attempt_id") or "")
+            body_override = plan.get("body_override")
         if url_path is None:
             url_path = _forward_raw_path(request, path)
         if query is None:
@@ -4614,7 +5727,8 @@ async def _center_forward_authorized(request: Request, call_next, path: str,
         method = request.method
 
         def _do(headers_base=attempt_headers, req_url=url,
-                req_token=token, guard=placement_guard):
+                req_token=token, guard=placement_guard,
+                override_body=body_override):
             if not lease.worker_start():
                 if guard is not None:
                     guard.abort_if_not_started()
@@ -4627,12 +5741,17 @@ async def _center_forward_authorized(request: Request, call_next, path: str,
             resp = None
             sent_attempt = False
             try:
-                data, close_data = spool.make_request_data()
+                if override_body is not None:
+                    data = override_body
+                    req_body_size = len(override_body)
+                else:
+                    data, close_data = spool.make_request_data()
+                    req_body_size = body_size
                 # 实际发送前才签身份（等待期间不生成 nonce）
                 headers = _forward_signed_headers(
                     headers_base, sess_user, req_token)
-                if body_size > 0:
-                    headers["Content-Length"] = str(body_size)
+                if req_body_size > 0:
+                    headers["Content-Length"] = str(req_body_size)
                 req = urllib.request.Request(
                     req_url, data=data, headers=headers, method=method)
                 sent_attempt = True
@@ -4709,35 +5828,46 @@ async def _center_forward_authorized(request: Request, call_next, path: str,
             if lk == "content-type":
                 ctype = v
         if placement_guard is not None and int(status or 0) in (400, 429, 503):
-            body = await run_in_threadpool(
-                _forward_read_body_bounded_sync, resp, 65536)
+            try:
+                body = await run_in_threadpool(
+                    _forward_read_body_bounded_sync, resp, 65536)
+            except asyncio.CancelledError:
+                placement_guard.abort(sent=True)
+                _forward_close_and_release(resp, lease.worker_done)
+                raise
+            except Exception:
+                placement_guard.abort(sent=True)
+                _forward_close_and_release(resp, lease.worker_done)
+                return JSONResponse({"error": "上游响应读取失败",
+                                     "reason": "unconfirmed_failure"},
+                                    status_code=502)
             if body is not None and placement_runtime.is_not_admitted_rejection(
                     status, body, placement_id):
-                # 节点明确未接单且未执行：结束旧尝试并换候选/重新等待（新 attempt_id）
-                placement_guard.reject(status, body)
-                try:
-                    _forward_close_response(resp)
-                except Exception:
-                    pass
-                lease.retry_reset()
-                exclude.append((placement.get("server_id"),
-                                placement.get("group_id")))
-                continue
+                # 节点明确未接单且未执行：仅 reject_placement 返回
+                # accepted+retryable 才可结束旧尝试并换候选/重新等待（新 attempt_id）；
+                # 已 adopt(DOMAIN_OWNED)/终态/过期绝不重放（C2）。
+                rr = placement_guard.reject(status, body)
+                retryable = (isinstance(rr, dict)
+                             and rr.get("accepted") is True
+                             and rr.get("retryable") is True)
+                _forward_close_and_release(resp, None)
+                if retryable:
+                    lease.retry_reset()
+                    exclude.append((placement.get("server_id"),
+                                    placement.get("group_id")))
+                    continue
+                lease.worker_done()
+                return Response(content=body, status_code=status,
+                                headers=out_headers, media_type=ctype)
             if body is not None:
                 # 未携带完整 not_admitted 信号：结果不明，不重放/不按请求释放
                 placement_guard.reject(status, body)
-                try:
-                    _forward_close_response(resp)
-                except Exception:
-                    pass
+                _forward_close_and_release(resp, None)
                 lease.worker_done()
                 return Response(content=body, status_code=status,
                                 headers=out_headers, media_type=ctype)
             placement_guard.abort(sent=True)
-            try:
-                _forward_close_response(resp)
-            except Exception:
-                pass
+            _forward_close_and_release(resp, None)
             lease.worker_done()
             return JSONResponse({"error": "上游响应非法",
                                  "reason": "unconfirmed_failure"},
@@ -13261,6 +14391,10 @@ def _cluster_candidate_leases_snapshot():
             if not isinstance(l, dict):
                 continue
             gpus = set(_cluster_gpu_int_list(l.get("gpus")))
+            state = str(l.get("state") or "")
+            exp = _cluster_as_float(l.get("expires_at"), 0.0)
+            if state == "active" and exp and exp <= time.time():
+                state = "unknown"
             out.append({
                 "lease_id": str(l.get("lease_id") or ""),
                 "server_id": str(l.get("server_id") or ""),
@@ -13270,7 +14404,7 @@ def _cluster_candidate_leases_snapshot():
                 "workers": _cluster_as_int(l.get("workers"), 0),
                 "mem_budget_mb": _cluster_as_int(
                     l.get("mem_budget_mb"), 0),
-                "state": str(l.get("state") or ""),
+                "state": state,
             })
         return out
 
@@ -13443,10 +14577,12 @@ def _cluster_placement_candidates(domain, model, *, now=None,
                         (sid, dom, gid), 0)))
             except (TypeError, ValueError):
                 inflight = 0
-            # 容量预留：尚未结束的中心 placement 计入组占用；remaining_capacity
-            # 反映真实可准入余量（<=0 由 filter_candidates 过滤），排序仍用
+            # 容量预留：心跳 active 与中心在途 placement 重叠时取 max 去重
+            # （同一请求可能同时被节点 active 与中心 occupancy 计入）；准入余量
+            # remaining_capacity<=0 由 filter_candidates 过滤，排序仍用
             # rank_remaining_capacity 保持既有打分/热租约平局加分。
-            remaining = rank_remaining - inflight
+            occupied = max(int(hb["active"]), int(inflight))
+            remaining = ew - occupied
             if remaining <= 0:
                 continue
             candidates.append({
@@ -16935,6 +18071,9 @@ def _cluster_heartbeat_startup():
 
 @app.on_event("startup")
 def _legacy_history_backfill_startup():
+    # 仅中心角色作为单一执行者回填旧 jobs（节点角色不自动写共享元数据）
+    if APP_ROLE != "center":
+        return
     def run():
         try:
             _legacy_img_history_backfill_once()
@@ -25840,7 +26979,7 @@ def api_asr_history_batch_delete(req: ASRHistoryReq, request: Request):
     ids = list(dict.fromkeys(req.ids or []))[:200]
     if not ids:
         return {"ok": True, "deleted": 0}
-    local_sid = _asr_local_server_id()
+    local_sid = None if APP_ROLE == "center" else _asr_local_server_id()
     q = ",".join("?" * len(ids))
     where, params = _asr_history_scope_where(
         ident, admin, local_sid, [f"id IN ({q})"], list(ids))
@@ -25858,17 +26997,21 @@ def api_asr_history_batch_delete(req: ASRHistoryReq, request: Request):
 def api_asr_history_clear(request: Request):
     _require_admin(request)
     _asr_reject_unhandled_placement(request)
-    local_sid = _asr_local_server_id()
     conn = db()
     try:
-        if local_sid:
-            cur = conn.execute(
-                "DELETE FROM asr_results WHERE server_id=? "
-                "OR server_id IS NULL OR server_id=''", (local_sid,))
+        if APP_ROLE == "center":
+            # 中心管理员清空共享元数据全部可见范围（含各节点 server_id 行）
+            cur = conn.execute("DELETE FROM asr_results")
         else:
-            cur = conn.execute(
-                "DELETE FROM asr_results WHERE server_id IS NULL "
-                "OR server_id=''")
+            local_sid = _asr_local_server_id()
+            if local_sid:
+                cur = conn.execute(
+                    "DELETE FROM asr_results WHERE server_id=? "
+                    "OR server_id IS NULL OR server_id=''", (local_sid,))
+            else:
+                cur = conn.execute(
+                    "DELETE FROM asr_results WHERE server_id IS NULL "
+                    "OR server_id=''")
         conn.commit()
         n = cur.rowcount
     finally:
@@ -26409,7 +27552,8 @@ def api_status_detail():
 
 # ==================== Task10：中心 IMG 历史/对象 owner 过滤与回源（I6） ====================
 _LEGACY_HISTORY_BACKFILL_DONE = set()
-_LEGACY_HISTORY_BACKFILL_LOCK = threading.Lock()
+_LEGACY_HISTORY_BACKFILL_LOCK = threading.RLock()
+_LEGACY_HISTORY_BACKFILL_FAIL_UNTIL = {"retry_s": 60.0, "by_key": {}}
 
 
 def _history_backfill_key():
@@ -26422,8 +27566,8 @@ def _history_backfill_key():
 
 
 def _history_legacy_server_id():
-    if APP_ROLE == "node":
-        return _node_local_server_id() or "local"
+    """旧数据无 server 归属时的权威推断：中心仅当唯一启用 IMG 候选服务器
+    时归属该节点；多 IMG 节点/无法确定返回空串，要求显式 server_id 回填。"""
     candidates = []
     for sid, server in _cluster_server_entries():
         if sid == "local" or not isinstance(server, dict):
@@ -26436,108 +27580,163 @@ def _history_legacy_server_id():
             rows = []
         if any(isinstance(r, dict) and r.get("enabled") is True for r in rows):
             candidates.append(sid)
-    if len(set(candidates)) == 1:
-        return candidates[0]
-    return "local"
+    uniq = sorted(set(candidates))
+    if len(uniq) == 1:
+        return uniq[0]
+    if not uniq:
+        return "local"
+    return ""
+
+
+def _history_is_unique_violation(exc):
+    name = type(exc).__name__.lower()
+    text = str(exc).lower()
+    return ("unique" in name or "unique" in text
+            or "duplicate key" in text or "duplicate entry" in text)
+
+
+def _history_backfill_insert(conn, sql, params):
+    """单行幂等插入：唯一冲突视为已注册；openGauss 用 SAVEPOINT 防事务中止。"""
+    try:
+        if _pg_enabled():
+            conn.execute("SAVEPOINT legacy_hist_ins")
+            try:
+                conn.execute(sql, params)
+            except Exception:
+                try:
+                    conn.execute("ROLLBACK TO SAVEPOINT legacy_hist_ins")
+                    conn.execute("RELEASE SAVEPOINT legacy_hist_ins")
+                except Exception:
+                    pass
+                raise
+            conn.execute("RELEASE SAVEPOINT legacy_hist_ins")
+        else:
+            conn.execute(sql, params)
+        return True
+    except Exception as exc:
+        if _history_is_unique_violation(exc):
+            return False
+        raise
 
 
 def _legacy_img_history_backfill_once(server_id=None, *, force=False,
                                       conn=None):
     """把旧 jobs 表（无 owner/server_id）幂等回填为共享 cluster_objects 行。
 
-    旧行 owner=NULL（仅管理员可见），server_id 归属迁移时唯一 IMG 节点或本节点
-    身份；同时为 job 结果图片建 image/thumbnail 对象定位。返回新增对象数。
+    仅中心角色/显式运维调用作为单一执行者；旧行 owner=NULL（仅管理员可见）。
+    旧数据无 server 归属时按明确规则：显式 server_id 优先，其次唯一启用 IMG
+    节点，否则 "local"；多 IMG 节点且未显式指定时拒绝猜测并退避记录。
     """
     key = _history_backfill_key()
-    if not force and conn is None and key in _LEGACY_HISTORY_BACKFILL_DONE:
-        return 0
-    own_conn = conn is None
-    if own_conn:
-        conn = db()
-    inserted = 0
-    try:
-        _cluster_objects_ensure_schema(conn)
-        sid = str(server_id or _history_legacy_server_id() or "local")
+    now = time.time()
+    with _LEGACY_HISTORY_BACKFILL_LOCK:
+        if not force and conn is None:
+            if key in _LEGACY_HISTORY_BACKFILL_DONE:
+                return 0
+            fail_ts = (_LEGACY_HISTORY_BACKFILL_FAIL_UNTIL.get("by_key")
+                       or {}).get(key, 0.0)
+            if now < float(fail_ts or 0.0):
+                return 0
+        own_conn = conn is None
+        if own_conn:
+            conn = db()
+        inserted = 0
         try:
-            rows = conn.execute(
-                "SELECT id,prompt,models,created,results,status FROM jobs"
-            ).fetchall()
-        except Exception:
-            rows = []
-        for row in rows:
-            jid = str(row[0] or "")
-            if not jid:
-                continue
-            exists = conn.execute(
-                "SELECT 1 FROM cluster_objects WHERE domain='IMG' "
-                "AND kind='job' AND local_id=? LIMIT 1", (jid,)).fetchone()
-            if exists:
-                continue
+            _cluster_objects_ensure_schema(conn)
+            sid = str(server_id or _history_legacy_server_id() or "")
+            if not sid:
+                raise RuntimeError(
+                    "多个 IMG 节点且未指定 server_id，拒绝猜测旧历史归属")
             try:
-                created = float(row[3] or time.time())
-            except (TypeError, ValueError):
-                created = time.time()
-            if not math.isfinite(created) or created <= 0:
-                created = time.time()
-            status = str(row[5] or "done")
-            if not cluster_objects._STATUS_RE.fullmatch(status):
-                status = "done"
-            oid = "obj_" + uuid.uuid4().hex
-            conn.execute(
-                "INSERT INTO cluster_objects(object_id,server_id,domain,kind,"
-                "local_id,local_path,owner,status,created_at,updated_at) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?)",
-                (oid, sid, "IMG", "job", jid, f"/api/jobs/{jid}", None,
-                 status, created, time.time()))
-            inserted += 1
-            try:
-                results = json.loads(row[4] or "[]")
+                rows = conn.execute(
+                    "SELECT id,prompt,models,created,results,status FROM jobs"
+                ).fetchall()
             except Exception:
-                results = []
-            image_names = []
-            for r in results if isinstance(results, list) else []:
-                if not isinstance(r, dict):
+                rows = []
+            for row in rows:
+                jid = str(row[0] or "")
+                if not jid:
                     continue
-                img = r.get("image")
-                if isinstance(img, str) and img and img not in image_names:
-                    image_names.append(img)
-            for img in image_names:
-                for kind, lp in (("image", f"/image/{img}"),
-                                 ("thumbnail", f"/thumb/{img}")):
-                    ex = conn.execute(
-                        "SELECT 1 FROM cluster_objects WHERE domain='IMG' "
-                        "AND kind=? AND local_id=? LIMIT 1",
-                        (kind, img)).fetchone()
-                    if ex:
+                exists = conn.execute(
+                    "SELECT 1 FROM cluster_objects WHERE domain='IMG' "
+                    "AND kind='job' AND local_id=? LIMIT 1",
+                    (jid,)).fetchone()
+                if exists:
+                    continue
+                try:
+                    created = float(row[3] or time.time())
+                except (TypeError, ValueError):
+                    created = time.time()
+                if not math.isfinite(created) or created <= 0:
+                    created = time.time()
+                status = str(row[5] or "done")
+                if not cluster_objects._STATUS_RE.fullmatch(status):
+                    status = "done"
+                oid = "obj_" + uuid.uuid4().hex
+                ok = _history_backfill_insert(
+                    conn,
+                    "INSERT INTO cluster_objects(object_id,server_id,domain,"
+                    "kind,local_id,local_path,owner,status,created_at,updated_at) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    (oid, sid, "IMG", "job", jid, f"/api/jobs/{jid}", None,
+                     status, created, time.time()))
+                if not ok:
+                    continue
+                inserted += 1
+                try:
+                    results = json.loads(row[4] or "[]")
+                except Exception:
+                    results = []
+                image_names = []
+                for r in results if isinstance(results, list) else []:
+                    if not isinstance(r, dict):
                         continue
-                    ioid = "obj_" + uuid.uuid4().hex
-                    conn.execute(
-                        "INSERT INTO cluster_objects(object_id,server_id,domain,"
-                        "kind,local_id,local_path,owner,status,created_at,"
-                        "updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
-                        (ioid, sid, "IMG", kind, img, lp, None, "done",
-                         created, time.time()))
-                    inserted += 1
-        if own_conn:
-            conn.commit()
-        with _LEGACY_HISTORY_BACKFILL_LOCK:
-            _LEGACY_HISTORY_BACKFILL_DONE.add(key)
-        return inserted
-    except Exception:
-        if own_conn:
-            try:
-                conn.rollback()
-            except Exception:
-                pass
-        logger.warning("旧 IMG 历史回填失败（保留旧数据，稍后可重试）",
-                       exc_info=True)
-        return 0
-    finally:
-        if own_conn and conn is not None:
-            try:
-                conn.close()
-            except Exception:
-                pass
+                    img = r.get("image")
+                    if isinstance(img, str) and img and img not in image_names:
+                        image_names.append(img)
+                for img in image_names:
+                    for kind, lp in (("image", f"/image/{img}"),
+                                     ("thumbnail", f"/thumb/{img}")):
+                        ex = conn.execute(
+                            "SELECT 1 FROM cluster_objects WHERE domain='IMG' "
+                            "AND kind=? AND local_id=? LIMIT 1",
+                            (kind, img)).fetchone()
+                        if ex:
+                            continue
+                        ioid = "obj_" + uuid.uuid4().hex
+                        if _history_backfill_insert(
+                                conn,
+                                "INSERT INTO cluster_objects(object_id,server_id,"
+                                "domain,kind,local_id,local_path,owner,status,"
+                                "created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                                (ioid, sid, "IMG", kind, img, lp, None, "done",
+                                 created, time.time())):
+                            inserted += 1
+            if own_conn:
+                conn.commit()
+            (_LEGACY_HISTORY_BACKFILL_FAIL_UNTIL.setdefault(
+                "by_key", {})).pop(key, None)
+            if own_conn:
+                _LEGACY_HISTORY_BACKFILL_DONE.add(key)
+            return inserted
+        except Exception:
+            if own_conn:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+            (_LEGACY_HISTORY_BACKFILL_FAIL_UNTIL.setdefault(
+                "by_key", {}))[key] = time.time() + float(
+                _LEGACY_HISTORY_BACKFILL_FAIL_UNTIL.get("retry_s") or 60.0)
+            logger.warning("旧 IMG 历史回填失败（保留旧数据，稍后重试）",
+                           exc_info=True)
+            return 0
+        finally:
+            if own_conn and conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
 
 
 def _history_viewer(request):
@@ -26616,7 +27815,7 @@ def _history_img_lookup(kind, ident, owner, is_admin, *, kinds=None):
         raise HTTPException(exc.status_code, exc.detail)
 
 
-def _history_origin_get_job(obj):
+def _history_origin_get_job(obj, timeout=15):
     """按对象 server_id 读取 job JSON（先鉴权定位，节点离线返回 502/404）。"""
     sid = str(obj.get("server_id") or "")
     local_id = str(obj.get("local_id") or "")
@@ -26634,7 +27833,7 @@ def _history_origin_get_job(obj):
     req = urllib.request.Request(url, headers={"X-Agent-Token": tok},
                                  method="GET")
     try:
-        r = _AGENT_OPENER.open(req, timeout=15)
+        r = _AGENT_OPENER.open(req, timeout=timeout)
     except urllib.error.HTTPError as e:
         if 300 <= e.code < 400:
             raise HTTPException(502, f"原节点历史接口 HTTP {e.code}")
@@ -26713,9 +27912,9 @@ def _history_item_from_job(obj, job):
     }
 
 
-def _history_item_for_list(obj):
+def _history_item_for_list(obj, timeout=15):
     try:
-        job = _history_origin_get_job(obj)
+        job = _history_origin_get_job(obj, timeout=timeout)
         return _history_item_from_job(obj, job)
     except HTTPException as exc:
         return {
@@ -26739,6 +27938,34 @@ def _history_center_ensure_backfill():
         pass
 
 
+try:
+    _HISTORY_LIST_ORIGIN_DEADLINE_S = max(
+        0.2, min(10.0, float(os.environ.get(
+            "IMAGEHUB_HISTORY_LIST_ORIGIN_DEADLINE_S", "2.5"))))
+except (TypeError, ValueError):
+    _HISTORY_LIST_ORIGIN_DEADLINE_S = 2.5
+_HISTORY_LIST_ORIGIN_WORKERS = 4
+
+
+def _history_item_for_list_deadline(obj, deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return {
+            "id": obj.get("object_id"), "object_id": obj.get("object_id"),
+            "local_id": obj.get("local_id"),
+            "server_id": obj.get("server_id"), "prompt": "",
+            "models": [], "created": obj.get("created_at"),
+            "status": obj.get("status") or "done", "images": [],
+            "unavailable": True, "error": "origin_timeout",
+        }
+    timeout = max(0.1, min(2.0, remaining))
+    item = _history_item_for_list(obj, timeout=timeout)
+    if time.monotonic() > deadline and not item.get("unavailable"):
+        # 总 deadline 后开始的慢请求不再等待第二次；已有结果保留
+        pass
+    return item
+
+
 def _history_center_list(request, response, limit, offset):
     owner, admin = _history_viewer(request)
     _history_center_ensure_backfill()
@@ -26752,7 +27979,38 @@ def _history_center_list(request, response, limit, offset):
                 limit=limit, offset=offset), write=False)
     except HTTPException as exc:
         raise HTTPException(exc.status_code, exc.detail)
-    out = [_history_item_for_list(o) for o in data.get("objects") or []]
+    objs = data.get("objects") or []
+    deadline = time.monotonic() + float(_HISTORY_LIST_ORIGIN_DEADLINE_S)
+    if not objs:
+        out = []
+    elif len(objs) == 1:
+        out = [_history_item_for_list_deadline(objs[0], deadline)]
+    else:
+        workers = min(_HISTORY_LIST_ORIGIN_WORKERS, len(objs))
+        ex = concurrent.futures.ThreadPoolExecutor(
+            max_workers=workers,
+            thread_name_prefix="history-list-origin-")
+        futs = [ex.submit(_history_item_for_list_deadline, o, deadline)
+                for o in objs]
+        out = []
+        wait_for = max(0.0, deadline - time.monotonic())
+        concurrent.futures.wait(futs, timeout=wait_for)
+        for o, fut in zip(objs, futs):
+            if fut.done():
+                try:
+                    out.append(fut.result())
+                    continue
+                except Exception:
+                    pass
+            out.append({
+                "id": o.get("object_id"), "object_id": o.get("object_id"),
+                "local_id": o.get("local_id"),
+                "server_id": o.get("server_id"), "prompt": "",
+                "models": [], "created": o.get("created_at"),
+                "status": o.get("status") or "done", "images": [],
+                "unavailable": True, "error": "origin_timeout",
+            })
+        ex.shutdown(wait=False, cancel_futures=True)
     response.headers["X-Total-Count"] = str(int(data.get("total") or 0))
     response.headers["Cache-Control"] = "private, no-store"
     return out
@@ -26764,14 +28022,24 @@ def _history_center_get_job(job_id, request):
     obj = _history_img_lookup("job", job_id, owner, admin)
     job = _history_origin_get_job(obj)
     out = dict(job)
-    out["id"] = job.get("id", obj.get("object_id"))
+    # 与列表接口统一：id 为全局 object_id；local_id/job_id 保留节点本地 ID
+    out["id"] = obj.get("object_id")
     out["object_id"] = obj.get("object_id")
     out["local_id"] = obj.get("local_id")
+    out["job_id"] = obj.get("local_id")
     out["server_id"] = obj.get("server_id")
     return out
 
 
 def _history_center_delete_one(obj, owner, admin):
+    # 回源删除前再次定位+owner 鉴权（防索引/对象状态变化 TOCTOU）
+    try:
+        obj = _cluster_objects_call(
+            lambda conn: cluster_objects.get_authorized(
+                conn, obj["object_id"], viewer_owner=owner,
+                is_admin=admin), write=False)
+    except HTTPException as exc:
+        raise HTTPException(exc.status_code, exc.detail)
     job = None
     try:
         job = _history_origin_get_job(obj)
@@ -26790,13 +28058,23 @@ def _history_center_delete_one(obj, owner, admin):
         obj["object_id"], viewer_owner=owner, is_admin=admin,
         expected_server_id=obj.get("server_id"))
     if image_names:
+        job_owner = obj.get("owner")
         def _drop_children(conn):
             for name in image_names:
-                conn.execute(
-                    "DELETE FROM cluster_objects WHERE domain='IMG' "
-                    "AND server_id=? AND kind IN ('image','thumbnail') "
-                    "AND local_id=?",
-                    (obj.get("server_id"), name))
+                rows = conn.execute(
+                    "SELECT object_id, owner FROM cluster_objects WHERE "
+                    "domain='IMG' AND server_id=? AND kind IN "
+                    "('image','thumbnail') AND local_id=?",
+                    (obj.get("server_id"), name)).fetchall()
+                for oid, child_owner in rows:
+                    if child_owner != job_owner:
+                        continue
+                    conn.execute(
+                        "DELETE FROM cluster_objects WHERE object_id=? "
+                        "AND domain='IMG' AND server_id=? "
+                        "AND kind IN ('image','thumbnail') "
+                        "AND local_id=?",
+                        (oid, obj.get("server_id"), name))
         try:
             _cluster_objects_call(_drop_children, write=True)
         except Exception:
@@ -26993,10 +28271,14 @@ def _history_center_object_content(kind, ident, request, *, w=None):
         # 仅旧无 owner/未注册文件允许管理员回退本地；普通用户不可读
         if not admin:
             raise
+        raw_ident = str(ident)
+        name = os.path.basename(raw_ident)
+        if (not name or name != raw_ident or "/" in raw_ident
+                or "\\" in raw_ident or name in (".", "..")
+                or any(ord(c) < 32 or ord(c) == 127 for c in raw_ident)
+                or len(raw_ident) > 255):
+            raise
         if kind == "image":
-            name = os.path.basename(str(ident))
-            if not name or name != str(ident) or "/" in str(ident):
-                raise
             for d in [OUTPUT_DIR] + LEGACY_DIRS:
                 path = os.path.join(d, name)
                 if os.path.isfile(path):
@@ -27004,7 +28286,7 @@ def _history_center_object_content(kind, ident, request, *, w=None):
                         path, headers={"Cache-Control": "private, no-store"})
         elif kind == "thumbnail":
             try:
-                out = _ensure_thumb(str(ident), int(w or 160))
+                out = _ensure_thumb(name, int(w or 160))
             except Exception as e:
                 raise HTTPException(500, f"缩略图生成失败: {str(e)[:120]}")
             if out:

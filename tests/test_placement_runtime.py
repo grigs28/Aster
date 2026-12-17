@@ -2168,6 +2168,15 @@ class _RuntimeAppHttpTests(_RuntimeAppTestCase):
         self.assertEqual(imagehub._cluster_leases[p1["lease_id"]]["state"],
                          "active")
 
+    def test_capacity_one_second_placement_times_out_not_overbooked(self):
+        self._setup_model("OCR", "mineru", gpus=(0,), workers=1, cards=1)
+        p1 = self._place("OCR", "mineru", owner="user:alice", wait_s=0)
+        self.assertEqual(p1["gpus"], [0])
+        with self.assertRaises(placement_runtime.PlacementTimeout):
+            self._place("OCR", "mineru", owner="user:bob", wait_s=0)
+        self.assertEqual(len([l for l in imagehub._cluster_leases.values()
+                              if l["state"] == "active"]), 1)
+
     def test_adopt_http_contract_validation_idempotent_and_epoch_409(self):
         self._setup_model("OCR", "mineru", gpus=(0,), workers=1, cards=1)
         p = self._place("OCR", "mineru", owner="user:alice", wait_s=0)

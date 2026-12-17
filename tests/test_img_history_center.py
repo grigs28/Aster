@@ -114,6 +114,8 @@ class _HistoryCenterBase(unittest.TestCase):
         }
         self._old_backfill = set(
             getattr(imagehub, "_LEGACY_HISTORY_BACKFILL_DONE", set()))
+        self._old_backfill_fail = copy.deepcopy(
+            getattr(imagehub, "_LEGACY_HISTORY_BACKFILL_FAIL_UNTIL", {}))
         for k in PG_ENV:
             os.environ.pop(k, None)
         self._tmpdir = tempfile.TemporaryDirectory(prefix="hist-center-case-")
@@ -123,6 +125,9 @@ class _HistoryCenterBase(unittest.TestCase):
         imagehub._schema_ready = False
         imagehub._CLUSTER_OBJECTS_SCHEMA_KEY = None
         imagehub._LEGACY_HISTORY_BACKFILL_DONE.clear()
+        imagehub._LEGACY_HISTORY_BACKFILL_FAIL_UNTIL.clear()
+        imagehub._LEGACY_HISTORY_BACKFILL_FAIL_UNTIL.update(
+            {"retry_s": 60.0, "by_key": {}})
         imagehub._settings.clear()
         imagehub._settings.update({
             "servers": [], "reserved_gpus": [], "local_domains": {},
@@ -149,6 +154,9 @@ class _HistoryCenterBase(unittest.TestCase):
             p.stop()
         imagehub._LEGACY_HISTORY_BACKFILL_DONE.clear()
         imagehub._LEGACY_HISTORY_BACKFILL_DONE.update(self._old_backfill)
+        imagehub._LEGACY_HISTORY_BACKFILL_FAIL_UNTIL.clear()
+        imagehub._LEGACY_HISTORY_BACKFILL_FAIL_UNTIL.update(
+            self._old_backfill_fail)
         imagehub.APP_ROLE = self._old["role"]
         imagehub.DB_PATH = self._old["DB_PATH"]
         imagehub.OUTPUT_DIR = self._old["out"]
@@ -485,6 +493,145 @@ class HistoryCenterTests(_HistoryCenterBase):
             r = self.client.request(method, path, **kwargs)
             self.assertEqual(r.status_code, 401, (method, path, r.text))
         self.assertEqual(self.opener.requests, [])
+
+    def test_i6_backfill_center_only_single_executor_and_attribution(self):
+        self._server("srv-70", "192.168.0.70", "tok-70", img_enabled=True)
+        self._insert_legacy_job("bi-1", prompt="p1", image="i1.png",
+                                created=10.0)
+        # 节点角色启动钩子不得自动回填
+        imagehub.APP_ROLE = "node"
+        with mock.patch.object(imagehub.threading, "Thread") as th:
+            imagehub._legacy_history_backfill_startup()
+        th.assert_not_called()
+        conn = imagehub.db()
+        try:
+            imagehub._cluster_objects_ensure_schema(conn)
+            n = conn.execute("SELECT COUNT(*) FROM cluster_objects").fetchone()[0]
+        finally:
+            conn.close()
+        self.assertEqual(n, 0)
+        # 中心角色钩子会启动后台回填线程
+        imagehub.APP_ROLE = "center"
+        with mock.patch.object(imagehub.threading, "Thread") as th:
+            imagehub._legacy_history_backfill_startup()
+        th.assert_called_once()
+        # 并发调用（force=True 绕过 done 集）仍只会插入一次（幂等/锁）
+        import threading as _th
+        results = []
+        barrier = _th.Barrier(2)
+
+        def worker():
+            barrier.wait(2)
+            results.append(imagehub._legacy_img_history_backfill_once(
+                force=True))
+        threads = [_th.Thread(target=worker) for _ in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(5)
+        # 1 job + 1 image + 1 thumbnail = 3 对象，仅一个线程插入
+        self.assertEqual(sorted(results), [0, 3])
+        self.assertEqual(imagehub._legacy_img_history_backfill_once(force=True), 0)
+        conn = imagehub.db()
+        try:
+            rows = conn.execute(
+                "SELECT server_id, kind, local_id, owner FROM cluster_objects "
+                "ORDER BY kind").fetchall()
+        finally:
+            conn.close()
+        self.assertEqual({r[0] for r in rows}, {"srv-70"})
+        self.assertTrue(all(r[3] is None for r in rows))
+        self.assertEqual({r[1] for r in rows},
+                         {"job", "image", "thumbnail"})
+        # 多 IMG 节点且未指定 server_id：拒绝猜测，不写入
+        self._server("srv-71", "192.168.0.71", "tok-71", img_enabled=True)
+        self._insert_legacy_job("bi-2", prompt="p2", image="i2.png",
+                                created=20.0)
+        self.assertEqual(
+            imagehub._legacy_img_history_backfill_once(force=True), 0)
+        conn = imagehub.db()
+        try:
+            row = conn.execute(
+                "SELECT 1 FROM cluster_objects WHERE kind='job' AND "
+                "local_id='bi-2'").fetchone()
+        finally:
+            conn.close()
+        self.assertIsNone(row)
+        # 显式 server_id 可权威回填
+        self.assertEqual(
+            imagehub._legacy_img_history_backfill_once(
+                server_id="srv-71", force=True), 3)
+        conn = imagehub.db()
+        try:
+            row = conn.execute(
+                "SELECT server_id FROM cluster_objects WHERE kind='job' AND "
+                "local_id='bi-2'").fetchone()
+        finally:
+            conn.close()
+        self.assertEqual(row[0], "srv-71")
+
+    def test_history_list_origin_fetch_bounded_deadline(self):
+        self._server("srv-70", "192.168.0.70", "tok-70", img_enabled=True)
+        for i in range(8):
+            oid = "obj_" + f"{i:032x}"
+            self._insert_object(
+                oid, server_id="srv-70", kind="job", local_id=f"slow-{i}",
+                owner="user:1", created_at=float(i))
+
+        def slow(req, timeout=None):
+            time.sleep(0.6)
+            return _Resp(json.dumps({
+                "id": "slow", "prompt": "p", "models": ["qwen"],
+                "created": 1.0, "status": "done", "results": []}).encode())
+
+        self.opener.open = slow
+        with mock.patch.object(imagehub,
+                               "_HISTORY_LIST_ORIGIN_DEADLINE_S", 0.2), \
+                mock.patch.object(imagehub,
+                                  "_HISTORY_LIST_ORIGIN_WORKERS", 4):
+            t0 = time.monotonic()
+            r = self.client.get("/api/history", headers=self._admin())
+            elapsed = time.monotonic() - t0
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertLess(elapsed, 1.0, elapsed)
+        d = r.json()
+        self.assertEqual(len(d), 8)
+        self.assertTrue(all(x.get("unavailable") for x in d), d)
+        self.assertTrue(all(x.get("error") == "origin_timeout" for x in d))
+        time.sleep(0.65)
+
+    def test_delete_job_child_cleanup_owner_and_server_scoped(self):
+        self._server("srv-70", "192.168.0.70", "tok-70", img_enabled=True)
+        self._server("srv-71", "192.168.0.71", "tok-71", img_enabled=True)
+        job_a = "obj_" + "a" * 32
+        child_b_owner1 = "obj_" + "b" * 32
+        child_a_owner2 = "obj_" + "c" * 32
+        self._insert_object(job_a, server_id="srv-70", kind="job",
+                            local_id="job-a", owner="user:1",
+                            created_at=10.0)
+        self._insert_object(child_b_owner1, server_id="srv-70", kind="image",
+                            local_id="b.png", owner="user:1",
+                            created_at=10.0)
+        self._insert_object(child_a_owner2, server_id="srv-70", kind="image",
+                            local_id="a.png", owner="user:2",
+                            created_at=10.0)
+        self.opener.jobs["job-a"] = {
+            "id": "job-a", "prompt": "A", "models": ["qwen"],
+            "created": 10.0, "status": "done",
+            "results": [{"model": "qwen", "status": "ok", "image": "a.png"},
+                        {"model": "qwen", "status": "ok", "image": "b.png"}],
+        }
+        r = self.client.delete(f"/api/history/{job_a}", headers=self._h())
+        self.assertEqual(r.status_code, 200, r.text)
+        conn = imagehub.db()
+        try:
+            ids = {x[0] for x in conn.execute(
+                "SELECT object_id FROM cluster_objects").fetchall()}
+        finally:
+            conn.close()
+        self.assertNotIn(job_a, ids)
+        self.assertNotIn(child_b_owner1, ids)
+        self.assertIn(child_a_owner2, ids)
 
 
 if __name__ == "__main__":

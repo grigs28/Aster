@@ -233,6 +233,53 @@ class PlacementCapacityTests(CapacityBase):
         for l in active:
             self.assertNotIn(l["gpus"], ({}, set()))
 
+    def test_capacity_dedups_heartbeat_active_and_inflight_max(self):
+        # 心跳 active=2 与中心在途 occupancy 重叠：取 max 去重，不能相加扣减
+        self._add_asr_server("srv-ai", gpus=(0,), per_card=4)
+        g0 = placement.make_group_id("ASR", MODEL, [0])
+        img_hb = [{
+            "model": MODEL, "group_id": g0, "active": 2, "queue": 0,
+            "oldest_wait_s": 0.0, "workers": 4, "available": True,
+            "loaded": False, "actual_gpus": [], "placement_adopt": 1,
+            "center_placement": 1,
+        }]
+        imagehub._cluster_heartbeat_put("srv-ai", {
+            "domain": "ASR", "models": img_hb})
+        first2 = self._places(2, wait_s=0.8)
+        self.assertTrue(all(isinstance(x, dict) for x in first2), first2)
+        self.assertTrue(all(x["group_id"] == g0 for x in first2))
+        cands = imagehub._cluster_placement_candidates("ASR", MODEL)
+        by_gid = {c["group_id"]: c for c in cands}
+        self.assertIn(g0, by_gid)
+        self.assertEqual(by_gid[g0]["inflight_placements"], 2)
+        # max(active=2, inflight=2)=2 -> 剩余 2（旧加法会算成 0 并过滤整组）
+        self.assertEqual(by_gid[g0]["remaining_capacity"], 2)
+        # 第 3/4 个仍复用同组（容量 4）
+        more2 = self._places(2, wait_s=0.8, owner_prefix="u2")
+        self.assertTrue(all(isinstance(x, dict) for x in more2), more2)
+        self.assertTrue(all(x["group_id"] == g0 for x in more2))
+        self.assertEqual(len({x["lease_id"] for x in first2 + more2}), 1)
+        # 第 5 个：该组已满，启用第二台节点新组
+        self._add_asr_server("srv-ai02", gpus=(0,), per_card=4)
+        fifth = self._places(1, wait_s=0.8, owner_prefix="u5")[0]
+        self.assertIsInstance(fifth, dict)
+        self.assertEqual(fifth["server_id"], "srv-ai02")
+        self.assertTrue(fifth["created_new_group"])
+
+    def test_expired_active_lease_excluded_from_candidates(self):
+        self._add_asr_server("srv-ai", gpus=(0,), per_card=4)
+        with imagehub._cluster_cv:
+            imagehub._cluster_leases["lease-exp"] = {
+                "lease_id": "lease-exp", "server_id": "srv-ai",
+                "domain": "ASR",
+                "group_id": placement.make_group_id("ASR", MODEL, [0]),
+                "gpus": {0}, "workers": 4, "mem_budget_mb": 0,
+                "epoch": 1, "state": "active",
+                "expires_at": time.time() - 5, "created": time.time() - 10,
+            }
+        self.assertEqual(
+            imagehub._cluster_placement_candidates("ASR", MODEL), [])
+
 
 if __name__ == "__main__":
     unittest.main()
