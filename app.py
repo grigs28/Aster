@@ -16407,6 +16407,14 @@ def api_cluster_renew(req: dict, request: Request):
         updated["expires_at"] = (time.time() + ttl) if ttl else 0.0
         _cluster_write_lease(updated)
         l["expires_at"] = updated["expires_at"]
+    try:
+        mgr = _placement_manager_instance
+        if mgr is not None:
+            mgr.renew_lease_placements(lid, int(epoch),
+                                       updated["expires_at"])
+    except Exception:
+        logger.warning("租约续期延长 placement 有效期失败", exc_info=True)
+    _cluster_object_grant_extend(lid, int(epoch))
     return {"ok": True, "expires_at": l["expires_at"]}
 
 
@@ -16439,7 +16447,18 @@ def api_cluster_lease_acquire(req: dict, request: Request):
 # ==================== 中心放置运行时（0.39.83 Task6） ====================
 _placement_manager_instance = None
 _placement_manager_lock = threading.RLock()
-_CLUSTER_PLACEMENT_TTL_S = 600.0
+try:
+    _CLUSTER_PLACEMENT_TTL_S = max(60.0, min(3600.0, float(
+        os.environ.get("IMAGEHUB_PLACEMENT_TTL_S", "600"))))
+except (TypeError, ValueError):
+    _CLUSTER_PLACEMENT_TTL_S = 600.0
+try:
+    _CLUSTER_ADOPTED_PLACEMENT_TTL_S = max(
+        _CLUSTER_PLACEMENT_TTL_S,
+        min(86400.0, float(os.environ.get(
+            "IMAGEHUB_ADOPTED_PLACEMENT_TTL_S", "7200"))))
+except (TypeError, ValueError):
+    _CLUSTER_ADOPTED_PLACEMENT_TTL_S = max(_CLUSTER_PLACEMENT_TTL_S, 7200.0)
 
 
 def _placement_candidates_for(domain, model, input_servers, now):
@@ -16974,6 +16993,7 @@ def _get_placement_manager():
                 queue_limit=lambda: _queue_limit(),
                 queue_timeout=lambda: _queue_timeout(),
                 placement_ttl_s=_CLUSTER_PLACEMENT_TTL_S,
+                adopted_placement_ttl_s=_CLUSTER_ADOPTED_PLACEMENT_TTL_S,
                 pump_workers=1)
         return _placement_manager_instance
 
@@ -17980,7 +18000,7 @@ def _cluster_object_grant_put(placement_id, placement):
         owner = str((placement or {}).get("owner") or "")
         if not pid or not sid or not dom or not owner:
             return
-        if dom != "TTS":
+        if dom not in ("IMG", "VID", "TTS", "ASR", "OCR", "PADDLEOCR"):
             return
         lease_id = str((placement or {}).get("lease_id") or "")
         epoch = int((placement or {}).get("epoch") or 0)
@@ -18019,6 +18039,28 @@ def _cluster_object_grant_put(placement_id, placement):
         logger.debug("placement object grant 写入失败", exc_info=True)
 
 
+def _cluster_object_grant_extend(lease_id, epoch):
+    """租约续期时滑动延长对应结果注册授权有效期（仍为有界 TTL）。"""
+    try:
+        lid = str(lease_id or "")
+        if not lid:
+            return
+        ep = int(epoch)
+        exp = time.time() + _CLUSTER_OBJECT_GRANT_TTL_S
+        conn = db()
+        try:
+            _cluster_object_grant_ensure(conn)
+            conn.execute(
+                "UPDATE cluster_object_grants SET expires_at=? "
+                "WHERE lease_id=? AND epoch=? AND expires_at<?",
+                (exp, lid, ep, exp))
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception:
+        logger.debug("placement object grant 续期失败", exc_info=True)
+
+
 def _cluster_object_grant_get(placement_id, server_id):
     try:
         pid = str(placement_id or "")
@@ -18039,7 +18081,8 @@ def _cluster_object_grant_get(placement_id, server_id):
             return None
         if str(row[0] or "") != sid:
             return None
-        if str(row[1] or "").upper() != "TTS":
+        grant_dom = str(row[1] or "").upper()
+        if grant_dom not in ("IMG", "VID", "TTS", "ASR", "OCR", "PADDLEOCR"):
             return None
         if float(row[5] or 0.0) <= now:
             return None
@@ -18065,13 +18108,18 @@ def _cluster_object_grant_get(placement_id, server_id):
                 or srv.get("drain") is True):
             return None
         _domains = srv.get("domains")
-        if isinstance(_domains, dict) and "TTS" in _domains:
-            _dc = _domains.get("TTS")
+        if isinstance(_domains, dict):
+            _dc = _domains.get(grant_dom)
+            if _dc is None:
+                for _dk, _dv in _domains.items():
+                    if str(_dk).upper() == grant_dom:
+                        _dc = _dv
+                        break
             if _dc is False or (isinstance(_dc, dict)
                                 and _dc.get("enabled") is False):
                 return None
         return {"placement_id": pid, "server_id": sid,
-                "domain": "TTS", "owner": str(row[2] or ""),
+                "domain": grant_dom, "owner": str(row[2] or ""),
                 "lease_id": lid, "epoch": ep}
     except Exception:
         return None
@@ -18113,7 +18161,11 @@ def _cluster_object_resolve_placement(placement_id, server_id):
         if str(p_state.get("server_id") or "") != str(server_id or ""):
             raise HTTPException(410, "placement 不属于当前节点")
     grant = _cluster_object_grant_get(placement_id, server_id)
-    if isinstance(grant, dict) and grant.get("domain") == "TTS":
+    if isinstance(grant, dict):
+        if (isinstance(p_state, dict) and p_state.get("domain")
+                and str(p_state.get("domain")).upper()
+                != str(grant.get("domain") or "").upper()):
+            raise HTTPException(410, "placement 不存在或已过期")
         return grant
     raise HTTPException(410, "placement 不存在或已过期")
 

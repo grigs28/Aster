@@ -370,6 +370,7 @@ class PlacementManager:
                  lease_lookup_fn=None, lease_tx_fn=None,
                  lease_cleanup_fn=None, queue_limit=500,
                  queue_timeout=600.0, placement_ttl_s=600.0,
+                 adopted_placement_ttl_s=None,
                  clock=time.time, mono_clock=time.monotonic,
                  id_factory=None, pump_workers=1,
                  attempt_check_fn=None, attempt_put_fn=None,
@@ -419,6 +420,11 @@ class PlacementManager:
         self._queue_limit = queue_limit
         self._queue_timeout = queue_timeout
         self._placement_ttl_s = float(placement_ttl_s)
+        if adopted_placement_ttl_s is None:
+            self._adopted_placement_ttl_s = self._placement_ttl_s
+        else:
+            self._adopted_placement_ttl_s = max(
+                self._placement_ttl_s, float(adopted_placement_ttl_s))
         self._clock = clock
         self._mono_clock = mono_clock
         self._id_factory = id_factory or self._new_placement_id
@@ -689,12 +695,14 @@ class PlacementManager:
                         (self._lease_placements.get(lid) or set())):
                     # 租约已显式释放/清理：该 placement 不再占用组容量
                     continue
-                exp = p.get("expires_at") or 0.0
-                try:
-                    if exp and float(exp) <= float(clock_now):
+                if not (p.get("state") == STATE_DOMAIN_OWNED
+                        and p.get("adopted") is True):
+                    exp = p.get("expires_at") or 0.0
+                    try:
+                        if exp and float(exp) <= float(clock_now):
+                            continue
+                    except (TypeError, ValueError):
                         continue
-                except (TypeError, ValueError):
-                    continue
                 sid = p.get("server_id")
                 dom = p.get("domain")
                 gid = p.get("group_id")
@@ -707,6 +715,36 @@ class PlacementManager:
                 key = (sid, dom.upper(), gid)
                 out[key] = out.get(key, 0) + 1
             return out
+
+    def renew_lease_placements(self, lease_id, epoch, expires_at):
+        """租约续期时同步延长已关联 placement 有效期（长同步请求不被 TTL 强杀）。"""
+        lid = str(lease_id or "")
+        try:
+            ep = int(epoch)
+            exp = float(expires_at)
+        except (TypeError, ValueError):
+            return 0
+        if not lid or ep < 0 or not math.isfinite(exp) or exp <= 0:
+            return 0
+        n = 0
+        with self._lock:
+            now = self._clock()
+            for pid in list(self._lease_placements.get(lid) or ()):
+                p = self._placements.get(pid)
+                if not isinstance(p, dict):
+                    continue
+                if (str(p.get("lease_id") or "") != lid
+                        or int(p.get("epoch") or 0) != ep):
+                    continue
+                if p.get("state") not in (STATE_CENTER_DISPATCHING,
+                                          STATE_DOMAIN_OWNED):
+                    continue
+                cur = float(p.get("expires_at") or 0.0)
+                new_exp = max(cur, exp, now + self._adopted_placement_ttl_s)
+                if new_exp > cur:
+                    p["expires_at"] = new_exp
+                    n += 1
+        return n
 
     def get_placement(self, placement_id: Any):
         claims = []
@@ -1059,6 +1097,13 @@ class PlacementManager:
             })
             self._lease_adoptions.setdefault(p["lease_id"], set()).add(pid)
             self._queue_tombstone_locked(p)
+        # 已 adopt 的长同步请求：有效期按 adopted_placement_ttl_s 延长（有界可配），
+        # 后续由租约续期继续延长，避免 600s 默认 TTL 被 sweep 提前过期。
+        try:
+            cur_exp = float(p.get("expires_at") or 0.0)
+        except (TypeError, ValueError):
+            cur_exp = 0.0
+        p["expires_at"] = max(cur_exp, now + self._adopted_placement_ttl_s)
         epoch = p["epoch"]
         expires_at = 0.0
         if isinstance(lease, dict):

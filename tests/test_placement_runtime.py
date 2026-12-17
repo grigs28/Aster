@@ -2329,21 +2329,41 @@ class _RuntimeAppHttpTests(_RuntimeAppTestCase):
                 dict(obj, local_id="task-2")]},
             headers={"X-Agent-Token": TOK_B})
         self.assertEqual(r.status_code, 404, r.text)
-        # placement 10 分钟/TTL 过期后对象注册 410
+        # FI2：已 adopt 的长同步请求不再被 600s/短 placement TTL 提前强杀
         time.sleep(0.08)
         r = self.client.post(
             "/api/cluster/objects/register",
             json={"placement_id": p["placement_id"], "objects": [
                 dict(obj, local_id="task-3")]},
             headers={"X-Agent-Token": TOK_A})
-        self.assertEqual(r.status_code, 410, r.text)
+        self.assertEqual(r.status_code, 200, r.text)
+        # 即使 placement 记录过期（adopted + active lease + 有界 grant 有效），
+        # 非 TTS 也可经 grant 回落注册
+        mgr = imagehub._get_placement_manager()
+        with mgr._lock:
+            mgr._placements[p["placement_id"]]["expires_at"] = time.time() - 1
+        r = self.client.post(
+            "/api/cluster/objects/register",
+            json={"placement_id": p["placement_id"], "objects": [
+                dict(obj, local_id="task-4")]},
+            headers={"X-Agent-Token": TOK_A})
+        self.assertEqual(r.status_code, 200, r.text)
         # 响应结束关闭 placement 后也 410，但租约不按请求释放
         p2 = self._place("OCR", "mineru", owner="user:alice", wait_s=0)
-        imagehub._get_placement_manager().finish_placement(p2["placement_id"])
+        mgr.finish_placement(p2["placement_id"])
         r = self._adopt(TOK_A, **self._adopt_payload(p2))
         self.assertEqual(r.status_code, 410, r.text)
         self.assertEqual(imagehub._cluster_leases[p2["lease_id"]]["state"],
                          "active")
+        # 租约失效/过期后即使 adopted + grant 也拒绝注册（410）
+        imagehub._cluster_leases[p["lease_id"]]["expires_at"] = (
+            time.time() - 5)
+        r = self.client.post(
+            "/api/cluster/objects/register",
+            json={"placement_id": p["placement_id"], "objects": [
+                dict(obj, local_id="task-5")]},
+            headers={"X-Agent-Token": TOK_A})
+        self.assertEqual(r.status_code, 410, r.text)
 
     def test_unknown_drain_reserved_and_no_lease_waiter_reuse(self):
         self._setup_model("IMG", "qwen", gpus=(0,), workers=1, cards=1)
@@ -3280,3 +3300,63 @@ class _RuntimeAppHttpTests(_RuntimeAppTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class _Fi2AdoptedPlacementTests(unittest.IsolatedAsyncioTestCase):
+    def _mgr(self, backend, **kw):
+        mgr = placement_runtime.PlacementManager(
+            backend.candidates_fn, backend.acquire_fn,
+            release_fn=backend.release_fn,
+            lease_lookup_fn=backend.lease_lookup_fn,
+            lease_tx_fn=backend.lease_tx_fn,
+            queue_limit=50, queue_timeout=2.0,
+            placement_ttl_s=kw.get("placement_ttl_s", 600.0),
+            adopted_placement_ttl_s=kw.get("adopted_placement_ttl_s", 7200.0),
+            clock=kw.get("clock", time.time))
+        self.addCleanup(mgr.shutdown)
+        return mgr
+
+    async def test_adopted_long_request_not_swept_occupancy_kept_and_renew(self):
+        clock = {"t": time.time()}
+        backend = _FakeLeaseBackend(reuse=True)
+        backend.add("IMG", "qwen", server_id="srv-a", group_id="grp-a",
+                    gpus=(0,), workers=1, cards=1, capacity=1)
+        mgr = self._mgr(backend, placement_ttl_s=600.0,
+                        adopted_placement_ttl_s=7200.0,
+                        clock=lambda: clock["t"])
+        base = clock["t"]
+        p = await mgr.place("IMG", "qwen", "user:a", wait_s=0,
+                            placement_ttl_s=600.0)
+        payload = {
+            "placement_id": p["placement_id"],
+            "request_id": p["request_id"], "attempt_id": p["attempt_id"],
+            "domain": "IMG", "model": "qwen", "group_id": "grp-a",
+            "gpus": [0], "workers": 1, "mem_budget_mb": 0,
+        }
+        d = mgr.adopt(payload, server_id="srv-a")
+        lid, ep = d["lease_id"], d["epoch"]
+        p_after = mgr.get_placement(p["placement_id"])
+        self.assertTrue(p_after["adopted"])
+        # adopt 后有效期按 adopted TTL 延长（非 600s 强杀）
+        self.assertGreaterEqual(p_after["expires_at"], base + 7200.0 - 1.0)
+        # 700s 后（超过默认 placement TTL）仍 DOMAIN_OWNED，占用仍在，可解析
+        clock["t"] = base + 700.0
+        self.assertEqual(mgr.get_placement(p["placement_id"])["state"],
+                         placement_runtime.STATE_DOMAIN_OWNED)
+        occ = mgr.group_occupancy(now=clock["t"])
+        self.assertEqual(occ.get(("srv-a", "IMG", "grp-a")), 1)
+        res = mgr.resolve_placement(p["placement_id"], "srv-a")
+        self.assertEqual(res["domain"], "IMG")
+        # 租约续期延长 placement 有效期
+        self.assertGreaterEqual(
+            mgr.renew_lease_placements(lid, ep, base + 10000.0), 1)
+        clock["t"] = base + 9000.0
+        self.assertEqual(mgr.get_placement(p["placement_id"])["state"],
+                         placement_runtime.STATE_DOMAIN_OWNED)
+        # 完成/结束前占用不提前消失
+        self.assertEqual(
+            mgr.group_occupancy(now=clock["t"]).get(
+                ("srv-a", "IMG", "grp-a")), 1)
+        mgr.finish_placement(p["placement_id"])
+        self.assertEqual(mgr.group_occupancy(now=clock["t"]).get(
+            ("srv-a", "IMG", "grp-a"), 0), 0)
