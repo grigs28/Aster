@@ -1,0 +1,709 @@
+"""Task9 组1：ASR 节点 adopt、形状校验与组租约生命周期。
+
+只跑聚焦：真实 endpoint/adopt/组账本/后台线程，仅 mock 外部副作用
+（中心 HTTP、ASR 网关、nvidia-smi/进程探测），不启动真实模型或网关。
+"""
+
+import contextlib
+import copy
+import json
+import os
+import tempfile
+import threading
+import time
+import urllib.error
+from unittest import mock
+
+import pytest
+
+TMP = tempfile.mkdtemp(prefix="imagehub-asr-placement-")
+os.environ.setdefault("IMAGEHUB_DB", os.path.join(TMP, "imagehub.db"))
+os.environ.setdefault("IMAGEHUB_OUTPUT", os.path.join(TMP, "output"))
+os.environ.setdefault("IMAGEHUB_RUN", os.path.join(TMP, "run"))
+os.environ.setdefault("IMAGEHUB_THUMBS", os.path.join(TMP, "thumbs"))
+os.environ.setdefault("IMAGEHUB_SETTINGS", os.path.join(TMP, "settings.json"))
+
+import app as imagehub  # noqa: E402
+import placement  # noqa: E402
+from fastapi.testclient import TestClient  # noqa: E402
+from starlette.requests import Request  # noqa: E402
+
+
+def _request(headers, path="/v1/audio/transcriptions", method="POST"):
+    items = []
+    for k, v in headers.items():
+        items.append((k.lower().encode(), str(v).encode()))
+    scope = {
+        "type": "http", "asgi": {"version": "3.0"},
+        "http_version": "1.1", "method": method, "scheme": "https",
+        "path": path, "raw_path": path.encode(),
+        "query_string": b"", "headers": items,
+        "client": ("127.0.0.1", 12345),
+        "server": ("127.0.0.1", 5569), "session": {},
+    }
+    return Request(scope, lambda: None)
+
+
+def _group_id(model, gpus):
+    return placement.make_group_id("ASR", model, list(gpus))
+
+
+def _headers(model="qwen3-asr-1.7b", gpus=(0,), workers=1, mem=0,
+             placement_id="plc_task9", request_id="req-1", attempt_id="att-1",
+             group_id=None):
+    return {
+        "X-Aster-Placement-Id": placement_id,
+        "X-Aster-Request-Id": request_id,
+        "X-Aster-Attempt-Id": attempt_id,
+        "X-Aster-Model": model,
+        "X-Aster-Group-Id": group_id or _group_id(model, gpus),
+        "X-Aster-Gpus": json.dumps(list(gpus)),
+        "X-Aster-Workers": str(workers),
+        "X-Aster-Mem-Budget-Mb": str(mem),
+    }
+
+
+def _adopt_response(model="qwen3-asr-1.7b", gpus=(0,), workers=1, mem=0,
+                    lease_id="lease-asr-a", epoch=1, group_id=None,
+                    server_id="srv-asr"):
+    return {
+        "ok": True, "lease_id": lease_id, "epoch": epoch,
+        "server_id": server_id, "domain": "ASR", "model": model,
+        "group_id": group_id or _group_id(model, gpus),
+        "gpus": sorted(gpus), "workers": workers,
+        "mem_budget_mb": mem, "expires_at": time.time() + 1800,
+    }
+
+
+_REAL_START_RENEWER = imagehub._asr_group_start_renewer \
+    if hasattr(imagehub, "_asr_group_start_renewer") else None
+_REAL_START_RELEASE_RETRY = imagehub._asr_group_start_release_retry \
+    if hasattr(imagehub, "_asr_group_start_release_retry") else None
+
+
+def _use_real_group_threads(monkeypatch):
+    monkeypatch.setattr(imagehub, "_asr_group_start_renewer",
+                        _REAL_START_RENEWER)
+    monkeypatch.setattr(imagehub, "_asr_group_start_release_retry",
+                        _REAL_START_RELEASE_RETRY)
+
+
+def _wait_until(pred, timeout=3.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            if pred():
+                return True
+        except Exception:
+            pass
+        time.sleep(0.02)
+    try:
+        return bool(pred())
+    except Exception:
+        return False
+
+
+def _shutdown_asr_group_threads():
+    events = []
+    threads = []
+    if not hasattr(imagehub, "_ASR_GROUP_THREADS"):
+        return
+    with imagehub._ASR_GROUPS_LOCK:
+        events.extend(list(imagehub._ASR_GROUP_STOP.values()))
+        for item in imagehub._ASR_GROUP_THREADS.values():
+            if not isinstance(item, dict):
+                continue
+            rs = item.get("release_stop")
+            if rs is not None:
+                events.append(rs)
+            for key in ("renew", "release"):
+                t = item.get(key)
+                if t is not None:
+                    threads.append(t)
+    for ev in events:
+        try:
+            ev.set()
+        except Exception:
+            pass
+    for t in threads:
+        try:
+            t.join(0.5)
+        except Exception:
+            pass
+    with imagehub._ASR_GROUPS_LOCK:
+        imagehub._ASR_GROUP_STOP.clear()
+        imagehub._ASR_GROUP_THREADS.clear()
+
+
+def _configure_asr_model(monkeypatch, model="qwen3-asr-1.7b", gpus=(0,),
+                         workers_map=None, workers=1, cards=1,
+                         concurrency=None, enabled=True):
+    row = {"enabled": enabled, "gpus": list(gpus), "workers": workers,
+           "cards": cards}
+    if concurrency is not None:
+        row["concurrency"] = concurrency
+    if workers_map is not None:
+        row["workers_map"] = {str(k): int(v)
+                              for k, v in workers_map.items()}
+    asr_models = dict(imagehub._settings.get("asr_models") or {})
+    asr_models[model] = row
+    monkeypatch.setitem(imagehub._settings, "asr_models", asr_models)
+    local_domains = dict(imagehub._settings.get("local_domains") or {})
+    local_domains["ASR"] = True
+    monkeypatch.setitem(imagehub._settings, "local_domains", local_domains)
+
+
+class _Center:
+    """假中心租约接口：记录路径；acquire 一律视为违规。"""
+
+    def __init__(self, adopt=None, *, release_error=None, lease_for=None):
+        self.adopt = adopt
+        self.release_error = release_error
+        self.lease_for = lease_for or (lambda _p: "lease-asr-a")
+        self.calls = []
+        self.lock = threading.Lock()
+
+    def __call__(self, path, payload, timeout=30):
+        with self.lock:
+            self.calls.append((path, copy.deepcopy(payload)))
+        if path.endswith("/acquire"):
+            raise AssertionError("placement 请求不得二次 acquire(default)")
+        if path.endswith("/adopt"):
+            if isinstance(self.adopt, Exception):
+                raise self.adopt
+            if self.adopt is None:
+                return {
+                    "ok": True,
+                    "lease_id": self.lease_for(payload), "epoch": 1,
+                    "server_id": "srv-asr", "domain": payload["domain"],
+                    "model": payload["model"],
+                    "group_id": payload["group_id"],
+                    "gpus": list(payload["gpus"]),
+                    "workers": payload["workers"],
+                    "mem_budget_mb": payload["mem_budget_mb"],
+                    "expires_at": time.time() + 1800,
+                }
+            return copy.deepcopy(self.adopt)
+        if path.endswith("/release") or path.endswith("/renew"):
+            if self.release_error is not None:
+                raise self.release_error
+            return {"ok": True}
+        raise AssertionError(path)
+
+    def paths(self):
+        with self.lock:
+            return [p for p, _ in self.calls]
+
+
+def _patch_center(monkeypatch, center):
+    monkeypatch.setattr(imagehub, "_node_center_creds",
+                        lambda: ("https://center", "agent-token"))
+    monkeypatch.setattr(imagehub, "_center_lease_post", center)
+
+
+@pytest.fixture(autouse=True)
+def asr_env(monkeypatch):
+    old_role = imagehub.APP_ROLE
+    old_settings = copy.deepcopy(imagehub._settings)
+    old_cfg = copy.deepcopy(getattr(imagehub, "_CLUSTER_CFG", {}))
+    old_groups = copy.deepcopy(getattr(imagehub, "_ASR_GROUPS", {}))
+    old_threads = dict(getattr(imagehub, "_ASR_GROUP_THREADS", {}) or {})
+    old_stop = dict(getattr(imagehub, "_ASR_GROUP_STOP", {}) or {})
+    old_active = getattr(imagehub, "_asr_active", 0)
+    _shutdown_asr_group_threads()
+    imagehub.APP_ROLE = "node"
+    if hasattr(imagehub, "_ASR_GROUPS"):
+        with imagehub._ASR_GROUPS_LOCK:
+            imagehub._ASR_GROUPS.clear()
+            imagehub._ASR_GROUP_THREADS.clear()
+            imagehub._ASR_GROUP_STOP.clear()
+    imagehub._asr_active = 0
+    monkeypatch.setattr(imagehub, "_asr_group_start_renewer",
+                        lambda entry=None: None, raising=False)
+    monkeypatch.setattr(imagehub, "_asr_group_start_release_retry",
+                        lambda entry=None: None, raising=False)
+    monkeypatch.setattr(imagehub, "_tts_gpu_compute_apps", lambda: [])
+    monkeypatch.setattr(imagehub, "_read_proc_argv", lambda _pid: [])
+    yield
+    imagehub.APP_ROLE = old_role
+    imagehub._settings.clear()
+    imagehub._settings.update(old_settings)
+    if hasattr(imagehub, "_CLUSTER_CFG"):
+        imagehub._CLUSTER_CFG.clear()
+        imagehub._CLUSTER_CFG.update(old_cfg)
+    _shutdown_asr_group_threads()
+    if hasattr(imagehub, "_ASR_GROUPS"):
+        with imagehub._ASR_GROUPS_LOCK:
+            imagehub._ASR_GROUPS.clear()
+            imagehub._ASR_GROUPS.update(old_groups)
+            imagehub._ASR_GROUP_THREADS.clear()
+            imagehub._ASR_GROUP_THREADS.update(old_threads)
+            imagehub._ASR_GROUP_STOP.clear()
+            imagehub._ASR_GROUP_STOP.update(old_stop)
+    imagehub._asr_active = old_active
+
+
+class _FakeHeaders:
+    def __init__(self, ctype="application/json"):
+        self.ctype = ctype
+
+    def get_content_type(self):
+        return self.ctype
+
+
+class _FakeResp:
+    def __init__(self, body, ctype="application/json"):
+        self._body = body if isinstance(body, bytes) else body.encode()
+        self.headers = _FakeHeaders(ctype)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def read(self, n=-1):
+        if n is None or n < 0:
+            out, self._body = self._body, b""
+            return out
+        out, self._body = self._body[:n], self._body[n:]
+        return out
+
+
+# ---------------------------------------------------------------------------
+# 1. adopt 后才加载/排队，禁止二次 acquire；cards=1/workers_map 不误算多卡
+# ---------------------------------------------------------------------------
+
+def test_asr_adopt_only_never_acquires_default(monkeypatch):
+    _configure_asr_model(monkeypatch, "qwen3-asr-1.7b", [0], {"0": 1}, 1)
+    center = _Center()
+    _patch_center(monkeypatch, center)
+    ctx = imagehub._asr_adopt_placement(
+        _request(_headers()), "qwen3-asr-1.7b")
+    assert ctx is not None
+    assert ctx["lease_id"] == "lease-asr-a"
+    assert ctx["epoch"] == 1
+    assert ctx["domain"] == "ASR"
+    assert ctx["server_id"] == "srv-asr"
+    assert center.paths() == ["/api/cluster/lease/adopt"]
+    payload = center.calls[0][1]
+    assert payload == {
+        "placement_id": "plc_task9", "request_id": "req-1",
+        "attempt_id": "att-1", "domain": "ASR",
+        "model": "qwen3-asr-1.7b", "group_id": _group_id(
+            "qwen3-asr-1.7b", [0]), "gpus": [0], "workers": 1,
+        "mem_budget_mb": 0,
+    }
+    entry = imagehub._asr_group_snapshot("lease-asr-a")
+    assert entry["group_id"] == _group_id("qwen3-asr-1.7b", [0])
+    assert entry["model"] == "qwen3-asr-1.7b"
+    assert entry["gpus"] == [0]
+    assert entry["users"] == 1
+    imagehub._asr_group_release_ref("lease-asr-a")
+
+
+def test_asr_endpoint_adopts_before_session_and_gateway(monkeypatch):
+    model = "qwen3-asr-1.7b"
+    _configure_asr_model(monkeypatch, model, [0], {"0": 1}, 1)
+    center = _Center()
+    _patch_center(monkeypatch, center)
+    monkeypatch.setattr(imagehub, "_tts_authed", lambda *a, **k: True)
+    events = []
+
+    orig_center = center
+
+    def rec_center(path, payload, timeout=30):
+        events.append("adopt")
+        return orig_center(path, payload, timeout)
+
+    monkeypatch.setattr(imagehub, "_center_lease_post", rec_center)
+
+    @contextlib.contextmanager
+    def fake_session(timeout=900):
+        events.append("session")
+        yield
+
+    monkeypatch.setattr(imagehub, "_asr_resource_session", fake_session)
+
+    class _Opener:
+        def __call__(self, req, timeout=None):
+            events.append("gateway")
+            assert req.full_url.endswith("/v1/audio/transcriptions")
+            return _FakeResp(b'{"text":"hi","duration":1.0}')
+
+    monkeypatch.setattr(imagehub.urllib.request, "urlopen", _Opener())
+    monkeypatch.setitem(imagehub._settings, "api_store",
+                        {"image": True, "video": True, "voice": True,
+                         "asr": False})
+    c = TestClient(imagehub.app)
+    hdr = _headers(model=model, placement_id="plc_ep1")
+    r = c.post("/v1/audio/transcriptions", headers=hdr,
+               data={"model": model, "language": "auto",
+                     "response_format": "json"},
+               files={"file": ("a.wav", b"RIFF", "audio/wav")})
+    assert r.status_code == 200, r.text
+    assert r.json() == {"text": "hi", "duration": 1.0}
+    assert events == ["adopt", "session", "gateway"]
+    assert "/api/cluster/lease/acquire" not in center.paths()
+    assert imagehub._asr_group_snapshot("lease-asr-a") is not None
+    assert imagehub._asr_group_snapshot("lease-asr-a")["users"] == 0
+
+
+def test_asr_endpoint_not_admitted_never_loads_or_queues(monkeypatch):
+    model = "qwen3-asr-1.7b"
+    _configure_asr_model(monkeypatch, model, [0], {"0": 1}, 1)
+    err = urllib.error.HTTPError(
+        "https://center/api/cluster/lease/adopt", 410, "expired", {}, None)
+    center = _Center(adopt=err)
+    _patch_center(monkeypatch, center)
+    monkeypatch.setattr(imagehub, "_tts_authed", lambda *a, **k: True)
+    called = []
+
+    @contextlib.contextmanager
+    def fake_session(timeout=900):
+        called.append("session")
+        yield
+
+    monkeypatch.setattr(imagehub, "_asr_resource_session", fake_session)
+    monkeypatch.setattr(
+        imagehub.urllib.request, "urlopen",
+        lambda *a, **k: (_ for _ in ()).throw(
+            AssertionError("not_admitted must not call gateway")))
+    c = TestClient(imagehub.app)
+    r = c.post("/v1/audio/transcriptions",
+               headers=_headers(model=model, placement_id="plc_ep2"),
+               data={"model": model, "language": "auto",
+                     "response_format": "json"},
+               files={"file": ("a.wav", b"RIFF", "audio/wav")})
+    assert r.status_code == 400
+    assert r.json() == {"error": "not_admitted", "executed": False,
+                        "placement_id": "plc_ep2"}
+    assert called == []
+    assert center.paths() == ["/api/cluster/lease/adopt"]
+    assert imagehub._asr_group_snapshot("lease-asr-a") is None
+
+
+def test_asr_endpoint_post_adopt_failure_is_plain_error_not_not_admitted(
+        monkeypatch):
+    model = "qwen3-asr-1.7b"
+    _configure_asr_model(monkeypatch, model, [0], {"0": 1}, 1)
+    center = _Center()
+    _patch_center(monkeypatch, center)
+    monkeypatch.setattr(imagehub, "_tts_authed", lambda *a, **k: True)
+
+    @contextlib.contextmanager
+    def failing_session(timeout=900):
+        raise imagehub.HTTPException(503, "ASR 网关不可达")
+        yield
+
+    monkeypatch.setattr(imagehub, "_asr_resource_session", failing_session)
+    c = TestClient(imagehub.app)
+    r = c.post("/v1/audio/transcriptions",
+               headers=_headers(model=model, placement_id="plc_ep3"),
+               data={"model": model, "language": "auto",
+                     "response_format": "json"},
+               files={"file": ("a.wav", b"RIFF", "audio/wav")})
+    assert r.status_code == 503
+    body = r.json()
+    assert body.get("error") != "not_admitted"
+    assert "not_admitted" not in json.dumps(body)
+    entry = imagehub._asr_group_snapshot("lease-asr-a")
+    assert entry is not None and entry["users"] == 0
+
+
+def test_asr_shape_mismatch_rejected_before_adopt_no_execution(monkeypatch):
+    _configure_asr_model(monkeypatch, "qwen3-asr-1.7b", [0], {"0": 1}, 1)
+    center = _Center()
+    _patch_center(monkeypatch, center)
+    pid = "plc_badshape"
+    hdr = _headers(gpus=(0,), workers=2, placement_id=pid)
+    with pytest.raises(imagehub._TTSNotAdmitted) as ei:
+        imagehub._asr_adopt_placement(_request(hdr), "qwen3-asr-1.7b")
+    assert ei.value.status_code == 400
+    assert imagehub._tts_not_admitted_body(ei.value) == {
+        "error": "not_admitted", "executed": False, "placement_id": pid}
+    assert center.paths() == []
+    # 未配置/禁用模型或域同样未接单拒绝
+    with pytest.raises(imagehub._TTSNotAdmitted):
+        imagehub._asr_adopt_placement(
+            _request(_headers(model="paraformer-zh",
+                              placement_id="plc_badmodel")),
+            "paraformer-zh")
+    assert center.paths() == []
+
+
+def test_asr_cards1_and_workers_map_not_miscounted_as_multicard(monkeypatch):
+    model = "qwen3-asr-1.7b"
+    _configure_asr_model(monkeypatch, model, [0, 1],
+                         {"0": 1, "1": 2}, workers=2, cards=1)
+    groups = placement.group_candidates(
+        imagehub._cluster_local_server_cfg(), "ASR", model, None)
+    by_gid = {g["group_id"]: g for g in groups}
+    assert len(groups) == 2
+    g0 = by_gid[_group_id(model, [0])]
+    g1 = by_gid[_group_id(model, [1])]
+    assert g0["gpus"] == [0] and g0["workers"] == 1 and g0["cards"] == 1
+    assert g1["gpus"] == [1] and g1["workers"] == 2 and g1["cards"] == 1
+
+    center = _Center(lease_for=lambda p: "lease-g" + str(p["gpus"][0]))
+    _patch_center(monkeypatch, center)
+    ctx0 = imagehub._asr_adopt_placement(
+        _request(_headers(gpus=(0,), workers=1, placement_id="plc_g0")),
+        model)
+    ctx1 = imagehub._asr_adopt_placement(
+        _request(_headers(gpus=(1,), workers=2, placement_id="plc_g1")),
+        model)
+    assert ctx0["gpus"] == [0] and ctx0["workers"] == 1
+    assert ctx1["gpus"] == [1] and ctx1["workers"] == 2
+    # 多卡/错误 worker 形状必须拒绝（cards=1 不得当成多卡组）
+    for gpus, workers in (((0, 1), 3), ((1,), 1), ((0,), 2)):
+        with pytest.raises(imagehub._TTSNotAdmitted) as ei:
+            imagehub._asr_adopt_placement(
+                _request(_headers(gpus=gpus, workers=workers,
+                                  placement_id="plc_bad_"
+                                  + "_".join(map(str, gpus)))),
+                model)
+        assert ei.value.status_code == 400
+    assert [p for p, _ in center.calls] == [
+        "/api/cluster/lease/adopt", "/api/cluster/lease/adopt"]
+    imagehub._asr_group_release_ref("lease-g0")
+    imagehub._asr_group_release_ref("lease-g1")
+
+
+def test_asr_legacy_request_without_headers_untouched(monkeypatch):
+    model = "qwen3-asr-1.7b"
+    _configure_asr_model(monkeypatch, model, [0], {"0": 1}, 1)
+    center = _Center()
+    _patch_center(monkeypatch, center)
+    monkeypatch.setattr(imagehub, "_tts_authed", lambda *a, **k: True)
+    events = []
+
+    @contextlib.contextmanager
+    def fake_session(timeout=900):
+        events.append("session")
+        yield
+
+    monkeypatch.setattr(imagehub, "_asr_resource_session", fake_session)
+
+    class _Opener:
+        def __call__(self, req, timeout=None):
+            events.append("gateway")
+            return _FakeResp(b'{"text":"legacy"}')
+
+    monkeypatch.setattr(imagehub.urllib.request, "urlopen", _Opener())
+    monkeypatch.setitem(imagehub._settings, "api_store",
+                        {"image": True, "video": True, "voice": True,
+                         "asr": False})
+    c = TestClient(imagehub.app)
+    r = c.post("/v1/audio/transcriptions",
+               data={"model": model, "language": "auto",
+                     "response_format": "json"},
+               files={"file": ("a.wav", b"RIFF", "audio/wav")})
+    assert r.status_code == 200, r.text
+    assert r.json() == {"text": "legacy"}
+    assert events == ["session", "gateway"]
+    assert center.calls == []
+    assert imagehub._asr_group_snapshot("lease-asr-a") is None
+
+
+def test_asr_adopt_contract_error_mapping(monkeypatch):
+    model = "qwen3-asr-1.7b"
+    _configure_asr_model(monkeypatch, model, [0], {"0": 1}, 1)
+    monkeypatch.setattr(imagehub, "_node_center_creds",
+                        lambda: ("https://center", "agent-token"))
+    for code, want in ((404, 400), (409, 400), (410, 400),
+                       (429, 429), (503, 503)):
+        def fail(*a, _code=code, **k):
+            raise urllib.error.HTTPError(
+                "https://center", _code, "x", {}, None)
+        monkeypatch.setattr(imagehub, "_center_lease_post", fail)
+        with pytest.raises(imagehub._TTSNotAdmitted) as ei:
+            imagehub._asr_adopt_placement(
+                _request(_headers(placement_id=f"plc_{code}")), model)
+        assert ei.value.status_code == want
+        assert ei.value.placement_id == f"plc_{code}"
+
+    def netfail(*a, **k):
+        raise TimeoutError("lost")
+
+    monkeypatch.setattr(imagehub, "_center_lease_post", netfail)
+    with pytest.raises(imagehub.HTTPException) as ei:
+        imagehub._asr_adopt_placement(
+            _request(_headers(placement_id="plc_net")), model)
+    assert not isinstance(ei.value, imagehub._TTSNotAdmitted)
+    assert ei.value.status_code == 503
+
+
+def test_asr_adopt_bad_shape_response_keeps_releasable_orphan(monkeypatch):
+    model = "qwen3-asr-1.7b"
+    _configure_asr_model(monkeypatch, model, [0], {"0": 1}, 1)
+    center = _Center(adopt=_adopt_response(
+        lease_id="lease-orph", gpus=(1,)))
+    _patch_center(monkeypatch, center)
+    with pytest.raises(imagehub.HTTPException) as ei:
+        imagehub._asr_adopt_placement(
+            _request(_headers(placement_id="plc_orph")), model)
+    assert not isinstance(ei.value, imagehub._TTSNotAdmitted)
+    entry = imagehub._asr_group_snapshot("lease-orph")
+    assert entry is not None
+    assert entry["orphan_only"] is True
+    assert entry["releasing"] is True and entry["stopping"] is True
+    assert entry["users"] == 0
+    # 孤儿不得再次被 adopt
+    with pytest.raises(imagehub.HTTPException) as ei2:
+        imagehub._asr_adopt_placement(
+            _request(_headers(placement_id="plc_orph2")), model)
+    assert not isinstance(ei2.value, imagehub._TTSNotAdmitted)
+
+
+def test_asr_group_renew_4xx_revokes_and_releases_on_ref_zero(monkeypatch):
+    model = "qwen3-asr-1.7b"
+    _configure_asr_model(monkeypatch, model, [0], {"0": 1}, 1)
+    center = _Center()
+    _patch_center(monkeypatch, center)
+    ctx = imagehub._asr_adopt_placement(
+        _request(_headers(placement_id="plc_rev")), model)
+    assert ctx["lease_id"] == "lease-asr-a"
+
+    class _FakeEvent:
+        def __init__(self, returns):
+            self.returns = list(returns)
+
+        def wait(self, _t):
+            return self.returns.pop(0) if self.returns else True
+
+        def is_set(self):
+            return False
+
+        def set(self):
+            self.returns = [True]
+
+    with imagehub._ASR_GROUPS_LOCK:
+        imagehub._ASR_GROUP_STOP["lease-asr-a"] = _FakeEvent([False])
+
+    err = urllib.error.HTTPError(
+        "https://center/api/cluster/lease/renew", 409, "stale", {}, None)
+    monkeypatch.setattr(
+        imagehub, "_center_lease_post",
+        lambda *a, **k: (_ for _ in ()).throw(err))
+    imagehub._asr_group_keepalive("lease-asr-a", 1)
+    entry = imagehub._asr_group_snapshot("lease-asr-a")
+    assert entry["accepting"] is False
+    assert entry["stopping"] is True and entry["releasing"] is True
+    assert "/api/cluster/lease/release" not in center.paths()
+    monkeypatch.setattr(imagehub, "_center_lease_post", center)
+    # 引用归零后触发释放重试（本用例同步执行重试逻辑以便断言）
+    monkeypatch.setattr(
+        imagehub, "_asr_group_release_verified",
+        lambda _entry: True)
+
+    def sync_retry(entry=None):
+        if isinstance(entry, dict):
+            imagehub._asr_group_release_current(
+                entry["id"], int(entry.get("epoch") or 0))
+
+    monkeypatch.setattr(imagehub, "_asr_group_start_release_retry",
+                        sync_retry)
+    imagehub._asr_group_release_ref("lease-asr-a")
+    assert "/api/cluster/lease/release" in center.paths()
+    assert imagehub._asr_group_snapshot("lease-asr-a") is None
+
+
+def test_asr_group_release_real_background_thread_and_fail_closed(monkeypatch):
+    _use_real_group_threads(monkeypatch)
+    model = "qwen3-asr-1.7b"
+    _configure_asr_model(monkeypatch, model, [0], {"0": 1}, 1)
+    center = _Center()
+    _patch_center(monkeypatch, center)
+    ctx = imagehub._asr_adopt_placement(
+        _request(_headers(placement_id="plc_rel")), model)
+    assert ctx["lease_id"] == "lease-asr-a"
+    with imagehub._ASR_GROUPS_LOCK:
+        t_renew = imagehub._ASR_GROUP_THREADS["lease-asr-a"]["renew"]
+    assert _wait_until(lambda: t_renew.is_alive())
+
+    # 正常引用归零不自动释放持久组
+    imagehub._asr_group_release_ref("lease-asr-a")
+    assert "/api/cluster/lease/release" not in center.paths()
+    # fail-closed：卸载核验未通过不得向中心 release
+    monkeypatch.setattr(imagehub, "_asr_group_release_verified",
+                        lambda _entry: False)
+    with imagehub._ASR_GROUPS_LOCK:
+        imagehub._ASR_GROUPS["lease-asr-a"].update(
+            releasing=True, stopping=True, accepting=False)
+    assert imagehub._asr_group_release_current("lease-asr-a", 1) is False
+    assert "/api/cluster/lease/release" not in center.paths()
+    assert imagehub._asr_group_snapshot("lease-asr-a") is not None
+    # 核验通过后真实后台线程完成 release 并清理账本/keepalive
+    monkeypatch.setattr(imagehub, "_asr_group_release_verified",
+                        lambda _entry: True)
+    gate = threading.Event()
+    entered = threading.Event()
+
+    def blocked_center(path, payload, timeout=30):
+        if path.endswith("/release"):
+            entered.set()
+            gate.wait(3)
+        return center(path, payload, timeout)
+
+    monkeypatch.setattr(imagehub, "_center_lease_post", blocked_center)
+    entry = imagehub._asr_group_snapshot("lease-asr-a")
+    imagehub._asr_group_start_release_retry(entry)
+    assert entered.wait(3)
+    gate.set()
+    assert _wait_until(
+        lambda: "/api/cluster/lease/release" in center.paths(), 3.0)
+    assert _wait_until(
+        lambda: imagehub._asr_group_snapshot("lease-asr-a") is None, 3.0)
+    assert _wait_until(lambda: not t_renew.is_alive(), 3.0)
+    releases = [b for p, b in center.calls if p.endswith("/release")]
+    assert releases == [{"lease_id": "lease-asr-a", "epoch": 1,
+                         "domain": "ASR"}]
+
+
+def test_asr_adopt_and_release_serialized(monkeypatch):
+    model = "qwen3-asr-1.7b"
+    _configure_asr_model(monkeypatch, model, [0], {"0": 1}, 1)
+    center = _Center()
+    _patch_center(monkeypatch, center)
+    ctx = imagehub._asr_adopt_placement(
+        _request(_headers(placement_id="plc_ser")), model)
+    imagehub._asr_group_release_ref("lease-asr-a")
+    with imagehub._ASR_GROUPS_LOCK:
+        imagehub._ASR_GROUPS["lease-asr-a"].update(
+            releasing=True, stopping=True, accepting=False)
+    monkeypatch.setattr(imagehub, "_asr_group_release_verified",
+                        lambda _entry: True)
+    gate = threading.Event()
+    entered = threading.Event()
+
+    def blocked_center(path, payload, timeout=30):
+        if path.endswith("/release"):
+            entered.set()
+            gate.wait(3)
+        return center(path, payload, timeout)
+
+    monkeypatch.setattr(imagehub, "_center_lease_post", blocked_center)
+    rel_thread = threading.Thread(
+        target=lambda: imagehub._asr_group_release_current(
+            "lease-asr-a", 1))
+    rel_thread.start()
+    assert entered.wait(3)
+    adopt_done = threading.Event()
+
+    def do_adopt():
+        imagehub._asr_adopt_placement(
+            _request(_headers(placement_id="plc_ser2",
+                              group_id=_group_id(model, [0]))), model)
+        adopt_done.set()
+
+    t = threading.Thread(target=do_adopt)
+    t.start()
+    time.sleep(0.1)
+    # 释放核验/中心 release 期间不得并发重新安装同一 lease 状态
+    assert not adopt_done.is_set()
+    gate.set()
+    rel_thread.join(3)
+    t.join(3)
+    assert adopt_done.is_set()
+    assert imagehub._asr_group_snapshot("lease-asr-a") is not None

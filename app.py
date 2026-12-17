@@ -3978,12 +3978,22 @@ def _tts_worker_release_confirmed(port, st):
         return False
 
 
-def _asr_gateway_unload():
+def _asr_gateway_unload(mark_groups=True):
     """释放 ASR；ASR 有活动任务时返回 409，不强行卸载。
 
     图像/TTS 入口每次都会调用本函数；ASR 明确空闲（无 loaded/running）时
     直接跳过，避免网关日志里“不停的卸载”。状态查不到时仍按原逻辑调用。
+    网关确认空闲/已卸载且当前无 ASR 在途请求时，通知 ASR 组账本推进已就绪
+    持久组的整组释放（Task9；mark_groups=False 供内部/测试显式禁用）。
     """
+    def _done():
+        if mark_groups and _asr_active == 0 and _ASR_GROUPS:
+            try:
+                _asr_groups_mark_unloaded()
+            except Exception:
+                logger.warning("ASR 组释放标记失败", exc_info=True)
+        return True
+
     try:
         with urllib.request.urlopen(ASR_GATEWAY_URL + "/api/models",
                                     timeout=5) as r:
@@ -3992,7 +4002,7 @@ def _asr_gateway_unload():
         if models and not any(
                 int(m.get("running") or 0) or int(m.get("loaded") or 0)
                 for m in models.values() if isinstance(m, dict)):
-            return True
+            return _done()
     except Exception:
         pass
     try:
@@ -4003,7 +4013,7 @@ def _asr_gateway_unload():
                      "X-Api-Key": ASR_GATEWAY_KEY})
         with urllib.request.urlopen(rq, timeout=60) as r:
             r.read()
-        return True
+        return _done()
     except urllib.error.HTTPError as e:
         return False
     except Exception:
@@ -20557,6 +20567,777 @@ def _img_group_release_current(lid, ep):
         return True
 
 
+
+# ==================== ASR 节点 adopt 与组租约（0.39.85 Task9） ====================
+# ASR 网关（5577）内部有自己的 queue_sched/worker 池；携带 X-Aster-Placement-Id
+# 的请求必须先向中心 adopt（绝不回退 acquire），形状不符在 adopt 前明确
+# not_admitted(400, executed=false)；adopt 成功后才进入本地资源窗口与网关加载/排队。
+# 组账本按 lease_id/epoch 独立管理：请求结束只减引用，持久组不按请求释放；
+# 租约撤销/网关卸载核验通过后才整组释放。无 placement 头的 legacy 请求不进入本段。
+_ASR_GROUPS = {}              # store key -> 组租约 entry（adopt 后安装）
+_ASR_GROUPS_LOCK = threading.RLock()
+_ASR_RELEASE_LOCK = threading.Lock()
+_ASR_GROUP_THREADS = {}       # store key -> {"renew": Thread, "release": Thread}
+_ASR_GROUP_STOP = {}          # store key -> threading.Event（keepalive 停止事件）
+_ASR_GROUP_STATE_FIELDS = (
+    "accepting", "stopping", "releasing", "release_pending",
+    "release_reason", "center_released",
+)
+
+
+def _asr_group_key(entry):
+    if not isinstance(entry, dict):
+        return ""
+    return str(entry.get("_store_key") or entry.get("id") or "")
+
+
+def _asr_group_lookup_locked(lease_id, epoch=None):
+    """按 (lease_id, epoch) 定位组记录；支持同 lease_id 的隔离 key。"""
+    key = str(lease_id or "")
+    primary = _ASR_GROUPS.get(key)
+    if epoch is None:
+        if primary is not None:
+            return primary
+        for item in _ASR_GROUPS.values():
+            if str(item.get("id") or "") == key:
+                return item
+        return None
+    try:
+        ep = int(epoch)
+    except (TypeError, ValueError):
+        return None
+    if primary is not None and int(primary.get("epoch") or 0) == ep:
+        return primary
+    for item in _ASR_GROUPS.values():
+        if (item is not primary and str(item.get("id") or "") == key
+                and int(item.get("epoch") or 0) == ep):
+            return item
+    return None
+
+
+def _asr_group_bump_locked(entry):
+    if isinstance(entry, dict):
+        entry["state_gen"] = int(entry.get("state_gen") or 0) + 1
+
+
+def _asr_group_state(entry):
+    if not isinstance(entry, dict):
+        return None
+    out = {}
+    for field in _ASR_GROUP_STATE_FIELDS:
+        out[field] = entry.get(field)
+    out["users"] = int(entry.get("users") or 0)
+    out["epoch"] = int(entry.get("epoch") or 0)
+    out["store_key"] = _asr_group_key(entry)
+    out["state_gen"] = int(entry.get("state_gen") or 0)
+    out["gpus"] = list(entry.get("gpus") or [])
+    return out
+
+
+def _asr_group_snapshot(lease_id, epoch=None):
+    with _ASR_GROUPS_LOCK:
+        entry = _asr_group_lookup_locked(lease_id, epoch)
+        return copy.deepcopy(entry) if entry is not None else None
+
+
+def _asr_group_stop_event_locked(key):
+    ev = _ASR_GROUP_STOP.get(key)
+    if ev is None:
+        ev = threading.Event()
+        _ASR_GROUP_STOP[key] = ev
+    return ev
+
+
+def _asr_group_stop_keepalive_locked(entry):
+    if not isinstance(entry, dict):
+        return
+    key = _asr_group_key(entry)
+    if not key:
+        return
+    ev = _ASR_GROUP_STOP.pop(key, None)
+    if ev is not None:
+        ev.set()
+
+
+def _asr_group_cancel_release_retry_locked(entry):
+    if not isinstance(entry, dict):
+        return
+    key = _asr_group_key(entry)
+    threads = _ASR_GROUP_THREADS.get(key) or {}
+    ev = threads.get("release_stop")
+    if ev is not None:
+        ev.set()
+
+
+def _asr_group_new_entry_locked(meta, lid, ep, exp, users=1,
+                               accepting=True, stopping=False,
+                               releasing=False, store_key=None,
+                               orphan_only=False, server_id=""):
+    entry = {
+        "id": str(lid), "epoch": int(ep), "expires": float(exp),
+        "domain": "ASR", "model": meta["model"],
+        "group_id": meta["group_id"], "gpus": list(meta["gpus"]),
+        "workers": int(meta["workers"]),
+        "mem_budget_mb": int(meta["mem_budget_mb"]),
+        "placement_id": meta["placement_id"],
+        "server_id": str(server_id or ""),
+        "users": int(users), "accepting": bool(accepting),
+        "stopping": bool(stopping), "releasing": bool(releasing),
+        "release_pending": False, "center_released": False,
+        "release_reason": "orphan" if orphan_only else None,
+        "orphan_only": bool(orphan_only), "state_gen": 0,
+        "created": time.time(),
+    }
+    key = str(store_key) if store_key is not None else str(lid)
+    if store_key is not None:
+        entry["_store_key"] = key
+    _ASR_GROUPS[key] = entry
+    _ASR_GROUP_STOP.pop(key, None)
+    return entry
+
+
+def _asr_group_new_orphan_locked(meta, lid, ep, exp, server_id=""):
+    """adopt 已获中心成功但本地无法安装时的可释放孤儿；同 (lid, ep) 幂等。"""
+    lid = str(lid)
+    ep = int(ep)
+    existing = _asr_group_lookup_locked(lid, ep)
+    if existing is not None:
+        return existing if existing.get("orphan_only") else None
+    store_key = None
+    if lid in _ASR_GROUPS:
+        base = f"{lid}:{ep}"
+        store_key = base
+        idx = 1
+        while store_key in _ASR_GROUPS:
+            store_key = f"{base}:{idx}"
+            idx += 1
+    return _asr_group_new_entry_locked(
+        meta, lid, ep, exp, users=0, accepting=False, stopping=True,
+        releasing=True, store_key=store_key, orphan_only=True,
+        server_id=server_id)
+
+
+def _asr_group_orphan_conflict_locked(meta, lid, ep, exp, detail,
+                                      server_id=""):
+    orphan = _asr_group_new_orphan_locked(
+        meta, lid, ep, exp, server_id=server_id)
+    if orphan is None:
+        raise HTTPException(503, "ASR 组 lease 已被占用，未新增待释放记录")
+    exc = HTTPException(409, detail)
+    exc.orphan_entry = orphan
+    return exc
+
+
+def _asr_group_binding_plan(meta):
+    """按本地有效 ASR 配置校验不可变组形状（不另造口径）。
+
+    ASR 的 cards 固定 1，workers_map 非空时按每卡 worker 数（缺 key 卡=0）
+    生成逐卡独立组；多卡/错误 worker/错误 group_id 一律未接单拒绝。
+    """
+    pid = meta["placement_id"]
+    model = meta["model"]
+    gid = meta["group_id"]
+    gpus = list(meta["gpus"])
+    if model not in ASR_CFG_MODELS:
+        raise _TTSNotAdmitted(400, pid, "不支持的 ASR 模型")
+    try:
+        cfg = _cluster_local_server_cfg()
+    except Exception:
+        cfg = {}
+    dom_cfg = ((cfg.get("domains") or {}).get("ASR")
+               if isinstance(cfg, dict) else None)
+    if not isinstance(dom_cfg, dict) or dom_cfg.get("enabled") is not True:
+        raise _TTSNotAdmitted(400, pid, "ASR 域未启用")
+    try:
+        groups = placement.group_candidates(cfg, "ASR", model, None)
+    except Exception:
+        groups = []
+    matched = None
+    for g in groups:
+        if isinstance(g, dict) and g.get("group_id") == gid:
+            matched = g
+            break
+    if matched is None:
+        raise _TTSNotAdmitted(400, pid, "模型/组未在本节点配置")
+    if (sorted(int(g) for g in (matched.get("gpus") or [])) != gpus
+            or int(matched.get("workers") or 0) != int(meta["workers"])
+            or int(matched.get("mem") or 0) != int(meta["mem_budget_mb"])):
+        raise _TTSNotAdmitted(400, pid, "配置组形状与 placement 不匹配")
+    if int(matched.get("cards") or 0) != len(gpus):
+        raise _TTSNotAdmitted(400, pid, "配置组卡数与 placement 不匹配")
+    return {"model": model, "group_id": gid, "gpus": gpus,
+            "workers": int(meta["workers"]),
+            "mem_budget_mb": int(meta["mem_budget_mb"])}
+
+
+def _asr_group_install_adopt_locked(d, meta, server_id=""):
+    """中心 adopt 已成功后安装本地组；任何失败保持普通 HTTPException。"""
+    lid = d["lease_id"]
+    ep = d["epoch"]
+    exp = float(d["expires_at"])
+    existing = _ASR_GROUPS.get(lid)
+    if existing is not None:
+        if int(existing.get("epoch") or 0) != ep:
+            raise _asr_group_orphan_conflict_locked(
+                meta, lid, ep, exp, "同 lease_id epoch 不匹配",
+                server_id=server_id)
+        if (existing.get("orphan_only")
+                or not existing.get("accepting", True)
+                or existing.get("stopping") or existing.get("releasing")):
+            raise HTTPException(503, "ASR 组已停止新放置")
+        existing["users"] = int(existing.get("users") or 0) + 1
+        existing["expires"] = max(float(existing.get("expires") or 0.0), exp)
+        existing["accepting"] = True
+        existing["stopping"] = False
+        existing["releasing"] = False
+        existing["release_pending"] = False
+        existing["release_reason"] = None
+        existing["superseded_by"] = None
+        _asr_group_bump_locked(existing)
+        return existing
+    if _asr_group_lookup_locked(lid, ep) is not None:
+        raise HTTPException(503, "ASR 组已停止新放置")
+    for other in list(_ASR_GROUPS.values()):
+        if other.get("orphan_only"):
+            continue
+        if other.get("group_id") == meta["group_id"]:
+            raise _asr_group_orphan_conflict_locked(
+                meta, lid, ep, exp, "同组已存在其它 active 租约",
+                server_id=server_id)
+    return _asr_group_new_entry_locked(
+        meta, lid, ep, exp, users=1, server_id=server_id)
+
+
+def _asr_adopt_placement(request, model=None):
+    """携带 X-Aster-Placement-Id 时只向中心 adopt，绝不回退 acquire(default)。"""
+    meta = _tts_placement_meta_from_request(request, model)
+    if meta is None:
+        return None
+    pid = meta["placement_id"]
+    plan = _asr_group_binding_plan(meta)
+    if APP_ROLE != "node":
+        raise _TTSNotAdmitted(503, pid, "仅节点角色支持 placement adopt")
+    center, token = _node_center_creds()
+    if not center or not token:
+        raise _TTSNotAdmitted(503, pid, "节点缺少中心地址或 Agent 令牌")
+    payload = {
+        "placement_id": pid, "request_id": meta["request_id"],
+        "attempt_id": meta["attempt_id"], "domain": "ASR",
+        "model": meta["model"], "group_id": meta["group_id"],
+        "gpus": list(meta["gpus"]), "workers": int(meta["workers"]),
+        "mem_budget_mb": int(meta["mem_budget_mb"]),
+    }
+    pending_orphans = []
+    entry = None
+    try:
+        with _ASR_RELEASE_LOCK:
+            try:
+                d = _center_lease_post(
+                    "/api/cluster/lease/adopt", payload, timeout=15)
+            except urllib.error.HTTPError as e:
+                if e.code in (404, 409, 410):
+                    status = 400
+                elif e.code in (400, 429, 503):
+                    status = e.code
+                else:
+                    status = 503
+                logger.warning(f"ASR adopt 失败: HTTP {e.code}")
+                raise _TTSNotAdmitted(status, pid,
+                                      f"adopt HTTP {e.code}") from e
+            except Exception as e:
+                logger.warning(f"ASR adopt 结果不明: {str(e)[:160]}")
+                raise HTTPException(
+                    503, "ASR adopt 结果不明（中心响应丢失）") from e
+            if not isinstance(d, dict) or d.get("ok") is not True:
+                raise HTTPException(502, "ASR adopt 响应非法")
+            lid = d.get("lease_id")
+            ep = d.get("epoch")
+            exp = d.get("expires_at")
+            lid_ok = (isinstance(lid, str) and bool(lid) and len(lid) <= 128
+                      and not any(ord(c) < 32 or ord(c) == 127 for c in lid))
+            ep_ok = (not isinstance(ep, bool) and isinstance(ep, int)
+                     and ep >= 0)
+            exp_ok = (not isinstance(exp, bool)
+                      and isinstance(exp, (int, float))
+                      and math.isfinite(float(exp)) and float(exp) >= 0)
+            shape_ok = (
+                str(d.get("domain") or "").upper() == "ASR"
+                and d.get("model") == meta["model"]
+                and d.get("group_id") == meta["group_id"]
+                and list(d.get("gpus") or []) == list(meta["gpus"])
+                and d.get("workers") == int(meta["workers"])
+                and d.get("mem_budget_mb") == int(meta["mem_budget_mb"]))
+            if not (lid_ok and ep_ok and exp_ok and shape_ok):
+                orphan = None
+                if lid_ok and ep_ok:
+                    with _ASR_GROUPS_LOCK:
+                        existing = [e for e in _ASR_GROUPS.values()
+                                    if isinstance(e, dict)
+                                    and str(e.get("id") or "") == lid]
+                        if not existing:
+                            orphan = _asr_group_new_entry_locked(
+                                meta, lid, ep,
+                                float(exp) if exp_ok else 0.0, users=0,
+                                accepting=False, stopping=True,
+                                releasing=True, orphan_only=True)
+                        else:
+                            for e in existing:
+                                if e.get("orphan_only"):
+                                    orphan = copy.deepcopy(e)
+                                    break
+                if orphan is not None:
+                    pending_orphans.append(orphan)
+                raise HTTPException(
+                    502, "ASR adopt 响应形状不匹配，已保留本地待释放记录")
+            server_id = ""
+            raw_sid = d.get("server_id")
+            if (isinstance(raw_sid, str) and raw_sid
+                    and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}",
+                                     raw_sid)):
+                server_id = raw_sid
+            clean = {"lease_id": lid, "epoch": ep, "expires_at": float(exp),
+                     "domain": "ASR", "model": meta["model"],
+                     "group_id": meta["group_id"],
+                     "gpus": list(meta["gpus"]),
+                     "workers": int(meta["workers"]),
+                     "mem_budget_mb": int(meta["mem_budget_mb"])}
+            orphan = None
+            try:
+                with _ASR_GROUPS_LOCK:
+                    same_lid = [e for e in _ASR_GROUPS.values()
+                                if isinstance(e, dict)
+                                and str(e.get("id") or "") == lid]
+                    if any(e.get("orphan_only") for e in same_lid):
+                        raise HTTPException(
+                            503, "同租约本地待释放记录尚未回收")
+                    entry = next(
+                        (e for e in same_lid
+                         if int(e.get("epoch") or 0) == int(ep)), None)
+                    if entry is not None and (
+                            entry.get("domain") != "ASR"
+                            or entry.get("model") != meta["model"]
+                            or entry.get("group_id") != meta["group_id"]):
+                        raise HTTPException(
+                            409, "同 lease_id 对应不同组，拒绝复用")
+                    if entry is None:
+                        entry = _asr_group_install_adopt_locked(
+                            clean, meta, server_id=server_id)
+                    else:
+                        entry = _asr_group_install_adopt_locked(
+                            clean, meta, server_id=server_id)
+                    _asr_group_bump_locked(entry)
+            except HTTPException as exc:
+                orphan = getattr(exc, "orphan_entry", None)
+                if orphan is not None:
+                    pending_orphans.append(copy.deepcopy(orphan))
+                raise
+    finally:
+        while pending_orphans:
+            _asr_group_start_release_retry(pending_orphans.pop(0))
+    _asr_group_start_renewer(entry)
+    return {
+        "entry": entry, "placement_id": pid,
+        "request_id": meta["request_id"], "attempt_id": meta["attempt_id"],
+        "domain": "ASR", "model": meta["model"],
+        "group_id": meta["group_id"], "gpus": list(meta["gpus"]),
+        "workers": int(meta["workers"]),
+        "mem_budget_mb": int(meta["mem_budget_mb"]),
+        "lease_id": entry["id"], "epoch": int(entry["epoch"]),
+        "expires_at": float(entry["expires"]),
+        "server_id": entry.get("server_id") or "",
+        "plan": plan,
+    }
+
+
+@contextlib.contextmanager
+def _asr_pre_adopt_errors(request):
+    """携带 placement 的请求在 adopt 前的输入校验失败转 not_admitted(400)。"""
+    pid = _tts_header_str(request, _TTS_PLACE_HEADER)
+    if not pid:
+        yield
+        return
+    try:
+        yield
+    except (_TTSNotAdmitted, HTTPException) as exc:
+        if isinstance(exc, _TTSNotAdmitted):
+            raise
+        detail = getattr(exc, "detail", "")
+        if not isinstance(detail, str):
+            try:
+                detail = json.dumps(detail, ensure_ascii=False)
+            except Exception:
+                detail = str(detail)
+        raise _TTSNotAdmitted(400, pid[:256], detail[:200]) from exc
+
+
+def _asr_reject_unhandled_placement(request,
+                                    reason="该 ASR 入口尚未支持 placement"):
+    pid = _tts_header_str(request, _TTS_PLACE_HEADER)
+    if pid:
+        raise _TTSNotAdmitted(400, pid[:256], reason)
+
+
+def _asr_group_start_renewer(entry):
+    """组租约续期：等待/驻留期间每 600s 续 1800s；中心 4xx 视为撤销。"""
+    if not isinstance(entry, dict) or not entry.get("id"):
+        return
+    lid = str(entry.get("id"))
+    ep = int(entry.get("epoch") or 0)
+    key = _asr_group_key(entry) or lid
+    with _ASR_GROUPS_LOCK:
+        old_ev = _ASR_GROUP_STOP.pop(key, None)
+        if old_ev is not None:
+            old_ev.set()
+        ev = threading.Event()
+        _ASR_GROUP_STOP[key] = ev
+        threads = _ASR_GROUP_THREADS.setdefault(key, {})
+        t = threading.Thread(target=_asr_group_keepalive,
+                             args=(lid, ep, ev), daemon=True,
+                             name=f"asr-group-renew-{lid[:12]}")
+        threads["renew"] = t
+        t.start()
+
+
+def _asr_group_keepalive(lid, ep, stop_ev=None):
+    if stop_ev is None:
+        with _ASR_GROUPS_LOCK:
+            entry0 = _asr_group_lookup_locked(lid, ep)
+            key0 = (_asr_group_key(entry0) if entry0 is not None
+                    else str(lid))
+            stop_ev = _ASR_GROUP_STOP.get(key0)
+            if stop_ev is None:
+                stop_ev = _asr_group_stop_event_locked(key0)
+    while True:
+        if stop_ev.wait(600):
+            return
+        ready = None
+        with _ASR_GROUPS_LOCK:
+            if stop_ev.is_set():
+                return
+            entry = _asr_group_lookup_locked(lid, ep)
+            if entry is None or int(entry.get("epoch") or 0) != int(ep):
+                return
+            if entry.get("releasing"):
+                continue
+        try:
+            d = _center_lease_post(
+                "/api/cluster/lease/renew",
+                {"lease_id": lid, "epoch": int(ep), "domain": "ASR",
+                 "ttl_s": 1800}, timeout=15)
+        except urllib.error.HTTPError as e:
+            if 400 <= e.code < 500:
+                logger.warning(
+                    f"ASR 组租约已撤销（HTTP {e.code}）：{lid}:{ep}，停止新放置")
+                with _ASR_GROUPS_LOCK:
+                    entry = _asr_group_lookup_locked(lid, ep)
+                    if (entry is not None
+                            and int(entry.get("epoch") or 0) == int(ep)):
+                        entry["accepting"] = False
+                        entry["stopping"] = True
+                        entry["releasing"] = True
+                        entry["release_reason"] = "revoked"
+                        _asr_group_bump_locked(entry)
+                        _asr_group_stop_keepalive_locked(entry)
+                        if not entry.get("users"):
+                            ready = copy.deepcopy(entry)
+                if ready is not None:
+                    _asr_group_start_release_retry(ready)
+                return
+            continue
+        except Exception:
+            continue
+        with _ASR_GROUPS_LOCK:
+            entry = _asr_group_lookup_locked(lid, ep)
+            if (entry is not None
+                    and int(entry.get("epoch") or 0) == int(ep)):
+                try:
+                    exp = float((d or {}).get("expires_at") or 0.0)
+                except (TypeError, ValueError):
+                    exp = 0.0
+                if exp > 0:
+                    entry["expires"] = exp
+
+
+def _asr_group_release_ref(lease_id):
+    """请求结束：引用减一；持久组不按请求释放，仅推进已标记释放的组。"""
+    lid = str(lease_id or "")
+    ready = None
+    with _ASR_GROUPS_LOCK:
+        entry = _asr_group_lookup_locked(lid)
+        if entry is None:
+            return
+        entry["users"] = max(0, int(entry.get("users") or 0) - 1)
+        _asr_group_bump_locked(entry)
+        if entry["users"] == 0 and (
+                entry.get("releasing") or entry.get("stopping")
+                or entry.get("release_pending")):
+            entry["releasing"] = True
+            entry["stopping"] = True
+            if not entry.get("release_reason"):
+                entry["release_reason"] = "pending"
+            _asr_group_bump_locked(entry)
+            _asr_group_stop_keepalive_locked(entry)
+            ready = copy.deepcopy(entry)
+    if ready is not None:
+        _asr_group_start_release_retry(ready)
+
+
+def _asr_groups_mark_unloaded():
+    """ASR 网关已确认卸载/空闲：把引用为 0 的持久组标为待释放并启动重试。"""
+    ready = []
+    with _ASR_GROUPS_LOCK:
+        for entry in _ASR_GROUPS.values():
+            if entry.get("orphan_only"):
+                continue
+            if int(entry.get("users") or 0) != 0:
+                continue
+            entry["accepting"] = False
+            entry["stopping"] = True
+            entry["releasing"] = True
+            entry["release_pending"] = True
+            entry["release_reason"] = entry.get("release_reason") or "gateway_idle"
+            _asr_group_bump_locked(entry)
+            _asr_group_stop_keepalive_locked(entry)
+            ready.append(copy.deepcopy(entry))
+    for item in ready:
+        _asr_group_start_release_retry(item)
+    return len(ready)
+
+
+def _asr_gateway_json_snapshot(path, timeout=2.0):
+    try:
+        timeout = float(timeout)
+    except (TypeError, ValueError):
+        return None
+    if timeout <= 0:
+        return None
+    timeout = min(2.0, timeout)
+    try:
+        rq = urllib.request.Request(
+            ASR_GATEWAY_URL + path,
+            headers={"X-Api-Key": ASR_GATEWAY_KEY})
+        with _AGENT_OPENER.open(rq, timeout=timeout) as r:
+            data = json.loads(r.read())
+    except Exception:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _asr_gateway_models_snapshot(timeout=2.0):
+    return _asr_gateway_json_snapshot("/api/models", timeout=timeout)
+
+
+def _asr_gateway_detail_snapshot(timeout=2.0):
+    return _asr_gateway_json_snapshot("/api/status/detail", timeout=timeout)
+
+
+def _asr_group_release_verified(entry):
+    """整组释放前核验（fail-closed）：网关队列空闲、组卡无已加载 worker、
+    组卡无残留计算进程；任一来源缺测/非法均不确认。"""
+    if not isinstance(entry, dict):
+        return False
+    if entry.get("orphan_only"):
+        return True
+    gpus = set(int(g) for g in (entry.get("gpus") or []))
+    model = str(entry.get("model") or "")
+    if not gpus or not model:
+        return False
+    snap = _asr_queue_snapshot(timeout=2.0)
+    if not isinstance(snap, dict):
+        return False
+    targets = snap.get("targets")
+    if not isinstance(targets, dict):
+        return False
+    loading_total = snap.get("loading_total")
+    if (isinstance(loading_total, bool)
+            or not isinstance(loading_total, int) or loading_total != 0):
+        return False
+    for target, node in targets.items():
+        if not isinstance(target, str) or not target.startswith("asr:"):
+            continue
+        if not isinstance(node, dict):
+            return False
+        active = node.get("active")
+        waiting = node.get("waiting")
+        if (isinstance(active, bool) or not isinstance(active, int)
+                or active != 0):
+            return False
+        if (isinstance(waiting, bool) or not isinstance(waiting, int)
+                or waiting != 0):
+            return False
+    models = _asr_gateway_models_snapshot(timeout=2.0)
+    if not isinstance(models, dict) or models.get("ok") is not True:
+        return False
+    mrow = (models.get("models") or {}).get(model) \
+        if isinstance(models.get("models"), dict) else None
+    if not isinstance(mrow, dict):
+        return False
+    workers = mrow.get("workers")
+    if not isinstance(workers, list):
+        return False
+    for w in workers:
+        if not isinstance(w, dict):
+            return False
+        wg = w.get("gpus")
+        alive = w.get("alive")
+        if (not isinstance(wg, list)
+                or any(isinstance(g, bool) or not isinstance(g, int) or g < 0
+                       for g in wg)):
+            return False
+        if not isinstance(alive, bool):
+            return False
+        if set(wg) & gpus and alive:
+            return False
+    detail = _asr_gateway_detail_snapshot(timeout=2.0)
+    if not isinstance(detail, dict) or detail.get("ok") is not True:
+        return False
+    dmodels = detail.get("models")
+    if not isinstance(dmodels, dict):
+        return False
+    drow = dmodels.get(model)
+    if not isinstance(drow, list):
+        return False
+    for item in drow:
+        if not isinstance(item, dict):
+            return False
+        ig = item.get("gpus")
+        if (not isinstance(ig, list)
+                or any(isinstance(g, bool) or not isinstance(g, int) or g < 0
+                       for g in ig)):
+            return False
+        if set(ig) & gpus:
+            return False
+    apps = _tts_gpu_compute_apps()
+    if apps is None:
+        return False
+    for _pid, idx in apps:
+        if idx in gpus:
+            return False
+    return True
+
+
+def _asr_group_release_once(entry):
+    """整组释放：核验 -> 中心 release；释放前复核 entry 仍存在/仍释放/无引用。"""
+    lid = str(entry.get("id") or "")
+    ep = int(entry.get("epoch") or 0)
+    with _ASR_GROUPS_LOCK:
+        cur = _asr_group_lookup_locked(lid, ep)
+        if (cur is None or not cur.get("releasing")
+                or cur.get("users")
+                or int(cur.get("epoch") or 0) != ep):
+            return False
+        snap = copy.deepcopy(cur)
+    if not _asr_group_release_verified(snap):
+        raise RuntimeError("ASR 组服务/显存未确认释放")
+    with _ASR_GROUPS_LOCK:
+        cur = _asr_group_lookup_locked(lid, ep)
+        if (cur is None or not cur.get("releasing")
+                or cur.get("users")
+                or int(cur.get("epoch") or 0) != ep):
+            return False
+        if _asr_group_state(cur) != _asr_group_state(snap):
+            return False
+        _asr_group_bump_locked(cur)
+    try:
+        _center_lease_post(
+            "/api/cluster/lease/release",
+            {"lease_id": lid, "epoch": ep, "domain": "ASR"}, timeout=15)
+    except urllib.error.HTTPError as e:
+        if e.code != 404:
+            raise
+    with _ASR_GROUPS_LOCK:
+        cur = _asr_group_lookup_locked(lid, ep)
+        if cur is not None:
+            cur["center_released"] = True
+            _asr_group_bump_locked(cur)
+    return True
+
+
+def _asr_group_finish_release(lid, ep):
+    events = []
+    with _ASR_GROUPS_LOCK:
+        cur = _asr_group_lookup_locked(lid, ep)
+        if cur is None:
+            return
+        key = _asr_group_key(cur)
+        _ASR_GROUPS.pop(key, None)
+        threads = _ASR_GROUP_THREADS.pop(key, None)
+        if isinstance(threads, dict):
+            rs = threads.get("release_stop")
+            if rs is not None:
+                events.append(rs)
+        ev = _ASR_GROUP_STOP.pop(key, None)
+        if ev is not None:
+            events.append(ev)
+    for ev in events:
+        ev.set()
+
+
+def _asr_group_release_current(lid, ep):
+    """整组释放（单飞）：持 _ASR_RELEASE_LOCK 与 adopt 串行化。"""
+    with _ASR_RELEASE_LOCK:
+        with _ASR_GROUPS_LOCK:
+            cur = _asr_group_lookup_locked(lid, ep)
+            if cur is None:
+                return True
+            if not cur.get("releasing"):
+                return True
+            if cur.get("users"):
+                return False
+        try:
+            done = _asr_group_release_once(cur)
+        except Exception as e:
+            logger.warning(f"ASR 组安全释放未完成: {str(e)[:160]}")
+            return False
+        if not done:
+            return False
+        _asr_group_finish_release(lid, int(ep))
+        return True
+
+
+def _asr_group_start_release_retry(entry):
+    """启动释放重试线程：独立 release_stop 事件，不复用 keepalive 事件。"""
+    if not isinstance(entry, dict):
+        return
+    lid = str(entry.get("id") or "")
+    ep = int(entry.get("epoch") or 0)
+    with _ASR_GROUPS_LOCK:
+        cur = _asr_group_lookup_locked(lid, ep)
+        if (cur is None or not cur.get("releasing")
+                or cur.get("users")):
+            return
+        key = _asr_group_key(cur)
+        threads = _ASR_GROUP_THREADS.setdefault(key, {})
+        t = threads.get("release")
+        old_stop = threads.get("release_stop")
+        if (t is not None and t.is_alive()
+                and not (old_stop is not None and old_stop.is_set())):
+            return
+        stop_ev = threading.Event()
+        threads["release_stop"] = stop_ev
+        t = threading.Thread(target=_asr_group_release_retry,
+                             args=(lid, ep, key, stop_ev), daemon=True,
+                             name=f"asr-group-release-{lid[:12]}")
+        threads["release"] = t
+        t.start()
+
+
+def _asr_group_release_retry(lid, ep, key=None, stop_ev=None):
+    key = key or str(lid)
+    if stop_ev is None:
+        stop_ev = threading.Event()
+    for _ in range(720):
+        if stop_ev.is_set():
+            return
+        if _asr_group_release_current(lid, ep):
+            return
+        with _ASR_GROUPS_LOCK:
+            cur = _asr_group_lookup_locked(lid, ep)
+            if cur is None or not cur.get("releasing"):
+                return
+        if stop_ev.wait(5):
+            return
+
 TTS_DISPATCH_KEY = os.environ.get("TTS_GATEWAY_KEY", "").strip()
 
 
@@ -22452,6 +23233,7 @@ def _do_preload_asr(model):
 @app.post("/api/asr/preload")
 def api_asr_preload(req: dict, request: Request):
     _require_admin(request)
+    _asr_reject_unhandled_placement(request)
     return _do_preload_asr((req or {}).get("model"))
 
 
@@ -22514,41 +23296,50 @@ async def v1_audio_transcriptions(
     """OpenAI 兼容语音转文字；实际由 ASR 网关（5577）调度。"""
     if not _tts_authed(apikey, request):
         raise HTTPException(401, "需要 API Key（网页登录状态可直接调用）")
-    if model not in ASR_CFG_MODELS:
-        raise HTTPException(400, f"model 必须是 {list(ASR_CFG_MODELS)}")
-    if response_format not in ("json", "text"):
-        raise HTTPException(400, "response_format 仅支持 json / text")
-    data = await file.read(200 * 1024 * 1024 + 1)
-    if len(data) > 200 * 1024 * 1024:
-        raise HTTPException(400, "音频文件超过 200MB")
-    out, mt = await run_in_threadpool(
-        _asr_transcribe_blocking, model, language, prompt,
-        response_format, file.filename or "audio.wav", data,
-        file.content_type or "audio/wav")
-    if _api_store("asr"):
-        try:
-            text = ""
-            meta = {}
-            if mt == "application/json":
-                meta = json.loads(out.decode("utf-8"))
-                text = str(meta.get("text") or "")
-            else:
-                text = out.decode("utf-8", "ignore")
-            conn = db()
+    with _asr_pre_adopt_errors(request):
+        if model not in ASR_CFG_MODELS:
+            raise HTTPException(400, f"model 必须是 {list(ASR_CFG_MODELS)}")
+        if response_format not in ("json", "text"):
+            raise HTTPException(400, "response_format 仅支持 json / text")
+        data = await file.read(200 * 1024 * 1024 + 1)
+        if len(data) > 200 * 1024 * 1024:
+            raise HTTPException(400, "音频文件超过 200MB")
+    placement_ctx = None
+    if _tts_header_str(request, _TTS_PLACE_HEADER):
+        placement_ctx = await run_in_threadpool(
+            _asr_adopt_placement, request, model)
+    try:
+        out, mt = await run_in_threadpool(
+            _asr_transcribe_blocking, model, language, prompt,
+            response_format, file.filename or "audio.wav", data,
+            file.content_type or "audio/wav")
+        if _api_store("asr"):
             try:
-                conn.execute(
-                    "INSERT INTO asr_results(id,created,model,language,text,chars,"
-                    "duration,elapsed,rtf,owner) VALUES(?,?,?,?,?,?,?,?,?,?)",
-                    (uuid.uuid4().hex, time.time(), model, language or "auto",
-                     text, len(text), meta.get("duration"),
-                     meta.get("elapsed"), meta.get("rtf"),
-                     _request_identity(request, apikey)))
-                conn.commit()
-            finally:
-                conn.close()
-        except Exception:
-            logger.warning("ASR 结果入库失败", exc_info=True)
-    return Response(content=out, media_type=mt)
+                text = ""
+                meta = {}
+                if mt == "application/json":
+                    meta = json.loads(out.decode("utf-8"))
+                    text = str(meta.get("text") or "")
+                else:
+                    text = out.decode("utf-8", "ignore")
+                conn = db()
+                try:
+                    conn.execute(
+                        "INSERT INTO asr_results(id,created,model,language,text,chars,"
+                        "duration,elapsed,rtf,owner) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                        (uuid.uuid4().hex, time.time(), model,
+                         language or "auto", text, len(text),
+                         meta.get("duration"), meta.get("elapsed"),
+                         meta.get("rtf"), _request_identity(request, apikey)))
+                    conn.commit()
+                finally:
+                    conn.close()
+            except Exception:
+                logger.warning("ASR 结果入库失败", exc_info=True)
+        return Response(content=out, media_type=mt)
+    finally:
+        if placement_ctx is not None:
+            _asr_group_release_ref(placement_ctx["lease_id"])
 
 
 @app.get("/api/asr/history")
