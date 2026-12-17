@@ -18,6 +18,21 @@ import time
 from typing import Callable, Deque, Dict, Optional
 
 
+def _is_parallel_target(target) -> bool:
+    """组/实例级目标（direct:<model>:<group_id>）可跨目标并行准入。
+
+    传统模型级目标（direct:<model> / comfy:<model> / tts）保持单当前严格优先
+    语义；组目标各自按自身并发容量独立排队/放行。
+    """
+    t = str(target or "")
+    if t.startswith("direct:"):
+        parts = t.split(":")
+        if len(parts) >= 3 and bool(parts[2]):
+            return True
+        return "@" in t
+    return False
+
+
 class QueueTimeout(Exception):
     """排队等待超过 queue_timeout。"""
 
@@ -270,7 +285,8 @@ class Scheduler:
         t.state = Ticket.ADMITTED
         t._position_at_timeout = 0
         self._active[t.target] = self._active.get(t.target, 0) + t.weight
-        self._current = t.target
+        if not _is_parallel_target(t.target):
+            self._current = t.target
         t._event.set()
 
     def _can_admit(self, target: str, t: Ticket) -> bool:
@@ -285,7 +301,8 @@ class Scheduler:
 
     def _pick_majority_locked(self) -> Optional[str]:
         candidates = {name: len(q) for name, q in self._queues.items()
-                      if q and name not in self._blocked}
+                      if q and name not in self._blocked
+                      and not _is_parallel_target(name)}
         if not candidates:
             return None
         # 人数最多；平票取队首最早（seq 最小）
@@ -315,8 +332,26 @@ class Scheduler:
     def _dispatch_locked(self, now: float) -> bool:
         self._sweep_stranded_locked(now)
         hot = self._hot()
+        if _is_parallel_target(hot):
+            hot = None
 
-        # 当前目标空闲且无等待时，跟随已加载目标；blocked 目标不能成为 hot。
+        # 组/实例目标各自独立准入（多组并行，互不阻塞）
+        admitted_parallel = False
+        for name in list(self._queues.keys()):
+            if not _is_parallel_target(name) or name in self._blocked:
+                continue
+            q = self._queues.get(name)
+            if not q:
+                continue
+            while q and self._can_admit(name, q[0]):
+                head = q.popleft()
+                self._admit_locked(head)
+                admitted_parallel = True
+        if admitted_parallel:
+            self._debounce_until = None
+            return True
+
+        # 当前目标空闲且无等待时，跟随已加载目标；blocked/hot=并行目标不能成为 current。
         if self._current is not None:
             cur_q = self._queues.get(self._current)
             cur_active = int(self._active.get(self._current, 0) or 0)

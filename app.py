@@ -996,10 +996,27 @@ def _queue_limit():
         return 500
 
 
-def _domain_for_target(target):
+def _parse_queue_target(target):
+    """解析调度目标：direct:<model>[:<group_id>] / comfy:<model>[:<group_id>]。"""
     t = str(target or "")
     if t.startswith("direct:"):
-        m = t.split(":", 1)[1]
+        parts = t.split(":")
+        model = parts[1] if len(parts) > 1 else ""
+        gid = parts[2] if len(parts) > 2 and parts[2] else None
+        return "direct", model, gid
+    if t.startswith("comfy:"):
+        parts = t.split(":")
+        model = parts[1] if len(parts) > 1 else ""
+        gid = parts[2] if len(parts) > 2 and parts[2] else None
+        return "comfy", model, gid
+    return None
+
+
+def _domain_for_target(target):
+    t = str(target or "")
+    parsed = _parse_queue_target(t)
+    if parsed and parsed[0] == "direct":
+        m = parsed[1]
         return ("VID" if (m in ("h3v", "h3v2", "h3ray")
                           or m.startswith("k6")) else "IMG")
     if t == "tts" or t.startswith("tts"):
@@ -8190,13 +8207,14 @@ def _svc_alive_cached(svc_key):
 
 
 def _health_refresh_once():
-    for k in SERVICES:
+    for k in _all_svc_keys():
         try:
             ok = svc_alive(k)
-            if ok and str(k).startswith("k6"):
-                ok = (_k6_loopback_ok(SERVICES[k]["port"])
-                      and _k6_proc_ok(k, SERVICES[k]["port"])
-                      and _k6_health_ok(SERVICES[k]["port"]))
+            port = _svc_port(k)
+            if ok and str(_svc_base_key(k)).startswith("k6"):
+                ok = (_k6_loopback_ok(port)
+                      and _k6_proc_ok(k, port)
+                      and _k6_health_ok(port))
         except Exception:
             ok = False
         _svc_health_set(k, ok)
@@ -8348,6 +8366,291 @@ _DOCKER_IMAGE_TTL_S = 30.0
 _DOCKER_IMAGE_NEG_TTL_S = 3.0
 _DOCKER_IMAGE_TIMEOUT_S = 2.0
 _PREFLIGHT_BUDGET = threading.local()
+
+# ---- 多实例（同模型不同 GPU 组并行）------------------------------------
+# 每个 placement 组按 (svc_key, group_gpus) 映射到独立实例键：
+#   - 组卡 == 该服务默认/完整配置卡集合时沿用原 svc_key（兼容 legacy 与既有状态）；
+#   - 否则键为 f"{svc_key}@{g1,g2}"，拥有独立端口、pidfile、日志、容器名与状态。
+_SVC_INSTANCES = {}            # instance_key -> 实例服务定义（持久有界，按 key 稳态）
+_SVC_INSTANCES_LOCK = threading.RLock()
+_DYN_PORT_MIN = 5600
+_DYN_PORT_COUNT = 100
+_TELA_RUN_ARGS_IMAGE = [
+    "serve", "--checkpoint", "minimax-h3-image-int4.safetensors",
+    "--quant", "dit=w4a8", "--lora", "none", "--image-vae", "auto",
+    "--listen", "0.0.0.0:8765"]
+_TELA_RUN_ARGS_VIDEO = [
+    "serve", "--checkpoint", "minimax-h3-fl2va-int4.safetensors",
+    "--quant", "dit=w4a8", "--quant", "vae-video-dec=int8", "--lora", "none",
+    "--listen", "0.0.0.0:8765"]
+_DYNAMIC_DOCKER_SPECS = {
+    "h3t": {
+        "image": _TELA_IMAGE, "container_port": 8765,
+        "mounts": [("/opt/tela-models", "/models"),
+                   ("/opt/tela-cache", "/cache")],
+        "args": _TELA_RUN_ARGS_IMAGE,
+    },
+    "h3v": {
+        "image": _TELA_IMAGE, "container_port": 8765,
+        "mounts": [("/opt/tela-models", "/models"),
+                   ("/opt/tela-cache", "/cache")],
+        "args": _TELA_RUN_ARGS_VIDEO,
+    },
+    "h3v2": {
+        "image": _TELA_IMAGE, "container_port": 8765,
+        "mounts": [("/opt/tela-models", "/models"),
+                   ("/opt/tela-cache", "/cache")],
+        "args": _TELA_RUN_ARGS_VIDEO,
+    },
+    "h3ray": {
+        "image": _RAYLIGHT_IMAGE, "container_port": 8189,
+        "mounts": [("/opt/raylight-models", "/opt/comfy-raylight/models:ro"),
+                   ("/opt/raylight-output", "/opt/comfy-raylight/output")],
+        "args": ["/opt/comfy-raylight/.venv/bin/python", "main.py",
+                 "--listen", "0.0.0.0", "--port", "8189",
+                 "--disable-auto-launch", "--disable-dynamic-vram",
+                 "--disable-pinned-memory"],
+        "shm_size": "16g",
+    },
+}
+
+
+def _svc_key_sanitize(key):
+    return re.sub(r"[^A-Za-z0-9_.-]+", "_", str(key or ""))
+
+
+def _svc_cfg_group_gpus(base_svc):
+    """返回该服务模型行配置的完整 GPU 列表（用于判定是否沿用基础键）。"""
+    try:
+        img_models = _settings.get("img_models") or {}
+        model_key = "h3v" if base_svc == "h3v2" else base_svc
+        row = img_models.get(model_key) if isinstance(img_models, dict) else None
+        if not isinstance(row, dict):
+            return []
+        raw = row.get("gpus")
+        if isinstance(raw, str):
+            raw = [x.strip() for x in raw.split(",") if x.strip()]
+        if not isinstance(raw, (list, tuple)):
+            return []
+        out = []
+        for item in raw:
+            if isinstance(item, bool):
+                return []
+            try:
+                g = int(item)
+            except (TypeError, ValueError):
+                return []
+            if g >= 0 and g not in out:
+                out.append(g)
+        return sorted(out)
+    except Exception:
+        return []
+
+
+def _svc_instance_key(base_svc, gpus):
+    """按 (基础服务键, 组卡) 生成稳态实例键。
+
+    组卡恰为完整配置卡集合（或无卡信息）时沿用基础 svc_key，保持单实例/legacy
+    兼容；多卡配置下每个单卡/整组子集使用 svc@g1,g2 独立实例。
+    """
+    base = str(base_svc or "")
+    if not base:
+        return ""
+    try:
+        norm = sorted({int(g) for g in (gpus or [])
+                       if not isinstance(g, bool) and int(g) >= 0})
+    except (TypeError, ValueError):
+        norm = []
+    if not norm:
+        return base
+    if norm == _svc_cfg_group_gpus(base):
+        return base
+    return base + "@" + ",".join(str(g) for g in norm)
+
+
+def _svc_base_key(key):
+    k = str(key or "")
+    with _SVC_INSTANCES_LOCK:
+        inst = _SVC_INSTANCES.get(k)
+    if isinstance(inst, dict) and inst.get("_base"):
+        return str(inst["_base"])
+    if "@" in k:
+        return k.split("@", 1)[0]
+    return k
+
+
+def _svc_gpus_from_key(key):
+    k = str(key or "")
+    if "@" not in k:
+        return []
+    right = k.split("@", 1)[1]
+    out = []
+    for part in right.split(","):
+        try:
+            g = int(part)
+        except (TypeError, ValueError):
+            return []
+        if g < 0 or g in out:
+            return []
+        out.append(g)
+    return sorted(out)
+
+
+def _dyn_port_for_key(key):
+    base_ports = {int(v.get("port") or 0) for v in SERVICES.values()
+                  if isinstance(v, dict) and v.get("port")}
+    with _SVC_INSTANCES_LOCK:
+        used = {int(v.get("port") or 0) for v in _SVC_INSTANCES.values()
+                if isinstance(v, dict) and v.get("port")}
+    used |= base_ports
+    try:
+        seed = int.from_bytes(
+            hashlib.sha256(str(key).encode("utf-8")).digest()[:2], "big")
+    except Exception:
+        seed = 0
+    for off in range(int(_DYN_PORT_COUNT)):
+        port = int(_DYN_PORT_MIN) + ((seed + off) % int(_DYN_PORT_COUNT))
+        if port not in used:
+            return port
+    raise RuntimeError(f"动态服务端口已用尽（{_DYN_PORT_COUNT} 个）")
+
+
+def _dynamic_docker_cmd(base, key, name, port, gpus):
+    spec = _DYNAMIC_DOCKER_SPECS.get(base)
+    if not isinstance(spec, dict):
+        return None
+    label = f"imagehub.instance={key}"
+    if len(gpus) > 1:
+        gpu_spec = f'"device={",".join(str(g) for g in gpus)}"'
+    else:
+        gpu_spec = f"device={gpus[0] if gpus else 0}"
+    cmd = ["/usr/bin/docker", "run", "--rm", "--name", name,
+           "--label", label, "--gpus", gpu_spec]
+    if spec.get("shm_size"):
+        cmd += ["--shm-size", str(spec["shm_size"])]
+    cmd += ["-p", f"127.0.0.1:{int(port)}:{int(spec['container_port'])}"]
+    for host, cont in spec.get("mounts") or ():
+        cmd += ["-v", f"{host}:{cont}"]
+    cmd += [str(spec["image"])] + [str(x) for x in (spec.get("args") or ())]
+    return cmd, label
+
+
+def _ensure_svc_instance(key):
+    """按实例键构造/取回实例服务定义（动态端口/容器名/pidfile/日志）。"""
+    k = str(key or "")
+    if not k:
+        return None
+    with _SVC_INSTANCES_LOCK:
+        cur = _SVC_INSTANCES.get(k)
+        if isinstance(cur, dict):
+            return cur
+        base = k.split("@", 1)[0] if "@" in k else k
+        tmpl = SERVICES.get(base)
+        if not isinstance(tmpl, dict) or "@" not in k:
+            return tmpl if isinstance(tmpl, dict) else None
+        gpus = _svc_gpus_from_key(k) or _svc_cfg_group_gpus(base)
+        port = _dyn_port_for_key(k)
+        inst = copy.deepcopy(tmpl)
+        inst["_base"] = base
+        inst["_instance_key"] = k
+        inst["_gpus"] = list(gpus)
+        inst["port"] = int(port)
+        inst["_log"] = f"/var/log/imagehub_{_svc_key_sanitize(k)}.log"
+        if inst.get("container"):
+            orig = str(inst["container"])
+            tag = "g" + "-".join(str(g) for g in (gpus or [0]))
+            name = f"{orig}-{tag}"
+            inst["container"] = name
+            built = _dynamic_docker_cmd(base, k, name, port, gpus)
+            if built is not None:
+                inst["cmd"] = built[0]
+                inst["_match"] = built[1]
+                inst["_docker_label"] = built[1]
+                inst["_orig_container"] = orig
+        elif base == "h3":
+            cmd = list(inst.get("cmd") or [])
+            if "--listen-port" in cmd:
+                idx = cmd.index("--listen-port")
+                if idx + 1 < len(cmd):
+                    cmd[idx + 1] = str(port)
+            inst["cmd"] = cmd
+        _SVC_INSTANCES[k] = inst
+        return inst
+
+
+def _svc_def(key):
+    """解析服务键（基础键或动态实例键）到服务定义；未知返回 None。"""
+    k = str(key or "")
+    if not k:
+        return None
+    with _SVC_INSTANCES_LOCK:
+        inst = _SVC_INSTANCES.get(k)
+    if isinstance(inst, dict):
+        return inst
+    if "@" in k:
+        return _ensure_svc_instance(k)
+    return SERVICES.get(k)
+
+
+def _svc_port(key):
+    svc = _svc_def(key) or {}
+    try:
+        return int(svc.get("port") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _svc_pid_needle(key):
+    svc = _svc_def(key) or {}
+    if svc.get("_match"):
+        return str(svc["_match"])
+    if svc.get("app"):
+        return str(svc["app"])
+    cmd = svc.get("cmd") or []
+    return os.path.basename(str(cmd[0])) if cmd and cmd[0] else ""
+
+
+def _svc_health_marked(svc_key):
+    """读取健康快照原始记录（不经过可被测试/mock 替换的 _svc_alive_cached）。"""
+    with _svc_health_lock:
+        return bool(_svc_health.get(str(svc_key or "")))
+
+
+def _all_svc_keys(include_inactive_base=True):
+    """当前需要纳入健康/停止/冲突判断的服务键（基础 + 活跃动态实例）。"""
+    keys = list(SERVICES.keys()) if include_inactive_base else []
+    def _add(k):
+        k = str(k or "")
+        if k and k != "comfy" and k not in keys:
+            keys.append(k)
+    with _SVC_INSTANCES_LOCK:
+        inst_keys = list(_SVC_INSTANCES.keys())
+    with _SERVICE_GPUS_LOCK:
+        service_keys = set(str(k) for k in _SERVICE_GPUS)
+        for k in _SERVICE_GPUS:
+            _add(k)
+    active_keys = set(service_keys)
+    try:
+        with _cond:
+            active_keys.update(
+                str(k) for k in (_state.get("inst_loading") or {}))
+            active_keys.update(
+                str(k) for k in (_state.get("inst_active") or {}))
+            if _state.get("loaded"):
+                active_keys.add(str(_state.get("loaded")))
+    except Exception:
+        pass
+    try:
+        with _IMG_GROUPS_LOCK:
+            for e in _IMG_GROUPS.values():
+                if isinstance(e, dict) and e.get("svc"):
+                    active_keys.add(str(e.get("svc")))
+    except Exception:
+        pass
+    for k in inst_keys:
+        if k in active_keys or _svc_health_marked(k):
+            _add(k)
+    return keys
 
 
 def _comfy_capable():
@@ -8830,7 +9133,7 @@ def http_post(url, payload, timeout=1800, headers=None):
 
 
 def svc_alive(svc_key, timeout=3):
-    svc = SERVICES.get(svc_key)
+    svc = _svc_def(svc_key)
     if not svc or svc.get("pending"):
         return False
     try:
@@ -8850,7 +9153,10 @@ def svc_alive(svc_key, timeout=3):
 
 
 def _pidfile(svc_key):
-    return os.path.join(RUN_DIR, f"{svc_key}.pid")
+    key = str(svc_key or "")
+    if "@" in key:
+        key = _svc_key_sanitize(key)
+    return os.path.join(RUN_DIR, f"{key}.pid")
 
 
 def _read_pid(svc_key):
@@ -10058,6 +10364,37 @@ def _asr_release_for_image_gpus(timeout, gpus):
         time.sleep(min(2.0, max(0.05, _remaining())))
 
 
+def _svc_instance_present(key):
+    """该服务/实例当前是否有运行、加载或启动证据（避免对未启动服务做无谓停止）。"""
+    k = str(key or "")
+    if not k:
+        return False
+    try:
+        with _SERVICE_GPUS_LOCK:
+            if k in _SERVICE_GPUS:
+                return True
+    except Exception:
+        pass
+    try:
+        if _img_service_starting(k):
+            return True
+    except Exception:
+        pass
+    try:
+        with _cond:
+            if _state.get("loaded") == k:
+                return True
+            if (_state.get("inst_loading") or {}).get(k):
+                return True
+            if int((_state.get("inst_active") or {}).get(k) or 0) > 0:
+                return True
+    except Exception:
+        pass
+    if _svc_health_marked(k):
+        return True
+    return False
+
+
 def _image_release_for_asr(gpus=None):
     """ASR 加载前停图像后端；调用方已确认目标卡空闲。
 
@@ -10068,7 +10405,9 @@ def _image_release_for_asr(gpus=None):
         if not target:
             return
         stopped = []
-        for k in SERVICES:
+        for k in _all_svc_keys():
+            if not _svc_instance_present(k):
+                continue
             try:
                 kg = set(int(g) for g in _image_service_current_gpus(k))
             except Exception:
@@ -10100,7 +10439,7 @@ def _image_release_for_asr(gpus=None):
                 _state["comfy_loaded"] = None
         _save_state(None)
         return
-    for k in SERVICES:
+    for k in _all_svc_keys():
         try:
             stop_service(k)
         except Exception:
@@ -11005,6 +11344,37 @@ def _image_service_current_gpus(svc_key):
         return []
 
 
+def _group_gpus_by_id(model, gid):
+    try:
+        with _IMG_GROUPS_LOCK:
+            for e in _IMG_GROUPS.values():
+                if (isinstance(e, dict) and e.get("model") == model
+                        and e.get("group_id") == gid):
+                    g = [int(x) for x in (e.get("gpus") or [])]
+                    if g:
+                        return sorted(g)
+    except Exception:
+        pass
+    try:
+        cfg = _cluster_local_server_cfg()
+    except Exception:
+        return None
+    for dom in ("IMG", "VID"):
+        try:
+            groups = placement.group_candidates(cfg, dom, model, None)
+        except Exception:
+            groups = []
+        for g in groups:
+            if isinstance(g, dict) and g.get("group_id") == gid:
+                try:
+                    out = [int(x) for x in (g.get("gpus") or [])]
+                except (TypeError, ValueError):
+                    return None
+                if out:
+                    return sorted(out)
+    return None
+
+
 def _busy_model_gpus(mk):
     spec = MODELS.get(str(mk)) or {}
     svc = spec.get("svc")
@@ -11012,6 +11382,18 @@ def _busy_model_gpus(mk):
         svc = _VIDEO_MODEL_TO_CONFIG.get(str(mk).lower())
     if not svc:
         return None
+    found = set()
+    with _SERVICE_GPUS_LOCK:
+        recs = {str(k): list(v or []) for k, v in _SERVICE_GPUS.items()}
+    for k, g in recs.items():
+        if _svc_base_key(k) != str(svc):
+            continue
+        try:
+            found.update(int(x) for x in g if not isinstance(x, bool))
+        except (TypeError, ValueError):
+            continue
+    if found:
+        return sorted(found)
     kg = _image_service_current_gpus(svc)
     return sorted(int(g) for g in kg) if kg else None
 
@@ -11033,9 +11415,12 @@ def _image_busy_target_gpus():
                 continue
         except (TypeError, ValueError):
             return None
-        if target.startswith("direct:"):
-            mk = target.split(":", 1)[1]
-            kg = _busy_model_gpus(mk)
+        parsed = _parse_queue_target(target)
+        if parsed and parsed[0] == "direct":
+            mk, gid = parsed[1], parsed[2]
+            kg = _group_gpus_by_id(mk, gid) if gid else None
+            if not kg:
+                kg = _busy_model_gpus(mk)
             if not kg:
                 return None
             gpus.update(kg)
@@ -11054,15 +11439,35 @@ def _image_busy_target_gpus():
         switching = _state.get("switching")
         image_pending = _state.get("image_pending", 0)
         target_mk = _state.get("target")
+        inst_active = dict(_state.get("inst_active") or {})
+        inst_loading = dict(_state.get("inst_loading") or {})
     if image_pending:
         return None      # pending 请求目标未知：fail-closed
-    if active or switching:
-        if not target_mk:
-            return None
-        kg = _busy_model_gpus(target_mk)
+    inst_mapped = False
+    for k, n in inst_active.items():
+        if int(n or 0) <= 0:
+            continue
+        kg = _instance_gpus(k)
         if not kg:
             return None
         gpus.update(kg)
+        inst_mapped = True
+    for k, busy in inst_loading.items():
+        if not busy:
+            continue
+        kg = _instance_gpus(k)
+        if not kg:
+            return None
+        gpus.update(kg)
+        inst_mapped = True
+    if active or switching:
+        if not inst_mapped:
+            if not target_mk:
+                return None
+            kg = _busy_model_gpus(target_mk)
+            if not kg:
+                return None
+            gpus.update(kg)
     # 对比任务 _jobs running：models 列表映射 GPU，未知则 fail-closed
     with _lock:
         running_jobs = [dict(j) for j in _jobs.values()
@@ -11105,7 +11510,7 @@ def _image_gpu_report():
     """图像后端当前忙/占用 GPU 报告（供 ASR/TTS 网关按 GPU 收敛让路）。"""
     busy = _image_busy()
     occupied = set()
-    for k in SERVICES:
+    for k in _all_svc_keys():
         try:
             alive = bool(_svc_alive_cached(k))
         except Exception:
@@ -11229,7 +11634,7 @@ def _tts_begin_request(timeout=600, group=None, pending_key=None):
                 return True
             if _image_busy():
                 continue
-            for k in SERVICES:
+            for k in _all_svc_keys():
                 try:
                     stop_service(k)
                 except Exception:
@@ -11346,7 +11751,7 @@ def _tts_group_begin_request(timeout, entry, pending_key=None):
                     _tts["error"] = "释放图像后端失败，无法启动 TTS 组"
                     return False
             else:
-                for k in SERVICES:
+                for k in _all_svc_keys():
                     try:
                         stop_service(k)
                     except Exception:
@@ -11809,8 +12214,26 @@ def _image_done():
 
 @contextlib.contextmanager
 def _image_session():
-    _asr_release_for_image()
-    _tts_release_for_image()
+    ctx = _img_placement_current()
+    gpus = None
+    if ctx is not None:
+        try:
+            g = sorted({int(x) for x in (ctx.get("gpus") or [])
+                        if not isinstance(x, bool)})
+            if g:
+                gpus = g
+        except (TypeError, ValueError):
+            gpus = None
+    _asr_release_for_image_scoped(gpus)
+    if gpus is None:
+        _tts_release_for_image()
+    else:
+        try:
+            _tts_release_for_image(gpus=gpus)
+        except TypeError as e:
+            if "gpus" not in str(e):
+                raise
+            _tts_release_for_image()
     try:
         yield
     finally:
@@ -11824,8 +12247,8 @@ def _pid_matches(pid, svc_key):
             cmd = f.read().decode(errors="ignore").replace("\x00", " ")
     except OSError:
         return False
-    svc = SERVICES.get(svc_key) or {}
-    needle = svc.get("app") or os.path.basename(
+    svc = _svc_def(svc_key) or {}
+    needle = _svc_pid_needle(svc_key) or os.path.basename(
         (svc.get("cmd") or [""])[0])
     return bool(needle and needle in cmd)
 
@@ -11845,8 +12268,8 @@ def _img_group_pidfile_token(svc_key):
 
 def _img_group_pid_matches_strict(pid, svc_key):
     """严格进程归属：True 匹配，False 明确不匹配/进程不存在，None 不可读未知。"""
-    svc = SERVICES.get(svc_key) or {}
-    needle = svc.get("app") or os.path.basename(
+    svc = _svc_def(svc_key) or {}
+    needle = _svc_pid_needle(svc_key) or os.path.basename(
         (svc.get("cmd") or [""])[0])
     if not needle:
         return False
@@ -11917,7 +12340,7 @@ def _img_service_port_listening(svc_key):
     共享端口（如 h3 与 ComfyUI 共用 5568）必须结合监听进程 argv 归属判断：
     明确由其它进程监听（ComfyUI）时不视为本服务存活，避免 h3 停止永不确认。
     """
-    svc = SERVICES.get(svc_key) or {}
+    svc = _svc_def(svc_key) or {}
     port = svc.get("port")
     if not port:
         return False
@@ -11956,7 +12379,7 @@ def _img_service_runtime_state(svc_key):
     只有四项均明确为停止（health=False / 容器已停 / pid 不在 / 端口无监听）才
     `stopped=True`；任何探针未知均 fail-closed 视为未确认停止。
     """
-    svc = SERVICES.get(svc_key) or {}
+    svc = _svc_def(svc_key) or {}
     try:
         health = bool(svc_alive(svc_key, timeout=2))
     except Exception:
@@ -11972,7 +12395,8 @@ def _img_service_runtime_state(svc_key):
         container_stopped = True
     pid_alive = _img_group_pid_alive(svc_key)
     port_listening = _img_service_port_listening(svc_key)
-    if health is True and svc_key == "h3":
+    if (health is True and _svc_base_key(svc_key) == "h3"
+            and int(svc.get("port") or 0) == 5568):
         # h3 与 ComfyUI 共用 5568：健康 200 必须由 h3 自身监听进程背书，
         # ComfyUI/代理返回 200 不采信；监听归属未知时 fail-closed 按未知。
         if port_listening is False:
@@ -12021,14 +12445,16 @@ def _img_service_finalize_stopped(svc_key, expected_gpus=None):
 
 
 def stop_service(svc_key):
-    """停止服务（按服务键与 start_service 串行）。返回是否已确认停止。
+    """停止服务（按实例键与 start_service 串行）。返回是否已确认停止。
 
     Docker 容器按容器名停止，原生进程按进程组/端口兜底；健康探针失败但容器仍
     Running / pidfile 进程存在 / 端口仍监听时同样执行停止。未确认停止时保留
     `_SERVICE_GPUS`/pidfile 与绑定组状态，返回 False 供调用方重试。
+    动态实例只停止本实例容器/进程，不影响同模型其它 GPU 实例。
     """
-    with _img_svc_lock(svc_key):
-        return _stop_service_impl(svc_key)
+    key = str(svc_key or "")
+    with _img_svc_lock(key):
+        return _stop_service_impl(key)
 
 
 def _stop_service_impl(svc_key):
@@ -12038,7 +12464,7 @@ def _stop_service_impl(svc_key):
         _img_service_finalize_stopped(svc_key)
         _img_group_release_svc(svc_key)
         return True
-    svc = SERVICES.get(svc_key) or {}
+    svc = _svc_def(svc_key) or {}
     container = svc.get("container")
     if container:
         try:
@@ -12108,7 +12534,8 @@ def _service_pid_identity(pid, allow_zombie=False):
 
 def _service_listener_identity(svc_key):
     try:
-        pid = _pid_on_port_strict(SERVICES[svc_key]["port"])
+        svc = _svc_def(svc_key) or {}
+        pid = _pid_on_port_strict(svc["port"])
         return _service_pid_identity(pid) if pid is not None else None
     except Exception:
         return None
@@ -12128,7 +12555,7 @@ def _service_process_started_at(svc_key):
 
 def _docker_container_identity(svc_key):
     """返回容器代次及端口身份；无法证明运行/映射关系时失败关闭。"""
-    svc = SERVICES.get(svc_key) or {}
+    svc = _svc_def(svc_key) or {}
     container = svc.get("container")
     container_port = svc.get("container_port")
     if not container or not container_port:
@@ -12186,7 +12613,7 @@ def _docker_listener_matches(svc_key, listener, popen_wall):
             return argv[argv.index(name) + 1] if name in argv else None
 
         return (flag("-host-ip") in ("127.0.0.1", "::1")
-                and int(flag("-host-port")) == int(SERVICES[svc_key]["port"])
+                and int(flag("-host-port")) == int(_svc_port(svc_key))
                 and flag("-container-ip") == container["ip"]
                 and int(flag("-container-port")) == int(container["container_port"]))
     except (OSError, ValueError, TypeError, IndexError, AttributeError):
@@ -12194,13 +12621,20 @@ def _docker_listener_matches(svc_key, listener, popen_wall):
 
 
 def start_service(svc_key, timeout=600):
-    """启动直连服务（按服务键与 stop_service 串行，记录启动中保护）。"""
-    with _img_svc_lock(svc_key):
-        key = str(svc_key or "")
+    """启动直连服务（按实例键与 stop_service 串行，记录启动中保护）。"""
+    key = str(svc_key or "")
+    ctx = _img_placement_current()
+    if ctx is not None and "@" not in key:
+        plan = ctx.get("plan") or {}
+        if (not plan.get("pool") and plan.get("svc") == key
+                and ctx.get("gpus")):
+            key = _svc_instance_key(key, ctx["gpus"])
+    _ensure_svc_instance(key)
+    with _img_svc_lock(key):
         with _IMG_SVC_STARTING_LOCK:
             _IMG_SVC_STARTING[key] = int(_IMG_SVC_STARTING.get(key) or 0) + 1
         try:
-            return _start_service_impl(svc_key, timeout=timeout)
+            return _start_service_impl(key, timeout=timeout)
         finally:
             with _IMG_SVC_STARTING_LOCK:
                 n = int(_IMG_SVC_STARTING.get(key) or 0) - 1
@@ -12212,10 +12646,13 @@ def start_service(svc_key, timeout=600):
 
 def _start_service_impl(svc_key, timeout=600):
     """启动直连服务并等待 /health 就绪"""
-    svc = SERVICES[svc_key]
+    svc = _svc_def(svc_key)
+    if not isinstance(svc, dict):
+        raise RuntimeError(f"服务 {svc_key} 尚未接入")
     if svc.get("pending") or not (svc.get("app") or svc.get("cmd")):
         raise RuntimeError(f"服务 {svc_key} 尚未接入")
-    start_domain = _cluster_cfg_service_domain(svc_key)
+    base_svc = _svc_base_key(svc_key)
+    start_domain = _cluster_cfg_service_domain(base_svc)
     with _CLUSTER_CFG_LOCK:
         start_epoch = str(_CLUSTER_CFG.get("epoch") or "")
         start_revision = (_CLUSTER_CFG.get("pending_revisions") or {}).get(
@@ -12242,7 +12679,7 @@ def _start_service_impl(svc_key, timeout=600):
 
     if svc_alive(svc_key):
         verified = True
-        if str(svc_key).startswith("k6"):
+        if base_svc.startswith("k6"):
             # 只复用能同时通过回环与令牌 HMAC 校验的实例
             verified = (_k6_loopback_ok(svc["port"])
                         and _k6_proc_ok(svc_key, svc["port"])
@@ -12262,7 +12699,7 @@ def _start_service_impl(svc_key, timeout=600):
             _svc_health_set(svc_key, True)
             _img_record_service_gpus(svc_key, env=None)
             _cluster_cfg_mark_ready(start_domain, start_epoch, start_revision,
-                                    svc_key=svc_key)
+                                    svc_key=base_svc)
             return True
         if verified:
             logger.warning("%s 进程早于配置应用时间或身份未知，停止后重启", svc_key)
@@ -12273,22 +12710,24 @@ def _start_service_impl(svc_key, timeout=600):
     env.update({k: str(v) for k, v in svc.get("env", {}).items()})
     # 身份签名密钥只留在 BFF，不能传给模型子进程（也防止 svc env 重新带入）
     env.pop("IMAGEHUB_IDENTITY_KEY", None)
-    _img_gpus = (_settings.get("img_models", {}).get(svc_key) or {}).get("gpus")
-    if svc_key in ("k6", "k6b", "k6c", "k6d"):
+    _img_gpus = _svc_gpus_from_key(svc_key) if "@" in str(svc_key) else None
+    if not _img_gpus:
+        _img_gpus = (_settings.get("img_models", {}).get(base_svc) or {}).get("gpus")
+    if base_svc in ("k6", "k6b", "k6c", "k6d"):
         # k6 多实例：按 k6 的 gpus 顺序绑定到各实例（每卡一个进程）
         k6g = ((_settings.get("img_models") or {}).get("k6") or {}).get("gpus") or []
-        idx = {"k6": 0, "k6b": 1, "k6c": 2, "k6d": 3}[svc_key]
+        idx = {"k6": 0, "k6b": 1, "k6c": 2, "k6d": 3}[base_svc]
         _img_gpus = [int(k6g[idx])] if idx < len(k6g) else []
-    if svc_key == "h3v2" and not _img_gpus:
+    if base_svc == "h3v2" and not _img_gpus:
         # 第二 Tela 实例沿用 h3v 的选卡（第二个 GPU）
         _img_gpus = ((_settings.get("img_models") or {}).get("h3v") or {}).get("gpus") or []
     if _img_ctx_overrides_gpus(svc_key):
-        # placement（Task8）：非实例池服务按组卡精确启动，真实服务用卡=组卡；
+        # placement：非实例池服务按组卡精确启动，真实服务用卡=组卡；
         # 实例池实例由组卡选槽，仍按配置派生各实例的卡
         _img_gpus = list(_img_placement_current()["gpus"])
-    if svc_key in ("h3t", "h3v", "h3v2"):
+    if base_svc in ("h3t", "h3v", "h3v2"):
         # Tela 容器按单卡运行，GPU 由设置页决定；h3v2 用另一张 0/1 卡
-        if svc_key == "h3v2":
+        if base_svc == "h3v2":
             if _img_gpus and len(_img_gpus) >= 2:
                 env["TELA_GPU"] = str(_img_gpus[1])
             elif _img_gpus:
@@ -12298,8 +12737,8 @@ def _start_service_impl(svc_key, timeout=600):
         elif _img_gpus:
             env["TELA_GPU"] = str(_img_gpus[0])
         else:
-            env["TELA_GPU"] = "1" if svc_key in ("h3t", "h3v") else "0"
-    if svc_key == "h3ray":
+            env["TELA_GPU"] = "1" if base_svc in ("h3t", "h3v") else "0"
+    if base_svc == "h3ray":
         # Raylight 容器用 RAYLIGHT_GPUS 选卡；必须两张，容器内编号仍是 0,1
         if _img_gpus and len(_img_gpus) >= 2:
             env["RAYLIGHT_GPUS"] = ",".join(str(g) for g in _img_gpus[:2])
@@ -12309,16 +12748,21 @@ def _start_service_impl(svc_key, timeout=600):
         env["CUDA_VISIBLE_DEVICES"] = ",".join(str(g) for g in _img_gpus)
         if len(_img_gpus) < 2:
             # 只给 1 张卡时必须关掉分卡模式，否则服务里写死的 cuda:1 会越界
-            if svc_key == "zimage":
+            if base_svc == "zimage":
                 env["ZIMAGE_BALANCED"] = "0"
-            elif svc_key == "qwen":
+            elif base_svc == "qwen":
                 env["QIMAGE_SPLIT"] = "0"
-            elif svc_key == "moss":
+            elif base_svc == "moss":
                 env["MOSS_SPLIT"] = "0"
-            elif svc_key == "edit" and env.get("EDIT_MODE") == "split":
+            elif base_svc == "edit" and env.get("EDIT_MODE") == "split":
                 env["EDIT_MODE"] = "offload"
     env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
-    log = open(f"/var/log/imagehub_{svc_key}.log", "ab", buffering=0)
+    log_path = svc.get("_log") if isinstance(svc, dict) else None
+    if not log_path:
+        log_path = (f"/var/log/imagehub_{_svc_key_sanitize(svc_key)}.log"
+                    if "@" in str(svc_key)
+                    else f"/var/log/imagehub_{svc_key}.log")
+    log = open(log_path, "ab", buffering=0)
     if svc.get("cmd"):
         cmd = list(svc["cmd"])
     else:
@@ -12326,12 +12770,12 @@ def _start_service_impl(svc_key, timeout=600):
         _host = "127.0.0.1"
         cmd = [PY_BIN, "-m", "uvicorn", svc["app"], "--host", _host,
                "--port", str(svc["port"])]
-    if svc_key == "h3" and "--backend" in cmd and _img_gpus:
+    if base_svc == "h3" and "--backend" in cmd and _img_gpus:
         # sd.cpp 后端分配跟随设置：单卡全部 CUDA0，双卡 DiT=CUDA0 / LLM+VAE=CUDA1
         spec = ("diffusion=CUDA0,llm=CUDA0,vae=CUDA0" if len(_img_gpus) < 2
                 else "diffusion=CUDA0,llm=CUDA1,vae=CUDA1")
         cmd[cmd.index("--backend") + 1] = spec
-    if svc_key == "h3":
+    if base_svc == "h3" and int(svc.get("port") or 0) == 5568:
         # 与 ComfyUI 共用 5568：等它真正释放端口再启动，避免 bind 失败（退出码 0）
         import socket
         t_wait = time.time()
@@ -12360,12 +12804,12 @@ def _start_service_impl(svc_key, timeout=600):
             time.sleep(2)
     logger.info(f"启动服务 {svc_key}: {' '.join(cmd)} (cwd={svc['cwd']})")
     previous_listener = (_service_listener_identity(svc_key)
-                         if svc.get("container") or svc_key == "h3" else None)
+                         if svc.get("container") or base_svc == "h3" else None)
     popen_wall = time.time() if svc.get("container") else None
     p = subprocess.Popen(cmd, cwd=svc["cwd"], env=env, stdout=log, stderr=log,
                          start_new_session=True)
     popen_identity = _service_pid_identity(p.pid, allow_zombie=True)
-    popen_relation = _proc_relation(p.pid) if svc_key == "h3" else None
+    popen_relation = _proc_relation(p.pid) if base_svc == "h3" else None
     with open(_pidfile(svc_key), "w") as f:
         f.write(str(p.pid))
 
@@ -12398,7 +12842,7 @@ def _start_service_impl(svc_key, timeout=600):
             return False
         if svc.get("container"):
             return _docker_listener_matches(svc_key, current, popen_wall)
-        if svc_key != "h3":
+        if base_svc != "h3":
             return False
         try:
             relation = _proc_relation(current["pid"])
@@ -12424,7 +12868,7 @@ def _start_service_impl(svc_key, timeout=600):
             _svc_health_set(svc_key, True)
             _img_record_service_gpus(svc_key, env=env)
             _cluster_cfg_mark_ready(start_domain, start_epoch, start_revision,
-                                    svc_key=svc_key)
+                                    svc_key=base_svc)
             logger.info(f"服务 {svc_key} 就绪（{time.time()-t0:.0f}s）")
             return True
         if p.poll() is not None:
@@ -12440,7 +12884,7 @@ def _start_service_impl(svc_key, timeout=600):
                         _img_record_service_gpus(svc_key, env=env)
                         _cluster_cfg_mark_ready(
                             start_domain, start_epoch, start_revision,
-                            svc_key=svc_key)
+                            svc_key=base_svc)
                         logger.info(f"服务 {svc_key} 就绪（父进程已退出，端口可用）")
                         return True
             _svc_health_set(svc_key, False)
@@ -12449,7 +12893,7 @@ def _start_service_impl(svc_key, timeout=600):
             except OSError:
                 pass
             raise RuntimeError(f"服务 {svc_key} 启动失败，退出码 {p.returncode}，"
-                               f"详见 /var/log/imagehub_{svc_key}.log")
+                               f"详见 {log_path}")
     _svc_health_set(svc_key, False)
     raise RuntimeError(f"服务 {svc_key} 启动超时")
 
@@ -12487,82 +12931,268 @@ def _wait_vllm_idle(max_wait=25):
     return False
 
 
+def _asr_release_for_image_scoped(gpus=None):
+    """ASR 让路：placement 组有目标卡时只释放冲突卡；其它保留。"""
+    if gpus is None:
+        return _asr_release_for_image()
+    try:
+        return _asr_release_for_image(gpus=list(gpus))
+    except TypeError as e:
+        # 兼容测试/旧 hook 的无参 lambda
+        if "gpus" not in str(e):
+            raise
+        return _asr_release_for_image()
+
+
+def _model_instance_for(model_key):
+    """解析本次请求使用的实例键与组卡（placement 按组卡；legacy 用基础键）。"""
+    spec = MODELS.get(model_key) or {}
+    base = str(spec.get("svc") or "")
+    ctx = _img_placement_current()
+    if ctx is not None:
+        plan = ctx.get("plan") or {}
+        if (plan.get("svc") == base and not plan.get("pool")
+                and ctx.get("gpus")):
+            gpus = sorted({int(g) for g in ctx.get("gpus") or []
+                           if not isinstance(g, bool)})
+            return _svc_instance_key(base, gpus), gpus, ctx, True
+    return base, [], ctx, False
+
+
+def _instance_gpus(key):
+    key = str(key or "")
+    with _SERVICE_GPUS_LOCK:
+        rec = _SERVICE_GPUS.get(key)
+    if rec:
+        try:
+            return sorted({int(g) for g in rec})
+        except (TypeError, ValueError):
+            pass
+    if "@" in key:
+        return _svc_gpus_from_key(key)
+    base = _svc_base_key(key)
+    if base in _IMG_POOL_SERVICES:
+        return []
+    try:
+        return sorted({int(g) for g in _img_svc_real_gpus(base)
+                       if not isinstance(g, bool)})
+    except Exception:
+        return []
+
+
+def _active_instance_keys_locked():
+    """调用方持 _cond：当前存在/已加载/在途的图像实例键。"""
+    keys = set()
+    with _SERVICE_GPUS_LOCK:
+        keys.update(str(k) for k in _SERVICE_GPUS)
+    keys.update(str(k) for k in (_state.get("inst_loading") or {}))
+    keys.update(str(k) for k in (_state.get("inst_active") or {}))
+    loaded = _state.get("loaded")
+    if loaded:
+        keys.add(str(loaded))
+    with _IMG_GROUPS_LOCK:
+        for e in _IMG_GROUPS.values():
+            if isinstance(e, dict) and e.get("svc") and e.get("svc") != "comfy":
+                keys.add(str(e.get("svc")))
+    return {k for k in keys if k}
+
+
+def _instance_active_locked(key):
+    inst_active = _state.get("inst_active") or {}
+    if key in inst_active:
+        return int(inst_active.get(key) or 0)
+    if not inst_active:
+        loaded = _state.get("loaded")
+        if loaded == key:
+            return int(_state.get("active") or 0)
+    return 0
+
+
+def _gpu_sets_intersect(a, b):
+    try:
+        sa = {int(g) for g in (a or [])}
+        sb = {int(g) for g in (b or [])}
+    except (TypeError, ValueError):
+        return True
+    if not sa or not sb:
+        return True                 # 用卡未知按冲突 fail-closed
+    return bool(sa & sb)
+
+
 def acquire_model(model_key):
-    """获取模型使用权：同模型并行、跨模型排队；切换 = 停旧服务 + 起新服务"""
+    """获取模型使用权：同模型多组/不相交 GPU 可并行，同卡仍串行互斥。"""
     try:
         _cluster_config_refresh()
     except Exception:
         pass
     if not _model_enabled(model_key):
         raise RuntimeError(f"模型 {model_key} 已禁用")
-    _asr_release_for_image()
-    svc_key = MODELS[model_key]["svc"]
+    inst_key, target_gpus, ctx, placement = _model_instance_for(model_key)
+    base_svc = MODELS[model_key]["svc"]
+    _asr_release_for_image_scoped(target_gpus if placement else None)
     reuse = False
+    stop_keys = []
+    restart_target = False
     with _cond:
+        inst_active = _state.setdefault("inst_active", {})
+        inst_loading = _state.setdefault("inst_loading", {})
         while True:
-            if _state["switching"]:
-                _cond.wait(); continue
-            if _state["loaded"] == svc_key:
-                if _svc_alive_cached(svc_key):
-                    if _img_ctx_needs_restart(svc_key):
-                        # placement 组卡与当前驻留卡不一致：不得复用，等在途归零后
-                        # 在组卡上重启（不抢占）
-                        logger.info(f"{svc_key} 驻留卡与 placement 组卡不一致，按组卡重启")
-                        _state["loaded"] = None
-                    else:
-                        _state["active"] += 1
-                        reuse = True
-                        break
-                # 状态残留但服务已不在：按未加载处理，走切换流程
-                logger.warning(f"状态显示 {svc_key} 已加载，但服务无响应，重新启动")
+            if not placement:
+                # legacy 路径保持原单驻留行为
+                if _state["switching"]:
+                    _cond.wait(); continue
+                if _state["loaded"] == inst_key:
+                    if _svc_alive_cached(inst_key):
+                        if _img_ctx_needs_restart(inst_key):
+                            logger.info(
+                                f"{inst_key} 驻留卡与 placement 组卡不一致，按组卡重启")
+                            _state["loaded"] = None
+                        else:
+                            _state["active"] += 1
+                            inst_active[inst_key] = int(
+                                inst_active.get(inst_key) or 0) + 1
+                            reuse = True
+                            break
+                    logger.warning(
+                        f"状态显示 {inst_key} 已加载，但服务无响应，重新启动")
+                    _state["loaded"] = None
+                if _state["active"] > 0:
+                    _cond.wait(); continue
+                _state["switching"] = True
                 _state["loaded"] = None
-            if _state["active"] > 0:
+                _state["target"] = model_key
+                inst_loading[inst_key] = True
+                break
+            # placement：仅等待/驱逐与目标组卡冲突的实例
+            conflict_loading = False
+            for k, busy in list(inst_loading.items()):
+                if not busy or k == inst_key:
+                    continue
+                if _gpu_sets_intersect(_instance_gpus(k), target_gpus):
+                    conflict_loading = True
+                    break
+            if conflict_loading:
                 _cond.wait(); continue
+            if _svc_alive_cached(inst_key):
+                if not _img_ctx_needs_restart(inst_key):
+                    _state["active"] += 1
+                    inst_active[inst_key] = int(
+                        inst_active.get(inst_key) or 0) + 1
+                    reuse = True
+                    break
+                restart_target = True
+            if restart_target and _instance_active_locked(inst_key) > 0:
+                _cond.wait(); continue
+            others = []
+            waiting_conflict = False
+            for k in _active_instance_keys_locked():
+                if k == inst_key or k in ("comfy",):
+                    continue
+                kg = _instance_gpus(k)
+                if not _gpu_sets_intersect(kg, target_gpus):
+                    continue
+                pool_busy = (_img_group_is_pool_slot(k)
+                             and _img_pool_slot_active(k))
+                if (_instance_active_locked(k) > 0 or pool_busy
+                        or inst_loading.get(k)):
+                    waiting_conflict = True
+                    break
+                others.append(k)
+            if waiting_conflict:
+                _cond.wait(); continue
+            stop_keys = others
+            inst_loading[inst_key] = True
             _state["switching"] = True
-            _state["loaded"] = None
             _state["target"] = model_key
             break
     if reuse:
-        _img_group_bind_ctx(svc_key)
+        _IMG_PLACEMENT_TLS.active_inst_stack = (
+            list(getattr(_IMG_PLACEMENT_TLS, "active_inst_stack", None) or [])
+            + [inst_key])
+        _img_group_bind_ctx(inst_key)
         return
     ok = False
     try:
         # 可选门控（默认关闭）：IMAGEHUB_GATE=1 时等 3.6 空闲再切换
         if _settings.get("gate") and not _wait_vllm_idle():
             raise RuntimeError("对话服务 3.6 正在繁忙，暂停图像模型切换，请稍后再试")
-        # GPU2/3 只能驻留一个图像服务
-        for k in SERVICES:
-            if k != svc_key:
+        if placement:
+            for k in stop_keys:
+                try:
+                    stop_service(k)
+                except Exception:
+                    logger.warning(f"停止冲突实例 {k} 失败", exc_info=True)
+            if restart_target:
+                stop_service(inst_key)
+        else:
+            # legacy：沿用原停旧服务行为（含当前活跃的动态实例）
+            for k in SERVICES:
+                if k != inst_key:
+                    stop_service(k)
+            with _cond:
+                dyn_keys = sorted(
+                    k for k in _active_instance_keys_locked()
+                    if "@" in k and k != inst_key)
+            for k in dyn_keys:
                 stop_service(k)
-        if _img_ctx_targets(svc_key):
-            # placement 按组卡重启：先停掉旧卡上的实例（含其组租约释放），再按组卡启动
-            stop_service(svc_key)
-        start_service(svc_key)
+            if _img_ctx_targets(inst_key):
+                stop_service(inst_key)
+        start_service(inst_key)
         ok = True
     finally:
         with _cond:
-            _state["switching"] = False
-            _state["target"] = None
+            inst_loading = _state.setdefault("inst_loading", {})
+            inst_active = _state.setdefault("inst_active", {})
+            inst_loading.pop(inst_key, None)
+            still_loading = any(inst_loading.values())
+            _state["switching"] = bool(still_loading)
+            if not still_loading:
+                _state["target"] = None
             if ok:
-                _state["loaded"] = svc_key
+                _state["loaded"] = inst_key
                 _state["active"] += 1
+                inst_active[inst_key] = int(
+                    inst_active.get(inst_key) or 0) + 1
             _cond.notify_all()
         if ok:
-            _save_state(svc_key)
-        elif _img_placement_current() is not None:
+            _save_state(inst_key)
+        elif placement:
             # placement 组卡上启动失败：清掉可能残留的半启动实例，避免“未驻留却占卡”
             try:
-                stop_service(svc_key)
+                stop_service(inst_key)
             except Exception:
-                logger.warning(f"{svc_key} 启动失败后清理残留实例失败",
+                logger.warning(f"{inst_key} 启动失败后清理残留实例失败",
                                exc_info=True)
     if not ok:
         raise RuntimeError(f"模型 {model_key} 启动失败")
-    _img_group_bind_ctx(svc_key)
+    _IMG_PLACEMENT_TLS.active_inst_stack = (
+        list(getattr(_IMG_PLACEMENT_TLS, "active_inst_stack", None) or [])
+        + [inst_key])
+    _img_group_bind_ctx(inst_key)
 
 
 def release_model():
+    stack = list(getattr(_IMG_PLACEMENT_TLS, "active_inst_stack", None) or [])
+    inst_key = stack.pop() if stack else None
+    try:
+        _IMG_PLACEMENT_TLS.active_inst_stack = stack
+    except Exception:
+        pass
     with _cond:
+        if inst_key is None:
+            loaded = _state.get("loaded")
+            inst_active = _state.get("inst_active") or {}
+            if loaded and loaded in inst_active:
+                inst_key = loaded
+            elif loaded:
+                inst_key = loaded
+        if inst_key:
+            inst_active = _state.setdefault("inst_active", {})
+            n = max(0, int(inst_active.get(inst_key) or 0) - 1)
+            if n > 0:
+                inst_active[inst_key] = n
+            else:
+                inst_active.pop(inst_key, None)
         _state["active"] = max(0, _state["active"] - 1)
         _cond.notify_all()
 
@@ -13138,13 +13768,41 @@ _sched = None
 
 
 def _hot_target():
-    """当前已加载的目标；只读内存快照，不做网络探测。"""
+    """当前已加载的目标；只读内存快照，不做网络探测（多实例返回其一）。
+
+    多组并行时各实例独立排队；hot 只用于兼容 UI 与 legacy 单当前调度。
+    """
     if _tts.get("state") == "ready":
         return "tts"
-    svc = _state.get("loaded")
-    if svc and _svc_alive_cached(svc):
+    with _cond:
+        loaded = _state.get("loaded")
+        keys = set(str(k) for k in (_state.get("inst_active") or {}))
+        keys.update(str(k) for k in (_state.get("inst_loading") or {}))
+    with _SERVICE_GPUS_LOCK:
+        keys.update(str(k) for k in _SERVICE_GPUS)
+    if loaded:
+        keys.add(str(loaded))
+    ordered = ([str(loaded)] if loaded else []) + sorted(
+        k for k in keys if k and k != str(loaded))
+    with _IMG_GROUPS_LOCK:
+        ledger = [copy.deepcopy(e) for e in _IMG_GROUPS.values()
+                  if isinstance(e, dict) and e.get("svc")]
+    for key in ordered:
+        try:
+            if not _svc_alive_cached(key):
+                continue
+        except Exception:
+            continue
+        base = _svc_base_key(key)
         for mk, spec in MODELS.items():
-            if spec.get("svc") == svc and not spec.get("comfy_only"):
+            if spec.get("svc") == base and not spec.get("comfy_only"):
+                gid = None
+                for e in ledger:
+                    if str(e.get("svc") or "") == str(key) and e.get("group_id"):
+                        gid = str(e.get("group_id"))
+                        break
+                if gid:
+                    return f"direct:{mk}:{gid}"
                 return "direct:" + mk
     cm = _comfy_state.get("model")
     if cm:
@@ -13172,10 +13830,37 @@ def _tts_total_workers():
     return best
 
 
+def _local_group_capacity(model, gid):
+    """按本地配置查找组容量（不可变组形状 capacity）；找不到返回 0。"""
+    try:
+        cfg = _cluster_local_server_cfg()
+    except Exception:
+        return 0
+    for dom in ("IMG", "VID"):
+        try:
+            groups = placement.group_candidates(cfg, dom, model, None)
+        except Exception:
+            groups = []
+        for g in groups:
+            if isinstance(g, dict) and g.get("group_id") == gid:
+                try:
+                    return max(1, int(g.get("capacity") or 0))
+                except (TypeError, ValueError):
+                    return 0
+    return 0
+
+
 def _target_concurrency(target):
     if target == "tts":
         # TTS 并发 = 当前配置下最大的总实例数（卡数 × 每卡 worker）
         return max(1, _tts_total_workers(), len(TTS_WORKERS))
+    parsed = _parse_queue_target(target)
+    if parsed and parsed[0] == "direct" and parsed[2]:
+        # 组目标：按中心/本地配置的组容量并发（同组内前 capacity 个复用）
+        cap = _local_group_capacity(parsed[1], parsed[2])
+        if cap > 0:
+            return cap
+        return 1
     if target == "direct:h3v":
         # Tela 池：设置里选几张卡就几个实例，每实例独占一张卡
         return _tela_pool_size()
@@ -13205,10 +13890,18 @@ def _target_for(model_key, backend=None):
     be = (backend or _settings.get("backend", "comfy") or "comfy").lower()
     spec = MODELS.get(model_key, {})
     if spec.get("direct_only"):
-        return "direct:" + model_key
-    if be in ("comfy", "comfyui", "com") or spec.get("comfy_only"):
+        base = "direct:" + model_key
+    elif be in ("comfy", "comfyui", "com") or spec.get("comfy_only"):
         return "comfy:" + model_key
-    return "direct:" + model_key
+    else:
+        base = "direct:" + model_key
+    ctx = _img_placement_current()
+    if ctx is not None:
+        gid = ctx.get("group_id")
+        if isinstance(gid, str) and gid:
+            # 组目标：多组并行各自并发；ComfyUI 单进程仍保持模型级串行
+            return base + ":" + gid
+    return base
 
 
 @contextlib.contextmanager
@@ -13370,6 +14063,25 @@ def _stop_comfy():
         _img_group_release_svc("comfy")
 
 
+def _comfy_conflicts_gpus(gpus):
+    """ComfyUI 可见卡是否与目标组卡冲突；目标未知时保守按冲突处理。"""
+    if gpus is None:
+        return True
+    try:
+        target = {int(g) for g in gpus if not isinstance(g, bool)}
+        vis = {int(g) for g in _comfy_visible_gpus()}
+    except Exception:
+        return True
+    if not target:
+        return True
+    return bool(vis & target)
+
+
+def _stop_comfy_for_gpus(gpus=None):
+    if _comfy_conflicts_gpus(gpus):
+        _stop_comfy()
+
+
 def _stop_comfy_impl():
     """停掉 ComfyUI：健康探针失败但进程/单元仍在时仍 systemctl stop 并确认。
 
@@ -13409,8 +14121,20 @@ def _run_comfy(model_key, prompt, w, h, seed):
     """ComfyUI 后端：停直连服务 → 起 ComfyUI → 提交工作流 → 读输出图"""
     with _comfy_lock:
         t0 = time.time()
-        for k in SERVICES:
-            stop_service(k)
+        pctx = _img_placement_current()
+        pgpus = (sorted({int(g) for g in (pctx.get("gpus") or [])})
+                 if pctx is not None else None)
+        if pgpus:
+            with _cond:
+                present = _active_instance_keys_locked()
+            for k in sorted(present):
+                if k == "comfy":
+                    continue
+                if _gpu_sets_intersect(_instance_gpus(k), pgpus):
+                    stop_service(k)
+        else:
+            for k in _all_svc_keys():
+                stop_service(k)
         with _cond:
             _state["loaded"] = None
         _save_state(None)
@@ -13459,14 +14183,15 @@ def _run_model_impl(model_key, prompt, width, height, seed, backend=None):
             return _run_comfy(model_key, prompt, w, h, seed)
         except Exception as e:
             return {"model": model_key, "status": "error", "error": str(e)[:300], "duration": 0}
+    inst_key, target_gpus, _ctx, placement = _model_instance_for(model_key)
     try:
-        _stop_comfy()
+        _stop_comfy_for_gpus(target_gpus if placement else None)
         acquire_model(model_key)
     except Exception as e:
         return {"model": model_key, "status": "error", "error": str(e)[:300], "duration": 0}
     try:
         logger.info(f"[{model_key}] prompt={prompt[:60]!r} size={w}x{h} seed={seed}")
-        svc = SERVICES[spec["svc"]]
+        svc = _svc_def(inst_key) or SERVICES[spec["svc"]]
         port = svc["port"]
         t0 = time.time()
         if svc.get("api") == "sdcpp":
@@ -14189,12 +14914,14 @@ def _api_edit_impl(req: EditReq, with_job_id=False, owner=None):
         if with_job_id:
             _out["job_id"] = _jid
         return _out
+    inst_key, target_gpus, _ctx, placement = _model_instance_for("edit")
     try:
+        _stop_comfy_for_gpus(target_gpus if placement else None)
         acquire_model("edit")
     except Exception as e:
         raise HTTPException(503, f"编辑服务启动失败: {str(e)[:200]}")
     try:
-        port = SERVICES["edit"]["port"]
+        port = _svc_port(inst_key) or SERVICES["edit"]["port"]
         t0 = time.time()
         d = http_post(f"http://127.0.0.1:{port}/v1/images/generations",
                       {"prompt": req.prompt, "image": raw, "size": "1024x1024",
@@ -14229,7 +14956,7 @@ def api_edit(req: EditReq, request: Request):
     with _img_placement_guard(request, "IMG"):
         be = (_settings.get("backend", "comfy") or "comfy").lower()
         ctx = _img_placement_ensure(request, "IMG", "edit", backend=be)
-        target = "comfy:qwen" if be == "comfy" else "direct:edit"
+        target = "comfy:qwen" if be == "comfy" else _target_for("edit", be)
         with _admit(target):
             with _image_session():
                 res = (_api_edit_impl(req, with_job_id=True,
@@ -14394,11 +15121,13 @@ def _video_worker_raylight(job_id, req):
         _video_set(job_id, status="waiting", progress=0)
         with _admit(_target_for("h3ray", "direct")):
             with _image_session():
-                _stop_comfy()
+                _rk, _rtg, _rctx, _rpl = _model_instance_for("h3ray")
+                _stop_comfy_for_gpus(_rtg if _rpl else None)
                 _video_set(job_id, status="starting", progress=0)
                 acquire_model("h3ray")
                 try:
-                    port = SERVICES["h3ray"]["port"]
+                    port = _svc_port(_rk) or SERVICES["h3ray"]["port"]
+                    _video_set(job_id, svc=_rk, svc_port=int(port))
                     try:
                         w, h = [int(x) for x in req.size.lower().split("x")]
                     except Exception:
@@ -14644,10 +15373,13 @@ def _video_worker_http(job_id, req, svc_key):
         _video_set(job_id, status="waiting", progress=0)
         with _admit(_target_for(svc_key, "direct")):
             with _image_session():
-                _stop_comfy()
+                _pctx = _img_placement_current()
+                _target_gpus = (sorted({int(g) for g in (_pctx.get("gpus") or [])})
+                                if _pctx is not None else None)
+                _stop_comfy_for_gpus(_target_gpus)
                 _video_set(job_id, status="starting", progress=0)
                 if svc_key == "h3v":
-                    # Tela 池：每个实例独占一张卡；整机只保留池内服务
+                    # Tela 池：每个实例独占一张卡；placement 只让冲突卡让路
                     pool_slot = _TELA_POOL.acquire(what="Tela 实例",
                                                    match=_img_pool_slot_match())
                     work_svc = pool_slot
@@ -14665,9 +15397,19 @@ def _video_worker_http(job_id, req, svc_key):
                         pool_svcs = (_tela_pool_services() if svc_key == "h3v"
                                      else _k6_pool_services())
                         keep = set(pool_svcs) | {work_svc}
-                        for k in SERVICES:
-                            if k not in keep:
-                                stop_service(k)
+                        if _pctx is not None and _target_gpus is not None:
+                            with _cond:
+                                present = _active_instance_keys_locked()
+                            for k in sorted(present):
+                                if k in keep or k == "comfy":
+                                    continue
+                                if _gpu_sets_intersect(_instance_gpus(k),
+                                                       _target_gpus):
+                                    stop_service(k)
+                        else:
+                            for k in _all_svc_keys():
+                                if k not in keep:
+                                    stop_service(k)
                         start_service(work_svc)
                         _img_group_bind_ctx(work_svc)
                         with _cond:
@@ -14675,14 +15417,13 @@ def _video_worker_http(job_id, req, svc_key):
                                                 else "k6")
                             _state["active"] += 1
                         pool_counted = True
-                    port = SERVICES[work_svc]["port"]
+                    port = _svc_port(work_svc) or SERVICES[work_svc]["port"]
                     hdr = None
                     if work_svc in ("k6", "k6b", "k6c", "k6d"):
                         # 发令牌前确认实例只监听回环且健康接口校验通过
-                        if not (_k6_loopback_ok(SERVICES[work_svc]["port"])
-                                and _k6_proc_ok(work_svc,
-                                                SERVICES[work_svc]["port"])
-                                and _k6_health_ok(SERVICES[work_svc]["port"])):
+                        if not (_k6_loopback_ok(port)
+                                and _k6_proc_ok(work_svc, port)
+                                and _k6_health_ok(port)):
                             raise RuntimeError(
                                 f"{work_svc} 未通过回环/令牌校验，拒绝发送 K6 token")
                         hdr = {"X-K6-Token": SERVICES["k6"]["env"]["K6_TOKEN"]}
@@ -15055,10 +15796,14 @@ def api_video_cancel(job_id: str, request: Request,
         model = job.get("model", "tela")
         svc = job.get("svc")
         pid = job.get("tela_id")
+        job_port = job.get("svc_port")
     try:
         if model == "raylight" and pid:
             # 只中断正在执行的那条 prompt，避免误伤后续任务
-            port = SERVICES["h3ray"]["port"]
+            try:
+                port = int(job_port or SERVICES["h3ray"]["port"])
+            except (TypeError, ValueError):
+                port = SERVICES["h3ray"]["port"]
             try:
                 q = _video_get_json(f"http://127.0.0.1:{port}/queue", timeout=5)
                 running = [x[1] for x in (q.get("queue_running") or [])
@@ -22903,8 +23648,20 @@ def _design_generate_impl(prompt, control_b64, control_type, strength, w, h, see
     if not _comfy_lock.acquire(timeout=600):
         raise HTTPException(503, "图像服务繁忙（队列已满），请稍后重试")
     try:
-        # 设计走 ComfyUI：先停掉直连服务，避免两边抢 GPU2/3 显存
-        for k in SERVICES:
+        # 设计走 ComfyUI：先停掉冲突卡上的直连服务，避免两边抢显存
+        pctx = _img_placement_current()
+        pgpus = (sorted({int(g) for g in (pctx.get("gpus") or [])})
+                 if pctx is not None else None)
+        if pgpus:
+            with _cond:
+                present = _active_instance_keys_locked()
+            keys_to_stop = [
+                k for k in sorted(present)
+                if k != "comfy"
+                and _gpu_sets_intersect(_instance_gpus(k), pgpus)]
+        else:
+            keys_to_stop = _all_svc_keys()
+        for k in keys_to_stop:
             try:
                 stop_service(k)
             except Exception:
@@ -25538,28 +26295,46 @@ def _node_obs_img_models(domain, sched_targets=None, deadline=None, clock=None):
         active = 0
         waiting = 0
         oldest_values = []
+        by_gid = {}
+
         for target, node in targets.items():
             if not isinstance(target, str):
                 continue
-            if not (target.startswith("direct:")
-                    or target.startswith("comfy:")):
+            parsed = _parse_queue_target(target)
+            if not parsed:
                 continue
-            if target.split(":", 1)[1] != model:
+            _backend, tmodel, gid = parsed
+            if tmodel != model:
                 continue
             if not isinstance(node, dict):
                 raise ValueError(f"调度目标快照不是对象: {target}")
-            active += _node_obs_nonneg_int(node.get("active"),
-                                           target + ".active")
             node_waiting = _node_obs_nonneg_int(node.get("waiting"),
                                                  target + ".waiting")
-            waiting += node_waiting
             oldest = _node_obs_oldest_wait(node.get("oldest_wait_s"),
                                             target + ".oldest_wait_s")
+            active += _node_obs_nonneg_int(node.get("active"),
+                                           target + ".active")
+            waiting += node_waiting
             if node_waiting:
                 oldest_values.append(oldest)
+            if gid:
+                bucket = by_gid.setdefault(
+                    gid, {"active": 0, "waiting": 0, "oldest_values": []})
+                bucket["active"] += _node_obs_nonneg_int(
+                    node.get("active"), target + ".active")
+                bucket["waiting"] += node_waiting
+                if node_waiting:
+                    bucket["oldest_values"].append(oldest)
         oldest_wait = (_node_obs_oldest_max(oldest_values, waiting)
                        if waiting else 0.0)
-        return active, waiting, float(oldest_wait)
+        group_stats = {}
+        for gid, b in by_gid.items():
+            gw = int(b["waiting"])
+            group_stats[gid] = (
+                int(b["active"]), gw,
+                float(_node_obs_oldest_max(b["oldest_values"], gw)
+                      if gw else 0.0))
+        return active, waiting, float(oldest_wait), group_stats
 
     def _group_runtime(model, gpus):
         spec = MODELS.get(model) or {}
@@ -25575,8 +26350,14 @@ def _node_obs_img_models(domain, sched_targets=None, deadline=None, clock=None):
         else:
             svc_key = spec.get("svc")
             if svc_key and svc_key != "comfy":
-                if loaded_svc == svc_key and _alive(svc_key):
-                    cur = svc_gpus.get(svc_key)
+                # 同模型可有多实例（zimage / zimage@0 / zimage@1）：逐个按真实
+                # 存活实例用卡匹配组卡
+                for key in sorted(svc_gpus.keys()):
+                    if _svc_base_key(key) != str(svc_key):
+                        continue
+                    if not _alive(key):
+                        continue
+                    cur = svc_gpus.get(key)
                     if cur is not None and cur == gpus:
                         return True, list(cur)
         if comfy_loaded_model == model and comfy_gpus == gpus:
@@ -25610,7 +26391,8 @@ def _node_obs_img_models(domain, sched_targets=None, deadline=None, clock=None):
         if not groups:
             continue
         try:
-            active_total, queue_total, oldest_total = _model_queue(model)
+            active_total, queue_total, oldest_total, group_stats = \
+                _model_queue(model)
         except Exception:
             continue
         group_infos = []
@@ -25646,29 +26428,37 @@ def _node_obs_img_models(domain, sched_targets=None, deadline=None, clock=None):
         if not group_infos:
             continue
         ready = _model_preflight_ready(model)
-        # 模型级 active/queue/oldest 来自 queue_sched 的模型聚合目标，没有组
-        # 维度：归属策略为「不丢失、不重复」——优先在实际加载组中选租约引用
-        # (ledger users) 最大者，无加载组时选首个候选组（同分按 gid 升序）；
-        # 仅该组携带模型级指标，其余组为 0。真组级拆分待队列目标带 group_id。
-        candidates = [i for i in group_infos if i["loaded"]]
-        if not candidates:
-            candidates = group_infos
-        ordered = sorted(candidates, key=lambda x: x["gid"])
-        max_users = max(i["users"] for i in ordered)
-        if max_users > 0:
-            attributed_gid = next(
-                i["gid"] for i in ordered if i["users"] == max_users)
-        else:
-            attributed_gid = ordered[0]["gid"]
+        # 组目标（direct:<model>:<gid>）存在时按组精确取 active/queue/oldest；
+        # 无组维度的 legacy 模型级目标才按「不丢失、不重复」归属到主组一次。
+        legacy_attributed = set()
+        if not group_stats:
+            candidates = [i for i in group_infos if i["loaded"]]
+            if not candidates:
+                candidates = group_infos
+            ordered = sorted(candidates, key=lambda x: x["gid"])
+            max_users = max(i["users"] for i in ordered)
+            if max_users > 0:
+                attributed_gid = next(
+                    i["gid"] for i in ordered if i["users"] == max_users)
+            else:
+                attributed_gid = ordered[0]["gid"]
+            legacy_attributed.add(attributed_gid)
         for info in group_infos:
-            carries = info["gid"] == attributed_gid
+            if info["gid"] in group_stats:
+                a_v, q_v, o_v = group_stats[info["gid"]]
+            elif info["gid"] in legacy_attributed:
+                a_v, q_v, o_v = active_total, queue_total, oldest_total
+            elif not group_stats:
+                a_v, q_v, o_v = 0, 0, 0.0
+            else:
+                # 有组目标但该组无目标快照（冷组）：0
+                a_v, q_v, o_v = 0, 0, 0.0
             entry = {
                 "model": model,
                 "group_id": info["gid"],
-                "active": int(active_total if carries else 0),
-                "queue": int(queue_total if carries else 0),
-                "oldest_wait_s": round(
-                    float(oldest_total if carries else 0.0), 3),
+                "active": int(a_v),
+                "queue": int(q_v),
+                "oldest_wait_s": round(float(o_v), 3),
                 "workers": int(info["workers"]),
                 "available": bool(not info["stopping"] and ready),
                 "loaded": bool(info["loaded"]),
@@ -25958,29 +26748,40 @@ def _node_obs_loaded_models(domain, deadline=None, clock=None):
     models = []
     with _cond:
         loaded_svc = _state.get("loaded")
-    if domain == "IMG":
-        if (loaded_svc and _svc_alive_cached(loaded_svc)
-                and _domain_for_target("direct:" + str(loaded_svc)) == "IMG"):
+        keys = set(str(k) for k in (_state.get("inst_active") or {}))
+    with _SERVICE_GPUS_LOCK:
+        keys.update(str(k) for k in _SERVICE_GPUS)
+    if loaded_svc:
+        keys.add(str(loaded_svc))
+    alive_keys = []
+    for key in keys:
+        try:
+            if _svc_alive_cached(key):
+                alive_keys.append(key)
+        except Exception:
+            continue
+    for key in alive_keys:
+        base = _svc_base_key(key)
+        if domain == "IMG":
             for mk, spec in MODELS.items():
-                if (spec.get("svc") == loaded_svc
+                if (spec.get("svc") == base
                         and not spec.get("comfy_only")
                         and _domain_for_target("direct:" + mk) == "IMG"):
                     models.append(mk)
+        elif domain == "VID":
+            for mk, spec in MODELS.items():
+                if (spec.get("svc") == base
+                        and _domain_for_target("direct:" + mk) == "VID"):
+                    models.append(mk)
+            if base == "h3v2":
+                models.append("h3v")
+            if base.startswith("k6"):
+                models.append("k6")
+    if domain == "IMG":
         if models:
             return sorted(set(str(m) for m in models))
         # 直连未确认存活时才看 ComfyUI，避免同时报旧 Comfy 模型或重复
         return sorted(set(_node_obs_comfy_loaded(deadline, clock)))
-    elif domain == "VID":
-        if (loaded_svc and _svc_alive_cached(loaded_svc)
-                and _domain_for_target("direct:" + str(loaded_svc)) == "VID"):
-            for mk, spec in MODELS.items():
-                if (spec.get("svc") == loaded_svc
-                        and _domain_for_target("direct:" + mk) == "VID"):
-                    models.append(mk)
-            if str(loaded_svc) == "h3v2":
-                models.append("h3v")
-            if str(loaded_svc).startswith("k6"):
-                models.append("k6")
     return sorted(set(str(m) for m in models))
 
 
@@ -28831,8 +29632,12 @@ def _img_model_cfg_gpus(model):
 def _img_svc_real_gpus(svc_key):
     """服务按当前配置实际会使用的 GPU（与 start_service 选卡逻辑一致，只读）。
 
-    返回 [] 表示配置非法/无法确定。实例池实例返回该实例的单卡。
+    返回 [] 表示配置非法/无法确定。实例池实例返回该实例的单卡；动态实例键
+    直接返回其组卡。
     """
+    key = str(svc_key or "")
+    if "@" in key:
+        return _svc_gpus_from_key(key)
     svc = SERVICES.get(svc_key)
     if not isinstance(svc, dict):
         return []
@@ -28863,6 +29668,20 @@ def _img_svc_real_gpus(svc_key):
     if cfg:
         return list(cfg)
     return _img_int_gpus((svc.get("env") or {}).get("CUDA_VISIBLE_DEVICES"))
+
+
+def _img_svc_configured_gpus(svc_key):
+    """绑定计划允许的组卡集合：模型配置的全部卡（未配置时回退服务默认卡）。"""
+    key = str(svc_key or "")
+    if "@" in key:
+        return _svc_gpus_from_key(key)
+    base = _svc_base_key(key)
+    if base in _IMG_POOL_SERVICES:
+        return []
+    cfg = _img_model_cfg_gpus("h3v" if base == "h3v2" else base)
+    if cfg:
+        return sorted(set(int(g) for g in cfg))
+    return sorted(set(int(g) for g in _img_svc_real_gpus(base)))
 
 
 def _img_group_binding_plan(meta, domain, backend=None):
@@ -28927,7 +29746,7 @@ def _img_group_binding_plan(meta, domain, backend=None):
         return {"svc": svc_key, "pool": True, "gpus": gpus, "slots": slots}
     if len(gpus) < _IMG_SVC_MIN_CARDS.get(svc_key, 1):
         raise PlacementNotAdmitted(400, pid, "真实服务所需卡数与 placement 组不一致")
-    real = _img_svc_real_gpus(svc_key)
+    real = _img_svc_configured_gpus(svc_key)
     if not real or not set(gpus) <= set(real):
         raise PlacementNotAdmitted(400, pid, "placement 组卡不在本节点模型配置内")
     return {"svc": svc_key, "pool": False, "gpus": gpus, "slots": []}
@@ -28952,7 +29771,10 @@ def _img_ctx_targets(svc_key):
     if ctx is None:
         return False
     plan = ctx.get("plan") or {}
-    return plan.get("svc") == svc_key and not plan.get("pool")
+    if plan.get("pool"):
+        return False
+    want = plan.get("svc")
+    return bool(want) and (want == svc_key or want == _svc_base_key(svc_key))
 
 
 def _img_ctx_overrides_gpus(svc_key):
@@ -28962,7 +29784,8 @@ def _img_ctx_overrides_gpus(svc_key):
 def _img_ctx_expected_gpus(svc_key):
     """当前 placement 上下文要求该服务使用的组卡；不要求/不匹配槽返回 None。
 
-    非实例池服务要求 plan.svc == svc_key；实例池只要求 svc_key 是 plan.slots 中的槽。
+    非实例池服务要求 plan.svc 与实例基础服务一致；实例池只要求 svc_key 是
+    plan.slots 中的槽。
     """
     ctx = _img_placement_current()
     if ctx is None:
@@ -28972,7 +29795,8 @@ def _img_ctx_expected_gpus(svc_key):
         slots = list(plan.get("slots") or [])
         if svc_key not in slots:
             return None
-    elif plan.get("svc") != svc_key:
+    elif not (plan.get("svc") == svc_key
+              or plan.get("svc") == _svc_base_key(svc_key)):
         return None
     return [int(g) for g in ctx.get("gpus") or []]
 
@@ -29036,9 +29860,10 @@ def _img_record_service_gpus(svc_key, env=None):
 def _img_gpus_from_env(svc_key, env):
     if not isinstance(env, dict):
         return []
-    if svc_key in ("h3t", "h3v", "h3v2"):
+    base = _svc_base_key(svc_key)
+    if base in ("h3t", "h3v", "h3v2"):
         return _img_int_gpus(env.get("TELA_GPU"))
-    if svc_key == "h3ray":
+    if base == "h3ray":
         return _img_int_gpus(env.get("RAYLIGHT_GPUS"))
     return _img_int_gpus(env.get("CUDA_VISIBLE_DEVICES"))
 
@@ -29290,19 +30115,55 @@ def _img_group_keepalive(lid, ep, stop_ev=None):
 
 
 def _img_plan_target_svcs(plan):
+    """placement 计划对应的实际实例键集合（非池按组卡解析动态实例键）。"""
     if not isinstance(plan, dict):
         return set()
     if plan.get("pool"):
         return {str(x) for x in (plan.get("slots") or []) if x}
     svc = plan.get("svc")
-    return {str(svc)} if svc else set()
+    if not svc:
+        return set()
+    if svc == "comfy":
+        return {"comfy"}
+    gpus = plan.get("gpus") or []
+    return {_svc_instance_key(str(svc), gpus)}
+
+
+def _img_entry_target_svcs(entry):
+    """组账本条目对应的实际实例键集合（用于停止/冲突隔离）。"""
+    if not isinstance(entry, dict):
+        return set()
+    out = set()
+    if entry.get("svc"):
+        out.add(str(entry.get("svc")))
+    plan_svc = entry.get("plan_svc")
+    if plan_svc and entry.get("pool"):
+        out.update(str(x) for x in (entry.get("plan_slots") or []) if x)
+    elif plan_svc and plan_svc != "comfy":
+        out.add(_svc_instance_key(str(plan_svc), entry.get("gpus") or []))
+    elif plan_svc == "comfy":
+        out.add("comfy")
+    return out
+
+
+def _img_entry_gpus(entry):
+    try:
+        return {int(g) for g in (entry.get("gpus") or [])
+                if not isinstance(g, bool)}
+    except (TypeError, ValueError):
+        return set()
 
 
 def _img_stopping_conflict_locked(plan):
-    """该 placement 计划要用的服务/槽位是否正处于停止释放中（调用方持释放锁）。"""
+    """该 placement 计划要用的实例/组卡是否正处于停止释放中（调用方持释放锁）。"""
     target = _img_plan_target_svcs(plan)
     if not target:
         return False
+    try:
+        target_gpus = {int(g) for g in (plan.get("gpus") or [])
+                       if not isinstance(g, bool)}
+    except (TypeError, ValueError):
+        target_gpus = set()
     with _IMG_GROUPS_LOCK:
         if target & _IMG_STOPPING_SVCS:
             return True
@@ -29315,15 +30176,14 @@ def _img_stopping_conflict_locked(plan):
                             and reason in _IMG_STOP_RELEASE_REASONS)
             if not stop_in_progress and not stopping:
                 continue
-            svcs = set()
-            if entry.get("svc"):
-                svcs.add(str(entry.get("svc")))
-            if entry.get("plan_svc") and not entry.get("pool"):
-                svcs.add(str(entry.get("plan_svc")))
-            if svcs & target:
+            if _img_entry_target_svcs(entry) & target:
                 return True
-            slots = {str(x) for x in (entry.get("plan_slots") or []) if x}
-            if slots & target:
+            # 停止动作正在执行（stop_in_progress）时同卡其它服务也不得并发启动
+            if not stop_in_progress:
+                continue
+            if target_gpus and not (target_gpus & _img_entry_gpus(entry)):
+                continue
+            if entry.get("svc") or entry.get("plan_svc"):
                 return True
     return False
 
@@ -29633,6 +30493,18 @@ def _img_group_bind_ctx(svc_key):
         return False
     lid = str(ctx.get("lease_id") or "")
     group_gpus = sorted(int(g) for g in ctx.get("gpus") or [])
+    svc_key = str(svc_key or "")
+    if svc_key != "comfy":
+        plan = ctx.get("plan") or {}
+        if not plan.get("pool"):
+            want_svc = plan.get("svc") or _svc_base_key(svc_key)
+            expected_key = _svc_instance_key(str(want_svc), group_gpus)
+            if "@" not in svc_key and expected_key != svc_key:
+                with _SERVICE_GPUS_LOCK:
+                    has_exp = expected_key in _SERVICE_GPUS
+                    has_base = svc_key in _SERVICE_GPUS
+                if has_exp or not has_base:
+                    svc_key = expected_key
     with _IMG_GROUPS_LOCK:
         entry0 = _img_group_lookup_locked(lid, ctx.get("epoch"))
         if entry0 is None or entry0.get("orphan_only"):
@@ -29674,22 +30546,42 @@ def _img_group_bind_ctx(svc_key):
                 logger.warning(
                     f"{svc_key} 绑定探测期间服务已停服，拒绝绑定组租约")
                 return False
+            gpu_set = set(group_gpus)
+            def _stop_conflict(o):
+                if o is entry or not isinstance(o, dict):
+                    return False
+                if not o.get("stop_in_progress"):
+                    return False
+                if _img_entry_target_svcs(o) & ({svc_key} if svc_key else set()):
+                    return True
+                og = _img_entry_gpus(o)
+                return bool(gpu_set and (gpu_set & og))
             if (entry.get("stop_in_progress")
                     or svc_key in _IMG_STOPPING_SVCS
-                    or any(isinstance(o, dict) and o is not entry
-                           and o.get("stop_in_progress")
-                           and (o.get("svc") == svc_key
-                                or svc_key in (o.get("plan_slots") or []))
-                           for o in _IMG_GROUPS.values())):
+                    or any(_stop_conflict(o) for o in _IMG_GROUPS.values())):
                 logger.warning(
                     f"{svc_key} 正在停止释放中，拒绝绑定组租约")
                 return False
             new_key = _img_group_key(entry)
             for other in list(_IMG_GROUPS.values()):
-                if other is entry or other.get("svc") != svc_key:
+                if other is entry or not isinstance(other, dict):
                     continue
-                if svc_key == "comfy" and other.get("model") == entry.get("model"):
+                other_svc = other.get("svc")
+                if not other_svc:
+                    continue
+                if svc_key == "comfy" and other_svc == "comfy" \
+                        and other.get("model") == entry.get("model"):
                     continue          # ComfyUI 同模型同进程：同一服务的既有绑定
+                if (svc_key == "comfy") != (str(other_svc) == "comfy"):
+                    continue          # ComfyUI 与直连由停服流程互斥，不在此互相接管
+                try:
+                    other_gpus = set(int(g) for g in
+                                     (other.get("svc_gpus") or other.get("gpus") or []))
+                except (TypeError, ValueError):
+                    other_gpus = set()
+                # 只用卡相交的既有绑定才被新组接管；不同 GPU 的兄弟组并行保留
+                if gpu_set and other_gpus and not (gpu_set & other_gpus):
+                    continue
                 other["releasing"] = True
                 other["stopping"] = True
                 other["release_pending"] = True
@@ -29904,6 +30796,8 @@ def _img_state_svc_busy(svc_key):
             active = int(_state.get("active") or 0)
             switching = bool(_state.get("switching"))
             target = _state.get("target")
+            inst_active = dict(_state.get("inst_active") or {})
+            inst_loading = dict(_state.get("inst_loading") or {})
         pool_model = None
         for model, slots in _IMG_POOL_SERVICES.items():
             if svc_key in slots:
@@ -29912,19 +30806,27 @@ def _img_state_svc_busy(svc_key):
         if pool_model is not None:
             if _img_pool_slot_active(svc_key):
                 return True
-        elif active > 0 and loaded == svc_key:
-            return True
+        else:
+            if int(inst_active.get(svc_key) or 0) > 0:
+                return True
+            if not inst_active and active > 0 and loaded == svc_key:
+                return True
         if switching:
-            if target in (None, svc_key):
-                return True
-            try:
-                spec = MODELS.get(target) or {}
-                if spec.get("svc") == svc_key:
+            if inst_loading:
+                if inst_loading.get(svc_key):
                     return True
-                if svc_key in _IMG_POOL_SERVICES.get(target, ()):
+            else:
+                # legacy/手工设置 switching（无实例级记录）：保持旧保守语义
+                if target in (None, svc_key):
                     return True
-            except Exception:
-                return True
+                try:
+                    spec = MODELS.get(target) or {}
+                    if spec.get("svc") == svc_key:
+                        return True
+                    if svc_key in _IMG_POOL_SERVICES.get(target, ()):
+                        return True
+                except Exception:
+                    return True
         if _img_service_starting(svc_key):
             return True
     except Exception:
@@ -29952,13 +30854,8 @@ def _img_group_stop_busy_locked(cur, svc_key):
                     and not other.get("stopping")):
                 return True          # 同服务已由新组接管，不误停
         if users > 0:
-            slots = other.get("plan_slots") or []
-            if isinstance(slots, (list, tuple)):
-                if svc_key in [str(x) for x in slots]:
-                    return True      # 在途组计划使用该池槽
-            if (not slots and other.get("plan_svc") == svc_key
-                    and not other.get("pool")):
-                return True          # 在途组计划绑定该直接服务
+            if svc_key in _img_entry_target_svcs(other):
+                return True          # 在途组计划使用该实例/池槽
     return False
 
 
@@ -30080,6 +30977,13 @@ def _img_group_clear_stopped_state(snap):
         return
     changed = False
     with _cond:
+        inst_active = _state.get("inst_active")
+        if isinstance(inst_active, dict) and svc in inst_active \
+                and not int(inst_active.get(svc) or 0):
+            inst_active.pop(svc, None)
+        inst_loading = _state.get("inst_loading")
+        if isinstance(inst_loading, dict) and not inst_loading.get(svc):
+            inst_loading.pop(svc, None)
         if _state.get("loaded") == svc:
             _state["loaded"] = None
             changed = True
@@ -30162,7 +31066,7 @@ def _img_group_gpu_residual(snap):
                 pool_tokens = set()
                 for slot in _IMG_POOL_SERVICES.get(model, ()):
                     pool_tokens.update(_img_group_service_markers(slot))
-                    slot_svc = SERVICES.get(slot) or {}
+                    slot_svc = _svc_def(slot) or {}
                     app = slot_svc.get("app")
                     if app:
                         pool_tokens.add(str(app))
@@ -30424,7 +31328,7 @@ def _img_group_svc_slots(svc_key):
 def _img_group_slot_containers(slots):
     containers = []
     for slot in slots or ():
-        svc = SERVICES.get(slot) or {}
+        svc = _svc_def(slot) or {}
         if svc.get("container"):
             containers.append(svc["container"])
     return containers
@@ -30562,7 +31466,7 @@ def _img_group_service_owner_pids(svc_key):
             pids.add(int(pid))
     except Exception:
         pass
-    svc = SERVICES.get(key) or {}
+    svc = _svc_def(key) or {}
     container = svc.get("container")
     if container:
         try:
@@ -30588,8 +31492,15 @@ def _img_group_service_markers(svc_key):
     key = str(svc_key or "")
     if key == "comfy":
         return ("/opt/ComfyUI/main.py", "ComfyUI")
-    svc = SERVICES.get(key) or {}
+    svc = _svc_def(key) or {}
     out = []
+    if svc.get("container") and "@" in key:
+        # 动态容器实例：只认本实例容器名 / 唯一 label，不使用通用 docker CLI 路径
+        if svc.get("container"):
+            out.append(str(svc["container"]))
+        if svc.get("_match"):
+            out.append(str(svc["_match"]))
+        return tuple(x for x in out if x)
     app = svc.get("app")
     if app:
         same = sum(1 for s in SERVICES.values()
@@ -30600,12 +31511,13 @@ def _img_group_service_markers(svc_key):
     if cmd:
         full = str(cmd[0])
         base = os.path.basename(full)
-        out.append(full)
+        if not (svc.get("container") and "@" in key):
+            out.append(full)
         same_base = sum(
             1 for s in SERVICES.values()
             if isinstance(s, dict) and (s.get("cmd") or [])
             and os.path.basename(str(s["cmd"][0])) == base)
-        if same_base == 1:
+        if not (svc.get("container") and "@" in key) and same_base == 1:
             out.append(base)
     if svc.get("container"):
         out.append(str(svc["container"]))
@@ -30634,7 +31546,7 @@ def _img_group_argv_matches_service(argv, svc_key):
 
 
 def _img_all_service_tokens():
-    """全部 IMG/VID 服务 argv 标记（含共享 app 模块名，不要求单槽唯一）。"""
+    """全部 IMG/VID 服务 argv 标记（含共享 app 模块名、动态实例容器/label）。"""
     tokens = {"/opt/ComfyUI/main.py", "ComfyUI"}
     for svc in SERVICES.values():
         if not isinstance(svc, dict):
@@ -30649,6 +31561,17 @@ def _img_all_service_tokens():
                 tokens.add(base)
         if svc.get("container"):
             tokens.add(str(svc["container"]))
+    with _SVC_INSTANCES_LOCK:
+        insts = [copy.deepcopy(v) for v in _SVC_INSTANCES.values()
+                 if isinstance(v, dict)]
+    for svc in insts:
+        if svc.get("container"):
+            tokens.add(str(svc["container"]))
+        if svc.get("_match"):
+            tokens.add(str(svc["_match"]))
+        app = svc.get("app")
+        if app:
+            tokens.add(str(app))
     return tokens
 
 
@@ -35403,7 +36326,7 @@ def _image_release_core(gpus=None):
     try:
         stopped = []
         if gpus is None:
-            for k in SERVICES:
+            for k in _all_svc_keys():
                 try:
                     stop_service(k)
                     stopped.append(k)
@@ -35419,7 +36342,9 @@ def _image_release_core(gpus=None):
                 _state["comfy_loaded"] = None
         else:
             target = set(gpus)
-            for k in SERVICES:
+            for k in _all_svc_keys():
+                if not _svc_instance_present(k):
+                    continue
                 try:
                     kg = set(int(g) for g in _image_service_current_gpus(k))
                 except Exception:
@@ -35694,14 +36619,23 @@ async def api_status():
             _act = int(_node.get("active") or 0)
             if not _act:
                 continue
-            if _t.startswith("direct:"):
-                _mk = _t.split(":", 1)[1]
+            _parsed = _parse_queue_target(_t)
+            if not _parsed:
+                continue
+            _be, _mk, _gid = _parsed
+            if _be == "direct":
                 _svc = (MODELS.get(_mk) or {}).get("svc")
-                if _svc and (_svc != _loaded_svc
-                             or not _svc_alive_cached(_svc)):
+                if not _svc:
+                    continue
+                if _gid:
+                    _gpus = _group_gpus_by_id(_mk, _gid) or []
+                    _inst = _svc_instance_key(_svc, _gpus) if _gpus else _svc
+                    if not _svc_alive_cached(_inst):
+                        _node["starting"] = _act
+                elif (_svc != _loaded_svc
+                      or not _svc_alive_cached(_svc)):
                     _node["starting"] = _act
-            elif _t.startswith("comfy:"):
-                _mk = _t.split(":", 1)[1]
+            elif _be == "comfy":
                 if _comfy_now != _mk:
                     _node["starting"] = _act
     payload["busy"] = _busy()
