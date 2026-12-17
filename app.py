@@ -12201,6 +12201,41 @@ def record_job(prompt, model_keys, results, status="done", project=None,
     return jid
 
 
+def _img_legacy_register_job_results(job_id, owner, results,
+                                     status="done"):
+    """FC1：compare/design async 完成时注册结果 image/thumbnail 并上报 job 状态。"""
+    if not owner:
+        return {}
+    names = []
+    for r in results if isinstance(results, list) else []:
+        if not isinstance(r, dict):
+            continue
+        img = r.get("image")
+        if r.get("status") == "ok" and isinstance(img, str) and img:
+            if img not in names:
+                names.append(img)
+    objects = []
+    for name in names:
+        objects.append({"kind": "image", "local_id": name,
+                        "local_path": f"/image/{name}", "status": "done"})
+        objects.append({"kind": "thumbnail", "local_id": name,
+                        "local_path": f"/thumb/{name}", "status": "done"})
+    reg = {}
+    if objects:
+        by_key = _node_objects_register_legacy("IMG", owner, objects)
+        reg = {kind: item for (kind, _lid), item in by_key.items()}
+    with _lock:
+        oid = (_jobs.get(job_id) or {}).get("object_id")
+    if isinstance(oid, str) and oid:
+        try:
+            _node_objects_report([{
+                "object_id": oid, "status": status,
+                "local_path": f"/api/jobs/{job_id}"}])
+        except Exception:
+            logger.warning("对比 job 对象状态上报失败", exc_info=True)
+    return reg
+
+
 def run_job(job_id, prompt, model_keys, width, height, seed, backend=None):
     """对比任务：所有模型同时进入队列（并发提交），由调度器排队依次执行。
 
@@ -12238,6 +12273,12 @@ def run_job(job_id, prompt, model_keys, width, height, seed, backend=None):
     _upsert_job_result(job_id, prompt, model_keys, created, list(results), "done",
                        owner=job_owner)
     _prewarm_thumbs(results)
+    # FC1：compare 结果对象注册（无 placement legacy 路径 / 中心可查询回源）
+    try:
+        _img_legacy_register_job_results(job_id, job_owner, results,
+                                         status="done")
+    except Exception:
+        logger.warning("对比结果对象注册失败", exc_info=True)
 
 
 
@@ -13745,6 +13786,22 @@ def api_compare(req: CompareReq, request: Request):
         _jobs[job_id] = {"id": job_id, "status": "running", "prompt": req.prompt,
                          "models": keys, "results": [], "created": time.time(),
                          "skipped": skipped, "owner": owner_id or None}
+    if owner_id:
+        try:
+            reg = _node_objects_register_legacy("IMG", owner_id, [{
+                "kind": "job", "local_id": str(job_id),
+                "local_path": f"/api/jobs/{job_id}", "status": "running"}])
+            job_obj = reg.get(("job", str(job_id)))
+            if job_obj:
+                with _lock:
+                    if job_id in _jobs:
+                        _jobs[job_id]["object_id"] = job_obj["object_id"]
+        except HTTPException:
+            with _lock:
+                _jobs.pop(job_id, None)
+            raise
+        except Exception:
+            logger.warning("对比 job 对象注册失败", exc_info=True)
     seed = req.seed if req.seed is not None else 42
     threading.Thread(target=run_job, daemon=True,
                      args=(job_id, req.prompt, keys, req.width, req.height, seed,
@@ -17921,6 +17978,45 @@ async def _cluster_object_read_json(request):
     return payload
 
 
+def _cluster_objects_register_legacy_sync(server_id, payload):
+    """节点令牌注册无 placement 的 legacy 结果对象（compare/design async）。
+
+    server_id 由令牌映射；owner 由节点按已鉴权请求身份推导；仅允许 IMG 域的
+    job/image/thumbnail 对象，避免该入口被用于越权/任意对象注册。"""
+    if not isinstance(payload, dict):
+        raise HTTPException(400, "请求体必须是 JSON 对象")
+    extra = set(payload) - {"domain", "owner", "objects"}
+    if extra:
+        raise HTTPException(400, "请求体包含不支持的字段")
+    domain = payload.get("domain")
+    owner = payload.get("owner")
+    if "objects" not in payload:
+        raise HTTPException(400, "缺少 objects")
+    objects = payload.get("objects")
+    if not isinstance(domain, str) or domain.strip().upper() != "IMG":
+        raise HTTPException(400, "legacy 对象注册仅支持 IMG 域")
+    try:
+        dom = cluster_objects.validate_domain(domain)
+        own = cluster_objects.validate_owner(owner)
+    except cluster_objects.ObjectValidationError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if dom != "IMG":
+        raise HTTPException(400, "legacy 对象注册仅支持 IMG 域")
+    if not isinstance(objects, list) or not objects:
+        raise HTTPException(400, "objects 必须是非空数组")
+    allowed_kinds = set(_OBJ_ORIGIN_KINDS.get("IMG") or ())
+    for raw in objects:
+        if not isinstance(raw, dict):
+            raise HTTPException(400, "objects 元素必须是对象")
+        if raw.get("kind") not in allowed_kinds:
+            raise HTTPException(400, "legacy 对象 kind 非法")
+    return _cluster_objects_call(
+        lambda conn: cluster_objects.register_objects(
+            conn, server_id=server_id, domain=dom, owner=own,
+            objects=objects, now=time.time(), pg=_pg_enabled()),
+        write=True)
+
+
 @app.post("/api/cluster/objects/register")
 async def api_cluster_objects_register(request: Request):
     """节点令牌注册对象；server 由令牌映射，domain/owner 由 placement 推导。"""
@@ -17928,6 +18024,16 @@ async def api_cluster_objects_register(request: Request):
     payload = await _cluster_object_read_json(request)
     objects = await run_in_threadpool(
         _cluster_objects_register_sync, sid, payload)
+    return {"ok": True, "objects": objects}
+
+
+@app.post("/api/cluster/objects/register-legacy")
+async def api_cluster_objects_register_legacy(request: Request):
+    """节点令牌注册无 placement 的 IMG legacy 结果对象（compare/design async）。"""
+    sid = _node_lease_auth(request)
+    payload = await _cluster_object_read_json(request)
+    objects = await run_in_threadpool(
+        _cluster_objects_register_legacy_sync, sid, payload)
     return {"ok": True, "objects": objects}
 
 
@@ -18229,27 +18335,8 @@ def _job_row_exists(jid):
         return False
 
 
-def _node_objects_register(ctx, objects):
-    """节点：把 placement 请求产出对象注册到中心；失败抛普通 503。
-
-    adopt 已完成，注册失败不得包装成 not_admitted（由调用方保持普通错误）。
-    返回 {(kind, local_id): 注册结果}。
-    """
-    if ctx is None:
-        return {}
-    objects = list(objects or [])
-    if not objects:
-        return {}
-    pid = str(ctx.get("placement_id") or "")
-    if not pid:
-        raise HTTPException(503, "缺少 placement_id，无法注册结果对象")
-    try:
-        d = _center_lease_post(
-            "/api/cluster/objects/register",
-            {"placement_id": pid, "objects": objects}, timeout=15)
-    except Exception as e:
-        logger.warning(f"节点结果对象注册失败: {str(e)[:160]}")
-        raise HTTPException(503, "结果对象注册失败") from e
+def _node_objects_parse_registration(objects, d):
+    """校验中心对象注册响应并返回 {(kind, local_id): 注册结果}。"""
     if not isinstance(d, dict) or d.get("ok") is not True:
         raise HTTPException(503, "结果对象注册响应非法")
     entries = d.get("objects")
@@ -18272,16 +18359,89 @@ def _node_objects_register(ctx, objects):
     return by_key
 
 
+def _node_objects_register(ctx, objects):
+    """节点：把 placement 请求产出对象注册到中心；失败抛普通 503。
+
+    adopt 已完成，注册失败不得包装成 not_admitted（由调用方保持普通错误）。
+    返回 {(kind, local_id): 注册结果}。
+    """
+    if ctx is None:
+        return {}
+    objects = list(objects or [])
+    if not objects:
+        return {}
+    pid = str(ctx.get("placement_id") or "")
+    if not pid:
+        raise HTTPException(503, "缺少 placement_id，无法注册结果对象")
+    try:
+        d = _center_lease_post(
+            "/api/cluster/objects/register",
+            {"placement_id": pid, "objects": objects}, timeout=15)
+    except Exception as e:
+        logger.warning(f"节点结果对象注册失败: {str(e)[:160]}")
+        raise HTTPException(503, "结果对象注册失败") from e
+    return _node_objects_parse_registration(objects, d)
+
+
+def _node_objects_register_legacy(domain, owner, objects):
+    """注册无 placement 的 legacy 结果对象（IMG compare/design async 等）。
+
+    - node 角色：节点令牌调用中心 /api/cluster/objects/register-legacy，
+      server_id 由中心按令牌映射，owner 由本节点按已鉴权请求身份推导；
+    - center/standalone：直接写本机共享对象表（server_id=local）。
+    返回 {(kind, local_id): 注册结果}；无有效 owner 时不注册（返回 {}）。
+    """
+    objects = list(objects or [])
+    if not objects:
+        return {}
+    own = str(owner or "").strip()
+    if (not own or own.lower() in ("anonymous", "user:anonymous")
+            or own.endswith(":anonymous")):
+        return {}
+    dom = str(domain or "").upper()
+    if APP_ROLE == "node":
+        try:
+            d = _center_lease_post(
+                "/api/cluster/objects/register-legacy",
+                {"domain": dom, "owner": own, "objects": objects}, timeout=15)
+        except Exception as e:
+            logger.warning(f"节点结果对象 legacy 注册失败: {str(e)[:160]}")
+            raise HTTPException(503, "结果对象注册失败") from e
+        return _node_objects_parse_registration(objects, d)
+    try:
+        entries = _cluster_objects_call(
+            lambda conn: cluster_objects.register_objects(
+                conn, server_id="local", domain=dom, owner=own,
+                objects=objects, now=time.time(), pg=_pg_enabled()),
+            write=True)
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.warning(f"本机结果对象 legacy 注册失败: {str(e)[:160]}")
+        raise HTTPException(503, "结果对象注册失败") from e
+    return _node_objects_parse_registration(
+        objects, {"ok": True, "objects": entries})
+
+
 def _node_objects_report(objects):
     """节点：按全局对象 ID 上报状态/路径（不依赖 placement）。"""
     objects = list(objects or [])
     if not objects:
         return None
+    if APP_ROLE == "node":
+        try:
+            return _center_lease_post(
+                "/api/cluster/objects/report", {"objects": objects}, timeout=15)
+        except Exception as e:
+            logger.warning(f"节点结果对象状态上报失败: {str(e)[:160]}")
+            return None
     try:
-        return _center_lease_post(
-            "/api/cluster/objects/report", {"objects": objects}, timeout=15)
-    except Exception as e:
-        logger.warning(f"节点结果对象状态上报失败: {str(e)[:160]}")
+        return _cluster_objects_call(
+            lambda conn: cluster_objects.report_objects(
+                conn, server_id="local", objects=objects, now=time.time()),
+            write=True)
+    except Exception:
+        logger.warning("本机结果对象状态上报失败", exc_info=True)
         return None
 
 
@@ -20728,6 +20888,22 @@ def _dq_worker():
             conn.close()
             logger.info(f"异步任务完成 {jid} -> {image}")
             _prewarm_thumbs([{"status": "ok", "image": image}])
+            owner = payload.get("_owner")
+            joid = payload.get("_object_id")
+            try:
+                if owner and image:
+                    _node_objects_register_legacy("IMG", owner, [
+                        {"kind": "image", "local_id": str(image),
+                         "local_path": f"/image/{image}", "status": "done"},
+                        {"kind": "thumbnail", "local_id": str(image),
+                         "local_path": f"/thumb/{image}", "status": "done"},
+                    ])
+                if isinstance(joid, str) and joid:
+                    _node_objects_report([{
+                        "object_id": joid, "status": "done",
+                        "local_path": f"/api/jobs/{jid}"}])
+            except Exception:
+                logger.warning("异步设计结果对象注册/上报失败", exc_info=True)
             if callback:
                 try:
                     http_post(callback, {"job_id": jid, "status": "done",
@@ -20743,6 +20919,14 @@ def _dq_worker():
                                        "error": str(e)[:300]}]), jid))
             conn.commit()
             conn.close()
+            joid = payload.get("_object_id")
+            if isinstance(joid, str) and joid:
+                try:
+                    _node_objects_report([{
+                        "object_id": joid, "status": "error",
+                        "local_path": f"/api/jobs/{jid}"}])
+                except Exception:
+                    pass
 
 
 class AsyncReq(DesignRenderReq):
@@ -20759,15 +20943,40 @@ def api_design_async(req: AsyncReq, request: Request):
     if not req.control_image:
         raise HTTPException(400, "需要 control_image（base64）")
     jid = uuid.uuid4().hex[:12]
+    owner = _request_identity(request, req.apikey)
     conn = db()
     conn.execute("INSERT INTO jobs(id,prompt,models,created,results,status,project,owner) "
                  "VALUES (?,?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE "
                  "prompt=VALUES(prompt), models=VALUES(models), created=VALUES(created), "
                  "results=VALUES(results), status=VALUES(status), project=VALUES(project)",
                  (jid, req.prompt, json.dumps(["qwen"]), time.time(), "[]",
-                  "queued", req.project, _request_identity(request, req.apikey)))
+                  "queued", req.project, owner))
     conn.commit()
     conn.close()
+    job_oid = None
+    if owner:
+        try:
+            reg = _node_objects_register_legacy("IMG", owner, [{
+                "kind": "job", "local_id": str(jid),
+                "local_path": f"/api/jobs/{jid}", "status": "queued"}])
+            job_obj = reg.get(("job", str(jid)))
+            if job_obj:
+                job_oid = job_obj["object_id"]
+        except HTTPException:
+            try:
+                conn = db()
+                conn.execute("DELETE FROM jobs WHERE id=?", (jid,))
+                conn.commit()
+                conn.close()
+            except Exception:
+                pass
+            raise
+        except Exception:
+            logger.warning("异步设计 job 对象注册失败", exc_info=True)
+    payload = req.dict()
+    payload["_owner"] = owner
+    if job_oid:
+        payload["_object_id"] = job_oid
     with _dq["lock"]:
         if len(_dq["queue"]) >= max(1, _queue_limit()):
             raise HTTPException(429, {
@@ -20775,7 +20984,7 @@ def api_design_async(req: AsyncReq, request: Request):
                 "hint": "异步任务队列已满，请稍后重试",
                 "limit": max(1, _queue_limit()),
             })
-        _dq["queue"].append((jid, req.dict(), req.callback_url))
+        _dq["queue"].append((jid, payload, req.callback_url))
         start = not _dq["running"]
         _dq["running"] = True
     if start:
