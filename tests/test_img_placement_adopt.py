@@ -3004,3 +3004,33 @@ def test_fn2_img_release_verified_allows_container_takeover_by_new_group(
     ok = imagehub._img_group_release_verified(old)
     # 等容器仍运行但旧组卡无计算进程且新 resident 组接管同服务 → 放行
     assert ok is True
+
+
+def test_img_gpu_release_clear_ignores_other_domain_processes(monkeypatch):
+    """IMG 组释放核验只拒绝本域/VID 残留进程；外部 OCR/PA 同卡常驻进程不阻塞。"""
+    monkeypatch.setattr(imagehub, "_tts_gpu_compute_apps",
+                        lambda: [(8001, 0)])
+    monkeypatch.setattr(
+        imagehub, "_read_proc_argv",
+        lambda pid: ["python3", "gradio_app.py", "--port", "7860"])
+    assert imagehub._img_group_gpus_clear({0}) is True
+    monkeypatch.setattr(
+        imagehub, "_read_proc_argv",
+        lambda pid: ["/opt/conda3/envs/imagegen/bin/python",
+                     "/opt/ComfyUI/main.py", "--port", "5568"])
+    assert imagehub._img_group_gpus_clear({0}) is False
+    monkeypatch.setattr(
+        imagehub, "_read_proc_argv",
+        lambda pid: ["python", "-m", "uvicorn", "qwenimage_server:app"])
+    assert imagehub._img_group_gpus_clear({0}) is False
+    monkeypatch.setattr(imagehub, "_read_proc_argv", lambda pid: [])
+    assert imagehub._img_group_gpus_clear({0}) is False
+    monkeypatch.setattr(imagehub, "_tts_gpu_compute_apps",
+                        lambda: [(8001, 1)])
+    monkeypatch.setattr(
+        imagehub, "_read_proc_argv",
+        lambda pid: ["/opt/conda3/envs/imagegen/bin/python",
+                     "/opt/ComfyUI/main.py"])
+    assert imagehub._img_group_gpus_clear({0}) is True
+    monkeypatch.setattr(imagehub, "_tts_gpu_compute_apps", lambda: None)
+    assert imagehub._img_group_gpus_clear({0}) is False

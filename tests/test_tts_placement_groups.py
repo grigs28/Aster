@@ -1233,10 +1233,10 @@ def test_gpu_release_verify_unreadable_argv_fails_closed(monkeypatch):
                         lambda: [(9001, 0)])
     monkeypatch.setattr(imagehub, "_read_proc_argv", lambda pid: [])
     assert imagehub._tts_gpu_release_verified(entry) is False
-    # Minor 严格性：组卡上存在任何其它计算进程也拒绝释放（非仅 TTS marker）
+    # 同卡常驻的其它域/外部服务进程（如 OCR/PA）不阻塞本域 TTS 组释放
     monkeypatch.setattr(imagehub, "_read_proc_argv",
                         lambda pid: ["python", "other_service.py"])
-    assert imagehub._tts_gpu_release_verified(entry) is False
+    assert imagehub._tts_gpu_release_verified(entry) is True
     # 仅其它 GPU 有进程不影响本组核验
     monkeypatch.setattr(imagehub, "_tts_gpu_compute_apps",
                         lambda: [(9002, 1)])

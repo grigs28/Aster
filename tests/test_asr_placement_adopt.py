@@ -819,9 +819,19 @@ def test_asr_group_release_verified_real_sources_fail_closed(monkeypatch):
     state["detail_loaded"] = True
     assert imagehub._asr_group_release_verified(entry) is False
     state["detail_loaded"] = False
-    # 组卡仍有计算进程 / nvidia-smi 不可用：拒绝
+    # 组卡仍有 ASR worker 计算进程 / argv 不可读 / nvidia-smi 不可用：拒绝
     state["apps"] = [(4242, 0)]
+    monkeypatch.setattr(imagehub, "_read_proc_argv",
+                        lambda pid: ["python", "-m",
+                                     "asr_multi.workers.qwen3_asr_worker"])
     assert imagehub._asr_group_release_verified(entry) is False
+    monkeypatch.setattr(imagehub, "_read_proc_argv", lambda pid: [])
+    assert imagehub._asr_group_release_verified(entry) is False
+    # 同卡常驻其它域/外部服务进程（如 MinerU/PaddleOCR/ComfyUI）不阻塞本组释放
+    monkeypatch.setattr(
+        imagehub, "_read_proc_argv",
+        lambda pid: ["python3", "gradio_app.py", "--port", "7860"])
+    assert imagehub._asr_group_release_verified(entry) is True
     state["apps"] = None
     assert imagehub._asr_group_release_verified(entry) is False
     state["apps"] = []

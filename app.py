@@ -78,7 +78,7 @@ except ImportError:
     # 中心 50 不部署节点 TTS 包；节点缺失该能力时停止路径必须失败关闭。
     safe_kill = None
 
-APP_VERSION = "0.39.87"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.39.88"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-17"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -27897,13 +27897,27 @@ def _tts_gpu_release_verified(entry):
     if specs and not _tts_local_workers_stopped(specs=specs):
         return False
     apps = _tts_gpu_compute_apps()
-    if apps is None:
+    if apps is None or not isinstance(apps, list):
         return False
     gpus = set(int(g) for g in (entry.get("gpus") or []))
-    # 严格 fail-closed：整组释放后目标卡上不得残留任何计算进程（不区分进程名；
-    # 与 IMG/ASR 释放核验口径一致），argv 不可读同样拒绝。
-    for pid, idx in apps:
-        if idx in gpus:
+    # 严格 fail-closed：目标卡上不得残留 TTS worker 进程（argv 不可读/为空拒绝）；
+    # 同卡可常驻其它域或外部 MinerU/PaddleOCR 进程，不得误阻塞本组释放。
+    markers = ("tts_service.app", "tts_multi.workers", "audiocpp_server")
+    for entry_pid in apps:
+        try:
+            pid, idx = int(entry_pid[0]), int(entry_pid[1])
+        except (TypeError, ValueError, IndexError):
+            return False
+        if idx not in gpus:
+            continue
+        try:
+            argv = _read_proc_argv(pid)
+        except Exception:
+            return False
+        if not argv:
+            return False
+        joined = " ".join(str(a) for a in argv)
+        if any(m in joined for m in markers):
             return False
     return True
 
@@ -29195,12 +29209,26 @@ def _img_containers_stopped(containers):
 
 
 def _img_group_gpus_clear(gpus):
-    """组卡上不得有任何计算进程（fail-closed：nvidia-smi 不可用即不确认）。"""
+    """组卡上不得残留 IMG/VID 域计算进程（fail-closed：探针不可用/argv 不可读
+    即不确认；同卡其它域或外部 OCR/PA 常驻进程不阻塞本域释放）。"""
     apps = _tts_gpu_compute_apps()
-    if apps is None:
+    if apps is None or not isinstance(apps, list):
         return False
-    for _pid, idx in apps:
-        if idx in gpus:
+    gset = set(int(g) for g in gpus)
+    for entry_pid in apps:
+        try:
+            pid, idx = int(entry_pid[0]), int(entry_pid[1])
+        except (TypeError, ValueError, IndexError):
+            return False
+        if idx not in gset:
+            continue
+        try:
+            argv = _read_proc_argv(pid)
+        except Exception:
+            return False
+        if not argv:
+            return False
+        if _img_proc_is_any_img_service(argv):
             return False
     return True
 
@@ -29419,6 +29447,20 @@ def _img_group_argv_matches_service(argv, svc_key):
             if norm.startswith("/opt/ComfyUI/") and os.path.basename(norm) in (
                     "main.py", "ComfyUI"):
                 return True
+    return False
+
+
+def _img_proc_is_any_img_service(argv):
+    """argv 是否归属任一 IMG/VID 域服务（含 ComfyUI）；外部域进程返回 False。"""
+    if not isinstance(argv, (list, tuple)) or not argv:
+        return False
+    keys = list(SERVICES.keys()) + ["comfy"]
+    for k in keys:
+        try:
+            if _img_group_argv_matches_service(argv, k):
+                return True
+        except Exception:
+            return False
     return False
 
 
@@ -30643,11 +30685,27 @@ def _asr_group_release_verified(entry):
             return False
         if set(ig) & gpus:
             return False      # 组卡仍有已加载 worker（无需再校验其它字段）
+    # 只核验本域 ASR worker 进程是否退出：同卡可常驻其它域/外部 OCR/PA 进程
+    # （如 MinerU gradio_app、PaddleOCR VLLM、ComfyUI），不能被当作 ASR 残留；
+    # 探针不可用、argv 不可读/为空或目标卡仍有 ASR worker 时 fail-closed。
     apps = _tts_gpu_compute_apps()
-    if apps is None:
+    if apps is None or not isinstance(apps, list):
         return False
-    for _pid, idx in apps:
-        if idx in gpus:
+    for entry_pid in apps:
+        try:
+            pid, idx = int(entry_pid[0]), int(entry_pid[1])
+        except (TypeError, ValueError, IndexError):
+            return False
+        if idx not in gpus:
+            continue
+        try:
+            argv = _read_proc_argv(pid)
+        except Exception:
+            return False
+        if not argv:
+            return False
+        joined = " ".join(str(a) for a in argv)
+        if "asr_multi.workers" in joined or "asr_multi/workers" in joined:
             return False
     return True
 
