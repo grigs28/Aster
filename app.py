@@ -11830,17 +11830,82 @@ def _pid_matches(pid, svc_key):
     return bool(needle and needle in cmd)
 
 
+def _img_group_pidfile_token(svc_key):
+    """pidfile 身份令牌（inode/mtime/size）：用于 ALREADY 路径确认未被新启动改写。"""
+    path = _pidfile(svc_key)
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        return ("missing", None)
+    except Exception:
+        return ("unknown", None)
+    return ("stat", (int(st.st_dev), int(st.st_ino),
+                     int(st.st_mtime_ns), int(st.st_size)))
+
+
+def _img_group_pid_matches_strict(pid, svc_key):
+    """严格进程归属：True 匹配，False 明确不匹配/进程不存在，None 不可读未知。"""
+    svc = SERVICES.get(svc_key) or {}
+    needle = svc.get("app") or os.path.basename(
+        (svc.get("cmd") or [""])[0])
+    if not needle:
+        return False
+    try:
+        with open(f"/proc/{int(pid)}/cmdline", "rb") as f:
+            cmd = f.read().decode(errors="ignore").replace("\x00", " ")
+    except FileNotFoundError:
+        return False
+    except Exception:
+        return None
+    return needle in cmd
+
+
 def _img_group_pid_alive(svc_key):
-    """pidfile 记录的进程是否仍存活（匹配命令且未退出/未变 zombie）；未知按存活处理。"""
+    """pidfile 进程是否仍存活（fail-closed）。
+
+    只有“pidfile 确认缺失”或“有效 pid 确认命令不匹配/进程已退出”才返回 False；
+    pidfile 读取权限/IO 异常、内容异常或进程身份不可读均按存活/未知返回 True。
+    """
     try:
         pid = _read_pid(svc_key)
     except Exception:
         return True
     if not pid:
+        # _read_pid 把缺失与异常都吞成 None：重新区分确认缺失 vs 不可读/内容异常
+        path = _pidfile(svc_key)
+        try:
+            os.stat(path)
+        except FileNotFoundError:
+            return False
+        except Exception:
+            return True
+        try:
+            with open(path) as f:
+                raw = f.read().strip()
+        except Exception:
+            return True
+        if not raw:
+            return True
+        try:
+            pid = int(raw)
+        except (TypeError, ValueError):
+            return True
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return True
+    if pid <= 0:
+        return True
+    try:
+        matched = bool(_pid_matches(pid, svc_key))
+    except Exception:
+        return True
+    if not matched:
+        strict = _img_group_pid_matches_strict(pid, svc_key)
+        if strict is None:
+            return True
         return False
     try:
-        if not _pid_matches(pid, svc_key):
-            return False
         return not _pid_exited(pid)
     except Exception:
         return True
@@ -13017,7 +13082,44 @@ def _sdcpp_generate(port, prompt, w, h, seed, timeout=1800):
     raise RuntimeError("sd-server 生成超时")
 
 
-_comfy_lock = threading.Lock()
+class _ReentrantLock:
+    """可重入锁（兼容 .locked() 查询），用于 ComfyUI 停止确认串行化。"""
+
+    def __init__(self):
+        self._rlock = threading.RLock()
+        self._guard = threading.Lock()
+        self._count = 0
+
+    def acquire(self, blocking=True, timeout=-1):
+        if timeout is not None and timeout != -1:
+            ok = self._rlock.acquire(blocking, timeout)
+        else:
+            ok = self._rlock.acquire(blocking)
+        if ok:
+            with self._guard:
+                self._count += 1
+        return ok
+
+    def release(self):
+        with self._guard:
+            if self._count > 0:
+                self._count -= 1
+        self._rlock.release()
+
+    def locked(self):
+        with self._guard:
+            return self._count > 0
+
+    def __enter__(self):
+        self.acquire()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.release()
+        return False
+
+
+_comfy_lock = _ReentrantLock()
 _comfy_state = {"model": None, "confirmed_model": None}
 
 # ==================== 入队调度器（严格优先 + 人多优先） ====================
@@ -13151,7 +13253,11 @@ def _img_comfy_warn_throttled(key, msg):
 
 
 def _img_comfy_unit_state():
-    """systemd 单元三态：True=活动/启停中，False=明确未运行，None=无法判断。"""
+    """systemd 单元三态：True=活动/启停中，False=明确未运行，None=无法判断（fail-closed）。
+
+    只有 is-active 明确返回 inactive/failed/dead 才判 False；unknown/maintenance/
+    空输出/systemctl 异常/身份探测 None 或异常一律返回 None（调用方视为仍可能存在）。
+    """
     try:
         r = subprocess.run(
             ["systemctl", "is-active", "comfyui-h3.service"],
@@ -13160,37 +13266,28 @@ def _img_comfy_unit_state():
         if out in ("active", "activating", "deactivating", "reloading",
                    "refreshing"):
             return True
-        if out in ("inactive", "failed", "dead", "unknown", "maintenance"):
+        if out in ("inactive", "failed", "dead"):
             return False
+        # unknown/maintenance/空/其它输出：继续短探测，不得直接判停
     except Exception:
         pass
-    # is-active 不可用/异常：单次短超时查 MainPID，不再长时间等待
+    # is-active 不可用/异常/未知输出：用进程身份复核；None/异常均返回 None（未知，按存在）
     try:
-        r = subprocess.run(
-            ["systemctl", "show", "comfyui-h3.service",
-             "--property=MainPID", "--value"],
-            capture_output=True, text=True, timeout=5)
-        if r.returncode != 0:
-            return None
-        raw = (r.stdout or "").strip()
-        pid = int(raw) if raw else 0
-        if pid <= 0:
-            return False
-        try:
-            state, _st = _proc_state_starttime(pid)
-        except Exception:
-            return True
-        return state != "Z"
+        ident = _comfy_process_identity()
     except Exception:
         return None
+    if ident is not None:
+        return True
+    return None
 
 
 def _img_comfy_unit_active():
-    return _img_comfy_unit_state() is True
+    """fail-closed：仅明确 inactive/failed/dead 返回 False，未知按活动处理。"""
+    return _img_comfy_unit_state() is not False
 
 
 def _img_comfy_proc_scan():
-    """扫描 /proc/*/cmdline 识别 ComfyUI 进程：True/False/None(扫描不可用)。"""
+    """扫描 /proc/*/cmdline 识别 ComfyUI 进程：True/False/None(扫描不可用/不可读)。"""
     try:
         names = os.listdir("/proc")
     except Exception:
@@ -13201,10 +13298,12 @@ def _img_comfy_proc_scan():
         try:
             with open(f"/proc/{int(name)}/cmdline", "rb") as f:
                 raw = f.read()
-        except OSError:
+        except FileNotFoundError:
             continue
+        except Exception:
+            return None          # 权限/IO 异常：无法确认无 ComfyUI 进程
         if not raw:
-            continue
+            continue             # 内核线程/已退出进程
         argv = [x.decode("utf-8", "ignore")
                 for x in raw.split(b"\0") if x]
         if not argv:
@@ -13213,12 +13312,16 @@ def _img_comfy_proc_scan():
             if _img_group_argv_matches_service(argv, "comfy"):
                 return True
         except Exception:
-            continue
+            return None
     return False
 
 
 def _img_comfy_process_state():
-    """ComfyUI 进程三态：running / stopped / unknown（短探针、不依赖 nvidia-smi）。"""
+    """ComfyUI 进程三态：running / stopped / unknown（短探针、不依赖 nvidia-smi）。
+
+    仅当 systemd 明确 inactive/failed/dead 且 /proc 明确无 ComfyUI 进程时才判
+    stopped；任何探针未知/不可读均 fail-closed 视为 unknown（present=True）。
+    """
     try:
         if _comfy_running(timeout=2):
             return "running"
@@ -13230,8 +13333,7 @@ def _img_comfy_process_state():
     proc = _img_comfy_proc_scan()
     if proc is True:
         return "running"
-    if unit is False or proc is False:
-        # unit 明确 inactive 或 /proc 明确无 ComfyUI 进程：快速判定已停止
+    if unit is False and proc is False:
         return "stopped"
     return "unknown"
 
@@ -13252,29 +13354,31 @@ def _stop_comfy():
 
 
 def _stop_comfy_impl():
-    """直连模式下停掉 ComfyUI：健康探针失败但进程/单元仍在时仍 systemctl stop 并确认。
+    """停掉 ComfyUI：健康探针失败但进程/单元仍在时仍 systemctl stop 并确认。
 
-    进程状态明确 stopped 时快速返回（不调用 nvidia-smi/systemctl stop）；探测未知时
-    仅短超时确认并节流告警，避免每次 direct 请求被阻塞 60s。
+    停止判断与确认在同一 `_comfy_lock`（可重入，兼容已持锁调用方）内串行复核；
+    进程状态明确 stopped 时快速返回；探测未知时短超时并节流告警。
     """
-    _comfy_state["confirmed_model"] = None
-    _comfy_state["model"] = None
-    state = _img_comfy_process_state()
-    if not _img_comfy_process_present():
-        return
-    try:
-        subprocess.run(["systemctl", "stop", "comfyui-h3"],
-                       capture_output=True, timeout=60)
-    except Exception:
-        logger.warning("systemctl stop comfyui-h3 失败", exc_info=True)
-    wait_s = 60.0 if state == "running" else 3.0
-    t0 = time.time()
-    while time.time() - t0 < wait_s:
-        if not _comfy_running() and not _img_comfy_process_present():
+    with _comfy_lock:
+        _comfy_state["confirmed_model"] = None
+        _comfy_state["model"] = None
+        state = _img_comfy_process_state()
+        if not _img_comfy_process_present():
             return
-        time.sleep(2)
-    _img_comfy_warn_throttled(
-        "stop", f"ComfyUI 停止未在 {int(wait_s)}s 内确认（state={state}）")
+        try:
+            subprocess.run(["systemctl", "stop", "comfyui-h3"],
+                           capture_output=True, timeout=60)
+        except Exception:
+            logger.warning("systemctl stop comfyui-h3 失败", exc_info=True)
+        wait_s = 60.0 if state == "running" else 3.0
+        t0 = time.time()
+        while time.time() - t0 < wait_s:
+            if not _comfy_running() and not _img_comfy_process_present():
+                return
+            time.sleep(2)
+        _img_comfy_warn_throttled(
+            "stop",
+            f"ComfyUI 停止未在 {int(wait_s)}s 内确认（state={state}）")
 
 
 def _run_comfy(model_key, prompt, w, h, seed):
@@ -23720,7 +23824,8 @@ def _preload_model_async(model_key):
         with _preload_lock:
             try:
                 if MODELS[model_key].get("comfy_only"):
-                    ensure_comfy()
+                    with _comfy_lock:
+                        ensure_comfy()
                     logger.info(f"预热 ComfyUI 完成: {model_key}")
                     return
                 with _image_session():
@@ -23814,7 +23919,9 @@ def _do_preload_model(model):
         raise HTTPException(400, "模型已禁用")
     spec = MODELS[model]
     if spec.get("comfy_only"):
-        if not ensure_comfy():
+        with _comfy_lock:
+            ok = ensure_comfy()
+        if not ok:
             raise HTTPException(503, "ComfyUI 启动失败")
         return {"ok": True, "model": model, "note": "ComfyUI 已就绪"}
     for p in spec.get("needs") or []:
@@ -30012,9 +30119,9 @@ def _img_group_gpu_residual(snap):
         try:
             argv = _read_proc_argv(pid)
         except Exception:
-            continue
+            return None          # 进程 argv 不可读：无法归属，fail-closed 按未知
         if not argv:
-            continue
+            return None          # GPU 进程 argv 为空：无法确认非本服务，fail-closed
         try:
             if _img_group_argv_matches_service(argv, svc):
                 return True
@@ -30055,6 +30162,11 @@ def _img_group_release_stop_step(lid, ep, key=None):
             return _IMG_STOP_BUSY
     set_flag = False
     try:
+        # ALREADY 路径需确认 pidfile 身份未被新启动改写（与 service lock 配合防 TOCTOU）
+        pid_token = (_img_group_pidfile_token(svc)
+                     if svc != "comfy" else None)
+        if pid_token is not None and pid_token[0] == "unknown":
+            return _IMG_STOP_BUSY
         rt = _img_group_resource_runtime(snap)
         if svc != "comfy":
             residual = _img_group_gpu_residual(snap)
@@ -30081,6 +30193,8 @@ def _img_group_release_stop_step(lid, ep, key=None):
                             or _img_service_starting(svc)
                             or _img_pool_slot_active(svc)
                             or not _img_group_stop_gpus_ok(snap2, rt)):
+                        return _IMG_STOP_BUSY
+                    if _img_group_pidfile_token(svc) != pid_token:
                         return _IMG_STOP_BUSY
                 _img_group_finalize_stopped_resource(snap2)
             return _IMG_STOP_ALREADY

@@ -4678,3 +4678,270 @@ def test_h3_port_shared_with_comfyui_attributed_by_argv(monkeypatch):
     assert imagehub._img_service_port_listening("h3") is True
     st2 = imagehub._img_service_runtime_state("h3")
     assert st2["stopped"] is False and st2["present"] is True
+
+
+# ---------------------------------------------------------------------------
+# 自动安全审查补丁：Comfy fail-closed、ALREADY pidfile 身份、pidfile 读取异常
+# ---------------------------------------------------------------------------
+
+def test_comfy_unit_unknown_states_fail_closed_present(monkeypatch):
+    """unit unknown/maintenance/空/systemctl异常 均按 unknown/present；仅明确停且无进程才 stopped。"""
+    real_unit_state = imagehub._img_comfy_unit_state
+    real_proc_scan = imagehub._img_comfy_proc_scan
+    monkeypatch.setattr(imagehub, "_comfy_running", lambda timeout=2: False)
+    monkeypatch.setattr(imagehub, "_img_comfy_proc_scan", lambda: False)
+    for out in ("unknown", "maintenance", "", "weird-state"):
+        def fake_run(cmd, _out=out, **kwargs):
+            if "is-active" in cmd:
+                return mock.Mock(returncode=0, stdout=_out, stderr="")
+            return mock.Mock(returncode=1, stdout="", stderr="")
+        monkeypatch.setattr(imagehub.subprocess, "run", fake_run)
+        assert imagehub._img_comfy_unit_state() is None
+        assert imagehub._img_comfy_unit_active() is True
+        assert imagehub._img_comfy_process_state() == "unknown"
+        assert imagehub._img_comfy_process_present() is True
+
+    def broken_run(*a, **k):
+        raise RuntimeError("systemctl broken")
+
+    monkeypatch.setattr(imagehub.subprocess, "run", broken_run)
+    assert imagehub._img_comfy_unit_state() is None
+    assert imagehub._img_comfy_unit_active() is True
+    assert imagehub._img_comfy_process_state() == "unknown"
+    assert imagehub._img_comfy_process_present() is True
+
+    for out in ("inactive", "failed", "dead"):
+        monkeypatch.setattr(
+            imagehub.subprocess, "run",
+            lambda *a, _out=out, **k: mock.Mock(
+                returncode=0, stdout=_out, stderr=""))
+        assert imagehub._img_comfy_unit_state() is False
+        assert imagehub._img_comfy_unit_active() is False
+        assert imagehub._img_comfy_process_state() == "stopped"
+        assert imagehub._img_comfy_process_present() is False
+
+    # /proc 扫描不可读：未知 -> present
+    monkeypatch.setattr(imagehub, "_img_comfy_unit_state", lambda: False)
+    monkeypatch.setattr(imagehub, "_img_comfy_proc_scan", real_proc_scan)
+    real_listdir = imagehub.os.listdir
+    monkeypatch.setattr(
+        imagehub.os, "listdir",
+        lambda _p: (_ for _ in ()).throw(PermissionError("denied")))
+    assert imagehub._img_comfy_proc_scan() is None
+    assert imagehub._img_comfy_process_state() == "unknown"
+    assert imagehub._img_comfy_process_present() is True
+
+    # MainPID 身份读取异常（如 /proc 不可读）：保守 True
+    monkeypatch.setattr(imagehub.os, "listdir", real_listdir)
+    monkeypatch.setattr(imagehub, "_img_comfy_unit_state", real_unit_state)
+    monkeypatch.setattr(imagehub, "_img_comfy_proc_scan", lambda: False)
+
+    def show_pid_run(cmd, **kwargs):
+        if "is-active" in cmd:
+            return mock.Mock(returncode=4, stdout="unknown", stderr="")
+        return mock.Mock(returncode=0, stdout="1234", stderr="")
+
+    monkeypatch.setattr(imagehub.subprocess, "run", show_pid_run)
+    monkeypatch.setattr(
+        imagehub, "_proc_state_starttime",
+        lambda _pid: (_ for _ in ()).throw(PermissionError("denied")))
+    # 身份探测 None/异常：保守视为未知/存在（不判 stopped）
+    assert imagehub._img_comfy_unit_state() is None
+    assert imagehub._img_comfy_unit_active() is True
+    assert imagehub._img_comfy_process_state() == "unknown"
+    assert imagehub._img_comfy_process_present() is True
+
+
+def test_comfy_proc_scan_unreadable_process_cmdline_unknown(monkeypatch):
+    """/proc 中某进程 cmdline 权限/IO 异常：无法确认无 ComfyUI，返回 None/unknown。"""
+    monkeypatch.setattr(imagehub, "_comfy_running", lambda timeout=2: False)
+    monkeypatch.setattr(imagehub, "_img_comfy_unit_state", lambda: False)
+    monkeypatch.setattr(imagehub.os, "listdir", lambda _p: ["1"])
+    real_open = open
+
+    def fake_open(path, *a, **k):
+        if str(path) == "/proc/1/cmdline":
+            raise PermissionError("denied")
+        return real_open(path, *a, **k)
+
+    monkeypatch.setattr("builtins.open", fake_open)
+    assert imagehub._img_comfy_proc_scan() is None
+    assert imagehub._img_comfy_process_state() == "unknown"
+    assert imagehub._img_comfy_process_present() is True
+
+
+def test_idle_release_already_fast_path_rejects_pidfile_rewrite(monkeypatch):
+    """ALREADY 快速路径探测后 pidfile 被新启动改写：不得 finalize/清理状态。"""
+    ctx, center, alive = _idle_release_setup(
+        monkeypatch, placement_id="plc_pid_token")
+    alive["zimage"] = False
+    monkeypatch.setattr(imagehub, "_read_pid", lambda _k: None)
+    monkeypatch.setattr(imagehub, "_pid_on_port_strict", lambda _p: None)
+    with imagehub._cond:
+        imagehub._state["loaded"] = "zimage"
+        imagehub._state["active"] = 0
+    pidfile = imagehub._pidfile("zimage")
+    os.makedirs(os.path.dirname(pidfile), exist_ok=True)
+    try:
+        os.remove(pidfile)
+    except OSError:
+        pass
+    real_runtime = imagehub._img_group_resource_runtime
+    wrote = {"v": False}
+
+    def runtime_and_rewrite(snap):
+        res = real_runtime(snap)
+        if not wrote["v"]:
+            wrote["v"] = True
+            with open(pidfile, "w") as f:
+                f.write("999999")
+        return res
+
+    monkeypatch.setattr(imagehub, "_img_group_resource_runtime",
+                        runtime_and_rewrite)
+    stopped = []
+    _fake_stop_recorder(monkeypatch, alive, stopped)
+    try:
+        imagehub._img_group_release_ref("lease-img-a")
+        assert wrote["v"] is True
+        # pidfile identity 变化 -> BUSY，不清理状态、不释放
+        assert imagehub._SERVICE_GPUS.get("zimage") == [0]
+        with imagehub._cond:
+            assert imagehub._state["loaded"] == "zimage"
+        assert stopped == []
+        assert "/api/cluster/lease/release" not in center.paths()
+        entry = imagehub._img_group_snapshot("lease-img-a")
+        assert entry is not None and entry["releasing"] is True
+    finally:
+        try:
+            os.remove(pidfile)
+        except OSError:
+            pass
+    monkeypatch.setattr(imagehub, "_img_group_resource_runtime", real_runtime)
+    assert imagehub._img_group_config_release_stop(
+        "lease-img-a", 1, "lease-img-a") is True
+    assert "zimage" not in imagehub._SERVICE_GPUS
+    assert imagehub._img_group_release_current("lease-img-a", 1) is True
+    assert imagehub._img_group_snapshot("lease-img-a") is None
+
+
+def test_idle_release_comfy_stop_confirmation_under_lock(monkeypatch):
+    """ComfyUI 停止与确认复核必须在同一 _comfy_lock 串行域内。"""
+    monkeypatch.setitem(imagehub._settings, "img_models", {})
+    _configure_model(monkeypatch, "qwen", [0, 1], {"0": 1, "1": 1}, 2,
+                     cards=2)
+    monkeypatch.setattr(imagehub, "_comfy_visible_gpus", lambda: [0, 1])
+    running = {"v": True}
+    monkeypatch.setattr(imagehub, "_comfy_running",
+                        lambda timeout=2: running["v"])
+    center = _Center()
+    _patch_center(monkeypatch, center)
+    hdr = _headers(model="qwen", gpus=(0, 1), workers=2,
+                   placement_id="plc_comfy_lock_confirm")
+    ctx = imagehub._img_adopt_placement(
+        _request(hdr), "IMG", "qwen", backend="comfy")
+    imagehub._img_placement_tls_clear()
+    with imagehub._img_placement_scope(ctx):
+        assert imagehub._img_group_bind_ctx("comfy") is True
+    seen = {}
+    pstate = {"v": True}
+
+    def fake_stop_comfy():
+        seen["stop_locked"] = imagehub._comfy_lock.locked()
+        running["v"] = False
+        pstate["v"] = False
+
+    monkeypatch.setattr(imagehub, "_stop_comfy", fake_stop_comfy)
+
+    def present_probe():
+        seen.setdefault("confirm_locked", []).append(
+            imagehub._comfy_lock.locked())
+        return pstate["v"]
+
+    monkeypatch.setattr(imagehub, "_img_comfy_process_present", present_probe)
+    imagehub._img_group_release_ref("lease-img-a")
+    assert seen["stop_locked"] is True
+    assert seen.get("confirm_locked")
+    assert all(seen["confirm_locked"])
+    assert "/api/cluster/lease/release" in center.paths()
+    assert imagehub._img_group_snapshot("lease-img-a") is None
+
+
+def test_img_group_pid_alive_read_errors_fail_closed(monkeypatch):
+    """pidfile 缺失才 False；读取权限/IO/内容异常按存活 True；有效 pid 确认不匹配才 False。"""
+    import builtins
+    pidfile = imagehub._pidfile("zimage")
+    os.makedirs(os.path.dirname(pidfile), exist_ok=True)
+    try:
+        os.remove(pidfile)
+    except OSError:
+        pass
+    monkeypatch.setattr(imagehub, "_read_pid", lambda _k: None)
+    assert imagehub._img_group_pid_alive("zimage") is False   # 确认缺失
+    monkeypatch.setattr(
+        imagehub, "_read_pid",
+        lambda _k: (_ for _ in ()).throw(PermissionError("denied")))
+    assert imagehub._img_group_pid_alive("zimage") is True    # 读取异常
+    with open(pidfile, "w") as f:
+        f.write("4321")
+    monkeypatch.setattr(imagehub, "_read_pid", lambda _k: None)
+    real_open = builtins.open
+
+    def open_raise(path, *a, **k):
+        if str(path) == str(pidfile):
+            raise PermissionError("denied")
+        return real_open(path, *a, **k)
+
+    monkeypatch.setattr("builtins.open", open_raise)
+    assert imagehub._img_group_pid_alive("zimage") is True    # 存在但不可读
+    monkeypatch.setattr("builtins.open", real_open)
+    with open(pidfile, "w") as f:
+        f.write("not-a-pid")
+    monkeypatch.setattr(imagehub, "_read_pid", lambda _k: None)
+    assert imagehub._img_group_pid_alive("zimage") is True    # 内容异常
+    with open(pidfile, "w") as f:
+        f.write("1")
+    monkeypatch.setattr(imagehub, "_read_pid", lambda _k: 1)
+    monkeypatch.setattr(imagehub, "_pid_matches", lambda pid, key: False)
+    monkeypatch.setattr(imagehub, "_img_group_pid_matches_strict",
+                        lambda pid, key: False)
+    assert imagehub._img_group_pid_alive("zimage") is False   # 有效 pid 确认不匹配
+    monkeypatch.setattr(imagehub, "_img_group_pid_matches_strict",
+                        lambda pid, key: None)
+    assert imagehub._img_group_pid_alive("zimage") is True    # 身份不可读未知
+    monkeypatch.setattr(imagehub, "_pid_matches", lambda pid, key: True)
+    monkeypatch.setattr(imagehub, "_pid_exited",
+                        lambda pid, starttime=None: False)
+    assert imagehub._img_group_pid_alive("zimage") is True    # 匹配且存活
+    monkeypatch.setattr(imagehub, "_pid_exited",
+                        lambda pid, starttime=None: True)
+    assert imagehub._img_group_pid_alive("zimage") is False   # 确认退出
+    try:
+        os.remove(pidfile)
+    except OSError:
+        pass
+
+
+def test_gpu_residual_probe_unknown_or_empty_argv_fail_closed(monkeypatch):
+    """GPU 残留探测不可用/空 argv：fail-closed 返回未知（触发 present 路径）。"""
+    snap = {"svc": "zimage", "gpus": [0]}
+    monkeypatch.setattr(imagehub, "_img_group_service_owner_pids",
+                        lambda _s: set())
+    monkeypatch.setattr(imagehub, "_tts_gpu_compute_apps", lambda: None)
+    assert imagehub._img_group_gpu_residual(snap) is None
+    monkeypatch.setattr(imagehub, "_tts_gpu_compute_apps",
+                        lambda: [(4321, 0)])
+    monkeypatch.setattr(imagehub, "_read_proc_argv", lambda _pid: [])
+    assert imagehub._img_group_gpu_residual(snap) is None
+    monkeypatch.setattr(
+        imagehub, "_read_proc_argv",
+        lambda _pid: (_ for _ in ()).throw(PermissionError("denied")))
+    assert imagehub._img_group_gpu_residual(snap) is None
+    monkeypatch.setattr(
+        imagehub, "_read_proc_argv",
+        lambda _pid: ["python", "-m", "uvicorn", "zimage_server:app"])
+    assert imagehub._img_group_gpu_residual(snap) is True
+    monkeypatch.setattr(
+        imagehub, "_read_proc_argv",
+        lambda _pid: ["python3", "gradio_app.py", "--port", "7860"])
+    assert imagehub._img_group_gpu_residual(snap) is False
