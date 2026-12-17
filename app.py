@@ -3898,6 +3898,8 @@ def _forward_live_domain_servers(domain, *, require_capability=False,
     for sid, server in _cluster_server_entries():
         if not isinstance(server, dict):
             continue
+        if _forward_local_excluded(sid):
+            continue
         if server.get("enabled", True) is not True:
             continue
         if server.get("drain", False) is not False:
@@ -4400,7 +4402,15 @@ async def _forward_place_for_route(domain, model, owner, input_servers,
         raise _ForwardRouteError(503, "放置存储故障", reason="placement_storage") from exc
 
 
+def _forward_local_excluded(server_id):
+    """中心不执行模型：local 服务器不得作为中心候选/转发目标（防本机 Agent 回环）。"""
+    return APP_ROLE == "center" and str(server_id or "") == "local"
+
+
 def _forward_target_base(server_id, target_port):
+    if _forward_local_excluded(server_id):
+        raise _ForwardRouteError(
+            503, "中心不转发到本机 local 服务器", reason="local_excluded")
     s = _agent_server_cfg(server_id)
     host = _agent_host(s) if isinstance(s, dict) else ""
     if not s or not host:
@@ -17421,8 +17431,9 @@ def _cluster_server_entries():
     seen = set()
     local = _cluster_local_server_cfg()
     local_sid = str(local.get("id") or "local")
-    out.append((local_sid, local))
-    seen.add(local_sid)
+    if not _forward_local_excluded(local_sid):
+        out.append((local_sid, local))
+        seen.add(local_sid)
     for s in _servers_cfg():
         if not isinstance(s, dict):
             continue
@@ -17473,7 +17484,7 @@ def _cluster_placement_candidates(domain, model, *, now=None,
     leases = _cluster_candidate_leases_snapshot()
     candidates = []
     for sid, server in _cluster_server_entries():
-        if not isinstance(server, dict):
+        if not isinstance(server, dict) or _forward_local_excluded(sid):
             continue
         if server.get("enabled", True) is not True:
             continue
