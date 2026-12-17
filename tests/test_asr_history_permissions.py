@@ -352,7 +352,7 @@ def test_sync_transcription_no_job_mapping_and_history_origin(monkeypatch, env):
     monkeypatch.setattr(imagehub, "_tts_authed", lambda *a, **k: True)
 
     @contextlib.contextmanager
-    def fake_session(timeout=900):
+    def fake_session(timeout=900, gpus=None):
         yield
 
     monkeypatch.setattr(imagehub, "_asr_resource_session", fake_session)

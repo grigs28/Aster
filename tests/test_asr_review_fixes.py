@@ -215,10 +215,17 @@ def _fake_event(returns):
     return _Ev()
 
 
-def _idle_queue():
+def _idle_queue(groups=None):
     return {"current": None, "hot": None, "waiting": 0, "limit": 500,
             "debounce_ms": 0, "targets": {}, "loading": {},
-            "loading_total": 0}
+            "loading_total": 0, "groups": list(groups or [])}
+
+
+def _group_queue_entry(model=MODEL, gpus=(0,), workers=1):
+    return {"model": model,
+            "group_id": placement.make_group_id("ASR", model, list(gpus)),
+            "gpus": list(gpus), "workers": workers,
+            "active": 0, "waiting": 0, "oldest_wait_s": 0.0}
 
 
 def _idle_models(model=MODEL):
@@ -362,6 +369,10 @@ def test_asr_release_failure_warning_throttled(monkeypatch):
     _install_releasing(monkeypatch)
     monkeypatch.setattr(imagehub, "_asr_queue_snapshot",
                         lambda timeout=2.0: None)
+    monkeypatch.setattr(imagehub, "_asr_gateway_unload_group",
+                        lambda entry, timeout=120: False)
+    monkeypatch.setattr(imagehub, "_asr_group_try_unload_idle",
+                        lambda _entry: False)
     monkeypatch.setattr(imagehub, "_asr_group_release_verified",
                         lambda _entry: False)
     warns = []
@@ -420,16 +431,18 @@ def test_asr_release_once_actively_unloads_idle_gateway(monkeypatch):
                         lambda _entry: state["verified"])
     unloads = []
 
-    def fake_unload(mark_groups=True):
-        unloads.append(mark_groups)
+    def fake_unload_group(entry, timeout=120):
+        unloads.append((entry.get("id"), int(entry.get("epoch") or 0),
+                        list(entry.get("gpus") or [])))
         state["verified"] = True
         return True
 
-    monkeypatch.setattr(imagehub, "_asr_gateway_unload", fake_unload)
+    monkeypatch.setattr(imagehub, "_asr_gateway_unload_group",
+                        fake_unload_group)
     calls = []
     _patch_center(monkeypatch, calls=calls)
     assert imagehub._asr_group_release_current("lease-rel", 1) is True
-    assert unloads == [False]
+    assert unloads == [("lease-rel", 1, [0])]
     assert any(p.endswith("/release") for p, _ in calls)
     assert imagehub._asr_group_snapshot("lease-rel") is None
 
@@ -438,24 +451,34 @@ def test_asr_release_once_actively_unloads_idle_gateway(monkeypatch):
 # I3: 网关按模型整池加载，组卡必须等于模型实际配置全部用卡
 # ---------------------------------------------------------------------------
 
-def test_asr_multi_gpu_config_rejects_single_card_group(monkeypatch):
+def test_asr_multi_gpu_config_accepts_single_card_groups_and_rejects_mismatch(
+        monkeypatch):
     _configure(monkeypatch, gpus=(0, 1), workers_map={"0": 1, "1": 1},
                workers=1, cards=1)
     calls = []
-    _patch_center(monkeypatch, calls=calls)
-    for gpus in ((0,), (1,), (0, 1)):
-        workers = 1 if len(gpus) == 1 else 2
-        with pytest.raises(imagehub._TTSNotAdmitted) as ei:
-            imagehub._asr_adopt_placement(
-                _request(_headers(gpus=gpus, workers=workers,
-                                  placement_id="plc_i3_"
-                                  + "_".join(map(str, gpus)))),
-                MODEL)
-        assert ei.value.status_code == 400
-    assert calls == []
+    _patch_center(monkeypatch, calls=calls,
+                  adopt=_adopt_resp(lease_id="lease-m0", gpus=(0,)))
+    # 单卡组（与 placement.group_candidates 一致）接受
+    ctx0 = imagehub._asr_adopt_placement(
+        _request(_headers(gpus=(0,), workers=1, placement_id="plc_i3_g0")),
+        MODEL)
+    assert ctx0["gpus"] == [0] and ctx0["workers"] == 1
+    imagehub._asr_group_release_ref(ctx0["lease_id"])
+    # 多卡组（与配置组候选不一致）仍 not_admitted 400 且不调用中心
+    before = len(calls)
+    with pytest.raises(imagehub._TTSNotAdmitted) as ei:
+        imagehub._asr_adopt_placement(
+            _request(_headers(gpus=(0, 1), workers=2,
+                              placement_id="plc_i3_bad")),
+            MODEL)
+    assert ei.value.status_code == 400
+    assert len(calls) == before
     # 单卡配置（含 workers_map 多 worker）正常接受
+    with imagehub._ASR_GROUPS_LOCK:
+        imagehub._ASR_GROUPS.clear()
     _configure(monkeypatch, gpus=(0,), workers_map={"0": 2}, workers=2,
                cards=1)
+    _patch_center(monkeypatch, calls=calls)
     ctx = imagehub._asr_adopt_placement(
         _request(_headers(gpus=(0,), workers=2, placement_id="plc_i3_ok")),
         MODEL)
@@ -475,7 +498,7 @@ def test_asr_multi_gpu_config_with_only_one_positive_workers_gpu_allowed(
     imagehub._asr_group_release_ref(ctx["lease_id"])
 
 
-def test_asr_heartbeat_multi_gpu_pool_does_not_mark_groups_loaded(
+def test_asr_heartbeat_multi_gpu_groups_per_card_loaded_and_active(
         monkeypatch):
     _configure(monkeypatch, gpus=(0, 1), workers_map={"0": 1, "1": 1},
                workers=1, cards=1)
@@ -487,16 +510,21 @@ def test_asr_heartbeat_multi_gpu_pool_does_not_mark_groups_loaded(
         "available": True, "configured": 2, "running": 2, "loaded": 2,
         "workers": workers}}}
     detail = {"ok": True, "models": {MODEL: [
-        {"port": 5750, "gpus": [0]}, {"port": 5751, "gpus": [1]}]}}
+        {"port": 5750, "gpus": [0], "active": 1, "mem": 1},
+        {"port": 5751, "gpus": [1], "active": 0, "mem": 1}]}}
+    queue = _idle_queue([
+        _group_queue_entry(MODEL, (0,), 1),
+        _group_queue_entry(MODEL, (1,), 1),
+    ])
     entries = imagehub._node_obs_asr_models(
-        queue_snap=_idle_queue(), gateway_models=models,
-        gateway_detail=detail)
+        queue_snap=queue, gateway_models=models, gateway_detail=detail)
     assert len(entries) == 2
-    for e in entries:
-        assert e["available"] is False
-        assert e["loaded"] is False
-        assert e["actual_gpus"] == []
-        assert e["active"] == 0
+    by_gid = {e["group_id"]: e for e in entries}
+    g0 = by_gid[placement.make_group_id("ASR", MODEL, [0])]
+    g1 = by_gid[placement.make_group_id("ASR", MODEL, [1])]
+    assert g0["available"] and g0["loaded"] and g0["actual_gpus"] == [0]
+    assert g1["available"] and g1["loaded"] and g1["actual_gpus"] == [1]
+    assert g0["active"] == 1 and g1["active"] == 0
     # 单卡配置两 worker 全加载：与真实加载用卡完全匹配才 loaded=true
     _configure(monkeypatch, gpus=(0,), workers_map={"0": 2}, workers=2,
                cards=1)
@@ -508,10 +536,11 @@ def test_asr_heartbeat_multi_gpu_pool_does_not_mark_groups_loaded(
         "available": True, "configured": 2, "running": 2, "loaded": 2,
         "workers": workers1}}}
     detail1 = {"ok": True, "models": {MODEL: [
-        {"port": 5750, "gpus": [0]}, {"port": 5751, "gpus": [0]}]}}
+        {"port": 5750, "gpus": [0], "active": 0, "mem": 1},
+        {"port": 5751, "gpus": [0], "active": 0, "mem": 1}]}}
     entries1 = imagehub._node_obs_asr_models(
-        queue_snap=_idle_queue(), gateway_models=models1,
-        gateway_detail=detail1)
+        queue_snap=_idle_queue([_group_queue_entry(MODEL, (0,), 2)]),
+        gateway_models=models1, gateway_detail=detail1)
     assert len(entries1) == 1
     assert entries1[0]["available"] is True
     assert entries1[0]["loaded"] is True
@@ -520,8 +549,8 @@ def test_asr_heartbeat_multi_gpu_pool_does_not_mark_groups_loaded(
     models_bad = copy.deepcopy(models1)
     models_bad["models"][MODEL]["loaded"] = 1
     assert imagehub._node_obs_asr_models(
-        queue_snap=_idle_queue(), gateway_models=models_bad,
-        gateway_detail=detail1) == []
+        queue_snap=_idle_queue([_group_queue_entry(MODEL, (0,), 2)]),
+        gateway_models=models_bad, gateway_detail=detail1) == []
 
 
 # ---------------------------------------------------------------------------

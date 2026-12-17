@@ -1174,7 +1174,8 @@ def test_tts_start_popen_failure_stops_only_target_specs(monkeypatch):
         imagehub.os.path, "exists",
         lambda p: True if "qwen-tts" in str(p) else real_exists(p))
     monkeypatch.setattr(imagehub.os.path, "isdir", lambda p: True)
-    monkeypatch.setattr(imagehub, "_asr_gateway_unload", lambda: None)
+    monkeypatch.setattr(imagehub, "_asr_gateway_unload",
+                        lambda *a, **k: None)
     monkeypatch.setattr(
         imagehub.subprocess, "Popen",
         lambda *a, **k: (_ for _ in ()).throw(RuntimeError("spawn boom")))

@@ -38,10 +38,33 @@ def _configure(monkeypatch, gpus=(0, 1), workers_map=None, workers=2,
     monkeypatch.setitem(imagehub._settings, "local_domains", local_domains)
 
 
+def _groups_snapshot():
+    out = []
+    try:
+        cfg = imagehub._cluster_local_server_cfg()
+    except Exception:
+        return out
+    for model in imagehub.ASR_CFG_MODELS:
+        try:
+            groups = placement.group_candidates(cfg, "ASR", model, None)
+        except Exception:
+            groups = []
+        for g in groups:
+            if not isinstance(g, dict):
+                continue
+            out.append({
+                "model": model, "group_id": g.get("group_id"),
+                "gpus": list(g.get("gpus") or []),
+                "workers": int(g.get("workers") or 0),
+                "active": 0, "waiting": 0, "oldest_wait_s": 0.0,
+            })
+    return out
+
+
 def _empty_queue():
     return {"current": None, "hot": None, "waiting": 0, "limit": 500,
             "debounce_ms": 0, "targets": {}, "loading": {},
-            "loading_total": 0}
+            "loading_total": 0, "groups": _groups_snapshot()}
 
 
 def _gateway_models(available=True, loaded=0, workers=None):
@@ -93,15 +116,16 @@ def test_asr_cold_model_heartbeat_available_groups_and_cards_workers_map(
     assert e["oldest_wait_s"] == 0.0
     assert (e["placement_adopt"], e["center_placement"]) == (1, 1)
     assert placement.parse_model_heartbeat(e) is not None
-    # 多卡配置 cards=1 的单卡子集组：网关整池无法单卡加载，不可选且不报 loaded
+    # 多卡配置 cards=1：每卡独立组均为冷组可用（按组加载/卸载）
     _configure(monkeypatch, gpus=(0, 1), workers_map={"0": 1, "1": 1},
                workers=1, cards=1)
     entries_multi = _obs(_empty_queue(), _gateway_models(loaded=0),
                          _gateway_detail())
     assert len(entries_multi) == 2
     for item in entries_multi:
-        assert item["available"] is False
+        assert item["available"] is True
         assert item["loaded"] is False and item["actual_gpus"] == []
+        assert item["active"] == 0 and item["queue"] == 0
 
 
 def test_asr_model_heartbeat_loaded_actual_gpus_queue_and_oldest(monkeypatch):
@@ -113,11 +137,14 @@ def test_asr_model_heartbeat_loaded_actual_gpus_queue_and_oldest(monkeypatch):
         "oldest_wait_s": 0.5}}
     queue["current"] = f"asr:{MODEL}"
     queue["hot"] = f"asr:{MODEL}"
+    queue["groups"][0].update(waiting=3, oldest_wait_s=0.5, active=2)
     workers = [
         {"port": 5750, "gpus": [0], "alive": True},
         {"port": 5751, "gpus": [0], "alive": True},
     ]
     detail = _gateway_detail(workers)
+    detail["models"][MODEL][0]["active"] = 1
+    detail["models"][MODEL][1]["active"] = 1
     entries = _obs(queue, _gateway_models(loaded=2, workers=workers), detail)
     assert len(entries) == 1
     e = entries[0]
@@ -128,17 +155,19 @@ def test_asr_model_heartbeat_loaded_actual_gpus_queue_and_oldest(monkeypatch):
     assert e["available"] is True
     assert placement.parse_model_heartbeat(e) is not None
 
-    # 部分加载（2 worker 中 1 个已加载）：loaded=false，actual 仍如实报 [0]
+    # 部分加载（2 worker 中 1 个已加载）：loaded=false/actual=[]，active 如实
     workers_p = [
         {"port": 5750, "gpus": [0], "alive": True},
         {"port": 5751, "gpus": [0], "alive": False},
     ]
-    queue["targets"][f"asr:{MODEL}"]["active"] = 1
+    queue["groups"][0].update(active=1)
+    detail_p = _gateway_detail([workers_p[0]])
+    detail_p["models"][MODEL][0]["active"] = 1
     entries = _obs(queue, _gateway_models(loaded=1, workers=workers_p),
-                   _gateway_detail([workers_p[0]]))
+                   detail_p)
     e = entries[0]
-    assert e["loaded"] is False and e["actual_gpus"] == [0]
-    assert e["active"] == 0 and e["queue"] == 3
+    assert e["loaded"] is False and e["actual_gpus"] == []
+    assert e["active"] == 1 and e["queue"] == 3
 
     # 实际加载在配置外 GPU（2）：不得归到组 [0]
     out_workers = [
@@ -146,7 +175,8 @@ def test_asr_model_heartbeat_loaded_actual_gpus_queue_and_oldest(monkeypatch):
         {"port": 5751, "gpus": [0], "alive": False},
     ]
     entries = _obs(queue, _gateway_models(loaded=1, workers=out_workers),
-                   _gateway_detail([{"port": 5799, "gpus": [2]}]))
+                   _gateway_detail([{"port": 5799, "gpus": [2],
+                                     "active": 0, "mem": 1}]))
     assert entries[0]["loaded"] is False
     assert entries[0]["actual_gpus"] == []
     assert entries[0]["active"] == 0
@@ -351,3 +381,70 @@ def test_asr_heartbeat_entry_selectable_only_when_complete_fresh_and_capable(
     bad = dict(entry)
     bad.pop("oldest_wait_s")
     assert placement.parse_model_heartbeat(bad) is None
+
+
+def test_asr_group_heartbeat_per_group_active_not_model_duplicated(
+        monkeypatch):
+    _configure(monkeypatch, gpus=(0, 1), workers_map={"0": 2, "1": 2},
+               workers=2, cards=1)
+    workers = [
+        {"port": 5750, "gpus": [0], "alive": True},
+        {"port": 5751, "gpus": [0], "alive": True},
+        {"port": 5752, "gpus": [1], "alive": True},
+        {"port": 5753, "gpus": [1], "alive": True},
+    ]
+    detail = {"ok": True, "models": {MODEL: [
+        {"port": 5750, "gpus": [0], "active": 1, "mem": 1},
+        {"port": 5751, "gpus": [0], "active": 0, "mem": 1},
+        {"port": 5752, "gpus": [1], "active": 2, "mem": 1},
+        {"port": 5753, "gpus": [1], "active": 3, "mem": 1},
+    ]}}
+    queue = _empty_queue()
+    by_gid_q = {g["group_id"]: g for g in queue["groups"]}
+    by_gid_q[_gid([0])].update(waiting=2, oldest_wait_s=1.5, active=1)
+    by_gid_q[_gid([1])].update(waiting=0, oldest_wait_s=0.0, active=5)
+    entries = _obs(queue, _gateway_models(loaded=4, workers=workers), detail)
+    by_gid = {e["group_id"]: e for e in entries}
+    g0 = by_gid[_gid([0])]
+    g1 = by_gid[_gid([1])]
+    assert g0["active"] == 1 and g1["active"] == 5
+    assert g0["queue"] == 2 and g0["oldest_wait_s"] == 1.5
+    assert g1["queue"] == 0 and g1["oldest_wait_s"] == 0.0
+    assert g0["loaded"] and g0["actual_gpus"] == [0]
+    assert g1["loaded"] and g1["actual_gpus"] == [1]
+    assert g0["available"] and g1["available"]
+
+
+def test_asr_group_heartbeat_group_measurement_missing_or_invalid_skips_group(
+        monkeypatch):
+    _configure(monkeypatch, gpus=(0, 1), workers_map={"0": 1, "1": 1},
+               workers=1, cards=1)
+    queue = _empty_queue()
+    # 缺 groups 键：整体不伪造心跳
+    q_no_groups = {k: v for k, v in queue.items() if k != "groups"}
+    assert _obs(q_no_groups, _gateway_models(loaded=0),
+                _gateway_detail()) == []
+    # 单组缺测：只跳过缺测组
+    queue["groups"] = [g for g in queue["groups"]
+                       if g["group_id"] != _gid([1])]
+    entries = _obs(queue, _gateway_models(loaded=0), _gateway_detail())
+    assert [e["group_id"] for e in entries] == [_gid([0])]
+    # 组级字段非法（active bool / waiting 负 / oldest 缺失）：缺测失败关闭
+    for bad in ("active_bool", "waiting_neg", "oldest_missing"):
+        q = _empty_queue()
+        if bad == "active_bool":
+            q["groups"][0]["active"] = True
+        elif bad == "waiting_neg":
+            q["groups"][0]["waiting"] = -1
+        else:
+            q["groups"][0].pop("oldest_wait_s")
+        assert _obs(q, _gateway_models(loaded=0), _gateway_detail()) == []
+    # detail active 缺失/非法：缺测不伪造 0
+    detail_bad = {"ok": True, "models": {MODEL: [
+        {"port": 5750, "gpus": [0], "mem": 1}]}}
+    models = _gateway_models(loaded=1, workers=[
+        {"port": 5750, "gpus": [0], "alive": True}])
+    # 另一组 worker 仍存在配置里；用单卡配置简化
+    _configure(monkeypatch, gpus=(0,), workers_map={"0": 1}, workers=1,
+               cards=1)
+    assert _obs(_empty_queue(), models, detail_bad) == []
