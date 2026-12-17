@@ -3040,3 +3040,31 @@ def test_i4_node_http_exception_carries_pre_admit_marker(monkeypatch):
     assert r.status_code == 403, r.text
     assert "管理员" in str(r.json().get("detail"))
     assert r.headers.get("X-Aster-Pre-Admit-Rejected") == "1"
+
+
+def test_c1_r5_speak_releases_extra_ctx_tokens(monkeypatch):
+    _configure_model(monkeypatch, "qwen3-tts", [1], {"1": 1}, 1)
+    entry = {"id": "lease-p", "epoch": 1, "model": "qwen3-tts",
+             "group_id": _group_id("qwen3-tts", [1]), "gpus": [1],
+             "workers": 1, "mem_budget_mb": 0, "accepting": True,
+             "worker_specs": [{"port": 5571, "gpu": 1}]}
+    ctx = {"entry": entry, "token": "lease-p:1", "model": "qwen3-tts",
+           "placement_id": "plc_speak",
+           "extra_tokens": ["lease-e:1", "lease-e2:1"]}
+    released = []
+    monkeypatch.setattr(imagehub, "_tts_authed", lambda *a, **k: True)
+    monkeypatch.setattr(imagehub, "_tts_request_group_context",
+                        lambda request, model=None: ctx)
+    monkeypatch.setattr(imagehub, "_tts_pick_worker",
+                        lambda lane=0, ports=None: 5571)
+    monkeypatch.setattr(
+        imagehub, "_tts_generation",
+        lambda call, weight=1, gateway_dispatched=False, group=None,
+        group_token="": (200, b"RIFF", ""))
+    monkeypatch.setattr(imagehub, "_tts_lease_put",
+                        lambda tok, *a, **k: released.append(tok))
+    req = imagehub.TTSSpeakReq(text="hi", speaker="Vivian")
+    resp = imagehub.api_tts_speak(req, _request(_placement_headers(
+        model="qwen3-tts", gpus=(1,), workers=1, placement_id="plc_speak")))
+    assert resp.status_code == 200
+    assert released == ["lease-e:1", "lease-e2:1"]

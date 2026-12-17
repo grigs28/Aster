@@ -2172,6 +2172,16 @@ def _request_user(request):
     return u if isinstance(u, dict) else {}
 
 
+def _node_gate_error(request, payload, status_code):
+    resp = JSONResponse(payload, status_code=status_code)
+    try:
+        if _tts_header_str(request, _TTS_PLACE_HEADER):
+            resp.headers[_PRE_ADMIT_REJECT_HEADER] = "1"
+    except Exception:
+        pass
+    return resp
+
+
 @app.middleware("http")
 async def _node_gate(request: Request, call_next):
     if APP_ROLE != "node":
@@ -2179,7 +2189,7 @@ async def _node_gate(request: Request, call_next):
     if NODE_TOKEN:
         got = (request.headers.get("x-node-token") or "").strip()
         if not hmac.compare_digest(got, NODE_TOKEN):
-            return JSONResponse({"error": "unauthorized"}, status_code=401)
+            return _node_gate_error(request, {"error": "unauthorized"}, 401)
         # 先验 X-Node-Token，再验身份 payload 的 HMAC/过期/nonce；
         # 身份只放 request.scope，绝不写 session，避免签出可重放 Cookie。
         forwarded = _decode_forward_user(
@@ -2191,10 +2201,13 @@ async def _node_gate(request: Request, call_next):
     # 白名单判定与 Starlette 路由同源：用不受 Host 头影响的 scope["path"]
     confusion = _forward_target_confusion(request)
     if confusion:
-        return _forward_target_confusion_response(confusion)
+        resp = _forward_target_confusion_response(confusion)
+        if _tts_header_str(request, _TTS_PLACE_HEADER):
+            resp.headers[_PRE_ADMIT_REJECT_HEADER] = "1"
+        return resp
     path = _forward_scope_path(request)
     if not _node_allowed(path):
-        return JSONResponse({"error": "not found"}, status_code=404)
+        return _node_gate_error(request, {"error": "not found"}, 404)
     return await call_next(request)
 
 
@@ -2793,7 +2806,35 @@ def _forward_json_scan_stream(spool, stop, max_bytes):
                 return
             raise _ForwardBodyScanError("malformed_json")
 
-    def parse_object(depth):
+    def parse_items_array(depth):
+        b = cur.skip_ws()
+        if b != 91:
+            raise _ForwardBodyScanError("malformed_json")
+        cur.get()
+        b = cur.skip_ws()
+        if b == 93:
+            cur.get()
+            return
+        while True:
+            b = cur.skip_ws()
+            if b == 123:
+                has_model = parse_object(depth + 1, track_model=True)
+                if not has_model:
+                    occ["models"].append("qwen3-tts")
+            elif b == 110:
+                _skip_json_literal("null")
+            else:
+                parse_value(b, depth + 1)
+            b = cur.skip_ws()
+            if b == 44:
+                cur.get()
+                continue
+            if b == 93:
+                cur.get()
+                return
+            raise _ForwardBodyScanError("malformed_json")
+
+    def parse_object(depth, track_model=False):
         b = cur.skip_ws()
         if b != 123:
             raise _ForwardBodyScanError("malformed_json")
@@ -2801,7 +2842,8 @@ def _forward_json_scan_stream(spool, stop, max_bytes):
         b = cur.skip_ws()
         if b == 125:
             cur.get()
-            return
+            return False if track_model else None
+        has_model = False
         seen_keys = set()
         while True:
             if b != 34:
@@ -2835,6 +2877,7 @@ def _forward_json_scan_stream(spool, stop, max_bytes):
                     invalid.setdefault(key, []).append("not_string")
                     parse_value(b, depth + 1)
             elif key == "model":
+                has_model = True
                 if b == 34:
                     cur.get()
                     val, vok = cur.read_string(max_collect=4097)
@@ -2861,6 +2904,13 @@ def _forward_json_scan_stream(spool, stop, max_bytes):
                     _skip_json_literal("null")
                 else:
                     parse_value(b, depth + 1)
+            elif key == "items":
+                if b == 91:
+                    parse_items_array(depth)
+                elif b == 110:
+                    _skip_json_literal("null")
+                else:
+                    parse_value(b, depth + 1)
             else:
                 parse_value(b, depth + 1)
             b = cur.skip_ws()
@@ -2870,7 +2920,8 @@ def _forward_json_scan_stream(spool, stop, max_bytes):
                 continue
             if b == 125:
                 cur.get()
-                return
+                return True if (track_model and has_model) else (
+                    False if track_model else None)
             raise _ForwardBodyScanError("malformed_json")
 
     def parse_array(depth):
@@ -5831,12 +5882,22 @@ async def _forward_build_plan(request, path, method, spool, state, *,
             tts_models = [str(m) for m in (body_scan.get("_tts_models") or [])
                           if m]
         extra_placements = []
+        placed_all = []
+        def _abort_placed(ps):
+            mgr = _get_placement_manager()
+            for cp in ps:
+                try:
+                    mgr.abort_placement(
+                        str(cp.get("placement_id") or ""), sent=False)
+                except Exception:
+                    logger.warning("多模型放置失败后撤销失败",
+                                   exc_info=True)
         if dom == "TTS" and len(set(tts_models)) > 1:
-            # C1 方案 A：全部 distinct 模型由中心 PlacementManager 按全局
-            # 字典序依次放置，全部约束在能承载全部模型的同一节点；任一失败
-            # 立即撤销已建未发送 placement（释放新建组）并返回错误，不空等。
             uniq = sorted(set(tts_models))
-            per_groups = {}
+            if len(uniq) > 16:
+                raise _ForwardRouteError(
+                    503, "多模型 TTS 请求模型数量超过上限",
+                    reason="extra_placements_limit")
             allowed_sids = None
             for m in uniq:
                 gs = _forward_capable_groups(
@@ -5853,39 +5914,56 @@ async def _forward_build_plan(request, path, method, spool, state, *,
                     503, "没有单一节点可同时承载请求的全部模型",
                     reason="no_candidate")
             primary_model = model or uniq[0]
-            placed_map = {}
-            created = []
             try:
+                # 先放主模型，再以主 placement.server_id 为硬约束逐一放 extras；
+                # 有界等待（不 600s 空等、无跨节点分裂）。
+                wait_s = max(0.2, min(float(_queue_timeout()), 5.0))
+                primary_p = await _forward_place_for_route(
+                    dom, primary_model, owner, allowed_sids,
+                    request_id, attempt_id, exclude, wait_s=wait_s)
+                placed_map = {primary_model: primary_p}
+                placed_all = [primary_p]
+                primary_sid = str(primary_p.get("server_id") or "")
+                if not primary_sid:
+                    raise _ForwardRouteError(
+                        503, "主 placement 缺少 server_id",
+                        reason="multi_node_mismatch")
                 for m in uniq:
                     if m == primary_model:
-                        rid, aid = request_id, attempt_id
-                    else:
-                        rid, aid = _forward_make_request_ids(owner)
+                        continue
+                    rid, aid = _forward_make_request_ids(owner)
                     p = await _forward_place_for_route(
-                        dom, m, owner, allowed_sids, rid, aid,
-                        exclude, wait_s=0)
+                        dom, m, owner, {primary_sid}, rid, aid,
+                        exclude, wait_s=wait_s)
                     placed_map[m] = p
-                    created.append(p)
+                    placed_all.append(p)
+                if any(str(p.get("server_id") or "") != primary_sid
+                       for p in placed_all):
+                    raise _ForwardRouteError(
+                        503, "多模型 placement 未落在同一节点",
+                        reason="multi_node_mismatch")
+                placement = primary_p
+                extra_placements = [p for p in placed_all if p is not placement]
+                header_val = _forward_extra_placement_headers(extra_placements)
+                if (len(extra_placements) > 16
+                        or len(header_val.encode("utf-8")) > 8192):
+                    raise _ForwardRouteError(
+                        503, "额外放置头超过大小上限",
+                        reason="extra_placements_limit")
             except BaseException:
-                mgr = _get_placement_manager()
-                for cp in created:
-                    try:
-                        mgr.abort_placement(
-                            str(cp.get("placement_id") or ""), sent=False)
-                    except Exception:
-                        logger.warning("混合模型放置失败后撤销失败",
-                                       exc_info=True)
+                _abort_placed(placed_all)
                 raise
-            placement = placed_map.get(primary_model) or next(iter(
-                placed_map.values()))
-            extra_placements = [p for m, p in placed_map.items()
-                                if p is not placement]
         else:
             placement = await _forward_place_for_route(
                 dom, model, owner, input_servers, request_id, attempt_id,
                 exclude)
-        sid = str(placement.get("server_id") or "")
-        base, token = _forward_base_for_placement(placement, 5569)
+            placed_all = [placement]
+        try:
+            sid = str(placement.get("server_id") or "")
+            base, token = _forward_base_for_placement(placement, 5569)
+        except BaseException:
+            _abort_placed(placed_all)
+            raise
         return {
             "mode": "forward", "domain": dom,
             "model": placement.get("model"), "target_port": 5569,
@@ -7398,7 +7476,9 @@ async def _center_forward_authorized(request: Request, call_next, path: str,
                 # C2：统一用契约允许的 400 做安全未接单撤销/释放；对已 adopt
                 # DOMAIN_OWNED 由 runtime 返回 domain_owned，不释放已 adopt 租约。
                 g.reject(400, synth)
-        if placement_guard is not None and pre_admit:
+        if (placement_guard is not None and pre_admit
+                and 400 <= int(status or 0) < 600
+                and not placement_guard.is_adopted()):
             try:
                 body = await run_in_threadpool(
                     _forward_read_body_bounded_sync, resp, 65536)
@@ -7424,7 +7504,10 @@ async def _center_forward_authorized(request: Request, call_next, path: str,
             lease.worker_done()
             return Response(content=body, status_code=status,
                             headers=out_headers, media_type=ctype)
-        if placement_guard is not None and int(status or 0) in (400, 429, 503):
+        if placement_guard is not None and (
+                int(status or 0) in (400, 429, 503)
+                or (400 <= int(status or 0) < 600
+                    and not placement_guard.is_adopted())):
             try:
                 body = await run_in_threadpool(
                     _forward_read_body_bounded_sync, resp, 65536)
@@ -7466,10 +7549,19 @@ async def _center_forward_authorized(request: Request, call_next, path: str,
                 return Response(content=body, status_code=status,
                                 headers=out_headers, media_type=ctype)
             if body is not None:
-                # 未携带完整 not_admitted 信号：结果不明，不重放/不按请求释放
-                placement_guard.reject(status, body)
-                for g in extra_guards:
-                    g.abort_if_not_started()
+                executed_claim = False
+                try:
+                    _dj = json.loads(body.decode("utf-8"))
+                    if isinstance(_dj, dict) and _dj.get("executed") is True:
+                        executed_claim = True
+                except Exception:
+                    pass
+                if not placement_guard.is_adopted() and not executed_claim:
+                    _reject_all_pre_admit()
+                else:
+                    placement_guard.reject(status, body)
+                    for g in extra_guards:
+                        g.abort_if_not_started()
                 _forward_close_and_release(resp, None)
                 lease.worker_done()
                 return Response(content=body, status_code=status,
@@ -14067,6 +14159,7 @@ def api_server_del(sid: str, request: Request):
         _save_servers(lst)
         with _agent_status_lock:
             _agent_status.pop(sid, None)
+    _cluster_object_grants_purge(server_id=sid)
     return {"ok": True}
 
 
@@ -14081,6 +14174,7 @@ def api_server_drain(sid: str, request: Request):
             if (s or {}).get("id") == sid:
                 s["drain"] = True
                 _save_servers(lst)
+                _cluster_object_grants_purge(server_id=sid)
                 return {"ok": True}
     raise HTTPException(404, "服务器不存在")
 
@@ -14819,6 +14913,10 @@ def _cluster_release_locked(lease_id, epoch=None):
     updated["state"] = "released"
     _cluster_write_lease(updated)
     l["state"] = "released"
+    try:
+        _cluster_object_grant_delete_by_lease(lease_id, int(l.get("epoch") or 0))
+    except Exception:
+        pass
     return True
 
 
@@ -14942,6 +15040,10 @@ def _cluster_sweep_once(now=None):
     except Exception:
         logger.warning(
             "cluster lease shape cleanup retry failed", exc_info=True)
+    try:
+        _cluster_object_grants_purge(now)
+    except Exception:
+        logger.warning("cluster object grants purge failed", exc_info=True)
     if now >= _cluster_placement_attempts_next_cleanup:
         try:
             _cluster_placement_attempts_cleanup_once(now)
@@ -15831,6 +15933,7 @@ def api_cluster_lease_release(req: dict, request: Request):
             _cluster_dispatch_waiters_locked()
     if ok:
         _cluster_placement_on_lease_released(l["lease_id"])
+        _cluster_object_grant_delete_by_lease(l["lease_id"], int(epoch))
     return {"ok": bool(ok)}
 
 
@@ -16504,8 +16607,81 @@ _CLUSTER_OBJECT_REGISTER_GRACE_S = 600.0
 _CLUSTER_OBJECT_GRANT_DDL = """CREATE TABLE IF NOT EXISTS cluster_object_grants(
     placement_id TEXT PRIMARY KEY, server_id TEXT NOT NULL,
     domain TEXT NOT NULL, owner TEXT NOT NULL,
+    lease_id TEXT, epoch BIGINT,
     expires_at DOUBLE PRECISION NOT NULL)"""
-_CLUSTER_OBJECT_GRANT_TTL_S = 7 * 86400.0
+try:
+    _CLUSTER_OBJECT_GRANT_TTL_S = max(60.0, min(7200.0, float(
+        os.environ.get("IMAGEHUB_OBJECT_GRANT_TTL_S", "7200"))))
+except (TypeError, ValueError):
+    _CLUSTER_OBJECT_GRANT_TTL_S = 7200.0
+
+
+def _cluster_object_grant_ensure(conn):
+    conn.execute(_CLUSTER_OBJECT_GRANT_DDL)
+    try:
+        conn.execute("CREATE INDEX IF NOT EXISTS "
+                     "idx_cluster_object_grants_expires "
+                     "ON cluster_object_grants(expires_at)")
+    except Exception:
+        pass
+    try:
+        if _pg_enabled():
+            conn.execute("ALTER TABLE cluster_object_grants ADD COLUMN IF "
+                         "NOT EXISTS lease_id TEXT")
+            conn.execute("ALTER TABLE cluster_object_grants ADD COLUMN IF "
+                         "NOT EXISTS epoch BIGINT")
+        else:
+            cols = {r[1] for r in conn.execute(
+                "PRAGMA table_info(cluster_object_grants)").fetchall()}
+            if "lease_id" not in cols:
+                conn.execute("ALTER TABLE cluster_object_grants ADD COLUMN "
+                             "lease_id TEXT")
+            if "epoch" not in cols:
+                conn.execute("ALTER TABLE cluster_object_grants ADD COLUMN "
+                             "epoch BIGINT")
+    except Exception:
+        pass
+
+
+def _cluster_object_grant_delete_by_lease(lease_id, epoch=None):
+    try:
+        lid = str(lease_id or "")
+        if not lid:
+            return
+        conn = db()
+        try:
+            _cluster_object_grant_ensure(conn)
+            if epoch is None:
+                conn.execute("DELETE FROM cluster_object_grants "
+                             "WHERE lease_id=?", (lid,))
+            else:
+                conn.execute("DELETE FROM cluster_object_grants WHERE "
+                             "lease_id=? AND epoch=?", (lid, int(epoch)))
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception:
+        pass
+
+
+def _cluster_object_grants_purge(now=None, server_id=None):
+    try:
+        now = time.time() if now is None else float(now)
+        conn = db()
+        try:
+            _cluster_object_grant_ensure(conn)
+            if server_id is not None:
+                conn.execute("DELETE FROM cluster_object_grants "
+                             "WHERE server_id=? OR expires_at<=?",
+                             (str(server_id), now))
+            else:
+                conn.execute("DELETE FROM cluster_object_grants "
+                             "WHERE expires_at<=?", (now,))
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception:
+        pass
 
 
 def _cluster_object_grant_put(placement_id, placement):
@@ -16517,31 +16693,38 @@ def _cluster_object_grant_put(placement_id, placement):
         owner = str((placement or {}).get("owner") or "")
         if not pid or not sid or not dom or not owner:
             return
+        if dom != "TTS":
+            return
+        lease_id = str((placement or {}).get("lease_id") or "")
+        epoch = int((placement or {}).get("epoch") or 0)
         now = time.time()
         exp = now + _CLUSTER_OBJECT_GRANT_TTL_S
         conn = db()
         try:
-            conn.execute(_CLUSTER_OBJECT_GRANT_DDL)
+            _cluster_object_grant_ensure(conn)
             cur = conn.execute(
                 "UPDATE cluster_object_grants SET server_id=?, domain=?, "
-                "owner=?, expires_at=? WHERE placement_id=?",
-                (sid, dom, owner, exp, pid))
+                "owner=?, lease_id=?, epoch=?, expires_at=? "
+                "WHERE placement_id=?",
+                (sid, dom, owner, lease_id, epoch, exp, pid))
             if cur.rowcount == 0:
                 try:
                     conn.execute(
                         "INSERT INTO cluster_object_grants(placement_id,"
-                        "server_id,domain,owner,expires_at) "
-                        "VALUES(?,?,?,?,?)", (pid, sid, dom, owner, exp))
+                        "server_id,domain,owner,lease_id,epoch,expires_at) "
+                        "VALUES(?,?,?,?,?,?,?)",
+                        (pid, sid, dom, owner, lease_id, epoch, exp))
                 except Exception:
                     try:
                         conn.rollback()
                     except Exception:
                         pass
-                    conn.execute(_CLUSTER_OBJECT_GRANT_DDL)
+                    _cluster_object_grant_ensure(conn)
                     conn.execute(
                         "UPDATE cluster_object_grants SET server_id=?, "
-                        "domain=?, owner=?, expires_at=? WHERE placement_id=?",
-                        (sid, dom, owner, exp, pid))
+                        "domain=?, owner=?, lease_id=?, epoch=?, "
+                        "expires_at=? WHERE placement_id=?",
+                        (sid, dom, owner, lease_id, epoch, exp, pid))
             conn.commit()
         finally:
             conn.close()
@@ -16558,9 +16741,9 @@ def _cluster_object_grant_get(placement_id, server_id):
         now = time.time()
         conn = db()
         try:
-            conn.execute(_CLUSTER_OBJECT_GRANT_DDL)
+            _cluster_object_grant_ensure(conn)
             row = conn.execute(
-                "SELECT server_id,domain,owner,expires_at "
+                "SELECT server_id,domain,owner,lease_id,epoch,expires_at "
                 "FROM cluster_object_grants WHERE placement_id=?",
                 (pid,)).fetchone()
         finally:
@@ -16569,11 +16752,30 @@ def _cluster_object_grant_get(placement_id, server_id):
             return None
         if str(row[0] or "") != sid:
             return None
-        if float(row[3] or 0.0) <= now:
+        if str(row[1] or "").upper() != "TTS":
+            return None
+        if float(row[5] or 0.0) <= now:
+            return None
+        lid = str(row[3] or "")
+        ep = int(row[4] or 0)
+        if not lid:
+            return None
+        # 此处已在对象注册 guard 持有的 manager._lock 内，不能再阻塞获取
+        # _cluster_cv（后台线程可能持 _cluster_cv 等 manager._lock）；
+        # CPython dict 读取安全，按 fail-closed 校验 active/epoch/server/TTL。
+        lease = _cluster_leases.get(lid)
+        if (not isinstance(lease, dict) or lease.get("state") != "active"
+                or str(lease.get("server_id") or "") != sid
+                or int(lease.get("epoch") or 0) != ep
+                or float(lease.get("expires_at") or 0.0) <= now):
+            return None
+        srv = _server_cfg_by_id(sid)
+        if (not isinstance(srv, dict) or srv.get("enabled", True) is not True
+                or srv.get("drain") is True):
             return None
         return {"placement_id": pid, "server_id": sid,
-                "domain": str(row[1] or "").upper(),
-                "owner": str(row[2] or "")}
+                "domain": "TTS", "owner": str(row[2] or ""),
+                "lease_id": lid, "epoch": ep}
     except Exception:
         return None
 
@@ -16590,11 +16792,25 @@ def _cluster_object_resolve_placement(placement_id, server_id):
         raise HTTPException(exc.status_code, exc.detail)
     if isinstance(res, dict):
         return res
+    try:
+        mgr_ps = _get_placement_manager()
+        # 调用方对象注册 guard 已持 manager._lock + _cluster_cv；不经
+        # get_placement()（其同步 flush tombstone 会与 sweep 形成锁反转）
+        with mgr_ps._lock:
+            _raw_p = mgr_ps._placements.get(str(placement_id or ""))
+            p_state = (mgr_ps._public_placement(_raw_p)
+                       if _raw_p else None)
+    except Exception:
+        p_state = None
+    if isinstance(p_state, dict):
+        st = p_state.get("state")
+        if st not in (placement_runtime.STATE_CENTER_FINISHED,
+                      placement_runtime.STATE_DOMAIN_OWNED):
+            raise HTTPException(410, "placement 已撤销或过期")
+        if str(p_state.get("server_id") or "") != str(server_id or ""):
+            raise HTTPException(410, "placement 不属于当前节点")
     grant = _cluster_object_grant_get(placement_id, server_id)
-    # 长时异步 TTS 结果在 placement 记录过期后仍按持久化 grant 同节点注册；
-    # 其它域保持 placement TTL 过期即 410 的既有语义。
-    if (isinstance(grant, dict)
-            and str(grant.get("domain") or "").upper() == "TTS"):
+    if isinstance(grant, dict) and grant.get("domain") == "TTS":
         return grant
     raise HTTPException(410, "placement 不存在或已过期")
 
@@ -20027,7 +20243,7 @@ def api_tts_preload(req: dict, request: Request):
         try:
             return _do_preload_tts_group(group_ctx["entry"], release_token=False)
         finally:
-            _tts_lease_put(group_ctx["token"])
+            _tts_release_ctx_tokens(group_ctx)
     return _do_preload_tts(model)
 
 
@@ -20516,7 +20732,7 @@ def api_tts_load(request: Request, apikey: Optional[str] = None):
             return {"ok": True, "state": _tts["state"],
                     "group_id": entry.get("group_id")}
         finally:
-            _tts_lease_put(group_ctx["token"])
+            _tts_release_ctx_tokens(group_ctx)
     tok = _tts_lease_acquire(int(_settings.get("queue_timeout") or 600),
                              observe_wait=True)
     if not tok:
@@ -20593,7 +20809,7 @@ def api_tts_unload(request: Request, apikey: Optional[str] = None):
             return {"ok": True, "state": _tts["state"],
                     "group_id": entry.get("group_id")}
         finally:
-            _tts_lease_put(group_ctx["token"])
+            _tts_release_ctx_tokens(group_ctx)
     _tts_stop()
     return {"ok": True, "state": _tts["state"]}
 
@@ -20651,6 +20867,19 @@ async def _tts_not_admitted_handler(request, exc):
     resp.headers[_NOT_ADMITTED_RETRY_HEADER] = (
         "1" if getattr(exc, "retryable", True) else "0")
     return resp
+
+
+@app.exception_handler(Exception)
+async def _unhandled_exception_pre_admit_handler(request, exc):
+    headers = {}
+    try:
+        if _tts_header_str(request, _TTS_PLACE_HEADER):
+            headers[_PRE_ADMIT_REJECT_HEADER] = "1"
+    except Exception:
+        pass
+    logger.error("unhandled node request exception", exc_info=exc)
+    return JSONResponse({"error": "internal server error"},
+                        status_code=500, headers=headers or None)
 
 
 @app.exception_handler(StarletteHTTPException)
@@ -23819,6 +24048,8 @@ def _tts_extra_placement_metas(request, primary_model=None):
     raw = _tts_header_str(request, _TTS_EXTRA_PLACE_HEADER)
     if not raw:
         return []
+    if len(raw.encode("utf-8")) > 8192:
+        raise HTTPException(400, "额外放置头过大")
     if not _tts_header_str(request, _TTS_PLACE_HEADER):
         raise HTTPException(400, "额外放置头缺少主 placement")
     try:
@@ -24169,11 +24400,19 @@ def _tts_request_group_context(request, model=None):
         adopted = []
         try:
             for em in extras_meta:
-                ec = _tts_adopt_placement(request, None, meta_override=em)
+                try:
+                    ec = _tts_adopt_placement(request, None, meta_override=em)
+                except _TTSNotAdmitted as e:
+                    raise HTTPException(
+                        503, f"额外模型 {em['model']} placement adopt 失败: "
+                             f"{e.reason or e.status_code}") from e
                 if ec is None:
-                    raise HTTPException(503, "额外 placement adopt 失败")
+                    raise HTTPException(
+                        503, f"额外模型 {em['model']} placement adopt 失败")
+                with _TTS_LEASE_CV:
+                    ec["entry"]["auto_release"] = True
                 adopted.append(ec)
-        except BaseException:
+        except BaseException as err:
             for ec in adopted:
                 try:
                     _tts_lease_put(ec["token"])
@@ -24185,8 +24424,10 @@ def _tts_request_group_context(request, model=None):
                 pass
             raise
         gmap = {primary_ctx["entry"].get("model"): primary_ctx["entry"]}
-        for ec in adopted:
-            gmap[ec["entry"].get("model")] = ec["entry"]
+        with _TTS_LEASE_CV:
+            for ec in adopted:
+                ec["entry"]["auto_release"] = True
+                gmap[ec["entry"].get("model")] = ec["entry"]
         primary_ctx["extra_contexts"] = adopted
         primary_ctx["extra_groups"] = {
             ec["entry"].get("model"): ec["entry"] for ec in adopted}
@@ -27430,7 +27671,7 @@ def api_tts_batch(req: TTSBatchReq, request: Request):
         try:
             return _run_tts_batch(req, prepared, group_ctx)
         finally:
-            _tts_lease_put(group_ctx["token"])
+            _tts_release_ctx_tokens(group_ctx)
     # legacy 无 placement：同时占用所有 TTS worker 槽位
     with _admit("tts", weight=max(1, len(TTS_WORKERS))):
         tok = _tts_lease_acquire(
@@ -27489,7 +27730,7 @@ def api_tts_clone_voice(request: Request,
                     pass
     finally:
         if group_ctx is not None:
-            _tts_lease_put(group_ctx["token"])
+            _tts_release_ctx_tokens(group_ctx)
 
 
 def _tts_voice_meta_visible(meta, owner_id, admin):
@@ -27647,7 +27888,7 @@ def api_tts_design_voice(req: TTSDesignReq, request: Request):
         return {"ok": True, **data}
     finally:
         if group_ctx is not None:
-            _tts_lease_put(group_ctx["token"])
+            _tts_release_ctx_tokens(group_ctx)
 
 
 _GW_PASSTHROUGH_PATHS = (
@@ -27899,6 +28140,7 @@ async def api_tts_gw(path: str, request: Request):
                 rejected = True
         if rejected:
             _tts_lease_put(lease)
+            _tts_release_ctx_extras(placement_ctx)
             raise HTTPException(503, "TTS 组已停止新放置")
     try:
         if placement_ctx is not None and \
@@ -27988,6 +28230,8 @@ async def api_tts_gw(path: str, request: Request):
             if ready_entry is not None:
                 await run_in_threadpool(
                     _tts_group_start_release_retry, ready_entry)
+        if placement_ctx is not None:
+            _tts_release_ctx_extras(placement_ctx)
         if lease:
             _tts_lease_put(lease)
     skip = {"content-length", "content-type", "transfer-encoding",
@@ -28010,15 +28254,18 @@ def api_tts_speak(req: TTSSpeakReq, request: Request):
                    "instruct": req.instruct}
     placement_ctx = _tts_request_group_context(request, "qwen3-tts")
     if placement_ctx is not None:
-        entry = placement_ctx["entry"]
-        ports = [int(w["port"]) for w in (entry.get("worker_specs") or [])]
-        port = _tts_pick_worker(req.lane, ports=ports)
-        t0 = time.time()
-        code, body, _ = _tts_generation(
-            lambda: _tts_call("POST", "/api/tts/speak", body=payload,
-                              timeout=1800, port=port),
-            gateway_dispatched=_tts_gateway_dispatched(request),
-            group=entry, group_token=placement_ctx["token"])
+        try:
+            entry = placement_ctx["entry"]
+            ports = [int(w["port"]) for w in (entry.get("worker_specs") or [])]
+            port = _tts_pick_worker(req.lane, ports=ports)
+            t0 = time.time()
+            code, body, _ = _tts_generation(
+                lambda: _tts_call("POST", "/api/tts/speak", body=payload,
+                                  timeout=1800, port=port),
+                gateway_dispatched=_tts_gateway_dispatched(request),
+                group=entry, group_token=placement_ctx["token"])
+        finally:
+            _tts_release_ctx_extras(placement_ctx)
     else:
         port = _tts_pick_worker(req.lane)
         t0 = time.time()
@@ -28069,9 +28316,12 @@ def api_tts_adapter_load(req: TTSAdapterReq, request: Request):
             raise
 
     if group_ctx is not None:
-        ports = _tts_generation(
-            call, group=group_ctx["entry"],
-            group_token=group_ctx["token"])
+        try:
+            ports = _tts_generation(
+                call, group=group_ctx["entry"],
+                group_token=group_ctx["token"])
+        finally:
+            _tts_release_ctx_extras(group_ctx)
     else:
         ports = _tts_generation(call)
     return {"ok": True, "adapter_id": meta["adapter_id"],
@@ -28105,7 +28355,7 @@ def api_tts_adapter_unload(request: Request):
         return {"ok": True, "unloaded": done, "skipped": skipped}
     finally:
         if group_ctx is not None:
-            _tts_lease_put(group_ctx["token"])
+            _tts_release_ctx_tokens(group_ctx)
 
 
 @app.get("/api/tts/adapter/status")
@@ -28170,8 +28420,8 @@ def api_tts_adapter_speak(req: TTSAdapterSpeakReq, request: Request):
             data = _tts_generation(
                 call, gateway_dispatched=_tts_gateway_dispatched(request),
                 group=entry, group_token=group_ctx["token"])
-        except Exception:
-            raise
+        finally:
+            _tts_release_ctx_extras(group_ctx)
     else:
         def _picked_port():
             return _tts_pick_worker()
@@ -28222,14 +28472,17 @@ def api_tts_clone(request: Request,
     t0 = time.time()
     placement_ctx = _tts_request_group_context(request, "qwen3-tts")
     if placement_ctx is not None:
-        entry = placement_ctx["entry"]
-        ports = [int(w["port"]) for w in (entry.get("worker_specs") or [])]
-        port = _tts_pick_worker(ports=ports)
-        code, resp, _ = _tts_generation(
-            lambda: _tts_call("POST", "/api/tts/clone", data=body,
-                              content_type=ctype, timeout=1800, port=port),
-            gateway_dispatched=_tts_gateway_dispatched(request),
-            group=entry, group_token=placement_ctx["token"])
+        try:
+            entry = placement_ctx["entry"]
+            ports = [int(w["port"]) for w in (entry.get("worker_specs") or [])]
+            port = _tts_pick_worker(ports=ports)
+            code, resp, _ = _tts_generation(
+                lambda: _tts_call("POST", "/api/tts/clone", data=body,
+                                  content_type=ctype, timeout=1800, port=port),
+                gateway_dispatched=_tts_gateway_dispatched(request),
+                group=entry, group_token=placement_ctx["token"])
+        finally:
+            _tts_release_ctx_extras(placement_ctx)
     else:
         port = _tts_pick_worker()
         code, resp, _ = _tts_generation(
@@ -28348,6 +28601,11 @@ def _tts_release_tokens(tokens):
                 _tts_lease_put(tok)
             except Exception:
                 logger.warning("TTS 组引用释放失败", exc_info=True)
+
+
+def _tts_release_ctx_extras(ctx):
+    if isinstance(ctx, dict):
+        _tts_release_tokens(ctx.get("extra_tokens") or [])
 
 
 def _tts_release_ctx_tokens(ctx):
@@ -29293,11 +29551,14 @@ def v1_audio_speech(req: TTSSpeechReq, request: Request):
                    "language": language, "speaker": speaker,
                    "instruct": None, "store": bool(_api_store("voice"))}
         t0 = time.time()
-        code, audio, _ = _tts_generation(
-            lambda: _tts_call("POST", "/api/tts/speak", body=payload,
-                              timeout=1800, port=port),
-            gateway_dispatched=_tts_gateway_dispatched(request),
-            group=entry, group_token=placement_ctx["token"])
+        try:
+            code, audio, _ = _tts_generation(
+                lambda: _tts_call("POST", "/api/tts/speak", body=payload,
+                                  timeout=1800, port=port),
+                gateway_dispatched=_tts_gateway_dispatched(request),
+                group=entry, group_token=placement_ctx["token"])
+        finally:
+            _tts_release_ctx_extras(placement_ctx)
         if code != 200:
             raise HTTPException(code if code >= 400 else 503,
                                 _tts_detail(audio))
