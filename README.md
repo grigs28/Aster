@@ -3,15 +3,15 @@
 > Aster：中心调度 + 多机 Agent + IMG/VID/TTS/ASR/OCR/PADDLEOCR 各域的统一内容平台（原 ImageHub）；域数量不固定。
 > 支持两条执行后端：**直连 diffusers 服务**（推荐）或 **ComfyUI**；ImageHub 负责后端切换、模型驻留调度、并发排队、历史记录与鉴权。
 
-![version](https://img.shields.io/badge/version-0.39.82-blue)
+![version](https://img.shields.io/badge/version-0.39.84-blue)
 
-> 2026-12-17：**0.39.84 多服务器模型级放置 Step 2 实施中（已推送 `6488c2e..2608c52`，未部署）**：任务 8（IMG/VID 节点 adopt 与全局对象回源）及审查 fix round 1–4 已审查通过；Step 1（0.39.83，任务 1–7 及两轮安全回补）已审查通过并推送（`697d2f0..51e25a8`）。0.39.83/0.39.84 均待维护窗口部署，任务 9 起进行中。实测证据、提交与待办见 `docs/superpowers/plans/2026-12-17-multi-server-placement.md`。
+> 2026-12-17：**0.39.84 多服务器模型级放置 Step 1+2 已部署 50/70/71（部署提交 `44edba4`）**：包含 0.39.83（任务 1–7 及 7b/5b 安全回补，未单独部署）+ 0.39.84（任务 8 IMG/VID 节点 adopt 与全局对象回源、审查 fix round 1–4、推送后安全审查修复 `5da4d16`/`44edba4`）。任务 9 修复轮中（代码已推分支至 `f8bd93c`，未部署）。业务路由仍是原静态 `domain_targets`，任务 10 才切换；本次上线不代表 OCR/PA/Agent 已接入多机调度。实测证据、提交与待办见 `docs/superpowers/plans/2026-12-17-multi-server-placement.md`。
 >
 > 模型启用语义（0.39.83 起）：标准行 `enabled` > `model_enabled` > 旧行含 gpus/workers 才启用，否则未配置不自动启用（`CLAUDE.md` 旧描述已过时）。
 
 > 2026-12-16：0.39.82 独立单卡/多卡租约组已部署 50/70/71。同域允许多个不可变组：单卡逐组申请/释放，多卡仅同机整组原子申请/释放，不再自动扩容或部分退租；现有客户端缺省使用 `default` 组。详见 `docs/superpowers/specs/2026-12-16-independent-lease-groups-design.md`。
 >
-> 2026-12-17：**0.39.84 多服务器模型级放置：用户已确认设计，Step 1（任务 1–7 及安全回补）与 Step 2（任务 8 及 fix round 1–4）已审查通过并推送，待维护窗口部署**。目标为删除 `domain_targets` 现行机制与受管域固定节点/`DOMAIN_URL` 回退；同域多机按 `(server_id, domain, model)` 自动候选与动态分流，中心等待、预分配不可变租约组并由节点 adopt；OCR/PADDLEOCR 纳入中心命名空间 `/ocr/mineru/*`、`/paddleocr/*` 与统一对象/权限。0.39.82 不可变租约组规则继续有效。详见 `docs/superpowers/specs/2026-12-17-multi-server-placement-design.md`、外部契约 `docs/OCR-PADDLEOCR中心多机接入改造要求-2026-12-17.md` 与机器路由契约 `docs/contracts/ocr-paddleocr-routes.json`。生产 0.39.82 仍是旧静态路由/直连现状，0.39.83/0.39.84 未部署前不得宣称多机放置或 OCR/PA 中心入口已上线。
+> 2026-12-17：**0.39.84 多服务器模型级放置：Step 1（任务 1–7 及安全回补）与 Step 2（任务 8 及 fix round 1–4）已审查通过并部署 50/70/71（部署提交 `44edba4`）；任务 9 进行中（未部署）**。目标为删除 `domain_targets` 现行机制与受管域固定节点/`DOMAIN_URL` 回退；同域多机按 `(server_id, domain, model)` 自动候选与动态分流，中心等待、预分配不可变租约组并由节点 adopt；OCR/PADDLEOCR 纳入中心命名空间 `/ocr/mineru/*`、`/paddleocr/*` 与统一对象/权限。0.39.82 不可变租约组规则继续有效。详见 `docs/superpowers/specs/2026-12-17-multi-server-placement-design.md`、外部契约 `docs/OCR-PADDLEOCR中心多机接入改造要求-2026-12-17.md` 与机器路由契约 `docs/contracts/ocr-paddleocr-routes.json`。生产 0.39.84 业务路由仍是旧静态路由/直连现状，任务 10 切换前不得宣称多机放置或 OCR/PA 中心入口已上线。
 
 ## 访问入口（2026-12-11 起）
 

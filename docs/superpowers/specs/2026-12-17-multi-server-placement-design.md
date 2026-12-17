@@ -1,7 +1,7 @@
 # Aster 多服务器模型级放置设计
 
 日期：2026-12-17
-状态：**用户已确认，实施中；0.39.83/0.39.84 未部署；任务 1–8 及安全回补（7b、5b、任务 8 fix round 1–4）已审查通过并推送（至 `2608c52`），待维护窗口部署；任务 9 起进行中**。0.39.82 独立不可变租约组规则已部署 50/70/71 并继续保留。
+状态：**用户已确认，实施中；0.39.84 已部署 50/70/71（2026-12-17，部署提交 `44edba4`，含 0.39.83+0.39.84）；任务 1–8 已上线；任务 9 修复轮中（代码已推分支至 `f8bd93c`，未部署）**。0.39.82 独立不可变租约组规则继续保留。
 权威来源：用户最新决定 + `docs/GPU卡池多机调度方案-2026-12-14.md`；旧静态路由条款（`domain_targets`、固定节点、受管域 `DOMAIN_URL` 回退、中心无模型知识、OCR/PA 直连排除）被本设计取代。
 配套外部契约：[OCR/PADDLEOCR 中心多机接入改造要求](../../OCR-PADDLEOCR中心多机接入改造要求-2026-12-17.md)；机器路由契约：[ocr-paddleocr-routes.json](../../contracts/ocr-paddleocr-routes.json)
 
@@ -272,3 +272,13 @@ Aster 实现命名空间路由、候选、placement/adopt、对象索引和权�
 - 测试：`dad0898` 完整 pytest 10 failed / 1425 passed / 570 subtests；HEAD `2608c52` 10 failed / 1433 passed / 570 subtests，失败恰为既有基线（library_perf 2、tts_bff 2、tts_history 6）；宽聚焦 18 文件 720 passed / 555 subtests；矩阵校验 228 行通过（新增登记 6 条路由）。
 - 延期 Minor：`ensure_comfy` restart 未递增停服代次；adopt 持释放锁做探测/中心 HTTP；bind 探测窗口外部崩溃短暂 resident（`release_ref` 兜底）；service owner pid 未核启动时间；历史接口与部分悬空对象索引等（详见实施计划文末）。
 - 尚未部署：生产仍 0.39.82；Step 1（0.39.83）与 Step 2（0.39.84）均待维护窗口；闸门当前仅剩 `missing_heartbeat:srv-70:OCR`（70 MinerU 心跳未出现，对方部署中；保持 70 OCR/PADDLEOCR 启用）。
+
+## 15. 0.39.84 生产部署记录（2026-12-17）
+
+- 部署提交 `44edba4`（APP_VERSION 0.39.84，APP_BUILD 2026-12-17），包含整个 0.39.83（Step 1 任务 1–7 + 7b/5b 安全回补）与 0.39.84（任务 8 + 审查 fix round 1–4 + 推送后安全审查修复 `5da4d16`/`44edba4`）。0.39.83 未单独部署，随 0.39.84 直接上线；任务 9 代码（分支至 `f8bd93c`）未部署。
+- 维护窗口（用户 14:47 确认“现在部署 0.39.84”）：14:47 `deploy_idle_gate.py engage --no-ocr-block`（drain `srv-d314847b`、`srv-70`；不阻断 OCR 直连端口，避免影响对方在 70 的 OCR/PA 测试），verify 连续 3 次空闲。14:47–14:50 按 50→71→70 落位：50 `/opt/Aster` 6 个文件，71/70 `/opt/vLLM/imagehub` 8 个文件；逐机 sha256sum 与 `44edba4` 清单一致；备份后缀 `.bak-20261217-0.39.82-before-44edba4`；重启 imagehub-center / imagehub + tts-multi，本机版本 0.39.84。一并带上 70/71 的 `index.html`（原 0.39.80 版本）与 `qwen3_tts_proxy_worker.py`（原 12-13 版本，缺 0.39.70 网关回调信任边界改动）两处既有漂移。
+- 部署后只读核验：公开 `/api/version`=0.39.84、`/api/models`=200 且 7 个模型 enabled=true、ready=true；三机文件哈希复核一致；50 日志无 Traceback（70/71 各一条既有 `_node_bind_check` 的 `ss` 命令不存在警告，非本次引入）；70/71 OCR 5555 与 PADDLEOCR 5562 `/health`=200；71 config last_error 空 revision=11，70 last_error 空 revision=21。
+- 部署后 verify：因对方在 70 跑 OCR 测试（queue=2）报 `heartbeat_busy:srv-70:OCR`、随后 IMG 也忙，未自动 release；14:55:52 另一个操作方从 50 本机 PATCH `/api/servers/srv-d314847b` 与 `srv-70` 清除 drain（业务恢复）；主会话停止等待脚本、复核三机哈希一致，并执行 `deploy_idle_gate.py release` 关闭状态文件（幂等；drain 已 false，无 OCR iptables 规则）。
+- 最终态（只读）：闸门 reasons 仅剩 `server_not_drained:srv-d314847b`、`server_not_drained:srv-70`（正常非窗口态），active_forwards=0、active_leases=0、waiting=0、unresolved=0；71 与 70 全部域（含 OCR/PADDLEOCR）心跳 1.6–3.0s 新鲜、active/queue=0。
+- 未制造测试租约/测试业务数据；未改 70/71 的启用配置；未部署任务 9 代码。临时目录 `/tmp/aster-deploy-step1` 不入库，窗口状态目录 `/tmp/aster-win-03984.B03cLq` 已清理。
+- 边界：0.39.84 业务路由仍是 0.39.82 的静态路由（`domain_targets`），任务 10 才切换；本次上线不代表 OCR/PA/Agent 已接入多机调度。
