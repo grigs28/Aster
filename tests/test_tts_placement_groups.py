@@ -2291,6 +2291,26 @@ def test_7b_t1_bad_shape_duplicate_trigger_reuses_orphan_and_retries(
     assert retries[0] is retries[1] is orphan
 
 
+def test_7b_r1_orphan_never_created_when_lease_held_by_non_orphan(monkeypatch):
+    """(lid, ep) 已被非孤儿 entry 占用：不得新增任何存储（失败关闭的前提）。"""
+    _configure_model(monkeypatch, "qwen3-tts", [0], {"0": 1}, 1)
+    monkeypatch.setattr(imagehub, "TTS_WORKERS", [{"port": 5570, "gpu": 0}])
+    _install_via_adopt(monkeypatch, "qwen3-tts", [0], 1, "lease-occ", 1,
+                       "plc_occ")
+    with imagehub._TTS_LEASE_CV:
+        before = copy.deepcopy(imagehub._TTS_GROUPS["lease-occ"])
+        e = imagehub._TTS_GROUPS["lease-occ"]
+        meta = {"group_id": e["group_id"], "model": e["model"],
+                "gpus": list(e["gpus"]), "workers": int(e["workers"]),
+                "mem_budget_mb": int(e["mem_budget_mb"])}
+        got = imagehub._tts_group_new_orphan_locked(
+            meta, list(e["worker_specs"]), "lease-occ", 1, time.time() + 60)
+    assert got is None
+    assert _group_state_keys() == ({"lease-occ"}, set(), set())
+    with imagehub._TTS_LEASE_CV:
+        assert imagehub._TTS_GROUPS["lease-occ"] == before
+
+
 def test_7b_t2_release_new_epoch_orphan_leaves_old_epoch_entry_intact(
         monkeypatch):
     _configure_model(monkeypatch, "cosyvoice3", [0], {"0": 1}, 1)
