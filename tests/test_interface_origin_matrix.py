@@ -694,6 +694,15 @@ def test_cluster_object_and_adopt_rows_match_implementation():
     assert "DOMAIN_OWNED" in reg["owner"]
     assert rep["expected_origin"] == "object_server_id"
     assert "不依赖placement" in rep["storage"]
+    renew = row("bff", "POST", "/api/cluster/objects/register-legacy/renew")
+    revoke = row("bff", "POST", "/api/cluster/objects/register-legacy/revoke")
+    for r in (renew, revoke):
+        assert r["owner"].startswith(node_token_only)
+        assert r["p2a_status"] == "not_applicable"
+        assert r["entry"] == "center_local"
+    assert "token_hash" in renew["owner"]
+    assert "not_after" in renew["storage"]
+    assert "revoke" in revoke["path"]
     assert adopt["expected_origin"] == "local"
     assert "_placements" in adopt["storage"]
     assert "410" in adopt["on_target_switch"]

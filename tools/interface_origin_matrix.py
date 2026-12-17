@@ -641,6 +641,22 @@ def _cluster_object_row(method, path):
             "非IMG/VID fail-closed 503、原节点故障保留索引并计failed，禁止只删索引或换节点重试",
             "pending_origin",
         )
+    if path in ("/api/cluster/objects/register-legacy/renew",
+                "/api/cluster/objects/register-legacy/revoke"):
+        action = "续期" if path.endswith("/renew") else "终态清理"
+        return _base(
+            "bff", method, path, "CENTER", "center_local", "local",
+            "中心DB cluster_legacy_grants表（token_hash/server_id/domain/"
+            "owner/scope/expires_at/not_after，不存grant明文）；"
+            + ("仅允许在有效期内延长至有界not_after绝对上限，过期不可复活"
+               if path.endswith("/renew") else "按token_hash删除终态任务grant"),
+            "token_server_id",
+            NODE_TOKEN_ONLY + "且必须持有原grant token（token_hash匹配）；"
+            "严格校验server/domain/owner/scope，仅IMG/img_results",
+            "不适用：节点凭令牌+原grant token向中心" + action +
+            "，不按域目标转发；错节点/错owner/错域/过期fail-closed 403",
+            "not_applicable",
+        )
     if path == "/api/cluster/objects/register":
         return _base(
             "bff", method, path, "CENTER", "center_local", "local",

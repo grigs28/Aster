@@ -3474,8 +3474,18 @@ class FixRound4CenterTests(_CenterBase):
                 "local_path": "/api/tts/audio/async.wav",
                 "status": "done"}]})
         self.assertEqual(res[0]["local_id"], "async.wav")
-        # 超过 600s 宽限的 FINISHED 拒绝注册（终态 grant 在后台 finalizer 清理）
-        p["finished_at"] = time.time() - 10000
+        # TTS 异步任务（响应结束即 FINISHED 但组租约仍 active）：与 6h 任务保留
+        # 期一致的 FINISHED 宽限内，超过 600s 仍可注册异步 audio/history 对象
+        p["finished_at"] = time.time() - 3700
+        p["closed_at"] = p["finished_at"]
+        res_async = imagehub._cluster_objects_register_sync(
+            "srv-a", {"placement_id": pids[0], "objects": [{
+                "kind": "audio", "local_id": "async-600s.wav",
+                "local_path": "/api/tts/audio/async-600s.wav",
+                "status": "done"}]})
+        self.assertEqual(res_async[0]["local_id"], "async-600s.wav")
+        # 超过 TTS FINISHED 宽限（6h）拒绝注册（finish guard 已清理终态 grant）
+        p["finished_at"] = time.time() - 100000
         p["closed_at"] = p["finished_at"]
         with self.assertRaises(imagehub.HTTPException) as ei_late:
             imagehub._cluster_objects_register_sync(
@@ -3484,8 +3494,8 @@ class FixRound4CenterTests(_CenterBase):
                     "local_path": "/api/tts/audio/late.wav",
                     "status": "done"}]})
         self.assertEqual(ei_late.exception.status_code, 410)
-        # 已 adopt 的同步长请求：placement 被 sweep 置 EXPIRED 但仍在
-        # 有界宽限窗口内且 lease active/shape 匹配/grant 有效 -> grant 回落成功
+        # 已 adopt 的 placement：被 sweep 置 EXPIRED 但仍在有界宽限窗口内
+        # 且 lease active/shape 匹配/grant 有效 -> grant 回落成功
         p["state"] = "CENTER_PLACEMENT_EXPIRED"
         p["adopted"] = True
         p["closed_at"] = time.time()

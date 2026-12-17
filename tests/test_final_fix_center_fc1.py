@@ -244,6 +244,11 @@ def test_node_compare_registers_job_image_thumbnail(env, monkeypatch):
             return {"ok": True, "objects": objs}
         if path == "/api/cluster/objects/report":
             return {"ok": True, "objects": []}
+        if path == "/api/cluster/objects/register-legacy/renew":
+            return {"ok": True, "expires_at": time.time() + 1800,
+                    "not_after": time.time() + 86400}
+        if path == "/api/cluster/objects/register-legacy/revoke":
+            return {"ok": True, "revoked": True}
         raise AssertionError(path)
 
     monkeypatch.setattr(imagehub, "_center_lease_post", fake_center)
@@ -271,7 +276,9 @@ def test_node_compare_registers_job_image_thumbnail(env, monkeypatch):
     # 等后台 run_job 完成
     deadline = time.time() + 5
     while time.time() < deadline:
-        if any(p == "/api/cluster/objects/report" for p, _b in calls):
+        if (any(p == "/api/cluster/objects/report" for p, _b in calls)
+                and any(p == "/api/cluster/objects/register-legacy/revoke"
+                        for p, _b in calls)):
             break
         time.sleep(0.02)
     reg_bodies = [b for p, b in calls
@@ -289,6 +296,9 @@ def test_node_compare_registers_job_image_thumbnail(env, monkeypatch):
     assert ("image", "cmpnew.png") in kinds
     assert ("thumbnail", "cmpnew.png") in kinds
     assert any(p == "/api/cluster/objects/report" for p, _b in calls)
+    assert any(p == "/api/cluster/objects/register-legacy/revoke"
+               for p, _b in calls)
+    assert imagehub._legacy_job_grant_get(jid) == ""
     # 本地 jobs 表有记录，api_job 可查
     conn = imagehub.db()
     row = conn.execute("SELECT owner FROM jobs WHERE id=?", (jid,)).fetchone()
@@ -310,6 +320,11 @@ def test_node_design_async_registers_job_image_thumbnail(env, monkeypatch):
                  "url": "/x"} for o in body["objects"]]}
         if path == "/api/cluster/objects/report":
             return {"ok": True, "objects": []}
+        if path == "/api/cluster/objects/register-legacy/renew":
+            return {"ok": True, "expires_at": time.time() + 1800,
+                    "not_after": time.time() + 86400}
+        if path == "/api/cluster/objects/register-legacy/revoke":
+            return {"ok": True, "revoked": True}
         raise AssertionError(path)
 
     monkeypatch.setattr(imagehub, "_center_lease_post", fake_center)
@@ -351,6 +366,9 @@ def test_node_design_async_registers_job_image_thumbnail(env, monkeypatch):
     assert ("image", "async1.png") in kinds
     assert ("thumbnail", "async1.png") in kinds
     assert any(p == "/api/cluster/objects/report" for p, _b in calls)
+    assert any(p == "/api/cluster/objects/register-legacy/revoke"
+               for p, _b in calls)
+    assert imagehub._legacy_job_grant_get(jid) == ""
 
 
 def test_design_async_queue_full_leaves_no_job_or_object(env, monkeypatch):

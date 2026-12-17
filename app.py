@@ -13076,20 +13076,155 @@ def record_job(prompt, model_keys, results, status="done", project=None,
 
 
 _LEGACY_JOB_GRANTS = {}
+_LEGACY_JOB_GRANT_META = {}
 _LEGACY_JOB_GRANTS_LOCK = threading.Lock()
+_LEGACY_JOB_GRANTS_COND = threading.Condition(_LEGACY_JOB_GRANTS_LOCK)
+_LEGACY_JOB_GRANT_RENEW_THREAD = {"t": None}
 
 
-def _legacy_job_grant_set(job_id, grant):
-    tok = str(grant or "").strip()
-    if not job_id or not tok:
+def _legacy_grant_renew_start_locked():
+    t = _LEGACY_JOB_GRANT_RENEW_THREAD.get("t")
+    if t is not None and t.is_alive():
         return
-    with _LEGACY_JOB_GRANTS_LOCK:
-        _LEGACY_JOB_GRANTS[str(job_id)] = tok
+    t = threading.Thread(target=_legacy_grant_renew_loop, daemon=True,
+                         name="legacy-grant-renew")
+    _LEGACY_JOB_GRANT_RENEW_THREAD["t"] = t
+    t.start()
+
+
+def _legacy_job_grant_set(job_id, grant, owner=None):
+    tok = str(grant or "").strip()
+    jid = str(job_id or "")
+    if not jid or not tok:
+        return
+    with _LEGACY_JOB_GRANTS_COND:
+        _LEGACY_JOB_GRANTS[jid] = tok
+        _LEGACY_JOB_GRANT_META[jid] = {
+            "owner": str(owner or "").strip() or None, "renew": True}
+        _LEGACY_JOB_GRANTS_COND.notify_all()
+        if APP_ROLE == "node":
+            _legacy_grant_renew_start_locked()
 
 
 def _legacy_job_grant_pop(job_id):
-    with _LEGACY_JOB_GRANTS_LOCK:
-        return _LEGACY_JOB_GRANTS.pop(str(job_id or ""), "")
+    jid = str(job_id or "")
+    with _LEGACY_JOB_GRANTS_COND:
+        tok = _LEGACY_JOB_GRANTS.pop(jid, "")
+        _LEGACY_JOB_GRANT_META.pop(jid, None)
+        _LEGACY_JOB_GRANTS_COND.notify_all()
+        return tok
+
+
+def _legacy_job_grant_get(job_id):
+    with _LEGACY_JOB_GRANTS_COND:
+        return _LEGACY_JOB_GRANTS.get(str(job_id or ""), "")
+
+
+def _legacy_grants_node_startup():
+    """节点启动恢复口径：内存中的 compare/design async 任务已随进程结束
+    （`_ensure_schema` 把 jobs 中 running/queued 标为 interrupted），且节点不
+    持久化 grant 明文，仅保留中心哈希；因此不恢复/续期旧 grant。清理进程内
+    登记并唤醒续期线程退出，旧 grant 由中心 TTL/绝对 not_after 自然过期。"""
+    with _LEGACY_JOB_GRANTS_COND:
+        _LEGACY_JOB_GRANTS.clear()
+        _LEGACY_JOB_GRANT_META.clear()
+        _LEGACY_JOB_GRANTS_COND.notify_all()
+
+
+def _node_legacy_grant_renew(grant, owner=None):
+    """节点向中心续期 legacy 结果注册 grant；返回 (ok, reason)。"""
+    tok = str(grant or "").strip()
+    if APP_ROLE != "node" or not tok:
+        return False, "skip"
+    body = {"grant": tok, "domain": "IMG", "scope": "img_results"}
+    if owner:
+        body["owner"] = str(owner)
+    try:
+        d = _center_lease_post(
+            "/api/cluster/objects/register-legacy/renew", body, timeout=15)
+        return (isinstance(d, dict) and d.get("ok") is True), "ok"
+    except urllib.error.HTTPError as e:
+        if 400 <= e.code < 500:
+            logger.warning(
+                f"节点 legacy 结果注册授权续期被拒绝（HTTP {e.code}）")
+            return False, "auth"
+        logger.warning(
+            f"节点 legacy 结果注册授权续期失败: HTTP {e.code}")
+        return False, "net"
+    except Exception as e:
+        logger.warning(
+            f"节点 legacy 结果注册授权续期失败: {str(e)[:160]}")
+        return False, "net"
+
+
+def _node_legacy_grant_revoke(grant, owner=None):
+    """节点任务终态后主动清理中心 legacy 结果注册 grant（尽力而为）。"""
+    tok = str(grant or "").strip()
+    if APP_ROLE != "node" or not tok:
+        return False
+    body = {"grant": tok, "domain": "IMG", "scope": "img_results"}
+    if owner:
+        body["owner"] = str(owner)
+    try:
+        d = _center_lease_post(
+            "/api/cluster/objects/register-legacy/revoke", body, timeout=15)
+        return isinstance(d, dict) and d.get("ok") is True
+    except urllib.error.HTTPError as e:
+        if 400 <= e.code < 500:
+            logger.debug(
+                f"节点 legacy 结果注册授权清理返回 HTTP {e.code}")
+        else:
+            logger.warning(
+                f"节点 legacy 结果注册授权清理失败: HTTP {e.code}")
+        return False
+    except Exception as e:
+        logger.warning(
+            f"节点 legacy 结果注册授权清理失败: {str(e)[:160]}")
+        return False
+
+
+def _legacy_grant_renew_once():
+    """续期当前所有活跃/排队 legacy 任务 grant；返回本次尝试数量。"""
+    with _LEGACY_JOB_GRANTS_COND:
+        jobs = []
+        for jid, tok in list(_LEGACY_JOB_GRANTS.items()):
+            meta = _LEGACY_JOB_GRANT_META.get(jid) or {}
+            if not meta.get("renew", True):
+                continue
+            jobs.append((jid, tok, meta.get("owner")))
+    for jid, tok, owner in jobs:
+        with _LEGACY_JOB_GRANTS_COND:
+            if _LEGACY_JOB_GRANTS.get(jid) != tok:
+                continue
+        ok, reason = _node_legacy_grant_renew(tok, owner=owner)
+        if not ok and reason == "auth":
+            with _LEGACY_JOB_GRANTS_COND:
+                if _LEGACY_JOB_GRANTS.get(jid) == tok:
+                    meta = _LEGACY_JOB_GRANT_META.get(jid)
+                    if isinstance(meta, dict):
+                        meta["renew"] = False
+    return len(jobs)
+
+
+def _legacy_grant_renew_loop():
+    while True:
+        with _LEGACY_JOB_GRANTS_COND:
+            if not _LEGACY_JOB_GRANTS:
+                if (_LEGACY_JOB_GRANT_RENEW_THREAD.get("t")
+                        is threading.current_thread()):
+                    _LEGACY_JOB_GRANT_RENEW_THREAD["t"] = None
+                return
+            wait_s = float(globals().get(
+                "_CLUSTER_LEGACY_GRANT_RENEW_INTERVAL_S", 300.0))
+            if not math.isfinite(wait_s) or wait_s <= 0:
+                wait_s = 300.0
+            _LEGACY_JOB_GRANTS_COND.wait(timeout=wait_s)
+            if not _LEGACY_JOB_GRANTS:
+                continue
+        try:
+            _legacy_grant_renew_once()
+        except Exception:
+            logger.warning("legacy 结果注册授权续期循环失败", exc_info=True)
 
 
 def _img_legacy_register_job_results(job_id, owner, results,
@@ -13113,9 +13248,13 @@ def _img_legacy_register_job_results(job_id, owner, results,
                         "local_path": f"/thumb/{name}", "status": "done"})
     reg = {}
     if objects:
-        by_key = _node_objects_register_legacy("IMG", owner, objects,
-                                               grant=grant)
-        reg = {kind: item for (kind, _lid), item in by_key.items()}
+        # 结果对象注册失败（如 grant 过期/不可达）不得阻止 job 终态上报
+        try:
+            by_key = _node_objects_register_legacy("IMG", owner, objects,
+                                                   grant=grant)
+            reg = {kind: item for (kind, _lid), item in by_key.items()}
+        except Exception:
+            logger.warning("对比结果对象注册失败", exc_info=True)
     with _lock:
         oid = (_jobs.get(job_id) or {}).get("object_id")
     if isinstance(oid, str) and oid:
@@ -13160,18 +13299,26 @@ def run_job(job_id, prompt, model_keys, width, height, seed, backend=None):
         t.start()
     for t in threads:
         t.join()
-    with _lock:
-        _jobs[job_id]["status"] = "done"
-    _upsert_job_result(job_id, prompt, model_keys, created, list(results), "done",
-                       owner=job_owner)
-    _prewarm_thumbs(results)
-    # FC1：compare 结果对象注册（无 placement legacy 路径 / 中心可查询回源）
+    grant = ""
     try:
-        grant = _legacy_job_grant_pop(job_id)
-        _img_legacy_register_job_results(job_id, job_owner, results,
-                                         status="done", grant=grant)
+        with _lock:
+            _jobs[job_id]["status"] = "done"
+        _upsert_job_result(job_id, prompt, model_keys, created, list(results),
+                           "done", owner=job_owner)
+        _prewarm_thumbs(results)
     except Exception:
-        logger.warning("对比结果对象注册失败", exc_info=True)
+        logger.warning("对比任务收尾失败", exc_info=True)
+    finally:
+        # FC1：compare 结果对象注册（无 placement legacy 路径 / 中心可查询回源）
+        grant = _legacy_job_grant_pop(job_id)
+        try:
+            _img_legacy_register_job_results(job_id, job_owner, results,
+                                             status="done", grant=grant)
+        except Exception:
+            logger.warning("对比结果对象注册失败", exc_info=True)
+        finally:
+            if grant:
+                _node_legacy_grant_revoke(grant, owner=job_owner)
 
 
 
@@ -14706,7 +14853,7 @@ def api_compare(req: CompareReq, request: Request):
                          "skipped": skipped, "owner": owner_id or None}
     legacy_grant = _tts_header_str(request, "x-aster-legacy-grant")
     if legacy_grant:
-        _legacy_job_grant_set(job_id, legacy_grant)
+        _legacy_job_grant_set(job_id, legacy_grant, owner=owner_id)
     if owner_id or legacy_grant:
         try:
             reg = _node_objects_register_legacy("IMG", owner_id, [{
@@ -14719,16 +14866,27 @@ def api_compare(req: CompareReq, request: Request):
                     if job_id in _jobs:
                         _jobs[job_id]["object_id"] = job_obj["object_id"]
         except HTTPException:
-            _legacy_job_grant_pop(job_id)
+            tok = _legacy_job_grant_pop(job_id)
+            if tok:
+                _node_legacy_grant_revoke(tok, owner=owner_id)
             with _lock:
                 _jobs.pop(job_id, None)
             raise
         except Exception:
             logger.warning("对比 job 对象注册失败", exc_info=True)
     seed = req.seed if req.seed is not None else 42
-    threading.Thread(target=run_job, daemon=True,
-                     args=(job_id, req.prompt, keys, req.width, req.height, seed,
-                           _req_backend(getattr(req, "backend", None)))).start()
+    try:
+        threading.Thread(target=run_job, daemon=True,
+                         args=(job_id, req.prompt, keys, req.width, req.height,
+                               seed,
+                               _req_backend(getattr(req, "backend", None)))).start()
+    except BaseException:
+        tok = _legacy_job_grant_pop(job_id)
+        if tok:
+            _node_legacy_grant_revoke(tok, owner=owner_id)
+        with _lock:
+            _jobs.pop(job_id, None)
+        raise
     return {"job_id": job_id}
 
 
@@ -18014,6 +18172,17 @@ def api_cluster_lease_renew(req: dict, request: Request):
         updated["expires_at"] = (time.time() + ttl) if ttl else 0.0
         _cluster_write_lease(updated)
         l["expires_at"] = updated["expires_at"]
+    try:
+        mgr = _placement_manager_instance
+        if mgr is not None:
+            mgr.renew_lease_placements(lid, int(epoch),
+                                       updated["expires_at"])
+    except Exception:
+        logger.warning("租约续期延长 placement 有效期失败", exc_info=True)
+    _cluster_object_grant_extend(
+        lid, int(epoch),
+        manager=(_placement_manager_instance
+                 if "_placement_manager_instance" in globals() else None))
     return {"ok": True, "expires_at": l["expires_at"]}
 
 
@@ -18661,6 +18830,9 @@ def _cluster_objects_call(fn, *, write=False):
 
 
 _CLUSTER_OBJECT_REGISTER_GRACE_S = 600.0
+# TTS 异步 synth/design/clone 任务 HTTP 响应结束即 FINISHED，但节点仍持有组租约
+# 并在后台注册 audio/history 对象；保持与 _tts_prune_jobs 最长 6h 一致的有限宽限。
+_CLUSTER_TTS_ASYNC_OBJECT_GRACE_S = 6 * 3600.0
 
 
 _CLUSTER_OBJECT_GRANT_DDL = """CREATE TABLE IF NOT EXISTS cluster_object_grants(
@@ -18687,12 +18859,32 @@ except (TypeError, ValueError):
 _CLUSTER_LEGACY_GRANT_DDL = """CREATE TABLE IF NOT EXISTS cluster_legacy_grants(
     token_hash TEXT PRIMARY KEY, server_id TEXT NOT NULL,
     domain TEXT NOT NULL, owner TEXT NOT NULL, scope TEXT NOT NULL,
-    expires_at DOUBLE PRECISION NOT NULL)"""
+    expires_at DOUBLE PRECISION NOT NULL,
+    not_after DOUBLE PRECISION)"""
 try:
     _CLUSTER_LEGACY_GRANT_TTL_S = max(60.0, min(14400.0, float(
         os.environ.get("IMAGEHUB_LEGACY_GRANT_TTL_S", "1800"))))
 except (TypeError, ValueError):
     _CLUSTER_LEGACY_GRANT_TTL_S = 1800.0
+try:
+    _CLUSTER_LEGACY_GRANT_MAX_LIFETIME_S = max(
+        _CLUSTER_LEGACY_GRANT_TTL_S,
+        min(604800.0, float(os.environ.get(
+            "IMAGEHUB_LEGACY_GRANT_MAX_LIFETIME_S", "86400"))))
+except (TypeError, ValueError):
+    _CLUSTER_LEGACY_GRANT_MAX_LIFETIME_S = max(
+        _CLUSTER_LEGACY_GRANT_TTL_S, 86400.0)
+try:
+    _legacy_renew_cfg = float(os.environ.get(
+        "IMAGEHUB_LEGACY_GRANT_RENEW_INTERVAL_S", "300"))
+except (TypeError, ValueError):
+    _legacy_renew_cfg = 300.0
+if (not math.isfinite(_legacy_renew_cfg) or _legacy_renew_cfg <= 0):
+    _legacy_renew_cfg = 300.0
+# 节点续期间隔必须严格小于中心 TTL/3（默认 300s < 1800/3）
+_CLUSTER_LEGACY_GRANT_RENEW_INTERVAL_S = max(
+    5.0, min(_legacy_renew_cfg,
+             max(5.0, _CLUSTER_LEGACY_GRANT_TTL_S / 3.0 - 1.0)))
 _CLUSTER_LEGACY_GRANT_SCHEMA_KEYS = set()
 
 
@@ -18706,6 +18898,18 @@ def _cluster_legacy_grant_ensure(conn):
     if ck in _CLUSTER_LEGACY_GRANT_SCHEMA_KEYS:
         return
     conn.execute(_CLUSTER_LEGACY_GRANT_DDL)
+    try:
+        if _pg_enabled():
+            conn.execute("ALTER TABLE cluster_legacy_grants ADD COLUMN IF "
+                         "NOT EXISTS not_after DOUBLE PRECISION")
+        else:
+            cols = {r[1] for r in conn.execute(
+                "PRAGMA table_info(cluster_legacy_grants)").fetchall()}
+            if "not_after" not in cols:
+                conn.execute("ALTER TABLE cluster_legacy_grants ADD COLUMN "
+                             "not_after DOUBLE PRECISION")
+    except Exception:
+        pass
     try:
         conn.execute("CREATE INDEX IF NOT EXISTS "
                      "idx_cluster_legacy_grants_expires "
@@ -18733,16 +18937,19 @@ def _cluster_legacy_grant_issue(server_id, domain, owner,
         token = secrets.token_urlsafe(32)
         th = _cluster_legacy_grant_token_hash(token)
         now = time.time()
-        exp = now + _CLUSTER_LEGACY_GRANT_TTL_S
+        not_after = now + _CLUSTER_LEGACY_GRANT_MAX_LIFETIME_S
+        exp = min(now + _CLUSTER_LEGACY_GRANT_TTL_S, not_after)
         conn = db()
         try:
             _cluster_legacy_grant_ensure(conn)
-            conn.execute("DELETE FROM cluster_legacy_grants WHERE expires_at<=?",
-                         (now,))
+            conn.execute(
+                "DELETE FROM cluster_legacy_grants WHERE expires_at<=? "
+                "OR (not_after IS NOT NULL AND not_after<=?)", (now, now))
             conn.execute(
                 "INSERT INTO cluster_legacy_grants(token_hash,server_id,"
-                "domain,owner,scope,expires_at) VALUES(?,?,?,?,?,?)",
-                (th, sid, dom, own, str(scope), exp))
+                "domain,owner,scope,expires_at,not_after) "
+                "VALUES(?,?,?,?,?,?,?)",
+                (th, sid, dom, own, str(scope), exp, not_after))
             conn.commit()
         finally:
             conn.close()
@@ -18764,12 +18971,19 @@ def _cluster_legacy_grant_get(token, server_id):
         try:
             _cluster_legacy_grant_ensure(conn)
             row = conn.execute(
-                "SELECT server_id,domain,owner,scope,expires_at "
+                "SELECT server_id,domain,owner,scope,expires_at,not_after "
                 "FROM cluster_legacy_grants WHERE token_hash=?",
                 (th,)).fetchone()
             if row is None:
                 return None
-            if (float(row[4] or 0.0) <= now):
+            try:
+                exp_v = float(row[4] or 0.0)
+                na_v = (float(row[5])
+                        if len(row) > 5 and row[5] is not None else exp_v)
+            except (TypeError, ValueError):
+                exp_v, na_v = 0.0, 0.0
+            if (not math.isfinite(exp_v) or exp_v <= now
+                    or not math.isfinite(na_v) or na_v <= now):
                 conn.execute(
                     "DELETE FROM cluster_legacy_grants WHERE token_hash=?",
                     (th,))
@@ -18785,9 +18999,193 @@ def _cluster_legacy_grant_get(token, server_id):
             return None
         return {"server_id": sid, "domain": "IMG",
                 "owner": str(row[2] or ""),
-                "scope": "img_results"}
+                "scope": "img_results",
+                "expires_at": exp_v, "not_after": na_v}
     except Exception:
         return None
+
+
+def _cluster_legacy_grant_check_fields(token, server_id, *, domain=None,
+                                       owner=None, scope=None):
+    """校验续期/撤销请求的 grant token 及可选域/owner/scope。"""
+    tok = str(token or "")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{20,128}", tok):
+        return None
+    try:
+        sid = cluster_objects.validate_server_id(server_id)
+    except Exception:
+        return None
+    if domain is not None:
+        if not isinstance(domain, str) or domain.strip().upper() != "IMG":
+            return None
+    if scope is not None:
+        if not isinstance(scope, str) or scope.strip() != "img_results":
+            return None
+    own_v = None
+    if owner is not None:
+        if not isinstance(owner, str):
+            return None
+        try:
+            own_v = cluster_objects.validate_owner(owner.strip())
+        except Exception:
+            return None
+    return tok, sid, _cluster_legacy_grant_token_hash(tok), own_v
+
+
+def _cluster_legacy_grant_renew(token, server_id, *, domain=None,
+                                owner=None, scope=None):
+    """仅节点令牌+原 token 持有者可续期；校验 server/domain/owner/scope/
+    token_hash；只能延长到 not_after 绝对上限，过期或超上限不可复活。"""
+    try:
+        chk = _cluster_legacy_grant_check_fields(
+            token, server_id, domain=domain, owner=owner, scope=scope)
+        if chk is None:
+            return None
+        _tok, sid, th, own_v = chk
+        now = time.time()
+        conn = db()
+        try:
+            _cluster_legacy_grant_ensure(conn)
+            row = conn.execute(
+                "SELECT server_id,domain,owner,scope,expires_at,not_after "
+                "FROM cluster_legacy_grants WHERE token_hash=?",
+                (th,)).fetchone()
+            if row is None:
+                return None
+            if (str(row[0] or "") != sid
+                    or str(row[1] or "").upper() != "IMG"
+                    or str(row[3] or "") != "img_results"):
+                return None
+            stored_owner = str(row[2] or "")
+            if not stored_owner:
+                return None
+            if own_v is not None and own_v != stored_owner:
+                return None
+            try:
+                exp = float(row[4] or 0.0)
+                na = (float(row[5])
+                      if len(row) > 5 and row[5] is not None else exp)
+            except (TypeError, ValueError):
+                exp, na = 0.0, 0.0
+            if (not math.isfinite(exp) or exp <= now
+                    or not math.isfinite(na) or na <= now):
+                # 过期/越过绝对上限：清理且不可复活
+                conn.execute(
+                    "DELETE FROM cluster_legacy_grants WHERE token_hash=?",
+                    (th,))
+                conn.commit()
+                return None
+            new_exp = min(now + _CLUSTER_LEGACY_GRANT_TTL_S, na)
+            if not math.isfinite(new_exp) or new_exp <= exp:
+                new_exp = exp
+            else:
+                cur = conn.execute(
+                    "UPDATE cluster_legacy_grants SET expires_at=? "
+                    "WHERE token_hash=? AND expires_at=? AND expires_at>? "
+                    "AND (not_after IS NULL OR not_after>?)",
+                    (new_exp, th, exp, now, now))
+                if cur.rowcount == 0:
+                    conn.rollback()
+                    return None
+                exp = new_exp
+            conn.commit()
+            return {"server_id": sid, "domain": "IMG",
+                    "owner": stored_owner, "scope": "img_results",
+                    "expires_at": exp, "not_after": na}
+        finally:
+            conn.close()
+    except Exception:
+        return None
+
+
+def _cluster_legacy_grant_revoke(token, server_id, *, domain=None,
+                                 owner=None, scope=None):
+    """节点令牌+原 token 清理 grant（终态撤销；过期行也允许清理）。"""
+    try:
+        chk = _cluster_legacy_grant_check_fields(
+            token, server_id, domain=domain, owner=owner, scope=scope)
+        if chk is None:
+            return None
+        _tok, sid, th, own_v = chk
+        conn = db()
+        try:
+            _cluster_legacy_grant_ensure(conn)
+            row = conn.execute(
+                "SELECT server_id,domain,owner,scope "
+                "FROM cluster_legacy_grants WHERE token_hash=?",
+                (th,)).fetchone()
+            if row is None:
+                return None
+            stored_owner = str(row[2] or "")
+            if (str(row[0] or "") != sid
+                    or str(row[1] or "").upper() != "IMG"
+                    or str(row[3] or "") != "img_results"
+                    or not stored_owner):
+                return None
+            if own_v is not None and own_v != stored_owner:
+                return None
+            conn.execute(
+                "DELETE FROM cluster_legacy_grants WHERE token_hash=?", (th,))
+            conn.commit()
+            return True
+        finally:
+            conn.close()
+    except Exception:
+        return None
+
+
+def _cluster_legacy_grant_validate_sync_body(payload):
+    if not isinstance(payload, dict):
+        raise HTTPException(400, "请求体必须是 JSON 对象")
+    extra = set(payload) - {"grant", "domain", "owner", "scope"}
+    if extra:
+        raise HTTPException(400, "请求体包含不支持的字段")
+    token = payload.get("grant")
+    if not isinstance(token, str) or not token.strip():
+        raise HTTPException(401, "缺少结果注册授权")
+    dom = payload.get("domain")
+    if dom is not None:
+        if not isinstance(dom, str):
+            raise HTTPException(400, "domain 非法")
+        if dom.strip().upper() != "IMG":
+            raise HTTPException(403, "结果注册授权域不匹配")
+        dom = "IMG"
+    owner = payload.get("owner")
+    if owner is not None:
+        if not isinstance(owner, str) or not owner.strip():
+            raise HTTPException(400, "owner 非法")
+        owner = owner.strip()
+        try:
+            cluster_objects.validate_owner(owner)
+        except cluster_objects.ObjectValidationError as exc:
+            raise HTTPException(400, str(exc)) from exc
+    scope = payload.get("scope")
+    if scope is not None:
+        if not isinstance(scope, str):
+            raise HTTPException(400, "scope 非法")
+        scope = scope.strip()
+        if scope != "img_results":
+            raise HTTPException(403, "结果注册授权 scope 不匹配")
+    return token.strip(), dom, owner, scope
+
+
+def _cluster_legacy_grant_renew_sync(server_id, payload):
+    token, dom, owner, scope = _cluster_legacy_grant_validate_sync_body(payload)
+    res = _cluster_legacy_grant_renew(
+        token, server_id, domain=dom, owner=owner, scope=scope)
+    if res is None:
+        raise HTTPException(403, "结果注册授权无效或已过期")
+    return {"ok": True, "expires_at": res["expires_at"],
+            "not_after": res["not_after"]}
+
+
+def _cluster_legacy_grant_revoke_sync(server_id, payload):
+    token, dom, owner, scope = _cluster_legacy_grant_validate_sync_body(payload)
+    res = _cluster_legacy_grant_revoke(
+        token, server_id, domain=dom, owner=owner, scope=scope)
+    if res is None:
+        raise HTTPException(403, "结果注册授权无效")
+    return {"ok": True, "revoked": True}
 
 
 _CLUSTER_OBJECT_GRANT_SCHEMA_KEYS = set()
@@ -19184,16 +19582,28 @@ def _cluster_object_resolve_placement(placement_id, server_id):
     """placement 运行时 resolver：仅已确认 DOMAIN_OWNED/已 adopt FINISHED
     的 placement 可注册对象；管理器记录淘汰后以持久化 grant 按同节点解析
     （长时异步结果，不保存租约凭据）。"""
+    mgr = _get_placement_manager()
+    grace_s = float(_CLUSTER_OBJECT_REGISTER_GRACE_S)
     try:
-        res = _get_placement_manager().resolve_placement(
-            placement_id, server_id,
-            allow_finished_grace_s=_CLUSTER_OBJECT_REGISTER_GRACE_S)
+        # TTS 异步任务响应结束即 FINISHED，但节点组租约仍 active；与 6h 任务保留
+        # 期一致的 FINISHED 宽限（manager 仍严格校验 lease active/形状/epoch）。
+        with mgr._lock:
+            _raw0 = mgr._placements.get(str(placement_id or ""))
+            _dom0 = (str(_raw0.get("domain") or "").upper()
+                     if isinstance(_raw0, dict) else "")
+        if _dom0 == "TTS":
+            grace_s = max(grace_s, float(_CLUSTER_TTS_ASYNC_OBJECT_GRACE_S))
+    except Exception:
+        pass
+    try:
+        res = mgr.resolve_placement(
+            placement_id, server_id, allow_finished_grace_s=grace_s)
     except placement_runtime.PlacementError as exc:
         raise HTTPException(exc.status_code, exc.detail)
     if isinstance(res, dict):
         return res
     try:
-        mgr_ps = _get_placement_manager()
+        mgr_ps = mgr
         # 调用方对象注册 guard 已持 manager._lock + _cluster_cv；不经
         # get_placement()（其同步 flush tombstone 会与 sweep 形成锁反转）
         with mgr_ps._lock:
@@ -19210,7 +19620,7 @@ def _cluster_object_resolve_placement(placement_id, server_id):
         st = p_state.get("state")
         adopted = p_state.get("adopted") is True
         now_r = time.time()
-        grace = float(_CLUSTER_OBJECT_REGISTER_GRACE_S)
+        grace = grace_s
         if st == placement_runtime.STATE_DOMAIN_OWNED:
             pass
         elif st == placement_runtime.STATE_CENTER_FINISHED:
@@ -19422,6 +19832,24 @@ async def api_cluster_objects_register_legacy(request: Request):
     objects = await run_in_threadpool(
         _cluster_objects_register_legacy_sync, sid, payload)
     return {"ok": True, "objects": objects}
+
+
+@app.post("/api/cluster/objects/register-legacy/renew")
+async def api_cluster_objects_register_legacy_renew(request: Request):
+    """节点令牌+原 grant token 续期 legacy 结果注册授权（有界、不可复活过期）。"""
+    sid = _node_lease_auth(request)
+    payload = await _cluster_object_read_json(request)
+    return await run_in_threadpool(
+        _cluster_legacy_grant_renew_sync, sid, payload)
+
+
+@app.post("/api/cluster/objects/register-legacy/revoke")
+async def api_cluster_objects_register_legacy_revoke(request: Request):
+    """节点令牌+原 grant token 在任务终态后清理 legacy 结果注册授权。"""
+    sid = _node_lease_auth(request)
+    payload = await _cluster_object_read_json(request)
+    return await run_in_threadpool(
+        _cluster_legacy_grant_revoke_sync, sid, payload)
 
 
 @app.post("/api/cluster/objects/report")
@@ -22268,6 +22696,9 @@ def _dq_worker():
                 return
             item = _dq["queue"].pop(0)
         jid, payload, callback = item
+        owner = payload.get("_owner")
+        joid = payload.get("_object_id")
+        grant = payload.get("_legacy_grant")
         logger.info(f"异步任务开始 {jid}")
         try:
             w, h = _parse_size(payload.get("size", "1024x1024"))
@@ -22287,9 +22718,6 @@ def _dq_worker():
             conn.close()
             logger.info(f"异步任务完成 {jid} -> {image}")
             _prewarm_thumbs([{"status": "ok", "image": image}])
-            owner = payload.get("_owner")
-            joid = payload.get("_object_id")
-            grant = payload.get("_legacy_grant")
             try:
                 if (owner or grant) and image:
                     _node_objects_register_legacy("IMG", owner, [
@@ -22298,12 +22726,16 @@ def _dq_worker():
                         {"kind": "thumbnail", "local_id": str(image),
                          "local_path": f"/thumb/{image}", "status": "done"},
                     ], grant=grant)
-                if isinstance(joid, str) and joid:
+            except Exception:
+                logger.warning("异步设计结果对象注册失败", exc_info=True)
+            if isinstance(joid, str) and joid:
+                try:
                     _node_objects_report([{
                         "object_id": joid, "status": "done",
                         "local_path": f"/api/jobs/{jid}"}])
-            except Exception:
-                logger.warning("异步设计结果对象注册/上报失败", exc_info=True)
+                except Exception:
+                    logger.warning("异步设计 job 对象状态上报失败",
+                                   exc_info=True)
             if callback:
                 try:
                     http_post(callback, {"job_id": jid, "status": "done",
@@ -22319,7 +22751,6 @@ def _dq_worker():
                                        "error": str(e)[:300]}]), jid))
             conn.commit()
             conn.close()
-            joid = payload.get("_object_id")
             if isinstance(joid, str) and joid:
                 try:
                     _node_objects_report([{
@@ -22327,6 +22758,10 @@ def _dq_worker():
                         "local_path": f"/api/jobs/{jid}"}])
                 except Exception:
                     pass
+        finally:
+            if grant:
+                _legacy_job_grant_pop(jid)
+                _node_legacy_grant_revoke(grant, owner=owner)
 
 
 class AsyncReq(DesignRenderReq):
@@ -22404,8 +22839,19 @@ def api_design_async(req: AsyncReq, request: Request):
         if not enqueued:
             with _dq["lock"]:
                 _dq["reserved"] = max(0, int(_dq.get("reserved") or 0) - 1)
+    if legacy_grant:
+        _legacy_job_grant_set(jid, legacy_grant, owner=owner)
     if start:
-        threading.Thread(target=_dq_worker, daemon=True).start()
+        try:
+            threading.Thread(target=_dq_worker, daemon=True).start()
+        except BaseException:
+            tok = _legacy_job_grant_pop(jid)
+            if tok:
+                _node_legacy_grant_revoke(tok, owner=owner)
+            with _dq["lock"]:
+                _dq["queue"] = [it for it in _dq["queue"] if it[0] != jid]
+                _dq["running"] = False
+            raise
     return {"ok": True, "job_id": jid, "status": "queued",
             "queue_len": len(_dq["queue"])}
 
@@ -22696,6 +23142,8 @@ def _node_bind_check():
 @app.on_event("startup")
 def _on_startup_schema():
     _ensure_schema()
+    if APP_ROLE == "node":
+        _legacy_grants_node_startup()
     _health_refresh_once()
     threading.Thread(target=_health_loop, daemon=True,
                      name="svc-health").start()

@@ -77,6 +77,10 @@ ADOPT_REQUIRED_KEYS = (
 )
 _MAX_TERMINAL_PLACEMENTS = 4096
 _TERMINAL_RETENTION_S = 3600.0
+# TTS 异步任务（synth/design/clone）响应结束即 FINISHED，但节点仍持有组租约并
+# 在最长 6h 内注册结果对象；仅保留该域 FINISHED 记录至同一上限（仍受
+# _MAX_TERMINAL_PLACEMENTS 与 lease active 校验约束）。
+_TTS_FINISHED_RETENTION_S = 6 * 3600.0
 
 
 class PlacementError(Exception):
@@ -2008,6 +2012,7 @@ class PlacementManager:
                     claims.append(claim)
         retention = max(_TERMINAL_RETENTION_S,
                         float(self._placement_ttl_s) * 2.0)
+        tts_retention = max(retention, _TTS_FINISHED_RETENTION_S)
         terminal = []
         for pid, p in list(self._placements.items()):
             if p["state"] not in TERMINAL_STATES:
@@ -2031,7 +2036,11 @@ class PlacementManager:
                     continue
             ts = (p.get("closed_at") or p.get("finished_at")
                   or p.get("expires_at") or p.get("created_at") or 0.0)
-            if cutoff - float(ts or 0.0) > retention:
+            ret = retention
+            if (p.get("domain") == "TTS"
+                    and p.get("state") == STATE_CENTER_FINISHED):
+                ret = tts_retention
+            if cutoff - float(ts or 0.0) > ret:
                 self._queue_tombstone_locked(p, force=True)
                 self._placements.pop(pid, None)
                 self._unlink_placement_index_locked(pid, p)
