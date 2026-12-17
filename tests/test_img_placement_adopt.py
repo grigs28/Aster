@@ -6344,3 +6344,22 @@ def test_docker_container_identity_supports_docker28_networks(monkeypatch):
     assert ident["ip"] == "172.18.0.5"
     assert ident["ips"] == ["172.18.0.5"]
     assert ident["container_port"] == 8765
+
+
+def test_svc_alive_rejects_foreign_port_listener(monkeypatch):
+    """基础键直连服务 HTTP 200 但端口由其它进程监听（如 laya-serve 占 5560）不算存活。"""
+    class R:
+        status = 200
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def read(self): return b"{}"
+    monkeypatch.setattr(imagehub.urllib.request, "urlopen",
+                        lambda *a, **k: R())
+    monkeypatch.setattr(imagehub, "_img_service_port_listening",
+                        lambda k: False if k == "edit" else True)
+    assert imagehub.svc_alive("edit") is False
+    assert imagehub.svc_alive("zimage") is True
+    # 端口探针未知(None)保持兼容（不因基础设施缺失误杀）
+    monkeypatch.setattr(imagehub, "_img_service_port_listening",
+                        lambda k: None)
+    assert imagehub.svc_alive("edit") is True
