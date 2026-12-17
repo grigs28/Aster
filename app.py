@@ -2001,6 +2001,7 @@ async def _forward_extract_apikey_bounded(spool):
 
 _NODE_ALLOW_EXACT = ("/api/status", "/api/models", "/api/queue", "/api/gpu",
                      "/api/version", "/api/compare", "/api/edit",
+                     "/api/edit/model", "/api/edit/ready",
                      "/api/config/status", "/api/internal/image/release",
                      "/api/internal/preload")
 _NODE_ALLOW_PREFIX = ("/v1/", "/api/design/", "/api/video/", "/api/tts/",
