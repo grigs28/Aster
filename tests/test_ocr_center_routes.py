@@ -268,6 +268,44 @@ class _CenterBase(unittest.TestCase):
                         "display_name": "Alice", "is_admin": False}
         return {"Cookie": f"{SESSION_COOKIE}={_session_cookie(user)}"}
 
+    def _seed_key(self, name, key, role="user"):
+        conn = imagehub.db()
+        try:
+            conn.execute(
+                "INSERT INTO api_keys(name,key_hash,role,enabled,created) "
+                "VALUES(?,?,?,?,?)",
+                (name, imagehub._hash_key(key), role, 1, time.time()))
+            conn.commit()
+        finally:
+            conn.close()
+
+    def _insert_object(self, object_id=None, *, server_id="srv-70",
+                       domain="OCR", kind="task", local_id="legacy-task-1",
+                       local_path=None, owner="user:1", status="done",
+                       created_at=None):
+        import uuid
+        if object_id is None:
+            object_id = "obj_" + uuid.uuid4().hex
+        if local_path is None:
+            if domain == "OCR":
+                local_path = f"/api/task/{local_id}"
+            else:
+                local_path = f"/{kind}/{local_id}"
+        conn = imagehub.db()
+        try:
+            imagehub._cluster_objects_ensure_schema(conn)
+            now = float(created_at if created_at is not None else time.time())
+            conn.execute(
+                "INSERT INTO cluster_objects(object_id,server_id,domain,kind,"
+                "local_id,local_path,owner,status,created_at,updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (object_id, server_id, domain, kind, local_id, local_path,
+                 owner, status, now, now))
+            conn.commit()
+        finally:
+            conn.close()
+        return object_id
+
 
 class OcrRouteMappingTests(unittest.TestCase):
     def test_app_route_table_matches_machine_contract_exactly(self):
@@ -430,6 +468,291 @@ class OcrCenterForwardTests(_CenterBase):
                 ("POST", "/ocr/mineru/api/tasks")):
             r = self.client.request(method, target, headers=headers)
             self.assertEqual(r.status_code, 404, (method, target, r.text))
+        self.assertEqual(self.opener.requests, [])
+
+
+class OcrAuthAndObjectTests(_CenterBase):
+    def test_anonymous_401_on_all_ocr_paddle_routes_no_upstream(self):
+        self._ocr_server()
+        contract = json.loads(CONTRACT.read_text(encoding="utf-8"))
+        for route in contract["routes"]:
+            path = (route["path"].replace("{id}", "some-id")
+                    .replace("{path:path}", "dir/file.txt"))
+            kwargs = {}
+            if route["method"] == "POST":
+                kwargs = {"content": b'{"x":1}',
+                          "headers": {"Content-Type": "application/json"}}
+            r = self.client.request(route["method"], path, **kwargs)
+            self.assertEqual(r.status_code, 401,
+                             (route["method"], path, r.text))
+        self.assertEqual(self.opener.requests, [])
+
+    def test_sso_session_and_api_key_accepted_for_ocr_namespace(self):
+        self._ocr_server()
+        key = "ocr-test-key-2026"
+        self._seed_key("ocr-user", key)
+        headers = self._session_headers()
+        r = self.client.get("/ocr/mineru/health", headers=headers)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(len(self.opener.requests), 1)
+        r = self.client.get("/ocr/mineru/health",
+                            headers={"Authorization": "Bearer " + key})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(len(self.opener.requests), 2)
+        for path in ("/ocr/mineru/api/version", "/paddleocr/health"):
+            r = self.client.get(path,
+                                headers={"X-Api-Key": key})
+            self.assertEqual(r.status_code, 200, (path, r.text))
+        self.assertEqual(len(self.opener.requests), 4)
+
+    def test_client_forged_trusted_headers_stripped_and_placement_injected(self):
+        self._ocr_server()
+        headers = self._session_headers()
+        forged = {
+            "X-Aster-Placement-Id": "plc_forged",
+            "X-Aster-Request-Id": "req_forged",
+            "X-Aster-Attempt-Id": "att_forged",
+            "X-Aster-Model": "forged-model",
+            "X-Aster-Group-Id": "forged-group",
+            "X-Aster-Gpus": "[9]",
+            "X-Aster-Workers": "99",
+            "X-Aster-Mem-Budget-Mb": "999",
+            "x-aster-extra": "forged",
+        }
+        r = self.client.post(
+            "/ocr/mineru/file_parse",
+            content=b'{"x":1}',
+            headers={**headers, **forged,
+                     "Content-Type": "application/json"})
+        self.assertEqual(r.status_code, 200, r.text)
+        req = self.opener.requests[0]
+        items = list(req.header_items())
+        aster = [(k.lower(), v) for k, v in items
+                 if k.lower().startswith("x-aster-")]
+        by_name = {}
+        for k, v in aster:
+            self.assertNotIn(k, by_name, f"duplicate trusted header {k}")
+            by_name[k] = v
+        self.assertRegex(by_name["x-aster-placement-id"],
+                         r"^plc_[A-Za-z0-9._:-]+$")
+        self.assertNotEqual(by_name["x-aster-placement-id"], "plc_forged")
+        self.assertNotEqual(by_name["x-aster-request-id"], "req_forged")
+        self.assertNotEqual(by_name["x-aster-attempt-id"], "att_forged")
+        self.assertEqual(by_name["x-aster-model"], "mineru")
+        self.assertEqual(by_name["x-aster-group-id"],
+                         placement.make_group_id("OCR", "mineru", [0]))
+        self.assertEqual(json.loads(by_name["x-aster-gpus"]), [0])
+        self.assertEqual(by_name["x-aster-workers"], "1")
+        self.assertEqual(by_name["x-aster-mem-budget-mb"], "0")
+        self.assertNotIn("x-aster-extra", by_name)
+
+    def _two_ocr_servers(self):
+        self._ocr_server("srv-70", "192.168.0.70", "tok-70",
+                         gpus=(0, 1, 2))
+        srv71 = self._server(
+            "srv-71", "192.168.0.71", "tok-71", gpus=(0, 1, 2),
+            domains={
+                "OCR": {"enabled": True, "models": {
+                    "mineru": {"enabled": True, "gpus": [0, 1, 2],
+                               "workers": 1, "cards": 1, "concurrency": 1}}},
+                "PADDLEOCR": {"enabled": True, "models": {
+                    "vl": {"enabled": True, "gpus": [0], "workers": 1,
+                           "cards": 1, "concurrency": 1},
+                    "v6": {"enabled": True, "gpus": [1], "workers": 1,
+                           "cards": 1, "concurrency": 1}}},
+            })
+        imagehub._settings["servers"].append(srv71)
+        self._agent("srv-71")
+        self._heartbeat("srv-71", "OCR", "mineru", gpus=(0,))
+        self._heartbeat("srv-71", "PADDLEOCR", "vl", gpus=(0,))
+        # 71 压力更高，贪心打分更偏向 70；对象硬约束仍必须去对象所在节点
+        self._heartbeat("srv-70", "OCR", "mineru", gpus=(0,), active=0)
+
+    def test_ocr_task_read_resolves_global_object_and_origin_server(self):
+        self._two_ocr_servers()
+        # 把对象放在 71（非最优候选），输入位置是硬约束
+        oid = self._insert_object(
+            server_id="srv-71", kind="task", local_id="legacy-task-1",
+            local_path="/api/task/legacy-task-1", owner="user:1")
+        headers = self._session_headers()
+        r = self.client.get(f"/ocr/mineru/api/task/{oid}", headers=headers)
+        self.assertEqual(r.status_code, 200, r.text)
+        req = self.opener.requests[-1]
+        self.assertEqual(
+            req.full_url,
+            "http://192.168.0.71:5578/agent/proxy/5555/api/task/legacy-task-1")
+        hdrs = {k.lower(): v for k, v in req.header_items()}
+        self.assertEqual(hdrs["x-aster-model"], "mineru")
+        # 另一个普通用户越权不可读且不触达上游
+        before = len(self.opener.requests)
+        other = self._session_headers({"id": "2", "username": "bob",
+                                       "is_admin": False})
+        r2 = self.client.get(f"/ocr/mineru/api/task/{oid}", headers=other)
+        self.assertIn(r2.status_code, (403, 404), r2.text)
+        self.assertEqual(len(self.opener.requests), before)
+        # 未知对象/错误域对象 fail-closed 404
+        r3 = self.client.get("/ocr/mineru/api/task/obj_" + "0" * 32,
+                             headers=headers)
+        self.assertEqual(r3.status_code, 404)
+        img_oid = self._insert_object(
+            domain="IMG", kind="task", local_id="x", local_path="/x",
+            owner="user:1", server_id="srv-70")
+        r4 = self.client.get(f"/ocr/mineru/api/task/{img_oid}",
+                             headers=headers)
+        self.assertEqual(r4.status_code, 404)
+        self.assertEqual(len(self.opener.requests), before)
+
+    def test_ocr_legacy_local_id_unique_and_ambiguous_fail_closed(self):
+        self._two_ocr_servers()
+        self._insert_object(server_id="srv-71", kind="task",
+                            local_id="legacy-task-1", owner="user:1")
+        headers = self._session_headers()
+        r = self.client.get("/ocr/mineru/api/task/legacy-task-1",
+                            headers=headers)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertTrue(self.opener.requests[-1].full_url.startswith(
+            "http://192.168.0.71:5578/agent/proxy/5555/api/task/legacy-task-1"))
+        other = self._session_headers({"id": "2", "username": "bob",
+                                       "is_admin": False})
+        r2 = self.client.get("/ocr/mineru/api/task/legacy-task-1",
+                             headers=other)
+        self.assertIn(r2.status_code, (403, 404))
+        # 管理员可见重复本地标识 => fail-closed 409，不猜节点
+        self._insert_object(server_id="srv-70", kind="task",
+                            local_id="legacy-task-1", owner="user:1")
+        admin = self._session_headers({"id": "9", "username": "root",
+                                       "is_admin": True})
+        before = len(self.opener.requests)
+        r3 = self.client.get("/ocr/mineru/api/task/legacy-task-1",
+                             headers=admin)
+        self.assertEqual(r3.status_code, 409, r3.text)
+        self.assertEqual(len(self.opener.requests), before)
+
+    def test_ocr_download_assets_output_query_and_path_rewrite(self):
+        self._two_ocr_servers()
+        owner = "user:1"
+        zip_oid = self._insert_object(
+            server_id="srv-71", kind="zip", local_id="zip-7",
+            local_path="/api/download_zip?task_id=zip-7", owner=owner)
+        asset_oid = self._insert_object(
+            server_id="srv-71", kind="asset", local_id="file-3",
+            local_path="/asset?object_id=file-3", owner=owner)
+        files_oid = self._insert_object(
+            server_id="srv-71", kind="asset", local_id="file-9",
+            local_path="/api/v1/files/file-9/assets", owner=owner)
+        out_oid = self._insert_object(
+            server_id="srv-71", kind="output", local_id="res-5",
+            local_path="/output/raw/res-5/img a.png", owner=owner)
+        headers = self._session_headers()
+        r = self.client.get(
+            f"/ocr/mineru/api/download_zip?task_id={zip_oid}&x=1%2B2",
+            headers=headers)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(
+            self.opener.requests[-1].full_url,
+            "http://192.168.0.71:5578/agent/proxy/5555/api/download_zip?"
+            "task_id=zip-7&x=1%2B2")
+        r = self.client.get(
+            f"/ocr/mineru/asset?object_id={asset_oid}&path=a%20b.png",
+            headers=headers)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(
+            self.opener.requests[-1].full_url,
+            "http://192.168.0.71:5578/agent/proxy/5555/asset?"
+            "object_id=file-3&path=a%20b.png")
+        r = self.client.get(
+            f"/ocr/mineru/api/v1/files/{files_oid}/assets",
+            headers=headers)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(
+            self.opener.requests[-1].full_url,
+            "http://192.168.0.71:5578/agent/proxy/5555/api/v1/files/"
+            "file-9/assets")
+        r = self.client.get(
+            f"/ocr/mineru/output/raw/{out_oid}/img%20a.png",
+            headers=headers)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(
+            self.opener.requests[-1].full_url,
+            "http://192.168.0.71:5578/agent/proxy/5555/output/raw/"
+            "res-5/img%20a.png")
+        # 无定位字段/对象不存在 fail-closed 404，不触达上游
+        before = len(self.opener.requests)
+        for target in ("/ocr/mineru/api/download_zip?x=1",
+                       "/ocr/mineru/asset?object_id=obj_" + "0" * 32,
+                       "/ocr/mineru/api/task/obj_" + "0" * 32):
+            r = self.client.get(target, headers=headers)
+            self.assertEqual(r.status_code, 404, (target, r.text))
+        self.assertEqual(len(self.opener.requests), before)
+
+    def test_ocr_work_route_input_locator_is_hard_constraint(self):
+        self._two_ocr_servers()
+        upload_oid = self._insert_object(
+            server_id="srv-71", kind="upload", local_id="up-1",
+            local_path="/api/upload_with_progress/up-1", owner="user:1")
+        headers = self._session_headers()
+        r = self.client.post(
+            "/ocr/mineru/api/queue/start",
+            json={"object_id": upload_oid},
+            headers={**headers, "Content-Type": "application/json"})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertTrue(self.opener.requests[-1].full_url.startswith(
+            "http://192.168.0.71:5578/agent/proxy/5555/api/queue/start"))
+        before = len(self.opener.requests)
+        r = self.client.post(
+            "/ocr/mineru/api/queue/start",
+            json={"object_id": "obj_" + "0" * 32},
+            headers={**headers, "Content-Type": "application/json"})
+        self.assertEqual(r.status_code, 404, r.text)
+        self.assertEqual(len(self.opener.requests), before)
+
+    def test_ocr_tasks_aggregate_owner_filtered_json_contract(self):
+        self._ensure = None
+        id_a1 = self._insert_object(
+            owner="user:1", kind="task", local_id="a1",
+            local_path="/api/task/a1", status="done", created_at=100.0)
+        id_a2 = self._insert_object(
+            owner="user:1", kind="task", local_id="a2",
+            local_path="/api/task/a2", status="queued", created_at=200.0)
+        id_b1 = self._insert_object(
+            owner="user:2", kind="task", local_id="b1",
+            local_path="/api/task/b1", status="done", created_at=150.0)
+        id_old = self._insert_object(
+            owner=None, kind="task", local_id="old1",
+            local_path="/api/task/old1", status="done", created_at=50.0)
+        h_a = self._session_headers()
+        h_b = self._session_headers({"id": "2", "username": "bob",
+                                     "is_admin": False})
+        h_admin = self._session_headers({"id": "9", "username": "root",
+                                         "is_admin": True})
+        r = self.client.get("/ocr/mineru/api/tasks", headers=h_a)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertIn("private", r.headers.get("cache-control", ""))
+        d = r.json()
+        self.assertTrue(d["ok"])
+        self.assertEqual(d["total"], 2)
+        self.assertEqual([t["object_id"] for t in d["tasks"]],
+                         [id_a2, id_a1])
+        for t in d["tasks"]:
+            self.assertEqual(t["id"], t["object_id"])
+            self.assertEqual(t["task_id"], t["object_id"])
+            self.assertEqual(t["server_id"], "srv-70")
+            self.assertEqual(t["url"],
+                             f"/ocr/mineru/api/task/{t['object_id']}")
+        d_b = self.client.get("/ocr/mineru/api/tasks", headers=h_b).json()
+        self.assertEqual(d_b["total"], 1)
+        self.assertEqual([t["object_id"] for t in d_b["tasks"]], [id_b1])
+        d_admin = self.client.get("/ocr/mineru/api/tasks",
+                                  headers=h_admin).json()
+        self.assertEqual(d_admin["total"], 4)
+        self.assertEqual([t["object_id"] for t in d_admin["tasks"]],
+                         [id_a2, id_b1, id_a1, id_old])
+        # 分页
+        d_page = self.client.get("/ocr/mineru/api/tasks?limit=1&offset=1",
+                                 headers=h_admin).json()
+        self.assertEqual(d_page["total"], 4)
+        self.assertEqual([t["object_id"] for t in d_page["tasks"]],
+                         [id_b1])
         self.assertEqual(self.opener.requests, [])
 
 

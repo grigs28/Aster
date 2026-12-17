@@ -3014,17 +3014,257 @@ def _forward_ocr_prepare_request(request, route, path, spool, *, owner, is_admin
         return {"upstream_raw_path": upstream_raw, "query_override": None,
                 "input_servers": input_servers}
     return _forward_ocr_prepare_object(
-        request, route, path, upstream_raw, owner=owner, is_admin=is_admin)
+        request, route, path, spool, upstream_raw,
+        owner=owner, is_admin=is_admin)
 
 
 def _forward_ocr_aggregate_response(request, *, owner, is_admin):
-    return JSONResponse({"ok": False, "detail": "aggregate 未实现"},
-                        status_code=503)
+    """MinerU 任务列表聚合读：查共享 cluster_objects，统一 owner 过滤/排序/分页。"""
+    qp = request.query_params
+    allowed = {"apikey", "limit", "offset", "status", "server_id"}
+    for key in qp.keys():
+        if key not in allowed:
+            return JSONResponse({"error": "不支持的查询参数"},
+                                status_code=400,
+                                headers={"Cache-Control": "private, no-store"})
+    if len(qp.getlist("apikey")) > 1:
+        return JSONResponse({"error": "参数重复: apikey"}, status_code=400,
+                            headers={"Cache-Control": "private, no-store"})
+    limit = 50
+    offset = 0
+    if "limit" in qp:
+        raw = qp.get("limit") or ""
+        if not re.fullmatch(r"[0-9]{1,6}", raw):
+            return JSONResponse({"error": "limit 非法"}, status_code=400)
+        limit = int(raw)
+        if not 1 <= limit <= 200:
+            return JSONResponse({"error": "limit 必须在 1~200 之间"},
+                                status_code=400)
+    if "offset" in qp:
+        raw = qp.get("offset") or ""
+        if not re.fullmatch(r"[0-9]{1,7}", raw):
+            return JSONResponse({"error": "offset 非法"}, status_code=400)
+        offset = int(raw)
+        if not 0 <= offset <= 1000000:
+            return JSONResponse({"error": "offset 非法"}, status_code=400)
+    status = None
+    server_id = None
+    try:
+        if "status" in qp:
+            status = cluster_objects.validate_status(qp.get("status"))
+        if "server_id" in qp:
+            server_id = cluster_objects.validate_server_id(qp.get("server_id"))
+    except cluster_objects.ObjectValidationError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    try:
+        data = _cluster_objects_call(
+            lambda conn: cluster_objects.list_objects(
+                conn, viewer_owner=owner, is_admin=is_admin, domain="OCR",
+                kind="task", status=status, server_id=server_id,
+                sort="created_at", order="desc", limit=limit, offset=offset),
+            write=False)
+    except HTTPException as exc:
+        return JSONResponse({"error": str(exc.detail)},
+                            status_code=exc.status_code,
+                            headers={"Cache-Control": "private, no-store"})
+    tasks = []
+    for obj in data.get("objects") or []:
+        tasks.append({
+            "id": obj.get("object_id"),
+            "task_id": obj.get("object_id"),
+            "object_id": obj.get("object_id"),
+            "local_id": obj.get("local_id"),
+            "status": obj.get("status"),
+            "created_at": obj.get("created_at"),
+            "updated_at": obj.get("updated_at"),
+            "server_id": obj.get("server_id"),
+            "url": obj.get("url"),
+        })
+    resp = JSONResponse({
+        "ok": True, "tasks": tasks, "total": int(data.get("total") or 0),
+        "limit": limit, "offset": offset,
+    })
+    resp.headers["X-Total-Count"] = str(int(data.get("total") or 0))
+    resp.headers["Cache-Control"] = "private, no-store"
+    return resp
 
 
-def _forward_ocr_prepare_object(request, route, path, upstream_raw, *,
+def _forward_ocr_object_error(status_code, detail="对象不存在"):
+    raise _ForwardRouteError(int(status_code), detail,
+                             reason="object_location")
+
+
+def _forward_ocr_lookup_global(object_id, *, domain, kinds, owner, is_admin):
+    try:
+        if (not isinstance(object_id, str)
+                or not cluster_objects.OBJECT_ID_RE.fullmatch(object_id)):
+            cluster_objects.validate_object_id(object_id)
+
+        def fn(conn):
+            obj = cluster_objects.get_object(conn, object_id)
+            if obj is None:
+                raise cluster_objects.ObjectNotFound("对象不存在")
+            if str(obj.get("domain") or "") != domain:
+                raise cluster_objects.ObjectNotFound("对象不存在")
+            if kinds and str(obj.get("kind") or "") not in kinds:
+                raise cluster_objects.ObjectNotFound("对象不存在")
+            cluster_objects.authorize_object(
+                obj, viewer_owner=owner, is_admin=is_admin)
+            return obj
+        return _cluster_objects_call(fn, write=False)
+    except HTTPException as exc:
+        _forward_ocr_object_error(exc.status_code, str(exc.detail or "对象不存在"))
+    except cluster_objects.ObjectValidationError:
+        _forward_ocr_object_error(404)
+
+
+def _forward_ocr_lookup_legacy(local_id, *, domain, kinds, owner, is_admin):
+    try:
+        cluster_objects.validate_local_id(local_id)
+    except cluster_objects.ObjectValidationError:
+        _forward_ocr_object_error(404)
+
+    def fn(conn):
+        rows = cluster_objects._visible_local_rows(
+            conn, local_id, viewer_owner=owner, is_admin=is_admin,
+            kinds=kinds, domain=domain)
+        if not rows:
+            raise cluster_objects.ObjectNotFound("对象不存在")
+        if len(rows) > 1:
+            raise cluster_objects.ObjectAmbiguous("本地标识匹配到多个对象")
+        return rows[0]
+    try:
+        return _cluster_objects_call(fn, write=False)
+    except HTTPException as exc:
+        _forward_ocr_object_error(
+            exc.status_code, str(exc.detail or "对象不存在"))
+
+
+def _forward_ocr_resolve_value(value, *, domain, kinds, owner, is_admin):
+    if not isinstance(value, str) or not value:
+        _forward_ocr_object_error(404)
+    if value.startswith("obj_"):
+        return _forward_ocr_lookup_global(
+            value, domain=domain, kinds=kinds, owner=owner,
+            is_admin=is_admin)
+    return _forward_ocr_lookup_legacy(
+        value, domain=domain, kinds=kinds, owner=owner, is_admin=is_admin)
+
+
+def _forward_rewrite_exact(raw, old, new_encoded, *, required):
+    if old in raw:
+        return raw.replace(old, new_encoded)
+    if required:
+        raise _ForwardRouteError(400, "对象定位编码不一致",
+                                 reason="object_encoding")
+    return raw
+
+
+def _forward_ocr_prepare_object(request, route, path, spool, upstream_raw, *,
                                 owner, is_admin):
-    raise _ForwardRouteError(404, "对象不存在", reason="object_location")
+    domain = route["domain"]
+    kinds_map = {
+        "/ocr/mineru/api/task/{id}": ("task",),
+        "/ocr/mineru/api/v1/files/{id}/assets": ("asset", "file", "upload"),
+        "/ocr/mineru/asset": ("asset", "output", "file", "upload"),
+        "/ocr/mineru/output/raw/{path:path}": ("output", "asset", "task"),
+        "/ocr/mineru/api/download_zip": ("zip", "task", "upload"),
+        "/paddleocr/layout-parsing": ("response_file",),
+        "/paddleocr/ocr": ("response_file",),
+    }
+    kinds = kinds_map.get(route["path"], ())
+    params = route.get("params") or {}
+    obj = None
+    old_obj_id = ""
+    in_path_global = False
+    raw_query = _forward_raw_query(request)
+    if params.get("id"):
+        value = params["id"]
+        obj = _forward_ocr_resolve_value(
+            value, domain=domain, kinds=kinds, owner=owner,
+            is_admin=is_admin)
+        if value.startswith("obj_"):
+            old_obj_id = value
+            in_path_global = True
+    elif route["path"] == "/ocr/mineru/output/raw/{path:path}":
+        decoded_rest = path[len(_OCR_NAMESPACE_PREFIX["OCR"]):] or "/"
+        m = re.search(r"obj_[0-9a-f]{32}", decoded_rest)
+        if m:
+            old_obj_id = m.group(0)
+            in_path_global = True
+            obj = _forward_ocr_resolve_value(
+                old_obj_id, domain=domain, kinds=kinds, owner=owner,
+                is_admin=is_admin)
+        else:
+            sub = decoded_rest[len("/output/raw/"):] if decoded_rest.startswith(
+                "/output/raw/") else decoded_rest.lstrip("/")
+            first = sub.split("/", 1)[0] if sub else ""
+            if first:
+                try:
+                    obj = _forward_ocr_lookup_legacy(
+                        first, domain=domain, kinds=kinds, owner=owner,
+                        is_admin=is_admin)
+                except _ForwardRouteError:
+                    obj = None
+            if obj is None:
+                _forward_ocr_object_error(404)
+    else:
+        keys = ("object_id", "task_id", "taskId", "id", "file_id",
+                "upload_id", "zip_id", "path")
+        picked = None
+        for key in keys:
+            vals = request.query_params.getlist(key)
+            if vals:
+                v = str(vals[0] or "").strip()
+                if v:
+                    picked = v
+                    break
+        if not picked:
+            _forward_ocr_object_error(404)
+        if picked.startswith("obj_"):
+            old_obj_id = picked
+            obj = _forward_ocr_resolve_value(
+                picked, domain=domain, kinds=kinds, owner=owner,
+                is_admin=is_admin)
+        else:
+            candidate = picked
+            obj = None
+            try:
+                obj = _forward_ocr_lookup_legacy(
+                    candidate, domain=domain, kinds=kinds, owner=owner,
+                    is_admin=is_admin)
+            except _ForwardRouteError:
+                obj = None
+            if obj is None and "/" in candidate:
+                base = candidate.rstrip("/").split("/")[-1]
+                if base:
+                    try:
+                        obj = _forward_ocr_lookup_legacy(
+                            base, domain=domain, kinds=kinds, owner=owner,
+                            is_admin=is_admin)
+                    except _ForwardRouteError:
+                        obj = None
+            if obj is None:
+                _forward_ocr_object_error(404)
+    sid = str(obj.get("server_id") or "")
+    if not sid:
+        _forward_ocr_object_error(404)
+    local_id = str(obj.get("local_id") or "")
+    new_enc = quote(local_id, safe="")
+    rewritten_path = upstream_raw
+    rewritten_query = raw_query
+    if old_obj_id:
+        if in_path_global:
+            rewritten_path = _forward_rewrite_exact(
+                upstream_raw, old_obj_id, new_enc, required=True)
+        rewritten_query = _forward_rewrite_exact(
+            rewritten_query, old_obj_id, new_enc, required=False)
+    return {
+        "upstream_raw_path": rewritten_path,
+        "query_override": rewritten_query,
+        "input_servers": {sid},
+        "object": obj,
+    }
 
 
 def _forward_signed_headers(base_headers, sess_user, token):
