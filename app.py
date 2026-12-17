@@ -8723,7 +8723,15 @@ def _asr_gateway_unload(mark_groups=True, gpus=None):
         # fail-closed（不误停非目标卡/其它模型）。
         loaded_extra = _asr_gateway_loaded_on_gpus(target)
         if loaded_extra is None:
-            return False
+            if _asr_has_occupancy_evidence():
+                return False
+            # 网关不可达且账本无组、无在途 ASR：安全视为无 ASR 占用
+            if mark_groups and _ASR_GROUPS:
+                try:
+                    _asr_groups_mark_unloaded(gpus=target)
+                except Exception:
+                    pass
+            return True
         if loaded_extra:
             off_busy = _asr_gateway_off_target_busy(target)
             if off_busy is not False:
@@ -8766,17 +8774,25 @@ def _asr_gateway_unload(mark_groups=True, gpus=None):
                 logger.warning("ASR 组释放重入失败", exc_info=True)
         return True
 
+    models_failed = False
     try:
         with urllib.request.urlopen(ASR_GATEWAY_URL + "/api/models",
                                     timeout=5) as r:
-            models = (json.loads(r.read().decode("utf-8"))
-                      .get("models") or {})
+            data = json.loads(r.read().decode("utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("models 非对象")
+        models = data.get("models") or {}
+        if not isinstance(models, dict):
+            raise ValueError("models 字段非法")
         if models and not any(
                 int(m.get("running") or 0) or int(m.get("loaded") or 0)
                 for m in models.values() if isinstance(m, dict)):
             return _done()
     except Exception:
-        pass
+        models_failed = True
+    if models_failed and not _asr_has_occupancy_evidence():
+        # 网关不可达且账本无组、无在途 ASR：视为无 ASR 占用（无需卸载）
+        return _done()
     try:
         rq = urllib.request.Request(
             ASR_GATEWAY_URL + "/api/unload",
@@ -8789,6 +8805,8 @@ def _asr_gateway_unload(mark_groups=True, gpus=None):
     except urllib.error.HTTPError as e:
         return False
     except Exception:
+        if not _asr_has_occupancy_evidence():
+            return _done()
         return False
 
 
@@ -8827,6 +8845,27 @@ def _asr_active_on_gpus(gpus):
         for g in target:
             total += int(_asr_gpu_active.get(g) or 0)
         return total
+
+
+def _asr_has_occupancy_evidence():
+    """是否存在节点侧 ASR 占用证据（组租约账本条目或 BFF 在途 ASR 请求）。
+
+    用于 ASR 网关不可达时的安全口径：账本无组且 _asr_active==0 可安全
+    视为无 ASR 占用；任一存在则卸载/状态未知必须 fail-closed。
+    """
+    try:
+        with _cond:
+            if _asr_active > 0:
+                return True
+    except Exception:
+        return True
+    try:
+        groups = _ASR_GROUPS
+        lock = _ASR_GROUPS_LOCK
+    except NameError:
+        return False
+    with lock:
+        return any(isinstance(e, dict) for e in groups.values())
 
 
 def _asr_groups_users_on_gpus(gpus):
@@ -9008,6 +9047,14 @@ def _asr_release_for_image_gpus(timeout, gpus):
                 continue
             loaded = _asr_gateway_loaded_on_gpus(target)
             if loaded is None:
+                if not _asr_has_occupancy_evidence():
+                    # 无 ASR 组租约/在途证据：网关不可达时安全视为无 ASR 占用
+                    try:
+                        _asr_groups_mark_unloaded(gpus=target)
+                        _asr_rearm_releasing_groups()
+                    except Exception:
+                        pass
+                    return
                 loaded_unknown = True
             elif not loaded:
                 try:
@@ -9264,7 +9311,7 @@ def _tts_start(timeout=300, specs=None):
                       else _asr_gateway_unload())
         else:
             asr_ok = _asr_gateway_unload()
-        if not asr_ok:
+        if not asr_ok and _asr_has_occupancy_evidence():
             _tts["state"] = "error"
             _tts["error"] = "ASR 未确认释放，拒绝启动 TTS worker"
             return False
@@ -10396,6 +10443,9 @@ def _tts_release_for_image(timeout=900):
             asr_ok = (_asr_gateway_unload(gpus=tg) if tg
                       else _asr_gateway_unload())
             if asr_ok:
+                break
+            if not _asr_has_occupancy_evidence():
+                # 无 ASR 组租约/在途证据：无需 ASR 让路，继续图像流程
                 break
             rem = min(asr_deadline, deadline) - time.time()
             if rem <= 0:

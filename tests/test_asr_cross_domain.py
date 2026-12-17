@@ -401,6 +401,7 @@ def test_tts_start_specs_unloads_asr_conflict_gpus_only(monkeypatch):
 def test_image_release_fail_closed_when_gateway_unknown_or_still_loaded(
         monkeypatch):
     _configure(monkeypatch)
+    _entry(monkeypatch, gpus=(0,), workers=1, users=0, lid="lease-ev")
     monkeypatch.setattr(imagehub, "_arbiter_acquire", lambda t: True)
     monkeypatch.setattr(imagehub, "_arbiter_release", lambda: None)
     # 状态不可达：不得把 None 当成功，超时后 504
@@ -497,7 +498,8 @@ def test_unload_gpus_legacy_cross_gpu_fail_closed_and_clean_fallback(
 def test_tts_start_refuses_when_asr_unload_fails_and_arbiter_recheck(
         monkeypatch):
     _configure(monkeypatch)
-    # _tts_start: ASR 卸载返回 False 不启动 worker
+    _entry(monkeypatch, gpus=(1,), workers=1, users=0, lid="lease-tts-ev")
+    # _tts_start: 存在 ASR 占用证据且卸载返回 False 不启动 worker
     calls = []
     monkeypatch.setattr(imagehub, "_asr_gateway_unload",
                         lambda *a, **kw: False)
@@ -551,6 +553,7 @@ def test_tts_start_refuses_when_asr_unload_fails_and_arbiter_recheck(
 
 def test_tts_release_for_image_checks_asr_unload_result(monkeypatch):
     _configure(monkeypatch)
+    _entry(monkeypatch, gpus=(0,), workers=1, users=0, lid="lease-img-ev")
     monkeypatch.setattr(imagehub, "_arbiter_acquire", lambda t: True)
     monkeypatch.setattr(imagehub, "_arbiter_release", lambda: None)
     monkeypatch.setattr(imagehub, "_asr_release_target_gpus", lambda: [0])
