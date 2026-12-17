@@ -239,6 +239,31 @@ class CenterPathConfusionTests(unittest.TestCase):
                 url.endswith(target), (target, url))
         self.assertEqual(len(self.opener.requests), 5)
 
+    def test_control_characters_in_decoded_path_fail_closed(self):
+        """正常 Host：解码后路径含 C0 控制字符（%00–%1f）、DEL（%7f）或 C1
+        （UTF-8 编码的 U+0080–U+009F）一律 400：不转发、不触达 opener、
+        不走本地路由；只读前缀下也不得按只读放行。"""
+        payloads = ("%00", "%01", "%08", "%09", "%0a", "%0b", "%0c", "%0d",
+                    "%1f", "%7f", "%C2%80", "%C2%9F")
+        targets = []
+        for p in payloads:
+            targets += ["/api/status/" + p, "/api/status" + p + "x",
+                        "/v1/images/generations" + p, "/api/models/" + p]
+        for target in targets:
+            req, state = _make_req(target)
+            r, body = self._forward(req)
+            self.assertEqual(r.status_code, 400, (target, body))
+            self.assertEqual(json.loads(body)["error"], "非法请求目标", target)
+            self.assertEqual(state["calls"], 0, target)
+        self.assertEqual(self.opener.requests, [])
+        self.assertEqual(imagehub._forward_active_count(), self.before)
+        # 会话用户同样失败关闭（不在转发范围的管理路径也不走本地路由）
+        for target in ("/api/history%01", "/api/status/%0b", "/api/admin/x%1f"):
+            req, _ = _make_req(target, session=SESSION)
+            r, _ = self._forward(req)
+            self.assertEqual(r.status_code, 400, target)
+        self.assertEqual(self.opener.requests, [])
+
     def test_testclient_host_confusion_does_not_reach_local_route(self):
         client = TestClient(imagehub.app)
         r = client.get("/api/history", headers={"Host": "h?x"})

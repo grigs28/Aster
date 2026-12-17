@@ -2195,6 +2195,12 @@ _FORWARD_HOST_BAD_CHARS = frozenset("/?#")
 _FORWARD_PATH_BAD_CHARS = frozenset("?#")
 
 
+def _forward_is_control(c):
+    """C0 控制字符（0x00–0x1f）、DEL（0x7f）与 C1 控制字符（0x80–0x9f）。"""
+    o = ord(c)
+    return o < 0x20 or 0x7f <= o <= 0x9f
+
+
 def _forward_scope_path(request):
     """不受 Host 头影响的规范化请求路径：ASGI ``scope["path"]``（服务端已
     解码、不含 query）。前缀/只读/域判定与本地路由同源；转发仍用原始
@@ -2233,11 +2239,13 @@ def _forward_target_confusion(request):
     host = str(_forward_header(request, "host", "") or "")
     for c in host:
         if (c in _FORWARD_HOST_BAD_CHARS or c == chr(92)
-                or ord(c) < 0x20 or ord(c) == 0x7f):
+                or _forward_is_control(c)):
             return "bad_host"
     path = _forward_scope_path(request)
     for c in path:
-        if c in _FORWARD_PATH_BAD_CHARS or ord(c) == 0 or ord(c) == 0x7f:
+        # 与 Host 同口径：C0/C1 控制字符与 DEL 一律失败关闭。按解码后字符的
+        # 码点判定，中文等多字节 UTF-8 路径的码点不在该区间，不受影响
+        if c in _FORWARD_PATH_BAD_CHARS or _forward_is_control(c):
             return "bad_path"
     if not _forward_has_scope_path(request):
         # 判定串即 request.url.path，无转发串可比（无 scope 的请求对象）
@@ -2852,11 +2860,15 @@ async def _center_forward_inner(request: Request, call_next, path: str,
             body_auth = True
             # 未鉴权暂存受独立的未鉴权磁盘上限与来源 IP 字节上限约束；
             # 声明长度已可判定来源超限的请求在读体前拒绝且不落盘（429，与
-            # 累计超限同一语义）。声明超过单请求硬上限的仍交给 413 预检
+            # 累计超限同一语义）。只有会落盘的请求（声明 > 内存阈值）才预检：
+            # 留在内存的小请求体不占磁盘额度，不应被来源磁盘额度误拒；声明
+            # 很小但实际落盘的由累计判定拦下。声明超过单请求硬上限的仍交给
+            # 413 预检
             anon_source = _forward_client_ip(request)
             declared = _forward_declared_content_length(request)
             if (declared is not None
                     and declared <= int(budget.max_request_bytes)
+                    and declared > int(budget.memory_threshold)
                     and budget.anon_ip_would_exceed(anon_source, declared)):
                 return _forward_spool_quota_response(
                     forward_spool.SpoolQuotaExceeded(

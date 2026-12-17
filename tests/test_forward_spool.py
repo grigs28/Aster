@@ -3999,6 +3999,84 @@ class CenterForwardSpoolTests(_SeedKeyMixin, unittest.TestCase):
         with mock.patch.object(imagehub, "_AGENT_OPENER", opener):
             asyncio.run(run())
 
+    def test_unauth_per_ip_precheck_exempts_memory_only_bodies(self):
+        """R2b：声明长度预检只针对会落盘（声明 > 内存阈值）的请求。来源 IP 的
+        未鉴权磁盘额度将满时，本不会落盘的小 body-key 请求仍能成功；声明超过
+        阈值的仍 429；声明很小但实际落盘的由累计判定拦下。"""
+        fs = _fs()
+        M = fs.MIB
+        self.budget.memory_threshold = M
+        self.budget.disk_budget = 64 * M
+        self.budget.domain_disk_budget = 64 * M
+        self.budget.anon_ip_disk_budget = 4 * M
+        ip = "10.66.0.1"
+        path = "/v1/images/generations"
+        first = b'{"image":"' + b"A" * (7 * M // 2 - 64)
+        hold = len(first)
+        started = asyncio.Event()
+        slow = _make_slow_request(
+            path, ip, started, asyncio.Event(), first_chunk=first,
+            rest=b'","apikey":"wrong"}',
+            headers={"Content-Type": "application/json"})
+        small = json.dumps({"prompt": "x", "apikey": self.KEY}).encode()
+        opener = _CaptureOpener()
+
+        async def go(req):
+            r = await imagehub._center_forward(req, _no_call_next)
+            return r, await _collect_response(r)
+
+        async def run():
+            task = asyncio.create_task(go(slow))
+            try:
+                self.assertTrue(await _wait_until(started.is_set))
+                self.assertEqual(self.budget.anon_ip_disk_used(ip), hold)
+                self.assertGreater(hold + M, 4 * M)      # 声明 1MiB 若预检必超
+                files = set(os.listdir(self.dir))
+
+                def req_with(declared, chunks, port):
+                    return _make_request(
+                        path, chunks=chunks,
+                        raw_headers=[(b"Content-Type", b"application/json"),
+                                     (b"Content-Length",
+                                      str(declared).encode())],
+                        client=(ip, port))[0]
+                # 声明 <= 内存阈值：不预检，小 body 留在内存并转发成功
+                r, out = await go(req_with(M, [small], 50001))
+                self.assertEqual(r.status_code, 200)
+                self.assertEqual(out, b'{"ok":true}')
+                self.assertEqual(opener.bodies[-1], small)
+                self.assertEqual(self.budget.anon_ip_disk_used(ip), hold)
+                self.assertEqual(set(os.listdir(self.dir)), files)
+                # 声明 > 内存阈值且超出来源额度：读体前 429，不落盘
+                req, state = _make_request(
+                    path, chunks=[small],
+                    raw_headers=[(b"Content-Type", b"application/json"),
+                                 (b"Content-Length", str(2 * M).encode())],
+                    client=(ip, 50002))
+                r2, _ = await go(req)
+                self.assertEqual(r2.status_code, 429)
+                self.assertEqual(json.loads(r2.body)["reason"],
+                                 "anon_ip_disk_quota")
+                self.assertEqual(state["calls"], 0)
+                self.assertEqual(set(os.listdir(self.dir)), files)
+                # 声明很小但实际会落盘：累计判定同样 429，计量不变
+                r3, _ = await go(req_with(1024, [b"x" * M, b"y" * M], 50003))
+                self.assertEqual(r3.status_code, 429)
+                self.assertEqual(self.budget.anon_ip_disk_used(ip), hold)
+                self.assertEqual(self.budget.disk_used, hold)
+                self.assertEqual(set(os.listdir(self.dir)), files)
+                self.assertEqual(len(opener.requests), 1)
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+                await asyncio.sleep(0.05)
+            self.assertEqual(self.budget.anon_ip_disk_used(ip), 0)
+            self.assertEqual(self.budget.anon_disk_used, 0)
+            self.assertEqual(self.budget.disk_used, 0)
+            self.assertEqual(os.listdir(self.dir), [])
+        with mock.patch.object(imagehub, "_AGENT_OPENER", opener):
+            asyncio.run(run())
+
     def test_body_key_success_moves_disk_metering_from_anon_to_authed(self):
         """R2c/T4：body key 校验成功并升级后，磁盘占用从未鉴权（全局/域/每
         IP）转入已鉴权：总量保持、未鉴权归零（上游发送期间可观测）；上游
