@@ -12,9 +12,11 @@ ImageHub
   - 70 TTS：qwen3-tts 2 并发（`store=false`）同时租 GPU0/GPU1 两组（grp-93d8ba、grp-9f2510，各 `workers=1`），两请求均 200（24.6s/35.3s），先完成组释放后另一组继续，最终 `leases=[]`。
   - 70 IMG h3t 动态容器 2 并发：分别启动 `imagehub-h3t-g0`（GPU0 端口 16037）与 `imagehub-h3t-g1`（GPU1 端口 16015）独立动态容器，两请求均 200（24.8s/25.7s），两组租约并行后清空，容器自动移除。
   - 70 VID h3ray 双卡整组：`raylight-h3` 容器 GPU(0,1) 整组，480x480 1s 视频 200 181.8s，完成后租约清空、容器移除。
-  - 70 base 服务重启接管：unit 测试覆盖；真实 `systemctl restart imagehub` 会停止 cgroup 内子服务，未形成真实接管场景（如实记录）。
+  - 71 同卡跨域互斥：drain `srv-70` 后，在 71 GPU0 并发发起 IMG `zimage` 与 ASR `qwen3-asr-1.7b`；中心先授 IMG 组 grp-6ceb6d，IMG HTTP 200（23.3s）并释放后，再授 ASR 组 grp-74ef8b，ASR HTTP 200（38.7s），最终 `leases=[]`；测试图片与 `asr_results` 行已清理（`asr_results` 恢复 8、`jobs`=15、`tts_audio`=116，无残留）。
+  - 70 base 服务重启接管：unit 测试覆盖；真实 `systemctl restart imagehub` 会停止 cgroup 内子服务，重启后无运行中服务可接管，未形成真实接管场景；动态/base 实例重启接管由单元测试覆盖（如实记录）。
 - 测试：`1cc9069` 聚焦 276 passed / 16 subtests；完整 pytest `10 failed / 1873 passed / 598 subtests`（失败恰为既有基线 library_perf 2、tts_bff 2、tts_history 6，相对 0.39.90 `a8a1ee8` 的 1870 passed 新增 3 个通过用例）。
-- 边界与剩余项：OCR/PADDLEOCR 外部契约仍未接入（新命名空间返回 503）；动态 store 性能、损坏 pidfile 需人工清理等非阻塞 Minor 保留；71 其余 4 个 ASR 模型真实转写、跨域并发组合、base 真实重启接管仍待验证，不宣称全部业务多机上线。
+- 最终状态：最终生产版本 0.39.93（三机 50/71/70）；本记录为文档 HEAD 后补记。
+- 边界与剩余项：OCR/PADDLEOCR 外部契约仍未接入（新命名空间返回 503）；动态 store 性能、损坏 pidfile 需人工清理等非阻塞 Minor 保留；71 同卡跨域互斥（IMG↔ASR）已实测通过；71 其余 4 个 ASR 模型真实转写、TTS 其余模型多组/容量复用、跨 70/71 同模型并行及 TTS/OCR/PA 跨域组合仍待验证，base 真实重启接管未形成（单元测试覆盖），不宣称全部业务多机上线。
 
 2026-12-18  v0.39.90 / v0.39.89 IMG/VID 同模型多组并行、干完退租与 71 依赖补齐已部署 50/71/70（0.39.89 代码 HEAD `9bbd24e`；0.39.90 代码 HEAD `a8a1ee8`；部署 2026-12-18 00:15–00:2x）：
 - 0.39.89 提交链：`0d214ff`（IMG/VID 同模型多 GPU 组并行动态实例/按 GPU 驱逐/队列组目标/池槽/组级心跳）→ `ed14bd3`（多实例测试污染与心跳/DB 竞态修复）→ `53c280e`（C1 动态端口专用段 16000–16099 + 监听归属、C2 同实例在途保护、自动安全 4 项、I1–I5）→ `d75b4a8`（bind 回滚/容器未知 fail-closed/全 base 接管/驱逐锁外探测、Minor）→ `813d731`（`inst_stopping` 跨域 busy、Minor 1–6）→ `9bbd24e`（版本 0.39.89）。0.39.90 热修 `a8a1ee8`：`direct_only` 模型（h3t/h3v/h3ray/k6）不受节点 `backend=comfy` 心跳过滤影响（此前 0.39.89 部署后发现 70/71 `direct_only` 心跳被误过滤，已热修）。

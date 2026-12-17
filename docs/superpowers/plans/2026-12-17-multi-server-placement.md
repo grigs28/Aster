@@ -342,5 +342,6 @@
   - 70 TTS：`qwen3-tts` 2 并发（`store=false`）同时租 GPU0/GPU1 两组（grp-93d8ba、grp-9f2510，各 `workers=1`），两请求均 200（24.6s/35.3s），先完成组释放后另一组继续，最终 `leases=[]`。
   - 70 IMG `h3t` 动态容器 2 并发：`imagehub-h3t-g0`（GPU0 端口 16037）与 `imagehub-h3t-g1`（GPU1 端口 16015）独立动态容器，两请求均 200（24.8s/25.7s），两组租约并行后清空，容器自动移除。
   - 70 VID `h3ray` 双卡整组：`raylight-h3` 容器 GPU(0,1) 整组，480x480 1s 视频 200 181.8s，完成后租约清空、容器移除。
-  - 70 base 服务重启接管：unit 测试覆盖；真实 `systemctl restart imagehub` 会停止 cgroup 内子服务，未形成真实接管场景（如实记录）。
-- **测试与剩余项**：`1cc9069` 聚焦 276 passed / 16 subtests；完整 pytest `10 failed / 1873 passed / 598 subtests`（失败恰为既有基线 library_perf 2、tts_bff 2、tts_history 6；相对 `a8a1ee8` 的 1870 passed 新增 3 个通过用例）。待验/剩余：71 其余 4 个 ASR 模型真实转写、TTS 其余 11 模型多组/容量复用、跨 70/71 同模型并行与跨域并发组合、base 真实重启接管；动态 store 性能/损坏 pidfile 人工清理等非阻塞 Minor 保留；OCR/PADDLEOCR 外部契约未接入仍 503。
+  - 71 同卡跨域互斥：drain `srv-70` 后在 71 GPU0 并发发起 IMG `zimage` 与 ASR `qwen3-asr-1.7b`；中心先授 IMG 组 grp-6ceb6d，IMG 200（23.3s）并释放后，再授 ASR 组 grp-74ef8b，ASR 200（38.7s），最终 `leases=[]`；测试图片与 `asr_results` 行已清理（`asr_results` 恢复 8、`jobs`=15、`tts_audio`=116，无残留）。
+  - 70 base 服务重启接管：unit 测试覆盖；真实 `systemctl restart imagehub` 会停止 cgroup 内子服务，重启后无运行中服务可接管，未形成真实接管场景；动态/base 实例重启接管由单元测试覆盖（如实记录）。
+- **测试与剩余项**：`1cc9069` 聚焦 276 passed / 16 subtests；完整 pytest `10 failed / 1873 passed / 598 subtests`（失败恰为既有基线 library_perf 2、tts_bff 2、tts_history 6；相对 `a8a1ee8` 的 1870 passed 新增 3 个通过用例）。跨域互斥（71 同卡 IMG↔ASR）已通过；待验/剩余：71 其余 4 个 ASR 模型真实转写、TTS 其余 11 模型多组/容量复用、跨 70/71 同模型并行、其它域跨域组合、base 真实重启接管（未形成，动态/base 单测覆盖）；动态 store 性能/损坏 pidfile 人工清理等非阻塞 Minor 保留；OCR/PADDLEOCR 外部契约未接入仍 503。最终生产版本 0.39.93（三机）；本记录文档 HEAD 后补。

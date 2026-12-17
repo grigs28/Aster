@@ -2,7 +2,7 @@
 
 最后更新：2026-12-18
 
-状态：**用户已确认口径；IMG/VID 多实例多组并行、干完退租、71 依赖补齐/清理与主要真实节点验收已通过，随 0.39.89–0.39.93 部署 50/71/70（2026-12-18 00:15–01:15，最终代码 HEAD `1cc9069`）；剩余项见 §3.3/§8**。0.39.88 的域内释放核验修复继续有效；0.39.89 实现 IMG/VID 同模型多 GPU 组并行（实例键/动态端口 16000–16099、按 GPU 驱逐、队列组目标、池槽/容器隔离、组级心跳）与 IMG/VID 干完退租（`users==0` 停止本组资源核验后整组释放），0.39.90 热修 `direct_only` 模型不受节点 `backend=comfy` 心跳过滤影响；0.39.91 修 Docker 28 容器身份 IP（`NetworkSettings.Networks`），0.39.92 基础键直连 `svc_alive` 增加端口监听归属校验（避免 71 外部 `laya-serve` 占用 5560 被误判 edit 存活），0.39.93 容器 `svc_alive` 要求容器身份成功、未知 fail-closed；70/71 本地 `settings.json` `backend` 由 `comfy` 改为 `direct`。71 已完成依赖补齐（`/opt/sd.cpp`、`tela:0.5.18*`/`raylight:2x3090`、ASR venv `huggingface-hub 0.34.4`）与 ComfyUI-only 清理（`flux2klein`/`nemotron` 禁用）。真实节点验收已通过 71 zimage/h3/h3t、h3v/k6、71 qwen3-asr 转写、70 TTS qwen3-tts 2 并发双组、70 h3t 动态容器 2 并发、70 h3ray 双卡整组（租约清空）；仍待验证：71 其余 4 个 ASR 模型、TTS 其余模型多组/容量复用、跨域并发组合、base 真实重启接管。OCR/PA 外部契约未接入仍 503，不宣称全部业务多机上线。
+状态：**用户已确认口径；IMG/VID 多实例多组并行、干完退租、71 依赖补齐/清理与主要真实节点验收已通过，随 0.39.89–0.39.93 部署 50/71/70（2026-12-18 00:15–01:15，最终代码 HEAD `1cc9069`）；剩余项见 §3.3/§8**。0.39.88 的域内释放核验修复继续有效；0.39.89 实现 IMG/VID 同模型多 GPU 组并行（实例键/动态端口 16000–16099、按 GPU 驱逐、队列组目标、池槽/容器隔离、组级心跳）与 IMG/VID 干完退租（`users==0` 停止本组资源核验后整组释放），0.39.90 热修 `direct_only` 模型不受节点 `backend=comfy` 心跳过滤影响；0.39.91 修 Docker 28 容器身份 IP（`NetworkSettings.Networks`），0.39.92 基础键直连 `svc_alive` 增加端口监听归属校验（避免 71 外部 `laya-serve` 占用 5560 被误判 edit 存活），0.39.93 容器 `svc_alive` 要求容器身份成功、未知 fail-closed；70/71 本地 `settings.json` `backend` 由 `comfy` 改为 `direct`。71 已完成依赖补齐（`/opt/sd.cpp`、`tela:0.5.18*`/`raylight:2x3090`、ASR venv `huggingface-hub 0.34.4`）与 ComfyUI-only 清理（`flux2klein`/`nemotron` 禁用）。真实节点验收已通过 71 zimage/h3/h3t、h3v/k6、71 qwen3-asr 转写、70 TTS qwen3-tts 2 并发双组、70 h3t 动态容器 2 并发、70 h3ray 双卡整组、71 同卡跨域互斥（IMG zimage↔ASR qwen3-asr，租约清空），测试数据已清理无残留；仍待验证：71 其余 4 个 ASR 模型、TTS 其余模型多组/容量复用、跨 70/71 同模型并行、其它域跨域组合；base 真实重启接管未形成（动态/base 由单测覆盖）。最终生产版本 0.39.93（三机）。OCR/PA 外部契约未接入仍 503，不宣称全部业务多机上线。
 
 相关文档：
 - 设计权威：`docs/superpowers/specs/2026-12-17-multi-server-placement-design.md`（§4–§6、§12.4、§22）
@@ -82,11 +82,12 @@
 - 70 TTS：`qwen3-tts` 2 并发（`store=false`）同时租 GPU0/GPU1 两组（grp-93d8ba、grp-9f2510，各 `workers=1`），两请求均 200（24.6s/35.3s），先完成组释放后另一组继续，最终 `leases=[]`。
 - 70 IMG `h3t` 动态容器 2 并发：分别启动 `imagehub-h3t-g0`（GPU0 端口 16037）与 `imagehub-h3t-g1`（GPU1 端口 16015）独立动态容器，两请求均 200（24.8s/25.7s），两组租约并行后清空，容器自动移除。
 - 70 VID `h3ray` 双卡整组：`raylight-h3` 容器 GPU(0,1) 整组，480x480 1s 视频 200 181.8s，完成后租约清空、容器移除。
-- 70 base 服务重启接管：unit 测试覆盖；真实 `systemctl restart imagehub` 会停止 cgroup 内子服务，未形成真实接管场景（如实记录）。
+- 71 同卡跨域互斥：drain `srv-70` 后，在 71 GPU0 并发发起 IMG `zimage` 与 ASR `qwen3-asr-1.7b`；中心先授 IMG 组 grp-6ceb6d，IMG 200（23.3s）并释放后，再授 ASR 组 grp-74ef8b，ASR 200（38.7s），最终 `leases=[]`；测试图片与 `asr_results` 行已清理（`asr_results` 恢复 8、`jobs`=15、`tts_audio`=116，无残留）。
+- 70 base 服务重启接管：unit 测试覆盖；真实 `systemctl restart imagehub` 会停止 cgroup 内子服务，重启后无运行中服务可接管，未形成真实接管场景；动态/base 实例重启接管由单元测试覆盖（如实记录）。
 
 **剩余缺口/待验证：**
 
-1. **跨 70/71 同模型并行、跨域并发组合与 base 真实重启接管**：同机同模型双组（70 h3t 动态容器）、跨机单组真实生成、70 TTS 双组已通过；跨 70/71 同模型组同时压测、IMG/VID 与 ASR/TTS/OCR/PADDLEOCR 真实并发争卡让路、`_adopt_dynamic_running_instances` 真实重启接管（`systemctl restart imagehub` 停 cgroup 子服务未形成场景）仍待验证。
+1. **跨 70/71 同模型并行、其它域跨域组合与 base 真实重启接管**：71 同卡跨域互斥（IMG `zimage` ↔ ASR `qwen3-asr-1.7b`）已通过（drain 70 后中心先授 IMG 组并释放、再授 ASR 组，`leases=[]`）；跨 70/71 同模型组同时压测、IMG/VID 与 TTS/OCR/PADDLEOCR 跨域并发让路、`_adopt_dynamic_running_instances` 真实重启接管（`systemctl restart imagehub` 停 cgroup 子服务、重启后无运行中服务可接管；动态/base 由单元测试覆盖）仍待验证。
 2. **71 其余 4 个 ASR 模型真实转写**：`qwen3-asr-1.7b` 已通过（200 13.9s）；`paraformer-zh`/`sensevoice-small`/`whisper-large-v3-turbo`/`granite-speech-4.1-2b` 待逐一真实转写。
 3. **TTS 其余模型与单组容量复用**：`qwen3-tts` 2 并发双组（各 workers=1）已通过；其余 11 模型在多组/容量（单组 workers>1 复用同一租约）、跨 70/71 组隔离与网关 group scope 释放仍待端到端验证。
 4. **配置/健康语义注意事项**：70/71 `settings.json` `backend` 已改 `direct`（此前 70 `backend=comfy` 会按设计过滤非 `direct_only` 单卡组）；Docker 28 无顶层 `IPAddress`，容器身份必须从 `NetworkSettings.Networks` 取 IP（0.39.91 已修）；基础键直连 `svc_alive` 需端口监听归属校验，容器 `svc_alive` 需容器身份成功（0.39.92/0.39.93），否则易被同端口外部进程（71 的 `laya-serve` 占 5560）误判；ComfyUI 本身仍为单进程/固定可见 GPU（设计限制；71 不运行 ComfyUI）。
@@ -240,8 +241,8 @@ group = {
 - [x] 多卡整组：70 `h3ray` `cards=2` 整组（`raylight-h3` 容器 GPU(0,1)）480x480 1s 视频 200 181.8s，完成后租约清空、容器移除；71 单卡心跳无 qwen/moss/edit/h3ray 组；中心整组形状/缺卡无候选规则沿用。
 - [ ] TTS 12 模型按组：`qwen3-tts` 2 并发双组已通过；其余 11 模型多组/容量、跨 70/71 组隔离与组级 active/queue 仍待端到端验证。
 - [x] 心跳字段：`backend=direct` 后心跳 71 IMG 3（h3/h3t/zimage）/VID 2（h3v/k6）/ASR 5/TTS 12、70 IMG 13（edit×2、h3×2、h3t×2、moss×2、zimage×2、qwen、flux2klein、nemotron）/VID 5（h3ray、h3v×2、k6×2）/ASR 10/TTS 24，全部 `available=true`；组级统计修复已部署，缺测/非法不伪造 0 由单测覆盖。
-- [ ] 跨域：`inst_stopping` 跨域 busy 与按 GPU 释放单测覆盖；本轮未做 IMG/VID 与 ASR/TTS/OCR/PADDLEOCR 真实并发跨域组合实测。
-- [ ] 异常：配置形状不匹配 `not_admitted`、加载失败不换机、取消无泄漏、配置变更旧组收敛释放、核验 fail-closed 由单测/复审覆盖；**真实 base 重启接管未形成（`systemctl restart imagehub` 会停止 cgroup 内子服务）；unknown/TTL 等真实场景待验**。
+- [x] 跨域：71 同卡跨域互斥实测通过——drain `srv-70` 后在 71 GPU0 并发发起 IMG `zimage` 与 ASR `qwen3-asr-1.7b`，中心先授 IMG 组 grp-6ceb6d，IMG 200（23.3s）并释放后，再授 ASR 组 grp-74ef8b，ASR 200（38.7s），最终 `leases=[]`；测试图片与 `asr_results` 行已清理（`asr_results` 恢复 8、`jobs`=15、`tts_audio`=116）。其余域组合（IMG/VID↔TTS/OCR/PA）跨域并发让路未单独压测。
+- [ ] 异常：配置形状不匹配 `not_admitted`、加载失败不换机、取消无泄漏、配置变更旧组收敛释放、核验 fail-closed 由单测/复审覆盖；**真实 base 重启接管未形成（`systemctl restart imagehub` 会停止 cgroup 内子服务，重启后无运行中服务可接管；动态/base 实例重启接管由单元测试覆盖）；unknown/TTL 等真实场景待验**。
 - [x] 71 清理：71 无 ComfyUI 进程/服务；`flux2klein`/`nemotron` 非候选（中心 `model_enabled=false` rev17、IMG models 表无行）；真实 zimage/h3/h3t 请求均通过，未见误入 ComfyUI。
 - [x] 71 依赖复制与核对：`/opt/sd.cpp`（1.4G，`sd-server` SHA-256 `ce7efc76…` 与 70 一致）、`tela:0.5.18-ffmpeg`/`tela:0.5.18`/`raylight:2x3090`（镜像 ID 前缀 `3d162bee`/`2a2d521c`/`4e4293b5` 与 70 一致）从 70 只读复制完成；zimage/kandinsky6/tela-models/raylight-models 权重与 tools 脚本核对一致；71 ASR venv `huggingface-hub 0.34.4`、`numpy 2.2.6`、`soundfile 0.13.1`、`hf-xet 1.8.2`，`qwen_asr`/worker 导入通过，`asr-multi` 重启后生效。
 - [x] 71 ASR `qwen3-asr-1.7b` 真实转写：HTTP 200 13.9s（租约 grp-74ef8b，完成后清空，无 `asr_results` 测试残留）。
@@ -255,13 +256,14 @@ group = {
 |---|---|---|
 | 0 | 0.39.88 部署：ASR/TTS/IMG 释放核验仅判定本域残留进程 | **已完成并已部署 50/71/70（2026-12-17，代码 HEAD `7338f2f`）** |
 | A | 71 清理 ComfyUI-only 模型 + 只读复制依赖 + ASR venv 修复 + 配置校正 | **已完成并实测通过（2026-12-18）：依赖复制/核对、venv 修复、rev17 配置；71 zimage/h3/h3t、h3v/k6 与 qwen3-asr 真实 200；其余 4 个 ASR 模型待验** |
-| B | IMG/VID 按组并行：同模型多组服务/容器/端口隔离、`users==0` 干完退租、组级心跳指标 | **已实现并随 0.39.89–0.39.93 部署（最终代码 HEAD `1cc9069`）；独立复审 Approved；真实节点 70 h3t 动态容器 2 并发、70 h3ray 双卡整组、70 TTS 双组已通过；跨 70/71 同模型/跨域并发/base 真实重启接管待验** |
+| B | IMG/VID 按组并行：同模型多组服务/容器/端口隔离、`users==0` 干完退租、组级心跳指标 | **已实现并随 0.39.89–0.39.93 部署（最终代码 HEAD `1cc9069`）；独立复审 Approved；真实节点 70 h3t 动态容器 2 并发、70 h3ray 双卡整组、70 TTS 双组、71 同卡跨域互斥（IMG↔ASR）已通过；跨 70/71 同模型并行、其它域跨域组合与 base 真实重启接管待验** |
 | C | TTS 同模型多组/容量、组级心跳与释放核验端到端验证 | **部分验收（`qwen3-tts` 2 并发双组通过）；其余 11 模型多组/容量复用待验** |
-| D | 测试、独立审查、维护窗口部署与 §8 验收 | **0.39.89–0.39.93 与 `backend=direct` 切换部署完成（`1cc9069` 聚焦 276 passed / 16 subtests；完整 pytest `10 failed / 1873 passed / 598 subtests`，失败恰为既有基线）；独立复审 Approved；主要真实节点验收通过，剩余项见 §8** |
+| D | 测试、独立审查、维护窗口部署与 §8 验收 | **0.39.89–0.39.93 与 `backend=direct` 切换部署完成（`1cc9069` 聚焦 276 passed / 16 subtests；完整 pytest `10 failed / 1873 passed / 598 subtests`，失败恰为既有基线）；独立复审 Approved；主要真实节点验收通过（含 71 同卡跨域互斥、数据清理无残留），剩余项见 §8；最终生产版本 0.39.93（三机）** |
 
 补充记录（2026-12-18）：
 - 0.39.89 部署：三机落位 `app.py`、`queue_sched.py`、`tts_multi/gateway.py`（50 无 tts），备份 `.bak-20261218-0.39.88-before-9bbd24e`；重启 `imagehub-center`，71/70 重启 `imagehub`/`tts-multi`/`asr-multi`；三机 `/api/version=0.39.89`、哈希一致，日志仅既有 `ss` 警告。
 - 0.39.90 部署：仅 `app.py` 落位三机，备份 `.bak-20261218-0.39.89-before-a8a1ee8`；三机 `/api/version=0.39.90`、11/11/8 文件哈希一致；`imagehub-center` Traceback 0，节点仅既有 `ss` 警告。
 - 0.39.91–0.39.93 部署（均维护窗口 engage→verify 3 次空闲→部署→verify 3 次空闲→release）：0.39.91（`990603b`）状态目录 `/tmp/aster-win-03991.Zk1Hn5`（已 release 删除 state），仅 `app.py` 落位 50/71/70，备份 `.bak-20261218-0.39.90-before-990603b`，三机版本 0.39.91；0.39.92（`34c837b`）目录 `/tmp/aster-win-03992.RqCXmo`，仅 `app.py`，备份 `.bak-20261218-0.39.91-before-34c837b`，三机版本 0.39.92；0.39.93（`1cc9069`）目录 `/tmp/aster-win-03993.muwy42`，仅 `app.py`，备份 `.bak-20261218-0.39.92-before-1cc9069`，三机版本 0.39.93。
 - 节点配置切换：70/71 `settings.json` `backend` 由 `comfy` 改为 `direct`（备份 `/opt/vLLM/imagehub/settings.json.bak-20261218-before-backend-direct`），维护窗口目录 `/tmp/aster-win-backend.PYDoMR`，仅重启 71/70 `imagehub`；变更后心跳 71 IMG 3/VID 2、70 IMG 13/VID 5，全部 `available=true`。
-- 真实节点验收见 §3.3（71 IMG/VID/ASR、70 TTS 双组、70 h3t 动态容器双组、70 h3ray 双卡整组；测试后清理，`lease=[]`）。本次（2026-12-18）仅更新文档，未部署新代码；`1cc9069` 聚焦 276 passed / 16 subtests；完整 pytest `10 failed / 1873 passed / 598 subtests`（失败恰为既有基线 library_perf 2、tts_bff 2、tts_history 6；相对 0.39.90 `a8a1ee8` 的 1870 passed 新增 3 个通过用例）；`py_compile` 通过；剩余非阻塞 Minor 见 §3.3。
+- 真实节点验收见 §3.3（71 IMG/VID/ASR、70 TTS 双组、70 h3t 动态容器双组、70 h3ray 双卡整组、71 同卡跨域互斥；测试后清理，`lease=[]`）。本次（2026-12-18）仅更新文档，未部署新代码；`1cc9069` 聚焦 276 passed / 16 subtests；完整 pytest `10 failed / 1873 passed / 598 subtests`（失败恰为既有基线 library_perf 2、tts_bff 2、tts_history 6；相对 0.39.90 `a8a1ee8` 的 1870 passed 新增 3 个通过用例）；`py_compile` 通过；剩余非阻塞 Minor 见 §3.3。
+- 最终验收补记（文档 HEAD 后补）：71 同卡跨域互斥——drain `srv-70` 后在 71 GPU0 并发发起 IMG `zimage` 与 ASR `qwen3-asr-1.7b`，中心先授 IMG 组 grp-6ceb6d，IMG 200（23.3s）并释放后，再授 ASR 组 grp-74ef8b，ASR 200（38.7s），最终 `leases=[]`；测试图片与 `asr_results` 行已清理（`asr_results` 恢复 8、`jobs`=15、`tts_audio`=116，无残留）。真实 `systemctl restart imagehub` 会停止 cgroup 内子服务，重启后无运行中服务可接管，动态/base 实例重启接管由单元测试覆盖。最终生产版本 0.39.93（三机）。
