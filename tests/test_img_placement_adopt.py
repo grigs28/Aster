@@ -1459,6 +1459,7 @@ def test_superseded_same_gpu_entry_releases_while_new_binding_runs(monkeypatch):
 
 def test_img_vid_model_heartbeat_cold_groups_available_and_parseable(monkeypatch):
     monkeypatch.setitem(imagehub._settings, "img_models", {})
+    monkeypatch.setattr(imagehub, "_model_ready", lambda _k: True)
     _configure_model(monkeypatch, "zimage", [0], {"0": 1}, 1)
     _configure_model(monkeypatch, "qwen", [0, 1], {"0": 1, "1": 1}, 2,
                      cards=2)
@@ -1516,10 +1517,11 @@ def test_img_model_heartbeat_does_not_treat_ledger_parallel_as_running_parallel(
     q = by[("qwen", _group_id("IMG", "qwen", [1]))]
     assert z["loaded"] is True and z["actual_gpus"] == [0]
     assert z["active"] == 1 and z["queue"] == 0
-    # 账本有 qwen resident，但 qwen 服务并未运行：不得冒充并行加载/占卡
+    # 账本有 qwen resident，但 qwen 服务并未运行：不得冒充并行加载/占卡；
+    # 模型级 active/queue/oldest 只归属实际加载组，未加载组为 0
     assert q["loaded"] is False and q["actual_gpus"] == []
-    assert q["active"] == 0 and q["queue"] == 2
-    assert q["oldest_wait_s"] == 4.5
+    assert q["active"] == 0 and q["queue"] == 0
+    assert q["oldest_wait_s"] == 0.0
     assert z["group_id"] != q["group_id"]
 
 
@@ -1550,6 +1552,7 @@ def test_img_model_heartbeat_comfy_and_wrong_gpu_not_loaded(monkeypatch):
 
 def test_domain_observation_attaches_img_vid_models(monkeypatch):
     monkeypatch.setitem(imagehub._settings, "img_models", {})
+    monkeypatch.setattr(imagehub, "_model_ready", lambda _k: True)
     _configure_model(monkeypatch, "zimage", [0], {"0": 1}, 1)
     monkeypatch.setattr(imagehub, "_node_sched_targets", lambda: {})
     monkeypatch.setattr(imagehub, "_node_obs_enabled_img_vid_domains",
@@ -1577,6 +1580,7 @@ def test_domain_observation_attaches_img_vid_models(monkeypatch):
 
 def test_vid_pool_model_heartbeat_attributes_real_alive_slots(monkeypatch):
     monkeypatch.setitem(imagehub._settings, "img_models", {})
+    monkeypatch.setattr(imagehub, "_model_ready", lambda _k: True)
     _configure_model(monkeypatch, "h3v", [0, 1], {"0": 1, "1": 1}, 2,
                      cards=1)
     monkeypatch.setattr(imagehub, "_svc_alive_cached",
@@ -1598,6 +1602,9 @@ def test_vid_pool_model_heartbeat_attributes_real_alive_slots(monkeypatch):
     g1 = [e for e in entries if e["group_id"] == _group_id("VID", "h3v", [1])]
     assert len(g1) == 1
     assert g1[0]["loaded"] is False and g1[0]["actual_gpus"] == []
+    # 模型级 active/queue/oldest 只归属实际加载组，未加载组为 0
+    assert g1[0]["active"] == 0 and g1[0]["queue"] == 0
+    assert g1[0]["oldest_wait_s"] == 0.0
     assert g1[0]["available"] is True
     for e in entries:
         assert placement.parse_model_heartbeat(e) is not None

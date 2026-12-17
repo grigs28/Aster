@@ -648,6 +648,11 @@ def _clean_img_models(raw, allowed_gpus=None):
         except (TypeError, ValueError):
             cards = len(gpus) or 1
         cards = max(1, min(16, cards))
+        if m == "h3v" or (isinstance(m, str) and m.startswith("k6")):
+            # Tela/k6 实例池每卡一组：cards 固定 1（兼容旧配置自动规范化）
+            cards = 1
+        if m == "h3ray" and not disabled and cards != 2:
+            raise HTTPException(400, "Raylight 双卡必须 cards=2")
         raw_conc = cfg.get("concurrency")
         if raw_conc is None or isinstance(raw_conc, bool):
             conc = _derive_conc(cards, per, workers, len(gpus), 1)
@@ -695,7 +700,10 @@ def _clean_tts_models(raw, allowed_gpus=None, base=None):
     for m in TTS_CFG_MODELS:
         cfg = base.get(m) or {}
         if cfg:
-            out[m] = dict(cfg)
+            item = dict(cfg)
+            # TTS 每个实例只占一张卡：cards 固定 1（含旧 base 行规范化）
+            item["cards"] = 1
+            out[m] = item
     for m, cfg in (raw or {}).items():
         if m not in TTS_CFG_MODELS:
             continue
@@ -732,11 +740,8 @@ def _clean_tts_models(raw, allowed_gpus=None, base=None):
                     per[str(gi)] = ni
                 if per:
                     workers = max(per.values())
-            try:
-                cards = int(cfg.get("cards") or 1)
-            except (TypeError, ValueError):
-                cards = 1
-            cards = max(1, min(16, cards))
+            # TTS cards 固定 1（规范化，不保留多卡组形状）
+            cards = 1
             raw_conc = cfg.get("concurrency")
             if raw_conc is None or isinstance(raw_conc, bool):
                 conc = 0
@@ -8288,17 +8293,123 @@ SERVICES["k6"]["env"]["K6_TOKEN"] = K6_TOKEN
 for _k6x in ("k6b", "k6c", "k6d"):
     SERVICES[_k6x]["env"]["K6_TOKEN"] = K6_TOKEN
 
+_COMFY_MAIN = "/opt/ComfyUI/main.py"
+_SD_CPP_SERVER = "/opt/sd.cpp/build/bin/sd-server"
+_TELA_IMAGE = "tela:0.5.18-ffmpeg"
+_RAYLIGHT_IMAGE = "raylight:2x3090"
+_SERVICE_DOCKER_IMAGES = {
+    "h3t": _TELA_IMAGE,
+    "h3v": _TELA_IMAGE,
+    "h3v2": _TELA_IMAGE,
+    "h3ray": _RAYLIGHT_IMAGE,
+}
+_DOCKER_IMAGE_CACHE = {}
+_DOCKER_IMAGE_LOCK = threading.Lock()
+_DOCKER_IMAGE_TTL_S = 30.0
+
+
+def _comfy_capable():
+    """本机是否具备 ComfyUI 运行环境（轻量文件判定，异常 fail-closed）。"""
+    try:
+        return bool(os.path.isfile(_COMFY_MAIN)
+                    and os.access(_COMFY_MAIN, os.R_OK))
+    except Exception:
+        return False
+
+
+def _docker_image_present(image, timeout=5.0):
+    """docker 镜像存在性检查：docker image inspect + TTL 缓存，异常 fail-closed。"""
+    name = str(image or "")
+    if not name:
+        return False
+    now = time.monotonic()
+    with _DOCKER_IMAGE_LOCK:
+        hit = _DOCKER_IMAGE_CACHE.get(name)
+        if hit is not None and now - float(hit[0]) < _DOCKER_IMAGE_TTL_S:
+            return bool(hit[1])
+    try:
+        res = subprocess.run(
+            ["docker", "image", "inspect", name],
+            capture_output=True, text=True, timeout=timeout)
+        ok = res.returncode == 0
+    except Exception:
+        ok = False
+    with _DOCKER_IMAGE_LOCK:
+        _DOCKER_IMAGE_CACHE[name] = (time.monotonic(), bool(ok))
+    return bool(ok)
+
+
+def _direct_service_files_ready(svc):
+    """直连 app 服务：cwd 目录存在且 app 模块文件可定位。"""
+    cwd = svc.get("cwd")
+    if not cwd or not os.path.isdir(cwd):
+        return False
+    app = svc.get("app")
+    if not app:
+        return True
+    mod = str(app).split(":", 1)[0].strip()
+    if not mod:
+        return False
+    rel = mod.replace(".", os.sep) + ".py"
+    candidates = (
+        os.path.join(cwd, rel),
+        os.path.join(BASE_DIR, "services", rel),
+        os.path.join(BASE_DIR, rel),
+    )
+    return any(os.path.isfile(p) for p in candidates)
+
+
 def _model_ready(model_key):
-    """模型是否可用：服务已接入且权重文件存在"""
+    """模型是否可用：服务已接入且权重/可执行依赖真实存在。
+
+    - comfy_only：还需本机 ComfyUI 能力（/opt/ComfyUI/main.py）；
+    - h3：sd-server 二进制存在且可执行；
+    - h3t/h3v/h3v2：docker 镜像 tela:0.5.18-ffmpeg；
+    - h3ray：docker 镜像 raylight:2x3090；
+    - k6/k6b/c/d：cwd（/opt/kandinsky6-service）存在；
+    - 其它直连服务：cwd 与 app 模块文件可定位；
+    - 以上均要求 needs 权重路径存在；异常一律 fail-closed 返回 False。
+    """
     spec = MODELS.get(model_key)
     if not spec:
         return False
-    if spec.get("comfy_only"):
-        return all(os.path.exists(p) for p in spec.get("needs", []))
-    svc = SERVICES.get(spec["svc"], {})
-    if svc.get("pending") or not (svc.get("app") or svc.get("cmd")):
+    try:
+        if spec.get("comfy_only"):
+            if not _comfy_capable():
+                return False
+            return all(os.path.exists(p) for p in spec.get("needs", []))
+        svc_key = spec.get("svc")
+        svc = SERVICES.get(svc_key, {})
+        if svc.get("pending") or not (svc.get("app") or svc.get("cmd")):
+            return False
+        if not all(os.path.exists(p) for p in svc.get("needs", [])):
+            return False
+        if svc_key in _SERVICE_DOCKER_IMAGES:
+            return _docker_image_present(_SERVICE_DOCKER_IMAGES[svc_key])
+        if svc_key == "h3":
+            paths = [_SD_CPP_SERVER]
+            cmd = svc.get("cmd") or []
+            if (cmd and isinstance(cmd[0], str) and cmd[0]
+                    and cmd[0] not in paths):
+                paths.append(cmd[0])
+            return any(os.path.isfile(p) and os.access(p, os.X_OK)
+                       for p in paths)
+        if svc_key in ("k6", "k6b", "k6c", "k6d"):
+            cwd = svc.get("cwd")
+            return bool(cwd and os.path.isdir(cwd))
+        if svc.get("app"):
+            return _direct_service_files_ready(svc)
+        if svc.get("cmd"):
+            cmd = svc.get("cmd") or []
+            exe = cmd[0] if cmd and isinstance(cmd[0], str) else ""
+            if not exe:
+                return False
+            if os.path.sep in exe:
+                return bool(os.path.isfile(exe) and os.access(exe, os.X_OK))
+            return True
         return False
-    return all(os.path.exists(p) for p in svc.get("needs", []))
+    except Exception:
+        return False
 
 
 MODELS = {
@@ -16688,6 +16799,9 @@ def _enrich_comfy_only_img_cfg(cfg):
     """
     if not isinstance(cfg, dict):
         return cfg
+    if cfg.get("id") in (None, "", "local") and not _comfy_capable():
+        # 本机无 ComfyUI 能力：不得合成 comfy-only 隐式共享组
+        return cfg
     domains = cfg.get("domains")
     if not isinstance(domains, dict):
         return cfg
@@ -24977,6 +25091,16 @@ def _node_obs_img_models(domain, sched_targets=None, deadline=None, clock=None):
             return True, list(comfy_gpus)
         return False, []
 
+    ready_cache = {}
+
+    def _model_preflight_ready(model):
+        if model not in ready_cache:
+            try:
+                ready_cache[model] = bool(_model_ready(model))
+            except Exception:
+                ready_cache[model] = False
+        return ready_cache[model]
+
     out = []
     for row in eff_rows:
         if not isinstance(row, dict) or row.get("enabled") is not True:
@@ -24996,6 +25120,7 @@ def _node_obs_img_models(domain, sched_targets=None, deadline=None, clock=None):
             active_total, queue_total, oldest_total = _model_queue(model)
         except Exception:
             continue
+        group_infos = []
         for g in groups:
             if not isinstance(g, dict):
                 continue
@@ -25019,16 +25144,33 @@ def _node_obs_img_models(domain, sched_targets=None, deadline=None, clock=None):
                     for e in matches)
                 or orphan_block)
             loaded, actual = _group_runtime(model, gpus)
+            group_infos.append({
+                "gid": gid, "gpus": gpus, "workers": workers,
+                "stopping": stopping, "loaded": loaded, "actual": actual,
+            })
+        if not group_infos:
+            continue
+        ready = _model_preflight_ready(model)
+        # 模型级队列/active 无组维度：只归属当前实际加载组（多组加载时取
+        # 排序首个），其它组为 0，不得把模型级数值重复写入多组。
+        attributed_gid = None
+        for info in sorted(group_infos, key=lambda x: x["gid"]):
+            if info["loaded"]:
+                attributed_gid = info["gid"]
+                break
+        for info in group_infos:
+            carries = info["gid"] == attributed_gid
             entry = {
                 "model": model,
-                "group_id": gid,
-                "active": int(active_total if loaded else 0),
-                "queue": int(queue_total),
-                "oldest_wait_s": round(float(oldest_total), 3),
-                "workers": int(workers),
-                "available": bool(not stopping),
-                "loaded": bool(loaded),
-                "actual_gpus": list(actual),
+                "group_id": info["gid"],
+                "active": int(active_total if carries else 0),
+                "queue": int(queue_total if carries else 0),
+                "oldest_wait_s": round(
+                    float(oldest_total if carries else 0.0), 3),
+                "workers": int(info["workers"]),
+                "available": bool(not info["stopping"] and ready),
+                "loaded": bool(info["loaded"]),
+                "actual_gpus": list(info["actual"]),
                 "placement_adopt": 1,
                 "center_placement": 1,
             }

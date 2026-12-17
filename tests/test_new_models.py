@@ -48,7 +48,12 @@ class NewModelTests(unittest.TestCase):
         path = os.path.join(d, "w.safetensors")
         open(path, "w").close()
         with mock.patch.dict(imagehub.MODELS["flux2klein"], {"needs": [path]}):
-            self.assertTrue(imagehub._model_ready("flux2klein"))
+            with mock.patch.object(imagehub, "_comfy_capable",
+                                   return_value=True):
+                self.assertTrue(imagehub._model_ready("flux2klein"))
+                with mock.patch.object(imagehub, "_comfy_capable",
+                                       return_value=False):
+                    self.assertFalse(imagehub._model_ready("flux2klein"))
             os.remove(path)
             self.assertFalse(imagehub._model_ready("flux2klein"))
 

@@ -113,6 +113,12 @@ def test_node_comfy_only_implicit_heartbeat_and_binding_plan(clean):
         "local_domains": {"IMG": True},
         "reserved_gpus": [],
     })
+    # 无 ComfyUI 能力时不合成隐式组、心跳不得声明 available=true
+    cfg = imagehub._cluster_local_server_cfg()
+    models = cfg["domains"]["IMG"]["models"]
+    assert "flux2klein" not in models
+    clean.setattr(imagehub, "_comfy_capable", lambda: True)
+    clean.setattr(imagehub, "_model_ready", lambda _k: True)
     cfg = imagehub._cluster_local_server_cfg()
     models = cfg["domains"]["IMG"]["models"]
     assert "flux2klein" in models
@@ -125,6 +131,23 @@ def test_node_comfy_only_implicit_heartbeat_and_binding_plan(clean):
     e = by[("flux2klein", gid)]
     assert e["workers"] == 2 and e["available"] is True
     assert e["loaded"] is False and e["actual_gpus"] == []
+    # 无 ComfyUI 能力时即使显式配置也保持心跳 available=false
+    clean.setattr(imagehub, "_comfy_capable", lambda: False)
+    clean.setattr(imagehub, "_model_ready", lambda _k: False)
+    explicit = {"flux2klein": {"enabled": True, "gpus": [0, 1],
+                               "workers": 1, "cards": 2,
+                               "concurrency": 1}}
+    clean.setitem(imagehub._settings, "img_models", explicit)
+    entries_off = imagehub._node_obs_img_models("IMG", sched_targets={})
+    match_off = [x for x in entries_off
+                 if x["group_id"] == gid and x["model"] == "flux2klein"]
+    assert match_off and all(x["available"] is False for x in match_off)
+    clean.setattr(imagehub, "_comfy_capable", lambda: True)
+    clean.setattr(imagehub, "_model_ready", lambda _k: True)
+    clean.setitem(imagehub._settings, "img_models", {
+        "qwen": {"enabled": True, "gpus": [0, 1], "workers": 1,
+                 "cards": 2, "concurrency": 1},
+    })
     clean.setattr(imagehub, "_comfy_visible_gpus", lambda: [0, 1])
     plan = imagehub._img_group_binding_plan(
         {"placement_id": "plc_f1", "model": "flux2klein",
