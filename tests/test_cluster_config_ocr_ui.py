@@ -1229,6 +1229,57 @@ class ClusterConfigOcrUITests(unittest.TestCase):
         self.assertEqual(r["k6DisabledEmpty"], "")
         self.assertIn("k6", r["k6EnabledFive"])
 
+    def test_vid_disabled_domain_skips_model_table_validation(self):
+        body = """
+  sandbox.SRV_DRW = {isLocal: false,
+                     managedDirty: {VID: true, TTS: true},
+                     managed: {VID: true, TTS: true}};
+  calls.result = {
+    vidDisabledWithModels: sandbox.srvDrawerValidate(
+      {domains: {VID: {enabled: false, managed: true,
+                       models: {h3ray: {enabled: true, gpus: [0]}}}}}),
+    vidDisabledNoModels: sandbox.srvDrawerValidate(
+      {domains: {VID: {enabled: false, managed: true}}}),
+    vidEnabledNoModels: sandbox.srvDrawerValidate(
+      {domains: {VID: {enabled: true, managed: true}}}),
+    ttsDisabled: sandbox.srvDrawerValidate(
+      {domains: {TTS: {enabled: false, managed: true, models: {},
+                       tts_gpu_workers: {}}}}),
+  };
+"""
+        out = self._run_functions(("srvDrawerValidate",), body)
+        r = out["result"]
+        self.assertEqual(r["vidDisabledWithModels"], "")
+        self.assertEqual(r["vidDisabledNoModels"], "")
+        self.assertIn("中心管理", r["vidEnabledNoModels"])
+        self.assertEqual(r["ttsDisabled"], "")
+
+    def test_vid_disabled_row_save_payload_keeps_disabled_rows(self):
+        server = {
+            "id": "srv-vid-disabled", "label": "VID 禁用行", "online": True,
+            "gpus": [{"index": 0}, {"index": 1}], "reserved_gpus": [],
+            "domains": {"VID": {
+                "enabled": True, "managed": True,
+                "models": {"h3ray": {
+                    "gpus": [0, 1], "workers": 1, "cards": 2,
+                    "concurrency": 1,
+                    "workers_map": {"0": 1, "1": 1}}}}},
+        }
+        body = """
+  sandbox.SRV_MODELS.VID = ['h3v', 'h3ray', 'k6'];
+  sandbox.srvDrawerOpen(%(server)s);
+  sandbox.srvDrawerTab('VID');
+  sandbox.srvDrawerEnabled({dataset: {drven: 'VID|h3ray'},
+                            checked: false});
+  const saved = sandbox.srvDrawerBody();
+  const bad = sandbox.srvDrawerValidate(saved);
+  calls.result = {row: saved.domains.VID.models.h3ray, bad};
+""" % {"server": json.dumps(server, ensure_ascii=False)}
+        out = self._run_functions(self.BODY_FUNCS, body)
+        result = out["result"]
+        self.assertEqual(result["bad"], "")
+        self.assertEqual(result["row"]["enabled"], False)
+
     def test_local_drawer_hint_stays_unchanged(self):
         server = self._server()
         server["local"] = True

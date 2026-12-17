@@ -3640,6 +3640,8 @@ function srvDrawerValidate(body){
     if(!item) continue;
     const ocrDomain = k === "OCR" || k === "PADDLEOCR";
     const modelSave = SRV_DRW.managedDirty[k] && SRV_DRW.managed[k];
+    // 域整体未启用时只保存域开关，不校验/要求模型表
+    if(!ocrDomain && item.enabled !== true) continue;
     if(ocrDomain && item.models){
       const invalid = [];
       SRV_MODELS[k].forEach(m => {
