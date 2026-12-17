@@ -19365,7 +19365,7 @@ def _img_group_new_entry_locked(meta, dom, plan, lid, ep, exp, users=1,
         "never_bound": not resident,
         "plan_svc": (plan or {}).get("svc"),
         "accepting": True, "stopping": False, "releasing": False,
-        "center_released": False,
+        "release_pending": False, "center_released": False,
         "orphan_only": bool(orphan_only), "created": time.time(),
     }
     key = str(store_key) if store_key is not None else str(lid)
@@ -19600,6 +19600,7 @@ def _img_adopt_placement(request, domain, model=None, backend=None):
                     entry["accepting"] = True
                     entry["stopping"] = False
                     entry["releasing"] = False
+                    entry["release_pending"] = False
                     if entry.get("superseded_by"):
                         # 服务已被同服务的新组接管：重新 adopt 后等待重新绑定
                         entry["superseded_by"] = None
@@ -19751,6 +19752,7 @@ def _img_group_bind_ctx(svc_key):
             replaced.append(copy.deepcopy(other))
         entry["resident"] = True
         entry["never_bound"] = False
+        entry["release_pending"] = False
         entry["svc"] = svc_key
         entry["svc_gpus"] = list(actual)
     for item in replaced:
@@ -19852,6 +19854,15 @@ def _img_group_svc_slots(svc_key):
     return _IMG_POOL_SERVICES.get(svc_key, (svc_key,))
 
 
+def _img_group_plan_containers(svc_key):
+    containers = []
+    for slot in _img_group_svc_slots(svc_key):
+        svc = SERVICES.get(slot) or {}
+        if svc.get("container"):
+            containers.append(svc["container"])
+    return containers
+
+
 def _img_pool_active_slots(svc_key):
     """实例池当前实际存在的槽（与 SlotPool 的 slots_fn 一致）。"""
     try:
@@ -19882,15 +19893,26 @@ def _img_group_release_verified(entry):
     if sup:
         with _IMG_GROUPS_LOCK:
             new_entry = _IMG_GROUPS.get(str(sup))
-            if (new_entry is not None and new_entry is not entry
-                    and new_entry.get("resident")
-                    and not new_entry.get("releasing")
-                    and new_entry.get("svc") == svc_key):
-                # 服务实例已被同服务的新组接管：旧组不再占用资源
-                return True
+        if (new_entry is not None and new_entry is not entry
+                and new_entry.get("resident")
+                and not new_entry.get("releasing")
+                and new_entry.get("svc") == svc_key):
+            try:
+                new_gpus = set(int(g) for g in (new_entry.get("gpus") or []))
+            except (TypeError, ValueError):
+                new_gpus = set()
+            # 仅当新旧组卡集合完全一致，且旧组卡确实无计算进程、容器已停时
+            # 才认可资源已由新组接管；否则走正常卸载核验流程
+            if new_gpus == gpus:
+                containers = _img_group_plan_containers(svc_key)
+                if (not containers
+                        or _img_containers_stopped(containers) is True):
+                    if _img_group_gpus_clear(gpus):
+                        return True
     if entry.get("never_bound") and not entry.get("resident"):
         # 从未绑定过服务（不可变标志）：其方案服务（含同模型池槽）若仍在组卡上
-        # 运行或用卡未知，不放行；启动失败路径已由 acquire_model 清理残留实例
+        # 运行或用卡未知，不放行；启动失败路径已由 acquire_model 清理残留实例；
+        # 仍须 nvidia-smi 确认组卡无计算进程且容器已停，不得 fail-open
         for slot in _img_group_svc_slots(svc_key):
             if not svc_alive(slot, timeout=2):
                 continue
@@ -19898,7 +19920,10 @@ def _img_group_release_verified(entry):
                 cur = _SERVICE_GPUS.get(slot)
             if cur is None or set(int(g) for g in cur) & gpus:
                 return False
-        return True
+        containers = _img_group_plan_containers(svc_key)
+        if containers and _img_containers_stopped(containers) is not True:
+            return False
+        return _img_group_gpus_clear(gpus)
     if svc_key == "comfy":
         if _comfy_running(2):
             try:
@@ -19915,11 +19940,7 @@ def _img_group_release_verified(entry):
             cur = _SERVICE_GPUS.get(slot)
         if cur is None or set(int(g) for g in cur) & gpus:
             return False                   # 仍在组卡上运行，或用卡未知
-    containers = []
-    for slot in _img_group_svc_slots(svc_key):
-        svc = SERVICES.get(slot) or {}
-        if svc.get("container"):
-            containers.append(svc["container"])
+    containers = _img_group_plan_containers(svc_key)
     if containers and _img_containers_stopped(containers) is not True:
         return False
     return _img_group_gpus_clear(gpus)
