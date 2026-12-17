@@ -167,8 +167,10 @@ def validate_rows(rows):
             errors.append(f"row {i}: coverage不在{sorted(allowed_coverage)}")
         if r["source"] == "bff" and r["coverage"] == "known_contract" \
                 and not r["path"].startswith("/api/tts/gw/") \
+                and not r["path"].startswith("/ocr/mineru/") \
+                and not r["path"].startswith("/paddleocr/") \
                 and r["path"] != "/api/cluster/agent/install.sh":
-            errors.append(f"row {i}: BFF known_contract仅用于TTS透传子路径或公开install.sh")
+            errors.append(f"row {i}: BFF known_contract仅用于TTS透传子路径/OCR-PA中心命名空间/公开install.sh")
     return errors
 
 
@@ -397,16 +399,16 @@ def make_tts_gw_contract_row(method, gateway_path, admin_paths, lease_paths):
 def _asr_row(method, path):
     if path == "/api/asr/history":
         return _base(
-            "bff", method, path, "ASR", "center_domain_url_fallback", "srv-70",
+            "bff", method, path, "ASR", "center_asr_history", "shared_asr_results",
             "srv-70：asr_results（SQLite/openGauss，有owner、server_id）；"
             "节点角色按owner+本节点server_id（含空server_id旧行）过滤并按"
             "created DESC,id DESC稳定排序；输入音频不作为结果文件保存",
-            "srv-70",
-            "普通用户按owner过滤（不可见他人/旧无owner行），管理员在节点范围内看全局；"
+            "shared_asr_results",
+            "普通用户按owner过滤（不可见他人/旧无owner行），管理员看全局；"
             "GET仅Bearer/session，响应Cache-Control private,no-store",
-            "节点按本机server_id定位；中心切换路由后需按owner聚合/指定server_id，"
-            "不能切节点冒充完整历史",
-            "pending_origin",
+            "不按域目标转发：中心直接查共享asr_results按owner过滤/稳定排序/分页，"
+            "节点角色继续按本机server_id定位",
+            "partial_center_history_owner_filter",
         )
     if path == "/api/asr/history/batch-delete":
         owner = ("普通用户仅删自己的且属于本节点server_id的行；管理员可删他人/无owner"
@@ -418,9 +420,9 @@ def _asr_row(method, path):
     elif path == "/api/asr/history/clear":
         owner = ("仅管理员；按本节点server_id（含空server_id旧行）清空，不误删他节点行；"
                  "节点身份未知时只清空server_id旧行")
-        storage = ("srv-70：asr_results（SQLite/openGauss，有owner、server_id）；"
-                   "按本节点server_id（含空server_id旧行）定位")
-        switch = "单节点清空只作用于本节点范围，不得当作全集群清空"
+        storage = ("中心共享asr_results（SQLite/openGauss，有owner、server_id）；"
+                   "节点按本节点server_id（含空server_id旧行）定位")
+        switch = "不按域目标转发：只在接收节点按本节点范围清空，不得当作全集群清空"
     elif path in {"/api/asr/models", "/api/asr/preload"}:
         owner = "模型只读或管理员预热；无业务owner；带placement头明确拒绝"
         storage = "srv-70：ASR网关worker/模型进程状态；无业务结果"
@@ -429,6 +431,10 @@ def _asr_row(method, path):
         owner = "写入asr_results时owner=_request_identity、server_id来自placement/本节点身份；网关同步任务无独立owner"
         storage = ASR_STORAGE
         switch = "同步响应不建job映射/无结果回查；历史按执行节点记录server_id"
+    if path in ("/api/asr/history/batch-delete", "/api/asr/history/clear"):
+        return _base("bff", method, path, "ASR", "center_asr_history",
+                     "shared_asr_results", storage, "shared_asr_results",
+                     owner, switch, "partial_center_history_owner_filter")
     return _base("bff", method, path, "ASR", "center_domain_url_fallback",
                  "srv-70", storage, "srv-70", owner, switch, "pending_origin")
 
@@ -689,7 +695,61 @@ def _cluster_adopt_row(method, path):
     )
 
 
+_CENTER_HISTORY_PATHS = {
+    "/api/history", "/api/history/batch-delete", "/api/history/{job_id}",
+    "/api/jobs/{job_id}", "/image/{filename}", "/thumb/{filename}",
+}
+
+
+def _center_history_row(method, path):
+    if path in ("/image/{filename}", "/thumb/{filename}"):
+        storage = ("中心DB cluster_objects按(domain=IMG,kind=image/thumbnail)"
+                   "定位原节点文件；文件仍在原执行节点OUTPUT_DIR/THUMB_DIR")
+        owner = ("登录会话/API Key；普通用户仅自己对象，管理员可见全局含旧无owner；"
+                 "匿名401")
+        switch = ("不按域目标转发：按对象server_id经Agent回源原节点内部对象接口，"
+                  "源不可达失败，禁止换节点假查；旧无owner文件仅管理员可见")
+    else:
+        storage = ("中心DB cluster_objects（domain=IMG,kind=job）共享元数据；"
+                   "旧jobs表首次访问幂等回填owner=NULL（仅管理员），原节点保留结果内容")
+        owner = ("登录会话/API Key；普通用户按owner过滤，管理员看全局含旧无owner；"
+                 "匿名401；删除再次鉴权")
+        switch = ("不按域目标转发：列表查共享元数据统一owner过滤/排序/分页，"
+                  "详情/删除按对象server_id先回源原节点并再次鉴权后确认，再删索引；"
+                  "源不可达不换机假查/不换机重放")
+    return _base("bff", method, path, "IMG", "center_history",
+                 "per_object_server_id", storage, "per_object_server_id",
+                 owner, switch, "partial_center_history_owner_filter")
+
+
+def _ocr_center_namespace_row(route):
+    domain = route["domain"]
+    port = route["target_port"]
+    prefix = "/ocr/mineru" if domain == "OCR" else "/paddleocr"
+    kind = route["kind"]
+    obj_kind = route["object_kind"]
+    return _base(
+        "bff", route["method"], route["path"], domain,
+        "center_namespace_placement", "per_placement_candidate",
+        (f"中心命名空间 {prefix}* 剥前缀回源节点{domain}网关:{port}"
+         f"（kind={kind},object_kind={obj_kind},model={route['model']},"
+         "target_port=" + str(port) + "）；中心预分配不可变租约组并注入8个受信头；"
+         "task/结果对象经cluster_objects定位"),
+        "per_object_server_id_or_placement_server",
+        ("SSO会话或API Key（匿名401，误分类/未确认路径404）；客户端X-Aster-*"
+         "头一律剥离，中心只从placement记录注入 placement/request/attempt+5个"
+         "形状头；owner由placement推导，读取/删除按owner与原节点再鉴权；旧无owner"
+         "仅管理员"),
+        ("中心放置器按(domain,model)自动候选并预分配不可变组，不读domain_targets/"
+         "不回退DOMAIN_URL；已发送失败/超时不换机重放；对象读写按对象server_id硬约束"
+         "回源并重写local_id，任务列表按owner聚合；外部引擎/adopt未验收前不得宣称已上线"),
+        "pending_external_contract", coverage="known_contract",
+    )
+
+
 def make_bff_row(method, path, domain_rules):
+    if path in _CENTER_HISTORY_PATHS:
+        return _center_history_row(method, path)
     if path.startswith("/api/cluster/objects") \
             or path.startswith("/api/objects/"):
         return _cluster_object_row(method, path)
@@ -704,6 +764,9 @@ def make_bff_row(method, path, domain_rules):
     if path == "/api/servers/videos" or path.startswith("/api/servers/videos/") \
             or (path.startswith("/api/servers/{sid}/video/")):
         return _vid_admin_row(method, path)
+    if path in ("/api/asr/history", "/api/asr/history/batch-delete",
+                "/api/asr/history/clear"):
+        return _asr_row(method, path)
     if path in {"/api/config/status", "/api/internal/preload"}:
         return _node_local_row(method, path, "MULTI")
     if path == "/api/internal/image/release":
@@ -894,6 +957,10 @@ def generate_rows():
     rows.extend(make_paddle_row(method, path)
                 for method, path in (("POST", "/layout-parsing"),
                                      ("POST", "/ocr"), ("GET", "/health")))
+    contract = json.loads(
+        (ROOT / "docs" / "contracts" / "ocr-paddleocr-routes.json")
+        .read_text(encoding="utf-8"))
+    rows.extend(_ocr_center_namespace_row(r) for r in contract["routes"])
     return sorted(rows, key=lambda r: (r["source"], r["path"], r["method"]))
 
 

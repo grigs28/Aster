@@ -421,8 +421,8 @@ class OcrCenterForwardTests(_CenterBase):
             req.full_url,
             "http://192.168.0.70:5578/agent/proxy/5555/file_parse?x=1%2B2")
         self.assertEqual(req.get_method(), "POST")
-        self.assertEqual(req.data, body)
         hdrs = {k.lower(): v for k, v in req.header_items()}
+        self.assertEqual(int(hdrs["content-length"]), len(body))
         self.assertEqual(hdrs["x-aster-model"], "mineru")
         self.assertEqual(hdrs["x-aster-group-id"],
                          placement.make_group_id("OCR", "mineru", [0]))
@@ -1134,6 +1134,52 @@ class CenterPlacementBehaviorTests(_CenterBase):
             imagehub._forward_make_request_ids(long_owner)
         self.assertEqual(ctx.exception.status_code, 401)
 
+
+    def test_cancel_before_send_aborts_unsent_and_releases_new_group(self):
+        import asyncio as _aio
+        self._ocr_server()
+        body = b'{"x":1}'
+        headers = [(b"host", b"192.168.0.50:8443"),
+                   (b"content-type", b"application/json")]
+        scope = {
+            "type": "http", "asgi": {"version": "3.0"},
+            "http_version": "1.1", "method": "POST", "scheme": "https",
+            "path": "/ocr/mineru/file_parse",
+            "raw_path": b"/ocr/mineru/file_parse",
+            "query_string": b"", "headers": headers,
+            "client": ("127.0.0.1", 40000),
+            "server": ("127.0.0.1", 5569),
+            "session": {"user": {"id": "1", "username": "alice",
+                                 "is_admin": False}},
+        }
+        sent = {"done": False}
+
+        async def receive():
+            if sent["done"]:
+                return {"type": "http.disconnect"}
+            sent["done"] = True
+            return {"type": "http.request", "body": body, "more_body": False}
+        req = Request(scope, receive)
+
+        async def cancelled_threadpool(func):
+            raise _aio.CancelledError()
+        with mock.patch.object(imagehub, "run_in_threadpool",
+                               cancelled_threadpool):
+            async def go():
+                with self.assertRaises(_aio.CancelledError):
+                    await imagehub._center_forward(
+                        req, lambda r: (_ for _ in ()).throw(AssertionError()))
+            _aio.run(go())
+        self.assertEqual(self.opener.requests, [])
+        mgr = imagehub._get_placement_manager()
+        placements = list(mgr._placements.values())
+        self.assertEqual(len(placements), 1)
+        self.assertEqual(placements[0]["state"], "CENTER_PLACEMENT_ABORTED")
+        self.assertTrue(placements[0]["reservation_released"])
+        self.assertTrue(all(l["state"] == "released"
+                            for l in imagehub._cluster_leases.values()))
+        self.assertEqual(imagehub._forward_active_count(), 0)
+
     def test_legacy_headerless_node_requests_blocked_when_placement_group_active(self):
         import copy as _copy
         old_role = imagehub.APP_ROLE
@@ -1187,6 +1233,552 @@ class CenterPlacementBehaviorTests(_CenterBase):
             with imagehub._ASR_GROUPS_LOCK:
                 imagehub._ASR_GROUPS.clear()
                 imagehub._ASR_GROUPS.update(old_asr_groups)
+
+
+class OcrLocatorSecurityTests(_CenterBase):
+    def _setup_work(self):
+        self._ocr_server("srv-70", "192.168.0.70", "tok-70",
+                         gpus=(0, 1, 2))
+        srv71 = self._server(
+            "srv-71", "192.168.0.71", "tok-71", gpus=(0, 1, 2),
+            domains={
+                "OCR": {"enabled": True, "models": {
+                    "mineru": {"enabled": True, "gpus": [0, 1, 2],
+                               "workers": 1, "cards": 1, "concurrency": 1}}},
+                "PADDLEOCR": {"enabled": True, "models": {
+                    "vl": {"enabled": True, "gpus": [0], "workers": 1,
+                           "cards": 1, "concurrency": 1},
+                    "v6": {"enabled": True, "gpus": [1], "workers": 1,
+                           "cards": 1, "concurrency": 1}}},
+            })
+        imagehub._settings["servers"].append(srv71)
+        self._agent("srv-71")
+        self._heartbeat("srv-71", "OCR", "mineru", gpus=(0,))
+        self._heartbeat("srv-71", "PADDLEOCR", "vl", gpus=(0,))
+        self._heartbeat("srv-71", "PADDLEOCR", "v6", gpus=(1,))
+        self.h = self._session_headers()
+        return self._insert_object(
+            server_id="srv-71", kind="upload", local_id="up-hard",
+            local_path="/api/upload_with_progress/up-hard", owner="user:1")
+
+    def _post_work(self, body, content_type="application/json",
+                   target="/ocr/mineru/api/queue/start",
+                   extra_headers=None):
+        headers = {**self.h, "Content-Type": content_type}
+        if extra_headers:
+            headers.update(extra_headers)
+        return self.client.post(target, content=body, headers=headers)
+
+    def test_large_json_locator_full_scan_hard_constraint(self):
+        oid = self._setup_work()
+        pad = "A" * (2 * 1024 * 1024)
+        body = json.dumps({
+            "file": pad, "object_id": oid,
+        }).encode()
+        self.assertGreater(len(body), 2 * 1024 * 1024)
+        r = self._post_work(body)
+        self.assertEqual(r.status_code, 200, r.text)
+        req = self.opener.requests[-1]
+        self.assertTrue(req.full_url.startswith(
+            "http://192.168.0.71:5578/agent/proxy/5555/api/queue/start"))
+        hdrs = {k.lower(): v for k, v in req.header_items()}
+        self.assertEqual(int(hdrs["content-length"]), len(body))
+        self.assertEqual(hdrs["x-aster-model"], "mineru")
+
+    def test_nested_json_locator_and_duplicate_or_conflict_fail_closed(self):
+        oid = self._setup_work()
+        # JSON 内嵌 locator 仍做归属硬约束（即使不在顶层）
+        r = self._post_work(json.dumps(
+            {"input": {"meta": {"object_id": oid}}}).encode())
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertTrue(self.opener.requests[-1].full_url.startswith(
+            "http://192.168.0.71:5578/agent/proxy/5555/"))
+        before = len(self.opener.requests)
+        # JSON 重复 key
+        raw = ('{"object_id":%s,"object_id":%s}'
+               % (json.dumps(oid), json.dumps(oid))).encode()
+        r = self._post_work(raw)
+        self.assertEqual(r.status_code, 400, r.text)
+        # 查询与 body 重复同一 locator
+        r = self.client.post(
+            f"/ocr/mineru/api/queue/start?object_id={oid}",
+            content=json.dumps({"object_id": oid}).encode(),
+            headers={**self.h, "Content-Type": "application/json"})
+        self.assertEqual(r.status_code, 400, r.text)
+        # 同一 query key 重复
+        r = self.client.post(
+            f"/ocr/mineru/api/queue/start?object_id={oid}&object_id={oid}",
+            content=b"{}",
+            headers={**self.h, "Content-Type": "application/json"})
+        self.assertEqual(r.status_code, 400, r.text)
+        # 不同 locator key 指向不同对象（跨节点）：冲突 400
+        oid2 = self._insert_object(
+            server_id="srv-70", kind="file", local_id="file-70",
+            local_path="/api/v1/files/file-70/assets", owner="user:1")
+        r = self._post_work(json.dumps(
+            {"object_id": oid, "file_id": oid2}).encode())
+        self.assertEqual(r.status_code, 400, r.text)
+        self.assertEqual(len(self.opener.requests), before)
+
+    def test_malformed_unsupported_duplicate_multipart_fail_closed(self):
+        oid = self._setup_work()
+        for body, ct in (
+                (b'{"object_id":', "application/json"),
+                (b'{"object_id":123}', "application/json"),
+                (b"\x00\x01binary", "application/octet-stream"),
+                (b"object_id=x", "text/plain")):
+            r = self._post_work(body, content_type=ct)
+            self.assertEqual(r.status_code, 400, (body, ct, r.text))
+        self.assertEqual(self.opener.requests, [])
+        # multipart：目标字段出现在文件之后也必须完整扫描并生效
+        b = "BOUNDARY-XYZ"
+        body = (
+            f"--{b}\r\nContent-Disposition: form-data; name=\"file\"; "
+            "filename=\"a.bin\"\r\nContent-Type: application/octet-stream"
+            "\r\n\r\n" + ("Z" * 1000) + "\r\n"
+            f"--{b}\r\nContent-Disposition: form-data; name=\"object_id\""
+            f"\r\n\r\n{oid}\r\n--{b}--\r\n"
+        ).encode()
+        r = self._post_work(body, content_type=f"multipart/form-data; boundary={b}")
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertTrue(self.opener.requests[-1].full_url.startswith(
+            "http://192.168.0.71:5578/agent/proxy/5555/"))
+        # multipart 重复 locator 字段 fail-closed 400
+        body_dup = (
+            f"--{b}\r\nContent-Disposition: form-data; name=\"object_id\""
+            f"\r\n\r\n{oid}\r\n"
+            f"--{b}\r\nContent-Disposition: form-data; name=\"object_id\""
+            f"\r\n\r\n{oid}\r\n--{b}--\r\n"
+        ).encode()
+        before = len(self.opener.requests)
+        r = self._post_work(
+            body_dup, content_type=f"multipart/form-data; boundary={b}")
+        self.assertEqual(r.status_code, 400, r.text)
+        self.assertEqual(len(self.opener.requests), before)
+
+    def test_read_route_duplicate_or_conflicting_locators_fail_closed(self):
+        oid = self._setup_work()
+        asset_id = self._insert_object(
+            server_id="srv-71", kind="asset", local_id="file-3",
+            local_path="/asset?object_id=file-3", owner="user:1")
+        oid2 = self._insert_object(
+            server_id="srv-70", kind="asset", local_id="file-4",
+            local_path="/asset?object_id=file-4", owner="user:1")
+        before = len(self.opener.requests)
+        for target in (
+                f"/ocr/mineru/asset?object_id={asset_id}&object_id={asset_id}",
+                f"/ocr/mineru/asset?object_id={asset_id}&task_id={oid2}"):
+            r = self.client.get(target, headers=self.h)
+            self.assertEqual(r.status_code, 400, (target, r.text))
+        self.assertEqual(len(self.opener.requests), before)
+
+    def test_body_scan_async_not_blocking_cached_per_request_and_stoppable(self):
+        import asyncio as _aio
+        import threading as _th
+        req = _make_request("/ocr/mineru/api/queue/start", method="POST",
+                            headers={"content-type": "application/json",
+                                     "content-length": "10"})
+        calls = []
+
+        def slow_scan(spool, ct, stop=None):
+            calls.append(stop)
+            time.sleep(0.2)
+            return {"ok": True, "format": "json", "occ": {}, "invalid": {},
+                    "root_object": True}
+
+        class _Spool:
+            size = 10
+            max_bytes = 1024
+
+        async def run():
+            state = {}
+            ticks = []
+
+            async def ticker():
+                await _aio.sleep(0.05)
+                ticks.append("tick")
+
+            with mock.patch.object(imagehub, "_forward_scan_body_fields_sync",
+                                   side_effect=slow_scan):
+                t = _aio.create_task(ticker())
+                res = await imagehub._forward_body_fields_async(
+                    req, _Spool(), state)
+                await t
+                self.assertEqual(res.get("ok"), True)
+                self.assertEqual(ticks, ["tick"],
+                                 "磁盘扫描不得阻塞事件循环")
+                res2 = await imagehub._forward_body_fields_async(
+                    req, _Spool(), state)
+                self.assertEqual(res2, res)
+                self.assertEqual(len(calls), 1, "同一请求只应扫描一次并缓存")
+                # 新请求 state 不复用缓存
+                await imagehub._forward_body_fields_async(req, _Spool(), {})
+                self.assertEqual(len(calls), 2)
+        _aio.run(run())
+
+        # 扫描超时：stop 事件置位、返回 fail-closed 结果且事件循环不阻塞
+        stopped = _th.Event()
+
+        def very_slow(spool, ct, stop=None):
+            if stop is not None:
+                stop.wait(1.0)
+            return {"ok": True, "format": "json", "occ": {}, "invalid": {},
+                    "root_object": True}
+
+        async def timeout_run():
+            with mock.patch.object(imagehub, "_forward_scan_body_fields_sync",
+                                   side_effect=very_slow), \
+                    mock.patch.object(imagehub, "_FORWARD_APIKEY_EXTRACT_TIMEOUT_S",
+                                      0.05):
+                res = await imagehub._forward_body_fields_async(
+                    req, _Spool(), {})
+            return res
+        res = _aio.run(timeout_run())
+        self.assertFalse(res.get("ok"))
+        self.assertEqual(res.get("error"), "body_scan_timeout")
+
+
+    def test_locator_query_whitelist_and_kind_tightening(self):
+        self._setup_work()
+        owner = "user:1"
+        task_oid = self._insert_object(
+            server_id="srv-71", kind="task", local_id="t1",
+            local_path="/api/task/t1", owner=owner)
+        asset_oid = self._insert_object(
+            server_id="srv-71", kind="asset", local_id="file-3",
+            local_path="/asset?object_id=file-3", owner=owner)
+        zip_oid = self._insert_object(
+            server_id="srv-71", kind="zip", local_id="zip-1",
+            local_path="/api/download_zip?task_id=zip-1", owner=owner)
+        out_oid = self._insert_object(
+            server_id="srv-71", kind="output", local_id="res-5",
+            local_path="/output/raw/res-5/img a.png", owner=owner)
+        h = self._session_headers()
+        before = len(self.opener.requests)
+        bad = (
+            f"/ocr/mineru/api/task/{task_oid}?object_id={task_oid}",
+            f"/ocr/mineru/api/download_zip?id={zip_oid}",
+            f"/ocr/mineru/api/download_zip?object_id={zip_oid}&task_id={zip_oid}",
+            f"/ocr/mineru/asset?object_id={asset_oid}&task_id={task_oid}",
+        )
+        for target in bad:
+            r = self.client.get(target, headers=h)
+            self.assertEqual(r.status_code, 400, (target, r.text))
+        # kinds 严格按契约：错 kind fail-closed 404
+        for target in (
+                f"/ocr/mineru/asset?object_id={task_oid}",
+                f"/ocr/mineru/output/raw/{asset_oid}/x.png",
+                f"/ocr/mineru/api/download_zip?object_id={task_oid}"):
+            r = self.client.get(target, headers=h)
+            self.assertEqual(r.status_code, 404, (target, r.text))
+        self.assertEqual(len(self.opener.requests), before)
+
+    def test_output_path_anchoring_subpath_and_no_basename_fallback(self):
+        self._setup_work()
+        owner = "user:1"
+        out_oid = self._insert_object(
+            server_id="srv-71", kind="output", local_id="res-5",
+            local_path="/output/raw/res-5/img a.png", owner=owner)
+        asset_oid = self._insert_object(
+            server_id="srv-71", kind="asset", local_id="file-3",
+            local_path="/asset?object_id=file-3", owner=owner)
+        h = self._session_headers()
+        before = len(self.opener.requests)
+        bad_paths = (
+            f"/ocr/mineru/output/raw/res-5/{out_oid}",
+            "/ocr/mineru/output/raw/x/" + "obj_" + "a" * 32,
+            "/ocr/mineru/output/raw/res-5/other.png",
+            f"/ocr/mineru/output/raw/{out_oid}/..%2Fsecret",
+            "/ocr/mineru/asset?path=dir/file-3",
+            f"/ocr/mineru/asset?object_id={asset_oid}&path=..%2Fsecret",
+        )
+        for target in bad_paths:
+            r = self.client.get(target, headers=h)
+            self.assertIn(r.status_code, (400, 404), (target, r.text))
+        self.assertEqual(len(self.opener.requests), before)
+        # 锚定首段全局 ID + 精确匹配 local_path 仍成功
+        r = self.client.get(
+            f"/ocr/mineru/output/raw/{out_oid}/img%20a.png", headers=h)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(
+            self.opener.requests[-1].full_url,
+            "http://192.168.0.71:5578/agent/proxy/5555/output/raw/"
+            "res-5/img%20a.png")
+
+    def test_scan_cached_across_not_admitted_retry_in_same_request(self):
+        self._img_server("srv-a", "192.168.0.70", "tok-a", gpus=(0, 1))
+        srv_b = self._img_server("srv-b", "192.168.0.71", "tok-b",
+                                 gpus=(2, 3))
+        imagehub._settings["servers"] = [
+            imagehub._server_cfg_by_id("srv-a"), srv_b]
+        calls = []
+
+        def fake(req, timeout=None):
+            calls.append(req)
+            if len(calls) == 1:
+                t = _trusted_from_request(req)
+                return _Resp(json.dumps({
+                    "error": "not_admitted", "executed": False,
+                    "placement_id": t["x-aster-placement-id"],
+                }).encode(), status=400)
+            return _Resp(b'{"ok":true}', status=200)
+        self.opener.response = fake
+        orig = imagehub._forward_scan_body_fields_sync
+
+        def counting(spool, ct, stop=None):
+            calls.append("scan")
+            return orig(spool, ct, stop)
+        with mock.patch.object(imagehub, "_forward_scan_body_fields_sync",
+                               side_effect=counting):
+            r = self.client.post(
+                "/v1/images/generations",
+                json={"prompt": "x", "model": "qwen"},
+                headers={**self._session_headers(),
+                         "Content-Type": "application/json"})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(sum(1 for x in calls if x == "scan"), 1)
+
+
+class OcrCenterHeaderAndAdoptTests(_CenterBase):
+    def test_every_forwarded_ocr_route_injects_trusted_shape_headers(self):
+        self._ocr_server()
+        owner = "user:1"
+        task_oid = self._insert_object(
+            server_id="srv-70", kind="task", local_id="task1",
+            local_path="/api/task/task1", owner=owner)
+        zip_oid = self._insert_object(
+            server_id="srv-70", kind="zip", local_id="zip1",
+            local_path="/api/download_zip?task_id=zip1", owner=owner)
+        asset_oid = self._insert_object(
+            server_id="srv-70", kind="asset", local_id="file1",
+            local_path="/asset?object_id=file1", owner=owner)
+        file_oid = self._insert_object(
+            server_id="srv-70", kind="asset", local_id="file9",
+            local_path="/api/v1/files/file9/assets", owner=owner)
+        out_oid = self._insert_object(
+            server_id="srv-70", kind="output", local_id="res1",
+            local_path="/output/raw/res1/img a.png", owner=owner)
+        headers = self._session_headers()
+        contract = json.loads(CONTRACT.read_text(encoding="utf-8"))
+        forwarded = 0
+        for route in contract["routes"]:
+            if route["kind"] == "aggregate":
+                r = self.client.get(route["path"], headers=headers)
+                self.assertEqual(r.status_code, 200, r.text)
+                continue
+            path = route["path"]
+            if path == "/ocr/mineru/api/task/{id}":
+                path = path.replace("{id}", task_oid)
+            elif path == "/ocr/mineru/api/v1/files/{id}/assets":
+                path = path.replace("{id}", file_oid)
+            elif path == "/ocr/mineru/output/raw/{path:path}":
+                path = f"/ocr/mineru/output/raw/{out_oid}/img%20a.png"
+            elif path == "/ocr/mineru/api/download_zip":
+                path = f"{path}?object_id={zip_oid}"
+            elif path == "/ocr/mineru/asset":
+                path = f"{path}?object_id={asset_oid}"
+            before = len(self.opener.requests)
+            if route["method"] == "POST":
+                r = self.client.post(
+                    path, content=b"{}",
+                    headers={**headers, "Content-Type": "application/json"})
+            else:
+                r = self.client.get(path, headers=headers)
+            self.assertEqual(r.status_code, 200, (path, r.text))
+            self.assertEqual(len(self.opener.requests), before + 1, path)
+            req = self.opener.requests[-1]
+            hdrs = {k.lower(): v for k, v in req.header_items()}
+            for name in ("x-aster-placement-id", "x-aster-request-id",
+                         "x-aster-attempt-id", "x-aster-model",
+                         "x-aster-group-id", "x-aster-gpus",
+                         "x-aster-workers", "x-aster-mem-budget-mb"):
+                self.assertIn(name, hdrs, (path, hdrs))
+                self.assertNotEqual(hdrs[name], "", (path, name))
+            mgr = imagehub._get_placement_manager()
+            pl = mgr.get_placement(hdrs["x-aster-placement-id"])
+            self.assertIsNotNone(pl, path)
+            self.assertEqual(hdrs["x-aster-request-id"], pl["request_id"], path)
+            self.assertEqual(hdrs["x-aster-attempt-id"], pl["attempt_id"], path)
+            self.assertEqual(hdrs["x-aster-model"], pl["model"], path)
+            self.assertEqual(hdrs["x-aster-group-id"], pl["group_id"], path)
+            self.assertEqual(json.loads(hdrs["x-aster-gpus"]),
+                             pl["gpus"], path)
+            self.assertEqual(int(hdrs["x-aster-workers"]),
+                             pl["workers"], path)
+            self.assertEqual(int(hdrs["x-aster-mem-budget-mb"]),
+                             pl["mem_budget_mb"], path)
+            if route["model"] is not None:
+                self.assertEqual(pl["model"], route["model"], path)
+            else:
+                self.assertIn(pl["model"], ("vl", "v6"), path)
+            forwarded += 1
+        self.assertEqual(forwarded, 14)
+
+    def test_ocr_placement_adopt_object_register_and_namespace_url(self):
+        import asyncio as _aio
+        self._ocr_server()
+        body = b'{"file":"x.pdf"}'
+        headers = [(b"host", b"192.168.0.50:8443"),
+                   (b"content-type", b"application/json")]
+        scope = {
+            "type": "http", "asgi": {"version": "3.0"},
+            "http_version": "1.1", "method": "POST", "scheme": "https",
+            "path": "/ocr/mineru/file_parse",
+            "raw_path": b"/ocr/mineru/file_parse",
+            "query_string": b"", "headers": headers,
+            "client": ("127.0.0.1", 40000),
+            "server": ("127.0.0.1", 5569),
+            "session": {"user": {"id": "1", "username": "alice",
+                                 "is_admin": False}},
+        }
+        sent = {"done": False}
+
+        async def receive():
+            if sent["done"]:
+                return {"type": "http.disconnect"}
+            sent["done"] = True
+            return {"type": "http.request", "body": body, "more_body": False}
+        req = Request(scope, receive)
+
+        async def go():
+            return await imagehub._center_forward(
+                req, lambda r: (_ for _ in ()).throw(AssertionError()))
+        resp = _aio.run(go())
+        self.assertEqual(resp.status_code, 200)
+        fwd = self.opener.requests[0]
+        payload = _adopt_payload(fwd, domain="OCR")
+        cluster = TestClient(imagehub.app)
+        r = cluster.post("/api/cluster/lease/adopt", json=payload,
+                         headers={"X-Agent-Token": "tok-70"})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["domain"], "OCR")
+        self.assertEqual(r.json()["model"], "mineru")
+        r_reg = cluster.post(
+            "/api/cluster/objects/register",
+            json={"placement_id": payload["placement_id"], "objects": [{
+                "kind": "task", "local_id": "task-1",
+                "local_path": "/api/task/task-1", "status": "queued"}]},
+            headers={"X-Agent-Token": "tok-70"})
+        self.assertEqual(r_reg.status_code, 200, r_reg.text)
+        obj = r_reg.json()["objects"][0]
+        self.assertTrue(obj["object_id"].startswith("obj_"))
+        self.assertEqual(obj["url"],
+                         f"/ocr/mineru/api/task/{obj['object_id']}")
+
+        async def collect():
+            chunks = []
+            async for c in resp.body_iterator:
+                chunks.append(c)
+            return b"".join(chunks)
+        _aio.run(collect())
+        deadline = time.monotonic() + 2
+        mgr = imagehub._get_placement_manager()
+        while time.monotonic() < deadline:
+            p = mgr.get_placement(payload["placement_id"])
+            if p and p["state"] == "CENTER_PLACEMENT_FINISHED":
+                break
+            time.sleep(0.01)
+        r410 = cluster.post("/api/cluster/lease/adopt", json=payload,
+                            headers={"X-Agent-Token": "tok-70"})
+        self.assertEqual(r410.status_code, 410)
+
+
+class MultiDomainHeaderInjectionTests(_CenterBase):
+    def test_representative_managed_routes_inject_all_trusted_shape_headers(self):
+        token = "tok-multi"
+        domains = {
+            "IMG": {"enabled": True, "models": {
+                "qwen": {"enabled": True, "gpus": [0], "workers": 1,
+                         "cards": 1, "concurrency": 1},
+                "edit": {"enabled": True, "gpus": [4], "workers": 1,
+                         "cards": 1, "concurrency": 1}}},
+            "VID": {"enabled": True, "models": {
+                "h3v": {"enabled": True, "gpus": [1], "workers": 1,
+                        "cards": 1, "concurrency": 1}}},
+            "TTS": {"enabled": True, "models": {
+                "qwen3-tts": {"enabled": True, "gpus": [2], "workers": 1,
+                              "cards": 1, "concurrency": 1}}},
+            "ASR": {"enabled": True, "models": {
+                "qwen3-asr-1.7b": {"enabled": True, "gpus": [3],
+                                   "workers": 1, "cards": 1,
+                                   "concurrency": 1}}},
+        }
+        srv = self._server("srv-m", "192.168.0.80", token,
+                           gpus=(0, 1, 2, 3, 4), domains=domains)
+        imagehub._settings["servers"] = [srv]
+        self._agent("srv-m")
+        self._heartbeat("srv-m", "IMG", "qwen", gpus=(0,))
+        self._heartbeat("srv-m", "IMG", "edit", gpus=(4,))
+        self._heartbeat("srv-m", "VID", "h3v", gpus=(1,))
+        self._heartbeat("srv-m", "TTS", "qwen3-tts", gpus=(2,))
+        self._heartbeat("srv-m", "ASR", "qwen3-asr-1.7b", gpus=(3,))
+        headers = self._session_headers()
+
+        def wait_idle():
+            mgr = imagehub._get_placement_manager()
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                if not mgr.group_occupancy():
+                    return
+                time.sleep(0.01)
+
+        cases = [
+            ("POST", "/v1/images/generations",
+             {"body": b'{"prompt":"x","model":"qwen"}',
+              "ctype": "application/json"}, "qwen"),
+            ("POST", "/api/edit",
+             {"body": b'{"prompt":"x","image_b64":"AAAA"}',
+              "ctype": "application/json"}, "edit"),
+            ("POST", "/api/video/generations",
+             {"body": b'{"model":"tela","prompt":"x"}',
+              "ctype": "application/json"}, "h3v"),
+            ("POST", "/v1/audio/speech",
+             {"body": b'{"input":"hi"}',
+              "ctype": "application/json"}, "qwen3-tts"),
+            ("GET", "/api/tts/voices", {}, "qwen3-tts"),
+            ("GET", "/api/asr/models", {}, "qwen3-asr-1.7b"),
+        ]
+        boundary = "MBOUND"
+        mp_body = (
+            f"--{boundary}\r\nContent-Disposition: form-data; "
+            'name="model"\r\n\r\nqwen3-asr-1.7b\r\n'
+            f"--{boundary}\r\nContent-Disposition: form-data; "
+            'name="file"; filename="a.wav"\r\nContent-Type: audio/wav'
+            "\r\n\r\nRIFF\r\n"
+            f"--{boundary}--\r\n"
+        ).encode()
+        cases.append(("POST", "/v1/audio/transcriptions",
+                      {"body": mp_body,
+                       "ctype": f"multipart/form-data; boundary={boundary}"},
+                      "qwen3-asr-1.7b"))
+        for method, path, opts, exp_model in cases:
+            before = len(self.opener.requests)
+            hdrs = dict(headers)
+            kwargs = {}
+            if opts:
+                hdrs["Content-Type"] = opts["ctype"]
+                kwargs["content"] = opts["body"]
+            r = self.client.request(method, path, headers=hdrs, **kwargs)
+            self.assertEqual(r.status_code, 200, (path, r.text))
+            self.assertEqual(len(self.opener.requests), before + 1, path)
+            req = self.opener.requests[-1]
+            rh = {k.lower(): v for k, v in req.header_items()}
+            for name in ("x-aster-placement-id", "x-aster-request-id",
+                         "x-aster-attempt-id", "x-aster-model",
+                         "x-aster-group-id", "x-aster-gpus",
+                         "x-aster-workers", "x-aster-mem-budget-mb"):
+                self.assertTrue(rh.get(name), (path, name, rh))
+            mgr = imagehub._get_placement_manager()
+            pl = mgr.get_placement(rh["x-aster-placement-id"])
+            self.assertIsNotNone(pl, path)
+            self.assertEqual(pl["model"], exp_model, path)
+            self.assertEqual(rh["x-aster-model"], pl["model"], path)
+            self.assertEqual(rh["x-aster-group-id"], pl["group_id"], path)
+            self.assertEqual(json.loads(rh["x-aster-gpus"]), pl["gpus"], path)
+            self.assertEqual(int(rh["x-aster-workers"]), pl["workers"], path)
+            self.assertEqual(int(rh["x-aster-mem-budget-mb"]),
+                             pl["mem_budget_mb"], path)
+            wait_idle()
 
 
 if __name__ == "__main__":

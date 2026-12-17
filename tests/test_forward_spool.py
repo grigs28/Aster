@@ -3767,9 +3767,9 @@ class CenterForwardSpoolTests(_SeedKeyMixin, unittest.TestCase):
         cases = [(("/v1/images/generations", "POST"), session, None),
                  (("/api/video/generations", "POST"), session, None),
                  (("/api/tts/speak", "POST"), session, None),
-                 (("/api/asr/transcriptions", "POST"), session, None),
-                 (("/api/history", "GET"), session, None),
-                 (("/image/a.png", "GET"), session, None),
+                 (("/v1/audio/transcriptions", "POST"), session, None),
+                 (("/api/tts/voices", "GET"), session, None),
+                 (("/video/a.mp4", "GET"), session, None),
                  (("/api/video/generations", "POST"), None, self.KEY)]
         for (path, method), sess, body_key in cases:
             opener = _Opener(_StreamResp([b'{"ok":true}']))

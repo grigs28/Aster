@@ -28,6 +28,7 @@ import json
 import logging
 import math
 import os
+import posixpath
 import queue
 import queue_sched
 import placement
@@ -66,7 +67,8 @@ from fastapi.responses import (FileResponse, JSONResponse, HTMLResponse,
                               RedirectResponse, StreamingResponse)
 from starlette.middleware.sessions import SessionMiddleware
 from starlette.concurrency import run_in_threadpool
-from urllib.parse import quote, quote_from_bytes, unquote, unquote_plus
+from urllib.parse import (quote, quote_from_bytes, unquote, unquote_plus,
+                          unquote_to_bytes)
 from pydantic import BaseModel
 try:
     from tts_multi.common import safe_kill
@@ -1086,10 +1088,12 @@ if len(SESSION_SECRET) < 32 or SESSION_SECRET in _INSECURE_SECRETS:
     logger.warning("SESSION_SECRET 未配置或过弱，已生成随机值（重启后会话失效）")
 _FORWARD_PREFIXES = (
     "/v1/", "/api/compare", "/api/edit", "/api/design/", "/api/video/",
-    "/api/tts/", "/api/asr/", "/api/status", "/api/models", "/api/queue",
-    "/api/gpu", "/api/history", "/api/jobs/", "/image/", "/thumb/",
-    "/video/", "/ocr/mineru/", "/paddleocr/",
+    "/api/tts/", "/api/asr/models", "/api/asr/preload", "/api/status",
+    "/api/models", "/api/queue", "/api/gpu", "/video/", "/ocr/mineru/",
+    "/paddleocr/",
 )
+# 说明：/api/history*、/api/jobs/*、/image/*、/thumb/* 由中心本地共享对象
+# 元数据 handler 处理（owner 过滤 + 按 server_id 回源），不再走静态域转发。
 
 app = FastAPI(title="Aster")
 _FORWARD_READ_ONLY = ("/api/status", "/api/models", "/api/queue", "/api/gpu")
@@ -1479,7 +1483,8 @@ _FORWARD_DOMAIN_RULES = (
     ("/v1/audio/speech", "TTS"),
     ("/v1/audio/transcriptions", "ASR"),
     ("/api/tts/", "TTS"),
-    ("/api/asr/", "ASR"),
+    ("/api/asr/models", "ASR"),
+    ("/api/asr/preload", "ASR"),
     ("/api/video/", "VID"),
     ("/video/", "VID"),
     ("/api/design/", "IMG"),
@@ -1487,10 +1492,6 @@ _FORWARD_DOMAIN_RULES = (
     ("/v1/images/", "IMG"),
     ("/api/compare", "IMG"),
     ("/api/edit", "IMG"),
-    ("/api/history", "IMG"),
-    ("/api/jobs/", "IMG"),
-    ("/image/", "IMG"),
-    ("/thumb/", "IMG"),
     ("/ocr/mineru/", "OCR"),
     ("/paddleocr/", "PADDLEOCR"),
 )
@@ -1532,7 +1533,11 @@ def _forward_target(path):
     dom = _path_domain(path)
     if dom:
         return _FORWARD_PLACE, None, ""
-    if DOMAIN_URL:
+    in_scope = any(
+        path == p or path.startswith(p.rstrip("/") + "/")
+        or (p.endswith("/") and path.startswith(p))
+        for p in _FORWARD_PREFIXES)
+    if in_scope and DOMAIN_URL:
         return DOMAIN_URL, DOMAIN_TOKEN, ""
     return None, None, ""
 
@@ -2556,99 +2561,470 @@ def _forward_namespace_raw_path(request, prefix, expected_decoded_path):
     return raw_up
 
 
-# ---- 请求体字段读取（受现有有界暂存约束，不新增整包内存缓冲） ----
-def _forward_json_object_small(spool, limit=1024 * 1024):
-    if spool is None or getattr(spool, "size", 0) <= 0:
-        return {}
-    if spool.size > limit:
-        return None
-    try:
-        d = json.loads(spool.read_all() or b"{}")
-    except Exception:
-        return None
-    return d if isinstance(d, dict) else None
+# ---- 请求体字段读取（工作线程完整扫描 + 每请求缓存 + 超时/停止协作） ----
+_FORWARD_BODY_FIELDS = ("model", "object_id", "upload_id", "file_id",
+                        "voice_id")
+_FORWARD_LOCATOR_FIELDS = ("object_id", "upload_id", "file_id", "voice_id")
 
 
-def _forward_json_string_field(spool, field):
-    if spool is None or getattr(spool, "size", 0) <= 0:
-        return ""
-    if spool.size <= 1024 * 1024:
-        d = _forward_json_object_small(spool)
-        if isinstance(d, dict) and isinstance(d.get(field), str):
-            return d.get(field)
-        return ""
-    try:
-        return _forward_extract_json_string_stream(spool, field)
-    except Exception:
-        return ""
+class _ForwardBodyScanError(Exception):
+    pass
 
 
-def _forward_form_or_query_field(spool, request, field, max_scan=262144):
-    q = ""
-    try:
-        q = request.query_params.get(field) or ""
-    except Exception:
-        q = ""
-    if q:
-        return str(q)
-    if spool is None or getattr(spool, "size", 0) <= 0:
-        return ""
-    ct = str(_forward_header(request, "content-type", "")).lower()
-    try:
-        first = spool.iter_chunks_sync(65536)
-        buf = b""
+def _forward_scan_iter(spool, stop, max_bytes):
+    total = 0
+    for chunk in spool.iter_chunks_sync(64 * 1024):
+        if stop is not None and stop.is_set():
+            raise _ForwardScanStopped()
+        if not chunk:
+            continue
+        total += len(chunk)
+        if total > int(max_bytes):
+            raise _ForwardBodyScanError("body_scan_limit")
+        yield chunk
+    if stop is not None and stop.is_set():
+        raise _ForwardScanStopped()
+
+
+class _ForwardStreamReader:
+    """带停止/上限的流式字节读取器：完整扫描 multipart 而不整包进内存。"""
+
+    def __init__(self, chunks, stop):
+        self._it = iter(chunks)
+        self._buf = bytearray()
+        self._eof = False
+        self._stop = stop
+
+    def _fill(self):
+        if self._eof:
+            return False
+        if self._stop is not None and self._stop.is_set():
+            raise _ForwardScanStopped()
         try:
-            for chunk in first:
-                buf += chunk
-                if len(buf) >= max_scan:
-                    break
-        finally:
-            try:
-                first.close()
-            except Exception:
-                pass
+            chunk = next(self._it)
+        except StopIteration:
+            self._eof = True
+            return False
+        if chunk:
+            self._buf.extend(chunk)
+        return True
+
+    def read_exact(self, n):
+        while len(self._buf) < n:
+            if not self._fill():
+                raise _ForwardBodyScanError("unexpected_eof")
+        out = bytes(self._buf[:n])
+        del self._buf[:n]
+        return out
+
+    def read_until(self, marker, limit=None):
+        while True:
+            idx = self._buf.find(marker)
+            if idx >= 0:
+                if limit is not None and idx > limit:
+                    raise _ForwardBodyScanError("field_too_long")
+                out = bytes(self._buf[:idx])
+                del self._buf[:idx + len(marker)]
+                return out
+            if limit is not None and len(self._buf) > limit + len(marker) - 1:
+                raise _ForwardBodyScanError("field_too_long")
+            if not self._fill():
+                raise _ForwardBodyScanError("unexpected_eof")
+
+    def skip_until(self, marker):
+        keep = max(0, len(marker) - 1)
+        while True:
+            idx = self._buf.find(marker)
+            if idx >= 0:
+                del self._buf[:idx + len(marker)]
+                return
+            if len(self._buf) > keep:
+                del self._buf[:len(self._buf) - keep]
+            if not self._fill():
+                raise _ForwardBodyScanError("unexpected_eof")
+
+
+def _forward_new_occ():
+    return {f: [] for f in _FORWARD_BODY_FIELDS}
+
+
+def _forward_json_scan_small(raw, stop):
+    if stop is not None and stop.is_set():
+        raise _ForwardScanStopped()
+
+    def _hook(pairs):
+        d = {}
+        seen = set()
+        for k, v in pairs:
+            if not isinstance(k, str):
+                raise _ForwardBodyScanError("json_key")
+            if k in seen:
+                raise _ForwardBodyScanError("duplicate_json_key")
+            seen.add(k)
+            d[k] = v
+        return d
+    try:
+        root = json.loads(raw.decode("utf-8"), object_pairs_hook=_hook)
+    except _ForwardBodyScanError:
+        raise
     except Exception:
-        return ""
-    if "multipart/form-data" in ct:
-        marker = ('name="%s"' % field).encode("utf-8")
-        idx = buf.find(marker)
-        if idx < 0:
-            return ""
-        head_end = buf.find(b"\r\n\r\n", idx)
-        if head_end < 0:
-            return ""
-        val_start = head_end + 4
-        val_end = buf.find(b"\r\n", val_start)
-        if val_end < 0:
-            val_end = len(buf)
+        raise _ForwardBodyScanError("malformed_json")
+    occ = _forward_new_occ()
+    invalid = {}
+
+    def walk(v, depth, top):
+        if depth > 64:
+            raise _ForwardBodyScanError("json_too_deep")
+        if isinstance(v, dict):
+            for k, val in v.items():
+                if (k in _FORWARD_LOCATOR_FIELDS
+                        or (k == "model" and top)):
+                    if isinstance(val, str):
+                        occ[k].append(val)
+                    else:
+                        invalid.setdefault(k, []).append("not_string")
+                        walk(val, depth + 1, False)
+                    continue
+                walk(val, depth + 1, False)
+        elif isinstance(v, list):
+            for item in v:
+                walk(item, depth + 1, False)
+
+    walk(root, 0, True)
+    return {"ok": True, "format": "json", "occ": occ,
+            "invalid": invalid, "root_object": isinstance(root, dict)}
+
+
+def _forward_json_scan_stream(spool, stop, max_bytes):
+    cur = _ForwardChunkCursor(
+        _forward_scan_iter(spool, stop, max_bytes), stop=stop)
+    occ = _forward_new_occ()
+    invalid = {}
+
+    def parse_value(b, depth):
+        if depth > 64:
+            raise _ForwardBodyScanError("json_too_deep")
+        if b == 123:
+            return parse_object(depth)
+        if b == 91:
+            return parse_array(depth)
+        if b == 34:
+            cur.get()
+            if not cur.skip_string():
+                raise _ForwardBodyScanError("malformed_json")
+            return
+        if b in (-1, 125, 93, 44, 58):
+            raise _ForwardBodyScanError("malformed_json")
+        if not cur.skip_value(b):
+            raise _ForwardBodyScanError("malformed_json")
+
+    def parse_object(depth):
+        b = cur.skip_ws()
+        if b != 123:
+            raise _ForwardBodyScanError("malformed_json")
+        cur.get()
+        b = cur.skip_ws()
+        if b == 125:
+            cur.get()
+            return
+        while True:
+            if b != 34:
+                raise _ForwardBodyScanError("malformed_json")
+            cur.get()
+            key, ok = cur.read_string(max_collect=512)
+            if not ok or not isinstance(key, str):
+                raise _ForwardBodyScanError("malformed_json")
+            b = cur.skip_ws()
+            if b != 58:
+                raise _ForwardBodyScanError("malformed_json")
+            cur.get()
+            b = cur.skip_ws()
+            if (key in _FORWARD_LOCATOR_FIELDS
+                    or (key == "model" and depth == 0)):
+                if b == 34:
+                    cur.get()
+                    val, vok = cur.read_string(max_collect=4097)
+                    if not vok:
+                        raise _ForwardBodyScanError("malformed_json")
+                    if not isinstance(val, str):
+                        raise _ForwardBodyScanError("field_too_long")
+                    occ[key].append(val)
+                else:
+                    invalid.setdefault(key, []).append("not_string")
+                    parse_value(b, depth + 1)
+            else:
+                parse_value(b, depth + 1)
+            b = cur.skip_ws()
+            if b == 44:
+                cur.get()
+                b = cur.skip_ws()
+                continue
+            if b == 125:
+                cur.get()
+                return
+            raise _ForwardBodyScanError("malformed_json")
+
+    def parse_array(depth):
+        b = cur.skip_ws()
+        if b != 91:
+            raise _ForwardBodyScanError("malformed_json")
+        cur.get()
+        b = cur.skip_ws()
+        if b == 93:
+            cur.get()
+            return
+        while True:
+            parse_value(b, depth + 1)
+            b = cur.skip_ws()
+            if b == 44:
+                cur.get()
+                b = cur.skip_ws()
+                continue
+            if b == 93:
+                cur.get()
+                return
+            raise _ForwardBodyScanError("malformed_json")
+
+    b = cur.skip_ws()
+    root_object = (b == 123)
+    if b == -1:
+        raise _ForwardBodyScanError("malformed_json")
+    parse_value(b, 0)
+    if cur.skip_ws() != -1:
+        raise _ForwardBodyScanError("trailing_data")
+    return {"ok": True, "format": "json", "occ": occ,
+            "invalid": invalid, "root_object": root_object}
+
+
+def _forward_multipart_scan(spool, ct, stop, max_bytes):
+    m = re.search(r'boundary\s*=\s*"([^"]+)"', ct, re.I)
+    if m is None:
+        m = re.search(r"boundary\s*=\s*([^;\s]+)", ct, re.I)
+    if m is None:
+        raise _ForwardBodyScanError("multipart_boundary")
+    boundary = m.group(1).strip()
+    if not boundary or len(boundary) > 200:
+        raise _ForwardBodyScanError("multipart_boundary")
+    try:
+        boundary_b = boundary.encode("latin-1")
+    except Exception:
+        raise _ForwardBodyScanError("multipart_boundary")
+    delim = b"--" + boundary_b
+    sep = b"\r\n" + delim
+    reader = _ForwardStreamReader(
+        _forward_scan_iter(spool, stop, max_bytes), stop)
+    occ = _forward_new_occ()
+    invalid = {}
+    pre = reader.read_until(delim, limit=4096)
+    if pre not in (b"", b"\r\n"):
+        raise _ForwardBodyScanError("multipart_preamble")
+    while True:
+        tail = reader.read_exact(2)
+        if tail == b"--":
+            break
+        if tail != b"\r\n":
+            raise _ForwardBodyScanError("multipart_boundary")
+        headers = reader.read_until(b"\r\n\r\n", limit=8192)
         try:
-            return buf[val_start:val_end].decode("utf-8", "strict").strip()
+            text = headers.decode("utf-8")
         except Exception:
-            return ""
-    if "application/x-www-form-urlencoded" in ct:
-        m = re.search(rb"(?:^|&)" + re.escape(field.encode()) + rb"=([^&]+)", buf)
-        if m:
-            try:
-                return unquote_plus(m.group(1).decode("ascii", "ignore")).strip()
-            except Exception:
-                return ""
-    return ""
+            raise _ForwardBodyScanError("multipart_header")
+        name = None
+        for line in text.split("\r\n"):
+            if line.lower().startswith("content-disposition:"):
+                mm = re.search(r'(?i)(?:^|;)\s*name\s*=\s*"([^"]*)"', line)
+                if mm is None:
+                    mm = re.search(r"(?i)(?:^|;)\s*name\s*=\s*([^;\s]+)",
+                                   line)
+                if mm is not None:
+                    name = mm.group(1).strip()
+        if name in _FORWARD_BODY_FIELDS:
+            if name in _FORWARD_LOCATOR_FIELDS or name == "model":
+                val_b = reader.read_until(sep, limit=4096)
+                try:
+                    occ[name].append(val_b.decode("utf-8"))
+                except Exception:
+                    invalid.setdefault(name, []).append("not_utf8")
+            else:
+                reader.skip_until(sep)
+        else:
+            reader.skip_until(sep)
+    return {"ok": True, "format": "multipart", "occ": occ,
+            "invalid": invalid, "root_object": None}
 
 
-def _forward_read_json_fields(spool, fields):
+def _forward_urlencoded_scan(spool, stop, max_bytes):
+    occ = _forward_new_occ()
+    invalid = {}
+    carry = bytearray()
+
+    def handle(part):
+        if not part:
+            return
+        if b"=" in part:
+            k, v = part.split(b"=", 1)
+        else:
+            k, v = part, b""
+        try:
+            key = unquote_to_bytes(k.replace(b"+", b" ")).decode("utf-8")
+            val = unquote_to_bytes(v.replace(b"+", b" ")).decode("utf-8")
+        except Exception:
+            return
+        if key in _FORWARD_BODY_FIELDS and (
+                key in _FORWARD_LOCATOR_FIELDS or key == "model"):
+            occ[key].append(val)
+
+    for chunk in _forward_scan_iter(spool, stop, max_bytes):
+        carry.extend(chunk)
+        while True:
+            idx = carry.find(b"&")
+            if idx < 0:
+                break
+            part = bytes(carry[:idx])
+            del carry[:idx + 1]
+            if len(part) > 8192:
+                raise _ForwardBodyScanError("field_too_long")
+            handle(part)
+        if len(carry) > 8192:
+            raise _ForwardBodyScanError("field_too_long")
+    if carry:
+        handle(bytes(carry))
+    return {"ok": True, "format": "urlencoded", "occ": occ,
+            "invalid": invalid, "root_object": None}
+
+
+def _forward_scan_body_fields_sync(spool, content_type, stop=None):
+    """完整扫描请求体一次并提取 model/locator 字段（线程内执行，可停止/有上限）。"""
+    try:
+        if spool is None or getattr(spool, "size", 0) <= 0:
+            return {"ok": True, "format": "empty", "occ": {},
+                    "invalid": {}, "root_object": None}
+        ct = str(content_type or "")
+        main = ct.split(";", 1)[0].strip().lower()
+        max_bytes = int(getattr(
+            spool, "max_bytes", _FORWARD_SPOOL_BUDGET.max_request_bytes))
+        if main in ("", "application/json") or main.endswith("+json"):
+            if spool.size <= 1024 * 1024:
+                if stop is not None and stop.is_set():
+                    raise _ForwardScanStopped()
+                return _forward_json_scan_small(spool.read_all(), stop)
+            return _forward_json_scan_stream(spool, stop, max_bytes)
+        if main == "multipart/form-data":
+            return _forward_multipart_scan(spool, ct, stop, max_bytes)
+        if main == "application/x-www-form-urlencoded":
+            return _forward_urlencoded_scan(spool, stop, max_bytes)
+        raise _ForwardBodyScanError("unsupported_content_type")
+    except _ForwardScanStopped:
+        return {"ok": False, "error": "body_scan_stopped"}
+    except _ForwardBodyScanError as exc:
+        return {"ok": False, "error": str(exc)}
+    except forward_spool.SpoolError:
+        return {"ok": False, "error": "spool_error"}
+    except Exception:
+        return {"ok": False, "error": "body_scan_failed"}
+
+
+async def _forward_body_fields_async(request, spool, state):
+    """每请求只完整扫描一次请求体字段，落盘扫描在线程池 + wait_for + stop。"""
+    if isinstance(state, dict) and "_forward_body_scan" in state:
+        return state["_forward_body_scan"]
     if spool is None or getattr(spool, "size", 0) <= 0:
-        return {}
-    if spool.size <= 1024 * 1024:
-        d = _forward_json_object_small(spool)
-        if not isinstance(d, dict):
-            return {}
-        return {k: d[k] for k in fields if k in d}
-    out = {}
-    for f in fields:
-        v = _forward_json_string_field(spool, f)
-        if v:
-            out[f] = v
+        res = {"ok": True, "format": "empty", "occ": {}, "invalid": {},
+               "root_object": None}
+    else:
+        ct = str(_forward_header(request, "content-type", ""))
+        stop = threading.Event()
+        try:
+            res = await asyncio.wait_for(
+                anyio.to_thread.run_sync(
+                    _forward_scan_body_fields_sync, spool, ct, stop,
+                    abandon_on_cancel=True),
+                timeout=_FORWARD_APIKEY_EXTRACT_TIMEOUT_S)
+        except asyncio.TimeoutError:
+            stop.set()
+            res = {"ok": False, "error": "body_scan_timeout"}
+        except asyncio.CancelledError:
+            stop.set()
+            raise
+        except Exception:
+            stop.set()
+            res = {"ok": False, "error": "body_scan_failed"}
+        if not isinstance(res, dict):
+            res = {"ok": False, "error": "body_scan_failed"}
+    if isinstance(state, dict):
+        state["_forward_body_scan"] = res
+    return res
+
+
+def _forward_query_occurrences(request, fields):
+    out = {f: [] for f in fields}
+    try:
+        for key, val in request.query_params.multi_items():
+            if key in out:
+                out[key].append(str(val))
+    except Exception:
+        raise _ForwardRouteError(400, "查询参数解析失败", reason="query_parse")
     return out
+
+
+def _forward_combine_locator_fields(request, body_scan):
+    """从 query + 完整 body 扫描收集 locator，重复/冲突/非法 fail-closed 400。"""
+    if not isinstance(body_scan, dict) or body_scan.get("ok") is not True:
+        raise _ForwardRouteError(
+            400, "无法可靠解析输入对象定位字段", reason="locator_scan_failed")
+    occ = body_scan.get("occ") or {}
+    invalid = body_scan.get("invalid") or {}
+    if body_scan.get("format") == "json" and body_scan.get("root_object") is not True:
+        raise _ForwardRouteError(
+            400, "工作请求 JSON 必须为对象", reason="locator_scan_failed")
+    qocc = _forward_query_occurrences(
+        request, list(_FORWARD_LOCATOR_FIELDS) + ["model"])
+    fields = {}
+    for f in _FORWARD_LOCATOR_FIELDS:
+        if invalid.get(f):
+            raise _ForwardRouteError(
+                400, "输入对象定位字段非法", reason="locator_invalid")
+        vals = [str(v) for v in (occ.get(f) or [])] + [
+            str(v) for v in (qocc.get(f) or [])]
+        if len(vals) > 1:
+            raise _ForwardRouteError(
+                400, "输入对象定位字段重复或冲突", reason="locator_duplicate")
+        if vals:
+            v = vals[0]
+            if (not v or v != v.strip()
+                    or any(ord(c) < 32 or ord(c) == 127 for c in v)
+                    or len(v) > 256):
+                raise _ForwardRouteError(
+                    400, "输入对象定位字段非法", reason="locator_invalid")
+            fields[f] = v
+    return fields
+
+
+def _forward_resolve_input_servers(fields, *, owner, is_admin):
+    if not fields:
+        return None
+    singles = {}
+    for key, value in fields.items():
+        try:
+            servers = _cluster_objects_call(
+                lambda conn, k=key, v=value: cluster_objects.resolve_input_servers(
+                    conn, {k: v}, viewer_owner=owner, is_admin=is_admin),
+                write=False)
+        except HTTPException as exc:
+            raise _ForwardRouteError(
+                exc.status_code, str(exc.detail or "输入对象不存在或无权访问"),
+                reason="input_location")
+        if servers == set():
+            raise _ForwardRouteError(
+                404, "输入对象不存在或无权访问", reason="input_location")
+        singles[key] = servers
+    inter = None
+    for servers in singles.values():
+        inter = servers if inter is None else (inter & servers)
+    if not inter:
+        raise _ForwardRouteError(
+            400, "多个输入对象定位字段冲突", reason="locator_conflict")
+    return inter
 
 
 # ---- 受管域模型解析与中心放置 ----
@@ -2660,16 +3036,15 @@ _DOMAIN_DEFAULT_MODEL = {
 }
 
 
-def _forward_domain_request_meta(domain, path, method, request, spool):
+def _forward_domain_request_meta(domain, path, method, request, body_scan):
     """返回 (model_or_None, input_servers_or_None) 供中心放置选候选。"""
     dom = str(domain or "").upper()
     body_field = ""
-    if method not in ("GET", "HEAD", "OPTIONS"):
-        ct = str(_forward_header(request, "content-type", "")).lower()
-        if "application/json" in ct or not ct or "+json" in ct:
-            body_field = _forward_json_string_field(spool, "model")
-        else:
-            body_field = _forward_form_or_query_field(spool, request, "model")
+    if method not in ("GET", "HEAD", "OPTIONS") and isinstance(body_scan, dict):
+        if body_scan.get("ok") is True:
+            vals = (body_scan.get("occ") or {}).get("model") or []
+            if vals:
+                body_field = str(vals[-1] or "")
     q_model = ""
     try:
         q_model = str(request.query_params.get("model") or "").strip()
@@ -2837,24 +3212,13 @@ def _forward_target_base(server_id, target_port):
 
 
 def _forward_principal(request, state=None):
-    """统一转发身份 -> (owner, is_admin)；owner 与对象/历史权限口径一致。"""
+    """统一转发身份 -> (owner, is_admin)；显式 API Key 优先于网页会话，
+    owner 口径与对象/历史权限完全一致。"""
     state = state if isinstance(state, dict) else {}
     try:
         admin_token = _admin_token_ok(request)
     except Exception:
         admin_token = False
-    if request is not None:
-        try:
-            user = _request_user(request)
-        except Exception:
-            user = {}
-        if isinstance(user, dict) and user:
-            try:
-                owner = _request_identity(request, None)
-            except Exception:
-                owner = ""
-            if owner and not owner.endswith(":anonymous"):
-                return owner, bool(user.get("is_admin")) or admin_token
     candidates = []
     if request is not None:
         try:
@@ -2890,6 +3254,18 @@ def _forward_principal(request, state=None):
             admin = (bool(info.get("is_admin") or info.get("role") == "admin")
                      or admin_token)
             return owner, admin
+    if request is not None:
+        try:
+            user = _request_user(request)
+        except Exception:
+            user = {}
+        if isinstance(user, dict) and user:
+            try:
+                owner = _request_identity(request, None)
+            except Exception:
+                owner = ""
+            if owner and not owner.endswith(":anonymous"):
+                return owner, bool(user.get("is_admin")) or admin_token
     if admin_token:
         return "token:admin", True
     return "", False
@@ -2938,8 +3314,9 @@ async def _forward_build_plan(request, path, method, spool, state, *,
             resp = _forward_ocr_aggregate_response(
                 request, owner=owner, is_admin=is_admin)
             return {"mode": "response", "response": resp}
-        prepared = _forward_ocr_prepare_request(
-            request, route, path, spool, owner=owner, is_admin=is_admin)
+        prepared = await _forward_ocr_prepare_request(
+            request, route, path, spool, owner=owner, is_admin=is_admin,
+            state=state)
         if prepared.get("mode") == "response":
             return prepared
         upstream_raw_path = prepared["upstream_raw_path"]
@@ -2952,8 +3329,9 @@ async def _forward_build_plan(request, path, method, spool, state, *,
         domain = dom
         if not owner and not is_admin:
             raise _ForwardRouteError(401, "需要登录或 API Key", reason="auth")
+        body_scan = await _forward_body_fields_async(request, spool, state)
         model, input_servers = _forward_domain_request_meta(
-            dom, path, method, request, spool)
+            dom, path, method, request, body_scan)
     if not owner:
         # 仅有管理员令牌等无普通 owner 时使用稳定系统 owner
         owner = "token:admin"
@@ -2974,43 +3352,22 @@ async def _forward_build_plan(request, path, method, spool, state, *,
     }
 
 
-def _forward_ocr_prepare_request(request, route, path, spool, *, owner, is_admin):
-    """OCR/PA 命名空间请求预处理（prefix strip；对象定位/重写在 Task10 组3实现）。"""
+async def _forward_ocr_prepare_request(request, route, path, spool, *,
+                                       owner, is_admin, state=None):
+    """OCR/PA 命名空间请求预处理（prefix strip；work 完整定位扫描/对象回源）。"""
     domain = route["domain"]
     prefix = _OCR_NAMESPACE_PREFIX[domain]
     upstream_decoded = path[len(prefix):] or "/"
     upstream_raw = _forward_namespace_raw_path(request, prefix, upstream_decoded)
     kind = route["kind"]
     if kind == "work" or route.get("object_kind") == "none" or kind in ("health", "static"):
-        # work 路由仍解析定位字段作为候选硬约束（无定位字段则 None）
-        fields = {}
+        input_servers = None
         if kind == "work":
-            jd = _forward_read_json_fields(spool, [
-                "object_id", "upload_id", "file_id", "voice_id"])
-            for k in ("object_id", "upload_id", "file_id", "voice_id"):
-                v = jd.get(k)
-                if not isinstance(v, str) or not v:
-                    qv = _forward_form_or_query_field(spool, request, k)
-                    v = qv
-                if isinstance(v, str) and v:
-                    fields[k] = v
-            input_servers = None
-            if fields:
-                try:
-                    input_servers = _cluster_objects_call(
-                        lambda conn: cluster_objects.resolve_input_servers(
-                            conn, fields, viewer_owner=owner,
-                            is_admin=is_admin), write=False)
-                except Exception as exc:
-                    raise _ForwardRouteError(
-                        404, "输入对象不存在或无权访问",
-                        reason="input_location") from exc
-                if input_servers == set():
-                    raise _ForwardRouteError(
-                        404, "输入对象不存在或无权访问",
-                        reason="input_location")
-        else:
-            input_servers = None
+            body_scan = await _forward_body_fields_async(
+                request, spool, state)
+            fields = _forward_combine_locator_fields(request, body_scan)
+            input_servers = _forward_resolve_input_servers(
+                fields, owner=owner, is_admin=is_admin)
         return {"upstream_raw_path": upstream_raw, "query_override": None,
                 "input_servers": input_servers}
     return _forward_ocr_prepare_object(
@@ -3160,92 +3517,254 @@ def _forward_rewrite_exact(raw, old, new_encoded, *, required):
     return raw
 
 
+_FORWARD_PRIMARY_LOCATOR_KEYS = (
+    "object_id", "task_id", "taskId", "id", "file_id", "upload_id", "zip_id")
+
+
+def _forward_query_primary_locators(request):
+    """收集 query 中所有主定位字段；同键重复/非法值立即 400。"""
+    pairs = []
+    seen = {}
+    try:
+        items = request.query_params.multi_items()
+    except Exception:
+        raise _ForwardRouteError(400, "查询参数解析失败")
+    for key, raw in items:
+        if key not in _FORWARD_PRIMARY_LOCATOR_KEYS:
+            continue
+        val = str(raw)
+        seen[key] = int(seen.get(key, 0)) + 1
+        if seen[key] > 1:
+            raise _ForwardRouteError(
+                400, "输入对象定位字段重复", reason="locator_duplicate")
+        if (not val or val != val.strip()
+                or any(ord(c) < 32 or ord(c) == 127 for c in val)
+                or len(val) > 256):
+            raise _ForwardRouteError(
+                400, "输入对象定位字段非法", reason="locator_invalid")
+        pairs.append((key, val))
+    return pairs
+
+
+def _forward_resolve_locator_pairs(pairs, *, domain, kinds, owner, is_admin):
+    """解析多个定位来源并要求指向同一对象/节点（冲突 fail-closed 400）。"""
+    if not pairs:
+        return [], []
+    resolved = []
+    global_ids = []
+    for _key, val in pairs:
+        obj = _forward_ocr_resolve_value(
+            val, domain=domain, kinds=kinds, owner=owner,
+            is_admin=is_admin)
+        resolved.append(obj)
+        if val.startswith("obj_"):
+            global_ids.append(val)
+    first = resolved[0]
+    for obj in resolved[1:]:
+        if (str(obj.get("server_id") or "") != str(first.get("server_id") or "")
+                or str(obj.get("local_id") or "") != str(first.get("local_id") or "")
+                or str(obj.get("object_id") or "") != str(first.get("object_id") or "")):
+            raise _ForwardRouteError(
+                400, "输入对象定位冲突", reason="locator_conflict")
+    return resolved, global_ids
+
+
+def _forward_locator_kind_check(obj, domain, kinds):
+    if not isinstance(obj, dict):
+        _forward_ocr_object_error(404)
+    if str(obj.get("domain") or "") != domain:
+        _forward_ocr_object_error(404)
+    if kinds and str(obj.get("kind") or "") not in kinds:
+        _forward_ocr_object_error(404)
+    return obj
+
+
+def _forward_validate_under_local_path(obj, request_path_decoded):
+    """校验请求（重写后）路径在对象注册 local_path 之下（或相等），防越权子路径。"""
+    lp_raw = str(obj.get("local_path") or "")
+    if not lp_raw:
+        _forward_ocr_object_error(404)
+    lp_path = lp_raw.partition("?")[0]
+    try:
+        lp_dec = posixpath.normpath(unquote(lp_path))
+        req_dec = posixpath.normpath(unquote(request_path_decoded))
+    except Exception:
+        raise _ForwardRouteError(400, "对象路径编码非法", reason="object_path")
+    if not lp_dec.startswith("/") or not req_dec.startswith("/"):
+        raise _ForwardRouteError(400, "对象路径非法", reason="object_path")
+    if req_dec == lp_dec:
+        return
+    if req_dec.startswith(lp_dec.rstrip("/") + "/"):
+        return
+    raise _ForwardRouteError(400, "对象子路径越界", reason="object_subpath")
+
+
+def _forward_validate_query_subpath(obj, rel_value):
+    if rel_value is None:
+        return None
+    rel = str(rel_value)
+    if (not rel or rel.startswith("/") or "\\" in rel
+            or any(ord(c) < 32 or ord(c) == 127 for c in rel)):
+        raise _ForwardRouteError(400, "对象子路径非法", reason="object_subpath")
+    segs = rel.split("/")
+    if any(seg in ("", ".", "..") for seg in segs):
+        raise _ForwardRouteError(400, "对象子路径非法", reason="object_subpath")
+    lp_raw = str(obj.get("local_path") or "")
+    lp_path = lp_raw.partition("?")[0]
+    try:
+        lp_dec = posixpath.normpath(unquote(lp_path))
+        full = posixpath.normpath(posixpath.join(lp_dec.rstrip("/") or "/", rel))
+    except Exception:
+        raise _ForwardRouteError(400, "对象子路径非法", reason="object_subpath")
+    if full == lp_dec or full.startswith(lp_dec.rstrip("/") + "/"):
+        return rel
+    raise _ForwardRouteError(400, "对象子路径越界", reason="object_subpath")
+
+
 def _forward_ocr_prepare_object(request, route, path, spool, upstream_raw, *,
                                 owner, is_admin):
     domain = route["domain"]
+    route_path = route["path"]
+    # 每路由只接受其真正服务的对象 kind（契约 object_kind 对齐）
     kinds_map = {
         "/ocr/mineru/api/task/{id}": ("task",),
-        "/ocr/mineru/api/v1/files/{id}/assets": ("asset", "file", "upload"),
-        "/ocr/mineru/asset": ("asset", "output", "file", "upload"),
-        "/ocr/mineru/output/raw/{path:path}": ("output", "asset", "task"),
-        "/ocr/mineru/api/download_zip": ("zip", "task", "upload"),
+        "/ocr/mineru/api/v1/files/{id}/assets": ("asset",),
+        "/ocr/mineru/asset": ("asset",),
+        "/ocr/mineru/output/raw/{path:path}": ("output",),
+        "/ocr/mineru/api/download_zip": ("zip",),
         "/paddleocr/layout-parsing": ("response_file",),
         "/paddleocr/ocr": ("response_file",),
     }
-    kinds = kinds_map.get(route["path"], ())
+    kinds = kinds_map.get(route_path, ())
     params = route.get("params") or {}
     obj = None
-    old_obj_id = ""
+    old_obj_ids = []
     in_path_global = False
     raw_query = _forward_raw_query(request)
+    qp = request.query_params
+
+    def _present_locator_keys():
+        found = []
+        try:
+            items = list(qp.multi_items())
+        except Exception:
+            raise _ForwardRouteError(400, "查询参数解析失败")
+        for key, raw in items:
+            if key in _FORWARD_PRIMARY_LOCATOR_KEYS:
+                found.append((key, str(raw)))
+        return found
+
     if params.get("id"):
+        # 路径参数是唯一权威 locator；query 再出现 locator 字段一律拒绝
+        if _present_locator_keys():
+            raise _ForwardRouteError(
+                400, "对象定位字段重复或冲突", reason="locator_duplicate")
         value = params["id"]
         obj = _forward_ocr_resolve_value(
             value, domain=domain, kinds=kinds, owner=owner,
             is_admin=is_admin)
         if value.startswith("obj_"):
-            old_obj_id = value
+            old_obj_ids.append(value)
             in_path_global = True
-    elif route["path"] == "/ocr/mineru/output/raw/{path:path}":
+    elif route_path == "/ocr/mineru/output/raw/{path:path}":
+        if _present_locator_keys():
+            raise _ForwardRouteError(
+                400, "对象定位字段重复或冲突", reason="locator_duplicate")
         decoded_rest = path[len(_OCR_NAMESPACE_PREFIX["OCR"]):] or "/"
-        m = re.search(r"obj_[0-9a-f]{32}", decoded_rest)
+        # 全局对象 ID 必须锚定在 /output/raw/<obj_id> 首段；其它位置出现即拒绝
+        m = re.match(r"^/output/raw/(obj_[0-9a-f]{32})(?:/(.*))?$",
+                     decoded_rest)
         if m:
-            old_obj_id = m.group(0)
+            old_obj_id = m.group(1)
+            tail = m.group(2) or ""
+            if re.search(r"obj_[0-9a-f]{32}", tail):
+                raise _ForwardRouteError(
+                    400, "对象路径包含非锚定全局 ID", reason="object_path")
+            old_obj_ids.append(old_obj_id)
             in_path_global = True
             obj = _forward_ocr_resolve_value(
                 old_obj_id, domain=domain, kinds=kinds, owner=owner,
                 is_admin=is_admin)
         else:
-            sub = decoded_rest[len("/output/raw/"):] if decoded_rest.startswith(
-                "/output/raw/") else decoded_rest.lstrip("/")
+            if re.search(r"obj_[0-9a-f]{32}", decoded_rest):
+                raise _ForwardRouteError(
+                    400, "对象路径包含非锚定全局 ID", reason="object_path")
+            prefix = "/output/raw/"
+            if not decoded_rest.startswith(prefix):
+                _forward_ocr_object_error(404)
+            sub = decoded_rest[len(prefix):]
             first = sub.split("/", 1)[0] if sub else ""
-            if first:
-                try:
-                    obj = _forward_ocr_lookup_legacy(
-                        first, domain=domain, kinds=kinds, owner=owner,
-                        is_admin=is_admin)
-                except _ForwardRouteError:
-                    obj = None
-            if obj is None:
+            if (not first or "/" in first or "\\" in first
+                    or first in (".", "..")):
                 _forward_ocr_object_error(404)
-    else:
-        keys = ("object_id", "task_id", "taskId", "id", "file_id",
-                "upload_id", "zip_id", "path")
-        picked = None
-        for key in keys:
-            vals = request.query_params.getlist(key)
-            if vals:
-                v = str(vals[0] or "").strip()
-                if v:
-                    picked = v
-                    break
-        if not picked:
-            _forward_ocr_object_error(404)
-        if picked.startswith("obj_"):
-            old_obj_id = picked
-            obj = _forward_ocr_resolve_value(
-                picked, domain=domain, kinds=kinds, owner=owner,
+            obj = _forward_ocr_lookup_legacy(
+                first, domain=domain, kinds=kinds, owner=owner,
                 is_admin=is_admin)
+    elif route_path == "/ocr/mineru/api/download_zip":
+        pairs = _present_locator_keys()
+        if len(pairs) > 1:
+            raise _ForwardRouteError(
+                400, "对象定位字段重复或冲突", reason="locator_duplicate")
+        if not pairs:
+            _forward_ocr_object_error(404)
+        key, val = pairs[0]
+        if key not in ("object_id", "task_id"):
+            raise _ForwardRouteError(
+                400, "不支持的定位参数", reason="locator_param")
+        if (not val or val != val.strip()
+                or any(ord(c) < 32 or ord(c) == 127 for c in val)
+                or len(val) > 256):
+            raise _ForwardRouteError(
+                400, "对象定位字段非法", reason="locator_invalid")
+        obj = _forward_ocr_resolve_value(
+            val, domain=domain, kinds=kinds, owner=owner,
+            is_admin=is_admin)
+        if val.startswith("obj_"):
+            old_obj_ids.append(val)
+    elif route_path == "/ocr/mineru/asset":
+        pairs = _present_locator_keys()
+        other = [(k, v) for k, v in pairs if k != "object_id"]
+        if other:
+            raise _ForwardRouteError(
+                400, "不支持的定位参数", reason="locator_param")
+        obj_id_vals = [v for k, v in pairs if k == "object_id"]
+        if len(obj_id_vals) > 1:
+            raise _ForwardRouteError(
+                400, "对象定位字段重复或冲突", reason="locator_duplicate")
+        if obj_id_vals:
+            val = obj_id_vals[0]
+            if (not val or val != val.strip()
+                    or any(ord(c) < 32 or ord(c) == 127 for c in val)
+                    or len(val) > 256):
+                raise _ForwardRouteError(
+                    400, "对象定位字段非法", reason="locator_invalid")
+            obj = _forward_ocr_resolve_value(
+                val, domain=domain, kinds=kinds, owner=owner,
+                is_admin=is_admin)
+            if val.startswith("obj_"):
+                old_obj_ids.append(val)
+            path_vals = qp.getlist("path")
+            if len(path_vals) > 1:
+                raise _ForwardRouteError(400, "参数重复: path")
+            if path_vals:
+                _forward_validate_query_subpath(obj, path_vals[0])
         else:
-            candidate = picked
-            obj = None
-            try:
-                obj = _forward_ocr_lookup_legacy(
-                    candidate, domain=domain, kinds=kinds, owner=owner,
-                    is_admin=is_admin)
-            except _ForwardRouteError:
-                obj = None
-            if obj is None and "/" in candidate:
-                base = candidate.rstrip("/").split("/")[-1]
-                if base:
-                    try:
-                        obj = _forward_ocr_lookup_legacy(
-                            base, domain=domain, kinds=kinds, owner=owner,
-                            is_admin=is_admin)
-                    except _ForwardRouteError:
-                        obj = None
-            if obj is None:
+            # 兼容旧本地定位：仅允许单一完整 local_id（不含路径分隔符），
+            # 禁止 basename 回退授权后透传其它字符串
+            path_vals = qp.getlist("path")
+            if len(path_vals) != 1:
                 _forward_ocr_object_error(404)
+            candidate = str(path_vals[0] or "").strip()
+            if (not candidate or "/" in candidate or "\\" in candidate
+                    or candidate in (".", "..")):
+                _forward_ocr_object_error(404)
+            obj = _forward_ocr_lookup_legacy(
+                candidate, domain=domain, kinds=kinds, owner=owner,
+                is_admin=is_admin)
+    else:
+        _forward_ocr_object_error(404)
+    if obj is not None:
+        _forward_locator_kind_check(obj, domain, kinds)
     sid = str(obj.get("server_id") or "")
     if not sid:
         _forward_ocr_object_error(404)
@@ -3253,12 +3772,23 @@ def _forward_ocr_prepare_object(request, route, path, spool, upstream_raw, *,
     new_enc = quote(local_id, safe="")
     rewritten_path = upstream_raw
     rewritten_query = raw_query
-    if old_obj_id:
+    if old_obj_ids:
         if in_path_global:
             rewritten_path = _forward_rewrite_exact(
-                upstream_raw, old_obj_id, new_enc, required=True)
-        rewritten_query = _forward_rewrite_exact(
-            rewritten_query, old_obj_id, new_enc, required=False)
+                upstream_raw, old_obj_ids[0], new_enc, required=True)
+        for oid in dict.fromkeys(old_obj_ids):
+            rewritten_query = _forward_rewrite_exact(
+                rewritten_query, oid, new_enc, required=False)
+    # 重写后的前向路径必须落在对象注册 local_path 之下（防越权子路径）
+    if route_path in ("/ocr/mineru/api/task/{id}",
+                      "/ocr/mineru/api/v1/files/{id}/assets",
+                      "/ocr/mineru/output/raw/{path:path}"):
+        prefix = _OCR_NAMESPACE_PREFIX[domain]
+        try:
+            decoded_up = unquote(rewritten_path)
+        except Exception:
+            raise _ForwardRouteError(400, "对象路径编码非法", reason="object_path")
+        _forward_validate_under_local_path(obj, decoded_up)
     return {
         "upstream_raw_path": rewritten_path,
         "query_override": rewritten_query,
@@ -9349,7 +9879,9 @@ def api_compare(req: CompareReq, request: Request):
 
 
 @app.get("/api/jobs/{job_id}")
-def api_job(job_id: str):
+def api_job(job_id: str, request: Request = None):
+    if APP_ROLE == "center" and request is not None:
+        return _history_center_get_job(job_id, request)
     j = _jobs.get(job_id)
     if not j:
         conn = db(readonly=True)
@@ -12762,8 +13294,22 @@ def _cluster_server_entries():
     return out
 
 
+def _cluster_inflight_placement_occupancy(now=None):
+    """读取中心 placement 运行时的在途组占用（无 manager 时为空）。"""
+    mgr = _placement_manager_instance
+    if mgr is None:
+        return {}
+    try:
+        occ = mgr.group_occupancy(now)
+    except Exception:
+        logger.warning("读取在途 placement 占用失败", exc_info=True)
+        return {}
+    return occ if isinstance(occ, dict) else {}
+
+
 def _cluster_placement_candidates(domain, model, *, now=None,
-                                  input_servers=None):
+                                  input_servers=None,
+                                  placement_occupancy=None):
     """按 (domain, model) 生成过滤并排序后的中心放置候选（只读）。
 
     过滤链：服务器/域/模型 enabled、drain、Agent/token、同域 unknown/
@@ -12782,6 +13328,8 @@ def _cluster_placement_candidates(domain, model, *, now=None,
             or not math.isfinite(float(now))):
         return []
     allowed_servers = placement.input_server_set(input_servers)
+    if placement_occupancy is None:
+        placement_occupancy = _cluster_inflight_placement_occupancy(now)
     leases = _cluster_candidate_leases_snapshot()
     candidates = []
     for sid, server in _cluster_server_entries():
@@ -12877,17 +13425,30 @@ def _cluster_placement_candidates(domain, model, *, now=None,
                         or int(lease["workers"]) != group_workers
                         or int(lease["mem_budget_mb"]) != group_mem):
                     continue
-                remaining = ew - hb["active"]
-                if remaining <= 0:
+                rank_remaining = ew - hb["active"]
+                if rank_remaining <= 0:
                     continue
                 hot = True
             else:
                 if not group_gpus <= free:
                     continue
-                remaining = ew - hb["active"]
-                if remaining <= 0:
+                rank_remaining = ew - hb["active"]
+                if rank_remaining <= 0:
                     continue
                 hot = False
+            inflight = 0
+            try:
+                inflight = max(0, int(
+                    (placement_occupancy or {}).get(
+                        (sid, dom, gid), 0)))
+            except (TypeError, ValueError):
+                inflight = 0
+            # 容量预留：尚未结束的中心 placement 计入组占用；remaining_capacity
+            # 反映真实可准入余量（<=0 由 filter_candidates 过滤），排序仍用
+            # rank_remaining_capacity 保持既有打分/热租约平局加分。
+            remaining = rank_remaining - inflight
+            if remaining <= 0:
+                continue
             candidates.append({
                 "server_id": sid,
                 "domain": dom,
@@ -12901,6 +13462,8 @@ def _cluster_placement_candidates(domain, model, *, now=None,
                 "capacity": group_capacity,
                 "effective_workers": ew,
                 "remaining_capacity": remaining,
+                "rank_remaining_capacity": rank_remaining,
+                "inflight_placements": inflight,
                 "hot": hot,
                 "active": hb["active"],
                 "queue": hb["queue"],
@@ -16368,6 +16931,20 @@ def _cluster_config_start():
 @app.on_event("startup")
 def _cluster_heartbeat_startup():
     _cluster_heartbeat_start()
+
+
+@app.on_event("startup")
+def _legacy_history_backfill_startup():
+    def run():
+        try:
+            _legacy_img_history_backfill_once()
+        except Exception:
+            logger.warning("启动旧历史回填失败", exc_info=True)
+    try:
+        threading.Thread(target=run, daemon=True,
+                         name="legacy-history-backfill").start()
+    except Exception:
+        pass
 
 
 _preload_lock = threading.Lock()
@@ -25819,8 +26396,408 @@ def api_status_detail():
     }
 
 
+# ==================== Task10：中心 IMG 历史/对象 owner 过滤与回源（I6） ====================
+_LEGACY_HISTORY_BACKFILL_DONE = set()
+_LEGACY_HISTORY_BACKFILL_LOCK = threading.Lock()
+
+
+def _history_backfill_key():
+    if _pg_enabled():
+        return ("pg", os.environ.get("IMAGEHUB_PG_HOST", ""),
+                os.environ.get("IMAGEHUB_PG_DB", ""),
+                os.environ.get("IMAGEHUB_PG_SCHEMA", ""),
+                "dsn" if os.environ.get("IMAGEHUB_PG_DSN") else "")
+    return ("sqlite", os.path.realpath(DB_PATH))
+
+
+def _history_legacy_server_id():
+    if APP_ROLE == "node":
+        return _node_local_server_id() or "local"
+    candidates = []
+    for sid, server in _cluster_server_entries():
+        if sid == "local" or not isinstance(server, dict):
+            continue
+        if server.get("enabled", True) is not True:
+            continue
+        try:
+            rows = placement.effective_models(server, "IMG")
+        except Exception:
+            rows = []
+        if any(isinstance(r, dict) and r.get("enabled") is True for r in rows):
+            candidates.append(sid)
+    if len(set(candidates)) == 1:
+        return candidates[0]
+    return "local"
+
+
+def _legacy_img_history_backfill_once(server_id=None, *, force=False,
+                                      conn=None):
+    """把旧 jobs 表（无 owner/server_id）幂等回填为共享 cluster_objects 行。
+
+    旧行 owner=NULL（仅管理员可见），server_id 归属迁移时唯一 IMG 节点或本节点
+    身份；同时为 job 结果图片建 image/thumbnail 对象定位。返回新增对象数。
+    """
+    key = _history_backfill_key()
+    if not force and conn is None and key in _LEGACY_HISTORY_BACKFILL_DONE:
+        return 0
+    own_conn = conn is None
+    if own_conn:
+        conn = db()
+    inserted = 0
+    try:
+        _cluster_objects_ensure_schema(conn)
+        sid = str(server_id or _history_legacy_server_id() or "local")
+        try:
+            rows = conn.execute(
+                "SELECT id,prompt,models,created,results,status FROM jobs"
+            ).fetchall()
+        except Exception:
+            rows = []
+        for row in rows:
+            jid = str(row[0] or "")
+            if not jid:
+                continue
+            exists = conn.execute(
+                "SELECT 1 FROM cluster_objects WHERE domain='IMG' "
+                "AND kind='job' AND local_id=? LIMIT 1", (jid,)).fetchone()
+            if exists:
+                continue
+            try:
+                created = float(row[3] or time.time())
+            except (TypeError, ValueError):
+                created = time.time()
+            if not math.isfinite(created) or created <= 0:
+                created = time.time()
+            status = str(row[5] or "done")
+            if not cluster_objects._STATUS_RE.fullmatch(status):
+                status = "done"
+            oid = "obj_" + uuid.uuid4().hex
+            conn.execute(
+                "INSERT INTO cluster_objects(object_id,server_id,domain,kind,"
+                "local_id,local_path,owner,status,created_at,updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (oid, sid, "IMG", "job", jid, f"/api/jobs/{jid}", None,
+                 status, created, time.time()))
+            inserted += 1
+            try:
+                results = json.loads(row[4] or "[]")
+            except Exception:
+                results = []
+            image_names = []
+            for r in results if isinstance(results, list) else []:
+                if not isinstance(r, dict):
+                    continue
+                img = r.get("image")
+                if isinstance(img, str) and img and img not in image_names:
+                    image_names.append(img)
+            for img in image_names:
+                for kind, lp in (("image", f"/image/{img}"),
+                                 ("thumbnail", f"/thumb/{img}")):
+                    ex = conn.execute(
+                        "SELECT 1 FROM cluster_objects WHERE domain='IMG' "
+                        "AND kind=? AND local_id=? LIMIT 1",
+                        (kind, img)).fetchone()
+                    if ex:
+                        continue
+                    ioid = "obj_" + uuid.uuid4().hex
+                    conn.execute(
+                        "INSERT INTO cluster_objects(object_id,server_id,domain,"
+                        "kind,local_id,local_path,owner,status,created_at,"
+                        "updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                        (ioid, sid, "IMG", kind, img, lp, None, "done",
+                         created, time.time()))
+                    inserted += 1
+        if own_conn:
+            conn.commit()
+        with _LEGACY_HISTORY_BACKFILL_LOCK:
+            _LEGACY_HISTORY_BACKFILL_DONE.add(key)
+        return inserted
+    except Exception:
+        if own_conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        logger.warning("旧 IMG 历史回填失败（保留旧数据，稍后可重试）",
+                       exc_info=True)
+        return 0
+    finally:
+        if own_conn and conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def _history_viewer(request):
+    """网页/API Key 统一历史身份（owner, is_admin）；匿名 401。"""
+    if request is None:
+        raise HTTPException(401, "需要登录或 API Key")
+    values = request.query_params.getlist("apikey")
+    if len(values) > 1:
+        raise HTTPException(400, "参数重复: apikey")
+    query_key = str(values[0] or "").strip() if values else ""
+    auth = request.headers.get("authorization", "")
+    bearer_key = (auth[7:].strip()
+                  if auth.lower().startswith("bearer ") else "")
+    x_key = str(request.headers.get("x-api-key") or "").strip()
+    if query_key and bearer_key and query_key != bearer_key:
+        raise HTTPException(400, "API 凭据冲突")
+    explicit = query_key or bearer_key or x_key
+    admin_token = _admin_token_ok(request)
+    if explicit:
+        ok, info = _key_valid(explicit)
+        if not ok or not info or info.get("name") == "anonymous":
+            raise HTTPException(401, "API Key 无效")
+        owner = "key:" + _hash_key(explicit)
+        admin = (bool(info.get("is_admin") or info.get("role") == "admin")
+                 or admin_token)
+        return owner, admin
+    user = _request_user(request)
+    if isinstance(user, dict) and user:
+        owner = _request_identity(request, None)
+        if owner and not owner.endswith(":anonymous"):
+            return owner, bool(user.get("is_admin")) or admin_token
+    if admin_token:
+        return "token:admin", True
+    raise HTTPException(401, "需要登录或 API Key")
+
+
+def _history_img_lookup(kind, ident, owner, is_admin, *, kinds=None):
+    kinds = tuple(kinds or (kind,))
+    if not isinstance(ident, str) or not ident:
+        raise HTTPException(404, "记录不存在")
+    if ident.startswith("obj_"):
+        try:
+            cluster_objects.validate_object_id(ident)
+        except cluster_objects.ObjectValidationError:
+            raise HTTPException(404, "记录不存在")
+
+        def fn(conn):
+            obj = cluster_objects.get_object(conn, ident)
+            if (obj is None or obj.get("domain") != "IMG"
+                    or obj.get("kind") not in kinds):
+                raise cluster_objects.ObjectNotFound("记录不存在")
+            cluster_objects.authorize_object(
+                obj, viewer_owner=owner, is_admin=is_admin)
+            return obj
+        try:
+            return _cluster_objects_call(fn, write=False)
+        except HTTPException as exc:
+            raise HTTPException(exc.status_code, exc.detail)
+
+    def fn_legacy(conn):
+        rows = cluster_objects._visible_local_rows(
+            conn, ident, viewer_owner=owner, is_admin=is_admin,
+            kinds=kinds, domain="IMG")
+        if not rows:
+            raise cluster_objects.ObjectNotFound("记录不存在")
+        if len(rows) > 1:
+            raise cluster_objects.ObjectAmbiguous("记录匹配到多个对象")
+        return rows[0]
+    try:
+        cluster_objects.validate_local_id(ident)
+    except cluster_objects.ObjectValidationError:
+        raise HTTPException(404, "记录不存在")
+    try:
+        return _cluster_objects_call(fn_legacy, write=False)
+    except HTTPException as exc:
+        raise HTTPException(exc.status_code, exc.detail)
+
+
+def _history_origin_get_job(obj):
+    """按对象 server_id 读取 job JSON（先鉴权定位，节点离线返回 502/404）。"""
+    sid = str(obj.get("server_id") or "")
+    local_id = str(obj.get("local_id") or "")
+    if not sid or not local_id:
+        raise HTTPException(404, "记录不存在")
+    if sid == "local":
+        try:
+            job = api_job(local_id)
+        except HTTPException as exc:
+            raise HTTPException(exc.status_code, exc.detail)
+        return job if isinstance(job, dict) else {}
+    base, tok = _center_object_origin_request(sid)
+    url = (base + "/agent/proxy/5569/api/internal/objects/IMG/job/"
+           + quote(local_id, safe=""))
+    req = urllib.request.Request(url, headers={"X-Agent-Token": tok},
+                                 method="GET")
+    try:
+        r = _AGENT_OPENER.open(req, timeout=15)
+    except urllib.error.HTTPError as e:
+        if 300 <= e.code < 400:
+            raise HTTPException(502, f"原节点历史接口 HTTP {e.code}")
+        try:
+            e.read(1024)
+        except Exception:
+            pass
+        raise HTTPException(404 if e.code == 404 else 502,
+                            f"原节点历史接口 HTTP {e.code}")
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(502, f"原节点不可达: {str(e)[:120]}")
+    try:
+        status = int(getattr(r, "status", 200) or 200)
+        if status == 404:
+            raise HTTPException(404, "原节点记录不存在")
+        if status >= 300 or status < 200:
+            raise HTTPException(502, f"原节点历史接口 HTTP {status}")
+        chunks = []
+        total = 0
+        while True:
+            b = r.read(65536)
+            if not b:
+                break
+            total += len(b)
+            if total > 2 * 1024 * 1024:
+                raise HTTPException(502, "原节点历史响应过大")
+            chunks.append(b)
+        d = json.loads(b"".join(chunks).decode("utf-8") or "{}")
+        if not isinstance(d, dict):
+            raise HTTPException(502, "原节点历史响应非法")
+        return d
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(502, f"原节点历史响应非法: {str(e)[:120]}")
+    finally:
+        try:
+            r.close()
+        except Exception:
+            pass
+
+
+def _history_item_from_job(obj, job):
+    results = job.get("results")
+    if not isinstance(results, list):
+        results = []
+    images = []
+    for x in results:
+        if not isinstance(x, dict):
+            continue
+        if x.get("status") != "ok" or not x.get("image"):
+            continue
+        images.append({
+            "model": x.get("model"), "image": x.get("image"),
+            "duration": x.get("duration"), "size": x.get("size"),
+            "seed": x.get("seed"),
+        })
+    created = job.get("created")
+    if created is None:
+        created = obj.get("created_at")
+    models = job.get("models")
+    if not isinstance(models, list):
+        models = []
+    return {
+        "id": obj.get("object_id"),
+        "object_id": obj.get("object_id"),
+        "local_id": obj.get("local_id"),
+        "server_id": obj.get("server_id"),
+        "prompt": job.get("prompt") or "",
+        "models": models,
+        "created": created,
+        "status": job.get("status") or obj.get("status") or "done",
+        "images": images,
+    }
+
+
+def _history_item_for_list(obj):
+    try:
+        job = _history_origin_get_job(obj)
+        return _history_item_from_job(obj, job)
+    except HTTPException as exc:
+        return {
+            "id": obj.get("object_id"),
+            "object_id": obj.get("object_id"),
+            "local_id": obj.get("local_id"),
+            "server_id": obj.get("server_id"),
+            "prompt": "", "models": [],
+            "created": obj.get("created_at"),
+            "status": obj.get("status") or "done",
+            "images": [], "unavailable": True,
+            "error": str(exc.detail),
+        }
+
+
+def _history_center_ensure_backfill():
+    try:
+        if APP_ROLE == "center":
+            _legacy_img_history_backfill_once()
+    except Exception:
+        pass
+
+
+def _history_center_list(request, response, limit, offset):
+    owner, admin = _history_viewer(request)
+    _history_center_ensure_backfill()
+    limit = max(1, min(int(limit), 200))
+    offset = max(0, int(offset))
+    try:
+        data = _cluster_objects_call(
+            lambda conn: cluster_objects.list_objects(
+                conn, viewer_owner=owner, is_admin=admin, domain="IMG",
+                kind="job", sort="created_at", order="desc",
+                limit=limit, offset=offset), write=False)
+    except HTTPException as exc:
+        raise HTTPException(exc.status_code, exc.detail)
+    out = [_history_item_for_list(o) for o in data.get("objects") or []]
+    response.headers["X-Total-Count"] = str(int(data.get("total") or 0))
+    response.headers["Cache-Control"] = "private, no-store"
+    return out
+
+
+def _history_center_get_job(job_id, request):
+    owner, admin = _history_viewer(request)
+    _history_center_ensure_backfill()
+    obj = _history_img_lookup("job", job_id, owner, admin)
+    job = _history_origin_get_job(obj)
+    out = dict(job)
+    out["id"] = job.get("id", obj.get("object_id"))
+    out["object_id"] = obj.get("object_id")
+    out["local_id"] = obj.get("local_id")
+    out["server_id"] = obj.get("server_id")
+    return out
+
+
+def _history_center_delete_one(obj, owner, admin):
+    job = None
+    try:
+        job = _history_origin_get_job(obj)
+    except HTTPException as exc:
+        if exc.status_code != 404:
+            raise
+    image_names = []
+    if isinstance(job, dict):
+        for r in (job.get("results") or []):
+            if isinstance(r, dict) and r.get("image"):
+                name = str(r.get("image"))
+                if name and name not in image_names:
+                    image_names.append(name)
+    _center_object_delete_origin(obj)
+    _cluster_objects_delete_record(
+        obj["object_id"], viewer_owner=owner, is_admin=admin,
+        expected_server_id=obj.get("server_id"))
+    if image_names:
+        def _drop_children(conn):
+            for name in image_names:
+                conn.execute(
+                    "DELETE FROM cluster_objects WHERE domain='IMG' "
+                    "AND server_id=? AND kind IN ('image','thumbnail') "
+                    "AND local_id=?",
+                    (obj.get("server_id"), name))
+        try:
+            _cluster_objects_call(_drop_children, write=True)
+        except Exception:
+            logger.warning("历史图片对象索引清理失败", exc_info=True)
+    return len(image_names)
+
+
 @app.get("/api/history")
-def api_history(response: Response, limit: int = 30, offset: int = 0):
+def api_history(request: Request, response: Response, limit: int = 30,
+                offset: int = 0):
+    if APP_ROLE == "center":
+        return _history_center_list(request, response, limit, offset)
     limit = max(1, min(int(limit), 200))
     offset = max(0, int(offset))
     conn = db(readonly=True)
@@ -25846,8 +26823,39 @@ def api_history(response: Response, limit: int = 30, offset: int = 0):
 
 
 @app.delete("/api/history")
-def api_clear_history():
-    """清空全部历史记录及其图片"""
+def api_clear_history(request: Request):
+    """清空历史记录及其图片（中心按 owner 过滤/按 server_id 回源）。"""
+    if APP_ROLE == "center":
+        owner, admin = _history_viewer(request)
+        _history_center_ensure_backfill()
+        deleted = 0
+        removed = 0
+        # 分页取全部可见 job 对象（上限足够覆盖单节点历史；按 created 倒序稳定）
+        while True:
+            try:
+                data = _cluster_objects_call(
+                    lambda conn: cluster_objects.list_objects(
+                        conn, viewer_owner=owner, is_admin=admin,
+                        domain="IMG", kind="job", sort="created_at",
+                        order="desc", limit=200, offset=0), write=False)
+            except HTTPException as exc:
+                raise HTTPException(exc.status_code, exc.detail)
+            objs = data.get("objects") or []
+            if not objs:
+                break
+            progressed = False
+            for obj in objs:
+                try:
+                    removed += _history_center_delete_one(obj, owner, admin)
+                    deleted += 1
+                    progressed = True
+                except HTTPException as exc:
+                    logger.warning("清空历史跳过对象 %s: %s",
+                                   obj.get("object_id"), exc.detail)
+            if not progressed:
+                break
+        return {"ok": True, "deleted_jobs": deleted,
+                "deleted_images": removed}
     conn = db()
     rows = conn.execute("SELECT results FROM jobs").fetchall()
     conn.execute("DELETE FROM jobs")
@@ -25879,8 +26887,25 @@ class BatchDeleteReq(BaseModel):
 
 
 @app.post("/api/history/batch-delete")
-def api_batch_delete(req: BatchDeleteReq):
-    """批量删除选中的历史记录及图片"""
+def api_batch_delete(req: BatchDeleteReq, request: Request):
+    """批量删除选中的历史记录及图片（中心按 owner/server_id 回源）。"""
+    if APP_ROLE == "center":
+        owner, admin = _history_viewer(request)
+        _history_center_ensure_backfill()
+        if len(req.ids) > 200:
+            raise HTTPException(400, "一次最多删除 200 条")
+        removed = 0
+        deleted = 0
+        for jid in req.ids or []:
+            try:
+                obj = _history_img_lookup(
+                    "job", str(jid), owner, admin)
+                removed += _history_center_delete_one(obj, owner, admin)
+                deleted += 1
+            except HTTPException:
+                continue
+        return {"ok": True, "deleted_jobs": deleted,
+                "deleted_images": removed}
     conn = db()
     removed = 0
     deleted = 0
@@ -25912,8 +26937,14 @@ def api_batch_delete(req: BatchDeleteReq):
 
 
 @app.delete("/api/history/{job_id}")
-def api_delete_history(job_id: str):
-    """删除一条对比记录（同时删除其生成的图片文件）"""
+def api_delete_history(job_id: str, request: Request):
+    """删除一条对比记录（同时删除其生成的图片文件）。"""
+    if APP_ROLE == "center":
+        owner, admin = _history_viewer(request)
+        _history_center_ensure_backfill()
+        obj = _history_img_lookup("job", job_id, owner, admin)
+        removed = _history_center_delete_one(obj, owner, admin)
+        return {"ok": True, "deleted_images": removed}
     conn = db()
     row = conn.execute("SELECT results FROM jobs WHERE id=?", (job_id,)).fetchone()
     if not row:
@@ -25942,9 +26973,44 @@ def api_delete_history(job_id: str):
     return {"ok": True, "deleted_images": removed}
 
 
+def _history_center_object_content(kind, ident, request, *, w=None):
+    owner, admin = _history_viewer(request)
+    _history_center_ensure_backfill()
+    try:
+        obj = _history_img_lookup(kind, ident, owner, admin)
+    except HTTPException:
+        # 仅旧无 owner/未注册文件允许管理员回退本地；普通用户不可读
+        if not admin:
+            raise
+        if kind == "image":
+            name = os.path.basename(str(ident))
+            if not name or name != str(ident) or "/" in str(ident):
+                raise
+            for d in [OUTPUT_DIR] + LEGACY_DIRS:
+                path = os.path.join(d, name)
+                if os.path.isfile(path):
+                    return FileResponse(
+                        path, headers={"Cache-Control": "private, no-store"})
+        elif kind == "thumbnail":
+            try:
+                out = _ensure_thumb(str(ident), int(w or 160))
+            except Exception as e:
+                raise HTTPException(500, f"缩略图生成失败: {str(e)[:120]}")
+            if out:
+                return FileResponse(
+                    out, media_type="image/jpeg",
+                    headers={"Cache-Control": "private, no-store"})
+        raise
+    # 已定位对象：原节点不可达/不存在必须按原节点错误返回，禁止回退本地
+    return _center_object_content(obj, w=w)
+
+
 @app.get("/thumb/{filename}")
-def thumb(filename: str, w: int = 160):
+def thumb(filename: str, request: Request = None, w: int = 160):
     """缩略图：服务端缩放并缓存，避免浏览器解码几十 MB 原图"""
+    if APP_ROLE == "center" and request is not None:
+        return _history_center_object_content(
+            "thumbnail", filename, request, w=w)
     try:
         out = _ensure_thumb(filename, w)
     except Exception as e:
@@ -25956,7 +27022,10 @@ def thumb(filename: str, w: int = 160):
 
 
 @app.get("/image/{filename}")
-def image(filename: str):
+def image(filename: str, request: Request = None):
+    if APP_ROLE == "center" and request is not None:
+        return _history_center_object_content(
+            "image", filename, request)
     name = os.path.basename(filename)
     for d in [OUTPUT_DIR] + LEGACY_DIRS:
         path = os.path.join(d, name)

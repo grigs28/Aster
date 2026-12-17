@@ -5,6 +5,7 @@ BFF，且在导入前强制隔离全部相关DB与输出路径。
 """
 import ast
 import asyncio
+import json
 import os
 import subprocess
 import sys
@@ -559,13 +560,13 @@ def test_known_img_file_row_exact():
         "method": "GET",
         "path": "/image/{filename}",
         "domain": "IMG",
-        "entry": "center_domain_url_fallback",
-        "current_sid": "srv-70",
-        "storage": "srv-70：OUTPUT_DIR/ComfyUI output；jobs（SQLite/openGauss，无owner/server_id）；_jobs/_dq节点内存",
-        "expected_origin": "srv-70",
-        "owner": "无owner；中心仅要求登录/有效Key，节点处理不过滤属主",
-        "on_target_switch": "切到新IMG目标会在错误节点读文件并404；P2A必须按文件原执行srv-70回源，源不可达则失败，禁止换机伪造结果",
-        "p2a_status": "pending_owner_and_origin",
+        "entry": "center_history",
+        "current_sid": "per_object_server_id",
+        "storage": "中心DB cluster_objects按(domain=IMG,kind=image/thumbnail)定位原节点文件；文件仍在原执行节点OUTPUT_DIR/THUMB_DIR",
+        "expected_origin": "per_object_server_id",
+        "owner": "登录会话/API Key；普通用户仅自己对象，管理员可见全局含旧无owner；匿名401",
+        "on_target_switch": "不按域目标转发：按对象server_id经Agent回源原节点内部对象接口，源不可达失败，禁止换节点假查；旧无owner文件仅管理员可见",
+        "p2a_status": "partial_center_history_owner_filter",
         "coverage": "fastapi_exact",
     }
 
@@ -638,17 +639,17 @@ def test_known_tts_async_and_asr_history_rows_exact():
         "method": "GET",
         "path": "/api/asr/history",
         "domain": "ASR",
-        "entry": "center_domain_url_fallback",
-        "current_sid": "srv-70",
+        "entry": "center_asr_history",
+        "current_sid": "shared_asr_results",
         "storage": "srv-70：asr_results（SQLite/openGauss，有owner、server_id）；"
                    "节点角色按owner+本节点server_id（含空server_id旧行）过滤并按"
                    "created DESC,id DESC稳定排序；输入音频不作为结果文件保存",
-        "expected_origin": "srv-70",
-        "owner": "普通用户按owner过滤（不可见他人/旧无owner行），管理员在节点范围内看全局；"
+        "expected_origin": "shared_asr_results",
+        "owner": "普通用户按owner过滤（不可见他人/旧无owner行），管理员看全局；"
                  "GET仅Bearer/session，响应Cache-Control private,no-store",
-        "on_target_switch": "节点按本机server_id定位；中心切换路由后需按owner聚合/指定server_id，"
-                            "不能切节点冒充完整历史",
-        "p2a_status": "pending_origin",
+        "on_target_switch": "不按域目标转发：中心直接查共享asr_results按owner过滤/稳定排序/分页，"
+                            "节点角色继续按本机server_id定位",
+        "p2a_status": "partial_center_history_owner_filter",
         "coverage": "fastapi_exact",
     }
 
@@ -694,7 +695,6 @@ def test_cluster_object_and_adopt_rows_match_implementation():
 
 def production_routing():
     settings = {
-        "domain_targets": {"TTS": "srv-d314847b"},
         "servers": [
             {
                 "id": "srv-70", "address": "192.168.0.70", "agent_port": 5578,
@@ -726,7 +726,8 @@ def _matches_forward_prefixes(path):
 
 
 def test_every_bff_entry_agrees_with_forward_prefixes():
-    forwarded_entries = {"center_domain_target", "center_domain_url_fallback"}
+    forwarded_entries = {"center_domain_target", "center_domain_url_fallback",
+                         "center_namespace_placement"}
     for r in (x for x in ROWS if x["source"] == "bff"):
         label = f"{r['method']} {r['path']} entry={r['entry']}"
         matched = _matches_forward_prefixes(r["path"])
@@ -799,29 +800,36 @@ def test_every_bff_path_uses_real_forward_target_with_production_config():
     patches = production_routing()
     with patches[0], patches[1], patches[2]:
         for r in (x for x in ROWS if x["source"] == "bff"):
-            actual = imagehub._forward_target(r["path"])
-            label = f"{r['method']} {r['path']}"
-            if r["entry"] == "center_domain_target":
-                assert r["domain"] == "TTS", label
-                assert r["current_sid"] == "srv-d314847b", label
+            path = r["path"]
+            actual = imagehub._forward_target(path)
+            label = f"{r['method']} {path}"
+            if imagehub._path_domain(path):
+                # Task10：受管域（含 OCR/PADDLEOCR 命名空间）必须中心放置，
+                # 不再读取 domain_targets，也不回退 DOMAIN_URL
+                assert actual == ("PLACE", None, ""), label
+            elif _matches_forward_prefixes(path):
                 assert actual == (
-                    "http://192.168.0.71:5578/agent/proxy/5569",
-                    "token-71", "srv-d314847b",
+                    "https://192.168.0.70:8443", imagehub.DOMAIN_TOKEN, ""
                 ), label
             else:
                 assert actual == (None, None, ""), label
-                if r["entry"] == "center_domain_url_fallback":
-                    assert r["current_sid"] == "srv-70", label
 
 
-def test_ocr_and_paddleocr_bypass_center_domain_routing():
+def test_ocr_paddleocr_center_namespace_uses_center_placement():
+    contract = json.loads((ROOT / "docs" / "contracts" /
+                           "ocr-paddleocr-routes.json").read_text(
+                               encoding="utf-8"))
     patches = production_routing()
     with patches[0], patches[1], patches[2]:
+        for r in contract["routes"]:
+            path = (r["path"].replace("{id}", "id1")
+                    .replace("{path:path}", "dir/f.txt"))
+            assert imagehub._path_domain(path) == r["domain"], path
+            assert imagehub._forward_target(path) == ("PLACE", None, ""), path
+        # 旧外部 direct 网关相对路径不经中心转发（命名空间才是中心入口）
         for r in (x for x in ROWS
                   if x["source"] in {"ocr_gateway", "paddleocr_gateway"}):
-            label = f"{r['method']} {r['path']}"
-            assert imagehub._path_domain(r["path"]) == "", label
-            assert imagehub._forward_target(r["path"]) == (None, None, ""), label
+            assert imagehub._path_domain(r["path"]) == "", r["path"]
 
 
 def test_matrix_does_not_claim_p2a_or_multi_node_completion():

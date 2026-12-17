@@ -679,9 +679,13 @@ def _candidate_rank_key(item: dict):
     except (TypeError, ValueError):
         oldest = Fraction(str(item["oldest_wait_s"]))
     is_hot = bool(item.get("hot") is True or item.get("loaded") is True)
+    # 中心在途 placement 占用只用于容量准入过滤（remaining_capacity）；排序仍按
+    # 心跳推导的剩余容量，保持既有打分/热租约平局加分语义不被占用计数扭曲。
+    rank_rem = item.get("rank_remaining_capacity",
+                        item["remaining_capacity"])
     return (
         pressure,
-        -int(item["remaining_capacity"]),
+        -int(rank_rem),
         oldest,
         0 if is_hot else 1,
     )

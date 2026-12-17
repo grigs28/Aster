@@ -126,9 +126,12 @@ HOST_VARIANTS = ("x/api/status", "h/api/status?x", "h?x", "h#x",
                  "x/api/status/", "h/api/models", "h" + BS + "api" + BS + "status")
 # 匿名可读且无自身鉴权/需鉴权的敏感读接口；/api/config/status 不在中心
 # 转发前缀内（正常 Host 由中心本地路由处理），只用于 Host 混淆用例
-SENSITIVE_READS = ("/api/history", "/api/jobs/job-1", "/image/a.png",
-                   "/thumb/a.png", "/api/tts/voices")
-HOST_CONFUSION_TARGETS = SENSITIVE_READS + ("/api/config/status",)
+SENSITIVE_READS = ("/api/tts/voices", "/api/tts/groups",
+                   "/api/tts/history", "/video/demo.mp4",
+                   "/api/asr/models")
+HOST_CONFUSION_TARGETS = ("/api/history", "/api/jobs/job-1",
+                          "/image/a.png", "/thumb/a.png",
+                          "/api/tts/voices", "/api/config/status")
 
 
 class CenterPathConfusionTests(unittest.TestCase):
@@ -214,11 +217,11 @@ class CenterPathConfusionTests(unittest.TestCase):
             r, _ = self._forward(req)
             self.assertEqual(r.status_code, 401, target)
         self.assertEqual(self.opener.requests, [])
-        req, _ = _make_req("/api/history", session=SESSION)
+        req, _ = _make_req("/api/tts/voices", session=SESSION)
         r, _ = self._forward(req)
         self.assertEqual(r.status_code, 200)
         self.assertEqual(self.opener.requests[-1].full_url,
-                         "http://node-fake/agent/proxy/5569/api/history")
+                         "http://node-fake/agent/proxy/5569/api/tts/voices")
         # 非只读前缀下的匿名 JSON body 无 key：仍 401（判定不受 Host 影响）
         req, _ = _make_req("/v1/images/generations", method="POST",
                           chunks=[b'{"prompt":"x"}'])
@@ -226,11 +229,11 @@ class CenterPathConfusionTests(unittest.TestCase):
         self.assertEqual(r.status_code, 401)
 
     def test_encoded_unicode_and_space_paths_forwarded_byte_identical(self):
-        for target in ("/image/%E4%B8%AD%E6%96%87%E5%90%8D.png",
-                       "/image/a%20b+c.png",
+        for target in ("/api/tts/%E4%B8%AD%E6%96%87%E5%90%8D.png",
+                       "/api/tts/a%20b+c.png",
                        "/video/%E6%B5%8B%20%E8%AF%95+1.mp4",
-                       "/api/history?x=a%20b&y=%E4%B8%AD&z=1+2",
-                       "/api/jobs/job%2F1"):
+                       "/api/tts/history?x=a%20b&y=%E4%B8%AD&z=1+2",
+                       "/api/tts/jobs/job%2F1"):
             req, _ = _make_req(target, session=SESSION)
             r, _ = self._forward(req)
             self.assertEqual(r.status_code, 200, target)

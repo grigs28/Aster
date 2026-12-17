@@ -672,6 +672,42 @@ class PlacementManager:
         with self._lock:
             return len(self._waiters)
 
+    def group_occupancy(self, now=None) -> dict:
+        """返回尚未结束（DISPATCHING/DOMAIN_OWNED 且未过期）的 placement
+        在 (server_id, domain, group_id) 组的在途占用计数，供中心候选容量准入。"""
+        with self._lock:
+            clock_now = self._clock() if now is None else now
+            out = {}
+            for pid, p in self._placements.items():
+                if not isinstance(p, dict):
+                    continue
+                if p.get("state") not in (STATE_CENTER_DISPATCHING,
+                                          STATE_DOMAIN_OWNED):
+                    continue
+                lid = p.get("lease_id")
+                if (lid and pid not in
+                        (self._lease_placements.get(lid) or set())):
+                    # 租约已显式释放/清理：该 placement 不再占用组容量
+                    continue
+                exp = p.get("expires_at") or 0.0
+                try:
+                    if exp and float(exp) <= float(clock_now):
+                        continue
+                except (TypeError, ValueError):
+                    continue
+                sid = p.get("server_id")
+                dom = p.get("domain")
+                gid = p.get("group_id")
+                if not isinstance(sid, str) or not sid:
+                    continue
+                if not isinstance(dom, str) or not dom:
+                    continue
+                if not isinstance(gid, str) or not gid:
+                    continue
+                key = (sid, dom.upper(), gid)
+                out[key] = out.get(key, 0) + 1
+            return out
+
     def get_placement(self, placement_id: Any):
         claims = []
         with self._lock:
@@ -1289,7 +1325,10 @@ class PlacementManager:
             p = self._placements.get(pid)
             if p is not None:
                 p_result = p
-            return self._public_placement(p_result) if p_result else None
+            result = self._public_placement(p_result) if p_result else None
+        # 结束态释放了该 placement 的组占用；唤醒等待中的放置请求重新评估容量
+        self._schedule_pump()
+        return result
 
     close_placement = finish_placement
 

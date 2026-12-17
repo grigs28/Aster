@@ -2459,7 +2459,9 @@ class _RuntimeAppHttpTests(_RuntimeAppTestCase):
         self.assertEqual(imagehub._cluster_waiters, [])
 
     def test_two_placements_same_group_adopt_shared_lease_and_owner(self):
-        self._setup_model("OCR", "mineru", gpus=(0,), workers=1, cards=1)
+        # 组容量=2：两个并发 placement 可共享同一热租约组（Task10 容量语义）
+        self._setup_model("OCR", "mineru", gpus=(0,), workers=2, cards=1,
+                          workers_map={"0": 2}, concurrency=2)
         p1 = self._place("OCR", "mineru", owner="user:alice", wait_s=0)
         p2 = self._place("OCR", "mineru", owner="user:bob", wait_s=0)
         self.assertTrue(p1["created_new_group"])
@@ -2955,7 +2957,9 @@ class _RuntimeAppHttpTests(_RuntimeAppTestCase):
             self._place("OCR", "mineru", owner="user:alice",
                         request_id="req-r4-ab", attempt_id="att-r4-ab",
                         wait_s=0)
-        # 同 request 新 attempt_id 成功
+        # 同 request 新 attempt_id 成功（组容量需容纳 p2 与后续 pB）
+        self._setup_model("OCR", "mineru", gpus=(0,), workers=2, cards=1,
+                          workers_map={"0": 2}, concurrency=2)
         p2 = self._place("OCR", "mineru", owner="user:alice",
                          request_id="req-r4-ab", attempt_id="att-r4-ab-new",
                          wait_s=0)

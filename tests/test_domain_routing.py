@@ -36,7 +36,9 @@ class DomainRoutingTests(unittest.TestCase):
 
     def test_native_tts_asr(self):
         self.assertEqual(imagehub._path_domain("/api/tts/speak"), "TTS")
-        self.assertEqual(imagehub._path_domain("/api/asr/transcribe"), "ASR")
+        self.assertEqual(imagehub._path_domain("/api/asr/models"), "ASR")
+        self.assertEqual(imagehub._path_domain("/api/asr/preload"), "ASR")
+        self.assertEqual(imagehub._path_domain("/api/asr/history"), "")
         self.assertEqual(imagehub._path_domain("/api/video/run"), "VID")
 
 

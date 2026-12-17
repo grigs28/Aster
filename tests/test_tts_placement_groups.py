@@ -427,13 +427,21 @@ def test_late_grant_for_legacy_does_not_overwrite_or_string_cross_groups(
     monkeypatch.setattr(imagehub.time, "sleep", lambda _s: None)
     imagehub._TTS_LEASE.update(id="", epoch=0, expires=0.0, users=0,
                                releasing=False, release_token="")
+    # Task10：同域已存在 placement 组租约/持卡时，无组头 legacy 请求必须被拒绝，
+    # 不得绕过组 hold 走旧 acquire(default)；组账本保持不变。
+    assert imagehub._tts_lease_acquire(30) == ""
+    assert revoked["v"] is False
+    assert ("lease-late", 9) not in released
+    entry = imagehub._tts_group_snapshot(lease_id="lease-g")
+    assert entry["id"] == "lease-g" and entry["users"] == 1
+    assert entry["releasing"] is False
+    # 组释放移除账本后，legacy 迟到 grant 仍不得覆盖/串组且会被安全释放
+    with imagehub._TTS_LEASE_CV:
+        imagehub._TTS_GROUPS.clear()
     assert imagehub._tts_lease_acquire(30) == ""
     assert ("lease-late", 9) in released
     assert imagehub._TTS_LEASE.get("late_releases") == {
         "lease-late:9": ("lease-late", 9)}
-    entry = imagehub._tts_group_snapshot(lease_id="lease-g")
-    assert entry["id"] == "lease-g" and entry["users"] == 1
-    assert entry["releasing"] is False
 
 
 def _install_gateway_group(monkeypatch, model="cosyvoice3", gpus=(0, 1)):
