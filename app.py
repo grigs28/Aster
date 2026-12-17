@@ -4863,11 +4863,88 @@ try:
                 str(1024 * 1024 * 1024)))))
 except (TypeError, ValueError):
     _TTS_BATCH_TOTAL_MAX_BYTES = 1024 * 1024 * 1024
+try:
+    _TTS_BATCH_MAX_ENTRIES = max(1, min(10000, int(os.environ.get(
+        "IMAGEHUB_TTS_BATCH_DOWNLOAD_MAX_ENTRIES", "2000"))))
+except (TypeError, ValueError):
+    _TTS_BATCH_MAX_ENTRIES = 2000
+try:
+    _TTS_BATCH_MAX_UNCOMPRESSED_BYTES = max(1024, min(
+        4 * 1024 * 1024 * 1024, int(os.environ.get(
+            "IMAGEHUB_TTS_BATCH_DOWNLOAD_MAX_UNCOMPRESSED_BYTES",
+            str(2 * 1024 * 1024 * 1024)))))
+except (TypeError, ValueError):
+    _TTS_BATCH_MAX_UNCOMPRESSED_BYTES = 2 * 1024 * 1024 * 1024
+
+
+class _SharedByteBudget:
+    """并发节点下载共享总字节预算（原子扣减；任一超限/硬失败立即取消其它）。"""
+
+    def __init__(self, limit):
+        self._lock = threading.Lock()
+        self.left = max(0, int(limit))
+        self.cancelled = False
+
+    def charge(self, n):
+        n = int(n)
+        if n <= 0:
+            return True
+        with self._lock:
+            if self.cancelled or n > self.left:
+                self.cancelled = True
+                return False
+            self.left -= n
+            return True
+
+    def cancel(self):
+        with self._lock:
+            self.cancelled = True
+
+
+class _TmpZipStreamingResponse(StreamingResponse):
+    """流式 ZIP 响应：客户端断连/取消/GC 均幂等清理临时目录。"""
+
+    def __init__(self, content, cleanup, **kwargs):
+        self._cleanup_fn = cleanup
+        self._cleanup_lock = threading.Lock()
+        self._cleaned = False
+
+        def _iter():
+            try:
+                for chunk in content:
+                    yield chunk
+            finally:
+                self.cleanup()
+
+        super().__init__(_iter(), **kwargs)
+
+    def cleanup(self):
+        with self._cleanup_lock:
+            if self._cleaned:
+                return
+            self._cleaned = True
+        try:
+            self._cleanup_fn()
+        except Exception:
+            pass
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self.cleanup()
+
+    def __del__(self):
+        try:
+            self.cleanup()
+        except Exception:
+            pass
 
 
 def _forward_direct_http_to_file(request, server_id, method, url_path, query,
                                  body, dest_path, timeout=4.0,
-                                 max_bytes=None, extra_headers=None):
+                                 max_bytes=None, extra_headers=None,
+                                 budget=None):
     """中心 → Agent → 节点直接请求并流式写入临时文件（有界内存与字节上限）。
 
     返回 (status, headers, err_body, error_kind)；error_kind 为 None/too_large/error。
@@ -4938,6 +5015,8 @@ def _forward_direct_http_to_file(request, server_id, method, url_path, query,
                 total += len(chunk)
                 if total > limit:
                     return 502, hdrs, b"node_response_too_large", "too_large"
+                if budget is not None and not budget.charge(len(chunk)):
+                    return (502, hdrs, b"total_budget_exceeded", "too_large")
                 f.write(chunk)
         return status, hdrs, b"", None
     except Exception as exc:
@@ -5651,23 +5730,32 @@ async def _forward_build_data_batch_response(request, path, cl, spool,
                 503, "多节点批量下载暂不支持中心聚合",
                 reason="multi_node_batch_download_unsupported")
         tmpdir = tempfile.mkdtemp(prefix="imagehub-tts-batch-")
+        handed_off = False
+
         def _cleanup_tmp():
             try:
                 shutil.rmtree(tmpdir, ignore_errors=True)
             except Exception:
                 pass
         try:
+            budget = _SharedByteBudget(_TTS_BATCH_TOTAL_MAX_BYTES)
+
             async def _fetch_zip(idx, sid, local_ids):
                 new_payload = dict(payload)
                 new_payload["ids"] = local_ids
                 body = json.dumps(new_payload, ensure_ascii=False).encode("utf-8")
                 dest = os.path.join(tmpdir, f"node-{idx}.zip")
                 try:
-                    return sid, dest, await run_in_threadpool(
+                    res = await run_in_threadpool(
                         _forward_direct_http_to_file, request, sid, "POST",
                         path, _forward_raw_query(request), body, dest, 8.0,
-                        _TTS_BATCH_NODE_MAX_BYTES)
+                        _TTS_BATCH_NODE_MAX_BYTES, None, budget)
+                    status, _hdrs, _err_body, err_kind = res
+                    if err_kind is not None or status not in (200, 403, 404):
+                        budget.cancel()
+                    return sid, dest, res
                 except Exception as exc:
+                    budget.cancel()
                     return sid, dest, (502, [],
                                        str(exc).encode("utf-8", "ignore"),
                                        "error")
@@ -5677,13 +5765,19 @@ async def _forward_build_data_batch_response(request, path, cl, spool,
             hard_errors = []
             unavailable = []
             ok_files = []
-            total_fetched = 0
             last_status, last_body = 502, b"{}"
             for sid, dest, (status, _hdrs, err_body, err_kind) in zip_results:
                 last_status, last_body = status, err_body or b"{}"
                 if err_kind is not None:
+                    detail = ""
+                    try:
+                        detail = (err_body or b"").decode(
+                            "utf-8", "ignore")[:120]
+                    except Exception:
+                        detail = ""
                     hard_errors.append({"server_id": sid, "status": 502,
-                                        "error": err_kind})
+                                        "error": err_kind,
+                                        **({"detail": detail} if detail else {})})
                     continue
                 if status != 200:
                     if status in (403, 404):
@@ -5699,11 +5793,6 @@ async def _forward_build_data_batch_response(request, path, cl, spool,
                 if sz <= 0:
                     hard_errors.append({"server_id": sid, "status": 502,
                                         "error": "empty_zip"})
-                    continue
-                total_fetched += sz
-                if total_fetched > _TTS_BATCH_TOTAL_MAX_BYTES:
-                    hard_errors.append({"server_id": sid, "status": 502,
-                                        "error": "total_too_large"})
                     continue
                 ok_files.append((sid, dest))
             if hard_errors:
@@ -5725,6 +5814,7 @@ async def _forward_build_data_batch_response(request, path, cl, spool,
             out_path = os.path.join(tmpdir, "combined.zip")
             seen_names = {}
             entry_count = 0
+            uncompressed_total = 0
             try:
                 with zipfile.ZipFile(out_path, "w",
                                      zipfile.ZIP_DEFLATED) as zout:
@@ -5733,35 +5823,73 @@ async def _forward_build_data_batch_response(request, path, cl, spool,
                             for info in zin.infolist():
                                 if info.is_dir():
                                     continue
+                                entry_count += 1
+                                if entry_count > _TTS_BATCH_MAX_ENTRIES:
+                                    raise RuntimeError("too_many_entries")
+                                if info.flag_bits & 0x1:
+                                    raise RuntimeError("encrypted_entry")
+                                try:
+                                    if (info.file_size > 0
+                                            and uncompressed_total
+                                            + int(info.file_size)
+                                            > _TTS_BATCH_MAX_UNCOMPRESSED_BYTES):
+                                        raise RuntimeError(
+                                            "uncompressed_limit_exceeded")
+                                except (TypeError, ValueError):
+                                    pass
+                                # 单次解压到临时文件并计算 sha256（同时严格按实际
+                                # chunk 累计解压后字节，防伪造 file_size 的 zip bomb）
+                                spool = os.path.join(
+                                    tmpdir, f"entry-{entry_count}.tmp")
                                 h = hashlib.sha256()
-                                with zin.open(info) as fsrc:
+                                entry_bytes = 0
+                                with zin.open(info) as fsrc, \
+                                        open(spool, "wb") as ftmp:
                                     while True:
                                         chunk = fsrc.read(65536)
                                         if not chunk:
                                             break
+                                        entry_bytes += len(chunk)
+                                        uncompressed_total += len(chunk)
+                                        if (uncompressed_total
+                                                > _TTS_BATCH_MAX_UNCOMPRESSED_BYTES):
+                                            raise RuntimeError(
+                                                "uncompressed_limit_exceeded")
                                         h.update(chunk)
+                                        ftmp.write(chunk)
                                 digest = h.hexdigest()
                                 base_name = info.filename
                                 name = base_name
+                                skip_dup = False
                                 if name in seen_names:
                                     if seen_names[name] == digest:
-                                        continue  # 共享 DB 两节点同一文件去重
-                                    name = f"{sid}/{base_name}"
-                                    idx = 1
-                                    while name in seen_names:
-                                        name = f"{sid}/{idx}_{base_name}"
-                                        idx += 1
+                                        skip_dup = True  # 共享 DB 两节点同文件去重
+                                    else:
+                                        name = f"{sid}/{base_name}"
+                                        idx = 1
+                                        while name in seen_names:
+                                            name = f"{sid}/{idx}_{base_name}"
+                                            idx += 1
+                                if skip_dup:
+                                    try:
+                                        os.remove(spool)
+                                    except OSError:
+                                        pass
+                                    continue
                                 seen_names[name] = digest
                                 zi = zipfile.ZipInfo(name)
                                 zi.compress_type = zipfile.ZIP_DEFLATED
-                                with zin.open(info) as fsrc, \
+                                with open(spool, "rb") as fsrc2, \
                                         zout.open(zi, "w") as fdst:
                                     while True:
-                                        chunk = fsrc.read(65536)
+                                        chunk = fsrc2.read(65536)
                                         if not chunk:
                                             break
                                         fdst.write(chunk)
-                                entry_count += 1
+                                try:
+                                    os.remove(spool)
+                                except OSError:
+                                    pass
                     if unavailable:
                         manifest = json.dumps(
                             {"unavailable": unavailable},
@@ -5770,10 +5898,11 @@ async def _forward_build_data_batch_response(request, path, cl, spool,
                         zi.compress_type = zipfile.ZIP_DEFLATED
                         with zout.open(zi, "w") as fman:
                             fman.write(manifest)
-            except Exception:
-                logger.warning("多节点批量下载合并 ZIP 失败", exc_info=True)
+            except Exception as e:
+                logger.warning("多节点批量下载合并 ZIP 失败: %s", str(e)[:160])
                 return _forward_json_response_private(
-                    {"error": "多节点 ZIP 合并失败"}, 502)
+                    {"error": "多节点 ZIP 合并失败",
+                     "reason": str(e)[:120]}, 502)
             if entry_count == 0:
                 if unavailable:
                     return _forward_json_response_private(
@@ -5783,29 +5912,28 @@ async def _forward_build_data_batch_response(request, path, cl, spool,
                     {"error": "没有可下载的音频"}, 404)
 
             def _iter_zip_file():
-                try:
-                    with open(out_path, "rb") as f:
-                        while True:
-                            chunk = f.read(65536)
-                            if not chunk:
-                                break
-                            yield chunk
-                finally:
-                    _cleanup_tmp()
+                with open(out_path, "rb") as f:
+                    while True:
+                        chunk = f.read(65536)
+                        if not chunk:
+                            break
+                        yield chunk
 
             fn = f"tts-audio-{time.strftime('%Y%m%d-%H%M%S')}.zip"
-            resp = StreamingResponse(_iter_zip_file(),
-                                     media_type="application/zip")
+            resp = _TmpZipStreamingResponse(
+                _iter_zip_file(), _cleanup_tmp,
+                media_type="application/zip")
             resp.headers["Content-Disposition"] = (
                 f'attachment; filename="{fn}"')
             resp.headers["Cache-Control"] = "private, no-store"
             if unavailable:
                 resp.headers["X-Aster-Unavailable-Nodes"] = ",".join(
                     str(u.get("server_id") or "") for u in unavailable)
+            handed_off = True
             return resp
-        except BaseException:
-            _cleanup_tmp()
-            raise
+        finally:
+            if not handed_off:
+                _cleanup_tmp()
     total_deleted = 0
     ok_nodes = 0
     last_status = 502
@@ -7342,6 +7470,7 @@ class _ForwardPlacementGuard:
                 self._manager.finish_placement(self._pid)
         except Exception:
             logger.warning("placement abort(unsent) failed", exc_info=True)
+        _cluster_object_grant_delete(self._pid)
         return True
 
     def mark_sent(self):
@@ -7368,6 +7497,7 @@ class _ForwardPlacementGuard:
                 self._manager.finish_placement(self._pid)
         except Exception:
             logger.warning("placement abort failed", exc_info=True)
+        _cluster_object_grant_delete(self._pid)
         return True
 
     def reject(self, status_code, body):
@@ -7391,6 +7521,7 @@ class _ForwardPlacementGuard:
             except Exception:
                 logger.warning("placement post-reject finish failed",
                                exc_info=True)
+        _cluster_object_grant_delete(self._pid)
         return res
 
     def finish(self):
@@ -7402,6 +7533,7 @@ class _ForwardPlacementGuard:
             self._manager.finish_placement(self._pid)
         except Exception:
             logger.warning("placement finish failed", exc_info=True)
+        _cluster_object_grant_delete(self._pid)
         return True
 
 
@@ -17004,7 +17136,10 @@ def api_cluster_renew(req: dict, request: Request):
                                        updated["expires_at"])
     except Exception:
         logger.warning("租约续期延长 placement 有效期失败", exc_info=True)
-    _cluster_object_grant_extend(lid, int(epoch))
+    _cluster_object_grant_extend(
+        lid, int(epoch),
+        manager=(_placement_manager_instance
+                 if "_placement_manager_instance" in globals() else None))
     return {"ok": True, "expires_at": l["expires_at"]}
 
 
@@ -18382,12 +18517,21 @@ _CLUSTER_OBJECT_GRANT_DDL = """CREATE TABLE IF NOT EXISTS cluster_object_grants(
     placement_id TEXT PRIMARY KEY, server_id TEXT NOT NULL,
     domain TEXT NOT NULL, owner TEXT NOT NULL,
     lease_id TEXT, epoch BIGINT,
-    expires_at DOUBLE PRECISION NOT NULL)"""
+    group_id TEXT, gpus_json TEXT, workers BIGINT, mem_budget_mb BIGINT,
+    expires_at DOUBLE PRECISION NOT NULL, not_after DOUBLE PRECISION)"""
 try:
     _CLUSTER_OBJECT_GRANT_TTL_S = max(60.0, min(7200.0, float(
         os.environ.get("IMAGEHUB_OBJECT_GRANT_TTL_S", "7200"))))
 except (TypeError, ValueError):
     _CLUSTER_OBJECT_GRANT_TTL_S = 7200.0
+try:
+    _CLUSTER_OBJECT_GRANT_MAX_LIFETIME_S = max(
+        _CLUSTER_OBJECT_GRANT_TTL_S,
+        min(604800.0, float(os.environ.get(
+            "IMAGEHUB_OBJECT_GRANT_MAX_LIFETIME_S", "86400"))))
+except (TypeError, ValueError):
+    _CLUSTER_OBJECT_GRANT_MAX_LIFETIME_S = max(
+        _CLUSTER_OBJECT_GRANT_TTL_S, 86400.0)
 
 
 _CLUSTER_LEGACY_GRANT_DDL = """CREATE TABLE IF NOT EXISTS cluster_legacy_grants(
@@ -18518,21 +18662,22 @@ def _cluster_object_grant_ensure(conn):
                      "ON cluster_object_grants(expires_at)")
     except Exception:
         pass
+    _grant_cols = (("lease_id", "TEXT"), ("epoch", "BIGINT"),
+                   ("group_id", "TEXT"), ("gpus_json", "TEXT"),
+                   ("workers", "BIGINT"), ("mem_budget_mb", "BIGINT"),
+                   ("not_after", "DOUBLE PRECISION"))
     try:
         if _pg_enabled():
-            conn.execute("ALTER TABLE cluster_object_grants ADD COLUMN IF "
-                         "NOT EXISTS lease_id TEXT")
-            conn.execute("ALTER TABLE cluster_object_grants ADD COLUMN IF "
-                         "NOT EXISTS epoch BIGINT")
+            for _col, _typ in _grant_cols:
+                conn.execute("ALTER TABLE cluster_object_grants ADD COLUMN IF "
+                             f"NOT EXISTS {_col} {_typ}")
         else:
             cols = {r[1] for r in conn.execute(
                 "PRAGMA table_info(cluster_object_grants)").fetchall()}
-            if "lease_id" not in cols:
-                conn.execute("ALTER TABLE cluster_object_grants ADD COLUMN "
-                             "lease_id TEXT")
-            if "epoch" not in cols:
-                conn.execute("ALTER TABLE cluster_object_grants ADD COLUMN "
-                             "epoch BIGINT")
+            for _col, _typ in _grant_cols:
+                if _col not in cols:
+                    conn.execute("ALTER TABLE cluster_object_grants ADD COLUMN "
+                                 f"{_col} {_typ}")
     except Exception:
         pass
     try:
@@ -18562,6 +18707,25 @@ def _cluster_object_grant_delete_by_lease(lease_id, epoch=None):
         pass
 
 
+def _cluster_object_grant_delete(placement_id):
+    """终态（finish/abort/reject）清理结果注册 grant，避免越过 placement 生命周期。"""
+    try:
+        pid = str(placement_id or "")
+        if not pid:
+            return
+        conn = db()
+        try:
+            _cluster_object_grant_ensure(conn)
+            conn.execute(
+                "DELETE FROM cluster_object_grants WHERE placement_id=?",
+                (pid,))
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception:
+        pass
+
+
 def _cluster_object_grants_purge(now=None, server_id=None):
     try:
         now = time.time() if now is None else float(now)
@@ -18583,7 +18747,7 @@ def _cluster_object_grants_purge(now=None, server_id=None):
 
 
 def _cluster_object_grant_put(placement_id, placement):
-    """持久化 placement→owner/server/domain 结果注册授权（不含租约凭据）。"""
+    """持久化 placement→owner/server/domain/组形状结果注册授权（不含租约凭据）。"""
     try:
         pid = str(placement_id or "")
         sid = str((placement or {}).get("server_id") or "")
@@ -18594,24 +18758,43 @@ def _cluster_object_grant_put(placement_id, placement):
         if dom not in ("IMG", "VID", "TTS", "ASR", "OCR", "PADDLEOCR"):
             return
         lease_id = str((placement or {}).get("lease_id") or "")
+        if not lease_id:
+            return
         epoch = int((placement or {}).get("epoch") or 0)
+        group_id = str((placement or {}).get("group_id") or "")
+        try:
+            gpus = sorted(int(g) for g in (placement.get("gpus") or []))
+        except (TypeError, ValueError):
+            return
+        if not group_id or not gpus:
+            return
+        gpus_json = json.dumps(gpus, separators=(",", ":"))
+        workers = int(placement.get("workers") or 0)
+        mem = int(placement.get("mem_budget_mb") or 0)
+        if workers <= 0 or mem < 0:
+            return
         now = time.time()
-        exp = now + _CLUSTER_OBJECT_GRANT_TTL_S
+        not_after = now + _CLUSTER_OBJECT_GRANT_MAX_LIFETIME_S
+        exp = min(now + _CLUSTER_OBJECT_GRANT_TTL_S, not_after)
+        vals_update = (sid, dom, owner, lease_id, epoch, group_id,
+                       gpus_json, workers, mem, exp, not_after, pid)
         conn = db()
         try:
             _cluster_object_grant_ensure(conn)
             cur = conn.execute(
                 "UPDATE cluster_object_grants SET server_id=?, domain=?, "
-                "owner=?, lease_id=?, epoch=?, expires_at=? "
-                "WHERE placement_id=?",
-                (sid, dom, owner, lease_id, epoch, exp, pid))
+                "owner=?, lease_id=?, epoch=?, group_id=?, gpus_json=?, "
+                "workers=?, mem_budget_mb=?, expires_at=?, not_after=? "
+                "WHERE placement_id=?", vals_update)
             if cur.rowcount == 0:
                 try:
                     conn.execute(
                         "INSERT INTO cluster_object_grants(placement_id,"
-                        "server_id,domain,owner,lease_id,epoch,expires_at) "
-                        "VALUES(?,?,?,?,?,?,?)",
-                        (pid, sid, dom, owner, lease_id, epoch, exp))
+                        "server_id,domain,owner,lease_id,epoch,group_id,"
+                        "gpus_json,workers,mem_budget_mb,expires_at,"
+                        "not_after) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (pid, sid, dom, owner, lease_id, epoch, group_id,
+                         gpus_json, workers, mem, exp, not_after))
                 except Exception:
                     try:
                         conn.rollback()
@@ -18620,9 +18803,10 @@ def _cluster_object_grant_put(placement_id, placement):
                     _cluster_object_grant_ensure(conn)
                     conn.execute(
                         "UPDATE cluster_object_grants SET server_id=?, "
-                        "domain=?, owner=?, lease_id=?, epoch=?, "
-                        "expires_at=? WHERE placement_id=?",
-                        (sid, dom, owner, lease_id, epoch, exp, pid))
+                        "domain=?, owner=?, lease_id=?, epoch=?, group_id=?, "
+                        "gpus_json=?, workers=?, mem_budget_mb=?, "
+                        "expires_at=?, not_after=? WHERE placement_id=?",
+                        vals_update)
             conn.commit()
         finally:
             conn.close()
@@ -18630,21 +18814,56 @@ def _cluster_object_grant_put(placement_id, placement):
         logger.debug("placement object grant 写入失败", exc_info=True)
 
 
-def _cluster_object_grant_extend(lease_id, epoch):
-    """租约续期时滑动延长对应结果注册授权有效期（仍为有界 TTL）。"""
+def _cluster_object_grant_extend(lease_id, epoch, manager=None):
+    """租约续期时延长结果注册授权：仅限仍 active/已 adopt 的 placement，
+    且受 not_after 绝对上限约束，不允许无限滑动。"""
     try:
         lid = str(lease_id or "")
         if not lid:
             return
         ep = int(epoch)
-        exp = time.time() + _CLUSTER_OBJECT_GRANT_TTL_S
+        if manager is None:
+            return
+        allowed = False
+        try:
+            with manager._lock:
+                for _pid, p in manager._placements.items():
+                    if not isinstance(p, dict):
+                        continue
+                    if (str(p.get("lease_id") or "") != lid
+                            or int(p.get("epoch") or 0) != ep):
+                        continue
+                    if p.get("adopted") is not True:
+                        continue
+                    if p.get("state") not in (
+                            placement_runtime.STATE_CENTER_DISPATCHING,
+                            placement_runtime.STATE_DOMAIN_OWNED):
+                        continue
+                    allowed = True
+                    break
+        except Exception:
+            allowed = False
+        if not allowed:
+            return
+        now = time.time()
         conn = db()
         try:
             _cluster_object_grant_ensure(conn)
-            conn.execute(
-                "UPDATE cluster_object_grants SET expires_at=? "
-                "WHERE lease_id=? AND epoch=? AND expires_at<?",
-                (exp, lid, ep, exp))
+            rows = conn.execute(
+                "SELECT placement_id,not_after FROM cluster_object_grants "
+                "WHERE lease_id=? AND epoch=?", (lid, ep)).fetchall()
+            for pid, raw_not_after in rows:
+                try:
+                    not_after = float(raw_not_after or 0.0)
+                except (TypeError, ValueError):
+                    not_after = 0.0
+                if not_after <= now:
+                    continue
+                exp = min(now + _CLUSTER_OBJECT_GRANT_TTL_S, not_after)
+                conn.execute(
+                    "UPDATE cluster_object_grants SET expires_at=? "
+                    "WHERE placement_id=? AND expires_at<?",
+                    (exp, pid, exp))
             conn.commit()
         finally:
             conn.close()
@@ -18663,32 +18882,65 @@ def _cluster_object_grant_get(placement_id, server_id):
         try:
             _cluster_object_grant_ensure(conn)
             row = conn.execute(
-                "SELECT server_id,domain,owner,lease_id,epoch,expires_at "
+                "SELECT server_id,domain,owner,lease_id,epoch,expires_at,"
+                "group_id,gpus_json,workers,mem_budget_mb,not_after "
                 "FROM cluster_object_grants WHERE placement_id=?",
                 (pid,)).fetchone()
         finally:
             conn.close()
-        if not row:
+        if not row or len(row) < 11:
             return None
         if str(row[0] or "") != sid:
             return None
         grant_dom = str(row[1] or "").upper()
         if grant_dom not in ("IMG", "VID", "TTS", "ASR", "OCR", "PADDLEOCR"):
             return None
-        if float(row[5] or 0.0) <= now:
+        try:
+            exp = float(row[5] or 0.0)
+            not_after = float(row[10] or 0.0)
+        except (TypeError, ValueError):
+            return None
+        if exp <= now or not_after <= now:
             return None
         lid = str(row[3] or "")
         ep = int(row[4] or 0)
         if not lid:
             return None
+        grant_gid = str(row[6] or "")
+        try:
+            grant_gpus = json.loads(str(row[7] or ""))
+            if (not isinstance(grant_gpus, list) or not grant_gpus
+                    or any(isinstance(x, bool) or not isinstance(x, int)
+                           or x < 0 for x in grant_gpus)):
+                return None
+            grant_gpus = sorted(set(grant_gpus))
+            grant_workers = int(row[8])
+            grant_mem = int(row[9])
+        except (TypeError, ValueError):
+            return None
+        if not grant_gid or grant_workers <= 0 or grant_mem < 0:
+            return None
         # 此处已在对象注册 guard 持有的 manager._lock 内，不能再阻塞获取
-        # _cluster_cv（后台线程可能持 _cluster_cv 等 manager._lock）；
-        # CPython dict 读取安全，按 fail-closed 校验 active/epoch/server/TTL。
+        # _cluster_cv；CPython dict 读取安全，按 fail-closed 校验。
         lease = _cluster_leases.get(lid)
         if (not isinstance(lease, dict) or lease.get("state") != "active"
                 or str(lease.get("server_id") or "") != sid
                 or int(lease.get("epoch") or 0) != ep
                 or float(lease.get("expires_at") or 0.0) <= now):
+            return None
+        # 租约域/组/完整形状必须与授权时 placement 记录一致
+        if str(lease.get("domain") or "").upper() != grant_dom:
+            return None
+        if _cluster_stored_group_id(lease.get("group_id")) != grant_gid:
+            return None
+        try:
+            lease_gpus = sorted(int(g) for g in (lease.get("gpus") or []))
+            lease_workers = int(lease.get("workers") or 0)
+            lease_mem = int(lease.get("mem_budget_mb") or 0)
+        except (TypeError, ValueError):
+            return None
+        if (lease_gpus != grant_gpus or lease_workers != grant_workers
+                or lease_mem != grant_mem):
             return None
         srv = None
         for _esid, _ecfg in _cluster_server_entries():
@@ -18698,23 +18950,14 @@ def _cluster_object_grant_get(placement_id, server_id):
         if (not isinstance(srv, dict) or srv.get("enabled", True) is not True
                 or srv.get("drain") is True):
             return None
-        _domains = srv.get("domains")
-        if isinstance(_domains, dict):
-            _dc = _domains.get(grant_dom)
-            if _dc is None:
-                for _dk, _dv in _domains.items():
-                    if str(_dk).upper() == grant_dom:
-                        _dc = _dv
-                        break
-            if _dc is False or (isinstance(_dc, dict)
-                                and _dc.get("enabled") is False):
-                return None
+        # 域配置缺失/非对象/禁用一律 fail-closed
+        if not _cluster_domain_cfg_enabled(srv, grant_dom):
+            return None
         return {"placement_id": pid, "server_id": sid,
                 "domain": grant_dom, "owner": str(row[2] or ""),
                 "lease_id": lid, "epoch": ep}
     except Exception:
         return None
-
 
 def _cluster_object_resolve_placement(placement_id, server_id):
     """placement 运行时 resolver：仅已确认 DOMAIN_OWNED/已 adopt FINISHED
@@ -18740,15 +18983,36 @@ def _cluster_object_resolve_placement(placement_id, server_id):
         p_state = None
     if isinstance(p_state, dict):
         st = p_state.get("state")
-        # 已 adopt 的 TTS 长同步请求可能超过 placement TTL 被 sweep 置
-        # EXPIRED（lease 仍 active、grant 有效）：允许走 grant 的完整
-        # active lease/epoch/server/expiry/enabled 校验；未 adopt/撤销/
-        # 失败仍直接 410。
-        if st not in (placement_runtime.STATE_CENTER_FINISHED,
-                      placement_runtime.STATE_DOMAIN_OWNED):
-            if not (st == "CENTER_PLACEMENT_EXPIRED"
-                    and p_state.get("adopted") is True):
+        adopted = p_state.get("adopted") is True
+        now_r = time.time()
+        grace = float(_CLUSTER_OBJECT_REGISTER_GRACE_S)
+        if st == placement_runtime.STATE_DOMAIN_OWNED:
+            pass
+        elif st == placement_runtime.STATE_CENTER_FINISHED:
+            fin = p_state.get("finished_at")
+            if fin is None:
+                fin = p_state.get("closed_at")
+            try:
+                fin_v = float(fin)
+            except (TypeError, ValueError):
+                fin_v = 0.0
+            if (not adopted or not math.isfinite(fin_v) or fin_v <= 0
+                    or now_r > fin_v + grace):
+                raise HTTPException(410, "placement 已结束或宽限期已过")
+        elif st == placement_runtime.STATE_CENTER_EXPIRED:
+            ev = p_state.get("closed_at")
+            if ev is None:
+                ev = p_state.get("expires_at")
+            try:
+                ev_v = float(ev)
+            except (TypeError, ValueError):
+                ev_v = 0.0
+            if (not adopted or not math.isfinite(ev_v) or ev_v <= 0
+                    or now_r > ev_v + grace):
                 raise HTTPException(410, "placement 已撤销或过期")
+        else:
+            # ABORTED/FAILED/WAITING/DISPATCHING 等终态/未接单状态一律拒绝
+            raise HTTPException(410, "placement 已撤销或过期")
         if str(p_state.get("server_id") or "") != str(server_id or ""):
             raise HTTPException(410, "placement 不属于当前节点")
     grant = _cluster_object_grant_get(placement_id, server_id)

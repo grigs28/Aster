@@ -3727,3 +3727,77 @@ class Fi5BatchDownloadTests(_CenterBase):
         self.assertEqual(z.read("audio/old.wav"), payload)
         man = json.loads(z.read("_unavailable.json").decode("utf-8"))
         self.assertEqual(man["unavailable"][0]["server_id"], "srv-a")
+
+
+class Fi5SecurityTests(_CenterBase):
+    def _tts_server(self, sid, address, token):
+        domains = {"TTS": {"enabled": True, "models": {
+            "qwen3-tts": {"enabled": True, "gpus": [2], "workers": 1,
+                          "cards": 1, "concurrency": 1,
+                          "workers_map": {"2": 1}}}}}
+        srv = self._server(sid, address, token, gpus=(0, 1, 2, 3, 4),
+                           domains=domains)
+        imagehub._settings["servers"].append(srv)
+        self._agent(sid)
+        self._heartbeat(sid, "TTS", "qwen3-tts", gpus=(2,), workers=1)
+
+    def _two(self):
+        self._tts_server("srv-a", "192.168.0.70", "tok-a")
+        self._tts_server("srv-b", "192.168.0.71", "tok-b")
+        return self._session_headers()
+
+    @staticmethod
+    def _zip(name, data):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            z.writestr(name, data)
+        return buf.getvalue()
+
+    def test_fi5_security_uncompressed_entry_and_budget_limits(self):
+        import glob
+        h = self._two()
+        big = self._zip("audio/one.wav", b"Z" * 5000)
+        small = self._zip("audio/two.wav", b"S" * 100)
+
+        def fake(req, timeout=None):
+            if "192.168.0.70" in req.full_url:
+                return _Resp(big, headers={"Content-Type": "application/zip"})
+            return _Resp(small, headers={"Content-Type": "application/zip"})
+        self.opener.response = fake
+        before = set(glob.glob("/tmp/imagehub-tts-batch-*"))
+        # 解压后字节上限：即使压缩字节很小也必须明确 502
+        with mock.patch.object(imagehub,
+                               "_TTS_BATCH_MAX_UNCOMPRESSED_BYTES", 1024):
+            r = self.client.post("/api/tts/history/batch-download",
+                                 json={"ids": ["id"]}, headers=h)
+        self.assertEqual(r.status_code, 502, r.text)
+        self.assertIn("uncompressed_limit_exceeded", str(r.json()))
+        # 条目数上限
+        with mock.patch.object(imagehub,
+                               "_TTS_BATCH_MAX_UNCOMPRESSED_BYTES",
+                               1024 * 1024), \
+                mock.patch.object(imagehub, "_TTS_BATCH_MAX_ENTRIES", 1):
+            r = self.client.post("/api/tts/history/batch-download",
+                                 json={"ids": ["id"]}, headers=h)
+        self.assertEqual(r.status_code, 502, r.text)
+        self.assertIn("too_many_entries", str(r.json()))
+        # 共享总预算：两节点各 100B（<节点上限）但总量超过预算 -> 502
+        tiny = self._zip("audio/t.wav", b"T" * 100)
+        self.opener.response = lambda req: _Resp(
+            tiny, headers={"Content-Type": "application/zip"})
+        with mock.patch.object(imagehub, "_TTS_BATCH_TOTAL_MAX_BYTES", 120), \
+                mock.patch.object(imagehub, "_TTS_BATCH_NODE_MAX_BYTES", 10000):
+            r = self.client.post("/api/tts/history/batch-download",
+                                 json={"ids": ["id"]}, headers=h)
+        self.assertEqual(r.status_code, 502, r.text)
+        self.assertIn("total_budget_exceeded", str(r.json()))
+        # 非法 ZIP 明确 502 不返回部分 200
+        self.opener.response = lambda req: _Resp(
+            b"not-a-zip", headers={"Content-Type": "application/zip"})
+        r = self.client.post("/api/tts/history/batch-download",
+                             json={"ids": ["id"]}, headers=h)
+        self.assertEqual(r.status_code, 502, r.text)
+        import time as _t
+        _t.sleep(0.05)
+        after = set(glob.glob("/tmp/imagehub-tts-batch-*"))
+        self.assertEqual(after - before, set())

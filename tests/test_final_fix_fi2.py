@@ -55,10 +55,16 @@ def center_env(monkeypatch, tmp_path):
 class _FakeMgr:
     def __init__(self, state, adopted, domain="IMG"):
         self._lock = threading.RLock()
+        now = time.time()
         self._placements = {
             "plc_long": {"placement_id": "plc_long", "server_id": "srv-a",
                          "domain": domain, "owner": "user:1",
-                         "state": state, "adopted": adopted}}
+                         "group_id": "grp-a", "gpus": [0], "workers": 1,
+                         "mem_budget_mb": 0,
+                         "lease_id": "lease-long", "epoch": 1,
+                         "state": state, "adopted": adopted,
+                         "finished_at": now, "closed_at": now,
+                         "expires_at": now + 600}}
 
     def placement_lock(self):
         return contextlib.nullcontext()
@@ -81,7 +87,9 @@ def _install_lease(domain="IMG", lease_id="lease-long", epoch=1,
     }
     imagehub._cluster_object_grant_put("plc_long", {
         "placement_id": "plc_long", "server_id": "srv-a", "domain": domain,
-        "owner": owner, "lease_id": lease_id, "epoch": epoch})
+        "owner": owner, "lease_id": lease_id, "epoch": epoch,
+        "group_id": "grp-a", "gpus": [0], "workers": 1,
+        "mem_budget_mb": 0})
     imagehub._placement_manager_instance = _FakeMgr(
         placement_runtime.STATE_CENTER_EXPIRED, True, domain=domain)
 
@@ -133,6 +141,8 @@ def test_non_tts_grant_rejects_expired_lease_epoch_and_disabled_domain(
 
 def test_grant_extend_bounded_on_lease_renew(center_env):
     _install_lease(domain="IMG")
+    imagehub._placement_manager_instance = _FakeMgr(
+        placement_runtime.STATE_DOMAIN_OWNED, True, domain="IMG")
     conn = imagehub.db()
     try:
         imagehub._cluster_object_grant_ensure(conn)
@@ -141,5 +151,54 @@ def test_grant_extend_bounded_on_lease_renew(center_env):
         conn.commit()
     finally:
         conn.close()
-    imagehub._cluster_object_grant_extend("lease-long", 1)
+    imagehub._cluster_object_grant_extend(
+        "lease-long", 1, manager=imagehub._placement_manager_instance)
     assert imagehub._cluster_object_grant_get("plc_long", "srv-a")
+    # 非 active/adopted placement 不延长
+    conn = imagehub.db()
+    try:
+        imagehub._cluster_object_grant_ensure(conn)
+        conn.execute("UPDATE cluster_object_grants SET expires_at=1 WHERE "
+                     "placement_id='plc_long'")
+        conn.commit()
+    finally:
+        conn.close()
+    imagehub._placement_manager_instance = _FakeMgr(
+        placement_runtime.STATE_CENTER_FINISHED, True, domain="IMG")
+    imagehub._cluster_object_grant_extend(
+        "lease-long", 1, manager=imagehub._placement_manager_instance)
+    assert imagehub._cluster_object_grant_get("plc_long", "srv-a") is None
+
+
+def test_grant_respects_placement_terminal_grace_and_finish_deletes(
+        center_env):
+    _install_lease(domain="IMG")
+    # ABORTED/FAILED 即使有 grant 也拒绝
+    imagehub._placement_manager_instance = _FakeMgr(
+        placement_runtime.STATE_CENTER_ABORTED, False, domain="IMG")
+    with pytest.raises(imagehub.HTTPException):
+        imagehub._cluster_object_resolve_placement("plc_long", "srv-a")
+    imagehub._placement_manager_instance = _FakeMgr(
+        placement_runtime.STATE_CENTER_FAILED, False, domain="IMG")
+    with pytest.raises(imagehub.HTTPException):
+        imagehub._cluster_object_resolve_placement("plc_long", "srv-a")
+    # FINISHED 超过 grace 宽限拒绝；宽限内允许
+    mgr = _FakeMgr(placement_runtime.STATE_CENTER_FINISHED, True, domain="IMG")
+    mgr._placements["plc_long"]["finished_at"] = time.time() - 10000
+    mgr._placements["plc_long"]["closed_at"] = time.time() - 10000
+    imagehub._placement_manager_instance = mgr
+    imagehub._placement_manager_instance._public_placement = \
+        lambda p: dict(p)
+    # manager.resolve_placement 返回 None 走 fallback 检查
+    with pytest.raises(imagehub.HTTPException):
+        imagehub._cluster_object_resolve_placement("plc_long", "srv-a")
+    mgr._placements["plc_long"]["finished_at"] = time.time()
+    mgr._placements["plc_long"]["closed_at"] = time.time()
+    # manager.resolve_placement 返回 None -> FINISHED grace 内走 grant
+    assert imagehub._cluster_object_resolve_placement(
+        "plc_long", "srv-a")["domain"] == "IMG"
+    # finish guard 终止时删除 grant（不再允许后续注册）
+    mgr.finish_placement = lambda pid: None
+    guard = imagehub._ForwardPlacementGuard(mgr, "plc_long")
+    assert guard.finish() is True
+    assert imagehub._cluster_object_grant_get("plc_long", "srv-a") is None
