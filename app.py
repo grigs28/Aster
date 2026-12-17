@@ -4426,14 +4426,18 @@ def _forward_base_for_placement(placement, target_port):
 
 
 def _forward_direct_plan(server_id, target_port, url_path, query, *,
-                         domain="", model=""):
+                         domain="", model="", extra_headers=None):
     base, token = _forward_target_base(server_id, target_port)
+    trusted = {}
+    for k, v in (extra_headers or {}).items():
+        if isinstance(k, str) and isinstance(v, str) and v:
+            trusted[k] = v
     return {
         "mode": "forward", "domain": domain, "model": model,
         "target_port": int(target_port), "url_prefix": base,
         "token": token, "server_id": server_id,
         "url_path": url_path, "query": query,
-        "placement": None,
+        "placement": None, "trusted_headers": trusted,
     }
 
 
@@ -5991,9 +5995,19 @@ async def _forward_build_plan(request, path, method, spool, state, *,
             _forward_raw_query(request), domain=dom)
     if mode == "direct_single":
         sid = _forward_single_domain_server(dom)
+        extra_headers = {}
+        if (dom == "IMG" and owner
+                and str(path or "").rstrip("/") in (
+                    "/api/compare", "/v1/design/async")):
+            grant = _cluster_legacy_grant_issue(sid, dom, owner)
+            if not grant:
+                raise _ForwardRouteError(
+                    503, "无法签发结果注册授权", reason="grant_issue")
+            extra_headers["X-Aster-Legacy-Grant"] = grant
         return _forward_direct_plan(
             sid, 5569, _forward_raw_path(request, path),
-            _forward_raw_query(request), domain=dom)
+            _forward_raw_query(request), domain=dom,
+            extra_headers=extra_headers)
     if mode == "data_origin":
         return await _forward_build_data_origin_plan(
             request, path, cl, owner, is_admin)
@@ -7358,6 +7372,12 @@ async def _center_forward_authorized(request: Request, call_next, path: str,
             if extra_placements:
                 attempt_headers["X-Aster-Extra-Placements"] = (
                     _forward_extra_placement_headers(extra_placements))
+        else:
+            # direct_single 等非 placement 计划只能注入中心签发的受信头
+            for _hk, _hv in (plan.get("trusted_headers") or {}).items():
+                if (isinstance(_hk, str) and isinstance(_hv, str)
+                        and _hk.lower().startswith("x-aster-") and _hv):
+                    attempt_headers[_hk] = _hv
         method = request.method
 
         def _do(headers_base=attempt_headers, req_url=url,
@@ -12211,10 +12231,27 @@ def record_job(prompt, model_keys, results, status="done", project=None,
     return jid
 
 
+_LEGACY_JOB_GRANTS = {}
+_LEGACY_JOB_GRANTS_LOCK = threading.Lock()
+
+
+def _legacy_job_grant_set(job_id, grant):
+    tok = str(grant or "").strip()
+    if not job_id or not tok:
+        return
+    with _LEGACY_JOB_GRANTS_LOCK:
+        _LEGACY_JOB_GRANTS[str(job_id)] = tok
+
+
+def _legacy_job_grant_pop(job_id):
+    with _LEGACY_JOB_GRANTS_LOCK:
+        return _LEGACY_JOB_GRANTS.pop(str(job_id or ""), "")
+
+
 def _img_legacy_register_job_results(job_id, owner, results,
-                                     status="done"):
+                                     status="done", grant=None):
     """FC1：compare/design async 完成时注册结果 image/thumbnail 并上报 job 状态。"""
-    if not owner:
+    if not owner and not grant:
         return {}
     names = []
     for r in results if isinstance(results, list) else []:
@@ -12232,7 +12269,8 @@ def _img_legacy_register_job_results(job_id, owner, results,
                         "local_path": f"/thumb/{name}", "status": "done"})
     reg = {}
     if objects:
-        by_key = _node_objects_register_legacy("IMG", owner, objects)
+        by_key = _node_objects_register_legacy("IMG", owner, objects,
+                                               grant=grant)
         reg = {kind: item for (kind, _lid), item in by_key.items()}
     with _lock:
         oid = (_jobs.get(job_id) or {}).get("object_id")
@@ -12285,8 +12323,9 @@ def run_job(job_id, prompt, model_keys, width, height, seed, backend=None):
     _prewarm_thumbs(results)
     # FC1：compare 结果对象注册（无 placement legacy 路径 / 中心可查询回源）
     try:
+        grant = _legacy_job_grant_pop(job_id)
         _img_legacy_register_job_results(job_id, job_owner, results,
-                                         status="done")
+                                         status="done", grant=grant)
     except Exception:
         logger.warning("对比结果对象注册失败", exc_info=True)
 
@@ -13796,17 +13835,22 @@ def api_compare(req: CompareReq, request: Request):
         _jobs[job_id] = {"id": job_id, "status": "running", "prompt": req.prompt,
                          "models": keys, "results": [], "created": time.time(),
                          "skipped": skipped, "owner": owner_id or None}
-    if owner_id:
+    legacy_grant = _tts_header_str(request, "x-aster-legacy-grant")
+    if legacy_grant:
+        _legacy_job_grant_set(job_id, legacy_grant)
+    if owner_id or legacy_grant:
         try:
             reg = _node_objects_register_legacy("IMG", owner_id, [{
                 "kind": "job", "local_id": str(job_id),
-                "local_path": f"/api/jobs/{job_id}", "status": "running"}])
+                "local_path": f"/api/jobs/{job_id}", "status": "running"}],
+                grant=legacy_grant)
             job_obj = reg.get(("job", str(job_id)))
             if job_obj:
                 with _lock:
                     if job_id in _jobs:
                         _jobs[job_id]["object_id"] = job_obj["object_id"]
         except HTTPException:
+            _legacy_job_grant_pop(job_id)
             with _lock:
                 _jobs.pop(job_id, None)
             raise
@@ -17658,6 +17702,112 @@ except (TypeError, ValueError):
     _CLUSTER_OBJECT_GRANT_TTL_S = 7200.0
 
 
+_CLUSTER_LEGACY_GRANT_DDL = """CREATE TABLE IF NOT EXISTS cluster_legacy_grants(
+    token_hash TEXT PRIMARY KEY, server_id TEXT NOT NULL,
+    domain TEXT NOT NULL, owner TEXT NOT NULL, scope TEXT NOT NULL,
+    expires_at DOUBLE PRECISION NOT NULL)"""
+try:
+    _CLUSTER_LEGACY_GRANT_TTL_S = max(60.0, min(14400.0, float(
+        os.environ.get("IMAGEHUB_LEGACY_GRANT_TTL_S", "1800"))))
+except (TypeError, ValueError):
+    _CLUSTER_LEGACY_GRANT_TTL_S = 1800.0
+_CLUSTER_LEGACY_GRANT_SCHEMA_KEYS = set()
+
+
+def _cluster_legacy_grant_ensure(conn):
+    try:
+        ck = ("local", DB_PATH, os.environ.get("IMAGEHUB_PG_HOST"),
+              os.environ.get("IMAGEHUB_PG_DB"),
+              os.environ.get("IMAGEHUB_PG_SCHEMA"))
+    except Exception:
+        ck = ("unknown",)
+    if ck in _CLUSTER_LEGACY_GRANT_SCHEMA_KEYS:
+        return
+    conn.execute(_CLUSTER_LEGACY_GRANT_DDL)
+    try:
+        conn.execute("CREATE INDEX IF NOT EXISTS "
+                     "idx_cluster_legacy_grants_expires "
+                     "ON cluster_legacy_grants(expires_at)")
+    except Exception:
+        pass
+    _CLUSTER_LEGACY_GRANT_SCHEMA_KEYS.add(ck)
+
+
+def _cluster_legacy_grant_token_hash(token):
+    return hashlib.sha256(str(token).encode("utf-8")).hexdigest()
+
+
+def _cluster_legacy_grant_issue(server_id, domain, owner,
+                                scope="img_results"):
+    """中心为 direct_single legacy 提交签发短时有界结果注册授权（仅 IMG）。"""
+    try:
+        if APP_ROLE != "center":
+            return ""
+        sid = cluster_objects.validate_server_id(server_id)
+        dom = cluster_objects.validate_domain(domain)
+        own = cluster_objects.validate_owner(owner)
+        if dom != "IMG":
+            return ""
+        token = secrets.token_urlsafe(32)
+        th = _cluster_legacy_grant_token_hash(token)
+        now = time.time()
+        exp = now + _CLUSTER_LEGACY_GRANT_TTL_S
+        conn = db()
+        try:
+            _cluster_legacy_grant_ensure(conn)
+            conn.execute("DELETE FROM cluster_legacy_grants WHERE expires_at<=?",
+                         (now,))
+            conn.execute(
+                "INSERT INTO cluster_legacy_grants(token_hash,server_id,"
+                "domain,owner,scope,expires_at) VALUES(?,?,?,?,?,?)",
+                (th, sid, dom, own, str(scope), exp))
+            conn.commit()
+        finally:
+            conn.close()
+        return token
+    except Exception:
+        logger.warning("legacy 结果注册授权签发失败", exc_info=True)
+        return ""
+
+
+def _cluster_legacy_grant_get(token, server_id):
+    try:
+        tok = str(token or "")
+        if not re.fullmatch(r"[A-Za-z0-9_-]{20,128}", tok):
+            return None
+        sid = cluster_objects.validate_server_id(server_id)
+        th = _cluster_legacy_grant_token_hash(tok)
+        now = time.time()
+        conn = db()
+        try:
+            _cluster_legacy_grant_ensure(conn)
+            row = conn.execute(
+                "SELECT server_id,domain,owner,scope,expires_at "
+                "FROM cluster_legacy_grants WHERE token_hash=?",
+                (th,)).fetchone()
+            if row is None:
+                return None
+            if (float(row[4] or 0.0) <= now):
+                conn.execute(
+                    "DELETE FROM cluster_legacy_grants WHERE token_hash=?",
+                    (th,))
+                conn.commit()
+                return None
+        finally:
+            conn.close()
+        if str(row[0] or "") != sid:
+            return None
+        if str(row[1] or "").upper() != "IMG":
+            return None
+        if str(row[3] or "") != "img_results":
+            return None
+        return {"server_id": sid, "domain": "IMG",
+                "owner": str(row[2] or ""),
+                "scope": "img_results"}
+    except Exception:
+        return None
+
+
 _CLUSTER_OBJECT_GRANT_SCHEMA_KEYS = set()
 
 
@@ -17991,15 +18141,16 @@ async def _cluster_object_read_json(request):
 def _cluster_objects_register_legacy_sync(server_id, payload):
     """节点令牌注册无 placement 的 legacy 结果对象（compare/design async）。
 
-    server_id 由令牌映射；owner 由节点按已鉴权请求身份推导；仅允许 IMG 域的
-    job/image/thumbnail 对象，避免该入口被用于越权/任意对象注册。"""
+    必须携带中心签发的短时有界 grant（server/domain/owner 由 grant 约束），
+    server_id 由节点令牌映射并与 grant 匹配；仅允许 IMG 域 job/image/thumbnail
+    对象，禁止节点自报任意 owner 归属。"""
     if not isinstance(payload, dict):
         raise HTTPException(400, "请求体必须是 JSON 对象")
-    extra = set(payload) - {"domain", "owner", "objects"}
+    extra = set(payload) - {"domain", "owner", "objects", "grant"}
     if extra:
         raise HTTPException(400, "请求体包含不支持的字段")
     domain = payload.get("domain")
-    owner = payload.get("owner")
+    grant_token = payload.get("grant")
     if "objects" not in payload:
         raise HTTPException(400, "缺少 objects")
     objects = payload.get("objects")
@@ -18007,11 +18158,28 @@ def _cluster_objects_register_legacy_sync(server_id, payload):
         raise HTTPException(400, "legacy 对象注册仅支持 IMG 域")
     try:
         dom = cluster_objects.validate_domain(domain)
-        own = cluster_objects.validate_owner(owner)
     except cluster_objects.ObjectValidationError as exc:
         raise HTTPException(400, str(exc)) from exc
     if dom != "IMG":
         raise HTTPException(400, "legacy 对象注册仅支持 IMG 域")
+    if not isinstance(grant_token, str) or not grant_token:
+        raise HTTPException(401, "缺少结果注册授权")
+    grant = _cluster_legacy_grant_get(grant_token, server_id)
+    if grant is None:
+        raise HTTPException(403, "结果注册授权无效或已过期")
+    if grant.get("domain") != dom:
+        raise HTTPException(403, "结果注册授权域不匹配")
+    body_owner = payload.get("owner")
+    if isinstance(body_owner, str) and body_owner.strip():
+        try:
+            own_body = cluster_objects.validate_owner(body_owner.strip())
+        except cluster_objects.ObjectValidationError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        if own_body != grant.get("owner"):
+            raise HTTPException(403, "owner 与结果注册授权不匹配")
+    own = str(grant.get("owner") or "")
+    if not own:
+        raise HTTPException(403, "结果注册授权无效")
     if not isinstance(objects, list) or not objects:
         raise HTTPException(400, "objects 必须是非空数组")
     allowed_kinds = set(_OBJ_ORIGIN_KINDS.get("IMG") or ())
@@ -18393,11 +18561,13 @@ def _node_objects_register(ctx, objects):
     return _node_objects_parse_registration(objects, d)
 
 
-def _node_objects_register_legacy(domain, owner, objects):
+def _node_objects_register_legacy(domain, owner, objects, grant=None):
     """注册无 placement 的 legacy 结果对象（IMG compare/design async 等）。
 
-    - node 角色：节点令牌调用中心 /api/cluster/objects/register-legacy，
-      server_id 由中心按令牌映射，owner 由本节点按已鉴权请求身份推导；
+    - node 角色：必须携带中心在 direct_single 转发时签发的短时有界 grant，
+      节点令牌调用中心 /api/cluster/objects/register-legacy；server/owner 由
+      中心 grant/令牌绑定，节点不得自报任意 owner；无 grant 时跳过注册（仅
+      保留本机 legacy 行为）。
     - center/standalone：直接写本机共享对象表（server_id=local）。
     返回 {(kind, local_id): 注册结果}；无有效 owner 时不注册（返回 {}）。
     """
@@ -18405,19 +18575,25 @@ def _node_objects_register_legacy(domain, owner, objects):
     if not objects:
         return {}
     own = str(owner or "").strip()
-    if (not own or own.lower() in ("anonymous", "user:anonymous")
-            or own.endswith(":anonymous")):
-        return {}
+    own_ok = bool(own and own.lower() not in ("anonymous", "user:anonymous")
+                  and not own.endswith(":anonymous"))
     dom = str(domain or "").upper()
     if APP_ROLE == "node":
+        tok = str(grant or "").strip()
+        if not tok:
+            return {}
+        body = {"domain": dom, "objects": objects, "grant": tok}
+        if own_ok:
+            body["owner"] = own
         try:
             d = _center_lease_post(
-                "/api/cluster/objects/register-legacy",
-                {"domain": dom, "owner": own, "objects": objects}, timeout=15)
+                "/api/cluster/objects/register-legacy", body, timeout=15)
         except Exception as e:
             logger.warning(f"节点结果对象 legacy 注册失败: {str(e)[:160]}")
             raise HTTPException(503, "结果对象注册失败") from e
         return _node_objects_parse_registration(objects, d)
+    if not own_ok:
+        return {}
     try:
         entries = _cluster_objects_call(
             lambda conn: cluster_objects.register_objects(
@@ -20900,14 +21076,15 @@ def _dq_worker():
             _prewarm_thumbs([{"status": "ok", "image": image}])
             owner = payload.get("_owner")
             joid = payload.get("_object_id")
+            grant = payload.get("_legacy_grant")
             try:
-                if owner and image:
+                if (owner or grant) and image:
                     _node_objects_register_legacy("IMG", owner, [
                         {"kind": "image", "local_id": str(image),
                          "local_path": f"/image/{image}", "status": "done"},
                         {"kind": "thumbnail", "local_id": str(image),
                          "local_path": f"/thumb/{image}", "status": "done"},
-                    ])
+                    ], grant=grant)
                 if isinstance(joid, str) and joid:
                     _node_objects_report([{
                         "object_id": joid, "status": "done",
@@ -20954,49 +21131,66 @@ def api_design_async(req: AsyncReq, request: Request):
         raise HTTPException(400, "需要 control_image（base64）")
     jid = uuid.uuid4().hex[:12]
     owner = _request_identity(request, req.apikey)
-    conn = db()
-    conn.execute("INSERT INTO jobs(id,prompt,models,created,results,status,project,owner) "
-                 "VALUES (?,?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE "
-                 "prompt=VALUES(prompt), models=VALUES(models), created=VALUES(created), "
-                 "results=VALUES(results), status=VALUES(status), project=VALUES(project)",
-                 (jid, req.prompt, json.dumps(["qwen"]), time.time(), "[]",
-                  "queued", req.project, owner))
-    conn.commit()
-    conn.close()
-    job_oid = None
-    if owner:
-        try:
-            reg = _node_objects_register_legacy("IMG", owner, [{
-                "kind": "job", "local_id": str(jid),
-                "local_path": f"/api/jobs/{jid}", "status": "queued"}])
-            job_obj = reg.get(("job", str(jid)))
-            if job_obj:
-                job_oid = job_obj["object_id"]
-        except HTTPException:
-            try:
-                conn = db()
-                conn.execute("DELETE FROM jobs WHERE id=?", (jid,))
-                conn.commit()
-                conn.close()
-            except Exception:
-                pass
-            raise
-        except Exception:
-            logger.warning("异步设计 job 对象注册失败", exc_info=True)
-    payload = req.dict()
-    payload["_owner"] = owner
-    if job_oid:
-        payload["_object_id"] = job_oid
+    legacy_grant = _tts_header_str(request, "x-aster-legacy-grant")
+    # 队列名额必须在写 DB/注册对象之前原子预留，队列满 429 不得留下孤儿记录/对象
+    limit = max(1, _queue_limit())
     with _dq["lock"]:
-        if len(_dq["queue"]) >= max(1, _queue_limit()):
+        reserved = int(_dq.get("reserved") or 0)
+        if len(_dq["queue"]) + reserved >= limit:
             raise HTTPException(429, {
                 "error": "queue_full",
                 "hint": "异步任务队列已满，请稍后重试",
-                "limit": max(1, _queue_limit()),
+                "limit": limit,
             })
-        _dq["queue"].append((jid, payload, req.callback_url))
-        start = not _dq["running"]
-        _dq["running"] = True
+        _dq["reserved"] = reserved + 1
+    enqueued = False
+    try:
+        conn = db()
+        conn.execute("INSERT INTO jobs(id,prompt,models,created,results,status,project,owner) "
+                     "VALUES (?,?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE "
+                     "prompt=VALUES(prompt), models=VALUES(models), created=VALUES(created), "
+                     "results=VALUES(results), status=VALUES(status), project=VALUES(project)",
+                     (jid, req.prompt, json.dumps(["qwen"]), time.time(), "[]",
+                      "queued", req.project, owner))
+        conn.commit()
+        conn.close()
+        job_oid = None
+        if owner or legacy_grant:
+            try:
+                reg = _node_objects_register_legacy("IMG", owner, [{
+                    "kind": "job", "local_id": str(jid),
+                    "local_path": f"/api/jobs/{jid}", "status": "queued"}],
+                    grant=legacy_grant)
+                job_obj = reg.get(("job", str(jid)))
+                if job_obj:
+                    job_oid = job_obj["object_id"]
+            except HTTPException:
+                try:
+                    conn = db()
+                    conn.execute("DELETE FROM jobs WHERE id=?", (jid,))
+                    conn.commit()
+                    conn.close()
+                except Exception:
+                    pass
+                raise
+            except Exception:
+                logger.warning("异步设计 job 对象注册失败", exc_info=True)
+        payload = req.dict()
+        payload["_owner"] = owner
+        if legacy_grant:
+            payload["_legacy_grant"] = legacy_grant
+        if job_oid:
+            payload["_object_id"] = job_oid
+        with _dq["lock"]:
+            _dq["reserved"] = max(0, int(_dq.get("reserved") or 0) - 1)
+            _dq["queue"].append((jid, payload, req.callback_url))
+            enqueued = True
+            start = not _dq["running"]
+            _dq["running"] = True
+    finally:
+        if not enqueued:
+            with _dq["lock"]:
+                _dq["reserved"] = max(0, int(_dq.get("reserved") or 0) - 1)
     if start:
         threading.Thread(target=_dq_worker, daemon=True).start()
     return {"ok": True, "job_id": jid, "status": "queued",

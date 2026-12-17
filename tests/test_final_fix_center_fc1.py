@@ -167,10 +167,16 @@ def test_center_legacy_register_and_queries_user_admin(env, tmp_path):
     bad = dict(body, domain="TTS")
     assert client.post("/api/cluster/objects/register-legacy", json=bad,
                        headers=hdr).status_code == 400
-    bad2 = dict(body, objects=[{"kind": "video", "local_id": "x"}])
+    # 无中心 grant 拒绝，禁止节点自报任意 owner
+    assert client.post("/api/cluster/objects/register-legacy", json=body,
+                       headers=hdr).status_code == 401
+    grant = imagehub._cluster_legacy_grant_issue("srv-70", "IMG", "user:1")
+    assert grant
+    bad2 = {"domain": "IMG", "owner": "user:1", "grant": grant,
+            "objects": [{"kind": "video", "local_id": "x"}]}
     assert client.post("/api/cluster/objects/register-legacy", json=bad2,
                        headers=hdr).status_code == 400
-    # 注册 job + image + thumbnail
+    # 注册 job + image + thumbnail（必须携带 grant）
     objs = [
         {"kind": "job", "local_id": "cmpjob1",
          "local_path": "/api/jobs/cmpjob1", "status": "done"},
@@ -179,9 +185,18 @@ def test_center_legacy_register_and_queries_user_admin(env, tmp_path):
         {"kind": "thumbnail", "local_id": "cmp1.png",
          "local_path": "/thumb/cmp1.png", "status": "done"},
     ]
+    # owner 不匹配/错误 grant 拒绝
+    assert client.post(
+        "/api/cluster/objects/register-legacy",
+        json={"domain": "IMG", "owner": "user:2", "objects": objs,
+              "grant": grant}, headers=hdr).status_code == 403
+    assert client.post(
+        "/api/cluster/objects/register-legacy",
+        json={"domain": "IMG", "objects": objs, "grant": "bad-grant-token"},
+        headers=hdr).status_code == 403
     r = client.post("/api/cluster/objects/register-legacy",
                     json={"domain": "IMG", "owner": "user:1",
-                          "objects": objs}, headers=hdr)
+                          "objects": objs, "grant": grant}, headers=hdr)
     assert r.status_code == 200, r.text
     entries = r.json()["objects"]
     assert [e["kind"] for e in entries] == ["job", "image", "thumbnail"]
@@ -262,7 +277,8 @@ def test_node_compare_registers_job_image_thumbnail(env, monkeypatch):
     from starlette.requests import Request
     scope = {"type": "http", "method": "POST", "path": "/api/compare",
              "raw_path": b"/api/compare", "query_string": b"",
-             "headers": [], "client": ("1.1.1.1", 1),
+             "headers": [(b"x-aster-legacy-grant", b"grant-tok")],
+             "client": ("1.1.1.1", 1),
              "server": ("127.0.0.1", 5569), "session": {}}
     req = Request(scope, lambda: None)
     from app import CompareReq
@@ -280,6 +296,7 @@ def test_node_compare_registers_job_image_thumbnail(env, monkeypatch):
     assert len(reg_bodies) >= 2, calls
     first = reg_bodies[0]
     assert first["domain"] == "IMG" and first["owner"] == "user:1"
+    assert first["grant"] == "grant-tok"
     assert first["objects"][0]["kind"] == "job"
     assert first["objects"][0]["local_id"] == jid
     kinds = set()
@@ -325,7 +342,8 @@ def test_node_design_async_registers_job_image_thumbnail(env, monkeypatch):
     from starlette.requests import Request
     scope = {"type": "http", "method": "POST", "path": "/v1/design/async",
              "raw_path": b"/v1/design/async", "query_string": b"",
-             "headers": [], "client": ("1.1.1.1", 1),
+             "headers": [(b"x-aster-legacy-grant", b"grant-tok")],
+             "client": ("1.1.1.1", 1),
              "server": ("127.0.0.1", 5569), "session": {}}
     req = Request(scope, lambda: None)
     from app import AsyncReq
@@ -339,6 +357,7 @@ def test_node_design_async_registers_job_image_thumbnail(env, monkeypatch):
     assert calls[0][1]["objects"][0]["kind"] == "job"
     assert calls[0][1]["objects"][0]["local_id"] == jid
     assert calls[0][1]["owner"] == "user:1"
+    assert calls[0][1]["grant"] == "grant-tok"
     # 恢复真实 Thread 后手动跑 worker 一次
     monkeypatch.setattr(imagehub.threading, "Thread", real_thread)
     imagehub._dq_worker()
@@ -349,3 +368,72 @@ def test_node_design_async_registers_job_image_thumbnail(env, monkeypatch):
     assert ("image", "async1.png") in kinds
     assert ("thumbnail", "async1.png") in kinds
     assert any(p == "/api/cluster/objects/report" for p, _b in calls)
+
+
+def test_design_async_queue_full_leaves_no_job_or_object(env, monkeypatch):
+    monkeypatch.setattr(imagehub, "APP_ROLE", "node")
+    calls = []
+    monkeypatch.setattr(imagehub, "_node_objects_register_legacy",
+                        lambda *a, **k: calls.append((a, k)) or {})
+    monkeypatch.setattr(imagehub, "_api_authed", lambda *a, **k: True)
+    monkeypatch.setattr(imagehub, "_request_identity",
+                        lambda request, apikey=None: "user:1")
+    monkeypatch.setattr(imagehub, "_queue_limit", lambda: 1)
+    imagehub._dq["queue"].clear()
+    imagehub._dq["running"] = False
+    imagehub._dq["reserved"] = 0
+    imagehub._dq["queue"].append(("busy", {}, None))
+    from starlette.requests import Request
+    scope = {"type": "http", "method": "POST", "path": "/v1/design/async",
+             "raw_path": b"/v1/design/async", "query_string": b"",
+             "headers": [(b"x-aster-legacy-grant", b"grant-tok")],
+             "client": ("1.1.1.1", 1),
+             "server": ("127.0.0.1", 5569), "session": {}}
+    req = Request(scope, lambda: None)
+    from app import AsyncReq
+    with pytest.raises(imagehub.HTTPException) as ei:
+        imagehub.api_design_async(
+            AsyncReq(prompt="p", control_image="x"), req)
+    assert ei.value.status_code == 429
+    assert calls == []
+    assert imagehub._dq.get("reserved", 0) == 0
+    conn = imagehub.db()
+    try:
+        n = conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]
+    finally:
+        conn.close()
+    assert n == 0
+    imagehub._dq["queue"].clear()
+    imagehub._dq["running"] = False
+
+
+def test_center_direct_single_issues_fresh_grant_not_client_header(
+        env, monkeypatch):
+    import asyncio
+    from starlette.requests import Request
+    monkeypatch.setattr(imagehub, "APP_ROLE", "center")
+    monkeypatch.setattr(imagehub, "_forward_principal",
+                        lambda request, state=None: ("user:1", False))
+    monkeypatch.setattr(imagehub, "_forward_single_domain_server",
+                        lambda dom: "srv-70")
+    issued = []
+    monkeypatch.setattr(
+        imagehub, "_cluster_legacy_grant_issue",
+        lambda sid, dom, owner: (issued.append((sid, dom, owner))
+                                 or "center-grant-xyz"))
+    monkeypatch.setattr(
+        imagehub, "_forward_target_base",
+        lambda sid, port: ("http://192.168.0.70:5578/agent/proxy/5569", "tok"))
+    scope = {"type": "http", "method": "POST", "path": "/api/compare",
+             "raw_path": b"/api/compare", "query_string": b"",
+             "headers": [(b"x-aster-legacy-grant", b"client-forged")],
+             "client": ("1.1.1.1", 1), "server": ("127.0.0.1", 5569),
+             "session": {}}
+    req = Request(scope, lambda: None)
+    plan = asyncio.run(imagehub._forward_build_plan(
+        req, "/api/compare", "POST", None, {},
+        request_id="req-1", attempt_id="att-1"))
+    assert plan["mode"] == "forward"
+    assert issued == [("srv-70", "IMG", "user:1")]
+    assert plan["trusted_headers"]["X-Aster-Legacy-Grant"] == \
+        "center-grant-xyz"
