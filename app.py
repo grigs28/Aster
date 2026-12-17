@@ -30139,6 +30139,21 @@ def _resolve_batch_items(items, *, viewer_owner=None, is_admin=True):
             real = os.path.realpath(it.ref_audio)
             if not real.startswith(voice_root) or not os.path.isfile(real):
                 raise HTTPException(400, f"{it.id}: ref_audio 不在音色库目录")
+            # FI9：ref_audio 指向音色库文件时同样按音色 meta owner/public 校验，
+            # 禁止普通用户借绝对路径使用他人私有（或旧无主）音色参考音频。
+            if os.path.dirname(real) == os.path.realpath(TTS_VOICES_DIR):
+                base = os.path.basename(real)
+                if base.endswith(".wav"):
+                    vid = base[:-4]
+                    voice = (_load_voice(vid)
+                             if _VOICE_ID_RE.fullmatch(vid or "") else None)
+                    if (voice is None
+                            or os.path.realpath(voice.get("ref_audio") or "")
+                            != real
+                            or not _tts_voice_meta_visible(
+                                voice, viewer_owner, is_admin)):
+                        raise HTTPException(
+                            404, f"{it.id}: ref_audio 不存在或无权访问")
         out.append(it)
     return out
 
