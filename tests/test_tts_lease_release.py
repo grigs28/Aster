@@ -575,7 +575,7 @@ assert app.safe_kill is None
                 return {"ok": True}
             raise AssertionError(path)
 
-        def synth_item(item, _text, _language):
+        def synth_item(item, _text, _language, **kwargs):
             token = imagehub._tts_lease_acquire(wait_s=30)
             self.assertTrue(token)
             tokens.append(token)

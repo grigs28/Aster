@@ -2505,7 +2505,7 @@ class FixRound2Tests(_CenterBase):
         host = r.full_url
         if "/api/tts/clone_voices" in host:
             if "192.168.0.71" in host:
-                return _Resp(b'{"voices":[{"id":"v_legacy5678"}]}')
+                return _Resp(b'{"voices":[{"id":"v_legacy5678","owner":"user:1"}]}')
             return _Resp(b'{"voices":[]}')
         return _Resp(b'{"ok":true}')
 
@@ -3321,7 +3321,9 @@ class FixRound3CenterTests(_CenterBase):
                             dict(req.header_items())):
                     return _Resp(b'{"detail":"unauth"}', status=401)
                 if "192.168.0.71" in url:
-                    return _Resp(b'{"voices":[{"id":"v_oldprobe1"}]}')
+                    _keyowner = "key:" + imagehub._hash_key("probe-key-2026")
+                    return _Resp(json.dumps({"voices": [{
+                        "id": "v_oldprobe1", "owner": _keyowner}]}).encode())
                 return _Resp(b'{"voices":[]}')
             return _Resp(b'{"ok":true}')
         self.opener.response = fake
@@ -3382,7 +3384,7 @@ class FixRound3CenterTests(_CenterBase):
         # 节点确认存在且格式合法才回填 owner=user:1
         imagehub._FORWARD_VOICE_PROBE_CACHE.clear()
         self.opener.response = lambda req, timeout=None: _Resp(
-            b'{"exists":true}')
+            b'{"exists":true,"owner":"user:1","public":false,"known":true}')
         r = self.client.post("/api/tts/speak", json={
             "text": "hi", "speaker": "Vivian",
             "voice_id": "v_confirmed1"}, headers=h)
@@ -3395,3 +3397,217 @@ class FixRound3CenterTests(_CenterBase):
         finally:
             conn.close()
         self.assertEqual(tuple(row), ("srv-a", "user:1"))
+
+
+class FixRound4CenterTests(_CenterBase):
+    _multi_server = RouteClassificationTests._multi_server
+
+    def test_c1_mixed_model_center_headers_and_group_lease_helper(self):
+        # 中心对混合模型请求按实际模型选主 placement（含 qwen 优先 qwen）
+        self._tts_multi_model_server = FixRound3CenterTests._tts_multi_model_server.__get__(self)
+        h = self._session_headers()
+        self._tts_multi_model_server(models=("qwen3-tts", "cosyvoice3",
+                                             "moss-vg"))
+        r = self.client.post("/api/tts/synth_job", json={
+            "text": "hi", "items": [
+                {"model": "qwen3-tts", "kind": "preset",
+                 "speaker": "Vivian"},
+                {"model": "cosyvoice3", "kind": "preset",
+                 "speaker": "Vivian"},
+                {"model": "moss-vg", "kind": "preset",
+                 "speaker": "Vivian"}]}, headers=h)
+        self.assertEqual(r.status_code, 200, r.text)
+        rh = {k.lower(): v for k, v in self.opener.requests[-1].header_items()}
+        self.assertEqual(rh.get("x-aster-model"), "qwen3-tts")
+
+    def test_i1_object_register_allowed_after_placement_finished_grace(self):
+        self._multi_server("srv-a")
+        h = self._session_headers()
+        pids = []
+
+        def fake(req, timeout=None):
+            t = _trusted_from_request(req)
+            pid = t["x-aster-placement-id"]
+            pids.append(pid)
+            payload = {
+                "placement_id": pid,
+                "request_id": t["x-aster-request-id"],
+                "attempt_id": t["x-aster-attempt-id"],
+                "domain": "IMG", "model": t["x-aster-model"],
+                "group_id": t["x-aster-group-id"],
+                "gpus": json.loads(t["x-aster-gpus"]),
+                "workers": int(t["x-aster-workers"]),
+                "mem_budget_mb": int(t["x-aster-mem-budget-mb"]),
+            }
+            imagehub._get_placement_manager().adopt(payload,
+                                                    server_id="srv-a")
+            return _Resp(b'{"ok":true}')
+        self.opener.response = fake
+        r = self.client.post(
+            "/v1/images/generations", json={"prompt": "x", "model": "qwen"},
+            headers={**h, "Content-Type": "application/json"})
+        self.assertEqual(r.status_code, 200, r.text)
+        mgr = imagehub._get_placement_manager()
+        p = mgr._placements[pids[0]]
+        self.assertEqual(p["state"], "CENTER_PLACEMENT_FINISHED")
+        # 响应结束/placement 终态后宽限期内仍可注册异步结果对象
+        res = imagehub._cluster_objects_register_sync(
+            "srv-a", {"placement_id": pids[0], "objects": [{
+                "kind": "audio", "local_id": "async.wav",
+                "local_path": "/api/tts/audio/async.wav",
+                "status": "done"}]})
+        self.assertEqual(res[0]["local_id"], "async.wav")
+        # 超过宽限期后拒绝
+        p["finished_at"] = time.time() - 10000
+        p["closed_at"] = p["finished_at"]
+        with self.assertRaises(imagehub.HTTPException) as ei:
+            imagehub._cluster_objects_register_sync(
+                "srv-a", {"placement_id": pids[0], "objects": [{
+                    "kind": "audio", "local_id": "late.wav",
+                    "local_path": "/api/tts/audio/late.wav",
+                    "status": "done"}]})
+        self.assertEqual(ei.exception.status_code, 410)
+
+    def test_i2_global_obj_voice_id_rewritten_to_local_json_multipart_query(self):
+        self._multi_server("srv-a")
+        oid = self._insert_object(
+            server_id="srv-a", domain="TTS", kind="voice",
+            local_id="v_local1234",
+            local_path="/api/tts/clone_voices/v_local1234/audio",
+            owner="user:1")
+        h = self._session_headers()
+        seen = []
+
+        def fake(req, timeout=None):
+            seen.append((req.full_url, req.data or b""))
+            return _Resp(b'{"ok":true}')
+        self.opener.response = fake
+        # JSON 多 item 全重写
+        r = self.client.post("/api/tts/synth_job", json={
+            "text": "hi", "items": [
+                {"model": "qwen3-tts", "kind": "clone", "voice_id": oid},
+                {"model": "qwen3-tts", "kind": "clone", "voice_id": oid}]},
+            headers=h)
+        self.assertEqual(r.status_code, 200, r.text)
+        body = seen[-1][1]
+        self.assertIn(b"v_local1234", body)
+        self.assertNotIn(oid.encode(), body)
+        # query 重写
+        seen.clear()
+        r = self.client.post(
+            f"/api/tts/gw/api/speak?voice_id={oid}",
+            json={"model": "qwen3-tts", "text": "hi"}, headers=h)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertIn("voice_id=v_local1234", seen[-1][0])
+        self.assertNotIn(oid, seen[-1][0])
+        # multipart 重写保留其它部分
+        seen.clear()
+        raw = _mp_form("a", [("voice_id", oid), ("text", "hi"),
+                             ("models", '["qwen3-tts"]')])
+        r = self.client.post(
+            "/api/tts/clone_job", content=raw,
+            headers={**h, "Content-Type": "multipart/form-data; boundary=a"})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertIn(b"v_local1234", seen[-1][1])
+        self.assertNotIn(oid.encode(), seen[-1][1])
+        self.assertIn(b"text", seen[-1][1])
+
+    def test_i3_ownerless_and_other_user_voice_denied_for_normal_user(self):
+        self._multi_server("srv-a")
+        h1 = self._session_headers()
+        h2 = self._session_headers({"id": "2", "username": "bob",
+                                    "is_admin": False})
+        h_admin = self._session_headers({"id": "9", "username": "root",
+                                         "is_admin": True})
+        # 节点内部探测返回结构化 owner/public 信息
+        current = {"voice": "v_oldowner1", "owner": "", "public": False}
+        def fake(req, timeout=None):
+            if "/api/internal/tts/voice-probe" in req.full_url:
+                return _Resp(json.dumps({
+                    "exists": True, "voice_id": current["voice"],
+                    "owner": current["owner"], "public": current["public"],
+                    "known": True}).encode())
+            if "/api/tts/clone_voices" in req.full_url:
+                return _Resp(b'{"voices":[]}')
+            return _Resp(b'{"ok":true}')
+        self.opener.response = fake
+        before = len(self.opener.requests)
+        r = self.client.post("/api/tts/gw/api/speak", json={
+            "model": "qwen3-tts", "text": "hi",
+            "voice_id": "v_oldowner1"}, headers=h1)
+        self.assertIn(r.status_code, (403, 404), r.text)
+        self.assertFalse(any("/api/tts/gw/api/speak" in u.full_url
+                             for u in self.opener.requests[before:]))
+        # 管理员可用旧无主音色并回填 owner=管理员身份
+        imagehub._FORWARD_VOICE_PROBE_CACHE.clear()
+        r = self.client.post("/api/tts/gw/api/speak", json={
+            "model": "qwen3-tts", "text": "hi",
+            "voice_id": "v_oldowner1"}, headers=h_admin)
+        self.assertEqual(r.status_code, 200, r.text)
+        conn = imagehub.db(readonly=True)
+        try:
+            row = conn.execute(
+                "SELECT owner FROM cluster_objects WHERE domain='TTS' "
+                "AND kind='voice' AND local_id='v_oldowner1'").fetchone()
+        finally:
+            conn.close()
+        self.assertEqual(row[0], "user:9")
+        # 他人音色（owner=user:1）普通用户 2 不可用，user:1 可用
+        imagehub._FORWARD_VOICE_PROBE_CACHE.clear()
+        current.update(voice="v_otheruser1", owner="user:1")
+        self.opener.response = lambda req, timeout=None: (
+            _Resp(json.dumps({
+                "exists": True, "voice_id": "v_otheruser1",
+                "owner": "user:1", "public": False,
+                "known": True}).encode())
+            if "/api/internal/tts/voice-probe" in req.full_url
+            else _Resp(b'{"ok":true}'))
+        before = len(self.opener.requests)
+        r = self.client.post("/api/tts/gw/api/speak", json={
+            "model": "qwen3-tts", "text": "hi",
+            "voice_id": "v_otheruser1"}, headers=h2)
+        self.assertIn(r.status_code, (403, 404), r.text)
+        self.assertFalse(any("/api/tts/gw/api/speak" in u.full_url
+                             for u in self.opener.requests[before:]))
+        r = self.client.post("/api/tts/gw/api/speak", json={
+            "model": "qwen3-tts", "text": "hi",
+            "voice_id": "v_otheruser1"}, headers=h1)
+        self.assertEqual(r.status_code, 200, r.text)
+
+    def test_i4_pre_admit_original_detail_status_and_header_stripped(self):
+        self._multi_server("srv-a")
+        self._multi_server("srv-b")
+        h = self._session_headers()
+        calls = []
+
+        def fake(req, timeout=None):
+            calls.append(req)
+            return _Resp(
+                json.dumps({"detail": "size 格式应为 1024x1024"}).encode(),
+                status=400,
+                headers={"Content-Type": "application/json",
+                         "X-Aster-Pre-Admit-Rejected": "1",
+                         "X-Aster-Leak": "secret"})
+        self.opener.response = fake
+        r = self.client.post(
+            "/v1/images/generations",
+            json={"prompt": "x", "model": "qwen"},
+            headers={**h, "Content-Type": "application/json"})
+        self.assertEqual(r.status_code, 400, r.text)
+        self.assertEqual(r.json().get("detail"), "size 格式应为 1024x1024")
+        self.assertEqual(len(calls), 1, "确定性错误不换组重试")
+        hdrs = {k.lower(): v for k, v in r.headers.items()}
+        self.assertFalse(any(k.startswith("x-aster-") for k in hdrs), hdrs)
+        # 403 权限错误原状态透传
+        calls.clear()
+        def fake403(req, timeout=None):
+            calls.append(req)
+            return _Resp(
+                json.dumps({"detail": "该网关操作需要管理员 Key"}).encode(),
+                status=403, headers={"Content-Type": "application/json",
+                                     "X-Aster-Pre-Admit-Rejected": "1"})
+        self.opener.response = fake403
+        r = self.client.post("/api/tts/gw/api/unload", json={}, headers=h)
+        self.assertEqual(r.status_code, 403, r.text)
+        self.assertEqual(r.json().get("detail"), "该网关操作需要管理员 Key")
+        self.assertEqual(len(calls), 1)

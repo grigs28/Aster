@@ -3339,9 +3339,10 @@ _FORWARD_VOICE_PROBE_TTL_S = 30.0
 _FORWARD_VOICE_PROBE_DEADLINE_S = 2.0
 
 
-def _forward_voice_probe_cache_get(sid, value, now=None):
+def _forward_voice_probe_cache_get(sid, value, now=None, *, owner="",
+                                   is_admin=False):
     now = time.monotonic() if now is None else float(now)
-    key = (str(sid), str(value))
+    key = (str(sid), str(value), str(owner or ""), bool(is_admin))
     with _FORWARD_VOICE_PROBE_LOCK:
         item = _FORWARD_VOICE_PROBE_CACHE.get(key)
         if not item:
@@ -3353,20 +3354,55 @@ def _forward_voice_probe_cache_get(sid, value, now=None):
         return result
 
 
-def _forward_voice_probe_cache_put(sid, value, result, now=None):
+def _forward_voice_probe_cache_put(sid, value, result, now=None, *,
+                                   owner="", is_admin=False):
     now = time.monotonic() if now is None else float(now)
-    key = (str(sid), str(value))
+    key = (str(sid), str(value), str(owner or ""), bool(is_admin))
     with _FORWARD_VOICE_PROBE_LOCK:
         if len(_FORWARD_VOICE_PROBE_CACHE) >= 4096:
             for k in list(_FORWARD_VOICE_PROBE_CACHE)[:1024]:
                 _FORWARD_VOICE_PROBE_CACHE.pop(k, None)
         _FORWARD_VOICE_PROBE_CACHE[key] = (
-            now + _FORWARD_VOICE_PROBE_TTL_S, bool(result))
+            now + _FORWARD_VOICE_PROBE_TTL_S,
+            dict(result) if isinstance(result, dict) else bool(result))
+
+
+def _forward_json_find_id_meta(d, value):
+    """在只读列表/字典响应中查找目标 id，返回匹配项元数据或 None。"""
+    target = str(value)
+    stack = [d]
+    seen_nodes = 0
+    while stack and seen_nodes < 5000:
+        cur = stack.pop()
+        seen_nodes += 1
+        if isinstance(cur, dict):
+            for k, v in cur.items():
+                if k in ("id", "voice_id", "adapter_id") and isinstance(v, str):
+                    if v == target:
+                        owner = cur.get("owner")
+                        public = bool(cur.get("public") is True
+                                      or cur.get("visibility") == "public")
+                        known = isinstance(owner, str) or public
+                        return {"owner": owner if isinstance(owner, str) else "",
+                                "public": public, "known": known}
+                if isinstance(v, (dict, list)):
+                    stack.append(v)
+        elif isinstance(cur, list):
+            for item in cur:
+                if isinstance(item, (dict, list)):
+                    stack.append(item)
+                elif isinstance(item, str) and item == target:
+                    return {"owner": "", "public": False, "known": False}
+    return None
+
+
+def _forward_json_contains_id(d, value):
+    return _forward_json_find_id_meta(d, value) is not None
 
 
 def _forward_probe_node_sync(request, sid, value, *, deadline, api_key=""):
-    """单节点只读探测（线程内执行，总 deadline 有界，不阻塞事件循环）。
-    优先节点内部受信探测端点（不受用户可见性/认证方式影响），兼容旧路径回退。"""
+    """单节点只读探测（线程内执行，总 deadline 有界），返回结构化信息：
+    {"exists": bool, "owner": str, "public": bool, "known": bool}。"""
     q_voice = quote(str(value), safe="")
     q_key = ("apikey=" + quote(api_key, safe="")) if api_key else ""
     try:
@@ -3380,7 +3416,14 @@ def _forward_probe_node_sync(request, sid, value, *, deadline, api_key=""):
         try:
             d = json.loads(body.decode("utf-8") or "{}")
             if isinstance(d, dict) and isinstance(d.get("exists"), bool):
-                return d["exists"]
+                owner = d.get("owner")
+                public = bool(d.get("public") is True)
+                return {
+                    "exists": bool(d.get("exists")),
+                    "owner": owner if isinstance(owner, str) else "",
+                    "public": public,
+                    "known": bool(d.get("known", True)),
+                }
         except Exception:
             pass
     paths = (
@@ -3409,22 +3452,29 @@ def _forward_probe_node_sync(request, sid, value, *, deadline, api_key=""):
             d = json.loads(body.decode("utf-8") or "{}")
         except Exception:
             continue
-        if _forward_json_contains_id(d, value):
-            return True
-    return False if any_ok else False
+        meta = _forward_json_find_id_meta(d, value)
+        if meta is not None:
+            return {"exists": True, **meta}
+    return {"exists": False, "owner": "", "public": False,
+            "known": bool(any_ok)}
 
 
-async def _forward_probe_nodes_has_voice(request, nodes, value, state=None):
-    """有界并发探测所有节点；每 voice/节点缓存，正确携带凭据（I-R2-2）。"""
+async def _forward_probe_nodes_voice_info(request, nodes, value, state=None,
+                                          owner="", is_admin=False):
+    """有界并发探测所有节点；缓存键包含 owner/is_admin 口径（I3）。"""
     now = time.monotonic()
     api_key = _forward_probe_api_key(request, state)
     deadline = now + _FORWARD_VOICE_PROBE_DEADLINE_S
     out = {}
     pending = []
     for sid, _srv in nodes:
-        hit = _forward_voice_probe_cache_get(sid, value, now=now)
-        if hit is not None:
+        hit = _forward_voice_probe_cache_get(
+            sid, value, now=now, owner=owner, is_admin=is_admin)
+        if isinstance(hit, dict):
             out[sid] = hit
+        elif hit is not None:
+            out[sid] = {"exists": bool(hit), "owner": "", "public": False,
+                        "known": False}
         else:
             pending.append(sid)
     if not pending:
@@ -3435,36 +3485,33 @@ async def _forward_probe_nodes_has_voice(request, nodes, value, state=None):
                 _forward_probe_node_sync, request, sid, value,
                 deadline=deadline, api_key=api_key)
         except Exception:
-            res = False
-        return sid, bool(res)
+            res = {"exists": False, "owner": "", "public": False,
+                   "known": False}
+        return sid, res
     results = await asyncio.gather(*(one(sid) for sid in pending))
     for sid, res in results:
         out[sid] = res
-        _forward_voice_probe_cache_put(sid, value, res)
+        _forward_voice_probe_cache_put(
+            sid, value, res, owner=owner, is_admin=is_admin)
     return out
 
 
-def _forward_json_contains_id(d, value):
-    """在只读列表/字典响应中确认目标 id 是否出现（仅精确比较 id 类字段）。"""
-    target = str(value)
-    stack = [d]
-    seen_nodes = 0
-    while stack and seen_nodes < 5000:
-        cur = stack.pop()
-        seen_nodes += 1
-        if isinstance(cur, dict):
-            for k, v in cur.items():
-                if k in ("id", "voice_id", "adapter_id") and isinstance(v, str):
-                    if v == target:
-                        return True
-                if isinstance(v, (dict, list)):
-                    stack.append(v)
-        elif isinstance(cur, list):
-            for item in cur:
-                if isinstance(item, (dict, list)):
-                    stack.append(item)
-                elif isinstance(item, str) and item == target:
-                    return True
+async def _forward_probe_nodes_has_voice(request, nodes, value, state=None):
+    infos = await _forward_probe_nodes_voice_info(
+        request, nodes, value, state=state, owner="", is_admin=False)
+    return {sid: bool(info.get("exists")) for sid, info in infos.items()}
+
+
+def _forward_voice_info_usable(info, owner, is_admin):
+    if is_admin:
+        return True
+    if not isinstance(info, dict) or not info.get("exists"):
+        return False
+    if info.get("public") is True:
+        return True
+    if info.get("known"):
+        vowner = str(info.get("owner") or "")
+        return bool(vowner) and bool(owner) and vowner == owner
     return False
 
 
@@ -3472,10 +3519,9 @@ async def _forward_voice_resolve_servers(value, *, owner, is_admin,
                                          request=None, domain="TTS",
                                          state=None):
     """旧未注册 voice_id（非 obj_）兼容解析（async，探测有界并发+缓存）：
-    - 存在对象行但当前身份不可见 -> 403（不得探测/透传）；
-    - 无任何对象行 -> 探测节点只读存在性：
-      * 单活：始终允许合成；仅当节点确认存在且格式合法时回填（不伪造对象）；
-      * 多活：唯一命中允许并回填；多命中/无命中明确错误。"""
+    - 存在对象行但当前身份不可见 -> 403；
+    - 无对象行 -> 节点探测结构化存在/归属：旧无主/owner 空仅管理员可用可回填；
+      普通用户仅自己/public；单活不存在仍允许合成但不建对象；多活唯一命中回填。"""
     try:
         servers = _cluster_objects_call(
             lambda conn: cluster_objects.resolve_input_servers(
@@ -3496,9 +3542,13 @@ async def _forward_voice_resolve_servers(value, *, owner, is_admin,
     if not nodes:
         raise _ForwardRouteError(
             404, "输入对象不存在或无权访问", reason="input_location")
-    probes = await _forward_probe_nodes_has_voice(request, nodes, value,
-                                                  state=state)
-    hits = [sid for sid, _srv in nodes if probes.get(sid) is True]
+    infos = await _forward_probe_nodes_voice_info(
+        request, nodes, value, state=state, owner=owner, is_admin=is_admin)
+    exists_sids = [sid for sid, _srv in nodes
+                   if (infos.get(sid) or {}).get("exists") is True]
+    usable = [sid for sid, _srv in nodes
+              if _forward_voice_info_usable(
+                  infos.get(sid) or {}, owner, is_admin)]
     backfill_ok = False
     try:
         cluster_objects.validate_local_id(value)
@@ -3507,34 +3557,58 @@ async def _forward_voice_resolve_servers(value, *, owner, is_admin,
         backfill_ok = False
     if len(nodes) == 1:
         sid = nodes[0][0]
-        # 单活兼容：节点确认存在才回填；不存在仍允许合成但绝不建对象
-        if probes.get(sid) is True and backfill_ok:
-            _forward_voice_backfill(sid, value, owner)
+        info = infos.get(sid) or {}
+        if info.get("exists") is True:
+            if not _forward_voice_info_usable(info, owner, is_admin):
+                raise _ForwardRouteError(
+                    403, "音色存在但无权使用", reason="input_location")
+            if backfill_ok:
+                _forward_voice_backfill(sid, value, owner)
+        # 单活不存在：允许合成（节点自行处理），绝不伪造/回填对象
         return {sid}
-    if len(hits) == 1:
-        if backfill_ok:
-            _forward_voice_backfill(hits[0], value, owner)
-        return {hits[0]}
-    if len(hits) > 1:
+    if usable:
+        if len(usable) == 1:
+            if backfill_ok and usable[0] in exists_sids:
+                _forward_voice_backfill(usable[0], value, owner)
+            return {usable[0]}
         raise _ForwardRouteError(
             409, "旧 voice_id 归属不唯一，请先注册全局对象",
             reason="input_location")
+    if exists_sids:
+        raise _ForwardRouteError(
+            403, "音色存在但无权使用", reason="input_location")
     raise _ForwardRouteError(
         404, "输入对象不存在或无法确定归属节点", reason="input_location")
 
 
 async def _forward_resolve_input_servers(fields, *, owner, is_admin,
                                          request=None, domain="TTS",
-                                         state=None):
+                                         state=None, return_map=False):
     if not fields:
-        return None
+        return (None, {}) if return_map else None
     inter = None
     conflicts = []
+    rewrite_map = {}
     for key, raw_vals in fields.items():
         values = raw_vals if isinstance(raw_vals, (list, tuple)) else [raw_vals]
         for value in values:
             value = str(value)
-            if key == "voice_id" and not value.startswith("obj_"):
+            if key == "voice_id" and value.startswith("obj_"):
+                try:
+                    obj = _forward_ocr_lookup_global(
+                        value, domain="TTS", kinds=("voice",),
+                        owner=owner, is_admin=is_admin)
+                except _ForwardRouteError:
+                    raise
+                sid = str(obj.get("server_id") or "")
+                local_id = str(obj.get("local_id") or "")
+                if not sid or not local_id:
+                    raise _ForwardRouteError(
+                        404, "输入对象不存在或无权访问",
+                        reason="input_location")
+                servers = {sid}
+                rewrite_map[value] = local_id
+            elif key == "voice_id" and not value.startswith("obj_"):
                 servers = await _forward_voice_resolve_servers(
                     value, owner=owner, is_admin=is_admin, request=request,
                     domain=domain, state=state)
@@ -3559,12 +3633,12 @@ async def _forward_resolve_input_servers(fields, *, owner, is_admin,
             else:
                 inter = next_inter
     if inter is None:
-        return None
+        return (None, rewrite_map) if return_map else None
     if not inter:
         raise _ForwardRouteError(
             400, "多个输入对象定位字段冲突（无法归属同一节点）",
             reason="locator_conflict")
-    return inter
+    return (inter, rewrite_map) if return_map else inter
 
 
 # ---- 受管域模型解析、路由分类与中心放置 ----
@@ -4476,6 +4550,157 @@ def _forward_rewrite_query_param(raw_query, key, new_value):
             out.append("")
             break
     return "".join(out)
+
+
+def _forward_rewrite_query_voice_map(raw_query, voice_map):
+    if not raw_query or not voice_map:
+        return raw_query
+    out = []
+    pos = 0
+    n = len(raw_query)
+    while pos <= n:
+        m = re.search(r"[&;]", raw_query[pos:])
+        if m is None:
+            part = raw_query[pos:]
+            tail = ""
+            nxt = n + 1
+        else:
+            idx = pos + m.start()
+            part = raw_query[pos:idx]
+            tail = raw_query[idx]
+            nxt = idx + 1
+        k_raw, sep, v_raw = part.partition("=")
+        try:
+            k_dec = unquote_plus(k_raw)
+            v_dec = unquote_plus(v_raw) if sep else ""
+        except Exception:
+            k_dec, v_dec = k_raw, v_raw
+        if sep and k_dec in ("voice_id",) and v_dec in voice_map:
+            out.append(quote(k_dec, safe="") + "=" +
+                       quote(str(voice_map[v_dec]), safe=""))
+        else:
+            out.append(part)
+        if m is None:
+            break
+        out.append(tail)
+        pos = nxt
+        if pos == n:
+            out.append("")
+            break
+    return "".join(out)
+
+
+def _forward_rewrite_multipart_voice_ids(raw, ct, voice_map):
+    boundary = _forward_strict_ct_params(ct)
+    delim = b"--" + boundary.encode("ascii")
+    chunks = raw.split(delim)
+    if len(chunks) < 2:
+        return None
+    changed = False
+    out_parts = [chunks[0]]
+    for ch in chunks[1:]:
+        if ch.startswith(b"--"):
+            out_parts.append(ch)
+            continue
+        if not ch.startswith(b"\r\n"):
+            out_parts.append(ch)
+            continue
+        rest = ch[2:]
+        hdr_end = rest.find(b"\r\n\r\n")
+        if hdr_end < 0:
+            out_parts.append(ch)
+            continue
+        headers = rest[:hdr_end]
+        body_part = rest[hdr_end + 4:]
+        if body_part.endswith(b"\r\n"):
+            body_val, tail = body_part[:-2], b"\r\n"
+        else:
+            body_val, tail = body_part, b""
+        try:
+            name = _forward_parse_part_headers(headers)
+        except Exception:
+            name = None
+        if name == "voice_id":
+            try:
+                sval = body_val.decode("utf-8")
+            except Exception:
+                sval = None
+            if sval in voice_map:
+                body_val = str(voice_map[sval]).encode("utf-8")
+                changed = True
+        out_parts.append(b"\r\n" + headers + b"\r\n\r\n" +
+                         body_val + tail)
+    if not changed:
+        return None
+    return delim.join(out_parts)
+
+
+def _forward_rewrite_body_voice_ids(request, spool, voice_map):
+    """把已鉴权全局 obj_ voice_id 重写为节点本地 local_id（I2）。
+    覆盖 JSON（全部嵌套 item）、multipart（保留二进制部分与编码）、
+    urlencoded；无需重写返回 None。"""
+    if not voice_map or spool is None or getattr(spool, "size", 0) <= 0:
+        return None
+    if getattr(spool, "size", 0) > 32 * 1024 * 1024:
+        raise _ForwardRouteError(413, "请求体过大，无法重写对象定位",
+                                 reason="body_too_large")
+    raw = spool.read_all()
+    ct = str(_forward_header(request, "content-type", ""))
+    main = ct.split(";", 1)[0].strip().lower()
+    if main in ("", "application/json") or main.endswith("+json"):
+        try:
+            obj = json.loads(raw.decode("utf-8"))
+        except Exception:
+            raise _ForwardRouteError(400, "请求体不是合法 JSON",
+                                     reason="locator_scan_failed")
+        changed = False
+
+        def walk(v):
+            nonlocal changed
+            if isinstance(v, dict):
+                for k, val in list(v.items()):
+                    if (k == "voice_id" and isinstance(val, str)
+                            and val in voice_map):
+                        v[k] = voice_map[val]
+                        changed = True
+                    else:
+                        walk(val)
+            elif isinstance(v, list):
+                for item in v:
+                    walk(item)
+        walk(obj)
+        if not changed:
+            return None
+        return json.dumps(obj, ensure_ascii=False,
+                          separators=(",", ":")).encode("utf-8")
+    if main == "multipart/form-data":
+        try:
+            return _forward_rewrite_multipart_voice_ids(raw, ct, voice_map)
+        except _ForwardRouteError:
+            raise
+        except Exception:
+            raise _ForwardRouteError(
+                400, "无法重写 multipart 对象定位", reason="locator_scan_failed")
+    if main == "application/x-www-form-urlencoded":
+        parts = raw.split(b"&")
+        changed = False
+        for i, part in enumerate(parts):
+            if b"=" not in part:
+                continue
+            k_raw, v_raw = part.split(b"=", 1)
+            try:
+                k = unquote_to_bytes(k_raw.replace(b"+", b" ")).decode("utf-8")
+                v = unquote_to_bytes(v_raw.replace(b"+", b" ")).decode("utf-8")
+            except Exception:
+                continue
+            if k == "voice_id" and v in voice_map:
+                parts[i] = (quote(k, safe="") + "=" +
+                            quote(str(voice_map[v]), safe="")).encode("utf-8")
+                changed = True
+        if changed:
+            return b"&".join(parts)
+        return None
+    return None
 
 
 def _forward_direct_http_sync(request, server_id, method, url_path, query,
@@ -5557,9 +5782,15 @@ async def _forward_build_plan(request, path, method, spool, state, *,
         model, _ = _forward_domain_request_meta(
             dom, path, method_u, request, body_scan)
         fields = _forward_combine_locator_fields(request, body_scan)
-        input_servers = await _forward_resolve_input_servers(
+        input_servers, voice_map = await _forward_resolve_input_servers(
             fields, owner=owner, is_admin=is_admin, request=request,
-            domain=dom, state=state)
+            domain=dom, state=state, return_map=True)
+        raw_query = _forward_raw_query(request)
+        body_override = None
+        if dom == "TTS" and voice_map:
+            raw_query = _forward_rewrite_query_voice_map(raw_query, voice_map)
+            body_override = await run_in_threadpool(
+                _forward_rewrite_body_voice_ids, request, spool, voice_map)
         placement = await _forward_place_for_route(
             dom, model, owner, input_servers, request_id, attempt_id,
             exclude)
@@ -5570,7 +5801,7 @@ async def _forward_build_plan(request, path, method, spool, state, *,
             "model": placement.get("model"), "target_port": 5569,
             "url_prefix": base, "token": token, "server_id": sid,
             "url_path": _forward_raw_path(request, path),
-            "query": _forward_raw_query(request),
+            "query": raw_query, "body_override": body_override,
             "placement": placement, "owner": owner, "is_admin": is_admin,
         }
     if mode == "state":
@@ -7017,11 +7248,46 @@ async def _center_forward_authorized(request: Request, call_next, path: str,
         ctype = None
         for k, v in hdrs:
             lk = k.lower()
-            if lk in skip:
+            if lk in skip or lk.startswith("x-aster-"):
                 continue
             out_headers[k] = v
             if lk == "content-type":
                 ctype = v
+        pre_admit = False
+        for _hk, _hv in (hdrs or ()):
+            if (str(_hk).lower() == "x-aster-pre-admit-rejected"
+                    and str(_hv).strip() == "1"):
+                pre_admit = True
+                break
+        if placement_guard is not None and pre_admit:
+            try:
+                body = await run_in_threadpool(
+                    _forward_read_body_bounded_sync, resp, 65536)
+            except asyncio.CancelledError:
+                placement_guard.abort(sent=True)
+                _forward_close_and_release(resp, lease.worker_done)
+                raise
+            except Exception:
+                placement_guard.abort(sent=True)
+                _forward_close_and_release(resp, lease.worker_done)
+                return JSONResponse({"error": "上游响应读取失败",
+                                     "reason": "unconfirmed_failure"},
+                                    status_code=502)
+            if body is None:
+                placement_guard.abort(sent=True)
+                _forward_close_and_release(resp, None)
+                lease.worker_done()
+                return JSONResponse({"error": "上游确定性错误响应过大",
+                                     "reason": "pre_admit_error_too_large"},
+                                    status_code=502)
+            synth = json.dumps({
+                "error": "not_admitted", "executed": False,
+                "placement_id": placement_id}).encode("utf-8")
+            placement_guard.reject(int(status or 400), synth)
+            _forward_close_and_release(resp, None)
+            lease.worker_done()
+            return Response(content=body, status_code=status,
+                            headers=out_headers, media_type=ctype)
         if placement_guard is not None and int(status or 0) in (400, 429, 503):
             try:
                 body = await run_in_threadpool(
@@ -12036,20 +12302,32 @@ def api_internal_tts_voice_probe(request: Request, voice_id: str = ""):
             or any(ord(c) < 32 or ord(c) == 127 for c in vid)
             or any(ch in vid for ch in ("/", "\\", "?", "#"))):
         return {"exists": False, "voice_id": vid}
-    exists = bool(_load_voice(vid))
-    if not exists:
-        try:
-            gw = os.environ.get("TTS_GATEWAY_URL", "http://127.0.0.1:5576")
-            key = os.environ.get("TTS_GATEWAY_KEY", "")
-            rq = urllib.request.Request(
-                gw + "/api/lora?model=voxcpm2",
-                headers={"X-Api-Key": key})
-            with urllib.request.urlopen(rq, timeout=2) as r:
-                data = json.loads(r.read().decode("utf-8") or "{}")
-            exists = _forward_json_contains_id(data, vid)
-        except Exception:
-            pass
-    return {"exists": bool(exists), "voice_id": vid}
+    voice = _load_voice(vid)
+    if voice:
+        return {
+            "exists": True, "voice_id": vid,
+            "owner": str(voice.get("owner") or ""),
+            "public": bool(voice.get("public") is True
+                           or voice.get("visibility") == "public"),
+            "known": True,
+        }
+    try:
+        gw = os.environ.get("TTS_GATEWAY_URL", "http://127.0.0.1:5576")
+        key = os.environ.get("TTS_GATEWAY_KEY", "")
+        rq = urllib.request.Request(
+            gw + "/api/lora?model=voxcpm2", headers={"X-Api-Key": key})
+        with urllib.request.urlopen(rq, timeout=2) as r:
+            data = json.loads(r.read().decode("utf-8") or "{}")
+        meta = _forward_json_find_id_meta(data, vid)
+        if meta is not None:
+            return {"exists": True, "voice_id": vid,
+                    "owner": str(meta.get("owner") or ""),
+                    "public": bool(meta.get("public")),
+                    "known": bool(meta.get("known"))}
+    except Exception:
+        pass
+    return {"exists": False, "voice_id": vid, "owner": "",
+            "public": False, "known": True}
 
 
 @app.get("/api/internal/video/library")
@@ -15309,7 +15587,7 @@ def _cluster_placement_reset_state():
         shutdown = getattr(old, "shutdown", None)
         if callable(shutdown):
             try:
-                shutdown(wait=False)
+                shutdown(wait=True)
             except Exception:
                 pass
 
@@ -16062,6 +16340,9 @@ def _cluster_objects_call(fn, *, write=False):
                     pass
 
 
+_CLUSTER_OBJECT_REGISTER_GRACE_S = 600.0
+
+
 def _cluster_object_resolve_placement(placement_id, server_id):
     """placement 运行时 resolver：仅已确认 DOMAIN_OWNED 的 placement 可注册对象。
 
@@ -16070,7 +16351,8 @@ def _cluster_object_resolve_placement(placement_id, server_id):
     """
     try:
         res = _get_placement_manager().resolve_placement(
-            placement_id, server_id)
+            placement_id, server_id,
+            allow_finished_grace_s=_CLUSTER_OBJECT_REGISTER_GRACE_S)
     except placement_runtime.PlacementError as exc:
         raise HTTPException(exc.status_code, exc.detail)
     if not isinstance(res, dict):
@@ -20135,15 +20417,10 @@ async def _tts_not_admitted_handler(request, exc):
 @app.exception_handler(RequestValidationError)
 async def _tts_request_validation_handler(request, exc):
     pid = _tts_header_str(request, _TTS_PLACE_HEADER)
+    resp = await request_validation_exception_handler(request, exc)
     if pid:
-        resp = JSONResponse(
-            _tts_not_admitted_body(_TTSNotAdmitted(
-                400, pid[:256], "输入格式校验失败", retryable=False)),
-            status_code=400)
-        resp.headers["Cache-Control"] = "no-store"
-        resp.headers[_NOT_ADMITTED_RETRY_HEADER] = "0"
-        return resp
-    return await request_validation_exception_handler(request, exc)
+        resp.headers[_PRE_ADMIT_REJECT_HEADER] = "1"
+    return resp
 
 # TTS 只读观测计数（不参与任何控制/准入；短锁保护，观测只读取快照）
 _TTS_OBS_LOCK = threading.Lock()
@@ -20553,6 +20830,7 @@ def _tts_groups_obs_snapshot():
                 "group_id": cur.get("group_id"),
                 "active": int(cur.get("active") or 0),
                 "pending": int(cur.get("pending") or 0),
+                "users": int(cur.get("users") or 0),
                 "oldest": oldest,
                 "stopping": bool(cur.get("stopping") or cur.get("releasing")),
             })
@@ -20799,6 +21077,7 @@ def _node_obs_tts_models(gateway_snap=None):
                 "model": cur.get("model"), "group_id": cur.get("group_id"),
                 "active": int(cur.get("active") or 0),
                 "pending": int(cur.get("pending") or 0),
+                "users": int(cur.get("users") or 0),
                 "oldest": oldest,
                 "stopping": bool(cur.get("stopping") or cur.get("releasing")),
             })
@@ -20834,7 +21113,8 @@ def _node_obs_tts_models(gateway_snap=None):
                 continue
             matching = [e for e in group_entries
                         if e["model"] == model and e["group_id"] == gid]
-            active = sum(max(0, e["active"]) for e in matching)
+            active = max([max(0, e["active"]) for e in matching] + [
+                max(0, e.get("users") or 0) for e in matching] + [0])
             active = max(active, int(async_group_hold.get((model, gid), 0)))
             pending = sum(max(0, e["pending"]) for e in matching)
             oldest = max([e["oldest"] for e in matching] or [0.0])
@@ -20945,7 +21225,10 @@ def _node_obs_tts_models(gateway_snap=None):
                     except Exception:
                         continue
                     worker_count = w_cnt
-                    active = max(int(n_active),
+                    local_occ = max([
+                        max(int(e["active"] or 0), int(e.get("users") or 0))
+                        for e in matching] + [0])
+                    active = max(int(n_active), local_occ,
                                  int(async_group_hold.get((model, gid), 0)))
                     pending = n_queue
                     oldest_wait_s = round(float(n_old), 3)
@@ -22800,6 +23083,12 @@ def _tts_lease_put(token):
             if entry["users"] > 0:
                 _TTS_LEASE_CV.notify_all()
                 return
+            if entry.get("auto_release") and not entry.get("stopping") \
+                    and not entry.get("releasing"):
+                entry["accepting"] = False
+                entry["stopping"] = True
+                entry["releasing"] = True
+                entry["release_token"] = f"{lid}:{ep}"
             group_need_release = bool(
                 entry.get("stopping") or entry.get("releasing"))
             if group_need_release and not entry.get("active") \
@@ -23349,6 +23638,23 @@ def _tts_adopt_placement(request, model=None):
             "placement_id": pid}
 
 
+_PRE_ADMIT_REJECT_HEADER = "X-Aster-Pre-Admit-Rejected"
+
+
+def _forward_pre_admit_http_exception(exc):
+    """adopt 前确定性用户/权限/校验错误：保留原状态码与 detail，仅附加内部
+    标记头供中心识别为未接单（中心会剥离所有 x-aster-* 响应头）。"""
+    headers = {}
+    try:
+        headers.update(dict(getattr(exc, "headers", None) or {}))
+    except Exception:
+        pass
+    headers[_PRE_ADMIT_REJECT_HEADER] = "1"
+    return HTTPException(
+        int(getattr(exc, "status_code", 400) or 400),
+        getattr(exc, "detail", ""), headers=headers)
+
+
 @contextlib.contextmanager
 def _tts_pre_adopt_errors(request):
     """携带 placement 的请求在 adopt 前的输入/绑定/格式校验失败统一转
@@ -23362,15 +23668,7 @@ def _tts_pre_adopt_errors(request):
     except _TTSNotAdmitted:
         raise
     except HTTPException as exc:
-        detail = getattr(exc, "detail", "")
-        if not isinstance(detail, str):
-            try:
-                detail = json.dumps(detail, ensure_ascii=False)
-            except Exception:
-                detail = str(detail)
-        raise _TTSNotAdmitted(400, pid[:256], detail[:200],
-                              retryable=False) from exc
-
+        raise _forward_pre_admit_http_exception(exc) from exc
 
 def _tts_reject_unhandled_placement(request, reason="该 TTS 入口尚未支持 placement"):
     pid = _tts_header_str(request, _TTS_PLACE_HEADER)
@@ -24646,14 +24944,7 @@ def _img_placement_guard(request, domain):
                 or getattr(_IMG_PLACEMENT_TLS, "adopted", False)):
             # adopt 已成功（含 handoff 清除 ctx 后）：已接单后的失败，不能回 not_admitted
             raise
-        detail = getattr(exc, "detail", "")
-        if not isinstance(detail, str):
-            try:
-                detail = json.dumps(detail, ensure_ascii=False)
-            except Exception:
-                detail = str(detail)
-        raise PlacementNotAdmitted(400, pid[:256], detail[:200],
-                                   retryable=False) from exc
+        raise _forward_pre_admit_http_exception(exc) from exc
     finally:
         ctx = _img_placement_current()
         _IMG_PLACEMENT_TLS.adopted = False
@@ -25874,18 +26165,10 @@ def _asr_pre_adopt_errors(request):
         return
     try:
         yield
-    except (_TTSNotAdmitted, HTTPException) as exc:
-        if isinstance(exc, _TTSNotAdmitted):
-            raise
-        detail = getattr(exc, "detail", "")
-        if not isinstance(detail, str):
-            try:
-                detail = json.dumps(detail, ensure_ascii=False)
-            except Exception:
-                detail = str(detail)
-        raise _TTSNotAdmitted(400, pid[:256], detail[:200],
-                              retryable=False) from exc
-
+    except _TTSNotAdmitted:
+        raise
+    except HTTPException as exc:
+        raise _forward_pre_admit_http_exception(exc) from exc
 
 def _asr_reject_unhandled_placement(request,
                                     reason="该 ASR 入口尚未支持 placement"):
@@ -26602,14 +26885,15 @@ def _estimate_tts_tokens(text):
     return min(8000, max(256, int(len(text or "") * 3) + 256))
 
 
-def _resolve_batch_items(items):
+def _resolve_batch_items(items, *, viewer_owner=None, is_admin=True):
     out = []
     voice_root = os.path.realpath(TTS_VOICES_DIR) + os.sep
     for it in items:
         if it.variant == "clone" and it.voice_id:
             voice = _load_voice(it.voice_id)
-            if not voice:
-                raise HTTPException(400, f"{it.id}: voice_id 不存在")
+            if not voice or not _tts_voice_meta_visible(
+                    voice, viewer_owner, is_admin):
+                raise HTTPException(404, f"{it.id}: voice_id 不存在或无权访问")
             it.ref_audio = voice["ref_audio"]
             it.ref_text = voice.get("ref_text", "")
             it.x_vector_only_mode = bool(voice.get("x_vector_only_mode"))
@@ -26655,7 +26939,7 @@ def _pack_batch_groups(items, max_tokens, max_items):
     return batches
 
 
-def _prepare_tts_batch(req):
+def _prepare_tts_batch(req, *, viewer_owner=None, is_admin=True):
     if not req.items:
         raise HTTPException(400, "items 不能为空")
     if len(req.items) > 200:
@@ -26677,7 +26961,8 @@ def _prepare_tts_batch(req):
             raise HTTPException(400, f"{it.id}: custom 需要 speaker")
         if it.variant == "design" and not (it.instruct or "").strip():
             raise HTTPException(400, f"{it.id}: design 需要 instruct")
-    req.items = _resolve_batch_items(req.items)
+    req.items = _resolve_batch_items(
+        req.items, viewer_owner=viewer_owner, is_admin=is_admin)
     max_tokens = max(512, min(30000, int(req.max_batch_tokens)))
     max_items = max(1, min(16, int(req.max_batch_items)))
     batches = _pack_batch_groups(req.items, max_tokens, max_items)
@@ -26763,8 +27048,10 @@ def _run_tts_batch(req, prepared=None, group_ctx=None):
 def api_tts_batch(req: TTSBatchReq, request: Request):
     if not _tts_authed(req.apikey, request):
         raise HTTPException(401, "需要登录或 API Key")
+    _owner, _adm = _req_api_identity(request, req.apikey)
     with _tts_pre_adopt_errors(request):
-        prepared = _prepare_tts_batch(req)
+        prepared = _prepare_tts_batch(req, viewer_owner=_owner,
+                                      is_admin=_adm)
     group_ctx = _tts_request_group_context(request, "qwen3-tts")
     if group_ctx is not None:
         try:
@@ -27163,6 +27450,19 @@ async def api_tts_gw(path: str, request: Request):
             raise HTTPException(413, "请求体过大")
         if request.method != "GET":
             _gw_validate_body(p, body)
+            # 直接可达节点也复核本地音色可见性（与列表/音频/删除一致）
+            try:
+                _bd = json.loads(body.decode("utf-8")) if body else {}
+            except Exception:
+                _bd = {}
+            if isinstance(_bd, dict) and isinstance(_bd.get("voice_id"), str):
+                _voice = _load_voice(_bd["voice_id"])
+                if _voice is not None:
+                    _oid, _oadm = _req_api_identity(
+                        request, _bd.get("apikey")
+                        if isinstance(_bd.get("apikey"), str) else None)
+                    if not _tts_voice_meta_visible(_voice, _oid, _oadm):
+                        raise HTTPException(404, "音色不存在或无权访问")
     body_model = None
     try:
         if body:
@@ -27668,21 +27968,11 @@ def _voice_label_of(v):
             else "克隆音色 · ") + (v.get("name") or v.get("id") or "")
 
 
-def _tts_gateway_group_scope(model, fallback_group=None):
-    """返回目标网关模型对应的组形状上下文（N1）。
-    - 已 adopt 的组模型一致时直接复用；
-    - 否则取本地同模型 active 组或按本地配置构造只读组形状（带 model 头），
-      绝不把 qwen3-tts 组头发给其它模型；无配置返回 None。"""
+def _tts_config_group_meta(model):
+    """按本地配置返回模型首个不可变组形状（无 lease/无伪造）。"""
     model = str(model or "").strip()
     if not model:
         return None
-    if isinstance(fallback_group, dict) and fallback_group.get("model") == model:
-        return fallback_group
-    with _TTS_LEASE_CV:
-        for ent in _TTS_GROUPS.values():
-            if (isinstance(ent, dict) and ent.get("model") == model
-                    and ent.get("accepting", True) and not ent.get("stopping")):
-                return ent
     try:
         cfg = _cluster_local_server_cfg()
         dom_cfg = ((cfg.get("domains") or {}).get("TTS")
@@ -27710,23 +28000,152 @@ def _tts_gateway_group_scope(model, fallback_group=None):
             "TTS", model, gpus)
         if not isinstance(gid, str) or not gid or not gpus or workers <= 0:
             continue
-        return {
-            "id": "scope:" + gid, "group_id": gid, "model": model,
-            "gpus": gpus, "workers": workers, "mem_budget_mb": mem,
-            "worker_specs": [],
-        }
+        return {"group_id": gid, "model": model, "gpus": gpus,
+                "workers": workers, "mem_budget_mb": mem,
+                "placement_id": ""}
     return None
 
 
-def _tts_item_group(model, group):
-    """按 item 目标模型解析网关/本地组上下文（N1）。"""
+def _tts_acquire_leased_group(model):
+    """为混合模型请求中的非主模型取得真实租用组（C1）。
+    优先复用本机同模型同组 active 账本条目并递增 users 引用（防并发释放）；
+    否则用节点令牌向中心 /api/cluster/lease/acquire 申请真实租约并纳入
+    _TTS_GROUPS 账本、续期与自动释放核验；绝不构造无租约 scope。"""
     model = str(model or "").strip()
-    if model == "qwen3-tts":
-        if group is not None and group.get("model") != "qwen3-tts":
-            raise HTTPException(
-                503, "qwen3-tts 项目缺少 qwen3-tts placement 组上下文")
+    meta = _tts_config_group_meta(model)
+    if meta is None:
+        raise HTTPException(503, f"模型 {model} 未配置可用 TTS 组")
+    gid = meta["group_id"]
+    blocked = False
+    with _TTS_LEASE_CV:
+        existing = None
+        for ent in _TTS_GROUPS.values():
+            if not isinstance(ent, dict) or ent.get("orphan_only"):
+                continue
+            if ent.get("model") != model or ent.get("group_id") != gid:
+                continue
+            if (ent.get("accepting", True) and not ent.get("stopping")
+                    and not ent.get("releasing")):
+                existing = ent
+                break
+            blocked = True
+            break
+        if blocked:
+            raise HTTPException(503, "TTS 组正在释放")
+        if existing is not None:
+            existing["users"] = int(existing.get("users") or 0) + 1
+            token = (f"{existing.get('id')}:"
+                     f"{int(existing.get('epoch') or 0)}")
+            _tts_group_start_renewer_locked(existing)
+            _TTS_LEASE_CV.notify_all()
+            return existing, token
+    if APP_ROLE != "node":
+        raise HTTPException(503, "仅节点支持 TTS 模型组租约申请")
+    center, cred = _node_center_creds()
+    if not center or not cred:
+        raise HTTPException(503, "节点缺少中心地址或 Agent 令牌")
+    wait_s = max(1, min(int(_settings.get("queue_timeout") or 600), 600))
+    payload = {
+        "domain": "TTS", "gpus": list(meta["gpus"]),
+        "workers": int(meta["workers"]),
+        "mem_budget_mb": int(meta["mem_budget_mb"]),
+        "group_id": gid, "ttl_s": 1800, "wait_s": wait_s,
+    }
+    try:
+        d = _center_lease_post("/api/cluster/lease/acquire", payload,
+                               timeout=wait_s + 30)
+    except urllib.error.HTTPError as e:
+        if e.code == 504:
+            raise HTTPException(504, f"模型 {model} 等待 TTS 组租约超时") from e
+        raise HTTPException(503, f"模型 {model} TTS 组租约申请失败: HTTP {e.code}") from e
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(503, f"模型 {model} TTS 组租约申请失败") from e
+    if not isinstance(d, dict) or d.get("ok") is not True:
+        raise HTTPException(503, "TTS 组租约响应非法")
+    lid = d.get("lease_id")
+    ep = d.get("epoch")
+    exp = d.get("expires_at")
+    if (not isinstance(lid, str) or not lid or isinstance(ep, bool)
+            or not isinstance(ep, int) or ep < 0
+            or isinstance(exp, bool) or not isinstance(exp, (int, float))
+            or not math.isfinite(float(exp)) or float(exp) < 0):
+        raise HTTPException(502, "TTS 组租约响应形状不匹配")
+    with _TTS_LEASE_CV:
+        cur = _tts_group_lookup_locked(lid, ep)
+        if cur is not None and not cur.get("orphan_only"):
+            if (cur.get("stopping") or cur.get("releasing")
+                    or not cur.get("accepting", True)):
+                raise HTTPException(503, "TTS 组正在释放")
+            cur["users"] = int(cur.get("users") or 0) + 1
+            token = f"{lid}:{ep}"
+            _tts_group_start_renewer_locked(cur)
+            _TTS_LEASE_CV.notify_all()
+            return cur, token
+        ent_meta = dict(meta)
+        ent_meta["placement_id"] = ""
+        entry = _tts_group_new_entry_locked(
+            lid, ep, float(exp), ent_meta, [], users=1,
+            accepting=True, stopping=False, releasing=False)
+        entry["auto_release"] = True
+        entry["gateway_group"] = True
+        _tts_group_start_renewer_locked(entry)
+        _TTS_LEASE_CV.notify_all()
+    return entry, f"{lid}:{ep}"
+
+
+def _tts_acquire_extra_groups(primary_group, models):
+    """为一次请求/任务中非主模型预取真实租用组，返回 (map, tokens)。"""
+    if not isinstance(primary_group, dict):
+        return {}, []
+    primary_model = str(primary_group.get("model") or "")
+    out = {}
+    tokens = []
+    try:
+        for raw in models:
+            model = str(raw or "").strip()
+            if not model or model == primary_model or model in out:
+                continue
+            entry, tok = _tts_acquire_leased_group(model)
+            out[model] = entry
+            if tok:
+                tokens.append(tok)
+        return out, tokens
+    except BaseException:
+        for tok in tokens:
+            try:
+                _tts_lease_put(tok)
+            except Exception:
+                pass
+        raise
+
+
+def _tts_release_tokens(tokens):
+    for tok in list(tokens or []):
+        if tok:
+            try:
+                _tts_lease_put(tok)
+            except Exception:
+                logger.warning("TTS 组引用释放失败", exc_info=True)
+
+
+def _tts_item_group(model, group, group_map=None):
+    """按 item 目标模型解析真实组上下文（C1）。
+    只能使用当前请求/任务已持有引用的真实 _TTS_GROUPS 条目；legacy 无
+    placement（group=None）保持旧直连行为，不构造任何无租约 scope。"""
+    model = str(model or "").strip()
+    if isinstance(group_map, dict) and model in group_map:
+        return group_map[model]
+    if group is not None and group.get("model") == model:
+        if not group.get("id") or not group.get("group_id"):
+            raise HTTPException(503, f"模型 {model} 组账本条目无效")
         return group
-    return _tts_gateway_group_scope(model, fallback_group=group)
+    if group is None:
+        return None
+    if model == "qwen3-tts":
+        raise HTTPException(503, "qwen3-tts 项目缺少 qwen3-tts placement 组上下文")
+    raise HTTPException(503, f"模型 {model} 缺少已租用 placement 组")
 
 
 def _tts_group_forward_headers(entry):
@@ -27841,7 +28260,8 @@ def _tts_group_ports(group):
     return [int(w["port"]) for w in (group.get("worker_specs") or [])] or None
 
 
-def _tts_design_item(model, text, language, description, group=None):
+def _tts_design_item(model, text, language, description, group=None,
+                     group_map=None):
     """声音设计：qwen3-tts 走本地服务，其余走网关 instruct。"""
     label = "声音设计"
     if model == "qwen3-tts":
@@ -27862,7 +28282,7 @@ def _tts_design_item(model, text, language, description, group=None):
         return body, "design", "", label
     data = json.dumps({"model": model, "text": text, "language": language,
                        "instruct": description}).encode()
-    g = _tts_item_group(model, group)
+    g = _tts_item_group(model, group, group_map)
     if g is not None:
         code, resp = _gw_post("/api/speak", data, "application/json",
                               timeout=1800, group=g)
@@ -27876,7 +28296,7 @@ def _tts_design_item(model, text, language, description, group=None):
 
 
 def _tts_clone_item(model, text, language, ref_bytes, ref_text, x_vector_only,
-                    group=None):
+                    group=None, group_map=None):
     """声音克隆：qwen3-tts 走本地服务；其余模型注册到网关音色库后按 voice_id 合成。"""
     label = "声音克隆"
     if model == "qwen3-tts":
@@ -27899,7 +28319,7 @@ def _tts_clone_item(model, text, language, ref_bytes, ref_text, x_vector_only,
         return resp, "clone", "", label
     import hashlib as _hl
     key = "upload:" + _hl.sha256(ref_bytes).hexdigest()[:16]
-    g = _tts_item_group(model, group)
+    g = _tts_item_group(model, group, group_map)
     if g is not None:
         gid = _gw_register_wav_group(model, key, label, ref_bytes, ref_text or "",
                                      g)
@@ -27921,23 +28341,30 @@ def _tts_clone_item(model, text, language, ref_bytes, ref_text, x_vector_only,
 
 def _tts_job_item(kind, job, it):
     group = job.get("group_entry")
+    gmap = job.get("extra_groups")
     if kind == "design":
         return _tts_design_item(it["model"], job["text"], job["language"],
-                                job["description"], group=group)
+                                job["description"], group=group,
+                                group_map=gmap)
     if kind == "clone":
         return _tts_clone_item(it["model"], job["text"], job["language"],
                                job["ref_bytes"], job.get("ref_text", ""),
-                               job.get("xv", False), group=group)
+                               job.get("xv", False), group=group,
+                               group_map=gmap)
     req = TTSSynthItem(model=it["model"], kind=it["kind"],
                        voice_id=it.get("voice_id"), speaker=it.get("speaker"),
                        name=it.get("voice"))
-    return _tts_synth_item(req, job["text"], job["language"], group=group)
+    return _tts_synth_item(
+        req, job["text"], job["language"], group=group, group_map=gmap,
+        viewer_owner=job.get("record_owner"),
+        is_admin=bool(job.get("record_is_admin")))
 
 
-def _tts_synth_item(it, text, language, group=None):
+def _tts_synth_item(it, text, language, group=None, group_map=None,
+                    viewer_owner=None, is_admin=True):
     """按一条 {model,kind,voice_id,speaker} 合成，返回 (wav, variant, speaker, label)。"""
     if it.model == "qwen3-tts":
-        group = _tts_item_group(it.model, group)
+        group = _tts_item_group(it.model, group, group_map)
     ports = _tts_group_ports(group)
     if it.model == "qwen3-tts":
         if it.kind == "preset":
@@ -27960,8 +28387,9 @@ def _tts_synth_item(it, text, language, group=None):
                 raise HTTPException(code if code >= 400 else 503, _tts_detail(body))
             return body, "custom", speaker, "自定义音色 · " + speaker
         voice = _load_voice(it.voice_id or "")
-        if not voice:
-            raise HTTPException(400, f"音色不存在: {it.voice_id}")
+        if not voice or not _tts_voice_meta_visible(
+                voice, viewer_owner, is_admin):
+            raise HTTPException(404, f"音色不存在或无权访问: {it.voice_id}")
         with open(voice["ref_audio"], "rb") as f:
             ref = f.read()
         ref_text = voice.get("ref_text") or ""
@@ -27985,11 +28413,12 @@ def _tts_synth_item(it, text, language, group=None):
 
     if it.model in _GATEWAY_VOICE_MODELS:
         voice = _load_voice(it.voice_id or "")
-        if not voice:
-            raise HTTPException(400, f"音色不存在: {it.voice_id}")
+        if not voice or not _tts_voice_meta_visible(
+                voice, viewer_owner, is_admin):
+            raise HTTPException(404, f"音色不存在或无权访问: {it.voice_id}")
         with open(voice["ref_audio"], "rb") as f:
             ref = f.read()
-        g = _tts_item_group(it.model, group)
+        g = _tts_item_group(it.model, group, group_map)
         if g is not None:
             gid = _gw_register_voice_group(it.model, voice, ref, g)
         else:
@@ -28091,7 +28520,12 @@ def api_tts_synth_group(req: TTSSynthReq, request: Request):
     group_ctx = _tts_request_group_context(request, None)
     entry = group_ctx["entry"] if group_ctx is not None else None
     owner_id, _adm = _req_api_identity(request, req.apikey)
+    extra_groups = {}
+    extra_tokens = []
     try:
+        if entry is not None:
+            extra_groups, extra_tokens = _tts_acquire_extra_groups(
+                entry, [it.model for it in items])
         grp = uuid.uuid4().hex[:6]
         out = []
         for it in items:
@@ -28100,10 +28534,13 @@ def api_tts_synth_group(req: TTSSynthReq, request: Request):
             try:
                 if entry is not None:
                     wav, variant, speaker, label = _tts_synth_item(
-                        it, text, req.language, group=entry)
+                        it, text, req.language, group=entry,
+                        group_map=extra_groups, viewer_owner=owner_id,
+                        is_admin=_adm)
                 else:
                     wav, variant, speaker, label = _tts_synth_item(
-                        it, text, req.language)
+                        it, text, req.language, viewer_owner=owner_id,
+                        is_admin=_adm)
                 elapsed = time.time() - t0
                 jid, name = _tts_save_result(
                     variant, text, req.language, speaker, "", wav, elapsed,
@@ -28120,6 +28557,7 @@ def api_tts_synth_group(req: TTSSynthReq, request: Request):
                 out.append({"model": it.model, "voice": label, "error": str(e)[:200]})
         return {"grp": grp, "items": out}
     finally:
+        _tts_release_tokens(extra_tokens)
         if group_ctx is not None:
             _tts_lease_put(group_ctx["token"])
 
@@ -28193,12 +28631,9 @@ def _tts_synth_worker(job_id):
         if not job:
             # job 可能已被 prune：仍必须释放独立登记中的组引用（I-R2-5）
             with _tts_synth_jobs_lock:
-                gtok = _tts_job_group_tokens.pop(job_id, "")
-            if gtok:
-                try:
-                    _tts_lease_put(gtok)
-                except Exception:
-                    logger.warning("TTS 异步任务组引用释放失败", exc_info=True)
+                reg = _tts_job_group_tokens.pop(job_id, "")
+            toks = reg if isinstance(reg, (list, tuple)) else ([reg] if reg else [])
+            _tts_release_tokens(toks)
             return
         try:
             kind = job.get("kind", "compare")
@@ -28235,16 +28670,19 @@ def _tts_synth_worker(job_id):
                 job["status"] = "done"
             # R1：异步任务持有 placement 组引用到任务结束才释放
             gtok = job.pop("group_token", "") or ""
+            extra_toks = job.pop("extra_tokens", None) or []
             job.pop("group_entry", None)
             job.pop("group_ctx", None)
+            job.pop("extra_groups", None)
             with _tts_synth_jobs_lock:
                 reg = _tts_job_group_tokens.pop(job_id, "")
-            gtok = gtok or reg
-            if gtok:
-                try:
-                    _tts_lease_put(gtok)
-                except Exception:
-                    logger.warning("TTS 异步任务组引用释放失败", exc_info=True)
+            toks = []
+            for t in [gtok, *list(extra_toks)] + (
+                    list(reg) if isinstance(reg, (list, tuple))
+                    else ([reg] if reg else [])):
+                if t and t not in toks:
+                    toks.append(t)
+            _tts_release_tokens(toks)
 
 
 def _tts_job_submit(job, owner):
@@ -28260,8 +28698,14 @@ def _tts_job_submit(job, owner):
             raise HTTPException(429, "语音合成任务已满，请稍后再试")
         job.setdefault("created_mono", time.monotonic())
         _tts_synth_jobs[job["id"]] = job
+        toks = []
         if job.get("group_token"):
-            _tts_job_group_tokens[job["id"]] = job["group_token"]
+            toks.append(job["group_token"])
+        for t in (job.get("extra_tokens") or []):
+            if t and t not in toks:
+                toks.append(t)
+        if toks:
+            _tts_job_group_tokens[job["id"]] = toks
     try:
         threading.Thread(target=_tts_synth_worker,
                          args=(job["id"],), daemon=True).start()
@@ -28298,6 +28742,7 @@ def api_tts_synth_job(req: TTSSynthReq, request: Request):
     group_ctx = _tts_request_group_context(request, None)
     owner_id, _adm = _req_api_identity(request, req.apikey)
     handed = False
+    extra_tokens = []
     try:
         grp = uuid.uuid4().hex[:6]
         job_id = uuid.uuid4().hex[:12]
@@ -28317,11 +28762,16 @@ def api_tts_synth_job(req: TTSSynthReq, request: Request):
         job = {"id": job_id, "status": "queued", "created": time.time(),
                "owner": owner, "kind": "compare",
                "grp": grp, "text": text, "language": req.language,
-               "items": out, "record_owner": owner_id}
+               "items": out, "record_owner": owner_id,
+               "record_is_admin": _adm}
         if group_ctx is not None:
+            extra_groups, extra_tokens = _tts_acquire_extra_groups(
+                group_ctx["entry"], [it.model for it in items])
             job["group_ctx"] = group_ctx
             job["group_entry"] = group_ctx["entry"]
             job["group_token"] = group_ctx["token"]
+            job["extra_groups"] = extra_groups
+            job["extra_tokens"] = list(extra_tokens)
         res = _tts_job_submit(job, owner)
         handed = True
         # 仅在提交成功（已入队/线程启动）后注册 job 对象，避免失败悬空对象
@@ -28335,6 +28785,8 @@ def api_tts_synth_job(req: TTSSynthReq, request: Request):
                 logger.warning("TTS 任务对象注册失败", exc_info=True)
         return res
     finally:
+        if not handed:
+            _tts_release_tokens(extra_tokens)
         if group_ctx is not None and not handed:
             _tts_lease_put(group_ctx["token"])
 
@@ -28377,6 +28829,7 @@ def api_tts_design_job(req: TTSDesignJobReq, request: Request):
     group_ctx = _tts_request_group_context(request, None)
     owner_id, _adm = _req_api_identity(request, req.apikey)
     handed = False
+    extra_tokens = []
     try:
         out = [{"model": m, "model_label": TTS_MODEL_LABELS.get(m, m),
                 "kind": "design", "voice_id": None, "speaker": None,
@@ -28388,11 +28841,16 @@ def api_tts_design_job(req: TTSDesignJobReq, request: Request):
                "owner": owner, "kind": "design",
                "grp": uuid.uuid4().hex[:6], "text": text,
                "language": req.language, "description": description,
-               "items": out, "record_owner": owner_id}
+               "items": out, "record_owner": owner_id,
+               "record_is_admin": _adm}
         if group_ctx is not None:
+            extra_groups, extra_tokens = _tts_acquire_extra_groups(
+                group_ctx["entry"], models)
             job["group_ctx"] = group_ctx
             job["group_entry"] = group_ctx["entry"]
             job["group_token"] = group_ctx["token"]
+            job["extra_groups"] = extra_groups
+            job["extra_tokens"] = list(extra_tokens)
         res = _tts_job_submit(job, owner)
         handed = True
         if group_ctx is not None:
@@ -28405,6 +28863,8 @@ def api_tts_design_job(req: TTSDesignJobReq, request: Request):
                 logger.warning("TTS 任务对象注册失败", exc_info=True)
         return res
     finally:
+        if not handed:
+            _tts_release_tokens(extra_tokens)
         if group_ctx is not None and not handed:
             _tts_lease_put(group_ctx["token"])
 
@@ -28471,6 +28931,7 @@ async def api_tts_clone_job(request: Request, text: str = Form(""),
         _tts_request_group_context, request, None)
     owner_id, _adm = _req_api_identity(request, apikey)
     handed = False
+    extra_tokens = []
     try:
         job_id = uuid.uuid4().hex[:12]
         out = [{"model": m, "model_label": TTS_MODEL_LABELS.get(m, m),
@@ -28483,11 +28944,15 @@ async def api_tts_clone_job(request: Request, text: str = Form(""),
                "grp": uuid.uuid4().hex[:6], "text": text,
                "language": language, "ref_bytes": ref_bytes,
                "ref_text": ref_text or "", "xv": xv, "items": out,
-               "record_owner": owner_id}
+               "record_owner": owner_id, "record_is_admin": _adm}
         if group_ctx is not None:
+            extra_groups, extra_tokens = await run_in_threadpool(
+                _tts_acquire_extra_groups, group_ctx["entry"], mlist)
             job["group_ctx"] = group_ctx
             job["group_entry"] = group_ctx["entry"]
             job["group_token"] = group_ctx["token"]
+            job["extra_groups"] = extra_groups
+            job["extra_tokens"] = list(extra_tokens)
         res = _tts_job_submit(job, owner)
         handed = True
         if group_ctx is not None:
@@ -28500,6 +28965,8 @@ async def api_tts_clone_job(request: Request, text: str = Form(""),
                 logger.warning("TTS 任务对象注册失败", exc_info=True)
         return res
     finally:
+        if not handed:
+            _tts_release_tokens(extra_tokens)
         if group_ctx is not None and not handed:
             _tts_lease_put(group_ctx["token"])
 
@@ -28519,7 +28986,9 @@ def api_tts_synth_job_get(job_id: str, request: Request,
         if job:
             pub = {k: v for k, v in job.items()
                    if k not in ("ref_bytes", "group_ctx", "group_entry",
-                                "group_token", "record_owner")}
+                                "group_token", "record_owner",
+                                "record_is_admin", "extra_groups",
+                                "extra_tokens")}
             view = json.loads(json.dumps(pub, ensure_ascii=False))
         else:
             view = None

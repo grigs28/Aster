@@ -1968,7 +1968,8 @@ class _RuntimeAppTestCase(unittest.TestCase):
             os.environ.pop(key, None)
 
         self._tmpdir = tempfile.TemporaryDirectory(
-            prefix="imagehub-placement-runtime-case-")
+            prefix="imagehub-placement-runtime-case-",
+            ignore_cleanup_errors=True)
         imagehub.DB_PATH = os.path.join(self._tmpdir.name, "imagehub.db")
         imagehub._schema_ready = False
         imagehub._cluster_leases.clear()
@@ -2545,10 +2546,10 @@ class _RuntimeAppHttpTests(_RuntimeAppTestCase):
         mgr = imagehub._get_placement_manager()
         orig_resolve = mgr.resolve_placement
 
-        def spy_resolve(pid, server_id=None):
+        def spy_resolve(pid, server_id=None, **kwargs):
             observed["cluster_owned"] = imagehub._cluster_cv._is_owned()
             observed["manager_owned"] = mgr._lock._is_owned()
-            return orig_resolve(pid, server_id)
+            return orig_resolve(pid, server_id, **kwargs)
 
         with mock.patch.object(mgr, "resolve_placement",
                                side_effect=spy_resolve):

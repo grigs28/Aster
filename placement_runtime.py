@@ -725,8 +725,11 @@ class PlacementManager:
             return self._public_placement(p) if p else None
 
     # ---- 公共查询/解析 ----
-    def resolve_placement(self, placement_id: Any, server_id: Any = None):
-        """对象注册 resolver：只接受已确认 DOMAIN_OWNED 且租约有效的 placement。"""
+    def resolve_placement(self, placement_id: Any, server_id: Any = None, *,
+                          allow_finished_grace_s: float = 0):
+        """对象注册 resolver：接受已确认 DOMAIN_OWNED 且租约有效的 placement；
+        allow_finished_grace_s>0 时额外允许已 adopt 且刚结束（FINISHED）在宽限期
+        内的 placement（异步结果在响应结束后注册，§12.5 宽限后过期）。"""
         if (not isinstance(placement_id, str)
                 or not PLACEMENT_ID_RE.fullmatch(placement_id)):
             return None
@@ -740,8 +743,25 @@ class PlacementManager:
                 p = self._placements.get(placement_id)
                 if not p:
                     return None
-                # 协调者裁定：对象注册只允许已确认 DOMAIN_OWNED，不能先于 adopt
-                if p["state"] != STATE_DOMAIN_OWNED:
+                # 协调者裁定：对象注册只允许已确认 DOMAIN_OWNED，不能先于 adopt；
+                # 异步任务在响应结束 FINISHED 后可在有限宽限期内由同节点注册结果
+                grace = float(allow_finished_grace_s or 0.0)
+                if p["state"] == STATE_DOMAIN_OWNED:
+                    pass
+                elif (grace > 0 and p["state"] == STATE_CENTER_FINISHED
+                      and p.get("adopted") is True
+                      and server_id is not None
+                      and p.get("server_id") == server_id):
+                    fin = p.get("finished_at")
+                    if fin is None:
+                        fin = p.get("closed_at")
+                    try:
+                        fin_v = float(fin)
+                    except (TypeError, ValueError):
+                        return None
+                    if fin_v <= 0 or now > fin_v + grace:
+                        return None
+                else:
                     return None
                 if not _valid_owner(p.get("owner")):
                     return None
@@ -774,7 +794,18 @@ class PlacementManager:
                 exc = err
         if claims:
             self._perform_release_claims(claims)
-        self._flush_tombstones(sync=True)
+        held = False
+        try:
+            held = bool(self._lock._is_owned())
+        except Exception:
+            held = False
+        if held:
+            # 调用方（对象注册 guard）仍持 manager._lock：此处同步 flush 会与
+            # 后台 flush 线程形成 lock 反转；由后续正常 flush/sweep 路径持久化，
+            # 不另起异步任务（避免延迟写入切换后的 DB）。
+            pass
+        else:
+            self._flush_tombstones(sync=True)
         if exc is not None:
             raise exc
         return result
