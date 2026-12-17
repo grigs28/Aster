@@ -7,10 +7,14 @@
 - 超时、取消、异常 finally 清理；可重放 ASGI receive 与文件型请求体；
 - 本地 call_next 可重放；响应流式（不新增完整 r.read()）；
 - 等待/接收期间不生成 nonce，实际发送前才签名，多次发送重新签名；
-- 预鉴权在占用暂存资源之前完成。
+- 预鉴权在占用暂存资源之前完成；
+- Task 5b：客户端 x-aster-* 受信头剥离、未鉴权暂存独立磁盘计量（全局/每域
+  50%、每来源 IP 256MiB、校验成功后转已鉴权）、落盘 apikey 提取的线性扫描
+  行为基准与总时限、32MiB 大 base64 JSON 的端到端性能回归。
 """
 import asyncio
 import base64
+import contextlib
 import hashlib
 import hmac
 import json
@@ -57,8 +61,12 @@ def _session_cookie(user):
 
 
 def _make_request(path, method="POST", chunks=(), headers=None, session=None,
-                  query_string=b"", client=None):
-    """构造真实 Starlette Request；receive 每次返回一个分块并记录调用次数。"""
+                  query_string=b"", client=None, raw_headers=None):
+    """构造真实 Starlette Request；receive 每次返回一个分块并记录调用次数。
+
+    ``raw_headers`` 给出 [(原始名字节, 值字节)] 时按原样放入 scope（保留头名
+    大小写，模拟 ASGI 服务器透传）；否则沿用 ``headers`` 的小写化逻辑。
+    """
     state = {"calls": 0}
     chunk_list = list(chunks)
 
@@ -76,18 +84,306 @@ def _make_request(path, method="POST", chunks=(), headers=None, session=None,
         }
 
     raw_path = path.encode("utf-8")
+    if raw_headers is None:
+        raw_headers = [(k.lower().encode("latin-1"),
+                        str(v).encode("latin-1"))
+                       for k, v in (headers or {}).items()]
     scope = {
         "type": "http", "asgi": {"version": "3.0"},
         "http_version": "1.1", "method": method,
         "scheme": "http", "path": path, "raw_path": raw_path,
         "query_string": query_string,
-        "headers": [(k.lower().encode("latin-1"), str(v).encode("latin-1"))
-                    for k, v in (headers or {}).items()],
+        "headers": list(raw_headers),
         "client": client or ("127.0.0.1", 12345),
         "server": ("127.0.0.1", 5569),
         "session": session if session is not None else {},
     }
     return Request(scope, receive), state
+
+
+def _make_slow_request(path, ip, started, release, first_chunk,
+                       rest=b"", method="POST", headers=None, session=None,
+                       after_release=None):
+    """构造真实 Request：先产出 ``first_chunk`` 落盘/暂存，再阻塞到 release。
+
+    ``after_release`` 可选：release 后先产出它，再产出 ``rest``。
+    """
+    async def receive():
+        await asyncio.Event().wait()
+        return {"type": "http.disconnect"}
+
+    scope = {
+        "type": "http", "asgi": {"version": "3.0"},
+        "http_version": "1.1", "method": method,
+        "scheme": "http", "path": path, "raw_path": path.encode(),
+        "query_string": b"",
+        "headers": [(k.lower().encode("latin-1"),
+                     str(v).encode("latin-1"))
+                    for k, v in (headers or {}).items()],
+        "client": (ip, 50000),
+        "server": ("127.0.0.1", 5569),
+        "session": session if session is not None else {},
+    }
+
+    class _SlowRequest(Request):
+        async def stream(self):
+            if first_chunk:
+                yield first_chunk
+            started.set()
+            await release.wait()
+            if after_release is not None:
+                yield after_release
+            if rest:
+                yield rest
+
+    return _SlowRequest(scope, receive)
+
+
+def _no_call_next(request):
+    return (_ for _ in ()).throw(AssertionError("call_next should not run"))
+
+
+# R4 性能回归上界：32MiB 大 base64 JSON + 合法 body apikey 经中心暂存、
+# 提取并转发的端到端耗时。重构前（0fc66c1）实测约 2.0–2.4s（Xeon
+# E5-2667 v4 / tmpfs），重构后实测约 0.05s；上界取重构后的约 20 倍以容忍
+# 机器负载抖动，且远低于重构前。
+_EXTRACT_32MIB_UPPER_S = 1.0
+
+
+# ---- 落盘后流式 apikey 扫描器的行为基准语料（body 必须 >1MiB 才走流式路径） ----
+_SCANNER_B64 = (b"iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAQAAAAAYl6AAAA"
+                b"NUlEQVR42u3BMQEAAADCoPVPbQwf6AAAAAAAAAAAAAAAA")
+_SCANNER_PAD_LEN = 1200 * 1024
+_SCANNER_ESCAPES = (b'\\"', b"\\\\", b"\\n", b"\\u0041", b"\\/", b"\\t",
+                    b"\\u00e9")
+
+
+def _scan_pad(n=_SCANNER_PAD_LEN, esc_every=0):
+    """确定性 base64 风格填充；esc_every>0 时每隔 esc_every 字节插入转义序列。"""
+    out = bytearray()
+    k = 0
+    while len(out) < n:
+        if esc_every and out and len(out) % esc_every == 0:
+            out += _SCANNER_ESCAPES[k % len(_SCANNER_ESCAPES)]
+            k += 1
+        take = min(len(_SCANNER_B64), n - len(out))
+        out += _SCANNER_B64[:take]
+    return bytes(out)
+
+
+def _scanner_corpus():
+    """返回 [(名称, body, 是否合法 JSON)]，覆盖重复键、转义、嵌套、畸形 JSON
+    与转义序列相对 64KiB 分块边界的相位。合法用例由 Python 对象经 json.dumps
+    生成（PAD 占位符原样替换为大写填充），源码级转义序列只经 ``U`` 拼接，
+    避免手写转义出错；标注合法的用例由测试用 json.loads 自检。body 均
+    >1MiB（empty_body 除外）以走流式扫描路径。"""
+    P = _scan_pad()
+    E = _scan_pad(esc_every=97)
+    E2 = _scan_pad(esc_every=1013)
+    dense = _scan_pad(64 * 1024 * 17 + 7, esc_every=89)
+    U = b"\\"            # JSON 源码里的单个反斜杠
+    PAD = "__SCANNER_PAD__"
+
+    def doc(obj, ascii_only=True):
+        text = json.dumps(obj, ensure_ascii=ascii_only,
+                          separators=(",", ":"))
+        return text.encode("utf-8").replace(PAD.encode("ascii"), P)
+
+    def big(**kv):
+        obj = {"image": PAD}
+        obj.update(kv)
+        return doc(obj)
+
+    big_open = b'{"image":"' + P + b'"'
+    cases = [
+        # ---- 合法 JSON ----
+        ("key_after_big", big(model="qwen", apikey="k-end"), True),
+        ("key_before_big", doc({"apikey": "k-first", "image": PAD}), True),
+        ("dup_key_last_wins",
+         b'{"apikey":"a","image":"' + P + b'","apikey":"b"}', True),
+        ("dup_key_last_null",
+         b'{"apikey":"a","image":"' + P + b'","apikey":null}', True),
+        ("dup_key_last_number",
+         b'{"apikey":"a","image":"' + P + b'","apikey":123}', True),
+        ("dup_key_last_object",
+         b'{"apikey":"a","image":"' + P + b'","apikey":{"k":"v"}}', True),
+        ("dup_key_last_array",
+         b'{"apikey":"a","image":"' + P + b'","apikey":["v"]}', True),
+        ("dup_key_last_true",
+         b'{"apikey":"a","image":"' + P + b'","apikey":true}', True),
+        ("dup_key_last_empty",
+         b'{"apikey":"a","image":"' + P + b'","apikey":""}', True),
+        ("dup_after_overlong_value",
+         b'{"apikey":"' + b"x" * 4200 + b'","image":"' + P + b'","apikey":"k"}',
+         True),
+        ("nested_key_ignored",
+         big(meta={"apikey": "inner", "x": [1, {"apikey": "deep"}],
+                   "y": '}","[{'}, apikey="top"), True),
+        ("nested_only_no_top",
+         big(a={"apikey": "deep"}, b=[[{"c": 1}]]), True),
+        ("escaped_key_name",
+         big_open + b',"' + U + b'u0061pikey":"escaped-key"}', True),
+        ("key_with_escaped_quote",
+         big(**{"api\"key": "x", "apikey": "k"}), True),
+        ("key_with_backslash",
+         big(**{"api\\key": "x", "apikey": "k"}), True),
+        ("value_escapes",
+         doc({"image": PAD, "apikey": 'escA"q\\b\n\t/é'}, ascii_only=False),
+         True),
+        ("value_unicode_escape", big(apikey="😀"), True),
+        ("value_literal_backslash_u_text", big(apikey="\\u0041"), True),
+        ("value_with_unicode_escape_brackets",
+         big_open + b',"tags":["x","' + U + b'u007d","' + U + b'u005d'
+         + b'{"],"apikey":"after-uesc"}', True),
+        ("value_utf8_raw",
+         doc({"image": PAD, "apikey": "密钥-ключ"}, ascii_only=False), True),
+        ("utf8_key_before_apikey",
+         doc({"image": PAD, "图片": "测试", "apikey": "k-utf8"},
+             ascii_only=False), True),
+        ("value_over_4096", big(apikey="x" * 4200), True),
+        ("key_over_256",
+         doc({"image": PAD, "k" * 300: "x", "apikey": "k"}), True),
+        ("whitespace",
+         b'  \n\t {\r\n"image" \t:"' + P + b'" ,\n"apikey" : "spaced" }\n ',
+         True),
+        ("ws_only_after_object", big(apikey="k") + b"   \n", True),
+        ("many_small_pairs_before_apikey",
+         b'{"image":"' + P + b'",'
+         + b",".join(b'"k%d":%d' % (i, i) for i in range(2000))
+         + b',"apikey":"after-many"}', True),
+        ("value_array_with_escapes",
+         big(tags=['a"b', '}]{', {"x": '["'}, "\\", ["]", "["], [], {},
+                     1, True, None, -1.5e3], apikey="after-array"), True),
+        ("value_object_with_strings",
+         big(o={"s": '}",', "t": ["]"], "u": '{[\\"'}, apikey="after-object"),
+         True),
+        ("value_scalars",
+         big(a=-1.5e10, b=False, c=None, d=0, e="}", apikey="after-scalars"),
+         True),
+        ("big_string_with_escapes_97",
+         b'{"image":"' + E + b'","apikey":"esc97"}', True),
+        ("big_string_with_escapes_1013",
+         b'{"image":"' + E2 + b'","apikey":"esc1013"}', True),
+        ("apikey_inside_escape_of_big_value",
+         doc({"image": PAD + U.decode() + '"apikey' + U.decode() + '":'
+              + U.decode() + '"fake' + U.decode() + '",',
+              "apikey": "real"}), True),
+        ("apikey_substring_keys",
+         big(**{"xapikey": "a", "apikey2": "b", "APIKEY": "c",
+                "apikey ": "d", "apikey": "real"}), True),
+        ("empty_object", b'{"image":"' + P + b'"}', True),
+        # ---- 畸形 JSON（既有语义：一律返回空串）或流式宽松语义 ----
+        ("value_bad_unicode_escape",
+         big_open + b',"apikey":"bad' + U + b'u00ZZ"}', False),
+        ("value_unicode_escape_cut",
+         big_open + b',"apikey":"k' + U + b'u12"}', False),
+        ("value_backslash_cut", big_open + b',"apikey":"k' + U, False),
+        ("truncated_after_value", big_open + b',"apikey":"k"', False),
+        ("truncated_after_colon", big_open + b',"apikey":', False),
+        ("truncated_in_value", big_open + b',"apikey":"unterminated', False),
+        ("truncated_in_big_string", b'{"image":"' + P, False),
+        ("truncated_in_escape", b'{"image":"' + P + U, False),
+        ("truncated_in_nested_value", big_open + b',"o":{"s":"}","t":["',
+         False),
+        ("trailing_garbage_after_object",
+         big_open + b',"apikey":"k"}extra', False),
+        ("array_root", b'[{"image":"' + P + b'","apikey":"in-array"}]', False),
+        ("string_root", b'"' + P + b'"', False),
+        ("number_root", b"12" + P, False),
+        ("bom_prefix", b"\xef\xbb\xbf" + big(apikey="k"), False),
+        ("empty_body", b"", False),
+        ("bare_key", big_open + b",apikey:\"bare\"}", False),
+        ("missing_colon", big_open + b' "apikey":"nocolon"}', False),
+        ("double_comma", big_open + b",,\"apikey\":\"k\"}", False),
+        ("value_object_unbalanced", big_open + b',"o":{"s":"}","t":["}"],"apikey":"k"}', False),
+        ("value_object_unclosed", big_open + b',"o":{"s":"}","apikey":"k"}', False),
+        ("value_number_unterminated",
+         big_open + b',"n":12' + b"3" * 70000, False),
+        ("value_literal_spaces",
+         big_open + b',"a":true false,"apikey":"k"}', False),
+    ]
+    # 转义序列相对 64KiB 分块边界的相位覆盖（前缀长度逐字节变化）
+    for shift in range(0, 13):
+        cases.append((
+            "escape_phase_%02d" % shift,
+            b'{"p":"' + b" " * shift + b'","image":"' + dense
+            + b'","apikey":"phase-%d"}' % shift, True))
+    return cases
+
+
+# 流式扫描器行为基准：期望值由重构前实现（基线 0fc66c1）对上述语料实跑得出；
+# R3 重写只允许改变扫描代价，不得改变任何一条结果。控制字符/反斜杠以 chr() 书写。
+_SCANNER_BASELINE = {
+    "apikey_inside_escape_of_big_value": 'real',
+    "apikey_substring_keys": 'real',
+    "array_root": '',
+    "bare_key": '',
+    "big_string_with_escapes_1013": 'esc1013',
+    "big_string_with_escapes_97": 'esc97',
+    "bom_prefix": '',
+    "double_comma": 'k',
+    "dup_after_overlong_value": 'k',
+    "dup_key_last_array": '',
+    "dup_key_last_empty": '',
+    "dup_key_last_null": '',
+    "dup_key_last_number": '',
+    "dup_key_last_object": '',
+    "dup_key_last_true": '',
+    "dup_key_last_wins": 'b',
+    "empty_body": '',
+    "empty_object": '',
+    "escape_phase_00": 'phase-0',
+    "escape_phase_01": 'phase-1',
+    "escape_phase_02": 'phase-2',
+    "escape_phase_03": 'phase-3',
+    "escape_phase_04": 'phase-4',
+    "escape_phase_05": 'phase-5',
+    "escape_phase_06": 'phase-6',
+    "escape_phase_07": 'phase-7',
+    "escape_phase_08": 'phase-8',
+    "escape_phase_09": 'phase-9',
+    "escape_phase_10": 'phase-10',
+    "escape_phase_11": 'phase-11',
+    "escape_phase_12": 'phase-12',
+    "escaped_key_name": 'escaped-key',
+    "key_after_big": 'k-end',
+    "key_before_big": 'k-first',
+    "key_over_256": '',
+    "key_with_backslash": 'k',
+    "key_with_escaped_quote": 'k',
+    "many_small_pairs_before_apikey": 'after-many',
+    "missing_colon": '',
+    "nested_key_ignored": 'top',
+    "nested_only_no_top": '',
+    "number_root": '',
+    "string_root": '',
+    "trailing_garbage_after_object": 'k',
+    "truncated_after_colon": '',
+    "truncated_after_value": '',
+    "truncated_in_big_string": '',
+    "truncated_in_escape": '',
+    "truncated_in_nested_value": '',
+    "truncated_in_value": '',
+    "utf8_key_before_apikey": 'k-utf8',
+    "value_array_with_escapes": 'after-array',
+    "value_backslash_cut": '',
+    "value_bad_unicode_escape": '',
+    "value_escapes": 'escA"q' + chr(92) + 'b' + chr(10) + chr(9) + '/é',
+    "value_literal_backslash_u_text": chr(92) + 'u0041',
+    "value_literal_spaces": '',
+    "value_number_unterminated": '',
+    "value_object_unbalanced": '',
+    "value_object_unclosed": '',
+    "value_object_with_strings": 'after-object',
+    "value_over_4096": '',
+    "value_scalars": 'after-scalars',
+    "value_unicode_escape": '😀',
+    "value_unicode_escape_cut": '',
+    "value_utf8_raw": '密钥-ключ',
+    "value_with_unicode_escape_brackets": 'after-uesc',
+    "whitespace": 'spaced',
+    "ws_only_after_object": 'k',
+}
 
 
 class _StreamResp:
@@ -136,6 +432,21 @@ class _Opener:
         if self.exc is not None:
             raise self.exc
         return self.response
+
+
+class _CaptureOpener:
+    """open 时即读出上游请求体：中心转发返回后 spool 已关闭，事后读为空。"""
+
+    def __init__(self, chunks=(b'{"ok":true}',)):
+        self.chunks = list(chunks)
+        self.requests = []
+        self.bodies = []
+
+    def open(self, req, timeout=None):
+        self.requests.append(req)
+        self.bodies.append(_read_req_data(req))
+        # 每个上游请求各自一份响应，避免前一个请求读空后被复用
+        return _StreamResp(list(self.chunks))
 
 
 def _read_req_data(req):
@@ -751,6 +1062,191 @@ class SpoolUnitTests(unittest.TestCase):
                 sp.close()
 
         asyncio.run(run())
+
+    # ================= Task 5b：未鉴权暂存独立计量（R2） =================
+    def test_anon_disk_metering_defaults_half_and_per_ip_256mib(self):
+        """R2a/R2b：未鉴权磁盘上限默认为对应预算的 50%，每 IP 默认 256MiB。"""
+        fs = self.fs
+        self.assertEqual(fs.ANON_DISK_RATIO, 0.5)
+        self.assertEqual(fs.DEFAULT_ANON_IP_DISK_BUDGET, 256 * fs.MIB)
+        budget = self._budget(disk_budget=8 * 1024 * fs.MIB,
+                              domain_disk_budget=2 * 1024 * fs.MIB)
+        self.assertEqual(budget.anon_disk_budget, 4 * 1024 * fs.MIB)
+        self.assertEqual(budget.anon_domain_disk_budget, 1024 * fs.MIB)
+        self.assertEqual(budget.anon_ip_disk_budget, 256 * fs.MIB)
+        # 运维/测试常直接改 budget 属性：未鉴权上限随对应预算派生，不固化
+        budget.disk_budget = 32 * fs.MIB
+        budget.domain_disk_budget = 16 * fs.MIB
+        self.assertEqual(budget.anon_disk_budget, 16 * fs.MIB)
+        self.assertEqual(budget.anon_domain_disk_budget, 8 * fs.MIB)
+        self.assertEqual(budget.anon_disk_used, 0)
+        self.assertEqual(budget.anon_domain_used("IMG"), 0)
+        self.assertEqual(budget.anon_ip_disk_used("10.0.0.1"), 0)
+        snap = budget.snapshot()
+        self.assertEqual(snap["anon_disk_used"], 0)
+        self.assertEqual(snap["anon_disk_budget"], 16 * fs.MIB)
+        self.assertEqual(snap["anon_ip_disk_budget"], 256 * fs.MIB)
+        self.assertEqual(snap["anon_domain_disk"], {})
+
+    def test_anon_spool_metered_separately_and_promotes_to_authed(self):
+        """未鉴权暂存同时计入总量/域/未鉴权/每 IP；超未鉴权上限 429 且不留
+        计量；升级为已鉴权后总量不变、未鉴权与每 IP 归零；释放归零。"""
+        fs = self.fs
+        M = fs.MIB
+        budget = self._budget(memory_budget=0, memory_threshold=0,
+                              disk_budget=16 * M, domain_disk_budget=16 * M)
+        budget.anon_disk_budget = 4 * M
+        budget.anon_domain_disk_budget = 8 * M
+        budget.anon_ip_disk_budget = 6 * M
+
+        async def run():
+            anon = await self._chunks_to_spool(
+                fs, [b"a" * (2 * M)], budget, domain="IMG", anon=True,
+                source="10.0.0.1")
+            try:
+                self.assertEqual(budget.disk_used, 2 * M)
+                self.assertEqual(budget.anon_disk_used, 2 * M)
+                self.assertEqual(budget.anon_domain_used("IMG"), 2 * M)
+                self.assertEqual(budget.anon_ip_disk_used("10.0.0.1"), 2 * M)
+                self.assertEqual(budget.anon_ip_disk_used("10.0.0.2"), 0)
+                # 未鉴权额度（4MiB）已占 2MiB：再入 3MiB 超限 429，计量不变
+                with self.assertRaises(fs.SpoolQuotaExceeded) as ei:
+                    await self._chunks_to_spool(
+                        fs, [b"b" * (3 * M)], budget, domain="IMG",
+                        anon=True, source="10.0.0.1")
+                self.assertEqual(ei.exception.status_code, 429)
+                self.assertEqual(ei.exception.reason, "anon_disk_quota")
+                self.assertEqual(budget.disk_used, 2 * M)
+                self.assertEqual(budget.anon_disk_used, 2 * M)
+                # 已鉴权暂存只受总量/域上限约束
+                auth = await self._chunks_to_spool(
+                    fs, [b"c" * (5 * M)], budget, domain="IMG")
+                try:
+                    self.assertEqual(budget.disk_used, 7 * M)
+                    self.assertEqual(budget.anon_disk_used, 2 * M)
+                    # 升级：总量不变，未鉴权（全局/域/每 IP）转出
+                    self.assertTrue(anon.promote_to_authenticated())
+                    self.assertFalse(anon.anon)
+                    self.assertFalse(anon.promote_to_authenticated())
+                    self.assertEqual(budget.disk_used, 7 * M)
+                    self.assertEqual(budget.domain_used("IMG"), 7 * M)
+                    self.assertEqual(budget.anon_disk_used, 0)
+                    self.assertEqual(budget.anon_domain_used("IMG"), 0)
+                    self.assertEqual(budget.anon_ip_disk_used("10.0.0.1"), 0)
+                    anon.close()
+                    self.assertEqual(budget.disk_used, 5 * M)
+                    self.assertEqual(budget.anon_disk_used, 0)
+                finally:
+                    auth.close()
+                self.assertEqual(budget.disk_used, 0)
+                self.assertEqual(budget.anon_disk_used, 0)
+                self.assertEqual(os.listdir(self.dir), [])
+            finally:
+                anon.close()
+            self.assertEqual(budget.disk_used, 0)
+            self.assertEqual(budget.anon_disk_used, 0)
+            self.assertEqual(budget.anon_domain_disk, {})
+            self.assertEqual(budget.anon_ip_disk, {})
+        asyncio.run(run())
+
+    def test_anon_domain_and_per_ip_caps_429_other_ip_unaffected(self):
+        """每域未鉴权上限与每 IP 未鉴权字节上限独立生效；另一 IP 不受影响。"""
+        fs = self.fs
+        M = fs.MIB
+        budget = self._budget(memory_budget=0, memory_threshold=0,
+                              disk_budget=32 * M, domain_disk_budget=32 * M)
+        budget.anon_domain_disk_budget = 3 * M
+        budget.anon_ip_disk_budget = 3 * M
+
+        async def run():
+            a = await self._chunks_to_spool(
+                fs, [b"a" * (2 * M)], budget, domain="IMG", anon=True,
+                source="10.0.0.1")
+            try:
+                with self.assertRaises(fs.SpoolQuotaExceeded) as ei:
+                    await self._chunks_to_spool(
+                        fs, [b"b" * (2 * M)], budget, domain="IMG",
+                        anon=True, source="10.0.0.2")
+                self.assertEqual(ei.exception.reason, "anon_domain_disk_quota")
+                # 读体前预检：声明长度 + 已占用 > 上限
+                self.assertTrue(budget.anon_ip_would_exceed("10.0.0.1", 2 * M))
+                self.assertTrue(budget.anon_ip_would_exceed("10.0.0.9", 4 * M))
+                self.assertFalse(budget.anon_ip_would_exceed("10.0.0.1", 1 * M))
+                self.assertFalse(budget.anon_ip_would_exceed("10.0.0.2", 1 * M))
+                with self.assertRaises(fs.SpoolQuotaExceeded) as ei2:
+                    await self._chunks_to_spool(
+                        fs, [b"b" * (2 * M)], budget, domain="VID",
+                        anon=True, source="10.0.0.1")
+                self.assertEqual(ei2.exception.reason, "anon_ip_disk_quota")
+                self.assertEqual(ei2.exception.status_code, 429)
+                self.assertEqual(ei2.exception.limit, 3 * M)
+                self.assertEqual(budget.disk_used, 2 * M)
+                b = await self._chunks_to_spool(
+                    fs, [b"b" * (2 * M)], budget, domain="VID", anon=True,
+                    source="10.0.0.2")
+                try:
+                    self.assertEqual(budget.anon_ip_disk_used("10.0.0.2"), 2 * M)
+                    self.assertEqual(budget.anon_disk_used, 4 * M)
+                finally:
+                    b.close()
+            finally:
+                a.close()
+            self.assertEqual(budget.disk_used, 0)
+            self.assertEqual(budget.anon_disk_used, 0)
+            self.assertEqual(budget.anon_domain_disk, {})
+            self.assertEqual(budget.anon_ip_disk, {})
+            self.assertEqual(os.listdir(self.dir), [])
+        asyncio.run(run())
+
+    def test_anon_spool_failure_paths_release_every_meter(self):
+        """未鉴权暂存在 413/超时/取消/磁盘故障路径全部计量归零。"""
+        fs = self.fs
+        M = fs.MIB
+        for mode in ("too_large", "timeout", "cancel", "disk_error"):
+            budget = self._budget(memory_budget=0, memory_threshold=0,
+                                  disk_budget=64 * M, domain_disk_budget=64 * M)
+            budget.max_request_bytes = 3 * M
+            budget.anon_ip_disk_budget = 8 * M
+
+            async def run():
+                async def gen():
+                    if mode == "disk_error":
+                        # 首块落盘前目录即不可用：创建暂存文件失败 503
+                        budget.spool_dir = os.path.join(self.dir, "x")
+                        with open(budget.spool_dir, "w",
+                                  encoding="utf-8") as f:
+                            f.write("x")
+                    yield b"a" * M
+                    if mode == "timeout":
+                        await asyncio.Event().wait()
+                    elif mode == "cancel":
+                        started.set()
+                        await asyncio.Event().wait()
+                    elif mode == "too_large":
+                        yield b"b" * (3 * M)
+                    elif mode == "disk_error":
+                        yield b"b" * M
+                started = asyncio.Event()
+                coro = fs.spool_stream(gen(), budget=budget, domain="IMG",
+                                       anon=True, source="10.0.0.1",
+                                       timeout=None if mode != "timeout" else 0.05)
+                if mode == "cancel":
+                    task = asyncio.create_task(coro)
+                    await started.wait()
+                    task.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await task
+                else:
+                    with self.assertRaises(fs.SpoolError) as ei:
+                        await coro
+                    self.assertEqual(ei.exception.status_code,
+                                     413 if mode == "too_large" else
+                                     408 if mode == "timeout" else 503, mode)
+                self.assertEqual(budget.disk_used, 0, mode)
+                self.assertEqual(budget.anon_disk_used, 0, mode)
+                self.assertEqual(budget.anon_domain_disk, {}, mode)
+                self.assertEqual(budget.anon_ip_disk, {}, mode)
+            asyncio.run(run())
 
 
 class CenterForwardSpoolTests(_SeedKeyMixin, unittest.TestCase):
@@ -3238,6 +3734,646 @@ class CenterForwardSpoolTests(_SeedKeyMixin, unittest.TestCase):
         self.assertEqual(self.budget.disk_used, 0)
         self.assertEqual(self.budget.domain_used("IMG"), 0)
         self.assertEqual(os.listdir(self.dir), [])
+
+    # ================= Task 5b：安全审查回补（R1–R4） =================
+    def _big_json(self, mib, key=None, fill="A"):
+        """约 mib MiB 的 JSON：大 base64 风格字符串在前，apikey 在后。"""
+        fs = _fs()
+        obj = {"model": "qwen", "image": fill * (mib * fs.MIB - 4096)}
+        if key is not None:
+            obj["apikey"] = key
+        return json.dumps(obj, ensure_ascii=False).encode("utf-8")
+
+    def _anon_json(self, mib, key, fill=b"B"):
+        """约 mib MiB 的原始 JSON 字节（不经 json.dumps），apikey 在末尾。"""
+        fs = _fs()
+        return (b'{"image":"' + fill * (mib * fs.MIB - 128)
+                + b'","apikey":"' + key.encode() + b'"}')
+
+    @staticmethod
+    def _chunks(body, size=262144):
+        return [body[i:i + size] for i in range(0, len(body), size)]
+
+    def test_client_x_aster_trusted_headers_stripped_on_all_forward_paths(self):
+        """R1/T1：客户端自带的 8 个 x-aster-* 受信头（大小写混合）经中心转发
+        一律剥离，其它普通头照常透传；与域/路径/鉴权方式无关。"""
+        trusted = ["X-Aster-Model", "x-aster-group-id", "X-ASTER-GPUS",
+                   "X-Aster-Workers", "x-Aster-Mem-Budget-Mb",
+                   "X-Aster-Placement-Id", "X-Aster-Request-Id",
+                   "x-Aster-Attempt-Id"]
+        self.assertEqual(len(trusted), 8)
+        session = {"user": {"id": "1", "username": "alice"}}
+        before = imagehub._forward_active_count()
+        cases = [(("/v1/images/generations", "POST"), session, None),
+                 (("/api/video/generations", "POST"), session, None),
+                 (("/api/tts/speak", "POST"), session, None),
+                 (("/api/asr/transcriptions", "POST"), session, None),
+                 (("/api/history", "GET"), session, None),
+                 (("/image/a.png", "GET"), session, None),
+                 (("/api/video/generations", "POST"), None, self.KEY)]
+        for (path, method), sess, body_key in cases:
+            opener = _Opener(_StreamResp([b'{"ok":true}']))
+
+            async def go():
+                raw = [(h.encode("latin-1"), b"spoofed") for h in trusted]
+                raw += [(b"Content-Type", b"application/json"),
+                        (b"X-Request-Trace", b"trace-1"),
+                        (b"Accept", b"application/json")]
+                payload = {"prompt": "x"}
+                if body_key:
+                    payload["apikey"] = body_key
+                req, _ = _make_request(
+                    path, method=method,
+                    chunks=[json.dumps(payload).encode()],
+                    raw_headers=raw, session=sess)
+                r = await imagehub._center_forward(req, _no_call_next)
+                body = await _collect_response(r)
+                # 上游响应由后台关闭池 close，计数在 close 完成后才释放
+                self.assertTrue(await _wait_until(
+                    lambda: imagehub._forward_active_count() == before))
+                return r.status_code, body
+
+            with mock.patch.object(imagehub, "_AGENT_OPENER", opener):
+                status, body = asyncio.run(go())
+            self.assertEqual(status, 200, (path, method, body))
+            self.assertEqual(body, b'{"ok":true}')
+            self.assertEqual(len(opener.requests), 1, path)
+            hdrs = {k.lower(): v for k, v in
+                    opener.requests[0].header_items()}
+            leaked = sorted(h for h in hdrs if h.startswith("x-aster-"))
+            self.assertEqual(leaked, [], (path, leaked))
+            self.assertEqual(hdrs.get("x-request-trace"), "trace-1", path)
+            self.assertEqual(hdrs.get("accept"), "application/json", path)
+            self.assertEqual(hdrs.get("content-type"),
+                             "application/json", path)
+
+    def test_unauth_spool_anon_quota_does_not_starve_authed_large_body(self):
+        """R2a/T2：未鉴权暂存占满自身额度时，预鉴权（会话）大请求体仍能暂存
+        并转发成功；未鉴权再入 429；释放后额度恢复。"""
+        fs = _fs()
+        M = fs.MIB
+        self.budget.memory_threshold = M
+        self.budget.disk_budget = 32 * M
+        self.budget.domain_disk_budget = 32 * M
+        # 未鉴权上限 = 对应预算的 50%（16MiB 全局 / 16MiB 每域）
+        self.assertEqual(self.budget.anon_disk_budget, 16 * M)
+        self.assertEqual(self.budget.anon_domain_disk_budget, 16 * M)
+        before = imagehub._forward_active_count()
+        ip = "10.60.0.1"
+        first = b'{"image":"' + b"A" * (16 * M - 64)
+        hold = len(first)
+        small = self._anon_json(2, self.KEY)
+        authed = self._big_json(10)
+        started = asyncio.Event()
+        release = asyncio.Event()
+        slow = _make_slow_request(
+            "/v1/images/generations", ip, started, release,
+            first_chunk=first, rest=b'","apikey":"wrong"}',
+            headers={"Content-Type": "application/json"})
+        opener = _CaptureOpener()
+
+        async def go(req, **kw):
+            r = await imagehub._center_forward(req, _no_call_next)
+            return r, await _collect_response(r)
+
+        async def run():
+            task = asyncio.create_task(go(slow))
+            try:
+                self.assertTrue(await _wait_until(started.is_set))
+                # 未鉴权暂存：总量/域/未鉴权/每 IP 同步计量
+                self.assertEqual(self.budget.disk_used, hold)
+                self.assertEqual(self.budget.anon_disk_used, hold)
+                self.assertEqual(self.budget.anon_domain_used("IMG"), hold)
+                self.assertEqual(self.budget.anon_ip_disk_used(ip), hold)
+                # 未鉴权再入：429，不落盘、不转发、计量不变
+                req, _ = _make_request(
+                    "/v1/images/generations", chunks=self._chunks(small),
+                    headers={"Content-Type": "application/json"},
+                    client=(ip, 50001))
+                r, _ = await go(req)
+                self.assertEqual(r.status_code, 429)
+                self.assertEqual(json.loads(r.body), {
+                    "error": "暂存配额已满", "reason": "anon_domain_disk_quota",
+                    "limit": 16 * M})
+                self.assertEqual(len(os.listdir(self.dir)), 1)
+                self.assertEqual(self.budget.anon_disk_used, hold)
+                self.assertEqual(self.budget.disk_used, hold)
+                self.assertEqual(opener.requests, [])
+                # 预鉴权（会话）大请求体：不受未鉴权占用影响，照常转发
+                req2, _ = _make_request(
+                    "/v1/images/generations", chunks=self._chunks(authed),
+                    headers={"Content-Type": "application/json"},
+                    session={"user": {"id": "1", "username": "alice"}})
+                r2, out2 = await go(req2)
+                self.assertEqual(r2.status_code, 200)
+                self.assertEqual(out2, b'{"ok":true}')
+                self.assertEqual(len(opener.requests), 1)
+                self.assertEqual(opener.bodies[0], authed)
+                self.assertEqual(self.budget.disk_used, hold)
+                self.assertEqual(self.budget.anon_disk_used, hold)
+            finally:
+                release.set()
+                await asyncio.gather(task, return_exceptions=True)
+            # 占用释放（错误 key → 401）：未鉴权额度恢复，再入成功
+            r_slow, _ = await task
+            self.assertEqual(r_slow.status_code, 401)
+            self.assertEqual(self.budget.anon_disk_used, 0)
+            self.assertEqual(self.budget.anon_ip_disk_used(ip), 0)
+            self.assertEqual(self.budget.disk_used, 0)
+            self.assertEqual(os.listdir(self.dir), [])
+            req3, _ = _make_request(
+                "/v1/images/generations", chunks=self._chunks(small),
+                headers={"Content-Type": "application/json"},
+                client=(ip, 50002))
+            r3, out3 = await go(req3)
+            self.assertEqual(r3.status_code, 200)
+            self.assertEqual(out3, b'{"ok":true}')
+            self.assertEqual(len(opener.requests), 2)
+            self.assertEqual(opener.bodies[1], small)
+            # 上游响应由后台关闭池 close，计数在 close 完成后才释放
+            self.assertTrue(await _wait_until(
+                lambda: imagehub._forward_active_count() == before))
+        with mock.patch.object(imagehub, "_AGENT_OPENER", opener):
+            asyncio.run(run())
+        self.assertEqual(imagehub._forward_active_count(), before)
+        self.assertEqual(self.budget.memory_used, 0)
+        self.assertEqual(self.budget.disk_used, 0)
+        self.assertEqual(os.listdir(self.dir), [])
+
+    def test_unauth_per_ip_disk_cap_rejected_before_read_other_ip_unaffected(self):
+        """R2b/T3：同一来源 IP 的未鉴权暂存磁盘字节之和超上限：声明长度可
+        判定时读体前拒绝且不落盘；分块累计超限时中断；均按配额不足 429；
+        另一 IP 不受影响。"""
+        fs = _fs()
+        M = fs.MIB
+        self.budget.memory_threshold = M
+        self.budget.disk_budget = 64 * M
+        self.budget.domain_disk_budget = 64 * M
+        self.assertEqual(fs.DEFAULT_ANON_IP_DISK_BUDGET, 256 * M)
+        self.assertEqual(self.budget.anon_ip_disk_budget, 256 * M)
+        self.assertEqual(imagehub._FORWARD_ANON_IP_DISK_MAX, 256 * M)
+        # 默认 256MiB 过大，缩小上限验证同一机制
+        self.budget.anon_ip_disk_budget = 4 * M
+        ip_a, ip_b = "10.61.0.1", "10.61.0.2"
+        path = "/v1/images/generations"
+        first = b'{"image":"' + b"A" * (3 * M - 64)
+        hold = len(first)
+        started = asyncio.Event()
+        release = asyncio.Event()
+        slow = _make_slow_request(
+            path, ip_a, started, release, first_chunk=first,
+            rest=b'","apikey":"wrong"}',
+            headers={"Content-Type": "application/json"})
+        declared_a = self._anon_json(2, "wrong", b"C")
+        declared_b = self._anon_json(2, self.KEY, b"D")
+
+        async def go(req, **kw):
+            r = await imagehub._center_forward(req, _no_call_next)
+            return r, await _collect_response(r)
+
+        async def run():
+            task = asyncio.create_task(go(slow))
+            try:
+                self.assertTrue(await _wait_until(started.is_set))
+                self.assertEqual(self.budget.anon_ip_disk_used(ip_a), hold)
+                self.assertEqual(self.budget.anon_disk_used, hold)
+                files = set(os.listdir(self.dir))
+                # (1) 同 IP 声明 2MiB：读体前拒绝（receive 未被调用）、不落盘
+                req, state = _make_request(
+                    path, chunks=self._chunks(declared_a),
+                    raw_headers=[(b"Content-Type", b"application/json"),
+                                 (b"Content-Length",
+                                  str(len(declared_a)).encode())],
+                    client=(ip_a, 50001))
+                r, _ = await go(req)
+                self.assertEqual(r.status_code, 429)
+                self.assertEqual(state["calls"], 0)
+                self.assertEqual(json.loads(r.body), {
+                    "error": "暂存配额已满", "reason": "anon_ip_disk_quota",
+                    "limit": 4 * M})
+                self.assertEqual(set(os.listdir(self.dir)), files)
+                self.assertEqual(self.budget.anon_ip_disk_used(ip_a), hold)
+                self.assertEqual(self.budget.disk_used, hold)
+                # (2) 同 IP 无 Content-Length：分块累计超限时中断读取，429，
+                #     计量回到原占用、不留新文件
+                chunked = [b'{"image":"' + b"C" * (M - 10), b"C" * M,
+                           b"C" * M, b'","apikey":"wrong"}']
+                req2, state2 = _make_request(
+                    path, chunks=chunked,
+                    raw_headers=[(b"Content-Type", b"application/json")],
+                    client=(ip_a, 50002))
+                r2, _ = await go(req2)
+                self.assertEqual(r2.status_code, 429)
+                self.assertEqual(json.loads(r2.body)["reason"],
+                                 "anon_ip_disk_quota")
+                self.assertLessEqual(state2["calls"], 2)
+                self.assertEqual(set(os.listdir(self.dir)), files)
+                self.assertEqual(self.budget.anon_ip_disk_used(ip_a), hold)
+                self.assertEqual(self.budget.disk_used, hold)
+                self.assertEqual(opener.requests, [])
+                # (3) 另一 IP 声明 2MiB：不受影响，读取并转发成功
+                req3, state3 = _make_request(
+                    path, chunks=self._chunks(declared_b),
+                    raw_headers=[(b"Content-Type", b"application/json"),
+                                 (b"Content-Length",
+                                  str(len(declared_b)).encode())],
+                    client=(ip_b, 50003))
+                r3, out3 = await go(req3)
+                self.assertEqual(r3.status_code, 200)
+                self.assertEqual(out3, b'{"ok":true}')
+                self.assertGreater(state3["calls"], 0)
+                self.assertEqual(len(opener.requests), 1)
+                self.assertEqual(opener.bodies[0], declared_b)
+                self.assertEqual(self.budget.anon_ip_disk_used(ip_b), 0)
+                self.assertEqual(self.budget.anon_ip_disk_used(ip_a), hold)
+            finally:
+                release.set()
+                await asyncio.gather(task, return_exceptions=True)
+            r_slow, _ = await task
+            self.assertEqual(r_slow.status_code, 401)
+            self.assertEqual(self.budget.anon_ip_disk_used(ip_a), 0)
+            self.assertEqual(self.budget.anon_disk_used, 0)
+            self.assertEqual(self.budget.disk_used, 0)
+            self.assertEqual(os.listdir(self.dir), [])
+        opener = _CaptureOpener()
+        with mock.patch.object(imagehub, "_AGENT_OPENER", opener):
+            asyncio.run(run())
+
+    def test_body_key_success_moves_disk_metering_from_anon_to_authed(self):
+        """R2c/T4：body key 校验成功并升级后，磁盘占用从未鉴权（全局/域/每
+        IP）转入已鉴权：总量保持、未鉴权归零（上游发送期间可观测）；上游
+        失败或响应结束后总量归零。"""
+        fs = _fs()
+        M = fs.MIB
+        self.budget.memory_threshold = M
+        self.budget.disk_budget = 16 * M
+        self.budget.domain_disk_budget = 16 * M
+        before = imagehub._forward_active_count()
+        ip = "10.62.0.1"
+        full_body = self._anon_json(2, self.KEY)
+        cut = 2 * M - 256
+        upstream_opened = threading.Event()
+        release_open = threading.Event()
+        bodies = []
+
+        def on_open(req, timeout=None):
+            bodies.append(_read_req_data(req))
+            # 上游发送期间阻塞：此时 spool 仍打开，计量可观测
+            upstream_opened.set()
+            release_open.wait(5)
+
+        opener = _Opener(_StreamResp([b'{"ok":true}']), on_open=on_open)
+        started = asyncio.Event()
+        release_body = asyncio.Event()
+        slow = _make_slow_request(
+            "/v1/images/generations", ip, started, release_body,
+            first_chunk=full_body[:cut], rest=full_body[cut:],
+            headers={"Content-Type": "application/json"})
+
+        async def run():
+            task = asyncio.create_task(imagehub._center_forward(
+                slow, _no_call_next))
+            try:
+                self.assertTrue(await _wait_until(started.is_set))
+                # 校验前：全部计入未鉴权
+                self.assertEqual(self.budget.disk_used, cut)
+                self.assertEqual(self.budget.anon_disk_used, cut)
+                self.assertEqual(self.budget.anon_domain_used("IMG"), cut)
+                self.assertEqual(self.budget.anon_ip_disk_used(ip), cut)
+                self.assertEqual(imagehub._forward_anon_active_count(), 1)
+                self.assertEqual(imagehub._forward_per_ip_active(ip), 1)
+                release_body.set()
+                # 校验成功 → 升级 → 上游 open 期间：总量保持，未鉴权转出
+                self.assertTrue(await _wait_until(
+                    upstream_opened.is_set, timeout=2.0))
+                self.assertEqual(self.budget.disk_used, len(full_body))
+                self.assertEqual(self.budget.domain_used("IMG"),
+                                 len(full_body))
+                self.assertEqual(self.budget.anon_disk_used, 0)
+                self.assertEqual(self.budget.anon_domain_used("IMG"), 0)
+                self.assertEqual(self.budget.anon_ip_disk_used(ip), 0)
+                self.assertEqual(imagehub._forward_anon_active_count(), 0)
+                self.assertEqual(imagehub._forward_per_ip_active(ip), 0)
+                release_open.set()
+                r = await task
+                self.assertEqual(r.status_code, 200)
+                self.assertEqual(await _collect_response(r), b'{"ok":true}')
+            finally:
+                release_body.set()
+                release_open.set()
+                await asyncio.gather(task, return_exceptions=True)
+                await asyncio.sleep(0.05)
+            self.assertTrue(await _wait_until(
+                lambda: imagehub._forward_active_count() == before))
+        with mock.patch.object(imagehub, "_AGENT_OPENER", opener):
+            asyncio.run(run())
+        self.assertEqual(bodies, [full_body])
+        self.assertEqual(self.budget.disk_used, 0)
+        self.assertEqual(self.budget.anon_disk_used, 0)
+        self.assertEqual(self.budget.anon_domain_disk, {})
+        self.assertEqual(self.budget.anon_ip_disk, {})
+        self.assertEqual(os.listdir(self.dir), [])
+
+    def test_unauth_disk_metering_zeroed_on_401_413_and_cancel(self):
+        """R2c/T4：401 / 413 / 客户端中断后，已鉴权与未鉴权两类计量及每 IP
+        计量均归零。"""
+        fs = _fs()
+        M = fs.MIB
+        self.budget.memory_threshold = M
+        self.budget.disk_budget = 16 * M
+        self.budget.domain_disk_budget = 16 * M
+        before = imagehub._forward_active_count()
+        ip = "10.63.0.1"
+        path = "/v1/images/generations"
+
+        def assert_zero(tag):
+            self.assertEqual(self.budget.memory_used, 0, tag)
+            self.assertEqual(self.budget.disk_used, 0, tag)
+            self.assertEqual(self.budget.anon_disk_used, 0, tag)
+            self.assertEqual(self.budget.anon_domain_disk, {}, tag)
+            self.assertEqual(self.budget.anon_ip_disk, {}, tag)
+            self.assertEqual(self.budget.domain_disk, {}, tag)
+            self.assertEqual(os.listdir(self.dir), [], tag)
+            self.assertEqual(imagehub._forward_active_count(), before, tag)
+            self.assertEqual(imagehub._forward_anon_active_count(), 0, tag)
+            self.assertEqual(imagehub._forward_ip_active_total(), 0, tag)
+
+        # 401：完整落盘后 key 错误
+        opener = _Opener(_StreamResp([b'{"ok":true}']))
+        bad = self._anon_json(2, "wrong")
+
+        async def go(req):
+            r = await imagehub._center_forward(req, _no_call_next)
+            return r, await _collect_response(r)
+
+        with mock.patch.object(imagehub, "_AGENT_OPENER", opener):
+            req, _ = _make_request(path, chunks=self._chunks(bad),
+                                   headers={"Content-Type": "application/json"},
+                                   client=(ip, 50001))
+            r, _ = asyncio.run(go(req))
+            self.assertEqual(r.status_code, 401)
+            assert_zero("401")
+
+            # 413：实际字节超过单请求上限（缩小上限缩短测试，仍是 413 路径）
+            self.budget.max_request_bytes = 3 * M
+            oversize = self._anon_json(4, "wrong")
+            req2, _ = _make_request(
+                path, chunks=self._chunks(oversize, M),
+                headers={"Content-Type": "application/json"},
+                client=(ip, 50002))
+            r2, _ = asyncio.run(go(req2))
+            self.assertEqual(r2.status_code, 413)
+            assert_zero("413")
+
+            # 客户端中断：落盘后取消
+            started = asyncio.Event()
+            slow = _make_slow_request(
+                path, ip, started, asyncio.Event(),
+                first_chunk=self._anon_json(2, self.KEY)[:2 * M - 256],
+                rest=b'x","apikey":"' + self.KEY.encode() + b'"}',
+                headers={"Content-Type": "application/json"})
+
+            async def run_cancel():
+                task = asyncio.create_task(imagehub._center_forward(
+                    slow, _no_call_next))
+                await _wait_until(started.is_set)
+                self.assertGreater(self.budget.anon_disk_used, 0)
+                self.assertEqual(self.budget.anon_ip_disk_used(ip),
+                                 self.budget.anon_disk_used)
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+            asyncio.run(run_cancel())
+            assert_zero("cancel")
+        self.assertEqual(opener.requests, [])
+
+    def test_unauth_disk_metering_zeroed_on_timeout_and_upstream_failure(self):
+        """R2c：请求体读取超时（408）与上游失败（503）后两类计量与每 IP 归零。"""
+        fs = _fs()
+        M = fs.MIB
+        self.budget.memory_threshold = M
+        self.budget.disk_budget = 16 * M
+        self.budget.domain_disk_budget = 16 * M
+        before = imagehub._forward_active_count()
+        ip = "10.64.0.1"
+        path = "/v1/images/generations"
+        body = self._anon_json(2, self.KEY)
+
+        def assert_zero(tag):
+            self.assertEqual(self.budget.disk_used, 0, tag)
+            self.assertEqual(self.budget.anon_disk_used, 0, tag)
+            self.assertEqual(self.budget.anon_ip_disk, {}, tag)
+            self.assertEqual(os.listdir(self.dir), [], tag)
+            self.assertEqual(imagehub._forward_active_count(), before, tag)
+
+        # 超时：落盘后客户端停发
+        started = asyncio.Event()
+        slow = _make_slow_request(
+            path, ip, started, asyncio.Event(), first_chunk=body[:2 * M - 256],
+            rest=body[2 * M - 256:],
+            headers={"Content-Type": "application/json"})
+        with mock.patch.object(imagehub, "_AGENT_OPENER", _Opener()):
+            with mock.patch.object(imagehub, "_FORWARD_BODY_TIMEOUT_S",
+                                   0.05):
+                r = asyncio.run(imagehub._center_forward(slow, _no_call_next))
+        self.assertEqual(r.status_code, 408)
+        self.assertTrue(started.is_set())
+        assert_zero("408")
+
+        # 上游失败：合法 key，落盘并升级后上游不可达
+        opener = _Opener(exc=OSError("connection refused"))
+        with mock.patch.object(imagehub, "_AGENT_OPENER", opener):
+            req, _ = _make_request(path, chunks=self._chunks(body),
+                                   headers={"Content-Type": "application/json"},
+                                   client=(ip, 50002))
+
+            async def go():
+                r = await imagehub._center_forward(req, _no_call_next)
+                return r, await _collect_response(r)
+            r2, _ = asyncio.run(go())
+        self.assertEqual(r2.status_code, 503)
+        self.assertEqual(len(opener.requests), 1)
+        assert_zero("503")
+
+    def test_apikey_extract_timeout_fails_closed_and_zeroes_metering(self):
+        """R3b/T5：落盘后的 apikey 提取超过总时限：失败关闭（503，不转发、
+        不升级准入）、释放全部计量；时限后后台线程的结果被丢弃。"""
+        fs = _fs()
+        M = fs.MIB
+        self.budget.memory_threshold = M
+        self.budget.disk_budget = 16 * M
+        self.budget.domain_disk_budget = 16 * M
+        before = imagehub._forward_active_count()
+        ip = "10.65.0.1"
+        body = self._anon_json(2, self.KEY)
+        release = threading.Event()
+        started = threading.Event()
+        finished = threading.Event()
+        calls = []
+
+        def slow_extract(spool, *args, **kwargs):
+            calls.append(spool.size)
+            started.set()
+            # 即使最终返回合法 key，也不得改变超时后的结果
+            try:
+                release.wait(5)
+                return self.KEY
+            finally:
+                finished.set()
+
+        opener = _Opener(_StreamResp([b'{"ok":true}']))
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(
+                imagehub, "_forward_spool_apikey", slow_extract))
+            stack.enter_context(mock.patch.object(
+                imagehub, "_FORWARD_APIKEY_EXTRACT_TIMEOUT_S", 0.05))
+            stack.enter_context(mock.patch.object(
+                imagehub, "_AGENT_OPENER", opener))
+            try:
+                req, _ = _make_request(
+                    "/v1/images/generations", chunks=self._chunks(body),
+                    headers={"Content-Type": "application/json"},
+                    client=(ip, 50001))
+
+                async def go():
+                    r = await imagehub._center_forward(req, _no_call_next)
+                    return r, await _collect_response(r)
+                r, out = asyncio.run(go())
+                self.assertTrue(started.is_set())
+                self.assertEqual(calls, [len(body)])
+                self.assertEqual(r.status_code, 503)
+                self.assertEqual(json.loads(out)["error"], "请求体校验超时")
+                self.assertEqual(opener.requests, [])
+                self.assertEqual(self.budget.memory_used, 0)
+                self.assertEqual(self.budget.disk_used, 0)
+                self.assertEqual(self.budget.anon_disk_used, 0)
+                self.assertEqual(self.budget.anon_ip_disk, {})
+                self.assertEqual(os.listdir(self.dir), [])
+                self.assertEqual(imagehub._forward_active_count(), before)
+                self.assertEqual(imagehub._forward_anon_active_count(), 0)
+                self.assertEqual(imagehub._forward_ip_active_total(), 0)
+                # 后台线程结束后不改动任何共享状态
+                release.set()
+                self.assertTrue(finished.wait(2.0))
+                time.sleep(0.1)
+                self.assertEqual(imagehub._forward_active_count(), before)
+                self.assertEqual(imagehub._forward_anon_active_count(), 0)
+                self.assertEqual(self.budget.disk_used, 0)
+                self.assertEqual(self.budget.anon_disk_used, 0)
+                self.assertEqual(os.listdir(self.dir), [])
+            finally:
+                release.set()
+
+    def test_stream_scanner_matches_baseline(self):
+        """R3a：流式 apikey 扫描器对基准语料的结果必须与重构前完全一致。"""
+        fs = _fs()
+        corpus = _scanner_corpus()
+        self.assertEqual(sorted(n for n, _, _ in corpus),
+                         sorted(_SCANNER_BASELINE))
+        budget = fs.SpoolBudget(memory_budget=4 * fs.MIB,
+                                disk_budget=512 * fs.MIB,
+                                domain_disk_budget=512 * fs.MIB,
+                                min_free_bytes=0, spool_dir=self.dir)
+        budget.memory_threshold = fs.MIB
+        for name, body, well_formed in corpus:
+            if well_formed:
+                # 语料自检：标注合法的必须能被 json.loads 解析为对象
+                self.assertIsInstance(json.loads(body), dict, name)
+            if body:
+                self.assertGreater(len(body), fs.MIB, name)
+
+            async def spool_it():
+                return await fs.spool_stream(
+                    iter([body]), budget=budget, domain="SCAN")
+            spool = asyncio.run(spool_it())
+            try:
+                if body:
+                    self.assertTrue(spool.on_disk, name)
+                got = imagehub._forward_extract_json_string_stream(spool)
+            finally:
+                spool.close()
+            self.assertEqual(got, _SCANNER_BASELINE[name], name)
+            self.assertEqual(budget.disk_used, 0, name)
+        self.assertEqual(os.listdir(self.dir), [])
+
+    def test_stream_scanner_stops_promptly_when_cancel_event_set(self):
+        """R3b：提取线程协作式停止——取消事件已置位时不再读盘、立即返回。"""
+        fs = _fs()
+        budget = fs.SpoolBudget(memory_budget=4 * fs.MIB,
+                                disk_budget=64 * fs.MIB,
+                                domain_disk_budget=64 * fs.MIB,
+                                min_free_bytes=0, spool_dir=self.dir)
+        budget.memory_threshold = fs.MIB
+        body = self._anon_json(2, self.KEY)
+        read_calls = []
+        orig_open = fs._FileReader.read
+
+        def counting_read(self, n=-1):
+            read_calls.append(n)
+            return orig_open(self, n)
+        stop = threading.Event()
+        stop.set()
+
+        async def spool_it():
+            return await fs.spool_stream(iter([body]), budget=budget,
+                                         domain="SCAN")
+        spool = asyncio.run(spool_it())
+        try:
+            with mock.patch.object(fs._FileReader, "read", counting_read):
+                t0 = time.perf_counter()
+                got = imagehub._forward_spool_apikey(spool, stop=stop)
+                self.assertLess(time.perf_counter() - t0, 0.5)
+                self.assertEqual(got, "")
+                self.assertEqual(read_calls, [])
+                # 未置位时正常提取（仍在 read 计数的 patch 内）
+                self.assertEqual(imagehub._forward_spool_apikey(spool),
+                                 self.KEY)
+                self.assertGreater(len(read_calls), 0)
+        finally:
+            spool.close()
+        self.assertEqual(os.listdir(self.dir), [])
+
+    def test_extract_32mib_base64_json_forwarded_within_time_bound(self):
+        """R4/T6：32MiB 含大 base64 字符串的 JSON + 合法 body apikey：提取并
+        转发成功、逐字节一致、计量归零；端到端耗时有上界。"""
+        fs = _fs()
+        M = fs.MIB
+        self.budget.memory_threshold = M
+        self.budget.memory_budget = 8 * M
+        self.budget.disk_budget = 128 * M
+        self.budget.domain_disk_budget = 128 * M
+        body = self._big_json(32, key=self.KEY)
+        self.assertGreater(len(body), 32 * M - 8192)
+        opener = _CaptureOpener()
+        before = imagehub._forward_active_count()
+
+        async def go():
+            req, _ = _make_request(
+                "/v1/images/generations", chunks=self._chunks(body),
+                headers={"Content-Type": "application/json"})
+            t0 = time.perf_counter()
+            r = await imagehub._center_forward(req, _no_call_next)
+            out = await _collect_response(r)
+            elapsed = time.perf_counter() - t0
+            # 上游响应由后台关闭池 close，计数在 close 完成后才释放
+            self.assertTrue(await _wait_until(
+                lambda: imagehub._forward_active_count() == before))
+            return r.status_code, out, elapsed
+        with mock.patch.object(imagehub, "_AGENT_OPENER", opener):
+            status, out, elapsed = asyncio.run(go())
+        self.assertEqual(status, 200)
+        self.assertEqual(out, b'{"ok":true}')
+        self.assertEqual(len(opener.requests), 1)
+        self.assertEqual(opener.bodies[0], body)
+        # 耗时上界见 _EXTRACT_32MIB_UPPER_S：重构前实测约 2.0s（必然超限）
+        self.assertLess(elapsed, _EXTRACT_32MIB_UPPER_S,
+                        "32MiB 提取+转发端到端耗时 %.3fs 超过上界 %.1fs"
+                        % (elapsed, _EXTRACT_32MIB_UPPER_S))
+        self.assertEqual(self.budget.memory_used, 0)
+        self.assertEqual(self.budget.disk_used, 0)
+        self.assertEqual(self.budget.anon_disk_used, 0)
+        self.assertEqual(os.listdir(self.dir), [])
+        self.assertEqual(imagehub._forward_active_count(), before)
 
 
 if __name__ == "__main__":

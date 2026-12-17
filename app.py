@@ -1142,6 +1142,11 @@ _FORWARD_SPOOL_KWARGS = dict(
     chunk_size=_forward_env_int(
         "IMAGEHUB_FORWARD_SPOOL_CHUNK_SIZE",
         forward_spool.DEFAULT_CHUNK_SIZE, minimum=1),
+    # 未鉴权暂存（body apikey 尚未校验）同一来源 IP 同时占用的磁盘字节上限；
+    # 全局/每域的未鉴权上限由 SpoolBudget 按对应预算的 50% 派生（Task 5b）
+    anon_ip_disk_budget=_forward_env_int(
+        "IMAGEHUB_FORWARD_ANON_IP_DISK_MAX",
+        forward_spool.DEFAULT_ANON_IP_DISK_BUDGET, minimum=0),
 )
 if os.environ.get("IMAGEHUB_FORWARD_SPOOL_MEMORY_THRESHOLD", "").strip():
     # 显式配置仍严格校验 threshold <= max（非法 import 失败）
@@ -1196,6 +1201,15 @@ _FORWARD_ANON_PER_IP_MAX = max(1, min(10000, _forward_env_int_first((
 _FORWARD_AUTH_RESERVE = max(0, min(100000, _forward_env_int_first((
     "IMAGEHUB_FORWARD_AUTH_RESERVE",
     "IMAGEHUB_FORWARD_AUTH_RESERVED"), 64, minimum=0)))
+# 未鉴权暂存同一来源 IP 的磁盘字节之和上限（默认 256MiB；与 budget 共用一值）
+_FORWARD_ANON_IP_DISK_MAX = max(0, int(_FORWARD_SPOOL_BUDGET.anon_ip_disk_budget))
+# 落盘后的 body apikey 提取总时限（秒）：线程无法被终止，超时失败关闭并
+# 置位停止事件让后台线程尽快退出，其结果一律丢弃
+try:
+    _FORWARD_APIKEY_EXTRACT_TIMEOUT_S = max(0.05, min(120.0, float(
+        os.environ.get("IMAGEHUB_FORWARD_APIKEY_EXTRACT_TIMEOUT_S", "10"))))
+except (TypeError, ValueError):
+    _FORWARD_APIKEY_EXTRACT_TIMEOUT_S = 10.0
 
 
 def _forward_active_count():
@@ -1641,23 +1655,46 @@ def _forward_auth_ok(request, body=None):
     return False
 
 
-class _ForwardChunkCursor:
-    """跨分块字节游标：用于不整体读入内存地提取顶层 JSON 字符串字段。"""
+_FORWARD_SCAN_WS_RE = re.compile(rb"[ \t\r\n]+")
+_FORWARD_SCAN_STRUCT_RE = re.compile(rb'["{}\[\]]')
+_FORWARD_SCAN_BARE_RE = re.compile(rb"[^ \t\r\n,}\]]+")
+_FORWARD_BACKSLASH = bytes((92,))
 
-    def __init__(self, chunks):
+
+class _ForwardScanStopped(Exception):
+    """提取线程的协作式停止信号（提取总时限已到）；不属于 JSON 语义。"""
+
+
+class _ForwardChunkCursor:
+    """跨分块字节游标：用 C 实现的 bytes.find / 正则在分块上定位结构字节与
+    转义，不对大字符串内容做 Python 逐字节循环，扫描代价与请求体大小线性。
+
+    状态机与原逐字节版本逐条一致（tests/test_forward_spool.py 的行为基准）；
+    ``stop`` 置位后，在取下一分块前抛 ``_ForwardScanStopped``。
+    """
+
+    def __init__(self, chunks, stop=None):
         self._it = iter(chunks)
         self._buf = b""
         self._pos = 0
+        self._eof = False
+        self._stop = stop
 
     def _fill(self):
         if self._pos < len(self._buf):
             return True
+        if self._eof:
+            return False
+        stop = self._stop
         while True:
+            if stop is not None and stop.is_set():
+                raise _ForwardScanStopped()
             try:
                 chunk = next(self._it)
             except StopIteration:
                 self._buf = b""
                 self._pos = 0
+                self._eof = True
                 return False
             if chunk is None:
                 continue
@@ -1685,39 +1722,42 @@ class _ForwardChunkCursor:
 
     def skip_ws(self):
         while True:
-            b = self.peek()
-            if b in (32, 9, 10, 13):
-                self._pos += 1
-                continue
-            return b
+            if not self._fill():
+                return -1
+            m = _FORWARD_SCAN_WS_RE.match(self._buf, self._pos)
+            if m is None:
+                return self._buf[self._pos]
+            self._pos = m.end()
+
+    def _skip_escape(self):
+        """已消费反斜杠：跳过被转义的字符（u 转义再跳 4 个十六进制位）。"""
+        eb = self.get()
+        if eb == -1:
+            return False
+        if eb == 117:  # u
+            for _ in range(4):
+                if self.get() == -1:
+                    return False
+        return True
 
     def skip_string(self):
-        """当前已消费开头引号；跳过字符串到闭合引号。"""
+        """当前已消费开头引号；跳到闭合引号（未闭合返回 False）。"""
         while True:
             if not self._fill():
                 return False
             buf = self._buf
-            n = len(buf)
-            pos = self._pos
-            while pos < n:
-                c = buf[pos]
-                if c == 34:  # "
-                    self._pos = pos + 1
-                    return True
-                if c == 92:  # backslash
-                    self._pos = pos + 1
-                    eb = self.get()
-                    if eb == -1:
-                        return False
-                    if eb == 117:  # u
-                        for _ in range(4):
-                            if self.get() == -1:
-                                return False
-                    break
-                pos += 1
-            else:
-                self._pos = n
+            start = self._pos
+            q = buf.find(b'"', start)
+            bs = buf.find(_FORWARD_BACKSLASH, start)
+            if bs != -1 and (q == -1 or bs < q):
+                self._pos = bs + 1
+                if not self._skip_escape():
+                    return False
                 continue
+            if q != -1:
+                self._pos = q + 1
+                return True
+            self._pos = len(buf)
 
     def read_string(self, max_collect=8192):
         """当前已消费开头引号；返回 (decoded_or_None, closed_ok)。"""
@@ -1740,45 +1780,39 @@ class _ForwardChunkCursor:
             if not self._fill():
                 return None, False
             buf = self._buf
-            n = len(buf)
-            pos = self._pos
-            while pos < n:
-                c = buf[pos]
-                if c == 34:
-                    if pos > self._pos:
-                        append(buf[self._pos:pos])
-                    self._pos = pos + 1
-                    if truncated:
-                        return None, True
-                    try:
-                        return json.loads(b'"' + bytes(out) + b'"'), True
-                    except Exception:
-                        return None, True
-                if c == 92:
-                    append(buf[self._pos:pos] if pos > self._pos else b"")
-                    self._pos = pos + 1
-                    eb = self.get()
-                    if eb == -1:
-                        return None, False
-                    if eb == 117:
-                        seq = bytearray((92, eb))
-                        for _ in range(4):
-                            hb = self.get()
-                            if hb == -1:
-                                return None, False
-                            seq.append(hb)
-                        append(bytes(seq))
-                    else:
-                        append(bytes((92, eb)))
-                    # 重新从当前 _pos 继续扫描
-                    break
-                pos += 1
-            else:
-                append(buf[self._pos:n])
-                self._pos = n
+            start = self._pos
+            q = buf.find(b'"', start)
+            bs = buf.find(_FORWARD_BACKSLASH, start)
+            if q != -1 and (bs == -1 or q < bs):
+                if q > start:
+                    append(buf[start:q])
+                self._pos = q + 1
+                if truncated:
+                    return None, True
+                try:
+                    return json.loads(b'"' + bytes(out) + b'"'), True
+                except Exception:
+                    return None, True
+            if bs != -1:
+                if bs > start:
+                    append(buf[start:bs])
+                self._pos = bs + 1
+                eb = self.get()
+                if eb == -1:
+                    return None, False
+                if eb == 117:
+                    seq = bytearray((92, eb))
+                    for _ in range(4):
+                        hb = self.get()
+                        if hb == -1:
+                            return None, False
+                        seq.append(hb)
+                    append(bytes(seq))
+                else:
+                    append(bytes((92, eb)))
                 continue
-            # 处理转义后跳出内层循环，继续外层读取剩余内容
-            continue
+            append(buf[start:])
+            self._pos = len(buf)
 
     def skip_value(self, first):
         if first == -1:
@@ -1790,44 +1824,41 @@ class _ForwardChunkCursor:
             self.get()
             depth = 1
             while depth > 0:
-                b = self.get()
-                if b == -1:
+                if not self._fill():
                     return False
-                if b == 34:
-                    if not self.skip_string():
-                        return False
-                elif b in (123, 91):
-                    depth += 1
-                elif b in (125, 93):
-                    depth -= 1
-            return True
+                pos = self._pos
+                while True:
+                    m = _FORWARD_SCAN_STRUCT_RE.search(self._buf, pos)
+                    if m is None:
+                        self._pos = len(self._buf)
+                        break
+                    c = m.group(0)[0]
+                    self._pos = m.start() + 1
+                    if c == 34:
+                        if not self.skip_string():
+                            return False
+                        # skip_string 可能已跨越多个分块：从当前 _pos 继续
+                        break
+                    if c in (123, 91):
+                        depth += 1
+                    else:
+                        depth -= 1
+                        if depth == 0:
+                            return True
+                    pos = self._pos
         if first in (125, 93, 44, 58):
             return False
         while True:
-            b = self.peek()
-            if b == -1:
+            if not self._fill():
                 return True
-            if b in (32, 9, 10, 13, 44, 125, 93):
+            m = _FORWARD_SCAN_BARE_RE.match(self._buf, self._pos)
+            if m is None:
                 return True
-            self._pos += 1
+            self._pos = m.end()
 
 
-def _forward_extract_json_string_stream(spool, field="apikey"):
-    """从暂存流中提取顶层 JSON 对象的字符串字段，避免大请求整体进内存。"""
-    if spool.size <= 0:
-        return ""
-    if spool.size <= 1024 * 1024:
-        try:
-            d = json.loads(spool.read_all() or b"{}")
-        except Exception:
-            return ""
-        if isinstance(d, dict) and d.get("apikey"):
-            try:
-                return str(d.get("apikey"))
-            except Exception:
-                return ""
-        return ""
-    cur = _ForwardChunkCursor(spool.iter_chunks_sync(64 * 1024))
+def _forward_scan_toplevel_string(cur, field="apikey"):
+    """顶层 JSON 对象逐键扫描：返回最后一个 ``field`` 字符串值，畸形返回空串。"""
     b = cur.skip_ws()
     if b != 123:  # {
         return ""
@@ -1876,9 +1907,40 @@ def _forward_extract_json_string_stream(spool, field="apikey"):
         return ""
 
 
-def _forward_spool_apikey(spool):
+def _forward_extract_json_string_stream(spool, field="apikey", stop=None):
+    """从暂存流中提取顶层 JSON 对象的字符串字段，避免大请求整体进内存。
+
+    ``stop`` 已置位（提取总时限已到）时不读盘直接返回空串；扫描中置位则在
+    下一分块前停止并返回空串。
+    """
+    if stop is not None and stop.is_set():
+        return ""
+    if spool.size <= 0:
+        return ""
+    if spool.size <= 1024 * 1024:
+        try:
+            d = json.loads(spool.read_all() or b"{}")
+        except Exception:
+            return ""
+        if isinstance(d, dict) and d.get("apikey"):
+            try:
+                return str(d.get("apikey"))
+            except Exception:
+                return ""
+        return ""
+    cur = _ForwardChunkCursor(spool.iter_chunks_sync(64 * 1024), stop=stop)
     try:
-        return _forward_extract_json_string_stream(spool, "apikey")
+        return _forward_scan_toplevel_string(cur, field)
+    except _ForwardScanStopped:
+        return ""
+
+
+def _forward_spool_apikey(spool, stop=None):
+    """从暂存提取 body apikey；``stop`` 已置位则不读盘直接返回空串。"""
+    if stop is not None and stop.is_set():
+        return ""
+    try:
+        return _forward_extract_json_string_stream(spool, "apikey", stop=stop)
     except forward_spool.SpoolError:
         raise
     except Exception:
@@ -1895,6 +1957,37 @@ def _forward_spool_error_response(exc):
     if limit is not None:
         payload["limit"] = limit
     return JSONResponse(payload, status_code=status)
+
+
+def _forward_spool_quota_response(exc):
+    """暂存配额不足（含未鉴权/每来源 IP 上限）：统一 429 语义。"""
+    payload = {"error": "暂存配额已满", "reason": getattr(exc, "reason", None)}
+    limit = getattr(exc, "limit", None)
+    if limit is not None:
+        payload["limit"] = limit
+    return JSONResponse(payload, status_code=429)
+
+
+class _ForwardExtractTimeout(Exception):
+    """落盘后的 body apikey 提取超过总时限（失败关闭，映射 503）。"""
+
+
+async def _forward_extract_apikey_bounded(spool):
+    """在工作线程提取落盘请求体的 apikey，受总时限约束。
+
+    线程无法被终止：``abandon_on_cancel`` 保证时限一到调用方立即得到控制，
+    随后置位停止事件让提取线程在下一个分块前退出；其返回值被丢弃，不会在
+    时限之后改动任何共享状态。spool 与计量的释放由调用方 finally 完成。
+    """
+    stop = threading.Event()
+    try:
+        return await asyncio.wait_for(
+            anyio.to_thread.run_sync(_forward_spool_apikey, spool, stop,
+                                     abandon_on_cancel=True),
+            timeout=_FORWARD_APIKEY_EXTRACT_TIMEOUT_S)
+    except asyncio.TimeoutError:
+        stop.set()
+        raise _ForwardExtractTimeout() from None
 
 
 _NODE_ALLOW_EXACT = ("/api/status", "/api/models", "/api/queue", "/api/gpu",
@@ -1923,6 +2016,10 @@ _FORWARD_REQUEST_DROP = frozenset({
     "x-tts-gateway-dispatched", "cookie",
     FORWARD_USER_HEADER.lower(), FORWARD_SIG_HEADER.lower(),
 }) | _FORWARD_HOP_BY_HOP
+# 受信放置/路由头前缀（小写）：客户端提供的同名头在构造上游请求时按前缀
+# 整体剥离（精确匹配集合无法枚举 x-aster-* 的全部变体）。这些头只能由中心
+# 在后续任务（任务 10）从 placement 记录注入，且必须在该过滤之后再注入。
+_FORWARD_TRUSTED_HEADER_PREFIX = "x-aster-"
 _FORWARD_USER_FIELDS = ("id", "username", "display_name")
 _FORWARD_USER_STR_MAX = 200
 _FORWARD_USER_B64_MAX = 4096
@@ -2659,6 +2756,7 @@ async def _center_forward_inner(request: Request, call_next, path: str,
     budget = _FORWARD_SPOOL_BUDGET
     spool = None
     state = {"transferred": False}
+    anon_source = None
     try:
         pre_ok = True if is_read_only else real_authed
         body_auth = False
@@ -2674,6 +2772,19 @@ async def _center_forward_inner(request: Request, call_next, path: str,
                 return JSONResponse({"error": "需要登录或 API Key"},
                                     status_code=401)
             body_auth = True
+            # 未鉴权暂存受独立的未鉴权磁盘上限与来源 IP 字节上限约束；
+            # 声明长度已可判定来源超限的请求在读体前拒绝且不落盘（429，与
+            # 累计超限同一语义）。声明超过单请求硬上限的仍交给 413 预检
+            anon_source = _forward_client_ip(request)
+            declared = _forward_declared_content_length(request)
+            if (declared is not None
+                    and declared <= int(budget.max_request_bytes)
+                    and budget.anon_ip_would_exceed(anon_source, declared)):
+                return _forward_spool_quota_response(
+                    forward_spool.SpoolQuotaExceeded(
+                        "per-source anonymous spool bytes exceeded",
+                        reason="anon_ip_disk_quota",
+                        limit=budget.anon_ip_disk_budget))
         elif is_read_only and not real_authed:
             # 只读 GET/HEAD 匿名无 body 兼容保持；声明有 body 直接拒绝，
             # 未声明时仅以 <=1MiB 内存暂存探测，任何实际 body 也拒绝（不落盘）
@@ -2692,10 +2803,12 @@ async def _center_forward_inner(request: Request, call_next, path: str,
                     timeout=_FORWARD_BODY_TIMEOUT_S, allow_disk=False)
             else:
                 # 认证请求与未预鉴权 JSON/无 Content-Type body-key 路径使用
-                # 相同通用暂存配额与 64MiB 上限
+                # 相同通用暂存配额与 64MiB 上限；未鉴权暂存的磁盘字节另计入
+                # 未鉴权（全局/每域/来源 IP）计量，校验成功后转入已鉴权
                 spool = await forward_spool.spool_request(
                     request, budget=budget, domain=domain,
-                    timeout=_FORWARD_BODY_TIMEOUT_S)
+                    timeout=_FORWARD_BODY_TIMEOUT_S,
+                    anon=body_auth, source=anon_source if body_auth else None)
         except forward_spool.SpoolTimeout:
             return JSONResponse({"error": "请求体读取超时"}, status_code=408)
         except forward_spool.SpoolTooLarge as e:
@@ -2705,8 +2818,7 @@ async def _center_forward_inner(request: Request, call_next, path: str,
             return JSONResponse(
                 {"error": "请求体过大", "limit": e.limit}, status_code=413)
         except forward_spool.SpoolQuotaExceeded as e:
-            return JSONResponse(
-                {"error": "暂存配额已满", "reason": e.reason}, status_code=429)
+            return _forward_spool_quota_response(e)
         except forward_spool.SpoolStorageError as e:
             return JSONResponse(
                 {"error": "暂存存储不可用", "reason": e.reason},
@@ -2720,12 +2832,11 @@ async def _center_forward_inner(request: Request, call_next, path: str,
                 return JSONResponse({"error": "需要登录或 API Key"},
                                     status_code=401)
         # 3) body apikey 兼容：接收完整后从暂存校验；落盘用流式扫描，
-        #    不整体读回内存；读盘故障按 503
+        #    不整体读回内存，且受总时限约束；读盘故障/提取超时按 503
         if body_auth:
             try:
                 if spool.on_disk:
-                    apikey = await run_in_threadpool(
-                        _forward_spool_apikey, spool)
+                    apikey = await _forward_extract_apikey_bounded(spool)
                     ok = False
                     if apikey:
                         try:
@@ -2734,6 +2845,10 @@ async def _center_forward_inner(request: Request, call_next, path: str,
                             ok = False
                 else:
                     ok = bool(_forward_auth_ok(request, spool.read_all()))
+            except _ForwardExtractTimeout:
+                return JSONResponse(
+                    {"error": "请求体校验超时", "reason": "body_auth_timeout"},
+                    status_code=503)
             except forward_spool.SpoolError as e:
                 return _forward_spool_error_response(e)
             except Exception:
@@ -2741,9 +2856,11 @@ async def _center_forward_inner(request: Request, call_next, path: str,
             if not ok:
                 return JSONResponse({"error": "需要登录或 API Key"},
                                     status_code=401)
-            # body apikey 验证成功：匿名/IP 预留原子升级为认证全局槽
+            # body apikey 验证成功：匿名/IP 预留原子升级为认证全局槽，
+            # 磁盘占用同步从未鉴权计量转入已鉴权计量
             if lease is not None:
                 lease.upgrade_to_authenticated()
+            spool.promote_to_authenticated()
         # 计数由外层在进入转发范围时建立；此处只负责 body/鉴权与后续转发。
         return await _center_forward_authorized(
             request, call_next, path, spool, lease, state)
@@ -2782,6 +2899,10 @@ async def _center_forward_authorized(request: Request, call_next, path: str,
         lk = k.lower()
         # 身份 payload/签名只允许中心生成：剥离客户端伪造头与标准 hop-by-hop 头
         if lk in _FORWARD_REQUEST_DROP or lk in conn_tokens:
+            continue
+        # 受信放置头（x-aster-*，大小写不敏感）客户端一律不得自带：与域/路径
+        # 无关地在此剥离；中心注入只能发生在本过滤之后（见上方常量说明）
+        if lk.startswith(_FORWARD_TRUSTED_HEADER_PREFIX):
             continue
         base_headers[k] = v
     sess_user = request.session.get("user") or {}
