@@ -16389,6 +16389,191 @@ def _node_obs_tts_models(gateway_snap=None):
     return out
 
 
+def _node_obs_img_models(domain, sched_targets=None, deadline=None, clock=None):
+    """按本地配置不可变组生成 IMG/VID 的 §12.4 模型级心跳（只读、不伪造）。
+
+    - 冷节点同样上报 available=true、active/queue=0 与双能力标志；
+    - active/queue/oldest_wait_s 只取实时 queue_sched 快照（真实排队/执行），
+      不从 `_IMG_GROUPS` 租约账本推算；
+    - loaded/actual_gpus 只反映真实驻留服务：共享 BFF 同一时刻只驻留一个
+      直连服务或 ComfyUI，账本里并存的多个 resident/active 组不得冒充并行
+      运行；实例池（Tela/k6）按真实存活槽位的用卡归属到对应组卡；
+    - 实际用卡未知或与组卡不一致时如实上报 loaded=false/actual_gpus=[]。
+    """
+    dom = str(domain or "").upper()
+    if dom not in ("IMG", "VID"):
+        return []
+    try:
+        cfg = _cluster_local_server_cfg()
+    except Exception:
+        return []
+    dcfg = (cfg.get("domains") or {}).get(dom) if isinstance(cfg, dict) else None
+    if not isinstance(dcfg, dict) or dcfg.get("enabled") is not True:
+        return []
+    try:
+        eff_rows = placement.effective_models(cfg, dom)
+    except Exception:
+        return []
+    targets = sched_targets if isinstance(sched_targets, dict) else {}
+    with _IMG_GROUPS_LOCK:
+        ledger = [copy.deepcopy(e) for e in _IMG_GROUPS.values()
+                  if isinstance(e, dict) and not e.get("orphan_only")]
+    with _cond:
+        loaded_svc = _state.get("loaded")
+    alive_cache = {}
+
+    def _alive(svc_key):
+        key = str(svc_key)
+        if key not in alive_cache:
+            try:
+                alive_cache[key] = bool(_svc_alive_cached(key))
+            except Exception:
+                alive_cache[key] = False
+        return alive_cache[key]
+
+    with _SERVICE_GPUS_LOCK:
+        svc_gpus = {}
+        for key, val in _SERVICE_GPUS.items():
+            try:
+                svc_gpus[key] = sorted(int(g) for g in (val or []))
+            except (TypeError, ValueError):
+                svc_gpus[key] = None
+    comfy_loaded_model = None
+    comfy_gpus = []
+    comfy_model = _comfy_state.get("model")
+    comfy_conf = _comfy_state.get("confirmed_model")
+    if (isinstance(comfy_conf, str) and comfy_conf
+            and comfy_conf == comfy_model):
+        timeout = 2.0
+        if deadline is not None:
+            clock = clock or time.monotonic
+            remaining = deadline - clock()
+            if remaining <= 0:
+                timeout = 0.0
+            else:
+                timeout = min(timeout, remaining)
+        alive = False
+        if timeout > 0:
+            try:
+                alive = bool(_comfy_running(timeout=timeout))
+            except Exception:
+                alive = False
+        if alive:
+            try:
+                vis = sorted(set(int(g) for g in _comfy_visible_gpus()))
+            except Exception:
+                vis = []
+            if vis:
+                comfy_loaded_model = comfy_conf
+                comfy_gpus = vis
+
+    def _model_queue(model):
+        active = 0
+        waiting = 0
+        oldest_values = []
+        for target, node in targets.items():
+            if not isinstance(target, str):
+                continue
+            if not (target.startswith("direct:")
+                    or target.startswith("comfy:")):
+                continue
+            if target.split(":", 1)[1] != model:
+                continue
+            if not isinstance(node, dict):
+                raise ValueError(f"调度目标快照不是对象: {target}")
+            active += _node_obs_nonneg_int(node.get("active"),
+                                           target + ".active")
+            node_waiting = _node_obs_nonneg_int(node.get("waiting"),
+                                                 target + ".waiting")
+            waiting += node_waiting
+            oldest = _node_obs_oldest_wait(node.get("oldest_wait_s"),
+                                            target + ".oldest_wait_s")
+            if node_waiting:
+                oldest_values.append(oldest)
+        oldest_wait = (_node_obs_oldest_max(oldest_values, waiting)
+                       if waiting else 0.0)
+        return active, waiting, float(oldest_wait)
+
+    def _group_runtime(model, gpus):
+        spec = MODELS.get(model) or {}
+        pool = _IMG_POOL_SERVICES.get(model)
+        if pool:
+            # 实例池：每个槽位独立服务，按真实存活实例的用卡匹配该组
+            for slot in pool:
+                if not _alive(slot):
+                    continue
+                cur = svc_gpus.get(slot)
+                if cur is not None and cur == gpus:
+                    return True, list(cur)
+        else:
+            svc_key = spec.get("svc")
+            if svc_key and svc_key != "comfy":
+                if loaded_svc == svc_key and _alive(svc_key):
+                    cur = svc_gpus.get(svc_key)
+                    if cur is not None and cur == gpus:
+                        return True, list(cur)
+        if comfy_loaded_model == model and comfy_gpus == gpus:
+            return True, list(comfy_gpus)
+        return False, []
+
+    out = []
+    for row in eff_rows:
+        if not isinstance(row, dict) or row.get("enabled") is not True:
+            continue
+        model = row.get("model")
+        if model not in MODELS:
+            continue
+        if model not in _CLUSTER_MODEL_DOMAINS.get(dom, ()):
+            continue
+        try:
+            groups = placement.group_candidates(cfg, dom, model, None)
+        except Exception:
+            groups = []
+        if not groups:
+            continue
+        try:
+            active_total, queue_total, oldest_total = _model_queue(model)
+        except Exception:
+            continue
+        for g in groups:
+            if not isinstance(g, dict):
+                continue
+            gid = g.get("group_id")
+            if not isinstance(gid, str) or not gid:
+                continue
+            try:
+                gpus = sorted(set(int(x) for x in (g.get("gpus") or [])))
+                workers = int(g.get("workers") or 0)
+            except (TypeError, ValueError):
+                continue
+            if not gpus or workers <= 0:
+                continue
+            matches = [e for e in ledger
+                       if e.get("model") == model
+                       and e.get("group_id") == gid]
+            stopping = bool(matches) and all(
+                bool(e.get("stopping") or e.get("releasing"))
+                for e in matches)
+            loaded, actual = _group_runtime(model, gpus)
+            entry = {
+                "model": model,
+                "group_id": gid,
+                "active": int(active_total if loaded else 0),
+                "queue": int(queue_total),
+                "oldest_wait_s": round(float(oldest_total), 3),
+                "workers": int(workers),
+                "available": bool(not stopping),
+                "loaded": bool(loaded),
+                "actual_gpus": list(actual),
+                "placement_adopt": 1,
+                "center_placement": 1,
+            }
+            if placement.parse_model_heartbeat(entry) is not None:
+                out.append(entry)
+    out.sort(key=lambda e: (e["model"], e["group_id"]))
+    return out
+
+
 def _node_obs_loaded_models(domain, deadline=None, clock=None):
     """只从现有快照映射已驻留模型；直连需健康确认，ComfyUI 需存活+加载确认。"""
     models = []
@@ -16527,8 +16712,12 @@ def _node_domain_observation(deadline=None, clock=None):
             if domain not in enabled_domains:
                 continue
             try:
-                out.append(_node_obs_from_targets(
-                    domain, sched_targets, deadline=deadline, clock=clock))
+                payload = _node_obs_from_targets(
+                    domain, sched_targets, deadline=deadline, clock=clock)
+                payload["models"] = _node_obs_img_models(
+                    domain, sched_targets=sched_targets,
+                    deadline=deadline, clock=clock)
+                out.append(payload)
             except Exception as e:
                 _cluster_hb_warn(
                     f"节点域观测跳过 {domain}: {type(e).__name__}: "

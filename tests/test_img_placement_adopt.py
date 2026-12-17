@@ -1345,3 +1345,158 @@ def test_superseded_same_gpu_entry_releases_while_new_binding_runs(monkeypatch):
     assert "/api/cluster/lease/release" in center.paths()
     imagehub._img_group_release_ref("lease-b")
 
+
+# ---------------------------------------------------------------------------
+# RED 组 4：共享 BFF 单驻留如实保留，不把账本并行冒充运行并行（IMG/VID 模型心跳）
+# ---------------------------------------------------------------------------
+
+def test_img_vid_model_heartbeat_cold_groups_available_and_parseable(monkeypatch):
+    monkeypatch.setitem(imagehub._settings, "img_models", {})
+    _configure_model(monkeypatch, "zimage", [0], {"0": 1}, 1)
+    _configure_model(monkeypatch, "qwen", [0, 1], {"0": 1, "1": 1}, 2,
+                     cards=2)
+    monkeypatch.setattr(imagehub, "_svc_alive_cached", lambda _k: False)
+    with imagehub._cond:
+        imagehub._state["loaded"] = None
+    entries = imagehub._node_obs_img_models("IMG", sched_targets={})
+    by = {(e["model"], e["group_id"]): e for e in entries}
+    assert len(by) == 2
+    z = by[("zimage", _group_id("IMG", "zimage", [0]))]
+    q = by[("qwen", _group_id("IMG", "qwen", [0, 1]))]
+    for e in (z, q):
+        assert e["loaded"] is False and e["actual_gpus"] == []
+        assert e["available"] is True
+        assert e["active"] == 0 and e["queue"] == 0
+        assert e["oldest_wait_s"] == 0.0
+        assert (e["placement_adopt"], e["center_placement"]) == (1, 1)
+        assert placement.parse_model_heartbeat(e) is not None
+    assert z["workers"] == 1 and q["workers"] == 2
+
+
+def test_img_model_heartbeat_does_not_treat_ledger_parallel_as_running_parallel(
+        monkeypatch):
+    """两组租约同时存在于账本，但共享 BFF 只驻留一个真实服务。"""
+    monkeypatch.setitem(imagehub._settings, "img_models", {})
+    _configure_model(monkeypatch, "zimage", [0], {"0": 1}, 1)
+    _configure_model(monkeypatch, "qwen", [1], {"1": 1}, 1)
+    center = _Center(lease_for=lambda p: "lease-" + p["model"])
+    ctx_z, center = _adopt_ctx(monkeypatch, "zimage", [0],
+                               placement_id="plc_hb_z", center=center)
+    ctx_q, center = _adopt_ctx(monkeypatch, "qwen", [1],
+                               placement_id="plc_hb_q", center=center)
+    assert ctx_z["lease_id"] == "lease-zimage"
+    assert ctx_q["lease_id"] == "lease-qwen"
+    # 账本里两组都标成 resident（并行记账），但真实 BFF 只运行 zimage
+    with imagehub._IMG_GROUPS_LOCK:
+        imagehub._IMG_GROUPS["lease-zimage"].update(
+            resident=True, svc="zimage", svc_gpus=[0])
+        imagehub._IMG_GROUPS["lease-qwen"].update(
+            resident=True, svc="qwen", svc_gpus=[1])
+    with imagehub._cond:
+        imagehub._state["loaded"] = "zimage"
+    imagehub._SERVICE_GPUS["zimage"] = [0]
+    imagehub._SERVICE_GPUS["qwen"] = [1]
+    monkeypatch.setattr(imagehub, "_svc_alive_cached",
+                        lambda k: k == "zimage")
+    monkeypatch.setattr(imagehub, "_comfy_running", lambda timeout=2: False)
+    targets = {
+        "direct:zimage": {"active": 1, "waiting": 0, "oldest_wait_s": 0.0},
+        "direct:qwen": {"active": 0, "waiting": 2, "oldest_wait_s": 4.5},
+    }
+    entries = imagehub._node_obs_img_models("IMG", sched_targets=targets)
+    by = {(e["model"], e["group_id"]): e for e in entries}
+    z = by[("zimage", _group_id("IMG", "zimage", [0]))]
+    q = by[("qwen", _group_id("IMG", "qwen", [1]))]
+    assert z["loaded"] is True and z["actual_gpus"] == [0]
+    assert z["active"] == 1 and z["queue"] == 0
+    # 账本有 qwen resident，但 qwen 服务并未运行：不得冒充并行加载/占卡
+    assert q["loaded"] is False and q["actual_gpus"] == []
+    assert q["active"] == 0 and q["queue"] == 2
+    assert q["oldest_wait_s"] == 4.5
+    assert z["group_id"] != q["group_id"]
+
+
+def test_img_model_heartbeat_comfy_and_wrong_gpu_not_loaded(monkeypatch):
+    monkeypatch.setitem(imagehub._settings, "img_models", {})
+    _configure_model(monkeypatch, "qwen", [0, 1], {"0": 1, "1": 1}, 2,
+                     cards=2)
+    _configure_model(monkeypatch, "zimage", [0], {"0": 1}, 1)
+    with imagehub._cond:
+        imagehub._state["loaded"] = "zimage"
+    # zimage 实际跑在 GPU1（与记录组 GPU0 不一致）：不得声称该组已加载
+    imagehub._SERVICE_GPUS["zimage"] = [1]
+    monkeypatch.setattr(imagehub, "_svc_alive_cached", lambda _k: True)
+    monkeypatch.setattr(imagehub, "_comfy_state",
+                        {"model": "qwen", "confirmed_model": "qwen"})
+    monkeypatch.setattr(imagehub, "_comfy_visible_gpus", lambda: [0, 1])
+    monkeypatch.setattr(imagehub, "_comfy_running", lambda timeout=2: True)
+    entries = imagehub._node_obs_img_models(
+        "IMG", sched_targets={"comfy:qwen": {
+            "active": 1, "waiting": 0, "oldest_wait_s": 0.0}})
+    by = {(e["model"], e["group_id"]): e for e in entries}
+    q = by[("qwen", _group_id("IMG", "qwen", [0, 1]))]
+    z = by[("zimage", _group_id("IMG", "zimage", [0]))]
+    assert q["loaded"] is True and q["actual_gpus"] == [0, 1]
+    assert q["active"] == 1
+    assert z["loaded"] is False and z["actual_gpus"] == []
+
+
+def test_domain_observation_attaches_img_vid_models(monkeypatch):
+    monkeypatch.setitem(imagehub._settings, "img_models", {})
+    _configure_model(monkeypatch, "zimage", [0], {"0": 1}, 1)
+    monkeypatch.setattr(imagehub, "_node_sched_targets", lambda: {})
+    monkeypatch.setattr(imagehub, "_node_obs_enabled_img_vid_domains",
+                        lambda: {"IMG"})
+    monkeypatch.setattr(imagehub, "_asr_queue_snapshot",
+                        lambda timeout=2.0: None)
+    monkeypatch.setattr(imagehub, "_gateway_queue_snapshot",
+                        lambda timeout=2: None)
+    monkeypatch.setattr(imagehub, "_gateway_health_snapshot",
+                        lambda base_url, timeout: None)
+    monkeypatch.setattr(imagehub, "_cluster_hb_warn", lambda msg: None)
+    monkeypatch.setattr(imagehub, "_svc_alive_cached", lambda _k: False)
+    with imagehub._cond:
+        imagehub._state["loaded"] = None
+    obs = {x["domain"]: x for x in imagehub._node_domain_observation()}
+    assert "IMG" in obs
+    models = obs["IMG"].get("models")
+    assert isinstance(models, list) and len(models) == 1
+    assert models[0]["model"] == "zimage"
+    assert models[0]["loaded"] is False
+    assert models[0]["actual_gpus"] == []
+    assert models[0]["available"] is True
+    assert placement.parse_model_heartbeat(models[0]) is not None
+
+
+def test_vid_pool_model_heartbeat_attributes_real_alive_slots(monkeypatch):
+    monkeypatch.setitem(imagehub._settings, "img_models", {})
+    _configure_model(monkeypatch, "h3v", [0, 1], {"0": 1, "1": 1}, 2,
+                     cards=1)
+    monkeypatch.setattr(imagehub, "_svc_alive_cached",
+                        lambda k: k in ("h3v", "h3v2"))
+    imagehub._SERVICE_GPUS["h3v"] = [0]
+    # h3v2 在账本/配置上存在但实际无记录用卡（未知）：不得声称已加载
+    imagehub._SERVICE_GPUS.pop("h3v2", None)
+    with imagehub._cond:
+        imagehub._state["loaded"] = "h3v"
+    entries = imagehub._node_obs_img_models(
+        "VID", sched_targets={"direct:h3v": {
+            "active": 1, "waiting": 1, "oldest_wait_s": 2.0}})
+    by = {tuple(e["actual_gpus"]): e for e in entries}
+    g0 = [e for e in entries if e["actual_gpus"] == [0]]
+    assert len(g0) == 1
+    assert g0[0]["group_id"] == _group_id("VID", "h3v", [0])
+    assert g0[0]["loaded"] is True and g0[0]["active"] == 1
+    assert g0[0]["queue"] == 1
+    g1 = [e for e in entries if e["group_id"] == _group_id("VID", "h3v", [1])]
+    assert len(g1) == 1
+    assert g1[0]["loaded"] is False and g1[0]["actual_gpus"] == []
+    assert g1[0]["available"] is True
+    for e in entries:
+        assert placement.parse_model_heartbeat(e) is not None
+    # 另一槽位真实记录 gpu1 后才算真实并行
+    imagehub._SERVICE_GPUS["h3v2"] = [1]
+    entries2 = imagehub._node_obs_img_models("VID")
+    g1b = [e for e in entries2
+           if e["group_id"] == _group_id("VID", "h3v", [1])][0]
+    assert g1b["loaded"] is True and g1b["actual_gpus"] == [1]
