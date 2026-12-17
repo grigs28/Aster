@@ -5892,7 +5892,12 @@ async def _forward_build_plan(request, path, method, spool, state, *,
                 except Exception:
                     logger.warning("多模型放置失败后撤销失败",
                                    exc_info=True)
-        if dom == "TTS" and len(set(tts_models)) > 1:
+        _multi_tts_routes = {
+            "/api/tts/synth_group", "/api/tts/synth_job",
+            "/api/tts/design_job", "/api/tts/clone_job",
+        }
+        if (dom == "TTS" and len(set(tts_models)) > 1
+                and str(path or "").rstrip("/") in _multi_tts_routes):
             uniq = sorted(set(tts_models))
             if len(uniq) > 16:
                 raise _ForwardRouteError(
@@ -14168,14 +14173,18 @@ def api_server_drain(sid: str, request: Request):
     _require_admin(request)
     if sid == "local":
         raise HTTPException(400, "本机不支持 drain（会中断自身服务）")
+    found = False
     with _SETTINGS_LOCK:
         lst = _servers_cfg()
         for s in lst:
             if (s or {}).get("id") == sid:
                 s["drain"] = True
                 _save_servers(lst)
-                _cluster_object_grants_purge(server_id=sid)
-                return {"ok": True}
+                found = True
+                break
+    if found:
+        _cluster_object_grants_purge(server_id=sid)
+        return {"ok": True}
     raise HTTPException(404, "服务器不存在")
 
 
@@ -16616,7 +16625,21 @@ except (TypeError, ValueError):
     _CLUSTER_OBJECT_GRANT_TTL_S = 7200.0
 
 
+_CLUSTER_OBJECT_GRANT_SCHEMA_KEYS = set()
+
+
 def _cluster_object_grant_ensure(conn):
+    _ck = (os.environ.get("IMAGEHUB_DB") or getattr(globals().get("_db_mod"), "DB_PATH", None)
+           or os.environ.get("IMAGEHUB_PG_HOST"),
+           os.environ.get("IMAGEHUB_PG_DB"), os.environ.get("IMAGEHUB_PG_SCHEMA"))
+    try:
+        _ck = ("local", DB_PATH, os.environ.get("IMAGEHUB_PG_HOST"),
+               os.environ.get("IMAGEHUB_PG_DB"),
+               os.environ.get("IMAGEHUB_PG_SCHEMA"))
+    except Exception:
+        pass
+    if _ck in _CLUSTER_OBJECT_GRANT_SCHEMA_KEYS:
+        return
     conn.execute(_CLUSTER_OBJECT_GRANT_DDL)
     try:
         conn.execute("CREATE INDEX IF NOT EXISTS "
@@ -16639,6 +16662,10 @@ def _cluster_object_grant_ensure(conn):
             if "epoch" not in cols:
                 conn.execute("ALTER TABLE cluster_object_grants ADD COLUMN "
                              "epoch BIGINT")
+    except Exception:
+        pass
+    try:
+        _CLUSTER_OBJECT_GRANT_SCHEMA_KEYS.add(_ck)
     except Exception:
         pass
 
@@ -16769,10 +16796,20 @@ def _cluster_object_grant_get(placement_id, server_id):
                 or int(lease.get("epoch") or 0) != ep
                 or float(lease.get("expires_at") or 0.0) <= now):
             return None
-        srv = _server_cfg_by_id(sid)
+        srv = None
+        for _esid, _ecfg in _cluster_server_entries():
+            if _esid == sid:
+                srv = _ecfg
+                break
         if (not isinstance(srv, dict) or srv.get("enabled", True) is not True
                 or srv.get("drain") is True):
             return None
+        _domains = srv.get("domains")
+        if isinstance(_domains, dict) and "TTS" in _domains:
+            _dc = _domains.get("TTS")
+            if _dc is False or (isinstance(_dc, dict)
+                                and _dc.get("enabled") is False):
+                return None
         return {"placement_id": pid, "server_id": sid,
                 "domain": "TTS", "owner": str(row[2] or ""),
                 "lease_id": lid, "epoch": ep}
@@ -16804,9 +16841,15 @@ def _cluster_object_resolve_placement(placement_id, server_id):
         p_state = None
     if isinstance(p_state, dict):
         st = p_state.get("state")
+        # 已 adopt 的 TTS 长同步请求可能超过 placement TTL 被 sweep 置
+        # EXPIRED（lease 仍 active、grant 有效）：允许走 grant 的完整
+        # active lease/epoch/server/expiry/enabled 校验；未 adopt/撤销/
+        # 失败仍直接 410。
         if st not in (placement_runtime.STATE_CENTER_FINISHED,
                       placement_runtime.STATE_DOMAIN_OWNED):
-            raise HTTPException(410, "placement 已撤销或过期")
+            if not (st == "CENTER_PLACEMENT_EXPIRED"
+                    and p_state.get("adopted") is True):
+                raise HTTPException(410, "placement 已撤销或过期")
         if str(p_state.get("server_id") or "") != str(server_id or ""):
             raise HTTPException(410, "placement 不属于当前节点")
     grant = _cluster_object_grant_get(placement_id, server_id)
@@ -20873,7 +20916,8 @@ async def _tts_not_admitted_handler(request, exc):
 async def _unhandled_exception_pre_admit_handler(request, exc):
     headers = {}
     try:
-        if _tts_header_str(request, _TTS_PLACE_HEADER):
+        if (APP_ROLE == "node"
+                and _tts_header_str(request, _TTS_PLACE_HEADER)):
             headers[_PRE_ADMIT_REJECT_HEADER] = "1"
     except Exception:
         pass
@@ -20892,7 +20936,8 @@ async def _http_exception_pre_admit_handler(request, exc):
     except Exception:
         pass
     try:
-        if (_tts_header_str(request, _TTS_PLACE_HEADER)
+        if (APP_ROLE == "node"
+                and _tts_header_str(request, _TTS_PLACE_HEADER)
                 and not any(str(k).lower() == _PRE_ADMIT_REJECT_HEADER.lower()
                             for k in headers)):
             headers[_PRE_ADMIT_REJECT_HEADER] = "1"
@@ -20907,7 +20952,7 @@ async def _http_exception_pre_admit_handler(request, exc):
 async def _tts_request_validation_handler(request, exc):
     pid = _tts_header_str(request, _TTS_PLACE_HEADER)
     resp = await request_validation_exception_handler(request, exc)
-    if pid:
+    if pid and APP_ROLE == "node":
         resp.headers[_PRE_ADMIT_REJECT_HEADER] = "1"
     return resp
 
@@ -28604,15 +28649,19 @@ def _tts_release_tokens(tokens):
 
 
 def _tts_release_ctx_extras(ctx):
-    if isinstance(ctx, dict):
-        _tts_release_tokens(ctx.get("extra_tokens") or [])
+    if not isinstance(ctx, dict):
+        return
+    toks = list(ctx.get("extra_tokens") or [])
+    ctx["extra_tokens"] = []
+    _tts_release_tokens(toks)
 
 
 def _tts_release_ctx_tokens(ctx):
     if not isinstance(ctx, dict):
         return
-    _tts_release_tokens(ctx.get("extra_tokens") or [])
+    _tts_release_ctx_extras(ctx)
     tok = ctx.get("token")
+    ctx["token"] = ""
     if tok:
         _tts_lease_put(tok)
 

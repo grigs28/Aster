@@ -3459,7 +3459,7 @@ class FixRound4CenterTests(_CenterBase):
                 "local_path": "/api/tts/audio/async.wav",
                 "status": "done"}]})
         self.assertEqual(res[0]["local_id"], "async.wav")
-        # 超过 600s 宽限后（长异步任务）：仍由管理器权威记录解析并注册成功
+        # 超过 600s 宽限后（TTS 长时异步）：由有界 grant 回落注册成功
         p["finished_at"] = time.time() - 10000
         p["closed_at"] = p["finished_at"]
         res2 = imagehub._cluster_objects_register_sync(
@@ -3468,6 +3468,27 @@ class FixRound4CenterTests(_CenterBase):
                 "local_path": "/api/tts/audio/late.wav",
                 "status": "done"}]})
         self.assertEqual(res2[0]["local_id"], "late.wav")
+        # I-R6-1：已 adopt 的 TTS placement 超 600s 被 sweep 置 EXPIRED，
+        # lease 仍 active/epoch/server 匹配/grant 有效时 grant 回退成功
+        p["state"] = "CENTER_PLACEMENT_EXPIRED"
+        p["adopted"] = True
+        res3 = imagehub._cluster_objects_register_sync(
+            "srv-a", {"placement_id": pids[0], "objects": [{
+                "kind": "audio", "local_id": "expired-adopted.wav",
+                "local_path": "/api/tts/audio/expired-adopted.wav",
+                "status": "done"}]})
+        self.assertEqual(res3[0]["local_id"], "expired-adopted.wav")
+        # lease 释放/撤销后 grant 回落 410（即使 placement 仍 EXPIRED+adopt）
+        with imagehub._cluster_cv:
+            imagehub._cluster_release_locked(
+                p["lease_id"], int(p["epoch"]))
+        with self.assertRaises(imagehub.HTTPException) as ei_rel:
+            imagehub._cluster_objects_register_sync(
+                "srv-a", {"placement_id": pids[0], "objects": [{
+                    "kind": "audio", "local_id": "revoked.wav",
+                    "local_path": "/api/tts/audio/revoked.wav",
+                    "status": "done"}]})
+        self.assertEqual(ei_rel.exception.status_code, 410)
         # 非法节点（server_id 不匹配）拒绝
         with self.assertRaises(imagehub.HTTPException) as ei:
             imagehub._cluster_objects_register_sync(
