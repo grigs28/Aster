@@ -5269,6 +5269,8 @@ def stop_service(svc_key):
     except Exception:
         pass
     _svc_health_set(svc_key, False)
+    _SERVICE_GPUS.pop(svc_key, None)
+    _img_group_release_svc(svc_key)   # 服务已停：绑定在它上面的组租约整组释放（Task8）
 
 
 def _service_pid_identity(pid, allow_zombie=False):
@@ -5414,6 +5416,7 @@ def start_service(svc_key, timeout=600):
                 logger.warning("k6 实例无法验证来源/令牌，停止后重启")
         if verified and _process_satisfies_pending():
             _svc_health_set(svc_key, True)
+            _img_record_service_gpus(svc_key, env=None)
             _cluster_cfg_mark_ready(start_domain, start_epoch, start_revision,
                                     svc_key=svc_key)
             return True
@@ -5435,6 +5438,10 @@ def start_service(svc_key, timeout=600):
     if svc_key == "h3v2" and not _img_gpus:
         # 第二 Tela 实例沿用 h3v 的选卡（第二个 GPU）
         _img_gpus = ((_settings.get("img_models") or {}).get("h3v") or {}).get("gpus") or []
+    if _img_ctx_overrides_gpus(svc_key):
+        # placement（Task8）：非实例池服务按组卡精确启动，真实服务用卡=组卡；
+        # 实例池实例由组卡选槽，仍按配置派生各实例的卡
+        _img_gpus = list(_img_placement_current()["gpus"])
     if svc_key in ("h3t", "h3v", "h3v2"):
         # Tela 容器按单卡运行，GPU 由设置页决定；h3v2 用另一张 0/1 卡
         if svc_key == "h3v2":
@@ -5571,6 +5578,7 @@ def start_service(svc_key, timeout=600):
                 allow_descendant=bool(svc.get("container"))):
             _k6_verify_or_stop(svc_key, svc["port"])
             _svc_health_set(svc_key, True)
+            _img_record_service_gpus(svc_key, env=env)
             _cluster_cfg_mark_ready(start_domain, start_epoch, start_revision,
                                     svc_key=svc_key)
             logger.info(f"服务 {svc_key} 就绪（{time.time()-t0:.0f}s）")
@@ -5585,6 +5593,7 @@ def start_service(svc_key, timeout=600):
                             allow_descendant=True):
                         _k6_verify_or_stop(svc_key, svc["port"])
                         _svc_health_set(svc_key, True)
+                        _img_record_service_gpus(svc_key, env=env)
                         _cluster_cfg_mark_ready(
                             start_domain, start_epoch, start_revision,
                             svc_key=svc_key)
@@ -5644,14 +5653,22 @@ def acquire_model(model_key):
         raise RuntimeError(f"模型 {model_key} 已禁用")
     _asr_release_for_image()
     svc_key = MODELS[model_key]["svc"]
+    reuse = False
     with _cond:
         while True:
             if _state["switching"]:
                 _cond.wait(); continue
             if _state["loaded"] == svc_key:
                 if _svc_alive_cached(svc_key):
-                    _state["active"] += 1
-                    return
+                    if _img_ctx_needs_restart(svc_key):
+                        # placement 组卡与当前驻留卡不一致：不得复用，等在途归零后
+                        # 在组卡上重启（不抢占）
+                        logger.info(f"{svc_key} 驻留卡与 placement 组卡不一致，按组卡重启")
+                        _state["loaded"] = None
+                    else:
+                        _state["active"] += 1
+                        reuse = True
+                        break
                 # 状态残留但服务已不在：按未加载处理，走切换流程
                 logger.warning(f"状态显示 {svc_key} 已加载，但服务无响应，重新启动")
                 _state["loaded"] = None
@@ -5661,6 +5678,9 @@ def acquire_model(model_key):
             _state["loaded"] = None
             _state["target"] = model_key
             break
+    if reuse:
+        _img_group_bind_ctx(svc_key)
+        return
     ok = False
     try:
         # 可选门控（默认关闭）：IMAGEHUB_GATE=1 时等 3.6 空闲再切换
@@ -5682,8 +5702,16 @@ def acquire_model(model_key):
             _cond.notify_all()
         if ok:
             _save_state(svc_key)
+        elif _img_placement_current() is not None:
+            # placement 组卡上启动失败：清掉可能残留的半启动实例，避免“未驻留却占卡”
+            try:
+                stop_service(svc_key)
+            except Exception:
+                logger.warning(f"{svc_key} 启动失败后清理残留实例失败",
+                               exc_info=True)
     if not ok:
         raise RuntimeError(f"模型 {model_key} 启动失败")
+    _img_group_bind_ctx(svc_key)
 
 
 def release_model():
@@ -6337,6 +6365,15 @@ def _comfy_running(timeout=2):
 
 def _stop_comfy():
     """直连模式下停掉 ComfyUI，避免显存冲突"""
+    try:
+        _stop_comfy_impl()
+    finally:
+        # ComfyUI 已停（或本就未运行）：绑定在它上面的组租约整组释放（Task8）
+        _img_group_release_svc("comfy")
+
+
+def _stop_comfy_impl():
+    """直连模式下停掉 ComfyUI，避免显存冲突"""
     _comfy_state["confirmed_model"] = None
     if not _comfy_running():
         return
@@ -6362,6 +6399,7 @@ def _run_comfy(model_key, prompt, w, h, seed):
         if not ensure_comfy():
             return {"model": model_key, "status": "error", "error": "ComfyUI 未就绪", "duration": 0}
         _comfy_prepare(model_key)
+        _img_group_bind_ctx("comfy")      # placement 组租约绑定到 ComfyUI（Task8）
         with _cond:
             # 开始生成就如实显示当前模型；原来只在生成成功后更新，
             # 生成期间状态条仍显示上一个模型（如已加载 flux2klein 却已在跑 nemotron）
@@ -7247,12 +7285,14 @@ class SlotPool:
     def slots(self):
         return list(self._slots_fn())
 
-    def acquire(self, timeout=120, what="实例"):
+    def acquire(self, timeout=120, what="实例", match=None):
+        """取一个空闲槽位；match(slot) 为真才可用（placement 按组卡选槽）。"""
         deadline = time.time() + timeout
         with self._cond:
             while True:
                 for slot in self._slots_fn():
-                    if self._active.get(slot, 0) == 0:
+                    if self._active.get(slot, 0) == 0 and (
+                            match is None or match(slot)):
                         self._active[slot] = 1
                         return slot
                 left = deadline - time.time()
@@ -7334,11 +7374,13 @@ def _video_worker_http(job_id, req, svc_key):
                 _video_set(job_id, status="starting", progress=0)
                 if svc_key == "h3v":
                     # Tela 池：每个实例独占一张卡；整机只保留池内服务
-                    pool_slot = _TELA_POOL.acquire(what="Tela 实例")
+                    pool_slot = _TELA_POOL.acquire(what="Tela 实例",
+                                                   match=_img_pool_slot_match())
                     work_svc = pool_slot
                 elif svc_key == "k6":
                     # k6 多实例：每张卡一个进程
-                    pool_slot = _K6_POOL.acquire(what="Kandinsky6 实例")
+                    pool_slot = _K6_POOL.acquire(what="Kandinsky6 实例",
+                                                 match=_img_pool_slot_match())
                     work_svc = pool_slot
                 else:
                     work_svc = svc_key
@@ -7353,6 +7395,7 @@ def _video_worker_http(job_id, req, svc_key):
                             if k not in keep:
                                 stop_service(k)
                         start_service(work_svc)
+                        _img_group_bind_ctx(work_svc)
                         with _cond:
                             _state["loaded"] = ("h3v" if svc_key == "h3v"
                                                 else "k6")
@@ -7660,22 +7703,30 @@ def _api_video_generations_impl(req: VideoReq, request: Request):
     jid = uuid.uuid4().hex[:12]
     api_call = bool(req.apikey) or bool(_api_key_user(request))
     store = (not api_call) or _api_store("video")
-    with _VIDEO_JOBS_LOCK:
-        _VIDEO_JOBS[jid] = {"id": jid, "model": vmodel,
-                            "status": "queued", "progress": 0,
-                            "store": store,
-                            "prompt": prompt, "size": f"{w}x{h}",
-                            "seconds": req.seconds, "frames": req.frames,
-                            # Tela 未传 steps 时服务端走默认 6 步；传了则按请求记录
-                            "steps": (6 if vmodel == "tela" and req.steps is None
-                                      else req.steps),
-                            "audio": audio, "seed": req.seed,
-                            "owner": _video_owner(req.apikey, request),
-                            "created": time.time()}
+    try:
+        with _VIDEO_JOBS_LOCK:
+            _VIDEO_JOBS[jid] = {"id": jid, "model": vmodel,
+                                "status": "queued", "progress": 0,
+                                "store": store,
+                                "prompt": prompt, "size": f"{w}x{h}",
+                                "seconds": req.seconds, "frames": req.frames,
+                                # Tela 未传 steps 时服务端走默认 6 步；传了则按请求记录
+                                "steps": (6 if vmodel == "tela" and req.steps is None
+                                          else req.steps),
+                                "audio": audio, "seed": req.seed,
+                                "owner": _video_owner(req.apikey, request),
+                                "created": time.time()}
+            if _pctx is not None:
+                _VIDEO_JOBS[jid]["placement"] = _pctx
+        threading.Thread(target=_video_worker, args=(jid, req),
+                         daemon=True).start()
+    except BaseException:
+        # 任务登记/线程启动失败：回滚 job 与 移交的租约引用，不能留下无主的 held 租约
+        with _VIDEO_JOBS_LOCK:
+            _VIDEO_JOBS.pop(jid, None)
         if _pctx is not None:
-            _VIDEO_JOBS[jid]["placement"] = _pctx
-    threading.Thread(target=_video_worker, args=(jid, req),
-                     daemon=True).start()
+            _img_group_release_ref(_pctx.get("lease_id"))
+        raise
     with _VIDEO_JOBS_LOCK:
         return _video_public(_VIDEO_JOBS[jid])
 
@@ -13592,6 +13643,7 @@ def _design_generate_impl(prompt, control_b64, control_type, strength, w, h, see
         if not ensure_comfy():
             raise HTTPException(503, "ComfyUI 未就绪（ControlNet 目前依赖 ComfyUI 后端）")
         _comfy_prepare("qwen")
+        _img_group_bind_ctx("comfy")          # placement 组租约绑定到 ComfyUI（Task8）
         with _cond:
             _state["comfy_loaded"] = "qwen"    # 设计走 qwen 底座的 ControlNet
         _apply_comfy_devices("qwen")           # 按设置分配 GPU
@@ -14318,6 +14370,7 @@ def _adopt_running_services():
                 with _cond:
                     _state["loaded"] = k
                 _svc_health_set(k, True)
+                _img_record_service_gpus(k, env=None)
                 _save_state(k)
                 logger.info(f"接管已在运行的服务: {k}")
                 return
@@ -18173,6 +18226,7 @@ _IMG_GROUP_RELEASE_LOCK = threading.Lock()
 _IMG_GROUP_THREADS = {}       # lease_id -> {"renew": Thread, "release": Thread}
 _IMG_GROUP_STOP = {}          # lease_id -> threading.Event
 _SERVICE_GPUS = {}            # svc_key -> start_service 实际使用的 GPU 列表（只读记录）
+_SERVICE_GPUS_LOCK = threading.RLock()
 _IMG_PLACEMENT_TLS = threading.local()
 # 实例池模型：模型键 -> 每卡一个实例的服务键（与 SlotPool 一致）
 _IMG_POOL_SERVICES = {"h3v": ("h3v", "h3v2"), "k6": ("k6", "k6b", "k6c", "k6d")}
@@ -18307,7 +18361,10 @@ def _img_group_binding_plan(meta, domain, backend=None):
     if pool:
         if len(gpus) != 1:
             raise PlacementNotAdmitted(400, pid, "实例池模型只接受单卡组")
-        slots = [s for s in pool if _img_svc_real_gpus(s) == gpus]
+        # 只在当前实际存在的池槽（按配置卡数）里按组卡选槽
+        active = set(_img_pool_active_slots(svc_key))
+        slots = [s for s in pool if s in active
+                 and _img_svc_real_gpus(s) == gpus]
         if not slots:
             raise PlacementNotAdmitted(400, pid, "placement 组卡不在本节点实例池")
         return {"svc": svc_key, "pool": True, "gpus": gpus, "slots": slots}
@@ -18332,6 +18389,85 @@ def _img_placement_tls_clear():
             pass
 
 
+def _img_ctx_targets(svc_key):
+    """当前 placement 上下文是否要求由该（非实例池）服务承载。"""
+    ctx = _img_placement_current()
+    if ctx is None:
+        return False
+    plan = ctx.get("plan") or {}
+    return plan.get("svc") == svc_key and not plan.get("pool")
+
+
+def _img_ctx_overrides_gpus(svc_key):
+    return _img_ctx_targets(svc_key) and bool(_img_placement_current().get("gpus"))
+
+
+def _img_ctx_needs_restart(svc_key):
+    """驻留实例的实际用卡与 placement 组卡不一致（或未知）时不得复用。"""
+    if not _img_ctx_targets(svc_key):
+        return False
+    with _SERVICE_GPUS_LOCK:
+        cur = _SERVICE_GPUS.get(svc_key)
+    return (cur is None
+            or sorted(int(g) for g in cur)
+            != sorted(int(g) for g in _img_placement_current()["gpus"]))
+
+
+def _img_pool_slot_match():
+    """实例池按组卡选槽：只在 placement 上下文且模型为实例池模型时限定槽位。"""
+    ctx = _img_placement_current()
+    if ctx is None:
+        return None
+    plan = ctx.get("plan") or {}
+    if not plan.get("pool"):
+        return None
+    allowed = set(plan.get("slots") or [])
+    return lambda slot: slot in allowed
+
+
+def _img_record_service_gpus(svc_key, env=None):
+    """记录服务实例实际使用的 GPU：优先本次启动 env，其次 /proc/<pid>/environ；
+    读取不到则不记录（调用方按“用卡未知”处理）。"""
+    gpus = None
+    if env is not None:
+        gpus = _img_gpus_from_env(svc_key, env)
+    else:
+        try:
+            pid = _read_pid(svc_key)
+        except Exception:
+            pid = None
+        if pid:
+            try:
+                with open(f"/proc/{int(pid)}/environ", "rb") as f:
+                    items = f.read().split(b"\0")
+                proc_env = {}
+                for item in items:
+                    if b"=" in item:
+                        k, v = item.split(b"=", 1)
+                        try:
+                            proc_env[k.decode("ascii", "ignore")] = v.decode(
+                                "ascii", "ignore")
+                        except Exception:
+                            continue
+                gpus = _img_gpus_from_env(svc_key, proc_env)
+            except Exception:
+                gpus = None
+    if not gpus:
+        return
+    with _SERVICE_GPUS_LOCK:
+        _SERVICE_GPUS[svc_key] = list(gpus)
+
+
+def _img_gpus_from_env(svc_key, env):
+    if not isinstance(env, dict):
+        return []
+    if svc_key in ("h3t", "h3v", "h3v2"):
+        return _img_int_gpus(env.get("TELA_GPU"))
+    if svc_key == "h3ray":
+        return _img_int_gpus(env.get("RAYLIGHT_GPUS"))
+    return _img_int_gpus(env.get("CUDA_VISIBLE_DEVICES"))
+
+
 @contextlib.contextmanager
 def _img_placement_scope(ctx):
     """worker 线程接管请求线程移交的 placement 上下文（不再 adopt）。"""
@@ -18354,6 +18490,7 @@ def _img_group_new_entry_locked(meta, dom, plan, lid, ep, exp, users=1,
         "placement_id": meta["placement_id"],
         "users": int(users), "resident": bool(resident), "svc": None,
         "svc_gpus": [], "pool": bool(plan.get("pool")),
+        "plan_svc": (plan or {}).get("svc"),
         "accepting": True, "stopping": False, "releasing": False,
         "center_released": False,
         "orphan_only": bool(orphan_only), "created": time.time(),
@@ -18493,82 +18630,90 @@ def _img_adopt_placement(request, domain, model=None, backend=None):
         "gpus": list(meta["gpus"]), "workers": int(meta["workers"]),
         "mem_budget_mb": int(meta["mem_budget_mb"]),
     }
-    _IMG_PLACEMENT_TLS.adopting = True
+    # 与整组释放串行化：adopt 的中心调用与本地安装期间不得有同租约的 release 在途；
+    # 孤儿 entry 的释放重试在锁外启动（重试线程自行获取释放锁）
+    pending_orphans = []
     try:
-        d = _center_lease_post("/api/cluster/lease/adopt", payload, timeout=15)
-    except urllib.error.HTTPError as e:
-        # 中心明确返回错误：adopt 未成功、节点未执行；节点契约只允许
-        # 400/429/503，404/409/410 映射为 400（不原样透传）。
-        if e.code in (404, 409, 410):
-            status = 400
-        elif e.code in (400, 429, 503):
-            status = e.code
-        else:
-            status = 503
-        logger.warning(f"IMG/VID adopt 失败: HTTP {e.code}")
-        raise PlacementNotAdmitted(status, pid, f"adopt HTTP {e.code}") from e
-    except Exception as e:
-        # 网络超时/断连：中心 adopt 结果不明，绝不能伪称未接单（否则中心可能重试）
-        logger.warning(f"IMG/VID adopt 结果不明: {str(e)[:160]}")
-        raise _ImgAdoptUncertain(503, "adopt 结果不明（中心响应丢失）") from e
-    finally:
-        _IMG_PLACEMENT_TLS.adopting = False
-    if not isinstance(d, dict) or d.get("ok") is not True:
-        raise _ImgAdoptUncertain(502, "adopt 响应非法")
-    lid = d.get("lease_id")
-    ep = d.get("epoch")
-    exp = d.get("expires_at")
-    lid_ok = (isinstance(lid, str) and bool(lid) and len(lid) <= 128
-              and not any(ord(c) < 32 or ord(c) == 127 for c in lid))
-    ep_ok = (not isinstance(ep, bool) and isinstance(ep, int) and ep >= 0)
-    exp_ok = (not isinstance(exp, bool)
-              and isinstance(exp, (int, float))
-              and math.isfinite(float(exp)) and float(exp) >= 0)
-    shape_ok = (
-        str(d.get("domain") or "").upper() == dom
-        and d.get("model") == meta["model"]
-        and d.get("group_id") == meta["group_id"]
-        and list(d.get("gpus") or []) == list(meta["gpus"])
-        and d.get("workers") == int(meta["workers"])
-        and d.get("mem_budget_mb") == int(meta["mem_budget_mb"]))
-    if not (lid_ok and ep_ok and exp_ok and shape_ok):
-        # 中心已返回成功，节点必须保留可释放本地 entry 并安排回收，不能回 not_admitted
-        orphan = None
-        if lid_ok and ep_ok:
+        with _IMG_GROUP_RELEASE_LOCK:
+            _IMG_PLACEMENT_TLS.adopting = True
+            try:
+                d = _center_lease_post("/api/cluster/lease/adopt", payload, timeout=15)
+            except urllib.error.HTTPError as e:
+                # 中心明确返回错误：adopt 未成功、节点未执行；节点契约只允许
+                # 400/429/503，404/409/410 映射为 400（不原样透传）。
+                if e.code in (404, 409, 410):
+                    status = 400
+                elif e.code in (400, 429, 503):
+                    status = e.code
+                else:
+                    status = 503
+                logger.warning(f"IMG/VID adopt 失败: HTTP {e.code}")
+                raise PlacementNotAdmitted(status, pid, f"adopt HTTP {e.code}") from e
+            except Exception as e:
+                # 网络超时/断连：中心 adopt 结果不明，绝不能伪称未接单（否则中心可能重试）
+                logger.warning(f"IMG/VID adopt 结果不明: {str(e)[:160]}")
+                raise _ImgAdoptUncertain(503, "adopt 结果不明（中心响应丢失）") from e
+            finally:
+                _IMG_PLACEMENT_TLS.adopting = False
+            if not isinstance(d, dict) or d.get("ok") is not True:
+                raise _ImgAdoptUncertain(502, "adopt 响应非法")
+            lid = d.get("lease_id")
+            ep = d.get("epoch")
+            exp = d.get("expires_at")
+            lid_ok = (isinstance(lid, str) and bool(lid) and len(lid) <= 128
+                      and not any(ord(c) < 32 or ord(c) == 127 for c in lid))
+            ep_ok = (not isinstance(ep, bool) and isinstance(ep, int) and ep >= 0)
+            exp_ok = (not isinstance(exp, bool)
+                      and isinstance(exp, (int, float))
+                      and math.isfinite(float(exp)) and float(exp) >= 0)
+            shape_ok = (
+                str(d.get("domain") or "").upper() == dom
+                and d.get("model") == meta["model"]
+                and d.get("group_id") == meta["group_id"]
+                and list(d.get("gpus") or []) == list(meta["gpus"])
+                and d.get("workers") == int(meta["workers"])
+                and d.get("mem_budget_mb") == int(meta["mem_budget_mb"]))
+            if not (lid_ok and ep_ok and exp_ok and shape_ok):
+                # 中心已返回成功，节点必须保留可释放本地 entry 并安排回收，不能回 not_admitted
+                orphan = None
+                if lid_ok and ep_ok:
+                    with _IMG_GROUPS_LOCK:
+                        if lid not in _IMG_GROUPS:
+                            orphan = _img_group_new_entry_locked(
+                                meta, dom, plan, lid, ep,
+                                float(exp) if exp_ok else 0.0, users=0,
+                                resident=False, orphan_only=True)
+                if orphan is not None:
+                    pending_orphans.append(orphan)
+                raise _ImgAdoptUncertain(
+                    502, "adopt 响应形状不匹配，已保留本地待释放记录")
             with _IMG_GROUPS_LOCK:
-                if lid not in _IMG_GROUPS:
+                entry = _IMG_GROUPS.get(lid)
+                if entry is not None and int(entry.get("epoch") or 0) != int(ep):
+                    # 旧 epoch 账本保留；为新 epoch 建隔离可释放 entry
                     orphan = _img_group_new_entry_locked(
-                        meta, dom, plan, lid, ep,
-                        float(exp) if exp_ok else 0.0, users=0,
-                        resident=False, orphan_only=True)
-        if orphan is not None:
-            _img_group_start_release_retry(orphan)
-        raise _ImgAdoptUncertain(
-            502, "adopt 响应形状不匹配，已保留本地待释放记录")
-    with _IMG_GROUPS_LOCK:
-        entry = _IMG_GROUPS.get(lid)
-        if entry is not None and int(entry.get("epoch") or 0) != int(ep):
-            # 旧 epoch 账本保留；为新 epoch 建隔离可释放 entry
-            orphan = _img_group_new_entry_locked(
-                meta, dom, plan, lid, ep, float(exp), users=0,
-                resident=False, orphan_only=True,
-                store_key=f"{lid}:{int(ep)}")
-            _img_group_start_release_retry(copy.deepcopy(orphan))
-            raise _ImgAdoptUncertain(409, "同 lease_id epoch 不匹配")
-        if entry is None:
-            entry = _img_group_new_entry_locked(
-                meta, dom, plan, lid, ep, float(exp), users=1)
-        else:
-            # 中心已确认该租约有效：取消进行中的释放，恢复接单
-            entry["users"] = int(entry.get("users") or 0) + 1
-            entry["expires"] = max(float(entry.get("expires") or 0.0),
-                                   float(exp))
-            entry["accepting"] = True
-            entry["stopping"] = False
-            entry["releasing"] = False
-            ev = _IMG_GROUP_STOP.get(lid)
-            if ev is not None:
-                ev.set()
+                        meta, dom, plan, lid, ep, float(exp), users=0,
+                        resident=False, orphan_only=True,
+                        store_key=f"{lid}:{int(ep)}")
+                    pending_orphans.append(copy.deepcopy(orphan))
+                    raise _ImgAdoptUncertain(409, "同 lease_id epoch 不匹配")
+                if entry is None:
+                    entry = _img_group_new_entry_locked(
+                        meta, dom, plan, lid, ep, float(exp), users=1)
+                else:
+                    # 中心已确认该租约有效：取消进行中的释放，恢复接单
+                    entry["users"] = int(entry.get("users") or 0) + 1
+                    entry["expires"] = max(float(entry.get("expires") or 0.0),
+                                           float(exp))
+                    entry["accepting"] = True
+                    entry["stopping"] = False
+                    entry["releasing"] = False
+                    ev = _IMG_GROUP_STOP.get(lid)
+                    if ev is not None:
+                        ev.set()
+    finally:
+        while pending_orphans:
+            _img_group_start_release_retry(pending_orphans.pop(0))
     _img_group_start_renewer(entry)
     ctx = {
         "placement_id": pid, "request_id": meta["request_id"],
@@ -18658,32 +18803,22 @@ def _img_group_release_ref(lease_id):
 
 
 def _img_group_bind_ctx(svc_key):
-    """服务已为当前 placement 请求驻留：把组租约绑定到该服务（替换同服务旧组）。
-    只有请求线程内（placement 上下文存在）才生效；legacy 无上下文直接返回。"""
+    """服务已为当前 placement 请求驻留：把组租约绑定到该服务（记录实际用卡）。
+    只有请求线程内（placement 上下文存在）才生效；legacy 无上下文直接返回。
+    同服务旧组的替换由 stop_service/_stop_comfy 钩子完成（服务停止即释放）。"""
     ctx = _img_placement_current()
     if ctx is None:
         return
     lid = str(ctx.get("lease_id") or "")
-    replaced = []
     with _IMG_GROUPS_LOCK:
-        entry = _IMG_GROUPS.get(lid)
+        entry = _img_group_lookup_locked(lid, ctx.get("epoch"))
         if entry is None or entry.get("orphan_only"):
             return
-        for other in list(_IMG_GROUPS.values()):
-            if other is entry:
-                continue
-            if other.get("svc") != svc_key:
-                continue
-            if svc_key == "comfy" and other.get("model") == entry.get("model"):
-                continue
-            other["releasing"] = True
-            other["stopping"] = True
-            replaced.append(copy.deepcopy(other))
+        with _SERVICE_GPUS_LOCK:
+            actual = _SERVICE_GPUS.get(svc_key)
         entry["resident"] = True
         entry["svc"] = svc_key
-        entry["svc_gpus"] = list(_SERVICE_GPUS.get(svc_key) or ctx.get("gpus") or [])
-    for item in replaced:
-        _img_group_start_release_retry(item)
+        entry["svc_gpus"] = list(actual or ctx.get("gpus") or [])
 
 
 def _img_group_release_svc(svc_key):
@@ -18740,17 +18875,80 @@ def _img_group_release_retry(lid, ep, key=None):
             return
 
 
-def _img_group_release_verified(entry):
-    """整组释放前核验：绑定在组卡上的服务已不在这些卡上运行。
+def _img_containers_stopped(containers):
+    """docker inspect 确认容器已停止/不存在；docker 不可用或状态未知返回 None。"""
+    for name in containers:
+        if not name:
+            continue
+        try:
+            r = subprocess.run(
+                ["/usr/bin/docker", "inspect", "-f", "{{.State.Running}}",
+                 str(name)], capture_output=True, text=True, timeout=15)
+        except Exception:
+            return None
+        out = (r.stdout or "").strip().lower()
+        if r.returncode == 0:
+            if out != "false":
+                return False
+            continue
+        if "no such object" in (r.stderr or "").lower():
+            continue          # 容器不存在：视为已停止
+        return None
+    return True
 
-    - 服务已停：组卡上不得再有该服务的残留计算进程（nvidia-smi 不可用则不确认）；
-    - 服务仍在但已换到不重叠的卡（同模型换组重启）：本组卡视为已让出；
-    - 未驻留/孤儿：没有为它加载任何资源。
+
+def _img_group_gpus_clear(gpus):
+    """组卡上不得有任何计算进程（fail-closed：nvidia-smi 不可用即不确认）。"""
+    apps = _tts_gpu_compute_apps()
+    if apps is None:
+        return False
+    for _pid, idx in apps:
+        if idx in gpus:
+            return False
+    return True
+
+
+def _img_group_svc_slots(svc_key):
+    return _IMG_POOL_SERVICES.get(svc_key, (svc_key,))
+
+
+def _img_pool_active_slots(svc_key):
+    """实例池当前实际存在的槽（与 SlotPool 的 slots_fn 一致）。"""
+    try:
+        if svc_key == "h3v":
+            return list(_tela_pool_services())
+        if svc_key == "k6":
+            return list(_k6_pool_services())
+    except Exception:
+        return []
+    return [svc_key]
+
+
+def _img_group_release_verified(entry):
+    """整组释放前核验（fail-closed）：
+
+    - 从未绑定任何服务且其方案服务未在组卡上启动过：没有为它加载资源；
+    - ComfyUI 仍在组卡上运行、或组卡上仍有计算进程：未释放；
+    - 直连/实例池服务：该服务（及同模型池槽）仍在组卡上运行或用卡未知：未释放；
+      容器服务还须 docker inspect 确认已停止；
+    - nvidia-smi 不可用（无法核验）一律不确认，保留 entry 待重试/人工确认。
     """
-    svc_key = entry.get("svc")
     gpus = set(int(g) for g in (entry.get("gpus") or []))
+    svc_key = entry.get("svc")
+    plan_svc = entry.get("plan_svc")
     if not svc_key:
-        return True
+        if not plan_svc:
+            return True                      # 无绑定方案（孤儿）：从未触碰资源
+        # 从未绑定的条目：其方案服务（含同模型池槽）若仍在组卡上运行或用卡未知，
+        # 不得按“未驻留”放行（启动失败路径已由 acquire_model 清理残留实例）
+        for slot in _img_group_svc_slots(plan_svc):
+            if not svc_alive(slot, timeout=2):
+                continue
+            with _SERVICE_GPUS_LOCK:
+                cur = _SERVICE_GPUS.get(slot)
+            if cur is None or set(int(g) for g in cur) & gpus:
+                return False
+        return _img_group_gpus_clear(gpus)
     if svc_key == "comfy":
         if _comfy_running(2):
             try:
@@ -18759,34 +18957,22 @@ def _img_group_release_verified(entry):
                 return False
             if vis & gpus:
                 return False
-        return _img_group_gpus_clear(gpus, "ComfyUI")
-    svc = SERVICES.get(svc_key) or {}
-    marker = svc.get("app") or os.path.basename(
-        (svc.get("cmd") or [""])[0] or "")
-    if svc_alive(svc_key, timeout=2):
-        cur = _SERVICE_GPUS.get(svc_key)
-        if cur is None or set(int(g) for g in cur) & gpus:
-            return False
-        return True
-    if svc.get("container"):
-        # 容器以 docker stop + 健康端口不可达为准（容器内进程 argv 不可读）
-        return True
-    return _img_group_gpus_clear(gpus, marker)
-
-
-def _img_group_gpus_clear(gpus, marker):
-    apps = _tts_gpu_compute_apps()
-    if apps is None:
-        return False
-    for pid, idx in apps:
-        if idx not in gpus:
+        return _img_group_gpus_clear(gpus)
+    for slot in _img_group_svc_slots(svc_key):
+        if not svc_alive(slot, timeout=2):
             continue
-        argv = _read_proc_argv(pid)
-        if not argv:
-            return False
-        if marker and marker in " ".join(str(a) for a in argv):
-            return False
-    return True
+        with _SERVICE_GPUS_LOCK:
+            cur = _SERVICE_GPUS.get(slot)
+        if cur is None or set(int(g) for g in cur) & gpus:
+            return False                   # 仍在组卡上运行，或用卡未知
+    containers = []
+    for slot in _img_group_svc_slots(svc_key):
+        svc = SERVICES.get(slot) or {}
+        if svc.get("container"):
+            containers.append(svc["container"])
+    if containers and _img_containers_stopped(containers) is not True:
+        return False
+    return _img_group_gpus_clear(gpus)
 
 
 def _img_center_release_group_lease(entry):
@@ -18802,7 +18988,11 @@ def _img_center_release_group_lease(entry):
 
 
 def _img_group_release_once(entry):
-    """未驻留/孤儿：只回收中心租约；已驻留：卸载核验 -> 中心整组 release。"""
+    """未驻留/孤儿：只回收中心租约；已驻留：卸载核验 -> 中心整组 release。
+
+    核验在锁外执行（可能访问 nvidia-smi/docker/端口），向中心 release 前重新加锁
+    确认 entry 仍存在、仍在释放、引用为 0、epoch 一致，否则放弃（防 TOCTOU）。
+    """
     lid = str(entry.get("id") or "")
     ep = int(entry.get("epoch") or 0)
     with _IMG_GROUPS_LOCK:
@@ -18813,6 +19003,14 @@ def _img_group_release_once(entry):
     if snap.get("resident") and not snap.get("orphan_only"):
         if not _img_group_release_verified(snap):
             raise RuntimeError("IMG/VID 组服务/显存未确认释放")
+    elif not snap.get("orphan_only"):
+        if not _img_group_release_verified(snap):
+            raise RuntimeError("IMG/VID 组卡未确认空闲")
+    with _IMG_GROUPS_LOCK:
+        cur = _img_group_lookup_locked(lid, ep)
+        if (cur is None or not cur.get("releasing") or cur.get("users")
+                or int(cur.get("epoch") or 0) != ep):
+            return                          # 已被重新 adopt/撤销释放：放弃
     _img_center_release_group_lease(snap)
     with _IMG_GROUPS_LOCK:
         cur = _img_group_lookup_locked(lid, ep)
@@ -18834,6 +19032,8 @@ def _img_group_finish_release(lid, ep):
 
 
 def _img_group_release_current(lid, ep):
+    """整组释放（单飞）：全程持 _IMG_GROUP_RELEASE_LOCK，与 adopt 串行化，
+    释放期间不得被重新 adopt。"""
     with _IMG_GROUP_RELEASE_LOCK:
         with _IMG_GROUPS_LOCK:
             cur = _img_group_lookup_locked(lid, ep)
