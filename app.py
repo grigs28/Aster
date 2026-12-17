@@ -594,7 +594,8 @@ def _clean_img_models(raw, allowed_gpus=None):
                   else _gpu_indices())
     out = {}
     for m, cfg in (raw or {}).items():
-        if m not in IMG_MODELS and m != "k6":
+        if m not in IMG_MODELS and m not in (
+                "k6", "flux2klein", "nemotron"):
             continue
         gpus = []
         for g in (cfg or {}).get("gpus") or []:
@@ -13960,7 +13961,8 @@ def _local_domain_on(k):
 _MODEL_ENABLED_KEYS = tuple(IMG_MODELS) + ("flux2klein", "nemotron")
 
 _CLUSTER_MODEL_DOMAINS = {
-    "IMG": tuple(m for m in IMG_MODELS if m not in ("h3v", "h3ray")),
+    "IMG": tuple(m for m in IMG_MODELS if m not in ("h3v", "h3ray"))
+           + ("flux2klein", "nemotron"),
     "VID": ("h3v", "h3ray", "k6"),
     "TTS": TTS_CFG_MODELS,
     "ASR": ASR_CFG_MODELS,
@@ -15636,6 +15638,80 @@ def _cluster_domain_shapes(server):
     return out
 
 
+_COMFY_ONLY_IMG_MODELS = ("flux2klein", "nemotron")
+
+
+def _enrich_comfy_only_img_cfg(cfg):
+    """为仅通过 model_enabled 启用的 ComfyUI-only IMG 模型补齐隐式共享组行。
+
+    ComfyUI-only 模型复用 ComfyUI 可见 GPU（启用 IMG 模型 gpus 并集，缺省 0,1），
+    整组占用全部可见卡（cards=N）以避免半组/跨卡不一致；显式配置行保持不变。
+    """
+    if not isinstance(cfg, dict):
+        return cfg
+    domains = cfg.get("domains")
+    if not isinstance(domains, dict):
+        return cfg
+    img = domains.get("IMG")
+    if not isinstance(img, dict) or img.get("enabled") is not True:
+        return cfg
+    models = img.get("models")
+    if not isinstance(models, dict):
+        models = {}
+    me = img.get("model_enabled")
+    me = me if isinstance(me, dict) else {}
+
+    def _row_enabled(m, row):
+        if isinstance(row, dict) and isinstance(row.get("enabled"), bool):
+            return bool(row["enabled"])
+        if isinstance(me.get(m), bool):
+            return bool(me[m])
+        return bool(row) if isinstance(row, dict) else False
+
+    need_synth = []
+    for cm in _COMFY_ONLY_IMG_MODELS:
+        row = models.get(cm)
+        if isinstance(row, dict) and row.get("gpus"):
+            continue
+        if isinstance(me.get(cm), bool):
+            enabled = bool(me[cm])
+        elif isinstance(row, dict) and isinstance(row.get("enabled"), bool):
+            enabled = bool(row["enabled"])
+        else:
+            enabled = False
+        if enabled:
+            need_synth.append(cm)
+    if not need_synth:
+        return cfg
+    vis = set()
+    for m, row in models.items():
+        if m in need_synth or not isinstance(row, dict):
+            continue
+        if not _row_enabled(m, row):
+            continue
+        for g in (row.get("gpus") or []):
+            try:
+                g = int(g)
+            except (TypeError, ValueError):
+                continue
+            if g >= 0:
+                vis.add(g)
+    gpus = sorted(vis) if vis else [0, 1]
+    new_cfg = copy.deepcopy(cfg)
+    new_models = new_cfg.setdefault("domains", {}).setdefault(
+        "IMG", {}).setdefault("models", {})
+    for cm in need_synth:
+        base = models.get(cm) if isinstance(models.get(cm), dict) else {}
+        item = {"enabled": True, "gpus": list(gpus), "workers": 1,
+                "workers_map": {str(g): 1 for g in gpus},
+                "cards": max(1, len(gpus)), "concurrency": 1}
+        for k in ("mem", "mem_budget_mb"):
+            if isinstance(base.get(k), int) and not isinstance(base.get(k), bool):
+                item[k] = base[k]
+        new_models[cm] = item
+    return new_cfg
+
+
 def _cluster_local_server_cfg():
     """把本机 settings 整理成与远端 server 同构的只读形状来源。"""
     img_models = _settings.get("img_models")
@@ -15654,7 +15730,7 @@ def _cluster_local_server_cfg():
         allowed = _CLUSTER_MODEL_DOMAINS.get(domain, ())
         return {m: cfg for m, cfg in src.items() if m in allowed}
 
-    return {
+    cfg = {
         "id": "local",
         "reserved_gpus": list(_settings.get("reserved_gpus") or []),
         "domains": {
@@ -15677,6 +15753,7 @@ def _cluster_local_server_cfg():
                           "models": copy.deepcopy(paddleocr_models)},
         },
     }
+    return _enrich_comfy_only_img_cfg(cfg)
 
 
 def _cluster_slot_view(server_id, agent_status, leases):
@@ -17332,7 +17409,7 @@ def _cluster_server_entries():
         if not sid or sid in seen:
             continue
         seen.add(sid)
-        out.append((sid, s))
+        out.append((sid, _enrich_comfy_only_img_cfg(copy.deepcopy(s))))
     return out
 
 
