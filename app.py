@@ -23807,10 +23807,15 @@ def _node_obs_tts_models(gateway_snap=None):
                     if gpu is not None and gpu in set(gpus):
                         actual.append(gpu)
                 actual_gpus = sorted(set(actual))
-                loaded = bool(ready_all and len(specs) == workers
+                spec_gpus = sorted({int(w.get("gpu") or 0) for w in specs})
+                shape_ok = (bool(specs) and len(specs) == workers
+                            and spec_gpus == gpus)
+                loaded = bool(ready_all and shape_ok
                               and actual_gpus == gpus)
                 worker_count = workers
-                available = not stopping and bool(specs)
+                # 可用能力必须真实：本地 TTS_WORKERS 能精确绑定组卡/worker 数
+                # 才 available；配置不一致时 available=false（不反复 400 not_admitted）
+                available = bool(not stopping and shape_ok)
                 oldest_wait_s = round(float(oldest), 3)
             else:
                 item = snap_groups.get((model, gid))

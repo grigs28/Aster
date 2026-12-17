@@ -3337,3 +3337,33 @@ def test_fi7_internal_group_unload_missing_entry_stops_legacy_or_fails(
     with pytest.raises(imagehub.HTTPException) as ei:
         imagehub.api_tts_unload(_request(_trusted_internal_headers(gpus=(1,))))
     assert ei.value.status_code == 503
+
+
+# ---------------------------------------------------------------------------
+# Task11 FI11：qwen 心跳 available 严格校验 specs/workers/gpus 一致
+# ---------------------------------------------------------------------------
+
+def test_fi11_qwen_heartbeat_available_requires_shape_match(monkeypatch):
+    _configure_model(monkeypatch, "qwen3-tts", [0, 1],
+                     {"0": 1, "1": 1}, 2, cards=1)
+    # 每卡配置 1 worker，但本地 TTS_WORKERS 只在 GPU0 有 1 个 worker：
+    # GPU0 组匹配（available=true），GPU1 组缺 specs（available=false）
+    monkeypatch.setattr(imagehub, "TTS_WORKERS",
+                        [{"port": 5570, "gpu": 0}])
+    entries = imagehub._node_obs_tts_models(
+        {"targets": {}, "hot": None, "loading": {}, "loading_total": 0,
+         "groups": []})
+    by = {e["group_id"]: e for e in entries}
+    g0 = placement.make_group_id("TTS", "qwen3-tts", [0])
+    g1 = placement.make_group_id("TTS", "qwen3-tts", [1])
+    assert by[g0]["available"] is True
+    assert by[g1]["available"] is False
+    # 配置每卡 2 worker 但本地只有 1 个 worker：数量不匹配也不可用
+    _configure_model(monkeypatch, "qwen3-tts", [0],
+                     {"0": 2}, 2, cards=1)
+    monkeypatch.setattr(imagehub, "TTS_WORKERS",
+                        [{"port": 5570, "gpu": 0}])
+    entries = imagehub._node_obs_tts_models(
+        {"targets": {}, "hot": None, "loading": {}, "loading_total": 0,
+         "groups": []})
+    assert len(entries) == 1 and entries[0]["available"] is False
