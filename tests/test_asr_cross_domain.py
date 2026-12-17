@@ -708,3 +708,136 @@ def test_wait_asr_idle_legacy_waits_group_users(monkeypatch):
     with imagehub._ASR_GROUPS_LOCK:
         imagehub._ASR_GROUPS["lease-adopt-win"]["users"] = 0
     assert imagehub._wait_asr_idle(0.05) is True
+
+
+# ---------------------------------------------------------------------------
+# 审查 fix round 2：I11 网关不可达时需正向进程探针，显式负面/未知 fail-closed
+# ---------------------------------------------------------------------------
+
+def test_gateway_unreachable_requires_positive_process_probe(monkeypatch):
+    _configure(monkeypatch)
+    monkeypatch.setattr(imagehub, "_arbiter_acquire", lambda t: True)
+    monkeypatch.setattr(imagehub, "_arbiter_release", lambda: None)
+    # 网关不可达（loaded_on_gpus None），无账本/在途
+    monkeypatch.setattr(imagehub, "_asr_gateway_loaded_on_gpus",
+                        lambda gpus: None)
+    # 1) 探针发现目标 GPU 有 ASR worker 进程 -> fail-closed
+    monkeypatch.setattr(imagehub, "_tts_gpu_compute_apps",
+                        lambda: [(4242, 0)])
+    monkeypatch.setattr(
+        imagehub, "_read_proc_argv",
+        lambda pid: (["python", "-m",
+                      "asr_multi.workers.qwen3_asr_worker"]
+                     if int(pid) == 4242 else ["python", "other.py"]))
+    assert imagehub._asr_gateway_unload(gpus=[0]) is False
+    with pytest.raises(imagehub.HTTPException) as ei:
+        imagehub._asr_release_for_image_gpus(0.05, [0])
+    assert ei.value.status_code == 504
+    # 2) 探针失败/None -> gpus 作用域 fail-closed
+    monkeypatch.setattr(imagehub, "_tts_gpu_compute_apps", lambda: None)
+    assert imagehub._asr_gateway_unload(gpus=[0]) is False
+    with pytest.raises(imagehub.HTTPException):
+        imagehub._asr_release_for_image_gpus(0.05, [0])
+    # 3) 正向确认目标 GPU 无 ASR 进程 -> 继续（不要求 nvidia-smi）
+    monkeypatch.setattr(imagehub, "_tts_gpu_compute_apps", lambda: [])
+    monkeypatch.setattr(imagehub, "_scan_asr_worker_processes",
+                        lambda target_gpus=None: True)
+    assert imagehub._asr_gateway_unload(gpus=[0]) is True
+    imagehub._asr_release_for_image_gpus(0.05, [0])
+
+
+def test_gateway_reachable_explicit_negative_never_fail_open(monkeypatch):
+    _configure(monkeypatch)
+    monkeypatch.setattr(imagehub, "_arbiter_acquire", lambda t: True)
+    monkeypatch.setattr(imagehub, "_arbiter_release", lambda: None)
+    # 网关可达且报告目标卡 loaded：卸载返回 False（409/失败）不得被无账本放行
+    monkeypatch.setattr(
+        imagehub, "_asr_gateway_loaded_on_gpus",
+        lambda gpus: [("qwen3-asr-1.7b", 5750, [0])])
+    monkeypatch.setattr(imagehub, "_asr_gateway_unload",
+                        lambda *a, **k: False)
+    with pytest.raises(imagehub.HTTPException) as ei:
+        imagehub._asr_release_for_image_gpus(0.05, [0])
+    assert ei.value.status_code == 504
+    # 可达但 /api/models 成功显示 loaded，/api/unload 返回 HTTP 409 -> False
+    import urllib.error as _ue
+
+    class _R:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self, n=-1):
+            return json.dumps({"ok": True, "models": {
+                MODEL: {"running": 1, "loaded": 1, "workers": []}}}).encode()
+
+    def fake_open(rq, timeout=None):
+        url = getattr(rq, "full_url", rq)
+        if str(url).endswith("/api/models"):
+            return _R()
+        raise _ue.HTTPError(str(url), 409, "busy", {}, None)
+
+    monkeypatch.setattr(imagehub.urllib.request, "urlopen", fake_open)
+    monkeypatch.setattr(imagehub, "_AGENT_OPENER", type(
+        "_FakeOpener", (), {"open": staticmethod(fake_open)})())
+    imagehub._ASR_GROUPS.clear()
+    imagehub._asr_active = 0
+    imagehub._asr_gpu_active = {}
+    imagehub._asr_active_unknown = 0
+    # 即使 _tts_gpu_compute_apps 返回空也不得放行可达 409
+    monkeypatch.setattr(imagehub, "_tts_gpu_compute_apps", lambda: [])
+    assert imagehub._asr_gateway_unload() is False
+
+
+def test_asr_occupancy_evidence_deny_by_default_includes_malformed(monkeypatch):
+    _configure(monkeypatch)
+    imagehub._asr_active = 0
+    imagehub._asr_active_unknown = 0
+    with imagehub._ASR_GROUPS_LOCK:
+        imagehub._ASR_GROUPS.clear()
+    assert imagehub._asr_has_occupancy_evidence() is False
+    with imagehub._ASR_GROUPS_LOCK:
+        imagehub._ASR_GROUPS["bad"] = "malformed"
+    assert imagehub._asr_has_occupancy_evidence() is True
+    with imagehub._ASR_GROUPS_LOCK:
+        imagehub._ASR_GROUPS.clear()
+    # 状态读取异常 -> deny-by-default True
+    class _BadCond:
+        def __enter__(self):
+            raise RuntimeError("boom")
+
+        def __exit__(self, *a):
+            return False
+    monkeypatch.setattr(imagehub, "_cond", _BadCond())
+    assert imagehub._asr_has_occupancy_evidence() is True
+
+
+def test_tts_group_begin_fails_when_image_release_raises(monkeypatch):
+    _configure(monkeypatch)
+    entry = {"id": "lid-imgfail", "epoch": 1, "accepting": True,
+             "stopping": False, "pending": 1, "waiting_since": {},
+             "worker_specs": [{"port": 5570, "gpu": 0}]}
+    with imagehub._TTS_LEASE_CV:
+        imagehub._TTS_GROUPS["lid-imgfail"] = entry
+    monkeypatch.setattr(imagehub, "_wait_asr_idle",
+                        lambda timeout, gpus=None: True)
+    monkeypatch.setattr(imagehub, "_wait_image_idle",
+                        lambda timeout, gpus=None: True)
+    monkeypatch.setattr(imagehub, "_arbiter_acquire", lambda t: True)
+    monkeypatch.setattr(imagehub, "_arbiter_release", lambda: None)
+    monkeypatch.setattr(imagehub, "_asr_active_on_gpus", lambda gpus: 0)
+    monkeypatch.setattr(imagehub, "_asr_groups_users_on_gpus",
+                        lambda gpus: 0)
+    monkeypatch.setattr(imagehub, "_tts_all_ready", lambda specs=None: False)
+    monkeypatch.setattr(imagehub, "_image_busy", lambda gpus=None: False)
+    monkeypatch.setattr(
+        imagehub, "_image_release_for_asr",
+        lambda gpus=None: (_ for _ in ()).throw(RuntimeError("img busy")))
+    started = []
+    monkeypatch.setattr(imagehub, "_tts_start",
+                        lambda *a, **k: started.append(1) or True)
+    assert imagehub._tts_group_begin_request(1, entry) is False
+    assert started == []
+    assert "释放图像" in (imagehub._tts.get("error") or "")

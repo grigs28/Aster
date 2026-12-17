@@ -359,6 +359,14 @@ def _mark_managed(model, scope, workers):
     with _pool_lock:
         _MANAGED_GROUPS[(model, gid)] = ent
         _KNOWN_GROUPS[(model, gid)] = dict(ent)
+        # 有界保留历史组元数据，避免长期配置变更新增无限积累
+        while len(_KNOWN_GROUPS) > 256:
+            victim = next(
+                (k for k in _KNOWN_GROUPS
+                 if k not in _MANAGED_GROUPS), None)
+            if victim is None:
+                break
+            _KNOWN_GROUPS.pop(victim, None)
 
 
 def _managed_ports(model):
@@ -635,42 +643,94 @@ def _next_base(model):
     return min(higher) if higher else 65535
 
 
+def _gpu_port_base(model, gpu):
+    """按 (model, gpu) 固定端口块起点（与配置顺序/其它 GPU 存在无关）。
+
+    每卡固定块宽 = per_card_max（配置 worker 数缩减/删除其它卡不改变
+    本卡端口）；溢出模型端口区间返回 None（fail-closed）。
+    """
+    try:
+        info = WORKERS[model]
+        g = int(gpu)
+        if g < 0:
+            return None
+        stride = max(1, int(info.get("per_card_max") or 64))
+        port = int(info["port"]) + g * stride
+    except (KeyError, TypeError, ValueError):
+        return None
+    if port <= 0 or port >= _next_base(model) or port > 65535:
+        return None
+    return port
+
+
 def _pool(model):
     cfg = (_settings().get("asr_models") or {}).get(model) or {}
     info = WORKERS[model]
+    permax = max(1, int(info.get("per_card_max") or 64))
+    next_base = _next_base(model)
     wm = cfg.get("workers_map")
+    per_gpu = {}
     if isinstance(wm, dict) and wm:
-        out = []
-        permax = info.get("per_card_max", 64)
-        base = info["port"]
+        allowed = None
+        if isinstance(cfg.get("gpus"), list):
+            allowed = set()
+            for raw_g in cfg.get("gpus") or []:
+                if isinstance(raw_g, bool):
+                    continue
+                try:
+                    gi = int(raw_g)
+                except (TypeError, ValueError):
+                    continue
+                if gi >= 0:
+                    allowed.add(gi)
         for k in sorted(wm, key=lambda x: int(x)):
             try:
                 g = int(k)
                 n = int(wm[k])
             except (TypeError, ValueError):
                 continue
+            if g < 0 or isinstance(wm[k], bool):
+                continue
+            if allowed is not None and g not in allowed:
+                continue
             n = min(max(0, n), permax)
-            for _ in range(n):
-                out.append({"port": base + len(out), "gpus": [g]})
-        total = len(out)
-        if not out or total > 64 or base + total > _next_base(model):
+            if n > 0:
+                per_gpu[g] = per_gpu.get(g, 0) + n
+    else:
+        gpus = []
+        for raw_g in (cfg.get("gpus") or []):
+            if isinstance(raw_g, bool):
+                continue
+            try:
+                g = int(raw_g)
+            except (TypeError, ValueError):
+                continue
+            if g >= 0 and g not in gpus:
+                gpus.append(g)
+        try:
+            per = int(cfg.get("workers") or 0)
+        except (TypeError, ValueError):
+            per = 0
+        if not gpus or per <= 0:
             return []
-        return out
-    gpus = sorted({int(g) for g in (cfg.get("gpus") or [])})
-    try:
-        per = int(cfg.get("workers") or 0)
-    except (TypeError, ValueError):
-        per = 0
-    if not gpus or per <= 0:
-        return []
-    per = min(per, info.get("per_card_max", per))
-    total = per * len(gpus)
-    base = info["port"]
-    if total > 64 or base + total > _next_base(model):
+        per = min(per, permax)
+        for g in sorted(gpus):
+            per_gpu[g] = per
+    if not per_gpu:
         return []
     out = []
-    for i in range(total):
-        out.append({"port": base + i, "gpus": [gpus[i // per]]})
+    for g in sorted(per_gpu):
+        n = int(per_gpu[g])
+        start = _gpu_port_base(model, g)
+        if start is None or n <= 0:
+            return []
+        for i in range(n):
+            port = start + i
+            if port >= next_base or port > 65535:
+                return []
+            out.append({"port": port, "gpus": [g]})
+    if len(out) > 64:
+        return []
     return out
 
 
@@ -725,9 +785,7 @@ def _known_groups_for_model(model):
     for source in (known, managed):
         for (_m, gid), ent in source.items():
             if gid in by_gid:
-                # 用托管/历史端口映射补充当前配置条目
-                if ent.get("port_gpus") and not by_gid[gid].get("port_gpus"):
-                    by_gid[gid]["port_gpus"] = dict(ent["port_gpus"])
+                # 当前配置组只使用当前 _pool 形状/端口，不继承历史 port_gpus
                 continue
             by_gid[gid] = {
                 "model": model, "group_id": gid,
@@ -745,66 +803,76 @@ def _known_groups_for_model(model):
 
 
 def _group_ports_for_scope(model, scope):
-    """定位组 workers 端口：当前配置组 -> 托管/历史元数据 -> 当前池/跟踪进程。"""
+    """定位组 workers 端口（当前配置 + 托管/历史元数据 + 真实跟踪进程）。
+
+    端口按 per-GPU 固定块分配，不同 GPU/组端口永不相交；旧配置 GPU 的
+    托管端口在旧组释放前一直保留且不会被新 GPU 复用。定位时同时按 gpus
+    过滤当前池与跟踪进程，避免误把其它 GPU 新 worker 当作旧组端口。
+    """
     gpus = set(int(g) for g in (scope.get("gpus") or []))
     gid = scope.get("group_id")
-    configured = _pool_for_scope(model, scope)
-    if configured:
-        return sorted(int(w["port"]) for w in configured)
+    ports = set()
     with _pool_lock:
         ent = _MANAGED_GROUPS.get((model, gid)) or _KNOWN_GROUPS.get(
             (model, gid))
-        if ent:
-            if set(int(g) for g in (ent.get("gpus") or [])) == gpus:
-                return sorted(int(p) for p in (ent.get("ports") or []))
+        if ent and set(int(g) for g in (ent.get("gpus") or [])) == gpus:
+            ports.update(int(p) for p in (ent.get("ports") or []))
             pg = ent.get("port_gpus") or {}
-            sel = [int(p) for p, gs in pg.items()
-                   if set(int(g) for g in gs) <= gpus]
-            if sel:
-                return sorted(sel)
-        ports = set()
+            for p, gs in pg.items():
+                if gs and set(int(g) for g in gs) <= gpus:
+                    ports.add(int(p))
         for w in _pool(model):
             wg = set(int(g) for g in (w.get("gpus") or []))
             if wg and wg <= gpus:
                 ports.add(int(w["port"]))
         for (m, port), pg in _proc_gpus.items():
             if m == model and pg and set(int(g) for g in pg) <= gpus:
-                ports.add(int(port))
+                p = _procs.get((m, port))
+                if p is None or p.poll() is None:
+                    ports.add(int(port))
         for (m, port), p in _procs.items():
             if (m == model and p is not None and p.poll() is None
-                    and port not in ports):
+                    and int(port) not in ports):
                 pg = _proc_gpus.get((m, port))
                 if pg and set(int(g) for g in pg) <= gpus:
                     ports.add(int(port))
-        return sorted(ports)
+    return sorted(ports)
 
 
 def _model_worker_specs(model):
-    """模型当前配置池 + 旧托管/跟踪端口的 worker 视图（排序稳定）。"""
+    """模型当前配置池 + 真实跟踪进程端口的 worker 视图（按实际进程用卡归属）。
+
+    - 当前配置端口来自 _pool（稳定 per-GPU 映射）；
+    - 存活跟踪进程优先使用 _proc_gpus 启动时实际 GPU 记录（不按当前配置反推）；
+    - 已停止/释放的旧端口不保留（避免污染心跳 shape/loaded）。
+    """
     specs = {}
     for w in _pool(model):
         specs[int(w["port"])] = {
             "port": int(w["port"]),
             "gpus": [int(g) for g in (w.get("gpus") or [])]}
     with _pool_lock:
-        for (m, _gid), ent in _KNOWN_GROUPS.items():
-            if m != model:
-                continue
-            for port, gs in (ent.get("port_gpus") or {}).items():
-                specs.setdefault(int(port), {
-                    "port": int(port), "gpus": [int(g) for g in gs]})
-        for (m, port), pg in _proc_gpus.items():
-            if m == model and pg:
-                specs.setdefault(int(port), {
-                    "port": int(port), "gpus": [int(g) for g in pg]})
         for (m, port), p in _procs.items():
-            if (m == model and p is not None and p.poll() is None
-                    and int(port) not in specs):
-                pg = _proc_gpus.get((m, port)) or []
-                if pg:
-                    specs[int(port)] = {
-                        "port": int(port),
-                        "gpus": [int(g) for g in pg]}
+            if m != model or p is None or p.poll() is not None:
+                continue
+            pg = _proc_gpus.get((m, int(port)))
+            if not pg:
+                continue
+            specs[int(port)] = {
+                "port": int(port),
+                "gpus": [int(g) for g in pg]}
+        for (m, port), pg in _proc_gpus.items():
+            if m != model or not pg:
+                continue
+            key = (m, int(port))
+            p = _procs.get(key)
+            if p is not None and p.poll() is not None:
+                continue
+            if p is None:
+                continue
+            specs[int(port)] = {
+                "port": int(port),
+                "gpus": [int(g) for g in pg]}
     return [specs[k] for k in sorted(specs)]
 
 
@@ -1994,6 +2062,10 @@ def _gateway_group_status(model, workers_out):
 def models():
     out = {}
     for m, info in WORKERS.items():
+        try:
+            _reconcile_draining(m)
+        except Exception:
+            pass
         pool = _pool(m)
         specs = _model_worker_specs(m)
         workers_out = []

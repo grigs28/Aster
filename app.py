@@ -8723,14 +8723,25 @@ def _asr_gateway_unload(mark_groups=True, gpus=None):
         # fail-closed（不误停非目标卡/其它模型）。
         loaded_extra = _asr_gateway_loaded_on_gpus(target)
         if loaded_extra is None:
+            # 显式负面/未知状态一律 fail-closed；仅网关不可达且无本地证据时
+            # 通过正向探针确认目标 GPU 无 ASR 进程才可继续
             if _asr_has_occupancy_evidence():
                 return False
-            # 网关不可达且账本无组、无在途 ASR：安全视为无 ASR 占用
+            if not _asr_positive_no_process_probe(
+                    target, allow_proc_fallback=False):
+                return False
             if mark_groups and _ASR_GROUPS:
                 try:
                     _asr_groups_mark_unloaded(gpus=target)
                 except Exception:
-                    pass
+                    logger.warning("ASR 组释放标记失败", exc_info=True)
+                    return False
+            if _ASR_GROUPS:
+                try:
+                    _asr_rearm_releasing_groups()
+                except Exception:
+                    logger.warning("ASR 组释放重入失败", exc_info=True)
+                    return False
             return True
         if loaded_extra:
             off_busy = _asr_gateway_off_target_busy(target)
@@ -8742,7 +8753,7 @@ def _asr_gateway_unload(mark_groups=True, gpus=None):
                     data=json.dumps({}).encode(), method="POST",
                     headers={"Content-Type": "application/json",
                              "X-Api-Key": ASR_GATEWAY_KEY})
-                with urllib.request.urlopen(rq, timeout=60) as r:
+                with _AGENT_OPENER.open(rq, timeout=60) as r:
                     r.read()
             except Exception:
                 return False
@@ -8767,17 +8778,19 @@ def _asr_gateway_unload(mark_groups=True, gpus=None):
                 _asr_groups_mark_unloaded()
             except Exception:
                 logger.warning("ASR 组释放标记失败", exc_info=True)
+                return False
         if _ASR_GROUPS:
             try:
                 _asr_rearm_releasing_groups()
             except Exception:
                 logger.warning("ASR 组释放重入失败", exc_info=True)
+                return False
         return True
 
     models_failed = False
     try:
-        with urllib.request.urlopen(ASR_GATEWAY_URL + "/api/models",
-                                    timeout=5) as r:
+        rq = urllib.request.Request(ASR_GATEWAY_URL + "/api/models")
+        with _AGENT_OPENER.open(rq, timeout=5) as r:
             data = json.loads(r.read().decode("utf-8"))
         if not isinstance(data, dict):
             raise ValueError("models 非对象")
@@ -8790,22 +8803,27 @@ def _asr_gateway_unload(mark_groups=True, gpus=None):
             return _done()
     except Exception:
         models_failed = True
-    if models_failed and not _asr_has_occupancy_evidence():
-        # 网关不可达且账本无组、无在途 ASR：视为无 ASR 占用（无需卸载）
-        return _done()
+    if models_failed:
+        if _asr_has_occupancy_evidence():
+            return False
+        if _asr_positive_no_process_probe(None, allow_proc_fallback=True):
+            return _done()
+        return False
     try:
         rq = urllib.request.Request(
             ASR_GATEWAY_URL + "/api/unload",
             data=json.dumps({}).encode(), method="POST",
             headers={"Content-Type": "application/json",
                      "X-Api-Key": ASR_GATEWAY_KEY})
-        with urllib.request.urlopen(rq, timeout=60) as r:
+        with _AGENT_OPENER.open(rq, timeout=60) as r:
             r.read()
         return _done()
     except urllib.error.HTTPError as e:
         return False
     except Exception:
-        if not _asr_has_occupancy_evidence():
+        if _asr_has_occupancy_evidence():
+            return False
+        if _asr_positive_no_process_probe(None, allow_proc_fallback=True):
             return _done()
         return False
 
@@ -8848,10 +8866,10 @@ def _asr_active_on_gpus(gpus):
 
 
 def _asr_has_occupancy_evidence():
-    """是否存在节点侧 ASR 占用证据（组租约账本条目或 BFF 在途 ASR 请求）。
+    """是否存在节点侧 ASR 占用证据（账本任意条目或 BFF 在途 ASR 请求）。
 
-    用于 ASR 网关不可达时的安全口径：账本无组且 _asr_active==0 可安全
-    视为无 ASR 占用；任一存在则卸载/状态未知必须 fail-closed。
+    deny-by-default：读取状态异常/NameError 返回 True；账本存在任何条目
+    （含畸形）视为占用证据。
     """
     try:
         with _cond:
@@ -8862,10 +8880,125 @@ def _asr_has_occupancy_evidence():
     try:
         groups = _ASR_GROUPS
         lock = _ASR_GROUPS_LOCK
-    except NameError:
+    except Exception:
+        return True
+    try:
+        with lock:
+            return bool(groups)
+    except Exception:
+        return True
+
+
+def _asr_proc_is_worker(pid):
+    """进程 cmdline 是否 ASR worker；argv 不可读返回 None（不确定）。"""
+    try:
+        argv = _read_proc_argv(pid)
+    except Exception:
+        return None
+    if not argv:
         return False
-    with lock:
-        return any(isinstance(e, dict) for e in groups.values())
+    for arg in argv:
+        if "asr_multi.workers" in str(arg) or "asr_multi/workers" in str(arg):
+            return True
+    return False
+
+
+def _asr_proc_gpu_indices(pid):
+    """读取进程 CUDA_VISIBLE_DEVICES 对应 GPU 集合；不可读/非法返回 None。"""
+    try:
+        with open(f"/proc/{int(pid)}/environ", "rb") as f:
+            raw = f.read()
+    except Exception:
+        return None
+    for item in raw.split(b"\0"):
+        if not item.startswith(b"CUDA_VISIBLE_DEVICES="):
+            continue
+        text = item.split(b"=", 1)[1].decode("utf-8", "ignore").strip()
+        parts = [p.strip() for p in text.split(",") if p.strip()]
+        if not parts:
+            return None
+        out = set()
+        for p in parts:
+            try:
+                gi = int(p)
+            except (TypeError, ValueError):
+                return None
+            if gi < 0:
+                return None
+            out.add(gi)
+        return out
+    return None
+
+
+def _scan_asr_worker_processes(target_gpus=None):
+    """扫描本机 /proc 中的 ASR worker 进程。
+
+    返回 True=正向确认目标 GPU（None=任意 GPU）无 ASR worker 进程；
+    False=发现目标 ASR worker 或其 GPU 归属未知；None=扫描本身失败。
+    """
+    target = None if target_gpus is None else set(int(g) for g in target_gpus)
+    try:
+        names = os.listdir("/proc")
+    except Exception:
+        return None
+    for name in names:
+        if not str(name).isdigit():
+            continue
+        pid = int(name)
+        try:
+            argv = _read_proc_argv(pid)
+        except Exception:
+            continue      # 进程已退出/无权读取非本用户进程
+        if not argv:
+            continue
+        is_asr = any("asr_multi.workers" in str(a)
+                     or "asr_multi/workers" in str(a) for a in argv)
+        if not is_asr:
+            continue
+        gpus = _asr_proc_gpu_indices(pid)
+        if gpus is None:
+            return False
+        if target is None or (gpus & target):
+            return False
+    return True
+
+
+def _asr_positive_no_process_probe(target_gpus, *, allow_proc_fallback=False):
+    """网关不可达且无本地账本/在途证据时的正向探针：确认目标 GPU 无 ASR 进程。
+
+    - 有 nvidia-smi compute-apps：逐个目标卡计算进程核对 cmdline 是否 ASR
+      worker；argv 不可读/探针非法一律 fail-closed；
+    - nvidia-smi 不可用（None）：仅 legacy 无目标卡调用且 allow_proc_fallback
+      时用 /proc 扫描正向确认本机无 ASR worker 进程；gpus 作用域调用直接
+      fail-closed；
+    - 扫描失败/不确定一律 False。
+    """
+    try:
+        apps = _tts_gpu_compute_apps()
+    except Exception:
+        apps = None
+    if apps is None:
+        if not allow_proc_fallback:
+            return False
+        return _scan_asr_worker_processes(target_gpus) is True
+    if not isinstance(apps, list):
+        return False
+    target = None if target_gpus is None else set(int(g) for g in target_gpus)
+    for entry in apps:
+        try:
+            pid, gpu = entry
+            pid = int(pid)
+            gpu = int(gpu)
+        except Exception:
+            return False
+        if target is not None and gpu not in target:
+            continue
+        is_asr = _asr_proc_is_worker(pid)
+        if is_asr is None:
+            return False
+        if is_asr:
+            return False
+    return _scan_asr_worker_processes(target_gpus) is True
 
 
 def _asr_groups_users_on_gpus(gpus):
@@ -9047,13 +9180,16 @@ def _asr_release_for_image_gpus(timeout, gpus):
                 continue
             loaded = _asr_gateway_loaded_on_gpus(target)
             if loaded is None:
-                if not _asr_has_occupancy_evidence():
-                    # 无 ASR 组租约/在途证据：网关不可达时安全视为无 ASR 占用
+                if (not _asr_has_occupancy_evidence()
+                        and _asr_positive_no_process_probe(
+                            target, allow_proc_fallback=False)):
+                    # 网关不可达但正向探针确认目标 GPU 无 ASR 进程：可继续
                     try:
                         _asr_groups_mark_unloaded(gpus=target)
                         _asr_rearm_releasing_groups()
                     except Exception:
-                        pass
+                        logger.warning("ASR 组释放标记失败", exc_info=True)
+                        raise HTTPException(503, "ASR 组释放标记失败")
                     return
                 loaded_unknown = True
             elif not loaded:
@@ -9311,7 +9447,7 @@ def _tts_start(timeout=300, specs=None):
                       else _asr_gateway_unload())
         else:
             asr_ok = _asr_gateway_unload()
-        if not asr_ok and _asr_has_occupancy_evidence():
+        if not asr_ok:
             _tts["state"] = "error"
             _tts["error"] = "ASR 未确认释放，拒绝启动 TTS worker"
             return False
@@ -10266,7 +10402,9 @@ def _tts_group_begin_request(timeout, entry):
                 try:
                     _image_release_for_asr(gpus=tgpu)
                 except Exception:
-                    pass
+                    _tts["state"] = "error"
+                    _tts["error"] = "释放图像后端失败，无法启动 TTS 组"
+                    return False
             else:
                 for k in SERVICES:
                     try:
@@ -10443,9 +10581,6 @@ def _tts_release_for_image(timeout=900):
             asr_ok = (_asr_gateway_unload(gpus=tg) if tg
                       else _asr_gateway_unload())
             if asr_ok:
-                break
-            if not _asr_has_occupancy_evidence():
-                # 无 ASR 组租约/在途证据：无需 ASR 让路，继续图像流程
                 break
             rem = min(asr_deadline, deadline) - time.time()
             if rem <= 0:
@@ -27909,9 +28044,12 @@ def _asr_group_queue_idle(entry, snap):
             return False
         if (isinstance(val, bool) or not isinstance(val, int) or val < 0):
             return False
-        if val > 0 and (key == model or key == gid
-                        or key.startswith(model + ":")
-                        or key.startswith(model + "/")):
+        if val > 0 and (
+                key in (model, gid, f"asr:{model}",
+                        f"asr:{model}:{gid}", f"{model}:{gid}")
+                or key.startswith(model + ":")
+                or key.startswith(model + "/")
+                or key.startswith("asr:" + model)):
             return False
     groups = snap.get("groups")
     if not isinstance(groups, list):
@@ -27956,11 +28094,13 @@ def _asr_group_queue_idle(entry, snap):
     targets = snap.get("targets")
     if not isinstance(targets, dict):
         return False
+    matched_target = False
     for target, node in targets.items():
         if not isinstance(target, str) or not isinstance(node, dict):
             return False
         if (target == f"asr:{model}"
                 or target == f"asr:{model}:{gid}"):
+            matched_target = True
             try:
                 active = _node_obs_nonneg_int(node.get("active"),
                                               target + ".active")
@@ -27970,7 +28110,8 @@ def _asr_group_queue_idle(entry, snap):
                 return False
             if active != 0 or waiting != 0:
                 return False
-    return True
+    # 缺组且顶层也无对应 target 观测：缺测 fail-closed
+    return matched_target
 
 
 def _asr_group_release_verified(entry):

@@ -217,8 +217,11 @@ def _fake_event(returns):
 
 def _idle_queue(groups=None):
     return {"current": None, "hot": None, "waiting": 0, "limit": 500,
-            "debounce_ms": 0, "targets": {}, "loading": {},
-            "loading_total": 0, "groups": list(groups or [])}
+            "debounce_ms": 0,
+            "targets": {f"asr:{MODEL}": {
+                "active": 0, "waiting": 0, "oldest_wait_s": 0.0}},
+            "loading": {}, "loading_total": 0,
+            "groups": list(groups or [])}
 
 
 def _group_queue_entry(model=MODEL, gpus=(0,), workers=1):
