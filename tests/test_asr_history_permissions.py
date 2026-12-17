@@ -395,3 +395,33 @@ def test_sync_transcription_no_job_mapping_and_history_origin(monkeypatch, env):
     finally:
         conn.close()
     assert imagehub._asr_group_snapshot("lease-hist") is not None
+
+
+def test_history_unknown_node_server_fails_closed_to_legacy_rows_only(env):
+    u1 = env["u1_owner"]
+    u2 = env["u2_owner"]
+    _seed(env, [
+        ("h-u-a", u1, "srv-a", 100.0),
+        ("h-u-b", u2, "srv-b", 110.0),
+        ("h-u-legacy", u1, "", 120.0),
+        ("h-u-legacy-other", u2, None, 130.0),
+    ])
+    imagehub._CLUSTER_CFG["server_id"] = ""
+    c = TestClient(imagehub.app)
+    # 节点身份未知：普通用户只能删自己的无来源旧行，不跨节点盲删已归属行
+    r = c.post("/api/asr/history/batch-delete",
+               headers=_auth(env["u1"]),
+               json={"ids": ["h-u-a", "h-u-legacy", "h-u-legacy-other"]})
+    assert r.status_code == 200 and r.json()["deleted"] == 1
+    left = {x["id"] for x in c.get(
+        "/api/asr/history?limit=50",
+        headers=_auth(env["admin"])).json()["rows"]}
+    assert "h-u-a" in left and "h-u-b" in left
+    assert "h-u-legacy-other" in left and "h-u-legacy" not in left
+    # 管理员清空同样只清无来源旧行
+    r = c.post("/api/asr/history/clear", headers=_auth(env["admin"]))
+    assert r.status_code == 200 and r.json()["deleted"] == 1
+    left = {x["id"] for x in c.get(
+        "/api/asr/history?limit=50",
+        headers=_auth(env["admin"])).json()["rows"]}
+    assert left == {"h-u-a", "h-u-b"}

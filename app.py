@@ -21220,6 +21220,8 @@ def _asr_adopt_placement(request, model=None):
                     and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}",
                                      raw_sid)):
                 server_id = raw_sid
+                with _CLUSTER_CFG_LOCK:
+                    _CLUSTER_CFG["server_id"] = server_id
             clean = {"lease_id": lid, "epoch": ep, "expires_at": float(exp),
                      "domain": "ASR", "model": meta["model"],
                      "group_id": meta["group_id"],
@@ -23521,8 +23523,9 @@ def v1_audio_speech(req: TTSSpeechReq, request: Request):
 
 
 @app.get("/api/asr/models")
-def api_asr_models():
+def api_asr_models(request: Request):
     """ASR 网关模型与 worker 状态（设置页 / 前端选择用）。"""
+    _asr_reject_unhandled_placement(request)
     try:
         rq = urllib.request.Request(ASR_GATEWAY_URL + "/api/models")
         with urllib.request.urlopen(rq, timeout=10) as r:
@@ -23726,16 +23729,21 @@ def _asr_history_actor(request, apikey=None):
     raise HTTPException(401, "需要登录或 API Key")
 
 
-def _asr_history_scope_where(owner, admin, local_sid, base_where=None,
-                             base_params=None):
+def _asr_history_scope_where(owner, admin, server_scope=None,
+                             base_where=None, base_params=None):
     where = list(base_where or [])
     params = list(base_params or [])
     if not admin:
         where.append("owner=?")
         params.append(owner)
-    if local_sid:
-        where.append("(server_id=? OR server_id IS NULL OR server_id='')")
-        params.append(local_sid)
+    if server_scope is not None:
+        if server_scope:
+            where.append(
+                "(server_id=? OR server_id IS NULL OR server_id='')")
+            params.append(server_scope)
+        else:
+            # 节点 server_id 未知：只允许处理无来源旧记录，禁止跨节点盲删
+            where.append("(server_id IS NULL OR server_id='')")
     sql = (" WHERE " + " AND ".join(where)) if where else ""
     return sql, tuple(params)
 
@@ -23745,6 +23753,7 @@ def api_asr_history(request: Request, limit: int = 20, offset: int = 0,
                     apikey: Optional[str] = None,
                     server_id: Optional[str] = None):
     ident, admin = _asr_history_actor(request, apikey)
+    _asr_reject_unhandled_placement(request)
     limit = max(1, min(int(limit), 100))
     offset = max(0, int(offset))
     base_where, base_params = [], []
@@ -23756,7 +23765,7 @@ def api_asr_history(request: Request, limit: int = 20, offset: int = 0,
         base_where.append("server_id=?")
         base_params.append(sid)
     where, params = _asr_history_scope_where(
-        ident, admin, "", base_where, base_params)
+        ident, admin, base_where=base_where, base_params=base_params)
     conn = db(readonly=True)
     try:
         total = conn.execute("SELECT COUNT(*) FROM asr_results" + where,
@@ -23782,6 +23791,7 @@ class ASRHistoryReq(BaseModel):
 @app.post("/api/asr/history/batch-delete")
 def api_asr_history_batch_delete(req: ASRHistoryReq, request: Request):
     ident, admin = _asr_history_actor(request, req.apikey)
+    _asr_reject_unhandled_placement(request)
     ids = list(dict.fromkeys(req.ids or []))[:200]
     if not ids:
         return {"ok": True, "deleted": 0}
@@ -23802,6 +23812,7 @@ def api_asr_history_batch_delete(req: ASRHistoryReq, request: Request):
 @app.post("/api/asr/history/clear")
 def api_asr_history_clear(request: Request):
     _require_admin(request)
+    _asr_reject_unhandled_placement(request)
     local_sid = _asr_local_server_id()
     conn = db()
     try:
@@ -23810,7 +23821,9 @@ def api_asr_history_clear(request: Request):
                 "DELETE FROM asr_results WHERE server_id=? "
                 "OR server_id IS NULL OR server_id=''", (local_sid,))
         else:
-            cur = conn.execute("DELETE FROM asr_results")
+            cur = conn.execute(
+                "DELETE FROM asr_results WHERE server_id IS NULL "
+                "OR server_id=''")
         conn.commit()
         n = cur.rowcount
     finally:

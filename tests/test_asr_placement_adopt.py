@@ -625,9 +625,22 @@ def test_asr_group_release_real_background_thread_and_fail_closed(monkeypatch):
     # 正常引用归零不自动释放持久组
     imagehub._asr_group_release_ref("lease-asr-a")
     assert "/api/cluster/lease/release" not in center.paths()
-    # fail-closed：卸载核验未通过不得向中心 release
-    monkeypatch.setattr(imagehub, "_asr_group_release_verified",
-                        lambda _entry: False)
+    # 真实释放核验所需的网关快照（空闲、无已加载 worker）
+    idle_queue = {"current": None, "hot": None, "waiting": 0, "limit": 500,
+                  "debounce_ms": 0, "targets": {}, "loading": {},
+                  "loading_total": 0}
+    monkeypatch.setattr(imagehub, "_asr_queue_snapshot",
+                        lambda timeout=2.0: copy.deepcopy(idle_queue))
+    monkeypatch.setattr(
+        imagehub, "_asr_gateway_models_snapshot",
+        lambda timeout=2.0: {"ok": True, "models": {model: {
+            "available": True, "configured": 1, "running": 0, "loaded": 0,
+            "workers": [{"port": 5750, "gpus": [0], "alive": False}]}}})
+    monkeypatch.setattr(
+        imagehub, "_asr_gateway_detail_snapshot",
+        lambda timeout=2.0: {"ok": True, "models": {model: []}})
+    # fail-closed：nvidia-smi 不可用不得向中心 release
+    monkeypatch.setattr(imagehub, "_tts_gpu_compute_apps", lambda: None)
     with imagehub._ASR_GROUPS_LOCK:
         imagehub._ASR_GROUPS["lease-asr-a"].update(
             releasing=True, stopping=True, accepting=False)
@@ -635,8 +648,7 @@ def test_asr_group_release_real_background_thread_and_fail_closed(monkeypatch):
     assert "/api/cluster/lease/release" not in center.paths()
     assert imagehub._asr_group_snapshot("lease-asr-a") is not None
     # 核验通过后真实后台线程完成 release 并清理账本/keepalive
-    monkeypatch.setattr(imagehub, "_asr_group_release_verified",
-                        lambda _entry: True)
+    monkeypatch.setattr(imagehub, "_tts_gpu_compute_apps", lambda: [])
     gate = threading.Event()
     entered = threading.Event()
 
@@ -647,8 +659,7 @@ def test_asr_group_release_real_background_thread_and_fail_closed(monkeypatch):
         return center(path, payload, timeout)
 
     monkeypatch.setattr(imagehub, "_center_lease_post", blocked_center)
-    entry = imagehub._asr_group_snapshot("lease-asr-a")
-    imagehub._asr_group_start_release_retry(entry)
+    assert imagehub._asr_groups_mark_unloaded() == 1
     assert entered.wait(3)
     gate.set()
     assert _wait_until(
@@ -707,3 +718,114 @@ def test_asr_adopt_and_release_serialized(monkeypatch):
     t.join(3)
     assert adopt_done.is_set()
     assert imagehub._asr_group_snapshot("lease-asr-a") is not None
+
+
+def test_asr_group_release_verified_real_sources_fail_closed(monkeypatch):
+    model = "qwen3-asr-1.7b"
+    entry = {"id": "l", "epoch": 1, "model": model, "gpus": [0],
+             "orphan_only": False}
+    state = {"queue": True, "models": True, "detail": True,
+             "apps": [], "worker_alive": False,
+             "detail_loaded": False}
+
+    def qsnap(timeout=2.0):
+        if state["queue"] is True:
+            return {"targets": {}, "hot": None, "loading": {},
+                    "loading_total": 0}
+        return state["queue"]
+
+    def msnap(timeout=2.0):
+        if state["models"] is True:
+            return {"ok": True, "models": {model: {
+                "available": True, "configured": 1, "running": 0,
+                "loaded": 0, "workers": [{
+                    "port": 5750, "gpus": [0],
+                    "alive": state["worker_alive"]}]}}}
+        return state["models"]
+
+    def dsnap(timeout=2.0):
+        if state["detail"] is True:
+            loaded = ([{"port": 5750, "gpus": [0], "active": 0, "mem": 1}]
+                      if state["detail_loaded"] else [])
+            return {"ok": True, "models": {model: loaded}}
+        return state["detail"]
+
+    monkeypatch.setattr(imagehub, "_asr_queue_snapshot", qsnap)
+    monkeypatch.setattr(imagehub, "_asr_gateway_models_snapshot", msnap)
+    monkeypatch.setattr(imagehub, "_asr_gateway_detail_snapshot", dsnap)
+    monkeypatch.setattr(imagehub, "_tts_gpu_compute_apps",
+                        lambda: state["apps"])
+    assert imagehub._asr_group_release_verified(entry) is True
+    # 队列仍有 active/waiting：拒绝
+    state["queue"] = {"targets": {f"asr:{model}": {
+        "active": 1, "waiting": 0, "oldest_wait_s": 0.0}},
+        "loading_total": 0}
+    assert imagehub._asr_group_release_verified(entry) is False
+    state["queue"] = True
+    # 网关状态缺测：拒绝
+    state["models"] = None
+    assert imagehub._asr_group_release_verified(entry) is False
+    state["models"] = True
+    state["detail"] = None
+    assert imagehub._asr_group_release_verified(entry) is False
+    state["detail"] = True
+    # 组卡仍有存活/加载 worker：拒绝
+    state["worker_alive"] = True
+    assert imagehub._asr_group_release_verified(entry) is False
+    state["worker_alive"] = False
+    state["detail_loaded"] = True
+    assert imagehub._asr_group_release_verified(entry) is False
+    state["detail_loaded"] = False
+    # 组卡仍有计算进程 / nvidia-smi 不可用：拒绝
+    state["apps"] = [(4242, 0)]
+    assert imagehub._asr_group_release_verified(entry) is False
+    state["apps"] = None
+    assert imagehub._asr_group_release_verified(entry) is False
+    state["apps"] = []
+    assert imagehub._asr_group_release_verified(entry) is True
+
+
+def test_asr_orphan_new_epoch_releases_without_touching_primary(monkeypatch):
+    model = "qwen3-asr-1.7b"
+    _configure_asr_model(monkeypatch, model, [0], {"0": 1}, 1)
+    center = _Center()
+    _patch_center(monkeypatch, center)
+    ctx = imagehub._asr_adopt_placement(
+        _request(_headers(placement_id="plc_ep1")), model)
+    assert ctx["epoch"] == 1
+    # 同 lease_id 新 epoch：旧条目保留，新 epoch 建隔离孤儿并普通 409
+    center.adopt = _adopt_response(lease_id="lease-asr-a", epoch=2)
+    with pytest.raises(imagehub.HTTPException) as ei:
+        imagehub._asr_adopt_placement(
+            _request(_headers(placement_id="plc_ep2")), model)
+    assert ei.value.status_code == 409
+    assert not isinstance(ei.value, imagehub._TTSNotAdmitted)
+    primary = imagehub._asr_group_snapshot("lease-asr-a")
+    orphan = imagehub._asr_group_snapshot("lease-asr-a", 2)
+    assert primary is not None and primary["epoch"] == 1
+    assert primary["users"] == 1 and not primary.get("orphan_only")
+    assert orphan is not None and orphan["orphan_only"] is True
+    assert orphan["releasing"] is True and orphan["users"] == 0
+    assert center.paths().count("/api/cluster/lease/adopt") == 2
+    # 孤儿释放只回收 epoch=2，不触碰 primary
+    assert imagehub._asr_group_release_current("lease-asr-a", 2) is True
+    releases = [b for p, b in center.calls if p.endswith("/release")]
+    assert releases == [{"lease_id": "lease-asr-a", "epoch": 2,
+                         "domain": "ASR"}]
+    assert imagehub._asr_group_snapshot("lease-asr-a", 2) is None
+    primary = imagehub._asr_group_snapshot("lease-asr-a")
+    assert primary is not None and primary["epoch"] == 1
+    assert primary["users"] == 1
+    imagehub._asr_group_release_ref("lease-asr-a")
+
+
+def test_asr_unsupported_endpoints_reject_placement(monkeypatch):
+    model = "qwen3-asr-1.7b"
+    _configure_asr_model(monkeypatch, model, [0], {"0": 1}, 1)
+    pid = "plc_unsupported"
+    hdr = _headers(placement_id=pid)
+    req = _request(hdr, path="/api/asr/models", method="GET")
+    with pytest.raises(imagehub._TTSNotAdmitted) as ei:
+        imagehub.api_asr_models(req)
+    assert ei.value.status_code == 400
+    assert ei.value.placement_id == pid
