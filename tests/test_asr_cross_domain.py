@@ -255,8 +255,13 @@ def test_asr_release_for_image_legacy_without_ctx_keeps_whole_model_semantics(
                 "workers": [{"port": 5750, "gpus": [0],
                              "alive": bool(state["loaded"])}]}}}).encode()
 
+    class _Op:
+        def open(self, rq, timeout=None):
+            return _R()
+
     monkeypatch.setattr(imagehub.urllib.request, "urlopen",
                         lambda *a, **k: _R())
+    monkeypatch.setattr(imagehub, "_AGENT_OPENER", _Op())
     monkeypatch.setattr(imagehub.time, "sleep", lambda _s: None)
     imagehub._asr_release_for_image(timeout=3)
     assert len(calls) == 1
@@ -841,3 +846,151 @@ def test_tts_group_begin_fails_when_image_release_raises(monkeypatch):
     assert imagehub._tts_group_begin_request(1, entry) is False
     assert started == []
     assert "释放图像" in (imagehub._tts.get("error") or "")
+
+
+# ---------------------------------------------------------------------------
+# 安全收尾：legacy fail-closed 门控、进程探针严格性、models 严格解析
+# ---------------------------------------------------------------------------
+
+def test_legacy_release_fail_closed_on_gateway_error_or_malformed(monkeypatch):
+    _configure(monkeypatch)
+    monkeypatch.setattr(imagehub, "_arbiter_acquire", lambda t: True)
+    monkeypatch.setattr(imagehub, "_arbiter_release", lambda: None)
+    monkeypatch.setattr(imagehub, "_wait_asr_idle",
+                        lambda timeout, gpus=None: True)
+    monkeypatch.setattr(imagehub, "_asr_positive_no_process_probe",
+                        lambda target, allow_proc_fallback=False: False)
+    from starlette.requests import Request as _Req
+
+    class _Op:
+        def __init__(self, payload=None, exc=None):
+            self.payload = payload
+            self.exc = exc
+
+        def open(self, rq, timeout=None):
+            if self.exc is not None:
+                raise self.exc
+            return _Resp(self.payload)
+
+    # 网关异常失败关闭（无证据但探针 False -> 504）
+    monkeypatch.setattr(imagehub, "_AGENT_OPENER", _Op(exc=OSError("down")))
+    with pytest.raises(imagehub.HTTPException) as ei:
+        imagehub._asr_release_for_image(timeout=0.05)
+    assert ei.value.status_code == 504
+    # 畸形行（非 dict / running 非法）同样进入门控 -> 504
+    for bad in ({"ok": True, "models": {MODEL: "bad"}},
+                {"ok": True, "models": {MODEL: {"running": True,
+                                                "loaded": 0}}},
+                {"ok": True, "models": {MODEL: {"running": 0}}},
+                {"ok": True, "models": []},
+                {"ok": False, "models": {}}):
+        monkeypatch.setattr(imagehub, "_AGENT_OPENER", _Op(payload=bad))
+        with pytest.raises(imagehub.HTTPException) as ei2:
+            imagehub._asr_release_for_image(timeout=0.05)
+        assert ei2.value.status_code == 504
+    # 网关异常但无证据+探针正向确认无 ASR 进程 -> 继续
+    monkeypatch.setattr(imagehub, "_AGENT_OPENER", _Op(exc=OSError("down")))
+    monkeypatch.setattr(imagehub, "_asr_positive_no_process_probe",
+                        lambda target, allow_proc_fallback=False: True)
+    monkeypatch.setattr(imagehub, "_asr_groups_mark_unloaded", lambda *a, **k: 0)
+    monkeypatch.setattr(imagehub, "_asr_rearm_releasing_groups", lambda: 0)
+    imagehub._asr_release_for_image(timeout=0.05)
+
+
+def test_legacy_release_unload_poll_malformed_not_cleared_and_mark_errors(
+        monkeypatch):
+    _configure(monkeypatch)
+    monkeypatch.setattr(imagehub, "_arbiter_acquire", lambda t: True)
+    monkeypatch.setattr(imagehub, "_arbiter_release", lambda: None)
+    monkeypatch.setattr(imagehub, "_wait_asr_idle",
+                        lambda timeout, gpus=None: True)
+    monkeypatch.setattr(imagehub.time, "sleep", lambda _s: None)
+    state = {"phase": 0}
+
+    class _Op:
+        def open(self, rq, timeout=None):
+            url = rq.full_url if hasattr(rq, "full_url") else str(rq)
+            if url.endswith("/api/models"):
+                state["phase"] += 1
+                if state["phase"] == 1:
+                    return _Resp({"ok": True, "models": {
+                        MODEL: {"running": 1, "loaded": 1}}})
+                return _Resp({"ok": True, "models": {MODEL: "bad"}})
+            raise AssertionError(url)
+
+    monkeypatch.setattr(imagehub, "_AGENT_OPENER", _Op())
+    monkeypatch.setattr(imagehub, "_asr_gateway_unload", lambda *a, **k: True)
+    with pytest.raises(imagehub.HTTPException) as ei:
+        imagehub._asr_release_for_image(timeout=0.05)
+    assert ei.value.status_code == 504
+    # 组标记异常不得静默吞掉返回成功
+    state["phase"] = 10
+    monkeypatch.setattr(imagehub, "_AGENT_OPENER", type(
+        "_Op2", (), {"open": staticmethod(
+            lambda rq, timeout=None: _Resp({"ok": True, "models": {
+                MODEL: {"running": 0, "loaded": 0}}}))})())
+    monkeypatch.setattr(
+        imagehub, "_asr_groups_mark_unloaded",
+        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("mark boom")))
+    with pytest.raises(imagehub.HTTPException) as ei2:
+        imagehub._asr_release_for_image(timeout=1)
+    assert ei2.value.status_code == 503
+
+
+def test_gateway_unload_legacy_malformed_models_fail_closed(monkeypatch):
+    _configure(monkeypatch)
+    monkeypatch.setattr(imagehub, "_asr_positive_no_process_probe",
+                        lambda target, allow_proc_fallback=False: False)
+
+    class _Op:
+        def __init__(self, payload):
+            self.payload = payload
+
+        def open(self, rq, timeout=None):
+            return _Resp(self.payload)
+
+    for bad in ({"ok": True, "models": {"qwen3-asr-1.7b": "notdict"}},
+                {"ok": True, "models": {"qwen3-asr-1.7b": {
+                    "running": "1", "loaded": 0}}},
+                {"ok": True, "models": {"qwen3-asr-1.7b": {
+                    "running": 0, "loaded": None}}}):
+        monkeypatch.setattr(imagehub, "_AGENT_OPENER", _Op(bad))
+        assert imagehub._asr_gateway_unload() is False
+
+
+def test_probe_strict_permission_empty_argv_and_scan(monkeypatch):
+    _configure(monkeypatch)
+    # _asr_proc_is_worker: 已退出 False；权限/OSError/空 argv -> None
+    monkeypatch.setattr(imagehub, "_read_proc_argv",
+                        lambda pid: (_ for _ in ()).throw(
+                            FileNotFoundError("gone")))
+    assert imagehub._asr_proc_is_worker(123) is False
+    monkeypatch.setattr(imagehub, "_read_proc_argv",
+                        lambda pid: (_ for _ in ()).throw(
+                            PermissionError("denied")))
+    assert imagehub._asr_proc_is_worker(123) is None
+    monkeypatch.setattr(imagehub, "_read_proc_argv", lambda pid: [])
+    assert imagehub._asr_proc_is_worker(123) is None
+    # _scan: 权限不可读 / 存活用户进程空 argv 均 fail-closed（None）
+    monkeypatch.setattr(imagehub.os, "listdir", lambda p: ["123"])
+    monkeypatch.setattr(imagehub, "_read_proc_argv",
+                        lambda pid: (_ for _ in ()).throw(
+                            PermissionError("denied")))
+    assert imagehub._scan_asr_worker_processes(None) is None
+    monkeypatch.setattr(imagehub, "_read_proc_argv", lambda pid: [])
+    monkeypatch.setattr(imagehub, "_proc_is_kernel_or_zombie",
+                        lambda pid: False)
+    assert imagehub._scan_asr_worker_processes(None) is None
+    monkeypatch.setattr(imagehub, "_proc_is_kernel_or_zombie",
+                        lambda pid: True)
+    assert imagehub._scan_asr_worker_processes(None) is True
+    # _asr_positive_no_process_probe 严格要求 scan 结果 is True
+    monkeypatch.setattr(imagehub, "_tts_gpu_compute_apps", lambda: [])
+    monkeypatch.setattr(imagehub, "_scan_asr_worker_processes",
+                        lambda target_gpus=None: None)
+    assert imagehub._asr_positive_no_process_probe(
+        [0], allow_proc_fallback=False) is False
+    monkeypatch.setattr(imagehub, "_scan_asr_worker_processes",
+                        lambda target_gpus=None: True)
+    assert imagehub._asr_positive_no_process_probe(
+        [0], allow_proc_fallback=False) is True

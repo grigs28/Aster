@@ -658,7 +658,9 @@ def _gpu_port_base(model, gpu):
         port = int(info["port"]) + g * stride
     except (KeyError, TypeError, ValueError):
         return None
-    if port <= 0 or port >= _next_base(model) or port > 65535:
+    next_base = _next_base(model)
+    if (port <= 0 or port + stride > next_base
+            or port + stride > 65536):
         return None
     return port
 
@@ -683,19 +685,31 @@ def _pool(model):
                     continue
                 if gi >= 0:
                     allowed.add(gi)
-        for k in sorted(wm, key=lambda x: int(x)):
+        normalized = {}
+        for k, raw_n in wm.items():
+            if isinstance(k, bool) or isinstance(raw_n, bool):
+                return []
+            if isinstance(k, float) and not k.is_integer():
+                return []
+            if isinstance(raw_n, float) and not raw_n.is_integer():
+                return []
             try:
-                g = int(k)
-                n = int(wm[k])
+                g = int(str(k).strip())
+                n = int(str(raw_n).strip())
             except (TypeError, ValueError):
-                continue
-            if g < 0 or isinstance(wm[k], bool):
-                continue
+                return []
+            if g < 0 or n < 0:
+                return []
+            # 规范键（"0" 与 0）重复视为歧义配置，fail-closed 拒绝
+            if g in normalized:
+                return []
+            normalized[g] = n
+        for g, n in sorted(normalized.items()):
             if allowed is not None and g not in allowed:
                 continue
-            n = min(max(0, n), permax)
+            n = min(n, permax)
             if n > 0:
-                per_gpu[g] = per_gpu.get(g, 0) + n
+                per_gpu[g] = n
     else:
         gpus = []
         for raw_g in (cfg.get("gpus") or []):
@@ -719,15 +733,19 @@ def _pool(model):
     if not per_gpu:
         return []
     out = []
+    seen_ports = set()
     for g in sorted(per_gpu):
-        n = int(per_gpu[g])
+        n = min(int(per_gpu[g]), permax)
         start = _gpu_port_base(model, g)
         if start is None or n <= 0:
             return []
         for i in range(n):
             port = start + i
-            if port >= next_base or port > 65535:
+            # 每个 port 必须在 [start, start+permax) 块内、不越 next_base 且不重叠
+            if (port >= start + permax or port >= next_base
+                    or port > 65535 or port in seen_ports):
                 return []
+            seen_ports.add(port)
             out.append({"port": port, "gpus": [g]})
     if len(out) > 64:
         return []

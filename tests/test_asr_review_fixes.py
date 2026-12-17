@@ -419,8 +419,13 @@ def test_asr_image_release_loaded_zero_still_marks_unloaded(monkeypatch):
         def read(self, n=-1):
             return json.dumps({"ok": True, "models": {
                 MODEL: {"running": 0, "loaded": 0}}}).encode()
+    class _Op:
+        def open(self, rq, timeout=None):
+            return _Resp()
+
     monkeypatch.setattr(imagehub.urllib.request, "urlopen",
                         lambda *a, **k: _Resp())
+    monkeypatch.setattr(imagehub, "_AGENT_OPENER", _Op())
     imagehub._asr_release_for_image(timeout=5)
     assert marks == ["mark"]
 

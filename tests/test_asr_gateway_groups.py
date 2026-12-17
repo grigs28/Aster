@@ -942,3 +942,36 @@ def test_models_actual_gpu_from_proc_gpus_not_current_config(monkeypatch):
     # 当前 GPU1 组只认 5754 为 loaded，不被旧 GPU0 5750 污染
     g1 = {x["group_id"]: x for x in ms["groups"]}[_gid((1,))]
     assert g1["loaded"] is True and g1["ports"] == [5754]
+
+
+def test_workers_map_normalization_and_no_overlap_fail_closed(monkeypatch):
+    holder = {"cfg": copy.deepcopy(CFG)}
+    monkeypatch.setattr(ag, "_settings", lambda: copy.deepcopy(holder["cfg"]))
+    # 非规范 key / 非数值 -> 不抛异常，fail-closed 返回 []
+    holder["cfg"]["asr_models"][MODEL]["workers_map"] = {"abc": 1}
+    assert ag._pool(MODEL) == []
+    holder["cfg"]["asr_models"][MODEL]["workers_map"] = {"0": "bad"}
+    assert ag._pool(MODEL) == []
+    # 规范键重复（"0" 与 0 / "00"）-> 拒绝
+    holder["cfg"]["asr_models"][MODEL]["workers_map"] = {"0": 1, 0: 1}
+    assert ag._pool(MODEL) == []
+    holder["cfg"]["asr_models"][MODEL]["workers_map"] = {"0": 1, "00": 1}
+    assert ag._pool(MODEL) == []
+    # 超 permax 截断，端口固定在 [start, start+permax) 内且不重叠
+    holder["cfg"]["asr_models"][MODEL]["workers_map"] = {"0": 99, "1": 99}
+    pool = ag._pool(MODEL)
+    assert len(pool) == 8
+    for g, start in ((0, 5750), (1, 5754)):
+        gports = [w["port"] for w in pool if w["gpus"] == [g]]
+        assert gports == list(range(start, start + 4))
+        assert all(p < start + ag.WORKERS[MODEL]["per_card_max"]
+                   for p in gports)
+    assert len({w["port"] for w in pool}) == len(pool)
+    # GPU 块越出模型端口区间（qwen GPU2 5758+4>5760）-> fail-closed 不重叠
+    holder["cfg"]["asr_models"][MODEL]["gpus"] = [0, 2]
+    holder["cfg"]["asr_models"][MODEL]["workers_map"] = {"0": 1, "2": 1}
+    assert ag._pool(MODEL) == []
+    # workers_map 键不在 row.gpus 内被过滤
+    holder["cfg"]["asr_models"][MODEL]["gpus"] = [0]
+    holder["cfg"]["asr_models"][MODEL]["workers_map"] = {"0": 1, "1": 1}
+    assert ag._pool(MODEL) == [{"port": 5750, "gpus": [0]}]
