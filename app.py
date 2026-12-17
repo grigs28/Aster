@@ -19147,6 +19147,9 @@ def _tts_lease_acquire(wait_s=600, observe_wait=False):
     """
     if APP_ROLE != "node":
         return "local"
+    if _node_legacy_placement_blocked("TTS"):
+        logger.warning("TTS 组租约存在，拒绝 legacy acquire(default)")
+        return ""
     center, token = _node_center_creds()
     if not center or not token:
         logger.error("TTS 租约：节点缺少中心地址/Agent 令牌，拒绝 TTS")
@@ -20246,6 +20249,30 @@ def _tts_internal_group_resolve(request, model=None, *, require_accepting=True,
     return {"meta": meta, "entry": entry, "token": token}
 
 
+def _node_legacy_placement_blocked(domain):
+    """节点域已有中心 placement 组租约/hold 时，拒绝无 placement 头的 legacy 请求，
+    防止旧直连绕过组 hold 使用同一张卡（不与 adopt 双轨）。"""
+    if APP_ROLE != "node":
+        return False
+    dom = str(domain or "").upper()
+    if dom == "TTS":
+        with _TTS_LEASE_CV:
+            return any(isinstance(e, dict) for e in _TTS_GROUPS.values())
+    if dom in ("IMG", "VID"):
+        with _IMG_GROUPS_LOCK:
+            for e in _IMG_GROUPS.values():
+                if not isinstance(e, dict):
+                    continue
+                ed = str(e.get("domain") or "IMG").upper()
+                if (dom == "VID" and ed == "VID") or (dom == "IMG" and ed == "IMG"):
+                    return True
+            return False
+    if dom == "ASR":
+        with _ASR_GROUPS_LOCK:
+            return any(isinstance(e, dict) for e in _ASR_GROUPS.values())
+    return False
+
+
 def _tts_request_group_context(request, model=None):
     """返回受信组上下文：中心 placement 走 adopt；本机网关代理回调按已 adopt
     的本地组引用，绝不走 legacy acquire(default)。"""
@@ -20254,6 +20281,9 @@ def _tts_request_group_context(request, model=None):
     resolved = _tts_internal_group_resolve(
         request, model, require_accepting=True, add_ref=True)
     if resolved is None:
+        if _node_legacy_placement_blocked("TTS"):
+            raise HTTPException(
+                503, "TTS 已启用中心放置，拒绝无 placement 的旧直连请求")
         return None
     entry = resolved["entry"]
     return {"entry": entry, "token": resolved["token"],
@@ -21130,6 +21160,9 @@ def _img_adopt_placement(request, domain, model=None, backend=None):
     """携带 X-Aster-Placement-Id 时只向中心 adopt，绝不回退 acquire(default)。"""
     meta = _tts_placement_meta_from_request(request, model)
     if meta is None:
+        if _node_legacy_placement_blocked(domain):
+            raise HTTPException(
+                503, "IMG/VID 已启用中心放置，拒绝无 placement 的旧直连请求")
         return None
     pid = meta["placement_id"]
     dom = str(domain or "").upper()
@@ -21310,6 +21343,9 @@ def _img_placement_ensure(request, domain, model, backend=None, *,
     if cur is not None:
         return cur
     if not _tts_header_str(request, _TTS_PLACE_HEADER):
+        if _node_legacy_placement_blocked(domain):
+            raise HTTPException(
+                503, "IMG/VID 已启用中心放置，拒绝无 placement 的旧直连请求")
         return None
     ctx = _img_adopt_placement(request, domain, model, backend)
     if ctx is None:
@@ -21322,11 +21358,14 @@ def _img_placement_ensure(request, domain, model, backend=None, *,
 
 @contextlib.contextmanager
 def _img_placement_guard(request, domain):
-    """IMG/VID 工作入口统一包装：无 placement 头零改动；有头时 adopt 前的输入/
-    格式错误转 not_admitted(400, executed=false)，adopt 之后保持普通错误。"""
-    del domain
+    """IMG/VID 工作入口统一包装：无 placement 头零改动（但该域已有 placement
+    组租约时拒绝旧直连）；有头时 adopt 前的输入/格式错误转
+    not_admitted(400, executed=false)，adopt 之后保持普通错误。"""
     pid = _tts_header_str(request, _TTS_PLACE_HEADER)
     if not pid:
+        if _node_legacy_placement_blocked(domain):
+            raise HTTPException(
+                503, "IMG/VID 已启用中心放置，拒绝无 placement 的旧直连请求")
         yield
         return
     try:
@@ -25041,6 +25080,10 @@ async def v1_audio_transcriptions(
         data = await file.read(200 * 1024 * 1024 + 1)
         if len(data) > 200 * 1024 * 1024:
             raise HTTPException(400, "音频文件超过 200MB")
+    if (not _tts_header_str(request, _TTS_PLACE_HEADER)
+            and _node_legacy_placement_blocked("ASR")):
+        raise HTTPException(
+            503, "ASR 已启用中心放置，拒绝无 placement 的旧直连请求")
     placement_ctx = None
     if _tts_header_str(request, _TTS_PLACE_HEADER):
         placement_ctx = await _asr_adopt_for_request(request, model)

@@ -263,6 +263,20 @@ class _CenterBase(unittest.TestCase):
         self._heartbeat(sid, "PADDLEOCR", "v6", gpus=(gpus[2],))
         return srv
 
+    def _img_server(self, sid="srv-a", address="192.168.0.70",
+                    token="tok-a", gpus=(0, 1)):
+        domains = {
+            "IMG": {"enabled": True, "models": {
+                "qwen": {"enabled": True, "gpus": list(gpus),
+                         "workers": 1, "cards": 1, "concurrency": 1}}},
+        }
+        srv = self._server(sid, address, token, gpus=gpus, domains=domains)
+        if imagehub._server_cfg_by_id(sid) is None:
+            imagehub._settings["servers"].append(srv)
+        self._agent(sid)
+        self._heartbeat(sid, "IMG", "qwen", gpus=(gpus[0],))
+        return srv
+
     def _session_headers(self, user=None):
         user = user or {"id": "1", "username": "alice",
                         "display_name": "Alice", "is_admin": False}
@@ -754,6 +768,425 @@ class OcrAuthAndObjectTests(_CenterBase):
         self.assertEqual([t["object_id"] for t in d_page["tasks"]],
                          [id_b1])
         self.assertEqual(self.opener.requests, [])
+
+
+def _trusted_from_request(req):
+    out = {}
+    for k, v in req.header_items():
+        lk = k.lower()
+        if lk.startswith("x-aster-"):
+            out[lk] = v
+    return out
+
+
+def _adopt_payload(req, **overrides):
+    t = _trusted_from_request(req)
+    payload = {
+        "placement_id": t["x-aster-placement-id"],
+        "request_id": t["x-aster-request-id"],
+        "attempt_id": t["x-aster-attempt-id"],
+        "domain": "IMG",
+        "model": t["x-aster-model"],
+        "group_id": t["x-aster-group-id"],
+        "gpus": json.loads(t["x-aster-gpus"]),
+        "workers": int(t["x-aster-workers"]),
+        "mem_budget_mb": int(t["x-aster-mem-budget-mb"]),
+    }
+    payload.update(overrides)
+    return payload
+
+
+class CenterPlacementBehaviorTests(_CenterBase):
+    def test_aster_root_and_version_unchanged(self):
+        self._ocr_server()
+        self._img_server()
+        r = self.client.get("/api/version")
+        self.assertEqual(r.status_code, 200, r.text)
+        d = r.json()
+        self.assertEqual(d["name"], "Aster")
+        self.assertEqual(d["version"], imagehub.APP_VERSION)
+        r = self.client.get("/")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("0.39.85", r.text)
+        self.assertEqual(self.opener.requests, [])
+
+    def test_sent_failure_never_retries_to_second_candidate_or_releases_group(self):
+        self._img_server("srv-a", "192.168.0.70", "tok-a", gpus=(0, 1))
+        srv_b = self._img_server("srv-b", "192.168.0.71", "tok-b",
+                                 gpus=(2, 3))
+        imagehub._settings["servers"] = [
+            imagehub._server_cfg_by_id("srv-a"), srv_b]
+        seen = []
+
+        def fail(req, timeout=None):
+            seen.append(req)
+            raise TimeoutError("upstream timed out after send")
+        self.opener.response = fail
+        r = self.client.post(
+            "/v1/images/generations",
+            json={"prompt": "x", "model": "qwen"},
+            headers={**self._session_headers(),
+                     "Content-Type": "application/json"})
+        self.assertEqual(r.status_code, 503, r.text)
+        self.assertEqual(len(seen), 1)
+        self.assertTrue(seen[0].full_url.startswith(
+            "http://192.168.0.70:5578/agent/proxy/5569/"))
+        mgr = imagehub._get_placement_manager()
+        placements = list(mgr._placements.values())
+        self.assertEqual(len(placements), 1)
+        self.assertEqual(placements[0]["state"], "CENTER_PLACEMENT_FAILED")
+        self.assertTrue(placements[0]["sent"])
+        leases = list(imagehub._cluster_leases.values())
+        self.assertEqual(len(leases), 1)
+        self.assertEqual(leases[0]["state"], "active")
+
+    def test_not_admitted_rejection_switches_candidate_new_attempt_and_cleans_group(self):
+        self._img_server("srv-a", "192.168.0.70", "tok-a", gpus=(0, 1))
+        srv_b = self._img_server("srv-b", "192.168.0.71", "tok-b",
+                                 gpus=(2, 3))
+        imagehub._settings["servers"] = [
+            imagehub._server_cfg_by_id("srv-a"), srv_b]
+        calls = []
+
+        def fake(req, timeout=None):
+            calls.append(req)
+            if len(calls) == 1:
+                t = _trusted_from_request(req)
+                body = json.dumps({
+                    "error": "not_admitted", "executed": False,
+                    "placement_id": t["x-aster-placement-id"],
+                }).encode()
+                return _Resp(body, status=400)
+            return _Resp(b'{"ok":true}', status=200)
+        self.opener.response = fake
+        r = self.client.post(
+            "/v1/images/generations",
+            json={"prompt": "x", "model": "qwen"},
+            headers={**self._session_headers(),
+                     "Content-Type": "application/json"})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(calls[0].full_url.startswith(
+            "http://192.168.0.70:5578/agent/proxy/5569/"))
+        self.assertTrue(calls[1].full_url.startswith(
+            "http://192.168.0.71:5578/agent/proxy/5569/"))
+        t1 = _trusted_from_request(calls[0])
+        t2 = _trusted_from_request(calls[1])
+        self.assertEqual(t1["x-aster-request-id"], t2["x-aster-request-id"])
+        self.assertNotEqual(t1["x-aster-attempt-id"],
+                            t2["x-aster-attempt-id"])
+        self.assertNotEqual(t1["x-aster-placement-id"],
+                            t2["x-aster-placement-id"])
+        mgr = imagehub._get_placement_manager()
+        p1 = mgr._placements[t1["x-aster-placement-id"]]
+        p2 = mgr._placements[t2["x-aster-placement-id"]]
+        self.assertEqual(p1["state"], "CENTER_PLACEMENT_ABORTED")
+        self.assertTrue(p1.get("reservation_released"))
+        self.assertIn(p2["state"], ("CENTER_DISPATCHING",
+                                    "DOMAIN_OWNED", "CENTER_PLACEMENT_FINISHED"))
+        states = {l["server_id"]: l["state"]
+                  for l in imagehub._cluster_leases.values()}
+        self.assertEqual(states.get("srv-a"), "released")
+        self.assertEqual(states.get("srv-b"), "active")
+
+    def test_invalid_not_admitted_body_not_retried_and_marks_uncertain(self):
+        self._img_server("srv-a", "192.168.0.70", "tok-a", gpus=(0, 1))
+        srv_b = self._img_server("srv-b", "192.168.0.71", "tok-b",
+                                 gpus=(2, 3))
+        imagehub._settings["servers"] = [
+            imagehub._server_cfg_by_id("srv-a"), srv_b]
+        calls = []
+
+        def fake(req, timeout=None):
+            calls.append(req)
+            t = _trusted_from_request(req)
+            body = json.dumps({
+                "error": "not_admitted", "executed": True,
+                "placement_id": t["x-aster-placement-id"],
+            }).encode()
+            return _Resp(body, status=400)
+        self.opener.response = fake
+        r = self.client.post(
+            "/v1/images/generations",
+            json={"prompt": "x", "model": "qwen"},
+            headers={**self._session_headers(),
+                     "Content-Type": "application/json"})
+        self.assertEqual(r.status_code, 400)
+        self.assertEqual(r.json()["executed"], True)
+        self.assertEqual(len(calls), 1)
+        t1 = _trusted_from_request(calls[0])
+        mgr = imagehub._get_placement_manager()
+        p1 = mgr._placements[t1["x-aster-placement-id"]]
+        self.assertEqual(p1["state"], "CENTER_PLACEMENT_FAILED")
+        self.assertFalse(p1.get("reservation_released"))
+        self.assertEqual(
+            [l["state"] for l in imagehub._cluster_leases.values()], ["active"])
+
+    def test_adopt_contract_real_center_placement_shape_mismatch_and_410(self):
+        self._img_server("srv-a", "192.168.0.70", "tok-a", gpus=(0, 1))
+        self._img_server("srv-b", "192.168.0.71", "tok-b", gpus=(2, 3))
+        imagehub._settings["servers"] = [
+            imagehub._server_cfg_by_id("srv-a"),
+            imagehub._server_cfg_by_id("srv-b")]
+        body = b'{"prompt":"x","model":"qwen"}'
+        headers = [
+            (b"host", b"192.168.0.50:8443"),
+            (b"content-type", b"application/json"),
+        ]
+        scope = {
+            "type": "http", "asgi": {"version": "3.0"},
+            "http_version": "1.1", "method": "POST", "scheme": "https",
+            "path": "/v1/images/generations",
+            "raw_path": b"/v1/images/generations",
+            "query_string": b"", "headers": headers,
+            "client": ("127.0.0.1", 40000),
+            "server": ("127.0.0.1", 5569),
+            "session": {"user": {"id": "1", "username": "alice",
+                                 "is_admin": False}},
+        }
+        sent = {"done": False}
+
+        async def receive():
+            if sent["done"]:
+                return {"type": "http.disconnect"}
+            sent["done"] = True
+            return {"type": "http.request", "body": body, "more_body": False}
+        req = Request(scope, receive)
+        import asyncio as _aio
+
+        async def go():
+            return await imagehub._center_forward(
+                req, lambda r: (_ for _ in ()).throw(AssertionError("local")))
+        resp = _aio.run(go())
+        self.assertEqual(resp.status_code, 200)
+        fwd = self.opener.requests[0]
+        payload = _adopt_payload(fwd)
+        cluster = TestClient(imagehub.app)
+        # 错误形状 400 且未进入 DOMAIN_OWNED
+        r_bad = cluster.post("/api/cluster/lease/adopt",
+                             json={**payload, "gpus": [9]},
+                             headers={"X-Agent-Token": "tok-a"})
+        self.assertEqual(r_bad.status_code, 400)
+        # 错节点令牌 404
+        r_wrong = cluster.post("/api/cluster/lease/adopt",
+                               json=payload,
+                               headers={"X-Agent-Token": "tok-b"})
+        self.assertEqual(r_wrong.status_code, 404)
+        # 正确 adopt 幂等
+        r1 = cluster.post("/api/cluster/lease/adopt", json=payload,
+                          headers={"X-Agent-Token": "tok-a"})
+        self.assertEqual(r1.status_code, 200, r1.text)
+        d1 = r1.json()
+        self.assertTrue(d1["ok"])
+        self.assertEqual(d1["server_id"], "srv-a")
+        self.assertEqual(d1["model"], "qwen")
+        self.assertEqual(d1["gpus"], payload["gpus"])
+        r2 = cluster.post("/api/cluster/lease/adopt", json=payload,
+                          headers={"X-Agent-Token": "tok-a"})
+        self.assertEqual(r2.status_code, 200, r2.text)
+        self.assertEqual(r2.json()["lease_id"], d1["lease_id"])
+        self.assertEqual(r2.json()["epoch"], d1["epoch"])
+        mgr = imagehub._get_placement_manager()
+        pid = payload["placement_id"]
+        self.assertEqual(mgr.get_placement(pid)["state"], "DOMAIN_OWNED")
+
+        async def collect():
+            chunks = []
+            async for c in resp.body_iterator:
+                chunks.append(c)
+            return b"".join(chunks)
+        _aio.run(collect())
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            p = mgr.get_placement(pid)
+            if p and p["state"] == "CENTER_PLACEMENT_FINISHED":
+                break
+            time.sleep(0.01)
+        self.assertEqual(mgr.get_placement(pid)["state"],
+                         "CENTER_PLACEMENT_FINISHED")
+        r3 = cluster.post("/api/cluster/lease/adopt", json=payload,
+                          headers={"X-Agent-Token": "tok-a"})
+        self.assertEqual(r3.status_code, 410)
+
+
+    def test_no_candidate_wait_timeout_504_cleans_waiter(self):
+        # 服务器配置存在但无模型心跳/能力：不多机、不静态回退，中心等待后 504
+        srv = self._img_server("srv-a", "192.168.0.70", "tok-a", gpus=(0, 1))
+        imagehub._cluster_status.clear()
+        with mock.patch.object(imagehub, "_queue_timeout", return_value=0.15):
+            imagehub._cluster_placement_reset_state()
+            r = self.client.post(
+                "/v1/images/generations",
+                json={"prompt": "x", "model": "qwen"},
+                headers={**self._session_headers(),
+                         "Content-Type": "application/json"})
+        self.assertEqual(r.status_code, 504, r.text)
+        self.assertEqual(self.opener.requests, [])
+        mgr = imagehub._get_placement_manager()
+        self.assertEqual(mgr.waiting_count(), 0)
+        self.assertEqual(imagehub._cluster_leases, {})
+        self.assertEqual(imagehub._cluster_waiters, [])
+
+    def test_wait_cancellation_cleans_waiter_and_temp_placement(self):
+        import asyncio as _aio
+        self._img_server("srv-a", "192.168.0.70", "tok-a", gpus=(0, 1))
+        imagehub._cluster_status.clear()
+        body = b'{"prompt":"x","model":"qwen"}'
+        headers = [
+            (b"host", b"192.168.0.50:8443"),
+            (b"content-type", b"application/json"),
+        ]
+        scope = {
+            "type": "http", "asgi": {"version": "3.0"},
+            "http_version": "1.1", "method": "POST", "scheme": "https",
+            "path": "/v1/images/generations",
+            "raw_path": b"/v1/images/generations",
+            "query_string": b"", "headers": headers,
+            "client": ("127.0.0.1", 40000),
+            "server": ("127.0.0.1", 5569),
+            "session": {"user": {"id": "1", "username": "alice",
+                                 "is_admin": False}},
+        }
+        sent = {"done": False}
+
+        async def receive():
+            if sent["done"]:
+                return {"type": "http.disconnect"}
+            sent["done"] = True
+            return {"type": "http.request", "body": body, "more_body": False}
+        req = Request(scope, receive)
+
+        async def go():
+            with mock.patch.object(imagehub, "_queue_timeout",
+                                   return_value=5.0):
+                imagehub._cluster_placement_reset_state()
+                task = _aio.create_task(imagehub._center_forward(
+                    req, lambda r: (_ for _ in ()).throw(AssertionError())))
+                mgr = imagehub._get_placement_manager()
+                for _ in range(100):
+                    if mgr.waiting_count() > 0:
+                        break
+                    await _aio.sleep(0.01)
+                self.assertEqual(mgr.waiting_count(), 1)
+                task.cancel()
+                try:
+                    await task
+                except _aio.CancelledError:
+                    pass
+        _aio.run(go())
+        mgr = imagehub._get_placement_manager()
+        self.assertEqual(mgr.waiting_count(), 0)
+        for p in mgr._placements.values():
+            self.assertEqual(p["state"], "CENTER_PLACEMENT_ABORTED")
+        self.assertEqual(imagehub._cluster_leases, {})
+        self.assertEqual(self.opener.requests, [])
+        self.assertEqual(imagehub._forward_active_count(), 0)
+
+    def test_aborted_attempt_id_tombstone_cannot_be_reused(self):
+        import asyncio as _aio
+        self._img_server("srv-a", "192.168.0.70", "tok-a", gpus=(0, 1))
+        calls = []
+
+        def fake(req, timeout=None):
+            calls.append(req)
+            if len(calls) == 1:
+                t = _trusted_from_request(req)
+                return _Resp(json.dumps({
+                    "error": "not_admitted", "executed": False,
+                    "placement_id": t["x-aster-placement-id"],
+                }).encode(), status=400)
+            return _Resp(b'{"ok":true}', status=200)
+        self.opener.response = fake
+        # 仅一个候选：第二次等待会超时；先看拒绝后旧 attempt 被墓碑记录
+        r = self.client.post(
+            "/v1/images/generations",
+            json={"prompt": "x", "model": "qwen"},
+            headers={**self._session_headers(),
+                     "Content-Type": "application/json"})
+        # 单候选被排除后无候选：504，但旧尝试仍 ABORTED 且 tombstone 已写
+        self.assertIn(r.status_code, (200, 504), r.text)
+        t1 = _trusted_from_request(calls[0])
+        mgr = imagehub._get_placement_manager()
+        p1 = mgr._placements[t1["x-aster-placement-id"]]
+        self.assertEqual(p1["state"], "CENTER_PLACEMENT_ABORTED")
+        self.assertTrue(p1.get("reservation_released"))
+
+        async def reuse():
+            with self.assertRaises(placement_runtime.PlacementAttemptConflict):
+                await imagehub._cluster_place(
+                    "IMG", "qwen", "user:1",
+                    request_id=t1["x-aster-request-id"],
+                    attempt_id=t1["x-aster-attempt-id"], ttl_s=900)
+        import placement_runtime as _pr
+        globals()["placement_runtime"] = _pr
+        _aio.run(reuse())
+
+    def test_center_generated_ids_bounded_by_bytes(self):
+        owner = "key:" + "a" * 60
+        rid, aid = imagehub._forward_make_request_ids(owner)
+        self.assertLessEqual(
+            len(owner.encode()) + len(rid.encode()) + len(aid.encode()), 200)
+        rid2, aid2 = imagehub._forward_make_request_ids(owner)
+        self.assertNotEqual(rid, rid2)
+        self.assertNotEqual(aid, aid2)
+        long_owner = "user:" + "x" * 190
+        with self.assertRaises(imagehub._ForwardRouteError) as ctx:
+            imagehub._forward_make_request_ids(long_owner)
+        self.assertEqual(ctx.exception.status_code, 401)
+
+    def test_legacy_headerless_node_requests_blocked_when_placement_group_active(self):
+        import copy as _copy
+        old_role = imagehub.APP_ROLE
+        old_tts_groups = _copy.deepcopy(imagehub._TTS_GROUPS)
+        old_img_groups = _copy.deepcopy(imagehub._IMG_GROUPS)
+        old_asr_groups = _copy.deepcopy(imagehub._ASR_GROUPS)
+        try:
+            imagehub.APP_ROLE = "node"
+            req = _make_request("/api/tts/speak", method="POST")
+            # 无组时 legacy 路径保持原行为（返回 None，交由旧逻辑）
+            with imagehub._TTS_LEASE_CV:
+                imagehub._TTS_GROUPS.clear()
+            self.assertIsNone(imagehub._tts_request_group_context(req))
+            self.assertEqual(imagehub._node_legacy_placement_blocked("TTS"), False)
+            with imagehub._TTS_LEASE_CV:
+                imagehub._TTS_GROUPS["lease-x"] = {
+                    "id": "lease-x", "epoch": 1, "gpus": [0],
+                    "model": "qwen3-tts", "group_id": "grp-x",
+                }
+            self.assertTrue(imagehub._node_legacy_placement_blocked("TTS"))
+            with self.assertRaises(imagehub.HTTPException) as ei:
+                imagehub._tts_request_group_context(req)
+            self.assertEqual(ei.exception.status_code, 503)
+            with imagehub._IMG_GROUPS_LOCK:
+                imagehub._IMG_GROUPS.clear()
+                imagehub._IMG_GROUPS["lease-i"] = {
+                    "id": "lease-i", "epoch": 1, "domain": "IMG",
+                    "gpus": [0], "model": "qwen", "group_id": "grp-i",
+                }
+            self.assertTrue(imagehub._node_legacy_placement_blocked("IMG"))
+            with self.assertRaises(imagehub.HTTPException) as ei:
+                imagehub._img_placement_ensure(
+                    _make_request("/v1/images/generations", method="POST"),
+                    "IMG", "qwen")
+            self.assertEqual(ei.exception.status_code, 503)
+            with imagehub._ASR_GROUPS_LOCK:
+                imagehub._ASR_GROUPS.clear()
+                imagehub._ASR_GROUPS["lease-a"] = {
+                    "id": "lease-a", "epoch": 1, "gpus": [0],
+                    "model": "qwen3-asr-1.7b", "group_id": "grp-a",
+                }
+            self.assertTrue(imagehub._node_legacy_placement_blocked("ASR"))
+        finally:
+            imagehub.APP_ROLE = old_role
+            with imagehub._TTS_LEASE_CV:
+                imagehub._TTS_GROUPS.clear()
+                imagehub._TTS_GROUPS.update(old_tts_groups)
+            with imagehub._IMG_GROUPS_LOCK:
+                imagehub._IMG_GROUPS.clear()
+                imagehub._IMG_GROUPS.update(old_img_groups)
+            with imagehub._ASR_GROUPS_LOCK:
+                imagehub._ASR_GROUPS.clear()
+                imagehub._ASR_GROUPS.update(old_asr_groups)
 
 
 if __name__ == "__main__":
