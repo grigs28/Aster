@@ -9765,7 +9765,21 @@ def _cluster_ensure():
                         "group_id TEXT NOT NULL DEFAULT 'default'")
             except Exception:
                 pass  # SQLite 已有 group_id 列；旧行由 ALTER 默认值回填为 default
-            conn.execute(_CLUSTER_LEASE_SHAPES_DDL)
+            shapes_ok = False
+            try:
+                conn.execute("SAVEPOINT cluster_shapes_ddl")
+                conn.execute(_CLUSTER_LEASE_SHAPES_DDL)
+                conn.execute("RELEASE SAVEPOINT cluster_shapes_ddl")
+                shapes_ok = True
+            except Exception:
+                try:
+                    conn.execute(
+                        "ROLLBACK TO SAVEPOINT cluster_shapes_ddl")
+                    conn.execute("RELEASE SAVEPOINT cluster_shapes_ddl")
+                except Exception:
+                    pass
+                logger.warning(
+                    "cluster_lease_shapes DDL 失败，跳过形状恢复", exc_info=True)
             # 过期只转 unknown，绝不转 released；重启后仍须恢复原卡占用。
             conn.execute(
                 "UPDATE cluster_leases SET state='unknown', updated=? "
@@ -9783,10 +9797,22 @@ def _cluster_ensure():
                 "SELECT lease_id,server_id,domain,gpus,workers,mem_budget_mb,"
                 "epoch,state,expires_at,created,group_id FROM cluster_leases "
                 "WHERE state='active' OR state='unknown'").fetchall()
-            shape_rows = conn.execute(
-                "SELECT s.lease_id, s.shape FROM cluster_lease_shapes s "
-                "JOIN cluster_leases l ON l.lease_id=s.lease_id "
-                "WHERE l.state IN ('active','unknown')").fetchall()
+            shape_rows = []
+            if shapes_ok:
+                try:
+                    shape_rows = conn.execute(
+                        "SELECT s.lease_id, s.shape FROM cluster_lease_shapes s "
+                        "JOIN cluster_leases l ON l.lease_id=s.lease_id "
+                        "WHERE l.state IN ('active','unknown')").fetchall()
+                except Exception:
+                    logger.warning(
+                        "cluster_lease_shapes 读取失败，跳过形状恢复",
+                        exc_info=True)
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
+                    shape_rows = []
         finally:
             conn.close()
         for sid, max_epoch in epoch_rows:
@@ -10348,15 +10374,17 @@ def _cluster_lease_history_cleanup_once(now=None):
 
     只清理数据库历史，不修改内存 `_cluster_leases`，因此不改变现有观测
     中 released 槽位的保守 unknown 语义。`updated<=0` 视为未知时间，保留。
+    lease 历史删除与 shape 孤儿清理使用独立连接/事务：openGauss 中 shape
+    语句失败不会使已执行的 lease 删除被连带回滚，且 deleted 仅在提交后返回。
     """
     now = time.time() if now is None else float(now)
     cutoff = now - _CLUSTER_HISTORY_TTL_S
+    deleted = 0
     conn = db()
     try:
         rows = conn.execute(
             "SELECT server_id, MAX(epoch) FROM cluster_leases "
             "GROUP BY server_id").fetchall()
-        deleted = 0
         for sid, max_epoch in rows:
             cur = conn.execute(
                 "DELETE FROM cluster_leases WHERE server_id=? "
@@ -10364,26 +10392,35 @@ def _cluster_lease_history_cleanup_once(now=None):
                 "AND epoch < ?",
                 (sid, cutoff, int(max_epoch or 0)))
             deleted += max(0, int(cur.rowcount or 0))
-        # 联动清理不存在 lease 的形状行（保留 active/unknown/当前待处理记录）
-        orphan_shape_ids = []
-        try:
-            conn.execute(_CLUSTER_LEASE_SHAPES_DDL)
-            orphan_shape_ids = [r[0] for r in conn.execute(
-                "SELECT s.lease_id FROM cluster_lease_shapes s "
-                "WHERE NOT EXISTS (SELECT 1 FROM cluster_leases l "
-                "WHERE l.lease_id=s.lease_id)").fetchall()]
-            conn.execute(
-                "DELETE FROM cluster_lease_shapes WHERE NOT EXISTS ("
-                "SELECT 1 FROM cluster_leases l "
-                "WHERE l.lease_id=cluster_lease_shapes.lease_id)")
-        except Exception:
-            logger.warning(
-                "cluster lease shape history cleanup failed", exc_info=True)
         conn.commit()
-        for lid in orphan_shape_ids:
-            _cluster_lease_shapes.pop(str(lid), None)
     finally:
         conn.close()
+    # 联动清理不存在 lease 的形状行（独立事务，失败不影响已提交的 lease 删除）
+    orphan_shape_ids = []
+    conn = db()
+    try:
+        conn.execute(_CLUSTER_LEASE_SHAPES_DDL)
+        orphan_shape_ids = [r[0] for r in conn.execute(
+            "SELECT s.lease_id FROM cluster_lease_shapes s "
+            "WHERE NOT EXISTS (SELECT 1 FROM cluster_leases l "
+            "WHERE l.lease_id=s.lease_id)").fetchall()]
+        conn.execute(
+            "DELETE FROM cluster_lease_shapes WHERE NOT EXISTS ("
+            "SELECT 1 FROM cluster_leases l "
+            "WHERE l.lease_id=cluster_lease_shapes.lease_id)")
+        conn.commit()
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        orphan_shape_ids = []
+        logger.warning(
+            "cluster lease shape history cleanup failed", exc_info=True)
+    finally:
+        conn.close()
+    for lid in orphan_shape_ids:
+        _cluster_lease_shapes.pop(str(lid), None)
     try:
         _cluster_placement_attempts_cleanup_once(now)
     except Exception:
@@ -10403,12 +10440,22 @@ def _cluster_sweep_once(now=None):
             _cluster_expire_locked(l, now)
         _cluster_dispatch_waiters_locked()
     _cluster_placement_notify()
+    try:
+        _placement_lease_cleanup_flush_pending(now)
+    except Exception:
+        logger.warning(
+            "cluster lease shape cleanup retry failed", exc_info=True)
     if now >= _cluster_placement_attempts_next_cleanup:
         try:
             _cluster_placement_attempts_cleanup_once(now)
             _cluster_placement_attempts_next_cleanup = (
                 now + float(_CLUSTER_PLACEMENT_ATTEMPT_CLEANUP_INTERVAL_S))
         except Exception:
+            # 失败按短退避重试（≤60s），避免每 5s sweep 刷屏重试
+            _cluster_placement_attempts_next_cleanup = (
+                now + min(
+                    float(_CLUSTER_PLACEMENT_ATTEMPT_CLEANUP_INTERVAL_S),
+                    60.0))
             logger.warning(
                 "cluster placement attempt cleanup failed", exc_info=True)
 
@@ -10807,7 +10854,13 @@ def _placement_lease_tx(fn):
         return fn()
 
 
-def _placement_lease_cleanup(lease_id):
+_PLACEMENT_LEASE_CLEANUP_LOCK = threading.Lock()
+_PLACEMENT_LEASE_CLEANUP_STATE = {"fail_until": 0.0, "pending": set()}
+_PLACEMENT_LEASE_CLEANUP_RETRY_S = 60.0
+_PLACEMENT_LEASE_CLEANUP_PENDING_MAX = 1024
+
+
+def _placement_lease_cleanup(lease_id, now=None):
     lid = str(lease_id or "")
     if not lid:
         return
@@ -10816,6 +10869,14 @@ def _placement_lease_cleanup(lease_id):
         if l and l.get("state") in ("active", "unknown"):
             return
         _cluster_lease_shapes.pop(lid, None)
+    now = time.time() if now is None else float(now)
+    with _PLACEMENT_LEASE_CLEANUP_LOCK:
+        state = _PLACEMENT_LEASE_CLEANUP_STATE
+        if now < float(state.get("fail_until") or 0.0):
+            pending = state.setdefault("pending", set())
+            if len(pending) < _PLACEMENT_LEASE_CLEANUP_PENDING_MAX:
+                pending.add(lid)
+            return
     try:
         conn = db()
         try:
@@ -10826,7 +10887,35 @@ def _placement_lease_cleanup(lease_id):
         finally:
             conn.close()
     except Exception:
+        with _PLACEMENT_LEASE_CLEANUP_LOCK:
+            state = _PLACEMENT_LEASE_CLEANUP_STATE
+            state["fail_until"] = now + _PLACEMENT_LEASE_CLEANUP_RETRY_S
+            pending = state.setdefault("pending", set())
+            if len(pending) < _PLACEMENT_LEASE_CLEANUP_PENDING_MAX:
+                pending.add(lid)
         logger.warning("cluster lease shape cleanup failed", exc_info=True)
+        return
+    with _PLACEMENT_LEASE_CLEANUP_LOCK:
+        _PLACEMENT_LEASE_CLEANUP_STATE.setdefault("pending", set()).discard(lid)
+
+
+def _placement_lease_cleanup_flush_pending(now=None):
+    """sweep 重试释放时失败的 shape 清理（冷却期满后批量补齐）。"""
+    now = time.time() if now is None else float(now)
+    with _PLACEMENT_LEASE_CLEANUP_LOCK:
+        state = _PLACEMENT_LEASE_CLEANUP_STATE
+        pending = state.get("pending") or set()
+        if not pending or now < float(state.get("fail_until") or 0.0):
+            return 0
+        items = list(pending)
+    done = 0
+    for lid in items:
+        _placement_lease_cleanup(lid, now=now)
+        with _PLACEMENT_LEASE_CLEANUP_LOCK:
+            if lid not in (_PLACEMENT_LEASE_CLEANUP_STATE.get("pending")
+                           or set()):
+                done += 1
+    return done
 
 
 _CLUSTER_PLACEMENT_ATTEMPTS_LOCK = threading.RLock()
