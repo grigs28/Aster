@@ -303,11 +303,24 @@
 4. 71 IMG/VID 依赖补齐：从 70 只读复制 `/opt/sd.cpp`、Docker 镜像 `tela:0.5.18*`/`raylight:2x3090`；71 已有 zimage/kandinsky6/tela-models 权重与 `tools` 脚本；同时修复 71 `/opt/vLLM/asr/.venv` `huggingface-hub` 0.32.0→0.34.4。
 5. 71 最终运行范围：IMG `zimage`/`h3`/`h3t`（`cards=1`）；VID `h3v`/`k6`（`cards=1`；`h3ray` `cards=2` 不候选）；TTS 12 模型（原生无 Docker）；ASR 5 模型；OCR/PADDLEOCR 保持；qwen/moss/edit 在 71 单卡不候选。
 
-**状态：待实施/实施中（截至 2026-12-17 仅 0.39.88 已部署；本次未部署新代码；以下均未完成，不得标记已实现）**
+**状态：已实现并随 0.39.89/0.39.90 部署 50/71/70（2026-12-18 00:15–00:2x，最终代码 HEAD `a8a1ee8`）；独立复审 Approved；真实节点端到端验收待办（详见下方“Task 12 实现与部署记录”）**
 
-- [ ] Task 12A（71 清理与依赖补齐）：中心 71 IMG 移除/禁用 `flux2klein`/`nemotron`；只读复制 `/opt/sd.cpp`、`tela:0.5.18*`、`raylight:2x3090`；核对 zimage/kandinsky6/tela-models 权重与 `tools` 脚本；升级 71 ASR venv `huggingface-hub==0.34.4` 并验证 `transformers` 导入与 qwen3-asr 加载/转写；71 IMG/VID 配置校正（zimage/h3/h3t、h3v/k6 cards=1；qwen/moss/edit、h3ray cards=2 不候选）；不安装 ComfyUI。
-- [ ] Task 12B（IMG/VID 按组并行与干完退租）：同模型多组服务/容器/端口/槽位隔离（解决 `svc_key` 单实例、ComfyUI/容器固定容器名）；`_img_group_release_ref` 按 `users==0` 停止本组→卸载核验→整组 release（不再保留 resident 组）；组级心跳 active/queue/oldest/loaded/actual_gpus；中心候选不超额放置/不静默 supersede 在途组。
-- [ ] Task 12C（TTS 同模型多组/容量验证）：验证 12 模型组容量、同模型多组隔离、网关 group scope 卸载/核验/`users==0` 释放、组级心跳；发现问题修复。
-- [ ] Task 12D（审查/部署/验收）：按任务逐项 RED→GREEN、独立审查、维护窗口部署 50/71/70 与规则文档 §8 验收清单逐项勾选。
+- [x] Task 12A（71 清理与依赖补齐）：中心 71 IMG 禁用 `flux2klein`/`nemotron`（`model_enabled=false`，rev17）；只读复制 `/opt/sd.cpp`、`tela:0.5.18*`、`raylight:2x3090`；核对 zimage/kandinsky6/tela-models/raylight-models 权重与 `tools` 脚本；71 ASR venv `huggingface-hub==0.34.4`、`numpy 2.2.6`、`soundfile 0.13.1`、`hf-xet 1.8.2`，`qwen_asr`/worker 导入通过（`asr-multi` 重启后生效）；71 IMG/VID 配置校正（zimage/h3/h3t、h3v/k6 cards=1；qwen/moss/edit、h3ray cards=2 不候选）；未安装 ComfyUI。**待实测：71 h3/h3t 显存可行性与真实生成、ASR qwen 真实转写与其余 4 模型逐一验证。**
+- [x] Task 12B（IMG/VID 按组并行与干完退租）：0.39.89 实现实例键 `svc@g1,g2`/动态端口 16000–16099/容器与 pidfile/日志/健康按实例隔离、按 GPU 驱逐与 `inst_stopping` 跨域 busy、池槽/容器隔离、`queue_sched` 组目标 `direct:<model>:<gid>`、组级心跳；`_img_group_release_ref` 按 `users==0` 停止本组→卸载核验→整组 release（不再保留 resident 组）；0.39.90 修 `direct_only` 模型被 `backend=comfy` 心跳过滤。**待实测：真实节点动态容器（h3t/h3ray）多组启动/停止/重启接管、跨域释放。**
+- [ ] Task 12C（TTS 同模型多组/容量验证）：验证 12 模型组容量、同模型多组隔离、网关 group scope 卸载/核验/`users==0` 释放、组级心跳；发现问题修复。**待端到端验证。**
+- [x] Task 12D（审查/部署）：单元/聚焦测试（完整 pytest 10 failed / 1870 passed / 598 subtests 既有基线；聚焦 268 passed / 132 subtests）、独立审查（干完退租与多实例均最终 Approved）、维护窗口部署 0.39.89/0.39.90 与只读心跳验收均完成；**规则文档 §8 的真实节点端到端验收待逐项勾选。**
 
 **与现有计划的关系：** 任务 1–11/0.39.88 历史记录保持不变；§4.3 通用“请求结束不自动 release”对 IMG/VID/TTS 按组租卡组以用户确认的“干完退租”口径与规则文档为准（与 ASR I7/TTS FN1 一致）。
+
+---
+
+### Task 12 实现与部署记录（2026-12-18，0.39.89/0.39.90，最终代码 HEAD `a8a1ee8`）
+
+- **代码提交链**：干完退租 `88d0a73`（IMG/VID 组 `users==0` 停本组资源核验后整组释放）→ `3e154d2`（停止 TOCTOU/探针失败卡死/状态保留）→ `7246274`（池槽占用/快路径保护/共享端口归属）→ `6a29d39`（ComfyUI 探测/停止确认与 ALREADY pidfile 身份 fail-closed）→ `2016008`（池槽兄弟槽过度 BUSY/共享池残留/共享端口健康归属）；多实例 `0d214ff`（同模型多 GPU 组并行/实例键/动态实例/按 GPU 驱逐/队列组目标/池槽/心跳）→ `ed14bd3`（多实例测试污染与心跳/DB 竞态修复）→ `53c280e`（C1 动态端口专用段 16000–16099+监听归属、C2 同实例在途保护、自动安全 4 项、I1–I5）→ `d75b4a8`（bind 回滚/容器未知 fail-closed/全 base 接管/驱逐锁外探测、Minor）→ `813d731`（`inst_stopping` 跨域 busy、Minor 1–6）→ `9bbd24e`（版本 0.39.89）→ `a8a1ee8`（0.39.90 热修：`direct_only` 模型 h3t/h3v/h3ray/k6 不受节点 `backend=comfy` 心跳过滤影响；此前 0.39.89 部署后发现 70/71 `direct_only` 心跳被误过滤，已热修）。
+- **关键实现**：实例键 `svc@g1,g2` 与实例定义注册表，动态端口 16000–16099（屏蔽 5500–6200、监听归属校验）、pidfile/日志/容器名/健康状态按实例隔离，基础键/legacy 兼容；`_adopt_dynamic_running_instances` 重启接管；`acquire_model` 按 GPU 冲突收敛、同卡跨模型等待在途归零后驱逐、多卡整组保持；`_img_group_bind_ctx`/释放/停止保护按实例键隔离；组停止只停本实例容器/进程/槽位，共享 5568 端口/ComfyUI 探测停止 fail-closed；`queue_sched` 组目标 `direct:<model>:<gid>` 并行准入与容量并发；心跳按组统计 active/queue/oldest/loaded/actual_gpus；`inst_stopping` 计入跨域 busy。
+- **审查**：干完退租 `88d0a73`→`2016008` 经多轮复审最终 Approved；多实例 `0d214ff`→…→`813d731` 经 4 轮复审最终 Approved（`/tmp/re4-review-img-multigroup.md`），自动安全审查各项已处理。剩余非阻塞 Minor：release 锁长持、损坏 pidfile 需人工清理、`_stop_comfy_impl` 重复探测、动态 store 性能、queue 冲突公平性等。
+- **测试证据**：完整 pytest（`813d731` 及 `a8a1ee8`）均 `10 failed / 1870 passed / 598 subtests`，失败恰为既有基线（library_perf 2、tts_bff 2、tts_history 6）；聚焦 268 passed / 132 subtests；`py_compile` 通过。
+- **71 依赖补齐与配置清理（已完成）**：从 70 只读复制 `/opt/sd.cpp`（1.4G，`sd-server` SHA-256 前缀 `ce7efc76…` 与 70 一致）；加载 Docker 镜像 `tela:0.5.18-ffmpeg`/`tela:0.5.18`/`raylight:2x3090`（ID 前缀 `3d162bee`/`2a2d521c`/`4e4293b5` 与 70 一致）；未复制 ComfyUI-only 依赖；71 原有 zimage/kandinsky6/tela-models/raylight-models 权重与 `tools` 脚本核对一致；71 `/opt/vLLM/asr/.venv` 修复为 `huggingface-hub 0.34.4`、`numpy 2.2.6`、`soundfile 0.13.1`（及 `hf-xet 1.8.2`），`qwen_asr`/worker 导入通过，0.39.89 部署重启 `asr-multi` 后生效；中心 71 IMG `model_enabled` `flux2klein`/`nemotron=false`（rev17），71 心跳仅 h3/h3t/zimage，VID 心跳 h3v/k6（h3ray disabled）；71 缺 `/opt/tela-cache`（首次 docker run 自动创建）。
+- **维护窗口部署**：0.39.89 状态目录 `/tmp/aster-win-03989.xBqkBi`（已 release 删除状态文件）；50/71/70 落位 `app.py`、`queue_sched.py`、`tts_multi/gateway.py`（50 无 tts），备份 `.bak-20261218-0.39.88-before-9bbd24e`；重启 `imagehub-center`，71/70 重启 `imagehub`/`tts-multi`/`asr-multi`；三机 `/api/version=0.39.89`、哈希一致，日志 Traceback 仅既有 `ss` 警告。0.39.90 状态目录 `/tmp/aster-win-03990.jBqyIL`（已 release 删除状态文件）；仅 `app.py` 落位三机，备份 `.bak-20261218-0.39.89-before-a8a1ee8`；三机 `/api/version=0.39.90`，11/11/8 文件哈希一致；`imagehub-center` Traceback 0，节点 imagehub 仅既有 `ss` 警告 2 行。
+- **部署后只读验收（0.39.90）**：心跳新鲜（2–3s）全部 `available=true` 无 false：71 IMG 3（h3、h3t、zimage）、VID 2（h3v、k6）、ASR 5、TTS 12；70 IMG 5（flux2klein、nemotron、qwen、h3t×2）、VID 5（h3ray/h3v/k6 等）、ASR 10、TTS 24；`leases=[]` 无租约。注：70 节点 `settings.backend=comfy`，非 `direct_only` 的 zimage/moss/edit/h3 单卡（`cards=1`）组在心跳中被过滤（设计行为；如需 70 暴露需把 `backend` 改 `direct` 或调整 cards/配置）；71 `backend=comfy` 但可见卡 `[0]` 与 zimage/h3/h3t 单卡组一致故 3 组可见。
+- **边界与待实测**：真实节点动态容器（h3t/h3ray）多组启动/停止/重启接管、71 单卡 h3（约 34G 权重）/h3t（约 26G 权重）显存可行性、TTS 多组端到端、跨域释放仍待实测验收；不宣称全部业务多机上线（OCR/PADDLEOCR 外部契约未接入仍 503）。
