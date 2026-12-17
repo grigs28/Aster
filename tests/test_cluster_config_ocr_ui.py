@@ -1190,6 +1190,45 @@ class ClusterConfigOcrUITests(unittest.TestCase):
             "concurrency": 0,
         })
 
+    def test_vid_disabled_model_rows_skip_gpu_count_validation(self):
+        body = """
+  sandbox.SRV_DRW = {isLocal: false, managedDirty: {}, managed: {}};
+  const validate = (models) => sandbox.srvDrawerValidate(
+    {domains: {VID: {enabled: true, models: models}}});
+  calls.result = {
+    h3rayDisabledOne: validate({h3ray: {enabled: false, gpus: [0]}}),
+    h3rayDisabledEmpty: validate({h3ray: {enabled: false, gpus: []}}),
+    h3rayDisabledThree: validate(
+      {h3ray: {enabled: false, gpus: [0, 1, 2]}}),
+    h3rayEnabledOne: validate({h3ray: {enabled: true, gpus: [0]}}),
+    h3rayEnabledTwo: validate({h3ray: {enabled: true, gpus: [0, 1]}}),
+    h3rayLegacyOne: validate({h3ray: {gpus: [0]}}),
+    h3vDisabledThree: validate({h3v: {enabled: false, gpus: [0, 1, 2]}}),
+    h3vDisabledEmpty: validate({h3v: {enabled: false, gpus: []}}),
+    h3vEnabledThree: validate({h3v: {enabled: true, gpus: [0, 1, 2]}}),
+    k6DisabledFive: validate(
+      {k6: {enabled: false, gpus: [0, 1, 2, 3, 4]}}),
+    k6DisabledEmpty: validate({k6: {enabled: false, gpus: []}}),
+    k6EnabledFive: validate({k6: {enabled: true, gpus: [0, 1, 2, 3, 4]}}),
+  };
+"""
+        out = self._run_functions(("srvDrawerValidate",), body)
+        r = out["result"]
+        self.assertEqual(r["h3rayDisabledOne"], "")
+        self.assertEqual(r["h3rayDisabledEmpty"], "")
+        self.assertEqual(r["h3rayDisabledThree"], "")
+        self.assertIn("h3ray（Raylight）必须正好选择 2 张 GPU",
+                      r["h3rayEnabledOne"])
+        self.assertEqual(r["h3rayEnabledTwo"], "")
+        self.assertIn("h3ray（Raylight）必须正好选择 2 张 GPU",
+                      r["h3rayLegacyOne"])
+        self.assertEqual(r["h3vDisabledThree"], "")
+        self.assertEqual(r["h3vDisabledEmpty"], "")
+        self.assertIn("Tela", r["h3vEnabledThree"])
+        self.assertEqual(r["k6DisabledFive"], "")
+        self.assertEqual(r["k6DisabledEmpty"], "")
+        self.assertIn("k6", r["k6EnabledFive"])
+
     def test_local_drawer_hint_stays_unchanged(self):
         server = self._server()
         server["local"] = True

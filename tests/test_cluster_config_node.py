@@ -1523,6 +1523,71 @@ class ClusterConfigNodeTests(unittest.TestCase):
         self.assertEqual(imagehub._settings["ocr_models"], {})
         self.assertEqual(imagehub._settings["paddleocr_models"], {})
 
+
+class NodeDisabledVidModelValidationTests(unittest.TestCase):
+    """节点校验：VID 禁用行放宽 GPU 形状/受管范围，启用行仍严格。"""
+
+    def _validate(self, domains):
+        with mock.patch.object(imagehub, "_cluster_cfg_allowed_gpus",
+                               return_value=[0, 1, 2, 3, 4]):
+            return imagehub._cluster_cfg_validate(domains)
+
+    def test_accepts_disabled_vid_rows_with_any_gpu_count(self):
+        cases = (
+            ("h3ray", []), ("h3ray", [0]), ("h3ray", [9]),
+            ("h3v", []), ("h3v", [0, 1, 2]),
+            ("k6", []), ("k6", [0, 1, 2, 3, 4]),
+        )
+        for model, gpus in cases:
+            with self.subTest(model=model, gpus=gpus):
+                cleaned = self._validate({"VID": {
+                    "enabled": True,
+                    "models": {model: {
+                        "enabled": False, "gpus": gpus, "workers": 1}}}})
+                row = cleaned["VID"]["models"][model]
+                self.assertIs(row["enabled"], False)
+                self.assertEqual(
+                    row["gpus"], sorted(g for g in gpus if g in (0, 1, 2, 3, 4)))
+
+    def test_disabled_h3ray_invalid_workers_map_does_not_reject(self):
+        cleaned = self._validate({"VID": {
+            "enabled": True,
+            "models": {"h3ray": {
+                "enabled": False, "gpus": [0], "workers": 1,
+                "workers_map": {"9": 2, "0": 3}}}}})
+        row = cleaned["VID"]["models"]["h3ray"]
+        self.assertIs(row["enabled"], False)
+        self.assertEqual(row["workers_map"], {"0": 3})
+        self.assertEqual(row["workers"], 3)
+
+    def test_center_cleaned_disabled_h3ray_row_is_accepted_as_whole_domain(self):
+        center_models = imagehub._clean_cluster_models(
+            "VID", {"h3ray": {"enabled": False, "gpus": [0],
+                              "workers": 1}},
+            [0, 1, 2, 3, 4])
+        cleaned = self._validate({"VID": {
+            "enabled": True, "models": center_models}})
+        row = cleaned["VID"]["models"]["h3ray"]
+        self.assertIs(row["enabled"], False)
+        self.assertEqual(row["gpus"], [0])
+
+    def test_rejects_enabled_or_legacy_vid_rows_with_bad_shapes(self):
+        cases = (
+            ("h3ray", {"enabled": True, "gpus": [0]},
+             "Raylight 双卡必须是正好 2 张 GPU"),
+            ("h3ray", {"gpus": [0]}, "Raylight 双卡必须是正好 2 张 GPU"),
+            ("h3v", {"enabled": True, "gpus": [0, 1, 2]},
+             "Tela 视频可选 1~2 张 GPU"),
+            ("k6", {"enabled": True, "gpus": [0, 1, 2, 3, 4]},
+             "k6 可选 1~4 张 GPU"),
+        )
+        for model, row, message in cases:
+            with self.subTest(model=model, row=row):
+                with self.assertRaises(ValueError) as ctx:
+                    self._validate({"VID": {
+                        "enabled": True, "models": {model: row}}})
+                self.assertIn(message, str(ctx.exception))
+
 class RefreshTests(unittest.TestCase):
     def setUp(self):
         self._old_cfg = dict(imagehub._CLUSTER_CFG)

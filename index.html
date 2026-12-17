@@ -3674,14 +3674,17 @@ function srvDrawerValidate(body){
         : `${k}: 已勾选「中心管理」，但没有可下发的模型表；请先配置模型 GPU`;
     if(!item.models) continue;
     if(k === "VID"){
-      if(item.models.h3v && !(item.models.h3v.gpus.length >= 1
-          && item.models.h3v.gpus.length <= 2))
-        return "VID h3v（Tela）可选 1~2 张 GPU（当前 " + item.models.h3v.gpus.length + " 张）";
-      if(item.models.k6 && !(item.models.k6.gpus.length >= 1
-          && item.models.k6.gpus.length <= 4))
-        return "VID k6（Kandinsky6）可选 1~4 张 GPU（当前 " + item.models.k6.gpus.length + " 张）";
-      if(item.models.h3ray && item.models.h3ray.gpus.length !== 2)
-        return "VID h3ray（Raylight）必须正好选择 2 张 GPU（当前 " + item.models.h3ray.gpus.length + " 张）";
+      const h3vRow = item.models.h3v, k6Row = item.models.k6,
+            h3rayRow = item.models.h3ray;
+      // 明确禁用的行（enabled === false）不校验卡数；旧 payload 无 enabled 按启用处理
+      if(h3vRow && h3vRow.enabled !== false && !(h3vRow.gpus.length >= 1
+          && h3vRow.gpus.length <= 2))
+        return "VID h3v（Tela）可选 1~2 张 GPU（当前 " + h3vRow.gpus.length + " 张）";
+      if(k6Row && k6Row.enabled !== false && !(k6Row.gpus.length >= 1
+          && k6Row.gpus.length <= 4))
+        return "VID k6（Kandinsky6）可选 1~4 张 GPU（当前 " + k6Row.gpus.length + " 张）";
+      if(h3rayRow && h3rayRow.enabled !== false && h3rayRow.gpus.length !== 2)
+        return "VID h3ray（Raylight）必须正好选择 2 张 GPU（当前 " + h3rayRow.gpus.length + " 张）";
     }
     if(k === "TTS"){
       if(!Object.keys(item.models).length)

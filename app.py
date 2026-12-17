@@ -597,71 +597,83 @@ def _clean_img_models(raw, allowed_gpus=None):
         if m not in IMG_MODELS and m not in (
                 "k6", "flux2klein", "nemotron"):
             continue
+        cfg = cfg or {}
+        # 仅明确 enabled is False 的行放宽校验；缺省/旧行按启用语义保持严格
+        disabled = cfg.get("enabled") is False
         gpus = []
-        for g in (cfg or {}).get("gpus") or []:
+        raw_gpus = cfg.get("gpus") or []
+        if disabled and not isinstance(raw_gpus, (list, tuple)):
+            raw_gpus = []
+        for g in raw_gpus:
             try:
                 g = int(g)
             except (TypeError, ValueError):
                 continue
             if g in allowed and g not in gpus:
                 gpus.append(g)
-        if gpus:
+        if not gpus and not disabled:
+            continue
+        if gpus and not disabled:
             if m == "h3v" and not (1 <= len(gpus) <= 2):
                 raise HTTPException(400, "Tela 视频可选 1~2 张 GPU")
             if m == "k6" and not (1 <= len(gpus) <= 4):
                 raise HTTPException(400, "k6 可选 1~4 张 GPU")
             if m == "h3ray" and len(gpus) != 2:
                 raise HTTPException(400, "Raylight 双卡必须是正好 2 张 GPU")
-            try:
-                workers = int((cfg or {}).get("workers") or 1)
-            except (TypeError, ValueError):
-                workers = 1
-            workers = max(1, min(16, workers))
-            per = {}
-            raw_per = (cfg or {}).get("workers_map")
-            if isinstance(raw_per, dict):
-                for g, n in raw_per.items():
-                    try:
-                        gi, ni = int(g), int(n)
-                    except (TypeError, ValueError):
-                        raise HTTPException(400, f"{m}: workers_map 非法")
-                    if gi not in gpus or ni < 1 or ni > 16:
-                        raise HTTPException(
-                            400, f"{m}: workers_map 的 GPU/worker 数非法")
-                    per[str(gi)] = ni
-                if per:
-                    workers = max(per.values())
-            try:
-                cards = int((cfg or {}).get("cards") or len(gpus) or 1)
-            except (TypeError, ValueError):
-                cards = len(gpus) or 1
-            cards = max(1, min(16, cards))
-            raw_conc = (cfg or {}).get("concurrency")
-            if raw_conc is None or isinstance(raw_conc, bool):
-                conc = _derive_conc(cards, per, workers, len(gpus), 1)
-            else:
+        try:
+            workers = int(cfg.get("workers") or 1)
+        except (TypeError, ValueError):
+            workers = 1
+        workers = max(1, min(16, workers))
+        per = {}
+        raw_per = cfg.get("workers_map")
+        if isinstance(raw_per, dict):
+            for g, n in raw_per.items():
                 try:
-                    conc = int(raw_conc)
+                    gi, ni = int(g), int(n)
                 except (TypeError, ValueError):
-                    conc = 0
-                if conc <= 0:
-                    conc = _derive_conc(cards, per, workers, len(gpus), 1)
-            conc = max(1, min(16, conc))
-            if "enabled" in (cfg or {}):
-                ev = (cfg or {}).get("enabled")
-                if not isinstance(ev, bool):
-                    raise HTTPException(400, f"{m}: enabled 需为布尔值")
-            item = {"gpus": sorted(gpus), "workers": workers,
-                    "cards": cards, "concurrency": conc}
-            if isinstance((cfg or {}).get("enabled"), bool):
-                item["enabled"] = bool((cfg or {})["enabled"])
-            for mem_key in ("mem", "mem_budget_mb"):
-                mem_v = (cfg or {}).get(mem_key)
-                if isinstance(mem_v, int) and not isinstance(mem_v, bool) and mem_v >= 0:
-                    item[mem_key] = mem_v
+                    if disabled:
+                        continue
+                    raise HTTPException(400, f"{m}: workers_map 非法")
+                if gi not in gpus or ni < 1 or ni > 16:
+                    if disabled:
+                        continue
+                    raise HTTPException(
+                        400, f"{m}: workers_map 的 GPU/worker 数非法")
+                per[str(gi)] = ni
             if per:
-                item["workers_map"] = {k: per[k] for k in sorted(per, key=int)}
-            out[m] = item
+                workers = max(per.values())
+        try:
+            cards = int(cfg.get("cards") or len(gpus) or 1)
+        except (TypeError, ValueError):
+            cards = len(gpus) or 1
+        cards = max(1, min(16, cards))
+        raw_conc = cfg.get("concurrency")
+        if raw_conc is None or isinstance(raw_conc, bool):
+            conc = _derive_conc(cards, per, workers, len(gpus), 1)
+        else:
+            try:
+                conc = int(raw_conc)
+            except (TypeError, ValueError):
+                conc = 0
+            if conc <= 0:
+                conc = _derive_conc(cards, per, workers, len(gpus), 1)
+        conc = max(1, min(16, conc))
+        if "enabled" in cfg:
+            ev = cfg.get("enabled")
+            if not isinstance(ev, bool):
+                raise HTTPException(400, f"{m}: enabled 需为布尔值")
+        item = {"gpus": sorted(gpus), "workers": workers,
+                "cards": cards, "concurrency": conc}
+        if isinstance(cfg.get("enabled"), bool):
+            item["enabled"] = bool(cfg["enabled"])
+        for mem_key in ("mem", "mem_budget_mb"):
+            mem_v = cfg.get(mem_key)
+            if isinstance(mem_v, int) and not isinstance(mem_v, bool) and mem_v >= 0:
+                item[mem_key] = mem_v
+        if per:
+            item["workers_map"] = {k: per[k] for k in sorted(per, key=int)}
+        out[m] = item
     return out
 
 
@@ -15122,7 +15134,8 @@ def _clean_cluster_models(domain, raw, allowed_gpus, legacy_enabled=None,
                 raise HTTPException(400, f"{domain}.{m}: enabled 需为布尔值")
         out = _clean_img_models(raw, allowed_gpus=allowed_gpus)
         for m, cfg in raw.items():
-            if (cfg or {}).get("gpus") and m not in out:
+            if ((cfg or {}).get("gpus") and m not in out
+                    and (cfg or {}).get("enabled") is not False):
                 raise HTTPException(
                     400, f"{domain}.{m}: GPU 不在该服务器受管范围")
         existing = existing_models if isinstance(existing_models, dict) else {}
@@ -25816,7 +25829,8 @@ def _cluster_cfg_validate(domains):
             if k in ("IMG", "VID"):
                 clean = _clean_img_models(models, allowed_gpus=allowed)
                 for m, cfg in models.items():
-                    if (cfg or {}).get("gpus") and m not in clean:
+                    if ((cfg or {}).get("gpus") and m not in clean
+                            and (cfg or {}).get("enabled") is not False):
                         raise ValueError(f"{k}.{m}: GPU 不在受管范围")
                 out[k] = {"enabled": bool(v.get("enabled", True)),
                           "models": clean, "fallback": fb}

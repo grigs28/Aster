@@ -1922,3 +1922,102 @@ class LocalSettingsEnabledSyncTests(unittest.TestCase):
         self.assertTrue(imagehub._model_enabled("qwen"))
         imagehub._settings["model_enabled"] = {"flux2klein": True}
         self.assertTrue(imagehub._model_enabled("flux2klein"))
+
+
+class ClusterConfigDisabledVidModelTests(unittest.TestCase):
+    """VID 行明确 enabled=false 时放宽 GPU 数量/受管范围校验。"""
+
+    def setUp(self):
+        self._old_servers = imagehub._settings.get("servers")
+        self._old_settings_file = imagehub.SETTINGS_FILE
+        self._dir = tempfile.mkdtemp(prefix="imagehub-cluster-disabled-vid-")
+        imagehub.SETTINGS_FILE = os.path.join(self._dir, "settings.json")
+        self._reset_servers()
+        self.c = TestClient(imagehub.app)
+
+    def tearDown(self):
+        imagehub.SETTINGS_FILE = self._old_settings_file
+        imagehub._settings["servers"] = self._old_servers or []
+
+    def _reset_servers(self):
+        imagehub._settings["servers"] = [
+            _server("srv-a", "tok-a", mg=(0, 1, 2, 3, 4))]
+
+    def _patch(self, body):
+        return self.c.patch("/api/servers/srv-a", json=body, headers=ADMIN)
+
+    def _patch_vid_row(self, model, row):
+        return self._patch({"domains": {"VID": {
+            "enabled": True, "models": {model: row}}}})
+
+    def test_vid_disabled_h3ray_accepts_any_gpu_count_and_keeps_disabled(self):
+        for gpus in ([], [0], [0, 1, 2]):
+            with self.subTest(gpus=gpus):
+                self._reset_servers()
+                r = self._patch_vid_row("h3ray", {
+                    "enabled": False, "gpus": list(gpus),
+                    "workers": 1, "cards": 1, "concurrency": 1})
+                self.assertEqual(r.status_code, 200, r.text)
+                saved = imagehub._server_cfg_by_id("srv-a")
+                row = saved["domains"]["VID"]["models"]["h3ray"]
+                self.assertIs(row["enabled"], False)
+                self.assertEqual(row["gpus"], sorted(gpus))
+
+    def test_vid_disabled_h3ray_ignores_invalid_gpu_and_workers_map(self):
+        r = self._patch_vid_row("h3ray", {
+            "enabled": False, "gpus": [0, 9], "workers": 1,
+            "workers_map": {"0": 2, "9": 3, "bad": 4}})
+        self.assertEqual(r.status_code, 200, r.text)
+        saved = imagehub._server_cfg_by_id("srv-a")
+        row = saved["domains"]["VID"]["models"]["h3ray"]
+        self.assertIs(row["enabled"], False)
+        self.assertEqual(row["gpus"], [0])
+        self.assertEqual(row.get("workers_map"), {"0": 2})
+        self.assertEqual(row["workers"], 2)
+
+    def test_vid_enabled_h3ray_still_requires_exactly_two_gpus(self):
+        r = self._patch_vid_row("h3ray", {
+            "enabled": True, "gpus": [0], "workers": 1})
+        self.assertEqual(r.status_code, 400, r.text)
+        self.assertIn("Raylight 双卡必须是正好 2 张 GPU", r.text)
+        self._reset_servers()
+        r = self._patch_vid_row("h3ray", {
+            "enabled": True, "gpus": [0, 1], "workers": 1})
+        self.assertEqual(r.status_code, 200, r.text)
+        saved = imagehub._server_cfg_by_id("srv-a")
+        row = saved["domains"]["VID"]["models"]["h3ray"]
+        self.assertIs(row["enabled"], True)
+        self.assertEqual(row["gpus"], [0, 1])
+
+    def test_vid_legacy_h3ray_without_enabled_stays_strict(self):
+        r = self._patch_vid_row("h3ray", {"gpus": [0], "workers": 1})
+        self.assertEqual(r.status_code, 400, r.text)
+        self.assertIn("Raylight 双卡必须是正好 2 张 GPU", r.text)
+
+    def test_vid_h3v_k6_disabled_relaxed_and_enabled_strict(self):
+        cases = (
+            ("h3v", [0, 1, 2], "Tela 视频可选 1~2 张 GPU"),
+            ("k6", [0, 1, 2, 3, 4], "k6 可选 1~4 张 GPU"),
+        )
+        for model, over_gpus, message in cases:
+            with self.subTest(model=model, enabled=False):
+                self._reset_servers()
+                r = self._patch_vid_row(model, {
+                    "enabled": False, "gpus": over_gpus, "workers": 1})
+                self.assertEqual(r.status_code, 200, r.text)
+                saved = imagehub._server_cfg_by_id("srv-a")
+                row = saved["domains"]["VID"]["models"][model]
+                self.assertIs(row["enabled"], False)
+                self.assertEqual(row["gpus"], sorted(over_gpus))
+            with self.subTest(model=model, enabled=True):
+                self._reset_servers()
+                r = self._patch_vid_row(model, {
+                    "enabled": True, "gpus": over_gpus, "workers": 1})
+                self.assertEqual(r.status_code, 400, r.text)
+                self.assertIn(message, r.text)
+
+    def test_vid_enabled_row_still_rejects_removed_gpu(self):
+        r = self._patch_vid_row("h3ray", {
+            "enabled": True, "gpus": [9], "workers": 1})
+        self.assertEqual(r.status_code, 400, r.text)
+        self.assertIn("GPU 不在该服务器受管范围", r.text)
