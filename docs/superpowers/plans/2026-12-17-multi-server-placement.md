@@ -146,16 +146,20 @@
 
 ### Task 9: ASR 节点 adopt 与历史权限
 
-**状态：** 修复轮中（代码已推分支至 `f8bd93c`，未部署，未勾选）。
 
 **Files:** `app.py`、ASR 转发/历史测试。
 
-- [ ] RED：adopt 后才加载/排队，禁止二次 acquire；cards=1 和 workers_map 不被误算为多卡。
-- [ ] RED：同步响应无需 job；历史、批量删除/清空按 owner/server 定位，普通用户不串数据。
-- [ ] RED：模型可用性、实际 GPU、队列与最老等待进入模型心跳；缺测不多机。
-- [ ] 实现并独立审查后提交。
+- [x] RED：adopt 后才加载/排队，禁止二次 acquire；cards=1 和 workers_map 不被误算为多卡。
+- [x] RED：同步响应无需 job；历史、批量删除/清空按 owner/server 定位，普通用户不串数据。
+- [x] RED：模型可用性、实际 GPU、队列与最老等待进入模型心跳；缺测不多机。
+- [x] 实现并独立审查后提交。
+
+**实测证据：** 提交 `a1c1f9c`（组1 ASR 节点 adopt、形状校验与组租约生命周期）、`d689a1b`（组2 ASR 历史 owner/server 权限隔离与同步响应无 job 映射）、`5ffefc0`（组3 ASR 模型级心跳如实上报可用性/实际 GPU/队列与最老等待）、`547510b`（history 节点身份未知 fail-closed 与真实释放核验测试）、`2b881a8`（部署就绪阻断4防御性修复）、`f8bd93c`（fix round 1：I1 server_id 持久化、I2 释放重入、I3 整池组卡限制与 Minor）、`c97a000`（APP_VERSION 0.39.85）。任务 9 首轮 Spec ❌（Important 3：I1 `server_id` 未生效、I2 释放重试 1h 后不重启/网关 idle 卸载不通知/让路不触发、I3 多卡配置 cards=1 单卡组被接受但网关整池加载跨组用卡）；fix round 1 复审 Spec ✅ / Approved，无 Critical/Important。HEAD `c97a000` 完整 pytest 10 failed / 1509 passed / 570 subtests，失败恰为既有基线（library_perf 2、tts_bff 2、tts_history 6），无新增；矩阵 228 行通过。已知观察：`srv-70` 的 5 个 ASR 模型心跳 `available=false`（多卡配置 gpus[0,1] + 整池 fail-closed；任务 10 切换 ASR 路由前需改单卡配置或等外部网关支持按卡加载，否则 ASR 无候选）。
+
 
 ### Task 10: 替换静态路由并接入 OCR/PA 命名空间
+
+**状态：** 进行中（未提交、未部署）。
 
 **Files:** `app.py`、`tests/test_domain_routing.py`、`tests/test_cluster_observability.py`、`tests/test_interface_origin_matrix.py`、新建 OCR/PA 中心路由测试、`tools/interface_origin_matrix.py`、`docs/interface-origin-matrix.jsonl`。
 
@@ -209,3 +213,16 @@
 - 最终态（只读）：闸门 reasons 仅剩 `server_not_drained:srv-d314847b`、`server_not_drained:srv-70`（正常非窗口态），active_forwards=0、active_leases=0、waiting=0、unresolved=0；71 与 70 全部域（含 OCR/PADDLEOCR）心跳 1.6–3.0s 新鲜、active/queue=0。
 - 未制造测试租约/测试业务数据；未改 70/71 的启用配置；未部署任务 9 代码。部署脚本/状态目录 `/tmp/aster-deploy-step1`（临时，不入库）；窗口状态目录 `/tmp/aster-win-03984.B03cLq` 已清理。
 - 边界：0.39.84 业务路由仍是 0.39.82 的静态路由（`domain_targets`），任务 10 才切换；本次上线不代表 OCR/PA/Agent 已接入多机调度。
+
+---
+
+## 0.39.85 生产部署记录（2026-12-17 15:02–15:04，部署提交 `c97a000`）
+
+- 部署提交 `c97a000`（APP_VERSION 0.39.85，APP_BUILD 2026-12-17），包含任务 9（ASR 节点 adopt 与租约组生命周期、ASR 历史 owner/server 权限、ASR 模型级心跳、审查 fix round 1）与并入的“部署就绪阻断 4 防御性修复”（`_cluster_ensure` 形状 DDL 隔离、历史清理事务拆分、attempts 清理退避、release 清理限流）。
+- 审查与测试：任务 9 首轮 Spec ❌（Important 3：I1 `server_id` 未生效、I2 释放重试 1h 后不重启/网关 idle 卸载不通知/让路不触发、I3 多卡配置 cards=1 单卡组被接受但网关整池加载跨组用卡）；fix round 1 复审 Spec ✅ / Approved，无 Critical/Important。HEAD `c97a000` 完整 pytest 10 failed / 1509 passed / 570 subtests，失败恰为既有基线（library_perf 2、tts_bff 2、tts_history 6），无新增；矩阵 228 行通过。
+- 部署文件集合 9 个：app.py、index.html、pgdb.py、placement.py、placement_runtime.py、cluster_objects.py、forward_spool.py（三机）；`tts_multi/gateway.py`、`tts_multi/workers/qwen3_tts_proxy_worker.py`（70/71）。`pgdb.py` 本次变更：`asr_results` 新列 `server_id` 与索引 `idx_asr_results_server_owner`（openGauss DDL 幂等 + SQLite `db()` 迁移同步 + `tools/migrate_sqlite_pg.py` 字段同步）。
+- 维护窗口（状态目录 `/tmp/aster-win-03985.YWNVsI`，已清理）：engage `--no-ocr-block`（drain `srv-d314847b`、`srv-70`），部署前 verify 连续 3 次空闲；按 50→71→70 落位（逐机 sha256 与 `c97a000` 清单一致；备份后缀 `.bak-20261217-0.39.84-before-c97a000`；py_compile 与新模块导入检查通过；重启 imagehub-center / imagehub+tts-multi；本机版本均 0.39.85）；部署后 verify 连续 3 次空闲（active_forwards=0 active_leases=0 waiting=0）；release 恢复 drain=false 并删除状态文件。
+- openGauss 迁移核验：部署前只回滚探针验证 `ADD COLUMN IF NOT EXISTS`（含重复）、`CREATE INDEX IF NOT EXISTS`（含重复）通过、临时 schema 零残留；部署前 `asr_results` 9 行无 `server_id` 列，部署后 `server_id` 列与索引存在、9 行旧行 `server_id` 为空（旧行按“仅管理员/本机管理员”旧行规则处理）。
+- 部署后只读验收：公开 `/api/version`=0.39.85、`/api/models`=200 且 7 模型 enabled/ready=true；闸门 reasons 只剩正常 `server_not_drained:srv-d314847b`、`server_not_drained:srv-70`，active_forwards=0、active_leases=0、unresolved=0；71/70 全部域（含 OCR/PADDLEOCR）心跳 3.7–4.9s 新鲜、active/queue=0；70/71 日志仅有既有 `_node_bind_check` 的 `ss` 命令不存在警告，50 日志无 Traceback；节点配置 last_error 空（71 rev11、70 rev21）。
+- 已知观察与待办：`srv-70` 的 5 个 ASR 模型心跳 `available=false`（因多卡配置 gpus[0,1] + 整池 fail-closed；任务 10 切换 ASR 路由前需把 ASR 模型改单卡配置或等外部网关支持按卡加载，否则 ASR 无候选）；业务路由仍是静态 `domain_targets`（任务 10 切换）；外部 OCR/PA/Agent 仍未接入中心多机调度（未宣称上线）。
+- 未制造测试租约/测试业务数据；未改 70/71 启用配置。
