@@ -2200,3 +2200,325 @@ def test_superseded_release_refuses_foreign_gpu_process(monkeypatch):
     assert imagehub._img_group_release_current("lease-plc_i5c", 1) is False
     assert [p for p, _b in center.calls if p.endswith("/release")] == []
     assert imagehub._img_group_snapshot("lease-plc_i5c") is not None
+
+
+# ---------------------------------------------------------------------------
+# 审查 fix round 2：N1-N4（精确命令归属、store key 事件、探针重试与锁外探测）
+# ---------------------------------------------------------------------------
+
+def test_gpus_clear_owned_rejects_short_key_substring_processes(monkeypatch):
+    """N1：短键子串不得把其它服务进程误归属为新服务。"""
+    monkeypatch.setattr(imagehub, "_img_group_service_owner_pids",
+                        lambda _s: set())
+    monkeypatch.setattr(imagehub, "_tts_gpu_compute_apps",
+                        lambda: [(7001, 0)])
+    # 新服务 qwen：qwen_edit_server 进程 argv 含 "qwen" 子串但非同一服务
+    monkeypatch.setattr(
+        imagehub, "_read_proc_argv",
+        lambda pid: ["python", "-m", "uvicorn", "qwen_edit_server:app"])
+    assert imagehub._img_group_gpus_clear_owned({0}, "qwen") is False
+    # 新服务 h3：残留 Tela minimax_h3... 进程 argv 含 "h3" 子串
+    monkeypatch.setattr(
+        imagehub, "_read_proc_argv",
+        lambda pid: ["/opt/tela-models/MiniMax/minimax_h3_video_vae",
+                     "--serve"])
+    assert imagehub._img_group_gpus_clear_owned({0}, "h3") is False
+    # 新服务 comfy：任意含 comfy 子串的 argv 不得归属
+    monkeypatch.setattr(imagehub, "_comfy_running", lambda timeout=2: True)
+    monkeypatch.setattr(
+        imagehub, "_read_proc_argv",
+        lambda pid: ["python", "/tmp/some_comfy_helper.py"])
+    assert imagehub._img_group_gpus_clear_owned({0}, "comfy") is False
+    # 短服务键不再出现在 marker 集合
+    assert "qwen" not in imagehub._img_group_service_markers("qwen")
+    assert "h3" not in imagehub._img_group_service_markers("h3")
+
+
+def test_gpus_clear_owned_accepts_exact_service_cmdline_tokens(monkeypatch):
+    """N1：cmdline 回退正例只接受精确模块名/完整命令路径。"""
+    monkeypatch.setattr(imagehub, "_img_group_service_owner_pids",
+                        lambda _s: set())
+    monkeypatch.setattr(imagehub, "_tts_gpu_compute_apps",
+                        lambda: [(7002, 0)])
+    monkeypatch.setattr(
+        imagehub, "_read_proc_argv",
+        lambda pid: ["python", "-m", "uvicorn", "qwenimage_server:app"])
+    assert imagehub._img_group_gpus_clear_owned({0}, "qwen") is True
+    monkeypatch.setattr(
+        imagehub, "_read_proc_argv",
+        lambda pid: ["python", "-m", "uvicorn", "zimage_server:app"])
+    assert imagehub._img_group_gpus_clear_owned({0}, "zimage") is True
+    monkeypatch.setattr(
+        imagehub, "_read_proc_argv",
+        lambda pid: ["/opt/sd.cpp/build/bin/sd-server", "--listen-ip",
+                     "127.0.0.1"])
+    assert imagehub._img_group_gpus_clear_owned({0}, "h3") is True
+    # 共享模块 kandinsky6_service:app（k6/k6b 共用）不得作为唯一定位符
+    monkeypatch.setattr(
+        imagehub, "_read_proc_argv",
+        lambda pid: ["python", "-m", "uvicorn", "kandinsky6_service:app"])
+    assert imagehub._img_group_gpus_clear_owned({0}, "k6") is False
+
+
+def test_isolated_orphan_release_keeps_primary_keepalive_real(monkeypatch):
+    """N2：隔离孤儿释放只清自己的 store key，不杀死同 lease_id 主条目 keepalive。"""
+    _use_real_group_threads(monkeypatch)
+    _configure_model(monkeypatch, "zimage", [0], {"0": 1}, 1)
+    center = _Center(lease_for=lambda _p: "lease-x")
+    _patch_center(monkeypatch, center)
+    imagehub._img_adopt_placement(
+        _request(_headers(placement_id="plc_n2a")), "IMG", "zimage",
+        backend="direct")
+    imagehub._img_placement_tls_clear()
+    with imagehub._IMG_GROUPS_LOCK:
+        main_ev = imagehub._IMG_GROUP_STOP["lease-x"]
+        main_thread = imagehub._IMG_GROUP_THREADS["lease-x"]["renew"]
+    assert _wait_until(lambda: main_thread.is_alive(), 3.0)
+    center.adopt = _adopt_response(lease_id="lease-x", epoch=2)
+    with pytest.raises(imagehub._ImgAdoptUncertain) as ei:
+        imagehub._img_adopt_placement(
+            _request(_headers(placement_id="plc_n2b")), "IMG", "zimage",
+            backend="direct")
+    assert ei.value.status_code == 409
+    assert _wait_until(
+        lambda: "lease-x:2" not in imagehub._IMG_GROUPS, 3.0)
+    with imagehub._IMG_GROUPS_LOCK:
+        assert "lease-x" in imagehub._IMG_GROUPS
+        assert imagehub._IMG_GROUP_STOP.get("lease-x") is main_ev
+        assert not main_ev.is_set()
+        still_thread = imagehub._IMG_GROUP_THREADS.get(
+            "lease-x", {}).get("renew")
+    assert still_thread is main_thread and still_thread.is_alive()
+    releases = [b for p, b in center.calls if p.endswith("/release")]
+    assert releases == [{"lease_id": "lease-x", "epoch": 2,
+                         "domain": "IMG"}]
+    # 清理主条目
+    monkeypatch.setattr(imagehub, "svc_alive", lambda _k, timeout=2: False)
+    imagehub._img_group_release_ref("lease-x")
+    assert _wait_until(
+        lambda: imagehub._img_group_snapshot("lease-x") is None, 3.0)
+
+
+def test_release_ref_transient_probe_failure_keeps_resident_and_keepalive(
+        monkeypatch):
+    """N3：首次探针失败第二次成功 → 不标 releasing、不停续租。"""
+    _use_real_group_threads(monkeypatch)
+    _configure_model(monkeypatch, "zimage", [0], {"0": 1}, 1)
+    center = _Center()
+    _patch_center(monkeypatch, center)
+    ctx = imagehub._img_adopt_placement(
+        _request(_headers(placement_id="plc_n3a")), "IMG", "zimage",
+        backend="direct")
+    imagehub._img_placement_tls_clear()
+    with imagehub._IMG_GROUPS_LOCK:
+        ev = imagehub._IMG_GROUP_STOP["lease-img-a"]
+        t_renew = imagehub._IMG_GROUP_THREADS["lease-img-a"]["renew"]
+    assert _wait_until(lambda: t_renew.is_alive(), 3.0)
+    monkeypatch.setattr(imagehub, "svc_alive", lambda _k, timeout=2: True)
+    imagehub._SERVICE_GPUS["zimage"] = [0]
+    with imagehub._img_placement_scope(ctx):
+        imagehub._img_group_bind_ctx("zimage")
+    calls = {"n": 0}
+
+    def flaky(_k, timeout=2):
+        calls["n"] += 1
+        return calls["n"] != 1
+
+    monkeypatch.setattr(imagehub, "svc_alive", flaky)
+    imagehub._img_group_release_ref("lease-img-a")
+    entry = imagehub._img_group_snapshot("lease-img-a")
+    assert entry is not None and entry["resident"] is True
+    assert entry["releasing"] is False and entry["stopping"] is False
+    assert entry["release_pending"] is False
+    assert calls["n"] == 2
+    assert "/api/cluster/lease/release" not in center.paths()
+    assert not ev.is_set() and t_renew.is_alive()
+
+
+def test_bind_transient_probe_failure_retries_and_binds(monkeypatch):
+    """N3：bind 探针首次失败二次成功则绑定成功（不因瞬时失败丢绑定）。"""
+    _configure_model(monkeypatch, "zimage", [0], {"0": 1}, 1)
+    center = _Center()
+    _patch_center(monkeypatch, center)
+    ctx = imagehub._img_adopt_placement(
+        _request(_headers(placement_id="plc_n3b")), "IMG", "zimage",
+        backend="direct")
+    imagehub._img_placement_tls_clear()
+    imagehub._SERVICE_GPUS["zimage"] = [0]
+    with imagehub._IMG_GROUPS_LOCK:
+        imagehub._IMG_GROUPS["lease-img-a"]["release_pending"] = True
+    calls = {"n": 0}
+
+    def flaky(_k, timeout=2):
+        calls["n"] += 1
+        return calls["n"] == 2
+
+    monkeypatch.setattr(imagehub, "svc_alive", flaky)
+    with imagehub._img_placement_scope(ctx):
+        imagehub._img_group_bind_ctx("zimage")
+    entry = imagehub._img_group_snapshot("lease-img-a")
+    assert entry["resident"] is True and entry["svc"] == "zimage"
+    assert entry["release_pending"] is False
+    assert calls["n"] == 2
+    assert "/api/cluster/lease/release" not in center.paths()
+
+
+def test_readopt_transient_probe_failure_keeps_resident(monkeypatch):
+    """N3：重 adopt 探针首次失败二次成功 → 保持 resident/svc 与释放标记清空。"""
+    _configure_model(monkeypatch, "zimage", [0], {"0": 1}, 1)
+    center = _Center()
+    _patch_center(monkeypatch, center)
+    ctx, center = _adopt_ctx(monkeypatch, "zimage", [0],
+                             placement_id="plc_n3c", center=center)
+    started, stopped = [], []
+    _acquire_mocks(monkeypatch, started, stopped)
+    with imagehub._img_placement_scope(ctx):
+        imagehub.acquire_model("zimage")
+    calls = {"n": 0}
+
+    def flaky(_k, timeout=2):
+        calls["n"] += 1
+        return calls["n"] == 2
+
+    monkeypatch.setattr(imagehub, "svc_alive", flaky)
+    imagehub._img_adopt_placement(
+        _request(_headers(placement_id="plc_n3c")), "IMG", "zimage",
+        backend="direct")
+    imagehub._img_placement_tls_clear()
+    entry = imagehub._img_group_snapshot("lease-img-a")
+    assert entry["users"] == 2
+    assert entry["resident"] is True and entry["svc"] == "zimage"
+    assert entry["svc_gpus"] == [0]
+    assert entry["release_pending"] is False and entry["releasing"] is False
+    assert calls["n"] == 2
+    assert "/api/cluster/lease/release" not in center.paths()
+
+
+def test_releasing_entry_recovers_when_service_reprobe_alive(monkeypatch):
+    """N3：releasing 中服务重探恢复存活 → 恢复 resident/续期，不永久重试释放。"""
+    # 释放重试保持夹具同步以确定性控制先后；keepalive 用真实线程验证重启续期
+    monkeypatch.setattr(imagehub, "_img_group_start_renewer",
+                        _REAL_IMG_GROUP_START_RENEWER)
+    _configure_model(monkeypatch, "zimage", [0], {"0": 1}, 1)
+    center = _Center()
+    _patch_center(monkeypatch, center)
+    ctx = imagehub._img_adopt_placement(
+        _request(_headers(placement_id="plc_n3d")), "IMG", "zimage",
+        backend="direct")
+    imagehub._img_placement_tls_clear()
+    monkeypatch.setattr(imagehub, "svc_alive", lambda _k, timeout=2: True)
+    imagehub._SERVICE_GPUS["zimage"] = [0]
+    with imagehub._img_placement_scope(ctx):
+        imagehub._img_group_bind_ctx("zimage")
+    # 首次释放探测确认服务死且卡未清空：进入 releasing 但无法完成卸载核验
+    monkeypatch.setattr(imagehub, "svc_alive", lambda _k, timeout=2: False)
+    monkeypatch.setattr(imagehub, "_tts_gpu_compute_apps",
+                        lambda: [(9999, 0)])
+    imagehub._img_group_release_ref("lease-img-a")
+    entry = imagehub._img_group_snapshot("lease-img-a")
+    assert entry is not None
+    assert entry["releasing"] is True and entry["stopping"] is True
+    # 服务恢复：绑定存活且卡清空；释放重试/再次调用应恢复 resident 并重启 keepalive
+    monkeypatch.setattr(imagehub, "svc_alive", lambda _k, timeout=2: True)
+    monkeypatch.setattr(imagehub, "_tts_gpu_compute_apps", lambda: [])
+    assert imagehub._img_group_release_current("lease-img-a", 1) is False
+    entry = imagehub._img_group_snapshot("lease-img-a")
+    assert entry is not None
+    assert entry["resident"] is True
+    assert entry["releasing"] is False and entry["stopping"] is False
+    assert entry["release_pending"] is False
+    with imagehub._IMG_GROUPS_LOCK:
+        t_new = imagehub._IMG_GROUP_THREADS.get(
+            "lease-img-a", {}).get("renew")
+        ev_new = imagehub._IMG_GROUP_STOP.get("lease-img-a")
+    assert t_new is not None and t_new.is_alive()
+    assert ev_new is not None and not ev_new.is_set()
+    assert "/api/cluster/lease/release" not in center.paths()
+
+
+def test_readopt_probe_runs_outside_groups_lock(monkeypatch):
+    """N4：重 adopt 的存活探测必须在 _IMG_GROUPS_LOCK 之外执行。"""
+    _configure_model(monkeypatch, "zimage", [0], {"0": 1}, 1)
+    center = _Center()
+    _patch_center(monkeypatch, center)
+    ctx, center = _adopt_ctx(monkeypatch, "zimage", [0],
+                             placement_id="plc_n4", center=center)
+    started, stopped = [], []
+    _acquire_mocks(monkeypatch, started, stopped)
+    with imagehub._img_placement_scope(ctx):
+        imagehub.acquire_model("zimage")
+    entered = threading.Event()
+    proceed = threading.Event()
+
+    def slow_alive(_k, timeout=2):
+        entered.set()
+        proceed.wait(3)
+        return True
+
+    monkeypatch.setattr(imagehub, "svc_alive", slow_alive)
+    result = {}
+
+    def worker():
+        try:
+            result["ctx"] = imagehub._img_adopt_placement(
+                _request(_headers(placement_id="plc_n4")), "IMG", "zimage",
+                backend="direct")
+        except Exception as exc:  # noqa: BLE001
+            result["err"] = exc
+
+    t = threading.Thread(target=worker)
+    t.start()
+    assert entered.wait(2)
+    acquired = imagehub._IMG_GROUPS_LOCK.acquire(timeout=0.5)
+    if acquired:
+        imagehub._IMG_GROUPS_LOCK.release()
+    proceed.set()
+    t.join(3)
+    assert acquired is True
+    assert "err" not in result, result.get("err")
+    entry = imagehub._img_group_snapshot("lease-img-a")
+    assert entry["users"] == 2 and entry["resident"] is True
+
+
+def test_tela_stale_readopt_preserves_plan_slot_for_release(monkeypatch):
+    """Minor：停服窗口重 adopt 清 svc 后仍按原 plan slot 核验，不被兄弟槽阻塞。"""
+    monkeypatch.setitem(imagehub._settings, "img_models", {})
+    _configure_model(monkeypatch, "h3v", [0, 1], {"0": 1, "1": 1}, 2,
+                     cards=1)
+    center = _Center(lease_for=lambda _p: "lease-0")
+    _patch_center(monkeypatch, center)
+    hdr0 = _headers(domain="VID", model="h3v", gpus=(0,),
+                    placement_id="plc_tp", request_id="req-tp",
+                    attempt_id="att-tp")
+    ctx0 = imagehub._img_adopt_placement(
+        _request(hdr0, path="/api/video/generations"), "VID", "h3v",
+        backend="direct")
+    imagehub._img_placement_tls_clear()
+    monkeypatch.setattr(imagehub, "svc_alive", lambda _k, timeout=2: True)
+    imagehub._SERVICE_GPUS["h3v"] = [0]
+    with imagehub._img_placement_scope(ctx0):
+        imagehub._img_group_bind_ctx("h3v")
+    # 模拟停服（请求仍在途）：标记待释放
+    monkeypatch.setattr(imagehub, "svc_alive", lambda _k, timeout=2: False)
+    imagehub._SERVICE_GPUS.pop("h3v", None)
+    imagehub._img_group_release_svc("h3v")
+    entry = imagehub._img_group_snapshot("lease-0")
+    assert entry["releasing"] is True and entry["release_pending"] is True
+    # 重 adopt 清 stale resident/svc，但保留 plan_slots=["h3v"]
+    imagehub._img_adopt_placement(
+        _request(hdr0, path="/api/video/generations"), "VID", "h3v",
+        backend="direct")
+    imagehub._img_placement_tls_clear()
+    entry = imagehub._img_group_snapshot("lease-0")
+    assert entry["resident"] is False and entry["svc"] is None
+    assert entry["plan_slots"] == ["h3v"]
+    # 兄弟槽 h3v2 容器 Running；槽 0 释放只应检查 imagehub-h3v
+    monkeypatch.setattr(
+        imagehub, "_img_containers_stopped",
+        lambda names: not any("h3v2" in str(n) for n in names))
+    monkeypatch.setattr(imagehub, "_tts_gpu_compute_apps", lambda: [])
+    imagehub._img_group_release_ref("lease-0")
+    assert "/api/cluster/lease/release" not in center.paths()
+    imagehub._img_group_release_ref("lease-0")
+    assert "/api/cluster/lease/release" in center.paths()
+    assert imagehub._img_group_snapshot("lease-0") is None

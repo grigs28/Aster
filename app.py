@@ -19380,6 +19380,7 @@ def _img_group_new_entry_locked(meta, dom, plan, lid, ep, exp, users=1,
         # never_bound：只在创建时置位，首次绑定服务后永久 False（释放核验口径依据）
         "never_bound": not resident,
         "plan_svc": (plan or {}).get("svc"),
+        "plan_slots": list((plan or {}).get("slots") or []),
         "accepting": True, "stopping": bool(orphan_only),
         "releasing": bool(orphan_only),
         "release_pending": False, "center_released": False,
@@ -19432,16 +19433,15 @@ def _img_group_stop_event_locked(lid):
 
 
 def _img_group_stop_keepalive_locked(entry):
-    """停止该条目的旧 keepalive 线程（独立事件，不与释放重试停止事件复用）。"""
+    """停止该条目的旧 keepalive 线程（只按 _store_key 唯一键，不影响同 lease_id 主条目）。"""
     if not isinstance(entry, dict):
         return
-    keys = {str(entry.get("id") or ""), _img_group_key(entry)}
-    for key in keys:
-        if not key:
-            continue
-        ev = _IMG_GROUP_STOP.pop(key, None)
-        if ev is not None:
-            ev.set()
+    key = _img_group_key(entry)
+    if not key:
+        return
+    ev = _IMG_GROUP_STOP.pop(key, None)
+    if ev is not None:
+        ev.set()
 
 
 def _img_group_cancel_release_retry_locked(entry):
@@ -19464,13 +19464,14 @@ def _img_group_start_renewer(entry):
     lid = str(entry.get("id") or "")
     if not lid:
         return
+    key = _img_group_key(entry) or lid
     with _IMG_GROUPS_LOCK:
-        threads = _IMG_GROUP_THREADS.setdefault(lid, {})
-        old_ev = _IMG_GROUP_STOP.pop(lid, None)
+        threads = _IMG_GROUP_THREADS.setdefault(key, {})
+        old_ev = _IMG_GROUP_STOP.pop(key, None)
         if old_ev is not None:
             old_ev.set()
         ev = threading.Event()
-        _IMG_GROUP_STOP[lid] = ev
+        _IMG_GROUP_STOP[key] = ev
         t = threading.Thread(target=_img_group_keepalive,
                              args=(lid, int(entry.get("epoch") or 0), ev),
                              daemon=True,
@@ -19482,15 +19483,19 @@ def _img_group_start_renewer(entry):
 def _img_group_keepalive(lid, ep, stop_ev=None):
     if stop_ev is None:
         with _IMG_GROUPS_LOCK:
-            stop_ev = _IMG_GROUP_STOP.get(lid)
+            entry0 = _img_group_lookup_locked(lid, ep)
+            key0 = _img_group_key(entry0) if entry0 is not None else str(lid)
+            stop_ev = _IMG_GROUP_STOP.get(key0)
             if stop_ev is None:
-                stop_ev = _img_group_stop_event_locked(lid)
+                stop_ev = _IMG_GROUP_STOP.get(str(lid))
+            if stop_ev is None:
+                stop_ev = _img_group_stop_event_locked(key0)
     while True:
         if stop_ev.wait(600):
             return
         ready = None
         with _IMG_GROUPS_LOCK:
-            entry = _IMG_GROUPS.get(lid)
+            entry = _img_group_lookup_locked(lid, ep)
             if entry is None or int(entry.get("epoch") or 0) != int(ep):
                 return
             if entry.get("releasing"):
@@ -19506,7 +19511,7 @@ def _img_group_keepalive(lid, ep, stop_ev=None):
                 logger.warning(
                     f"IMG/VID 组租约已撤销（HTTP {e.code}）：{lid}:{ep}，停止新放置")
                 with _IMG_GROUPS_LOCK:
-                    entry = _IMG_GROUPS.get(lid)
+                    entry = _img_group_lookup_locked(lid, ep)
                     if (entry is not None
                             and int(entry.get("epoch") or 0) == int(ep)):
                         entry["accepting"] = False
@@ -19521,7 +19526,7 @@ def _img_group_keepalive(lid, ep, stop_ev=None):
         except Exception:
             continue
         with _IMG_GROUPS_LOCK:
-            entry = _IMG_GROUPS.get(lid)
+            entry = _img_group_lookup_locked(lid, ep)
             if (entry is not None
                     and int(entry.get("epoch") or 0) == int(ep)):
                 try:
@@ -19617,6 +19622,8 @@ def _img_adopt_placement(request, domain, model=None, backend=None):
                     pending_orphans.append(orphan)
                 raise _ImgAdoptUncertain(
                     502, "adopt 响应形状不匹配，已保留本地待释放记录")
+            entry = None
+            probe_snap = None
             with _IMG_GROUPS_LOCK:
                 same_lid = [e for e in _IMG_GROUPS.values()
                             if isinstance(e, dict)
@@ -19647,13 +19654,27 @@ def _img_adopt_placement(request, domain, model=None, backend=None):
                     entry = _img_group_new_entry_locked(
                         meta, dom, plan, lid, ep, float(exp), users=1)
                 else:
+                    probe_snap = copy.deepcopy(entry)
+            if probe_snap is not None:
+                # 存活探测在锁外执行（confirm=True 二次确认，避免假阴性不可逆标死）
+                service_live = bool(
+                    probe_snap.get("resident")
+                    and not probe_snap.get("superseded_by")
+                    and _img_group_bound_service_live(probe_snap, confirm=True))
+                with _IMG_GROUPS_LOCK:
+                    cur = _img_group_lookup_locked(lid, ep)
+                    if (cur is None
+                            or _img_group_key(cur)
+                            != _img_group_key(probe_snap)
+                            or int(cur.get("epoch") or 0) != int(ep)
+                            or int(cur.get("users") or 0)
+                            != int(probe_snap.get("users") or 0)):
+                        raise _ImgAdoptUncertain(
+                            409, "adopt 探测期间本地组账本发生变化")
+                    entry = cur
                     # 中心已确认该租约有效：恢复接单。只有确认旧绑定服务仍真实
                     # 存活且用卡==组卡（且未被新组接管）才可清释放标记并保持驻留；
                     # 否则清除 stale resident 并保留 release_pending 以便失败时释放。
-                    service_live = bool(
-                        entry.get("resident")
-                        and not entry.get("superseded_by")
-                        and _img_group_bound_service_live(entry))
                     entry["users"] = int(entry.get("users") or 0) + 1
                     entry["expires"] = max(float(entry.get("expires") or 0.0),
                                            float(exp))
@@ -19770,7 +19791,7 @@ def _img_group_release_ref(lease_id):
     if resident_snap is not None:
         # 驻留条目绑定的服务若已死/不在 _SERVICE_GPUS 或组卡不符：
         # 发起释放（仍由 fail-closed 卸载核验决定能否真正 release）
-        if not _img_group_bound_service_live(resident_snap):
+        if not _img_group_bound_service_live(resident_snap, confirm=True):
             with _IMG_GROUPS_LOCK:
                 cur = _img_group_lookup_locked(lid)
                 if (cur is not None and int(cur.get("users") or 0) == 0
@@ -19778,6 +19799,7 @@ def _img_group_release_ref(lease_id):
                         and not cur.get("releasing")):
                     cur["releasing"] = True
                     cur["stopping"] = True
+                    _img_group_stop_keepalive_locked(cur)
                     ready = copy.deepcopy(cur)
     if ready is not None:
         _img_group_start_release_retry(ready)
@@ -19794,18 +19816,10 @@ def _img_group_bind_ctx(svc_key):
     lid = str(ctx.get("lease_id") or "")
     group_gpus = sorted(int(g) for g in ctx.get("gpus") or [])
     if svc_key == "comfy":
-        # ComfyUI 不经 start_service 记录：bind 时复核存活与可见卡
-        try:
-            if not _comfy_running(timeout=2):
-                logger.warning("ComfyUI 未存活，拒绝绑定组租约")
-                return
-            vis = sorted(set(int(g) for g in _comfy_visible_gpus()))
-        except Exception:
-            logger.warning("ComfyUI 可见用卡无法核验，拒绝绑定组租约")
-            return
-        if vis != group_gpus:
+        # ComfyUI 不经 start_service 记录：bind 时复核存活与可见卡（失败二次确认）
+        if not _img_group_comfy_live_probe(group_gpus, confirm=True):
             logger.warning(
-                f"ComfyUI 可见用卡 {vis} 与 placement 组卡 {group_gpus} 不一致，"
+                "ComfyUI 未存活或可见用卡与 placement 组卡不一致/暂时不可达，"
                 "拒绝绑定组租约")
             return
         actual = list(group_gpus)
@@ -19817,12 +19831,8 @@ def _img_group_bind_ctx(svc_key):
                 f"{svc_key} 实际用卡 {actual} 与 placement 组卡 {ctx.get('gpus')} "
                 "不一致或未知，拒绝绑定组租约")
             return
-        try:
-            alive = bool(svc_alive(svc_key, timeout=2))
-        except Exception:
-            alive = False
-        if not alive:
-            logger.warning(f"{svc_key} 服务未存活，拒绝绑定组租约")
+        if not _img_group_svc_live_probe(svc_key, confirm=True):
+            logger.warning(f"{svc_key} 服务未存活或暂时不可达，拒绝绑定组租约")
             return
         actual = list(actual)
     replaced = []
@@ -19908,6 +19918,10 @@ def _img_group_release_retry(lid, ep, key=None, stop_ev=None):
             return
         if _img_group_release_current(lid, ep):
             return
+        with _IMG_GROUPS_LOCK:
+            cur = _img_group_lookup_locked(lid, ep)
+            if cur is None or not cur.get("releasing"):
+                return
         if stop_ev.wait(5):
             return
 
@@ -19970,14 +19984,65 @@ def _img_group_verify_slots(entry):
     bound = entry.get("svc")
     if bound:
         return (str(bound),)
+    plan_slots = entry.get("plan_slots")
+    if isinstance(plan_slots, (list, tuple)) and plan_slots:
+        return tuple(str(s) for s in plan_slots if s)
     plan_svc = entry.get("plan_svc")
     if not plan_svc:
         return ()
     return tuple(_img_group_svc_slots(plan_svc))
 
 
-def _img_group_bound_service_live(entry):
-    """条目绑定服务当前是否真实存活且真实用卡仍等于组卡（只读探测）。"""
+_IMG_GROUP_PROBE_RETRY_DELAY_S = 0.1
+
+
+def _img_group_comfy_live_probe(group_gpus, confirm=False):
+    """ComfyUI 存活且可见卡==组卡；首次失败退避重探一次（区分瞬时超时）。"""
+    try:
+        expected = sorted(int(g) for g in group_gpus)
+    except (TypeError, ValueError):
+        return False
+
+    def once():
+        try:
+            if not _comfy_running(timeout=2):
+                return False
+            vis = sorted(set(int(g) for g in _comfy_visible_gpus()))
+        except Exception:
+            return False
+        return vis == expected
+
+    if once():
+        return True
+    if not confirm:
+        return False
+    try:
+        time.sleep(_IMG_GROUP_PROBE_RETRY_DELAY_S)
+    except Exception:
+        pass
+    return once()
+
+
+def _img_group_svc_live_probe(svc_key, confirm=False):
+    """单服务健康探针；首次失败退避重探一次（避免瞬时超时被当死亡）。"""
+    def once():
+        try:
+            return bool(svc_alive(svc_key, timeout=2))
+        except Exception:
+            return False
+
+    if once():
+        return True
+    if not confirm:
+        return False
+    try:
+        time.sleep(_IMG_GROUP_PROBE_RETRY_DELAY_S)
+    except Exception:
+        pass
+    return once()
+
+
+def _img_group_probe_bound_service_once(entry):
     if not isinstance(entry, dict):
         return False
     svc_key = entry.get("svc")
@@ -19990,17 +20055,8 @@ def _img_group_bound_service_live(entry):
     if not expected:
         return False
     if svc_key == "comfy":
-        try:
-            if not _comfy_running(timeout=2):
-                return False
-            vis = sorted(set(int(g) for g in _comfy_visible_gpus()))
-        except Exception:
-            return False
-        return vis == expected
-    try:
-        if not svc_alive(svc_key, timeout=2):
-            return False
-    except Exception:
+        return _img_group_comfy_live_probe(expected, confirm=False)
+    if not _img_group_svc_live_probe(svc_key, confirm=False):
         return False
     with _SERVICE_GPUS_LOCK:
         cur = _SERVICE_GPUS.get(svc_key)
@@ -20010,6 +20066,23 @@ def _img_group_bound_service_live(entry):
         return sorted(int(g) for g in cur) == expected
     except (TypeError, ValueError):
         return False
+
+
+def _img_group_bound_service_live(entry, confirm=False):
+    """条目绑定服务当前是否真实存活且真实用卡仍等于组卡（只读探测）。
+
+    confirm=True 时首次失败退避重探一次：只有两次都失败才判定不可用，
+    调用方据此区分“暂时不可达/假阴性”与“确认已死”，避免不可逆标 releasing。
+    """
+    if _img_group_probe_bound_service_once(entry):
+        return True
+    if not confirm:
+        return False
+    try:
+        time.sleep(_IMG_GROUP_PROBE_RETRY_DELAY_S)
+    except Exception:
+        pass
+    return _img_group_probe_bound_service_once(entry)
 
 
 def _img_group_service_owner_pids(svc_key):
@@ -20050,21 +20123,57 @@ def _img_group_service_owner_pids(svc_key):
 
 
 def _img_group_service_markers(svc_key):
+    """精确 argv token 集合：完整命令路径/basename、唯一 -m 模块名、完整容器名。
+
+    绝不返回短服务键或做子串匹配；共享模块（如 k6 各槽共用 kandinsky6_service:app）
+    不作为唯一定位符，只依赖权威 owner pid。
+    """
     key = str(svc_key or "")
     if key == "comfy":
-        return ("ComfyUI", "comfy")
+        return ("/opt/ComfyUI/main.py", "ComfyUI")
     svc = SERVICES.get(key) or {}
     out = []
-    if svc.get("app"):
-        out.append(str(svc["app"]))
+    app = svc.get("app")
+    if app:
+        same = sum(1 for s in SERVICES.values()
+                   if isinstance(s, dict) and s.get("app") == app)
+        if same == 1:
+            out.append(str(app))
     cmd = svc.get("cmd") or []
     if cmd:
-        out.append(os.path.basename(str(cmd[0])))
+        full = str(cmd[0])
+        base = os.path.basename(full)
+        out.append(full)
+        same_base = sum(
+            1 for s in SERVICES.values()
+            if isinstance(s, dict) and (s.get("cmd") or [])
+            and os.path.basename(str(s["cmd"][0])) == base)
+        if same_base == 1:
+            out.append(base)
     if svc.get("container"):
         out.append(str(svc["container"]))
-    if key:
-        out.append(key)
     return tuple(x for x in out if x)
+
+
+def _img_group_argv_matches_service(argv, svc_key):
+    """有边界的 argv 归属匹配：精确 token（或 ComfyUI 目录完整路径限定）。"""
+    if not isinstance(argv, (list, tuple)) or not argv:
+        return False
+    tokens = set(_img_group_service_markers(svc_key))
+    for raw in argv:
+        arg = str(raw)
+        if arg in tokens:
+            return True
+        if str(svc_key) == "comfy" and "/" in arg:
+            try:
+                norm = os.path.normpath(arg)
+            except Exception:
+                continue
+            # 完整限定路径：/opt/ComfyUI/... 下的可执行/主模块，不接受裸 main.py
+            if norm.startswith("/opt/ComfyUI/") and os.path.basename(norm) in (
+                    "main.py", "ComfyUI"):
+                return True
+    return False
 
 
 def _img_group_gpus_clear_owned(gpus, svc_key):
@@ -20094,7 +20203,6 @@ def _img_group_gpus_clear_owned(gpus, svc_key):
         except Exception:
             return False
     owners = _img_group_service_owner_pids(svc_key)
-    markers = _img_group_service_markers(svc_key)
     for pid in relevant:
         if pid in owners:
             continue
@@ -20104,8 +20212,7 @@ def _img_group_gpus_clear_owned(gpus, svc_key):
             return False
         if not argv:
             return False
-        line = " ".join(str(a) for a in argv)
-        if any(m and m in line for m in markers):
+        if _img_group_argv_matches_service(argv, svc_key):
             continue
         return False
     return True
@@ -20229,16 +20336,35 @@ def _img_group_release_once(entry):
     with _IMG_GROUPS_LOCK:
         cur = _img_group_lookup_locked(lid, ep)
         if cur is None or not cur.get("releasing") or cur.get("users"):
-            return
+            return False
         snap = copy.deepcopy(cur)
     if not snap.get("orphan_only"):
+        # 已标 releasing/stopping 的条目若绑定服务重探确认仍存活且租约仍接单：
+        # 不应永久重试释放；恢复接单/续期状态并重启 keepalive
+        if (snap.get("resident") and snap.get("svc")
+                and not snap.get("superseded_by")
+                and snap.get("accepting", True) is not False
+                and _img_group_bound_service_live(snap, confirm=True)):
+            with _IMG_GROUPS_LOCK:
+                cur = _img_group_lookup_locked(lid, ep)
+                if (cur is None or not cur.get("releasing")
+                        or cur.get("users")
+                        or int(cur.get("epoch") or 0) != ep):
+                    return False
+                cur["releasing"] = False
+                cur["stopping"] = False
+                cur["release_pending"] = False
+                cur["resident"] = True
+                restored = copy.deepcopy(cur)
+            _img_group_start_renewer(restored)
+            return False
         if not _img_group_release_verified(snap):
             raise RuntimeError("IMG/VID 组服务/显存未确认释放")
     with _IMG_GROUPS_LOCK:
         cur = _img_group_lookup_locked(lid, ep)
         if (cur is None or not cur.get("releasing") or cur.get("users")
                 or int(cur.get("epoch") or 0) != ep):
-            return                          # 已被重新 adopt/撤销释放：放弃
+            return False                    # 已被重新 adopt/撤销释放：放弃
         if snap.get("resident") and not snap.get("orphan_only"):
             cur["resident"] = False         # TOCTOU 重检通过后再清驻留标记
     _img_center_release_group_lease(snap)
@@ -20246,6 +20372,7 @@ def _img_group_release_once(entry):
         cur = _img_group_lookup_locked(lid, ep)
         if cur is not None:
             cur["center_released"] = True
+    return True
 
 
 def _img_group_finish_release(lid, ep):
@@ -20261,10 +20388,10 @@ def _img_group_finish_release(lid, ep):
             rs = threads.get("release_stop")
             if rs is not None:
                 events.append(rs)
-        for k in {key, str(lid)}:
-            ev = _IMG_GROUP_STOP.pop(k, None)
-            if ev is not None:
-                events.append(ev)
+        # 只清理该条目自己的 store key；隔离孤儿 key=lid:ep 不得动主条目 lid 事件
+        ev = _IMG_GROUP_STOP.pop(key, None)
+        if ev is not None:
+            events.append(ev)
     for ev in events:
         ev.set()
 
@@ -20284,9 +20411,11 @@ def _img_group_release_current(lid, ep):
             threads = _IMG_GROUP_THREADS.setdefault(_img_group_key(cur), {})
             threads["release"] = threading.current_thread()
         try:
-            _img_group_release_once(cur)
+            done = _img_group_release_once(cur)
         except Exception as e:
             logger.warning(f"IMG/VID 组安全释放未完成: {str(e)[:160]}")
+            return False
+        if not done:
             return False
         _img_group_finish_release(lid, int(ep))
         return True
