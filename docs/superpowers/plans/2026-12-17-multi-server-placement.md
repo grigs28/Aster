@@ -12,7 +12,7 @@
 
 ## Global Constraints
 
-- 版本 0.39.83；同域多机有效配置必须自动候选，不写死 70/71、不固定分流比例、不保留 domain_targets 偏好或 DOMAIN_URL 被管理域单机兜底。
+- 版本 0.39.83–0.39.87（生产 0.39.85 已上线任务 1–9；0.39.86 任务 10 与 0.39.87 Task 9b 已实现审查通过并推送、待部署；生产路由仍静态）；同域多机有效配置必须自动候选，不写死 70/71、不固定分流比例、不保留 domain_targets 偏好或 DOMAIN_URL 被管理域单机兜底。
 - 组键 `(server_id,domain,group_id)`，互斥键 `(server_id,gpu)`；单卡独立组，多卡同机整组，不跨机、不扩缩容、不部分退租。
 - 中心配置包含模型 enabled、gpus、workers_map、cards、并发；域/模型启用与 worker=0 分离，配 GPU 不自动启用。
 - 放置 waiter 与 `_cluster_waiters` 分离；已发送超时/断连/结果不明不得换机重放，DOMAIN_OWNED 后不得重新放置。
@@ -173,13 +173,13 @@
 
 ### Task 11: 全量终审与维护窗口部署
 
-**状态：** 终审进行中；部署待办（生产仍 0.39.85；0.39.86/0.39.87 均未部署；上线前置包含中心 ASR 配置、`asr-multi` 与 imagehub/tts 同步维护窗口升级）。
+**状态：** 终审进行中；部署待办（生产 0.39.85 已部署 50/70/71（任务 1–9 已上线：0.39.84 `44edba4` 上线任务 1–8、0.39.85 `c97a000` 上线任务 9）；0.39.86（任务 10）与 0.39.87（Task 9b）已实现审查通过并推送、待部署；生产业务路由仍静态 `domain_targets`）。维护窗口前置：相对 `c97a000` 的变更文件 `app.py`、`asr_multi/gateway.py`、`pgdb.py`、`placement.py`、`placement_runtime.py`、`tts_multi/gateway.py`、`tools/migrate_sqlite_pg.py`；重启 50 `imagehub-center`、71 `imagehub`+`tts-multi`、70 `imagehub`+`tts-multi`+`asr-multi`；`asr-multi` 端口按 `(model,gpu)` 固定 `per_card_max` 块（qwen GPU1 5754/5755、paraformer GPU1 5776 等）；部署前备份旧文件（`.bak-20261217-0.39.85-before-<提交短哈希>`）并保留回滚；openGauss 用只回滚探针核验 `jobs.owner`、`tts_audio.owner/server_id` 列与 `cluster_object_grants` 等新表/索引 DDL 幂等、零残留；窗口按 engage→3 次空闲→50→71→70→只读验收→verify→release。上线前置另需中心 ASR 配置（70 每卡 workers；如需 3 卡给 71 配 ASR 模型行）。
 
 **Files:** `app.py` 版本、`README.md`、`NOTICE`、`docs/INDEX.md`、本计划及实际验收记录。
 
 - [ ] 主会话顺序合并聚焦与完整 pytest，对比 0.39.82 的 10 个既有失败，不得隐藏新增失败。
 - [ ] 独立全差异代码/安全/文档终审；所有 Critical/Important 修复并复验。
-- [ ] 更新 0.39.83 NOTICE/README/docs，提交并 push。
+- [ ] 更新 0.39.86/0.39.87 NOTICE/README/docs，提交并 push。
 - [ ] 维护窗口部署 50→71→70，验证公开 version/models、三机哈希、迁移、现有配置/租约和健康。
 - [ ] 生产只读核验，不制造测试租约或业务数据；双节点功能在隔离集成测试验收，生产仅观察经批准的正常业务或自然流量，不加载无关模型。
 - [ ] 按域记录实际上线范围；外部 OCR/PA/Agent 未交付部分明确留待外部，不冒充完成。同步三机文档。
@@ -244,7 +244,7 @@
 
 ---
 
-## Task 9b（0.39.87）实现与审查记录（2026-12-17，HEAD `3287009`，已推送未部署）
+## Task 9b（0.39.87）实现与审查记录（2026-12-17，代码提交/推送 HEAD `3287009`，已推送未部署；后续 `91d3bd4` 等为文档提交）
 
 - 范围：0.39.87（`APP_VERSION=0.39.87`、`APP_BUILD=2026-12-17`）为 Task 9b ASR 按卡分组运行，包含 0.39.86 全部内容；0.39.86 与 0.39.87 均未部署，生产仍为 0.39.85，业务路由静态。
 - 提交链（拣选后哈希）：`be2bcec`（组1 `asr_multi` 网关按卡分组加载/路由/卸载与并发隔离）→ `74f0732`（组2/3 BFF 单卡组绑定、组加载/组头转写、按组释放与组级心跳）→ `03b82d9`（组4 ASR 跨域让路按 GPU 冲突收敛）→ `d11870f`（组网关排队计入 `queue_limit`）→ `0925055`（fix round1：C1 配置变更旧组按托管端口卸载、历史组保留视图、`queue_idle` loading 守卫、I1–I10 及自动审查项）→ `97f3fbf`（回归修复：`_asr_has_occupancy_evidence` 无占用证据时网关不可达视为无占用，修复 `tts_arbiter` 4 用例）→ `50c3f47`（fix round2：C2 端口按 `(model,gpu)` 固定 `per_card_max` 块分配/不重叠/实际归属；I11 tri-state 卸载+正向 GPU 进程探针+deny-by-default；I12 `_KNOWN_GROUPS` 清理/缩容对账）→ `7314d4c`（版本 0.39.87）→ `3287009`（推送前安全收尾：legacy `_asr_release_for_image` 严格解析+统一 fail-closed 门控、进程探针仅进程退出可跳过/权限 fail-closed、models 严格解析、workers_map 规范化/越界重叠返回 `[]`）。

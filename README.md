@@ -5,7 +5,7 @@
 
 ![version](https://img.shields.io/badge/version-0.39.85-blue)
 
-> 2026-12-17：**0.39.87（Task 9b ASR 按卡分组运行，含 0.39.86 任务 10）已实现、审查通过并推送（HEAD `3287009`，待部署）**：0.39.86 与 0.39.87 均未部署；生产仍为 0.39.85（`c97a000`，任务 1–9），业务路由仍静态 `domain_targets`。上线前置：中心 ASR 配置（70 每卡 workers，如需 3 卡给 71 配 ASR 模型行——71 ASR 模型表现为空）；`asr-multi` 与 imagehub/tts 同步维护窗口升级（网关端口按 `(model,gpu)` 固定块变化）；OCR/PA 中心命名空间在外部 MinerU/PADDLEOCR/Agent 交付前返回明确 503，不宣称多机上线。Task 11 终审进行中。详见 `docs/superpowers/plans/2026-12-17-multi-server-placement.md` 与 `docs/ASR多卡按组运行与租约容量规则-2026-12-17.md`。
+> 2026-12-17：**0.39.87（Task 9b ASR 按卡分组运行，含 0.39.86 任务 10）已实现、审查通过并推送（代码 HEAD `3287009`、文档提交 `91d3bd4` 及后续文档修复，待部署）**：0.39.86 与 0.39.87 均未部署；生产仍为 0.39.85（`c97a000`，任务 1–9），业务路由仍静态 `domain_targets`。上线前置：中心 ASR 配置（70 每卡 workers，如需 3 卡给 71 配 ASR 模型行——71 ASR 模型表现为空）；`asr-multi` 与 imagehub/tts 同步维护窗口升级（网关端口按 `(model,gpu)` 固定块变化）；OCR/PA 中心命名空间在外部 MinerU/PADDLEOCR/Agent 交付前返回明确 503，不宣称多机上线。Task 11 终审进行中。详见 `docs/superpowers/plans/2026-12-17-multi-server-placement.md` 与 `docs/ASR多卡按组运行与租约容量规则-2026-12-17.md`。
 >
 > 模型启用语义（0.39.83 起）：标准行 `enabled` > `model_enabled` > 旧行含 gpus/workers 才启用，否则未配置不自动启用（`CLAUDE.md` 旧描述已过时）。
 
@@ -23,13 +23,25 @@
 
 > 50 只做 Web 入口，不跑生成服务；产出留在执行节点输出目录（例如 70 的 `/opt/vLLM/imagehub/output`）。
 > 调度关系图与术语基准见 `docs/调度模型总览-2026-12-11.md`。
-> 任务路径（0.39.83 目标，实施中未部署）：客户端 → 中心（50）→ 按有效模型配置与动态候选选择 `(server_id, domain, model)` → 经 Agent 单端口转发到节点域 API / 网关；无候选时中心有界等待；中心不直调模型服务端口。
+> 任务路径（0.39.83 起目标；任务 1–9 已随 0.39.85 上线，0.39.86/0.39.87 已实现待部署，生产业务路由仍静态 `domain_targets`）：客户端 → 中心（50）→ 按有效模型配置与动态候选选择 `(server_id, domain, model)` → 经 Agent 单端口转发到节点域 API / 网关；无候选时中心有界等待；中心不直调模型服务端口。
 > **历史状态（0.39.82 及之前，0.39.83 删除）**：`domain_targets` 静态单目标 + 受管域 `DOMAIN_URL` 回退（当时 TTS→71，其余→70）；迁移期文档保留该描述仅作历史说明。
 > “70 只有 Agent”= 该节点无中心/BFF/Web，保留 Agent + 域服务 + 模型服务（部署形态说明，不是固定路由目标）。
 > 50 上 80 为投标系统专用、443 预留，ImageHub 用 8443。
 > 证书：50 使用 **TProxy Root CA 签发**的证书（`/etc/nginx/ssl/imagehub.crt`，SAN=IP:192.168.0.50，2029-03 到期）；
 > 装过 TProxy 根 CA 的机器（`tools` 客户端/系统信任库）访问时不再报证书错误，其它机器需导入 `tproxy-ca.crt`。
 > 70 的证书 SAN 只有 `192.168.0.70/127.0.0.1`，不能直接用于 50。
+
+### 0.39.86/0.39.87 维护窗口部署前置（2026-12-17，待部署）
+
+> 相对生产 0.39.85（`c97a000`）的变更文件：`app.py`、`asr_multi/gateway.py`、`pgdb.py`、`placement.py`、`placement_runtime.py`、`tts_multi/gateway.py`、`tools/migrate_sqlite_pg.py`。50 `/opt/Aster` 放中心文件；70/71 `/opt/vLLM/imagehub` 放节点文件（70 运行 `asr-multi`）；逐机 `sha256sum` 核对后重启。
+>
+> 重启服务：50 `imagehub-center`；71 `imagehub` + `tts-multi`；70 `imagehub` + `tts-multi` + `asr-multi`。`asr-multi` 端口按 `(model,gpu)` 固定 `per_card_max` 块分配，注意 qwen GPU1（5754/5755）、paraformer GPU1（5776）等端口变化，与 imagehub/tts 同步窗口升级。
+>
+> 回滚备份：部署前备份 50/71/70 旧文件（建议后缀 `.bak-20261217-0.39.85-before-<部署提交短哈希>`），回滚时恢复备份并重启同组服务。
+>
+> 数据库迁移：`pgdb.py` 新增 `jobs.owner`、`tts_audio.owner/server_id`；`app.py` 新增 `cluster_object_grants` 等表。部署前在 openGauss 用只回滚探针验证 DDL 幂等、零残留；部署后核对列/表与旧无 owner 数据仅管理员可见。
+>
+> 窗口流程：`deploy_idle_gate.py engage --no-ocr-block`（drain 两节点）→ 连续 3 次空闲 → 按 50→71→70 部署重启 → 只读验收（`/api/version`、`/api/models`、哈希、心跳、`/health`、日志）→ `verify` 三次空闲 → `release`。上线前置另需中心 ASR 配置（70 每卡 workers；如需 3 卡给 71 配 ASR 模型行）；OCR/PA 外部未交付前新命名空间返回明确 503。
 
 ## 鉴权（外部调用必须带 Key）
 
@@ -316,7 +328,7 @@ TTS 的部署/调用能力见 `GET /api/models` 的 `capabilities` 字段；`/ap
 
 0.39.77 的 TTS 租约释放采用全域安全闭环：已 acquire 的请求由 `users` 配对计数，撤销只阻止新代次，已持票请求继续完成；最后 `put` 后才由后台 single-flight 执行本地停止、网关 hard+hold、队列/进程/端口/健康核验、中心 release 与同 token unblock。任何终态未知都保持 blocked 和租约，不把无监听端口直接当作旧进程已退出。hold registry 当前为进程内状态，不包含网关重启恢复；本项不改变公开 API，也不代表其它域租约或完整 P1 已完成。
 
-生产状态（2026-12-16）：0.39.77 已部署 50/70/71，两条受控 Qwen 请求均成功，71 完成 released/unblock，中心租约与 unresolved 均为 0；OCR/PADDLEOCR 与公开接口恢复正常。
+历史时点状态（2026-12-16）：0.39.77 已部署 50/70/71，两条受控 Qwen 请求均成功，71 完成 released/unblock，中心租约与 unresolved 均为 0；OCR/PADDLEOCR 与公开接口恢复正常（当前生产版本见顶部说明）。
 
 网关与图像调度共用 `queue_sched`（号牌队列、多数派切换、防抖），与图像模型互斥：
 图像请求到达时先调网关 `/api/drain` 让等待中的 TTS 请求让位并全卸其模型。
@@ -335,13 +347,12 @@ VoxCPM2 LoRA：`/api/lora` 列表/上传/删除，`/api/speak` 传 `adapter_id`�
 | `granite-speech-4.1-2b` | Granite Speech 4.1 2B | 约 4.7G | RTF 0.095（25s 样例） | 英语/翻译 |
 
 - 设置页新增「ASR 运行」分组，语义与 TTS 一致：worker 数＝每卡 worker 数，并发＝勾选卡数 × worker；
-- **ASR / TTS / IMG 三类互斥**：同一时刻只驻留一类；切换必须等当前类在途任务完成后才卸载；
-- **ASR 同类一次只驻留一个模型**；换模型也要等当前 ASR 任务完成再卸载；
+- **0.39.87 起（待部署；当前生产 0.39.85 仍为旧行为）**：ASR 组按 GPU 冲突准入——同卡互斥，异卡不同 ASR 模型可并行；跨域（图像/TTS）按目标 GPU 冲突只让路/停止冲突的 ASR 组，不冲突组继续运行；详见 `docs/ASR多卡按组运行与租约容量规则-2026-12-17.md`。**历史（0.39.85 及之前）**：ASR / TTS / IMG 三类互斥、ASR 同类一次只驻留一个模型；模型级 legacy 行为仅在无组上下文时保持。
 - ASR 空闲超过 `asr_idle_ttl_s`（默认 300 秒）自动卸载，给其它类让路；0=常驻；
 - 兜底默认 `paraformer-zh`（220M，最小）；请求模型不可用时自动切换，响应带 `fallback_from`；
 - 单卡 worker 上限：Qwen3 4、Paraformer 16、SenseVoice 16、Whisper 10、Granite 4（实测值见接入文档）；
-- 对外接口：`POST /v1/audio/transcriptions`（OpenAI 兼容）；只读观测接口 `GET /api/queue`（使用 `ASR_GATEWAY_KEY` 鉴权，返回 `queue_sched` 快照 + `loading={}`/`loading_total=0`，不改调度）；节点心跳可只读观测 ASR 队列 active/waiting+loading_total 与 hot 已加载模型（不可达/非法快照跳过 ASR，不伪造 0；0.39.64 已 push 功能分支，未部署生产）；
-- ASR/TTS/OCR/PADDLEOCR 观测边界：ASR 只覆盖同步转写经网关 `queue_sched` 的队列与 hot；TTS 完整统一适配器（0.39.66，本地 sched/租约等待/load-preload active/async 任务/网关 targets+loading_total/Qwen 双路径去重，任意来源不可靠跳过不伪造 0）已实现但仅在本地功能分支提交、未 push 未部署，`loading_extra`/Qwen max 去重为保守口径，网关 clone/lora 空窗等仍属已说明边界；OCR/PADDLEOCR（0.39.67）只读各自网关 `GET /health`：`ocr_gateway.py` 两种模式均暴露只读 `serving`/`waiting`，OCR 映射 active=serving、queue=waiting、loaded_models 无可靠模型名固定 `[]`（不猜测），PADDLEOCR 要求 `controller.ok=true` 且 `engines_state=="known"`，`engines` ready 名排序为 loaded_models，控制器不可达/unknown/字段缺失或非法跳过该域、不伪造 0；仅覆盖网关 health 观测视图，不代表 OCR/PADDLEOCR 业务任务队列的完整观测。完整 P0/P0b 与生产部署仍未完成；全业务位置/owner 只读矩阵与 P0b 阶段验收记录见 `docs/GPU卡池业务位置与权限矩阵-2026-12-15.md`（不代表完整 P0/P0b）；
+- 对外接口：`POST /v1/audio/transcriptions`（OpenAI 兼容）；只读观测接口 `GET /api/queue`（使用 `ASR_GATEWAY_KEY` 鉴权，返回 `queue_sched` 快照 + `loading={}`/`loading_total=0`，不改调度）；节点心跳可只读观测 ASR 队列 active/waiting+loading_total 与 hot 已加载模型（不可达/非法快照跳过 ASR，不伪造 0；0.39.64 历史时点已 push 功能分支、当时未部署生产，后续已随生产升级上线）；
+- ASR/TTS/OCR/PADDLEOCR 观测边界：ASR 只覆盖同步转写经网关 `queue_sched` 的队列与 hot；TTS 完整统一适配器（0.39.66 历史时点记录，后已随生产升级上线；本地 sched/租约等待/load-preload active/async 任务/网关 targets+loading_total/Qwen 双路径去重，任意来源不可靠跳过不伪造 0），`loading_extra`/Qwen max 去重为保守口径，网关 clone/lora 空窗等仍属已说明边界；OCR/PADDLEOCR（0.39.67）只读各自网关 `GET /health`：`ocr_gateway.py` 两种模式均暴露只读 `serving`/`waiting`，OCR 映射 active=serving、queue=waiting、loaded_models 无可靠模型名固定 `[]`（不猜测），PADDLEOCR 要求 `controller.ok=true` 且 `engines_state=="known"`，`engines` ready 名排序为 loaded_models，控制器不可达/unknown/字段缺失或非法跳过该域、不伪造 0；仅覆盖网关 health 观测视图，不代表 OCR/PADDLEOCR 业务任务队列的完整观测。完整 P0/P0b 与生产部署仍未完成；全业务位置/owner 只读矩阵与 P0b 阶段验收记录见 `docs/GPU卡池业务位置与权限矩阵-2026-12-15.md`（不代表完整 P0/P0b）；
 - 安装、API 与实测见 `docs/ASR接入与实测-2026-12-09.md`；
 - 调度层级与各域规则见 `docs/调度模型总览-2026-12-11.md` 与 `docs/多域调度规则-2026-12-10.md`。
 
@@ -732,7 +743,7 @@ curl -H "X-Api-Key: ih-..." -X POST http://<IP>:5576/api/speak \
 | `POST /api/cluster/heartbeat` · `POST /api/cluster/lease/heartbeat` | 域心跳：旧管理端（管理员鉴权，body `server_id`）与节点专用端（`X-Agent-Token` → sid，忽略 body sid）；P0a Task 2（0.39.61）+ Task 3 节点被动生产者（0.39.62 含 fix round 2，5s 目标节拍+单轮有界，仅可靠生产 IMG/VID，TTS 缺测留 P0b，已push远端 feat/gpu-pool-p0-observability，未部署生产）；P0b Task 1（0.39.64，ASR 仅只读观测覆盖：ASR 网关 `GET /api/queue` + 心跳 ASR 域，未部署）；P0b Task 2（0.39.65，P0a 加固：节点心跳 64 KiB 流式上限且先鉴权后解析、`/api/cluster/status` 新增只读 `server_time`、前端 stale 使用服务端时间校正、生产者按本机只读 shapes 过滤 IMG/VID，未部署）；P0b 第二阶段 Task 1（0.39.66，TTS 完整统一观测适配器：租约等待/加载 active/async/网关 loading_total/Qwen 去重；本地提交未 push 未部署）；P0b 第二阶段 Task 2（0.39.67，OCR/PADDLEOCR 只读 health 观测：`/health` 增加 serving/waiting，BFF 读 5555/5562 映射 OCR/PADDLEOCR 心跳，控制器不可达/unknown/非法跳过不伪造 0；仅 health 观测视图，本地提交未 push 未部署） |
 | `GET /api/settings` · `POST /api/settings` | 后端/门控/锁频设置（持久化到 settings.json） |
 | `POST /api/stress36/start` · `POST /api/stress36/stop` · `GET /api/stress36/status` | 3.6 对话压测 |
-| `/ocr/mineru/*` · `/paddleocr/*` | **0.39.83 目标中心 OCR/PADDLEOCR 命名空间（实施中，未部署）**：`/ocr/mineru/*` 剥前缀回源节点 MinerU 网关 5555，`/paddleocr/layout-parsing`→VL、`/paddleocr/ocr`→v6（节点网关 5562）；Aster 根 `/` 与 `/api/version` 保留平台语义；SSO/API Key，匿名 401；路由/模型/端口/auth/object_kind 以 `docs/contracts/ocr-paddleocr-routes.json` 为准。旧直连 5555/5562 在切换后退出，当前生产 0.39.82 未切换。 |
+| `/ocr/mineru/*` · `/paddleocr/*` | **中心 OCR/PADDLEOCR 命名空间（0.39.83 起目标；0.39.86 任务 10 已实现审查通过并推送，待部署；生产仍 0.39.85）**：`/ocr/mineru/*` 剥前缀回源节点 MinerU 网关 5555，`/paddleocr/layout-parsing`→VL、`/paddleocr/ocr`→v6（节点网关 5562）；Aster 根 `/` 与 `/api/version` 保留平台语义；SSO/API Key，匿名 401；路由/模型/端口/auth/object_kind 以 `docs/contracts/ocr-paddleocr-routes.json` 为准。旧直连 5555/5562 在 0.39.86 部署切换后退出，当前生产 0.39.85 未切换；外部 MinerU/PADDLEOCR/Agent 未交付前新命名空间返回明确 503，不宣称多机上线。 |
 
 ### 调度行为
 
@@ -747,9 +758,9 @@ curl -H "X-Api-Key: ih-..." -X POST http://<IP>:5576/api/speak \
 | 图像与 TTS 同时请求 | 按到达顺序 FIFO 排队，不共存 |
 | 空闲 | 不自动卸载 |
 
-> **P0b 逐接口回源矩阵（2026-12-16，Task 3 已 Approved）**：213 行结构化记录与 AST/真实 middleware 对账，54 项测试通过；见 `docs/接口回源矩阵-2026-12-16.md`。只记录真实路由、权限和回源缺口，不表示现状权限合理、P2A 已完成或完整 P0b 通过。
+> **P0b 逐接口回源矩阵（2026-12-16 基线；Task 10 后更新至 244 行，BFF 201）**：244 行结构化记录与 AST/真实 middleware 对账；见 `docs/接口回源矩阵-2026-12-16.md`。只记录真实路由、权限和回源缺口，不表示现状权限合理、P2A 已完成或完整 P0b 通过。
 
-> **TTS 安全释放 v2 Task 1（2026-12-16，0.39.77，待审查/部署）**：撤销后 users>0 不放卡，put 在 releasing 也递减；users=0 后由后台 single-flight 按代次回收。新 acquire 等新一代，api_tts_gw 等待走线程池；真实异步双条目无 503。完整 pytest 706 passed、10 个既有失败。网关 hard 终态和持票 hold 未完成前不部署。BFF hard/hold 接入已审查 Approved，含同 token 响应丢失恢复与中心确认后才 unblock；相关 30 passed，网关侧仍待合并。
+> **历史时点记录 — TTS 安全释放 v2 Task 1（2026-12-16，0.39.77；后已审查并部署 50/70/71，见 NOTICE）**：撤销后 users>0 不放卡，put 在 releasing 也递减；users=0 后由后台 single-flight 按代次回收。新 acquire 等新一代，api_tts_gw 等待走线程池；真实异步双条目无 503。完整 pytest 706 passed、10 个既有失败。网关 hard 终态和持票 hold 未完成前不部署。BFF hard/hold 接入已审查 Approved，含同 token 响应丢失恢复与中心确认后才 unblock；相关 30 passed，网关侧仍待合并。
 
 > **P0b oldest_wait_s（2026-12-16，0.39.76，已部署 50/70/71）**：IMG/VID/ASR/TTS 与 OCR/PADDLEOCR 网关均传递最长等待；中心可空持久化，缺字段=unknown、空队列=0，前端显示 oldest 秒数或 unknown。相关 292 passed，完整 pytest 682 passed、10 个既有失败。完整 P0/P0b 仍未通过，Task 2–4 待完成。
 

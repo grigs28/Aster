@@ -327,6 +327,8 @@ TTS 有两层入口：ImageHub 的本地 Qwen3-TTS 服务（内部 `127.0.0.1:55
 - 也支持 `Authorization: Bearer ih-...` 或网页登录会话
 - 无 Key/会话返回 401
 
+> **已知遗留（2026-12-17）**：multipart 表单 `apikey`（`/v1/audio/transcriptions`、`/api/tts/voices/clone`、`/api/tts/clone`、`/api/tts/clone_job`）经中心原本就返回 401（0.39.82 及 0.39.85 均如此），下方示例中的 `-F "apikey=..."` 仅作历史记录；请改用 `Authorization: Bearer ih-...` 或网页登录会话，切勿以表单 `apikey` 调用中心。待后续修正文档或实现。
+
 ### POST /v1/audio/speech（OpenAI 兼容，CustomVoice）
 
 ```bash

@@ -1,7 +1,7 @@
 # Aster 多服务器模型级放置设计
 
 日期：2026-12-17
-状态：**用户已确认，实施中；生产 0.39.85 已部署 50/70/71（`c97a000`，任务 1–9 已上线）；0.39.87（Task 9b ASR 按卡分组运行，含 0.39.86 任务 10）已实现、审查通过并推送（HEAD `3287009`），待部署；Task 11 终审进行中**。0.39.82 独立不可变租约组规则继续保留。
+状态：**用户已确认，实施中；生产 0.39.85 已部署 50/70/71（`c97a000`，任务 1–9 已上线；0.39.83 未单独部署、随 0.39.84 `44edba4` 上线任务 1–8）；0.39.87（Task 9b ASR 按卡分组运行，含 0.39.86 任务 10）已实现、审查通过并推送（代码 HEAD `3287009`；文档提交 `91d3bd4` 及后续文档修复），待维护窗口部署；Task 11 终审进行中**。0.39.82 独立不可变租约组规则继续保留。
 权威来源：用户最新决定 + `docs/GPU卡池多机调度方案-2026-12-14.md`；旧静态路由条款（`domain_targets`、固定节点、受管域 `DOMAIN_URL` 回退、中心无模型知识、OCR/PA 直连排除）被本设计取代。
 配套外部契约：[OCR/PADDLEOCR 中心多机接入改造要求](../../OCR-PADDLEOCR中心多机接入改造要求-2026-12-17.md)；机器路由契约：[ocr-paddleocr-routes.json](../../contracts/ocr-paddleocr-routes.json)
 
@@ -72,7 +72,7 @@
 ### 4.3 有效容量
 
 - 单卡组有效容量是该卡 worker 配额；多卡组按该组可用实例/worker 配额，不把双卡简单算成两倍。
-- 同域同模型可在同一服务器存在多个独立组；组不得因请求结束而自动 release。
+- 同域同模型可在同一服务器存在多个独立组；通用规则为组不得因请求结束而自动 release。**例外（I7 裁定）**：ASR 单卡非驻留组按 [ASR 多卡按组运行与租约容量规则](../../ASR多卡按组运行与租约容量规则-2026-12-17.md) 执行“组内 `users==0` 即停止放置 → 停止本组卡 worker → 卸载/显存核验 → 整组释放（用户明确‘干完退租’）”；TTS 非驻留组同模式。该规则文档为 ASR 验收依据，本条通用句对 ASR 单卡非驻留组不适用。
 - 同组已持卡但容量已满时，可继续寻找其它组；A 热组不能压过 B 的空闲容量。
 
 ## 5. 候选过滤与动态打分
@@ -294,16 +294,16 @@ Aster 实现命名空间路由、候选、placement/adopt、对象索引和权�
 - 已知观察与待办：`srv-70` 的 5 个 ASR 模型心跳 `available=false`（因多卡配置 gpus[0,1] + 整池 fail-closed；任务 10 切换 ASR 路由前需把 ASR 模型改单卡配置或等外部网关支持按卡加载，否则 ASR 无候选）；业务路由仍是静态 `domain_targets`（任务 10 切换）；外部 OCR/PA/Agent 仍未接入中心多机调度（未宣称上线）。
 - 未制造测试租约/测试业务数据；未改 70/71 启用配置。
 
-## 17. 任务 10（0.39.86）实现与审查记录（2026-12-17，HEAD `bec7767`，已推送未部署）
+## 17. 任务 10（0.39.86）实现与审查记录（2026-12-17，代码提交 `bec7767`，已推送未部署；含于 0.39.87）
 
 - 范围：替换静态路由 + OCR/PADDLEOCR 中心命名空间 + 历史闭环 + 多模型 TTS 受管放置。提交链从 `36f9cae`（删除 `domain_targets` 与受管域 `DOMAIN_URL` 回退）到 `23078a4`（APP_VERSION 0.39.86）、`bec7767`，含 fix round 1–5、帽点 breaker（`ca527c0`）与收尾修复（`f3dc299`）。
 - 关键行为：节点对无 placement 头的旧直连在域有活跃 placement 占用时拒绝（legacy 门控）；仅节点真正支持 adopt 的提交/工作接口走中心放置 + 8 个受信头注入（注入在过滤循环后、客户端 `x-aster-*` 剥离）；多模型 TTS 全部 distinct 模型按字典序真实受管放置（同节点硬约束、`X-Aster-Extra-Placements` 中心注入、节点逐 placement adopt、失败安全撤销/释放）；确定性 pre-admit 错误保留原状态/detail，不转 `not_admitted`、不换组，中心安全撤销并释放新建组、内部头剥离；无候选/无能力快速 503；OCR/PA 命名空间 `/ocr/mineru/*`→5555、`/paddleocr/*`→VL/v6 5562，仅 work 路由 adopt，read/health/static 不建租约；历史接口共享元数据 owner 闭环与旧数据回填；在途 placement 计入组剩余容量 `remaining=ew-max(active,inflight)`。
 - 审查与测试：首轮 4 Critical（非 adopt 入口强放置挂起/租约泄漏、DOMAIN_OWNED 后 `not_admitted` 重放、ASR/OCR/PA 无候选挂 600s、TTS/视频数据亲和缺失）+ 7 Important；后续各轮 Critical/Important 均修复；最终第 8 次复审 Spec ✅ / Approved，无 Critical/Important。完整 pytest（`bec7767`）10 failed / 1621 passed / 580 subtests，失败恰为既有基线（library_perf 2、tts_bff 2、tts_history 6），无新增；矩阵 244 行通过。
 - 最终延期 Minor：剩余回归测试缺口（多入口 extras/auto_release 真实停组、双 server 分裂、base/busy 全量 abort、节点 500/门禁 401、grant disabled/drain/expiry/epoch、local grant 等）；状态字符串硬编码；schema 缓存 key 未含 PG DSN/ALTER 异常仍缓存；`_tts_release_ctx_tokens` 清理顺序；grant 未校验具体模型 enabled；保留口径（probe lora 默认 voxcpm2、历史 max_pages/5000 截断、流式 models 混合元素、`_tts_caller` 双轨、单条 job 15s）。
 - 尚未部署与上线前置：生产仍 0.39.85（任务 1–9），业务路由仍静态。任务 10 部署不得早于 Task 9b + 中心 ASR 配置（70 每卡 workers，如需 3 卡给 71 加 ASR 模型行，否则 ASR 无候选会快速 503）；OCR/PA 中心命名空间为新增接口，在外部 MinerU/PADDLEOCR/Agent 改造交付前返回明确 503，不宣称多机上线；需维护窗口按流程部署并验收（另见 `docs/ASR多卡按组运行与租约容量规则-2026-12-17.md`）。
-- Task 9b（ASR 按卡分组运行）已派出实现者（基于 `bec7767`，未提交）；规则文档已登记 INDEX（提交 `3d3c895`）。
+- Task 9b（ASR 按卡分组运行）后已完成实现、审查并推送（见 §18）；规则文档已登记 INDEX（提交 `3d3c895`）。
 
-## 18. Task 9b（0.39.87）实现与审查记录（2026-12-17，HEAD `3287009`，已推送未部署）
+## 18. Task 9b（0.39.87）实现与审查记录（2026-12-17，代码提交/推送 HEAD `3287009`，已推送未部署；后续文档提交 `91d3bd4` 等不改代码）
 
 - 范围：0.39.87（`APP_VERSION=0.39.87`、`APP_BUILD=2026-12-17`）为 Task 9b ASR 按卡分组运行，包含 0.39.86 全部内容；0.39.86 与 0.39.87 均未部署，生产仍为 0.39.85。
 - 提交链（拣选后哈希）：`be2bcec` → `74f0732` → `03b82d9` → `d11870f` → `0925055` → `97f3fbf` → `50c3f47` → `7314d4c` → `3287009`（含 fix round1/2 与推送前安全收尾）。
@@ -312,3 +312,12 @@ Aster 实现命名空间路由、候选、placement/adopt、对象索引和权�
 - 测试证据：完整 pytest（`3287009`）10 failed / 1678 passed / 580 subtests，失败恰为既有基线（library_perf 2、tts_bff 2、tts_history 6），无新增；矩阵 244 行通过。
 - 延期 Minor：成功分支 mark_unloaded/rearm 异常仅 log；`/proc` 扫描依赖 `PF_KTHREAD` 识别内核线程、`/proc` 不可读会 fail-closed 阻塞让路（保守）；`_group_ports_for_scope` 同卡配置变化并发越界理论多停；GPU≥2 固定块可能越界返回 `[]`；`_KNOWN_GROUPS` LRU/256；`_asr_group_queue_idle` 前缀保守误判；`models()` GET 触发 reconcile 读副作用；`/proc` environ 路径缺独立单测；端口块变更部署说明。
 - 部署状态与上线前置：生产仍 0.39.85（任务 1–9），业务路由静态；0.39.86/0.39.87 均未部署，Task 11 终审进行中。上线前置：中心 ASR 配置（70 每卡 workers，如需 3 卡给 71 配 ASR 模型行——71 ASR 模型表现为空）；`asr-multi` 与 imagehub/tts 同步维护窗口升级；OCR/PA 外部未接入新命名空间返回明确 503；不宣称 OCR/PA 多机上线。
+
+## 19. 0.39.86/0.39.87 维护窗口部署前置与回滚清单（相对生产 0.39.85 `c97a000`）
+
+- 部署范围：0.39.86（任务 10）与 0.39.87（Task 9b）均未部署；上线前置：中心 ASR 配置（70 每卡 workers；如需 3 卡给 71 配 ASR 模型行——当前 71 ASR 模型表为空，否则 ASR 无候选会快速 503）；OCR/PA 新命名空间在外部 MinerU/PADDLEOCR/Agent 交付前返回明确 503，不宣称多机上线。
+- 变更文件（`git diff --name-status c97a000..3287009` 运行文件）：`app.py`、`asr_multi/gateway.py`、`pgdb.py`、`placement.py`、`placement_runtime.py`、`tts_multi/gateway.py`、`tools/migrate_sqlite_pg.py`。50 `/opt/Aster` 放中心文件；70/71 `/opt/vLLM/imagehub` 放节点文件及 `asr_multi/gateway.py`（70 运行 `asr-multi`）；逐机 `sha256sum` 与代码提交清单一致后重启。
+- 重启服务：50 重启 `imagehub-center`；71 重启 `imagehub` + `tts-multi`；70 重启 `imagehub` + `tts-multi` + `asr-multi`。`asr-multi` 端口按 `(model,gpu)` 固定 `per_card_max` 块分配，部署前确认端口变化（qwen GPU1 5754/5755、paraformer GPU1 5776 等）并与 imagehub/tts 同窗口升级。
+- 回滚备份：部署前按既有方式对 50/71/70 旧文件保存备份（命名建议 `*.bak-20261217-0.39.85-before-<部署提交短哈希>`），保留 0.39.85 `c97a000` 对应文件集合；回滚恢复备份并重启同组服务。
+- 数据库迁移核验：`pgdb.py` 新增 `jobs.owner`、`tts_audio.owner/server_id` 列（`ALTER TABLE ... ADD COLUMN IF NOT EXISTS`），`app.py` 新增 `cluster_object_grants` 等表（含 SQLite 迁移与 `tools/migrate_sqlite_pg.py` 字段同步）。部署前在 openGauss 用只回滚探针验证新增列/表/索引 DDL 幂等、零残留；部署后核对列/表存在与旧行回填规则（旧无 owner 数据按仅管理员可见）。
+- 维护窗口流程：`deploy_idle_gate.py engage --no-ocr-block`（drain 两节点）→ 连续 3 次空闲（active_forwards=0 active_leases=0 waiting=0）→ 按 50→71→70 部署并重启 → 只读验收（公开 `/api/version`、`/api/models`、三机哈希、心跳、健康、日志无 Traceback）→ `verify` 三次空闲 → `release` 恢复 drain 并清理状态文件。未制造测试租约/业务数据；未改 70/71 启用配置。

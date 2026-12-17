@@ -1,7 +1,7 @@
 # OCR / PADDLEOCR 中心多机接入改造要求（外部实施方）
 
 日期：2026-12-17
-状态：**Aster 设计已获用户确认，双方实施/联调中；0.39.83 未部署**（外部 MinerU/PADDLEOCR/Agent 交付以实际版本与验收为准）。
+状态：**Aster 侧已实现、审查通过并推送，待部署（0.39.86 任务 10 含于 0.39.87；生产仍 0.39.85，路由未切换）；外部 MinerU/PADDLEOCR/Agent 未交付**（外部交付以实际版本与验收为准；未交付前中心命名空间返回明确 503，不宣称多机上线）。
 责任边界：**Aster 只实现中心、节点 BFF、placement/adopt、对象索引和权限；本文交给 MinerU、PADDLEOCR 控制器及 Agent 实施方完成外部改造。**
 
 关联：[Aster 多服务器模型级放置设计](superpowers/specs/2026-12-17-multi-server-placement-design.md) · [GPU 卡池多机调度方案](GPU卡池多机调度方案-2026-12-14.md) · [独立租约组设计](superpowers/specs/2026-12-16-independent-lease-groups-design.md) · [机器路由契约](contracts/ocr-paddleocr-routes.json)

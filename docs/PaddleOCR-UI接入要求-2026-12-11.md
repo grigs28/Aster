@@ -5,7 +5,7 @@
 范围：UI 的 `ppocrv6` 和 `vl16` 两个引擎。MinerU 已接入 Aster，不在本文范围。  
 关联：[PaddleOCR 三引擎部署方案](PaddleOCR-三引擎部署方案-2026-12-11.md) · [调度模型总览](调度模型总览-2026-12-11.md) · [多服务器模型级放置设计](superpowers/specs/2026-12-17-multi-server-placement-design.md) · [OCR/PADDLEOCR 中心多机接入改造要求](OCR-PADDLEOCR中心多机接入改造要求-2026-12-17.md) · [机器路由契约](contracts/ocr-paddleocr-routes.json)
 
-> **2026-12-17 目标状态（用户已确认设计，0.39.83 实施中、未部署）**：PADDLEOCR 纳入中心命名空间 `/paddleocr/*`：`layout-parsing`→VL、`ocr`→v6 为独立模型行/组，中心按 `(server_id,domain,model)` 放置并携带随机 `placement_id` 转发，节点 adopt 兑换租约；外部 UI 配置目标改为中心入口（50:8443），SSO/API Key，匿名 401；旧 5562 直连切换后退出。外部改造按[外部契约](OCR-PADDLEOCR中心多机接入改造要求-2026-12-17.md)；0.39.83 未部署前生产仍为旧直连，不得宣称已中心多机上线。
+> **2026-12-17 目标状态（用户已确认设计；生产 0.39.85 已部署任务 1–9；0.39.86（任务 10）与 0.39.87（Task 9b）已实现审查通过并推送、待部署；生产路由仍静态 `domain_targets`）**：PADDLEOCR 纳入中心命名空间 `/paddleocr/*`：`layout-parsing`→VL、`ocr`→v6 为独立模型行/组，中心按 `(server_id,domain,model)` 放置并携带随机 `placement_id` 转发，节点 adopt 兑换租约；外部 UI 配置目标改为中心入口（50:8443），SSO/API Key，匿名 401；旧 5562 直连切换后退出。外部改造按[外部契约](OCR-PADDLEOCR中心多机接入改造要求-2026-12-17.md)；0.39.86 已实现待部署，部署前生产仍为旧直连，不得宣称已中心多机上线。
 >
 > **历史阶段二结论（0.39.82 及之前）：UI 不改调用代码，只改两个地址。**
 >
@@ -34,7 +34,7 @@ OCR_SERVICE_URL=http://192.168.0.70:5564      # VL/HPS，历史停用
 PPOCRV6_SERVICE_URL=http://192.168.0.71:5562  # PP-OCRv6（历史直连；0.39.83 目标改中心命名空间）
 ```
 
-**0.39.83 目标（用户已确认设计，实施中、未部署）**：外部 UI 指向中心命名空间 `https://192.168.0.50:8443/ocr/mineru`（MinerU，原路径后缀 `/api/...`、`/file_parse` 等保持）与 `https://192.168.0.50:8443/paddleocr`（VL `/layout-parsing`、v6 `/ocr`），使用 Aster SSO 或 API Key（匿名 401），由中心按 `(server_id,domain,model)` 放置并携带 `placement_id` 转发、节点 adopt、任务/结果按全局对象定位；旧 5555/5562 直连切换后退出。
+**0.39.83 起目标（生产 0.39.85 已部署任务 1–9；0.39.86（任务 10）与 0.39.87（Task 9b）已实现审查通过并推送、待部署；生产路由仍静态 `domain_targets`）**：外部 UI 指向中心命名空间 `https://192.168.0.50:8443/ocr/mineru`（MinerU，原路径后缀 `/api/...`、`/file_parse` 等保持）与 `https://192.168.0.50:8443/paddleocr`（VL `/layout-parsing`、v6 `/ocr`），使用 Aster SSO 或 API Key（匿名 401），由中心按 `(server_id,domain,model)` 放置并携带 `placement_id` 转发、节点 adopt、任务/结果按全局对象定位；旧 5555/5562 直连切换后退出。
 
 管理面板（`backend/api/admin_settings_router.py:41-43`）只暴露：
 
@@ -47,7 +47,7 @@ PPOCRV6_SERVICE_URL=http://192.168.0.71:5562  # PP-OCRv6（历史直连；0.39.8
 
 ## 二、阶段一 / 阶段二（0.39.82 及之前历史直连方案；0.39.83 目标改中心命名空间）
 
-> 下表 `71:5555` / `71:5562` / `71:5561` 均为 **0.39.82 及之前历史直连**，不是 0.39.83 现行目标。**0.39.83 目标**（用户已确认设计，实施中、未部署）：外部 UI 指向中心命名空间 `/ocr/mineru/*`（MinerU）与 `/paddleocr/*`（VL=`layout-parsing`、v6=`ocr`），入口 50:8443，Aster SSO/API Key、匿名 401，中心放置/adopt 与全局对象定位；旧 5555/5562 直连在整域切换后退出，禁止与中心 adopt 双轨。
+> 下表 `71:5555` / `71:5562` / `71:5561` 均为 **0.39.82 及之前历史直连**，不是 0.39.83 现行目标。**0.39.83 起目标**（生产 0.39.85 已部署任务 1–9；0.39.86（任务 10）与 0.39.87（Task 9b）已实现审查通过并推送、待部署；生产路由仍静态 `domain_targets`）：外部 UI 指向中心命名空间 `/ocr/mineru/*`（MinerU）与 `/paddleocr/*`（VL=`layout-parsing`、v6=`ocr`），入口 50:8443，Aster SSO/API Key、匿名 401，中心放置/adopt 与全局对象定位；旧 5555/5562 直连在整域切换后退出，禁止与中心 adopt 双轨。
 
 ### 阶段一（0.39.82 及之前历史回滚基线）
 
@@ -75,7 +75,7 @@ PPOCRV6_SERVICE_URL=http://192.168.0.71:5562  # PP-OCRv6（历史直连；0.39.8
 
 ## 三、网络路径
 
-**0.39.83 目标（用户已确认设计，实施中、未部署）**：
+**0.39.83 起目标（生产 0.39.85 已部署任务 1–9；0.39.86（任务 10）与 0.39.87（Task 9b）已实现审查通过并推送、待部署；生产路由仍静态 `domain_targets`）**：
 
 ```text
 浏览器 → 08:5553（UI 前后端）
@@ -133,7 +133,7 @@ PPOCRV6_SERVICE_URL=http://192.168.0.71:5562  # PP-OCRv6（历史直连；0.39.8
 | 我们空闲/释放 | 0G（网关继续跑，但 0 GPU） |
 | MinerU 工作 | ~11–12G（3.4.5 实测；4.4.4 待复测，独立模型组） |
 
-规则（0.39.83 目标，用户已确认设计、实施中未部署）：
+规则（0.39.83 起目标；生产 0.39.85 已部署任务 1–9；0.39.86（任务 10）与 0.39.87（Task 9b）已实现审查通过并推送、待部署；生产路由仍静态 `domain_targets`）：
 
 1. **0.39.83 目标：VL 与 v6 是独立模型行和独立不可变 `group_id`**，中心按 `(server_id,domain,model)` 选择候选、预分配/复用组并携带随机 `placement_id` 转发，节点/控制器向中心 adopt 兑换 `lease_id/epoch` 并完成入域队列后才确认接单；不得本地 `acquire(default)`。**历史（0.39.82 及之前）**曾按域/服务级租约、一个 PADDLEOCR 默认组承载 VL+v6，仅作历史记录；域内加载、worker 与引擎启停细节仍由域控制器决定；
 2. 互斥单位仍是 `(server_id,gpu)`；VL/v6/MinerU 的独立组互不重叠卡，同卡同时仅一个 active 租约；谁被放置谁使用，其它候选/组等待。历史（0.39.82 及之前）调用方不传 `group_id` 使用默认组 `default`；
@@ -250,7 +250,7 @@ UI 5562 请求 → 历史网关
 
 ## 十、验收清单（UI 侧）
 
-**0.39.83 目标验收（实施中、未部署）**：
+**0.39.83 起目标验收（0.39.86 已实现待部署；部署后验收，当前生产 0.39.85 路由未切换）**：
 
 - [ ] UI 外部地址指向中心命名空间：`MINERU_SERVICE_URL` → `50:8443/ocr/mineru`、`OCR_SERVICE_URL` 与 `PPOCRV6_SERVICE_URL` → `50:8443/paddleocr`；SSO/API Key 鉴权，匿名 401；
 - [ ] `/paddleocr/layout-parsing`→VL、`/paddleocr/ocr`→v6 在中心模型级独立组放置；节点 adopt 兑换当前 lease，不得本地 acquire/default；
