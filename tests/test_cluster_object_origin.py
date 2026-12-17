@@ -388,7 +388,10 @@ def test_edit_placement_registers_job_image_thumbnail(monkeypatch):
     with open(os.path.join(imagehub.OUTPUT_DIR, img), "wb") as f:
         f.write(PNG)
 
-    def fake_edit(req, with_job_id=False):
+    seen_owner = []
+
+    def fake_edit(req, with_job_id=False, owner=None):
+        seen_owner.append(owner)
         out = {"status": "ok", "image": img, "duration": 0.5,
                "model": "Qwen-Image-Edit-2511"}
         if with_job_id:
@@ -407,6 +410,8 @@ def test_edit_placement_registers_job_image_thumbnail(monkeypatch):
     assert ("job", "jobedit00001") in kinds
     assert ("image", img) in kinds
     assert ("thumbnail", img) in kinds
+    self_owner = seen_owner and seen_owner[0]
+    assert isinstance(self_owner, str) and self_owner.startswith("user:")
     assert body["object_id"].startswith("obj_")
     assert body["url"] == body["objects"]["image"]["url"]
     assert body["url"].startswith("/api/objects/obj_")

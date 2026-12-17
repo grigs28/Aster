@@ -912,7 +912,10 @@ def test_tts_speak_endpoint_uses_adopted_group(monkeypatch):
     assert seen["token"] == "lease-s:2"
     assert seen["group"]["group_id"] == _group_id("qwen3-tts", [1])
     assert seen["ports"] == [5571]
-    assert [p for p, _ in calls] == ["/api/cluster/lease/adopt"]
+    assert [p for p, _ in calls if p.endswith("/adopt")] == [
+        "/api/cluster/lease/adopt"]
+    # N2：音频结果同时按 placement 注册中心对象（kind=audio）
+    assert any(p.endswith("/objects/register") for p, _ in calls)
 
 
 def test_tts_gw_endpoint_forwards_group_binding_and_keeps_group_alive(
@@ -2670,3 +2673,221 @@ def test_r1_post_adopt_failure_never_not_admitted_and_clone_registers_voice(
     assert out.status_code == 200
     assert regs and regs[0][1][0]["kind"] == "voice"
     assert regs[0][1][0]["local_id"] == "v_new12345678"
+
+
+# ---------------------------------------------------------------------------
+# Task10 fix round 3（N1/N2/N3/I-R2-5）
+# ---------------------------------------------------------------------------
+def test_n1_gateway_item_uses_target_model_group_not_qwen(monkeypatch):
+    _configure_model(monkeypatch, "qwen3-tts", [1], {"1": 1}, 1)
+    _configure_model(monkeypatch, "cosyvoice3", [0], {"0": 1}, 1)
+    qwen_entry = {
+        "id": "lease-q", "epoch": 1, "model": "qwen3-tts",
+        "group_id": _group_id("qwen3-tts", [1]), "gpus": [1],
+        "workers": 1, "mem_budget_mb": 0,
+    }
+    scope = imagehub._tts_item_group("cosyvoice3", qwen_entry)
+    assert scope is not None
+    assert scope["model"] == "cosyvoice3"
+    assert scope["group_id"] == _group_id("cosyvoice3", [0])
+    assert scope["gpus"] == [0] and scope["workers"] == 1
+    seen = {}
+
+    def fake_gw(path, data, content_type, timeout=1800, group=None):
+        seen["group"] = group
+        return 200, b"RIFF"
+    monkeypatch.setattr(imagehub, "_gw_post", fake_gw)
+    wav, variant, speaker, label = imagehub._tts_design_item(
+        "cosyvoice3", "hi", "Chinese", "desc", group=qwen_entry)
+    assert wav == b"RIFF"
+    assert seen["group"]["model"] == "cosyvoice3"
+    assert seen["group"]["group_id"] == _group_id("cosyvoice3", [0])
+    # qwen 项绝不能借用其它模型组上下文
+    with pytest.raises(imagehub.HTTPException):
+        imagehub._tts_item_group("qwen3-tts", dict(qwen_entry,
+                                                   model="cosyvoice3"))
+    # 实际发送组头使用对应模型
+    captured = {}
+
+    class _R:
+        status = 200
+        headers = {"Content-Type": "application/json"}
+        def read(self, n=-1):
+            return b"{}"
+        def close(self):
+            pass
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+    def fake_open(rq, timeout=None):
+        captured.update({k.lower(): v for k, v in rq.header_items()})
+        return _R()
+    monkeypatch.setattr(imagehub._AGENT_OPENER, "open", fake_open)
+    imagehub._gw_post_group("/api/speak", b"{}", "application/json",
+                            group=scope)
+    assert captured["x-aster-model"] == "cosyvoice3"
+    assert captured["x-aster-group-id"] == _group_id("cosyvoice3", [0])
+
+
+def test_n2_voice_visibility_ownerless_admin_only(monkeypatch):
+    import tempfile
+    tmp = tempfile.mkdtemp(prefix="tts-vis-")
+    monkeypatch.setattr(imagehub, "TTS_VOICES_DIR", tmp)
+    for vid, owner, public in (("v_user100001", "user:1", False),
+                               ("v_old0000001", "", False),
+                               ("v_pub0000001", "user:1", True)):
+        with open(os.path.join(tmp, vid + ".wav"), "wb") as f:
+            f.write(b"RIFF")
+        with open(os.path.join(tmp, vid + ".json"), "w",
+                  encoding="utf-8") as f:
+            json.dump({"id": vid, "name": vid, "owner": owner,
+                       "public": public, "duration": 1.0,
+                       "created": 1.0, "x_vector_only_mode": False}, f)
+    def req_for(user):
+        r = _request({})
+        r.scope["forwarded_user"] = user
+        return r
+    u1 = {"id": "1", "username": "alice", "is_admin": False}
+    u2 = {"id": "2", "username": "bob", "is_admin": False}
+    adm = {"id": "9", "username": "root", "is_admin": True}
+    ids1 = {v["id"] for v in imagehub.api_tts_clone_voices(
+        req_for(u1))["voices"]}
+    ids2 = {v["id"] for v in imagehub.api_tts_clone_voices(
+        req_for(u2))["voices"]}
+    idsa = {v["id"] for v in imagehub.api_tts_clone_voices(
+        req_for(adm))["voices"]}
+    assert ids1 == {"v_user100001", "v_pub0000001"}
+    assert ids2 == {"v_pub0000001"}
+    assert idsa == {"v_user100001", "v_old0000001", "v_pub0000001"}
+    monkeypatch.setattr(imagehub, "_tts_presets", lambda: [])
+    monkeypatch.setattr(imagehub, "_tts_model_enabled", lambda m: m == "qwen3-tts")
+    vlib2 = imagehub.api_tts_voice_library(req_for(u2))
+    assert {v.get("voice_id") for v in vlib2["voices"]
+            if v.get("voice_id")} == {"v_pub0000001"}
+    vliba = imagehub.api_tts_voice_library(req_for(adm))
+    assert {v.get("voice_id") for v in vliba["voices"]
+            if v.get("voice_id")} == {
+        "v_user100001", "v_old0000001", "v_pub0000001"}
+    # 旧无 owner 音色音频/删除对普通用户不可见、管理员可见
+    assert imagehub._tts_voice_visible(
+        {"id": "v_old0000001", "owner": ""}, req_for(u1), None) is False
+    assert imagehub._tts_voice_visible(
+        {"id": "v_old0000001", "owner": ""}, req_for(adm), None) is True
+
+
+def test_n2_save_result_registers_audio_object_and_server_id(monkeypatch):
+    import tempfile
+    tmp = tempfile.mkdtemp(prefix="tts-save-")
+    monkeypatch.setattr(imagehub, "TTS_OUT_DIR", tmp)
+    monkeypatch.setattr(imagehub, "_node_local_server_id", lambda: "srv-70")
+    regs = []
+    monkeypatch.setattr(imagehub, "_node_objects_register",
+                        lambda ctx, objs: regs.append((ctx, objs)) or {})
+    jid, name = imagehub._tts_save_result(
+        "custom", "hi", "Chinese", "Vivian", "", b"RIFF", 0.1,
+        owner="user:1", placement_ctx={"placement_id": "plc_a"})
+    assert regs and regs[0][1][0]["kind"] == "audio"
+    assert regs[0][1][0]["local_id"] == name
+    assert any(o["kind"] == "history" and o["local_id"] == jid
+               for o in regs[0][1])
+    conn = imagehub.db(readonly=True)
+    try:
+        row = conn.execute(
+            "SELECT owner,server_id FROM tts_audio WHERE id=?", (jid,)).fetchone()
+    finally:
+        conn.close()
+    assert tuple(row) == ("user:1", "srv-70")
+
+
+def test_ir2_5_async_job_failures_release_token_and_no_object(monkeypatch):
+    _configure_model(monkeypatch, "qwen3-tts", [1], {"1": 1}, 1)
+    monkeypatch.setattr(imagehub, "TTS_WORKERS",
+                        [{"port": 5571, "gpu": 1}])
+    calls = []
+    _patch_center_adopt(monkeypatch, _adopt_response(
+        gpus=(1,), workers=1, lease_id="lease-q", epoch=1), calls)
+    monkeypatch.setattr(imagehub, "_tts_authed", lambda *a, **k: True)
+    monkeypatch.setattr(imagehub, "_tts_caller", lambda *a, **k: "u:alice")
+    regs = []
+    monkeypatch.setattr(imagehub, "_node_objects_register",
+                        lambda ctx, objs: regs.append(objs) or {})
+    monkeypatch.setattr(
+        imagehub, "_tts_job_submit",
+        lambda job, owner: (_ for _ in ()).throw(
+            imagehub.HTTPException(429, "task full")))
+    req = imagehub.TTSSynthReq(text="hi", items=[imagehub.TTSSynthItem(
+        model="qwen3-tts", kind="preset", speaker="Vivian")])
+    with pytest.raises(imagehub.HTTPException) as ei:
+        imagehub.api_tts_synth_job(req, _request(_placement_headers(
+            model="qwen3-tts", gpus=(1,), workers=1, placement_id="plc_f")))
+    assert ei.value.status_code == 429
+    assert regs == []
+    with imagehub._TTS_LEASE_CV:
+        ent = imagehub._tts_group_lookup_locked("lease-q", 1)
+        assert ent is not None and ent["users"] == 0
+    # worker prune / job 缺失路径仍释放独立登记的组 token
+    imagehub._tts_job_group_tokens["ghost-job"] = "lease-g:9"
+    put = []
+    monkeypatch.setattr(imagehub, "_tts_lease_put", lambda t: put.append(t))
+    imagehub._tts_synth_worker("ghost-job")
+    assert put == ["lease-g:9"]
+    imagehub._tts_job_group_tokens.pop("ghost-job", None)
+
+
+def test_ir2_5_heartbeat_reports_async_job_group_active(monkeypatch):
+    _configure_model(monkeypatch, "qwen3-tts", [0], {"0": 1}, 1)
+    monkeypatch.setattr(imagehub, "TTS_WORKERS",
+                        [{"port": 5570, "gpu": 0}])
+    imagehub._tts["workers"] = {5570: {"state": "ready", "gpu": 0}}
+    gid = _group_id("qwen3-tts", [0])
+    job = {"id": "job-hb", "status": "queued", "owner": "u:a",
+           "group_entry": {"model": "qwen3-tts", "group_id": gid,
+                           "gpus": [0], "workers": 1,
+                           "mem_budget_mb": 0},
+           "items": []}
+    with imagehub._tts_synth_jobs_lock:
+        imagehub._tts_synth_jobs["job-hb"] = job
+    try:
+        rows = imagehub._node_obs_tts_models(gateway_snap={})
+        row = next(r for r in rows
+                   if r["model"] == "qwen3-tts" and r["group_id"] == gid)
+        assert row["active"] >= 1
+    finally:
+        with imagehub._tts_synth_jobs_lock:
+            imagehub._tts_synth_jobs.pop("job-hb", None)
+
+
+def test_n3_forwarded_session_submit_job_and_poll(monkeypatch):
+    _configure_model(monkeypatch, "qwen3-tts", [1], {"1": 1}, 1)
+    monkeypatch.setattr(imagehub, "TTS_WORKERS",
+                        [{"port": 5571, "gpu": 1}])
+    calls = []
+    _patch_center_adopt(monkeypatch, _adopt_response(
+        gpus=(1,), workers=1, lease_id="lease-sess", epoch=1), calls)
+    monkeypatch.setattr(imagehub, "_node_objects_register",
+                        lambda ctx, objs: {})
+    submitted = {}
+    def fake_submit(job, owner):
+        submitted["job"] = job
+        submitted["owner"] = owner
+        imagehub._tts_synth_jobs[job["id"]] = job
+        return {"job_id": job["id"], "grp": job["grp"]}
+    monkeypatch.setattr(imagehub, "_tts_job_submit", fake_submit)
+    req = _request(_placement_headers(
+        model="qwen3-tts", gpus=(1,), workers=1, placement_id="plc_sess"))
+    req.scope["forwarded_user"] = {
+        "id": "1", "username": "alice", "is_admin": False}
+    body = imagehub.TTSSynthReq(text="hi", items=[imagehub.TTSSynthItem(
+        model="qwen3-tts", kind="preset", speaker="Vivian")])
+    out = imagehub.api_tts_synth_job(body, req)
+    assert out["job_id"]
+    assert submitted["owner"] == "u:alice"
+    assert submitted["job"]["owner"] == "u:alice"
+    # 轮询同一 forwarded session 可读取；另一用户不可见
+    poll = _request({})
+    poll.scope["forwarded_user"] = {
+        "id": "1", "username": "alice", "is_admin": False}
+    got = imagehub.api_tts_synth_job_get(out["job_id"], poll)
+    assert got["id"] == out["job_id"]
+    imagehub._tts_synth_jobs.pop(out["job_id"], None)

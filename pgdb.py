@@ -237,8 +237,9 @@ _DDL = [
         instruct TEXT, file TEXT, duration DOUBLE PRECISION,
         elapsed DOUBLE PRECISION, size INTEGER,
         status TEXT DEFAULT 'ok', error TEXT,
-        model TEXT, grp TEXT, voice TEXT, owner TEXT)""",
+        model TEXT, grp TEXT, voice TEXT, owner TEXT, server_id TEXT)""",
     "ALTER TABLE tts_audio ADD COLUMN IF NOT EXISTS owner TEXT",
+    "ALTER TABLE tts_audio ADD COLUMN IF NOT EXISTS server_id TEXT",
     """CREATE TABLE IF NOT EXISTS asr_results(
         id TEXT PRIMARY KEY, created DOUBLE PRECISION NOT NULL,
         model TEXT, language TEXT, text TEXT, chars INTEGER,

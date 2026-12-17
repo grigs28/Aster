@@ -2002,7 +2002,7 @@ _NODE_ALLOW_EXACT = ("/api/status", "/api/models", "/api/queue", "/api/gpu",
 _NODE_ALLOW_PREFIX = ("/v1/", "/api/design/", "/api/video/", "/api/tts/",
                       "/api/asr/", "/api/history", "/api/jobs/", "/image/",
                       "/thumb/", "/video/", "/api/internal/video/",
-                      "/api/internal/objects/")
+                      "/api/internal/objects/", "/api/internal/tts/")
 
 
 def _node_allowed(path):
@@ -2564,8 +2564,8 @@ def _forward_namespace_raw_path(request, prefix, expected_decoded_path):
 
 
 # ---- 请求体字段读取（工作线程完整扫描 + 每请求缓存 + 超时/停止协作） ----
-_FORWARD_BODY_FIELDS = ("model", "object_id", "upload_id", "file_id",
-                        "voice_id")
+_FORWARD_BODY_FIELDS = ("model", "models", "object_id", "upload_id",
+                        "file_id", "voice_id")
 _FORWARD_LOCATOR_FIELDS = ("object_id", "upload_id", "file_id", "voice_id")
 
 
@@ -2689,13 +2689,33 @@ def _forward_json_scan_small(raw, stop):
             raise _ForwardBodyScanError("json_too_deep")
         if isinstance(v, dict):
             for k, val in v.items():
-                if (k in _FORWARD_LOCATOR_FIELDS
-                        or (k == "model" and top)):
+                if k in _FORWARD_LOCATOR_FIELDS:
+                    # null/缺失视为未提供（N1）；字符串收集；其它类型非法
                     if isinstance(val, str):
                         occ[k].append(val)
+                    elif val is None:
+                        pass
                     else:
                         invalid.setdefault(k, []).append("not_string")
                         walk(val, depth + 1, False)
+                    continue
+                if k == "model":
+                    if isinstance(val, str):
+                        occ["model" if top else "models"].append(val)
+                    elif val is None:
+                        pass
+                    elif isinstance(val, (dict, list)):
+                        walk(val, depth + 1, False)
+                    continue
+                if k == "models":
+                    if isinstance(val, list):
+                        for item in val:
+                            if isinstance(item, str):
+                                occ["models"].append(item)
+                            elif isinstance(item, dict):
+                                walk(item, depth + 1, False)
+                    elif isinstance(val, str):
+                        occ["models"].append(val)
                     continue
                 walk(val, depth + 1, False)
         elif isinstance(v, list):
@@ -2730,6 +2750,42 @@ def _forward_json_scan_stream(spool, stop, max_bytes):
         if not cur.skip_value(b):
             raise _ForwardBodyScanError("malformed_json")
 
+    def _skip_json_literal(lit):
+        for want in lit:
+            if cur.get() != ord(want):
+                raise _ForwardBodyScanError("malformed_json")
+
+    def parse_models_array(depth):
+        b = cur.skip_ws()
+        if b != 91:
+            raise _ForwardBodyScanError("malformed_json")
+        cur.get()
+        b = cur.skip_ws()
+        if b == 93:
+            cur.get()
+            return
+        while True:
+            b = cur.skip_ws()
+            if b == 34:
+                cur.get()
+                val, vok = cur.read_string(max_collect=4097)
+                if not vok:
+                    raise _ForwardBodyScanError("malformed_json")
+                if isinstance(val, str):
+                    occ["models"].append(val)
+            elif b == 110:
+                _skip_json_literal("null")
+            else:
+                parse_value(b, depth + 1)
+            b = cur.skip_ws()
+            if b == 44:
+                cur.get()
+                continue
+            if b == 93:
+                cur.get()
+                return
+            raise _ForwardBodyScanError("malformed_json")
+
     def parse_object(depth):
         b = cur.skip_ws()
         if b != 123:
@@ -2757,8 +2813,7 @@ def _forward_json_scan_stream(spool, stop, max_bytes):
                 raise _ForwardBodyScanError("malformed_json")
             cur.get()
             b = cur.skip_ws()
-            if (key in _FORWARD_LOCATOR_FIELDS
-                    or (key == "model" and depth == 0)):
+            if key in _FORWARD_LOCATOR_FIELDS:
                 if b == 34:
                     cur.get()
                     val, vok = cur.read_string(max_collect=4097)
@@ -2767,8 +2822,37 @@ def _forward_json_scan_stream(spool, stop, max_bytes):
                     if not isinstance(val, str):
                         raise _ForwardBodyScanError("field_too_long")
                     occ[key].append(val)
+                elif b == 110:  # null：忽略（N1）
+                    _skip_json_literal("null")
                 else:
                     invalid.setdefault(key, []).append("not_string")
+                    parse_value(b, depth + 1)
+            elif key == "model":
+                if b == 34:
+                    cur.get()
+                    val, vok = cur.read_string(max_collect=4097)
+                    if not vok:
+                        raise _ForwardBodyScanError("malformed_json")
+                    if not isinstance(val, str):
+                        raise _ForwardBodyScanError("field_too_long")
+                    occ["model" if depth == 0 else "models"].append(val)
+                elif b == 110:
+                    _skip_json_literal("null")
+                else:
+                    parse_value(b, depth + 1)
+            elif key == "models":
+                if b == 34:
+                    cur.get()
+                    val, vok = cur.read_string(max_collect=4097)
+                    if not vok:
+                        raise _ForwardBodyScanError("malformed_json")
+                    if isinstance(val, str):
+                        occ["models"].append(val)
+                elif b == 91:
+                    parse_models_array(depth)
+                elif b == 110:
+                    _skip_json_literal("null")
+                else:
                     parse_value(b, depth + 1)
             else:
                 parse_value(b, depth + 1)
@@ -2992,7 +3076,8 @@ def _forward_multipart_scan(spool, ct, stop, max_bytes):
         headers = reader.read_until(b"\r\n\r\n", limit=8192)
         name = _forward_parse_part_headers(headers)
         if name in _FORWARD_BODY_FIELDS:
-            if name in _FORWARD_LOCATOR_FIELDS or name == "model":
+            if (name in _FORWARD_LOCATOR_FIELDS
+                    or name in ("model", "models")):
                 val_b = reader.read_until(sep, limit=4096)
                 try:
                     occ[name].append(val_b.decode("utf-8"))
@@ -3024,7 +3109,7 @@ def _forward_urlencoded_scan(spool, stop, max_bytes):
         except Exception:
             return
         if key in _FORWARD_BODY_FIELDS and (
-                key in _FORWARD_LOCATOR_FIELDS or key == "model"):
+                key in _FORWARD_LOCATOR_FIELDS or key in ("model", "models")):
             occ[key].append(val)
 
     for chunk in _forward_scan_iter(spool, stop, max_bytes):
@@ -3120,14 +3205,29 @@ def _forward_query_occurrences(request, fields):
     return out
 
 
+def _forward_valid_locator_value(v):
+    if not isinstance(v, str):
+        return False
+    if (not v or v != v.strip()
+            or any(ord(c) < 32 or ord(c) == 127 for c in v)
+            or len(v) > 256):
+        return False
+    return True
+
+
 def _forward_combine_locator_fields(request, body_scan):
-    """从 query + 完整 body 扫描收集 locator，重复/冲突/非法 fail-closed 400。"""
+    """从 query + 完整 body 扫描收集 locator 集合（N1）。
+    - JSON 数组/多 item 可重复/多个值：去重后返回字段值列表；
+    - null/缺失忽略；非字符串/非法值 400；
+    - 保留原有严格口径：query 同键重复、query 与 body 同时提供、multipart/
+      urlencoded 同字段重复仍 fail-closed 400。"""
     if not isinstance(body_scan, dict) or body_scan.get("ok") is not True:
         raise _ForwardRouteError(
             400, "无法可靠解析输入对象定位字段", reason="locator_scan_failed")
     occ = body_scan.get("occ") or {}
     invalid = body_scan.get("invalid") or {}
-    if body_scan.get("format") == "json" and body_scan.get("root_object") is not True:
+    fmt = body_scan.get("format")
+    if fmt == "json" and body_scan.get("root_object") is not True:
         raise _ForwardRouteError(
             400, "工作请求 JSON 必须为对象", reason="locator_scan_failed")
     qocc = _forward_query_occurrences(
@@ -3137,19 +3237,42 @@ def _forward_combine_locator_fields(request, body_scan):
         if invalid.get(f):
             raise _ForwardRouteError(
                 400, "输入对象定位字段非法", reason="locator_invalid")
-        vals = [str(v) for v in (occ.get(f) or [])] + [
-            str(v) for v in (qocc.get(f) or [])]
-        if len(vals) > 1:
+        qvals = [str(v) for v in (qocc.get(f) or [])]
+        if len(qvals) > 1:
             raise _ForwardRouteError(
                 400, "输入对象定位字段重复或冲突", reason="locator_duplicate")
-        if vals:
-            v = vals[0]
-            if (not v or v != v.strip()
-                    or any(ord(c) < 32 or ord(c) == 127 for c in v)
-                    or len(v) > 256):
+        raw_body = [v for v in (occ.get(f) or []) if v is not None]
+        if fmt == "json":
+            vals = []
+            for raw in raw_body:
+                v = str(raw)
+                if not _forward_valid_locator_value(v):
+                    raise _ForwardRouteError(
+                        400, "输入对象定位字段非法", reason="locator_invalid")
+                if v not in vals:
+                    vals.append(v)
+        else:
+            if len(raw_body) > 1:
+                raise _ForwardRouteError(
+                    400, "输入对象定位字段重复或冲突", reason="locator_duplicate")
+            vals = []
+            if raw_body:
+                v = str(raw_body[0])
+                if not _forward_valid_locator_value(v):
+                    raise _ForwardRouteError(
+                        400, "输入对象定位字段非法", reason="locator_invalid")
+                vals = [v]
+        if qvals:
+            if vals:
+                raise _ForwardRouteError(
+                    400, "输入对象定位字段重复或冲突", reason="locator_duplicate")
+            v = qvals[0]
+            if not _forward_valid_locator_value(v):
                 raise _ForwardRouteError(
                     400, "输入对象定位字段非法", reason="locator_invalid")
-            fields[f] = v
+            vals = [v]
+        if vals:
+            fields[f] = vals
     return fields
 
 
@@ -3184,31 +3307,141 @@ def _forward_voice_backfill(server_id, value, owner):
         logger.debug("旧 voice_id 回填失败: %s", value, exc_info=True)
 
 
-def _forward_probe_node_has_voice(request, sid, value, timeout=3.0):
-    """只读探测节点本地克隆音色/网关 LoRA 等是否归属 value。"""
+def _forward_probe_api_key(request, state=None):
+    """探测只读请求所需 API Key（query/body/Bearer/X-Api-Key），保留正确凭据。"""
+    try:
+        if isinstance(state, dict):
+            bk = state.get("body_apikey")
+            if isinstance(bk, str) and bk.strip():
+                return bk.strip()
+    except Exception:
+        pass
     if request is None:
-        return False
+        return ""
+    try:
+        vals = request.query_params.getlist("apikey")
+        if len(vals) == 1 and isinstance(vals[0], str) and vals[0].strip():
+            return vals[0].strip()
+    except Exception:
+        pass
+    xk = _req_header_str(request, "x-api-key")
+    if xk:
+        return xk
+    auth = _req_header_str(request, "authorization")
+    if auth.lower().startswith("bearer "):
+        return auth[7:].strip()
+    return ""
+
+
+_FORWARD_VOICE_PROBE_CACHE = {}
+_FORWARD_VOICE_PROBE_LOCK = threading.Lock()
+_FORWARD_VOICE_PROBE_TTL_S = 30.0
+_FORWARD_VOICE_PROBE_DEADLINE_S = 2.0
+
+
+def _forward_voice_probe_cache_get(sid, value, now=None):
+    now = time.monotonic() if now is None else float(now)
+    key = (str(sid), str(value))
+    with _FORWARD_VOICE_PROBE_LOCK:
+        item = _FORWARD_VOICE_PROBE_CACHE.get(key)
+        if not item:
+            return None
+        exp, result = item
+        if exp <= now:
+            _FORWARD_VOICE_PROBE_CACHE.pop(key, None)
+            return None
+        return result
+
+
+def _forward_voice_probe_cache_put(sid, value, result, now=None):
+    now = time.monotonic() if now is None else float(now)
+    key = (str(sid), str(value))
+    with _FORWARD_VOICE_PROBE_LOCK:
+        if len(_FORWARD_VOICE_PROBE_CACHE) >= 4096:
+            for k in list(_FORWARD_VOICE_PROBE_CACHE)[:1024]:
+                _FORWARD_VOICE_PROBE_CACHE.pop(k, None)
+        _FORWARD_VOICE_PROBE_CACHE[key] = (
+            now + _FORWARD_VOICE_PROBE_TTL_S, bool(result))
+
+
+def _forward_probe_node_sync(request, sid, value, *, deadline, api_key=""):
+    """单节点只读探测（线程内执行，总 deadline 有界，不阻塞事件循环）。
+    优先节点内部受信探测端点（不受用户可见性/认证方式影响），兼容旧路径回退。"""
+    q_voice = quote(str(value), safe="")
+    q_key = ("apikey=" + quote(api_key, safe="")) if api_key else ""
+    try:
+        status, _hdrs, body = _forward_direct_http_sync(
+            request, sid, "GET", "/api/internal/tts/voice-probe",
+            f"voice_id={q_voice}", None,
+            max(0.05, min(1.0, deadline - time.monotonic())))
+    except Exception:
+        status, body = 0, b""
+    if status == 200 and body:
+        try:
+            d = json.loads(body.decode("utf-8") or "{}")
+            if isinstance(d, dict) and isinstance(d.get("exists"), bool):
+                return d["exists"]
+        except Exception:
+            pass
     paths = (
         "/api/tts/clone_voices",
         "/api/tts/voice_library",
         "/api/tts/gw/api/lora",
         "/api/tts/gw/api/voices",
     )
+    any_ok = False
     for path in paths:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
         try:
+            extra = ({"Authorization": "Bearer " + api_key}
+                     if api_key else None)
             status, _hdrs, body = _forward_direct_http_sync(
-                request, sid, "GET", path, "", None, timeout)
+                request, sid, "GET", path, q_key, None,
+                max(0.05, min(1.0, remaining)), extra_headers=extra)
         except Exception:
             continue
         if status != 200 or not body:
             continue
+        any_ok = True
         try:
             d = json.loads(body.decode("utf-8") or "{}")
         except Exception:
             continue
         if _forward_json_contains_id(d, value):
             return True
-    return False
+    return False if any_ok else False
+
+
+async def _forward_probe_nodes_has_voice(request, nodes, value, state=None):
+    """有界并发探测所有节点；每 voice/节点缓存，正确携带凭据（I-R2-2）。"""
+    now = time.monotonic()
+    api_key = _forward_probe_api_key(request, state)
+    deadline = now + _FORWARD_VOICE_PROBE_DEADLINE_S
+    out = {}
+    pending = []
+    for sid, _srv in nodes:
+        hit = _forward_voice_probe_cache_get(sid, value, now=now)
+        if hit is not None:
+            out[sid] = hit
+        else:
+            pending.append(sid)
+    if not pending:
+        return out
+    async def one(sid):
+        try:
+            res = await run_in_threadpool(
+                _forward_probe_node_sync, request, sid, value,
+                deadline=deadline, api_key=api_key)
+        except Exception:
+            res = False
+        return sid, bool(res)
+    results = await asyncio.gather(*(one(sid) for sid in pending))
+    for sid, res in results:
+        out[sid] = res
+        _forward_voice_probe_cache_put(sid, value, res)
+    return out
 
 
 def _forward_json_contains_id(d, value):
@@ -3235,13 +3468,14 @@ def _forward_json_contains_id(d, value):
     return False
 
 
-def _forward_voice_resolve_servers(value, *, owner, is_admin, request=None,
-                                   domain="TTS"):
-    """旧未注册 voice_id（非 obj_）兼容解析：
+async def _forward_voice_resolve_servers(value, *, owner, is_admin,
+                                         request=None, domain="TTS",
+                                         state=None):
+    """旧未注册 voice_id（非 obj_）兼容解析（async，探测有界并发+缓存）：
     - 存在对象行但当前身份不可见 -> 403（不得探测/透传）；
-    - 无任何对象行 -> 按 live 节点只读列表探测归属；唯一命中/单活节点可用并回填，
-      多节点无法唯一判定则明确错误，不伪造归属。"""
-    # 先按标准对象解析（已注册且可见直接返回）
+    - 无任何对象行 -> 探测节点只读存在性：
+      * 单活：始终允许合成；仅当节点确认存在且格式合法时回填（不伪造对象）；
+      * 多活：唯一命中允许并回填；多命中/无命中明确错误。"""
     try:
         servers = _cluster_objects_call(
             lambda conn: cluster_objects.resolve_input_servers(
@@ -3258,20 +3492,28 @@ def _forward_voice_resolve_servers(value, *, owner, is_admin, request=None,
     if rows:
         raise _ForwardRouteError(
             403, "输入对象存在但无权访问", reason="input_location")
-    nodes = _forward_live_domain_servers(domain)
+    nodes = _forward_live_domain_servers(domain, require_capability=True)
     if not nodes:
         raise _ForwardRouteError(
             404, "输入对象不存在或无权访问", reason="input_location")
+    probes = await _forward_probe_nodes_has_voice(request, nodes, value,
+                                                  state=state)
+    hits = [sid for sid, _srv in nodes if probes.get(sid) is True]
+    backfill_ok = False
+    try:
+        cluster_objects.validate_local_id(value)
+        backfill_ok = len(value) <= 128
+    except cluster_objects.ObjectValidationError:
+        backfill_ok = False
     if len(nodes) == 1:
         sid = nodes[0][0]
-        _forward_voice_backfill(sid, value, owner)
+        # 单活兼容：节点确认存在才回填；不存在仍允许合成但绝不建对象
+        if probes.get(sid) is True and backfill_ok:
+            _forward_voice_backfill(sid, value, owner)
         return {sid}
-    hits = []
-    for sid, _srv in nodes:
-        if _forward_probe_node_has_voice(request, sid, value):
-            hits.append(sid)
     if len(hits) == 1:
-        _forward_voice_backfill(hits[0], value, owner)
+        if backfill_ok:
+            _forward_voice_backfill(hits[0], value, owner)
         return {hits[0]}
     if len(hits) > 1:
         raise _ForwardRouteError(
@@ -3281,36 +3523,47 @@ def _forward_voice_resolve_servers(value, *, owner, is_admin, request=None,
         404, "输入对象不存在或无法确定归属节点", reason="input_location")
 
 
-def _forward_resolve_input_servers(fields, *, owner, is_admin, request=None,
-                                   domain="TTS"):
+async def _forward_resolve_input_servers(fields, *, owner, is_admin,
+                                         request=None, domain="TTS",
+                                         state=None):
     if not fields:
         return None
-    singles = {}
-    for key, value in fields.items():
-        if key == "voice_id" and not str(value).startswith("obj_"):
-            singles[key] = _forward_voice_resolve_servers(
-                value, owner=owner, is_admin=is_admin, request=request,
-                domain=domain)
-            continue
-        try:
-            servers = _cluster_objects_call(
-                lambda conn, k=key, v=value: cluster_objects.resolve_input_servers(
-                    conn, {k: v}, viewer_owner=owner, is_admin=is_admin),
-                write=False)
-        except HTTPException as exc:
-            raise _ForwardRouteError(
-                exc.status_code, str(exc.detail or "输入对象不存在或无权访问"),
-                reason="input_location")
-        if servers == set():
-            raise _ForwardRouteError(
-                404, "输入对象不存在或无权访问", reason="input_location")
-        singles[key] = servers
     inter = None
-    for servers in singles.values():
-        inter = servers if inter is None else (inter & servers)
+    conflicts = []
+    for key, raw_vals in fields.items():
+        values = raw_vals if isinstance(raw_vals, (list, tuple)) else [raw_vals]
+        for value in values:
+            value = str(value)
+            if key == "voice_id" and not value.startswith("obj_"):
+                servers = await _forward_voice_resolve_servers(
+                    value, owner=owner, is_admin=is_admin, request=request,
+                    domain=domain, state=state)
+            else:
+                try:
+                    servers = _cluster_objects_call(
+                        lambda conn, k=key, v=value: cluster_objects.resolve_input_servers(
+                            conn, {k: v}, viewer_owner=owner, is_admin=is_admin),
+                        write=False)
+                except HTTPException as exc:
+                    raise _ForwardRouteError(
+                        exc.status_code,
+                        str(exc.detail or "输入对象不存在或无权访问"),
+                        reason="input_location")
+                if servers == set():
+                    raise _ForwardRouteError(
+                        404, "输入对象不存在或无权访问", reason="input_location")
+            next_inter = servers if inter is None else (inter & servers)
+            if not next_inter:
+                conflicts.append((key, value))
+                inter = set()
+            else:
+                inter = next_inter
+    if inter is None:
+        return None
     if not inter:
         raise _ForwardRouteError(
-            400, "多个输入对象定位字段冲突", reason="locator_conflict")
+            400, "多个输入对象定位字段冲突（无法归属同一节点）",
+            reason="locator_conflict")
     return inter
 
 
@@ -3494,8 +3747,13 @@ def _forward_validate_domain_model(domain, model):
 
 def _forward_live_domain_servers(domain, *, require_capability=False,
                                  now=None):
-    """返回真正可服务的同域节点：未禁用、非 drain、域启用、Agent/token 就绪、
-    有有效模型配置且具备新鲜完整能力心跳（I-R3）。配置顺序返回。"""
+    """同域 live 节点：
+    - 基础：enabled、非 drain、域启用、Agent online/token、有至少一个有效
+      enabled 模型配置（空模型表的节点不算 live）；
+    - require_capability=True（work/data 路由）：额外要求新鲜完整能力心跳
+      （available + adopt 能力）；
+    - require_capability=False（state 只读端点）：允许心跳缺失/available=false
+      的已配置节点，交由上游返回状态并在 fanout 中标记 unavailable（N4）。"""
     dom = str(domain or "").upper()
     if now is None:
         now = time.time()
@@ -3510,10 +3768,19 @@ def _forward_live_domain_servers(domain, *, require_capability=False,
             continue
         if not _cluster_domain_cfg_enabled(server, dom):
             continue
-        if sid not in capable:
+        if require_capability and sid not in capable:
             continue
         online, token_ok = _cluster_candidate_agent_ready(sid, server)
         if not online or not token_ok:
+            continue
+        # 无任何有效 enabled 模型配置的域节点（如现网空 ASR 71）不算 live
+        try:
+            eff = placement.effective_models(server, dom)
+        except Exception:
+            eff = []
+        if not any(isinstance(row, dict) and row.get("enabled") is True
+                   and isinstance(row.get("model"), str) and row.get("model")
+                   for row in eff):
             continue
         out.append((sid, server))
     return out
@@ -3798,18 +4065,58 @@ def _forward_domain_request_meta(domain, path, method, request, body_scan):
             return "h3v", None
         return None, None
     if dom == "TTS":
-        low = raw_model.lower()
-        if low:
-            mapped = _TTS_MODEL_ALIASES.get(low, raw_model)
-            if path == "/v1/audio/speech":
-                # OpenAI TTS 端点节点侧固定 qwen3-tts（忽略 model 字段）；
-                # 常见别名归一，未知模型立即 400。
-                if low in _TTS_MODEL_ALIASES or mapped in TTS_CFG_MODELS:
-                    return "qwen3-tts", None
-                raise _ForwardRouteError(
-                    400, f"未知模型 {raw_model}", reason="unknown_model")
-            return mapped, None
-        return "qwen3-tts", None
+        # N1：多 item/多模型请求从 items[].model、models[] 等收集全部模型
+        candidates = []
+        occ = (body_scan.get("occ") or {}) if isinstance(body_scan, dict) else {}
+        raw_vals = [raw_model] if raw_model else []
+        raw_vals.extend(str(v) for v in (occ.get("models") or [])
+                        if isinstance(v, str))
+        for raw_v in raw_vals:
+            value = str(raw_v or "").strip()
+            if not value:
+                continue
+            if value.startswith("["):
+                try:
+                    parsed = json.loads(value)
+                except Exception:
+                    raise _ForwardRouteError(
+                        400, "models 不是合法 JSON 数组",
+                        reason="unknown_model")
+                if not isinstance(parsed, list):
+                    raise _ForwardRouteError(
+                        400, "models 必须是数组", reason="unknown_model")
+                expanded = [str(x).strip() for x in parsed
+                            if isinstance(x, str) and str(x).strip()]
+            elif "," in value:
+                expanded = [x.strip() for x in value.split(",") if x.strip()]
+            else:
+                expanded = [value]
+            for item in expanded:
+                low = item.lower()
+                mapped = _TTS_MODEL_ALIASES.get(low, item)
+                if (not mapped or len(mapped) > 128
+                        or any(ord(c) < 32 or ord(c) == 127 for c in mapped)):
+                    raise _ForwardRouteError(
+                        400, f"未知模型 {item}", reason="unknown_model")
+                if path == "/v1/audio/speech":
+                    if (low in _TTS_MODEL_ALIASES
+                            or mapped in TTS_CFG_MODELS):
+                        mapped = "qwen3-tts"
+                    else:
+                        raise _ForwardRouteError(
+                            400, f"未知模型 {item}",
+                            reason="unknown_model")
+                if mapped not in candidates:
+                    candidates.append(mapped)
+        if not candidates:
+            return "qwen3-tts", None
+        if len(candidates) == 1:
+            return candidates[0], None
+        # 多模型：优先 qwen3-tts（节点本地组有真实 adopt 组），其余模型由节点按
+        # 各自模型组头/组配置逐项路由；否则取首个实际模型。
+        if "qwen3-tts" in candidates:
+            return "qwen3-tts", None
+        return candidates[0], None
     if dom == "ASR":
         if raw_model:
             return raw_model, None
@@ -4015,11 +4322,12 @@ def _forward_state_server(domain, *, require_capability=False):
                 return c["server_id"]
     except Exception:
         pass
-    return nodes[0][0]
+    # 确定性稳定 tie-break（按 server_id 排序），不再依赖配置顺序
+    return sorted(nodes, key=lambda pair: str(pair[0]))[0][0]
 
 
 def _forward_single_domain_server(domain):
-    nodes = _forward_live_domain_servers(domain)
+    nodes = _forward_live_domain_servers(domain, require_capability=True)
     if not nodes:
         raise _ForwardRouteError(
             503, f"域 {domain} 无可用节点", reason="no_candidate")
@@ -4089,7 +4397,7 @@ def _forward_data_origin_for_ident(ident, *, domain, kinds, owner, is_admin):
         return sid, local_id, obj
     if ident.startswith("obj_"):
         raise _ForwardRouteError(404, "对象不存在", reason="data_origin")
-    nodes = _forward_live_domain_servers(domain)
+    nodes = _forward_live_domain_servers(domain, require_capability=True)
     if len(nodes) == 1:
         return nodes[0][0], ident, None
     if not nodes:
@@ -4171,7 +4479,7 @@ def _forward_rewrite_query_param(raw_query, key, new_value):
 
 
 def _forward_direct_http_sync(request, server_id, method, url_path, query,
-                              body, timeout=4.0):
+                              body, timeout=4.0, extra_headers=None):
     """中心 → Agent → 节点域 API 的直接只读/聚合调用（不携带 placement 头）。"""
     base, token = _forward_target_base(server_id, 5569)
     url = base + url_path
@@ -4195,6 +4503,10 @@ def _forward_direct_http_sync(request, server_id, method, url_path, query,
         if lk in ("authorization", "x-api-key", "content-type", "accept",
                   "x-admin-token"):
             base_headers[k] = v
+    if isinstance(extra_headers, dict):
+        for k, v in extra_headers.items():
+            if isinstance(k, str) and isinstance(v, str) and v:
+                base_headers[k] = v
     if body is not None:
         base_headers.setdefault("Content-Type", "application/json")
     headers = _forward_signed_headers(base_headers, sess_user, token)
@@ -4232,8 +4544,13 @@ def _forward_direct_http_sync(request, server_id, method, url_path, query,
 
 
 async def _forward_fanout_http(request, domain, url_path, *, method="GET",
-                               body=None, timeout=4.0, query=None):
-    nodes = _forward_live_domain_servers(domain)
+                               body=None, timeout=4.0, query=None,
+                               require_capability=True, servers=None):
+    nodes = _forward_live_domain_servers(
+        domain, require_capability=require_capability)
+    if servers is not None:
+        allowed = {str(x) for x in servers}
+        nodes = [(sid, s) for sid, s in nodes if sid in allowed]
     if not nodes:
         raise _ForwardRouteError(
             503, f"域 {domain} 无可用节点", reason="no_candidate")
@@ -4375,10 +4692,21 @@ def _forward_merge_tts_state(path, results):
                     cur["server_ids"] = [sid]
                     merged[grp] = cur
                 else:
+                    # 共享 DB 下同一 grp 会从多个节点返回相同聚合行：取 max 而非
+                    # 求和，避免 count/models/voices 翻倍（N2）
                     try:
-                        cur["count"] = int(cur.get("count") or 0) + int(g.get("count") or 0)
+                        cur["count"] = max(int(cur.get("count") or 0),
+                                           int(g.get("count") or 0))
                     except (TypeError, ValueError):
                         pass
+                    if g.get("created") is not None:
+                        try:
+                            c0 = cur.get("created")
+                            cur["created"] = (min(float(c0), float(g["created"]))
+                                              if c0 is not None
+                                              else g["created"])
+                        except (TypeError, ValueError):
+                            pass
                     for field in ("models", "voices"):
                         vals = [x for x in str(cur.get(field) or "").split(",") if x]
                         for x in str(g.get(field) or "").split(","):
@@ -4434,7 +4762,8 @@ def _forward_merge_tts_state(path, results):
 
 
 async def _forward_build_tts_state_response(request, path):
-    results = await _forward_fanout_http(request, "TTS", path, method="GET")
+    results = await _forward_fanout_http(
+        request, "TTS", path, method="GET", require_capability=False)
     data, unavailable = _forward_merge_tts_state(path, results)
     if data is None:
         raise _ForwardRouteError(
@@ -4653,8 +4982,8 @@ async def _forward_build_data_list_response(request, path, cl, owner, is_admin):
         return _forward_json_response_private(
             {"models": models_out, "voices": voices,
              "unavailable": unavailable}, 200)
-    # TTS 历史：中心共享对象元数据（owner 过滤）+ 全部 live 节点旧数据 fanout
-    # 聚合合并；单个节点失败明确列入 unavailable，不静默丢弃。
+    # TTS 历史：中心共享对象元数据（owner 过滤）+ 全部 live 节点旧数据
+    # 全量分页 fanout、按记录 id 去重、合并后全局分页（N2）。
     if path == "/api/tts/history":
         try:
             limit = max(1, min(50, int(request.query_params.get("limit") or 10)))
@@ -4663,7 +4992,6 @@ async def _forward_build_data_list_response(request, path, cl, owner, is_admin):
             raise _ForwardRouteError(400, "limit/offset 非法")
         grp_filter = request.query_params.get("grp") or None
         model_filter = request.query_params.get("model") or None
-        kinds = ("audio", "wav", "history")
 
         def _objs_conn(conn):
             where = ["domain='TTS'", "kind IN ('audio','wav','history')"]
@@ -4675,7 +5003,7 @@ async def _forward_build_data_list_response(request, path, cl, owner, is_admin):
             rows = conn.execute(
                 "SELECT object_id,server_id,kind,local_id,local_path,owner,"
                 "status,created_at FROM cluster_objects" + wsql +
-                " ORDER BY created_at DESC, object_id DESC LIMIT 500",
+                " ORDER BY created_at DESC, object_id DESC LIMIT 5000",
                 tuple(params)).fetchall()
             return rows
 
@@ -4694,57 +5022,108 @@ async def _forward_build_data_list_response(request, path, cl, owner, is_admin):
             if k_dec in ("limit", "offset"):
                 continue
             keep_q.append(part)
-        keep_q.extend(["limit=50", "offset=0"])
-        results = await _forward_fanout_http(
-            request, "TTS", "/api/tts/history", method="GET",
-            timeout=4.0, query="&".join(keep_q))
+        live_nodes = _forward_live_domain_servers(
+            "TTS", require_capability=True)
+        if not live_nodes:
+            raise _ForwardRouteError(
+                503, "域 TTS 无可用节点", reason="no_candidate")
+        active_nodes = [sid for sid, _srv in live_nodes]
         unavailable = []
         unavailable_sids = set()
         node_rows = []
-        for sid, (status, _hdrs, body) in results:
-            if status != 200:
-                unavailable.append({"server_id": sid, "status": status})
-                unavailable_sids.add(sid)
-                continue
+        seen_node_ids = {}
+        page_no = 0
+        max_pages = 40
+        while active_nodes and page_no < max_pages:
+            q = "&".join(keep_q + ["limit=50", f"offset={page_no * 50}"])
             try:
-                d = json.loads(body.decode("utf-8") or "{}")
-            except Exception:
-                unavailable.append({"server_id": sid, "status": status,
-                                    "error": "invalid_json"})
-                unavailable_sids.add(sid)
-                continue
-            for row in (d.get("rows") or []):
-                if not isinstance(row, dict):
+                results = await _forward_fanout_http(
+                    request, "TTS", "/api/tts/history", method="GET",
+                    timeout=4.0, query=q, require_capability=True,
+                    servers=active_nodes)
+            except _ForwardRouteError:
+                raise
+            page_no += 1
+            still = []
+            for sid, (status, _hdrs, body) in results:
+                if status != 200:
+                    if sid not in unavailable_sids:
+                        unavailable.append({"server_id": sid,
+                                            "status": status})
+                        unavailable_sids.add(sid)
                     continue
-                row = dict(row)
-                row["server_id"] = sid
-                local = str(row.get("local_id") or row.get("id")
-                            or row.get("file") or "")
-                row["local_id"] = local
-                node_rows.append(row)
+                try:
+                    d = json.loads(body.decode("utf-8") or "{}")
+                except Exception:
+                    if sid not in unavailable_sids:
+                        unavailable.append({"server_id": sid,
+                                            "status": status,
+                                            "error": "invalid_json"})
+                        unavailable_sids.add(sid)
+                    continue
+                rows = d.get("rows") or []
+                seen = seen_node_ids.setdefault(sid, set())
+                new_ids = 0
+                for row in rows:
+                    if not isinstance(row, dict):
+                        continue
+                    row = dict(row)
+                    row["server_id"] = sid
+                    local = str(row.get("local_id") or row.get("id")
+                                or row.get("file") or "")
+                    row["local_id"] = local
+                    rid = str(row.get("id") or "")
+                    if rid:
+                        if rid in seen:
+                            continue
+                        seen.add(rid)
+                        new_ids += 1
+                    else:
+                        new_ids += 1
+                    node_rows.append(row)
+                total_n = d.get("total")
+                exhausted = len(rows) < 50
+                if rows and new_ids == 0:
+                    exhausted = True
+                if (not exhausted and isinstance(total_n, int)
+                        and total_n >= 0
+                        and page_no * 50 >= total_n):
+                    exhausted = True
+                if not exhausted:
+                    still.append(sid)
+            active_nodes = still
         merged = {}
         for row in node_rows:
-            merged[(row["server_id"], row["local_id"])] = row
+            row_id = str(row.get("id") or "")
+            if row_id:
+                dkey = ("id", row_id)
+            else:
+                dkey = ("row", row["server_id"], row["local_id"],
+                        str(row.get("file") or ""))
+            if dkey in merged:
+                continue
+            merged[dkey] = row
+        rows_unique = list(merged.values())
+        by_sid_local = {(r["server_id"], r["local_id"]): r
+                        for r in rows_unique}
         for r in objrows:
             oid, sid, _kind, local_id, _lp, obj_owner, status, created = r
             local_id = str(local_id or "")
-            key = (sid, local_id)
-            hit = merged.get(key)
+            hit = by_sid_local.get((sid, local_id))
             if hit is None:
                 hit = next(
-                    (row for k, row in merged.items()
-                     if k[0] == sid and row.get("file") == local_id), None)
-                if hit is not None:
-                    hit["object_id"] = oid
-                    hit.setdefault("owner", obj_owner)
-                    continue
+                    (row for row in rows_unique
+                     if row["server_id"] == sid
+                     and row.get("file") == local_id), None)
             if hit is not None:
                 hit["object_id"] = oid
-                hit["owner"] = obj_owner if obj_owner is not None else hit.get("owner")
+                hit["owner"] = (obj_owner if obj_owner is not None
+                                else hit.get("owner"))
                 if not hit.get("created"):
                     hit["created"] = created
                 continue
-            merged[key] = {
+            base_key = str(oid)
+            ghost = {
                 "id": oid, "object_id": oid, "server_id": sid,
                 "local_id": local_id, "file": local_id,
                 "owner": obj_owner, "status": status, "created": created,
@@ -4754,7 +5133,9 @@ async def _forward_build_data_list_response(request, path, cl, owner, is_admin):
                 "grp": None, "voice": None,
                 "unavailable": sid in unavailable_sids,
             }
-        rows_out = list(merged.values())
+            rows_unique.append(ghost)
+            by_sid_local[(sid, local_id)] = ghost
+        rows_out = rows_unique
         if grp_filter:
             rows_out = [r for r in rows_out if r.get("grp") == grp_filter]
         if model_filter:
@@ -4797,7 +5178,25 @@ async def _forward_build_data_batch_response(request, path, cl, spool,
         return _forward_json_response_private({"ok": True, "deleted": 0})
     groups = {}
     unknown = []
+    legacy_tts = []
     for raw_id in ids:
+        if domain == "TTS" and not raw_id.startswith("obj_"):
+            try:
+                obj = _forward_data_object_lookup(
+                    raw_id, domain=domain, kinds=kinds, owner=owner,
+                    is_admin=is_admin)
+            except _ForwardRouteError:
+                raise
+            if obj is None:
+                legacy_tts.append(raw_id)
+                continue
+            sid = str(obj.get("server_id") or "")
+            local_id = _forward_data_node_id(obj, path)
+            if not sid:
+                raise _ForwardRouteError(404, "对象归属无效",
+                                         reason="data_origin")
+            groups.setdefault(sid, []).append(local_id)
+            continue
         try:
             sid, local_id, obj = _forward_data_origin_for_ident(
                 raw_id, domain=domain, kinds=kinds, owner=owner,
@@ -4810,38 +5209,118 @@ async def _forward_build_data_batch_response(request, path, cl, spool,
         if obj is not None:
             local_id = _forward_data_node_id(obj, path)
         groups.setdefault(sid, []).append(local_id)
+    if legacy_tts:
+        live_nodes = _forward_live_domain_servers(
+            "TTS", require_capability=True)
+        if not live_nodes:
+            raise _ForwardRouteError(503, "域 TTS 无可用节点",
+                                     reason="no_candidate")
+        for sid, _srv in live_nodes:
+            grp_list = groups.setdefault(sid, [])
+            for lid in legacy_tts:
+                if lid not in grp_list:
+                    grp_list.append(lid)
     if unknown:
         raise _ForwardRouteError(
             503, "部分待删除对象归属未知，拒绝跨节点猜测",
             reason="data_origin_unknown")
     if cl.get("download"):
-        if len(groups) != 1:
+        if len(groups) == 1:
+            sid, local_ids = next(iter(groups.items()))
+            new_payload = dict(payload)
+            new_payload["ids"] = local_ids
+            body = json.dumps(new_payload, ensure_ascii=False).encode("utf-8")
+            base, tok = _forward_target_base(sid, 5569)
+            return {
+                "mode": "forward_direct_override",
+                "url_prefix": base, "token": tok, "server_id": sid,
+                "url_path": _forward_raw_path(request, path),
+                "query": _forward_raw_query(request),
+                "body_override": body, "placement": None,
+            }
+        if domain != "TTS":
             raise _ForwardRouteError(
                 503, "多节点批量下载暂不支持中心聚合",
                 reason="multi_node_batch_download_unsupported")
-        sid, local_ids = next(iter(groups.items()))
-        new_payload = dict(payload)
-        new_payload["ids"] = local_ids
-        body = json.dumps(new_payload, ensure_ascii=False).encode("utf-8")
-        return {
-            "mode": "forward_direct_override",
-            "url_prefix": _forward_target_base(sid, 5569)[0],
-            "token": _forward_target_base(sid, 5569)[1],
-            "server_id": sid, "url_path": _forward_raw_path(request, path),
-            "query": _forward_raw_query(request),
-            "body_override": body, "placement": None,
-        }
+        async def _fetch_zip(sid, local_ids):
+            new_payload = dict(payload)
+            new_payload["ids"] = local_ids
+            body = json.dumps(new_payload, ensure_ascii=False).encode("utf-8")
+            try:
+                return sid, await run_in_threadpool(
+                    _forward_direct_http_sync, request, sid, "POST", path,
+                    _forward_raw_query(request), body, 8.0)
+            except Exception as exc:
+                return sid, (502, [], str(exc).encode("utf-8", "ignore"))
+        zip_results = await asyncio.gather(
+            *(_fetch_zip(sid, lids) for sid, lids in groups.items()))
+        combined = io.BytesIO()
+        seen_names = {}
+        entry_count = 0
+        last_status, last_body = 502, b"{}"
+        unavailable = []
+        with zipfile.ZipFile(combined, "w", zipfile.ZIP_DEFLATED) as zout:
+            for sid, (status, _hdrs, body) in zip_results:
+                last_status, last_body = status, body
+                if status != 200 or not body:
+                    if status not in (403, 404):
+                        unavailable.append({"server_id": sid,
+                                            "status": status})
+                    continue
+                try:
+                    with zipfile.ZipFile(io.BytesIO(body)) as zin:
+                        for info in zin.infolist():
+                            if info.is_dir():
+                                continue
+                            data = zin.read(info)
+                            digest = hashlib.sha256(data).hexdigest()
+                            base_name = info.filename
+                            name = base_name
+                            if name in seen_names:
+                                if seen_names[name] == digest:
+                                    # 共享 DB 两节点返回同一文件：去重
+                                    continue
+                                name = f"{sid}/{base_name}"
+                                idx = 1
+                                while name in seen_names:
+                                    name = f"{sid}/{idx}_{base_name}"
+                                    idx += 1
+                            seen_names[name] = digest
+                            zout.writestr(name, data)
+                            entry_count += 1
+                except Exception:
+                    unavailable.append({"server_id": sid,
+                                        "error": "invalid_zip"})
+        if entry_count == 0:
+            try:
+                d = json.loads(last_body.decode("utf-8") or "{}")
+            except Exception:
+                d = {"error": "没有可下载的音频"}
+            return _forward_json_response_private(
+                d, 404 if all(st in (403, 404) for _s, (st, _h, _b)
+                              in zip_results) else last_status)
+        resp = Response(content=combined.getvalue(),
+                        media_type="application/zip")
+        fn = f"tts-audio-{time.strftime('%Y%m%d-%H%M%S')}.zip"
+        resp.headers["Content-Disposition"] = (
+            f'attachment; filename="{fn}"')
+        resp.headers["Cache-Control"] = "private, no-store"
+        return resp
     total_deleted = 0
     ok_nodes = 0
     last_status = 502
     last_body = b"{}"
+    unavailable = []
     for sid, local_ids in groups.items():
         new_payload = dict(payload)
         new_payload["ids"] = local_ids
         body = json.dumps(new_payload, ensure_ascii=False).encode("utf-8")
-        status, _hdrs, resp_body = await run_in_threadpool(
-            _forward_direct_http_sync, request, sid, "POST", path,
-            _forward_raw_query(request), body, 5.0)
+        try:
+            status, _hdrs, resp_body = await run_in_threadpool(
+                _forward_direct_http_sync, request, sid, "POST", path,
+                _forward_raw_query(request), body, 5.0)
+        except Exception as exc:
+            status, resp_body = 502, str(exc).encode("utf-8", "ignore")
         last_status, last_body = status, resp_body
         if status == 200:
             ok_nodes += 1
@@ -4850,6 +5329,8 @@ async def _forward_build_data_batch_response(request, path, cl, spool,
                 total_deleted += int(d.get("deleted") or 0)
             except Exception:
                 pass
+        elif status not in (403, 404):
+            unavailable.append({"server_id": sid, "status": status})
     if ok_nodes == 0:
         try:
             return _forward_json_response_private(
@@ -4858,7 +5339,8 @@ async def _forward_build_data_batch_response(request, path, cl, spool,
             return _forward_json_response_private(
                 {"error": "原节点删除失败"}, 502)
     return _forward_json_response_private(
-        {"ok": True, "deleted": total_deleted})
+        {"ok": True, "deleted": total_deleted,
+         "unavailable": unavailable})
 
 
 async def _forward_build_data_clear_response(request, path, cl, spool,
@@ -5075,9 +5557,9 @@ async def _forward_build_plan(request, path, method, spool, state, *,
         model, _ = _forward_domain_request_meta(
             dom, path, method_u, request, body_scan)
         fields = _forward_combine_locator_fields(request, body_scan)
-        input_servers = _forward_resolve_input_servers(
+        input_servers = await _forward_resolve_input_servers(
             fields, owner=owner, is_admin=is_admin, request=request,
-            domain=dom)
+            domain=dom, state=state)
         placement = await _forward_place_for_route(
             dom, model, owner, input_servers, request_id, attempt_id,
             exclude)
@@ -5139,9 +5621,9 @@ async def _forward_ocr_prepare_request(request, route, path, spool, *,
             body_scan = await _forward_body_fields_async(
                 request, spool, state)
             fields = _forward_combine_locator_fields(request, body_scan)
-            input_servers = _forward_resolve_input_servers(
+            input_servers = await _forward_resolve_input_servers(
                 fields, owner=owner, is_admin=is_admin, request=request,
-                domain=domain)
+                domain=domain, state=state)
         return {"upstream_raw_path": upstream_raw, "query_override": None,
                 "input_servers": input_servers}
     return _forward_ocr_prepare_object(
@@ -6347,6 +6829,7 @@ async def _center_forward_authorized(request: Request, call_next, path: str,
     used_attempts = set()
     exclude = []
     placement_manager = None
+    last_not_admitted = None
 
     for _attempt_no in range(8):
         placement_guard = None
@@ -6378,6 +6861,15 @@ async def _center_forward_authorized(request: Request, call_next, path: str,
             except _ForwardRouteError as exc:
                 if placement_guard is not None:
                     placement_guard.abort_if_not_started()
+                if (last_not_admitted is not None
+                        and exc.status_code == 503
+                        and exc.reason == "no_candidate"):
+                    # I-R2-1：全部候选被排除时保留并返回节点原始响应/详情，
+                    # 不把确定性 4xx 改写成 503 no_candidate。
+                    _ls, _lb, _lh, _lc = last_not_admitted
+                    lease.worker_done()
+                    return Response(content=_lb, status_code=_ls,
+                                    headers=_lh, media_type=_lc)
                 return _forward_route_error_response(exc)
             except asyncio.CancelledError:
                 raise
@@ -6554,8 +7046,15 @@ async def _center_forward_authorized(request: Request, call_next, path: str,
                              and rr.get("accepted") is True
                              and rr.get("retryable") is True)
                 _forward_close_and_release(resp, None)
-                if retryable:
+                retry_hdr = ""
+                for _hk, _hv in (hdrs or ()):
+                    if str(_hk).lower() == "x-aster-not-admitted-retryable":
+                        retry_hdr = str(_hv).strip()
+                        break
+                if retryable and retry_hdr != "0":
                     lease.retry_reset()
+                    last_not_admitted = (status, bytes(body), dict(out_headers),
+                                         ctype)
                     exclude.append((placement.get("server_id"),
                                     placement.get("group_id")))
                     continue
@@ -6986,7 +7485,8 @@ def _ensure_schema():
                 pass
             # 语音记录：所属模型 / 生成批次（同批多音色为一组）/ 音色标签
             for _col, _typ in (("model", "TEXT"), ("grp", "TEXT"),
-                               ("voice", "TEXT"), ("owner", "TEXT")):
+                               ("voice", "TEXT"), ("owner", "TEXT"),
+                               ("server_id", "TEXT")):
                 try:
                     conn.execute(f"ALTER TABLE tts_audio ADD COLUMN {_col} {_typ}")
                     conn.commit()
@@ -8235,17 +8735,28 @@ def _tts_save_result(variant, text, language, speaker, instruct, data, elapsed,
     jid = uuid.uuid4().hex
     conn = db()
     try:
+        server_id = _node_local_server_id() if APP_ROLE == "node" else ""
         conn.execute(
             "INSERT INTO tts_audio(id,created,variant,text,language,speaker,instruct,"
-            "file,duration,elapsed,size,status,model,grp,voice,owner) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "file,duration,elapsed,size,status,model,grp,voice,owner,server_id) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (jid, time.time(), variant, text, language or "", speaker or "",
              instruct or "", name, _wav_duration_bytes(data),
              round(elapsed, 1), len(data), "ok", model or "qwen3-tts",
-             grp or None, voice or "", owner or None))
+             grp or None, voice or "", owner or None, server_id or None))
         conn.commit()
     finally:
         conn.close()
+    if placement_ctx is not None:
+        try:
+            _node_objects_register(placement_ctx, [
+                {"kind": "audio", "local_id": name,
+                 "local_path": f"/api/tts/audio/{name}", "status": "done"},
+                {"kind": "history", "local_id": jid,
+                 "local_path": f"/api/tts/history/{jid}", "status": "done"},
+            ])
+        except Exception:
+            logger.warning("TTS 音频结果对象注册失败", exc_info=True)
     return jid, name
 
 
@@ -11516,6 +12027,31 @@ def _internal_node_auth(request):
     _require_admin(request)
 
 
+@app.get("/api/internal/tts/voice-probe")
+def api_internal_tts_voice_probe(request: Request, voice_id: str = ""):
+    """节点受信只读探测：该 voice_id 是否存在于本机音色库/网关 LoRA（N6）。"""
+    _internal_node_auth(request)
+    vid = str(voice_id or "").strip()
+    if (not vid or len(vid) > 128
+            or any(ord(c) < 32 or ord(c) == 127 for c in vid)
+            or any(ch in vid for ch in ("/", "\\", "?", "#"))):
+        return {"exists": False, "voice_id": vid}
+    exists = bool(_load_voice(vid))
+    if not exists:
+        try:
+            gw = os.environ.get("TTS_GATEWAY_URL", "http://127.0.0.1:5576")
+            key = os.environ.get("TTS_GATEWAY_KEY", "")
+            rq = urllib.request.Request(
+                gw + "/api/lora?model=voxcpm2",
+                headers={"X-Api-Key": key})
+            with urllib.request.urlopen(rq, timeout=2) as r:
+                data = json.loads(r.read().decode("utf-8") or "{}")
+            exists = _forward_json_contains_id(data, vid)
+        except Exception:
+            pass
+    return {"exists": bool(exists), "voice_id": vid}
+
+
 @app.get("/api/internal/video/library")
 def api_internal_video_library(request: Request):
     _internal_node_auth(request)
@@ -14389,9 +14925,30 @@ def _placement_lease_tx(fn):
 
 
 _PLACEMENT_LEASE_CLEANUP_LOCK = threading.Lock()
-_PLACEMENT_LEASE_CLEANUP_STATE = {"fail_until": 0.0, "pending": set()}
+_PLACEMENT_LEASE_CLEANUP_STATE = {"fail_until": 0.0, "pending": set(),
+                                  "db_key": None}
 _PLACEMENT_LEASE_CLEANUP_RETRY_S = 60.0
 _PLACEMENT_LEASE_CLEANUP_PENDING_MAX = 1024
+
+
+def _placement_cleanup_db_key():
+    """清理限流/待重试状态按当前 DB 位置隔离，避免测试/重配切换后跨库污染。"""
+    if _pg_enabled():
+        return ("pg", os.environ.get("IMAGEHUB_PG_HOST", ""),
+                os.environ.get("IMAGEHUB_PG_DB", ""),
+                os.environ.get("IMAGEHUB_PG_SCHEMA", ""),
+                os.environ.get("IMAGEHUB_PG_DSN", ""))
+    return ("sqlite", os.path.realpath(str(DB_PATH)))
+
+
+def _placement_cleanup_state_for_current_db_locked():
+    state = _PLACEMENT_LEASE_CLEANUP_STATE
+    key = _placement_cleanup_db_key()
+    if state.get("db_key") != key:
+        state["db_key"] = key
+        state["fail_until"] = 0.0
+        state["pending"] = set()
+    return state
 
 
 def _placement_lease_cleanup(lease_id, now=None):
@@ -14404,7 +14961,7 @@ def _placement_lease_cleanup(lease_id, now=None):
             return
     now = time.time() if now is None else float(now)
     with _PLACEMENT_LEASE_CLEANUP_LOCK:
-        state = _PLACEMENT_LEASE_CLEANUP_STATE
+        state = _placement_cleanup_state_for_current_db_locked()
         if now < float(state.get("fail_until") or 0.0):
             pending = state.setdefault("pending", set())
             if len(pending) < _PLACEMENT_LEASE_CLEANUP_PENDING_MAX:
@@ -14421,7 +14978,7 @@ def _placement_lease_cleanup(lease_id, now=None):
             conn.close()
     except Exception:
         with _PLACEMENT_LEASE_CLEANUP_LOCK:
-            state = _PLACEMENT_LEASE_CLEANUP_STATE
+            state = _placement_cleanup_state_for_current_db_locked()
             state["fail_until"] = now + _PLACEMENT_LEASE_CLEANUP_RETRY_S
             pending = state.setdefault("pending", set())
             if len(pending) < _PLACEMENT_LEASE_CLEANUP_PENDING_MAX:
@@ -14431,14 +14988,15 @@ def _placement_lease_cleanup(lease_id, now=None):
     with _cluster_cv:
         _cluster_lease_shapes.pop(lid, None)
     with _PLACEMENT_LEASE_CLEANUP_LOCK:
-        _PLACEMENT_LEASE_CLEANUP_STATE.setdefault("pending", set()).discard(lid)
+        state = _placement_cleanup_state_for_current_db_locked()
+        state.setdefault("pending", set()).discard(lid)
 
 
 def _placement_lease_cleanup_flush_pending(now=None):
     """sweep 重试释放时失败的 shape 清理（冷却期满后批量补齐）。"""
     now = time.time() if now is None else float(now)
     with _PLACEMENT_LEASE_CLEANUP_LOCK:
-        state = _PLACEMENT_LEASE_CLEANUP_STATE
+        state = _placement_cleanup_state_for_current_db_locked()
         pending = state.get("pending") or set()
         if not pending or now < float(state.get("fail_until") or 0.0):
             return 0
@@ -14740,6 +15298,13 @@ def _cluster_placement_reset_state():
             _cluster_lease_shapes.clear()
         _CLUSTER_PLACEMENT_ATTEMPTS_SCHEMA_KEY = None
         _cluster_placement_attempts_next_cleanup = 0.0
+    try:
+        with _PLACEMENT_LEASE_CLEANUP_LOCK:
+            _PLACEMENT_LEASE_CLEANUP_STATE["fail_until"] = 0.0
+            _PLACEMENT_LEASE_CLEANUP_STATE["pending"] = set()
+            _PLACEMENT_LEASE_CLEANUP_STATE["db_key"] = None
+    except Exception:
+        pass
     if old is not None:
         shutdown = getattr(old, "shutdown", None)
         if callable(shutdown):
@@ -19538,13 +20103,17 @@ _TTS_LEASE_THREAD = {"t": None, "release": None}
 _TTS_RELEASE_LOCK = threading.Lock()
 
 
+_NOT_ADMITTED_RETRY_HEADER = "X-Aster-Not-Admitted-Retryable"
+
+
 class _TTSNotAdmitted(Exception):
     """节点在未接单且未执行时返回外部契约的 not_admitted 拒绝信号。"""
 
-    def __init__(self, status_code, placement_id, reason=""):
+    def __init__(self, status_code, placement_id, reason="", retryable=True):
         self.status_code = int(status_code)
         self.placement_id = str(placement_id or "")
         self.reason = str(reason or "")
+        self.retryable = bool(retryable)
         super().__init__(self.reason or "not_admitted")
 
 
@@ -19558,6 +20127,8 @@ async def _tts_not_admitted_handler(request, exc):
     resp = JSONResponse(_tts_not_admitted_body(exc),
                         status_code=exc.status_code)
     resp.headers["Cache-Control"] = "no-store"
+    resp.headers[_NOT_ADMITTED_RETRY_HEADER] = (
+        "1" if getattr(exc, "retryable", True) else "0")
     return resp
 
 
@@ -19566,10 +20137,11 @@ async def _tts_request_validation_handler(request, exc):
     pid = _tts_header_str(request, _TTS_PLACE_HEADER)
     if pid:
         resp = JSONResponse(
-            _tts_not_admitted_body(_TTSNotAdmitted(400, pid[:256],
-                                                   "输入格式校验失败")),
+            _tts_not_admitted_body(_TTSNotAdmitted(
+                400, pid[:256], "输入格式校验失败", retryable=False)),
             status_code=400)
         resp.headers["Cache-Control"] = "no-store"
+        resp.headers[_NOT_ADMITTED_RETRY_HEADER] = "0"
         return resp
     return await request_validation_exception_handler(request, exc)
 
@@ -20195,6 +20767,20 @@ def _node_obs_tts_models(gateway_snap=None):
         eff_rows = placement.effective_models(cfg, "TTS")
     except Exception:
         eff_rows = []
+    async_group_hold = {}
+    with _tts_synth_jobs_lock:
+        for _job in _tts_synth_jobs.values():
+            if not isinstance(_job, dict):
+                continue
+            if _job.get("status") not in ("queued", "running"):
+                continue
+            _ge = _job.get("group_entry")
+            if isinstance(_ge, dict):
+                _gm = _ge.get("model")
+                _gg = _ge.get("group_id")
+                if isinstance(_gm, str) and _gm and isinstance(_gg, str) and _gg:
+                    async_group_hold[(_gm, _gg)] = (
+                        async_group_hold.get((_gm, _gg), 0) + 1)
     group_entries = []
     with _TTS_LEASE_CV:
         for cur in _TTS_GROUPS.values():
@@ -20249,6 +20835,7 @@ def _node_obs_tts_models(gateway_snap=None):
             matching = [e for e in group_entries
                         if e["model"] == model and e["group_id"] == gid]
             active = sum(max(0, e["active"]) for e in matching)
+            active = max(active, int(async_group_hold.get((model, gid), 0)))
             pending = sum(max(0, e["pending"]) for e in matching)
             oldest = max([e["oldest"] for e in matching] or [0.0])
             stopping = bool(matching) and all(e["stopping"]
@@ -20358,7 +20945,8 @@ def _node_obs_tts_models(gateway_snap=None):
                     except Exception:
                         continue
                     worker_count = w_cnt
-                    active = n_active
+                    active = max(int(n_active),
+                                 int(async_group_hold.get((model, gid), 0)))
                     pending = n_queue
                     oldest_wait_s = round(float(n_old), 3)
                     loaded = n_loaded
@@ -22780,7 +23368,8 @@ def _tts_pre_adopt_errors(request):
                 detail = json.dumps(detail, ensure_ascii=False)
             except Exception:
                 detail = str(detail)
-        raise _TTSNotAdmitted(400, pid[:256], detail[:200]) from exc
+        raise _TTSNotAdmitted(400, pid[:256], detail[:200],
+                              retryable=False) from exc
 
 
 def _tts_reject_unhandled_placement(request, reason="该 TTS 入口尚未支持 placement"):
@@ -24063,7 +24652,8 @@ def _img_placement_guard(request, domain):
                 detail = json.dumps(detail, ensure_ascii=False)
             except Exception:
                 detail = str(detail)
-        raise PlacementNotAdmitted(400, pid[:256], detail[:200]) from exc
+        raise PlacementNotAdmitted(400, pid[:256], detail[:200],
+                                   retryable=False) from exc
     finally:
         ctx = _img_placement_current()
         _IMG_PLACEMENT_TLS.adopted = False
@@ -25293,7 +25883,8 @@ def _asr_pre_adopt_errors(request):
                 detail = json.dumps(detail, ensure_ascii=False)
             except Exception:
                 detail = str(detail)
-        raise _TTSNotAdmitted(400, pid[:256], detail[:200]) from exc
+        raise _TTSNotAdmitted(400, pid[:256], detail[:200],
+                              retryable=False) from exc
 
 
 def _asr_reject_unhandled_placement(request,
@@ -26241,6 +26832,20 @@ def api_tts_clone_voice(request: Request,
             _tts_lease_put(group_ctx["token"])
 
 
+def _tts_voice_meta_visible(meta, owner_id, admin):
+    """音色元数据可见性（N2/I-R2-4）：管理员全部；普通用户仅自己或公开；
+    旧 owner NULL/空仅管理员可见。"""
+    if admin:
+        return True
+    meta = meta if isinstance(meta, dict) else {}
+    if meta.get("public") is True or meta.get("visibility") == "public":
+        return True
+    vowner = str(meta.get("owner") or "")
+    if not vowner:
+        return False
+    return bool(owner_id) and vowner == owner_id
+
+
 @app.get("/api/tts/clone_voices")
 def api_tts_clone_voices(request: Request, apikey: Optional[str] = None):
     if not _tts_authed(apikey, request):
@@ -26249,8 +26854,7 @@ def api_tts_clone_voices(request: Request, apikey: Optional[str] = None):
     # 只返回展示所需字段；ref_text / description / 路径 / owner 不回传给调用方
     voices = []
     for v in _list_voices():
-        vowner = str(v.get("owner") or "")
-        if APP_ROLE == "node" and not admin and vowner and vowner != owner_id:
+        if not _tts_voice_meta_visible(v, owner_id, admin):
             continue
         voices.append({k: v.get(k) for k in
                        ("id", "name", "duration", "created",
@@ -26260,12 +26864,7 @@ def api_tts_clone_voices(request: Request, apikey: Optional[str] = None):
 
 def _tts_voice_visible(voice_meta, request, apikey):
     owner_id, admin = _req_api_identity(request, apikey)
-    if admin:
-        return True
-    vowner = str((voice_meta or {}).get("owner") or "")
-    if APP_ROLE != "node" and not vowner:
-        return True
-    return bool(vowner) and vowner == owner_id
+    return _tts_voice_meta_visible(voice_meta, owner_id, admin)
 
 
 @app.get("/api/tts/clone_voices/{voice_id}/audio")
@@ -27069,6 +27668,67 @@ def _voice_label_of(v):
             else "克隆音色 · ") + (v.get("name") or v.get("id") or "")
 
 
+def _tts_gateway_group_scope(model, fallback_group=None):
+    """返回目标网关模型对应的组形状上下文（N1）。
+    - 已 adopt 的组模型一致时直接复用；
+    - 否则取本地同模型 active 组或按本地配置构造只读组形状（带 model 头），
+      绝不把 qwen3-tts 组头发给其它模型；无配置返回 None。"""
+    model = str(model or "").strip()
+    if not model:
+        return None
+    if isinstance(fallback_group, dict) and fallback_group.get("model") == model:
+        return fallback_group
+    with _TTS_LEASE_CV:
+        for ent in _TTS_GROUPS.values():
+            if (isinstance(ent, dict) and ent.get("model") == model
+                    and ent.get("accepting", True) and not ent.get("stopping")):
+                return ent
+    try:
+        cfg = _cluster_local_server_cfg()
+        dom_cfg = ((cfg.get("domains") or {}).get("TTS")
+                   if isinstance(cfg, dict) else None)
+        if not isinstance(dom_cfg, dict) or dom_cfg.get("enabled") is not True:
+            return None
+        eff = {row["model"]: row
+               for row in placement.effective_models(cfg, "TTS")}
+        row = eff.get(model)
+        if not isinstance(row, dict) or row.get("enabled") is not True:
+            return None
+        groups = placement.group_candidates(cfg, "TTS", model, None)
+    except Exception:
+        return None
+    for g in groups or []:
+        if not isinstance(g, dict):
+            continue
+        try:
+            gpus = [int(x) for x in (g.get("gpus") or [])]
+            workers = int(g.get("workers") or 0)
+            mem = int(g.get("mem") or 0)
+        except (TypeError, ValueError):
+            continue
+        gid = g.get("group_id") or placement.make_group_id(
+            "TTS", model, gpus)
+        if not isinstance(gid, str) or not gid or not gpus or workers <= 0:
+            continue
+        return {
+            "id": "scope:" + gid, "group_id": gid, "model": model,
+            "gpus": gpus, "workers": workers, "mem_budget_mb": mem,
+            "worker_specs": [],
+        }
+    return None
+
+
+def _tts_item_group(model, group):
+    """按 item 目标模型解析网关/本地组上下文（N1）。"""
+    model = str(model or "").strip()
+    if model == "qwen3-tts":
+        if group is not None and group.get("model") != "qwen3-tts":
+            raise HTTPException(
+                503, "qwen3-tts 项目缺少 qwen3-tts placement 组上下文")
+        return group
+    return _tts_gateway_group_scope(model, fallback_group=group)
+
+
 def _tts_group_forward_headers(entry):
     return {
         "X-Aster-Group-Id": str(entry.get("group_id") or ""),
@@ -27202,9 +27862,10 @@ def _tts_design_item(model, text, language, description, group=None):
         return body, "design", "", label
     data = json.dumps({"model": model, "text": text, "language": language,
                        "instruct": description}).encode()
-    if group is not None:
+    g = _tts_item_group(model, group)
+    if g is not None:
         code, resp = _gw_post("/api/speak", data, "application/json",
-                              timeout=1800, group=group)
+                              timeout=1800, group=g)
     else:
         code, resp = _gw_post("/api/speak", data, "application/json",
                               timeout=1800)
@@ -27238,16 +27899,17 @@ def _tts_clone_item(model, text, language, ref_bytes, ref_text, x_vector_only,
         return resp, "clone", "", label
     import hashlib as _hl
     key = "upload:" + _hl.sha256(ref_bytes).hexdigest()[:16]
-    if group is not None:
+    g = _tts_item_group(model, group)
+    if g is not None:
         gid = _gw_register_wav_group(model, key, label, ref_bytes, ref_text or "",
-                                     group)
+                                     g)
     else:
         gid = _gw_register_wav(model, key, label, ref_bytes, ref_text or "")
     data = json.dumps({"model": model, "text": text, "language": language,
                        "voice_id": gid}).encode()
-    if group is not None:
+    if g is not None:
         code, resp = _gw_post("/api/speak", data, "application/json",
-                              timeout=1800, group=group)
+                              timeout=1800, group=g)
     else:
         code, resp = _gw_post("/api/speak", data, "application/json",
                               timeout=1800)
@@ -27274,6 +27936,8 @@ def _tts_job_item(kind, job, it):
 
 def _tts_synth_item(it, text, language, group=None):
     """按一条 {model,kind,voice_id,speaker} 合成，返回 (wav, variant, speaker, label)。"""
+    if it.model == "qwen3-tts":
+        group = _tts_item_group(it.model, group)
     ports = _tts_group_ports(group)
     if it.model == "qwen3-tts":
         if it.kind == "preset":
@@ -27325,15 +27989,16 @@ def _tts_synth_item(it, text, language, group=None):
             raise HTTPException(400, f"音色不存在: {it.voice_id}")
         with open(voice["ref_audio"], "rb") as f:
             ref = f.read()
-        if group is not None:
-            gid = _gw_register_voice_group(it.model, voice, ref, group)
+        g = _tts_item_group(it.model, group)
+        if g is not None:
+            gid = _gw_register_voice_group(it.model, voice, ref, g)
         else:
             gid = _gw_register_voice(it.model, voice, ref)
         payload = json.dumps({"model": it.model, "text": text,
                               "language": language, "voice_id": gid}).encode()
-        if group is not None:
+        if g is not None:
             code, resp = _gw_post("/api/speak", payload, "application/json",
-                                  timeout=1800, group=group)
+                                  timeout=1800, group=g)
         else:
             code, resp = _gw_post("/api/speak", payload, "application/json",
                                   timeout=1800)
@@ -27377,12 +28042,17 @@ def api_tts_voice_library(request: Request, apikey: Optional[str] = None):
         voices.append({"key": "preset:" + name, "kind": "preset", "name": name,
                        "label": "自定义音色 · " + name,
                        "models": preset_models})
+    owner_id, admin = _req_api_identity(request, apikey)
     for v in _list_voices():
+        if not _tts_voice_meta_visible(v, owner_id, admin):
+            continue
         kind = "design" if (v.get("description") or "").strip() else "clone"
-        voices.append({"key": "voice:" + v["id"], "kind": kind, "name": v.get("name") or v["id"],
+        voices.append({"key": "voice:" + v["id"], "kind": kind,
+                       "name": v.get("name") or v["id"],
                        "voice_id": v["id"], "label": _voice_label_of(v),
                        "models": clone_models,
-                       "duration": v.get("duration"), "created": v.get("created")})
+                       "duration": v.get("duration"),
+                       "created": v.get("created")})
     models_out = []
     for m in enabled:
         c = caps[m]
@@ -27418,7 +28088,7 @@ def api_tts_synth_group(req: TTSSynthReq, request: Request):
         for it in items:
             if not _tts_model_enabled(it.model):
                 raise HTTPException(400, f"模型 {it.model} 未启用")
-    group_ctx = _tts_request_group_context(request, "qwen3-tts")
+    group_ctx = _tts_request_group_context(request, None)
     entry = group_ctx["entry"] if group_ctx is not None else None
     owner_id, _adm = _req_api_identity(request, req.apikey)
     try:
@@ -27455,6 +28125,7 @@ def api_tts_synth_group(req: TTSSynthReq, request: Request):
 
 
 _tts_synth_jobs = {}
+_tts_job_group_tokens = {}   # job_id -> group token（独立于 job map，prune 后仍可释放）
 _tts_synth_jobs_lock = threading.Lock()
 _tts_synth_run_lock = threading.Lock()   # 同一时间只跑一批，避免并发抢显存
 
@@ -27481,25 +28152,35 @@ def _tts_caller(request, apikey=None):
     """返回**已校验**的调用者身份（u:<用户> 或 k:<Key 哈希>），无效返回 None。
 
     只信任真正通过校验的凭据：显式传了 apikey 就必须有效（不能退回用 Bearer/
-    会话冒充）；没传才看网页会话，再看 Bearer。避免用没校验过的字符串当归属
+    会话冒充）；没传才看网页会话/中心转发签名身份（_request_user 优先读
+    scope["forwarded_user"]，N3），再看 Bearer。避免用没校验过的字符串当归属
     绕过按用户限流或任务归属。
     """
-    key = (apikey or "").strip()
+    key = apikey.strip() if isinstance(apikey, str) else ""
     if key:
         ok, info = _key_valid(key)
         if not ok or not info or info.get("name") == "anonymous":
             return None
         return "k:" + _hash_key(key)[:16]
-    sess = getattr(request, "session", None) or {}
-    user = sess.get("user") or {}
-    if user:
-        return "u:" + str(user.get("username") or user.get("id") or "?")
-    auth = request.headers.get("authorization", "")
-    if auth.lower().startswith("bearer "):
-        raw = auth[7:].strip()
-        ok, info = _key_valid(raw)
-        if ok and info and info.get("name") != "anonymous":
-            return "k:" + _hash_key(raw)[:16]
+    # 兼容本机网关/浏览器的 session 与中心转发的签名身份（Cookie 已被剥离）；
+    # _request_user 优先 scope["forwarded_user"]，与 _gw_caller 口径一致。
+    user = {}
+    if request is not None:
+        try:
+            user = _request_user(request)
+        except Exception:
+            user = {}
+    if isinstance(user, dict) and user:
+        uid = str(user.get("username") or user.get("id") or "?")
+        if uid and uid != "anonymous":
+            return "u:" + uid
+    if request is not None:
+        auth = _req_header_str(request, "authorization")
+        if auth.lower().startswith("bearer "):
+            raw = auth[7:].strip()
+            ok, info = _key_valid(raw)
+            if ok and info and info.get("name") != "anonymous":
+                return "k:" + _hash_key(raw)[:16]
     return None
 
 
@@ -27510,10 +28191,18 @@ def _tts_synth_worker(job_id):
             if job:
                 job["status"] = "running"
         if not job:
+            # job 可能已被 prune：仍必须释放独立登记中的组引用（I-R2-5）
+            with _tts_synth_jobs_lock:
+                gtok = _tts_job_group_tokens.pop(job_id, "")
+            if gtok:
+                try:
+                    _tts_lease_put(gtok)
+                except Exception:
+                    logger.warning("TTS 异步任务组引用释放失败", exc_info=True)
             return
-        kind = job.get("kind", "compare")
-        text, language = job["text"], job["language"]
         try:
+            kind = job.get("kind", "compare")
+            text, language = job["text"], job["language"]
             for it in job["items"]:
                 with _tts_synth_jobs_lock:
                     it["status"] = "running"
@@ -27524,7 +28213,8 @@ def _tts_synth_worker(job_id):
                     jid, name = _tts_save_result(
                         variant, text, language, speaker, "", wav, elapsed,
                         model=it["model"], grp=job["grp"], voice=label,
-                        owner=job.get("record_owner"))
+                        owner=job.get("record_owner"),
+                        placement_ctx=job.get("group_ctx"))
                     with _tts_synth_jobs_lock:
                         it.update({"status": "ok", "id": jid, "file": name,
                                    "voice": label,
@@ -27544,9 +28234,12 @@ def _tts_synth_worker(job_id):
             with _tts_synth_jobs_lock:
                 job["status"] = "done"
             # R1：异步任务持有 placement 组引用到任务结束才释放
-            gtok = job.pop("group_token", "")
+            gtok = job.pop("group_token", "") or ""
             job.pop("group_entry", None)
             job.pop("group_ctx", None)
+            with _tts_synth_jobs_lock:
+                reg = _tts_job_group_tokens.pop(job_id, "")
+            gtok = gtok or reg
             if gtok:
                 try:
                     _tts_lease_put(gtok)
@@ -27567,7 +28260,16 @@ def _tts_job_submit(job, owner):
             raise HTTPException(429, "语音合成任务已满，请稍后再试")
         job.setdefault("created_mono", time.monotonic())
         _tts_synth_jobs[job["id"]] = job
-    threading.Thread(target=_tts_synth_worker, args=(job["id"],), daemon=True).start()
+        if job.get("group_token"):
+            _tts_job_group_tokens[job["id"]] = job["group_token"]
+    try:
+        threading.Thread(target=_tts_synth_worker,
+                         args=(job["id"],), daemon=True).start()
+    except BaseException:
+        with _tts_synth_jobs_lock:
+            _tts_synth_jobs.pop(job["id"], None)
+            _tts_job_group_tokens.pop(job["id"], None)
+        raise
     return {"job_id": job["id"], "grp": job["grp"]}
 
 
@@ -27593,8 +28295,9 @@ def api_tts_synth_job(req: TTSSynthReq, request: Request):
         owner = _tts_caller(request, req.apikey)
         if not owner:
             raise HTTPException(401, "API Key 无效（不要同时混用无效 apikey 与 Bearer）")
-    group_ctx = _tts_request_group_context(request, "qwen3-tts")
+    group_ctx = _tts_request_group_context(request, None)
     owner_id, _adm = _req_api_identity(request, req.apikey)
+    handed = False
     try:
         grp = uuid.uuid4().hex[:6]
         job_id = uuid.uuid4().hex[:12]
@@ -27619,6 +28322,10 @@ def api_tts_synth_job(req: TTSSynthReq, request: Request):
             job["group_ctx"] = group_ctx
             job["group_entry"] = group_ctx["entry"]
             job["group_token"] = group_ctx["token"]
+        res = _tts_job_submit(job, owner)
+        handed = True
+        # 仅在提交成功（已入队/线程启动）后注册 job 对象，避免失败悬空对象
+        if group_ctx is not None:
             try:
                 _node_objects_register(group_ctx, [{
                     "kind": "job", "local_id": job_id,
@@ -27626,16 +28333,10 @@ def api_tts_synth_job(req: TTSSynthReq, request: Request):
                     "status": "queued"}])
             except Exception:
                 logger.warning("TTS 任务对象注册失败", exc_info=True)
-        try:
-            res = _tts_job_submit(job, owner)
-        except BaseException:
-            if group_ctx is not None:
-                job.pop("group_token", None)
-                _tts_lease_put(group_ctx["token"])
-            raise
         return res
     finally:
-        pass
+        if group_ctx is not None and not handed:
+            _tts_lease_put(group_ctx["token"])
 
 
 class TTSDesignJobReq(BaseModel):
@@ -27673,35 +28374,39 @@ def api_tts_design_job(req: TTSDesignJobReq, request: Request):
         owner = _tts_caller(request, req.apikey)
         if not owner:
             raise HTTPException(401, "API Key 无效")
-    group_ctx = _tts_request_group_context(request, "qwen3-tts")
+    group_ctx = _tts_request_group_context(request, None)
     owner_id, _adm = _req_api_identity(request, req.apikey)
-    out = [{"model": m, "model_label": TTS_MODEL_LABELS.get(m, m),
-            "kind": "design", "voice_id": None, "speaker": None,
-            "voice": "声音设计", "status": "queued", "id": None, "file": None,
-            "duration": 0, "elapsed": 0, "size": 0, "error": None} for m in models]
-    job_id = uuid.uuid4().hex[:12]
-    job = {"id": job_id, "status": "queued", "created": time.time(),
-           "owner": owner, "kind": "design", "grp": uuid.uuid4().hex[:6],
-           "text": text, "language": req.language, "description": description,
-           "items": out, "record_owner": owner_id}
-    if group_ctx is not None:
-        job["group_ctx"] = group_ctx
-        job["group_entry"] = group_ctx["entry"]
-        job["group_token"] = group_ctx["token"]
-        try:
-            _node_objects_register(group_ctx, [{
-                "kind": "job", "local_id": job_id,
-                "local_path": f"/api/tts/synth_job/{job_id}",
-                "status": "queued"}])
-        except Exception:
-            logger.warning("TTS 任务对象注册失败", exc_info=True)
+    handed = False
     try:
-        return _tts_job_submit(job, owner)
-    except BaseException:
+        out = [{"model": m, "model_label": TTS_MODEL_LABELS.get(m, m),
+                "kind": "design", "voice_id": None, "speaker": None,
+                "voice": "声音设计", "status": "queued", "id": None,
+                "file": None, "duration": 0, "elapsed": 0, "size": 0,
+                "error": None} for m in models]
+        job_id = uuid.uuid4().hex[:12]
+        job = {"id": job_id, "status": "queued", "created": time.time(),
+               "owner": owner, "kind": "design",
+               "grp": uuid.uuid4().hex[:6], "text": text,
+               "language": req.language, "description": description,
+               "items": out, "record_owner": owner_id}
         if group_ctx is not None:
-            job.pop("group_token", None)
+            job["group_ctx"] = group_ctx
+            job["group_entry"] = group_ctx["entry"]
+            job["group_token"] = group_ctx["token"]
+        res = _tts_job_submit(job, owner)
+        handed = True
+        if group_ctx is not None:
+            try:
+                _node_objects_register(group_ctx, [{
+                    "kind": "job", "local_id": job_id,
+                    "local_path": f"/api/tts/synth_job/{job_id}",
+                    "status": "queued"}])
+            except Exception:
+                logger.warning("TTS 任务对象注册失败", exc_info=True)
+        return res
+    finally:
+        if group_ctx is not None and not handed:
             _tts_lease_put(group_ctx["token"])
-        raise
 
 
 @app.post("/api/tts/clone_job")
@@ -27763,36 +28468,40 @@ async def api_tts_clone_job(request: Request, text: str = Form(""),
         if not owner:
             raise HTTPException(401, "API Key 无效")
     group_ctx = await run_in_threadpool(
-        _tts_request_group_context, request, "qwen3-tts")
+        _tts_request_group_context, request, None)
     owner_id, _adm = _req_api_identity(request, apikey)
-    job_id = uuid.uuid4().hex[:12]
-    out = [{"model": m, "model_label": TTS_MODEL_LABELS.get(m, m),
-            "kind": "clone", "voice_id": None, "speaker": None,
-            "voice": "声音克隆", "status": "queued", "id": None, "file": None,
-            "duration": 0, "elapsed": 0, "size": 0, "error": None} for m in mlist]
-    job = {"id": job_id, "status": "queued", "created": time.time(),
-           "owner": owner, "kind": "clone", "grp": uuid.uuid4().hex[:6],
-           "text": text, "language": language, "ref_bytes": ref_bytes,
-           "ref_text": ref_text or "", "xv": xv, "items": out,
-           "record_owner": owner_id}
-    if group_ctx is not None:
-        job["group_ctx"] = group_ctx
-        job["group_entry"] = group_ctx["entry"]
-        job["group_token"] = group_ctx["token"]
-        try:
-            await run_in_threadpool(_node_objects_register, group_ctx, [{
-                "kind": "job", "local_id": job_id,
-                "local_path": f"/api/tts/synth_job/{job_id}",
-                "status": "queued"}])
-        except Exception:
-            logger.warning("TTS 任务对象注册失败", exc_info=True)
+    handed = False
     try:
-        return _tts_job_submit(job, owner)
-    except BaseException:
+        job_id = uuid.uuid4().hex[:12]
+        out = [{"model": m, "model_label": TTS_MODEL_LABELS.get(m, m),
+                "kind": "clone", "voice_id": None, "speaker": None,
+                "voice": "声音克隆", "status": "queued", "id": None,
+                "file": None, "duration": 0, "elapsed": 0, "size": 0,
+                "error": None} for m in mlist]
+        job = {"id": job_id, "status": "queued", "created": time.time(),
+               "owner": owner, "kind": "clone",
+               "grp": uuid.uuid4().hex[:6], "text": text,
+               "language": language, "ref_bytes": ref_bytes,
+               "ref_text": ref_text or "", "xv": xv, "items": out,
+               "record_owner": owner_id}
         if group_ctx is not None:
-            job.pop("group_token", None)
+            job["group_ctx"] = group_ctx
+            job["group_entry"] = group_ctx["entry"]
+            job["group_token"] = group_ctx["token"]
+        res = _tts_job_submit(job, owner)
+        handed = True
+        if group_ctx is not None:
+            try:
+                await run_in_threadpool(_node_objects_register, group_ctx, [{
+                    "kind": "job", "local_id": job_id,
+                    "local_path": f"/api/tts/synth_job/{job_id}",
+                    "status": "queued"}])
+            except Exception:
+                logger.warning("TTS 任务对象注册失败", exc_info=True)
+        return res
+    finally:
+        if group_ctx is not None and not handed:
             _tts_lease_put(group_ctx["token"])
-        raise
 
 
 @app.get("/api/tts/synth_job/{job_id}")
@@ -27831,18 +28540,23 @@ def api_tts_groups(request: Request, limit: int = 50,
     limit = max(1, min(int(limit), 200))
     conn = db(readonly=True)
     try:
+        clauses = ["grp IS NOT NULL", "grp<>''"]
+        params = []
         if APP_ROLE == "node" and not admin:
-            rows = conn.execute(
-                "SELECT grp, COUNT(*), MIN(created), GROUP_CONCAT(DISTINCT model), "
-                "GROUP_CONCAT(DISTINCT voice) FROM tts_audio WHERE grp IS NOT NULL "
-                "AND grp<>'' AND owner=? GROUP BY grp ORDER BY MIN(created) DESC "
-                "LIMIT ?", (owner_id, limit)).fetchall()
-        else:
-            rows = conn.execute(
-                "SELECT grp, COUNT(*), MIN(created), GROUP_CONCAT(DISTINCT model), "
-                "GROUP_CONCAT(DISTINCT voice) FROM tts_audio WHERE grp IS NOT NULL "
-                "AND grp<>'' GROUP BY grp ORDER BY MIN(created) DESC LIMIT ?",
-                (limit,)).fetchall()
+            clauses.append("owner=?")
+            params.append(owner_id)
+        if APP_ROLE == "node":
+            lsid = _node_local_server_id()
+            if lsid:
+                clauses.append(
+                    "(server_id=? OR server_id IS NULL OR server_id='')")
+                params.append(lsid)
+        wsql = " AND ".join(clauses)
+        rows = conn.execute(
+            "SELECT grp, COUNT(*), MIN(created), GROUP_CONCAT(DISTINCT model), "
+            "GROUP_CONCAT(DISTINCT voice) FROM tts_audio WHERE " + wsql +
+            " GROUP BY grp ORDER BY MIN(created) DESC LIMIT ?",
+            (*params, limit)).fetchall()
     finally:
         conn.close()
     return {"groups": [{"grp": r[0], "count": r[1], "created": r[2],
@@ -28274,6 +28988,11 @@ def api_tts_history(request: Request, limit: int = 10, offset: int = 0,
     if APP_ROLE == "node" and not admin:
         where.append("owner=?")
         params.append(owner_id)
+    if APP_ROLE == "node":
+        _lsid = _node_local_server_id()
+        if _lsid:
+            where.append("(server_id=? OR server_id IS NULL OR server_id='')")
+            params.append(_lsid)
     wsql = (" WHERE " + " AND ".join(where)) if where else ""
     conn = db(readonly=True)
     try:
