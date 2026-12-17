@@ -224,8 +224,22 @@ _gpu_load_guard = threading.Lock()
 
 
 def _ensure_lock(model):
+    """加载锁：legacy 按 model，placement 组按 (model, group_id) 隔离。
+
+    同模型不同 GPU 组的 worker 互不重叠，不能因为共用 model 级锁而串行；
+    同组/legacy 仍保持原串行语义。
+    """
+    scope = _GROUP_SCOPE.get()
+    key = model
+    if isinstance(scope, dict) and scope.get("model") == model:
+        try:
+            gid = str(scope.get("group_id") or "").strip()
+        except Exception:
+            gid = ""
+        if gid:
+            key = (model, gid)
     with _ensure_locks_guard:
-        return _ensure_locks.setdefault(model, threading.Lock())
+        return _ensure_locks.setdefault(key, threading.Lock())
 
 
 def _gpu_load_lock(gpu):
@@ -450,19 +464,43 @@ def _admission_scope(ticket):
 
 def _has_active_admission(model):
     ticket = _admission_ticket.get()
-    return bool(ticket is not None and ticket.target == model
+    return bool(ticket is not None
+                and _ticket_model(ticket.target) == model
                 and ticket.state == "admitted")
 
 
 @contextlib.contextmanager
 def _admit_scoped(target, weight=1):
-    """submit 后立即关联 ticket；queued 不授权，ADMITTED 动态生效。"""
+    """submit 后立即关联 ticket；queued 不授权，ADMITTED 动态生效。
+
+    placement 组作用域下使用组级 scheduler target（带组 scope 的并发上限），
+    无组 legacy 请求保持 model target 不变；组指标按归属组统计 waiting/active。
+    """
+    model = target
+    scope = _GROUP_SCOPE.get()
+    scoped = isinstance(scope, dict) and scope.get("model") == model
+    target = _group_target_for(model, scope)
     ticket = _sched.submit(target, weight)
+    waited_counted = False
+    active_counted = False
     with _admission_scope(ticket):
         try:
-            ticket.wait()
+            if scoped:
+                _group_metrics_inc(scope, "waiting", 1)
+                waited_counted = True
+            try:
+                ticket.wait()
+            finally:
+                if waited_counted:
+                    _group_metrics_inc(scope, "waiting", -1)
+                    waited_counted = False
+            if scoped:
+                _group_metrics_inc(scope, "active", 1)
+                active_counted = True
             yield ticket
         finally:
+            if active_counted:
+                _group_metrics_inc(scope, "active", -1)
             ticket.release()
 
 
@@ -1319,6 +1357,83 @@ def _scope_known_or_pool(model, scope):
     if pool:
         return pool
     return _known_group_pool(model, scope)
+
+
+# ---- 组级 scheduler target 与作用域信息（调度线程无请求 contextvar） ----
+_GROUP_TARGET_MARK = "@group:"
+_SCOPED_TARGETS = {}          # target -> {model, group_id, gpus, workers}
+_SCOPED_TARGETS_LOCK = threading.Lock()
+_SCOPED_TARGETS_MAX = 1024
+
+
+def _group_target_name(model, group_id):
+    return f"{model}{_GROUP_TARGET_MARK}{group_id}"
+
+
+def _parse_group_target(target):
+    if not isinstance(target, str) or _GROUP_TARGET_MARK not in target:
+        return None
+    model, gid = target.split(_GROUP_TARGET_MARK, 1)
+    if not model or not gid:
+        return None
+    return model, gid
+
+
+def _ticket_model(target):
+    """ticket/target 对应的模型名（组 target 还原为 model，legacy 原样返回）。"""
+    parsed = _parse_group_target(target)
+    return parsed[0] if parsed is not None else str(target)
+
+
+def _register_scoped_target(target, model, group_id, gpus, workers):
+    rec = {"model": str(model), "group_id": str(group_id),
+           "gpus": sorted(int(g) for g in (gpus or [])),
+           "workers": max(1, int(workers))}
+    with _SCOPED_TARGETS_LOCK:
+        _SCOPED_TARGETS.pop(target, None)
+        _SCOPED_TARGETS[target] = rec
+        while len(_SCOPED_TARGETS) > _SCOPED_TARGETS_MAX:
+            _SCOPED_TARGETS.pop(next(iter(_SCOPED_TARGETS)))
+    return rec
+
+
+def _scoped_target_info(target):
+    with _SCOPED_TARGETS_LOCK:
+        rec = _SCOPED_TARGETS.get(target)
+        return dict(rec) if isinstance(rec, dict) else None
+
+
+def _group_target_for(model, scope=None):
+    """返回请求应使用的 scheduler target。
+
+    legacy（无组 scope / scope model 不匹配）直接返回 model；带组 scope 时
+    返回 model@group:<gid>，并按 scope 校验后的 filtered worker 数登记并发上限。
+    """
+    cur = _GROUP_SCOPE.get()
+    if scope is None:
+        scope = cur
+    if not isinstance(scope, dict) or scope.get("model") != model:
+        return model
+    gid = str(scope.get("group_id") or "").strip()
+    if not gid:
+        return model
+    if (isinstance(cur, dict)
+            and _group_scope_shape_key(cur) == _group_scope_shape_key(scope)):
+        raw = _pool(model)
+        pool = _filter_scope_pool(model, raw, scope) if raw else []
+    else:
+        pool = _filter_scope_pool(model, _pool_base(model), scope)
+    if not pool:
+        pool = _filter_scope_pool(model, _pool_base(model), scope)
+    if not pool:
+        pool = _known_group_pool(model, scope)
+    workers = len(pool) if pool else int(scope.get("workers") or 0)
+    if workers <= 0:
+        raise HTTPException(400, "placement 组 gpus/workers 与网关配置不一致")
+    target = _group_target_name(model, gid)
+    _register_scoped_target(target, model, gid,
+                            scope.get("gpus") or [], workers)
+    return target
 
 
 _GROUP_HOLDS = {}             # (model, group_id) -> 组级释放代次状态
@@ -3709,7 +3824,10 @@ def _wait_idle_group(model, scope, timeout=HARD_WAIT_IDLE_S):
         with _pending_lock:
             pend = sum((_pending.get(model) or {}).get(int(w["port"]), 0)
                        for w in pool)
-        if metrics["active"] == 0 and metrics["waiting"] == 0 and pend == 0:
+        sched_idle = _sched.target_idle(
+            _group_target_name(model, scope["group_id"]))
+        if (metrics["active"] == 0 and metrics["waiting"] == 0
+                and pend == 0 and sched_idle):
             return False
         if time.monotonic() >= deadline:
             return True
@@ -3936,7 +4054,9 @@ def _speak_inner(req, request=None):
         raise HTTPException(400, "text 不能超过 20000 字")
     pron_mode, pron_applied = "homophone_only", 0
     scope = _GROUP_SCOPE.get()
-    ticket = _sched.submit(model)          # 先拿号牌（满则 429，不落库）
+    scoped = isinstance(scope, dict) and scope.get("model") == model
+    sched_target = _group_target_for(model, scope)
+    ticket = _sched.submit(sched_target)   # 先拿号牌（满则 429，不落库）
     jid = None
     ok = False
     admission_token = _admission_ticket.set(ticket)
@@ -3944,7 +4064,7 @@ def _speak_inner(req, request=None):
     active_counted = False
     try:
         jid = _tts_job_start(model, "speak", len(text))
-        if isinstance(scope, dict):
+        if scoped:
             _group_metrics_inc(scope, "waiting", 1)
             waited_counted = True
         try:
@@ -3953,7 +4073,7 @@ def _speak_inner(req, request=None):
             if waited_counted:
                 _group_metrics_inc(scope, "waiting", -1)
                 waited_counted = False
-        if isinstance(scope, dict):
+        if scoped:
             _group_metrics_inc(scope, "active", 1)
             active_counted = True
         _tts_job_status(jid, "running")
@@ -4214,13 +4334,29 @@ def _do_design(target, req, requested):
     text = req.get("text")
     if not isinstance(text, str):
         raise HTTPException(400, "text 必须是字符串")   # 校验在拿号牌之前
-    ticket = _sched.submit(target)         # 先拿号牌（满则 429，不落库）
+    scope = _GROUP_SCOPE.get()
+    scoped = isinstance(scope, dict) and scope.get("model") == target
+    sched_target = _group_target_for(target, scope)
+    ticket = _sched.submit(sched_target)   # 先拿号牌（满则 429，不落库）
     jid = None
     ok = False
     admission_token = _admission_ticket.set(ticket)
+    waited_counted = False
+    active_counted = False
     try:
         jid = _tts_job_start(target, "design", len(text))
-        ticket.wait()
+        if scoped:
+            _group_metrics_inc(scope, "waiting", 1)
+            waited_counted = True
+        try:
+            ticket.wait()
+        finally:
+            if waited_counted:
+                _group_metrics_inc(scope, "waiting", -1)
+                waited_counted = False
+        if scoped:
+            _group_metrics_inc(scope, "active", 1)
+            active_counted = True
         _tts_job_status(jid, "running")
         if not _service_ready(target):
             raise HTTPException(503, f"{target} 加载失败（显存不足或服务异常）")
@@ -4236,6 +4372,8 @@ def _do_design(target, req, requested):
         finally:
             _release_worker(target, w["port"])
     finally:
+        if active_counted:
+            _group_metrics_inc(scope, "active", -1)
         # submit 之后的任何异常都不许让票悬空（未 ADMITTED 时 release 为 no-op）
         if admission_token is not None:
             _admission_ticket.reset(admission_token)
@@ -4382,11 +4520,225 @@ def _reconcile_loop():
 
 
 def _target_concurrency(target):
-    # TTS 并发 = worker 数（与 ImageHub 的 TTS 语义一致）
-    return max(1, len(_pool(target)))
+    """scheduler 线程无请求组 contextvar：并发上限从组 target 登记表解析。
+
+    - 组 target（model@group:<gid>）：该组 scope 校验后的 filtered worker 数；
+    - legacy model target：整池 worker 数（保持原行为，且不受当前请求上下文
+      中其它模型组 scope 的过滤影响）。
+    """
+    info = _scoped_target_info(target)
+    if info is not None:
+        return max(1, int(info.get("workers") or 1))
+    try:
+        scope = _GROUP_SCOPE.get()
+        if isinstance(scope, dict) and scope.get("model") == target:
+            return max(1, len(_pool_base(target)))
+        return max(1, len(_pool(target)))
+    except Exception:
+        return 1
 
 
-_sched = queue_sched.Scheduler(
+class _TtsScheduler(queue_sched.Scheduler):
+    """在网关内为 placement 组增加 per-scope 并发，同时保持 legacy 语义。
+
+    legacy（无组）请求仍使用 model target + 原有“当前目标严格优先/多数派选
+    目标/防抖切换”的单目标调度；带组请求使用 model@group:<gid> 独立队列，
+    每个组按自己的 worker 数并行准入，互不阻塞/饿死。
+    """
+
+    def _effective_blocked(self, target):
+        if target in self._blocked:
+            return True
+        parsed = _parse_group_target(target)
+        if parsed is not None:
+            return parsed[0] in self._blocked
+        return False
+
+    def _is_group_target(self, target):
+        return _parse_group_target(target) is not None
+
+    def _group_targets_for_model(self, model):
+        names = set(self._queues) | set(self._active)
+        out = []
+        for name in names:
+            parsed = _parse_group_target(name)
+            if parsed is not None and parsed[0] == model:
+                out.append(name)
+        return out
+
+    def submit(self, target, weight=1):
+        target = str(target)
+        with self._lock:
+            if self._effective_blocked(target):
+                raise queue_sched.QueueBlocked(target)
+            # RLock 可重入：父类负责限额/超时/入队逻辑
+            return super().submit(target, weight)
+
+    def is_blocked(self, target):
+        with self._lock:
+            return self._effective_blocked(str(target))
+
+    def target_idle(self, target):
+        """legacy model 目标的空闲判定同时覆盖同模型的所有组 target。"""
+        target = str(target)
+        with self._lock:
+            names = [target]
+            if _parse_group_target(target) is None:
+                names.extend(self._group_targets_for_model(target))
+            for name in names:
+                if int(self._active.get(name, 0) or 0) > 0:
+                    return False
+                q = self._queues.get(name)
+                if q:
+                    return False
+            return True
+
+    def _admit_locked(self, t):
+        t.state = queue_sched.Ticket.ADMITTED
+        t._position_at_timeout = 0
+        self._active[t.target] = self._active.get(t.target, 0) + t.weight
+        if not self._is_group_target(t.target):
+            self._current = t.target
+        t._event.set()
+
+    def _can_admit(self, target, t):
+        if self._effective_blocked(target):
+            return False
+        active = int(self._active.get(target, 0) or 0)
+        conc = self._conc(target)
+        # 与父类一致：第一个请求即使 weight 大于并发数也放行
+        if active == 0:
+            return True
+        return active + t.weight <= conc
+
+    def _pick_majority_locked(self):
+        candidates = {
+            name: len(q) for name, q in self._queues.items()
+            if q and not self._is_group_target(name)
+            and not self._effective_blocked(name)
+        }
+        if not candidates:
+            return None
+        return max(candidates,
+                   key=lambda name: (candidates[name],
+                                     -self._queues[name][0].seq))
+
+    def _dispatch_group_locked(self):
+        """按组 target 独立准入：每组受自身 workers 并发上限约束，互不阻塞。"""
+        names = [name for name, q in self._queues.items()
+                 if q and self._is_group_target(name)]
+        names.sort(key=lambda n: self._queues[n][0].seq)
+        admitted = False
+        for name in names:
+            if self._effective_blocked(name):
+                continue
+            q = self._queues.get(name)
+            while q:
+                head = q[0]
+                if not self._can_admit(name, head):
+                    break
+                q.popleft()
+                self._admit_locked(head)
+                admitted = True
+        return admitted
+
+    def _dispatch_locked(self, now):
+        self._sweep_stranded_locked(now)
+        group_admitted = self._dispatch_group_locked()
+        hot = self._hot()
+        if hot is not None and self._is_group_target(hot):
+            hot = None
+
+        # ---- legacy 单目标严格优先逻辑（与父类一致） ----
+        if self._current is not None and self._is_group_target(self._current):
+            self._current = None
+        if self._current is not None:
+            cur_q = self._queues.get(self._current)
+            cur_active = int(self._active.get(self._current, 0) or 0)
+            if not cur_q and cur_active == 0:
+                self._current = (
+                    hot if (hot is not None
+                            and not self._effective_blocked(hot)) else None)
+        elif hot is not None and not self._effective_blocked(hot):
+            self._current = hot
+
+        cur = self._current
+        if cur is not None and self._effective_blocked(cur):
+            if int(self._active.get(cur, 0) or 0) > 0:
+                return group_admitted
+            self._current = None
+            cur = None
+        if cur is not None:
+            q = self._queues.get(cur)
+            if q:
+                head = q[0]
+                if self._can_admit(cur, head):
+                    q.popleft()
+                    self._admit_locked(head)
+                    self._debounce_until = None
+                    return True
+                self._debounce_until = None
+                return group_admitted
+            if int(self._active.get(cur, 0) or 0) > 0:
+                self._debounce_until = None
+                return group_admitted
+
+        majority = self._pick_majority_locked()
+        if majority is None:
+            self._debounce_until = None
+            return group_admitted
+
+        if hot is None:
+            self._current = majority
+            self._debounce_until = None
+            q = self._queues.get(majority)
+            if not q:
+                return group_admitted
+            head = q[0]
+            if self._can_admit(majority, head):
+                q.popleft()
+                self._admit_locked(head)
+                return True
+            return group_admitted
+
+        if majority == hot:
+            self._current = hot
+            self._debounce_until = None
+            return group_admitted
+
+        try:
+            debounce = max(0.0, float(self._debounce_fn() or 0))
+        except (TypeError, ValueError):
+            debounce = 0.0
+        if self._debounce_until is None:
+            self._debounce_until = now + debounce
+            if debounce > 0:
+                return group_admitted
+        if now < self._debounce_until:
+            return group_admitted
+
+        majority = self._pick_majority_locked()
+        if majority is None:
+            self._debounce_until = None
+            return group_admitted
+        if majority == hot:
+            self._current = hot
+            self._debounce_until = None
+            return group_admitted
+        self._current = majority
+        self._debounce_until = None
+        q = self._queues.get(majority)
+        if not q:
+            return group_admitted
+        head = q[0]
+        if self._can_admit(majority, head):
+            q.popleft()
+            self._admit_locked(head)
+            return True
+        return group_admitted
+
+
+_sched = _TtsScheduler(
     limit_fn=lambda: _sched_params()[0],
     timeout_fn=lambda: _sched_params()[1],
     debounce_fn=lambda: _sched_params()[2] / 1000.0,
