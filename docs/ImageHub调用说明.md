@@ -350,9 +350,11 @@ curl --cacert tproxy-ca.crt -X POST https://192.168.0.50:8443/v1/audio/speech \
 
 ### POST /v1/audio/transcriptions（OpenAI 兼容，ASR）
 
+> **注意**：下方 `-F "apikey=..."` 表单鉴权经中心返回 401（见上文“已知遗留”），请改用 `Authorization: Bearer ih-...` 或网页登录会话。
+
 ```bash
 curl --cacert tproxy-ca.crt -X POST https://192.168.0.50:8443/v1/audio/transcriptions \
-  -F "apikey=ih-..." \
+  -H "Authorization: Bearer ih-..." \
   -F "model=qwen3-asr-1.7b" \
   -F "language=Chinese" \
   -F "response_format=json" \

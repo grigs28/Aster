@@ -33,7 +33,7 @@
 
 ### 0.39.86/0.39.87 维护窗口部署前置（2026-12-17，待部署）
 
-> 相对生产 0.39.85（`c97a000`）的变更文件：`app.py`、`asr_multi/gateway.py`、`pgdb.py`、`placement.py`、`placement_runtime.py`、`tts_multi/gateway.py`、`tools/migrate_sqlite_pg.py`。50 `/opt/Aster` 放中心文件；70/71 `/opt/vLLM/imagehub` 放节点文件（70 运行 `asr-multi`）；逐机 `sha256sum` 核对后重启。
+> 相对生产 0.39.85（`c97a000`）的变更文件：`app.py`、`asr_multi/gateway.py`、`pgdb.py`、`placement.py`、`placement_runtime.py`、`tts_multi/gateway.py`、`tools/migrate_sqlite_pg.py`。逐文件→主机：逐文件→主机：中心 50 `/opt/Aster` 放 `app.py`、`index.html`、`pgdb.py`、`placement.py`、`placement_runtime.py`、`cluster_objects.py`、`forward_spool.py`；节点 70/71 `/opt/vLLM/imagehub` 放上述 7 个文件 + `tts_multi/gateway.py` + `tts_multi/workers/qwen3_tts_proxy_worker.py`；`asr_multi/gateway.py` 仅 70（71 不运行 asr-multi，不复制 asr_multi）；`tools/migrate_sqlite_pg.py` 仅迁移/运维侧；50 不运行 asr-multi/tts-multi。逐机 `sha256sum` 核对后重启。
 >
 > 重启服务：50 `imagehub-center`；71 `imagehub` + `tts-multi`；70 `imagehub` + `tts-multi` + `asr-multi`。`asr-multi` 端口按 `(model,gpu)` 固定 `per_card_max` 块分配，注意 qwen GPU1（5754/5755）、paraformer GPU1（5776）等端口变化，与 imagehub/tts 同步窗口升级。
 >
