@@ -8635,14 +8635,69 @@ def _asr_gateway_loaded_on_gpus(gpus):
         return None
 
 
-def _asr_gateway_unload(mark_groups=True):
+def _asr_gateway_unload(mark_groups=True, gpus=None):
     """释放 ASR；ASR 有活动任务时返回 409，不强行卸载。
 
     图像/TTS 入口每次都会调用本函数；ASR 明确空闲（无 loaded/running）时
     直接跳过，避免网关日志里“不停的卸载”。状态查不到时仍按原逻辑调用。
     网关确认空闲/已卸载且当前无 ASR 在途请求时，通知 ASR 组账本推进已就绪
     持久组的整组释放（Task9；mark_groups=False 供内部/测试显式禁用）。
+
+    gpus 指定时按 GPU 冲突收敛（Task9b）：只卸载/停与该卡集合有交集的
+    ASR 租约组，不误停其它卡上的组；legacy 无 gpus 保持整模型旧语义。
     """
+    if gpus is not None:
+        target = sorted({int(g) for g in (gpus or []) if not isinstance(g, bool)})
+        if not target:
+            return True
+        conflict = _asr_ledger_groups_for_gpus(target)
+        ok = True
+        for entry in conflict:
+            if int(entry.get("users") or 0) > 0:
+                return False
+            if not _asr_gateway_unload_group(entry):
+                ok = False
+        # 组账本外的 legacy workers 若仍占目标卡，无法局部卸载则按旧语义
+        # 整网关卸载兜底（避免图像加载 OOM）；仅在没有其它带引用组时允许。
+        loaded_extra = _asr_gateway_loaded_on_gpus(target)
+        if loaded_extra is None:
+            return False
+        if loaded_extra:
+            conflict_keys = {
+                (str(e.get("id") or ""), int(e.get("epoch") or 0))
+                for e in conflict}
+            with _ASR_GROUPS_LOCK:
+                others_present = any(
+                    not (str(e.get("id") or ""),
+                         int(e.get("epoch") or 0)) in conflict_keys
+                    for e in _ASR_GROUPS.values())
+            if others_present:
+                # 组账本外仍有 legacy worker 且存在其它组：不得整网关误停无关组
+                return False
+            try:
+                rq = urllib.request.Request(
+                    ASR_GATEWAY_URL + "/api/unload",
+                    data=json.dumps({}).encode(), method="POST",
+                    headers={"Content-Type": "application/json",
+                             "X-Api-Key": ASR_GATEWAY_KEY})
+                with urllib.request.urlopen(rq, timeout=60) as r:
+                    r.read()
+            except Exception:
+                return False
+        if not ok:
+            return False
+        if mark_groups and _ASR_GROUPS:
+            try:
+                _asr_groups_mark_unloaded(gpus=target)
+            except Exception:
+                logger.warning("ASR 组释放标记失败", exc_info=True)
+        if _ASR_GROUPS:
+            try:
+                _asr_rearm_releasing_groups()
+            except Exception:
+                logger.warning("ASR 组释放重入失败", exc_info=True)
+        return True
+
     def _done():
         if mark_groups and _asr_active == 0 and _ASR_GROUPS:
             try:
@@ -8759,8 +8814,38 @@ def _wait_asr_idle(timeout, gpus=None):
             time.sleep(min(left, 0.1))
 
 
-def _asr_release_for_image(timeout=900):
-    """图像加载前释放 ASR；等 ASR 在途任务完成后卸载，不 kill。"""
+def _asr_release_target_gpus():
+    """当前图像/视频 placement 上下文的目标卡；无 placement 返回 None（legacy）。"""
+    try:
+        ctx = _img_placement_current()
+    except Exception:
+        ctx = None
+    if not isinstance(ctx, dict):
+        return None
+    out = []
+    for g in (ctx.get("gpus") or []):
+        if isinstance(g, bool):
+            continue
+        try:
+            gi = int(g)
+        except (TypeError, ValueError):
+            continue
+        if gi >= 0 and gi not in out:
+            out.append(gi)
+    return sorted(out) or None
+
+
+def _asr_release_for_image(timeout=900, gpus=None):
+    """图像加载前释放 ASR；等 ASR 在途任务完成后卸载，不 kill。
+
+    - legacy/无目标卡：保持旧语义，整 ASR 模型释放；
+    - 有目标卡（placement 图像/视频组或调用方指定）：只等待并卸载与目标卡
+      冲突的 ASR 组/worker，其它卡上的 ASR 组继续运行不受影响。
+    """
+    if gpus is None:
+        gpus = _asr_release_target_gpus()
+    if gpus is not None:
+        return _asr_release_for_image_gpus(timeout, gpus)
     deadline = time.time() + timeout
     while True:
         left = deadline - time.time()
@@ -8814,6 +8899,66 @@ def _asr_release_for_image(timeout=900):
             except Exception:
                 logger.warning("ASR 组释放标记失败", exc_info=True)
             time.sleep(2)   # 给 CUDA 分配器留一点释放时间
+            return
+        if time.time() >= deadline:
+            raise HTTPException(504, "ASR 仍在卸载，请稍后重试")
+        time.sleep(2)
+
+
+def _asr_release_for_image_gpus(timeout, gpus):
+    """按 GPU 冲突释放 ASR：只等/卸载目标卡上的组，非冲突组保留。"""
+    target = sorted({int(g) for g in gpus if not isinstance(g, bool)})
+    if not target:
+        return
+    deadline = time.time() + timeout
+    while True:
+        # 先等目标卡上的 ASR 在途请求与组引用归零（非目标卡不阻塞）
+        while True:
+            if time.time() >= deadline:
+                raise HTTPException(504, "等待 ASR 任务结束超时，暂时无法加载图像模型")
+            conflict = _asr_ledger_groups_for_gpus(target)
+            users_busy = any(int(e.get("users") or 0) > 0
+                             for e in conflict)
+            if not users_busy and _asr_active_on_gpus(target) == 0:
+                break
+            time.sleep(0.05)
+        left = deadline - time.time()
+        if left <= 0 or not _arbiter_acquire(left):
+            raise HTTPException(504, "等待 ASR 资源排队超时")
+        unloaded = False
+        try:
+            conflict = _asr_ledger_groups_for_gpus(target)
+            if (any(int(e.get("users") or 0) > 0 for e in conflict)
+                    or _asr_active_on_gpus(target) > 0):
+                continue
+            loaded = _asr_gateway_loaded_on_gpus(target)
+            if loaded is None:
+                return
+            if not loaded:
+                try:
+                    _asr_groups_mark_unloaded(gpus=target)
+                    _asr_rearm_releasing_groups()
+                except Exception:
+                    logger.warning("ASR 组释放标记失败", exc_info=True)
+                return
+            unloaded = _asr_gateway_unload(gpus=target)
+        finally:
+            _arbiter_release()
+        if unloaded:
+            wait_until = time.time() + 60
+            while time.time() < wait_until:
+                left2 = _asr_gateway_loaded_on_gpus(target)
+                if left2 is None:
+                    break
+                if not left2:
+                    break
+                time.sleep(2)
+            try:
+                _asr_groups_mark_unloaded(gpus=target)
+                _asr_rearm_releasing_groups()
+            except Exception:
+                logger.warning("ASR 组释放标记失败", exc_info=True)
+            time.sleep(2)
             return
         if time.time() >= deadline:
             raise HTTPException(504, "ASR 仍在卸载，请稍后重试")
@@ -9022,8 +9167,17 @@ def _tts_start(timeout=300, specs=None):
                 _tts["error"] = "TTS adopted worker 停止未确认，禁止启动新 worker"
                 return False
 
-        # 只有确实要启动 worker 时才释放 ASR
-        _asr_gateway_unload()
+        # 只有确实要启动 worker 时才释放 ASR；组 specs 只让冲突 GPU 上的 ASR 组让路
+        if specs is not None:
+            tg = sorted({int(w.get("gpu")) for w in target_specs
+                         if w.get("gpu") is not None
+                         and not isinstance(w.get("gpu"), bool)})
+            if tg:
+                _asr_gateway_unload(gpus=tg)
+            else:
+                _asr_gateway_unload()
+        else:
+            _asr_gateway_unload()
         if not os.path.exists(TTS_PY):
             _tts["state"] = "error"
             _tts["error"] = f"TTS Python 不存在: {TTS_PY}"
@@ -9870,8 +10024,13 @@ def _tts_group_begin_request(timeout, entry):
                 _tts["state"] = "error"
                 _tts["error"] = "TTS 组已停止新放置"
                 return False
+        tgpu = sorted({int(w.get("gpu")) for w in specs
+                       if w.get("gpu") is not None
+                       and not isinstance(w.get("gpu"), bool)})
         left = deadline - time.time()
-        if left <= 0 or not _wait_asr_idle(left):
+        if left <= 0 or not (
+                _wait_asr_idle(left, gpus=tgpu) if tgpu
+                else _wait_asr_idle(left)):
             _tts["state"] = "error"
             _tts["error"] = "等待 ASR 任务结束超时"
             return False
@@ -10067,9 +10226,14 @@ def _tts_release_for_image(timeout=900):
     if not _arbiter_acquire(timeout):
         raise RuntimeError("等待图像任务排队超时")
     try:
-        if not _wait_asr_idle(timeout):
+        tg = _asr_release_target_gpus()
+        if not (_wait_asr_idle(timeout, gpus=tg) if tg
+                else _wait_asr_idle(timeout)):
             raise RuntimeError("等待 ASR 任务结束超时")
-        _asr_gateway_unload()
+        if tg:
+            _asr_gateway_unload(gpus=tg)
+        else:
+            _asr_gateway_unload()
         deadline = time.time() + timeout
         while True:
             with _cond:
