@@ -29113,10 +29113,14 @@ def _img_reject_unhandled_placement(request,
 
 
 def _img_group_release_ref(lease_id):
-    """请求结束：引用减一；未驻留或驻留但绑定服务已不在/异常时推进整组释放。"""
+    """请求结束：引用减一；引用归零即推进整组释放（IMG/VID 干完退租）。
+
+    驻留组不再保留：最后一个请求结束（users==0）立即停止接单、停本组绑定
+    服务/槽位/ComfyUI、卸载核验（fail-closed）后向中心整组 release 并清账本；
+    释放失败保留账本由重试线程继续推进。legacy 无 placement 路径不进入此处。
+    """
     lid = str(lease_id or "")
     ready = None
-    resident_snap = None
     with _IMG_GROUPS_LOCK:
         entry = _img_group_lookup_locked(lid)
         if entry is None:
@@ -29134,26 +29138,16 @@ def _img_group_release_ref(lease_id):
                 _img_group_stop_keepalive_locked(entry)
                 ready = copy.deepcopy(entry)
             else:
-                resident_snap = copy.deepcopy(entry)
-    if resident_snap is not None:
-        # 驻留条目绑定的服务若已死/不在 _SERVICE_GPUS 或组卡不符：
-        # 发起释放（仍由 fail-closed 卸载核验决定能否真正 release）
-        if not _img_group_bound_service_live(resident_snap, confirm=True):
-            snap_state = _img_group_state(resident_snap)
-            with _IMG_GROUPS_LOCK:
-                cur = _img_group_lookup_locked(lid)
-                if (cur is not None
-                        and _img_group_state(cur) == snap_state
-                        and int(cur.get("users") or 0) == 0
-                        and cur.get("resident")
-                        and not cur.get("releasing")):
-                    cur["releasing"] = True
-                    cur["stopping"] = True
-                    # 显式标记释放由瞬时探针确认失败触发（release_once 仅可恢复该原因）
-                    cur["release_reason"] = "probe"
-                    _img_group_bump_locked(cur)
-                    _img_group_stop_keepalive_locked(cur)
-                    ready = copy.deepcopy(cur)
+                # 驻留组干完退租：引用归零 -> stopping/releasing(idle) ->
+                # 只停本组绑定资源 -> 卸载/进程核验 -> 中心整组 release
+                entry["accepting"] = False
+                entry["releasing"] = True
+                entry["stopping"] = True
+                entry["release_pending"] = True
+                entry["release_reason"] = "idle"
+                _img_group_bump_locked(entry)
+                _img_group_stop_keepalive_locked(entry)
+                ready = copy.deepcopy(entry)
     if ready is not None:
         _img_group_start_release_retry(ready)
 
@@ -29255,7 +29249,10 @@ def _img_group_release_svc(svc_key):
                 entry["releasing"] = True
                 entry["stopping"] = True
                 entry["release_pending"] = True   # 引用归零后由 release_ref 继续推进
-                entry["release_reason"] = "svc_stop"
+                # 保留已存在的释放原因（如 idle/config_changed），避免停服后
+                # 重试循环误判为非停止原因而不再补停本组资源
+                if not entry.get("release_reason"):
+                    entry["release_reason"] = "svc_stop"
                 _img_group_bump_locked(entry)
                 _img_group_stop_keepalive_locked(entry)
                 ready.append(copy.deepcopy(entry))
@@ -29370,11 +29367,78 @@ def _img_groups_converge_config():
 
 
 _IMG_CONFIG_RELEASE_REASONS = frozenset(("config_changed", "config_disabled"))
+_IMG_IDLE_RELEASE_REASONS = frozenset(("idle",))
+_IMG_STOP_RELEASE_REASONS = _IMG_CONFIG_RELEASE_REASONS | _IMG_IDLE_RELEASE_REASONS
 
 
-def _img_group_config_release_stop(lid, ep, key=None):
-    """配置变更释放：停止仍绑定在旧组上的驻留服务（同服务已被新组接管时跳过），
-    供后续卸载核验与整组释放收敛。"""
+def _img_group_is_pool_slot(svc_key):
+    key = str(svc_key or "")
+    return any(key in slots for slots in _IMG_POOL_SERVICES.values())
+
+
+def _img_pool_slot_active(svc_key):
+    """实例池该槽位是否仍有在途任务（SlotPool 占用计数）；无法确认按占用处理。"""
+    key = str(svc_key or "")
+    if key in ("h3v", "h3v2"):
+        pool = _TELA_POOL
+    elif key in ("k6", "k6b", "k6c", "k6d"):
+        pool = _K6_POOL
+    else:
+        return False
+    try:
+        cond = getattr(pool, "_cond", None)
+        if cond is not None:
+            with cond:
+                active = dict(getattr(pool, "_active", {}) or {})
+        else:
+            active = dict(getattr(pool, "_active", {}) or {})
+        return int(active.get(key) or 0) > 0
+    except Exception:
+        return True
+
+
+def _img_state_svc_busy(svc_key):
+    """非实例池直接服务是否仍有在途请求（_state loaded 指向该服务且 active>0）。"""
+    try:
+        with _cond:
+            return (int(_state.get("active") or 0) > 0
+                    and _state.get("loaded") == svc_key)
+    except Exception:
+        return True
+
+
+def _img_group_stop_busy_locked(cur, svc_key):
+    """该服务/槽位是否仍被其它活跃组或在途请求使用（在 _IMG_GROUPS_LOCK 下）。"""
+    lid = str(cur.get("id") or "")
+    ep = int(cur.get("epoch") or 0)
+    cur_key = _img_group_key(cur)
+    for other in _IMG_GROUPS.values():
+        if other is cur or not isinstance(other, dict):
+            continue
+        if (str(other.get("id") or "") == lid
+                and int(other.get("epoch") or 0) == ep
+                and _img_group_key(other) == cur_key):
+            continue
+        users = int(other.get("users") or 0)
+        if other.get("svc") == svc_key:
+            if users > 0:
+                return True
+            if (other.get("resident") and not other.get("releasing")
+                    and not other.get("stopping")):
+                return True          # 同服务已由新组接管，不误停
+        if users > 0:
+            slots = other.get("plan_slots") or []
+            if isinstance(slots, (list, tuple)):
+                if svc_key in [str(x) for x in slots]:
+                    return True      # 在途组计划使用该池槽
+            if (not slots and other.get("plan_svc") == svc_key
+                    and not other.get("pool")):
+                return True          # 在途组计划绑定该直接服务
+    return False
+
+
+def _img_group_stop_snapshot(lid, ep, key=None):
+    """取可停本组资源快照；不可停（非待释放/仍有引用/占用中/非停止原因）返回 None。"""
     with _IMG_GROUPS_LOCK:
         cur = None
         if key is not None:
@@ -29384,33 +29448,151 @@ def _img_group_config_release_stop(lid, ep, key=None):
                 cur = cand
         if cur is None:
             cur = _img_group_lookup_locked(lid, ep)
-        if cur is None or not cur.get("releasing") or cur.get("users"):
-            return False
-        if cur.get("orphan_only"):
-            return False
-        if cur.get("release_reason") not in _IMG_CONFIG_RELEASE_REASONS:
-            return False
+        if cur is None or cur.get("orphan_only"):
+            return None
+        if not cur.get("releasing") or cur.get("users"):
+            return None
+        if cur.get("release_reason") not in _IMG_STOP_RELEASE_REASONS:
+            return None
         svc = cur.get("svc")
         if not svc:
-            return False
-        for other in _IMG_GROUPS.values():
-            if other is cur or not isinstance(other, dict):
-                continue
-            if (other.get("svc") == svc and other.get("resident")
-                    and not other.get("releasing")
-                    and not other.get("stopping")):
-                return False          # 同服务已由新组接管，不误停
+            return None
+        if _img_group_stop_busy_locked(cur, svc):
+            return None
+        try:
+            gpus = sorted({int(g) for g in (cur.get("gpus") or [])})
+        except (TypeError, ValueError):
+            return None
+        if not gpus:
+            return None
+        return {
+            "lid": str(cur.get("id") or ""),
+            "ep": int(cur.get("epoch") or 0),
+            "key": _img_group_key(cur),
+            "svc": str(svc),
+            "gpus": gpus,
+            "model": cur.get("model"),
+            "pool_slot": _img_group_is_pool_slot(svc),
+        }
+
+
+def _img_group_stop_gpus_match(snap):
+    """服务记录的实际用卡必须仍等于本组卡；已被换卡/其它组接管则不误停。"""
+    svc = snap.get("svc")
+    if svc == "comfy":
+        return True
+    with _SERVICE_GPUS_LOCK:
+        actual = _SERVICE_GPUS.get(svc)
+    if actual is None:
+        return True
     try:
-        if svc == "comfy":
-            if _comfy_running(timeout=2):
+        return sorted(int(g) for g in actual) == list(snap.get("gpus") or [])
+    except (TypeError, ValueError):
+        return False
+
+
+def _img_group_clear_stopped_state(snap):
+    """本组资源停止后清理对应驻留状态，避免心跳/下次 legacy 请求误认已加载。"""
+    if not isinstance(snap, dict):
+        return
+    svc = str(snap.get("svc") or "")
+    if svc == "comfy":
+        with _cond:
+            if _state.get("comfy_loaded") == snap.get("model"):
+                _state["comfy_loaded"] = None
+        return
+    model = snap.get("model")
+    pool = _IMG_POOL_SERVICES.get(model)
+    if pool and svc in pool:
+        others_alive = False
+        for slot in pool:
+            if slot == svc:
+                continue
+            try:
+                if _img_pool_slot_active(slot) or svc_alive(slot, timeout=1):
+                    others_alive = True
+                    break
+            except Exception:
+                others_alive = True
+                break
+        if others_alive:
+            return
+        changed = False
+        with _cond:
+            if _state.get("loaded") == model:
+                _state["loaded"] = None
+                changed = True
+        if changed:
+            try:
+                _save_state(None)
+            except Exception:
+                pass
+        return
+    changed = False
+    with _cond:
+        if _state.get("loaded") == svc:
+            _state["loaded"] = None
+            changed = True
+    if changed:
+        try:
+            _save_state(None)
+        except Exception:
+            pass
+
+
+def _img_group_config_release_stop(lid, ep, key=None):
+    """停止本组绑定的服务/槽位/ComfyUI（干完退租 idle 与配置变更释放共用）。
+
+    仅当账本条目 users==0、releasing 且原因为 idle/配置变更、且目标资源未被
+    其它活跃组/在途请求占用时才停止；只停本组绑定资源（实例池只停本组槽，
+    ComfyUI 需持有 _comfy_lock 且无其它占用）。失败返回 False，保留账本由
+    重试循环继续推进（不向中心伪造 release）。
+    """
+    snap = _img_group_stop_snapshot(lid, ep, key)
+    if snap is None:
+        return False
+    svc = snap["svc"]
+    if svc == "comfy":
+        if not _img_group_stop_gpus_match(snap):
+            return False
+        if _comfy_lock.locked():
+            return False
+        if not _comfy_lock.acquire(blocking=False):
+            return False
+        try:
+            snap2 = _img_group_stop_snapshot(lid, ep, key)
+            if snap2 is None or snap2["svc"] != svc:
+                return False
+            try:
+                if not _comfy_running(timeout=2):
+                    return False
                 _stop_comfy()
+                _img_group_clear_stopped_state(snap2)
                 return True
-        else:
-            if svc_alive(svc, timeout=2):
-                stop_service(svc)
-                return True
+            except Exception:
+                logger.warning("IMG/VID 释放停止 ComfyUI 失败", exc_info=True)
+                return False
+        finally:
+            _comfy_lock.release()
+    if not _img_group_stop_gpus_match(snap):
+        return False
+    if snap.get("pool_slot"):
+        if _img_pool_slot_active(svc):
+            return False
+    else:
+        if _img_state_svc_busy(svc):
+            return False
+    # stop_service 前最后复核（避免与新绑定/新引用 TOCTOU）
+    snap2 = _img_group_stop_snapshot(lid, ep, key)
+    if snap2 is None or snap2["svc"] != svc:
+        return False
+    try:
+        if svc_alive(svc, timeout=2):
+            stop_service(svc)
+            _img_group_clear_stopped_state(snap2)
+            return True
     except Exception:
-        logger.warning(f"IMG/VID 配置变更停止旧服务 {svc} 失败", exc_info=True)
+        logger.warning(f"IMG/VID 释放停止服务 {svc} 失败", exc_info=True)
     return False
 
 
@@ -29424,7 +29606,7 @@ def _img_group_release_retry(lid, ep, key=None, stop_ev=None):
         try:
             _img_group_config_release_stop(lid, ep, key)
         except Exception:
-            logger.warning("IMG/VID 配置变更停止旧服务失败", exc_info=True)
+            logger.warning("IMG/VID 释放停止本组资源失败", exc_info=True)
         if _img_group_release_current(lid, ep):
             return
         with _IMG_GROUPS_LOCK:
