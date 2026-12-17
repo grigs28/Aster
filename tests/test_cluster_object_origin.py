@@ -113,10 +113,26 @@ class _Upstream:
 def origin_env(monkeypatch):
     old_role = imagehub.APP_ROLE
     old_settings = copy.deepcopy(imagehub._settings)
+    old_state = copy.deepcopy(imagehub._state)
     old_node_token = imagehub.NODE_TOKEN
     old_groups = copy.deepcopy(imagehub._IMG_GROUPS)
+    old_svc_gpus = copy.deepcopy(imagehub._SERVICE_GPUS)
     old_jobs = dict(imagehub._jobs)
     old_vjobs = dict(imagehub._VIDEO_JOBS)
+    with imagehub._IMG_GROUPS_LOCK:
+        events = list(imagehub._IMG_GROUP_STOP.values())
+        for item in imagehub._IMG_GROUP_THREADS.values():
+            if isinstance(item, dict):
+                rs = item.get("release_stop")
+                if rs is not None:
+                    events.append(rs)
+        for ev in events:
+            try:
+                ev.set()
+            except Exception:
+                pass
+        imagehub._IMG_GROUP_STOP.clear()
+        imagehub._IMG_GROUP_THREADS.clear()
     imagehub.APP_ROLE = "node"
     monkeypatch.setattr(imagehub, "_img_group_start_renewer", lambda e: None)
     monkeypatch.setattr(imagehub, "_tts_gpu_compute_apps", lambda: [])
@@ -136,9 +152,22 @@ def origin_env(monkeypatch):
     imagehub.NODE_TOKEN = old_node_token   # 用例内 setattr 的由 monkeypatch 还原
     imagehub._settings.clear()
     imagehub._settings.update(old_settings)
+    with imagehub._cond:
+        imagehub._state.clear()
+        imagehub._state.update(old_state)
     with imagehub._IMG_GROUPS_LOCK:
+        events = list(imagehub._IMG_GROUP_STOP.values())
+        for ev in events:
+            try:
+                ev.set()
+            except Exception:
+                pass
+        imagehub._IMG_GROUP_STOP.clear()
+        imagehub._IMG_GROUP_THREADS.clear()
         imagehub._IMG_GROUPS.clear()
         imagehub._IMG_GROUPS.update(old_groups)
+    imagehub._SERVICE_GPUS.clear()
+    imagehub._SERVICE_GPUS.update(old_svc_gpus)
     imagehub._jobs.clear()
     imagehub._jobs.update(old_jobs)
     with imagehub._VIDEO_JOBS_LOCK:
@@ -790,3 +819,128 @@ def test_center_batch_delete_by_object_ids_mixed_servers_and_owners(monkeypatch)
                   headers={"Authorization": "Bearer k-u1"}).status_code == 400
     assert c.post("/api/objects/batch-delete",
                   json={"object_ids": ["obj_" + "a" * 32]}).status_code == 401
+
+
+# ---------------------------------------------------------------------------
+# 审查 fix round 1：C3 Comfy edit 绑定释放 / I1 视频凭据不落盘 / I2 handoff 泄漏窗口
+# ---------------------------------------------------------------------------
+
+def test_edit_comfy_backend_binds_and_releases_group_lease(monkeypatch):
+    """C3：/api/edit ComfyUI 后端 placement 必须绑定 comfy 组租约并可随停服释放。"""
+    _configure(monkeypatch, "edit", (0,))
+    monkeypatch.setitem(imagehub._settings, "backend", "comfy")
+    monkeypatch.setattr(imagehub, "_comfy_visible_gpus", lambda: [0])
+    comfy_state = {"running": True}
+
+    def _comfy_running(timeout=2):
+        return comfy_state["running"]
+
+    monkeypatch.setattr(imagehub, "_comfy_running", _comfy_running)
+    monkeypatch.setattr(imagehub, "ensure_comfy", lambda: True)
+    monkeypatch.setattr(imagehub, "comfy_free", lambda: None)
+    monkeypatch.setattr(imagehub, "_apply_comfy_devices", lambda *_a: None)
+    monkeypatch.setattr(
+        imagehub, "_submit_wait",
+        lambda *_a, **_k: (True, ["hub_edit_comfy.png"], None, 0.1))
+    monkeypatch.setattr(imagehub, "EDIT_NEEDS", [__file__])
+    monkeypatch.setattr(imagehub, "COMFY_INPUT", os.path.join(TMP, "comfy_in"))
+    monkeypatch.setattr(imagehub, "record_job", lambda *_a, **_k: "jobcomfy0001")
+    monkeypatch.setattr(imagehub, "_job_row_exists", lambda _j: True)
+    monkeypatch.setattr(imagehub, "_admit",
+                        lambda *_a, **_k: contextlib.nullcontext())
+    monkeypatch.setattr(imagehub, "_image_session",
+                        lambda: contextlib.nullcontext())
+    center = _CenterObjects()
+    monkeypatch.setattr(imagehub, "_node_center_creds",
+                        lambda: ("https://center", "agent-token"))
+    monkeypatch.setattr(imagehub, "_center_lease_post", center)
+    monkeypatch.setattr(imagehub, "_api_authed", lambda *_a, **_k: True)
+    monkeypatch.setattr(imagehub, "_model_ready", lambda _k: True)
+    client = TestClient(imagehub.app)
+    r = client.post("/api/edit",
+                    json={"prompt": "t",
+                          "image_b64": base64.b64encode(PNG).decode()},
+                    headers=_headers(model="edit"))
+    assert r.status_code == 200, r.text
+    assert r.json().get("status") == "ok"
+    entry = imagehub._img_group_snapshot("lease-img-a")
+    assert entry is not None
+    assert entry["resident"] is True
+    assert entry["svc"] == "comfy"
+    assert entry["never_bound"] is False
+    assert entry["svc_gpus"] == [0]
+    # 请求结束：驻留组保留，不按请求释放
+    assert "/api/cluster/lease/release" not in [p for p, _b in center.calls]
+    # 停 ComfyUI 后整组释放
+    comfy_state["running"] = False
+    imagehub._stop_comfy()
+    assert "/api/cluster/lease/release" in [p for p, _b in center.calls]
+    assert imagehub._img_group_snapshot("lease-img-a") is None
+
+
+def test_video_placement_credentials_not_persisted_and_cleared_from_memory(
+        monkeypatch):
+    """I1：placement 凭据不写视频 sidecar，worker 结束后清理内存 job 的 placement。"""
+    os.makedirs(imagehub.VIDEO_DIR, exist_ok=True)
+    ctx = _placement_ctx(domain="VID", model="h3v")
+    jid = "vidmeta00001"
+    name = f"vid_{jid}.mp4"
+    job = {
+        "id": jid, "model": "tela", "status": "completed", "progress": 100,
+        "store": True, "prompt": "t", "size": "736x1024", "seconds": 3,
+        "frames": None, "steps": 6, "audio": "generate", "seed": 1,
+        "owner": "key:x", "created": time.time(), "file": name,
+        "url": f"/video/{name}", "duration": 1.0, "bytes": 3,
+        "placement": copy.deepcopy(ctx),
+        "objects": {"task": "obj_" + "1" * 32, "video": "obj_" + "2" * 32},
+    }
+    imagehub._video_write_meta(job)
+    meta = imagehub._video_read_meta(name)
+    assert "placement" not in meta
+    assert meta["objects"] == job["objects"]
+    # worker 真实执行路径结束清理内存 placement，保留 objects
+    center = _CenterObjects()
+    monkeypatch.setattr(imagehub, "_center_lease_post", center)
+    monkeypatch.setattr(imagehub, "_node_center_creds",
+                        lambda: ("https://center", "agent-token"))
+    monkeypatch.setattr(imagehub, "svc_alive", lambda _k, timeout=2: False)
+    with imagehub._VIDEO_JOBS_LOCK:
+        imagehub._VIDEO_JOBS[jid] = copy.deepcopy(job)
+    monkeypatch.setattr(
+        imagehub, "_video_worker_dispatch",
+        lambda jid_, _req, _vm: imagehub._video_set(jid_, status="completed"))
+    imagehub._video_worker(jid, mock.Mock())
+    with imagehub._VIDEO_JOBS_LOCK:
+        mem = dict(imagehub._VIDEO_JOBS.get(jid) or {})
+    assert mem
+    assert "placement" not in mem
+    assert mem["objects"] == job["objects"]
+    # 对象状态上报仍按全局 ID 发出
+    assert len(center.reported()) == 1
+
+
+def test_video_handoff_exception_before_the_try_does_not_leak_lease(monkeypatch):
+    """I2：handoff 后、进入 try 前抛异常不得泄漏租约引用。"""
+    _configure(monkeypatch, "h3v")
+    center = _CenterObjects()
+    monkeypatch.setattr(imagehub, "_node_center_creds",
+                        lambda: ("https://center", "agent-token"))
+    monkeypatch.setattr(imagehub, "_center_lease_post", center)
+    monkeypatch.setattr(imagehub, "_api_authed", lambda *_a, **_k: True)
+    monkeypatch.setattr(imagehub, "_model_ready", lambda _k: True)
+    monkeypatch.setattr(imagehub, "_video_worker", lambda *_a, **_k: None)
+
+    def boom(*_a, **_k):
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(imagehub, "_api_key_user", boom)
+    client = TestClient(imagehub.app, raise_server_exceptions=False)
+    r = client.post("/api/video/generations",
+                    json={"prompt": "t", "model": "tela"},
+                    headers=_headers(domain="VID", model="h3v"))
+    assert r.status_code == 500
+    assert center.calls == []
+    assert imagehub._IMG_GROUPS == {}
+    with imagehub._VIDEO_JOBS_LOCK:
+        assert imagehub._VIDEO_JOBS == {}
+    assert imagehub._img_placement_current() is None
