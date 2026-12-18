@@ -80,7 +80,7 @@ except ImportError:
     # 中心 50 不部署节点 TTS 包；节点缺失该能力时停止路径必须失败关闭。
     safe_kill = None
 
-APP_VERSION = "0.40.1"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.40.2"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-17"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -36498,11 +36498,17 @@ async def api_tts_gw(path: str, request: Request):
             if isinstance(_bd, dict) and isinstance(_bd.get("voice_id"), str):
                 _voice = _load_voice(_bd["voice_id"])
                 if _voice is not None:
-                    _oid, _oadm = _req_api_identity(
-                        request, _bd.get("apikey")
-                        if isinstance(_bd.get("apikey"), str) else None)
-                    if not _tts_voice_meta_visible(_voice, _oid, _oadm):
-                        raise HTTPException(404, "音色不存在或无权访问")
+                    # 网关目录音色 meta 无 owner 字段，归属由中心对象表校验；
+                    # 仅对带明确 owner/public 元数据的 BFF 音色做本地可见性校验
+                    _has_meta_acl = bool(
+                        str(_voice.get("owner") or "")
+                        or "public" in _voice or "visibility" in _voice)
+                    if _has_meta_acl:
+                        _oid, _oadm = _req_api_identity(
+                            request, _bd.get("apikey")
+                            if isinstance(_bd.get("apikey"), str) else None)
+                        if not _tts_voice_meta_visible(_voice, _oid, _oadm):
+                            raise HTTPException(404, "音色不存在或无权访问")
     body_model = None
     try:
         if body:
