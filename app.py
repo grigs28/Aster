@@ -29982,29 +29982,17 @@ def _tts_group_keepalive(lid, ep, key=None):
     while True:
         wait_s = 600.0
         with _TTS_LEASE_CV:
-            if stop_ev.is_set():
-                return
             entry = _TTS_GROUPS.get(key)
-            if (entry is None or str(entry.get("id") or "") != str(lid)
-                    or int(entry.get("epoch") or 0) != int(ep)):
-                threads = _TTS_GROUP_THREADS.get(key)
-                if threads and threads.get("renew") is threading.current_thread():
-                    threads.pop("renew", None)
-                return
-            if entry.get("releasing") or entry.get("stopping"):
-                # 停止放置/释放中：不得继续续租（停 worker/卸载核验后整组释放）
-                threads = _TTS_GROUP_THREADS.get(key)
-                if threads and threads.get("renew") is threading.current_thread():
-                    threads.pop("renew", None)
-                return
-            try:
-                exp = float(entry.get("expires") or 0.0)
-            except (TypeError, ValueError):
-                exp = 0.0
-            if exp > 0:
-                # 按剩余 TTL 的 1/3 提前续租（上限600s、下限5s），避免
-                # 复用临期租约后/重启恢复后等待600s期间过期转入unknown
-                wait_s = max(5.0, min(600.0, (exp - time.time()) / 3.0))
+            if (entry is not None and str(entry.get("id") or "") == str(lid)
+                    and int(entry.get("epoch") or 0) == int(ep)):
+                try:
+                    exp = float(entry.get("expires") or 0.0)
+                except (TypeError, ValueError):
+                    exp = 0.0
+                if exp > 0:
+                    # 按剩余 TTL 的 1/3 提前续租（上限600s、下限5s），避免
+                    # 复用临期租约后/重启恢复后等待600s期间过期转入unknown
+                    wait_s = max(5.0, min(600.0, (exp - time.time()) / 3.0))
         if stop_ev.wait(wait_s):
             return
         with _TTS_LEASE_CV:
