@@ -80,7 +80,7 @@ except ImportError:
     # 中心 50 不部署节点 TTS 包；节点缺失该能力时停止路径必须失败关闭。
     safe_kill = None
 
-APP_VERSION = "0.40.0"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.40.1"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-17"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -3677,7 +3677,7 @@ def _forward_voice_info_usable(info, owner, is_admin):
 
 async def _forward_voice_consistent_servers(request, local_id, owner,
                                             is_admin, *, domain="TTS",
-                                            state=None):
+                                            state=None, require_usable=True):
     """TTS 音色双机强一致校验：所有存活 TTS 节点都存在且内容哈希一致时
     返回全部节点集合；缺失/不一致 fail-closed；旧节点无哈希能力返回 None
     回退旧单节点亲和逻辑。"""
@@ -3722,7 +3722,8 @@ async def _forward_voice_consistent_servers(request, local_id, owner,
             reason="voice_sync_missing")
     hashes = set()
     for sid, info in exists:
-        if not _forward_voice_info_usable(info, owner, is_admin):
+        if require_usable and not _forward_voice_info_usable(
+                info, owner, is_admin):
             raise _ForwardRouteError(
                 403, "音色存在但无权使用", reason="input_location")
         h = str(info.get("content_hash") or "")
@@ -3756,8 +3757,10 @@ async def _forward_voice_resolve_servers(value, *, owner, is_admin,
             exc.status_code, str(exc.detail or "输入对象不存在或无权访问"),
             reason="input_location")
     if servers:
+        # 已由中心对象表完成 owner/可见性鉴权，这里只校验双机文件一致
         consistent = await _forward_voice_consistent_servers(
-            request, value, owner, is_admin, domain=domain, state=state)
+            request, value, owner, is_admin, domain=domain, state=state,
+            require_usable=False)
         return consistent if consistent else servers
     rows = _forward_voice_object_rows(value)
     if rows:
@@ -3878,7 +3881,7 @@ async def _forward_resolve_input_servers(fields, *, owner, is_admin,
         for local_id in dict.fromkeys(expand_voice_ids):
             consistent = await _forward_voice_consistent_servers(
                 request, local_id, owner, is_admin, domain=domain,
-                state=state)
+                state=state, require_usable=False)
             if consistent and inter <= consistent:
                 inter = consistent
     return (inter, rewrite_map) if return_map else inter
