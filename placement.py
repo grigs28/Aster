@@ -706,17 +706,17 @@ def _candidate_rank_key(item: dict):
         server_leases = int(item.get("server_active_leases") or 0)
     except (TypeError, ValueError):
         server_leases = 0
-    if _candidate_is_filling(item):
-        return (0, rem, server_leases, pressure, oldest,
-                0 if is_hot else 1)
     try:
-        last_used = float(item.get("last_used_at") or 0.0)
+        server_last = float(item.get("server_last_used_at") or 0.0)
     except (TypeError, ValueError):
-        last_used = 0.0
-    # 空闲组按最久未使用优先（含从未使用=0），同时间再按容量大者优先，
-    # 让 70/71 空闲缓存组/新组轮流承接，而不是固定压在一台上。
-    return (1, last_used, -rem, server_leases, pressure,
-            oldest, 0 if is_hot else 1)
+        server_last = 0.0
+    # 跨服务器按最久未使用轮转（让 70/71 都承接任务）；同一服务器内
+    # 仍按组填满优先（活跃/在途组先填满，其次容量大者），兼顾单组 work 填满。
+    if _candidate_is_filling(item):
+        return (server_last, 0, rem, server_leases, pressure, oldest,
+                0 if is_hot else 1)
+    return (server_last, 1, -rem, server_leases, pressure, oldest,
+            0 if is_hot else 1)
 
 
 def rank_candidates(candidates: Any, now: Any, rng=None):

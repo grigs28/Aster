@@ -188,24 +188,28 @@ class PlacementCapacityTests(CapacityBase):
         # 在途占用参与排序：已有任务/租约的 g0 仍在 g1 之前，直到填满
         self.assertEqual([c["group_id"] for c in cands], [g0, g1])
 
-    def test_three_gpu_groups_fill_one_gpu_work_then_next_group(self):
-        # 01 GPU0 4 work；02 GPU0/1 各 4 work：先发满 01 GPU0 再开 02 组
+    def test_three_gpu_groups_server_lru_rotate_and_fill_group_capacity(self):
+        # 01 GPU0 4 work；02 GPU0/1 各 4 work：跨服务器按 LRU 轮转（两台都接任务），
+        # 同服务器内仍先把当前 GPU 组填满 4 work 再开同机下一组
         self._add_asr_server("srv-ai01", gpus=(0,), per_card=4)
         self._add_asr_server("srv-ai02", gpus=(0, 1), per_card=4)
-        g01 = placement.make_group_id("ASR", MODEL, [0])
         results = self._places(12, wait_s=1.0)
         ok = [r for r in results if isinstance(r, dict)]
         self.assertEqual(len(ok), 12, results)
-        # 前 4 个连续填满 01 GPU0，之后才轮到 02 的组
-        self.assertTrue(all(
-            r["server_id"] == "srv-ai01" and r["group_id"] == g01
-            for r in ok[:4]), ok[:4])
-        self.assertEqual(len(set(r["lease_id"] for r in ok[:4])), 1)
+        # 前两个请求分别落到两台服务器，避免单机空闲
+        self.assertEqual({r["server_id"] for r in ok[:2]},
+                         {"srv-ai01", "srv-ai02"})
         counts = Counter((r["server_id"], r["group_id"]) for r in ok)
         self.assertEqual(sorted(counts.values()), [4, 4, 4])
         self.assertEqual(len(counts), 3)
-        # 第 5 个开始才出现 01 之外的新组
-        self.assertNotEqual(ok[4]["server_id"], "srv-ai01")
+        # 每个组内 4 个请求共享同一不可变租约；01 仅 1 个组，02 两个 GPU 组均被填满
+        for (sid, gid) in counts:
+            rows = [r for r in ok
+                    if r["server_id"] == sid and r["group_id"] == gid]
+            self.assertEqual(len(rows), 4, (sid, gid))
+            self.assertEqual(len(set(r["lease_id"] for r in rows)), 1)
+        self.assertEqual(sum(1 for (sid, _g) in counts if sid == "srv-ai01"), 1)
+        self.assertEqual(sum(1 for (sid, _g) in counts if sid == "srv-ai02"), 2)
 
     def test_heartbeat_active_group_stays_first_until_capacity_full(self):
         self._add_asr_server("srv-ai01", gpus=(0,), per_card=4)
