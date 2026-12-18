@@ -1,5 +1,10 @@
 ImageHub
 
+2026-12-19  v0.40.15 修复中心 /api/status 仍返回单节点 TTS 队列（0.40.14 聚合未生效）：
+- 根因：中心 `/api/status`、`/api/status/detail` 在 `_center_forward` 中间件中按 `_FORWARD_PREFIXES` 经 `IMAGEHUB_DOMAIN_URL` 转发到 70 节点，0.40.14 加在中心本地 `api_status`/`api_status_detail` 里的聚合分支从未被命中。
+- 修复：`_center_forward_authorized` 对中心 GET `/api/status`、`/api/status/detail` 仍复用节点响应的 loaded/queue/pools/GPU 等既有字段，但读取 200 JSON 后把 `tts_queue` 覆盖为全集群聚合值（`_cluster_tts_queue_snapshot`），同步 `domains.TTS` 状态或 detail 的 `tts.{hot,loading,running,waiting}`；节点不可达或非 JSON 时保持原响应/错误行为，响应加 `Cache-Control: no-store`；不改变节点本机 UI 和 deploy gate。
+- 测试：新增 `_merge_cluster_tts_status` 覆盖节点字段保留、TTS 域状态/详情摘要、聚合为 None 不伪造状态，及中间件 `/api/status` 转发响应覆盖聚合队列/保留节点字段回归测试；此前 0.40.14 聚合/严格校验/并发/前端标签与 tooltip 测试继续通过；完整 pytest `10 failed / 1910 passed / 603 subtests`（10 项恰为既有基线）。
+
 2026-12-18  v0.40.14 修复中心 UI“队列：TTS 运行 4/4”口径错误与单节点快照问题：
 - 前端顶部队列 chip 原先把 `active/waiting` 渲染成 `TTS 运行 ${active}/${waiting}`（形如 4/4 容易被误读为容量 4/4），改为明确 `TTS 运行 X · 等待 Y`；仪表盘 TTS 运行/等待改为聚合各 target 求和，不再按单 target key 取数。
 - 中心 `/api/status` 与 `/api/status/detail` 的 TTS 队列改为聚合全部启用 TTS 节点的本地网关队列（经 Agent 代理读取各节点 BFF `/api/status` 的 `tts_queue`），不再只显示中心单目标/单节点快照；同名 group 跨节点用 `@server_id` 区分，`hot`/`loading`/等待数均聚合；不可达节点跳过、全部不可达返回 None；节点本地 UI 仍显示本机队列。

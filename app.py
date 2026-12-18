@@ -80,7 +80,7 @@ except ImportError:
     # 中心 50 不部署节点 TTS 包；节点缺失该能力时停止路径必须失败关闭。
     safe_kill = None
 
-APP_VERSION = "0.40.14"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.40.15"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-18"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -8216,6 +8216,48 @@ async def _center_forward_authorized(request: Request, call_next, path: str,
             lease.worker_done()
             return JSONResponse({"error": "上游响应非法",
                                  "reason": "unconfirmed_failure"},
+                                status_code=502)
+        if (request.method == "GET" and placement_guard is None
+                and not extra_guards
+                and str(path or "").rstrip("/") in (
+                    "/api/status", "/api/status/detail")
+                and int(status or 0) == 200):
+            # 中心 UI 的 /api/status 仍转发到节点获取 loaded/queue/GPU 等
+            # 既有字段，但 TTS 队列必须替换为全集群聚合值（不再只显示单节点）。
+            try:
+                body = await run_in_threadpool(
+                    _forward_read_body_bounded_sync, resp, 4 * 1024 * 1024)
+            except asyncio.CancelledError:
+                _forward_close_and_release(resp, lease.worker_done)
+                raise
+            except Exception:
+                body = None
+            if body is not None:
+                try:
+                    data = json.loads(body.decode("utf-8"))
+                except Exception:
+                    data = None
+                if isinstance(data, dict) and (
+                        "tts_queue" in data or "loaded" in data
+                        or "tts" in data):
+                    agg = await run_in_threadpool(_cluster_tts_queue_snapshot)
+                    data = _merge_cluster_tts_status(
+                        data, agg,
+                        detail=(str(path or "").rstrip("/")
+                                == "/api/status/detail"))
+                    _forward_close_and_release(resp, lease.worker_done)
+                    out_headers = {k: v for k, v in out_headers.items()
+                                   if k.lower() != "content-length"}
+                    out_headers["Cache-Control"] = "no-store"
+                    return Response(
+                        content=json.dumps(data, ensure_ascii=False).encode("utf-8"),
+                        status_code=status, headers=out_headers,
+                        media_type=ctype or "application/json")
+                _forward_close_and_release(resp, lease.worker_done)
+                return Response(content=body, status_code=status,
+                                headers=out_headers, media_type=ctype)
+            _forward_close_and_release(resp, lease.worker_done)
+            return JSONResponse({"error": "上游响应读取失败"},
                                 status_code=502)
         _all_guards = ([placement_guard] if placement_guard is not None
                        else []) + list(extra_guards)
@@ -39301,6 +39343,46 @@ def _cluster_tts_queue_snapshot(timeout=2.0):
         "targets": targets, "loading": loading,
         "loading_total": loading_total,
     }
+
+
+def _merge_cluster_tts_status(payload, agg, detail=False):
+    """把中心聚合的集群 TTS 队列覆盖进节点 /api/status 响应。
+
+    保留节点原有 loaded/queue/pools/GPU 等字段（中心 UI 兼容），仅将
+    tts_queue 替换为全集群聚合值，并同步 TTS 域状态/详情 tts 摘要。
+    """
+    if not isinstance(payload, dict):
+        return payload
+    payload["tts_queue"] = agg
+    tv = (agg or {}).get("targets") if isinstance(agg, dict) else {}
+    tv = tv if isinstance(tv, dict) else {}
+    running = 0
+    waiting = 0
+    for v in tv.values():
+        if isinstance(v, dict):
+            running += int(v.get("active") or 0)
+            waiting += int(v.get("waiting") or 0)
+    if detail:
+        tt = dict(payload.get("tts") or {}) if isinstance(
+            payload.get("tts"), dict) else {}
+        tt["hot"] = agg.get("hot") if isinstance(agg, dict) else None
+        tt["loading"] = (int(agg.get("loading_total") or 0)
+                         if isinstance(agg, dict) else 0)
+        tt["running"] = running
+        tt["waiting"] = waiting
+        payload["tts"] = tt
+    else:
+        doms = payload.get("domains")
+        if isinstance(doms, dict) and isinstance(agg, dict):
+            if running > 0:
+                doms["TTS"] = "busy"
+            elif int(agg.get("loading_total") or 0) > 0:
+                doms["TTS"] = "loading"
+            elif agg.get("hot"):
+                doms["TTS"] = "ready"
+            else:
+                doms["TTS"] = "stopped"
+    return payload
 
 
 @app.get("/api/status")

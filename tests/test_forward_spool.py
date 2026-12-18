@@ -1282,6 +1282,40 @@ class CenterForwardSpoolTests(_SeedKeyMixin, unittest.TestCase):
             p.stop()
         self._drop_key()
 
+    def test_center_status_overrides_tts_queue_with_cluster_aggregate(self):
+        node_status = {
+            "loaded": "qwen", "queue": {"waiting": 1},
+            "domains": {"IMG": "ready", "TTS": "stopped"},
+            "tts_queue": {"hot": None, "targets": {}},
+        }
+        agg = {"current": "indextts2", "hot": "indextts2",
+               "waiting": 4, "limit": 1000,
+               "targets": {"indextts2@group:g@srv-70": {
+                   "active": 2, "waiting": 4, "concurrency": 2,
+                   "oldest_wait_s": 1.0}},
+               "loading": {}, "loading_total": 0}
+        resp = _StreamResp([json.dumps(node_status).encode()])
+        opener = _Opener(resp)
+        req, _ = _make_request("/api/status", method="GET", chunks=[])
+
+        async def go():
+            with mock.patch.object(imagehub, "_cluster_tts_queue_snapshot",
+                                   return_value=agg):
+                r = await imagehub._center_forward(
+                    req, lambda r: (_ for _ in ()).throw(
+                        AssertionError("call_next should not run")))
+                return r, await _collect_response(r)
+
+        with mock.patch.object(imagehub, "_AGENT_OPENER", opener):
+            r, body = asyncio.run(go())
+        self.assertEqual(r.status_code, 200)
+        data = json.loads(body)
+        self.assertEqual(data["loaded"], "qwen")
+        self.assertEqual(data["queue"], {"waiting": 1})
+        self.assertEqual(data["tts_queue"], agg)
+        self.assertEqual(data["domains"], {"IMG": "ready", "TTS": "busy"})
+        self.assertEqual(r.headers.get("cache-control"), "no-store")
+
     def test_pre_auth_before_any_spool_or_body_consumption(self):
         # 无可预验身份 + multipart 大请求：必须在读取/暂存前 401
         opener = _Opener(_StreamResp([b'{"ok":true}']))

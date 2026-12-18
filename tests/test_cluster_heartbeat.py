@@ -2713,6 +2713,35 @@ class ClusterTtsQueueAggregateTests(unittest.TestCase):
         self.assertEqual(res["tts"]["running"], 2)
         self.assertEqual(res["tts"]["waiting"], 4)
 
+    def test_merge_cluster_tts_status_preserves_node_fields_and_overrides_tts(self):
+        agg = {"current": "indextts2", "hot": "indextts2",
+               "waiting": 4, "limit": 1000,
+               "targets": {"indextts2@group:g@srv-70": {
+                   "active": 2, "waiting": 4, "concurrency": 2,
+                   "oldest_wait_s": 1.0}},
+               "loading": {}, "loading_total": 0}
+        payload = {"loaded": "qwen", "queue": {"waiting": 1},
+                   "domains": {"IMG": "ready", "TTS": "stopped"},
+                   "tts_queue": {"hot": None, "targets": {}}}
+        out = imagehub._merge_cluster_tts_status(payload, agg, detail=False)
+        self.assertIs(out, payload)
+        self.assertEqual(out["loaded"], "qwen")
+        self.assertEqual(out["queue"], {"waiting": 1})
+        self.assertEqual(out["tts_queue"], agg)
+        self.assertEqual(out["domains"], {"IMG": "ready", "TTS": "busy"})
+        detail = {"loaded": "qwen", "tts": {"hot": None, "loading": 0},
+                  "tts_queue": None}
+        out2 = imagehub._merge_cluster_tts_status(detail, agg, detail=True)
+        self.assertEqual(out2["tts_queue"], agg)
+        self.assertEqual(out2["tts"],
+                         {"hot": "indextts2", "loading": 0,
+                          "running": 2, "waiting": 4})
+        # 聚合不可达(None)时不伪造域状态
+        out3 = imagehub._merge_cluster_tts_status(
+            {"domains": {"TTS": "busy"}, "tts_queue": {"x": 1}}, None)
+        self.assertIsNone(out3["tts_queue"])
+        self.assertEqual(out3["domains"]["TTS"], "busy")
+
     def test_api_status_node_role_uses_local_gateway_snapshot(self):
         local = {"current": "indextts2", "hot": "indextts2",
                  "waiting": 1, "limit": 500,
