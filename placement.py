@@ -710,12 +710,13 @@ def _candidate_rank_key(item: dict):
         server_last = float(item.get("server_last_used_at") or 0.0)
     except (TypeError, ValueError):
         server_last = 0.0
-    # 跨服务器按最久未使用轮转（让 70/71 都承接任务）；同一服务器内
-    # 仍按组填满优先（活跃/在途组先填满，其次容量大者），兼顾单组 work 填满。
+    # 跨服务器轮转：优先活跃租约更少的服务器（把 70 的空闲容量用起来），
+    # 其次最久未使用时间；同一服务器内仍按组填满优先（活跃/在途组先填满、
+    # 剩余小者优先；空闲组容量大者优先），兼顾单组 work 填满。
     if _candidate_is_filling(item):
-        return (server_last, 0, rem, server_leases, pressure, oldest,
+        return (server_leases, server_last, 0, rem, pressure, oldest,
                 0 if is_hot else 1)
-    return (server_last, 1, -rem, server_leases, pressure, oldest,
+    return (server_leases, server_last, 1, -rem, pressure, oldest,
             0 if is_hot else 1)
 
 
