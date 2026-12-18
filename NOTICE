@@ -1,5 +1,11 @@
 ImageHub
 
+2026-12-18  v0.40.13 移除中心持久化 placement 防重放历史表与累计配额（修复 VoiceHub 批量渲染 429）：
+- 删除 `cluster_placement_attempts` 的历史写入/查询、per-owner（1024）/global（100000）累计配额、清理任务及相关环境变量；旧表不再读写，遗留行（VoiceHub Key 1084 条）不再参与准入也不再新增。
+- 仅保留 `PlacementManager` 内存活跃去重：同 `(owner, request_id, attempt_id)` 或同 `request_id` 存在未终态 placement（WAITING/DISPATCHING/DOMAIN_OWNED）时 409；终态/重启后允许同 ID 重复执行（重复就重复），不再有 7 天历史锁死或 per-owner 429；节点 `placement_id` adopt 幂等、租约/对象授权语义不变。
+- 测试：新增同 owner >1024（1100）尝试全部成功、旧表 1024 行存在不阻断且不增长、终态/重启后同 ID 允许、活跃期重复仍 409、跨 owner 隔离；更新旧防重/配额断言与 ASR 清理测试；完整 pytest `10 failed / 1900 passed / 603 subtests`（10 项恰为既有基线 library_perf 2、tts_bff 2、tts_history 6）。
+- 文件：`app.py`（版本 0.40.13）、`placement_runtime.py`、接口回源矩阵元数据/JSONL、规则文档与测试；部署记录见后续补记。
+
 2026-12-18  v0.40.12 统一中心放置为“按 GPU 组 work 数循环全部分发、节点队列执行”（所有域 TTS/IMG/VID/ASR/OCR/PADDLEOCR 统一）：
 - 中心 `_cluster_placement_candidates` 去掉本域组 active/inflight 容量过滤（remaining_capacity 仅作观测），只保留基础健康/资格过滤（启用、drain、Agent/token、心跳新鲜与能力、形状/GPU、reserved_gpus 严格校验、输入位置、跨域卡占用）；移除 LRU/活跃租约数/压力/等待/热标记等复杂排序。
 - 新增固定组顺序循环游标（`_placement_cycle_*`，稳定 key `server_id → gpus → group_id`）：每组连续分配 `effective_workers`（work 数）个后切下一组并循环，18 并发 / 3 组各 2 work 立即全部分配（每组 6 个）；同域游标按 `(domain, model, input_servers 作用域)` 独立，跨批次连续；当前组不可用时按固定顺序跳到其后下一个可用组；drain/不可用组跳过；游标锁序 `_cluster_cv → _PLACEMENT_CYCLE_LOCK`，`_cluster_placement_reset_state` 清理。

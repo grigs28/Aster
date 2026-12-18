@@ -18,9 +18,11 @@
   事件循环与 notify 只做短临界区状态操作，不阻塞心跳/释放/响应。
 - 回调（候选/租约授予/释放/清理）均在 manager._lock 之外执行；需要同时
   持锁的 adopt/对象注册路径统一 `manager._lock -> _cluster_cv` 锁序。
-- `(owner, request_id, attempt_id)` 索引与持久化 tombstone 阻止同一尝试在
-  任何状态（含 ABORTED/结束态）被再次放置；显式重试必须使用新的
-  `attempt_id`；同一 `request_id` 仅当旧尝试均已结束为 ABORTED 时允许新尝试。
+- 0.40.13 起仅保留内存活跃去重：同一 `(owner, request_id, attempt_id)` 或
+  同一 `request_id` 存在未终态（WAITING/DISPATCHING/DOMAIN_OWNED）placement
+  时拒绝重复放置；终态（FINISHED/ABORTED/EXPIRED/FAILED）不再持久化历史、
+  不阻断再次放置。可选 attempt_check_fn/attempt_put_fn 回调仅为历史单元测试
+  兼容，生产 app 构造时不注入（不写数据库、无累计配额）。
 """
 from __future__ import annotations
 
@@ -1928,9 +1930,10 @@ class PlacementManager:
                 self._request_index.pop(req_key, None)
 
     def _check_attempt_allowed_locked(self, owner, request_id, attempt_id):
+        """0.40.13：仅对内存中仍在执行/等待中的 placement 去重；已终态记录
+        不阻断后续同 ID 请求（不再持久化防重放历史、不设累计配额）。"""
         key = (owner, request_id, attempt_id)
-        # 防重放 tombstone 仍在 pending（后台/超时/取消写未完成）期间，
-        # 同 key 明确拒绝复用，避免只依赖后台写留下重启重放窗口。
+        # 兼容 PlacementManager 可选持久化回调（生产构造时为 None，不启用）。
         if key in self._pending_tombstones:
             raise PlacementAttemptConflict(
                 "同一 request/attempt 的防重放记录正在持久化，禁止复用")
@@ -1939,12 +1942,9 @@ class PlacementManager:
             p = self._placements.get(pid)
             if p is None:
                 self._attempt_index.pop(key, None)
-            else:
-                # 同一 (owner, request_id, attempt_id) 任何状态都不得复用，
-                # 包括 ABORTED；重试必须使用新 attempt_id。
+            elif p["state"] not in TERMINAL_STATES:
                 raise PlacementAttemptConflict(
-                    "同一 request/attempt 已存在 placement"
-                    "（任何状态均不可复用，重试须使用新 attempt_id）")
+                    "同一 request/attempt 正在执行或等待中，不能重复放置")
         req_key = (owner, request_id)
         for other in list(self._request_index.get(req_key, set())):
             if other == pid:
@@ -1953,9 +1953,9 @@ class PlacementManager:
             if p is None:
                 self._request_index.get(req_key, set()).discard(other)
                 continue
-            if p["state"] != STATE_CENTER_ABORTED:
+            if p["state"] not in TERMINAL_STATES:
                 raise PlacementAttemptConflict(
-                    "同一 request 存在未结束或不可重试的尝试")
+                    "同一 request 存在正在执行或等待中的尝试")
 
     @staticmethod
     def _is_retryable(p) -> bool:

@@ -661,8 +661,8 @@ def _cluster_object_row(method, path):
         return _base(
             "bff", method, path, "CENTER", "center_local", "local",
             "中心DB cluster_objects表（写入全局object_id与本地四元组映射）；"
-            "校验依赖中心进程placement（内存+cluster_placement_attempts）与"
-            "cluster_leases表/内存租约",
+            "校验依赖中心进程placement（内存_placements，0.40.13 起不再持久化"
+            "cluster_placement_attempts）与cluster_leases表/内存租约",
             "token_server_id",
             NODE_TOKEN_ONLY + "；owner/domain由DOMAIN_OWNED placement推导，请求体不可指定",
             "不适用：节点凭令牌向中心注册对象索引，不按域目标转发；"
@@ -712,8 +712,9 @@ def _obj_internal_row(method, path):
 def _cluster_adopt_row(method, path):
     return _base(
         "bff", method, path, "CENTER", "center_local", "local",
-        "中心进程placement状态（内存_placements与防重放cluster_placement_attempts表）"
-        "及cluster_leases表/内存租约；不写节点业务结果",
+        "中心进程placement状态（内存_placements；0.40.13 起不再写"
+        "cluster_placement_attempts 防重放历史表）及cluster_leases表/内存租约；"
+        "不写节点业务结果",
         "local",
         NODE_TOKEN_ONLY,
         "不适用：中心本地放置/租约兑换，不按域目标转发；adopt幂等，"

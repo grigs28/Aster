@@ -1108,7 +1108,7 @@ class CenterPlacementBehaviorTests(_CenterBase):
         self.assertEqual(self.opener.requests, [])
         self.assertEqual(imagehub._forward_active_count(), 0)
 
-    def test_aborted_attempt_id_tombstone_cannot_be_reused(self):
+    def test_aborted_attempt_id_reuse_allowed_no_persistent_tombstone(self):
         import asyncio as _aio
         self._img_server("srv-a", "192.168.0.70", "tok-a", gpus=(0, 1))
         calls = []
@@ -1129,8 +1129,8 @@ class CenterPlacementBehaviorTests(_CenterBase):
             json={"prompt": "x", "model": "qwen"},
             headers={**self._session_headers(),
                      "Content-Type": "application/json"})
-        # 单候选被排除后快速失败并保留节点原 not_admitted 响应（I-R1/I-R2-1），
-        # 旧尝试仍 ABORTED 且 tombstone 已写
+        # 单候选被排除后快速失败并保留节点原 not_admitted 响应（I-R1/I-R2-1）；
+        # 0.40.13 起 ABORTED 不再持久化阻断，同 request/attempt 再次放置允许。
         self.assertEqual(r.status_code, 400, r.text)
         self.assertEqual(r.json().get("error"), "not_admitted")
         t1 = _trusted_from_request(calls[0])
@@ -1140,14 +1140,16 @@ class CenterPlacementBehaviorTests(_CenterBase):
         self.assertTrue(p1.get("reservation_released"))
 
         async def reuse():
-            with self.assertRaises(placement_runtime.PlacementAttemptConflict):
-                await imagehub._cluster_place(
-                    "IMG", "qwen", "user:1",
-                    request_id=t1["x-aster-request-id"],
-                    attempt_id=t1["x-aster-attempt-id"], ttl_s=900)
-        import placement_runtime as _pr
-        globals()["placement_runtime"] = _pr
-        _aio.run(reuse())
+            return await imagehub._cluster_place(
+                "IMG", "qwen", "user:1",
+                request_id=t1["x-aster-request-id"],
+                attempt_id=t1["x-aster-attempt-id"], ttl_s=900,
+                wait_s=0)
+        p2 = _aio.run(reuse())
+        self.assertEqual(p2["request_id"], t1["x-aster-request-id"])
+        self.assertEqual(p2["attempt_id"], t1["x-aster-attempt-id"])
+        self.assertNotEqual(p2["placement_id"], p1["placement_id"])
+        mgr.finish_placement(p2["placement_id"])
 
     def test_center_generated_ids_bounded_by_bytes(self):
         owner = "key:" + "a" * 60

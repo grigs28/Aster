@@ -2,7 +2,7 @@
 
 - _cluster_ensure 中 shape DDL/SELECT 失败不得拖垮既有租约链路；
 - 租约历史清理拆事务：shape 清理失败不得回滚已提交的 lease 删除；
-- attempts 清理失败后按退避重试，不得每 5s 刷屏重试；
+- 0.40.13 起不再持久化 placement 防重放历史表/attempts 清理；
 - release 时 per-request shape 清理失败限流并在后续 sweep 重试。
 """
 
@@ -69,7 +69,6 @@ class CleanupResilienceTests(unittest.TestCase):
         self._old_shapes = copy.deepcopy(imagehub._cluster_lease_shapes)
         self._old_sweeper = imagehub._cluster_sweeper
         self._old_epoch = copy.deepcopy(imagehub._cluster_epoch)
-        self._old_next = imagehub._cluster_placement_attempts_next_cleanup
         self._old_pending = copy.deepcopy(
             getattr(imagehub, "_PLACEMENT_LEASE_CLEANUP_STATE", None))
         imagehub.DB_PATH = os.path.join(self.dir.name, "imagehub.db")
@@ -79,7 +78,6 @@ class CleanupResilienceTests(unittest.TestCase):
         imagehub._cluster_lease_shapes.clear()
         imagehub._cluster_epoch.clear()
         imagehub._cluster_sweeper = None
-        imagehub._cluster_placement_attempts_next_cleanup = 0.0
         if hasattr(imagehub, "_PLACEMENT_LEASE_CLEANUP_STATE"):
             with imagehub._PLACEMENT_LEASE_CLEANUP_LOCK:
                 imagehub._PLACEMENT_LEASE_CLEANUP_STATE["fail_until"] = 0.0
@@ -96,7 +94,6 @@ class CleanupResilienceTests(unittest.TestCase):
         imagehub._cluster_epoch.clear()
         imagehub._cluster_epoch.update(self._old_epoch)
         imagehub._cluster_sweeper = self._old_sweeper
-        imagehub._cluster_placement_attempts_next_cleanup = self._old_next
         if hasattr(imagehub, "_PLACEMENT_LEASE_CLEANUP_STATE"):
             with imagehub._PLACEMENT_LEASE_CLEANUP_LOCK:
                 if isinstance(self._old_pending, dict):
@@ -170,10 +167,7 @@ class CleanupResilienceTests(unittest.TestCase):
             opened.append(w)
             return w
 
-        with mock.patch.object(imagehub, "db", fake_db), \
-                mock.patch.object(imagehub,
-                                  "_cluster_placement_attempts_cleanup_once",
-                                  lambda *_a, **_k: 0):
+        with mock.patch.object(imagehub, "db", fake_db):
             deleted = imagehub._cluster_lease_history_cleanup_once(now)
         self.assertEqual(deleted, 1)
         self.assertGreaterEqual(len(opened), 2)
@@ -186,40 +180,14 @@ class CleanupResilienceTests(unittest.TestCase):
         # 最高 epoch 行保留，旧 epoch 的删除已提交（未被 shape 失败回滚）
         self.assertEqual(ids, ["old-2"])
 
-    def test_attempts_cleanup_failure_backs_off(self):
-        calls = []
-
-        def fail(now=None):
-            calls.append(now)
-            raise RuntimeError("db down")
-
-        def ok(now=None):
-            calls.append(now)
-            return 0
-
+    def test_attempt_cleanup_logic_removed_from_sweep(self):
+        self.assertFalse(hasattr(
+            imagehub, "_cluster_placement_attempts_cleanup_once"))
+        self.assertFalse(hasattr(
+            imagehub, "_cluster_placement_attempts_next_cleanup"))
         with mock.patch.object(imagehub, "_cluster_placement_notify",
-                               lambda: None), \
-                mock.patch.object(
-                    imagehub, "_cluster_placement_attempts_cleanup_once",
-                    side_effect=fail):
+                               lambda: None):
             imagehub._cluster_sweep_once(now=1000.0)
-            self.assertEqual(len(calls), 1)
-            nxt = imagehub._cluster_placement_attempts_next_cleanup
-            self.assertGreater(nxt, 1000.0)
-            self.assertLessEqual(
-                nxt - 1000.0,
-                min(float(imagehub._CLUSTER_PLACEMENT_ATTEMPT_CLEANUP_INTERVAL_S),
-                    60.0))
-            # 退避期内不重复重试
-            imagehub._cluster_sweep_once(now=1001.0)
-            self.assertEqual(len(calls), 1)
-        with mock.patch.object(imagehub, "_cluster_placement_notify",
-                               lambda: None), \
-                mock.patch.object(
-                    imagehub, "_cluster_placement_attempts_cleanup_once",
-                    side_effect=ok):
-            imagehub._cluster_sweep_once(now=nxt)
-            self.assertEqual(len(calls), 2)
 
     def test_release_cleanup_failure_rate_limited_and_retried_in_sweep(self):
         attempts = []
@@ -255,10 +223,7 @@ class CleanupResilienceTests(unittest.TestCase):
             # sweep 到冷却期后重试并清理 pending
             fail["on"] = False
             with mock.patch.object(imagehub, "_cluster_placement_notify",
-                                   lambda: None), \
-                    mock.patch.object(
-                        imagehub, "_cluster_placement_attempts_cleanup_once",
-                        lambda *_a, **_k: 0):
+                                   lambda: None):
                 imagehub._cluster_sweep_once(now=200.0)
             self.assertGreaterEqual(len(attempts), 2)
             self.assertNotIn("lid-r", state["pending"])

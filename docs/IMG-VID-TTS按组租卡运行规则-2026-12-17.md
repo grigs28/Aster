@@ -35,13 +35,14 @@
 | 热组复用 | 已有同形状 active 租约且剩余容量 > 0 的组；新请求复用同一租约组（不新建租约）；中心在途 placement 占用计入 `remaining_capacity`，不能只依赖最多 5s 滞后的心跳 `active` |
 | 音色双机一致（0.39.98–0.40.0） | TTS 音色（`voice_id` + `meta.json`/`ref.wav` 或 flat `.json`/`.wav`）在 70/71 必须都存在且内容 SHA-256 一致；创建/删除任一台后经中心同步另一台，同步失败请求 503 强一致；冲突以 `srv-70` 为准覆盖 71（旧文件备份到 `tts_voices_voice_sync_backup`）；中心放置用 `/api/internal/tts/voice-probe` 的 `content_hash/hash_supported` 校验全部存活 TTS 节点，一致时 `input_servers` 同时包含 70/71，缺失/不一致 fail-closed 503。现有音色采用双向并集、70 权威冲突覆盖 |
 | 填满优先（0.39.95） | 候选组一旦开始承载任务/租约（active/queue/inflight/hot/已加载），持续优先该组直到 `remaining_capacity` 用尽；多组半满时优先剩余最小（最快填满）的组；组满后才选下一个空闲组。例：01 GPU0 4 work、02 GPU0/1 各 4 work 时，前 4 个请求都租/复用 01 GPU0 同组租约，第 5 个起才租第二个 GPU 组。**（0.40.12 起由下方“统一循环投放”取代）** |
+| 放置去重（0.40.13） | 移除持久化 `cluster_placement_attempts` 防重放历史写入/查询与 per-owner/global 累计配额（旧表不再读写，遗留行不参与准入）；仅保留 `PlacementManager` 内存中对未终态 placement（WAITING/DISPATCHING/DOMAIN_OWNED）的同 `(owner, request_id, attempt_id)` / 同 `request_id` 去重（并发 409）；节点 `placement_id` adopt 幂等与对象授权语义保持；重复请求/终态后同 ID 允许重复执行（重复就重复），无 429 累计限制 |
 | 统一循环投放（0.40.12） | 所有域（TTS/IMG/VID/ASR/OCR/PADDLEOCR）统一：中心只保留基础健康/资格过滤（启用、非 drain、Agent/token、心跳新鲜与能力、形状/GPU、输入位置、跨域卡占用）；不再按本域组 active/inflight 容量在中心截留请求。候选按稳定固定顺序（`server_id → gpus → group_id`）排序，每组连续分配其 `effective_workers`（work 数）个后切下一组并循环（如 3 组各 2 work、18 并发 → 每组 6 个全部立即下发），节点自身队列负责排队与实际并发；没有可用租约/候选仍保持等待；全部卡被 TTS 活跃租约占满时 IMG 请求等待释放，不抢占、不直接报错 |
 
 ## 3. 当前现状（0.39.89–0.39.93 已部署，2026-12-18）
 
 ### 3.1 已具备
 
-- **中心**：`placement.group_candidates` 生成不可变组候选（`cards=1` 每卡一组、`cards>1` 同机组合、缺卡无候选、容量按 `workers_map`/`concurrency`）；`rank_candidates` 动态打分；`PlacementManager` 独立等待、预分配、adopt、tombstone；在途 placement 占用计入组剩余容量；节点模型级心跳（`models[]`）5s 节拍、15s 失效；0.39.83 起删除 `domain_targets` 静态路由与受管域 `DOMAIN_URL` 回退；0.39.87 起 IMG/VID/TTS/ASR 业务路由按模型级候选/中心放置；0.39.89 起 `queue_sched` 支持组目标 `direct:<model>:<gid>` 并行准入与组容量并发。
+- **中心**：`placement.group_candidates` 生成不可变组候选（`cards=1` 每卡一组、`cards>1` 同机组合、缺卡无候选、容量按 `workers_map`/`concurrency`）；0.40.12 起固定组顺序/work 数循环投放（`_placement_cycle_order`），0.40.13 起移除持久化防重放表并仅保留内存活跃 placement 去重；`PlacementManager` 独立等待、预分配、adopt；在途 placement 占用计入组剩余容量；节点模型级心跳（`models[]`）5s 节拍、15s 失效；0.39.83 起删除 `domain_targets` 静态路由与受管域 `DOMAIN_URL` 回退；0.39.87 起 IMG/VID/TTS/ASR 业务路由按模型级候选/中心放置；0.39.89 起 `queue_sched` 支持组目标 `direct:<model>:<gid>` 并行准入与组容量并发。
 - **节点 BFF**：`_img_group_*`（IMG/VID adopt、按组形状校验、绑定真实服务用卡、请求引用、续期、释放核验与重试）、`_tts_group_*`（TTS 组 adopt、网关 group scope `hard/hold` 卸载与健康核验；0.39.96 起 `users==0` 保留缓存租约，域切换/显式卸载时整组释放）、`_asr_group_*`（ASR 单卡组按容量运行）；跨域让路按目标 GPU 冲突收敛；受信 `X-Aster-*` 头只由中心注入、客户端同名头剥离。外部未租约 GPU 进程清理仅域切换触发（`_gpu_clear_for_lease(gpus, domain)`），同域已有缓存/租约不重复清显存。
 - **0.39.88 释放核验修复（代码 HEAD `7338f2f`，已部署 50/71/70）**：`_asr_group_release_verified` 只按 ASR worker 标记判定残留；`_tts_gpu_release_verified` 按 TTS 标记判定；IMG `_img_group_gpus_clear` 按 IMG/VID 服务 argv 标记（含共享 `kandinsky6_service:app`、ComfyUI 路径）判定；同卡常驻外部 MinerU/PaddleOCR/ComfyUI 不再误阻塞本域组释放；`nvidia-smi` 不可用、argv 不可读/为空、标记计算异常均 fail-closed 拒绝释放。生产 ASR 多任务实测 3 卡分配、干完退租恢复、无残留租约。
 - **0.39.89 IMG/VID 多实例多组并行（已实现并部署 50/71/70，2026-12-18 00:15–00:2x）**：
