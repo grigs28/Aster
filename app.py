@@ -80,7 +80,7 @@ except ImportError:
     # 中心 50 不部署节点 TTS 包；节点缺失该能力时停止路径必须失败关闭。
     safe_kill = None
 
-APP_VERSION = "0.40.2"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.40.3"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-17"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -36508,6 +36508,15 @@ async def api_tts_gw(path: str, request: Request):
                             request, _bd.get("apikey")
                             if isinstance(_bd.get("apikey"), str) else None)
                         if not _tts_voice_meta_visible(_voice, _oid, _oadm):
+                            raise HTTPException(404, "音色不存在或无权访问")
+                    else:
+                        # 网关目录音色无 meta ACL：仅允许经中心受信放置转发
+                        # （中心已完成对象表鉴权）且来自本机 Agent/网关回调的请求
+                        _host = (getattr(getattr(request, "client", None),
+                                         "host", "") or "")
+                        if not (_tts_header_str(request, _TTS_PLACE_HEADER)
+                                and _host in ("127.0.0.1", "::1",
+                                              "localhost")):
                             raise HTTPException(404, "音色不存在或无权访问")
     body_model = None
     try:
