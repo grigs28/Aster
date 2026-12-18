@@ -1,5 +1,11 @@
 ImageHub
 
+2026-12-18  v0.40.8 修复70无任务：跨服轮转 + 清理残留unknown租约（`a62ca67`→`8ff109f`→`29e2956`，已部署 50/71/70）：
+- 0.40.5–0.40.8：TTS 缓存保留后，空闲缓存组按 LRU/跨服务器轮转；排序键 `(server_active_leases, server_last_used_at, filling tier, ...)`，跨服务器优先活跃租约更少的服务器并按最久未使用轮转；同一服务器内仍先填满当前 GPU 组再开同机下一组；`_cluster_placement_reset_state` 同步清理 LRU 时间戳。
+- 运维定位：srv-70 上有 2 条前次部署重启遗留的 `unknown` TTS 租约（`lease-6810fadfe941` epoch145、`lease-5671a06ed5a7` epoch144），中心候选 `any(unknown/draining/expired)` fail-closed 导致 70 整机无候选、始终只选 71。已通过管理员 `/api/cluster/release` 释放两条 unknown 租约（HTTP 200），70 恢复候选。
+- 验收（VoiceHub 真实业务路径 `indextts2` + `voice_id`）：连续两次请求交替分机——第 1 次 `192.168.0.70 lease/adopt 200`、耗时 40.2s（70 冷加载）；第 2 次 `192.168.0.71 lease/adopt 200`、耗时 2.6s（71 缓存命中），均 200；70/71 双机缓存保留、均能承接。
+- 测试：完整 pytest 10 项既有基线失败/1892 passed/598 subtests（0.40.7）；0.40.8 聚焦 174 passed/272 subtests；独立审查 Approved（仅 Minor：reset 清理与注释已在 0.40.7 修复）。
+
 2026-12-18  v0.40.4 安全复审收口：无 meta ACL 的网关音色仅在携带中心受信 `X-Aster-Placement-Id` 的转发请求中放行（且节点 5569 只经本机 Agent 鉴权代理），其余本地可见性仍 fail-closed；已部署 50/71/70（HEAD `2fe2255`），VoiceHub 真实 Key 合成复测 200（28238 bytes）。
 
 2026-12-18  v0.40.2 修复VoiceHub音色403/404并恢复71掺流（`ec60f92`→`69084bf`，已部署 50/71/70）：
