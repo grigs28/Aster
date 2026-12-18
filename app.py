@@ -80,7 +80,7 @@ except ImportError:
     # 中心 50 不部署节点 TTS 包；节点缺失该能力时停止路径必须失败关闭。
     safe_kill = None
 
-APP_VERSION = "0.40.10"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.40.11"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-17"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -19839,25 +19839,11 @@ def _cluster_acquire(server_id, domain, gpus, workers, mem, ttl_s, wait_s,
                             updated["expires_at"] = new_exp
                             _cluster_write_lease(updated)
                             l["expires_at"] = new_exp
-                            try:
-                                pm = globals().get("_placement_manager_instance")
-                                if pm is not None:
-                                    pm.renew_lease_placements(
-                                        l["lease_id"], int(l["epoch"]),
-                                        new_exp)
-                            except Exception:
-                                logger.warning(
-                                    "复用租约续期 placement 失败 lease=%s",
-                                    l.get("lease_id"), exc_info=True)
-                            try:
-                                _cluster_object_grant_extend(
-                                    l["lease_id"], int(l["epoch"]),
-                                    manager=globals().get(
-                                        "_placement_manager_instance"))
-                            except Exception:
-                                logger.warning(
-                                    "复用租约续期对象授权失败 lease=%s",
-                                    l.get("lease_id"), exc_info=True)
+                            # 注意：禁止在持有 _cluster_cv 时调用 placement
+                            # manager/对象授权续期（锁序为 manager._lock ->
+                            # cluster_cv，反向会 ABBA 死锁）；placement 与对象
+                            # 授权由已鉴权的 /api/cluster/lease/renew 路径
+                            # 及节点 keepalive 按新 TTL 续期。
                 except Exception:
                     logger.warning("复用租约续期写入失败 lease=%s",
                                    l.get("lease_id"), exc_info=True)
