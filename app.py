@@ -78,7 +78,7 @@ except ImportError:
     # 中心 50 不部署节点 TTS 包；节点缺失该能力时停止路径必须失败关闭。
     safe_kill = None
 
-APP_VERSION = "0.39.93"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.39.94"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-17"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -10910,6 +10910,7 @@ def _image_release_for_asr(gpus=None):
             if comfy_stopped:
                 _state["comfy_loaded"] = None
         _save_state(None)
+        _gpu_clear_for_lease(target)
         return
     for k in _all_svc_keys():
         try:
@@ -12728,6 +12729,8 @@ def _image_session():
             if "gpus" not in str(e):
                 raise
             _tts_release_for_image()
+    if gpus is not None:
+        _gpu_clear_for_lease(gpus)
     try:
         yield
     finally:
@@ -30299,6 +30302,426 @@ def _tts_gpu_compute_apps():
         return None
 
 
+# ==================== 未租约 GPU 外部进程清理（unload → stop → kill） ====================
+# 目标 GPU 交给新的租约组前，清掉目标卡上没有租约的外部进程/容器（如 MinerU、PaddleOCR）：
+# 1) 调用外部控制器已有 unload/release 接口释放显存（不修改外部程序）；
+# 2) 仍有高显存残留则 docker stop / SIGTERM；
+# 3) 仍未释放则 docker kill / SIGKILL；
+# 不触碰 Aster 自身服务/容器（由各域释放链处理）及本机基础设施进程。
+_GPU_CLEAR_RESIDUAL_MB = 1024
+_GPU_CLEAR_MINERU_ENV = "/etc/mineru/multicard.env"
+_GPU_CLEAR_PADDLE_ENV = "/etc/paddleocr/controller.env"
+_GPU_CLEAR_ASTER_CONTAINER_PREFIXES = ("imagehub-", "raylight-")
+
+
+def _gpu_clear_read_env_file(path):
+    out = {}
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                v = v.strip()
+                if len(v) >= 2 and v[0] in "\"'" and v[-1] == v[0]:
+                    v = v[1:-1]
+                out[k.strip()] = v
+    except Exception:
+        return {}
+    return out
+
+
+def _gpu_compute_apps_with_mem():
+    """[(pid, gpu_idx, used_mb)]；nvidia-smi 不可用/输出非法返回 None。"""
+    try:
+        gpu_out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=index,uuid",
+             "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=5)
+        if gpu_out.returncode != 0:
+            return None
+        uuid_to_idx = {}
+        for line in (gpu_out.stdout or "").splitlines():
+            parts = [p.strip() for p in line.split(",")]
+            if len(parts) >= 2 and parts[0].isdigit():
+                uuid_to_idx[parts[1]] = int(parts[0])
+        app_out = subprocess.run(
+            ["nvidia-smi", "--query-compute-apps=pid,gpu_uuid,used_memory",
+             "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=5)
+        if app_out.returncode != 0:
+            return None
+        out = []
+        for line in (app_out.stdout or "").splitlines():
+            parts = [p.strip() for p in line.split(",")]
+            if len(parts) < 3:
+                continue
+            try:
+                pid = int(parts[0])
+                mem_mb = int(float(parts[2]))
+            except (TypeError, ValueError):
+                continue
+            idx = uuid_to_idx.get(parts[1])
+            if idx is None:
+                continue
+            out.append((pid, idx, mem_mb))
+        return out
+    except Exception:
+        return None
+
+
+def _proc_docker_container_id(pid):
+    try:
+        raw = open(f"/proc/{int(pid)}/cgroup", "rb").read().decode(
+            "utf-8", "ignore")
+    except Exception:
+        return ""
+    m = re.search(r"docker[-/]([0-9a-f]{12,64})\.scope", raw)
+    if m:
+        return m.group(1)
+    m = re.search(r"/docker/([0-9a-f]{12,64})(?:/|$)", raw)
+    return m.group(1) if m else ""
+
+
+def _docker_running_containers():
+    """{full_id: name}；docker ps 不可用返回 None。"""
+    bin_path = "/usr/bin/docker" if os.path.exists("/usr/bin/docker") else (
+        shutil.which("docker") or "/usr/bin/docker")
+    try:
+        r = subprocess.run(
+            [bin_path, "ps", "--no-trunc", "--format", "{{.ID}} {{.Names}}"],
+            capture_output=True, text=True, timeout=10)
+    except Exception:
+        return None
+    if r.returncode != 0:
+        return None
+    out = {}
+    for line in (r.stdout or "").splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) == 2:
+            out[parts[0]] = parts[1].split(",")[0].strip()
+    return out
+
+
+def _gpu_proc_is_aster_managed(argv):
+    """进程 argv 是否归属 Aster（含动态实例/ComfyUI）；True/False/None(不可判定)。"""
+    if not isinstance(argv, (list, tuple)) or not argv:
+        return None
+    try:
+        joined = " ".join(str(a) for a in argv)
+    except Exception:
+        return None
+    markers = (
+        "tts_service.app", "tts_multi.workers", "tts_multi.gateway",
+        "asr_multi.workers", "asr_multi/workers", "asr_multi.gateway",
+        "audiocpp_server", "/opt/ComfyUI/main.py", "ComfyUI",
+        "0_imagehub.py", "agent.py", "/opt/vLLM/imagehub", "/opt/Aster/",
+        "dockerd", "containerd", "systemd", "kthreadd",
+    )
+    if any(m in joined for m in markers):
+        return True
+    for k in list(SERVICES.keys()) + ["comfy"]:
+        try:
+            if _img_group_argv_matches_service(argv, k):
+                return True
+        except Exception:
+            return None
+    return False
+
+
+def _gpu_external_processes(gpus):
+    """返回目标 GPU 上未租约外部进程列表；nvidia-smi 不可用返回 None。"""
+    apps = _gpu_compute_apps_with_mem()
+    if apps is None:
+        return None
+    target = set(int(g) for g in gpus)
+    containers = _docker_running_containers()
+    out = []
+    for pid, idx, mem_mb in apps:
+        if idx not in target:
+            continue
+        if pid in (1, os.getpid()):
+            continue
+        try:
+            if _proc_is_kernel_or_zombie(pid) is True:
+                continue
+        except Exception:
+            pass
+        cid = _proc_docker_container_id(pid)
+        if cid:
+            name = None
+            if isinstance(containers, dict):
+                name = containers.get(cid)
+                if name is None:
+                    for cid2, nm in containers.items():
+                        if (cid.startswith(cid2) or cid2.startswith(cid)):
+                            name = nm
+                            break
+            if not name:
+                try:
+                    bin_path = ("/usr/bin/docker" if os.path.exists(
+                        "/usr/bin/docker") else (shutil.which("docker")
+                                                 or "/usr/bin/docker"))
+                    rr = subprocess.run(
+                        [bin_path, "inspect", "--format", "{{.Name}}", cid],
+                        capture_output=True, text=True, timeout=5)
+                    if rr.returncode == 0 and rr.stdout.strip():
+                        name = rr.stdout.strip().splitlines()[0].lstrip("/")
+                except Exception:
+                    name = None
+            if name and name.startswith(
+                    _GPU_CLEAR_ASTER_CONTAINER_PREFIXES):
+                continue
+            out.append({
+                "pid": int(pid), "gpu": int(idx), "mem_mb": int(mem_mb),
+                "container": name or "", "container_id": cid, "unknown": False,
+            })
+            continue
+        try:
+            argv = _read_proc_argv(pid)
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except Exception:
+            out.append({"pid": int(pid), "gpu": int(idx),
+                        "mem_mb": int(mem_mb), "container": "",
+                        "container_id": "", "unknown": True})
+            continue
+        if not argv:
+            try:
+                if _proc_is_kernel_or_zombie(pid) is True:
+                    continue
+            except Exception:
+                pass
+            if _proc_owner_status(pid) == "gone":
+                continue
+            out.append({"pid": int(pid), "gpu": int(idx),
+                        "mem_mb": int(mem_mb), "container": "",
+                        "container_id": "", "unknown": True})
+            continue
+        managed = _gpu_proc_is_aster_managed(argv)
+        if managed is True:
+            continue
+        out.append({"pid": int(pid), "gpu": int(idx),
+                    "mem_mb": int(mem_mb), "container": "",
+                    "container_id": "", "unknown": managed is None})
+    return out
+
+
+def _gpu_clear_residual(external):
+    """目标卡外部进程总残留是否仍超过可接受阈值（<=1GiB/卡）。"""
+    if not external:
+        return False
+    per_gpu = {}
+    for e in external:
+        try:
+            g = int(e.get("gpu"))
+            mb = int(e.get("mem_mb") or 0)
+        except (TypeError, ValueError):
+            return True
+        per_gpu[g] = per_gpu.get(g, 0) + max(0, mb)
+    return any(v > _GPU_CLEAR_RESIDUAL_MB for v in per_gpu.values())
+
+
+def _gpu_http_json(url, payload, headers, timeout):
+    """POST JSON 到本机回环控制接口；返回 (ok, body_or_error)。"""
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        data = json.dumps(payload or {}).encode("utf-8") if payload is not None else None
+        req = urllib.request.Request(
+            url, data=data, method="POST",
+            headers={"Content-Type": "application/json", **headers})
+        with opener.open(req, timeout=timeout) as r:
+            status = getattr(r, "status", None) or r.getcode()
+            raw = r.read(65536)
+            try:
+                body = json.loads(raw.decode("utf-8", "ignore") or "{}")
+            except Exception:
+                body = {"raw": raw[:120].decode("utf-8", "ignore")}
+            return (status in (200, 202), {"status": status, "body": body})
+    except Exception as e:
+        return (False, {"error": str(e)[:160]})
+
+
+def _gpu_try_unload_external(external, actions):
+    """尝试调用外部 OCR/PA 控制器已有 unload/release 接口（不修改外部程序）。"""
+    names = {str(e.get("container") or "").lower() for e in external}
+    if any("mineru" in n for n in names):
+        env = _gpu_clear_read_env_file(_GPU_CLEAR_MINERU_ENV)
+        token = str(env.get("MINERU_CTRL_TOKEN") or "").strip()
+        try:
+            port = int(env.get("MINERU_CTRL_LISTEN_PORT") or 5555)
+        except (TypeError, ValueError):
+            port = 5555
+        if not token:
+            actions.append("mineru_unload_no_token")
+        else:
+            ok, res = _gpu_http_json(
+                f"http://127.0.0.1:{port}/control/unload", {},
+                {"X-Control-Token": token}, timeout=25)
+            actions.append(f"mineru_unload={'ok' if ok else 'fail'}"
+                           f":{res.get('status') or res.get('error')}")
+    if any("paddle" in n for n in names):
+        env = _gpu_clear_read_env_file(_GPU_CLEAR_PADDLE_ENV)
+        listen = str(env.get("PADDLEOCR_CTRL_CONTROL_LISTEN")
+                     or "127.0.0.1:7870").strip()
+        token_file = str(env.get("PADDLEOCR_CTRL_CONTROLLER_TOKEN_FILE")
+                         or "/etc/paddleocr/controller.token").strip()
+        token = ""
+        try:
+            with open(token_file, encoding="utf-8") as f:
+                token = f.read().strip()
+        except Exception:
+            token = ""
+        if not token:
+            actions.append("paddle_unload_no_token")
+        else:
+            ok, res = _gpu_http_json(
+                f"http://{listen}/release", {"force": False},
+                {"X-Controller-Token": token}, timeout=20)
+            actions.append(f"paddle_release={'ok' if ok else 'fail'}"
+                           f":{res.get('status') or res.get('error')}")
+
+
+def _gpu_wait_external_clear(gpus, timeout_s, empty_required=False):
+    deadline = time.time() + max(0.0, float(timeout_s))
+    while True:
+        ext = _gpu_external_processes(gpus)
+        if ext is not None:
+            if empty_required:
+                if not ext:
+                    return ext
+            elif not _gpu_clear_residual(ext):
+                return ext
+        if time.time() >= deadline:
+            return ext
+        time.sleep(0.4)
+
+
+def _gpu_clear_unleased_external(gpus, unload_wait_s=10.0,
+                                 stop_wait_s=15.0, kill_wait_s=6.0):
+    """目标 GPU 租给其它域前清理未租约外部进程：unload → stop → kill。
+
+    返回 {"ok": True, "actions": [...], "skipped": ...}；无法确认清理时返回
+    {"ok": False, "detail": ...}（调用方应 fail-closed 503）。
+    """
+    target = sorted({int(g) for g in gpus
+                     if not isinstance(g, bool) and int(g) >= 0})
+    if not target:
+        return {"ok": True, "actions": []}
+    ext = _gpu_external_processes(target)
+    if ext is None:
+        return {"ok": True, "actions": [], "skipped": "probe_unavailable"}
+    if not _gpu_clear_residual(ext):
+        return {"ok": True, "actions": []}
+    actions = []
+    logger.info("GPU 清理(%s): 发现未租约外部进程 %s", target,
+                [(e.get("pid"), e.get("container") or "-", e.get("mem_mb"))
+                 for e in ext])
+    _gpu_try_unload_external(ext, actions)
+    ext = _gpu_wait_external_clear(target, unload_wait_s)
+    if ext is not None and not _gpu_clear_residual(ext):
+        logger.info("GPU 清理(%s): unload 后显存已释放 actions=%s",
+                    target, actions)
+        return {"ok": True, "actions": actions, "stage": "unload"}
+    if ext is None:
+        actions.append("probe_unavailable_after_unload")
+
+    # stop：外部容器 docker stop；非容器外部进程 SIGTERM
+    containers = {}
+    for e in ext or []:
+        name = str(e.get("container") or "")
+        cid = str(e.get("container_id") or "")
+        if name or cid:
+            containers[name or cid] = name or cid
+    pids = sorted({int(e["pid"]) for e in (ext or [])
+                   if not e.get("container") and not e.get("container_id")})
+    if containers:
+        bin_path = ("/usr/bin/docker" if os.path.exists("/usr/bin/docker")
+                    else (shutil.which("docker") or "/usr/bin/docker"))
+        for ref in sorted(containers):
+            try:
+                r = subprocess.run(
+                    [bin_path, "stop", "-t", "10", ref],
+                    capture_output=True, text=True, timeout=25)
+                actions.append(f"stop_container:{ref}={r.returncode}")
+            except Exception as e:
+                actions.append(f"stop_container:{ref}=err:{str(e)[:60]}")
+    for pid in pids:
+        try:
+            if _proc_is_kernel_or_zombie(pid) is True:
+                continue
+            os.kill(pid, signal.SIGTERM)
+            actions.append(f"term_pid:{pid}=ok")
+        except Exception as e:
+            actions.append(f"term_pid:{pid}=err:{str(e)[:60]}")
+    ext = _gpu_wait_external_clear(target, stop_wait_s, empty_required=True)
+    if ext is not None and not ext:
+        logger.info("GPU 清理(%s): stop 后显存已释放 actions=%s",
+                    target, actions)
+        return {"ok": True, "actions": actions, "stage": "stop"}
+    if ext is None:
+        actions.append("probe_unavailable_after_stop")
+
+    # kill：外部容器 docker kill；剩余外部进程 SIGKILL
+    containers2 = {}
+    for e in ext or []:
+        name = str(e.get("container") or "")
+        cid = str(e.get("container_id") or "")
+        if name or cid:
+            containers2[name or cid] = name or cid
+    pids2 = sorted({int(e["pid"]) for e in (ext or [])
+                    if not e.get("container") and not e.get("container_id")})
+    if containers2:
+        bin_path = ("/usr/bin/docker" if os.path.exists("/usr/bin/docker")
+                    else (shutil.which("docker") or "/usr/bin/docker"))
+        for ref in sorted(containers2):
+            try:
+                r = subprocess.run(
+                    [bin_path, "kill", ref],
+                    capture_output=True, text=True, timeout=15)
+                actions.append(f"kill_container:{ref}={r.returncode}")
+            except Exception as e:
+                actions.append(f"kill_container:{ref}=err:{str(e)[:60]}")
+    for pid in pids2:
+        try:
+            if _proc_is_kernel_or_zombie(pid) is True:
+                continue
+            os.kill(pid, signal.SIGKILL)
+            actions.append(f"kill_pid:{pid}=ok")
+        except Exception as e:
+            actions.append(f"kill_pid:{pid}=err:{str(e)[:60]}")
+    ext = _gpu_wait_external_clear(target, kill_wait_s, empty_required=True)
+    if ext is None:
+        logger.warning("GPU 清理(%s): kill 后探针不可用 actions=%s",
+                       target, actions)
+        return {"ok": False, "actions": actions,
+                "detail": "清理后 GPU 占用探针不可用"}
+    if ext:
+        logger.warning("GPU 清理(%s): 仍有外部进程残留 %s actions=%s",
+                       target, [(e.get("pid"), e.get("container") or "-",
+                                 e.get("mem_mb")) for e in ext], actions)
+        return {"ok": False, "actions": actions,
+                "detail": "仍有未租约外部进程占用目标 GPU"}
+    logger.info("GPU 清理(%s): kill 后显存已释放 actions=%s", target, actions)
+    return {"ok": True, "actions": actions, "stage": "kill"}
+
+
+def _gpu_clear_for_lease(gpus):
+    """租约组使用目标卡前调用：清理失败抛 503（fail-closed）。"""
+    try:
+        res = _gpu_clear_unleased_external(gpus)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(
+            503, f"清理未租约 GPU 进程失败: {str(e)[:160]}")
+    if not res.get("ok"):
+        raise HTTPException(
+            503, f"清理未租约 GPU 进程失败: {res.get('detail') or res}")
+    return res
+
+
 def _tts_gpu_release_verified(entry):
     """整组释放前的显存/进程核验：BFF worker 已停且组卡上无残留 TTS 计算进程。"""
     specs = entry.get("worker_specs") or []
@@ -37445,6 +37868,8 @@ def _image_release_core(gpus=None):
             _save_state(None)
         except Exception:
             pass
+        if gpus is not None:
+            _gpu_clear_for_lease(gpus)
         logger.info(f"TTS/ASR 请求释放图像后端({gpus}): {stopped}")
         out = {"ok": True, "stopped": stopped}
         if gpus is not None:
