@@ -4,7 +4,8 @@ ImageHub
 - 删除 `cluster_placement_attempts` 的历史写入/查询、per-owner（1024）/global（100000）累计配额、清理任务及相关环境变量；旧表不再读写，遗留行（VoiceHub Key 1084 条）不再参与准入也不再新增。
 - 仅保留 `PlacementManager` 内存活跃去重：同 `(owner, request_id, attempt_id)` 或同 `request_id` 存在未终态 placement（WAITING/DISPATCHING/DOMAIN_OWNED）时 409；终态/重启后允许同 ID 重复执行（重复就重复），不再有 7 天历史锁死或 per-owner 429；节点 `placement_id` adopt 幂等、租约/对象授权语义不变。
 - 测试：新增同 owner >1024（1100）尝试全部成功、旧表 1024 行存在不阻断且不增长、终态/重启后同 ID 允许、活跃期重复仍 409、跨 owner 隔离；更新旧防重/配额断言与 ASR 清理测试；完整 pytest `10 failed / 1900 passed / 603 subtests`（10 项恰为既有基线 library_perf 2、tts_bff 2、tts_history 6）。
-- 文件：`app.py`（版本 0.40.13）、`placement_runtime.py`、接口回源矩阵元数据/JSONL、规则文档与测试；部署记录见后续补记。
+- 文件：`app.py`（版本 0.40.13）、`placement_runtime.py`、接口回源矩阵元数据/JSONL、规则文档与测试。
+- 部署：已部署 50/71/70（HEAD `8a72729`；备份后缀 `.bak-20261218-0.40.12-before-8a72729`；三机均落位 `app.py`/`placement_runtime.py`）。维护窗口 `/tmp/aster-win-0413.Ad8WgL`：先释放 3 条空闲缓存 TTS 租约（71 epoch189、70 epoch163/164）使 active_leases=0，engage → verify 3 次空闲 → 部署 → verify 3 次空闲 → release，最终 `drain=false`；三机 `/api/version=0.40.13`、文件哈希一致、服务 active；日志仅既有启动告警（50 旧 IMG 历史回填非致命告警、70/71 缺 `ss` 命令），无新增异常。旧 `cluster_placement_attempts` 表未删除、内容未改动但新版本不再读写。
 
 2026-12-18  v0.40.12 统一中心放置为“按 GPU 组 work 数循环全部分发、节点队列执行”（所有域 TTS/IMG/VID/ASR/OCR/PADDLEOCR 统一）：
 - 中心 `_cluster_placement_candidates` 去掉本域组 active/inflight 容量过滤（remaining_capacity 仅作观测），只保留基础健康/资格过滤（启用、drain、Agent/token、心跳新鲜与能力、形状/GPU、reserved_gpus 严格校验、输入位置、跨域卡占用）；移除 LRU/活跃租约数/压力/等待/热标记等复杂排序。
