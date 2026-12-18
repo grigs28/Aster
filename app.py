@@ -80,7 +80,7 @@ except ImportError:
     # 中心 50 不部署节点 TTS 包；节点缺失该能力时停止路径必须失败关闭。
     safe_kill = None
 
-APP_VERSION = "0.39.96"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.39.97"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-17"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -20833,6 +20833,8 @@ def _cluster_placement_candidates(domain, model, *, now=None,
         if reserved_raw is None:
             reserved_raw = []
         data_allowed = (allowed_servers is None or sid in allowed_servers)
+        server_active_leases = len([
+            l for l in sid_leases if l.get("state") == "active"])
         seen_gids = set()
         for entry in raw_models:
             hb = placement.selectable_model_heartbeat(entry, updated, now)
@@ -20912,6 +20914,7 @@ def _cluster_placement_candidates(domain, model, *, now=None,
                 "effective_workers": ew,
                 "remaining_capacity": remaining,
                 "inflight_placements": inflight,
+                "server_active_leases": server_active_leases,
                 "hot": hot,
                 "active": hb["active"],
                 "queue": hb["queue"],

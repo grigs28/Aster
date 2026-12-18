@@ -701,9 +701,15 @@ def _candidate_rank_key(item: dict):
         oldest = Fraction(str(item["oldest_wait_s"]))
     is_hot = bool(item.get("hot") is True or item.get("loaded") is True)
     rem = int(item["remaining_capacity"])
+    try:
+        server_leases = int(item.get("server_active_leases") or 0)
+    except (TypeError, ValueError):
+        server_leases = 0
     if _candidate_is_filling(item):
-        return (0, rem, pressure, oldest, 0 if is_hot else 1)
-    return (1, -rem, pressure, oldest, 0 if is_hot else 1)
+        return (0, rem, server_leases, pressure, oldest,
+                0 if is_hot else 1)
+    return (1, -rem, server_leases, pressure, oldest,
+            0 if is_hot else 1)
 
 
 def rank_candidates(candidates: Any, now: Any, rng=None):
