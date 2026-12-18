@@ -1044,9 +1044,9 @@ def _bff_release_image_backends(gpus=None):
         return False
     hdrs = _bff_headers({"Authorization": f"Bearer {BFF_ADMIN_KEY}"}
                         if BFF_ADMIN_KEY else {})
-    body = {}
+    body = {"domain": "ASR"}
     if gpus is not None:
-        body = {"gpus": sorted(int(g) for g in gpus)}
+        body["gpus"] = sorted(int(g) for g in gpus)
     try:
         r = requests.post(BFF_BASE + "/api/internal/image/release", json=body,
                           timeout=120, verify=BFF_CA, headers=hdrs)

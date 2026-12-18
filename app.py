@@ -31278,7 +31278,12 @@ def _gpu_clear_for_lease(gpus, domain=None):
     if not target:
         return {"ok": True, "actions": []}
     if not dom:
-        return {"ok": True, "actions": [], "skipped": "no_domain"}
+        # 缺少 domain 的旧调用保持 fail-closed 清理，不静默跳过
+        res = _gpu_clear_unleased_external(target)
+        if not res.get("ok"):
+            raise HTTPException(
+                503, f"清理未租约 GPU 进程失败: {res.get('detail') or res}")
+        return res
     with _GPU_LAST_DOMAIN_LOCK:
         prev = [_GPU_LAST_DOMAIN.get(g) for g in target]
     if all(p == dom for p in prev):
