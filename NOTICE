@@ -1,5 +1,10 @@
 ImageHub
 
+2026-12-18  v0.40.2 修复VoiceHub音色403/404并恢复71掺流（`ec60f92`→`69084bf`，已部署 50/71/70）：
+- 0.40.1：已由中心对象表鉴权的 `voice_id` 不再做探针 meta owner 二次校验（此前普通用户 Key 被误判 403“音色存在但无权使用”）。
+- 0.40.2：网关目录音色 `meta.json` 无 owner/public 字段时不再做本地可见性误拒（此前 VoiceHub Key 被误判 404“音色不存在或无权访问”）；归属继续由中心对象表校验。
+- 验收：使用 `voicehub.env` 中真实 VoiceHub Key 调用其自有音色 `v_9bcbf17db8a8425d`（indextts2）→ HTTP 200（27214 bytes）；中心日志显示 `192.168.0.71 POST /api/cluster/lease/adopt 200`，71 已承接带 voice_id 的合成。三机版本 0.40.2；完整 pytest 10 既有基线失败/1892 passed/598 subtests（聚焦 85 passed）。
+
 2026-12-18  v0.40.0 TTS音色双机强一致已部署 50/71/70（代码 HEAD `f58d242`；提交 `ce08b91`→`6053428`→`f58d242`）：
 - 审查修复：兼容网关音色目录库（`/opt/vLLM/imagehub/tts_voices`，目录布局）与 BFF 音色库（`output/tts/voices`，flat 布局）双存储探测/导出/导入/删除；`api_tts_gw` 同步改线程池避免事件循环自锁，qwen 路径避免重复同步；节点删除改 POST 内部接口（Agent 不支持 DELETE），删除先对端后本地并处理源端；导入加锁、唯一备份名、清理旧布局、禁符号链接读取；一致性校验覆盖 drain 节点（一台 drain 时另一台仍可按双机一致结论调度）；探测/同步失败清理缓存；中心网络异常统一 503。
 - 现有音色迁移（维护窗口 drain 期间）：网关目录库双向并集 `70=3178/71=3209 only70=8 only71=39 conflicts=0` → 同步后 `70=3217/71=3217 only=0 hash_diff=0`；BFF flat 库 `70=365/71=0` → 同步后 `70=365/71=365 hash_diff=0`；MIGRATION_OK。
