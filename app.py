@@ -80,7 +80,7 @@ except ImportError:
     # 中心 50 不部署节点 TTS 包；节点缺失该能力时停止路径必须失败关闭。
     safe_kill = None
 
-APP_VERSION = "0.39.98"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.39.99"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-17"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -273,6 +273,9 @@ TTS_BATCH_ROOT = os.environ.get(
     "IMAGEHUB_TTS_BATCH_ROOT", os.path.join(TTS_OUT_DIR, "jobs"))
 TTS_VOICES_DIR = os.environ.get(
     "IMAGEHUB_TTS_VOICES", os.path.join(TTS_OUT_DIR, "voices"))
+TTS_GATEWAY_VOICES_DIR = os.environ.get(
+    "TTS_VOICES_DIR", os.path.join(BASE_DIR, "tts_voices"))
+_VOICE_SYNC_LOCK = threading.Lock()
 os.makedirs(TTS_OUT_DIR, exist_ok=True)
 os.makedirs(TTS_BATCH_ROOT, exist_ok=True)
 os.makedirs(TTS_VOICES_DIR, exist_ok=True)
@@ -16971,6 +16974,7 @@ def api_internal_tts_voice_export(voice_id: str, request: Request):
         raise HTTPException(404, "音色不存在")
     return {
         "ok": True, "voice_id": voice_id, "layout": asset["layout"],
+        "store": asset.get("store") or "gateway",
         "meta_b64": base64.b64encode(asset["meta"]).decode("ascii"),
         "ref_b64": base64.b64encode(asset["ref"]).decode("ascii"),
         "sha256": _voice_bytes_hash(asset["meta"], asset["ref"]),
@@ -17010,14 +17014,20 @@ async def api_internal_tts_voice_import(request: Request):
     want = str(obj.get("sha256") or "")
     if not want or digest != want:
         raise HTTPException(400, "音色内容哈希不匹配")
-    existing_hash = _voice_content_hash(vid)
-    if existing_hash == digest:
-        return {"ok": True, "voice_id": vid, "sha256": digest,
-                "already": True}
-    root = os.path.realpath(TTS_VOICES_DIR)
+    store = obj.get("store") if obj.get("store") in ("gateway", "bff") else (
+        "gateway" if layout == "dir" else "bff")
+    existing = _voice_read_asset(vid)
+    if existing is not None:
+        existing_hash = _voice_bytes_hash(existing["meta"], existing["ref"])
+        if (existing_hash == digest and existing["layout"] == layout
+                and existing.get("store") == store):
+            return {"ok": True, "voice_id": vid, "sha256": digest,
+                    "already": True}
+    root = os.path.realpath(
+        TTS_GATEWAY_VOICES_DIR if store == "gateway" else TTS_VOICES_DIR)
     os.makedirs(root, exist_ok=True)
     backup_root = root.rstrip(os.sep) + "_voice_sync_backup"
-    tmp_dir = os.path.join(root, f".voicesync-{vid}-{uuid.uuid4().hex[:8]}")
+    tmp_dir = os.path.join(root, f".voicesync-{vid}-{uuid.uuid4().hex[:12]}")
     try:
         os.makedirs(tmp_dir, mode=0o775)
         with open(os.path.join(tmp_dir, "meta.json"), "wb") as f:
@@ -17027,38 +17037,40 @@ async def api_internal_tts_voice_import(request: Request):
         target_dir = os.path.join(root, vid)
         target_meta = os.path.join(root, vid + ".json")
         target_ref = os.path.join(root, vid + ".wav")
-        if layout == "flat":
-            tmp_meta = os.path.join(tmp_dir, "meta.json")
-            tmp_ref = os.path.join(tmp_dir, "ref.wav")
-            for old in (target_meta, target_ref):
-                if os.path.exists(old):
-                    try:
+        uniq = uuid.uuid4().hex[:8]
+        with _VOICE_SYNC_LOCK:
+            if layout == "flat":
+                tmp_meta = os.path.join(tmp_dir, "meta.json")
+                tmp_ref = os.path.join(tmp_dir, "ref.wav")
+                os.makedirs(backup_root, exist_ok=True)
+                for old in (target_meta, target_ref):
+                    if os.path.exists(old):
+                        os.replace(old, os.path.join(
+                            backup_root,
+                            f"{vid}.{os.path.basename(old)}.{uniq}"))
+                os.replace(tmp_meta, target_meta)
+                os.replace(tmp_ref, target_ref)
+                if os.path.isdir(target_dir) and not os.path.islink(target_dir):
+                    os.replace(target_dir, os.path.join(
+                        backup_root, f"{vid}.dir.{uniq}"))
+                elif os.path.lexists(target_dir):
+                    os.unlink(target_dir)
+            else:
+                if os.path.islink(target_dir):
+                    raise HTTPException(400, "目标音色目录为符号链接")
+                if os.path.exists(target_dir):
+                    os.makedirs(backup_root, exist_ok=True)
+                    bak = os.path.join(backup_root, f"{vid}.dir.{uniq}")
+                    os.replace(target_dir, bak)
+                for old in (target_meta, target_ref):
+                    if os.path.exists(old):
                         os.makedirs(backup_root, exist_ok=True)
                         os.replace(old, os.path.join(
                             backup_root,
-                            f"{vid}.{os.path.basename(old)}."
-                            f"{int(time.time())}"))
-                    except Exception:
-                        pass
-            os.replace(tmp_meta, target_meta)
-            os.replace(tmp_ref, target_ref)
-            if os.path.isdir(target_dir) and not os.path.islink(target_dir):
-                try:
-                    os.makedirs(backup_root, exist_ok=True)
-                    os.replace(target_dir, os.path.join(
-                        backup_root, f"{vid}.dir.{int(time.time())}"))
-                except Exception:
-                    pass
-        else:
-            if os.path.islink(target_dir):
-                raise HTTPException(400, "目标音色目录为符号链接")
-            if os.path.exists(target_dir):
-                os.makedirs(backup_root, exist_ok=True)
-                bak = os.path.join(backup_root, f"{vid}.dir.{int(time.time())}")
-                os.replace(target_dir, bak)
-            os.replace(tmp_dir, target_dir)
+                            f"{vid}.{os.path.basename(old)}.{uniq}"))
+                os.replace(tmp_dir, target_dir)
         return {"ok": True, "voice_id": vid, "sha256": digest,
-                "layout": layout}
+                "layout": layout, "store": store}
     except HTTPException:
         raise
     except Exception as e:
@@ -17072,30 +17084,58 @@ async def api_internal_tts_voice_import(request: Request):
                 pass
 
 
+def _internal_voice_delete(voice_id):
+    if not _VOICE_ID_RE.fullmatch(voice_id or ""):
+        raise HTTPException(400, "voice_id 非法")
+    removed = False
+    roots = []
+    for root in (TTS_GATEWAY_VOICES_DIR, TTS_VOICES_DIR):
+        try:
+            rp = os.path.realpath(root)
+        except Exception:
+            continue
+        if rp not in roots:
+            roots.append(rp)
+    with _VOICE_SYNC_LOCK:
+        for root in roots:
+            for p in (os.path.join(root, voice_id),
+                      os.path.join(root, voice_id + ".json"),
+                      os.path.join(root, voice_id + ".wav")):
+                try:
+                    if os.path.islink(p):
+                        os.unlink(p)
+                        removed = True
+                    elif os.path.isdir(p):
+                        import shutil
+                        shutil.rmtree(p)
+                        removed = True
+                    elif os.path.exists(p):
+                        os.remove(p)
+                        removed = True
+                except Exception as e:
+                    raise HTTPException(503, f"音色删除失败: {str(e)[:120]}")
+    return {"ok": True, "voice_id": voice_id, "deleted": removed}
+
+
 @app.delete("/api/internal/tts/voices/{voice_id}")
 def api_internal_tts_voice_delete(voice_id: str, request: Request):
     _internal_node_auth(request)
-    if not _VOICE_ID_RE.fullmatch(voice_id or ""):
-        raise HTTPException(400, "voice_id 非法")
-    root = os.path.realpath(TTS_VOICES_DIR)
-    removed = False
-    for p in (os.path.join(root, voice_id),
-              os.path.join(root, voice_id + ".json"),
-              os.path.join(root, voice_id + ".wav")):
-        try:
-            if os.path.islink(p):
-                os.unlink(p)
-                removed = True
-            elif os.path.isdir(p):
-                import shutil
-                shutil.rmtree(p)
-                removed = True
-            elif os.path.exists(p):
-                os.remove(p)
-                removed = True
-        except Exception as e:
-            raise HTTPException(503, f"音色删除失败: {str(e)[:120]}")
-    return {"ok": True, "voice_id": voice_id, "deleted": removed}
+    return _internal_voice_delete(voice_id)
+
+
+@app.post("/api/internal/tts/voices/delete")
+async def api_internal_tts_voice_delete_post(request: Request):
+    _internal_node_auth(request)
+    raw = await request.body()
+    if len(raw) > 4096:
+        raise HTTPException(413, "请求体过大")
+    try:
+        obj = json.loads(raw.decode("utf-8") or "{}")
+    except Exception:
+        raise HTTPException(400, "请求体 JSON 非法")
+    if not isinstance(obj, dict):
+        raise HTTPException(400, "请求体必须是对象")
+    return _internal_voice_delete(str(obj.get("voice_id") or ""))
 
 
 @app.get("/api/internal/video/library")
@@ -26756,9 +26796,18 @@ def _cluster_tts_voice_sync(src_sid, payload):
         return {"ok": True, "voice_id": vid, "op": op, "servers": sids}
     if op == "delete":
         for sid in sids:
-            status, body = _voice_agent_http(
-                sid, "DELETE", f"/api/internal/tts/voices/{vid}", timeout=60)
-            if status not in (200, 404) or body.get("ok") is not True:
+            if sid == src_sid:
+                continue
+            try:
+                status, body = _voice_agent_http(
+                    sid, "POST", "/api/internal/tts/voices/delete",
+                    {"voice_id": vid}, timeout=60)
+            except Exception as e:
+                _voice_probe_cache_invalidate([vid])
+                raise HTTPException(
+                    503, f"节点 {sid} 删除音色请求失败: {str(e)[:120]}")
+            if status != 200 or body.get("ok") is not True:
+                _voice_probe_cache_invalidate([vid])
                 raise HTTPException(
                     503, f"节点 {sid} 删除音色失败（HTTP {status}）")
         _voice_probe_cache_invalidate([vid])
@@ -26772,9 +26821,12 @@ def _cluster_tts_voice_sync(src_sid, payload):
             order.append(sid)
     canon_sid, canon = "", None
     for sid in order:
-        status, body = _voice_agent_http(
-            sid, "GET", f"/api/internal/tts/voices/{vid}/export",
-            timeout=120)
+        try:
+            status, body = _voice_agent_http(
+                sid, "GET", f"/api/internal/tts/voices/{vid}/export",
+                timeout=60)
+        except Exception:
+            continue
         if (status == 200 and body.get("ok") is True
                 and body.get("voice_id") == vid and body.get("sha256")):
             canon_sid, canon = sid, body
@@ -26794,16 +26846,24 @@ def _cluster_tts_voice_sync(src_sid, payload):
     for sid in sids:
         if sid == canon_sid:
             continue
-        status, body = _voice_agent_http(
-            sid, "POST", "/api/internal/tts/voices/import",
-            {"voice_id": vid,
-             "layout": canon.get("layout") if canon.get("layout") in
-             ("dir", "flat") else "dir",
-             "meta_b64": canon.get("meta_b64"),
-             "ref_b64": canon.get("ref_b64"),
-             "sha256": digest}, timeout=180)
+        try:
+            status, body = _voice_agent_http(
+                sid, "POST", "/api/internal/tts/voices/import",
+                {"voice_id": vid,
+                 "layout": canon.get("layout") if canon.get("layout") in
+                 ("dir", "flat") else "dir",
+                 "store": canon.get("store") if canon.get("store") in
+                 ("gateway", "bff") else "gateway",
+                 "meta_b64": canon.get("meta_b64"),
+                 "ref_b64": canon.get("ref_b64"),
+                 "sha256": digest}, timeout=60)
+        except Exception as e:
+            _voice_probe_cache_invalidate([vid])
+            raise HTTPException(
+                503, f"节点 {sid} 音色导入请求失败: {str(e)[:120]}")
         if (status != 200 or body.get("ok") is not True
                 or body.get("sha256") != digest):
+            _voice_probe_cache_invalidate([vid])
             raise HTTPException(
                 503, f"节点 {sid} 音色同步失败（HTTP {status}）")
     _voice_probe_cache_invalidate([vid])
@@ -35668,27 +35728,44 @@ def _voice_read_asset(voice_id):
     vid = str(voice_id or "")
     if not _VOICE_ID_RE.fullmatch(vid):
         return None
-    base = os.path.join(TTS_VOICES_DIR, vid)
-    cands = []
-    if os.path.isdir(base) and not os.path.islink(base):
-        cands.append(("dir", os.path.join(base, "meta.json"),
-                      os.path.join(base, "ref.wav")))
-    if not os.path.islink(base + ".json") and not os.path.islink(base + ".wav"):
-        cands.append(("flat", base + ".json", base + ".wav"))
-    for layout, meta_p, ref_p in cands:
+    roots = [("gateway", TTS_GATEWAY_VOICES_DIR), ("bff", TTS_VOICES_DIR)]
+    seen_roots = set()
+    for store, root in roots:
         try:
-            if not (os.path.isfile(meta_p) and os.path.isfile(ref_p)):
-                continue
-            if os.path.getsize(meta_p) > 65536 or os.path.getsize(ref_p) > 25 * 1024 * 1024:
-                continue
-            with open(meta_p, "rb") as f:
-                meta_b = f.read()
-            with open(ref_p, "rb") as f:
-                ref_b = f.read()
-            return {"layout": layout, "meta": meta_b, "ref": ref_b,
-                    "meta_path": meta_p, "ref_path": ref_p}
+            rp_root = os.path.realpath(root)
         except Exception:
             continue
+        if (store, rp_root) in seen_roots:
+            continue
+        seen_roots.add((store, rp_root))
+        base = os.path.join(root, vid)
+        cands = []
+        if os.path.isdir(base) and not os.path.islink(base):
+            cands.append(("dir", os.path.join(base, "meta.json"),
+                          os.path.join(base, "ref.wav")))
+        if not os.path.islink(base + ".json") and not os.path.islink(base + ".wav"):
+            cands.append(("flat", base + ".json", base + ".wav"))
+        for layout, meta_p, ref_p in cands:
+            try:
+                if os.path.islink(meta_p) or os.path.islink(ref_p):
+                    continue
+                # 防止目录内符号链接/路径穿越读取外部文件
+                rm, rr = os.path.realpath(meta_p), os.path.realpath(ref_p)
+                root_sep = rp_root.rstrip(os.sep) + os.sep
+                if not rm.startswith(root_sep) or not rr.startswith(root_sep):
+                    continue
+                if not (os.path.isfile(meta_p) and os.path.isfile(ref_p)):
+                    continue
+                if os.path.getsize(meta_p) > 65536 or os.path.getsize(ref_p) > 25 * 1024 * 1024:
+                    continue
+                with open(meta_p, "rb") as f:
+                    meta_b = f.read()
+                with open(ref_p, "rb") as f:
+                    ref_b = f.read()
+                return {"layout": layout, "store": store, "meta": meta_b,
+                        "ref": ref_b, "meta_path": meta_p, "ref_path": ref_p}
+            except Exception:
+                continue
     return None
 
 
@@ -36113,18 +36190,7 @@ def api_tts_clone_voice_delete(voice_id: str, request: Request,
     if (_voice_read_asset(voice_id) is not None
             and not _voice_sync_notify(voice_id, "delete")):
         raise HTTPException(503, "音色删除同步失败，两台节点未一致")
-    for p in (wav, meta):
-        try:
-            os.remove(p)
-        except OSError:
-            pass
-    try:
-        d = os.path.join(TTS_VOICES_DIR, voice_id)
-        if os.path.isdir(d) and not os.path.islink(d):
-            import shutil
-            shutil.rmtree(d)
-    except Exception:
-        pass
+    _internal_voice_delete(voice_id)
     return {"ok": True}
 
 
@@ -36529,17 +36595,13 @@ async def api_tts_gw(path: str, request: Request):
                 vid = str(rd.get("id") or rd.get("voice_id") or "")
             except Exception:
                 vid = ""
-            if vid and _voice_read_asset(vid) is not None:
-                if not _voice_sync_notify(vid, "upsert"):
+            if (vid and _voice_read_asset(vid) is not None
+                    and body_model != "qwen3-tts"):
+                ok_sync = await run_in_threadpool(
+                    _voice_sync_notify, vid, "upsert")
+                if not ok_sync:
                     try:
-                        d = os.path.join(TTS_VOICES_DIR, vid)
-                        if os.path.isdir(d) and not os.path.islink(d):
-                            import shutil
-                            shutil.rmtree(d)
-                        for _p in (os.path.join(TTS_VOICES_DIR, vid + ".wav"),
-                                   os.path.join(TTS_VOICES_DIR, vid + ".json")):
-                            if os.path.exists(_p):
-                                os.remove(_p)
+                        _internal_voice_delete(vid)
                     except Exception:
                         pass
                     status = 503

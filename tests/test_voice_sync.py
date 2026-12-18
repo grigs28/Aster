@@ -97,7 +97,7 @@ def test_center_voice_sync_authority_70_wins_and_71_new_syncs(monkeypatch):
             store[sid] = {"meta": meta, "ref": ref, "sha": sha}
             return 200, {"ok": True, "voice_id": payload["voice_id"],
                          "sha256": sha}
-        if method == "DELETE":
+        if path.endswith("/delete"):
             store.pop(sid, None)
             return 200, {"ok": True, "deleted": True}
         return 404, {}
@@ -123,4 +123,6 @@ def test_center_voice_sync_authority_70_wins_and_71_new_syncs(monkeypatch):
     # 删除同步两台
     res = imagehub._cluster_tts_voice_sync(
         "srv-70", {"voice_id": "v_1234567890abcdef", "op": "delete"})
-    assert res["ok"] is True and store == {}
+    # 源节点本地删除由源处理器完成后执行；中心只负责对端删除
+    assert res["ok"] is True and set(store) == {"srv-70"}
+    assert "srv-71" not in store
