@@ -1,5 +1,11 @@
 ImageHub
 
+2026-12-18  v0.40.9 修复71租约到期转unknown阻塞与TTS组keepalive（`ff01a05`→`e6205ce`，已部署 50/71/70）：
+- 中心复用已有 active 租约时顺延 TTL（此前复用临期租约后 4s 即过期转 unknown，整机候选被 fail-closed 锁死，71 无任务）。
+- TTS 组 keepalive 按剩余 TTL 的 1/3 提前续租（上限600s、最小值5s），避免重启/复用临期租约后在600s等待期内过期。
+- 现场清理：释放 71 unknown 租约 `lease-0089d503807c/184`、70 active 租约 146/147、71 active 185，并重启 70/71 BFF 清掉旧内存组，恢复双机候选。
+- 验收：连续两次 `indextts2+voice_id` 请求均 200、交替分机（20:22:56 `192.168.0.71 adopt 200` → 20:23:01 `192.168.0.70 adopt 200`），VoiceHub 请求同时 200。
+
 2026-12-18  v0.40.8 修复70无任务：跨服轮转 + 清理残留unknown租约（`a62ca67`→`8ff109f`→`29e2956`，已部署 50/71/70）：
 - 0.40.5–0.40.8：TTS 缓存保留后，空闲缓存组按 LRU/跨服务器轮转；排序键 `(server_active_leases, server_last_used_at, filling tier, ...)`，跨服务器优先活跃租约更少的服务器并按最久未使用轮转；同一服务器内仍先填满当前 GPU 组再开同机下一组；`_cluster_placement_reset_state` 同步清理 LRU 时间戳。
 - 运维定位：srv-70 上有 2 条前次部署重启遗留的 `unknown` TTS 租约（`lease-6810fadfe941` epoch145、`lease-5671a06ed5a7` epoch144），中心候选 `any(unknown/draining/expired)` fail-closed 导致 70 整机无候选、始终只选 71。已通过管理员 `/api/cluster/release` 释放两条 unknown 租约（HTTP 200），70 恢复候选。
