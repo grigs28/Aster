@@ -80,7 +80,7 @@ except ImportError:
     # 中心 50 不部署节点 TTS 包；节点缺失该能力时停止路径必须失败关闭。
     safe_kill = None
 
-APP_VERSION = "0.39.99"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.40.0"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-17"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -3681,10 +3681,28 @@ async def _forward_voice_consistent_servers(request, local_id, owner,
     """TTS 音色双机强一致校验：所有存活 TTS 节点都存在且内容哈希一致时
     返回全部节点集合；缺失/不一致 fail-closed；旧节点无哈希能力返回 None
     回退旧单节点亲和逻辑。"""
+    # 一致性检查覆盖所有已配置的 TTS 节点（含暂时 drain 的节点），
+    # 保证一台 drain 时其余节点仍能按双机一致结论获得调度候选
+    nodes = []
     try:
-        nodes = _forward_live_domain_servers(domain, require_capability=True)
+        for sid, server in _cluster_server_entries():
+            if _forward_local_excluded(sid):
+                continue
+            if not isinstance(server, dict):
+                continue
+            if server.get("enabled", True) is not True:
+                continue
+            if not _cluster_domain_cfg_enabled(server, domain):
+                continue
+            nodes.append((sid, server))
     except Exception:
         nodes = []
+    if len(nodes) < 2:
+        try:
+            nodes = _forward_live_domain_servers(domain,
+                                                 require_capability=True)
+        except Exception:
+            nodes = []
     if len(nodes) < 2:
         return None
     infos = await _forward_probe_nodes_voice_info(
