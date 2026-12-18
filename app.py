@@ -80,7 +80,7 @@ except ImportError:
     # 中心 50 不部署节点 TTS 包；节点缺失该能力时停止路径必须失败关闭。
     safe_kill = None
 
-APP_VERSION = "0.40.8"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.40.9"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-17"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -19826,6 +19826,18 @@ def _cluster_acquire(server_id, domain, gpus, workers, mem, ttl_s, wait_s,
                 continue
             if (l["gpus"] == gpus and int(l["workers"]) == workers
                     and int(l["mem_budget_mb"]) == mem):
+                # 复用已有 active 租约时顺延 TTL，避免缓存租约临近过期时
+                # 被复用后立即过期转入 unknown 阻塞整机候选。
+                try:
+                    ttl_i = int(ttl_s or 0)
+                    if ttl_i > 0:
+                        updated = dict(l)
+                        updated["expires_at"] = time.time() + ttl_i
+                        _cluster_write_lease(updated)
+                        l["expires_at"] = updated["expires_at"]
+                except Exception:
+                    logger.warning("复用租约续期写入失败 lease=%s",
+                                   l.get("lease_id"), exc_info=True)
                 return l
             raise ValueError("同组已有租约但形状不一致")
         # 同组并发/重试共享本组 waiter；不同组各自独立，不得合并/求并集。
@@ -29968,8 +29980,7 @@ def _tts_group_keepalive(lid, ep, key=None):
     with _TTS_LEASE_CV:
         stop_ev = _tts_group_stop_event_locked(key)
     while True:
-        if stop_ev.wait(600):
-            return
+        wait_s = 600.0
         with _TTS_LEASE_CV:
             if stop_ev.is_set():
                 return
@@ -29982,6 +29993,31 @@ def _tts_group_keepalive(lid, ep, key=None):
                 return
             if entry.get("releasing") or entry.get("stopping"):
                 # 停止放置/释放中：不得继续续租（停 worker/卸载核验后整组释放）
+                threads = _TTS_GROUP_THREADS.get(key)
+                if threads and threads.get("renew") is threading.current_thread():
+                    threads.pop("renew", None)
+                return
+            try:
+                exp = float(entry.get("expires") or 0.0)
+            except (TypeError, ValueError):
+                exp = 0.0
+            if exp > 0:
+                # 按剩余 TTL 的 1/3 提前续租（上限600s、下限5s），避免
+                # 复用临期租约后/重启恢复后等待600s期间过期转入unknown
+                wait_s = max(5.0, min(600.0, (exp - time.time()) / 3.0))
+        if stop_ev.wait(wait_s):
+            return
+        with _TTS_LEASE_CV:
+            if stop_ev.is_set():
+                return
+            entry = _TTS_GROUPS.get(key)
+            if (entry is None or str(entry.get("id") or "") != str(lid)
+                    or int(entry.get("epoch") or 0) != int(ep)):
+                threads = _TTS_GROUP_THREADS.get(key)
+                if threads and threads.get("renew") is threading.current_thread():
+                    threads.pop("renew", None)
+                return
+            if entry.get("releasing") or entry.get("stopping"):
                 threads = _TTS_GROUP_THREADS.get(key)
                 if threads and threads.get("renew") is threading.current_thread():
                     threads.pop("renew", None)
