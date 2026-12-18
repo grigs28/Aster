@@ -1,5 +1,7 @@
 ImageHub
 
+2026-12-18  v0.40.10 安全加固已部署 50/71/70（HEAD `8f900ef`）：租约复用单调顺延 TTL（不缩短原到期、无到期保持0）并同步续期 placement/对象授权；TTS keepalive 续租失败按 60s→600s 退避，避免临期高频重试；部署后清理残留 TTS 租约（71 epoch186、70 epoch156/157）并恢复 drain=false。
+
 2026-12-18  v0.40.9 修复71租约到期转unknown阻塞与TTS组keepalive（`ff01a05`→`e6205ce`，已部署 50/71/70）：
 - 中心复用已有 active 租约时顺延 TTL（此前复用临期租约后 4s 即过期转 unknown，整机候选被 fail-closed 锁死，71 无任务）。
 - TTS 组 keepalive 按剩余 TTL 的 1/3 提前续租（上限600s、最小值5s），避免重启/复用临期租约后在600s等待期内过期。
