@@ -167,3 +167,62 @@ def test_gpu_clear_for_lease_raises_503_on_failure(monkeypatch):
     with pytest.raises(imagehub.HTTPException) as ei:
         imagehub._gpu_clear_for_lease([0])
     assert ei.value.status_code == 503
+
+
+def test_clear_external_probe_unavailable_fail_closed_on_gpu_host(monkeypatch):
+    monkeypatch.setattr(imagehub, "_gpu_compute_apps_with_mem", lambda: None)
+    monkeypatch.setattr(imagehub, "_gpu_probe_required", lambda: True)
+    res = imagehub._gpu_clear_unleased_external([0])
+    assert res["ok"] is False
+    assert "探针不可用" in res["detail"]
+
+
+def test_image_session_restores_pending_when_gpu_clear_fails(monkeypatch):
+    old = imagehub._state.get("image_pending", 0)
+    imagehub._state["image_pending"] = old
+
+    def fake_tts(*a, **k):
+        with imagehub._cond:
+            imagehub._state["image_pending"] = (
+                imagehub._state.get("image_pending", 0) + 1)
+
+    def fail_clear(gpus):
+        raise imagehub.HTTPException(503, "clear failed")
+
+    monkeypatch.setattr(imagehub, "_img_placement_current",
+                        lambda: {"gpus": [0]})
+    monkeypatch.setattr(imagehub, "_asr_release_for_image_scoped",
+                        lambda gpus: None)
+    monkeypatch.setattr(imagehub, "_tts_release_for_image", fake_tts)
+    monkeypatch.setattr(imagehub, "_gpu_clear_for_lease", fail_clear)
+    try:
+        with pytest.raises(imagehub.HTTPException):
+            with imagehub._image_session():
+                pass
+        assert imagehub._state.get("image_pending", 0) == old
+    finally:
+        imagehub._state["image_pending"] = old
+
+
+def test_clear_external_pid_identity_mismatch_skips_signal(monkeypatch):
+    monkeypatch.setattr(imagehub, "_gpu_compute_apps_with_mem",
+                        lambda: [(300, 0, 5000)])
+    monkeypatch.setattr(imagehub, "_proc_docker_container_id", lambda pid: "")
+    monkeypatch.setattr(imagehub, "_proc_is_kernel_or_zombie", lambda pid: False)
+    calls = {"n": 0}
+
+    def argv(pid):
+        calls["n"] += 1
+        # 首次探测为 external；之后每次读取都变化（模拟 PID 复用）
+        return ["python", "external.py"] if calls["n"] == 1 else [
+            "python", f"other{calls['n']}.py"]
+
+    monkeypatch.setattr(imagehub, "_read_proc_argv", argv)
+    killed = []
+    monkeypatch.setattr(imagehub.os, "kill",
+                        lambda pid, sig: killed.append((pid, sig)))
+    res = imagehub._gpu_clear_unleased_external(
+        [0], unload_wait_s=0, stop_wait_s=0, kill_wait_s=0)
+    assert res["ok"] is False
+    assert not killed
+    assert any("skip_identity" in a for a in res["actions"])

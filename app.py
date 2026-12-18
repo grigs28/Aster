@@ -12729,9 +12729,11 @@ def _image_session():
             if "gpus" not in str(e):
                 raise
             _tts_release_for_image()
-    if gpus is not None:
-        _gpu_clear_for_lease(gpus)
+    # _tts_release_for_image 成功后会递增 image_pending；清理失败也必须在
+    # finally 里归还计数，否则后续图像请求会被永久判定为忙。
     try:
+        if gpus is not None:
+            _gpu_clear_for_lease(gpus)
         yield
     finally:
         _image_done()
@@ -30332,6 +30334,62 @@ def _gpu_clear_read_env_file(path):
     return out
 
 
+def _gpu_probe_required():
+    """本机是否有真实 GPU 设备/探针：有则清理前必须成功探测（fail-closed）。"""
+    return os.path.exists("/dev/nvidia0") or bool(shutil.which("nvidia-smi"))
+
+
+def _proc_starttime(pid):
+    """读取 /proc/<pid>/stat 第 22 列 starttime；不可读返回 None。"""
+    try:
+        raw = open(f"/proc/{int(pid)}/stat", encoding="utf-8",
+                   errors="ignore").read()
+    except Exception:
+        return None
+    idx = raw.rfind(")")
+    if idx < 0:
+        return None
+    rest = raw[idx + 2:].split()
+    if len(rest) <= 19:
+        return None
+    try:
+        return int(rest[19])
+    except (TypeError, ValueError):
+        return None
+
+
+def _argv_fingerprint(argv):
+    try:
+        raw = "\x00".join(str(a) for a in argv).encode("utf-8", "ignore")
+        return hashlib.sha256(raw).hexdigest()
+    except Exception:
+        return ""
+
+
+def _gpu_pid_identity_ok(entry):
+    """发信号前复核 PID 仍是探测时的同一进程（starttime + argv 指纹）。"""
+    try:
+        pid = int(entry.get("pid") or 0)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 1 or entry.get("unknown"):
+        return False
+    start = entry.get("starttime")
+    if start is not None:
+        cur = _proc_starttime(pid)
+        if cur is None or cur != start:
+            return False
+    fp = str(entry.get("argv_hash") or "")
+    if fp:
+        try:
+            argv = _read_proc_argv(pid)
+        except Exception:
+            return False
+        if not argv or _argv_fingerprint(argv) != fp:
+            return False
+    return bool(start is not None or fp)
+
+
 def _gpu_compute_apps_with_mem():
     """[(pid, gpu_idx, used_mb)]；nvidia-smi 不可用/输出非法返回 None。"""
     try:
@@ -30504,7 +30562,9 @@ def _gpu_external_processes(gpus):
             continue
         out.append({"pid": int(pid), "gpu": int(idx),
                     "mem_mb": int(mem_mb), "container": "",
-                    "container_id": "", "unknown": managed is None})
+                    "container_id": "", "unknown": managed is None,
+                    "starttime": _proc_starttime(pid),
+                    "argv_hash": _argv_fingerprint(argv)})
     return out
 
 
@@ -30611,6 +30671,9 @@ def _gpu_clear_unleased_external(gpus, unload_wait_s=10.0,
         return {"ok": True, "actions": []}
     ext = _gpu_external_processes(target)
     if ext is None:
+        if _gpu_probe_required():
+            return {"ok": False, "actions": [],
+                    "detail": "GPU 占用探针不可用，无法确认无外部进程"}
         return {"ok": True, "actions": [], "skipped": "probe_unavailable"}
     if not _gpu_clear_residual(ext):
         return {"ok": True, "actions": []}
@@ -30634,8 +30697,6 @@ def _gpu_clear_unleased_external(gpus, unload_wait_s=10.0,
         cid = str(e.get("container_id") or "")
         if name or cid:
             containers[name or cid] = name or cid
-    pids = sorted({int(e["pid"]) for e in (ext or [])
-                   if not e.get("container") and not e.get("container_id")})
     if containers:
         bin_path = ("/usr/bin/docker" if os.path.exists("/usr/bin/docker")
                     else (shutil.which("docker") or "/usr/bin/docker"))
@@ -30647,7 +30708,13 @@ def _gpu_clear_unleased_external(gpus, unload_wait_s=10.0,
                 actions.append(f"stop_container:{ref}={r.returncode}")
             except Exception as e:
                 actions.append(f"stop_container:{ref}=err:{str(e)[:60]}")
-    for pid in pids:
+    proc_entries = [e for e in (ext or [])
+                    if not e.get("container") and not e.get("container_id")]
+    for e in proc_entries:
+        pid = int(e.get("pid") or 0)
+        if not _gpu_pid_identity_ok(e):
+            actions.append(f"term_pid:{pid}=skip_identity")
+            continue
         try:
             if _proc_is_kernel_or_zombie(pid) is True:
                 continue
@@ -30670,8 +30737,6 @@ def _gpu_clear_unleased_external(gpus, unload_wait_s=10.0,
         cid = str(e.get("container_id") or "")
         if name or cid:
             containers2[name or cid] = name or cid
-    pids2 = sorted({int(e["pid"]) for e in (ext or [])
-                    if not e.get("container") and not e.get("container_id")})
     if containers2:
         bin_path = ("/usr/bin/docker" if os.path.exists("/usr/bin/docker")
                     else (shutil.which("docker") or "/usr/bin/docker"))
@@ -30683,7 +30748,13 @@ def _gpu_clear_unleased_external(gpus, unload_wait_s=10.0,
                 actions.append(f"kill_container:{ref}={r.returncode}")
             except Exception as e:
                 actions.append(f"kill_container:{ref}=err:{str(e)[:60]}")
-    for pid in pids2:
+    proc_entries2 = [e for e in (ext or [])
+                     if not e.get("container") and not e.get("container_id")]
+    for e in proc_entries2:
+        pid = int(e.get("pid") or 0)
+        if not _gpu_pid_identity_ok(e):
+            actions.append(f"kill_pid:{pid}=skip_identity")
+            continue
         try:
             if _proc_is_kernel_or_zombie(pid) is True:
                 continue
