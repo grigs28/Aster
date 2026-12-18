@@ -1070,5 +1070,45 @@ class ClusterPoolUITests(unittest.TestCase):
         self.assertIn("TTS 等待图像 ${tAct}", html)
 
 
+    def test_render_model_table_me_map_scope_across_img_vid_tts(self):
+        names = ("esc", "modelCfgPositiveWorker", "pronBadge",
+                 "renderModelTable")
+        sources = [_extract_function(self.html, n) for n in names]
+        for n, src in zip(names, sources):
+            self.assertIsNotNone(src, "index.html 缺少函数 %s" % n)
+        script = """'use strict';
+const vm = require('vm');
+const tb = {innerHTML: ''};
+const cg = {textContent: ''};
+const document = {
+  querySelector: (sel) => sel === '#modelTable tbody' ? tb : null,
+  getElementById: (id) => id === 'comfyGpus' ? cg : null,
+};
+const sandbox = {console, JSON, Math, Number, String, Array, Object,
+  Boolean, Set, Map, encodeURIComponent, parseInt, document};
+vm.createContext(sandbox);
+const TTS_PRON = {};
+%s
+renderModelTable({
+  gpu_indices: [0, 1],
+  img_models: {qwen: {gpus: [0, 1], workers: 2, cards: 2}},
+  model_enabled: {qwen: true, h3v: true},
+  tts_models: {indextts2: {gpus: [0], workers: 2,
+                           workers_map: {'0': 2}}},
+  asr_models: {},
+  tts_gpu_workers: {},
+  model_concurrency: {},
+  api_store: {},
+});
+process.stdout.write(JSON.stringify({html: tb.innerHTML, cg: cg.textContent}));
+""" % "\n".join(sources)
+        out = self._run_js(script)
+        self.assertIn("VID 运行", out["html"])
+        self.assertIn('data-domain="TTS" data-grp="tts" data-model="indextts2"',
+                      out["html"])
+        self.assertIn("ASR 运行", out["html"])
+        self.assertIn("ComfyUI 托管 GPU", out["cg"])
+
+
 if __name__ == "__main__":
     unittest.main()

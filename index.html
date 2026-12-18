@@ -4055,6 +4055,7 @@ function renderModelTable(d){
   const am = d.asr_models || {};
   const gw = d.tts_gpu_workers || {};
   const mc = d.model_concurrency || {};
+  const meMap = d.model_enabled || {};
   const tb = document.querySelector("#modelTable tbody");
   if(!tb) return;
   const gpuCells = (grp, m, sel) => gpuIdxs.map(i =>
@@ -4123,7 +4124,6 @@ function renderModelTable(d){
   </td></tr>`;
   for(const [m, name, need, tip] of imgRows){
     const cfg = im[m] || {};
-    const meMap = d.model_enabled || {};
     const imgEn = (typeof cfg.enabled === "boolean")
       ? cfg.enabled
       : (Object.prototype.hasOwnProperty.call(meMap, m)
