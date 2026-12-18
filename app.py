@@ -80,7 +80,7 @@ except ImportError:
     # 中心 50 不部署节点 TTS 包；节点缺失该能力时停止路径必须失败关闭。
     safe_kill = None
 
-APP_VERSION = "0.40.9"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.40.10"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-17"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -19829,12 +19829,35 @@ def _cluster_acquire(server_id, domain, gpus, workers, mem, ttl_s, wait_s,
                 # 复用已有 active 租约时顺延 TTL，避免缓存租约临近过期时
                 # 被复用后立即过期转入 unknown 阻塞整机候选。
                 try:
-                    ttl_i = int(ttl_s or 0)
-                    if ttl_i > 0:
-                        updated = dict(l)
-                        updated["expires_at"] = time.time() + ttl_i
-                        _cluster_write_lease(updated)
-                        l["expires_at"] = updated["expires_at"]
+                    ttl_i = max(0, min(86400, int(ttl_s or 0)))
+                    old_exp = float(l.get("expires_at") or 0.0)
+                    if ttl_i > 0 and old_exp > 0:
+                        # 单调续期：绝不缩短原过期时间；无过期(0)保持 0
+                        new_exp = max(old_exp, time.time() + ttl_i)
+                        if new_exp > old_exp:
+                            updated = dict(l)
+                            updated["expires_at"] = new_exp
+                            _cluster_write_lease(updated)
+                            l["expires_at"] = new_exp
+                            try:
+                                pm = globals().get("_placement_manager_instance")
+                                if pm is not None:
+                                    pm.renew_lease_placements(
+                                        l["lease_id"], int(l["epoch"]),
+                                        new_exp)
+                            except Exception:
+                                logger.warning(
+                                    "复用租约续期 placement 失败 lease=%s",
+                                    l.get("lease_id"), exc_info=True)
+                            try:
+                                _cluster_object_grant_extend(
+                                    l["lease_id"], int(l["epoch"]),
+                                    manager=globals().get(
+                                        "_placement_manager_instance"))
+                            except Exception:
+                                logger.warning(
+                                    "复用租约续期对象授权失败 lease=%s",
+                                    l.get("lease_id"), exc_info=True)
                 except Exception:
                     logger.warning("复用租约续期写入失败 lease=%s",
                                    l.get("lease_id"), exc_info=True)
@@ -29979,6 +30002,7 @@ def _tts_group_keepalive(lid, ep, key=None):
     key = key or str(lid)
     with _TTS_LEASE_CV:
         stop_ev = _tts_group_stop_event_locked(key)
+    backoff_s = 0.0
     while True:
         wait_s = 600.0
         with _TTS_LEASE_CV:
@@ -29993,6 +30017,9 @@ def _tts_group_keepalive(lid, ep, key=None):
                     # 按剩余 TTL 的 1/3 提前续租（上限600s、下限5s），避免
                     # 复用临期租约后/重启恢复后等待600s期间过期转入unknown
                     wait_s = max(5.0, min(600.0, (exp - time.time()) / 3.0))
+        if backoff_s > 0:
+            # 续租失败后使用退避，禁止按递减的临期 TTL 高频重试放大
+            wait_s = max(wait_s, backoff_s)
         if stop_ev.wait(wait_s):
             return
         with _TTS_LEASE_CV:
@@ -30039,9 +30066,12 @@ def _tts_group_keepalive(lid, ep, key=None):
                 if ready_entry is not None:
                     _tts_group_start_release_retry(ready_entry)
                 return
+            backoff_s = min(600.0, max(60.0, backoff_s * 2.0))
             continue
         except Exception:
+            backoff_s = min(600.0, max(60.0, backoff_s * 2.0))
             continue
+        backoff_s = 0.0
         with _TTS_LEASE_CV:
             entry = _TTS_GROUPS.get(key)
             if (entry is not None
