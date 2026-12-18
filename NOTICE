@@ -3,7 +3,8 @@ ImageHub
 2026-12-19  v0.40.16 修复设置页加载失败 `meMap is not defined`：
 - 根因：`index.html renderModelTable` 把 `const meMap = d.model_enabled || {}` 声明在 IMG 行循环内部，后续 VID 行循环引用该变量时已超出块作用域，抛出 ReferenceError，设置页显示“设置加载失败：meMap is not defined”。
 - 修复：将 `meMap` 提升到 `renderModelTable` 函数顶部声明（IMG/VID 共用），删除循环内重复声明。
-- 测试：新增 Node VM 行为测试真实执行 `renderModelTable`（渲染 IMG/VID/TTS/ASR 行），覆盖 `meMap` 作用域与设置表加载不再抛错。
+- 测试：新增 Node VM 行为测试真实执行 `renderModelTable`（渲染 IMG/VID/TTS/ASR 行），覆盖 `meMap` 作用域与设置表加载不再抛错；完整 pytest `10 failed / 1910 passed / 603 subtests`（10 项恰为既有基线，test_ocr_gateway_controller 单测复跑通过属时序波动）。
+- 部署：已部署 50/71/70（HEAD `1ca20a3`，备份后缀 `.bak-20261219-0.40.15-before-1ca20a3`；三机 `app.py`+`index.html` 落位）；维护窗口 `/tmp/aster-win-0416.tT6VvE` engage→verify 3→部署→verify 3→release，`drain=false`，三机 `/api/version=0.40.16`；启动日志仅既有 `ss` 缺失/旧 IMG 历史回填告警。
 
 2026-12-19  v0.40.15 修复中心 /api/status 仍返回单节点 TTS 队列（0.40.14 聚合未生效）：
 - 根因：中心 `/api/status`、`/api/status/detail` 在 `_center_forward` 中间件中按 `_FORWARD_PREFIXES` 经 `IMAGEHUB_DOMAIN_URL` 转发到 70 节点，0.40.14 加在中心本地 `api_status`/`api_status_detail` 里的聚合分支从未被命中。
