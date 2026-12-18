@@ -690,7 +690,7 @@ def test_fi6_bff_release_image_backends_sends_gpus_and_returns_bool(
     monkeypatch.setattr(tg.requests, "post",
                         lambda url, **kw: (seen.update(kw) or R()))
     assert tg._bff_release_image_backends([1]) is True
-    assert seen.get("json") == {"gpus": [1]}
+    assert seen.get("json") == {"gpus": [1], "domain": "TTS"}
     class R500:
         status_code = 500
     monkeypatch.setattr(tg.requests, "post", lambda *a, **k: R500())

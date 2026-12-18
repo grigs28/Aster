@@ -720,6 +720,24 @@ class PlacementManager:
                 out[key] = out.get(key, 0) + 1
             return out
 
+    def waiting_other_domain(self, domain, server_id=None):
+        """是否有其它域的 placement 正在等待（用于通知节点释放空闲缓存）。"""
+        dom = str(domain or "").upper()
+        with self._lock:
+            for w in self._waiters.values():
+                wd = str(w.get("domain") or "").upper()
+                if not wd or wd == dom:
+                    continue
+                ins = w.get("input_servers")
+                if ins is not None and server_id is not None:
+                    try:
+                        if server_id not in set(ins):
+                            continue
+                    except TypeError:
+                        continue
+                return True
+        return False
+
     def renew_lease_placements(self, lease_id, epoch, expires_at):
         """租约续期时同步延长已关联 placement 有效期（长同步请求不被 TTL 强杀）。"""
         lid = str(lease_id or "")

@@ -171,9 +171,34 @@ def test_clear_external_non_container_term_then_kill(monkeypatch):
 def test_gpu_clear_for_lease_raises_503_on_failure(monkeypatch):
     monkeypatch.setattr(imagehub, "_gpu_clear_unleased_external",
                         lambda gpus: {"ok": False, "detail": "stuck"})
+    monkeypatch.setattr(imagehub, "_gpu_active_lease_domains", lambda g: set())
+    monkeypatch.setattr(imagehub, "_GPU_LAST_DOMAIN", {})
     with pytest.raises(imagehub.HTTPException) as ei:
-        imagehub._gpu_clear_for_lease([0])
+        imagehub._gpu_clear_for_lease([0], domain="TTS")
     assert ei.value.status_code == 503
+
+
+def test_gpu_clear_for_lease_skips_same_domain_and_existing_lease(monkeypatch):
+    called = []
+    monkeypatch.setattr(imagehub, "_gpu_clear_unleased_external",
+                        lambda gpus: called.append(list(gpus)) or {"ok": True})
+    monkeypatch.setattr(imagehub, "_GPU_LAST_DOMAIN", {})
+    monkeypatch.setattr(imagehub, "_gpu_active_lease_domains", lambda g: set())
+    r1 = imagehub._gpu_clear_for_lease([0], domain="TTS")
+    self1 = imagehub._GPU_LAST_DOMAIN.get(0)
+    r2 = imagehub._gpu_clear_for_lease([0], domain="TTS")
+    assert self1 == "TTS" and r1.get("ok") and r2.get("skipped") == "same_domain"
+    assert called == [[0]]
+    # 域切换才清
+    r3 = imagehub._gpu_clear_for_lease([0], domain="IMG")
+    assert r3.get("ok") and len(called) == 2
+    # 已有其它域活跃租约不清缓存（清除同域记录模拟跨域前状态）
+    imagehub._GPU_LAST_DOMAIN.clear()
+    monkeypatch.setattr(imagehub, "_gpu_active_lease_domains",
+                        lambda g: {"TTS"})
+    r4 = imagehub._gpu_clear_for_lease([0], domain="IMG")
+    assert r4.get("skipped") == "existing_other_lease"
+    assert len(called) == 2
 
 
 def test_clear_external_probe_unavailable_fail_closed_on_gpu_host(monkeypatch):
@@ -193,7 +218,7 @@ def test_image_session_restores_pending_when_gpu_clear_fails(monkeypatch):
             imagehub._state["image_pending"] = (
                 imagehub._state.get("image_pending", 0) + 1)
 
-    def fail_clear(gpus):
+    def fail_clear(gpus, **kw):
         raise imagehub.HTTPException(503, "clear failed")
 
     monkeypatch.setattr(imagehub, "_img_placement_current",

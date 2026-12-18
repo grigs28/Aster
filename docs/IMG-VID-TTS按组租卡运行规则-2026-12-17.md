@@ -29,7 +29,7 @@
 | `cards>1` 同机整组 | 从同一服务器有效配置卡中选 `cards` 张卡组合成一个组（`itertools.combinations`）；缺卡无候选，不存在半组、跨机拼卡、只退部分卡 |
 | 容量 capacity | `cards=1`：`capacity = workers_map[g]`（该卡 worker 数）；`cards>1`：配置了正 `concurrency` 时 `capacity = min(concurrency, total_workers)`，否则 `capacity = max(1, total_workers // cards)`；`workers = Σ workers_map[g]` |
 | 组内排队/并发 | 组的有效容量即该组可同时承接的请求数；前 `capacity` 个任务复用同一热组（节点 `users` 递增），第 `capacity+1` 个请求该组 `remaining_capacity<=0` 被过滤，中心选择下一组或中心放置等待；组内按域队列/并发执行 |
-| 干完退租 | 组内最后一个请求结束、在途引用归零（节点 `users==0`）→ 组停止新放置（`stopping`）→ 只停/卸载本组卡上的该组服务/实例/槽位/容器 → 卸载与显存/进程核验通过 → 向中心整组 `release` → 卡退回空闲。单请求失败绝不释放仍有其它引用的共享组；ASR/TTS 已按此实现；IMG/VID 自 0.39.89 起同模式（legacy 无 placement 热驻留行为保持） |
+| 干完退租 | 组内最后一个请求结束、在途引用归零（节点 `users==0`）→ 组停止新放置（`stopping`）→ 只停/卸载本组卡上的该组服务/实例/槽位/容器 → 卸载与显存/进程核验通过 → 向中心整组 `release` → 卡退回空闲。单请求失败绝不释放仍有其它引用的共享组；IMG/VID 自 0.39.89 起同模式（legacy 无 placement 热驻留行为保持）。**0.39.96 起 TTS 组不再在 users==0 自动卸载缓存**：空闲 TTS 组保留租约与已加载模型/worker，同模型后续请求直接复用；仅域切换（中心有其它域 placement 等待时心跳响应 `release_idle` 信号）或显式卸载/租约撤销/配置收敛时释放空闲组并清显存 |
 | 跨域同卡互斥 | 互斥键 `(server_id, gpu)`；同一时刻一张卡只属于一个域（IMG/VID/TTS/ASR/OCR/PADDLEOCR 之间互斥）；跨域让路仅针对冲突 GPU，不冲突的其它组继续运行；多卡组要求全部成员卡空闲；实例停止中（`inst_stopping`）跨域仍计为忙，ASR/TTS 不误判图像空闲 |
 | 同模型多组并行 | 同一模型在不同 GPU（同机不同卡组或跨服务器组）上并行不同组，各自独立租约、独立加载、独立释放；IMG/VID 自 0.39.89 起通过实例键 `svc@g1,g2` 与动态端口/容器/槽位隔离实现同模型多组并行（同一节点同模型不同卡组不再互相 supersede/误停） |
 | 热组复用 | 已有同形状 active 租约且剩余容量 > 0 的组；新请求复用同一租约组（不新建租约）；中心在途 placement 占用计入 `remaining_capacity`，不能只依赖最多 5s 滞后的心跳 `active` |
@@ -40,7 +40,7 @@
 ### 3.1 已具备
 
 - **中心**：`placement.group_candidates` 生成不可变组候选（`cards=1` 每卡一组、`cards>1` 同机组合、缺卡无候选、容量按 `workers_map`/`concurrency`）；`rank_candidates` 动态打分；`PlacementManager` 独立等待、预分配、adopt、tombstone；在途 placement 占用计入组剩余容量；节点模型级心跳（`models[]`）5s 节拍、15s 失效；0.39.83 起删除 `domain_targets` 静态路由与受管域 `DOMAIN_URL` 回退；0.39.87 起 IMG/VID/TTS/ASR 业务路由按模型级候选/中心放置；0.39.89 起 `queue_sched` 支持组目标 `direct:<model>:<gid>` 并行准入与组容量并发。
-- **节点 BFF**：`_img_group_*`（IMG/VID adopt、按组形状校验、绑定真实服务用卡、请求引用、续期、释放核验与重试）、`_tts_group_*`（TTS 组 adopt、网关 group scope `hard/hold` 卸载与健康核验、`users==0` 即整组释放）、`_asr_group_*`（ASR 单卡组按容量运行）；跨域让路按目标 GPU 冲突收敛；受信 `X-Aster-*` 头只由中心注入、客户端同名头剥离。
+- **节点 BFF**：`_img_group_*`（IMG/VID adopt、按组形状校验、绑定真实服务用卡、请求引用、续期、释放核验与重试）、`_tts_group_*`（TTS 组 adopt、网关 group scope `hard/hold` 卸载与健康核验；0.39.96 起 `users==0` 保留缓存租约，域切换/显式卸载时整组释放）、`_asr_group_*`（ASR 单卡组按容量运行）；跨域让路按目标 GPU 冲突收敛；受信 `X-Aster-*` 头只由中心注入、客户端同名头剥离。外部未租约 GPU 进程清理仅域切换触发（`_gpu_clear_for_lease(gpus, domain)`），同域已有缓存/租约不重复清显存。
 - **0.39.88 释放核验修复（代码 HEAD `7338f2f`，已部署 50/71/70）**：`_asr_group_release_verified` 只按 ASR worker 标记判定残留；`_tts_gpu_release_verified` 按 TTS 标记判定；IMG `_img_group_gpus_clear` 按 IMG/VID 服务 argv 标记（含共享 `kandinsky6_service:app`、ComfyUI 路径）判定；同卡常驻外部 MinerU/PaddleOCR/ComfyUI 不再误阻塞本域组释放；`nvidia-smi` 不可用、argv 不可读/为空、标记计算异常均 fail-closed 拒绝释放。生产 ASR 多任务实测 3 卡分配、干完退租恢复、无残留租约。
 - **0.39.89 IMG/VID 多实例多组并行（已实现并部署 50/71/70，2026-12-18 00:15–00:2x）**：
   - 实例键 `svc@g1,g2` 与实例定义注册表：动态端口专用段 16000–16099（与 5555–6000 现有端口段隔离，监听归属校验）、pidfile/日志/容器名/健康状态按实例隔离；基础键与 legacy 行为保持兼容；动态容器与池槽（`h3v`/`k6`）按组隔离；`_adopt_dynamic_running_instances` 负责重启接管。

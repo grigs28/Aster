@@ -80,7 +80,7 @@ except ImportError:
     # 中心 50 不部署节点 TTS 包；节点缺失该能力时停止路径必须失败关闭。
     safe_kill = None
 
-APP_VERSION = "0.39.95"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.39.96"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-17"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -10881,8 +10881,8 @@ def _stop_conflicting_image_instances_strict(target, stopped):
         stopped.append(k)
 
 
-def _image_release_for_asr(gpus=None):
-    """ASR 加载前停图像后端；调用方已确认目标卡空闲。
+def _image_release_for_asr(gpus=None, domain=None):
+    """ASR/TTS 加载前停图像后端；调用方已确认目标卡空闲。
 
     gpus 指定时只停与目标卡冲突/用卡未知的图像实例与 ComfyUI，不改无关卡驻留状态。
     """
@@ -10912,7 +10912,7 @@ def _image_release_for_asr(gpus=None):
             if comfy_stopped:
                 _state["comfy_loaded"] = None
         _save_state(None)
-        _gpu_clear_for_lease(target)
+        _gpu_clear_for_lease(target, domain=domain)
         return
     for k in _all_svc_keys():
         try:
@@ -11083,7 +11083,20 @@ def _asr_resource_session(timeout=900, gpus=None):
                 already = (_asr_active > 0 if gpus is None
                            else _asr_active_on_gpus(gpus) > 0)
             if not already:
-                _image_release_for_asr(gpus=gpus)
+                try:
+                    _image_release_for_asr(gpus=gpus, domain="ASR")
+                except TypeError as e:
+                    if "domain" not in str(e):
+                        raise
+                    _image_release_for_asr(gpus=gpus)
+                if gpus is not None:
+                    try:
+                        _tts_release_groups_for_gpus(gpus, deadline,
+                                                     "ASR 等待 TTS 组释放超时")
+                    except HTTPException:
+                        raise
+                    except Exception as e:
+                        raise HTTPException(503, str(e)[:160])
                 # FI7：ASR 启动前同样停止/核验目标卡上的 BFF 本地 TTS worker
                 #（含 legacy 无 _TTS_GROUPS 条目 worker），不因无组条目跳过。
                 if not _tts_stop_local_workers_for_gpus(gpus):
@@ -12242,7 +12255,12 @@ def _tts_group_begin_request(timeout, entry, pending_key=None):
                 continue
             if tgpu:
                 try:
-                    _image_release_for_asr(gpus=tgpu)
+                    try:
+                        _image_release_for_asr(gpus=tgpu, domain="TTS")
+                    except TypeError as e:
+                        if "domain" not in str(e):
+                            raise
+                        _image_release_for_asr(gpus=tgpu)
                 except Exception:
                     _tts["state"] = "error"
                     _tts["error"] = "释放图像后端失败，无法启动 TTS 组"
@@ -12538,6 +12556,48 @@ def _gateway_release_target_gpus(target, deadline):
         raise RuntimeError(f"TTS 网关卸载复核失败: {str(e)[:120]}")
 
 
+def _tts_release_groups_for_gpus(gpus, deadline, timeout_msg):
+    """跨域切换：请求并等待目标 GPU 上的 TTS 组整组释放。"""
+    target = sorted({int(g) for g in (gpus or [])
+                     if not isinstance(g, bool)})
+    if not target:
+        return
+    tset = set(target)
+    with _TTS_LEASE_CV:
+        conflict_gids = []
+        for e in _TTS_GROUPS.values():
+            if not isinstance(e, dict):
+                continue
+            try:
+                eg = {int(g) for g in (e.get("gpus") or [])}
+            except (TypeError, ValueError):
+                eg = set()
+            if eg & tset and e.get("group_id"):
+                conflict_gids.append(e.get("group_id"))
+    for gid in conflict_gids:
+        try:
+            _tts_group_request_release(gid)
+        except Exception:
+            logger.warning("触发冲突 TTS 组释放失败 %s", gid, exc_info=True)
+    while True:
+        with _TTS_LEASE_CV:
+            remain = []
+            for e in _TTS_GROUPS.values():
+                if not isinstance(e, dict):
+                    continue
+                try:
+                    eg = {int(g) for g in (e.get("gpus") or [])}
+                except (TypeError, ValueError):
+                    eg = set()
+                if eg & tset:
+                    remain.append(e.get("group_id"))
+        if not remain:
+            return
+        if time.time() >= deadline:
+            raise RuntimeError(timeout_msg)
+        time.sleep(0.2)
+
+
 def _tts_release_for_image(timeout=900, gpus=None):
     """图像请求入口：等 TTS 生成结束，停掉冲突 TTS 资源，再让图像加载。
 
@@ -12630,39 +12690,8 @@ def _tts_release_for_image_gpus(timeout, gpus):
                 raise RuntimeError("ASR 卸载失败/超时，拒绝加载图像")
             time.sleep(min(2.0, max(0.05, rem)))
         # 1) 冲突的 placement TTS 组：停止新放置并等其整组释放
-        with _TTS_LEASE_CV:
-            conflict_gids = []
-            for e in _TTS_GROUPS.values():
-                if not isinstance(e, dict):
-                    continue
-                try:
-                    eg = {int(g) for g in (e.get("gpus") or [])}
-                except (TypeError, ValueError):
-                    eg = set()
-                if eg & tset and e.get("group_id"):
-                    conflict_gids.append(e.get("group_id"))
-        for gid in conflict_gids:
-            try:
-                _tts_group_request_release(gid)
-            except Exception:
-                logger.warning("触发冲突 TTS 组释放失败 %s", gid, exc_info=True)
-        while True:
-            with _TTS_LEASE_CV:
-                remain = []
-                for e in _TTS_GROUPS.values():
-                    if not isinstance(e, dict):
-                        continue
-                    try:
-                        eg = {int(g) for g in (e.get("gpus") or [])}
-                    except (TypeError, ValueError):
-                        eg = set()
-                    if eg & tset:
-                        remain.append(e.get("group_id"))
-            if not remain:
-                break
-            if time.time() >= deadline:
-                raise RuntimeError("等待 TTS 冲突组释放超时")
-            time.sleep(0.2)
+        _tts_release_groups_for_gpus(target, deadline,
+                                     "等待 TTS 冲突组释放超时")
         # 2) 冲突 GPU 上的本地 TTS worker（legacy/组 spec）：等 active/pending 归零后仅停冲突 ports
         conflict_specs = []
         for w in TTS_WORKERS:
@@ -12731,11 +12760,12 @@ def _image_session():
             if "gpus" not in str(e):
                 raise
             _tts_release_for_image()
+    dom = str((ctx or {}).get("domain") or "").upper() if ctx else ""
     # _tts_release_for_image 成功后会递增 image_pending；清理失败也必须在
     # finally 里归还计数，否则后续图像请求会被永久判定为忙。
     try:
         if gpus is not None:
-            _gpu_clear_for_lease(gpus)
+            _gpu_clear_for_lease(gpus, domain=dom)
         yield
     finally:
         _image_done()
@@ -20624,7 +20654,14 @@ def _cluster_heartbeat_put(server_id: str, req: dict) -> dict:
     except Exception:
         logger.warning("cluster heartbeat 写入失败", exc_info=True)
     _cluster_placement_notify()
-    return {"ok": True}
+    out = {"ok": True}
+    try:
+        if dom == "TTS" and _placement_manager_instance is not None:
+            if _placement_manager_instance.waiting_other_domain("TTS", sid):
+                out["release_idle"] = True
+    except Exception:
+        pass
+    return out
 
 
 def _cluster_domain_cfg_enabled(server, domain):
@@ -27954,8 +27991,14 @@ def _cluster_heartbeat_once(deadline=None, clock=None):
             timeout = min(timeout, remaining)
         dom = payload.get("domain") if isinstance(payload, dict) else "?"
         try:
-            _center_lease_post("/api/cluster/lease/heartbeat", payload,
-                               timeout=timeout)
+            hb_resp = _center_lease_post("/api/cluster/lease/heartbeat", payload,
+                                         timeout=timeout)
+            if (dom == "TTS" and isinstance(hb_resp, dict)
+                    and hb_resp.get("release_idle") is True):
+                try:
+                    _tts_release_idle_cached_groups()
+                except Exception:
+                    logger.warning("释放空闲 TTS 缓存组失败", exc_info=True)
         except urllib.error.HTTPError as e:
             _cluster_hb_warn(f"节点心跳失败 domain={dom}: HTTP {e.code}")
         except Exception as e:
@@ -29154,17 +29197,11 @@ def _tts_lease_put(token):
             if entry["users"] > 0:
                 _TTS_LEASE_CV.notify_all()
                 return
-            # I7 裁定：TTS 非驻留 placement 组 users==0 即停止新放置并进入
-            # 整组释放（停本组 worker → 网关 hard/hold 卸载 → 显存核验 →
-            # 中心 release）；主组与 extra 组一致，不再依赖 auto_release 标志。
-            if not entry.get("stopping") and not entry.get("releasing"):
-                entry["accepting"] = False
-                entry["stopping"] = True
-                entry["releasing"] = True
-                entry["release_token"] = f"{lid}:{ep}"
-            group_need_release = bool(
-                entry.get("stopping") or entry.get("releasing"))
-            if group_need_release and not entry.get("active") \
+            # 0.39.96：同模型/已有租约保留模型缓存，users==0 不自动卸载；
+            # 仅当域切换释放（_tts_group_request_release/租约撤销）已标记
+            # stopping/releasing 且引用归零时推进整组释放。
+            if (entry.get("stopping") or entry.get("releasing")) \
+                    and not entry.get("active") \
                     and not entry.get("pending"):
                 group_entry = entry
             _TTS_LEASE_CV.notify_all()
@@ -30067,6 +30104,25 @@ def _tts_register_voice_object(ctx, voice_id, local_path=None):
         return None
 
 
+def _tts_release_idle_cached_groups():
+    """域切换信号：释放空闲（users/active/pending 均 0）的缓存 TTS 组。"""
+    with _TTS_LEASE_CV:
+        keys = []
+        for key, entry in _TTS_GROUPS.items():
+            if (entry.get("users") or entry.get("active")
+                    or entry.get("pending")
+                    or entry.get("stopping") or entry.get("releasing")):
+                continue
+            if entry.get("id"):
+                keys.append(entry.get("group_id") or entry.get("id"))
+    for gid in keys:
+        try:
+            _tts_group_request_release(gid)
+        except Exception:
+            logger.warning("释放空闲 TTS 缓存组失败 %s", gid, exc_info=True)
+    return len(keys)
+
+
 def _tts_group_request_release(group_id_or_lid):
     """停止组新放置；仅当组引用/active/pending 全 0 时才启动整组释放重试。"""
     ready_entry = None
@@ -30314,6 +30370,60 @@ _GPU_CLEAR_RESIDUAL_MB = 1024
 _GPU_CLEAR_MINERU_ENV = "/etc/mineru/multicard.env"
 _GPU_CLEAR_PADDLE_ENV = "/etc/paddleocr/controller.env"
 _GPU_CLEAR_ASTER_CONTAINER_PREFIXES = ("imagehub-", "raylight-")
+_GPU_LAST_DOMAIN = {}
+_GPU_LAST_DOMAIN_LOCK = threading.Lock()
+
+
+def _gpu_active_lease_domains(gpus):
+    """目标卡上当前活跃（未 releasing/stopping）组所属域集合。"""
+    tset = {int(g) for g in gpus}
+    out = set()
+    try:
+        with _IMG_GROUPS_LOCK:
+            for e in _IMG_GROUPS.values():
+                if not isinstance(e, dict):
+                    continue
+                if e.get("releasing") or e.get("stopping"):
+                    continue
+                try:
+                    eg = {int(g) for g in (e.get("gpus") or [])}
+                except Exception:
+                    eg = set()
+                if eg & tset:
+                    out.add(str(e.get("domain") or "IMG").upper())
+    except Exception:
+        pass
+    try:
+        with _TTS_LEASE_CV:
+            for e in _TTS_GROUPS.values():
+                if not isinstance(e, dict):
+                    continue
+                if e.get("releasing") or e.get("stopping"):
+                    continue
+                try:
+                    eg = {int(g) for g in (e.get("gpus") or [])}
+                except Exception:
+                    eg = set()
+                if eg & tset:
+                    out.add("TTS")
+    except Exception:
+        pass
+    try:
+        with _ASR_GROUPS_LOCK:
+            for e in _ASR_GROUPS.values():
+                if not isinstance(e, dict):
+                    continue
+                if e.get("releasing") or e.get("stopping"):
+                    continue
+                try:
+                    eg = {int(g) for g in (e.get("gpus") or [])}
+                except Exception:
+                    eg = set()
+                if eg & tset:
+                    out.add("ASR")
+    except Exception:
+        pass
+    return out
 
 
 def _gpu_secure_read_text(path):
@@ -31154,22 +31264,45 @@ def _gpu_clear_unleased_external(gpus, unload_wait_s=10.0,
     return {"ok": True, "actions": actions, "stage": "kill"}
 
 
-def _gpu_clear_for_lease(gpus):
-    """租约组使用目标卡前调用：清理失败抛 503（fail-closed）。"""
+def _gpu_clear_for_lease(gpus, domain=None):
+    """仅在域切换时清理目标卡未租约外部进程；同域已有缓存/租约直接复用。
+
+    - 同一域再次进入（last_domain==domain）→ 跳过，不清缓存/不卸载；
+    - 目标卡仍有其它域活跃租约 → 跳过（已有租约不清缓存，交由正常释放链）；
+    - 其它域切换进来（或首次从空闲/外部占用进入）→ 清理外部残留后记录域。
+    清理失败抛 503（fail-closed）。
+    """
+    target = sorted({int(g) for g in (gpus or [])
+                     if not isinstance(g, bool) and int(g) >= 0})
+    dom = str(domain or "").strip().upper()
+    if not target:
+        return {"ok": True, "actions": []}
+    if not dom:
+        return {"ok": True, "actions": [], "skipped": "no_domain"}
+    with _GPU_LAST_DOMAIN_LOCK:
+        prev = [_GPU_LAST_DOMAIN.get(g) for g in target]
+    if all(p == dom for p in prev):
+        return {"ok": True, "actions": [], "skipped": "same_domain"}
+    active = _gpu_active_lease_domains(target)
+    if active - {dom}:
+        return {"ok": True, "actions": [], "skipped": "existing_other_lease"}
     try:
-        res = _gpu_clear_unleased_external(gpus)
+        res = _gpu_clear_unleased_external(target)
     except HTTPException:
         raise
     except Exception as e:
         raise HTTPException(
             503, f"清理未租约 GPU 进程失败: {str(e)[:160]}")
     if not res.get("ok"):
-        logger.warning("GPU 清理失败 gpus=%s res=%s", gpus, res)
+        logger.warning("GPU 清理失败 gpus=%s res=%s", target, res)
         raise HTTPException(
             503, f"清理未租约 GPU 进程失败: {res.get('detail') or res}")
+    with _GPU_LAST_DOMAIN_LOCK:
+        for g in target:
+            _GPU_LAST_DOMAIN[g] = dom
     if res.get("actions") or res.get("stage"):
-        logger.info("GPU 清理成功 gpus=%s stage=%s actions=%s",
-                    gpus, res.get("stage"), res.get("actions"))
+        logger.info("GPU 清理成功 gpus=%s domain=%s stage=%s actions=%s",
+                    target, dom, res.get("stage"), res.get("actions"))
     return res
 
 
@@ -38260,10 +38393,11 @@ def _busy():
     )
 
 
-def _image_release_core(gpus=None):
+def _image_release_core(gpus=None, domain=None):
     """停掉 ComfyUI + 直连服务，释放图像后端占用的显存。
 
     gpus 指定时只停与目标卡冲突的图像服务/ComfyUI，不动无关卡驻留。
+    domain 用于外部 GPU 清理的域切换判定（同域/已有租约不清缓存）。
     """
     if gpus is None:
         if _image_busy():
@@ -38320,7 +38454,7 @@ def _image_release_core(gpus=None):
         except Exception:
             pass
         if gpus is not None:
-            _gpu_clear_for_lease(gpus)
+            _gpu_clear_for_lease(gpus, domain=domain)
         logger.info(f"TTS/ASR 请求释放图像后端({gpus}): {stopped}")
         out = {"ok": True, "stopped": stopped}
         if gpus is not None:
@@ -38330,8 +38464,8 @@ def _image_release_core(gpus=None):
         _comfy_lock.release()
 
 
-async def _release_gpus_from_request(request):
-    """解析内部图像释放接口的可选 JSON body {"gpus":[...]}（≤4KiB）。"""
+async def _release_gpus_and_domain_from_request(request):
+    """解析内部图像释放接口的可选 JSON body {"gpus":[...],"domain":"TTS"}。"""
     limit = 4096
     cl = request.headers.get("content-length")
     if cl is not None and str(cl).strip() != "":
@@ -38355,13 +38489,22 @@ async def _release_gpus_from_request(request):
         raise HTTPException(400, "请求体读取失败")
     raw = b"".join(chunks)
     if not raw:
-        return None
+        return None, None
     try:
         obj = json.loads(raw.decode("utf-8"))
     except Exception:
         raise HTTPException(400, "请求体 JSON 非法")
-    if not isinstance(obj, dict) or "gpus" not in obj:
-        return None
+    if not isinstance(obj, dict):
+        raise HTTPException(400, "请求体必须是对象")
+    domain = obj.get("domain")
+    if domain is not None:
+        if not isinstance(domain, str) or len(domain) > 32:
+            raise HTTPException(400, "domain 非法")
+        domain = domain.strip().upper() or None
+    if "gpus" not in obj:
+        if domain is not None:
+            return None, domain
+        return None, None
     raw_g = obj.get("gpus")
     if not isinstance(raw_g, list) or not raw_g or len(raw_g) > 64:
         raise HTTPException(400, "gpus 非法")
@@ -38373,7 +38516,12 @@ async def _release_gpus_from_request(request):
             out.append(g)
     if not out:
         raise HTTPException(400, "gpus 非法")
-    return sorted(out)
+    return sorted(out), domain
+
+
+async def _release_gpus_from_request(request):
+    gpus, _domain = await _release_gpus_and_domain_from_request(request)
+    return gpus
 
 
 def _require_local(request):
@@ -38392,7 +38540,10 @@ async def api_internal_image_release(request: Request):
     """
     _internal_node_auth(request)
     _require_local(request)
-    gpus = await _release_gpus_from_request(request)
+    gpus, domain = await _release_gpus_and_domain_from_request(request)
+    if domain:
+        return await run_in_threadpool(_image_release_core, gpus=gpus,
+                                       domain=domain)
     return await run_in_threadpool(_image_release_core, gpus=gpus)
 
 
@@ -38401,7 +38552,10 @@ async def api_image_release(request: Request):
     """兼容旧路径：仅管理员（中心/单机）本机调用。"""
     _require_admin(request)
     _require_local(request)
-    gpus = await _release_gpus_from_request(request)
+    gpus, domain = await _release_gpus_and_domain_from_request(request)
+    if domain:
+        return await run_in_threadpool(_image_release_core, gpus=gpus,
+                                       domain=domain)
     return await run_in_threadpool(_image_release_core, gpus=gpus)
 
 

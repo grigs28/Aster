@@ -333,12 +333,13 @@ def test_groups_are_isolated_by_lease_and_group_not_single_global_lease(
     a = imagehub._tts_group_snapshot(lease_id="lease-a")
     b = imagehub._tts_group_snapshot(lease_id="lease-b")
     assert a["users"] == 0
-    assert a["releasing"] is True
-    assert a["stopping"] is True
-    assert a["accepting"] is False
+    # 0.39.96：同模型/组保留缓存，users==0 不自动卸载释放
+    assert a["releasing"] is False
+    assert a["stopping"] is False
+    assert a["accepting"] is True
     assert b["users"] == 1
     assert b["releasing"] is False
-    rel.assert_called_once()
+    rel.assert_not_called()
 
 
 def test_same_group_regrant_preserves_users_and_is_idempotent(monkeypatch):
@@ -368,9 +369,8 @@ def test_same_group_regrant_preserves_users_and_is_idempotent(monkeypatch):
         imagehub._tts_lease_put("lease-a:1")
     entry = imagehub._tts_group_snapshot(lease_id="lease-a")
     assert entry["users"] == 0
-    assert entry["releasing"] is True and entry["stopping"] is True
-    # I7：最后一个请求结束即停止新放置并触发整组释放
-    rel2.assert_called_once()
+    assert entry["releasing"] is False and entry["stopping"] is False
+    rel2.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -671,14 +671,13 @@ def test_request_put_triggers_main_group_release(monkeypatch):
     with mock.patch.object(imagehub, "_tts_group_start_release_retry") as rel, \
             mock.patch.object(imagehub, "_center_lease_post") as center:
         imagehub._tts_lease_put(ctx["token"])
-    rel.assert_called_once()
+    rel.assert_not_called()
     center.assert_not_called()
     entry = imagehub._tts_group_snapshot(lease_id="lease-gw")
     assert entry is not None
     assert entry["users"] == 0
-    assert entry["accepting"] is False
-    assert entry["stopping"] is True and entry["releasing"] is True
-    assert entry["release_token"] == f"lease-gw:{entry['epoch']}"
+    assert entry["accepting"] is True
+    assert entry["stopping"] is False and entry["releasing"] is False
 
 
 # ---------------------------------------------------------------------------
@@ -1007,8 +1006,8 @@ def test_tts_gw_endpoint_forwards_group_binding_and_keeps_group_alive(
     entry = imagehub._tts_group_snapshot(lease_id="lease-gw1")
     assert entry is not None
     assert entry["users"] == 0 and entry["active"] == 0
-    # I7：请求结束 users=0 即停止放置并进入释放（重试线程本测试为 no-op）
-    assert entry["releasing"] is True and entry["stopping"] is True
+    # 0.39.96：请求结束保留组/缓存，等待域切换再释放
+    assert entry["releasing"] is False and entry["stopping"] is False
     assert [p for p, _ in calls] == ["/api/cluster/lease/adopt"]
 
 
@@ -1568,10 +1567,10 @@ def test_tts_gw_placement_supports_whitelisted_paths(monkeypatch):
             ("api/lora/preload",
              b'{"model":"cosyvoice3","adapter_id":"a1"}'),
             ("api/voices/clone", b"")), 1):
-        # 每轮请求使用独立 lease（前一请求结束已触发组释放/停止放置）
+        # 0.39.96：同模型/同组请求复用缓存租约组，不再每请求释放重租
         _patch_center_adopt(monkeypatch, _adopt_response(
             model="cosyvoice3", gpus=(0,), workers=1,
-            lease_id=f"lease-gw-{idx}", epoch=1), calls)
+            lease_id="lease-gw", epoch=1), calls)
         hdr = _placement_headers(model="cosyvoice3", gpus=(0,), workers=1,
                                  placement_id="plc_" + p.replace("/", "_"))
         headers = [(k.lower().encode(), str(v).encode())
@@ -1725,7 +1724,7 @@ def test_tts_gw_qwen_placement_prepares_group_and_forwards_headers(
     assert h["x-aster-mem-budget-mb"] == "0"
     entry = imagehub._tts_group_snapshot(lease_id="lease-gwq")
     assert entry["users"] == 0 and entry["active"] == 0
-    assert entry["releasing"] is True and entry["stopping"] is True
+    assert entry["releasing"] is False and entry["stopping"] is False
     assert [p for p, _ in calls] == ["/api/cluster/lease/adopt"]
 
 
@@ -2530,7 +2529,7 @@ def test_r1_load_unload_preload_adopt_and_group_semantics(monkeypatch):
         if path.endswith("/adopt"):
             seq["n"] += 1
             return _adopt_response(gpus=(1,), workers=1,
-                                   lease_id=f"lease-g{seq['n']}", epoch=3)
+                                   lease_id="lease-g0", epoch=3)
         if path.endswith("/release") or path.endswith("/renew"):
             return {"ok": True}
         raise AssertionError(path)
@@ -3135,10 +3134,9 @@ def test_fn1_main_group_end_triggers_stop_and_release(monkeypatch):
     entry = imagehub._tts_group_snapshot(lease_id="lease-gw")
     assert entry is not None
     assert entry["users"] == 0
-    assert entry["accepting"] is False
-    assert entry["stopping"] is True and entry["releasing"] is True
-    assert entry["release_token"] == "lease-gw:5"
-    assert len(retries) == 1 and retries[0]["id"] == "lease-gw"
+    assert entry["accepting"] is True
+    assert entry["stopping"] is False and entry["releasing"] is False
+    assert retries == []
 
 
 def test_fn1_concurrent_requests_only_release_at_last_ref(monkeypatch):
@@ -3164,8 +3162,8 @@ def test_fn1_concurrent_requests_only_release_at_last_ref(monkeypatch):
     imagehub._tts_lease_put(ctx2["token"])
     entry = imagehub._tts_group_snapshot(lease_id="lease-cc")
     assert entry["users"] == 0
-    assert entry["releasing"] is True and entry["stopping"] is True
-    assert len(retries) == 1
+    assert entry["releasing"] is False and entry["stopping"] is False
+    assert retries == []
 
 
 def test_fn1_sequential_request_after_release_gets_new_lease(monkeypatch):
@@ -3178,8 +3176,8 @@ def test_fn1_sequential_request_after_release_gets_new_lease(monkeypatch):
     monkeypatch.setattr(imagehub, "_tts_group_start_release_retry",
                         lambda entry=None: retries.append(entry))
     imagehub._tts_lease_put(ctx1["token"])
-    assert retries and retries[0]["id"] == "lease-seq1"
-    # 模拟释放完成移除旧账本；下一顺序请求获得新 lease 可正常 adopt
+    assert retries == []
+    # 同一租约组在 users==0 后保留缓存；显式域切换释放后下一请求才拿新 lease
     with imagehub._TTS_LEASE_CV:
         imagehub._TTS_GROUPS.pop("lease-seq1", None)
     ctx2, _ = _install_via_adopt(
@@ -3202,6 +3200,8 @@ def test_fn1_readopt_during_release_window_does_not_resurrect(monkeypatch):
     monkeypatch.setattr(imagehub, "_tts_group_start_release_retry",
                         lambda entry=None: retries.append(entry))
     imagehub._tts_lease_put(ctx["token"])
+    imagehub._tts_group_request_release(
+        imagehub._tts_group_snapshot(lease_id="lease-race")["group_id"])
     with pytest.raises(imagehub.HTTPException) as ei:
         imagehub._tts_adopt_placement(
             _request(_placement_headers(

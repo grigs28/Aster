@@ -561,9 +561,9 @@ def _bff_release_image_backends(gpus=None):
     bff = os.environ.get("IMAGEHUB_BFF", "https://127.0.0.1:5569")
     ca = os.environ.get("IMAGEHUB_CA", "/etc/imagehub/tls/imagehub.crt")
     hdrs = _bff_headers({"Authorization": f"Bearer {key}"} if key else {})
-    body = {}
+    body = {"domain": "TTS"}
     if gpus is not None:
-        body = {"gpus": sorted(int(g) for g in gpus)}
+        body["gpus"] = sorted(int(g) for g in gpus)
     try:
         r = requests.post(bff + "/api/internal/image/release", json=body,
                           timeout=120, headers=hdrs, verify=ca)
@@ -2213,7 +2213,13 @@ def _reconcile_draining_unlocked(model):
     if not _settings_readable():
         return
     try:
-        pool = _pool(model)
+        # 组作用域内对账必须使用模型完整配置池（不按当前组 scope 过滤），
+        # 否则同模型另一 GPU 组的 worker 会被误判为缩池并反复 drain/回收。
+        scope_now = _GROUP_SCOPE.get()
+        if isinstance(scope_now, dict) and scope_now.get("model") == model:
+            pool = _pool_base(model)
+        else:
+            pool = _pool(model)
     except Exception:
         return
     cur = {w["port"]: tuple(w["gpus"]) for w in pool}
