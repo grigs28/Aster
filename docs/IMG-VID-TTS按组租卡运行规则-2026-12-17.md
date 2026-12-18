@@ -34,7 +34,8 @@
 | 同模型多组并行 | 同一模型在不同 GPU（同机不同卡组或跨服务器组）上并行不同组，各自独立租约、独立加载、独立释放；IMG/VID 自 0.39.89 起通过实例键 `svc@g1,g2` 与动态端口/容器/槽位隔离实现同模型多组并行（同一节点同模型不同卡组不再互相 supersede/误停） |
 | 热组复用 | 已有同形状 active 租约且剩余容量 > 0 的组；新请求复用同一租约组（不新建租约）；中心在途 placement 占用计入 `remaining_capacity`，不能只依赖最多 5s 滞后的心跳 `active` |
 | 音色双机一致（0.39.98–0.40.0） | TTS 音色（`voice_id` + `meta.json`/`ref.wav` 或 flat `.json`/`.wav`）在 70/71 必须都存在且内容 SHA-256 一致；创建/删除任一台后经中心同步另一台，同步失败请求 503 强一致；冲突以 `srv-70` 为准覆盖 71（旧文件备份到 `tts_voices_voice_sync_backup`）；中心放置用 `/api/internal/tts/voice-probe` 的 `content_hash/hash_supported` 校验全部存活 TTS 节点，一致时 `input_servers` 同时包含 70/71，缺失/不一致 fail-closed 503。现有音色采用双向并集、70 权威冲突覆盖 |
-| 填满优先（0.39.95） | 候选组一旦开始承载任务/租约（active/queue/inflight/hot/已加载），持续优先该组直到 `remaining_capacity` 用尽；多组半满时优先剩余最小（最快填满）的组；组满后才选下一个空闲组。例：01 GPU0 4 work、02 GPU0/1 各 4 work 时，前 4 个请求都租/复用 01 GPU0 同组租约，第 5 个起才租第二个 GPU 组 |
+| 填满优先（0.39.95） | 候选组一旦开始承载任务/租约（active/queue/inflight/hot/已加载），持续优先该组直到 `remaining_capacity` 用尽；多组半满时优先剩余最小（最快填满）的组；组满后才选下一个空闲组。例：01 GPU0 4 work、02 GPU0/1 各 4 work 时，前 4 个请求都租/复用 01 GPU0 同组租约，第 5 个起才租第二个 GPU 组。**（0.40.12 起由下方“统一循环投放”取代）** |
+| 统一循环投放（0.40.12） | 所有域（TTS/IMG/VID/ASR/OCR/PADDLEOCR）统一：中心只保留基础健康/资格过滤（启用、非 drain、Agent/token、心跳新鲜与能力、形状/GPU、输入位置、跨域卡占用）；不再按本域组 active/inflight 容量在中心截留请求。候选按稳定固定顺序（`server_id → gpus → group_id`）排序，每组连续分配其 `effective_workers`（work 数）个后切下一组并循环（如 3 组各 2 work、18 并发 → 每组 6 个全部立即下发），节点自身队列负责排队与实际并发；没有可用租约/候选仍保持等待；全部卡被 TTS 活跃租约占满时 IMG 请求等待释放，不抢占、不直接报错 |
 
 ## 3. 当前现状（0.39.89–0.39.93 已部署，2026-12-18）
 
@@ -197,13 +198,12 @@ group = {
 - 后端过滤（0.39.90 热修后；生产 0.39.91+ 已改 `backend=direct`）：`direct_only` 模型（h3t/h3v/h3ray/k6）不受节点 `backend=comfy` 心跳过滤影响；非 `direct_only` 且 `backend=comfy` 时只暴露与 ComfyUI 可见 GPU 完全一致的组（曾导致 70 单卡组被过滤，71 仅 3 组可见）。2026-12-18 已把 70/71 `settings.json` `backend` 由 `comfy` 改为 `direct`（备份 `settings.json.bak-20261218-before-backend-direct`）；变更后心跳 71 IMG 3（h3/h3t/zimage）/VID 2（h3v/k6）、70 IMG 13（edit×2、h3×2、h3t×2、moss×2、zimage×2、qwen、flux2klein、nemotron）/VID 5（h3ray、h3v×2、k6×2），全部 `available=true`。
 - 失效规则：目标节拍 5s，超过 15s 未更新或时间戳超前 >5s 视为失效；失效/缺字段不得选为候选。
 
-### 6.3 候选过滤与打分（按组）
+### 6.3 候选过滤与循环顺序（按组，0.40.12）
 
-1. 服务器启用、未 drain；域启用；模型行 `enabled=true`；存在有效组（`cards=1` 单卡组 / `cards>1` 同机整组）；Agent/令牌/目标端口契约可用。
-2. 组 `remaining_capacity>0`（可复用热组/已有 active 租约），或当前服务器满足整组空闲卡（新建租约）；多卡缺一张即无候选。
-3. 输入数据亲和（如已有 `voice_id` 必须去持有节点）为硬约束；请求结果/历史读取按对象定位原节点，不参与负载打分。
-4. 排序（0.39.95 填满优先）：已承载任务/租约/在途/已加载的组优先于空闲组；组内剩余容量小者（更快填满）优先；全部空闲时容量大者优先；同层再按等待压力、最老等待、热标记；存在 filling 组时全量排序不做 P2C 随机采样，仅全部空闲候选 >3 时用 Power of Two Choices 选首个组。
-5. 在途 placement 占用与心跳 `active` 取保守较大值扣除；释放/超时/撤销后归还。
+1. 服务器启用、未 drain；域启用；模型行 `enabled=true`；存在有效组（`cards=1` 单卡组 / `cards>1` 同机整组）；Agent/令牌/目标端口契约可用；模型级心跳新鲜、完整且 `available+placement_adopt+center_placement` 齐全；形状/实际 GPU 一致；输入数据亲和（如 `voice_id`）为硬约束。
+2. 0.40.12 起不再用 `remaining_capacity>0` 过滤同域组：已有 active 租约的组只要形状一致始终可选（多个请求共享该租约，节点排队）；无 active 租约的组要求整组卡当前空闲（未被任何域租约占用），多卡缺一张即无候选；跨域全部卡被 TTS 活跃租约占用时 IMG 无候选并保持等待，不抢占、不报错。
+3. 排序固定为“按稳定组顺序（`server_id → gpus → group_id`）、每组连续 `effective_workers`（work 数）个后切下一组并循环”；同域游标按 `(domain, model, input_servers 作用域)` 独立记录，跨批次连续（受限请求不污染全局游标）；不可用/被 drain 的组跳过，当前组不可用时按固定顺序跳到其后下一个可用组；去掉 LRU、活跃租约数、队列压力、最老等待、热标记等动态计算。
+4. `remaining_capacity = max(0, effective_workers - max(hb.active, inflight))` 仅作为观测字段，不再作为准入/排队条件；所有并发请求直接下发节点，由节点自身队列按 work 数并发执行、完成一个节点立即补下一个；无可用租约/候选时仍沿用既有等待/超时行为。
 
 ## 7. 生命周期、时间线与异常
 

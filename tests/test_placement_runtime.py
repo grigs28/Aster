@@ -2169,12 +2169,17 @@ class _RuntimeAppHttpTests(_RuntimeAppTestCase):
         self.assertEqual(imagehub._cluster_leases[p1["lease_id"]]["state"],
                          "active")
 
-    def test_capacity_one_second_placement_times_out_not_overbooked(self):
+    def test_capacity_one_second_placement_shares_group_without_center_wait(self):
+        # 0.40.12：容量 1 的组不再让中心排队；第二个请求立即复用同组租约下发，
+        # 由节点自身队列执行。
         self._setup_model("OCR", "mineru", gpus=(0,), workers=1, cards=1)
         p1 = self._place("OCR", "mineru", owner="user:alice", wait_s=0)
         self.assertEqual(p1["gpus"], [0])
-        with self.assertRaises(placement_runtime.PlacementTimeout):
-            self._place("OCR", "mineru", owner="user:bob", wait_s=0)
+        p2 = self._place("OCR", "mineru", owner="user:bob", wait_s=0)
+        self.assertEqual(p2["group_id"], p1["group_id"])
+        self.assertEqual(p2["lease_id"], p1["lease_id"])
+        self.assertEqual(p2["epoch"], p1["epoch"])
+        self.assertFalse(p2["created_new_group"])
         self.assertEqual(len([l for l in imagehub._cluster_leases.values()
                               if l["state"] == "active"]), 1)
 

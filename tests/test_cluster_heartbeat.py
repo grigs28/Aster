@@ -2379,13 +2379,17 @@ class ClusterModelHeartbeatTests(_TempDBTestCase):
             [c["server_id"] for c in imagehub._cluster_placement_candidates(
                 self.DOMAIN, self.MODEL, now=now)], ["srv-a"])
 
-        # 组容量已满（active>=有效 worker）：即使租约 active 也不可再选
+        # 0.40.12：组容量已满（active>=有效 worker）仍保留为候选（立即下发到
+        # 节点队列），remaining_capacity 仅作为观测值归零，不再过滤。
         self.assertEqual(self._post_models(
             "srv-a", "tok-a",
             models=[self._mhb(active=1)]).status_code, 200)
         now = self._status_now("srv-a")
-        self.assertEqual(imagehub._cluster_placement_candidates(
-            self.DOMAIN, self.MODEL, now=now), [])
+        full = imagehub._cluster_placement_candidates(
+            self.DOMAIN, self.MODEL, now=now)
+        self.assertEqual([c["server_id"] for c in full], ["srv-a"])
+        self.assertEqual(full[0]["remaining_capacity"], 0)
+        self.assertTrue(full[0]["hot"])
 
         # 同域存在 unknown 租约：新放置 fail-closed
         imagehub._cluster_leases["lease-g"]["state"] = "unknown"
@@ -2395,8 +2399,9 @@ class ClusterModelHeartbeatTests(_TempDBTestCase):
         self.assertEqual(imagehub._cluster_placement_candidates(
             self.DOMAIN, self.MODEL, now=now), [])
 
-    def test_app_candidates_feed_rank_pressure_capacity_and_worker_cap(self):
-        # 压力：同容量同 active，B 队列更短 -> B 优先
+    def test_app_candidates_feed_cycle_order_observability_and_worker_cap(self):
+        # 0.40.12：候选顺序为配置顺序（srv-a -> srv-b），不再按队列压力/
+        # 剩余容量排序；remaining_capacity 仅保留观测语义。
         a = self._model_server("srv-a", "tok-a", gpus=(0,), workers=2,
                                workers_map={"0": 2}, concurrency=2)
         b = self._model_server("srv-b", "tok-b", gpus=(0,), workers=2,
@@ -2416,13 +2421,13 @@ class ClusterModelHeartbeatTests(_TempDBTestCase):
         cands = imagehub._cluster_placement_candidates(
             self.DOMAIN, self.MODEL, now=now)
         self.assertEqual([c["server_id"] for c in cands],
-                         ["srv-b", "srv-a"])
+                         ["srv-a", "srv-b"])
         for c in cands:
             self.assertEqual(c["capacity"], 2)
             self.assertEqual(c["effective_workers"], 2)
             self.assertEqual(c["remaining_capacity"], 1)
 
-        # 填满优先：两组都有 queue/占用时，A 剩余有效容量 1 < B 2 -> 先填满 A
+        # 两组 queue/占用不同仍按固定配置顺序轮转，不按剩余容量动态改序
         a = self._model_server("srv-a", "tok-a", gpus=(0,), workers=1,
                                workers_map={"0": 1}, concurrency=1)
         b = self._model_server("srv-b", "tok-b", gpus=(0,), workers=2,

@@ -454,7 +454,8 @@ class ClusterLeaseGroupTests(_TempDBTestCase):
                               "g1")
         original = copy.deepcopy(lease)
         writes_before = len(self.writes)
-        again = self._acquire("ai04", "IMG", [1, 0], 2, 128, 999, 0,
+        # 0.40.9 起复用租约只单调延长 TTL；更短 TTL 不缩短、不写库。
+        again = self._acquire("ai04", "IMG", [1, 0], 2, 128, 30, 0,
                               "g1")
         self.assertIs(again, lease)
         self.assertEqual(again["lease_id"], original["lease_id"])
@@ -1072,20 +1073,20 @@ class ClusterLeaseGroupPersistenceTests(_TempDBTestCase):
         self.assertEqual(imagehub._cluster_epoch["ai04"],
                          max(pair["epoch"], single["epoch"]))
 
-        # 重启后同组同形状幂等（不重复授予、不刷新 TTL）
+        # 重启后同组同形状幂等（不重复授予、更短 TTL 不缩短）
         again = imagehub._cluster_acquire(
-            "ai04", "IMG", [1, 0], 2, 128, 999, 0,
+            "ai04", "IMG", [1, 0], 2, 128, 10, 0,
             group_id="gpu-pair-1")
         self.assertIs(again, rp)
         self.assertEqual(again["lease_id"], pair["lease_id"])
         self.assertEqual(again["epoch"], pair["epoch"])
         self.assertEqual(again["expires_at"], pair_expiry)
         again_single = imagehub._cluster_acquire(
-            "ai04", "IMG", [2], 1, 0, 999, 0,
+            "ai04", "IMG", [2], 1, 0, 10, 0,
             group_id="gpu-single-2")
         self.assertIs(again_single, rs)
         again_default = imagehub._cluster_acquire(
-            "ai05", "IMG", [0], 1, 0, 999, 0)
+            "ai05", "IMG", [0], 1, 0, 10, 0)
         self.assertIs(again_default, rd)
 
         # 同组形状变化原子 400，原数据库行与内存不变

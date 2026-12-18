@@ -721,7 +721,8 @@ def _candidate_rank_key(item: dict):
 
 
 def rank_candidates(candidates: Any, now: Any, rng=None):
-    """过滤并按组填满优先排序候选。
+    """过滤并按组填满优先排序候选（历史纯函数；0.40.12 起中心实际放置
+    使用 app._placement_cycle_order 的固定组顺序/work 数循环，不再调用本函数）。
 
     - 存在已占用/已加载/在途组时，全量按填满优先排序，不做随机采样，
       保证同一组在 remaining_capacity 用尽前持续接收任务；

@@ -199,15 +199,15 @@ class ClusterLeaseGroupsApiTests(_TempDBHttpTestCase):
         self.assertEqual(rows[0]["state"], "active")
         stored_expiry = rows[0]["expires_at"]
 
-        # 同组同形状重试（不同 ttl 也不刷新）：返回同一 lease_id/epoch。
+        # 同组同形状重试：返回同一 lease_id/epoch；0.40.9 起复用单调顺延 TTL。
         second = self._acquire_admin(dict(body, ttl_s=999))
         self.assertEqual(second["lease_id"], first["lease_id"])
         self.assertEqual(second["epoch"], first["epoch"])
-        self.assertEqual(second["expires_at"], first["expires_at"])
+        self.assertGreater(second["expires_at"], stored_expiry)
         self.assertEqual(second["group_id"], "img-pair")
         rows = self._db_rows()
         self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0]["expires_at"], stored_expiry)
+        self.assertEqual(rows[0]["expires_at"], second["expires_at"])
         self.assertEqual(rows[0]["state"], "active")
 
         # 同组形状变化：400 且原租约/写库不变。
@@ -258,7 +258,7 @@ class ClusterLeaseGroupsApiTests(_TempDBHttpTestCase):
         repeat = self._acquire_node(dict(body, ttl_s=900))
         self.assertEqual(repeat["lease_id"], first["lease_id"])
         self.assertEqual(repeat["epoch"], first["epoch"])
-        self.assertEqual(repeat["expires_at"], first["expires_at"])
+        self.assertGreater(repeat["expires_at"], first["expires_at"])
         self.assertEqual(repeat["group_id"], "tts-g1")
         self.assertEqual(len(self._db_rows()), 1)
 

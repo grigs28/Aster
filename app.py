@@ -80,7 +80,7 @@ except ImportError:
     # 中心 50 不部署节点 TTS 包；节点缺失该能力时停止路径必须失败关闭。
     safe_kill = None
 
-APP_VERSION = "0.40.11"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.40.12"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-17"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -4484,12 +4484,8 @@ def _forward_pick_model(domain, input_servers=None, now=None):
         except Exception:
             continue
     if cands:
-        try:
-            ranked = placement.rank_candidates(cands, now)
-        except Exception:
-            ranked = []
-        if ranked:
-            return ranked[0]["model"]
+        # 候选已按循环顺序排列；直接取首个可用模型。
+        return cands[0]["model"]
     default = _DOMAIN_DEFAULT_MODEL.get(dom, "")
     if default and (not models or default in models):
         return default
@@ -4646,16 +4642,15 @@ def _forward_state_server(domain, *, require_capability=False):
             reason="no_candidate")
     if len(nodes) == 1:
         return nodes[0][0]
-    # 多节点状态读不再盲取配置顺序第一个：按候选负载/容量确定选择；
-    # TTS 状态/数据端点应走 fanout 聚合（见 _forward_build_plan）。
+    # 多节点状态读按中心候选循环顺序选首个命中节点（0.40.12 起不做负载
+    # 打分）；TTS 状态/数据端点应走 fanout 聚合（见 _forward_build_plan）。
     dom = str(domain or "").upper()
     try:
         models = _forward_domain_configured_models(dom)
         cands = []
         for m in models:
             cands.extend(_cluster_placement_candidates(dom, m))
-        ranked = placement.rank_candidates(cands, time.time()) if cands else []
-        for c in ranked:
+        for c in cands:
             if c.get("server_id") in {sid for sid, _ in nodes}:
                 return c["server_id"]
     except Exception:
@@ -20024,9 +20019,125 @@ def api_cluster_lease_acquire(req: dict, request: Request):
 # ==================== 中心放置运行时（0.39.83 Task6） ====================
 _placement_manager_instance = None
 _placement_manager_lock = threading.RLock()
-_PLACEMENT_LAST_USED = {}
-_PLACEMENT_SERVER_LAST_USED = {}
-_PLACEMENT_LAST_USED_LOCK = threading.Lock()
+# 0.40.12 简化放置循环：按 GPU 组顺序、每组 work 数为一轮连续分配，
+# 分满即切下一组并循环；中心不按容量留队列，节点自身队列负责排队执行。
+_PLACEMENT_CYCLE = {}
+_PLACEMENT_CYCLE_LOCK = threading.Lock()
+
+
+def _placement_cycle_scope(raw):
+    """把 input_servers 约束归一为独立游标作用域，避免受限请求污染全局游标。"""
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        raw = [raw]
+    try:
+        vals = tuple(sorted(str(x) for x in raw))
+    except Exception:
+        return None
+    return vals
+
+
+def _placement_cycle_candidate_key(candidate):
+    """稳定固定组顺序：server_id -> gpus -> group_id（不依赖列表插入顺序）。"""
+    try:
+        gpus = tuple(int(g) for g in (candidate.get("gpus") or []))
+    except (TypeError, ValueError):
+        gpus = ()
+    return (str(candidate.get("server_id") or ""), gpus,
+            str(candidate.get("group_id") or ""))
+
+
+def _placement_cycle_snapshot(dom, model, scope=None):
+    scope = _placement_cycle_scope(scope)
+    with _PLACEMENT_CYCLE_LOCK:
+        st = _PLACEMENT_CYCLE.get(
+            (str(dom or "").upper(), str(model or ""), scope))
+        if not isinstance(st, dict):
+            return None, 0, None
+        last = st.get("last")
+        if (not isinstance(last, tuple) or len(last) != 2):
+            return None, 0, None
+        try:
+            used = max(0, int(st.get("used") or 0))
+        except (TypeError, ValueError):
+            used = 0
+        key = st.get("key")
+        if not isinstance(key, tuple) or len(key) != 3:
+            key = None
+        return (str(last[0]), str(last[1])), used, key
+
+
+def _placement_cycle_advance(candidate):
+    """放置成功后推进 (domain, model, 约束作用域) 循环游标；
+    每组连续 work 数后换下一组。"""
+    if not isinstance(candidate, dict):
+        return
+    dom = str(candidate.get("domain") or "").upper()
+    model = str(candidate.get("model") or "")
+    sid = str(candidate.get("server_id") or "")
+    gid = str(candidate.get("group_id") or "")
+    if not dom or not model or not sid or not gid:
+        return
+    try:
+        ew = max(1, int(candidate.get("effective_workers") or 0))
+    except (TypeError, ValueError):
+        ew = 1
+    scope = _placement_cycle_scope(candidate.get("cycle_scope"))
+    key = (dom, model, scope)
+    with _PLACEMENT_CYCLE_LOCK:
+        st = _PLACEMENT_CYCLE.get(key)
+        if (isinstance(st, dict)
+                and st.get("last") == (sid, gid)):
+            try:
+                used = max(0, int(st.get("used") or 0)) + 1
+            except (TypeError, ValueError):
+                used = 1
+        else:
+            used = 1
+        if used >= ew:
+            used = ew
+        _PLACEMENT_CYCLE[key] = {
+            "last": (sid, gid),
+            "used": used,
+            "key": _placement_cycle_candidate_key(candidate),
+        }
+
+
+def _placement_cycle_order(candidates, dom, model, scope=None):
+    """按固定组顺序旋转候选列表：当前组 work 未满时仍排第一，满后切下一组；
+    当前组不可用时按稳定组顺序跳到其后下一个可用组，而不是回到首组。"""
+    if not candidates:
+        return []
+    candidates = sorted(candidates, key=_placement_cycle_candidate_key)
+    last, used, last_key = _placement_cycle_snapshot(dom, model, scope)
+    idx = None
+    if last is not None:
+        for i, cand in enumerate(candidates):
+            if (str(cand.get("server_id") or ""),
+                    str(cand.get("group_id") or "")) == last:
+                idx = i
+                break
+    if idx is None:
+        if last is None or last_key is None:
+            start = 0
+        else:
+            # 旧组不在当前候选（drain/离线/跨域占卡/约束排除）：按固定组
+            # 顺序取排在旧组之后的下一个可用组；没有更大者则回绕首组。
+            start = 0
+            for i, cand in enumerate(candidates):
+                if _placement_cycle_candidate_key(cand) > last_key:
+                    start = i
+                    break
+    else:
+        try:
+            ew = max(1, int(candidates[idx].get("effective_workers") or 1))
+        except (TypeError, ValueError):
+            ew = 1
+        start = idx if used < ew else (idx + 1) % len(candidates)
+    return list(candidates[start:]) + list(candidates[:start])
+
+
 try:
     _CLUSTER_PLACEMENT_TTL_S = max(60.0, min(3600.0, float(
         os.environ.get("IMAGEHUB_PLACEMENT_TTL_S", "600"))))
@@ -20131,10 +20242,7 @@ def _placement_acquire_candidate(candidate, ttl_s):
                 raise placement_runtime.PlacementStorageError(
                     "租约形状存储故障") from exc
         try:
-            with _PLACEMENT_LAST_USED_LOCK:
-                _now = time.time()
-                _PLACEMENT_LAST_USED[(sid, dom, gid)] = _now
-                _PLACEMENT_SERVER_LAST_USED[(sid, dom)] = _now
+            _placement_cycle_advance(candidate)
         except Exception:
             pass
         return {
@@ -20595,9 +20703,8 @@ def _cluster_placement_reset_state():
         _placement_manager_instance = None
         with _cluster_cv:
             _cluster_lease_shapes.clear()
-        with _PLACEMENT_LAST_USED_LOCK:
-            _PLACEMENT_LAST_USED.clear()
-            _PLACEMENT_SERVER_LAST_USED.clear()
+        with _PLACEMENT_CYCLE_LOCK:
+            _PLACEMENT_CYCLE.clear()
         _CLUSTER_PLACEMENT_ATTEMPTS_SCHEMA_KEY = None
         _cluster_placement_attempts_next_cleanup = 0.0
     try:
@@ -21059,12 +21166,14 @@ def _cluster_inflight_placement_occupancy(now=None):
 def _cluster_placement_candidates(domain, model, *, now=None,
                                   input_servers=None,
                                   placement_occupancy=None):
-    """按 (domain, model) 生成过滤并排序后的中心放置候选（只读）。
+    """按 (domain, model) 生成过滤并按循环顺序排列的中心放置候选（只读）。
 
     过滤链：服务器/域/模型 enabled、drain、Agent/token、同域 unknown/
     draining/expired fail-closed、模型级心跳新鲜完整且 available+双能力、
-    reserved、组容量/整组空闲卡、输入数据位置硬约束。
-    未接模型心跳（无 models 或全部非法/过期）的域返回空，不进入多机放置。
+    reserved、整组空闲卡、输入数据位置硬约束。
+    0.40.12：不再按 active/inflight 容量过滤或复杂排序；所有可用组始终
+    返回，按 server_id → GPU → group_id 稳定顺序、每组 work 数循环排列，由节点队列
+    承担排队执行。未接模型心跳（无 models 或全部非法/过期）返回空。
     """
     dom = str(domain or "").upper()
     if dom not in _CLUSTER_DOMAINS:
@@ -21077,6 +21186,7 @@ def _cluster_placement_candidates(domain, model, *, now=None,
             or not math.isfinite(float(now))):
         return []
     allowed_servers = placement.input_server_set(input_servers)
+    cycle_scope = _placement_cycle_scope(allowed_servers)
     if placement_occupancy is None:
         placement_occupancy = _cluster_inflight_placement_occupancy(now)
     leases = _cluster_candidate_leases_snapshot()
@@ -21133,10 +21243,25 @@ def _cluster_placement_candidates(domain, model, *, now=None,
         reserved_raw = server.get("reserved_gpus")
         if reserved_raw is None:
             reserved_raw = []
+        # 与 placement.filter_candidates 相同的保留卡严格校验 fail-closed：
+        # 非 list / 非整数 / bool / 负数均拒绝该服务器候选。
+        if not isinstance(reserved_raw, list):
+            continue
+        reserved_set = set()
+        reserved_bad = False
+        for _rg in reserved_raw:
+            if (isinstance(_rg, bool) or not isinstance(_rg, int)
+                    or _rg < 0):
+                reserved_bad = True
+                break
+            reserved_set.add(_rg)
+        if reserved_bad:
+            continue
         data_allowed = (allowed_servers is None or sid in allowed_servers)
-        server_active_leases = len([
-            l for l in sid_leases if l.get("state") == "active"])
+        if not data_allowed:
+            continue
         seen_gids = set()
+        server_candidates = []
         for entry in raw_models:
             hb = placement.selectable_model_heartbeat(entry, updated, now)
             if hb is None or hb["model"] != model:
@@ -21162,6 +21287,8 @@ def _cluster_placement_candidates(domain, model, *, now=None,
                 continue
             if hb["loaded"] and actual != group_gpus:
                 continue
+            if group_gpus & reserved_set or actual & reserved_set:
+                continue
             ew = min(group_capacity, hb["workers"])
             if ew <= 0:
                 continue
@@ -21176,15 +21303,9 @@ def _cluster_placement_candidates(domain, model, *, now=None,
                         or int(lease["workers"]) != group_workers
                         or int(lease["mem_budget_mb"]) != group_mem):
                     continue
-                rank_remaining = ew - hb["active"]
-                if rank_remaining <= 0:
-                    continue
                 hot = True
             else:
                 if not group_gpus <= free:
-                    continue
-                rank_remaining = ew - hb["active"]
-                if rank_remaining <= 0:
                     continue
                 hot = False
             inflight = 0
@@ -21194,14 +21315,11 @@ def _cluster_placement_candidates(domain, model, *, now=None,
                         (sid, dom, gid), 0)))
             except (TypeError, ValueError):
                 inflight = 0
-            # 容量预留：心跳 active 与中心在途 placement 重叠时取 max 去重
-            # （同一请求可能同时被节点 active 与中心 occupancy 计入）；
-            # remaining_capacity<=0 被过滤，同时直接参与 0.39.95 填满优先排序。
+            # 0.40.12：容量仅作观测，不再准入过滤；所有符合条件的组始终可选，
+            # 请求立即下发到节点队列，由节点按自身 work 数排队执行。
             occupied = max(int(hb["active"]), int(inflight))
-            remaining = ew - occupied
-            if remaining <= 0:
-                continue
-            candidates.append({
+            remaining = max(0, ew - occupied)
+            server_candidates.append({
                 "server_id": sid,
                 "domain": dom,
                 "model": model,
@@ -21215,13 +21333,6 @@ def _cluster_placement_candidates(domain, model, *, now=None,
                 "effective_workers": ew,
                 "remaining_capacity": remaining,
                 "inflight_placements": inflight,
-                "server_active_leases": server_active_leases,
-                "last_used_at": float(
-                    _PLACEMENT_LAST_USED.get((sid, dom, gid), 0.0)
-                    if "_PLACEMENT_LAST_USED" in globals() else 0.0),
-                "server_last_used_at": float(
-                    _PLACEMENT_SERVER_LAST_USED.get((sid, dom), 0.0)
-                    if "_PLACEMENT_SERVER_LAST_USED" in globals() else 0.0),
                 "hot": hot,
                 "active": hb["active"],
                 "queue": hb["queue"],
@@ -21241,8 +21352,11 @@ def _cluster_placement_candidates(domain, model, *, now=None,
                 "token_ok": token_ok,
                 "reserved_gpus": copy.deepcopy(reserved_raw),
                 "data_allowed": data_allowed,
+                "cycle_scope": (list(cycle_scope)
+                                if cycle_scope is not None else None),
             })
-    return placement.rank_candidates(candidates, now)
+        candidates.extend(server_candidates)
+    return _placement_cycle_order(candidates, dom, model, cycle_scope)
 
 
 def _cluster_multi_server_ready(domain, now=None):

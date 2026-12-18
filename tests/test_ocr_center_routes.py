@@ -1042,8 +1042,19 @@ class CenterPlacementBehaviorTests(_CenterBase):
     def test_wait_cancellation_cleans_waiter_and_temp_placement(self):
         import asyncio as _aio
         self._img_server("srv-a", "192.168.0.70", "tok-a", gpus=(0, 1))
-        # 能力心跳新鲜但容量已满（active=1/workers=1）：可进入等待队列后取消
-        self._heartbeat("srv-a", "IMG", "qwen", gpus=(0,), active=1)
+        # 0.40.12 同域容量满不再在中心排队；用其它域活跃租约占住 GPU0，
+        # 构造“IMG 有健康心跳/能力但暂无空闲 GPU 租约 -> 等待后取消”场景。
+        with imagehub._cluster_cv:
+            imagehub._cluster_leases["lease-tts-busy"] = {
+                "lease_id": "lease-tts-busy", "server_id": "srv-a",
+                "domain": "TTS",
+                "group_id": placement.make_group_id(
+                    "TTS", "indextts2", [0]),
+                "gpus": {0}, "workers": 1, "mem_budget_mb": 0,
+                "epoch": 1, "state": "active",
+                "expires_at": time.time() + 600,
+                "created": time.time(),
+            }
         body = b'{"prompt":"x","model":"qwen"}'
         headers = [
             (b"host", b"192.168.0.50:8443"),
@@ -1091,7 +1102,9 @@ class CenterPlacementBehaviorTests(_CenterBase):
         self.assertEqual(mgr.waiting_count(), 0)
         for p in mgr._placements.values():
             self.assertEqual(p["state"], "CENTER_PLACEMENT_ABORTED")
-        self.assertEqual(imagehub._cluster_leases, {})
+        # 仅保留跨域占用租约，IMG 未新建租约
+        self.assertEqual(list(imagehub._cluster_leases),
+                         ["lease-tts-busy"])
         self.assertEqual(self.opener.requests, [])
         self.assertEqual(imagehub._forward_active_count(), 0)
 

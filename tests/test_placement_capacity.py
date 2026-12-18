@@ -147,18 +147,19 @@ class CapacityBase(unittest.TestCase):
 
 
 class PlacementCapacityTests(CapacityBase):
-    def test_inflight_placements_fill_group_to_capacity_then_next_group(self):
+    def test_inflight_placements_cycle_by_work_count_without_center_queue(self):
+        # 0.40.12：中心不按容量留队；9 个请求立即按组 work 数循环分配：
+        # GPU0 4 个 -> GPU1 4 个 -> 回 GPU0 1 个，全部立即返回。
         self._add_asr_server("srv-ai", gpus=(0, 1), per_card=4)
         g0 = placement.make_group_id("ASR", MODEL, [0])
         g1 = placement.make_group_id("ASR", MODEL, [1])
         results = self._places(9)
         ok = [r for r in results if isinstance(r, dict)]
         errs = [r for r in results if isinstance(r, Exception)]
-        self.assertEqual(len(ok), 8, results)
-        self.assertEqual(len(errs), 1)
-        self.assertIsInstance(errs[0], placement_runtime.PlacementTimeout)
+        self.assertEqual(len(ok), 9, results)
+        self.assertEqual(errs, [])
         counts = Counter(r["group_id"] for r in ok)
-        self.assertEqual(counts, {g0: 4, g1: 4})
+        self.assertEqual(counts, {g0: 5, g1: 4})
         # 同组请求共享同一不可变租约（仅首请求 created_new）
         by_group = {}
         for r in ok:
@@ -188,30 +189,33 @@ class PlacementCapacityTests(CapacityBase):
         # 在途占用参与排序：已有任务/租约的 g0 仍在 g1 之前，直到填满
         self.assertEqual([c["group_id"] for c in cands], [g0, g1])
 
-    def test_three_gpu_groups_server_lru_rotate_and_fill_group_capacity(self):
-        # 01 GPU0 4 work；02 GPU0/1 各 4 work：跨服务器按 LRU 轮转（两台都接任务），
-        # 同服务器内仍先把当前 GPU 组填满 4 work 再开同机下一组
+    def test_three_gpu_groups_cycle_by_work_count_in_fixed_order(self):
+        # 按固定组顺序（server_id → GPU 顺序）每组 work 数循环：
+        # ai01 GPU0 4 个 -> ai02 GPU0 4 个 -> ai02 GPU1 4 个。
         self._add_asr_server("srv-ai01", gpus=(0,), per_card=4)
         self._add_asr_server("srv-ai02", gpus=(0, 1), per_card=4)
         results = self._places(12, wait_s=1.0)
         ok = [r for r in results if isinstance(r, dict)]
         self.assertEqual(len(ok), 12, results)
-        # 前两个请求分别落到两台服务器，避免单机空闲
-        self.assertEqual({r["server_id"] for r in ok[:2]},
-                         {"srv-ai01", "srv-ai02"})
+        gid01 = placement.make_group_id("ASR", MODEL, [0])
+        gid02_0 = placement.make_group_id("ASR", MODEL, [0])
+        gid02_1 = placement.make_group_id("ASR", MODEL, [1])
+        seq = [(r["server_id"], r["gpus"][0]) for r in ok]
+        self.assertEqual(seq, [("srv-ai01", 0)] * 4
+                         + [("srv-ai02", 0)] * 4
+                         + [("srv-ai02", 1)] * 4)
         counts = Counter((r["server_id"], r["group_id"]) for r in ok)
-        self.assertEqual(sorted(counts.values()), [4, 4, 4])
-        self.assertEqual(len(counts), 3)
-        # 每个组内 4 个请求共享同一不可变租约；01 仅 1 个组，02 两个 GPU 组均被填满
+        self.assertEqual(counts, {
+            ("srv-ai01", gid01): 4,
+            ("srv-ai02", gid02_0): 4,
+            ("srv-ai02", gid02_1): 4,
+        })
         for (sid, gid) in counts:
             rows = [r for r in ok
                     if r["server_id"] == sid and r["group_id"] == gid]
-            self.assertEqual(len(rows), 4, (sid, gid))
             self.assertEqual(len(set(r["lease_id"] for r in rows)), 1)
-        self.assertEqual(sum(1 for (sid, _g) in counts if sid == "srv-ai01"), 1)
-        self.assertEqual(sum(1 for (sid, _g) in counts if sid == "srv-ai02"), 2)
 
-    def test_heartbeat_active_group_stays_first_until_capacity_full(self):
+    def test_candidate_order_is_config_order_and_active_affects_only_observability(self):
         self._add_asr_server("srv-ai01", gpus=(0,), per_card=4)
         self._add_asr_server("srv-ai02", gpus=(0, 1), per_card=4)
         with imagehub._cluster_cv:
@@ -220,51 +224,44 @@ class PlacementCapacityTests(CapacityBase):
             now = st["updated"]
         cands = imagehub._cluster_placement_candidates(
             "ASR", MODEL, now=now)
-        # 01 GPU0 已开始承载 1/4（remaining=3），其余为冷组：
-        # 填满优先下仍必须排第一，不能因压力>0 提前分到 02
+        # 0.40.12：顺序固定为配置顺序/GPU 顺序；heartbeat active 只影响
+        # remaining_capacity 观测值，不参与排序或过滤。
         self.assertEqual((cands[0]["server_id"], cands[0]["remaining_capacity"]),
                          ("srv-ai01", 3))
         self.assertEqual([c["server_id"] for c in cands[1:]],
                          ["srv-ai02", "srv-ai02"])
 
-    def test_finished_placement_frees_slot_and_wakes_waiter_same_group(self):
+    def test_cursor_continues_next_cycle_without_waiting_for_finish(self):
         self._add_asr_server("srv-ai", gpus=(0, 1), per_card=4)
         g0 = placement.make_group_id("ASR", MODEL, [0])
         first8 = self._places(8)
         ok = [r for r in first8 if isinstance(r, dict)]
         self.assertEqual(len(ok), 8)
         mgr = imagehub._get_placement_manager()
-        g0_rows = [r for r in ok if r["group_id"] == g0]
-        self.assertEqual(len(g0_rows), 4)
-
-        async def waiter_then_finish():
-            task = asyncio.create_task(imagehub._cluster_place(
-                "ASR", MODEL, "user:waiter", wait_s=2.0))
-            for _ in range(200):
-                if mgr.waiting_count() == 1:
-                    break
-                await asyncio.sleep(0.01)
-            self.assertEqual(mgr.waiting_count(), 1)
-            # 结束 GPU0 组上的一个 placement，释放一个容量名额
-            mgr.finish_placement(g0_rows[0]["placement_id"])
-            return await task
-        res = asyncio.run(waiter_then_finish())
+        # 第 9 个在中心不等待、不要求先 finish：游标回到 GPU0 组直接分配
+        res = asyncio.run(imagehub._cluster_place(
+            "ASR", MODEL, "user:next", wait_s=0))
         self.assertEqual(res["group_id"], g0)
-        self.assertEqual(res["lease_id"], g0_rows[0]["lease_id"])
+        self.assertEqual(res["lease_id"],
+                         [r["lease_id"] for r in ok
+                          if r["group_id"] == g0][0])
         self.assertFalse(res["created_new_group"])
+        self.assertEqual(mgr.waiting_count(), 0)
 
-    def test_three_groups_across_two_servers_parallel_without_overbooking(self):
+    def test_three_groups_across_two_servers_all_dispatched_without_wait(self):
         self._add_asr_server("srv-ai01", gpus=(0, 1), per_card=4)
         self._add_asr_server("srv-ai02", gpus=(0,), per_card=4)
         results = self._places(13, wait_s=0.8)
         ok = [r for r in results if isinstance(r, dict)]
         errs = [r for r in results if isinstance(r, Exception)]
-        self.assertEqual(len(ok), 12, results)
-        self.assertEqual(len(errs), 1)
-        self.assertIsInstance(errs[0], placement_runtime.PlacementTimeout)
+        self.assertEqual(len(ok), 13, results)
+        self.assertEqual(errs, [])
         counts = Counter((r["server_id"], r["group_id"]) for r in ok)
         self.assertEqual(len(counts), 3)
-        self.assertEqual(set(counts.values()), {4})
+        self.assertEqual(sorted(counts.values()), [4, 4, 5])
+        # 第 13 个继续循环回到首个组（ai01 GPU0）
+        first_gid = placement.make_group_id("ASR", MODEL, [0])
+        self.assertEqual(counts[("srv-ai01", first_gid)], 5)
         self.assertEqual(sum(1 for k in counts if k[0] == "srv-ai01"), 2)
         self.assertEqual(sum(1 for k in counts if k[0] == "srv-ai02"), 1)
         active = [l for l in imagehub._cluster_leases.values()
@@ -305,6 +302,185 @@ class PlacementCapacityTests(CapacityBase):
         self.assertIsInstance(fifth, dict)
         self.assertEqual(fifth["server_id"], "srv-ai02")
         self.assertTrue(fifth["created_new_group"])
+
+    def test_eighteen_concurrent_three_groups_two_work_all_dispatched(self):
+        # 用户场景：并发 18，3 个 GPU 组每组 2 work；中心不留队，
+        # 18 个全部立即分配，按组循环每组分到 6 个。
+        self._add_asr_server("srv-70", gpus=(0, 1), per_card=2)
+        self._add_asr_server("srv-71", gpus=(0,), per_card=2)
+        results = self._places(18, wait_s=2.0, owner_prefix="burst")
+        ok = [r for r in results if isinstance(r, dict)]
+        errs = [r for r in results if isinstance(r, Exception)]
+        self.assertEqual(len(ok), 18, results)
+        self.assertEqual(errs, [])
+        counts = Counter((r["server_id"], tuple(r["gpus"])) for r in ok)
+        self.assertEqual(counts, {
+            ("srv-70", (0,)): 6,
+            ("srv-70", (1,)): 6,
+            ("srv-71", (0,)): 6,
+        })
+        # 每组共享一条 active 租约
+        active = [l for l in imagehub._cluster_leases.values()
+                  if l["state"] == "active"]
+        self.assertEqual(len(active), 3)
+        self.assertEqual(imagehub._get_placement_manager().waiting_count(), 0)
+
+    def test_cursor_fills_each_group_work_count_and_continues_across_batches(self):
+        self._add_asr_server("srv-70", gpus=(0, 1), per_card=2)
+        self._add_asr_server("srv-71", gpus=(0,), per_card=2)
+
+        def seq(n, tag):
+            return [asyncio.run(imagehub._cluster_place(
+                "ASR", MODEL, f"user:{tag}:{i}", wait_s=1.0))
+                for i in range(n)]
+
+        first = seq(5, "b1")
+        self.assertEqual([(r["server_id"], r["gpus"][0]) for r in first],
+                         [("srv-70", 0), ("srv-70", 0),
+                          ("srv-70", 1), ("srv-70", 1),
+                          ("srv-71", 0)])
+        # 下一批继续游标：先补完 srv-71 的第 2 个，再回到 srv-70 GPU0
+        second = seq(4, "b2")
+        self.assertEqual([(r["server_id"], r["gpus"][0]) for r in second],
+                         [("srv-71", 0),
+                          ("srv-70", 0), ("srv-70", 0),
+                          ("srv-70", 1)])
+
+    def test_cursor_skips_draining_group_and_rejoins_when_available(self):
+        self._add_asr_server("srv-70", gpus=(0,), per_card=2)
+        self._add_asr_server("srv-71", gpus=(0,), per_card=2)
+
+        def placed():
+            return asyncio.run(imagehub._cluster_place(
+                "ASR", MODEL, "user:x", wait_s=1.0))
+
+        self.assertEqual(placed()["server_id"], "srv-70")
+        self.assertEqual(placed()["server_id"], "srv-70")
+        # srv-70 进入 drain：立即跳过，分到 srv-71
+        imagehub._settings["servers"][0]["drain"] = True
+        self.assertEqual(placed()["server_id"], "srv-71")
+        self.assertEqual(placed()["server_id"], "srv-71")
+        # srv-70 恢复：游标继续循环回到 srv-70
+        imagehub._settings["servers"][0]["drain"] = False
+        self.assertEqual(placed()["server_id"], "srv-70")
+
+    def test_cursor_missing_current_group_advances_after_it_not_to_first(self):
+        # 审查修复：当前组 B 已用 1/2 后 drain，候选 [A, C] 时应按固定组顺序
+        # 从 B 之后继续到 C，而不是回到首组 A。
+        for sid in ("srv-a", "srv-b", "srv-c"):
+            self._add_asr_server(sid, gpus=(0,), per_card=2)
+
+        def placed():
+            return asyncio.run(imagehub._cluster_place(
+                "ASR", MODEL, "user:mid", wait_s=1.0))
+
+        self.assertEqual(placed()["server_id"], "srv-a")
+        self.assertEqual(placed()["server_id"], "srv-a")
+        self.assertEqual(placed()["server_id"], "srv-b")
+        imagehub._settings["servers"][1]["drain"] = True
+        self.assertEqual(placed()["server_id"], "srv-c")
+        self.assertEqual(placed()["server_id"], "srv-c")
+        # C 满后回绕到 A
+        self.assertEqual(placed()["server_id"], "srv-a")
+
+    def test_input_servers_restricted_request_does_not_pollute_global_cursor(self):
+        self._add_asr_server("srv-a", gpus=(0,), per_card=2)
+        self._add_asr_server("srv-b", gpus=(0,), per_card=2)
+
+        def placed(tag, servers=None):
+            kw = {} if servers is None else {"input_servers": servers}
+            return asyncio.run(imagehub._cluster_place(
+                "ASR", MODEL, f"user:{tag}", wait_s=1.0, **kw))
+
+        self.assertEqual(placed("g1")["server_id"], "srv-a")
+        self.assertEqual(placed("r1", {"srv-b"})["server_id"], "srv-b")
+        # 全局游标仍停在 srv-a 的同组第 2 个槽，不被受限请求覆盖
+        self.assertEqual(placed("g2")["server_id"], "srv-a")
+        self.assertEqual(placed("r2", {"srv-b"})["server_id"], "srv-b")
+        self.assertEqual(placed("g3")["server_id"], "srv-b")
+
+    def test_reserved_gpus_invalid_values_fail_closed(self):
+        self._add_asr_server("srv-a", gpus=(0,), per_card=2)
+        for bad in ("0", ["0"], [True], [-1], [0]):
+            with self.subTest(reserved=bad):
+                imagehub._settings["servers"][0]["reserved_gpus"] = bad
+                self.assertEqual(imagehub._cluster_placement_candidates(
+                    "ASR", MODEL), [])
+        imagehub._settings["servers"][0]["reserved_gpus"] = None
+        self.assertEqual(len(imagehub._cluster_placement_candidates(
+            "ASR", MODEL)), 1)
+
+    def _add_dual_domain_server(self, sid="srv-70"):
+        token = "tok-" + sid
+        model_cfg = {
+            "enabled": True, "gpus": [0], "workers": 1, "cards": 1,
+            "concurrency": 1, "workers_map": {"0": 1},
+        }
+        srv = {
+            "id": sid, "label": sid, "address": "192.168.0.70",
+            "agent_port": 5578, "enabled": True, "drain": False,
+            "agent_token_hash": imagehub._agent_hash(token),
+            "reserved_gpus": [], "gpus_cached": [0],
+            "managed_gpus_cached": [0],
+            "gpus_cached_at": time.time(),
+            "domains": {
+                "TTS": {"enabled": True, "managed": True,
+                        "models": {"indextts2": copy.deepcopy(model_cfg)}},
+                "IMG": {"enabled": True, "managed": True,
+                        "models": {"qwen": copy.deepcopy(model_cfg)}},
+            },
+        }
+        imagehub._settings["servers"].append(srv)
+        with imagehub._agent_status_lock:
+            imagehub._agent_status[sid] = {
+                "online": True, "gpus": [{"index": 0}],
+                "managed_gpus": [0], "checked": time.time(),
+                "address": srv["address"], "agent_port": 5578,
+                "config_epoch": imagehub._server_config_epoch(srv),
+            }
+        for dom, model in (("TTS", "indextts2"), ("IMG", "qwen")):
+            gid = placement.make_group_id(dom, model, [0])
+            imagehub._cluster_heartbeat_put(sid, {
+                "domain": dom,
+                "models": [{
+                    "model": model, "group_id": gid,
+                    "active": 0, "queue": 0, "oldest_wait_s": 0.0,
+                    "workers": 1, "available": True, "loaded": False,
+                    "actual_gpus": [0], "placement_adopt": 1,
+                    "center_placement": 1,
+                }],
+            })
+
+    def test_all_gpus_held_by_tts_makes_img_wait_until_lease_freed(self):
+        # 跨域同卡：TTS 已占满 GPU 租约时，IMG 有健康心跳/能力也必须在中心等待；
+        # 不拒绝、不抢占；TTS 租约释放后等待中的 IMG 立即获配。
+        self._add_dual_domain_server()
+
+        async def run():
+            tts = await imagehub._cluster_place(
+                "TTS", "indextts2", "user:tts", wait_s=0)
+            self.assertEqual(tts["gpus"], [0])
+            img_task = asyncio.create_task(imagehub._cluster_place(
+                "IMG", "qwen", "user:img", wait_s=2.0))
+            mgr = imagehub._get_placement_manager()
+            for _ in range(200):
+                if mgr.waiting_count() == 1:
+                    break
+                await asyncio.sleep(0.01)
+            self.assertEqual(mgr.waiting_count(), 1)
+            self.assertFalse(img_task.done())
+            # TTS 占用租约仍活跃：IMG 候选为空（跨域 GPU 被占）
+            self.assertEqual(imagehub._cluster_placement_candidates(
+                "IMG", "qwen"), [])
+            # 释放 TTS 占卡 -> 等待中的 IMG 获得放置
+            mgr.finish_placement(tts["placement_id"])
+            img = await img_task
+            return img
+
+        img = asyncio.run(run())
+        self.assertEqual(img["domain"], "IMG")
+        self.assertEqual(img["gpus"], [0])
+        self.assertEqual(img["server_id"], "srv-70")
 
     def test_expired_active_lease_excluded_from_candidates(self):
         self._add_asr_server("srv-ai", gpus=(0,), per_card=4)

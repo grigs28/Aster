@@ -1,5 +1,12 @@
 ImageHub
 
+2026-12-18  v0.40.12 统一中心放置为“按 GPU 组 work 数循环全部分发、节点队列执行”（所有域 TTS/IMG/VID/ASR/OCR/PADDLEOCR 统一）：
+- 中心 `_cluster_placement_candidates` 去掉本域组 active/inflight 容量过滤（remaining_capacity 仅作观测），只保留基础健康/资格过滤（启用、drain、Agent/token、心跳新鲜与能力、形状/GPU、reserved_gpus 严格校验、输入位置、跨域卡占用）；移除 LRU/活跃租约数/压力/等待/热标记等复杂排序。
+- 新增固定组顺序循环游标（`_placement_cycle_*`，稳定 key `server_id → gpus → group_id`）：每组连续分配 `effective_workers`（work 数）个后切下一组并循环，18 并发 / 3 组各 2 work 立即全部分配（每组 6 个）；同域游标按 `(domain, model, input_servers 作用域)` 独立，跨批次连续；当前组不可用时按固定顺序跳到其后下一个可用组；drain/不可用组跳过；游标锁序 `_cluster_cv → _PLACEMENT_CYCLE_LOCK`，`_cluster_placement_reset_state` 清理。
+- 无可用租约/候选时保持既有等待行为不修改；全部 GPU 被 TTS 活跃租约占满时 IMG 请求等待释放，不抢占不报错。
+- 测试：新增 18 并发 3 组×2 work 全下发、游标跨批次、中间组 drain 跳过、input_servers 作用域隔离、reserved_gpus 畸形 fail-closed、跨域 TTS 占满后 IMG 等待并在租约释放后获配；同步更新旧容量排序/租约 TTL 单调续期相关断言。聚焦 412 passed / 202 subtests；完整 pytest `10 failed / 1899 passed / 603 subtests`（10 项恰为既有基线 library_perf 2、tts_bff 2、tts_history 6）；独立复审 Approved（Important 游标偏移与 Minor reserved_gpus 已修复复核）。
+- 文件：`app.py`（版本 0.40.12）、`placement.py`（历史排序注释）、规则文档与测试；未部署记录见后续补记。
+
 2026-12-18  v0.40.11 修复锁序倒置（HIGH）：移除 `_cluster_cv` 锁内调用 placement manager/对象授权续期（manager._lock→cluster_cv 的反向锁序），避免 ABBA 死锁；placement/对象授权仍由已鉴权 renew 路径与节点 keepalive 续期。已部署 50/71/70（HEAD `b53a203`），部署后清理残留 TTS 租约（70 epoch158/159、71 epoch187）并恢复 drain=false；聚焦测试 90 passed。
 
 2026-12-18  v0.40.10 安全加固已部署 50/71/70（HEAD `8f900ef`）：租约复用单调顺延 TTL（不缩短原到期、无到期保持0）并同步续期 placement/对象授权；TTS keepalive 续租失败按 60s→600s 退避，避免临期高频重试；部署后清理残留 TTS 租约（71 epoch186、70 epoch156/157）并恢复 drain=false。
