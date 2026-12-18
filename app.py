@@ -80,7 +80,7 @@ except ImportError:
     # 中心 50 不部署节点 TTS 包；节点缺失该能力时停止路径必须失败关闭。
     safe_kill = None
 
-APP_VERSION = "0.40.6"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.40.7"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-17"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -20574,6 +20574,9 @@ def _cluster_placement_reset_state():
         _placement_manager_instance = None
         with _cluster_cv:
             _cluster_lease_shapes.clear()
+        with _PLACEMENT_LAST_USED_LOCK:
+            _PLACEMENT_LAST_USED.clear()
+            _PLACEMENT_SERVER_LAST_USED.clear()
         _CLUSTER_PLACEMENT_ATTEMPTS_SCHEMA_KEY = None
         _cluster_placement_attempts_next_cleanup = 0.0
     try:
