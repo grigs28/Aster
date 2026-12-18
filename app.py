@@ -20854,9 +20854,8 @@ def _cluster_placement_candidates(domain, model, *, now=None,
             except (TypeError, ValueError):
                 inflight = 0
             # 容量预留：心跳 active 与中心在途 placement 重叠时取 max 去重
-            # （同一请求可能同时被节点 active 与中心 occupancy 计入）；准入余量
-            # remaining_capacity<=0 由 filter_candidates 过滤，排序仍用
-            # rank_remaining_capacity 保持既有打分/热租约平局加分。
+            # （同一请求可能同时被节点 active 与中心 occupancy 计入）；
+            # remaining_capacity<=0 被过滤，同时直接参与 0.39.95 填满优先排序。
             occupied = max(int(hb["active"]), int(inflight))
             remaining = ew - occupied
             if remaining <= 0:
@@ -20874,7 +20873,6 @@ def _cluster_placement_candidates(domain, model, *, now=None,
                 "capacity": group_capacity,
                 "effective_workers": ew,
                 "remaining_capacity": remaining,
-                "rank_remaining_capacity": rank_remaining,
                 "inflight_placements": inflight,
                 "hot": hot,
                 "active": hb["active"],
@@ -30400,13 +30398,14 @@ def _gpu_pid_identity_ok(entry):
     if cur is None or cur != start:
         return False
     fp = str(entry.get("argv_hash") or "")
-    if fp:
-        try:
-            argv = _read_proc_argv(pid)
-        except Exception:
-            return False
-        if not argv or _argv_fingerprint(argv) != fp:
-            return False
+    if not fp:
+        return False
+    try:
+        argv = _read_proc_argv(pid)
+    except Exception:
+        return False
+    if not argv or _argv_fingerprint(argv) != fp:
+        return False
     return True
 
 
@@ -30540,7 +30539,7 @@ def _gpu_proc_systemd_unit(pid):
             "utf-8", "ignore")
     except Exception:
         return ""
-    m = re.search(r"system\.slice/([^/\s]+\.service)", raw)
+    m = re.search(r"system\.slice/(?:.*/)?([^/\s]+\.service)", raw)
     if not m:
         return ""
     unit = m.group(1)
@@ -30851,13 +30850,19 @@ def _gpu_try_unload_external(external, actions, target_gpus=None,
             try:
                 tset = {int(g) for g in target_gpus}
                 apps = _gpu_compute_apps_with_mem()
-                all_gpus = sorted({int(g) for _, g, _ in (apps or [])})
-                outside = [g for g in all_gpus if g not in tset]
-                if outside:
-                    ext_out = _gpu_external_processes(outside) or []
-                    other_active = any(
-                        "mineru" in str(e.get("container") or "").lower()
-                        for e in ext_out)
+                if apps is None:
+                    other_active = True
+                else:
+                    all_gpus = sorted({int(g) for _, g, _ in apps})
+                    outside = [g for g in all_gpus if g not in tset]
+                    if outside:
+                        ext_out = _gpu_external_processes(outside)
+                        if ext_out is None:
+                            other_active = True
+                        else:
+                            other_active = any(
+                                "mineru" in str(e.get("container") or "").lower()
+                                for e in ext_out)
             except Exception:
                 other_active = True
         env = _gpu_clear_read_env_file(_GPU_CLEAR_MINERU_ENV)

@@ -10,8 +10,10 @@
 - `filter_candidates(candidates, now, input_servers=None)`：候选硬过滤
   （服务器/域/模型启用、drain、Agent/token、reserved、adopt 能力、
   available、容量与输入数据位置）；
-- `rank_candidates(candidates, now, rng=None)`：按等待压力、剩余有效容量、
-  最老等待、热卡仅平局排序；≤3 全量比较，>3 用 Power of Two Choices。
+- `rank_candidates(candidates, now, rng=None)`：按组容量填满优先排序
+  （已占用/热/在途/已加载组优先，剩余容量小者先填满；全部空闲时容量大者
+  优先；同层按等待压力/最老等待/热标记）；存在 filling 组时全量排序，仅全部
+  冷启动候选且 >3 时用 Power of Two Choices。
 
 enabled 迁移规则（设计 §4.1）：
 - 行内显式布尔 enabled 始终优先；
