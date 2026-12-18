@@ -1,5 +1,10 @@
 ImageHub
 
+2026-12-18  v0.39.95 中心组按容量填满优先 + 未租约外部 GPU 进程清理（待维护窗口部署 50/71/70）：
+- 用户确认新分配规则：一个 GPU 组一旦开始接任务，其 work 数（如 4）未用尽前持续给它任务，超过容量才租下一个 GPU 组。`placement._candidate_rank_key` / `rank_candidates` 改为填满优先：已占用/热/在途/已加载组优先于空闲组，组内剩余容量小者先填满，全部空闲时容量大者优先；同层再按压力/最老等待/热标记；存在 filling 组时全量排序不做随机采样，仅全部冷启动候选 >3 时用 Power of Two Choices 选首个组；在途 placement 占用参与剩余容量与排序。例：01 GPU0 4 work、02 GPU0/1 各 4 work 时前 4 个请求复用 01 GPU0 同租约组，第 5 个起才租第二个 GPU 组。更新规则文档与回归测试（含 01/02 三组顺序/并发/心跳滞后场景）。
+- 0.39.94（未单独部署，并入 0.39.95）：租约组使用目标 GPU 前清理无租约外部进程（如 MinerU/PaddleOCR，不修改外部程序）：调用已有 unload/release 接口 → 仍残留则 docker stop/SIGTERM → 仍残留则 docker kill/SIGKILL → 核验外部残留后放行，失败 fail-closed 503；接入 ASR/TTS 释放图像后端、ASR 资源会话、IMG/VID 图像会话。独立审查与安全审查后加固：精确 argv/pidfile 识别 Aster 服务（修复 k6/kandinsky6_service 误判）、protected 基础设施/systemd 不被杀且 fail-closed、非容器进程需 starttime+argv 指纹并用 pidfd（Linux syscall 兜底）发信号、探针不可用在有 GPU/探针主机 fail-closed、控制 HTTP 仅回环+对端 root 属主校验+禁重定向、受控 env/token 文件 root 0600 校验、PaddleOCR listen 仅回环、MinerU 其他 GPU 活跃时跳过全局 unload 仅 stop 目标容器、清理总预算 30s、`_image_session` 失败归还 `image_pending`；新增 13 个清理回归测试。
+- 测试：聚焦清理 13 passed；placement/capacity/heartbeat 相关 92+ passed；完整 pytest 结果与部署/真实验收见后续补记。
+
 2026-12-18  v0.39.93 / v0.39.92 / v0.39.91 容器/直连健康身份补强、节点 backend=direct 切换与真实节点验收已部署 50/71/70（0.39.91 `990603b`、0.39.92 `34c837b`、0.39.93 `1cc9069`；2026-12-18 00:30–01:15）：
 - 0.39.91（`990603b`）：Docker 28 容器身份 IP 修复——`_docker_container_identity` 改用 `NetworkSettings.Networks` 枚举 IP（Docker 28 无顶层 `IPAddress`），修复 h3t/h3v/h3ray 容器服务 `start_service` 永久等待就绪超时（实测 71 h3t 曾超时 6min 卡租约，已清理）；补测试。
 - 0.39.92（`34c837b`）：基础键直连服务 `svc_alive` 增加端口监听归属校验，避免 71 上外部 `laya-serve` 占用 5560 被误判为 edit 存活（曾导致 71 启动时错误“接管 edit”、视频/驱逐报“停止冲突图像实例 edit 未确认”）；补测试。

@@ -135,7 +135,7 @@ def test_clear_external_probe_unavailable_skip(monkeypatch):
 
 
 def test_clear_external_non_container_term_then_kill(monkeypatch):
-    state = {"phase": 0, "killed": False}
+    state = {"killed": False}
 
     def apps():
         if state["killed"]:
@@ -144,15 +144,22 @@ def test_clear_external_non_container_term_then_kill(monkeypatch):
 
     monkeypatch.setattr(imagehub, "_gpu_compute_apps_with_mem", apps)
     monkeypatch.setattr(imagehub, "_proc_docker_container_id", lambda pid: "")
+    monkeypatch.setattr(imagehub, "_docker_running_containers", lambda: {})
     monkeypatch.setattr(imagehub, "_read_proc_argv",
                         lambda pid: ["python", "some_external.py"])
+    monkeypatch.setattr(imagehub, "_proc_starttime", lambda pid: 12345)
     monkeypatch.setattr(imagehub, "_proc_is_kernel_or_zombie", lambda pid: False)
     killed = []
-    monkeypatch.setattr(imagehub.os, "kill",
-                        lambda pid, sig: (killed.append((pid, sig)) or
-                                          (state.update(killed=True)
-                                           if sig == imagehub.signal.SIGKILL
-                                           else None)))
+    monkeypatch.setattr(imagehub, "_gpu_pidfd_open", lambda pid: 990)
+    monkeypatch.setattr(imagehub.os, "close", lambda fd: None)
+
+    def fake_send(fd, sig):
+        killed.append((300, sig))
+        if sig == imagehub.signal.SIGKILL:
+            state["killed"] = True
+
+    monkeypatch.setattr(imagehub.signal, "pidfd_send_signal", fake_send,
+                        raising=False)
     res = imagehub._gpu_clear_unleased_external(
         [0], unload_wait_s=0, stop_wait_s=0, kill_wait_s=0)
     assert res["ok"] is True and res["stage"] == "kill"
@@ -208,6 +215,8 @@ def test_clear_external_pid_identity_mismatch_skips_signal(monkeypatch):
     monkeypatch.setattr(imagehub, "_gpu_compute_apps_with_mem",
                         lambda: [(300, 0, 5000)])
     monkeypatch.setattr(imagehub, "_proc_docker_container_id", lambda pid: "")
+    monkeypatch.setattr(imagehub, "_docker_running_containers", lambda: {})
+    monkeypatch.setattr(imagehub, "_proc_starttime", lambda pid: 111)
     monkeypatch.setattr(imagehub, "_proc_is_kernel_or_zombie", lambda pid: False)
     calls = {"n": 0}
 
@@ -226,3 +235,44 @@ def test_clear_external_pid_identity_mismatch_skips_signal(monkeypatch):
     assert res["ok"] is False
     assert not killed
     assert any("skip_identity" in a for a in res["actions"])
+
+
+def test_k6_and_aster_argv_recognized_as_managed():
+    assert imagehub._gpu_proc_is_aster_managed(
+        ["python", "-m", "uvicorn", "kandinsky6_service:app",
+         "--port", "5574"]) is True
+    assert imagehub._gpu_proc_is_aster_managed(
+        ["python", "/opt/ComfyUI/main.py"]) is True
+    assert imagehub._gpu_proc_is_aster_managed(
+        ["python", "-m", "uvicorn", "app:app"]) is True
+    assert imagehub._gpu_proc_is_aster_managed(
+        ["python", "some_external.py"]) is False
+
+
+def test_protected_vllm_process_not_killed_and_fails_closed(monkeypatch):
+    monkeypatch.setattr(imagehub, "_gpu_compute_apps_with_mem",
+                        lambda: [(400, 0, 8000)])
+    monkeypatch.setattr(imagehub, "_proc_docker_container_id", lambda pid: "")
+    monkeypatch.setattr(imagehub, "_docker_running_containers", lambda: {})
+    monkeypatch.setattr(imagehub, "_proc_starttime", lambda pid: 222)
+    monkeypatch.setattr(imagehub, "_proc_is_kernel_or_zombie", lambda pid: False)
+    monkeypatch.setattr(imagehub, "_read_proc_argv",
+                        lambda pid: ["python", "-m", "vllm.entrypoints.openai.api_server"])
+    killed = []
+    monkeypatch.setattr(imagehub, "_gpu_signal_pid",
+                        lambda e, sig: killed.append((e.get("pid"), sig)) or "ok")
+    res = imagehub._gpu_clear_unleased_external(
+        [0], unload_wait_s=0, stop_wait_s=0, kill_wait_s=0)
+    assert res["ok"] is False
+    assert not killed
+    assert any("skip_unknown" in a for a in res["actions"])
+
+
+def test_gpu_parse_loopback_listen_rejects_non_loopback():
+    assert imagehub._gpu_parse_loopback_listen("127.0.0.1:7870") == (
+        "127.0.0.1", 7870)
+    assert imagehub._gpu_parse_loopback_listen("0.0.0.0:7870") is None
+    assert imagehub._gpu_parse_loopback_listen(
+        "127.0.0.1:7870/path") is None
+    assert imagehub._gpu_parse_loopback_listen(
+        "user@127.0.0.1:7870") is None

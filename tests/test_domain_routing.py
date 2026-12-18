@@ -175,7 +175,8 @@ class PlacementRoutingTests(unittest.TestCase):
             cands = imagehub._cluster_placement_candidates("IMG", "qwen")
         self.assertEqual({c["server_id"] for c in cands},
                          {"srv-a", "srv-b"})
-        self.assertEqual(cands[0]["server_id"], "srv-b")
+        # 0.39.95 填满优先：srv-a 已有 queue 占用，先填满该组再选空闲 srv-b
+        self.assertEqual(cands[0]["server_id"], "srv-a")
         self.assertEqual(imagehub._cluster_multi_server_ready("IMG"),
                          True)
 

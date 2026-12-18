@@ -304,13 +304,21 @@ class CandidateRankingTests(unittest.TestCase):
         out = placement.rank_candidates([a, b], NOW)
         self.assertEqual([c["server_id"] for c in out], ["srv-b", "srv-a"])
 
-    def test_higher_remaining_effective_capacity_wins_on_equal_pressure(self):
+    def test_fullest_filling_group_wins_over_other_filling_group(self):
+        # 新填满策略：两组都已有占用时优先剩余更少（更快填满）的组
         a = _cand(server_id="srv-a", active=1, queue=1, workers=2,
                   capacity=2, effective_workers=2, remaining_capacity=1)
         b = _cand(server_id="srv-b", active=2, queue=2, workers=4,
                   capacity=4, effective_workers=4, remaining_capacity=2)
         out = placement.rank_candidates([a, b], NOW)
-        self.assertEqual([c["server_id"] for c in out], ["srv-b", "srv-a"])
+        self.assertEqual([c["server_id"] for c in out], ["srv-a", "srv-b"])
+        # 全部空闲时才按容量大者优先
+        c = _cand(server_id="srv-a", active=0, queue=0, workers=2,
+                  capacity=2, effective_workers=2, remaining_capacity=2)
+        d = _cand(server_id="srv-b", active=0, queue=0, workers=4,
+                  capacity=4, effective_workers=4, remaining_capacity=4)
+        out = placement.rank_candidates([c, d], NOW)
+        self.assertEqual([x["server_id"] for x in out], ["srv-b", "srv-a"])
 
     def test_lower_oldest_wait_wins_after_pressure_and_capacity(self):
         a = _cand(server_id="srv-a", active=0, queue=1, workers=2,
@@ -322,34 +330,34 @@ class CandidateRankingTests(unittest.TestCase):
         out = placement.rank_candidates([a, b], NOW)
         self.assertEqual([c["server_id"] for c in out], ["srv-b", "srv-a"])
 
-    def test_hot_is_only_a_tie_breaker(self):
+    def test_started_group_is_sticky_and_hot_only_ties(self):
         cold = _cand(server_id="srv-cold", hot=False, loaded=False)
         hot = _cand(server_id="srv-hot", hot=True, loaded=True)
         # 完全平局时热卡优先
         out = placement.rank_candidates([cold, hot], NOW)
         self.assertEqual([c["server_id"] for c in out],
                          ["srv-hot", "srv-cold"])
-        # 热卡压力更高：冷卡胜（热不压过等待压力）
+        # 热卡仍有剩余容量：即使压力更高也继续优先填满，不分散到冷卡
         hot_busy = _cand(server_id="srv-hot", hot=True, loaded=True,
                          active=1, queue=1, workers=2, capacity=2,
                          effective_workers=2, remaining_capacity=1)
         cold_idle = _cand(server_id="srv-cold", hot=False, loaded=False,
-                          active=0, queue=0, workers=1, capacity=1,
-                          effective_workers=1, remaining_capacity=1)
-        out = placement.rank_candidates([hot_busy, cold_idle], NOW)
+                          active=0, queue=0, workers=2, capacity=2,
+                          effective_workers=2, remaining_capacity=2)
+        out = placement.rank_candidates([cold_idle, hot_busy], NOW)
         self.assertEqual([c["server_id"] for c in out],
-                         ["srv-cold", "srv-hot"])
-        # 热卡容量更低：冷卡胜
+                         ["srv-hot", "srv-cold"])
+        # 已占用组优先于冷组，且剩余更小的组更快填满优先
         hot_small = _cand(server_id="srv-hot", hot=True, loaded=True,
                           active=1, queue=1, workers=2, capacity=2,
                           effective_workers=2, remaining_capacity=1)
         cold_big = _cand(server_id="srv-cold", hot=False, loaded=False,
                          active=2, queue=2, workers=4, capacity=4,
                          effective_workers=4, remaining_capacity=2)
-        out = placement.rank_candidates([hot_small, cold_big], NOW)
+        out = placement.rank_candidates([cold_big, hot_small], NOW)
         self.assertEqual([c["server_id"] for c in out],
-                         ["srv-cold", "srv-hot"])
-        # 热卡最老等待更久：冷卡胜
+                         ["srv-hot", "srv-cold"])
+        # 同层剩余容量/压力相同时，最老等待更短者优先（公平）
         hot_oldest = _cand(server_id="srv-hot", hot=True, loaded=True,
                            active=0, queue=1, workers=2, capacity=2,
                            effective_workers=2, remaining_capacity=2,
@@ -362,28 +370,17 @@ class CandidateRankingTests(unittest.TestCase):
         self.assertEqual([c["server_id"] for c in out],
                          ["srv-cold", "srv-hot"])
 
-    def test_hot_a_and_cold_b_with_capacity_activates_b(self):
-        # A 已有热租约但占用 1/2，B 冷节点空闲：B 压力更低先被选中
-        a = _cand(server_id="srv-a", hot=True, loaded=True, active=1,
+    def test_started_group_fills_to_capacity_before_next_group(self):
+        # A 组容量 2：连续请求先填满 A（1/2、2/2）后才切到 B
+        a = _cand(server_id="srv-a", hot=True, loaded=True, active=0,
                   queue=0, workers=2, capacity=2, effective_workers=2,
-                  remaining_capacity=1)
+                  remaining_capacity=2)
         b = _cand(server_id="srv-b", hot=False, loaded=False, active=0,
                   queue=0, workers=1, capacity=1, effective_workers=1,
                   remaining_capacity=1)
-        out = placement.rank_candidates([a, b], NOW)
-        self.assertEqual([c["server_id"] for c in out], ["srv-b", "srv-a"])
-
-        # 连续请求模拟：选中后该组 active+1，满容量组不可再选。
-        # A 热但容量 1 先因平局被选；下一请求 A 已满，B 被激活。
-        a2 = _cand(server_id="srv-a", hot=True, loaded=True, active=0,
-                   queue=0, workers=1, capacity=1, effective_workers=1,
-                   remaining_capacity=1)
-        b2 = _cand(server_id="srv-b", hot=False, loaded=False, active=0,
-                   queue=0, workers=1, capacity=1, effective_workers=1,
-                   remaining_capacity=1)
-        state = [a2, b2]
+        state = [a, b]
         picked = []
-        for step in range(2):
+        for step in range(3):
             for c in state:
                 c["remaining_capacity"] = max(
                     0, c["effective_workers"] - c["active"])
@@ -395,7 +392,7 @@ class CandidateRankingTests(unittest.TestCase):
                 if (c["server_id"] == chosen["server_id"]
                         and c["group_id"] == chosen["group_id"]):
                     c["active"] += 1
-        self.assertEqual(picked, ["srv-a", "srv-b"])
+        self.assertEqual(picked, ["srv-a", "srv-a", "srv-b"])
 
     def test_two_to_one_capacity_ratio_is_natural_not_fixed_branch(self):
         # A 两个独立等效单卡组，B 一个等效单卡组；无任何 2:1 硬编码，

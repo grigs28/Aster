@@ -2422,7 +2422,7 @@ class ClusterModelHeartbeatTests(_TempDBTestCase):
             self.assertEqual(c["effective_workers"], 2)
             self.assertEqual(c["remaining_capacity"], 1)
 
-        # 容量：压力同为 1，B 剩余有效容量 2 > A 1 -> B 优先
+        # 填满优先：两组都有 queue/占用时，A 剩余有效容量 1 < B 2 -> 先填满 A
         a = self._model_server("srv-a", "tok-a", gpus=(0,), workers=1,
                                workers_map={"0": 1}, concurrency=1)
         b = self._model_server("srv-b", "tok-b", gpus=(0,), workers=2,
@@ -2444,7 +2444,7 @@ class ClusterModelHeartbeatTests(_TempDBTestCase):
         cands = imagehub._cluster_placement_candidates(
             self.DOMAIN, self.MODEL, now=now)
         self.assertEqual([c["server_id"] for c in cands],
-                         ["srv-b", "srv-a"])
+                         ["srv-a", "srv-b"])
         by = {c["server_id"]: c for c in cands}
         self.assertEqual(by["srv-a"]["remaining_capacity"], 1)
         self.assertEqual(by["srv-b"]["remaining_capacity"], 2)

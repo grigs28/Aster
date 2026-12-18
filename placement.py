@@ -664,42 +664,58 @@ def filter_candidates(candidates: Any, now: Any, *, input_servers=None):
     return out
 
 
+def _candidate_is_filling(item: dict) -> bool:
+    """候选组是否已开始承载任务/租约/已加载，需要优先继续填满。"""
+    try:
+        ew = int(item["effective_workers"])
+        rem = int(item["remaining_capacity"])
+        inflight = int(item.get("inflight_placements") or 0)
+        active = int(item.get("active") or 0)
+        queue = int(item.get("queue") or 0)
+    except (TypeError, ValueError, KeyError):
+        return False
+    if item.get("hot") is True or item.get("loaded") is True:
+        return True
+    if inflight > 0 or active > 0 or queue > 0:
+        return True
+    return rem < ew
+
+
 def _candidate_rank_key(item: dict):
-    """排序键（越小越优）：
-    1. 预计等待压力 (active+queue)/有效 worker 配额，低者优先；
-    2. 剩余有效容量，高者优先；
-    3. 最老等待，低者优先（公平/避免加剧已有长等待）；
-    4. 热模型/热租约仅在前三项平局时加分；不包含服务器 ID/IP。
+    """排序键（越小越优）：按组容量填满后再开下一组。
+
+    1. 已承载任务/租约的组优先于完全空闲组（粘性填满，不提前分散）；
+    2. 已占用组内优先剩余容量更小者（最快填满当前组）；命中同一个热组后
+       在 remaining_capacity 降到 0 前不会被其它空闲组抢占；
+    3. 全部空闲时才按容量大者优先（同等压力下更充分利用单组 work 配额）；
+    4. 同层用等待压力、最老等待与热标记作平局条件；不包含服务器 ID/IP。
     """
+    ew = max(1, int(item["effective_workers"]))
     pressure = Fraction(
-        int(item["active"]) + int(item["queue"]),
-        int(item["effective_workers"]))
+        int(item["active"]) + int(item["queue"]), ew)
     try:
         oldest = Fraction(item["oldest_wait_s"])
     except (TypeError, ValueError):
         oldest = Fraction(str(item["oldest_wait_s"]))
     is_hot = bool(item.get("hot") is True or item.get("loaded") is True)
-    # 中心在途 placement 占用只用于容量准入过滤（remaining_capacity）；排序仍按
-    # 心跳推导的剩余容量，保持既有打分/热租约平局加分语义不被占用计数扭曲。
-    rank_rem = item.get("rank_remaining_capacity",
-                        item["remaining_capacity"])
-    return (
-        pressure,
-        -int(rank_rem),
-        oldest,
-        0 if is_hot else 1,
-    )
+    rem = int(item["remaining_capacity"])
+    if _candidate_is_filling(item):
+        return (0, rem, pressure, oldest, 0 if is_hot else 1)
+    return (1, -rem, pressure, oldest, 0 if is_hot else 1)
 
 
 def rank_candidates(candidates: Any, now: Any, rng=None):
-    """过滤并按动态打分排序候选；≤3 全量比较，>3 使用 Power of Two Choices。
+    """过滤并按组填满优先排序候选。
 
-    排序只使用等待压力、剩余有效容量、最老等待与热卡平局加分，不按服务器
-    ID/IP 或固定比例分支。rng 为可选扩展（测试/采样用）；默认以 now 派生
-    确定性随机源，保证相同 (candidates, now) 纯函数结果一致。
+    - 存在已占用/已加载/在途组时，全量按填满优先排序，不做随机采样，
+      保证同一组在 remaining_capacity 用尽前持续接收任务；
+    - 只有全部候选都是空闲组（冷启动）且 >3 时，才用 Power of Two Choices
+      选出首个组，随后该组因租约/在途占用成为 filling 组并被持续填满。
+    不按服务器 ID/IP 或固定比例分支。rng 为可选扩展（测试/采样用）；默认以
+    now 派生确定性随机源，保证相同 (candidates, now) 纯函数结果一致。
     """
     valid = filter_candidates(candidates, now)
-    if len(valid) <= 3:
+    if len(valid) <= 3 or any(_candidate_is_filling(c) for c in valid):
         return sorted(valid, key=_candidate_rank_key)
     if rng is None:
         # 纯函数：相同 (candidates, now) 得到相同排序；生产 time.time() 变化。

@@ -173,9 +173,10 @@ class PlacementCapacityTests(CapacityBase):
                          if l["state"] == "active"]
         self.assertEqual(len(active_leases), 2)
 
-    def test_candidate_remaining_capacity_counts_inflight_but_rank_preserved(self):
+    def test_candidate_remaining_capacity_counts_inflight_and_keeps_group_filled(self):
         self._add_asr_server("srv-ai", gpus=(0, 1), per_card=4)
         g0 = placement.make_group_id("ASR", MODEL, [0])
+        g1 = placement.make_group_id("ASR", MODEL, [1])
         p = asyncio.run(imagehub._cluster_place(
             "ASR", MODEL, "user:a", wait_s=0.5))
         self.assertEqual(p["group_id"], g0)
@@ -183,9 +184,44 @@ class PlacementCapacityTests(CapacityBase):
         by_gid = {c["group_id"]: c for c in cands}
         self.assertEqual(by_gid[g0]["inflight_placements"], 1)
         self.assertEqual(by_gid[g0]["remaining_capacity"], 3)
-        # 排序仍使用心跳推导的剩余容量，既有打分/热租约平局语义不被扭曲
-        self.assertEqual(by_gid[g0]["rank_remaining_capacity"], 4)
         self.assertEqual(by_gid[g0]["effective_workers"], 4)
+        # 在途占用参与排序：已有任务/租约的 g0 仍在 g1 之前，直到填满
+        self.assertEqual([c["group_id"] for c in cands], [g0, g1])
+
+    def test_three_gpu_groups_fill_one_gpu_work_then_next_group(self):
+        # 01 GPU0 4 work；02 GPU0/1 各 4 work：先发满 01 GPU0 再开 02 组
+        self._add_asr_server("srv-ai01", gpus=(0,), per_card=4)
+        self._add_asr_server("srv-ai02", gpus=(0, 1), per_card=4)
+        g01 = placement.make_group_id("ASR", MODEL, [0])
+        results = self._places(12, wait_s=1.0)
+        ok = [r for r in results if isinstance(r, dict)]
+        self.assertEqual(len(ok), 12, results)
+        # 前 4 个连续填满 01 GPU0，之后才轮到 02 的组
+        self.assertTrue(all(
+            r["server_id"] == "srv-ai01" and r["group_id"] == g01
+            for r in ok[:4]), ok[:4])
+        self.assertEqual(len(set(r["lease_id"] for r in ok[:4])), 1)
+        counts = Counter((r["server_id"], r["group_id"]) for r in ok)
+        self.assertEqual(sorted(counts.values()), [4, 4, 4])
+        self.assertEqual(len(counts), 3)
+        # 第 5 个开始才出现 01 之外的新组
+        self.assertNotEqual(ok[4]["server_id"], "srv-ai01")
+
+    def test_heartbeat_active_group_stays_first_until_capacity_full(self):
+        self._add_asr_server("srv-ai01", gpus=(0,), per_card=4)
+        self._add_asr_server("srv-ai02", gpus=(0, 1), per_card=4)
+        with imagehub._cluster_cv:
+            st = imagehub._cluster_status[("srv-ai01", "ASR")]
+            st["models"][0]["active"] = 1
+            now = st["updated"]
+        cands = imagehub._cluster_placement_candidates(
+            "ASR", MODEL, now=now)
+        # 01 GPU0 已开始承载 1/4（remaining=3），其余为冷组：
+        # 填满优先下仍必须排第一，不能因压力>0 提前分到 02
+        self.assertEqual((cands[0]["server_id"], cands[0]["remaining_capacity"]),
+                         ("srv-ai01", 3))
+        self.assertEqual([c["server_id"] for c in cands[1:]],
+                         ["srv-ai02", "srv-ai02"])
 
     def test_finished_placement_frees_slot_and_wakes_waiter_same_group(self):
         self._add_asr_server("srv-ai", gpus=(0, 1), per_card=4)

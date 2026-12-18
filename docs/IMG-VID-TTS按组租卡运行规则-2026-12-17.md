@@ -33,6 +33,7 @@
 | 跨域同卡互斥 | 互斥键 `(server_id, gpu)`；同一时刻一张卡只属于一个域（IMG/VID/TTS/ASR/OCR/PADDLEOCR 之间互斥）；跨域让路仅针对冲突 GPU，不冲突的其它组继续运行；多卡组要求全部成员卡空闲；实例停止中（`inst_stopping`）跨域仍计为忙，ASR/TTS 不误判图像空闲 |
 | 同模型多组并行 | 同一模型在不同 GPU（同机不同卡组或跨服务器组）上并行不同组，各自独立租约、独立加载、独立释放；IMG/VID 自 0.39.89 起通过实例键 `svc@g1,g2` 与动态端口/容器/槽位隔离实现同模型多组并行（同一节点同模型不同卡组不再互相 supersede/误停） |
 | 热组复用 | 已有同形状 active 租约且剩余容量 > 0 的组；新请求复用同一租约组（不新建租约）；中心在途 placement 占用计入 `remaining_capacity`，不能只依赖最多 5s 滞后的心跳 `active` |
+| 填满优先（0.39.95） | 候选组一旦开始承载任务/租约（active/queue/inflight/hot/已加载），持续优先该组直到 `remaining_capacity` 用尽；多组半满时优先剩余最小（最快填满）的组；组满后才选下一个空闲组。例：01 GPU0 4 work、02 GPU0/1 各 4 work 时，前 4 个请求都租/复用 01 GPU0 同组租约，第 5 个起才租第二个 GPU 组 |
 
 ## 3. 当前现状（0.39.89–0.39.93 已部署，2026-12-18）
 
@@ -130,7 +131,7 @@
 ### 5.1 中心
 
 - 有效配置：按 `servers[].domains[domain].models[model]` 统一解析模型 `enabled`、`gpus`、`workers_map`、`cards`、`concurrency`；域/模型启用与 worker=0 分离；reserved 卡不参与组生成。
-- 组生成与放置：`placement.group_candidates` 生成 `cards=1` 每卡独立组、`cards>1` 同机整组组合；`rank_candidates` 按等待压力 `(active+queue)/有效 worker 配额` → 剩余容量 → 最老等待 → 热租约平局加分排序；禁止按服务器 ID/IP/固定比例分流。
+- 组生成与放置：`placement.group_candidates` 生成 `cards=1` 每卡独立组、`cards>1` 同机整组组合；`rank_candidates` 按“填满优先”排序（已占用/热/在途组优先，组内剩余容量小者先填满；全部空闲时容量大者优先；同层再按压力/最老等待/热标记），在途占用参与排序；存在 filling 组时不做随机采样，仅全部冷启动候选 >3 时用 Power of Two Choices 选首组；禁止按服务器 ID/IP/固定比例分流。
 - 容量与在途：`remaining_capacity = capacity − max(心跳 active, 中心在途 placement 占用)`；在途占用覆盖已分配/已发送/已 adopt 未 finish/未过期请求；请求结束/超时/撤销释放占用；容量满的组不再进入候选，超容量中心预分配/租用下一组或进入中心放置等待（超限 429、超时 504）。
 - 多卡整组：只在同一服务器满足 `cards` 张同时空闲候选卡时生成组并原子授予；缺卡无组、不跨机、不半组。
 - 配置变更：禁用模型/域、移除 GPU、修改 `cards`/`workers_map`/`concurrency` 只停止旧形状的新放置，不直接删除/释放 active/unknown 旧组；旧组按“停止放置→在途归零→卸载核验→整组释放”退出。
@@ -200,7 +201,7 @@ group = {
 1. 服务器启用、未 drain；域启用；模型行 `enabled=true`；存在有效组（`cards=1` 单卡组 / `cards>1` 同机整组）；Agent/令牌/目标端口契约可用。
 2. 组 `remaining_capacity>0`（可复用热组/已有 active 租约），或当前服务器满足整组空闲卡（新建租约）；多卡缺一张即无候选。
 3. 输入数据亲和（如已有 `voice_id` 必须去持有节点）为硬约束；请求结果/历史读取按对象定位原节点，不参与负载打分。
-4. 排序：等待压力 `(active+queue)/有效 worker 配额` 低者 → 可满足形状的剩余容量高者 → 最老等待公平保护 → 热租约仅作平局加分；候选 >3 时用 Power of Two Choices。
+4. 排序（0.39.95 填满优先）：已承载任务/租约/在途/已加载的组优先于空闲组；组内剩余容量小者（更快填满）优先；全部空闲时容量大者优先；同层再按等待压力、最老等待、热标记；存在 filling 组时全量排序不做 P2C 随机采样，仅全部空闲候选 >3 时用 Power of Two Choices 选首个组。
 5. 在途 placement 占用与心跳 `active` 取保守较大值扣除；释放/超时/撤销后归还。
 
 ## 7. 生命周期、时间线与异常
