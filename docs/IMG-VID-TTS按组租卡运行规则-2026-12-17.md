@@ -33,6 +33,7 @@
 | 跨域同卡互斥 | 互斥键 `(server_id, gpu)`；同一时刻一张卡只属于一个域（IMG/VID/TTS/ASR/OCR/PADDLEOCR 之间互斥）；跨域让路仅针对冲突 GPU，不冲突的其它组继续运行；多卡组要求全部成员卡空闲；实例停止中（`inst_stopping`）跨域仍计为忙，ASR/TTS 不误判图像空闲 |
 | 同模型多组并行 | 同一模型在不同 GPU（同机不同卡组或跨服务器组）上并行不同组，各自独立租约、独立加载、独立释放；IMG/VID 自 0.39.89 起通过实例键 `svc@g1,g2` 与动态端口/容器/槽位隔离实现同模型多组并行（同一节点同模型不同卡组不再互相 supersede/误停） |
 | 热组复用 | 已有同形状 active 租约且剩余容量 > 0 的组；新请求复用同一租约组（不新建租约）；中心在途 placement 占用计入 `remaining_capacity`，不能只依赖最多 5s 滞后的心跳 `active` |
+| 音色双机一致（0.39.98） | TTS 音色（`voice_id` + `meta.json`/`ref.wav` 或 flat `.json`/`.wav`）在 70/71 必须都存在且内容 SHA-256 一致；创建/删除任一台后经中心同步另一台，同步失败请求 503 强一致；冲突以 `srv-70` 为准覆盖 71（旧文件备份到 `tts_voices_voice_sync_backup`）；中心放置用 `/api/internal/tts/voice-probe` 的 `content_hash/hash_supported` 校验全部存活 TTS 节点，一致时 `input_servers` 同时包含 70/71，缺失/不一致 fail-closed 503。现有音色采用双向并集、70 权威冲突覆盖 |
 | 填满优先（0.39.95） | 候选组一旦开始承载任务/租约（active/queue/inflight/hot/已加载），持续优先该组直到 `remaining_capacity` 用尽；多组半满时优先剩余最小（最快填满）的组；组满后才选下一个空闲组。例：01 GPU0 4 work、02 GPU0/1 各 4 work 时，前 4 个请求都租/复用 01 GPU0 同组租约，第 5 个起才租第二个 GPU 组 |
 
 ## 3. 当前现状（0.39.89–0.39.93 已部署，2026-12-18）

@@ -80,7 +80,7 @@ except ImportError:
     # 中心 50 不部署节点 TTS 包；节点缺失该能力时停止路径必须失败关闭。
     safe_kill = None
 
-APP_VERSION = "0.39.97"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.39.98"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-17"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -3570,12 +3570,17 @@ def _forward_probe_node_sync(request, sid, value, *, deadline, api_key=""):
             if isinstance(d, dict) and isinstance(d.get("exists"), bool):
                 owner = d.get("owner")
                 public = bool(d.get("public") is True)
-                return {
+                out = {
                     "exists": bool(d.get("exists")),
                     "owner": owner if isinstance(owner, str) else "",
                     "public": public,
                     "known": bool(d.get("known", True)),
                 }
+                if isinstance(d.get("content_hash"), str):
+                    out["content_hash"] = d.get("content_hash")
+                if d.get("hash_supported") is True:
+                    out["hash_supported"] = True
+                return out
         except Exception:
             pass
     paths = (
@@ -3667,6 +3672,51 @@ def _forward_voice_info_usable(info, owner, is_admin):
     return False
 
 
+async def _forward_voice_consistent_servers(request, local_id, owner,
+                                            is_admin, *, domain="TTS",
+                                            state=None):
+    """TTS 音色双机强一致校验：所有存活 TTS 节点都存在且内容哈希一致时
+    返回全部节点集合；缺失/不一致 fail-closed；旧节点无哈希能力返回 None
+    回退旧单节点亲和逻辑。"""
+    try:
+        nodes = _forward_live_domain_servers(domain, require_capability=True)
+    except Exception:
+        nodes = []
+    if len(nodes) < 2:
+        return None
+    infos = await _forward_probe_nodes_voice_info(
+        request, nodes, local_id, state=state, owner=owner, is_admin=is_admin)
+    if any((infos.get(sid) or {}).get("hash_supported") is not True
+           for sid, _s in nodes):
+        return None
+    exists = [(sid, infos.get(sid) or {}) for sid, _s in nodes
+              if (infos.get(sid) or {}).get("exists") is True]
+    if not exists:
+        return None
+    if len(exists) != len(nodes):
+        missing = [sid for sid, _s in nodes
+                   if (infos.get(sid) or {}).get("exists") is not True]
+        raise _ForwardRouteError(
+            503, f"音色 {local_id} 在节点 {missing} 缺失，等待同步完成",
+            reason="voice_sync_missing")
+    hashes = set()
+    for sid, info in exists:
+        if not _forward_voice_info_usable(info, owner, is_admin):
+            raise _ForwardRouteError(
+                403, "音色存在但无权使用", reason="input_location")
+        h = str(info.get("content_hash") or "")
+        if not h:
+            raise _ForwardRouteError(
+                503, f"音色 {local_id} 在节点 {sid} 缺少内容哈希",
+                reason="voice_sync_hash_missing")
+        hashes.add(h)
+    if len(hashes) != 1:
+        raise _ForwardRouteError(
+            503, f"音色 {local_id} 在节点间文件不一致，等待同步完成",
+            reason="voice_sync_mismatch")
+    return {sid for sid, _s in nodes}
+
+
 async def _forward_voice_resolve_servers(value, *, owner, is_admin,
                                          request=None, domain="TTS",
                                          state=None):
@@ -3685,7 +3735,9 @@ async def _forward_voice_resolve_servers(value, *, owner, is_admin,
             exc.status_code, str(exc.detail or "输入对象不存在或无权访问"),
             reason="input_location")
     if servers:
-        return servers
+        consistent = await _forward_voice_consistent_servers(
+            request, value, owner, is_admin, domain=domain, state=state)
+        return consistent if consistent else servers
     rows = _forward_voice_object_rows(value)
     if rows:
         raise _ForwardRouteError(
@@ -3696,6 +3748,10 @@ async def _forward_voice_resolve_servers(value, *, owner, is_admin,
             404, "输入对象不存在或无权访问", reason="input_location")
     infos = await _forward_probe_nodes_voice_info(
         request, nodes, value, state=state, owner=owner, is_admin=is_admin)
+    consistent = await _forward_voice_consistent_servers(
+        request, value, owner, is_admin, domain=domain, state=state)
+    if consistent:
+        return consistent
     exists_sids = [sid for sid, _srv in nodes
                    if (infos.get(sid) or {}).get("exists") is True]
     usable = [sid for sid, _srv in nodes
@@ -3741,6 +3797,7 @@ async def _forward_resolve_input_servers(fields, *, owner, is_admin,
     inter = None
     conflicts = []
     rewrite_map = {}
+    expand_voice_ids = []
     for key, raw_vals in fields.items():
         values = raw_vals if isinstance(raw_vals, (list, tuple)) else [raw_vals]
         for value in values:
@@ -3759,6 +3816,8 @@ async def _forward_resolve_input_servers(fields, *, owner, is_admin,
                         404, "输入对象不存在或无权访问",
                         reason="input_location")
                 servers = {sid}
+                if domain == "TTS":
+                    expand_voice_ids.append(local_id)
                 rewrite_map[value] = local_id
             elif key == "voice_id" and not value.startswith("obj_"):
                 servers = await _forward_voice_resolve_servers(
@@ -3794,6 +3853,13 @@ async def _forward_resolve_input_servers(fields, *, owner, is_admin,
         raise _ForwardRouteError(
             400, "多个输入对象定位字段冲突（无法归属同一节点）",
             reason="locator_conflict")
+    if domain == "TTS" and expand_voice_ids:
+        for local_id in dict.fromkeys(expand_voice_ids):
+            consistent = await _forward_voice_consistent_servers(
+                request, local_id, owner, is_admin, domain=domain,
+                state=state)
+            if consistent and inter <= consistent:
+                inter = consistent
     return (inter, rewrite_map) if return_map else inter
 
 
@@ -16872,6 +16938,8 @@ def api_internal_tts_voice_probe(request: Request, voice_id: str = ""):
             "public": bool(voice.get("public") is True
                            or voice.get("visibility") == "public"),
             "known": True,
+            "content_hash": _voice_content_hash(vid),
+            "hash_supported": True,
         }
     try:
         gw = os.environ.get("TTS_GATEWAY_URL", "http://127.0.0.1:5576")
@@ -16889,7 +16957,145 @@ def api_internal_tts_voice_probe(request: Request, voice_id: str = ""):
     except Exception:
         pass
     return {"exists": False, "voice_id": vid, "owner": "",
-            "public": False, "known": True}
+            "public": False, "known": True,
+            "content_hash": "", "hash_supported": True}
+
+
+@app.get("/api/internal/tts/voices/{voice_id}/export")
+def api_internal_tts_voice_export(voice_id: str, request: Request):
+    _internal_node_auth(request)
+    if not _VOICE_ID_RE.fullmatch(voice_id or ""):
+        raise HTTPException(400, "voice_id 非法")
+    asset = _voice_read_asset(voice_id)
+    if not asset:
+        raise HTTPException(404, "音色不存在")
+    return {
+        "ok": True, "voice_id": voice_id, "layout": asset["layout"],
+        "meta_b64": base64.b64encode(asset["meta"]).decode("ascii"),
+        "ref_b64": base64.b64encode(asset["ref"]).decode("ascii"),
+        "sha256": _voice_bytes_hash(asset["meta"], asset["ref"]),
+    }
+
+
+@app.post("/api/internal/tts/voices/import")
+async def api_internal_tts_voice_import(request: Request):
+    _internal_node_auth(request)
+    raw = await request.body()
+    if len(raw) > 45 * 1024 * 1024:
+        raise HTTPException(413, "音色同步载荷过大")
+    try:
+        obj = json.loads(raw.decode("utf-8"))
+    except Exception:
+        raise HTTPException(400, "请求体 JSON 非法")
+    if not isinstance(obj, dict):
+        raise HTTPException(400, "请求体必须是对象")
+    vid = str(obj.get("voice_id") or "")
+    if not _VOICE_ID_RE.fullmatch(vid):
+        raise HTTPException(400, "voice_id 非法")
+    layout = obj.get("layout") if obj.get("layout") in ("dir", "flat") else "dir"
+    try:
+        meta_b = base64.b64decode(str(obj.get("meta_b64") or ""), validate=True)
+        ref_b = base64.b64decode(str(obj.get("ref_b64") or ""), validate=True)
+    except Exception:
+        raise HTTPException(400, "音色内容解码失败")
+    if len(meta_b) > 65536 or not ref_b or len(ref_b) > 25 * 1024 * 1024:
+        raise HTTPException(400, "音色文件大小非法")
+    try:
+        meta = json.loads(meta_b.decode("utf-8"))
+    except Exception:
+        raise HTTPException(400, "meta.json 非法")
+    if not isinstance(meta, dict) or str(meta.get("id") or vid) != vid:
+        raise HTTPException(400, "meta.json 与 voice_id 不一致")
+    digest = _voice_bytes_hash(meta_b, ref_b)
+    want = str(obj.get("sha256") or "")
+    if not want or digest != want:
+        raise HTTPException(400, "音色内容哈希不匹配")
+    existing_hash = _voice_content_hash(vid)
+    if existing_hash == digest:
+        return {"ok": True, "voice_id": vid, "sha256": digest,
+                "already": True}
+    root = os.path.realpath(TTS_VOICES_DIR)
+    os.makedirs(root, exist_ok=True)
+    backup_root = root.rstrip(os.sep) + "_voice_sync_backup"
+    tmp_dir = os.path.join(root, f".voicesync-{vid}-{uuid.uuid4().hex[:8]}")
+    try:
+        os.makedirs(tmp_dir, mode=0o775)
+        with open(os.path.join(tmp_dir, "meta.json"), "wb") as f:
+            f.write(meta_b)
+        with open(os.path.join(tmp_dir, "ref.wav"), "wb") as f:
+            f.write(ref_b)
+        target_dir = os.path.join(root, vid)
+        target_meta = os.path.join(root, vid + ".json")
+        target_ref = os.path.join(root, vid + ".wav")
+        if layout == "flat":
+            tmp_meta = os.path.join(tmp_dir, "meta.json")
+            tmp_ref = os.path.join(tmp_dir, "ref.wav")
+            for old in (target_meta, target_ref):
+                if os.path.exists(old):
+                    try:
+                        os.makedirs(backup_root, exist_ok=True)
+                        os.replace(old, os.path.join(
+                            backup_root,
+                            f"{vid}.{os.path.basename(old)}."
+                            f"{int(time.time())}"))
+                    except Exception:
+                        pass
+            os.replace(tmp_meta, target_meta)
+            os.replace(tmp_ref, target_ref)
+            if os.path.isdir(target_dir) and not os.path.islink(target_dir):
+                try:
+                    os.makedirs(backup_root, exist_ok=True)
+                    os.replace(target_dir, os.path.join(
+                        backup_root, f"{vid}.dir.{int(time.time())}"))
+                except Exception:
+                    pass
+        else:
+            if os.path.islink(target_dir):
+                raise HTTPException(400, "目标音色目录为符号链接")
+            if os.path.exists(target_dir):
+                os.makedirs(backup_root, exist_ok=True)
+                bak = os.path.join(backup_root, f"{vid}.dir.{int(time.time())}")
+                os.replace(target_dir, bak)
+            os.replace(tmp_dir, target_dir)
+        return {"ok": True, "voice_id": vid, "sha256": digest,
+                "layout": layout}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(503, f"音色写入失败: {str(e)[:120]}")
+    finally:
+        if os.path.isdir(tmp_dir) and not os.path.islink(tmp_dir):
+            try:
+                import shutil
+                shutil.rmtree(tmp_dir)
+            except Exception:
+                pass
+
+
+@app.delete("/api/internal/tts/voices/{voice_id}")
+def api_internal_tts_voice_delete(voice_id: str, request: Request):
+    _internal_node_auth(request)
+    if not _VOICE_ID_RE.fullmatch(voice_id or ""):
+        raise HTTPException(400, "voice_id 非法")
+    root = os.path.realpath(TTS_VOICES_DIR)
+    removed = False
+    for p in (os.path.join(root, voice_id),
+              os.path.join(root, voice_id + ".json"),
+              os.path.join(root, voice_id + ".wav")):
+        try:
+            if os.path.islink(p):
+                os.unlink(p)
+                removed = True
+            elif os.path.isdir(p):
+                import shutil
+                shutil.rmtree(p)
+                removed = True
+            elif os.path.exists(p):
+                os.remove(p)
+                removed = True
+        except Exception as e:
+            raise HTTPException(503, f"音色删除失败: {str(e)[:120]}")
+    return {"ok": True, "voice_id": voice_id, "deleted": removed}
 
 
 @app.get("/api/internal/video/library")
@@ -26449,6 +26655,172 @@ def _center_lease_post(path, body, timeout=30):
         return json.loads(r.read(1024 * 1024).decode())
 
 
+def _voice_sync_notify(voice_id, op="upsert"):
+    """节点音色创建/删除后同步中心并等待对端一致（强一致，失败返回 False）。"""
+    if APP_ROLE != "node":
+        return True
+    vid = str(voice_id or "")
+    if not vid:
+        return False
+    try:
+        center, token = _node_center_creds()
+    except Exception:
+        center, token = "", ""
+    if not center or not token:
+        # 未接入中心的本机节点模式（无中心凭据）保持本地行为
+        return True
+    try:
+        resp = _center_lease_post(
+            "/api/cluster/tts/voices/sync",
+            {"voice_id": vid, "op": str(op or "upsert")}, timeout=240)
+        return isinstance(resp, dict) and resp.get("ok") is True
+    except Exception as e:
+        logger.warning("音色同步中心失败 %s %s: %s", op, vid, str(e)[:160])
+        return False
+
+
+def _voice_agent_http(sid, method, path, payload=None, timeout=120):
+    base, token = _forward_target_base(sid, 5569)
+    data = (json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            if payload is not None else None)
+    headers = _forward_signed_headers(
+        {"Content-Type": "application/json"}, {}, token)
+    if data is not None:
+        headers["Content-Length"] = str(len(data))
+    rq = urllib.request.Request(base + path, data=data, headers=headers,
+                                method=method)
+    try:
+        with _AGENT_OPENER.open(rq, timeout=timeout) as r:
+            status = int(getattr(r, "status", 200) or 200)
+            raw = r.read(64 * 1024 * 1024)
+    except urllib.error.HTTPError as e:
+        status = e.code
+        try:
+            raw = e.read(1024 * 1024)
+        except Exception:
+            raw = b""
+    try:
+        body = json.loads(raw.decode("utf-8") or "{}")
+    except Exception:
+        body = {}
+    return status, body if isinstance(body, dict) else {}
+
+
+def _voice_sync_server_ids():
+    out = []
+    for sid, server in _cluster_server_entries():
+        if _forward_local_excluded(sid):
+            continue
+        if not isinstance(server, dict) or server.get("enabled", True) is not True:
+            continue
+        if not _cluster_domain_cfg_enabled(server, "TTS"):
+            continue
+        out.append(sid)
+    return out
+
+
+def _voice_authority_server_id(sids):
+    for s in _servers_cfg():
+        if not isinstance(s, dict):
+            continue
+        sid = str(s.get("id") or "")
+        if sid not in sids:
+            continue
+        host = str(_agent_host(s) or "").split(":")[0]
+        if sid == "srv-70" or host == "192.168.0.70":
+            return sid
+    return ""
+
+
+def _voice_probe_cache_invalidate(values):
+    vals = {str(v) for v in values if v}
+    if not vals:
+        return
+    with _FORWARD_VOICE_PROBE_LOCK:
+        for k in list(_FORWARD_VOICE_PROBE_CACHE):
+            if k and len(k) >= 2 and str(k[1]) in vals:
+                _FORWARD_VOICE_PROBE_CACHE.pop(k, None)
+
+
+def _cluster_tts_voice_sync(src_sid, payload):
+    vid = str(payload.get("voice_id") or "")
+    op = str(payload.get("op") or "upsert").strip().lower()
+    if not _VOICE_ID_RE.fullmatch(vid):
+        raise HTTPException(400, "voice_id 非法")
+    if op not in ("upsert", "delete"):
+        raise HTTPException(400, "op 必须是 upsert/delete")
+    sids = _voice_sync_server_ids()
+    if src_sid not in sids:
+        sids.append(src_sid)
+    if len(sids) < 2:
+        return {"ok": True, "voice_id": vid, "op": op, "servers": sids}
+    if op == "delete":
+        for sid in sids:
+            status, body = _voice_agent_http(
+                sid, "DELETE", f"/api/internal/tts/voices/{vid}", timeout=60)
+            if status not in (200, 404) or body.get("ok") is not True:
+                raise HTTPException(
+                    503, f"节点 {sid} 删除音色失败（HTTP {status}）")
+        _voice_probe_cache_invalidate([vid])
+        return {"ok": True, "voice_id": vid, "op": "delete",
+                "servers": sids}
+    authority = _voice_authority_server_id(sids)
+    order = []
+    for sid in ([authority] if authority in sids else []) + \
+            ([src_sid] if src_sid in sids else []) + sids:
+        if sid not in order:
+            order.append(sid)
+    canon_sid, canon = "", None
+    for sid in order:
+        status, body = _voice_agent_http(
+            sid, "GET", f"/api/internal/tts/voices/{vid}/export",
+            timeout=120)
+        if (status == 200 and body.get("ok") is True
+                and body.get("voice_id") == vid and body.get("sha256")):
+            canon_sid, canon = sid, body
+            break
+    if canon is None:
+        raise HTTPException(503, "音色源文件缺失或不可导出")
+    try:
+        meta_b = base64.b64decode(str(canon.get("meta_b64") or ""),
+                                  validate=True)
+        ref_b = base64.b64decode(str(canon.get("ref_b64") or ""),
+                                 validate=True)
+    except Exception:
+        raise HTTPException(502, "音色源文件内容非法")
+    digest = _voice_bytes_hash(meta_b, ref_b)
+    if not digest or digest != canon.get("sha256"):
+        raise HTTPException(502, "音色源文件哈希校验失败")
+    for sid in sids:
+        if sid == canon_sid:
+            continue
+        status, body = _voice_agent_http(
+            sid, "POST", "/api/internal/tts/voices/import",
+            {"voice_id": vid,
+             "layout": canon.get("layout") if canon.get("layout") in
+             ("dir", "flat") else "dir",
+             "meta_b64": canon.get("meta_b64"),
+             "ref_b64": canon.get("ref_b64"),
+             "sha256": digest}, timeout=180)
+        if (status != 200 or body.get("ok") is not True
+                or body.get("sha256") != digest):
+            raise HTTPException(
+                503, f"节点 {sid} 音色同步失败（HTTP {status}）")
+    _voice_probe_cache_invalidate([vid])
+    return {"ok": True, "voice_id": vid, "op": "upsert",
+            "sha256": digest, "canonical": canon_sid, "servers": sids}
+
+
+@app.post("/api/cluster/tts/voices/sync")
+async def api_cluster_tts_voice_sync(request: Request):
+    src_sid = _node_lease_auth(request)
+    payload = await _cluster_object_read_json(request)
+    if not isinstance(payload, dict):
+        raise HTTPException(400, "请求体必须是对象")
+    return await run_in_threadpool(
+        _cluster_tts_voice_sync, src_sid, payload)
+
+
 # ---- 节点被动域心跳（P0a Task 3）：只读观测，不参与任何控制 ----
 _CLUSTER_HB_INTERVAL_S = placement.HEARTBEAT_INTERVAL_S
 _CLUSTER_HB_CYCLE_BUDGET_S = placement.HEARTBEAT_INTERVAL_S
@@ -35279,17 +35651,68 @@ def _voice_paths(voice_id):
     return base + ".wav", base + ".json"
 
 
+def _voice_bytes_hash(meta_bytes, ref_bytes):
+    try:
+        h = hashlib.sha256()
+        h.update(b"meta\0")
+        h.update(meta_bytes)
+        h.update(b"ref\0")
+        h.update(ref_bytes)
+        return h.hexdigest()
+    except Exception:
+        return ""
+
+
+def _voice_read_asset(voice_id):
+    """读取音色文件（兼容 BFF flat 文件与网关目录布局）；返回 layout/meta/ref。"""
+    vid = str(voice_id or "")
+    if not _VOICE_ID_RE.fullmatch(vid):
+        return None
+    base = os.path.join(TTS_VOICES_DIR, vid)
+    cands = []
+    if os.path.isdir(base) and not os.path.islink(base):
+        cands.append(("dir", os.path.join(base, "meta.json"),
+                      os.path.join(base, "ref.wav")))
+    if not os.path.islink(base + ".json") and not os.path.islink(base + ".wav"):
+        cands.append(("flat", base + ".json", base + ".wav"))
+    for layout, meta_p, ref_p in cands:
+        try:
+            if not (os.path.isfile(meta_p) and os.path.isfile(ref_p)):
+                continue
+            if os.path.getsize(meta_p) > 65536 or os.path.getsize(ref_p) > 25 * 1024 * 1024:
+                continue
+            with open(meta_p, "rb") as f:
+                meta_b = f.read()
+            with open(ref_p, "rb") as f:
+                ref_b = f.read()
+            return {"layout": layout, "meta": meta_b, "ref": ref_b,
+                    "meta_path": meta_p, "ref_path": ref_p}
+        except Exception:
+            continue
+    return None
+
+
+def _voice_content_hash(voice_id):
+    a = _voice_read_asset(voice_id)
+    if not a:
+        return ""
+    return _voice_bytes_hash(a["meta"], a["ref"])
+
+
 def _load_voice(voice_id):
-    wav, meta = _voice_paths(voice_id)
-    if not wav or not os.path.isfile(wav) or not os.path.isfile(meta):
+    if not _VOICE_ID_RE.fullmatch(voice_id or ""):
+        return None
+    asset = _voice_read_asset(voice_id)
+    if not asset:
         return None
     try:
-        with open(meta, encoding="utf-8") as f:
-            data = json.load(f)
+        data = json.loads(asset["meta"].decode("utf-8", "ignore") or "{}")
     except Exception:
         return None
+    if not isinstance(data, dict):
+        return None
     data["id"] = voice_id
-    data["ref_audio"] = wav
+    data["ref_audio"] = asset["ref_path"]
     return data
 
 
@@ -35602,6 +36025,16 @@ def api_tts_clone_voice(request: Request,
             owner_id, _adm = _req_api_identity(request, apikey)
             meta = _save_voice(converted, ref_text, name,
                                x_vector_only_mode=xv, owner=owner_id)
+            if (_voice_read_asset(meta["id"]) is not None
+                    and not _voice_sync_notify(meta["id"], "upsert")):
+                try:
+                    wav_p, meta_p = _voice_paths(meta["id"])
+                    for _p in (wav_p, meta_p):
+                        if _p:
+                            os.remove(_p)
+                except Exception:
+                    pass
+                raise HTTPException(503, "音色同步失败，两台节点未一致")
             if group_ctx is not None:
                 _tts_register_voice_object(
                     group_ctx, meta["id"],
@@ -35677,11 +36110,21 @@ def api_tts_clone_voice_delete(voice_id: str, request: Request,
         raise HTTPException(404, "音色不存在")
     if not _tts_voice_visible(_load_voice(voice_id), request, apikey):
         raise HTTPException(404, "音色不存在")
+    if (_voice_read_asset(voice_id) is not None
+            and not _voice_sync_notify(voice_id, "delete")):
+        raise HTTPException(503, "音色删除同步失败，两台节点未一致")
     for p in (wav, meta):
         try:
             os.remove(p)
         except OSError:
             pass
+    try:
+        d = os.path.join(TTS_VOICES_DIR, voice_id)
+        if os.path.isdir(d) and not os.path.islink(d):
+            import shutil
+            shutil.rmtree(d)
+    except Exception:
+        pass
     return {"ok": True}
 
 
@@ -35766,6 +36209,17 @@ def api_tts_design_voice(req: TTSDesignReq, request: Request):
                 "elapsed": round(elapsed, 1), "owner": owner_id}
         with open(meta, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
+        if (_voice_read_asset(voice_id) is not None
+                and not _voice_sync_notify(voice_id, "upsert")):
+            try:
+                import shutil
+                shutil.rmtree(os.path.join(TTS_VOICES_DIR, voice_id))
+                for _p in (wav, meta):
+                    if os.path.exists(_p):
+                        os.remove(_p)
+            except Exception:
+                pass
+            raise HTTPException(503, "音色同步失败，两台节点未一致")
         if group_ctx is not None:
             _tts_register_voice_object(
                 group_ctx, voice_id,
@@ -36069,21 +36523,46 @@ async def api_tts_gw(path: str, request: Request):
                         e.read())
 
         status, hdrs, data = await run_in_threadpool(_do)
+        if status == 200 and p in ("api/voices/clone", "api/voices/design"):
+            try:
+                rd = json.loads(data.decode("utf-8"))
+                vid = str(rd.get("id") or rd.get("voice_id") or "")
+            except Exception:
+                vid = ""
+            if vid and _voice_read_asset(vid) is not None:
+                if not _voice_sync_notify(vid, "upsert"):
+                    try:
+                        d = os.path.join(TTS_VOICES_DIR, vid)
+                        if os.path.isdir(d) and not os.path.islink(d):
+                            import shutil
+                            shutil.rmtree(d)
+                        for _p in (os.path.join(TTS_VOICES_DIR, vid + ".wav"),
+                                   os.path.join(TTS_VOICES_DIR, vid + ".json")):
+                            if os.path.exists(_p):
+                                os.remove(_p)
+                    except Exception:
+                        pass
+                    status = 503
+                    data = json.dumps({
+                        "ok": False, "error": "voice_sync_failed",
+                        "detail": "音色同步失败，两台节点未一致",
+                    }, ensure_ascii=False).encode("utf-8")
+                    hdrs = [("Content-Type", "application/json")]
+                elif placement_ctx is not None:
+                    _tts_register_voice_object(
+                        placement_ctx, vid,
+                        f"/api/tts/clone_voices/{vid}/audio")
         if placement_ctx is not None:
             entry = placement_ctx["entry"]
-            if status == 200 and p in ("api/voices/clone",
-                                       "api/voices/design",
-                                       "api/lora/upload"):
+            if status == 200 and p == "api/lora/upload":
                 try:
                     rd = json.loads(data.decode("utf-8"))
                     vid = str(rd.get("id") or rd.get("adapter_id") or "")
                 except Exception:
                     vid = ""
                 if vid:
-                    path_hint = (f"/api/tts/clone_voices/{vid}/audio"
-                                 if p.startswith("api/voices")
-                                 else f"/api/tts/gw/api/lora/{vid}")
-                    _tts_register_voice_object(placement_ctx, vid, path_hint)
+                    _tts_register_voice_object(
+                        placement_ctx, vid, f"/api/tts/gw/api/lora/{vid}")
         if placement_ctx is not None and status in (400, 429, 503):
             try:
                 err_body = json.loads(data.decode("utf-8"))

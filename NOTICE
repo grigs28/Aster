@@ -1,5 +1,14 @@
 ImageHub
 
+2026-12-18  v0.39.98 TTS音色双机强一致同步与中心双机校验（0.39.97 跨服平局优选 + 0.39.98 音色同步，待部署/同步 50/71/70）：
+- 0.39.97（`51fe921`）：中心候选排序同剩余容量平局时优先 `server_active_leases` 更少的服务器（已部署 50 中心），避免 70 两个缓存组平局时永远压住 71；实测无 voice 请求已落到 71。
+- 0.39.98：TTS 音色双机强一致：
+  - 节点内部接口 `GET /api/internal/tts/voices/{vid}/export`、`POST /api/internal/tts/voices/import`、`DELETE /api/internal/tts/voices/{vid}`（节点令牌鉴权、ID 正则/大小/哈希校验、临时目录原子发布、冲突先备份到 `tts_voices_voice_sync_backup`）；兼容网关目录布局与 BFF flat 布局；删除同步清两套布局。
+  - 中心 `/api/cluster/tts/voices/sync`：由节点创建/删除后调用；权威规则为 **srv-70 优先**（同 voice_id 文件不一致时以 70 为准覆盖 71；70 缺失时以新建节点为源补齐 70；删除双机同步）；任一节点失败返回 503 强一致；同步后清理探测缓存。
+  - BFF 原生 clone/design/delete 与 `/api/tts/gw/api/voices/clone|design` 成功后同步中心，失败回滚本机新音色并返回 503；中心 `/api/internal/tts/voice-probe` 增加 `content_hash`/`hash_supported`；`_forward_voice_consistent_servers` 要求所有存活 TTS 节点该 voice_id 都存在、可用且哈希一致，随后 `input_servers` 放行 70/71 双节点（不一致/缺失 fail-closed 503；旧节点无哈希能力回退旧逻辑）。
+  - 新增 `tests/test_voice_sync.py` 3 项回归；既有音色用双方并集+70 权威冲突覆盖迁移并二次哈希核验（部署时记录）。
+- 0.39.96（`923efff`/`40118fa`）：同模型 TTS 缓存保留（users==0 不自动卸载、域切换 release_idle/跨域释放才清）、`_reconcile_draining` 组作用域按完整模型池对账、外部 GPU 清理按域门控；此前 0.39.95 填满优先已部署；完整 pytest 10 既有基线失败/1889 passed。
+
 2026-12-18  v0.39.96 同模型保留缓存、域切换才清显存/卸载已部署 50/71/70（代码 HEAD `40118fa`，提交 `2353e59`→`40118fa`；备份 `.bak-20261218-0.39.95-before-2353e59`；完整 pytest 10 既有基线失败/1889 passed/598 subtests）：
 - 修复 TTS 同模型反复卸载/重载：`_tts_lease_put` 组 users==0 不再自动 hard/hold 卸载整组；空闲租约组保留网关模型/worker 缓存，后续同模型请求复用同一租约/组；仅当域切换（中心存在其它域 placement 等待时，心跳响应下发 `release_idle` 信号）或显式卸载/租约撤销/配置收敛时释放空闲缓存组；IMG/VID 与 ASR 跨域进入时也会主动请求并等待冲突 TTS 组释放。
 - 修复 TTS 网关 `_reconcile_draining` 组作用域误用过滤后池导致同模型另一 GPU 组 worker 被反复移池 drain/回收的问题，改为域作用域内按模型完整配置池对账。
