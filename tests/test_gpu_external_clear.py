@@ -244,7 +244,9 @@ def test_k6_and_aster_argv_recognized_as_managed():
     assert imagehub._gpu_proc_is_aster_managed(
         ["python", "/opt/ComfyUI/main.py"]) is True
     assert imagehub._gpu_proc_is_aster_managed(
-        ["python", "-m", "uvicorn", "app:app"]) is True
+        ["python", "/opt/vLLM/imagehub/0_imagehub.py"]) is True
+    assert imagehub._gpu_proc_is_aster_managed(
+        ["python", "-m", "uvicorn", "app:app"]) is False
     assert imagehub._gpu_proc_is_aster_managed(
         ["python", "some_external.py"]) is False
 

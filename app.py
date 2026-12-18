@@ -26,6 +26,7 @@ import io
 import hashlib
 import hmac
 import http.client
+import ipaddress
 import json
 import logging
 import math
@@ -30548,19 +30549,61 @@ def _gpu_proc_systemd_unit(pid):
     return unit
 
 
+def _gpu_argv_py_targets(argv):
+    """解析 python 入口位置：返回 (script_or_module, uvicorn_app_positional)。"""
+    launch = ""
+    app_pos = ""
+    try:
+        args = [str(a) for a in argv]
+    except Exception:
+        return "", ""
+    if not args:
+        return "", ""
+    exe_base = os.path.basename(args[0])
+    if not exe_base.startswith("python"):
+        return args[0], ""
+    i = 1
+    while i < len(args):
+        a = args[i]
+        if a == "-m" and i + 1 < len(args):
+            launch = args[i + 1]
+            i += 2
+            continue
+        if a == "-c" and i + 1 < len(args):
+            return "-c", ""
+        if a.startswith("-"):
+            i += 2 if a in ("-X", "-W", "-Q") else 1
+            continue
+        if not launch:
+            launch = a
+        if launch == "uvicorn" and not app_pos:
+            app_pos = a
+        i += 1
+    return launch, app_pos
+
+
 def _gpu_proc_is_protected_infra(argv):
-    """平台基础设施/系统服务进程：不得自动 SIGTERM/SIGKILL（按 unknown 残留 fail-closed）。"""
+    """平台基础设施/系统服务进程：不得自动 SIGTERM/SIGKILL（按 unknown fail-closed）。"""
     if not isinstance(argv, (list, tuple)) or not argv:
         return False
-    for raw in argv:
-        arg = str(raw)
-        base = os.path.basename(arg)
-        if base in ("dockerd", "containerd", "systemd", "kthreadd",
-                    "vllm", "nvidia-persistenced", "Xorg"):
-            return True
-        if "vllm.entrypoints" in arg or "VLLM::EngineCore" in arg:
-            return True
+    try:
+        exe = os.path.basename(str(argv[0]))
+    except Exception:
+        return False
+    if exe in ("dockerd", "containerd", "systemd", "kthreadd",
+               "vllm", "nvidia-persistenced", "Xorg", "VLLM::EngineCore"):
+        return True
+    launch, _ = _gpu_argv_py_targets(argv)
+    if launch == "vllm" or launch.startswith("vllm."):
+        return True
     return False
+
+
+def _gpu_proc_cwd(pid):
+    try:
+        return os.path.realpath(f"/proc/{int(pid)}/cwd")
+    except Exception:
+        return ""
 
 
 def _gpu_proc_is_aster_managed(argv, pid=None):
@@ -30584,17 +30627,22 @@ def _gpu_proc_is_aster_managed(argv, pid=None):
         tokens = [str(a) for a in argv]
     except Exception:
         return None
+    launch, app_pos = _gpu_argv_py_targets(tokens)
+    if app_pos in ("kandinsky6_service:app",):
+        return True
+    if app_pos in ("app:app", "tts_service.app"):
+        cwd = _gpu_proc_cwd(pid) if pid is not None else ""
+        return cwd in ("/opt/vLLM/imagehub", "/opt/Aster")
+    if launch in ("tts_service.app", "tts_multi.gateway",
+                  "asr_multi.gateway", "0_imagehub.py"):
+        return True
+    if (launch.startswith("tts_multi.workers.")
+            or launch.startswith("asr_multi.workers.")
+            or launch.startswith("tts_service.")):
+        return True
     for a in tokens:
         base = os.path.basename(a)
-        if a in ("tts_service.app", "tts_multi.gateway", "asr_multi.gateway",
-                 "0_imagehub.py", "app:app", "audiocpp_server"):
-            return True
-        if (a.startswith("tts_multi.workers.")
-                or a.startswith("asr_multi.workers.")
-                or a.startswith("tts_service.")):
-            return True
-        if base in ("audiocpp_server", "dockerd", "containerd", "systemd",
-                    "kthreadd", "nvidia-persistenced", "Xorg"):
+        if base == "audiocpp_server" and a == tokens[0]:
             return True
         if base == "agent.py" and (
                 a == "agent.py" or a.startswith("/opt/vLLM/imagehub-agent/")
@@ -30686,15 +30734,15 @@ def _gpu_external_processes(gpus):
                         "mem_mb": int(mem_mb), "container": "",
                         "container_id": "", "unknown": True})
             continue
-        managed = _gpu_proc_is_aster_managed(argv, pid=pid)
-        if managed is True:
-            continue
         if (_gpu_proc_is_protected_infra(argv)
                 or _gpu_proc_systemd_unit(pid)):
             out.append({"pid": int(pid), "gpu": int(idx),
                         "mem_mb": int(mem_mb), "container": "",
                         "container_id": "", "unknown": True,
                         "protected": "infra_or_systemd"})
+            continue
+        managed = _gpu_proc_is_aster_managed(argv, pid=pid)
+        if managed is True:
             continue
         start = _proc_starttime(pid)
         out.append({"pid": int(pid), "gpu": int(idx),
@@ -30720,15 +30768,45 @@ def _gpu_clear_residual(external):
     return any(v > _GPU_CLEAR_RESIDUAL_MB for v in per_gpu.values())
 
 
-def _gpu_peer_uid_root_ok(sock, port):
-    """按已建立连接匹配 /proc/net/tcp{,6} 服务端 socket 属主是否 root。"""
+def _gpu_norm_ip(ip):
     try:
-        local_port = int(sock.getsockname()[1])
-        cport = int(port)
-    except (OSError, ValueError, TypeError):
+        a = ipaddress.ip_address(str(ip).split("%", 1)[0])
+        if isinstance(a, ipaddress.IPv6Address) and a.ipv4_mapped:
+            return a.ipv4_mapped
+        return a
+    except Exception:
         return None
+
+
+def _gpu_proc_addr_ip(hexaddr, family):
     try:
-        for path in ("/proc/net/tcp", "/proc/net/tcp6"):
+        if family == socket.AF_INET:
+            return ipaddress.IPv4Address(bytes.fromhex(hexaddr)[::-1])
+        chunks = [bytes.fromhex(hexaddr[i:i + 8])[::-1]
+                  for i in range(0, 32, 8)]
+        ip = ipaddress.IPv6Address(b"".join(chunks))
+        return ip.ipv4_mapped or ip
+    except Exception:
+        return None
+
+
+def _gpu_peer_uid_root_ok(sock, port):
+    """按完整四元组唯一匹配 /proc/net/tcp{,6} 服务端 socket 且 uid==root。"""
+    try:
+        lip, lport = sock.getsockname()[0], int(sock.getsockname()[1])
+        rip, rport = sock.getpeername()[0], int(sock.getpeername()[1])
+        if rport != int(port):
+            return None
+        want_local = (_gpu_norm_ip(rip), int(port))
+        want_remote = (_gpu_norm_ip(lip), lport)
+    except (OSError, ValueError, TypeError, IndexError):
+        return None
+    if want_local[0] is None or want_remote[0] is None:
+        return None
+    matches = []
+    try:
+        for path, fam in (("/proc/net/tcp", socket.AF_INET),
+                          ("/proc/net/tcp6", socket.AF_INET6)):
             try:
                 with open(path, "r", encoding="utf-8") as f:
                     next(f, None)
@@ -30736,19 +30814,22 @@ def _gpu_peer_uid_root_ok(sock, port):
                         p = line.split()
                         if len(p) < 10 or p[3] != "01":
                             continue
-                        try:
-                            lport = int(p[1].rsplit(":", 1)[1], 16)
-                            rport = int(p[2].rsplit(":", 1)[1], 16)
-                        except (ValueError, IndexError):
+                        lhex, lps = p[1].rsplit(":", 1)
+                        rhex, rps = p[2].rsplit(":", 1)
+                        lip2 = _gpu_proc_addr_ip(lhex, fam)
+                        rip2 = _gpu_proc_addr_ip(rhex, fam)
+                        if lip2 is None or rip2 is None:
                             continue
-                        if lport != cport or rport != local_port:
-                            continue
-                        return int(p[7]) == 0
+                        if ((lip2, int(lps, 16)) == want_local
+                                and (rip2, int(rps, 16)) == want_remote):
+                            matches.append(int(p[7]))
             except FileNotFoundError:
                 continue
             except OSError:
                 return None
-        return None
+        if len(matches) != 1:
+            return None
+        return matches[0] == 0
     except Exception:
         return None
 
