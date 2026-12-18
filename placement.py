@@ -676,8 +676,9 @@ def _candidate_is_filling(item: dict) -> bool:
         queue = int(item.get("queue") or 0)
     except (TypeError, ValueError, KeyError):
         return False
-    if item.get("hot") is True or item.get("loaded") is True:
-        return True
+    # 只有正在承载在途/排队任务（或中心在途占用）的组属于“填充中”；
+    # 纯缓存空闲组（hot/loaded 但 active/queue/inflight=0）归入空闲层，
+    # 由 LRU 轮转选组，避免单台缓存组长期霸占所有顺序/低并发请求。
     if inflight > 0 or active > 0 or queue > 0:
         return True
     return rem < ew
@@ -708,8 +709,14 @@ def _candidate_rank_key(item: dict):
     if _candidate_is_filling(item):
         return (0, rem, server_leases, pressure, oldest,
                 0 if is_hot else 1)
-    return (1, -rem, server_leases, pressure, oldest,
-            0 if is_hot else 1)
+    try:
+        last_used = float(item.get("last_used_at") or 0.0)
+    except (TypeError, ValueError):
+        last_used = 0.0
+    # 空闲组按最久未使用优先（含从未使用=0），同时间再按容量大者优先，
+    # 让 70/71 空闲缓存组/新组轮流承接，而不是固定压在一台上。
+    return (1, last_used, -rem, server_leases, pressure,
+            oldest, 0 if is_hot else 1)
 
 
 def rank_candidates(candidates: Any, now: Any, rng=None):

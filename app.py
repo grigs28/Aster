@@ -80,7 +80,7 @@ except ImportError:
     # 中心 50 不部署节点 TTS 包；节点缺失该能力时停止路径必须失败关闭。
     safe_kill = None
 
-APP_VERSION = "0.40.4"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.40.5"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-17"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -20003,6 +20003,8 @@ def api_cluster_lease_acquire(req: dict, request: Request):
 # ==================== 中心放置运行时（0.39.83 Task6） ====================
 _placement_manager_instance = None
 _placement_manager_lock = threading.RLock()
+_PLACEMENT_LAST_USED = {}
+_PLACEMENT_LAST_USED_LOCK = threading.Lock()
 try:
     _CLUSTER_PLACEMENT_TTL_S = max(60.0, min(3600.0, float(
         os.environ.get("IMAGEHUB_PLACEMENT_TTL_S", "600"))))
@@ -20106,6 +20108,11 @@ def _placement_acquire_candidate(candidate, ttl_s):
                     pass
                 raise placement_runtime.PlacementStorageError(
                     "租约形状存储故障") from exc
+        try:
+            with _PLACEMENT_LAST_USED_LOCK:
+                _PLACEMENT_LAST_USED[(sid, dom, gid)] = time.time()
+        except Exception:
+            pass
         return {
             "lease_id": lease["lease_id"],
             "server_id": lease["server_id"],
@@ -21182,6 +21189,9 @@ def _cluster_placement_candidates(domain, model, *, now=None,
                 "remaining_capacity": remaining,
                 "inflight_placements": inflight,
                 "server_active_leases": server_active_leases,
+                "last_used_at": float(
+                    _PLACEMENT_LAST_USED.get((sid, dom, gid), 0.0)
+                    if "_PLACEMENT_LAST_USED" in globals() else 0.0),
                 "hot": hot,
                 "active": hb["active"],
                 "queue": hb["queue"],
