@@ -80,7 +80,7 @@ except ImportError:
     # 中心 50 不部署节点 TTS 包；节点缺失该能力时停止路径必须失败关闭。
     safe_kill = None
 
-APP_VERSION = "0.40.13"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.40.14"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-18"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -39125,7 +39125,7 @@ def api_queue():
 
 
 def _gateway_queue_snapshot(timeout=2):
-    """TTS 网关队列快照（供 UI 展示），不可达返回 None。"""
+    """TTS 网关队列快照（供单机/节点 UI 展示），不可达返回 None。"""
     gw = os.environ.get("TTS_GATEWAY_URL", "http://127.0.0.1:5576")
     key = os.environ.get("TTS_GATEWAY_KEY", "")
     try:
@@ -39135,6 +39135,172 @@ def _gateway_queue_snapshot(timeout=2):
             return json.loads(r.read())
     except Exception:
         return None
+
+
+def _node_status_via_agent(sid, server, timeout=2.0, token=None):
+    """经 Agent 代理读取节点 BFF /api/status（含节点本地 TTS 网关队列）。"""
+    host = _agent_host(server)
+    if not host:
+        return None
+    if token is None:
+        token = _agent_plain_tokens().get(str(sid))
+    tok = str(token or "")
+    if not tok:
+        return None
+    port = _agent_port(server)
+    url = f"http://{host}:{port}/agent/proxy/5569/api/status"
+    try:
+        rq = urllib.request.Request(url, headers={"X-Agent-Token": tok})
+        with _AGENT_OPENER.open(rq, timeout=timeout) as r:
+            data = json.loads(r.read())
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _tts_queue_int(value):
+    """严格非负整数（拒绝 bool/字符串/非整 float）；非法返回 None。"""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if value >= 0 else None
+
+
+def _tts_queue_number(value):
+    """严格非负有限数值；拒绝 bool/NaN/Inf/溢出；非法返回 None。"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(num) or num < 0:
+        return None
+    return num
+
+
+def _cluster_tts_queue_snapshot(timeout=2.0):
+    """中心聚合全部启用 TTS 节点的本地网关队列（按 server 区分同名 group）。
+
+    节点心跳 models[].active 含 BFF 在途（排队）计数，不能直接当运行数；
+    这里并发经 Agent 读取各节点 BFF /api/status 中其本地网关 /api/queue
+    的真实 target active/waiting，合并为集群视图。不可达节点跳过；全部
+    不可达返回 None（UI 显示 TTS 不可用）。
+    """
+    try:
+        entries = list(_cluster_server_entries())
+    except Exception:
+        entries = []
+    try:
+        tokens = _agent_plain_tokens()
+    except Exception:
+        tokens = {}
+    nodes = []
+    for sid, server in entries:
+        if not isinstance(server, dict):
+            continue
+        try:
+            if _forward_local_excluded(sid):
+                continue
+        except Exception:
+            pass
+        if server.get("enabled", True) is not True:
+            continue
+        try:
+            if not _cluster_domain_cfg_enabled(server, "TTS"):
+                continue
+            online, token_ok = _cluster_candidate_agent_ready(sid, server)
+        except Exception:
+            continue
+        if not online or not token_ok:
+            continue
+        nodes.append((sid, server, tokens.get(str(sid))))
+    if not nodes:
+        return None
+    payloads = []
+    try:
+        with concurrent.futures.ThreadPoolExecutor(
+                max_workers=max(1, min(8, len(nodes)))) as pool:
+            futs = [
+                (sid, pool.submit(
+                    _node_status_via_agent, sid, server, timeout, tok))
+                for sid, server, tok in nodes
+            ]
+            for sid, fut in futs:
+                try:
+                    payloads.append((sid, fut.result(timeout=timeout + 0.5)))
+                except Exception:
+                    continue
+    except Exception:
+        return None
+    targets = {}
+    hot_parts = []
+    loading = {}
+    loading_total = 0
+    waiting_total = 0
+    limits = []
+    current = None
+    ok_nodes = 0
+    for sid, st in payloads:
+        if not isinstance(st, dict):
+            continue
+        tq = st.get("tts_queue")
+        if not isinstance(tq, dict):
+            continue
+        ok_nodes += 1
+        lim = _tts_queue_int(tq.get("limit"))
+        if lim is not None and lim > 0:
+            limits.append(lim)
+        raw_targets = tq.get("targets")
+        node_waiting = 0
+        if isinstance(raw_targets, dict):
+            for key, val in raw_targets.items():
+                if not isinstance(val, dict):
+                    continue
+                active = _tts_queue_int(val.get("active"))
+                waiting = _tts_queue_int(val.get("waiting"))
+                conc = _tts_queue_int(val.get("concurrency"))
+                oldest = _tts_queue_number(val.get("oldest_wait_s"))
+                if (active is None or waiting is None
+                        or conc is None or oldest is None):
+                    continue
+                targets[f"{key}@{sid}"] = {
+                    "active": active, "waiting": waiting,
+                    "concurrency": conc, "oldest_wait_s": oldest,
+                }
+                node_waiting += waiting
+                if active > 0 and current is None:
+                    current = str(key).split("@", 1)[0]
+        else:
+            node_waiting = _tts_queue_int(tq.get("waiting")) or 0
+        waiting_total += node_waiting
+        hot = tq.get("hot")
+        if isinstance(hot, str):
+            for part in hot.split(","):
+                part = part.strip()
+                if part and part not in hot_parts:
+                    hot_parts.append(part)
+        lt = _tts_queue_int(tq.get("loading_total"))
+        if lt is not None:
+            loading_total += lt
+        raw_loading = tq.get("loading")
+        if isinstance(raw_loading, dict):
+            for model, n in raw_loading.items():
+                cnt = _tts_queue_int(n)
+                if cnt is None:
+                    continue
+                loading[str(model)] = loading.get(str(model), 0) + cnt
+    if ok_nodes <= 0:
+        return None
+    hot_text = ",".join(hot_parts) if hot_parts else None
+    if current is None:
+        current = hot_parts[0] if hot_parts else None
+    return {
+        "current": current, "hot": hot_text,
+        "waiting": waiting_total,
+        "limit": sum(limits) if limits else None,
+        "targets": targets, "loading": loading,
+        "loading_total": loading_total,
+    }
 
 
 @app.get("/api/status")
@@ -39211,7 +39377,12 @@ async def api_status():
                 if _comfy_now != _mk:
                     _node["starting"] = _act
     payload["busy"] = _busy()
-    payload["tts_queue"] = await run_in_threadpool(_gateway_queue_snapshot)
+    if APP_ROLE == "center":
+        payload["tts_queue"] = await run_in_threadpool(
+            _cluster_tts_queue_snapshot)
+    else:
+        payload["tts_queue"] = await run_in_threadpool(
+            _gateway_queue_snapshot)
     payload["domains"] = await run_in_threadpool(_domain_state)
     payload["image_gpus"] = await run_in_threadpool(_image_gpu_report)
     return payload
@@ -39276,7 +39447,8 @@ def api_status_detail():
     targets = q.get("targets") or {}
     img_running = sum(int(v.get("active") or 0) for v in targets.values())
     img_waiting = int(q.get("waiting") or 0)
-    tq = _gateway_queue_snapshot() or {}
+    tq = (_cluster_tts_queue_snapshot() if APP_ROLE == "center"
+          else _gateway_queue_snapshot()) or {}
     tt = tq.get("targets") or {}
     tts_running = sum(int(v.get("active") or 0) for v in tt.values())
     tts_waiting = sum(int(v.get("waiting") or 0) for v in tt.values())

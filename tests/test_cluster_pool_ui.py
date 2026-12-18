@@ -1058,5 +1058,17 @@ class ClusterPoolUITests(unittest.TestCase):
                 (call["opts"] or {}).get("method") or "GET", "GET")
 
 
+    def test_tts_queue_chip_label_separates_running_and_waiting(self):
+        html = open(INDEX_HTML, encoding="utf-8").read()
+        self.assertIn("TTS 运行 ${tAct} · 等待 ${tWait}", html)
+        self.assertNotIn("TTS 运行 ${pair}", html)
+        # 仪表盘 TTS 运行/等待使用聚合 targets 总数，不再按 current key 取单个 target
+        self.assertIn("const ttAct = ttv.reduce", html)
+        # 聚合 key `model@group:gid@sid` 仍按模型前缀识别驻留，不误标“等图像”
+        self.assertIn("const tHotModels = new Set", html)
+        self.assertIn("tHotModels.has(tModel)", html)
+        self.assertIn("TTS 等待图像 ${tAct}", html)
+
+
 if __name__ == "__main__":
     unittest.main()

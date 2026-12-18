@@ -231,6 +231,8 @@ curl https://192.168.0.50:8443/api/status
 | `queue` / `tts_queue` | 图像队列与 TTS 网关队列的完整快照 |
 | `tts` | 网关驻留模型、加载中数量、语音运行/等待数 |
 
+> 0.40.14：节点角色 `/api/status` 的 `tts_queue` 仍是本机网关队列快照；中心（`APP_ROLE=center`）`/api/status` 与 `/api/status/detail` 改为经 Agent 代理聚合全部启用 TTS 节点 BFF 的本地 `tts_queue`：target key 形如 `model@group:<group_id>@<server_id>`（跨节点同名 group 不覆盖），`hot` 为各节点已加载模型名去重逗号拼接，`active`/`waiting` 为各节点网关 target 的真实运行/等待聚合；顶部队列展示为 `TTS 运行 X · 等待 Y`。不可达节点跳过，全部不可达返回 `null`。
+
 TTS 网关（`http://<host>:5576`）对应两个接口，均需带 `X-Api-Key`（或 `Authorization: Bearer`）；model-status 面板在服务配置里填 `api_key` 即可：
 
 ```bash

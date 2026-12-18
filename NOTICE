@@ -1,5 +1,10 @@
 ImageHub
 
+2026-12-18  v0.40.14 修复中心 UI“队列：TTS 运行 4/4”口径错误与单节点快照问题：
+- 前端顶部队列 chip 原先把 `active/waiting` 渲染成 `TTS 运行 ${active}/${waiting}`（形如 4/4 容易被误读为容量 4/4），改为明确 `TTS 运行 X · 等待 Y`；仪表盘 TTS 运行/等待改为聚合各 target 求和，不再按单 target key 取数。
+- 中心 `/api/status` 与 `/api/status/detail` 的 TTS 队列改为聚合全部启用 TTS 节点的本地网关队列（经 Agent 代理读取各节点 BFF `/api/status` 的 `tts_queue`），不再只显示中心单目标/单节点快照；同名 group 跨节点用 `@server_id` 区分，`hot`/`loading`/等待数均聚合；不可达节点跳过、全部不可达返回 None；节点本地 UI 仍显示本机队列。
+- 测试：新增中心跨节点 TTS 队列聚合（3 个 indextts2 组 active/waiting/hot/loading、同名 group 不覆盖、单节点不可达保留可用节点、bool/NaN/Inf/超大数严格校验、Agent 代理 URL/token 头、`/api/status` 与 `/api/status/detail` 中心聚合/节点本地分支）与前端标签/tooltip 驻留识别断言；独立审查指出的 tooltip hot 判断、字段健壮性、并发拉取与文档同步均已修复。
+
 2026-12-18  v0.40.13 移除中心持久化 placement 防重放历史表与累计配额（修复 VoiceHub 批量渲染 429）：
 - 删除 `cluster_placement_attempts` 的历史写入/查询、per-owner（1024）/global（100000）累计配额、清理任务及相关环境变量；旧表不再读写，遗留行（VoiceHub Key 1084 条）不再参与准入也不再新增。
 - 仅保留 `PlacementManager` 内存活跃去重：同 `(owner, request_id, attempt_id)` 或同 `request_id` 存在未终态 placement（WAITING/DISPATCHING/DOMAIN_OWNED）时 409；终态/重启后允许同 ID 重复执行（重复就重复），不再有 7 天历史锁死或 per-owner 429；节点 `placement_id` adopt 幂等、租约/对象授权语义不变。

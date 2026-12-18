@@ -1520,12 +1520,11 @@ async function refreshStatus(){
       const tWait = Object.values(tq.targets).reduce((s,v)=>s+(v.waiting||0),0);
       const resident = !!tq.hot;
       const tLoad = tq.loading_total || 0;
-      const pair = `${tAct}/${tWait}`;          // 运行/等待，与图像队列同一格式
       if(tAct || tWait){
-        if(resident) ttsText = ` · TTS 运行 ${pair}`;
-        else if(tLoad) ttsText = ` · TTS 加载中 ${pair}`;
-        else if(tAct) ttsText = ` · TTS 等图像 ${pair}`;
-        else ttsText = ` · TTS 排队 ${pair}`;
+        if(resident) ttsText = ` · TTS 运行 ${tAct} · 等待 ${tWait}`;
+        else if(tLoad) ttsText = ` · TTS 加载中 运行 ${tAct} · 等待 ${tWait}`;
+        else if(tAct) ttsText = ` · TTS 等待图像 ${tAct}` + (tWait ? ` · 等待 ${tWait}` : "");
+        else ttsText = ` · TTS 排队 等待 ${tWait}`;
       }
     }
     const curSvc = (cur && cur.startsWith("direct:")) ? cur.split(":")[1] : "";
@@ -1553,10 +1552,13 @@ async function refreshStatus(){
       .filter(([,v]) => (v.active||0) > 0 || (v.waiting||0) > 0)
       .map(([k,v]) => `${k}：运行中 ${v.active||0} · 等待 ${v.waiting||0}`);
     if(tq && tq.targets){
+      const tHotModels = new Set(String(tq.hot || "").split(",").map(x => x.trim()).filter(Boolean));
       Object.entries(tq.targets).forEach(([k,v]) => {
         const a = v.active || 0, w = v.waiting || 0;
         if(!(a || w)) return;
-        const label = (tq.hot === k) ? "" :
+        const tModel = String(k).split("@")[0];
+        const isHot = (tq.hot === k) || tHotModels.has(tModel);
+        const label = isHot ? "" :
           ((tq.loading_total||0) > 0 ? "（加载中）"
             : (a > 0 ? "（等图像）" : "（排队）"));
         tp.push(`TTS ${k}${label}：运行 ${a} · 等待 ${w}`);
@@ -6023,6 +6025,9 @@ async function loadDashboard(){
   const loaded = st.loaded || "";
   const q = st.queue || {};
   const tq = st.tts_queue || {};
+  const ttv = Object.values(tq.targets || {});
+  const ttAct = ttv.reduce((s, v) => s + (v.active || 0), 0);
+  const ttWait = ttv.reduce((s, v) => s + (v.waiting || 0), 0);
   const tela = st.pools && st.pools.tela ? st.pools.tela : {};
   const imgModels = ["h3","h3t","qwen","zimage","moss","edit","flux2klein","nemotron"];
   const vidModels = ["h3v","h3v2","h3ray","k6"];
@@ -6033,7 +6038,7 @@ async function loadDashboard(){
   const info = {
     IMG: {state: doms.IMG, model: imgModels.includes(loaded) ? loaded : (q.current || ""), q: `${(q.targets?.[q.current]?.active) ?? 0}/${q.waiting ?? 0}`},
     VID: {state: doms.VID, model: vidModels.includes(loaded) ? loaded : "", q: `Tela ${tela.h3v ?? 0}/${tela.h3v2 ?? 0}`},
-    TTS: {state: doms.TTS, model: tq.current || "", q: `${(tq.targets?.[tq.current]?.active) ?? 0}/${tq.waiting ?? 0}`},
+    TTS: {state: doms.TTS, model: tq.current || tq.hot || "", q: `${ttAct}/${ttWait}`},
     ASR: {state: doms.ASR, model: asrLoaded, q: ""},
     OCR: {state: doms.OCR, model: "", q: ""}
   };

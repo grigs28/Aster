@@ -742,7 +742,7 @@ curl -H "X-Api-Key: ih-..." -X POST http://<IP>:5576/api/speak \
 | `GET /api/jobs/{id}` | 对比任务进度与结果 |
 | `POST /api/edit` | 图片编辑（`prompt` + `image_b64`） |
 | `POST /api/launch` | 预热加载 |
-| `GET /api/status` | 当前驻留模型 / 并发数 / 版本 |
+| `GET /api/status` | 当前驻留模型 / 并发数 / 版本；0.40.14 起中心上的 `tts_queue` 聚合全部启用 TTS 节点网关队列（target key 带 `@server_id`） |
 | `GET /api/power` · `POST /api/power` | GPU 功耗查询/设置 |
 | `GET /api/history` · `DELETE /api/history/{id}` · `POST /api/history/batch-delete` | 历史记录 |
 | `GET /api/version` | 版本号 |

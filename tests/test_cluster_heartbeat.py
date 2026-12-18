@@ -2494,5 +2494,246 @@ class ClusterModelHeartbeatTests(_TempDBTestCase):
             0)
 
 
+class ClusterTtsQueueAggregateTests(unittest.TestCase):
+    def test_center_aggregates_all_tts_nodes_with_unique_server_keys(self):
+        srv70 = _server("srv-70", "tok-70")
+        srv71 = _server("srv-71", "tok-71")
+        g0 = "indextts2@group:grp-gpu0"
+        g1 = "indextts2@group:grp-gpu1"
+        payloads = {
+            "srv-70": {"tts_queue": {
+                "hot": "indextts2", "loading_total": 1,
+                "loading": {"indextts2": 1},
+                "targets": {
+                    g0: {"active": 2, "waiting": 3, "concurrency": 2,
+                         "oldest_wait_s": 1.5},
+                    g1: {"active": 2, "waiting": 4, "concurrency": 2,
+                         "oldest_wait_s": 2.0},
+                }}},
+            "srv-71": {"tts_queue": {
+                "hot": "indextts2", "loading_total": 0, "loading": {},
+                "targets": {
+                    g0: {"active": 2, "waiting": 4, "concurrency": 2,
+                         "oldest_wait_s": 3.0},
+                }}},
+        }
+        with mock.patch.object(
+                imagehub, "_cluster_server_entries",
+                return_value=[("srv-70", srv70), ("srv-71", srv71)]), \
+                mock.patch.object(
+                    imagehub, "_forward_local_excluded", return_value=False), \
+                mock.patch.object(
+                    imagehub, "_cluster_domain_cfg_enabled",
+                    return_value=True), \
+                mock.patch.object(
+                    imagehub, "_cluster_candidate_agent_ready",
+                    return_value=(True, True)), \
+                mock.patch.object(
+                    imagehub, "_node_status_via_agent",
+                    side_effect=lambda sid, *a, **k: payloads.get(sid)):
+            agg = imagehub._cluster_tts_queue_snapshot()
+        self.assertIsInstance(agg, dict)
+        self.assertEqual(set(agg["targets"]), {
+            g0 + "@srv-70", g1 + "@srv-70", g0 + "@srv-71"})
+        self.assertEqual(
+            sum(v["active"] for v in agg["targets"].values()), 6)
+        self.assertEqual(
+            sum(v["waiting"] for v in agg["targets"].values()), 11)
+        self.assertEqual(agg["hot"], "indextts2")
+        self.assertEqual(agg["current"], "indextts2")
+        self.assertEqual(agg["loading_total"], 1)
+        self.assertEqual(agg["loading"], {"indextts2": 1})
+
+    def test_center_aggregate_skips_unreachable_but_keeps_available(self):
+        srv70 = _server("srv-70", "tok-70")
+        srv71 = _server("srv-71", "tok-71")
+        good = {"tts_queue": {
+            "hot": "indextts2", "loading_total": 0, "limit": 300,
+            "targets": {"indextts2@group:g": {
+                "active": 1, "waiting": 2, "concurrency": 2,
+                "oldest_wait_s": 1.0}}}}
+        with mock.patch.object(
+                imagehub, "_cluster_server_entries",
+                return_value=[("srv-70", srv70), ("srv-71", srv71)]), \
+                mock.patch.object(
+                    imagehub, "_forward_local_excluded", return_value=False), \
+                mock.patch.object(
+                    imagehub, "_cluster_domain_cfg_enabled",
+                    return_value=True), \
+                mock.patch.object(
+                    imagehub, "_cluster_candidate_agent_ready",
+                    return_value=(True, True)), \
+                mock.patch.object(
+                    imagehub, "_node_status_via_agent",
+                    side_effect=lambda sid, *a, **k:
+                    good if sid == "srv-70" else None):
+            agg = imagehub._cluster_tts_queue_snapshot()
+        self.assertIsNotNone(agg)
+        self.assertEqual(list(agg["targets"]), ["indextts2@group:g@srv-70"])
+        self.assertEqual(agg["limit"], 300)
+        # 全部不可达 -> None
+        with mock.patch.object(
+                imagehub, "_cluster_server_entries",
+                return_value=[("srv-70", srv70)]), \
+                mock.patch.object(
+                    imagehub, "_forward_local_excluded", return_value=False), \
+                mock.patch.object(
+                    imagehub, "_cluster_domain_cfg_enabled",
+                    return_value=True), \
+                mock.patch.object(
+                    imagehub, "_cluster_candidate_agent_ready",
+                    return_value=(True, True)), \
+                mock.patch.object(
+                    imagehub, "_node_status_via_agent", return_value=None):
+            self.assertIsNone(imagehub._cluster_tts_queue_snapshot())
+
+    def test_center_aggregate_filters_disabled_offline_and_bad_types(self):
+        srv70 = _server("srv-70", "tok-70")
+        srv71 = _server("srv-71", "tok-71")
+        srv72 = _server("srv-72", "tok-72")
+        bad_good_payload = {"tts_queue": {
+            "hot": "indextts2", "loading_total": True,
+            "loading": {"indextts2": -1, "other": True},
+            "limit": True,
+            "targets": {
+                "indextts2@group:good": {
+                    "active": 2, "waiting": 1, "concurrency": 2,
+                    "oldest_wait_s": 1.5},
+                "indextts2@group:bool": {
+                    "active": True, "waiting": 0, "concurrency": 2,
+                    "oldest_wait_s": 0.0},
+                "indextts2@group:nan": {
+                    "active": 1, "waiting": 0, "concurrency": 2,
+                    "oldest_wait_s": "nan"},
+                "indextts2@group:inf": {
+                    "active": 1, "waiting": 0, "concurrency": 2,
+                    "oldest_wait_s": float("inf")},
+                "indextts2@group:huge": {
+                    "active": 1, "waiting": 0, "concurrency": 2,
+                    "oldest_wait_s": 10 ** 400},
+            }}}
+        with mock.patch.object(
+                imagehub, "_cluster_server_entries",
+                return_value=[("srv-70", srv70), ("srv-71", srv71),
+                              ("srv-72", srv72)]), \
+                mock.patch.object(
+                    imagehub, "_forward_local_excluded", return_value=False), \
+                mock.patch.object(
+                    imagehub, "_cluster_domain_cfg_enabled",
+                    side_effect=lambda s, d: s.get("id") == "srv-70"), \
+                mock.patch.object(
+                    imagehub, "_cluster_candidate_agent_ready",
+                    side_effect=lambda sid, s: (sid == "srv-70", True)), \
+                mock.patch.object(
+                    imagehub, "_node_status_via_agent",
+                    side_effect=lambda sid, *a, **k:
+                    bad_good_payload if sid == "srv-70" else bad_good_payload):
+            agg = imagehub._cluster_tts_queue_snapshot()
+        self.assertEqual(list(agg["targets"]),
+                         ["indextts2@group:good@srv-70"])
+        self.assertEqual(agg["targets"]["indextts2@group:good@srv-70"],
+                         {"active": 2, "waiting": 1, "concurrency": 2,
+                          "oldest_wait_s": 1.5})
+        self.assertEqual(agg["waiting"], 1)
+        self.assertEqual(agg["loading_total"], 0)
+        self.assertEqual(agg["loading"], {})
+        self.assertIsNone(agg["limit"])
+
+    def test_node_status_via_agent_url_and_token_header(self):
+        captured = {}
+        class _Resp:
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+            def read(self):
+                return json.dumps({"tts_queue": {"targets": {}}}).encode()
+        def fake_open(req, timeout=None):
+            captured["url"] = req.full_url
+            captured["headers"] = dict(req.header_items())
+            captured["timeout"] = timeout
+            return _Resp()
+        srv = _server("srv-70", "tok-70")
+        with mock.patch.object(imagehub, "_agent_host", return_value="192.168.0.70"), \
+                mock.patch.object(imagehub, "_agent_port", return_value=5578), \
+                mock.patch.object(imagehub, "_agent_plain_tokens",
+                                  return_value={"srv-70": "secret-tok"}), \
+                mock.patch.object(imagehub, "_AGENT_OPENER") as op:
+            op.open.side_effect = fake_open
+            data = imagehub._node_status_via_agent("srv-70", srv, timeout=1.5)
+        self.assertEqual(data, {"tts_queue": {"targets": {}}})
+        self.assertEqual(captured["url"],
+                         "http://192.168.0.70:5578/agent/proxy/5569/api/status")
+        self.assertEqual(captured["headers"].get("X-agent-token"),
+                         "secret-tok")
+        self.assertEqual(captured["timeout"], 1.5)
+
+    def test_api_status_uses_cluster_aggregate_on_center(self):
+        agg = {"current": "indextts2", "hot": "indextts2",
+               "waiting": 4, "limit": 500,
+               "targets": {"indextts2@group:g@src-70": {
+                   "active": 2, "waiting": 4, "concurrency": 2,
+                   "oldest_wait_s": 1.0}},
+               "loading": {}, "loading_total": 0}
+        with mock.patch.object(imagehub, "APP_ROLE", "center"), \
+                mock.patch.object(
+                    imagehub, "_cluster_tts_queue_snapshot",
+                    return_value=agg), \
+                mock.patch.object(
+                    imagehub, "_gateway_queue_snapshot",
+                    side_effect=AssertionError("center must aggregate")), \
+                mock.patch.object(
+                    imagehub, "_image_gpu_report", return_value=[]), \
+                mock.patch.object(
+                    imagehub, "_domain_state", return_value={}):
+            res = asyncio.run(imagehub.api_status())
+        self.assertEqual(res.get("tts_queue"), agg)
+
+    def test_api_status_detail_uses_cluster_aggregate_on_center(self):
+        agg = {"current": "indextts2", "hot": "indextts2",
+               "waiting": 4, "limit": 500,
+               "targets": {"indextts2@group:g@srv-70": {
+                   "active": 2, "waiting": 4, "concurrency": 2,
+                   "oldest_wait_s": 1.0}},
+               "loading": {}, "loading_total": 0}
+        with mock.patch.object(imagehub, "APP_ROLE", "center"), \
+                mock.patch.object(
+                    imagehub, "_cluster_tts_queue_snapshot",
+                    return_value=agg), \
+                mock.patch.object(
+                    imagehub, "_gateway_queue_snapshot",
+                    side_effect=AssertionError("center must aggregate")), \
+                mock.patch.object(
+                    imagehub, "_jobs_stats",
+                    return_value={"done": 0, "interrupted": 0,
+                                  "images": 0, "total": 0}), \
+                mock.patch.object(imagehub, "api_gpu", return_value=[]):
+            res = imagehub.api_status_detail()
+        self.assertEqual(res.get("tts_queue"), agg)
+        self.assertEqual(res["tts"]["running"], 2)
+        self.assertEqual(res["tts"]["waiting"], 4)
+
+    def test_api_status_node_role_uses_local_gateway_snapshot(self):
+        local = {"current": "indextts2", "hot": "indextts2",
+                 "waiting": 1, "limit": 500,
+                 "targets": {"indextts2@group:g": {
+                     "active": 2, "waiting": 1, "concurrency": 2,
+                     "oldest_wait_s": 1.0}},
+                 "loading": {}, "loading_total": 0}
+        with mock.patch.object(imagehub, "APP_ROLE", "node"), \
+                mock.patch.object(
+                    imagehub, "_gateway_queue_snapshot",
+                    return_value=local), \
+                mock.patch.object(
+                    imagehub, "_cluster_tts_queue_snapshot",
+                    side_effect=AssertionError("node must use local")), \
+                mock.patch.object(
+                    imagehub, "_image_gpu_report", return_value=[]), \
+                mock.patch.object(
+                    imagehub, "_domain_state", return_value={}):
+            res = asyncio.run(imagehub.api_status())
+        self.assertEqual(res.get("tts_queue"), local)
+
+
 if __name__ == "__main__":
     unittest.main()
