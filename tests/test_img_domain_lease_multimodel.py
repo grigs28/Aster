@@ -139,6 +139,9 @@ def img_env(monkeypatch):
     old_comfy = copy.deepcopy(imagehub._comfy_state)
     with imagehub._VIDEO_JOBS_LOCK:
         old_video_jobs = dict(imagehub._VIDEO_JOBS)
+    # 测试隔离：避免前序用例遗留的启用模型影响域级配置收敛断言。
+    imagehub._settings["img_models"] = {}
+    imagehub._settings["model_enabled"] = {}
     imagehub.APP_ROLE = "node"
     with imagehub._cond:
         imagehub._state.update({"loaded": None, "comfy_loaded": None,

@@ -234,6 +234,10 @@ def img_env(monkeypatch):
     with imagehub._VIDEO_JOBS_LOCK:
         old_video_jobs = dict(imagehub._VIDEO_JOBS)
     _shutdown_img_group_threads()
+    # 测试隔离：清掉前序用例可能遗留的 img_models/model_enabled 配置，
+    # 避免域级配置收敛看到未参与本用例的启用模型。
+    imagehub._settings["img_models"] = {}
+    imagehub._settings["model_enabled"] = {}
     imagehub.APP_ROLE = "node"
     imagehub._sched = None
     with imagehub._cond:
