@@ -81,7 +81,7 @@ except ImportError:
     # 中心 50 不部署节点 TTS 包；节点缺失该能力时停止路径必须失败关闭。
     safe_kill = None
 
-APP_VERSION = "0.40.23"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.40.24"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-19"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -25560,7 +25560,9 @@ def _agent_service_manifest():
                        "timeout": 600}
     proxy_ports = {int(x.get("port") or 0) for x in SERVICES.values()
                    if isinstance(x, dict)}
-    proxy_ports |= {5568, 5569, 5576, 5577, 5555}
+    # 5555=OCR/MinerU 网关，5562=PaddleOCR/PA ingress（需纳入官方签名清单，
+    # 否则节点 Agent 代理 5562 会被 403 拒绝）
+    proxy_ports |= {5568, 5569, 5576, 5577, 5555, 5562}
     proxy_ports.discard(0)
     return {"version": APP_VERSION, "python": PY_BIN,
             "services": svcs, "comfy": {"unit": "comfyui-h3.service",
