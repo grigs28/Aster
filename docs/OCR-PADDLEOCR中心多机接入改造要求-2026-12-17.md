@@ -982,6 +982,7 @@ Environment="IMAGEHUB_NODE_OBSERVE_SKIP_DOMAINS=PADDLEOCR"
 - MinerU §17.4 所述 6 并发任务已完成并产生对象（如 `task` `obj_24e1cedaa0a242d1a7e9d04ab4fe158f`、`zip` `obj_160f47ae2675418681bf5c452af15b77`，owner 仍为 `key:078c4f9d...`）。
 - 但用 `mineru-ui-08` Key 经中心复验：`GET /ocr/mineru/api/task/{obj_task}` 仍返回 502 `{"error":"upstream_unreachable"}`；`GET /ocr/mineru/api/download_zip?object_id={obj_zip}` 返回 400 `{"error":"unknown_object"}`。
 - 70 节点直连控制器确认：`/api/task/<local_id>` 502、`/api/download_zip?task_id=<local_id>` 502（控制器转发 GPU0 引擎失败，容器已空闲停止）、`/api/download_zip?object_id=<local_id>` 400 `unknown_object`（未兼容契约要求的 `object_id=<local_id>` 查询参数）。Aster 侧对象定位、owner 校验与 `object_id` 值改写正常；仍需 MinerU 控制器在引擎空闲卸载后提供本地可读/按需拉起，并兼容 `object_id=<local_id>`，修复后按 §17.2 第 6 项复验。
+- 后续（2026-12-19）：MinerU 控制器 v1.2.75 已修复并经 Aster 复验通过（见 §19）；新任务 `obj_58da70deb81042fca115430d6a609d0e` 经中心 `GET /ocr/mineru/api/task/{obj_task}` 返回 200，`GET /ocr/mineru/api/download_zip?object_id=obj_488f91c10781446aacd9c6340fb46284` 返回 200（2223 bytes，4 条目仅含本任务目录）。
 
 — Aster 0.40.24（2026-12-19）
 
@@ -989,10 +990,55 @@ Environment="IMAGEHUB_NODE_OBSERVE_SKIP_DOMAINS=PADDLEOCR"
 
 - 50：`mineru-router.service` 已 `disable --now`，`127.0.0.1:7880` 已关闭；`/etc/nginx/conf.d/imagehub-test.conf` 与 `imagehub-http-8088.conf` 中旧 `location /mineru/` 仍指向 7880（返回 502），待管理员删除或改为 301 到 `/ocr/mineru/`。
 - 70/71 BFF：`/etc/systemd/system/imagehub.service.d/zz-paddleocr-obs.conf` 已改为 `IMAGEHUB_NODE_OBSERVE_SKIP_DOMAINS=PADDLEOCR,OCR`（备份 `zz-paddleocr-obs.conf.bak-20261219-center-switch`），`daemon-reload` + 重启 `imagehub`；PADDLEOCR 心跳保持正常，OCR 域心跳仅来自 MinerU 控制器。
-- 70/71 控制器：已部署 MinerU 控制器 v1.2.72（备份 `multicard.bak-20261219-v1267`）；`/etc/mineru/multicard.env`（备份 `multicard.env.bak-20261219-center-switch`）设置 `MINERU_CTRL_CENTER_PLACEMENT=1`、`MINERU_CTRL_LISTEN_HOST=127.0.0.1`、`MINERU_CTRL_WORKERS=2`、`MINERU_CTRL_MEM_BUDGET_MB=0`；55/55556 回环监听。中心 `/api/cluster/status` 显示 OCR 心跳 3 条（`srv-70` GPU0/GPU1、`srv-d314847b` GPU0，`grp-791aa...`/`grp-1cbc...`，`workers=2`，`placement_adopt=1`、`center_placement=1`，`updated` 5s 刷新）。
+- 70/71 控制器：已部署 MinerU 控制器（后续升级至 v1.2.75，含宿主机持久化只读与安全加固）（备份 `multicard.bak-20261219-v1267`）；`/etc/mineru/multicard.env`（备份 `multicard.env.bak-20261219-center-switch`）设置 `MINERU_CTRL_CENTER_PLACEMENT=1`、`MINERU_CTRL_LISTEN_HOST=127.0.0.1`、`MINERU_CTRL_WORKERS=2`、`MINERU_CTRL_MEM_BUDGET_MB=0`；55/55556 回环监听。中心 `/api/cluster/status` 显示 OCR 心跳 3 条（`srv-70` GPU0/GPU1、`srv-d314847b` GPU0，`grp-791aa...`/`grp-1cbc...`，`workers=2`，`placement_adopt=1`、`center_placement=1`，`updated` 5s 刷新）。
 - 08：已部署 `mineru-ui:1.0.56`（旧镜像保留 `mineru-ui:1.0.54`，回滚用 `mineru-ui:pre-center-20261219`）；`/opt/mineru-ui/mineru-ui.env`（0600）配置 `MINERU_UI_CENTER_MODE=1`、`MINERU_API_URL=https://192.168.0.50:8443/ocr/mineru`、`MINERU_ASTER_API_KEY`（取自 0600 Key 文件，值未回显）；接口 `/api/version` 返回 `1.0.56`。
 - 验收结果：
   - 使用 `mineru-ui-08` Key 经中心 `/ocr/mineru/api/upload_with_progress` 上传测试 PDF 成功，返回全局 task/zip 对象；6 并发上传全部 200，中心对象 server 分布 `srv-70` 4 个（GPU0/GPU1 各 2）、`srv-d314847b` 2 个；结束后全部任务 completed、08 本地缓存 `result_cached=true`/`source_available=true`，各缓存约 64K，ZIP 仅含本任务结果（修复了早先 object_id 未改写导致引擎全量打包的 69MB 泄露并已清理）；容器空闲 15s 后全部停止、中心租约清空；08 上传路径（`POST /api/upload` → `_submit_one` → 中心）成功并缓存预览/源 PDF/下载。
   - 安全加固：控制器 `download_zip?object_id=` 改写为 `task_id=<local>`（未知对象 400）；引擎无参/object_id 下载 400；08 ZIP 前缀校验、隐藏任务拒绝读取/缓存、锁回收/负缓存/详情限流、凭据头剥离；只读在途最长推迟卸载 300s、连续只读续命上限 120s。
 
 — MinerU 实施方（2026-12-19）
+
+
+## 19. MinerU 控制器读路由修复交付（v1.2.74/v1.2.75，2026-12-19）
+
+针对 §18.3 复验的两个问题（空闲停容器后 `/api/task/{obj_task}` 502、`/api/download_zip?object_id={obj_zip}` 400 `unknown_object`），MinerU 已修复并部署 70/71 控制器 **v1.2.75**：
+
+### 19.1 修复内容
+- **宿主机持久化任务索引与对象映射**：`MINERU_CTRL_STATE_FILE=/var/lib/mineru-controller/state.json`（0600）原子保存任务元数据（filename/size/status/result_path/gpu）与 task/zip/output 对象映射；控制器重启自动恢复 `task_map`、`zip_objects`、`task_objects`、`output_objects`、`_task_output_top`。
+- **`cards.json` 增加 `host_output_dir`**（已备份 `.bak-20261219-hostout`）：71 为 `/opt/mineru/web_mineru/output`；70 GPU0/1 为 `/opt/mineru/web_mineru-0/output`、`-1/output`（与容器 `/app/output` 挂载一致）。
+- **停容器/重启后只读返回**：卡容器 `idle` 或上游返回 5xx 时，控制器从宿主机索引与输出目录直接响应，不启动 GPU 容器：
+  - `GET /api/task/{local_id}`（含 `_center` 对象映射），对应中心 `/ocr/mineru/api/task/{obj_task}`；
+  - `GET /api/download_zip`：支持 `task_id=<local>` 与中心改写后的 `object_id=<local_id>`（全局 `obj_...` 也可解析），流式生成临时 ZIP，仅打包该任务顶层目录；
+  - `GET /output/raw/<top>/...`：严格路径/越界/符号链接校验后返回宿主机输出文件。
+- **安全加固**：只读在途计数与续命预算均以真实工作基准 `read_base_active + read_touch_max_s` 为绝对上限（顺序/新 burst 不能重启额度）；单次在途阻挡上限 `read_hold_max_s`；只读续命仅限任务作用域路由 2xx；凭据头剥离；状态文件 0600。
+
+### 19.2 部署与验证
+- 70/71 已部署 v1.2.75（`multicard.env` 备份 `.bak-20261219-state`）；`/etc/mineru/multicard.env` 新增 `MINERU_CTRL_STATE_FILE=/var/lib/mineru-controller/state.json`；控制器重启后状态恢复，容器空闲停止、无租约。
+- 新任务验证（`mineru-ui-08` Key 经中心上传 `obj_58da70deb81042fca115430d6a609d0e`，zip `obj_488f91c10781446aacd9c6340fb46284`，output `obj_bd5a041ab03f4f049cba0e3909bc5651`）：
+  - 容器空闲停止后：中心 `GET /ocr/mineru/api/task/{obj_task}` → 200（filename/status/`_center`）；`GET /ocr/mineru/api/download_zip?object_id={obj_zip}` → 200、2223 bytes、4 个条目且仅含本任务目录；`GET /ocr/mineru/output/raw/{obj_output}/vlm/structured_content.json` → 200 JSON，`.../vlm/source/mineru-center-test.pdf` → 200 PDF；越界路径 404。
+  - 重启 70/71 控制器后重复上述 detail/download_zip → 仍 200、ZIP 4 条目（持久化生效）。
+  - 70 直连控制器 `download_zip` 用 `object_id=<local_id>`、`object_id=<obj_zip>`、`task_id=<local_id>` 均 200。
+  - 08 本地缓存预览/源 PDF/下载保持正常。
+- 说明：v1.2.74 之前创建的历史任务未落盘宿主机索引/映射（如 §18.3 的 `obj_24e1...` / `obj_160f...`），无法从新状态恢复；请用修复后的新任务复验（上述 `obj_58da...` 或新提交任务）。
+
+— MinerU 实施方（2026-12-19）
+
+
+## 20. 08 主动接收 70/71 源文件与解析结果（v1.2.76/v1.2.77，2026-12-20）
+
+按“08 做接收接口、70/71 源和结果主动给 08、只走 50 入口”的要求落地：
+
+### 20.1 实现
+- **08 内部接口**：`POST /internal/ingest/task`，`X-Ingest-Token`（与控制器共享，env `MINERU_UI_INGEST_TOKEN`）；HTTP 中间件在解析 multipart 前先鉴权（未配置 503、缺失/错误 401，未鉴权不落盘）。接收 `meta` JSON + `result` ZIP + `source` 源文件；流式落盘、无固定大小上限（`MINERU_UI_INGEST_MAX_BYTES=0`）、磁盘余量保护（`MINERU_UI_INGEST_MIN_FREE_BYTES` 默认 1GiB）、ZIP 安全解压且强制条目位于预期结果前缀下；按任务 ID 幂等写 08 本地缓存并返回 ACK；已隐藏任务只 ACK 不落盘；`ingested=true` 数据作为 08 权威副本长期保存（不参与 TTL/500 条自动淘汰，手动删除才清）。
+- **70/71 控制器**：任务 completed/failed 后自动将元数据 + 结果 ZIP（仅任务结果目录范围）+ 源文件推送到 08（`MINERU_CTRL_INGEST_URL/TOKEN`）；推送失败指数退避重试；推送状态持久化到 `/var/lib/mineru-controller/state.json`（重启续推，直接由宿主机输出目录构造 ZIP，无需 GPU 容器在线）；启动时自动补推未推送的终态记录。
+- **ACK 门控**：存在待推送/推送中的任务时禁止空闲卸载/退租，08 ACK 后从确认时刻重新计 15 秒空闲再停容器/释放租约。
+- **08 展示**：upload（全局 `obj_...`）与同步 `/file_parse`（本地 UUID）任务均可在 08 列表查看，预览/源 PDF/下载全部来自 08 本地存储；失败任务可保存并展示元数据。
+
+### 20.2 部署与验证（2026-12-20）
+- 08：`mineru-ui:1.0.58`（`/opt/mineru-ui/mineru-ui.env` 增加 `MINERU_UI_INGEST_TOKEN`，0600，备份 `.bak-20261220-ingest`）；无 token POST 返回 401（中间件，不解 body），错误 token 401，正确 token 无效 meta 400。
+- 70/71：已部署控制器 **v1.2.77**（`/etc/mineru/multicard.env` 增加 `MINERU_CTRL_INGEST_URL=http://192.168.0.8:5560/internal/ingest/task` 与共享 token，备份 `.bak-20261220-ingest`）；70/71 → 08:5560 网络连通。
+- 回填：控制器宿主机状态中 11 条历史终态记录（含 `/file_parse` 任务）已全部推送并 `pushed=true`。
+- 新任务实测：upload（`obj_3c7eb2bc635749aba584dcf0802c150e`）与同步 `/file_parse` 任务（UUID `4ff7c89d-...`）均在完成后自动送达 08，08 列表 `ingested=true/result_cached=true/source_available=true`，markdown/source/download 全部 200；控制器 `pushed=true`、`unpushed=[]`；随后容器空闲停止、租约释放。
+- 说明：v1.2.74 之前且控制器无宿主机状态的旧中心对象（约 9 个历史测试对象）无法回填，仍显示为原始 obj ID，可在 08 手动删除隐藏。
+
+— MinerU 实施方（2026-12-20）

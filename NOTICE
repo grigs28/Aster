@@ -1,5 +1,14 @@
 ImageHub
 
+2026-12-19  v0.40.26 顶部队列显示 MinerU/PA 运行与等待（仅 Aster 侧）：
+- 改动范围：`app.py`（`APP_VERSION=0.40.26`，代码 HEAD `4311bf2`；初始 `4d4d25c`）、`index.html`、`tests/test_cluster_heartbeat.py`、`tests/test_cluster_pool_ui.py`、`tests/test_forward_spool.py`；不修改外部 MinerU/PA 控制器或 Agent。
+- 规则：中心 `/api/status` 新增 `ocr_queue`/`paddleocr_queue`（本地路由与中心转发中间件两条路径均合并），仅读 `_cluster_status` 内存心跳、不访问节点；仅统计新鲜心跳（与模型候选一致 `placement.HEARTBEAT_TTL_S=15s`、未来容差 5s）且至少含一条可解析模型级心跳（空 `models=[]` 旧 BFF 不伪造 0）；按 `(server_id, domain)` 域级 `active_jobs/queue_depth` 汇总，不重复累加 PA `vl`/`v6` 或同模型多组；`oldest_wait_s` 仅在 `waiting>0` 时参与聚合，等待节点 oldest 未知时返回 None，无等待返回 0.0；无有效新鲜心跳返回 None。节点 `/api/status` 未改。
+- UI：`#queueChip` 在运行/等待非 0 时追加 `MinerU 运行 X · 等待 Y`、`PA 运行 X · 等待 Y`，tooltip 列每节点明细；TTS/VID/prep/空闲分支均正确拼接，0/0 不显示；纯文本 `textContent`/`title` 无注入。
+- 独立审查：**Approved**（非阻断 Minor：oldest 仅在 waiting>0 聚合已修并补测试；UI 运行中/prep/0 节点过滤边界测试已补）。
+- 测试：聚焦 `tests/test_cluster_heartbeat.py::ClusterControlQueueAggregateTests`、`tests/test_cluster_pool_ui.py` 新增用例、`tests/test_forward_spool.py::CenterForwardSpoolTests::test_center_status_overrides_tts_queue_with_cluster_aggregate` 通过；完整 pytest（`IMAGEHUB_FORWARD_SPOOL_MIN_FREE=0`，开发机 `/tmp` 可用空间低于 10GiB）`10 failed / 2111 passed / 637 subtests passed`（10 项恰为既有基线：library_perf 2、tts_bff 2、tts_history 6）。
+- 部署：维护窗口 `/tmp/aster-win-0425.ep5jPv`（期间等待 TTS 在途完成，`deploy_idle_gate.py engage --no-ocr-block → 连续 3 次空闲 → 部署 → verify → release`）。首次部署 0.40.25（备份 `.bak-20261219-0.40.24-before-4d4d25c`）后生产验证发现中心 `/api/status` 实际走转发中间件、新字段未合并；修复提交 `4311bf2` 后二次部署 0.40.26（备份 `.bak-20261219-0.40.25-before-4311bf2`）到 50/71/70 并重启。最终三机 app.py sha256 `45aee2de7a5c628e7b8e44d372a5c13c3e2a6ecde87002b40f6cf258fd6fd5d5`、index.html `e755677d04920dfc4fbb076e75c4195edbd1b6123f77800f6a92f178e369efa3`，中心 `/api/version=0.40.26`，`/api/status` 实测含 `ocr_queue`/`paddleocr_queue`（srv-70/srv-d314847b，均 0/0），OCR 心跳 70 两条+71 一条、PADDLEOCR 70 四条+71 两条正常，两节点 `drain=false`。回滚：恢复各机 `.bak-20261219-0.40.25-before-4311bf2`（或 `.bak-20261219-0.40.24-before-4d4d25c`）app.py/index.html 后重启对应服务。
+- 外部文档同步：提交 MinerU 实施方 §19（控制器 v1.2.75 读路由修复）与 §20（08 接收源文件/结果）记录；Aster 已复验 v1.2.75 新任务经中心 `/ocr/mineru/api/task/{obj_task}` 200、`download_zip?object_id={obj_zip}` 200（2223 bytes，4 条目仅本任务）；§18.3 补充后续说明。
+
 2026-12-19  v0.40.24 配置切换：MinerU 中心 placement 切换窗口（BFF OCR skip、71 concurrency=2、nginx `/mineru/` 301 收口）
 - 外部契约：接收 MinerU 实施方 §17 切换申请与实施同步，追加 §18 Aster 回复与窗口落地/回滚记录；不修改外部 MinerU 控制器/08 程序与配置。
 - 50 中心：维护窗口 `/tmp/aster-win-17.IEz1Gv` 管理员 PATCH `srv-d314847b OCR.mineru` `concurrency=1→2`（`gpus=[0], workers_map={"0":2}, workers=2, cards=1`；备份 `/opt/Aster/settings.json.bak-20261219-mineru-switch-before`，备份含当时 `drain=true` 运行态）；`srv-70` 保持 `gpus=[0,1], workers_map={"0":2,"1":2}, concurrency=2`；两节点 `drain=false`。

@@ -1,5 +1,7 @@
 # Aster（原 ImageHub）
 
+> 2026-12-19：**0.40.26 已部署 50/71/70（代码 HEAD `4311bf2`，含初始 `4d4d25c`；`APP_VERSION=0.40.26`/`APP_BUILD=2026-12-19`；完整 pytest `10 failed / 2111 passed / 637 subtests`，失败恰为既有基线；独立审查 Approved；Agent 仍 0.7.4）**：仅 Aster 侧在顶部 `#queueChip` 增加 MinerU/PA 运行与等待队列显示——中心 `/api/status`（本地路由与转发中间件）从新鲜模型心跳聚合 `ocr_queue`/`paddleocr_queue`，按域级 `active_jobs/queue_depth` 汇总（15s TTL/5s 容差，空/非法 models 与陈旧心跳 fail-closed，不重复累加 PA vl/v6 或同模型多组，仅非 0 显示，tooltip 列每节点明细）；不改外部 MinerU/PA 控制器或 Agent。验证见 NOTICE；外部契约 §19（MinerU v1.2.75 读路由修复，Aster 复验 task/ZIP 200）与 §20 已同步提交。
+
 > 2026-12-19：**MinerU 中心 placement 切换窗口已完成 Aster/管理员侧配合（版本仍 0.40.24 / Agent 0.7.4）**：MinerU 控制器切 `CENTER_PLACEMENT=1`/回环监听后，70/71 BFF 配 `IMAGEHUB_NODE_OBSERVE_SKIP_DOMAINS=PADDLEOCR,OCR` 并重启，OCR 心跳 70 GPU0/GPU1+71 GPU0 三条仅来自控制器；中心 71 `OCR.mineru.concurrency=2`；50 nginx `/mineru/` 改相对 301 到 `/ocr/mineru/`（保留 query，8443/8088 实测），匿名跟随 401、`mineru-ui-08` Key 跟随 200；新任务对象 owner 与 Key 一致。MinerU 已完成 6 并发上传（70 4/71 2）；Aster 复验经中心 task 详情仍 502、ZIP 仍 400（控制器空闲停容器且未兼容 `object_id=<local_id>`），待控制器修复读路由后按 §17.2 第 6 项复验。详见外部契约 §18 与 NOTICE。
 
 > 2026-12-19：**0.40.24 已部署 50/71/70（2026-12-19，代码 HEAD `9e91110`，版本 `APP_VERSION=0.40.24`/`APP_BUILD=2026-12-19`；完整 pytest `10 failed / 2104 passed / 637 subtests`，失败恰为既有基线；Agent 仍 0.7.4）**：修复官方 Agent 签名清单 `proxy_ports` 漏 `5562`（现包含 5555/5562，version 0.40.24、ts 1797681647、sha256 `a1176ccc...` 已重签并部署），PA 可按契约恢复 `AUTO_UPDATE=1`；外部契约 §6 修正 vl/v6 同卡共享域级租约口径并新增 §16 Aster 回复 PA 实施方 10 项问题（含 BFF skip 变量、yield_leases 消费、workers=1、not_admitted/重试、长请求/TTL、health、切换验收）。本次未改 PA 节点临时配置/外部控制器程序；详见 NOTICE 与契约 §16。
@@ -29,7 +31,7 @@
 > Aster：中心调度 + 多机 Agent + IMG/VID/TTS/ASR/OCR/PADDLEOCR 各域的统一内容平台（原 ImageHub）；域数量不固定。
 > 支持两条执行后端：**直连 diffusers 服务**（推荐）或 **ComfyUI**；ImageHub 负责后端切换、模型驻留调度、并发排队、历史记录与鉴权。
 
-![version](https://img.shields.io/badge/version-0.40.24-blue)
+![version](https://img.shields.io/badge/version-0.40.26-blue)
 
 > 2026-12-17：**0.39.87 已部署 50/71/70（2026-12-17 21:30；Task 9b ASR 按卡分组运行，含 0.39.86 任务 10、Task 11 final fix、VID 禁用行修复与 `f3b079c` 域禁用校验；代码 HEAD `f3b079c`）**：0.39.86 未单独部署、随 0.39.87 上线；任务 10 业务路由已上线（受管域按模型级候选/中心放置）；三侧终审 Approved。最终完整 pytest（`f3b079c`）10 failed / 1754 passed / 598 subtests（既有基线 10：library_perf 2、tts_bff 2、tts_history 6；`tests/test_cluster_config_ocr_ui.py` 31 passed），矩阵 248 行（BFF 205）通过；openGauss 只回滚探针通过零残留。部署后 70+71 ASR 3 卡候选就绪（70 GPU0/1 共 10 组 + 71 GPU0 5 组全部 `available=true`）、70+71 TTS 各 12 模型 `available=true`；OCR/PADDLEOCR 外部 MinerU/PADDLEOCR/Agent 未接入，新命名空间按设计返回 503，不宣称 OCR/PA 多机上线。详见 `docs/superpowers/plans/2026-12-17-multi-server-placement.md` 与 `docs/ASR多卡按组运行与租约容量规则-2026-12-17.md`。
 >
