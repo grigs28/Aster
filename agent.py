@@ -19,6 +19,7 @@ import base64
 import hashlib
 import hmac
 import http.client
+import io
 import json
 import os
 import re
@@ -37,7 +38,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlsplit
 
-AGENT_VERSION = "0.7.4"
+AGENT_VERSION = "0.7.5"
 SCHEMA_VERSION = 2
 TOKEN = os.environ.get("IMAGEHUB_AGENT_TOKEN", "").strip()
 NODE_TOKEN = os.environ.get("IMAGEHUB_NODE_TOKEN", "").strip()
@@ -580,6 +581,87 @@ def _proxy_body_framing(headers):
     if cl < 0:
         raise ValueError("Content-Length 非法")
     return ("length", cl) if cl > 0 else ("none", 0)
+
+
+class _ProxyPrefixedSocket:
+    """将 TLS 早响应探测预读的首字节回放给 http.client 响应解析器。"""
+
+    def __init__(self, sock, prefix):
+        self._sock = sock
+        self._prefix = bytes(prefix or b"")
+
+    def makefile(self, mode="r", buffering=None, *args, **kwargs):
+        # 无缓冲 SocketIO：read(n) 单次返回可用字节（允许短读），避免内层
+        # BufferedReader 为凑满 n 字节在 keep-alive 响应上阻塞。
+        raw = self._sock.makefile("rb", buffering=0)
+        prefix, self._prefix = self._prefix, b""
+
+        class _PrefixedRaw(io.RawIOBase):
+            def __init__(self, prefix_bytes, raw_fp):
+                self._prefix = bytearray(prefix_bytes)
+                self._raw = raw_fp
+
+            def readable(self):
+                return True
+
+            def readinto(self, b):
+                if self._prefix:
+                    n = min(len(b), len(self._prefix))
+                    b[:n] = self._prefix[:n]
+                    del self._prefix[:n]
+                    return n
+                data = self._raw.read(len(b))
+                if not data:
+                    return 0
+                n = len(data)
+                b[:n] = data
+                return n
+
+            def close(self):
+                try:
+                    self._raw.close()
+                finally:
+                    super().close()
+
+        return io.BufferedReader(_PrefixedRaw(prefix, raw))
+
+    def close(self):
+        return self._sock.close()
+
+    def __getattr__(self, name):
+        return getattr(self._sock, name)
+
+
+def _proxy_early_response_ready(conn):
+    """探测上游是否提前响应，返回 (early, prefix_bytes)。
+
+    非 TLS socket 可读即视为早响应且不消费数据。TLS 上游在握手后可能收到
+    NewSessionTicket 等控制记录，使 select 可读但并无 HTTP 响应；此时用
+    零超时读 1 字节区分：SSLWantReadError 表示控制记录已消费，继续发送
+    请求体；读到字节则是真实响应首字节，需由调用方回放给响应解析器。
+    """
+    sock = getattr(conn, "sock", None)
+    if sock is None:
+        return False, b""
+    if not isinstance(sock, ssl.SSLSocket):
+        return _sock_readable(sock), b""
+    if not _sock_readable(sock):
+        return False, b""
+    old_timeout = sock.gettimeout()
+    try:
+        sock.settimeout(0.0)
+        try:
+            first = sock.recv(1)
+        except (ssl.SSLWantReadError, BlockingIOError, socket.timeout):
+            return False, b""
+        except (ssl.SSLError, OSError):
+            return True, b""
+    finally:
+        try:
+            sock.settimeout(old_timeout)
+        except Exception:
+            pass
+    return True, bytes(first or b"")
 
 
 class _ProxyRequestBody:
@@ -1787,8 +1869,12 @@ class Handler(BaseHTTPRequestHandler):
             # 请求体流式转发；同时监测上游是否提前返回错误/拒绝响应
             if framing in ("chunked", "length"):
                 while True:
-                    if _sock_readable(conn.sock):
+                    early, prefix = _proxy_early_response_ready(conn)
+                    if early:
                         early_response = True
+                        if prefix:
+                            conn.sock = _ProxyPrefixedSocket(
+                                conn.sock, prefix)
                         break
                     try:
                         chunk = reader.read_chunk()

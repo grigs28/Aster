@@ -11,7 +11,10 @@
 import hashlib
 import http.client
 import json
+import os
 import socket
+import ssl
+import tempfile
 import threading
 import time
 import unittest
@@ -106,12 +109,14 @@ class _UpstreamHandler(BaseHTTPRequestHandler):
                 pass
             return
         if mode == "early_reject":
-            self.close_connection = True
+            close = state.get("early_close", True)
+            self.close_connection = bool(close)
             body = state.get("early_body", b'{"error":"not_admitted"}')
             self.send_response(int(state.get("early_status", 429)))
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
-            self.send_header("Connection", "close")
+            if close:
+                self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(body)
             self.wfile.flush()
@@ -194,6 +199,74 @@ class _UpstreamHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         self._run()
+
+
+def _make_self_signed_cert(tmpdir):
+    import datetime
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import NameOID
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "127.0.0.1")])
+    now = datetime.datetime.now(datetime.timezone.utc)
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(name).issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - datetime.timedelta(days=1))
+        .not_valid_after(now + datetime.timedelta(days=1))
+        .add_extension(
+            x509.SubjectAlternativeName([x509.DNSName("127.0.0.1")]),
+            critical=False)
+        .sign(key, hashes.SHA256()))
+    cert_path = os.path.join(tmpdir, "cert.pem")
+    key_path = os.path.join(tmpdir, "key.pem")
+    with open(cert_path, "wb") as f:
+        f.write(cert.public_bytes(serialization.Encoding.PEM))
+    with open(key_path, "wb") as f:
+        f.write(key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.TraditionalOpenSSL,
+            serialization.NoEncryption()))
+    return cert_path, key_path
+
+
+class _TlsAgentFixture:
+    """Agent -> 回环 HTTPS 上游（生产 5569 形态），验证 TLS 早响应探测。"""
+
+    def __init__(self, monkeypatch, upstream_state):
+        self.tmpdir = tempfile.TemporaryDirectory(prefix="agent-tls-")
+        cert_path, key_path = _make_self_signed_cert(self.tmpdir.name)
+        server_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        server_ctx.load_cert_chain(cert_path, key_path)
+        upstream_srv = ThreadingHTTPServer(
+            ("127.0.0.1", 0), _UpstreamHandler)
+        upstream_srv.state = upstream_state
+        upstream_srv.socket = server_ctx.wrap_socket(
+            upstream_srv.socket, server_side=True)
+        self.upstream = upstream_srv
+        self.up_port = upstream_srv.server_address[1]
+        self._up_thread = threading.Thread(
+            target=upstream_srv.serve_forever, daemon=True)
+        self._up_thread.start()
+        client_ctx = ssl.create_default_context(cafile=cert_path)
+        client_ctx.check_hostname = False
+        monkeypatch.setattr(agent, "TOKEN", "agent-test-token")
+        monkeypatch.setattr(agent, "NODE_TOKEN", "")
+        monkeypatch.setattr(agent, "_proxy_ports", lambda: {self.up_port})
+        monkeypatch.setattr(agent, "_proxy_tls_ports", lambda: {self.up_port})
+        monkeypatch.setattr(agent, "_proxy_node_ports", lambda: set())
+        monkeypatch.setattr(agent, "_tls_context", lambda: client_ctx)
+        monkeypatch.setattr(agent, "PROXY_STREAM_TIMEOUT", 20)
+        agent_srv, self.agent_port, _ = _free_server(agent.Handler)
+        self.agent = agent_srv
+
+    def close(self):
+        _stop_server(self.agent)
+        _stop_server(self.upstream)
+        self.tmpdir.cleanup()
 
 
 class _AgentFixture:
@@ -427,6 +500,66 @@ def test_agent_proxy_early_upstream_reject_not_swallowed(monkeypatch):
                 timeout=15)
             assert status == code, (code, status, data[:200])
             assert json.loads(data) == json.loads(err)
+    finally:
+        fx.close()
+
+
+def test_agent_proxy_tls_post_body_not_false_early_response(monkeypatch):
+    """TLS 上游握手后票证使 select 可读，不得误判早响应而停止发送请求体。"""
+    up = {"mode": "echo"}
+    fx = _TlsAgentFixture(monkeypatch, up)
+    try:
+        body = b"v" * (2 * 1024 * 1024)
+        t0 = time.monotonic()
+        status, _h, data = _agent_request(
+            fx.agent_port, "POST",
+            f"/agent/proxy/{fx.up_port}/api/internal/tts/voices/import",
+            body_chunks=[body],
+            headers={"Content-Type": "application/json"},
+            timeout=8)
+        assert status == 200, (status, data[:200])
+        payload = json.loads(data)
+        assert payload["len"] == len(body)
+        assert time.monotonic() - t0 < 5
+    finally:
+        fx.close()
+
+
+def test_agent_proxy_tls_early_reject_preserved(monkeypatch):
+    """TLS 上游真正提前返回 429 时，探测到的首字节须回放给解析器并原样转发。"""
+    err = b'{"error":"not_admitted","executed":false}'
+    up = {"mode": "early_reject", "early_status": 429, "early_body": err}
+    fx = _TlsAgentFixture(monkeypatch, up)
+    try:
+        status, _h, data = _agent_request(
+            fx.agent_port, "POST",
+            f"/agent/proxy/{fx.up_port}/api/upload_with_progress",
+            body_chunks=[b"x" * (512 * 1024)],
+            headers={"Content-Type": "application/octet-stream"},
+            timeout=8)
+        assert status == 429, (status, data[:200])
+        assert json.loads(data) == json.loads(err)
+    finally:
+        fx.close()
+
+
+def test_agent_proxy_tls_early_reject_keepalive_content_length(monkeypatch):
+    """TLS 早响应保持 keep-alive（无 Connection: close）时不得阻塞等待满缓冲。"""
+    err = b'{"error":"early_keepalive"}'
+    up = {"mode": "early_reject", "early_status": 429, "early_body": err,
+          "early_close": False}
+    fx = _TlsAgentFixture(monkeypatch, up)
+    try:
+        t0 = time.monotonic()
+        status, _h, data = _agent_request(
+            fx.agent_port, "POST",
+            f"/agent/proxy/{fx.up_port}/api/upload_with_progress",
+            body_chunks=[b"x" * (512 * 1024)],
+            headers={"Content-Type": "application/octet-stream"},
+            timeout=5)
+        assert status == 429, (status, data[:200])
+        assert json.loads(data) == json.loads(err)
+        assert time.monotonic() - t0 < 3.0
     finally:
         fx.close()
 
