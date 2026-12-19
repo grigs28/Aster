@@ -1,5 +1,9 @@
 ImageHub
 
+2026-12-19  v0.40.24 配置切换：MinerU OCR 中心 workers_map=2；PA BFF 观测跳过生效
+- 50 中心：管理员 PATCH 调整 `OCR.mineru`：`srv-70` `gpus=[0,1], workers_map={"0":2,"1":2}, workers=2, cards=1, concurrency=2`；`srv-d314847b` `gpus=[0], workers_map={"0":2}, workers=2, cards=1, concurrency=1`；`mem_budget_mb=0`；备份 `/opt/Aster/settings.json.bak-20261219-pa-switch-before`。维护窗口 `/tmp/aster-win-pa.37up8C` engage→连续三次空闲→PATCH→验证→连续三次空闲→release，两节点 drain=false。
+- 70/71 节点：确认运行 `IMAGEHUB_NODE_OBSERVE_SKIP_DOMAINS=PADDLEOCR`（drop-in 备份 `.bak-20261219-pa-switch`，`session.env` 旧空 URL 已移除）；中心 PADDLEOCR 心跳 70 四条+71 两条仅来自 PA 控制器。未启用 `OCR` skip（待 MinerU 控制器模型心跳切换时同窗口配置 `PADDLEOCR,OCR`，避免 OCR 心跳消失阻塞 deploy gate；当前 BFF OCR 心跳仍为 `models=[]`）。
+
 2026-12-19  v0.40.24 官方 Agent 签名清单正式纳入 PaddleOCR 5562 代理端口：
 - 改动范围：`app.py`（`_agent_service_manifest` `proxy_ports` 增加 5562；`APP_VERSION=0.40.24`/`APP_BUILD=2026-12-19`，代码 HEAD `9e91110`，`feat/gpu-pool-p1`）、新增 `tests/test_agent_service_manifest_ports.py`、重签并部署官方 `agent-services.json`；不修改 Agent 二进制（仍 0.7.4 sha256 `2059c6834572...`）和外部 PA 控制器程序。
 - 问题：0.40.23 官方中心清单 `proxy_ports` 漏 5562（仅 PA 临时本地清单含 5562，且节点 `AUTO_UPDATE=0`）；若 PA 先恢复自动更新会用缺 5562 的官方清单覆盖本地，导致 `/agent/proxy/5562` 403。本次修复后官方清单 `version=0.40.24`、`ts=1797681647`、`sha256=a1176ccc45d87352d247584e8eaef5bb269f686cef19ed0cdfabb4e956572eab`，`proxy_ports` 含 `5555`/`5562`，13 个服务条目不变。

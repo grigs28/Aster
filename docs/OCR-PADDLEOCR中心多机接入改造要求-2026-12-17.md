@@ -908,4 +908,10 @@ Environment="IMAGEHUB_NODE_OBSERVE_SKIP_DOMAINS=PADDLEOCR"
    - 验收清单：中心 `/api/cluster/status` PA 心跳 70 四条 + 71 两条（vl/v6、`grp-be1ec...`/`grp-9f0e8...`、物理 `actual_gpus`、`available/loaded/active/queue/oldest_wait_s` 合规、5s 刷新）；`/paddleocr/health` 200；v6/VL 经 50 200；3 并发 v6 分发 70 GPU0/GPU1+71 GPU0，各 15s 停容器/显存≤1024/整组 release；vl/v6 同卡共享同一 `lease_id/epoch` 且整卡释放；adopt 前 not_admitted 400/429/503 与 retry 语义；模拟 MinerU 抢占 71 GPU0 时 PA 按 yield 停新/排空/15s 释放/恢复；>64MiB/GB 级 JSON base64 流式无截断；BFF skip 后中心 PA `models` 仅来自控制器；旧直连关闭与回滚清单。
    - 回滚：整域同窗口切回旧入口/旧模式，禁止新旧混版；恢复原 `agent.env`/清单备份、移除 skip 变量与临时 nginx 配置（如有）。
 
+### 16.4 配置切换落地（2026-12-19，维护窗口 `/tmp/aster-win-pa.37up8C`）
+
+- 中心 `OCR.mineru` 已由管理员 PATCH 调整（备份 `/opt/Aster/settings.json.bak-20261219-pa-switch-before`）：`srv-70` `gpus=[0,1], workers_map={"0":2,"1":2}, workers=2, cards=1, concurrency=2`；`srv-d314847b` `gpus=[0], workers_map={"0":2}, workers=2, cards=1, concurrency=1`；`mem_budget_mb=0` 不变。MinerU 控制器后续切模型级心跳/placement 时按此 `workers=2` 对齐；中心 OCR 当前仍由 BFF 观测心跳（`models=[]`）维持，MinerU 模型心跳接入前不会产生 OCR placement 候选。
+- 70/71 BFF 已确认以 `IMAGEHUB_NODE_OBSERVE_SKIP_DOMAINS=PADDLEOCR` 运行（systemd drop-in `/etc/systemd/system/imagehub.service.d/zz-paddleocr-obs.conf`，备份 `.bak-20261219-pa-switch`；旧空 URL 已移除），中心 PADDLEOCR 心跳 70 四条 + 71 两条仅来自 PA 控制器（verify 为空闲）。
+- **未启用 `OCR` skip**：MinerU 控制器尚未开启模型级 `models[]` 心跳，提前跳过会让 OCR 域级心跳消失并阻塞 deploy gate；待 MinerU 控制器按 §14 切换模型心跳的同一维护窗口再配置 `IMAGEHUB_NODE_OBSERVE_SKIP_DOMAINS=PADDLEOCR,OCR`（或 `OCR,PADDLEOCR`）并重启 BFF。
+
 — Aster 0.40.24（2026-12-19）
