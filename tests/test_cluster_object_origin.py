@@ -712,6 +712,120 @@ def test_center_content_proxies_origin_server_with_owner_check(monkeypatch):
                  headers={"Authorization": "Bearer k-u1"}).status_code == 502
 
 
+def test_center_content_streams_video_over_old_512mib_header(monkeypatch):
+    """0.40.23：对象内容回源不因 Content-Length 超过旧 512MiB 上限而 413。"""
+    _center_env(monkeypatch, tokens={"srv-b": "tok-b"},
+                servers=[{"id": "srv-b", "address": "10.0.0.2",
+                          "agent_port": 5578, "enabled": True,
+                          "domains": {"VID": {"enabled": True}}}])
+    obj = _register_object("srv-b", "VID", "video", "vid_big.mp4",
+                           _owner("k-u1"))
+    payload = b"VIDEO-DATA" * 1024
+
+    class _BigResp:
+        status = 200
+        headers = {"Content-Type": "video/mp4",
+                   "Content-Length": str(len(payload))}
+
+        def __init__(self):
+            self.buf = bytearray(payload)
+            self.closed = False
+
+        def read(self, n=-1):
+            assert isinstance(n, int) and 0 < n <= 2 * 1024 * 1024
+            if not self.buf:
+                return b""
+            out = bytes(self.buf[:n])
+            del self.buf[:n]
+            return out
+
+        def close(self):
+            self.closed = True
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    resp = _BigResp()
+
+    class _Opener:
+        def open(self, req, timeout=None):
+            return resp
+
+    monkeypatch.setattr(imagehub, "_AGENT_OPENER", _Opener())
+    c = TestClient(imagehub.app)
+    r = c.get(f"/api/objects/{obj['object_id']}/content",
+              headers={"Authorization": "Bearer k-u1"})
+    assert r.status_code == 200, r.text
+    assert r.content == payload
+    assert r.headers.get("content-type", "").startswith("video/mp4")
+    assert resp.closed is True
+
+
+def test_center_content_streams_over_512mib_without_truncation(monkeypatch):
+    """对象内容回源 >512MiB 全量流式，不因旧上限截断；短读报错。"""
+    import asyncio
+
+    _center_env(monkeypatch, tokens={"srv-b": "tok-b"},
+                servers=[{"id": "srv-b", "address": "10.0.0.2",
+                          "agent_port": 5578, "enabled": True,
+                          "domains": {"VID": {"enabled": True}}}])
+    obj = dict(_register_object("srv-b", "VID", "video", "vid_huge.mp4",
+                                _owner("k-u1")))
+    obj.update({"domain": "VID", "server_id": "srv-b"})
+    total_bytes = 513 * 1024 * 1024
+    chunk = b"V" * (1024 * 1024)
+
+    class _HugeResp:
+        status = 200
+        headers = {"Content-Type": "video/mp4",
+                   "Content-Length": str(total_bytes)}
+
+        def __init__(self):
+            self.left = total_bytes
+            self.read_calls = 0
+            self.closed = False
+
+        def read(self, n=-1):
+            assert isinstance(n, int) and 0 < n <= 2 * 1024 * 1024
+            self.read_calls += 1
+            if self.left <= 0:
+                return b""
+            take = min(int(n), self.left, len(chunk))
+            self.left -= take
+            return chunk[:take]
+
+        def close(self):
+            self.closed = True
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    resp_obj = _HugeResp()
+
+    class _Opener:
+        def open(self, req, timeout=None):
+            return resp_obj
+
+    monkeypatch.setattr(imagehub, "_AGENT_OPENER", _Opener())
+    response = imagehub._center_object_content(obj)
+    total = 0
+
+    async def consume():
+        nonlocal total
+        async for c in response.body_iterator:
+            total += len(c)
+
+    asyncio.run(consume())
+    assert total == total_bytes
+    assert resp_obj.closed is True
+
+
 def test_center_content_thumbnail_passes_width_and_local_server_serves_directly(
         monkeypatch):
     up = _center_env(monkeypatch, tokens={},

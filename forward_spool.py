@@ -1,28 +1,29 @@
-"""0.39.83 多服务器模型级放置：有界请求暂存与可重放请求体。
+"""0.39.83 多服务器模型级放置：有界内存/磁盘暂存与可重放请求体。
 
-本模块只处理“中心转发请求体”的内存/磁盘有界暂存、配额记账、安全目录、
+本模块只处理“中心转发请求体”的内存/磁盘暂存、配额记账、安全目录、
 可重放 ASGI receive 与文件型请求体；不处理放置选择、鉴权策略、签名头或
 响应策略（由 app.py 编排）。
 
-约束（设计 §7 / 方案 §8.4）：
+约束（0.40.23 大文件改造）：
 - 单请求默认内存阈值 1 MiB；超过后整体 rollover 到专用临时目录；
-- 单请求硬上限 64 MiB，按实际接收字节累计（Content-Length 仅作拒收预检）；
+- **不设固定单请求字节上限**（``max_request_bytes=0`` 表示不限；仅受磁盘配额
+  与空闲水位约束），支持数 GB 上传/下载；显式给出正数上限时仍按实际字节 413；
 - 全局内存预算 256 MiB（内存满转磁盘，不挤爆内存/磁盘任一方）；
-- 全局磁盘配额 8 GiB、单域 2 GiB，配额满/低于空闲水位返回 429；
+- 默认磁盘配额不设固定上限，由 ``min_free_bytes``（默认 10 GiB）保护磁盘；
+  显式设置正的全局/单域磁盘配额时仍按配额返回 429；
+- 请求体读取 ``timeout`` 是**分块空闲超时**（两块之间无数据），不是整个大文件
+  的总时长；持续传输的 GB 级请求不会被总时限截断；
 - 目录权限 0700、临时文件 0600；磁盘创建/写入/读取失败返回 503，绝不回退为
   无界内存；
 - 暂存句柄 close() 幂等，finally/超时/取消/异常路径释放字节记账并删除临时文件；
-- 未鉴权暂存（请求体 apikey 尚未校验，Task 5b）的磁盘字节另有独立上限：全局与
-  每域各为对应磁盘预算的 ``ANON_DISK_RATIO``（默认 50%），同一来源 IP 同时占用
-  的未鉴权磁盘字节之和不超过 ``anon_ip_disk_budget``（默认 256 MiB）；超出同样
-  返回 429。校验成功后 ``promote_to_authenticated()`` 把占用转入已鉴权计量；
+- 未鉴权暂存（请求体 apikey 尚未校验，Task 5b）的磁盘字节另有独立上限：默认
+  全局 4 GiB、每域 1 GiB（显式正磁盘预算时仍按 ``ANON_DISK_RATIO`` 50% 派生），
+  同一来源 IP 同时占用的未鉴权磁盘字节之和不超过 ``anon_ip_disk_budget``（默认
+  256 MiB）；超出同样返回 429。校验成功后 ``promote_to_authenticated()`` 把占用
+  转入已鉴权计量；
 - ``RequestSpool.make_receive()`` 每次调用都从偏移 0 重放，供本地 call_next、
   重试或流式发送使用；``install_replay_receive`` 用于替换已消费流的 Request；
 - 磁盘 I/O 走有界线程池，避免大量同步写阻塞中心事件循环。
-
-边界说明（Task 5，2026-12-17）：本模块只保证**中心**接收/等待阶段的请求体
-有界暂存与响应流式转发；当前外部 Agent 仍会完整缓冲请求体/响应，未改造前
-不得宣称转发全链路有界。Agent 流式化由外部改造解决，不修改其代码。
 """
 from __future__ import annotations
 
@@ -35,13 +36,16 @@ from concurrent.futures import ThreadPoolExecutor
 
 MIB = 1024 * 1024
 DEFAULT_MEMORY_THRESHOLD = 1 * MIB
-DEFAULT_MAX_BYTES = 64 * MIB
+# 0 = 不设固定单请求上限（仅受磁盘配额/空闲水位约束）；显式正数仍生效
+DEFAULT_MAX_BYTES = 0
 DEFAULT_MEMORY_BUDGET = 256 * MIB
-DEFAULT_DISK_BUDGET = 8 * 1024 * MIB
-DEFAULT_DOMAIN_DISK_BUDGET = 2 * 1024 * MIB
-# 未鉴权暂存可占用的全局/每域磁盘上限 = 对应磁盘预算 × 本比例（8GiB→4GiB、
-# 每域 2GiB→1GiB），避免匿名 body-key 请求挤占已登录/带 Key 的大请求
+# 0 = 不设固定全局/单域磁盘配额，由 min_free_bytes 与真实磁盘容量约束
+DEFAULT_DISK_BUDGET = 0
+DEFAULT_DOMAIN_DISK_BUDGET = 0
+# 未鉴权暂存磁盘上限：显式正磁盘预算时按比例派生；无固定磁盘预算时使用下值
 ANON_DISK_RATIO = 0.5
+DEFAULT_ANON_DISK_BUDGET = 4 * 1024 * MIB
+DEFAULT_ANON_DOMAIN_DISK_BUDGET = 1024 * MIB
 # 同一来源 IP 的未鉴权暂存请求同时占用的磁盘字节之和上限
 DEFAULT_ANON_IP_DISK_BUDGET = 256 * MIB
 DEFAULT_MIN_FREE_BYTES = 10 * 1024 * MIB
@@ -167,7 +171,8 @@ class SpoolBudget:
         self.min_free_bytes = max(0, int(min_free_bytes))
         self.memory_threshold = max(0, int(memory_threshold))
         self.max_request_bytes = max(0, int(max_request_bytes))
-        if self.memory_threshold > self.max_request_bytes:
+        if (self.max_request_bytes > 0
+                and self.memory_threshold > self.max_request_bytes):
             if threshold_defaulted:
                 self.memory_threshold = self.max_request_bytes
             else:
@@ -195,6 +200,8 @@ class SpoolBudget:
     def anon_disk_budget(self):
         if self._anon_disk_budget is not None:
             return self._anon_disk_budget
+        if self.disk_budget <= 0:
+            return int(DEFAULT_ANON_DISK_BUDGET)
         return int(self.disk_budget * ANON_DISK_RATIO)
 
     @anon_disk_budget.setter
@@ -206,6 +213,8 @@ class SpoolBudget:
     def anon_domain_disk_budget(self):
         if self._anon_domain_disk_budget is not None:
             return self._anon_domain_disk_budget
+        if self.domain_disk_budget <= 0:
+            return int(DEFAULT_ANON_DOMAIN_DISK_BUDGET)
         return int(self.domain_disk_budget * ANON_DISK_RATIO)
 
     @anon_domain_disk_budget.setter
@@ -264,12 +273,14 @@ class SpoolBudget:
         key = str(domain or "")
         with self.lock:
             cur_dom = self.domain_disk.get(key, 0)
-            if cur_dom + n > self.domain_disk_budget:
+            if (self.domain_disk_budget > 0
+                    and cur_dom + n > self.domain_disk_budget):
                 raise SpoolQuotaExceeded(
                     "spool domain disk quota exceeded",
                     reason="domain_disk_quota",
                     limit=self.domain_disk_budget, received=cur_dom + n)
-            if self.disk_used + n > self.disk_budget:
+            if (self.disk_budget > 0
+                    and self.disk_used + n > self.disk_budget):
                 raise SpoolQuotaExceeded(
                     "spool global disk quota exceeded", reason="disk_quota",
                     limit=self.disk_budget, received=self.disk_used + n)
@@ -288,28 +299,31 @@ class SpoolBudget:
                 self._anon_take_locked(key, n, source)
 
     def _check_anon_quota_locked(self, key, n, source):
-        """持锁检查未鉴权上限：每域 → 全局 → 每来源 IP。"""
+        """持锁检查未鉴权上限：每域 → 全局 → 每来源 IP；预算 0 表示不限。"""
         cur_anon_dom = self.anon_domain_disk.get(key, 0)
-        if cur_anon_dom + n > self.anon_domain_disk_budget:
+        dom_limit = self.anon_domain_disk_budget
+        if dom_limit > 0 and cur_anon_dom + n > dom_limit:
             raise SpoolQuotaExceeded(
                 "spool anonymous domain disk quota exceeded",
                 reason="anon_domain_disk_quota",
-                limit=self.anon_domain_disk_budget,
+                limit=dom_limit,
                 received=cur_anon_dom + n)
-        if self.anon_disk_used + n > self.anon_disk_budget:
+        glob_limit = self.anon_disk_budget
+        if glob_limit > 0 and self.anon_disk_used + n > glob_limit:
             raise SpoolQuotaExceeded(
                 "spool anonymous disk quota exceeded",
                 reason="anon_disk_quota",
-                limit=self.anon_disk_budget,
+                limit=glob_limit,
                 received=self.anon_disk_used + n)
         ip = str(source or "")
         if ip:
             cur_ip = self.anon_ip_disk.get(ip, 0)
-            if cur_ip + n > self.anon_ip_disk_budget:
+            ip_limit = self.anon_ip_disk_budget
+            if ip_limit > 0 and cur_ip + n > ip_limit:
                 raise SpoolQuotaExceeded(
                     "per-source anonymous spool bytes exceeded",
                     reason="anon_ip_disk_quota",
-                    limit=self.anon_ip_disk_budget, received=cur_ip + n)
+                    limit=ip_limit, received=cur_ip + n)
 
     def _anon_take_locked(self, key, n, source):
         self.anon_disk_used += n
@@ -361,14 +375,19 @@ class SpoolBudget:
             self._anon_release_locked(key, n, source)
 
     def anon_ip_would_exceed(self, source, n):
-        """读体前预检：来源 IP 已占用的未鉴权磁盘字节 + 声明长度是否超上限。"""
+        """读体前预检：来源 IP 已占用的未鉴权磁盘字节 + 声明长度是否超上限。
+
+        ``anon_ip_disk_budget <= 0`` 与写入路径一致表示该项不限，不预拒绝。
+        """
         ip = str(source or "")
         if not ip:
             return False
         n = int(n)
         with self.lock:
-            return (self.anon_ip_disk.get(ip, 0) + n
-                    > self.anon_ip_disk_budget)
+            limit = self.anon_ip_disk_budget
+            if limit <= 0:
+                return False
+            return self.anon_ip_disk.get(ip, 0) + n > limit
 
     def domain_used(self, domain):
         key = str(domain or "")
@@ -575,7 +594,7 @@ class RequestSpool:
     def _check_size_locked(self, incoming):
         new_size = self._size + incoming
         self._received = new_size
-        if new_size > self.max_bytes:
+        if self.max_bytes > 0 and new_size > self.max_bytes:
             raise SpoolTooLarge(
                 "request body exceeds limit",
                 limit=self.max_bytes, received=new_size)
@@ -603,7 +622,7 @@ class RequestSpool:
                 raise SpoolStorageError("spool closed", reason="spool_closed")
             # 所有分支先按实际字节数检查硬上限（含内存快路径）
             new_size = self._size + len(chunk)
-            if new_size > self.max_bytes:
+            if self.max_bytes > 0 and new_size > self.max_bytes:
                 self._received = new_size
                 raise SpoolTooLarge(
                     "request body exceeds limit",
@@ -709,7 +728,7 @@ class RequestSpool:
             if self._closed:
                 raise SpoolStorageError("spool closed", reason="spool_closed")
             new_size = self._size + len(chunk)
-            if new_size > self.max_bytes:
+            if self.max_bytes > 0 and new_size > self.max_bytes:
                 self._received = new_size
                 raise SpoolTooLarge(
                     "request body exceeds limit",
@@ -1090,7 +1109,7 @@ async def spool_stream(chunks, *, budget, domain="", max_bytes=None,
             declared = int(content_length)
         except (TypeError, ValueError):
             declared = None
-        if declared is not None and declared > limit:
+        if limit > 0 and declared is not None and declared > limit:
             raise SpoolTooLarge("declared Content-Length exceeds limit",
                                 limit=limit, received=declared)
     threshold = (budget.memory_threshold if memory_threshold is None
@@ -1103,7 +1122,22 @@ async def spool_stream(chunks, *, budget, domain="", max_bytes=None,
 
     async def _consume():
         try:
-            async for chunk in _iter_async(chunks):
+            it = _iter_async(chunks).__aiter__()
+            while True:
+                if timeout is not None:
+                    try:
+                        chunk = await asyncio.wait_for(
+                            it.__anext__(), timeout=timeout)
+                    except StopAsyncIteration:
+                        break
+                    except asyncio.TimeoutError:
+                        raise SpoolTimeout(
+                            "request body idle timeout") from None
+                else:
+                    try:
+                        chunk = await it.__anext__()
+                    except StopAsyncIteration:
+                        break
                 await spool.write(chunk)
             return spool
         except BaseException:
@@ -1111,12 +1145,6 @@ async def spool_stream(chunks, *, budget, domain="", max_bytes=None,
             raise
 
     try:
-        if timeout is not None:
-            try:
-                return await asyncio.wait_for(_consume(), timeout=timeout)
-            except asyncio.TimeoutError:
-                spool.close()
-                raise SpoolTimeout("request body read timeout") from None
         return await _consume()
     except BaseException:
         spool.close()

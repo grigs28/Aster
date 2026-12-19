@@ -680,3 +680,43 @@ def test_cluster_serve_lease_lost_and_exception_pair_counters(monkeypatch):
         h._serve_cluster(None)
     assert gw._waiting == 0 and gw._serving == 0
     assert gw._serving_since == 0.0
+
+
+def test_node_observation_skip_domains_env(monkeypatch):
+    """0.40.23：外部控制器接管 OCR/PA 模型级心跳时，BFF 可配置跳过对应域观测。"""
+    monkeypatch.setenv("IMAGEHUB_NODE_OBSERVE_SKIP_DOMAINS", "OCR,PADDLEOCR,bogus")
+    assert imagehub._node_obs_skip_domains() == {"OCR", "PADDLEOCR"}
+    calls = []
+
+    def _health(base, timeout):
+        calls.append(base)
+        return PADDLE_HEALTH
+
+    monkeypatch.setattr(imagehub, "_node_obs_enabled_img_vid_domains",
+                        lambda: set())
+    monkeypatch.setattr(imagehub, "_asr_queue_snapshot", lambda timeout: None)
+    monkeypatch.setattr(imagehub, "_node_obs_tts_payload",
+                        lambda **kw: None)
+    monkeypatch.setattr(imagehub, "_gateway_health_snapshot", _health)
+    out = imagehub._node_domain_observation(
+        deadline=100.0, clock=lambda: 0.0)
+    assert out == []
+    assert calls == []
+
+    # 只跳过 OCR 时 PADDLEOCR 仍正常上报，OCR /health 不被请求
+    monkeypatch.setenv("IMAGEHUB_NODE_OBSERVE_SKIP_DOMAINS", "OCR")
+    calls.clear()
+    out = imagehub._node_domain_observation(
+        deadline=100.0, clock=lambda: 0.0)
+    assert [p["domain"] for p in out] == ["PADDLEOCR"]
+    assert calls == [imagehub.PADDLEOCR_GATEWAY_URL]
+
+    # 只跳过 PADDLEOCR 时 OCR 仍上报
+    monkeypatch.setenv("IMAGEHUB_NODE_OBSERVE_SKIP_DOMAINS", "PADDLEOCR")
+    calls.clear()
+    monkeypatch.setattr(imagehub, "_gateway_health_snapshot",
+                        lambda base, timeout: calls.append(base) or OCR_HEALTH)
+    out = imagehub._node_domain_observation(
+        deadline=100.0, clock=lambda: 0.0)
+    assert [p["domain"] for p in out] == ["OCR"]
+    assert calls == [imagehub.OCR_GATEWAY_URL]

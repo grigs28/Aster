@@ -1,7 +1,7 @@
 """0.39.83 Task 5：有界请求暂存、可重放请求体与流式转发测试。
 
 覆盖：
-- 1 MiB 内存阈值、64 MiB 请求硬上限（实际字节计数，Content-Length 仅预检）；
+- 1 MiB 内存阈值、默认不设固定请求大小上限（显式正上限按实际字节 413）；
 - 全局/域磁盘配额 429、磁盘故障 503 且不回退无界内存；
 - 暂存目录 0700 / 文件 0600、清理、multipart/中文路径逐字节一致；
 - 超时、取消、异常 finally 清理；可重放 ASGI receive 与文件型请求体；
@@ -566,10 +566,66 @@ class SpoolUnitTests(unittest.TestCase):
     def test_constants_defaults(self):
         fs = self.fs
         self.assertEqual(fs.DEFAULT_MEMORY_THRESHOLD, 1 * fs.MIB)
-        self.assertEqual(fs.DEFAULT_MAX_BYTES, 64 * fs.MIB)
+        # 0.40.23：GB 级传输不设固定单请求/磁盘配额上限，由 min_free 约束
+        self.assertEqual(fs.DEFAULT_MAX_BYTES, 0)
         self.assertEqual(fs.DEFAULT_MEMORY_BUDGET, 256 * fs.MIB)
-        self.assertEqual(fs.DEFAULT_DISK_BUDGET, 8 * 1024 * fs.MIB)
-        self.assertEqual(fs.DEFAULT_DOMAIN_DISK_BUDGET, 2 * 1024 * fs.MIB)
+        self.assertEqual(fs.DEFAULT_DISK_BUDGET, 0)
+        self.assertEqual(fs.DEFAULT_DOMAIN_DISK_BUDGET, 0)
+        self.assertEqual(fs.DEFAULT_ANON_DISK_BUDGET, 4 * 1024 * fs.MIB)
+        self.assertEqual(fs.DEFAULT_ANON_DOMAIN_DISK_BUDGET, 1024 * fs.MIB)
+        budget = fs.SpoolBudget(spool_dir=self.dir, min_free_bytes=0)
+        self.assertEqual(budget.max_request_bytes, 0)
+        self.assertEqual(budget.anon_disk_budget, 4 * 1024 * fs.MIB)
+        self.assertEqual(budget.anon_domain_disk_budget, 1024 * fs.MIB)
+
+    def test_default_unlimited_accepts_over_64mib_and_disk_budget_zero(self):
+        fs = self.fs
+        budget = self._budget(
+            memory_threshold=fs.MIB, max_request_bytes=0,
+            disk_budget=0, domain_disk_budget=0,
+            memory_budget=4 * fs.MIB, min_free_bytes=0)
+        chunk = b"z" * fs.MIB
+
+        async def gen():
+            for _ in range(65):
+                yield chunk
+
+        async def run():
+            sp = await fs.spool_stream(gen(), budget=budget, domain="OCR",
+                                       content_length=str(65 * fs.MIB))
+            try:
+                self.assertTrue(sp.on_disk)
+                self.assertEqual(sp.size, 65 * fs.MIB)
+            finally:
+                sp.close()
+            self.assertEqual(budget.disk_used, 0)
+            self.assertEqual(os.listdir(self.dir), [])
+
+        asyncio.run(run())
+
+    def test_body_timeout_is_per_chunk_idle_not_total_duration(self):
+        fs = self.fs
+        budget = self._budget(memory_threshold=fs.MIB,
+                              max_request_bytes=0, disk_budget=0,
+                              domain_disk_budget=0, min_free_bytes=0)
+
+        async def slow_chunks():
+            for i in range(6):
+                await asyncio.sleep(0.01)
+                yield bytes([65 + i]) * 1024
+
+        async def run():
+            sp = await fs.spool_stream(slow_chunks(), budget=budget,
+                                       domain="IMG", timeout=0.03)
+            try:
+                self.assertEqual(sp.size, 6 * 1024)
+                self.assertEqual(sp.read_all(), b"".join(
+                    bytes([65 + i]) * 1024 for i in range(6)))
+            finally:
+                sp.close()
+            self.assertEqual(os.listdir(self.dir), [])
+
+        asyncio.run(run())
 
     def test_memory_threshold_1mib_and_disk_rollover(self):
         fs = self.fs
@@ -617,7 +673,7 @@ class SpoolUnitTests(unittest.TestCase):
     def test_max_request_64mib_plus_one_is_413_actual_bytes(self):
         fs = self.fs
         budget = self._budget(memory_threshold=fs.DEFAULT_MEMORY_THRESHOLD,
-                              max_request_bytes=fs.DEFAULT_MAX_BYTES,
+                              max_request_bytes=64 * fs.MIB,
                               disk_budget=128 * fs.MIB,
                               domain_disk_budget=128 * fs.MIB)
         chunk = b"x" * fs.MIB
@@ -1452,6 +1508,8 @@ class CenterForwardSpoolTests(_SeedKeyMixin, unittest.TestCase):
 
     def test_body_key_large_json_over_64mib_returns_413(self):
         fs = _fs()
+        # 显式设置正上限时仍按实际上限 413；默认 0 为不设固定单请求上限
+        self.budget.max_request_bytes = 64 * fs.MIB
         self.budget.disk_budget = 128 * fs.MIB
         self.budget.domain_disk_budget = 128 * fs.MIB
         before = imagehub._forward_active_count()
@@ -1558,7 +1616,7 @@ class CenterForwardSpoolTests(_SeedKeyMixin, unittest.TestCase):
 
     def test_oversize_body_returns_413_and_cleans_quota(self):
         fs = _fs()
-        self.budget.max_request_bytes = fs.DEFAULT_MAX_BYTES
+        self.budget.max_request_bytes = 64 * fs.MIB
         self.budget.disk_budget = 128 * fs.MIB
         self.budget.domain_disk_budget = 128 * fs.MIB
         chunk = b"x" * fs.MIB
@@ -1580,6 +1638,36 @@ class CenterForwardSpoolTests(_SeedKeyMixin, unittest.TestCase):
         self.assertEqual(self.budget.disk_used, 0)
         self.assertEqual(os.listdir(self.dir), [])
         self.assertLessEqual(state["calls"], 66)
+
+    def test_anon_ip_zero_app_precheck_not_rejected(self):
+        fs = _fs()
+        self.budget.anon_disk_budget = 0
+        self.budget.anon_domain_disk_budget = 0
+        self.budget.anon_ip_disk_budget = 0
+        self.budget.max_request_bytes = 0
+        body = self._anon_json(2, self.KEY)
+        opener = _Opener(_StreamResp([b'{"ok":true}']))
+        before = imagehub._forward_active_count()
+        with mock.patch.object(imagehub, "_AGENT_OPENER", opener):
+            async def go():
+                req, _ = _make_request(
+                    "/v1/images/generations", method="POST",
+                    chunks=self._chunks(body),
+                    headers={"Content-Type": "application/json",
+                             "Content-Length": str(len(body))})
+                r = await imagehub._center_forward(
+                    req, lambda r: (_ for _ in ()).throw(
+                        AssertionError("call_next should not run")))
+                out = await _collect_response(r)
+                return r, out
+            r, out = asyncio.run(go())
+        self.assertEqual(r.status_code, 200, out[:200])
+        self.assertEqual(out, b'{"ok":true}')
+        self.assertTrue(asyncio.run(_wait_until(
+            lambda: imagehub._forward_active_count() == before)))
+        self.assertEqual(len(opener.requests), 1)
+        self.assertEqual(self.budget.disk_used, 0)
+        self.assertEqual(os.listdir(self.dir), [])
 
     def test_disk_quota_429_global_and_domain(self):
         fs = _fs()
@@ -4490,3 +4578,41 @@ class CenterForwardSpoolTests(_SeedKeyMixin, unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SpoolAnonZeroUnlimitedTests(unittest.TestCase):
+    def test_anon_ip_would_exceed_zero_is_unlimited(self):
+        fs = _fs()
+        budget = fs.SpoolBudget(
+            memory_budget=0, disk_budget=0, domain_disk_budget=0,
+            min_free_bytes=0, spool_dir=tempfile.gettempdir())
+        budget.anon_ip_disk_budget = 0
+        self.assertFalse(budget.anon_ip_would_exceed(
+            "127.0.0.1", 10 * fs.MIB))
+
+    def test_anon_zero_means_unlimited(self):
+        fs = _fs()
+        d = tempfile.mkdtemp(prefix="imagehub-spool-anon-zero-")
+        budget = fs.SpoolBudget(
+            memory_budget=0, memory_threshold=0, disk_budget=0,
+            domain_disk_budget=0, min_free_bytes=0, spool_dir=d)
+        budget.anon_disk_budget = 0
+        budget.anon_domain_disk_budget = 0
+        budget.anon_ip_disk_budget = 0
+
+        async def gen():
+            yield b"a" * 70000
+            yield b"b" * 70000
+
+        async def run():
+            sp = await fs.spool_stream(
+                gen(), budget=budget, domain="OCR", anon=True,
+                source="127.0.0.1")
+            try:
+                self.assertEqual(sp.size, 140000)
+            finally:
+                sp.close()
+            self.assertEqual(budget.anon_disk_used, 0)
+            self.assertEqual(os.listdir(d), [])
+
+        asyncio.run(run())

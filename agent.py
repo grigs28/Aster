@@ -22,9 +22,11 @@ import http.client
 import json
 import os
 import re
+import select
 import socket
 import ssl
 import stat
+import struct
 import sys
 import tempfile
 import threading
@@ -35,7 +37,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlsplit
 
-AGENT_VERSION = "0.7.3"
+AGENT_VERSION = "0.7.4"
 SCHEMA_VERSION = 2
 TOKEN = os.environ.get("IMAGEHUB_AGENT_TOKEN", "").strip()
 NODE_TOKEN = os.environ.get("IMAGEHUB_NODE_TOKEN", "").strip()
@@ -79,9 +81,15 @@ _PATH_PREFIXES = tuple(p for p in os.environ.get(
     "/opt/kandinsky6-lite,/opt/sd.cpp,/opt/vLLM/imagehub/output,/var/log"
 ).split(",") if p)
 _EXEC_SEM = threading.Semaphore(3)
-MAX_PROXY_BODY = 64 * 1024 * 1024
-MAX_PROXY_RESPONSE = 512 * 1024 * 1024
+# 代理大文件（VID/OCR/PA 等 GB 级上传/下载）：不设固定大小上限，分块流式转发。
+# PROXY_TIMEOUT 仍用于模型下载等内部短连接；代理流式转发使用独立可配置超时。
 PROXY_TIMEOUT = 900
+try:
+    PROXY_STREAM_TIMEOUT = max(1, min(7 * 86400, int(os.environ.get(
+        "IMAGEHUB_AGENT_PROXY_TIMEOUT", "86400"))))
+except (TypeError, ValueError):
+    PROXY_STREAM_TIMEOUT = 86400
+PROXY_READ_CHUNK = 64 * 1024
 ENV_ALLOW = ("CUDA_VISIBLE_DEVICES", "TELA_GPU", "RAYLIGHT_GPUS",
              "ZIMAGE_BALANCED", "QIMAGE_SPLIT", "MOSS_SPLIT", "EDIT_MODE")
 
@@ -535,7 +543,163 @@ def _path_exists(paths):
 _PROXY_STRIP_HEADERS = {
     "host", "x-agent-token", "x-node-token", "x-tts-gateway-dispatched",
     "content-length", "connection", "accept-encoding", "transfer-encoding",
+    "expect", "keep-alive", "proxy-authenticate", "proxy-authorization",
+    "proxy-connection", "te", "trailer", "upgrade",
 }
+_PROXY_RESPONSE_STRIP_HEADERS = {
+    "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+    "proxy-connection", "te", "trailer", "transfer-encoding", "upgrade",
+    "content-length", "server", "date",
+}
+
+
+def _proxy_body_framing(headers):
+    """解析客户端请求体分帧：返回 ('chunked'|'length'|'none', length)。"""
+    try:
+        te_vals = list(headers.get_all("Transfer-Encoding") or [])
+    except Exception:
+        te_vals = [headers.get("Transfer-Encoding")] if headers.get("Transfer-Encoding") else []
+    try:
+        cl_vals = list(headers.get_all("Content-Length") or [])
+    except Exception:
+        cl_vals = [headers.get("Content-Length")] if headers.get("Content-Length") is not None else []
+    te = ",".join(str(v) for v in te_vals if v is not None).strip()
+    if te and cl_vals:
+        raise ValueError("同时包含 Content-Length 与 Transfer-Encoding")
+    if te:
+        tokens = [t.strip().lower() for t in te.split(",") if t.strip()]
+        if tokens and tokens[-1] == "chunked":
+            return "chunked", None
+        raise ValueError("不支持的 Transfer-Encoding")
+    if len(cl_vals) > 1:
+        raise ValueError("重复 Content-Length")
+    raw_cl = cl_vals[0] if cl_vals else None
+    if raw_cl is None or str(raw_cl).strip() == "":
+        return "none", 0
+    cl = int(str(raw_cl).strip())
+    if cl < 0:
+        raise ValueError("Content-Length 非法")
+    return ("length", cl) if cl > 0 else ("none", 0)
+
+
+class _ProxyRequestBody:
+    """客户端请求体流式读取器；记录剩余状态，支持早响应后安全 drain。"""
+
+    def __init__(self, rfile, framing, length=0, chunk_size=PROXY_READ_CHUNK):
+        self.rfile = rfile
+        self.framing = framing
+        self.chunk_size = max(1, int(chunk_size))
+        self.remaining = int(length or 0)
+        self.chunk_remaining = 0
+        self.done = framing == "none"
+
+    def read_chunk(self):
+        if self.done:
+            return None
+        if self.framing == "length":
+            if self.remaining <= 0:
+                self.done = True
+                return None
+            chunk = self.rfile.read(min(self.chunk_size, self.remaining))
+            if not chunk:
+                raise ValueError("请求体不完整")
+            self.remaining -= len(chunk)
+            if self.remaining == 0:
+                self.done = True
+            return chunk
+        if self.framing != "chunked":
+            self.done = True
+            return None
+        while True:
+            if self.chunk_remaining <= 0:
+                line = self.rfile.readline(65537)
+                if not line:
+                    raise ValueError("chunked 请求体不完整")
+                line = line.strip()
+                if not line:
+                    raise ValueError("chunked 长度行非法")
+                try:
+                    size = int(line.split(b";", 1)[0].strip(), 16)
+                except (TypeError, ValueError):
+                    raise ValueError("chunked 长度非法")
+                if size < 0:
+                    raise ValueError("chunked 长度非法")
+                if size == 0:
+                    while True:
+                        trailer = self.rfile.readline(65537)
+                        if not trailer or trailer in (b"\r\n", b"\n"):
+                            break
+                    self.done = True
+                    return None
+                self.chunk_remaining = size
+            chunk = self.rfile.read(
+                min(self.chunk_size, self.chunk_remaining))
+            if not chunk:
+                raise ValueError("chunked 请求体不完整")
+            self.chunk_remaining -= len(chunk)
+            if self.chunk_remaining == 0:
+                crlf = self.rfile.read(2)
+                if crlf != b"\r\n":
+                    raise ValueError("chunked 分隔符非法")
+            return chunk
+
+    def drain(self, timeout_s=None):
+        """丢弃尚未读取的客户端请求体，避免早响应时简单客户端 BrokenPipe。"""
+        deadline = (time.monotonic() + float(timeout_s)
+                    if timeout_s is not None else None)
+        try:
+            while not self.done:
+                if deadline is not None and time.monotonic() >= deadline:
+                    break
+                if self.read_chunk() is None:
+                    break
+        except Exception:
+            pass
+
+
+def _iter_length_request_body(rfile, length, chunk_size=PROXY_READ_CHUNK):
+    """按声明 Content-Length 从客户端流式分块读取，绝不整体读入内存。"""
+    reader = _ProxyRequestBody(rfile, "length", int(length), chunk_size)
+    while True:
+        chunk = reader.read_chunk()
+        if chunk is None:
+            return
+        yield chunk
+
+
+def _iter_chunked_request_body(rfile, chunk_size=PROXY_READ_CHUNK):
+    """解析并流式读取客户端 chunked 请求体（逐块读取、有界内存）。"""
+    reader = _ProxyRequestBody(rfile, "chunked", 0, chunk_size)
+    while True:
+        chunk = reader.read_chunk()
+        if chunk is None:
+            return
+        yield chunk
+
+
+def _sock_readable(sock, timeout=0.0):
+    if sock is None:
+        return False
+    try:
+        r, _, _ = select.select([sock], [], [], timeout)
+        return bool(r)
+    except Exception:
+        return False
+
+
+def _proxy_stream_response_body(resp, write_chunk,
+                                chunk_size=PROXY_READ_CHUNK):
+    """流式转发上游响应体到回调；无固定大小上限、超限不截断。"""
+    total = 0
+    reader = getattr(resp, "read1", None)
+    while True:
+        chunk = (reader(int(chunk_size)) if callable(reader)
+                 else resp.read(int(chunk_size)))
+        if not chunk:
+            break
+        write_chunk(chunk)
+        total += len(chunk)
+    return total
 
 
 def _proxy_ports():
@@ -1529,14 +1693,32 @@ def _exec(op, req):
 
 
 class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
     server_version = "ImageHubAgent/" + AGENT_VERSION
     timeout = 120
 
     def _json(self, code, body):
         data = json.dumps(body, ensure_ascii=False).encode()
+        close = False
+        if self.command not in ("GET", "HEAD"):
+            close = True
+        else:
+            try:
+                cl = self.headers.get("Content-Length")
+                if (cl is not None and str(cl).strip() not in ("", "0")
+                        and int(str(cl).strip()) > 0):
+                    close = True
+                if self.headers.get("Transfer-Encoding"):
+                    close = True
+            except Exception:
+                close = True
+        if close:
+            self.close_connection = True
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
+        if close:
+            self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(data)
 
@@ -1550,16 +1732,16 @@ class Handler(BaseHTTPRequestHandler):
         if port not in _proxy_ports():
             self._json(403, {"ok": False, "error": f"端口 {port} 不在代理白名单"})
             return
-        body = None
         try:
-            n = int(self.headers.get("Content-Length") or 0)
-        except ValueError:
-            n = 0
-        if n > MAX_PROXY_BODY:
-            self._json(413, {"ok": False, "error": "请求体过大"})
+            self.connection.settimeout(PROXY_STREAM_TIMEOUT)
+        except Exception:
+            pass
+        try:
+            framing, length = _proxy_body_framing(self.headers)
+        except Exception as e:
+            self._json(400, {"ok": False,
+                             "error": f"请求体分帧非法: {str(e)[:120]}"})
             return
-        if n > 0:
-            body = self.rfile.read(n)
         headers = {}
         for k, v in self.headers.items():
             if k.lower() in _PROXY_STRIP_HEADERS:
@@ -1568,69 +1750,183 @@ class Handler(BaseHTTPRequestHandler):
         if NODE_TOKEN and port in _proxy_node_ports():
             headers["X-Node-Token"] = NODE_TOKEN
         scheme = "https" if port in _proxy_tls_ports() else "http"
-        url = f"{scheme}://127.0.0.1:{port}{path}"
+        ctx = None
         if scheme == "https":
-            opener = _tls_opener()
-            if opener is None:
+            ctx = _tls_context()
+            if ctx is None:
                 self._json(502, {"ok": False,
                                  "error": "无法验证上游 TLS 证书（缺少 CA）"})
                 return
-        else:
-            opener = _NO_REDIRECT_OPENER
-        req = urllib.request.Request(url, data=body, headers=headers,
-                                     method=self.command)
+        reader = _ProxyRequestBody(self.rfile, framing, length)
+        conn = None
+        resp = None
+        response_started = False
+        early_response = False
+        close_delimited = False
         try:
-            with opener.open(req, timeout=PROXY_TIMEOUT) as r:
-                if r.status in (301, 302, 303, 307, 308):
-                    self._json(502, {"ok": False,
-                                     "error": "上游重定向被拒绝"})
-                    return
-                length = r.headers.get("Content-Length")
-                chunked = length is None
-                self.send_response(r.status)
-                for k, v in r.headers.items():
-                    if k.lower() in ("transfer-encoding", "connection",
-                                     "content-length"):
-                        continue
-                    self.send_header(k, v)
-                if chunked:
-                    self.send_header("Transfer-Encoding", "chunked")
-                else:
-                    self.send_header("Content-Length", length)
-                self.end_headers()
-                if self.command == "HEAD":
-                    return
-                sent = 0
+            if scheme == "https":
+                conn = http.client.HTTPSConnection(
+                    "127.0.0.1", int(port),
+                    timeout=PROXY_STREAM_TIMEOUT, context=ctx)
+            else:
+                conn = http.client.HTTPConnection(
+                    "127.0.0.1", int(port),
+                    timeout=PROXY_STREAM_TIMEOUT)
+            conn.putrequest(self.command, path, skip_host=True,
+                            skip_accept_encoding=True)
+            conn.putheader("Host", f"127.0.0.1:{int(port)}")
+            for k, v in headers.items():
+                conn.putheader(k, v)
+            if framing == "chunked":
+                conn.putheader("Transfer-Encoding", "chunked")
+            elif framing == "length":
+                conn.putheader("Content-Length", str(length))
+            elif self.command in ("POST", "PUT", "PATCH"):
+                conn.putheader("Content-Length", "0")
+            conn.endheaders()
+            # 请求体流式转发；同时监测上游是否提前返回错误/拒绝响应
+            if framing in ("chunked", "length"):
                 while True:
-                    chunk = r.read(65536)
-                    if not chunk:
+                    if _sock_readable(conn.sock):
+                        early_response = True
                         break
-                    sent += len(chunk)
-                    if sent > MAX_PROXY_RESPONSE:
+                    try:
+                        chunk = reader.read_chunk()
+                    except ValueError as e:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+                        raise ValueError(str(e))
+                    if chunk is None:
                         break
-                    if chunked:
-                        self.wfile.write((format(len(chunk), "X")
-                                          + chr(13) + chr(10)).encode()
-                                         + chunk + bytes([13, 10]))
+                    if framing == "chunked":
+                        payload = (
+                            (format(len(chunk), "X") + "\r\n").encode("ascii")
+                            + chunk + b"\r\n")
                     else:
-                        self.wfile.write(chunk)
-                if chunked:
-                    self.wfile.write(bytes([48, 13, 10, 13, 10]))
-        except urllib.error.HTTPError as e:
-            if e.code in (301, 302, 303, 307, 308):
+                        payload = chunk
+                    try:
+                        conn.send(payload)
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        # 上游可能已给出 401/413/429/503 等早响应：继续读响应
+                        early_response = True
+                        break
+                if not early_response and framing == "chunked":
+                    try:
+                        conn.send(b"0\r\n\r\n")
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        early_response = True
+            resp = conn.getresponse()
+            status = int(resp.status)
+            if status in (301, 302, 303, 307, 308):
                 self._json(502, {"ok": False, "error": "上游重定向被拒绝"})
                 return
-            data = e.read()
-            self.send_response(e.code)
-            ctype = e.headers.get("Content-Type") if e.headers else ""
-            if ctype:
-                self.send_header("Content-Type", ctype)
-            self.send_header("Content-Length", str(len(data)))
+            up_headers = list(resp.getheaders() or ())
+            up_cl = None
+            up_te_chunked = False
+            for k, v in up_headers:
+                lk = str(k).lower()
+                if lk == "transfer-encoding" and "chunked" in str(v).lower():
+                    up_te_chunked = True
+                if lk == "content-length":
+                    try:
+                        up_cl = int(str(v).strip())
+                    except (TypeError, ValueError):
+                        up_cl = None
+            if up_te_chunked:
+                up_cl = None
+            no_body_status = (
+                100 <= status < 200 or status in (204, 304))
+            is_head = self.command == "HEAD"
+            body_allowed = not is_head and not no_body_status
+            http11 = str(self.request_version or "").upper() == "HTTP/1.1"
+            send_length = (not no_body_status and up_cl is not None
+                           and up_cl >= 0)
+            send_chunked = (body_allowed and not send_length and http11)
+            close_delimited = (body_allowed and not send_length
+                               and not send_chunked)
+            response_started = True
+            if early_response:
+                self.close_connection = True
+            self.send_response(status, getattr(resp, "reason", None) or "")
+            for k, v in up_headers:
+                if str(k).lower() in _PROXY_RESPONSE_STRIP_HEADERS:
+                    continue
+                self.send_header(k, v)
+            if send_length:
+                self.send_header("Content-Length", str(up_cl))
+            if send_chunked:
+                self.send_header("Transfer-Encoding", "chunked")
+            if close_delimited or early_response:
+                self.send_header("Connection", "close")
+                self.close_connection = True
             self.end_headers()
-            self.wfile.write(data)
+            if not body_allowed:
+                return
+
+            def _write_chunk(chunk):
+                if send_chunked:
+                    self.wfile.write(
+                        (format(len(chunk), "X") + "\r\n").encode("ascii")
+                        + chunk + b"\r\n")
+                else:
+                    self.wfile.write(chunk)
+
+            sent_body = 0
+            try:
+                sent_body = _proxy_stream_response_body(
+                    resp, _write_chunk)
+            except Exception:
+                sent_body = -1
+            if (sent_body < 0
+                    or (send_length and sent_body != up_cl)):
+                # 响应头已发送后读上游/写客户端失败或 Content-Length 短读：
+                # 直接断开，绝不补正常结束块；强制 RST 避免客户端当正常 EOF
+                self.close_connection = True
+                try:
+                    self.connection.setsockopt(
+                        socket.SOL_SOCKET, socket.SO_LINGER,
+                        struct.pack("ii", 1, 0))
+                except Exception:
+                    pass
+                return
+            if send_chunked:
+                self.wfile.write(b"0\r\n\r\n")
         except Exception as e:
-            self._json(502, {"ok": False,
-                             "error": f"代理 {port} 失败: {str(e)[:200]}"})
+            if not response_started:
+                try:
+                    self._json(502, {
+                        "ok": False,
+                        "error": f"代理 {port} 失败: {str(e)[:200]}"})
+                except Exception:
+                    pass
+            self.close_connection = True
+        finally:
+            try:
+                if resp is not None:
+                    resp.close()
+            except Exception:
+                pass
+            try:
+                if conn is not None:
+                    conn.close()
+            except Exception:
+                pass
+            # 上游早响应（客户端可能仍在发送请求体）：短暂 drain，避免旧客户端
+            # BrokenPipe；新中心流式 opener 会停止发送并关闭。设较短上限防止挂死
+            if early_response and response_started and not reader.done:
+                try:
+                    self.connection.settimeout(min(30.0, float(
+                        PROXY_STREAM_TIMEOUT)))
+                except Exception:
+                    pass
+                reader.drain(timeout_s=30.0)
+            if not self.close_connection:
+                try:
+                    self.connection.settimeout(self.timeout)
+                except Exception:
+                    pass
 
     def _proxy_route(self):
         base, sep, query = self.path.partition("?")

@@ -1460,7 +1460,7 @@ class OcrLocatorSecurityTests(_CenterBase):
         async def timeout_run():
             with mock.patch.object(imagehub, "_forward_scan_body_fields_sync",
                                    side_effect=very_slow), \
-                    mock.patch.object(imagehub, "_FORWARD_APIKEY_EXTRACT_TIMEOUT_S",
+                    mock.patch.object(imagehub, "_FORWARD_BODY_SCAN_TIMEOUT_S",
                                       0.05):
                 res = await imagehub._forward_body_fields_async(
                     req, _Spool(), {})

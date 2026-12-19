@@ -45,6 +45,7 @@ except Exception:            # psycopg2 未安装时保持本地 SQLite
 import random
 import secrets
 import re
+import select
 import shlex
 import shutil
 import signal
@@ -80,7 +81,7 @@ except ImportError:
     # 中心 50 不部署节点 TTS 包；节点缺失该能力时停止路径必须失败关闭。
     safe_kill = None
 
-APP_VERSION = "0.40.22"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.40.23"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-19"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -275,6 +276,23 @@ OCR_GATEWAY_URL = os.environ.get(
     "IMAGEHUB_OCR_GATEWAY_URL", "http://127.0.0.1:5555").rstrip("/")
 PADDLEOCR_GATEWAY_URL = os.environ.get(
     "IMAGEHUB_PADDLEOCR_GATEWAY_URL", "http://127.0.0.1:5562").rstrip("/")
+_NODE_OBS_DOMAINS = ("IMG", "VID", "TTS", "ASR", "OCR", "PADDLEOCR")
+
+
+def _node_obs_skip_domains():
+    """节点 BFF 心跳观测需跳过的域（外部控制器接管模型级心跳时配置）。
+
+    ``IMAGEHUB_NODE_OBSERVE_SKIP_DOMAINS`` 为逗号分隔域列表（如 OCR,PADDLEOCR）；
+    未知名忽略。跳过后 BFF 不再读取该域网关 /health、也不再发送该域域级心跳，
+    避免覆盖外部控制器通过 POST /api/cluster/lease/heartbeat 上报的 models。
+    """
+    raw = os.environ.get("IMAGEHUB_NODE_OBSERVE_SKIP_DOMAINS", "")
+    out = set()
+    for part in str(raw or "").split(","):
+        name = part.strip().upper()
+        if name in _NODE_OBS_DOMAINS:
+            out.add(name)
+    return out
 TTS_WORKER_PORTS = [int(x) for x in os.environ.get(
     "IMAGEHUB_TTS_PORTS", f"{TTS_PORT},{TTS_PORT + 1}").split(",") if x.strip()]
 if not TTS_WORKER_PORTS:
@@ -1196,7 +1214,172 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-_AGENT_OPENER = urllib.request.build_opener(_NoRedirect)
+_DEFAULT_AGENT_OPENER = urllib.request.build_opener(_NoRedirect)
+_AGENT_OPENER = _DEFAULT_AGENT_OPENER
+_DEFAULT_AGENT_OPEN_FUNC = urllib.request.OpenerDirector.open
+
+
+def _forward_agent_opener_is_default():
+    """仅当未替换 opener 实例/未 patch open 时启用生产流式 opener。"""
+    if _AGENT_OPENER is not _DEFAULT_AGENT_OPENER:
+        return False
+    return getattr(getattr(_AGENT_OPENER, "open", None),
+                   "__func__", None) is _DEFAULT_AGENT_OPEN_FUNC
+
+
+class _StreamingAgentResponse:
+    """把 http.client.HTTPResponse 适配成 urllib 响应形状并随 close 关闭连接。"""
+
+    def __init__(self, conn, resp, url=''):
+        self._conn = conn
+        self._resp = resp
+        self.url = url
+        self.status = int(getattr(resp, "status", 0) or 0)
+        self.reason = getattr(resp, "reason", "") or ""
+        self.headers = getattr(resp, "headers", None)
+
+    def getcode(self):
+        return self.status
+
+    def info(self):
+        return self.headers
+
+    def read(self, n=None):
+        if n is None or int(n) < 0:
+            return self._resp.read()
+        return self._resp.read(int(n))
+
+    def close(self):
+        try:
+            self._resp.close()
+        except Exception:
+            pass
+        try:
+            self._conn.close()
+        except Exception:
+            pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.close()
+        return False
+
+
+def _forward_streaming_agent_open(req, timeout):
+    """默认生产 opener 的流式版本：发大请求体时监测上游早响应并立即读取。
+
+    仅用于 `_do` 的默认生产 opener；测试注入的 `_AGENT_OPENER` 仍走其 open()。
+    解决 GB 上传尚未发完时节点已返回 401/413/429/503 的早响应被 BrokenPipe
+    吞成 502/死锁的问题。
+    """
+    url = req.full_url
+    u = urlsplit(url)
+    scheme = str(u.scheme or "").lower()
+    if scheme not in ("http", "https") or not u.hostname:
+        raise ValueError("上游 URL 非法")
+    port = u.port or (443 if scheme == "https" else 80)
+    selector = u.path or "/"
+    if u.query:
+        selector += "?" + u.query
+    if scheme == "https":
+        ctx = ssl.create_default_context()
+        conn = http.client.HTTPSConnection(
+            u.hostname, port, timeout=timeout, context=ctx)
+    else:
+        conn = http.client.HTTPConnection(u.hostname, port, timeout=timeout)
+    headers = []
+    host_set = False
+    for k, v in req.header_items():
+        if str(k).lower() == "host":
+            host_set = True
+        headers.append((str(k), str(v)))
+    if not host_set:
+        headers.append(("Host", u.netloc))
+    headers_map = {k.lower(): v for k, v in headers}
+    data = req.data
+    chunked_req = (data is not None
+                   and "content-length" not in headers_map
+                   and "transfer-encoding" not in headers_map)
+    try:
+        conn.putrequest(req.get_method(), selector, skip_host=True,
+                        skip_accept_encoding=True)
+        for k, v in headers:
+            conn.putheader(k, v)
+        if data is not None and chunked_req:
+            conn.putheader("Transfer-Encoding", "chunked")
+        conn.endheaders()
+
+        def _early():
+            sock = getattr(conn, "sock", None)
+            if sock is None:
+                return False
+            try:
+                r, _, _ = select.select([sock], [], [], 0)
+                return bool(r)
+            except Exception:
+                return False
+
+        def _send_chunk(chunk):
+            if chunked_req:
+                payload = (
+                    (format(len(chunk), "X") + "\r\n").encode("ascii")
+                    + bytes(chunk) + b"\r\n")
+            else:
+                payload = chunk
+            try:
+                conn.send(payload)
+                return True
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                return False
+
+        if data is not None:
+            if isinstance(data, (bytes, bytearray, memoryview)):
+                view = memoryview(data)
+                pos = 0
+                while pos < len(view):
+                    if _early():
+                        break
+                    chunk = bytes(view[pos:pos + 65536])
+                    pos += len(chunk)
+                    if not _send_chunk(chunk):
+                        break
+            elif hasattr(data, "read"):
+                while True:
+                    if _early():
+                        break
+                    chunk = data.read(65536)
+                    if not chunk:
+                        break
+                    if not _send_chunk(chunk):
+                        break
+            else:
+                for item in data:
+                    if _early():
+                        break
+                    if not _send_chunk(bytes(item)):
+                        break
+            if chunked_req and not _early():
+                try:
+                    conn.send(b"0\r\n\r\n")
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+        resp = conn.getresponse()
+        wrapped = _StreamingAgentResponse(conn, resp, url)
+        status = wrapped.status
+        if status >= 300:
+            raise urllib.error.HTTPError(
+                url, status, wrapped.reason or "", wrapped.headers, wrapped)
+        return wrapped
+    except urllib.error.HTTPError:
+        raise
+    except Exception:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        raise
 
 NODE_TOKEN = os.environ.get("IMAGEHUB_NODE_TOKEN", "").strip()
 # 中心 ↔ 节点网页身份签名专用密钥：两端共用，不随任何请求发送。
@@ -1243,7 +1426,8 @@ _FORWARD_ANON_ACTIVE = 0
 _FORWARD_IP_ACTIVE = {}
 _FORWARD_ACTIVE_LOCK = threading.Lock()
 try:
-    _FORWARD_BODY_TIMEOUT_S = max(0.1, min(300.0, float(
+    # 请求体分块空闲超时（不是总上传时长）：GB 级文件持续传输不受总时限截断
+    _FORWARD_BODY_TIMEOUT_S = max(0.1, min(86400.0, float(
         os.environ.get("IMAGEHUB_FORWARD_BODY_TIMEOUT_S", "30"))))
 except (TypeError, ValueError):
     _FORWARD_BODY_TIMEOUT_S = 30.0
@@ -1254,6 +1438,14 @@ def _forward_env_int(name, default, minimum=0):
         return max(minimum, int(os.environ.get(name, str(default))))
     except (TypeError, ValueError):
         return default
+
+
+# 中心 → Agent 的上游转发/响应读取超时（秒）；支持 GB 级传输与长解析任务
+try:
+    _FORWARD_UPSTREAM_TIMEOUT_S = max(1, min(86400, int(
+        os.environ.get("IMAGEHUB_FORWARD_UPSTREAM_TIMEOUT_S", "3600"))))
+except (TypeError, ValueError):
+    _FORWARD_UPSTREAM_TIMEOUT_S = 3600
 
 
 _FORWARD_SPOOL_DIR = os.environ.get("IMAGEHUB_FORWARD_SPOOL_DIR", "").strip()
@@ -1279,12 +1471,12 @@ _FORWARD_SPOOL_KWARGS = dict(
     spool_dir=_FORWARD_SPOOL_DIR,
     max_request_bytes=_forward_env_int(
         "IMAGEHUB_FORWARD_SPOOL_MAX_BYTES",
-        forward_spool.DEFAULT_MAX_BYTES, minimum=1),
+        forward_spool.DEFAULT_MAX_BYTES, minimum=0),
     chunk_size=_forward_env_int(
         "IMAGEHUB_FORWARD_SPOOL_CHUNK_SIZE",
         forward_spool.DEFAULT_CHUNK_SIZE, minimum=1),
-    # 未鉴权暂存（body apikey 尚未校验）同一来源 IP 同时占用的磁盘字节上限；
-    # 全局/每域的未鉴权上限由 SpoolBudget 按对应预算的 50% 派生（Task 5b）
+    # 未鉴权暂存（body apikey 尚未校验）同一来源 IP 同时占用的磁盘字节上限
+    # （0=不限）；全局/每域匿名预算默认 4GiB/1GiB，显式正磁盘预算时按 50% 派生
     anon_ip_disk_budget=_forward_env_int(
         "IMAGEHUB_FORWARD_ANON_IP_DISK_MAX",
         forward_spool.DEFAULT_ANON_IP_DISK_BUDGET, minimum=0),
@@ -1342,15 +1534,23 @@ _FORWARD_ANON_PER_IP_MAX = max(1, min(10000, _forward_env_int_first((
 _FORWARD_AUTH_RESERVE = max(0, min(100000, _forward_env_int_first((
     "IMAGEHUB_FORWARD_AUTH_RESERVE",
     "IMAGEHUB_FORWARD_AUTH_RESERVED"), 64, minimum=0)))
-# 未鉴权暂存同一来源 IP 的磁盘字节之和上限（默认 256MiB；与 budget 共用一值）
+# 未鉴权暂存同一来源 IP 的磁盘字节之和上限（默认 256MiB；0=不限，由
+# forward_spool.SpoolBudget 解释；与 budget 共用一值）
 _FORWARD_ANON_IP_DISK_MAX = max(0, int(_FORWARD_SPOOL_BUDGET.anon_ip_disk_budget))
 # 落盘后的 body apikey 提取总时限（秒）：线程无法被终止，超时失败关闭并
 # 置位停止事件让后台线程尽快退出，其结果一律丢弃
 try:
-    _FORWARD_APIKEY_EXTRACT_TIMEOUT_S = max(0.05, min(120.0, float(
-        os.environ.get("IMAGEHUB_FORWARD_APIKEY_EXTRACT_TIMEOUT_S", "10"))))
+    _FORWARD_APIKEY_EXTRACT_TIMEOUT_S = max(0.05, min(86400.0, float(
+        os.environ.get("IMAGEHUB_FORWARD_APIKEY_EXTRACT_TIMEOUT_S",
+                       "3600"))))
 except (TypeError, ValueError):
-    _FORWARD_APIKEY_EXTRACT_TIMEOUT_S = 10.0
+    _FORWARD_APIKEY_EXTRACT_TIMEOUT_S = 3600.0
+# 落盘后的工作请求体字段扫描总时限（秒）：GB 级 multipart/JSON 需完整扫描
+try:
+    _FORWARD_BODY_SCAN_TIMEOUT_S = max(0.05, min(86400.0, float(
+        os.environ.get("IMAGEHUB_FORWARD_BODY_SCAN_TIMEOUT_S", "3600"))))
+except (TypeError, ValueError):
+    _FORWARD_BODY_SCAN_TIMEOUT_S = 3600.0
 
 
 def _forward_active_count():
@@ -2717,21 +2917,44 @@ def _forward_namespace_raw_path(request, prefix, expected_decoded_path):
 _FORWARD_BODY_FIELDS = ("model", "models", "object_id", "upload_id",
                         "file_id", "voice_id")
 _FORWARD_LOCATOR_FIELDS = ("object_id", "upload_id", "file_id", "voice_id")
+# 扫描器内存上限：每字段最多收集条数/累计字节，异常值类型去重；防大量重复
+# locator/model 字段把内存涨到请求体同阶（无固定请求体大小上限时尤其重要）。
+_FORWARD_SCAN_MAX_OCC = 1024
+_FORWARD_SCAN_MAX_OCC_BYTES = 256 * 1024
+_FORWARD_SCAN_MAX_INVALID = 8
 
 
 class _ForwardBodyScanError(Exception):
     pass
 
 
+def _forward_occ_add(occ, field, value):
+    vals = occ.setdefault(field, [])
+    if len(vals) >= _FORWARD_SCAN_MAX_OCC:
+        raise _ForwardBodyScanError("too_many_fields")
+    used = sum(len(str(v)) for v in vals)
+    if used + len(value) > _FORWARD_SCAN_MAX_OCC_BYTES:
+        raise _ForwardBodyScanError("field_too_long")
+    vals.append(value)
+
+
+def _forward_invalid_add(invalid, field, reason):
+    vals = invalid.setdefault(field, [])
+    if reason not in vals and len(vals) < _FORWARD_SCAN_MAX_INVALID:
+        vals.append(reason)
+
+
 def _forward_scan_iter(spool, stop, max_bytes):
     total = 0
+    limit = int(max_bytes or 0)
     for chunk in spool.iter_chunks_sync(64 * 1024):
         if stop is not None and stop.is_set():
             raise _ForwardScanStopped()
         if not chunk:
             continue
         total += len(chunk)
-        if total > int(max_bytes):
+        # max_bytes<=0（无固定单请求上限）时不按字节拒绝，由 spool 磁盘配额约束
+        if limit > 0 and total > limit:
             raise _ForwardBodyScanError("body_scan_limit")
         yield chunk
     if stop is not None and stop.is_set():
@@ -2842,16 +3065,17 @@ def _forward_json_scan_small(raw, stop):
                 if k in _FORWARD_LOCATOR_FIELDS:
                     # null/缺失视为未提供（N1）；字符串收集；其它类型非法
                     if isinstance(val, str):
-                        occ[k].append(val)
+                        _forward_occ_add(occ, k, val)
                     elif val is None:
                         pass
                     else:
-                        invalid.setdefault(k, []).append("not_string")
+                        _forward_invalid_add(invalid, k, "not_string")
                         walk(val, depth + 1, False)
                     continue
                 if k == "model":
                     if isinstance(val, str):
-                        occ["model" if top else "models"].append(val)
+                        _forward_occ_add(
+                            occ, "model" if top else "models", val)
                     elif val is None:
                         pass
                     elif isinstance(val, (dict, list)):
@@ -2861,16 +3085,16 @@ def _forward_json_scan_small(raw, stop):
                     if isinstance(val, list):
                         for item in val:
                             if isinstance(item, str):
-                                occ["models"].append(item)
+                                _forward_occ_add(occ, "models", item)
                             elif isinstance(item, dict):
                                 walk(item, depth + 1, False)
                     elif isinstance(val, str):
-                        occ["models"].append(val)
+                        _forward_occ_add(occ, "models", val)
                     continue
                 if k == "items" and isinstance(val, list):
                     for item in val:
                         if isinstance(item, dict) and "model" not in item:
-                            occ["models"].append("qwen3-tts")
+                            _forward_occ_add(occ, "models", "qwen3-tts")
                         walk(item, depth + 1, False)
                     continue
                 walk(val, depth + 1, False)
@@ -2928,7 +3152,7 @@ def _forward_json_scan_stream(spool, stop, max_bytes):
                 if not vok:
                     raise _ForwardBodyScanError("malformed_json")
                 if isinstance(val, str):
-                    occ["models"].append(val)
+                    _forward_occ_add(occ, "models", val)
             elif b == 110:
                 _skip_json_literal("null")
             else:
@@ -2956,7 +3180,7 @@ def _forward_json_scan_stream(spool, stop, max_bytes):
             if b == 123:
                 has_model = parse_object(depth + 1, track_model=True)
                 if not has_model:
-                    occ["models"].append("qwen3-tts")
+                    _forward_occ_add(occ, "models", "qwen3-tts")
             elif b == 110:
                 _skip_json_literal("null")
             else:
@@ -3006,11 +3230,11 @@ def _forward_json_scan_stream(spool, stop, max_bytes):
                         raise _ForwardBodyScanError("malformed_json")
                     if not isinstance(val, str):
                         raise _ForwardBodyScanError("field_too_long")
-                    occ[key].append(val)
+                    _forward_occ_add(occ, key, val)
                 elif b == 110:  # null：忽略（N1）
                     _skip_json_literal("null")
                 else:
-                    invalid.setdefault(key, []).append("not_string")
+                    _forward_invalid_add(invalid, key, "not_string")
                     parse_value(b, depth + 1)
             elif key == "model":
                 has_model = True
@@ -3021,7 +3245,8 @@ def _forward_json_scan_stream(spool, stop, max_bytes):
                         raise _ForwardBodyScanError("malformed_json")
                     if not isinstance(val, str):
                         raise _ForwardBodyScanError("field_too_long")
-                    occ["model" if depth == 0 else "models"].append(val)
+                    _forward_occ_add(
+                        occ, "model" if depth == 0 else "models", val)
                 elif b == 110:
                     _skip_json_literal("null")
                 else:
@@ -3033,7 +3258,7 @@ def _forward_json_scan_stream(spool, stop, max_bytes):
                     if not vok:
                         raise _ForwardBodyScanError("malformed_json")
                     if isinstance(val, str):
-                        occ["models"].append(val)
+                        _forward_occ_add(occ, "models", val)
                 elif b == 91:
                     parse_models_array(depth)
                 elif b == 110:
@@ -3274,9 +3499,11 @@ def _forward_multipart_scan(spool, ct, stop, max_bytes):
                     or name in ("model", "models")):
                 val_b = reader.read_until(sep, limit=4096)
                 try:
-                    occ[name].append(val_b.decode("utf-8"))
+                    _forward_occ_add(occ, name, val_b.decode("utf-8"))
+                except _ForwardBodyScanError:
+                    raise
                 except Exception:
-                    invalid.setdefault(name, []).append("not_utf8")
+                    _forward_invalid_add(invalid, name, "not_utf8")
             else:
                 reader.skip_until(sep)
         else:
@@ -3304,7 +3531,7 @@ def _forward_urlencoded_scan(spool, stop, max_bytes):
             return
         if key in _FORWARD_BODY_FIELDS and (
                 key in _FORWARD_LOCATOR_FIELDS or key in ("model", "models")):
-            occ[key].append(val)
+            _forward_occ_add(occ, key, val)
 
     for chunk in _forward_scan_iter(spool, stop, max_bytes):
         carry.extend(chunk)
@@ -3371,7 +3598,7 @@ async def _forward_body_fields_async(request, spool, state):
                 anyio.to_thread.run_sync(
                     _forward_scan_body_fields_sync, spool, ct, stop,
                     abandon_on_cancel=True),
-                timeout=_FORWARD_APIKEY_EXTRACT_TIMEOUT_S)
+                timeout=_FORWARD_BODY_SCAN_TIMEOUT_S)
         except asyncio.TimeoutError:
             stop.set()
             res = {"ok": False, "error": "body_scan_timeout"}
@@ -5055,9 +5282,9 @@ def _forward_rewrite_body_voice_ids(request, spool, voice_map):
     return None
 
 
-def _forward_direct_http_sync(request, server_id, method, url_path, query,
-                              body, timeout=4.0, extra_headers=None):
-    """中心 → Agent → 节点域 API 的直接只读/聚合调用（不携带 placement 头）。"""
+def _forward_direct_http_request(request, server_id, method, url_path, query,
+                                 body, extra_headers=None):
+    """构造中心 → Agent → 节点域 API 的直接请求（不携带 placement 头）。"""
     base, token = _forward_target_base(server_id, 5569)
     url = base + url_path
     if query:
@@ -5089,8 +5316,15 @@ def _forward_direct_http_sync(request, server_id, method, url_path, query,
     headers = _forward_signed_headers(base_headers, sess_user, token)
     if body is not None:
         headers["Content-Length"] = str(len(body))
-    req = urllib.request.Request(
+    return urllib.request.Request(
         url, data=body, headers=headers, method=method)
+
+
+def _forward_direct_http_sync(request, server_id, method, url_path, query,
+                              body, timeout=4.0, extra_headers=None):
+    """中心 → Agent → 节点域 API 的直接只读/聚合调用（不携带 placement 头）。"""
+    req = _forward_direct_http_request(
+        request, server_id, method, url_path, query, body, extra_headers)
     try:
         resp = _AGENT_OPENER.open(req, timeout=timeout)
     except urllib.error.HTTPError as e:
@@ -5120,21 +5354,21 @@ def _forward_direct_http_sync(request, server_id, method, url_path, query,
             pass
 
 
+# 0 = 不设固定字节上限（GB 级结果/下载）；显式正数仍按上限并报告 502 too_large
 try:
-    _TTS_BATCH_NODE_MAX_BYTES = max(
-        8 * 1024, min(2 * 1024 * 1024 * 1024, int(os.environ.get(
-            "IMAGEHUB_TTS_BATCH_DOWNLOAD_NODE_MAX_BYTES",
-            str(512 * 1024 * 1024)))))
+    _v = int(os.environ.get(
+        "IMAGEHUB_TTS_BATCH_DOWNLOAD_NODE_MAX_BYTES", "0"))
+    _TTS_BATCH_NODE_MAX_BYTES = (
+        0 if _v <= 0 else max(8 * 1024, min(2 * 1024 * 1024 * 1024, _v)))
 except (TypeError, ValueError):
-    _TTS_BATCH_NODE_MAX_BYTES = 512 * 1024 * 1024
+    _TTS_BATCH_NODE_MAX_BYTES = 0
 try:
-    _TTS_BATCH_TOTAL_MAX_BYTES = max(
-        _TTS_BATCH_NODE_MAX_BYTES, min(
-            4 * 1024 * 1024 * 1024, int(os.environ.get(
-                "IMAGEHUB_TTS_BATCH_DOWNLOAD_MAX_BYTES",
-                str(1024 * 1024 * 1024)))))
+    _v = int(os.environ.get(
+        "IMAGEHUB_TTS_BATCH_DOWNLOAD_MAX_BYTES", "0"))
+    _TTS_BATCH_TOTAL_MAX_BYTES = (
+        0 if _v <= 0 else max(1, min(4 * 1024 * 1024 * 1024, _v)))
 except (TypeError, ValueError):
-    _TTS_BATCH_TOTAL_MAX_BYTES = 1024 * 1024 * 1024
+    _TTS_BATCH_TOTAL_MAX_BYTES = 0
 try:
     _TTS_BATCH_MAX_ENTRIES = max(1, min(10000, int(os.environ.get(
         "IMAGEHUB_TTS_BATCH_DOWNLOAD_MAX_ENTRIES", "2000"))))
@@ -5147,12 +5381,12 @@ try:
 except (TypeError, ValueError):
     _TTS_BATCH_CD_MAX_BYTES = 4 * 1024 * 1024
 try:
-    _TTS_BATCH_MAX_UNCOMPRESSED_BYTES = max(1024, min(
-        4 * 1024 * 1024 * 1024, int(os.environ.get(
-            "IMAGEHUB_TTS_BATCH_DOWNLOAD_MAX_UNCOMPRESSED_BYTES",
-            str(2 * 1024 * 1024 * 1024)))))
+    _v = int(os.environ.get(
+        "IMAGEHUB_TTS_BATCH_DOWNLOAD_MAX_UNCOMPRESSED_BYTES", "0"))
+    _TTS_BATCH_MAX_UNCOMPRESSED_BYTES = (
+        0 if _v <= 0 else max(1024, min(4 * 1024 * 1024 * 1024, _v)))
 except (TypeError, ValueError):
-    _TTS_BATCH_MAX_UNCOMPRESSED_BYTES = 2 * 1024 * 1024 * 1024
+    _TTS_BATCH_MAX_UNCOMPRESSED_BYTES = 0
 
 
 class _SharedByteBudget:
@@ -5160,7 +5394,9 @@ class _SharedByteBudget:
 
     def __init__(self, limit):
         self._lock = threading.Lock()
-        self.left = max(0, int(limit))
+        self.limit = int(limit)
+        self.unlimited = self.limit <= 0
+        self.left = 0 if self.unlimited else self.limit
         self.cancelled = False
 
     def charge(self, n):
@@ -5168,7 +5404,11 @@ class _SharedByteBudget:
         if n <= 0:
             return True
         with self._lock:
-            if self.cancelled or n > self.left:
+            if self.cancelled:
+                return False
+            if self.unlimited:
+                return True
+            if n > self.left:
                 self.cancelled = True
                 return False
             self.left -= n
@@ -5255,13 +5495,30 @@ class _TmpZipStreamingResponse(StreamingResponse):
             pass
 
 
+def _forward_disk_free_bytes(path):
+    try:
+        st = os.statvfs(path)
+        return int(st.f_bavail) * int(st.f_frsize)
+    except Exception:
+        return None
+
+
+def _forward_disk_below_watermark(path):
+    need = int(getattr(_FORWARD_SPOOL_BUDGET, "min_free_bytes", 0) or 0)
+    if need <= 0:
+        return False
+    free = _forward_disk_free_bytes(path)
+    return free is not None and free < need
+
+
 def _forward_direct_http_to_file(request, server_id, method, url_path, query,
                                  body, dest_path, timeout=4.0,
                                  max_bytes=None, extra_headers=None,
-                                 budget=None):
-    """中心 → Agent → 节点直接请求并流式写入临时文件（有界内存与字节上限）。
+                                 budget=None, min_free_bytes=None):
+    """中心 → Agent → 节点直接请求并流式写入临时文件（有界内存，可选水位保护）。
 
-    返回 (status, headers, err_body, error_kind)；error_kind 为 None/too_large/error。
+    返回 (status, headers, err_body, error_kind)；error_kind 为
+    None/too_large/disk_low_space/error。
     """
     base, token = _forward_target_base(server_id, 5569)
     url = base + url_path
@@ -5310,28 +5567,33 @@ def _forward_direct_http_to_file(request, server_id, method, url_path, query,
     try:
         status = int(getattr(resp, "status", 200) or 200)
         hdrs = list(resp.headers.items()) if resp.headers else []
-        cl = None
-        for k, v in hdrs:
-            if str(k).lower() == "content-length":
-                try:
-                    cl = int(v)
-                except (TypeError, ValueError):
-                    cl = None
-                break
-        if cl is not None and cl > limit:
+        cl = _forward_response_content_length(hdrs)
+        if limit > 0 and cl is not None and cl > limit:
             return 502, hdrs, b"node_response_too_large", "too_large"
         total = 0
+        need_free = (int(min_free_bytes) if min_free_bytes is not None
+                     else 0)
+        next_free_check = 0
         with open(dest_path, "wb") as f:
             while True:
                 chunk = resp.read(65536)
                 if not chunk:
                     break
                 total += len(chunk)
-                if total > limit:
+                if limit > 0 and total > limit:
                     return 502, hdrs, b"node_response_too_large", "too_large"
+                if need_free > 0 and total >= next_free_check:
+                    next_free_check = total + 8 * 1024 * 1024
+                    free = _forward_disk_free_bytes(
+                        os.path.dirname(dest_path) or ".")
+                    if free is not None and free < need_free:
+                        return (502, hdrs, b"disk_low_space",
+                                "disk_low_space")
                 if budget is not None and not budget.charge(len(chunk)):
                     return (502, hdrs, b"total_budget_exceeded", "too_large")
                 f.write(chunk)
+        if cl is not None and total != cl:
+            return 502, hdrs, b"incomplete_response", "error"
         return status, hdrs, b"", None
     except Exception as exc:
         return 502, [], str(exc).encode("utf-8", "ignore"), "error"
@@ -5576,35 +5838,101 @@ def _forward_json_response_private(payload, status_code=200):
     return resp
 
 
+def _forward_legacy_tts_get_open(request, server_id, raw_path, query):
+    """打开旧未注册 TTS GET 音频流；返回 (status, headers, resp)。"""
+    try:
+        req = _forward_direct_http_request(
+            request, server_id, "GET", raw_path, query, None)
+        resp = _AGENT_OPENER.open(
+            req, timeout=_FORWARD_UPSTREAM_TIMEOUT_S)
+        status = int(getattr(resp, "status", 200) or 200)
+        hdrs = list(resp.headers.items()) if resp.headers else []
+        return status, hdrs, resp
+    except urllib.error.HTTPError as e:
+        try:
+            e.read(65536)
+        except Exception:
+            pass
+        try:
+            e.close()
+        except Exception:
+            pass
+        return e.code, list(e.headers.items()) if e.headers else [], None
+    except Exception:
+        return 502, [], None
+
+
 async def _forward_tts_legacy_fanout(request, path, method):
     """旧未注册 TTS 本地标识（音频/任务/删除）：对全部 live TTS 节点有界
     fan-out；节点侧 owner 复核保证不越权，返回首个成功/聚合结果并标注不可用。"""
     raw_path = _forward_raw_path(request, path)
-    results = await _forward_fanout_http(
-        request, "TTS", raw_path, method=method, timeout=4.0,
-        query=_forward_raw_query(request))
-    unavailable = []
     if method == "GET":
-        chosen = None
-        for sid, (status, hdrs, body) in results:
-            if status == 200:
-                chosen = (sid, hdrs, body)
-                break
-            unavailable.append({"server_id": sid, "status": status})
-        if chosen is not None:
-            _sid, hdrs, body = chosen
-            ctype = next((v for k, v in hdrs
-                          if k.lower() == "content-type"), None)
-            resp = Response(content=body, status_code=200, media_type=ctype)
-            resp.headers["Cache-Control"] = "private, no-store"
-            return {"mode": "response", "response": resp}
-        statuses = [st for _sid, (st, _h, _b) in results]
-        if all(st in (403, 404) for st in statuses):
+        # 旧音频/资产 GET：流式回源，不设 8MiB 缓冲/边长限制
+        nodes = _forward_live_domain_servers(
+            "TTS", require_capability=True)
+        if not nodes:
+            raise _ForwardRouteError(
+                503, "域 TTS 无可用节点", reason="no_candidate")
+        statuses = []
+        for sid, _srv in nodes:
+            status, hdrs, resp = await run_in_threadpool(
+                _forward_legacy_tts_get_open, request, sid, raw_path,
+                _forward_raw_query(request))
+            if status == 200 and resp is not None:
+                ctype = next((v for k, v in hdrs
+                              if k.lower() == "content-type"), None)
+
+                expected_tts_len = _forward_response_content_length(hdrs)
+
+                def _iter_remote(_r=resp, _expected=expected_tts_len):
+                    total = 0
+                    try:
+                        while True:
+                            chunk = _forward_read_response(_r, 65536)
+                            if not chunk:
+                                if (_expected is not None
+                                        and total != _expected):
+                                    raise IOError(
+                                        "TTS 旧音频响应提前结束"
+                                        "（Content-Length 不匹配）")
+                                break
+                            total += len(chunk)
+                            if (_expected is not None
+                                    and total > _expected):
+                                raise IOError("TTS 旧音频响应超出 Content-Length")
+                            yield chunk
+                    finally:
+                        try:
+                            _r.close()
+                        except Exception:
+                            pass
+
+                def _close_remote(_r=resp):
+                    try:
+                        _r.close()
+                    except Exception:
+                        pass
+
+                out = _TmpZipStreamingResponse(
+                    _iter_remote(), _close_remote, media_type=ctype)
+                out.headers["Cache-Control"] = "private, no-store"
+                return {"mode": "response", "response": out}
+            if resp is not None:
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+            statuses.append(int(status))
+        if statuses and all(st in (403, 404) for st in statuses):
             raise _ForwardRouteError(404, "对象不存在或无权访问",
                                      reason="data_origin")
         raise _ForwardRouteError(
             503, "TTS 旧数据节点不可用",
             reason="origin_unreachable")
+    results = await _forward_fanout_http(
+        request, "TTS", raw_path, method=method, timeout=4.0,
+        query=_forward_raw_query(request))
+    unavailable = []
     # DELETE（历史/克隆音色）：各节点内按 owner 复核后删除并聚合
     total = 0
     ok_nodes = 0
@@ -6043,7 +6371,21 @@ async def _forward_build_data_batch_response(request, path, cl, spool,
             raise _ForwardRouteError(
                 503, "多节点批量下载暂不支持中心聚合",
                 reason="multi_node_batch_download_unsupported")
-        tmpdir = tempfile.mkdtemp(prefix="imagehub-tts-batch-")
+        try:
+            forward_spool.ensure_spool_dir(_FORWARD_SPOOL_DIR)
+            tmpdir = tempfile.mkdtemp(
+                prefix="imagehub-tts-batch-", dir=_FORWARD_SPOOL_DIR)
+        except Exception as e:
+            raise _ForwardRouteError(
+                503, f"批量下载临时目录不可用: {str(e)[:100]}",
+                reason="spool_storage")
+        if _forward_disk_below_watermark(tmpdir):
+            try:
+                shutil.rmtree(tmpdir, ignore_errors=True)
+            except Exception:
+                pass
+            raise _ForwardRouteError(
+                429, "临时磁盘空间不足", reason="disk_low_space")
         handed_off = False
 
         def _cleanup_tmp():
@@ -6062,8 +6404,10 @@ async def _forward_build_data_batch_response(request, path, cl, spool,
                 try:
                     res = await run_in_threadpool(
                         _forward_direct_http_to_file, request, sid, "POST",
-                        path, _forward_raw_query(request), body, dest, 8.0,
-                        _TTS_BATCH_NODE_MAX_BYTES, None, budget)
+                        path, _forward_raw_query(request), body, dest,
+                        _FORWARD_UPSTREAM_TIMEOUT_S,
+                        _TTS_BATCH_NODE_MAX_BYTES, None, budget,
+                        _FORWARD_SPOOL_BUDGET.min_free_bytes)
                     status, _hdrs, _err_body, err_kind = res
                     if err_kind is not None or status not in (200, 403, 404):
                         budget.cancel()
@@ -6110,6 +6454,12 @@ async def _forward_build_data_batch_response(request, path, cl, spool,
                     continue
                 ok_files.append((sid, dest))
             if hard_errors:
+                if any(str(h.get("error") or "") == "disk_low_space"
+                       for h in hard_errors):
+                    return _forward_json_response_private(
+                        {"error": "临时磁盘空间不足",
+                         "reason": "disk_low_space",
+                         "unavailable": hard_errors}, 429)
                 return _forward_json_response_private(
                     {"error": "多节点批量下载失败",
                      "unavailable": hard_errors}, 502)
@@ -6130,7 +6480,12 @@ async def _forward_build_data_batch_response(request, path, cl, spool,
             entry_count = 0
             declared_entries = 0
             uncompressed_total = 0
+            merge_written = 0
+            next_merge_free = 0
+            next_entry_free = 0
             try:
+                if _forward_disk_below_watermark(tmpdir):
+                    raise RuntimeError("disk_low_space")
                 with zipfile.ZipFile(out_path, "w",
                                      zipfile.ZIP_DEFLATED) as zout:
                     for sid, src_path in ok_files:
@@ -6156,7 +6511,8 @@ async def _forward_build_data_batch_response(request, path, cl, spool,
                                 if info.flag_bits & 0x1:
                                     raise RuntimeError("encrypted_entry")
                                 try:
-                                    if (info.file_size > 0
+                                    if (_TTS_BATCH_MAX_UNCOMPRESSED_BYTES > 0
+                                            and info.file_size > 0
                                             and uncompressed_total
                                             + int(info.file_size)
                                             > _TTS_BATCH_MAX_UNCOMPRESSED_BYTES):
@@ -6178,12 +6534,21 @@ async def _forward_build_data_batch_response(request, path, cl, spool,
                                             break
                                         entry_bytes += len(chunk)
                                         uncompressed_total += len(chunk)
-                                        if (uncompressed_total
+                                        if (_TTS_BATCH_MAX_UNCOMPRESSED_BYTES > 0
+                                                and uncompressed_total
                                                 > _TTS_BATCH_MAX_UNCOMPRESSED_BYTES):
                                             raise RuntimeError(
                                                 "uncompressed_limit_exceeded")
                                         h.update(chunk)
                                         ftmp.write(chunk)
+                                        if uncompressed_total >= next_entry_free:
+                                            next_entry_free = (
+                                                uncompressed_total
+                                                + 8 * 1024 * 1024)
+                                            if _forward_disk_below_watermark(
+                                                    tmpdir):
+                                                raise RuntimeError(
+                                                    "disk_low_space")
                                 digest = h.hexdigest()
                                 base_name = info.filename
                                 name = base_name
@@ -6213,6 +6578,15 @@ async def _forward_build_data_batch_response(request, path, cl, spool,
                                         if not chunk:
                                             break
                                         fdst.write(chunk)
+                                        merge_written += len(chunk)
+                                        if merge_written >= next_merge_free:
+                                            next_merge_free = (
+                                                merge_written
+                                                + 8 * 1024 * 1024)
+                                            if _forward_disk_below_watermark(
+                                                    tmpdir):
+                                                raise RuntimeError(
+                                                    "disk_low_space")
                                 try:
                                     os.remove(spool)
                                 except OSError:
@@ -6227,6 +6601,10 @@ async def _forward_build_data_batch_response(request, path, cl, spool,
                             fman.write(manifest)
             except Exception as e:
                 logger.warning("多节点批量下载合并 ZIP 失败: %s", str(e)[:160])
+                if str(e) == "disk_low_space":
+                    return _forward_json_response_private(
+                        {"error": "临时磁盘空间不足",
+                         "reason": "disk_low_space"}, 429)
                 return _forward_json_response_private(
                     {"error": "多节点 ZIP 合并失败",
                      "reason": str(e)[:120]}, 502)
@@ -7455,6 +7833,31 @@ def _forward_close_and_release(resp, on_done):
         return True
     return _forward_dispatch_close(resp, on_done)
 
+def _forward_response_content_length(headers):
+    """从响应头解析预期字节数；chunked/重复/非法 CL 返回 None（不做长度断言）。"""
+    if headers is None:
+        return None
+    try:
+        items = headers.items() if hasattr(headers, "items") else headers
+    except Exception:
+        return None
+    cl_vals = []
+    te_chunked = False
+    for k, v in items:
+        lk = str(k).lower()
+        if lk == "transfer-encoding" and "chunked" in str(v).lower():
+            te_chunked = True
+        elif lk == "content-length":
+            cl_vals.append(str(v).strip())
+    if te_chunked or len(cl_vals) != 1:
+        return None
+    try:
+        n = int(cl_vals[0])
+        return n if n >= 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
 def _forward_read_response(resp, size):
     # 有界分块读取；禁止 r.read() 无参整体缓冲 ZIP/大响应
     chunk = resp.read(size)
@@ -7517,12 +7920,14 @@ class _ForwardUpstreamFinalizer:
 
 
 class _ForwardBodyIterator:
-    """可显式 aclose 的上游响应分块迭代器；关闭/异常也触发幂等清理。"""
+    """可显式 aclose 的上游响应分块迭代器；按 Content-Length 防截断并清理。"""
 
-    def __init__(self, resp, finalizer, chunk_size):
+    def __init__(self, resp, finalizer, chunk_size, expected_length=None):
         self._resp = resp
         self._finalizer = finalizer
         self._chunk_size = int(chunk_size)
+        self._expected = expected_length
+        self._total = 0
         self._done = False
 
     def __aiter__(self):
@@ -7541,7 +7946,16 @@ class _ForwardBodyIterator:
         if not chunk:
             self._done = True
             self._finalizer()
+            if (self._expected is not None
+                    and self._total != self._expected):
+                raise IOError("上游响应提前结束（Content-Length 不匹配）")
             raise StopAsyncIteration
+        self._total += len(chunk)
+        if (self._expected is not None
+                and self._total > self._expected):
+            self._done = True
+            self._finalizer()
+            raise IOError("上游响应超出 Content-Length")
         return chunk
 
     async def aclose(self):
@@ -7640,12 +8054,13 @@ async def _center_forward_inner(request: Request, call_next, path: str,
         pre_ok = True if is_read_only else real_authed
         body_auth = False
         anon_readonly_body = False
-        auth_limit = min(_FORWARD_AUTH_BODY_MAX,
-                         int(budget.max_request_bytes))
+        _budget_max = int(budget.max_request_bytes)
+        auth_limit = (min(_FORWARD_AUTH_BODY_MAX, _budget_max)
+                      if _budget_max > 0 else _FORWARD_AUTH_BODY_MAX)
         if not pre_ok:
             # 未预鉴权且非 JSON body-key 兼容路径（如 multipart/二进制）：
             # 401 前不读体不落盘；JSON/无 Content-Type 走与其它请求相同的
-            # 通用暂存（1MiB 内存阈值 / 磁盘配额 / 64MiB 硬上限），接收完整后
+            # 通用暂存（1MiB 内存阈值 / 磁盘配额；已认证请求无固定字节上限），接收完整后
             # 再从暂存校验 body apikey（落盘用流式扫描，不整体读回内存）
             if not _forward_body_auth_supported(request):
                 return JSONResponse({"error": "需要登录或 API Key"},
@@ -7660,7 +8075,7 @@ async def _center_forward_inner(request: Request, call_next, path: str,
             anon_source = _forward_client_ip(request)
             declared = _forward_declared_content_length(request)
             if (declared is not None
-                    and declared <= int(budget.max_request_bytes)
+                    and (_budget_max <= 0 or declared <= _budget_max)
                     and declared > int(budget.memory_threshold)
                     and budget.anon_ip_would_exceed(anon_source, declared)):
                 return _forward_spool_quota_response(
@@ -7686,7 +8101,8 @@ async def _center_forward_inner(request: Request, call_next, path: str,
                     timeout=_FORWARD_BODY_TIMEOUT_S, allow_disk=False)
             else:
                 # 认证请求与未预鉴权 JSON/无 Content-Type body-key 路径使用
-                # 相同通用暂存配额与 64MiB 上限；未鉴权暂存的磁盘字节另计入
+                # 相同通用暂存配额（无固定字节上限，受磁盘配额/空闲水位约束）；
+                # 未鉴权暂存的磁盘字节另计入
                 # 未鉴权（全局/每域/来源 IP）计量，校验成功后转入已鉴权
                 spool = await forward_spool.spool_request(
                     request, budget=budget, domain=domain,
@@ -8093,7 +8509,12 @@ async def _center_forward_authorized(request: Request, call_next, path: str,
                 if guard is not None:
                     guard.mark_sent()
                 try:
-                    resp = _AGENT_OPENER.open(req, timeout=900)
+                    if _forward_agent_opener_is_default():
+                        resp = _forward_streaming_agent_open(
+                            req, _FORWARD_UPSTREAM_TIMEOUT_S)
+                    else:
+                        resp = _AGENT_OPENER.open(
+                            req, timeout=_FORWARD_UPSTREAM_TIMEOUT_S)
                     status = getattr(resp, "status", 0)
                     hdrs = list(resp.headers.items()) if resp.headers else []
                 except urllib.error.HTTPError as e:
@@ -8337,8 +8758,11 @@ async def _center_forward_authorized(request: Request, call_next, path: str,
         finalizer = _ForwardUpstreamFinalizer(
             resp, lease,
             on_done=(_finish_all_guards if _all_guards else None))
+        expected_len = None
+        if int(status or 0) not in (204, 304) and request.method != "HEAD":
+            expected_len = _forward_response_content_length(hdrs)
         body_iterator = _ForwardBodyIterator(
-            resp, finalizer, _FORWARD_RESPONSE_CHUNK_SIZE)
+            resp, finalizer, _FORWARD_RESPONSE_CHUNK_SIZE, expected_len)
         try:
             return _ForwardStreamingResponse(
                 body_iterator, status_code=status, headers=out_headers,
@@ -16517,7 +16941,7 @@ def _video_worker_raylight(job_id, req):
                     name = (f"vid_{job_id}.mp4" if store
                             else f"tmp_api_vid_{job_id}.mp4")
                     out_path = os.path.join(VIDEO_DIR, name)
-                    _video_download(url, out_path, timeout=300)
+                    _video_download(url, out_path)
                     if not store:
                         _api_temp_add(out_path)
                     _video_set(job_id, status="completed", progress=100,
@@ -16804,7 +17228,7 @@ def _video_worker_http(job_id, req, svc_key):
                     out_path = os.path.join(VIDEO_DIR, name)
                     _video_download(
                         f"http://127.0.0.1:{port}/v1/videos/{vid}/content",
-                        out_path, timeout=300, headers=hdr)
+                        out_path, headers=hdr)
                     if not store:
                         _api_temp_add(out_path)
                     try:
@@ -16960,15 +17384,26 @@ def _video_can_read(job, apikey, request):
     return bool(job.get("owner")) and job.get("owner") == _video_owner(apikey, request)
 
 
-def _video_download(url, path, max_bytes=512 * 1024 * 1024, timeout=300,
+def _video_download(url, path, max_bytes=None, timeout=None,
                     headers=None):
-    """流式下载 MP4，限制最大字节数，避免把大响应读进内存。"""
+    """流式下载 MP4 到磁盘；不设固定大小上限（支持 GB 级视频）。
+
+    max_bytes 仅为兼容可选显式调用/测试保留：None 或 <=0 表示不限制。
+    timeout 为单次 socket 读写空闲超时，默认 IMAGEHUB_VIDEO_DOWNLOAD_TIMEOUT_S
+    （3600s）。
+    """
+    if timeout is None:
+        try:
+            timeout = max(1, min(86400, int(os.environ.get(
+                "IMAGEHUB_VIDEO_DOWNLOAD_TIMEOUT_S", "3600"))))
+        except (TypeError, ValueError):
+            timeout = 3600
+    limit = int(max_bytes) if max_bytes is not None else 0
     try:
         req = urllib.request.Request(url, headers=headers or {})
         with urllib.request.urlopen(req, timeout=timeout) as r:
-            cl = r.headers.get("Content-Length")
-            if cl and int(cl) > max_bytes:
-                raise RuntimeError("视频文件超过 512MB")
+            expected = _forward_response_content_length(
+                getattr(r, "headers", None))
             total = 0
             with open(path, "wb") as f:
                 while True:
@@ -16976,9 +17411,13 @@ def _video_download(url, path, max_bytes=512 * 1024 * 1024, timeout=300,
                     if not b:
                         break
                     total += len(b)
-                    if total > max_bytes:
-                        raise RuntimeError("视频文件超过 512MB")
+                    if limit > 0 and total > limit:
+                        raise RuntimeError("视频文件超过显式字节上限")
+                    if expected is not None and total > expected:
+                        raise RuntimeError("视频响应超出 Content-Length")
                     f.write(b)
+            if expected is not None and total != expected:
+                raise RuntimeError("视频响应提前结束（Content-Length 不匹配）")
         return total
     except Exception:
         try:
@@ -18669,18 +19108,58 @@ def api_server_video(sid: str, name: str, request: Request):
            f"/agent/proxy/5569/api/internal/video/file/{nm}")
     try:
         req = urllib.request.Request(url, headers={"X-Agent-Token": tok})
-        with _AGENT_OPENER.open(req, timeout=60) as r:
-            body = r.read(512 * 1024 * 1024 + 1)
+        r = _AGENT_OPENER.open(req, timeout=_FORWARD_UPSTREAM_TIMEOUT_S)
     except urllib.error.HTTPError as e:
         raise HTTPException(404 if e.code == 404 else 502,
                             f"节点视频接口 HTTP {e.code}")
     except Exception as e:
         raise HTTPException(502, f"代理视频失败：{str(e)[:120]}")
-    if len(body) > 512 * 1024 * 1024:
-        raise HTTPException(413, "视频过大")
-    return Response(content=body, media_type="video/mp4",
-                    headers={"Content-Disposition": f'inline; filename="{nm}"',
-                             "Cache-Control": "private, no-store"})
+    try:
+        status = int(getattr(r, "status", 200) or 200)
+    except Exception:
+        status = 200
+    if status < 200 or status >= 300:
+        try:
+            r.close()
+        except Exception:
+            pass
+        raise HTTPException(502, f"节点视频接口 HTTP {status}")
+    expected_video_len = _forward_response_content_length(
+        getattr(r, "headers", None))
+
+    def _iter_remote_video():
+        total = 0
+        try:
+            while True:
+                chunk = r.read(1024 * 1024)
+                if not chunk:
+                    if (expected_video_len is not None
+                            and total != expected_video_len):
+                        raise IOError("节点视频响应提前结束（Content-Length 不匹配）")
+                    break
+                total += len(chunk)
+                if (expected_video_len is not None
+                        and total > expected_video_len):
+                    raise IOError("节点视频响应超出 Content-Length")
+                yield chunk
+        finally:
+            try:
+                close = getattr(r, "close", None)
+                if callable(close):
+                    close()
+            except Exception:
+                pass
+            try:
+                exit_fn = getattr(r, "__exit__", None)
+                if callable(exit_fn):
+                    exit_fn(None, None, None)
+            except Exception:
+                pass
+
+    return StreamingResponse(
+        _iter_remote_video(), media_type="video/mp4",
+        headers={"Content-Disposition": f'inline; filename="{nm}"',
+                 "Cache-Control": "private, no-store"})
 
 
 @app.delete("/api/servers/{sid}/video/{video_id}")
@@ -23476,7 +23955,6 @@ _OBJ_ORIGIN_KINDS = {
     "IMG": ("image", "thumbnail", "job"),
     "VID": ("video", "task"),
 }
-_CENTER_OBJECT_MAX_BYTES = 512 * 1024 * 1024
 
 
 def _job_row_exists(jid):
@@ -23945,7 +24423,7 @@ def _center_object_content(obj, w=None):
     req = urllib.request.Request(url, headers={"X-Agent-Token": tok},
                                  method="GET")
     try:
-        r = _AGENT_OPENER.open(req, timeout=60)
+        r = _AGENT_OPENER.open(req, timeout=_FORWARD_UPSTREAM_TIMEOUT_S)
     except urllib.error.HTTPError as e:
         if 300 <= e.code < 400:
             # 禁止跟随重定向：不读出响应体、不向 Location 转发节点令牌
@@ -23966,21 +24444,11 @@ def _center_object_content(obj, w=None):
             raise HTTPException(404, "原节点对象不存在")
         if _status >= 300 or _status < 200:
             raise HTTPException(502, f"原节点内容接口 HTTP {_status}")
-        _cl = None
-        try:
-            _cl = (r.headers.get("Content-Length")
-                   if getattr(r, "headers", None) is not None else None)
-        except Exception:
-            _cl = None
-        if _cl is not None:
-            try:
-                if int(_cl) > _CENTER_OBJECT_MAX_BYTES:
-                    raise HTTPException(413, "对象过大")
-            except (TypeError, ValueError):
-                pass
         ctype = (r.headers.get("Content-Type")
                  if getattr(r, "headers", None) is not None
                  else None) or "application/octet-stream"
+        expected_len = _forward_response_content_length(
+            getattr(r, "headers", None))
     except HTTPException:
         try:
             r.close()
@@ -23998,15 +24466,16 @@ def _center_object_content(obj, w=None):
         total = 0
         try:
             while True:
-                try:
-                    chunk = r.read(1024 * 1024)
-                except Exception:
-                    break
+                # 不设固定大小上限、不静默截断；读错/短读向上抛出让响应异常结束
+                chunk = r.read(1024 * 1024)
                 if not chunk:
+                    if (expected_len is not None
+                            and total != expected_len):
+                        raise IOError("原节点内容提前结束（Content-Length 不匹配）")
                     break
                 total += len(chunk)
-                if total > _CENTER_OBJECT_MAX_BYTES:
-                    break
+                if expected_len is not None and total > expected_len:
+                    raise IOError("原节点内容超出 Content-Length")
                 yield chunk
         finally:
             close = getattr(r, "close", None)
@@ -29439,8 +29908,10 @@ def _node_domain_observation(deadline=None, clock=None):
     """
     clock = clock or time.monotonic
     out = []
+    obs_skip = _node_obs_skip_domains()
     try:
-        enabled_domains = _node_obs_enabled_img_vid_domains()
+        enabled_domains = {
+            d for d in _node_obs_enabled_img_vid_domains() if d not in obs_skip}
     except Exception as e:
         enabled_domains = set()
         _cluster_hb_warn(
@@ -29473,41 +29944,45 @@ def _node_domain_observation(deadline=None, clock=None):
             f"节点域观测跳过 IMG/VID: {type(sched_error).__name__}: "
             f"{str(sched_error)[:120]}")
     # ASR：只读网关队列快照；与 IMG/VID 单域隔离，失败跳过不伪造 0
-    try:
-        timeout = 2.0
-        if deadline is not None:
-            remaining = deadline - clock()
-            if remaining <= 0:
-                raise ValueError("心跳 deadline 已过，跳过 ASR 网关快照")
-            timeout = min(timeout, remaining)
-        snap = _asr_queue_snapshot(timeout=timeout)
-        if snap is None:
-            raise ValueError("ASR 网关队列快照不可达或响应非法")
-        payload = _node_obs_asr_payload(snap)
-        payload["models"] = _node_obs_asr_models(
-            queue_snap=snap, deadline=deadline, clock=clock)
-        out.append(payload)
-    except Exception as e:
-        _cluster_hb_warn(
-            f"节点域观测跳过 ASR: {type(e).__name__}: {str(e)[:120]}")
-    # TTS：只读统一适配器；与 IMG/VID/ASR 单域隔离，失败跳过不伪造 0
-    try:
-        tts_ctx = {}
-        payload = _node_obs_tts_payload(
-            deadline=deadline, clock=clock, sched_targets=sched_targets,
-            sched_error=sched_error, _obs_ctx=tts_ctx)
-        if payload is not None:
-            payload["models"] = _node_obs_tts_models(
-                tts_ctx.get("gateway_snap"))
+    if "ASR" not in obs_skip:
+        try:
+            timeout = 2.0
+            if deadline is not None:
+                remaining = deadline - clock()
+                if remaining <= 0:
+                    raise ValueError("心跳 deadline 已过，跳过 ASR 网关快照")
+                timeout = min(timeout, remaining)
+            snap = _asr_queue_snapshot(timeout=timeout)
+            if snap is None:
+                raise ValueError("ASR 网关队列快照不可达或响应非法")
+            payload = _node_obs_asr_payload(snap)
+            payload["models"] = _node_obs_asr_models(
+                queue_snap=snap, deadline=deadline, clock=clock)
             out.append(payload)
-    except Exception as e:
-        _cluster_hb_warn(
-            f"节点域观测跳过 TTS: {type(e).__name__}: {str(e)[:120]}")
+        except Exception as e:
+            _cluster_hb_warn(
+                f"节点域观测跳过 ASR: {type(e).__name__}: {str(e)[:120]}")
+    # TTS：只读统一适配器；与 IMG/VID/ASR 单域隔离，失败跳过不伪造 0
+    if "TTS" not in obs_skip:
+        try:
+            tts_ctx = {}
+            payload = _node_obs_tts_payload(
+                deadline=deadline, clock=clock, sched_targets=sched_targets,
+                sched_error=sched_error, _obs_ctx=tts_ctx)
+            if payload is not None:
+                payload["models"] = _node_obs_tts_models(
+                    tts_ctx.get("gateway_snap"))
+                out.append(payload)
+        except Exception as e:
+            _cluster_hb_warn(
+                f"节点域观测跳过 TTS: {type(e).__name__}: {str(e)[:120]}")
     # OCR / PADDLEOCR：只读网关 /health；各自独立 try/except，单域失败跳过
     for domain, base_url, convert in (
             ("OCR", OCR_GATEWAY_URL, _node_obs_ocr_payload),
             ("PADDLEOCR", PADDLEOCR_GATEWAY_URL,
              _node_obs_paddle_payload)):
+        if domain in obs_skip:
+            continue
         try:
             timeout = 2.0
             if deadline is not None:
@@ -41214,6 +41689,39 @@ def _prepare_tts_batch(req, *, viewer_owner=None, is_admin=True):
     return batches
 
 
+def _tts_temp_zip_response(path, filename, extra_headers=None):
+    """节点侧 TTS 临时 ZIP 流式响应；断连/send 异常/取消均 try-finally 清理。"""
+    def _iter_file():
+        with open(path, "rb") as f:
+            while True:
+                chunk = f.read(1024 * 1024)
+                if not chunk:
+                    break
+                yield chunk
+
+    def _cleanup():
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+    resp = _TmpZipStreamingResponse(
+        _iter_file(), _cleanup, media_type="application/zip")
+    resp.headers["Content-Disposition"] = (
+        f'attachment; filename="{filename}"')
+    for k, v in (extra_headers or {}).items():
+        resp.headers[k] = v
+    return resp
+
+
+def _tts_zip_disk_low(base_dir):
+    need = int(getattr(_FORWARD_SPOOL_BUDGET, "min_free_bytes", 0) or 0)
+    if need <= 0 or not base_dir or not os.path.isdir(base_dir):
+        return False
+    free = _forward_disk_free_bytes(base_dir)
+    return free is not None and free < need
+
+
 def _run_tts_batch(req, prepared=None, group_ctx=None):
     batches = prepared if prepared is not None else _prepare_tts_batch(req)
     group_entry = None
@@ -41273,21 +41781,30 @@ def _run_tts_batch(req, prepared=None, group_ctx=None):
             t.join()
         manifest = {"job_id": job_id, "created": time.time(),
                     "items": results, "errors": errors}
-        buf = io.BytesIO()
-        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
-            z.writestr("manifest.json",
-                       json.dumps(manifest, ensure_ascii=False, indent=2))
-            for item in results:
-                name = item.get("file")
-                if not name:
-                    continue
-                path = os.path.join(job_dir, os.path.basename(name))
-                if os.path.isfile(path):
-                    z.write(path, arcname="audio/" + os.path.basename(name))
-        return Response(
-            content=buf.getvalue(), media_type="application/zip",
-            headers={"Content-Disposition":
-                     f'attachment; filename="tts_{job_id}.zip"'})
+        if _tts_zip_disk_low(TTS_BATCH_ROOT):
+            raise HTTPException(429, "磁盘空间不足，无法生成批量结果")
+        out_path = os.path.join(job_dir, f"tts_{job_id}.zip")
+        try:
+            with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED) as z:
+                z.writestr("manifest.json",
+                           json.dumps(manifest, ensure_ascii=False, indent=2))
+                for item in results:
+                    name = item.get("file")
+                    if not name:
+                        continue
+                    path = os.path.join(job_dir, os.path.basename(name))
+                    if os.path.isfile(path):
+                        z.write(path, arcname="audio/" + os.path.basename(name))
+                        if _tts_zip_disk_low(TTS_BATCH_ROOT):
+                            raise HTTPException(
+                                429, "磁盘空间不足，无法完成批量结果")
+        except Exception:
+            try:
+                os.remove(out_path)
+            except OSError:
+                pass
+            raise
+        return _tts_temp_zip_response(out_path, f"tts_{job_id}.zip")
     finally:
         _tts_end_request(group=group_entry)
 
@@ -44202,23 +44719,46 @@ def api_tts_history_batch_download(req: TTSDeleteReq, request: Request):
             if _tts_history_row_visible(r[4], owner_id, admin)
             and (APP_ROLE != "node" or lsid or
                  _tts_history_node_row_owned(r[5], lsid, r[3]))]
-    buf = io.BytesIO()
     count = 0
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
-        for jid, created, variant, name, _row_owner, _row_sid in rows:
-            path = _tts_history_audio(name)
-            if not path:
-                continue
-            ts = time.strftime("%Y%m%d-%H%M%S", time.localtime(created or 0))
-            arc = f"{ts}_{variant or 'tts'}_{jid[:8]}.wav"
-            z.write(path, arcname=arc)
-            count += 1
+    try:
+        os.makedirs(TTS_BATCH_ROOT, exist_ok=True)
+        if _tts_zip_disk_low(TTS_BATCH_ROOT):
+            raise HTTPException(429, "磁盘空间不足，无法生成下载 ZIP")
+        fd, out_path = tempfile.mkstemp(
+            prefix="tts-history-zip-", suffix=".zip", dir=TTS_BATCH_ROOT)
+        os.close(fd)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(503, f"无法创建下载临时文件: {str(e)[:80]}")
+    try:
+        with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED) as z:
+            for jid, created, variant, name, _row_owner, _row_sid in rows:
+                path = _tts_history_audio(name)
+                if not path:
+                    continue
+                ts = time.strftime("%Y%m%d-%H%M%S",
+                                   time.localtime(created or 0))
+                arc = f"{ts}_{variant or 'tts'}_{jid[:8]}.wav"
+                z.write(path, arcname=arc)
+                count += 1
+                if _tts_zip_disk_low(TTS_BATCH_ROOT):
+                    raise HTTPException(429, "磁盘空间不足，无法完成下载 ZIP")
+    except Exception:
+        try:
+            os.remove(out_path)
+        except OSError:
+            pass
+        raise
     if not count:
+        try:
+            os.remove(out_path)
+        except OSError:
+            pass
         raise HTTPException(404, "没有可下载的音频")
     fn = f"tts-audio-{time.strftime('%Y%m%d-%H%M%S')}.zip"
-    return Response(content=buf.getvalue(), media_type="application/zip",
-                    headers={"Content-Disposition": f'attachment; filename="{fn}"',
-                             "Cache-Control": "private, no-store"})
+    return _tts_temp_zip_response(
+        out_path, fn, {"Cache-Control": "private, no-store"})
 
 
 @app.get("/api/docs")
