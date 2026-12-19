@@ -103,7 +103,7 @@ python tools/full_stress.py ih-...                     # 全功能组合压测�
 
 - GPU 显存只能驻留一个直连服务。`acquire_model()` / `release_model()` 配合 `_state` + `_cond` 实现：同模型并发并行、跨模型排队、切换 = 停掉其它服务再启动目标服务
 - 当前驻留模型持久化到 `state.json`，BFF 重启时由 `_adopt_running_services()` 接管已在跑的服务
-- 启动后 `_preload_default()` 默认预热 `qwen`（`IMAGEHUB_PRELOAD=0` 可关闭），并等待 3.6 空闲
+- 启动后默认**不预加载**图像模型（`_preload_default()` 仅在 standalone 角色且显式设置 `IMAGEHUB_PRELOAD=<model>` 时预热并等待 3.6 空闲；center/node 角色即使设置也跳过，避免重启后抢占域租约 GPU）
 - 可选门控 `settings.json` 的 `gate`：切换前读 vLLM 指标，等 `vllm:num_requests_running` 归零，避免加载瞬间整机风险
 - **请求队列（2026-12-01）**：所有图像/设计/编辑/TTS 请求先进入 `queue_sched`。当前已加载目标严格优先、可插队，允许饿死；当前目标 `active=0` 且无等待后，选等待人数最多的目标（平票取最早），切换前有 200~500ms 防抖。排队超时返回 504，全局上限（默认 500）返回 429，`GET /api/queue` 可观测。直连/ComfyUI 目标并发固定 1，TTS 并发 = worker 数（按 `tts_gpu_workers` 配置，取消单卡上限）；同步接口用线程等待，启动时把 anyio 线程池调到上限+64
 - **模型加载/切换是已知最高风险窗口**（大块显存分配/释放），前端在需要切换时弹确认，API 不弹

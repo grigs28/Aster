@@ -181,10 +181,61 @@ class TTSArbiterTests(unittest.TestCase):
         called = []
         self.patch(acquire_model=lambda k: called.append(k),
                    _tts_json=lambda path, timeout=5, port=None: None)
-        with mock.patch.object(imagehub.time, "sleep",
-                               side_effect=AssertionError("preload slept")):
-            imagehub._preload_default()
+        with mock.patch.dict(os.environ, {"IMAGEHUB_PRELOAD": "qwen"},
+                             clear=False), \
+                mock.patch.object(imagehub, "APP_ROLE", "standalone"):
+            with mock.patch.object(imagehub.time, "sleep",
+                                   side_effect=AssertionError("preload slept")):
+                imagehub._preload_default()
         self.assertEqual(called, [])
+
+    def test_startup_preload_only_spawns_for_explicit_standalone_target(self):
+        """启动钩子仅在 standalone 且显式配置 IMAGEHUB_PRELOAD 时启动线程。"""
+        cases = [
+            ("unset", None, "standalone", False),
+            ("zero", "0", "standalone", False),
+            ("off", "off", "standalone", False),
+            ("center", "qwen", "center", False),
+            ("node", "qwen", "node", False),
+            ("standalone", "qwen", "standalone", True),
+        ]
+        for label, env_val, role, want_spawn in cases:
+            with self.subTest(case=label):
+                env = {} if env_val is None else {"IMAGEHUB_PRELOAD": env_val}
+                with mock.patch.dict(os.environ, env, clear=False):
+                    if env_val is None:
+                        os.environ.pop("IMAGEHUB_PRELOAD", None)
+                    with mock.patch.object(imagehub, "APP_ROLE", role), \
+                            mock.patch.object(imagehub.threading, "Thread") as th:
+                        if want_spawn:
+                            th.return_value.start = mock.Mock()
+                        imagehub._on_startup_preload()
+                        if want_spawn:
+                            self.assertEqual(th.call_count, 1)
+                            th.return_value.start.assert_called_once_with()
+                        else:
+                            self.assertEqual(th.call_count, 0)
+
+    def test_preload_disabled_by_default(self):
+        """未显式设置 IMAGEHUB_PRELOAD 时启动预加载默认关闭。"""
+        called = []
+        self.patch(acquire_model=lambda k: called.append(k),
+                   _tts_json=lambda path, timeout=5, port=None: None)
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("IMAGEHUB_PRELOAD", None)
+            with mock.patch.object(imagehub, "APP_ROLE", "standalone"):
+                imagehub._preload_default()
+        self.assertEqual(called, [])
+
+    def test_preload_skipped_on_node_role_even_if_env_set(self):
+        """node 角色即使显式设置 IMAGEHUB_PRELOAD 也不执行启动预加载。"""
+        called = []
+        self.patch(acquire_model=lambda k: called.append(k),
+                   _tts_json=lambda path, timeout=5, port=None: None)
+        with mock.patch.dict(os.environ, {"IMAGEHUB_PRELOAD": "qwen"},
+                             clear=False):
+            with mock.patch.object(imagehub, "APP_ROLE", "node"):
+                imagehub._preload_default()
         self.assertEqual(called, [])
 
     def test_stop_preserves_error_when_requested(self):

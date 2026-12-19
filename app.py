@@ -80,7 +80,7 @@ except ImportError:
     # 中心 50 不部署节点 TTS 包；节点缺失该能力时停止路径必须失败关闭。
     safe_kill = None
 
-APP_VERSION = "0.40.19"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.40.20"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-19"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -25933,16 +25933,29 @@ def _clocks_locked():
         return False
 
 
+def _preload_requested_target():
+    """返回启动预加载目标；默认关闭，仅 standalone 且显式配置时返回模型名。"""
+    raw = str(os.environ.get("IMAGEHUB_PRELOAD", "") or "").strip()
+    if raw.lower() in ("", "0", "off"):
+        return None
+    if APP_ROLE in ("center", "node"):
+        return None
+    return raw
+
+
 def _preload_default():
-    """启动后自动加载默认模型（qwen）；等 3.6 就绪且空闲后再加载，避免并发分配显存"""
-    if os.environ.get("IMAGEHUB_PRELOAD", "qwen").strip() in ("", "0", "off"):
+    """启动后自动加载默认模型；默认关闭，仅显式 IMAGEHUB_PRELOAD=<model> 启用。
+
+    center/node 角色由中心租约调度，不执行本地启动预加载，避免重启后
+    自动抢占已被 TTS/其它域租用的 GPU。"""
+    target = _preload_requested_target()
+    if not target:
         return
     if _tts.get("state") in ("ready", "loading") or any(
             _tts_json("/health", timeout=2, port=w["port"])
             for w in TTS_WORKERS):
         logger.info("TTS 已加载/加载中，跳过图像预加载")
         return
-    target = os.environ.get("IMAGEHUB_PRELOAD", "qwen").strip() or "qwen"
     if not _model_enabled(target):
         logger.info(f"预加载目标 {target} 已禁用，跳过预加载")
         return
@@ -26292,6 +26305,8 @@ def api_preload(req: dict, request: Request):
 
 @app.on_event("startup")
 def _on_startup_preload():
+    if not _preload_requested_target():
+        return
     threading.Thread(target=_preload_default, daemon=True).start()
 
 
