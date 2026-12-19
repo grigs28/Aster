@@ -81,7 +81,7 @@ except ImportError:
     # 中心 50 不部署节点 TTS 包；节点缺失该能力时停止路径必须失败关闭。
     safe_kill = None
 
-APP_VERSION = "0.40.25"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.40.26"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-19"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -8729,10 +8729,14 @@ async def _center_forward_authorized(request: Request, call_next, path: str,
                         "tts_queue" in data or "loaded" in data
                         or "tts" in data):
                     agg = await run_in_threadpool(_cluster_tts_queue_snapshot)
+                    control_q = await run_in_threadpool(
+                        _cluster_ocr_paddle_queue_snapshot)
                     data = _merge_cluster_tts_status(
                         data, agg,
                         detail=(str(path or "").rstrip("/")
                                 == "/api/status/detail"))
+                    if isinstance(control_q, dict):
+                        data.update(control_q)
                     _forward_close_and_release(resp, lease.worker_done)
                     out_headers = {k: v for k, v in out_headers.items()
                                    if k.lower() != "content-length"}
