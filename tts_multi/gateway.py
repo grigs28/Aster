@@ -2754,7 +2754,7 @@ def health(request: Request = None):
             current_pool = _pool(model)
             pool = current_pool or _known_group_pool(model, scope)
             if not pool and model != "qwen3-tts":
-                raise HTTPException(400, "group scope 与模型配置不匹配")
+                raise HTTPException(400, "tts_scope_missing: group scope 与模型配置不匹配")
             if current_pool:
                 alive = _alive_workers(model)
                 loaded = _loaded_workers(model)
@@ -2830,7 +2830,7 @@ def queue(request: Request = None):
             current_pool = _pool(model)
             pool = current_pool or _known_group_pool(model, scope)
             if not pool and model != "qwen3-tts":
-                raise HTTPException(400, "group scope 与模型配置不匹配")
+                raise HTTPException(400, "tts_scope_missing: group scope 与模型配置不匹配")
             metrics = _group_metrics_snapshot(model, scope["group_id"])
             scoped_loading = {k: v for k, v in loading.items() if k == model}
             snap["targets"] = {model: {
@@ -3994,7 +3994,7 @@ def unload(req: dict | None = None):
     try:
         if (not _pool(model) and not _known_group_pool(model, scope)
                 and model != "qwen3-tts"):
-            raise HTTPException(400, "group scope 与模型配置不匹配")
+            raise HTTPException(400, "tts_scope_missing: group scope 与模型配置不匹配")
         return _unload_group_inner(req, scope)
     finally:
         _GROUP_SCOPE.reset(tok)
@@ -4033,7 +4033,8 @@ def unblock(req: dict | None = None):
     with _release_op_lock:
         current = _release_op["token"]
         if not current or not hmac.compare_digest(token, current):
-            raise HTTPException(403, "hold_token 不是当前代次所有者")
+            raise HTTPException(
+                403, "tts_hold_token_unknown: hold_token 不是当前代次所有者")
         if _release_op["state"] == "released":
             return dict(_release_op["result"])
         if _release_op["state"] != "held":

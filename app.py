@@ -29926,25 +29926,104 @@ def _tts_gateway_unblock(hold_token):
         raise RuntimeError("TTS 网关未确认 unblock")
 
 
+def _tts_http_error_info(exc):
+    """读取并缓存 HTTPError 响应体中的 detail/code（兼容普通 dict/字符串）。"""
+    cached = getattr(exc, "_tts_http_error_info", None)
+    if isinstance(cached, dict):
+        return cached
+    raw = b""
+    try:
+        fp = getattr(exc, "fp", None)
+        if fp is not None:
+            raw = fp.read(65536)
+            try:
+                fp.seek(0)
+            except Exception:
+                pass
+    except Exception:
+        raw = b""
+    text = ""
+    if isinstance(raw, bytes):
+        text = raw.decode("utf-8", "ignore")
+    elif raw:
+        text = str(raw)
+    detail = ""
+    code = ""
+    obj = None
+    if text.strip():
+        try:
+            obj = json.loads(text)
+        except Exception:
+            obj = None
+    if isinstance(obj, dict):
+        detail = obj.get("detail") or obj.get("message") or ""
+        code = obj.get("code") or obj.get("error") or ""
+        if isinstance(detail, dict):
+            code = code or detail.get("code") or detail.get("error") or ""
+            detail = (detail.get("detail") or detail.get("message")
+                      or detail.get("msg") or "")
+    elif text.strip():
+        detail = text.strip()
+    if not detail:
+        detail = str(getattr(exc, "detail", "") or "")
+    if not code:
+        code = str(getattr(exc, "code_name", "") or "")
+    info = {
+        "text": text,
+        "detail": str(detail or ""),
+        "code": str(code or ""),
+        "msg": str(getattr(exc, "msg", "") or ""),
+    }
+    try:
+        setattr(exc, "_tts_http_error_info", info)
+    except Exception:
+        pass
+    return info
+
+
 def _tts_gateway_scope_missing_error(exc):
-    """网关 scoped queue/health/unload 对已删除配置且无 known scope 的模型
-    返回 HTTP 400（与 qwen 切换判断一致）；只对这类 400 做 skipped 记账。"""
-    return isinstance(exc, urllib.error.HTTPError) and exc.code == 400
+    """只识别网关明确的 scope-missing 400（未知模型/无当前与历史 scope）。
+
+    其它 HTTP 400（scope 畸形/header 不一致/参数校验等）必须 fail-closed，
+    不能被释放/切换当成 skipped。
+    """
+    if not isinstance(exc, urllib.error.HTTPError) or exc.code != 400:
+        return False
+    info = _tts_http_error_info(exc)
+    code = str(info.get("code") or "").strip().lower()
+    if code in ("scope_missing", "tts_scope_missing",
+                "tts_group_scope_missing", "unknown_scope"):
+        return True
+    blob = " ".join((info.get("detail") or "", info.get("text") or "",
+                     info.get("msg") or ""))
+    if ("tts_scope_missing" in blob
+            or "tts_group_scope_missing" in blob):
+        return True
+    # 兼容旧网关 detail 精确语义
+    return "group scope 与模型配置不匹配" in blob
+
 
 def _tts_gateway_unblock_tolerant(hold_token):
-    """清理旧/未确认 hold token：网关明确 403/409（token 未知/已释放）视为
-    不可恢复并受控清理；其它错误仍 fail-closed 上抛。"""
+    """清理旧/未确认 hold token：仅明确“token 不存在/不是当前代次”的
+    403 受控清理；auth/配置错误 403、409 等必须 fail-closed 保留 token。"""
     try:
         _tts_gateway_unblock(hold_token)
         return True
     except urllib.error.HTTPError as e:
         if e.code == 403:
-            # 仅明确 token 不存在/已释放（403）可受控清理；409 可能是
-            # draining/failed 终态未确认，必须保留 token 继续同 token 重试。
-            logger.warning(
-                "TTS 网关旧 hold token 已不存在/已释放（HTTP 403），"
-                "受控清理: %s", str(hold_token)[:16])
-            return True
+            info = _tts_http_error_info(e)
+            code = str(info.get("code") or "").strip().lower()
+            blob = " ".join((info.get("detail") or "",
+                             info.get("text") or "",
+                             info.get("msg") or ""))
+            if (code in ("hold_token_unknown", "unknown_token",
+                         "tts_hold_token_unknown")
+                    or "tts_hold_token_unknown" in blob
+                    or "hold_token 不是当前代次所有者" in blob):
+                logger.warning(
+                    "TTS 网关旧 hold token 已不存在/不是当前代次（HTTP 403），"
+                    "受控清理: %s", str(hold_token)[:16])
+                return True
         raise
 
 
@@ -31218,6 +31297,12 @@ def _tts_internal_group_resolve(request, model=None, *, require_accepting=True,
                 not entry.get("accepting", True)
                 or entry.get("stopping") or entry.get("releasing")):
             raise HTTPException(503, "TTS 组已停止新放置")
+        # 只允许中心 placement 已在本租约注册过的模型（models/used_profiles）。
+        # 未注册模型 fail-closed，绝不静默 merge 进 entry/执行。
+        registered = set(_tts_entry_used_profiles(entry))
+        if meta["model"] not in registered:
+            raise HTTPException(
+                409, "TTS 组模型未在本租约中心 placement 中授权")
         if add_ref:
             # 只读 status/unload（add_ref=False）不得写入 models/counters。
             _tts_entry_merge_profile_locked(entry, meta["model"], profile)
