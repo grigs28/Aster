@@ -183,3 +183,39 @@ def test_proxy_rejects_malformed_or_partial_group_headers(monkeypatch):
         pw.load(_req(h2))
     assert ei2.value.status_code == 400
     assert called == []
+
+
+def test_proxy_forwards_second_model_profile_headers(monkeypatch):
+    posted = []
+    monkeypatch.setattr(pw, "_audio_response",
+                        lambda data, dt, adapter="": FakeResp(
+                            content=data, headers={"X-Test": "1"}))
+
+    def fake_post(url, **kw):
+        posted.append((url, {k.lower(): v
+                             for k, v in (kw.get("headers") or {}).items()}))
+        return FakeResp(content=b"RIFFwav", data={"ok": True})
+
+    monkeypatch.setattr(pw.requests, "post", fake_post)
+    hdr = _headers(model="qwen3-tts", gpus="0", workers="2",
+                   group_id="grp-shared")
+    hdr["X-Aster-Mem-Budget-Mb"] = "256"
+    req = pw.SpeakReq(text="你好", language="Chinese", speaker="Vivian")
+    pw.speak(req, _req(hdr))
+    h = posted[-1][1]
+    assert posted[-1][0] == pw.BFF + "/api/tts/speak"
+    assert h["x-aster-group-id"] == "grp-shared"
+    assert h["x-aster-model"] == "qwen3-tts"
+    assert h["x-aster-gpus"] == "0"
+    assert h["x-aster-workers"] == "2"
+    assert h["x-aster-mem-budget-mb"] == "256"
+    # unload 组回调同样按第二模型 profile 转发
+    posted.clear()
+    out = pw.unload(_req(hdr))
+    assert out["ok"] is True
+    uh = posted[-1][1]
+    assert posted[-1][0] == pw.BFF + "/api/tts/unload"
+    assert uh["x-aster-model"] == "qwen3-tts"
+    assert uh["x-aster-gpus"] == "0"
+    assert uh["x-aster-workers"] == "2"
+    assert uh["x-aster-mem-budget-mb"] == "256"

@@ -3420,3 +3420,1870 @@ def test_minor_group_begin_without_pending_key_keeps_pending_counts(
         assert cur["pending"] == 1
         assert set(cur["waiting_since"]) == {"w2"}
         cur["active"] = 0
+
+
+# ---------------------------------------------------------------------------
+# Task 2（0.40.17）：TTS 节点域级租约多模型支持
+# ---------------------------------------------------------------------------
+
+def _multi_model_center(models_resp):
+    """按请求模型/workers/mem 返回中心 adopt 响应（同一域级 lease）。"""
+    calls = []
+
+    def center(path, payload, timeout=15):
+        calls.append((path, copy.deepcopy(payload)))
+        if path.endswith("/adopt"):
+            m = payload["model"]
+            return {
+                "ok": True, "lease_id": "lease-dom", "epoch": 7,
+                "server_id": "srv-tts", "domain": "TTS", "model": m,
+                "group_id": payload["group_id"], "gpus": list(payload["gpus"]),
+                "workers": payload["workers"],
+                "mem_budget_mb": payload["mem_budget_mb"],
+                "expires_at": time.time() + 1800,
+            }
+        if path.endswith("/release") or path.endswith("/renew"):
+            return {"ok": True}
+        raise AssertionError(path)
+
+    return center, calls
+
+
+def _configure_two_gateway_models(monkeypatch):
+    _configure_model(monkeypatch, "indextts2", [0], {"0": 1}, 1)
+    _configure_model(monkeypatch, "breeze-tts", [0], {"0": 2}, 2)
+    imagehub._settings["tts_models"]["breeze-tts"]["mem"] = 256
+
+
+def test_domain_lease_same_lease_multi_model_adopt_and_request_profile(monkeypatch):
+    _configure_two_gateway_models(monkeypatch)
+    center, calls = _multi_model_center(None)
+    monkeypatch.setattr(imagehub, "_node_center_creds",
+                        lambda: ("https://center", "agent-token"))
+    monkeypatch.setattr(imagehub, "_center_lease_post", center)
+    gid = placement.make_group_id("TTS", [0])
+    ctx_i = imagehub._tts_adopt_placement(
+        _request(_placement_headers(
+            model="indextts2", gpus=(0,), workers=1, mem=0,
+            placement_id="plc_i", request_id="ri", attempt_id="ai")),
+        "indextts2")
+    ctx_b = imagehub._tts_adopt_placement(
+        _request(_placement_headers(
+            model="breeze-tts", gpus=(0,), workers=2, mem=256,
+            placement_id="plc_b", request_id="rb", attempt_id="ab")),
+        "breeze-tts")
+    assert ctx_i["token"] == ctx_b["token"] == "lease-dom:7"
+    assert ctx_b["model"] == "breeze-tts"
+    assert ctx_b["workers"] == 2 and ctx_b["mem_budget_mb"] == 256
+    entry = imagehub._tts_group_snapshot(lease_id="lease-dom")
+    assert entry["group_id"] == gid and entry["gpus"] == [0]
+    assert entry["users"] == 2
+    assert set(entry["models"]) == {"indextts2", "breeze-tts"}
+    assert entry["models"]["indextts2"]["workers"] == 1
+    assert entry["models"]["indextts2"]["mem_budget_mb"] == 0
+    assert entry["models"]["breeze-tts"]["workers"] == 2
+    assert entry["models"]["breeze-tts"]["mem_budget_mb"] == 256
+    # 转发头按当前请求模型 profile，group_id/gpus 为域级租约身份
+    hi = imagehub._tts_group_forward_headers(
+        imagehub._tts_entry_view(entry, "indextts2"))
+    hb = imagehub._tts_group_forward_headers(
+        imagehub._tts_entry_view(entry, "breeze-tts"))
+    assert hi["X-Aster-Group-Id"] == hb["X-Aster-Group-Id"] == gid
+    assert hi["X-Aster-Gpus"] == hb["X-Aster-Gpus"] == "0"
+    assert (hi["X-Aster-Model"], hi["X-Aster-Workers"],
+            hi["X-Aster-Mem-Budget-Mb"]) == ("indextts2", "1", "0")
+    assert (hb["X-Aster-Model"], hb["X-Aster-Workers"],
+            hb["X-Aster-Mem-Budget-Mb"]) == ("breeze-tts", "2", "256")
+    # api_tts_gw 转发第二模型：发请求模型 profile，不变量首模型
+    import asyncio
+    monkeypatch.setattr(imagehub, "_gw_caller",
+                        lambda request: {"name": "admin", "role": "admin"})
+    sent = {}
+
+    class _Resp:
+        status = 200
+        headers = type("H", (), {"items": lambda self: [
+            ("Content-Type", "audio/wav")]})()
+        def read(self, n=None):
+            return b"RIFFwav"
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+
+    monkeypatch.setattr(
+        imagehub._AGENT_OPENER, "open",
+        lambda rq, timeout=None: (sent.update(
+            headers={k.lower(): v for k, v in rq.header_items()},
+            url=rq.full_url) or _Resp()))
+    body = json.dumps({"model": "breeze-tts", "text": "hi"}).encode()
+    hdr = _placement_headers(model="breeze-tts", gpus=(0,), workers=2,
+                             mem=256, placement_id="plc_gw_b")
+    hdr["X-Api-Key"] = "key"
+
+    async def _recv():
+        return {"type": "http.request", "body": body, "more_body": False}
+    scope = {
+        "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1",
+        "method": "POST", "scheme": "https", "path": "/api/tts/gw/api/speak",
+        "raw_path": b"/api/tts/gw/api/speak", "query_string": b"",
+        "headers": [(k.lower().encode(), str(v).encode())
+                    for k, v in hdr.items()],
+        "client": ("127.0.0.1", 1), "server": ("127.0.0.1", 5569),
+        "session": {},
+    }
+    resp = asyncio.run(imagehub.api_tts_gw("api/speak", Request(scope, _recv)))
+    assert resp.status_code == 200
+    assert sent["headers"]["x-aster-group-id"] == gid
+    assert sent["headers"]["x-aster-gpus"] == "0"
+    assert sent["headers"]["x-aster-model"] == "breeze-tts"
+    assert sent["headers"]["x-aster-workers"] == "2"
+    assert sent["headers"]["x-aster-mem-budget-mb"] == "256"
+    # 释放引用后 entry 保留（缓存）
+    imagehub._tts_lease_put("lease-dom:7")
+    entry = imagehub._tts_group_snapshot(lease_id="lease-dom")
+    assert entry["users"] == 1
+    assert [p for p, _ in calls if p.endswith("/adopt")] == [
+        "/api/cluster/lease/adopt"] * 3
+
+
+def test_domain_lease_internal_resolve_and_extra_placements_share_entry(
+        monkeypatch):
+    _configure_two_gateway_models(monkeypatch)
+    center, _ = _multi_model_center(None)
+    monkeypatch.setattr(imagehub, "_node_center_creds",
+                        lambda: ("https://center", "agent-token"))
+    monkeypatch.setattr(imagehub, "_center_lease_post", center)
+    gid = placement.make_group_id("TTS", [0])
+    ctx_i = imagehub._tts_adopt_placement(
+        _request(_placement_headers(
+            model="indextts2", gpus=(0,), workers=1, mem=0,
+            placement_id="plc_i2", request_id="r2", attempt_id="a2")),
+        "indextts2")
+    assert ctx_i["token"] == "lease-dom:7"
+    # 受信内部回调：另一模型同域 gid/gpus 命中同一 lease，校验本地 profile
+    monkeypatch.setattr(imagehub, "NODE_TOKEN", "node-tok")
+    monkeypatch.setattr(imagehub, "TTS_DISPATCH_KEY", "gw-key")
+    req = _request(_trusted_internal_headers(
+        model="breeze-tts", gpus=(0,), workers=2, mem=256))
+    ctx = imagehub._tts_request_group_context(req, "breeze-tts")
+    assert ctx["token"] == "lease-dom:7"
+    assert ctx["model"] == "breeze-tts"
+    assert ctx["entry"]["group_id"] == gid
+    assert ctx["group_map"]["breeze-tts"]["model"] == "breeze-tts"
+    assert ctx["group_map"]["breeze-tts"]["workers"] == 2
+    assert ctx["group_map"]["breeze-tts"]["mem_budget_mb"] == 256
+    entry = imagehub._tts_group_snapshot(lease_id="lease-dom")
+    assert entry["users"] == 2
+    assert set(entry["models"]) == {"indextts2", "breeze-tts"}
+    # 本地 worker/mem 与配置不一致必须拒绝
+    bad = _trusted_internal_headers(
+        model="breeze-tts", gpus=(0,), workers=1, mem=256)
+    with pytest.raises(imagehub.HTTPException) as ei:
+        imagehub._tts_request_group_context(
+            _request(bad), "breeze-tts")
+    assert ei.value.status_code == 409
+    # 额外 placement 同 lease 多模型：两个 placement 都 adopt 同一 entry
+    hdr = _placement_headers(model="indextts2", gpus=(0,), workers=1, mem=0,
+                             placement_id="plc_primary",
+                             request_id="rp", attempt_id="ap")
+    hdr["X-Aster-Extra-Placements"] = json.dumps([{
+        "placement_id": "plc_extra_b", "request_id": "rx",
+        "attempt_id": "ax", "model": "breeze-tts",
+        "group_id": gid, "gpus": [0], "workers": 2, "mem_budget_mb": 256,
+    }])
+    ctx2 = imagehub._tts_request_group_context(_request(hdr), None)
+    assert ctx2["model"] == "indextts2"
+    assert set(ctx2["group_map"]) == {"indextts2", "breeze-tts"}
+    same = ctx2["group_map"]["indextts2"]["id"]
+    assert ctx2["group_map"]["breeze-tts"]["id"] == same
+    assert ctx2["group_map"]["breeze-tts"]["workers"] == 2
+    assert ctx2["extra_tokens"] == ["lease-dom:7"]
+    assert ctx2["token"] == "lease-dom:7"
+    entry = imagehub._tts_group_snapshot(lease_id="lease-dom")
+    assert entry["users"] == 4
+    imagehub._tts_release_ctx_tokens(ctx2)
+    entry = imagehub._tts_group_snapshot(lease_id="lease-dom")
+    assert entry["users"] == 2
+
+
+def test_domain_lease_qwen_prepare_uses_current_specs_and_unloads_gateway(
+        monkeypatch):
+    _configure_two_gateway_models(monkeypatch)
+    _configure_model(monkeypatch, "qwen3-tts", [0], {"0": 1}, 1)
+    monkeypatch.setattr(imagehub, "TTS_WORKERS",
+                        [{"port": 5570, "gpu": 0}])
+    center, _ = _multi_model_center(None)
+    monkeypatch.setattr(imagehub, "_node_center_creds",
+                        lambda: ("https://center", "agent-token"))
+    monkeypatch.setattr(imagehub, "_center_lease_post", center)
+    # 先 adopt 网关模型（首模型 compat），再 adopt qwen 到同一 lease
+    imagehub._tts_adopt_placement(
+        _request(_placement_headers(
+            model="indextts2", gpus=(0,), workers=1, mem=0,
+            placement_id="plc_g1", request_id="rg1", attempt_id="ag1")),
+        "indextts2")
+    imagehub._tts_adopt_placement(
+        _request(_placement_headers(
+            model="qwen3-tts", gpus=(0,), workers=1, mem=0,
+            placement_id="plc_q1", request_id="rq1", attempt_id="aq1")),
+        "qwen3-tts")
+    entry = imagehub._tts_group_snapshot(lease_id="lease-dom")
+    assert entry["model"] == "indextts2"  # 兼容字段仍是首模型
+    assert entry["models"]["qwen3-tts"]["worker_specs"] == [
+        {"port": 5570, "gpu": 0}]
+    monkeypatch.setattr(imagehub, "_wait_asr_idle",
+                        lambda timeout, gpus=None: True)
+    monkeypatch.setattr(imagehub, "_wait_image_idle",
+                        lambda timeout, gpus=None: True)
+    monkeypatch.setattr(imagehub, "_arbiter_acquire", lambda t: True)
+    monkeypatch.setattr(imagehub, "_arbiter_release", lambda: None)
+    monkeypatch.setattr(imagehub, "_asr_active_on_gpus", lambda gpus: 0)
+    monkeypatch.setattr(imagehub, "_asr_groups_users_on_gpus", lambda gpus: 0)
+    monkeypatch.setattr(imagehub, "_tts_all_ready", lambda specs=None: False)
+    monkeypatch.setattr(imagehub, "_image_busy", lambda gpus=None: False)
+    monkeypatch.setattr(imagehub, "_image_release_for_asr",
+                        lambda gpus=None: None)
+    started = []
+    monkeypatch.setattr(
+        imagehub, "_tts_start",
+        lambda timeout=300, specs=None: started.append(
+            [dict(w) for w in (specs or [])]) or True)
+    unloads = []
+    unblocks = []
+
+    def gw_json(path, method="GET", timeout=10, payload=None):
+        if path == "/api/unload":
+            unloads.append(copy.deepcopy(payload))
+            tok = payload["hold_token"]
+            return {"ok": True, "hard": True, "hold": True, "blocked": True,
+                    "skipped": [], "hold_token": tok, "operation_id": tok,
+                    "generation": 1, "models": [payload["model"]]}
+        if path == "/api/unblock":
+            unblocks.append(payload["hold_token"])
+            return {"ok": True, "hold_token": payload["hold_token"]}
+        raise AssertionError(path)
+
+    monkeypatch.setattr(imagehub, "_tts_gateway_json", gw_json)
+    monkeypatch.setattr(imagehub, "_tts_gpu_compute_apps", lambda: [])
+    view = imagehub._tts_entry_view(entry, "qwen3-tts")
+    assert imagehub._tts_group_begin_request(1, view) is True
+    assert started == [[{"port": 5570, "gpu": 0}]]
+    assert len(unloads) == 1
+    up = unloads[0]
+    assert up["model"] == "indextts2"
+    assert up["group_id"] == placement.make_group_id("TTS", [0])
+    assert up["gpus"] == [0]
+    assert up["workers"] == 1 and up["mem_budget_mb"] == 0
+    assert unblocks == [up["hold_token"]]
+    with imagehub._TTS_LEASE_CV:
+        cur = imagehub._TTS_GROUPS["lease-dom"]
+        assert cur["active"] == 1
+        assert cur["model_active"]["qwen3-tts"] == 1
+        assert cur["model_active"]["indextts2"] == 0
+    imagehub._tts_end_request(group=view)
+    with imagehub._TTS_LEASE_CV:
+        cur = imagehub._TTS_GROUPS["lease-dom"]
+        assert cur["active"] == 0
+        assert cur["model_active"]["qwen3-tts"] == 0
+
+
+def test_domain_lease_switch_qwen_to_gateway_stops_local_workers(monkeypatch):
+    _configure_two_gateway_models(monkeypatch)
+    _configure_model(monkeypatch, "qwen3-tts", [0], {"0": 2}, 2)
+    workers = [{"port": 5570, "gpu": 0}, {"port": 5571, "gpu": 0}]
+    monkeypatch.setattr(imagehub, "TTS_WORKERS", workers)
+    center, _ = _multi_model_center(None)
+    monkeypatch.setattr(imagehub, "_node_center_creds",
+                        lambda: ("https://center", "agent-token"))
+    monkeypatch.setattr(imagehub, "_center_lease_post", center)
+    imagehub._tts_adopt_placement(
+        _request(_placement_headers(
+            model="qwen3-tts", gpus=(0,), workers=2, mem=0,
+            placement_id="plc_qs", request_id="rqs", attempt_id="aqs")),
+        "qwen3-tts")
+    imagehub._tts_adopt_placement(
+        _request(_placement_headers(
+            model="indextts2", gpus=(0,), workers=1, mem=0,
+            placement_id="plc_is", request_id="ris", attempt_id="ais")),
+        "indextts2")
+    entry = imagehub._tts_group_snapshot(lease_id="lease-dom")
+    imagehub._tts["workers"] = {
+        5570: {"proc": None, "pid": None, "state": "ready", "error": None,
+               "gpu": 0},
+        5571: {"proc": None, "pid": None, "state": "ready", "error": None,
+               "gpu": 0},
+    }
+    imagehub._tts["state"] = "ready"
+    monkeypatch.setattr(imagehub, "_tts_json",
+                        lambda path, timeout=2, port=None: {"active": 0,
+                                                            "pending": 0})
+    stopped = []
+    monkeypatch.setattr(imagehub, "_tts_stop",
+                        lambda *a, **k: stopped.append(
+                            [dict(w) for w in (k.get("specs") or [])]))
+    monkeypatch.setattr(imagehub, "_tts_local_workers_stopped",
+                        lambda specs=None: True)
+    monkeypatch.setattr(imagehub, "_tts_gpu_compute_apps", lambda: [])
+    view = imagehub._tts_entry_view(entry, "indextts2")
+    assert imagehub._tts_needs_local_qwen_switch(view, [0]) is True
+    assert imagehub._tts_stop_local_workers_for_switch([0], timeout=1) is True
+    assert [w["port"] for w in stopped[0]] == [5570, 5571]
+    assert len(stopped) == 1
+
+
+def test_heartbeat_same_gid_multi_models_independent(monkeypatch):
+    _configure_two_gateway_models(monkeypatch)
+    monkeypatch.setattr(imagehub, "TTS_WORKERS",
+                        [{"port": 5570, "gpu": 2}])
+    center, _ = _multi_model_center(None)
+    monkeypatch.setattr(imagehub, "_node_center_creds",
+                        lambda: ("https://center", "agent-token"))
+    monkeypatch.setattr(imagehub, "_center_lease_post", center)
+    imagehub._tts_adopt_placement(
+        _request(_placement_headers(
+            model="indextts2", gpus=(0,), workers=1, mem=0,
+            placement_id="plc_hi", request_id="rhi", attempt_id="ahi")),
+        "indextts2")
+    imagehub._tts_adopt_placement(
+        _request(_placement_headers(
+            model="breeze-tts", gpus=(0,), workers=2, mem=256,
+            placement_id="plc_hb", request_id="rhb", attempt_id="ahb")),
+        "breeze-tts")
+    gid = placement.make_group_id("TTS", [0])
+    with imagehub._TTS_LEASE_CV:
+        cur = imagehub._TTS_GROUPS["lease-dom"]
+        cur["active"] = 1
+        cur["pending"] = 1
+        cur["model_active"]["breeze-tts"] = 1
+        cur["model_pending"]["breeze-tts"] = 1
+    snap = {"targets": {}, "hot": "breeze-tts", "loading": {},
+            "loading_total": 0, "groups": [
+                {"model": "indextts2", "group_id": gid, "gpus": [0],
+                 "workers": 1, "actual_gpus": [], "loaded": False,
+                 "active": 0, "queue": 0, "oldest_wait_s": 0.0,
+                 "available": True, "placement_adopt": 1,
+                 "center_placement": 1},
+                {"model": "breeze-tts", "group_id": gid, "gpus": [0],
+                 "workers": 2, "actual_gpus": [0], "loaded": True,
+                 "active": 1, "queue": 1, "oldest_wait_s": 3.0,
+                 "available": True, "placement_adopt": 1,
+                 "center_placement": 1},
+            ]}
+    rows = imagehub._node_obs_tts_models(snap)
+    by = {r["model"]: r for r in rows}
+    assert set(by) == {"indextts2", "breeze-tts"}
+    assert by["indextts2"]["group_id"] == by["breeze-tts"]["group_id"] == gid
+    i = by["indextts2"]
+    b = by["breeze-tts"]
+    assert i["loaded"] is False and i["actual_gpus"] == []
+    assert i["available"] is True and i["workers"] == 1
+    assert i["active"] == 0 and i["queue"] == 0
+    assert b["loaded"] is True and b["actual_gpus"] == [0]
+    assert b["available"] is True and b["workers"] == 2
+    assert b["active"] == 1 and b["queue"] == 1
+    for r in rows:
+        assert placement.parse_model_heartbeat(r) is not None
+
+
+def test_heartbeat_qwen_and_gateway_model_shared_lease_not_duplicated(
+        monkeypatch):
+    _configure_model(monkeypatch, "qwen3-tts", [0], {"0": 1}, 1)
+    _configure_model(monkeypatch, "indextts2", [0], {"0": 1}, 1)
+    monkeypatch.setattr(imagehub, "TTS_WORKERS",
+                        [{"port": 5570, "gpu": 0}])
+    center, _ = _multi_model_center(None)
+    monkeypatch.setattr(imagehub, "_node_center_creds",
+                        lambda: ("https://center", "agent-token"))
+    monkeypatch.setattr(imagehub, "_center_lease_post", center)
+    imagehub._tts_adopt_placement(
+        _request(_placement_headers(
+            model="qwen3-tts", gpus=(0,), workers=1, mem=0,
+            placement_id="plc_hq", request_id="rhq", attempt_id="ahq")),
+        "qwen3-tts")
+    imagehub._tts_adopt_placement(
+        _request(_placement_headers(
+            model="indextts2", gpus=(0,), workers=1, mem=0,
+            placement_id="plc_hi2", request_id="rhi2", attempt_id="ahi2")),
+        "indextts2")
+    with imagehub._TTS_LEASE_CV:
+        cur = imagehub._TTS_GROUPS["lease-dom"]
+        cur["active"] = 1
+        cur["model_active"]["qwen3-tts"] = 1
+    imagehub._tts["workers"] = {5570: {
+        "proc": _fake_proc(9100), "pid": 9100, "state": "ready",
+        "error": None, "gpu": 0, "adopted": [], "adopt_scan_unknown": False}}
+    imagehub._tts["state"] = "ready"
+    gid = placement.make_group_id("TTS", [0])
+    snap = {"targets": {}, "hot": None, "loading": {}, "loading_total": 0,
+            "groups": [{"model": "indextts2", "group_id": gid, "gpus": [0],
+                        "workers": 1, "actual_gpus": [], "loaded": False,
+                        "active": 0, "queue": 0, "oldest_wait_s": 0.0,
+                        "available": True, "placement_adopt": 1,
+                        "center_placement": 1}]}
+    rows = imagehub._node_obs_tts_models(snap)
+    by = {r["model"]: r for r in rows}
+    assert set(by) == {"qwen3-tts", "indextts2"}
+    q = by["qwen3-tts"]
+    i = by["indextts2"]
+    assert q["group_id"] == i["group_id"] == gid
+    assert q["loaded"] is True and q["actual_gpus"] == [0]
+    assert q["active"] == 1
+    assert i["loaded"] is False and i["actual_gpus"] == []
+    assert i["active"] == 0 and i["queue"] == 0
+
+
+def test_domain_lease_release_covers_all_models_and_qwen_specs(monkeypatch):
+    _configure_two_gateway_models(monkeypatch)
+    _configure_model(monkeypatch, "qwen3-tts", [0], {"0": 2}, 2)
+    monkeypatch.setattr(imagehub, "TTS_WORKERS",
+                        [{"port": 5570, "gpu": 0},
+                         {"port": 5571, "gpu": 0}])
+    center, center_calls = _multi_model_center(None)
+    monkeypatch.setattr(imagehub, "_node_center_creds",
+                        lambda: ("https://center", "agent-token"))
+    monkeypatch.setattr(imagehub, "_center_lease_post", center)
+    # qwen 先 adopt，验证释放顺序仍先非 qwen 网关模型再 qwen
+    imagehub._tts_adopt_placement(
+        _request(_placement_headers(
+            model="qwen3-tts", gpus=(0,), workers=2, mem=0,
+            placement_id="plc_rq", request_id="rrq", attempt_id="arq")),
+        "qwen3-tts")
+    imagehub._tts_adopt_placement(
+        _request(_placement_headers(
+            model="indextts2", gpus=(0,), workers=1, mem=0,
+            placement_id="plc_ri", request_id="rri", attempt_id="ari")),
+        "indextts2")
+    imagehub._tts_adopt_placement(
+        _request(_placement_headers(
+            model="breeze-tts", gpus=(0,), workers=2, mem=256,
+            placement_id="plc_rb", request_id="rrb", attempt_id="arb")),
+        "breeze-tts")
+    entry = imagehub._tts_group_snapshot(lease_id="lease-dom")
+    gid = entry["group_id"]
+    # 放掉全部引用并触发整组释放
+    imagehub._tts_lease_put("lease-dom:7")
+    imagehub._tts_lease_put("lease-dom:7")
+    imagehub._tts_lease_put("lease-dom:7")
+    retries = []
+    monkeypatch.setattr(imagehub, "_tts_group_start_release_retry",
+                        lambda entry=None: retries.append(copy.deepcopy(entry)))
+    assert imagehub._tts_group_request_release(gid) is True
+    assert len(retries) == 1
+    stopped = []
+    stopped_verify = []
+    monkeypatch.setattr(imagehub, "_tts_stop",
+                        lambda *a, **k: stopped.append(
+                            [dict(w) for w in (k.get("specs") or [])]))
+    monkeypatch.setattr(imagehub, "_tts_local_workers_stopped",
+                        lambda specs=None: stopped_verify.append(
+                            [dict(w) for w in (specs or [])]) or True)
+    monkeypatch.setattr(imagehub, "_tts_gpu_release_verified", lambda _e: True)
+    queue_models, health_models, unloads, unblocks = [], [], [], []
+
+    def gw_json(path, method="GET", timeout=10, payload=None):
+        import urllib.parse as _up
+        if path.startswith("/api/queue"):
+            q = _up.parse_qs(_up.urlsplit(path).query)
+            queue_models.append((q.get("model", [""])[0],
+                                 q.get("workers", [""])[0],
+                                 q.get("mem_budget_mb", [""])[0],
+                                 q.get("group_id", [""])[0]))
+            m = q.get("model", [""])[0]
+            return {"targets": {m: {"active": 0, "waiting": 0}},
+                    "loading_total": 0}
+        if path.startswith("/health"):
+            q = _up.parse_qs(_up.urlsplit(path).query)
+            m = q.get("model", [""])[0]
+            health_models.append((m, q.get("workers", [""])[0],
+                                  q.get("mem_budget_mb", [""])[0]))
+            return {"ok": True, "resident": None, "workers": {m: 0},
+                    "loading_total": 0, "hard_release_budget_s": 120,
+                    "hold_state": "held", "hold_generation": 1,
+                    "blocked": {m: True}}
+        if path == "/api/unload":
+            unloads.append(copy.deepcopy(payload))
+            tok = payload["hold_token"]
+            return {"ok": True, "hold": True, "blocked": True,
+                    "hold_token": tok, "generation": 1, "skipped": []}
+        if path == "/api/unblock":
+            unblocks.append(payload["hold_token"])
+            return {"ok": True, "hold_token": payload["hold_token"]}
+        raise AssertionError(path)
+
+    monkeypatch.setattr(imagehub, "_tts_gateway_json", gw_json)
+    assert imagehub._tts_group_release_current("lease-dom", 7) is True
+    assert imagehub._tts_group_snapshot(lease_id="lease-dom") is None
+    # qwen 本地 worker specs 覆盖该卡全部 worker 并核验全停
+    assert len(stopped) == 1
+    assert [w["port"] for w in stopped[0]] == [5570, 5571]
+    assert stopped_verify and [w["port"] for w in stopped_verify[0]] == [
+        5570, 5571]
+    # 网关各模型按自身 profile 构造 scope 调用
+    unload_by = {u["model"]: u for u in unloads}
+    assert set(unload_by) == {"indextts2", "breeze-tts", "qwen3-tts"}
+    assert [u["model"] for u in unloads][-1] == "qwen3-tts"
+    assert [u["model"] for u in unloads][:2] == ["indextts2", "breeze-tts"]
+    assert unload_by["indextts2"]["workers"] == 1
+    assert unload_by["indextts2"]["mem_budget_mb"] == 0
+    assert unload_by["breeze-tts"]["workers"] == 2
+    assert unload_by["breeze-tts"]["mem_budget_mb"] == 256
+    assert unload_by["qwen3-tts"]["workers"] == 2
+    assert all(u["group_id"] == gid and u["gpus"] == [0]
+               for u in unload_by.values())
+    qset = {x[0] for x in queue_models}
+    assert qset == {"indextts2", "breeze-tts", "qwen3-tts"}
+    assert ("breeze-tts", "2", "256") in [
+        (m, w, mem) for m, w, mem, _ in queue_models
+        if m == "breeze-tts"]
+    hmap = {m: (w, mem) for m, w, mem in health_models}
+    assert hmap["breeze-tts"] == ("2", "256")
+    assert hmap["indextts2"] == ("1", "0")
+    assert hmap["qwen3-tts"] == ("2", "0")
+    assert len(set(unblocks)) == 3
+    assert [c for c in center_calls if c[0].endswith("/release")] == [
+        ("/api/cluster/lease/release",
+         {"lease_id": "lease-dom", "epoch": 7, "domain": "TTS"})]
+
+
+def test_config_convergence_shared_lease_keeps_until_no_model_supports(
+        monkeypatch):
+    _configure_two_gateway_models(monkeypatch)
+    monkeypatch.setattr(imagehub, "TTS_WORKERS",
+                        [{"port": 5570, "gpu": 2}])
+    center, _ = _multi_model_center(None)
+    monkeypatch.setattr(imagehub, "_node_center_creds",
+                        lambda: ("https://center", "agent-token"))
+    monkeypatch.setattr(imagehub, "_center_lease_post", center)
+    imagehub._tts_adopt_placement(
+        _request(_placement_headers(
+            model="indextts2", gpus=(0,), workers=1, mem=0,
+            placement_id="plc_ci", request_id="rci", attempt_id="aci")),
+        "indextts2")
+    imagehub._tts_adopt_placement(
+        _request(_placement_headers(
+            model="breeze-tts", gpus=(0,), workers=2, mem=256,
+            placement_id="plc_cb", request_id="rcb", attempt_id="acb")),
+        "breeze-tts")
+    # 仍有引用（在途）时禁用 indextts2：不得移除在途模型；租约继续保留
+    _configure_model(monkeypatch, "indextts2", [0], {"0": 1}, 1,
+                     enabled=False)
+    imagehub._tts_groups_converge_config()
+    entry = imagehub._tts_group_snapshot(lease_id="lease-dom")
+    assert entry["accepting"] is True
+    assert entry["stopping"] is False and entry["releasing"] is False
+    assert set(entry["models"]) == {"indextts2", "breeze-tts"}
+    # 引用归零后再次收敛：移除禁用的首模型 indextts2，兼容字段同步到 breeze
+    imagehub._tts_lease_put("lease-dom:7")
+    imagehub._tts_lease_put("lease-dom:7")
+    imagehub._tts_groups_converge_config()
+    entry = imagehub._tts_group_snapshot(lease_id="lease-dom")
+    assert entry["accepting"] is True
+    assert entry["stopping"] is False and entry["releasing"] is False
+    assert set(entry["models"]) == {"breeze-tts"}
+    assert entry["model"] == "breeze-tts"
+    assert entry["workers"] == 2 and entry["mem_budget_mb"] == 256
+    assert "indextts2" in entry["used_profiles"]
+    # 再禁用 breeze：无任何启用模型支持该卡集 -> 整组停止新放置进入释放
+    _configure_model(monkeypatch, "breeze-tts", [0], {"0": 2}, 2,
+                     enabled=False)
+    retries = []
+    monkeypatch.setattr(imagehub, "_tts_group_start_release_retry",
+                        lambda entry=None: retries.append(copy.deepcopy(entry)))
+    imagehub._tts_groups_converge_config()
+    entry = imagehub._tts_group_snapshot(lease_id="lease-dom")
+    assert entry["accepting"] is False
+    assert entry["stopping"] is True and entry["releasing"] is True
+    assert entry["models"] == {}
+    # used_profiles 保留曾使用模型用于后续释放/卸载
+    assert set(entry["used_profiles"]) == {"indextts2", "breeze-tts"}
+
+
+# ---------------------------------------------------------------------------
+# Task 2 审查修复补充：C1/C2/I1-I6 与 Minor
+# ---------------------------------------------------------------------------
+
+def _mock_release_gateway(events, model_gens, fail_unload=None,
+                          fail_unblock=None, health_extra=None):
+    import urllib.parse as _up
+    state = {"unload_ok": [], "unblock_fail": set(fail_unblock or ())}
+
+    def gw_json(path, method="GET", timeout=10, payload=None):
+        if path.startswith("/api/queue"):
+            q = _up.parse_qs(_up.urlsplit(path).query)
+            m = q.get("model", [""])[0]
+            events.append(("queue", m, q.get("workers", [""])[0],
+                           q.get("mem_budget_mb", [""])[0]))
+            return {"targets": {m: {"active": 0, "waiting": 0}},
+                    "loading_total": 0}
+        if path.startswith("/health"):
+            q = _up.parse_qs(_up.urlsplit(path).query)
+            m = q.get("model", [""])[0]
+            gen = model_gens.get(m, 1)
+            events.append(("health", m))
+            out = {"ok": True, "resident": None, "workers": {m: 0},
+                   "loading_total": 0, "hard_release_budget_s": 120,
+                   "hold_state": "held", "hold_generation": gen,
+                   "blocked": {m: True}}
+            if health_extra:
+                out.update(health_extra(m))
+            return out
+        if path == "/api/unload":
+            m = payload["model"]
+            events.append(("unload", m, payload["workers"],
+                           payload["mem_budget_mb"], payload["hold_token"]))
+            if fail_unload is not None:
+                r = fail_unload(payload)
+                if r is not None:
+                    raise RuntimeError(r)
+            tok = payload["hold_token"]
+            state["unload_ok"].append(tok)
+            gen = len(state["unload_ok"])
+            model_gens[m] = gen
+            return {"ok": True, "hold": True, "blocked": True,
+                    "hold_token": tok, "generation": gen, "skipped": []}
+        if path == "/api/unblock":
+            tok = payload["hold_token"]
+            if tok in state["unblock_fail"]:
+                state["unblock_fail"].discard(tok)
+                events.append(("unblock_fail", tok))
+                raise RuntimeError("unblock lost")
+            events.append(("unblock", tok))
+            return {"ok": True, "hold_token": tok}
+        raise AssertionError(path)
+
+    return gw_json, state
+
+
+def test_release_order_gateway_before_qwen_and_failure_retry(monkeypatch):
+    _configure_model(monkeypatch, "indextts2", [0], {"0": 1}, 1)
+    _configure_model(monkeypatch, "qwen3-tts", [0], {"0": 2}, 2)
+    monkeypatch.setattr(imagehub, "TTS_WORKERS",
+                        [{"port": 5570, "gpu": 0},
+                         {"port": 5571, "gpu": 0}])
+    center, center_calls = _multi_model_center(None)
+    monkeypatch.setattr(imagehub, "_node_center_creds",
+                        lambda: ("https://center", "agent-token"))
+    monkeypatch.setattr(imagehub, "_center_lease_post", center)
+    # qwen 先 adopt、网关模型后 adopt：释放仍必须先网关后 qwen
+    imagehub._tts_adopt_placement(
+        _request(_placement_headers(
+            model="qwen3-tts", gpus=(0,), workers=2, mem=0,
+            placement_id="plc_oq", request_id="roq", attempt_id="aoq")),
+        "qwen3-tts")
+    imagehub._tts_adopt_placement(
+        _request(_placement_headers(
+            model="indextts2", gpus=(0,), workers=1, mem=0,
+            placement_id="plc_oi", request_id="roi", attempt_id="aoi")),
+        "indextts2")
+    imagehub._tts_lease_put("lease-dom:7")
+    imagehub._tts_lease_put("lease-dom:7")
+    entry = imagehub._tts_group_snapshot(lease_id="lease-dom")
+    gid = entry["group_id"]
+    events = []
+    model_gens = {}
+    fail = {"v": True}
+
+    def fail_unload(payload):
+        if fail["v"] and payload["model"] == "indextts2":
+            return "gateway unload boom"
+        return None
+
+    gw_json, _ = _mock_release_gateway(
+        events, model_gens, fail_unload=fail_unload)
+    monkeypatch.setattr(imagehub, "_tts_gateway_json", gw_json)
+    monkeypatch.setattr(imagehub, "_tts_gpu_release_verified",
+                        lambda _e: True)
+    stopped = []
+    monkeypatch.setattr(
+        imagehub, "_tts_stop",
+        lambda *a, **k: (events.append(("stop",))
+                         or stopped.append(k.get("specs"))))
+    monkeypatch.setattr(imagehub, "_tts_local_workers_stopped",
+                        lambda specs=None: True)
+    monkeypatch.setattr(imagehub, "_tts_group_start_release_retry",
+                        lambda *a, **k: None)
+    assert imagehub._tts_group_request_release(gid) is True
+    # 第一次：非 qwen 网关模型卸载失败 -> 不得停本地 qwen/卸载 qwen/释放中心
+    assert imagehub._tts_group_release_current("lease-dom", 7) is False
+    assert not [e for e in events if e[0] == "stop"]
+    assert not [e for e in events if e[0] == "unload"
+                and e[1] == "qwen3-tts"]
+    assert not [c for c in center_calls if c[0].endswith("/release")]
+    entry = imagehub._tts_group_snapshot(lease_id="lease-dom")
+    assert entry is not None
+    first_tok = entry["hold_tokens"]["indextts2"]["token"]
+    # 第二次：恢复成功后按 indextts2 -> qwen 顺序；本地 stop 位于两者之间
+    fail["v"] = False
+    events.clear()
+    assert imagehub._tts_group_release_current("lease-dom", 7) is True
+    unload_models = [e[1] for e in events if e[0] == "unload"]
+    assert unload_models == ["indextts2", "qwen3-tts"]
+    idx_unload_i = next(i for i, e in enumerate(events)
+                        if e[0] == "unload" and e[1] == "indextts2")
+    idx_stop = next(i for i, e in enumerate(events) if e[0] == "stop")
+    idx_unload_q = next(i for i, e in enumerate(events)
+                        if e[0] == "unload" and e[1] == "qwen3-tts")
+    assert idx_unload_i < idx_stop < idx_unload_q
+    unload_i = next(e for e in events
+                    if e[0] == "unload" and e[1] == "indextts2")
+    assert unload_i[4] == first_tok  # 重试复用同 scope hold token
+    assert [w["port"] for w in stopped[0]] == [5570, 5571]
+    assert [c for c in center_calls if c[0].endswith("/release")] == [
+        ("/api/cluster/lease/release",
+         {"lease_id": "lease-dom", "epoch": 7, "domain": "TTS"})]
+    assert imagehub._tts_group_snapshot(lease_id="lease-dom") is None
+
+
+def test_release_scope_only_used_models_not_unused_local_config(monkeypatch):
+    _configure_model(monkeypatch, "indextts2", [0], {"0": 1}, 1)
+    _configure_model(monkeypatch, "breeze-tts", [0], {"0": 2}, 2,
+                     enabled=True)
+    center, center_calls = _multi_model_center(None)
+    monkeypatch.setattr(imagehub, "_node_center_creds",
+                        lambda: ("https://center", "agent-token"))
+    monkeypatch.setattr(imagehub, "_center_lease_post", center)
+    # 只 adopt indextts2；breeze 虽配置在同卡但从未使用，不得纳入释放范围
+    imagehub._tts_adopt_placement(
+        _request(_placement_headers(
+            model="indextts2", gpus=(0,), workers=1, mem=0,
+            placement_id="plc_u1", request_id="ru1", attempt_id="au1")),
+        "indextts2")
+    imagehub._tts_lease_put("lease-dom:7")
+    entry = imagehub._tts_group_snapshot(lease_id="lease-dom")
+    with imagehub._TTS_LEASE_CV:
+        entry = imagehub._TTS_GROUPS["lease-dom"]
+        entry.update(stopping=True, accepting=False, releasing=True,
+                     release_token="lease-dom:7")
+    events = []
+    model_gens = {}
+    gw_json, _ = _mock_release_gateway(events, model_gens)
+    monkeypatch.setattr(imagehub, "_tts_gateway_json", gw_json)
+    monkeypatch.setattr(imagehub, "_tts_gpu_release_verified", lambda _e: True)
+    monkeypatch.setattr(imagehub, "_tts_stop", lambda *a, **k: None)
+    monkeypatch.setattr(imagehub, "_tts_local_workers_stopped",
+                        lambda specs=None: True)
+    assert imagehub._tts_group_release_current("lease-dom", 7) is True
+    unloaded = [e[1] for e in events if e[0] == "unload"]
+    assert unloaded == ["indextts2"]
+    assert all("breeze-tts" not in str(e) for e in events)
+
+
+def test_release_retry_scope_change_unblocks_old_token_and_ghost(monkeypatch):
+    _configure_model(monkeypatch, "indextts2", [0], {"0": 1}, 1)
+    center, center_calls = _multi_model_center(None)
+    monkeypatch.setattr(imagehub, "_node_center_creds",
+                        lambda: ("https://center", "agent-token"))
+    monkeypatch.setattr(imagehub, "_center_lease_post", center)
+    imagehub._tts_adopt_placement(
+        _request(_placement_headers(
+            model="indextts2", gpus=(0,), workers=1, mem=0,
+            placement_id="plc_s1", request_id="rs1", attempt_id="as1")),
+        "indextts2")
+    imagehub._tts_lease_put("lease-dom:7")
+    with imagehub._TTS_LEASE_CV:
+        cur = imagehub._TTS_GROUPS["lease-dom"]
+        cur.update(stopping=True, accepting=False, releasing=True,
+                   release_token="lease-dom:7")
+    events = []
+    model_gens = {}
+    verify = {"ok": False}
+    gw_json, state = _mock_release_gateway(events, model_gens)
+    monkeypatch.setattr(imagehub, "_tts_gateway_json", gw_json)
+    monkeypatch.setattr(imagehub, "_tts_gpu_release_verified",
+                        lambda _e: verify["ok"])
+    monkeypatch.setattr(imagehub, "_tts_stop", lambda *a, **k: None)
+    monkeypatch.setattr(imagehub, "_tts_local_workers_stopped",
+                        lambda specs=None: True)
+    # 第一次：卸载成功但显存核验失败 -> 中断，token t1 按旧 scope 保存
+    assert imagehub._tts_group_release_current("lease-dom", 7) is False
+    entry = imagehub._tts_group_snapshot(lease_id="lease-dom")
+    rec1 = entry["hold_tokens"]["indextts2"]
+    t1 = rec1["token"]
+    assert rec1["scope"]["workers"] == 1
+    # 新增已消失模型遗留 token，必须最终清理
+    with imagehub._TTS_LEASE_CV:
+        imagehub._TTS_GROUPS["lease-dom"]["hold_tokens"]["ghost"] = {
+            "token": "t_ghost",
+            "scope": {"model": "ghost", "group_id": entry["group_id"],
+                      "gpus": [0], "workers": 1, "mem_budget_mb": 0}}
+    # 配置变更 shape（workers 1 -> 2），重试时先用旧 token unblock 再换新
+    _configure_model(monkeypatch, "indextts2", [0], {"0": 2}, 2)
+    verify["ok"] = True
+    events.clear()
+    # 先让旧 token unblock 失败一次：保留旧 token，不提前换新/不卸载新 scope
+    state["unblock_fail"].add(t1)
+    assert imagehub._tts_group_release_current("lease-dom", 7) is False
+    entry = imagehub._tts_group_snapshot(lease_id="lease-dom")
+    assert entry["hold_tokens"]["indextts2"]["token"] == t1
+    assert not [e for e in events if e[0] == "unload"]
+    events.clear()
+    assert imagehub._tts_group_release_current("lease-dom", 7) is True
+    unm_block = [e for e in events if e[0] == "unblock"]
+    assert any(e[1] == t1 for e in unm_block)
+    assert any(e[1] == "t_ghost" for e in unm_block)
+    unloads = [e for e in events if e[0] == "unload"]
+    assert len(unloads) == 1
+    assert unloads[0][1] == "indextts2"
+    assert unloads[0][2] == 2  # 新 scope workers=2
+    assert unloads[0][4] != t1
+    # 旧 token/ghost 必须在换新卸载前 unblock
+    idx_old_unblock = next(i for i, e in enumerate(events)
+                           if e[0] == "unblock" and e[1] == t1)
+    idx_new_unload = next(i for i, e in enumerate(events)
+                          if e[0] == "unload")
+    assert idx_old_unblock < idx_new_unload
+    assert imagehub._tts_group_snapshot(lease_id="lease-dom") is None
+
+
+def test_switch_hold_token_retry_same_and_scope_change(monkeypatch):
+    _configure_model(monkeypatch, "indextts2", [0], {"0": 1}, 1)
+    center, _ = _multi_model_center(None)
+    monkeypatch.setattr(imagehub, "_node_center_creds",
+                        lambda: ("https://center", "agent-token"))
+    monkeypatch.setattr(imagehub, "_center_lease_post", center)
+    imagehub._tts_adopt_placement(
+        _request(_placement_headers(
+            model="indextts2", gpus=(0,), workers=1, mem=0,
+            placement_id="plc_sh", request_id="rsh", attempt_id="ash")),
+        "indextts2")
+    entry = imagehub._tts_group_snapshot(lease_id="lease-dom")
+    gid = entry["group_id"]
+    unloads = []
+    unblocks = []
+    state = {"fail_unblock": True}
+
+    def gw_json(path, method="GET", timeout=10, payload=None):
+        if path == "/api/unload":
+            unloads.append(copy.deepcopy(payload))
+            tok = payload["hold_token"]
+            return {"ok": True, "hold": True, "blocked": True,
+                    "hold_token": tok, "generation": 1, "skipped": []}
+        if path == "/api/unblock":
+            tok = payload["hold_token"]
+            if state["fail_unblock"]:
+                raise RuntimeError("unblock lost")
+            unblocks.append(tok)
+            return {"ok": True, "hold_token": tok}
+        raise AssertionError(path)
+
+    monkeypatch.setattr(imagehub, "_tts_gateway_json", gw_json)
+    deadline = time.time() + 10
+    assert imagehub._tts_unload_gateway_models_for_qwen(
+        entry, [0], deadline) is False
+    assert len(unloads) == 1
+    t1 = unloads[0]["hold_token"]
+    entry = imagehub._tts_group_snapshot(lease_id="lease-dom")
+    rec = entry["switch_hold_tokens"]["indextts2"]
+    assert rec["token"] == t1
+    assert rec["scope"] == {"model": "indextts2", "group_id": gid,
+                            "gpus": [0], "workers": 1,
+                            "mem_budget_mb": 0}
+    # 同 scope 重试：复用同 token unblock，不重复 unload
+    state["fail_unblock"] = False
+    assert imagehub._tts_unload_gateway_models_for_qwen(
+        entry, [0], deadline) is True
+    assert len(unloads) == 1
+    assert unblocks == [t1]
+    entry = imagehub._tts_group_snapshot(lease_id="lease-dom")
+    assert entry["switch_hold_tokens"] == {}
+    # scope 变化（workers 1 -> 2）：先 unblock 旧 token 再按新 scope unload
+    state["fail_unblock"] = True
+    assert imagehub._tts_unload_gateway_models_for_qwen(
+        entry, [0], deadline) is False
+    t_old = unloads[-1]["hold_token"]
+    entry = imagehub._tts_group_snapshot(lease_id="lease-dom")
+    with imagehub._TTS_LEASE_CV:
+        cur = imagehub._TTS_GROUPS["lease-dom"]
+        cur["models"]["indextts2"]["workers"] = 2
+    state["fail_unblock"] = False
+    unblocks.clear()
+    assert imagehub._tts_unload_gateway_models_for_qwen(
+        entry, [0], deadline) is True
+    assert unblocks[0] == t_old
+    assert len(unloads) == 3
+    assert unloads[-1]["workers"] == 2
+    assert unloads[-1]["hold_token"] != t_old
+    entry = imagehub._tts_group_snapshot(lease_id="lease-dom")
+    assert entry["switch_hold_tokens"] == {}
+
+
+def test_switch_waits_other_models_pending_and_status_probe_fail_closed(
+        monkeypatch):
+    _configure_model(monkeypatch, "qwen3-tts", [0], {"0": 1}, 1)
+    _configure_model(monkeypatch, "indextts2", [0], {"0": 1}, 1)
+    monkeypatch.setattr(imagehub, "TTS_WORKERS",
+                        [{"port": 5570, "gpu": 0}])
+    center, _ = _multi_model_center(None)
+    monkeypatch.setattr(imagehub, "_node_center_creds",
+                        lambda: ("https://center", "agent-token"))
+    monkeypatch.setattr(imagehub, "_center_lease_post", center)
+    imagehub._tts_adopt_placement(
+        _request(_placement_headers(
+            model="qwen3-tts", gpus=(0,), workers=1, mem=0,
+            placement_id="plc_pq", request_id="rpq", attempt_id="apq")),
+        "qwen3-tts")
+    imagehub._tts_adopt_placement(
+        _request(_placement_headers(
+            model="indextts2", gpus=(0,), workers=1, mem=0,
+            placement_id="plc_pi", request_id="rpi", attempt_id="api")),
+        "indextts2")
+    entry = imagehub._tts_group_snapshot(lease_id="lease-dom")
+    imagehub._tts["workers"] = {
+        5570: {"proc": None, "pid": None, "state": "ready",
+               "error": None, "gpu": 0}}
+    imagehub._tts["state"] = "ready"
+    stopped = []
+    monkeypatch.setattr(imagehub, "_tts_stop",
+                        lambda *a, **k: stopped.append(k.get("specs")))
+    monkeypatch.setattr(imagehub, "_tts_local_workers_stopped",
+                        lambda specs=None: True)
+    # 其它模型 pending 未归零：切换必须等待超时失败，不能停 worker
+    with imagehub._TTS_LEASE_CV:
+        cur = imagehub._TTS_GROUPS["lease-dom"]
+        cur["model_pending"]["qwen3-tts"] = 1
+        cur["pending"] = 1
+    assert imagehub._tts_stop_local_workers_for_switch(
+        [0], timeout=0.12, entry=entry, model="indextts2") is False
+    assert stopped == []
+    with imagehub._TTS_LEASE_CV:
+        cur = imagehub._TTS_GROUPS["lease-dom"]
+        cur["model_pending"]["qwen3-tts"] = 0
+        cur["pending"] = 0
+    # /api/status 探针失败/非 dict：fail-closed busy，不得停 worker
+    monkeypatch.setattr(imagehub, "_tts_json",
+                        lambda path, timeout=2, port=None: None)
+    assert imagehub._tts_stop_local_workers_for_switch(
+        [0], timeout=0.5, entry=entry, model="indextts2") is False
+    monkeypatch.setattr(imagehub, "_tts_json",
+                        lambda path, timeout=2, port=None: "bad-probe")
+    assert imagehub._tts_stop_local_workers_for_switch(
+        [0], timeout=0.5, entry=entry, model="indextts2") is False
+    assert stopped == []
+    # 正常空闲后停止；GPU 残留核验失败必须 fail-closed
+    monkeypatch.setattr(imagehub, "_tts_json",
+                        lambda path, timeout=2, port=None: {"active": 0,
+                                                            "pending": 0})
+    monkeypatch.setattr(imagehub, "_tts_gpu_compute_apps",
+                        lambda: [(9001, 0)])
+    monkeypatch.setattr(imagehub, "_read_proc_argv",
+                        lambda pid: ["python", "-m", "tts_service.app"])
+    assert imagehub._tts_stop_local_workers_for_switch(
+        [0], timeout=0.5, entry=entry, model="indextts2") is False
+    assert len(stopped) == 1
+    monkeypatch.setattr(imagehub, "_tts_gpu_compute_apps", lambda: [])
+    assert imagehub._tts_stop_local_workers_for_switch(
+        [0], timeout=0.5, entry=entry, model="indextts2") is True
+    # _tts_group_begin_request 侧：其它模型 pending 时同样超时不启动
+    monkeypatch.setattr(imagehub, "_wait_asr_idle",
+                        lambda timeout, gpus=None: True)
+    monkeypatch.setattr(imagehub, "_wait_image_idle",
+                        lambda timeout, gpus=None: True)
+    monkeypatch.setattr(imagehub, "_arbiter_acquire", lambda t: True)
+    monkeypatch.setattr(imagehub, "_arbiter_release", lambda: None)
+    monkeypatch.setattr(imagehub, "_asr_active_on_gpus", lambda gpus: 0)
+    monkeypatch.setattr(imagehub, "_asr_groups_users_on_gpus", lambda gpus: 0)
+    monkeypatch.setattr(imagehub, "_tts_all_ready", lambda specs=None: False)
+    monkeypatch.setattr(imagehub, "_image_busy", lambda gpus=None: False)
+    monkeypatch.setattr(imagehub, "_image_release_for_asr",
+                        lambda gpus=None: None)
+    starts = []
+    monkeypatch.setattr(
+        imagehub, "_tts_start",
+        lambda timeout=300, specs=None: starts.append(specs) or True)
+    with imagehub._TTS_LEASE_CV:
+        imagehub._TTS_GROUPS["lease-dom"]["model_pending"]["indextts2"] = 1
+    view = imagehub._tts_entry_view(entry, "qwen3-tts")
+    assert imagehub._tts_group_begin_request(0.12, view) is False
+    assert starts == []
+    assert "让路超时" in (imagehub._tts.get("error") or "")
+
+
+def test_converge_in_flight_keeps_model_and_disabled_release_scope(
+        monkeypatch):
+    _configure_model(monkeypatch, "indextts2", [0], {"0": 1}, 1)
+    _configure_model(monkeypatch, "breeze-tts", [0], {"0": 2}, 2)
+    monkeypatch.setattr(imagehub, "TTS_WORKERS",
+                        [{"port": 5570, "gpu": 2}])
+    center, center_calls = _multi_model_center(None)
+    monkeypatch.setattr(imagehub, "_node_center_creds",
+                        lambda: ("https://center", "agent-token"))
+    monkeypatch.setattr(imagehub, "_center_lease_post", center)
+    imagehub._tts_adopt_placement(
+        _request(_placement_headers(
+            model="indextts2", gpus=(0,), workers=1, mem=0,
+            placement_id="plc_ci2", request_id="rci2", attempt_id="aci2")),
+        "indextts2")
+    imagehub._tts_adopt_placement(
+        _request(_placement_headers(
+            model="breeze-tts", gpus=(0,), workers=2, mem=0,
+            placement_id="plc_cb2", request_id="rcb2", attempt_id="acb2")),
+        "breeze-tts")
+    imagehub._tts_lease_put("lease-dom:7")
+    imagehub._tts_lease_put("lease-dom:7")
+    # breeze 有在途 active：禁用 breeze 时不得移除，且保留租约（indextts2 仍支持）
+    with imagehub._TTS_LEASE_CV:
+        cur = imagehub._TTS_GROUPS["lease-dom"]
+        cur["model_active"]["breeze-tts"] = 1
+        cur["active"] = 1
+    _configure_model(monkeypatch, "breeze-tts", [0], {"0": 2}, 2,
+                     enabled=False)
+    imagehub._tts_groups_converge_config()
+    entry = imagehub._tts_group_snapshot(lease_id="lease-dom")
+    assert entry["stopping"] is False and entry["releasing"] is False
+    assert "breeze-tts" in entry["models"]
+    # active 归零后再收敛：breeze 移除但仍保留在 used_profiles
+    with imagehub._TTS_LEASE_CV:
+        cur = imagehub._TTS_GROUPS["lease-dom"]
+        cur["model_active"]["breeze-tts"] = 0
+        cur["active"] = 0
+    imagehub._tts_groups_converge_config()
+    entry = imagehub._tts_group_snapshot(lease_id="lease-dom")
+    assert set(entry["models"]) == {"indextts2"}
+    assert "breeze-tts" in entry["used_profiles"]
+    # 全部禁用后收敛 -> 整组 releasing，release scope 仍包含曾使用的 breeze
+    _configure_model(monkeypatch, "indextts2", [0], {"0": 1}, 1,
+                     enabled=False)
+    imagehub._tts_groups_converge_config()
+    entry = imagehub._tts_group_snapshot(lease_id="lease-dom")
+    assert entry["stopping"] is True and entry["releasing"] is True
+    assert entry["models"] == {}
+    events = []
+    gw_json, _ = _mock_release_gateway(events, {})
+    monkeypatch.setattr(imagehub, "_tts_gateway_json", gw_json)
+    monkeypatch.setattr(imagehub, "_tts_gpu_release_verified", lambda _e: True)
+    monkeypatch.setattr(imagehub, "_tts_stop", lambda *a, **k: None)
+    monkeypatch.setattr(imagehub, "_tts_local_workers_stopped",
+                        lambda specs=None: True)
+    assert imagehub._tts_group_release_current("lease-dom", 7) is True
+    unloaded = {e[1] for e in events if e[0] == "unload"}
+    assert unloaded == {"indextts2", "breeze-tts"}
+    assert [c for c in center_calls if c[0].endswith("/release")]
+
+
+def test_item_group_without_extra_placement_rejects_cross_model(monkeypatch):
+    _configure_model(monkeypatch, "indextts2", [0], {"0": 1}, 1)
+    _configure_model(monkeypatch, "breeze-tts", [0], {"0": 2}, 2)
+    center, _ = _multi_model_center(None)
+    monkeypatch.setattr(imagehub, "_node_center_creds",
+                        lambda: ("https://center", "agent-token"))
+    monkeypatch.setattr(imagehub, "_center_lease_post", center)
+    imagehub._tts_adopt_placement(
+        _request(_placement_headers(
+            model="indextts2", gpus=(0,), workers=1, mem=0,
+            placement_id="plc_ig", request_id="rig", attempt_id="aig")),
+        "indextts2")
+    entry = imagehub._tts_group_snapshot(lease_id="lease-dom")
+    view_i = imagehub._tts_entry_view(entry, "indextts2")
+    assert imagehub._tts_item_group(
+        "indextts2", entry, {"indextts2": view_i}) is view_i
+    # 未在本请求 group_map/extra placement 授权的其它模型必须拒绝
+    with pytest.raises(imagehub.HTTPException) as ei:
+        imagehub._tts_item_group("breeze-tts", entry, {"indextts2": view_i})
+    assert ei.value.status_code == 503
+    # 即使 entry.models 有该模型，也不得 fallback 放行
+    with imagehub._TTS_LEASE_CV:
+        imagehub._TTS_GROUPS["lease-dom"]["models"]["breeze-tts"] = {
+            "workers": 2, "mem_budget_mb": 0, "worker_specs": []}
+    with pytest.raises(imagehub.HTTPException) as ei2:
+        imagehub._tts_item_group("breeze-tts", entry, None)
+    assert ei2.value.status_code == 503
+    # 无 group_map 时模型与 entry 当前 model 一致仍允许兼容
+    assert imagehub._tts_item_group("indextts2", entry, None).get(
+        "model") == "indextts2"
+
+
+def test_internal_callback_missing_mem_and_readonly_no_merge(monkeypatch):
+    _configure_model(monkeypatch, "indextts2", [0], {"0": 1}, 1)
+    imagehub._settings["tts_models"]["indextts2"]["mem"] = 512
+    _configure_model(monkeypatch, "breeze-tts", [0], {"0": 2}, 2)
+    imagehub._settings["tts_models"]["breeze-tts"]["mem"] = 256
+    center, _ = _multi_model_center(None)
+    monkeypatch.setattr(imagehub, "_node_center_creds",
+                        lambda: ("https://center", "agent-token"))
+    monkeypatch.setattr(imagehub, "_center_lease_post", center)
+    imagehub._tts_adopt_placement(
+        _request(_placement_headers(
+            model="indextts2", gpus=(0,), workers=1, mem=512,
+            placement_id="plc_mm", request_id="rmm", attempt_id="amm")),
+        "indextts2")
+    monkeypatch.setattr(imagehub, "NODE_TOKEN", "node-tok")
+    monkeypatch.setattr(imagehub, "TTS_DISPATCH_KEY", "gw-key")
+    gid = placement.make_group_id("TTS", [0])
+    # 缺省 mem 头（不回退强制 0==512）：内部回调应通过且 profile 记录真实 mem
+    hdr = _trusted_internal_headers(model="indextts2", gpus=(0,), workers=1)
+    hdr.pop("X-Aster-Mem-Budget-Mb", None)
+    ctx = imagehub._tts_request_group_context(_request(hdr), "indextts2")
+    assert ctx["token"] == "lease-dom:7"
+    assert ctx["profile"]["mem_budget_mb"] == 512
+    assert ctx["group_map"]["indextts2"]["mem_budget_mb"] == 512
+    # 显式携带错误 mem 仍必须拒绝
+    bad = _trusted_internal_headers(model="indextts2", gpus=(0,), workers=1)
+    bad["X-Aster-Mem-Budget-Mb"] = "999"
+    with pytest.raises(imagehub.HTTPException) as ei:
+        imagehub._tts_request_group_context(_request(bad), "indextts2")
+    assert ei.value.status_code == 409
+    # 只读 add_ref=False：校验通过但不写 entry.models/counters/users
+    with imagehub._TTS_LEASE_CV:
+        cur = imagehub._TTS_GROUPS["lease-dom"]
+        before_models = copy.deepcopy(cur["models"])
+        before_active = copy.deepcopy(cur["model_active"])
+        before_pending = copy.deepcopy(cur["model_pending"])
+        before_users = int(cur["users"])
+    roi = _trusted_internal_headers(model="breeze-tts", gpus=(0,), workers=2,
+                                    mem=256)
+    res = imagehub._tts_internal_group_resolve(
+        _request(roi), "breeze-tts", require_accepting=False,
+        add_ref=False)
+    assert res["entry"]["id"] == "lease-dom"
+    assert res["profile"]["workers"] == 2
+    assert res["profile"]["mem_budget_mb"] == 256
+    with imagehub._TTS_LEASE_CV:
+        cur = imagehub._TTS_GROUPS["lease-dom"]
+        assert cur["models"] == before_models
+        assert cur["model_active"] == before_active
+        assert cur["model_pending"] == before_pending
+        assert int(cur["users"]) == before_users
+
+
+def test_adopt_shape_conflict_same_epoch_creates_releasable_orphan(
+        monkeypatch):
+    _configure_model(monkeypatch, "qwen3-tts", [0], {"0": 1}, 1)
+    _configure_model(monkeypatch, "cosyvoice3", [1], {"1": 1}, 1)
+    monkeypatch.setattr(imagehub, "TTS_WORKERS",
+                        [{"port": 5570, "gpu": 0}])
+    monkeypatch.setattr(imagehub, "_node_center_creds",
+                        lambda: ("https://center", "agent-token"))
+
+    def center(path, payload, timeout=15):
+        if path.endswith("/adopt"):
+            m = payload["model"]
+            return {"ok": True, "lease_id": "lease-dom", "epoch": 7,
+                    "server_id": "srv-tts", "domain": "TTS", "model": m,
+                    "group_id": payload["group_id"],
+                    "gpus": list(payload["gpus"]),
+                    "workers": payload["workers"],
+                    "mem_budget_mb": payload["mem_budget_mb"],
+                    "expires_at": time.time() + 1800}
+        if path.endswith("/release") or path.endswith("/renew"):
+            return {"ok": True}
+        raise AssertionError(path)
+
+    monkeypatch.setattr(imagehub, "_center_lease_post", center)
+    retries = []
+    monkeypatch.setattr(imagehub, "_tts_group_start_release_retry",
+                        lambda entry=None: retries.append(entry))
+    imagehub._tts_adopt_placement(
+        _request(_placement_headers(
+            model="qwen3-tts", gpus=(0,), workers=1, mem=0,
+            placement_id="plc_sc1", request_id="rsc1", attempt_id="asc1")),
+        "qwen3-tts")
+    # 中心成功返回同 lease/epoch 但形状不同（gpu1/cosyvoice3）
+    with pytest.raises(imagehub.HTTPException) as ei:
+        imagehub._tts_adopt_placement(
+            _request(_placement_headers(
+                model="cosyvoice3", gpus=(1,), workers=1, mem=0,
+                placement_id="plc_sc2", request_id="rsc2", attempt_id="asc2")),
+            "cosyvoice3")
+    assert not isinstance(ei.value, imagehub._TTSNotAdmitted)
+    assert ei.value.status_code in (409, 503)
+    # 既有非孤儿账本不被破坏
+    old = imagehub._tts_group_snapshot(lease_id="lease-dom")
+    assert old["model"] == "qwen3-tts" and old["users"] == 1
+    # 存在隔离可释放孤儿，并已触发 release retry
+    orphans = [e for e in imagehub._TTS_GROUPS.values()
+               if e.get("orphan_only") and e.get("id") == "lease-dom"
+               and int(e.get("epoch") or 0) == 7]
+    assert len(orphans) == 1
+    assert orphans[0]["releasing"] is True
+    assert orphans[0]["accepting"] is False and orphans[0]["users"] == 0
+    assert retries and retries[-1]["orphan_only"] is True
+
+
+def test_entry_view_forward_headers_missing_profile_fail_closed(monkeypatch):
+    _configure_model(monkeypatch, "indextts2", [0], {"0": 1}, 1)
+    center, _ = _multi_model_center(None)
+    monkeypatch.setattr(imagehub, "_node_center_creds",
+                        lambda: ("https://center", "agent-token"))
+    monkeypatch.setattr(imagehub, "_center_lease_post", center)
+    imagehub._tts_adopt_placement(
+        _request(_placement_headers(
+            model="indextts2", gpus=(0,), workers=1, mem=0,
+            placement_id="plc_vf", request_id="rvf", attempt_id="avf")),
+        "indextts2")
+    entry = imagehub._tts_group_snapshot(lease_id="lease-dom")
+    with pytest.raises(imagehub.HTTPException) as ei:
+        imagehub._tts_entry_view(entry, "breeze-tts")
+    assert ei.value.status_code == 503
+    with pytest.raises(imagehub.HTTPException) as ei2:
+        imagehub._tts_group_forward_headers(entry, "breeze-tts")
+    assert ei2.value.status_code == 503
+    # 合法模型仍可正常构造视图与头
+    view = imagehub._tts_entry_view(entry, "indextts2")
+    assert imagehub._tts_group_forward_headers(view)["X-Aster-Model"] == \
+        "indextts2"
+
+
+def test_heartbeat_skips_malformed_ledger_entry(monkeypatch):
+    _configure_model(monkeypatch, "qwen3-tts", [0], {"0": 1}, 1)
+    monkeypatch.setattr(imagehub, "TTS_WORKERS",
+                        [{"port": 5570, "gpu": 0}])
+    center, _ = _multi_model_center(None)
+    monkeypatch.setattr(imagehub, "_node_center_creds",
+                        lambda: ("https://center", "agent-token"))
+    monkeypatch.setattr(imagehub, "_center_lease_post", center)
+    imagehub._tts_adopt_placement(
+        _request(_placement_headers(
+            model="qwen3-tts", gpus=(0,), workers=1, mem=0,
+            placement_id="plc_hb2", request_id="rhb2", attempt_id="ahb2")),
+        "qwen3-tts")
+    gid = placement.make_group_id("TTS", [0])
+    with imagehub._TTS_LEASE_CV:
+        imagehub._TTS_GROUPS["bad-ledger"] = {
+            "id": "bad-ledger", "epoch": 1, "group_id": gid,
+            "gpus": [0], "model": "qwen3-tts",
+            "active": "not-an-int", "pending": {}, "users": None,
+            "models": {"qwen3-tts": {"workers": 1}},
+        }
+    rows = imagehub._tts_groups_obs_snapshot()
+    assert len(rows) == 1 and rows[0]["group_id"] == gid
+    entries = imagehub._node_obs_tts_models(
+        {"targets": {}, "hot": None, "loading": {}, "loading_total": 0,
+         "groups": []})
+    assert len(entries) == 1
+    assert placement.parse_model_heartbeat(entries[0]) is not None
+
+
+def test_second_model_profile_in_design_clone_and_batch(monkeypatch):
+    _configure_model(monkeypatch, "indextts2", [0], {"0": 1}, 1)
+    _configure_model(monkeypatch, "breeze-tts", [0], {"0": 2}, 2)
+    imagehub._settings["tts_models"]["breeze-tts"]["mem"] = 256
+    imagehub._settings["tts_models"]["qwen3-tts"] = {
+        "enabled": True, "gpus": [0], "workers": 2,
+        "workers_map": {"0": 2}, "cards": 1, "concurrency": 1}
+    monkeypatch.setattr(imagehub, "TTS_WORKERS",
+                        [{"port": 5570, "gpu": 0},
+                         {"port": 5571, "gpu": 0}])
+    center, _ = _multi_model_center(None)
+    monkeypatch.setattr(imagehub, "_node_center_creds",
+                        lambda: ("https://center", "agent-token"))
+    monkeypatch.setattr(imagehub, "_center_lease_post", center)
+    gid = placement.make_group_id("TTS", [0])
+    imagehub._tts_adopt_placement(
+        _request(_placement_headers(
+            model="indextts2", gpus=(0,), workers=1, mem=0,
+            placement_id="plc_p1", request_id="rp1", attempt_id="ap1")),
+        "indextts2")
+    imagehub._tts_adopt_placement(
+        _request(_placement_headers(
+            model="breeze-tts", gpus=(0,), workers=2, mem=256,
+            placement_id="plc_p2", request_id="rp2", attempt_id="ap2")),
+        "breeze-tts")
+    entry = imagehub._tts_group_snapshot(lease_id="lease-dom")
+    gmap = {m: imagehub._tts_entry_view(entry, m)
+            for m in ("indextts2", "breeze-tts")}
+    seen_groups = []
+
+    def fake_gw(path, data, content_type, timeout=1800, group=None):
+        seen_groups.append((path, group, imagehub._tts_group_forward_headers(
+            group) if group is not None else None))
+        if path == "/api/voices/clone":
+            return 200, b'{"id":"gwvoice"}'
+        return 200, b"RIFF"
+
+    monkeypatch.setattr(imagehub, "_gw_post", fake_gw)
+    # design/clone/job 的网关第二模型均应按其 profile 转发
+    imagehub._tts_design_item("breeze-tts", "hi", "Chinese", "温柔",
+                              group=entry, group_map=gmap)
+    imagehub._tts_clone_item("breeze-tts", "hi", "Chinese", b"RIFF", "r",
+                             False, group=entry, group_map=gmap)
+    job = {"group_entry": imagehub._tts_entry_view(entry, "indextts2"),
+           "extra_groups": gmap, "text": "hi", "language": "Chinese",
+           "description": "温柔"}
+    imagehub._tts_job_item("design", job, {"model": "breeze-tts"})
+    speak_calls = [h for p, _g, h in seen_groups if p == "/api/speak"]
+    for h in speak_calls:
+        assert h["X-Aster-Model"] == "breeze-tts"
+        assert h["X-Aster-Workers"] == "2"
+        assert h["X-Aster-Mem-Budget-Mb"] == "256"
+        assert h["X-Aster-Group-Id"] == gid
+        assert h["X-Aster-Gpus"] == "0"
+    # qwen 作为第二模型：batch 使用 qwen profile 的全部 worker ports
+    imagehub._tts_adopt_placement(
+        _request(_placement_headers(
+            model="qwen3-tts", gpus=(0,), workers=2, mem=0,
+            placement_id="plc_pq2", request_id="rpq2", attempt_id="apq2")),
+        "qwen3-tts")
+    monkeypatch.setattr(imagehub, "_tts_authed", lambda *a, **k: True)
+    seen_begin = []
+
+    def fake_begin(timeout=600, group=None):
+        seen_begin.append([dict(w) for w in (group.get("worker_specs")
+                                             or [])])
+        return True
+    monkeypatch.setattr(imagehub, "_tts_begin_request", fake_begin)
+    monkeypatch.setattr(imagehub, "_tts_end_request", lambda group=None: None)
+    ports_seen = []
+    monkeypatch.setattr(
+        imagehub, "_tts_call",
+        lambda method, path, body=None, data=None, content_type=None,
+        timeout=10, port=None: (ports_seen.append(port)
+                                or (200, b'{"items":[]}', b"")))
+    req = imagehub.TTSBatchReq(max_batch_items=1, items=[
+        imagehub.TTSBatchItem(id="i1", variant="custom", text="hi",
+                              speaker="Vivian"),
+        imagehub.TTSBatchItem(id="i2", variant="custom", text="hello",
+                              speaker="Vivian")])
+    resp = imagehub.api_tts_batch(
+        req, _request(_placement_headers(
+            model="qwen3-tts", gpus=(0,), workers=2, mem=0,
+            placement_id="plc_bq")))
+    assert resp.status_code == 200
+    assert seen_begin and [w["port"] for w in seen_begin[0]] == [5570, 5571]
+    assert ports_seen and set(ports_seen) <= {5570, 5571}
+
+
+# ---------------------------------------------------------------------------
+# Task 2 复核第二轮：Critical 1 / Important 2-4
+# ---------------------------------------------------------------------------
+
+def _gw_api_speak_request(model, gpus, workers, mem, placement_id):
+    import asyncio
+
+    async def _recv():
+        body = json.dumps({"model": model, "text": "hi"}).encode()
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    hdr = _placement_headers(model=model, gpus=tuple(gpus), workers=workers,
+                             mem=mem, placement_id=placement_id,
+                             request_id="r-" + placement_id,
+                             attempt_id="a-" + placement_id)
+    hdr["X-Api-Key"] = "key"
+    scope = {
+        "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1",
+        "method": "POST", "scheme": "https", "path": "/api/tts/gw/api/speak",
+        "raw_path": b"/api/tts/gw/api/speak", "query_string": b"",
+        "headers": [(k.lower().encode(), str(v).encode())
+                    for k, v in hdr.items()],
+        "client": ("127.0.0.1", 1), "server": ("127.0.0.1", 5569),
+        "session": {},
+    }
+    return Request(scope, _recv)
+
+
+def test_regression_qwen_used_then_resident_gateway_model_succeeds(
+        monkeypatch):
+    _configure_model(monkeypatch, "qwen3-tts", [0], {"0": 1}, 1)
+    _configure_model(monkeypatch, "indextts2", [0], {"0": 1}, 1)
+    monkeypatch.setattr(imagehub, "TTS_WORKERS",
+                        [{"port": 5570, "gpu": 0}])
+    center, _ = _multi_model_center(None)
+    monkeypatch.setattr(imagehub, "_node_center_creds",
+                        lambda: ("https://center", "agent-token"))
+    monkeypatch.setattr(imagehub, "_center_lease_post", center)
+    imagehub._tts_adopt_placement(
+        _request(_placement_headers(
+            model="qwen3-tts", gpus=(0,), workers=1, mem=0,
+            placement_id="plc_rq1", request_id="rrq1", attempt_id="arq1")),
+        "qwen3-tts")
+    imagehub._tts_adopt_placement(
+        _request(_placement_headers(
+            model="indextts2", gpus=(0,), workers=1, mem=0,
+            placement_id="plc_ri1", request_id="rri1", attempt_id="ari1")),
+        "indextts2")
+    imagehub._tts_lease_put("lease-dom:7")
+    imagehub._tts_lease_put("lease-dom:7")
+    # 模拟 qwen 已使用：本地 worker ready；网关模型合法驻留在同一张卡
+    imagehub._tts["workers"] = {
+        5570: {"proc": None, "pid": None, "state": "ready",
+               "error": None, "gpu": 0}}
+    imagehub._tts["state"] = "ready"
+    monkeypatch.setattr(imagehub, "_tts_json",
+                        lambda path, timeout=2, port=None: {"active": 0,
+                                                            "pending": 0})
+    stopped = []
+    monkeypatch.setattr(imagehub, "_tts_stop",
+                        lambda *a, **k: stopped.append(k.get("specs")))
+    monkeypatch.setattr(imagehub, "_tts_local_workers_stopped",
+                        lambda specs=None: True)
+    # 目标卡上存在网关自己的合法 tts_multi worker：本地 qwen 核验不得误判
+    monkeypatch.setattr(imagehub, "_tts_gpu_compute_apps",
+                        lambda: [(9100, 0)])
+    monkeypatch.setattr(
+        imagehub, "_read_proc_argv",
+        lambda pid: ["python", "-m", "tts_multi.workers.indextts2_worker"])
+    monkeypatch.setattr(imagehub, "_gw_caller",
+                        lambda request: {"name": "admin", "role": "admin"})
+    sent = {}
+
+    class _Resp:
+        status = 200
+        headers = type("H", (), {"items": lambda self: [
+            ("Content-Type", "audio/wav")]})()
+
+        def read(self, n=None):
+            return b"RIFFwav"
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def fake_open(rq, timeout=None):
+        sent["headers"] = {k.lower(): v for k, v in rq.header_items()}
+        return _Resp()
+
+    monkeypatch.setattr(imagehub._AGENT_OPENER, "open", fake_open)
+    import asyncio
+    req = _gw_api_speak_request("indextts2", [0], 1, 0, "plc_gw_res")
+    resp = asyncio.run(imagehub.api_tts_gw("api/speak", req))
+    assert resp.status_code == 200
+    assert sent["headers"]["x-aster-model"] == "indextts2"
+    assert stopped and [w["port"] for w in stopped[0]] == [5570]
+    entry = imagehub._tts_group_snapshot(lease_id="lease-dom")
+    assert entry["active"] == 0 and entry["model_active"]["indextts2"] == 0
+    assert entry["users"] == 0
+
+
+def test_important2_disabled_removed_gateway_model_still_unloaded_before_qwen(
+        monkeypatch):
+    _configure_model(monkeypatch, "qwen3-tts", [0], {"0": 1}, 1)
+    _configure_model(monkeypatch, "indextts2", [0], {"0": 1}, 1)
+    monkeypatch.setattr(imagehub, "TTS_WORKERS",
+                        [{"port": 5570, "gpu": 0}])
+    center, _ = _multi_model_center(None)
+    monkeypatch.setattr(imagehub, "_node_center_creds",
+                        lambda: ("https://center", "agent-token"))
+    monkeypatch.setattr(imagehub, "_center_lease_post", center)
+    imagehub._tts_adopt_placement(
+        _request(_placement_headers(
+            model="indextts2", gpus=(0,), workers=1, mem=0,
+            placement_id="plc_i21", request_id="ri21", attempt_id="ai21")),
+        "indextts2")
+    imagehub._tts_adopt_placement(
+        _request(_placement_headers(
+            model="qwen3-tts", gpus=(0,), workers=1, mem=0,
+            placement_id="plc_q21", request_id="rq21", attempt_id="aq21")),
+        "qwen3-tts")
+    imagehub._tts_lease_put("lease-dom:7")
+    imagehub._tts_lease_put("lease-dom:7")
+    # 禁用 indextts2 并收敛：entry.models 移除它，但 used_profiles 仍保留
+    _configure_model(monkeypatch, "indextts2", [0], {"0": 1}, 1,
+                     enabled=False)
+    imagehub._tts_groups_converge_config()
+    entry = imagehub._tts_group_snapshot(lease_id="lease-dom")
+    assert set(entry["models"]) == {"qwen3-tts"}
+    assert "indextts2" in entry["used_profiles"]
+    view = imagehub._tts_entry_view(entry, "qwen3-tts")
+    assert imagehub._tts_group_has_gateway_models(view) is True
+    monkeypatch.setattr(imagehub, "_wait_asr_idle",
+                        lambda timeout, gpus=None: True)
+    monkeypatch.setattr(imagehub, "_wait_image_idle",
+                        lambda timeout, gpus=None: True)
+    monkeypatch.setattr(imagehub, "_arbiter_acquire", lambda t: True)
+    monkeypatch.setattr(imagehub, "_arbiter_release", lambda: None)
+    monkeypatch.setattr(imagehub, "_asr_active_on_gpus", lambda gpus: 0)
+    monkeypatch.setattr(imagehub, "_asr_groups_users_on_gpus", lambda gpus: 0)
+    monkeypatch.setattr(imagehub, "_tts_all_ready", lambda specs=None: False)
+    monkeypatch.setattr(imagehub, "_image_busy", lambda gpus=None: False)
+    monkeypatch.setattr(imagehub, "_image_release_for_asr",
+                        lambda gpus=None: None)
+    starts = []
+    monkeypatch.setattr(
+        imagehub, "_tts_start",
+        lambda timeout=300, specs=None: starts.append(specs) or True)
+    unloads = []
+
+    def gw_json(path, method="GET", timeout=10, payload=None):
+        if path == "/api/unload":
+            unloads.append(copy.deepcopy(payload))
+            tok = payload["hold_token"]
+            return {"ok": True, "hold": True, "blocked": True,
+                    "hold_token": tok, "generation": 1, "skipped": []}
+        if path == "/api/unblock":
+            return {"ok": True, "hold_token": payload["hold_token"]}
+        raise AssertionError(path)
+
+    monkeypatch.setattr(imagehub, "_tts_gateway_json", gw_json)
+    monkeypatch.setattr(imagehub, "_tts_gpu_compute_apps", lambda: [])
+    assert imagehub._tts_group_begin_request(1, view) is True
+    assert [u["model"] for u in unloads] == ["indextts2"]
+    assert unloads[0]["group_id"] == placement.make_group_id("TTS", [0])
+    assert starts == [[{"port": 5570, "gpu": 0}]]
+
+
+def test_important3_item_uses_removed_first_model_without_placement_rejected(
+        monkeypatch):
+    import tempfile as _tempfile
+    _configure_model(monkeypatch, "indextts2", [0], {"0": 1}, 1)
+    _configure_model(monkeypatch, "breeze-tts", [0], {"0": 2}, 2)
+    center, _ = _multi_model_center(None)
+    monkeypatch.setattr(imagehub, "_node_center_creds",
+                        lambda: ("https://center", "agent-token"))
+    monkeypatch.setattr(imagehub, "_center_lease_post", center)
+    # A=indextts2 先建 lease，B=breeze-tts 后加入同一 lease
+    imagehub._tts_adopt_placement(
+        _request(_placement_headers(
+            model="indextts2", gpus=(0,), workers=1, mem=0,
+            placement_id="plc_a3", request_id="ra3", attempt_id="aa3")),
+        "indextts2")
+    imagehub._tts_adopt_placement(
+        _request(_placement_headers(
+            model="breeze-tts", gpus=(0,), workers=2, mem=0,
+            placement_id="plc_b3", request_id="rb3", attempt_id="ab3")),
+        "breeze-tts")
+    monkeypatch.setattr(imagehub, "_tts_authed", lambda *a, **k: True)
+    monkeypatch.setattr(imagehub, "_req_api_identity",
+                        lambda *a, **k: ("user:1", False))
+    monkeypatch.setattr(imagehub, "_tts_save_result",
+                        lambda *a, **k: ("jid", "f.wav"))
+    monkeypatch.setattr(imagehub, "_wav_duration_bytes", lambda b: 0.1)
+    tmp = _tempfile.mkdtemp(prefix="ref-")
+    refp = tmp + "/ref.wav"
+    open(refp, "wb").write(b"RIFF")
+    monkeypatch.setattr(
+        imagehub, "_load_voice",
+        lambda vid: {"id": vid, "ref_audio": refp, "ref_text": "x",
+                     "name": vid, "owner": "user:1"})
+    monkeypatch.setattr(imagehub, "_tts_voice_meta_visible",
+                        lambda meta, owner, adm: True)
+    gw_groups = []
+
+    def fake_gw(path, data, content_type, timeout=1800, group=None):
+        if path == "/api/voices/clone":
+            return 200, b'{"id":"gwvoice"}'
+        gw_groups.append(group)
+        return 200, b"RIFF"
+
+    monkeypatch.setattr(imagehub, "_gw_post", fake_gw)
+    req = imagehub.TTSSynthReq(text="hi", items=[
+        imagehub.TTSSynthItem(model="indextts2", kind="clone",
+                              voice_id="v_a"),
+        imagehub.TTSSynthItem(model="breeze-tts", kind="clone",
+                              voice_id="v_b")])
+    # 仅 B（breeze）placement，无 A 的 extra placement：A item 必须拒绝
+    out = imagehub.api_tts_synth_group(
+        req, _request(_placement_headers(
+            model="breeze-tts", gpus=(0,), workers=2, mem=0,
+            placement_id="plc_only_b", request_id="rob", attempt_id="aob")))
+    by_model = {it["model"]: it for it in out["items"]}
+    assert "error" in by_model["indextts2"]
+    assert ("缺少" in by_model["indextts2"]["error"]
+            or "placement" in by_model["indextts2"]["error"])
+    assert "error" not in by_model["breeze-tts"]
+    assert gw_groups and all(g.get("model") == "breeze-tts"
+                             for g in gw_groups)
+
+
+def test_important4_load_preload_guard_qwen_pending_and_mark_active(
+        monkeypatch):
+    _configure_model(monkeypatch, "qwen3-tts", [0], {"0": 1}, 1)
+    _configure_model(monkeypatch, "indextts2", [0], {"0": 1}, 1)
+    monkeypatch.setattr(imagehub, "TTS_WORKERS",
+                        [{"port": 5570, "gpu": 0}])
+    monkeypatch.setitem(imagehub._settings, "queue_timeout", 0.15)
+    center, _ = _multi_model_center(None)
+    monkeypatch.setattr(imagehub, "_node_center_creds",
+                        lambda: ("https://center", "agent-token"))
+    monkeypatch.setattr(imagehub, "_center_lease_post", center)
+    imagehub._tts_adopt_placement(
+        _request(_placement_headers(
+            model="qwen3-tts", gpus=(0,), workers=1, mem=0,
+            placement_id="plc_q4", request_id="rq4", attempt_id="aq4")),
+        "qwen3-tts")
+    imagehub._tts_adopt_placement(
+        _request(_placement_headers(
+            model="indextts2", gpus=(0,), workers=1, mem=0,
+            placement_id="plc_i4", request_id="ri4", attempt_id="ai4")),
+        "indextts2")
+    monkeypatch.setattr(imagehub, "_tts_authed", lambda *a, **k: True)
+    monkeypatch.setattr(imagehub, "_require_admin", lambda r: None)
+    # qwen pending 未归零：load/preload 都必须被 switch guard 阻塞并超时 503
+    with imagehub._TTS_LEASE_CV:
+        cur = imagehub._TTS_GROUPS["lease-dom"]
+        cur["model_pending"]["qwen3-tts"] = 1
+        cur["pending"] = 1
+    posted = []
+    monkeypatch.setattr(
+        imagehub, "_gw_post_group",
+        lambda *a, **k: posted.append(1) or (200, b'{"ok":true}'))
+    hdr_l = _placement_headers(model="indextts2", gpus=(0,), workers=1,
+                               mem=0, placement_id="plc_load4")
+    with pytest.raises(imagehub.HTTPException) as ei:
+        imagehub.api_tts_load(_request(hdr_l))
+    assert ei.value.status_code == 503
+    hdr_p = _placement_headers(model="indextts2", gpus=(0,), workers=1,
+                               mem=0, placement_id="plc_pre4")
+    with pytest.raises(imagehub.HTTPException) as ei2:
+        imagehub.api_tts_preload({"model": "indextts2"}, _request(hdr_p))
+    assert ei2.value.status_code == 503
+    assert posted == []
+    with imagehub._TTS_LEASE_CV:
+        cur = imagehub._TTS_GROUPS["lease-dom"]
+        cur["model_pending"]["qwen3-tts"] = 0
+        cur["pending"] = 0
+    # 清空 pending 后：停本地 qwen + GPU 核验 + 请求期间登记 active 再转发
+    imagehub._tts["workers"] = {
+        5570: {"proc": None, "pid": None, "state": "ready",
+               "error": None, "gpu": 0}}
+    imagehub._tts["state"] = "ready"
+    monkeypatch.setattr(imagehub, "_tts_json",
+                        lambda path, timeout=2, port=None: {"active": 0,
+                                                            "pending": 0})
+    stopped = []
+    monkeypatch.setattr(imagehub, "_tts_stop",
+                        lambda *a, **k: stopped.append(k.get("specs")))
+    monkeypatch.setattr(imagehub, "_tts_local_workers_stopped",
+                        lambda specs=None: True)
+    gpu_checks = []
+    monkeypatch.setattr(
+        imagehub, "_tts_gpu_compute_apps",
+        lambda: gpu_checks.append(1) or [])
+
+    def fake_post_group(path, data, content_type, timeout=1800, group=None):
+        with imagehub._TTS_LEASE_CV:
+            cur = imagehub._TTS_GROUPS["lease-dom"]
+            seen_active = cur.get("active")
+            seen_model_active = cur.get("model_active", {}).get("indextts2")
+        posted.append((group.get("model"), seen_active, seen_model_active))
+        return 200, b'{"ok":true}'
+
+    monkeypatch.setattr(imagehub, "_gw_post_group", fake_post_group)
+    hdr_l2 = _placement_headers(model="indextts2", gpus=(0,), workers=1,
+                                mem=0, placement_id="plc_load4b")
+    out = imagehub.api_tts_load(_request(hdr_l2))
+    assert out["ok"] is True
+    assert posted[0] == ("indextts2", 1, 1)
+    assert stopped and gpu_checks
+    entry = imagehub._tts_group_snapshot(lease_id="lease-dom")
+    assert entry["active"] == 0 and entry["model_active"]["indextts2"] == 0
+    # preload 同样登记 active 并走切换/核验
+    posted.clear()
+    imagehub._tts["workers"][5570]["state"] = "ready"
+    hdr_p2 = _placement_headers(model="indextts2", gpus=(0,), workers=1,
+                                mem=0, placement_id="plc_pre4b")
+    out = imagehub.api_tts_preload({"model": "indextts2"}, _request(hdr_p2))
+    assert out["ok"] is True
+    assert posted[0] == ("indextts2", 1, 1)
+    entry = imagehub._tts_group_snapshot(lease_id="lease-dom")
+    assert entry["active"] == 0 and entry["model_active"]["indextts2"] == 0
+
+
+# ---------------------------------------------------------------------------
+# Task 2 复核第三轮：sent hold token / unblock 409 / release scope-skip
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("code", [503, 409])
+def test_switch_unload_http_error_retry_reuses_sent_token(monkeypatch, code):
+    import urllib.error
+    _configure_model(monkeypatch, "indextts2", [0], {"0": 1}, 1)
+    center, _ = _multi_model_center(None)
+    monkeypatch.setattr(imagehub, "_node_center_creds",
+                        lambda: ("https://center", "agent-token"))
+    monkeypatch.setattr(imagehub, "_center_lease_post", center)
+    imagehub._tts_adopt_placement(
+        _request(_placement_headers(
+            model="indextts2", gpus=(0,), workers=1, mem=0,
+            placement_id="plc_http3", request_id="rh3", attempt_id="ah3")),
+        "indextts2")
+    entry = imagehub._tts_group_snapshot(lease_id="lease-dom")
+    gid = entry["group_id"]
+    state = {"fail": True}
+    unloads = []
+    unblocks = []
+
+    def gw_json(path, method="GET", timeout=10, payload=None):
+        if path == "/api/unload":
+            unloads.append(copy.deepcopy(payload))
+            tok = payload["hold_token"]
+            if state["fail"]:
+                state["fail"] = False
+                raise urllib.error.HTTPError(
+                    "http://gw/api/unload", code, "fail", {}, None)
+            return {"ok": True, "hold": True, "blocked": True,
+                    "hold_token": tok, "generation": 1, "skipped": []}
+        if path == "/api/unblock":
+            unblocks.append(payload["hold_token"])
+            return {"ok": True, "hold_token": payload["hold_token"]}
+        raise AssertionError(path)
+
+    monkeypatch.setattr(imagehub, "_tts_gateway_json", gw_json)
+    deadline = time.time() + 10
+    assert imagehub._tts_unload_gateway_models_for_qwen(
+        entry, [0], deadline) is False
+    assert len(unloads) == 1
+    t1 = unloads[0]["hold_token"]
+    entry = imagehub._tts_group_snapshot(lease_id="lease-dom")
+    rec = entry["switch_hold_tokens"]["indextts2"]
+    assert rec["token"] == t1 and rec["state"] == "sent"
+    assert rec["scope"] == {"model": "indextts2", "group_id": gid,
+                            "gpus": [0], "workers": 1,
+                            "mem_budget_mb": 0}
+    # 重试必须复用同 token 重新调 unload，而不是换新 token
+    assert imagehub._tts_unload_gateway_models_for_qwen(
+        entry, [0], deadline) is True
+    assert [u["hold_token"] for u in unloads] == [t1, t1]
+    assert unblocks == [t1]
+    entry = imagehub._tts_group_snapshot(lease_id="lease-dom")
+    assert entry["switch_hold_tokens"] == {}
+
+
+def test_unblock_409_keeps_release_token_and_does_not_finish(monkeypatch):
+    import urllib.error
+    _configure_model(monkeypatch, "indextts2", [0], {"0": 1}, 1)
+    center, center_calls = _multi_model_center(None)
+    monkeypatch.setattr(imagehub, "_node_center_creds",
+                        lambda: ("https://center", "agent-token"))
+    monkeypatch.setattr(imagehub, "_center_lease_post", center)
+    imagehub._tts_adopt_placement(
+        _request(_placement_headers(
+            model="indextts2", gpus=(0,), workers=1, mem=0,
+            placement_id="plc_ub3", request_id="ru3", attempt_id="au3")),
+        "indextts2")
+    imagehub._tts_lease_put("lease-dom:7")
+    with imagehub._TTS_LEASE_CV:
+        imagehub._TTS_GROUPS["lease-dom"].update(
+            stopping=True, accepting=False, releasing=True,
+            release_token="lease-dom:7")
+    events = []
+    gw_json, state = _mock_release_gateway(events, {})
+    base_gw = gw_json
+    ub_calls = []
+
+    def gw_json2(path, method="GET", timeout=10, payload=None):
+        if path == "/api/unblock":
+            ub_calls.append(payload["hold_token"])
+            if len(ub_calls) == 1:
+                raise urllib.error.HTTPError(
+                    "http://gw/api/unblock", 409,
+                    "组 hard 终态尚未确认，不能 unblock", {}, None)
+            return {"ok": True, "hold_token": payload["hold_token"]}
+        return base_gw(path, method=method, timeout=timeout, payload=payload)
+
+    monkeypatch.setattr(imagehub, "_tts_gateway_json", gw_json2)
+    monkeypatch.setattr(imagehub, "_tts_gpu_release_verified", lambda _e: True)
+    monkeypatch.setattr(imagehub, "_tts_stop", lambda *a, **k: None)
+    monkeypatch.setattr(imagehub, "_tts_local_workers_stopped",
+                        lambda specs=None: True)
+    # 第一次：中心已释放但 unblock 409(draining/failed 未确认) -> 不清 token
+    assert imagehub._tts_group_release_current("lease-dom", 7) is False
+    entry = imagehub._tts_group_snapshot(lease_id="lease-dom")
+    assert entry is not None
+    assert entry.get("center_released") is True
+    rec = entry["hold_tokens"]["indextts2"]
+    tok = rec["token"]
+    assert tok
+    assert len(ub_calls) == 1
+    # 第二次：同 token unblock 成功后才结束释放
+    assert imagehub._tts_group_release_current("lease-dom", 7) is True
+    assert ub_calls == [tok, tok]
+    assert imagehub._tts_group_snapshot(lease_id="lease-dom") is None
+    assert [c for c in center_calls if c[0].endswith("/release")] == [
+        ("/api/cluster/lease/release",
+         {"lease_id": "lease-dom", "epoch": 7, "domain": "TTS"})]
+
+
+@pytest.mark.parametrize("mode", ["queue", "health_pre", "unload",
+                                  "health_post"])
+def test_release_scope_missing_used_model_skipped_other_releases(
+        monkeypatch, mode):
+    import urllib.error
+    import urllib.parse as _up
+    _configure_two_gateway_models(monkeypatch)
+    monkeypatch.setattr(imagehub, "TTS_WORKERS",
+                        [{"port": 5570, "gpu": 2}])
+    center, center_calls = _multi_model_center(None)
+    monkeypatch.setattr(imagehub, "_node_center_creds",
+                        lambda: ("https://center", "agent-token"))
+    monkeypatch.setattr(imagehub, "_center_lease_post", center)
+    imagehub._tts_adopt_placement(
+        _request(_placement_headers(
+            model="indextts2", gpus=(0,), workers=1, mem=0,
+            placement_id="plc_sk1", request_id="rsk1", attempt_id="ask1")),
+        "indextts2")
+    imagehub._tts_adopt_placement(
+        _request(_placement_headers(
+            model="breeze-tts", gpus=(0,), workers=2, mem=256,
+            placement_id="plc_sk2", request_id="rsk2", attempt_id="ask2")),
+        "breeze-tts")
+    imagehub._tts_lease_put("lease-dom:7")
+    imagehub._tts_lease_put("lease-dom:7")
+    # 配置删除 indextts2（禁用收敛移除 models，但 used_profiles 保留）
+    _configure_model(monkeypatch, "indextts2", [0], {"0": 1}, 1,
+                     enabled=False)
+    imagehub._tts_groups_converge_config()
+    entry = imagehub._tts_group_snapshot(lease_id="lease-dom")
+    assert "indextts2" in entry["used_profiles"]
+    assert "breeze-tts" in entry["models"]
+    gid = entry["group_id"]
+    monkeypatch.setattr(imagehub, "_tts_group_start_release_retry",
+                        lambda *a, **k: None)
+    assert imagehub._tts_group_request_release(gid) is True
+    events = []
+    health_calls = {"indextts2": 0}
+    model_gens = {}
+
+    def gw_json(path, method="GET", timeout=10, payload=None):
+        if path.startswith("/api/queue"):
+            q = _up.parse_qs(_up.urlsplit(path).query)
+            m = q.get("model", [""])[0]
+            events.append(("queue", m))
+            if m == "indextts2" and mode == "queue":
+                raise urllib.error.HTTPError(
+                    "http://gw/api/queue", 400,
+                    "group scope 与模型配置不匹配", {}, None)
+            return {"targets": {m: {"active": 0, "waiting": 0}},
+                    "loading_total": 0}
+        if path.startswith("/health"):
+            q = _up.parse_qs(_up.urlsplit(path).query)
+            m = q.get("model", [""])[0]
+            events.append(("health", m))
+            if m == "indextts2":
+                health_calls[m] += 1
+                if mode == "health_pre" and health_calls[m] == 1:
+                    raise urllib.error.HTTPError(
+                        "http://gw/health", 400,
+                        "group scope 与模型配置不匹配", {}, None)
+                if mode == "health_post" and health_calls[m] >= 2:
+                    raise urllib.error.HTTPError(
+                        "http://gw/health", 400,
+                        "group scope 与模型配置不匹配", {}, None)
+            gen = model_gens.get(m, 1)
+            return {"ok": True, "resident": None, "workers": {m: 0},
+                    "loading_total": 0, "hard_release_budget_s": 120,
+                    "hold_state": "held", "hold_generation": gen,
+                    "blocked": {m: True}}
+        if path == "/api/unload":
+            m = payload["model"]
+            if m == "indextts2" and mode == "unload":
+                raise urllib.error.HTTPError(
+                    "http://gw/api/unload", 400,
+                    "group scope 与模型配置不匹配", {}, None)
+            tok = payload["hold_token"]
+            events.append(("unload", m, tok))
+            gen = len([e for e in events if e[0] == "unload"]) + 1
+            model_gens[m] = gen
+            return {"ok": True, "hold": True, "blocked": True,
+                    "hold_token": tok, "generation": gen, "skipped": []}
+        if path == "/api/unblock":
+            tok = payload["hold_token"]
+            events.append(("unblock", tok))
+            return {"ok": True, "hold_token": tok}
+        raise AssertionError(path)
+
+    monkeypatch.setattr(imagehub, "_tts_gateway_json", gw_json)
+    monkeypatch.setattr(imagehub, "_tts_gpu_release_verified", lambda _e: True)
+    monkeypatch.setattr(imagehub, "_tts_stop", lambda *a, **k: None)
+    monkeypatch.setattr(imagehub, "_tts_local_workers_stopped",
+                        lambda specs=None: True)
+    assert imagehub._tts_group_release_current("lease-dom", 7) is True
+    assert imagehub._tts_group_snapshot(lease_id="lease-dom") is None
+    unloaded = [e[1] for e in events if e[0] == "unload"]
+    expected_unloaded = (["indextts2", "breeze-tts"]
+                         if mode == "health_post" else ["breeze-tts"])
+    assert unloaded == expected_unloaded
+    assert any(e == ("queue", "indextts2") for e in events)
+    assert [c for c in center_calls if c[0].endswith("/release")] == [
+        ("/api/cluster/lease/release",
+         {"lease_id": "lease-dom", "epoch": 7, "domain": "TTS"})]

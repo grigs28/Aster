@@ -653,6 +653,18 @@ def _unload_model_on_gpus(model, target_gpus, hard=True):
     target = {int(g) for g in target_gpus if not isinstance(g, bool)}
     if not target:
         return True
+    if model in BFF_MANAGED:
+        # BFF 自管 qwen 不依赖网关 scope/pool：任何与目标卡重叠的卸载都必须
+        # 先按目标卡停止并核验 BFF 本地 worker（fail-closed，不误停无关卡）。
+        try:
+            if _bff_tts_unload_gpus(sorted(target), strict=True) is not True:
+                logger.warning("qwen3-tts 目标 GPU %s BFF 卸载未确认",
+                               sorted(target))
+                return False
+        except Exception as e:
+            logger.warning("qwen3-tts 目标 GPU %s BFF 卸载失败: %s",
+                           sorted(target), str(e)[:160])
+            return False
     scopes = [s for s in _model_group_scopes(model)
               if set(int(g) for g in (s.get("gpus") or [])) & target]
     covered_ports = set()
@@ -802,6 +814,13 @@ def _service_ready(model):
                 og = _model_gateway_gpus(other)
                 resident_other = (other in BFF_MANAGED
                                   and _resident["model"] == other)
+                if (other in BFF_MANAGED and scoped_now and not og):
+                    # 网关不知道 BFF 自管 qwen 的组/卡：按当前租约目标卡让
+                    # BFF 停止并核验本地 worker，避免同卡换模型 OOM。
+                    if not _unload_model_on_gpus(other, sorted(tset),
+                                                 hard=True):
+                        return False
+                    continue
                 if not ((og & tset) or (resident_other and not og)):
                     continue
                 if resident_other and not og:
@@ -2452,6 +2471,9 @@ def _hard_release_model(model, initial_errors=(), pool_override=None):
                 scope_ports.update(int(x) for x in
                                    WORKERS[model].get("aux", ()))
         if not scope_ports:
+            if errors:
+                raise RuntimeError(
+                    f"{model} hard 卸载未完成: " + " | ".join(errors))
             if model == "qwen3-tts":
                 return
             raise RuntimeError(f"{model} group scope 无可释放 worker")
@@ -3885,6 +3907,13 @@ def _unload_group_inner(req, scope):
     key = (model, gid)
     attempt = uuid.uuid4().hex
     with _GROUP_HOLDS_LOCK:
+        # 同 gid 不同模型是独立 hold 代次；token 必须全局唯一，避免 unblock
+        # 按 token 查找时命中错误模型/组。
+        for other_key, other in _GROUP_HOLDS.items():
+            if other_key != key and isinstance(other, dict) \
+                    and other.get("token") == token:
+                raise HTTPException(
+                    409, "hold_token 已被其它模型/组释放代次占用")
         ent = _GROUP_HOLDS.get(key)
         state = ent.get("state") if ent else None
         if state in ("draining", "failed", "held"):
@@ -4566,6 +4595,90 @@ class _TtsScheduler(queue_sched.Scheduler):
     def _is_group_target(self, target):
         return _parse_group_target(target) is not None
 
+    def _target_resource_keys(self, target):
+        """组 target 的互斥资源键：域级 group_id + 每个 GPU。"""
+        info = _scoped_target_info(target)
+        parsed = _parse_group_target(target)
+        keys = set()
+        gid = ""
+        gpus = None
+        if isinstance(info, dict):
+            gid = str(info.get("group_id") or "")
+            gpus = info.get("gpus")
+        elif parsed is not None:
+            gid = str(parsed[1] or "")
+        if not gid and parsed is not None:
+            gid = str(parsed[1] or "")
+        if gid:
+            keys.add(("gid", gid))
+        for g in gpus or []:
+            try:
+                if not isinstance(g, bool):
+                    keys.add(("gpu", int(g)))
+            except (TypeError, ValueError):
+                pass
+        return keys or None
+
+    def _group_owners_locked(self):
+        owners = getattr(self, "_group_resource_owners", None)
+        if not isinstance(owners, dict):
+            owners = {}
+            self._group_resource_owners = owners
+        return owners
+
+    def _target_has_work_locked(self, target):
+        if int(self._active.get(target, 0) or 0) > 0:
+            return True
+        q = self._queues.get(target)
+        return bool(q)
+
+    def _group_mutex_ok_locked(self, target):
+        """同域 gid/重叠 GPU 的组 target 互斥（含同租约不同模型/qwen）。
+
+        旧模型 active>0 或仍有 waiting 队列时不得准入其它模型；owner 在
+        active=0 且 waiting=0 后释放，保证切换前旧模型完全排空。
+        """
+        if not self._is_group_target(target):
+            return True
+        keys = self._target_resource_keys(target)
+        if not keys:
+            return True
+        owners = self._group_owners_locked()
+        for k, owner in list(owners.items()):
+            if owner == target:
+                continue
+            owner_active = int(self._active.get(owner, 0) or 0)
+            if (not self._target_has_work_locked(owner)
+                    or (owner_active == 0
+                        and self._effective_blocked(owner))):
+                owners.pop(k, None)
+        # 其它 active 目标与当前目标资源键重叠：不得准入
+        for name, active in list(self._active.items()):
+            if name == target or int(active or 0) <= 0:
+                continue
+            okeys = self._target_resource_keys(name)
+            if okeys is not None and (okeys & keys):
+                return False
+        # 已登记 owner 仍 active 或有 waiting：等待旧模型排空
+        for k in keys:
+            owner = owners.get(k)
+            if owner is not None and owner != target:
+                owner_active = int(self._active.get(owner, 0) or 0)
+                if self._target_has_work_locked(owner) and not (
+                        owner_active == 0
+                        and self._effective_blocked(owner)):
+                    return False
+                owners.pop(k, None)
+        return True
+
+    def _claim_group_owner_locked(self, target):
+        keys = self._target_resource_keys(target)
+        if not keys:
+            return
+        owners = self._group_owners_locked()
+        for k in keys:
+            owners[k] = target
+
     def _group_targets_for_model(self, model):
         names = set(self._queues) | set(self._active)
         out = []
@@ -4626,14 +4739,18 @@ class _TtsScheduler(queue_sched.Scheduler):
         self._active[t.target] = self._active.get(t.target, 0) + t.weight
         if not self._is_group_target(t.target):
             self._current = t.target
+        else:
+            self._claim_group_owner_locked(t.target)
         t._event.set()
 
     def _can_admit(self, target, t):
         if self._effective_blocked(target):
             return False
+        parsed = _parse_group_target(target)
+        if parsed is not None and not self._group_mutex_ok_locked(target):
+            return False
         active = int(self._active.get(target, 0) or 0)
         conc = self._conc(target)
-        parsed = _parse_group_target(target)
         if parsed is None:
             # legacy 整池目标：本 target active 与同模型各组 active 共用同一
             # 物理 worker 容量账本，混合流量合计不超过整池 worker 数。
@@ -4677,6 +4794,13 @@ class _TtsScheduler(queue_sched.Scheduler):
             if self._effective_blocked(name):
                 continue
             q = self._queues.get(name)
+            if not q:
+                continue
+            if not self._group_mutex_ok_locked(name):
+                continue
+            # 先登记 owner 再准入首个 ticket：保证同批/并发另一模型看到旧
+            # 模型 active/waiting 未清空时不会同时放行。
+            self._claim_group_owner_locked(name)
             while q:
                 head = q[0]
                 if not self._can_admit(name, head):

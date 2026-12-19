@@ -506,3 +506,103 @@ def test_group_unload_waits_for_legacy_active_and_isolates_other_group():
     t_other.join(3)
     assert _wait_until(
         lambda: tg._wait_idle_group("cosyvoice3", scope1, timeout=0) is False)
+
+
+# ---------------------------------------------------------------------------
+# Task 2 审查 C1：同域 gid/重叠 GPU 多模型准入互斥串行
+# ---------------------------------------------------------------------------
+
+def test_same_gid_two_models_concurrent_speak_serializes(monkeypatch):
+    gid0 = placement.make_group_id("TTS", [0])
+    entered = []
+    order_lock = threading.Lock()
+    first_entered = threading.Event()
+    release_first = threading.Event()
+    ready_calls = []
+
+    def fake_ready(m):
+        ready_calls.append(m)
+        return True
+
+    monkeypatch.setattr(tg, "_service_ready", fake_ready)
+
+    def fake_pick(model, adapter=""):
+        pool = tg._pool(model)
+        return pool[0] if pool else None
+
+    def fake_post(url, **kw):
+        text = kw["json"]["text"]
+        with order_lock:
+            entered.append(text)
+        if text == "first":
+            first_entered.set()
+            assert release_first.wait(3)
+        return FakeResp(status_code=200, content=b"wav", data={"ok": True})
+
+    monkeypatch.setattr(tg, "_pick_worker_for", fake_pick)
+    monkeypatch.setattr(tg.requests, "post", fake_post)
+    results, errors = {}, {}
+
+    def _run(model, text, hdr):
+        try:
+            r = tg.speak({"model": model, "text": text}, _req(hdr))
+            results[text] = r.status_code
+        except Exception as exc:  # pragma: no cover
+            errors[text] = exc
+
+    hdr_c = _headers(gid0, model="cosyvoice3", gpus="0", workers="1")
+    hdr_m = _headers(gid0, model="moss", gpus="0", workers="1")
+    t1 = threading.Thread(target=_run, args=("cosyvoice3", "first", hdr_c),
+                          daemon=True)
+    t1.start()
+    assert first_entered.wait(3)
+    t2 = threading.Thread(target=_run, args=("moss", "second", hdr_m),
+                          daemon=True)
+    t2.start()
+    tgt_c = tg._group_target_name("cosyvoice3", gid0)
+    tgt_m = tg._group_target_name("moss", gid0)
+    assert _wait_until(
+        lambda: tg._sched.snapshot()["targets"].get(tgt_m, {}).get(
+            "waiting") == 1)
+    time.sleep(0.15)
+    with order_lock:
+        assert entered == ["first"], "同 gid 第二模型不得并行准入/打断在途"
+    snap = tg._sched.snapshot()
+    assert snap["targets"][tgt_c]["active"] == 1
+    assert snap["targets"][tgt_m]["active"] == 0
+    assert snap["targets"][tgt_m]["waiting"] == 1
+    assert ready_calls == ["cosyvoice3"], "旧模型仍在途时不得切换 service_ready"
+    release_first.set()
+    t1.join(3)
+    t2.join(3)
+    assert errors == {}
+    assert results == {"first": 200, "second": 200}
+    assert entered == ["first", "second"]
+    assert ready_calls == ["cosyvoice3", "moss"]
+
+
+def test_scheduler_mutex_waits_old_model_waiting_drained_across_models():
+    tgt_a = "cosyvoice3@group:gA"
+    tgt_b = "moss@group:gB"
+    # 不同 gid 但 GPU 集重叠（gpu0）也必须互斥
+    tg._register_scoped_target(tgt_a, "cosyvoice3", "gA", [0], 1)
+    tg._register_scoped_target(tgt_b, "moss", "gB", [0], 1)
+    ta1 = tg._sched.submit(tgt_a)
+    ta1.wait()
+    ta2 = tg._sched.submit(tgt_a)
+    tb = tg._sched.submit(tgt_b)
+    time.sleep(0.1)
+    assert ta2.state == queue_sched.Ticket.WAITING
+    assert tb.state == queue_sched.Ticket.WAITING
+    ta1.release()
+    assert _wait_until(lambda: ta2.state == queue_sched.Ticket.ADMITTED)
+    # 旧模型仍有 waiting 未排空：第二模型不得准入
+    time.sleep(0.1)
+    assert tb.state == queue_sched.Ticket.WAITING
+    ta2.release()
+    assert _wait_until(lambda: tb.state == queue_sched.Ticket.ADMITTED)
+    tb.release()
+    assert _wait_until(
+        lambda: tg._sched.snapshot()["targets"].get(tgt_b, {}).get(
+            "active") == 0)
+    tg._sched._group_resource_owners = {}
