@@ -1,5 +1,17 @@
 ImageHub
 
+2026-12-19  v0.40.23 GB 级大文件流式传输改造（Agent 0.7.4）：
+- 改动范围：`agent.py`（升 0.7.4，离线签名发布，sha256 `2059c6834572...`）、`app.py`、`forward_spool.py`、新增 `tests/test_agent_streaming_proxy.py`、`tests/test_large_file_streaming_center.py`、更新相关聚焦测试、外部契约文档 §12/§14；版本 `APP_VERSION=0.40.23`/`APP_BUILD=2026-12-19`（代码 HEAD `cde095f`，文档 HEAD `07050bf`，`feat/gpu-pool-p1`）；不修改外部 MinerU/PaddleOCR 控制器程序，不修改外部租约接口；0.40.17 域级租约、0.40.21 组空闲 15 秒退租、0.40.22 优先级让路继续有效。
+- 规则：VID、MinerU/OCR、PADDLEOCR 等数 GB 上传/结果/ZIP/视频下载不再设 64MiB 请求/512MiB 响应固定上限；请求/响应流式转发、不整体读入内存、不静默截断；超时改为分块空闲超时/可配置长超时，磁盘由 `MIN_FREE`（默认 10GiB）水位与显式配额保护；出错明确返回 429/408/502/503，不伪装 `not_admitted`。
+- Agent 0.7.4：代理重写为 `http.client` 分块流式请求/响应（Content-Length/chunked、HTTP/1.1 正确状态行、早响应 401/413/429/503 在发送异常后仍原样转发、Content-Length 短读 RST/报错、keep-alive 错误关闭与 drain 30s deadline、`read1` 小粒度转发、CL+TE/重复 CL 拒绝、响应头去重、TLS CA/3xx 拒绝/头剥离不变）；`IMAGEHUB_AGENT_PROXY_TIMEOUT` 默认 86400s。
+- 中心：`forward_spool` 默认单请求字节上限 0（不限）、全局/单域磁盘配额 0（不限，受 `min_free_bytes` 约束；显式正 env 仍生效）；内存仍 256MiB 有界；请求体超时改分块空闲（默认 30s，上限 86400s）；body 字段扫描超时默认 3600s 且每字段收集条数/字节/非法原因有上限；apikey 提取超时默认 3600s；上游转发超时默认 3600s；生产默认 opener 对文件型大请求体监测早响应并立即读响应；对象内容/VID 下载/远端视频/旧 TTS GET 去除固定 512MiB/8MiB 上限并校验 Content-Length 短读；TTS 批量节点改临时文件+异常安全流式清理，多节点合并临时目录移入 spool 目录并做磁盘水位保护（disk_low_space 统一 429）。未鉴权 JSON body-key 兼容路径仍受匿名暂存默认上限（全局 4GiB/域 1GiB/IP 256MiB；GB 上传请用 Query/Header/Session API Key）。
+- BFF 观测：新增 `IMAGEHUB_NODE_OBSERVE_SKIP_DOMAINS`（逗号分隔如 `OCR,PADDLEOCR`）跳过对应域 BFF 网关 `/health` 与域级心跳上报，避免覆盖外部控制器模型级 `models`；默认空保持旧行为；本次生产未启用（待 MinerU/PA 切换维护窗口按契约配置）。中心 OCR/mineru `workers_map` 本次未改（仍为 1），切换窗口按外部契约调为 2。
+- 外部责任：MinerU/PaddleOCR 节点网关/控制器需按契约同步流式化（不完整缓冲、不设固定上限、不截断）；50 nginx 已在窗口调整大文件入口配置（备份 `.bak-20261219-0.40.22-before-cde095f`）：8443/8088 server `client_max_body_size 0`，location `/` 关闭请求/响应缓冲、`proxy_read_timeout/proxy_send_timeout 86400s`（`/mineru/` 保持 0/3600s）。
+- 独立审查：两轮独立审查（首轮指出早响应被吞 502、扫描器 OOM、TTS BytesIO、旧 TTS GET 8MiB、Agent HTTP/1.0/chunked、匿名 0 语义、apikey 10s 等；二轮指出 CL 短读静默截断、keep-alive 残留 body、anon_ip_would_exceed 0、TTS 临时清理非异常安全等），全部 Critical/Important 修复后复审 **Approved**（仅剩非阻断 Minor，其中合并水位计数/CL 解析复用/文档措辞已同步修复）。
+- 测试：新增/更新聚焦测试（Agent 流式/早响应/短读/keep-alive、中心无固定上限/513MiB 流式对象与视频下载/短读、spool 默认不限/空闲超时/匿名 0/app 预检、扫描器上限、旧 TTS 流式、BFF skip env、对象/OCR 路由回归）均通过；完整 pytest `10 failed / 2103 passed / 637 subtests passed`（10 项恰为既有基线：library_perf 2、tts_bff 2、tts_history 6）。
+- 部署：维护窗口 `/tmp/aster-win-0423.pjm7Hj`：`deploy_idle_gate.py engage --no-ocr-block`（drain `srv-d314847b`/`srv-70`）→ 连续 3 次空闲（期间等待现有 OCR 租约/心跳空闲）→ 50→71→70 部署（备份后缀 `.bak-20261219-0.40.22-before-cde095f`；Agent 备份 `.bak-20261219-0.7.3-before-0.7.4`；签名更新中心 `agent-release.json`/`agent-services.json`）→ 三机 `/api/version=0.40.23`（Agent `/agent/health` 0.7.4；三机 app/forward_spool/agent 哈希一致）、服务 active（仅既有 71/70 `ss` 缺失绑定自检告警与 71 既有启动时本地 Agent 401 告警）→ 部署后连续 3 次空闲 → release 恢复两节点 `drain=false`。
+- 验收边界：Aster/Agent/nginx 的 GB 级流式改造、早响应/短读/资源清理由测试与启动验收覆盖；生产未实际发送数 GB 端到端样本；外部 MinerU/PaddleOCR 控制器尚未按契约改造，GB 端到端需其接入后联调验证，不宣称已上线。
+
 2026-12-19  v0.40.22 71 GPU0 MinerU（OCR/mineru）优先级让路与中心 GPU 组保留：
 - 改动范围：`app.py`、`placement_runtime.py`、`tests/test_gpu_priority_yield.py`（新增 22 项）、`tests/test_cluster_heartbeat.py`（响应含 `yield_leases`）、版本 `APP_VERSION=0.40.22`/`APP_BUILD=2026-12-19`（代码 HEAD `8c6333c`，`feat/gpu-pool-p1`）；不修改外部 MinerU 多卡控制器/PaddleOCR 控制器程序，不修改外部租约接口；0.40.17 域级租约与 0.40.21 四域 15 秒退租继续有效。
 - 规则：默认 GPU 优先级规则 `("srv-d314847b", 0) -> OCR/mineru`。仅当 MinerU 请求未获得/复用任何租约、当前不存在可用 active OCR/MinerU 租约（如已有 70 GPU0 active 租约时不影响 71）、且 71 GPU0 被其它域 active 租约占用时触发让路；不存在输入亲和去 71 的特例。
