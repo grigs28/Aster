@@ -151,9 +151,9 @@ PADDLEOCR 的 domain 为 `PADDLEOCR`，model 为 `vl` 或 `v6`。server_id 只�
 - 中心对 71 GPU0 配置优先级 `OCR/mineru > 其它所有域`。仅当 MinerU 请求未获租约、当前无可用 active MinerU 租约、且 71 GPU0 被其它域 active 租约占时触发；若 MinerU 已有 active 租约（例如 70 GPU0）不让路。
 - 中心对所有成功心跳响应返回服务器级 `yield_leases` 列表（可为空；字段缺失时节点保持当前让路状态）：元素为 `{lease_id, epoch, server_id, domain, group_id, gpus, yield_to, reason}`。
 - 外部 MinerU 多卡控制器 / PaddleOCR 控制器必须：
-  - 按卡上报模型级 `models[]` 心跳（每卡 `group_id=mineru-gpu-<gpu>` 或 PA 独立组）并在工作请求走中心 placement/adopt（或对旧 `/api/cluster/lease/acquire` 请求产生的租约消费 `yield_leases`）；
+  - 按卡上报模型级 `models[]` 心跳并使用中心 placement/adopt。**中心 placement/心跳的 `group_id` 是域级标准组 `make_group_id(domain, sorted(gpus))`（形如 `grp-<40位sha256>`，由中心和节点 `placement.make_group_id` 生成，不含模型）；例如 OCR GPU0 为 `grp-791aa08d4e1b2bec721fe571e9ed77b183bd4482`，OCR GPU1 为 `grp-1cbcfc80b5cc141fcd2170f7a27f21c567cdcb3c`。** `mineru-gpu-<gpu>` 只是旧 `/api/cluster/lease/acquire` 客户端自定义 group_id，不是中心 placement 组 ID；切到 placement/adopt 后心跳与 adopt 必须使用中心 exact group_id/gpus/workers/mem_budget_mb。model、`domain` 固定为 `OCR`/`mineru`。group_id 只需在 `(server_id, domain)` 内唯一，不要求全局唯一（70/71 的 OCR GPU0 group_id 相同由 server_id 区分）。心跳 `models[]` 的 `actual_gpus` 必须报宿主机物理 GPU 号（70 GPU1 容器内 cuda:0 也报 `[1]`）。一个节点/域的所有卡必须放在同一个心跳请求的 `models` 数组内（中心按 `(server_id,domain)` 整包覆盖，分卡多次请求会互相覆盖）。
   - 收到本节点/本域租约进入 `yield_leases` 时停止该租约新任务/adopt（不打断在途），在途归零后按其自身 15 秒空闲规则卸载并整组 release；中心清除让路后再恢复接单；
-  - 若租约由 legacy acquire 申请（无 placement/adopt），至少通过 `/api/cluster/lease/heartbeat` 或其 Agent 通道周期获取响应中的 `yield_leases` 并落实停止新任务/释放；否则中心只能阻止新租约，无法强制外部进程释放占卡。
+  - 若租约由 legacy acquire 申请（无 placement/adopt），至少通过 `/api/cluster/lease/heartbeat` 或其 Agent 通道周期获取响应中的 `yield_leases` 并落实停止新任务/释放；否则中心只能阻止新租约，无法强制外部进程释放占卡。71 GPU0 规则中 MinerU（OCR/mineru）是最高优先级受益方，通常不会成为被让路方；仅未来配置更高优先级域时才需要 MinerU 消费非空 `yield_leases`。
 - Aster 0.40.22 不修改外部 MinerU/PaddleOCR 控制器；外部未实现该消费逻辑时，PA 占用 71 GPU0 的优先级让路无法自动完成。
 
 ## 7. 任务与结果注册
@@ -244,3 +244,61 @@ Content-Type: application/json
 6. 两个普通用户与管理员验证 owner 隔离、错节点 404、越权不可读/不可删。
 7. 大 multipart、中文/空格路径、长任务、ZIP 流式下载、断开/超时和清理通过；无完整缓冲或静默截断。
 8. 生产验收前 Aster 与外部版本必须匹配；未完成项明确列出，不得以中心代码就绪宣称外部多机已上线。
+
+---
+
+## 11. MinerU 实施方问题清单（待 Aster 回答，2026-12-19）
+
+说明：以下仅列 **MinerU 侧（71/70 外部 mineru-controller + 节点 5555 网关 + 08 MinerU 工作台）** 对接本要求时的问题与阻塞点；请 Aster 给出明确契约/示例/口径。当前 MinerU 侧已具备：每卡独立租约/容器/显存全释放与退租、每卡统一队列（2 执行其余等待）、`/file_parse` 与队列任务源 PDF 保存到结果目录、08 缓存外部任务结果及源 PDF；尚未接入中心模型级心跳、placement/adopt、对象注册/报告。
+
+### 11.1 心跳与模型级注册
+1. **心跳接口与请求/响应完整示例**：§6 要求通过 `POST /api/cluster/lease/heartbeat` 的 `models` 数组按模型/组上报，节拍 5 秒。请提供：
+   - 请求/响应完整 JSON 示例（含鉴权头，是否仍是 `X-Agent-Token`）；
+   - 一个节点有 2 张卡（70 GPU0/GPU1）时，是一个心跳请求内 `models` 含两条，还是需要按卡分别请求？
+   - `active`、`queue`、`oldest_wait_s`、`workers`、`available`、`loaded`、`actual_gpus`、`placement_adopt`、`center_placement` 的类型与语义；是否有 `cards`、`mem_budget_mb`、`epoch` 字段；`actual_gpus` 是宿主机物理 GPU 号还是容器内序号？
+   - 心跳失败/超时/400 时节点应如何重试，中心 `models` 行何时失效（§6 写 15 秒）？
+2. **`serving/waiting` 口径**：我们拟把 `active` 报“实际解析中的任务数”（每卡最多 2），`queue` 报“等待槽位的任务数”；`loaded` 表示模型是否驻留显存（含空闲 15 秒窗口）；`available` 在卡允许列表内且控制器健康时为 true。请确认该口径是否符合中心选择 placement 的预期。
+3. **group_id 命名冲突**：§6.1 写“每卡 `group_id=mineru-gpu-<gpu>`”，§4 adopt 示例是 `"group_id": "ocr-mineru-..."`。当前 MinerU 71 GPU0 与 70 GPU0 都使用 `mineru-gpu-0`。请明确：`group_id` 是否要求全局唯一（如 `mineru-70-gpu0` / `mineru-71-gpu0`）？若允许 `mineru-gpu-<gpu>`，中心是否严格按 `(server_id, OCR, mineru, group_id)` 区分，心跳 `models` 中是否需要额外字段区分多卡？
+4. **模型名**：MinerU 心跳/adopt 的 `model` 固定字符串是否是 `mineru`？`domain` 是否固定 `OCR`？
+
+### 11.2 placement / adopt
+5. **请求流转与卡选择**：§3/§4 描述中心收到中心入口请求后注入 `X-Aster-Placement-Id/X-Aster-Group-Id/X-Aster-Gpus/...` 转发到节点 5555；节点控制器需要 adopt 后按该组卡执行。请确认：
+   - 30 个并发 `/file_parse` 或 `/api/upload_with_progress` 请求，每个请求是否都有独立 `placement_id/request_id/attempt_id`？还是中心可对同一 `group_id` 复用同一 placement 并共享一个租约？
+   - 同一卡已有 active 租约时，新的 placement 是否 adopt 返回同一 `lease_id/epoch`？还是重新签发新 epoch？节点如何判断“共享组”而不是“重复建组”？
+   - 70 上 GPU0/GPU1 是独立 group，中心 placement 是否会指定具体 `group_id`（对应单卡）？节点收到后只允许投递到该卡、不得本地另选卡，对吗？
+6. **adopt 调用细节**：
+   - adopt 是节点控制器直接 POST 中心 `/api/cluster/lease/adopt`，还是 Agent 代理？控制器本机用 `/etc/imagehub/agent.env` 的哪个令牌（`IMAGEHUB_AGENT_TOKEN` / 节点令牌）？
+   - 中心转发到节点 5555 的完整头列表、是否剥离客户端同名头、adopt 请求体 shape（`model/group_id/gpus/workers/mem_budget_mb`）缺省值；如何从 `X-Aster-Gpus`（`[0]` 或 `0,1`）解析；
+   - adopt 失败（400/404/409/410/429/503）时节点应返回的具体响应体（§4 仅给 `{"error":"not_admitted","executed":false,"placement_id":"..."}`）；429 队列满是否必须由节点在 adopt 前或后返回？
+   - `expires_at: 0.0` 表示不过期还是立即过期？adopt 成功后 `renew` 仍用现有 `/api/cluster/lease/renew` 吗？
+7. **placement 过期/释放与组租约**：§4 写 placement 响应结束或 10 分钟宽限后过期，§5 写组不因单个请求结束而释放、只有组空闲与卸载确认后才释放。请明确 MinerU 一个卡组（如 `gpu0`）同时服务 30 个任务时：
+   - 每个任务请求结束后是否只释放 placement，不释放租约；
+   - 最后一个任务结束后节点按自身 15 秒空闲→卸载/停容器/显存确认→整组 release，是否需要调用特殊 `placement close` 还是只 release 租约？
+8. **同步 `/file_parse` 与队列**：同步 `/file_parse` 请求到达后，按 §4 “工作请求到达网关/控制器后、加入执行队列或加载前 adopt”；adopt 成功后任务进入每卡队列（当前实现每卡统一 2 执行、其余 `queued` 等待，`queue_position` 可查）。请确认同步请求在排队等待期间中心超时/断连语义（§4：已开始执行不得换机重放；排队未开始是否可由客户端重试新 attempt？）。
+
+### 11.3 任务/对象注册、回源与 08 工作台
+9. **对象注册与 ID 替换**：
+   - 当前 MinerU 有同步 ZIP 的 `/file_parse`（响应是二进制 ZIP，没有 task_id JSON）、异步 `/api/upload_with_progress`（返回本地 `task_ids`）、`/api/tasks` 列表、`/api/task/{id}`、`/api/task/{id}/markdown|asset|download`、`/output/raw/...`。按 §7 是否要求 MinerU 网关在响应前对 `task_ids` 及列表全部注册对象并替换为 `obj_...`/中心 URL？同步 `/file_parse` 是否也要为每个文件注册任务对象？客户端如何获知返回的全局 ID？
+   - `local_id` 目前是 UUID；08 工作台现有本地任务/外部缓存使用本地 UUID。切换到中心对象后，08（独立 UI 服务 `http://192.168.0.8:5560/`）是否应直接改调中心 `/ocr/mineru/` 并使用中心对象 ID？对象列表/详情返回 JSON 字段名是否由中心统一重写（`task_id`→`object_id`？还是保持 `task_id` 值换成全局 ID）？
+   - §2.1 要求上传完成后返回全局 upload/file/object ID 作为 queue/start 等必填输入。MinerU 的 `/api/upload_with_progress` 当前一步完成“上传+建任务+入队”，不返回独立 upload_id；`/file_parse` 也是 multipart 一步。MinerU 是否必须拆成“上传对象 + 入队/解析”多步，还是可保留一步接口（由中心/网关在响应中注册对象）？
+10. **节点离线/容器空闲停止后的读与报告**：
+   - MinerU 采用“卡空闲 15 秒→停容器全释放显存”，停容器期间该卡 5555 后端的 `/api/tasks`、`/api/task/{id}`、下载、assets 不可达。§7 要求节点离线返回不可用、不得换机假查；但任务已完成且结果/源 PDF 已缓存到 08。请确认：
+     - 任务完成后是否必须用 `POST /api/cluster/objects/report` 上报 status/`local_path`？中心列表能否基于对象索引返回已停容器任务的状态，还是必须回源节点导致不可用？
+     - 结果对象（资产/下载/源文件）是否要求节点保持可读？若节点容器停止，中心/客户端是否接受返回“节点暂不可用”，还是要求 MinerU 提供不依赖卡容器的只读结果服务？
+     - 08 本地缓存（外部任务结果+源 PDF）是否可作为“离线仍可读”的补充，不影响中心回源契约？
+11. **删除路径**：§2 提到候选 MinerU `DELETE /api/task/{id}` 列入 `pending_external_contract`，要求确认前 fail-closed。请明确 MinerU 是否必须实现上游 `DELETE /api/task/{id}`（删除任务记录/对象/结果目录/源文件？权限 owner？）以及中心对象删除的先后顺序和失败语义；目前 08 的“删除/清空”仅隐藏本地记录并清理 08 缓存，不删引擎侧任务/结果。
+
+### 11.4 路由契约、鉴权与切换
+12. **route registry**：请提供 `docs/contracts/ocr-paddleocr-routes.json` 当前完整内容/模板，及 MinerU 需要补充/确认的接口分类（work/read/aggregate/static/health/delete）。MinerU 控制器当前还提供 `/api/queue/status`、`/api/queue/stop`、`/api/clear_all`、`/api/file_list`、`/api/remove_file`、`/api/start_background_processing`、`/api/retention`、`/api/maintenance/cleanup`、`/control/*`、`/health`、`/` 等；其中哪些需纳入外部 route registry、哪些仅节点内部使用？未登记路径中心 fail-closed 404 时，MinerU 现有 08/脚本调用是否受影响？
+13. **鉴权/owner/UI**：§2 要求网页走 Aster SSO、脚本用 API Key、匿名 401。MinerU 08 工作台（5560）目前无鉴权、直接调 50 `/mineru/`；切到中心 `/ocr/mineru/` 后，08 如何携带 Aster 用户会话/API Key？中心是否接管 08 的 SSO（或 08 需实现代理登录/401 引导）？节点 5555 是否只信任 Agent/中心链路并剥离外部头（含直连 5555 是否立即关闭）？
+14. **旧入口与 50 router 退出**：§9 要求多机启用后 5555/5562 旧直连退出、不得新旧双轨。请明确：
+   - 当前用户入口 `https://192.168.0.50:8443/mineru/`（我们部署的 50 router 7880）与中心新入口 `/ocr/mineru/*` 的关系：是否关闭旧 `/mineru/` 路由，由中心 8443 直接转发到节点控制器 5555？
+   - 切换维护窗口步骤、回滚条件；中心如何确认 70/71 控制器已切到 adoption 模式并停用本地 `/api/cluster/lease/acquire`？MinerU 控制器是否需要配置开关（如 `center_placement=1`）在双模式间切换？
+15. **实际 GPU 绑定核验**：§5 要求 `ocr.load`/控制口/容器启动新增并核验物理 GPU 参数，配置/租约/进程实际卡一致。MinerU 当前每卡独立容器（`docker run --gpus "device=<gpu>"`，容器内 `MINERU_DEVICE_MODE=cuda:0`），控制口 `/control/load` 无 gpu 参数。请明确：
+   - 中心期望的核验方式/接口（是否要求 `/control/load` 请求体带物理 `gpu`/`group_id`? 或节点控制器通过 docker/nvidia-smi 自检并心跳上报 `actual_gpus` 即可？）；
+   - 70 GPU1 容器内 cuda:0 对应宿主机 GPU1，心跳/`actual_gpus` 应报 `[1]` 还是 `[0]`？如要求控制口校验，请提供 `ocr.load` 契约字段。
+16. **yield_leases**：§6.1 写外部 MinerU 与 PaddleOCR 控制器都需消费心跳响应 `yield_leases`。按业务口径，71 GPU0 优先级是 `OCR/mineru > 其它域`（让路是其它域给 MinerU 让路，MinerU 为高优先级受益方）。请确认 MinerU 控制器**是否无需实现 yield_leases 消费/让路**，或是否存在 MinerU 需让路给更高优先级域的配置/场景？如需要，请提供 yield 响应示例、时限、在途任务处理与释放确认要求。
+17. **结果对象注册/资产路径**：§7 要求 assets/`/asset`/output 都支持全局对象定位。请给出 `GET /output/raw/...` 类静态结果文件、08 缓存 ZIP 下载、`/api/task/{id}/source` 源 PDF 是否都需要对象注册/中心 URL；对象 `kind` 取值有哪些（task/source/asset/zip？），中心是否代理大文件流式下载（响应上限、超时是否已按 §8 调整）。
+18. **中心接口/版本匹配**：请提供中心 0.40.22 对应的心跳/placement/adopt/对象注册接口文档或 OpenAPI/测试工具（含测试用 placement_id 生成方式/联调环境），以及联调验收时 `models[]` 期望示例（MinerU 70 GPU0/GPU1 + 71 GPU0 三行）。另外 §4 adopt 校验“完整形状”，若中心到节点转发头与心跳 shape 不一致时节点如何定位；请给一个 70 双卡 + 71 单卡的端到端示例时序。
+
+以上问题请 Aster 逐项回复后，MinerU 侧再排期接入模型级心跳、placement/adopt、对象注册/报告与入口切换。
