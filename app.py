@@ -80,7 +80,7 @@ except ImportError:
     # 中心 50 不部署节点 TTS 包；节点缺失该能力时停止路径必须失败关闭。
     safe_kill = None
 
-APP_VERSION = "0.40.18"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.40.19"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-19"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -18347,7 +18347,9 @@ def api_servers(request: Request):
                   "agent_checked": lst.get("checked"),
                   "agent_error": lst.get("error") or "",
                   "agent_installed": bool(_settings.get("local_agent_token_hash")),
-                  "agent_version": lst.get("version") or ""})
+                  "agent_version": lst.get("version") or "",
+                  "role": APP_ROLE,
+                  "schedulable": APP_ROLE != "center"})
     out = [local]
     for s in _servers_cfg():
         if not isinstance(s, dict):
@@ -19888,7 +19890,10 @@ def _cluster_observation_snapshot():
     shapes = []
     for sid in order:
         if sid == "local":
-            shapes.extend(_cluster_domain_shapes(local_cfg))
+            # 中心角色不执行模型且显式排除 local 候选/转发；本机历史配置
+            # 不再投影为可调度域形状，避免 UI 显示“无心跳 unknown”误导。
+            if not _forward_local_excluded(sid):
+                shapes.extend(_cluster_domain_shapes(local_cfg))
         elif sid in cfg_by_id:
             shapes.extend(_cluster_domain_shapes(cfg_by_id[sid]))
 

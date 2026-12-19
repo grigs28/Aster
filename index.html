@@ -128,6 +128,9 @@
   .pool-models{margin:4px 0 2px 16px;padding-left:8px;border-left:1px solid #2a3648}
   .pool-model{color:#cbd5e1;font-size:14px;padding:1px 0}
   .pool-model b{color:#f5c451;font-weight:600}
+  .srv-center-tags{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
+  .srv-center-tag{font-size:14px;padding:2px 8px;border:1px solid #2a3648;
+                  border-radius:999px;color:#cbd5e1;background:#161d2b}
   @media(max-width:900px){.srv-grid{grid-template-columns:1fr}}
   .srv-drawer-mask{position:fixed;inset:0;background:rgba(4,7,12,.45);z-index:9100;
                    animation:srvMaskIn .16s ease-out}
@@ -2602,6 +2605,26 @@ function srvRender(list){
     const chk = s.agent_checked ? Math.max(0, Math.round(Date.now()/1000 - s.agent_checked)) + "s 前" : "";
     const gpu = s.gpus || [];
     const gsum = gpu.length ? gpu.map(g => `GPU${g.index} ${Math.round((g.used||0)/1024)}/${Math.round((g.total||0)/1024)}G ${g.util??0}%`).join(" · ") : "—";
+    const centerLocal = !!s.local && s.role === "center";
+    if(centerLocal){
+      return `<div class="card srv-center-local" data-center-local="1" style="margin-bottom:10px">
+        <div class="cardhead">
+          <span style="width:10px;height:10px;border-radius:50%;background:${dot};display:inline-block"></span>
+          <div style="display:flex;align-items:baseline;gap:10px;flex-wrap:wrap">
+            <b style="display:inline;margin:0">${esc(s.label || s.id)}</b>
+            ${s.address ? `<span style="color:inherit">${esc(s.address)}</span>` : ""}
+            <span style="color:var(--muted);font-size:14px">${s.online ? "中心服务在线" : "离线"}${s.role === "center" ? " · 角色：center" : ""}</span>
+          </div>
+          <span style="margin-left:auto"><span class="mini on">中心本机</span></span>
+        </div>
+        <div class="srv-center-tags">
+          <span class="srv-center-tag">中心调度</span>
+          <span class="srv-center-tag">不执行模型</span>
+          <span class="srv-center-tag">不参与 GPU 租约</span>
+        </div>
+        <div class="sub" style="margin-top:6px">本机负责 Web/API 与多机调度，无 GPU；模型由下方节点执行。</div>
+      </div>`;
+    }
     let res = "";
     if(s.resident){
       const parts = [];

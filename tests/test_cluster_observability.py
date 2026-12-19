@@ -598,6 +598,38 @@ class ClusterObservabilityTests(_TempDBTestCase):
         self.assertEqual(slots[("local", 1)]["state"], "reserved")
         self.assertTrue(slots[("local", 1)]["reserved"])
 
+    def test_center_local_shapes_skipped_and_local_not_schedulable(self):
+        """center 角色本机历史配置不再投影为 shapes，local 标记不可调度。"""
+        imagehub._settings.update({
+            "local_domains": {"IMG": True},
+            "img_models": {"qwen": {"gpus": [0], "workers": 1,
+                                    "cards": 1}},
+        })
+        self._agent("local", True, [0, 1])
+        with mock.patch.object(imagehub, "APP_ROLE", "center"):
+            snap = imagehub._cluster_observation_snapshot()
+            shapes = self._shape_map(snap)
+            self.assertNotIn(("local", "IMG"), shapes)
+            with mock.patch.object(imagehub, "_require_admin",
+                                   return_value=None):
+                r = TestClient(imagehub.app).get("/api/servers")
+            self.assertEqual(r.status_code, 200, r.text)
+            local = next(s for s in r.json()["servers"]
+                         if s.get("id") == "local")
+            self.assertEqual(local.get("role"), "center")
+            self.assertIs(local.get("schedulable"), False)
+        # 非 center 角色（standalone/node）仍保留本机 shapes 与可调度标记
+        with mock.patch.object(imagehub, "APP_ROLE", "standalone"):
+            snap = imagehub._cluster_observation_snapshot()
+            self.assertIn(("local", "IMG"), self._shape_map(snap))
+            with mock.patch.object(imagehub, "_require_admin",
+                                   return_value=None):
+                r = TestClient(imagehub.app).get("/api/servers")
+            local = next(s for s in r.json()["servers"]
+                         if s.get("id") == "local")
+            self.assertEqual(local.get("role"), "standalone")
+            self.assertIs(local.get("schedulable"), True)
+
     def test_local_shapes_include_ocr_and_paddleocr_without_gpu_derivation(self):
         """本机 shapes 补齐 OCR/PADDLEOCR 只读域，models 为空且不推导 GPU。"""
         imagehub._settings.update({

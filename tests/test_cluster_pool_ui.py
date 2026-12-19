@@ -491,6 +491,52 @@ class ClusterPoolUITests(unittest.TestCase):
         self.assertNotIn(" open", res["closedAgain"])
         self._assert_read_only(out)
 
+    def test_center_local_card_is_compact_and_hides_gpu_panels(self):
+        """中心角色本机卡片只显示中心信息，不展示域形状/槽位/GPU/驻留/Agent 操作。"""
+        names = ("esc", "poolSlotState", "poolFreshState", "poolHeartbeatHtml",
+                 "poolSlotHtml", "poolShapeHtml", "poolShapeToggle",
+                 "poolServerHtml", "srvRender")
+        self._require_funcs(names)
+        snapshot = {
+            "slots": [],
+            "shapes": [{
+                "server_id": "local", "domain": "IMG", "enabled": True,
+                "managed": True, "source": "local", "models": {},
+            }],
+            "domains": [],
+        }
+        servers = [{
+            "id": "local", "label": "本机（当前服务器）",
+            "address": "192.168.0.50", "local": True, "online": True,
+            "role": "center", "schedulable": False, "gpus": [],
+            "domains": {
+                "IMG": {"enabled": True, "state": "stopped"},
+                "TTS": {"enabled": True, "state": "stopped"},
+            },
+            "resident": {"tts": "stopped", "tela": {"h3v": 0}},
+        }]
+        body = """  sandbox.CLUSTER_POOL = snapshot;
+  sandbox.srvRender(serversPayload);
+  calls.result = calls.html['srvList'];"""
+        out = self._run_js(_sandbox_script(
+            self._sources(names), snapshot, body, servers=servers))
+        html = out["result"] or ""
+        self.assertIn('data-center-local="1"', html)
+        self.assertIn("本机（当前服务器）", html)
+        self.assertIn("192.168.0.50", html)
+        self.assertIn("中心服务在线", html)
+        self.assertIn("角色：center", html)
+        self.assertIn("中心本机", html)
+        self.assertIn("中心调度", html)
+        self.assertIn("不执行模型", html)
+        self.assertIn("不参与 GPU 租约", html)
+        self.assertIn("无 GPU", html)
+        for hidden in ("data-pool-server", "data-domain=", "data-pool-model",
+                       "无槽位数据", "无心跳", "驻留：", "重装 Agent",
+                       "安装 Agent", "编辑", "域形状（只读）"):
+            self.assertNotIn(hidden, html)
+        self._assert_read_only(out)
+
     def test_stale_uses_server_time_under_browser_clock_skew(self):
         """浏览器时钟快偏/慢偏时，使用 server_time 偏差校正后判断 fresh/stale。"""
         names = ("esc", "poolFreshState", "poolHeartbeatHtml",
