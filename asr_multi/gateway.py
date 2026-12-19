@@ -17,6 +17,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import requests
@@ -132,6 +133,7 @@ _ADMIT_QUEUE = []             # 等待中的票据（组票据与 legacy raw 票
 _ADMIT_SEQ = 0
 _ADMIT_WAITING = 0            # 组作用域等待票据数（用于全局 queue_limit 原子计数）
 _GPU_OWNERS = {}              # gpu -> {owner_key: count}
+_SWITCH_OWNERS = {}           # gpu -> {model, token}：_ensure 切换/加载临时互斥占位
 _WAIT_SEQ = 0
 
 
@@ -217,6 +219,12 @@ def _normalize_group_scope(model=None, group_id=None, gpus=None, workers=None,
     gpu_list = _parse_group_gpus(gpus)
     if gpu_list is None:
         raise HTTPException(400, "group scope gpus 非法")
+    try:
+        expected_gid = placement.make_group_id("ASR", gpu_list)
+    except Exception:
+        expected_gid = None
+    if expected_gid and gid != expected_gid:
+        raise HTTPException(400, "group_id 与 gpus 不匹配（须为域级组）")
     try:
         if isinstance(workers, bool):
             raise ValueError
@@ -378,6 +386,38 @@ def _managed_ports(model):
         return out
 
 
+def _scope_gpu_set(scope):
+    try:
+        return {int(g) for g in (scope.get("gpus") or [])
+                if not isinstance(g, bool)}
+    except (TypeError, ValueError, AttributeError):
+        return set()
+
+
+def _scope_gpus_for(model, gid, scope=None):
+    """域级租约组 scope 的 GPU 集合（scope/托管-历史组/当前配置）。"""
+    if isinstance(scope, dict):
+        gpus = _scope_gpu_set(scope)
+        if gpus:
+            return gpus
+    try:
+        with _pool_lock:
+            ent = (_MANAGED_GROUPS.get((model, gid))
+                   or _KNOWN_GROUPS.get((model, gid)))
+            if isinstance(ent, dict):
+                return {int(g) for g in (ent.get("gpus") or [])
+                        if not isinstance(g, bool)}
+    except Exception:
+        pass
+    try:
+        for g in _configured_groups():
+            if g.get("model") == model and g.get("group_id") == gid:
+                return {int(x) for x in (g.get("gpus") or [])}
+    except Exception:
+        pass
+    return set()
+
+
 def _group_metrics_inc(scope, key, delta=1):
     if not isinstance(scope, dict):
         return
@@ -385,6 +425,7 @@ def _group_metrics_inc(scope, key, delta=1):
     with _GROUP_METRICS_LOCK:
         ent = _GROUP_METRICS.setdefault((scope.get("model"), gid), {
             "active": 0, "waiting": 0, "waiting_since": {}})
+        ent["gpus"] = sorted(_scope_gpu_set(scope))
         ent[key] = max(0, int(ent.get(key) or 0) + int(delta))
 
 
@@ -399,6 +440,7 @@ def _group_wait_enter(scope):
         ent = _GROUP_METRICS.setdefault(
             (scope.get("model"), scope.get("group_id")),
             {"active": 0, "waiting": 0, "waiting_since": {}})
+        ent["gpus"] = sorted(_scope_gpu_set(scope))
         ent["waiting"] = int(ent.get("waiting") or 0) + 1
         ws = ent.get("waiting_since")
         if not isinstance(ws, dict):
@@ -443,21 +485,67 @@ def _group_metrics_snapshot(model, gid):
 def _admit_can_run_locked(scope):
     owner = (scope.get("model"), scope.get("group_id"))
     gpus = sorted({int(g) for g in (scope.get("gpus") or [])})
+    my_gpus = set(gpus)
+    my_gid = scope.get("group_id")
     with _GROUP_METRICS_LOCK:
         ent = _GROUP_METRICS.get(owner)
         active = int((ent or {}).get("active") or 0)
+        # 同 gid/重叠 GPU 的其它 ASR 模型 active（含加载中窗口）互斥
+        others = []
+        for k, other in _GROUP_METRICS.items():
+            if k == owner:
+                continue
+            oa = int(other.get("active") or 0)
+            if oa <= 0:
+                continue
+            og = other.get("gpus")
+            ogpus = ({int(x) for x in og if not isinstance(x, bool)}
+                     if isinstance(og, list) else None)
+            others.append((k, ogpus))
     if active >= max(1, int(scope.get("workers") or 1)):
+        return False
+    sw_star = _SWITCH_OWNERS.get("*")
+    if isinstance(sw_star, dict) and sw_star.get("model") != scope.get("model"):
         return False
     for g in gpus:
         owners = _GPU_OWNERS.get(g) or {}
         if any(k != owner for k in owners):
             return False
+        sw = _SWITCH_OWNERS.get(g)
+        if isinstance(sw, dict) and sw.get("model") != scope.get("model"):
+            return False
+    for k, ogpus in others:
+        if ogpus is None:
+            ogpus = _scope_gpus_for(k[0], k[1])
+        if k[1] == my_gid or (ogpus & my_gpus):
+            return False
     return True
+
+
+def _ticket_resource_keys(t):
+    """票据互斥资源键：域级 gid + 每个 GPU（用于同资源 FIFO 准入）。"""
+    scope = t.get("scope")
+    if scope is None:
+        gpus = t.get("gpus") or []
+        return {("gpu", int(g)) for g in gpus if not isinstance(g, bool)}
+    gid = str(scope.get("group_id") or "")
+    keys = set()
+    if gid:
+        keys.add(("gid", gid))
+    for g in scope.get("gpus") or []:
+        if not isinstance(g, bool):
+            try:
+                keys.add(("gpu", int(g)))
+            except (TypeError, ValueError):
+                pass
+    return keys
 
 
 def _admit_dispatch_locked():
     # 按队列顺序授予所有当前可并行的票据（不同 GPU 可同时放行）
     for t in list(_ADMIT_QUEUE):
+        if t not in _ADMIT_QUEUE:
+            continue
         scope = t.get("scope")
         if scope is None:
             # legacy raw GPU 归属票据
@@ -466,12 +554,33 @@ def _admit_dispatch_locked():
             if any(any(k != owner for k in (_GPU_OWNERS.get(g) or {}))
                    for g in gpus):
                 continue
+            sw_star = _SWITCH_OWNERS.get("*")
+            if isinstance(sw_star, dict) and sw_star.get("model") != owner[0]:
+                continue
+            if any(isinstance(_SWITCH_OWNERS.get(g), dict)
+                   and _SWITCH_OWNERS[g].get("model") != owner[0]
+                   for g in gpus):
+                continue
             for g in gpus:
                 d = _GPU_OWNERS.setdefault(g, {})
                 d[owner] = int(d.get(owner) or 0) + 1
             _ADMIT_QUEUE.remove(t)
             t["granted"] = True
             _ADMIT_CV.notify_all()
+            continue
+        # 同 gid/重叠 GPU 的其它组票据必须 FIFO：更早的等待票据未放行前
+        # 不允许后到的不同模型/组插队（旧模型 active/waiting 排空后再切换）。
+        my_keys = _ticket_resource_keys(t)
+        earlier_conflict = False
+        for other_t in _ADMIT_QUEUE:
+            if other_t is t:
+                break
+            if other_t.get("scope") is None:
+                continue
+            if _ticket_resource_keys(other_t) & my_keys:
+                earlier_conflict = True
+                break
+        if earlier_conflict:
             continue
         if not _admit_can_run_locked(scope):
             continue
@@ -482,6 +591,7 @@ def _admit_dispatch_locked():
         with _GROUP_METRICS_LOCK:
             ent = _GROUP_METRICS.setdefault(owner, {
                 "active": 0, "waiting": 0, "waiting_since": {}})
+            ent["gpus"] = sorted(_scope_gpu_set(scope))
             ws = ent.get("waiting_since")
             if isinstance(ws, dict):
                 ws.pop(t.get("token"), None)
@@ -565,6 +675,7 @@ def _admit_scope(scope, timeout_s=None):
                         _ADMIT_QUEUE.remove(ticket)
                         _ADMIT_WAITING = max(0, _ADMIT_WAITING - 1)
                     _group_wait_leave(scope, token)
+                    _admit_dispatch_locked()
                     _ADMIT_CV.notify_all()
                     raise queue_sched.QueueTimeout(
                         f"asr:{scope.get('model')}:{scope.get('group_id')}",
@@ -595,8 +706,15 @@ def _admit_raw_gpu_owner(model, gpus, timeout_s=None):
         return
     ticket = None
     with _ADMIT_CV:
-        if not any(any(k != owner for k in (_GPU_OWNERS.get(g) or {}))
-                   for g in gset):
+        sw_star = _SWITCH_OWNERS.get("*")
+        sw_busy = (isinstance(sw_star, dict)
+                   and sw_star.get("model") != model)
+        if not sw_busy and not any(
+                any(k != owner for k in (_GPU_OWNERS.get(g) or {}))
+                for g in gset) and not any(
+                isinstance(_SWITCH_OWNERS.get(g), dict)
+                and _SWITCH_OWNERS[g].get("model") != model
+                for g in gset):
             for g in gset:
                 d = _GPU_OWNERS.setdefault(g, {})
                 d[owner] = int(d.get(owner) or 0) + 1
@@ -612,6 +730,7 @@ def _admit_raw_gpu_owner(model, gpus, timeout_s=None):
                     if left <= 0:
                         if ticket in _ADMIT_QUEUE:
                             _ADMIT_QUEUE.remove(ticket)
+                        _admit_dispatch_locked()
                         _ADMIT_CV.notify_all()
                         raise queue_sched.QueueTimeout(
                             f"asr:{model}", 0, 0)
@@ -1180,20 +1299,41 @@ def _model_active(model, workers=None):
     return total
 
 
+def _proc_alive(model, port):
+    """跟踪表中该 (model, port) 是否有存活进程。"""
+    try:
+        with _pool_lock:
+            p = _procs.get((model, int(port)))
+        return p is not None and p.poll() is None
+    except Exception:
+        return False
+
+
 def _workers_active_checked(model, workers):
-    """目标 workers 的 active 合计；探针失败/字段非法返回 None（视为不确定忙）。"""
+    """目标 workers 的 active 合计；探针失败/字段非法返回 None（视为不确定忙）。
+
+    跟踪存活但 /health 不可用/非 dict 的 worker 一律按不确定忙处理（None），
+    绝不当作空闲跳过卸载/停止核验。
+    """
     total = 0
     for w in workers:
-        if _is_draining(model, w["port"]):
+        port = int(w["port"])
+        if _is_draining(model, port):
+            if _proc_alive(model, port):
+                return None
             continue
-        h = _health(w["port"], model)
+        h = _health(port, model)
         if not isinstance(h, dict):
-            continue
-        if not h.get("loaded"):
+            # None=不可达（若有跟踪进程则忙） / 非 None 非 dict=探针畸形一律忙
+            if h is not None or _proc_alive(model, port):
+                return None
             continue
         act = _worker_active(h)
         if act is None:
             return None
+        if not h.get("loaded"):
+            total += act
+            continue
         total += act
     return total
 
@@ -1416,54 +1556,335 @@ def _workers_alive(model):
     return False
 
 
-def _switch_to(model, target_gpus=None):
-    """加载前处理其它 ASR 模型冲突。
+def _model_metrics_active(model):
+    with _GROUP_METRICS_LOCK:
+        return any(k[0] == model and int(ent.get("active") or 0) > 0
+                   for k, ent in _GROUP_METRICS.items())
 
-    - 无组上下文（target_gpus=None）：保持旧语义，整模型独占，等其它模型
-      全部 active 归零后卸载整池；
-    - 组上下文：按 GPU 冲突收敛，只等并卸载与 target_gpus 有交集的其它模型
-      workers，不碰其它卡上的模型/组。
+
+def _model_has_active_owner_locked(model, gpus=None, legacy=False):
+    """调用方持 _ADMIT_CV：当前模型是否已持有 active 准入/GPU owner。"""
+    if _model_metrics_active(model):
+        return True
+    if legacy or gpus is None:
+        owner_sets = list(_GPU_OWNERS.values())
+    else:
+        owner_sets = [_GPU_OWNERS.get(g) or {} for g in gpus]
+    for owners in owner_sets:
+        if any(k[0] == model for k in owners):
+            return True
+    return False
+
+
+def _model_has_active_owner(model, gpus=None, legacy=False):
+    with _ADMIT_CV:
+        return _model_has_active_owner_locked(
+            model, gpus=gpus, legacy=legacy)
+
+
+def _other_group_metrics_busy(model, target_gpus, gid=None,
+                              include_waiting=True):
+    """其它 ASR 模型在目标卡/同域级 gid 上是否仍有 active（/waiting）。
+
+    target_gpus=None 表示 legacy 整模型语义（任意 GPU 的其它模型均算冲突）。
     """
-    deadline = time.time() + ASR_SWITCH_WAIT
-    target_set = (None if target_gpus is None
-                  else set(int(g) for g in target_gpus))
+    target = (None if target_gpus is None
+              else {int(g) for g in (target_gpus or [])
+                    if not isinstance(g, bool)})
+    with _GROUP_METRICS_LOCK:
+        items = []
+        for k, ent in _GROUP_METRICS.items():
+            if k[0] == model:
+                continue
+            a = int(ent.get("active") or 0)
+            w = int(ent.get("waiting") or 0)
+            if a <= 0 and (not include_waiting or w <= 0):
+                continue
+            og = ent.get("gpus")
+            ogpus = ({int(x) for x in og if not isinstance(x, bool)}
+                     if isinstance(og, list) else None)
+            items.append((k, ogpus))
+    for k, ogpus in items:
+        if ogpus is None:
+            ogpus = _scope_gpus_for(k[0], k[1])
+        if (gid and k[1] == gid) or target is None or (ogpus & target):
+            return True
+    return False
+
+
+def _conflicting_workers_for_model(other, target_set, gid=None):
+    """定位其它模型在目标卡/同域级 gid 上的全部 worker 端口（当前池+托管/历史组+跟踪进程）。"""
+    ports = {}
+
+    def _add(port, gpus, force=False):
+        try:
+            p = int(port)
+        except (TypeError, ValueError):
+            return
+        try:
+            gs = {int(g) for g in (gpus or [])
+                  if not isinstance(g, bool)}
+        except (TypeError, ValueError):
+            return
+        if not gs:
+            return
+        if force or target_set is None or (gs & target_set):
+            ports.setdefault(p, gs)
+
+    for w in _pool(other):
+        _add(w.get("port"), w.get("gpus"))
+    for w in _model_worker_specs(other):
+        _add(w.get("port"), w.get("gpus"))
+    with _pool_lock:
+        for (m, gid_key), ent in list(_MANAGED_GROUPS.items()) + \
+                list(_KNOWN_GROUPS.items()):
+            if m != other or not isinstance(ent, dict):
+                continue
+            eg = {int(g) for g in (ent.get("gpus") or [])
+                  if not isinstance(g, bool)}
+            same_gid = bool(gid and str(gid_key) == str(gid))
+            if (target_set is not None and not (eg & target_set)
+                    and not same_gid):
+                continue
+            pg = ent.get("port_gpus") or {}
+            if isinstance(pg, dict) and pg:
+                for p, gs in pg.items():
+                    _add(p, gs or eg, force=same_gid)
+            else:
+                for p in (ent.get("ports") or []):
+                    _add(p, eg, force=same_gid)
+        for (m, port), pg in _proc_gpus.items():
+            if m != other or not pg:
+                continue
+            p = _procs.get((m, int(port)))
+            if p is not None and p.poll() is not None:
+                continue
+            _add(port, pg)
+    return [{"port": p, "gpus": sorted(gs)}
+            for p, gs in sorted(ports.items())]
+
+
+def _worker_visible(model, w):
+    """worker 端口健康可见或存在跟踪存活进程（含加载中）。"""
+    if _health(w["port"], model):
+        return True
+    with _pool_lock:
+        p = _procs.get((model, int(w["port"])))
+    return p is not None and p.poll() is None
+
+
+def _switch_busy_state(model, target_gpus, gid=None, legacy=False):
+    """其它模型是否有 active/waiting 准入或可见但未确认空闲的 worker。"""
+    if legacy:
+        target_set = None
+    else:
+        try:
+            target_set = {int(g) for g in (target_gpus or [])
+                          if not isinstance(g, bool)}
+        except (TypeError, ValueError):
+            return True
+    include_waiting = not _model_has_active_owner(
+        model, gpus=target_set, legacy=legacy)
+    metric_target = None if legacy else target_gpus
+    if _other_group_metrics_busy(model, metric_target, gid=gid,
+                                 include_waiting=include_waiting):
+        return True
     for other in WORKERS:
         if other == model or not WORKERS[other].get("available"):
             continue
-        base = _pool(other)
-        if target_set is None:
-            conf = base
-        else:
-            conf = [w for w in base
-                    if w.get("gpus")
-                    and set(int(g) for g in w["gpus"]) & target_set]
+        conf = _conflicting_workers_for_model(other, target_set, gid=gid)
         if not conf:
             continue
-        if target_set is None:
-            if not _loaded_workers(other, conf):
+        visible = [w for w in conf if _worker_visible(other, w)]
+        if not visible:
+            continue
+        act = _workers_active_checked(other, visible)
+        if act is None or act > 0:
+            return True
+    return False
+
+
+def _wait_switch_idle(model, target_gpus, gid, deadline, legacy=False):
+    """在锁外等待同卡/同 gid 其它模型 active/waiting/加载排空。"""
+    while True:
+        if not _switch_busy_state(model, target_gpus, gid=gid, legacy=legacy):
+            return True
+        if time.time() >= deadline:
+            return False
+        time.sleep(0.25)
+
+
+def _claim_switch_locked(model, gset, gid=None, legacy=False,
+                         ignore_waiting=None):
+    """在 _ADMIT_CV 内原子检查其它模型并在 GPU 上登记切换占位。
+
+    当前模型已持有 active/`_GPU_OWNERS`（已准入请求内重载 worker）时必须
+    忽略其它模型的 waiting 票据：其等待票据正被本模型 active 阻塞，不能互卡。
+    仅无 active 的裸 /api/load 场景保留同资源 waiting 排空检查。
+    """
+    if ignore_waiting is None:
+        ignore_waiting = _model_has_active_owner_locked(
+            model, gpus=gset, legacy=legacy)
+    if legacy:
+        for _g, owners in _GPU_OWNERS.items():
+            if any(k[0] != model for k in owners):
+                return None
+    else:
+        for g in gset:
+            owners = _GPU_OWNERS.get(g) or {}
+            if any(k[0] != model for k in owners):
+                return None
+    for key, own in _SWITCH_OWNERS.items():
+        if not isinstance(own, dict) or own.get("model") == model:
+            continue
+        if legacy or key == "*":
+            return None
+        if own.get("gid") and gid and own.get("gid") == gid:
+            return None
+    for g in gset:
+        own = _SWITCH_OWNERS.get(g)
+        if isinstance(own, dict) and own.get("model") != model:
+            return None
+    # 同资源等待票据（同 gid/重叠 GPU）必须排空后才允许裸切换/加载
+    if not ignore_waiting:
+        for t in _ADMIT_QUEUE:
+            sc = t.get("scope")
+            if sc is None:
+                tmodel = str((t.get("owner") or ("",))[0])
+                tg = {int(g) for g in (t.get("gpus") or [])
+                      if not isinstance(g, bool)}
+                if tmodel == model:
+                    continue
+                if legacy or (tg & gset) or (gid and t.get("gid") == gid):
+                    return None
                 continue
-            while _model_active(other, conf) > 0:
-                if time.time() >= deadline:
-                    return False
-                time.sleep(1)
-            _unload_model(other)
+            tmodel = str(sc.get("model") or "")
+            if tmodel == model:
+                continue
+            tg = _scope_gpu_set(sc)
+            if (legacy or (tg & gset)
+                    or (gid and sc.get("group_id") == gid)):
+                return None
+    with _GROUP_METRICS_LOCK:
+        metrics = [(k, int(e.get("active") or 0),
+                    int(e.get("waiting") or 0), e.get("gpus"))
+                   for k, e in _GROUP_METRICS.items()
+                   if k[0] != model]
+    for k, active, waiting, og in metrics:
+        if active <= 0 and (ignore_waiting or waiting <= 0):
+            continue
+        if legacy:
+            return None
+        ogpus = ({int(x) for x in og if not isinstance(x, bool)}
+                 if isinstance(og, list) else None)
+        if ogpus is None:
+            ogpus = _scope_gpus_for(k[0], k[1])
+        if (gid and k[1] == gid) or (ogpus & gset):
+            return None
+    token = uuid.uuid4().hex
+    if legacy:
+        _SWITCH_OWNERS["*"] = {"model": model, "token": token,
+                               "gid": gid or ""}
+    for g in gset:
+        _SWITCH_OWNERS[g] = {"model": model, "token": token,
+                             "gid": gid or ""}
+    return token
+
+
+def _claim_switch(model, gpus, gid=None, legacy=False, ignore_waiting=None):
+    gset = {int(g) for g in (gpus or []) if not isinstance(g, bool)}
+    with _ADMIT_CV:
+        return _claim_switch_locked(model, gset, gid=gid, legacy=legacy,
+                                    ignore_waiting=ignore_waiting)
+
+
+def _release_switch(token, gpus, legacy=False):
+    if not token:
+        return
+    gset = {int(g) for g in (gpus or []) if not isinstance(g, bool)}
+    with _ADMIT_CV:
+        for g in gset:
+            own = _SWITCH_OWNERS.get(g)
+            if isinstance(own, dict) and own.get("token") == token:
+                _SWITCH_OWNERS.pop(g, None)
+        if legacy:
+            own = _SWITCH_OWNERS.get("*")
+            if isinstance(own, dict) and own.get("token") == token:
+                _SWITCH_OWNERS.pop("*", None)
+        _admit_dispatch_locked()
+        _ADMIT_CV.notify_all()
+
+
+def _switch_prepare_unload_others(model, target_gpus, gid=None, legacy=False):
+    """持切换占位时卸载/停止其它模型空闲 worker；不等待（忙则返回 False）。"""
+    target_set = (None if legacy else
+                  {int(g) for g in (target_gpus or [])
+                   if not isinstance(g, bool)})
+    for other in WORKERS:
+        if other == model or not WORKERS[other].get("available"):
+            continue
+        conf = _conflicting_workers_for_model(other, target_set, gid=gid)
+        if not conf:
+            continue
+        visible = [w for w in conf if _worker_visible(other, w)]
+        if not visible:
+            continue
+        act = _workers_active_checked(other, visible)
+        if act is None or act > 0:
+            return False
+        ports = sorted({int(w["port"]) for w in visible})
+        if legacy:
+            _unload_model(other, ports=ports)
         else:
-            loaded_conf = _loaded_workers(other, conf)
-            if not loaded_conf:
-                continue
-            while True:
-                act = _workers_active_checked(other, loaded_conf)
-                if act == 0:
-                    break
-                if time.time() >= deadline:
+            _unload_model(other, ports=ports, clear_last=False)
+            _stop_workers(other, force=False, ports=ports)
+            # 停止后必须确认端口/进程已退出；残留/健康未知 fail-closed
+            for p in ports:
+                if _proc_alive(other, p) or _worker_visible(
+                        other, {"port": p, "gpus": list(target_set or [])}):
                     return False
-                time.sleep(1)
-                loaded_conf = _loaded_workers(other, conf) or loaded_conf
-            _unload_model(other, ports=[w["port"] for w in conf],
-                          clear_last=False)
-            _stop_workers(other, force=False,
-                          ports=[w["port"] for w in conf])
     return True
+
+
+def _switch_to(model, target_gpus=None, gid=None):
+    """加载前处理其它 ASR 模型冲突（独立调用；_ensure 内走锁外等待+占位）。
+
+    - 无组上下文（target_gpus=None）：旧语义整模型独占；
+    - 组上下文：按 GPU 冲突/同域级 gid 收敛，等待其它模型 active/waiting
+      排空后卸载/停止同卡外模型，绝不打断在途。
+    """
+    deadline = time.time() + ASR_SWITCH_WAIT
+    legacy = target_gpus is None
+    if legacy:
+        try:
+            reserve_gpus = sorted({int(g) for w in _pool(model)
+                                   for g in (w.get("gpus") or [])})
+        except Exception:
+            reserve_gpus = []
+        target_arg = None
+    else:
+        reserve_gpus = sorted({int(g) for g in target_gpus
+                               if not isinstance(g, bool)})
+        target_arg = reserve_gpus
+    while True:
+        if not _wait_switch_idle(model, target_arg, gid, deadline,
+                                 legacy=legacy):
+            return False
+        token = _claim_switch(model, reserve_gpus, gid, legacy=legacy)
+        if token is None:
+            if time.time() >= deadline:
+                return False
+            time.sleep(0.25)
+            continue
+        try:
+            if _switch_prepare_unload_others(
+                    model, target_arg, gid, legacy=legacy):
+                return True
+        finally:
+            _release_switch(token, reserve_gpus, legacy=legacy)
+        if time.time() >= deadline:
+            return False
+        time.sleep(0.25)
 
 
 def _ttl_once(now=None):
@@ -1869,76 +2290,108 @@ def _ensure(model, scope=None):
         _mark_managed(model, scope, workers)
     if len(_loaded_workers(model, workers)) >= len(workers):
         return True                      # 热路径：目标 workers 已加载
-    try:
-        with _ensure_locks_for(workers):
-            if len(_loaded_workers(model, workers)) >= len(workers):
-                return True              # 等锁期间别人已加载好
-            target_gpus = sorted({int(g) for w in workers
-                                  for g in (w.get("gpus") or [])})
-            if scope is None:
-                _unload_tts()
-            else:
-                if not _unload_tts(target_gpus):
-                    logger.warning("%s 组目标 GPU %s 的 TTS 让路失败",
-                                   model, target_gpus)
+    deadline = time.time() + ASR_SWITCH_WAIT
+    gid = scope.get("group_id") if isinstance(scope, dict) else None
+    legacy = scope is None
+    while True:
+        workers = (_pool_for_scope(model, scope) if scope is not None
+                   else _pool(model))
+        if not workers:
+            return False
+        target_gpus = sorted({int(g) for w in workers
+                              for g in (w.get("gpus") or [])})
+        if not target_gpus:
+            return False
+        # 关键：等待其它模型 active/waiting/健康未知窗口在 GPU ensure 锁外
+        # 进行，避免与准入票据互相等待死锁（C 释放后 B 票据 active，而持锁者
+        # 正等 B 归零）。
+        if not _wait_switch_idle(model,
+                                 None if legacy else target_gpus,
+                                 gid, deadline, legacy=legacy):
+            return False
+        if len(_loaded_workers(model, workers)) >= len(workers):
+            return True
+        need_retry = False
+        try:
+            with _ensure_locks_for(workers):
+                if len(_loaded_workers(model, workers)) >= len(workers):
+                    return True          # 等锁期间别人已加载好
+                workers = (_pool_for_scope(model, scope) if scope is not None
+                           else _pool(model))
+                if not workers:
                     return False
-            workers = (_pool_for_scope(model, scope) if scope is not None
-                       else _pool(model))
-            if not workers:
-                return False
-            if not WORKERS[model].get("available"):
-                return False
-            if scope is not None:
-                _mark_managed(model, scope, workers)
-                if not _switch_to(model, target_gpus):
+                target_gpus = sorted({int(g) for w in workers
+                                      for g in (w.get("gpus") or [])})
+                if not WORKERS[model].get("available"):
                     return False
-            else:
-                if not _switch_to(model):
-                    return False
-            # 跨域互斥：加载前只让目标 GPU 上的图像后端让路（等空闲→释放）。
-            # 目标已就绪的请求在上面的快速路径已返回，这里只在需要加载时执行。
-            _ensure_image_free(model, workers)
-
-            def load_one(w):
-                with _gpu_load_lock(w["gpus"][0]):
-                    h = _health(w["port"], model)
-                    # draining 端口即使还活着也不能复用（旧配置进程），由 _start
-                    # 等旧进程退出后按新配置重启。
-                    if _is_draining(model, w["port"]):
-                        if not _start(model, w):
-                            return False
-                    elif (h or {}).get("loaded"):
-                        return True          # 已加载：不要重复 POST /load（会串行拖慢）
-                    elif not h:
-                        if not _start(model, w):
-                            return False
-                    try:
-                        r = requests.post(_url(w["port"], "/load"), timeout=900)
-                        return r.status_code == 200
-                    except Exception:
+                if scope is not None:
+                    _mark_managed(model, scope, workers)
+                if legacy:
+                    _unload_tts()
+                else:
+                    if not _unload_tts(target_gpus):
+                        logger.warning("%s 组目标 GPU %s 的 TTS 让路失败",
+                                       model, target_gpus)
                         return False
-
-            results = []
-            with ThreadPoolExecutor(max_workers=min(LOAD_PARALLEL, len(workers))) as ex:
-                futs = [ex.submit(load_one, w) for w in workers]
-                for f in as_completed(futs):
+                token = _claim_switch(model, target_gpus, gid,
+                                      legacy=legacy)
+                if token is None:
+                    need_retry = True
+                else:
                     try:
-                        results.append(bool(f.result()))
-                    except Exception:
-                        results.append(False)
-            if scope is not None:
-                # 组加载必须全部 workers 成功；部分成功不得返回 200
-                ok = bool(results) and all(results)
-            else:
-                ok = any(results)
-            if ok:
-                # 从加载完成开始计空闲时间，TTL 才能正常回收预加载但没请求的池
-                # （托管组端口由 _ttl_once 排除，不受此影响）
-                with _last_lock:
-                    _last_used[model] = time.time()
-            return ok
-    except TimeoutError:
-        return False
+                        if not _switch_prepare_unload_others(
+                                model, None if legacy else target_gpus,
+                                gid, legacy=legacy):
+                            need_retry = True
+                        else:
+                            # 跨域互斥：加载前只让目标 GPU 上的图像后端让路
+                            _ensure_image_free(model, workers)
+
+                            def load_one(w):
+                                with _gpu_load_lock(w["gpus"][0]):
+                                    h = _health(w["port"], model)
+                                    if _is_draining(model, w["port"]):
+                                        if not _start(model, w):
+                                            return False
+                                    elif (h or {}).get("loaded"):
+                                        return True
+                                    elif not h:
+                                        if not _start(model, w):
+                                            return False
+                                    try:
+                                        r = requests.post(
+                                            _url(w["port"], "/load"),
+                                            timeout=900)
+                                        return r.status_code == 200
+                                    except Exception:
+                                        return False
+
+                            results = []
+                            with ThreadPoolExecutor(
+                                    max_workers=min(LOAD_PARALLEL,
+                                                    len(workers))) as ex:
+                                futs = [ex.submit(load_one, w)
+                                        for w in workers]
+                                for f in as_completed(futs):
+                                    try:
+                                        results.append(bool(f.result()))
+                                    except Exception:
+                                        results.append(False)
+                            if scope is not None:
+                                ok = bool(results) and all(results)
+                            else:
+                                ok = any(results)
+                            if ok:
+                                with _last_lock:
+                                    _last_used[model] = time.time()
+                            return ok
+                    finally:
+                        _release_switch(token, target_gpus, legacy=legacy)
+        except TimeoutError:
+            return False
+        if not need_retry or time.time() >= deadline:
+            return False
+        time.sleep(0.25)
 
 
 _pending = {}          # model -> {port: 已派活但 /health 还没反映的预留数}

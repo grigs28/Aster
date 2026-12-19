@@ -9984,43 +9984,51 @@ def _tts_worker_release_confirmed(port, st):
         return False
 
 
-def _asr_gateway_group_headers(entry):
+def _asr_gateway_group_headers(entry, model=None):
     """受信组上下文头：仅由本机 BFF 根据已 adopt 租约/组账本条目构造。
 
+    域级租约可承载多个 ASR 模型：model 指定本次请求模型（缺省回退
+    entry 兼容 model），workers/mem_budget_mb 必须取该模型 profile。
     客户端同名 X-Asr-* 头绝不被转发（BFF 调网关时不透传入站头），网关侧
     也只接受回环来源的组上下文。
     """
     if not isinstance(entry, dict):
         return {}
     gid = str(entry.get("group_id") or "").strip()
-    model = str(entry.get("model") or "").strip()
+    mdl = str(model or entry.get("model") or "").strip()
+    prof = _asr_entry_model_profile(entry, mdl) if mdl else None
+    if prof is None:
+        return {}
     try:
         gpus = sorted({int(g) for g in (entry.get("gpus") or [])})
-        workers = int(entry.get("workers") or 0)
-        mem = int(entry.get("mem_budget_mb") or 0)
+        workers = int(prof.get("workers") or 0)
+        mem = int(prof.get("mem_budget_mb") or 0)
     except (TypeError, ValueError):
         return {}
-    if (not gid or not model or not gpus or workers <= 0
+    if (not gid or not mdl or not gpus or workers <= 0
             or any(isinstance(g, bool) or g < 0 for g in gpus) or mem < 0):
         return {}
     return {
         "X-Asr-Group-Id": gid,
-        "X-Asr-Model": model,
+        "X-Asr-Model": mdl,
         "X-Asr-Gpus": ",".join(str(g) for g in gpus),
         "X-Asr-Workers": str(workers),
         "X-Asr-Mem-Budget-Mb": str(mem),
     }
 
 
-def _asr_gateway_load_group(entry, timeout=1800):
-    """让 ASR 网关只加载租约组 gpus/workers（受信本机组头）。"""
-    hdrs = _asr_gateway_group_headers(entry)
+def _asr_gateway_load_group(entry, timeout=1800, model=None):
+    """让 ASR 网关只加载租约组 gpus/workers（受信本机组头，按请求模型 profile）。"""
+    mdl = str(model or entry.get("model") or "").strip() if isinstance(entry, dict) else ""
+    if not mdl:
+        raise HTTPException(503, "ASR 组上下文非法，拒绝按组加载")
+    hdrs = _asr_gateway_group_headers(entry, mdl)
     if not hdrs:
         raise HTTPException(503, "ASR 组上下文非法，拒绝按组加载")
     headers = {"Content-Type": "application/json",
                "X-Api-Key": ASR_GATEWAY_KEY}
     headers.update(hdrs)
-    body = json.dumps({"model": entry.get("model")}).encode()
+    body = json.dumps({"model": mdl}).encode()
     rq = urllib.request.Request(
         ASR_GATEWAY_URL + "/api/load", data=body, method="POST",
         headers=headers)
@@ -10038,21 +10046,136 @@ def _asr_gateway_load_group(entry, timeout=1800):
         raise HTTPException(503, "ASR 网关不可达")
 
 
-def _asr_gateway_unload_group(entry, timeout=120):
-    """让 ASR 网关只卸载/停该组 gpus 上的 worker；成功返回 True。"""
-    hdrs = _asr_gateway_group_headers(entry)
+_ASR_UNLOAD_SKIP_CODES = frozenset({
+    "unknown_model", "model_not_found", "no_scope", "scope_not_found",
+    "group_scope_not_found", "unknown_or_no_scope",
+})
+_ASR_UNLOAD_SKIP_DETAILS = frozenset({
+    "未知模型", "无 scope", "no scope", "无当前与历史 scope",
+    "ASR 组无当前/历史 scope",
+})
+
+
+def _asr_unload_error_payload(exc):
+    """解析网关 HTTPError 响应体；畸形/非对象返回 None。"""
+    try:
+        raw = exc.read()
+    except Exception:
+        return None
+    try:
+        if isinstance(raw, bytes):
+            raw = raw.decode("utf-8", "ignore")
+        data = json.loads(raw or "")
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    detail = data.get("detail")
+    code = data.get("code")
+    msg = ""
+    if isinstance(detail, dict):
+        code = code or detail.get("code")
+        msg = detail.get("message") or detail.get("detail") or ""
+    elif isinstance(detail, str):
+        msg = detail
+    return {"code": str(code or ""), "detail": str(msg or "").strip()}
+
+
+def _asr_unload_error_is_unknown_or_no_scope(info):
+    if not isinstance(info, dict):
+        return False
+    code = str(info.get("code") or "").strip().lower()
+    detail = str(info.get("detail") or "").strip()
+    if code in _ASR_UNLOAD_SKIP_CODES:
+        return True
+    if detail in _ASR_UNLOAD_SKIP_DETAILS:
+        return True
+    if "未知模型" in detail:
+        return True
+    low = detail.lower()
+    if "无当前" in detail and "scope" in low:
+        return True
+    if "no current" in low and "scope" in low:
+        return True
+    return False
+
+
+def _asr_gateway_model_has_no_worker_on_gpus(model, gpus, timeout=2.0):
+    """确认网关 /api/models 中该模型在租约 gpus 上无存活/已加载 worker。
+
+    缺测/畸形/不可达一律 False（fail-closed，不作为受控跳过依据）。
+    """
+    try:
+        target = {int(g) for g in (gpus or [])
+                  if not isinstance(g, bool)}
+    except (TypeError, ValueError):
+        return False
+    if not target:
+        return False
+    snap = _asr_gateway_models_snapshot(timeout=timeout)
+    if not isinstance(snap, dict) or snap.get("ok") is not True:
+        return False
+    models = snap.get("models")
+    if not isinstance(models, dict) or not models:
+        return False
+    row = models.get(model)
+    if row is None:
+        # 网关模型清单非空且不含该模型：确认无该模型 worker
+        return True
+    if not isinstance(row, dict):
+        return False
+    workers = row.get("workers")
+    if not isinstance(workers, list):
+        return False
+    for w in workers:
+        if not isinstance(w, dict):
+            return False
+        wg = w.get("gpus")
+        if (not isinstance(wg, list) or not wg
+                or any(isinstance(g, bool) or not isinstance(g, int)
+                       or g < 0 for g in wg)):
+            return False
+        if not (set(wg) & target):
+            continue
+        alive = w.get("alive")
+        loaded = w.get("loaded")
+        if not isinstance(alive, bool):
+            return False
+        if loaded is not None and not isinstance(loaded, bool):
+            return False
+        if alive or loaded is True:
+            return False
+    return True
+
+
+def _asr_gateway_unload_group(entry, timeout=120, model=None):
+    """让 ASR 网关只卸载/停该组 gpus 上请求模型 worker；成功返回 True。
+
+    仅对网关明确返回“未知模型/无当前与历史 scope”且 /api/models 确认该
+    模型在租约 gpus 上无存活/已加载 worker 的 HTTP 400 受控跳过（返回 True）；
+    其它 400/畸形响应/残留 worker 一律 False，随后释放核验仍对租约卡全量
+    worker/进程 fail-closed。
+    """
+    mdl = str(model or entry.get("model") or "").strip() if isinstance(entry, dict) else ""
+    if not mdl:
+        return False
+    prof = _asr_entry_model_profile(entry, mdl)
+    if prof is None:
+        return False
+    hdrs = _asr_gateway_group_headers(entry, mdl)
     if not hdrs:
         return False
     headers = {"Content-Type": "application/json",
                "X-Api-Key": ASR_GATEWAY_KEY}
     headers.update(hdrs)
+    gpus = sorted(int(g) for g in (entry.get("gpus") or []))
     try:
         body = json.dumps({
-            "model": str(entry.get("model") or ""),
+            "model": mdl,
             "group_id": str(entry.get("group_id") or ""),
-            "gpus": sorted(int(g) for g in (entry.get("gpus") or [])),
-            "workers": int(entry.get("workers") or 0),
-            "mem_budget_mb": int(entry.get("mem_budget_mb") or 0),
+            "gpus": gpus,
+            "workers": int(prof.get("workers") or 0),
+            "mem_budget_mb": int(prof.get("mem_budget_mb") or 0),
         }).encode()
         rq = urllib.request.Request(
             ASR_GATEWAY_URL + "/api/unload", data=body, method="POST",
@@ -10060,11 +10183,45 @@ def _asr_gateway_unload_group(entry, timeout=120):
         with urllib.request.urlopen(rq, timeout=timeout) as r:
             r.read()
         return True
-    except urllib.error.HTTPError:
+    except urllib.error.HTTPError as e:
+        if e.code == 400:
+            info = _asr_unload_error_payload(e)
+            if not _asr_unload_error_is_unknown_or_no_scope(info):
+                logger.warning(
+                    "ASR 网关组卸载返回 400（非明确未知模型/无 scope）: %s %s",
+                    mdl, str(entry.get("group_id") or ""))
+                return False
+            if not _asr_gateway_model_has_no_worker_on_gpus(mdl, gpus):
+                logger.warning(
+                    "ASR 网关组卸载返回 400 但未能确认 %s 无残留 worker，拒绝跳过",
+                    mdl)
+                return False
+            logger.warning(
+                "ASR 网关组卸载返回 400（未知模型/无 scope 且确认无 worker），"
+                "受控跳过 %s: %s", mdl, str(entry.get("group_id") or ""))
+            return True
         return False
     except Exception:
         logger.debug("ASR 网关组卸载不可达", exc_info=True)
         return False
+
+
+def _asr_gateway_unload_entry_models(entry, timeout=120):
+    """按 entry 曾用/配置模型逐个组作用域卸载；任一失败返回 False。"""
+    if not isinstance(entry, dict):
+        return False
+    profiles = _asr_release_model_profiles(entry)
+    if not profiles:
+        return False
+    for model in sorted(profiles):
+        prof = profiles[model]
+        try:
+            view = _asr_entry_view(entry, model, profile=prof)
+        except HTTPException:
+            return False
+        if not _asr_gateway_unload_group(view, timeout=timeout):
+            return False
+    return True
 
 
 def _asr_ledger_groups_for_gpus(gpus):
@@ -10229,7 +10386,7 @@ def _asr_gateway_unload(mark_groups=True, gpus=None, summary=None):
         for entry in conflict:
             if int(entry.get("users") or 0) > 0:
                 return False
-            if not _asr_gateway_unload_group(entry):
+            if not _asr_gateway_unload_entry_models(entry):
                 ok = False
         if not ok:
             # 冲突组卸载失败不得回落全局卸载（会误停其它卡上无关组）
@@ -28442,9 +28599,26 @@ def _node_obs_asr_models(queue_snap=None, *, gateway_models=None,
                 loaded = False
                 actual = set()
             actual_out = sorted(gset) if loaded else []
+            def _entry_gpus_matches(e):
+                try:
+                    gg = sorted({int(x) for x in (e.get("gpus") or [])
+                                 if not isinstance(x, bool)})
+                except (TypeError, ValueError):
+                    return False
+                return gg == gpus
+
+            def _entry_uses_model(e):
+                # 域级租约 entry 按 gid/gpus 匹配；模型维度按 entry 曾用/当前
+                # 模型判定，未使用模型不继承租约的 stopping/users 状态。
+                if "models" in e and isinstance(e.get("models"), dict):
+                    return model in _asr_entry_used_profiles(e)
+                return str(e.get("model") or "") == model
+
             matches = [e for e in ledger
-                       if e.get("model") == model
-                       and e.get("group_id") == gid]
+                       if isinstance(e, dict)
+                       and str(e.get("group_id") or "") == gid
+                       and _entry_gpus_matches(e)
+                       and _entry_uses_model(e)]
             orphan_block = any(bool(e.get("orphan_only")) for e in matches)
             stopping = orphan_block or (bool(matches) and all(
                 bool(e.get("stopping") or e.get("releasing")
@@ -36323,12 +36497,16 @@ def _asr_group_new_entry_locked(meta, lid, ep, exp, users=1,
                                accepting=True, stopping=False,
                                releasing=False, store_key=None,
                                orphan_only=False, server_id=""):
+    model = str(meta["model"])
+    profile = _asr_meta_profile(meta)
     entry = {
         "id": str(lid), "epoch": int(ep), "expires": float(exp),
-        "domain": "ASR", "model": meta["model"],
+        "domain": "ASR", "model": model,
         "group_id": meta["group_id"], "gpus": list(meta["gpus"]),
         "workers": int(meta["workers"]),
         "mem_budget_mb": int(meta["mem_budget_mb"]),
+        "models": {model: dict(profile)},
+        "used_profiles": {model: dict(profile)},
         "placement_id": meta["placement_id"],
         "server_id": str(server_id or ""),
         "users": int(users), "accepting": bool(accepting),
@@ -36408,6 +36586,232 @@ def _asr_row_pool_gpus(row):
     return sorted(out)
 
 
+def _asr_meta_profile(meta):
+    """把本次 placement 的请求模型 profile 规范化（域级租约按模型分离）。"""
+    if not isinstance(meta, dict):
+        return {"workers": 0, "mem_budget_mb": 0}
+    try:
+        workers = int(meta.get("workers") or 0)
+    except (TypeError, ValueError):
+        workers = 0
+    try:
+        mem = int(meta.get("mem_budget_mb") or 0)
+    except (TypeError, ValueError):
+        mem = 0
+    return {"workers": workers, "mem_budget_mb": mem}
+
+
+def _asr_entry_models(entry):
+    """entry 内已知请求模型列表（域级租约可承载多个 ASR 模型）。
+
+    新 entry 始终带 models 键；仅兼容手工构造/旧 entry（无 models 键）
+    回退到单 model 兼容字段。
+    """
+    if not isinstance(entry, dict):
+        return []
+    models = entry.get("models")
+    if "models" in entry and isinstance(models, dict):
+        return [str(m) for m in models if isinstance(m, str) and m]
+    m = str(entry.get("model") or "").strip()
+    return [m] if m else []
+
+
+def _asr_entry_profiles_map(entry):
+    """返回 entry 自身的 {model: {workers, mem_budget_mb}}（不含本地配置补全）。"""
+    out = {}
+    if not isinstance(entry, dict):
+        return out
+    raw = entry.get("models")
+    if isinstance(raw, dict) and "models" in entry:
+        for m, p in raw.items():
+            if not isinstance(m, str) or not m or not isinstance(p, dict):
+                continue
+            out[m] = {
+                "workers": int(p.get("workers") or 0),
+                "mem_budget_mb": int(p.get("mem_budget_mb") or 0),
+            }
+    elif entry.get("model"):
+        m = str(entry.get("model"))
+        out[m] = {
+            "workers": int(entry.get("workers") or 0),
+            "mem_budget_mb": int(entry.get("mem_budget_mb") or 0),
+        }
+    return out
+
+
+def _asr_entry_used_profiles(entry):
+    """租约曾使用/可能已加载的模型 profile 集合（释放/卸载/核验用）。"""
+    out = {}
+    if not isinstance(entry, dict):
+        return out
+    raw = entry.get("used_profiles")
+    if isinstance(raw, dict):
+        for m, p in raw.items():
+            if not isinstance(m, str) or not m or not isinstance(p, dict):
+                continue
+            out[m] = {
+                "workers": int(p.get("workers") or 0),
+                "mem_budget_mb": int(p.get("mem_budget_mb") or 0),
+            }
+    for m, p in _asr_entry_profiles_map(entry).items():
+        out[m] = p
+    # 兼容字段 model 可能不在 models 中（畸形/历史入口）
+    compat = str(entry.get("model") or "").strip()
+    if compat and compat not in out:
+        out[compat] = {
+            "workers": int(entry.get("workers") or 0),
+            "mem_budget_mb": int(entry.get("mem_budget_mb") or 0),
+        }
+    return out
+
+
+def _asr_entry_model_profile(entry, model=None):
+    """返回 entry 中指定模型 profile；缺失返回 None（fail-closed）。"""
+    if not isinstance(entry, dict):
+        return None
+    mdl = str(model or "").strip()
+    models = entry.get("models")
+    if isinstance(models, dict) and "models" in entry:
+        if not mdl:
+            compat = str(entry.get("model") or "").strip()
+            if compat in models and isinstance(models.get(compat), dict):
+                mdl = compat
+            elif models:
+                mdl = next(iter(models))
+        if mdl and isinstance(models.get(mdl), dict):
+            prof = models[mdl]
+            return {
+                "workers": int(prof.get("workers") or 0),
+                "mem_budget_mb": int(prof.get("mem_budget_mb") or 0),
+            }
+        return None
+    legacy_model = str(entry.get("model") or "").strip()
+    if mdl and legacy_model and legacy_model != mdl:
+        return None
+    if not legacy_model and mdl:
+        return None
+    return {
+        "workers": int(entry.get("workers") or 0),
+        "mem_budget_mb": int(entry.get("mem_budget_mb") or 0),
+    }
+
+
+def _asr_entry_view(entry, model=None, profile=None):
+    """构造绑定到本次请求模型 profile 的浅视图（租约身份/gpus 不变）。"""
+    if not isinstance(entry, dict):
+        return entry
+    mdl = str(model or entry.get("model") or "").strip()
+    if not mdl:
+        mdl = str(entry.get("model") or "").strip()
+    prof = profile if isinstance(profile, dict) else \
+        _asr_entry_model_profile(entry, mdl)
+    if prof is None:
+        raise HTTPException(503, f"ASR 租约缺少模型 {mdl or '?'} 的 profile")
+    view = dict(entry)
+    prof_norm = {
+        "workers": int(prof.get("workers") or 0),
+        "mem_budget_mb": int(prof.get("mem_budget_mb") or 0),
+    }
+    view["model"] = mdl
+    view["workers"] = prof_norm["workers"]
+    view["mem_budget_mb"] = prof_norm["mem_budget_mb"]
+    # 视图 models/used_profiles 也包含本模型 profile（释放时本地配置补全的
+    # 模型不在原 entry.models 时，后续头/网关请求仍能读取本次 profile）。
+    if "models" in entry and isinstance(entry.get("models"), dict):
+        vm = dict(entry.get("models") or {})
+        vm[mdl] = dict(prof_norm)
+        view["models"] = vm
+    if "used_profiles" in entry and isinstance(entry.get("used_profiles"), dict):
+        vu = dict(entry.get("used_profiles") or {})
+        vu.setdefault(mdl, dict(prof_norm))
+        view["used_profiles"] = vu
+    return view
+
+
+def _asr_entry_merge_profile_locked(entry, model, profile):
+    """在 entry.models / used_profiles 中记录或更新某请求模型 profile。"""
+    mdl = str(model or "").strip()
+    if not isinstance(entry, dict) or not mdl:
+        return
+    prof = {
+        "workers": int((profile or {}).get("workers") or 0),
+        "mem_budget_mb": int((profile or {}).get("mem_budget_mb") or 0),
+    }
+    models = entry.get("models")
+    if not isinstance(models, dict) or "models" not in entry:
+        models = {}
+        if entry.get("model") and str(entry.get("model")) != mdl:
+            models[str(entry.get("model"))] = {
+                "workers": int(entry.get("workers") or 0),
+                "mem_budget_mb": int(entry.get("mem_budget_mb") or 0),
+            }
+        entry["models"] = models
+    models[mdl] = prof
+    used = entry.get("used_profiles")
+    if not isinstance(used, dict):
+        used = {}
+        entry["used_profiles"] = used
+    used[mdl] = dict(prof)
+
+
+def _asr_local_group_profiles(gid, gpus):
+    """本机当前启用的 ASR 模型中与域级 gid/gpus 匹配的 profile。"""
+    out = {}
+    try:
+        cfg = _cluster_local_server_cfg()
+        rows = placement.effective_models(cfg, "ASR")
+    except Exception:
+        return out
+    gset = sorted({int(g) for g in (gpus or [])})
+    for row in rows or []:
+        if not isinstance(row, dict) or row.get("enabled") is not True:
+            continue
+        model = row.get("model")
+        if not isinstance(model, str) or model not in ASR_CFG_MODELS:
+            continue
+        try:
+            groups = placement.group_candidates(cfg, "ASR", model, None)
+        except Exception:
+            groups = []
+        for g in groups:
+            if not isinstance(g, dict):
+                continue
+            if str(g.get("group_id") or "") != str(gid or ""):
+                continue
+            try:
+                ggpus = sorted({int(x) for x in (g.get("gpus") or [])})
+                workers = int(g.get("workers") or 0)
+            except (TypeError, ValueError):
+                continue
+            if ggpus != gset or workers <= 0:
+                continue
+            out[model] = {
+                "workers": workers,
+                "mem_budget_mb": int(g.get("mem") or 0),
+            }
+            break
+    return out
+
+
+def _asr_release_model_profiles(entry):
+    """释放该域级租约时需卸载/核验的 ASR 模型 profile 集合。
+
+    覆盖 entry.models/used_profiles（含配置删除后保留的曾用模型）以及
+    该域级 group_id/gpus 上当前配置的其它 ASR 模型（可能被网关加载过）。
+    """
+    profiles = dict(_asr_entry_used_profiles(entry))
+    try:
+        gpus = sorted({int(g) for g in (entry.get("gpus") or [])
+                       if not isinstance(g, bool)})
+    except (TypeError, ValueError):
+        gpus = []
+    gid = str(entry.get("group_id") or "").strip()
+    if gid and gpus:
+        for m, p in _asr_local_group_profiles(gid, gpus).items():
+            profiles.setdefault(m, p)
+    return profiles
+
+
 def _asr_group_binding_plan(meta):
     """按本地有效 ASR 配置校验不可变组形状（不另造口径）。
 
@@ -36477,6 +36881,13 @@ def _asr_group_install_adopt_locked(d, meta, server_id=""):
                 server_id=server_id)
         if existing.get("orphan_only") or existing.get("center_released"):
             raise HTTPException(503, "ASR 组已停止新放置")
+        if (existing.get("domain") != "ASR"
+                or existing.get("group_id") != meta["group_id"]
+                or sorted(int(g) for g in (existing.get("gpus") or []))
+                != sorted(int(g) for g in (meta.get("gpus") or []))):
+            raise _asr_group_orphan_conflict_locked(
+                meta, lid, ep, exp, "ASR 租约组形状不一致",
+                server_id=server_id)
         # 中心 adopt 已确认该 active 租约仍有效：允许复用在途完成/空闲后
         # 标记待释放的同组条目（取消旧释放重试，请求到来重新加载组）。
         if (not existing.get("accepting", True)
@@ -36493,6 +36904,10 @@ def _asr_group_install_adopt_locked(d, meta, server_id=""):
         existing["release_pending"] = False
         existing["release_reason"] = None
         existing["superseded_by"] = None
+        # 域级租约：同一 lease_id/epoch 可承载多个 ASR 模型，按请求模型
+        # 记录独立 workers/mem profile，不因 model 不同拒绝。
+        _asr_entry_merge_profile_locked(
+            existing, meta["model"], _asr_meta_profile(meta))
         _asr_group_bump_locked(existing)
         return existing
     if _asr_group_lookup_locked(lid, ep) is not None:
@@ -36629,8 +37044,11 @@ def _asr_adopt_placement(request, model=None):
                          if int(e.get("epoch") or 0) == int(ep)), None)
                     if entry is not None and (
                             entry.get("domain") != "ASR"
-                            or entry.get("model") != meta["model"]
-                            or entry.get("group_id") != meta["group_id"]):
+                            or entry.get("group_id") != meta["group_id"]
+                            or sorted(int(g) for g in
+                                      (entry.get("gpus") or []))
+                            != sorted(int(g) for g in
+                                      (meta.get("gpus") or []))):
                         raise HTTPException(
                             409, "同 lease_id 对应不同组，拒绝复用")
                     if entry is None:
@@ -36658,22 +37076,26 @@ def _asr_adopt_placement(request, model=None):
                 entry.get("id"), entry.get("epoch"))
             if cur is not None:
                 cur["users"] = max(0, int(cur.get("users") or 0) - 1)
-                cur["accepting"] = False
-                cur["stopping"] = True
-                cur["releasing"] = True
-                cur["release_pending"] = True
-                cur["release_reason"] = (
-                    cur.get("release_reason") or "adopt_error")
+                if cur["users"] == 0:
+                    cur["accepting"] = False
+                    cur["stopping"] = True
+                    cur["releasing"] = True
+                    cur["release_pending"] = True
+                    cur["release_reason"] = (
+                        cur.get("release_reason") or "adopt_error")
+                    _asr_group_stop_keepalive_locked(cur)
+                    ready = copy.deepcopy(cur)
                 _asr_group_bump_locked(cur)
-                _asr_group_stop_keepalive_locked(cur)
-                ready = copy.deepcopy(cur)
         if ready is not None:
             try:
                 _asr_group_start_release_retry(ready)
             except Exception:
                 pass
         raise HTTPException(503, "ASR 组续期启动失败") from exc
-    return {
+    # 返回绑定本次请求模型 profile 的组视图（租约身份/gpus/共享 entry 不变），
+    # 转发头/网关加载/卸载均按请求模型 profile 而非 entry 首个模型。
+    ctx = _asr_entry_view(entry, meta["model"])
+    ctx.update({
         "entry": entry, "placement_id": pid,
         "request_id": meta["request_id"], "attempt_id": meta["attempt_id"],
         "domain": "ASR", "model": meta["model"],
@@ -36684,7 +37106,8 @@ def _asr_adopt_placement(request, model=None):
         "expires_at": float(entry["expires"]),
         "server_id": entry.get("server_id") or "",
         "plan": plan,
-    }
+    })
+    return ctx
 
 
 @contextlib.contextmanager
@@ -36981,13 +37404,108 @@ def _asr_gateway_detail_snapshot(timeout=2.0):
     return _asr_gateway_json_snapshot("/api/status/detail", timeout=timeout)
 
 
-def _asr_group_queue_idle(entry, snap):
-    """校验网关队列快照并确认该组 active/waiting/loading 均为 0（fail-closed）。
+def _asr_queue_missing_model_empty_evidence(model, gid, gpus,
+                                            gateway_models, gateway_detail):
+    """确认网关不存在该模型的配置/known 组且目标卡无 worker 残留。
 
-    - loading_total 缺失/非整/非零、loading 中本模型/组有 pending → False；
-    - groups[] 含该组：active/waiting 必须为 0（其它组不阻塞本组）；
-    - 配置变更/禁用后旧组不在 groups[]：不要求出现，但顶层 targets 中本
-      模型/组 active/waiting 必须为 0，否则 False（缺测/畸形 fail-closed）。
+    仅用于 `_asr_group_queue_idle` 中“配置删除/禁用模型+网关重启后
+    groups[]/targets 均无该模型”的受控空证据；缺测/畸形/不可达一律 False。
+    """
+    if (not isinstance(gateway_models, dict)
+            or gateway_models.get("ok") is not True):
+        return False
+    mm = gateway_models.get("models")
+    if not isinstance(mm, dict) or not mm:
+        return False
+    if (not isinstance(gateway_detail, dict)
+            or gateway_detail.get("ok") is not True):
+        return False
+    dm = gateway_detail.get("models")
+    if not isinstance(dm, dict) or not dm:
+        return False
+    try:
+        gset = {int(g) for g in (gpus or [])
+                if not isinstance(g, bool)}
+    except (TypeError, ValueError):
+        return False
+    if not gset:
+        return False
+    row = mm.get(model)
+    if not isinstance(row, dict):
+        return False
+    if "configured" in row:
+        cfg_n = row.get("configured")
+        if (isinstance(cfg_n, bool) or not isinstance(cfg_n, int)
+                or cfg_n < 0):
+            return False
+    for field in ("running", "loaded"):
+        val = row.get(field)
+        if isinstance(val, bool) or not isinstance(val, int) or val != 0:
+            return False
+    workers = row.get("workers")
+    if not isinstance(workers, list):
+        return False
+    for w in workers:
+        if not isinstance(w, dict):
+            return False
+        wg = w.get("gpus")
+        if (not isinstance(wg, list) or not wg
+                or any(isinstance(g, bool) or not isinstance(g, int)
+                       or g < 0 for g in wg)):
+            return False
+        if not (set(wg) & gset):
+            continue            # 其它卡（含已迁卡）worker 行不影响本卡空闲证据
+        alive = w.get("alive")
+        loaded = w.get("loaded")
+        if not isinstance(alive, bool):
+            return False
+        if loaded is not None and not isinstance(loaded, bool):
+            return False
+        if alive or loaded is True:
+            return False
+    groups = row.get("groups")
+    if not isinstance(groups, list):
+        return False
+    for g in groups:
+        if not isinstance(g, dict):
+            return False
+        gp = g.get("gpus")
+        if (not isinstance(gp, list) or not gp
+                or any(isinstance(x, bool) or not isinstance(x, int)
+                       or x < 0 for x in gp)):
+            return False
+        if str(g.get("group_id") or "") == gid:
+            return False
+        if sorted(gp) == sorted(gset):
+            return False
+    drow = dm.get(model)
+    if not isinstance(drow, list):
+        return False
+    for item in drow:
+        if not isinstance(item, dict):
+            return False
+        ig = item.get("gpus")
+        if (not isinstance(ig, list) or not ig
+                or any(isinstance(g, bool) or not isinstance(g, int)
+                       or g < 0 for g in ig)):
+            return False
+        if set(ig) & gset:
+            return False
+    return True
+
+
+def _asr_group_queue_idle(entry, snap, gateway_models=None,
+                          gateway_detail=None):
+    """校验网关队列快照并确认该组（域级 gid/gpus 下所有模型）空闲。
+
+    - loading_total 缺失/非整/非零、loading 中本租约任一模型/组有 pending → False；
+    - groups[] 含该域级 gid/gpus：该 gid/gpus 下所有模型条目 active/waiting
+      必须为 0（其它组/其它卡不阻塞本组）；
+    - 配置变更/禁用/移卡/删除模型且网关重启后某曾用模型不在 groups[]：要求
+      顶层 targets 中存在该模型/组且 active/waiting 为 0；否则仅在
+      gateway_models/gateway_detail 明确确认 running=loaded=0、目标卡无
+      alive/loaded worker、无已知组匹配 gid/gpus 且 detail 无目标卡残留时
+      视为空（不要求全局 configured==0；缺测/畸形/存活 worker 仍 fail-closed）。
     """
     if not isinstance(entry, dict) or not isinstance(snap, dict):
         return False
@@ -36998,14 +37516,19 @@ def _asr_group_queue_idle(entry, snap):
     lt = snap.get("loading_total")
     if isinstance(lt, bool) or not isinstance(lt, int) or lt != 0:
         return False
-    model = str(entry.get("model") or "")
+    models = sorted(_asr_entry_used_profiles(entry))
+    if not models:
+        mdl = str(entry.get("model") or "").strip()
+        if mdl:
+            models = [mdl]
     gid = str(entry.get("group_id") or "")
     try:
         gpus = sorted({int(g) for g in (entry.get("gpus") or [])})
     except (TypeError, ValueError):
         return False
-    if not model or not gid or not gpus:
+    if not models or not gid or not gpus:
         return False
+    model_set = set(models)
     loading = snap.get("loading")
     if not isinstance(loading, dict):
         return False
@@ -37014,17 +37537,25 @@ def _asr_group_queue_idle(entry, snap):
             return False
         if (isinstance(val, bool) or not isinstance(val, int) or val < 0):
             return False
-        if val > 0 and (
-                key in (model, gid, f"asr:{model}",
-                        f"asr:{model}:{gid}", f"{model}:{gid}")
-                or key.startswith(model + ":")
-                or key.startswith(model + "/")
-                or key.startswith("asr:" + model)):
+        if val <= 0:
+            continue
+        hit = (key == gid or key.endswith(":" + gid)
+               or key.startswith(gid + ":"))
+        if not hit:
+            for model in model_set:
+                if (key in (model, f"asr:{model}",
+                            f"asr:{model}:{gid}", f"{model}:{gid}")
+                        or key.startswith(model + ":")
+                        or key.startswith(model + "/")
+                        or key.startswith("asr:" + model)):
+                    hit = True
+                    break
+        if hit:
             return False
     groups = snap.get("groups")
     if not isinstance(groups, list):
         return False
-    found = None
+    found_models = set()
     seen = set()
     for item in groups:
         if not isinstance(item, dict):
@@ -37052,25 +37583,23 @@ def _asr_group_queue_idle(entry, snap):
             return False
         if (isinstance(a, bool) or not isinstance(a, int) or a < 0):
             return False
-        if key == (model, gid):
+        if ig == gid:
             if sorted(int(g) for g in igpus) != gpus:
                 return False
-            found = item
-    if found is not None:
-        return (int(found.get("active") or 0) == 0
-                and int(found.get("waiting") or 0) == 0)
-    # 旧组不在 groups[]（配置变更/禁用/移除 GPU 或孤儿）：按顶层 targets
-    # 本模型/组 active/waiting 复核；无法确认非零即 fail-closed。
+            # 域级 gid/gpus 下所有模型（含曾用/其它模型）都必须空闲
+            if a != 0 or w != 0:
+                return False
+            found_models.add(im)
+    # 顶层 targets 复核：未在 groups[] 出现的曾用模型，要求其模型/组 target
+    # 存在且 active/waiting 为 0（缺测 fail-closed）；显式绑定该域级 gid 的
+    # 任何模型 target 也必须空闲。
     targets = snap.get("targets")
     if not isinstance(targets, dict):
         return False
-    matched_target = False
     for target, node in targets.items():
         if not isinstance(target, str) or not isinstance(node, dict):
             return False
-        if (target == f"asr:{model}"
-                or target == f"asr:{model}:{gid}"):
-            matched_target = True
+        if target.endswith(":" + gid) or target.startswith(gid + ":"):
             try:
                 active = _node_obs_nonneg_int(node.get("active"),
                                               target + ".active")
@@ -37080,69 +37609,147 @@ def _asr_group_queue_idle(entry, snap):
                 return False
             if active != 0 or waiting != 0:
                 return False
-    # 缺组且顶层也无对应 target 观测：缺测 fail-closed
-    return matched_target
+    for model in models:
+        if model in found_models:
+            continue
+        matched_target = False
+        for target, node in targets.items():
+            if not isinstance(target, str) or not isinstance(node, dict):
+                return False
+            if target in (f"asr:{model}", f"asr:{model}:{gid}"):
+                matched_target = True
+                try:
+                    active = _node_obs_nonneg_int(node.get("active"),
+                                                  target + ".active")
+                    waiting = _node_obs_nonneg_int(node.get("waiting"),
+                                                   target + ".waiting")
+                except Exception:
+                    return False
+                if active != 0 or waiting != 0:
+                    return False
+        if not matched_target:
+            if not _asr_queue_missing_model_empty_evidence(
+                    model, gid, gpus, gateway_models, gateway_detail):
+                return False
+    return True
 
 
 def _asr_group_release_verified(entry):
-    """整组释放前核验（fail-closed）：该组队列空闲、组卡无存活/已加载 worker、
-    组卡无残留计算进程；任一来源缺测/非法均不确认。其它组的 worker/进程不阻塞。"""
+    """整组释放前核验（fail-closed）：租约队列空闲、租约卡上所有 ASR 模型
+    worker/端口均无存活/已加载、租约卡无残留计算进程；每个曾用/本卡配置/
+    已知模型都必须有网关 models/detail 对应行，缺测/非法一律不确认。其它卡
+    （非租约 gpus）的畸形行不毒化本组释放核验。"""
     if not isinstance(entry, dict):
         return False
-    gpus = set(int(g) for g in (entry.get("gpus") or []))
-    model = str(entry.get("model") or "")
-    if not gpus or not model:
+    try:
+        gpus = {int(g) for g in (entry.get("gpus") or [])
+                if not isinstance(g, bool)}
+    except (TypeError, ValueError):
         return False
+    if not gpus:
+        return False
+    profiles = _asr_release_model_profiles(entry)
+    if not profiles:
+        return False
+    gid = str(entry.get("group_id") or "")
     snap = _asr_queue_snapshot(timeout=2.0)
-    if not _asr_group_queue_idle(entry, snap):
-        return False
     models = _asr_gateway_models_snapshot(timeout=2.0)
     if not isinstance(models, dict) or models.get("ok") is not True:
         return False
-    mrow = (models.get("models") or {}).get(model) \
-        if isinstance(models.get("models"), dict) else None
-    if not isinstance(mrow, dict):
+    mmodels = models.get("models")
+    if not isinstance(mmodels, dict) or not mmodels:
         return False
-    workers = mrow.get("workers")
-    if not isinstance(workers, list):
-        return False
-    for w in workers:
-        if not isinstance(w, dict):
-            return False
-        wg = w.get("gpus")
-        if (not isinstance(wg, list) or not wg
-                or any(isinstance(g, bool) or not isinstance(g, int) or g < 0
-                       for g in wg)):
-            return False
-        if not (set(wg) & gpus):
-            continue          # 其它卡行不毒化本组释放核验
-        alive = w.get("alive")
-        loaded = w.get("loaded")
-        if not isinstance(alive, bool):
-            return False
-        if loaded is not None and not isinstance(loaded, bool):
-            return False
-        if alive or loaded is True:
-            return False
     detail = _asr_gateway_detail_snapshot(timeout=2.0)
     if not isinstance(detail, dict) or detail.get("ok") is not True:
         return False
     dmodels = detail.get("models")
     if not isinstance(dmodels, dict):
         return False
-    drow = dmodels.get(model)
-    if not isinstance(drow, list):
+    required = set(profiles)
+    # 先按租约 gpus 交集过滤：仅校验本卡相关 worker 行，非目标卡畸形行不阻塞
+    for m, mrow in mmodels.items():
+        is_required = m in required
+        if not isinstance(mrow, dict):
+            if is_required:
+                return False
+            continue
+        workers = mrow.get("workers")
+        if not isinstance(workers, list):
+            if is_required:
+                return False
+            workers = None       # 不跳过后续 groups 校验（可能标记 required）
+        for w in (workers or []):
+            if not isinstance(w, dict):
+                if is_required:
+                    return False
+                continue
+            wg = w.get("gpus")
+            if (not isinstance(wg, list) or not wg
+                    or any(isinstance(g, bool) or not isinstance(g, int)
+                           or g < 0 for g in wg)):
+                if is_required:
+                    return False
+                continue
+            if not (set(wg) & gpus):
+                continue          # 其它卡行不毒化本组释放核验（先过滤）
+            required.add(m)
+            alive = w.get("alive")
+            loaded = w.get("loaded")
+            if not isinstance(alive, bool):
+                return False
+            if loaded is not None and not isinstance(loaded, bool):
+                return False
+            if alive or loaded is True:
+                return False
+        groups = mrow.get("groups")
+        if isinstance(groups, list):
+            for g in groups:
+                if not isinstance(g, dict):
+                    continue
+                if str(g.get("group_id") or "") != gid:
+                    continue
+                gg = g.get("gpus")
+                if isinstance(gg, list) and gg and all(
+                        not isinstance(x, bool) and isinstance(x, int)
+                        and x >= 0 for x in gg) and set(gg) == gpus:
+                    required.add(m)
+    # 每个曾用/本卡配置/已知模型必须在 /api/models 有对应行与 workers list
+    for m in sorted(required):
+        mrow = mmodels.get(m)
+        if not isinstance(mrow, dict):
+            return False
+        if not isinstance(mrow.get("workers"), list):
+            return False
+    # 结构/空闲核验 + 配置删除网关重启场景的受控空证据
+    if not _asr_group_queue_idle(
+            entry, snap, gateway_models=models, gateway_detail=detail):
         return False
-    for item in drow:
-        if not isinstance(item, dict):
+    # 每个 required 模型必须在 /api/status/detail 有对应 list 行（缺行/空 detail fail-closed）
+    for m in sorted(required):
+        if not isinstance(dmodels.get(m), list):
             return False
-        ig = item.get("gpus")
-        if (not isinstance(ig, list) or not ig
-                or any(isinstance(g, bool) or not isinstance(g, int) or g < 0
-                       for g in ig)):
-            return False
-        if set(ig) & gpus:
-            return False      # 组卡仍有已加载 worker（无需再校验其它字段）
+    # 不限定单一 entry.model：租约卡上任何已加载 ASR 模型 worker 均不得残留；
+    # 非目标卡畸形行不阻塞（先按 GPU 交集过滤）。
+    for m, drow in dmodels.items():
+        is_required = m in required
+        if not isinstance(drow, list):
+            if is_required:
+                return False
+            continue
+        for item in drow:
+            if not isinstance(item, dict):
+                if is_required:
+                    return False
+                continue
+            ig = item.get("gpus")
+            if (not isinstance(ig, list) or not ig
+                    or any(isinstance(g, bool) or not isinstance(g, int)
+                           or g < 0 for g in ig)):
+                if is_required:
+                    return False
+                continue
+            if set(ig) & gpus:
+                return False      # 租约卡仍有已加载 worker
     # 只核验本域 ASR worker 进程是否退出：同卡可常驻其它域/外部 OCR/PA 进程
     # （如 MinerU gradio_app、PaddleOCR VLLM、ComfyUI），不能被当作 ASR 残留；
     # 探针不可用、argv 不可读/为空或目标卡仍有 ASR worker 时 fail-closed。
@@ -37180,12 +37787,12 @@ def _asr_group_try_unload_group(entry):
     """
     if not isinstance(entry, dict):
         return False
-    model = str(entry.get("model") or "")
     try:
-        gpus = sorted({int(g) for g in (entry.get("gpus") or [])})
+        gpus = sorted({int(g) for g in (entry.get("gpus") or [])
+                       if not isinstance(g, bool)})
     except (TypeError, ValueError):
         return False
-    if not model or not gpus:
+    if not _asr_entry_used_profiles(entry) or not gpus:
         return False
     # I10：目标 GPU 在途（含 adopt→session 的组 users 与 legacy unknown）
     if _asr_active_on_gpus(gpus) > 0:
@@ -37214,14 +37821,15 @@ def _asr_group_try_unload_group(entry):
             return False
     if entry.get("orphan_only"):
         for other in others:
-            if (str(other.get("model") or "") == model
-                    and str(other.get("group_id") or "")
+            if (str(other.get("group_id") or "")
                     == str(entry.get("group_id") or "")):
                 return False
         if others:
             return False
         return bool(_asr_group_try_unload_idle(entry))
-    return bool(_asr_gateway_unload_group(entry))
+    # 域级租约释放：按曾用/配置模型 profile 逐一组作用域卸载；配置删除/
+    # 未知模型网关 400 受控跳过，随后释放核验仍对租约卡全量 fail-closed。
+    return bool(_asr_gateway_unload_entry_models(entry))
 
 
 def _asr_group_release_once(entry):
@@ -39987,14 +40595,14 @@ def _asr_transcribe_blocking(model, language, prompt, response_format,
     headers_extra = {}
     if group is not None:
         gpus = sorted({int(g) for g in (group.get("gpus") or [])})
-        headers_extra = _asr_gateway_group_headers(group)
+        headers_extra = _asr_gateway_group_headers(group, model=model)
         if not gpus or not headers_extra:
             raise HTTPException(503, "ASR 组上下文非法")
     session = (_asr_resource_session() if gpus is None
                else _asr_resource_session(gpus=gpus))
     with session:
         if group is not None:
-            _asr_gateway_load_group(group)
+            _asr_gateway_load_group(group, model=model)
         body, ctype = _multipart_encode(
             {"model": model, "language": language or "auto",
              "prompt": prompt or "", "response_format": response_format},
