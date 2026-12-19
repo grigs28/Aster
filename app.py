@@ -80,9 +80,48 @@ except ImportError:
     # 中心 50 不部署节点 TTS 包；节点缺失该能力时停止路径必须失败关闭。
     safe_kill = None
 
-APP_VERSION = "0.40.20"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.40.21"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-19"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
+
+# 域级 GPU 组统一空闲退租宽限期（秒）：整组无在途引用/执行后等待该时长，
+# 再整组卸载显存并向中心释放租约；期间新请求复用并取消计时。
+# 测试夹具可设为 0 以沿用既有即时释放断言；生产默认 15 秒。
+_GROUP_IDLE_RELEASE_DEFAULT_S = 15.0
+_GROUP_IDLE_RELEASE_S = _GROUP_IDLE_RELEASE_DEFAULT_S
+_GROUP_IDLE_SWEEP_INTERVAL_S = 1.0
+_GROUP_IDLE_THREAD = {"t": None}
+_GROUP_IDLE_START_LOCK = threading.Lock()
+
+
+def _group_idle_int_zero(entry, fields=()):
+    """组空闲判定用：users/active/pending 与模型计数必须均为 0 且合法。"""
+    if not isinstance(entry, dict):
+        return False
+    for field in ("users", "active", "pending"):
+        raw = entry.get(field, 0)
+        if isinstance(raw, bool):
+            return False
+        try:
+            if int(raw) != 0:
+                return False
+        except (TypeError, ValueError):
+            return False
+    for field in tuple(fields):
+        if field not in entry:
+            continue  # 缺失字段按 0；存在但损坏/非 0 必须 fail-closed
+        raw = entry.get(field)
+        if not isinstance(raw, dict):
+            return False
+        for v in raw.values():
+            if isinstance(v, bool):
+                return False
+            try:
+                if int(v) != 0:
+                    return False
+            except (TypeError, ValueError):
+                return False
+    return True
 
 logger = logging.getLogger("imagehub")
 logging.basicConfig(level=logging.INFO)
@@ -12499,6 +12538,8 @@ def _tts_end_request(group=None):
                 if (cur.get("stopping") and not cur.get("users")
                         and not cur.get("active") and not cur.get("pending")):
                     ready_entry = cur
+                else:
+                    _tts_group_mark_idle_locked(cur)
                 _TTS_LEASE_CV.notify_all()
         if ready_entry is not None:
             _tts_group_start_release_retry(ready_entry)
@@ -12577,6 +12618,7 @@ def _tts_group_begin_request(timeout, entry, pending_key=None, model=None):
                         _tts["state"] = "error"
                         _tts["error"] = "TTS 组已停止新放置"
                         return False
+                    cur["idle_since"] = None
                     if pending_key:
                         cur["pending"] = max(0, int(cur.get("pending") or 0) - 1)
                         (cur.get("waiting_since") or {}).pop(pending_key, None)
@@ -12650,6 +12692,7 @@ def _tts_group_begin_request(timeout, entry, pending_key=None, model=None):
                             _tts["state"] = "error"
                             _tts["error"] = "TTS 组已停止新放置"
                             return False
+                        cur["idle_since"] = None
                         if pending_key:
                             cur["pending"] = max(
                                 0, int(cur.get("pending") or 0) - 1)
@@ -26159,6 +26202,11 @@ def _cluster_heartbeat_startup():
 
 
 @app.on_event("startup")
+def _group_idle_release_startup():
+    _group_idle_release_start()
+
+
+@app.on_event("startup")
 def _legacy_history_backfill_startup():
     # 仅中心角色作为单一执行者回填旧 jobs（节点角色不自动写共享元数据）
     if APP_ROLE != "center":
@@ -26893,6 +26941,62 @@ _TTS_LEASE_LOCK = threading.Lock()
 _TTS_LEASE_CV = threading.Condition(_TTS_LEASE_LOCK)
 _TTS_LEASE_THREAD = {"t": None, "release": None}
 _TTS_RELEASE_LOCK = threading.Lock()
+_TTS_GROUP_OP_LOCKS = {}
+_TTS_GROUP_OP_LOCKS_GUARD = threading.Lock()
+_TTS_RELEASED_TOMBSTONES = {}
+_TTS_RELEASED_TOMBSTONE_TTL_S = 3600.0
+
+
+def _tts_group_op_lock(group_id, gpus):
+    """按 (group_id, gpus) 取短临界区锁：串行 TTS adopt 中心调用/安装与空闲
+    扫描置 releasing，不阻塞在长耗时 hard unload（_TTS_RELEASE_LOCK）上。"""
+    try:
+        gp = tuple(sorted({int(g) for g in (gpus or [])
+                           if not isinstance(g, bool)}))
+    except (TypeError, ValueError):
+        gp = ()
+    key = (str(group_id or ""), gp)
+    with _TTS_GROUP_OP_LOCKS_GUARD:
+        lk = _TTS_GROUP_OP_LOCKS.get(key)
+        if lk is None:
+            lk = threading.RLock()
+            _TTS_GROUP_OP_LOCKS[key] = lk
+        return lk
+
+
+def _tts_group_released_mark_locked(lid, ep, now=None):
+    """记录已释放 (lease_id, epoch) 墓碑，禁止 adopt 安装窗口结束后重建 active
+    entry（释放完成与迟到 adopt 中心响应竞态）。仅调用方持 _TTS_LEASE_CV。"""
+    now = time.time() if now is None else float(now)
+    for k, exp in list(_TTS_RELEASED_TOMBSTONES.items()):
+        try:
+            if float(exp) <= now:
+                _TTS_RELEASED_TOMBSTONES.pop(k, None)
+        except (TypeError, ValueError):
+            _TTS_RELEASED_TOMBSTONES.pop(k, None)
+    if len(_TTS_RELEASED_TOMBSTONES) >= 8192:
+        oldest = sorted(_TTS_RELEASED_TOMBSTONES.items(),
+                        key=lambda kv: kv[1])[:1024]
+        for k, _ in oldest:
+            _TTS_RELEASED_TOMBSTONES.pop(k, None)
+    _TTS_RELEASED_TOMBSTONES[f"{lid}:{int(ep)}"] = (
+        now + float(_TTS_RELEASED_TOMBSTONE_TTL_S))
+
+
+def _tts_group_released_hit_locked(lid, ep, now=None):
+    now = time.time() if now is None else float(now)
+    key = f"{lid}:{int(ep)}"
+    exp = _TTS_RELEASED_TOMBSTONES.get(key)
+    if exp is None:
+        return False
+    try:
+        if float(exp) <= now:
+            _TTS_RELEASED_TOMBSTONES.pop(key, None)
+            return False
+    except (TypeError, ValueError):
+        _TTS_RELEASED_TOMBSTONES.pop(key, None)
+        return False
+    return True
 
 
 _NOT_ADMITTED_RETRY_HEADER = "X-Aster-Not-Admitted-Retryable"
@@ -29044,6 +29148,47 @@ def _cluster_heartbeat_start():
         t.start()
 
 
+def _group_idle_release_sweep_once(now=None):
+    """统一整组空闲退租扫描入口：IMG/VID、ASR、TTS 各自按 GPU 组独立执行。"""
+    total = 0
+    for name, fn in (("IMG/VID", _img_idle_release_sweep),
+                     ("ASR", _asr_idle_release_sweep),
+                     ("TTS", _tts_idle_release_sweep)):
+        try:
+            total += int(fn(now=now) or 0)
+        except Exception:
+            logger.warning("%s 空闲组退租扫描失败", name, exc_info=True)
+    return total
+
+
+def _group_idle_release_loop():
+    if APP_ROLE != "node":
+        return
+    while True:
+        start = time.monotonic()
+        try:
+            _group_idle_release_sweep_once(now=start)
+        except Exception:
+            logger.warning("空闲组退租扫描循环异常", exc_info=True)
+        elapsed = time.monotonic() - start
+        delay = _GROUP_IDLE_SWEEP_INTERVAL_S - elapsed
+        time.sleep(delay if delay > 0 else 0.0)
+
+
+def _group_idle_release_start():
+    """仅 node 角色启动统一空闲退租 sweeper（幂等；测试宽限为 0 时不启动）。"""
+    if APP_ROLE != "node" or _GROUP_IDLE_RELEASE_S <= 0:
+        return
+    with _GROUP_IDLE_START_LOCK:
+        t = _GROUP_IDLE_THREAD.get("t")
+        if t is not None and t.is_alive():
+            return
+        t = threading.Thread(target=_group_idle_release_loop, daemon=True,
+                             name="group-idle-release")
+        _GROUP_IDLE_THREAD["t"] = t
+        t.start()
+
+
 # ---- 中心配置下拉（node pull） ----
 CLUSTER_CONFIG_PULL = os.environ.get("CLUSTER_CONFIG_PULL", "0").strip().lower() \
     in ("1", "true", "yes", "on")
@@ -30300,15 +30445,18 @@ def _tts_lease_put(token):
         if entry is not None:
             entry["users"] = max(0, int(entry.get("users") or 0) - 1)
             if entry["users"] > 0:
+                entry["idle_since"] = None
                 _TTS_LEASE_CV.notify_all()
                 return
-            # 0.39.96：同模型/已有租约保留模型缓存，users==0 不自动卸载；
-            # 仅当域切换释放（_tts_group_request_release/租约撤销）已标记
-            # stopping/releasing 且引用归零时推进整组释放。
+            # 仅当域切换/配置收敛/撤销释放已标记 stopping/releasing 且引用
+            # 归零时推进整组释放；普通空闲则由统一 15 秒整组空闲退租扫描。
             if (entry.get("stopping") or entry.get("releasing")) \
                     and not entry.get("active") \
                     and not entry.get("pending"):
+                entry["idle_since"] = None
                 group_entry = entry
+            else:
+                _tts_group_mark_idle_locked(entry)
             _TTS_LEASE_CV.notify_all()
             if group_entry is None:
                 return
@@ -30908,6 +31056,30 @@ def _tts_group_keepalive(lid, ep, key=None):
                     entry["expires"] = exp
 
 
+def _tts_group_idle_eligible_locked(entry):
+    """TTS 组是否处于可计时的普通空闲态（不含释放生命周期/孤儿）。"""
+    if not isinstance(entry, dict):
+        return False
+    if entry.get("orphan_only"):
+        return False
+    if (entry.get("stopping") or entry.get("releasing")
+            or entry.get("center_released")
+            or entry.get("accepting", True) is False):
+        return False
+    return _group_idle_int_zero(entry, ("model_active", "model_pending"))
+
+
+def _tts_group_mark_idle_locked(entry):
+    """请求/计数归零后开始整组空闲计时；非空闲则清理陈旧计时。"""
+    if not isinstance(entry, dict):
+        return
+    if not _tts_group_idle_eligible_locked(entry):
+        entry["idle_since"] = None
+        return
+    if entry.get("idle_since") is None:
+        entry["idle_since"] = time.monotonic()
+
+
 def _tts_group_new_entry_locked(lid, ep, exp, meta, specs, users=1,
                                 accepting=True, stopping=False,
                                 releasing=False, store_key=None,
@@ -30930,6 +31102,7 @@ def _tts_group_new_entry_locked(lid, ep, exp, meta, specs, users=1,
         "model_waiting_since": {model: {}},
         "switch_hold_tokens": {},
         "hold_token": None, "operation_id": None, "center_released": None,
+        "idle_since": None,
         "placement_id": str(meta.get("placement_id") or ""),
         "created": time.time(),
     }
@@ -31029,6 +31202,8 @@ def _tts_group_install_adopt_locked(d, meta, specs, pid):
     ep = d["epoch"]
     exp = float(d["expires_at"])
     existing = _TTS_GROUPS.get(lid)
+    if existing is None and _tts_group_released_hit_locked(lid, ep):
+        raise HTTPException(503, "TTS 租约已释放，拒绝复用")
     if existing is not None:
         if int(existing.get("epoch") or 0) != ep:
             # 旧 epoch 账本保留；为新 epoch 建隔离可释放 entry（同
@@ -31047,6 +31222,8 @@ def _tts_group_install_adopt_locked(d, meta, specs, pid):
                 meta, specs, lid, ep, exp, "TTS 租约组形状不一致")
         existing["users"] = int(existing.get("users") or 0) + 1
         existing["expires"] = max(float(existing.get("expires") or 0.0), exp)
+        # 新请求复用：取消整组空闲 15 秒退租计时
+        existing["idle_since"] = None
         if not existing.get("placement_id"):
             existing["placement_id"] = str(pid or "")
         # 域级租约：同一 lease_id/epoch 可承载多个 TTS 模型，按请求模型记录
@@ -31143,6 +31320,13 @@ def _tts_adopt_placement(request, model=None, meta_override=None):
         return None
     pid = meta["placement_id"]
     specs = _tts_group_binding_plan(meta)
+    # 同一 GPU 组的 adopt 中心调用 + 本地安装与空闲 sweeper 置 releasing 串行，
+    # 防止 15 秒到期扫描在“中心已 admit、本地尚未 users+1”窗口反杀复用请求。
+    with _tts_group_op_lock(meta["group_id"], meta["gpus"]):
+        return _tts_adopt_placement_under_lock(meta, specs, pid)
+
+
+def _tts_adopt_placement_under_lock(meta, specs, pid):
     if APP_ROLE != "node":
         raise _TTSNotAdmitted(503, pid, "仅节点角色支持 placement adopt")
     center, token = _node_center_creds()
@@ -31412,6 +31596,7 @@ def _tts_internal_group_resolve(request, model=None, *, require_accepting=True,
             # 只读 status/unload（add_ref=False）不得写入 models/counters。
             _tts_entry_merge_profile_locked(entry, meta["model"], profile)
             entry["users"] = int(entry.get("users") or 0) + 1
+            entry["idle_since"] = None
             token = f"{entry['id']}:{int(entry.get('epoch') or 0)}"
             _TTS_LEASE_CV.notify_all()
     return {"meta": meta, "entry": entry, "token": token,
@@ -31437,6 +31622,10 @@ def _node_legacy_placement_blocked(domain):
             if int(e.get("pending") or 0) > 0:
                 return True
         except (TypeError, ValueError):
+            return True
+        # 15 秒空闲宽限期内中心租约仍 active 且模型/worker 仍驻留，legacy
+        # 请求不得进入抢占/复用本组 GPU；到期释放或新请求复用会清除该状态。
+        if e.get("idle_since") is not None:
             return True
         return bool(e.get("releasing") or e.get("stopping"))
 
@@ -31603,6 +31792,7 @@ def _tts_group_request_release(group_id_or_lid):
         entry["accepting"] = False
         entry["stopping"] = True
         entry["releasing"] = True
+        entry["idle_since"] = None
         entry["release_token"] = f"{entry['id']}:{int(entry.get('epoch') or 0)}"
         if (not entry.get("users") and not entry.get("active")
                 and not entry.get("pending")):
@@ -31612,6 +31802,82 @@ def _tts_group_request_release(group_id_or_lid):
         return False
     _tts_group_start_release_retry(ready_entry)
     return True
+
+
+def _tts_idle_release_sweep(now=None):
+    """统一整组空闲退租扫描（TTS）。
+
+    整组 users/active/pending 与 model_active/model_pending 全 0 且未处于
+    释放生命周期时计时；满 _GROUP_IDLE_RELEASE_S 后锁内置 releasing 并复用
+    既有整组安全释放（非 qwen 网关模型 hard unload + hold、qwen 本地 worker、
+    核验后中心整组 release），按组作用域执行不影响同节点其它 GPU 组。
+    """
+    try:
+        grace = max(0.0, float(_GROUP_IDLE_RELEASE_S))
+    except (TypeError, ValueError):
+        grace = 15.0
+    now = time.monotonic() if now is None else float(now)
+    candidates = []
+    with _TTS_LEASE_CV:
+        for key, entry in list(_TTS_GROUPS.items()):
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("orphan_only"):
+                entry["idle_since"] = None
+                continue
+            if (entry.get("stopping") or entry.get("releasing")
+                    or entry.get("center_released")
+                    or entry.get("accepting", True) is False):
+                entry["idle_since"] = None
+                continue
+            if not _group_idle_int_zero(
+                    entry, ("model_active", "model_pending")):
+                entry["idle_since"] = None
+                continue
+            idle_since = entry.get("idle_since")
+            if (isinstance(idle_since, bool)
+                    or not isinstance(idle_since, (int, float))):
+                entry["idle_since"] = now
+                continue
+            if now - float(idle_since) < grace:
+                continue
+            candidates.append((
+                key, str(entry.get("id") or ""),
+                int(entry.get("epoch") or 0), float(idle_since),
+                str(entry.get("group_id") or ""),
+                list(entry.get("gpus") or [])))
+    ready = []
+    for key, lid, ep, idle_at, gid, gpus in candidates:
+        with _tts_group_op_lock(gid, gpus):
+            with _TTS_LEASE_CV:
+                cur = _TTS_GROUPS.get(key)
+                if (not isinstance(cur, dict)
+                        or str(cur.get("id") or "") != lid
+                        or int(cur.get("epoch") or 0) != ep):
+                    continue
+                idle_since = cur.get("idle_since")
+                if (isinstance(idle_since, bool)
+                        or not isinstance(idle_since, (int, float))
+                        or float(idle_since) != idle_at):
+                    continue
+                if not _tts_group_idle_eligible_locked(cur):
+                    continue
+                if now - float(idle_since) < grace:
+                    continue
+                cur["accepting"] = False
+                cur["stopping"] = True
+                cur["releasing"] = True
+                cur["release_reason"] = cur.get("release_reason") or "idle"
+                cur["release_token"] = f"{lid}:{ep}"
+                cur["idle_since"] = None
+                _TTS_LEASE_CV.notify_all()
+                ready.append(copy.deepcopy(cur))
+    for item in ready:
+        try:
+            _tts_group_start_release_retry(item)
+        except Exception:
+            logger.warning("TTS 空闲组释放重试启动失败", exc_info=True)
+    return len(ready)
 
 
 def _tts_local_profile_for_group(model, g):
@@ -32556,6 +32822,8 @@ def _tts_group_end_model_active(mark):
             if (cur.get("stopping") and not cur.get("users")
                     and not cur.get("active") and not cur.get("pending")):
                 ready = cur
+            else:
+                _tts_group_mark_idle_locked(cur)
             _TTS_LEASE_CV.notify_all()
     if ready is not None:
         _tts_group_start_release_retry(ready)
@@ -32604,6 +32872,7 @@ def _tts_group_switch_to_gateway_model(entry, model, timeout=None):
                 if (cur is None or not cur.get("accepting", True)
                         or cur.get("stopping") or cur.get("releasing")):
                     raise HTTPException(503, "TTS 组已停止新放置")
+                cur["idle_since"] = None
                 cur["active"] = int(cur.get("active") or 0) + 1
                 _tts_model_counter_inc(cur, "model_active", req_model, 1)
                 mark = {"id": cur.get("id"),
@@ -34089,6 +34358,7 @@ def _tts_group_finish_release(lid, ep, key=None):
                 or not cur.get("releasing")):
             return
         key = _tts_group_key(cur)
+        _tts_group_released_mark_locked(lid, ep)
         _TTS_GROUPS.pop(key, None)
         _TTS_GROUP_THREADS.pop(key, None)
         stop_ev = _TTS_GROUP_STOP.pop(key, None)
@@ -35190,6 +35460,7 @@ def _img_group_new_entry_locked(meta, dom, plan, lid, ep, exp, users=1,
         "release_pending": False, "center_released": False,
         "stop_in_progress": False,
         "release_reason": "orphan" if orphan_only else None,
+        "idle_since": None,
         "state_gen": 0,
         "orphan_only": bool(orphan_only), "created": time.time(),
     }
@@ -35851,6 +36122,8 @@ def _img_adopt_placement(request, domain, model=None, backend=None):
                     entry["expires"] = max(float(entry.get("expires") or 0.0),
                                            float(exp))
                     entry["accepting"] = True
+                    # 新请求复用：取消空闲 15 秒退租计时
+                    entry["idle_since"] = None
                     _img_group_cancel_release_retry_locked(entry)
                     entry["stopping"] = False
                     entry["releasing"] = False
@@ -36022,30 +36295,112 @@ def _img_group_release_ref(lease_id, model=None):
                         mu[picked] = max(0, int(mu.get(picked) or 0) - 1)
                     except (TypeError, ValueError):
                         mu[picked] = 0
+        if entry["users"] == 0:
+            # total 引用归零时归零残留 model_users，避免无 model 兼容扣减后
+            # 单模型计数悬挂导致空闲扫描永远无法释放
+            mu0 = entry.get("model_users")
+            if isinstance(mu0, dict):
+                for k in list(mu0):
+                    mu0[k] = 0
         _img_group_bump_locked(entry)
+        if entry["users"] > 0:
+            entry["idle_since"] = None
         if entry["users"] == 0:
             if (entry.get("release_pending") or entry.get("releasing")
-                    or not entry.get("resident")):
+                    or entry.get("stopping")):
+                # 已处于释放生命周期（失败重试/服务停止等）：立即推进，不等空闲
                 entry["releasing"] = True
                 entry["stopping"] = True
+                entry["idle_since"] = None
                 if not entry.get("release_reason"):
                     entry["release_reason"] = "pending"
                 _img_group_bump_locked(entry)
                 _img_group_stop_keepalive_locked(entry)
                 ready = copy.deepcopy(entry)
+            elif _GROUP_IDLE_RELEASE_S <= 0:
+                if not entry.get("resident"):
+                    # 保持旧行为：未驻留组引用归零立即回收中心租约
+                    entry["releasing"] = True
+                    entry["stopping"] = True
+                    if not entry.get("release_reason"):
+                        entry["release_reason"] = "pending"
+                else:
+                    # 驻留组干完退租：引用归零 -> stopping/releasing(idle)
+                    entry["accepting"] = False
+                    entry["releasing"] = True
+                    entry["stopping"] = True
+                    entry["release_pending"] = True
+                    entry["release_reason"] = "idle"
+                entry["idle_since"] = None
+                _img_group_bump_locked(entry)
+                _img_group_stop_keepalive_locked(entry)
+                ready = copy.deepcopy(entry)
             else:
-                # 驻留组干完退租：引用归零 -> stopping/releasing(idle) ->
-                # 只停本组绑定资源 -> 卸载/进程核验 -> 中心整组 release
+                # 统一整组空闲退租：引用归零后等待空闲宽限期，期间保持接单；
+                # 新请求 adopt 会清空 idle_since，到期由统一 sweeper 整组释放。
+                if entry.get("idle_since") is None:
+                    entry["idle_since"] = time.monotonic()
+    if ready is not None:
+        _img_group_start_release_retry(ready)
+
+
+def _img_idle_release_sweep(now=None):
+    """统一整组空闲退租扫描（IMG/VID 共用）。
+
+    整组 users/model_users 全 0 且未处于释放/停止状态时计时；满
+    _GROUP_IDLE_RELEASE_S 后锁内置 releasing/stopping 并复用既有安全释放重试
+    （停本组绑定服务/槽位/ComfyUI、核验显存/进程、中心整组 release）。
+    只处理单个 GPU 组租约，不影响同域其它 GPU 组或其它域。
+    """
+    try:
+        grace = max(0.0, float(_GROUP_IDLE_RELEASE_S))
+    except (TypeError, ValueError):
+        grace = 15.0
+    now = time.monotonic() if now is None else float(now)
+    ready = []
+    # 锁序：与 adopt/release_current 一致先取释放锁再取域锁，保证中心 adopt
+    # 调用窗口内 sweeper 不会把正在被复用的空闲组置为 releasing。
+    with _IMG_GROUP_RELEASE_LOCK:
+        with _IMG_GROUPS_LOCK:
+            for entry in list(_IMG_GROUPS.values()):
+                if not isinstance(entry, dict):
+                    continue
+                if entry.get("orphan_only"):
+                    entry["idle_since"] = None
+                    continue
+                if (entry.get("releasing") or entry.get("stopping")
+                        or entry.get("release_pending")
+                        or entry.get("center_released")
+                        or entry.get("stop_in_progress")
+                        or entry.get("accepting", True) is False):
+                    entry["idle_since"] = None
+                    continue
+                if not _group_idle_int_zero(entry, ("model_users",)):
+                    entry["idle_since"] = None
+                    continue
+                idle_since = entry.get("idle_since")
+                if (isinstance(idle_since, bool)
+                        or not isinstance(idle_since, (int, float))):
+                    entry["idle_since"] = now
+                    continue
+                if now - float(idle_since) < grace:
+                    continue
                 entry["accepting"] = False
                 entry["releasing"] = True
                 entry["stopping"] = True
                 entry["release_pending"] = True
-                entry["release_reason"] = "idle"
+                entry["release_reason"] = entry.get("release_reason") or (
+                    "idle" if entry.get("resident") else "pending")
+                entry["idle_since"] = None
                 _img_group_bump_locked(entry)
                 _img_group_stop_keepalive_locked(entry)
-                ready = copy.deepcopy(entry)
-    if ready is not None:
-        _img_group_start_release_retry(ready)
+                ready.append(copy.deepcopy(entry))
+    for item in ready:
+        try:
+            _img_group_start_release_retry(item)
+        except Exception:
+            logger.warning("IMG/VID 空闲组释放重试启动失败", exc_info=True)
+    return len(ready)
 
 
 def _img_group_mark_started(lease_id=None, epoch=None):
@@ -38154,6 +38509,7 @@ def _asr_group_new_entry_locked(meta, lid, ep, exp, users=1,
         "stopping": bool(stopping), "releasing": bool(releasing),
         "release_pending": False, "center_released": False,
         "release_reason": "orphan" if orphan_only else None,
+        "idle_since": None,
         "orphan_only": bool(orphan_only), "state_gen": 0,
         "created": time.time(),
     }
@@ -38540,6 +38896,8 @@ def _asr_group_install_adopt_locked(d, meta, server_id=""):
             existing["server_id"] = server_id
         existing["expires"] = max(float(existing.get("expires") or 0.0), exp)
         existing["accepting"] = True
+        # 新请求复用：取消空闲 15 秒退租计时
+        existing["idle_since"] = None
         existing["stopping"] = False
         existing["releasing"] = False
         existing["release_pending"] = False
@@ -38968,24 +39326,107 @@ def _asr_group_release_ref(lease_id):
             return
         entry["users"] = max(0, int(entry.get("users") or 0) - 1)
         _asr_group_bump_locked(entry)
+        if entry["users"] > 0:
+            entry["idle_since"] = None
         if entry["users"] == 0:
             if entry.get("orphan_only"):
                 entry["releasing"] = True
                 entry["stopping"] = True
-            else:
+                entry["idle_since"] = None
+                _asr_group_bump_locked(entry)
+                _asr_group_stop_keepalive_locked(entry)
+                ready = copy.deepcopy(entry)
+            elif (entry.get("releasing") or entry.get("stopping")
+                  or entry.get("release_pending")):
+                # 已处于释放生命周期（失败重试/配置收敛/服务停止）：立即推进
                 entry["accepting"] = False
                 entry["stopping"] = True
                 entry["releasing"] = True
                 entry["release_pending"] = True
+                entry["idle_since"] = None
                 if not entry.get("release_reason"):
                     entry["release_reason"] = "idle"
-            _asr_group_bump_locked(entry)
-            _asr_group_stop_keepalive_locked(entry)
-            ready = copy.deepcopy(entry)
+                _asr_group_bump_locked(entry)
+                _asr_group_stop_keepalive_locked(entry)
+                ready = copy.deepcopy(entry)
+            elif _GROUP_IDLE_RELEASE_S <= 0:
+                entry["accepting"] = False
+                entry["stopping"] = True
+                entry["releasing"] = True
+                entry["release_pending"] = True
+                entry["release_reason"] = entry.get("release_reason") or "idle"
+                entry["idle_since"] = None
+                _asr_group_bump_locked(entry)
+                _asr_group_stop_keepalive_locked(entry)
+                ready = copy.deepcopy(entry)
+            else:
+                # 统一整组空闲退租：引用归零后等待空闲宽限期，期间保持接单；
+                # 新请求 adopt 清空 idle_since，到期由统一 sweeper 整组释放。
+                if entry.get("idle_since") is None:
+                    entry["idle_since"] = time.monotonic()
     if ready is not None:
         with _cond:
             _cond.notify_all()
         _asr_group_start_release_retry(ready)
+
+
+def _asr_idle_release_sweep(now=None):
+    """统一整组空闲退租扫描（ASR）。
+
+    整组 users 全 0 且未处于释放/停止状态时计时；满 _GROUP_IDLE_RELEASE_S
+    后锁内置 releasing/stopping 并复用既有组作用域卸载/核验/中心 release
+    重试。只释放该 GPU 组租约，不影响其它 GPU 组、其它域或网关其它 worker。
+    """
+    try:
+        grace = max(0.0, float(_GROUP_IDLE_RELEASE_S))
+    except (TypeError, ValueError):
+        grace = 15.0
+    now = time.monotonic() if now is None else float(now)
+    ready = []
+    # 锁序：与 adopt/release_current 一致先取释放锁再取域锁，避免在 adopt
+    # 中心调用窗口内反杀正在复用的组。
+    with _ASR_RELEASE_LOCK:
+        with _ASR_GROUPS_LOCK:
+            for entry in list(_ASR_GROUPS.values()):
+                if not isinstance(entry, dict):
+                    continue
+                if entry.get("orphan_only"):
+                    entry["idle_since"] = None
+                    continue
+                if (entry.get("releasing") or entry.get("stopping")
+                        or entry.get("release_pending")
+                        or entry.get("center_released")
+                        or entry.get("accepting", True) is False):
+                    entry["idle_since"] = None
+                    continue
+                if not _group_idle_int_zero(entry):
+                    entry["idle_since"] = None
+                    continue
+                idle_since = entry.get("idle_since")
+                if (isinstance(idle_since, bool)
+                        or not isinstance(idle_since, (int, float))):
+                    entry["idle_since"] = now
+                    continue
+                if now - float(idle_since) < grace:
+                    continue
+                entry["accepting"] = False
+                entry["stopping"] = True
+                entry["releasing"] = True
+                entry["release_pending"] = True
+                entry["release_reason"] = entry.get("release_reason") or "idle"
+                entry["idle_since"] = None
+                _asr_group_bump_locked(entry)
+                _asr_group_stop_keepalive_locked(entry)
+                ready.append(copy.deepcopy(entry))
+    for item in ready:
+        try:
+            _asr_group_start_release_retry(item)
+        except Exception:
+            logger.warning("ASR 空闲组释放重试启动失败", exc_info=True)
+    if ready:
+        with _cond:
+            _cond.notify_all()
+    return len(ready)
 
 
 def _asr_groups_mark_unloaded(gpus=None):
@@ -39010,6 +39451,7 @@ def _asr_groups_mark_unloaded(gpus=None):
             entry["releasing"] = True
             entry["release_pending"] = True
             entry["release_reason"] = entry.get("release_reason") or "gateway_idle"
+            entry["idle_since"] = None
             _asr_group_bump_locked(entry)
             _asr_group_stop_keepalive_locked(entry)
             ready.append(copy.deepcopy(entry))
@@ -39649,6 +40091,7 @@ def _tts_generation(call, weight=1, gateway_dispatched=False, group=None,
             cur = _tts_group_lookup_locked(lid, ep)
             if cur is not None and cur.get("accepting", True) \
                     and not cur.get("stopping"):
+                cur["idle_since"] = None
                 cur["pending"] = int(cur.get("pending") or 0) + 1
                 _tts_model_counter_inc(cur, "model_pending", group_model, 1)
                 ts = time.monotonic()
@@ -40736,6 +41179,8 @@ async def api_tts_gw(path: str, request: Request):
                             and not cur.get("active")
                             and not cur.get("pending")):
                         ready_entry = cur
+                    else:
+                        _tts_group_mark_idle_locked(cur)
                     _TTS_LEASE_CV.notify_all()
             if ready_entry is not None:
                 await run_in_threadpool(
