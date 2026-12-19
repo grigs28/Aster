@@ -1,5 +1,17 @@
 ImageHub
 
+2026-12-19  v0.40.22 71 GPU0 MinerU（OCR/mineru）优先级让路与中心 GPU 组保留：
+- 改动范围：`app.py`、`placement_runtime.py`、`tests/test_gpu_priority_yield.py`（新增 22 项）、`tests/test_cluster_heartbeat.py`（响应含 `yield_leases`）、版本 `APP_VERSION=0.40.22`/`APP_BUILD=2026-12-19`（代码 HEAD `8c6333c`，`feat/gpu-pool-p1`）；不修改外部 MinerU 多卡控制器/PaddleOCR 控制器程序，不修改外部租约接口；0.40.17 域级租约与 0.40.21 四域 15 秒退租继续有效。
+- 规则：默认 GPU 优先级规则 `("srv-d314847b", 0) -> OCR/mineru`。仅当 MinerU 请求未获得/复用任何租约、当前不存在可用 active OCR/MinerU 租约（如已有 70 GPU0 active 租约时不影响 71）、且 71 GPU0 被其它域 active 租约占用时触发让路；不存在输入亲和去 71 的特例。
+- 中心：触发后标记 71 GPU0 非 OCR active 租约为 yielding/reservation；过滤非 OCR 71 GPU0 placement 候选，禁止 active 租约复用/新建，adopt 首次接单守卫拒绝（已 adopt 幂等重试放行），等待回填优先 MinerU；覆盖 placement 与旧 `/api/cluster/lease/acquire` 路径；无锁发布版本化 waiter 快照消除陈旧竞态；心跳成功时始终返回服务器级 `yield_leases`（缺字段节点保持现状）。
+- 节点：TTS/IMG/VID/ASR 组与 legacy TTS `_TTS_LEASE` 收到让路后仅停止新准入/拒绝本地复用，在途不打断；引用归零后沿用 0.40.21 既有整组空闲 15 秒退租（不跳过 15 秒），释放后中心优先回填 MinerU；MinerU 别处获租或等待消失时清除 yielding 并恢复（legacy 已有 idle_since 继续 15 秒计时释放）；跨域释放路径对 yielding 组不抢跑；全局 legacy 请求在任一 yielding 组存在时被拒绝。
+- 外部依赖：生产 MinerU 多卡控制器/PaddleOCR 控制器需按更新后的外部契约消费心跳 `yield_leases`（或走中心 placement/adopt 并上报模型级按卡心跳）才能实现跨节点/PA 域的优先级让路；Aster 0.40.22 不修改其程序。
+- 独立审查：两轮设计/实现审查，Critical legacy TTS 路径、reset 全局变量、adopt 幂等、waiter 快照竞态及残留 legacy 15 秒释放缺陷均修复后 **Approved**。
+- 测试：新增 `tests/test_gpu_priority_yield.py` 22 passed；聚焦回归 493 passed / 215 subtests；完整 pytest `10 failed / 2073 passed / 637 subtests passed`（10 项恰为既有基线：library_perf 2、tts_bff 2、tts_history 6）。
+- 部署：维护窗口 `/tmp/aster-win-0422.ZPTAvu`：检查无 active lease/waiting 后 engage drain `srv-d314847b`/`srv-70` → verify idle 3 次 → 部署 50/71/70（备份后缀 `.bak-20261219-0.40.21-before-8c6333c`）→ 三机 `/api/version=0.40.22`、文件哈希一致、服务 active（启动日志仅既有 71/70 `ss` 缺失绑定自检告警；tts-multi/asr-multi 无异常）→ 部署后 verify idle 3 次 → release 恢复 `drain=false`。
+- 验收：三机版本一致 0.40.22；部署后 `active_leases=0`、无等待；本次未改动外部 MinerU/PaddleOCR 控制器，实际 MinerU 跨卡/跨节点任务分配仍取决于外部控制器是否上报按卡模型心跳/走 placement-adopt；Aster 侧优先级规则、保留、legacy/组级 yielding 与 15 秒释放由新增测试及完整回归验证。
+
+
 2026-12-19  v0.40.21 IMG/VID/ASR/TTS 统一按 GPU 组整组空闲 15 秒退租并释放显存：
 - 改动范围：`app.py`、`tests/conftest.py`、新增 `tests/test_group_idle_release.py`、版本号（`APP_VERSION=0.40.21`、`APP_BUILD=2026-12-19`，代码 HEAD `aa3abbf`，`feat/gpu-pool-p1`）；不修改中心租约/放置 API，不修改 OCR/PA 外部程序；0.40.17 域级租约基础与 0.40.18/0.40.19/0.40.20 继续有效。
 - 规则：按域级 GPU 组租约（`group_id + gpus`）独立计时，同租约所有模型 `users/active/pending/model_*` 全 0 才算整组干完活；空闲 15 秒内新请求/adopt 复用则取消计时，满 15 秒锁内复核后置 `accepting=false/stopping/releasing/release_reason=idle`，复用各域既有安全释放流程（卸载本组曾用/已加载全部模型、核验进程/端口/显存、中心 `/api/cluster/lease/release`、失败重试 fail-closed）。TTS 由无限期空闲缓存改为空闲 15 秒退租；IMG/VID/ASR 由立即释放改为 15 秒宽限；配置收敛/租约撤销/服务停止/superseded/跨域让卡等安全与抢占场景仍立即释放；多卡组保持整组原子、多组互不影响。

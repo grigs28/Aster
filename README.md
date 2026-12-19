@@ -1,5 +1,7 @@
 # Aster（原 ImageHub）
 
+> 2026-12-19：**0.40.22 已部署 50/71/70（2026-12-19，代码 HEAD `8c6333c`，版本 `APP_VERSION=0.40.22`/`APP_BUILD=2026-12-19`；完整 pytest `10 failed / 2073 passed / 637 subtests`，失败恰为既有基线；独立审查两轮后 Approved）**：71 GPU0 上 MinerU（OCR/mineru）优先级高于其它所有域。仅当 MinerU 请求未获租约、当前无可用 active MinerU 租约（已有 70 GPU0 等租约时不影响 71）且 71 GPU0 被其它域占租时触发让路：中心标记非 OCR 71 GPU0 active 租约 yielding/reservation，禁止新 placement/复用/新建、adopt 首次守卫、等待回填优先 MinerU；节点通过服务器级 `yield_leases` 只停新准入、不打断在途，引用归零后沿用 15 秒整组空闲退租释放，MinerU 别处获租或等待消失即清除恢复；覆盖 TTS/IMG/VID/ASR 组与 legacy TTS，外部 MinerU/PA 控制器按外部契约消费让路。不改外部程序；0.40.17 域级租约与 0.40.21 四域 15 秒退租继续有效；详见 NOTICE。
+
 > 2026-12-19：**0.40.21 已部署 50/71/70（2026-12-19，代码 HEAD `aa3abbf`，版本 `APP_VERSION=0.40.21`/`APP_BUILD=2026-12-19`；完整 pytest `10 failed / 2051 passed / 637 subtests`，失败恰为既有基线；独立审查两轮后 Approved）**：IMG/VID/ASR/TTS 按 GPU 组租约统一“整组空闲 15 秒退租并释放显存”——同租约所有模型 `users/active/pending/model_*` 全 0 才开始计时，15 秒内新请求/adopt 复用取消计时，到期锁内复核后复用各域既有安全释放流程（卸载本组全部曾用/已加载模型、核验进程/端口/显存、中心整组 release、失败重试 fail-closed）；TTS 不再无限期空闲缓存，IMG/VID/ASR 由立即释放改为 15 秒宽限，配置收敛/撤销/服务停止/跨域让卡等仍立即释放；IMG/VID、ASR sweeper 与 adopt 同锁序，TTS 增加组级短锁与已释放墓碑防迟到 adopt 重建；宽限期内 legacy 请求不得进入占用组。不改中心租约/放置 API，不改 OCR/PA 外部程序；0.40.17 域级租约与 0.40.18–0.40.20 继续有效；详见 NOTICE。
 
 > 2026-12-19：**0.40.20 已部署 50/71/70（2026-12-19，代码 HEAD `f12ded6`，版本 `APP_VERSION=0.40.20`/`APP_BUILD=2026-12-19`；完整 pytest `10 failed / 2027 passed / 637 subtests`，失败恰为既有基线；独立审查 Approved）**：启动预加载默认关闭，仅 standalone 且显式 `IMAGEHUB_PRELOAD=<model>` 启用，center/node 角色即使设置也跳过；修复节点 70 重启预加载 qwen 与 TTS 域租约 GPU 冲突导致的 TTS 网关 drain/卸载超时 300s、qwen OOM 队列卡顿；重启后 71/70 日志“启动预加载”计数均为 0。不改域级租约/调度规则，0.40.17 域级租约基础与 0.40.18/0.40.19 UI 继续有效；详见 NOTICE。
@@ -21,7 +23,7 @@
 > Aster：中心调度 + 多机 Agent + IMG/VID/TTS/ASR/OCR/PADDLEOCR 各域的统一内容平台（原 ImageHub）；域数量不固定。
 > 支持两条执行后端：**直连 diffusers 服务**（推荐）或 **ComfyUI**；ImageHub 负责后端切换、模型驻留调度、并发排队、历史记录与鉴权。
 
-![version](https://img.shields.io/badge/version-0.40.21-blue)
+![version](https://img.shields.io/badge/version-0.40.22-blue)
 
 > 2026-12-17：**0.39.87 已部署 50/71/70（2026-12-17 21:30；Task 9b ASR 按卡分组运行，含 0.39.86 任务 10、Task 11 final fix、VID 禁用行修复与 `f3b079c` 域禁用校验；代码 HEAD `f3b079c`）**：0.39.86 未单独部署、随 0.39.87 上线；任务 10 业务路由已上线（受管域按模型级候选/中心放置）；三侧终审 Approved。最终完整 pytest（`f3b079c`）10 failed / 1754 passed / 598 subtests（既有基线 10：library_perf 2、tts_bff 2、tts_history 6；`tests/test_cluster_config_ocr_ui.py` 31 passed），矩阵 248 行（BFF 205）通过；openGauss 只回滚探针通过零残留。部署后 70+71 ASR 3 卡候选就绪（70 GPU0/1 共 10 组 + 71 GPU0 5 组全部 `available=true`）、70+71 TTS 各 12 模型 `available=true`；OCR/PADDLEOCR 外部 MinerU/PADDLEOCR/Agent 未接入，新命名空间按设计返回 503，不宣称 OCR/PA 多机上线。详见 `docs/superpowers/plans/2026-12-17-multi-server-placement.md` 与 `docs/ASR多卡按组运行与租约容量规则-2026-12-17.md`。
 >
@@ -776,7 +778,7 @@ curl -H "X-Api-Key: ih-..." -X POST http://<IP>:5576/api/speak \
 | 图像请求时 TTS 已加载 | 停整个 TTS 服务（三个模型）后再加载图像 |
 | TTS 请求时图像已加载 | 停直连服务 / ComfyUI 后再加载 TTS |
 | 图像与 TTS 同时请求 | 按到达顺序 FIFO 排队，不共存（同节点按 `(server_id, gpu)` 互斥；多机可经中心放置到不同节点并行） |
-| 空闲 | 0.40.21 起 IMG/VID/ASR/TTS 统一按 GPU 组租约整组空闲 15 秒退租并释放显存：整组所有模型引用/active/pending 归零后计时，15 秒内新请求/adopt 复用取消计时，到期复用既有安全释放流程整组卸载/核验/中心 release；TTS 不再长期缓存；配置收敛/撤销/服务停止/跨域让卡等仍立即释放 |
+| 空闲 | 0.40.21 起 IMG/VID/ASR/TTS 统一按 GPU 组租约整组空闲 15 秒退租并释放显存；0.40.22 起 71 GPU0 的 MinerU（OCR/mineru）优先级高于其它域，MinerU 未获租约时低优先级域停止新准入并按 15 秒空闲退租让路：整组所有模型引用/active/pending 归零后计时，15 秒内新请求/adopt 复用取消计时，到期复用既有安全释放流程整组卸载/核验/中心 release；TTS 不再长期缓存；配置收敛/撤销/服务停止/跨域让卡等仍立即释放 |
 
 > **P0b 逐接口回源矩阵（2026-12-16 基线；Task 10 与 Task 11 final fix 后更新至 248 行，BFF 205）**：248 行结构化记录与 AST/真实 middleware 对账；见 `docs/接口回源矩阵-2026-12-16.md`。只记录真实路由、权限和回源缺口，不表示现状权限合理、P2A 已完成或完整 P0b 通过。
 

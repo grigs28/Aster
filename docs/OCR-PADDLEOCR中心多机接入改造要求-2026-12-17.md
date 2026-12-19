@@ -146,6 +146,16 @@ PADDLEOCR 的 domain 为 `PADDLEOCR`，model 为 `vl` 或 `v6`。server_id 只�
 - 同域存在 unknown/draining/expired 时，新组和新放置均 fail-closed；vl/v6 虽独立成组，也不能绕过同域保守阻断。
 - 同步响应若包含节点本地文件/附件 URL，同样必须注册对象定位。
 
+## 6.1 71 GPU0 MinerU 优先级让路与心跳 yield_leases（0.40.22 Aster 侧现行）
+
+- 中心对 71 GPU0 配置优先级 `OCR/mineru > 其它所有域`。仅当 MinerU 请求未获租约、当前无可用 active MinerU 租约、且 71 GPU0 被其它域 active 租约占时触发；若 MinerU 已有 active 租约（例如 70 GPU0）不让路。
+- 中心对所有成功心跳响应返回服务器级 `yield_leases` 列表（可为空；字段缺失时节点保持当前让路状态）：元素为 `{lease_id, epoch, server_id, domain, group_id, gpus, yield_to, reason}`。
+- 外部 MinerU 多卡控制器 / PaddleOCR 控制器必须：
+  - 按卡上报模型级 `models[]` 心跳（每卡 `group_id=mineru-gpu-<gpu>` 或 PA 独立组）并在工作请求走中心 placement/adopt（或对旧 `/api/cluster/lease/acquire` 请求产生的租约消费 `yield_leases`）；
+  - 收到本节点/本域租约进入 `yield_leases` 时停止该租约新任务/adopt（不打断在途），在途归零后按其自身 15 秒空闲规则卸载并整组 release；中心清除让路后再恢复接单；
+  - 若租约由 legacy acquire 申请（无 placement/adopt），至少通过 `/api/cluster/lease/heartbeat` 或其 Agent 通道周期获取响应中的 `yield_leases` 并落实停止新任务/释放；否则中心只能阻止新租约，无法强制外部进程释放占卡。
+- Aster 0.40.22 不修改外部 MinerU/PaddleOCR 控制器；外部未实现该消费逻辑时，PA 占用 71 GPU0 的优先级让路无法自动完成。
+
 ## 7. 任务与结果注册
 
 MinerU 创建任务或结果对象时，外部网关节点使用本机 Agent token 注册。上游 ID 只需在 `(server_id,domain,kind,local_id)` 内唯一，不要求跨节点唯一：

@@ -2,7 +2,7 @@
 
 日期：2026-12-17
 状态：**用户已确认，实施中；生产 0.39.93 已部署 50/71/70（2026-12-18 00:30–01:15，代码 HEAD `1cc9069`；含 0.39.83–0.39.93 已上线内容：多服务器模型级放置、ASR 按卡分组、0.39.88 释放核验、0.39.89/0.39.90 IMG/VID 多实例并行与干完退租、0.39.91–0.39.93 容器/直连健康身份修复、70/71 `backend=direct` 切换与主要真实节点验收通过；逐版部署记录见 §15–§24，此前 0.39.87 三侧终审 Approved 无 Critical/Important）；OCR/PADDLEOCR 外部未接入（新命名空间按设计返回 503，不宣称 OCR/PA 多机上线）**。0.39.82 独立不可变租约组规则继续保留。**0.40.17 域级租约已实现并部署 50/71/70（2026-12-19，代码 HEAD `3410a16`，版本 `APP_VERSION=0.40.17`/`APP_BUILD=2026-12-19`；现行口径见 §25 与 NOTICE）。**
-> **0.40.17 现行口径（2026-12-19）**：中心只把卡租给域；租约身份 `(server_id, domain, group_id)`，`group_id = make_group_id(domain, sorted(gpus))` 不含模型；租约形状改为域级 canonical 卡形状（`gpus`/`cards=workers=capacity=len(gpus)`/`workers_map={g:1}`/`mem_budget_mb=0`），请求 placement 仍保留请求 `model` 与模型级 profile。详见 §25 与 [域级租约规则](../../域级租约规则-2026-12-19.md)。**已随 0.40.17 部署 50/71/70（2026-12-19，代码 HEAD `3410a16`，版本 `APP_VERSION=0.40.17`/`APP_BUILD=2026-12-19`；部署与验收事实见 NOTICE；当前生产 0.40.21（2026-12-19，代码 HEAD `aa3abbf`；0.40.17 域级租约基础 + 0.40.18/0.40.19 UI + 0.40.20 不再启动预加载 + 0.40.21 四域统一 GPU 组空闲 15 秒退租，详见 NOTICE））。** 本文 §1–§12 中“`group_id` 按域、模型、成员卡生成”“租约绑定模型级 workers/mem/形状”等表述属于 0.39.83–0.40.16 历史口径，已被 §25 取代（不再作为现行条款）；§13–§24 为历史实施/部署记录，保留不变。
+> **0.40.17 现行口径（2026-12-19）**：中心只把卡租给域；租约身份 `(server_id, domain, group_id)`，`group_id = make_group_id(domain, sorted(gpus))` 不含模型；租约形状改为域级 canonical 卡形状（`gpus`/`cards=workers=capacity=len(gpus)`/`workers_map={g:1}`/`mem_budget_mb=0`），请求 placement 仍保留请求 `model` 与模型级 profile。详见 §25 与 [域级租约规则](../../域级租约规则-2026-12-19.md)。**已随 0.40.17 部署 50/71/70（2026-12-19，代码 HEAD `3410a16`，版本 `APP_VERSION=0.40.17`/`APP_BUILD=2026-12-19`；部署与验收事实见 NOTICE；当前生产 0.40.22（2026-12-19，代码 HEAD `8c6333c`；0.40.17 域级租约基础 + 0.40.18/0.40.19 UI + 0.40.20 不再启动预加载 + 0.40.21 四域统一 GPU 组空闲 15 秒退租 + 0.40.22 71 GPU0 MinerU 优先级让路，详见 NOTICE））。** 本文 §1–§12 中“`group_id` 按域、模型、成员卡生成”“租约绑定模型级 workers/mem/形状”等表述属于 0.39.83–0.40.16 历史口径，已被 §25 取代（不再作为现行条款）；§13–§24 为历史实施/部署记录，保留不变。
 
 权威来源：用户最新决定 + `docs/GPU卡池多机调度方案-2026-12-14.md`；旧静态路由条款（`domain_targets`、固定节点、受管域 `DOMAIN_URL` 回退、中心无模型知识、OCR/PA 直连排除）被本设计取代。
 配套外部契约：[OCR/PADDLEOCR 中心多机接入改造要求](../../OCR-PADDLEOCR中心多机接入改造要求-2026-12-17.md)；机器路由契约：[ocr-paddleocr-routes.json](../../contracts/ocr-paddleocr-routes.json)
@@ -395,7 +395,7 @@ Aster 实现命名空间路由、候选、placement/adopt、对象索引和权�
 
 ## 25. 域级租约（0.40.17 现行口径，2026-12-19）
 
-> 本节取代 §1–§12 中一切“租约/租约形状绑定模型”“`group_id` 按域、模型、成员卡生成”的现行表述；§13–§24 为历史版本记录，保留原文。目标与已裁定口径见 `docs/superpowers/plans/2026-12-19-domain-level-lease.md`，简明规则见 `docs/域级租约规则-2026-12-19.md`。**已随 0.40.17 部署 50/71/70（2026-12-19，代码 HEAD `3410a16`；完整 pytest `10 failed / 2020 passed / 631 subtests`，失败恰为既有基线；各任务与文档审查修复后 Approved，无剩余 Critical/Important）；当前生产 0.40.21（2026-12-19，代码 HEAD `aa3abbf`；0.40.17 域级租约基础 + 0.40.18/0.40.19 UI + 0.40.20 不再启动预加载 + 0.40.21 四域统一 GPU 组空闲 15 秒退租）；生产部署与验收事实以 NOTICE 部署记录为准。**
+> 本节取代 §1–§12 中一切“租约/租约形状绑定模型”“`group_id` 按域、模型、成员卡生成”的现行表述；§13–§24 为历史版本记录，保留原文。目标与已裁定口径见 `docs/superpowers/plans/2026-12-19-domain-level-lease.md`，简明规则见 `docs/域级租约规则-2026-12-19.md`。**已随 0.40.17 部署 50/71/70（2026-12-19，代码 HEAD `3410a16`；完整 pytest `10 failed / 2020 passed / 631 subtests`，失败恰为既有基线；各任务与文档审查修复后 Approved，无剩余 Critical/Important）；当前生产 0.40.22（2026-12-19，代码 HEAD `8c6333c`；0.40.17 域级租约基础 + 0.40.18/0.40.19 UI + 0.40.20 不再启动预加载 + 0.40.21 四域统一 GPU 组空闲 15 秒退租 + 0.40.22 71 GPU0 MinerU 优先级让路）；生产部署与验收事实以 NOTICE 部署记录为准。**
 
 ### 25.1 中心只把卡租给域
 
@@ -415,6 +415,7 @@ Aster 实现命名空间路由、候选、placement/adopt、对象索引和权�
 - adopt 形状校验：canonical 租约形状由中心校验（`placement_runtime` 的 commit/validate/claim 依据 placement 记录的 `lease_shape`）；节点只用本地 `group_candidates` 校验域级 `group_id`/`gpus` 与本次 placement 的请求模型 profile，并核对 adopt 响应中的模型形状（节点不读取 `lease_shape`）；不匹配返回未执行 `not_admitted(400)`，不二次 acquire。
 - 释放覆盖该租约曾使用/全部相关模型，并核验 GPU/进程/端口；未知或异常 fail-closed，不向中心 release；单请求失败不释放仍有引用的共享组。
 - 配置收敛按域级 `(gid, gpus)`：只要任一启用模型仍支持该卡集则保留租约，仅移除禁用/删除模型配置（保留 `used_profiles`）；无任何启用模型支持该卡集时才整组释放（停止放置→在途归零→卸载核验→整组释放退出）；禁用模型/移除 GPU/改形状只停止不适配形状的新放置。
+- **0.40.22 GPU 组优先级让路（现行）**：71 GPU0 的 MinerU（OCR/mineru）优先级高于其它所有域；仅当 MinerU 请求未获租约、当前无可用 active MinerU 租约（已有 70 GPU0 等租约时不影响 71）且 71 GPU0 被其它域占租时，中心对非 OCR active 租约标记 yielding/reservation，过滤低优先级候选/禁止 active 复用/新建、adopt 首次守卫（已 adopt 幂等重试放行）、等待回填优先 MinerU；心跳响应服务器级 `yield_leases`，节点（含 legacy TTS）仅停新准入、不打断在途，引用归零后沿用 15 秒空闲退租，MinerU 别处获租或等待消失即清除恢复；外部 MinerU/PA 控制器按外部契约消费让路。
 - **0.40.21 统一整组空闲 15 秒退租（现行）**：IMG/VID/ASR/TTS 按域级 GPU 组租约独立计时，整组所有模型引用/active/pending 归零后等待 15 秒无新请求复用即整组卸载显存/核验并中心 release；15 秒内的新请求/adopt 复用取消计时；TTS 不再无限期空闲缓存；配置收敛无模型支持、租约撤销、服务停止/superseded、跨域让卡等仍立即释放；多卡组整组原子、多组互不影响；宽限期内 legacy 请求不得进入占用组；TTS adopt 与 sweeper 按组短锁串行并记录已释放墓碑防迟到重建。详见 `docs/域级租约规则-2026-12-19.md` §5。
 - 安全：仅 center-adopted 且在本节点注册/启用的模型可执行；客户端入站 `X-Aster-*` 头剥离，受信头只由中心从 placement 注入；TTS 内部回调模型授权收紧；错误分类 fail-closed（仅明确未执行才 `not_admitted`，已 adopt 后失败按普通错误，不换机重放）。
 
