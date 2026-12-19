@@ -46,4 +46,4 @@
 - **部署**：维护窗口 `/tmp/aster-win-0417.qF3qyx`；engage drain `srv-d314847b`/`srv-70` → 释放旧模型级空闲 TTS 租约（70 `lease-00c681b8a5f8` epoch171、`lease-4c3585d0410d` epoch172；71 `lease-78a7b076a0eb` epoch193）→ 验证空闲 → 部署 50/71/70（备份后缀 `.bak-20261219-0.40.16-before-3410a16`）→ 部署后 verify idle 3 次 → release 恢复 `drain=false`。三机 `/api/version=0.40.17`、文件哈希一致、服务 active；启动日志仅既有告警（50 旧 IMG 历史回填多节点拒绝猜测；71/70 `ss` 缺失绑定自检；71 初始 TTS 网关快照不可达既有日志）。
 - **生产验收**：release 后 VoiceHub 因域级租约恢复，`/api/tts/gw/api/voices/clone` 13:31:29 起连续 200（此前持续 499/503），生成 WAV/chunk 恢复；当前 active 域级 TTS 租约 3 条，`group_id` 为域级（如 `grp-772a58a7...` 在 70/71 gpu0 相同，`workers=1` canonical），旧模型级 grp 已清零；`drain=false` 已恢复。
 - **遗留注意**：旧模型级租约需释放后升级，禁止新旧混版运行；生产若仍需人工确认 VoiceHub 后续 batch 完成，可作为观察项继续跟进。详见 `NOTICE`。
-- **后续状态**：当前生产 0.40.19（2026-12-19，代码 HEAD `273a23e`；0.40.17 域级租约基础 + 0.40.18 UI 折叠/配色 + 0.40.19 中心本机卡片更新，详见 NOTICE）；域级租约规则内容不变。
+- **后续状态**：当前生产 0.40.20（2026-12-19，代码 HEAD `f12ded6`；0.40.17 域级租约基础 + 0.40.18/0.40.19 UI + 0.40.20 不再启动预加载更新，详见 NOTICE）；域级租约规则内容不变。

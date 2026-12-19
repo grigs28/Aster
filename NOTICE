@@ -1,5 +1,14 @@
 ImageHub
 
+2026-12-19  v0.40.20 默认关闭启动预加载（center/node 跳过，修复节点重启预加载 qwen 与 TTS 域租约 GPU 冲突）：
+- 改动范围：`app.py`（新增 `_preload_requested_target()`；`_preload_default()` 默认关闭，仅 standalone 且显式 `IMAGEHUB_PRELOAD=<model>` 启用，center/node 即使设置也跳过；`_on_startup_preload()` 仅上述条件 spawn 线程）、`tests/test_tts_arbiter.py`、`CLAUDE.md` 预加载说明、版本号（`APP_VERSION=0.40.20`、`APP_BUILD=2026-12-19`，代码 HEAD `f12ded6`，`feat/gpu-pool-p1`）；不改变域级租约规则，0.40.17 域级租约基础与 0.40.18/0.40.19 UI 继续有效。
+- 背景与修复：修复 0.40.19 重启后节点 70 启动预加载 qwen 与 TTS 域租约 GPU 冲突，导致 TTS 网关 drain/卸载超时 300s、qwen OOM 的队列卡顿；启动预加载默认关闭，center/node 角色即使配置 `IMAGEHUB_PRELOAD` 也跳过，仅 standalone 显式配置时才按指定模型预加载。
+- 独立审查：Important（旧 TTS-ready 测试在默认关闭后空转）已修复，并补充启动门控正向/负向用例；其余 Minor 已同步；无 Critical/Important 遗留。
+- 测试：聚焦 `tests/test_tts_arbiter.py` 15 passed / 6 subtests；完整 pytest `10 failed / 2027 passed / 637 subtests passed`（10 项恰为既有基线：library_perf 2、tts_bff 2、tts_history 6）。
+- 部署：维护窗口 `/tmp/aster-win-0420.o31LZu`：engage drain `srv-d314847b`/`srv-70` → 释放 3 条空闲 TTS 域级租约（71 `lease-c5e85ec1e2a8` epoch196；70 `lease-7b0663c83578` epoch177、`lease-ef3e4a3fe0f6` epoch178）→ verify idle 3 次 → 部署 50/71/70（备份后缀 `.bak-20261219-0.40.19-before-f12ded6`）→ 三机 `/api/version=0.40.20`、文件哈希一致、服务 active（仅既有 50 旧 IMG 回填告警、71/70 `ss` 缺失告警）→ 部署后 verify idle 3 次 → release 恢复 `drain=false`。
+- 验收：重启后 71/70 日志“启动预加载”计数均为 0。
+- 说明：本版本不改变域级租约规则、调度或接口；0.40.17 域级租约仍为现行基础，0.40.18/0.40.19 UI 更新继续有效。
+
 2026-12-19  v0.40.19 中心角色本机服务器卡片精简（不显示 GPU/域状态/卡池/域形状等）：
 - 改动范围：`app.py`、`index.html`、`tests/test_cluster_pool_ui.py`、`tests/test_cluster_observability.py`（`APP_VERSION=0.40.19`、`APP_BUILD=2026-12-19`，代码 HEAD `273a23e`，`feat/gpu-pool-p1`）；不改变域级租约、调度或接口规则，0.40.17 域级租约与 0.40.18 UI 折叠/配色继续有效。
 - 功能：中心角色本机（50，无 GPU）服务器卡片改为紧凑“中心本机”卡，仅显示名称/地址/中心服务在线/角色 `center`/标签（中心调度、不执行模型、不参与 GPU 租约）/说明；隐藏域状态 chips、GPU、驻留、卡池槽位、域形状、编辑、安装/重装 Agent。`/api/servers` 的 local 项增加 `role`、`schedulable`（center=false，standalone/node=true）；`_cluster_observation_snapshot` 在 center 角色下跳过 local 历史配置的 shapes 投影（`_forward_local_excluded` 判定），非 center 行为不变。
