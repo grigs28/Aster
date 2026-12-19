@@ -1,5 +1,7 @@
 # Aster（原 ImageHub）
 
+> 2026-12-19：**0.40.19 已部署 50/71/70（2026-12-19，代码 HEAD `273a23e`，版本 `APP_VERSION=0.40.19`/`APP_BUILD=2026-12-19`；完整 pytest `10 failed / 2024 passed / 631 subtests`，失败恰为既有基线；独立审查 Approved）**：中心角色本机（50，无 GPU）服务器卡片改为紧凑“中心本机”卡，仅显示名称/地址/中心服务在线/角色 `center`/标签（中心调度、不执行模型、不参与 GPU 租约）/说明，隐藏域状态 chips、GPU、驻留、卡池槽位、域形状、编辑、安装/重装 Agent；`/api/servers` local 增加 `role`、`schedulable`（center=false，standalone/node=true），center 角色下 `_cluster_observation_snapshot` 跳过 local 历史配置 shapes 投影（`/api/cluster/status` `local_shapes=[]`）。不改域级租约/调度规则，0.40.17 域级租约基础与 0.40.18 UI 折叠/配色继续有效；详见 NOTICE。
+
 > 2026-12-19：**0.40.18 已部署 50/71/70（2026-12-19，代码 HEAD `a199c5e`，版本 `APP_VERSION=0.40.18`/`APP_BUILD=2026-12-19`；完整 pytest `10 failed / 2022 passed / 631 subtests`，失败恰为既有基线；独立审查 Approved）**：服务器卡片“域形状（只读）”每个域改为原生 `<details class="pool-shape">` 默认折叠，`<summary>` 显示域标题/flags/心跳，折叠状态由 `POOL_OPEN_SHAPES` + `poolShapeToggle` 跨 `srvRender` 刷新保持；域标题 `#7dd3fc`、模型名 `#f5c451`、模型其它文字 `#cbd5e1`/箭头 muted；模型节点仍保留在 DOM，只读语义不变。本版本仅 `index.html`/`tests/test_cluster_pool_ui.py`/`app.py` 版本号改动，0.40.17 域级租约仍为现行基础；详见 NOTICE。
 
 > 2026-12-19：**0.40.17 域级租约已部署 50/71/70（2026-12-19，代码 HEAD `3410a16`，版本 `APP_VERSION=0.40.17`/`APP_BUILD=2026-12-19`；完整 pytest `10 failed / 2020 passed / 631 subtests`，失败恰为既有基线；各任务与文档审查修复后 Approved；部署与验收事实见 NOTICE）**：中心只把卡租给域；租约身份 `(server_id, domain, group_id)`，`group_id = make_group_id(domain, sorted(gpus))` **不含模型**；租约形状为域级 canonical 卡形状（`gpus`/`cards=workers=capacity=len(gpus)`/`workers_map={g:1}`/`mem_budget_mb=0`），不再绑定模型级 workers/mem；请求 placement 仍保留请求 `model` 与模型级 profile（资格/能力/数据亲和、节点上下文、对象授权、转发头）；不同模型 placement 可 adopt 同一 active 域租约，节点在该域内按请求模型加载/切换（TTS/ASR/IMG/VID；同卡形状模型共享，多卡 `cards>1` 保持整组、不拆给单卡模型）；心跳按模型上报但同 GPU 组模型共享域级 `group_id`；中心按请求模型过滤，active 域租约按 `(server, domain, gpus/group_id)` 跨模型复用，无 active 且无空闲卡按原语义等待；cycle 游标按 `(domain, scope)` 共享位置、按模型 `used_map` 计数与当前模型 `effective_workers` 步长；节点释放覆盖曾使用/全部相关模型及 GPU/进程/端口核验 fail-closed，干完退租/缓存策略保持；旧模型级 `group_id`/shape 租约不复用，需维护窗口释放后三机同窗口升级、禁止混版。详见 `docs/域级租约规则-2026-12-19.md`、`docs/superpowers/plans/2026-12-19-domain-level-lease.md` 与 `docs/superpowers/specs/2026-12-17-multi-server-placement-design.md` §25。
@@ -15,7 +17,7 @@
 > Aster：中心调度 + 多机 Agent + IMG/VID/TTS/ASR/OCR/PADDLEOCR 各域的统一内容平台（原 ImageHub）；域数量不固定。
 > 支持两条执行后端：**直连 diffusers 服务**（推荐）或 **ComfyUI**；ImageHub 负责后端切换、模型驻留调度、并发排队、历史记录与鉴权。
 
-![version](https://img.shields.io/badge/version-0.40.18-blue)
+![version](https://img.shields.io/badge/version-0.40.19-blue)
 
 > 2026-12-17：**0.39.87 已部署 50/71/70（2026-12-17 21:30；Task 9b ASR 按卡分组运行，含 0.39.86 任务 10、Task 11 final fix、VID 禁用行修复与 `f3b079c` 域禁用校验；代码 HEAD `f3b079c`）**：0.39.86 未单独部署、随 0.39.87 上线；任务 10 业务路由已上线（受管域按模型级候选/中心放置）；三侧终审 Approved。最终完整 pytest（`f3b079c`）10 failed / 1754 passed / 598 subtests（既有基线 10：library_perf 2、tts_bff 2、tts_history 6；`tests/test_cluster_config_ocr_ui.py` 31 passed），矩阵 248 行（BFF 205）通过；openGauss 只回滚探针通过零残留。部署后 70+71 ASR 3 卡候选就绪（70 GPU0/1 共 10 组 + 71 GPU0 5 组全部 `available=true`）、70+71 TTS 各 12 模型 `available=true`；OCR/PADDLEOCR 外部 MinerU/PADDLEOCR/Agent 未接入，新命名空间按设计返回 503，不宣称 OCR/PA 多机上线。详见 `docs/superpowers/plans/2026-12-17-multi-server-placement.md` 与 `docs/ASR多卡按组运行与租约容量规则-2026-12-17.md`。
 >

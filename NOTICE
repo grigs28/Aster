@@ -1,5 +1,14 @@
 ImageHub
 
+2026-12-19  v0.40.19 中心角色本机服务器卡片精简（不显示 GPU/域状态/卡池/域形状等）：
+- 改动范围：`app.py`、`index.html`、`tests/test_cluster_pool_ui.py`、`tests/test_cluster_observability.py`（`APP_VERSION=0.40.19`、`APP_BUILD=2026-12-19`，代码 HEAD `273a23e`，`feat/gpu-pool-p1`）；不改变域级租约、调度或接口规则，0.40.17 域级租约与 0.40.18 UI 折叠/配色继续有效。
+- 功能：中心角色本机（50，无 GPU）服务器卡片改为紧凑“中心本机”卡，仅显示名称/地址/中心服务在线/角色 `center`/标签（中心调度、不执行模型、不参与 GPU 租约）/说明；隐藏域状态 chips、GPU、驻留、卡池槽位、域形状、编辑、安装/重装 Agent。`/api/servers` 的 local 项增加 `role`、`schedulable`（center=false，standalone/node=true）；`_cluster_observation_snapshot` 在 center 角色下跳过 local 历史配置的 shapes 投影（`_forward_local_excluded` 判定），非 center 行为不变。
+- 独立审查：Approved（Minor 条件收紧为 `s.role === "center"` 已修）。
+- 测试：UI/可观测性聚焦 `tests/test_cluster_pool_ui.py` / `tests/test_cluster_observability.py` 43 passed / 8 subtests；此前集群配置/可观测性聚焦 260 passed / 152 subtests；完整 pytest `10 failed / 2024 passed / 631 subtests passed`（10 项恰为既有基线：library_perf 2、tts_bff 2、tts_history 6）。
+- 部署：维护窗口 `/tmp/aster-win-0419.c1MQET`：engage drain `srv-d314847b`/`srv-70` → 释放 3 条空闲 TTS 域级租约（71 `lease-25d758b01080` epoch195；70 `lease-24e5f0de5938` epoch175、`lease-2ddc65567d68` epoch176）→ verify idle 3 次 → 部署 50/71/70（备份后缀 `.bak-20261219-0.40.18-before-273a23e`）→ 三机 `/api/version=0.40.19`、文件哈希一致、服务 active（仅既有 50 旧 IMG 回填告警、71/70 `ss` 缺失告警）→ 部署后 verify idle 3 次 → release 恢复 `drain=false`。
+- 验收：`/api/servers` local 为 `role=center, schedulable=false, gpus=[]`；`/api/cluster/status` 的 `local_shapes=[]`。
+- 说明：本版本仅中心本机卡片/观测精简，不改变域级租约规则、调度或接口；0.40.17 域级租约仍为现行基础。
+
 2026-12-19  v0.40.18 服务器卡片“域形状（只读）”折叠与域/模型配色区分：
 - 改动范围：仅 `index.html`、`tests/test_cluster_pool_ui.py`、`app.py` 版本号（`APP_VERSION=0.40.18`、`APP_BUILD=2026-12-19`，代码 HEAD `a199c5e`，`feat/gpu-pool-p1`）；不改调度/租约/接口行为，0.40.17 域级租约仍为现行基础。
 - 功能：服务器卡片“域形状（只读）”每个域改为原生 `<details class="pool-shape">` 默认折叠，`<summary>` 显示域标题/flags/心跳；折叠状态由 `POOL_OPEN_SHAPES` + `poolShapeToggle` 跨 `srvRender` 刷新保持；域标题 `.pool-shape-domain` 颜色 `#7dd3fc`，模型名 `.pool-model b` 颜色 `#f5c451`，模型其它文字 `#cbd5e1`/箭头 muted，域与模型文字颜色有区分；模型节点仍保留在 DOM，只读语义不变。
