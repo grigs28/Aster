@@ -836,6 +836,10 @@ def test_pool_slot_is_selected_by_placement_gpu(monkeypatch):
             assert entry is not None and entry["svc"] == want_svc
             assert entry["resident"] is True
             imagehub._img_group_release_ref(entry["id"])
+            # 隔离本循环用例的租约账本（假 stop 不会真正停服，旧组仍标记
+            # releasing；域级同卡停止窗口按新契约应拒绝后续跨模型 adopt）
+            with imagehub._IMG_GROUPS_LOCK:
+                imagehub._IMG_GROUPS.clear()
     # 非单卡组对实例池模型必须被拒
     monkeypatch.setitem(imagehub._settings, "img_models", {})
     center = _Center()
@@ -1425,7 +1429,8 @@ def test_never_bound_flag_is_immutable_and_governs_verification(monkeypatch):
     assert imagehub._img_group_release_current("lease-img-a", 1) is False
     # 从未绑定的条目：同样必须 nvidia-smi 确认组卡无计算进程后才放行
     center2 = _Center(lease_for=lambda p: "lease-" + p["model"])
-    ctx2, center2 = _adopt_ctx(monkeypatch, "qwen", [0], placement_id="plc_nb2",
+    # 使用 GPU1 与仍在停止释放窗口的 lease-img-a(GPU0) 隔离
+    ctx2, center2 = _adopt_ctx(monkeypatch, "qwen", [1], placement_id="plc_nb2",
                                center=center2)
     imagehub._img_group_release_ref("lease-qwen")
     assert "/api/cluster/lease/release" not in center2.paths()
@@ -1433,19 +1438,21 @@ def test_never_bound_flag_is_immutable_and_governs_verification(monkeypatch):
     assert entry_q is not None and entry_q["releasing"] is True
     # 组卡仍有计算进程：不得放行
     monkeypatch.setattr(imagehub, "_tts_gpu_compute_apps",
-                        lambda: [(77, 0)])
+                        lambda: [(77, 1)])
     assert imagehub._img_group_release_current("lease-qwen", 1) is False
     assert "/api/cluster/lease/release" not in center2.paths()
     # 显存确认清空后才整组释放
     monkeypatch.setattr(imagehub, "_tts_gpu_compute_apps", lambda: [])
     assert imagehub._img_group_release_current("lease-qwen", 1) is True
     assert "/api/cluster/lease/release" in center2.paths()
-    # 同 lease_id 本地对应另一个组：拒绝复用（普通错误）
+    # 同 lease_id 本地对应另一个组：拒绝复用（普通错误；GPU1 目标与旧
+    # lease-img-a 的 GPU0 停止窗口不相交，因此会到达中心并命中本地组冲突）
     center3 = _Center()
     _patch_center(monkeypatch, center3)
     with pytest.raises(imagehub.HTTPException) as ei:
         imagehub._img_adopt_placement(
-            _request(_headers(model="qwen")), "IMG", "qwen", backend="direct")
+            _request(_headers(model="qwen", gpus=(1,))),
+            "IMG", "qwen", backend="direct")
     assert not isinstance(ei.value, imagehub.PlacementNotAdmitted)
     assert imagehub._img_group_snapshot("lease-img-a")["model"] == "zimage"
 

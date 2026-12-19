@@ -12155,11 +12155,15 @@ def _group_gpus_by_id(model, gid):
     try:
         with _IMG_GROUPS_LOCK:
             for e in _IMG_GROUPS.values():
-                if (isinstance(e, dict) and e.get("model") == model
-                        and e.get("group_id") == gid):
-                    g = [int(x) for x in (e.get("gpus") or [])]
-                    if g:
-                        return sorted(g)
+                if not isinstance(e, dict) or e.get("group_id") != gid:
+                    continue
+                if not (_img_entry_uses_model(e, model)
+                        or str(e.get("model") or "") == model):
+                    continue
+                g = [int(x) for x in (e.get("gpus") or [])
+                     if not isinstance(x, bool)]
+                if g:
+                    return sorted(g)
     except Exception:
         pass
     try:
@@ -16510,7 +16514,8 @@ def _video_worker(job_id, req):
                 logger.warning("视频任务取消失败状态上报异常: %s", job_id,
                                exc_info=True)
             _video_clear_placement(job_id)
-            _img_group_release_ref(_pctx.get("lease_id"))
+            _img_group_release_ref(_pctx.get("lease_id"),
+                                   model=_pctx.get("model"))
         return
     try:
         if _pctx is None:
@@ -16525,7 +16530,8 @@ def _video_worker(job_id, req):
                 logger.warning("视频任务结果状态上报异常: %s", job_id,
                                exc_info=True)
             _video_clear_placement(job_id)
-            _img_group_release_ref(_pctx.get("lease_id"))
+            _img_group_release_ref(_pctx.get("lease_id"),
+                                   model=_pctx.get("model"))
 
 
 def _video_worker_dispatch(job_id, req, vmodel):
@@ -17045,7 +17051,8 @@ def _api_video_generations_impl(req: VideoReq, request: Request):
         with _VIDEO_JOBS_LOCK:
             _VIDEO_JOBS.pop(jid, None)
         if _pctx is not None:
-            _img_group_release_ref(_pctx.get("lease_id"))
+            _img_group_release_ref(_pctx.get("lease_id"),
+                                   model=_pctx.get("model"))
         raise
     with _VIDEO_JOBS_LOCK:
         return _video_public(_VIDEO_JOBS[jid])
@@ -28295,17 +28302,95 @@ def _node_obs_img_models(domain, sched_targets=None, deadline=None, clock=None):
             effective_workers = max(
                 1, min(int(workers),
                        _local_group_real_concurrency(model, gpus=gpus)))
-            matches = [e for e in ledger
-                       if e.get("model") == model
-                       and e.get("group_id") == gid]
+            # 域级租约 entry 按 domain/gid/gpus 匹配；模型维度要求 entry 曾使用
+            # 该模型（models/used_profiles）才继承 stopping/users 状态，避免把
+            # 租约状态错误复制给未使用模型。畸形账本条目跳过不崩溃。
+            def _safe_entry_group_match(e):
+                try:
+                    if not isinstance(e, dict):
+                        return False
+                    if str(e.get("group_id") or "") != gid:
+                        return False
+                    ed = str(e.get("domain") or "IMG").upper()
+                    if ed != dom:
+                        return False
+                    raw_g = e.get("gpus")
+                    if not isinstance(raw_g, (list, tuple)):
+                        return False
+                    eg = sorted({int(x) for x in raw_g
+                                 if not isinstance(x, bool)})
+                    return eg == gpus
+                except Exception:
+                    return False
+
+            def _safe_uses_model(e):
+                try:
+                    return bool(_img_entry_uses_model(e, model))
+                except Exception:
+                    return False
+
+            matched_entries = [e for e in ledger if _safe_entry_group_match(e)]
+            matches = [e for e in matched_entries if _safe_uses_model(e)]
+            # stopping/releasing/orphan 是域级组状态：同 domain/gid/gpus 的所有
+            # 模型候选心跳都必须报 stopping=true/available=false；users/loaded
+            # 仍按模型独立（不把未使用模型状态/引用错误复制）。
+            # 例外：旧 superseded 租约仍在后台释放/重试时，若同组已有新 active
+            # 非释放 owner 接管，不得让旧条目误报新 active 组不可用。
+            def _safe_active_owner(e):
+                try:
+                    if not isinstance(e, dict) or e.get("orphan_only"):
+                        return False
+                    if e.get("stopping") or e.get("releasing"):
+                        return False
+                    if e.get("accepting", True) is False:
+                        return False
+                    if e.get("superseded_by"):
+                        return False
+                    return bool(e.get("id") or e.get("models")
+                                or e.get("model"))
+                except Exception:
+                    return False
+
             orphan_block = any(bool(e.get("orphan_only"))
-                               for e in matches)
-            stopping = bool(matches) and (
-                all(bool(e.get("stopping") or e.get("releasing"))
-                    for e in matches)
-                or orphan_block)
-            users = max([int(e.get("users") or 0) for e in matches] + [0])
+                               for e in matched_entries)
+            active_owners = [e for e in matched_entries
+                             if _safe_active_owner(e)]
+            if orphan_block or active_owners:
+                stopping = orphan_block
+            else:
+                stopping = bool(matched_entries) and all(
+                    bool(e.get("stopping") or e.get("releasing")
+                         or e.get("accepting") is False)
+                    for e in matched_entries)
+            users = 0
+            for e in matches:
+                try:
+                    mu = e.get("model_users")
+                    if isinstance(mu, dict):
+                        u = int(mu.get(model) or 0)
+                    else:
+                        u = int(e.get("users") or 0)
+                except (TypeError, ValueError):
+                    u = 0
+                if u > users:
+                    users = u
             loaded, actual = _group_runtime(model, gpus)
+            if loaded:
+                # 租约当前实际绑定服务必须属于该模型，否则不得声明 loaded
+                try:
+                    bound_models = set()
+                    for e in matched_entries:
+                        if not isinstance(e, dict) or not e.get("resident"):
+                            continue
+                        if not str(e.get("svc") or ""):
+                            continue
+                        bm = _img_entry_bound_model(e)
+                        if bm:
+                            bound_models.add(bm)
+                    if bound_models and model not in bound_models:
+                        loaded, actual = False, []
+                except Exception:
+                    loaded, actual = False, []
             group_infos.append({
                 "gid": gid, "gpus": gpus, "workers": effective_workers,
                 "stopping": stopping, "loaded": loaded, "actual": actual,
@@ -34362,15 +34447,716 @@ def _img_group_plan_instance_key(plan, meta):
         return None
 
 
+def _img_norm_profile(profile):
+    """规范化 IMG/VID 模型 profile（保留 svc/plan/卡集等元数据）。"""
+    if not isinstance(profile, dict):
+        return None
+    out = copy.deepcopy(profile)
+    for field in ("workers", "mem_budget_mb"):
+        try:
+            val = out.get(field)
+            out[field] = 0 if val is None or isinstance(val, bool) else int(val)
+        except (TypeError, ValueError):
+            out[field] = 0
+    if "gpus" in out:
+        out["gpus"] = _img_int_gpus(out.get("gpus"))
+    if "slots" in out:
+        raw = out.get("slots")
+        if isinstance(raw, (list, tuple)):
+            out["slots"] = [str(x) for x in raw if x]
+        else:
+            out["slots"] = []
+    if "pool" in out:
+        out["pool"] = bool(out.get("pool"))
+    return out
+
+
+def _img_meta_profile(meta, plan, dom=None):
+    """从本次 adopt 的 placement meta + 本地 binding plan 生成模型 profile。"""
+    if not isinstance(meta, dict):
+        return {"workers": 0, "mem_budget_mb": 0}
+    plan = plan if isinstance(plan, dict) else {}
+    try:
+        workers = int(meta.get("workers") or 0)
+    except (TypeError, ValueError):
+        workers = 0
+    try:
+        mem = int(meta.get("mem_budget_mb") or 0)
+    except (TypeError, ValueError):
+        mem = 0
+    gpus = _img_int_gpus(meta.get("gpus"))
+    return {
+        "workers": workers,
+        "mem_budget_mb": mem,
+        "gpus": list(gpus),
+        "svc": plan.get("svc"),
+        "pool": bool(plan.get("pool")),
+        "slots": [str(s) for s in (plan.get("slots") or []) if s],
+        "plan_instance": _img_group_plan_instance_key(plan, meta),
+    }
+
+
+def _img_legacy_entry_profile(entry):
+    """旧式单模型 entry（无 models 键）的兼容 profile。"""
+    if not isinstance(entry, dict):
+        return {"workers": 0, "mem_budget_mb": 0}
+    try:
+        workers = int(entry.get("workers") or 0)
+    except (TypeError, ValueError):
+        workers = 0
+    try:
+        mem = int(entry.get("mem_budget_mb") or 0)
+    except (TypeError, ValueError):
+        mem = 0
+    svc = entry.get("plan_svc")
+    if not svc and entry.get("svc"):
+        svc = entry.get("svc")
+    return {
+        "workers": workers,
+        "mem_budget_mb": mem,
+        "gpus": _img_int_gpus(entry.get("gpus")),
+        "svc": svc,
+        "pool": bool(entry.get("pool")),
+        "slots": [str(s) for s in (entry.get("plan_slots") or []) if s],
+        "plan_instance": entry.get("plan_instance"),
+    }
+
+
+def _img_entry_models(entry):
+    """entry 内已知/当前使用模型列表（域级租约可承载多个模型）。"""
+    if not isinstance(entry, dict):
+        return []
+    models = entry.get("models")
+    if "models" in entry and isinstance(models, dict):
+        return [str(m) for m in models if isinstance(m, str) and m]
+    m = str(entry.get("model") or "").strip()
+    return [m] if m else []
+
+
+def _img_entry_profiles_map(entry):
+    """返回 entry.models 自身的 {model: profile}（兼容旧单模型 entry）。"""
+    out = {}
+    if not isinstance(entry, dict):
+        return out
+    raw = entry.get("models")
+    if "models" in entry and isinstance(raw, dict):
+        for m, p in raw.items():
+            if not isinstance(m, str) or not m or not isinstance(p, dict):
+                continue
+            prof = _img_norm_profile(p)
+            if prof is not None:
+                out[m] = prof
+    else:
+        m = str(entry.get("model") or "").strip()
+        if m:
+            out[m] = _img_legacy_entry_profile(entry)
+    return out
+
+
+def _img_entry_used_profiles(entry):
+    """租约曾使用/可能已加载的模型 profile（含配置收敛移除的禁用模型）。"""
+    out = {}
+    if not isinstance(entry, dict):
+        return out
+    raw = entry.get("used_profiles")
+    if isinstance(raw, dict):
+        for m, p in raw.items():
+            if not isinstance(m, str) or not m or not isinstance(p, dict):
+                continue
+            prof = _img_norm_profile(p)
+            if prof is not None:
+                out[m] = prof
+    for m, p in _img_entry_profiles_map(entry).items():
+        out[m] = p
+    compat = str(entry.get("model") or "").strip()
+    if compat and compat not in out:
+        out[compat] = _img_legacy_entry_profile(entry)
+    return out
+
+
+def _img_entry_model_profile(entry, model=None):
+    """返回 entry 中指定模型 profile；缺失返回 None（fail-closed）。"""
+    if not isinstance(entry, dict):
+        return None
+    mdl = str(model or "").strip()
+    raw = entry.get("models")
+    if "models" in entry and isinstance(raw, dict):
+        if not mdl:
+            compat = str(entry.get("model") or "").strip()
+            if compat in raw and isinstance(raw.get(compat), dict):
+                mdl = compat
+            elif raw:
+                mdl = next((str(k) for k in raw if isinstance(k, str)), "")
+        if mdl and isinstance(raw.get(mdl), dict):
+            return _img_norm_profile(raw[mdl])
+        return None
+    legacy_model = str(entry.get("model") or "").strip()
+    if mdl and legacy_model and legacy_model != mdl:
+        return None
+    if not legacy_model and mdl:
+        return None
+    return _img_legacy_entry_profile(entry)
+
+
+def _img_entry_bound_model(entry):
+    """当前实际绑定服务对应的模型（兼容旧账本回退 entry.model）。"""
+    if not isinstance(entry, dict):
+        return None
+    bm = entry.get("bound_model")
+    if isinstance(bm, str) and bm.strip():
+        return bm.strip()
+    models = entry.get("models")
+    svc_e = str(entry.get("svc") or "").strip()
+    if svc_e:
+        us = _img_entry_used_services(entry)
+        if svc_e in us and isinstance(us[svc_e], dict):
+            um = us[svc_e].get("model")
+            if isinstance(um, str) and um.strip():
+                return um.strip()
+    if "models" in entry and isinstance(models, dict):
+        if svc_e and svc_e != "comfy":
+            matches = []
+            for m, p in models.items():
+                if not isinstance(m, str) or not isinstance(p, dict):
+                    continue
+                ps = str(p.get("svc") or "")
+                inst = str(p.get("plan_instance") or "")
+                if (ps == svc_e or inst == svc_e
+                        or (ps and _svc_base_key(svc_e) == ps)):
+                    matches.append(m)
+            if len(matches) == 1:
+                return matches[0]
+        compat = str(entry.get("model") or "").strip()
+        if compat and compat in models:
+            return compat
+        if len(models) == 1:
+            only = next(iter(models))
+            if isinstance(only, str) and only:
+                return only
+    compat = str(entry.get("model") or "").strip()
+    return compat or None
+
+
+def _img_entry_uses_model(entry, model):
+    """entry 是否曾使用/当前登记该模型（未使用模型不继承租约状态）。"""
+    if not isinstance(entry, dict):
+        return False
+    mdl = str(model or "").strip()
+    if not mdl:
+        return False
+    if "models" in entry and isinstance(entry.get("models"), dict):
+        if mdl in entry.get("models"):
+            return True
+        up = entry.get("used_profiles")
+        if isinstance(up, dict) and mdl in up:
+            return True
+        return False
+    return str(entry.get("model") or "") == mdl
+
+
+def _img_entry_merge_profile_locked(entry, model, profile):
+    """在 entry.models/used_profiles 中记录或更新请求模型 profile（持锁）。"""
+    mdl = str(model or "").strip()
+    if not isinstance(entry, dict) or not mdl:
+        return
+    prof = _img_norm_profile(profile)
+    if prof is None:
+        prof = {"workers": 0, "mem_budget_mb": 0}
+    models = entry.get("models")
+    if not isinstance(models, dict) or "models" not in entry:
+        models = {}
+        old = str(entry.get("model") or "").strip()
+        if old:
+            models[old] = _img_legacy_entry_profile(entry)
+        entry["models"] = models
+    models[mdl] = prof
+    if not entry.get("model"):
+        entry["model"] = mdl
+        entry["workers"] = int(prof.get("workers") or 0)
+        entry["mem_budget_mb"] = int(prof.get("mem_budget_mb") or 0)
+    elif str(entry.get("model") or "") == mdl:
+        entry["workers"] = int(prof.get("workers") or 0)
+        entry["mem_budget_mb"] = int(prof.get("mem_budget_mb") or 0)
+    used = entry.get("used_profiles")
+    if not isinstance(used, dict):
+        used = {}
+        entry["used_profiles"] = used
+    used[mdl] = copy.deepcopy(prof)
+    mu = entry.get("model_users")
+    if not isinstance(mu, dict):
+        mu = {}
+        entry["model_users"] = mu
+    try:
+        mu[mdl] = int(mu.get(mdl) or 0)
+    except (TypeError, ValueError):
+        mu[mdl] = 0
+
+
+def _img_entry_model_users(entry):
+    raw = entry.get("model_users") if isinstance(entry, dict) else None
+    out = {}
+    if isinstance(raw, dict):
+        for m, v in raw.items():
+            if not isinstance(m, str) or not m or isinstance(v, bool):
+                continue
+            try:
+                out[m] = max(0, int(v or 0))
+            except (TypeError, ValueError):
+                continue
+    return out
+
+
+def _img_model_inflight_locked(entry, model):
+    if not isinstance(entry, dict):
+        return False
+    try:
+        users = int(entry.get("users") or 0)
+    except (TypeError, ValueError):
+        return True
+    if users <= 0:
+        return False
+    raw = entry.get("model_users")
+    if not isinstance(raw, dict) or not raw:
+        # 旧式/手工 entry 无 per-model 计数：有引用即保守视为在途
+        return True
+    mdl = str(model or "")
+    if mdl not in raw:
+        # key 缺失但仍有 users 引用：保守视为在途，避免误删在用模型
+        return True
+    total = 0
+    target_val = None
+    for k, v in raw.items():
+        if isinstance(v, bool):
+            return True
+        try:
+            iv = int(v if v is not None else 0)
+        except (TypeError, ValueError):
+            return True
+        if iv < 0:
+            return True
+        total += iv
+        if k == mdl:
+            target_val = iv
+    if target_val is None:
+        return True
+    if total < users:
+        # users 与 per-model 之和账不一致（存在未归属引用）：保守视为在途
+        return True
+    return target_val > 0
+
+
+def _img_entry_used_services(entry):
+    raw = entry.get("used_services") if isinstance(entry, dict) else None
+    out = {}
+    if isinstance(raw, dict):
+        for svc, meta in raw.items():
+            if not isinstance(svc, str) or not svc:
+                continue
+            out[svc] = copy.deepcopy(meta) if isinstance(meta, dict) else {}
+    elif isinstance(raw, (list, tuple)):
+        for item in raw:
+            if isinstance(item, str) and item:
+                out[item] = {}
+            elif isinstance(item, dict) and item.get("svc"):
+                out[str(item["svc"])] = copy.deepcopy(item)
+    return out
+
+
+def _img_svc_is_image_service(svc_key):
+    key = str(svc_key or "")
+    if not key:
+        return False
+    if key == "comfy":
+        return True
+    base = _svc_base_key(key)
+    return base in SERVICES or key in _IMG_K6_SLOT_INDEX
+
+
+def _img_svc_model_guess(svc_key):
+    key = str(svc_key or "")
+    if key == "comfy":
+        return None
+    for mk, slots in _IMG_POOL_SERVICES.items():
+        if key in slots:
+            return mk
+    base = _svc_base_key(key)
+    if base == "h3v2":
+        return "h3v"
+    for mk, spec in MODELS.items():
+        if (not spec.get("comfy_only") and spec.get("svc") == base):
+            return mk
+    return None
+
+
+def _img_profile_target_svcs(profile, model, entry_gpus):
+    """展开单个模型 profile 对应的实例/槽位/ComfyUI 目标（纯函数）。"""
+    out = []
+    if not isinstance(profile, dict):
+        return out
+    svc = profile.get("svc")
+    if not svc:
+        return out
+    svc = str(svc)
+    if svc == "comfy":
+        return [{"svc": "comfy", "model": model, "pool_slot": False}]
+    if profile.get("pool"):
+        slots = profile.get("slots")
+        if not isinstance(slots, (list, tuple)) or not slots:
+            slots = profile.get("plan_slots") or []
+        if isinstance(slots, (list, tuple)):
+            for s in slots:
+                if s:
+                    out.append({"svc": str(s), "model": model,
+                                "pool_slot": True})
+        if not out:
+            inst = profile.get("plan_instance")
+            if inst:
+                out.append({"svc": str(inst), "model": model,
+                            "pool_slot": True})
+        return out
+    inst = profile.get("plan_instance")
+    if not inst:
+        gpus = profile.get("gpus")
+        if not isinstance(gpus, (list, tuple)) or not gpus:
+            gpus = entry_gpus
+        try:
+            inst = _svc_instance_key(svc, gpus)
+        except Exception:
+            inst = svc
+    if inst:
+        out.append({"svc": str(inst), "model": model, "pool_slot": False})
+    return out
+
+
+def _img_entry_explicit_target_svcs(entry):
+    """由账本（绑定/模型 profile/历史服务/旧 plan）推导的目标服务键集合。"""
+    out = set()
+    if not isinstance(entry, dict):
+        return out
+    bound = entry.get("svc")
+    if bound:
+        out.add(str(bound))
+    gpus = _img_int_gpus(entry.get("gpus"))
+    # 旧 plan 字段
+    plan_svc = entry.get("plan_svc")
+    if plan_svc:
+        plan_svc = str(plan_svc)
+        if plan_svc == "comfy":
+            out.add("comfy")
+        elif entry.get("pool"):
+            for s in (entry.get("plan_slots") or []):
+                if s:
+                    out.add(str(s))
+        else:
+            inst = entry.get("plan_instance")
+            if not inst:
+                try:
+                    inst = _svc_instance_key(plan_svc, gpus)
+                except Exception:
+                    inst = plan_svc
+            if inst:
+                out.add(str(inst))
+    for m, prof in _img_entry_profiles_map(entry).items():
+        for t in _img_profile_target_svcs(prof, m, gpus):
+            out.add(t["svc"])
+    for m, prof in _img_entry_used_profiles(entry).items():
+        for t in _img_profile_target_svcs(prof, m, gpus):
+            out.add(t["svc"])
+    for svc in _img_entry_used_services(entry):
+        out.add(svc)
+    return {s for s in out if s}
+
+
+def _img_comfy_target_applicable(entry):
+    """ComfyUI 是否可作为本租约组的停止/阻塞/核验目标。
+
+    仅当当前 ComfyUI 可见卡与租约 gpus 相交，且没有其它活跃租约 owner 占用
+    ComfyUI 时才适用；可见卡不相交或他组活跃占用 -> 跳过（不全局误停）。
+    """
+    if not isinstance(entry, dict):
+        return False
+    gpus = set(_img_int_gpus(entry.get("gpus")))
+    if not gpus:
+        return False
+    try:
+        vis = set(int(g) for g in _comfy_visible_gpus())
+    except Exception:
+        vis = None
+    if vis is not None and not (vis & gpus):
+        return False
+    lid = str(entry.get("id") or "")
+    ep = int(entry.get("epoch") or 0)
+    skey = _img_group_key(entry)
+    try:
+        with _IMG_GROUPS_LOCK:
+            for other in _IMG_GROUPS.values():
+                if not isinstance(other, dict) or other is entry:
+                    continue
+                if (str(other.get("id") or "") == lid
+                        and int(other.get("epoch") or 0) == ep
+                        and _img_group_key(other) == skey):
+                    continue
+                if other.get("orphan_only"):
+                    continue
+                osvc = str(other.get("svc") or "")
+                if osvc == "comfy":
+                    try:
+                        ousers = int(other.get("users") or 0)
+                    except (TypeError, ValueError):
+                        ousers = 1
+                    if (ousers > 0
+                            or (other.get("resident")
+                                and not other.get("releasing")
+                                and not other.get("stopping"))):
+                        return False
+                else:
+                    try:
+                        ousers = int(other.get("users") or 0)
+                    except (TypeError, ValueError):
+                        ousers = 1
+                    if ousers > 0 and "comfy" in _img_entry_target_svcs(other):
+                        og = _img_entry_gpus(other)
+                        if not og or (og & gpus):
+                            return False
+    except Exception:
+        return False
+    return True
+
+
+def _img_entry_release_targets_raw(entry, include_runtime=True):
+    """未过滤的释放待停止/核验目标（含全部曾用目标与运行时发现服务）。
+
+    注意：内部会读取 _SERVICE_GPUS/_cond 并短暂获取 _IMG_GROUPS_LOCK，
+    严禁在持有 _IMG_GROUPS_LOCK / _cond / _IMG_GROUP_RELEASE_LOCK 时调用。
+    """
+    targets = []
+    seen = {}
+
+    def add(svc, model=None, pool_slot=None):
+        svc = str(svc or "").strip()
+        if not svc:
+            return
+        if svc in seen:
+            cur = seen[svc]
+            if model and not cur.get("model"):
+                cur["model"] = model
+            return
+        if pool_slot is None:
+            pool_slot = _img_group_is_pool_slot(svc)
+        item = {"svc": svc, "model": model, "pool_slot": bool(pool_slot)}
+        seen[svc] = item
+        targets.append(item)
+
+    if not isinstance(entry, dict):
+        return targets
+    gpus = _img_int_gpus(entry.get("gpus"))
+    bound = entry.get("svc")
+    if bound:
+        add(bound, _img_entry_bound_model(entry) or entry.get("model"),
+            _img_group_is_pool_slot(bound))
+    # 旧 plan 字段
+    plan_svc = entry.get("plan_svc")
+    if plan_svc:
+        plan_svc = str(plan_svc)
+        if plan_svc == "comfy":
+            add("comfy", _img_entry_bound_model(entry) or entry.get("model"),
+                False)
+        elif entry.get("pool"):
+            slots = entry.get("plan_slots") or []
+            if slots:
+                for s in slots:
+                    add(s, entry.get("model"), True)
+            elif entry.get("plan_instance"):
+                add(entry.get("plan_instance"), entry.get("model"), True)
+        else:
+            inst = entry.get("plan_instance")
+            if not inst:
+                try:
+                    inst = _svc_instance_key(plan_svc, gpus)
+                except Exception:
+                    inst = plan_svc
+            add(inst, entry.get("model"), False)
+    # 当前 models 与曾用 used_profiles
+    prof_maps = []
+    prof_maps.append(_img_entry_profiles_map(entry))
+    prof_maps.append(_img_entry_used_profiles(entry))
+    seen_models = set()
+    for pmap in prof_maps:
+        for m, prof in pmap.items():
+            if m in seen_models and pmap is prof_maps[1]:
+                continue
+            seen_models.add(m)
+            for t in _img_profile_target_svcs(prof, m, gpus):
+                add(t["svc"], t["model"], t["pool_slot"])
+    for svc, meta in _img_entry_used_services(entry).items():
+        model = meta.get("model") if isinstance(meta, dict) else None
+        add(svc, model, meta.get("pool") if isinstance(meta, dict) else None)
+    explicit_nonempty = bool(targets)
+    if not include_runtime or not explicit_nonempty:
+        return targets
+    started = bool(entry.get("started") or entry.get("svc"))
+    if not started:
+        return targets
+    # 扫描租约 gpus 上真实存在的 IMG/VID 服务/实例（排除其它活跃租约拥有的服务）
+    gset = sorted(gpus)
+    if not gset:
+        return targets
+    lid = str(entry.get("id") or "")
+    ep = int(entry.get("epoch") or 0)
+    skey = _img_group_key(entry)
+
+    def _owned_by_other(svc):
+        try:
+            with _IMG_GROUPS_LOCK:
+                for other in _IMG_GROUPS.values():
+                    if isinstance(other, dict) and other is not entry:
+                        if (str(other.get("id") or "") == lid
+                                and int(other.get("epoch") or 0) == ep
+                                and _img_group_key(other) == skey):
+                            continue
+                        if other.get("orphan_only"):
+                            continue
+                        osvc = str(other.get("svc") or "")
+                        if osvc == svc:
+                            return True
+                        try:
+                            ousers = int(other.get("users") or 0)
+                        except (TypeError, ValueError):
+                            ousers = 0
+                        if ousers > 0 and svc in _img_entry_target_svcs(other):
+                            return True
+        except Exception:
+            return True
+        return False
+
+    with _SERVICE_GPUS_LOCK:
+        runtime = {str(k): copy.deepcopy(v)
+                   for k, v in _SERVICE_GPUS.items()}
+    for key, val in runtime.items():
+        try:
+            kg = sorted(int(g) for g in (val or []))
+        except (TypeError, ValueError):
+            continue
+        if kg != gset:
+            continue
+        if not _img_svc_is_image_service(key):
+            continue
+        if _owned_by_other(key):
+            continue
+        add(key, _img_svc_model_guess(key), _img_group_is_pool_slot(key))
+    # 已加载/在途实例键（用卡恰好等于租约组卡）
+    try:
+        with _cond:
+            state_keys = set(str(k) for k in
+                             (_state.get("inst_loaded") or {}) if k)
+            state_keys.update(str(k) for k in
+                              (_state.get("inst_active") or {}) if k)
+            state_keys.update(str(k) for k in
+                              (_state.get("inst_loading") or {}) if k)
+            loaded = _state.get("loaded")
+            if loaded:
+                state_keys.add(str(loaded))
+        for key in state_keys:
+            if key == "comfy" or key in seen:
+                continue
+            if not _img_svc_is_image_service(key):
+                continue
+            try:
+                kg = sorted({int(g) for g in _instance_gpus(key)})
+            except Exception:
+                kg = []
+            if kg != gset:
+                continue
+            if _owned_by_other(key):
+                continue
+            add(key, _img_svc_model_guess(key), _img_group_is_pool_slot(key))
+    except Exception:
+        pass
+    if "comfy" not in seen:
+        try:
+            vis = sorted(set(int(g) for g in _comfy_visible_gpus()))
+        except Exception:
+            vis = []
+        if vis and vis == gset and (entry.get("started") or bound == "comfy"):
+            if not _owned_by_other("comfy"):
+                add("comfy", _img_entry_bound_model(entry), False)
+    return targets
+
+
+def _img_entry_release_targets(entry, include_runtime=True):
+    """释放待停止/核验目标（按 Comfy 可见卡/owner 与租约用卡过滤）。
+
+    - ComfyUI 目标仅在可见卡与本租约 gpus 相交且无其它活跃 owner 时保留；
+    - 已知实际用卡与租约 gpus 不相交的历史/迁移服务目标跳过（不触碰无关卡、
+      不让无关卡 busy 阻塞释放）；用卡未知仍保留目标 fail-closed。
+    """
+    targets = _img_entry_release_targets_raw(entry, include_runtime=include_runtime)
+    if not targets:
+        return targets
+    drop_comfy = False
+    if any(str(t.get("svc") or "") == "comfy" for t in targets):
+        drop_comfy = not _img_comfy_target_applicable(entry)
+    lease_gpus = set(_img_int_gpus(entry.get("gpus") if isinstance(entry, dict)
+                                   else []))
+    with _SERVICE_GPUS_LOCK:
+        snapshot = {str(k): copy.deepcopy(v)
+                    for k, v in _SERVICE_GPUS.items()}
+    out = []
+    for t in targets:
+        svc = str(t.get("svc") or "")
+        if svc == "comfy":
+            if drop_comfy:
+                continue
+            out.append(t)
+            continue
+        if lease_gpus and svc in snapshot:
+            raw = snapshot.get(svc)
+            try:
+                actual = {int(g) for g in (raw or [])
+                          if not isinstance(g, bool)}
+            except (TypeError, ValueError):
+                out.append(t)          # 用卡记录畸形：fail-closed 保留
+                continue
+            if actual and not (actual & lease_gpus):
+                continue               # 已迁移/属于其它 GPU：跳过，不阻塞
+        out.append(t)
+    return out
+
+
+def _img_entry_target_svcs(entry):
+    """组账本条目对应的实际实例键集合（用于停止/冲突隔离）。"""
+    if not isinstance(entry, dict):
+        return set()
+    out = _img_entry_explicit_target_svcs(entry)
+    plan_svc = entry.get("plan_svc")
+    if plan_svc and entry.get("pool"):
+        out.update(str(x) for x in (entry.get("plan_slots") or []) if x)
+    elif plan_svc and plan_svc != "comfy":
+        if not out:
+            out.add(_svc_instance_key(str(plan_svc),
+                                      entry.get("gpus") or []))
+    elif plan_svc == "comfy":
+        out.add("comfy")
+    return {s for s in out if s}
+
+
 def _img_group_new_entry_locked(meta, dom, plan, lid, ep, exp, users=1,
                                 resident=False, orphan_only=False,
                                 store_key=None):
+    model = str(meta["model"])
+    profile = _img_meta_profile(meta, plan, dom)
     entry = {
         "id": lid, "epoch": int(ep), "expires": float(exp),
-        "domain": dom, "model": meta["model"], "group_id": meta["group_id"],
+        "domain": dom, "model": model, "group_id": meta["group_id"],
         "gpus": list(meta["gpus"]), "workers": int(meta["workers"]),
         "mem_budget_mb": int(meta["mem_budget_mb"]),
         "placement_id": meta["placement_id"],
+        "models": {model: copy.deepcopy(profile)},
+        "used_profiles": {model: copy.deepcopy(profile)},
+        "model_users": {model: int(users)},
+        "used_services": {},
+        "bound_model": None,
+        "bound_plan": None,
         "users": int(users), "resident": bool(resident), "svc": None,
         "svc_gpus": [], "pool": bool(plan.get("pool")),
         # never_bound：只在创建时置位，首次绑定服务后永久 False（释放核验口径依据）
@@ -34614,23 +35400,6 @@ def _img_plan_target_svcs(plan):
     return {_svc_instance_key(str(svc), gpus)}
 
 
-def _img_entry_target_svcs(entry):
-    """组账本条目对应的实际实例键集合（用于停止/冲突隔离）。"""
-    if not isinstance(entry, dict):
-        return set()
-    out = set()
-    if entry.get("svc"):
-        out.add(str(entry.get("svc")))
-    plan_svc = entry.get("plan_svc")
-    if plan_svc and entry.get("pool"):
-        out.update(str(x) for x in (entry.get("plan_slots") or []) if x)
-    elif plan_svc and plan_svc != "comfy":
-        out.add(_svc_instance_key(str(plan_svc), entry.get("gpus") or []))
-    elif plan_svc == "comfy":
-        out.add("comfy")
-    return out
-
-
 def _img_entry_gpus(entry):
     try:
         return {int(g) for g in (entry.get("gpus") or [])
@@ -34639,8 +35408,12 @@ def _img_entry_gpus(entry):
         return set()
 
 
-def _img_stopping_conflict_locked(plan):
-    """该 placement 计划要用的实例/组卡是否正处于停止释放中（调用方持释放锁）。"""
+def _img_stopping_conflict_locked(plan, domain=None, group_id=None):
+    """该 placement 计划要用的实例/组卡是否正处于停止释放中（调用方持释放锁）。
+
+    同域同组/同卡（GPU 相交）的 stopping 域级租约在中心 adopt 前必须拒绝；
+    跨域/不相交卡/仅无关卡历史服务交集不得误阻塞。ComfyUI 目标按卡集相交判定。
+    """
     target = _img_plan_target_svcs(plan)
     if not target:
         return False
@@ -34649,8 +35422,11 @@ def _img_stopping_conflict_locked(plan):
                        if not isinstance(g, bool)}
     except (TypeError, ValueError):
         target_gpus = set()
+    dom = str(domain or "").upper()
+    gid = str(group_id or "")
     with _IMG_GROUPS_LOCK:
-        if target & _IMG_STOPPING_SVCS:
+        stopping_svcs = set(target) & set(_IMG_STOPPING_SVCS)
+        if stopping_svcs - {"comfy"}:
             return True
         for entry in _IMG_GROUPS.values():
             if not isinstance(entry, dict) or entry.get("orphan_only"):
@@ -34661,16 +35437,237 @@ def _img_stopping_conflict_locked(plan):
                             and reason in _IMG_STOP_RELEASE_REASONS)
             if not stop_in_progress and not stopping:
                 continue
-            if _img_entry_target_svcs(entry) & target:
-                return True
-            # 停止动作正在执行（stop_in_progress）时同卡其它服务也不得并发启动
-            if not stop_in_progress:
-                continue
-            if target_gpus and not (target_gpus & _img_entry_gpus(entry)):
-                continue
-            if entry.get("svc") or entry.get("plan_svc"):
+            egpus = _img_entry_gpus(entry)
+            etargets = _img_entry_target_svcs(entry)
+            inter = etargets & target
+            if inter:
+                if inter - {"comfy"}:
+                    return True
+                # 仅 comfy 目标：要求 GPU/组卡相交，避免其它卡释放阻塞
+                if not target_gpus or (target_gpus & egpus):
+                    return True
+            # 同域同组/同卡 stopping 域级租约：按 GPU/组冲突拒绝（不依赖
+            # 历史模型目标服务交集，跨模型释放窗口同样拦截）
+            edom = str(entry.get("domain") or "IMG").upper()
+            same_dom = (not dom or edom == dom)
+            egid = str(entry.get("group_id") or "")
+            gpu_hit = bool(target_gpus and egpus and (target_gpus & egpus))
+            same_group = bool(gid and egid and egid == gid)
+            # 同域同组或同卡（GPU 相交）的 stopping/releasing 域级租约在
+            # 中心 adopt 前拒绝（跨模型释放窗口同样拦截）。
+            if same_dom and (stopping or stop_in_progress):
+                if same_group or gpu_hit:
+                    return True
+            if (stop_in_progress and same_dom and gpu_hit
+                    and (entry.get("svc") or entry.get("plan_svc"))):
                 return True
     return False
+
+
+def _img_group_detach_binding_locked(lid, ep, old_svc, old_model,
+                                     old_plan, group_gpus):
+    """在 _IMG_GROUP_RELEASE_LOCK + _IMG_GROUPS_LOCK 下解绑旧绑定并记录历史。"""
+    cur = _img_group_lookup_locked(lid, ep)
+    if (cur is None or cur.get("orphan_only")
+            or str(cur.get("svc") or "") != old_svc):
+        return False
+    used_svc = cur.get("used_services")
+    if not isinstance(used_svc, dict):
+        used_svc = {}
+        cur["used_services"] = used_svc
+    used_svc.setdefault(old_svc, {
+        "model": old_model,
+        "svc": old_svc,
+        "gpus": list(cur.get("svc_gpus") or group_gpus),
+        "pool": _img_group_is_pool_slot(old_svc),
+        "plan": copy.deepcopy(old_plan),
+    })
+    cur["resident"] = False
+    cur["svc"] = None
+    cur["svc_gpus"] = []
+    cur["bound_model"] = None
+    cur["bound_plan"] = None
+    # 曾绑定真实服务即视为已启动过（后续 pending 释放允许停止曾用目标）
+    cur["started"] = True
+    # 新请求仍持引用（或旧请求在途）：恢复非释放态等待新绑定；
+    # 若引用已归零则保持释放标志由释放流程收敛。
+    if int(cur.get("users") or 0) > 0:
+        cur["accepting"] = True
+        cur["stopping"] = False
+        cur["releasing"] = False
+        cur["release_pending"] = False
+        cur["release_reason"] = None
+        cur["superseded_by"] = None
+    _img_group_bump_locked(cur)
+    return True
+
+
+def _img_group_switch_detach_old_binding(ctx):
+    """adopt 不同模型 plan 时安全切换：旧模型空闲则停止并解绑其服务。
+
+    - 旧绑定与本次请求 plan 相同（同模型/同服务，例如 ComfyUI 进程复用）不处理；
+    - 旧模型仍有在途/被占用/启动中：不停止、不打断，保留旧绑定，交由
+      queue_sched/acquire_model 等待在途归零后安全切换（fail-closed）；
+    - 旧模型空闲：在服务锁与释放锁保护下停止旧服务、确认停止后解绑 resident
+      绑定并记录 used_services，保证新模型按请求 plan 启动/绑定，绝不并发同卡。
+    所有 _cond/pool/服务探针均在 _IMG_GROUPS_LOCK 之外执行，锁内只做快照复核。
+    """
+    if not isinstance(ctx, dict):
+        return False
+    lid = str(ctx.get("lease_id") or "")
+    ep = int(ctx.get("epoch") or 0)
+    ctx_model = str(ctx.get("model") or "").strip()
+    plan = ctx.get("plan") or {}
+    want_targets = _img_plan_target_svcs(plan)
+    entry_snap = None
+    with _IMG_GROUPS_LOCK:
+        entry = _img_group_lookup_locked(lid, ep)
+        if entry is None or entry.get("orphan_only"):
+            return False
+        old_svc = str(entry.get("svc") or "").strip()
+        if not old_svc:
+            return False
+        old_model = _img_entry_bound_model(entry)
+        if old_svc in want_targets:
+            return False
+        if plan.get("svc") == "comfy" and old_svc == "comfy":
+            return False
+        try:
+            group_gpus = sorted({int(g) for g in (entry.get("gpus") or [])
+                                 if not isinstance(g, bool)})
+        except (TypeError, ValueError):
+            return False
+        if not group_gpus:
+            return False
+        if (entry.get("stop_in_progress")
+                or old_svc in _IMG_STOPPING_SVCS):
+            return False
+        old_state = _img_group_state(entry)
+        old_plan = entry.get("bound_plan")
+        entry_snap = copy.deepcopy(entry)
+    # ComfyUI 旧绑定：可见卡与本租约不相交/他组活跃 owner 时不误停，保留绑定
+    if old_svc == "comfy" and not _img_comfy_target_applicable(entry_snap):
+        return False
+    # 已知实际用卡与租约 gpus 不相交（旧服务已迁移/属其它卡）：不触碰该服务，
+    # 仅解绑本租约旧绑定；未知用卡仍走 stop 前 fail-closed 探测。
+    with _SERVICE_GPUS_LOCK:
+        old_actual_raw = _SERVICE_GPUS.get(old_svc)
+    actual_disjoint = False
+    if old_actual_raw is not None:
+        try:
+            oa = {int(g) for g in old_actual_raw
+                  if not isinstance(g, bool)}
+        except (TypeError, ValueError):
+            oa = set()
+        if oa and not (oa & set(group_gpus)):
+            actual_disjoint = True
+    # 锁外探测 busy / 其它活跃组占用（不持有 _IMG_GROUPS_LOCK）
+    try:
+        if (not actual_disjoint) and (
+                _img_state_svc_busy(old_svc)
+                or _img_service_starting(old_svc)
+                or (_img_group_is_pool_slot(old_svc)
+                    and _img_pool_slot_active(old_svc))):
+            return False
+        if not actual_disjoint:
+            with _IMG_GROUPS_LOCK:
+                if _img_group_stop_busy_locked(entry_snap, old_svc):
+                    return False
+    except Exception:
+        return False
+    with _IMG_GROUPS_LOCK:
+        cur = _img_group_lookup_locked(lid, ep)
+        if (cur is None or cur.get("orphan_only")
+                or _img_group_state(cur) != old_state
+                or str(cur.get("svc") or "") != old_svc):
+            return False
+        if (not actual_disjoint
+                and _img_group_stop_busy_locked(cur, old_svc)):
+            return False
+    if actual_disjoint:
+        with _IMG_GROUP_RELEASE_LOCK:
+            with _IMG_GROUPS_LOCK:
+                cur = _img_group_lookup_locked(lid, ep)
+                if (cur is None or cur.get("orphan_only")
+                        or _img_group_state(cur) != old_state
+                        or str(cur.get("svc") or "") != old_svc):
+                    return False
+                return _img_group_detach_binding_locked(
+                    lid, ep, old_svc, old_model, old_plan, group_gpus)
+    if old_svc == "comfy":
+        if _comfy_lock.locked() or not _comfy_lock.acquire(blocking=False):
+            return False
+        held_lock = _comfy_lock
+    else:
+        lock = _img_svc_lock(old_svc)
+        if not lock.acquire(blocking=False):
+            return False
+        held_lock = lock
+    set_flag = False
+    try:
+        # 锁外二次复核 busy（cond 不在 groups lock 内获取）
+        try:
+            if (_img_state_svc_busy(old_svc)
+                    or _img_service_starting(old_svc)
+                    or (_img_group_is_pool_slot(old_svc)
+                        and _img_pool_slot_active(old_svc))):
+                return False
+        except Exception:
+            return False
+        with _IMG_GROUPS_LOCK:
+            cur = _img_group_lookup_locked(lid, ep)
+            if (cur is None or cur.get("orphan_only")
+                    or _img_group_state(cur) != old_state
+                    or str(cur.get("svc") or "") != old_svc):
+                return False
+            if _img_group_stop_busy_locked(cur, old_svc):
+                return False
+            cur["stop_in_progress"] = True
+            _img_group_bump_locked(cur)
+            _IMG_STOPPING_SVCS.add(old_svc)
+            _img_svc_stop_bump(old_svc)
+            set_flag = True
+        snap = {"svc": old_svc, "gpus": group_gpus, "model": old_model,
+                "comfy_models": sorted(set(_img_entry_models(entry_snap))
+                                       | set(_img_entry_used_profiles(
+                                           entry_snap)))}
+        confirmed = False
+        try:
+            rt = _img_group_resource_runtime(snap)
+            if not rt.get("present"):
+                confirmed = True
+            elif old_svc == "comfy":
+                _stop_comfy()
+                confirmed = not _img_comfy_process_present()
+            else:
+                stop_service(old_svc)
+                rt_after = _img_group_resource_runtime(snap)
+                res_after = _img_group_gpu_residual(snap)
+                confirmed = (bool(rt_after.get("stopped"))
+                             and res_after is False)
+        except Exception:
+            logger.warning(f"IMG/VID 切换模型停止旧服务 {old_svc} 失败",
+                           exc_info=True)
+            confirmed = False
+        if confirmed:
+            _img_group_finalize_stopped_resource(snap)
+            with _IMG_GROUP_RELEASE_LOCK:
+                with _IMG_GROUPS_LOCK:
+                    return _img_group_detach_binding_locked(
+                        lid, ep, old_svc, old_model, old_plan, group_gpus)
+        return False
+    finally:
+        with _IMG_GROUPS_LOCK:
+            if set_flag:
+                cur = _img_group_lookup_locked(lid, ep)
+                if cur is not None and cur.get("stop_in_progress"):
+                    cur["stop_in_progress"] = False
+                    _img_group_bump_locked(cur)
+                _IMG_STOPPING_SVCS.discard(old_svc)
+        try:
+            held_lock.release()
+        except Exception:
+            pass
 
 
 def _img_adopt_placement(request, domain, model=None, backend=None):
@@ -34702,7 +35699,8 @@ def _img_adopt_placement(request, domain, model=None, backend=None):
     try:
         with _IMG_GROUP_RELEASE_LOCK:
             # 同资源正在停止释放中：adopt 前拒绝（未向中心发起 adopt，executed=false）
-            if _img_stopping_conflict_locked(plan):
+            if _img_stopping_conflict_locked(
+                    plan, domain=dom, group_id=meta["group_id"]):
                 raise PlacementNotAdmitted(
                     503, pid, "组资源正在停止释放中，请稍后重试")
             _IMG_PLACEMENT_TLS.adopting = True
@@ -34788,9 +35786,13 @@ def _img_adopt_placement(request, domain, model=None, backend=None):
                     raise _ImgAdoptUncertain(409, "同租约组正在停止中，拒绝恢复")
                 if (entry is not None
                         and (entry.get("domain") != dom
-                             or entry.get("model") != meta["model"]
-                             or entry.get("group_id") != meta["group_id"])):
-                    # 同 lease_id 在本地对应另一个组：账本冲突，拒绝复用
+                             or entry.get("group_id") != meta["group_id"]
+                             or sorted(int(g) for g in
+                                       (entry.get("gpus") or []))
+                             != sorted(int(g) for g in
+                                       (meta.get("gpus") or [])))):
+                    # 同 lease_id 在本地对应另一个域/组卡：账本冲突，拒绝复用；
+                    # 域级租约同 lease_id/epoch 承载不同模型（同域同卡组）必须复用。
                     raise _ImgAdoptUncertain(409, "同 lease_id 对应不同组，拒绝复用")
                 if entry is None and same_lid:
                     # 本地存在同 lease_id 的其它 epoch 记录：保留旧账本，
@@ -34845,11 +35847,24 @@ def _img_adopt_placement(request, domain, model=None, backend=None):
                         entry["resident"] = False
                         entry["svc"] = None
                         entry["svc_gpus"] = []
+                        entry["bound_model"] = None
+                        entry["bound_plan"] = None
+                    # 域级租约同 lease_id/epoch 可承载多个 IMG/VID 模型：
+                    # 按本次请求模型记录独立 profile 与引用计数，不因 model 不同拒绝。
+                    _img_entry_merge_profile_locked(
+                        entry, meta["model"], _img_meta_profile(meta, plan, dom))
+                    mu = entry.get("model_users")
+                    if not isinstance(mu, dict):
+                        mu = {}
+                        entry["model_users"] = mu
+                    try:
+                        mu[meta["model"]] = int(mu.get(meta["model"]) or 0) + 1
+                    except (TypeError, ValueError):
+                        mu[meta["model"]] = 1
                     _img_group_bump_locked(entry)
     finally:
         while pending_orphans:
             _img_group_start_release_retry(pending_orphans.pop(0))
-    _img_group_start_renewer(entry)
     ctx = {
         "placement_id": pid, "request_id": meta["request_id"],
         "attempt_id": meta["attempt_id"], "domain": dom,
@@ -34859,6 +35874,12 @@ def _img_adopt_placement(request, domain, model=None, backend=None):
         "lease_id": lid, "epoch": int(ep), "expires_at": float(exp),
         "plan": plan, "handed_off": False,
     }
+    try:
+        _img_group_switch_detach_old_binding(ctx)
+    except Exception:
+        logger.warning("IMG/VID adopt 旧模型绑定安全切换失败，保留原绑定",
+                       exc_info=True)
+    _img_group_start_renewer(entry)
     _IMG_PLACEMENT_TLS.ctx = ctx
     _IMG_PLACEMENT_TLS.adopted = True
     return ctx
@@ -34913,7 +35934,8 @@ def _img_placement_guard(request, domain):
         if ctx is not None:
             _IMG_PLACEMENT_TLS.ctx = None
             if not ctx.get("handed_off"):
-                _img_group_release_ref(ctx["lease_id"])
+                _img_group_release_ref(ctx["lease_id"],
+                                       model=ctx.get("model"))
 
 
 def _img_reject_unhandled_placement(request,
@@ -34927,12 +35949,14 @@ def _img_reject_unhandled_placement(request,
             503, "IMG/VID 已启用中心放置，拒绝无 placement 的旧直连请求")
 
 
-def _img_group_release_ref(lease_id):
+def _img_group_release_ref(lease_id, model=None):
     """请求结束：引用减一；引用归零即推进整组释放（IMG/VID 干完退租）。
 
     驻留组不再保留：最后一个请求结束（users==0）立即停止接单、停本组绑定
     服务/槽位/ComfyUI、卸载核验（fail-closed）后向中心整组 release 并清账本；
     释放失败保留账本由重试线程继续推进。legacy 无 placement 路径不进入此处。
+    域级租约可被多个模型请求共享引用：只减本次请求模型计数与总 users，
+    绝不在其它模型请求仍持引用时提前释放。
     """
     lid = str(lease_id or "")
     ready = None
@@ -34941,6 +35965,43 @@ def _img_group_release_ref(lease_id):
         if entry is None:
             return
         entry["users"] = max(0, int(entry.get("users") or 0) - 1)
+        mu = entry.get("model_users")
+        if isinstance(mu, dict) and mu:
+            mdl = str(model or "").strip()
+            if mdl and mdl in mu:
+                try:
+                    mu[mdl] = max(0, int(mu.get(mdl) or 0) - 1)
+                except (TypeError, ValueError):
+                    mu[mdl] = 0
+            elif not mdl:
+                # 兼容旧调用（仅传 lease_id）：优先扣当前绑定模型引用，其次扣
+                # 兼容首模型/首个仍有引用的模型，保证 users 归零时计数不悬挂。
+                candidates = []
+                bm = _img_entry_bound_model(entry)
+                if bm:
+                    candidates.append(bm)
+                compat = str(entry.get("model") or "").strip()
+                if compat:
+                    candidates.append(compat)
+                candidates.extend(str(k) for k in mu.keys())
+                picked = None
+                for cand in candidates:
+                    try:
+                        if int(mu.get(cand) or 0) > 0:
+                            picked = cand
+                            break
+                    except (TypeError, ValueError):
+                        continue
+                if picked is None:
+                    for cand in candidates:
+                        if cand in mu:
+                            picked = cand
+                            break
+                if picked is not None:
+                    try:
+                        mu[picked] = max(0, int(mu.get(picked) or 0) - 1)
+                    except (TypeError, ValueError):
+                        mu[picked] = 0
         _img_group_bump_locked(entry)
         if entry["users"] == 0:
             if (entry.get("release_pending") or entry.get("releasing")
@@ -34988,6 +36049,65 @@ def _img_group_mark_started(lease_id=None, epoch=None):
         return True
 
 
+def _img_old_binding_present(old_svc, group_gpus, entry=None):
+    """旧模型绑定服务是否仍存活/可能在同卡运行（切换绑定前 fail-closed 判定）。
+
+    ComfyUI 仅当可见卡与 group_gpus 相交时才视为本组冲突；直连服务已知实际
+    用卡与 group_gpus 不相交（已迁移其它卡）时不再阻塞当前组绑定。用卡未知仍
+    fail-closed。
+    """
+    old_svc = str(old_svc or "")
+    if not old_svc:
+        return False
+    try:
+        if _img_service_starting(old_svc):
+            return True
+    except Exception:
+        return True
+    try:
+        gp = set(int(g) for g in (group_gpus or [])
+                 if not isinstance(g, bool))
+    except (TypeError, ValueError):
+        gp = set()
+    if old_svc == "comfy":
+        try:
+            vis = set(int(g) for g in _comfy_visible_gpus())
+        except Exception:
+            vis = None
+        if gp and vis is not None and not (vis & gp):
+            return False
+        try:
+            if _img_comfy_process_present():
+                return True
+            if _comfy_running(timeout=2):
+                return True
+        except Exception:
+            return True
+        return False
+    with _SERVICE_GPUS_LOCK:
+        actual_raw = _SERVICE_GPUS.get(old_svc)
+    if actual_raw is not None and gp:
+        try:
+            actual = {int(g) for g in actual_raw
+                      if not isinstance(g, bool)}
+        except (TypeError, ValueError):
+            actual = None
+        if actual and not (actual & gp):
+            return False
+    try:
+        if _img_group_svc_live_probe(old_svc, confirm=False):
+            return True
+    except Exception:
+        return True
+    try:
+        rt = _img_service_runtime_state(old_svc)
+        if rt.get("present"):
+            return True
+    except Exception:
+        return True
+    return False
+
+
 def _img_group_bind_ctx_status(svc_key):
     """服务已为当前 placement 请求驻留：绑定组租约并返回 (ok, reason)。
     只有请求线程内（placement 上下文存在）才生效；legacy 无上下文直接返回。
@@ -34998,19 +36118,37 @@ def _img_group_bind_ctx_status(svc_key):
     if ctx is None:
         return False, "no_ctx"
     lid = str(ctx.get("lease_id") or "")
+    ctx_model = str(ctx.get("model") or "").strip()
     group_gpus = sorted(int(g) for g in ctx.get("gpus") or [])
     svc_key = str(svc_key or "")
-    if svc_key != "comfy":
-        plan = ctx.get("plan") or {}
-        if not plan.get("pool"):
+    plan = ctx.get("plan") or {}
+    if svc_key == "comfy":
+        if plan.get("svc") != "comfy":
+            return False, "plan_mismatch"
+    else:
+        if plan.get("svc") == "comfy":
+            return False, "plan_mismatch"
+        if plan.get("pool"):
+            allowed_slots = [str(s) for s in (plan.get("slots") or []) if s]
+            if svc_key not in allowed_slots:
+                return False, "plan_mismatch"
+        else:
             want_svc = plan.get("svc") or _svc_base_key(svc_key)
-            expected_key = _svc_instance_key(str(want_svc), group_gpus)
+            want_svc = str(want_svc)
+            expected_key = _svc_instance_key(want_svc, group_gpus)
             if "@" not in svc_key and expected_key != svc_key:
                 with _SERVICE_GPUS_LOCK:
                     has_exp = expected_key in _SERVICE_GPUS
                     has_base = svc_key in _SERVICE_GPUS
                 if has_exp or not has_base:
                     svc_key = expected_key
+            if svc_key != expected_key and _svc_base_key(svc_key) != want_svc:
+                return False, "plan_mismatch"
+            if svc_key != expected_key:
+                # 允许已存在的稳态基础键（无 @）或计划推导的精确实例键；
+                # 带其它组卡后缀的 @ 实例键不得混绑到当前组卡。
+                if not (svc_key == want_svc and "@" not in svc_key):
+                    return False, "plan_mismatch"
     with _IMG_GROUPS_LOCK:
         entry0 = _img_group_lookup_locked(lid, ctx.get("epoch"))
         if entry0 is None or entry0.get("orphan_only"):
@@ -35038,6 +36176,35 @@ def _img_group_bind_ctx_status(svc_key):
             logger.warning(f"{svc_key} 服务未存活或暂时不可达，拒绝绑定组租约")
             return False, "svc_probe_failed"
         actual = list(actual)
+    # 绑定前在锁外复核条目状态与旧绑定（不持有 _IMG_GROUPS_LOCK/释放锁做阻塞探测）
+    with _IMG_GROUPS_LOCK:
+        entry_pre = _img_group_lookup_locked(lid, ctx.get("epoch"))
+        if entry_pre is None or entry_pre.get("orphan_only"):
+            return False, "no_entry_after_probe"
+        pre_state = _img_group_state(entry_pre)
+        if pre_state != bind_state:
+            logger.warning(
+                f"{svc_key} 绑定探测期间条目状态发生变化，放弃绑定组租约")
+            return False, "state_changed"
+        pre_old_svc = str(entry_pre.get("svc") or "")
+        entry_pre_snap = copy.deepcopy(entry_pre)
+    pre_old_busy = False
+    pre_old_live = False
+    if pre_old_svc and pre_old_svc != svc_key:
+        try:
+            pre_old_busy = bool(_img_state_svc_busy(pre_old_svc))
+        except Exception:
+            pre_old_busy = True
+        if pre_old_busy:
+            logger.warning(
+                f"{svc_key} 绑定等待旧模型服务 {pre_old_svc} 在途归零，拒绝切换")
+            return False, "old_binding_busy"
+        if _img_old_binding_present(pre_old_svc, group_gpus,
+                                    entry=entry_pre_snap):
+            logger.warning(
+                f"{svc_key} 绑定被旧模型服务 {pre_old_svc} 存活阻塞，"
+                "拒绝并发同卡驻留")
+            return False, "old_binding_live"
     replaced = []
     # 与 adopt 探针窗口串行化：状态变更在 _IMG_GROUP_RELEASE_LOCK 下进行
     with _IMG_GROUP_RELEASE_LOCK:
@@ -35069,6 +36236,18 @@ def _img_group_bind_ctx_status(svc_key):
                 logger.warning(
                     f"{svc_key} 正在停止释放中，拒绝绑定组租约")
                 return False, "stopping_conflict"
+            # 锁内只使用锁外探测结果（state == pre_state == bind_state 已校验，
+            # 旧绑定服务与探测时一致）；禁止在全局锁内做 cond/服务探针。
+            old_svc_cur = str(entry.get("svc") or "")
+            if old_svc_cur and old_svc_cur != svc_key:
+                if old_svc_cur == pre_old_svc and pre_old_busy:
+                    logger.warning(
+                        f"{svc_key} 切换时旧服务 {old_svc_cur} 仍在途，拒绝绑定")
+                    return False, "old_binding_busy"
+                if old_svc_cur == pre_old_svc and pre_old_live:
+                    logger.warning(
+                        f"{svc_key} 切换时旧服务 {old_svc_cur} 仍存活，拒绝绑定")
+                    return False, "old_binding_live"
             new_key = _img_group_key(entry)
             for other in list(_IMG_GROUPS.values()):
                 if other is entry or not isinstance(other, dict):
@@ -35077,7 +36256,7 @@ def _img_group_bind_ctx_status(svc_key):
                 if not other_svc:
                     continue
                 if svc_key == "comfy" and other_svc == "comfy" \
-                        and other.get("model") == entry.get("model"):
+                        and _img_entry_bound_model(other) == ctx_model:
                     continue          # ComfyUI 同模型同进程：同一服务的既有绑定
                 if (svc_key == "comfy") != (str(other_svc) == "comfy"):
                     continue          # ComfyUI 与直连由停服流程互斥，不在此互相接管
@@ -35098,8 +36277,32 @@ def _img_group_bind_ctx_status(svc_key):
                 _img_group_stop_keepalive_locked(other)
                 _img_group_cancel_release_retry_locked(other)
                 replaced.append(copy.deepcopy(other))
+            # 记录实际绑定与历史 used 服务信息（供心跳/后续停止/释放核验）
+            used_svc = entry.get("used_services")
+            if not isinstance(used_svc, dict):
+                used_svc = {}
+                entry["used_services"] = used_svc
+            prev_svc = str(entry.get("svc") or "")
+            if prev_svc and prev_svc != svc_key:
+                used_svc[prev_svc] = {
+                    "model": _img_entry_bound_model(entry),
+                    "svc": prev_svc,
+                    "gpus": list(entry.get("svc_gpus") or []),
+                    "pool": _img_group_is_pool_slot(prev_svc),
+                }
+            used_svc[svc_key] = {
+                "model": ctx_model or entry.get("model"),
+                "svc": svc_key,
+                "gpus": list(actual),
+                "pool": bool(plan.get("pool")),
+            }
+            # 绑定请求模型 profile 与当前实际 plan（兼容旧模型 plan 信息留给 used）
+            if ctx_model:
+                _img_entry_merge_profile_locked(
+                    entry, ctx_model, _img_meta_profile(ctx, plan))
             entry["resident"] = True
             entry["never_bound"] = False
+            entry["started"] = True
             entry["release_pending"] = False
             entry["stopping"] = False
             entry["releasing"] = False
@@ -35107,6 +36310,20 @@ def _img_group_bind_ctx_status(svc_key):
             entry["release_reason"] = None
             entry["svc"] = svc_key
             entry["svc_gpus"] = list(actual)
+            entry["bound_model"] = ctx_model or None
+            entry["bound_plan"] = copy.deepcopy({
+                "svc": plan.get("svc"), "pool": bool(plan.get("pool")),
+                "gpus": list(group_gpus),
+                "slots": [str(s) for s in (plan.get("slots") or []) if s],
+                "instance": _img_group_plan_instance_key(plan, ctx),
+                "workers": int(ctx.get("workers") or 0),
+                "mem_budget_mb": int(ctx.get("mem_budget_mb") or 0),
+            })
+            entry["pool"] = bool(plan.get("pool"))
+            entry["plan_svc"] = plan.get("svc")
+            entry["plan_slots"] = [str(s) for s in
+                                   (plan.get("slots") or []) if s]
+            entry["plan_instance"] = _img_group_plan_instance_key(plan, ctx)
             _img_group_bump_locked(entry)
     for item in replaced:
         _img_group_start_release_retry(item)
@@ -35171,7 +36388,12 @@ def _img_group_start_release_retry(entry):
 
 
 def _img_current_group_shapes(cfg):
-    """按当前本地配置计算允许的 IMG/VID 组形状集合。"""
+    """按当前本地配置计算允许的 IMG/VID 域级组形状集合。
+
+    键为 (domain, group_id, tuple(gpus))；值按模型保存 profile 元数据。
+    只要至少一个启用 IMG/VID 模型仍支持该域组卡（多卡/整组约束由
+    placement.group_candidates 保证），该域级租约即允许保留。
+    """
     allowed = {}
     for dom in ("IMG", "VID"):
         dcfg = ((cfg.get("domains") or {}).get(dom)
@@ -35199,18 +36421,88 @@ def _img_current_group_shapes(cfg):
                 if not isinstance(gid, str) or not gid:
                     continue
                 try:
-                    gpus = sorted({int(x) for x in (g.get("gpus") or [])})
+                    gpus = sorted({int(x) for x in (g.get("gpus") or [])
+                                   if not isinstance(x, bool)})
                     workers = int(g.get("workers") or 0)
                     mem = int(g.get("mem") or 0)
+                    cards = int(g.get("cards") or 0)
                 except (TypeError, ValueError):
                     continue
-                allowed[(dom, model, gid)] = (gpus, workers, mem)
+                if not gpus or workers <= 0:
+                    continue
+                key = (dom, gid, tuple(gpus))
+                allowed.setdefault(key, {})[model] = {
+                    "workers": workers,
+                    "mem_budget_mb": mem,
+                    "gpus": list(gpus),
+                    "cards": cards,
+                }
     return allowed
 
 
+def _img_allowed_model_profile(old_profile, allowed_prof, model, entry_gpus):
+    """合并新配置 profile：保留曾用 plan（svc/slots/instance），更新形状字段。"""
+    prof = _img_norm_profile(old_profile) or {}
+    ap = allowed_prof if isinstance(allowed_prof, dict) else {}
+    try:
+        prof["workers"] = int(ap.get("workers") or prof.get("workers") or 0)
+    except (TypeError, ValueError):
+        prof["workers"] = int(prof.get("workers") or 0)
+    try:
+        prof["mem_budget_mb"] = int(
+            ap.get("mem_budget_mb") if ap.get("mem_budget_mb") is not None
+            else prof.get("mem_budget_mb") or 0)
+    except (TypeError, ValueError):
+        prof["mem_budget_mb"] = int(prof.get("mem_budget_mb") or 0)
+    gpus = ap.get("gpus") or entry_gpus
+    prof["gpus"] = _img_int_gpus(gpus)
+    if "cards" in ap:
+        prof["cards"] = ap.get("cards")
+    if not prof.get("svc"):
+        spec = MODELS.get(model) or {}
+        svc = spec.get("svc")
+        if svc:
+            be = str(_settings.get("backend", "direct") or "direct").lower()
+            use_comfy = (be in ("comfy", "comfyui", "com")
+                         or bool(spec.get("comfy_only")))                 and not spec.get("direct_only")
+            if use_comfy and not spec.get("direct_only"):
+                prof["svc"] = "comfy"
+                prof["pool"] = False
+                prof["slots"] = []
+                prof["plan_instance"] = "comfy"
+            else:
+                prof["svc"] = svc
+                pool = _IMG_POOL_SERVICES.get(svc)
+                if pool:
+                    prof["pool"] = True
+                    try:
+                        prof["slots"] = [s for s in pool
+                                         if _img_svc_real_gpus(s) == prof["gpus"]]
+                    except Exception:
+                        prof["slots"] = []
+                    slots_now = prof.get("slots") or []
+                    prof["plan_instance"] = (slots_now[0]
+                                             if len(slots_now) == 1 else None)
+                else:
+                    prof["pool"] = False
+                    prof["slots"] = []
+                    try:
+                        prof["plan_instance"] = _svc_instance_key(
+                            svc, prof["gpus"])
+                    except Exception:
+                        prof["plan_instance"] = svc
+    return prof
+
+
 def _img_groups_converge_config():
-    """配置变更收敛：不再符合当前配置的旧 IMG/VID 组停止新放置并在在途归零
-    后卸载核验→整组释放；仍符合当前配置的组不动。"""
+    """配置变更收敛（域级租约多模型）：
+
+    - allowed 按 (domain, gid, gpus)；只要仍有任一启用模型支持该域组即保留租约；
+    - 禁用/删除模型仅在无在途（model_users/users）且非当前绑定时从 entry.models
+      移除，并保留 used_profiles 供后续释放/卸载；
+    - 无任何启用模型支持该域组时才停止新放置→在途归零→停止/核验→整组释放；
+    - 已在 stopping/releasing 的条目不修改其 models/scope，保留释放流程。
+    """
     try:
         cfg = _cluster_local_server_cfg()
     except Exception:
@@ -35222,22 +36514,132 @@ def _img_groups_converge_config():
             if not isinstance(entry, dict) or entry.get("orphan_only"):
                 continue
             dom = str(entry.get("domain") or "IMG").upper()
-            model = entry.get("model")
             gid = entry.get("group_id")
             try:
-                gpus = sorted({int(g) for g in (entry.get("gpus") or [])})
-                workers = int(entry.get("workers") or 0)
-                mem = int(entry.get("mem_budget_mb") or 0)
+                gpus = sorted({int(g) for g in (entry.get("gpus") or [])
+                               if not isinstance(g, bool)})
             except (TypeError, ValueError):
-                gpus, workers, mem = [], -1, -1
-            if allowed.get((dom, model, gid)) == (gpus, workers, mem):
+                gpus = []
+            model_map = allowed.get((dom, gid, tuple(gpus))) or {}
+            restart_processing = bool(
+                entry.get("stopping") or entry.get("releasing"))
+            if restart_processing:
+                # 正在释放生命周期中：不改 models/scope/hold，仅确保引用归零后
+                # 释放重试已启动（若尚无）
+                if entry.get("releasing") and not entry.get("users"):
+                    ready.append(copy.deepcopy(entry))
+                continue
+            models = entry.get("models")
+            if not isinstance(models, dict) or "models" not in entry:
+                old_model = str(entry.get("model") or "").strip()
+                models = {}
+                if old_model:
+                    models[old_model] = _img_legacy_entry_profile(entry)
+                entry["models"] = models
+            used = entry.get("used_profiles")
+            if not isinstance(used, dict):
+                used = {}
+                entry["used_profiles"] = used
+            for m, p in models.items():
+                if not isinstance(m, str) or not m or not isinstance(p, dict):
+                    continue
+                used.setdefault(m, copy.deepcopy(_img_norm_profile(p) or p))
+            bound_model = _img_entry_bound_model(entry)
+            has_binding = bool(entry.get("svc"))
+            removed = []
+            for m in list(models):
+                if not isinstance(m, str) or not m:
+                    models.pop(m, None)
+                    continue
+                if m in model_map:
+                    old = models.get(m) if isinstance(models.get(m), dict) else {}
+                    incoming = _img_allowed_model_profile(
+                        old, model_map.get(m), m, gpus)
+                    models[m] = incoming
+                    used[m] = copy.deepcopy(incoming)
+                    continue
+                inflight = _img_model_inflight_locked(entry, m)
+                currently_bound = has_binding and (
+                    bound_model == m
+                    or (bound_model is None
+                        and str(entry.get("model") or "") == m))
+                if inflight or currently_bound:
+                    # 有在途或当前绑定：不得移除，继续保留其模型 profile 供在途
+                    # 请求/后续安全停止使用；used_profiles 已保留历史。
+                    continue
+                models.pop(m, None)
+                removed.append(m)
+            if removed:
+                mu = entry.get("model_users")
+                if isinstance(mu, dict):
+                    for m in removed:
+                        raw_v = mu.get(m)
+                        if isinstance(raw_v, bool):
+                            continue
+                        try:
+                            val = int(raw_v or 0)
+                        except (TypeError, ValueError):
+                            continue
+                        if val <= 0:
+                            mu.pop(m, None)
+                _img_group_bump_locked(entry)
+            compat = str(entry.get("model") or "")
+            if compat in models:
+                p0 = (models.get(compat)
+                      if isinstance(models.get(compat), dict) else {})
+                try:
+                    entry["workers"] = int(p0.get("workers") or 0)
+                except (TypeError, ValueError):
+                    entry["workers"] = 0
+                try:
+                    entry["mem_budget_mb"] = int(
+                        p0.get("mem_budget_mb") or 0)
+                except (TypeError, ValueError):
+                    entry["mem_budget_mb"] = 0
+            elif compat:
+                if models:
+                    m0 = next(iter(models))
+                    p0 = (models.get(m0)
+                          if isinstance(models.get(m0), dict) else {})
+                    entry["model"] = m0
+                    try:
+                        entry["workers"] = int(p0.get("workers") or 0)
+                    except (TypeError, ValueError):
+                        entry["workers"] = 0
+                    try:
+                        entry["mem_budget_mb"] = int(
+                            p0.get("mem_budget_mb") or 0)
+                    except (TypeError, ValueError):
+                        entry["mem_budget_mb"] = 0
+                else:
+                    entry["model"] = ""
+                    entry["workers"] = 0
+                    entry["mem_budget_mb"] = 0
+            elif models:
+                m0 = next(iter(models))
+                p0 = (models.get(m0)
+                      if isinstance(models.get(m0), dict) else {})
+                entry["model"] = m0
+                try:
+                    entry["workers"] = int(p0.get("workers") or 0)
+                except (TypeError, ValueError):
+                    entry["workers"] = 0
+                try:
+                    entry["mem_budget_mb"] = int(
+                        p0.get("mem_budget_mb") or 0)
+                except (TypeError, ValueError):
+                    entry["mem_budget_mb"] = 0
+            # 任一启用 IMG/VID 模型仍支持该域组卡 -> 保留租约（即使 entry.models
+            # 已因禁用模型清空，域级租约仍可被新模型复用；used_profiles 保留历史）
+            if model_map:
                 continue
             if not (entry.get("stopping") and entry.get("releasing")):
                 entry["accepting"] = False
                 entry["stopping"] = True
                 entry["releasing"] = True
                 entry["release_pending"] = True
-                entry["release_reason"] = entry.get("release_reason") or "config_changed"
+                entry["release_reason"] = (
+                    entry.get("release_reason") or "config_changed")
                 _img_group_bump_locked(entry)
                 _img_group_stop_keepalive_locked(entry)
             if not entry.get("users"):
@@ -35347,10 +36749,15 @@ def _img_state_svc_busy(svc_key):
 
 
 def _img_group_stop_busy_locked(cur, svc_key):
-    """该服务/槽位是否仍被其它活跃组或在途请求使用（在 _IMG_GROUPS_LOCK 下）。"""
+    """该服务/槽位是否仍被其它活跃组或在途请求使用（在 _IMG_GROUPS_LOCK 下）。
+
+    其它组用卡与当前租约 gpus 已知完全不相交时（同服务键配置迁移到其它卡）
+    不阻塞本租约释放；用卡未知/相交仍保守 busy fail-closed。
+    """
     lid = str(cur.get("id") or "")
     ep = int(cur.get("epoch") or 0)
     cur_key = _img_group_key(cur)
+    cur_gpus = _img_entry_gpus(cur)
     for other in _IMG_GROUPS.values():
         if other is cur or not isinstance(other, dict):
             continue
@@ -35358,7 +36765,13 @@ def _img_group_stop_busy_locked(cur, svc_key):
                 and int(other.get("epoch") or 0) == ep
                 and _img_group_key(other) == cur_key):
             continue
-        users = int(other.get("users") or 0)
+        other_gpus = _img_entry_gpus(other)
+        if cur_gpus and other_gpus and not (cur_gpus & other_gpus):
+            continue
+        try:
+            users = int(other.get("users") or 0)
+        except (TypeError, ValueError):
+            users = 1
         if other.get("svc") == svc_key:
             if users > 0:
                 return True
@@ -35380,74 +36793,102 @@ def _img_group_lookup_key_locked(lid, ep, key=None):
     return _img_group_lookup_locked(lid, ep)
 
 
-def _img_group_plan_stop_svc(entry):
-    """未绑定条目使用 adopt 时固化的 plan_instance（回退按 plan_svc+组卡解析）。"""
-    if not isinstance(entry, dict):
-        return None
-    bound = entry.get("svc")
-    if bound:
-        return str(bound)
-    plan_inst = entry.get("plan_instance")
-    if plan_inst:
-        return str(plan_inst)
-    plan_svc = entry.get("plan_svc")
-    if not plan_svc:
-        return None
-    plan_svc = str(plan_svc)
-    if plan_svc == "comfy":
-        return "comfy"
-    if entry.get("pool"):
-        slots = [str(s) for s in (entry.get("plan_slots") or []) if s]
-        return slots[0] if len(slots) == 1 else None
-    return _svc_instance_key(plan_svc, entry.get("gpus") or [])
-
-
-def _img_group_stop_precheck_locked(lid, ep, key=None):
-    cur = _img_group_lookup_key_locked(lid, ep, key)
+def _img_group_stop_eligible_locked(cur):
     if cur is None or cur.get("orphan_only"):
-        return _IMG_STOP_NOT_APPLICABLE, None
+        return False
     if not cur.get("releasing") or cur.get("users"):
-        return _IMG_STOP_NOT_APPLICABLE, None
+        return False
     reason = cur.get("release_reason")
     if reason not in _IMG_STOP_RELEASE_REASONS and not (
             reason == "pending" and not cur.get("svc")
+            and ((not cur.get("never_bound")) or cur.get("started"))):
+        return False
+    # 未绑定且从未由本组启动过任何实例（never_bound 且 started=False）：
+    # 不得停止共享 ComfyUI/base 资源；detach 后 started/已绑定过的 pending
+    # 条目仍允许停止曾用目标，避免残留服务永久跳过停止步骤。
+    if (not cur.get("svc") and not cur.get("started")
             and cur.get("never_bound")):
-        return _IMG_STOP_NOT_APPLICABLE, None
-    # 未绑定且未由本组启动过任何实例：不得停止共享 ComfyUI/base 资源
-    if not cur.get("svc") and not cur.get("started"):
-        return _IMG_STOP_NOT_APPLICABLE, None
-    svc = _img_group_plan_stop_svc(cur)
-    if not svc:
-        return _IMG_STOP_NOT_APPLICABLE, None
-    svc = str(svc)
-    if cur.get("stop_in_progress"):
-        return _IMG_STOP_BUSY, None
-    if svc in _IMG_STOPPING_SVCS:
-        return _IMG_STOP_BUSY, None
-    if _img_group_stop_busy_locked(cur, svc):
-        return _IMG_STOP_BUSY, None
+        return False
+    return True
+
+
+def _img_group_stop_precheck_snapshot(lid, ep, key=None):
+    with _IMG_GROUPS_LOCK:
+        cur = _img_group_lookup_key_locked(lid, ep, key)
+        if not _img_group_stop_eligible_locked(cur):
+            return _IMG_STOP_NOT_APPLICABLE, None, None
+        if cur.get("stop_in_progress"):
+            return _IMG_STOP_BUSY, None, None
+        return "ok", copy.deepcopy(cur), _img_group_state(cur)
+
+
+def _img_group_stop_precheck(lid, ep, key=None, only_svc=None, targets=None):
+    """停止预检：锁外构建目标/probe，锁内仅做纯状态与 busy 判定。"""
+    st, snap_entry, state0 = _img_group_stop_precheck_snapshot(lid, ep, key)
+    if st != "ok":
+        return st, None
     try:
-        gpus = sorted({int(g) for g in (cur.get("gpus") or [])})
+        gpus = sorted({int(g) for g in (snap_entry.get("gpus") or [])
+                       if not isinstance(g, bool)})
     except (TypeError, ValueError):
         return _IMG_STOP_BUSY, None
     if not gpus:
         return _IMG_STOP_BUSY, None
-    snap = {
-        "lid": str(cur.get("id") or ""),
-        "ep": int(cur.get("epoch") or 0),
-        "key": _img_group_key(cur),
-        "svc": svc,
-        "gpus": gpus,
-        "model": cur.get("model"),
-        "pool_slot": _img_group_is_pool_slot(svc),
-        "state": _img_group_state(cur),
-    }
-    return "ok", snap
-
-
-def _img_group_stop_precheck(lid, ep, key=None):
+    if targets is None:
+        targets = _img_entry_release_targets(snap_entry, include_runtime=True)
+    targets = copy.deepcopy(list(targets or []))
+    if not targets:
+        return _IMG_STOP_NOT_APPLICABLE, None
     with _IMG_GROUPS_LOCK:
-        return _img_group_stop_precheck_locked(lid, ep, key)
+        cur = _img_group_lookup_key_locked(lid, ep, key)
+        if not _img_group_stop_eligible_locked(cur):
+            return _IMG_STOP_NOT_APPLICABLE, None
+        if cur.get("stop_in_progress"):
+            return _IMG_STOP_BUSY, None
+        if _img_group_state(cur) != state0:
+            return _IMG_STOP_BUSY, None
+        for t in targets:
+            svc_t = str(t.get("svc") or "")
+            if not svc_t:
+                continue
+            if svc_t in _IMG_STOPPING_SVCS:
+                return _IMG_STOP_BUSY, None
+            if _img_group_stop_busy_locked(cur, svc_t):
+                return _IMG_STOP_BUSY, None
+        chosen = None
+        if only_svc is not None:
+            for t in targets:
+                if str(t.get("svc") or "") == str(only_svc):
+                    chosen = t
+                    break
+            if chosen is None:
+                return _IMG_STOP_NOT_APPLICABLE, None
+        else:
+            chosen = targets[0]
+        svc = str(chosen.get("svc") or "")
+        if not svc:
+            return _IMG_STOP_NOT_APPLICABLE, None
+        model = chosen.get("model") or cur.get("model")
+        if not model and _img_group_is_pool_slot(svc):
+            model = next((m for m, slots in _IMG_POOL_SERVICES.items()
+                          if svc in slots), None)
+        used_models = sorted(set(_img_entry_models(cur))
+                             | set(_img_entry_used_profiles(cur)))
+        snap = {
+            "lid": str(cur.get("id") or ""),
+            "ep": int(cur.get("epoch") or 0),
+            "key": _img_group_key(cur),
+            "svc": svc,
+            "gpus": gpus,
+            "model": model,
+            "pool_slot": bool(chosen.get("pool_slot",
+                                         _img_group_is_pool_slot(svc))),
+            "comfy_models": used_models,
+            "targets": targets,
+            "entry_bound": bool(cur.get("svc") or cur.get("resident")),
+            "state": _img_group_state(cur),
+        }
+    return "ok", snap
 
 
 def _img_group_resource_runtime(snap):
@@ -35482,8 +36923,15 @@ def _img_group_clear_stopped_state(snap):
         return
     svc = str(snap.get("svc") or "")
     if svc == "comfy":
+        models = set()
+        if snap.get("model"):
+            models.add(str(snap.get("model")))
+        cm = snap.get("comfy_models")
+        if isinstance(cm, (list, tuple, set)):
+            models.update(str(x) for x in cm if x)
         with _cond:
-            if _state.get("comfy_loaded") == snap.get("model"):
+            cl = _state.get("comfy_loaded")
+            if cl is not None and (cl == snap.get("model") or cl in models):
                 _state["comfy_loaded"] = None
         return
     model = snap.get("model")
@@ -35640,20 +37088,17 @@ def _img_group_gpu_residual(snap):
     return False
 
 
-def _img_group_release_stop_step(lid, ep, key=None):
-    """停止本组绑定资源（干完退租 idle / 配置变更 / revoked 共用）。
-
-    返回状态：not_applicable / busy / stop_ok / already_stopped / stop_failed。
-    只有停止/确认在本轮完成（stop_ok/already_stopped）时才允许随后跑卸载核验；
-    busy/failed 跳过本轮核验以免每 5s 重复 nvidia-smi/docker。统一在按服务锁
-    （ComfyUI 为 `_comfy_lock`）内完成探针/快速路径/停止，防止并发 start_service；
-    释放锁内复核条目状态并置 stop_in_progress，adopt/bind 遇停止中资源会拒绝。
-    """
-    st, snap = _img_group_stop_precheck(lid, ep, key)
-    if st != "ok":
-        return st
+def _img_group_stop_one_snap(snap, lid, ep, key):
+    """停止/确认单个目标服务（snap 来自 precheck）。"""
     svc = snap["svc"]
+    if svc == "comfy":
+        with _IMG_GROUPS_LOCK:
+            cur_c = _img_group_lookup_key_locked(lid, ep, key)
+            entry_c = copy.deepcopy(cur_c) if isinstance(cur_c, dict) else None
+        if not _img_comfy_target_applicable(entry_c):
+            return _IMG_STOP_NOT_APPLICABLE
     pool_slot = bool(snap.get("pool_slot"))
+    entry_bound = bool(snap.get("entry_bound"))
     if pool_slot and _img_pool_slot_active(svc):
         return _IMG_STOP_BUSY
     if svc == "comfy":
@@ -35661,13 +37106,14 @@ def _img_group_release_stop_step(lid, ep, key=None):
             return _IMG_STOP_BUSY
         held_lock = _comfy_lock
     else:
-        if _img_state_svc_busy(svc):
+        if entry_bound and _img_state_svc_busy(svc):
             return _IMG_STOP_BUSY
         lock = _img_svc_lock(svc)
         if not lock.acquire(blocking=False):
             return _IMG_STOP_BUSY
         held_lock = lock
-        if _img_state_svc_busy(svc) or (pool_slot and _img_pool_slot_active(svc)):
+        if ((entry_bound and _img_state_svc_busy(svc))
+                or (pool_slot and _img_pool_slot_active(svc))):
             held_lock.release()
             return _IMG_STOP_BUSY
     set_flag = False
@@ -35692,14 +37138,16 @@ def _img_group_release_stop_step(lid, ep, key=None):
         if not rt.get("present"):
             # 已确认停止快速路径：同样复核 busy/starting/池占用/用卡，避免清掉新启动服务
             with _IMG_GROUP_RELEASE_LOCK:
-                st2, snap2 = _img_group_stop_precheck(lid, ep, key)
+                st2, snap2 = _img_group_stop_precheck(
+                    lid, ep, key, only_svc=svc,
+                    targets=snap.get("targets"))
                 if st2 != "ok":
                     return st2
                 if (snap2.get("state") != snap.get("state")
                         or snap2["svc"] != svc):
                     return _IMG_STOP_BUSY
                 if svc != "comfy":
-                    if (_img_state_svc_busy(svc)
+                    if ((entry_bound and _img_state_svc_busy(svc))
                             or _img_service_starting(svc)
                             or _img_pool_slot_active(svc)
                             or not _img_group_stop_gpus_ok(snap2, rt)):
@@ -35709,12 +37157,14 @@ def _img_group_release_stop_step(lid, ep, key=None):
                 _img_group_finalize_stopped_resource(snap2)
             return _IMG_STOP_ALREADY
         with _IMG_GROUP_RELEASE_LOCK:
-            st2, snap2 = _img_group_stop_precheck(lid, ep, key)
+            st2, snap2 = _img_group_stop_precheck(
+                lid, ep, key, only_svc=svc,
+                targets=snap.get("targets"))
             if (st2 != "ok" or snap2["svc"] != svc
                     or snap2.get("state") != snap.get("state")):
                 return _IMG_STOP_BUSY
             if svc != "comfy":
-                if (_img_state_svc_busy(svc)
+                if ((entry_bound and _img_state_svc_busy(svc))
                         or _img_service_starting(svc)
                         or not _img_group_stop_gpus_ok(snap2, rt)):
                     return _IMG_STOP_BUSY
@@ -35755,7 +37205,7 @@ def _img_group_release_stop_step(lid, ep, key=None):
                 confirmed = False
         if confirmed:
             if svc != "comfy" and (
-                    _img_state_svc_busy(svc)
+                    (entry_bound and _img_state_svc_busy(svc))
                     or _img_service_starting(svc)
                     or (pool_slot and _img_pool_slot_active(svc))):
                 return _IMG_STOP_FAILED
@@ -35774,6 +37224,58 @@ def _img_group_release_stop_step(lid, ep, key=None):
             held_lock.release()
         except Exception:
             pass
+
+
+def _img_group_release_stop_step(lid, ep, key=None):
+    """停止本组所有相关资源（多模型共享租约覆盖全部曾用/当前服务/槽位/ComfyUI）。
+
+    逐目标调用单服务停止逻辑；任一目标 busy/failed 立即返回，保留账本下轮重试。
+    目标构建/运行态读取在锁外完成，锁内只做纯状态判定。
+    返回状态：not_applicable / busy / stop_ok / already_stopped / stop_failed。
+    """
+    processed = set()
+    any_stopped = False
+    saw_target = False
+    while True:
+        with _IMG_GROUPS_LOCK:
+            cur = _img_group_lookup_key_locked(lid, ep, key)
+            if not _img_group_stop_eligible_locked(cur):
+                return (_IMG_STOP_NOT_APPLICABLE if not saw_target
+                        else _IMG_STOP_BUSY)
+            snap_entry = copy.deepcopy(cur)
+        targets = _img_entry_release_targets(snap_entry, include_runtime=True)
+        pending_targets = [t for t in targets
+                           if str(t.get("svc") or "") not in processed]
+        pending = None
+        for t in pending_targets:
+            svc_t = str(t.get("svc") or "")
+            if svc_t:
+                pending = svc_t
+                break
+        if pending is None:
+            if not saw_target:
+                return _IMG_STOP_NOT_APPLICABLE
+            return _IMG_STOP_OK if any_stopped else _IMG_STOP_ALREADY
+        saw_target = True
+        st, snap = _img_group_stop_precheck(
+            lid, ep, key, only_svc=pending, targets=pending_targets)
+        if st == _IMG_STOP_BUSY or st == _IMG_STOP_FAILED:
+            return st
+        if st != "ok":
+            processed.add(pending)
+            continue
+        res = _img_group_stop_one_snap(snap, lid, ep, key)
+        if res in (_IMG_STOP_BUSY, _IMG_STOP_FAILED):
+            return res
+        processed.add(pending)
+        if res == _IMG_STOP_OK:
+            any_stopped = True
+        elif res == _IMG_STOP_ALREADY:
+            pass
+        elif res == _IMG_STOP_NOT_APPLICABLE:
+            continue
+        else:
+            return res
 
 
 def _img_group_config_release_stop(lid, ep, key=None):
@@ -36226,23 +37728,42 @@ def _img_pool_active_slots(svc_key):
 def _img_group_release_verified(entry):
     """整组释放前核验（fail-closed）：
 
-    - 已绑定条目只核验实际绑定槽（bound entry），never_bound 才按 plan 全槽；
-    - 从未绑定任何服务且其方案服务未在组卡上启动过：仍须确认组卡显存清空、
-      容器已停；
-    - ComfyUI 仍在组卡上运行、或组卡上仍有计算进程：未释放；
-    - 直连/实例池服务：绑定槽（或未绑定 plan 槽）仍在组卡上运行或用卡未知：
-      未释放；容器服务还须 docker inspect 确认已停止；
-    - superseded_by 接管捷径：仅当新旧组卡集合一致、新绑定服务真实存活、旧槽
-      容器归属新组（或已停）且组卡上计算进程全部可归属新服务时才成立；
+    - 域级租约覆盖 entry.models / used_profiles / used_services 曾使用模型与
+      当前绑定服务，租约 gpus 上的 IMG/VID 服务/实例/槽位/ComfyUI 均须确认停止；
+    - ComfyUI 目标仅在可见卡与租约 gpus 相交且无其它活跃 owner 时核验；
+      历史/迁移服务已知实际用卡与租约 gpus 不相交时跳过（不触碰无关卡）；
+      用卡未知仍 fail-closed；
+    - 已绑定条目核验全部实际绑定/曾用服务；never_bound 才按 plan 全槽核验；
+    - 容器服务逐目标核验 docker 已停；superseded 接管捷径只允许属于新组
+      new_entry.svc 的容器继续运行，其它曾用模型/兄弟槽容器 running 一律 False；
+    - superseded_by 接管捷径还要求新旧组卡集合一致、新绑定服务真实存活且
+      组卡计算进程全部可归属新服务；
     - nvidia-smi 不可用（无法核验）一律不确认，保留 entry 待重试/人工确认。
     """
-    gpus = set(int(g) for g in (entry.get("gpus") or []))
-    svc_key = entry.get("svc") or entry.get("plan_svc")
-    if not svc_key:
+    if not isinstance(entry, dict):
+        return False
+    try:
+        gpus = {int(g) for g in (entry.get("gpus") or [])
+                if not isinstance(g, bool)}
+    except (TypeError, ValueError):
+        return False
+    raw_explicit = _img_entry_release_targets_raw(entry, include_runtime=False)
+    if not raw_explicit:
         # 仅明确标注的孤儿 entry 从未触碰资源；方案/服务未知的组不得 fail-open
         return bool(entry.get("orphan_only"))
-    slots = _img_group_verify_slots(entry)
-    containers = _img_group_slot_containers(slots)
+    if not gpus:
+        return False
+    targets = _img_entry_release_targets(entry, include_runtime=True)
+    svcs = []
+    for t in targets:
+        svc_t = str(t.get("svc") or "")
+        if svc_t and svc_t not in svcs:
+            svcs.append(svc_t)
+    if not svcs:
+        # 所有显式目标均已按 Comfy 可见卡/迁移用卡过滤（跳过无关卡/他组），
+        # 只需按租约 gpus fail-closed 核验无本域残留进程/显存。
+        return _img_group_gpus_clear(gpus)
+    bound_svc = entry.get("svc") or entry.get("plan_svc") or svcs[0]
     sup = entry.get("superseded_by")
     if sup:
         with _IMG_GROUPS_LOCK:
@@ -36251,61 +37772,66 @@ def _img_group_release_verified(entry):
         if (new_entry is not None
                 and new_entry.get("resident")
                 and not new_entry.get("releasing")
-                and new_entry.get("svc") == svc_key):
+                and new_entry.get("svc") == bound_svc):
             try:
                 new_gpus = set(int(g) for g in (new_entry.get("gpus") or []))
             except (TypeError, ValueError):
                 new_gpus = set()
             if new_gpus == gpus:
                 container_ok = True
-                if containers:
-                    st = _img_containers_stopped(containers)
+                new_svc = str(new_entry.get("svc") or "")
+                # 逐目标/逐槽检查：仅 new_entry.svc 的容器可由新 resident 持有；
+                # 其它曾用模型/兄弟槽容器必须确认停止，否则不得走捷径。
+                for svc_t in svcs:
+                    cs = _img_group_slot_containers((svc_t,))
+                    if not cs:
+                        continue
+                    st = _img_containers_stopped(cs)
                     if st is True:
-                        container_ok = True
-                    elif st is False and new_entry.get("svc") == svc_key:
-                        # 同服务容器正由新组占用（同一容器名）
-                        container_ok = True
-                    else:
-                        container_ok = False
+                        continue
+                    if st is False and svc_t == new_svc:
+                        continue
+                    container_ok = False
+                    break
                 if (container_ok
                         and _img_group_bound_service_live(new_entry)
                         and _img_group_gpus_clear_owned(
-                            gpus, new_entry.get("svc") or svc_key)):
+                            gpus, new_svc or bound_svc)):
                     return True
     if entry.get("never_bound") and not entry.get("resident"):
         # 从未绑定过服务（不可变标志）：方案服务（含同模型池槽）若仍在组卡上
         # 运行或用卡未知，不放行；仍须 nvidia-smi 确认组卡无计算进程且容器已停
-        for slot in slots:
+        for slot in svcs:
             if not svc_alive(slot, timeout=2):
                 continue
             with _SERVICE_GPUS_LOCK:
                 cur = _SERVICE_GPUS.get(slot)
-            if cur is None or set(int(g) for g in cur) & gpus:
+            if not cur or set(int(g) for g in cur) & gpus:
                 return False
+        containers = _img_group_slot_containers(svcs)
         if containers and _img_containers_stopped(containers) is not True:
             return False
         return _img_group_gpus_clear(gpus)
-    if svc_key == "comfy":
-        if _comfy_running(2):
-            try:
-                vis = set(int(g) for g in _comfy_visible_gpus())
-            except Exception:
-                return False
-            if vis & gpus:
-                return False
-        return _img_group_gpus_clear(gpus)
-    for slot in slots:
+    for slot in svcs:
+        if slot == "comfy":
+            if _comfy_running(2):
+                try:
+                    vis = set(int(g) for g in _comfy_visible_gpus())
+                except Exception:
+                    return False
+                if vis & gpus:
+                    return False
+            continue
         if not svc_alive(slot, timeout=2):
             continue
         with _SERVICE_GPUS_LOCK:
             cur = _SERVICE_GPUS.get(slot)
-        if cur is None or set(int(g) for g in cur) & gpus:
+        if not cur or set(int(g) for g in cur) & gpus:
             return False                   # 仍在组卡上运行，或用卡未知
-    if containers and _img_containers_stopped(containers) is not True:
-        # 配置变更/跨卡重启后同一容器可能已由同服务的其它 resident 组接管：
-        # 仅当旧组卡已无任何计算进程且确有权重的新 resident 组绑定时放行。
-        other_owner = False
-        lid0, ep0 = str(entry.get("id") or ""), int(entry.get("epoch") or 0)
+    # 容器服务逐个核验：运行中容器仅当同服务的其它 resident 组确权接管时放行
+    lid0, ep0 = str(entry.get("id") or ""), int(entry.get("epoch") or 0)
+
+    def _other_resident_owner(svc):
         with _IMG_GROUPS_LOCK:
             for other in _IMG_GROUPS.values():
                 if not isinstance(other, dict):
@@ -36313,14 +37839,24 @@ def _img_group_release_verified(entry):
                 if (str(other.get("id") or "") == lid0
                         and int(other.get("epoch") or 0) == ep0):
                     continue
-                if (other.get("svc") == svc_key
+                if (other.get("svc") == svc
                         and other.get("resident")
                         and not other.get("releasing")
                         and not other.get("stopping")):
-                    other_owner = True
-                    break
-        if not (other_owner and _img_group_gpus_clear(gpus)):
-            return False
+                    return True
+        return False
+
+    for slot in svcs:
+        cs = _img_group_slot_containers((slot,))
+        if not cs:
+            continue
+        st = _img_containers_stopped(cs)
+        if st is True:
+            continue
+        if st is False and _other_resident_owner(slot):
+            if _img_group_gpus_clear(gpus):
+                continue
+        return False
     return _img_group_gpus_clear(gpus)
 
 
