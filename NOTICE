@@ -1,5 +1,16 @@
 ImageHub
 
+2026-12-19  v0.40.27 / Agent 0.7.5 修复 TLS 上游早响应误判（TTS 设计音色同步 503 超时）：
+- 故障与根因：TTS 设计音色经中心 `/api/cluster/tts/voices/sync` 同步到两节点时返回 503 `voice_sync_failed`（`节点 srv-d314847b 音色导入请求失败: timed out`，60s 超时）。直连节点 BFF `/api/internal/tts/voices/import` 0.01s 返回 200，但经 Agent `/agent/proxy/5569/...` 的约 2MB POST 挂起。根因：Agent 0.7.4 转发请求体前用 `select` 检查上游 socket；TLS 上游握手后的 NewSessionTicket/控制记录会让 `select` 误报可读，被当作“上游早响应”，请求体未发送即进入 `getresponse()` 等待，形成死锁（同时造成生产粘滞转发 active_forwards 不归零）。
+- 修复（`agent.py`，Agent 升 `0.7.5`，`APP_VERSION=0.40.27`，代码 HEAD `34987b1`）：
+  - 新增 `_proxy_early_response_ready`：对 TLS socket 可读做零超时 `recv(1)` 探测——`SSLWantReadError` 表示仅消费 TLS 控制记录，继续发送请求体；读到真实响应首字节则停止并交给回放包装。
+  - 新增 `_ProxyPrefixedSocket`：使用无缓冲 SocketIO 读取（`buffering=0`，允许单次短读）回放预读首字节给 `http.client` 解析器；按独立审查意见修复了双层 BufferedReader 在 keep-alive 早响应上等待凑满缓冲的阻塞问题；非 TLS 上游保持原行为，TLS 校验/3xx 拒绝不变。
+  - 新增测试：TLS 上游 2MB POST 正常转发（旧版超时）、TLS 429 早响应（close 与 keep-alive + Content-Length）保留。
+- 独立审查：首轮指出内层 BufferedReader 阻塞 keep-alive 早响应（Important），已修复并补测试；复核通过。
+- 测试：Agent 代理 `tests/test_agent_streaming_proxy.py` 14 passed（含新增 3 项）；完整 pytest `11 failed / 2113 passed / 637 subtests`（10 项既有基线 + `test_ocr_gateway_controller.py::test_bare_2xx_success_and_loaded_engine_fields` 全套运行偶发失败、单独运行 passed；前次 0.40.26 全套 10 failed / 2111 passed）。
+- 部署：维护窗口 `/tmp/aster-win-0427.4eXALJ`，`engage --no-ocr-block`；因旧 Agent bug 留下粘滞转发（active_forwards=1、active_leases=0、waiting=0），重启 70 Agent 清理后连续 3 次空闲 → 50 部署 app.py 与离线签名 `agent-release.json`/`agent-services.json`（Agent 0.7.5 sha256 `3688d6d8...`，services version 0.40.27、ts 1797692334、sha256 `c7607844...`）→ 71/70 部署 app.py 与 `/opt/Aster/agent/agent.py`，重启 `imagehub`、`imagehub-agent`（备份 `.bak-20261219-0.40.26-before-34987b1`、Agent `.bak-20261219-0.7.4-before-0.7.5`、清单 `.bak-20261219-0.7.4-before-0.7.5`）→ 三机 `/api/version=0.40.27`、app.py sha256 `4fc0de75...` 一致、节点 Agent 0.7.5、节点签名清单自动刷新到 0.40.27 → 部署后连续 3 次空闲 → release 恢复 `drain=false`。
+- 验收：生产从 70 节点触发中心 `/api/cluster/tts/voices/sync`（现有音色 upsert）0.18s 返回 200 `{"ok":true,...,"canonical":"srv-70","servers":["srv-d314847b","srv-70"]}`；TTS 设计音色可重试。回滚：恢复 50 `/opt/Aster/app.py`、`agent-release.json`、`agent-services.json` 与 71/70 `app.py`、`/opt/Aster/agent/agent.py` 对应备份并重启服务（Agent 版本回退需同步回退中心 release/services 清单）。
+
 2026-12-19  v0.40.26 顶部队列显示 MinerU/PA 运行与等待（仅 Aster 侧）：
 - 改动范围：`app.py`（`APP_VERSION=0.40.26`，代码 HEAD `4311bf2`；初始 `4d4d25c`）、`index.html`、`tests/test_cluster_heartbeat.py`、`tests/test_cluster_pool_ui.py`、`tests/test_forward_spool.py`；不修改外部 MinerU/PA 控制器或 Agent。
 - 规则：中心 `/api/status` 新增 `ocr_queue`/`paddleocr_queue`（本地路由与中心转发中间件两条路径均合并），仅读 `_cluster_status` 内存心跳、不访问节点；仅统计新鲜心跳（与模型候选一致 `placement.HEARTBEAT_TTL_S=15s`、未来容差 5s）且至少含一条可解析模型级心跳（空 `models=[]` 旧 BFF 不伪造 0）；按 `(server_id, domain)` 域级 `active_jobs/queue_depth` 汇总，不重复累加 PA `vl`/`v6` 或同模型多组；`oldest_wait_s` 仅在 `waiting>0` 时参与聚合，等待节点 oldest 未知时返回 None，无等待返回 0.0；无有效新鲜心跳返回 None。节点 `/api/status` 未改。
