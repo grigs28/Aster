@@ -2,6 +2,8 @@
 
 日期：2026-12-17
 状态：**用户已确认，实施中；生产 0.39.93 已部署 50/71/70（2026-12-18 00:30–01:15，代码 HEAD `1cc9069`；含 0.39.83–0.39.93 已上线内容：多服务器模型级放置、ASR 按卡分组、0.39.88 释放核验、0.39.89/0.39.90 IMG/VID 多实例并行与干完退租、0.39.91–0.39.93 容器/直连健康身份修复、70/71 `backend=direct` 切换与主要真实节点验收通过；逐版部署记录见 §15–§24，此前 0.39.87 三侧终审 Approved 无 Critical/Important）；OCR/PADDLEOCR 外部未接入（新命名空间按设计返回 503，不宣称 OCR/PA 多机上线）**。0.39.82 独立不可变租约组规则继续保留。
+> **0.40.17 现行口径（2026-12-19）**：中心只把卡租给域；租约身份 `(server_id, domain, group_id)`，`group_id = make_group_id(domain, sorted(gpus))` 不含模型；租约形状改为域级 canonical 卡形状（`gpus`/`cards=workers=capacity=len(gpus)`/`workers_map={g:1}`/`mem_budget_mb=0`），请求 placement 仍保留请求 `model` 与模型级 profile。详见 §25 与 [域级租约规则](../../域级租约规则-2026-12-19.md)。**当前运行版本仍为 0.40.16；Task 1–3 已完成，待 Task 4 完整测试/审查/升版 0.40.17/维护窗口部署（部署事实以 NOTICE 为准）。** 本文 §1–§12 中“`group_id` 按域、模型、成员卡生成”“租约绑定模型级 workers/mem/形状”等表述属于 0.39.83–0.40.16 历史口径，已被 §25 取代（不再作为现行条款）；§13–§24 为历史实施/部署记录，保留不变。
+
 权威来源：用户最新决定 + `docs/GPU卡池多机调度方案-2026-12-14.md`；旧静态路由条款（`domain_targets`、固定节点、受管域 `DOMAIN_URL` 回退、中心无模型知识、OCR/PA 直连排除）被本设计取代。
 配套外部契约：[OCR/PADDLEOCR 中心多机接入改造要求](../../OCR-PADDLEOCR中心多机接入改造要求-2026-12-17.md)；机器路由契约：[ocr-paddleocr-routes.json](../../contracts/ocr-paddleocr-routes.json)
 
@@ -9,7 +11,7 @@
 
 实现真正的多服务器调度，而非静态转发：
 
-1. 请求按 `(domain,model)` 找齐所有服务器候选，再按有效不可变租约组、容量、队列和数据位置选择 `(server_id,domain,model)`。
+1. 请求按 `(domain,model)` 找齐所有服务器候选，再按有效不可变域级租约组、容量、队列和数据位置选择 `(server_id,domain,model)`。**0.40.17 起**租约身份为 `(server_id,domain,group_id)` 且 `group_id` 不含模型；placement 仍记录请求模型与模型级 profile（见 §25）。
 2. 同一域在两台或多台服务器有有效配置时，必须自动参与分流；禁止写死 70/71 或固定比例。
 3. 删除 `domain_targets` 现行机制。被管理域不得通过全局 `DOMAIN_URL` 静默退回固定单机。
 4. 无可用候选时请求在中心有界等待；获得整组资源后中心预分配租约再转发，节点 adopt，禁止二次 acquire。
@@ -60,40 +62,42 @@
 
 ### 4.2 不可变组生成
 
-通用字段：`gpus`、`workers_map`、`workers`、`cards`、`concurrency`。中心只解析通用资源形状，不写模型专用分支。
+通用字段：`gpus`、`workers_map`、`workers`、`cards`、`concurrency`。中心只解析通用资源形状，不写模型专用分支。**0.40.17 起**这些模型级字段保留在请求 placement 的模型 profile 中；租约本身使用域级 canonical 卡形状（`gpus`/`cards=workers=capacity=len(gpus)`/`workers_map={g:1}`/`mem_budget_mb=0`），不再绑定模型级 workers/mem，详见 §25。
 
 - `cards=1`：每张正 worker GPU 可形成独立单卡组。
 - `cards=N>1`：从该模型在该服务器可用配置卡中选择同一台机器的 N 张卡形成一个组；缺 N 张就不能授予半组。
 - 不固定静态分组顺序。组由成员卡集合标识，使任意满足 N 的同机空闲组合都可被使用。
-- `group_id` 由中心按域、模型和成员卡稳定生成，格式沿用 1～64 位规则；同组同形状幂等，形状变化原子 400。
-- 组的资源记录至少含 gpus、workers 总量、mem、cards、并发配额；续期/释放/TTL 都按整组。
+- **0.40.17 现行**：`group_id` 由中心按域和成员卡集稳定生成：`make_group_id(domain, sorted(gpus))`，**不含模型**；同域同卡集不同模型共享同一 `group_id`。格式沿用 1～64 位规则；同组同形状（域级 canonical 形状）幂等，形状变化原子 400。历史（0.39.83–0.40.16）：`group_id` 曾按域、模型、成员卡生成且租约形状绑定模型。
+- **0.40.17 现行**：租约资源记录保存域级 canonical 形状（`gpus`/`cards`/`workers`/`capacity`/`workers_map`/`mem_budget_mb=0`）与 `(server_id,domain,group_id)`，续期/释放/TTL 都按整组；模型级 workers/mem/cards/并发配额保存在请求 placement 的模型 profile 中，供节点按请求模型推导。历史口径中“租约资源记录含模型级 workers 总量/mem/并发配额”不再属于租约形状。
 - 配置中的卡数、worker=0、reserved 与实际 Agent GPU 清单严格分离。
 
 ### 4.3 有效容量
 
 - 单卡组有效容量是该卡 worker 配额；多卡组按该组可用实例/worker 配额，不把双卡简单算成两倍。
 - 同域同模型可在同一服务器存在多个独立组；通用规则为组不得因请求结束而自动 release。**例外（I7 裁定）**：ASR 单卡非驻留组按 [ASR 多卡按组运行与租约容量规则](../../ASR多卡按组运行与租约容量规则-2026-12-17.md) 执行“组内 `users==0` 即停止放置 → 停止本组卡 worker → 卸载/显存核验 → 整组释放（用户明确‘干完退租’）”；TTS 非驻留组同模式。该规则文档为 ASR 验收依据，本条通用句对 ASR 单卡非驻留组不适用。
-- 同组已持卡但容量已满时，可继续寻找其它组；A 热组不能压过 B 的空闲容量。
+- **历史（0.40.11 及之前）**：同组已持卡但容量已满时，可继续寻找其它组；A 热组不能压过 B 的空闲容量。**0.40.12 起**中心不再用 `remaining_capacity<=0` 过滤/截留请求，`remaining_capacity` 仅作观测与能力检查；请求按固定组顺序与当前模型 `effective_workers` 循环下发，并发由节点自身队列执行（见 §5 现行口径）。
 
 ## 5. 候选过滤与动态打分
+
+> **现行口径（0.40.12 起，0.40.17 补充游标）**：中心只保留基础健康/资格过滤（服务器/域/模型 enabled、非 drain、Agent/token、模型心跳新鲜与能力、形状/GPU、输入资产位置、跨域卡占用）；**不再用 `remaining_capacity<=0` 过滤/截留请求，`remaining_capacity` 仅作观测、能力检查与按当前模型 `effective_workers` 的循环步长**。候选按稳定固定顺序（`server_id → gpus → group_id`）排序，每组连续分配当前模型 `effective_workers` 个后切下一组循环，节点自身队列负责排队与并发；无可用租约/候选时保持等待。**0.40.17 起** active 域租约按 `(server, domain, gpus/group_id)` 匹配并跨模型复用；cycle 游标按 `(domain, scope)` 共享位置，按模型 `used_map` 计数与当前模型 `effective_workers` 步长。下文旧容量过滤/动态排序/P2C 条款仅为 0.40.11 及之前历史记录。
 
 候选依次满足：
 
 1. 服务器、域、模型启用，未 drain；
 2. 请求模型在目标节点有效配置且节点声明可用；
 3. Agent 在线、令牌可用、目标端口契约已就绪；
-4. 已有同形状租约组仍有容量，或当前能满足整组空闲卡；
+4. 已有可复用的 active 域租约/同形状租约组，或当前能满足整组空闲卡（0.40.12 起不再用 `remaining_capacity<=0` 过滤/截留，`remaining_capacity` 仅作观测与能力检查；**0.40.17 起** active 域租约按 `(server, domain, gpus/group_id)` 匹配并可跨模型复用；无 active 域租约且无空闲卡时按原语义等待，见 §25）；
 5. 输入资产位置允许，例如已有 `voice_id` 只能去持有该音色的节点；
 6. 请求所需结果/任务读取必须定位原节点，不参与普通负载打分。
 
-排序因子：
+**历史排序因子（0.40.11 及之前；0.40.12 起已被固定组顺序循环投放取代，不再作为现行准入/排序规则）**：
 
 1. 预计等待压力 `(active+queue)/有效 worker 配额`，低者优先；
 2. 可满足形状的剩余有效容量，高者优先；
 3. 最老等待与公平保护；
 4. 热租约只在容量/等待相近时作平局加分。
 
-候选不超过 3 个时全量比较，更多时使用 Power of Two Choices。禁止按服务器 ID、IP 或固定 50:50/2:1 配额分支；2:1 只能是受控等同容量测试的自然结果。
+**历史（0.40.11 及之前）**：候选不超过 3 个时全量比较，更多时使用 Power of Two Choices。禁止按服务器 ID、IP 或固定 50:50/2:1 配额分支；2:1 只能是受控等同容量测试的自然结果。
 
 心跳缺失、过期或字段非法时不得伪造 0。用于控制的字段须明确升级为控制输入；缺失的容量/队列信息不得让节点获得不公平优先，具体采用保守不可选或显式降权并在文档/测试中固定。
 
@@ -113,9 +117,9 @@
 CENTER_PLACEMENT_WAITING → CENTER_DISPATCHING → DOMAIN_OWNED
 ```
 
-- 中心唯一选择 `(server_id,domain,model,group_id)` 和初始卡组，create/reuse 不可变组。
+- **0.40.17 起**中心选择请求 `(server_id,domain,model)` 与域级租约 `(server_id,domain,group_id)` 的初始卡组，create/reuse 域级 canonical 不可变组；租约不绑定模型，placement 保留请求 `model` 与模型级 profile（历史 0.39.83–0.40.16：选择 `(server_id,domain,model,group_id)` 且租约形状绑定模型）。
 - 转发携带随机、不可猜测的 `placement_id`；客户端伪造同名头一律剥离。
-- 节点通过自身令牌向中心 adopt 兑换租约，完成入域队列/活动登记后才确认接单。
+- 节点通过自身令牌向中心 adopt 兑换租约，完成入域队列/活动登记后才确认接单；**0.40.17 起**不同模型的 placement 可 adopt 同一 active 域租约（同一 `lease_id/epoch`），节点按请求模型在该域内切换（见 §25）。
 - 只有尚未向节点发送时可直接换候选；节点明确未接单且未执行的拒绝，可选择立即换候选或重新中心等待，旧尝试必须结束。
 - 同一 `(owner, request_id, attempt_id)` 一旦使用即永久不可复用（包括未接单/撤销/拒绝等 ABORTED 终态）；任何重试都必须创建新 placement 并使用新的 `attempt_id`，同 `request_id` 仅在旧尝试均已结束为可重试终态时允许新 `attempt_id`。
 - 已发送后的超时、断连、结果不明不得重放；DOMAIN_OWNED 后不得重新放置。
@@ -230,14 +234,15 @@ Aster 实现命名空间路由、候选、placement/adopt、对象索引和权�
 ```
 
 - 原域级字段保持兼容；候选打分只使用新鲜、字段完整的模型/组数据。
+- **0.40.17 起**：心跳仍按模型输出，但同一 GPU 组的不同模型共享同一域级 `group_id`（`make_group_id(domain, sorted(gpus))`）；中心候选仍按请求模型能力/资格过滤，active 域租约的匹配/复用按 `(server, domain, gpus/group_id)` 跨模型进行（见 §25）。
 - 心跳目标节拍 5 秒，超过 15 秒或未来超过 5 秒视为失效；非法/缺失控制字段时对应模型/组不可选，不伪造 0。
 - 冷节点也必须上报 available=true、active/queue=0 和能力标志，才能获得首次放置；未接入模型心跳的域不得开启多机。
 - OCR/PA 可由外部控制器经节点令牌产生该字段；Aster IMG/VID/TTS/ASR 由节点 BFF 产生。
 
 ### 12.5 adopt 与拒绝信号
 
-- adopt 输入不包含 epoch；中心按 placement 找到当前租约并校验完整形状，响应返回当前 lease_id/epoch。过期/已撤销 placement 返回 410；renew/release 才使用 epoch 409。
-- 中心在转发请求时除 `X-Aster-Placement-Id / Request-Id / Attempt-Id` 外，必须从已选 placement 记录注入完整受信形状头：`X-Aster-Model`、`X-Aster-Group-Id`、`X-Aster-Gpus`（JSON 数组或逗号分隔非负整数）、`X-Aster-Workers`（正整数）、`X-Aster-Mem-Budget-Mb`（非负整数，缺省 0）。节点凭 placement_id 向中心 adopt，并使用这些受信头填写 adopt 请求体完整形状；中心/节点的所有客户端入站同名 `X-Aster-*` 头一律剥离，只允许中心从 placement 记录生成，禁止客户端伪造。Task10 每条中心转发路径都必须注入这 5 个形状头并有逐条测试，否则节点无法在 adopt 前确定选中组形状。
+- adopt 输入不包含 epoch；中心按 placement 找到当前租约并校验形状，响应返回当前 lease_id/epoch。过期/已撤销 placement 返回 410；renew/release 才使用 epoch 409。**0.40.17 起**：adopt 请求携带 placement 身份、请求 `model` 及 placement 模型 profile 的 `gpus/workers/mem_budget_mb`（不携带 `lease_shape`、不含 epoch）；中心依据 placement 记录的 `lease_shape` 校验域级 canonical 租约形状（`gpus/domain/group_id/cards=workers=capacity=len(gpus)`/`workers_map={g:1}`/`mem_budget_mb=0`）并返回 placement 模型形状及 `lease_shape`，不再要求租约 `workers/mem` 等于请求模型 profile；保留 `placement.model` 校验。
+- 中心在转发请求时除 `X-Aster-Placement-Id / Request-Id / Attempt-Id` 外，必须从已选 placement 记录注入完整受信形状头：`X-Aster-Model`、`X-Aster-Group-Id`、`X-Aster-Gpus`（JSON 数组或逗号分隔非负整数）、`X-Aster-Workers`（正整数）、`X-Aster-Mem-Budget-Mb`（非负整数，缺省 0）。节点凭 placement_id 向中心 adopt，并使用这些受信头填写 adopt 请求体的 `gpus/workers/mem_budget_mb`（placement 模型 profile，不携带 `lease_shape`）；中心/节点的所有客户端入站同名 `X-Aster-*` 头一律剥离，只允许中心从 placement 记录生成，禁止客户端伪造。Task10 每条中心转发路径都必须注入这 5 个形状头并有逐条测试，否则节点无法在 adopt 前确定选中组形状。**0.40.17 起**：`X-Aster-Model`、`X-Aster-Workers`、`X-Aster-Mem-Budget-Mb` 等取本次请求模型 profile（节点上下文/对象授权/加载用），`X-Aster-Group-Id`/`X-Aster-Gpus` 为域级租约身份与卡集；adopt 请求携带 placement 身份、请求 `model` 及 placement 模型 profile 的 `gpus/workers/mem_budget_mb`（不携带 `lease_shape`）；中心依据 placement 记录的 `lease_shape` 校验域级 canonical 租约形状并返回 placement 模型形状及 `lease_shape`。
 - placement 只在转发/adopt/首次对象注册期间有效，响应结束或 10 分钟宽限后过期。后续 report/read/delete 使用全局对象 ID，不长期保存放置凭据。
 - 节点明确未接单且未执行时，响应必须为 429/400/503 之一，并包含 JSON `{"error":"not_admitted","executed":false,"placement_id":"..."}`。缺字段、响应不符或已开始执行都视为结果不明，禁止换机。adopt 已成功（或中心响应结果不明）后的失败不得再返回 `not_admitted`，节点须保留可释放本地组记录并返回普通错误，避免中心误判未接单重试或遗留租约。
 - owner 归属最初请求 placement 的用户；同组其它请求不改变既有对象 owner。
@@ -387,3 +392,34 @@ Aster 实现命名空间路由、候选、placement/adopt、对象索引和权�
   - 71 同卡跨域互斥：drain `srv-70` 后在 71 GPU0 并发发起 IMG `zimage` 与 ASR `qwen3-asr-1.7b`；中心先授 IMG 组 grp-6ceb6d，IMG 200（23.3s）并释放后，再授 ASR 组 grp-74ef8b，ASR 200（38.7s），最终 `leases=[]`；测试图片与 `asr_results` 行已清理（`asr_results` 恢复 8、`jobs`=15、`tts_audio`=116，无残留）。
   - 70 base 服务重启接管：unit 测试覆盖；真实 `systemctl restart imagehub` 会停止 cgroup 内子服务，重启后无运行中服务可接管，未形成真实接管场景；动态/base 实例重启接管由单元测试覆盖（如实记录）。
 - 测试与剩余项：`1cc9069` 聚焦 276 passed / 16 subtests；完整 pytest `10 failed / 1873 passed / 598 subtests`（失败恰为既有基线 library_perf 2、tts_bff 2、tts_history 6；相对 0.39.90 `a8a1ee8` 的 1870 passed 新增 3 个通过用例）。跨域互斥（71 同卡 IMG↔ASR）与 71 ASR 5 模型全部真实转写已通过；待验/剩余：TTS 其余 11 模型多组/容量复用、跨 70/71 同模型并行、其它域跨域组合、base 真实重启接管（未形成，动态/base 单测覆盖）；动态 store 性能/损坏 pidfile 人工清理等非阻塞 Minor 保留；OCR/PADDLEOCR 外部契约未接入仍 503。最终生产版本 0.39.93（三机）；本记录文档 HEAD 后补。
+
+## 25. 域级租约（0.40.17 现行口径，2026-12-19）
+
+> 本节取代 §1–§12 中一切“租约/租约形状绑定模型”“`group_id` 按域、模型、成员卡生成”的现行表述；§13–§24 为历史版本记录，保留原文。目标与已裁定口径见 `docs/superpowers/plans/2026-12-19-domain-level-lease.md`，简明规则见 `docs/域级租约规则-2026-12-19.md`。**当前运行版本仍为 0.40.16；Task 1–3 已完成，待 Task 4 完整测试/审查/升版 0.40.17/维护窗口部署；生产部署事实以 NOTICE 部署记录为准。**
+
+### 25.1 中心只把卡租给域
+
+- **租约身份**：`(server_id, domain, group_id)`；`group_id = make_group_id(domain, sorted(gpus))`，**不含模型**。同一服务器、同一域、同一成员卡集上的不同模型共享同一域级 `group_id`。
+- **域级 canonical 租约形状**：`gpus`（升序去重非负整数）、`cards=len(gpus)`、`workers=len(gpus)`、`capacity=len(gpus)`、`workers_map={str(g): 1}`、`mem_budget_mb=0`。租约形状不再绑定模型级 `workers/mem/cards/capacity/workers_map`；多卡（`cards>1`）保持同机整组，不拆分给单卡模型。
+- **请求 placement 保留模型**：每个 placement 仍带请求 `model` 与模型级 profile（`workers/cards/capacity/workers_map/mem_budget_mb` 等）。用于中心按请求模型做资格/能力/数据亲和过滤、节点上下文、对象授权和转发头（`X-Aster-Model`/`X-Aster-Workers`/`X-Aster-Mem-Budget-Mb` 等）。
+- **跨模型 adopt**：不同模型的 placement 可 adopt 同一个 active 域租约（相同 `lease_id/epoch`）。adopt 请求携带 placement 身份、请求 `model` 及 placement 模型 profile 的 `gpus/workers/mem_budget_mb`（不携带 `lease_shape`）；中心依据 placement 记录的 `lease_shape` 校验域级 canonical 租约形状（`gpus/domain/group_id` 等），返回 placement 模型形状及 `lease_shape`，不再要求租约 `workers/mem` 等于模型 profile，但保留 `placement.model` 校验。
+- **心跳与候选**：心跳仍按模型上报 `models[]`，但同一 GPU 组不同模型共享域级 `group_id`；中心候选仍按请求模型能力/资格/数据亲和过滤，active 域租约按 `(server, domain, gpus/group_id)` 匹配并跨模型复用；无 active 域租约且无空闲卡时按原语义等待（不抢占、不伪造空闲）。
+- **循环投放**：cycle 游标按 `(domain, scope)` 共享位置，不再按模型独立；按模型 `used_map` 计数，切组步长使用当前请求模型的 `effective_workers`。
+- **容量口径**：0.40.12 起中心不再用 `remaining_capacity<=0` 过滤/截留请求；`remaining_capacity` 仅作观测、能力检查与按 `effective_workers` 的循环步长。请求模型 profile 的 `effective_workers`/`capacity` 仍用于节点域内并发与循环步长；域级 canonical `capacity=len(gpus)` 仅用于租约形状/占用记账校验。
+- **placement 记录**：分离保存 `lease_shape`（域级 canonical）与模型 profile；中心（`placement_runtime` commit/validate/release claim/orphan）依据 placement/租约记录的 `lease_shape` 校验域级 canonical 租约形状的 `gpus/domain/group_id`；adopt 请求携带 placement 身份、请求 `model` 及 placement 模型 profile 的 `gpus/workers/mem_budget_mb`，响应返回 placement 模型形状及 `lease_shape`。
+
+### 25.2 节点行为（TTS/ASR/IMG/VID）
+
+- TTS/ASR/IMG/VID 节点 BFF 与网关支持同租约多模型切换：按请求模型 profile 构造转发/网关 headers、加载/卸载模型，通过既有 `queue_sched`/hot/加载卸载逻辑在一次域租约内切换。
+- 同租约或 GPU 重叠的模型互斥，切换不打断在途请求（在途归零后再卸载/加载）。
+- adopt 形状校验：canonical 租约形状由中心校验（`placement_runtime` 的 commit/validate/claim 依据 placement 记录的 `lease_shape`）；节点只用本地 `group_candidates` 校验域级 `group_id`/`gpus` 与本次 placement 的请求模型 profile，并核对 adopt 响应中的模型形状（节点不读取 `lease_shape`）；不匹配返回未执行 `not_admitted(400)`，不二次 acquire。
+- 释放覆盖该租约曾使用/全部相关模型，并核验 GPU/进程/端口；未知或异常 fail-closed，不向中心 release；单请求失败不释放仍有引用的共享组。
+- 配置收敛按域级 `(gid, gpus)`：只要任一启用模型仍支持该卡集则保留租约，仅移除禁用/删除模型配置（保留 `used_profiles`）；无任何启用模型支持该卡集时才整组释放（停止放置→在途归零→卸载核验→整组释放退出）；禁用模型/移除 GPU/改形状只停止不适配形状的新放置。
+- 各域既有“干完退租”/缓存租约策略保持不变。
+- 安全：仅 center-adopted 且在本节点注册/启用的模型可执行；客户端入站 `X-Aster-*` 头剥离，受信头只由中心从 placement 注入；TTS 内部回调模型授权收紧；错误分类 fail-closed（仅明确未执行才 `not_admitted`，已 adopt 后失败按普通错误，不换机重放）。
+
+### 25.3 兼容、升级与回滚
+
+- 旧模型级 `group_id`/shape 的 active/unknown 租约**不自动改写、不被新候选复用，安全 fail-closed**（仍占卡，可 release）。
+- 升级前需在维护窗口释放旧活跃租约；50/71/70 三机同窗口完成升级，**禁止混版运行**。回滚同样按同窗口执行，不在新旧版本间同时承接同一域请求。
+- `group_id` 格式沿用 1～64 位字母/数字/点/下划线/短横线、首字符字母或数字；旧外部调用方未传 `group_id` 的 `default` 兼容仅保留给旧接口，不用于中心域级放置。

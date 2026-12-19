@@ -1,6 +1,6 @@
 # ImageHub 调用说明
 
-> **Web/API 入口（2026-12-11 起）**：**https://192.168.0.50:8443**（50 nginx → 中心 127.0.0.1:5569 → 当前统一转发到 70 节点域 API；按 (server, domain) 路由尚未实现；SSO 回调指向 50）。外部调用统一用这个地址。
+> **Web/API 入口（2026-12-11 起；多机放置 0.39.87 起）**：**https://192.168.0.50:8443**（50 nginx → 中心 127.0.0.1:5569 → 按有效模型配置/心跳/数据亲和中心放置转发到候选节点域 API；SSO 回调指向 50）。外部调用统一用这个地址。**0.40.17 现行口径（域级租约）**：中心只把卡租给域，租约身份 `(server_id, domain, group_id)`，`group_id = make_group_id(domain, sorted(gpus))` 不含模型；租约形状为域级 canonical 卡形状，请求 placement 仍保留本次请求 `model` 与模型级 profile；不同模型 placement 可 adopt 同一 active 域租约，节点按请求模型在域内加载/切换；详见 [域级租约规则](域级租约规则-2026-12-19.md) 与第 6 节。
 > 50 使用 TProxy Root CA 签发的证书（SAN=IP:192.168.0.50），装过 TProxy 根 CA 的机器不会报证书错误；
 > 节点本机/SSH 隧道排障可直连 70:5569；外部客户端不要直连。
 > 节点内部地址（仅运维/排障直连）：`https://192.168.0.70:5569`，外部调用不要用。
@@ -231,7 +231,7 @@ curl https://192.168.0.50:8443/api/status
 | `queue` / `tts_queue` | 图像队列与 TTS 网关队列的完整快照 |
 | `tts` | 网关驻留模型、加载中数量、语音运行/等待数 |
 
-> 0.40.15：节点角色 `/api/status` 的 `tts_queue` 仍是本机网关队列快照；中心（`APP_ROLE=center`，含中间件转发后覆盖）`/api/status` 与 `/api/status/detail` 改为经 Agent 代理聚合全部启用 TTS 节点 BFF 的本地 `tts_queue`：target key 形如 `model@group:<group_id>@<server_id>`（跨节点同名 group 不覆盖），`hot` 为各节点已加载模型名去重逗号拼接，`active`/`waiting` 为各节点网关 target 的真实运行/等待聚合；顶部队列展示为 `TTS 运行 X · 等待 Y`。不可达节点跳过，全部不可达返回 `null`。
+> 0.40.15：节点角色 `/api/status` 的 `tts_queue` 仍是本机网关队列快照；中心（`APP_ROLE=center`，含中间件转发后覆盖）`/api/status` 与 `/api/status/detail` 改为经 Agent 代理聚合全部启用 TTS 节点 BFF 的本地 `tts_queue`：target key 形如 `model@group:<group_id>@<server_id>`（跨节点同名 group 不覆盖），`hot` 为各节点已加载模型名去重逗号拼接，`active`/`waiting` 为各节点网关 target 的真实运行/等待聚合；顶部队列展示为 `TTS 运行 X · 等待 Y`。不可达节点跳过，全部不可达返回 `null`。**0.40.17 起**：`group_id` 为域级（`make_group_id(domain, sorted(gpus))` 不含模型），同一 TTS 节点同一 GPU 组的多个模型共享同一域级 `group_id`，中心 active 域租约可跨模型复用，节点在同一租约内按请求模型切换。
 
 TTS 网关（`http://<host>:5576`）对应两个接口，均需带 `X-Api-Key`（或 `Authorization: Bearer`）；model-status 面板在服务配置里填 `api_key` 即可：
 
@@ -241,6 +241,8 @@ curl -H "X-Api-Key: ih-..." http://192.168.0.70:5576/api/status/detail # 同一�
 ```
 
 ## 六、调度行为（重要）
+
+> **多服务器放置与域级租约（0.40.17 现行口径；当前运行版本仍为 0.40.16，Task 1–3 已完成，待 Task 4 完整测试/审查/升版 0.40.17/维护窗口部署，部署事实以 NOTICE 为准）**：中心按 `(server_id, domain, model)` 有效配置、模型级心跳（`models[]`，5s 节拍/15s 失效，缺字段不伪造 0）与输入数据亲和（如 `voice_id`）过滤候选，按固定组顺序（`server_id → gpus → group_id`）与请求模型 `effective_workers` 循环投放（0.40.12 起不再用 `remaining_capacity<=0` 过滤/截留，`remaining_capacity` 仅作观测、能力检查与循环步长），无候选/无空闲卡时中心有界等待（超时 504、配额 429）。**中心只把卡租给域**：租约身份 `(server_id, domain, group_id)`，`group_id = make_group_id(domain, sorted(gpus))` 不含模型；租约形状为域级 canonical 卡形状（`gpus`/`cards=workers=capacity=len(gpus)`/`workers_map={g:1}`/`mem_budget_mb=0`），不再绑定模型级 workers/mem。每个请求的 placement 仍保留请求 `model` 与模型级 profile（资格/能力/数据亲和过滤、节点上下文、对象授权、转发头 `X-Aster-Model`/`X-Aster-Workers`/`X-Aster-Mem-Budget-Mb` 等）；不同模型 placement 可 adopt 同一 active 域租约（同一 `lease_id/epoch`）：adopt 请求携带 placement 身份、请求 `model` 及 placement 模型 profile 的 `gpus/workers/mem_budget_mb`（不携带 `lease_shape`）；中心依据 placement 记录的 `lease_shape` 校验域级 canonical 租约形状（`placement_runtime` commit/validate/claim）并返回 placement 模型形状及 `lease_shape`；节点只用本地 `group_candidates` 校验域级 `group_id`/`gpus` 与请求模型 profile 并核对 adopt 响应模型形状（不读取 `lease_shape`），随后在该域内按请求模型加载/切换（TTS/ASR/IMG/VID）；同卡形状模型共享，多卡 `cards>1` 保持整组、不拆给单卡模型；心跳按模型上报但同 GPU 组模型共享域级 `group_id`；active 域租约按 `(server, domain, gpus/group_id)` 跨模型复用，无 active 域租约且无空闲卡时按原语义等待；cycle 游标按 `(domain, scope)` 共享位置、按模型 `used_map` 计数与当前模型 `effective_workers` 步长。旧模型级 `group_id`/shape 租约不复用，需维护窗口释放后三机同窗口升级、禁止混版。节点释放覆盖该租约曾使用/全部相关模型及 GPU/进程/端口核验（fail-closed），配置收敛按域级 `(gid, gpus)`（任一启用模型仍支持卡集则保留租约，仅移除禁用/删除模型并保留 `used_profiles`，无任何启用模型支持时才整组释放），干完退租/缓存策略保持；可执行范围仅限 center-adopted 且注册模型、TTS 内部回调模型授权收紧、错误分类 fail-closed，客户端入站 `X-Aster-*` 头一律剥离。完整规则见 [域级租约规则](域级租约规则-2026-12-19.md)。
 
 - 每个请求进入统一队列，目标分为 `direct:<模型>`、`comfy:<模型>`、`tts`。
 - 当前已加载目标严格优先，其请求可插队；当前目标空闲且无等待后，系统选等待人数最多的目标加载（平票取最早）。
@@ -564,5 +566,5 @@ curl --cacert tproxy-ca.crt -X POST -H "Content-Type: application/json" \
 
 - 单条文本 ≤2000 字；批量 ≤8000 字；参考音频 ≤60 秒 / ≤20MB
 - 生成记录写入 TTS 专用语音库（`tts_audio` 表 + `output/tts/`），不写图像 `jobs`、不进图库；批量任务结果在 `output/tts/jobs/<job_id>/` 并以 ZIP 返回
-- 图像与 TTS 不共存：图像请求会停 TTS 两个 worker，TTS 请求会停图像服务
+- 图像与 TTS 不共存：图像请求会停 TTS 两个 worker，TTS 请求会停图像服务（单节点内按 `(server_id, gpu)` 互斥；多机下由中心放置到候选节点，跨节点可并行）；**0.40.17 起**同租约或 GPU 重叠的模型互斥、切换不打断在途请求，释放覆盖该租约曾使用/全部相关模型并做 GPU/进程/端口核验（fail-closed），配置收敛按域级 `(gid, gpus)`（任一启用模型仍支持卡集则保留租约，仅移除禁用/删除模型并保留 `used_profiles`，无任何启用模型支持时才整组释放）；详见 [域级租约规则](域级租约规则-2026-12-19.md)
 - 首次加载约 8 秒（2 个 worker 各加载三个模型）；状态和排队可通过 `/api/tts/status` 查看（含 `workers[]`）

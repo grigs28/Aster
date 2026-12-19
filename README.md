@@ -1,5 +1,7 @@
 # Aster（原 ImageHub）
 
+> 2026-12-19：**0.40.17 域级租约现行口径（当前运行版本仍为 0.40.16；Task 1–3 已完成，待 Task 4 完整测试/审查/升版 0.40.17/维护窗口部署；部署事实以 NOTICE 为准）**：中心只把卡租给域；租约身份 `(server_id, domain, group_id)`，`group_id = make_group_id(domain, sorted(gpus))` **不含模型**；租约形状为域级 canonical 卡形状（`gpus`/`cards=workers=capacity=len(gpus)`/`workers_map={g:1}`/`mem_budget_mb=0`），不再绑定模型级 workers/mem；请求 placement 仍保留请求 `model` 与模型级 profile（资格/能力/数据亲和、节点上下文、对象授权、转发头）；不同模型 placement 可 adopt 同一 active 域租约，节点在该域内按请求模型加载/切换（TTS/ASR/IMG/VID；同卡形状模型共享，多卡 `cards>1` 保持整组、不拆给单卡模型）；心跳按模型上报但同 GPU 组模型共享域级 `group_id`；中心按请求模型过滤，active 域租约按 `(server, domain, gpus/group_id)` 跨模型复用，无 active 且无空闲卡按原语义等待；cycle 游标按 `(domain, scope)` 共享位置、按模型 `used_map` 计数与当前模型 `effective_workers` 步长；节点释放覆盖曾使用/全部相关模型及 GPU/进程/端口核验 fail-closed，干完退租/缓存策略保持；旧模型级 `group_id`/shape 租约不复用，需维护窗口释放后三机同窗口升级、禁止混版。详见 `docs/域级租约规则-2026-12-19.md`、`docs/superpowers/plans/2026-12-19-domain-level-lease.md` 与 `docs/superpowers/specs/2026-12-17-multi-server-placement-design.md` §25。
+
 > 2026-12-18：**0.39.93 / 0.39.92 / 0.39.91 已部署 50/71/70（代码 HEAD `1cc9069`；2026-12-18 00:30–01:15）**：0.39.91 修 Docker 28 容器身份 IP 获取（`NetworkSettings.Networks`）解决 h3t/h3v/h3ray `start_service` 就绪超时；0.39.92 基础键直连 `svc_alive` 增加端口监听归属校验（避免 71 外部 `laya-serve` 占 5560 被误判为 edit 存活）；0.39.93 容器 `svc_alive` 要求容器身份成功、未知 fail-closed。70/71 `settings.json` `backend` 已由 `comfy` 改为 `direct`（备份 `settings.json.bak-20261218-before-backend-direct`），71 不运行 ComfyUI，70 单卡（`cards=1`）组重新进入候选；心跳：71 IMG 3/VID 2，70 IMG 13（edit×2、h3×2、h3t×2、moss×2、zimage×2、qwen、flux2klein、nemotron）/VID 5（h3ray、h3v×2、k6×2），全部 `available=true`。真实节点验收通过：71 zimage/h3/h3t、h3v/k6 均 HTTP 200（h3 约 34G 单卡 141.2s，显存风险解除；h3t 7.1s）；71 ASR 5 模型全部真实转写 200（qwen3-asr-1.7b 13.9s、paraformer-zh 54.5s、sensevoice-small 51.5s、whisper-large-v3-turbo 41.4s、granite-speech-4.1-2b 16.9s，租约完成后清空）；70 TTS qwen3-tts 2 并发双组 200、h3t 动态容器 2 并发双组 200、h3ray 双卡整组 200，测试后租约清空、容器自动移除。71 同卡跨域互斥实测通过：drain `srv-70` 后 71 GPU0 并发 IMG zimage 与 ASR qwen3-asr，先授 IMG 组 grp-6ceb6d 200（23.3s）释放后再授 ASR 组 grp-74ef8b 200（38.7s），`leases=[]`；测试数据已清理（`asr_results`=8、`jobs`=15、`tts_audio`=116 无残留）。`1cc9069` 聚焦 276 passed / 16 subtests；完整 pytest `10 failed / 1873 passed / 598 subtests`（失败恰为既有基线 library_perf 2、tts_bff 2、tts_history 6）。最终生产版本 0.39.93（三机）。OCR/PADDLEOCR 外部契约未接入仍 503；剩余非阻塞 Minor 与待验项见 NOTICE 与 `docs/IMG-VID-TTS按组租卡运行规则-2026-12-17.md`。
 
 > 2026-12-18：**0.39.90 / 0.39.89 已部署 50/71/70（0.39.89 代码 HEAD `9bbd24e`；0.39.90 热修 `a8a1ee8`；部署 2026-12-18 00:15–00:2x）**（后续 0.39.91–0.39.93 修复与真实节点验收见上方条目）：IMG/VID 同模型多 GPU 组并行（动态实例/专用端口 16000–16099、按 GPU 驱逐、队列组目标、池槽/容器隔离、组级心跳）、IMG/VID 干完退租（`users==0` 停本组资源核验后整组释放）已实现并部署；0.39.90 修复 `direct_only` 模型（h3t/h3v/h3ray/k6）被节点 `backend=comfy` 心跳误过滤。71 依赖补齐与清理完成：`/opt/sd.cpp`、`tela:0.5.18*`/`raylight:2x3090` 镜像从 70 只读复制，ASR venv `huggingface-hub 0.34.4`，71 `flux2klein/nemotron` 禁用（rev17）；71 心跳 IMG 3 组、VID 2 组、ASR 5 组、TTS 12 组全部 `available=true`，70 心跳 IMG 5/VID 5/ASR 10/TTS 24，`leases=[]`。完整 pytest 10 failed / 1870 passed / 598 subtests（既有基线），独立复审 Approved。真实节点动态容器多组、71 h3/h3t 显存、TTS 多组端到端、跨域释放仍待实测验收，不宣称全部业务多机上线（详见 NOTICE 与 `docs/IMG-VID-TTS按组租卡运行规则-2026-12-17.md`）。**（后已由 0.39.91–0.39.93 完成主要真实节点验收并通过，见上方条目；剩余待验项见规则文档。）**
@@ -31,7 +33,7 @@
 
 > 50 只做 Web 入口，不跑生成服务；产出留在执行节点输出目录（例如 70 的 `/opt/vLLM/imagehub/output`）。
 > 调度关系图与术语基准见 `docs/调度模型总览-2026-12-11.md`。
-> 任务路径（0.39.87 已部署：任务 1–10 + Task 9b + final fix；受管域按模型级候选/中心放置，旧静态路由已退出）：客户端 → 中心（50）→ 按有效模型配置与动态候选选择 `(server_id, domain, model)` → 经 Agent 单端口转发到节点域 API / 网关；无候选时中心有界等待；中心不直调模型服务端口。
+> 任务路径（0.39.87 已部署：任务 1–10 + Task 9b + final fix；受管域按模型级候选/中心放置，旧静态路由已退出）：客户端 → 中心（50）→ 按有效模型配置与动态候选选择 `(server_id, domain, model)` → 经 Agent 单端口转发到节点域 API / 网关；无候选时中心有界等待；中心不直调模型服务端口。**0.40.17 现行（域级租约）**：中心只把卡租给域，租约身份 `(server_id, domain, group_id)`（`group_id = make_group_id(domain, sorted(gpus))` 不含模型）+ 域级 canonical 租约形状；placement 保留请求 `model` 与模型级 profile；不同模型 placement 可 adopt 同一 active 域租约，节点在同租约内按请求模型切换（TTS/ASR/IMG/VID）；多卡 `cards>1` 保持整组不拆；详见 `docs/域级租约规则-2026-12-19.md`。
 > **历史状态（0.39.82 及之前，0.39.83 删除）**：`domain_targets` 静态单目标 + 受管域 `DOMAIN_URL` 回退（当时 TTS→71，其余→70）；迁移期文档保留该描述仅作历史说明。
 > “70 只有 Agent”= 该节点无中心/BFF/Web，保留 Agent + 域服务 + 模型服务（部署形态说明，不是固定路由目标）。
 > 50 上 80 为投标系统专用、443 预留，ImageHub 用 8443。
@@ -755,16 +757,18 @@ curl -H "X-Api-Key: ih-..." -X POST http://<IP>:5576/api/speak \
 
 ### 调度行为
 
+> **多机与域级租约（0.40.17 现行口径）**：多服务器下由中心按 `(server_id, domain, model)` 有效配置/心跳/数据亲和过滤候选，按固定组顺序（`server_id → gpus → group_id`）与请求模型 `effective_workers` 循环投放（0.40.12 起不再用 `remaining_capacity<=0` 过滤/截留，`remaining_capacity` 仅作观测、能力检查与循环步长）；无候选/无空闲卡时中心有界等待（504/429）。中心只把卡租给域：租约身份 `(server_id, domain, group_id)`（`group_id = make_group_id(domain, sorted(gpus))` 不含模型），租约形状为域级 canonical 卡形状（`gpus`/`cards=workers=capacity=len(gpus)`/`workers_map={g:1}`/`mem_budget_mb=0`），不再绑定模型级 workers/mem；请求 placement 仍保留请求 `model` 与模型级 profile；不同模型 placement 可 adopt 同一 active 域租约，节点在同租约内按请求模型加载/切换（TTS/ASR/IMG/VID）；同卡形状模型共享，多卡 `cards>1` 保持整组不拆给单卡模型；心跳按模型上报但同 GPU 组模型共享域级 `group_id`；active 域租约按 `(server, domain, gpus/group_id)` 跨模型复用；cycle 游标按 `(domain, scope)` 共享位置、按模型 `used_map` 计数与当前模型 `effective_workers` 步长；同租约或重叠 GPU 模型互斥、切换不打断在途；释放覆盖曾使用/全部相关模型及 GPU/进程/端口核验 fail-closed；配置收敛按域级 `(gid, gpus)`：任一启用模型仍支持卡集则保留租约，仅移除禁用/删除模型（保留 `used_profiles`），无任何启用模型支持时才整组释放；各域干完退租/缓存策略保持；可执行范围仅限 center-adopted 且注册模型，TTS 内部回调模型授权收紧，错误分类 fail-closed；旧模型级 `group_id`/shape 租约不复用，需维护窗口释放后三机同窗口升级、禁止混版。详见 `docs/域级租约规则-2026-12-19.md` 与设计 §25。下表为单节点域内行为补充。
+
 | 场景 | 行为 |
 |------|------|
 | 同模型连续请求 | 复用已加载模型（只花生成时间） |
-| 请求不同模型 | 等当前生成结束 → 卸载 → 加载新模型（+20~40s） |
+| 请求不同模型 | 等当前生成结束 → 卸载 → 加载新模型（+20~40s）；0.40.17 起可在同一域级租约内按请求模型 profile 切换，不打断在途 |
 | 同模型并发 | 并行排队 |
-| 跨模型并发 | 排队，不打断进行中的任务 |
+| 跨模型并发 | 排队，不打断进行中的任务；同租约/GPU 重叠模型互斥 |
 | 图像请求时 TTS 已加载 | 停整个 TTS 服务（三个模型）后再加载图像 |
 | TTS 请求时图像已加载 | 停直连服务 / ComfyUI 后再加载 TTS |
-| 图像与 TTS 同时请求 | 按到达顺序 FIFO 排队，不共存 |
-| 空闲 | 不自动卸载 |
+| 图像与 TTS 同时请求 | 按到达顺序 FIFO 排队，不共存（同节点按 `(server_id, gpu)` 互斥；多机可经中心放置到不同节点并行） |
+| 空闲 | TTS 自 0.39.96 起保持空闲缓存策略（不自动卸载，域切换/显式卸载/租约撤销/配置收敛时释放并清显存）；ASR/IMG/VID 按各域干完退租规则（非驻留组在 `users==0` 后释放租约并卸载/核验显存） |
 
 > **P0b 逐接口回源矩阵（2026-12-16 基线；Task 10 与 Task 11 final fix 后更新至 248 行，BFF 205）**：248 行结构化记录与 AST/真实 middleware 对账；见 `docs/接口回源矩阵-2026-12-16.md`。只记录真实路由、权限和回源缺口，不表示现状权限合理、P2A 已完成或完整 P0b 通过。
 
