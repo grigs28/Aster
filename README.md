@@ -1,5 +1,7 @@
 # Aster（原 ImageHub）
 
+> 2026-12-19：**0.40.21 已部署 50/71/70（2026-12-19，代码 HEAD `aa3abbf`，版本 `APP_VERSION=0.40.21`/`APP_BUILD=2026-12-19`；完整 pytest `10 failed / 2051 passed / 637 subtests`，失败恰为既有基线；独立审查两轮后 Approved）**：IMG/VID/ASR/TTS 按 GPU 组租约统一“整组空闲 15 秒退租并释放显存”——同租约所有模型 `users/active/pending/model_*` 全 0 才开始计时，15 秒内新请求/adopt 复用取消计时，到期锁内复核后复用各域既有安全释放流程（卸载本组全部曾用/已加载模型、核验进程/端口/显存、中心整组 release、失败重试 fail-closed）；TTS 不再无限期空闲缓存，IMG/VID/ASR 由立即释放改为 15 秒宽限，配置收敛/撤销/服务停止/跨域让卡等仍立即释放；IMG/VID、ASR sweeper 与 adopt 同锁序，TTS 增加组级短锁与已释放墓碑防迟到 adopt 重建；宽限期内 legacy 请求不得进入占用组。不改中心租约/放置 API，不改 OCR/PA 外部程序；0.40.17 域级租约与 0.40.18–0.40.20 继续有效；详见 NOTICE。
+
 > 2026-12-19：**0.40.20 已部署 50/71/70（2026-12-19，代码 HEAD `f12ded6`，版本 `APP_VERSION=0.40.20`/`APP_BUILD=2026-12-19`；完整 pytest `10 failed / 2027 passed / 637 subtests`，失败恰为既有基线；独立审查 Approved）**：启动预加载默认关闭，仅 standalone 且显式 `IMAGEHUB_PRELOAD=<model>` 启用，center/node 角色即使设置也跳过；修复节点 70 重启预加载 qwen 与 TTS 域租约 GPU 冲突导致的 TTS 网关 drain/卸载超时 300s、qwen OOM 队列卡顿；重启后 71/70 日志“启动预加载”计数均为 0。不改域级租约/调度规则，0.40.17 域级租约基础与 0.40.18/0.40.19 UI 继续有效；详见 NOTICE。
 
 > 2026-12-19：**0.40.19 已部署 50/71/70（2026-12-19，代码 HEAD `273a23e`，版本 `APP_VERSION=0.40.19`/`APP_BUILD=2026-12-19`；完整 pytest `10 failed / 2024 passed / 631 subtests`，失败恰为既有基线；独立审查 Approved）**：中心角色本机（50，无 GPU）服务器卡片改为紧凑“中心本机”卡，仅显示名称/地址/中心服务在线/角色 `center`/标签（中心调度、不执行模型、不参与 GPU 租约）/说明，隐藏域状态 chips、GPU、驻留、卡池槽位、域形状、编辑、安装/重装 Agent；`/api/servers` local 增加 `role`、`schedulable`（center=false，standalone/node=true），center 角色下 `_cluster_observation_snapshot` 跳过 local 历史配置 shapes 投影（`/api/cluster/status` `local_shapes=[]`）。不改域级租约/调度规则，0.40.17 域级租约基础与 0.40.18 UI 折叠/配色继续有效；详见 NOTICE。
@@ -19,7 +21,7 @@
 > Aster：中心调度 + 多机 Agent + IMG/VID/TTS/ASR/OCR/PADDLEOCR 各域的统一内容平台（原 ImageHub）；域数量不固定。
 > 支持两条执行后端：**直连 diffusers 服务**（推荐）或 **ComfyUI**；ImageHub 负责后端切换、模型驻留调度、并发排队、历史记录与鉴权。
 
-![version](https://img.shields.io/badge/version-0.40.20-blue)
+![version](https://img.shields.io/badge/version-0.40.21-blue)
 
 > 2026-12-17：**0.39.87 已部署 50/71/70（2026-12-17 21:30；Task 9b ASR 按卡分组运行，含 0.39.86 任务 10、Task 11 final fix、VID 禁用行修复与 `f3b079c` 域禁用校验；代码 HEAD `f3b079c`）**：0.39.86 未单独部署、随 0.39.87 上线；任务 10 业务路由已上线（受管域按模型级候选/中心放置）；三侧终审 Approved。最终完整 pytest（`f3b079c`）10 failed / 1754 passed / 598 subtests（既有基线 10：library_perf 2、tts_bff 2、tts_history 6；`tests/test_cluster_config_ocr_ui.py` 31 passed），矩阵 248 行（BFF 205）通过；openGauss 只回滚探针通过零残留。部署后 70+71 ASR 3 卡候选就绪（70 GPU0/1 共 10 组 + 71 GPU0 5 组全部 `available=true`）、70+71 TTS 各 12 模型 `available=true`；OCR/PADDLEOCR 外部 MinerU/PADDLEOCR/Agent 未接入，新命名空间按设计返回 503，不宣称 OCR/PA 多机上线。详见 `docs/superpowers/plans/2026-12-17-multi-server-placement.md` 与 `docs/ASR多卡按组运行与租约容量规则-2026-12-17.md`。
 >
@@ -763,7 +765,7 @@ curl -H "X-Api-Key: ih-..." -X POST http://<IP>:5576/api/speak \
 
 ### 调度行为
 
-> **多机与域级租约（0.40.17 现行口径）**：多服务器下由中心按 `(server_id, domain, model)` 有效配置/心跳/数据亲和过滤候选，按固定组顺序（`server_id → gpus → group_id`）与请求模型 `effective_workers` 循环投放（0.40.12 起不再用 `remaining_capacity<=0` 过滤/截留，`remaining_capacity` 仅作观测、能力检查与循环步长）；无候选/无空闲卡时中心有界等待（504/429）。中心只把卡租给域：租约身份 `(server_id, domain, group_id)`（`group_id = make_group_id(domain, sorted(gpus))` 不含模型），租约形状为域级 canonical 卡形状（`gpus`/`cards=workers=capacity=len(gpus)`/`workers_map={g:1}`/`mem_budget_mb=0`），不再绑定模型级 workers/mem；请求 placement 仍保留请求 `model` 与模型级 profile；不同模型 placement 可 adopt 同一 active 域租约，节点在同租约内按请求模型加载/切换（TTS/ASR/IMG/VID）；同卡形状模型共享，多卡 `cards>1` 保持整组不拆给单卡模型；心跳按模型上报但同 GPU 组模型共享域级 `group_id`；active 域租约按 `(server, domain, gpus/group_id)` 跨模型复用；cycle 游标按 `(domain, scope)` 共享位置、按模型 `used_map` 计数与当前模型 `effective_workers` 步长；同租约或重叠 GPU 模型互斥、切换不打断在途；释放覆盖曾使用/全部相关模型及 GPU/进程/端口核验 fail-closed；配置收敛按域级 `(gid, gpus)`：任一启用模型仍支持卡集则保留租约，仅移除禁用/删除模型（保留 `used_profiles`），无任何启用模型支持时才整组释放；各域干完退租/缓存策略保持；可执行范围仅限 center-adopted 且注册模型，TTS 内部回调模型授权收紧，错误分类 fail-closed；旧模型级 `group_id`/shape 租约不复用，需维护窗口释放后三机同窗口升级、禁止混版。详见 `docs/域级租约规则-2026-12-19.md` 与设计 §25。下表为单节点域内行为补充。
+> **多机与域级租约（0.40.17 现行口径）**：多服务器下由中心按 `(server_id, domain, model)` 有效配置/心跳/数据亲和过滤候选，按固定组顺序（`server_id → gpus → group_id`）与请求模型 `effective_workers` 循环投放（0.40.12 起不再用 `remaining_capacity<=0` 过滤/截留，`remaining_capacity` 仅作观测、能力检查与循环步长）；无候选/无空闲卡时中心有界等待（504/429）。中心只把卡租给域：租约身份 `(server_id, domain, group_id)`（`group_id = make_group_id(domain, sorted(gpus))` 不含模型），租约形状为域级 canonical 卡形状（`gpus`/`cards=workers=capacity=len(gpus)`/`workers_map={g:1}`/`mem_budget_mb=0`），不再绑定模型级 workers/mem；请求 placement 仍保留请求 `model` 与模型级 profile；不同模型 placement 可 adopt 同一 active 域租约，节点在同租约内按请求模型加载/切换（TTS/ASR/IMG/VID）；同卡形状模型共享，多卡 `cards>1` 保持整组不拆给单卡模型；心跳按模型上报但同 GPU 组模型共享域级 `group_id`；active 域租约按 `(server, domain, gpus/group_id)` 跨模型复用；cycle 游标按 `(domain, scope)` 共享位置、按模型 `used_map` 计数与当前模型 `effective_workers` 步长；同租约或重叠 GPU 模型互斥、切换不打断在途；释放覆盖曾使用/全部相关模型及 GPU/进程/端口核验 fail-closed；配置收敛按域级 `(gid, gpus)`：任一启用模型仍支持卡集则保留租约，仅移除禁用/删除模型（保留 `used_profiles`），无任何启用模型支持时才整组释放；IMG/VID/ASR/TTS 统一按 GPU 组整组空闲 15 秒退租（0.40.21；期间新请求复用取消计时，配置收敛/撤销/服务停止/跨域让卡等仍立即释放；TTS 不再无限期空闲缓存）；可执行范围仅限 center-adopted 且注册模型，TTS 内部回调模型授权收紧，错误分类 fail-closed；旧模型级 `group_id`/shape 租约不复用，需维护窗口释放后三机同窗口升级、禁止混版。详见 `docs/域级租约规则-2026-12-19.md` 与设计 §25。下表为单节点域内行为补充。
 
 | 场景 | 行为 |
 |------|------|
@@ -774,7 +776,7 @@ curl -H "X-Api-Key: ih-..." -X POST http://<IP>:5576/api/speak \
 | 图像请求时 TTS 已加载 | 停整个 TTS 服务（三个模型）后再加载图像 |
 | TTS 请求时图像已加载 | 停直连服务 / ComfyUI 后再加载 TTS |
 | 图像与 TTS 同时请求 | 按到达顺序 FIFO 排队，不共存（同节点按 `(server_id, gpu)` 互斥；多机可经中心放置到不同节点并行） |
-| 空闲 | TTS 自 0.39.96 起保持空闲缓存策略（不自动卸载，域切换/显式卸载/租约撤销/配置收敛时释放并清显存）；ASR/IMG/VID 按各域干完退租规则（非驻留组在 `users==0` 后释放租约并卸载/核验显存） |
+| 空闲 | 0.40.21 起 IMG/VID/ASR/TTS 统一按 GPU 组租约整组空闲 15 秒退租并释放显存：整组所有模型引用/active/pending 归零后计时，15 秒内新请求/adopt 复用取消计时，到期复用既有安全释放流程整组卸载/核验/中心 release；TTS 不再长期缓存；配置收敛/撤销/服务停止/跨域让卡等仍立即释放 |
 
 > **P0b 逐接口回源矩阵（2026-12-16 基线；Task 10 与 Task 11 final fix 后更新至 248 行，BFF 205）**：248 行结构化记录与 AST/真实 middleware 对账；见 `docs/接口回源矩阵-2026-12-16.md`。只记录真实路由、权限和回源缺口，不表示现状权限合理、P2A 已完成或完整 P0b 通过。
 

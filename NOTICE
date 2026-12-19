@@ -1,5 +1,15 @@
 ImageHub
 
+2026-12-19  v0.40.21 IMG/VID/ASR/TTS 统一按 GPU 组整组空闲 15 秒退租并释放显存：
+- 改动范围：`app.py`、`tests/conftest.py`、新增 `tests/test_group_idle_release.py`、版本号（`APP_VERSION=0.40.21`、`APP_BUILD=2026-12-19`，代码 HEAD `aa3abbf`，`feat/gpu-pool-p1`）；不修改中心租约/放置 API，不修改 OCR/PA 外部程序；0.40.17 域级租约基础与 0.40.18/0.40.19/0.40.20 继续有效。
+- 规则：按域级 GPU 组租约（`group_id + gpus`）独立计时，同租约所有模型 `users/active/pending/model_*` 全 0 才算整组干完活；空闲 15 秒内新请求/adopt 复用则取消计时，满 15 秒锁内复核后置 `accepting=false/stopping/releasing/release_reason=idle`，复用各域既有安全释放流程（卸载本组曾用/已加载全部模型、核验进程/端口/显存、中心 `/api/cluster/lease/release`、失败重试 fail-closed）。TTS 由无限期空闲缓存改为空闲 15 秒退租；IMG/VID/ASR 由立即释放改为 15 秒宽限；配置收敛/租约撤销/服务停止/superseded/跨域让卡等安全与抢占场景仍立即释放；多卡组保持整组原子、多组互不影响。
+- 竞态与安全：IMG/VID、ASR sweeper 与 adopt/release_current 统一锁序（release lock → 域锁）；TTS 增加按 `(group_id,gpus)` 的短临界区 op lock 串行 adopt 中心调用+本地安装与 sweeper，并记录已释放 `(lease_id,epoch)` 墓碑阻止迟到 adopt 重建 active entry；15 秒宽限期内拒绝无 placement 的 legacy 请求进入占用租约的 GPU 组；IMG 兼容无 model 释放同步归零 `model_users`，空闲计数字段畸形 fail-closed。
+- 独立审查：两轮独立审查（首轮 Not Approved 指出 TTS adopt/release 竞态、sweeper 与 adopt 未串行、宽限期 legacy 准入、测试空洞等），逐项修复并补充并发/墓碑/计数/安全触发/释放链失败重试用例后复审 **Approved（无阻断项）**。
+- 测试：新增 `tests/test_group_idle_release.py` 24 passed；四域与中心聚焦 620 passed / 13 subtests；完整 pytest `10 failed / 2051 passed / 637 subtests passed`（10 项恰为既有基线：library_perf 2、tts_bff 2、tts_history 6）。
+- 部署：维护窗口 `/tmp/aster-win-0421.7Hux6o`：engage drain `srv-d314847b`/`srv-70`（TTS active/queue 均为 0）→ 释放 3 条空闲 TTS 域级租约（71 `lease-b36525826dd8` epoch197；70 `lease-5a16f4936f8d` epoch179、`lease-cada7d9fabc9` epoch180）→ verify idle 3 次 → 部署 50→71→70（备份后缀 `.bak-20261219-0.40.20-before-aa3abbf`）→ 三机 `/api/version=0.40.21`、文件哈希一致、服务 active（启动日志仅既有 71/70 `ss` 缺失绑定自检告警；三机 tts-multi/asr-multi 无异常）→ 部署后 verify idle 3 次 → release 恢复 `drain=false`。
+- 验收：三机版本一致为 0.40.21；维护窗口 release 后 `/api/cluster/status` `active_leases=0`、无残留租约；空闲 15 秒退租状态机、四域隔离、并发复用取消计时与既有安全释放链失败重试由新增聚焦测试及完整回归验证。
+
+
 2026-12-19  v0.40.20 默认关闭启动预加载（center/node 跳过，修复节点重启预加载 qwen 与 TTS 域租约 GPU 冲突）：
 - 改动范围：`app.py`（新增 `_preload_requested_target()`；`_preload_default()` 默认关闭，仅 standalone 且显式 `IMAGEHUB_PRELOAD=<model>` 启用，center/node 即使设置也跳过；`_on_startup_preload()` 仅上述条件 spawn 线程）、`tests/test_tts_arbiter.py`、`CLAUDE.md` 预加载说明、版本号（`APP_VERSION=0.40.20`、`APP_BUILD=2026-12-19`，代码 HEAD `f12ded6`，`feat/gpu-pool-p1`）；不改变域级租约规则，0.40.17 域级租约基础与 0.40.18/0.40.19 UI 继续有效。
 - 背景与修复：修复 0.40.19 重启后节点 70 启动预加载 qwen 与 TTS 域租约 GPU 冲突，导致 TTS 网关 drain/卸载超时 300s、qwen OOM 的队列卡顿；启动预加载默认关闭，center/node 角色即使配置 `IMAGEHUB_PRELOAD` 也跳过，仅 standalone 显式配置时才按指定模型预加载。

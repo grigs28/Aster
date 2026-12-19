@@ -107,6 +107,7 @@ python tools/full_stress.py ih-...                     # 全功能组合压测�
 - 可选门控 `settings.json` 的 `gate`：切换前读 vLLM 指标，等 `vllm:num_requests_running` 归零，避免加载瞬间整机风险
 - **请求队列（2026-12-01）**：所有图像/设计/编辑/TTS 请求先进入 `queue_sched`。当前已加载目标严格优先、可插队，允许饿死；当前目标 `active=0` 且无等待后，选等待人数最多的目标（平票取最早），切换前有 200~500ms 防抖。排队超时返回 504，全局上限（默认 500）返回 429，`GET /api/queue` 可观测。直连/ComfyUI 目标并发固定 1，TTS 并发 = worker 数（按 `tts_gpu_workers` 配置，取消单卡上限）；同步接口用线程等待，启动时把 anyio 线程池调到上限+64
 - **模型加载/切换是已知最高风险窗口**（大块显存分配/释放），前端在需要切换时弹确认，API 不弹
+- **GPU 组空闲退租（0.40.21）**：IMG/VID/ASR/TTS 节点按域级 GPU 组租约独立计时；整组所有模型引用/active/pending 归零后空闲 15 秒无新请求复用即整组卸载显存、核验并中心 release（`_group_idle_release_sweep_once` 1 秒节拍，默认 `_GROUP_IDLE_RELEASE_S=15`）；期间新请求/adopt 复用取消计时；配置收敛/撤销/停服/跨域让卡等仍立即释放；TTS 不再无限期缓存。
 - **图像 ↔ TTS 互斥**：`_arbiter_acquire/_arbiter_release` 用 FIFO 票号串行化切换。图像请求入口 `_tts_release_for_image()` 会先停整个 TTS 服务；TTS 请求入口 `_tts_begin_request()` 会先等图像空闲并停直连服务/ComfyUI。`run_model`、`api_edit`、`_design_generate` 都经 `_image_session()`；TTS 生成经 `_tts_generation()`。`/api/status` 的 `busy` 计入 TTS loading/active/pending
 
 ### 双后端与请求路径
