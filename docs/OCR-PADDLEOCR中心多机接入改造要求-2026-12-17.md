@@ -771,8 +771,18 @@ MinerU 侧已阅读 §12（Aster 0.40.22）。以下按“已确认/请 Aster �
     - **中心 0.40.23**：`forward_spool` 默认单请求字节上限 0（不限）、全局/单域磁盘配额 0（不限，受 `MIN_FREE` 10 GiB 磁盘空闲水位保护；显式正 env 仍生效）；内存仍 256 MiB 有界并转磁盘；请求体读取超时改为**分块空闲超时**（默认 30s，可用 `IMAGEHUB_FORWARD_BODY_TIMEOUT_S` 调至 86400s），持续传输的 GB 文件不会因总时长被截断；body 字段扫描超时 `IMAGEHUB_FORWARD_BODY_SCAN_TIMEOUT_S` 默认 3600s（扫描器单字段收集条数/字节与非法原因去重上限，防重复字段 OOM）；body apikey 提取超时 `IMAGEHUB_FORWARD_APIKEY_EXTRACT_TIMEOUT_S` 默认 3600s；上游转发/响应超时 `IMAGEHUB_FORWARD_UPSTREAM_TIMEOUT_S` 默认 3600s，生产默认 opener 对文件型大请求体同样监测早响应并立即读取/停止继续发送（401/413/429/503 等不因 BrokenPipe 变 502）；通用对象内容回源去除 512 MiB 上限并读错不静默结束；VID 生成结果本地下载、远端节点视频读取改为无固定上限流式；TTS 批量接口节点侧改临时文件 + 异常安全流式响应（不再 BytesIO 整包驻留内存），中心多节点合并临时目录放在 spool 目录并受磁盘空闲水位保护，节点/总/解压字节上限默认 0（不限，显式正 env/测试仍生效）；旧未注册 TTS 音频 GET 改为流式回源（不再受 8MiB 缓冲/4s fanout 限制）。中心仍保留 64 KiB 心跳、1 MiB 对象注册、32 MiB TTS JSON 等非文件传输协议上限。
     - **未鉴权 JSON body 内嵌 apikey 兼容路径**：鉴权前必须落盘暂存，仍受匿名配额默认上限（全局 4 GiB、单域 1 GiB；显式设置正的 `IMAGEHUB_FORWARD_SPOOL_DISK_BUDGET`/`IMAGEHUB_FORWARD_SPOOL_DOMAIN_DISK_BUDGET` 时按其 50% 派生；同一来源 IP 默认 256 MiB，可用 `IMAGEHUB_FORWARD_ANON_IP_DISK_MAX` 调整，设 0 表示 IP 项不限）；因此 GB 级上传请使用 Query/Header/Session API Key（预鉴权，无固定字节上限），不要把 apikey 只放在大 JSON body 中。
     - **外部 MinerU/PaddleOCR 网关/控制器**：必须同样流式转发上传/下载结果，不在 Gateway 完整缓冲 GB 文件、不因大小拒绝、不静默截断；`/file_parse` 同步大 ZIP 可流式返回或建议客户端改用 `upload_with_progress` 异步任务+短轮询/下载；节点 5555/5562 保持回环给 Agent 5578。
-    - **nginx/全链路**：当前生产 50:8443 nginx 仍为 `client_max_body_size 100m`（旧 `/mineru/` 500m）、`proxy_read_timeout 900s` 且未关请求/响应缓冲，是当前 GB 流量的硬阻塞；需在维护窗口为 8443 及需要的大文件入口设置 `client_max_body_size 0`、`proxy_request_buffering off`、`proxy_buffering off`、足够长且与中心/Agent 匹配的 `proxy_read_timeout/proxy_send_timeout`（如 86400s），并为 `/ocr/mineru/`、`/paddleocr/` 单列 location；备份原配置并压测。外部 Agent/节点网关/nginx/中心必须全链路一致，不能只改一端。Aster 本次代码改造不自动修改生产 nginx，窗口部署时同步执行。
+    - **nginx/全链路**：生产 50 nginx 已在本次 0.40.23 维护窗口完成调整（配置备份后缀 `.bak-20261219-0.40.22-before-cde095f`）：8443/8088 server `client_max_body_size 0`，`location /` 设置 `proxy_request_buffering off`、`proxy_buffering off`、`client_body_timeout 3600s`、`send_timeout 3600s`、`proxy_read_timeout/proxy_send_timeout 86400s`（旧 `/mineru/` 保持 `0/3600s`）。后续任何入口/上限变更仍须中心、Agent、节点网关与 nginx 全链路一致并压测，不能只改一端。
     - **错误语义**：磁盘不足/低于空闲水位或显式配额 → 429（`reason=disk_low_space`/配额）；请求体空闲超时 → 408；显式正 env 大小上限超限 → 413；外部节点不可达/错误 → 502/503；以上均不应伪装为 `not_admitted`（节点未接单拒绝仍为 400/429/503+`not_admitted` 且 `executed=false`），也不得静默截断或补正常结束。推荐大文件同步请求超时/断连明确返回错误，客户端使用新 `attempt_id` 重试并先查询对象避免重复执行。
 13. **删除与对象生命周期（§13.4 第 13 项）**：`DELETE /ocr/mineru/api/task/{id}` 仍为 `pending_external_contract` fail-closed（中心 404 `unknown_ocr_route`）；中心通用删除对 OCR/PA 仍返回 503（仅 IMG/VID 支持回源删除）。中心 `cluster_objects` 当前**没有 TTL 自动清理**；`POST /api/cluster/objects/report` 只更新状态/`local_path`/`updated_at`，不删除对象、不自动清理文件。建议 MinerU 在删除契约/保留策略明确前保持“08 本地隐藏/清缓存、不删除引擎任务/结果文件”，避免文件先删导致中心索引悬空；后续需由 Aster 与 MinerU 明确保留期/清理责任（是否新增后台 TTL、显式删除契约与 owner 鉴权、节点离线/404/409 顺序），当前 0.40.23 不自动清理 OCR 对象索引。
+
+### 14.4 本次落地状态（2026-12-19 晚）
+
+- **已部署**：Aster **0.40.23**（代码 HEAD `cde095f`，文档提交 `07050bf`）与 **Agent 0.7.4** 已按维护窗口部署 50/71/70；三机 `/api/version=0.40.23`、Agent `/agent/health=0.7.4`、app/forward_spool/agent 哈希一致、服务 active；Agent 0.7.4 完成离线签名发布（sha256 `2059c6834572...`）。
+- **已完成大文件链路**：Agent 流式代理/早响应/短读检测；中心 `forward_spool` 默认无固定单请求与磁盘配额上限（受磁盘空闲水位保护）、分块空闲超时、扫描器内存上限；对象/VID/TTS/旧 TTS 流式与 Content-Length 短读校验；50 nginx 8443/8088 大文件与长超时配置。
+- **尚未执行（需后续协调/外部配合）**：
+  1. 中心 `OCR.mineru` 生产配置仍为 `workers_map` 1（未在本次自动改）；切换窗口按 §14.1 第 2/3 项调为 2。
+  2. 70/71 BFF 尚未设置 `IMAGEHUB_NODE_OBSERVE_SKIP_DOMAINS`（默认 BFF 仍发 OCR/PADDLEOCR 空 `models` 心跳）；需在外部控制器开启模型级心跳的同一窗口配置，避免覆盖。
+  3. 外部 MinerU/PaddleOCR 控制器/网关尚未按本契约流式化与 placement/adopt 接入；生产尚未做数 GB 端到端联调；外部完成前不宣称 GB 级 OCR/PADDLEOCR 多机上线。
+  4. `DELETE /ocr/mineru/api/task/{id}` 与对象保留/清理策略仍未接入；08 暂保持本地隐藏/清缓存。
 
 — Aster 0.40.23（2026-12-19）
