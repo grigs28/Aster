@@ -80,7 +80,7 @@ except ImportError:
     # 中心 50 不部署节点 TTS 包；节点缺失该能力时停止路径必须失败关闭。
     safe_kill = None
 
-APP_VERSION = "0.40.21"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.40.22"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-19"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -10986,11 +10986,20 @@ def _asr_release_for_image_gpus(timeout, gpus):
             if _remaining() <= 0:
                 raise HTTPException(504, "等待 ASR 任务结束超时，暂时无法加载图像模型")
             conflict = _asr_ledger_groups_for_gpus(target)
-            users_busy = any(int(e.get("users") or 0) > 0
-                             for e in conflict)
-            if not users_busy and _asr_active_on_gpus(target) == 0:
-                break
-            time.sleep(0.05)
+            yielding_busy = any(bool(e.get("yielding"))
+                                for e in conflict)
+            if (yielding_busy or any(int(e.get("users") or 0) > 0
+                                     for e in conflict)
+                    or _asr_active_on_gpus(target) > 0):
+                if _remaining() <= 0:
+                    if yielding_busy:
+                        raise HTTPException(
+                            504, "等待 ASR 让路组空闲退租超时，暂时无法加载图像模型")
+                    raise HTTPException(
+                        504, "等待 ASR 任务结束超时，暂时无法加载图像模型")
+                time.sleep(0.05)
+                continue
+            break
         left = _remaining()
         if left <= 0 or not _arbiter_acquire(left):
             raise HTTPException(504, "等待 ASR 资源排队超时")
@@ -10998,7 +11007,9 @@ def _asr_release_for_image_gpus(timeout, gpus):
         loaded_unknown = False
         try:
             conflict = _asr_ledger_groups_for_gpus(target)
-            if (any(int(e.get("users") or 0) > 0 for e in conflict)
+            if (any(bool(e.get("yielding")) for e in conflict)
+                    or any(int(e.get("users") or 0) > 0
+                           for e in conflict)
                     or _asr_active_on_gpus(target) > 0):
                 continue
             loaded = _asr_gateway_loaded_on_gpus(target)
@@ -12994,7 +13005,7 @@ def _tts_release_groups_for_gpus(gpus, deadline, timeout_msg):
                 conflict_gids.append(e.get("group_id"))
     for gid in conflict_gids:
         try:
-            _tts_group_request_release(gid)
+            _tts_group_request_release(gid, respect_yielding=True)
         except Exception:
             logger.warning("触发冲突 TTS 组释放失败 %s", gid, exc_info=True)
     while True:
@@ -19155,6 +19166,382 @@ _cluster_ready = False
 _cluster_sweeper = None
 _CLUSTER_GROUP_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 
+# 中心 GPU 组优先级规则（0.40.22）：71 GPU0 的 MinerU（OCR/mineru）高于其它
+# 所有域。只有 MinerU 请求未获得任何租约、且当前没有任何可用 active 的
+# OCR/MinerU 租约时，才让 71 GPU0 上其它域租约 yielding（停止新任务，
+# 在途完成并沿用既有 15 秒空闲退租），释放后优先回填给 MinerU。
+_GPU_PRIORITY_RULES = {
+    ("srv-d314847b", 0): {
+        "domain": "OCR",
+        "models": ("mineru",),
+        "to": "OCR/mineru",
+    },
+}
+_cluster_priority_pw = []          # placement 未服务等待者快照（中心锁保护）
+_cluster_priority_pw_version = -1  # 同上快照单调版本，防旧快照覆盖新状态
+_cluster_priority_yields = {}      # rule key (sid,gpu) -> yield entry
+_cluster_priority_reservations = set()  # rule keys 保留给高优先级等待者
+
+
+def _priority_rule_matches(rule, domain, model=None):
+    if not isinstance(rule, dict):
+        return False
+    if str(domain or "").upper() != str(rule.get("domain") or "").upper():
+        return False
+    if model is None:
+        return True
+    models = rule.get("models")
+    if not isinstance(models, (list, tuple, set)):
+        return False
+    return str(model) in {str(m) for m in models}
+
+
+def _priority_lease_usable_active(lease, now):
+    if not isinstance(lease, dict) or lease.get("state") != "active":
+        return False
+    exp = lease.get("expires_at") or 0.0
+    try:
+        exp_f = float(exp)
+    except (TypeError, ValueError):
+        return False
+    return not exp_f or exp_f > float(now)
+
+
+def _priority_placement_waiters_snapshot():
+    """只读获取 placement 未服务等待者快照（含版本）；异常返回 None。
+
+    返回 {"version": int|None, "waiters": [...]}；manager 未建返回空列表快照。
+    """
+    mgr = globals().get("_placement_manager_instance")
+    if mgr is None:
+        return {"version": 0, "waiters": []}
+    fn = getattr(mgr, "published_waiter_snapshot", None)
+    if not callable(fn):
+        fn = getattr(mgr, "waiter_snapshot", None)
+    if not callable(fn):
+        return {"version": 0, "waiters": []}
+    try:
+        raw = fn()
+    except Exception:
+        logger.warning("读取 placement 等待者失败", exc_info=True)
+        return None
+    version = None
+    if isinstance(raw, dict):
+        version = raw.get("version")
+        raw = raw.get("waiters")
+    if not isinstance(raw, list):
+        return None
+    try:
+        version = int(version) if version is not None else None
+    except (TypeError, ValueError):
+        version = None
+    out = []
+    for w in raw:
+        if not isinstance(w, dict):
+            continue
+        if w.get("cancelled") or w.get("assigned"):
+            continue
+        ins = w.get("input_servers")
+        if ins is not None:
+            if isinstance(ins, (list, tuple, set)):
+                ins = sorted(str(x) for x in ins)
+            else:
+                ins = None
+        ex = w.get("exclude")
+        ex_out = []
+        if isinstance(ex, (list, tuple, set)):
+            for pair in ex:
+                if (isinstance(pair, (list, tuple)) and len(pair) == 2):
+                    sid, gid = pair
+                    ex_out.append([str(sid), gid if isinstance(gid, str)
+                                   else None])
+        out.append({
+            "placement_id": str(w.get("placement_id") or ""),
+            "domain": str(w.get("domain") or "").upper(),
+            "model": str(w.get("model") or ""),
+            "input_servers": ins,
+            "exclude": ex_out,
+        })
+    return {"version": version, "waiters": out}
+
+
+def _priority_recompute_yields_locked(now=None, placement_waiters=None):
+    """在 _cluster_cv 内根据当前租约/等待者重算优先级保留与 yield。
+
+    返回 (yields_copy, reservations_set)。placement_waiters 非 None 时刷新
+    缓存快照；None 表示沿用已缓存快照（避免在中心锁内反向取 manager 锁）。
+    """
+    global _cluster_priority_pw_version
+    now = time.time() if now is None else float(now)
+    if placement_waiters is not None:
+        if isinstance(placement_waiters, dict):
+            raw_ver = placement_waiters.get("version")
+            raw_waiters = placement_waiters.get("waiters")
+            try:
+                ver = int(raw_ver) if raw_ver is not None else None
+            except (TypeError, ValueError):
+                ver = None
+            if (isinstance(raw_waiters, list)
+                    and (ver is None or ver >= _cluster_priority_pw_version)):
+                _cluster_priority_pw[:] = copy.deepcopy(raw_waiters)
+                _cluster_priority_pw_version = (
+                    ver if ver is not None
+                    else _cluster_priority_pw_version + 1)
+        elif isinstance(placement_waiters, list):
+            _cluster_priority_pw[:] = copy.deepcopy(placement_waiters)
+            _cluster_priority_pw_version += 1
+    rules = _GPU_PRIORITY_RULES if isinstance(_GPU_PRIORITY_RULES, dict) else {}
+    high_domains = {
+        str(r.get("domain") or "").upper()
+        for r in rules.values() if isinstance(r, dict)
+    }
+    high_active = any(
+        _priority_lease_usable_active(l, now)
+        and str(l.get("domain") or "").upper() in high_domains
+        for l in _cluster_leases.values())
+    reservations = set()
+    yields = {}
+    if not high_active and rules:
+        pw = _cluster_priority_pw
+        for key, rule in rules.items():
+            if (not isinstance(key, (tuple, list)) or len(key) != 2
+                    or not isinstance(rule, dict)):
+                continue
+            try:
+                rule_key = (str(key[0]), int(key[1]))
+            except (TypeError, ValueError):
+                continue
+            rsid, rgpu = rule_key
+            dom = str(rule.get("domain") or "").upper()
+            models = {str(m) for m in (rule.get("models") or ())
+                      if isinstance(m, str)}
+            if not rsid or not dom:
+                continue
+            unserved = False
+            # 1) 节点旧 acquire 等待者：已明确 server/gpu 约束
+            for w in list(_cluster_waiters):
+                if not isinstance(w, dict) or w.get("lease") is not None:
+                    continue
+                if str(w.get("server_id") or "") != rsid:
+                    continue
+                if str(w.get("domain") or "").upper() != dom:
+                    continue
+                try:
+                    wg = {int(g) for g in (w.get("gpus") or [])
+                          if not isinstance(g, bool)}
+                except (TypeError, ValueError):
+                    continue
+                if rgpu in wg:
+                    unserved = True
+                    break
+            # 2) placement 等待者：未限制或 input_servers 允许规则 server
+            if not unserved:
+                try:
+                    high_gid = placement.make_group_id(dom, [rgpu])
+                except Exception:
+                    high_gid = ""
+                for w in (pw or []):
+                    if not isinstance(w, dict):
+                        continue
+                    if str(w.get("domain") or "").upper() != dom:
+                        continue
+                    if models and str(w.get("model") or "") not in models:
+                        continue
+                    ins = w.get("input_servers")
+                    if ins is not None:
+                        try:
+                            if rsid not in {str(x) for x in ins}:
+                                continue
+                        except Exception:
+                            continue
+                    ex = w.get("exclude")
+                    if isinstance(ex, (list, tuple, set)):
+                        skip_ex = False
+                        for pair in ex:
+                            if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+                                continue
+                            esid, egid = str(pair[0]), pair[1]
+                            if esid == rsid and (egid is None
+                                                 or egid == high_gid):
+                                skip_ex = True
+                                break
+                        if skip_ex:
+                            continue
+                    unserved = True
+                    break
+            if not unserved:
+                continue
+            reservations.add(rule_key)
+            # 找 71 GPU0 上占用该卡的非高优先级 active 租约（整组让路）
+            target = None
+            for l in sorted(_cluster_leases.values(),
+                            key=lambda x: str(x.get("lease_id") or "")):
+                if not isinstance(l, dict):
+                    continue
+                if str(l.get("server_id") or "") != rsid:
+                    continue
+                if not _priority_lease_usable_active(l, now):
+                    continue
+                if str(l.get("domain") or "").upper() == dom:
+                    continue
+                try:
+                    lg = {int(g) for g in (l.get("gpus") or [])
+                          if not isinstance(g, bool)}
+                except (TypeError, ValueError):
+                    continue
+                if rgpu not in lg:
+                    continue
+                target = l
+                break
+            if target is not None:
+                try:
+                    lease_gpus = sorted(
+                        int(g) for g in (target.get("gpus") or [])
+                        if not isinstance(g, bool))
+                except (TypeError, ValueError):
+                    lease_gpus = []
+                yields[rule_key] = {
+                    "server_id": rsid,
+                    "gpu": rgpu,
+                    "lease_id": str(target.get("lease_id") or ""),
+                    "epoch": int(target.get("epoch") or 0),
+                    "domain": str(target.get("domain") or "").upper(),
+                    "group_id": _cluster_stored_group_id(
+                        target.get("group_id")),
+                    "gpus": lease_gpus,
+                    "yield_to": str(rule.get("to") or
+                                    f"{dom}/{','.join(sorted(models))}"),
+                    "reason": "mineru_priority",
+                }
+    old_keys = set(_cluster_priority_yields)
+    new_keys = set(yields)
+    for k in sorted(new_keys - old_keys, key=str):
+        y = yields[k]
+        logger.info(
+            "GPU 优先级让路: server=%s gpu=%s lease=%s domain=%s gpus=%s -> %s",
+            y["server_id"], y["gpu"], y["lease_id"], y["domain"],
+            y["gpus"], y["yield_to"])
+    for k in sorted(old_keys - new_keys, key=str):
+        old = _cluster_priority_yields.get(k) or {}
+        logger.info(
+            "GPU 优先级让路解除: server=%s gpu=%s lease=%s domain=%s",
+            old.get("server_id"), old.get("gpu"), old.get("lease_id"),
+            old.get("domain"))
+    _cluster_priority_yields.clear()
+    _cluster_priority_yields.update(copy.deepcopy(yields))
+    _cluster_priority_reservations.clear()
+    _cluster_priority_reservations.update(reservations)
+    return copy.deepcopy(_cluster_priority_yields), set(reservations)
+
+
+def _priority_refresh_state(now=None):
+    snap = _priority_placement_waiters_snapshot()
+    with _cluster_cv:
+        return _priority_recompute_yields_locked(
+            now=now, placement_waiters=snap if snap is not None else None)
+
+
+def _priority_on_placement_unserved(waiters):
+    with _cluster_cv:
+        _priority_recompute_yields_locked(placement_waiters=waiters)
+
+
+def _priority_refresh_published_locked(now=None):
+    """在 _cluster_cv 内读取 manager 无锁发布快照并重算优先级。
+
+    锁序：只取 manager._pub_lock，不取 manager._lock，避免与
+    manager._lock -> _cluster_cv 路径形成 ABBA；同时消除 waiter 入队与
+    异步回调之间的陈旧窗口。
+    """
+    mgr = globals().get("_placement_manager_instance")
+    snap = None
+    if mgr is not None:
+        fn = getattr(mgr, "published_waiter_snapshot", None)
+        if callable(fn):
+            try:
+                snap = fn()
+            except Exception:
+                logger.warning("读取已发布 placement 等待者失败", exc_info=True)
+    return _priority_recompute_yields_locked(
+        now=now, placement_waiters=snap if snap is not None else None)
+
+
+def _priority_adopt_guard(p, lease):
+    """adopt 阶段中心守卫：低优先级 placement 在让路/保留期间拒绝首次接单。
+
+    placement 已 adopted（响应丢失后的幂等重试）直接放行。
+    """
+    if not isinstance(p, dict) or p.get("adopted"):
+        return ""
+    dom = str(p.get("domain") or "").upper()
+    model = str(p.get("model") or "")
+    sid = str(p.get("server_id") or "")
+    if not sid and isinstance(lease, dict):
+        sid = str(lease.get("server_id") or "")
+    gpus = p.get("gpus")
+    if not isinstance(gpus, (list, tuple, set)) and isinstance(lease, dict):
+        gpus = lease.get("gpus")
+    with _cluster_cv:
+        _priority_refresh_published_locked(now=time.time())
+        reservations = set(_cluster_priority_reservations)
+    if _priority_rule_blocked_for_request_locked(
+            sid, dom, gpus or [], model=model,
+            reservations=reservations):
+        return "GPU 优先级让路中，拒绝低优先级租约 adopt"
+    return ""
+
+
+def _priority_rule_blocked_for_request_locked(server_id, domain, gpus,
+                                              model=None, reservations=None):
+    """当前请求是否被 GPU 优先级保留挡在规则 GPU 外（低优先级才受挡）。"""
+    res = _cluster_priority_reservations if reservations is None else reservations
+    if not res:
+        return False
+    try:
+        gset = {int(g) for g in (gpus or []) if not isinstance(g, bool)}
+    except (TypeError, ValueError):
+        gset = set()
+    for key in res:
+        rule = _GPU_PRIORITY_RULES.get(key) if isinstance(
+            _GPU_PRIORITY_RULES, dict) else None
+        if not isinstance(rule, dict):
+            continue
+        if _priority_rule_matches(rule, domain, model):
+            continue
+        try:
+            rsid, rgpu = str(key[0]), int(key[1])
+        except (TypeError, ValueError, IndexError):
+            continue
+        if str(server_id or "") == rsid and rgpu in gset:
+            return True
+    return False
+
+
+def _priority_is_high_waiter_locked(w, reservations):
+    if not isinstance(w, dict) or not reservations:
+        return False
+    try:
+        gset = {int(g) for g in (w.get("gpus") or [])
+                if not isinstance(g, bool)}
+    except (TypeError, ValueError):
+        gset = set()
+    sid = str(w.get("server_id") or "")
+    dom = str(w.get("domain") or "").upper()
+    for key in reservations:
+        rule = _GPU_PRIORITY_RULES.get(key) if isinstance(
+            _GPU_PRIORITY_RULES, dict) else None
+        if not isinstance(rule, dict):
+            continue
+        if not _priority_rule_matches(rule, dom, None):
+            continue
+        try:
+            rsid, rgpu = str(key[0]), int(key[1])
+        except (TypeError, ValueError, IndexError):
+            continue
+        if sid == rsid and rgpu in gset:
+            return True
+    return False
+
 
 def _cluster_group_id(raw):
     """规范化/校验租约组标识；省略（None）使用默认组 default。"""
@@ -20022,9 +20409,14 @@ def _cluster_release_locked(lease_id, epoch=None):
 
 
 def _cluster_dispatch_waiters_locked():
-    """回填：按 enqueued_at 顺序，能放下的就授予。"""
+    """回填：GPU 优先级保留的高优先级 waiter 优先，其后按 enqueued_at。"""
     changed = False
-    ordered = sorted(_cluster_waiters, key=lambda w: w["enqueued_at"])
+    _priority_refresh_published_locked(now=time.time())
+    _priority_res = set(_cluster_priority_reservations)
+    ordered = sorted(
+        _cluster_waiters,
+        key=lambda w: (0 if _priority_is_high_waiter_locked(
+            w, _priority_res) else 1, w["enqueued_at"]))
     remain = []
     for w in ordered:
         if w["lease"] is not None:
@@ -20051,6 +20443,11 @@ def _cluster_dispatch_waiters_locked():
         if blocked:
             remain.append(w)
             continue
+        if _priority_rule_blocked_for_request_locked(
+                w["server_id"], w["domain"], w["gpus"],
+                reservations=_priority_res):
+            remain.append(w)
+            continue
         if w["gpus"] and w["gpus"] <= set(_cluster_free_gpus(w["server_id"])):
             l = _cluster_grant(
                 w["server_id"], w["domain"], w["gpus"], w["workers"],
@@ -20060,6 +20457,7 @@ def _cluster_dispatch_waiters_locked():
             changed = True
         remain.append(w)
     _cluster_waiters[:] = remain
+    _priority_refresh_published_locked(now=time.time())
     if changed:
         _cluster_cv.notify_all()
     return changed
@@ -20131,6 +20529,10 @@ def _cluster_sweep_once(now=None):
         _cluster_dispatch_waiters_locked()
     _cluster_placement_notify()
     try:
+        _priority_refresh_state(now=now)
+    except Exception:
+        logger.warning("GPU 优先级让路刷新失败", exc_info=True)
+    try:
         _placement_lease_cleanup_flush_pending(now)
     except Exception:
         logger.warning(
@@ -20179,6 +20581,8 @@ def _cluster_acquire(server_id, domain, gpus, workers, mem, ttl_s, wait_s,
         raise ValueError(f"gpus 必须属于受管卡 {sorted(managed)}")
     workers = int(workers or 0)
     mem = int(mem or 0)
+    # 锁序：manager._lock -> _cluster_cv；先取 placement waiters 快照再进中心锁
+    p_waiters = _priority_placement_waiters_snapshot()
     with _cluster_cv:
         _cluster_ensure()
         # 先处理同域过期租约，避免 sweeper 间隙复用。
@@ -20187,6 +20591,8 @@ def _cluster_acquire(server_id, domain, gpus, workers, mem, ttl_s, wait_s,
             if l["server_id"] != server_id or l["domain"] != domain:
                 continue
             _cluster_expire_locked(l, now)
+        _priority_yields, _priority_res = _priority_recompute_yields_locked(
+            now=now, placement_waiters=p_waiters)
         # 同域未确认释放的租约（任意组）保守阻断新 acquire，不入队；
         # 该检查必须先于同组 active 幂等复用，避免同域 unknown 期间返回 200。
         if any(l["server_id"] == server_id and l["domain"] == domain
@@ -20194,11 +20600,16 @@ def _cluster_acquire(server_id, domain, gpus, workers, mem, ttl_s, wait_s,
                for l in _cluster_leases.values()):
             raise ValueError("同域存在未确认释放的租约")
         # 同组已有 active 租约：同形状幂等返回；形状不同原子 400，不改旧组。
-        for l in _cluster_leases.values():
+        # GPU 优先级让路/保留期间，低优先级域不得复用 71 GPU0 active 租约。
+        for l in list(_cluster_leases.values()):
             if (l["server_id"] != server_id or l["domain"] != domain
                     or _cluster_stored_group_id(l.get("group_id")) != gid
                     or l["state"] != "active"):
                 continue
+            if _priority_rule_blocked_for_request_locked(
+                    server_id, domain, gpus,
+                    reservations=_priority_res):
+                break
             if (l["gpus"] == gpus and int(l["workers"]) == workers
                     and int(l["mem_budget_mb"]) == mem):
                 # 复用已有 active 租约时顺延 TTL，避免缓存租约临近过期时
@@ -20222,6 +20633,8 @@ def _cluster_acquire(server_id, domain, gpus, workers, mem, ttl_s, wait_s,
                 except Exception:
                     logger.warning("复用租约续期写入失败 lease=%s",
                                    l.get("lease_id"), exc_info=True)
+                _priority_recompute_yields_locked(
+                    now=time.time(), placement_waiters=None)
                 return l
             raise ValueError("同组已有租约但形状不一致")
         # 同组并发/重试共享本组 waiter；不同组各自独立，不得合并/求并集。
@@ -20240,9 +20653,14 @@ def _cluster_acquire(server_id, domain, gpus, workers, mem, ttl_s, wait_s,
                 raise ValueError("同组已有等待请求但形状不一致")
             w["refs"] = int(w.get("refs") or 0) + 1
         else:
-            if _cluster_free_gpus(server_id, gpus):
-                return _cluster_grant(
+            blocked_priority = _priority_rule_blocked_for_request_locked(
+                server_id, domain, gpus, reservations=_priority_res)
+            if not blocked_priority and _cluster_free_gpus(server_id, gpus):
+                lease = _cluster_grant(
                     server_id, domain, gpus, workers, mem, ttl_s, gid)
+                _priority_recompute_yields_locked(
+                    now=time.time(), placement_waiters=None)
+                return lease
             w = {"id": "req-" + uuid.uuid4().hex[:12],
                  "server_id": server_id, "domain": domain,
                  "group_id": gid, "gpus": set(gpus),
@@ -20250,6 +20668,10 @@ def _cluster_acquire(server_id, domain, gpus, workers, mem, ttl_s, wait_s,
                  "enqueued_at": time.time(), "lease": None,
                  "ttl_s": int(ttl_s or 0), "refs": 1}
             _cluster_waiters.append(w)
+            # 高优先级请求尚未获租约：立即重算 reservation/yield，
+            # 让 71 GPU0 上低优先级租约让路并阻断新 placement。
+            _priority_recompute_yields_locked(
+                now=time.time(), placement_waiters=None)
         deadline = time.time() + max(0.0, float(wait_s or 0))
         while w["lease"] is None and time.time() < deadline:
             _cluster_cv.wait(min(1.0, max(0.05, deadline - time.time())))
@@ -20263,12 +20685,18 @@ def _cluster_acquire(server_id, domain, gpus, workers, mem, ttl_s, wait_s,
             except ValueError:
                 pass
         if lease is None:
+            _priority_recompute_yields_locked(
+                now=time.time(), placement_waiters=None)
             raise TimeoutError("等待 GPU 租约超时")
         # 共享 waiter 的其它订阅者可能已先返回并释放该租约；必须在锁内
         # 确认仍是当前 active 租约后才可返回，禁止返回 released/unknown 等。
         if (lease.get("state") != "active"
                 or _cluster_leases.get(lease.get("lease_id")) is not lease):
+            _priority_recompute_yields_locked(
+                now=time.time(), placement_waiters=None)
             raise TimeoutError("等待的 GPU 租约已释放或失效")
+        _priority_recompute_yields_locked(
+            now=time.time(), placement_waiters=None)
         return lease
 
 
@@ -20858,18 +21286,24 @@ def _get_placement_manager():
                 queue_timeout=lambda: _queue_timeout(),
                 placement_ttl_s=_CLUSTER_PLACEMENT_TTL_S,
                 adopted_placement_ttl_s=_CLUSTER_ADOPTED_PLACEMENT_TTL_S,
-                pump_workers=1)
+                pump_workers=1,
+                unserved_fn=_priority_on_placement_unserved,
+                adopt_guard_fn=_priority_adopt_guard)
         return _placement_manager_instance
 
 
 def _cluster_placement_reset_state():
-    global _placement_manager_instance
+    global _placement_manager_instance, _cluster_priority_pw_version
     old = None
     with _placement_manager_lock:
         old = _placement_manager_instance
         _placement_manager_instance = None
         with _cluster_cv:
             _cluster_lease_shapes.clear()
+            _cluster_priority_pw.clear()
+            _cluster_priority_pw_version = -1
+            _cluster_priority_yields.clear()
+            _cluster_priority_reservations.clear()
         with _PLACEMENT_CYCLE_LOCK:
             _PLACEMENT_CYCLE.clear()
     try:
@@ -21229,6 +21663,18 @@ def _cluster_heartbeat_put(server_id: str, req: dict) -> dict:
     _cluster_placement_notify()
     out = {"ok": True}
     try:
+        yields, _res = _priority_refresh_state()
+        # 成功计算后始终显式返回该服务器全部让路条目（可为空列表），
+        # 节点仅在字段存在且为列表时 reconcile；缺字段（旧中心/异常）
+        # 保持节点当前让路状态，避免中心异常时误解让路恢复接单。
+        out["yield_leases"] = [
+            copy.deepcopy(y) for y in yields.values()
+            if isinstance(y, dict)
+            and str(y.get("server_id") or "") == sid
+        ]
+    except Exception:
+        logger.warning("心跳计算 GPU 优先级让路失败", exc_info=True)
+    try:
         if dom == "TTS" and _placement_manager_instance is not None:
             if _placement_manager_instance.waiting_other_domain("TTS", sid):
                 out["release_idle"] = True
@@ -21358,6 +21804,7 @@ def _cluster_placement_candidates(domain, model, *, now=None,
         return []
     allowed_servers = placement.input_server_set(input_servers)
     cycle_scope = _placement_cycle_scope(allowed_servers)
+    _priority_yields, _priority_res = _priority_refresh_state(now=now)
     if placement_occupancy is None:
         placement_occupancy = _cluster_inflight_placement_occupancy(now)
     leases = _cluster_candidate_leases_snapshot()
@@ -21452,6 +21899,11 @@ def _cluster_placement_candidates(domain, model, *, now=None,
             except (TypeError, ValueError):
                 continue
             if not group_gpus or group_workers <= 0 or group_capacity <= 0:
+                continue
+            # GPU 优先级保留：低优先级域不得占用保留给 MinerU 的 GPU 组
+            if _priority_rule_blocked_for_request_locked(
+                    sid, dom, group_gpus, model=model,
+                    reservations=_priority_res):
                 continue
             lease_shape = placement.lease_shape_for_gpus(
                 sorted(group_gpus))
@@ -26935,7 +27387,8 @@ def _tts_audio_response(body):
 # 0.39.83 Task7：placement 预分配租约按 lease_id/group_id 管理多个不可变组；
 # `_TTS_LEASE` 仅保留为历史 default acquire 路径的 legacy 槽位，组路径不得串写。
 _TTS_LEASE = {"id": "", "epoch": 0, "expires": 0.0, "users": 0,
-              "acquiring": False, "releasing": False, "release_token": ""}
+              "acquiring": False, "releasing": False, "release_token": "",
+              "yielding": False, "yielding_to": None, "idle_since": None}
 _TTS_GROUPS = {}          # lease_id -> group lease entry (adopt 后持久组)
 _TTS_LEASE_LOCK = threading.Lock()
 _TTS_LEASE_CV = threading.Condition(_TTS_LEASE_LOCK)
@@ -29075,6 +29528,204 @@ def _node_domain_observation(deadline=None, clock=None):
     return out
 
 
+_NODE_PENDING_YIELDS = {}
+_NODE_PENDING_YIELDS_LOCK = threading.RLock()
+
+
+def _node_pending_yield_for(domain, lease_id, epoch):
+    try:
+        key = (str(domain or "").upper(), str(lease_id or ""), int(epoch))
+    except (TypeError, ValueError):
+        return None
+    with _NODE_PENDING_YIELDS_LOCK:
+        return _NODE_PENDING_YIELDS.get(key)
+
+
+def _node_apply_yield_leases(entries):
+    """应用中心心跳响应的服务器级让路列表。
+
+    entries 为 None/非 list 时保持当前让路状态（fail-closed，不误解让路）；
+    空列表表示当前无让路，清除所有受管域 yielding 并恢复接单。
+    """
+    if not isinstance(entries, list):
+        logger.warning("yield_leases 响应非法，保持现有让路状态")
+        return
+    valid = []
+    pending = {}
+    for item in entries:
+        if not isinstance(item, dict):
+            continue
+        dom = str(item.get("domain") or "").upper()
+        if dom not in ("TTS", "IMG", "VID", "ASR"):
+            continue
+        lid = str(item.get("lease_id") or "")
+        epoch = item.get("epoch")
+        if not lid or isinstance(epoch, bool):
+            continue
+        try:
+            ep = int(epoch)
+        except (TypeError, ValueError):
+            continue
+        to = str(item.get("yield_to") or "OCR/mineru")
+        valid.append(item)
+        pending[(dom, lid, ep)] = to
+    with _NODE_PENDING_YIELDS_LOCK:
+        _NODE_PENDING_YIELDS.clear()
+        _NODE_PENDING_YIELDS.update(pending)
+    _tts_apply_yield_leases(valid)
+    _img_apply_yield_leases("IMG", valid)
+    _img_apply_yield_leases("VID", valid)
+    _asr_apply_yield_leases(valid)
+
+
+def _node_yield_targets(entries, domain):
+    dom = str(domain or "").upper()
+    targets = {}
+    if not isinstance(entries, list):
+        return None
+    for item in entries:
+        if not isinstance(item, dict):
+            continue
+        if str(item.get("domain") or "").upper() != dom:
+            continue
+        lid = str(item.get("lease_id") or "")
+        epoch = item.get("epoch")
+        if not lid or isinstance(epoch, bool):
+            continue
+        try:
+            ep = int(epoch)
+        except (TypeError, ValueError):
+            continue
+        targets[(lid, ep)] = str(item.get("yield_to") or "OCR/mineru")
+    return targets
+
+
+def _tts_apply_yield_leases(entries):
+    targets = _node_yield_targets(entries, "TTS")
+    if targets is None:
+        return
+    with _TTS_LEASE_CV:
+        changed = False
+        for entry in list(_TTS_GROUPS.values()):
+            if not isinstance(entry, dict):
+                continue
+            if (entry.get("orphan_only") or entry.get("stopping")
+                    or entry.get("releasing") or entry.get("center_released")):
+                continue
+            try:
+                key = (str(entry.get("id") or ""),
+                       int(entry.get("epoch") or 0))
+            except (TypeError, ValueError):
+                continue
+            if key in targets:
+                if not entry.get("yielding"):
+                    entry["_yield_prev_accepting"] = entry.get(
+                        "accepting", True)
+                    entry["yielding"] = True
+                entry["yielding_to"] = targets[key]
+                if entry.get("accepting", True) is not False:
+                    entry["accepting"] = False
+                changed = True
+            elif entry.get("yielding"):
+                entry["yielding"] = False
+                entry["yielding_to"] = None
+                prev = entry.pop("_yield_prev_accepting", True)
+                if not (entry.get("stopping") or entry.get("releasing")):
+                    entry["accepting"] = bool(prev)
+                changed = True
+        # legacy single-slot _TTS_LEASE 同样按 lease_id/epoch 让路
+        lid = str(_TTS_LEASE.get("id") or "")
+        try:
+            ep = int(_TTS_LEASE.get("epoch") or 0)
+        except (TypeError, ValueError):
+            ep = 0
+        key = (lid, ep)
+        if lid and key in targets:
+            if not _TTS_LEASE.get("yielding"):
+                _TTS_LEASE["yielding"] = True
+                changed = True
+            _TTS_LEASE["yielding_to"] = targets[key]
+        elif _TTS_LEASE.get("yielding"):
+            _TTS_LEASE["yielding"] = False
+            _TTS_LEASE["yielding_to"] = None
+            changed = True
+        if changed:
+            _TTS_LEASE_CV.notify_all()
+
+
+def _img_apply_yield_leases(domain, entries):
+    dom = str(domain or "").upper()
+    targets = _node_yield_targets(entries, dom)
+    if targets is None:
+        return
+    with _IMG_GROUPS_LOCK:
+        for entry in list(_IMG_GROUPS.values()):
+            if not isinstance(entry, dict):
+                continue
+            if str(entry.get("domain") or "IMG").upper() != dom:
+                continue
+            if (entry.get("orphan_only") or entry.get("stopping")
+                    or entry.get("releasing") or entry.get("release_pending")
+                    or entry.get("center_released")):
+                continue
+            try:
+                key = (str(entry.get("id") or ""),
+                       int(entry.get("epoch") or 0))
+            except (TypeError, ValueError):
+                continue
+            if key in targets:
+                if not entry.get("yielding"):
+                    entry["_yield_prev_accepting"] = entry.get(
+                        "accepting", True)
+                    entry["yielding"] = True
+                    _img_group_bump_locked(entry)
+                entry["yielding_to"] = targets[key]
+                if entry.get("accepting", True) is not False:
+                    entry["accepting"] = False
+            elif entry.get("yielding"):
+                entry["yielding"] = False
+                entry["yielding_to"] = None
+                prev = entry.pop("_yield_prev_accepting", True)
+                if not (entry.get("stopping") or entry.get("releasing")):
+                    entry["accepting"] = bool(prev)
+                _img_group_bump_locked(entry)
+
+
+def _asr_apply_yield_leases(entries):
+    targets = _node_yield_targets(entries, "ASR")
+    if targets is None:
+        return
+    with _ASR_GROUPS_LOCK:
+        for entry in list(_ASR_GROUPS.values()):
+            if not isinstance(entry, dict):
+                continue
+            if (entry.get("orphan_only") or entry.get("stopping")
+                    or entry.get("releasing") or entry.get("release_pending")
+                    or entry.get("center_released")):
+                continue
+            try:
+                key = (str(entry.get("id") or ""),
+                       int(entry.get("epoch") or 0))
+            except (TypeError, ValueError):
+                continue
+            if key in targets:
+                if not entry.get("yielding"):
+                    entry["_yield_prev_accepting"] = entry.get(
+                        "accepting", True)
+                    entry["yielding"] = True
+                    _asr_group_bump_locked(entry)
+                entry["yielding_to"] = targets[key]
+                if entry.get("accepting", True) is not False:
+                    entry["accepting"] = False
+            elif entry.get("yielding"):
+                entry["yielding"] = False
+                entry["yielding_to"] = None
+                prev = entry.pop("_yield_prev_accepting", True)
+                if not (entry.get("stopping") or entry.get("releasing")):
+                    entry["accepting"] = bool(prev)
+                _asr_group_bump_locked(entry)
+
+
 def _cluster_heartbeat_once(deadline=None, clock=None):
     """被动发送一轮域心跳；网络/鉴权/中心故障只限频记录，不抛出、不控制。"""
     clock = clock or time.monotonic
@@ -29101,6 +29752,13 @@ def _cluster_heartbeat_once(deadline=None, clock=None):
         try:
             hb_resp = _center_lease_post("/api/cluster/lease/heartbeat", payload,
                                          timeout=timeout)
+            if (isinstance(hb_resp, dict)
+                    and "yield_leases" in hb_resp):
+                try:
+                    _node_apply_yield_leases(
+                        hb_resp.get("yield_leases"))
+                except Exception:
+                    logger.warning("应用 GPU 让路信号失败", exc_info=True)
             if (dom == "TTS" and isinstance(hb_resp, dict)
                     and hb_resp.get("release_idle") is True):
                 try:
@@ -29947,11 +30605,13 @@ def _tts_lease_acquire(wait_s=600, observe_wait=False):
                         _TTS_LEASE_CV.wait(min(1.0, left))
                         continue
                     if (_TTS_LEASE["id"]
+                            and not _TTS_LEASE.get("yielding")
                             and time.time() < _TTS_LEASE["expires"]
                             and _tts_lease_token() not in _TTS_LEASE.get(
                                 "late_releases", {})):
                         _TTS_LEASE["users"] = int(
                             _TTS_LEASE.get("users") or 0) + 1
+                        _TTS_LEASE["idle_since"] = None
                         _tts_lease_start_renewer_locked()
                         return _tts_lease_token()
                     _TTS_LEASE["acquiring"] = True
@@ -29992,7 +30652,8 @@ def _tts_lease_acquire(wait_s=600, observe_wait=False):
                     _TTS_LEASE.update(id=lid, epoch=epoch,
                                       expires=float(d.get("expires_at") or
                                                     time.time() + 1800),
-                                      users=users)
+                                      users=users, yielding=False,
+                                      yielding_to=None, idle_since=None)
                     _tts_lease_start_renewer_locked()
                     token = _tts_lease_token()
                 else:
@@ -30370,7 +31031,9 @@ def _tts_lease_finish_release(lid, ep):
         if _TTS_LEASE.get("release_token") != f"{lid}:{ep}":
             return
         if (_TTS_LEASE["id"] == lid and int(_TTS_LEASE["epoch"]) == ep):
-            _TTS_LEASE.update(id="", epoch=0, expires=0.0, users=0)
+            _TTS_LEASE.update(id="", epoch=0, expires=0.0, users=0,
+                              yielding=False, yielding_to=None,
+                              idle_since=None)
         _TTS_LEASE["releasing"] = False
         _TTS_LEASE["release_token"] = ""
         _TTS_LEASE.pop("hold_token", None)
@@ -30465,9 +31128,17 @@ def _tts_lease_put(token):
         else:
             _TTS_LEASE["users"] = max(0, int(_TTS_LEASE.get("users") or 0) - 1)
             if _TTS_LEASE["users"] > 0:
+                _TTS_LEASE["idle_since"] = None
+                return
+            if (_TTS_LEASE.get("yielding")
+                    and _GROUP_IDLE_RELEASE_S > 0):
+                if _TTS_LEASE.get("idle_since") is None:
+                    _TTS_LEASE["idle_since"] = time.monotonic()
+                _TTS_LEASE_CV.notify_all()
                 return
             _TTS_LEASE["releasing"] = True
             _TTS_LEASE["release_token"] = f"{lid}:{ep}"
+            _TTS_LEASE["idle_since"] = None
             _TTS_LEASE_CV.notify_all()
     if group_entry is not None:
         _tts_group_start_release_retry(group_entry)
@@ -31064,7 +31735,8 @@ def _tts_group_idle_eligible_locked(entry):
         return False
     if (entry.get("stopping") or entry.get("releasing")
             or entry.get("center_released")
-            or entry.get("accepting", True) is False):
+            or (entry.get("accepting", True) is False
+                and not entry.get("yielding"))):
         return False
     return _group_idle_int_zero(entry, ("model_active", "model_pending"))
 
@@ -31103,9 +31775,17 @@ def _tts_group_new_entry_locked(lid, ep, exp, meta, specs, users=1,
         "switch_hold_tokens": {},
         "hold_token": None, "operation_id": None, "center_released": None,
         "idle_since": None,
+        "yielding": False, "yielding_to": None,
         "placement_id": str(meta.get("placement_id") or ""),
         "created": time.time(),
     }
+    pend = (None if orphan_only else
+            _node_pending_yield_for("TTS", lid, ep))
+    if pend:
+        entry["_yield_prev_accepting"] = entry.get("accepting", True)
+        entry["yielding"] = True
+        entry["yielding_to"] = pend
+        entry["accepting"] = False
     key = str(store_key) if store_key is not None else str(lid)
     if store_key is not None:
         entry["_store_key"] = key
@@ -31611,6 +32291,23 @@ def _node_legacy_placement_blocked(domain):
         return False
     dom = str(domain or "").upper()
 
+    # 任一域组处于优先级让路时，禁止所有无 placement 的 legacy 请求进入
+    # （跨域 legacy 会触发停服/释放路径，可能抢占正在 15 秒退租的让路组）。
+    with _TTS_LEASE_CV:
+        if any(isinstance(e, dict) and e.get("yielding")
+               for e in _TTS_GROUPS.values()):
+            return True
+        if (_TTS_LEASE.get("id") and _TTS_LEASE.get("yielding")):
+            return True
+    with _IMG_GROUPS_LOCK:
+        if any(isinstance(e, dict) and e.get("yielding")
+               for e in _IMG_GROUPS.values()):
+            return True
+    with _ASR_GROUPS_LOCK:
+        if any(isinstance(e, dict) and e.get("yielding")
+               for e in _ASR_GROUPS.values()):
+            return True
+
     def _active_entry(e):
         if not isinstance(e, dict):
             return False
@@ -31625,7 +32322,7 @@ def _node_legacy_placement_blocked(domain):
             return True
         # 15 秒空闲宽限期内中心租约仍 active 且模型/worker 仍驻留，legacy
         # 请求不得进入抢占/复用本组 GPU；到期释放或新请求复用会清除该状态。
-        if e.get("idle_since") is not None:
+        if e.get("idle_since") is not None or e.get("yielding"):
             return True
         return bool(e.get("releasing") or e.get("stopping"))
 
@@ -31765,19 +32462,22 @@ def _tts_release_idle_cached_groups():
         for key, entry in _TTS_GROUPS.items():
             if (entry.get("users") or entry.get("active")
                     or entry.get("pending")
-                    or entry.get("stopping") or entry.get("releasing")):
+                    or entry.get("stopping") or entry.get("releasing")
+                    or entry.get("yielding")):
+                # yielding 组由 0.40.21 既有 15 秒空闲退租负责，不因旧
+                # release_idle 信号跳过 15 秒立即释放
                 continue
             if entry.get("id"):
                 keys.append(entry.get("group_id") or entry.get("id"))
     for gid in keys:
         try:
-            _tts_group_request_release(gid)
+            _tts_group_request_release(gid, respect_yielding=True)
         except Exception:
             logger.warning("释放空闲 TTS 缓存组失败 %s", gid, exc_info=True)
     return len(keys)
 
 
-def _tts_group_request_release(group_id_or_lid):
+def _tts_group_request_release(group_id_or_lid, respect_yielding=False):
     """停止组新放置；仅当组引用/active/pending 全 0 时才启动整组释放重试。"""
     ready_entry = None
     with _TTS_LEASE_CV:
@@ -31788,6 +32488,8 @@ def _tts_group_request_release(group_id_or_lid):
                     entry = item
                     break
         if entry is None:
+            return False
+        if respect_yielding and entry.get("yielding"):
             return False
         entry["accepting"] = False
         entry["stopping"] = True
@@ -31818,7 +32520,29 @@ def _tts_idle_release_sweep(now=None):
         grace = 15.0
     now = time.monotonic() if now is None else float(now)
     candidates = []
+    legacy_ready = None
     with _TTS_LEASE_CV:
+        lid_leg = str(_TTS_LEASE.get("id") or "")
+        try:
+            ep_leg = int(_TTS_LEASE.get("epoch") or 0)
+        except (TypeError, ValueError):
+            ep_leg = 0
+        if (lid_leg
+                and not _TTS_LEASE.get("releasing")
+                and not _TTS_LEASE.get("acquiring")
+                and int(_TTS_LEASE.get("users") or 0) == 0
+                and (_TTS_LEASE.get("yielding")
+                     or _TTS_LEASE.get("idle_since") is not None)):
+            idle_leg = _TTS_LEASE.get("idle_since")
+            if (isinstance(idle_leg, bool)
+                    or not isinstance(idle_leg, (int, float))):
+                _TTS_LEASE["idle_since"] = now
+            elif now - float(idle_leg) >= grace:
+                _TTS_LEASE["releasing"] = True
+                _TTS_LEASE["release_token"] = f"{lid_leg}:{ep_leg}"
+                _TTS_LEASE["idle_since"] = None
+                _TTS_LEASE_CV.notify_all()
+                legacy_ready = (lid_leg, ep_leg)
         for key, entry in list(_TTS_GROUPS.items()):
             if not isinstance(entry, dict):
                 continue
@@ -31827,7 +32551,8 @@ def _tts_idle_release_sweep(now=None):
                 continue
             if (entry.get("stopping") or entry.get("releasing")
                     or entry.get("center_released")
-                    or entry.get("accepting", True) is False):
+                    or (entry.get("accepting", True) is False
+                        and not entry.get("yielding"))):
                 entry["idle_since"] = None
                 continue
             if not _group_idle_int_zero(
@@ -31877,7 +32602,12 @@ def _tts_idle_release_sweep(now=None):
             _tts_group_start_release_retry(item)
         except Exception:
             logger.warning("TTS 空闲组释放重试启动失败", exc_info=True)
-    return len(ready)
+    if legacy_ready is not None:
+        try:
+            _tts_lease_start_release_retry(*legacy_ready)
+        except Exception:
+            logger.warning("TTS legacy 空闲租约释放重试启动失败", exc_info=True)
+    return len(ready) + (1 if legacy_ready is not None else 0)
 
 
 def _tts_local_profile_for_group(model, g):
@@ -35461,9 +36191,17 @@ def _img_group_new_entry_locked(meta, dom, plan, lid, ep, exp, users=1,
         "stop_in_progress": False,
         "release_reason": "orphan" if orphan_only else None,
         "idle_since": None,
+        "yielding": False, "yielding_to": None,
         "state_gen": 0,
         "orphan_only": bool(orphan_only), "created": time.time(),
     }
+    pend = (None if orphan_only else
+            _node_pending_yield_for(dom, lid, ep))
+    if pend:
+        entry["_yield_prev_accepting"] = entry.get("accepting", True)
+        entry["yielding"] = True
+        entry["yielding_to"] = pend
+        entry["accepting"] = False
     key = str(store_key) if store_key is not None else str(lid)
     if store_key is not None:
         entry["_store_key"] = key
@@ -36069,11 +36807,12 @@ def _img_adopt_placement(request, domain, model=None, backend=None):
                      if int(e.get("epoch") or 0) == int(ep)), None)
                 if entry is not None and (
                         entry.get("stop_in_progress")
+                        or entry.get("yielding")
                         or (entry.get("stopping") and entry.get("releasing")
                             and entry.get("release_reason")
                             in _IMG_STOP_RELEASE_REASONS)):
-                    # 中心 adopt 调用期间旧组进入停止释放：不得恢复后向已停/将停的
-                    # 服务发请求；保留原账本由释放流程收敛
+                    # 中心 adopt 调用期间旧组进入停止/优先级让路：不得恢复后向
+                    # 已停/将停/让路中的服务发请求；保留原账本由释放流程收敛
                     raise _ImgAdoptUncertain(409, "同租约组正在停止中，拒绝恢复")
                 if (entry is not None
                         and (entry.get("domain") != dom
@@ -36372,7 +37111,8 @@ def _img_idle_release_sweep(now=None):
                         or entry.get("release_pending")
                         or entry.get("center_released")
                         or entry.get("stop_in_progress")
-                        or entry.get("accepting", True) is False):
+                        or (entry.get("accepting", True) is False
+                            and not entry.get("yielding"))):
                     entry["idle_since"] = None
                     continue
                 if not _group_idle_int_zero(entry, ("model_users",)):
@@ -38510,9 +39250,17 @@ def _asr_group_new_entry_locked(meta, lid, ep, exp, users=1,
         "release_pending": False, "center_released": False,
         "release_reason": "orphan" if orphan_only else None,
         "idle_since": None,
+        "yielding": False, "yielding_to": None,
         "orphan_only": bool(orphan_only), "state_gen": 0,
         "created": time.time(),
     }
+    pend = (None if orphan_only else
+            _node_pending_yield_for("ASR", lid, ep))
+    if pend:
+        entry["_yield_prev_accepting"] = entry.get("accepting", True)
+        entry["yielding"] = True
+        entry["yielding_to"] = pend
+        entry["accepting"] = False
     key = str(store_key) if store_key is not None else str(lid)
     if store_key is not None:
         entry["_store_key"] = key
@@ -38878,6 +39626,8 @@ def _asr_group_install_adopt_locked(d, meta, server_id=""):
                 server_id=server_id)
         if existing.get("orphan_only") or existing.get("center_released"):
             raise HTTPException(503, "ASR 组已停止新放置")
+        if existing.get("yielding"):
+            raise HTTPException(503, "ASR 组正在让路，拒绝新请求")
         if (existing.get("domain") != "ASR"
                 or existing.get("group_id") != meta["group_id"]
                 or sorted(int(g) for g in (existing.get("gpus") or []))
@@ -39396,7 +40146,8 @@ def _asr_idle_release_sweep(now=None):
                 if (entry.get("releasing") or entry.get("stopping")
                         or entry.get("release_pending")
                         or entry.get("center_released")
-                        or entry.get("accepting", True) is False):
+                        or (entry.get("accepting", True) is False
+                            and not entry.get("yielding"))):
                     entry["idle_since"] = None
                     continue
                 if not _group_idle_int_zero(entry):
@@ -39440,6 +40191,8 @@ def _asr_groups_mark_unloaded(gpus=None):
     with _ASR_GROUPS_LOCK:
         for entry in _ASR_GROUPS.values():
             if entry.get("orphan_only"):
+                continue
+            if entry.get("yielding"):
                 continue
             if int(entry.get("users") or 0) != 0:
                 continue

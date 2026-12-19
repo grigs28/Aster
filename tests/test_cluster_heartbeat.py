@@ -213,7 +213,7 @@ class ClusterHeartbeatAuthTests(_TempDBTestCase):
         p = self._base_payload(server_id="srv-a", domain="img")
         r = self._admin_post(p)
         self.assertEqual(r.status_code, 200, r.text)
-        self.assertEqual(r.json(), {"ok": True})
+        self.assertEqual(r.json(), {"ok": True, "yield_leases": []})
         st = imagehub._cluster_status[("srv-a", "IMG")]
         self.assertEqual(st["server_id"], "srv-a")
         self.assertEqual(st["domain"], "IMG")
@@ -342,7 +342,7 @@ class ClusterHeartbeatAuthTests(_TempDBTestCase):
                                gpu_usage={"1": 2048})
         r = self._node_post(p, token="tok-a")
         self.assertEqual(r.status_code, 200, r.text)
-        self.assertEqual(r.json(), {"ok": True})
+        self.assertEqual(r.json(), {"ok": True, "yield_leases": []})
         self.assertIn(("srv-a", "VID"), imagehub._cluster_status)
         self.assertNotIn(("local", "VID"), imagehub._cluster_status)
         st = imagehub._cluster_status[("srv-a", "VID")]
@@ -463,7 +463,7 @@ class ClusterHeartbeatAuthTests(_TempDBTestCase):
         # 恰好 65536 字节合法 JSON 可接受
         r = self._node_raw(content=exact, headers=headers)
         self.assertEqual(r.status_code, 200, r.text)
-        self.assertEqual(r.json(), {"ok": True})
+        self.assertEqual(r.json(), {"ok": True, "yield_leases": []})
         self.assertIn(("srv-a", "IMG"), imagehub._cluster_status)
 
         # 65537 字节：413
@@ -529,7 +529,7 @@ class ClusterHeartbeatAuthTests(_TempDBTestCase):
                         b"a" * (n - n // 2), tail]
         self.assertEqual(sum(len(c) for c in exact_chunks), 65536)
         out = direct_call(exact_chunks)
-        self.assertEqual(out, {"ok": True})
+        self.assertEqual(out, {"ok": True, "yield_leases": []})
         self.assertIn(("srv-a", "IMG"), imagehub._cluster_status)
         self.assertEqual(len(self._db_rows()), 1)
 
@@ -737,7 +737,7 @@ class ClusterHeartbeatPersistenceTests(_TempDBTestCase):
                         imagehub, "db", side_effect=RuntimeError("db down")):
                     r = call(p)
                 self.assertEqual(r.status_code, 200, r.text)
-                self.assertEqual(r.json(), {"ok": True})
+                self.assertEqual(r.json(), {"ok": True, "yield_leases": []})
                 st = imagehub._cluster_status[(sid, "IMG")]
                 self.assertEqual(st["lease_id"], "lease-1")
                 self.assertEqual(st["active_jobs"], 1)
@@ -1923,7 +1923,7 @@ class ClusterModelHeartbeatTests(_TempDBTestCase):
         r = self._post_models(models=[hb], active_jobs=1, queue_depth=2,
                               oldest_wait_s=3.5)
         self.assertEqual(r.status_code, 200, r.text)
-        self.assertEqual(r.json(), {"ok": True})
+        self.assertEqual(r.json(), {"ok": True, "yield_leases": []})
         st = imagehub._cluster_status[("srv-a", "IMG")]
         # 域级字段保持原语义
         self.assertEqual(st["active_jobs"], 1)

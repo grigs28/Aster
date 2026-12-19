@@ -123,6 +123,10 @@ class PlacementQuotaExceeded(PlacementError):
     status_code = 429
 
 
+class PlacementUnavailable(PlacementError):
+    status_code = 503
+
+
 class PlacementStorageError(PlacementError):
     status_code = 503
 
@@ -510,11 +514,17 @@ class PlacementManager:
                  tombstone_queue_limit=64,
                  tombstone_flush_timeout_s=2.0,
                  orphan_max_attempts=None,
-                 orphan_retry_delay_s=0.5):
+                 orphan_retry_delay_s=0.5,
+                 unserved_fn=None, adopt_guard_fn=None):
         if not callable(candidates_fn) or not callable(acquire_fn):
             raise TypeError("candidates_fn/acquire_fn 必须可调用")
         self._candidates_fn = candidates_fn
         self._acquire_fn = acquire_fn
+        self._unserved_fn = unserved_fn
+        self._adopt_guard_fn = adopt_guard_fn
+        self._waiter_seq = 0
+        self._pub_lock = threading.Lock()
+        self._pub_snapshot = {"version": 0, "waiters": []}
         self._release_fn = release_fn
         self._lease_lookup_fn = lease_lookup_fn
         self._lease_tx_fn = lease_tx_fn
@@ -851,6 +861,68 @@ class PlacementManager:
                 out[key] = out.get(key, 0) + 1
             return out
 
+    def _build_waiter_snapshot_locked(self):
+        out = []
+        for w in self._waiters.values():
+            if not isinstance(w, dict):
+                continue
+            if w.get("cancelled") or w.get("assigned"):
+                continue
+            ins = w.get("input_servers")
+            if ins is not None:
+                try:
+                    ins = sorted(str(x) for x in ins)
+                except Exception:
+                    ins = None
+            ex = w.get("exclude")
+            ex_out = []
+            if ex:
+                try:
+                    for sid, gid in ex:
+                        ex_out.append([str(sid), gid if isinstance(gid, str)
+                                       else None])
+                    ex_out.sort(key=lambda x: (x[0], x[1] or ""))
+                except Exception:
+                    ex_out = []
+            out.append({
+                "placement_id": str(w.get("placement_id") or ""),
+                "domain": str(w.get("domain") or "").upper(),
+                "model": str(w.get("model") or ""),
+                "input_servers": ins,
+                "exclude": ex_out,
+            })
+        return {"version": int(self._waiter_seq), "waiters": out}
+
+    def _publish_waiter_snapshot_locked(self):
+        """持 self._lock 时发布无锁快照（仅取 _pub_lock，不反向取其它锁）。"""
+        snap = self._build_waiter_snapshot_locked()
+        with self._pub_lock:
+            self._pub_snapshot = snap
+        return snap
+
+    def published_waiter_snapshot(self):
+        """无 manager._lock 的已发布快照；供中心在 _cluster_cv 内安全读取。"""
+        with self._pub_lock:
+            return copy.deepcopy(self._pub_snapshot)
+
+    def waiter_snapshot(self):
+        """只读返回当前未分配/未取消的放置等待者摘要 + 单调版本号。"""
+        with self._lock:
+            return self._build_waiter_snapshot_locked()
+
+    def _emit_unserved(self):
+        fn = self._unserved_fn
+        if not callable(fn):
+            return
+        try:
+            snap = self.waiter_snapshot()
+        except Exception:
+            return
+        try:
+            fn(snap)
+        except Exception:
+            logger.warning("placement unserved callback failed", exc_info=True)
+
     def waiting_other_domain(self, domain, server_id=None):
         """是否有其它域的 placement 正在等待（用于通知节点释放空闲缓存）。"""
         dom = str(domain or "").upper()
@@ -1113,6 +1185,8 @@ class PlacementManager:
                     "attempts": 0,
                 }
                 self._waiters[pid] = w
+                self._waiter_seq += 1
+                self._publish_waiter_snapshot_locked()
                 from collections import deque as _deque
                 dq = self._wait_by_domain.get(dom)
                 if dq is None:
@@ -1128,6 +1202,9 @@ class PlacementManager:
             if claims:
                 self._schedule_release_claims(claims)
         self._schedule_pump()
+        # 入队即通知优先级观察者（带版本号），避免高优先级 waiter 在 pump
+        # 尚未运行时被旧快照覆盖或被低优先级抢占。
+        self._emit_unserved()
 
         if wait_val <= 0:
             if not fut.done() and not ready.done():
@@ -1239,6 +1316,12 @@ class PlacementManager:
                 or int(p.get("mem_budget_mb") or 0)
                 != data["mem_budget_mb"]):
             raise PlacementValidationError("placement 形状不匹配")
+        # 中心 GPU 优先级/让路守卫：只拦截首次接单；已 adopt 的幂等重试必须
+        # 继续放行，避免响应丢失重试被误判未接单导致租约滞留。
+        if callable(self._adopt_guard_fn) and not p.get("adopted"):
+            reason = self._adopt_guard_fn(p, lease)
+            if reason:
+                raise PlacementUnavailable(str(reason))
         # 新 adopt 引用出现：取消同租约待执行释放 claim 并清 pending
         self._cancel_pending_claims_for_lease_locked(p["lease_id"])
         if not p.get("adopted"):
@@ -1425,6 +1508,7 @@ class PlacementManager:
                     result["released"] = bool(outcomes[pid])
                 result["placement"] = self._public_placement(p2)
         self._flush_tombstones(sync=True)
+        self._emit_unserved()
         self._schedule_pump()
         return result
 
@@ -1528,6 +1612,7 @@ class PlacementManager:
                 result["retryable"] = p2["state"] == STATE_CENTER_ABORTED
                 result["placement"] = self._public_placement(p2)
         self._flush_tombstones(sync=True)
+        self._emit_unserved()
         self._schedule_pump()
         return result
 
@@ -1577,6 +1662,7 @@ class PlacementManager:
                 p_result = p
             result = self._public_placement(p_result) if p_result else None
         # 结束态释放了该 placement 的组占用；唤醒等待中的放置请求重新评估容量
+        self._emit_unserved()
         self._schedule_pump()
         return result
 
@@ -1831,6 +1917,7 @@ class PlacementManager:
                              and not w.get("cancelled"))
                 if still and w.get("wait_once"):
                     self._signal_waiter_ready(w)
+        self._emit_unserved()
         return progress
 
     def _fair_domain_order_locked(self):
@@ -1851,6 +1938,8 @@ class PlacementManager:
         pid = w.get("placement_id")
         if self._waiters.get(pid) is w:
             self._waiters.pop(pid, None)
+            self._waiter_seq += 1
+            self._publish_waiter_snapshot_locked()
         dom = w.get("domain")
         dq = self._wait_by_domain.get(dom)
         if dq is not None:
@@ -1897,6 +1986,7 @@ class PlacementManager:
                         p.get("lease_id"), claims)
         if claims:
             self._schedule_release_claims(claims)
+        self._emit_unserved()
         if defer_flush and queued_tombstone:
             # 异步超时路径由调用方在 raise 前 await 专用执行器完成持久化
             return True
@@ -1936,6 +2026,7 @@ class PlacementManager:
                 self._queue_tombstone_locked(p)
         self._flush_tombstones(sync=True)
         self._deliver_waiter(w, exc=exc)
+        self._emit_unserved()
 
     def _deliver_waiter(self, w, result=None, exc=None):
         loop = w.get("loop")
