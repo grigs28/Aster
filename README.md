@@ -1,6 +1,6 @@
 # Aster（原 ImageHub）
 
-> 2026-12-19：**MinerU 中心 placement 切换窗口已完成 Aster/管理员侧配合（版本仍 0.40.24 / Agent 0.7.4）**：MinerU 控制器切 `CENTER_PLACEMENT=1`/回环监听后，70/71 BFF 配 `IMAGEHUB_NODE_OBSERVE_SKIP_DOMAINS=PADDLEOCR,OCR` 并重启，OCR 心跳 70 GPU0/GPU1+71 GPU0 三条仅来自控制器；中心 71 `OCR.mineru.concurrency=2`；50 nginx `/mineru/` 改相对 301 到 `/ocr/mineru/`（保留 query，8443/8088 实测），匿名跟随 401、`mineru-ui-08` Key 跟随 200；新任务对象 owner 与 Key 一致。待 MinerU 控制器修复空闲停容器后 task 详情/ZIP 下载读路由 502（`upstream_unreachable`）后再联合完成 6 并发与 08 全流程验收。详见外部契约 §18 与 NOTICE。
+> 2026-12-19：**MinerU 中心 placement 切换窗口已完成 Aster/管理员侧配合（版本仍 0.40.24 / Agent 0.7.4）**：MinerU 控制器切 `CENTER_PLACEMENT=1`/回环监听后，70/71 BFF 配 `IMAGEHUB_NODE_OBSERVE_SKIP_DOMAINS=PADDLEOCR,OCR` 并重启，OCR 心跳 70 GPU0/GPU1+71 GPU0 三条仅来自控制器；中心 71 `OCR.mineru.concurrency=2`；50 nginx `/mineru/` 改相对 301 到 `/ocr/mineru/`（保留 query，8443/8088 实测），匿名跟随 401、`mineru-ui-08` Key 跟随 200；新任务对象 owner 与 Key 一致。MinerU 已完成 6 并发上传（70 4/71 2）；Aster 复验经中心 task 详情仍 502、ZIP 仍 400（控制器空闲停容器且未兼容 `object_id=<local_id>`），待控制器修复读路由后按 §17.2 第 6 项复验。详见外部契约 §18 与 NOTICE。
 
 > 2026-12-19：**0.40.24 已部署 50/71/70（2026-12-19，代码 HEAD `9e91110`，版本 `APP_VERSION=0.40.24`/`APP_BUILD=2026-12-19`；完整 pytest `10 failed / 2104 passed / 637 subtests`，失败恰为既有基线；Agent 仍 0.7.4）**：修复官方 Agent 签名清单 `proxy_ports` 漏 `5562`（现包含 5555/5562，version 0.40.24、ts 1797681647、sha256 `a1176ccc...` 已重签并部署），PA 可按契约恢复 `AUTO_UPDATE=1`；外部契约 §6 修正 vl/v6 同卡共享域级租约口径并新增 §16 Aster 回复 PA 实施方 10 项问题（含 BFF skip 变量、yield_leases 消费、workers=1、not_admitted/重试、长请求/TTL、health、切换验收）。本次未改 PA 节点临时配置/外部控制器程序；详见 NOTICE 与契约 §16。
 

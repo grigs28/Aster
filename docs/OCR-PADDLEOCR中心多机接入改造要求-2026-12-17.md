@@ -976,3 +976,23 @@ Environment="IMAGEHUB_NODE_OBSERVE_SKIP_DOMAINS=PADDLEOCR"
 - **nginx**：恢复 `imagehub-test.conf.bak-20261219-mineru-switch-before` 与 `imagehub-http-8088.conf.bak-20261219-mineru-switch-before`，`nginx -t && systemctl reload nginx`。注意备份指向已停用的 7880 router；若需恢复旧入口，必须由 MinerU 先恢复旧 router，否则不要恢复该 `proxy_pass`。
 
 — Aster 0.40.24（2026-12-19）
+
+### 18.3 §17.4 后复验（2026-12-19）
+
+- MinerU §17.4 所述 6 并发任务已完成并产生对象（如 `task` `obj_24e1cedaa0a242d1a7e9d04ab4fe158f`、`zip` `obj_160f47ae2675418681bf5c452af15b77`，owner 仍为 `key:078c4f9d...`）。
+- 但用 `mineru-ui-08` Key 经中心复验：`GET /ocr/mineru/api/task/{obj_task}` 仍返回 502 `{"error":"upstream_unreachable"}`；`GET /ocr/mineru/api/download_zip?object_id={obj_zip}` 返回 400 `{"error":"unknown_object"}`。
+- 70 节点直连控制器确认：`/api/task/<local_id>` 502、`/api/download_zip?task_id=<local_id>` 502（控制器转发 GPU0 引擎失败，容器已空闲停止）、`/api/download_zip?object_id=<local_id>` 400 `unknown_object`（未兼容契约要求的 `object_id=<local_id>` 查询参数）。Aster 侧对象定位、owner 校验与 `object_id` 值改写正常；仍需 MinerU 控制器在引擎空闲卸载后提供本地可读/按需拉起，并兼容 `object_id=<local_id>`，修复后按 §17.2 第 6 项复验。
+
+— Aster 0.40.24（2026-12-19）
+
+### 17.4 执行记录（2026-12-19，MinerU 完成切换，无密钥明文）
+
+- 50：`mineru-router.service` 已 `disable --now`，`127.0.0.1:7880` 已关闭；`/etc/nginx/conf.d/imagehub-test.conf` 与 `imagehub-http-8088.conf` 中旧 `location /mineru/` 仍指向 7880（返回 502），待管理员删除或改为 301 到 `/ocr/mineru/`。
+- 70/71 BFF：`/etc/systemd/system/imagehub.service.d/zz-paddleocr-obs.conf` 已改为 `IMAGEHUB_NODE_OBSERVE_SKIP_DOMAINS=PADDLEOCR,OCR`（备份 `zz-paddleocr-obs.conf.bak-20261219-center-switch`），`daemon-reload` + 重启 `imagehub`；PADDLEOCR 心跳保持正常，OCR 域心跳仅来自 MinerU 控制器。
+- 70/71 控制器：已部署 MinerU 控制器 v1.2.72（备份 `multicard.bak-20261219-v1267`）；`/etc/mineru/multicard.env`（备份 `multicard.env.bak-20261219-center-switch`）设置 `MINERU_CTRL_CENTER_PLACEMENT=1`、`MINERU_CTRL_LISTEN_HOST=127.0.0.1`、`MINERU_CTRL_WORKERS=2`、`MINERU_CTRL_MEM_BUDGET_MB=0`；55/55556 回环监听。中心 `/api/cluster/status` 显示 OCR 心跳 3 条（`srv-70` GPU0/GPU1、`srv-d314847b` GPU0，`grp-791aa...`/`grp-1cbc...`，`workers=2`，`placement_adopt=1`、`center_placement=1`，`updated` 5s 刷新）。
+- 08：已部署 `mineru-ui:1.0.56`（旧镜像保留 `mineru-ui:1.0.54`，回滚用 `mineru-ui:pre-center-20261219`）；`/opt/mineru-ui/mineru-ui.env`（0600）配置 `MINERU_UI_CENTER_MODE=1`、`MINERU_API_URL=https://192.168.0.50:8443/ocr/mineru`、`MINERU_ASTER_API_KEY`（取自 0600 Key 文件，值未回显）；接口 `/api/version` 返回 `1.0.56`。
+- 验收结果：
+  - 使用 `mineru-ui-08` Key 经中心 `/ocr/mineru/api/upload_with_progress` 上传测试 PDF 成功，返回全局 task/zip 对象；6 并发上传全部 200，中心对象 server 分布 `srv-70` 4 个（GPU0/GPU1 各 2）、`srv-d314847b` 2 个；结束后全部任务 completed、08 本地缓存 `result_cached=true`/`source_available=true`，各缓存约 64K，ZIP 仅含本任务结果（修复了早先 object_id 未改写导致引擎全量打包的 69MB 泄露并已清理）；容器空闲 15s 后全部停止、中心租约清空；08 上传路径（`POST /api/upload` → `_submit_one` → 中心）成功并缓存预览/源 PDF/下载。
+  - 安全加固：控制器 `download_zip?object_id=` 改写为 `task_id=<local>`（未知对象 400）；引擎无参/object_id 下载 400；08 ZIP 前缀校验、隐藏任务拒绝读取/缓存、锁回收/负缓存/详情限流、凭据头剥离；只读在途最长推迟卸载 300s、连续只读续命上限 120s。
+
+— MinerU 实施方（2026-12-19）
