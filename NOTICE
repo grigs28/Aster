@@ -1,5 +1,12 @@
 ImageHub
 
+2026-12-19  v0.40.24 官方 Agent 签名清单正式纳入 PaddleOCR 5562 代理端口：
+- 改动范围：`app.py`（`_agent_service_manifest` `proxy_ports` 增加 5562；`APP_VERSION=0.40.24`/`APP_BUILD=2026-12-19`，代码 HEAD `9e91110`，`feat/gpu-pool-p1`）、新增 `tests/test_agent_service_manifest_ports.py`、重签并部署官方 `agent-services.json`；不修改 Agent 二进制（仍 0.7.4 sha256 `2059c6834572...`）和外部 PA 控制器程序。
+- 问题：0.40.23 官方中心清单 `proxy_ports` 漏 5562（仅 PA 临时本地清单含 5562，且节点 `AUTO_UPDATE=0`）；若 PA 先恢复自动更新会用缺 5562 的官方清单覆盖本地，导致 `/agent/proxy/5562` 403。本次修复后官方清单 `version=0.40.24`、`ts=1797681647`、`sha256=a1176ccc45d87352d247584e8eaef5bb269f686cef19ed0cdfabb4e956572eab`，`proxy_ports` 含 `5555`/`5562`，13 个服务条目不变。
+- 文档：外部契约 §6 修正 PA vl/v6 域级同卡共享租约说明；追加 §16 Aster 对 PA 10 项问题的正式回复（清单恢复、`IMAGEHUB_NODE_OBSERVE_SKIP_DOMAINS=PADDLEOCR`、`yield_leases` 消费/71 GPU0 让路、vl/v6 同组、workers=1、not_admitted/重试、长请求/TTL、JSON 大请求、health/就绪、切换验收）。
+- 测试：新增清单端口/服务条目测试；完整 pytest `10 failed / 2104 passed / 637 subtests passed`（10 项恰为既有基线：library_perf 2、tts_bff 2、tts_history 6）。
+- 部署：维护窗口 `/tmp/aster-win-0424.i80vyG`：`deploy_idle_gate.py engage --no-ocr-block`（drain `srv-d314847b`/`srv-70`）→ 连续 3 次空闲 → 50 部署 app.py + `agent-services.json`、71/70 部署 app.py（备份 `.bak-20261219-0.40.23-before-9e91110`）重启 → 三机 `/api/version=0.40.24`、app.py 哈希 `8635a40f...` 一致、清单文件哈希 `7d39aa13...` 且 `version=0.40.24/has5562=True`、服务 active → 部署后连续 3 次空闲 → release 恢复两节点 `drain=false`。未改 PA 节点临时清单/`AUTO_UPDATE=0` 及 `zz-paddleocr-obs.conf`，由 PA 按 §16 恢复与切换。
+
 2026-12-19  v0.40.23 GB 级大文件流式传输改造（Agent 0.7.4）：
 - 改动范围：`agent.py`（升 0.7.4，离线签名发布，sha256 `2059c6834572...`）、`app.py`、`forward_spool.py`、新增 `tests/test_agent_streaming_proxy.py`、`tests/test_large_file_streaming_center.py`、更新相关聚焦测试、外部契约文档 §12/§14；版本 `APP_VERSION=0.40.23`/`APP_BUILD=2026-12-19`（代码 HEAD `cde095f`，文档 HEAD `07050bf`，`feat/gpu-pool-p1`）；不修改外部 MinerU/PaddleOCR 控制器程序，不修改外部租约接口；0.40.17 域级租约、0.40.21 组空闲 15 秒退租、0.40.22 优先级让路继续有效。
 - 规则：VID、MinerU/OCR、PADDLEOCR 等数 GB 上传/结果/ZIP/视频下载不再设 64MiB 请求/512MiB 响应固定上限；请求/响应流式转发、不整体读入内存、不静默截断；超时改为分块空闲超时/可配置长超时，磁盘由 `MIN_FREE`（默认 10GiB）水位与显式配额保护；出错明确返回 429/408/502/503，不伪装 `not_admitted`。

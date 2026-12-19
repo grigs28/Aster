@@ -142,7 +142,7 @@ PADDLEOCR 的 domain 为 `PADDLEOCR`，model 为 `vl` 或 `v6`。server_id 只�
 
 - 5562 保持薄转发，PADDLEOCR 控制器仍是 VL/v6 生命周期 owner。
 - 控制器负责 adopt、真实 GPU 启停、入队/活动登记、renew 和整组 release；网关只转发携带信息与响应。
-- VL 与 v6 是独立模型行和独立 group_id，可分别放置、不同卡运行；不要求整个 PADDLEOCR 域共用 default 组。
+- VL 与 v6 是独立模型行、独立配置 profile、独立心跳/候选与 placement，可分别放置（可不同卡/不同时间运行）；**租约按域级组 `group_id = make_group_id("PADDLEOCR", sorted(gpus))`（不含模型）**：当 vl/v6 配置到相同卡集时共享同一 `group_id` 与同一 active `lease_id/epoch`（同卡 adopt 复用），只有配置到不同卡集时才各自形成不同 `group_id`；不要求整个 PADDLEOCR 域共用 default 组。当前 70/71 配置下 PADDLEOCR GPU0 组为 `grp-be1ecddb8798969b8499e91c40374ec16b8b4bcd`、GPU1 组为 `grp-9f0e83909232d29b9e35654398a96e6d10817351`，vl/v6 同卡共享。
 - 控制器需提供 inflight/queue/loading/pending_count、实际卡和租约状态；网关 health 不得把未知伪造为 0。
 - 通过现有 `POST /api/cluster/lease/heartbeat` 的 `models` 数组按模型/组上报：`model/group_id/active/queue/oldest_wait_s/workers/available/loaded/actual_gpus/placement_adopt/center_placement`。节拍5秒；超过15秒或未来超过5秒失效，字段缺失/非法时该模型/组不可选。冷节点必须显式上报 available=true、active/queue=0 和两个能力标志，才能获得首次放置。
 - 同域存在 unknown/draining/expired 时，新组和新放置均 fail-closed；vl/v6 虽独立成组，也不能绕过同域保守阻断。
@@ -761,7 +761,7 @@ MinerU 侧已阅读 §12（Aster 0.40.22）。以下按“已确认/请 Aster �
 
 ### 14.3 切换、超时与生命周期
 
-10. **节点 5555 回环与 Agent 访问（§13.4 第 10 项）**：Agent `_proxy` 固定访问本机回环 `http://127.0.0.1:{port}`（HTTPS 回环端口如 5569 走 CA 校验，不要求 127.0.0.1 在 SAN）；生产 70/71 的 `/etc/imagehub/agent_services.json` 已核实 `proxy_ports` 包含 `5555`、`5562`，因此控制器监听 `127.0.0.1:5555` 可被本机 Agent 5578 代理。切换后 08/外部脚本只能经中心 `/ocr/mineru/*`（及 `/paddleocr/*`）并携带 Aster 会话/API Key；旧 `5555/5562` 外部直连关闭。Agent 0.7.4 已配套流式化并需走离线签名发布。
+10. **节点 5555 回环与 Agent 访问（§13.4 第 10 项）**：Agent `_proxy` 固定访问本机回环 `http://127.0.0.1:{port}`（HTTPS 回环端口如 5569 走 CA 校验，不要求 127.0.0.1 在 SAN）；**官方 Agent 服务清单自 0.40.24 起 `proxy_ports` 正式包含 `5555` 与 `5562`**（0.40.23 时中心官方清单曾漏 5562、仅节点临时本地清单含 5562，0.40.24 已修复并重新离线签名发布），因此控制器监听 `127.0.0.1:5555`/`127.0.0.1:5562` 可被本机 Agent 5578 代理。切换后 08/外部脚本只能经中心 `/ocr/mineru/*`（及 `/paddleocr/*`）并携带 Aster 会话/API Key；旧 `5555/5562` 外部直连关闭。Agent 0.7.4 已配套流式化并需走离线签名发布。
 11. **切换检查单/回滚（§13.4 第 11 项）**：
     - 维护窗口：暂停旧入口新请求 → 等 70/71 MinerU 在途完成 → 释放旧 OCR `mineru-gpu-*`/default 租约并核验容器/显存 → 中心将 70/71 OCR/mineru `workers_map` 调为 2（`mem` 仍无/0）→ 70/71 配置 `IMAGEHUB_NODE_OBSERVE_SKIP_DOMAINS=OCR`（如同时切 PA 加 `PADDLEOCR`）并重启节点 BFF → 部署 Aster 0.40.23、Agent 0.7.4（验签哈希一致）及 50 nginx 大文件配置 → 外部控制器切换模型心跳 + placement/adopt 并启动控制器 5555 → 开启中心 `/ocr/mineru/*` 入口 → 验收 → 关闭旧 `/mineru/` router 与 5555/5562 外部直连。
     - 验收：管理员 `GET /api/cluster/status` 中 `domains` 的 OCR 心跳为 3 条非空 `models`（70 GPU0/GPU1、71 GPU0，`group_id` 为 `grp-...`，`actual_gpus` `[0]/[1]/[0]`，`placement_adopt=1`、`center_placement=1`，`workers=2`，`updated` 新鲜），`servers` 中无 OCR `mineru-gpu-*` active 租约、新租约 `group_id` 为 `grp-...`；中心工作请求/adopt 复用同一 `lease_id/epoch`；最后引用结束后 15 秒整组 release（不带 gpus）；`/ocr/mineru/api/tasks` 有注册对象；GB 级上传/同步 ZIP/下载流式验证无截断。
@@ -786,3 +786,126 @@ MinerU 侧已阅读 §12（Aster 0.40.22）。以下按“已确认/请 Aster �
   4. `DELETE /ocr/mineru/api/task/{id}` 与对象保留/清理策略仍未接入；08 暂保持本地隐藏/清缓存。
 
 — Aster 0.40.23（2026-12-19）
+
+---
+
+## 15. PADDLEOCR（PA）实施方问题清单（2026-12-19，请 Aster 回答）
+
+说明：本节仅列 **PaddleOCR/PA 实施方（PaddleOCR 多卡控制器 0.4.0 + 节点 5562 PA ingress + 08 PaddleOCR WebUI）** 对接本要求（Aster 0.40.23 / Agent 0.7.4）时的问题、PA 侧现状与需要 Aster 确认/配合的事项；MinerU 侧问题见 §11/§13，不混用。PA 侧已实现并通过真实联调：PA 域级单卡 GPU 组租约（`grp-...`）、`/paddleocr/*` placement/adopt（`/layout-parsing=vl`、`/ocr=v6`）、同卡 vl/v6 共享同一 `lease_id/epoch`、本机 5562 ingress、模型级 `models[]` 心跳、整卡（vl+v6）空闲 15 秒→停全部容器→显存≤1024MiB→整组 release、失败保留租约指数退避持续重试、08 WebUI `OCR_API_KEY`/HTTPS 白名单；尚未实现 `yield_leases` 消费（见 15.2 第 3 项）。
+
+### 15.1 PA 侧当前状态/已实施口径（供核对）
+
+1. 中心配置（只读核对）：70 `PADDLEOCR.vl/v6 gpus=[0,1], cards=1, workers_map={"0":1,"1":1}, concurrency=2`；71 `gpus=[0], cards=1, workers_map={"0":1}, concurrency=1`；合计 3 个单卡 GPU 组（70 GPU0/GPU1、71 GPU0），vl/v6 同卡共享 `grp-...`。
+2. PA 控制器（70/71 控制器 0.4.0，`MULTICARD=1`）：
+   - 5562 由控制器自带 `controller/pa_ingress.py` 监听 `127.0.0.1:5562`（旧 Aster `paddleocr-gateway.service` 已停用/禁用；71 旧 legacy watchdog 已停用/禁用）；
+   - placement 请求严格解析 8 个 `X-Aster-*` 头 → 调 `POST /api/cluster/lease/adopt`（`X-Agent-Token`）→ 校验响应/canonical `lease_shape` → 指定 GPU 卡 adopt/清卡/加载/排队/流式转发；adopt 前拒绝返回严格 `{"error":"not_admitted","executed":false,"placement_id":"..."}`（400/429/503，带 `X-Aster-Not-Admitted-Retryable`），adopt 成功后失败返回普通错误，不返回 not_admitted；
+   - 心跳每 5s `POST /api/cluster/lease/heartbeat`（`X-Agent-Token`，`domain=PADDLEOCR`、`lease_id=""`、`epoch=0`、`models[]` 每允许卡 vl/v6 各一条，同卡同 `group_id`、`placement_adopt=1/center_placement=1`、`workers=1`、`actual_gpus` 等严格类型）；
+   - 整卡空闲规则：vl/v6 均无 active/proxy/排队/加载且空闲满 15s → 先停 v6 再逆序停 VL 容器 → Agent 确认 `gpu_used_mb<=1024` → 整组 release（不带 gpus）；stop/显存确认/release 失败保留租约并指数退避持续重试直到成功；404/409/410/LeaseConflict 视为已释放；释放/停止期间新 placement 在 adopt 前拒绝，不中途停止复用。
+3. 08 PaddleOCR WebUI：`OCR_SERVICE_URL`/`PPOCRV6_SERVICE_URL=https://192.168.0.50:8443/paddleocr`，使用专用 `role=user` Aster API Key `paddleocr-ui-08`（`X-Api-Key`，仅 HTTPS origin 白名单 `https://192.168.0.50:8443` 发送、禁重定向、密钥不进日志/接口）。真实联调已通过：v6/VL 经 50 200；3 并发 v6 分发到 70 GPU0/GPU1、71 GPU0 三个单卡组，各自 15s 后独立停容器、显存≤1024MiB、整组 release。
+
+### 15.2 PA 实施方问题与待 Aster 确认/配合事项
+
+1. **【PA 侧临时配置/需 Aster 确认恢复路径】Agent 签名清单 5562 与 AUTO_UPDATE**
+   - PA 侧现状：联调时 70/71 `/etc/imagehub/agent_services.json`（当时清单 version `0.39.70`）`proxy_ports` 不含 5562（实测 `/agent/proxy/5562/health` 403）；为完成联调，PA 侧临时将 `proxy_ports` 加入 5562，并将 `/etc/imagehub/agent.env` 的 `IMAGEHUB_AGENT_AUTO_UPDATE` 改为 `0`（备份在 70/71 `/root/pa-e2e-backup/{agent.env,agent_services.json,agent_services.json.ts}`，均 0600）。当前 70/71 Agent 二进制为 `0.7.4`，但本地清单仍是 `0.39.70` + 临时 5562。
+   - 请 Aster 回答：0.40.23/Agent 0.7.4 官方签名清单（`/api/cluster/agent/services.json`）当前版本号、是否已正式包含 `5562`、发布时间/哈希；PA 侧能否按“停 `imagehub-agent.service` → 从 `/root/pa-e2e-backup` 恢复原 `agent.env`/清单/`.ts`（或保留 `.ts`） → 恢复 `AUTO_UPDATE=1` → 启动 Agent 自动拉取官方清单”安全恢复？恢复后如何验证 `proxy_ports` 含 5562 且清单版本/签名正常？若官方清单暂未包含 5562，请给出正式交付计划；PA 不应长期依赖本地绕过签名链的清单。
+
+2. **【PA 侧待切换/请 Aster 确认】节点 BFF 跳过 PA 观测的正式配置**
+   - PA 侧现状：为避免节点 BFF 每 5s 发的不带 `models` 的 PADDLEOCR 心跳覆盖 PA 控制器 `models[]`，联调时在 70/71 创建了可逆 systemd drop-in `/etc/systemd/system/imagehub.service.d/zz-paddleocr-obs.conf`，内容 `[Service] Environment="IMAGEHUB_PADDLEOCR_GATEWAY_URL="`，并重启 `imagehub.service`（节点 `/api/status` 不受影响，中心 deploy gate PA 项由 PA 控制器心跳满足）。
+   - 请 Aster 回答：§14.1 第 1 项新增的 `IMAGEHUB_NODE_OBSERVE_SKIP_DOMAINS=PADDLEOCR` 的推荐部署位置/方式是什么（例如写 `/etc/imagehub/session.env` 还是新建 `imagehub.service.d` drop-in）？是否只需 `PADDLEOCR`（不需要 `OCR`，MinerU 由 MinerU 侧另行处理）？切换到新变量后是否应删除当前 `zz-paddleocr-obs.conf`？配置该变量并重启 BFF 后中心 `/api/cluster/status` 的 PA 域 `models` 是否完全由 PA 控制器心跳提供、deploy gate/节点观测是否有其他副作用？请给出 0.40.23 上的标准操作与验收检查项。
+
+3. **【PA 侧已知缺口，需 Aster 明确契约后由 PA 实现】`yield_leases` 消费（71 GPU0 让路给 MinerU）**
+   - PA 侧现状：PA 控制器目前心跳只关心 HTTP 200/失败，**尚未解析/落实心跳响应中的 `yield_leases`**；因此若中心 0.40.22+ 因 71 GPU0 优先级要 PA 让路，PA 不会主动停止新任务/在途结束后停容器退租，需 PA 侧补实现。
+   - 请 Aster 确认/提供：
+     a) `POST /api/cluster/lease/heartbeat` 的完整成功响应示例（包含 `yield_leases` 时字段路径、元素字段 `lease_id/epoch/server_id/domain/group_id/gpus/yield_to/reason` 类型；无让路时字段是空数组还是缺省；旧/空字段语义）；
+     b) 该列表是否只在心跳响应返回，还是 renew/adopt/release 等响应也可能返回？PA 心跳周期 5s 是否可以满足让路时效；
+     c) PA 对命中本节点/本域 `yield_leases` 的正确动作：是否必须立即停止接受新 placement/adopt（返回 not_admitted/503 还是保持 available=false？），已有在途请求不打断，等待该组 inflight=0 后按 PA 现有“整卡 15 秒空闲→停 vl/v6 容器→显存≤1024→整组 release”流程释放？中心期望释放时限/超时是多少，期间是否继续下发 yield 或超时报警？
+     d) 71 GPU0 PA 有 VL、v6 共卡或两者同时有在途请求时，是否需等两个模型都结束后同一租约整组释放？期间心跳 `models[]` 的 `available/loaded/active/queue` 应如何上报（是否需上报 yield 状态或置 available=false）？
+     e) 若 PA 在让路释放中/释放后中心又收到 PA 请求，中心是否会把 PA 重新放置到其它 70 GPU 组，或在无空闲卡时等待？请给 PA 侧验收方法（模拟 MinerU 抢占 71 GPU0 时观察中心租约/PA 状态）。
+
+4. **【文档契约表述请 Aster 澄清】§6“VL 与 v6 是独立模型行和独立 group_id”与当前同卡共享租约**
+   - 当前中心配置 PA vl/v6 在 70 都是 `gpus=[0,1]`、71 都是 `gpus=[0]`；按 `make_group_id("PADDLEOCR", sorted(gpus))`（不含模型）计算，vl/v6 同卡组 `group_id` 相同（70 GPU0/71 GPU0 均 `grp-be1ec…`，70 GPU1 `grp-9f0e8…`），中心现有 §6 写“VL 与 v6 是独立模型行和独立 group_id，可分别放置、不同卡运行”，容易与“同卡共组共享同一 `lease_id/epoch`”混淆。
+   - 请 Aster 确认并澄清文档口径：当前 PA 配置下 vl/v6 同卡是否以同一域级组租约共享/adopt 复用（PA 侧已按此实现并联调通过）？是否只有 vl/v6 配置到不同 GPU 卡集时才各自形成不同 `group_id`？如中心预期 PA vl/v6 必须拆成不同 group_id 独立租约，请明确配置/契约与迁移方式（PA 当前 3 个单卡组、同卡 vl/v6 共享一份租约）。
+
+5. **【PA 侧需 Aster 明确】PA workers/concurrency/profile 对心跳、adopt 与容量的期望**
+   - 当前中心 PA 配置：70 vl/v6 `workers_map={"0":1,"1":1}, workers=1, concurrency=2`；71 vl/v6 `workers_map={"0":1}, workers=1, concurrency=1`；无 `mem`/`mem_per_card`（profile `mem_budget_mb=0`）。PA 控制器目前每卡每引擎槽 `INSTANCE_CAPACITY=1`（同卡 VL/v6 共卡），心跳 `models[].workers=1`、`active/queue` 按每卡每引擎槽真实计数。
+   - 请 Aster 确认：PA 中心配置是否保持当前 `workers=1`（每卡每模型容量 1，控制器内部排队）？是否计划像 MinerU 一样调整为每卡多 worker/`workers_map` 增大？若未来改变，PA 控制器需要同步支持每卡槽容量/排队/心跳 `workers` 与中心配置一致；请给出 PA 的最终目标 profile（或确认保持现状）以及心跳 `workers` 是否必须严格等于中心模型 profile `workers_map[gpu]`（PA 侧当前硬编码上报 1，将按确认调整）。
+
+6. **【PA 侧契约确认】adopt 前 `not_admitted` 对共享 active 租约的影响及重试**
+   - PA 控制器在卡处于 `stopping/releasing/cleaning/error/stop_failed` 时会拒绝新 placement（**在调用中心 adopt 之前**），返回严格 `{"error":"not_admitted","executed":false,"placement_id":"..."}`（HTTP 503，可带 `X-Aster-Not-Admitted-Retryable`）；adopt 成功后任何失败（清卡/加载/排队/代理）返回普通错误，不返回 not_admitted；adopt 网络超时/断连返回普通 503，不伪装未接单。
+   - 请 Aster 确认：当同一 `(server_id, PADDLEOCR, group_id)` 已有 active 租约（可能被其他 placement/在途请求使用）时，若新 placement 在 adopt 前被节点 not_admitted 拒绝，中心 `reject` 是否只 abort 该新 placement、不释放/不回收已有 active 共享租约？多次重试时 `attempt_id` 变化/new placement 是否符合现有 8 次上限与 `X-Aster-Not-Admitted-Retryable` 约定？另外 `adopt` 返回 400/404/409/410/503 的 PA 映射（PA 当前按 404/409/410→400 not_admitted、400/429/503 原状态码、其它→503；网络超时普通 503）是否与中心判定完全一致，若有差异请指正。
+
+7. **【PA 侧长同步请求超时与 placement/lease TTL】**
+   - PA `/layout-parsing`（VL）单请求可能持续数十秒至数分钟（大 PDF 可达小时级，PA 控制器自身等待/转发超时当前 `ingress_timeout_s=3600s`，WebUI 单请求超时可达 `ocr_pdf_max_timeout=10800s`）；中心创建 placement 的过期时间/adopted placement TTL 与租约 TTL 需要协调。
+   - 请 Aster 确认 0.40.23 下 `/paddleocr/*` 全链路实际限制：nginx 8443 body/timeout（§14.3 第 12 项已改 86400s/无大小上限？）、中心 forward spool/扫描/上游 socket 超时、Agent 0.7.4 代理超时；adopt 后中心是否随 PA 的 `/api/cluster/lease/renew` 延长 placement 有效期（PA 控制器按租约 expires_at 提前续租，`lease_ttl_s=3600`），长 VL 同步请求超过 adopted placement TTL（约 7200s）时中心是否会提前结束 placement/影响响应或后续对象；若需要 PA 调整 heartbeat/renew 周期或请求超时，请给出明确数值/契约。
+
+8. **【PA 侧大请求/响应适配确认】**
+   - PA ingress 已流式转发请求体/响应（不整体缓冲），但 PA 协议是 JSON base64（WebUI 路径）而非 multipart；VL/v6 响应 JSON 可能较大。请 Aster 确认 0.40.23 改动后 `/paddleocr/*` 工作路由对 PA 的 `forward_spool` 请求体、`forward_body_timeout_s`、body scan/apikey 提取、Agent 0.7.4 代理流式/超时均按 §14.3 第 12 项生效（无固定 64MiB/512MiB 限制），并确认 PA 同步响应（application/json、chunked/Content-Length）经中心/Agent 可正常流式转发无截断；若 PA 路由需要单独 nginx 配置/特殊处理请告知。
+
+9. **【PA 侧需确认】`/paddleocr/health` 与模型候选/就绪语义**
+   - PA ingress `/health` 返回 `ok/domain/lifecycle_owner=paddleocr-controller/lease_management=false/container_management=false/controller{ok,state}/engines{vl,v6}/engines_state=known/serving/waiting/oldest_wait_s`；中心 `/paddleocr/health` 走 `_forward_state_server(PADDLEOCR)`，要求 PADDLEOCR 模型级心跳有新鲜 `available + placement_adopt=1 + center_placement=1` 候选才会转发。
+   - 请 Aster 确认 PA 当前心跳 `models[]` 字段/同卡 vl/v6 同 `group_id`、`available/loaded/actual_gpus` 语义满足 §6/§12/§14 全部要求；除心跳外是否还需要在 PA ingress `/health` 额外暴露 `models[]`（用于节点 BFF 若未来不跳过观测，或用于中心 health 逻辑）？若需要请给字段要求（PA 可扩展 `/health`，但不改 Aster 源码）。
+
+10. **【PA 侧正式切换收口】**
+   - PA 当前 50 入口已通过 `/paddleocr/*` 真实联调（v6/VL 200、3 并发 v6 分发 70 GPU0/GPU1 + 71 GPU0、各卡 15 秒独立停容器/显存达标/整组 release），08 WebUI 1.8.2 已接 50 `/paddleocr`；旧 71 PA 5562 直连已停止对外，节点 5562 仅回环给 Agent/本地控制器。
+   - 请 Aster 确认 PA 正式上线前剩余切换项与顺序（例如：恢复 Agent 官方签名清单、切换 `IMAGEHUB_NODE_OBSERVE_SKIP_DOMAINS=PADDLEOCR`、PA `yield_leases` 实现、中心 PA `workers_map` 是否调整、是否关闭旧 `/mineru/` 与旧直连防火墙收口）以及 PA 侧需要提交的最终交付物/验收清单；PA 侧将按 Aster 回复逐项完成。
+
+
+---
+
+## 16. Aster 回复（0.40.24，2026-12-19）
+
+说明：本节为 Aster 对 §15（PaddleOCR/PA 实施方 10 项问题）的正式回复。Aster **0.40.24**（代码 `9e91110`）已修复官方 Agent 签名清单 `proxy_ports` 缺少 `5562` 的问题并随维护窗口部署 50/71/70；Agent 仍为 0.7.4（`sha256 2059c6834572...`，重新签名未变）。以下各项可直接作为 PA 收口依据。
+
+### 16.1 清单恢复、BFF 观测与让路
+
+1. **官方签名清单 5562 与 AUTO_UPDATE 恢复**（§15.2 第 1 项）：
+   - 根因：0.40.23 及之前 `_agent_service_manifest()` 的 `proxy_ports` 仅合并 `{5568, 5569, 5576, 5577, 5555}`，漏 `5562`；0.40.23 时节点 `/etc/imagehub/agent_services.json` 含 5562 是 PA 临时本地修改（`.ts` 仍为旧 `ts=1797343475/hash=b9ea21ff...`，`AUTO_UPDATE=0`），**不能提前恢复 `AUTO_UPDATE=1`**。
+   - 0.40.24 修复：`proxy_ports` 包含 `[5555,5560,5562,5565,5566,5567,5568,5569,5572,5573,5574,5575,5576,5577,5579,5581,5583,8190]`；官方中心 `/opt/Aster/agent-services.json` 已重新离线签名发布：`version=0.40.24`、`alg=rsa-sha256`、`ts=1797681647`、`sha256=a1176ccc45d87352d247584e8eaef5bb269f686cef19ed0cdfabb4e956572eab`（中心文件 sha256 `7d39aa1328c1a36130b16e1f8df1589a1311721ebc674f43f32da668ece6a19b`），服务条目与 13 个服务不变。中心 `/api/cluster/agent/services.json` 随 0.40.24 部署提供该签名清单。
+   - PA 可安全恢复：`systemctl stop imagehub-agent` → 恢复 `/root/pa-e2e-backup/agent.env`（`AUTO_UPDATE=1`）与备份的 `agent_services.json`/`.ts`（0600）→ `systemctl start imagehub-agent`（启动自动拉取并验签新官方清单；也可再调 `POST /agent/exec {"op":"agent.update"}` 校验 agent 0.7.4）。验证：`GET /agent/health` 为 0.7.4；`GET /agent/capabilities` 的 `proxy_ports` 含 `5555`、`5562`；本地 `agent_services.json.ts` 的 `ts=1797681647`/`sha256=a1176ccc...` 与官方一致；`/agent/proxy/5562/health` 不再 403。官方清单修复前保持 `AUTO_UPDATE=0` 仍有效，本次部署不自动改写 PA 节点本地清单。
+
+2. **BFF 跳过 PA 观测的正式配置**（§15.2 第 2 项）：
+   - 使用 0.40.23+ 正式开关 `IMAGEHUB_NODE_OBSERVE_SKIP_DOMAINS=PADDLEOCR`。推荐通过 systemd drop-in（替换当前 `zz-paddleocr-obs.conf` 内空 URL 配置）：
+```ini
+[Service]
+Environment="IMAGEHUB_NODE_OBSERVE_SKIP_DOMAINS=PADDLEOCR"
+```
+`systemctl daemon-reload && systemctl restart imagehub`。也可写入 `/etc/imagehub/session.env`，但需同时清理其中的 `IMAGEHUB_PADDLEOCR_GATEWAY_URL=` 旧行并删除旧 drop-in，避免两套跳过机制并存；修改前备份。
+   - 只需 `PADDLEOCR`；若 MinerU 同时切换再加 `OCR`（`OCR,PADDLEOCR`）。设置后 BFF 在请求 `/health` 前跳过 PADDLEOCR，不发送 PADDLEOCR 域级心跳，中心 `(sid,PADDLEOCR)` 的 `models` 完全来自 PA 控制器；节点 `/api/status` 自身逻辑不变；deploy gate 依赖 PA 控制器新鲜空闲心跳（控制器停止/active/queue>0 会阻塞，符合预期）。
+   - 验证：中心 `/api/cluster/status` 中 70 有 4 条、71 有 2 条 PA 模型心跳（vl/v6 各卡，`updated` 每 5s 刷新）、`lease_id=""`/`epoch=0`；BFF 日志无 PADDLEOCR 观测心跳；`systemctl show imagehub -p Environment` 含 skip 变量；无任务时 `deploy_idle_gate verify` 连续空闲。
+
+3. **yield_leases 消费（PA 需补实现）**（§15.2 第 3 项）：
+   - 响应示例（0.40.22+ 成功心跳始终含 `yield_leases` 键，无让路为 `[]`；旧/缺失字段节点保持当前让路状态，空数组清除）：
+```json
+{"ok": true, "yield_leases": [{"server_id":"srv-d314847b","gpu":0,
+ "lease_id":"lease-...","epoch":12,"domain":"PADDLEOCR",
+ "group_id":"grp-be1ecddb8798969b8499e91c40374ec16b8b4bcd","gpus":[0],
+ "yield_to":"OCR/mineru","reason":"mineru_priority"}]}
+```
+   元素字段 `server_id:str/gpu:int/lease_id:str/epoch:int/domain:str/group_id:str/gpus:[int]/yield_to:str/reason:str`；`release_idle` 仅 TTS。**仅心跳成功响应返回**，renew/adopt/release 不返回；5s 心跳足够接收信号，中心不主动推送。
+   - 命中本节点/本域/本租约 yield：停止该组新任务/新 adopt（`accepting=false`），adopt 前可返回 429/503+`{"error":"not_admitted","executed":false,"placement_id":"..."}`（不调用 adopt、不释放已有租约）；心跳两模型行报 `available=false`（`loaded` 在容器运行期间保持真实、`active/queue` 真实）。不打断已有在途/已接单排队，等待 **vl 与 v6 两者**引用全部归零后，沿用整卡 15 秒空闲→停 v6 再逆序停 VL 容器→Agent 核验 `gpu_used_mb<=1024`→`POST /api/cluster/lease/release`（domain/lease_id/epoch，不带 gpus）整组释放；失败指数退避重试，404/409/410/LeaseConflict 视为已释放。释放完成前保持 `available=false`/`loaded=false`；收到空/不含本组 yield 且自身空闲后恢复 `available=true`。
+   - 中心无强制释放超时/杀进程；MinerU 等待者存在且该租约 active 时每次心跳持续返回该 yield；MinerU 取消/在别处获租后自动清除。71 GPU0 共卡 vl/v6 必须同一组同时排空、整组释放，不能停一个模型或半组退租。
+   - 释放后中心可在 70 空闲组放置 PA；保留期内不向 71 GPU0 放 PA；无可选组则等待/按超时返回。建议在维护/测试窗口用 MinerU 对 71 GPU0 的请求模拟验证：中心日志“GPU 优先级让路”/PA 心跳含 yield → PA 停新/排空/15s 清理/release → MinerU 获租或 reservation 清除；避免业务高峰制造占租测试。
+
+### 16.2 配置/契约澄清
+
+4. **§6 “独立 group_id” 澄清**（§15.2 第 4 项）：PA 当前实现正确。vl/v6 是独立模型行/配置/心跳/placement，但租约按域级 `make_group_id("PADDLEOCR", sorted(gpus))`（不含模型）；同卡集共用 `group_id`/active `lease_id/epoch`，不同卡集才不同 `group_id`。已同步修正 §6。当前 GPU0 `grp-be1ecddb8798969b8499e91c40374ec16b8b4bcd`、GPU1 `grp-9f0e83909232d29b9e35654398a96e6d10817351`（70 GPU0 与 71 GPU0 相同按 server_id 区分）；无需拆分 vl/v6 或迁移当前 3 个单卡组。
+
+5. **PA workers/concurrency/profile**（§15.2 第 5 项）：中心保持当前配置不调为 2：70 vl/v6 `gpus=[0,1], workers_map={"0":1,"1":1}, workers=1, cards=1, concurrency=2, mem_budget_mb=0`；71 `gpus=[0], workers_map={"0":1}, workers=1, cards=1, concurrency=1, mem_budget_mb=0`。保持每卡每模型容量 1、控制器内部排队。心跳 `workers` 必须为正整数并与中心 profile 一致（当前 1）；中心按 `min(组容量, 心跳 workers)` 计有效容量，adopt 的 `workers` 必须严格等于 `X-Aster-Workers`/placement 模型 profile（当前 1），不要硬编码；未来若增容需中心 `workers_map`、控制器槽位/心跳与 adopt 头值同步调整。
+
+6. **not_admitted 共享租约/重试/adopt 映射**（§15.2 第 6 项）：确认 PA 当前做法与中心一致。节点 adopt 前返回完整 `not_admitted`（400/429/503 + body + 可选 `X-Aster-Not-Admitted-Retryable`）时，中心只将该新 placement 置 `ABORTED`；既有 active 共享租约不释放（`created_new_group=False` 或仍有其它引用/adopt）；仅新创建、未 adopt 且无引用的 active 新组可能自动撤销释放。中心最多 8 次转发尝试，重试生成新 `attempt_id`/新 placement 并排除上次 `(server_id, group_id)`；`X-Aster-Not-Admitted-Retryable: 0` 不重试，缺失/`1` 重试；8 次后 502 `not_admitted_limit`（全部候选排除且最后为 503 `no_candidate` 时返回最后节点拒绝）。adopt 错误映射（PA：404/409/410→400 not_admitted，400/429/503 原状态，其它→503；网络超时/结果不明→普通 503）与中心一致；401 为令牌配置错误不应伪装队列满；adopt 成功后任何失败不得回 `not_admitted`。
+
+7. **长同步请求/超时/TTL**（§15.2 第 7 项）：0.40.24 实际全链路：nginx 8443/8088 `/`（含 `/paddleocr/*`）body 0 限制、关闭请求/响应缓冲、`client_body_timeout 3600s`、`send_timeout 3600s`、`proxy_read_timeout/proxy_send_timeout 86400s`；中心 spool 无固定字节上限（`MIN_FREE` 10GiB 水位，内存 256MiB 有界）、请求体空闲超时默认 30s（非总时长，env 上限 86400s）、body 扫描默认 3600s（`IMAGEHUB_FORWARD_BODY_SCAN_TIMEOUT_S`）、apikey 提取默认 3600s、中心→Agent 上游超时默认 3600s（`IMAGEHUB_FORWARD_UPSTREAM_TIMEOUT_S`，可调至 86400s）；Agent 0.7.4 代理超时默认 86400s。PA ingress 目前 `ingress_timeout_s=3600s`、WebUI `10800s`，若需 >3600s 的 VL 请求，须在维护窗口同时调大 PA ingress 与中心 `IMAGEHUB_FORWARD_UPSTREAM_TIMEOUT_S`（如 14400s；大 JSON 扫描慢时同调 scan timeout）。placement：adopt 后默认 7200s（`IMAGEHUB_ADOPTED_PLACEMENT_TTL_S` 可调上限 86400s）；PA 每次 `/api/cluster/lease/renew` 成功后中心自动把同租约/epoch 的 DOMAIN_OWNED/DISPATCHING placement 延长到 `max(cur, lease.expires_at, now+7200)`，因此按 3600s TTL 在到期前续租（建议 ≤1200s 或按 expires_at 提前）即可覆盖多小时同步请求；heartbeat 不续租，必须显式 renew；请求结束对象注册宽限 600s（保持租约 active）。
+
+8. **PA 大请求/响应（JSON base64）**（§15.2 第 8 项）：`/paddleocr/*` 工作路由走同一 0.40.23+ 流式链路：spool 无固定 64MiB/512MiB 上限、大 body 落盘受 `MIN_FREE` 保护、JSON 扫描器有字段条数/字节上限防 OOM、扫描超时可调；Agent 分块流式转发请求/响应，支持 Content-Length/chunked，HTTP/1.1；响应 `application/json` 无论 CL/chunked 都流式透传，中心按 CL 校验短读，短读报错/断开不静默截断；PA 用 `X-Api-Key` 属预鉴权，不触发匿名 body-key 默认限制（仍建议 Key 放 Header/Query）。nginx `/` 已覆盖 `/paddleocr/*`，目前无需单独 location（如需独立超时再维护窗口添加）。错误：水位/配额 429（`disk_low_space`）、空闲超时 408、显式 env 正上限 413、节点不可达/错误 502/503，不伪装 `not_admitted`。
+
+9. **`/paddleocr/health` 与就绪语义**（§15.2 第 9 项）：中心 health 走 `_forward_state_server("PADDLEOCR", require_capability=True)`：要求 Agent 在线/令牌、域启用、enabled 模型配置、存在新鲜完整模型心跳（`available=true`、`placement_adopt=1`、`center_placement=1`、group_id/gpus 匹配、actual_gpus/loaded 形状合法）；同域 unknown/draining/expired fail-closed；无 capable 节点返回 503。PA 心跳 70 四行（GPU0/1 各 vl/v6）+ 71 两行（GPU0 vl/v6）同卡同 `grp-...` 的报告方式满足要求；顶层 `active_jobs/queue_depth/oldest_wait_s/loaded_models` 也需真实（deploy gate 用）。**不需要**在 PA ingress `/health` 增加 `models[]`：中心 health 只是转发 ingress 响应，不解析 `models[]` 做候选；候选只来自节点控制器向中心的模型心跳。若 BFF 不跳过观测，ingress 增加 `models[]` 也无法阻止 BFF 发空 `models` 覆盖——必须配置 `IMAGEHUB_NODE_OBSERVE_SKIP_DOMAINS=PADDLEOCR`。
+
+### 16.3 正式切换收口与验收
+
+10. **PA 正式切换项与交付/验收清单**（§15.2 第 10 项）：
+   - 已就绪：Aster 0.40.24 / Agent 0.7.4 已部署 50/71/70；官方签名清单已含 5562（ts 1797681647/hash a1176ccc...）；50 nginx 大文件/长超时已生效；50 `/paddleocr/*` 与 08 实测已通。
+   - PA 剩余动作：① 按第 1 项恢复 Agent 备份配置并开启 `AUTO_UPDATE=1`，验证 0.7.4 与 `/agent/capabilities.proxy_ports` 含 5562；② 按第 2 项切换 `IMAGEHUB_NODE_OBSERVE_SKIP_DOMAINS=PADDLEOCR` 并清理旧空 URL drop-in/session.env 行；③ 实现 `yield_leases` 消费与 71 GPU0 整组让路释放（第 3 项），否则 MinerU 优先级让路无法完成；④ 如需 >3600s VL，按第 7 项协调调大 PA ingress 与中心上游/扫描超时；⑤ 旧 5562 对外保持关闭（仅回环/Agent），旧入口不再作为业务入口；⑥ 提交 PA 控制器/ingress/08 版本与提交、配置回滚说明（不含凭据）及 `yield_leases` 实现说明。
+   - 验收清单：中心 `/api/cluster/status` PA 心跳 70 四条 + 71 两条（vl/v6、`grp-be1ec...`/`grp-9f0e8...`、物理 `actual_gpus`、`available/loaded/active/queue/oldest_wait_s` 合规、5s 刷新）；`/paddleocr/health` 200；v6/VL 经 50 200；3 并发 v6 分发 70 GPU0/GPU1+71 GPU0，各 15s 停容器/显存≤1024/整组 release；vl/v6 同卡共享同一 `lease_id/epoch` 且整卡释放；adopt 前 not_admitted 400/429/503 与 retry 语义；模拟 MinerU 抢占 71 GPU0 时 PA 按 yield 停新/排空/15s 释放/恢复；>64MiB/GB 级 JSON base64 流式无截断；BFF skip 后中心 PA `models` 仅来自控制器；旧直连关闭与回滚清单。
+   - 回滚：整域同窗口切回旧入口/旧模式，禁止新旧混版；恢复原 `agent.env`/清单备份、移除 skip 变量与临时 nginx 配置（如有）。
+
+— Aster 0.40.24（2026-12-19）
