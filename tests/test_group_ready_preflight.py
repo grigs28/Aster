@@ -449,9 +449,9 @@ def test_img_heartbeat_metrics_only_on_loaded_group(monkeypatch):
         "active": 2, "waiting": 3, "oldest_wait_s": 4.5}}
     entries = imagehub._node_obs_img_models("IMG", sched_targets=targets)
     g0 = [e for e in entries
-          if e["group_id"] == placement.make_group_id("IMG", "zimage", [0])][0]
+          if e["group_id"] == placement.make_group_id("IMG", [0])][0]
     g1 = [e for e in entries
-          if e["group_id"] == placement.make_group_id("IMG", "zimage", [1])][0]
+          if e["group_id"] == placement.make_group_id("IMG", [1])][0]
     assert g0["loaded"] is True and g0["actual_gpus"] == [0]
     assert g0["active"] == 2 and g0["queue"] == 3
     assert g0["oldest_wait_s"] == 4.5
@@ -520,8 +520,8 @@ def test_img_heartbeat_multi_loaded_attributes_by_ledger_users(monkeypatch):
                         lambda k: k in ("h3v", "h3v2"))
     monkeypatch.setattr(imagehub, "_SERVICE_GPUS",
                         {"h3v": [0], "h3v2": [1]})
-    gid0 = placement.make_group_id("VID", "h3v", [0])
-    gid1 = placement.make_group_id("VID", "h3v", [1])
+    gid0 = placement.make_group_id("VID", [0])
+    gid1 = placement.make_group_id("VID", [1])
     meta1 = {"placement_id": "plc_m1", "model": "h3v",
              "group_id": gid1, "gpus": [1], "workers": 1,
              "mem_budget_mb": 0}
@@ -590,7 +590,7 @@ def test_img_heartbeat_releasing_group_not_available(monkeypatch):
         "zimage": {"enabled": True, "gpus": [0], "workers": 1, "cards": 1},
     })
     monkeypatch.setattr(imagehub, "_model_ready", lambda _m: True)
-    gid = placement.make_group_id("IMG", "zimage", [0])
+    gid = placement.make_group_id("IMG", [0])
     meta = {"placement_id": "plc_rel_hb", "model": "zimage",
             "group_id": gid, "gpus": [0], "workers": 1,
             "mem_budget_mb": 0}

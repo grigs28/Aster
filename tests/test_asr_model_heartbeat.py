@@ -20,7 +20,7 @@ MODEL = "qwen3-asr-1.7b"
 
 
 def _gid(gpus):
-    return placement.make_group_id("ASR", MODEL, list(gpus))
+    return placement.make_group_id("ASR", list(gpus))
 
 
 def _configure(monkeypatch, gpus=(0, 1), workers_map=None, workers=2,

@@ -228,7 +228,7 @@ class _CenterBase(unittest.TestCase):
     def _heartbeat(self, sid, domain, model, gpus=(0,), **hw):
         entry = {
             "model": model,
-            "group_id": placement.make_group_id(domain, model, list(gpus)),
+            "group_id": placement.make_group_id(domain, list(gpus)),
             "active": 0, "queue": 0, "oldest_wait_s": 0.0,
             "workers": 1, "available": True, "loaded": False,
             "actual_gpus": list(gpus),
@@ -428,7 +428,7 @@ class OcrCenterForwardTests(_CenterBase):
         self.assertEqual(int(hdrs["content-length"]), len(body))
         self.assertEqual(hdrs["x-aster-model"], "mineru")
         self.assertEqual(hdrs["x-aster-group-id"],
-                         placement.make_group_id("OCR", "mineru", [0]))
+                         placement.make_group_id("OCR", [0]))
         r2 = self.client.post("/paddleocr/layout-parsing",
                               content=b'{"file":"a.png"}',
                               headers={**headers,
@@ -562,7 +562,7 @@ class OcrAuthAndObjectTests(_CenterBase):
         self.assertNotEqual(by_name["x-aster-attempt-id"], "att_forged")
         self.assertEqual(by_name["x-aster-model"], "mineru")
         self.assertEqual(by_name["x-aster-group-id"],
-                         placement.make_group_id("OCR", "mineru", [0]))
+                         placement.make_group_id("OCR", [0]))
         self.assertEqual(json.loads(by_name["x-aster-gpus"]), [0])
         self.assertEqual(by_name["x-aster-workers"], "1")
         self.assertEqual(by_name["x-aster-mem-budget-mb"], "0")
@@ -1048,8 +1048,7 @@ class CenterPlacementBehaviorTests(_CenterBase):
             imagehub._cluster_leases["lease-tts-busy"] = {
                 "lease_id": "lease-tts-busy", "server_id": "srv-a",
                 "domain": "TTS",
-                "group_id": placement.make_group_id(
-                    "TTS", "indextts2", [0]),
+                "group_id": placement.make_group_id("TTS", [0]),
                 "gpus": {0}, "workers": 1, "mem_budget_mb": 0,
                 "epoch": 1, "state": "active",
                 "expires_at": time.time() + 600,

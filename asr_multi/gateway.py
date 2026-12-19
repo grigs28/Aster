@@ -779,8 +779,7 @@ def _configured_groups():
             if n <= 0:
                 continue
             out.append({"model": model,
-                        "group_id": placement.make_group_id(
-                            "ASR", model, [g]),
+                        "group_id": placement.make_group_id("ASR", [g]),
                         "gpus": [g], "workers": n})
     out.sort(key=lambda e: (e["model"], e["group_id"]))
     return out

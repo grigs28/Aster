@@ -252,7 +252,7 @@ def _headers(domain="IMG", model="zimage", gpus=(0,), placement_id="plc_o"):
         "X-Aster-Request-Id": "req-" + placement_id,
         "X-Aster-Attempt-Id": "att-" + placement_id,
         "X-Aster-Model": model,
-        "X-Aster-Group-Id": placement.make_group_id(domain, model, list(gpus)),
+        "X-Aster-Group-Id": placement.make_group_id(domain, list(gpus)),
         "X-Aster-Gpus": json.dumps(list(gpus)), "X-Aster-Workers": "1",
         "X-Aster-Mem-Budget-Mb": "0",
     }
@@ -273,7 +273,7 @@ def _placement_ctx(domain="IMG", model="zimage", gpus=(0,), center=None,
                    placement_id="plc_ctx"):
     """构造一个已 adopt 的上下文（不打中心，直接安装 entry）。"""
     meta = {"placement_id": placement_id, "model": model,
-            "group_id": placement.make_group_id(domain, model, list(gpus)),
+            "group_id": placement.make_group_id(domain, list(gpus)),
             "gpus": list(gpus), "workers": 1, "mem_budget_mb": 0}
     plan = {"svc": "zimage", "pool": False, "gpus": list(gpus), "slots": []}
     with imagehub._IMG_GROUPS_LOCK:

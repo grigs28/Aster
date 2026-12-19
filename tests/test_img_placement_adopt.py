@@ -45,7 +45,7 @@ def _request(headers, path="/v1/images/generations", method="POST"):
 
 
 def _group_id(domain, model, gpus):
-    return placement.make_group_id(domain, model, list(gpus))
+    return placement.make_group_id(domain, list(gpus))
 
 
 def _headers(domain="IMG", model="zimage", gpus=(0,), workers=1, mem=0,

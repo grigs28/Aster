@@ -1892,8 +1892,7 @@ class ClusterModelHeartbeatTests(_TempDBTestCase):
     def _mhb(self, **overrides):
         h = {
             "model": self.MODEL,
-            "group_id": placement.make_group_id(
-                self.DOMAIN, self.MODEL, [0]),
+            "group_id": placement.make_group_id(self.DOMAIN, [0]),
             "active": 0,
             "queue": 0,
             "oldest_wait_s": 0.0,
@@ -2128,7 +2127,7 @@ class ClusterModelHeartbeatTests(_TempDBTestCase):
         self._publish_agent("srv-b", gpus=(0,))
         z_hb = self._mhb(
             model="zimage",
-            group_id=placement.make_group_id("IMG", "zimage", [0]))
+            group_id=placement.make_group_id("IMG", [0]))
         now = post_both(b_hb=z_hb)
         self.assertEqual(
             [c["server_id"] for c in imagehub._cluster_placement_candidates(
@@ -2347,6 +2346,49 @@ class ClusterModelHeartbeatTests(_TempDBTestCase):
                 now = max(self._status_now("srv-a"),
                           self._status_now("srv-b"))
 
+    def test_same_domain_gid_multi_model_heartbeat_parse_and_candidates(self):
+        srv_a = self._model_server(
+            "srv-a", "tok-a", gpus=(0,), workers=2,
+            workers_map={"0": 2}, concurrency=2)
+        srv_a["domains"][self.DOMAIN]["models"]["zimage"] = {
+            "enabled": True, "gpus": [0], "workers": 3, "cards": 1,
+            "concurrency": 3, "workers_map": {"0": 3}, "mem": 500,
+        }
+        srv_b = self._model_server("srv-b", "tok-b", gpus=(0,), workers=1)
+        imagehub._settings["servers"] = [srv_a, srv_b]
+        self._publish_agent("srv-a")
+        self._publish_agent("srv-b")
+        gid = placement.make_group_id(self.DOMAIN, [0])
+        hb_q = self._mhb(model="qwen", group_id=gid, workers=2)
+        hb_z = self._mhb(model="zimage", group_id=gid, workers=3)
+        r = self._post_models("srv-a", "tok-a", models=[hb_q, hb_z])
+        self.assertEqual(r.status_code, 200, r.text)
+        st = imagehub._cluster_status[("srv-a", self.DOMAIN)]
+        self.assertEqual(len(st["models"]), 2)
+        pk = placement.parse_model_heartbeat(st["models"][0])
+        pz = placement.parse_model_heartbeat(st["models"][1])
+        self.assertEqual({pk["model"], pz["model"]}, {"qwen", "zimage"})
+        self.assertEqual({pk["group_id"], pz["group_id"]}, {gid})
+        now = st["updated"]
+        self.assertIsNotNone(placement.selectable_model_heartbeat(
+            st["models"][0], now, now))
+        self.assertIsNotNone(placement.selectable_model_heartbeat(
+            st["models"][1], now, now))
+        cq = imagehub._cluster_placement_candidates(
+            self.DOMAIN, "qwen", now=now)
+        cz = imagehub._cluster_placement_candidates(
+            self.DOMAIN, "zimage", now=now)
+        self.assertEqual([c["server_id"] for c in cq], ["srv-a"])
+        self.assertEqual([c["server_id"] for c in cz], ["srv-a"])
+        qa = cq[0]
+        self.assertEqual((qa["group_id"], qa["workers"]), (gid, 2))
+        self.assertEqual((cz[0]["group_id"], cz[0]["workers"], cz[0]["mem"]),
+                         (gid, 3, 500))
+        self.assertEqual(qa["lease_shape"],
+                         placement.lease_shape_for_gpus([0]))
+        self.assertEqual(cz[0]["lease_shape"],
+                         placement.lease_shape_for_gpus([0]))
+
     def test_existing_group_capacity_hot_reuse_and_unknown_fail_closed(self):
         self._set_two_servers()
         hb = self._mhb()
@@ -2354,24 +2396,44 @@ class ClusterModelHeartbeatTests(_TempDBTestCase):
             "srv-a", "tok-a", models=[hb]).status_code, 200)
         now = self._status_now("srv-a")
         gid = hb["group_id"]
-        # 同形状 active 组占卡但仍有容量（active=0 workers=1）：可复用为候选
+        # 同域级 gid + canonical lease shape 的 active 组占卡但仍有容量：
+        # 可复用为热候选（不比较模型 workers/mem）。
         imagehub._cluster_leases["lease-g"] = {
             "lease_id": "lease-g", "server_id": "srv-a", "domain": "IMG",
             "group_id": gid, "gpus": {0}, "workers": 1,
             "mem_budget_mb": 0, "epoch": 1, "state": "active",
             "expires_at": now + 600, "created": now,
         }
+        imagehub._cluster_lease_shapes["lease-g"] = (
+            placement.lease_shape_for_gpus([0]))
         cands = imagehub._cluster_placement_candidates(
             self.DOMAIN, self.MODEL, now=now)
         self.assertEqual([c["server_id"] for c in cands], ["srv-a"])
         self.assertTrue(cands[0]["hot"])
 
-        # 已有 active 组 workers/mem 形状不匹配：不可复用也不可新建
+        # active 租约 shape 非 canonical（旧模型级 shape/缺失）：不可复用
+        # fail-closed，且租约仍占卡。
+        imagehub._cluster_lease_shapes["lease-g"] = {
+            "gpus": [0], "workers": 2, "mem_budget_mb": 0, "cards": 1,
+            "capacity": 2, "workers_map": {"0": 2},
+        }
+        self.assertEqual(imagehub._cluster_placement_candidates(
+            self.DOMAIN, self.MODEL, now=now), [])
+        imagehub._cluster_lease_shapes.pop("lease-g", None)
+        self.assertEqual(imagehub._cluster_placement_candidates(
+            self.DOMAIN, self.MODEL, now=now), [])
+        imagehub._cluster_lease_shapes["lease-g"] = (
+            placement.lease_shape_for_gpus([0]))
+        self.assertEqual(
+            [c["server_id"] for c in imagehub._cluster_placement_candidates(
+                self.DOMAIN, self.MODEL, now=now)], ["srv-a"])
+        # 租约记录自身 workers/mem 列与 canonical shape 矛盾：候选必须拒绝，
+        # 避免候选可见但后续 acquire 失败
         imagehub._cluster_leases["lease-g"]["workers"] = 2
         self.assertEqual(imagehub._cluster_placement_candidates(
             self.DOMAIN, self.MODEL, now=now), [])
         imagehub._cluster_leases["lease-g"]["workers"] = 1
-        imagehub._cluster_leases["lease-g"]["mem_budget_mb"] = 99
+        imagehub._cluster_leases["lease-g"]["mem_budget_mb"] = 1
         self.assertEqual(imagehub._cluster_placement_candidates(
             self.DOMAIN, self.MODEL, now=now), [])
         imagehub._cluster_leases["lease-g"]["mem_budget_mb"] = 0

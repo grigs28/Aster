@@ -44,7 +44,7 @@ def _request(headers):
 
 
 def _group_id(model, gpus):
-    return placement.make_group_id("TTS", model, gpus)
+    return placement.make_group_id("TTS", gpus)
 
 
 def _placement_headers(model="qwen3-tts", gpus=(0,), workers=1, mem=0,
@@ -3361,8 +3361,8 @@ def test_fi11_qwen_heartbeat_available_requires_shape_match(monkeypatch):
         {"targets": {}, "hot": None, "loading": {}, "loading_total": 0,
          "groups": []})
     by = {e["group_id"]: e for e in entries}
-    g0 = placement.make_group_id("TTS", "qwen3-tts", [0])
-    g1 = placement.make_group_id("TTS", "qwen3-tts", [1])
+    g0 = placement.make_group_id("TTS", [0])
+    g1 = placement.make_group_id("TTS", [1])
     assert by[g0]["available"] is True
     assert by[g1]["available"] is False
     # 配置每卡 2 worker 但本地只有 1 个 worker：数量不匹配也不可用

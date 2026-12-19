@@ -103,7 +103,7 @@ class PlacementRoutingTests(unittest.TestCase):
     def _heartbeat(self, sid, domain="IMG", model="qwen", gpus=(0,), **hw):
         entry = {
             "model": model,
-            "group_id": placement.make_group_id(domain, model, list(gpus)),
+            "group_id": placement.make_group_id(domain, list(gpus)),
             "active": 0, "queue": 0, "oldest_wait_s": 0.0,
             "workers": 1, "available": True, "loaded": False,
             "actual_gpus": list(gpus),

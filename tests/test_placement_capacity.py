@@ -123,8 +123,7 @@ class CapacityBase(unittest.TestCase):
         for g in gpus:
             models.append({
                 "model": MODEL,
-                "group_id": placement.make_group_id(
-                    "ASR", MODEL, [int(g)]),
+                "group_id": placement.make_group_id("ASR", [int(g)]),
                 "active": 0, "queue": 0, "oldest_wait_s": 0.0,
                 "workers": int(per_card), "available": True,
                 "loaded": False, "actual_gpus": [],
@@ -151,8 +150,8 @@ class PlacementCapacityTests(CapacityBase):
         # 0.40.12：中心不按容量留队；9 个请求立即按组 work 数循环分配：
         # GPU0 4 个 -> GPU1 4 个 -> 回 GPU0 1 个，全部立即返回。
         self._add_asr_server("srv-ai", gpus=(0, 1), per_card=4)
-        g0 = placement.make_group_id("ASR", MODEL, [0])
-        g1 = placement.make_group_id("ASR", MODEL, [1])
+        g0 = placement.make_group_id("ASR", [0])
+        g1 = placement.make_group_id("ASR", [1])
         results = self._places(9)
         ok = [r for r in results if isinstance(r, dict)]
         errs = [r for r in results if isinstance(r, Exception)]
@@ -176,8 +175,8 @@ class PlacementCapacityTests(CapacityBase):
 
     def test_candidate_remaining_capacity_counts_inflight_and_keeps_group_filled(self):
         self._add_asr_server("srv-ai", gpus=(0, 1), per_card=4)
-        g0 = placement.make_group_id("ASR", MODEL, [0])
-        g1 = placement.make_group_id("ASR", MODEL, [1])
+        g0 = placement.make_group_id("ASR", [0])
+        g1 = placement.make_group_id("ASR", [1])
         p = asyncio.run(imagehub._cluster_place(
             "ASR", MODEL, "user:a", wait_s=0.5))
         self.assertEqual(p["group_id"], g0)
@@ -197,9 +196,9 @@ class PlacementCapacityTests(CapacityBase):
         results = self._places(12, wait_s=1.0)
         ok = [r for r in results if isinstance(r, dict)]
         self.assertEqual(len(ok), 12, results)
-        gid01 = placement.make_group_id("ASR", MODEL, [0])
-        gid02_0 = placement.make_group_id("ASR", MODEL, [0])
-        gid02_1 = placement.make_group_id("ASR", MODEL, [1])
+        gid01 = placement.make_group_id("ASR", [0])
+        gid02_0 = placement.make_group_id("ASR", [0])
+        gid02_1 = placement.make_group_id("ASR", [1])
         seq = [(r["server_id"], r["gpus"][0]) for r in ok]
         self.assertEqual(seq, [("srv-ai01", 0)] * 4
                          + [("srv-ai02", 0)] * 4
@@ -233,7 +232,7 @@ class PlacementCapacityTests(CapacityBase):
 
     def test_cursor_continues_next_cycle_without_waiting_for_finish(self):
         self._add_asr_server("srv-ai", gpus=(0, 1), per_card=4)
-        g0 = placement.make_group_id("ASR", MODEL, [0])
+        g0 = placement.make_group_id("ASR", [0])
         first8 = self._places(8)
         ok = [r for r in first8 if isinstance(r, dict)]
         self.assertEqual(len(ok), 8)
@@ -260,7 +259,7 @@ class PlacementCapacityTests(CapacityBase):
         self.assertEqual(len(counts), 3)
         self.assertEqual(sorted(counts.values()), [4, 4, 5])
         # 第 13 个继续循环回到首个组（ai01 GPU0）
-        first_gid = placement.make_group_id("ASR", MODEL, [0])
+        first_gid = placement.make_group_id("ASR", [0])
         self.assertEqual(counts[("srv-ai01", first_gid)], 5)
         self.assertEqual(sum(1 for k in counts if k[0] == "srv-ai01"), 2)
         self.assertEqual(sum(1 for k in counts if k[0] == "srv-ai02"), 1)
@@ -273,7 +272,7 @@ class PlacementCapacityTests(CapacityBase):
     def test_capacity_dedups_heartbeat_active_and_inflight_max(self):
         # 心跳 active=2 与中心在途 occupancy 重叠：取 max 去重，不能相加扣减
         self._add_asr_server("srv-ai", gpus=(0,), per_card=4)
-        g0 = placement.make_group_id("ASR", MODEL, [0])
+        g0 = placement.make_group_id("ASR", [0])
         img_hb = [{
             "model": MODEL, "group_id": g0, "active": 2, "queue": 0,
             "oldest_wait_s": 0.0, "workers": 4, "available": True,
@@ -439,7 +438,7 @@ class PlacementCapacityTests(CapacityBase):
                 "config_epoch": imagehub._server_config_epoch(srv),
             }
         for dom, model in (("TTS", "indextts2"), ("IMG", "qwen")):
-            gid = placement.make_group_id(dom, model, [0])
+            gid = placement.make_group_id(dom, [0])
             imagehub._cluster_heartbeat_put(sid, {
                 "domain": dom,
                 "models": [{
@@ -482,13 +481,178 @@ class PlacementCapacityTests(CapacityBase):
         self.assertEqual(img["gpus"], [0])
         self.assertEqual(img["server_id"], "srv-70")
 
+    def test_cycle_cursor_shared_across_models_and_reuses_domain_lease(self):
+        sid = "srv-ai"
+        gpus = (0, 1)
+        token = "tok-" + sid
+        model_a = "asr-a"
+        model_b = "asr-b"
+        cfg_a = {"enabled": True, "gpus": list(gpus), "workers": 2,
+                 "cards": 1, "concurrency": 2,
+                 "workers_map": {"0": 2, "1": 2}}
+        cfg_b = {"enabled": True, "gpus": list(gpus), "workers": 1,
+                 "cards": 1, "concurrency": 1,
+                 "workers_map": {"0": 1, "1": 1}}
+        srv = {
+            "id": sid, "label": sid, "address": "192.168.0.99",
+            "agent_port": 5578, "enabled": True, "drain": False,
+            "agent_token_hash": imagehub._agent_hash(token),
+            "reserved_gpus": [], "gpus_cached": list(gpus),
+            "managed_gpus_cached": list(gpus),
+            "gpus_cached_at": time.time(),
+            "domains": {
+                "ASR": {"enabled": True, "managed": True,
+                        "models": {model_a: cfg_a, model_b: cfg_b}},
+            },
+        }
+        imagehub._settings["servers"].append(srv)
+        with imagehub._agent_status_lock:
+            imagehub._agent_status[sid] = {
+                "online": True,
+                "gpus": [{"index": int(g)} for g in gpus],
+                "managed_gpus": [int(g) for g in gpus],
+                "checked": time.time(),
+                "address": srv["address"],
+                "agent_port": 5578,
+                "config_epoch": imagehub._server_config_epoch(srv),
+            }
+        models_hb = []
+        for g in gpus:
+            gid = placement.make_group_id("ASR", [int(g)])
+            for m, cfg in ((model_a, cfg_a), (model_b, cfg_b)):
+                models_hb.append({
+                    "model": m, "group_id": gid,
+                    "active": 0, "queue": 0, "oldest_wait_s": 0.0,
+                    "workers": int(cfg["workers"]), "available": True,
+                    "loaded": False, "actual_gpus": [],
+                    "placement_adopt": 1, "center_placement": 1,
+                })
+        imagehub._cluster_heartbeat_put(
+            sid, {"domain": "ASR", "models": models_hb})
+        g0 = placement.make_group_id("ASR", [0])
+        g1 = placement.make_group_id("ASR", [1])
+
+        def placed(model, tag):
+            return asyncio.run(imagehub._cluster_place(
+                "ASR", model, f"user:{tag}", wait_s=1.0))
+
+        # 模型 A 步长 2：g0, g0, g1
+        a1 = placed(model_a, "a1")
+        a2 = placed(model_a, "a2")
+        a3 = placed(model_a, "a3")
+        self.assertEqual([a1["group_id"], a2["group_id"], a3["group_id"]],
+                         [g0, g0, g1])
+        self.assertEqual([a1["gpus"], a2["gpus"], a3["gpus"]],
+                         [[0], [0], [1]])
+        self.assertEqual(a1["lease_id"], a2["lease_id"])
+        self.assertNotEqual(a1["lease_id"], a3["lease_id"])
+        self.assertEqual((a1["workers"], a1["capacity"]), (2, 2))
+        self.assertEqual(a1["shape"], placement.lease_shape_for_gpus([0]))
+        # 同域不同模型共享游标位置：模型切换后 used 重置，仍从共享 last
+        # 组 g1 开始，而不是因新模型无状态回到 g0
+        b1 = placed(model_b, "b1")
+        self.assertEqual(b1["group_id"], g1)
+        self.assertEqual(b1["gpus"], [1])
+        # 跨模型复用同一域级 active 租约，placement profile 为模型 B
+        self.assertEqual(b1["lease_id"], a3["lease_id"])
+        self.assertFalse(b1["created_new_group"])
+        self.assertEqual(b1["model"], model_b)
+        self.assertEqual((b1["workers"], b1["capacity"]), (1, 1))
+        self.assertEqual(b1["shape"], placement.lease_shape_for_gpus([1]))
+        # 模型 B 步长 1：下一请求按共享游标换到 g0
+        b2 = placed(model_b, "b2")
+        self.assertEqual(b2["group_id"], g0)
+        self.assertEqual(b2["lease_id"], a1["lease_id"])
+        self.assertEqual(b2["shape"], placement.lease_shape_for_gpus([0]))
+        # 切回模型 A：游标仍共享 last=g0，used 按模型重置后继续 g0 优先
+        a4 = placed(model_a, "a4")
+        self.assertEqual(a4["group_id"], g0)
+        self.assertEqual(a4["lease_id"], a1["lease_id"])
+        # 候选观测：模型 B 的 active 租约同样热可复用且带 canonical shape
+        cz = imagehub._cluster_placement_candidates("ASR", model_b)
+        self.assertEqual({c["group_id"] for c in cz}, {g0, g1})
+        self.assertTrue(all(c["hot"] for c in cz))
+        self.assertEqual(
+            {c["group_id"]: c["lease_shape"] for c in cz},
+            {g0: placement.lease_shape_for_gpus([0]),
+             g1: placement.lease_shape_for_gpus([1])})
+
+    def test_cycle_cursor_shared_across_models_alternating_no_starvation(self):
+        sid = "srv-ai"
+        gpus = (0, 1)
+        token = "tok-" + sid
+        model_a = "asr-a"
+        model_b = "asr-b"
+        cfg_a = {"enabled": True, "gpus": list(gpus), "workers": 2,
+                 "cards": 1, "concurrency": 2,
+                 "workers_map": {"0": 2, "1": 2}}
+        cfg_b = {"enabled": True, "gpus": list(gpus), "workers": 1,
+                 "cards": 1, "concurrency": 1,
+                 "workers_map": {"0": 1, "1": 1}}
+        srv = {
+            "id": sid, "label": sid, "address": "192.168.0.99",
+            "agent_port": 5578, "enabled": True, "drain": False,
+            "agent_token_hash": imagehub._agent_hash(token),
+            "reserved_gpus": [], "gpus_cached": list(gpus),
+            "managed_gpus_cached": list(gpus),
+            "gpus_cached_at": time.time(),
+            "domains": {
+                "ASR": {"enabled": True, "managed": True,
+                        "models": {model_a: cfg_a, model_b: cfg_b}},
+            },
+        }
+        imagehub._settings["servers"].append(srv)
+        with imagehub._agent_status_lock:
+            imagehub._agent_status[sid] = {
+                "online": True,
+                "gpus": [{"index": int(g)} for g in gpus],
+                "managed_gpus": [int(g) for g in gpus],
+                "checked": time.time(),
+                "address": srv["address"],
+                "agent_port": 5578,
+                "config_epoch": imagehub._server_config_epoch(srv),
+            }
+        models_hb = []
+        for g in gpus:
+            gid = placement.make_group_id("ASR", [int(g)])
+            for m, cfg in ((model_a, cfg_a), (model_b, cfg_b)):
+                models_hb.append({
+                    "model": m, "group_id": gid,
+                    "active": 0, "queue": 0, "oldest_wait_s": 0.0,
+                    "workers": int(cfg["workers"]), "available": True,
+                    "loaded": False, "actual_gpus": [],
+                    "placement_adopt": 1, "center_placement": 1,
+                })
+        imagehub._cluster_heartbeat_put(
+            sid, {"domain": "ASR", "models": models_hb})
+        g0 = placement.make_group_id("ASR", [0])
+        g1 = placement.make_group_id("ASR", [1])
+        seq = []
+        # 模型 A(ew=2) 与 B(ew=1) 严格交替：B 插入不得重置 A 的已用计数，
+        # 也不得让游标永远停留在排序首组 g0（g1 必须被轮转使用）。
+        for i in range(4):
+            pa = asyncio.run(imagehub._cluster_place(
+                "ASR", model_a, f"user:a{i}", wait_s=1.0))
+            pb = asyncio.run(imagehub._cluster_place(
+                "ASR", model_b, f"user:b{i}", wait_s=1.0))
+            seq.extend([pa["group_id"], pb["group_id"]])
+        self.assertEqual(
+            seq, [g0, g0, g0, g1, g1, g0, g0, g1])
+        self.assertIn(g1, seq)
+        self.assertNotEqual(seq.count(g0), len(seq))
+        # 同组共享同一域级租约（跨模型复用）
+        self.assertEqual(
+            [c["group_id"] for c in imagehub._cluster_placement_candidates(
+                "ASR", model_b)],
+            [g0, g1])
+
     def test_expired_active_lease_excluded_from_candidates(self):
         self._add_asr_server("srv-ai", gpus=(0,), per_card=4)
         with imagehub._cluster_cv:
             imagehub._cluster_leases["lease-exp"] = {
                 "lease_id": "lease-exp", "server_id": "srv-ai",
                 "domain": "ASR",
-                "group_id": placement.make_group_id("ASR", MODEL, [0]),
+                "group_id": placement.make_group_id("ASR", [0]),
                 "gpus": {0}, "workers": 4, "mem_budget_mb": 0,
                 "epoch": 1, "state": "active",
                 "expires_at": time.time() - 5, "created": time.time() - 10,

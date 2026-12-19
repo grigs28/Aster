@@ -1,4 +1,12 @@
-"""0.39.83 多服务器模型级放置运行时：中心放置、独立异步等待与 adopt。
+"""0.39.83 多服务器放置运行时：中心放置、独立异步等待与 adopt。
+
+0.40.17 起租约改为域级：`group_id` 不含模型，租约形状固定为域级 canonical
+`lease_shape`（gpus/cards=workers=capacity=len(gpus)、workers_map 每卡 1、
+mem=0）；请求 `model` 与模型级 profile（workers/mem/cards/capacity/
+workers_map）仍保存在每个 placement 记录中用于节点上下文/对象授权，但不同
+模型 placement 可 adopt 同一域级 lease_id/epoch。所有租约校验（commit/
+adopt/resolve/release claim/orphan）只校验租约身份与 canonical lease shape，
+不再要求 lease.workers/mem 等于模型 profile；旧模型级 shape 一律 fail-closed。
 
 本模块只负责放置状态机与等待/生命周期编排，不直接访问 settings/数据库/
 网络：候选生成、不可变租约组创建/复用与释放通过注入回调复用 app.py 的
@@ -37,6 +45,8 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
+
+import placement
 
 logger = logging.getLogger(__name__)
 
@@ -201,7 +211,10 @@ def _normalize_gpus(raw: Any):
 
 
 def normalize_group_shape(shape: Any):
-    """归一化不可变组完整形状：gpus/workers/mem/cards/capacity/workers_map。"""
+    """归一化不可变组完整形状：gpus/workers/mem/cards/capacity/workers_map。
+
+    兼容旧模型级 shape；域级租约校验必须使用 `normalize_lease_shape`。
+    """
     if not isinstance(shape, dict):
         return None
     gpus = _normalize_gpus(shape.get("gpus"))
@@ -247,29 +260,142 @@ def normalize_group_shape(shape: Any):
     }
 
 
+def normalize_lease_shape(shape: Any):
+    """归一化/校验域级 canonical 租约形状；不合法返回 None。
+
+    只接受 `lease_shape_for_gpus` 产出的 canonical 形状：
+    gpus 升序非负唯一、cards=workers=capacity=len(gpus)、mem_budget_mb=0、
+    workers_map 每卡恰好 1；旧模型级 shape 一律返回 None（fail-closed）。
+    """
+    if not isinstance(shape, dict):
+        return None
+    norm = normalize_group_shape(shape)
+    if norm is None:
+        return None
+    expected = placement.lease_shape_for_gpus(norm["gpus"])
+    if expected is None or norm != expected:
+        return None
+    # 同时存在旧别名 mem 时也必须为 0（不能被 mem_budget_mb=0 掩盖）
+    if "mem" in shape:
+        mem_alias = _strict_int(shape.get("mem"), minimum=0)
+        if mem_alias != 0:
+            return None
+    return expected
+
+
+def _lease_matches_shape(lease: Any, shape: Any) -> bool:
+    """租约记录是否与域级 canonical shape/gpus 一致（含 shape 字段校验）。"""
+    if not isinstance(lease, dict):
+        return False
+    norm_shape = normalize_lease_shape(shape)
+    if norm_shape is None:
+        return False
+    lshape = normalize_lease_shape(lease.get("shape"))
+    if lshape is None or lshape != norm_shape:
+        return False
+    return _normalize_gpus(lease.get("gpus")) == norm_shape["gpus"]
+
+
+def _placement_lease_shape(p: Any):
+    """取 placement 记录的域级租约 canonical shape。"""
+    if not isinstance(p, dict):
+        return None
+    raw = p.get("lease_shape")
+    if raw is None:
+        raw = p.get("shape")
+    return normalize_lease_shape(raw)
+
+
+def _candidate_profile(candidate: Any, shape: dict):
+    """从候选提取并严格校验一次请求的模型 profile（不用于租约形状校验）。
+
+    校验内部一致：workers_map 键集合等于租约 gpus、每卡计数 >=0 且总和等于
+    workers、workers>=1、cards>=1、capacity>=1、mem_budget_mb>=0；任一不合法
+    返回 None，由 commit fail-closed。合法模型 profile 在卡集相同的前提下可
+    具有与 canonical lease shape 不同的 workers/mem/cards/capacity/workers_map。
+    """
+    if not isinstance(candidate, dict) or not isinstance(shape, dict):
+        return None
+    gpus = shape.get("gpus")
+    if not isinstance(gpus, list) or not gpus:
+        return None
+    workers = _strict_int(candidate.get("group_workers"), minimum=1)
+    if workers is None:
+        workers = _strict_int(candidate.get("workers"), minimum=1)
+    mem_raw = candidate.get("mem")
+    if mem_raw is None:
+        mem_raw = candidate.get("mem_budget_mb", 0)
+    mem = _strict_int(mem_raw, minimum=0)
+    cards = _strict_int(candidate.get("cards"), minimum=1)
+    capacity = _strict_int(candidate.get("capacity"), minimum=1)
+    raw_map = candidate.get("workers_map")
+    if (workers is None or workers < 1 or mem is None or cards is None
+            or capacity is None or not isinstance(raw_map, dict)):
+        return None
+    norm_map = {}
+    for key, value in raw_map.items():
+        if isinstance(key, bool):
+            return None
+        try:
+            g = int(key)
+        except (TypeError, ValueError):
+            return None
+        if isinstance(key, str):
+            if str(g) != key.strip() or key != key.strip():
+                return None
+        elif not isinstance(key, int):
+            return None
+        if g < 0 or g in norm_map:
+            return None
+        n = _strict_int(value, minimum=0)
+        if n is None:
+            return None
+        norm_map[g] = n
+    if sorted(norm_map) != gpus:
+        return None
+    if sum(norm_map.values()) != workers:
+        return None
+    return {
+        "workers": int(workers),
+        "mem_budget_mb": int(mem),
+        "cards": int(cards),
+        "capacity": int(capacity),
+        "workers_map": {str(g): int(norm_map[g]) for g in sorted(norm_map)},
+    }
+
+
 def _candidate_shape(candidate: Any):
+    """解析候选携带的域级 canonical 租约形状（不使用模型 workers/mem 推导）。
+
+    优先 candidate["lease_shape"]（存在但非法则 fail-closed 返回 None）；
+    否则由候选 gpus 推导 canonical lease shape。
+    """
     if not isinstance(candidate, dict):
         return None
-    return normalize_group_shape({
-        "gpus": candidate.get("gpus"),
-        "workers": candidate.get("group_workers", candidate.get("workers")),
-        "mem_budget_mb": candidate.get("mem",
-                                       candidate.get("mem_budget_mb", 0)),
-        "cards": candidate.get("cards"),
-        "capacity": candidate.get("capacity"),
-        "workers_map": candidate.get("workers_map"),
-    })
+    if "lease_shape" in candidate:
+        return normalize_lease_shape(candidate.get("lease_shape"))
+    return placement.lease_shape_for_gpus(candidate.get("gpus"))
 
 
 def _result_shape(candidate: Any, result: Any):
+    """解析租约结果 canonical shape：优先 candidate.lease_shape、result.shape，
+    回退 lease_shape_for_gpus(gpus)；候选与结果同时给出时必须一致。"""
+    cand_shape = _candidate_shape(candidate)
+    if isinstance(candidate, dict) and "lease_shape" in candidate \
+            and cand_shape is None:
+        return None
     if isinstance(result, dict) and "shape" in result:
-        shape = normalize_group_shape(result.get("shape"))
-        if shape is not None:
-            return shape
-    shape = _candidate_shape(result)
-    if shape is not None:
-        return shape
-    return _candidate_shape(candidate)
+        rshape = normalize_lease_shape(result.get("shape"))
+        if rshape is None:
+            return None
+        if cand_shape is not None and cand_shape != rshape:
+            return None
+        return rshape
+    if cand_shape is not None:
+        return cand_shape
+    if isinstance(result, dict):
+        return placement.lease_shape_for_gpus(result.get("gpus"))
+    return None
 
 
 def is_not_admitted_rejection(status_code: Any, body: Any,
@@ -686,7 +812,10 @@ class PlacementManager:
 
     def group_occupancy(self, now=None) -> dict:
         """返回尚未结束（DISPATCHING/DOMAIN_OWNED 且未过期）的 placement
-        在 (server_id, domain, group_id) 组的在途占用计数，供中心候选容量准入。"""
+        在 (server_id, domain, group_id) 组的在途占用计数，供中心候选容量
+        观测。group_id 为域级租约组，同组不同模型 placement 合并计数；仅作
+        域级组占用观测（remaining_capacity/inflight），不按模型拆分，也不
+        作为准入过滤条件。"""
         with self._lock:
             clock_now = self._clock() if now is None else now
             out = {}
@@ -1102,6 +1231,9 @@ class PlacementManager:
         if (p.get("request_id") != data["request_id"]
                 or p.get("attempt_id") != data["attempt_id"]):
             raise PlacementValidationError("request_id/attempt_id 不匹配")
+        # adopt 请求绑定本 placement 的模型 profile 与租约卡集；租约形状校验
+        # 由 _validate_lease_locked 按域级 canonical shape 完成，不要求租约
+        # workers/mem 等于模型 profile。
         if (list(p.get("gpus") or []) != data["gpus"]
                 or int(p.get("workers") or 0) != data["workers"]
                 or int(p.get("mem_budget_mb") or 0)
@@ -1134,6 +1266,8 @@ class PlacementManager:
             exp = lease.get("expires_at", 0.0)
             if exp is not None:
                 expires_at = float(exp or 0.0)
+        # 响应返回该 placement 的模型 profile 形状（节点现有 shape_ok 兼容），
+        # 租约身份/卡集来自 placement/lease；租约形状为域级 canonical shape。
         return {
             "ok": True,
             "lease_id": p["lease_id"],
@@ -1145,6 +1279,11 @@ class PlacementManager:
             "gpus": list(p["gpus"]),
             "workers": int(p["workers"]),
             "mem_budget_mb": int(p["mem_budget_mb"]),
+            "cards": int(p.get("cards") or 0),
+            "capacity": int(p.get("capacity") or 0),
+            "workers_map": copy.deepcopy(p.get("workers_map") or {}),
+            "lease_shape": copy.deepcopy(
+                p.get("lease_shape", p.get("shape"))),
             "expires_at": expires_at,
         }
 
@@ -1269,6 +1408,8 @@ class PlacementManager:
                 claim = self._claim_release_locked(p)
                 if claim:
                     claims.append(claim)
+                self._claim_shared_lease_claims_locked(
+                    p.get("lease_id"), claims)
                 result = {"accepted": True, "retryable": True,
                           "released": bool(p.get("reservation_released")),
                           "placement": self._public_placement(p)}
@@ -1321,6 +1462,8 @@ class PlacementManager:
                 claim = self._claim_release_locked(p)
                 if claim:
                     claims.append(claim)
+                self._claim_shared_lease_claims_locked(
+                    p.get("lease_id"), claims)
                 result = {
                     "closed": True,
                     "released": bool(p.get("reservation_released")),
@@ -1366,6 +1509,8 @@ class PlacementManager:
                     claim = self._claim_release_locked(p)
                     if claim:
                         claims.append(claim)
+                    self._claim_shared_lease_claims_locked(
+                        p.get("lease_id"), claims)
                     result = {"closed": True,
                               "released": bool(
                                   p.get("reservation_released")),
@@ -1417,6 +1562,8 @@ class PlacementManager:
                     claim = self._claim_release_locked(p)
                     if claim and claim not in claims:
                         claims.append(claim)
+                    self._claim_shared_lease_claims_locked(
+                        p.get("lease_id"), claims)
                     p_result = p
         finally:
             if waiting_waiter is not None:
@@ -1746,6 +1893,8 @@ class PlacementManager:
                     claim = self._claim_release_locked(p)
                     if claim:
                         claims.append(claim)
+                    self._claim_shared_lease_claims_locked(
+                        p.get("lease_id"), claims)
         if claims:
             self._schedule_release_claims(claims)
         if defer_flush and queued_tombstone:
@@ -1806,7 +1955,7 @@ class PlacementManager:
             self._deliver_now(w, result, exc)
 
     def _deliver_now(self, w, result=None, exc=None):
-        claim = None
+        claims = []
         with self._lock:
             fut = w.get("future")
             if w.get("cancelled"):
@@ -1820,6 +1969,10 @@ class PlacementManager:
                     p["closed_at"] = self._clock()
                     self._queue_tombstone_locked(p)
                     claim = self._claim_release_locked(p)
+                    if claim:
+                        claims.append(claim)
+                    self._claim_shared_lease_claims_locked(
+                        p.get("lease_id"), claims)
                 elif (fut is not None and not fut.done()
                       and exc is not None and not w.get("abandoned")):
                     # 外部 finish/reject/abort 取消 WAITING waiter 时必须投递
@@ -1834,8 +1987,8 @@ class PlacementManager:
                         fut.set_exception(exc)
                     else:
                         fut.set_result(result)
-        if claim:
-            self._schedule_release_claims([claim])
+        if claims:
+            self._schedule_release_claims(claims)
         self._flush_tombstones(sync=False)
 
     def _signal_waiter_ready(self, w):
@@ -1889,6 +2042,7 @@ class PlacementManager:
             "capacity": 0,
             "workers_map": {},
             "shape": None,
+            "lease_shape": None,
             "lease_id": None,
             "epoch": None,
             "created_new_group": False,
@@ -1985,7 +2139,10 @@ class PlacementManager:
             "cards": p.get("cards"),
             "capacity": p.get("capacity"),
             "workers_map": copy.deepcopy(p.get("workers_map") or {}),
-            "shape": copy.deepcopy(p.get("shape")),
+            "shape": copy.deepcopy(
+                p.get("lease_shape", p.get("shape"))),
+            "lease_shape": copy.deepcopy(
+                p.get("lease_shape", p.get("shape"))),
             "lease_id": p.get("lease_id"),
             "epoch": p.get("epoch"),
             "created_new_group": p.get("created_new_group"),
@@ -2109,6 +2266,63 @@ class PlacementManager:
         if lease_id in self._pending_release_leases:
             self._pending_release_leases.pop(lease_id, None)
 
+    @staticmethod
+    def _ref_safe_terminal_locked(p):
+        """终态 placement 是否可安全从租约引用集合清理：未 adopt，且未发送
+        或明确 not_admitted（确认未执行）。活跃/已 adopt/发送结果不明引用保留。"""
+        if not isinstance(p, dict):
+            return True
+        if p.get("state") not in TERMINAL_STATES:
+            return False
+        if p.get("adopted") is True:
+            return False
+        if p.get("sent") and p.get("failed_reason") != "not_admitted":
+            return False
+        return True
+
+    def _prune_lease_refs_locked(self, lease_id):
+        """清理 lease 引用集合中已终态且未 adopt/未发送（或 not_admitted）
+        的 placement，避免共享域级租约被已结束引用永久占用；活跃引用与
+        已 adopt/结果不明引用保留，不会提前释放租约。"""
+        lid = str(lease_id or "")
+        if not lid:
+            return False
+        bucket = self._lease_placements.get(lid)
+        if not bucket:
+            return False
+        removed = False
+        for pid in list(bucket):
+            p = self._placements.get(pid)
+            if self._ref_safe_terminal_locked(p):
+                bucket.discard(pid)
+                removed = True
+        if not bucket:
+            self._lease_placements.pop(lid, None)
+        return removed
+
+    def _claim_shared_lease_claims_locked(self, lease_id, claims):
+        """共享域级租约任一引用终态后清理可回收引用，并复评同租约所有终态
+        新组创建者；仍有活跃/已 adopt 引用时 claim 会被拒绝。"""
+        lid = str(lease_id or "")
+        if not lid:
+            return
+        self._prune_lease_refs_locked(lid)
+        for other in list(self._placements.values()):
+            if not isinstance(other, dict):
+                continue
+            if other.get("lease_id") != lid:
+                continue
+            if other.get("created_new_group") is not True:
+                continue
+            if other.get("state") not in TERMINAL_STATES:
+                continue
+            if (other.get("reservation_release_pending")
+                    or other.get("reservation_released")):
+                continue
+            claim = self._claim_release_locked(other)
+            if claim is not None and claim not in claims:
+                claims.append(claim)
+
     def _claim_release_locked(self, p):
         """决定是否可撤销新组预留（锁内发布 pending claim；最终释放前必须
         在 manager._lock -> _cluster_cv 复验全部引用/adopt/epoch/active）。"""
@@ -2126,6 +2340,7 @@ class PlacementManager:
         epoch = p.get("epoch")
         if not lease_id or epoch is None:
             return None
+        self._prune_lease_refs_locked(lease_id)
         refs = self._lease_placements.get(lease_id, set())
         if refs - {p["placement_id"]}:
             return None
@@ -2173,14 +2388,17 @@ class PlacementManager:
                                 or p.get("epoch") != int(epoch)):
                             self._clear_pending_claim_locked(p)
                             return
+                        self._prune_lease_refs_locked(lease_id)
                         refs = self._lease_placements.get(lease_id, set())
                         if refs - {pid} or self._lease_adoptions.get(
                                 lease_id):
                             self._clear_pending_claim_locked(p)
                             return
-                        p_shape = normalize_group_shape(p.get("shape"))
-                        # lookup 缺失/shape 缺失或不等一律 fail-closed，拒绝释放
-                        if self._lease_lookup_fn is None or p_shape is None:
+                        p_shape = _placement_lease_shape(p)
+                        p_gpus = _normalize_gpus(p.get("gpus"))
+                        # lookup 缺失/canonical shape 缺失或不等一律 fail-closed，拒绝释放
+                        if (self._lease_lookup_fn is None or p_shape is None
+                                or p_gpus != p_shape["gpus"]):
                             self._clear_pending_claim_locked(p)
                             return
                         try:
@@ -2194,13 +2412,6 @@ class PlacementManager:
                             return
                         lepoch = _strict_int(
                             lease.get("epoch"), minimum=0)
-                        lgpus = _normalize_gpus(lease.get("gpus"))
-                        try:
-                            lw = int(lease.get("workers"))
-                            lm = int(lease.get("mem_budget_mb", 0))
-                        except (TypeError, ValueError):
-                            lw = lm = -1
-                        lshape = normalize_group_shape(lease.get("shape"))
                         lstate = str(lease.get("state") or "")
                         if (lease.get("lease_id") != lease_id
                                 or lstate != "active"
@@ -2210,13 +2421,7 @@ class PlacementManager:
                                 or str(lease.get("domain") or "").upper()
                                 != p.get("domain")
                                 or lease.get("group_id") != p.get("group_id")
-                                or lgpus != list(p.get("gpus") or [])
-                                or lgpus != p_shape["gpus"]
-                                or lw != int(p.get("workers") or 0)
-                                or lw != p_shape["workers"]
-                                or lm != int(p.get("mem_budget_mb") or 0)
-                                or lm != p_shape["mem_budget_mb"]
-                                or lshape is None or lshape != p_shape):
+                                or not _lease_matches_shape(lease, p_shape)):
                             self._clear_pending_claim_locked(p)
                             return
                         if self._release_fn is None:
@@ -2338,14 +2543,15 @@ class PlacementManager:
     def _release_orphan_lease(self, lease_id, epoch, expected):
         """孤儿新组回收与常规 claim 同路径：manager._lock -> _cluster_cv 下
         复验无引用/adopt/pending、lease active/epoch、server/domain/group/
-        gpus/workers/mem/完整 shape；lookup 缺失 fail-closed；仅 active
-        可自动释放，unknown 返回 rejected 交既有显式确认路径。
+        gpus/域级 canonical lease shape（不比较模型 profile workers/mem）；
+        lookup/租约 shape 缺失或非 canonical fail-closed；仅 active 可自动
+        释放，unknown 返回 rejected 交既有显式确认路径。
         返回 "released" / "retryable" / "rejected"。"""
         if self._release_fn is None or self._lease_lookup_fn is None:
             return "rejected"
         if not isinstance(expected, dict):
             return "rejected"
-        exp_shape = normalize_group_shape(expected.get("shape"))
+        exp_shape = normalize_lease_shape(expected.get("shape"))
         sid = expected.get("server_id")
         dom = str(expected.get("domain") or "").upper()
         gid = expected.get("group_id")
@@ -2356,6 +2562,7 @@ class PlacementManager:
         with self._lock:
             def inner():
                 nonlocal status
+                self._prune_lease_refs_locked(lease_id)
                 if self._lease_placements.get(lease_id):
                     return
                 if self._lease_adoptions.get(lease_id):
@@ -2370,23 +2577,13 @@ class PlacementManager:
                 if not isinstance(lease, dict):
                     return
                 lepoch = _strict_int(lease.get("epoch"), minimum=0)
-                lgpus = _normalize_gpus(lease.get("gpus"))
-                try:
-                    lw = int(lease.get("workers"))
-                    lm = int(lease.get("mem_budget_mb", 0))
-                except (TypeError, ValueError):
-                    lw = lm = -1
-                lshape = normalize_group_shape(lease.get("shape"))
                 if (lease.get("lease_id") != lease_id
                         or str(lease.get("state") or "") != "active"
                         or lepoch != int(epoch)
                         or lease.get("server_id") != sid
                         or str(lease.get("domain") or "").upper() != dom
                         or lease.get("group_id") != gid
-                        or lgpus != exp_shape["gpus"]
-                        or lw != exp_shape["workers"]
-                        or lm != exp_shape["mem_budget_mb"]
-                        or lshape is None or lshape != exp_shape):
+                        or not _lease_matches_shape(lease, exp_shape)):
                     return
                 try:
                     ok = bool(self._release_fn(lease_id, int(epoch)))
@@ -2500,11 +2697,11 @@ class PlacementManager:
         raise PlacementStorageError("无法生成 placement_id")
 
     def _commit_placement_locked(self, w, cand, result):
-        if not isinstance(result, dict):
+        if not isinstance(result, dict) or not isinstance(cand, dict):
             raise PlacementStorageError("租约结果无效")
         shape = _result_shape(cand, result)
         if shape is None:
-            raise PlacementStorageError("放置组完整形状无效")
+            raise PlacementStorageError("放置组租约形状无效")
         lease_id = result.get("lease_id")
         if not isinstance(lease_id, str) or not lease_id:
             raise PlacementStorageError("租约 ID 无效")
@@ -2516,28 +2713,30 @@ class PlacementManager:
         dom = str(cand.get("domain") or "").upper()
         gid = cand.get("group_id")
         model = cand.get("model")
+        if not isinstance(model, str) or not model:
+            raise PlacementStorageError("候选模型无效")
         gpus = _normalize_gpus(result.get("gpus"))
-        try:
-            workers = int(result.get("workers"))
-            mem = int(result.get("mem_budget_mb", 0))
-        except (TypeError, ValueError):
-            workers = mem = -1
+        rw = _strict_int(result.get("workers"), minimum=0)
+        rm = _strict_int(result.get("mem_budget_mb"), minimum=0)
         valid = (
             result.get("server_id") == sid
             and str(result.get("domain") or "").upper() == dom
             and result.get("group_id") == gid
             and str(result.get("state") or "") == "active"
             and gpus == shape["gpus"]
-            and workers == shape["workers"]
-            and mem == shape["mem_budget_mb"]
+            and rw == shape["workers"]
+            and rm == shape["mem_budget_mb"]
         )
         if not valid:
             raise PlacementStorageError("租约与候选形状不一致")
+        profile = _candidate_profile(cand, shape)
+        if profile is None:
+            raise PlacementStorageError("候选模型 profile 无效")
 
         def inner():
-            # 新引用提交检查：lookup 缺失或 lease shape 缺失/不等一律拒绝；
-            # lease 必须仍 active 且代次/完整身份/形状匹配；若旧终态 placement
-            # 的释放 claim 尚 pending，出现新引用则取消 claim 并清 pending。
+            # 新引用提交检查：lookup 缺失或 lease canonical shape 缺失/不等
+            # 一律拒绝；lease 必须仍 active 且代次/身份/租约形状匹配；若旧
+            # 终态 placement 的释放 claim 尚 pending，出现新引用则取消 claim。
             if self._lease_lookup_fn is None:
                 raise _StaleLease()
             try:
@@ -2549,25 +2748,16 @@ class PlacementManager:
             if not isinstance(lease, dict):
                 raise _StaleLease()
             lepoch = _strict_int(lease.get("epoch"), minimum=0)
-            lgpus = _normalize_gpus(lease.get("gpus"))
-            try:
-                lw = int(lease.get("workers"))
-                lm = int(lease.get("mem_budget_mb", 0))
-            except (TypeError, ValueError):
-                lw = lm = -1
-            lshape = normalize_group_shape(lease.get("shape"))
             if (lease.get("lease_id") != lease_id
                     or str(lease.get("state") or "") != "active"
                     or lepoch != epoch
                     or lease.get("server_id") != sid
                     or str(lease.get("domain") or "").upper() != dom
                     or lease.get("group_id") != gid
-                    or lgpus != shape["gpus"]
-                    or lw != shape["workers"]
-                    or lm != shape["mem_budget_mb"]
-                    or lshape is None or lshape != shape):
+                    or not _lease_matches_shape(lease, shape)):
                 raise _StaleLease()
             self._cancel_pending_claims_for_lease_locked(lease_id)
+            self._prune_lease_refs_locked(lease_id)
             now = self._clock()
             p = self._placements.get(w["placement_id"])
             if p is None:
@@ -2581,12 +2771,14 @@ class PlacementManager:
                 "model": model,
                 "group_id": gid,
                 "gpus": list(shape["gpus"]),
-                "workers": shape["workers"],
-                "mem_budget_mb": shape["mem_budget_mb"],
-                "cards": shape["cards"],
-                "capacity": shape["capacity"],
-                "workers_map": copy.deepcopy(shape["workers_map"]),
+                # 请求模型 profile 与域级 canonical 租约形状分离保存
+                "workers": int(profile["workers"]),
+                "mem_budget_mb": int(profile["mem_budget_mb"]),
+                "cards": int(profile["cards"]),
+                "capacity": int(profile["capacity"]),
+                "workers_map": copy.deepcopy(profile["workers_map"]),
                 "shape": copy.deepcopy(shape),
+                "lease_shape": copy.deepcopy(shape),
                 "lease_id": lease_id,
                 "epoch": epoch,
                 "created_new_group": created_new,
@@ -2620,20 +2812,13 @@ class PlacementManager:
             raise PlacementGone("placement 租约过期时间无效")
         if exp_num > 0 and exp_num <= float(now):
             raise PlacementGone("placement 租约已过期")
-        lease_gpus = _normalize_gpus(lease.get("gpus"))
-        try:
-            lw = int(lease.get("workers"))
-            lm = int(lease.get("mem_budget_mb", 0))
-        except (TypeError, ValueError):
-            raise PlacementGone("placement 租约形状无效")
-        shape = normalize_group_shape(lease.get("shape"))
-        if (lease.get("server_id") != p.get("server_id")
+        p_shape = _placement_lease_shape(p)
+        p_gpus = _normalize_gpus(p.get("gpus"))
+        if (p_shape is None or p_gpus != p_shape["gpus"]
+                or lease.get("server_id") != p.get("server_id")
                 or str(lease.get("domain") or "").upper()
                 != p.get("domain")
                 or lease.get("group_id") != p.get("group_id")
-                or lease_gpus != list(p.get("gpus") or [])
-                or lw != int(p.get("workers") or 0)
-                or lm != int(p.get("mem_budget_mb") or 0)
-                or shape is None or shape != p.get("shape")):
+                or not _lease_matches_shape(lease, p_shape)):
             raise PlacementGone("placement 租约形状不匹配")
         return True

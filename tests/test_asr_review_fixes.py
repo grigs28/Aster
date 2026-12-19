@@ -43,7 +43,7 @@ def _request(headers=None, path="/v1/audio/transcriptions", method="POST"):
 
 
 def _gid(model, gpus):
-    return placement.make_group_id("ASR", model, list(gpus))
+    return placement.make_group_id("ASR", list(gpus))
 
 
 def _headers(model=MODEL, gpus=(0,), workers=1, mem=0,
@@ -226,7 +226,7 @@ def _idle_queue(groups=None):
 
 def _group_queue_entry(model=MODEL, gpus=(0,), workers=1):
     return {"model": model,
-            "group_id": placement.make_group_id("ASR", model, list(gpus)),
+            "group_id": placement.make_group_id("ASR", list(gpus)),
             "gpus": list(gpus), "workers": workers,
             "active": 0, "waiting": 0, "oldest_wait_s": 0.0}
 
@@ -528,8 +528,8 @@ def test_asr_heartbeat_multi_gpu_groups_per_card_loaded_and_active(
         queue_snap=queue, gateway_models=models, gateway_detail=detail)
     assert len(entries) == 2
     by_gid = {e["group_id"]: e for e in entries}
-    g0 = by_gid[placement.make_group_id("ASR", MODEL, [0])]
-    g1 = by_gid[placement.make_group_id("ASR", MODEL, [1])]
+    g0 = by_gid[placement.make_group_id("ASR", [0])]
+    g1 = by_gid[placement.make_group_id("ASR", [1])]
     assert g0["available"] and g0["loaded"] and g0["actual_gpus"] == [0]
     assert g1["available"] and g1["loaded"] and g1["actual_gpus"] == [1]
     assert g0["active"] == 1 and g1["active"] == 0

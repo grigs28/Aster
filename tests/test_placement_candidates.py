@@ -166,6 +166,29 @@ class ModelHeartbeatContractTests(unittest.TestCase):
 
 
 class CandidateFilterTests(unittest.TestCase):
+    def test_same_domain_gid_multiple_models_parse_and_filter_independently(self):
+        gid = placement.make_group_id("IMG", [0])
+        hb_a = placement.parse_model_heartbeat(
+            _hb(model="qwen", group_id=gid, workers=1))
+        hb_b = placement.parse_model_heartbeat(
+            _hb(model="zimage", group_id=gid, workers=2))
+        self.assertIsNotNone(hb_a)
+        self.assertIsNotNone(hb_b)
+        self.assertEqual(hb_a["group_id"], hb_b["group_id"])
+        self.assertEqual((hb_a["model"], hb_b["model"]), ("qwen", "zimage"))
+        cands = [
+            _cand(model="qwen", group_id=gid, workers=1, capacity=1,
+                  effective_workers=1, remaining_capacity=1),
+            _cand(model="zimage", group_id=gid, workers=2, capacity=2,
+                  effective_workers=2, remaining_capacity=2),
+        ]
+        valid = placement.filter_candidates(cands, NOW)
+        self.assertEqual({c["model"] for c in valid}, {"qwen", "zimage"})
+        self.assertEqual({c["group_id"] for c in valid}, {gid})
+        self.assertEqual(
+            {c["model"]: c["workers"] for c in valid},
+            {"qwen": 1, "zimage": 2})
+
     def test_cold_node_explicit_zero_passes_filter(self):
         out = placement.filter_candidates([_cand()], NOW)
         self.assertEqual(len(out), 1)

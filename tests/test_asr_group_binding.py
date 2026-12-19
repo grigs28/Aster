@@ -29,7 +29,7 @@ BASE_PORT = 5750
 
 
 def _gid(model=MODEL, gpus=(0,)):
-    return placement.make_group_id("ASR", model, list(gpus))
+    return placement.make_group_id("ASR", list(gpus))
 
 
 def _request(headers, path="/v1/audio/transcriptions", method="POST"):

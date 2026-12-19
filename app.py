@@ -4171,10 +4171,13 @@ def _forward_capable_groups(domain, model, *, input_servers=None,
                 group_gpus = {int(g) for g in (group.get("gpus") or [])}
                 group_workers = int(group.get("workers") or 0)
                 group_capacity = int(group.get("capacity") or 0)
-                group_mem = int(group.get("mem") or 0)
             except (TypeError, ValueError):
                 continue
             if not group_gpus or group_workers <= 0 or group_capacity <= 0:
+                continue
+            lease_shape = placement.lease_shape_for_gpus(
+                sorted(group_gpus))
+            if lease_shape is None:
                 continue
             actual = set(hb["actual_gpus"])
             if actual and actual != group_gpus:
@@ -4191,9 +4194,11 @@ def _forward_capable_groups(domain, model, *, input_servers=None,
                 continue
             if active_leases:
                 al = active_leases[0]
+                # active 租约按域级 gid/gpus/canonical shape 匹配；不比较
+                # 模型级 workers/mem，跨模型同域租约可复用。
                 if (set(al["gpus"]) != group_gpus
-                        or int(al["workers"]) != group_workers
-                        or int(al["mem_budget_mb"]) != group_mem):
+                        or _cluster_lease_canonical_shape(
+                            al, al.get("shape")) != lease_shape):
                     continue
             groups_out.add((sid, gid))
     return groups_out
@@ -4262,10 +4267,13 @@ def _forward_capable_model_servers(domain, *, now=None):
                     group_gpus = {int(g) for g in (group.get("gpus") or [])}
                     group_workers = int(group.get("workers") or 0)
                     group_capacity = int(group.get("capacity") or 0)
-                    group_mem = int(group.get("mem") or 0)
                 except (TypeError, ValueError):
                     continue
                 if not group_gpus or group_workers <= 0 or group_capacity <= 0:
+                    continue
+                lease_shape = placement.lease_shape_for_gpus(
+                    sorted(group_gpus))
+                if lease_shape is None:
                     continue
                 actual = set(hb["actual_gpus"])
                 if actual and actual != group_gpus:
@@ -4282,9 +4290,11 @@ def _forward_capable_model_servers(domain, *, now=None):
                     continue
                 if active_leases:
                     al = active_leases[0]
+                    # 域级 active 租约按 gid/gpus/canonical shape 复用，
+                    # 不再要求 lease workers/mem 等于模型 profile。
                     if (set(al["gpus"]) != group_gpus
-                            or int(al["workers"]) != group_workers
-                            or int(al["mem_budget_mb"]) != group_mem):
+                            or _cluster_lease_canonical_shape(
+                                al, al.get("shape")) != lease_shape):
                         continue
                 capable.add(sid)
                 break
@@ -4304,9 +4314,12 @@ def _forward_capable_models(domain, input_servers=None, *, now=None):
         sid_capable = {sid for sid in sid_capable if sid in allowed}
     if not sid_capable:
         return result
+    leases = _cluster_candidate_leases_snapshot()
     for sid, server in _cluster_server_entries():
         if sid not in sid_capable or not isinstance(server, dict):
             continue
+        sid_leases = [l for l in leases
+                      if l["server_id"] == sid and l["domain"] == dom]
         with _cluster_cv:
             st = _cluster_status.get((sid, dom))
             if not isinstance(st, dict):
@@ -4344,6 +4357,21 @@ def _forward_capable_models(domain, input_servers=None, *, now=None):
                 continue
             if int(group.get("workers") or 0) <= 0 or int(group.get("capacity") or 0) <= 0:
                 continue
+            lease_shape = placement.lease_shape_for_gpus(
+                sorted(group_gpus))
+            if lease_shape is None:
+                continue
+            active_leases = [l for l in sid_leases
+                             if l["group_id"] == hb["group_id"]
+                             and l["state"] == "active"]
+            if len(active_leases) > 1:
+                continue
+            if active_leases:
+                al = active_leases[0]
+                if (set(al["gpus"]) != group_gpus
+                        or _cluster_lease_canonical_shape(
+                            al, al.get("shape")) != lease_shape):
+                    continue
             result.add(hb["model"])
     return result
 
@@ -18851,7 +18879,7 @@ def api_server_drain(sid: str, request: Request):
 _CLUSTER_DOMAINS = ("IMG", "VID", "TTS", "ASR", "OCR", "PADDLEOCR")
 _cluster_cv = threading.Condition()
 _cluster_leases = {}      # lease_id -> dict
-_cluster_lease_shapes = {}  # lease_id -> 不可变组完整形状（gpus/workers/mem/cards/capacity/workers_map）
+_cluster_lease_shapes = {}  # lease_id -> 域级 canonical 租约形状（旧模型级 shape 仅兼容读取）
 _cluster_waiters = []     # [{id, server_id, domain, group_id, gpus:set, workers, mem, enqueued_at, lease}]
 _cluster_epoch = {}       # server_id -> int
 _cluster_status = {}      # (server_id, domain) -> dict
@@ -18877,6 +18905,61 @@ def _cluster_stored_group_id(raw):
         return _cluster_group_id(raw)
     except ValueError:
         return "default"
+
+
+def _cluster_lease_gpus_int(lease):
+    """严格解析租约卡集（非负唯一 int 升序）；非法返回 None。"""
+    if not isinstance(lease, dict):
+        return None
+    raw = lease.get("gpus")
+    if raw is None or isinstance(raw, (str, bytes)):
+        return None
+    try:
+        items = list(raw)
+    except TypeError:
+        return None
+    out = []
+    for item in items:
+        if isinstance(item, bool) or not isinstance(item, int) or item < 0:
+            return None
+        if item in out:
+            return None
+        out.append(item)
+    if not out:
+        return None
+    out.sort()
+    return out
+
+
+def _cluster_lease_canonical_shape(lease, shape=None):
+    """校验 lease 记录/形状是否域级 canonical；返回 canonical shape 或 None。
+
+    同时校验租约记录自身字段（存在时）与 canonical shape 一致：
+    workers==len(gpus)、mem_budget_mb==0，避免 DB 列与 shape 矛盾时候选
+    可见但 acquire 失败。旧模型级 group_id/shape 租约的 shape 无法通过
+    normalize_lease_shape，返回 None（不被新候选复用，仍占卡/可 release）。
+    """
+    lgpus = _cluster_lease_gpus_int(lease)
+    if lgpus is None:
+        return None
+    expected = placement.lease_shape_for_gpus(lgpus)
+    if expected is None:
+        return None
+    if "workers" in lease:
+        lw = lease.get("workers")
+        if (isinstance(lw, bool) or not isinstance(lw, int)
+                or lw != expected["workers"]):
+            return None
+    if "mem_budget_mb" in lease:
+        lm = lease.get("mem_budget_mb")
+        if (isinstance(lm, bool) or not isinstance(lm, int)
+                or lm != expected["mem_budget_mb"]):
+            return None
+    if shape is None:
+        shape = lease.get("shape")
+    if placement_runtime.normalize_lease_shape(shape) != expected:
+        return None
+    return expected
 try:
     _CLUSTER_HISTORY_TTL_S = max(3600, int(os.environ.get(
         "IMAGEHUB_CLUSTER_HISTORY_TTL_S", "604800")))
@@ -18940,13 +19023,14 @@ _CLUSTER_LEASE_SHAPES_DDL = """CREATE TABLE IF NOT EXISTS cluster_lease_shapes(
 
 
 def _cluster_lease_shape_put(lease, shape):
-    """持久化不可变组完整形状（不改 cluster_leases 既有列协议）。
+    """持久化域级 canonical 租约形状（不改 cluster_leases 既有列协议）。
 
-    写库成功后才发布内存形状；失败抛出，由调用方回滚新组并返回 503。
+    只接受域级 canonical lease shape；写库成功后才发布内存形状；失败抛出，
+    由调用方回滚新组并返回 503。
     """
-    norm = placement_runtime.normalize_group_shape(shape)
+    norm = placement_runtime.normalize_lease_shape(shape)
     if norm is None:
-        raise ValueError("group shape 非法")
+        raise ValueError("lease shape 非法")
     lid = str(lease.get("lease_id") or "")
     if not lid:
         raise ValueError("lease_id 非法")
@@ -19095,6 +19179,8 @@ def _cluster_ensure():
                 parsed = json.loads(raw_shape or "")
             except Exception:
                 continue
+            # 兼容读取旧模型级 shape 行不报错；旧 shape 无法通过
+            # normalize_lease_shape，后续候选/校验 fail-closed 不复用。
             norm = placement_runtime.normalize_group_shape(parsed)
             if norm is not None:
                 _cluster_lease_shapes[str(lid)] = norm
@@ -20072,28 +20158,45 @@ def _placement_cycle_candidate_key(candidate):
 
 
 def _placement_cycle_snapshot(dom, model, scope=None):
+    """读取域级共享轮转游标 (domain, 约束作用域)；返回 (last, used, key)。
+
+    同域不同模型共享 last 组位置；`used` 按模型分别累计（state.used_map），
+    只返回当前请求模型的已用 work 数。某模型缺失计数视为 0，但不会清除其它
+    模型的计数（插入另一个模型请求不会导致当前模型计数归零）。
+    """
     scope = _placement_cycle_scope(scope)
+    key = (str(dom or "").upper(), scope)
     with _PLACEMENT_CYCLE_LOCK:
-        st = _PLACEMENT_CYCLE.get(
-            (str(dom or "").upper(), str(model or ""), scope))
+        st = _PLACEMENT_CYCLE.get(key)
         if not isinstance(st, dict):
             return None, 0, None
         last = st.get("last")
         if (not isinstance(last, tuple) or len(last) != 2):
             return None, 0, None
-        try:
-            used = max(0, int(st.get("used") or 0))
-        except (TypeError, ValueError):
-            used = 0
-        key = st.get("key")
-        if not isinstance(key, tuple) or len(key) != 3:
-            key = None
-        return (str(last[0]), str(last[1])), used, key
+        model_s = str(model or "")
+        used_map = st.get("used_map")
+        used = 0
+        if isinstance(used_map, dict):
+            try:
+                used = max(0, int(used_map.get(model_s) or 0))
+            except (TypeError, ValueError):
+                used = 0
+        elif st.get("model") == model_s:
+            # 兼容旧单模型 state 格式
+            try:
+                used = max(0, int(st.get("used") or 0))
+            except (TypeError, ValueError):
+                used = 0
+        ckey = st.get("key")
+        if not isinstance(ckey, tuple) or len(ckey) != 3:
+            ckey = None
+        return (str(last[0]), str(last[1])), used, ckey
 
 
 def _placement_cycle_advance(candidate):
-    """放置成功后推进 (domain, model, 约束作用域) 循环游标；
-    每组连续 work 数后换下一组。"""
+    """放置成功后推进 (domain, 约束作用域) 共享循环游标；每组连续 work 数
+    后换下一组。步长使用当前候选（请求模型）的 effective_workers；同一 last
+    组时只递增/截断当前模型的 used_map 计数，last 换组时重置 used_map。"""
     if not isinstance(candidate, dict):
         return
     dom = str(candidate.get("domain") or "").upper()
@@ -20107,29 +20210,53 @@ def _placement_cycle_advance(candidate):
     except (TypeError, ValueError):
         ew = 1
     scope = _placement_cycle_scope(candidate.get("cycle_scope"))
-    key = (dom, model, scope)
+    key = (dom, scope)
+    last = (sid, gid)
     with _PLACEMENT_CYCLE_LOCK:
         st = _PLACEMENT_CYCLE.get(key)
-        if (isinstance(st, dict)
-                and st.get("last") == (sid, gid)):
-            try:
-                used = max(0, int(st.get("used") or 0)) + 1
-            except (TypeError, ValueError):
-                used = 1
+        used_map = {}
+        if isinstance(st, dict) and st.get("last") == last:
+            raw_map = st.get("used_map")
+            if isinstance(raw_map, dict):
+                for m, val in raw_map.items():
+                    if not isinstance(m, str) or not m:
+                        continue
+                    try:
+                        n = max(0, int(val or 0))
+                    except (TypeError, ValueError):
+                        continue
+                    used_map[m] = n
+                try:
+                    prev = max(0, int(raw_map.get(model) or 0))
+                except (TypeError, ValueError):
+                    prev = 0
+                used = min(ew, max(1, prev + 1))
+                used_map[model] = used
+            else:
+                # 兼容旧单模型 state 格式
+                prev = 0
+                if st.get("model") == model:
+                    try:
+                        prev = max(0, int(st.get("used") or 0))
+                    except (TypeError, ValueError):
+                        prev = 0
+                used = min(ew, max(1, prev + 1))
+                used_map = {model: used}
         else:
-            used = 1
-        if used >= ew:
-            used = ew
+            # 换到新组：重置各模型计数，仅记录当前模型首次占用
+            used_map = {model: min(ew, 1)}
         _PLACEMENT_CYCLE[key] = {
-            "last": (sid, gid),
-            "used": used,
+            "last": last,
+            "used_map": used_map,
             "key": _placement_cycle_candidate_key(candidate),
         }
 
 
 def _placement_cycle_order(candidates, dom, model, scope=None):
     """按固定组顺序旋转候选列表：当前组 work 未满时仍排第一，满后切下一组；
-    当前组不可用时按稳定组顺序跳到其后下一个可用组，而不是回到首组。"""
+    当前组不可用时按稳定组顺序跳到其后下一个可用组，而不是回到首组。
+    游标按 (domain, 约束作用域) 共享，不按 model 隔离；步长仍用当前请求模型
+    候选的 effective_workers。"""
     if not candidates:
         return []
     candidates = sorted(candidates, key=_placement_cycle_candidate_key)
@@ -20181,20 +20308,25 @@ def _placement_candidates_for(domain, model, input_servers, now):
 
 
 def _placement_acquire_candidate(candidate, ttl_s):
-    """创建或复用不可变租约组；复用必须匹配完整形状（含 workers_map/
-    cards/capacity），不复用形状不明或变化的历史组。"""
+    """创建或复用域级租约组（gid 不含模型，形状为 canonical lease shape）。
+
+    active 租约按 (server, domain, 域级 group_id) + gpus + canonical shape
+    跨模型复用；模型级 workers/mem/cards 仅来自候选 profile，不参与租约创建
+    或复用匹配。旧模型级 gid/shape 租约不匹配，仍占卡 fail-closed。
+    """
     if not isinstance(candidate, dict):
         return None
-    shape = placement_runtime.normalize_group_shape({
-        "gpus": candidate.get("gpus"),
-        "workers": candidate.get("group_workers",
-                                 candidate.get("workers")),
-        "mem_budget_mb": candidate.get("mem",
-                                       candidate.get("mem_budget_mb", 0)),
-        "cards": candidate.get("cards"),
-        "capacity": candidate.get("capacity"),
-        "workers_map": candidate.get("workers_map"),
-    })
+    cand_gpus = candidate.get("gpus")
+    if "lease_shape" in candidate:
+        shape = placement_runtime.normalize_lease_shape(
+            candidate.get("lease_shape"))
+        if shape is None:
+            return None
+        expected_gpus = placement.lease_shape_for_gpus(cand_gpus)
+        if expected_gpus is None or expected_gpus != shape:
+            return None
+    else:
+        shape = placement.lease_shape_for_gpus(cand_gpus)
     if shape is None:
         return None
     sid = candidate.get("server_id")
@@ -20234,7 +20366,7 @@ def _placement_acquire_candidate(candidate, ttl_s):
                     or int(l.get("mem_budget_mb") or 0) != mem):
                 return None
             stored = _cluster_lease_shapes.get(l["lease_id"])
-            if stored is None or stored != shape:
+            if _cluster_lease_canonical_shape(l, stored) != shape:
                 return None
         try:
             lease = _cluster_acquire(
@@ -20274,13 +20406,14 @@ def _placement_acquire_candidate(candidate, ttl_s):
             "domain": lease["domain"],
             "group_id": _cluster_stored_group_id(lease.get("group_id")),
             "gpus": sorted(int(g) for g in lease["gpus"]),
-            "workers": int(lease["workers"]),
-            "mem_budget_mb": int(lease["mem_budget_mb"]),
+            "workers": int(shape["workers"]),
+            "mem_budget_mb": int(shape["mem_budget_mb"]),
             "epoch": int(lease["epoch"]),
             "state": lease["state"],
             "expires_at": float(lease.get("expires_at") or 0.0),
             "created_new": bool(created),
             "shape": copy.deepcopy(shape),
+            "lease_shape": copy.deepcopy(shape),
         }
 
 
@@ -20876,8 +21009,9 @@ def _cluster_candidate_leases_snapshot():
             exp = _cluster_as_float(l.get("expires_at"), 0.0)
             if state == "active" and exp and exp <= time.time():
                 state = "unknown"
+            lid = str(l.get("lease_id") or "")
             out.append({
-                "lease_id": str(l.get("lease_id") or ""),
+                "lease_id": lid,
                 "server_id": str(l.get("server_id") or ""),
                 "domain": str(l.get("domain") or "").upper(),
                 "group_id": _cluster_stored_group_id(l.get("group_id")),
@@ -20885,6 +21019,7 @@ def _cluster_candidate_leases_snapshot():
                 "workers": _cluster_as_int(l.get("workers"), 0),
                 "mem_budget_mb": _cluster_as_int(
                     l.get("mem_budget_mb"), 0),
+                "shape": copy.deepcopy(_cluster_lease_shapes.get(lid)),
                 "state": state,
             })
         return out
@@ -20932,6 +21067,10 @@ def _cluster_placement_candidates(domain, model, *, now=None,
     过滤链：服务器/域/模型 enabled、drain、Agent/token、同域 unknown/
     draining/expired fail-closed、模型级心跳新鲜完整且 available+双能力、
     reserved、整组空闲卡、输入数据位置硬约束。
+    0.40.17 域级租约：候选 `group_id` 只含 domain+gpus；active 租约按
+    (server, domain, 域级 gid) + gpus + canonical lease_shape 匹配，可跨模型
+    复用（不再比较模型 workers/mem）；候选仍携带请求模型 profile 与
+    `lease_shape` 供 placement 头/记录使用。
     0.40.12：不再按 active/inflight 容量过滤或复杂排序；所有可用组始终
     返回，按 server_id → GPU → group_id 稳定顺序、每组 work 数循环排列，由节点队列
     承担排队执行。未接模型心跳（无 models 或全部非法/过期）返回空。
@@ -21043,6 +21182,14 @@ def _cluster_placement_candidates(domain, model, *, now=None,
                 continue
             if not group_gpus or group_workers <= 0 or group_capacity <= 0:
                 continue
+            lease_shape = placement.lease_shape_for_gpus(
+                sorted(group_gpus))
+            if lease_shape is None:
+                continue
+            if ("lease_shape" in group
+                    and placement_runtime.normalize_lease_shape(
+                        group.get("lease_shape")) != lease_shape):
+                continue
             actual = set(hb["actual_gpus"])
             if actual and actual != group_gpus:
                 continue
@@ -21060,9 +21207,11 @@ def _cluster_placement_candidates(domain, model, *, now=None,
                 continue
             if active_leases:
                 lease = active_leases[0]
+                # active 租约按域级 gid/gpus/canonical shape 复用，允许
+                # 同域跨模型复用；不再要求 lease workers/mem 等于模型 profile。
                 if (set(lease["gpus"]) != group_gpus
-                        or int(lease["workers"]) != group_workers
-                        or int(lease["mem_budget_mb"]) != group_mem):
+                        or _cluster_lease_canonical_shape(
+                            lease, lease.get("shape")) != lease_shape):
                     continue
                 hot = True
             else:
@@ -21091,6 +21240,7 @@ def _cluster_placement_candidates(domain, model, *, now=None,
                 "workers_map": copy.deepcopy(group.get("workers_map") or {}),
                 "cards": int(group.get("cards") or len(group_gpus)),
                 "capacity": group_capacity,
+                "lease_shape": copy.deepcopy(lease_shape),
                 "effective_workers": ew,
                 "remaining_capacity": remaining,
                 "inflight_placements": inflight,
@@ -22005,9 +22155,27 @@ def _cluster_object_grant_get(placement_id, server_id):
             lease_mem = int(lease.get("mem_budget_mb") or 0)
         except (TypeError, ValueError):
             return None
-        if (lease_gpus != grant_gpus or lease_workers != grant_workers
-                or lease_mem != grant_mem):
+        if lease_gpus != grant_gpus:
             return None
+        # 域级租约：租约形状按 canonical lease shape 校验，不再要求 lease
+        # workers/mem 等于 grant 保存的模型 profile（grant workers/mem 仍保留
+        # 用于节点转发/展示）。仅当租约完全无 shape 记录（极旧行/历史测试
+        # 夹具）时保留旧模型形状精确校验兼容。
+        lease_shape = _cluster_lease_shapes.get(lid)
+        if lease_shape is None and "shape" in lease:
+            lease_shape = lease.get("shape")
+        if lease_shape is not None or "shape" in lease:
+            canonical = _cluster_lease_canonical_shape(lease, lease_shape)
+            if (canonical is None or canonical["gpus"] != grant_gpus):
+                return None
+        else:
+            # 无 shape 记录的旧行兼容仅限旧模型级 gid；域级 gid 新租约必须有
+            # canonical shape 记录，否则 fail-closed。
+            domain_gid = placement.make_group_id(grant_dom, grant_gpus)
+            if grant_gid == domain_gid:
+                return None
+            if lease_workers != grant_workers or lease_mem != grant_mem:
+                return None
         srv = None
         for _esid, _ecfg in _cluster_server_entries():
             if _esid == sid:
@@ -29765,7 +29933,7 @@ def _tts_group_binding_plan(meta):
     elif model == "qwen3-tts":
         # 兼容旧部署：仅当 qwen3-tts 模型行缺失/空占位（由
         # tts_gpu_workers/TTS_WORKERS 控制）时允许 fallback。
-        expected_gid = placement.make_group_id("TTS", model, gpus)
+        expected_gid = placement.make_group_id("TTS", gpus)
         if gid != expected_gid:
             raise _TTSNotAdmitted(400, pid, "group_id 与组形状不匹配")
         if int(meta["mem_budget_mb"]) != 0:
@@ -30592,7 +30760,7 @@ def _tts_current_group_shapes(cfg):
             if n <= 0:
                 continue
             gpus = [g]
-            gid = placement.make_group_id("TTS", "qwen3-tts", gpus)
+            gid = placement.make_group_id("TTS", gpus)
             allowed[("qwen3-tts", gid)] = (gpus, int(n), 0)
     return allowed
 

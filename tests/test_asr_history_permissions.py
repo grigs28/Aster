@@ -338,7 +338,7 @@ def test_sync_transcription_no_job_mapping_and_history_origin(monkeypatch, env):
             return {
                 "ok": True, "lease_id": "lease-hist", "epoch": 3,
                 "server_id": "srv-asr", "domain": "ASR", "model": model,
-                "group_id": placement.make_group_id("ASR", model, [0]),
+                "group_id": placement.make_group_id("ASR", [0]),
                 "gpus": [0], "workers": 1, "mem_budget_mb": 0,
                 "expires_at": time.time() + 1800,
             }
@@ -384,7 +384,7 @@ def test_sync_transcription_no_job_mapping_and_history_origin(monkeypatch, env):
         "X-Aster-Request-Id": "req-sync",
         "X-Aster-Attempt-Id": "att-sync",
         "X-Aster-Model": model,
-        "X-Aster-Group-Id": placement.make_group_id("ASR", model, [0]),
+        "X-Aster-Group-Id": placement.make_group_id("ASR", [0]),
         "X-Aster-Gpus": json.dumps([0]),
         "X-Aster-Workers": "1",
         "X-Aster-Mem-Budget-Mb": "0",

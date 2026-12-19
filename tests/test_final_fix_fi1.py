@@ -69,7 +69,7 @@ def _heartbeat(model, gpus, workers):
         "loaded": "[]", "gpu_usage": "{}", "updated": time.time(),
         "models": [{
             "model": model,
-            "group_id": placement.make_group_id("IMG", model, list(gpus)),
+            "group_id": placement.make_group_id("IMG", list(gpus)),
             "active": 0, "queue": 0, "oldest_wait_s": 0.0,
             "workers": workers, "available": True, "loaded": False,
             "actual_gpus": [], "placement_adopt": 1,
@@ -127,7 +127,7 @@ def test_node_comfy_only_implicit_heartbeat_and_binding_plan(clean):
     assert models["flux2klein"]["cards"] == 2
     entries = imagehub._node_obs_img_models("IMG", sched_targets={})
     by = {(e["model"], e["group_id"]): e for e in entries}
-    gid = placement.make_group_id("IMG", "flux2klein", [0, 1])
+    gid = placement.make_group_id("IMG", [0, 1])
     assert ("flux2klein", gid) in by
     e = by[("flux2klein", gid)]
     # 心跳 workers 与本地真实并发一致（ComfyUI 单进程串行=1）

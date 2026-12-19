@@ -172,8 +172,11 @@ class GroupShapeTests(unittest.TestCase):
             self.assertEqual(
                 set(group),
                 {"group_id", "gpus", "workers", "cards", "mem", "capacity",
-                 "workers_map"})
+                 "workers_map", "lease_shape"})
             self.assertRegex(group["group_id"], GROUP_ID_RE)
+            self.assertEqual(
+                group["lease_shape"],
+                placement.lease_shape_for_gpus(group["gpus"]))
         self.assertEqual([g["workers_map"] for g in groups],
                          [{"0": 3}, {"1": 2}, {"2": 1}])
 
@@ -256,16 +259,19 @@ class GroupShapeTests(unittest.TestCase):
         self.assertEqual([g["group_id"] for g in first],
                          [g["group_id"] for g in third])
         ids = {g["group_id"] for g in first}
-        # 不同域/模型/卡集不冲突
+        # 同域同卡集不同模型得到相同域级 group_id（租约不绑定模型）
+        gs_model = placement.group_candidates(
+            self._model_server(cfg, model="zimage"), "IMG", "zimage", [0, 1])
+        self.assertEqual([g["group_id"] for g in gs_model],
+                         [g["group_id"] for g in first])
+        ids.update(g["group_id"] for g in gs_model)
+        # 不同域/卡集不冲突
         for domain in ("TTS", "OCR", "PADDLEOCR"):
             gs = placement.group_candidates(
                 self._model_server(cfg, domain=domain), domain, "qwen",
                 [0, 1])
             ids.update(g["group_id"] for g in gs)
-        gs_model = placement.group_candidates(
-            self._model_server(cfg, model="zimage"), "IMG", "zimage", [0, 1])
-        ids.update(g["group_id"] for g in gs_model)
-        self.assertEqual(len(ids), 2 + 3 * 2 + 2)
+        self.assertEqual(len(ids), 2 + 3 * 2)
         # 卡集不同也不冲突
         cfg_pair = dict(cfg, cards=2)
         pair = placement.group_candidates(
@@ -280,6 +286,9 @@ class GroupShapeTests(unittest.TestCase):
             long_srv, "IMG", long_model, [0])
         self.assertEqual(len(long_gs), 1)
         self.assertRegex(long_gs[0]["group_id"], GROUP_ID_RE)
+        # make_group_id 只接受 domain+gpus，同一卡集不同模型相同
+        self.assertEqual(placement.make_group_id("IMG", [1, 0]),
+                         placement.make_group_id("img", [0, 1]))
 
     def test_workers_map_and_capacity_not_flattened_to_one(self):
         cfg = {"enabled": True, "gpus": [0], "workers": 2,
@@ -400,8 +409,41 @@ class GroupShapeTests(unittest.TestCase):
         self.assertEqual([g["group_id"] for g in upper],
                          [g["group_id"] for g in lower])
         self.assertEqual(
-            placement.make_group_id("IMG", "qwen", [0]),
-            placement.make_group_id("img", "qwen", [0]))
+            placement.make_group_id("IMG", [0]),
+            placement.make_group_id("img", [0]))
+        # lease_shape_for_gpus canonical 形状与非法输入
+        shape = placement.lease_shape_for_gpus([1, 0])
+        self.assertEqual(shape, {
+            "gpus": [0, 1], "workers": 2, "mem_budget_mb": 0,
+            "cards": 2, "capacity": 2, "workers_map": {"0": 1, "1": 1},
+        })
+        for bad in (None, [], [-1], [True], [0, 0], "0", 0):
+            self.assertIsNone(placement.lease_shape_for_gpus(bad))
+
+    def test_same_domain_models_share_gid_and_canonical_lease_shape(self):
+        srv = _server({"IMG": _domain({
+            "qwen": {"enabled": True, "gpus": [0, 1], "workers": 2,
+                     "workers_map": {"0": 2, "1": 1}, "cards": 2,
+                     "concurrency": 1},
+            "zimage": {"enabled": True, "gpus": [0, 1], "workers": 2,
+                       "workers_map": {"0": 1, "1": 1}, "cards": 2,
+                       "concurrency": 2, "mem": 2048},
+        })})
+        gq = placement.group_candidates(srv, "IMG", "qwen", [0, 1])
+        gz = placement.group_candidates(srv, "IMG", "zimage", [0, 1])
+        self.assertEqual(len(gq), 1)
+        self.assertEqual(len(gz), 1)
+        self.assertEqual(gq[0]["group_id"], gz[0]["group_id"])
+        self.assertEqual(gq[0]["group_id"],
+                         placement.make_group_id("IMG", [0, 1]))
+        # 模型 profile 不同但域级 canonical lease shape 相同
+        self.assertEqual(gq[0]["workers"], 3)
+        self.assertEqual(gz[0]["workers"], 2)
+        self.assertEqual(gq[0]["mem"], 0)
+        self.assertEqual(gz[0]["mem"], 2048)
+        canonical = placement.lease_shape_for_gpus([0, 1])
+        self.assertEqual(gq[0]["lease_shape"], canonical)
+        self.assertEqual(gz[0]["lease_shape"], canonical)
 
     def test_extreme_old_empty_gpu_positive_workers_enabled_true(self):
         # Minor2：极旧 TTS/ASR 行 {gpus: [], workers: 2} 正 worker 迁移 true

@@ -45,7 +45,7 @@ def _request(headers, path="/v1/audio/transcriptions", method="POST"):
 
 
 def _group_id(model, gpus):
-    return placement.make_group_id("ASR", model, list(gpus))
+    return placement.make_group_id("ASR", list(gpus))
 
 
 def _headers(model="qwen3-asr-1.7b", gpus=(0,), workers=1, mem=0,

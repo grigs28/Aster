@@ -81,12 +81,14 @@ def _shape(gpus=(0,), workers=1, mem=0, cards=1, capacity=1,
 def _fake_candidate(domain, model, server_id="srv-a", group_id="grp-a",
                     gpus=(0,), workers=1, mem=0, cards=1, capacity=1,
                     workers_map=None):
+    gpus_sorted = sorted(int(g) for g in gpus)
     return {
         "server_id": server_id, "domain": domain.upper(), "model": model,
-        "group_id": group_id, "gpus": sorted(int(g) for g in gpus),
+        "group_id": group_id, "gpus": gpus_sorted,
         "group_workers": int(workers), "workers": int(workers),
         "mem": int(mem), "cards": int(cards), "capacity": int(capacity),
         "workers_map": dict(workers_map or {str(g): workers for g in gpus}),
+        "lease_shape": placement.lease_shape_for_gpus(gpus_sorted),
         "effective_workers": int(capacity),
         "remaining_capacity": int(capacity),
         "hot": False, "active": 0, "queue": 0, "oldest_wait_s": 0.0,
@@ -175,14 +177,12 @@ class _FakeLeaseBackend:
                 raise self.acquire_error
             key = self._key(cand)
             lid = self.by_key.get(key)
-            shape = {
-                "gpus": sorted(int(g) for g in cand["gpus"]),
-                "workers": int(cand["group_workers"]),
-                "mem_budget_mb": int(cand["mem"]),
-                "cards": int(cand["cards"]),
-                "capacity": int(cand["capacity"]),
-                "workers_map": dict(cand["workers_map"]),
-            }
+            shape = placement_runtime.normalize_lease_shape(
+                cand.get("lease_shape"))
+            if shape is None:
+                shape = placement.lease_shape_for_gpus(cand["gpus"])
+            if shape is None:
+                return None
             lease = self.leases.get(lid) if lid else None
             if lease and lease.get("state") == "active":
                 if not self.reuse:
@@ -201,9 +201,9 @@ class _FakeLeaseBackend:
             lease = {
                 "lease_id": lid, "server_id": cand["server_id"],
                 "domain": cand["domain"].upper(),
-                "group_id": cand["group_id"], "gpus": list(cand["gpus"]),
-                "workers": int(cand["group_workers"]),
-                "mem_budget_mb": int(cand["mem"]),
+                "group_id": cand["group_id"], "gpus": list(shape["gpus"]),
+                "workers": int(shape["workers"]),
+                "mem_budget_mb": int(shape["mem_budget_mb"]),
                 "epoch": self.epoch[cand["server_id"]],
                 "state": "active",
                 "expires_at": (now + ttl_s) if ttl_s else 0.0,
@@ -234,6 +234,91 @@ class _FakeLeaseBackend:
         with self.lock:
             lease = self.leases.get(lease_id)
             return copy.deepcopy(lease) if lease else None
+
+
+class _LeaseShapeTests(unittest.TestCase):
+    def test_normalize_lease_shape_accepts_only_canonical_domain_shape(self):
+        canonical = placement.lease_shape_for_gpus([1, 0])
+        self.assertEqual(
+            placement_runtime.normalize_lease_shape(canonical), canonical)
+        for bad in (
+            None, {}, [], "x",
+            dict(canonical, gpus=[]),
+            dict(canonical, gpus=[0, 0]),
+            dict(canonical, workers=3),
+            dict(canonical, workers=1),
+            dict(canonical, cards=1),
+            dict(canonical, capacity=3),
+            dict(canonical, mem_budget_mb=1),
+            dict(canonical, mem=5),
+            dict(canonical, workers_map={"0": 2, "1": 0}),
+            dict(canonical, workers_map={"0": 1}),
+            dict(canonical, workers_map={"0": 1, "1": 1, "2": 1}),
+            # 旧模型级 shape（单卡多 worker）必须被拒绝
+            {"gpus": [0], "workers": 2, "mem_budget_mb": 0, "cards": 1,
+             "capacity": 2, "workers_map": {"0": 2}},
+        ):
+            with self.subTest(shape=bad):
+                self.assertIsNone(
+                    placement_runtime.normalize_lease_shape(bad))
+        # 旧格式兼容仍然可解析（不用于域级租约校验）
+        legacy = {"gpus": [0], "workers": 2, "mem_budget_mb": 0,
+                  "cards": 1, "capacity": 2, "workers_map": {"0": 2}}
+        self.assertIsNotNone(placement_runtime.normalize_group_shape(legacy))
+
+    def test_candidate_profile_requires_internal_consistency(self):
+        canonical = placement.lease_shape_for_gpus([0, 1])
+        good = {
+            "group_workers": 3, "workers": 99, "mem": 128, "cards": 2,
+            "capacity": 2, "workers_map": {"0": 1, "1": 2},
+        }
+        self.assertEqual(
+            placement_runtime._candidate_profile(good, canonical),
+            {"workers": 3, "mem_budget_mb": 128, "cards": 2,
+             "capacity": 2, "workers_map": {"0": 1, "1": 2}})
+        bad_cases = (
+            dict(good, workers_map={"0": 1}),            # 缺卡
+            dict(good, workers_map={"0": 1, "1": 2, "2": 1}),  # 多卡
+            dict(good, workers_map={"0": -1, "1": 4}),   # 负计数
+            dict(good, workers_map={"0": 1, "1": 1}),    # 和不等于 workers
+            dict(good, workers_map={"0": 1, "1": True}),  # bool 计数
+            dict(good, workers_map={"0": 1, "1": "2"}),  # 非整数
+            dict(good, workers_map=["0", "1"]),          # 非对象
+            dict(good, workers_map={" 0": 1, "1": 2}),   # 脏 key
+            dict(good, group_workers=0, workers=0),      # workers<1
+            dict(good, cards=0),
+            dict(good, capacity=0),
+            dict(good, mem=-1),
+        )
+        for bad in bad_cases:
+            with self.subTest(profile=bad):
+                self.assertIsNone(
+                    placement_runtime._candidate_profile(bad, canonical))
+
+    def test_candidate_and_result_shape_prefer_canonical_lease_shape(self):
+        canonical = placement.lease_shape_for_gpus([0, 1])
+        cand = {
+            "gpus": [0, 1], "group_workers": 4, "workers": 4, "mem": 512,
+            "cards": 2, "capacity": 2,
+            "workers_map": {"0": 2, "1": 2},
+            "lease_shape": canonical,
+        }
+        self.assertEqual(
+            placement_runtime._candidate_shape(cand), canonical)
+        self.assertEqual(
+            placement_runtime._result_shape(cand, {"shape": canonical}),
+            canonical)
+        # 候选 lease_shape 非法 fail-closed，不回退模型 profile
+        bad = dict(cand, lease_shape={
+            "gpus": [0, 1], "workers": 4, "mem_budget_mb": 0, "cards": 2,
+            "capacity": 2, "workers_map": {"0": 2, "1": 2}})
+        self.assertIsNone(placement_runtime._candidate_shape(bad))
+        self.assertIsNone(
+            placement_runtime._result_shape(bad, {"shape": canonical}))
+        # 无 lease_shape 字段时按 gpus 推导 canonical
+        plain = {k: v for k, v in cand.items() if k != "lease_shape"}
+        self.assertEqual(
+            placement_runtime._candidate_shape(plain), canonical)
 
 
 class _ManagerAsyncTests(unittest.IsolatedAsyncioTestCase):
@@ -403,18 +488,269 @@ class _ManagerAsyncTests(unittest.IsolatedAsyncioTestCase):
             gpus=(0, 1), workers=2, cards=2, capacity=2,
             workers_map={"0": 1, "1": 1}))
 
-        # 完整形状变化（仅 capacity 不同；总 workers/mem 相同）不得复用
+        # 域级租约只绑定卡集 canonical shape：模型 profile（capacity/
+        # workers_map/workers）变化不阻止复用，placement 记录新模型 profile
+        # 而租约 lease_shape 保持不变。
         backend.cands[("IMG", "qwen")][0]["capacity"] = 1
-        with self.assertRaises(placement_runtime.PlacementTimeout):
-            await mgr.place("IMG", "qwen", "user:c", wait_s=0)
-        # 仅 workers_map 分布不同、总 workers 相同也不得复用
+        p3 = await mgr.place("IMG", "qwen", "user:c", wait_s=0)
+        self.assertEqual(p3["lease_id"], p1["lease_id"])
+        self.assertFalse(p3["created_new_group"])
+        self.assertEqual(p3["capacity"], 1)
+        self.assertEqual(p3["shape"], p1["shape"])
         backend.cands[("IMG", "qwen")][0]["capacity"] = 2
         backend.cands[("IMG", "qwen")][0]["workers_map"] = {
             "0": 2, "1": 0}
-        with self.assertRaises(placement_runtime.PlacementTimeout):
-            await mgr.place("IMG", "qwen", "user:d", wait_s=0)
+        backend.cands[("IMG", "qwen")][0]["workers"] = 2
+        p4 = await mgr.place("IMG", "qwen", "user:d", wait_s=0)
+        self.assertEqual(p4["lease_id"], p1["lease_id"])
+        self.assertFalse(p4["created_new_group"])
+        self.assertEqual(p4["workers_map"], {"0": 2, "1": 0})
+        self.assertEqual(p4["shape"], p1["shape"])
         self.assertEqual(len(backend.leases), 1)
         self.assertEqual(backend.leases[p1["lease_id"]]["state"], "active")
+
+    async def test_cross_model_reuses_domain_lease_with_distinct_profiles(self):
+        backend = _FakeLeaseBackend(reuse=True)
+        gid = placement.make_group_id("IMG", [0, 1])
+        backend.add("IMG", "qwen", group_id=gid, gpus=(0, 1), workers=2,
+                    cards=2, capacity=2,
+                    workers_map={"0": 1, "1": 1}, mem=0)
+        backend.add("IMG", "zimage", group_id=gid, gpus=(0, 1),
+                    workers=4, cards=2, capacity=2,
+                    workers_map={"0": 2, "1": 2}, mem=2048)
+        mgr = self._manager(backend)
+        canonical = placement.lease_shape_for_gpus([0, 1])
+        pa = await mgr.place("IMG", "qwen", "user:a", wait_s=0)
+        self.assertTrue(pa["created_new_group"])
+        self.assertEqual(pa["model"], "qwen")
+        self.assertEqual((pa["workers"], pa["mem_budget_mb"]), (2, 0))
+        self.assertEqual(pa["shape"], canonical)
+        self.assertEqual(pa["lease_shape"], canonical)
+        # 同域不同模型同 gpus：复用同一 active 域级租约，模型 profile 独立
+        pb = await mgr.place("IMG", "zimage", "user:b", wait_s=0)
+        self.assertFalse(pb["created_new_group"])
+        self.assertEqual(pb["lease_id"], pa["lease_id"])
+        self.assertEqual(pb["epoch"], pa["epoch"])
+        self.assertEqual(pb["group_id"], gid)
+        self.assertEqual(pb["model"], "zimage")
+        self.assertEqual((pb["workers"], pb["mem_budget_mb"]), (4, 2048))
+        self.assertEqual(pb["workers_map"], {"0": 2, "1": 2})
+        self.assertEqual(pb["shape"], canonical)
+        self.assertEqual(pb["lease_shape"], canonical)
+        lease = backend.leases[pa["lease_id"]]
+        self.assertEqual(lease["workers"], 2)
+        self.assertEqual(lease["mem_budget_mb"], 0)
+        self.assertEqual(lease["shape"], canonical)
+        self.assertEqual(len(backend.leases), 1)
+
+        def payload(p):
+            return {
+                "placement_id": p["placement_id"],
+                "request_id": p["request_id"],
+                "attempt_id": p["attempt_id"],
+                "domain": p["domain"], "model": p["model"],
+                "group_id": p["group_id"], "gpus": list(p["gpus"]),
+                "workers": int(p["workers"]),
+                "mem_budget_mb": int(p["mem_budget_mb"]),
+            }
+
+        # 共享租约续期覆盖两个模型的 placement
+        renew_exp = time.time() + 12345.0
+        self.assertEqual(
+            mgr.renew_lease_placements(
+                pa["lease_id"], pa["epoch"], renew_exp), 2)
+        for p in (pa, pb):
+            self.assertGreaterEqual(
+                mgr.get_placement(p["placement_id"])["expires_at"],
+                renew_exp - 1.0)
+        ra = mgr.adopt(payload(pa), server_id="srv-a")
+        rb = mgr.adopt(payload(pb), server_id="srv-a")
+        self.assertEqual(ra["lease_id"], rb["lease_id"])
+        self.assertEqual(ra["epoch"], rb["epoch"])
+        self.assertEqual((ra["model"], ra["workers"],
+                          ra["mem_budget_mb"]), ("qwen", 2, 0))
+        self.assertEqual((ra["cards"], ra["capacity"],
+                          ra["workers_map"]), (2, 2, {"0": 1, "1": 1}))
+        self.assertEqual((rb["model"], rb["workers"],
+                          rb["mem_budget_mb"]), ("zimage", 4, 2048))
+        self.assertEqual((rb["cards"], rb["capacity"],
+                          rb["workers_map"]), (2, 2, {"0": 2, "1": 2}))
+        self.assertEqual(ra["lease_shape"], canonical)
+        self.assertEqual(rb["lease_shape"], canonical)
+        self.assertEqual(mgr.get_placement(pa["placement_id"])["state"],
+                         placement_runtime.STATE_DOMAIN_OWNED)
+        self.assertEqual(mgr.get_placement(pb["placement_id"])["state"],
+                         placement_runtime.STATE_DOMAIN_OWNED)
+        self.assertEqual(
+            mgr._lease_placements[pa["lease_id"]],
+            {pa["placement_id"], pb["placement_id"]})
+        self.assertEqual(
+            mgr._lease_adoptions[pa["lease_id"]],
+            {pa["placement_id"], pb["placement_id"]})
+        self.assertEqual(
+            mgr.resolve_placement(pa["placement_id"], "srv-a")["domain"],
+            "IMG")
+        self.assertEqual(
+            mgr.resolve_placement(pb["placement_id"], "srv-a")["domain"],
+            "IMG")
+        self.assertEqual(
+            mgr.group_occupancy().get(("srv-a", "IMG", gid)), 2)
+
+    async def test_invalid_candidate_profile_fails_closed_at_commit(self):
+        backend = _FakeLeaseBackend(reuse=False)
+        backend.add("IMG", "qwen", group_id=placement.make_group_id(
+            "IMG", [0]), gpus=(0,), workers=1, cards=1, capacity=1,
+            workers_map={"0": 1})
+        backend.cands[("IMG", "qwen")][0]["workers_map"] = {"0": 2}
+        mgr = self._manager(backend)
+        with self.assertRaises(placement_runtime.PlacementStorageError) as ctx:
+            await mgr.place("IMG", "qwen", "user:a", wait_s=0)
+        self.assertEqual(ctx.exception.status_code, 503)
+        # commit fail-closed 后新组孤儿不得泄漏
+        self.assertTrue(all(l["state"] == "released"
+                            for l in backend.leases.values()))
+        self.assertEqual(
+            mgr.get_placement(
+                next(iter(mgr._placements)))["state"],
+            placement_runtime.STATE_CENTER_FAILED)
+
+    async def test_cross_model_different_gpus_do_not_share_lease(self):
+        backend = _FakeLeaseBackend(reuse=True)
+        g0 = placement.make_group_id("IMG", [0])
+        g1 = placement.make_group_id("IMG", [1])
+        backend.add("IMG", "qwen", group_id=g0, gpus=(0,), workers=2,
+                    cards=1, capacity=2, workers_map={"0": 2})
+        backend.add("IMG", "zimage", group_id=g1, gpus=(1,), workers=1,
+                    cards=1, capacity=1)
+        mgr = self._manager(backend)
+        pa = await mgr.place("IMG", "qwen", "user:a", wait_s=0)
+        pb = await mgr.place("IMG", "zimage", "user:b", wait_s=0)
+        self.assertNotEqual(pa["group_id"], pb["group_id"])
+        self.assertNotEqual(pa["lease_id"], pb["lease_id"])
+        self.assertTrue(pa["created_new_group"])
+        self.assertTrue(pb["created_new_group"])
+        self.assertEqual(pa["gpus"], [0])
+        self.assertEqual(pb["gpus"], [1])
+        self.assertEqual(len(backend.leases), 2)
+
+    async def test_shared_domain_lease_release_blocked_by_second_model_ref(self):
+        backend = _FakeLeaseBackend(reuse=True)
+        gid = placement.make_group_id("IMG", [0])
+        backend.add("IMG", "qwen", group_id=gid, gpus=(0,), workers=1,
+                    cards=1, capacity=1)
+        backend.add("IMG", "zimage", group_id=gid, gpus=(0,), workers=2,
+                    cards=1, capacity=2, workers_map={"0": 2})
+        mgr = self._manager(backend)
+        pa = await mgr.place("IMG", "qwen", "user:a", wait_s=0)
+        pb = await mgr.place("IMG", "zimage", "user:b", wait_s=0)
+        self.assertEqual(pa["lease_id"], pb["lease_id"])
+        self.assertTrue(pa["created_new_group"])
+        self.assertFalse(pb["created_new_group"])
+        # orphan：另一模型 B 仍活跃引用共享租约 -> 不得释放
+        expected = {
+            "server_id": "srv-a", "domain": "IMG", "group_id": gid,
+            "shape": placement.lease_shape_for_gpus([0]),
+        }
+        self.assertEqual(
+            mgr._release_orphan_lease(
+                pa["lease_id"], pa["epoch"], expected), "rejected")
+        self.assertEqual(
+            backend.leases[pa["lease_id"]]["state"], "active")
+        # 创建者 A 结束：B 仍引用共享租约 -> 不得释放
+        r = mgr.reject_placement(pa["placement_id"], 429, {
+            "error": "not_admitted", "executed": False,
+            "placement_id": pa["placement_id"]})
+        self.assertTrue(r["retryable"])
+        self.assertFalse(r["released"])
+        self.assertEqual(
+            backend.leases[pa["lease_id"]]["state"], "active")
+        self.assertEqual(backend.releases, [])
+        # B 也终态（未 adopt/未发送）后，共享租约由创建者 A 自动回收
+        mgr.finish_placement(pb["placement_id"])
+        self.assertEqual(
+            backend.leases[pa["lease_id"]]["state"], "released")
+        self.assertEqual(len(backend.releases), 1)
+
+    async def test_shared_lease_no_early_release_then_auto_reclaim(self):
+        backend = _FakeLeaseBackend(reuse=True)
+        gid = placement.make_group_id("IMG", [0])
+        backend.add("IMG", "qwen", group_id=gid, gpus=(0,), workers=1,
+                    cards=1, capacity=1)
+        backend.add("IMG", "zimage", group_id=gid, gpus=(0,), workers=2,
+                    cards=1, capacity=2, workers_map={"0": 2})
+        mgr = self._manager(backend)
+        pa = await mgr.place("IMG", "qwen", "user:a", wait_s=0)
+        pb = await mgr.place("IMG", "zimage", "user:b", wait_s=0)
+        lid = pa["lease_id"]
+        self.assertEqual(lid, pb["lease_id"])
+        # A(创建者) 先终态但 B 仍活跃：不得提前释放
+        mgr.finish_placement(pa["placement_id"])
+        self.assertEqual(backend.leases[lid]["state"], "active")
+        self.assertEqual(backend.releases, [])
+        self.assertEqual(
+            mgr._lease_placements.get(lid, set()), {pb["placement_id"]})
+        # B 也终态后自动回收共享租约（虽 B 非创建者）
+        mgr.finish_placement(pb["placement_id"])
+        self.assertEqual(backend.leases[lid]["state"], "released")
+        self.assertEqual(len(backend.releases), 1)
+
+    async def test_release_claim_and_orphan_validate_canonical_lease_shape(self):
+        backend = _FakeLeaseBackend(reuse=False)
+        gid = placement.make_group_id("IMG", [0, 1])
+        backend.add("IMG", "qwen", group_id=gid, gpus=(0, 1), workers=2,
+                    cards=2, capacity=2,
+                    workers_map={"0": 1, "1": 1})
+        mgr = self._manager(backend)
+        p = await mgr.place("IMG", "qwen", "user:a", wait_s=0)
+        # 租约 shape 被改为旧模型级非法形状：claim 必须 fail-closed 不释放
+        model_shape = {"gpus": [0, 1], "workers": 4, "mem_budget_mb": 0,
+                       "cards": 2, "capacity": 2,
+                       "workers_map": {"0": 2, "1": 2}}
+        backend.leases[p["lease_id"]]["shape"] = model_shape
+        r = mgr.reject_placement(p["placement_id"], 429, {
+            "error": "not_admitted", "executed": False,
+            "placement_id": p["placement_id"]})
+        self.assertFalse(r["released"])
+        self.assertEqual(backend.leases[p["lease_id"]]["state"], "active")
+        # 恢复 canonical shape 后可正常按 claim 释放
+        backend.leases[p["lease_id"]]["shape"] = (
+            placement.lease_shape_for_gpus([0, 1]))
+        mgr.finish_placement(p["placement_id"])
+        self.assertEqual(backend.leases[p["lease_id"]]["state"], "released")
+
+        # orphan：旧模型级 shape 不自动释放，租约保持占卡
+        backend2 = _FakeLeaseBackend(reuse=False)
+        backend2.add("IMG", "qwen", server_id="srv-a", group_id=gid,
+                     gpus=(0, 1), workers=2, cards=2, capacity=2,
+                     workers_map={"0": 1, "1": 1})
+        started = threading.Event()
+        allow = threading.Event()
+        orig_acquire = backend2.acquire_fn
+
+        def acquire_bad_shape(cand, ttl):
+            if not started.is_set():
+                started.set()
+                allow.wait(2.0)
+            res = orig_acquire(cand, ttl)
+            if isinstance(res, dict) and res.get("lease_id"):
+                backend2.leases[res["lease_id"]]["shape"] = model_shape
+            return res
+
+        backend2.acquire_fn = acquire_bad_shape
+        mgr2 = self._manager(backend2, orphan_max_attempts=2,
+                             orphan_retry_delay_s=0.02)
+        task = asyncio.create_task(
+            mgr2.place("IMG", "qwen", "user:a", wait_s=5.0))
+        await asyncio.sleep(0)
+        self.assertTrue(started.wait(2.0))
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        allow.set()
+        await asyncio.sleep(0.25)
+        active = [l for l in backend2.leases.values()
+                  if l["state"] == "active"]
+        self.assertTrue(active, "旧模型级 shape 的 orphan 不得自动释放")
 
     async def test_adopt_idempotent_shape_server_expiry_and_epoch(self):
         backend = _FakeLeaseBackend(reuse=True)
@@ -521,18 +857,17 @@ class _ManagerAsyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(r2["retryable"])
         self.assertFalse(r2["released"])
         self.assertEqual(backend.leases[p1["lease_id"]]["state"], "active")
-        # 新组 p1 因已有其它 placement 引用同组，也不得按请求释放
+        # p1/p2 均终态未 adopt/未发送：最后一个引用结束后创建者 p1 自动回收
         r1 = mgr.reject_placement(p1["placement_id"], 429, {
             "error": "not_admitted", "executed": False,
             "placement_id": p1["placement_id"]})
         self.assertTrue(r1["retryable"])
-        self.assertFalse(r1["released"])
-        self.assertEqual(backend.leases[p1["lease_id"]]["state"], "active")
+        self.assertTrue(r1["released"])
+        self.assertEqual(backend.leases[p1["lease_id"]]["state"], "released")
 
         # 已 adopt：任何拒绝/失败都不释放、不回退、不重放
         p3 = await mgr.place("IMG", "qwen", "user:c", wait_s=0)
-        # p1/p2 revoked 后 refs 仍在（ever referenced），p3 复用同组
-        self.assertFalse(p3["created_new_group"])
+        self.assertTrue(p3["created_new_group"])
         payload = {
             "placement_id": p3["placement_id"],
             "request_id": p3["request_id"],
@@ -541,24 +876,26 @@ class _ManagerAsyncTests(unittest.IsolatedAsyncioTestCase):
             "mem_budget_mb": 0,
         }
         ok = mgr.adopt(payload, server_id="srv-a")
-        self.assertEqual(ok["lease_id"], p1["lease_id"])
+        self.assertEqual(ok["lease_id"], p3["lease_id"])
         r3 = mgr.reject_placement(p3["placement_id"], 429, {
             "error": "not_admitted", "executed": False,
             "placement_id": p3["placement_id"]})
         self.assertFalse(r3["retryable"])
         self.assertFalse(r3["released"])
-        self.assertEqual(backend.leases[p1["lease_id"]]["state"], "active")
+        self.assertEqual(backend.leases[p3["lease_id"]]["state"], "active")
         self.assertEqual(mgr.get_placement(p3["placement_id"])["state"],
                          placement_runtime.STATE_DOMAIN_OWNED)
         # 已 adopt 后 abort/已发送失败也不释放
         a3 = mgr.abort_placement(p3["placement_id"], sent=False)
         self.assertFalse(a3["released"])
         self.assertFalse(a3["retryable"])
-        self.assertEqual(backend.leases[p1["lease_id"]]["state"], "active")
+        self.assertEqual(backend.leases[p3["lease_id"]]["state"], "active")
 
         # 状态不明（已发送后超时/断连）：不释放、不重放
         backend.cands[("IMG", "qwen")][0]["group_id"] = "grp-b"
         backend.cands[("IMG", "qwen")][0]["gpus"] = [1]
+        backend.cands[("IMG", "qwen")][0]["lease_shape"] = (
+            placement.lease_shape_for_gpus([1]))
         backend.cands[("IMG", "qwen")][0]["actual_gpus"] = [1]
         backend.cands[("IMG", "qwen")][0]["workers_map"] = {"1": 1}
         p4 = await mgr.place("IMG", "qwen", "user:d", wait_s=0)
@@ -578,6 +915,8 @@ class _ManagerAsyncTests(unittest.IsolatedAsyncioTestCase):
         # 未发送前 abort 新组可撤销释放
         backend.cands[("IMG", "qwen")][0]["group_id"] = "grp-c"
         backend.cands[("IMG", "qwen")][0]["gpus"] = [2]
+        backend.cands[("IMG", "qwen")][0]["lease_shape"] = (
+            placement.lease_shape_for_gpus([2]))
         backend.cands[("IMG", "qwen")][0]["actual_gpus"] = [2]
         backend.cands[("IMG", "qwen")][0]["workers_map"] = {"2": 1}
         p5 = await mgr.place("IMG", "qwen", "user:e", wait_s=0)
@@ -622,6 +961,8 @@ class _ManagerAsyncTests(unittest.IsolatedAsyncioTestCase):
         # finish 后再 abort：终态不可重试，但未发送未 adopt 的新组安全回收
         backend.cands[("IMG", "qwen")][0]["group_id"] = "grp-b"
         backend.cands[("IMG", "qwen")][0]["gpus"] = [1]
+        backend.cands[("IMG", "qwen")][0]["lease_shape"] = (
+            placement.lease_shape_for_gpus([1]))
         backend.cands[("IMG", "qwen")][0]["actual_gpus"] = [1]
         backend.cands[("IMG", "qwen")][0]["workers_map"] = {"1": 1}
         p2 = await mgr.place("IMG", "qwen", "user:b", wait_s=0)
@@ -653,6 +994,8 @@ class _ManagerAsyncTests(unittest.IsolatedAsyncioTestCase):
         # 复用组过期/已发送/已 adopt 绝不释放
         backend.cands[("IMG", "qwen")][0]["group_id"] = "grp-b"
         backend.cands[("IMG", "qwen")][0]["gpus"] = [1]
+        backend.cands[("IMG", "qwen")][0]["lease_shape"] = (
+            placement.lease_shape_for_gpus([1]))
         backend.cands[("IMG", "qwen")][0]["actual_gpus"] = [1]
         backend.cands[("IMG", "qwen")][0]["workers_map"] = {"1": 1}
         p_sent = await mgr.place("IMG", "qwen", "user:b", wait_s=0,
@@ -948,24 +1291,26 @@ class _ManagerAsyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(p2["created_new_group"])
         clock["t"] += 2.0
         mgr.get_placement(p2["placement_id"])
-        self.assertEqual(backend.leases[p1["lease_id"]]["state"], "active")
-        # 第二个 group adopt 后过期也不释放
+        # 未 adopt/未发送的共享引用都过期：创建者可安全自动回收
+        self.assertEqual(backend.leases[p1["lease_id"]]["state"], "released")
+        # 新组 + 共享复用：其中第二个 placement adopt 后过期也不释放
         clock["t"] = time.time()
+        p3 = await mgr.place("IMG", "qwen", "user:c", wait_s=0,
+                             placement_ttl_s=1.0)
+        p4 = await mgr.place("IMG", "qwen", "user:d", wait_s=0,
+                             placement_ttl_s=1.0)
+        self.assertTrue(p3["created_new_group"])
+        self.assertFalse(p4["created_new_group"])
         payload = {
-            "placement_id": p2["placement_id"],
-            "request_id": p2["request_id"], "attempt_id": p2["attempt_id"],
+            "placement_id": p4["placement_id"],
+            "request_id": p4["request_id"], "attempt_id": p4["attempt_id"],
             "domain": "IMG", "model": "qwen", "group_id": "grp-a",
             "gpus": [0], "workers": 1, "mem_budget_mb": 0,
         }
-        # p2 已过期无法 adopt；使用新 placement 验证 adopted 过期不释放
-        p3 = await mgr.place("IMG", "qwen", "user:c", wait_s=0,
-                             placement_ttl_s=1.0)
-        mgr.adopt(dict(payload, placement_id=p3["placement_id"],
-                       request_id=p3["request_id"],
-                       attempt_id=p3["attempt_id"]), server_id="srv-a")
+        mgr.adopt(payload, server_id="srv-a")
         clock["t"] += 2.0
-        mgr.get_placement(p3["placement_id"])
-        self.assertEqual(backend.leases[p1["lease_id"]]["state"], "active")
+        mgr.get_placement(p4["placement_id"])
+        self.assertEqual(backend.leases[p3["lease_id"]]["state"], "active")
 
 
     async def test_red2_release_revalidation_and_new_reference_cancels_claim(self):
@@ -2097,7 +2442,7 @@ class _RuntimeAppTestCase(unittest.TestCase):
 
     def _heartbeat(self, sid, domain, model, gpus=(0,), hb_workers=None,
                    **overrides):
-        gid = placement.make_group_id(domain, model, list(gpus))
+        gid = placement.make_group_id(domain, list(gpus))
         hb = {
             "model": model, "group_id": gid,
             "active": 0, "queue": 0, "oldest_wait_s": 0.0,
@@ -2175,25 +2520,40 @@ class _RuntimeAppHttpTests(_RuntimeAppTestCase):
         self.assertEqual(p2["lease_id"], p1["lease_id"])
         self.assertEqual(p2["epoch"], p1["epoch"])
         self.assertEqual(len(imagehub._cluster_leases), 1)
-        # 修改 capacity（workers 总量/mem 不变）：已有组不得误复用
+        # 模型 profile capacity 变化：域级租约仍复用，placement 记录新 profile
         self._set_server(
             "srv-a", TOK_A, domain="IMG", model="qwen", gpus=(0, 1),
             workers=2, cards=2, workers_map={"0": 1, "1": 1},
             concurrency=1)
         self._heartbeat("srv-a", "IMG", "qwen", gpus=(0, 1), hb_workers=2)
-        with self.assertRaises(placement_runtime.PlacementTimeout):
-            self._place("IMG", "qwen", owner="user:c", wait_s=0)
+        p3 = self._place("IMG", "qwen", owner="user:c", wait_s=0)
+        self.assertFalse(p3["created_new_group"])
+        self.assertEqual(p3["lease_id"], p1["lease_id"])
+        self.assertEqual(p3["capacity"], 1)
+        self.assertEqual(p3["workers"], 2)
+        # 租约 canonical shape 与模型 profile 分离（模型 workers=2/cards=2）
+        self.assertEqual(p3["shape"], placement.lease_shape_for_gpus([0, 1]))
         self.assertEqual(len(imagehub._cluster_leases), 1)
         self.assertEqual(imagehub._cluster_leases[p1["lease_id"]]["state"],
                          "active")
-        # 仅 workers_map 分布变化（总量相同）也不得误复用
+        # workers_map/workers 分布变化但同卡集：仍复用同一域级租约
         self._set_server(
             "srv-a", TOK_A, domain="IMG", model="qwen", gpus=(0, 1),
-            workers=2, cards=2, workers_map={"0": 2, "1": 0},
+            workers=3, cards=2, workers_map={"0": 1, "1": 2},
             concurrency=2)
-        self._heartbeat("srv-a", "IMG", "qwen", gpus=(0, 1), hb_workers=2)
+        self._heartbeat("srv-a", "IMG", "qwen", gpus=(0, 1), hb_workers=3)
+        p4 = self._place("IMG", "qwen", owner="user:d", wait_s=0)
+        self.assertFalse(p4["created_new_group"])
+        self.assertEqual(p4["lease_id"], p1["lease_id"])
+        self.assertEqual(p4["workers"], 3)
+        self.assertEqual(p4["workers_map"], {"0": 1, "1": 2})
+        # 卡集变化（新域级 gid）：旧租约仍占卡，新候选 fail-closed 等待
+        self._set_server(
+            "srv-a", TOK_A, domain="IMG", model="qwen", gpus=(0,),
+            workers=1, cards=1, workers_map={"0": 1}, concurrency=1)
+        self._heartbeat("srv-a", "IMG", "qwen", gpus=(0,), hb_workers=1)
         with self.assertRaises(placement_runtime.PlacementTimeout):
-            self._place("IMG", "qwen", owner="user:d", wait_s=0)
+            self._place("IMG", "qwen", owner="user:e", wait_s=0)
         self.assertEqual(imagehub._cluster_leases[p1["lease_id"]]["state"],
                          "active")
 
@@ -2556,6 +2916,285 @@ class _RuntimeAppHttpTests(_RuntimeAppTestCase):
             finally:
                 conn.close()
             self.assertEqual(row[0], owner)
+
+    def test_cross_model_domain_lease_reuse_adopt_and_candidates(self):
+        models = {
+            "qwen": {"enabled": True, "gpus": [0], "workers": 2,
+                     "cards": 1, "concurrency": 2,
+                     "workers_map": {"0": 2}},
+            "zimage": {"enabled": True, "gpus": [0], "workers": 3,
+                       "cards": 1, "concurrency": 3,
+                       "workers_map": {"0": 3}, "mem": 500},
+        }
+        self._set_server(
+            "srv-a", TOK_A,
+            domains={"IMG": {"enabled": True, "managed": True,
+                             "models": models}})
+        self._publish_agent("srv-a", gpus=(0,))
+        self._set_server("srv-b", TOK_B, domains={})
+        gid = placement.make_group_id("IMG", [0])
+        canonical = placement.lease_shape_for_gpus([0])
+        hb_models = []
+        for m, w in (("qwen", 2), ("zimage", 3)):
+            hb_models.append({
+                "model": m, "group_id": gid, "active": 0, "queue": 0,
+                "oldest_wait_s": 0.0, "workers": w, "available": True,
+                "loaded": False, "actual_gpus": [0],
+                "placement_adopt": 1, "center_placement": 1,
+            })
+        imagehub._cluster_heartbeat_put(
+            "srv-a", {"domain": "IMG", "models": hb_models})
+        # 两个模型候选都命中同一域级 gid/租约形状，模型 profile 独立
+        cq = imagehub._cluster_placement_candidates("IMG", "qwen")
+        cz = imagehub._cluster_placement_candidates("IMG", "zimage")
+        self.assertEqual([c["group_id"] for c in cq], [gid])
+        self.assertEqual([c["group_id"] for c in cz], [gid])
+        self.assertEqual(cq[0]["lease_shape"], canonical)
+        self.assertEqual(cz[0]["lease_shape"], canonical)
+        self.assertEqual((cq[0]["workers"], cq[0]["capacity"]), (2, 2))
+        self.assertEqual((cz[0]["workers"], cz[0]["capacity"]), (3, 3))
+        self.assertEqual((cz[0]["mem"], cz[0]["workers_map"]),
+                         (500, {"0": 3}))
+        pa = self._place("IMG", "qwen", owner="user:a", wait_s=0)
+        self.assertTrue(pa["created_new_group"])
+        self.assertEqual((pa["model"], pa["workers"],
+                          pa["mem_budget_mb"], pa["capacity"]),
+                         ("qwen", 2, 0, 2))
+        self.assertEqual((pa["cards"], pa["workers_map"]),
+                         (1, {"0": 2}))
+        self.assertEqual(pa["shape"], canonical)
+        self.assertEqual(pa["lease_shape"], canonical)
+        pb = self._place("IMG", "zimage", owner="user:b", wait_s=0)
+        self.assertFalse(pb["created_new_group"])
+        self.assertEqual(pb["lease_id"], pa["lease_id"])
+        self.assertEqual(pb["epoch"], pa["epoch"])
+        self.assertEqual(pb["group_id"], gid)
+        self.assertEqual((pb["model"], pb["workers"],
+                          pb["mem_budget_mb"], pb["capacity"]),
+                         ("zimage", 3, 500, 3))
+        self.assertEqual((pb["cards"], pb["workers_map"]),
+                         (1, {"0": 3}))
+        self.assertEqual(pb["shape"], canonical)
+        raw_lease = imagehub._cluster_leases[pa["lease_id"]]
+        self.assertEqual((raw_lease["workers"],
+                          raw_lease["mem_budget_mb"]), (1, 0))
+        self.assertEqual(imagehub._cluster_lease_shapes[pa["lease_id"]],
+                         canonical)
+        # 跨模型 active 租约：两模型候选均为 hot 可复用，不误判无候选
+        cq2 = imagehub._cluster_placement_candidates("IMG", "qwen")
+        cz2 = imagehub._cluster_placement_candidates("IMG", "zimage")
+        self.assertTrue(cq2 and cq2[0]["hot"])
+        self.assertTrue(cz2 and cz2[0]["hot"])
+        self.assertEqual(cq2[0]["group_id"], gid)
+        self.assertEqual(cz2[0]["group_id"], gid)
+        self.assertIn(("srv-a", gid),
+                      imagehub._forward_capable_groups("IMG", "zimage"))
+        capable_models = imagehub._forward_capable_models("IMG")
+        self.assertIn("qwen", capable_models)
+        self.assertIn("zimage", capable_models)
+        # 两模型分别 adopt 同一 lease_id/epoch，返回各自 placement profile
+        ra = self._adopt(TOK_A, **self._adopt_payload(pa))
+        rb = self._adopt(TOK_A, **self._adopt_payload(pb))
+        self.assertEqual(ra.status_code, 200, ra.text)
+        self.assertEqual(rb.status_code, 200, rb.text)
+        ja, jb = ra.json(), rb.json()
+        self.assertEqual(ja["lease_id"], jb["lease_id"])
+        self.assertEqual(ja["epoch"], jb["epoch"])
+        self.assertEqual((ja["model"], ja["workers"],
+                          ja["mem_budget_mb"], ja["cards"],
+                          ja["capacity"], ja["workers_map"]),
+                         ("qwen", 2, 0, 1, 2, {"0": 2}))
+        self.assertEqual((jb["model"], jb["workers"],
+                          jb["mem_budget_mb"], jb["cards"],
+                          jb["capacity"], jb["workers_map"]),
+                         ("zimage", 3, 500, 1, 3, {"0": 3}))
+        self.assertEqual(ja["lease_shape"], canonical)
+        self.assertEqual(jb["lease_shape"], canonical)
+        mgr = imagehub._get_placement_manager()
+        self.assertEqual(
+            mgr._lease_placements[pa["lease_id"]],
+            {pa["placement_id"], pb["placement_id"]})
+        # 两模型 profile 不同、lease canonical shape 相同：对象授权/注册
+        # 均可通过（grant_get 不再要求 lease.workers/mem 等于模型 profile）
+        for p, model in ((pa, "qwen"), (pb, "zimage")):
+            self.assertTrue(
+                imagehub._cluster_object_grant_get(
+                    p["placement_id"], "srv-a"))
+            r = self.client.post(
+                "/api/cluster/objects/register",
+                json={"placement_id": p["placement_id"], "objects": [{
+                    "kind": "task", "local_id": "t-" + model,
+                    "local_path": "/api/task/t-" + model,
+                    "status": "done"}]},
+                headers={"X-Agent-Token": TOK_A})
+            self.assertEqual(r.status_code, 200, r.text)
+            conn = imagehub.db()
+            try:
+                row = conn.execute(
+                    "SELECT owner FROM cluster_objects WHERE local_id=?",
+                    ("t-" + model,)).fetchone()
+            finally:
+                conn.close()
+            self.assertEqual(
+                row[0], "user:a" if model == "qwen" else "user:b")
+
+    def test_object_grant_legacy_fallback_only_for_model_gid_without_shape(self):
+        self._setup_model("IMG", "qwen", gpus=(0,), workers=1, cards=1,
+                          workers_map={"0": 1}, concurrency=1)
+        now = time.time()
+        old_gid = "grp-" + __import__("hashlib").sha256(
+            json.dumps(["IMG", "qwen", [0]],
+                       ensure_ascii=False,
+                       separators=(",", ":")).encode("utf-8")
+        ).hexdigest()[:40]
+        domain_gid = placement.make_group_id("IMG", [0])
+        self.assertNotEqual(old_gid, domain_gid)
+
+        def setup(gid):
+            with imagehub._cluster_cv:
+                imagehub._cluster_leases["lease-grant"] = {
+                    "lease_id": "lease-grant", "server_id": "srv-a",
+                    "domain": "IMG", "group_id": gid, "gpus": {0},
+                    "workers": 1, "mem_budget_mb": 0, "epoch": 1,
+                    "state": "active", "expires_at": now + 600,
+                    "created": now,
+                }
+                imagehub._cluster_lease_shapes.pop("lease-grant", None)
+            imagehub._cluster_object_grant_put("plc_g", {
+                "placement_id": "plc_g", "server_id": "srv-a",
+                "domain": "IMG", "owner": "user:alice",
+                "lease_id": "lease-grant", "epoch": 1,
+                "group_id": gid, "gpus": [0], "workers": 1,
+                "mem_budget_mb": 0})
+
+        # 旧模型级 gid + 无 shape 记录：保留旧 workers/mem 精确校验兼容
+        setup(old_gid)
+        grant = imagehub._cluster_object_grant_get("plc_g", "srv-a")
+        self.assertIsInstance(grant, dict)
+        self.assertEqual(grant["placement_id"], "plc_g")
+        # 域级 gid 但无 canonical shape 记录：必须 fail-closed
+        setup(domain_gid)
+        self.assertIsNone(
+            imagehub._cluster_object_grant_get("plc_g", "srv-a"))
+        # 域级 gid 且有 canonical shape 记录：正常授权
+        with imagehub._cluster_cv:
+            imagehub._cluster_lease_shapes["lease-grant"] = (
+                placement.lease_shape_for_gpus([0]))
+        grant2 = imagehub._cluster_object_grant_get("plc_g", "srv-a")
+        self.assertIsInstance(grant2, dict)
+        self.assertEqual(grant2["lease_id"], "lease-grant")
+
+    def test_legacy_model_gid_and_shape_lease_not_reused_occupies_gpu(self):
+        self._setup_model("IMG", "qwen", gpus=(0,), workers=2, cards=1,
+                          workers_map={"0": 2}, concurrency=2)
+        gid = placement.make_group_id("IMG", [0])
+        old_gid = "grp-" + __import__("hashlib").sha256(
+            json.dumps(["IMG", "qwen", [0]],
+                       ensure_ascii=False,
+                       separators=(",", ":")).encode("utf-8")
+        ).hexdigest()[:40]
+        self.assertNotEqual(old_gid, gid)
+        old_shape = {"gpus": [0], "workers": 2, "mem_budget_mb": 0,
+                     "cards": 1, "capacity": 2, "workers_map": {"0": 2}}
+        now = time.time()
+        # 旧 model-hash gid + 旧模型级 shape 的 active 租约
+        with imagehub._cluster_cv:
+            imagehub._cluster_leases["lease-old"] = {
+                "lease_id": "lease-old", "server_id": "srv-a",
+                "domain": "IMG", "group_id": old_gid, "gpus": {0},
+                "workers": 2, "mem_budget_mb": 0, "epoch": 1,
+                "state": "active", "expires_at": now + 600,
+                "created": now,
+            }
+            imagehub._cluster_lease_shapes["lease-old"] = dict(old_shape)
+        self.assertEqual(
+            imagehub._cluster_placement_candidates("IMG", "qwen"), [])
+        self.assertEqual(imagehub._cluster_free_gpus("srv-a"), [])
+        with self.assertRaises(placement_runtime.PlacementTimeout):
+            self._place("IMG", "qwen", owner="user:a", wait_s=0)
+        self.assertEqual(
+            imagehub._cluster_leases["lease-old"]["state"], "active")
+        # 旧租约仍可 release；释放后新候选恢复并可创建 canonical 域级租约
+        r = self.client.post(
+            "/api/cluster/release",
+            json={"lease_id": "lease-old", "domain": "IMG", "epoch": 1},
+            headers=self.admin_headers)
+        self.assertEqual(r.status_code, 200, r.text)
+        pa = self._place("IMG", "qwen", owner="user:a", wait_s=0)
+        self.assertEqual(pa["group_id"], gid)
+        self.assertEqual(pa["shape"], placement.lease_shape_for_gpus([0]))
+        mgr = imagehub._get_placement_manager()
+        mgr.finish_placement(pa["placement_id"])
+        # 新域级 gid 但旧模型级 shape 的租约同样 fail-closed 不复用
+        with imagehub._cluster_cv:
+            imagehub._cluster_leases["lease-oldshape"] = {
+                "lease_id": "lease-oldshape", "server_id": "srv-a",
+                "domain": "IMG", "group_id": gid, "gpus": {0},
+                "workers": 2, "mem_budget_mb": 0, "epoch": 2,
+                "state": "active", "expires_at": now + 600,
+                "created": now,
+            }
+            imagehub._cluster_lease_shapes["lease-oldshape"] = dict(old_shape)
+        self.assertEqual(
+            imagehub._cluster_placement_candidates("IMG", "qwen"), [])
+        with self.assertRaises(placement_runtime.PlacementTimeout):
+            self._place("IMG", "qwen", owner="user:b", wait_s=0)
+        self.assertEqual(
+            imagehub._cluster_leases["lease-oldshape"]["state"], "active")
+        r = self.client.post(
+            "/api/cluster/release",
+            json={"lease_id": "lease-oldshape", "domain": "IMG",
+                  "epoch": 2},
+            headers=self.admin_headers)
+        self.assertEqual(r.status_code, 200, r.text)
+
+    def test_cluster_ensure_reads_legacy_model_lease_shape_and_blocks(self):
+        self._setup_model("IMG", "qwen", gpus=(0,), workers=2, cards=1,
+                          workers_map={"0": 2}, concurrency=2)
+        now = time.time()
+        old_gid = "grp-" + __import__("hashlib").sha256(
+            json.dumps(["IMG", "qwen", [0]],
+                       ensure_ascii=False,
+                       separators=(",", ":")).encode("utf-8")
+        ).hexdigest()[:40]
+        old_shape = {"gpus": [0], "workers": 2, "mem_budget_mb": 0,
+                     "cards": 1, "capacity": 2, "workers_map": {"0": 2}}
+        conn = imagehub.db()
+        try:
+            conn.execute(
+                "INSERT INTO cluster_leases(lease_id,server_id,domain,gpus,"
+                "workers,mem_budget_mb,group_id,epoch,state,expires_at,"
+                "created,updated) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                ("lease-legacy-db", "srv-a", "IMG", "[0]", 2, 0, old_gid,
+                 7, "active", now + 600, now, now))
+            conn.execute(
+                "INSERT INTO cluster_lease_shapes(lease_id,server_id,"
+                "domain,group_id,shape,updated) VALUES(?,?,?,?,?,?)",
+                ("lease-legacy-db", "srv-a", "IMG", old_gid,
+                 json.dumps(old_shape, sort_keys=True), now))
+            conn.commit()
+        finally:
+            conn.close()
+        # 模拟重启恢复旧行：不报错，旧 gid/shape 保留但新候选 fail-closed
+        imagehub._cluster_placement_reset_state()
+        imagehub._cluster_leases.clear()
+        imagehub._cluster_leases.clear()
+        imagehub._cluster_epoch.clear()
+        imagehub._cluster_lease_shapes.clear()
+        imagehub._cluster_ready = False
+        imagehub._cluster_sweeper = None
+        imagehub._cluster_ensure()
+        self.assertIn("lease-legacy-db", imagehub._cluster_leases)
+        self.assertEqual(
+            imagehub._cluster_leases["lease-legacy-db"]["group_id"], old_gid)
+        self.assertEqual(imagehub._cluster_lease_shapes["lease-legacy-db"],
+                         old_shape)
+        self.assertEqual(
+            imagehub._cluster_placement_candidates("IMG", "qwen"), [])
+        with self.assertRaises(placement_runtime.PlacementTimeout):
+            self._place("IMG", "qwen", owner="user:a", wait_s=0)
+        self.assertEqual(
+            imagehub._cluster_leases["lease-legacy-db"]["state"], "active")
 
     def test_adopt_invalid_owner_404_and_other_failures_no_state_change(self):
         self._setup_model("OCR", "mineru", gpus=(0,), workers=1, cards=1)

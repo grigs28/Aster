@@ -49,7 +49,7 @@ def _request(headers=None, path="/api/load", method="POST",
 
 
 def _gid(gpus, model=MODEL):
-    return placement.make_group_id("ASR", model, list(gpus))
+    return placement.make_group_id("ASR", list(gpus))
 
 
 def _headers(model=MODEL, gpus=(0,), workers=2, mem=0, gid=None):

@@ -1,9 +1,12 @@
-"""0.39.83 多服务器模型级放置：纯函数形状解析、模型心跳与候选打分。
+"""0.39.83 多服务器域级租约放置：纯函数形状解析、模型心跳与候选打分。
 
 本模块只做纯计算，不读写 settings/数据库/网络：
 - `effective_models(server, domain)`：统一模型行 enabled 并解析通用资源形状；
 - `group_candidates(server, domain, model, free_gpus)`：按配置 cards 生成
-  不可变租约组候选（单卡逐组、多卡同机整组，缺卡不给半组）；
+  不可变组候选；group_id 只由 (domain, 成员卡集) 决定（域级租约，不含模型），
+  同时保留请求模型级 profile（workers/cards/capacity/mem/workers_map）与
+  域级 canonical lease_shape（gpus/cards=workers=capacity=len(gpus)、
+  workers_map 每卡 1、mem=0）分离；
 - `parse_model_heartbeat(entry)` / `model_heartbeat_fresh(updated, now)` /
   `selectable_model_heartbeat(entry, updated, now)`：严格解析 §12.4 模型级
   心跳，缺字段/非法字段不伪造 0，5s 目标节拍、15s 失效、未来 5s 容差；
@@ -265,12 +268,44 @@ def effective_models(server: Any, domain: str) -> list[dict]:
     return out
 
 
-def make_group_id(domain: str, model: str, gpus: Iterable[int]) -> str:
-    """按域、模型和成员卡集生成稳定合法的 1~64 位 group_id。"""
-    key = json.dumps([str(domain or "").upper(), str(model),
+def make_group_id(domain: str, gpus: Iterable[int]) -> str:
+    """按域和成员卡集生成稳定合法的 1~64 位域级 group_id（不含模型）。"""
+    key = json.dumps([str(domain or "").upper(),
                       sorted(int(g) for g in gpus)],
                      ensure_ascii=False, separators=(",", ":"))
     return "grp-" + hashlib.sha256(key.encode("utf-8")).hexdigest()[:40]
+
+
+def lease_shape_for_gpus(gpus: Iterable[int]):
+    """返回域级 canonical 租约形状（不绑定模型）；非法/空卡集返回 None。
+
+    canonical 形状：gpus 升序去重非负整数，cards=workers=capacity=len(gpus)，
+    workers_map={str(g): 1}，mem_budget_mb=0。
+    """
+    if gpus is None or isinstance(gpus, (str, bytes, bool)):
+        return None
+    try:
+        items = list(gpus)
+    except TypeError:
+        return None
+    out = []
+    for item in items:
+        if isinstance(item, bool) or not isinstance(item, int) or item < 0:
+            return None
+        if item in out:
+            return None
+        out.append(item)
+    if not out:
+        return None
+    out.sort()
+    return {
+        "gpus": list(out),
+        "workers": len(out),
+        "mem_budget_mb": 0,
+        "cards": len(out),
+        "capacity": len(out),
+        "workers_map": {str(g): 1 for g in out},
+    }
 
 
 def _mem_for_group(raw_cfg: dict, gpus: list[int]) -> int:
@@ -324,7 +359,12 @@ def _free_gpu_set(free_gpus: Any):
 
 def group_candidates(server: Any, domain: str, model: str,
                      free_gpus: Any) -> list[dict]:
-    """按有效模型配置生成不可变组候选（仅形状/候选，不做租约状态读写）。"""
+    """按有效模型配置生成候选组（仅形状/候选，不做租约状态读写）。
+
+    `group_id` 是域级租约身份（同域同卡集不同模型相同）；返回 dict 同时携带
+    请求模型 profile（workers/mem/capacity/workers_map 等）与域级 canonical
+    `lease_shape`，供中心租约与 placement 记录分离保存。
+    """
     if not isinstance(server, dict):
         return []
     if server.get("enabled", True) is not True:
@@ -383,13 +423,14 @@ def group_candidates(server: Any, domain: str, model: str,
         else:
             capacity = max(1, total_workers // cards)
         groups.append({
-            "group_id": make_group_id(dom, model, member),
+            "group_id": make_group_id(dom, member),
             "gpus": member,
             "workers": int(total_workers),
             "cards": int(cards),
             "mem": _mem_for_group(raw_cfg, member),
             "capacity": int(capacity),
             "workers_map": {str(g): per[g] for g in member},
+            "lease_shape": lease_shape_for_gpus(member),
         })
     groups.sort(key=lambda item: (item["gpus"], item["group_id"]))
     return groups
@@ -466,7 +507,8 @@ def parse_model_heartbeat(entry: Any):
 
     不伪造 0：缺字段不会按 0/False/[] 补齐；`available`/`loaded` 必须严格
     布尔；能力标志必须严格整数 0/1（放置要求二者均为 1）；`workers` 必须
-    为正整数。
+    为正整数。心跳仍按模型输出；同域同卡集的不同模型共享域级 `group_id`，
+    解析/过滤按条目 `model` 独立处理，不做 group_id 全局唯一校验或去重。
     """
     if not isinstance(entry, dict):
         return None

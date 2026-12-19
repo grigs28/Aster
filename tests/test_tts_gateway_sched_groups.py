@@ -151,8 +151,8 @@ def _speak_thread(text, headers, results, errors):
 
 
 def test_same_model_two_groups_run_in_parallel(monkeypatch):
-    gid0 = placement.make_group_id("TTS", "cosyvoice3", [0])
-    gid1 = placement.make_group_id("TTS", "cosyvoice3", [1])
+    gid0 = placement.make_group_id("TTS", [0])
+    gid1 = placement.make_group_id("TTS", [1])
     entered = {}
     lock = threading.Lock()
     both = threading.Event()
@@ -197,8 +197,8 @@ def test_same_model_two_groups_run_in_parallel(monkeypatch):
 
 def test_group_capacity_full_waits_inside_group_and_other_group_runs(
         monkeypatch):
-    gid0 = placement.make_group_id("TTS", "cosyvoice3", [0])
-    gid1 = placement.make_group_id("TTS", "cosyvoice3", [1])
+    gid0 = placement.make_group_id("TTS", [0])
+    gid1 = placement.make_group_id("TTS", [1])
     started = threading.Event()
     releases = {"a": threading.Event(), "b": threading.Event(),
                 "c": threading.Event()}
@@ -292,8 +292,8 @@ def test_legacy_requests_keep_model_target_and_pool_concurrency():
 
 
 def test_group_ensure_lock_and_hold_isolated_between_groups():
-    gid0 = placement.make_group_id("TTS", "cosyvoice3", [0])
-    gid1 = placement.make_group_id("TTS", "cosyvoice3", [1])
+    gid0 = placement.make_group_id("TTS", [0])
+    gid1 = placement.make_group_id("TTS", [1])
     scope0 = tg._group_scope_from_headers(_headers(gid0, gpus="0"))
     scope1 = tg._group_scope_from_headers(_headers(gid1, gpus="1"))
 
@@ -340,7 +340,7 @@ def test_group_ensure_lock_and_hold_isolated_between_groups():
 
 
 def test_scoped_design_uses_group_target_and_group_metrics(monkeypatch):
-    gid0 = placement.make_group_id("TTS", "cosyvoice3", [0])
+    gid0 = placement.make_group_id("TTS", [0])
     started = threading.Event()
     release = threading.Event()
     urls = []
@@ -390,8 +390,8 @@ def test_scoped_design_uses_group_target_and_group_metrics(monkeypatch):
 
 
 def test_mixed_legacy_and_group_capacity_never_exceeds_pool_workers():
-    gid0 = placement.make_group_id("TTS", "cosyvoice3", [0])
-    gid1 = placement.make_group_id("TTS", "cosyvoice3", [1])
+    gid0 = placement.make_group_id("TTS", [0])
+    gid1 = placement.make_group_id("TTS", [1])
     scope0 = tg._group_scope_from_headers(_headers(gid0, gpus="0"))
     scope1 = tg._group_scope_from_headers(_headers(gid1, gpus="1"))
     lock = threading.Lock()
@@ -452,8 +452,8 @@ def test_mixed_legacy_and_group_capacity_never_exceeds_pool_workers():
 
 
 def test_group_unload_waits_for_legacy_active_and_isolates_other_group():
-    gid0 = placement.make_group_id("TTS", "cosyvoice3", [0])
-    gid1 = placement.make_group_id("TTS", "cosyvoice3", [1])
+    gid0 = placement.make_group_id("TTS", [0])
+    gid1 = placement.make_group_id("TTS", [1])
     scope0 = tg._group_scope_from_headers(_headers(gid0, gpus="0"))
     scope1 = tg._group_scope_from_headers(_headers(gid1, gpus="1"))
     release_legacy = threading.Event()

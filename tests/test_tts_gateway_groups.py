@@ -86,7 +86,7 @@ def _headers(**kw):
 
 
 def test_group_scope_filters_pool_by_group_gpus_and_worker_count():
-    gid1 = placement.make_group_id("TTS", "cosyvoice3", [1])
+    gid1 = placement.make_group_id("TTS", [1])
     base = tg._pool("cosyvoice3")
     assert [(w["port"], w["gpus"]) for w in base] == [
         (5580, [0]), (5581, [1])]
@@ -119,7 +119,7 @@ def test_group_scope_filters_pool_by_group_gpus_and_worker_count():
 
 def test_group_worker_start_binds_real_cuda_visible_devices_and_model(
         monkeypatch):
-    gid1 = placement.make_group_id("TTS", "cosyvoice3", [1])
+    gid1 = placement.make_group_id("TTS", [1])
     scope = tg._group_scope_from_headers(_headers(
         Group_Id=gid1, Model="cosyvoice3", Gpus="1", Workers="1"))
     proc = FakeProc(9101)
@@ -151,8 +151,8 @@ def test_group_worker_start_binds_real_cuda_visible_devices_and_model(
 
 def test_gateway_group_status_entries_report_actual_gpus_and_metrics(
         monkeypatch):
-    gid0 = placement.make_group_id("TTS", "cosyvoice3", [0])
-    gid1 = placement.make_group_id("TTS", "cosyvoice3", [1])
+    gid0 = placement.make_group_id("TTS", [0])
+    gid1 = placement.make_group_id("TTS", [1])
     p0, p1 = FakeProc(1), FakeProc(2)
     tg._procs[("cosyvoice3", 5580)] = p0
     tg._procs[("cosyvoice3", 5581)] = p1
@@ -193,7 +193,7 @@ def _req(query=None, headers=None):
 
 
 def test_scoped_unload_and_health_only_touch_that_group_pool(monkeypatch):
-    gid0 = placement.make_group_id("TTS", "cosyvoice3", [0])
+    gid0 = placement.make_group_id("TTS", [0])
     seen = {}
 
     def fake_unload_model(model, hard=False):
@@ -233,7 +233,7 @@ def test_scoped_unload_and_health_only_touch_that_group_pool(monkeypatch):
 
 
 def test_scoped_queue_reports_group_metrics_and_groups(monkeypatch):
-    gid0 = placement.make_group_id("TTS", "cosyvoice3", [0])
+    gid0 = placement.make_group_id("TTS", [0])
     monkeypatch.setattr(tg, "_sched", tg._sched)
     snapshot = tg._sched.snapshot()
     snapshot["targets"] = {"cosyvoice3": {"active": 5, "waiting": 7}}
@@ -257,7 +257,7 @@ def test_scoped_queue_reports_group_metrics_and_groups(monkeypatch):
 
 
 def test_speak_group_headers_scope_real_pool_and_reject_mismatch(monkeypatch):
-    gid1 = placement.make_group_id("TTS", "cosyvoice3", [1])
+    gid1 = placement.make_group_id("TTS", [1])
     seen = {}
 
     def fake_inner(req, request=None):
@@ -293,8 +293,8 @@ def test_speak_group_headers_scope_real_pool_and_reject_mismatch(monkeypatch):
 
 def test_scoped_unload_group_holds_are_isolated_same_model_dual_groups(
         monkeypatch):
-    gid0 = placement.make_group_id("TTS", "cosyvoice3", [0])
-    gid1 = placement.make_group_id("TTS", "cosyvoice3", [1])
+    gid0 = placement.make_group_id("TTS", [0])
+    gid1 = placement.make_group_id("TTS", [1])
     seen = []
     monkeypatch.setattr(tg, "_with_switch_locks",
                         lambda _m: contextlib.nullcontext())
@@ -348,7 +348,7 @@ def test_scoped_unload_group_holds_are_isolated_same_model_dual_groups(
 
 def test_scoped_qwen_unload_skips_global_bff_unload_and_scopes_headers(
         monkeypatch):
-    gid1 = placement.make_group_id("TTS", "qwen3-tts", [1])
+    gid1 = placement.make_group_id("TTS", [1])
     scope = {
         "group_id": gid1, "model": "qwen3-tts", "gpus": [1],
         "workers": 1, "mem_budget_mb": 0,
@@ -395,7 +395,7 @@ def test_scoped_qwen_unload_skips_global_bff_unload_and_scopes_headers(
 
 
 def test_group_status_entries_requires_full_gpu_coverage(monkeypatch):
-    gid = placement.make_group_id("TTS", "cosyvoice3", [0, 1])
+    gid = placement.make_group_id("TTS", [0, 1])
     cfg = {"cosyvoice3": {"enabled": True, "gpus": [0, 1],
                           "workers": 1,
                           "workers_map": {"0": 1, "1": 1},
@@ -416,7 +416,7 @@ def test_group_status_entries_requires_full_gpu_coverage(monkeypatch):
 
 def test_gateway_scope_model_mismatch_rejected_for_load_design_clone(
         monkeypatch):
-    gid1 = placement.make_group_id("TTS", "cosyvoice3", [1])
+    gid1 = placement.make_group_id("TTS", [1])
     hdr = _headers(Group_Id=gid1, Model="cosyvoice3", Gpus="1", Workers="1")
     req = _req(headers=hdr)
     with pytest.raises(tg.HTTPException) as ei:
@@ -431,7 +431,7 @@ def test_gateway_scope_model_mismatch_rejected_for_load_design_clone(
 
 
 def test_gateway_lora_scope_model_mismatch_rejected(monkeypatch):
-    gid1 = placement.make_group_id("TTS", "cosyvoice3", [1])
+    gid1 = placement.make_group_id("TTS", [1])
     hdr = _headers(Group_Id=gid1, Model="cosyvoice3", Gpus="1", Workers="1")
     req = _req(headers=hdr)
     with pytest.raises(tg.HTTPException) as ei:
@@ -443,7 +443,7 @@ def test_gateway_lora_scope_model_mismatch_rejected(monkeypatch):
 
 
 def test_gateway_ensure_model_group_load_headers(monkeypatch):
-    gid1 = placement.make_group_id("TTS", "qwen3-tts", [1])
+    gid1 = placement.make_group_id("TTS", [1])
     scope = tg._group_scope_from_headers(_headers(
         Group_Id=gid1, Model="qwen3-tts", Gpus="1", Workers="1"))
     monkeypatch.setattr(tg, "_pool_base",
@@ -478,7 +478,7 @@ def test_gateway_ensure_model_group_load_headers(monkeypatch):
 
 
 def test_scoped_health_reports_group_hold_generation():
-    gid0 = placement.make_group_id("TTS", "cosyvoice3", [0])
+    gid0 = placement.make_group_id("TTS", [0])
     req = {
         "model": "cosyvoice3", "hard": True, "hold": True,
         "hold_token": "lease-h:1", "operation_id": "lease-h:1",
@@ -510,7 +510,7 @@ def test_scoped_health_reports_group_hold_generation():
 
 def test_fn2_gateway_old_scope_unload_and_observe_after_config_change(
         monkeypatch, tmp_path):
-    gid1 = placement.make_group_id("TTS", "cosyvoice3", [1])
+    gid1 = placement.make_group_id("TTS", [1])
     scope = tg._group_scope_from_headers(_headers(
         Group_Id=gid1, Model="cosyvoice3", Gpus="1", Workers="1"))
     tok = tg._GROUP_SCOPE.set(scope)
@@ -569,7 +569,7 @@ def test_fn2_gateway_old_scope_unload_and_observe_after_config_change(
 
 def test_fi6_gateway_service_ready_only_image_busy_and_release_target_gpus(
         monkeypatch):
-    gid1 = placement.make_group_id("TTS", "cosyvoice3", [1])
+    gid1 = placement.make_group_id("TTS", [1])
     scope = tg._group_scope_from_headers(_headers(
         Group_Id=gid1, Model="cosyvoice3", Gpus="1", Workers="1"))
     monkeypatch.setattr(tg, "_pool_base",
