@@ -1,5 +1,7 @@
 # Aster（原 ImageHub）
 
+> 2026-12-19：**0.40.29 已部署 50/71/70（安全修复，代码 HEAD `cb46ca4`，`APP_VERSION=0.40.29`；完整 pytest `10 failed / 2117 passed / 637 subtests`，失败恰为既有基线）**：`/api/status` 活动租约位置明细仅对已登录会话/有效 API Key/管理员令牌返回，匿名响应不再包含 `leases`（host/label/server_id/lease_id/epoch/到期等）；登录用户顶部仍显示 `队列：... · 租约：AI.01(70) GPU0,GPU1 TTS`。详见 NOTICE。
+
 > 2026-12-19：**0.40.28 已部署 50/71/70（代码 HEAD `77561db`，`APP_VERSION=0.40.28`；完整 pytest `10 failed / 2116 passed / 637 subtests`，失败恰为既有基线）**：顶部 `#queueChip` 追加活动租约位置——中心 `/api/status` 新增 `leases` 摘要（仅 `state=active`，含服务器标签/主机、GPU、域、group_id/workers/到期），显示如 `队列：空闲 · 租约：AI.01(70) GPU0,GPU1 TTS / AI.02(71) GPU0 TTS`，无租约显示 `租约：无`；tooltip 列明细。详见 NOTICE。
 
 > 2026-12-19：**0.40.27 / Agent 0.7.5 已部署 50/71/70（代码 HEAD `34987b1`，`APP_VERSION=0.40.27`；Agent 0.7.5 sha256 `3688d6d8...`；完整 pytest `11 failed / 2113 passed / 637 subtests`，10 项既有基线 + 1 项 OCR 网关全套偶发失败单独 passed；独立审查后修复 keep-alive 短读）**：修复 TTS 设计音色同步 503 `voice_sync_failed`——Agent TLS 上游握手控制记录触发 `select` 伪可读，请求体未发送即等待响应导致 60s 超时。Agent 代理增加 TLS 零超时 1 字节早响应探测与首字节回放（无缓冲短读），保留真实 401/413/429/503 早响应；新增 TLS 2MB POST 与早响应 close/keep-alive 测试；生产同步验证 0.18s 返回 200。详见 NOTICE。
@@ -35,7 +37,7 @@
 > Aster：中心调度 + 多机 Agent + IMG/VID/TTS/ASR/OCR/PADDLEOCR 各域的统一内容平台（原 ImageHub）；域数量不固定。
 > 支持两条执行后端：**直连 diffusers 服务**（推荐）或 **ComfyUI**；ImageHub 负责后端切换、模型驻留调度、并发排队、历史记录与鉴权。
 
-![version](https://img.shields.io/badge/version-0.40.28-blue)
+![version](https://img.shields.io/badge/version-0.40.29-blue)
 
 > 2026-12-17：**0.39.87 已部署 50/71/70（2026-12-17 21:30；Task 9b ASR 按卡分组运行，含 0.39.86 任务 10、Task 11 final fix、VID 禁用行修复与 `f3b079c` 域禁用校验；代码 HEAD `f3b079c`）**：0.39.86 未单独部署、随 0.39.87 上线；任务 10 业务路由已上线（受管域按模型级候选/中心放置）；三侧终审 Approved。最终完整 pytest（`f3b079c`）10 failed / 1754 passed / 598 subtests（既有基线 10：library_perf 2、tts_bff 2、tts_history 6；`tests/test_cluster_config_ocr_ui.py` 31 passed），矩阵 248 行（BFF 205）通过；openGauss 只回滚探针通过零残留。部署后 70+71 ASR 3 卡候选就绪（70 GPU0/1 共 10 组 + 71 GPU0 5 组全部 `available=true`）、70+71 TTS 各 12 模型 `available=true`；OCR/PADDLEOCR 外部 MinerU/PADDLEOCR/Agent 未接入，新命名空间按设计返回 503，不宣称 OCR/PA 多机上线。详见 `docs/superpowers/plans/2026-12-17-multi-server-placement.md` 与 `docs/ASR多卡按组运行与租约容量规则-2026-12-17.md`。
 >

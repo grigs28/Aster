@@ -1,5 +1,10 @@
 ImageHub
 
+2026-12-19  v0.40.29 安全修复：`/api/status` 租约拓扑明细仅已认证可见：
+- 依据自动安全审查（Information Disclosure：匿名 `/api/status` 泄露节点主机/标签/lease_id/group_id/epoch/到期等内部拓扑）：中心转发合并路径与本地 `api_status` 均在未认证时省略 `leases`；已登录会话、有效 API Key `X-Api-Key`/Bearer/query 或管理员令牌才返回活动租约位置明细。匿名仍保留既有队列聚合字段，UI 匿名不显示租约段，登录用户仍显示 `租约：AI.01(70) GPU0,GPU1 TTS ...`。
+- 改动范围：`app.py`（`APP_VERSION=0.40.29`，代码 HEAD `cb46ca4`）、`tests/test_cluster_heartbeat.py`、`tests/test_forward_spool.py`；新增匿名不调用租约快照/响应无 host/lease_id 及认证可见测试；聚焦 194 passed / 140 subtests；完整 pytest `10 failed / 2117 passed / 637 subtests`（10 项恰为既有基线）。
+- 部署：维护窗口 `/tmp/aster-win-0429.jV5to5`（`engage --no-ocr-block → 连续 3 次空闲 → 部署 → verify → release`）；50/71/70 备份 `.bak-20261219-0.40.28-before-cb46ca4` 后部署 app.py 并重启；三机 `/api/version=0.40.29`、app.py sha256 `b71dff2f...` 一致；生产验证匿名 `/api/status` 无 `leases`、带有效 API Key 可见 `leases`（当前 `[]`），两节点 `drain=false`。回滚：恢复各机 `.bak-20261219-0.40.28-before-cb46ca4` 的 app.py 并重启（会重新暴露匿名租约明细，不建议）。
+
 2026-12-19  v0.40.28 顶部队列 chip 显示活动租约位置：
 - 改动范围：`app.py`（`APP_VERSION=0.40.28`，代码 HEAD `77561db`）、`index.html`、`tests/test_cluster_heartbeat.py`、`tests/test_forward_spool.py`、`tests/test_cluster_pool_ui.py`；不动 Agent/外部控制器。
 - 后端：新增 `_cluster_active_lease_snapshot()`，只读 `_cluster_leases` 内存账本中 `state=active` 的租约（不含 released/draining/unknown），返回服务器 `label/host`、域、GPU 列表、workers、group_id、epoch、expires_at；中心 `/api/status` 本地路由与转发中间件（含 `/api/status/detail`）均注入 `leases` 字段。
