@@ -1,5 +1,13 @@
 ImageHub
 
+2026-12-19  v0.40.24 配置切换：MinerU 中心 placement 切换窗口（BFF OCR skip、71 concurrency=2、nginx `/mineru/` 301 收口）
+- 外部契约：接收 MinerU 实施方 §17 切换申请与实施同步，追加 §18 Aster 回复与窗口落地/回滚记录；不修改外部 MinerU 控制器/08 程序与配置。
+- 50 中心：维护窗口 `/tmp/aster-win-17.IEz1Gv` 管理员 PATCH `srv-d314847b OCR.mineru` `concurrency=1→2`（`gpus=[0], workers_map={"0":2}, workers=2, cards=1`；备份 `/opt/Aster/settings.json.bak-20261219-mineru-switch-before`，备份含当时 `drain=true` 运行态）；`srv-70` 保持 `gpus=[0,1], workers_map={"0":2,"1":2}, concurrency=2`；两节点 `drain=false`。
+- 70/71 BFF：`zz-paddleocr-obs.conf` 备份 `.bak-20261219-mineru-switch-before` 后改为 `IMAGEHUB_NODE_OBSERVE_SKIP_DOMAINS=PADDLEOCR,OCR` 并重启 `imagehub`（MinerU 控制器已切 `CENTER_PLACEMENT=1`/`LISTEN_HOST=127.0.0.1`）；中心多次采样 OCR 心跳 70 GPU0/GPU1+71 GPU0 三条（`workers=2`、`placement_adopt=1`、`center_placement=1`）仅来自控制器，PADDLEOCR 70 四条+71 两条不变。
+- 50 nginx：`imagehub-test.conf` 与 `imagehub-http-8088.conf` 备份 `.bak-20261219-mineru-switch-before`，删除指向已停 7880 的 `proxy_pass`，改为相对 301（`/mineru`→`/ocr/mineru/`，`/mineru/*`→`/ocr/mineru/*` 保留 query）；`nginx -t`+reload；实测 8443/8088 301、匿名跟随 401、带 `mineru-ui-08` Key 跟随 200。旧 `mineru-router.service` 保持 inactive/disabled；外部 POST 调用方应直接改新地址并申请各自 user Key（不共用 08 Key）。
+- 对象/owner 验证：`mineru-ui-08`（role=user，sha256 前缀 `078c4f9d...`）真实任务在 `srv-70` GPU0 完成并空闲 15 秒自动 release；产生 task/zip/output 三对象 owner 均为 `key:078c4f9d...`，`GET /ocr/mineru/api/tasks` 用该 Key 200/匿名 401；对象定位与 local_id 改写正常。
+- 待 MinerU 侧处理：任务完成停容器后，控制器本地 `/api/task/<local_id>` 与 `/api/download_zip?object_id=<local_id>` 返回 502 `upstream_unreachable`（`forward to gpu 0 failed: ConnectError`），经中心同 502；需控制器在空闲卸载后仍可读或按需拉起引擎，修复后联合完成 6 并发分布与 08 全流程验收。本次无代码/版本变更（三机仍 0.40.24/Agent 0.7.4）。
+
 2026-12-19  v0.40.24 配置切换：MinerU OCR 中心 workers_map=2；PA BFF 观测跳过生效
 - 50 中心：管理员 PATCH 调整 `OCR.mineru`：`srv-70` `gpus=[0,1], workers_map={"0":2,"1":2}, workers=2, cards=1, concurrency=2`；`srv-d314847b` `gpus=[0], workers_map={"0":2}, workers=2, cards=1, concurrency=1`；`mem_budget_mb=0`；备份 `/opt/Aster/settings.json.bak-20261219-pa-switch-before`。维护窗口 `/tmp/aster-win-pa.37up8C` engage→连续三次空闲→PATCH→验证→连续三次空闲→release，两节点 drain=false。
 - 70/71 节点：确认运行 `IMAGEHUB_NODE_OBSERVE_SKIP_DOMAINS=PADDLEOCR`（drop-in 备份 `.bak-20261219-pa-switch`，`session.env` 旧空 URL 已移除）；中心 PADDLEOCR 心跳 70 四条+71 两条仅来自 PA 控制器。未启用 `OCR` skip（待 MinerU 控制器模型心跳切换时同窗口配置 `PADDLEOCR,OCR`，避免 OCR 心跳消失阻塞 deploy gate；当前 BFF OCR 心跳仍为 `models=[]`）。

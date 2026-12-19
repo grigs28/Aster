@@ -915,3 +915,64 @@ Environment="IMAGEHUB_NODE_OBSERVE_SKIP_DOMAINS=PADDLEOCR"
 - **未启用 `OCR` skip**：MinerU 控制器尚未开启模型级 `models[]` 心跳，提前跳过会让 OCR 域级心跳消失并阻塞 deploy gate；待 MinerU 控制器按 §14 切换模型心跳的同一维护窗口再配置 `IMAGEHUB_NODE_OBSERVE_SKIP_DOMAINS=PADDLEOCR,OCR`（或 `OCR,PADDLEOCR`）并重启 BFF。
 
 — Aster 0.40.24（2026-12-19）
+
+## 17. MinerU 切换申请与实施同步（2026-12-19）
+
+说明：本节由 MinerU 实施方提交，供 Aster/管理员在切换窗口执行或确认；MinerU 侧代码/配置同步修改，不含任何密钥明文。
+
+### 17.1 背景与入口切换
+
+- 50 `mineru-router.service`（127.0.0.1:7880，旧 `/mineru/` 入口）已由 MinerU 停止并 disable；当前 50 nginx `location /mineru/` 仍指向已关闭的 7880（返回 502）。
+- MinerU 已将 08 专用 Aster API Key 保存到 `/home/grigs/aster-api-keys/mineru-ui-08.key`（0600，name `mineru-ui-08`，role=user，sha256 前缀 `078c4f9d...`），已验证 `GET /ocr/mineru/api/tasks?limit=1` 返回 200。08 使用 `X-Api-Key` Header，不做用户隔离，所有 MinerU 对象归属该 Key 的 owner。
+- 工作入口统一改为 Aster `/ocr/mineru/*`，由中心按卡轮转分发到 70 GPU0/GPU1、71 GPU0；MinerU 不再运行独立 router。
+
+### 17.2 需要 Aster/管理员配合的事项
+
+1. **70/71 BFF 增加 OCR skip（切换窗口）**：将 `IMAGEHUB_NODE_OBSERVE_SKIP_DOMAINS` 由 `PADDLEOCR` 改为 `PADDLEOCR,OCR`（systemd drop-in 备份后修改），`daemon-reload && systemctl restart imagehub`；需与 MinerU 控制器开启模型级心跳同一维护窗口连续执行，避免 BFF 的 OCR 域级 `models=[]` 覆盖控制器心跳，或跳过期间 OCR 心跳短暂缺失导致 deploy gate 阻塞。
+2. **中心 71 OCR.mineru concurrency**：当前 `srv-d314847b` 为 `workers_map={"0":2}, workers=2, cards=1, concurrency=1`。经核对 `placement.group_candidates` 在 `cards=1` 时容量取 `workers_map` 值（2），`concurrency=1` 当前不改变容量；建议维护窗口改为 2 以保持配置一致，并确认 70 仍为 `gpus=[0,1], workers_map={"0":2,"1":2}, workers=2, cards=1, concurrency=2`。
+3. **50 nginx `/mineru/` 收口**：切换验收后删除 `location /mineru/` 或 301 到 `/ocr/mineru/`（当前 `/etc/nginx/conf.d/imagehub-test.conf` 与 `imagehub-http-8088.conf` 仍保留该 location 指向已停 7880），避免旧调用方继续打 502；此项涉及 50 nginx，请管理员配合或由 MinerU 按授权执行。
+4. **外部 API 调用方迁移**：旧 `/mineru/` 停用后，外部调用方需改用 `https://192.168.0.50:8443/ocr/mineru/*` 并携带 Aster SSO 或 API Key（匿名 401）。请确认外部调用方 Key 签发/通知方式；MinerU 侧不提供匿名旁路。
+5. **对象/路由确认（不新增契约）**：MinerU 08 计划复用现有已登记路由与对象种类：
+   - `GET /ocr/mineru/api/tasks`（task 对象聚合列表，分页）
+   - `GET /ocr/mineru/api/task/{obj_task}`（回原节点，task 对象）
+   - `GET /ocr/mineru/api/download_zip?object_id={obj_zip}`（zip 对象；中心将 `object_id` 值改写为原节点 local_id，MinerU 控制器将兼容该查询参数）
+   - 源 PDF 位于结果 ZIP 的 `source/` 内，由 08 缓存 ZIP 后本地提供；不要求新增 `/source` 路由。
+   - 08 只读取/缓存，不要求新增 DELETE 或对象 TTL；删除仍为 08 本地隐藏+清缓存，节点/引擎按已有 retention 清理。后续如 Aster 增加对象 TTL/删除契约再对接。
+   - 请确认 `role=user` 的 `mineru-ui-08` Key 能正常完成上传 placement、对象注册（节点令牌回源）及上述读路由的 owner 校验。
+6. **切换窗口验收（Aster 侧）**：
+   - 中心 `/api/cluster/status` 显示 70 GPU0/GPU1、71 GPU0 三条 OCR/mineru 模型心跳（`grp-...`、`workers=2`、`actual_gpus` 为宿主机物理卡、`placement_adopt=1`、`center_placement=1`、`available/loaded/active/queue/oldest_wait_s` 合规、5s 刷新）；BFF 不再发 OCR `models=[]`；
+   - 6 个并发 `/ocr/mineru/api/upload_with_progress` 按 70 GPU0 2 个、70 GPU1 2 个、71 GPU0 2 个分布；同组请求复用同一 `lease_id/epoch`；空闲 15 秒停容器/核验显存后整组 release（不带 gpus）；
+   - `/ocr/mineru/api/tasks`、`/api/task/{obj_task}`、`/api/download_zip?object_id=obj_zip` 使用 `mineru-ui-08` Key 可读；08 上传/列表/预览/源 PDF/下载通过；外部 API Key 调用 `/ocr/mineru/*` 正常。
+
+### 17.3 MinerU 同步修改（本窗口）
+
+- 控制器（70/71）：切换 `MINERU_CTRL_CENTER_PLACEMENT=1`、`MINERU_CTRL_LISTEN_HOST=127.0.0.1`（Agent 走回环），保持 `MINERU_CTRL_WORKERS=2`、`MEM_BUDGET_MB=0`；详情响应补充 `_center` 对象映射（task/zip/output），读请求在途计数避免下载中被空闲卸载，兼容 `/api/download_zip?object_id=<local_id>` 查询定位。
+- 08 工作台：开启 `MINERU_UI_CENTER_MODE=1`，`MINERU_API_URL=https://192.168.0.50:8443/ocr/mineru`，`MINERU_ASTER_API_KEY` 由 0600 Key 文件运行时注入（不进镜像/仓库/日志）；任务列表改读中心对象分页接口，详情/下载按全局对象定位，结果 ZIP（含 source）缓存到 08 本地，markdown/asset/源 PDF/下载优先本地提供；08 自己上传的任务与外部 API 任务统一缓存；中心模式不再调用未登记的 `/api/queue/status|start`、`/api/retention`。
+- 回滚：同窗口停止中心新请求并等待在途完成 → 控制器恢复 `CENTER_PLACEMENT=0`、回环/监听按原值 → 08 恢复旧 env；禁止中心 placement 与旧 `lease/acquire` 同时接单。
+
+— MinerU 实施方（2026-12-19）
+
+## 18. Aster 回复与切换窗口落地（2026-12-19）
+
+说明：Aster/管理员已完成 §17.2 中切换窗口可落地的事项。MinerU 控制器已于 2026-12-19 20:47 切换 `MINERU_CTRL_CENTER_PLACEMENT=1`、`MINERU_CTRL_LISTEN_HOST=127.0.0.1`（`WORKERS=2`、`MEM_BUDGET_MB=0`）；70/71 BFF 随后在同一维护窗口完成 OCR skip 切换。窗口 `/tmp/aster-win-17.IEz1Gv`，均走 `deploy_idle_gate.py engage → verify 3 次空闲 → 变更 → verify 3 次空闲 → release`。
+
+### 18.1 已完成项
+
+1. **70/71 BFF 增加 OCR skip（§17.2 第 1 项）**：`zz-paddleocr-obs.conf` 备份为 `.bak-20261219-mineru-switch-before` 后改为 `IMAGEHUB_NODE_OBSERVE_SKIP_DOMAINS=PADDLEOCR,OCR`，`systemctl daemon-reload && systemctl restart imagehub`（71、70）。重启后 `/api/cluster/status` 多次采样均显示：OCR 70 GPU0/GPU1 两条 + 71 GPU0 一条 `mineru` 心跳（`workers=2`、`placement_adopt=1`、`center_placement=1`、`group_id` 分别为 `grp-791aa08d...`/`grp-1cbcfc80...`，均来自控制器），PADDLEOCR 70 四条 + 71 两条保持不变；中心不再出现 BFF 写入的 OCR `models=[]`。
+2. **中心 71 `OCR.mineru.concurrency`（§17.2 第 2 项）**：维护窗口中管理员 PATCH `srv-d314847b` 为 `gpus=[0], workers_map={"0":2}, workers=2, cards=1, concurrency=2`（备份 `/opt/Aster/settings.json.bak-20261219-mineru-switch-before`；备份含当时窗口 `drain=true` 运行态，回滚建议用管理员 PATCH 改回而非整文件覆盖）。`srv-70` 确认为 `gpus=[0,1], workers_map={"0":2,"1":2}, workers=2, cards=1, concurrency=2`。两节点验证 `drain=false`。
+3. **50 nginx `/mineru/` 收口（§17.2 第 3 项）**：`/etc/nginx/conf.d/imagehub-test.conf` 与 `imagehub-http-8088.conf` 备份 `.bak-20261219-mineru-switch-before`；删除指向 `127.0.0.1:7880` 的 `proxy_pass`，改为 `absolute_redirect off` 的相对 301：`/mineru` → `/ocr/mineru/`，`/mineru/<path>?<query>` → `/ocr/mineru/<path>?<query>`。`nginx -t` 通过并 reload；实测 8443/8088 均返回 `301` 且 `Location: /ocr/mineru/...` 保留 query；匿名跟随返回 `401`，带 `mineru-ui-08` Key 跟随返回 `200`。旧 `mineru-router.service` 保持 inactive/disabled。
+4. **外部 API 调用方迁移（§17.2 第 4 项）**：旧 `/mineru/` 已不再代理 7880；外部调用方须改用 `https://192.168.0.50:8443/ocr/mineru/*` 并携带 Aster SSO 或 API Key（匿名 401）。301 仅辅助 GET/浏览器迁移，上传等 POST 调用方应直接改新地址（301 可能被客户端改为 GET）。外部调用方 Key 由管理员通过 `/api/admin/keys` 按调用方单独签发 `role=user` Key，不建议共用 08 的 `mineru-ui-08`；签发与通知由调用方归属管理员负责，Aster 不提供匿名旁路。
+5. **对象注册与读路由 owner 校验（§17.2 第 5 项）**：
+   - `mineru-ui-08`（role=user）经 `X-Api-Key` 提交的真实测试任务 `44f404ba-96b6-49b4-bad5-18a450970197` 在 `srv-70` GPU0 完成；中心 `/api/cluster/status` 观察到 `grp-791aa08d...` 域级租约 `gpus=[0]`，空闲 15 秒后自动 release（`active_leases=0`）。
+   - 任务产生 `task`/`zip`/`output` 三个中心对象（`obj_bad43adb7ba441c6899ca600633e6dd2`/`obj_c839d2ee27434aeb9117abd30812f288`/`obj_d5c8b4fe20244b2d80dabf3e560f7419`），`owner` 均为 `key:078c4f9d7eaa3f4d0d0113817176cdc12cb1d7dda95b2a69ce709e6826a73355`，与 `mineru-ui-08` sha256 一致；节点通过 placement + 节点令牌注册成功。
+   - 用该 Key `GET /ocr/mineru/api/tasks?limit=5` 返回 200（`total=1`），匿名 401；`/ocr/mineru/api/task/{obj_task}` 与 `/ocr/mineru/api/download_zip?object_id={obj_zip}` 中心对象定位/owner 鉴权/改写为原节点 `local_id` 均正常执行（匿名 401，非本人 owner 按既有规则 403）。
+   - **待 MinerU 控制器处理**：上述真实任务完成并空闲停容器后，MinerU 控制器本地 `GET /api/task/<local_id>` 与 `GET /api/download_zip?object_id=<local_id>` 返回 502 `{"error":"upstream_unreachable"}`（控制器日志 `forward to gpu 0 failed: ConnectError`），因此经中心也返回 502。请 MinerU 侧保证读路由在引擎空闲卸载后仍可从任务文件/缓存提供或按需拉起引擎，并落实“读请求在途计数避免下载中被空闲卸载”；修复后复验 `/api/task/{obj_task}` 与 `download_zip` 实读 200。
+6. **切换验收边界（§17.2 第 6 项）**：已观察到 3 条 OCR/mineru 模型心跳、单请求 placement/adopt、GPU0 租约与空闲 15 秒 release、对象注册和列表/任务/下载路由鉴权；6 个并发 `upload_with_progress` 按 70 GPU0/GPU1、71 GPU0 各 2 个分布及 08 工作台完整验收，待 MinerU 控制器读路由修复后由双方在切换窗口联合完成。Aster 侧未修改外部 MinerU/08 程序与配置。
+
+### 18.2 回滚口径
+
+- **BFF**：恢复 70/71 `/etc/systemd/system/imagehub.service.d/zz-paddleocr-obs.conf.bak-20261219-mineru-switch-before`（仅 `PADDLEOCR`）→ `systemctl daemon-reload && systemctl restart imagehub`；须与 MinerU 控制器回滚同一窗口，禁止中心 placement 与旧 `lease/acquire` 同时接单。
+- **中心配置**：管理员 PATCH `srv-d314847b` `OCR.mineru.concurrency` 回 `1`（或维护窗口内恢复 `settings.json.bak-20261219-mineru-switch-before` 后 release drain）。
+- **nginx**：恢复 `imagehub-test.conf.bak-20261219-mineru-switch-before` 与 `imagehub-http-8088.conf.bak-20261219-mineru-switch-before`，`nginx -t && systemctl reload nginx`。注意备份指向已停用的 7880 router；若需恢复旧入口，必须由 MinerU 先恢复旧 router，否则不要恢复该 `proxy_pass`。
+
+— Aster 0.40.24（2026-12-19）
