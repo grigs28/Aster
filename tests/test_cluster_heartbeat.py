@@ -2826,5 +2826,171 @@ class ClusterTtsQueueAggregateTests(unittest.TestCase):
         self.assertEqual(res.get("tts_queue"), local)
 
 
+class ClusterControlQueueAggregateTests(unittest.TestCase):
+    """OCR/PADDLEOCR 队列摘要：仅用新鲜域心跳按域级计数聚合，避免模型行重复计数。"""
+
+    def setUp(self):
+        self._old_status = copy.deepcopy(imagehub._cluster_status)
+        imagehub._cluster_status.clear()
+
+    def tearDown(self):
+        imagehub._cluster_status.clear()
+        imagehub._cluster_status.update(self._old_status)
+
+    @staticmethod
+    def _mh(model="mineru", group_id=None, active=0, queue=0, workers=2):
+        return {
+            "model": model,
+            "group_id": group_id or ("grp-" + "a" * 40),
+            "active": active, "queue": queue, "oldest_wait_s": 0.0,
+            "workers": workers, "available": True, "loaded": False,
+            "actual_gpus": [], "placement_adopt": 1, "center_placement": 1,
+        }
+
+    def _put(self, sid, dom, *, updated, active_jobs=0, queue_depth=0,
+             oldest_wait_s=0.0, models=None):
+        imagehub._cluster_status[(sid, dom)] = {
+            "server_id": sid, "domain": dom, "lease_id": "", "epoch": 0,
+            "active_jobs": active_jobs, "queue_depth": queue_depth,
+            "oldest_wait_s": oldest_wait_s,
+            "loaded": "[]", "gpu_usage": "{}",
+            "models": models if models is not None else [self._mh()],
+            "updated": updated,
+        }
+
+    def test_aggregates_domain_totals_without_model_row_double_count(self):
+        now = 1000.0
+        g1 = "grp-" + "1" * 40
+        g2 = "grp-" + "2" * 40
+        self._put(
+            "srv-70", "OCR", updated=now, active_jobs=2, queue_depth=3,
+            oldest_wait_s=1.5,
+            models=[self._mh("mineru", g1, active=2, queue=3, workers=2),
+                    self._mh("mineru", g2, active=2, queue=3, workers=2)])
+        self._put(
+            "srv-d314847b", "OCR", updated=now, active_jobs=1,
+            queue_depth=4, oldest_wait_s=2.0,
+            models=[self._mh("mineru", g1, active=1, queue=4, workers=2)])
+        self._put(
+            "srv-70", "PADDLEOCR", updated=now, active_jobs=5,
+            queue_depth=6, oldest_wait_s=0.5,
+            models=[self._mh("vl", g1, workers=1),
+                    self._mh("v6", g1, workers=1),
+                    self._mh("vl", g2, workers=1),
+                    self._mh("v6", g2, workers=1)])
+        self._put(
+            "srv-d314847b", "PADDLEOCR", updated=now, active_jobs=0,
+            queue_depth=2, oldest_wait_s=None,
+            models=[self._mh("vl", g1, workers=1),
+                    self._mh("v6", g1, workers=1)])
+        out = imagehub._cluster_ocr_paddle_queue_snapshot(now=now)
+        self.assertEqual(out["ocr_queue"], {
+            "active": 3, "waiting": 7, "oldest_wait_s": 2.0,
+            "servers": {
+                "srv-70": {"active": 2, "waiting": 3,
+                           "oldest_wait_s": 1.5},
+                "srv-d314847b": {"active": 1, "waiting": 4,
+                                 "oldest_wait_s": 2.0},
+            },
+        })
+        self.assertEqual(out["paddleocr_queue"], {
+            "active": 5, "waiting": 8, "oldest_wait_s": None,
+            "servers": {
+                "srv-70": {"active": 5, "waiting": 6,
+                           "oldest_wait_s": 0.5},
+                "srv-d314847b": {"active": 0, "waiting": 2,
+                                 "oldest_wait_s": None},
+            },
+        })
+
+    def test_oldest_wait_ignores_idle_rows_and_reports_zero_when_no_waiting(self):
+        now = 1000.0
+        # 空闲节点的残留较大 oldest 不应污染排队节点最大值
+        self._put("srv-idle", "OCR", updated=now, active_jobs=0,
+                  queue_depth=0, oldest_wait_s=999.0)
+        self._put("srv-busy", "OCR", updated=now, active_jobs=1,
+                  queue_depth=2, oldest_wait_s=1.5)
+        # 全部无等待 -> 0.0；单节点混入非法/合法模型时合法模型即可
+        models = [{"model": "mineru"}, self._mh("mineru")]
+        self._put("srv-zero", "PADDLEOCR", updated=now, active_jobs=0,
+                  queue_depth=0, oldest_wait_s=None, models=models)
+        out = imagehub._cluster_ocr_paddle_queue_snapshot(now=now)
+        self.assertEqual(out["ocr_queue"]["oldest_wait_s"], 1.5)
+        self.assertEqual(out["paddleocr_queue"], {
+            "active": 0, "waiting": 0, "oldest_wait_s": 0.0,
+            "servers": {"srv-zero": {"active": 0, "waiting": 0,
+                                     "oldest_wait_s": None}},
+        })
+
+    def test_fresh_ttl_boundary_accepts_minus_15_plus_5_and_skips_outside(self):
+        now = 1000.0
+        self._put("srv-stale", "OCR", updated=now - 15.01,
+                  active_jobs=9, queue_depth=9)
+        self._put("srv-future", "OCR", updated=now + 5.01,
+                  active_jobs=9, queue_depth=9)
+        self._put("srv-edge-old", "PADDLEOCR", updated=now - 15.0,
+                  active_jobs=1, queue_depth=1, oldest_wait_s=0.0)
+        self._put("srv-edge-new", "PADDLEOCR", updated=now + 5.0,
+                  active_jobs=2, queue_depth=0, oldest_wait_s=0.0)
+        out = imagehub._cluster_ocr_paddle_queue_snapshot(now=now)
+        self.assertIsNone(out["ocr_queue"])
+        self.assertEqual(out["paddleocr_queue"], {
+            "active": 3, "waiting": 1, "oldest_wait_s": 0.0,
+            "servers": {
+                "srv-edge-old": {"active": 1, "waiting": 1,
+                                 "oldest_wait_s": 0.0},
+                "srv-edge-new": {"active": 2, "waiting": 0,
+                                 "oldest_wait_s": 0.0},
+            },
+        })
+
+    def test_skips_empty_models_bad_models_and_invalid_counts(self):
+        now = 1000.0
+        # 旧 BFF 空 models 心跳：不可伪造 0/活跃队列
+        self._put("srv-empty", "OCR", updated=now, active_jobs=7,
+                  queue_depth=8, models=[])
+        self._put("srv-bad-model", "OCR", updated=now, active_jobs=6,
+                  queue_depth=6, models=[{"model": "mineru"}])
+        self._put("srv-bool", "OCR", updated=now, active_jobs=True,
+                  queue_depth=1)
+        self._put("srv-neg", "PADDLEOCR", updated=now, active_jobs=1,
+                  queue_depth=-1)
+        self._put("srv-nan", "PADDLEOCR", updated=now, active_jobs=1,
+                  queue_depth=1, oldest_wait_s=float("nan"))
+        self._put("srv-huge", "PADDLEOCR", updated=now, active_jobs=1,
+                  queue_depth=1, oldest_wait_s=10 ** 400)
+        out = imagehub._cluster_ocr_paddle_queue_snapshot(now=now)
+        self.assertIsNone(out["ocr_queue"])
+        self.assertIsNone(out["paddleocr_queue"])
+
+    def test_api_status_center_includes_ocr_and_paddle_queue_summaries(self):
+        oq = {"ocr_queue": {
+            "active": 3, "waiting": 7, "oldest_wait_s": 2.0,
+            "servers": {"srv-70": {"active": 2, "waiting": 3,
+                                   "oldest_wait_s": 1.5}}},
+              "paddleocr_queue": {
+            "active": 5, "waiting": 8, "oldest_wait_s": 0.5,
+            "servers": {"srv-70": {"active": 5, "waiting": 6,
+                                   "oldest_wait_s": 0.5}}}}
+        with mock.patch.object(imagehub, "APP_ROLE", "center"), \
+                mock.patch.object(
+                    imagehub, "_cluster_tts_queue_snapshot",
+                    return_value=None), \
+                mock.patch.object(
+                    imagehub, "_cluster_ocr_paddle_queue_snapshot",
+                    return_value=oq) as snap, \
+                mock.patch.object(
+                    imagehub, "_gateway_queue_snapshot",
+                    side_effect=AssertionError("center must aggregate")), \
+                mock.patch.object(
+                    imagehub, "_image_gpu_report", return_value=[]), \
+                mock.patch.object(
+                    imagehub, "_domain_state", return_value={}):
+            res = asyncio.run(imagehub.api_status())
+        snap.assert_called_once_with()
+        self.assertEqual(res.get("ocr_queue"), oq["ocr_queue"])
+        self.assertEqual(res.get("paddleocr_queue"), oq["paddleocr_queue"])
+
+
 if __name__ == "__main__":
     unittest.main()

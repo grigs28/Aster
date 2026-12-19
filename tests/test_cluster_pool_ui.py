@@ -119,7 +119,8 @@ def _extract_function(html, name):
 
 
 def _sandbox_script(sources, snapshot, body, servers=None, now=1000,
-                    cluster_js=None, servers_js=None, extra_sandbox_js=""):
+                    cluster_js=None, servers_js=None, extra_sandbox_js="",
+                    status_snapshot=None):
     """生成 Node 脚本：加载真实前端函数到 vm，执行 body 后输出 calls。"""
     calls = {
         "fetch": [],
@@ -127,6 +128,7 @@ def _sandbox_script(sources, snapshot, body, servers=None, now=1000,
         "actions": [],
         "html": {},
         "text": {},
+        "title": {},
         "result": None,
     }
     if cluster_js is None:
@@ -137,12 +139,15 @@ def _sandbox_script(sources, snapshot, body, servers=None, now=1000,
         servers_js = (
             "return {ok: true, status: 200, "
             "json: async () => ({servers: serversPayload})};")
+    status_js = (
+        "return {ok: true, status: 200, json: async () => statusPayload};")
     return """'use strict';
 const vm = require('vm');
 const calls = %(calls)s;
 const snapshot = %(snapshot)s;
 const serversPayload = %(servers)s;
 const now = %(now)s;
+const statusPayload = %(status)s;
 const routeProxy = new Proxy({}, {
   set(target, prop, value) { calls.route.push('location.' + String(prop)); target[prop] = value; return true; },
   defineProperty(target, prop, desc) { calls.route.push('location.' + String(prop)); return true; },
@@ -204,7 +209,7 @@ const sandbox = {
       return {ok: true, status: 200, json: async () => []};
     }
     if (u === '/api/status') {
-      return {ok: true, status: 200, json: async () => ({})};
+      %(status_js)s
     }
     if (u === '/api/asr/models') {
       return {ok: true, status: 200, json: async () => ({models: {}})};
@@ -218,6 +223,8 @@ const sandbox = {
       get innerHTML() { return calls.html[id] || ''; },
       set textContent(v) { calls.text[id] = String(v); },
       get textContent() { return calls.text[id] || ''; },
+      set title(v) { calls.title[id] = String(v); },
+      get title() { return calls.title[id] || ''; },
       style: {},
     }),
     querySelectorAll: () => [],
@@ -238,6 +245,8 @@ vm.createContext(sandbox);
         "snapshot": json.dumps(snapshot, ensure_ascii=False),
         "servers": json.dumps(servers or [], ensure_ascii=False),
         "now": json.dumps(now),
+        "status": json.dumps(status_snapshot or {}, ensure_ascii=False),
+        "status_js": status_js,
         "cluster_js": cluster_js,
         "servers_js": servers_js,
         "extra_sandbox_js": extra_sandbox_js,
@@ -1193,6 +1202,116 @@ class ClusterPoolUITests(unittest.TestCase):
         self.assertIn("const tHotModels = new Set", html)
         self.assertIn("tHotModels.has(tModel)", html)
         self.assertIn("TTS 等待图像 ${tAct}", html)
+
+
+    def test_ocr_paddle_queue_chip_renders_running_waiting_and_tooltip(self):
+        self._require_node()
+        src = _extract_function(self.html, "refreshStatus")
+        self.assertIsNotNone(src, "index.html 缺少 refreshStatus")
+        status = {
+            "queue": {"current": None, "waiting": 0, "targets": {}},
+            "tts_queue": {"hot": "indextts2", "targets": {
+                "indextts2@group:g@srv-70": {
+                    "active": 2, "waiting": 3, "concurrency": 2,
+                    "oldest_wait_s": 1.0}}},
+            "ocr_queue": {
+                "active": 3, "waiting": 7, "oldest_wait_s": 2.0,
+                "servers": {
+                    "srv-70": {"active": 2, "waiting": 3,
+                               "oldest_wait_s": 1.5},
+                    "srv-d314847b": {"active": 1, "waiting": 4,
+                                     "oldest_wait_s": 2.0}}},
+            "paddleocr_queue": {
+                "active": 5, "waiting": 8, "oldest_wait_s": 0.5,
+                "servers": {
+                    "srv-70": {"active": 5, "waiting": 6,
+                               "oldest_wait_s": 0.5},
+                    "srv-d314847b": {"active": 0, "waiting": 2,
+                                     "oldest_wait_s": None}}},
+        }
+        out = self._run_js(_sandbox_script(
+            [src], {"slots": [], "shapes": [], "domains": []},
+            "  await sandbox.refreshStatus();\n"
+            "  calls.result = calls.text['queueChip'];",
+            status_snapshot=status,
+            extra_sandbox_js="loadedModel: null,"))
+        text = out["result"]
+        self.assertIn("TTS 运行 2 · 等待 3", text)
+        self.assertIn("MinerU 运行 3 · 等待 7", text)
+        self.assertIn("PA 运行 5 · 等待 8", text)
+        tip = out["title"].get("queueChip", "")
+        self.assertIn("TTS indextts2@group:g@srv-70", tip)
+        self.assertIn("MinerU srv-70：运行 2 · 等待 3", tip)
+        self.assertIn("PA srv-70：运行 5 · 等待 6", tip)
+        # 0 队列不增加噪音，仍显示空闲
+        out0 = self._run_js(_sandbox_script(
+            [src], {"slots": [], "shapes": [], "domains": []},
+            "  await sandbox.refreshStatus();\n"
+            "  calls.result = calls.text['queueChip'];",
+            status_snapshot={
+                "queue": {"current": None, "waiting": 0, "targets": {}},
+                "tts_queue": {"hot": None, "targets": {}},
+                "ocr_queue": {"active": 0, "waiting": 0,
+                              "oldest_wait_s": None, "servers": {}},
+                "paddleocr_queue": None},
+            extra_sandbox_js="loadedModel: null,"))
+        self.assertEqual(out0["result"], "队列：空闲")
+
+    def test_ocr_paddle_queue_chip_appends_to_running_and_prep_states(self):
+        self._require_node()
+        src = _extract_function(self.html, "refreshStatus")
+        self.assertIsNotNone(src)
+        base = {
+            "queue": {
+                "current": "direct:qwen", "waiting": 3,
+                "targets": {"direct:qwen": {"active": 1, "waiting": 3}}},
+            "loaded": "qwen", "img_running": True,
+            "tts_queue": {"hot": None, "targets": {}},
+            "ocr_queue": {
+                "active": 1, "waiting": 2, "oldest_wait_s": 5.0,
+                "servers": {
+                    "srv-70": {"active": 1, "waiting": 2,
+                               "oldest_wait_s": 5.0},
+                    "srv-idle": {"active": 0, "waiting": 0,
+                                 "oldest_wait_s": 0.0}}},
+            "paddleocr_queue": {
+                "active": 0, "waiting": 1, "oldest_wait_s": 0.0,
+                "servers": {
+                    "srv-71": {"active": 0, "waiting": 1,
+                               "oldest_wait_s": 0.0},
+                    "srv-idle": {"active": 0, "waiting": 0,
+                                 "oldest_wait_s": 0.0}}},
+        }
+        out = self._run_js(_sandbox_script(
+            [src], {"slots": [], "shapes": [], "domains": []},
+            "  await sandbox.refreshStatus();\n"
+            "  calls.result = calls.text['queueChip'];",
+            status_snapshot=base,
+            extra_sandbox_js="loadedModel: null,"))
+        self.assertEqual(
+            out["result"],
+            "队列：direct:qwen 运行中 1/3 · MinerU 运行 1 · 等待 2"
+            " · PA 运行 0 · 等待 1")
+        tip = out["title"].get("queueChip", "")
+        self.assertIn("MinerU srv-70：运行 1 · 等待 2", tip)
+        self.assertIn("PA srv-71：运行 0 · 等待 1", tip)
+        self.assertNotIn("srv-idle", tip)
+        # prep 分支：目标未就绪时也应保留 OCR/PA 队列摘要
+        prep = dict(base)
+        prep["loaded"] = "h3"
+        prep["queue"] = {
+            "current": "direct:qwen", "waiting": 1,
+            "targets": {"direct:qwen": {"active": 1, "waiting": 1}}}
+        out_prep = self._run_js(_sandbox_script(
+            [src], {"slots": [], "shapes": [], "domains": []},
+            "  await sandbox.refreshStatus();\n"
+            "  calls.result = calls.text['queueChip'];",
+            status_snapshot=prep,
+            extra_sandbox_js="loadedModel: null,"))
+        self.assertEqual(
+            out_prep["result"],
+            "队列：direct:qwen 准备中 1 · MinerU 运行 1 · 等待 2"
+            " · PA 运行 0 · 等待 1")
 
 
     def test_render_model_table_me_map_scope_across_img_vid_tts(self):

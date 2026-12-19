@@ -1543,12 +1543,22 @@ async function refreshStatus(){
         else ttsText = ` · TTS 排队 等待 ${tWait}`;
       }
     }
+    // OCR / PADDLEOCR 队列摘要：中心 /api/status 聚合心跳，仅在运行/等待非 0 时显示
+    let ocrText = "", paText = "";
+    const oq = st.ocr_queue || null;
+    if(oq && ((oq.active || 0) > 0 || (oq.waiting || 0) > 0)){
+      ocrText = ` · MinerU 运行 ${oq.active || 0} · 等待 ${oq.waiting || 0}`;
+    }
+    const pq = st.paddleocr_queue || null;
+    if(pq && ((pq.active || 0) > 0 || (pq.waiting || 0) > 0)){
+      paText = ` · PA 运行 ${pq.active || 0} · 等待 ${pq.waiting || 0}`;
+    }
     const curSvc = (cur && cur.startsWith("direct:")) ? cur.split(":")[1] : "";
     const resv = Object.values(tg).reduce((s, v) => s + Number(v.reserved || 0), 0);
     const stg = Object.values(tg).reduce((s, v) => s + Number(v.starting || 0), 0);
     const prep = !!((curSvc && st.loaded !== curSvc && st.img_running) || resv > 0 || stg > 0);
     if(!waiting && !cur){
-      const extra = (ttsText + vidText).replace(/^ · /, "");
+      const extra = (ttsText + vidText + ocrText + paText).replace(/^ · /, "");
       qc.textContent = extra ? "队列：" + extra : "队列：空闲";
     }else if(cur){
       if(prep){
@@ -1557,12 +1567,14 @@ async function refreshStatus(){
         if(ttsText) parts.push(ttsText.replace(/^ · /, ""));
         parts.push(`${cur} 准备中 ${resv || stg || running}`);
         if(vidText) parts.push(vidText.replace(/^ · /, ""));
+        if(ocrText) parts.push(ocrText.replace(/^ · /, ""));
+        if(paText) parts.push(paText.replace(/^ · /, ""));
         qc.textContent = "队列：" + parts.join(" · ");
       }else{
-        qc.textContent = `队列：${cur} 运行中 ${running}/${waiting}${ttsText}${vidText}`;
+        qc.textContent = `队列：${cur} 运行中 ${running}/${waiting}${ttsText}${vidText}${ocrText}${paText}`;
       }
     }else{
-      qc.textContent = `队列：空闲 · 等待 ${waiting}${ttsText}${vidText}`;
+      qc.textContent = `队列：空闲 · 等待 ${waiting}${ttsText}${vidText}${ocrText}${paText}`;
     }
     const tp = Object.entries(tg)
       .filter(([,v]) => (v.active||0) > 0 || (v.waiting||0) > 0)
@@ -1580,6 +1592,16 @@ async function refreshStatus(){
         tp.push(`TTS ${k}${label}：运行 ${a} · 等待 ${w}`);
       });
     }
+    const oqSrv = (oq && oq.servers) || {};
+    Object.entries(oqSrv).forEach(([sid, v]) => {
+      const a = (v && v.active) || 0, w = (v && v.waiting) || 0;
+      if(a || w) tp.push(`MinerU ${sid}：运行 ${a} · 等待 ${w}`);
+    });
+    const pqSrv = (pq && pq.servers) || {};
+    Object.entries(pqSrv).forEach(([sid, v]) => {
+      const a = (v && v.active) || 0, w = (v && v.waiting) || 0;
+      if(a || w) tp.push(`PA ${sid}：运行 ${a} · 等待 ${w}`);
+    });
     qc.title = tp.length ? tp.join("\n") : "当前排队情况";
   }
   const qi = document.getElementById("queueInfo");

@@ -81,7 +81,7 @@ except ImportError:
     # 中心 50 不部署节点 TTS 包；节点缺失该能力时停止路径必须失败关闭。
     safe_kill = None
 
-APP_VERSION = "0.40.24"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.40.25"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-19"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -45251,6 +45251,92 @@ def _cluster_tts_queue_snapshot(timeout=2.0):
     }
 
 
+def _cluster_ocr_paddle_queue_snapshot(now=None):
+    """中心聚合 OCR/PADDLEOCR 队列摘要（只读内存心跳，不访问节点）。
+
+    仅统计新鲜域心跳（与模型候选同一 15s TTL/5s 未来容差），且域心跳
+    至少包含一条可解析的模型级心跳，避免旧 BFF 空 models=[] 心跳伪造 0。
+    按域级 active_jobs/queue_depth 汇总，不把同卡多模型（PA vl/v6）或
+    同模型多组重复相加；某域无有效新鲜心跳时返回 None。
+    """
+    if now is None:
+        now = time.time()
+    rows = []
+    with _cluster_cv:
+        for (sid, dom), st in list(_cluster_status.items()):
+            if not isinstance(st, dict):
+                continue
+            d = str(st.get("domain") or dom or "").upper()
+            if d not in ("OCR", "PADDLEOCR"):
+                continue
+            raw_models = st.get("models")
+            rows.append({
+                "server_id": str(st.get("server_id") or sid or ""),
+                "domain": d,
+                "updated": st.get("updated"),
+                "active_jobs": st.get("active_jobs"),
+                "queue_depth": st.get("queue_depth"),
+                "oldest_wait_s": st.get("oldest_wait_s"),
+                "models": (copy.deepcopy(raw_models)
+                           if isinstance(raw_models, list) else []),
+            })
+    out = {"ocr_queue": None, "paddleocr_queue": None}
+    for dom, key in (("OCR", "ocr_queue"),
+                     ("PADDLEOCR", "paddleocr_queue")):
+        active_total = 0
+        waiting_total = 0
+        oldest_vals = []
+        oldest_unknown = False
+        servers = {}
+        for row in rows:
+            if row["domain"] != dom:
+                continue
+            sid = row["server_id"]
+            if not sid or sid in servers:
+                continue
+            if not placement.model_heartbeat_fresh(row["updated"], now):
+                continue
+            if not any(placement.parse_model_heartbeat(m) is not None
+                       for m in row["models"]):
+                continue
+            active = _tts_queue_int(row["active_jobs"])
+            waiting = _tts_queue_int(row["queue_depth"])
+            if active is None or waiting is None:
+                continue
+            oldest_raw = row["oldest_wait_s"]
+            if oldest_raw is None:
+                oldest = None
+            else:
+                oldest = _tts_queue_number(oldest_raw)
+                if oldest is None:
+                    continue
+            # 只有存在排队时该节点的 oldest 才参与聚合；等待数 0 的残留旧值
+            # 不污染最大值；有等待但 oldest 未知时整体返回 None（不伪造）。
+            if waiting > 0:
+                if oldest is None:
+                    oldest_unknown = True
+                else:
+                    oldest_vals.append(oldest)
+            active_total += active
+            waiting_total += waiting
+            servers[sid] = {"active": active, "waiting": waiting,
+                            "oldest_wait_s": oldest}
+        if servers:
+            if waiting_total <= 0:
+                oldest_agg = 0.0
+            elif oldest_unknown:
+                oldest_agg = None
+            else:
+                oldest_agg = max(oldest_vals) if oldest_vals else None
+            out[key] = {
+                "active": active_total,
+                "waiting": waiting_total,
+                "oldest_wait_s": oldest_agg,
+                "servers": servers,
+            }
+    return out
+
+
 def _merge_cluster_tts_status(payload, agg, detail=False):
     """把中心聚合的集群 TTS 队列覆盖进节点 /api/status 响应。
 
@@ -45368,6 +45454,8 @@ async def api_status():
     if APP_ROLE == "center":
         payload["tts_queue"] = await run_in_threadpool(
             _cluster_tts_queue_snapshot)
+        payload.update(await run_in_threadpool(
+            _cluster_ocr_paddle_queue_snapshot))
     else:
         payload["tts_queue"] = await run_in_threadpool(
             _gateway_queue_snapshot)
