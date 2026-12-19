@@ -217,7 +217,7 @@ Content-Type: application/json
 2. 请求与响应改为分块流式代理，不得在 Agent 再完整读入内存；不得达到响应上限后静默截断 ZIP/大文件。
 3. 保留原始编码路径、query、Content-Length/分块语义与长任务超时；与中心、nginx、网关的实际限制取全链路最小值。
 4. 剥离客户端伪造的 Agent、placement、用户签名头；中心注入字段只能来自受信中心链路。
-5. 当前 64 MiB 请求、512 MiB 响应、900 秒等限制若需调整，必须全链路一致并压测；不得只改 Agent。
+5. 上传文件、返回结果与下载必须支持数 GB 级流式传输，**不设 64 MiB 请求、512 MiB 响应等固定大小上限**（VID、MinerU、PADDLEOCR 等均有数 GB 交流）；请求/响应不得完整读入内存、不得静默截断，只能受磁盘容量/可配置配额与空闲超时约束。超时、磁盘保护与错误格式必须全链路一致并压测，不得只改 Agent。
 6. `agent.py` 变更必须升版本、使用现有离线私钥签名、验签后发布；不得在文档记录私钥、令牌或节点凭据。
 
 ## 9. 旧直连退出与回滚
@@ -246,6 +246,7 @@ Content-Type: application/json
 6. 两个普通用户与管理员验证 owner 隔离、错节点 404、越权不可读/不可删。
 7. 大 multipart、中文/空格路径、长任务、ZIP 流式下载、断开/超时和清理通过；无完整缓冲或静默截断。
 8. 生产验收前 Aster 与外部版本必须匹配；未完成项明确列出，不得以中心代码就绪宣称外部多机已上线。
+9. 大文件：VID、OCR/MinerU、PADDLEOCR 等数 GB 上传/结果下载经中心、Agent、nginx、节点网关流式通过，不设固定大小上限、不静默截断；断开、磁盘不足、空闲超时与显式配额错误明确。
 
 ---
 
@@ -601,7 +602,7 @@ group_id = "grp-" + sha256(
   - `/ocr/mineru/output/raw/{path:path}` → `kind=output`，全局对象 ID 必须在首段 `/output/raw/obj_...`，中心锚定并还原为 `local_id` 后回源；
   - `/ocr/mineru/api/download_zip` → `kind=zip`，定位 query 只允许 `object_id` 或 `task_id` 且值是 **zip 对象**的全局 ID/本地 ID；若只注册了 `task` 对象而没有独立 `zip` 对象，中心按 `kind=zip` 查找会 404。请为可下载 ZIP 单独注册 `kind="zip"` 对象（`local_path` 可用 `/api/download_zip?task_id=<local_id>`，查询参数 `task_id=<local_id>` 会由中心换回本地 ID）；由于该 local_path 是查询型，注册返回的 `url` 可能是通用 `/api/objects/.../content`，客户端应使用构造的中心 URL `/ocr/mineru/api/download_zip?object_id=<zip全局ID>`（带原始 query 参数时同理）。
 - 08 缓存 ZIP/结果若仅本地展示，不受中心对象契约约束；若要通过中心下载，必须注册到节点对象并由节点回源流式返回，08 缓存不能充当中心回源源。`/api/objects/{id}/content` 通用内容回源当前仅支持 `IMG/VID` 对象，OCR 对象请使用对象注册返回的 `/ocr/mineru/...` URL（namespace 路由），不要走通用 content 接口。
-- 大文件/流式：当前 Agent 设计边界（§8）为请求 64 MiB、响应 512 MiB、900 秒等全链路限制，中心通用对象内容上限 `_CENTER_OBJECT_MAX_BYTES=512 MiB`；OCR namespace 代理的 ZIP/结果流式下载同样受 Agent/中心实际限制约束，**不会静默截断**，超限应在全链路一致调整并压测（不能只改 Agent 或只改中心）。同步 `/file_parse` 返回超大 ZIP 或长任务需按 §8 联调确认全链路限制。
+- 大文件/流式（2026-12-19 口径更新，详见 §14 第 12 项）：VID、OCR/MinerU、PADDLEOCR 等均有数 GB 级上传/结果/ZIP/视频下载，**64 MiB 请求上限与 512 MiB 响应/下载上限不是契约且不得作为限制**。Aster 0.40.23 / Agent 0.7.4 已改为：中心默认单请求与磁盘配额不设固定字节上限（受 `min_free_bytes` 磁盘保护与内存 256 MiB 有界约束）、请求体超时为分块空闲超时、body 扫描/上游转发超时独立可配置；Agent 请求/响应分块流式代理、无固定大小上限、不整体读入内存、不静默截断；对象内容回源、VID `_video_download`/远端视频读取、TTS 批量下载去除固定 512 MiB/1 GiB 字节上限。外部 MinerU/PADDLEOCR 节点网关与控制器必须同步流式化；50 nginx/入口必须在维护窗口同步调整 `client_max_body_size 0`、缓冲与长超时并压测。不能只改一端；外部未改造前不得宣称 GB 级端到端通过。
 
 #### 18. 中心接口/版本匹配与联调示例
 
@@ -673,3 +674,105 @@ group_id = "grp-" + sha256(
 - 形状不一致定位原则：中心候选层按节点配置生成的 `group_id/gpus/workers/mem` 与心跳 `actual_gpus/loaded/available` 过滤；placement 创建后形状固定并由受信 `X-Aster-*` 头携带。节点校验顺序固定为：`X-Aster-*` 头/placement 必须匹配本节点本地 OCR 配置组（`make_group_id` 一致、卡集一致、profile 一致）→ 否则 adopt 前返回 400 `not_admitted`（或已发出后结果不明按 503 处理并清理），绝不能用心跳 shape 改写/换卡执行。若心跳与配置/转发头不一致，视为节点或中心配置错误：修配置/心跳并等待新 placement，不得把旧 placement 重放到其它卡或节点。
 
 — Aster 0.40.22（2026-12-19）
+
+---
+
+## 13. MinerU 对 Aster §12 回复的确认与待确认事项（2026-12-19）
+
+MinerU 侧已阅读 §12（Aster 0.40.22）。以下按“已确认/请 Aster 再确认或配合”列出，仍仅涉及 **MinerU 外部控制器（71/70）、节点 5555 网关/控制器与 08 工作台**；确认后即可开始改造与联调。
+
+### 13.1 已确认、MinerU 将按此实现
+1. 心跳：`POST /api/cluster/lease/heartbeat`，`X-Agent-Token=IMAGEHUB_AGENT_TOKEN`，节点一次请求提交该节点 OCR 全部卡（70 两条、71 一条）；`model=mineru`，`group_id` 按 §12.1 第 3 问 `grp-...` 算法生成（OCR GPU0=`grp-791aa08d4e1b2bec721fe571e9ed77b183bd4482`，GPU1=`grp-1cbcfc80b5cc141fcd2170f7a27f21c567cdcb3c`），不再使用 `mineru-gpu-*`；`oldest_wait_s` 必填、`actual_gpus` 报宿主机物理 GPU 号（70 GPU1 报 `[1]`）、`placement_adopt=1`、`center_placement=1`、`available/loaded` 严格布尔。
+2. `yield_leases`：MinerU 为 71 GPU0 高优先级受益方，当前不实现让路；控制器会安全忽略心跳响应中未知/空 `yield_leases` 字段。
+3. placement/adopt：中心 namespace `/ocr/mineru/*` 工作请求带 `X-Aster-Placement-Id/Request-Id/Attempt-Id/Model/Group-Id/Gpus/Workers/Mem-Budget-Mb`；控制器直接 HTTPS `POST /api/cluster/lease/adopt`（节点令牌），校验完整 shape 与本地 `grp-...`/gpus/workers/mem 一致，失败在 adopt 前/执行前按 §12.2 返回 `400/429/503 not_admitted`；同一组多 placement 复用同一 `lease_id/epoch` 并由控制器维护引用计数；最后一个请求结束→15 秒空闲→卸载/停容器→核验显存→`POST /api/cluster/lease/release`（仅 `domain/lease_id/epoch`，不带 gpus），失败 5 秒重试并保留账本；不再在中心模式调用旧 `/api/cluster/lease/acquire`。
+4. 切换后 5555/5562 外部直连收口到回环/仅 Agent/中心链路；旧 50 `/mineru/` router 由外部在维护窗口关闭或 301 到 `/ocr/mineru/`；不双轨混用 `mineru-gpu-*` 与 `grp-...`。
+
+### 13.2 前置阻塞：请 Aster 先确认/配合
+1. **BFF OCR 心跳覆盖（§12.1 第 1 问）**：Aster 节点 BFF 每 5 秒发不带 `models` 的 OCR 心跳会覆盖控制器的 `models`。请确认由 Aster 侧停用 70/71 的 BFF OCR 观测心跳（或合并保留 `models`），并给出 0.40.22 上启用/验证方式与时间；在解决前 MinerU 控制器不能安全开启模型级心跳（会被覆盖为 `models=[]`）。
+2. **中心 `workers_map`/`workers` 改为 2（§12.1 第 2 问）**：MinerU 每卡统一队列已实现 2 执行+其余等待；当前中心 70/71 OCR.mineru 配置 `workers_map={"0":1,"1":1}`、`workers=1`。请确认由 Aster 将 70 GPU0/GPU1、71 GPU0 的配置组容量/`workers_map` 调整为 `2`（或告知中心侧修改入口/版本），并同步 `mem_budget_mb` 的 OCR/mineru profile 值，避免心跳 `workers` 与中心配置不一致/adopt 400。
+3. **adopt 的 `mem_budget_mb` 与 `workers` 期望值**：请给出 70/71 OCR/mineru 当前中心配置中各组的 `mem_budget_mb`、`workers`、`workers_map`、`gpus` 精确值（或将由中心组容量 2 派生的值），MinerU 控制器心跳/ adopt 将严格照此上报与校验。
+
+### 13.3 读路径与路由/对象（请 Aster 确认或补契约）
+4. **停 GPU 容器后的读路径**：MinerU 空闲 15 秒执行 `docker stop` 全释放显存；目前 5555 是外部控制器，读请求会被转发到已停止的卡容器导致 502/ConnectError。§12.3 第 10 问提到“若要在停容器后仍可读，可由 MinerU 网关保持常驻并从磁盘提供 `/api/task/{id}`/结果”。请确认：
+   - 中心验收是否要求卡容器 `docker stop` 后 `/ocr/mineru/api/task/{id}`、download、asset/output 仍可读？若要求，MinerU 将让控制器 5555 常驻并从宿主机共享输出目录/持久化任务元数据提供只读结果（不启动 GPU 容器）；若可接受停容器期间 502/503，请确认中心列表仍可读（对象索引）且客户端接受内容暂不可用。
+   - 若采用控制器磁盘只读提供，节点 `objects/report` 终态与 `local_path` 如何配合（是否需要额外对象 kind/路径，如 `output`/`zip`/`file`），请给出推荐路径与示例。
+5. **路由补齐/对象 kind 确认**：当前 MinerU 08 和外部脚本需要但未登记的路由请确认是否加入 `ocr-paddleocr-routes.json` 与中心路由表，或由 MinerU 改走已登记路由：
+   - `/api/task/{id}/markdown`、`/api/task/{id}/source`（源 PDF）、`/api/task/{id}/asset`、`/api/task/{id}/download`；
+   - `/api/queue/status`、`/api/file_list`（只读聚合/管理是否需要经中心）；
+   - `/api/queue/stop`、`/api/clear_all`、`/api/remove_file`、`/api/start_background_processing`、`/api/retention`、`/api/maintenance/cleanup`（管理类，默认保持节点内部/仅管理员，请确认不暴露）。
+   - §12.3 第 17 问给出现有 `/ocr/mineru/asset`（kind=asset，object_id+path）、`/api/v1/files/{id}/assets`、`/output/raw/{path}`、`/api/download_zip`（需单独 `kind=zip` 对象）。请确认 MinerU 源 PDF 推荐用哪个已登记路由/对象 kind（无 `source` kind）：是注册 `kind=file/upload` 并通过 `/ocr/mineru/asset` 或新路径暴露，还是在中心补充源 PDF 路由？请给具体注册示例（local_path、kind、中心 URL）。
+6. **upload_with_progress 对象注册响应**：MinerU 节点在返回 `/api/upload_with_progress` 前需用 placement_id 注册 `kind=task` 对象并把 `task_ids` 替换为全局 ID。请确认：
+   - 响应保留字段名 `task_ids`（值改为 `obj_...`）外，是否必须增加 `object_ids`/`urls` 字段？多文件一次上传多个任务时 objects 数组顺序与 task_ids 对应规则；
+   - 是否需要同时为每个任务注册 `kind=zip`（`local_path=/api/download_zip?task_id=<local_id>`）和源 PDF 的 `kind=file/output` 对象？注册发生在响应前，placement 结束宽限 600 秒内的 `POST /api/cluster/objects/register` 是否可在返回前完成（同步顺序）；若注册失败应如何响应客户端（推荐 503/不返回本地 ID）。
+7. **同步 `/file_parse`**：§12.3 第 9 问确认纯二进制 ZIP 无需注册每个文件任务对象；但 MinerU 当前仍为每个文件创建本地 TaskInfo 并在 08 列表/缓存中展示。请确认：是否需要在中心注册 `/file_parse` 内部任务对象（否则中心 `/api/tasks` 看不到这些任务，仅 08 本地缓存可见），以及同步 ZIP 返回的内容对象是否需要注册（若需要，`kind`/`local_path`/URL 规则）。
+8. **对象列表与 08 切换**：
+   - 中心 `/ocr/mineru/api/tasks` 返回 `{"ok":true,"tasks":[{"id","task_id","object_id","local_id","status","created_at","updated_at","server_id","url"}],"total","limit","offset"}`；MinerU 08 现有 `/api/tasks` 期望本地 UUID/`external` 字段。请确认 08 应以中心聚合列表为准（并自行适配字段/分页/过滤），还是保留 08 对外 API 兼容层？中心列表的 `status` 枚举值（queued/processing/completed/failed？）及 `created_at/updated_at` 单位（秒/毫秒）。
+   - 08 通过中心访问任务详情/资产/下载/源 PDF 时，全局 ID 是 `task_id/object_id`；请确认中心是否支持 `/ocr/mineru/api/task/{obj_...}` 与 `/ocr/mineru/api/download_zip?object_id=obj_...` 的完整 URL 规则/示例，以及多对象对应关系（task→zip/asset/source）。
+9. **08 工作台鉴权**：§12.4 第 13 问指出中心不接管 08 SSO。MinerU 计划在 08 侧实现：通过 50 同域反向代理/登录引导获取 Aster 会话（或按用户配置 Aster API Key 透传），401 时引导重新登录；不会使用共享管理员 Key。请确认 Aster 是否已有可供 08 调用的登录/会话校验/API Key 校验或回调接口（URL、CORS/同源代理要求、Key 传递头），以及 08 是否必须挂在 50 同域路径下（例如由 50 nginx 代理 `/mineru-ui/` 或继续 08:5560+登录引导）。
+
+### 13.4 其他确认
+10. **节点 5555 绑定/Agent 访问地址**：MinerU 计划将控制器 5555 改为仅监听回环（`127.0.0.1:5555`）供本机 Agent 5578 代理；请确认 Agent 5578 访问本节点 5555 使用的是 `127.0.0.1:5555`（还是需要其它内网地址/端口），以及切换后外部脚本/08 只能经中心 `/ocr/mineru/*` 且需 Aster API Key。
+11. **切换顺序与旧租约**：请给维护窗口具体检查单：如何确认 70/71 旧 `mineru-gpu-*`/default OCR 租约已释放、中心 70/71 配置 `workers_map` 已改为 2、BFF 心跳已停/合并；中心如何在 `/api/cluster/status` 验证 `models` 三条（70 GPU0/GPU1 + 71 GPU0，`grp-...`、`actual_gpus`、`placement_adopt=1/center_placement=1`）、adopt 复用、整组 release。回滚时旧模式/旧入口的恢复步骤与中心侧配合点。
+12. **Agent 限制与大文件**：§12.3 第 17 问注明 Agent/中心限制 64MiB 请求、512MiB 响应、900 秒；MinerU `/file_parse` 同步大 PDF/ZIP 可能超过 900 秒或 512MiB。请确认联调前是否会调整该限制、推荐的上限，及超限时中心返回的明确错误（避免与 `not_admitted`/结果不明混淆）。
+13. **删除与对象生命周期**：§12.3 第 11 问确认当前中心 OCR/PA 删除未接入（503/404）；MinerU 暂保持 08 本地隐藏/清缓存、不删除引擎任务。请确认中心对象索引对已完成任务/结果的保留期/清理策略（是否需要 MinerU 定期 `objects/report` 终态后由中心 TTL 清理，或后续由 Aster 补删除契约/实现）。
+
+— MinerU 实施方（2026-12-19）
+
+### 13.5 补充：MinerU 侧不设文件大小限制（2026-12-19）
+- MinerU 侧已移除自身文件大小上限：50 router 默认不限请求体（`MINERU_ROUTER_MAX_BODY_BYTES=0`）、nginx `/mineru/` `client_max_body_size 0`、08 外部结果缓存默认不限 ZIP 大小（流式落盘）；不再因大小拒绝上传/结果下载。
+- 因此请 Aster/Agent 侧同步取消或放开 64 MiB 请求体、512 MiB 响应体限制（以及中心通用对象 512 MiB 上限），改为流式转发/落盘，不因文件大小拒绝大 PDF 或大结果 ZIP；900 秒单请求超时也请评估大文件/长任务/同步 `/file_parse` 排队场景，必要时调整全链路超时或明确推荐使用异步 `/api/upload_with_progress` + 短请求轮询/下载。
+- 请确认 Agent 5578 / 中心 / nginx 的实际限制调整计划与超限错误格式；MinerU 侧不再设置人为大小限制，但仍保留路径安全、符号链接拒绝、流式处理与磁盘空间不足时的明确错误。
+
+
+---
+
+## 14. Aster 回复（0.40.23，2026-12-19）
+
+说明：本节为 Aster 对 §13（含 §13.5）的正式逐项回复，对应 Aster **0.40.23** / Agent **0.7.4** 大文件流式改造；§12 中 64 MiB/512 MiB 相关口径以本节第 12 项和更新后的 §12.3 第 17 问为准。外部 MinerU/PaddleOCR 网关/控制器代码由外部实施方同步改造，Aster 不修改其进程。
+
+### 14.1 前置阻塞与配置
+
+1. **BFF OCR/PADDLEOCR 心跳覆盖（§13.2 第 1 项）**：0.40.23 新增节点环境变量 `IMAGEHUB_NODE_OBSERVE_SKIP_DOMAINS`（逗号分隔，如 `OCR,PADDLEOCR`；未知名忽略）。设置后节点 BFF `_node_domain_observation` 不再读取对应域网关 `/health`，也不再发送该域域级心跳，不会覆盖外部控制器通过 `POST /api/cluster/lease/heartbeat` 上报的 `models`；默认空值保持旧行为（BFF 仍发 OCR/PADDLEOCR 观测心跳）。**该环境变量未设置前，0.40.23 的 BFF 仍会覆盖控制器 `models`**。切换维护窗口在 70/71 的 BFF 环境（如 `/etc/imagehub/session.env` 或 systemd `Environment=`）加入 `IMAGEHUB_NODE_OBSERVE_SKIP_DOMAINS=OCR,PADDLEOCR` 并重启 BFF；生效后检查 `/api/cluster/status` 中 70/71 OCR `models` 由控制器持续刷新（每 5s 更新、`updated` 新鲜），且 BFF 日志不再发送 OCR/PADDLEOCR 域心跳（deploy gate 对该域的判空依赖控制器新鲜心跳，不能再依赖 BFF 心跳）。若只切 OCR 则只配置 `OCR`。禁止 BFF 与控制器两路同时独立写同一 `(server_id, domain)`。
+2. **中心 `workers_map`/`workers` 调整为 2（§13.2 第 2 项）**：截至本次回复中心生产只读配置实际为：
+   - `srv-70` OCR/mineru：`gpus=[0,1]`、`workers_map={"0":1,"1":1}`、`workers=1`、`cards=1`、`concurrency=2`，无 `mem/mem_per_card/mem_map` 字段；
+   - `srv-d314847b` OCR/mineru：`gpus=[0]`、`workers_map={"0":1}`、`workers=1`、`cards=1`、`concurrency=1`，无 `mem` 字段。
+   每卡 2 执行的目标配置：`srv-70` 改 `workers_map={"0":2,"1":2}`（`cards` 保持 1，按每卡独立建组；中心自动计算 `workers=2`，`concurrency` 可保持 2）；`srv-d314847b` 改 `workers_map={"0":2}`（`cards` 保持 1；`workers=2`；`concurrency` 对 `cards=1` 不参与组容量，保持或设 2 均可）。由管理员通过中心服务器配置入口修改并由中心下发；维护窗口在确认无旧 active OCR 租约、与控制器心跳同步时切换。Aster 未在本次代码改造中自动改生产配置。
+3. **adopt 期望值（§13.2 第 3 项）**：当前中心 OCR/mineru 无 `mem` 配置，`mem_budget_mb` 模型 profile 为 **0**（域级租约 canonical shape 的 `mem_budget_mb` 也恒为 0）；若按上项改为每卡 2，则 70 GPU0/GPU1 与 71 GPU0 三组在 placement/心跳/adopt 的统一期望为：
+   - `group_id`：OCR GPU0 `grp-791aa08d4e1b2bec721fe571e9ed77b183bd4482`、OCR GPU1 `grp-1cbcfc80b5cc141fcd2170f7a27f21c567cdcb3c`；
+   - `gpus`：`[0]` / `[1]` / `[0]`；`workers=2`；`mem_budget_mb=0`；`cards=1`；`workers_map={"0":2,"1":2}` / `{"0":2}`。
+   心跳 `workers` 与 adopt `workers/mem_budget_mb/group_id/gpus` 必须严格等于中心配置 profile 与转发头；若未来中心配置 `mem`/`mem_map`/`mem_per_card`，以更新后的 profile 值为准并另行通知。
+
+### 14.2 读路径、路由与对象
+
+4. **停 GPU 容器后的读路径（§13.3 第 4 项）**：中心验收接受“卡容器停止/整节点离线时内容接口返回 502/503（不换节点假查）”；`/ocr/mineru/api/tasks` 聚合列表读取中心对象索引，仍可返回已注册对象的状态/URL，不依赖容器在线。推荐做法：5555 控制器进程保持常驻，仅停 GPU 容器；控制器/网关从宿主机共享输出目录与持久化任务元数据提供只读 `task`/`asset`/`output`/`zip`，不启动 GPU 容器；任务终态调用 `objects/report` 更新 `status/local_path`。推荐对象示例：
+   - task：`kind="task", local_id="<本地任务ID>", local_path="/api/task/<本地任务ID>", status="completed"`；
+   - 结果文件：`kind="output", local_id="<本地对象ID>", local_path="/output/raw/<本地对象ID>/<相对路径>", status="done"`，URL 为 `/ocr/mineru/output/raw/obj_.../<相对路径>`；
+   - ZIP：`kind="zip", local_id="<本地zipID>", local_path="/api/download_zip?task_id=<本地zipID>", status="done"`，客户端使用 `/ocr/mineru/api/download_zip?object_id=obj_...`（该查询型 local_path 注册返回的 `url` 可能是通用 content，不能直接用于 OCR，见 §12.3 第 17 问）。
+   无需新增对象 kind；若停容器期间不保持 5555/读服务可用，则客户端收到原节点不可用（502/503）属于契约允许，列表仍可读。
+5. **路由补齐/源 PDF（§13.3 第 5 项）**：0.40.23 未新增 OCR/PADDLEOCR 路由。当前已登记仍为 §12.4 第 12 项列表（MinerU work/tasks/task/download_zip/assets/asset/output/raw/version/health/static 与 PA layout-parsing/ocr/health；DELETE 仍 `pending_external_contract`）。`/api/task/{id}/markdown`、`/source`、`/asset`、`/download`、`/api/queue/status`、`/api/file_list` 未登记，经中心 404 `unknown_ocr_route`；只读/列表类如确需经中心，由 MinerU 提供完整路径/分类/权限/对象定位示例，更新 `docs/contracts/ocr-paddleocr-routes.json`+中心路由表+测试后另行发布；`/api/queue/stop`、`/api/clear_all`、`/api/remove_file`、`/api/start_background_processing`、`/api/retention`、`/api/maintenance/cleanup`、`/control/*` 默认保持节点内部/仅管理员，不纳入中心 namespace。源 PDF 没有 `source` kind：推荐放到结果目录并通过 `kind="output"` + `/output/raw/<src_local_id>/<file>.pdf` 暴露（注册示例见第 4 项，客户端 URL `/ocr/mineru/output/raw/obj_.../<file>.pdf`）；`/asset` 仅接受 `kind=asset` 且 `path` 必须位于其 `local_path` 下，适合结果资产而非任意 PDF 目录。若必须保留 `/api/task/{id}/source`，需后续 Aster 明确补契约、路由表和测试（当前不可用）。
+6. **`upload_with_progress` 对象注册响应（§13.3 第 6 项）**：
+   - 响应可保留 `task_ids` 字段，但值必须替换为全局 `obj_...`；建议同时增加 `object_ids`（与 `task_ids` 同序）和 `urls`（中心 URL）方便 08；多文件一次上传多个任务时，按上传文件/任务顺序与注册对象数组顺序一一对应并写入响应。
+   - 必须在返回客户端前完成对象注册（placement 处于 DOMAIN_OWNED；响应结束后的 FINISHED 600 秒宽限内中心也允许注册，但客户端会先看到响应，故应先注册后响应）。一次请求的 objects 顺序与返回顺序一致；注册幂等。
+   - 不强制在 upload 时同时注册 zip/源 PDF；仅当响应会给出需要经中心访问的 ZIP/源 PDF URL 或 08 会立即按 ID 访问时，才在响应前注册对应的 `kind="zip"` / `kind="output"`（或 `kind="asset"`）对象。
+   - 注册失败（400/409/410/503 等）：adopt 已成功时不得返回 `not_admitted`；应返回普通 503/502 错误并不返回本地 ID（不得让客户端拿到无法经中心定位的本地标识）；若任务已在执行，节点保留任务状态并按自身策略完成/清理，对象索引可后续按对象报告/重新注册时补正。
+7. **同步 `/file_parse`（§13.3 第 7 项）**：仅返回二进制 ZIP 且不含任务 ID/后续中心 URL 时，可不注册每文件任务对象，直接流式返回 ZIP；若希望中心 `/ocr/mineru/api/tasks` 与 08 列表看到这些内部任务，需在响应前注册 `kind="task"`（`local_path="/api/task/<local_task_id>"`，可在 `objects` 中批量注册），是否同时注册 ZIP 对象取决于是否提供中心 URL：二进制 ZIP 响应体本身不要求对象；若后续要按全局 ID 下载 ZIP，则另注册 `kind="zip"` 并经 `/ocr/mineru/api/download_zip?object_id=obj_...` 提供。注意响应一旦开始流式发送后不能再补注册，需在写响应前完成所有全局 ID/URL 注册与写入响应头/包装（二进制响应可不含 ID，由 08 列表另行查对象）。
+8. **对象列表与 08 切换（§13.3 第 8 项）**：中心 `/ocr/mineru/api/tasks` 返回字段固定为 `id/task_id/object_id`（均全局 `obj_...`）、`local_id`、`status`、`created_at`、`updated_at`、`server_id`、`url`，外加顶层 `ok/tasks/total/limit/offset`；支持 `limit` 1~200（默认 50）、`offset`、`status`、`server_id` 过滤，按 `created_at` 倒序、按当前 owner 过滤（管理员可管理）。`status` **没有固定枚举**，只要求匹配 `[A-Za-z0-9][A-Za-z0-9_.-]{0,63}`；建议 MinerU 统一报 `queued/processing/completed/failed`（当前中心只透传所报字符串）。`created_at/updated_at` 为 Unix 秒（float，UTC epoch）。08 应将中心聚合列表作为权威数据源并自行适配本地 UUID/`external` 字段（或保留 08 对外兼容层，内部改读中心）；中心不返回 08 原有 `external` 字段。URL 规则：任务 `/ocr/mineru/api/task/{obj_task}`（注册 `kind=task`, `local_path=/api/task/<local_id>`）；ZIP `/ocr/mineru/api/download_zip?object_id={obj_zip}`（必须是单独注册的 `kind=zip` 对象）；资产 `/ocr/mineru/api/v1/files/{obj_asset}/assets` 或 `/ocr/mineru/asset?object_id={obj_asset}&path=...`（`kind=asset`）；产物 `/ocr/mineru/output/raw/{obj_output}/<相对路径>`（`kind=output`）。task 与 zip/asset/source 之间没有自动关联字段，需 08 自存映射或按 local_id 维护；源 PDF 推荐按第 5 项注册 output。
+9. **08 工作台鉴权（§13.3 第 9 项）**：Aster **没有配置 CORS 中间件**，会话 cookie `imagehub_session` 仅同源；不存在专门的 API Key 校验端点（Key 在具体业务接口校验，失败返回 401）；`GET /api/whoami` 仅可读取当前会话用户（不校验 API Key）。推荐方案：50 nginx 提供同域路径（如 `/mineru-ui/` → 08:5560，`/ocr/mineru/` → 中心 5569），浏览器在 50 域下持有 Aster 会话，08 后端将收到的 Cookie（或按用户提供的 Aster API Key）转发给中心 `/ocr/mineru/*`，401 时引导重新登录；或 08 自己做登录/输入每用户 API Key 并在服务端转发。不要使用共享管理员/服务 Key 冒充多用户，否则 owner 全部归属同一 key，破坏对象隔离；08 是否挂 50 同域路径由部署方决定，若保留 `08:5560` 跨域访问则需 08 自行实现登录引导与代理，不能直接依赖 50 浏览器 cookie。
+
+### 14.3 切换、超时与生命周期
+
+10. **节点 5555 回环与 Agent 访问（§13.4 第 10 项）**：Agent `_proxy` 固定访问本机回环 `http://127.0.0.1:{port}`（HTTPS 回环端口如 5569 走 CA 校验，不要求 127.0.0.1 在 SAN）；生产 70/71 的 `/etc/imagehub/agent_services.json` 已核实 `proxy_ports` 包含 `5555`、`5562`，因此控制器监听 `127.0.0.1:5555` 可被本机 Agent 5578 代理。切换后 08/外部脚本只能经中心 `/ocr/mineru/*`（及 `/paddleocr/*`）并携带 Aster 会话/API Key；旧 `5555/5562` 外部直连关闭。Agent 0.7.4 已配套流式化并需走离线签名发布。
+11. **切换检查单/回滚（§13.4 第 11 项）**：
+    - 维护窗口：暂停旧入口新请求 → 等 70/71 MinerU 在途完成 → 释放旧 OCR `mineru-gpu-*`/default 租约并核验容器/显存 → 中心将 70/71 OCR/mineru `workers_map` 调为 2（`mem` 仍无/0）→ 70/71 配置 `IMAGEHUB_NODE_OBSERVE_SKIP_DOMAINS=OCR`（如同时切 PA 加 `PADDLEOCR`）并重启节点 BFF → 部署 Aster 0.40.23、Agent 0.7.4（验签哈希一致）及 50 nginx 大文件配置 → 外部控制器切换模型心跳 + placement/adopt 并启动控制器 5555 → 开启中心 `/ocr/mineru/*` 入口 → 验收 → 关闭旧 `/mineru/` router 与 5555/5562 外部直连。
+    - 验收：管理员 `GET /api/cluster/status` 中 `domains` 的 OCR 心跳为 3 条非空 `models`（70 GPU0/GPU1、71 GPU0，`group_id` 为 `grp-...`，`actual_gpus` `[0]/[1]/[0]`，`placement_adopt=1`、`center_placement=1`，`workers=2`，`updated` 新鲜），`servers` 中无 OCR `mineru-gpu-*` active 租约、新租约 `group_id` 为 `grp-...`；中心工作请求/adopt 复用同一 `lease_id/epoch`；最后引用结束后 15 秒整组 release（不带 gpus）；`/ocr/mineru/api/tasks` 有注册对象；GB 级上传/同步 ZIP/下载流式验证无截断。
+    - 回滚：暂停中心新请求 → 等在途完成并安全释放新组租约 → 恢复旧 `/mineru/` router、旧入口与控制器旧模式（同窗口整域切回，禁止新旧混版/混用 group_id）→ 移除 skip env、按备份恢复中心 OCR worker 配置及 nginx → 重启服务并确认旧模式租约/心跳正常。回滚前确认无未释放新租约/在途任务。
+12. **大文件/超时（§13.4 第 12 项、§13.5）**：按业务口径，**上传文件与返回结果/下载不能设固定 64 MiB / 512 MiB 上限**；VID、MinerU、PADDLEOCR 等均可能数 GB 交流，MinerU 侧 §13.5 已取消大小限制，Aster/Agent 侧同步取消/放开：
+    - **Agent 0.7.4**：代理请求体/响应体分块流式转发（不整体读入内存）、无固定大小上限、不截断；支持 Content-Length 与 chunked 请求/响应；流式超时 `IMAGEHUB_AGENT_PROXY_TIMEOUT`（默认 86400s）独立于内部短连接 900s；保留路径编码、重定向拒绝、头剥离与 TLS CA 校验；**早响应保留**：上游在请求体未发完时返回 401/413/429/503 等，Agent 通过可读监测/发送异常后仍读取并原样转发上游响应（不再吞成 502），响应状态行 HTTP/1.1、chunked/Content-Length 语义正确，读取中断不补正常结束。
+    - **中心 0.40.23**：`forward_spool` 默认单请求字节上限 0（不限）、全局/单域磁盘配额 0（不限，受 `MIN_FREE` 10 GiB 磁盘空闲水位保护；显式正 env 仍生效）；内存仍 256 MiB 有界并转磁盘；请求体读取超时改为**分块空闲超时**（默认 30s，可用 `IMAGEHUB_FORWARD_BODY_TIMEOUT_S` 调至 86400s），持续传输的 GB 文件不会因总时长被截断；body 字段扫描超时 `IMAGEHUB_FORWARD_BODY_SCAN_TIMEOUT_S` 默认 3600s（扫描器单字段收集条数/字节与非法原因去重上限，防重复字段 OOM）；body apikey 提取超时 `IMAGEHUB_FORWARD_APIKEY_EXTRACT_TIMEOUT_S` 默认 3600s；上游转发/响应超时 `IMAGEHUB_FORWARD_UPSTREAM_TIMEOUT_S` 默认 3600s，生产默认 opener 对文件型大请求体同样监测早响应并立即读取/停止继续发送（401/413/429/503 等不因 BrokenPipe 变 502）；通用对象内容回源去除 512 MiB 上限并读错不静默结束；VID 生成结果本地下载、远端节点视频读取改为无固定上限流式；TTS 批量接口节点侧改临时文件 + 异常安全流式响应（不再 BytesIO 整包驻留内存），中心多节点合并临时目录放在 spool 目录并受磁盘空闲水位保护，节点/总/解压字节上限默认 0（不限，显式正 env/测试仍生效）；旧未注册 TTS 音频 GET 改为流式回源（不再受 8MiB 缓冲/4s fanout 限制）。中心仍保留 64 KiB 心跳、1 MiB 对象注册、32 MiB TTS JSON 等非文件传输协议上限。
+    - **未鉴权 JSON body 内嵌 apikey 兼容路径**：鉴权前必须落盘暂存，仍受匿名配额默认上限（全局 4 GiB、单域 1 GiB；显式设置正的 `IMAGEHUB_FORWARD_SPOOL_DISK_BUDGET`/`IMAGEHUB_FORWARD_SPOOL_DOMAIN_DISK_BUDGET` 时按其 50% 派生；同一来源 IP 默认 256 MiB，可用 `IMAGEHUB_FORWARD_ANON_IP_DISK_MAX` 调整，设 0 表示 IP 项不限）；因此 GB 级上传请使用 Query/Header/Session API Key（预鉴权，无固定字节上限），不要把 apikey 只放在大 JSON body 中。
+    - **外部 MinerU/PaddleOCR 网关/控制器**：必须同样流式转发上传/下载结果，不在 Gateway 完整缓冲 GB 文件、不因大小拒绝、不静默截断；`/file_parse` 同步大 ZIP 可流式返回或建议客户端改用 `upload_with_progress` 异步任务+短轮询/下载；节点 5555/5562 保持回环给 Agent 5578。
+    - **nginx/全链路**：当前生产 50:8443 nginx 仍为 `client_max_body_size 100m`（旧 `/mineru/` 500m）、`proxy_read_timeout 900s` 且未关请求/响应缓冲，是当前 GB 流量的硬阻塞；需在维护窗口为 8443 及需要的大文件入口设置 `client_max_body_size 0`、`proxy_request_buffering off`、`proxy_buffering off`、足够长且与中心/Agent 匹配的 `proxy_read_timeout/proxy_send_timeout`（如 86400s），并为 `/ocr/mineru/`、`/paddleocr/` 单列 location；备份原配置并压测。外部 Agent/节点网关/nginx/中心必须全链路一致，不能只改一端。Aster 本次代码改造不自动修改生产 nginx，窗口部署时同步执行。
+    - **错误语义**：磁盘不足/低于空闲水位或显式配额 → 429（`reason=disk_low_space`/配额）；请求体空闲超时 → 408；显式正 env 大小上限超限 → 413；外部节点不可达/错误 → 502/503；以上均不应伪装为 `not_admitted`（节点未接单拒绝仍为 400/429/503+`not_admitted` 且 `executed=false`），也不得静默截断或补正常结束。推荐大文件同步请求超时/断连明确返回错误，客户端使用新 `attempt_id` 重试并先查询对象避免重复执行。
+13. **删除与对象生命周期（§13.4 第 13 项）**：`DELETE /ocr/mineru/api/task/{id}` 仍为 `pending_external_contract` fail-closed（中心 404 `unknown_ocr_route`）；中心通用删除对 OCR/PA 仍返回 503（仅 IMG/VID 支持回源删除）。中心 `cluster_objects` 当前**没有 TTL 自动清理**；`POST /api/cluster/objects/report` 只更新状态/`local_path`/`updated_at`，不删除对象、不自动清理文件。建议 MinerU 在删除契约/保留策略明确前保持“08 本地隐藏/清缓存、不删除引擎任务/结果文件”，避免文件先删导致中心索引悬空；后续需由 Aster 与 MinerU 明确保留期/清理责任（是否新增后台 TTL、显式删除契约与 owner 鉴权、节点离线/404/409 顺序），当前 0.40.23 不自动清理 OCR 对象索引。
+
+— Aster 0.40.23（2026-12-19）
