@@ -115,6 +115,19 @@
   .srvdom-ready{border-color:#22c55e;color:#eafff2;background:#166534;font-weight:700}
   .srvdom-loading{border-color:#f59e0b;color:#fff7e6;background:#7c4a04;font-weight:700}
   .srvdom-busy{border-color:#3b82f6;color:#eff6ff;background:#1d4ed8;font-weight:700}
+  .pool-shape{margin-top:4px;border:1px solid #263042;border-radius:6px;padding:4px 8px;
+              background:rgba(15,23,42,.35)}
+  .pool-shape>summary{cursor:pointer;list-style:none;display:flex;align-items:center;
+                      gap:6px;flex-wrap:wrap;min-height:24px}
+  .pool-shape>summary::-webkit-details-marker{display:none}
+  .pool-shape>summary::before{content:"▸";color:var(--muted);font-size:12px;
+                              width:10px;display:inline-block}
+  .pool-shape[open]>summary::before{content:"▾"}
+  .pool-shape-domain{color:#7dd3fc;font-weight:700}
+  .pool-shape-flags{color:var(--muted);font-size:14px}
+  .pool-models{margin:4px 0 2px 16px;padding-left:8px;border-left:1px solid #2a3648}
+  .pool-model{color:#cbd5e1;font-size:14px;padding:1px 0}
+  .pool-model b{color:#f5c451;font-weight:600}
   @media(max-width:900px){.srv-grid{grid-template-columns:1fr}}
   .srv-drawer-mask{position:fixed;inset:0;background:rgba(4,7,12,.45);z-index:9100;
                    animation:srvMaskIn .16s ease-out}
@@ -2365,10 +2378,24 @@ function poolShapeHtml(shape, domains, nowSec, staleSec){
     return `<div class="pool-model" data-pool-model="${esc(name)}"><b>${esc(name)}</b> gpus=${esc(gpus)} · workers=${esc(workers)} · cards=${esc(cards)}</div>`;
   }).join("") || '<div class="sub">无模型配置 unknown</div>';
   const flags = `${shape && shape.enabled ? "enabled" : "disabled"} · ${shape && shape.managed ? "managed" : "unmanaged"} · source=${shape && shape.source ? String(shape.source) : "unknown"}`;
-  return `<div class="pool-shape" data-server="${esc(sid)}" data-domain="${esc(dom)}">
-    <div><b>${esc(dom)}</b> <span class="sub">${esc(flags)}</span></div>
-    <div>${poolHeartbeatHtml(hb, nowSec, staleSec)}</div>
-    ${rows}</div>`;
+  const shapeKey = `${sid}|${dom}`;
+  const isOpen = (typeof POOL_OPEN_SHAPES !== "undefined" && POOL_OPEN_SHAPES
+                  && typeof POOL_OPEN_SHAPES.has === "function"
+                  && POOL_OPEN_SHAPES.has(shapeKey)) ? " open" : "";
+  return `<details class="pool-shape" data-server="${esc(sid)}" data-domain="${esc(dom)}"${isOpen} ontoggle="poolShapeToggle(this)">
+    <summary><span class="pool-shape-domain">${esc(dom)}</span> <span class="pool-shape-flags">${esc(flags)}</span> ${poolHeartbeatHtml(hb, nowSec, staleSec)}</summary>
+    <div class="pool-models">${rows}</div>
+  </details>`;
+}
+var POOL_OPEN_SHAPES = new Set();
+function poolShapeToggle(el){
+  if(!el || !el.dataset) return;
+  if(typeof POOL_OPEN_SHAPES === "undefined" || !POOL_OPEN_SHAPES) return;
+  const server = el.dataset.server != null ? String(el.dataset.server) : "unknown";
+  const domain = el.dataset.domain != null ? String(el.dataset.domain) : "unknown";
+  const key = `${server}|${domain}`;
+  if(el.open) POOL_OPEN_SHAPES.add(key);
+  else POOL_OPEN_SHAPES.delete(key);
 }
 function poolServerHtml(sid, snap, nowSec, staleSec){
   const key = String(sid == null ? "" : sid);

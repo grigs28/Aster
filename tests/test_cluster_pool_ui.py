@@ -29,6 +29,7 @@ POOL_FUNCS = (
     "poolSlotHtml",
     "poolHeartbeatHtml",
     "poolShapeHtml",
+    "poolShapeToggle",
     "poolServerHtml",
     "poolSummaryHtml",
     "srvRender",
@@ -410,6 +411,84 @@ class ClusterPoolUITests(unittest.TestCase):
         self.assertIn("字段不完整 unknown", res["bad_loaded_str"])
         self.assertIn("字段不完整 unknown", res["bad_loaded_obj"])
         self.assertIn("字段不完整 unknown", res["missing_loaded"])
+        self._assert_read_only(out)
+
+    def test_domain_shapes_collapsed_and_domain_model_colors_distinct(self):
+        """域形状按域默认折叠，展开后域标题与模型名使用不同颜色。"""
+        names = ("esc", "poolFreshState", "poolHeartbeatHtml",
+                 "poolShapeHtml")
+        self._require_funcs(names)
+        snapshot = {
+            "shapes": [{
+                "server_id": "srv-a", "domain": "TTS", "enabled": True,
+                "managed": True, "source": "server",
+                "models": {
+                    "indextts2": {"gpus": [0], "workers": 2, "cards": 1},
+                    "breeze-tts": {"gpus": [1], "workers": 2, "cards": 1},
+                },
+            }],
+            "domains": [{
+                "server_id": "srv-a", "domain": "TTS", "active_jobs": 1,
+                "queue_depth": 0, "loaded": ["indextts2"], "updated": 995,
+            }],
+        }
+        body = """  calls.result = sandbox.poolShapeHtml(
+    snapshot.shapes[0], snapshot.domains, 1000, 30);"""
+        out = self._run_js(_sandbox_script(
+            self._sources(names), snapshot, body))
+        html = out["result"] or ""
+        self.assertIn('<details class="pool-shape"', html)
+        self.assertNotIn(" open", html)
+        self.assertIn('<summary>', html)
+        self.assertIn('class="pool-shape-domain"', html)
+        self.assertIn('class="pool-shape-flags"', html)
+        self.assertIn('class="pool-models"', html)
+        self.assertIn('data-pool-model="indextts2"', html)
+        self.assertIn('data-pool-model="breeze-tts"', html)
+        self.assertIn("</details>", html)
+        self.assertLess(html.index("<summary"), html.index("pool-models"))
+        dom_m = re.search(
+            r"\.pool-shape-domain\{[^}]*color:\s*(#[0-9a-fA-F]{6})",
+            self.html)
+        model_m = re.search(
+            r"\.pool-model b\{[^}]*color:\s*(#[0-9a-fA-F]{6})",
+            self.html)
+        self.assertIsNotNone(dom_m)
+        self.assertIsNotNone(model_m)
+        self.assertNotEqual(dom_m.group(1).lower(), model_m.group(1).lower())
+        self._assert_read_only(out)
+
+    def test_domain_shape_toggle_state_persists_across_rerender(self):
+        """展开/收起状态通过 POOL_OPEN_SHAPES 跨 srvRender 重绘保持。"""
+        names = ("esc", "poolFreshState", "poolHeartbeatHtml",
+                 "poolShapeHtml", "poolShapeToggle")
+        self._require_funcs(names)
+        snapshot = {
+            "shapes": [{
+                "server_id": "srv-a", "domain": "TTS", "enabled": True,
+                "managed": True, "source": "server",
+                "models": {"indextts2": {"gpus": [0], "workers": 2,
+                                         "cards": 1}},
+            }],
+            "domains": [],
+        }
+        body = """  const shape = snapshot.shapes[0];
+  const closed = sandbox.poolShapeHtml(shape, snapshot.domains, 1000, 30);
+  sandbox.poolShapeToggle({dataset: {server: "srv-a", domain: "TTS"},
+                           open: true});
+  const opened = sandbox.poolShapeHtml(shape, snapshot.domains, 1000, 30);
+  sandbox.poolShapeToggle({dataset: {server: "srv-a", domain: "TTS"},
+                           open: false});
+  const closedAgain = sandbox.poolShapeHtml(
+    shape, snapshot.domains, 1000, 30);
+  calls.result = {closed, opened, closedAgain};"""
+        out = self._run_js(_sandbox_script(
+            self._sources(names), snapshot, body,
+            extra_sandbox_js="POOL_OPEN_SHAPES: new Set(),"))
+        res = out["result"]
+        self.assertNotIn(" open", res["closed"])
+        self.assertIn('data-domain="TTS" open', res["opened"])
+        self.assertNotIn(" open", res["closedAgain"])
         self._assert_read_only(out)
 
     def test_stale_uses_server_time_under_browser_clock_skew(self):
