@@ -2994,12 +2994,19 @@ class ClusterControlQueueAggregateTests(unittest.TestCase):
                     imagehub, "_image_gpu_report", return_value=[]), \
                 mock.patch.object(
                     imagehub, "_domain_state", return_value={}):
-            res = asyncio.run(imagehub.api_status())
-        snap.assert_called_once_with()
+            class _Authed:
+                session = {"user": {"id": "1", "username": "alice",
+                                    "is_admin": False}}
+            res = asyncio.run(imagehub.api_status(_Authed()))
+            anon = asyncio.run(imagehub.api_status(None))
+        self.assertEqual(snap.call_count, 2)
         lsnap.assert_called_once_with()
         self.assertEqual(res.get("ocr_queue"), oq["ocr_queue"])
         self.assertEqual(res.get("paddleocr_queue"), oq["paddleocr_queue"])
         self.assertEqual(res.get("leases"), leases)
+        # 未认证调用不得泄露节点/租约拓扑
+        self.assertNotIn("leases", anon)
+        self.assertEqual(anon.get("ocr_queue"), oq["ocr_queue"])
 
 
 class ClusterActiveLeaseSnapshotTests(unittest.TestCase):

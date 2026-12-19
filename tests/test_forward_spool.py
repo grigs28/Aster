@@ -1367,7 +1367,10 @@ class CenterForwardSpoolTests(_SeedKeyMixin, unittest.TestCase):
             "epoch": 3, "expires_at": 0.0}]
         resp = _StreamResp([json.dumps(node_status).encode()])
         opener = _Opener(resp)
-        req, _ = _make_request("/api/status", method="GET", chunks=[])
+        req, _ = _make_request(
+            "/api/status", method="GET", chunks=[],
+            session={"user": {"id": "1", "username": "alice",
+                              "is_admin": False}})
 
         async def go():
             with mock.patch.object(imagehub, "_cluster_tts_queue_snapshot",
@@ -1395,6 +1398,45 @@ class CenterForwardSpoolTests(_SeedKeyMixin, unittest.TestCase):
         self.assertEqual(data["leases"], leases)
         self.assertEqual(data["domains"], {"IMG": "ready", "TTS": "busy"})
         self.assertEqual(r.headers.get("cache-control"), "no-store")
+
+    def test_center_status_hides_lease_topology_for_anonymous(self):
+        node_status = {
+            "loaded": "qwen", "queue": {"waiting": 0},
+            "domains": {"IMG": "ready", "TTS": "stopped"},
+            "tts_queue": {"hot": None, "targets": {}},
+        }
+        leases = [{
+            "lease_id": "lease-a", "server_id": "srv-70",
+            "label": "AI.01", "host": "192.168.0.70", "domain": "TTS",
+            "gpus": [0, 1], "workers": 2, "group_id": "grp-" + "a" * 40,
+            "epoch": 3, "expires_at": 0.0}]
+        resp = _StreamResp([json.dumps(node_status).encode()])
+        opener = _Opener(resp)
+        req, _ = _make_request("/api/status", method="GET", chunks=[])
+
+        async def go():
+            with mock.patch.object(imagehub, "_cluster_tts_queue_snapshot",
+                                   return_value=None), \
+                    mock.patch.object(
+                        imagehub, "_cluster_ocr_paddle_queue_snapshot",
+                        return_value={"ocr_queue": None,
+                                      "paddleocr_queue": None}), \
+                    mock.patch.object(
+                        imagehub, "_cluster_active_lease_snapshot",
+                        return_value=leases) as lsnap:
+                r = await imagehub._center_forward(
+                    req, lambda r: (_ for _ in ()).throw(
+                        AssertionError("call_next should not run")))
+                return r, await _collect_response(r), lsnap
+
+        with mock.patch.object(imagehub, "_AGENT_OPENER", opener):
+            r, body, lsnap = asyncio.run(go())
+        self.assertEqual(r.status_code, 200)
+        data = json.loads(body)
+        self.assertNotIn("leases", data)
+        self.assertNotIn("host", body.decode("utf-8"))
+        self.assertNotIn("lease_id", body.decode("utf-8"))
+        lsnap.assert_not_called()
 
     def test_pre_auth_before_any_spool_or_body_consumption(self):
         # 无可预验身份 + multipart 大请求：必须在读取/暂存前 401

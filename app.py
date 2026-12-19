@@ -81,7 +81,7 @@ except ImportError:
     # 中心 50 不部署节点 TTS 包；节点缺失该能力时停止路径必须失败关闭。
     safe_kill = None
 
-APP_VERSION = "0.40.28"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.40.29"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-19"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -1990,6 +1990,21 @@ def _forward_auth_ok(request, body=None):
         if ok:
             return True
     return False
+
+
+def _status_view_authenticated(request):
+    """仅已登录会话/有效 API Key/管理员令牌可见租约拓扑明细。"""
+    if request is None:
+        return False
+    try:
+        if _forward_auth_ok(request, None):
+            return True
+    except Exception:
+        pass
+    try:
+        return bool(_admin_token_ok(request))
+    except Exception:
+        return False
 
 
 _FORWARD_SCAN_WS_RE = re.compile(rb"[ \t\r\n]+")
@@ -8048,7 +8063,7 @@ async def _center_forward_inner(request: Request, call_next, path: str,
     domain = _path_domain(path)
     budget = _FORWARD_SPOOL_BUDGET
     spool = None
-    state = {"transferred": False}
+    state = {"transferred": False, "authenticated": bool(real_authed)}
     anon_source = None
     try:
         pre_ok = True if is_read_only else real_authed
@@ -8167,6 +8182,7 @@ async def _center_forward_inner(request: Request, call_next, path: str,
             if not ok:
                 return JSONResponse({"error": "需要登录或 API Key"},
                                     status_code=401)
+            state["authenticated"] = True
             # body apikey 验证成功：匿名/IP 预留原子升级为认证全局槽，
             # 磁盘占用同步从未鉴权计量转入已鉴权计量
             if lease is not None:
@@ -8731,15 +8747,26 @@ async def _center_forward_authorized(request: Request, call_next, path: str,
                     agg = await run_in_threadpool(_cluster_tts_queue_snapshot)
                     control_q = await run_in_threadpool(
                         _cluster_ocr_paddle_queue_snapshot)
-                    leases = await run_in_threadpool(
+                    lease_view_ok = bool(state.get("authenticated")) \
+                        if isinstance(state, dict) else False
+                    if not lease_view_ok:
+                        try:
+                            lease_view_ok = bool(_admin_token_ok(request))
+                        except Exception:
+                            lease_view_ok = False
+                    leases = (await run_in_threadpool(
                         _cluster_active_lease_snapshot)
+                        if lease_view_ok else None)
                     data = _merge_cluster_tts_status(
                         data, agg,
                         detail=(str(path or "").rstrip("/")
                                 == "/api/status/detail"))
                     if isinstance(control_q, dict):
                         data.update(control_q)
-                    data["leases"] = leases
+                    if lease_view_ok:
+                        data["leases"] = leases
+                    else:
+                        data.pop("leases", None)
                     _forward_close_and_release(resp, lease.worker_done)
                     out_headers = {k: v for k, v in out_headers.items()
                                    if k.lower() != "content-length"}
@@ -45425,7 +45452,7 @@ def _merge_cluster_tts_status(payload, agg, detail=False):
 
 
 @app.get("/api/status")
-async def api_status():
+async def api_status(request: Request = None):
     backend = _settings.get("backend", "comfy")
     with _cond:
         direct = _state["loaded"]
@@ -45503,8 +45530,9 @@ async def api_status():
             _cluster_tts_queue_snapshot)
         payload.update(await run_in_threadpool(
             _cluster_ocr_paddle_queue_snapshot))
-        payload["leases"] = await run_in_threadpool(
-            _cluster_active_lease_snapshot)
+        if _status_view_authenticated(request):
+            payload["leases"] = await run_in_threadpool(
+                _cluster_active_lease_snapshot)
     else:
         payload["tts_queue"] = await run_in_threadpool(
             _gateway_queue_snapshot)
