@@ -1,5 +1,12 @@
 ImageHub
 
+2026-12-19  v0.40.28 顶部队列 chip 显示活动租约位置：
+- 改动范围：`app.py`（`APP_VERSION=0.40.28`，代码 HEAD `77561db`）、`index.html`、`tests/test_cluster_heartbeat.py`、`tests/test_forward_spool.py`、`tests/test_cluster_pool_ui.py`；不动 Agent/外部控制器。
+- 后端：新增 `_cluster_active_lease_snapshot()`，只读 `_cluster_leases` 内存账本中 `state=active` 的租约（不含 released/draining/unknown），返回服务器 `label/host`、域、GPU 列表、workers、group_id、epoch、expires_at；中心 `/api/status` 本地路由与转发中间件（含 `/api/status/detail`）均注入 `leases` 字段。
+- UI：顶部 `#queueChip` 在所有队列分支后追加 `租约：AI.01(70) GPU0,GPU1 TTS / AI.02(71) GPU0 TTS`（label(主机末段) GPU 域），无活动租约显示 `租约：无`；tooltip 列每条租约的 group_id/workers/到期时间。队列/TTS/VID/OCR/PA/prep 分支均正确拼接。
+- 测试：新增租约快照、`/api/status` 与转发中间件、UI chip/tooltip（活动租约与无租约）测试；聚焦 193 passed / 140 subtests；完整 pytest `10 failed / 2116 passed / 637 subtests`（10 项恰为既有基线）。
+- 部署：维护窗口 `/tmp/aster-win-0428.oI2j5z`（`engage --no-ocr-block → 连续 3 次空闲 → 部署 → verify → release`）；50/71/70 备份 `.bak-20261219-0.40.27-before-77561db` 后部署 app.py 与 index.html 并重启；三机 `/api/version=0.40.28`、app.py sha256 `463def3b...`、index.html `74b6cf38...` 一致；中心 `/api/status` 实测含 `leases`（当前 `[]`）、`ocr_queue`/`paddleocr_queue` 字段，两节点 `drain=false`。回滚：恢复各机 `.bak-20261219-0.40.27-before-77561db` 的 app.py/index.html 并重启对应服务。
+
 2026-12-19  v0.40.27 / Agent 0.7.5 修复 TLS 上游早响应误判（TTS 设计音色同步 503 超时）：
 - 故障与根因：TTS 设计音色经中心 `/api/cluster/tts/voices/sync` 同步到两节点时返回 503 `voice_sync_failed`（`节点 srv-d314847b 音色导入请求失败: timed out`，60s 超时）。直连节点 BFF `/api/internal/tts/voices/import` 0.01s 返回 200，但经 Agent `/agent/proxy/5569/...` 的约 2MB POST 挂起。根因：Agent 0.7.4 转发请求体前用 `select` 检查上游 socket；TLS 上游握手后的 NewSessionTicket/控制记录会让 `select` 误报可读，被当作“上游早响应”，请求体未发送即进入 `getresponse()` 等待，形成死锁（同时造成生产粘滞转发 active_forwards 不归零）。
 - 修复（`agent.py`，Agent 升 `0.7.5`，`APP_VERSION=0.40.27`，代码 HEAD `34987b1`）：
