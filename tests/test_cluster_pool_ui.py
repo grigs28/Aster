@@ -1314,6 +1314,52 @@ class ClusterPoolUITests(unittest.TestCase):
             " · PA 运行 0 · 等待 1")
 
 
+    def test_lease_location_chip_and_tooltip(self):
+        self._require_node()
+        src = _extract_function(self.html, "refreshStatus")
+        self.assertIsNotNone(src)
+        status = {
+            "queue": {"current": None, "waiting": 0, "targets": {}},
+            "tts_queue": {"hot": None, "targets": {}},
+            "leases": [
+                {"lease_id": "lease-a", "server_id": "srv-70",
+                 "label": "AI.01", "host": "192.168.0.70",
+                 "domain": "TTS", "gpus": [0, 1], "workers": 4,
+                 "group_id": "grp-1", "epoch": 1, "expires_at": 123.0},
+                {"lease_id": "lease-b", "server_id": "srv-d314847b",
+                 "label": "AI.02", "host": "192.168.0.71",
+                 "domain": "TTS", "gpus": [0], "workers": 2,
+                 "group_id": "grp-2", "epoch": 2, "expires_at": 0},
+            ],
+        }
+        out = self._run_js(_sandbox_script(
+            [src], {"slots": [], "shapes": [], "domains": []},
+            "  await sandbox.refreshStatus();\n"
+            "  calls.result = calls.text['queueChip'];",
+            status_snapshot=status,
+            extra_sandbox_js="loadedModel: null,"))
+        self.assertEqual(
+            out["result"],
+            "队列：空闲 · 租约：AI.01(70) GPU0,GPU1 TTS"
+            " / AI.02(71) GPU0 TTS")
+        tip = out["title"].get("queueChip", "")
+        self.assertIn("租约 AI.01(70) GPU0,GPU1 TTS · grp-1"
+                      " · workers 4 · 到期 123", tip)
+        self.assertIn("租约 AI.02(71) GPU0 TTS · grp-2 · workers 2", tip)
+        # 无活动租约时明确显示租约：无
+        out0 = self._run_js(_sandbox_script(
+            [src], {"slots": [], "shapes": [], "domains": []},
+            "  await sandbox.refreshStatus();\n"
+            "  calls.result = calls.text['queueChip'];",
+            status_snapshot={
+                "queue": {"current": None, "waiting": 0, "targets": {}},
+                "tts_queue": {"hot": None, "targets": {}},
+                "leases": []},
+            extra_sandbox_js="loadedModel: null,"))
+        self.assertEqual(out0["result"], "队列：空闲 · 租约：无")
+        self.assertIn("租约：无", out0["title"].get("queueChip", ""))
+
+
     def test_render_model_table_me_map_scope_across_img_vid_tts(self):
         names = ("esc", "modelCfgPositiveWorker", "pronBadge",
                  "renderModelTable")

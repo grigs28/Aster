@@ -81,7 +81,7 @@ except ImportError:
     # 中心 50 不部署节点 TTS 包；节点缺失该能力时停止路径必须失败关闭。
     safe_kill = None
 
-APP_VERSION = "0.40.27"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.40.28"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-19"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -8731,12 +8731,15 @@ async def _center_forward_authorized(request: Request, call_next, path: str,
                     agg = await run_in_threadpool(_cluster_tts_queue_snapshot)
                     control_q = await run_in_threadpool(
                         _cluster_ocr_paddle_queue_snapshot)
+                    leases = await run_in_threadpool(
+                        _cluster_active_lease_snapshot)
                     data = _merge_cluster_tts_status(
                         data, agg,
                         detail=(str(path or "").rstrip("/")
                                 == "/api/status/detail"))
                     if isinstance(control_q, dict):
                         data.update(control_q)
+                    data["leases"] = leases
                     _forward_close_and_release(resp, lease.worker_done)
                     out_headers = {k: v for k, v in out_headers.items()
                                    if k.lower() != "content-length"}
@@ -45341,6 +45344,46 @@ def _cluster_ocr_paddle_queue_snapshot(now=None):
     return out
 
 
+def _cluster_active_lease_snapshot():
+    """中心活动租约位置摘要（只读内存账本，用于顶部队列/租约提示）。
+
+    仅列 state=active 的租约；包含服务器显示标签/主机、域、GPU 列表与
+    group_id 等展示字段，不修改账本，不触发任何租约控制。
+    """
+    cfg_by_sid = {}
+    try:
+        for s in _servers_cfg():
+            if isinstance(s, dict) and s.get("id"):
+                cfg_by_sid[str(s["id"])] = s
+    except Exception:
+        pass
+    with _cluster_cv:
+        items = list(_cluster_leases.items())
+    rows = []
+    for lid, l in items:
+        if not isinstance(l, dict) or l.get("state") != "active":
+            continue
+        sid = str(l.get("server_id") or "")
+        if not sid:
+            continue
+        s = cfg_by_sid.get(sid) or {}
+        rows.append({
+            "lease_id": str(l.get("lease_id") or lid),
+            "server_id": sid,
+            "label": str(s.get("label") or sid),
+            "host": _agent_host(s) if isinstance(s, dict) and s else "",
+            "domain": str(l.get("domain") or "").upper(),
+            "gpus": _cluster_gpu_int_list(l.get("gpus")),
+            "workers": _cluster_as_int(l.get("workers"), 0),
+            "group_id": _cluster_stored_group_id(l.get("group_id")),
+            "epoch": _cluster_as_int(l.get("epoch"), 0),
+            "expires_at": _cluster_as_float(l.get("expires_at"), 0.0),
+        })
+    rows.sort(key=lambda r: (r["server_id"], r["domain"],
+                             r["gpus"], r["lease_id"]))
+    return rows
+
+
 def _merge_cluster_tts_status(payload, agg, detail=False):
     """把中心聚合的集群 TTS 队列覆盖进节点 /api/status 响应。
 
@@ -45460,6 +45503,8 @@ async def api_status():
             _cluster_tts_queue_snapshot)
         payload.update(await run_in_threadpool(
             _cluster_ocr_paddle_queue_snapshot))
+        payload["leases"] = await run_in_threadpool(
+            _cluster_active_lease_snapshot)
     else:
         payload["tts_queue"] = await run_in_threadpool(
             _gateway_queue_snapshot)

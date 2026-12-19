@@ -1360,6 +1360,11 @@ class CenterForwardSpoolTests(_SeedKeyMixin, unittest.TestCase):
                 "servers": {"srv-70": {"active": 0, "waiting": 1,
                                        "oldest_wait_s": 0.0}}},
         }
+        leases = [{
+            "lease_id": "lease-a", "server_id": "srv-70",
+            "label": "AI.01", "host": "192.168.0.70", "domain": "TTS",
+            "gpus": [0, 1], "workers": 2, "group_id": "grp-" + "a" * 40,
+            "epoch": 3, "expires_at": 0.0}]
         resp = _StreamResp([json.dumps(node_status).encode()])
         opener = _Opener(resp)
         req, _ = _make_request("/api/status", method="GET", chunks=[])
@@ -1369,7 +1374,10 @@ class CenterForwardSpoolTests(_SeedKeyMixin, unittest.TestCase):
                                    return_value=agg), \
                     mock.patch.object(
                         imagehub, "_cluster_ocr_paddle_queue_snapshot",
-                        return_value=control):
+                        return_value=control), \
+                    mock.patch.object(
+                        imagehub, "_cluster_active_lease_snapshot",
+                        return_value=leases):
                 r = await imagehub._center_forward(
                     req, lambda r: (_ for _ in ()).throw(
                         AssertionError("call_next should not run")))
@@ -1384,6 +1392,7 @@ class CenterForwardSpoolTests(_SeedKeyMixin, unittest.TestCase):
         self.assertEqual(data["tts_queue"], agg)
         self.assertEqual(data["ocr_queue"], control["ocr_queue"])
         self.assertEqual(data["paddleocr_queue"], control["paddleocr_queue"])
+        self.assertEqual(data["leases"], leases)
         self.assertEqual(data["domains"], {"IMG": "ready", "TTS": "busy"})
         self.assertEqual(r.headers.get("cache-control"), "no-store")
 

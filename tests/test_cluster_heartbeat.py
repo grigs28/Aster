@@ -2972,6 +2972,11 @@ class ClusterControlQueueAggregateTests(unittest.TestCase):
             "active": 5, "waiting": 8, "oldest_wait_s": 0.5,
             "servers": {"srv-70": {"active": 5, "waiting": 6,
                                    "oldest_wait_s": 0.5}}}}
+        leases = [{
+            "lease_id": "lease-a", "server_id": "srv-70",
+            "label": "AI.01", "host": "192.168.0.70", "domain": "TTS",
+            "gpus": [0], "workers": 2, "group_id": "grp-" + "1" * 40,
+            "epoch": 1, "expires_at": 0.0}]
         with mock.patch.object(imagehub, "APP_ROLE", "center"), \
                 mock.patch.object(
                     imagehub, "_cluster_tts_queue_snapshot",
@@ -2979,6 +2984,9 @@ class ClusterControlQueueAggregateTests(unittest.TestCase):
                 mock.patch.object(
                     imagehub, "_cluster_ocr_paddle_queue_snapshot",
                     return_value=oq) as snap, \
+                mock.patch.object(
+                    imagehub, "_cluster_active_lease_snapshot",
+                    return_value=leases) as lsnap, \
                 mock.patch.object(
                     imagehub, "_gateway_queue_snapshot",
                     side_effect=AssertionError("center must aggregate")), \
@@ -2988,8 +2996,57 @@ class ClusterControlQueueAggregateTests(unittest.TestCase):
                     imagehub, "_domain_state", return_value={}):
             res = asyncio.run(imagehub.api_status())
         snap.assert_called_once_with()
+        lsnap.assert_called_once_with()
         self.assertEqual(res.get("ocr_queue"), oq["ocr_queue"])
         self.assertEqual(res.get("paddleocr_queue"), oq["paddleocr_queue"])
+        self.assertEqual(res.get("leases"), leases)
+
+
+class ClusterActiveLeaseSnapshotTests(unittest.TestCase):
+    def setUp(self):
+        self._old_leases = copy.deepcopy(imagehub._cluster_leases)
+        imagehub._cluster_leases.clear()
+
+    def tearDown(self):
+        imagehub._cluster_leases.clear()
+        imagehub._cluster_leases.update(self._old_leases)
+
+    def test_active_lease_locations_sorted_with_server_metadata(self):
+        gid = "grp-" + "a" * 40
+        imagehub._cluster_leases["lease-b"] = {
+            "lease_id": "lease-b", "server_id": "srv-d314847b",
+            "domain": "TTS", "gpus": [0], "workers": 2,
+            "group_id": gid, "epoch": 3, "state": "active",
+            "expires_at": 0.0}
+        imagehub._cluster_leases["lease-a"] = {
+            "lease_id": "lease-a", "server_id": "srv-70",
+            "domain": "TTS", "gpus": {1, 0}, "workers": 4,
+            "group_id": gid, "epoch": 7, "state": "active",
+            "expires_at": 123.5}
+        imagehub._cluster_leases["lease-rel"] = {
+            "lease_id": "lease-rel", "server_id": "srv-70",
+            "domain": "IMG", "gpus": [0], "state": "released"}
+        imagehub._cluster_leases["lease-unknown"] = {
+            "lease_id": "lease-unknown", "server_id": "srv-70",
+            "domain": "VID", "gpus": [1], "state": "unknown"}
+        servers = [
+            {"id": "srv-70", "label": "AI.01", "address": "192.168.0.70"},
+            {"id": "srv-d314847b", "label": "AI.02",
+             "address": "192.168.0.71:5569"},
+        ]
+        with mock.patch.object(imagehub, "_servers_cfg",
+                               return_value=servers):
+            out = imagehub._cluster_active_lease_snapshot()
+        self.assertEqual([x["lease_id"] for x in out],
+                         ["lease-a", "lease-b"])
+        self.assertEqual(out[0], {
+            "lease_id": "lease-a", "server_id": "srv-70",
+            "label": "AI.01", "host": "192.168.0.70", "domain": "TTS",
+            "gpus": [0, 1], "workers": 4, "group_id": gid,
+            "epoch": 7, "expires_at": 123.5})
+        self.assertEqual(out[1]["label"], "AI.02")
+        self.assertEqual(out[1]["host"], "192.168.0.71")
+        self.assertEqual(out[1]["gpus"], [0])
 
 
 if __name__ == "__main__":

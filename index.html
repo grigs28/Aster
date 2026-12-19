@@ -1553,13 +1553,26 @@ async function refreshStatus(){
     if(pq && ((pq.active || 0) > 0 || (pq.waiting || 0) > 0)){
       paText = ` · PA 运行 ${pq.active || 0} · 等待 ${pq.waiting || 0}`;
     }
+    // 租约位置摘要：中心 /api/status 返回活动租约；显示服务器与 GPU/域
+    const leaseRows = Array.isArray(st.leases) ? st.leases : null;
+    const leaseLoc = (l) => {
+      const base = String((l && (l.label || l.server_id)) || "").trim();
+      const tail = String((l && l.host) || "").split(".").filter(Boolean).pop() || "";
+      const place = base && tail && base !== tail ? `${base}(${tail})` : (base || tail);
+      const gpus = ((l && l.gpus) || []).map(g => "GPU" + g).join(",");
+      const dom = String((l && l.domain) || "").trim();
+      return [place, gpus, dom].filter(Boolean).join(" ");
+    };
+    const leaseLocs = leaseRows ? leaseRows.map(leaseLoc).filter(Boolean) : [];
+    const leaseText = leaseRows
+      ? ` · 租约：${leaseLocs.length ? leaseLocs.join(" / ") : "无"}` : "";
     const curSvc = (cur && cur.startsWith("direct:")) ? cur.split(":")[1] : "";
     const resv = Object.values(tg).reduce((s, v) => s + Number(v.reserved || 0), 0);
     const stg = Object.values(tg).reduce((s, v) => s + Number(v.starting || 0), 0);
     const prep = !!((curSvc && st.loaded !== curSvc && st.img_running) || resv > 0 || stg > 0);
     if(!waiting && !cur){
       const extra = (ttsText + vidText + ocrText + paText).replace(/^ · /, "");
-      qc.textContent = extra ? "队列：" + extra : "队列：空闲";
+      qc.textContent = (extra ? "队列：" + extra : "队列：空闲") + leaseText;
     }else if(cur){
       if(prep){
         // 等待资源时把 TTS 等已在进行的状态放在前面
@@ -1569,12 +1582,12 @@ async function refreshStatus(){
         if(vidText) parts.push(vidText.replace(/^ · /, ""));
         if(ocrText) parts.push(ocrText.replace(/^ · /, ""));
         if(paText) parts.push(paText.replace(/^ · /, ""));
-        qc.textContent = "队列：" + parts.join(" · ");
+        qc.textContent = "队列：" + parts.join(" · ") + leaseText;
       }else{
-        qc.textContent = `队列：${cur} 运行中 ${running}/${waiting}${ttsText}${vidText}${ocrText}${paText}`;
+        qc.textContent = `队列：${cur} 运行中 ${running}/${waiting}${ttsText}${vidText}${ocrText}${paText}${leaseText}`;
       }
     }else{
-      qc.textContent = `队列：空闲 · 等待 ${waiting}${ttsText}${vidText}${ocrText}${paText}`;
+      qc.textContent = `队列：空闲 · 等待 ${waiting}${ttsText}${vidText}${ocrText}${paText}${leaseText}`;
     }
     const tp = Object.entries(tg)
       .filter(([,v]) => (v.active||0) > 0 || (v.waiting||0) > 0)
@@ -1602,6 +1615,18 @@ async function refreshStatus(){
       const a = (v && v.active) || 0, w = (v && v.waiting) || 0;
       if(a || w) tp.push(`PA ${sid}：运行 ${a} · 等待 ${w}`);
     });
+    if(leaseRows){
+      if(!leaseLocs.length) tp.push("租约：无");
+      leaseRows.forEach((l, i) => {
+        const loc = leaseLocs[i];
+        if(!loc) return;
+        const bits = [];
+        if(l && l.group_id) bits.push(String(l.group_id));
+        if(l && l.workers) bits.push(`workers ${l.workers}`);
+        if(l && l.expires_at) bits.push(`到期 ${Math.round(Number(l.expires_at))}`);
+        tp.push(`租约 ${loc}${bits.length ? " · " + bits.join(" · ") : ""}`);
+      });
+    }
     qc.title = tp.length ? tp.join("\n") : "当前排队情况";
   }
   const qi = document.getElementById("queueInfo");
