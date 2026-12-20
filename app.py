@@ -81,8 +81,8 @@ except ImportError:
     # 中心 50 不部署节点 TTS 包；节点缺失该能力时停止路径必须失败关闭。
     safe_kill = None
 
-APP_VERSION = "0.40.29"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
-APP_BUILD = "2026-12-19"
+APP_VERSION = "0.40.30"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_BUILD = "2026-12-20"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
 # 域级 GPU 组统一空闲退租宽限期（秒）：整组无在途引用/执行后等待该时长，
@@ -93,6 +93,78 @@ _GROUP_IDLE_RELEASE_S = _GROUP_IDLE_RELEASE_DEFAULT_S
 _GROUP_IDLE_SWEEP_INTERVAL_S = 1.0
 _GROUP_IDLE_THREAD = {"t": None}
 _GROUP_IDLE_START_LOCK = threading.Lock()
+
+
+def _gpu_warm_release_enabled():
+    """GPU 组空闲退租时保留热进程/显存（只释放中心租约），跨域使用时再清理。
+
+    默认关闭（0）；生产维护窗口通过 IMAGEHUB_GPU_WARM_RELEASE=1 开启。
+    节点角色还要求最近收到中心 placement 的 X-Aster-Gpu-Warm: 1（中心 flag
+    开启标记），避免节点单边开启时中心不调用 prepare 导致跨域冲突。
+    """
+    return os.environ.get("IMAGEHUB_GPU_WARM_RELEASE", "").strip().lower() \
+        in ("1", "true", "yes", "on")
+
+
+_GPU_WARM_HEADER = "x-aster-gpu-warm"
+_GPU_WARM_CENTER_SEEN = {"at": 0.0}
+_GPU_WARM_CENTER_TTL_S = 120.0
+_GPU_WARM_MARKER = ""
+
+
+def _gpu_warm_marker_path():
+    return _GPU_WARM_MARKER or os.path.join(RUN_DIR, "gpu_warm_active")
+
+
+def _gpu_warm_mark_active():
+    """记录本节点曾进入 warm 状态：即使回滚移除了 flag，重启仍会先冷清理。"""
+    try:
+        path = _gpu_warm_marker_path()
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(str(time.time()))
+    except Exception:
+        logger.warning("写入热退租标记失败", exc_info=True)
+
+
+def _gpu_warm_marker_clear():
+    try:
+        os.remove(_gpu_warm_marker_path())
+    except FileNotFoundError:
+        pass
+    except Exception:
+        logger.warning("清理热退租标记失败", exc_info=True)
+
+
+def _gpu_note_center_warm(request):
+    """记录中心已启用热退租（仅受信 placement/prepare 请求携带该头）。"""
+    if request is None:
+        return
+    try:
+        val = request.headers.get(_GPU_WARM_HEADER)
+    except Exception:
+        return
+    if isinstance(val, str) and val.strip() == "1":
+        _GPU_WARM_CENTER_SEEN["at"] = time.time()
+    elif isinstance(val, (list, tuple)) and val:
+        # 极端测试/代理重复头：取第一个字符串
+        first = val[0]
+        if isinstance(first, str) and first.strip() == "1":
+            _GPU_WARM_CENTER_SEEN["at"] = time.time()
+
+
+def _gpu_warm_center_active():
+    at = float(_GPU_WARM_CENTER_SEEN.get("at") or 0.0)
+    return at > 0 and (time.time() - at) <= _GPU_WARM_CENTER_TTL_S
+
+
+def _gpu_warm_release_effective():
+    """节点侧生效需同时：本机 flag 开启 + 最近收到中心热退租标记。"""
+    if not _gpu_warm_release_enabled():
+        return False
+    if APP_ROLE == "node":
+        return _gpu_warm_center_active()
+    return True
 
 
 def _group_idle_int_zero(entry, fields=()):
@@ -2350,7 +2422,7 @@ _NODE_ALLOW_EXACT = ("/api/status", "/api/models", "/api/queue", "/api/gpu",
                      "/api/version", "/api/compare", "/api/edit",
                      "/api/edit/model", "/api/edit/ready",
                      "/api/config/status", "/api/internal/image/release",
-                     "/api/internal/preload")
+                     "/api/internal/gpu/prepare", "/api/internal/preload")
 _NODE_ALLOW_PREFIX = ("/v1/", "/api/design/", "/api/video/", "/api/tts/",
                       "/api/asr/", "/api/history", "/api/jobs/", "/image/",
                       "/thumb/", "/video/", "/api/internal/video/",
@@ -4838,6 +4910,71 @@ def _forward_new_attempt_id(owner, used=()):
     raise _ForwardRouteError(503, "无法生成唯一 attempt_id", reason="id_exhausted")
 
 
+_CLUSTER_GPU_LAST_OWNER = {}
+_CLUSTER_GPU_LAST_OWNER_LOCK = threading.Lock()
+
+
+def _center_prepare_placement_gpu_sync(placement, domain):
+    """中心放置完成后、转发请求前，让节点确认/清理目标卡上旧域热驻留显存。
+
+    每次 placement 都调用节点 BFF /api/internal/gpu/prepare（同域也由节点确认）；
+    节点侧依据本地 warm/活跃组状态对同域快速返回，跨域则清理旧域热显存。
+    """
+    sid = str((placement or {}).get("server_id") or "")
+    gpus = sorted({int(g) for g in ((placement or {}).get("gpus") or [])
+                   if not isinstance(g, bool) and int(g) >= 0})
+    dom = str(domain or (placement or {}).get("domain") or "").strip().upper()
+    if not sid or not gpus or not dom:
+        return
+    # 不做中心侧同域跳过：中心 last-owner 为内存态，可能在重启/legacy/外部路径后
+    # 过期；节点 prepare 对同域 warm/活跃组快速返回，始终由节点确认 GPU 状态。
+    base, token = _forward_target_base(sid, 5569)
+    body = json.dumps({
+        "gpus": gpus, "domain": dom,
+        "model": str((placement or {}).get("model") or ""),
+    }, ensure_ascii=False).encode("utf-8")
+    headers = _forward_signed_headers(
+        {"Content-Type": "application/json", "X-Aster-Gpu-Warm": "1"}, {}, token)
+    rq = urllib.request.Request(
+        base + "/api/internal/gpu/prepare", data=body, headers=headers,
+        method="POST")
+    try:
+        with _AGENT_OPENER.open(rq, timeout=420) as r:
+            status = int(getattr(r, "status", 200) or 200)
+            raw = r.read(65536)
+    except urllib.error.HTTPError as e:
+        try:
+            detail = e.read(512).decode("utf-8", "ignore")
+        except Exception:
+            detail = ""
+        logger.warning(
+            "中心 GPU 准备失败 sid=%s domain=%s gpus=%s HTTP %s detail=%s",
+            sid, dom, gpus, e.code, detail[:160])
+        raise RuntimeError("节点 GPU 清理失败")
+    except Exception as e:
+        logger.warning(
+            "中心 GPU 准备请求失败 sid=%s domain=%s gpus=%s: %s",
+            sid, dom, gpus, str(e)[:160])
+        raise RuntimeError("节点 GPU 清理请求失败")
+    if status != 200:
+        logger.warning(
+            "中心 GPU 准备返回异常 sid=%s domain=%s gpus=%s status=%s",
+            sid, dom, gpus, status)
+        raise RuntimeError("节点 GPU 清理返回异常")
+    try:
+        data = json.loads(raw.decode("utf-8") or "{}")
+    except Exception:
+        data = None
+    if not isinstance(data, dict) or data.get("ok") is not True:
+        logger.warning(
+            "中心 GPU 准备响应未确认 sid=%s domain=%s gpus=%s",
+            sid, dom, gpus)
+        raise RuntimeError("节点 GPU 清理响应未确认")
+    with _CLUSTER_GPU_LAST_OWNER_LOCK:
+        for g in gpus:
+            _CLUSTER_GPU_LAST_OWNER[(sid, g)] = dom
+
+
 async def _forward_place_for_route(domain, model, owner, input_servers,
                                    request_id, attempt_id, exclude=None,
                                    wait_s=None):
@@ -4877,10 +5014,29 @@ async def _forward_place_for_route(domain, model, owner, input_servers,
             503, f"域 {dom} 无可用放置候选（模型/心跳/能力未就绪或候选已排除）",
             reason="no_candidate")
     try:
-        return await _cluster_place(
+        placement = await _cluster_place(
             dom, chosen, owner, request_id=rid, attempt_id=aid,
             input_servers=input_servers, exclude=exclude, ttl_s=900,
             wait_s=wait_s)
+        if _gpu_warm_release_enabled():
+            try:
+                await run_in_threadpool(
+                    _center_prepare_placement_gpu_sync, placement, dom)
+            except Exception as exc:
+                pid = str((placement or {}).get("placement_id") or "")
+                if pid:
+                    try:
+                        _get_placement_manager().abort_placement(
+                            pid, sent=False)
+                    except Exception:
+                        logger.warning(
+                            "GPU 清理失败后撤销 placement 失败", exc_info=True)
+                raise _ForwardRouteError(
+                    503, "GPU 热缓存清理失败",
+                    reason="gpu_warm_prepare") from exc
+        return placement
+    except _ForwardRouteError:
+        raise
     except placement_runtime.PlacementError as exc:
         raise _ForwardRouteError(
             getattr(exc, "status_code", 503) or 503,
@@ -6815,7 +6971,7 @@ def _forward_select_placement_model_headers(placement):
                                separators=(",", ":"))
     except Exception:
         gpus_json = "[]"
-    return {
+    headers = {
         "X-Aster-Placement-Id": str(placement.get("placement_id") or ""),
         "X-Aster-Request-Id": str(placement.get("request_id") or ""),
         "X-Aster-Attempt-Id": str(placement.get("attempt_id") or ""),
@@ -6825,6 +6981,9 @@ def _forward_select_placement_model_headers(placement):
         "X-Aster-Workers": str(int(placement.get("workers") or 0)),
         "X-Aster-Mem-Budget-Mb": str(int(placement.get("mem_budget_mb") or 0)),
     }
+    if _gpu_warm_release_enabled():
+        headers["X-Aster-Gpu-Warm"] = "1"
+    return headers
 
 
 def _forward_extra_placement_headers(extras):
@@ -27086,6 +27245,83 @@ def _adopt_dynamic_running_instances():
 
 
 @app.on_event("startup")
+def _gpu_warm_startup_cleanup():
+    """节点启用过热退租后重启：清掉上次进程遗留的 Aster GPU 服务/worker。
+
+    热缓存账本仅在内存中，重启后无法重建；在接管旧服务之前主动卸载，避免形成
+    无账本孤儿占卡。marker 记录本节点曾进入 warm，即使回滚移除 flag 后重启仍会
+    执行一次冷清理。
+    """
+    if APP_ROLE != "node":
+        return
+    marker = os.path.exists(_gpu_warm_marker_path())
+    if not (_gpu_warm_release_enabled() or marker):
+        return
+    errors = []
+    try:
+        _image_release_core()
+    except Exception as e:
+        errors.append(f"image:{str(e)[:80]}")
+        logger.warning("启动清理图像服务失败", exc_info=True)
+    try:
+        gpus = sorted({int(g) for g in _gpu_indices()})
+        if not gpus:
+            gpus = [0, 1, 2, 3]
+        stopped = []
+        _stop_conflicting_image_instances_strict(gpus, stopped)
+    except Exception as e:
+        errors.append(f"dynamic:{str(e)[:80]}")
+        logger.warning("启动清理动态图像实例失败", exc_info=True)
+    try:
+        # 先接管扫描全部 TTS worker（含额外端口），再停止并核验
+        adopted = _tts_adopt()
+        if adopted is False:
+            errors.append("tts_adopt:false")
+    except Exception as e:
+        errors.append(f"tts_adopt:{str(e)[:80]}")
+        logger.warning("启动清理 TTS worker 扫描失败", exc_info=True)
+    try:
+        _tts_stop(timeout=15)
+    except Exception as e:
+        errors.append(f"tts:{str(e)[:80]}")
+        logger.warning("启动清理本地 TTS worker 失败", exc_info=True)
+    try:
+        _gateway_unload_all()
+    except Exception as e:
+        errors.append(f"gateway:{str(e)[:80]}")
+        logger.warning("启动清理 TTS 网关失败", exc_info=True)
+    try:
+        ok_asr = _asr_gateway_unload(mark_groups=False)
+        if ok_asr is False:
+            errors.append("asr:unload_false")
+    except Exception as e:
+        errors.append(f"asr:{str(e)[:80]}")
+        logger.warning("启动清理 ASR 网关失败", exc_info=True)
+    try:
+        if not _tts_local_workers_stopped():
+            errors.append("tts:workers_alive")
+    except Exception as e:
+        errors.append(f"tts_verify:{str(e)[:80]}")
+    try:
+        gpus = sorted({int(g) for g in _gpu_indices()})
+        if not gpus:
+            gpus = [0, 1, 2, 3]
+        untracked = _gpu_untracked_aster_gpu_pids(gpus)
+        if untracked is None:
+            if _gpu_probe_required():
+                errors.append("gpu:probe_unavailable")
+        elif untracked:
+            errors.append(f"gpu:untracked:{untracked[:8]}")
+    except Exception as e:
+        errors.append(f"gpu_verify:{str(e)[:80]}")
+    if errors:
+        logger.error("热退租启动清理存在未确认项: %s", errors)
+    else:
+        _gpu_warm_marker_clear()
+        logger.info("热退租启动清理完成")
+
+
+@app.on_event("startup")
 def _adopt_running_services():
     """接管重启前已在运行的直连/动态服务，并清理残留动态实例。"""
     with _cond:
@@ -29437,8 +29673,14 @@ def _node_obs_img_models(domain, sched_targets=None, deadline=None, clock=None):
                                for e in matched_entries)
             active_owners = [e for e in matched_entries
                              if _safe_active_owner(e)]
+            all_warm = bool(matched_entries) and all(
+                bool((e.get("warm") and e.get("center_released"))
+                     or e.get("warm_pending"))
+                for e in matched_entries)
             if orphan_block or active_owners:
                 stopping = orphan_block
+            elif all_warm:
+                stopping = False
             else:
                 stopping = bool(matched_entries) and all(
                     bool(e.get("stopping") or e.get("releasing")
@@ -29787,10 +30029,15 @@ def _node_obs_asr_models(queue_snap=None, *, gateway_models=None,
                        and _entry_gpus_matches(e)
                        and _entry_uses_model(e)]
             orphan_block = any(bool(e.get("orphan_only")) for e in matches)
-            stopping = orphan_block or (bool(matches) and all(
-                bool(e.get("stopping") or e.get("releasing")
-                     or e.get("accepting") is False)
-                for e in matches))
+            all_warm = bool(matches) and all(
+                bool((e.get("warm") and e.get("center_released"))
+                     or e.get("warm_pending"))
+                for e in matches)
+            stopping = orphan_block or (
+                bool(matches) and not all_warm and all(
+                    bool(e.get("stopping") or e.get("releasing")
+                         or e.get("accepting") is False)
+                    for e in matches))
             available = bool(available_field and not stopping and shape_ok)
             waiting = int(qg["waiting"])
             oldest_val = 0.0 if waiting == 0 else float(qg["oldest"])
@@ -30121,7 +30368,8 @@ def _tts_apply_yield_leases(entries):
             if not isinstance(entry, dict):
                 continue
             if (entry.get("orphan_only") or entry.get("stopping")
-                    or entry.get("releasing") or entry.get("center_released")):
+                    or entry.get("releasing") or entry.get("center_released")
+                    or entry.get("warm") or entry.get("warm_pending")):
                 continue
             try:
                 key = (str(entry.get("id") or ""),
@@ -30177,7 +30425,8 @@ def _img_apply_yield_leases(domain, entries):
                 continue
             if (entry.get("orphan_only") or entry.get("stopping")
                     or entry.get("releasing") or entry.get("release_pending")
-                    or entry.get("center_released")):
+                    or entry.get("center_released")
+                    or entry.get("warm") or entry.get("warm_pending")):
                 continue
             try:
                 key = (str(entry.get("id") or ""),
@@ -30212,7 +30461,8 @@ def _asr_apply_yield_leases(entries):
                 continue
             if (entry.get("orphan_only") or entry.get("stopping")
                     or entry.get("releasing") or entry.get("release_pending")
-                    or entry.get("center_released")):
+                    or entry.get("center_released")
+                    or entry.get("warm") or entry.get("warm_pending")):
                 continue
             try:
                 key = (str(entry.get("id") or ""),
@@ -31732,6 +31982,7 @@ def _tts_placement_meta_from_request(request, model=None):
     pid = _tts_header_str(request, _TTS_PLACE_HEADER)
     if not pid:
         return None
+    _gpu_note_center_warm(request)
 
     def bad(reason):
         raise _TTSNotAdmitted(400, pid[:256], reason)
@@ -32134,6 +32385,21 @@ def _tts_group_snapshot(lease_id=None, group_id=None, epoch=None):
         return copy.deepcopy(entry)
 
 
+def _tts_group_stop_keepalive_locked(entry):
+    """停止组续期线程（热退租/主动释放时避免与中心 release 竞态）。"""
+    if not isinstance(entry, dict):
+        return
+    key = _tts_group_key(entry)
+    if not key:
+        return
+    ev = _TTS_GROUP_STOP.pop(key, None)
+    if ev is not None:
+        ev.set()
+    threads = _TTS_GROUP_THREADS.get(key)
+    if isinstance(threads, dict):
+        threads.pop("renew", None)
+
+
 def _tts_group_start_renewer_locked(entry):
     if not isinstance(entry, dict) or not entry.get("id"):
         return
@@ -32205,6 +32471,10 @@ def _tts_group_keepalive(lid, ep, key=None):
                     if (entry is not None
                             and str(entry.get("id") or "") == str(lid)
                             and int(entry.get("epoch") or 0) == int(ep)):
+                        if (entry.get("warm") or entry.get("center_released")
+                                or entry.get("warm_pending")):
+                            # 已热退租/正在热退租：旧租约 4xx 是预期结果
+                            return
                         entry["accepting"] = False
                         entry["stopping"] = True
                         entry["releasing"] = True
@@ -32238,6 +32508,16 @@ def _tts_group_keepalive(lid, ep, key=None):
                     entry["expires"] = exp
 
 
+def _tts_group_clear_warm_locked(entry):
+    """warm 条目进入正常释放/接管前清热标记，确保后续走完整卸载核验。"""
+    if not isinstance(entry, dict):
+        return
+    if entry.get("warm") or entry.get("center_released") or entry.get("warm_pending"):
+        entry["warm"] = False
+        entry["center_released"] = False
+        entry["warm_pending"] = False
+
+
 def _tts_group_idle_eligible_locked(entry):
     """TTS 组是否处于可计时的普通空闲态（不含释放生命周期/孤儿）。"""
     if not isinstance(entry, dict):
@@ -32261,6 +32541,104 @@ def _tts_group_mark_idle_locked(entry):
         return
     if entry.get("idle_since") is None:
         entry["idle_since"] = time.monotonic()
+
+
+def _tts_warm_mark_gpu_last_domain(gpus):
+    target = sorted({int(g) for g in (gpus or [])
+                     if not isinstance(g, bool) and int(g) >= 0})
+    if not target:
+        return
+    with _GPU_LAST_DOMAIN_LOCK:
+        for g in target:
+            _GPU_LAST_DOMAIN[g] = "TTS"
+
+
+def _tts_group_warm_release_current(lid, ep, key=None):
+    """空闲退租改为：只向中心释放租约，保留 TTS worker/显存热驻留。
+
+    - 仅对普通空闲组生效；新请求/adopt 或跨域清理会复用/驱逐；
+    - 中心 release 失败时恢复可接单并重启续期线程，不丢租约；
+    - 成功置 warm=True/center_released=True/accepting=False，不写墓碑、不卸载。
+    """
+    lid = str(lid)
+    ep_v = int(ep)
+    entry_ref = None
+    gpus = []
+    with _TTS_LEASE_CV:
+        cur = None
+        if key is not None:
+            cand = _TTS_GROUPS.get(key)
+            if (cand is not None and str(cand.get("id") or "") == lid
+                    and int(cand.get("epoch") or 0) == ep_v):
+                cur = cand
+        else:
+            cur = _tts_group_lookup_locked(lid, ep_v)
+        if (cur is None or cur.get("warm") or cur.get("center_released")
+                or cur.get("stopping") or cur.get("releasing")
+                or cur.get("yielding") or cur.get("orphan_only")
+                or not _tts_group_idle_eligible_locked(cur)):
+            return False
+        cur["accepting"] = False
+        cur["warm_pending"] = True
+        cur["idle_since"] = None
+        _tts_group_stop_keepalive_locked(cur)
+        entry_ref = cur
+        gpus = list(cur.get("gpus") or [])
+        _TTS_LEASE_CV.notify_all()
+    try:
+        _center_release_group_lease(lid, ep_v)
+    except Exception:
+        with _TTS_LEASE_CV:
+            cur = None
+            if key is not None:
+                cand = _TTS_GROUPS.get(key)
+                if (isinstance(cand, dict)
+                        and str(cand.get("id") or "") == lid
+                        and int(cand.get("epoch") or 0) == ep_v):
+                    cur = cand
+            else:
+                cur = _tts_group_lookup_locked(lid, ep_v)
+            if cur is entry_ref and cur is not None:
+                cur["warm_pending"] = False
+                if not cur.get("stopping") and not cur.get("releasing"):
+                    cur["accepting"] = True
+                    cur["idle_since"] = time.monotonic()
+                    _tts_group_start_renewer_locked(cur)
+            _TTS_LEASE_CV.notify_all()
+        logger.warning("TTS 热退租中心 release 失败 %s:%s", lid, ep_v,
+                       exc_info=True)
+        return False
+    with _TTS_LEASE_CV:
+        cur = None
+        if key is not None:
+            cand = _TTS_GROUPS.get(key)
+            if (isinstance(cand, dict)
+                    and str(cand.get("id") or "") == lid
+                    and int(cand.get("epoch") or 0) == ep_v):
+                cur = cand
+        else:
+            cur = _tts_group_lookup_locked(lid, ep_v)
+        if (cur is entry_ref and cur is not None and cur.get("warm_pending")
+                and not cur.get("releasing") and not cur.get("stopping")):
+            cur["yielding"] = False
+            cur["yielding_to"] = None
+            cur.pop("_yield_prev_accepting", None)
+            cur["warm"] = True
+            cur["center_released"] = True
+            cur["warm_pending"] = False
+            cur["accepting"] = False
+            cur["stopping"] = False
+            cur["releasing"] = False
+            cur["release_reason"] = None
+            cur["release_token"] = ""
+            cur["idle_since"] = None
+            gpus = list(cur.get("gpus") or gpus)
+            _TTS_LEASE_CV.notify_all()
+        else:
+            return False
+    _tts_warm_mark_gpu_last_domain(gpus)
+    _gpu_warm_mark_active()
+    return True
 
 
 def _tts_group_new_entry_locked(lid, ep, exp, meta, specs, users=1,
@@ -32415,6 +32793,11 @@ def _tts_group_install_adopt_locked(d, meta, specs, pid):
         existing["expires"] = max(float(existing.get("expires") or 0.0), exp)
         # 新请求复用：取消整组空闲 15 秒退租计时
         existing["idle_since"] = None
+        if existing.get("warm"):
+            existing["warm"] = False
+            existing["center_released"] = False
+            existing["warm_pending"] = False
+            existing["accepting"] = True
         if not existing.get("placement_id"):
             existing["placement_id"] = str(pid or "")
         # 域级租约：同一 lease_id/epoch 可承载多个 TTS 模型，按请求模型记录
@@ -32424,6 +32807,65 @@ def _tts_group_install_adopt_locked(d, meta, specs, pid):
         return existing
     if _tts_group_lookup_locked(lid, ep) is not None:
         raise HTTPException(503, "TTS 组已停止新放置")
+    # 热退租同域复用：同 group_id/gpus 的 warm 条目保留着已加载 worker；
+    # 新租约/epoch 直接接管它，不卸载重建。
+    warm_match = None
+    if _gpu_warm_release_effective():
+        meta_gpus = sorted(int(g) for g in meta["gpus"])
+        for wk, other in list(_TTS_GROUPS.items()):
+            if not isinstance(other, dict):
+                continue
+            if not (other.get("warm") and other.get("center_released")):
+                continue
+            if (other.get("orphan_only") or other.get("stopping")
+                    or other.get("releasing")):
+                continue
+            if int(other.get("users") or 0) != 0:
+                continue
+            if int(other.get("active") or 0) != 0 or int(other.get("pending") or 0) != 0:
+                continue
+            if other.get("group_id") != meta["group_id"]:
+                continue
+            if sorted(int(g) for g in (other.get("gpus") or [])) != meta_gpus:
+                continue
+            warm_match = (wk, other)
+            break
+    if warm_match is not None:
+        wk, other = warm_match
+        if lid in _TTS_GROUPS:
+            raise _tts_group_orphan_conflict_locked(
+                meta, specs, lid, ep, exp, "同 lease 已存在其它条目")
+        _TTS_GROUPS.pop(wk, None)
+        _TTS_GROUP_THREADS.pop(wk, None)
+        stop_ev = _TTS_GROUP_STOP.pop(wk, None)
+        if stop_ev is not None:
+            stop_ev.set()
+        other["id"] = lid
+        other["epoch"] = ep
+        other["expires"] = max(float(other.get("expires") or 0.0), exp)
+        other["placement_id"] = str(pid or other.get("placement_id") or "")
+        other.pop("_store_key", None)
+        other["warm"] = False
+        other["center_released"] = False
+        other["warm_pending"] = False
+        other["accepting"] = True
+        other["stopping"] = False
+        other["releasing"] = False
+        other["release_pending"] = False
+        other["release_reason"] = None
+        other["release_token"] = ""
+        other["yielding"] = False
+        other["yielding_to"] = None
+        other.pop("_yield_prev_accepting", None)
+        other["idle_since"] = None
+        other["users"] = 1
+        other["active"] = 0
+        other["pending"] = 0
+        _TTS_GROUPS[lid] = other
+        _tts_entry_merge_profile_locked(
+            other, meta["model"], _tts_meta_profile(meta, specs))
+        _TTS_LEASE_CV.notify_all()
+        return other
     for other in list(_TTS_GROUPS.values()):
         if other.get("group_id") == meta["group_id"]:
             raise _tts_group_orphan_conflict_locked(
@@ -33002,6 +33444,11 @@ def _tts_group_request_release(group_id_or_lid, respect_yielding=False):
             return False
         if respect_yielding and entry.get("yielding"):
             return False
+        if (entry.get("warm") or entry.get("center_released")
+                or entry.get("warm_pending")):
+            # 热退租组被显式释放/跨域让卡：转为正常卸载释放（中心已旧租约，
+            # 后续 release 幂等 404 容忍），不跳过显存核验。
+            _tts_group_clear_warm_locked(entry)
         entry["accepting"] = False
         entry["stopping"] = True
         entry["releasing"] = True
@@ -33083,8 +33530,35 @@ def _tts_idle_release_sweep(now=None):
                 str(entry.get("group_id") or ""),
                 list(entry.get("gpus") or [])))
     ready = []
+    warm_count = 0
+    warm_enabled = _gpu_warm_release_effective()
     for key, lid, ep, idle_at, gid, gpus in candidates:
         with _tts_group_op_lock(gid, gpus):
+            if warm_enabled:
+                valid = False
+                yielding = False
+                with _TTS_LEASE_CV:
+                    cur = _TTS_GROUPS.get(key)
+                    if (isinstance(cur, dict)
+                            and str(cur.get("id") or "") == lid
+                            and int(cur.get("epoch") or 0) == ep):
+                        if cur.get("yielding"):
+                            yielding = True
+                        idle_since = cur.get("idle_since")
+                        if (not isinstance(idle_since, bool)
+                                and isinstance(idle_since, (int, float))
+                                and float(idle_since) == idle_at
+                                and _tts_group_idle_eligible_locked(cur)
+                                and now - float(idle_since) >= grace):
+                            valid = True
+                if yielding:
+                    pass  # 让路组不保留热缓存，走下方正常释放
+                elif not valid:
+                    continue
+                else:
+                    if _tts_group_warm_release_current(lid, ep, key):
+                        warm_count += 1
+                    continue
             with _TTS_LEASE_CV:
                 cur = _TTS_GROUPS.get(key)
                 if (not isinstance(cur, dict)
@@ -33118,7 +33592,7 @@ def _tts_idle_release_sweep(now=None):
             _tts_lease_start_release_retry(*legacy_ready)
         except Exception:
             logger.warning("TTS legacy 空闲租约释放重试启动失败", exc_info=True)
-    return len(ready) + (1 if legacy_ready is not None else 0)
+    return len(ready) + warm_count + (1 if legacy_ready is not None else 0)
 
 
 def _tts_local_profile_for_group(model, g):
@@ -33452,6 +33926,7 @@ def _tts_groups_converge_config():
                                               or [])],
                         })
             if not (entry.get("stopping") and entry.get("releasing")):
+                _tts_group_clear_warm_locked(entry)
                 entry["accepting"] = False
                 entry["stopping"] = True
                 entry["releasing"] = True
@@ -34186,6 +34661,17 @@ _GPU_LAST_DOMAIN = {}
 _GPU_LAST_DOMAIN_LOCK = threading.Lock()
 
 
+def _gpu_mark_last_domain(gpus, domain):
+    target = sorted({int(g) for g in (gpus or [])
+                     if not isinstance(g, bool) and int(g) >= 0})
+    dom = str(domain or "").strip().upper()
+    if not target or not dom:
+        return
+    with _GPU_LAST_DOMAIN_LOCK:
+        for g in target:
+            _GPU_LAST_DOMAIN[g] = dom
+
+
 def _gpu_active_lease_domains(gpus):
     """目标卡上当前活跃（未 releasing/stopping）组所属域集合。"""
     tset = {int(g) for g in gpus}
@@ -34195,7 +34681,8 @@ def _gpu_active_lease_domains(gpus):
             for e in _IMG_GROUPS.values():
                 if not isinstance(e, dict):
                     continue
-                if e.get("releasing") or e.get("stopping"):
+                if (e.get("releasing") or e.get("stopping")
+                        or e.get("warm") or e.get("center_released")):
                     continue
                 try:
                     eg = {int(g) for g in (e.get("gpus") or [])}
@@ -34210,7 +34697,8 @@ def _gpu_active_lease_domains(gpus):
             for e in _TTS_GROUPS.values():
                 if not isinstance(e, dict):
                     continue
-                if e.get("releasing") or e.get("stopping"):
+                if (e.get("releasing") or e.get("stopping")
+                        or e.get("warm") or e.get("center_released")):
                     continue
                 try:
                     eg = {int(g) for g in (e.get("gpus") or [])}
@@ -34225,7 +34713,8 @@ def _gpu_active_lease_domains(gpus):
             for e in _ASR_GROUPS.values():
                 if not isinstance(e, dict):
                     continue
-                if e.get("releasing") or e.get("stopping"):
+                if (e.get("releasing") or e.get("stopping")
+                        or e.get("warm") or e.get("center_released")):
                     continue
                 try:
                     eg = {int(g) for g in (e.get("gpus") or [])}
@@ -34630,6 +35119,16 @@ def _gpu_external_processes(gpus):
                     "unresolved_container_id": str(cid),
                 })
                 continue
+            lname = name.lower()
+            if not any(tok in lname for tok in ("mineru", "paddle")):
+                # 仅允许清理已知外部 OCR/PA 控制器容器；未知/共享容器（如 vLLM）
+                # 视为受保护残留，fail-closed 报告而不 stop/kill。
+                out.append({
+                    "pid": int(pid), "gpu": int(idx), "mem_mb": int(mem_mb),
+                    "container": name, "container_id": cid, "unknown": True,
+                    "protected": "unrecognized_container",
+                })
+                continue
             out.append({
                 "pid": int(pid), "gpu": int(idx), "mem_mb": int(mem_mb),
                 "container": name, "container_id": cid, "unknown": False,
@@ -34889,6 +35388,26 @@ def _gpu_try_unload_external(external, actions, target_gpus=None,
             actions.append(f"mineru_unload={'ok' if ok else 'fail'}"
                            f":{res.get('status') or res.get('error')}")
     if any("paddle" in n for n in names):
+        paddle_other = False
+        if target_gpus is not None:
+            try:
+                tset = {int(g) for g in target_gpus}
+                apps = _gpu_compute_apps_with_mem()
+                if apps is None:
+                    paddle_other = True
+                else:
+                    all_gpus = sorted({int(g) for _, g, _ in apps})
+                    outside = [g for g in all_gpus if g not in tset]
+                    if outside:
+                        ext_out = _gpu_external_processes(outside)
+                        if ext_out is None:
+                            paddle_other = True
+                        else:
+                            paddle_other = any(
+                                "paddle" in str(e.get("container") or "").lower()
+                                for e in ext_out)
+            except Exception:
+                paddle_other = True
         env = _gpu_clear_read_env_file(_GPU_CLEAR_PADDLE_ENV)
         listen = str(env.get("PADDLEOCR_CTRL_CONTROL_LISTEN")
                      or "127.0.0.1:7870").strip()
@@ -34896,7 +35415,9 @@ def _gpu_try_unload_external(external, actions, target_gpus=None,
                          or "/etc/paddleocr/controller.token").strip()
         hp = _gpu_parse_loopback_listen(listen)
         token = _gpu_secure_read_text(token_file).strip()
-        if hp is None:
+        if paddle_other:
+            actions.append("paddle_release=skip:other_gpu_active")
+        elif hp is None:
             actions.append("paddle_unload=bad_listen")
         elif not token:
             actions.append("paddle_unload_no_token")
@@ -34956,6 +35477,11 @@ def _gpu_clear_unleased_external(gpus, unload_wait_s=10.0,
     _gpu_try_unload_external(
         ext, actions, target_gpus=target,
         timeout_cap=max(1.0, deadline - time.time()))
+    if any("skip:other_gpu_active" in str(a) for a in actions):
+        logger.warning("GPU 清理(%s): 外部引擎在其它 GPU 活跃，禁止跨卡停容器 actions=%s",
+                       target, actions)
+        return {"ok": False, "actions": actions,
+                "detail": "外部引擎在其它 GPU 活跃，禁止跨卡停容器"}
     ext = _gpu_wait_external_clear(
         target, min(float(unload_wait_s), max(0.0, deadline - time.time())),
         deadline=deadline)
@@ -35076,6 +35602,566 @@ def _gpu_clear_unleased_external(gpus, unload_wait_s=10.0,
     return {"ok": True, "actions": actions, "stage": "kill"}
 
 
+def _tts_warm_entries_on_gpus(gpus):
+    target = {int(g) for g in (gpus or [])
+              if not isinstance(g, bool) and int(g) >= 0}
+    if not target:
+        return []
+    out = []
+    with _TTS_LEASE_CV:
+        for key, entry in list(_TTS_GROUPS.items()):
+            if not isinstance(entry, dict):
+                continue
+            if not (entry.get("warm") and entry.get("center_released")):
+                continue
+            try:
+                eg = {int(g) for g in (entry.get("gpus") or [])}
+            except Exception:
+                continue
+            if eg & target:
+                out.append((key, copy.deepcopy(entry)))
+    return out
+
+
+def _tts_evict_warm_gpus(gpus, timeout=300.0):
+    """跨域使用目标 GPU 前清理 TTS 热驻留组（不依赖中心旧租约，已释放）。
+
+    逐个把 warm 条目转为正常整组卸载/显存核验（旧租约 release 幂等 404 容忍），
+    完成后目标卡无 TTS 进程；任一步失败抛 503 fail-closed。
+    """
+    target = sorted({int(g) for g in (gpus or [])
+                     if not isinstance(g, bool) and int(g) >= 0})
+    entries = _tts_warm_entries_on_gpus(target)
+    if not entries:
+        return []
+    deadline = time.time() + max(1.0, float(timeout))
+    cleared = []
+    for key, snap in entries:
+        lid = str(snap.get("id") or "")
+        ep = int(snap.get("epoch") or 0)
+        gid = str(snap.get("group_id") or "")
+        egpus = list(snap.get("gpus") or [])
+        if not lid:
+            continue
+        with _tts_group_op_lock(gid, egpus):
+            with _TTS_LEASE_CV:
+                cur = _TTS_GROUPS.get(key)
+                if (not isinstance(cur, dict)
+                        or str(cur.get("id") or "") != lid
+                        or int(cur.get("epoch") or 0) != ep
+                        or not cur.get("warm")):
+                    continue
+                if not _group_idle_int_zero(
+                        cur, ("model_active", "model_pending")):
+                    raise HTTPException(503, "TTS 热组仍有在途任务，无法清理")
+                cur["warm"] = False
+                cur["center_released"] = False
+                cur["warm_pending"] = False
+                cur["accepting"] = False
+                cur["stopping"] = True
+                cur["releasing"] = True
+                cur["release_reason"] = "warm_evict"
+                cur["release_token"] = f"{lid}:{ep}"
+                cur["idle_since"] = None
+                _TTS_LEASE_CV.notify_all()
+                ev_snap = copy.deepcopy(cur)
+        ok = False
+        try:
+            ok = bool(_tts_group_release_current(lid, ep, key))
+        except Exception:
+            logger.warning("TTS 热组清理失败 %s:%s", lid, ep, exc_info=True)
+        if not ok:
+            try:
+                _tts_group_start_release_retry(ev_snap)
+            except Exception:
+                logger.warning("TTS 热组清理重试启动失败", exc_info=True)
+            while time.time() < deadline:
+                with _TTS_LEASE_CV:
+                    cur = _TTS_GROUPS.get(key)
+                    if (cur is None or str(cur.get("id") or "") != lid
+                            or int(cur.get("epoch") or 0) != ep):
+                        ok = True
+                        break
+                time.sleep(0.1)
+        if not ok:
+            raise HTTPException(503, f"TTS 热缓存清理失败或超时: {lid}")
+        cleared.append(lid)
+    if cleared:
+        try:
+            clear_ok = _tts_gpu_processes_clear(target)
+        except Exception:
+            clear_ok = False
+        if not clear_ok:
+            raise HTTPException(503, "TTS 热缓存清理后目标 GPU 仍有 TTS 进程")
+    return cleared
+
+
+def _img_warm_entries_on_gpus(gpus):
+    target = {int(g) for g in (gpus or [])
+              if not isinstance(g, bool) and int(g) >= 0}
+    if not target:
+        return []
+    out = []
+    with _IMG_GROUPS_LOCK:
+        for key, entry in list(_IMG_GROUPS.items()):
+            if not isinstance(entry, dict):
+                continue
+            if not (entry.get("warm") and entry.get("center_released")):
+                continue
+            try:
+                eg = {int(g) for g in (entry.get("gpus") or [])}
+            except Exception:
+                continue
+            if eg & target:
+                out.append((key, copy.deepcopy(entry)))
+    return out
+
+
+def _img_evict_warm_gpus(gpus, timeout=300.0, keep_domain=None):
+    """清理目标卡上旧 IMG/VID 热组（不依赖中心旧租约；release 404 容忍）。"""
+    target = sorted({int(g) for g in (gpus or [])
+                     if not isinstance(g, bool) and int(g) >= 0})
+    keep = str(keep_domain or "").strip().upper()
+    deadline = time.time() + max(1.0, float(timeout))
+    cleared = []
+    while True:
+        found = None
+        with _IMG_GROUP_RELEASE_LOCK:
+            with _IMG_GROUPS_LOCK:
+                for key, entry in list(_IMG_GROUPS.items()):
+                    if not isinstance(entry, dict):
+                        continue
+                    if not (entry.get("warm") and entry.get("center_released")):
+                        continue
+                    try:
+                        eg = {int(g) for g in (entry.get("gpus") or [])}
+                    except Exception:
+                        continue
+                    if not (eg & set(target)):
+                        continue
+                    if keep and str(entry.get("domain") or "IMG").upper() == keep:
+                        continue
+                    if not _group_idle_int_zero(entry, ("model_users",)):
+                        raise HTTPException(503, "IMG/VID 热组仍有在途任务，无法清理")
+                    lid = str(entry.get("id") or "")
+                    ep = int(entry.get("epoch") or 0)
+                    if not lid:
+                        continue
+                    entry["warm"] = False
+                    entry["center_released"] = False
+                    entry["warm_pending"] = False
+                    entry["accepting"] = False
+                    entry["releasing"] = True
+                    entry["stopping"] = True
+                    entry["release_pending"] = True
+                    entry["release_reason"] = "warm_evict"
+                    entry["idle_since"] = None
+                    _img_group_bump_locked(entry)
+                    found = (key, lid, ep, copy.deepcopy(entry))
+                    break
+        if found is None:
+            break
+        key, lid, ep, snap = found
+        try:
+            stop_res = _img_group_release_stop_step(lid, ep, key)
+        except Exception:
+            logger.warning("IMG/VID 热组停止失败 %s:%s", lid, ep,
+                           exc_info=True)
+            stop_res = _IMG_STOP_FAILED
+        ok = False
+        if stop_res in (_IMG_STOP_OK, _IMG_STOP_ALREADY,
+                        _IMG_STOP_NOT_APPLICABLE):
+            try:
+                ok = bool(_img_group_release_current(lid, ep))
+            except Exception:
+                logger.warning("IMG/VID 热组清理失败 %s:%s", lid, ep,
+                               exc_info=True)
+        if not ok:
+            try:
+                _img_group_start_release_retry(snap)
+            except Exception:
+                logger.warning("IMG/VID 热组清理重试启动失败", lid,
+                               exc_info=True)
+            while time.time() < deadline:
+                with _IMG_GROUPS_LOCK:
+                    cur = _img_group_lookup_locked(lid, ep)
+                    if cur is None:
+                        ok = True
+                        break
+                time.sleep(0.1)
+        if not ok:
+            raise HTTPException(503, f"IMG/VID 热缓存清理失败或超时: {lid}")
+        cleared.append(lid)
+    if cleared and not _img_group_gpus_clear(target):
+        raise HTTPException(503, "IMG/VID 热缓存清理后目标 GPU 仍有图像进程")
+    return cleared
+
+
+def _asr_warm_entries_on_gpus(gpus):
+    target = {int(g) for g in (gpus or [])
+              if not isinstance(g, bool) and int(g) >= 0}
+    if not target:
+        return []
+    out = []
+    with _ASR_GROUPS_LOCK:
+        for key, entry in list(_ASR_GROUPS.items()):
+            if not isinstance(entry, dict):
+                continue
+            if not (entry.get("warm") and entry.get("center_released")):
+                continue
+            try:
+                eg = {int(g) for g in (entry.get("gpus") or [])}
+            except Exception:
+                continue
+            if eg & target:
+                out.append((key, copy.deepcopy(entry)))
+    return out
+
+
+def _asr_evict_warm_gpus(gpus, timeout=300.0):
+    """清理目标卡上 ASR 热组（组作用域卸载/核验，旧租约 release 404 容忍）。"""
+    target = sorted({int(g) for g in (gpus or [])
+                     if not isinstance(g, bool) and int(g) >= 0})
+    entries = _asr_warm_entries_on_gpus(target)
+    if not entries:
+        return []
+    deadline = time.time() + max(1.0, float(timeout))
+    cleared = []
+    for key, snap in entries:
+        lid = str(snap.get("id") or "")
+        ep = int(snap.get("epoch") or 0)
+        if not lid:
+            continue
+        with _ASR_RELEASE_LOCK:
+            with _ASR_GROUPS_LOCK:
+                cur = _asr_group_lookup_locked(lid, ep)
+                if (not isinstance(cur, dict) or not cur.get("warm")):
+                    continue
+                if not _group_idle_int_zero(cur):
+                    raise HTTPException(503, "ASR 热组仍有在途任务，无法清理")
+                cur["warm"] = False
+                cur["center_released"] = False
+                cur["warm_pending"] = False
+                cur["accepting"] = False
+                cur["stopping"] = True
+                cur["releasing"] = True
+                cur["release_pending"] = True
+                cur["release_reason"] = "warm_evict"
+                cur["idle_since"] = None
+                _asr_group_bump_locked(cur)
+                ev_snap = copy.deepcopy(cur)
+        ok = False
+        try:
+            ok = bool(_asr_group_release_current(lid, ep))
+        except Exception:
+            logger.warning("ASR 热组清理失败 %s:%s", lid, ep, exc_info=True)
+        if not ok:
+            try:
+                _asr_group_start_release_retry(ev_snap)
+            except Exception:
+                logger.warning("ASR 热组清理重试启动失败", lid,
+                               exc_info=True)
+            while time.time() < deadline:
+                with _ASR_GROUPS_LOCK:
+                    cur = _asr_group_lookup_locked(lid, ep)
+                    if cur is None:
+                        ok = True
+                        break
+                time.sleep(0.1)
+        if not ok:
+            raise HTTPException(503, f"ASR 热缓存清理失败或超时: {lid}")
+        cleared.append(lid)
+    return cleared
+
+
+def _gpu_warm_pending_on_gpus(gpus):
+    """目标卡上是否有热退租中心 release 在途（warm_pending）的域组。"""
+    tset = {int(g) for g in (gpus or []) if not isinstance(g, bool)}
+    if not tset:
+        return False
+    try:
+        with _TTS_LEASE_CV:
+            for e in _TTS_GROUPS.values():
+                if not isinstance(e, dict) or not e.get("warm_pending"):
+                    continue
+                if {int(g) for g in (e.get("gpus") or [])} & tset:
+                    return True
+    except Exception:
+        pass
+    try:
+        with _IMG_GROUPS_LOCK:
+            for e in _IMG_GROUPS.values():
+                if not isinstance(e, dict) or not e.get("warm_pending"):
+                    continue
+                if {int(g) for g in (e.get("gpus") or [])} & tset:
+                    return True
+    except Exception:
+        pass
+    try:
+        with _ASR_GROUPS_LOCK:
+            for e in _ASR_GROUPS.values():
+                if not isinstance(e, dict) or not e.get("warm_pending"):
+                    continue
+                if {int(g) for g in (e.get("gpus") or [])} & tset:
+                    return True
+    except Exception:
+        pass
+    return False
+
+
+_GPU_PREPARE_LOCKS = {}
+_GPU_PREPARE_LOCKS_LOCK = threading.Lock()
+
+
+@contextlib.contextmanager
+def _gpu_prepare_locks(gpus):
+    """按 GPU 索引升序串行化 prepare，避免重试/并发交错驱逐与覆盖。"""
+    locks = []
+    with _GPU_PREPARE_LOCKS_LOCK:
+        for g in sorted({int(x) for x in (gpus or [])
+                         if not isinstance(x, bool) and int(x) >= 0}):
+            locks.append(_GPU_PREPARE_LOCKS.setdefault(g, threading.Lock()))
+    for lk in locks:
+        lk.acquire()
+    try:
+        yield
+    finally:
+        for lk in reversed(locks):
+            lk.release()
+
+
+def _gpu_prepare_allowed_gpus():
+    """本节点受管 GPU：实际探测卡 ∩ 本地域配置引用卡 − reserved_gpus。
+
+    配置为空时 fail-closed 返回空（避免未拉取配置/仅探测到卡时误清 GPU2/3）。
+    """
+    try:
+        actual = {int(g) for g in _gpu_indices()}
+    except Exception:
+        actual = set()
+    if not actual:
+        return []
+    configured = set()
+    for key in ("img_models", "tts_models", "asr_models",
+                "ocr_models", "paddleocr_models"):
+        v = _settings.get(key)
+        if not isinstance(v, dict):
+            continue
+        for cfg in v.values():
+            if not isinstance(cfg, dict):
+                continue
+            for g in (cfg.get("gpus") or []):
+                try:
+                    configured.add(int(g))
+                except (TypeError, ValueError):
+                    continue
+    tw = _settings.get("tts_gpu_workers")
+    if isinstance(tw, dict):
+        for k in tw:
+            try:
+                configured.add(int(k))
+            except (TypeError, ValueError):
+                continue
+    reserved = set()
+    for g in (_settings.get("reserved_gpus") or []):
+        try:
+            reserved.add(int(g))
+        except (TypeError, ValueError):
+            continue
+    allowed = (configured & actual) if configured else set()
+    return sorted(allowed - reserved)
+
+
+def _gpu_untracked_aster_gpu_pids(gpus):
+    """目标卡上无账本可解释的 Aster 托管/容器 GPU 进程（含不可读 argv）。"""
+    target = {int(g) for g in (gpus or []) if not isinstance(g, bool)}
+    apps = _gpu_compute_apps_with_mem()
+    if apps is None:
+        return None
+    containers = _docker_running_containers()
+    out = []
+    for pid, idx, _mem in apps:
+        try:
+            pid = int(pid)
+            idx = int(idx)
+        except (TypeError, ValueError):
+            continue
+        if idx not in target or pid in (1, os.getpid()):
+            continue
+        try:
+            cid = _proc_docker_container_id(pid)
+        except Exception:
+            cid = ""
+        if cid:
+            name = None
+            if isinstance(containers, dict):
+                name = containers.get(cid)
+                if name is None:
+                    for cid2, nm in containers.items():
+                        if (len(cid2) >= 12 and len(cid) >= 12
+                                and (cid.startswith(cid2[:12])
+                                     or cid2.startswith(cid[:12]))):
+                            name = nm
+                            break
+            if name is None:
+                # 容器名解析失败 fail-closed：无法排除 Aster 托管容器
+                out.append(pid)
+            elif str(name).startswith(_GPU_CLEAR_ASTER_CONTAINER_PREFIXES):
+                out.append(pid)
+            continue
+        try:
+            argv = _read_proc_argv(pid)
+        except Exception:
+            out.append(pid)
+            continue
+        if not argv:
+            # 不可读 argv 无法排除 Aster 托管：fail-closed 记录
+            out.append(pid)
+        elif _gpu_proc_is_aster_managed(argv, pid=pid) is True:
+            out.append(pid)
+    return sorted(set(out))
+
+
+def _gpu_prepare_for_lease(gpus, domain):
+    """内部 GPU 准备：跨域分配前清理旧域热显存并更新最后域标记（fail-closed）。"""
+    target = sorted({int(g) for g in (gpus or [])
+                     if not isinstance(g, bool) and int(g) >= 0})
+    dom = str(domain or "").strip().upper()
+    if not target:
+        return {"ok": True, "gpus": [], "domain": dom, "cleared": []}
+    if not dom:
+        raise HTTPException(400, "domain 不能为空")
+    if not _gpu_warm_release_effective():
+        # 节点 flag 关闭或未收到中心热退租标记：保持旧行为，不做任何清理。
+        return {"ok": True, "skipped": "warm_disabled", "gpus": target,
+                "domain": dom, "cleared_tts": [], "cleared_img": [],
+                "cleared_asr": [], "actions": []}
+    with _gpu_prepare_locks(target):
+        return _gpu_prepare_for_lease_locked(target, dom)
+
+
+def _gpu_has_active_same_domain_group(gpus, dom):
+    """目标卡上是否存在与 dom 同域且未释放的组（活跃同域服务允许复用）。"""
+    tset = {int(g) for g in (gpus or []) if not isinstance(g, bool)}
+    dom = str(dom or "").upper()
+    if not tset or not dom:
+        return False
+    try:
+        with _IMG_GROUPS_LOCK:
+            for e in _IMG_GROUPS.values():
+                if not isinstance(e, dict) or e.get("orphan_only"):
+                    continue
+                if e.get("releasing") or e.get("stopping"):
+                    continue
+                if str(e.get("domain") or "IMG").upper() != dom:
+                    continue
+                if {int(g) for g in (e.get("gpus") or [])} & tset:
+                    return True
+    except Exception:
+        pass
+    if dom == "TTS":
+        try:
+            with _TTS_LEASE_CV:
+                for e in _TTS_GROUPS.values():
+                    if not isinstance(e, dict) or e.get("orphan_only"):
+                        continue
+                    if e.get("releasing") or e.get("stopping"):
+                        continue
+                    if {int(g) for g in (e.get("gpus") or [])} & tset:
+                        return True
+        except Exception:
+            pass
+    if dom == "ASR":
+        try:
+            with _ASR_GROUPS_LOCK:
+                for e in _ASR_GROUPS.values():
+                    if not isinstance(e, dict) or e.get("orphan_only"):
+                        continue
+                    if e.get("releasing") or e.get("stopping"):
+                        continue
+                    if {int(g) for g in (e.get("gpus") or [])} & tset:
+                        return True
+        except Exception:
+            pass
+    return False
+
+
+def _gpu_prepare_for_lease_locked(target, dom):
+    # 中心 release 与 waiter 派发同一临界区内完成：新 placement 的 prepare 可能
+    # 早于本节点收到旧 release 响应并置 warm。等待在途 warm_pending 收敛（覆盖
+    # 节点 release HTTP 15s 超时），避免误判活跃租约或漏清理。
+    settle_deadline = time.time() + 16.0
+    while time.time() < settle_deadline and _gpu_warm_pending_on_gpus(target):
+        time.sleep(0.05)
+    active = _gpu_active_lease_domains(target) - {dom}
+    if active:
+        raise HTTPException(503, "目标 GPU 仍有其它域活跃租约")
+    budget_deadline = time.time() + 300.0
+
+    def _left():
+        return max(1.0, budget_deadline - time.time())
+
+    warm_tts = _tts_warm_entries_on_gpus(target)
+    cleared_tts = []
+    if warm_tts and dom != "TTS":
+        cleared_tts = _tts_evict_warm_gpus(target, timeout=_left())
+    warm_img = _img_warm_entries_on_gpus(target)
+    cleared_img = []
+    if any(str(e.get("domain") or "IMG").upper() != dom
+           for _k, e in warm_img):
+        cleared_img = _img_evict_warm_gpus(
+            target, timeout=_left(),
+            keep_domain=dom if dom in ("IMG", "VID") else None)
+    warm_asr = _asr_warm_entries_on_gpus(target)
+    cleared_asr = []
+    if warm_asr and dom != "ASR":
+        cleared_asr = _asr_evict_warm_gpus(target, timeout=_left())
+    with _GPU_LAST_DOMAIN_LOCK:
+        prev = [_GPU_LAST_DOMAIN.get(g) for g in target]
+    same_domain = all(p == dom for p in prev)
+    warm_same = (
+        bool(warm_tts and dom == "TTS")
+        or any(str(e.get("domain") or "IMG").upper() == dom
+               for _k, e in warm_img)
+        or bool(warm_asr and dom == "ASR"))
+    if warm_same:
+        same_domain = True
+    # 同域保留热缓存；否则不得残留无账本 Aster 托管进程（重启孤儿 fail-closed）。
+    active_same = _gpu_has_active_same_domain_group(target, dom)
+    allow_active_same = warm_same or active_same
+    check_untracked = not allow_active_same and not (
+        same_domain and dom in ("OCR", "PADDLEOCR"))
+    if check_untracked:
+        untracked = _gpu_untracked_aster_gpu_pids(target)
+        if untracked is None:
+            if _gpu_probe_required():
+                raise HTTPException(503, "GPU 占用探针不可用，无法确认无旧域进程")
+        elif untracked:
+            logger.warning("GPU 准备发现未跟踪 Aster 进程 gpus=%s pids=%s",
+                           target, untracked)
+            raise HTTPException(503, "目标 GPU 仍有未跟踪的 Aster 进程，拒绝复用")
+    actions = []
+    # OCR/PADDLEOCR 由外部控制器管理容器生命周期：prepare 只清理 Aster 热组，
+    # 绝不调用外部 unload/stop/kill，避免打断自身或其它 GPU 的 OCR/PA 引擎。
+    # 同域无 warm/活跃组保留时仍做残留探测清理，避免易失 last_domain 误跳过。
+    if not allow_active_same and dom not in ("OCR", "PADDLEOCR"):
+        res = _gpu_clear_unleased_external(target)
+        if not res.get("ok"):
+            logger.warning("GPU 准备清理未租约外部进程失败 gpus=%s res=%s",
+                           target, res)
+            raise HTTPException(503, "清理未租约 GPU 进程失败")
+        actions = res.get("actions") or []
+    with _GPU_LAST_DOMAIN_LOCK:
+        for g in target:
+            _GPU_LAST_DOMAIN[g] = dom
+    if cleared_tts or cleared_img or cleared_asr:
+        logger.info("GPU 热缓存清理 gpus=%s domain=%s tts=%s img=%s asr=%s",
+                    target, dom, cleared_tts, cleared_img, cleared_asr)
+    return {"ok": True, "gpus": target, "domain": dom,
+            "cleared_tts": cleared_tts, "cleared_img": cleared_img,
+            "cleared_asr": cleared_asr, "actions": actions}
+
+
 def _gpu_clear_for_lease(gpus, domain=None):
     """仅在域切换时清理目标卡未租约外部进程；同域已有缓存/租约直接复用。
 
@@ -35090,7 +36176,14 @@ def _gpu_clear_for_lease(gpus, domain=None):
     if not target:
         return {"ok": True, "actions": []}
     if not dom:
-        # 缺少 domain 的旧调用保持 fail-closed 清理，不静默跳过
+        # 缺少 domain 的旧调用保持 fail-closed 清理，不静默跳过；同时驱逐热组
+        if _gpu_warm_release_effective():
+            if _tts_warm_entries_on_gpus(target):
+                _tts_evict_warm_gpus(target)
+            if _img_warm_entries_on_gpus(target):
+                _img_evict_warm_gpus(target)
+            if _asr_warm_entries_on_gpus(target):
+                _asr_evict_warm_gpus(target)
         res = _gpu_clear_unleased_external(target)
         if not res.get("ok"):
             raise HTTPException(
@@ -35103,6 +36196,19 @@ def _gpu_clear_for_lease(gpus, domain=None):
     active = _gpu_active_lease_domains(target)
     if active - {dom}:
         return {"ok": True, "actions": [], "skipped": "existing_other_lease"}
+    if _gpu_warm_release_effective():
+        if _tts_warm_entries_on_gpus(target) and dom != "TTS":
+            _tts_evict_warm_gpus(target)
+        if _img_warm_entries_on_gpus(target):
+            _img_evict_warm_gpus(
+                target, keep_domain=dom if dom in ("IMG", "VID") else None)
+        if _asr_warm_entries_on_gpus(target) and dom != "ASR":
+            _asr_evict_warm_gpus(target)
+    if dom in ("OCR", "PADDLEOCR"):
+        with _GPU_LAST_DOMAIN_LOCK:
+            for g in target:
+                _GPU_LAST_DOMAIN[g] = dom
+        return {"ok": True, "actions": [], "skipped": "external_domain"}
     try:
         res = _gpu_clear_unleased_external(target)
     except HTTPException:
@@ -35202,7 +36308,9 @@ def _tts_group_release_once(entry):
         if cur.get("users") or cur.get("active") or cur.get("pending"):
             raise RuntimeError("TTS 组仍存在在途引用，禁止释放")
         snap = copy.deepcopy(cur)
-        center_released_now = (cur.get("center_released") is True)
+        center_released_now = (
+            cur.get("center_released") is True
+            and not cur.get("warm") and not cur.get("warm_pending"))
         resume_tokens = []
         if center_released_now:
             for tok in _tts_hold_token_records(cur):
@@ -37306,6 +38414,63 @@ def _img_adopt_placement(request, domain, model=None, backend=None):
             entry = None
             probe_snap = None
             with _IMG_GROUPS_LOCK:
+                if _gpu_warm_release_effective():
+                    meta_gpus = sorted(int(g) for g in meta["gpus"])
+                    wm = None
+                    for wk, other in list(_IMG_GROUPS.items()):
+                        if not isinstance(other, dict):
+                            continue
+                        if not (other.get("warm") and other.get("center_released")):
+                            continue
+                        if (other.get("orphan_only") or other.get("stopping")
+                                or other.get("releasing")
+                                or other.get("stop_in_progress")):
+                            continue
+                        if other.get("domain") != dom:
+                            continue
+                        if other.get("group_id") != meta["group_id"]:
+                            continue
+                        if sorted(int(g) for g in (other.get("gpus") or [])) != meta_gpus:
+                            continue
+                        if (str(other.get("id") or "") == lid
+                                and int(other.get("epoch") or 0) == int(ep)):
+                            continue
+                        wm = (wk, other)
+                        break
+                    if wm is not None:
+                        wk, other = wm
+                        if any(isinstance(e, dict)
+                               and str(e.get("id") or "") == lid
+                               for e in _IMG_GROUPS.values()):
+                            raise _ImgAdoptUncertain(409, "同 lease_id 已存在其它条目")
+                        old_key = _img_group_key(other) or wk
+                        _IMG_GROUPS.pop(wk, None)
+                        if old_key != wk:
+                            _IMG_GROUPS.pop(old_key, None)
+                        _IMG_GROUP_THREADS.pop(old_key, None)
+                        ev = _IMG_GROUP_STOP.pop(old_key, None)
+                        if ev is not None:
+                            ev.set()
+                        other["id"] = lid
+                        other["epoch"] = int(ep)
+                        other["expires"] = float(exp)
+                        other["placement_id"] = str(pid or other.get("placement_id") or "")
+                        other.pop("_store_key", None)
+                        other["warm"] = False
+                        other["center_released"] = False
+                        other["warm_pending"] = False
+                        other["accepting"] = True
+                        other["stopping"] = False
+                        other["releasing"] = False
+                        other["release_pending"] = False
+                        other["release_reason"] = None
+                        other["stop_in_progress"] = False
+                        other["yielding"] = False
+                        other["yielding_to"] = None
+                        other.pop("_yield_prev_accepting", None)
+                        other["idle_since"] = None
+                        _IMG_GROUPS[lid] = other
+                        _img_group_bump_locked(other)
                 same_lid = [e for e in _IMG_GROUPS.values()
                             if isinstance(e, dict)
                             and str(e.get("id") or "") == lid]
@@ -37374,6 +38539,10 @@ def _img_adopt_placement(request, domain, model=None, backend=None):
                     entry["accepting"] = True
                     # 新请求复用：取消空闲 15 秒退租计时
                     entry["idle_since"] = None
+                    if entry.get("warm"):
+                        entry["warm"] = False
+                        entry["center_released"] = False
+                        entry["warm_pending"] = False
                     _img_group_cancel_release_retry_locked(entry)
                     entry["stopping"] = False
                     entry["releasing"] = False
@@ -37594,6 +38763,89 @@ def _img_group_release_ref(lease_id, model=None):
         _img_group_start_release_retry(ready)
 
 
+def _img_group_warm_release_current(lid, ep, idle_at=None, now=None):
+    """IMG/VID 空闲退租改为只释放中心租约，保留驻留服务/显存（热缓存）。"""
+    lid = str(lid)
+    ep_v = int(ep)
+    with _IMG_GROUP_RELEASE_LOCK:
+        with _IMG_GROUPS_LOCK:
+            cur = _img_group_lookup_locked(lid, ep_v)
+            if not isinstance(cur, dict) or cur.get("orphan_only"):
+                return False
+            if (cur.get("warm") or cur.get("center_released")
+                    or cur.get("releasing") or cur.get("stopping")
+                    or cur.get("release_pending")
+                    or cur.get("stop_in_progress")
+                    or cur.get("yielding")):
+                return False
+            if cur.get("accepting", True) is False:
+                return False
+            if not _group_idle_int_zero(cur, ("model_users",)):
+                return False
+            if idle_at is not None:
+                cur_idle = cur.get("idle_since")
+                if (isinstance(cur_idle, bool)
+                        or not isinstance(cur_idle, (int, float))
+                        or float(cur_idle) != float(idle_at)
+                        or (time.monotonic() if now is None else float(now))
+                        - float(cur_idle) < float(_GROUP_IDLE_RELEASE_S)):
+                    return False
+            cur["accepting"] = False
+            cur["warm_pending"] = True
+            cur["idle_since"] = None
+            _img_group_stop_keepalive_locked(cur)
+            _img_group_bump_locked(cur)
+            snap = copy.deepcopy(cur)
+            gpus = list(cur.get("gpus") or [])
+            dom = str(cur.get("domain") or "IMG").upper()
+        try:
+            _img_center_release_group_lease(snap)
+        except Exception:
+            restore = False
+            with _IMG_GROUPS_LOCK:
+                cur = _img_group_lookup_locked(lid, ep_v)
+                if (cur is not None and cur.get("warm_pending")
+                        and not cur.get("releasing")
+                        and not cur.get("stopping")):
+                    cur["warm_pending"] = False
+                    cur["accepting"] = True
+                    cur["idle_since"] = time.monotonic()
+                    _img_group_bump_locked(cur)
+                    restore = True
+            if restore:
+                try:
+                    _img_group_start_renewer(snap)
+                except Exception:
+                    pass
+            logger.warning("IMG/VID 热退租中心 release 失败 %s:%s",
+                           lid, ep_v, exc_info=True)
+            return False
+        with _IMG_GROUPS_LOCK:
+            cur = _img_group_lookup_locked(lid, ep_v)
+            if (cur is None or not cur.get("warm_pending")
+                    or cur.get("releasing") or cur.get("stopping")):
+                return False
+            cur["yielding"] = False
+            cur["yielding_to"] = None
+            cur.pop("_yield_prev_accepting", None)
+            cur["warm"] = True
+            cur["center_released"] = True
+            cur["warm_pending"] = False
+            cur["accepting"] = False
+            cur["stopping"] = False
+            cur["releasing"] = False
+            cur["release_pending"] = False
+            cur["release_reason"] = None
+            cur["stop_in_progress"] = False
+            cur["idle_since"] = None
+            _img_group_bump_locked(cur)
+            gpus = list(cur.get("gpus") or gpus)
+            dom = str(cur.get("domain") or dom).upper()
+    _gpu_mark_last_domain(gpus, dom)
+    _gpu_warm_mark_active()
+    return True
+
+
 def _img_idle_release_sweep(now=None):
     """统一整组空闲退租扫描（IMG/VID 共用）。
 
@@ -37608,6 +38860,7 @@ def _img_idle_release_sweep(now=None):
         grace = 15.0
     now = time.monotonic() if now is None else float(now)
     ready = []
+    warm_ready = []
     # 锁序：与 adopt/release_current 一致先取释放锁再取域锁，保证中心 adopt
     # 调用窗口内 sweeper 不会把正在被复用的空闲组置为 releasing。
     with _IMG_GROUP_RELEASE_LOCK:
@@ -37636,6 +38889,11 @@ def _img_idle_release_sweep(now=None):
                     continue
                 if now - float(idle_since) < grace:
                     continue
+                if _gpu_warm_release_effective() and not entry.get("yielding"):
+                    warm_ready.append((str(entry.get("id") or ""),
+                                       int(entry.get("epoch") or 0),
+                                       float(idle_since)))
+                    continue
                 entry["accepting"] = False
                 entry["releasing"] = True
                 entry["stopping"] = True
@@ -37646,12 +38904,20 @@ def _img_idle_release_sweep(now=None):
                 _img_group_bump_locked(entry)
                 _img_group_stop_keepalive_locked(entry)
                 ready.append(copy.deepcopy(entry))
+    warm_count = 0
+    for lid, ep, idle_at in warm_ready:
+        try:
+            if _img_group_warm_release_current(lid, ep, idle_at=idle_at,
+                                               now=now):
+                warm_count += 1
+        except Exception:
+            logger.warning("IMG/VID 热退租失败 %s:%s", lid, ep, exc_info=True)
     for item in ready:
         try:
             _img_group_start_release_retry(item)
         except Exception:
             logger.warning("IMG/VID 空闲组释放重试启动失败", exc_info=True)
-    return len(ready)
+    return len(ready) + warm_count
 
 
 def _img_group_mark_started(lease_id=None, epoch=None):
@@ -38279,7 +39545,7 @@ def _img_groups_converge_config():
 
 
 _IMG_CONFIG_RELEASE_REASONS = frozenset(("config_changed", "config_disabled"))
-_IMG_IDLE_RELEASE_REASONS = frozenset(("idle",))
+_IMG_IDLE_RELEASE_REASONS = frozenset(("idle", "warm_evict"))
 _IMG_REVOKED_RELEASE_REASONS = frozenset(("revoked",))
 _IMG_STOP_RELEASE_REASONS = (
     _IMG_CONFIG_RELEASE_REASONS | _IMG_IDLE_RELEASE_REASONS
@@ -40172,6 +41438,68 @@ def _asr_group_install_adopt_locked(d, meta, server_id=""):
         return existing
     if _asr_group_lookup_locked(lid, ep) is not None:
         raise HTTPException(503, "ASR 组已停止新放置")
+    warm_match = None
+    if _gpu_warm_release_effective():
+        meta_gpus = sorted(int(g) for g in (meta.get("gpus") or []))
+        for wk, other in list(_ASR_GROUPS.items()):
+            if not isinstance(other, dict):
+                continue
+            if not (other.get("warm") and other.get("center_released")):
+                continue
+            if (other.get("orphan_only") or other.get("stopping")
+                    or other.get("releasing")
+                    or other.get("release_pending")):
+                continue
+            if int(other.get("users") or 0) != 0:
+                continue
+            if other.get("group_id") != meta["group_id"]:
+                continue
+            if sorted(int(g) for g in (other.get("gpus") or [])) != meta_gpus:
+                continue
+            warm_match = (wk, other)
+            break
+    if warm_match is not None:
+        wk, other = warm_match
+        if any(isinstance(e, dict) and str(e.get("id") or "") == lid
+               for e in _ASR_GROUPS.values()):
+            raise _asr_group_orphan_conflict_locked(
+                meta, lid, ep, exp, "同 lease 已存在其它条目",
+                server_id=server_id)
+        old_key = _asr_group_key(other) or wk
+        _ASR_GROUPS.pop(wk, None)
+        if old_key != wk:
+            _ASR_GROUPS.pop(old_key, None)
+        _ASR_GROUP_THREADS.pop(old_key, None)
+        ev = _ASR_GROUP_STOP.pop(old_key, None)
+        if ev is not None:
+            ev.set()
+        other["id"] = lid
+        other["epoch"] = int(ep)
+        other["expires"] = max(float(other.get("expires") or 0.0), exp)
+        if server_id:
+            other["server_id"] = server_id
+        other["placement_id"] = str(
+            meta.get("placement_id") or other.get("placement_id") or "")
+        other.pop("_store_key", None)
+        other["warm"] = False
+        other["center_released"] = False
+        other["warm_pending"] = False
+        other["accepting"] = True
+        other["stopping"] = False
+        other["releasing"] = False
+        other["release_pending"] = False
+        other["release_reason"] = None
+        other["superseded_by"] = None
+        other["yielding"] = False
+        other["yielding_to"] = None
+        other.pop("_yield_prev_accepting", None)
+        other["idle_since"] = None
+        other["users"] = 1
+        _ASR_GROUPS[lid] = other
+        _asr_entry_merge_profile_locked(
+            other, meta["model"], _asr_meta_profile(meta))
+        _asr_group_bump_locked(other)
+        return other
     for other in list(_ASR_GROUPS.values()):
         if other.get("orphan_only"):
             continue
@@ -40631,6 +41959,94 @@ def _asr_group_release_ref(lease_id):
         _asr_group_start_release_retry(ready)
 
 
+def _asr_group_warm_release_current(lid, ep, idle_at=None, now=None):
+    """ASR 空闲退租改为只释放中心租约，保留网关 worker/显存（热缓存）。"""
+    lid = str(lid)
+    ep_v = int(ep)
+    gpus = []
+    failure = None
+    with _ASR_RELEASE_LOCK:
+        with _ASR_GROUPS_LOCK:
+            cur = _asr_group_lookup_locked(lid, ep_v)
+            if not isinstance(cur, dict) or cur.get("orphan_only"):
+                return False
+            if (cur.get("warm") or cur.get("center_released")
+                    or cur.get("releasing") or cur.get("stopping")
+                    or cur.get("release_pending") or cur.get("yielding")):
+                return False
+            if cur.get("accepting", True) is False:
+                return False
+            if not _group_idle_int_zero(cur):
+                return False
+            if idle_at is not None:
+                cur_idle = cur.get("idle_since")
+                if (isinstance(cur_idle, bool)
+                        or not isinstance(cur_idle, (int, float))
+                        or float(cur_idle) != float(idle_at)
+                        or (time.monotonic() if now is None else float(now))
+                        - float(cur_idle) < float(_GROUP_IDLE_RELEASE_S)):
+                    return False
+            cur["accepting"] = False
+            cur["warm_pending"] = True
+            cur["idle_since"] = None
+            _asr_group_stop_keepalive_locked(cur)
+            _asr_group_bump_locked(cur)
+            snap = copy.deepcopy(cur)
+            gpus = list(cur.get("gpus") or [])
+        try:
+            _center_lease_post(
+                "/api/cluster/lease/release",
+                {"lease_id": lid, "epoch": ep_v, "domain": "ASR"},
+                timeout=15)
+        except urllib.error.HTTPError as e:
+            if e.code != 404:
+                failure = f"HTTP {e.code}"
+        except Exception as e:
+            failure = str(e)[:160]
+        if failure is not None:
+            restore = False
+            with _ASR_GROUPS_LOCK:
+                cur = _asr_group_lookup_locked(lid, ep_v)
+                if (cur is not None and cur.get("warm_pending")
+                        and not cur.get("releasing")
+                        and not cur.get("stopping")):
+                    cur["warm_pending"] = False
+                    cur["accepting"] = True
+                    cur["idle_since"] = time.monotonic()
+                    _asr_group_bump_locked(cur)
+                    restore = True
+            if restore:
+                try:
+                    _asr_group_start_renewer(snap)
+                except Exception:
+                    pass
+            logger.warning("ASR 热退租中心 release 失败 %s:%s: %s",
+                           lid, ep_v, failure)
+            return False
+        with _ASR_GROUPS_LOCK:
+            cur = _asr_group_lookup_locked(lid, ep_v)
+            if (cur is None or not cur.get("warm_pending")
+                    or cur.get("releasing") or cur.get("stopping")):
+                return False
+            cur["yielding"] = False
+            cur["yielding_to"] = None
+            cur.pop("_yield_prev_accepting", None)
+            cur["warm"] = True
+            cur["center_released"] = True
+            cur["warm_pending"] = False
+            cur["accepting"] = False
+            cur["stopping"] = False
+            cur["releasing"] = False
+            cur["release_pending"] = False
+            cur["release_reason"] = None
+            cur["idle_since"] = None
+            _asr_group_bump_locked(cur)
+            gpus = list(cur.get("gpus") or gpus)
+    _gpu_mark_last_domain(gpus, "ASR")
+    _gpu_warm_mark_active()
+    return True
+
+
 def _asr_idle_release_sweep(now=None):
     """统一整组空闲退租扫描（ASR）。
 
@@ -40644,6 +42060,7 @@ def _asr_idle_release_sweep(now=None):
         grace = 15.0
     now = time.monotonic() if now is None else float(now)
     ready = []
+    warm_ready = []
     # 锁序：与 adopt/release_current 一致先取释放锁再取域锁，避免在 adopt
     # 中心调用窗口内反杀正在复用的组。
     with _ASR_RELEASE_LOCK:
@@ -40671,6 +42088,11 @@ def _asr_idle_release_sweep(now=None):
                     continue
                 if now - float(idle_since) < grace:
                     continue
+                if _gpu_warm_release_effective() and not entry.get("yielding"):
+                    warm_ready.append((str(entry.get("id") or ""),
+                                       int(entry.get("epoch") or 0),
+                                       float(idle_since)))
+                    continue
                 entry["accepting"] = False
                 entry["stopping"] = True
                 entry["releasing"] = True
@@ -40680,15 +42102,23 @@ def _asr_idle_release_sweep(now=None):
                 _asr_group_bump_locked(entry)
                 _asr_group_stop_keepalive_locked(entry)
                 ready.append(copy.deepcopy(entry))
+    warm_count = 0
+    for lid, ep, idle_at in warm_ready:
+        try:
+            if _asr_group_warm_release_current(lid, ep, idle_at=idle_at,
+                                               now=now):
+                warm_count += 1
+        except Exception:
+            logger.warning("ASR 热退租失败 %s:%s", lid, ep, exc_info=True)
     for item in ready:
         try:
             _asr_group_start_release_retry(item)
         except Exception:
             logger.warning("ASR 空闲组释放重试启动失败", exc_info=True)
-    if ready:
+    if ready or warm_count:
         with _cond:
             _cond.notify_all()
-    return len(ready)
+    return len(ready) + warm_count
 
 
 def _asr_groups_mark_unloaded(gpus=None):
@@ -40710,6 +42140,11 @@ def _asr_groups_mark_unloaded(gpus=None):
             if target is not None and not (
                     set(int(g) for g in (entry.get("gpus") or [])) & target):
                 continue
+            if (entry.get("warm") or entry.get("center_released")
+                    or entry.get("warm_pending")):
+                entry["warm"] = False
+                entry["center_released"] = False
+                entry["warm_pending"] = False
             entry["accepting"] = False
             entry["stopping"] = True
             entry["releasing"] = True
@@ -45001,6 +46436,47 @@ async def api_internal_image_release(request: Request):
         return await run_in_threadpool(_image_release_core, gpus=gpus,
                                        domain=domain)
     return await run_in_threadpool(_image_release_core, gpus=gpus)
+
+
+@app.post("/api/internal/gpu/prepare")
+async def api_internal_gpu_prepare(request: Request):
+    """内部接口：中心放置完成后、新域使用目标 GPU 前清理旧域热显存。"""
+    _internal_node_auth(request)
+    _require_local(request)
+    payload = await _cluster_object_read_json(request)
+    extra = set(payload) - {"gpus", "domain", "model"}
+    if extra:
+        raise HTTPException(400, "请求体包含不支持的字段")
+    raw_gpus = payload.get("gpus")
+    if (not isinstance(raw_gpus, list) or not raw_gpus or len(raw_gpus) > 64):
+        raise HTTPException(400, "gpus 必须是非空数组")
+    gpus = []
+    for g in raw_gpus:
+        if isinstance(g, bool) or not isinstance(g, int) or g < 0:
+            raise HTTPException(400, "gpus 非法")
+        if g not in gpus:
+            gpus.append(g)
+    domain = str(payload.get("domain") or "").strip().upper()
+    if domain not in _DOMAINS:
+        raise HTTPException(400, "domain 非法")
+    raw_model = payload.get("model", "")
+    if raw_model is None:
+        raw_model = ""
+    if not isinstance(raw_model, str):
+        raise HTTPException(400, "model 非法")
+    model = raw_model.strip()
+    if len(model) > 128 or any(ord(c) < 32 or ord(c) == 127 for c in model):
+        raise HTTPException(400, "model 非法")
+    _gpu_note_center_warm(request)
+    if not _gpu_warm_release_effective():
+        return {"ok": True, "skipped": "warm_disabled", "gpus": sorted(gpus),
+                "domain": domain, "cleared_tts": [], "cleared_img": [],
+                "cleared_asr": [], "actions": []}
+    allowed = _gpu_prepare_allowed_gpus()
+    if not allowed or any(g not in allowed for g in gpus):
+        raise HTTPException(403, "gpus 不在本机受管范围")
+    return await run_in_threadpool(
+        _gpu_prepare_for_lease, sorted(gpus), domain)
 
 
 @app.post("/api/image/release")

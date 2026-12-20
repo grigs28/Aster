@@ -797,7 +797,8 @@ def make_bff_row(method, path, domain_rules):
         return _asr_row(method, path)
     if path == "/api/internal/tts/voice-probe":
         return _node_local_row(method, path, "TTS")
-    if path in {"/api/config/status", "/api/internal/preload"}:
+    if path in {"/api/config/status", "/api/internal/preload",
+                "/api/internal/gpu/prepare"}:
         return _node_local_row(method, path, "MULTI")
     if path == "/api/internal/image/release":
         return _node_local_row(method, path, "IMG")

@@ -303,3 +303,29 @@ def test_gpu_parse_loopback_listen_rejects_non_loopback():
         "127.0.0.1:7870/path") is None
     assert imagehub._gpu_parse_loopback_listen(
         "user@127.0.0.1:7870") is None
+
+
+def test_clear_external_unrecognized_container_is_protected(monkeypatch):
+    """未知/共享容器（如 vLLM）不得被 stop/kill；fail-closed 报告残留。"""
+    state = {"stopped": False, "killed": False}
+
+    def fake_run(cmd, *a, **k):
+        if "stop" in cmd:
+            state["stopped"] = True
+        if "kill" in cmd:
+            state["killed"] = True
+        raise AssertionError("不得操作未知容器")
+
+    monkeypatch.setattr(imagehub, "_gpu_compute_apps_with_mem",
+                        lambda: [(500, 0, 7000)])
+    monkeypatch.setattr(imagehub, "_proc_docker_container_id",
+                        lambda pid: "cid-vllm")
+    monkeypatch.setattr(imagehub, "_docker_running_containers",
+                        lambda: {"cid-vllm": "vllm-qwen36"})
+    monkeypatch.setattr(imagehub, "_proc_is_kernel_or_zombie",
+                        lambda pid: False)
+    monkeypatch.setattr(imagehub.subprocess, "run", fake_run)
+    res = imagehub._gpu_clear_unleased_external(
+        [0], unload_wait_s=0, stop_wait_s=0, kill_wait_s=0)
+    assert res["ok"] is False
+    assert not state["stopped"] and not state["killed"]
