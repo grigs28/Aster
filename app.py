@@ -36022,6 +36022,67 @@ def _gpu_untracked_aster_gpu_pids(gpus):
     return sorted(set(out))
 
 
+def _gpu_any_warm_on_gpus(gpus):
+    return bool(_tts_warm_entries_on_gpus(gpus)
+                or _img_warm_entries_on_gpus(gpus)
+                or _asr_warm_entries_on_gpus(gpus))
+
+
+def _gpu_warm_exact_reusable(entries, dom, target, default_domain):
+    """热缓存仅当域一致且 GPU 集合完全等于本次 placement 目标时保留复用。"""
+    tset = {int(g) for g in (target or []) if not isinstance(g, bool)}
+    if not entries or not tset:
+        return False
+    dom = str(dom or "").upper()
+    for _k, e in entries:
+        if not isinstance(e, dict):
+            return False
+        ed = str(e.get("domain") or default_domain).upper()
+        if ed != dom:
+            return False
+        try:
+            eg = {int(g) for g in (e.get("gpus") or [])}
+        except (TypeError, ValueError):
+            return False
+        if eg != tset:
+            return False
+    return True
+
+
+def _gpu_evict_warm_for_target(target, dom, allow_keep=True):
+    """按精确 GPU 集合判断保留同域热组，否则驱逐目标卡上全部热组。
+
+    返回 (cleared_tts, cleared_img, cleared_asr, kept_tts, kept_img, kept_asr)；
+    清理不依赖 flag/中心标记（flag 只控制是否创建新 warm），避免残留热显存
+    在开关失效后变成不可见占用。开关未生效（allow_keep=False）时不保留任何
+    warm（adopt 也不会复用，保留会阻塞新租约）。"""
+    deadline = time.time() + 300.0
+
+    def _left():
+        return max(1.0, deadline - time.time())
+
+    warm_tts = _tts_warm_entries_on_gpus(target)
+    tts_ok = allow_keep and _gpu_warm_exact_reusable(
+        warm_tts, dom, target, "TTS")
+    cleared_tts = []
+    if warm_tts and not tts_ok:
+        cleared_tts = _tts_evict_warm_gpus(target, timeout=_left())
+    warm_img = _img_warm_entries_on_gpus(target)
+    img_ok = allow_keep and _gpu_warm_exact_reusable(
+        warm_img, dom, target, "IMG")
+    cleared_img = []
+    if warm_img and not img_ok:
+        cleared_img = _img_evict_warm_gpus(target, timeout=_left(),
+                                           keep_domain=None)
+    warm_asr = _asr_warm_entries_on_gpus(target)
+    asr_ok = allow_keep and _gpu_warm_exact_reusable(
+        warm_asr, dom, target, "ASR")
+    cleared_asr = []
+    if warm_asr and not asr_ok:
+        cleared_asr = _asr_evict_warm_gpus(target, timeout=_left())
+    return cleared_tts, cleared_img, cleared_asr, tts_ok, img_ok, asr_ok
+
+
 def _gpu_prepare_for_lease(gpus, domain):
     """内部 GPU 准备：跨域分配前清理旧域热显存并更新最后域标记（fail-closed）。"""
     target = sorted({int(g) for g in (gpus or [])
@@ -36031,8 +36092,8 @@ def _gpu_prepare_for_lease(gpus, domain):
         return {"ok": True, "gpus": [], "domain": dom, "cleared": []}
     if not dom:
         raise HTTPException(400, "domain 不能为空")
-    if not _gpu_warm_release_effective():
-        # 节点 flag 关闭或未收到中心热退租标记：保持旧行为，不做任何清理。
+    if not _gpu_warm_release_effective() and not _gpu_any_warm_on_gpus(target):
+        # 节点 flag 关闭/未收到中心标记且无历史热缓存：保持旧行为，不做清理。
         return {"ok": True, "skipped": "warm_disabled", "gpus": target,
                 "domain": dom, "cleared_tts": [], "cleared_img": [],
                 "cleared_asr": [], "actions": []}
@@ -36096,34 +36157,13 @@ def _gpu_prepare_for_lease_locked(target, dom):
     active = _gpu_active_lease_domains(target) - {dom}
     if active:
         raise HTTPException(503, "目标 GPU 仍有其它域活跃租约")
-    budget_deadline = time.time() + 300.0
-
-    def _left():
-        return max(1.0, budget_deadline - time.time())
-
-    warm_tts = _tts_warm_entries_on_gpus(target)
-    cleared_tts = []
-    if warm_tts and dom != "TTS":
-        cleared_tts = _tts_evict_warm_gpus(target, timeout=_left())
-    warm_img = _img_warm_entries_on_gpus(target)
-    cleared_img = []
-    if any(str(e.get("domain") or "IMG").upper() != dom
-           for _k, e in warm_img):
-        cleared_img = _img_evict_warm_gpus(
-            target, timeout=_left(),
-            keep_domain=dom if dom in ("IMG", "VID") else None)
-    warm_asr = _asr_warm_entries_on_gpus(target)
-    cleared_asr = []
-    if warm_asr and dom != "ASR":
-        cleared_asr = _asr_evict_warm_gpus(target, timeout=_left())
+    (cleared_tts, cleared_img, cleared_asr,
+     tts_ok, img_ok, asr_ok) = _gpu_evict_warm_for_target(
+        target, dom, allow_keep=_gpu_warm_release_effective())
     with _GPU_LAST_DOMAIN_LOCK:
         prev = [_GPU_LAST_DOMAIN.get(g) for g in target]
     same_domain = all(p == dom for p in prev)
-    warm_same = (
-        bool(warm_tts and dom == "TTS")
-        or any(str(e.get("domain") or "IMG").upper() == dom
-               for _k, e in warm_img)
-        or bool(warm_asr and dom == "ASR"))
+    warm_same = bool(tts_ok or img_ok or asr_ok)
     if warm_same:
         same_domain = True
     # 同域保留热缓存；否则不得残留无账本 Aster 托管进程（重启孤儿 fail-closed）。
@@ -36177,13 +36217,12 @@ def _gpu_clear_for_lease(gpus, domain=None):
         return {"ok": True, "actions": []}
     if not dom:
         # 缺少 domain 的旧调用保持 fail-closed 清理，不静默跳过；同时驱逐热组
-        if _gpu_warm_release_effective():
-            if _tts_warm_entries_on_gpus(target):
-                _tts_evict_warm_gpus(target)
-            if _img_warm_entries_on_gpus(target):
-                _img_evict_warm_gpus(target)
-            if _asr_warm_entries_on_gpus(target):
-                _asr_evict_warm_gpus(target)
+        if _tts_warm_entries_on_gpus(target):
+            _tts_evict_warm_gpus(target)
+        if _img_warm_entries_on_gpus(target):
+            _img_evict_warm_gpus(target)
+        if _asr_warm_entries_on_gpus(target):
+            _asr_evict_warm_gpus(target)
         res = _gpu_clear_unleased_external(target)
         if not res.get("ok"):
             raise HTTPException(
@@ -36191,19 +36230,16 @@ def _gpu_clear_for_lease(gpus, domain=None):
         return res
     with _GPU_LAST_DOMAIN_LOCK:
         prev = [_GPU_LAST_DOMAIN.get(g) for g in target]
-    if all(p == dom for p in prev):
+    if all(p == dom for p in prev) and not _gpu_any_warm_on_gpus(target):
         return {"ok": True, "actions": [], "skipped": "same_domain"}
     active = _gpu_active_lease_domains(target)
     if active - {dom}:
         return {"ok": True, "actions": [], "skipped": "existing_other_lease"}
-    if _gpu_warm_release_effective():
-        if _tts_warm_entries_on_gpus(target) and dom != "TTS":
-            _tts_evict_warm_gpus(target)
-        if _img_warm_entries_on_gpus(target):
-            _img_evict_warm_gpus(
-                target, keep_domain=dom if dom in ("IMG", "VID") else None)
-        if _asr_warm_entries_on_gpus(target) and dom != "ASR":
-            _asr_evict_warm_gpus(target)
+    # 热组清理不受 flag 门控：flag 只控制创建 warm，历史 warm 必须清除/复用
+    _gpu_evict_warm_for_target(target, dom,
+                               allow_keep=_gpu_warm_release_effective())
+    if all(p == dom for p in prev):
+        return {"ok": True, "actions": [], "skipped": "same_domain"}
     if dom in ("OCR", "PADDLEOCR"):
         with _GPU_LAST_DOMAIN_LOCK:
             for g in target:
@@ -46468,7 +46504,8 @@ async def api_internal_gpu_prepare(request: Request):
     if len(model) > 128 or any(ord(c) < 32 or ord(c) == 127 for c in model):
         raise HTTPException(400, "model 非法")
     _gpu_note_center_warm(request)
-    if not _gpu_warm_release_effective():
+    if (not _gpu_warm_release_effective()
+            and not _gpu_any_warm_on_gpus(gpus)):
         return {"ok": True, "skipped": "warm_disabled", "gpus": sorted(gpus),
                 "domain": domain, "cleared_tts": [], "cleared_img": [],
                 "cleared_asr": [], "actions": []}

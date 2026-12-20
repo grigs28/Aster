@@ -390,3 +390,36 @@ def test_warm_startup_cleanup_keeps_marker_on_tts_or_comfy_residue(
             lambda g: [777] if residue == "comfy" else [])
         imagehub._gpu_warm_startup_cleanup()
         assert marker.exists()
+
+
+def test_warm_reusable_requires_exact_domain_and_gpu_set(monkeypatch):
+    e = ("k", {"domain": "IMG", "gpus": [0, 1]})
+    assert imagehub._gpu_warm_exact_reusable([e], "IMG", [0, 1], "IMG")
+    assert not imagehub._gpu_warm_exact_reusable([e], "VID", [0, 1], "IMG")
+    assert not imagehub._gpu_warm_exact_reusable([e], "IMG", [0], "IMG")
+    assert not imagehub._gpu_warm_exact_reusable([e], "IMG", [0, 1, 2], "IMG")
+
+
+def test_warm_evicted_when_flag_off_for_stale_entries(monkeypatch):
+    monkeypatch.delenv("IMAGEHUB_GPU_WARM_RELEASE", raising=False)
+    monkeypatch.setattr(imagehub, "APP_ROLE", "node")
+    monkeypatch.setitem(imagehub._GPU_WARM_CENTER_SEEN, "at", 0.0)
+    monkeypatch.setattr(imagehub, "_gpu_warm_pending_on_gpus", lambda g: False)
+    monkeypatch.setattr(imagehub, "_gpu_active_lease_domains", lambda g: set())
+    monkeypatch.setattr(
+        imagehub, "_tts_warm_entries_on_gpus",
+        lambda g: [("k", {"gpus": [0], "domain": "TTS"})])
+    monkeypatch.setattr(imagehub, "_img_warm_entries_on_gpus", lambda g: [])
+    monkeypatch.setattr(imagehub, "_asr_warm_entries_on_gpus", lambda g: [])
+    monkeypatch.setattr(imagehub, "_gpu_any_warm_on_gpus", lambda g: True)
+    evicted = []
+    monkeypatch.setattr(
+        imagehub, "_tts_evict_warm_gpus",
+        lambda gpus, timeout=300.0: evicted.append(list(gpus)) or ["k"])
+    monkeypatch.setattr(imagehub, "_gpu_untracked_aster_gpu_pids", lambda g: [])
+    monkeypatch.setattr(imagehub, "_gpu_clear_unleased_external",
+                        lambda gpus: {"ok": True, "actions": []})
+    imagehub._GPU_LAST_DOMAIN.clear()
+    res = imagehub._gpu_prepare_for_lease([0], "TTS")
+    assert res["ok"] is True and res["cleared_tts"] == ["k"]
+    assert evicted == [[0]]
