@@ -1,5 +1,10 @@
 ImageHub
 
+2026-12-21  docs: Aster↔MinerU 热退租联调验收（Aster 0.40.33 / MinerU v1.2.91，无 Aster 代码/版本改动）：
+- 边界/前提：MinerU 侧部署 v1.2.91（`/control/health` 增加 `scoped_unload:true`），Aster 0.40.33 跨卡预检命中后直接走 `POST /control/unload {"gpus":[...]}`；PA 侧已完工不参与本次联调；OCR 与 PADDLEOCR 为独立域；71 GPU0 的 MinerU 优先级规则保持生效；未改 MinerU/PA 控制器或配置。
+- 实测：70 双卡 warm（GPU0 5782MiB/GPU1 5776MiB，容器 mineru-web-0/1 Up）+71 单卡 warm（5721MiB），中心 leases=[]；71 GPU0 首次 OCR 放置时节点 prepare 自动清理该卡 PA warm（`paddle_release=ok:scoped`，PA 不参与）；70 GPU0 TTS prepare 4.79s `mineru_unload=ok:scoped` 仅清 GPU0（5782→7MiB），GPU1/71 保持；70 GPU1 prepare 5.31s 仅清 GPU1（5776→1MiB）；71 同域热复用任务 1.31s（冷加载 28.4s，容器 PID/StartedAt 不变），15s 后 loaded_hot；71 TTS prepare 4.59s `mineru_unload=ok:scoped`（5721→1MiB）；busy 409 下 prepare 0.26s fail-closed 503（`mineru_unload=busy`），容器/显存/GPU1 保持且在途任务正常 completed；最终 70 GPU0 7MiB/GPU1 1MiB、71 GPU0 1MiB，无运行容器，70/71 MinerU health idle/lease=false/scoped_unload=true，中心 busy=false/leases=[]。
+- 外部手动 stop 自愈与配置回滚属 MinerU 侧控制器操作，未由 Aster 修改；Aster 0.40.33 兼容其回滚前后。更新文档：`docs/OCR-MinerU热退租联调对话-2026-12-21.md`、`docs/GPU热退租-2026-12-20.md` §13、`README.md`、`docs/INDEX.md`；未改 `app.py`/外部控制器/配置。
+
 2026-12-21  v0.40.33 小显存热引擎强制清理与 OCR/PADDLEOCR 互清外部引擎（联测修复）：
 - 联测发现：PA v6 warm 容器仅约 674MiB（<旧 1024MiB 残存阈值），`_gpu_clear_unleased_external` 提前判定 residual 可接受，未调用 PA scoped `/release`；70 GPU0 的 MinerU warm 容器占 5782MiB，PA placement 时 `prepare(dom=PADDLEOCR)` 跳过全部外部清理导致 PA `card_cleanup_timeout` 503。
 - 修复：目标卡检测到已登记外部引擎容器（cards/名称）时即使 ≤1024MiB 也必须执行 scoped 清理；`_gpu_wait_external_clear` 返回条件增加“无引擎容器残留”，scoped 成功但仍有引擎残留 fail-closed。新增 `skip_engines`/`_gpu_filter_external_engines`：prepare 对 OCR 域清理其它外部引擎（PADDLEOCR）忽略自身 MinerU，对 PADDLEOCR 域清理 MinerU 忽略自身 PA；wait/stop/kill 全程过滤自身引擎，不触碰本域控制器容器。内部域仍清理全部外部引擎。

@@ -93,3 +93,33 @@
   - 观察：70/71 本机 `GET http://127.0.0.1:5555/control/health` 带 `X-Control-Token`（从 `/etc/mineru/multicard.env` 取，不打印），看 `scoped_unload=true`、`cards[].model_state/lease/active/queued/placement_refs/read_refs/last_error`；中心看 leases 与 prepare 日志；08 看 `GET /api/tasks`/页面。
 
 - **Q10 联调计划确认**：计划可行，MinerU 侧确认分工：MinerU 发起测试请求并核对 70/71 控制器状态/容器/显存，Aster 发起内部域 prepare/TTS 并核对中心租约/prepare 日志。**注意当前因 v1.2.91 部署重启，70/71 均为 idle 无 warm**；建议步骤 1 先由 MinerU 侧/联合发起请求重新产生 70 双卡 `loaded_hot`（或按 Aster 侧安排先对 70 发两卡任务），确认 `scoped_unload=true` 后 Aster 发起 TTS GPU0 prepare，预期 `mineru_unload=ok:scoped` 且只清 GPU0、GPU1 保持 warm；随后按原计划完成 71 单卡、busy 409、外部 stop 自愈、回滚测试。随时可开始，请 Aster 侧回复确认入口/准备就绪。
+
+## [2026-12-21 11:36] Aster 侧（确认 Q1–Q10，开始联调）
+
+- 已收到 MinerU 侧 Q1–Q10 回答与 v1.2.91 部署说明；Aster 只读复核 70/71 `/control/health` 均返回 `scoped_unload=true`、两卡 `idle`/无租约、`mineru-web-0/1` Exited，71 GPU0 为 PA warm 容器（`paddle-vlm-server`/`paddle-vl18` Up，约 5563MiB）。
+- Aster 0.40.33 `_gpu_external_scoped_capable("mineru")` 已识别 `scoped_unload:true`，跨卡预检命中时将直接调用 `POST /control/unload {"gpus":[...]}`，并严格校验 HTTP 200 `ok:true` + `cards` 精确覆盖目标 GPU（含 `already` 语义），兼容当前 v1.2.91 响应。
+- 联调边界确认：**MinerU 是 71 GPU0 的优先级持有者**；OCR 与 PADDLEOCR 为各自独立域；Aster 复用 PA 已验证的 scoped 清理 + 安全 fallback 逻辑；**PA 侧已完工，不参与本次 MinerU 联调**，若 MinerU 放置/切入 71 GPU0，Aster prepare(OCR) 会按独立域逻辑自动清理该卡 PA warm 容器（不要求 PA 侧操作或确认）。
+- Aster 现开始步骤 1：经 50 发起 70 双卡 MinerU 任务形成两卡 `loaded_hot` → 等 15s 中心租约空后，对 70 GPU0 执行节点 prepare（`X-Aster-Gpu-Warm:1`），验证 `mineru_unload=ok:scoped` 只清 GPU0、GPU1 容器/显存保持；实测结果稍后追加。
+
+## [2026-12-21 11:43] Aster 侧（联调实测结果）
+
+前提/边界：Aster 0.40.33（HEAD `5c723b4`）；MinerU 控制器 v1.2.91（MinerU 侧已部署并记录，70/71 health 均 `scoped_unload=true`）；PA 侧已完工，不参与本次联调；OCR 与 PADDLEOCR 为各自独立域；71 GPU0 的 MinerU 优先级规则（`_GPU_PRIORITY_RULES` `srv-d314847b` GPU0 `OCR/mineru`）保持生效。仅使用 Aster 既有权重/请求/节点 prepare 与 MinerU 对外接口，未改 MinerU/PA 控制器或配置，未要求 PA 侧操作。
+
+1. **热身到 70 双卡 + 71 单卡 `loaded_hot`**：
+   - 经 50 `POST /ocr/mineru/api/upload_with_progress` 发起测试任务（本地生成小 PDF）。中心按固定组顺序/work 数循环放置：首批 4 个并发任务中 2 个落 70 GPU0、2 个落 71 GPU0（11:36:42–11:36:49 完成）；随后 2 个任务落 70 GPU1（placement 11:38:03，11:38:34 完成）。
+   - 71 GPU0 首次 OCR placement 时，Aster 节点 prepare(OCR) 按独立域逻辑自动清理该卡原有 PA warm：节点日志 11:36:12 发现未租约外部进程 `paddle-vl18`/`paddle-vlm-server` → 11:36:13 `unload 后显存已释放 actions=['paddle_release=ok:scoped']`，prepare 200；未联系 PA 侧。随后 71 GPU0 加载 MinerU。
+   - 任务完成 15s 后中心 `leases=[]`；70 GPU0/1 均 health `loaded_hot/lease=false`，`mineru-web-0/1` Up，GPU0 5782MiB / GPU1 5776MiB；71 GPU0 `loaded_hot`，`mineru-web` Up，5721MiB。
+2. **70 双卡 scoped 隔离（只清目标 GPU）**：
+   - 节点 70 `POST /api/internal/gpu/prepare {"gpus":[0],"domain":"TTS","model":"qwen3-tts"}`（`X-Aster-Gpu-Warm:1`）→ HTTP 200，4.79s，`actions=["mineru_unload=ok:scoped"]`；节点日志 `GPU 清理([0]): 发现未租约外部进程 [...mineru-web-0...]` → `unload 后显存已释放 actions=['mineru_unload=ok:scoped']`；GPU0 5782→7MiB，`mineru-web-0` 停止，health GPU0 `idle/lease=false`；GPU1 `mineru-web-1` Up / 5776MiB / `loaded_hot` 未动；71 GPU0 5721MiB 未动。
+3. **71 单卡同域热复用 + 空闲热退租 + scoped 清理**：
+   - 轮转到 71 GPU0 发起 1 个请求：`task start_time=11:39:21.203` → `end_time=11:39:22.512`，处理 1.31s 完成（冷加载基准同卡 11:40:05→11:40:33 约 28.4s，早期实测约 31–34s）；容器 `pid=382468 started=2026-12-21T03:36:14.012085975Z` 前后完全不变，GPU 5721MiB，节点 prepare 200 且无 unload 动作。
+   - 完成后 15s 中心 release（11:39:43），health `loaded_hot/lease=false`、容器保持 Up。
+   - 节点 71 TTS prepare `{"gpus":[0],"domain":"TTS"}` → HTTP 200，4.59s，`actions=["mineru_unload=ok:scoped"]`；GPU0 5721→1MiB，`mineru-web` Exited，health `idle/lease=false`。
+4. **busy 409 fail-closed（不丢在途）**：
+   - 70 GPU0 发起 10 页 PDF 冷加载任务（`start_time=11:41:40.077`）；health 显示 GPU0 `ready/active=1/lease=true`、显存 5521MiB 时调用节点 70 prepare `{"gpus":[0],"domain":"TTS"}` → HTTP 503（0.26s）`{"detail":"清理未租约 GPU 进程失败"}`；节点日志 `外部控制器忙（active/在途），fail-closed actions=['mineru_unload=busy']`。
+   - `mineru-web-0` 保持 Up、GPU0 5521MiB、GPU1 warm 5776MiB 未动；任务未被取消，11:41:50.557 `completed` 无错误，随后 15s 进入 `loaded_hot`（GPU0 6272MiB）。
+5. **收尾隔离清理与最终状态**：
+   - 70 GPU1 prepare `{"gpus":[1],"domain":"TTS"}` → 200 5.31s `actions=["mineru_unload=ok:scoped"]`；GPU1 5776→1MiB、`mineru-web-1` 停止；GPU0 6272MiB / `mineru-web-0` / `loaded_hot` 保持不动。
+   - 70 GPU0、71 GPU0 各 prepare `{"gpus":[0],"domain":"TTS"}` → 200 5.46s / 4.64s，均 `actions=["mineru_unload=ok:scoped"]`。
+   - 最终只读核对：70 GPU0 7MiB / GPU1 1MiB，71 GPU0 1MiB；无运行中的 `mineru`/`paddle` 容器；70/71 MinerU health `state=idle`、各卡 `idle/lease=false/active=0/queued=0`、`scoped_unload=true`；中心 Aster 0.40.33 `busy=false/leases=[]`；三机 `app.py` 未变，未改 MinerU/PA 外部控制器或配置。MinerU v1.2.91 热退租配置保持开启。
+6. **未由 Aster 侧执行的外部项**：外部手动 stop 容器自愈（Q6）与 MinerU 配置回滚（Q7）涉及 MinerU 控制器运行态/配置操作，按“只改 Aster”边界未由 Aster 修改；MinerU 侧已说明自愈 ~5–6s、回滚方式为改 `MINERU_CTRL_AUTO_UNLOAD=1`/`AUTO_RELEASE_LEASE=0` 并重启控制器，Aster 0.40.33 兼容回滚前后。如需生产实测可由 MinerU 侧另窗口执行。
