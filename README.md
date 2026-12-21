@@ -1,5 +1,7 @@
 # Aster（原 ImageHub）
 
+> 2026-12-21：**0.40.33 已部署 50/71/70（代码 HEAD `5c723b4`，`APP_VERSION=0.40.33`；独立审查 Approved；完整 pytest `10 failed / 2175 passed / 637 subtests`，10 项既有基线）**：联测修复——小显存外部引擎 warm 容器（如 PA v6 674MiB）不再因残存阈值跳过 scoped 清理；prepare 对 OCR 域清理其它外部引擎（PA）忽略 MinerU、对 PADDLEOCR 域清理 MinerU 忽略 PA，wait/stop/kill 全程过滤本域引擎。生产复测：71 TTS prepare -> PA scoped `gpus:[0]` 清 GPU0（674→1MiB）；70 PADDLEOCR prepare -> MinerU scoped `gpus:[0]` 清 GPU0（5782→7MiB），GPU1 PA warm 未受影响。详见 NOTICE 与 `docs/GPU热退租-2026-12-20.md` §11。
+
 > 2026-12-21：**0.40.32 已部署 50/71/70（代码 HEAD `a50ae5e`，`APP_VERSION=0.40.32`；完整 pytest `10 failed / 2173 passed / 637 subtests`，10 项既有基线；安全复审 Approved）**：外部 scoped `/release`、`/control/unload` 调用前增加跨卡同引擎预检与只读能力探测；能力未确认且其它 GPU 有同引擎时不调用可能全局的接口，转目标容器 idle+绑定校验 fallback；无跨卡同引擎时直接走 scoped。详见 NOTICE 与 `docs/GPU热退租-2026-12-20.md` §8/§10。
 
 > 2026-12-21：**0.40.31 已部署 50/71/70（代码 HEAD `16d707f`，`APP_VERSION=0.40.31`/`APP_BUILD=2026-12-21`；两位独立审查者 Approved；完整 pytest `10 failed / 2170 passed / 637 subtests`，10 项恰为既有基线失败）**：仅 Aster 侧外部控制器按 GPU scoped 清理——PA `/release` 带 `gpus` 严格校验 `scoped:true/status completed/gpus 升序精确`，MinerU `/control/unload` 带 `gpus` 校验 `ok:true/cards` 精确目标卡；busy/409/release_failed/202/传输错误/无 token 等 fail-closed 不 fallback；仅 unsupported/旧无 scoped 且目标卡 health idle 确认后，按 cards.json + docker inspect + 全 GPU 进程绑定校验只停目标容器，共享/未知 fail-closed。未改 PA/MinerU 控制器（MinerU v1.2.84 已支持 scoped；PA 0.4.2 待其侧实施）。详见 NOTICE 与 `docs/GPU热退租-2026-12-20.md` §8/§9。
@@ -43,7 +45,7 @@
 > Aster：中心调度 + 多机 Agent + IMG/VID/TTS/ASR/OCR/PADDLEOCR 各域的统一内容平台（原 ImageHub）；域数量不固定。
 > 支持两条执行后端：**直连 diffusers 服务**（推荐）或 **ComfyUI**；ImageHub 负责后端切换、模型驻留调度、并发排队、历史记录与鉴权。
 
-![version](https://img.shields.io/badge/version-0.40.32-blue)
+![version](https://img.shields.io/badge/version-0.40.33-blue)
 
 > 2026-12-17：**0.39.87 已部署 50/71/70（2026-12-17 21:30；Task 9b ASR 按卡分组运行，含 0.39.86 任务 10、Task 11 final fix、VID 禁用行修复与 `f3b079c` 域禁用校验；代码 HEAD `f3b079c`）**：0.39.86 未单独部署、随 0.39.87 上线；任务 10 业务路由已上线（受管域按模型级候选/中心放置）；三侧终审 Approved。最终完整 pytest（`f3b079c`）10 failed / 1754 passed / 598 subtests（既有基线 10：library_perf 2、tts_bff 2、tts_history 6；`tests/test_cluster_config_ocr_ui.py` 31 passed），矩阵 248 行（BFF 205）通过；openGauss 只回滚探针通过零残留。部署后 70+71 ASR 3 卡候选就绪（70 GPU0/1 共 10 组 + 71 GPU0 5 组全部 `available=true`）、70+71 TTS 各 12 模型 `available=true`；OCR/PADDLEOCR 外部 MinerU/PADDLEOCR/Agent 未接入，新命名空间按设计返回 503，不宣称 OCR/PA 多机上线。详见 `docs/superpowers/plans/2026-12-17-multi-server-placement.md` 与 `docs/ASR多卡按组运行与租约容量规则-2026-12-17.md`。
 >
