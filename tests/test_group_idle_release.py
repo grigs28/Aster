@@ -1194,49 +1194,81 @@ def test_warm_release_retries_after_lost_center_response(monkeypatch, _env):
         imagehub._GPU_LAST_DOMAIN.update(old_last)
 
 
-def test_stale_warm_entries_cleaned_when_center_marker_expired(
-        monkeypatch, _env):
-    """节点 marker 过期/中心关闭热退租后，sweeper 清理陈旧 warm 并走完整释放。"""
+def test_warm_entries_kept_when_center_marker_expired(monkeypatch, _env):
+    """中心标记 120s TTL 只是无新 placement 的自然过期，不得误判为关闭热退租。"""
     monkeypatch.setattr(imagehub, "_GROUP_IDLE_RELEASE_S", 15.0)
     monkeypatch.setenv("IMAGEHUB_GPU_WARM_RELEASE", "1")
     imagehub._GPU_WARM_CENTER_SEEN["at"] = 0.0
     _configure_img(monkeypatch, "zimage", (0,))
-    for _i in range(3):
-        t_entry = _tts_entry("lease-tts-stale", (0,), users=0)
+    _tts_entry("lease-tts-keep", (0,), users=0)
     with imagehub._TTS_LEASE_CV:
-        ent = imagehub._TTS_GROUPS["lease-tts-stale"]
-        ent.update(warm=True, center_released=True, accepting=False,
-                   idle_since=None)
-    img = _img_entry("lease-img-stale", (0,), users=0)
+        imagehub._TTS_GROUPS["lease-tts-keep"].update(
+            warm=True, center_released=True, accepting=False, idle_since=None)
+    img = _img_entry("lease-img-keep", (0,), users=0)
     with imagehub._IMG_GROUPS_LOCK:
         img.update(warm=True, center_released=True, accepting=False,
                    idle_since=None)
-    asr = _asr_entry("lease-asr-stale", (0,), users=0)
+    asr = _asr_entry("lease-asr-keep", (0,), users=0)
     with imagehub._ASR_GROUPS_LOCK:
         asr.update(warm=True, center_released=True, accepting=False,
                    idle_since=None)
-    assert imagehub._tts_idle_release_sweep() == 1
-    assert imagehub._img_idle_release_sweep() == 1
-    assert imagehub._asr_idle_release_sweep() == 1
+    assert imagehub._tts_idle_release_sweep() == 0
+    assert imagehub._img_idle_release_sweep() == 0
+    assert imagehub._asr_idle_release_sweep() == 0
     with imagehub._TTS_LEASE_CV:
-        ent = imagehub._TTS_GROUPS["lease-tts-stale"]
-        assert ent["warm"] is False and ent["center_released"] is False
-        assert ent["releasing"] is True and ent["stopping"] is True
-        assert ent["release_reason"] == "warm_evict"
+        ent = imagehub._TTS_GROUPS["lease-tts-keep"]
+        assert ent["warm"] is True and ent["center_released"] is True
+        assert ent["releasing"] is False
     with imagehub._IMG_GROUPS_LOCK:
-        ent = imagehub._IMG_GROUPS["lease-img-stale"]
-        assert ent["warm"] is False and ent["center_released"] is False
-        assert ent["releasing"] is True and ent["stopping"] is True
-        assert ent["release_reason"] == "warm_evict"
+        ent = imagehub._IMG_GROUPS["lease-img-keep"]
+        assert ent["warm"] is True and ent["center_released"] is True
+        assert ent["releasing"] is False
     with imagehub._ASR_GROUPS_LOCK:
-        ent = imagehub._ASR_GROUPS["lease-asr-stale"]
-        assert ent["warm"] is False and ent["center_released"] is False
-        assert ent["releasing"] is True and ent["stopping"] is True
-        assert ent["release_reason"] == "warm_evict"
-    assert [e["id"] for e in _env["tts"]] == ["lease-tts-stale"]
-    assert [e["id"] for e in _env["img"]] == ["lease-img-stale"]
-    assert [e["id"] for e in _env["asr"]] == ["lease-asr-stale"]
+        ent = imagehub._ASR_GROUPS["lease-asr-keep"]
+        assert ent["warm"] is True and ent["center_released"] is True
+        assert ent["releasing"] is False
+    assert _env["tts"] == [] and _env["img"] == [] and _env["asr"] == []
 
+
+def test_tts_adopt_evicts_stale_warm_when_warm_not_effective(monkeypatch, _env):
+    """中心关闭热退租/标记缺失时，新 adopt 先清陈旧 warm 再全新安装。"""
+    monkeypatch.setenv("IMAGEHUB_GPU_WARM_RELEASE", "1")
+    imagehub._GPU_WARM_CENTER_SEEN["at"] = 0.0
+    old_last = dict(imagehub._GPU_LAST_DOMAIN)
+    _configure_tts(monkeypatch, "cosyvoice3", (0,))
+    _tts_entry("lease-warm-old", (0,), users=1)
+    imagehub._tts_lease_put("lease-warm-old:1")
+    with imagehub._TTS_LEASE_CV:
+        imagehub._TTS_GROUPS["lease-warm-old"].update(
+            warm=True, center_released=True, accepting=False)
+    evicted = []
+
+    def fake_evict(gpus, timeout=300.0):
+        evicted.append(list(gpus))
+        with imagehub._TTS_LEASE_CV:
+            for k, e in list(imagehub._TTS_GROUPS.items()):
+                if e.get("warm"):
+                    imagehub._TTS_GROUPS.pop(k, None)
+        return ["lease-warm-old"]
+    monkeypatch.setattr(imagehub, "_tts_evict_warm_gpus", fake_evict)
+    hello = {"ok": True, "lease_id": "lease-new-ok", "epoch": 2,
+             "server_id": "srv", "domain": "TTS", "model": "cosyvoice3",
+             "group_id": _gid("TTS", (0,)), "gpus": [0], "workers": 1,
+             "mem_budget_mb": 0, "expires_at": time.time() + 1800}
+    monkeypatch.setattr(imagehub, "_center_lease_post",
+                        lambda path, payload, timeout=15: dict(hello))
+    monkeypatch.setattr(imagehub, "_node_center_creds",
+                        lambda: ("https://center", "tok"))
+    try:
+        hdr = _placement_headers("TTS", "cosyvoice3", (0,),
+                                 placement_id="plc_evict")
+        ctx = imagehub._tts_adopt_placement(_request(hdr), "cosyvoice3")
+        assert evicted == [[0]]
+        assert ctx["token"] == "lease-new-ok:2"
+        assert imagehub._tts_group_snapshot(lease_id="lease-new-ok") is not None
+    finally:
+        imagehub._GPU_LAST_DOMAIN.clear()
+        imagehub._GPU_LAST_DOMAIN.update(old_last)
 
 def test_tts_warm_release_refuses_switch_hold_and_full_releases(
         monkeypatch, _env):
@@ -1608,3 +1640,111 @@ def test_asr_keepalive_backoff_capped_by_remaining_ttl(monkeypatch, _env):
     assert len(ev.waits) >= 2
     assert ev.waits[0] <= 21.0
     assert ev.waits[1] <= 35.0 and ev.waits[1] < 60.0
+
+
+def test_warm_entries_cleaned_when_center_flag_explicitly_disabled(
+        monkeypatch, _env):
+    """中心心跳显式告知 flag=false 时，陈旧 warm 必须走完整释放。"""
+    monkeypatch.setattr(imagehub, "_GROUP_IDLE_RELEASE_S", 15.0)
+    monkeypatch.setenv("IMAGEHUB_GPU_WARM_RELEASE", "1")
+    old_flag = dict(imagehub._GPU_WARM_CENTER_FLAG)
+    _configure_img(monkeypatch, "zimage", (0,))
+    try:
+        imagehub._gpu_note_center_warm_flag(False)
+        _tts_entry("lease-tts-off", (0,), users=0)
+        with imagehub._TTS_LEASE_CV:
+            imagehub._TTS_GROUPS["lease-tts-off"].update(
+                warm=True, center_released=True, accepting=False,
+                idle_since=None)
+        img = _img_entry("lease-img-off", (0,), users=0)
+        with imagehub._IMG_GROUPS_LOCK:
+            img.update(warm=True, center_released=True, accepting=False,
+                       idle_since=None)
+        asr = _asr_entry("lease-asr-off", (0,), users=0)
+        with imagehub._ASR_GROUPS_LOCK:
+            asr.update(warm=True, center_released=True, accepting=False,
+                       idle_since=None)
+        assert imagehub._gpu_warm_release_effective() is False
+        assert imagehub._gpu_warm_release_explicitly_disabled() is True
+        assert imagehub._tts_idle_release_sweep() == 1
+        assert imagehub._img_idle_release_sweep() == 1
+        assert imagehub._asr_idle_release_sweep() == 1
+        with imagehub._TTS_LEASE_CV:
+            ent = imagehub._TTS_GROUPS["lease-tts-off"]
+            assert ent["warm"] is False and ent["releasing"] is True
+        with imagehub._IMG_GROUPS_LOCK:
+            ent = imagehub._IMG_GROUPS["lease-img-off"]
+            assert ent["warm"] is False and ent["releasing"] is True
+        with imagehub._ASR_GROUPS_LOCK:
+            ent = imagehub._ASR_GROUPS["lease-asr-off"]
+            assert ent["warm"] is False and ent["releasing"] is True
+        assert [e["id"] for e in _env["tts"]] == ["lease-tts-off"]
+        assert [e["id"] for e in _env["img"]] == ["lease-img-off"]
+        assert [e["id"] for e in _env["asr"]] == ["lease-asr-off"]
+    finally:
+        imagehub._GPU_WARM_CENTER_FLAG.clear()
+        imagehub._GPU_WARM_CENTER_FLAG.update(old_flag)
+
+
+def test_center_flag_true_survives_marker_expiry_for_long_tasks(
+        monkeypatch, _env):
+    """长任务超过 marker 120s TTL 时，以心跳显式 flag=true 仍进入 warm。"""
+    monkeypatch.setattr(imagehub, "_GROUP_IDLE_RELEASE_S", 15.0)
+    monkeypatch.setenv("IMAGEHUB_GPU_WARM_RELEASE", "1")
+    old_flag = dict(imagehub._GPU_WARM_CENTER_FLAG)
+    old_last = dict(imagehub._GPU_LAST_DOMAIN)
+    calls = []
+    monkeypatch.setattr(
+        imagehub, "_center_lease_post",
+        lambda path, payload, timeout=15: calls.append((path, payload)) or {"ok": True})
+    try:
+        imagehub._GPU_WARM_CENTER_SEEN["at"] = 0.0
+        imagehub._gpu_note_center_warm_flag(True)
+        assert imagehub._gpu_warm_release_effective() is True
+        assert imagehub._gpu_warm_release_explicitly_disabled() is False
+        _tts_entry("lease-long", (0,))
+        imagehub._tts_lease_put("lease-long:1")
+        t0 = imagehub._tts_group_snapshot(lease_id="lease-long")["idle_since"]
+        assert imagehub._tts_idle_release_sweep(now=t0 + 15.0) == 1
+        ent = imagehub._tts_group_snapshot(lease_id="lease-long")
+        assert ent["warm"] is True and ent["center_released"] is True
+        assert calls == [("/api/cluster/lease/release", {
+            "lease_id": "lease-long", "epoch": 1, "domain": "TTS"})]
+    finally:
+        imagehub._GPU_WARM_CENTER_FLAG.clear()
+        imagehub._GPU_WARM_CENTER_FLAG.update(old_flag)
+        imagehub._GPU_LAST_DOMAIN.clear()
+        imagehub._GPU_LAST_DOMAIN.update(old_last)
+
+
+def test_node_heartbeat_updates_center_warm_flag(monkeypatch, _env):
+    old_flag = dict(imagehub._GPU_WARM_CENTER_FLAG)
+    monkeypatch.setattr(imagehub, "_asr_rearm_releasing_groups", lambda: 0)
+    monkeypatch.setattr(imagehub, "_img_groups_converge_config", lambda: 0)
+    monkeypatch.setattr(imagehub, "_tts_groups_converge_config", lambda: 0)
+    monkeypatch.setattr(imagehub, "_asr_groups_converge_config", lambda: 0)
+    monkeypatch.setattr(imagehub, "_node_domain_observation",
+                        lambda **kw: [{"domain": "TTS", "active_jobs": 0,
+                                       "queue_depth": 0, "oldest_wait_s": 0,
+                                       "loaded": [], "gpu_usage": {},
+                                       "models": []}])
+    monkeypatch.setattr(imagehub, "_node_apply_yield_leases",
+                        lambda entries: None)
+    try:
+        monkeypatch.setattr(
+            imagehub, "_center_lease_post",
+            lambda path, payload, timeout=15: {
+                "ok": True, "yield_leases": [],
+                "gpu_warm_release": False})
+        imagehub._cluster_heartbeat_once()
+        assert imagehub._gpu_warm_center_flag_value() is False
+        monkeypatch.setattr(
+            imagehub, "_center_lease_post",
+            lambda path, payload, timeout=15: {
+                "ok": True, "yield_leases": [],
+                "gpu_warm_release": True})
+        imagehub._cluster_heartbeat_once()
+        assert imagehub._gpu_warm_center_flag_value() is True
+    finally:
+        imagehub._GPU_WARM_CENTER_FLAG.clear()
+        imagehub._GPU_WARM_CENTER_FLAG.update(old_flag)

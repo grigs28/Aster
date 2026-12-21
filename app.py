@@ -81,7 +81,7 @@ except ImportError:
     # 中心 50 不部署节点 TTS 包；节点缺失该能力时停止路径必须失败关闭。
     safe_kill = None
 
-APP_VERSION = "0.40.34"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.40.35"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-21"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -109,6 +109,8 @@ def _gpu_warm_release_enabled():
 _GPU_WARM_HEADER = "x-aster-gpu-warm"
 _GPU_WARM_CENTER_SEEN = {"at": 0.0}
 _GPU_WARM_CENTER_TTL_S = 120.0
+_GPU_WARM_CENTER_FLAG = {"value": None, "at": 0.0}
+_GPU_WARM_CENTER_FLAG_TTL_S = 30.0
 _GPU_WARM_MARKER = ""
 
 
@@ -158,13 +160,44 @@ def _gpu_warm_center_active():
     return at > 0 and (time.time() - at) <= _GPU_WARM_CENTER_TTL_S
 
 
+def _gpu_note_center_warm_flag(enabled):
+    """中心心跳显式告知热退租开关状态（与 120s placement 标记分离）。"""
+    if isinstance(enabled, bool):
+        _GPU_WARM_CENTER_FLAG["value"] = enabled
+        _GPU_WARM_CENTER_FLAG["at"] = time.time()
+
+
+def _gpu_warm_center_flag_value():
+    at = float(_GPU_WARM_CENTER_FLAG.get("at") or 0.0)
+    if at <= 0 or (time.time() - at) > _GPU_WARM_CENTER_FLAG_TTL_S:
+        return None
+    val = _GPU_WARM_CENTER_FLAG.get("value")
+    return val if isinstance(val, bool) else None
+
+
 def _gpu_warm_release_effective():
-    """节点侧生效需同时：本机 flag 开启 + 最近收到中心热退租标记。"""
+    """节点侧生效需同时：本机 flag 开启 + 中心热退租开启。
+
+    优先使用心跳显式开关状态（长任务 >120s 不会被 placement 标记 TTL 误判）；
+    旧中心无该字段时回退最近 120s 内收到 X-Aster-Gpu-Warm 标记。
+    """
     if not _gpu_warm_release_enabled():
         return False
     if APP_ROLE == "node":
+        flag = _gpu_warm_center_flag_value()
+        if flag is not None:
+            return flag is True
         return _gpu_warm_center_active()
     return True
+
+
+def _gpu_warm_release_explicitly_disabled():
+    """明确关闭（本机 flag off 或中心心跳显式 flag=false），区别于 marker 自然过期。"""
+    if not _gpu_warm_release_enabled():
+        return True
+    if APP_ROLE == "node":
+        return _gpu_warm_center_flag_value() is False
+    return False
 
 
 def _group_idle_int_zero(entry, fields=()):
@@ -22308,7 +22341,8 @@ def _cluster_hb_payload(req):
     }
 
 
-def _cluster_heartbeat_put(server_id: str, req: dict) -> dict:
+def _cluster_heartbeat_put(server_id: str, req: dict,
+                           want_gpu_warm: bool = False) -> dict:
     """统一校验并写入心跳内存/现有 cluster_status 表（观测值，不参与控制）。
 
     server_id 由调用方给定：管理端取 body（默认 local），节点端只取 token
@@ -22357,6 +22391,9 @@ def _cluster_heartbeat_put(server_id: str, req: dict) -> dict:
         logger.warning("cluster heartbeat 写入失败", exc_info=True)
     _cluster_placement_notify()
     out = {"ok": True}
+    # 新节点通过请求头显式询问热退租开关；旧节点/旧测试不询问保持原响应形状
+    if want_gpu_warm:
+        out["gpu_warm_release"] = bool(_gpu_warm_release_enabled())
     try:
         yields, _res = _priority_refresh_state()
         # 成功计算后始终显式返回该服务器全部让路条目（可为空列表），
@@ -22765,7 +22802,9 @@ async def api_cluster_lease_heartbeat(request: Request):
         raise HTTPException(400, "请求体不是合法 JSON")
     if not isinstance(payload, dict):
         raise HTTPException(400, "心跳负载必须是 JSON 对象")
-    return await run_in_threadpool(_cluster_heartbeat_put, sid, payload)
+    want_warm = str(request.headers.get("x-aster-want-gpu-warm") or "").strip() == "1"
+    return await run_in_threadpool(
+        _cluster_heartbeat_put, sid, payload, want_warm)
 
 
 # ==================== 全局对象注册、定位与权限（0.39.83 Task4） ====================
@@ -28365,6 +28404,9 @@ def _node_center_creds():
         return "", ""
 
 
+_CENTER_POST_TLS = threading.local()
+
+
 def _center_lease_post(path, body, timeout=30):
     center, token = _node_center_creds()
     if not center.startswith("https://"):
@@ -28374,9 +28416,14 @@ def _center_lease_post(path, body, timeout=30):
                               "/etc/imagehub/agent-ca.crt"))
     opener = urllib.request.build_opener(
         _LeaseNoRedirect, urllib.request.HTTPSHandler(context=ctx))
+    headers = {"X-Agent-Token": token,
+               "Content-Type": "application/json"}
+    extra = getattr(_CENTER_POST_TLS, "extra_headers", None)
+    if isinstance(extra, dict):
+        headers.update({str(k): str(v) for k, v in extra.items()})
     req = urllib.request.Request(
         center + path, data=json.dumps(body).encode(), method="POST",
-        headers={"X-Agent-Token": token, "Content-Type": "application/json"})
+        headers=headers)
     with opener.open(req, timeout=timeout) as r:
         return json.loads(r.read(1024 * 1024).decode())
 
@@ -30563,8 +30610,17 @@ def _cluster_heartbeat_once(deadline=None, clock=None):
             timeout = min(timeout, remaining)
         dom = payload.get("domain") if isinstance(payload, dict) else "?"
         try:
-            hb_resp = _center_lease_post("/api/cluster/lease/heartbeat", payload,
-                                         timeout=timeout)
+            _prev_extra = getattr(_CENTER_POST_TLS, "extra_headers", None)
+            _CENTER_POST_TLS.extra_headers = {
+                "X-Aster-Want-Gpu-Warm": "1"}
+            try:
+                hb_resp = _center_lease_post(
+                    "/api/cluster/lease/heartbeat", payload, timeout=timeout)
+            finally:
+                _CENTER_POST_TLS.extra_headers = _prev_extra
+            if (isinstance(hb_resp, dict)
+                    and isinstance(hb_resp.get("gpu_warm_release"), bool)):
+                _gpu_note_center_warm_flag(hb_resp.get("gpu_warm_release"))
             if (isinstance(hb_resp, dict)
                     and "yield_leases" in hb_resp):
                 try:
@@ -33029,6 +33085,11 @@ def _tts_adopt_placement(request, model=None, meta_override=None):
         return None
     pid = meta["placement_id"]
     specs = _tts_group_binding_plan(meta)
+    if (not _gpu_warm_release_effective()
+            and _tts_warm_entries_on_gpus(meta["gpus"])):
+        # 中心关闭热退租/标记缺失：先同步清掉陈旧 warm，再走全新 adopt，
+        # 避免同组旧 warm 阻塞且不在空闲时误释放正常热缓存。
+        _tts_evict_warm_gpus(meta["gpus"])
     # 同一 GPU 组的 adopt 中心调用 + 本地安装与空闲 sweeper 置 releasing 串行，
     # 防止 15 秒到期扫描在“中心已 admit、本地尚未 users+1”窗口反杀复用请求。
     with _tts_group_op_lock(meta["group_id"], meta["gpus"]):
@@ -33589,11 +33650,13 @@ def _tts_idle_release_sweep(now=None):
                 if entry.get("stopping") or entry.get("releasing"):
                     entry["idle_since"] = None
                     continue
-                if warm_enabled and not _tts_switch_hold_records(entry):
+                if (not _gpu_warm_release_explicitly_disabled()
+                        and not _tts_switch_hold_records(entry)):
+                    # 正常热缓存保留（marker 自然过期不等于关闭热退租）
                     entry["idle_since"] = None
                     continue
-                # 热退租开关/中心标记失效，或 warm 残留 switch hold token：
-                # 清理陈旧 warm，走完整卸载核验
+                # 明确关闭热退租（本机/中心 flag off）或残留 switch hold token：
+                # 清理 warm，走完整卸载核验
                 if not _group_idle_int_zero(
                         entry, ("model_active", "model_pending")):
                     entry["idle_since"] = None
@@ -39357,6 +39420,10 @@ def _img_adopt_placement(request, domain, model=None, backend=None):
     # 与整组释放串行化：adopt 的中心调用与本地安装期间不得有同租约的 release 在途；
     # 孤儿 entry 的释放重试在锁外启动（重试线程自行获取释放锁）
     pending_orphans = []
+    if (not _gpu_warm_release_effective()
+            and _img_warm_entries_on_gpus(meta["gpus"])):
+        # 中心关闭热退租/标记缺失：先同步清掉陈旧 warm 再全新 adopt
+        _img_evict_warm_gpus(meta["gpus"])
     try:
         with _IMG_GROUP_RELEASE_LOCK:
             # 同资源正在停止释放中：adopt 前拒绝（未向中心发起 adopt，executed=false）
@@ -39917,7 +39984,8 @@ def _img_idle_release_sweep(now=None):
                     entry["idle_since"] = None
                     continue
                 if entry.get("warm") and entry.get("center_released"):
-                    if (warm_enabled or entry.get("releasing")
+                    if (not _gpu_warm_release_explicitly_disabled()
+                            or entry.get("releasing")
                             or entry.get("stopping")
                             or entry.get("release_pending")
                             or entry.get("stop_in_progress")):
@@ -42745,6 +42813,10 @@ def _asr_adopt_placement(request, model=None):
     }
     pending_orphans = []
     entry = None
+    if (not _gpu_warm_release_effective()
+            and _asr_warm_entries_on_gpus(meta["gpus"])):
+        # 中心关闭热退租/标记缺失：先同步清掉陈旧 warm 再全新 adopt
+        _asr_evict_warm_gpus(meta["gpus"])
     try:
         with _ASR_RELEASE_LOCK:
             try:
@@ -43318,7 +43390,8 @@ def _asr_idle_release_sweep(now=None):
                     entry["idle_since"] = None
                     continue
                 if entry.get("warm") and entry.get("center_released"):
-                    if (warm_enabled or entry.get("releasing")
+                    if (not _gpu_warm_release_explicitly_disabled()
+                            or entry.get("releasing")
                             or entry.get("stopping")
                             or entry.get("release_pending")):
                         entry["idle_since"] = None
