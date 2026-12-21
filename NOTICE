@@ -1,5 +1,8 @@
 ImageHub
 
+2026-12-21  docs: 外部接入契约新增 §21 GPU 热退租对 MinerU/PaddleOCR 的要求：
+- `docs/OCR-PADDLEOCR中心多机接入改造要求-2026-12-17.md` §21 明确外部控制器需实现：空闲 15 秒只调用中心 lease/release、保留容器与显存；同域同 group/GPU 集合新 lease adopt 复用容器；跨域由 Aster prepare 调用既有 MinerU `/control/unload` / PaddleOCR `/release`（必要时容器 stop/kill）清理热缓存；多卡/共享容器需按目标 GPU 安全释放（否则 Aster fail-closed 不跨卡停）；重启校验真实状态、warm 心跳口径、验收与回滚。Aster 代码未改（仍为 0.40.30 / HEAD `c8cd396`）；配套背景见 `docs/GPU热退租-2026-12-20.md`。
+
 2026-12-20  v0.40.30 GPU 热退租（空闲只退租保留显存，跨域分配前清理）：
 - 新增 feature flag `IMAGEHUB_GPU_WARM_RELEASE=1`（默认关闭保持 0.40.29 旧行为）：IMG/VID/ASR/TTS 组整组空闲 15 秒后只向中心释放域级租约，保留本域 worker/服务/显存（条目标记 warm/center_released、accepting=false、停续期、不写墓碑）；同域新租约 adopt 按同域同 group_id/GPU 集合重绑新 lease_id/epoch/placement_id 并复用热服务/worker；显式释放、配置收敛、撤销、yielding 让路、跨域清理仍走完整卸载/显存核验，yielding 组不进入 warm。
 - 跨域清理：中心每次 placement 后经 Agent 代理 5569 调用节点 BFF `POST /api/internal/gpu/prepare`（`X-Agent-Token` + `X-Aster-Gpu-Warm: 1`，超时 420s）；节点按 GPU 升序锁串行，等待在途 warm_pending 收敛（16s），仅当 warm 条目域与 GPU 集合完全等于目标时保留，否则驱逐交集热组（TTS/IMG/VID/ASR fail-closed，300s 共享预算，ASR 标记持 `_ASR_RELEASE_LOCK`）；无同域 warm/活跃组时清理未租约外部进程，仅 `mineru`/`paddle` 命名容器允许停/杀，未知/共享容器（如 vLLM）与跨卡共享外部引擎活跃时 fail-closed，不跨卡停容器；OCR/PADDLEOCR 域 prepare 只清理 Aster 热组、绝不调用外部 unload/stop/kill。中心清理失败撤销 placement 返回 503 `reason=gpu_warm_prepare`，客户端错误脱敏，服务端结构化日志。flag 只控制创建/复用新 warm，历史 warm 在开关失效/标记过期时仍会被 prepare/`_gpu_clear_for_lease` 驱逐。

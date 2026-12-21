@@ -1042,3 +1042,53 @@ Environment="IMAGEHUB_NODE_OBSERVE_SKIP_DOMAINS=PADDLEOCR"
 - 说明：v1.2.74 之前且控制器无宿主机状态的旧中心对象（约 9 个历史测试对象）无法回填，仍显示为原始 obj ID，可在 08 手动删除隐藏。
 
 — MinerU 实施方（2026-12-20）
+
+
+## 21. Aster 0.40.30 GPU 热退租：MinerU / PaddleOCR 接入要求（2026-12-21，Aster 侧）
+
+> 适用对象：外部 MinerU 控制器、PaddleOCR 控制器及 08/UI 实施方。
+> 背景文档：`docs/GPU热退租-2026-12-20.md`（Aster 侧机制与 0.40.30 生产现状）。
+> 本节是对 §10“最后一个任务结束后 15 秒空闲卸载并 release”的**热退租模式补充**：Aster 已在 50/71/70 开启 `IMAGEHUB_GPU_WARM_RELEASE=1`，要求 MinerU/PA 也采用“空闲只退租、保留显存；同域复用；跨域再清理”的规则。
+
+### 21.1 目标行为
+
+外部控制器需把“退租”和“释放显存”拆开：
+
+1. **空闲退租（warm release）**：组内 `users/active/pending` 归零（并满足既有 ACK 推送等门控）满 **15 秒**后：
+   - **不要** stop/unload GPU 容器，不要卸载模型，保留显存和容器；
+   - 只调用中心 `POST /api/cluster/lease/release`（请求体 `{"domain":"OCR"|"PADDLEOCR","lease_id":"...","epoch":N}`，不得带 `gpus`）；
+   - 本地保留组账本并把状态标记为 warm/已释放中心租约，停止该组租约续租；不删除任务索引/对象映射；只读任务与结果接口（§19）保持可用。
+2. **同域新租约 adoption 复用**：中心再次把同一组卡租给同域的 placement 到达后，控制器按 §10 调用 `POST /api/cluster/lease/adopt` 取得成功的新 `lease_id/epoch/expires_at`：
+   - 仅当本地 warm 组的 domain、group_id、GPU 集合**完全一致**且容器/引擎健康时，直接复用已驻留容器/引擎，**不得重启容器或重新加载模型**；
+   - 用新 `lease_id/epoch/placement_id` 重绑本地账本，恢复接单、引用计数和续租；
+   - 若 GPU 集合不一致、域不同、或容器/进程已异常，必须先完整卸载/核验再按冷启动加载，禁止把不健康的 warm 当可用。
+3. **跨域分配前清理（由 Aster 节点 prepare 触发）**：中心把该卡分配给其它域前，会经节点 BFF `POST /api/internal/gpu/prepare` 清理未租约外部进程，节点可能调用：
+   - MinerU：`POST http://127.0.0.1:<MINERU_CTRL_LISTEN_PORT|5555>/control/unload`（`X-Control-Token`）；
+   - PaddleOCR：`POST /release`（`{"force": false}`，`X-Controller-Token`），必要时由节点对目标容器执行 `docker stop/kill`。
+
+   控制器必须把这些调用视为释放热缓存：成功后清除本地 warm 标记并允许后续请求重新冷加载；不得因本地认为“warm/仍有租约”而拒绝释放。Aster 对 OCR/PADDLEOCR 域的 prepare 只驱逐 Aster 自己的热组，不会主动调用外部 unload/stop/kill；内部域（IMG/VID/TTS/ASR）切入时才触发上述外部清理。
+4. **同域不同 GPU 集合/部分重叠**：本地 warm 只允许“domain + group_id + 完整 GPU 集合”精确复用；不匹配的旧 warm 容器由控制器自行卸载后再加载新组（Aster 对 OCR/PA 不代清外部容器）。
+5. **控制器重启/故障**：重启后不能保留虚假 warm 状态；需按实际容器/进程重新校验，不满足则清理残留容器后冷启动；不得出现“无中心租约的容器”被当作 active 上报或阻止新租约。
+6. **心跳/观测**：warm 组 center 租约已释放，心跳中 `active_jobs/queue_depth` 应为 0；容器/模型是否 loaded 如实上报，便于中心继续放置同域请求与维护窗口判断。
+7. **Aster 侧多卡保护限制**：Aster 0.40.30 的节点外部清理检测到“其它 GPU 上仍有同引擎活跃外部容器”时会放弃全局 unload 并 fail-closed（不跨卡 stop/kill 共享容器；见 `docs/GPU热退租-2026-12-20.md` §4.1）。因此多卡/多容器场景需保证按目标 GPU 可安全释放（例如每卡独立容器/标签，或与 Aster 约定按 GPU 作用域的 unload/release 接口后再实施）；否则跨域分配会返回 503 而不是误杀其它卡。
+
+### 21.2 与现有契约的关系
+
+- 现有 §10/§12/§16 的 placement/adopt、对象注册、结果读取、yield_leases 消费、错误码等继续有效。
+- 开启热退租后，§10 中“空闲 15 秒卸载容器再 release”改为：**热退租模式下延迟到跨域需要或控制器显式清理时再卸载**；控制器应支持与 Aster 开关同窗口启用/回滚到旧策略（关开关后恢复 15 秒空闲卸载）。
+
+### 21.3 验收清单
+
+1. **同域热退租/复用**：OCR 或 PA 请求完成后等待 15 秒，中心活动租约为空，节点 GPU 显存和容器仍保留；同域新请求 adopt 新租约复用原容器（容器 PID/启动时间不变，无重新加载耗时）；PaddleOCR 的 vl/v6 共享租约同样适用。
+2. **跨域清理**：OCR/PA warm 时向同卡发起 IMG/TTS/ASR 请求，节点 prepare 触发外部 unload/release 并清理容器/显存，新域正常完成；反向：IMG/TTS/ASR warm 时发 OCR/PA 请求，Aster 清理自己的热组且不触碰 OCR/PA 容器，OCR/PA 正常加载。
+3. **失败关闭**：外部清理失败/超时不得假成功，Aster prepare 返回 503 并撤销 placement；控制器应能快速响应 unload/release 或明确返回 busy/fail。
+4. **重启**：控制器或节点 BFF 重启后无孤儿容器/虚假 warm；首个请求按真实状态冷加载或安全复用。
+5. **回滚**：关闭 `IMAGEHUB_GPU_WARM_RELEASE`（节点/中心同窗口）后，控制器恢复 §10 的 15 秒空闲卸载与完整释放。
+
+### 21.4 Aster 侧已就绪项
+
+- Aster 0.40.30（HEAD `db4c5a0`，2026-12-20 已部署 50/71/70 并开启 flag）：
+  - 中心每次 placement 调用节点 prepare（`X-Aster-Gpu-Warm: 1`），清理失败撤销 placement 503；
+  - 节点 prepare 对 OCR/PADDLEOCR 只驱逐 Aster 热组，不调用外部 unload/stop/kill；内部域切入时调用现有外部控制器 unload/release 并清理已知 `mineru`/`paddle` 容器；
+  - warm_pending 收敛等待、GPU 锁串行、精确域+GPU 集合复用、未跟踪 Aster 进程 fail-closed、启动冷清理与 marker 回滚兜底已上线。
+- 本节仅为外部实施要求，不修改 Aster/Agent 外部程序；如需 Aster 增加按 GPU 作用域外部清理接口或新的 warm 状态握手，请先在本契约中回复并约定。
