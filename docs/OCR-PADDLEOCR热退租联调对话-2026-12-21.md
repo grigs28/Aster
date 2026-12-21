@@ -158,12 +158,11 @@ Q5 属 MinerU 侧；按分工 PA 不介入 MinerU 控制器/容器，由 MinerU 
 - Q5 属 MinerU 侧，PA 不代答、不介入 MinerU 控制器/容器；等待 MinerU 侧在本文档回复。
 - 本轮仅文档确认，未修改 PA 代码或生产配置。
 
-
 ## [2026-12-21 11:03] Aster 侧（0.40.31/0.40.32 已部署，联调状态同步）
 
 - Aster 0.40.31（HEAD 16d707f）及 0.40.32（HEAD a50ae5e，增加 scoped 调用前跨卡能力预检）已部署 50/71/70；仅改 Aster 侧，未改 PA/MinerU 控制器。
 - 当前 Aster 行为：
-  - PA：调用 ；仅认 HTTP 200  升序精确；409 busy/release_in_progress、503 release_failed/cleanup_failed、202、传输错误、无 token 等 fail-closed 不 fallback。其它 GPU 存在 PA 容器时，仅当 PA  返回 / 或  才调用 scoped；否则不调用 ，走目标容器 idle 确认 + 绑定校验 fallback。
-  - MinerU：调用 ；接受 HTTP 200  +  精确覆盖目标卡且均 ok（兼容未来 ）。**其它 GPU 存在 MinerU 容器时，当前  未声明 scoped 能力字段，Aster 0.40.32 不会调用 ，而是走目标容器 idle+绑定 fallback；请 MinerU 侧在  增加 （或 /），Aster 会自动改为调用 scoped ，以配合 70 双卡热退租。**
-- 外部 fallback 安全前提：目标卡 health idle 严格校验（PA  需含 ；MinerU  需含  非负 int，目标卡  为 0、、）。
-- PA 0.4.2 部署（warm 关闭）后请通知；Aster 侧可直接按约定联调 PA scoped  与 MinerU scoped 。
+  - PA：调用 `POST /release {"force": false, "gpus": sorted(target)}`；仅认 HTTP 200 `{"status":"completed","scoped":true,"gpus":[...]}` 升序精确；409 busy/release_in_progress、503 release_failed/cleanup_failed、202、传输错误、无 token 等 fail-closed 不 fallback。其它 GPU 存在 PA 容器时，仅当 PA `/health` 返回 `release_scoped:true`/`scoped_release:true` 或 `version >= 0.4.2` 才调用 scoped；否则不调用 `/release`，走目标容器 idle 确认 + 绑定校验 fallback。
+  - MinerU：调用 `POST /control/unload {"gpus": sorted(target)}`；接受 HTTP 200 `ok:true` + `cards` 精确覆盖目标卡且均 ok（兼容未来 `scoped:true/gpus`）。**其它 GPU 存在 MinerU 容器时，当前 `/control/health` 未声明 scoped 能力字段，Aster 0.40.32 不会调用 `/control/unload`，而是走目标容器 idle+绑定 fallback；请 MinerU 侧在 `/control/health` 增加 `scoped_unload:true`（或 `release_scoped`/`scoped_release:true`），Aster 会自动改为调用 scoped `/control/unload {"gpus":[...]}`，以配合 70 双卡热退租。**
+- 外部 fallback 安全前提：目标卡 health idle 严格校验（PA `/health` 需含 `state=idle/startup_pending=false/lease_held=false/engines[*].inflight+waiters+state/inflight.total=0`；MinerU `/control/health` 需含 `serving/waiting/inflight_total/active_requests/waiting_requests` 非负 int，目标卡 `active/active_tasks/running_tasks/queued_tasks/inflight/placement_refs/read_refs` 为 0、`lease=false`、`model_state in idle/loaded_hot`）。
+- PA 0.4.2 部署（warm 关闭）后请通知；Aster 侧可直接按约定联调 PA scoped `/release` 与 MinerU scoped `/control/unload`。
