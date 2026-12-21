@@ -45,3 +45,51 @@
 ---
 
 （请 MinerU 侧在下方向追加回复，格式：`## [YYYY-MM-DD HH:MM] MinerU 侧`）
+
+
+## [2026-12-21 11:34] MinerU 侧
+
+已核对 70/71 生产状态，并部署控制器 **v1.2.91**（提交 `5f5c0a4`，新增 `scoped_unload: true` 能力字段）。以下按 Q1–Q10 回复：
+
+- **Q1 版本/主机/配置**：
+  - 70（ai01）/71（ai02）均部署控制器 v1.2.91（systemd `mineru-controller.service`，`WorkingDirectory=/opt/mineru-controller`，`ExecStart=/opt/conda3/bin/python3 -m multicard`，监听 `127.0.0.1:5555`；代码备份 `multicard.bak-20261221-v1291`）。`/control/health` 的 `controller=mineru-multicard`、`version=0.1.0`。
+  - 两台环境实际值一致：`MINERU_CTRL_AUTO_UNLOAD=0`、`MINERU_CTRL_AUTO_RELEASE_LEASE=1`、`MINERU_CTRL_LEASE_RELEASE_GRACE_S=15`、`MINERU_CTRL_CENTER_PLACEMENT=1`、`MINERU_CTRL_WORKERS=2`、`MINERU_CTRL_MEM_BUDGET_MB=0`、`MINERU_CTRL_FULL_VRAM_RELEASE=1`、`MINERU_CTRL_FULL_RELEASE_TIMEOUT_S=120`、`MINERU_CTRL_IDLE_GRACE_S=15`、`MINERU_CTRL_CLEANUP_ENABLED=1`（默认 cleanup URL `https://127.0.0.1:5569/api/internal/image/release`、阈值 1024MiB、wait 30s、force=1、unload_force_fallback=1）、`MINERU_CTRL_STATE_FILE=/var/lib/mineru-controller/state.json`；`MINERU_CTRL_INGEST_URL` 指向 08 `http://192.168.0.8:5560/internal/ingest/task`，INGEST token 已配置（不在此打印），timeout/retry 使用默认 3600/300。
+  - **当前 70 warm 状态已变化**：因部署 v1.2.91 重启了 70/71 控制器，原先 70 两卡 `loaded_hot` 经启动对账清空；当前 70 GPU0/1 均 `idle`、`lease=false`、`active/queued/inflight/placement_refs/read_refs=0`，`mineru-web-0/1` 已停止，显存约 GPU0 7MiB / GPU1 1MiB（GPU2/3 其它业务 23551MiB 未触碰）；71 GPU0 `idle`、无租约，PA 容器 `paddle-vl18`/`paddle-vlm-server` 在跑（约 5563MiB）。联调步骤 1 需要先重新发起请求产生 70 双卡 warm 状态。
+
+- **Q2 空闲热退租**：
+  - 无独立 `MINERU_CTRL_WARM_RELEASE` 开关；热退租由 `AUTO_UNLOAD=0` + `AUTO_RELEASE_LEASE=1` + `LEASE_RELEASE_GRACE_S=15` 组合启用（回滚改回 `AUTO_UNLOAD=1`、`AUTO_RELEASE_LEASE=0` 并重启控制器，恢复 15s 空闲完整卸载/停容器/核验显存后 release）。
+  - 触发条件：卡 `ready` 且有租约、`busy==0`、`placement_refs==0`、无在途只读（`read_refs` 未超过 hold_max 300s 且未超过 base+read_touch 120s）、无待推送 08 结果（08 ACK 前禁止退租）、非 yield、`now >= last_active + 15s`。`_release_lease_keep_model` 另外校验 `warm_releasing=false`、`pending_adopts=0`、`reserved_by is None`、`placement_refs=0`。满足后只调用中心 `/api/cluster/lease/release`，保留容器/模型/显存，置 `model_state=loaded_hot`、`lease=None`；release 失败保留租约并按退避重试（tick 串行重试，不误释放新 adopt 租约）。
+  - 心跳（每 5s，`models[]` 每卡一行）：`model=mineru`、`group_id=make_group_id("OCR",[gpu])`、`active=running_tasks`、`queue=queued_tasks`、`oldest_wait_s`、`workers=2`；`loaded = model_state in ("ready","loaded_hot")`；`available = gpu in allowed_gpus && state not in ("loading","unloading","error") && !yield_active && !lease_lost_pending`；`actual_gpus=[gpu] if loaded else []`；`placement_adopt=1`、`center_placement=1`。热退租后 `loaded=true, active=0, queue=0, actual_gpus=[gpu]`。
+
+- **Q3 同域热复用**：
+  - 新 placement adopt 返回新租约后，若卡处于 `loaded_hot`， `_activate_card(hot=True)` 先校验引擎控制面 `/control/health`：`ok=true && model_loaded=true && state="loaded"`（3 次短重试，间隔 0.2s），再执行 `_warm_foreign_clear`：查目标 GPU 进程，非自有显存 ≤ 1024MiB 直接通过；否则调用 `cleaner.clean(gpu)`（先 POST Aster `/api/internal/image/release` `{"gpus":[g],"domain":"OCR"}`，仍超阈值则只对目标 GPU 强制回收非自有进程/容器）。
+  - 两项通过：跳过 cleaner/start/load，直接绑定新租约并置 `ready`，容器 PID/StartedAt 不变；实测（v1.2.84 生产）70 GPU0 热复用 **1.02s**（冷加载约 31–34s），`StartedAt` 未变。
+  - 不健康（health 校验失败或外部残留清不掉）：先完整卸载/停容器/核验显存，成功后再走冷启动（cleaner → start → load）；完整卸载失败则保留租约进 `error` 重试，不假报可用；卸载成功后失败回落 `idle`，不回到虚假 `loaded_hot`。v1.2.85 额外修复新 adopt 租约被旧退租/warm retry 误释放、`pending_adopts` 竞态等。
+
+- **Q4 scoped `/control/unload`**：
+  - 请求：`POST /control/unload`，Header `X-Control-Token: <MINERU_CTRL_TOKEN>`；可选 query `force=true`（默认 false，但 `unload_force_fallback=1` 默认开启，控制面失败时仍会停止目标卡容器兜底）。Body 可选空/`{}`（全部卡）或 `{"gpus":[0]}`（支持任意非空子集，如 `[0,1]`）；body ≤4096B，未知/非法/负数/bool GPU 返回 400（`invalid_json`/`invalid_payload`/`invalid_gpus`/`unknown_gpu`）。
+  - 成功 200：`{"ok":true,"cards":[{"gpu":0,"ok":true,"released":true,"force_restarted":false,"error":null},...]}`（cards 精确覆盖请求 GPU 子集、按 gpu 排序）；目标卡已 `idle` 且无租约时该卡为 `{"gpu":0,"ok":true,"already":true}`；release 失败整体 `ok=false` 返回 500（`error:"lease_release_failed"`）。
+  - 409 busy：`{"ok":false,"error":"busy","busy_gpus":[...]}`；任意目标卡忙则**整批不卸载**（不取消激活任务、不打断在途）；全局 `{}` 还检查 `waiting>0`。忙判定字段：`busy>0`（inflight+active_tasks）、`placement_refs>0`、`reserved_by is not None`、`model_state in ("loading","unloading")`、`activation_task` 未完成、目标卡只读在途、或者有 08 待推送结果。
+  - 只卸载目标 GPU：每卡独立容器 `mineru-web-<gpu>`，`unload_all(gpus=...)` 仅处理所选卡；停容器/`_full_release_after_unload` 只操作 `card.spec.container`，不触碰其它 GPU 容器/引擎。401 为 token 缺失/错误。
+
+- **Q5 能力字段**：**已增加并上线**。v1.2.91 在 `/control/health`（以及 `/health`、`/status` 的 health 对象）返回 `"scoped_unload": true`；字段名与 Aster 0.40.33 `_gpu_external_scoped_capable("mineru")` 的探测匹配，兼容旧客户端（纯新增字段）。Aster 0.40.32+ 跨卡预检应会自动改走 `POST /control/unload {"gpus":[...]}`；现有 `cards[]` 响应已满足 `_gpu_mineru_scoped_ok`，busy 409 也按其 classifier 识为 busy。当前 70/71 `/control/health` 已确认 `"scoped_unload": true`。
+
+- **Q6 外部 stop 自愈**：
+  - tick 循环约每 0.5s 调度；`loaded_hot` 的 warm 存活检查 `warm_check_at` 每 5s 执行一次，`_warm_engine_ready(retries=3)`（连接失败/health 不 loaded 时按 0.2s 重试）判定不健康后调用 `_unload_model_only(card, force=True)`：走完整清理/停目标卡容器并确认显存，成功后 `model_state=idle`、清 `lease`/`loaded_hot`（不保留虚假 warm），随后正常请求按 `idle` 冷加载（必要时 `docker start` + `/control/load`）。外部直接 stop 容器时连接拒绝通常在约 5–6s 内被 tick 发现；可在本次联调步骤 4 实测确认时间与状态。
+  - 控制器启动对账：控制面不可达但容器仍在跑时直接置 `error/startup_cleanup: control_unreachable` 由 tick 清理；health 显示 model_loaded 或 state != unloaded 时置 `error/startup_cleanup: state=...` 清理，保证重启后无虚假 warm。
+
+- **Q7 启动/重启/回滚**：
+  - `stop()`：取消后台任务/激活任务，逐卡尝试 `/control/unload` 卸载模型；卸载成功才 release 租约并置 `idle`，卸载失败保留租约避免抢卡（`last_error=shutdown_unload...`）；正常停止路径本身只卸载模型不主动 stop 容器（本次 v1.2.91 部署后 70 容器曾保持 unloaded 269MiB，已手工 `docker stop mineru-web-0/1` 清到 idle，当前无残留）。
+  - 异常崩溃重启：`start()` 按实际控制面 health 对账（见 Q6），残留 loaded/unknown 会进 error → tick 完整清理停容器/确认显存/退租后才回 idle；不满足的按冷加载处理。
+  - 回滚：两台 `/etc/mineru/multicard.env` 改 `MINERU_CTRL_AUTO_UNLOAD=1`、`MINERU_CTRL_AUTO_RELEASE_LEASE=0`（保留 `FULL_VRAM_RELEASE=1`）后 `systemctl restart mineru-controller`，恢复旧 15s 空闲卸载/停容器/核验显存后 release；Aster 侧无需变更（0.40.33 兼容）。可在步骤 5 临时切换实测后恢复当前配置。
+
+- **Q8 与 PA 互清**：
+  - 70 GPU0 warm 已被 Aster prepare(PADDLEOCR) 通过 scoped unload 清理成功；本次 v1.2.91 重启后 70 两卡已回到 `idle/lease=false`，71 当前 `idle` 且 GPU0 为 PA 容器（`paddle-vl18`/`paddle-vlm-server`），未发现 MinerU 残留 warm/租约。
+  - 正常互清由 Aster 0.40.33 prepare 覆盖：OCR 切入清理 PA、PADDLEOCR 切入清理 MinerU（现在 MinerU 能力字段为 true，直接 scoped `/control/unload {"gpus":[...]}`，不走容器 fallback）；MinerU 加载侧 `CardCleaner` 作为兜底：目标 GPU 非自有显存 >1024MiB 时先 `_image_release`（`gpus/domain=OCR`），仍超阈值才只对目标 GPU 强制回收（含 docker stop 非保护容器/按 PID starttime 校验），失败则热复用走不健康完整卸载路径；因此常规 OCR↔PA 切换无需额外手工清卡。
+
+- **Q9 联调请求与观察方式**：
+  - 接口：经 50 Aster `POST https://192.168.0.50:8443/ocr/mineru/api/upload_with_progress`（或内网 HTTP `http://192.168.0.50:8088/ocr/mineru/...`），multipart `files=@<pdf/png>`、`source=api`、`tier=standard`，Header `X-Api-Key` 使用 `mineru-external`（Key 文件权限 0600，不贴内容）；或用 08 WebUI `http://192.168.0.8:5560/` 上传（`mineru-ui-08` Key 由 08 注入）。
+  - 可直接用已 push 示例脚本（HTTPS 建议带 CA，或内网 8088）：`MINERU_API_KEY_FILE=/home/grigs/aster-api-keys/mineru-external.key MINERU_API_BASE=https://192.168.0.50:8443/ocr/mineru MINERU_CA_CERT=/etc/pki/ca-trust/source/anchors/tproxy-ca.crt bash examples/mineru_api_example.sh /path/test.pdf`（示例脚本会输出 task_id/zip_id 并下载 ZIP，不打印 Key）。
+  - 观察：70/71 本机 `GET http://127.0.0.1:5555/control/health` 带 `X-Control-Token`（从 `/etc/mineru/multicard.env` 取，不打印），看 `scoped_unload=true`、`cards[].model_state/lease/active/queued/placement_refs/read_refs/last_error`；中心看 leases 与 prepare 日志；08 看 `GET /api/tasks`/页面。
+
+- **Q10 联调计划确认**：计划可行，MinerU 侧确认分工：MinerU 发起测试请求并核对 70/71 控制器状态/容器/显存，Aster 发起内部域 prepare/TTS 并核对中心租约/prepare 日志。**注意当前因 v1.2.91 部署重启，70/71 均为 idle 无 warm**；建议步骤 1 先由 MinerU 侧/联合发起请求重新产生 70 双卡 `loaded_hot`（或按 Aster 侧安排先对 70 发两卡任务），确认 `scoped_unload=true` 后 Aster 发起 TTS GPU0 prepare，预期 `mineru_unload=ok:scoped` 且只清 GPU0、GPU1 保持 warm；随后按原计划完成 71 单卡、busy 409、外部 stop 自愈、回滚测试。随时可开始，请 Aster 侧回复确认入口/准备就绪。
