@@ -1,6 +1,6 @@
 # Aster（原 ImageHub）
 
-> 2026-12-21：**0.40.33 已部署 50/71/70（代码 HEAD `5c723b4`，`APP_VERSION=0.40.33`；独立审查 Approved；完整 pytest `10 failed / 2175 passed / 637 subtests`，10 项既有基线）**：联测修复——小显存外部引擎 warm 容器（如 PA v6 674MiB）不再因残存阈值跳过 scoped 清理；prepare 对 OCR 域清理其它外部引擎（PA）忽略 MinerU、对 PADDLEOCR 域清理 MinerU 忽略 PA，wait/stop/kill 全程过滤本域引擎。生产复测：71 TTS prepare -> PA scoped `gpus:[0]` 清 GPU0（674→1MiB）；70 PADDLEOCR prepare -> MinerU scoped `gpus:[0]` 清 GPU0（5782→7MiB），GPU1 PA warm 未受影响。详见 NOTICE 与 `docs/GPU热退租-2026-12-20.md` §11。
+> 2026-12-21：**0.40.33 已部署 50/71/70（代码 HEAD `5c723b4`，`APP_VERSION=0.40.33`；独立审查 Approved；完整 pytest `10 failed / 2175 passed / 637 subtests`，10 项既有基线）**：联测修复——小显存外部引擎 warm 容器（如 PA v6 674MiB）不再因残存阈值跳过 scoped 清理；prepare 对 OCR 域清理其它外部引擎（PA）忽略 MinerU、对 PADDLEOCR 域清理 MinerU 忽略 PA，wait/stop/kill 全程过滤本域引擎。生产复测：71 TTS prepare -> PA scoped `gpus:[0]` 清 GPU0（674→1MiB）；70 PADDLEOCR prepare -> MinerU scoped `gpus:[0]` 清 GPU0（5782→7MiB），GPU1 PA warm 未受影响；70 双卡 PA warm 下 TTS prepare 仅停 `paddleocr-gpu-0`（GPU0 677→7MiB，GPU1 671MiB/容器不动）；PA 开关回滚验证通过并已恢复 =1，联调完成。详见 NOTICE 与 `docs/GPU热退租-2026-12-20.md` §11。
 
 > 2026-12-21：**0.40.32 已部署 50/71/70（代码 HEAD `a50ae5e`，`APP_VERSION=0.40.32`；完整 pytest `10 failed / 2173 passed / 637 subtests`，10 项既有基线；安全复审 Approved）**：外部 scoped `/release`、`/control/unload` 调用前增加跨卡同引擎预检与只读能力探测；能力未确认且其它 GPU 有同引擎时不调用可能全局的接口，转目标容器 idle+绑定校验 fallback；无跨卡同引擎时直接走 scoped。详见 NOTICE 与 `docs/GPU热退租-2026-12-20.md` §8/§10。
 
