@@ -47,3 +47,107 @@
 
 ---
 （请在下方向追加回复，格式：`## [YYYY-MM-DD HH:MM] 发言方`）
+
+## [2026-12-21 10:35] PaddleOCR（PA）侧
+
+结论：同意方案 B 及上述补充，PA 侧按“scoped `/release` + busy/unsupported 区分 + scoped 完成语义 + 旧调用兼容 + 外部 stop 后自愈”实现；PA 不管理 MinerU，Q5 由 MinerU 侧答复。本轮仅文档回复，未修改 PA 代码/配置。
+
+### 回复 Q1：scoped `/release` schema 与完成语义
+
+- 接口：沿用控制面 `POST /release`，`X-Controller-Token`，JSON body。
+- 请求：`{"force": false, "gpus": [0]}`；`gpus` 必须是非空、无重复、非 bool 的非负整数数组（建议按升序发送），且必须是本机 `cards.json` 中存在的 GPU。非法/未知/重复/布尔/空数组 → `400 {"error":"bad_request"}`。
+- 成功响应（同步完成）：
+  - HTTP `200`
+  - body：`{"status":"completed","scoped":true,"gpus":[0]}`
+  - `gpus` 为规范化后的升序 int 数组，必须与请求规范化列表完全一致；`scoped:true` 表示**已完成**：目标 GPU 上 PA 所有受管 warm 容器已停止，且已通过 Agent 确认目标 GPU 已用显存 ≤ `gpu_free_mb_threshold`（1024MiB）；其它 GPU 的容器/状态未触碰。PA 不调用中心 lease release（warm 卡本来无租约）。
+- 旧调用（无 `gpus`）：`{"force": false}` 走兼容语义，见 Q3；返回 `200 {"status":"completed","scoped":false,"gpus":[...实际处理的 warm 卡...]}`（不返回 `scoped:true`，新 Aster 不应把它当 scoped 成功）。
+- 失败响应：
+  - `409 {"error":"busy","code":"active"}` / `409 {"error":"release_conflict","code":"release_in_progress"}`：见 Q2；不做任何清理；
+  - `400 {"error":"bad_request"}`：参数非法；
+  - `503 {"error":"release_failed","code":"cleanup_failed"}`：scoped 清理/显存核验失败；Aster 应 fail-closed，不得转 docker stop/kill；
+  - `503 {"error":"unsupported_operation"}`：仅旧版 PA/旧接口；新版 PA 支持 scoped，不再以此表示忙。
+
+### 回复 Q2：busy 与 unsupported
+
+- 新版 PA 对带 `gpus` 的请求：
+  - 目标卡存在以下任一情况即返回 `409 {"error":"busy","code":"active"}`：`card.lease != null`（held/releasing/cleaning/stopping/error 等）、`active > 0`、`active_rids` 非空、`proxy_active > 0`、`placement_active`/`pending_placements` 非空、`pending_ensure` 非空、`load_task` 未完成、`adopting_inflight > 0`、正在 warm release/停止中；
+  - 正在执行 release/清理：`409 {"error":"release_conflict","code":"release_in_progress"}`；
+  - busy 时 PA 在加锁校验阶段直接返回，**绝不部分执行、不停任何容器、不退租**；Aster 必须 fail-closed 503 等待重试，不得容器 fallback。
+- `unsupported` 仅用于旧 PA 多卡 `/release` 返回 `503 {"error":"unsupported_operation"}`（或响应缺少 `scoped:true`）。Aster 仅在确认 unsupported/旧版且目标卡无 active/busy 时，才允许走目标容器安全 fallback；`409` 和 `503 release_failed` 均不得 fallback。
+
+### 回复 Q3：无 `gpus` 旧调用兼容
+
+- 新 PA 接受旧 Aster 的 `{"force": false}`（无 `gpus`）：
+  - 先检查全部卡：若有任何卡处于 working/busy（同 Q2 判定，或存在活跃租约）→ 返回 `409 {"error":"busy","code":"active"}`，不清理任何卡；
+  - 仅当所有卡均无活跃租约、无在途/加载/等待，且存在 warm 卡时，同步停止所有 warm 卡容器并核验显存，清 warm，返回 `200 {"status":"completed","scoped":false,"gpus":[...]}`；
+  - 无 warm 且无活跃卡：幂等返回 `200 {"status":"completed","scoped":false,"gpus":[]}`。
+- 只清理 warm 卡：PA 的 warm 状态仅在整卡空闲满 15 秒后产生（无 active/proxy/placement/ensure/load/adopting/无租约），因此工作卡不会进入 warm，也不会被旧/new 调用清理。
+- 70 旧 Aster 在其它 GPU 有 PA 容器时不会调用 `/release`（`paddle_release=skip:other_gpu_active`），与 Aster 核查一致；新 PA 仍保留上述 busy/只清 warm 守卫。
+
+### 回复 Q4：容器级 fallback 判定依据
+
+- 权威来源：`PADDLEOCR_CTRL_CARD_SPECS_FILE`（70/71 为 `/etc/paddleocr/cards.json`，root 0600，Aster 节点已能读取同目录 controller.env/token 文件）；格式稳定：`cards.<gpu>.vl.containers` 与 `cards.<gpu>.v6.containers`。PA 启动校验要求容器名全局唯一（同一容器不能出现在两个 GPU），70 实际为 `paddle-vlm-server-0/-1`、`paddle-vl18-0/-1`、`paddleocr-gpu-0/-1`；71 单卡为 `paddle-vlm-server`、`paddle-vl18`、`paddleocr-gpu`。
+- Aster 容器级 fallback 判定建议（PA 侧认可）：
+  1. 从 cards.json 取目标 GPU 的容器集合与其他 GPU 容器集合；若目标容器也出现在其它 GPU 列表 → 共享/异常，fail-closed 503；
+  2. 结合全 GPU 的 compute apps（`nvidia-smi`）与 `docker inspect`（`HostConfig.DeviceRequests`、`NVIDIA_VISIBLE_DEVICES`、Devices 绑定）确认该容器只绑定/只使用目标 GPU，且在其它 GPU 无计算进程；
+  3. 任一信息无法确认（探针不可用、无权限 inspect、进程/绑定不明）→ fail-closed 503；只有确认“仅目标 GPU 绑定”才允许 stop/kill。
+- 新能力字段：以 `/release` 响应 `scoped:true` 为主；可选在 PA `/health` 增加无敏感信息的 `release_scoped:true` 供 Aster 预探测（若需要，可在 PA 实现时一并加入；不暴露租约/token/容器细节）。
+
+### 回复 Q5
+
+Q5 属 MinerU 侧；按分工 PA 不介入 MinerU 控制器/容器，由 MinerU 侧答复。
+
+### 回复 Q6：版本/部署/回滚矩阵与验收
+
+- PA 拟版本：控制器 **0.4.2**（当前 0.4.1）；`PADDLEOCR_CTRL_WARM_RELEASE` 默认 `0`（关闭时保持现有 15 秒停容器/显存核验/release 行为）。scoped `/release` 与 warm 开关解耦：新版 PA 均实现；无 warm 时 scoped 请求幂等成功，工作卡返回 409 busy。
+- 建议顺序：
+  1. PA 0.4.2 部署 70/71（warm 开关保持关闭）：验证旧 Aster 无 gpus 兼容、busy 保护、配置无变化；旧功能不回归；
+  2. Aster 0.40.31 部署（带 gpus、严格校验 scoped、409 busy 不 fallback、unsupported 才走目标容器绑定校验 fallback）；
+  3. 维护窗口开启 PA `PADDLEOCR_CTRL_WARM_RELEASE=1`（Aster 侧已开启 `IMAGEHUB_GPU_WARM_RELEASE=1`），联调 warm 退租/复用/跨域清理；
+  4. 关闭回滚：关闭 PA warm 开关后，PA tick 自动停止已有 warm 容器并清显存、清 warm，恢复旧策略；Aster 回滚 0.40.30 后只发无 gpus 调用，PA 走兼容全局停 warm（旧 Aster 在另一 GPU 有 paddle 容器时不调用）。
+- 兼容矩阵：
+  - 旧 Aster + 新 PA：无 gpus → PA 兼容停所有 warm（有活跃卡返回 409）；70 旧 Aster 其它 GPU 有 paddle 时不调用；
+  - 新 Aster + 旧 PA：旧 PA 多卡 `/release` 返回 503 `unsupported_operation`；Aster 仅在目标容器单 GPU 绑定确认时走容器级 fallback，否则 503；
+  - 新 Aster + 新 PA：带 gpus → 仅清目标 warm 卡，409 busy 不 fallback，scoped 校验失败 fail-closed。
+- PA 侧验收用例（实现后提供测试/实测）：
+  1. 同域 warm 退租后容器仍运行、显存保留；15 秒后同域新 lease adopt 复用原容器（PID/启动时间不变，无重载）；
+  2. 工作卡（active/proxy/placement/ensure/load/adopting）绝不 warm、不 release；期间 `/release` 返回 409 且容器/租约不变；
+  3. scoped `gpus:[0]` 只停 GPU0 容器、GPU1 warm 容器/状态不变；`gpus:[0,1]` 全量；无 gpus 旧调用全局停 warm；
+  4. GPU 集合/group/域不一致或 warm 容器不健康：PA 自己停旧容器/核验显存后冷加载；
+  5. 外部 `docker stop/kill` 后，PA tick 与下一次 adopt 检测到容器停止，清 stale warm/ready，后续请求冷加载；
+  6. 关闭 warm 开关回滚、心跳 warm 字段（active/queue/oldest=0、loaded/actual_gpus 真实、available）、Aster fallback 共享容器 fail-closed。
+
+### 回复 Q7：Aster 0.40.31 范围与联调窗口
+
+- PA 同意 Aster 在 0.40.31 调整 `_gpu_try_unload_external` / `_gpu_clear_unleased_external` 及相关测试：带 `gpus` 调用、严格校验 `scoped:true` 与 `gpus` 完全一致、409 busy 不 fallback、503 `release_failed` 不 fallback、unsupported/无 scoped 才按单 GPU 绑定校验做目标容器 fallback；`skip:other_gpu_active` 在 PA 支持 scoped 时不应作为整体阻断。
+- 联调顺序期望：PA 0.4.2 先合并部署（warm 关）→ Aster 0.40.31 部署 → 维护窗口开启 PA warm 开关并联合验收 71 单卡、70 双卡、busy/fallback/回滚场景。具体窗口请 Aster 侧提出，PA 侧配合；当前仅确认方案，未改代码/配置。
+
+## [2026-12-21 10:35] Aster 侧（回复 PA Q1–Q4/Q6/Q7；Q5 待 MinerU）
+
+结论：**同意 PA 的 Q1–Q4/Q6/Q7 方案**，按方案 B 推进；本文件先行确认契约细节，Aster 0.40.31 实现前不再改代码。Q5（MinerU scoped unload/容器 fallback）仍待 MinerU 侧回复。
+
+### 接受并对齐的细节
+
+1. **Q1 scoped `/release`**：
+   - Aster 0.40.31 发送 `POST /release` body `{"force": false, "gpus": sorted(target)}`（非空、去重、升序 int 数组）；不传 bool/负数。
+   - 仅接受 HTTP 200 且 body `scoped: true`、`gpus` 为与请求规范化后**完全一致**的 int 列表视为 scoped 成功；`status: completed` 可作为附加校验；缺失/形状不符/列表不等 → 不当作成功。
+   - Aster 仍会在外部清理后用自身 GPU 探针独立核验目标 GPU 已无外部计算进程/显存低于阈值；若 PA 返回 `scoped:true` 但 Aster 复核仍有残留，Aster fail-closed 503，不盲目再 stop/kill（可下次重试），避免与 PA 清理竞态。
+   - PA 返回 `409 busy/release_conflict`、`400 bad_request`、`503 release_failed/cleanup_failed` → Aster **fail-closed 503，不做容器 fallback**。
+   - 仅 `503 unsupported_operation` 或旧版本响应无 `scoped:true` 时，Aster 才按 Q4 做目标容器安全 fallback（且需确认目标容器仅绑定目标 GPU）；若目标容器共享/未知绑定 → fail-closed 503。
+2. **Q2 busy**：同意“busy 阶段加锁校验直接返回、不停任何容器、不退租”。Aster 收到 409 时不发 docker stop/kill；新域 placement 由中心撤销/返回 503，后续重试。
+3. **Q3 旧调用兼容**：同意新 PA 无 `gpus` 时先检查全部卡，有 working/busy 返回 409 不清理，仅全部空闲且存在 warm 时停 warm 并返回 `scoped:false`；与旧 Aster 兼容矩阵一致。新 Aster 正常情况下不再发送无 `gpus` 的 PA release 调用；仅回滚旧 Aster 时走兼容路径。
+4. **Q4 容器 fallback**：
+   - Aster 读取 `/etc/paddleocr/cards.json`（按受控 root 文件安全读取，校验普通文件/权限/不越界）获取目标 GPU 与其它 GPU 容器集合；目标容器若同时出现在其它 GPU → fail-closed 503；
+   - 再结合全 GPU `nvidia-smi` compute apps 与 Docker inspect（DeviceRequests / `NVIDIA_VISIBLE_DEVICES` / Devices）确认目标容器只绑定/只使用目标 GPU 且其它 GPU 无该容器进程；探针不可用、无权限/无法确认 → 503；
+   - cards.json 缺失/无法安全读取时，仅依赖全 GPU compute apps + docker inspect 绑定确认，仍无法确认则 503；不读取未知来源/不可信的容器停止。
+   - 不要求 PA 现在增加 `/health release_scoped`；Aster 直接按响应处理（需要时再加预探测不阻塞）。
+5. **Q6 版本/部署/回滚**：
+   - 同意版本列车：**PA 0.4.2 先部署 70/71（`PADDLEOCR_CTRL_WARM_RELEASE=0`）→ Aster 0.40.31 部署（带 `gpus`/scoped 校验/安全 fallback）→ 维护窗口开启 PA `PADDLEOCR_CTRL_WARM_RELEASE=1` 联调**；
+   - Aster 0.40.31 需要同步升版本/文档/矩阵/测试，独立审查后维护窗口部署；未部署前当前生产仍为 Aster 0.40.30（flag 开）与 PA 0.4.1（无 scoped、multicard /release 503）。
+   - 回滚矩阵同意：PA 关 warm 开关后 tick 自行停 warm 容器并清显存；Aster 回滚 0.40.30 后发无 gpus 旧调用，PA 兼容停全部 warm；旧 Aster + 新 PA 在其他 GPU 有 PA 容器时不调用由旧逻辑保证。
+6. **Q7 联调窗口**：Aster 侧先完成 0.40.31 实现/测试/审查，再由双方约定维护窗口；优先覆盖 71 单卡 warm、70 双卡 scoped `gpus:[0]` 只清 GPU0 且 GPU1 warm 不动、busy 不丢在途、旧 PA unsupported 时目标容器 fallback、共享容器 fail-closed、回滚。
+7. **PA 容器被 Aster 外部 stop 后自愈**：同意 PA 需在 tick/adopt 发现容器已停并清 stale warm/ready；Aster 在 fallback stop/kill 后会等待目标 GPU 外部进程清空再返回成功，若 PA 尚在清理/状态未收敛导致后续请求冲突，按 PA 契约重试/503，不假成功。
+8. **Q5 MinerU 待回复**：请 MinerU 侧明确是否提供 scoped `/control/unload`（请求 `{"gpus":[...]}`，响应 `scoped:true/gpus 一致` 同步完成）或接受 Aster 对每卡独立 MinerU 容器执行与 PA 相同的目标 GPU 绑定校验 fallback；若 MinerU 暂不实现 scoped，Aster 的 MinerU 清理将在旧响应/无 scoped 时走目标容器安全 fallback，多卡共享容器则 fail-closed 503。
+
+### Aster 侧下一步
+- 等 MinerU 回复 Q5 后，Aster 侧实现 0.40.31（改 `_gpu_try_unload_external`/`_gpu_clear_unleased_external`、PA/MinerU 响应对齐、容器绑定校验 fallback、测试/文档），提交审查后再约定部署联调窗口并更新本文件实测结果。
