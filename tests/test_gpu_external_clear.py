@@ -60,9 +60,19 @@ def test_clear_external_unload_fails_stops_container(monkeypatch):
                         lambda: {"cid1": "mineru-web"})
     monkeypatch.setattr(imagehub, "_proc_is_kernel_or_zombie",
                         lambda pid: False)
+    monkeypatch.setattr(
+        imagehub, "_gpu_clear_read_env_file",
+        lambda path: {"MINERU_CTRL_TOKEN": "tok",
+                      "MINERU_CTRL_LISTEN_PORT": "5555"})
     monkeypatch.setattr(imagehub, "_gpu_http_json",
                         lambda url, payload, headers, timeout: (
-                            calls["http"].append(url) or (False, {"error": "busy"})))
+                            calls["http"].append(url) or (False, {
+                                "status": 503,
+                                "body": {"error": "unsupported_operation"}})))
+    monkeypatch.setattr(imagehub, "_gpu_container_binding_ok",
+                        lambda *a, **k: True)
+    monkeypatch.setattr(imagehub, "_gpu_external_engine_idle",
+                        lambda *a, **k: True)
 
     def fake_run(cmd, **kw):
         calls["run"].append(cmd)
@@ -93,8 +103,18 @@ def test_clear_external_stop_fails_then_kills(monkeypatch):
                         lambda: {"cid1": "mineru-web"})
     monkeypatch.setattr(imagehub, "_proc_is_kernel_or_zombie",
                         lambda pid: False)
-    monkeypatch.setattr(imagehub, "_gpu_http_json",
-                        lambda *a, **k: (False, {"error": "down"}))
+    monkeypatch.setattr(
+        imagehub, "_gpu_clear_read_env_file",
+        lambda path: {"MINERU_CTRL_TOKEN": "tok",
+                      "MINERU_CTRL_LISTEN_PORT": "5555"})
+    monkeypatch.setattr(
+        imagehub, "_gpu_http_json",
+        lambda *a, **k: (False, {"status": 503, "body": {
+            "error": "unsupported_operation"}}))
+    monkeypatch.setattr(imagehub, "_gpu_container_binding_ok",
+                        lambda *a, **k: True)
+    monkeypatch.setattr(imagehub, "_gpu_external_engine_idle",
+                        lambda *a, **k: True)
 
     def fake_run(cmd, **kw):
         calls["run"].append(cmd)
@@ -329,3 +349,547 @@ def test_clear_external_unrecognized_container_is_protected(monkeypatch):
         [0], unload_wait_s=0, stop_wait_s=0, kill_wait_s=0)
     assert res["ok"] is False
     assert not state["stopped"] and not state["killed"]
+
+
+def _pa_setup(monkeypatch, apps_fn, http_fn, name="paddle-vl18-0", cid="cid-pa0"):
+    monkeypatch.setattr(imagehub, "_gpu_compute_apps_with_mem", apps_fn)
+    monkeypatch.setattr(imagehub, "_proc_docker_container_id",
+                        lambda pid: cid)
+    monkeypatch.setattr(imagehub, "_docker_running_containers",
+                        lambda: {cid: name})
+    monkeypatch.setattr(imagehub, "_proc_is_kernel_or_zombie",
+                        lambda pid: False)
+    monkeypatch.setattr(
+        imagehub, "_gpu_clear_read_env_file",
+        lambda path: {"PADDLEOCR_CTRL_CONTROL_LISTEN": "127.0.0.1:7870",
+                      "PADDLEOCR_CTRL_CONTROLLER_TOKEN_FILE": "/tmp/pa.token"})
+    monkeypatch.setattr(imagehub, "_gpu_secure_read_text", lambda path: "tok")
+    monkeypatch.setattr(imagehub, "_gpu_http_json", http_fn)
+
+
+def test_paddle_scoped_release_gpus_only_clears_target(monkeypatch):
+    state = {"cleared": False}
+    calls = []
+
+    def apps():
+        if state["cleared"]:
+            return [(101, 1, 7000)]      # GPU1 的 PA 容器仍在
+        return [(100, 0, 7000), (101, 1, 7000)]
+
+    def proc_cid(pid):
+        return "cid-pa0" if pid == 100 else "cid-pa1"
+
+    def http(url, payload, headers, timeout):
+        calls.append((url, payload))
+        state["cleared"] = True
+        return True, {"status": 200, "body": {
+            "status": "completed", "scoped": True, "gpus": [0]}}
+
+    monkeypatch.setattr(imagehub, "_gpu_compute_apps_with_mem", apps)
+    monkeypatch.setattr(imagehub, "_proc_docker_container_id", proc_cid)
+    monkeypatch.setattr(imagehub, "_docker_running_containers",
+                        lambda: {"cid-pa0": "paddle-vl18-0",
+                                 "cid-pa1": "paddle-vl18-1"})
+    monkeypatch.setattr(imagehub, "_proc_is_kernel_or_zombie",
+                        lambda pid: False)
+    monkeypatch.setattr(imagehub, "_gpu_clear_read_env_file",
+                        lambda path: {"PADDLEOCR_CTRL_CONTROL_LISTEN": "127.0.0.1:7870",
+                                      "PADDLEOCR_CTRL_CONTROLLER_TOKEN_FILE": "/tmp/pa.token"})
+    monkeypatch.setattr(imagehub, "_gpu_secure_read_text", lambda path: "tok")
+    monkeypatch.setattr(imagehub, "_gpu_http_json", http)
+    monkeypatch.setattr(imagehub.subprocess, "run",
+                        lambda *a, **k: (_ for _ in ()).throw(
+                            AssertionError("scoped 成功不应 docker stop/kill")))
+    res = imagehub._gpu_clear_unleased_external(
+        [0], unload_wait_s=0, stop_wait_s=0, kill_wait_s=0)
+    assert res["ok"] is True and res["stage"] == "unload"
+    assert calls and calls[0][0].endswith("/release")
+    assert calls[0][1] == {"force": False, "gpus": [0]}
+    assert not any("skip:other_gpu_active" in a for a in res["actions"])
+
+
+def test_paddle_busy_or_cleanup_failed_blocks_container_fallback(monkeypatch):
+    for status, body, expect in (
+            (409, {"error": "busy", "code": "active"}, "busy"),
+            (409, {"error": "release_conflict", "code": "release_in_progress"}, "busy"),
+            (503, {"error": "release_failed", "code": "cleanup_failed"}, "fail")):
+        ran = []
+        _pa_setup(
+            monkeypatch,
+            apps_fn=lambda: [(100, 0, 7000)],
+            http_fn=lambda url, payload, headers, timeout, st=status, bd=body: (
+                False, {"status": st, "body": bd}),
+        )
+        monkeypatch.setattr(imagehub.subprocess, "run",
+                            lambda *a, **k: ran.append(a))
+        res = imagehub._gpu_clear_unleased_external(
+            [0], unload_wait_s=0, stop_wait_s=0, kill_wait_s=0)
+        assert res["ok"] is False
+        assert not ran
+        assert any(expect in a for a in res["actions"])
+
+
+def test_paddle_unsupported_falls_back_target_container_with_binding(
+        monkeypatch):
+    state = {"stopped": False}
+
+    def apps():
+        return [] if state["stopped"] else [(100, 0, 7000)]
+
+    _pa_setup(
+        monkeypatch, apps_fn=apps,
+        http_fn=lambda *a, **k: (False, {"status": 503, "body": {
+            "error": "unsupported_operation"}}),
+    )
+    monkeypatch.setattr(imagehub, "_gpu_container_binding_ok",
+                        lambda *a, **k: True)
+    monkeypatch.setattr(imagehub, "_gpu_external_engine_idle",
+                        lambda *a, **k: True)
+
+    def fake_run(cmd, **kw):
+        if "stop" in cmd:
+            state["stopped"] = True
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+    monkeypatch.setattr(imagehub.subprocess, "run", fake_run)
+    res = imagehub._gpu_clear_unleased_external(
+        [0], unload_wait_s=0, stop_wait_s=0, kill_wait_s=0)
+    assert res["ok"] is True and res["stage"] == "stop"
+    assert any("stop_container:paddle-vl18-0" in a for a in res["actions"])
+
+
+def test_paddle_unsupported_shared_container_fail_closed(monkeypatch):
+    ran = []
+    _pa_setup(
+        monkeypatch, apps_fn=lambda: [(100, 0, 7000)],
+        http_fn=lambda *a, **k: (False, {"status": 503, "body": {
+            "error": "unsupported_operation"}}),
+    )
+    monkeypatch.setattr(imagehub, "_gpu_container_binding_ok",
+                        lambda *a, **k: False)
+    monkeypatch.setattr(imagehub.subprocess, "run",
+                        lambda *a, **k: ran.append(a))
+    res = imagehub._gpu_clear_unleased_external(
+        [0], unload_wait_s=0, stop_wait_s=0, kill_wait_s=0)
+    assert res["ok"] is False
+    assert not ran
+    assert any("skip_unsafe_binding" in a for a in res["actions"])
+
+
+def test_paddle_scoped_gpus_mismatch_fail_closed(monkeypatch):
+    ran = []
+    _pa_setup(
+        monkeypatch, apps_fn=lambda: [(100, 0, 7000)],
+        http_fn=lambda *a, **k: (True, {"status": 200, "body": {
+            "status": "completed", "scoped": True, "gpus": [1]}}),
+    )
+    monkeypatch.setattr(imagehub.subprocess, "run",
+                        lambda *a, **k: ran.append(a))
+    res = imagehub._gpu_clear_unleased_external(
+        [0], unload_wait_s=0, stop_wait_s=0, kill_wait_s=0)
+    assert res["ok"] is False
+    assert not ran
+    assert any("scoped_mismatch" in a for a in res["actions"])
+
+
+def test_mineru_scoped_unload_gpus_response(monkeypatch):
+    state = {"cleared": False}
+    calls = []
+
+    def apps():
+        return [] if state["cleared"] else [(100, 0, 7000)]
+
+    def http(url, payload, headers, timeout):
+        calls.append((url, payload))
+        state["cleared"] = True
+        return True, {"status": 200, "body": {
+            "ok": True, "cards": [{"gpu": 0, "ok": True}]}}
+
+    monkeypatch.setattr(imagehub, "_gpu_compute_apps_with_mem", apps)
+    monkeypatch.setattr(imagehub, "_proc_docker_container_id",
+                        lambda pid: "cid-m0")
+    monkeypatch.setattr(imagehub, "_docker_running_containers",
+                        lambda: {"cid-m0": "mineru-web-0"})
+    monkeypatch.setattr(imagehub, "_proc_is_kernel_or_zombie",
+                        lambda pid: False)
+    monkeypatch.setattr(
+        imagehub, "_gpu_clear_read_env_file",
+        lambda path: {"MINERU_CTRL_TOKEN": "tok",
+                      "MINERU_CTRL_LISTEN_PORT": "5555"})
+    monkeypatch.setattr(imagehub, "_gpu_http_json", http)
+    monkeypatch.setattr(imagehub.subprocess, "run",
+                        lambda *a, **k: (_ for _ in ()).throw(
+                            AssertionError("scoped 成功不应 stop/kill")))
+    res = imagehub._gpu_clear_unleased_external(
+        [0], unload_wait_s=0, stop_wait_s=0, kill_wait_s=0)
+    assert res["ok"] is True and res["stage"] == "unload"
+    assert calls and calls[0][0].endswith("/control/unload")
+    assert calls[0][1] == {"gpus": [0]}
+
+
+def test_mineru_busy_blocks_container_fallback(monkeypatch):
+    ran = []
+    monkeypatch.setattr(imagehub, "_gpu_compute_apps_with_mem",
+                        lambda: [(100, 0, 7000)])
+    monkeypatch.setattr(imagehub, "_proc_docker_container_id",
+                        lambda pid: "cid-m0")
+    monkeypatch.setattr(imagehub, "_docker_running_containers",
+                        lambda: {"cid-m0": "mineru-web-0"})
+    monkeypatch.setattr(imagehub, "_proc_is_kernel_or_zombie",
+                        lambda pid: False)
+    monkeypatch.setattr(
+        imagehub, "_gpu_clear_read_env_file",
+        lambda path: {"MINERU_CTRL_TOKEN": "tok",
+                      "MINERU_CTRL_LISTEN_PORT": "5555"})
+    monkeypatch.setattr(
+        imagehub, "_gpu_http_json",
+        lambda *a, **k: (False, {"status": 409, "body": {
+            "ok": False, "error": "busy", "busy_gpus": [0]}}))
+    monkeypatch.setattr(imagehub.subprocess, "run",
+                        lambda *a, **k: ran.append(a))
+    res = imagehub._gpu_clear_unleased_external(
+        [0], unload_wait_s=0, stop_wait_s=0, kill_wait_s=0)
+    assert res["ok"] is False and not ran
+
+
+def test_container_binding_checks_cards_inspect_and_other_gpu(monkeypatch):
+    monkeypatch.setattr(imagehub, "_gpu_cards_containers_map",
+                        lambda: {"paddle-vl18-0": {0},
+                                 "paddle-vl18-1": {1}})
+    monkeypatch.setattr(imagehub, "_gpu_docker_inspect_gpus",
+                        lambda name: {0} if name.endswith("-0") else {1})
+    monkeypatch.setattr(imagehub, "_gpu_compute_apps_with_mem",
+                        lambda: [(100, 0, 7000)])
+    monkeypatch.setattr(imagehub, "_proc_docker_container_id",
+                        lambda pid: "cid0")
+    monkeypatch.setattr(imagehub, "_docker_running_containers",
+                        lambda: {"cid0": "paddle-vl18-0"})
+    monkeypatch.setattr(imagehub, "_proc_is_kernel_or_zombie",
+                        lambda pid: False)
+    assert imagehub._gpu_container_binding_ok(
+        "paddle-vl18-0", "cid0", [0]) is True
+    assert imagehub._gpu_container_binding_ok(
+        "paddle-vl18-0", "cid0", [1]) is False
+    assert imagehub._gpu_container_binding_ok(
+        "paddle-vl18-1", "cid1", [0]) is False
+    # inspect 无法确认 -> fail-closed
+    monkeypatch.setattr(imagehub, "_gpu_docker_inspect_gpus", lambda name: None)
+    assert imagehub._gpu_container_binding_ok(
+        "paddle-vl18-0", "cid0", [0]) is False
+    # 同容器在其它 GPU 有进程 -> fail-closed
+    monkeypatch.setattr(imagehub, "_gpu_docker_inspect_gpus",
+                        lambda name: {0})
+    monkeypatch.setattr(imagehub, "_gpu_compute_apps_with_mem",
+                        lambda: [(100, 0, 7000), (101, 1, 500)])
+    monkeypatch.setattr(imagehub, "_proc_docker_container_id",
+                        lambda pid: "cid0")
+    assert imagehub._gpu_container_binding_ok(
+        "paddle-vl18-0", "cid0", [0]) is False
+
+
+def test_gpu_cards_containers_map_parses_pa_and_mineru(monkeypatch):
+    files = {
+        "/etc/pa.json": ('{"cards":{"0":{"vl":{"containers":["a-0"]},'
+                         '"v6":{"containers":["b-0"]}},'
+                         '"1":{"vl":{"containers":["a-1"]},'
+                         '"v6":{"containers":["b-1"]}}}}'),
+        "/etc/mu.json": ('{"cards":{"0":{"gpu":0,"container":"m-0"},'
+                         '"1":{"gpu":1,"container":"m-1"}}}'),
+    }
+    envs = {
+        imagehub._GPU_CLEAR_PADDLE_ENV: {"PADDLEOCR_CTRL_CARD_SPECS_FILE": "/etc/pa.json"},
+        imagehub._GPU_CLEAR_MINERU_ENV: {"MINERU_CTRL_CARDS_FILE": "/etc/mu.json"},
+    }
+    monkeypatch.setattr(imagehub, "_gpu_clear_read_env_file",
+                        lambda path: envs.get(path, {}))
+    monkeypatch.setattr(imagehub, "_gpu_secure_read_json_text",
+                        lambda path: files.get(path, ""))
+    m = imagehub._gpu_cards_containers_map()
+    info = imagehub._gpu_cards_container_info()
+    assert m["a-0"] == {0} and m["a-1"] == {1}
+    assert m["b-0"] == {0} and m["b-1"] == {1}
+    assert m["m-0"] == {0} and m["m-1"] == {1}
+    assert info["a-0"]["engines"] == {"paddle"}
+    assert info["m-0"]["engines"] == {"mineru"}
+
+
+def test_gpu_docker_inspect_gpus_parses_device_ids_and_fail_closed(monkeypatch):
+    def fake_run(cmd, *a, **k):
+        return types.SimpleNamespace(
+            returncode=0,
+            stdout='[{"Driver":"","Count":0,"DeviceIDs":["1"],'
+                   '"Capabilities":[["gpu"]],"Options":{}}]\n',
+            stderr="")
+    monkeypatch.setattr(imagehub.subprocess, "run", fake_run)
+    assert imagehub._gpu_docker_inspect_gpus("x") == {1}
+
+    monkeypatch.setattr(
+        imagehub.subprocess, "run",
+        lambda *a, **k: types.SimpleNamespace(
+            returncode=0, stdout='[{"Driver":"","Count":1,"DeviceIDs":null,'
+                                 '"Capabilities":[["gpu"]]}]\n', stderr=""))
+    assert imagehub._gpu_docker_inspect_gpus("x") is None
+    monkeypatch.setattr(
+        imagehub.subprocess, "run",
+        lambda *a, **k: types.SimpleNamespace(returncode=1, stdout="", stderr=""))
+    assert imagehub._gpu_docker_inspect_gpus("x") is None
+
+
+def test_transport_error_and_202_block_container_fallback(monkeypatch):
+    for res in ((False, {"error": "timed out"}),
+                (False, {"status": 202, "body": {"status": "accepted"}})):
+        ran = []
+        _pa_setup(monkeypatch, apps_fn=lambda: [(100, 0, 7000)],
+                  http_fn=lambda *a, _r=res, **k: _r)
+        monkeypatch.setattr(imagehub, "_gpu_container_binding_ok",
+                            lambda *a, **k: True)
+        monkeypatch.setattr(imagehub, "_gpu_external_engine_idle",
+                            lambda *a, **k: True)
+        monkeypatch.setattr(imagehub.subprocess, "run",
+                            lambda *a, **k: ran.append(a))
+        out = imagehub._gpu_clear_unleased_external(
+            [0], unload_wait_s=0, stop_wait_s=0, kill_wait_s=0)
+        assert out["ok"] is False and not ran
+
+
+def test_paddle_no_token_fails_closed_no_fallback(monkeypatch):
+    ran = []
+    _pa_setup(monkeypatch, apps_fn=lambda: [(100, 0, 7000)],
+              http_fn=lambda *a, **k: (_ for _ in ()).throw(
+                  AssertionError("无 token 不应调用控制器")))
+    monkeypatch.setattr(imagehub, "_gpu_secure_read_text", lambda path: "")
+    monkeypatch.setattr(imagehub, "_gpu_container_binding_ok",
+                        lambda *a, **k: True)
+    monkeypatch.setattr(imagehub, "_gpu_external_engine_idle",
+                        lambda *a, **k: True)
+    monkeypatch.setattr(imagehub.subprocess, "run",
+                        lambda *a, **k: ran.append(a))
+    out = imagehub._gpu_clear_unleased_external(
+        [0], unload_wait_s=0, stop_wait_s=0, kill_wait_s=0)
+    assert out["ok"] is False and not ran
+    assert any("fail:no_token" in a for a in out["actions"])
+
+
+def test_paddle_unsupported_requires_idle_confirmation(monkeypatch):
+    ran = []
+    _pa_setup(monkeypatch, apps_fn=lambda: [(100, 0, 7000)],
+              http_fn=lambda *a, **k: (False, {"status": 503, "body": {
+                  "error": "unsupported_operation"}}))
+    monkeypatch.setattr(imagehub, "_gpu_container_binding_ok",
+                        lambda *a, **k: True)
+    monkeypatch.setattr(imagehub, "_gpu_external_engine_idle",
+                        lambda *a, **k: False)
+    monkeypatch.setattr(imagehub.subprocess, "run",
+                        lambda *a, **k: ran.append(a))
+    out = imagehub._gpu_clear_unleased_external(
+        [0], unload_wait_s=0, stop_wait_s=0, kill_wait_s=0)
+    assert out["ok"] is False and not ran
+    assert any("fallback_blocked:paddle" in a for a in out["actions"])
+
+
+def test_paddle_scoped_ok_residual_fail_closed_no_stop(monkeypatch):
+    ran = []
+    _pa_setup(monkeypatch, apps_fn=lambda: [(100, 0, 7000)],
+              http_fn=lambda *a, **k: (True, {"status": 200, "body": {
+                  "status": "completed", "scoped": True, "gpus": [0]}}))
+    monkeypatch.setattr(imagehub, "_gpu_container_binding_ok",
+                        lambda *a, **k: True)
+    monkeypatch.setattr(imagehub.subprocess, "run",
+                        lambda *a, **k: ran.append(a))
+    out = imagehub._gpu_clear_unleased_external(
+        [0], unload_wait_s=0, stop_wait_s=0, kill_wait_s=0)
+    assert out["ok"] is False and not ran
+    assert any("仍有残留" in str(out.get("detail")) for _ in [0])
+
+
+def test_cards_custom_name_engine_and_strict_parse(monkeypatch):
+    files = {
+        "/etc/pa.json": ('{"cards":{"0":{"vl":{"containers":["custom-pa-0"]}},'
+                         '"1":{"vl":{"containers":"bad"}}}}'),
+        "/etc/mu.json": ('{"cards":{"0":{"gpu":true,"container":"bad-bool"},'
+                         '"1":{"gpu":1,"container":"custom-mu-1"}}}'),
+    }
+    envs = {
+        imagehub._GPU_CLEAR_PADDLE_ENV: {"PADDLEOCR_CTRL_CARD_SPECS_FILE": "/etc/pa.json"},
+        imagehub._GPU_CLEAR_MINERU_ENV: {"MINERU_CTRL_CARDS_FILE": "/etc/mu.json"},
+    }
+    monkeypatch.setattr(imagehub, "_gpu_clear_read_env_file",
+                        lambda path: envs.get(path, {}))
+    monkeypatch.setattr(imagehub, "_gpu_secure_read_json_text",
+                        lambda path: files.get(path, ""))
+    info = imagehub._gpu_cards_container_info()
+    assert "custom-pa-0" in info and info["custom-pa-0"]["gpus"] == {0}
+    assert info["custom-pa-0"]["engines"] == {"paddle"}
+    assert "custom-mu-1" in info and info["custom-mu-1"]["gpus"] == {1}
+    assert "bad-bool" not in info
+    assert imagehub._gpu_container_engine("custom-pa-0", info) == "paddle"
+    assert imagehub._gpu_container_engine("custom-mu-1", info) == "mineru"
+
+
+def test_scoped_gpus_valid_requires_ascending_exact():
+    assert imagehub._gpu_scoped_gpus_valid([0, 1], [1, 0])
+    assert not imagehub._gpu_scoped_gpus_valid([1, 0], [0, 1])
+    assert not imagehub._gpu_scoped_gpus_valid([0, 0], [0])
+    assert not imagehub._gpu_scoped_gpus_valid([True], [1])
+
+
+def _pa_health_fixture(**over):
+    d = {
+        "controller": "paddleocr-controller", "version": "0.4.1",
+        "state": "idle", "startup_pending": False, "lease_held": False,
+        "engines": {
+            "vl": {"state": "idle", "loaded": False, "waiters": 0,
+                   "inflight": 0},
+            "v6": {"state": "idle", "loaded": False, "waiters": 0,
+                   "inflight": 0},
+        },
+        "inflight": {"total": 0, "vl": 0, "v6": 0},
+        "gpu": {"free": True},
+    }
+    d.update(over)
+    return d
+
+
+def _mineru_health_fixture(**over):
+    card = {
+        "gpu": 0, "model_state": "idle", "active": 0, "active_tasks": 0,
+        "running_tasks": 0, "queued_tasks": 0, "inflight": 0,
+        "placement_refs": 0, "read_refs": 0, "lease": False,
+    }
+    d = {"ok": True, "serving": 0, "waiting": 0, "inflight_total": 0,
+         "active_requests": 0, "waiting_requests": 0, "cards": [card]}
+    d.update(over)
+    return d
+
+
+def test_paddle_health_idle_real_fixture_and_busy_fields():
+    assert imagehub._gpu_paddle_health_idle(_pa_health_fixture()) is True
+    assert imagehub._gpu_paddle_health_idle(
+        _pa_health_fixture(startup_pending=True)) is False
+    assert imagehub._gpu_paddle_health_idle(
+        _pa_health_fixture(lease_held=True)) is False
+    assert imagehub._gpu_paddle_health_idle(
+        _pa_health_fixture(ensure_waiters=1)) is False
+    assert imagehub._gpu_paddle_health_idle(
+        _pa_health_fixture(state="ready")) is False
+    d = _pa_health_fixture()
+    d["engines"]["vl"]["inflight"] = 1
+    assert imagehub._gpu_paddle_health_idle(d) is False
+    d2 = _pa_health_fixture()
+    d2["engines"]["vl"]["ensure_waiters"] = 1
+    assert imagehub._gpu_paddle_health_idle(d2) is False
+    # 缺失 engines / state 不接受
+    assert imagehub._gpu_paddle_health_idle({"state": "idle"}) is False
+    assert imagehub._gpu_paddle_health_idle({"engines": {}}) is False
+
+
+def test_mineru_health_idle_real_fixture_and_missing_fields():
+    assert imagehub._gpu_mineru_health_idle(_mineru_health_fixture(), [0]) is True
+    assert imagehub._gpu_mineru_health_idle(
+        _mineru_health_fixture(waiting=1), [0]) is False
+    d = _mineru_health_fixture()
+    d["cards"][0]["tasks"] = 1
+    assert imagehub._gpu_mineru_health_idle(d, [0]) is False
+    d2 = _mineru_health_fixture()
+    del d2["cards"][0]["active_tasks"]
+    assert imagehub._gpu_mineru_health_idle(d2, [0]) is False
+    d3 = _mineru_health_fixture()
+    d3["cards"][0]["lease"] = True
+    assert imagehub._gpu_mineru_health_idle(d3, [0]) is False
+    d4 = _mineru_health_fixture()
+    d4["cards"][0]["model_state"] = "loaded_hot"
+    assert imagehub._gpu_mineru_health_idle(d4, [0]) is True
+    d5 = _mineru_health_fixture()
+    d5["cards"][0]["model_state"] = "ready"
+    assert imagehub._gpu_mineru_health_idle(d5, [0]) is False
+    d6 = _mineru_health_fixture()
+    d6["cards"][0]["gpu"] = 1
+    assert imagehub._gpu_mineru_health_idle(d6, [0]) is False
+
+
+def test_response_classify_200_error_body_and_malformed():
+    assert imagehub._gpu_ext_resp_classify(
+        True, {"status": 200, "body": {"ok": False, "error": "busy"}}) == "busy"
+    assert imagehub._gpu_ext_resp_classify(
+        True, {"status": 200, "body": {
+            "ok": False, "error": "release_failed",
+            "code": "cleanup_failed"}}) == "failed"
+    assert imagehub._gpu_ext_resp_classify(
+        True, {"status": 200, "body": {"status": "completed",
+                                       "scoped": True, "gpus": [0]}}) == "ok"
+    assert imagehub._gpu_ext_resp_classify(
+        True, {"status": 302, "body": {}}) == "failed"
+    assert imagehub._gpu_ext_resp_classify(
+        True, {"status": 204, "body": {}}) == "failed"
+    assert imagehub._gpu_ext_resp_classify(True, "bad") == "failed"
+    assert imagehub._gpu_ext_resp_classify(
+        False, {"error": "timed out"}) == "failed"
+
+
+def test_mineru_scoped_ok_rejects_bad_ok_and_error_body():
+    res = {"status": 200, "body": {"scoped": True, "ok": "false",
+                                   "gpus": [0]}}
+    assert imagehub._gpu_mineru_scoped_ok(True, res, [0]) is False
+    res2 = {"status": 200, "body": {"scoped": True, "gpus": [0],
+                                    "error": "busy"}}
+    assert imagehub._gpu_mineru_scoped_ok(True, res2, [0]) is False
+    res3 = {"status": 200, "body": {"scoped": True, "gpus": [0],
+                                    "status": "completed"}}
+    assert imagehub._gpu_mineru_scoped_ok(True, res3, [0]) is True
+
+
+def test_custom_container_name_from_cards_calls_scoped_controller(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        imagehub, "_gpu_cards_container_info",
+        lambda: {"custom-pa-0": {"gpus": {0}, "engines": {"paddle"}}})
+    monkeypatch.setattr(
+        imagehub, "_gpu_clear_read_env_file",
+        lambda path: {"PADDLEOCR_CTRL_CONTROL_LISTEN": "127.0.0.1:7870",
+                      "PADDLEOCR_CTRL_CONTROLLER_TOKEN_FILE": "/tmp/tok"})
+    monkeypatch.setattr(imagehub, "_gpu_secure_read_text",
+                        lambda path: "tok")
+    monkeypatch.setattr(
+        imagehub, "_gpu_http_json",
+        lambda url, payload, headers, timeout: (
+            calls.append((url, payload)) or
+            (True, {"status": 200, "body": {
+                "status": "completed", "scoped": True, "gpus": [0]}})))
+    actions = []
+    ext = [{"pid": 100, "gpu": 0, "mem_mb": 7000,
+            "container": "custom-pa-0", "container_id": "cid", "unknown": False}]
+    outcomes = imagehub._gpu_try_unload_external(
+        ext, actions, target_gpus=[0])
+    assert outcomes["paddle"] == "scoped_ok"
+    assert calls and calls[0][0].endswith("/release")
+    assert calls[0][1] == {"force": False, "gpus": [0]}
+
+
+def test_paddle_health_idle_missing_required_fields_fail_closed():
+    d = _pa_health_fixture()
+    del d["startup_pending"]
+    assert imagehub._gpu_paddle_health_idle(d) is False
+    d = _pa_health_fixture()
+    del d["lease_held"]
+    assert imagehub._gpu_paddle_health_idle(d) is False
+    d = _pa_health_fixture()
+    del d["engines"]["vl"]["waiters"]
+    assert imagehub._gpu_paddle_health_idle(d) is False
+    d = _pa_health_fixture()
+    del d["engines"]["vl"]["state"]
+    assert imagehub._gpu_paddle_health_idle(d) is False
+    d = _pa_health_fixture()
+    del d["inflight"]["total"]
+    assert imagehub._gpu_paddle_health_idle(d) is False
+    assert imagehub._gpu_paddle_health_idle(
+        _pa_health_fixture(serving=1)) is False
+    assert imagehub._gpu_paddle_health_idle(
+        _pa_health_fixture(waiting=1)) is False
+
+
+def test_response_classify_200_nonbool_ok_and_failed_status():
+    assert imagehub._gpu_ext_resp_classify(
+        True, {"status": 200, "body": {"ok": "false"}}) == "failed"
+    assert imagehub._gpu_ext_resp_classify(
+        True, {"status": 200, "body": {"status": "failed"}}) == "failed"
+    assert imagehub._gpu_ext_resp_classify(
+        True, {"status": 200, "body": "raw"}) == "failed"

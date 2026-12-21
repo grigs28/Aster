@@ -81,8 +81,8 @@ except ImportError:
     # 中心 50 不部署节点 TTS 包；节点缺失该能力时停止路径必须失败关闭。
     safe_kill = None
 
-APP_VERSION = "0.40.30"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
-APP_BUILD = "2026-12-20"
+APP_VERSION = "0.40.31"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_BUILD = "2026-12-21"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
 # 域级 GPU 组统一空闲退租宽限期（秒）：整组无在途引用/执行后等待该时长，
@@ -35120,9 +35120,10 @@ def _gpu_external_processes(gpus):
                 })
                 continue
             lname = name.lower()
-            if not any(tok in lname for tok in ("mineru", "paddle")):
-                # 仅允许清理已知外部 OCR/PA 控制器容器；未知/共享容器（如 vLLM）
-                # 视为受保护残留，fail-closed 报告而不 stop/kill。
+            if (not any(tok in lname for tok in ("mineru", "paddle"))
+                    and name not in _gpu_cards_container_info()):
+                # 仅允许清理已知外部 OCR/PA 控制器容器（名称或 cards.json 登记）；
+                # 未知/共享容器（如 vLLM）视为受保护残留，fail-closed 不 stop/kill。
                 out.append({
                     "pid": int(pid), "gpu": int(idx), "mem_mb": int(mem_mb),
                     "container": name, "container_id": cid, "unknown": True,
@@ -35333,10 +35334,585 @@ def _gpu_parse_loopback_listen(listen):
     return host, port
 
 
+_GPU_PADDLE_CARDS_DEFAULT = "/etc/paddleocr/cards.json"
+_GPU_MINERU_CARDS_DEFAULT = "/etc/mineru/cards.json"
+
+
+def _gpu_secure_read_json_text(path, max_bytes=65536):
+    """O_NOFOLLOW + fstat 校验 root 所有、无组/其他权限、普通文件后读取。"""
+    path = str(path or "")
+    if not path.startswith("/") or any(c in path for c in "\r\n\x00"):
+        return ""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = None
+    try:
+        fd = os.open(path, flags)
+        st = os.fstat(fd)
+        if (not stat.S_ISREG(st.st_mode) or st.st_uid != 0
+                or st.st_mode & 0o077 or st.st_size > max_bytes):
+            return ""
+        chunks = []
+        total = 0
+        while True:
+            chunk = os.read(fd, min(65536, max_bytes + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > max_bytes:
+                return ""
+        return b"".join(chunks).decode("utf-8", "ignore")
+    except Exception:
+        return ""
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except Exception:
+                pass
+
+
+def _gpu_cards_container_info():
+    """从 PA/MinerU root 0600 cards.json 读取 container -> {gpus, engines}。"""
+    out = {}
+    try:
+        pa_env = _gpu_clear_read_env_file(_GPU_CLEAR_PADDLE_ENV)
+    except Exception:
+        pa_env = {}
+    try:
+        mu_env = _gpu_clear_read_env_file(_GPU_CLEAR_MINERU_ENV)
+    except Exception:
+        mu_env = {}
+    pa_path = str((pa_env or {}).get("PADDLEOCR_CTRL_CARD_SPECS_FILE")
+                  or _GPU_PADDLE_CARDS_DEFAULT).strip()
+    mu_path = str((mu_env or {}).get("MINERU_CTRL_CARDS_FILE")
+                  or _GPU_MINERU_CARDS_DEFAULT).strip()
+    name_re = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+    added = 0
+
+    def _add(name, gpu, engine):
+        nonlocal added
+        if not isinstance(name, str) or not name_re.fullmatch(name):
+            return
+        if isinstance(gpu, bool) or not isinstance(gpu, int) or gpu < 0 or gpu > 63:
+            return
+        if added >= 256 and name not in out:
+            return
+        if name not in out:
+            added += 1
+            out[name] = {"gpus": set(), "engines": set()}
+        out[name]["gpus"].add(gpu)
+        out[name]["engines"].add(engine)
+
+    def _containers_list(raw):
+        if not isinstance(raw, list) or len(raw) > 64:
+            return []
+        return raw
+
+    for path, kind in ((pa_path, "paddle"), (mu_path, "mineru")):
+        text = _gpu_secure_read_json_text(path)
+        if not text:
+            continue
+        try:
+            data = json.loads(text)
+        except Exception:
+            continue
+        cards = data.get("cards") if isinstance(data, dict) else None
+        if isinstance(cards, dict):
+            items = list(cards.items())
+        elif isinstance(cards, list):
+            items = list(enumerate(cards))
+        else:
+            continue
+        if len(items) > 128:
+            continue
+        for _gkey, cfg in items:
+            if not isinstance(cfg, dict):
+                continue
+            raw_g = cfg.get("gpu", _gkey)
+            if isinstance(raw_g, bool):
+                continue
+            try:
+                g = int(raw_g)
+            except (TypeError, ValueError):
+                continue
+            if g < 0 or g > 63:
+                continue
+            if kind == "paddle":
+                for eng in ("vl", "v6"):
+                    em = cfg.get(eng)
+                    if not isinstance(em, dict):
+                        continue
+                    for name in _containers_list(em.get("containers")):
+                        _add(name, g, "paddle")
+            else:
+                name = cfg.get("container")
+                if isinstance(name, str):
+                    _add(name, g, "mineru")
+    return out
+
+
+def _gpu_cards_containers_map():
+    info = _gpu_cards_container_info()
+    return {name: set(v["gpus"]) for name, v in info.items()
+            if isinstance(v, dict) and len(v.get("engines") or ()) == 1}
+
+
+def _gpu_container_engine(name, info=None):
+    name = str(name or "").strip()
+    if not name:
+        return None
+    inf = info if isinstance(info, dict) else _gpu_cards_container_info()
+    ent = inf.get(name)
+    if isinstance(ent, dict):
+        engs = sorted(ent.get("engines") or ())
+        if len(engs) == 1:
+            return engs[0]
+        if len(engs) > 1:
+            return None
+    lname = name.lower()
+    if "mineru" in lname:
+        return "mineru"
+    if "paddle" in lname:
+        return "paddle"
+    return None
+
+
+def _gpu_uuid_index_map():
+    try:
+        rr = subprocess.run(
+            ["nvidia-smi", "--query-gpu=index,uuid",
+             "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=5)
+        if rr.returncode != 0:
+            return None
+        out = {}
+        for line in (rr.stdout or "").splitlines():
+            parts = [p.strip() for p in line.split(",")]
+            if len(parts) >= 2 and parts[0].isdigit() and parts[1]:
+                out[parts[1]] = int(parts[0])
+        return out or None
+    except Exception:
+        return None
+
+
+def _gpu_docker_inspect_gpus(name):
+    """docker inspect 绑定 GPU 编号集合；无法确定/共享返回 None。"""
+    ref = str(name or "").strip()
+    if not ref:
+        return None
+    bin_path = ("/usr/bin/docker" if os.path.exists("/usr/bin/docker")
+                else (shutil.which("docker") or "/usr/bin/docker"))
+    try:
+        rr = subprocess.run(
+            [bin_path, "inspect", "--format",
+             "{{json .HostConfig.DeviceRequests}}", "--", ref],
+            capture_output=True, text=True, timeout=5)
+    except Exception:
+        return None
+    if rr.returncode != 0:
+        return None
+    try:
+        reqs = json.loads((rr.stdout or "").strip() or "[]")
+    except Exception:
+        return None
+    if reqs is None:
+        return None
+    if not isinstance(reqs, list):
+        return None
+    gpus = set()
+    found_req = False
+    uuids = None
+    for req in reqs:
+        if not isinstance(req, dict):
+            return None
+        caps = req.get("Capabilities")
+        cap_gpu = False
+        if isinstance(caps, list):
+            for c in caps:
+                if isinstance(c, list) and any(
+                        isinstance(x, str) and x.lower() == "gpu" for x in c):
+                    cap_gpu = True
+        if not cap_gpu:
+            continue
+        found_req = True
+        driver = str(req.get("Driver") or "").strip().lower()
+        if driver and driver != "nvidia":
+            continue
+        count = req.get("Count")
+        if count not in (0, None):
+            # Count>0（all/数量）范围不确定：fail-closed，即使同时给了 DeviceIDs
+            return None
+        ids = req.get("DeviceIDs")
+        if not isinstance(ids, list) or not ids:
+            # 未指定具体 device（all）：范围不确定，fail-closed
+            return None
+        for item in ids:
+            txt = str(item).strip()
+            if not txt:
+                return None
+            if txt.isdigit():
+                gpus.add(int(txt))
+            else:
+                if uuids is None:
+                    uuids = _gpu_uuid_index_map()
+                if not uuids or txt not in uuids:
+                    return None
+                gpus.add(int(uuids[txt]))
+    if not found_req or not gpus:
+        return None
+    return gpus
+
+
+def _gpu_container_binding_ok(name, cid, target_gpus, mapping=None):
+    """容器级 fallback：确认容器只属于目标 GPU（cards 配置 + inspect + 全 GPU 进程）。"""
+    target = {int(g) for g in (target_gpus or [])
+              if not isinstance(g, bool) and int(g) >= 0}
+    name = str(name or "").strip()
+    cid = str(cid or "").strip()
+    if not name or not target:
+        return False
+    cfg = _gpu_cards_containers_map() if mapping is None else mapping
+    if not isinstance(cfg, dict):
+        return False
+    cg = cfg.get(name)
+    if not cg or not set(cg).issubset(target):
+        return False
+    inspect_gpus = _gpu_docker_inspect_gpus(name)
+    if not inspect_gpus or not set(inspect_gpus).issubset(target):
+        return False
+    apps = _gpu_compute_apps_with_mem()
+    if apps is None:
+        return False
+    try:
+        all_gpus = sorted({int(g) for _, g, _ in apps})
+    except Exception:
+        return False
+    outside = [g for g in all_gpus if g not in target]
+    if outside:
+        ext_out = _gpu_external_processes(outside)
+        if ext_out is None:
+            return False
+        for e in ext_out or []:
+            if not isinstance(e, dict):
+                return False
+            if str(e.get("container") or "") == name:
+                return False
+            if cid:
+                for k in ("container_id", "unresolved_container_id"):
+                    other = str(e.get(k) or "")
+                    if (other and len(other) >= 12 and len(cid) >= 12
+                            and (other.startswith(cid[:12])
+                                 or cid.startswith(other[:12]))):
+                        return False
+    return True
+
+
+def _gpu_http_get_json(url, headers, timeout):
+    """本机回环 GET JSON（同样校验对端 UID/root、禁代理/3xx）；返回 (ok, {status, body})。"""
+    try:
+        u = urlsplit(url)
+        port = u.port
+        host = (u.hostname or "").lower()
+        if (u.scheme != "http" or host not in ("127.0.0.1", "::1")
+                or not port or u.username or u.password or u.query
+                or u.fragment or not u.path.startswith("/")):
+            return (False, {"error": "bad_loopback_url"})
+        netloc = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+        if u.netloc.lower() != netloc:
+            return (False, {"error": "bad_loopback_url"})
+        clean_headers = {}
+        for k, v in (headers or {}).items():
+            ks, vs = str(k), str(v)
+            if not ks or any(c in ks + vs for c in "\r\n\x00"):
+                return (False, {"error": "bad_header"})
+            clean_headers[ks] = vs
+        wait = max(1.0, float(timeout))
+        sock = socket.create_connection((host, int(port)), timeout=wait)
+        try:
+            trusted = _gpu_peer_uid_root_ok(sock, int(port))
+            if trusted is not True:
+                return (False, {"error": (
+                    "untrusted_peer" if trusted is False
+                    else "peer_verify_unavailable")})
+            hdr = [f"GET {u.path} HTTP/1.1", f"Host: {netloc}",
+                   "Accept: application/json", "Connection: close"]
+            for k, v in clean_headers.items():
+                hdr.append(f"{k}: {v}")
+            sock.sendall(("\r\n".join(hdr) + "\r\n\r\n").encode())
+            resp = http.client.HTTPResponse(sock, method="GET")
+            resp.begin()
+            status = int(resp.status)
+            raw = resp.read(65536)
+            try:
+                body = json.loads(raw.decode("utf-8", "ignore") or "{}")
+            except Exception:
+                body = {"raw": raw[:120].decode("utf-8", "ignore")}
+            return (status == 200, {"status": status, "body": body})
+        finally:
+            try:
+                sock.close()
+            except Exception:
+                pass
+    except Exception as e:
+        return (False, {"error": str(e)[:160]})
+
+
+def _gpu_strict_zero(v):
+    return isinstance(v, int) and not isinstance(v, bool) and v == 0
+
+
+def _gpu_paddle_health_idle(body):
+    if not isinstance(body, dict):
+        return False
+    # 生产 PA 0.4.1 controller /health 严格必需 schema；缺字段/类型错误 fail-closed
+    if body.get("state") != "idle":
+        return False
+    if body.get("startup_pending") is not False:
+        return False
+    if body.get("lease_held") is not False:
+        return False
+    for k in ("serving", "waiting", "ensure_waiters", "pending_ensure",
+              "adopting_inflight", "proxy_active", "active_jobs",
+              "queue_depth"):
+        if k in body and not _gpu_strict_zero(body.get(k)):
+            return False
+    if "engines_state" in body and body.get("engines_state") not in (
+            "known", "idle"):
+        return False
+    for k in ("pending_placements", "active_rids"):
+        if k in body and body.get(k) not in (None, [], ()):
+            return False
+    if "load_task" in body and body.get("load_task") not in (None, False):
+        return False
+    eng = body.get("engines")
+    if not isinstance(eng, dict) or not eng:
+        return False
+    for e in eng.values():
+        if not isinstance(e, dict):
+            return False
+        for k in ("inflight", "waiters"):
+            if k not in e or not _gpu_strict_zero(e.get(k)):
+                return False
+        if "ensure_waiters" in e and not _gpu_strict_zero(e.get("ensure_waiters")):
+            return False
+        if e.get("state") not in ("idle", "stopped", "unloaded"):
+            return False
+    inf = body.get("inflight")
+    if not isinstance(inf, dict) or "total" not in inf:
+        return False
+    if not _gpu_strict_zero(inf.get("total")):
+        return False
+    for k in ("vl", "v6"):
+        if k in inf and not _gpu_strict_zero(inf.get(k)):
+            return False
+    return True
+
+
+def _gpu_mineru_health_idle(body, target):
+    if not isinstance(body, dict):
+        return False
+    # 严格 schema：必需字段必须存在且严格为 0/False；缺失/畸形 fail-closed
+    for k in ("serving", "waiting", "inflight_total", "active_requests",
+              "waiting_requests"):
+        if k not in body or not _gpu_strict_zero(body.get(k)):
+            return False
+    cards = body.get("cards")
+    if not isinstance(cards, list) or not cards:
+        return False
+    by_gpu = {}
+    for c in cards:
+        if not isinstance(c, dict):
+            return False
+        g = c.get("gpu")
+        if isinstance(g, bool) or not isinstance(g, int) or g < 0 or g in by_gpu:
+            return False
+        by_gpu[g] = c
+    for g in target:
+        c = by_gpu.get(int(g))
+        if not isinstance(c, dict):
+            return False
+        for k in ("active", "active_tasks", "running_tasks", "queued_tasks",
+                  "inflight", "placement_refs", "read_refs"):
+            if k not in c or not _gpu_strict_zero(c.get(k)):
+                return False
+        for k in ("tasks", "refs", "pending_tasks", "waiting", "queued"):
+            if k in c and not _gpu_strict_zero(c.get(k)):
+                return False
+        if c.get("lease") is not False:
+            return False
+        if str(c.get("model_state") or "") not in ("idle", "loaded_hot"):
+            return False
+    return True
+
+
+def _gpu_external_engine_idle(engine, target, timeout_cap=None):
+    """fallback 前只读确认目标卡无 active/busy；无法确认返回 False（fail-closed）。"""
+    try:
+        wait = 5.0 if timeout_cap is None else max(1.0, min(5.0, float(timeout_cap)))
+    except (TypeError, ValueError):
+        wait = 5.0
+    target = [int(g) for g in (target or [])]
+    if engine == "paddle":
+        env = _gpu_clear_read_env_file(_GPU_CLEAR_PADDLE_ENV)
+        listen = str(env.get("PADDLEOCR_CTRL_CONTROL_LISTEN")
+                     or "127.0.0.1:7870").strip()
+        hp = _gpu_parse_loopback_listen(listen)
+        if hp is None:
+            return False
+        host, port = hp
+        base = (f"[{host}]:{port}" if ":" in host else f"{host}:{port}")
+        ok, res = _gpu_http_get_json(f"http://{base}/health", {}, wait)
+        if not ok or not isinstance(res, dict) or res.get("status") != 200:
+            return False
+        return _gpu_paddle_health_idle(res.get("body"))
+    if engine == "mineru":
+        env = _gpu_clear_read_env_file(_GPU_CLEAR_MINERU_ENV)
+        token = str(env.get("MINERU_CTRL_TOKEN") or "").strip()
+        if not token:
+            return False
+        try:
+            port = int(env.get("MINERU_CTRL_LISTEN_PORT") or 5555)
+        except (TypeError, ValueError):
+            return False
+        if not (0 < port < 65536):
+            return False
+        ok, res = _gpu_http_get_json(
+            f"http://127.0.0.1:{port}/control/health",
+            {"X-Control-Token": token}, wait)
+        if not ok or not isinstance(res, dict) or res.get("status") != 200:
+            return False
+        return _gpu_mineru_health_idle(res.get("body"), target)
+    return False
+
+
+def _gpu_scoped_gpus_valid(raw, target):
+    if not isinstance(raw, list) or not raw:
+        return False
+    target_list = sorted({int(x) for x in (target or [])})
+    out = []
+    for g in raw:
+        if isinstance(g, bool) or not isinstance(g, int) or g < 0:
+            return False
+        out.append(g)
+    return out == target_list
+
+
+def _gpu_paddle_scoped_ok(ok, res, target):
+    if not ok or not isinstance(res, dict):
+        return False
+    if res.get("status") != 200:
+        return False
+    body = res.get("body")
+    if not isinstance(body, dict):
+        return False
+    if body.get("scoped") is not True or body.get("status") != "completed":
+        return False
+    return _gpu_scoped_gpus_valid(body.get("gpus"), target)
+
+
+def _gpu_mineru_scoped_ok(ok, res, target):
+    if not ok or not isinstance(res, dict):
+        return False
+    if res.get("status") != 200:
+        return False
+    body = res.get("body")
+    if not isinstance(body, dict):
+        return False
+    if body.get("error") or body.get("code"):
+        return False
+    if body.get("scoped") is True:
+        if "ok" in body and body.get("ok") is not True:
+            return False
+        if "status" in body and body.get("status") != "completed":
+            return False
+        return _gpu_scoped_gpus_valid(body.get("gpus"), target)
+    if body.get("ok") is not True:
+        return False
+    cards = body.get("cards")
+    if not isinstance(cards, list) or not cards:
+        return False
+    gpus = []
+    for c in cards:
+        if not isinstance(c, dict) or c.get("ok") is not True:
+            return False
+        g = c.get("gpu")
+        if isinstance(g, bool) or not isinstance(g, int) or g < 0 or g in gpus:
+            return False
+        gpus.append(g)
+    return sorted(gpus) == sorted(int(x) for x in target)
+
+
+def _gpu_ext_resp_classify(ok, res):
+    """归一化外部控制器 HTTP 响应分类：unsupported/busy/failed/ok。"""
+    if not isinstance(res, dict):
+        return "failed"
+    status = res.get("status")
+    body = res.get("body") if isinstance(res.get("body"), dict) else {}
+    err = str(body.get("error") or res.get("error") or "")
+    if status is None:
+        # 网络/传输/解析异常：无法确认控制器状态，fail-closed，禁止容器 fallback
+        if err in ("busy", "release_conflict"):
+            return "busy"
+        return "failed"
+    try:
+        st = int(status)
+    except (TypeError, ValueError):
+        return "failed"
+    if st == 409:
+        return "busy"
+    if st == 404:
+        return "unsupported"
+    code_l = str(body.get("code") or "").lower()
+    err_l = err.lower()
+    if st == 503 and err_l == "unsupported_operation":
+        return "unsupported"
+    if st == 200:
+        if "body" in res and not isinstance(res.get("body"), dict):
+            return "failed"
+        if "ok" in body and not isinstance(body.get("ok"), bool):
+            return "failed"
+        bstatus = str(body.get("status") or "").lower()
+        if (err_l in ("busy", "release_conflict")
+                or code_l in ("active", "release_in_progress", "busy")
+                or bstatus in ("busy", "conflict")):
+            return "busy"
+        if (err_l in ("release_failed", "cleanup_failed", "bad_request",
+                      "invalid_gpus", "unknown_gpu")
+                or code_l in ("release_failed", "cleanup_failed")
+                or bstatus in ("failed", "error")):
+            return "failed"
+        if err_l == "unsupported_operation":
+            return "unsupported"
+        if body.get("ok") is False:
+            return "failed"
+        if err_l:
+            return "failed"
+        return "ok"
+    # 400/202/3xx/204/500/其它 503/未知状态：一律 fail-closed
+    return "failed"
+
+
 def _gpu_try_unload_external(external, actions, target_gpus=None,
                              timeout_cap=None):
-    """尝试调用外部 OCR/PA 控制器已有 unload/release 接口（不修改外部程序）。"""
+    """调用外部 OCR/PA 控制器 scoped unload/release（Aster 只做协议适配）。
+
+    返回 outcomes: {"paddle": state, "mineru": state}
+    state ∈ none / scoped_ok / busy / failed / unsupported。
+    - scoped_ok: 控制器确认目标 GPU 已完成清理（Aster 仍需复核目标 GPU 残留）；
+    - busy / failed: 禁止容器 stop/kill fallback，调用方 fail-closed 503；
+    - unsupported: 旧控制器/无 scoped 响应，允许按目标容器绑定安全 fallback。
+    """
+    outcomes = {"paddle": "none", "mineru": "none"}
+    card_info = _gpu_cards_container_info()
+    engines = set()
+    for e in external:
+        emp = _gpu_container_engine(e.get("container"), card_info)
+        if emp:
+            engines.add(emp)
     names = {str(e.get("container") or "").lower() for e in external}
+    target = sorted({int(g) for g in (target_gpus or [])
+                     if not isinstance(g, bool) and int(g) >= 0})
 
     def _http_timeout(default):
         try:
@@ -35346,68 +35922,51 @@ def _gpu_try_unload_external(external, actions, target_gpus=None,
         except (TypeError, ValueError):
             return default
 
-    if any("mineru" in n for n in names):
-        other_active = False
-        if target_gpus is not None:
-            try:
-                tset = {int(g) for g in target_gpus}
-                apps = _gpu_compute_apps_with_mem()
-                if apps is None:
-                    other_active = True
-                else:
-                    all_gpus = sorted({int(g) for _, g, _ in apps})
-                    outside = [g for g in all_gpus if g not in tset]
-                    if outside:
-                        ext_out = _gpu_external_processes(outside)
-                        if ext_out is None:
-                            other_active = True
-                        else:
-                            other_active = any(
-                                "mineru" in str(e.get("container") or "").lower()
-                                for e in ext_out)
-            except Exception:
-                other_active = True
+    if "mineru" in engines or any("mineru" in n for n in names):
         env = _gpu_clear_read_env_file(_GPU_CLEAR_MINERU_ENV)
         token = str(env.get("MINERU_CTRL_TOKEN") or "").strip()
         try:
             port = int(env.get("MINERU_CTRL_LISTEN_PORT") or 5555)
         except (TypeError, ValueError):
             port = 5555
-        if other_active:
-            # MinerU multicard /control/unload 会卸载所有卡；目标卡外仍有
-            # MinerU 占用时跳过全局 unload，直接按目标容器 stop/kill。
-            actions.append("mineru_unload=skip:other_gpu_active")
+        if not target:
+            outcomes["mineru"] = "failed"
+            actions.append("mineru_unload=fail:no_target")
         elif not token:
-            actions.append("mineru_unload_no_token")
+            outcomes["mineru"] = "failed"
+            actions.append("mineru_unload=fail:no_token")
         elif not (0 < port < 65536):
-            actions.append("mineru_unload=bad_port")
+            outcomes["mineru"] = "failed"
+            actions.append("mineru_unload=fail:bad_port")
         else:
             ok, res = _gpu_http_json(
-                f"http://127.0.0.1:{port}/control/unload", {},
-                {"X-Control-Token": token}, timeout=_http_timeout(15))
-            actions.append(f"mineru_unload={'ok' if ok else 'fail'}"
-                           f":{res.get('status') or res.get('error')}")
-    if any("paddle" in n for n in names):
-        paddle_other = False
-        if target_gpus is not None:
-            try:
-                tset = {int(g) for g in target_gpus}
-                apps = _gpu_compute_apps_with_mem()
-                if apps is None:
-                    paddle_other = True
+                f"http://127.0.0.1:{port}/control/unload",
+                {"gpus": target},
+                {"X-Control-Token": token}, timeout=_http_timeout(20))
+            cls = _gpu_ext_resp_classify(ok, res)
+            if cls == "ok":
+                if _gpu_mineru_scoped_ok(ok, res, target):
+                    outcomes["mineru"] = "scoped_ok"
+                    actions.append("mineru_unload=ok:scoped")
                 else:
-                    all_gpus = sorted({int(g) for _, g, _ in apps})
-                    outside = [g for g in all_gpus if g not in tset]
-                    if outside:
-                        ext_out = _gpu_external_processes(outside)
-                        if ext_out is None:
-                            paddle_other = True
-                        else:
-                            paddle_other = any(
-                                "paddle" in str(e.get("container") or "").lower()
-                                for e in ext_out)
-            except Exception:
-                paddle_other = True
+                    body = res.get("body") if isinstance(res, dict) else None
+                    if isinstance(body, dict) and body.get("scoped") is True:
+                        outcomes["mineru"] = "failed"
+                        actions.append("mineru_unload=fail:scoped_mismatch")
+                    else:
+                        outcomes["mineru"] = "unsupported"
+                        actions.append("mineru_unload=unsupported:no_scoped")
+            elif cls == "busy":
+                outcomes["mineru"] = "busy"
+                actions.append("mineru_unload=busy")
+            elif cls == "failed":
+                outcomes["mineru"] = "failed"
+                actions.append("mineru_unload=fail")
+            else:
+                outcomes["mineru"] = "unsupported"
+                actions.append(f"mineru_unload=unsupported:"
+                               f"{(res or {}).get('status') if isinstance(res, dict) else '?'}")
+    if "paddle" in engines or any("paddle" in n for n in names):
         env = _gpu_clear_read_env_file(_GPU_CLEAR_PADDLE_ENV)
         listen = str(env.get("PADDLEOCR_CTRL_CONTROL_LISTEN")
                      or "127.0.0.1:7870").strip()
@@ -35415,20 +35974,51 @@ def _gpu_try_unload_external(external, actions, target_gpus=None,
                          or "/etc/paddleocr/controller.token").strip()
         hp = _gpu_parse_loopback_listen(listen)
         token = _gpu_secure_read_text(token_file).strip()
-        if paddle_other:
-            actions.append("paddle_release=skip:other_gpu_active")
+        if not target:
+            outcomes["paddle"] = "failed"
+            actions.append("paddle_release=fail:no_target")
         elif hp is None:
-            actions.append("paddle_unload=bad_listen")
+            outcomes["paddle"] = "failed"
+            actions.append("paddle_unload=fail:bad_listen")
         elif not token:
-            actions.append("paddle_unload_no_token")
+            outcomes["paddle"] = "failed"
+            actions.append("paddle_unload=fail:no_token")
         else:
             host, port = hp
             base = (f"[{host}]:{port}" if ":" in host else f"{host}:{port}")
             ok, res = _gpu_http_json(
-                f"http://{base}/release", {"force": False},
-                {"X-Controller-Token": token}, timeout=_http_timeout(12))
-            actions.append(f"paddle_release={'ok' if ok else 'fail'}"
-                           f":{res.get('status') or res.get('error')}")
+                f"http://{base}/release",
+                {"force": False, "gpus": target},
+                {"X-Controller-Token": token}, timeout=_http_timeout(30))
+            cls = _gpu_ext_resp_classify(ok, res)
+            if cls == "ok":
+                if _gpu_paddle_scoped_ok(ok, res, target):
+                    outcomes["paddle"] = "scoped_ok"
+                    actions.append("paddle_release=ok:scoped")
+                else:
+                    body = res.get("body") if isinstance(res, dict) else None
+                    if isinstance(body, dict) and body.get("scoped") is True:
+                        outcomes["paddle"] = "failed"
+                        actions.append("paddle_release=fail:scoped_mismatch")
+                    else:
+                        outcomes["paddle"] = "unsupported"
+                        actions.append("paddle_release=unsupported:no_scoped")
+            elif cls == "busy":
+                outcomes["paddle"] = "busy"
+                body = res.get("body") if isinstance(res, dict) else None
+                reason = ""
+                if isinstance(body, dict):
+                    reason = str(body.get("code") or body.get("error") or "")
+                actions.append(f"paddle_release=busy:{reason[:32]}")
+            elif cls == "failed":
+                outcomes["paddle"] = "failed"
+                status = res.get("status") if isinstance(res, dict) else None
+                actions.append(f"paddle_release=fail:{status}")
+            else:
+                outcomes["paddle"] = "unsupported"
+                status = res.get("status") if isinstance(res, dict) else None
+                actions.append(f"paddle_release=unsupported:{status}")
+    return outcomes
 
 
 def _gpu_wait_external_clear(gpus, timeout_s, empty_required=False,
@@ -35451,7 +36041,7 @@ def _gpu_wait_external_clear(gpus, timeout_s, empty_required=False,
 
 def _gpu_clear_unleased_external(gpus, unload_wait_s=10.0,
                                  stop_wait_s=15.0, kill_wait_s=6.0,
-                                 total_budget_s=30.0):
+                                 total_budget_s=60.0):
     """目标 GPU 租给其它域前清理未租约外部进程：unload → stop → kill。
 
     返回 {"ok": True, "actions": [...], "skipped": ...}；无法确认清理时返回
@@ -35474,14 +36064,19 @@ def _gpu_clear_unleased_external(gpus, unload_wait_s=10.0,
     logger.info("GPU 清理(%s): 发现未租约外部进程 %s", target,
                 [(e.get("pid"), e.get("container") or "-", e.get("mem_mb"))
                  for e in ext])
-    _gpu_try_unload_external(
+    outcomes = _gpu_try_unload_external(
         ext, actions, target_gpus=target,
         timeout_cap=max(1.0, deadline - time.time()))
-    if any("skip:other_gpu_active" in str(a) for a in actions):
-        logger.warning("GPU 清理(%s): 外部引擎在其它 GPU 活跃，禁止跨卡停容器 actions=%s",
+    if outcomes.get("paddle") == "busy" or outcomes.get("mineru") == "busy":
+        logger.warning("GPU 清理(%s): 外部控制器忙（active/在途），fail-closed actions=%s",
                        target, actions)
         return {"ok": False, "actions": actions,
-                "detail": "外部引擎在其它 GPU 活跃，禁止跨卡停容器"}
+                "detail": "外部控制器忙（active/在途），禁止清理"}
+    if outcomes.get("paddle") == "failed" or outcomes.get("mineru") == "failed":
+        logger.warning("GPU 清理(%s): 外部控制器清理失败，fail-closed actions=%s",
+                       target, actions)
+        return {"ok": False, "actions": actions,
+                "detail": "外部控制器清理失败"}
     ext = _gpu_wait_external_clear(
         target, min(float(unload_wait_s), max(0.0, deadline - time.time())),
         deadline=deadline)
@@ -35492,17 +36087,51 @@ def _gpu_clear_unleased_external(gpus, unload_wait_s=10.0,
     if ext is None:
         actions.append("probe_unavailable_after_unload")
 
+    # scoped 控制器声明已完成但目标仍有本引擎残留：fail-closed，不再 stop/kill
+    card_info = _gpu_cards_container_info()
+    for e in ext or []:
+        cname = str(e.get("container") or "")
+        eng = _gpu_container_engine(cname, card_info)
+        if eng and outcomes.get(eng) == "scoped_ok":
+            logger.warning("GPU 清理(%s): %s scoped 清理后仍有残留 actions=%s",
+                           target, eng, actions)
+            return {"ok": False, "actions": actions,
+                    "detail": f"{eng} scoped 清理后目标 GPU 仍有残留"}
+
     # stop：外部容器 docker stop；非容器外部进程 SIGTERM
     if time.time() >= deadline:
         return {"ok": False, "actions": actions, "detail": "GPU 清理超时"}
     containers = {}
+    fallback_engines = set()
     for e in ext or []:
         if e.get("unknown"):
             continue
         name = str(e.get("container") or "")
         cid = str(e.get("container_id") or "")
         if name or cid:
-            containers[name or cid] = name or cid
+            ref = name or cid
+            eng = _gpu_container_engine(name, card_info)
+            if eng:
+                fallback_engines.add(eng)
+            if not _gpu_container_binding_ok(name, cid, target):
+                actions.append(f"stop_container:{ref}=skip_unsafe_binding")
+                logger.warning(
+                    "GPU 清理(%s): 容器 %s 绑定无法确认/跨卡共享，拒绝停止",
+                    target, ref)
+                return {"ok": False, "actions": actions,
+                        "detail": "外部容器绑定无法确认或跨卡共享，禁止停止"}
+            containers[ref] = ref
+    for eng in sorted(fallback_engines):
+        if outcomes.get(eng) in ("busy", "failed", "scoped_ok"):
+            continue
+        if not _gpu_external_engine_idle(eng, target,
+                                         deadline - time.time()):
+            actions.append(f"fallback_blocked:{eng}=not_idle_or_unverified")
+            logger.warning(
+                "GPU 清理(%s): %s 目标卡非空闲或无法确认，禁止容器 fallback",
+                target, eng)
+            return {"ok": False, "actions": actions,
+                    "detail": "目标卡存在活跃任务或无法确认空闲，禁止容器 fallback"}
     if containers:
         bin_path = ("/usr/bin/docker" if os.path.exists("/usr/bin/docker")
                     else (shutil.which("docker") or "/usr/bin/docker"))
@@ -35547,13 +36176,34 @@ def _gpu_clear_unleased_external(gpus, unload_wait_s=10.0,
     if time.time() >= deadline:
         return {"ok": False, "actions": actions, "detail": "GPU 清理超时"}
     containers2 = {}
+    kill_engines = set()
+    card_info2 = _gpu_cards_container_info()
     for e in ext or []:
         if e.get("unknown"):
             continue
         name = str(e.get("container") or "")
         cid = str(e.get("container_id") or "")
         if name or cid:
-            containers2[name or cid] = name or cid
+            ref = name or cid
+            eng = _gpu_container_engine(name, card_info2)
+            if eng:
+                kill_engines.add(eng)
+            if not _gpu_container_binding_ok(name, cid, target):
+                actions.append(f"kill_container:{ref}=skip_unsafe_binding")
+                logger.warning(
+                    "GPU 清理(%s): 容器 %s 绑定无法确认/跨卡共享，拒绝 kill",
+                    target, ref)
+                return {"ok": False, "actions": actions,
+                        "detail": "外部容器绑定无法确认或跨卡共享，禁止停止"}
+            containers2[ref] = ref
+    for eng in sorted(kill_engines):
+        if outcomes.get(eng) in ("busy", "failed", "scoped_ok"):
+            continue
+        if not _gpu_external_engine_idle(eng, target,
+                                         deadline - time.time()):
+            actions.append(f"fallback_blocked:{eng}=not_idle_or_unverified")
+            return {"ok": False, "actions": actions,
+                    "detail": "目标卡存在活跃任务或无法确认空闲，禁止容器 fallback"}
     if containers2:
         bin_path = ("/usr/bin/docker" if os.path.exists("/usr/bin/docker")
                     else (shutil.which("docker") or "/usr/bin/docker"))
