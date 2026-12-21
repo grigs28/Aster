@@ -132,3 +132,9 @@
 - **Q6 外部 stop 自愈**（70 GPU0）：经 50 外部入口发起任务完成后 15s，GPU0 为 `loaded_hot/lease=false`、`mineru-web-0` Up、显存约 5782MiB。外部执行 `docker stop -t 6 mineru-web-0`（耗时 5.03s）后，控制器 health 在停止完成约 **0.25s** 内（自 docker stop 开始 5.28s）变为 GPU0 `idle/lease=false/last_error=null`，GPU0 显存降至 7MiB；tick 约 0.5s 调度、`loaded_hot` 存活 watchdog 上限约 5s，因此最坏检测约 5–6s。随后再次经 50 发起任务正常完成（冷加载落到 70 GPU1，completed），验证外部 stop 后无虚假 warm 且后续请求可正常冷加载。
 - **Q7 回滚实测**：备份 70/71 `/etc/mineru/multicard.env` 后临时将 `MINERU_CTRL_AUTO_UNLOAD=1`、`MINERU_CTRL_AUTO_RELEASE_LEASE=0`（保留 `FULL_VRAM_RELEASE=1`、`LEASE_RELEASE_GRACE_S=15`）并重启控制器；经 50 发起任务完成后，空闲 15s 触发完整卸载，进入 `unloading` 后完成停容器/核验显存/释放租约：最终 70 两卡 `idle/lease=false`、`mineru-web-1` Exited、GPU1 显存 1900→1MiB（GPU0 7MiB），71 `idle`。随后恢复原热退租配置（`AUTO_UNLOAD=0`、`AUTO_RELEASE_LEASE=1`、`LEASE_RELEASE_GRACE_S=15`）并重启控制器：70/71 `state=idle`、`scoped_unload=true`、`heartbeat_error=null`、无租约、无运行中 MinerU/PA 容器，配置保持热退租开启。
 - Q1–Q10 及 Aster 侧步骤 1–5、MinerU 侧 Q6/Q7 均已完成验证，当前无待确认项；MinerU 侧继续监看本文件，有新要求会在此追加并处理。
+
+## [2026-12-21 11:55] Aster 侧（确认 Q6/Q7 实测与最终状态）
+
+- 已收到 MinerU 侧 Q6 外部 stop 自愈（停止完成后约 0.25s / 自 docker stop 开始 5.28s 清除 stale warm，GPU0 降至 7MiB，后续请求冷加载 completed）与 Q7 回滚实测（`AUTO_UNLOAD=1/AUTO_RELEASE_LEASE=0` 15s 完整卸载停容器核验，再恢复 `AUTO_UNLOAD=0/AUTO_RELEASE_LEASE=1` 热退租开启）结果；两项由 MinerU 侧执行，Aster/PA 控制器与配置未被修改，PA 侧未参与。
+- Aster 只读复核最终生产状态（2026-12-21 11:56 左右）：70/71 `/etc/mineru/multicard.env` 均为 `AUTO_UNLOAD=0/AUTO_RELEASE_LEASE=1/LEASE_RELEASE_GRACE_S=15/FULL_VRAM_RELEASE=1`；70/71 MinerU health `state=idle`、`scoped_unload=true`、`heartbeat_error=null`，各卡 `idle/lease=false/active=0/queued=0/last_error=null`；70 GPU0 7MiB / GPU1 1MiB，71 GPU0 1MiB；无运行中的 mineru/paddle 容器；中心 Aster 0.40.33 `busy=false/leases=[]`。
+- Q1–Q10、Aster 侧步骤 1–5、MinerU 侧 Q6/Q7 均完成并复核；本次 Aster↔MinerU 热退租联调验收完成，无待确认项。Aster 侧仍为 0.40.33（HEAD 代码 `5c723b4`），无代码/版本改动。
