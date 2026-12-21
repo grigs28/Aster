@@ -396,6 +396,8 @@ def test_paddle_scoped_release_gpus_only_clears_target(monkeypatch):
                         lambda path: {"PADDLEOCR_CTRL_CONTROL_LISTEN": "127.0.0.1:7870",
                                       "PADDLEOCR_CTRL_CONTROLLER_TOKEN_FILE": "/tmp/pa.token"})
     monkeypatch.setattr(imagehub, "_gpu_secure_read_text", lambda path: "tok")
+    monkeypatch.setattr(imagehub, "_gpu_external_scoped_capable",
+                        lambda *a, **k: True)
     monkeypatch.setattr(imagehub, "_gpu_http_json", http)
     monkeypatch.setattr(imagehub.subprocess, "run",
                         lambda *a, **k: (_ for _ in ()).throw(
@@ -784,8 +786,15 @@ def test_paddle_health_idle_real_fixture_and_busy_fields():
 
 def test_mineru_health_idle_real_fixture_and_missing_fields():
     assert imagehub._gpu_mineru_health_idle(_mineru_health_fixture(), [0]) is True
+    # 其它 GPU 活跃时全局计数可非 0；目标卡空闲仍允许目标容器 fallback
     assert imagehub._gpu_mineru_health_idle(
-        _mineru_health_fixture(waiting=1), [0]) is False
+        _mineru_health_fixture(waiting=1), [0]) is True
+    # 但全局必需字段缺失/非法仍 fail-closed
+    d_missing = _mineru_health_fixture()
+    del d_missing["serving"]
+    assert imagehub._gpu_mineru_health_idle(d_missing, [0]) is False
+    assert imagehub._gpu_mineru_health_idle(
+        _mineru_health_fixture(serving="0"), [0]) is False
     d = _mineru_health_fixture()
     d["cards"][0]["tasks"] = 1
     assert imagehub._gpu_mineru_health_idle(d, [0]) is False
@@ -848,6 +857,8 @@ def test_custom_container_name_from_cards_calls_scoped_controller(monkeypatch):
                       "PADDLEOCR_CTRL_CONTROLLER_TOKEN_FILE": "/tmp/tok"})
     monkeypatch.setattr(imagehub, "_gpu_secure_read_text",
                         lambda path: "tok")
+    monkeypatch.setattr(imagehub, "_gpu_engine_on_other_gpus",
+                        lambda *a, **k: False)
     monkeypatch.setattr(
         imagehub, "_gpu_http_json",
         lambda url, payload, headers, timeout: (
@@ -893,3 +904,102 @@ def test_response_classify_200_nonbool_ok_and_failed_status():
         True, {"status": 200, "body": {"status": "failed"}}) == "failed"
     assert imagehub._gpu_ext_resp_classify(
         True, {"status": 200, "body": "raw"}) == "failed"
+
+
+def test_scoped_preflight_skips_when_other_gpu_and_unconfirmed(monkeypatch):
+    # PA：另一 GPU 有 PA 容器且能力未确认 -> 不调用 /release，走目标容器安全 fallback
+    state = {"stopped": False}
+
+    def apps():
+        if state["stopped"]:
+            return [(101, 1, 7000)]
+        return [(100, 0, 7000), (101, 1, 7000)]
+
+    calls = []
+    _pa_setup(
+        monkeypatch, apps_fn=apps,
+        http_fn=lambda *a, **k: calls.append(1) or (True, {
+            "status": 200, "body": {"status": "completed",
+                                    "scoped": True, "gpus": [0]}}),
+    )
+    monkeypatch.setattr(imagehub, "_gpu_engine_on_other_gpus",
+                        lambda *a, **k: True)
+    monkeypatch.setattr(imagehub, "_gpu_external_scoped_capable",
+                        lambda *a, **k: False)
+    monkeypatch.setattr(imagehub, "_gpu_container_binding_ok",
+                        lambda *a, **k: True)
+    monkeypatch.setattr(imagehub, "_gpu_external_engine_idle",
+                        lambda *a, **k: True)
+
+    def fake_run(cmd, **kw):
+        if "stop" in cmd:
+            state["stopped"] = True
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+    monkeypatch.setattr(imagehub.subprocess, "run", fake_run)
+    res = imagehub._gpu_clear_unleased_external(
+        [0], unload_wait_s=0, stop_wait_s=0, kill_wait_s=0)
+    assert res["ok"] is True and res["stage"] == "stop"
+    assert calls == []
+    assert any("skip:scoped_unconfirmed_other_gpu" in a for a in res["actions"])
+
+
+def test_scoped_preflight_mineru_skips_without_capability(monkeypatch):
+    ran = []
+    monkeypatch.setattr(
+        imagehub, "_gpu_cards_container_info",
+        lambda: {"mineru-web-0": {"gpus": {0}, "engines": {"mineru"}}})
+    monkeypatch.setattr(imagehub, "_gpu_compute_apps_with_mem",
+                        lambda: [(100, 0, 7000), (101, 1, 7000)])
+    monkeypatch.setattr(imagehub, "_proc_docker_container_id",
+                        lambda pid: "cid-m0" if pid == 100 else "cid-m1")
+    monkeypatch.setattr(imagehub, "_docker_running_containers",
+                        lambda: {"cid-m0": "mineru-web-0",
+                                 "cid-m1": "mineru-web-1"})
+    monkeypatch.setattr(imagehub, "_proc_is_kernel_or_zombie",
+                        lambda pid: False)
+    monkeypatch.setattr(
+        imagehub, "_gpu_clear_read_env_file",
+        lambda path: {"MINERU_CTRL_TOKEN": "tok",
+                      "MINERU_CTRL_LISTEN_PORT": "5555"})
+    monkeypatch.setattr(
+        imagehub, "_gpu_http_json",
+        lambda *a, **k: (_ for _ in ()).throw(
+            AssertionError("能力未确认且有其它 GPU 同引擎，不得调用可能全局的 unload")))
+    monkeypatch.setattr(imagehub, "_gpu_container_binding_ok",
+                        lambda *a, **k: True)
+    monkeypatch.setattr(imagehub, "_gpu_external_engine_idle",
+                        lambda *a, **k: True)
+    ext = [{"pid": 100, "gpu": 0, "mem_mb": 7000,
+            "container": "mineru-web-0", "container_id": "cid-m0",
+            "unknown": False}]
+    actions = []
+    outcomes = imagehub._gpu_try_unload_external(
+        ext, actions, target_gpus=[0])
+    assert outcomes["mineru"] == "unsupported"
+    assert any("skip:scoped_unconfirmed_other_gpu" in a for a in actions)
+
+
+def test_scoped_capability_health_parsing(monkeypatch):
+    class _Res:
+        def __init__(self, body):
+            self.body = body
+    monkeypatch.setattr(
+        imagehub, "_gpu_clear_read_env_file",
+        lambda path: {"PADDLEOCR_CTRL_CONTROL_LISTEN": "127.0.0.1:7870",
+                      "PADDLEOCR_CTRL_CONTROLLER_TOKEN_FILE": "/tmp/tok",
+                      "MINERU_CTRL_TOKEN": "tok",
+                      "MINERU_CTRL_LISTEN_PORT": "5555"})
+    monkeypatch.setattr(imagehub, "_gpu_secure_read_text", lambda p: "tok")
+    bodies = {"pa": {"version": "0.4.1"}, "mu": {"version": "0.1.0"}}
+    monkeypatch.setattr(
+        imagehub, "_gpu_http_get_json",
+        lambda url, headers, timeout: (
+            True, {"status": 200, "body": (bodies["pa"] if "7870" in url else bodies["mu"])}))
+    assert imagehub._gpu_external_scoped_capable("paddle") is False
+    assert imagehub._gpu_external_scoped_capable("mineru") is False
+    bodies["pa"] = {"version": "0.4.2"}
+    assert imagehub._gpu_external_scoped_capable("paddle") is True
+    bodies["pa"] = {"version": "0.4.1", "release_scoped": True}
+    assert imagehub._gpu_external_scoped_capable("paddle") is True
+    bodies["mu"] = {"version": "0.1.0", "scoped_unload": True}
+    assert imagehub._gpu_external_scoped_capable("mineru") is True

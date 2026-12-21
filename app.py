@@ -81,7 +81,7 @@ except ImportError:
     # 中心 50 不部署节点 TTS 包；节点缺失该能力时停止路径必须失败关闭。
     safe_kill = None
 
-APP_VERSION = "0.40.31"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.40.32"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-21"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -35662,6 +35662,95 @@ def _gpu_strict_zero(v):
     return isinstance(v, int) and not isinstance(v, bool) and v == 0
 
 
+def _gpu_strict_nonneg_int(v):
+    return isinstance(v, int) and not isinstance(v, bool) and v >= 0
+
+
+def _gpu_version_tuple(v):
+    parts = []
+    for x in str(v or "").strip().split("."):
+        if not x.isdigit():
+            return None
+        parts.append(int(x))
+    return tuple(parts) if parts else None
+
+
+def _gpu_engine_on_other_gpus(engine, target):
+    """预检：目标卡以外是否仍有同引擎外部容器/进程（跨卡隔离保护）。"""
+    target_set = {int(g) for g in (target or [])}
+    apps = _gpu_compute_apps_with_mem()
+    if apps is None:
+        return True
+    try:
+        all_gpus = sorted({int(g) for _, g, _ in apps})
+    except Exception:
+        return True
+    outside = [g for g in all_gpus if g not in target_set]
+    if not outside:
+        return False
+    ext_out = _gpu_external_processes(outside)
+    if ext_out is None:
+        return True
+    info = _gpu_cards_container_info()
+    for e in ext_out or []:
+        if not isinstance(e, dict):
+            return True
+        emp = _gpu_container_engine(e.get("container"), info)
+        if emp == engine:
+            return True
+    return False
+
+
+def _gpu_external_scoped_capable(engine, timeout_cap=None):
+    """只读探测外部控制器是否声明支持按 GPU scoped unload/release。"""
+    try:
+        wait = 3.0 if timeout_cap is None else max(1.0, min(3.0, float(timeout_cap)))
+    except (TypeError, ValueError):
+        wait = 3.0
+    if engine == "paddle":
+        env = _gpu_clear_read_env_file(_GPU_CLEAR_PADDLE_ENV)
+        listen = str(env.get("PADDLEOCR_CTRL_CONTROL_LISTEN")
+                     or "127.0.0.1:7870").strip()
+        hp = _gpu_parse_loopback_listen(listen)
+        if hp is None:
+            return False
+        host, port = hp
+        base = (f"[{host}]:{port}" if ":" in host else f"{host}:{port}")
+        ok, res = _gpu_http_get_json(f"http://{base}/health", {}, wait)
+        if not ok or not isinstance(res, dict) or res.get("status") != 200:
+            return False
+        body = res.get("body")
+        if not isinstance(body, dict):
+            return False
+        if body.get("release_scoped") is True or body.get("scoped_release") is True:
+            return True
+        vt = _gpu_version_tuple(body.get("version"))
+        return bool(vt and vt >= (0, 4, 2))
+    if engine == "mineru":
+        env = _gpu_clear_read_env_file(_GPU_CLEAR_MINERU_ENV)
+        token = str(env.get("MINERU_CTRL_TOKEN") or "").strip()
+        if not token:
+            return False
+        try:
+            port = int(env.get("MINERU_CTRL_LISTEN_PORT") or 5555)
+        except (TypeError, ValueError):
+            return False
+        if not (0 < port < 65536):
+            return False
+        ok, res = _gpu_http_get_json(
+            f"http://127.0.0.1:{port}/control/health",
+            {"X-Control-Token": token}, wait)
+        if not ok or not isinstance(res, dict) or res.get("status") != 200:
+            return False
+        body = res.get("body")
+        if not isinstance(body, dict):
+            return False
+        return bool(body.get("scoped_unload") is True
+                    or body.get("release_scoped") is True
+                    or body.get("scoped_release") is True)
+    return False
+
+
 def _gpu_paddle_health_idle(body):
     if not isinstance(body, dict):
         return False
@@ -35712,10 +35801,11 @@ def _gpu_paddle_health_idle(body):
 def _gpu_mineru_health_idle(body, target):
     if not isinstance(body, dict):
         return False
-    # 严格 schema：必需字段必须存在且严格为 0/False；缺失/畸形 fail-closed
+    # 严格 schema：全局字段必须存在且为非负 int（其它 GPU 可能有活跃任务，不能要求全局为 0）；
+    # 目标卡 busy 字段严格为 0/False，缺失/畸形 fail-closed
     for k in ("serving", "waiting", "inflight_total", "active_requests",
               "waiting_requests"):
-        if k not in body or not _gpu_strict_zero(body.get(k)):
+        if k not in body or not _gpu_strict_nonneg_int(body.get(k)):
             return False
     cards = body.get("cards")
     if not isinstance(cards, list) or not cards:
@@ -35939,33 +36029,39 @@ def _gpu_try_unload_external(external, actions, target_gpus=None,
             outcomes["mineru"] = "failed"
             actions.append("mineru_unload=fail:bad_port")
         else:
-            ok, res = _gpu_http_json(
-                f"http://127.0.0.1:{port}/control/unload",
-                {"gpus": target},
-                {"X-Control-Token": token}, timeout=_http_timeout(20))
-            cls = _gpu_ext_resp_classify(ok, res)
-            if cls == "ok":
-                if _gpu_mineru_scoped_ok(ok, res, target):
-                    outcomes["mineru"] = "scoped_ok"
-                    actions.append("mineru_unload=ok:scoped")
-                else:
-                    body = res.get("body") if isinstance(res, dict) else None
-                    if isinstance(body, dict) and body.get("scoped") is True:
-                        outcomes["mineru"] = "failed"
-                        actions.append("mineru_unload=fail:scoped_mismatch")
-                    else:
-                        outcomes["mineru"] = "unsupported"
-                        actions.append("mineru_unload=unsupported:no_scoped")
-            elif cls == "busy":
-                outcomes["mineru"] = "busy"
-                actions.append("mineru_unload=busy")
-            elif cls == "failed":
-                outcomes["mineru"] = "failed"
-                actions.append("mineru_unload=fail")
-            else:
+            other_engine = _gpu_engine_on_other_gpus("mineru", target)
+            if other_engine and not _gpu_external_scoped_capable(
+                    "mineru", timeout_cap):
                 outcomes["mineru"] = "unsupported"
-                actions.append(f"mineru_unload=unsupported:"
-                               f"{(res or {}).get('status') if isinstance(res, dict) else '?'}")
+                actions.append("mineru_unload=skip:scoped_unconfirmed_other_gpu")
+            else:
+                ok, res = _gpu_http_json(
+                    f"http://127.0.0.1:{port}/control/unload",
+                    {"gpus": target},
+                    {"X-Control-Token": token}, timeout=_http_timeout(20))
+                cls = _gpu_ext_resp_classify(ok, res)
+                if cls == "ok":
+                    if _gpu_mineru_scoped_ok(ok, res, target):
+                        outcomes["mineru"] = "scoped_ok"
+                        actions.append("mineru_unload=ok:scoped")
+                    else:
+                        body = res.get("body") if isinstance(res, dict) else None
+                        if isinstance(body, dict) and body.get("scoped") is True:
+                            outcomes["mineru"] = "failed"
+                            actions.append("mineru_unload=fail:scoped_mismatch")
+                        else:
+                            outcomes["mineru"] = "unsupported"
+                            actions.append("mineru_unload=unsupported:no_scoped")
+                elif cls == "busy":
+                    outcomes["mineru"] = "busy"
+                    actions.append("mineru_unload=busy")
+                elif cls == "failed":
+                    outcomes["mineru"] = "failed"
+                    actions.append("mineru_unload=fail")
+                else:
+                    outcomes["mineru"] = "unsupported"
+                    actions.append(f"mineru_unload=unsupported:"
+                                   f"{(res or {}).get('status') if isinstance(res, dict) else '?'}")
     if "paddle" in engines or any("paddle" in n for n in names):
         env = _gpu_clear_read_env_file(_GPU_CLEAR_PADDLE_ENV)
         listen = str(env.get("PADDLEOCR_CTRL_CONTROL_LISTEN")
@@ -35984,40 +36080,46 @@ def _gpu_try_unload_external(external, actions, target_gpus=None,
             outcomes["paddle"] = "failed"
             actions.append("paddle_unload=fail:no_token")
         else:
-            host, port = hp
-            base = (f"[{host}]:{port}" if ":" in host else f"{host}:{port}")
-            ok, res = _gpu_http_json(
-                f"http://{base}/release",
-                {"force": False, "gpus": target},
-                {"X-Controller-Token": token}, timeout=_http_timeout(30))
-            cls = _gpu_ext_resp_classify(ok, res)
-            if cls == "ok":
-                if _gpu_paddle_scoped_ok(ok, res, target):
-                    outcomes["paddle"] = "scoped_ok"
-                    actions.append("paddle_release=ok:scoped")
-                else:
-                    body = res.get("body") if isinstance(res, dict) else None
-                    if isinstance(body, dict) and body.get("scoped") is True:
-                        outcomes["paddle"] = "failed"
-                        actions.append("paddle_release=fail:scoped_mismatch")
-                    else:
-                        outcomes["paddle"] = "unsupported"
-                        actions.append("paddle_release=unsupported:no_scoped")
-            elif cls == "busy":
-                outcomes["paddle"] = "busy"
-                body = res.get("body") if isinstance(res, dict) else None
-                reason = ""
-                if isinstance(body, dict):
-                    reason = str(body.get("code") or body.get("error") or "")
-                actions.append(f"paddle_release=busy:{reason[:32]}")
-            elif cls == "failed":
-                outcomes["paddle"] = "failed"
-                status = res.get("status") if isinstance(res, dict) else None
-                actions.append(f"paddle_release=fail:{status}")
-            else:
+            other_engine = _gpu_engine_on_other_gpus("paddle", target)
+            if other_engine and not _gpu_external_scoped_capable(
+                    "paddle", timeout_cap):
                 outcomes["paddle"] = "unsupported"
-                status = res.get("status") if isinstance(res, dict) else None
-                actions.append(f"paddle_release=unsupported:{status}")
+                actions.append("paddle_release=skip:scoped_unconfirmed_other_gpu")
+            else:
+                host, port = hp
+                base = (f"[{host}]:{port}" if ":" in host else f"{host}:{port}")
+                ok, res = _gpu_http_json(
+                    f"http://{base}/release",
+                    {"force": False, "gpus": target},
+                    {"X-Controller-Token": token}, timeout=_http_timeout(30))
+                cls = _gpu_ext_resp_classify(ok, res)
+                if cls == "ok":
+                    if _gpu_paddle_scoped_ok(ok, res, target):
+                        outcomes["paddle"] = "scoped_ok"
+                        actions.append("paddle_release=ok:scoped")
+                    else:
+                        body = res.get("body") if isinstance(res, dict) else None
+                        if isinstance(body, dict) and body.get("scoped") is True:
+                            outcomes["paddle"] = "failed"
+                            actions.append("paddle_release=fail:scoped_mismatch")
+                        else:
+                            outcomes["paddle"] = "unsupported"
+                            actions.append("paddle_release=unsupported:no_scoped")
+                elif cls == "busy":
+                    outcomes["paddle"] = "busy"
+                    body = res.get("body") if isinstance(res, dict) else None
+                    reason = ""
+                    if isinstance(body, dict):
+                        reason = str(body.get("code") or body.get("error") or "")
+                    actions.append(f"paddle_release=busy:{reason[:32]}")
+                elif cls == "failed":
+                    outcomes["paddle"] = "failed"
+                    status = res.get("status") if isinstance(res, dict) else None
+                    actions.append(f"paddle_release=fail:{status}")
+                else:
+                    outcomes["paddle"] = "unsupported"
+                    status = res.get("status") if isinstance(res, dict) else None
+                    actions.append(f"paddle_release=unsupported:{status}")
     return outcomes
 
 
