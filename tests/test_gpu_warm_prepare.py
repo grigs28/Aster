@@ -148,7 +148,7 @@ def test_prepare_waits_for_warm_pending_settle(monkeypatch):
     monkeypatch.setattr(imagehub, "_img_warm_entries_on_gpus", lambda g: [])
     monkeypatch.setattr(imagehub, "_asr_warm_entries_on_gpus", lambda g: [])
     monkeypatch.setattr(imagehub, "_gpu_clear_unleased_external",
-                        lambda gpus: {"ok": True, "actions": []})
+                        lambda gpus, **kw: {"ok": True, "actions": []})
     imagehub._GPU_LAST_DOMAIN.clear()
     res = imagehub._gpu_prepare_for_lease([0], "IMG")
     assert res["ok"] is True
@@ -194,7 +194,7 @@ def test_prepare_skipped_when_flag_off(monkeypatch):
     assert called == []
 
 
-def test_prepare_ocr_skips_external_controller_cleanup(monkeypatch):
+def test_prepare_ocr_only_cleans_other_external_engine(monkeypatch):
     monkeypatch.setenv("IMAGEHUB_GPU_WARM_RELEASE", "1")
     monkeypatch.setattr(imagehub, "_gpu_warm_pending_on_gpus", lambda g: False)
     monkeypatch.setattr(imagehub, "_gpu_active_lease_domains", lambda g: set())
@@ -202,15 +202,20 @@ def test_prepare_ocr_skips_external_controller_cleanup(monkeypatch):
     monkeypatch.setattr(imagehub, "_img_warm_entries_on_gpus", lambda g: [])
     monkeypatch.setattr(imagehub, "_asr_warm_entries_on_gpus", lambda g: [])
     monkeypatch.setattr(imagehub, "_gpu_untracked_aster_gpu_pids", lambda g: [])
-    monkeypatch.setattr(
-        imagehub, "_gpu_clear_unleased_external",
-        lambda gpus: (_ for _ in ()).throw(
-            AssertionError("OCR/PA prepare 不得清理外部控制器容器")))
+    calls = []
+
+    def fake_clear(gpus, **kw):
+        calls.append((list(gpus), kw))
+        return {"ok": True, "actions": []}
+
+    monkeypatch.setattr(imagehub, "_gpu_clear_unleased_external", fake_clear)
     imagehub._GPU_LAST_DOMAIN.clear()
-    for dom in ("OCR", "PADDLEOCR"):
+    for dom, skip in (("OCR", {"mineru"}), ("PADDLEOCR", {"paddle"})):
         res = imagehub._gpu_prepare_for_lease([0], dom)
         assert res["ok"] is True and res["actions"] == []
         assert imagehub._GPU_LAST_DOMAIN.get(0) == dom
+    assert calls[0][1].get("skip_engines") == {"mineru"}
+    assert calls[1][1].get("skip_engines") == {"paddle"}
 
 
 def test_prepare_rejects_untracked_aster_process(monkeypatch):
@@ -418,7 +423,7 @@ def test_warm_evicted_when_flag_off_for_stale_entries(monkeypatch):
         lambda gpus, timeout=300.0: evicted.append(list(gpus)) or ["k"])
     monkeypatch.setattr(imagehub, "_gpu_untracked_aster_gpu_pids", lambda g: [])
     monkeypatch.setattr(imagehub, "_gpu_clear_unleased_external",
-                        lambda gpus: {"ok": True, "actions": []})
+                        lambda gpus, **kw: {"ok": True, "actions": []})
     imagehub._GPU_LAST_DOMAIN.clear()
     res = imagehub._gpu_prepare_for_lease([0], "TTS")
     assert res["ok"] is True and res["cleared_tts"] == ["k"]

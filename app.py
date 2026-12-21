@@ -81,7 +81,7 @@ except ImportError:
     # 中心 50 不部署节点 TTS 包；节点缺失该能力时停止路径必须失败关闭。
     safe_kill = None
 
-APP_VERSION = "0.40.32"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.40.33"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-21"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -36123,18 +36123,51 @@ def _gpu_try_unload_external(external, actions, target_gpus=None,
     return outcomes
 
 
+def _gpu_filter_external_engines(ext, skip_engines=None):
+    if ext is None or not skip_engines:
+        return ext
+    skip = {str(x or "").strip().lower() for x in skip_engines if x}
+    if not skip:
+        return ext
+    info = _gpu_cards_container_info()
+    out = []
+    for e in ext:
+        if isinstance(e, dict):
+            eng = _gpu_container_engine(e.get("container"), info)
+            if eng in skip:
+                continue
+        out.append(e)
+    return out
+
+
+def _gpu_ext_has_engine_container(ext, skip_engines=None):
+    if not ext:
+        return False
+    skip = {str(x or "").strip().lower() for x in (skip_engines or ()) if x}
+    info = _gpu_cards_container_info()
+    for e in ext:
+        if not isinstance(e, dict):
+            continue
+        eng = _gpu_container_engine(e.get("container"), info)
+        if eng and eng not in skip:
+            return True
+    return False
+
+
 def _gpu_wait_external_clear(gpus, timeout_s, empty_required=False,
-                             deadline=None):
+                             deadline=None, skip_engines=None):
     wait_until = time.time() + max(0.0, float(timeout_s))
     if deadline is not None:
         wait_until = min(wait_until, float(deadline))
     while True:
-        ext = _gpu_external_processes(gpus)
+        ext = _gpu_filter_external_engines(
+            _gpu_external_processes(gpus), skip_engines)
         if ext is not None:
             if empty_required:
                 if not ext:
                     return ext
-            elif not _gpu_clear_residual(ext):
+            elif (not _gpu_clear_residual(ext)
+                  and not _gpu_ext_has_engine_container(ext, skip_engines)):
                 return ext
         if time.time() >= wait_until:
             return ext
@@ -36143,7 +36176,7 @@ def _gpu_wait_external_clear(gpus, timeout_s, empty_required=False,
 
 def _gpu_clear_unleased_external(gpus, unload_wait_s=10.0,
                                  stop_wait_s=15.0, kill_wait_s=6.0,
-                                 total_budget_s=60.0):
+                                 total_budget_s=60.0, skip_engines=None):
     """目标 GPU 租给其它域前清理未租约外部进程：unload → stop → kill。
 
     返回 {"ok": True, "actions": [...], "skipped": ...}；无法确认清理时返回
@@ -36154,13 +36187,15 @@ def _gpu_clear_unleased_external(gpus, unload_wait_s=10.0,
     if not target:
         return {"ok": True, "actions": []}
     deadline = time.time() + max(1.0, float(total_budget_s))
-    ext = _gpu_external_processes(target)
+    ext = _gpu_filter_external_engines(
+        _gpu_external_processes(target), skip_engines)
     if ext is None:
         if _gpu_probe_required():
             return {"ok": False, "actions": [],
                     "detail": "GPU 占用探针不可用，无法确认无外部进程"}
         return {"ok": True, "actions": [], "skipped": "probe_unavailable"}
-    if not _gpu_clear_residual(ext):
+    if (not _gpu_clear_residual(ext)
+            and not _gpu_ext_has_engine_container(ext, skip_engines)):
         return {"ok": True, "actions": []}
     actions = []
     logger.info("GPU 清理(%s): 发现未租约外部进程 %s", target,
@@ -36181,8 +36216,9 @@ def _gpu_clear_unleased_external(gpus, unload_wait_s=10.0,
                 "detail": "外部控制器清理失败"}
     ext = _gpu_wait_external_clear(
         target, min(float(unload_wait_s), max(0.0, deadline - time.time())),
-        deadline=deadline)
-    if ext is not None and not _gpu_clear_residual(ext):
+        deadline=deadline, skip_engines=skip_engines)
+    if (ext is not None and not _gpu_clear_residual(ext)
+            and not _gpu_ext_has_engine_container(ext, skip_engines)):
         logger.info("GPU 清理(%s): unload 后显存已释放 actions=%s",
                     target, actions)
         return {"ok": True, "actions": actions, "stage": "unload"}
@@ -36266,7 +36302,7 @@ def _gpu_clear_unleased_external(gpus, unload_wait_s=10.0,
         actions.append(f"term_pid:{pid}={res}")
     ext = _gpu_wait_external_clear(
         target, min(float(stop_wait_s), max(0.0, deadline - time.time())),
-        empty_required=True, deadline=deadline)
+        empty_required=True, deadline=deadline, skip_engines=skip_engines)
     if ext is not None and not ext:
         logger.info("GPU 清理(%s): stop 后显存已释放 actions=%s",
                     target, actions)
@@ -36338,7 +36374,7 @@ def _gpu_clear_unleased_external(gpus, unload_wait_s=10.0,
         actions.append(f"kill_pid:{pid}={res}")
     ext = _gpu_wait_external_clear(
         target, min(float(kill_wait_s), max(0.0, deadline - time.time())),
-        empty_required=True, deadline=deadline)
+        empty_required=True, deadline=deadline, skip_engines=skip_engines)
     if ext is None:
         logger.warning("GPU 清理(%s): kill 后探针不可用 actions=%s",
                        target, actions)
@@ -36933,11 +36969,17 @@ def _gpu_prepare_for_lease_locked(target, dom):
                            target, untracked)
             raise HTTPException(503, "目标 GPU 仍有未跟踪的 Aster 进程，拒绝复用")
     actions = []
-    # OCR/PADDLEOCR 由外部控制器管理容器生命周期：prepare 只清理 Aster 热组，
-    # 绝不调用外部 unload/stop/kill，避免打断自身或其它 GPU 的 OCR/PA 引擎。
-    # 同域无 warm/活跃组保留时仍做残留探测清理，避免易失 last_domain 误跳过。
-    if not allow_active_same and dom not in ("OCR", "PADDLEOCR"):
-        res = _gpu_clear_unleased_external(target)
+    # OCR/PADDLEOCR：清理目标卡上“另一个外部引擎”的未租约 warm 容器
+    # （PA 切入时清 MinerU、MinerU 切入时清 PA），绝不触碰本域自己的控制器容器。
+    # 内部域清理所有外部引擎；同域 warm/活跃组保留时跳过。
+    skip_external = None
+    if dom == "OCR":
+        skip_external = {"mineru"}
+    elif dom == "PADDLEOCR":
+        skip_external = {"paddle"}
+    if not allow_active_same:
+        res = _gpu_clear_unleased_external(
+            target, skip_engines=skip_external)
         if not res.get("ok"):
             logger.warning("GPU 准备清理未租约外部进程失败 gpus=%s res=%s",
                            target, res)

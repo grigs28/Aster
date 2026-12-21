@@ -546,7 +546,7 @@ def test_tts_warm_evicted_for_other_domain_and_same_domain_kept(
     monkeypatch.setattr(imagehub, "_tts_gpu_processes_clear",
                         lambda gpus, markers=None: True)
     monkeypatch.setattr(imagehub, "_gpu_clear_unleased_external",
-                        lambda gpus: {"ok": True, "actions": []})
+                        lambda gpus, **kw: {"ok": True, "actions": []})
     try:
         _tts_entry("lease-warm", (0,))
         imagehub._tts_lease_put("lease-warm:1")
@@ -669,7 +669,7 @@ def test_img_and_asr_warm_evicted_for_other_domain(monkeypatch, _env):
     monkeypatch.setattr(imagehub, "_center_lease_post",
                         lambda *a, **k: {"ok": True})
     monkeypatch.setattr(imagehub, "_gpu_clear_unleased_external",
-                        lambda gpus: {"ok": True, "actions": []})
+                        lambda gpus, **kw: {"ok": True, "actions": []})
     monkeypatch.setattr(imagehub, "_img_group_gpus_clear", lambda gpus: True)
     _configure_img(monkeypatch, "zimage", (0,))
 

@@ -1003,3 +1003,83 @@ def test_scoped_capability_health_parsing(monkeypatch):
     assert imagehub._gpu_external_scoped_capable("paddle") is True
     bodies["mu"] = {"version": "0.1.0", "scoped_unload": True}
     assert imagehub._gpu_external_scoped_capable("mineru") is True
+
+
+def test_small_engine_container_still_cleaned_below_residual_threshold(monkeypatch):
+    state = {"cleared": False}
+
+    def apps():
+        return [] if state["cleared"] else [(100, 0, 674)]
+
+    calls = []
+
+    def http(url, payload, headers, timeout):
+        calls.append((url, payload))
+        state["cleared"] = True
+        return True, {"status": 200, "body": {
+            "status": "completed", "scoped": True, "gpus": [0]}}
+
+    _pa_setup(monkeypatch, apps_fn=apps, http_fn=http)
+    monkeypatch.setattr(imagehub, "_gpu_engine_on_other_gpus",
+                        lambda *a, **k: False)
+    res = imagehub._gpu_clear_unleased_external(
+        [0], unload_wait_s=0, stop_wait_s=0, kill_wait_s=0)
+    assert res["ok"] is True and res["stage"] == "unload"
+    assert calls and calls[0][1] == {"force": False, "gpus": [0]}
+    assert any("paddle_release=ok:scoped" in a for a in res["actions"])
+
+
+def test_skip_engines_filters_own_engine_and_cleans_other(monkeypatch):
+    state = {"mineru_cleared": False}
+
+    def apps():
+        out = [(100, 0, 674)]       # PA warm 本域容器（应保留）
+        if not state["mineru_cleared"]:
+            out.append((200, 0, 7000))  # MinerU 其它引擎（应清理）
+        return out
+
+    calls = []
+
+    def http(url, payload, headers, timeout):
+        calls.append((url, payload))
+        if url.endswith("/control/unload"):
+            state["mineru_cleared"] = True
+            return True, {"status": 200, "body": {
+                "ok": True, "cards": [{"gpu": 0, "ok": True}]}}
+        raise AssertionError("skip_engines 应过滤本域 PA，不调用 /release")
+
+    info = {"paddle-vl18-0": {"gpus": {0}, "engines": {"paddle"}},
+            "mineru-web-0": {"gpus": {0}, "engines": {"mineru"}}}
+    monkeypatch.setattr(imagehub, "_gpu_cards_container_info", lambda: info)
+    monkeypatch.setattr(imagehub, "_gpu_compute_apps_with_mem", apps)
+    monkeypatch.setattr(
+        imagehub, "_proc_docker_container_id",
+        lambda pid: "cid-pa" if pid == 100 else "cid-mu")
+    monkeypatch.setattr(
+        imagehub, "_docker_running_containers",
+        lambda: {"cid-pa": "paddle-vl18-0", "cid-mu": "mineru-web-0"})
+    monkeypatch.setattr(imagehub, "_proc_is_kernel_or_zombie",
+                        lambda pid: False)
+    monkeypatch.setattr(
+        imagehub, "_gpu_clear_read_env_file",
+        lambda path: {
+            imagehub._GPU_CLEAR_PADDLE_ENV: {
+                "PADDLEOCR_CTRL_CONTROL_LISTEN": "127.0.0.1:7870",
+                "PADDLEOCR_CTRL_CONTROLLER_TOKEN_FILE": "/tmp/tok"},
+            imagehub._GPU_CLEAR_MINERU_ENV: {
+                "MINERU_CTRL_TOKEN": "tok",
+                "MINERU_CTRL_LISTEN_PORT": "5555"},
+        }.get(path, {}))
+    monkeypatch.setattr(imagehub, "_gpu_secure_read_text", lambda p: "tok")
+    monkeypatch.setattr(imagehub, "_gpu_engine_on_other_gpus",
+                        lambda *a, **k: False)
+    monkeypatch.setattr(imagehub, "_gpu_http_json", http)
+    monkeypatch.setattr(imagehub.subprocess, "run",
+                        lambda *a, **k: (_ for _ in ()).throw(
+                            AssertionError("不应 docker stop/kill")))
+    res = imagehub._gpu_clear_unleased_external(
+        [0], unload_wait_s=0, stop_wait_s=0, kill_wait_s=0,
+        skip_engines={"paddle"})
+    assert res["ok"] is True and res["stage"] == "unload"
+    assert len(calls) == 1 and calls[0][0].endswith("/control/unload")
+    assert calls[0][1] == {"gpus": [0]}
