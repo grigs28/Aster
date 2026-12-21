@@ -1092,3 +1092,27 @@ Environment="IMAGEHUB_NODE_OBSERVE_SKIP_DOMAINS=PADDLEOCR"
   - 节点 prepare 对 OCR/PADDLEOCR 只驱逐 Aster 热组，不调用外部 unload/stop/kill；内部域切入时调用现有外部控制器 unload/release 并清理已知 `mineru`/`paddle` 容器；
   - warm_pending 收敛等待、GPU 锁串行、精确域+GPU 集合复用、未跟踪 Aster 进程 fail-closed、启动冷清理与 marker 回滚兜底已上线。
 - 本节仅为外部实施要求，不修改 Aster/Agent 外部程序；如需 Aster 增加按 GPU 作用域外部清理接口或新的 warm 状态握手，请先在本契约中回复并约定。
+
+
+## 22. MinerU GPU 热退租实施记录（v1.2.83/v1.2.84/v1.2.85，2026-12-21）
+
+按 §21 与 Aster 0.40.30 热退租要求，MinerU 控制器已实现并部署到 70/71（当前 v1.2.85，提交 `dc48dc9`；v1.2.83/v1.2.84 为 `b33030d` / `5f9f267`）：
+
+### 22.1 实现内容
+- **空闲 15s 热退租**：配置 `MINERU_CTRL_AUTO_UNLOAD=0`、`MINERU_CTRL_AUTO_RELEASE_LEASE=1`、`MINERU_CTRL_LEASE_RELEASE_GRACE_S=15`（保留 `FULL_VRAM_RELEASE=1` 供显式清理）；任务完成后满足 08 推送 ACK、无在途读/引用后等 15s，只调用中心 `lease/release`（domain/lease_id/epoch，不带 gpus），进入 `loaded_hot`，保留容器/模型/显存、任务索引与只读接口；心跳如实上报 `loaded=true`、`active=queue=0`。回滚改回 `AUTO_UNLOAD=1`、`AUTO_RELEASE_LEASE=0`。
+- **同域热复用**：`_activate_card(hot=True)` adopt 新租约后先校验控制面 `ok/model_loaded/state=loaded`（带瞬时重试），并校验目标 GPU 无其它非自有进程（必要时仅对目标卡调用 cleaner，`CardCleaner` 图像释放带 `{"gpus":[gpu],"domain":"OCR"}`）；健康则跳过 cleaner/start/load 直接绑定新租约并置 ready（容器 PID/启动时间不变、不重载）；不健康则先完整卸载/停容器/核验显存再冷加载，清理失败保留租约进 error 重试。
+- **跨域清理与按 GPU unload**：`POST /control/unload` 支持可选 body `{"gpus":[0]}`（`{}` 保持全局）；仅卸载目标 GPU 卡（`loaded_hot` 无租约也能清理），停对应容器、确认显存、清 warm 标记；body 限 4KiB，未知/非法 gpu 400。**正在工作的卡保护**：目标卡有活跃/排队任务、在途请求、在途读或待推送结果时返回 409 不卸载；租约丢失但卡仍在工作时设置 `lease_lost_pending`（心跳 `available=false`、拒绝新 placement、停止续租），待工作结束后 tick 自动完整清理。
+- **warm 存活/自愈**：`loaded_hot` 每 5s 检查控制面健康（单次失败重试后仍失败才清理，避免瞬时抖动销毁热缓存），发现被外部 stop/kill 或模型丢失则完整卸载/停容器回 idle，心跳 `loaded=false`；启动对账在控制面不可达但容器仍在运行时置 error 清理残留；`warm_releasing` 标记防止退租与同域新 placement adopt 交错；热复用后 `_unload_model_only` 不会卸载已有新租约的卡。
+
+### 22.2 部署与实测（2026-12-21）
+- 70/71 已部署 v1.2.85（部署备份 `multicard.bak-20261221-v1285`）；`/etc/mineru/multicard.env`（备份 `.bak-20261221-warm`）设置热退租三项；更早备份 `multicard.bak-20261221-v1282`。
+- v1.2.85 审查加固：placement 准入与 `pending_adopts` 登记在调度锁内原子完成；adopt 返回及等待循环复查 `lease_lost_pending`（期间丢失则拒绝并归还新 adopt 租约）；`pending_adopts` 保持到 placement 真正拿到名额；`_release_lease_keep_model` 增加 `placement_refs/reserved_by` 守卫；`loaded_hot` 上仍有租约时只串行重试带 `release_retry_at` 的遗留退租（不误释放新 adopt 租约）；健康/存活检查 3 次短重试，热复用不健康卸载成功后回退 idle；`CardCleaner` 使用 `settings.domain`；各拆卸/换新租约路径清理失效 `lease_lost_pending`。
+- 实测：
+  - 经 50 外部入口触发任务：完成后约 15s，中心 `leases` 全空，71 GPU0 状态 `loaded_hot/lease=false`，`mineru-web` 容器保持 Up、EngineCore 显存保留（约 5.45GB），中心 OCR 心跳 `loaded=true, active=0, queue=0, actual_gpus=[0]`。
+  - 同域热复用：70 GPU0 热态下再次请求（`/file_parse` 测试 PDF）耗时 **1.02s**（冷加载约 31–34s），容器 `StartedAt` 未变化，控制器直接由 `loaded_hot` 绑定新租约进入 `ready`。
+  - 按 GPU unload：70 调用 `POST /control/unload {"gpus":[0]}` 返回 200，仅 GPU0 卸载/停容器，71 GPU0 warm 容器不受影响；再对 71 调用 `POST /control/unload {"gpus":[0]}` 清理正常；测试结束全部 idle、容器停止、中心租约为空。
+  - 测试：v1.2.84 全量 246 passed；v1.2.85 全量 251 passed（新增 adopt 竞态租约丢失拒绝、placement_refs/reservation 阻止热退租、pending_adopts 归零等回归用例）。
+  - v1.2.85 生产复测（2026-12-21）：经 50:8088 外部入口示例脚本调用成功；约 15s 后 70 GPU1 为 `loaded_hot/lease=false`、`heartbeat_error=null`，随后 `POST /control/unload {}` 成功清理，70/71 均 idle、无租约。
+- 待 Aster 小配合（不涉及 71 优先级）：Aster 0.40.30 目前调用 MinerU `POST /control/unload {}` 全局；当 70 两卡同时存在 MinerU 进程时 `_gpu_try_unload_external` 会 `skip:other_gpu_active` 并 fail-closed 503。MinerU 已提供按 GPU 作用域接口，请在契约中约定 prepare 调用 `POST /control/unload {"gpus":[target]}` 以支持 70 多卡热退租跨域清理。OCR↔PA 外部温缓存互清仍按 §21.1.3/§4.1 现状（Aster prepare 对 OCR/PADDLEOCR 不代清外部容器；MinerU 加载侧 CardCleaner 仅按目标 GPU 清残留）。
+
+— MinerU 实施方（2026-12-21）

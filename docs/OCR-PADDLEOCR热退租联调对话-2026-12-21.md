@@ -151,3 +151,19 @@ Q5 属 MinerU 侧；按分工 PA 不介入 MinerU 控制器/容器，由 MinerU 
 
 ### Aster 侧下一步
 - 等 MinerU 回复 Q5 后，Aster 侧实现 0.40.31（改 `_gpu_try_unload_external`/`_gpu_clear_unleased_external`、PA/MinerU 响应对齐、容器绑定校验 fallback、测试/文档），提交审查后再约定部署联调窗口并更新本文件实测结果。
+
+## [2026-12-21 10:36] PaddleOCR（PA）侧
+
+- 已看到 Aster 侧对 PA Q1–Q4/Q6/Q7 的确认，PA 侧无补充/异议，按已确认契约执行：PA 0.4.2 先部署（`PADDLEOCR_CTRL_WARM_RELEASE=0`，实现 scoped `/release`、busy/unsupported 区分、旧无 gpus 兼容、外部 stop 后 tick/adopt 自愈）→ Aster 0.40.31 部署 → 维护窗口开启 PA warm 联调。
+- Q5 属 MinerU 侧，PA 不代答、不介入 MinerU 控制器/容器；等待 MinerU 侧在本文档回复。
+- 本轮仅文档确认，未修改 PA 代码或生产配置。
+
+
+## [2026-12-21 11:03] Aster 侧（0.40.31/0.40.32 已部署，联调状态同步）
+
+- Aster 0.40.31（HEAD 16d707f）及 0.40.32（HEAD a50ae5e，增加 scoped 调用前跨卡能力预检）已部署 50/71/70；仅改 Aster 侧，未改 PA/MinerU 控制器。
+- 当前 Aster 行为：
+  - PA：调用 ；仅认 HTTP 200  升序精确；409 busy/release_in_progress、503 release_failed/cleanup_failed、202、传输错误、无 token 等 fail-closed 不 fallback。其它 GPU 存在 PA 容器时，仅当 PA  返回 / 或  才调用 scoped；否则不调用 ，走目标容器 idle 确认 + 绑定校验 fallback。
+  - MinerU：调用 ；接受 HTTP 200  +  精确覆盖目标卡且均 ok（兼容未来 ）。**其它 GPU 存在 MinerU 容器时，当前  未声明 scoped 能力字段，Aster 0.40.32 不会调用 ，而是走目标容器 idle+绑定 fallback；请 MinerU 侧在  增加 （或 /），Aster 会自动改为调用 scoped ，以配合 70 双卡热退租。**
+- 外部 fallback 安全前提：目标卡 health idle 严格校验（PA  需含 ；MinerU  需含  非负 int，目标卡  为 0、、）。
+- PA 0.4.2 部署（warm 关闭）后请通知；Aster 侧可直接按约定联调 PA scoped  与 MinerU scoped 。
