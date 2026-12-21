@@ -1147,3 +1147,70 @@ def test_sec_legacy_release_marks_under_arbiter_and_rechecks_active(
         imagehub._asr_release_for_image(timeout=0.05)
     assert ei.value.status_code == 504
     assert not any(isinstance(e, tuple) and e[0] == "mark" for e in events)
+
+
+def test_asr_release_for_image_gpus_mark_failure_fail_closed(monkeypatch):
+    """网关报告目标卡无 loaded 时，组标记异常也必须 503 fail-closed。"""
+    monkeypatch.setattr(imagehub, "_asr_ledger_groups_for_gpus",
+                        lambda gpus: [])
+    monkeypatch.setattr(imagehub, "_asr_active_on_gpus", lambda gpus: 0)
+    monkeypatch.setattr(imagehub, "_arbiter_acquire", lambda t: True)
+    monkeypatch.setattr(imagehub, "_arbiter_release", lambda: None)
+    monkeypatch.setattr(imagehub, "_asr_gateway_loaded_on_gpus",
+                        lambda gpus: [])
+    monkeypatch.setattr(
+        imagehub, "_asr_groups_mark_unloaded",
+        lambda **kw: (_ for _ in ()).throw(RuntimeError("bad ledger")))
+    with pytest.raises(imagehub.HTTPException) as ei:
+        imagehub._asr_release_for_image_gpus(1.0, [0])
+    assert ei.value.status_code == 503
+    assert "释放标记失败" in str(ei.value.detail)
+
+
+def test_asr_release_for_image_gpus_post_unload_mark_failure_fail_closed(
+        monkeypatch):
+    """卸载完成并确认 loaded 清零后，组标记异常同样必须 503 fail-closed。"""
+    monkeypatch.setattr(imagehub, "_asr_ledger_groups_for_gpus",
+                        lambda gpus: [])
+    monkeypatch.setattr(imagehub, "_asr_active_on_gpus", lambda gpus: 0)
+    monkeypatch.setattr(imagehub, "_arbiter_acquire", lambda t: True)
+    monkeypatch.setattr(imagehub, "_arbiter_release", lambda: None)
+    loaded_seq = [[{"gpu": 0}], []]
+    monkeypatch.setattr(imagehub, "_asr_gateway_loaded_on_gpus",
+                        lambda gpus: loaded_seq.pop(0) if loaded_seq else [])
+    monkeypatch.setattr(imagehub, "_asr_gateway_unload",
+                        lambda gpus=None: True)
+    monkeypatch.setattr(
+        imagehub, "_asr_groups_mark_unloaded",
+        lambda **kw: (_ for _ in ()).throw(RuntimeError("bad ledger")))
+    with pytest.raises(imagehub.HTTPException) as ei:
+        imagehub._asr_release_for_image_gpus(1.0, [0])
+    assert ei.value.status_code == 503
+    assert "释放标记失败" in str(ei.value.detail)
+
+
+def test_asr_gateway_unload_mark_failure_returns_false(monkeypatch):
+    """gpus 路径 mark/rearm 失败必须返回 False，不得放行调用方。"""
+    with imagehub._ASR_GROUPS_LOCK:
+        imagehub._ASR_GROUPS["lease-dummy"] = {
+            "id": "lease-dummy", "epoch": 1, "users": 0,
+            "group_id": "g", "gpus": [0], "domain": "ASR",
+            "models": {}, "used_profiles": {}, "orphan_only": False}
+    try:
+        monkeypatch.setattr(imagehub, "_asr_ledger_groups_for_gpus",
+                            lambda gpus: [])
+        monkeypatch.setattr(imagehub, "_asr_gateway_loaded_on_gpus",
+                            lambda gpus: [])
+        monkeypatch.setattr(
+            imagehub, "_asr_groups_mark_unloaded",
+            lambda **kw: (_ for _ in ()).throw(RuntimeError("bad ledger")))
+        assert imagehub._asr_gateway_unload(gpus=[0]) is False
+        monkeypatch.setattr(imagehub, "_asr_groups_mark_unloaded",
+                            lambda **kw: None)
+        monkeypatch.setattr(
+            imagehub, "_asr_rearm_releasing_groups",
+            lambda: (_ for _ in ()).throw(RuntimeError("bad rearm")))
+        assert imagehub._asr_gateway_unload(gpus=[0]) is False
+    finally:
+        with imagehub._ASR_GROUPS_LOCK:
+            imagehub._ASR_GROUPS.pop("lease-dummy", None)

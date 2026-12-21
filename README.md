@@ -1,5 +1,7 @@
 # Aster（原 ImageHub）
 
+> 2026-12-21：**0.40.34 已修复四域（IMG/VID/TTS/ASR）租约代码审查缺陷（待部署记录见 NOTICE；3 位独立审查代理复审 Approved）**：共享 warm release 响应丢失重试与 stale warm 清理、keepalive warm 保护；TTS 异步 job 重复 token 引用泄漏、网关模型路径切换/active 记账、hold token/scope/qwen 切换锁/pending yield；IMG/VID pending yield 孤儿、bind 续期补启与幂等、warm 孤儿/warm 清理；ASR renewer 幂等与 TTL 退避、跨域 mark fail-closed、配置收敛。详见 `docs/四域租约审查与修复-2026-12-21.md` 与 `docs/GPU热退租-2026-12-20.md` §14。
+
 > 2026-12-21：**MinerU v1.2.91 热退租联调通过（Aster 0.40.33，无代码改动）**：MinerU `/control/health` 增加 `scoped_unload:true` 后 Aster 跨卡预检直接走 scoped `/control/unload {"gpus":[...]}`；PA 已完工不参与，OCR/PADDLEOCR 独立域，71 GPU0 MinerU 优先级保持。实测 70 双卡/71 单卡 warm scoped 隔离（TTS prepare 4.6–5.5s `mineru_unload=ok:scoped`）、70 GPU1 单独清卡、71 同域复用 1.31s（冷 28.4s，容器 PID/StartedAt 不变）、busy 409 fail-closed 503（0.26s，在途正常 completed 不丢）、最终 GPU 空闲/health idle/中心 leases=[]；MinerU 侧另完成 Q6 外部 stop 自愈（stop 完成后 0.25s 清 stale warm）与 Q7 配置回滚实测并恢复热退租配置，Aster 只读复核最终配置/health/空闲状态正常，联调验收完成。详见 NOTICE、`docs/OCR-MinerU热退租联调对话-2026-12-21.md` 与 `docs/GPU热退租-2026-12-20.md` §13。
 
 > 2026-12-21：**0.40.33 已部署 50/71/70（代码 HEAD `5c723b4`，`APP_VERSION=0.40.33`；独立审查 Approved；完整 pytest `10 failed / 2175 passed / 637 subtests`，10 项既有基线）**：联测修复——小显存外部引擎 warm 容器（如 PA v6 674MiB）不再因残存阈值跳过 scoped 清理；prepare 对 OCR 域清理其它外部引擎（PA）忽略 MinerU、对 PADDLEOCR 域清理 MinerU 忽略 PA，wait/stop/kill 全程过滤本域引擎。生产复测：71 TTS prepare -> PA scoped `gpus:[0]` 清 GPU0（674→1MiB）；70 PADDLEOCR prepare -> MinerU scoped `gpus:[0]` 清 GPU0（5782→7MiB），GPU1 PA warm 未受影响；70 双卡 PA warm 下 TTS prepare 仅停 `paddleocr-gpu-0`（GPU0 677→7MiB，GPU1 671MiB/容器不动）；PA 开关回滚验证通过并已恢复 =1，联调完成。详见 NOTICE 与 `docs/GPU热退租-2026-12-20.md` §11。
@@ -47,7 +49,7 @@
 > Aster：中心调度 + 多机 Agent + IMG/VID/TTS/ASR/OCR/PADDLEOCR 各域的统一内容平台（原 ImageHub）；域数量不固定。
 > 支持两条执行后端：**直连 diffusers 服务**（推荐）或 **ComfyUI**；ImageHub 负责后端切换、模型驻留调度、并发排队、历史记录与鉴权。
 
-![version](https://img.shields.io/badge/version-0.40.33-blue)
+![version](https://img.shields.io/badge/version-0.40.34-blue)
 
 > 2026-12-17：**0.39.87 已部署 50/71/70（2026-12-17 21:30；Task 9b ASR 按卡分组运行，含 0.39.86 任务 10、Task 11 final fix、VID 禁用行修复与 `f3b079c` 域禁用校验；代码 HEAD `f3b079c`）**：0.39.86 未单独部署、随 0.39.87 上线；任务 10 业务路由已上线（受管域按模型级候选/中心放置）；三侧终审 Approved。最终完整 pytest（`f3b079c`）10 failed / 1754 passed / 598 subtests（既有基线 10：library_perf 2、tts_bff 2、tts_history 6；`tests/test_cluster_config_ocr_ui.py` 31 passed），矩阵 248 行（BFF 205）通过；openGauss 只回滚探针通过零残留。部署后 70+71 ASR 3 卡候选就绪（70 GPU0/1 共 10 组 + 71 GPU0 5 组全部 `available=true`）、70+71 TTS 各 12 模型 `available=true`；OCR/PADDLEOCR 外部 MinerU/PADDLEOCR/Agent 未接入，新命名空间按设计返回 503，不宣称 OCR/PA 多机上线。详见 `docs/superpowers/plans/2026-12-17-multi-server-placement.md` 与 `docs/ASR多卡按组运行与租约容量规则-2026-12-17.md`。
 >

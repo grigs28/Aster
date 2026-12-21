@@ -6389,3 +6389,80 @@ def test_svc_alive_container_requires_container_identity(monkeypatch):
     monkeypatch.setattr(imagehub, "_docker_container_identity",
                         lambda k: {"id": "cid", "pid": 1, "ip": "1.2.3.4"})
     assert imagehub.svc_alive("h3t") is True
+
+
+def test_bind_ctx_restarts_renewer_after_service_stop(monkeypatch):
+    """停旧模型服务会停 keepalive；成功改绑新服务后必须重启续期线程。"""
+    _configure_model(monkeypatch, "zimage", [0], {"0": 1}, 1)
+    center = _Center()
+    _patch_center(monkeypatch, center)
+    renew_calls = []
+    monkeypatch.setattr(imagehub, "_img_group_start_renewer",
+                        lambda entry=None: renew_calls.append(
+                            copy.deepcopy(entry)))
+    monkeypatch.setattr(imagehub, "_img_group_start_release_retry",
+                        lambda entry=None: None)
+    ctx = imagehub._img_adopt_placement(
+        _request(_headers(placement_id="plc_renew")), "IMG", "zimage",
+        backend="direct")
+    imagehub._img_placement_tls_clear()
+    monkeypatch.setattr(imagehub, "svc_alive", lambda _k, timeout=2: True)
+    imagehub._SERVICE_GPUS["zimage"] = [0]
+    with imagehub._img_placement_scope(ctx):
+        assert imagehub._img_group_bind_ctx("zimage") is True
+    n0 = len(renew_calls)
+    # 模拟旧服务停止：release_svc 标记组释放并 stop_keepalive
+    imagehub._img_group_release_svc("zimage")
+    with imagehub._IMG_GROUPS_LOCK:
+        cur = imagehub._IMG_GROUPS["lease-img-a"]
+        assert cur["releasing"] is True
+    # 服务恢复后重新绑定同一租约/服务
+    with imagehub._img_placement_scope(ctx):
+        assert imagehub._img_group_bind_ctx("zimage") is True
+    assert len(renew_calls) == n0 + 1
+    with imagehub._IMG_GROUPS_LOCK:
+        cur = imagehub._IMG_GROUPS["lease-img-a"]
+        assert cur["releasing"] is False and cur["stopping"] is False
+
+
+def test_img_start_renewer_idempotent_for_same_lease(monkeypatch):
+    """重复 bind 同租约不得反复重建续期线程与重置计时。"""
+    monkeypatch.setattr(imagehub, "_img_group_start_renewer",
+                        _REAL_IMG_GROUP_START_RENEWER)
+    created = []
+
+    class _FakeThread:
+        def __init__(self, *a, **k):
+            self.alive = False
+        def start(self):
+            self.alive = True
+            created.append(self)
+        def is_alive(self):
+            return self.alive
+
+    monkeypatch.setattr(imagehub.threading, "Thread", _FakeThread)
+    entry = {"id": "lease-img-ren-idem", "epoch": 1,
+             "expires": time.time() + 1800, "gpus": [0]}
+    old_stop = dict(imagehub._IMG_GROUP_STOP)
+    old_threads = dict(imagehub._IMG_GROUP_THREADS)
+    try:
+        with imagehub._IMG_GROUPS_LOCK:
+            imagehub._IMG_GROUP_STOP.clear()
+            imagehub._IMG_GROUP_THREADS.clear()
+        imagehub._img_group_ensure_renewer(entry)
+        first_ev = imagehub._IMG_GROUP_STOP.get("lease-img-ren-idem")
+        imagehub._img_group_ensure_renewer(entry)
+        assert len(created) == 1
+        assert imagehub._IMG_GROUP_STOP.get("lease-img-ren-idem") is first_ev
+        assert first_ev is not None and not first_ev.is_set()
+    finally:
+        with imagehub._IMG_GROUPS_LOCK:
+            for ev in list(imagehub._IMG_GROUP_STOP.values()):
+                try:
+                    ev.set()
+                except Exception:
+                    pass
+            imagehub._IMG_GROUP_STOP.clear()
+            imagehub._IMG_GROUP_STOP.update(old_stop)
+            imagehub._IMG_GROUP_THREADS.clear()
+            imagehub._IMG_GROUP_THREADS.update(old_threads)

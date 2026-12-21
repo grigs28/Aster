@@ -1163,3 +1163,448 @@ def test_warm_pending_group_ignored_by_yield_apply(monkeypatch, _env):
         assert not ent.get("yielding")
         assert ent.get("warm_pending") is True
         assert ent.get("accepting") is False
+
+
+def test_warm_release_retries_after_lost_center_response(monkeypatch, _env):
+    """中心 release 响应丢失时幂等重试，不得恢复 stale active 阻塞后续放置。"""
+    monkeypatch.setattr(imagehub, "_GROUP_IDLE_RELEASE_S", 15.0)
+    monkeypatch.setenv("IMAGEHUB_GPU_WARM_RELEASE", "1")
+    old_last = dict(imagehub._GPU_LAST_DOMAIN)
+    calls = []
+
+    def center(path, payload, timeout=15):
+        calls.append((path, payload))
+        if len(calls) == 1:
+            raise TimeoutError("lost release response")
+        return {"ok": True}
+
+    monkeypatch.setattr(imagehub, "_center_lease_post", center)
+    try:
+        _tts_entry("lease-lost", (0,))
+        imagehub._tts_lease_put("lease-lost:1")
+        t0 = imagehub._tts_group_snapshot(lease_id="lease-lost")["idle_since"]
+        assert imagehub._tts_idle_release_sweep(now=t0 + 15.0) == 1
+        ent = imagehub._tts_group_snapshot(lease_id="lease-lost")
+        assert ent["warm"] is True and ent["center_released"] is True
+        assert ent["accepting"] is False and ent["warm_pending"] is False
+        assert len(calls) == 2
+        assert all(p == "/api/cluster/lease/release" for p, _ in calls)
+    finally:
+        imagehub._GPU_LAST_DOMAIN.clear()
+        imagehub._GPU_LAST_DOMAIN.update(old_last)
+
+
+def test_stale_warm_entries_cleaned_when_center_marker_expired(
+        monkeypatch, _env):
+    """节点 marker 过期/中心关闭热退租后，sweeper 清理陈旧 warm 并走完整释放。"""
+    monkeypatch.setattr(imagehub, "_GROUP_IDLE_RELEASE_S", 15.0)
+    monkeypatch.setenv("IMAGEHUB_GPU_WARM_RELEASE", "1")
+    imagehub._GPU_WARM_CENTER_SEEN["at"] = 0.0
+    _configure_img(monkeypatch, "zimage", (0,))
+    for _i in range(3):
+        t_entry = _tts_entry("lease-tts-stale", (0,), users=0)
+    with imagehub._TTS_LEASE_CV:
+        ent = imagehub._TTS_GROUPS["lease-tts-stale"]
+        ent.update(warm=True, center_released=True, accepting=False,
+                   idle_since=None)
+    img = _img_entry("lease-img-stale", (0,), users=0)
+    with imagehub._IMG_GROUPS_LOCK:
+        img.update(warm=True, center_released=True, accepting=False,
+                   idle_since=None)
+    asr = _asr_entry("lease-asr-stale", (0,), users=0)
+    with imagehub._ASR_GROUPS_LOCK:
+        asr.update(warm=True, center_released=True, accepting=False,
+                   idle_since=None)
+    assert imagehub._tts_idle_release_sweep() == 1
+    assert imagehub._img_idle_release_sweep() == 1
+    assert imagehub._asr_idle_release_sweep() == 1
+    with imagehub._TTS_LEASE_CV:
+        ent = imagehub._TTS_GROUPS["lease-tts-stale"]
+        assert ent["warm"] is False and ent["center_released"] is False
+        assert ent["releasing"] is True and ent["stopping"] is True
+        assert ent["release_reason"] == "warm_evict"
+    with imagehub._IMG_GROUPS_LOCK:
+        ent = imagehub._IMG_GROUPS["lease-img-stale"]
+        assert ent["warm"] is False and ent["center_released"] is False
+        assert ent["releasing"] is True and ent["stopping"] is True
+        assert ent["release_reason"] == "warm_evict"
+    with imagehub._ASR_GROUPS_LOCK:
+        ent = imagehub._ASR_GROUPS["lease-asr-stale"]
+        assert ent["warm"] is False and ent["center_released"] is False
+        assert ent["releasing"] is True and ent["stopping"] is True
+        assert ent["release_reason"] == "warm_evict"
+    assert [e["id"] for e in _env["tts"]] == ["lease-tts-stale"]
+    assert [e["id"] for e in _env["img"]] == ["lease-img-stale"]
+    assert [e["id"] for e in _env["asr"]] == ["lease-asr-stale"]
+
+
+def test_tts_warm_release_refuses_switch_hold_and_full_releases(
+        monkeypatch, _env):
+    """遗留 switch_hold_tokens 未解除时不得进 warm，应走完整释放链清理。"""
+    monkeypatch.setattr(imagehub, "_GROUP_IDLE_RELEASE_S", 15.0)
+    monkeypatch.setenv("IMAGEHUB_GPU_WARM_RELEASE", "1")
+    old_last = dict(imagehub._GPU_LAST_DOMAIN)
+    monkeypatch.setattr(imagehub, "_center_lease_post",
+                        lambda *a, **k: {"ok": True})
+    try:
+        _tts_entry("lease-hold", (0,))
+        with imagehub._TTS_LEASE_CV:
+            ent = imagehub._TTS_GROUPS["lease-hold"]
+            ent["switch_hold_tokens"] = {
+                "cosyvoice3": {"token": "tok-held", "state": "held"}}
+        imagehub._tts_lease_put("lease-hold:1")
+        t0 = imagehub._tts_group_snapshot(lease_id="lease-hold")["idle_since"]
+        assert imagehub._tts_idle_release_sweep(now=t0 + 15.0) == 1
+        snap = imagehub._tts_group_snapshot(lease_id="lease-hold")
+        assert snap.get("warm") is not True
+        assert snap["accepting"] is False
+        assert snap["stopping"] is True and snap["releasing"] is True
+        assert [e["id"] for e in _env["tts"]] == ["lease-hold"]
+    finally:
+        imagehub._GPU_LAST_DOMAIN.clear()
+        imagehub._GPU_LAST_DOMAIN.update(old_last)
+
+
+def test_img_warm_adopt_respects_pending_yield(monkeypatch, _env):
+    """warm 复用不得无视中心已在 adopt 前下发的 pending yield。"""
+    monkeypatch.setattr(imagehub, "_GROUP_IDLE_RELEASE_S", 15.0)
+    monkeypatch.setenv("IMAGEHUB_GPU_WARM_RELEASE", "1")
+    old_last = dict(imagehub._GPU_LAST_DOMAIN)
+    old_pending = dict(imagehub._NODE_PENDING_YIELDS)
+    _configure_img(monkeypatch, "zimage", (0,))
+    calls = []
+
+    def center(path, payload, timeout=15):
+        calls.append((path, payload))
+        if path == "/api/cluster/lease/adopt":
+            return {"ok": True, "lease_id": "lease-img-new", "epoch": 2,
+                    "server_id": "srv", "domain": "IMG",
+                    "model": payload["model"],
+                    "group_id": payload["group_id"],
+                    "gpus": payload["gpus"],
+                    "workers": payload["workers"],
+                    "mem_budget_mb": payload["mem_budget_mb"],
+                    "expires_at": time.time() + 1800}
+        return {"ok": True}
+
+    monkeypatch.setattr(imagehub, "_center_lease_post", center)
+    monkeypatch.setattr(imagehub, "_node_center_creds",
+                        lambda: ("https://center", "tok"))
+    monkeypatch.setattr(imagehub, "_img_group_bound_service_live",
+                        lambda *a, **k: True)
+    try:
+        _img_entry("lease-img", (0,), users=1)
+        imagehub._img_group_release_ref("lease-img", model="zimage")
+        t0 = imagehub._img_group_snapshot("lease-img")["idle_since"]
+        assert imagehub._img_idle_release_sweep(now=t0 + 15.0) == 1
+        assert imagehub._img_group_snapshot("lease-img")["warm"] is True
+        with imagehub._NODE_PENDING_YIELDS_LOCK:
+            imagehub._NODE_PENDING_YIELDS[
+                ("IMG", "lease-img-new", 2)] = "OCR/mineru"
+        hdr = _placement_headers("IMG", "zimage", (0,),
+                                 placement_id="plc_img_y")
+        with pytest.raises(imagehub._ImgAdoptUncertain):
+            imagehub._img_adopt_placement(_request(hdr), "IMG", "zimage")
+        ent = imagehub._img_group_snapshot("lease-img-new")
+        assert ent is not None
+        assert ent["yielding"] is True
+        assert ent["accepting"] is False
+        assert ent["warm"] is False and ent["center_released"] is False
+    finally:
+        with imagehub._NODE_PENDING_YIELDS_LOCK:
+            imagehub._NODE_PENDING_YIELDS.clear()
+            imagehub._NODE_PENDING_YIELDS.update(old_pending)
+        imagehub._GPU_LAST_DOMAIN.clear()
+        imagehub._GPU_LAST_DOMAIN.update(old_last)
+
+
+def test_img_warm_adopt_same_lease_other_epoch_creates_orphan(
+        monkeypatch, _env):
+    """warm 复用命中同 lease_id 其它 epoch 时必须为新租约建可释放孤儿。"""
+    monkeypatch.setattr(imagehub, "_GROUP_IDLE_RELEASE_S", 15.0)
+    monkeypatch.setenv("IMAGEHUB_GPU_WARM_RELEASE", "1")
+    old_last = dict(imagehub._GPU_LAST_DOMAIN)
+    _configure_img(monkeypatch, "zimage", (0,))
+
+    def center(path, payload, timeout=15):
+        if path == "/api/cluster/lease/adopt":
+            return {"ok": True, "lease_id": "lease-img-new", "epoch": 2,
+                    "server_id": "srv", "domain": "IMG",
+                    "model": payload["model"],
+                    "group_id": payload["group_id"],
+                    "gpus": payload["gpus"],
+                    "workers": payload["workers"],
+                    "mem_budget_mb": payload["mem_budget_mb"],
+                    "expires_at": time.time() + 1800}
+        return {"ok": True}
+
+    monkeypatch.setattr(imagehub, "_center_lease_post", center)
+    monkeypatch.setattr(imagehub, "_node_center_creds",
+                        lambda: ("https://center", "tok"))
+    monkeypatch.setattr(imagehub, "_img_group_bound_service_live",
+                        lambda *a, **k: True)
+    try:
+        _img_entry("lease-img", (0,), users=1)
+        imagehub._img_group_release_ref("lease-img", model="zimage")
+        t0 = imagehub._img_group_snapshot("lease-img")["idle_since"]
+        assert imagehub._img_idle_release_sweep(now=t0 + 15.0) == 1
+        # 另一条同 lease_id 的本地记录（不同 epoch）
+        _img_entry("lease-img-new", (0,), users=1)
+        with imagehub._IMG_GROUPS_LOCK:
+            imagehub._IMG_GROUPS["lease-img-new"]["epoch"] = 1
+        imagehub._img_group_release_ref("lease-img-new", model="zimage")
+        hdr = _placement_headers("IMG", "zimage", (0,),
+                                 placement_id="plc_img_ep")
+        with pytest.raises(imagehub._ImgAdoptUncertain):
+            imagehub._img_adopt_placement(_request(hdr), "IMG", "zimage")
+        orphan = imagehub._img_group_snapshot("lease-img-new")
+        assert orphan is not None
+        # 新 epoch 2 的孤儿记录存在且进入释放重试
+        assert any(
+            str(e.get("id") or "") == "lease-img-new"
+            and int(e.get("epoch") or 0) == 2
+            and e.get("orphan_only") is True
+            for e in _env["img"])
+    finally:
+        imagehub._GPU_LAST_DOMAIN.clear()
+        imagehub._GPU_LAST_DOMAIN.update(old_last)
+
+
+def test_img_release_svc_clears_warm_flags(monkeypatch, _env):
+    """停服/释放路径必须清除 warm/center_released，避免继续被视为可复用热缓存。"""
+    monkeypatch.setenv("IMAGEHUB_GPU_WARM_RELEASE", "1")
+    _configure_img(monkeypatch, "zimage", (0,))
+    img = _img_entry("lease-img-warm", (0,), users=0)
+    with imagehub._IMG_GROUPS_LOCK:
+        img.update(warm=True, center_released=True, accepting=False,
+                   idle_since=None)
+    imagehub._img_group_release_svc("zimage")
+    with imagehub._IMG_GROUPS_LOCK:
+        cur = imagehub._IMG_GROUPS["lease-img-warm"]
+        assert cur["warm"] is False and cur["center_released"] is False
+        assert cur["releasing"] is True and cur["stopping"] is True
+    assert imagehub._img_warm_entries_on_gpus([0]) == []
+
+
+def test_img_keepalive_4xx_does_not_clobber_warm(monkeypatch, _env):
+    monkeypatch.setenv("IMAGEHUB_GPU_WARM_RELEASE", "1")
+    _configure_img(monkeypatch, "zimage", (0,))
+    ent = _img_entry("lease-img-k", (0,), users=0)
+    with imagehub._IMG_GROUPS_LOCK:
+        ent.update(warm=True, center_released=True, accepting=False,
+                   idle_since=None)
+
+    class _Ev:
+        def __init__(self):
+            self.n = 0
+        def wait(self, _t):
+            self.n += 1
+            return self.n > 1
+        def is_set(self):
+            return False
+
+    err = __import__("urllib.error", fromlist=["HTTPError"]).HTTPError(
+        "https://center/api/cluster/lease/renew", 404, "gone", {}, None)
+    monkeypatch.setattr(
+        imagehub, "_center_lease_post",
+        lambda *a, **k: (_ for _ in ()).throw(err))
+    imagehub._img_group_keepalive("lease-img-k", 1, _Ev())
+    with imagehub._IMG_GROUPS_LOCK:
+        cur = imagehub._IMG_GROUPS["lease-img-k"]
+        assert cur["warm"] is True and cur["center_released"] is True
+        assert cur["releasing"] is False and cur["stopping"] is False
+
+
+def test_asr_keepalive_4xx_does_not_clobber_warm(monkeypatch, _env):
+    monkeypatch.setenv("IMAGEHUB_GPU_WARM_RELEASE", "1")
+    ent = _asr_entry("lease-asr-k", (0,), users=0)
+    with imagehub._ASR_GROUPS_LOCK:
+        ent.update(warm=True, center_released=True, accepting=False,
+                   idle_since=None)
+
+    class _Ev:
+        def __init__(self):
+            self.n = 0
+        def wait(self, _t):
+            self.n += 1
+            return self.n > 1
+        def is_set(self):
+            return False
+
+    err = __import__("urllib.error", fromlist=["HTTPError"]).HTTPError(
+        "https://center/api/cluster/lease/renew", 404, "gone", {}, None)
+    monkeypatch.setattr(
+        imagehub, "_center_lease_post",
+        lambda *a, **k: (_ for _ in ()).throw(err))
+    imagehub._asr_group_keepalive("lease-asr-k", 1, _Ev())
+    with imagehub._ASR_GROUPS_LOCK:
+        cur = imagehub._ASR_GROUPS["lease-asr-k"]
+        assert cur["warm"] is True and cur["center_released"] is True
+        assert cur["releasing"] is False and cur["stopping"] is False
+
+
+def test_asr_config_converge_clears_warm_and_releases(monkeypatch, _env):
+    monkeypatch.setenv("IMAGEHUB_GPU_WARM_RELEASE", "1")
+    ent = _asr_entry("lease-asr-cfg", (0,), users=0)
+    with imagehub._ASR_GROUPS_LOCK:
+        ent.update(warm=True, center_released=True, accepting=False,
+                   idle_since=None)
+    monkeypatch.setattr(imagehub, "_cluster_local_server_cfg",
+                        lambda: {"domains": {"ASR": {"enabled": True}}})
+    monkeypatch.setattr(imagehub, "_asr_current_group_shapes",
+                        lambda cfg: {})
+    assert imagehub._asr_groups_converge_config() == 1
+    with imagehub._ASR_GROUPS_LOCK:
+        cur = imagehub._ASR_GROUPS["lease-asr-cfg"]
+        assert cur["warm"] is False and cur["center_released"] is False
+        assert cur["accepting"] is False
+        assert cur["stopping"] is True and cur["releasing"] is True
+        assert cur["release_reason"] == "config_changed"
+    assert [e["id"] for e in _env["asr"]] == ["lease-asr-cfg"]
+
+
+def test_img_new_adopt_pending_yield_creates_releasable_orphan(monkeypatch, _env):
+    """普通新 adopt 命中 pending yield 不得遗留 users=1 活跃账本。"""
+    monkeypatch.setenv("IMAGEHUB_GPU_WARM_RELEASE", "1")
+    old_pending = dict(imagehub._NODE_PENDING_YIELDS)
+    _configure_img(monkeypatch, "zimage", (0,))
+    calls = []
+
+    def center(path, payload, timeout=15):
+        calls.append((path, payload))
+        if path == "/api/cluster/lease/adopt":
+            return {"ok": True, "lease_id": "lease-img-ynew", "epoch": 2,
+                    "server_id": "srv", "domain": "IMG",
+                    "model": payload["model"],
+                    "group_id": payload["group_id"],
+                    "gpus": payload["gpus"],
+                    "workers": payload["workers"],
+                    "mem_budget_mb": payload["mem_budget_mb"],
+                    "expires_at": time.time() + 1800}
+        return {"ok": True}
+
+    monkeypatch.setattr(imagehub, "_center_lease_post", center)
+    monkeypatch.setattr(imagehub, "_node_center_creds",
+                        lambda: ("https://center", "tok"))
+    try:
+        with imagehub._NODE_PENDING_YIELDS_LOCK:
+            imagehub._NODE_PENDING_YIELDS[
+                ("IMG", "lease-img-ynew", 2)] = "OCR/mineru"
+        hdr = _placement_headers("IMG", "zimage", (0,),
+                                 placement_id="plc_img_yn")
+        with pytest.raises(imagehub._ImgAdoptUncertain):
+            imagehub._img_adopt_placement(_request(hdr), "IMG", "zimage")
+        # 不得留下 users=1 的活跃条目；应进入孤儿释放重试
+        with imagehub._IMG_GROUPS_LOCK:
+            entries = list(imagehub._IMG_GROUPS.values())
+        assert not any(
+            int(e.get("users") or 0) > 0 and not e.get("orphan_only")
+            for e in entries)
+        assert any(
+            e.get("orphan_only") is True
+            and str(e.get("id") or "") == "lease-img-ynew"
+            and int(e.get("epoch") or 0) == 2
+            and int(e.get("users") or 0) == 0
+            for e in entries) or any(
+            e.get("orphan_only") is True
+            and str(e.get("id") or "") == "lease-img-ynew"
+            for e in _env["img"])
+    finally:
+        with imagehub._NODE_PENDING_YIELDS_LOCK:
+            imagehub._NODE_PENDING_YIELDS.clear()
+            imagehub._NODE_PENDING_YIELDS.update(old_pending)
+
+
+def test_tts_warm_adopt_respects_pending_yield(monkeypatch, _env):
+    monkeypatch.setattr(imagehub, "_GROUP_IDLE_RELEASE_S", 15.0)
+    monkeypatch.setenv("IMAGEHUB_GPU_WARM_RELEASE", "1")
+    old_last = dict(imagehub._GPU_LAST_DOMAIN)
+    old_pending = dict(imagehub._NODE_PENDING_YIELDS)
+    monkeypatch.setattr(imagehub, "_center_lease_post",
+                        lambda *a, **k: {"ok": True})
+    try:
+        _tts_entry("lease-warm-y", (0,))
+        imagehub._tts_lease_put("lease-warm-y:1")
+        t0 = imagehub._tts_group_snapshot(lease_id="lease-warm-y")["idle_since"]
+        assert imagehub._tts_idle_release_sweep(now=t0 + 15.0) == 1
+        with imagehub._NODE_PENDING_YIELDS_LOCK:
+            imagehub._NODE_PENDING_YIELDS[
+                ("TTS", "lease-tts-new-y", 2)] = "OCR/mineru"
+        meta = {"placement_id": "plc_ty", "request_id": "rty",
+                "attempt_id": "aty", "model": "cosyvoice3",
+                "group_id": _gid("TTS", (0,)), "gpus": [0], "workers": 1,
+                "mem_budget_mb": 0}
+        draft = {"lease_id": "lease-tts-new-y", "epoch": 2,
+                 "expires_at": time.time() + 1800, "domain": "TTS"}
+        with imagehub._TTS_LEASE_CV:
+            ent = imagehub._tts_group_install_adopt_locked(draft, meta, [],
+                                                           "plc_ty")
+        assert ent["yielding"] is True and ent["accepting"] is False
+        assert ent["yielding_to"] == "OCR/mineru"
+    finally:
+        with imagehub._NODE_PENDING_YIELDS_LOCK:
+            imagehub._NODE_PENDING_YIELDS.clear()
+            imagehub._NODE_PENDING_YIELDS.update(old_pending)
+        imagehub._GPU_LAST_DOMAIN.clear()
+        imagehub._GPU_LAST_DOMAIN.update(old_last)
+
+
+def test_asr_warm_adopt_respects_pending_yield(monkeypatch, _env):
+    monkeypatch.setattr(imagehub, "_GROUP_IDLE_RELEASE_S", 15.0)
+    monkeypatch.setenv("IMAGEHUB_GPU_WARM_RELEASE", "1")
+    old_last = dict(imagehub._GPU_LAST_DOMAIN)
+    old_pending = dict(imagehub._NODE_PENDING_YIELDS)
+    monkeypatch.setattr(imagehub, "_center_lease_post",
+                        lambda *a, **k: {"ok": True})
+    try:
+        _asr_entry("lease-asr-warm-y", (0,), users=1)
+        imagehub._asr_group_release_ref("lease-asr-warm-y")
+        t0 = imagehub._asr_group_snapshot("lease-asr-warm-y")["idle_since"]
+        assert imagehub._asr_idle_release_sweep(now=t0 + 15.0) == 1
+        with imagehub._NODE_PENDING_YIELDS_LOCK:
+            imagehub._NODE_PENDING_YIELDS[
+                ("ASR", "lease-asr-new-y", 2)] = "OCR/mineru"
+        meta = {"placement_id": "plc_ay", "request_id": "ray",
+                "attempt_id": "aay", "model": "qwen3-asr-1.7b",
+                "group_id": _gid("ASR", (0,)), "gpus": [0], "workers": 1,
+                "mem_budget_mb": 0}
+        draft = {"lease_id": "lease-asr-new-y", "epoch": 2,
+                 "expires_at": time.time() + 1800, "domain": "ASR"}
+        with imagehub._ASR_GROUPS_LOCK:
+            ent = imagehub._asr_group_install_adopt_locked(draft, meta)
+        assert ent["yielding"] is True and ent["accepting"] is False
+        assert ent["yielding_to"] == "OCR/mineru"
+    finally:
+        with imagehub._NODE_PENDING_YIELDS_LOCK:
+            imagehub._NODE_PENDING_YIELDS.clear()
+            imagehub._NODE_PENDING_YIELDS.update(old_pending)
+        imagehub._GPU_LAST_DOMAIN.clear()
+        imagehub._GPU_LAST_DOMAIN.update(old_last)
+
+
+def test_asr_keepalive_backoff_capped_by_remaining_ttl(monkeypatch, _env):
+    ent = _asr_entry("lease-asr-bo", (0,), users=0)
+    with imagehub._ASR_GROUPS_LOCK:
+        ent["expires"] = time.time() + 60.0
+
+    class _Ev:
+        def __init__(self):
+            self.waits = []
+            self.calls = 0
+        def wait(self, t):
+            self.waits.append(t)
+            self.calls += 1
+            return self.calls >= 2
+        def is_set(self):
+            return False
+
+    err = __import__("urllib.error", fromlist=["HTTPError"]).HTTPError(
+        "https://center/api/cluster/lease/renew", 500, "err", {}, None)
+    monkeypatch.setattr(
+        imagehub, "_center_lease_post",
+        lambda *a, **k: (_ for _ in ()).throw(err))
+    ev = _Ev()
+    imagehub._asr_group_keepalive("lease-asr-bo", 1, ev)
+    assert len(ev.waits) >= 2
+    assert ev.waits[0] <= 21.0
+    assert ev.waits[1] <= 35.0 and ev.waits[1] < 60.0

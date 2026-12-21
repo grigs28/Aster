@@ -5506,3 +5506,176 @@ def test_unblock_auth_403_fail_closed_vs_unknown_token_clears(monkeypatch):
     assert [c for c in center_calls if c[0].endswith("/release")] == [
         ("/api/cluster/lease/release",
          {"lease_id": "lease-dom", "epoch": 7, "domain": "TTS"})]
+
+
+def test_async_job_releases_duplicate_same_lease_tokens(monkeypatch):
+    """同租约主/额外 placement 引用同一 token 时，异步任务必须按次数 put。"""
+    _configure_two_gateway_models(monkeypatch)
+    gid = _group_id("indextts2", [0])
+    meta = {"placement_id": "plc_dup", "request_id": "rdup",
+            "attempt_id": "adup", "model": "indextts2",
+            "group_id": gid, "gpus": [0], "workers": 1,
+            "mem_budget_mb": 0}
+    with imagehub._TTS_LEASE_CV:
+        ent = imagehub._tts_group_new_entry_locked(
+            "lease-dup", 1, time.time() + 1800, meta,
+            [{"port": 5570, "gpu": 0}], users=2)
+    class _FakeThread:
+        def __init__(self, *a, **k):
+            pass
+        def start(self):
+            pass
+    monkeypatch.setattr(imagehub.threading, "Thread", _FakeThread)
+    job = {
+        "id": "job-dup", "status": "queued", "owner": "u:a",
+        "kind": "compare", "grp": "g", "text": "hi", "language": "Auto",
+        "items": [{"model": "indextts2", "kind": "preset",
+                   "voice_id": None, "speaker": "V", "name": "v",
+                   "status": "queued"}],
+        "group_token": "lease-dup:1", "extra_tokens": ["lease-dup:1"],
+        "record_owner": "u:a", "record_is_admin": False,
+    }
+    out = imagehub._tts_job_submit(job, "u:a")
+    assert imagehub._tts_job_group_tokens[out["job_id"]] == [
+        "lease-dup:1", "lease-dup:1"]
+    monkeypatch.setattr(imagehub, "_tts_job_item",
+                        lambda kind, job, it: (b"RIFF", "custom", "V", "lbl"))
+    monkeypatch.setattr(imagehub, "_tts_save_result",
+                        lambda *a, **k: ("jid-dup", "f.wav"))
+    imagehub._tts_synth_worker(out["job_id"])
+    with imagehub._TTS_LEASE_CV:
+        cur = imagehub._tts_group_lookup_locked("lease-dup", 1)
+        assert cur is not None and cur["users"] == 0
+    imagehub._tts_synth_jobs.pop(out["job_id"], None)
+
+
+def test_gateway_item_paths_use_switch_session(monkeypatch, tmp_path):
+    """设计/克隆/合成网关模型 item 必须走切换会话并登记 active。"""
+    switched, ended = [], []
+    mark = {"id": "lease-gw-item", "epoch": 1, "model": "cosyvoice3"}
+    monkeypatch.setattr(
+        imagehub, "_tts_group_switch_to_gateway_model",
+        lambda entry, model, timeout=None: (
+            switched.append((entry, model)) or mark))
+    monkeypatch.setattr(imagehub, "_tts_group_end_model_active",
+                        lambda m: ended.append(m))
+    g = {"id": "lease-gw-item", "epoch": 1,
+         "group_id": _group_id("cosyvoice3", [0]),
+         "model": "cosyvoice3", "gpus": [0]}
+    monkeypatch.setattr(imagehub, "_tts_item_group",
+                        lambda model, group, group_map=None: g)
+    monkeypatch.setattr(imagehub, "_gw_post",
+                        lambda *a, **k: (200, b"WAV"))
+    monkeypatch.setattr(imagehub, "_gw_register_wav_group",
+                        lambda *a, **k: "vgid")
+    monkeypatch.setattr(imagehub, "_gw_register_voice_group",
+                        lambda *a, **k: "vgid")
+    out = imagehub._tts_design_item("cosyvoice3", "hi", "Auto", "desc", group=g)
+    assert out[0] == b"WAV"
+    out2 = imagehub._tts_clone_item(
+        "cosyvoice3", "hi", "Auto", b"RIFF", "", False, group=g)
+    assert out2[0] == b"WAV"
+    ref = tmp_path / "ref.wav"
+    ref.write_bytes(b"RIFF")
+    monkeypatch.setattr(imagehub, "_load_voice",
+                        lambda vid: {"id": vid, "ref_audio": str(ref),
+                                     "name": "v", "ref_text": ""})
+    monkeypatch.setattr(imagehub, "_tts_voice_meta_visible",
+                        lambda *a, **k: True)
+    item = imagehub.TTSSynthItem(model="cosyvoice3", kind="preset",
+                                 voice_id="v1")
+    out3 = imagehub._tts_synth_item(item, "hi", "Auto", group=g)
+    assert out3[0] == b"WAV"
+    assert len(switched) == 3
+    assert all(entry is g for entry, _ in switched)
+    assert [m["id"] for m in ended] == ["lease-gw-item"] * 3
+
+
+def test_release_profiles_preserve_unconfirmed_hold_scope(monkeypatch):
+    """held=False 的旧 hold token scope 不随配置形状变化，避免 409 死锁。"""
+    entry = {
+        "id": "lease-scope", "epoch": 1, "group_id": "grp", "gpus": [0],
+        "used_profiles": {"indextts2": {
+            "workers": 4, "mem_budget_mb": 512, "worker_specs": []}},
+        "hold_tokens": {"indextts2": {
+            "token": "tok-old", "held": False,
+            "scope": {"model": "indextts2", "group_id": "grp",
+                      "gpus": [0], "workers": 2, "mem_budget_mb": 100}}},
+    }
+    monkeypatch.setattr(imagehub, "_cluster_local_server_cfg",
+                        lambda: {"servers": []})
+    monkeypatch.setattr(imagehub, "_tts_current_group_shapes",
+                        lambda cfg: {("grp", (0,)): {
+                            "indextts2": {"workers": 8,
+                                          "mem_budget_mb": 999,
+                                          "worker_specs": []}}})
+    monkeypatch.setattr(imagehub, "_tts_local_worker_specs_for_gpus",
+                        lambda gpus: [])
+    prof = imagehub._tts_release_model_profiles(entry)["indextts2"]
+    assert prof["workers"] == 2 and prof["mem_budget_mb"] == 100
+
+
+def test_qwen_fast_path_waits_switch_lock(monkeypatch):
+    """qwen 快路径必须与网关模型切换共用组切换锁，不能并发准入。"""
+    _configure_model(monkeypatch, "qwen3-tts", [0], {"0": 1}, 1)
+    monkeypatch.setattr(imagehub, "TTS_WORKERS",
+                        [{"port": 5570, "gpu": 0}])
+    meta = {"placement_id": "plc_qlock", "request_id": "rql",
+            "attempt_id": "aql", "model": "qwen3-tts",
+            "group_id": _group_id("qwen3-tts", [0]), "gpus": [0],
+            "workers": 1, "mem_budget_mb": 0}
+    with imagehub._TTS_LEASE_CV:
+        ent = imagehub._tts_group_new_entry_locked(
+            "lease-qlock", 1, time.time() + 1800, meta,
+            [{"port": 5570, "gpu": 0}], users=1)
+    monkeypatch.setattr(imagehub, "_wait_asr_idle",
+                        lambda timeout, gpus=None: True)
+    monkeypatch.setattr(imagehub, "_wait_image_idle",
+                        lambda timeout, gpus=None: True)
+    monkeypatch.setattr(imagehub, "_arbiter_acquire", lambda t: True)
+    monkeypatch.setattr(imagehub, "_arbiter_release", lambda: None)
+    monkeypatch.setattr(imagehub, "_asr_active_on_gpus", lambda gpus: 0)
+    monkeypatch.setattr(imagehub, "_asr_groups_users_on_gpus", lambda gpus: 0)
+    monkeypatch.setattr(imagehub, "_tts_all_ready", lambda specs=None: True)
+    monkeypatch.setattr(imagehub, "_tts_group_other_models_idle",
+                        lambda entry, model: True)
+    lock = imagehub._tts_group_switch_lock(ent)
+    acquired, release_ev = threading.Event(), threading.Event()
+
+    def _holder():
+        with lock:
+            acquired.set()
+            release_ev.wait(2.0)
+    holder = threading.Thread(target=_holder, daemon=True)
+    holder.start()
+    assert acquired.wait(1.0)
+    try:
+        view = imagehub._tts_entry_view(ent, "qwen3-tts")
+        assert imagehub._tts_group_begin_request(0.12, view) is False
+        assert "切换锁超时" in (imagehub._tts.get("error") or "")
+        with imagehub._TTS_LEASE_CV:
+            cur = imagehub._tts_group_lookup_locked("lease-qlock", 1)
+            assert cur["active"] == 0
+    finally:
+        release_ev.set()
+        holder.join(1.0)
+
+
+def test_legacy_yielding_keepalive_releasing_last_put_starts_release(monkeypatch):
+    """legacy yielding 租约在 keepalive 4xx 标记 releasing 后，最后 put 推进释放。"""
+    with imagehub._TTS_LEASE_CV:
+        imagehub._TTS_LEASE.update({
+            "id": "lease-legacy-y", "epoch": 1, "users": 1,
+            "yielding": True, "releasing": True,
+            "release_token": "lease-legacy-y:1",
+            "idle_since": None, "holding": False, "acquiring": False,
+        })
+    started = []
+    monkeypatch.setattr(
+        imagehub, "_tts_lease_start_release_retry",
+        lambda lid, ep: started.append((lid, ep)))
+    imagehub._tts_lease_put("lease-legacy-y:1")
+    assert started == [("lease-legacy-y", 1)]
+    with imagehub._TTS_LEASE_CV:
+        assert imagehub._TTS_LEASE["users"] == 0
+        assert imagehub._TTS_LEASE["releasing"] is True

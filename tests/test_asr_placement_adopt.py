@@ -900,3 +900,69 @@ def test_asr_unsupported_endpoints_reject_placement(monkeypatch):
         imagehub.api_asr_models(req)
     assert ei.value.status_code == 400
     assert ei.value.placement_id == pid
+
+
+def test_asr_start_renewer_idempotent_for_same_lease(monkeypatch):
+    """持续 adopt 同一租约不得每次重置续期线程（否则 600s 等待永不执行）。"""
+    monkeypatch.setattr(imagehub, "_asr_group_start_renewer",
+                        _REAL_START_RENEWER)
+    created = []
+
+    class _FakeThread:
+        def __init__(self, *a, **k):
+            self.alive = False
+        def start(self):
+            self.alive = True
+            created.append(self)
+        def is_alive(self):
+            return self.alive
+
+    monkeypatch.setattr(imagehub.threading, "Thread", _FakeThread)
+    entry = {"id": "lease-ren-idem", "epoch": 1,
+             "expires": time.time() + 1800, "group_id": "grp",
+             "gpus": [0], "state_gen": 0}
+    old_stop = dict(imagehub._ASR_GROUP_STOP)
+    old_threads = dict(imagehub._ASR_GROUP_THREADS)
+    try:
+        with imagehub._ASR_GROUPS_LOCK:
+            imagehub._ASR_GROUP_STOP.clear()
+            imagehub._ASR_GROUP_THREADS.clear()
+        imagehub._asr_group_start_renewer(entry)
+        first_ev = imagehub._ASR_GROUP_STOP.get("lease-ren-idem")
+        imagehub._asr_group_start_renewer(entry)
+        assert len(created) == 1
+        assert imagehub._ASR_GROUP_STOP.get("lease-ren-idem") is first_ev
+        assert first_ev is not None and not first_ev.is_set()
+    finally:
+        with imagehub._ASR_GROUPS_LOCK:
+            for ev in list(imagehub._ASR_GROUP_STOP.values()):
+                try:
+                    ev.set()
+                except Exception:
+                    pass
+            imagehub._ASR_GROUP_STOP.clear()
+            imagehub._ASR_GROUP_STOP.update(old_stop)
+            imagehub._ASR_GROUP_THREADS.clear()
+            imagehub._ASR_GROUP_THREADS.update(old_threads)
+
+
+def test_asr_keepalive_waits_remaining_ttl_fraction():
+    """续期等待应按剩余 TTL/3 提前续租，临近过期时不等 600s。"""
+    entry = {"id": "lease-ttl", "epoch": 1,
+             "expires": time.time() + 30.0, "group_id": "grp",
+             "gpus": [0], "state_gen": 0}
+    with imagehub._ASR_GROUPS_LOCK:
+        imagehub._ASR_GROUPS["lease-ttl"] = entry
+
+    class _Ev:
+        def __init__(self):
+            self.t = None
+        def wait(self, t):
+            self.t = t
+            return True
+        def is_set(self):
+            return False
+    ev = _Ev()
+    imagehub._asr_group_keepalive("lease-ttl", 1, ev)
+    assert ev.t is not None
+    assert 5.0 <= ev.t <= 15.0
