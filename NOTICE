@@ -4,7 +4,8 @@ ImageHub
 - 现象/根因：0.40.34 上线后 TTS 空闲约 120s 被网关 `/api/unload` 完整释放（中心 release 404）；原因是 sweeper 将中心 `X-Aster-Gpu-Warm` placement 标记 120s 自然过期误判为关闭热退租，且 >120s 长任务完成后也无法进入 warm。
 - 修复：中心心跳按节点请求头 `X-Aster-Want-Gpu-Warm: 1` 返回显式 `gpu_warm_release: bool`（不改心跳 payload，旧节点/旧测试响应形状不变）；节点 `_gpu_note_center_warm_flag` 记录 30s TTL 显式 flag，心跳 5s 刷新；`_gpu_warm_release_effective()` 优先显式 flag，旧中心回退 120s placement marker。新增 `_gpu_warm_release_explicitly_disabled()`：TTS/IMG/ASR sweeper 仅在本机/中心显式关闭或 TTS switch_hold_tokens 残留时清理 warm 走完整释放；marker 自然过期保留热缓存。中心单侧关闭 flag 且无新流量时心跳 <=5s 传播 false 后收敛陈旧 warm；有新 placement 时 adopt 前同步驱逐陈旧 warm。
 - 改动范围：`app.py`（`APP_VERSION=0.40.35`/`APP_BUILD=2026-12-21`）、`tests/test_group_idle_release.py`、`docs/四域租约审查与修复-2026-12-21.md` §5、`docs/GPU热退租-2026-12-20.md` §15、`docs/INDEX.md`、`README.md`；仅 Aster 侧，未改 Agent/外部控制器。
-- 审查/测试：独立审查三轮（两轮发现中心单侧关闭驻留/长任务 marker 过期 + 心跳响应形状兼容），最终 Approved；完整 pytest `10 failed / 2204 passed / 637 subtests`（10 项既有基线：library_perf 2、tts_bff 2、tts_history 6；无新增失败）。部署记录待维护窗口后补录。
+- 审查/测试：独立审查三轮（两轮发现中心单侧关闭驻留/长任务 marker 过期 + 心跳响应形状兼容），最终 Approved；完整 pytest `10 failed / 2204 passed / 637 subtests`（10 项既有基线：library_perf 2、tts_bff 2、tts_history 6；无新增失败）。
+- 部署：维护窗口 `/tmp/aster-win-QMF7Ya`（engage --no-ocr-block → 连续 3 次空闲 → 71/70/50 部署 `app.py` → verify → release）；备份各机 `app.py.bak-20261221-0.40.34-before-19cc857`；三机 sha256 `7864ce87075c3673f5b77fd51181545e73b3003a160d42b1d10b6d3b794ff1b5` 与本地一致；中心 `/api/status` version=0.40.35、busy=false、leases=[]、四域 stopped；70/71 `/api/status` version=0.40.35、busy=false、四域 stopped、tts stopped；release 后 srv-70/srv-d314847b drain=false。回滚：恢复三机 `.bak-20261221-0.40.34-before-19cc857` 并重启（同窗口）。
 
 2026-12-21  v0.40.34 四域（IMG/VID/TTS/ASR）租约代码审查与修复：
 - 共享：`_center_release_lease_with_retry` 对 warm release 中心接口幂等重试（404 视为成功、4xx 立即失败、传输/5xx 重试一次）；TTS/IMG/ASR sweeper 在中心 warm flag/节点 marker 失效时清理 stale warm 走完整释放；IMG/ASR keepalive 4xx 增加 warm/warm_pending 保护。
