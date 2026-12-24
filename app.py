@@ -81,8 +81,8 @@ except ImportError:
     # 中心 50 不部署节点 TTS 包；节点缺失该能力时停止路径必须失败关闭。
     safe_kill = None
 
-APP_VERSION = "0.40.35"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
-APP_BUILD = "2026-12-21"
+APP_VERSION = "0.40.36"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_BUILD = "2026-12-24"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
 # 域级 GPU 组统一空闲退租宽限期（秒）：整组无在途引用/执行后等待该时长，
@@ -21729,6 +21729,80 @@ except (TypeError, ValueError):
     _CLUSTER_ADOPTED_PLACEMENT_TTL_S = max(_CLUSTER_PLACEMENT_TTL_S, 7200.0)
 
 
+def _placement_candidate_identity(candidate):
+    try:
+        gpus = tuple(sorted(int(g) for g in (candidate.get("gpus") or [])
+                            if not isinstance(g, bool)))
+    except (TypeError, ValueError):
+        gpus = ()
+    return (str(candidate.get("server_id") or ""),
+            str(candidate.get("group_id") or ""), gpus)
+
+
+def _placement_candidate_is_warm(candidate):
+    """同域同模型可复用热缓存：无 active 租约、已加载、实际卡等于组卡且空闲。"""
+    if not isinstance(candidate, dict):
+        return False
+    if candidate.get("hot") is True or candidate.get("loaded") is not True:
+        return False
+    if candidate.get("available") is not True:
+        return False
+    try:
+        if int(candidate.get("active") or 0) != 0:
+            return False
+        if int(candidate.get("queue") or 0) != 0:
+            return False
+        actual = tuple(sorted(int(g) for g in
+                              (candidate.get("actual_gpus") or [])
+                              if not isinstance(g, bool)))
+        gpus = tuple(sorted(int(g) for g in (candidate.get("gpus") or [])
+                            if not isinstance(g, bool)))
+    except (TypeError, ValueError):
+        return False
+    return bool(gpus) and actual == gpus
+
+
+def _placement_state_priority_order(candidates, dom, model, scope=None):
+    """按租约状态优先排序：活跃租约未达 work 数 → 热缓存已加载组 → 固定轮转。
+
+    - 已有 active 租约且累计投放 work 数未达 effective_workers（沿用共享
+      cycle 的按模型 used_map）：优先继续投放该组，复用同租约；串行完成仍
+      按 work 数推进/轮转，不会因实时占用归零永久固定单组；
+    - 无上述组或 active 组已达 work 数：同域无租约、已加载且空闲的热缓存组
+      优先于冷组，复用已加载模型/显存；
+    - 其余保持原 _placement_cycle_order 固定组顺序/work 循环作为兜底。
+    """
+    base = _placement_cycle_order(candidates, dom, model, scope)
+    if not base:
+        return []
+    last, last_used, _last_key = _placement_cycle_snapshot(
+        dom, model, scope)
+    active_open = []
+    warm = []
+    for c in base:
+        if not isinstance(c, dict):
+            continue
+        if c.get("hot") is True:
+            try:
+                ew = int(c.get("effective_workers") or 0)
+                ckey = (str(c.get("server_id") or ""),
+                        str(c.get("group_id") or ""))
+            except (TypeError, ValueError):
+                ew = 0
+                ckey = None
+            if ew > 0 and last == ckey and int(last_used or 0) < ew:
+                active_open.append(c)
+        elif _placement_candidate_is_warm(c):
+            warm.append(c)
+    if not active_open and not warm:
+        return base
+    priority = active_open + warm
+    seen = {_placement_candidate_identity(c) for c in priority}
+    rest = [c for c in base
+            if _placement_candidate_identity(c) not in seen]
+    return priority + rest
+
+
 def _placement_candidates_for(domain, model, input_servers, now):
     return _cluster_placement_candidates(
         domain, model, now=now, input_servers=input_servers)
@@ -22523,6 +22597,10 @@ def _cluster_placement_candidates(domain, model, *, now=None,
     0.40.12：不再按 active/inflight 容量过滤或复杂排序；所有可用组始终
     返回，按 server_id → GPU → group_id 稳定顺序、每组 work 数循环排列，由节点队列
     承担排队执行。未接模型心跳（无 models 或全部非法/过期）返回空。
+    0.40.36：返回前按租约状态优先排序——当前 cycle 组存在 active 租约且
+    按模型 used_map 累计投放未达 effective_workers（work 数）的组优先；
+    无此类组或已满时，同域无 active 租约、loaded=true 且空闲（active/queue=0、
+    actual_gpus==组卡）的已退租未卸载热缓存组优先；其余保留固定组循环兜底。
     """
     dom = str(domain or "").upper()
     if dom not in _CLUSTER_DOMAINS:
@@ -22722,7 +22800,8 @@ def _cluster_placement_candidates(domain, model, *, now=None,
                                 if cycle_scope is not None else None),
             })
         candidates.extend(server_candidates)
-    return _placement_cycle_order(candidates, dom, model, cycle_scope)
+    return _placement_state_priority_order(
+        candidates, dom, model, cycle_scope)
 
 
 def _cluster_multi_server_ready(domain, now=None):

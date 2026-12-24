@@ -1,5 +1,7 @@
 # Aster（原 ImageHub）
 
+> 2026-12-24：**0.40.36 中心租约状态优先级（独立审查 Approved；完整 pytest `10 failed / 2210 passed / 637 subtests`，10 项既有基线；代码待维护窗口部署）**：同域请求先看状态——active 租约未到 work 数（共享 cycle `used_map < effective_workers`）优先继续投放；active 已满或无 active 时，优先给已退租未卸载显存的热缓存组（`hot` 非 True、`loaded=true`、`available=true`、`active=0/queue=0`、`actual_gpus==组卡`）；其余按原固定组顺序/work 循环兜底。详见 NOTICE、`docs/中心租约状态优先级-2026-12-24.md`。
+
 > 2026-12-21：**0.40.35 已部署 50/71/70（代码 HEAD `19cc857`，`APP_VERSION=0.40.35`；独立审查最终 Approved；完整 pytest `10 failed / 2204 passed / 637 subtests`，10 项既有基线）**：修复 0.40.34 sweeper 把中心 placement 标记 120s 自然过期误判为关闭热退租导致 TTS 空闲约 120s 被完整释放；改为中心心跳通过 `X-Aster-Want-Gpu-Warm: 1` 响应头显式返回 `gpu_warm_release` bool（旧响应形状不变），节点 30s TTL 优先使用、旧中心回退 marker；仅本机/中心显式关闭或 TTS switch hold 残留时清理 warm；>120s 长任务仍可进入 warm。维护窗口 `/tmp/aster-win-QMF7Ya` 部署三机，sha256 `7864ce87075c3673f5b77fd51181545e73b3003a160d42b1d10b6d3b794ff1b5` 一致，中心/节点 version=0.40.35、busy=false、leases=[]，release 后 drain=false。详见 NOTICE、`docs/四域租约审查与修复-2026-12-21.md` §5 与 `docs/GPU热退租-2026-12-20.md` §15。
 
 > 2026-12-21：**0.40.34 已部署 50/71/70（代码 HEAD `0b7a568`，`APP_VERSION=0.40.34`；3 位独立审查代理复审 Approved；完整 pytest `10 failed / 2200 passed / 637 subtests`，10 项既有基线）**：修复四域（IMG/VID/TTS/ASR）租约代码审查缺陷——共享 warm release 响应丢失重试与 stale warm 清理、keepalive warm 保护；TTS 异步 job 重复 token 引用泄漏、网关模型路径切换/active 记账、hold token/scope/qwen 切换锁/pending yield；IMG/VID pending yield 孤儿、bind 续期补启与幂等、warm 孤儿/warm 清理；ASR renewer 幂等与 TTL 退避、跨域 mark fail-closed、配置收敛。维护窗口 `/tmp/aster-win-GADRpW` 部署 71/70/50，三机 sha256 `1305b8884660d88e31068a693f0c85e569874dc86554e7e3feac283a95663aef` 一致，中心 version=0.40.34/busy=false/leases=[]，节点 0.40.34/四域 stopped，release 后 drain=false。详见 `docs/四域租约审查与修复-2026-12-21.md`、NOTICE 与 `docs/GPU热退租-2026-12-20.md` §14。
@@ -51,7 +53,7 @@
 > Aster：中心调度 + 多机 Agent + IMG/VID/TTS/ASR/OCR/PADDLEOCR 各域的统一内容平台（原 ImageHub）；域数量不固定。
 > 支持两条执行后端：**直连 diffusers 服务**（推荐）或 **ComfyUI**；ImageHub 负责后端切换、模型驻留调度、并发排队、历史记录与鉴权。
 
-![version](https://img.shields.io/badge/version-0.40.35-blue)
+![version](https://img.shields.io/badge/version-0.40.36-blue)
 
 > 2026-12-17：**0.39.87 已部署 50/71/70（2026-12-17 21:30；Task 9b ASR 按卡分组运行，含 0.39.86 任务 10、Task 11 final fix、VID 禁用行修复与 `f3b079c` 域禁用校验；代码 HEAD `f3b079c`）**：0.39.86 未单独部署、随 0.39.87 上线；任务 10 业务路由已上线（受管域按模型级候选/中心放置）；三侧终审 Approved。最终完整 pytest（`f3b079c`）10 failed / 1754 passed / 598 subtests（既有基线 10：library_perf 2、tts_bff 2、tts_history 6；`tests/test_cluster_config_ocr_ui.py` 31 passed），矩阵 248 行（BFF 205）通过；openGauss 只回滚探针通过零残留。部署后 70+71 ASR 3 卡候选就绪（70 GPU0/1 共 10 组 + 71 GPU0 5 组全部 `available=true`）、70+71 TTS 各 12 模型 `available=true`；OCR/PADDLEOCR 外部 MinerU/PADDLEOCR/Agent 未接入，新命名空间按设计返回 503，不宣称 OCR/PA 多机上线。详见 `docs/superpowers/plans/2026-12-17-multi-server-placement.md` 与 `docs/ASR多卡按组运行与租约容量规则-2026-12-17.md`。
 >

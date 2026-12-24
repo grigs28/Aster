@@ -45,6 +45,7 @@
 | 集群 TTS 队列显示（0.40.14） | 中心 UI 顶部队列展示改为 `TTS 运行 X · 等待 Y`（X/Y 为全部启用 TTS 节点本地网关 target 的 active/waiting 聚合，跨节点同名 group 以 `@server_id` 区分）；中心 `/api/status` 经 Agent 读取各节点 BFF 本地 `tts_queue` 聚合，不再只展示单节点快照；节点本地 UI 仍展示本机队列 |
 | 放置去重（0.40.13） | 移除持久化 `cluster_placement_attempts` 防重放历史写入/查询与 per-owner/global 累计配额（旧表不再读写，遗留行不参与准入）；仅保留 `PlacementManager` 内存中对未终态 placement（WAITING/DISPATCHING/DOMAIN_OWNED）的同 `(owner, request_id, attempt_id)` / 同 `request_id` 去重（并发 409）；节点 `placement_id` adopt 幂等与对象授权语义保持；重复请求/终态后同 ID 允许重复执行（重复就重复），无 429 累计限制 |
 | 统一循环投放（0.40.12；0.40.17 游标域级共享） | 所有域（TTS/IMG/VID/ASR/OCR/PADDLEOCR）统一：中心只保留基础健康/资格过滤（启用、非 drain、Agent/token、心跳新鲜与能力、形状/GPU、输入位置、跨域卡占用）；不再按本域组 active/inflight 容量在中心截留请求。候选按稳定固定顺序（`server_id → gpus → group_id`）排序，每组连续分配其 `effective_workers`（work 数）个后切下一组并循环（如 3 组各 2 work、18 并发 → 每组 6 个全部立即下发），节点自身队列负责排队与实际并发；**0.40.17 起** cycle 游标按 `(domain, scope)` 共享位置，按模型 `used_map` 计数，切组步长使用当前请求模型的 `effective_workers`；没有可用租约/候选仍保持等待；全部卡被 TTS 活跃租约占满时 IMG 请求等待释放，不抢占、不直接报错 |
+| 0.40.36 状态优先级（现行） | 先按租约状态优先排序，再以固定组顺序/work 循环兜底：① 当前 cycle 组存在 active 租约且按模型 `used_map` 累计投放未达 `effective_workers`（work 数）→ 优先继续投放该组；② active 未满组不存在或已达 work 数 → 同域 `hot` 非 True、`loaded=true`、`available=true`、`active=0`、`queue=0`、`actual_gpus==组卡` 的已退租未卸载热缓存组优先；③ 其余保持固定组顺序循环。硬过滤（drain/reserved/input_servers/exclude/71 GPU0 优先级等）仍先行。详见 [中心租约状态优先级](中心租约状态优先级-2026-12-24.md) |
 
 ## 3. 当前现状（0.39.89–0.39.93 已部署，2026-12-18）
 

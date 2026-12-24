@@ -661,5 +661,127 @@ class PlacementCapacityTests(CapacityBase):
             imagehub._cluster_placement_candidates("ASR", MODEL), [])
 
 
+
+
+class PlacementStatePriorityTests(CapacityBase):
+    def _mark_warm_loaded(self, sid, gpu=0):
+        gid = placement.make_group_id("ASR", [int(gpu)])
+        with imagehub._cluster_cv:
+            st = imagehub._cluster_status[(sid, "ASR")]
+            for m in st.get("models") or []:
+                if m.get("group_id") == gid:
+                    m["loaded"] = True
+                    m["actual_gpus"] = [int(gpu)]
+                    m["active"] = 0
+                    m["queue"] = 0
+                    m["available"] = True
+            st["updated"] = time.time()
+
+    def test_warm_loaded_group_preferred_when_no_active_lease(self):
+        # 固定顺序中 srv-ai01 在前；srv-ai02 已退租未卸载（loaded=true 无租约）
+        # 应优先给热缓存组
+        self._add_asr_server("srv-ai01", gpus=(0,), per_card=4)
+        self._add_asr_server("srv-ai02", gpus=(0,), per_card=4)
+        self._mark_warm_loaded("srv-ai02")
+        cands = imagehub._cluster_placement_candidates("ASR", MODEL)
+        self.assertEqual([c["server_id"] for c in cands],
+                         ["srv-ai02", "srv-ai01"])
+        res = asyncio.run(imagehub._cluster_place(
+            "ASR", MODEL, "user:warm", wait_s=0.5))
+        self.assertEqual(res["server_id"], "srv-ai02")
+        self.assertTrue(res["created_new_group"])
+
+    def test_active_open_lease_preferred_over_warm_then_warm_after_full(self):
+        # 1) srv-ai01 已有 active 租约且未到 work 数(4)：优先继续给它
+        # 2) 达到 work 数后：优先给 srv-ai02 热缓存组而不是轮转/冷组
+        self._add_asr_server("srv-ai01", gpus=(0,), per_card=4)
+        self._add_asr_server("srv-ai02", gpus=(0,), per_card=4)
+        # 先在无热缓存时放置 1 个，建立 srv-ai01 active 租约（work 未满）
+        p0 = asyncio.run(imagehub._cluster_place(
+            "ASR", MODEL, "user:open0", wait_s=0.5))
+        self.assertEqual(p0["server_id"], "srv-ai01")
+        self._mark_warm_loaded("srv-ai02")
+        cands = imagehub._cluster_placement_candidates("ASR", MODEL)
+        self.assertEqual(cands[0]["server_id"], "srv-ai01")
+        self.assertGreater(cands[0]["remaining_capacity"], 0)
+        self.assertEqual(cands[1]["server_id"], "srv-ai02")
+        # active 租约未到 work 数：继续给 srv-ai01 直到满（再放置 3 个）
+        rest = self._places(3, wait_s=0.8, owner_prefix="open")
+        self.assertTrue(all(isinstance(r, dict) for r in rest), rest)
+        self.assertTrue(all(r["server_id"] == "srv-ai01" for r in rest))
+        cands = imagehub._cluster_placement_candidates("ASR", MODEL)
+        self.assertEqual(cands[0]["server_id"], "srv-ai02")
+        self.assertEqual(cands[0]["loaded"], True)
+        # srv-ai01 已满 → srv-ai02 热缓存组优先于固定轮转
+        more = self._places(1, wait_s=0.8, owner_prefix="spill")
+        self.assertIsInstance(more[0], dict)
+        self.assertEqual(more[0]["server_id"], "srv-ai02")
+        self.assertTrue(more[0]["created_new_group"])
+
+    def test_warm_group_not_preferred_when_loaded_but_active(self):
+        # loaded=true 但 active>0（非空闲退租态）不算热缓存；仍按固定顺序
+        self._add_asr_server("srv-ai01", gpus=(0,), per_card=4)
+        self._add_asr_server("srv-ai02", gpus=(0,), per_card=4)
+        self._mark_warm_loaded("srv-ai02")
+        with imagehub._cluster_cv:
+            st = imagehub._cluster_status[("srv-ai02", "ASR")]
+            st["models"][0]["active"] = 1
+            st["updated"] = time.time()
+        cands = imagehub._cluster_placement_candidates("ASR", MODEL)
+        self.assertEqual([c["server_id"] for c in cands],
+                         ["srv-ai01", "srv-ai02"])
+
+    def test_multiple_warm_groups_used_before_cold_group(self):
+        self._add_asr_server("srv-ai01", gpus=(0,), per_card=1)
+        self._add_asr_server("srv-ai02", gpus=(0,), per_card=1)
+        self._add_asr_server("srv-ai03", gpus=(0,), per_card=1)
+        self._mark_warm_loaded("srv-ai02")
+        self._mark_warm_loaded("srv-ai03")
+        results = self._places(2, wait_s=0.8, owner_prefix="warm2")
+        self.assertTrue(all(isinstance(r, dict) for r in results), results)
+        self.assertEqual(sorted(r["server_id"] for r in results),
+                         ["srv-ai02", "srv-ai03"])
+        self.assertTrue(all(r["created_new_group"] for r in results))
+
+    def test_serial_completed_requests_rotate_by_work_count_not_sticky(self):
+        # 请求逐个完成（adopt 后 finish）：active 租约 work 数按投放计数
+        # 达到 2 后必须转向 warm 组，不能因 active/inflight 归零永久粘滞
+        self._add_asr_server("srv-ai01", gpus=(0,), per_card=2)
+        self._add_asr_server("srv-ai02", gpus=(0,), per_card=2)
+        mgr = imagehub._get_placement_manager()
+
+        def _place_adopt_finish(owner):
+            p = asyncio.run(imagehub._cluster_place(
+                "ASR", MODEL, owner, wait_s=0.5))
+            payload = {k: p[k] for k in (
+                "placement_id", "request_id", "attempt_id", "domain",
+                "model", "group_id", "gpus", "workers", "mem_budget_mb")}
+            mgr.adopt(payload, server_id=p["server_id"])
+            mgr.finish_placement(p["placement_id"])
+            return p
+
+        p1 = _place_adopt_finish("user:serial1")
+        self.assertEqual(p1["server_id"], "srv-ai01")
+        self._mark_warm_loaded("srv-ai02")
+        # srv-ai01 active 租约 work=1/2：继续给它（即使 inflight 已清空）
+        p2 = _place_adopt_finish("user:serial2")
+        self.assertEqual(p2["server_id"], "srv-ai01")
+        # srv-ai01 达到 work=2：转向 srv-ai02 热缓存组
+        p3 = _place_adopt_finish("user:serial3")
+        self.assertEqual(p3["server_id"], "srv-ai02")
+
+    def test_warm_group_not_preferred_when_loaded_but_queue(self):
+        self._add_asr_server("srv-ai01", gpus=(0,), per_card=4)
+        self._add_asr_server("srv-ai02", gpus=(0,), per_card=4)
+        self._mark_warm_loaded("srv-ai02")
+        with imagehub._cluster_cv:
+            st = imagehub._cluster_status[("srv-ai02", "ASR")]
+            st["models"][0]["queue"] = 1
+            st["updated"] = time.time()
+        cands = imagehub._cluster_placement_candidates("ASR", MODEL)
+        self.assertEqual([c["server_id"] for c in cands],
+                         ["srv-ai01", "srv-ai02"])
+
+
 if __name__ == "__main__":
     unittest.main()
