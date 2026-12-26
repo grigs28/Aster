@@ -1,0 +1,667 @@
+"""LLM 域节点侧生命周期（llm_domain.py）测试。
+
+覆盖：
+- 空调度表时全部是空操作，不调用任何 units 原语；
+- 模型级心跳的字段、available/loaded/actual_gpus 与 placement 解析；
+- 空闲只退租（warm）、冷退租（stop→verify→release 顺序与失败闭环）；
+- 在途不退租；暖组同模型 adopt 复用；让路立即冷退租与解除恢复；
+- evict_for_prepare（跨域停全部相交 unit、同域保留请求模型自己的 unit、失败不放行）；
+- active_lease_domains / warm_on_gpus / has_active_same_domain_group / managed_gpu_pids；
+- 保活节拍续租与释放重试；
+- units 模块缺失时按空调度表安全返回。
+"""
+
+import copy
+import os
+import tempfile
+
+import pytest
+
+TMP = tempfile.mkdtemp(prefix="imagehub-llm-domain-")
+os.environ.setdefault("IMAGEHUB_DB", os.path.join(TMP, "imagehub.db"))
+os.environ.setdefault("IMAGEHUB_OUTPUT", os.path.join(TMP, "output"))
+os.environ.setdefault("IMAGEHUB_RUN", os.path.join(TMP, "run"))
+os.environ.setdefault("IMAGEHUB_SETTINGS", os.path.join(TMP, "settings.json"))
+
+import placement  # noqa: E402
+import llm_domain  # noqa: E402
+
+
+def _row(unit="llm-a.service", gpus=(2, 3), concurrency=4, port=8000,
+         kind="vllm", enabled=True, health_path="/health"):
+    gpus = list(gpus)
+    per = max(1, -(-int(concurrency) // len(gpus)))
+    return {
+        "enabled": bool(enabled),
+        "unit": unit,
+        "kind": kind,
+        "gpus": gpus,
+        "port": int(port),
+        "concurrency": int(concurrency),
+        "health_path": health_path,
+        "cards": len(gpus),
+        "workers": per,
+        "workers_map": {str(g): per for g in gpus},
+    }
+
+
+class FakeHost:
+    """假 host：只提供 llm_unit.C3 约定的 host 方法。"""
+
+    def __init__(self, log):
+        self.log = log
+        self.apps = []
+        self.proc_units = {}
+        self.proc_containers = {}
+
+    def gpu_apps(self):
+        self.log.append(("host.gpu_apps",))
+        return list(self.apps) if self.apps is not None else None
+
+    def proc_unit(self, pid):
+        self.log.append(("host.proc_unit", pid))
+        return self.proc_units.get(pid, "")
+
+    def proc_container(self, pid):
+        self.log.append(("host.proc_container", pid))
+        return self.proc_containers.get(pid, "")
+
+    def docker_gpus(self, container):
+        self.log.append(("host.docker_gpus", container))
+        return None
+
+
+class FakeUnits:
+    """假 llm_unit 模块：记录所有原语调用并返回预设结果。"""
+
+    def __init__(self, log):
+        self.log = log
+        self.files = []
+        self.states = {}
+        self.declared = {}
+        self.actual = {}
+        self.idle = {}
+        self.ready = {}
+        self.containers = {}
+        self.start_ok = True
+        self.stop_ok = True
+        self.verify = (True, "")
+
+    def _rec(self, name, *args):
+        self.log.append((name,) + args)
+
+    def unit_state(self, host, unit):
+        self._rec("unit_state", host, unit)
+        return self.states.get(unit, "inactive")
+
+    def unit_declared_gpus(self, host, unit):
+        self._rec("unit_declared_gpus", host, unit)
+        return self.declared.get(unit)
+
+    def idle_counts(self, host, kind, unit, port):
+        self._rec("idle_counts", host, kind, unit, port)
+        return self.idle.get(unit)
+
+    def is_ready(self, host, port, health_path, timeout=2.0):
+        self._rec("is_ready", host, port, health_path, timeout)
+        return bool(self.ready.get(port, False))
+
+    def start(self, host, unit, timeout_s, port=None, health_path="/health"):
+        self._rec("start", host, unit, timeout_s, port, health_path)
+        return bool(self.start_ok)
+
+    def stop_and_confirm(self, host, unit, timeout_s):
+        self._rec("stop_and_confirm", host, unit, timeout_s)
+        return bool(self.stop_ok)
+
+    def release_verified(self, host, unit, gpus, vram_mb):
+        self._rec("release_verified", host, unit, tuple(gpus), vram_mb)
+        if callable(self.verify):
+            return self.verify(unit, gpus, vram_mb)
+        return self.verify
+
+    def list_unit_files(self, host):
+        self._rec("list_unit_files", host)
+        return [dict(x) for x in self.files]
+
+    def unit_actual_gpus(self, host, unit):
+        self._rec("unit_actual_gpus", host, unit)
+        return self.actual.get(unit)
+
+    def unit_containers(self, host, unit):
+        self._rec("unit_containers", host, unit)
+        return list(self.containers.get(unit, []))
+
+
+class FakeAdapter:
+    """假 adapter：记录中心回调和租约回报。"""
+
+    def __init__(self, log):
+        self.log = log
+        self.settings_data = {"llm_models": {}}
+        self.warm = True
+        self.now_value = 1000.0
+        self.grace = 15.0
+        self.vram = 200
+        self.release_ok = True
+        self.release_calls = []
+        self.lease_post_calls = []
+        self._adopt_seq = 0
+        self.unit_host = None
+
+    def settings(self):
+        return self.settings_data
+
+    def warm_enabled(self):
+        return bool(self.warm)
+
+    def release_lease(self, lease_id, epoch):
+        self.release_calls.append((lease_id, epoch))
+        self.log.append(("release_lease", lease_id, epoch))
+        return bool(self.release_ok)
+
+    def lease_post(self, path, body, timeout):
+        self.lease_post_calls.append((path, copy.deepcopy(body), timeout))
+        self.log.append(("lease_post", path))
+        if path == "/api/cluster/lease/adopt":
+            self._adopt_seq += 1
+            return {
+                "ok": True,
+                "lease_id": "L%d" % self._adopt_seq,
+                "epoch": self._adopt_seq,
+                "domain": "LLM",
+                "model": body["model"],
+                "group_id": body["group_id"],
+                "gpus": list(body["gpus"]),
+                "workers": body["workers"],
+                "mem_budget_mb": body["mem_budget_mb"],
+                "expires_at": self.now_value + 1800.0,
+            }
+        if path == "/api/cluster/lease/renew":
+            return {"ok": True}
+        return {"ok": True}
+
+    def now(self):
+        return self.now_value
+
+    def group_idle_grace_s(self):
+        return self.grace
+
+    def vram_release_mb(self):
+        return self.vram
+
+
+class Env:
+    def __init__(self, log, host, units, adapter):
+        self.log = log
+        self.host = host
+        self.units = units
+        self.adapter = adapter
+
+    def set_models(self, mapping):
+        self.adapter.settings_data = {"llm_models": copy.deepcopy(mapping)}
+
+    def group(self, model=None, lease_id=None):
+        groups = llm_domain.status().get("groups") or []
+        for g in groups:
+            if model is not None and g.get("model") != model:
+                continue
+            if lease_id is not None and g.get("id") != lease_id:
+                continue
+            return g
+        return None
+
+
+@pytest.fixture
+def env():
+    log = []
+    host = FakeHost(log)
+    units = FakeUnits(log)
+    adapter = FakeAdapter(log)
+    adapter.unit_host = host
+    llm_domain.bind(adapter)
+    llm_domain.use_units(units)
+    e = Env(log, host, units, adapter)
+    yield e
+    # 收尾：停掉可能启动的保活线程，避免影响后续用例
+    llm_domain._stop_keepalive()
+    llm_domain.use_units(None)
+
+
+def _unit_calls(log):
+    names = {
+        "unit_state", "unit_declared_gpus", "idle_counts", "is_ready",
+        "start", "stop_and_confirm", "release_verified", "list_unit_files",
+        "unit_actual_gpus", "unit_containers",
+    }
+    return [entry for entry in log if entry and entry[0] in names]
+
+
+def _adopt(env, model="m1"):
+    return llm_domain.adopt_placement(model, "plc_1", "req-1", "att-1")
+
+
+def _warm_group(env, model="m1"):
+    env.adapter.warm = True
+    info = _adopt(env, model)
+    llm_domain.end_request(info["lease_id"], info["epoch"])
+    llm_domain.idle_release_sweep(now=env.adapter.now_value + env.adapter.grace)
+    env.log.clear()
+    env.adapter.release_calls.clear()
+    return info
+
+
+def test_empty_schedule_all_noops(env):
+    env.set_models({})
+    env.units.files = [{"name": "llm-a.service", "state": "active"}]
+    env.host.apps = [(101, 2, 500)]
+
+    assert llm_domain.observe() is None
+    llm_domain.idle_release_sweep()
+    llm_domain.apply_yield_leases([
+        {"domain": "LLM", "lease_id": "L1", "epoch": 1,
+         "yield_to": "OCR/mineru"}])
+    llm_domain.config_changed()
+    llm_domain.startup(start_thread=False)
+    # 空表即使默认 startup() 也不启动保活线程
+    llm_domain.startup()
+    assert llm_domain.active_lease_domains([0]) == set()
+    assert llm_domain.warm_on_gpus([0]) is False
+    assert llm_domain.evict_for_prepare([0], "IMG") == (True, "")
+    assert llm_domain.has_active_same_domain_group([0]) is False
+    assert llm_domain.managed_gpu_pids() == frozenset()
+    assert llm_domain.status().get("keepalive_running") is False
+
+    assert env.log == []
+    assert _unit_calls(env.log) == []
+    assert env.host.log == []
+
+
+def test_missing_units_module_is_safe_noop(env):
+    env.set_models({"m1": _row()})
+    llm_domain.use_units(None)
+    env.log.clear()
+
+    assert llm_domain.observe() is None
+    llm_domain.idle_release_sweep()
+    llm_domain.config_changed()
+    assert llm_domain.active_lease_domains([2]) == set()
+    assert llm_domain.warm_on_gpus([2]) is False
+    assert llm_domain.evict_for_prepare([2], "IMG") == (True, "")
+    assert llm_domain.has_active_same_domain_group([2]) is False
+    assert llm_domain.managed_gpu_pids() == frozenset()
+    assert llm_domain.unit_files() == []
+    assert env.log == []
+
+
+def test_observe_heartbeat_fields_and_availability(env):
+    env.set_models({"m1": _row()})
+    unit = "llm-a.service"
+    env.units.files = [{"name": unit, "state": "inactive"}]
+    env.units.states[unit] = "inactive"
+    env.units.declared[unit] = None
+
+    out = llm_domain.observe()
+    assert out is not None
+    assert out["domain"] == "LLM"
+    entry = out["models"][0]
+    expected = {
+        "model": "m1",
+        "group_id": placement.make_group_id("LLM", [2, 3]),
+        "active": 0,
+        "queue": 0,
+        "oldest_wait_s": 0.0,
+        "workers": 4,
+        "available": True,
+        "loaded": False,
+        "actual_gpus": [],
+        "placement_adopt": 1,
+        "center_placement": 1,
+    }
+    assert entry == expected
+    now = 1234.0
+    assert placement.parse_model_heartbeat(entry) == expected
+    assert placement.selectable_model_heartbeat(entry, now, now) is not None
+
+    # unit 文件不存在 -> available 为假
+    env.units.files = []
+    assert llm_domain.observe()["models"][0]["available"] is False
+
+    # unit 声明的卡与调度表不一致 -> available 为假
+    env.units.files = [{"name": unit, "state": "inactive"}]
+    env.units.declared[unit] = frozenset({2})
+    assert llm_domain.observe()["models"][0]["available"] is False
+
+    # unit 运行中：active/queue 取 idle_counts，loaded/actual_gpus 反映实际用卡
+    env.units.declared[unit] = frozenset({2, 3})
+    env.units.states[unit] = "active"
+    env.units.idle[unit] = (2, 1)
+    env.units.actual[unit] = frozenset({2, 3})
+    env.units.ready[8000] = True
+    entry = llm_domain.observe()["models"][0]
+    assert entry["active"] == 2
+    assert entry["queue"] == 1
+    assert entry["loaded"] is True
+    assert entry["actual_gpus"] == [2, 3]
+    assert entry["available"] is True
+    assert placement.parse_model_heartbeat(entry) is not None
+
+
+def test_idle_warm_only_releases_lease(env):
+    env.set_models({"m1": _row()})
+    env.adapter.warm = True
+    env.adapter.grace = 15.0
+    env.adapter.now_value = 1000.0
+
+    info = _adopt(env)
+    lid, ep = info["lease_id"], info["epoch"]
+    starts = [c for c in env.log if c[0] == "start"]
+    assert len(starts) == 1
+    # 启动 unit 时传入模型行的 port 与 health_path
+    assert starts[0][2:] == ("llm-a.service", 600.0, 8000, "/health")
+    llm_domain.end_request(lid, ep)
+    env.log.clear()
+    env.adapter.release_calls.clear()
+
+    llm_domain.idle_release_sweep(now=1014.0)
+    assert env.adapter.release_calls == []
+
+    llm_domain.idle_release_sweep(now=1015.0)
+    assert env.adapter.release_calls == [(lid, ep)]
+    g = env.group(model="m1")
+    assert g["center_released"] is True
+    assert g["warm"] is True
+    assert g["accepting"] is False
+    assert _unit_calls(env.log) == []  # 不调用 stop/systemctl
+
+
+def test_cold_release_stops_verifies_then_releases(env):
+    env.set_models({"m1": _row()})
+    env.adapter.warm = False
+    env.adapter.grace = 15.0
+    env.adapter.now_value = 2000.0
+
+    info = _adopt(env)
+    lid, ep = info["lease_id"], info["epoch"]
+    llm_domain.end_request(lid, ep)
+    env.log.clear()
+    env.adapter.release_calls.clear()
+
+    llm_domain.idle_release_sweep(now=2015.0)
+
+    names = [c[0] for c in env.log]
+    assert "stop_and_confirm" in names
+    assert "release_verified" in names
+    assert "release_lease" in names
+    assert (names.index("stop_and_confirm")
+            < names.index("release_verified")
+            < names.index("release_lease"))
+    verify_calls = [c for c in env.log if c[0] == "release_verified"]
+    assert verify_calls and verify_calls[0][2] == "llm-a.service"
+    assert verify_calls[0][3] == (2, 3)
+    assert verify_calls[0][4] == 200
+    assert env.adapter.release_calls == [(lid, ep)]
+    g = env.group(model="m1")
+    assert g["center_released"] is True
+    assert g["warm"] is False
+    assert g["releasing"] is False
+    assert g["stopping"] is False
+    assert g["accepting"] is False
+
+
+def test_cold_release_verify_failure_keeps_releasing_and_retries(env):
+    env.set_models({"m1": _row()})
+    env.adapter.warm = False
+    env.adapter.now_value = 3000.0
+    env.units.verify = lambda unit, gpus, vram: (
+        False, "目标卡显存 350MB 超过阈值")
+
+    info = _adopt(env)
+    lid, ep = info["lease_id"], info["epoch"]
+    llm_domain.end_request(lid, ep)
+    env.log.clear()
+    env.adapter.release_calls.clear()
+
+    llm_domain.idle_release_sweep(now=3015.0)
+    assert env.adapter.release_calls == []
+    g = env.group(model="m1")
+    assert g["releasing"] is True
+    assert g["center_released"] is False
+    assert "显存 350MB" in (g.get("last_error") or "")
+    assert g.get("release_reason")  # 记录触发原因
+
+    # 保活节拍重试释放：核验恢复后回报中心并收敛
+    env.units.verify = (True, "")
+    env.log.clear()
+    llm_domain._keepalive_once()
+    assert env.adapter.release_calls == [(lid, ep)]
+    g = env.group(model="m1")
+    assert g["center_released"] is True
+    assert g["releasing"] is False
+
+
+def test_inflight_blocks_release(env):
+    env.set_models({"m1": _row()})
+    env.adapter.warm = True
+    env.adapter.now_value = 4000.0
+
+    info = _adopt(env)
+    lid, ep = info["lease_id"], info["epoch"]
+    env.log.clear()
+    env.adapter.release_calls.clear()
+    before = copy.deepcopy(env.group(model="m1"))
+
+    llm_domain.idle_release_sweep(now=5000.0)
+    assert env.adapter.release_calls == []
+    assert _unit_calls(env.log) == []
+    g = env.group(model="m1")
+    assert g["users"] == 1
+    assert g["active"] == 1
+    assert g["accepting"] is True
+    assert g["idle_since"] is None
+    # 在途组的状态（含空闲计时）不被 sweep 改动
+    assert g == before
+
+    llm_domain.end_request(lid, ep)
+    assert env.group(model="m1")["users"] == 0
+    # 归零后开始计时；宽限未满不退租
+    llm_domain.idle_release_sweep(now=4010.0)
+    assert env.adapter.release_calls == []
+
+
+def test_warm_group_reused_by_same_model_adopt(env):
+    env.set_models({"m1": _row()})
+    _warm_group(env)
+    g = env.group(model="m1")
+    assert g["warm"] is True and g["center_released"] is True
+    assert g["accepting"] is False
+
+    env.log.clear()
+    env.adapter.release_calls.clear()
+    env.adapter.lease_post_calls.clear()
+    info = llm_domain.adopt_placement("m1", "plc_2", "req-2", "att-2")
+    assert env.adapter.lease_post_calls[-1][0] == \
+        "/api/cluster/lease/adopt"
+    g = env.group(model="m1")
+    assert g["accepting"] is True
+    assert g["warm"] is False
+    assert g["center_released"] is False
+    assert g["id"] == info["lease_id"]
+    # 复用已加载的 unit，不重新 start/stop
+    assert _unit_calls(env.log) == []
+    assert env.adapter.release_calls == []
+
+
+def test_yield_immediate_cold_release_and_restore(env):
+    env.set_models({"m1": _row()})
+    env.adapter.warm = True  # 让路仍然冷退租，不走热退租
+    env.adapter.now_value = 6000.0
+
+    info = _adopt(env)
+    lid, ep = info["lease_id"], info["epoch"]
+    yield_entry = {"domain": "LLM", "lease_id": lid, "epoch": ep,
+                   "yield_to": "OCR/mineru"}
+    llm_domain.apply_yield_leases([yield_entry])
+    g = env.group(model="m1")
+    assert g["yielding"] is True
+    assert g["accepting"] is False
+    assert g["yielding_to"] == "OCR/mineru"
+
+    # 让路列表清空后恢复接单（尚未释放）
+    llm_domain.apply_yield_leases([])
+    g = env.group(model="m1")
+    assert g["yielding"] is False
+    assert g["accepting"] is True
+    assert env.adapter.release_calls == []
+
+    # 重新让路：在途未归零不退租
+    llm_domain.apply_yield_leases([yield_entry])
+    env.log.clear()
+    llm_domain.idle_release_sweep(now=6000.0)
+    assert env.adapter.release_calls == []
+    assert _unit_calls(env.log) == []
+
+    # 在途归零即冷退租，不等宽限
+    llm_domain.end_request(lid, ep)
+    env.log.clear()
+    env.adapter.release_calls.clear()
+    llm_domain.idle_release_sweep(now=6000.0)
+    names = [c[0] for c in env.log]
+    assert "stop_and_confirm" in names
+    assert "release_verified" in names
+    assert env.adapter.release_calls == [(lid, ep)]
+    g = env.group(model="m1")
+    assert g["center_released"] is True
+    assert g["warm"] is False
+    assert g["releasing"] is False
+    assert g["accepting"] is False
+
+
+def test_active_warm_and_same_domain_queries(env):
+    env.set_models({"m1": _row()})
+    info = _adopt(env)
+    assert llm_domain.active_lease_domains([3]) == {"LLM"}
+    assert llm_domain.active_lease_domains([0]) == set()
+    assert llm_domain.warm_on_gpus([3]) is False
+    assert llm_domain.has_active_same_domain_group([2, 3]) is True
+    assert llm_domain.has_active_same_domain_group([0]) is False
+
+    llm_domain.end_request(info["lease_id"], info["epoch"])
+    llm_domain.idle_release_sweep(now=env.adapter.now_value + 15.0)
+    assert llm_domain.active_lease_domains([3]) == set()
+    assert llm_domain.warm_on_gpus([3]) is True
+    assert llm_domain.warm_on_gpus([0]) is False
+    assert llm_domain.has_active_same_domain_group([2, 3]) is True
+
+
+def test_evict_for_prepare_cross_domain(env):
+    env.set_models({"m1": _row()})
+    _warm_group(env)
+    assert llm_domain.warm_on_gpus([2, 3]) is True
+
+    # 目标卡不相交：不动任何 unit
+    ok, detail = llm_domain.evict_for_prepare([0], "IMG")
+    assert (ok, detail) == (True, "")
+    assert _unit_calls(env.log) == []
+    assert llm_domain.warm_on_gpus([2, 3]) is True
+
+    ok, detail = llm_domain.evict_for_prepare([3], "IMG")
+    assert (ok, detail) == (True, "")
+    names = [c[0] for c in env.log]
+    assert names.count("stop_and_confirm") == 1
+    assert names.count("release_verified") == 1
+    stop = [c for c in env.log if c[0] == "stop_and_confirm"][0]
+    assert stop[2] == "llm-a.service"
+    assert names.index("stop_and_confirm") < names.index("release_verified")
+    assert llm_domain.warm_on_gpus([2, 3]) is False
+    assert llm_domain.active_lease_domains([2, 3]) == set()
+    g = env.group(model="m1")
+    assert g["warm"] is False
+    assert g["center_released"] is True
+
+
+def test_evict_for_prepare_fail_closed(env):
+    env.set_models({"m1": _row()})
+    _warm_group(env)
+
+    env.units.stop_ok = False
+    ok, detail = llm_domain.evict_for_prepare([2, 3], "IMG")
+    assert ok is False
+    assert detail and ("llm-a.service" in detail or "停止失败" in detail)
+    assert "release_verified" not in [c[0] for c in env.log]
+    assert llm_domain.warm_on_gpus([2, 3]) is True
+
+    env.log.clear()
+    env.units.stop_ok = True
+    env.units.verify = (False, "显存残留 300MB")
+    ok, detail = llm_domain.evict_for_prepare([2, 3], "IMG")
+    assert ok is False
+    assert detail
+    assert "显存残留 300MB" in detail or "核验" in detail
+    assert llm_domain.warm_on_gpus([2, 3]) is True
+
+
+def test_evict_for_prepare_same_domain_keeps_request_model(env):
+    env.set_models({
+        "m1": _row(unit="llm-a.service", gpus=[2, 3]),
+        "m2": _row(unit="llm-b.service", gpus=[2, 3]),
+    })
+    env.units.states["llm-a.service"] = "active"
+    env.units.states["llm-b.service"] = "active"
+    _warm_group(env, model="m1")
+    info = llm_domain.adopt_placement("m2", "plc_2", "req-2", "att-2")
+    assert info["lease_id"] == "L2"
+    env.log.clear()
+
+    ok, detail = llm_domain.evict_for_prepare([2, 3], "LLM", model="m2")
+    assert (ok, detail) == (True, "")
+    stops = [c for c in env.log if c[0] == "stop_and_confirm"]
+    verifies = [c for c in env.log if c[0] == "release_verified"]
+    assert len(stops) == 1 and stops[0][2] == "llm-a.service"
+    assert len(verifies) == 1 and verifies[0][2] == "llm-a.service"
+    # 请求模型自己的 unit 不停
+    assert all(c[2] != "llm-b.service" for c in stops)
+    g2 = env.group(model="m2")
+    assert g2["accepting"] is True
+    assert g2["center_released"] is False
+    assert llm_domain.active_lease_domains([2, 3]) == {"LLM"}
+    g1 = env.group(model="m1")
+    assert g1["warm"] is False
+
+
+def test_managed_gpu_pids_and_unit_files(env):
+    env.set_models({"m1": _row(unit="llm-a.service")})
+    env.host.apps = [(101, 0, 100), (102, 2, 500), (103, 3, 600)]
+    env.host.proc_units = {
+        101: "other.service",
+        102: "llm-a.service",
+        103: "llm-a.service",
+    }
+    assert llm_domain.managed_gpu_pids() == frozenset({102, 103})
+
+    env.host.apps = None
+    assert llm_domain.managed_gpu_pids() == frozenset()
+
+    env.units.files = [{"name": "b.service", "state": "inactive"},
+                       {"name": "a.service", "state": "active"}]
+    assert llm_domain.unit_files() == [
+        {"name": "b.service", "state": "inactive"},
+        {"name": "a.service", "state": "active"},
+    ]
+
+
+def test_keepalive_renews_active_lease(env):
+    env.set_models({"m1": _row()})
+    info = _adopt(env)
+    env.adapter.lease_post_calls.clear()
+    env.log.clear()
+
+    llm_domain._keepalive_once()
+    paths = [c[0] for c in env.adapter.lease_post_calls]
+    assert "/api/cluster/lease/renew" in paths
+    renew = [c for c in env.adapter.lease_post_calls
+             if c[0] == "/api/cluster/lease/renew"][0]
+    body = renew[1]
+    assert body["lease_id"] == info["lease_id"]
+    assert body["epoch"] == info["epoch"]
+    assert body["domain"] == "LLM"
