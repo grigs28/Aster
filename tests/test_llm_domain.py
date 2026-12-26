@@ -271,6 +271,9 @@ def env():
     # 收尾：停掉可能启动的保活线程，并恢复默认原语模块哨兵（避免影响后续
     # 同一 pytest 进程里的其它测试文件）
     llm_domain._stop_keepalive()
+    # 解除适配器绑定并清空组表：节点接线后的心跳观测会读 adapter 设置，
+    # 残留的假调度表会让后续测试多出 LLM 域。
+    llm_domain.bind(None)
     llm_domain.use_units(llm_domain._UNITS_DEFAULT)
 
 

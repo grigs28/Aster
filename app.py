@@ -38,6 +38,8 @@ import placement
 import placement_runtime
 import llm_schema
 import llm_entry
+import llm_domain
+import llm_adapter
 import cluster_objects
 import forward_spool
 try:
@@ -2464,7 +2466,8 @@ _NODE_ALLOW_EXACT = ("/api/status", "/api/models", "/api/queue", "/api/gpu",
 _NODE_ALLOW_PREFIX = ("/v1/", "/api/design/", "/api/video/", "/api/tts/",
                       "/api/asr/", "/api/history", "/api/jobs/", "/image/",
                       "/thumb/", "/video/", "/api/internal/video/",
-                      "/api/internal/objects/", "/api/internal/tts/")
+                      "/api/internal/objects/", "/api/internal/tts/",
+                      "/api/internal/llm/")
 
 
 def _node_allowed(path):
@@ -2667,6 +2670,8 @@ async def _node_gate(request: Request, call_next):
             resp.headers[_PRE_ADMIT_REJECT_HEADER] = "1"
         return resp
     path = _forward_scope_path(request)
+    if llm_domain.is_llm_request(request):
+        return await llm_domain.proxy(request)
     if not _node_allowed(path):
         return _node_gate_error(request, {"error": "not found"}, 404)
     return await call_next(request)
@@ -27521,6 +27526,13 @@ def _group_idle_release_startup():
 
 
 @app.on_event("startup")
+def _llm_domain_startup():
+    if APP_ROLE == "node":
+        llm_domain.bind(llm_adapter._LlmAdapter())
+        llm_domain.startup()
+
+
+@app.on_event("startup")
 def _legacy_history_backfill_startup():
     # 仅中心角色作为单一执行者回填旧 jobs（节点角色不自动写共享元数据）
     if APP_ROLE != "center":
@@ -30437,6 +30449,14 @@ def _node_domain_observation(deadline=None, clock=None):
             _cluster_hb_warn(
                 f"节点域观测跳过 {domain}: {type(e).__name__}: "
                 f"{str(e)[:120]}")
+    if "LLM" not in obs_skip:
+        try:
+            payload = llm_domain.observe()
+            if payload is not None:
+                out.append(payload)
+        except Exception as e:
+            _cluster_hb_warn(
+                f"节点域观测跳过 LLM: {type(e).__name__}: {str(e)[:120]}")
     return out
 
 
@@ -30468,7 +30488,7 @@ def _node_apply_yield_leases(entries):
         if not isinstance(item, dict):
             continue
         dom = str(item.get("domain") or "").upper()
-        if dom not in ("TTS", "IMG", "VID", "ASR"):
+        if dom not in ("TTS", "IMG", "VID", "ASR", "LLM"):
             continue
         lid = str(item.get("lease_id") or "")
         epoch = item.get("epoch")
@@ -30488,6 +30508,8 @@ def _node_apply_yield_leases(entries):
     _img_apply_yield_leases("IMG", valid)
     _img_apply_yield_leases("VID", valid)
     _asr_apply_yield_leases(valid)
+    llm_domain.apply_yield_leases([
+        it for it in valid if str(it.get("domain") or "").upper() == "LLM"])
 
 
 def _node_yield_targets(entries, domain):
@@ -30735,11 +30757,12 @@ def _cluster_heartbeat_start():
 
 
 def _group_idle_release_sweep_once(now=None):
-    """统一整组空闲退租扫描入口：IMG/VID、ASR、TTS 各自按 GPU 组独立执行。"""
+    """统一整组空闲退租扫描入口：IMG/VID、ASR、TTS、LLM 各自按 GPU 组独立执行。"""
     total = 0
     for name, fn in (("IMG/VID", _img_idle_release_sweep),
                      ("ASR", _asr_idle_release_sweep),
-                     ("TTS", _tts_idle_release_sweep)):
+                     ("TTS", _tts_idle_release_sweep),
+                     ("LLM", llm_domain.idle_release_sweep)):
         try:
             total += int(fn(now=now) or 0)
         except Exception:
@@ -31340,6 +31363,10 @@ def _cluster_cfg_apply(data):
         if new_sid is not None:
             _CLUSTER_CFG["server_id"] = new_sid
     _cluster_cfg_cache_save(data)
+    try:
+        llm_domain.config_changed()
+    except Exception:
+        logger.warning("LLM 配置变更收敛失败", exc_info=True)
     logger.info(f"应用中心配置 epoch={epoch or '-'} revision={rev} "
                 f"changed={','.join(changed) or '-'} "
                 f"pending={','.join(pending) or '-'}")
@@ -35005,6 +35032,10 @@ def _gpu_active_lease_domains(gpus):
                     out.add("ASR")
     except Exception:
         pass
+    try:
+        out |= llm_domain.active_lease_domains(gpus)
+    except Exception:
+        pass
     return out
 
 
@@ -35344,6 +35375,11 @@ def _gpu_proc_is_aster_managed(argv, pid=None):
                 or a.startswith("/opt/Aster/agent/") \
                 or a.startswith("/opt/Aster/ocr-gateway/"):
             return True
+    try:
+        if pid is not None and int(pid) in llm_domain.managed_gpu_pids():
+            return True
+    except Exception:
+        pass
     return False
 
 
@@ -37015,7 +37051,7 @@ def _gpu_prepare_allowed_gpus():
         return []
     configured = set()
     for key in ("img_models", "tts_models", "asr_models",
-                "ocr_models", "paddleocr_models"):
+                "ocr_models", "paddleocr_models", "llm_models"):
         v = _settings.get(key)
         if not isinstance(v, dict):
             continue
@@ -37097,7 +37133,8 @@ def _gpu_untracked_aster_gpu_pids(gpus):
 def _gpu_any_warm_on_gpus(gpus):
     return bool(_tts_warm_entries_on_gpus(gpus)
                 or _img_warm_entries_on_gpus(gpus)
-                or _asr_warm_entries_on_gpus(gpus))
+                or _asr_warm_entries_on_gpus(gpus)
+                or llm_domain.warm_on_gpus(gpus))
 
 
 def _gpu_warm_exact_reusable(entries, dom, target, default_domain):
@@ -37121,13 +37158,15 @@ def _gpu_warm_exact_reusable(entries, dom, target, default_domain):
     return True
 
 
-def _gpu_evict_warm_for_target(target, dom, allow_keep=True):
+def _gpu_evict_warm_for_target(target, dom, allow_keep=True,
+                               include_llm=True):
     """按精确 GPU 集合判断保留同域热组，否则驱逐目标卡上全部热组。
 
     返回 (cleared_tts, cleared_img, cleared_asr, kept_tts, kept_img, kept_asr)；
     清理不依赖 flag/中心标记（flag 只控制是否创建新 warm），避免残留热显存
     在开关失效后变成不可见占用。开关未生效（allow_keep=False）时不保留任何
-    warm（adopt 也不会复用，保留会阻塞新租约）。"""
+    warm（adopt 也不会复用，保留会阻塞新租约）。include_llm=False 时由调用方
+    （prepare 的 LLM 驱逐钩子）统一处理 LLM。"""
     deadline = time.time() + 300.0
 
     def _left():
@@ -37152,10 +37191,17 @@ def _gpu_evict_warm_for_target(target, dom, allow_keep=True):
     cleared_asr = []
     if warm_asr and not asr_ok:
         cleared_asr = _asr_evict_warm_gpus(target, timeout=_left())
+    if include_llm and dom != "LLM" and llm_domain.warm_on_gpus(target):
+        try:
+            ev_ok, ev_detail = llm_domain.evict_for_prepare(target, dom)
+        except Exception as exc:
+            ev_ok, ev_detail = False, str(exc)[:160]
+        if not ev_ok:
+            logger.warning("LLM 热组驱逐失败 gpus=%s: %s", target, ev_detail)
     return cleared_tts, cleared_img, cleared_asr, tts_ok, img_ok, asr_ok
 
 
-def _gpu_prepare_for_lease(gpus, domain):
+def _gpu_prepare_for_lease(gpus, domain, model=""):
     """内部 GPU 准备：跨域分配前清理旧域热显存并更新最后域标记（fail-closed）。"""
     target = sorted({int(g) for g in (gpus or [])
                      if not isinstance(g, bool) and int(g) >= 0})
@@ -37170,7 +37216,7 @@ def _gpu_prepare_for_lease(gpus, domain):
                 "domain": dom, "cleared_tts": [], "cleared_img": [],
                 "cleared_asr": [], "actions": []}
     with _gpu_prepare_locks(target):
-        return _gpu_prepare_for_lease_locked(target, dom)
+        return _gpu_prepare_for_lease_locked(target, dom, model=model)
 
 
 def _gpu_has_active_same_domain_group(gpus, dom):
@@ -37216,10 +37262,12 @@ def _gpu_has_active_same_domain_group(gpus, dom):
                         return True
         except Exception:
             pass
+    if dom == "LLM":
+        return llm_domain.has_active_same_domain_group(tset)
     return False
 
 
-def _gpu_prepare_for_lease_locked(target, dom):
+def _gpu_prepare_for_lease_locked(target, dom, model=""):
     # 中心 release 与 waiter 派发同一临界区内完成：新 placement 的 prepare 可能
     # 早于本节点收到旧 release 响应并置 warm。等待在途 warm_pending 收敛（覆盖
     # 节点 release HTTP 15s 超时），避免误判活跃租约或漏清理。
@@ -37231,7 +37279,11 @@ def _gpu_prepare_for_lease_locked(target, dom):
         raise HTTPException(503, "目标 GPU 仍有其它域活跃租约")
     (cleared_tts, cleared_img, cleared_asr,
      tts_ok, img_ok, asr_ok) = _gpu_evict_warm_for_target(
-        target, dom, allow_keep=_gpu_warm_release_effective())
+        target, dom, allow_keep=_gpu_warm_release_effective(),
+        include_llm=False)
+    ev_ok, ev_detail = llm_domain.evict_for_prepare(target, dom, model=model)
+    if not ev_ok:
+        raise HTTPException(503, f"LLM unit 卸载失败: {ev_detail}")
     with _GPU_LAST_DOMAIN_LOCK:
         prev = [_GPU_LAST_DOMAIN.get(g) for g in target]
     same_domain = all(p == dom for p in prev)
@@ -47911,7 +47963,7 @@ async def api_internal_gpu_prepare(request: Request):
     if not allowed or any(g not in allowed for g in gpus):
         raise HTTPException(403, "gpus 不在本机受管范围")
     return await run_in_threadpool(
-        _gpu_prepare_for_lease, sorted(gpus), domain)
+        _gpu_prepare_for_lease, sorted(gpus), domain, model)
 
 
 @app.post("/api/image/release")
@@ -49407,3 +49459,7 @@ def index(request: Request):
         "Pragma": "no-cache",
         "Expires": "0",
     })
+
+
+# LLM 节点内部路由与兜底转发（兜底路由最后注册；见 llm_adapter.router）
+app.include_router(llm_adapter.router)

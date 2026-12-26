@@ -1,0 +1,110 @@
+"""节点 BFF 的 LLM 域适配器。
+
+``llm_domain`` 不导入 ``app``；与节点 BFF 的交互（设置、热退租开关、
+中心租约回报、时钟、空闲宽限期、显存阈值、unit 宿主）全部经本类的
+方法委托给 ``app`` 里现成的回调，供 ``llm_domain.bind(adapter)`` 使用。
+"""
+
+from __future__ import annotations
+
+import importlib
+import logging
+import os
+import time
+
+import llm_domain
+from fastapi import APIRouter, Request
+
+logger = logging.getLogger("imagehub")
+
+# 显存回基线阈值（MB）；可由环境变量 IMAGEHUB_LLM_RELEASE_VRAM_MB 覆盖。
+LLM_RELEASE_VRAM_MB = 200
+
+
+def _app():
+    """延迟获取 app 模块，避免 app.py 顶部 import 本模块时循环导入。"""
+    return importlib.import_module("app")
+
+
+class _LlmAdapter:
+    """llm_domain 的节点适配器。"""
+
+    def settings(self):
+        return _app()._settings
+
+    def warm_enabled(self):
+        return bool(_app()._gpu_warm_release_effective())
+
+    def release_lease(self, lease_id, epoch):
+        """向中心释放 LLM 租约；404 视为已释放，其余错误返回 False。"""
+        try:
+            _app()._center_release_lease_with_retry(
+                str(lease_id), int(epoch), "LLM")
+            return True
+        except Exception as exc:
+            code = getattr(exc, "code", None)
+            if code is None:
+                code = getattr(exc, "status_code", None)
+            if code == 404:
+                return True
+            logger.warning("LLM 租约释放失败 %s:%s: %s", lease_id, epoch,
+                           str(exc)[:160])
+            return False
+
+    def lease_post(self, path, body, timeout=30.0):
+        """中心租约接口回调（adopt/renew 等）；异常原样抛出供域内分类。"""
+        return _app()._center_lease_post(path, body, timeout)
+
+    def now(self):
+        return time.monotonic()
+
+    def group_idle_grace_s(self):
+        return float(_app()._GROUP_IDLE_RELEASE_S)
+
+    def vram_release_mb(self):
+        raw = os.environ.get("IMAGEHUB_LLM_RELEASE_VRAM_MB", "")
+        text = str(raw).strip()
+        if not text:
+            return LLM_RELEASE_VRAM_MB
+        try:
+            value = int(text)
+        except (TypeError, ValueError):
+            return LLM_RELEASE_VRAM_MB
+        return value if value >= 0 else LLM_RELEASE_VRAM_MB
+
+    @property
+    def unit_host(self):
+        import llm_unit
+        return llm_unit.UnitHost()
+
+
+# ==================== 节点内部路由与 LLM 兜底转发 ====================
+
+router = APIRouter()
+
+
+def _internal_guard(request):
+    app_mod = _app()
+    app_mod._internal_node_auth(request)
+    app_mod._require_local(request)
+
+
+@router.get("/api/internal/llm/units")
+def api_internal_llm_units(request: Request):
+    """节点内部：LLM 域 unit 文件候选（C6）。"""
+    _internal_guard(request)
+    return {"ok": True, "units": llm_domain.unit_files()}
+
+
+@router.get("/api/internal/llm/status")
+def api_internal_llm_status(request: Request):
+    """节点内部：LLM 域状态快照（C6）。"""
+    _internal_guard(request)
+    return {"ok": True, **llm_domain.status()}
+
+
+@router.api_route("/{path:path}", methods=[
+    "GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"])
+async def api_llm_passthrough(path: str, request: Request):
+    """LLM 兜底路由：模型在本机调度表时原样转发，否则保持 404。"""
+    return await llm_domain.proxy(request)

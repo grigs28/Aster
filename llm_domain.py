@@ -17,13 +17,17 @@ release_reason、center_released、warm、warm_pending、yielding、yielding_to�
 from __future__ import annotations
 
 import copy
+import http.client
 import importlib
 import logging
 import math
 import threading
 import time
+from urllib.parse import quote, quote_from_bytes
 
 import placement
+from starlette.concurrency import run_in_threadpool
+from starlette.responses import JSONResponse, Response, StreamingResponse
 
 logger = logging.getLogger("imagehub")
 
@@ -1805,7 +1809,11 @@ def adopt_placement(model, placement_id, request_id, attempt_id,
 
 
 def _find_for_end_locked(lease_id, epoch=None, model=None):
-    """请求结束时定位组条目：优先仍有在途引用的同租约条目（共享租约可区分）。"""
+    """请求结束时定位组条目：优先仍有在途引用的同租约条目（共享租约可区分）。
+
+    正在启动（``_starting``）的条目延后选择：共享租约下它的引用不应
+    被别的请求结束误扣。
+    """
     lid = str(lease_id or "")
     if not lid:
         return None
@@ -1827,14 +1835,16 @@ def _find_for_end_locked(lease_id, epoch=None, model=None):
         matches.append(entry)
     if not matches:
         return None
-    for entry in matches:
+    ordered = ([e for e in matches if not e.get("_starting")]
+               + [e for e in matches if e.get("_starting")])
+    for entry in ordered:
         try:
             if (int(entry.get("users") or 0) > 0
                     or int(entry.get("active") or 0) > 0):
                 return entry
         except (TypeError, ValueError):
             continue
-    return matches[0]
+    return ordered[0]
 
 
 def end_request(lease_id, epoch=None, model=None) -> None:
@@ -2268,11 +2278,266 @@ def status() -> dict:
     }
 
 
+# ==================== 节点侧原样转发 ====================
+
+_PROXY_CHUNK_SIZE = 65536
+# 与 app.py 的 _PRE_ADMIT_REJECT_HEADER 同名：adopt 成功前的失败响应带该头，
+# 中心据此安全释放未接单的预分配租约。
+_PRE_ADMIT_REJECT_HEADER = "X-Aster-Pre-Admit-Rejected"
+# 请求转发时丢弃的头：受信放置头由中心独占，节点令牌不上传给 unit；
+# 逐跳头与 length/host 交给 http.client 重新生成。
+_PROXY_DROP_REQUEST_HEADERS = frozenset({
+    "host", "content-length", "connection", "keep-alive", "expect",
+    "proxy-authenticate", "proxy-authorization", "proxy-connection",
+    "te", "trailer", "trailers", "transfer-encoding", "upgrade",
+    "x-node-token",
+})
+_PROXY_DROP_RESPONSE_HEADERS = frozenset({
+    "content-length", "connection", "keep-alive",
+    "proxy-authenticate", "proxy-authorization", "te", "trailer",
+    "trailers", "transfer-encoding", "upgrade",
+})
+
+
+def _request_header_str(request, name) -> str:
+    try:
+        value = request.headers.get(name)
+    except Exception:
+        return ""
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _reject_response(detail, status_code):
+    """adopt 成功前的失败响应（预接单未成立，带内部标记供中心释放）。"""
+    return JSONResponse({"detail": detail}, status_code=int(status_code),
+                        headers={_PRE_ADMIT_REJECT_HEADER: "1"})
+
+
+def _request_model(request) -> str:
+    return _request_header_str(request, "x-aster-model")
+
+
 def is_llm_request(request) -> bool:
-    """预留：Task 5 实现（带 X-Aster-Model 且该模型在本机调度表里）。"""
-    return False
+    """带 X-Aster-Model 且该模型在本机 LLM 调度表里才由 LLM 域处理。"""
+    try:
+        model = _request_model(request)
+        if not model:
+            return False
+        return model in _rows()
+    except Exception:
+        return False
 
 
-def proxy(request):
-    """预留：Task 5 实现（节点侧原样转发到 unit 端口）。"""
-    raise NotImplementedError("LLM 域原样转发由后续任务实现")
+def _proxy_target(request) -> str:
+    """原样请求目标：保留原始百分号编码路径与查询串，不依赖 Host 头。"""
+    try:
+        scope = request.scope
+    except Exception:
+        scope = {}
+    if not isinstance(scope, dict):
+        scope = {}
+    raw = scope.get("raw_path")
+    path = ""
+    if isinstance(raw, bytes) and raw.startswith(b"/"):
+        try:
+            path = quote_from_bytes(raw, safe=b"/:@!$&'()*+,;=-._~%")
+        except Exception:
+            path = ""
+    if not path:
+        p = scope.get("path")
+        if not isinstance(p, str) or not p.startswith("/"):
+            p = "/"
+        path = quote(p, safe="/:@!$&'()*+,;=-._~")
+    qs = scope.get("query_string")
+    if isinstance(qs, bytes) and qs:
+        try:
+            path += "?" + quote_from_bytes(qs, safe=b"/?:@!$&'()*+,;=-._~%[]")
+        except Exception:
+            pass
+    return path
+
+
+def _proxy_request_headers(request) -> list:
+    out = []
+    try:
+        items = request.headers.items()
+    except Exception:
+        items = []
+    for key, value in items:
+        if not isinstance(key, str) or not isinstance(value, str):
+            continue
+        lk = key.lower()
+        if lk.startswith("x-aster-") or lk in _PROXY_DROP_REQUEST_HEADERS:
+            continue
+        out.append((key, value))
+    return out
+
+
+def _apply_upstream_headers(resp_obj, upstream) -> None:
+    try:
+        headers = upstream.getheaders()
+    except Exception:
+        headers = []
+    for key, value in headers or []:
+        if not isinstance(key, str) or not isinstance(value, str):
+            continue
+        if key.lower() in _PROXY_DROP_RESPONSE_HEADERS:
+            continue
+        try:
+            resp_obj.headers.append(key, value)
+        except Exception:
+            continue
+
+
+def _upstream_is_streaming(upstream) -> bool:
+    ctype = (upstream.getheader("content-type") or "")
+    if ctype.split(";")[0].strip().lower() == "text/event-stream":
+        return True
+    te = (upstream.getheader("transfer-encoding") or "").lower()
+    if "chunked" in te:
+        return True
+    return upstream.getheader("content-length") is None
+
+
+def _read_upstream_chunk(upstream) -> bytes:
+    try:
+        return upstream.read1(_PROXY_CHUNK_SIZE)
+    except AttributeError:
+        return upstream.read(_PROXY_CHUNK_SIZE)
+
+
+def _open_upstream(port, method, target, body, headers):
+    conn = http.client.HTTPConnection("127.0.0.1", int(port), timeout=None)
+    try:
+        names = {str(k).lower() for k, _ in headers}
+        skips = {}
+        if "host" in names:
+            skips["skip_host"] = 1
+        if "accept-encoding" in names:
+            skips["skip_accept_encoding"] = 1
+        conn.putrequest(method, target, **skips)
+        if body:
+            conn.putheader("Content-Length", str(len(body)))
+        for key, value in headers:
+            conn.putheader(key, value)
+        conn.endheaders(body if body else None)
+        upstream = conn.getresponse()
+    except Exception:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        raise
+    return conn, upstream
+
+
+def _close_upstream(conn, upstream) -> None:
+    if upstream is not None:
+        try:
+            upstream.close()
+        except Exception:
+            pass
+    if conn is not None:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+async def proxy(request):
+    """节点侧原样转发：按 X-Aster-Model 找到本机 unit，adopt 后逐字节透传。
+
+    调度表里没有该模型时返回 404（不访问任何端口）。adopt 用与 TTS 相同的
+    受信头（X-Aster-Placement-Id / Request-Id / Attempt-Id）；转发时剥离
+    X-Aster-* 与 X-Node-Token，其余请求头、方法、路径、查询串、请求体不变；
+    响应状态/响应头/响应体原样返回，流式响应逐块透传。
+    """
+    model = _request_model(request)
+    if not model or model not in _rows():
+        return _reject_response("Not Found", 404)
+    try:
+        body = await request.body()
+    except Exception:
+        return _reject_response("读取请求体失败", 400)
+    placement_id = _request_header_str(request, "x-aster-placement-id")
+    request_id = _request_header_str(request, "x-aster-request-id")
+    attempt_id = _request_header_str(request, "x-aster-attempt-id")
+    try:
+        info = await run_in_threadpool(
+            adopt_placement, model, placement_id, request_id, attempt_id)
+    except LlmDomainError as exc:
+        return _reject_response(exc.detail, exc.status_code)
+    except Exception as exc:
+        logger.warning("LLM adopt 异常 model=%s: %s", model,
+                       str(exc)[:160])
+        return _reject_response("LLM adopt 失败", 503)
+    lease_id = info.get("lease_id")
+    epoch = info.get("epoch")
+    port = info.get("port")
+    if (not isinstance(lease_id, str) or not lease_id
+            or isinstance(epoch, bool) or not isinstance(epoch, int)
+            or isinstance(port, bool) or not isinstance(port, int)
+            or not 1 <= port <= 65535):
+        return _reject_response("LLM adopt 响应形状异常", 502)
+    finished = {"done": False}
+
+    def _finish():
+        if finished["done"]:
+            return
+        finished["done"] = True
+        try:
+            end_request(lease_id, epoch, model=model)
+        except Exception:
+            logger.warning("LLM 请求结束记录异常 model=%s", model,
+                           exc_info=True)
+
+    method = str(getattr(request, "method", "") or "GET").upper()
+    target = _proxy_target(request)
+    headers = _proxy_request_headers(request)
+    conn = None
+    upstream = None
+    try:
+        conn, upstream = await run_in_threadpool(
+            _open_upstream, port, method, target, body, headers)
+    except Exception as exc:
+        _close_upstream(conn, upstream)
+        _finish()
+        logger.warning("LLM unit 转发失败 model=%s port=%s: %s", model, port,
+                       str(exc)[:160])
+        return JSONResponse({"detail": "LLM unit 转发失败"}, status_code=502)
+    status = int(getattr(upstream, "status", 0) or 0)
+    if _upstream_is_streaming(upstream):
+
+        async def _stream():
+            try:
+                while True:
+                    try:
+                        chunk = await run_in_threadpool(
+                            _read_upstream_chunk, upstream)
+                    except Exception:
+                        logger.warning("LLM 响应流读取失败 model=%s", model)
+                        break
+                    if not chunk:
+                        break
+                    yield chunk
+            finally:
+                _close_upstream(conn, upstream)
+                _finish()
+
+        stream_resp = StreamingResponse(_stream(), status_code=status)
+        _apply_upstream_headers(stream_resp, upstream)
+        return stream_resp
+    try:
+        payload = await run_in_threadpool(upstream.read)
+    except Exception as exc:
+        _close_upstream(conn, upstream)
+        _finish()
+        logger.warning("LLM 响应读取失败 model=%s: %s", model,
+                       str(exc)[:160])
+        return JSONResponse({"detail": "LLM unit 响应读取失败"},
+                            status_code=502)
+    resp_obj = Response(content=payload, status_code=status)
+    _apply_upstream_headers(resp_obj, upstream)
+    _close_upstream(conn, upstream)
+    _finish()
+    return resp_obj

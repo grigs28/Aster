@@ -253,8 +253,8 @@ def test_prepare_endpoint_gate_and_allowlist(monkeypatch):
     monkeypatch.setattr(imagehub, "_gpu_prepare_allowed_gpus", lambda: [0])
     executed = []
     monkeypatch.setattr(imagehub, "_gpu_prepare_for_lease",
-                        lambda gpus, domain: executed.append((gpus, domain))
-                        or {"ok": True})
+                        lambda gpus, domain, model="":
+                        executed.append((gpus, domain)) or {"ok": True})
     # flag 开且中心标记已见 -> 通过 allowlist 后执行
     req = _FakeReq({"gpus": [0], "domain": "IMG", "model": "zimage"},
                    headers={"x-aster-gpu-warm": "1"})
@@ -283,8 +283,8 @@ def test_node_endpoint_requires_center_warm_marker_when_flag_on(monkeypatch):
     monkeypatch.setitem(imagehub._GPU_WARM_CENTER_SEEN, "at", 0.0)
     executed = []
     monkeypatch.setattr(imagehub, "_gpu_prepare_for_lease",
-                        lambda gpus, domain: executed.append((gpus, domain))
-                        or {"ok": True})
+                        lambda gpus, domain, model="":
+                        executed.append((gpus, domain)) or {"ok": True})
     req = _FakeReq({"gpus": [0], "domain": "IMG"}, headers={})
     res = asyncio.run(imagehub.api_internal_gpu_prepare(req))
     assert res["skipped"] == "warm_disabled" and executed == []
