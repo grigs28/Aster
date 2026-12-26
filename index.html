@@ -1128,6 +1128,8 @@ client = httpx.Client(verify="imagehub.crt")</pre>
         <label style="display:flex;gap:4px;align-items:center"><input type="checkbox" data-srvdom="TTS">TTS</label>
         <label style="display:flex;gap:4px;align-items:center"><input type="checkbox" data-srvdom="ASR">ASR</label>
         <label style="display:flex;gap:4px;align-items:center"><input type="checkbox" data-srvdom="OCR">OCR</label>
+        <label style="display:flex;gap:4px;align-items:center"><input type="checkbox" data-srvdom="PADDLEOCR">PADDLEOCR</label>
+        <label style="display:flex;gap:4px;align-items:center"><input type="checkbox" data-srvdom="LLM">LLM</label>
       </span>
       <button class="mini" onclick="srvAdd()">保存</button>
       <button class="mini" onclick="document.getElementById('srvAdd').style.display='none'">取消</button>
@@ -2541,7 +2543,7 @@ async function loadServers(){
   if(ok) return loadClusterPool();
 }
 function srvDomChips(s){
-  const on = ["IMG","VID","TTS","ASR","OCR"].filter(k => !!(((s.domains||{})[k]||{}).enabled));
+  const on = ["IMG","VID","TTS","ASR","OCR","LLM"].filter(k => !!(((s.domains||{})[k]||{}).enabled));
   if(!on.length) return '<span class="sub">未启用域（点“编辑”勾选 IMG/VID/TTS/ASR）</span>';
   const LBL = {stopped:"停止", loading:"加载中", ready:"就绪", busy:"运行中"};
   return on.map(k => {
@@ -2732,7 +2734,7 @@ function srvEdit(id){
 }
 
 /* ==================== 服务器编辑抽屉 + 每域 GPU 调度表 ==================== */
-const SRV_DOMAINS = ["IMG", "VID", "TTS", "ASR", "OCR", "PADDLEOCR"];
+const SRV_DOMAINS = ["IMG", "VID", "TTS", "ASR", "OCR", "PADDLEOCR", "LLM"];
 const SRV_MODELS = {
   IMG: ["qwen", "zimage", "moss", "edit", "h3", "h3t",
         "flux2klein", "nemotron"],
@@ -2744,6 +2746,7 @@ const SRV_MODELS = {
         "whisper-large-v3-turbo", "granite-speech-4.1-2b"],
   OCR: ["mineru"],
   PADDLEOCR: ["vl", "v6"],
+  // LLM 的模型名由管理员在抽屉里动态填写，不在这里写死。
 };
 const SRV_PER_CARD_MAX = {
   "qwen3-tts": 1, "cosyvoice3": 5, "indextts2": 2, "indextts2-5": 2,
@@ -3043,12 +3046,16 @@ function srvDrawerOpen(s){
     managed[k] = !!(((s.domains || {})[k] || {}).managed);
     managedDirty[k] = false;
   });
+  const llmState = (typeof llmDrawerNewState === "function")
+    ? llmDrawerNewState(s)
+    : {rows: [], hadConfig: false, units: [], unitsLoaded: false,
+       unitsLoading: false, unitsError: ""};
   SRV_DRW = {id: s.id, isLocal: !!s.local, gpus, gpuInventory, doms, dirty: {},
              managed, managedDirty,
              models, ttsWorkers, fallback, apiStore, apiStoreFromCenter,
              modelEnabled, modelEnabledFromCenter,
              timeouts, timeoutsFromCenter, retentions, retentionsFromCenter,
-             asrAvail: {},
+             asrAvail: {}, llm: llmState,
              tab: null,
              prevFocus: document.activeElement};
 
@@ -3081,6 +3088,8 @@ function srvDrawerOpen(s){
   SRV_DRW.tab = SRV_DOMAINS.find(k => doms[k]) || null;
   srvDrawerTabs();
   srvDrawerRenderPane();
+  if(doms.LLM && !s.local && typeof llmDrawerEnsureUnits === "function")
+    llmDrawerEnsureUnits();
   if(!s.local) srvDrawerPrefill(s.id);
   if(!s.local) srvDrawerAvail(s.id);
 
@@ -3222,7 +3231,7 @@ function srvDrawerMergeEffective(d){
     SRV_DRW.modelEnabledFromCenter.IMG = true;
   }
   const apiMap = {IMG: "image", VID: "video", TTS: "voice", ASR: "asr",
-                  OCR: "ocr", PADDLEOCR: "paddleocr"};
+                  OCR: "ocr", PADDLEOCR: "paddleocr", LLM: "llm"};
   const eas = (eff.api_store && typeof eff.api_store === "object")
     ? eff.api_store : {};
   SRV_DOMAINS.forEach(k => {
@@ -3329,6 +3338,8 @@ function srvDrawerDom(cb){
   if(!cb.checked && SRV_DRW.tab === k){
     SRV_DRW.tab = SRV_DOMAINS.find(x => SRV_DRW.doms[x]) || null;
   }
+  if(SRV_DRW.doms.LLM && !SRV_DRW.isLocal
+     && typeof llmDrawerEnsureUnits === "function") llmDrawerEnsureUnits();
   srvDrawerTabs();
   srvDrawerRenderPane();
 }
@@ -3346,6 +3357,8 @@ function srvDrawerTabs(){
 function srvDrawerTab(k){
   if(!SRV_DRW) return;
   SRV_DRW.tab = k;
+  if(k === "LLM" && !SRV_DRW.isLocal
+     && typeof llmDrawerEnsureUnits === "function") llmDrawerEnsureUnits();
   srvDrawerTabs();
   srvDrawerRenderPane();
 }
@@ -3356,6 +3369,12 @@ function srvDrawerRenderPane(){
   if(!k){ box.innerHTML = '<div class="sub">勾选域后在此配置该域的 GPU 调度表。</div>'; return; }
   if(SRV_DRW.isLocal){
     box.innerHTML = '<div class="sub" style="line-height:1.8">本机 GPU 调度请在页面下方「本机 · 域与 GPU 调度」面板编辑；此处保存标签、地址与域开关。</div>';
+    return;
+  }
+  if(k === "LLM"){
+    box.innerHTML = (typeof llmDrawerPaneHtml === "function")
+      ? llmDrawerPaneHtml()
+      : '<div class="sub">LLM 页签不可用</div>';
     return;
   }
   const gpus = Array.isArray(SRV_DRW.gpuInventory) ? SRV_DRW.gpuInventory : SRV_DRW.gpus;
@@ -3497,6 +3516,373 @@ function srvDrawerRenderPane(){
       <th>启用</th><th>模型</th>${gpus.map(g => `<th title="GPU${g}${allocatable.has(g) ? "" : " · reserved"}"><span data-tip="GPU${g}${allocatable.has(g) ? "" : " · reserved 保留卡"}">GPU${g}${allocatable.has(g) ? "" : " · 保留"}</span></th>`).join("")}
       <th>卡数</th><th>并发</th><th>兜底</th><th>设计</th>${SRV_DRW.isLocal ? "" : "<th>预热</th>"}<th>ⓘ</th>
     </tr></thead><tbody>${rows}</tbody></table></div>`;
+}
+function llmDrawerState(){
+  return (SRV_DRW && SRV_DRW.llm && typeof SRV_DRW.llm === "object")
+    ? SRV_DRW.llm : null;
+}
+function llmUnitName(raw){
+  let u = String(raw == null ? "" : raw).trim();
+  if(!u) return "";
+  if(!/\.service$/.test(u)) u += ".service";
+  return u;
+}
+function llmNewRow(){
+  return {model: "", enabled: false, unit: "", kind: "vllm",
+          gpus: [], port: "", concurrency: 1, health_path: ""};
+}
+function llmRowFromServer(name, cfg){
+  cfg = (cfg && typeof cfg === "object") ? cfg : {};
+  const gpus = Array.isArray(cfg.gpus)
+    ? cfg.gpus.map(Number).filter(g => Number.isInteger(g) && g >= 0) : [];
+  const port = Number(cfg.port);
+  return {
+    model: String(name == null ? "" : name),
+    enabled: cfg.enabled === true,
+    unit: String(cfg.unit == null ? "" : cfg.unit),
+    kind: cfg.kind === "other" ? "other" : "vllm",
+    gpus: gpus.filter((g, i, a) => a.indexOf(g) === i).sort((a, b) => a - b),
+    port: (Number.isInteger(port) && port > 0) ? port : "",
+    concurrency: Math.max(1, parseInt(cfg.concurrency, 10) || 1),
+    health_path: String(cfg.health_path == null ? "" : cfg.health_path),
+  };
+}
+function llmDrawerNewState(s){
+  const domains = (s && s.domains && typeof s.domains === "object")
+    ? s.domains : {};
+  const hasLlm = !!domains.LLM;
+  const dom = hasLlm && typeof domains.LLM === "object" ? domains.LLM : {};
+  const rawModels = (dom.models && typeof dom.models === "object"
+    && !Array.isArray(dom.models)) ? dom.models : {};
+  const rows = Object.keys(rawModels).map(m => llmRowFromServer(m, rawModels[m]));
+  return {rows: rows, hadConfig: hasLlm, units: [], unitsLoaded: false,
+          unitsLoading: false, unitsError: ""};
+}
+function llmDrawerRowCfg(inp, key){
+  const st = llmDrawerState();
+  if(!st || !Array.isArray(st.rows) || !inp || !inp.dataset) return null;
+  const raw = inp.dataset[key];
+  if(raw === undefined || raw === null || raw === "") return null;
+  const i = parseInt(raw, 10);
+  if(!Number.isInteger(i) || i < 0 || i >= st.rows.length) return null;
+  return st.rows[i];
+}
+function llmDrawerGpuWarn(gpus){
+  return (Array.isArray(gpus) ? gpus : []).some(g => {
+    const n = Number(g);
+    return n === 2 || n === 3;
+  });
+}
+function llmOtherNoticeHtml(){
+  return `<div class="sub" data-llmnotice="1" style="margin-top:4px;line-height:1.5;color:#a9b3c6;max-width:380px;white-space:normal"><b>非 vLLM 的 unit 需要自己通过 systemd 回报空闲。</b> unit 文件要设置 NotifyAccess=main（或改用 Type=notify）；服务在开始处理请求时向 systemd 发 STATUS=BUSY，请求全部结束时发 STATUS=IDLE（命令行可用 systemd-notify STATUS=IDLE）。没有回报时，Aster 认为它不空闲，不会退租。</div>`;
+}
+function llmDrawerRowMissingUnit(r){
+  const st = llmDrawerState();
+  if(!st || !st.unitsLoaded || st.unitsError) return false;
+  const unit = llmUnitName(r && r.unit);
+  if(!unit) return false;
+  const names = new Set((Array.isArray(st.units) ? st.units : [])
+    .map(u => (u && u.name) ? String(u.name) : "").filter(Boolean));
+  return !names.has(unit);
+}
+function llmDrawerMissingUnits(){
+  const st = llmDrawerState();
+  if(!st || !st.unitsLoaded || st.unitsError) return [];
+  const names = new Set((Array.isArray(st.units) ? st.units : [])
+    .map(u => (u && u.name) ? String(u.name) : "").filter(Boolean));
+  return (Array.isArray(st.rows) ? st.rows : []).map(r => {
+    const unit = llmUnitName(r && r.unit);
+    if(!unit || names.has(unit)) return null;
+    const model = String(r && r.model != null ? r.model : "").trim();
+    return model ? `${model}（${unit}）` : unit;
+  }).filter(Boolean);
+}
+function llmDrawerSavePrompt(){
+  const missing = llmDrawerMissingUnits();
+  if(!missing.length) return "";
+  return `该节点未找到此 unit：${missing.join("、")}。仍要保存吗？（保存后节点会把它报为不可用）`;
+}
+function llmRowHtml(r, i, cands){
+  const idx = Number(i);
+  const gpus = Array.isArray(r.gpus) ? r.gpus.map(Number) : [];
+  const candsArr = Array.isArray(cands) ? cands.map(Number) : [];
+  const kind = r.kind === "other" ? "other" : "vllm";
+  const gpuChecks = candsArr.map(g =>
+    `<label class="srv-gchk"><input type="checkbox" data-llmgpu="${idx}|${g}"
+      ${gpus.includes(g) ? "checked" : ""} onchange="llmDrawerGpu(this)"> GPU${g}</label>`
+  ).join(" ");
+  const extraGpus = gpus.filter(g => !candsArr.includes(g));
+  const gpuHtml = (gpuChecks || '<span class="sub">无可用 GPU</span>')
+    + (extraGpus.length
+        ? `<div class="sub" style="color:#f5c451">已保存 GPU${esc(extraGpus.join("/"))} 不可用，请重新选择</div>`
+        : "")
+    + (llmDrawerGpuWarn(gpus)
+        ? `<div class="sub" style="color:#f5c451" data-llmgpuwarn="${idx}">这两张卡上有未登记的常驻服务，选了可能被它挡住</div>`
+        : "");
+  const missingUnit = llmDrawerRowMissingUnit(r);
+  const dirtyCls = (SRV_DRW && SRV_DRW.dirty && SRV_DRW.dirty.LLM) ? "srv-dirty" : "";
+  return `<tr data-llmrow="${idx}" class="${dirtyCls}">
+    <td style="text-align:center"><input type="checkbox" data-llmen="${idx}"
+      ${r.enabled ? "checked" : ""} onchange="llmDrawerEnabled(this)" title="模型启用"></td>
+    <td><input class="srvin" data-llmmodel="${idx}" value="${esc(r.model)}"
+      placeholder="模型名" style="width:150px" onchange="llmDrawerModel(this)"></td>
+    <td><input class="srvin" data-llmunit="${idx}" list="llmUnits" value="${esc(r.unit)}"
+      placeholder="name.service" style="width:190px" onchange="llmDrawerUnit(this)">${missingUnit
+        ? `<div class="sub" style="color:#f5c451" data-llmunitmiss="${idx}">该节点未找到此 unit</div>`
+        : ""}</td>
+    <td><select class="srvin" data-llmkind="${idx}" onchange="llmDrawerKind(this)">
+      <option value="vllm" ${kind === "vllm" ? "selected" : ""}>vllm</option>
+      <option value="other" ${kind === "other" ? "selected" : ""}>other</option></select>${kind === "other" ? llmOtherNoticeHtml() : ""}</td>
+    <td style="min-width:150px">${gpuHtml}</td>
+    <td><input type="number" class="srvin" data-llmport="${idx}" value="${esc(r.port)}"
+      min="1" max="65535" style="width:90px" onchange="llmDrawerPort(this)"></td>
+    <td><input type="number" class="srvin" data-llmconc="${idx}" value="${esc(r.concurrency)}"
+      min="1" style="width:80px" onchange="llmDrawerConcurrency(this)"></td>
+    <td><input class="srvin" data-llmhealth="${idx}" value="${esc(r.health_path)}"
+      placeholder="/health（可选）" style="width:120px" onchange="llmDrawerHealth(this)"></td>
+    <td style="text-align:center"><button class="mini" onclick="llmDrawerRemove(${idx})">删除</button></td>
+  </tr>`;
+}
+function llmDrawerPaneHtml(){
+  const st = llmDrawerState();
+  const rows = st && Array.isArray(st.rows) ? st.rows : [];
+  const cands = (SRV_DRW && Array.isArray(SRV_DRW.gpus)) ? SRV_DRW.gpus : [];
+  const units = st && Array.isArray(st.units) ? st.units : [];
+  const opts = units.map(u => {
+    const name = (u && u.name) ? String(u.name) : "";
+    if(!name) return "";
+    const state = (u && u.state) ? `（${String(u.state)}）` : "";
+    return `<option value="${esc(name)}">${esc(name + state)}</option>`;
+  }).join("");
+  const unitHint = st && st.unitsError
+    ? `unit 列表读取失败，可直接手动输入（${esc(st.unitsError)}）`
+    : (st && st.unitsLoaded && !units.length
+        ? "节点未上报 unit 文件，可直接手动输入"
+        : "unit 可从下拉候选选择，也可直接输入文件名");
+  const rowsHtml = rows.map((r, i) => llmRowHtml(r, i, cands)).join("");
+  const body = rowsHtml || '<tr data-llmempty="1"><td colspan="9" class="sub" style="padding:10px">暂无 LLM 模型，点下方“+ 添加模型”新增一行</td></tr>';
+  return `<div class="sub" style="margin-bottom:6px">LLM：每个模型对应节点上的一个 systemd unit 文件；模型名即请求里的 <code>model</code>。GPU 只列出可租卡（已排除保留卡）。</div>
+    <div class="row" style="margin-bottom:6px;gap:8px;align-items:center;flex-wrap:wrap">
+      <button class="mini" onclick="llmDrawerAdd()">+ 添加模型</button>
+      <span class="sub" data-llmunitshint="1">${unitHint}</span>
+    </div>
+    <datalist id="llmUnits">${opts}</datalist>
+    <div style="overflow-x:auto"><table class="srv-sched" data-llmtable="1"><thead><tr>
+      <th>启用</th><th>模型名</th><th>unit 文件</th><th>服务类型</th><th>GPU</th><th>端口</th><th>并发数</th><th>健康路径</th><th></th>
+    </tr></thead><tbody>${body}</tbody></table></div>`;
+}
+function llmDrawerDirtyRender(){
+  if(SRV_DRW && SRV_DRW.dirty) SRV_DRW.dirty.LLM = true;
+  if(typeof srvDrawerTabs === "function") srvDrawerTabs();
+  if(typeof srvDrawerRenderPane === "function") srvDrawerRenderPane();
+}
+function llmDrawerAdd(){
+  const st = llmDrawerState();
+  if(!st) return;
+  if(!Array.isArray(st.rows)) st.rows = [];
+  st.rows.push(llmNewRow());
+  llmDrawerDirtyRender();
+}
+function llmDrawerRemove(i){
+  const st = llmDrawerState();
+  if(!st || !Array.isArray(st.rows)) return;
+  const idx = parseInt(i, 10);
+  if(!Number.isInteger(idx) || idx < 0 || idx >= st.rows.length) return;
+  st.rows.splice(idx, 1);
+  llmDrawerDirtyRender();
+}
+function llmDrawerModel(inp){
+  const r = llmDrawerRowCfg(inp, "llmmodel");
+  if(!r) return;
+  r.model = String(inp.value == null ? "" : inp.value);
+  llmDrawerDirtyRender();
+}
+function llmDrawerUnit(inp){
+  const r = llmDrawerRowCfg(inp, "llmunit");
+  if(!r) return;
+  r.unit = String(inp.value == null ? "" : inp.value);
+  llmDrawerDirtyRender();
+}
+function llmDrawerKind(inp){
+  const r = llmDrawerRowCfg(inp, "llmkind");
+  if(!r) return;
+  r.kind = String(inp.value) === "other" ? "other" : "vllm";
+  llmDrawerDirtyRender();
+}
+function llmDrawerGpu(inp){
+  const st = llmDrawerState();
+  if(!st || !inp || !inp.dataset) return;
+  const parts = String(inp.dataset.llmgpu || "").split("|");
+  const idx = parseInt(parts[0], 10);
+  const g = Number(parts[1]);
+  const r = (Array.isArray(st.rows) && Number.isInteger(idx)) ? st.rows[idx] : null;
+  if(!r || !Number.isInteger(g) || g < 0) return;
+  const allowed = (SRV_DRW && Array.isArray(SRV_DRW.gpus)) ? SRV_DRW.gpus : [];
+  if(!allowed.includes(g)) return;
+  const set = new Set(Array.isArray(r.gpus) ? r.gpus.map(Number) : []);
+  if(inp.checked) set.add(g); else set.delete(g);
+  r.gpus = [...set].filter(x => allowed.includes(x)).sort((a, b) => a - b);
+  llmDrawerDirtyRender();
+}
+function llmDrawerPort(inp){
+  const r = llmDrawerRowCfg(inp, "llmport");
+  if(!r) return;
+  const raw = String(inp.value == null ? "" : inp.value).trim();
+  if(!raw){ r.port = ""; }
+  else {
+    const n = parseInt(raw, 10);
+    r.port = Number.isFinite(n) ? n : "";
+  }
+  llmDrawerDirtyRender();
+}
+function llmDrawerConcurrency(inp){
+  const r = llmDrawerRowCfg(inp, "llmconc");
+  if(!r) return;
+  let n = parseInt(inp.value, 10);
+  if(!Number.isFinite(n) || n < 1) n = 1;
+  r.concurrency = n;
+  llmDrawerDirtyRender();
+}
+function llmDrawerHealth(inp){
+  const r = llmDrawerRowCfg(inp, "llmhealth");
+  if(!r) return;
+  r.health_path = String(inp.value == null ? "" : inp.value);
+  llmDrawerDirtyRender();
+}
+function llmDrawerEnabled(inp){
+  const r = llmDrawerRowCfg(inp, "llmen");
+  if(!r) return;
+  r.enabled = !!inp.checked;
+  llmDrawerDirtyRender();
+}
+async function llmDrawerLoadUnits(id){
+  const drw = SRV_DRW;
+  if(!drw || !drw.llm) return;
+  const st = drw.llm;
+  st.unitsLoading = true;
+  try{
+    const r = await fetch(`/api/servers/${encodeURIComponent(id)}/llm/units`,
+                          {cache: "no-store"});
+    let d = {};
+    try{ d = await r.json(); }catch(e){ d = {}; }
+    if(SRV_DRW !== drw || SRV_DRW.id !== id) return;
+    if(r.ok && d && d.ok === true && Array.isArray(d.units)){
+      st.units = d.units.filter(u => u && u.name).map(u => ({
+        name: String(u.name), state: String(u.state || ""),
+      }));
+      st.unitsError = "";
+    }else{
+      st.units = [];
+      st.unitsError = (d && d.error) ? String(d.error) : ("HTTP " + r.status);
+    }
+  }catch(e){
+    if(SRV_DRW !== drw || SRV_DRW.id !== id) return;
+    st.units = [];
+    st.unitsError = String((e && e.message) || "读取失败");
+  }finally{
+    if(SRV_DRW === drw && SRV_DRW.id === id){
+      st.unitsLoading = false;
+      st.unitsLoaded = true;
+      if(drw.tab === "LLM" && typeof srvDrawerRenderPane === "function")
+        srvDrawerRenderPane();
+    }
+  }
+}
+function llmDrawerEnsureUnits(){
+  const drw = SRV_DRW;
+  if(!drw || drw.isLocal) return;
+  const st = llmDrawerState();
+  if(!st || st.unitsLoaded || st.unitsLoading) return;
+  if(typeof llmDrawerLoadUnits === "function") return llmDrawerLoadUnits(drw.id);
+}
+function llmRowPayload(r){
+  const allowed = (SRV_DRW && Array.isArray(SRV_DRW.gpus)) ? SRV_DRW.gpus : [];
+  const gpus = (Array.isArray(r.gpus) ? r.gpus.map(Number) : [])
+    .filter(g => Number.isInteger(g) && g >= 0 && allowed.includes(g))
+    .filter((g, i, a) => a.indexOf(g) === i)
+    .sort((a, b) => a - b);
+  const out = {
+    enabled: r.enabled === true,
+    unit: String(r.unit == null ? "" : r.unit).trim(),
+    kind: r.kind === "other" ? "other" : "vllm",
+    gpus: gpus,
+    port: Number(r.port),
+    concurrency: Math.max(1, parseInt(r.concurrency, 10) || 1),
+  };
+  const hp = String(r.health_path == null ? "" : r.health_path).trim();
+  if(hp) out.health_path = hp;
+  return out;
+}
+function llmDrawerDomainBody(){
+  const st = llmDrawerState();
+  if(!st || !SRV_DRW) return null;
+  const enabled = !!SRV_DRW.doms.LLM;
+  if(!enabled && !SRV_DRW.dirty.LLM && !st.hadConfig) return null;
+  const models = {};
+  (Array.isArray(st.rows) ? st.rows : []).forEach(r => {
+    const name = String(r && r.model != null ? r.model : "").trim();
+    if(!name) return;
+    models[name] = llmRowPayload(r);
+  });
+  return {enabled: enabled, models: models};
+}
+function llmDrawerValidate(item){
+  const st = llmDrawerState();
+  if(!st) return "";
+  const rows = Array.isArray(st.rows) ? st.rows : [];
+  const allowed = (SRV_DRW && Array.isArray(SRV_DRW.gpus)) ? SRV_DRW.gpus : [];
+  const enabled = !!(item && item.enabled === true);
+  const names = new Set(), units = new Set(), ports = new Set();
+  for(let i = 0; i < rows.length; i++){
+    const r = rows[i] || {};
+    const name = String(r.model == null ? "" : r.model).trim();
+    const unitRaw = String(r.unit == null ? "" : r.unit).trim();
+    const portRaw = String(r.port == null ? "" : r.port).trim();
+    const gs = Array.isArray(r.gpus) ? r.gpus.map(Number) : [];
+    const hp = String(r.health_path == null ? "" : r.health_path).trim();
+    const blank = !name && !unitRaw && !portRaw && !gs.length && !hp;
+    if(blank && !enabled) continue;
+    if(!name) return `LLM：第 ${i + 1} 行请填写模型名`;
+    if(!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(name))
+      return `LLM：模型名「${name}」不合法（只能用字母、数字、_ . -，且以字母或数字开头）`;
+    if(names.has(name)) return `LLM：模型名重复：${name}`;
+    names.add(name);
+    const unit = llmUnitName(unitRaw);
+    if(!unit) return `LLM.${name}：请填写 unit 文件`;
+    if(unit.indexOf("/") >= 0 || unit.indexOf("..") >= 0
+       || /^[.-]/.test(unit) || unit.length > 120 || /\s/.test(unit))
+      return `LLM.${name}：unit 文件名不合法：${unitRaw}`;
+    if(units.has(unit)) return `LLM.${name}：unit 重复：${unit}`;
+    units.add(unit);
+    if(r.kind !== "vllm" && r.kind !== "other")
+      return `LLM.${name}：服务类型只能是 vllm 或 other`;
+    const badGpu = gs.filter(g => !Number.isInteger(g) || !allowed.includes(g));
+    if(badGpu.length)
+      return `LLM.${name}：GPU${badGpu.join("/")} 不可用（不在可租卡列表或为保留卡）`;
+    if(!gs.length) return `LLM.${name}：请至少选择一张可用 GPU`;
+    if(new Set(gs).size !== gs.length)
+      return `LLM.${name}：GPU 不能重复`;
+    const port = Number(portRaw);
+    if(!portRaw || !Number.isInteger(port) || port < 1 || port > 65535)
+      return `LLM.${name}：端口需为 1–65535`;
+    if(ports.has(port)) return `LLM.${name}：端口重复：${port}`;
+    ports.add(port);
+    const conc = Number(r.concurrency);
+    if(!Number.isInteger(conc) || conc < 1)
+      return `LLM.${name}：并发数需为不小于 1 的整数`;
+  }
+  return "";
+}
+function llmDrawerAfterSave(domain){
+  const st = llmDrawerState();
+  if(!st) return;
+  if(domain && domain.models && typeof domain.models === "object"
+     && !Array.isArray(domain.models)){
+    st.rows = Object.keys(domain.models).map(
+      m => llmRowFromServer(m, domain.models[m]));
+    st.hadConfig = true;
+  }
+  if(SRV_DRW && SRV_DRW.dirty) SRV_DRW.dirty.LLM = false;
 }
 function srvDrawerManaged(inp){
   if(!SRV_DRW) return;
@@ -3646,6 +4032,13 @@ function srvDrawerBody(){
   const domains = {};
   SRV_DOMAINS.forEach(k => {
     const enabled = !!SRV_DRW.doms[k];
+    if(k === "LLM"){
+      if(typeof llmDrawerDomainBody === "function"){
+        const llmItem = llmDrawerDomainBody();
+        if(llmItem) domains[k] = llmItem;
+      }
+      return;
+    }
     const item = {enabled};
     const ocrDomain = k === "OCR" || k === "PADDLEOCR";
     if(!SRV_DRW.isLocal && (enabled || ocrDomain) && SRV_MODELS[k] && SRV_DRW.managed[k]
@@ -3797,6 +4190,11 @@ function srvDrawerValidate(body){
       if(sum > 64) return "TTS worker 总数不能超过 64";
     }
   }
+  if(body.domains && body.domains.LLM
+     && typeof llmDrawerValidate === "function"){
+    const llmErr = llmDrawerValidate(body.domains.LLM);
+    if(llmErr) return llmErr;
+  }
   return "";
 }
 async function srvDrawerPreload(domain, model){
@@ -3860,6 +4258,14 @@ async function srvDrawerSave(){
     showToast(bad, "err");
     return;
   }
+  if(body.domains && body.domains.LLM
+     && typeof llmDrawerSavePrompt === "function"){
+    const warn = llmDrawerSavePrompt();
+    if(warn){
+      const proceed = (typeof confirm === "function") ? confirm(warn) : true;
+      if(!proceed) return;
+    }
+  }
   if(st) st.textContent = "保存中…";
   if(btn) btn.disabled = true;
   try{
@@ -3887,6 +4293,8 @@ async function srvDrawerSave(){
         });
       }
     });
+    if(saved.LLM && typeof llmDrawerAfterSave === "function")
+      llmDrawerAfterSave(saved.LLM);
     if(st) st.textContent = "已保存";
     showToast("已保存", "ok");
     await loadServers();
@@ -6101,6 +6509,25 @@ function dbRenderGpuByServers(servers){
     </div>`;
   }).join("") || '<div class="sub">没有服务器</div>';
 }
+function llmDashboardInfo(st, servers){
+  const doms = (st && st.domains && typeof st.domains === "object")
+    ? st.domains : {};
+  const raw = doms.LLM;
+  let enabled = raw !== undefined && raw !== null && raw !== false;
+  if(!enabled && Array.isArray(servers)){
+    enabled = servers.some(s => {
+      const llm = (s && s.domains && typeof s.domains === "object")
+        ? s.domains.LLM : null;
+      return !!(llm && llm.enabled);
+    });
+  }
+  if(!enabled) return null;
+  let state = "stopped";
+  if(typeof raw === "string" && raw) state = raw;
+  else if(raw && typeof raw === "object"
+          && typeof raw.state === "string" && raw.state) state = raw.state;
+  return {state: state, model: "", q: ""};
+}
 async function loadDashboard(){
   const gpuBox = document.getElementById("dbGpu");
   if(!gpuBox) return;
@@ -6118,6 +6545,18 @@ async function loadDashboard(){
       <div style="font-size:22px;font-weight:700;color:${col}">${esc(pct)}%</div>
       <div class="sub">显存 ${esc(used)}/${esc(total)}G · ${esc(g.temp ?? "-")}°C · ${esc(Math.round(g.power_draw || 0))}/${esc(Math.round(g.power_limit || 0))}W</div></div>`;
   }).join("") || '<div class="sub">GPU 数据不可用</div>';
+  const sbox = document.getElementById("dbServersBox");
+  let serversList = null;
+  try{
+    const sr = await fetch("/api/servers", {cache:"no-store"});
+    if(sr.ok){
+      const sd = await sr.json();
+      serversList = Array.isArray(sd && sd.servers) ? sd.servers : [];
+      dbRenderGpuByServers(serversList);
+      sbox.innerHTML = `<div class="card"><div class="cardhead"><b>节点 / Agent</b></div>` +
+        serversList.map(s => `<div class="sub">${esc(s.label || s.id)} · ${s.local ? "中心" : esc(s.address || "")} · ${s.online ? "在线" : "离线"} · GPU ${(s.gpus || []).length}${s.agent_version ? " · Agent " + esc(s.agent_version) : ""}</div>`).join("") + `</div>`;
+    } else sbox.innerHTML = "";
+  }catch(e){ sbox.innerHTML = ""; }
   const doms = st.domains || {};
   const loaded = st.loaded || "";
   const q = st.queue || {};
@@ -6139,22 +6578,20 @@ async function loadDashboard(){
     ASR: {state: doms.ASR, model: asrLoaded, q: ""},
     OCR: {state: doms.OCR, model: "", q: ""}
   };
-  document.getElementById("dbDomains").innerHTML = ["IMG","VID","TTS","ASR","OCR"].map(k => {
+  const llmInfo = (typeof llmDashboardInfo === "function")
+    ? llmDashboardInfo(st, serversList) : null;
+  const domList = ["IMG","VID","TTS","ASR","OCR"];
+  if(llmInfo){
+    info.LLM = {state: llmInfo.state, model: llmInfo.model || "",
+                q: llmInfo.q || ""};
+    domList.push("LLM");
+  }
+  document.getElementById("dbDomains").innerHTML = domList.map(k => {
     const d = info[k], col = dbColor(d.state);
     return `<div class="card"><div class="cardhead"><b>${k}</b><span class="sub" style="color:${col};font-weight:700">${dbLbl(d.state)}</span></div>
       <div class="sub">模型：${esc(d.model || "—")}</div>
       <div class="sub">运行/等待：${esc(d.q || "—")}</div></div>`;
   }).join("");
-  const sbox = document.getElementById("dbServersBox");
-  try{
-    const sr = await fetch("/api/servers", {cache:"no-store"});
-    if(sr.ok){
-      const sd = await sr.json();
-      dbRenderGpuByServers(sd.servers || []);
-      sbox.innerHTML = `<div class="card"><div class="cardhead"><b>节点 / Agent</b></div>` +
-        (sd.servers || []).map(s => `<div class="sub">${esc(s.label || s.id)} · ${s.local ? "中心" : esc(s.address || "")} · ${s.online ? "在线" : "离线"} · GPU ${(s.gpus || []).length}${s.agent_version ? " · Agent " + esc(s.agent_version) : ""}</div>`).join("") + `</div>`;
-    } else sbox.innerHTML = "";
-  }catch(e){ sbox.innerHTML = ""; }
   const qbox = document.getElementById("dbQueueBox");
   try{
     const cr = await fetch("/api/cluster/status", {cache:"no-store"});
