@@ -237,7 +237,18 @@ class _FakeUnits:
 
     def unit_containers(self, host, unit):
         self._rec("unit_containers", host, unit)
-        return list(self.containers.get(unit, []))
+        spec = self.containers.get(unit) or {}
+        if isinstance(spec, dict):
+            out = {
+                "containers": list(spec.get("containers") or []),
+                "compose_projects": list(
+                    spec.get("compose_projects") or []),
+            }
+            if spec.get("compose_files"):
+                out["compose_files"] = list(
+                    spec.get("compose_files") or [])
+            return out
+        return {"containers": list(spec), "compose_projects": []}
 
 
 class _FakeHost:

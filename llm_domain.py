@@ -21,6 +21,7 @@ import http.client
 import importlib
 import logging
 import math
+import os
 import threading
 import time
 from urllib.parse import quote, quote_from_bytes
@@ -55,6 +56,9 @@ _STARTED = False
 _THREAD_ENABLED = False
 _KEEPALIVE_LOCK = threading.Lock()
 _KEEPALIVE = {"thread": None, "stop": None}
+# 冷退租后台线程表：组键 -> {"thread": Thread, "stop": Event}，防同 key 重入
+_RELEASE_THREADS_LOCK = threading.Lock()
+_RELEASE_THREADS: dict = {}
 
 
 class LlmDomainError(Exception):
@@ -490,6 +494,10 @@ def _rows() -> dict[str, dict]:
     if _units() is None:
         return {}
     settings = _adapter_settings()
+    local = settings.get("local_domains")
+    if isinstance(local, dict) and local.get("LLM") is False:
+        # 服务器级 LLM 域被管理员禁用：视为空调度表（不观测/不驱逐/不自启）
+        return {}
     raw_map = settings.get("llm_models")
     if not isinstance(raw_map, dict) or not raw_map:
         return {}
@@ -600,6 +608,7 @@ def bind(adapter) -> None:
     """绑定节点适配器并重置本模块生命周期状态。"""
     global _ADAPTER, _STARTED, _THREAD_ENABLED
     _stop_keepalive()
+    _stop_cold_release_threads()
     with _LOCK:
         _GROUPS.clear()
         _ORPHANS.clear()
@@ -616,6 +625,20 @@ def _stop_keepalive() -> None:
         _KEEPALIVE["thread"] = None
     if ev is not None:
         ev.set()
+
+
+def _stop_cold_release_threads() -> None:
+    """置位并清空所有冷退租后台线程（daemon 线程，不等待阻塞中的系统调用）。"""
+    with _RELEASE_THREADS_LOCK:
+        items = list(_RELEASE_THREADS.items())
+        _RELEASE_THREADS.clear()
+    for _key, rec in items:
+        ev = rec.get("stop") if isinstance(rec, dict) else None
+        if ev is not None:
+            try:
+                ev.set()
+            except Exception:
+                pass
 
 
 def _keepalive_running() -> bool:
@@ -738,9 +761,9 @@ def _apply_revoked_result(key, lid: str, ep: int) -> bool:
         release_now = _mark_revoked_cold_release_locked(cur)
     if release_now:
         try:
-            _cold_release_key(key)
+            _start_cold_release(key)
         except Exception:
-            logger.warning("LLM 撤销租约冷退租异常 %s:%s", lid, ep,
+            logger.warning("LLM 撤销租约冷退租启动异常 %s:%s", lid, ep,
                            exc_info=True)
     return True
 
@@ -813,9 +836,9 @@ def _keepalive_once() -> None:
         continue
     for key in retry:
         try:
-            _cold_release_key(key)
+            _start_cold_release(key)
         except Exception:
-            logger.warning("LLM 释放重试异常 key=%s", key, exc_info=True)
+            logger.warning("LLM 释放重试启动异常 key=%s", key, exc_info=True)
     for lid, ep in orphans:
         try:
             _release_orphan_once(lid, ep)
@@ -1108,8 +1131,99 @@ def unit_files() -> list[dict]:
     return out
 
 
+def _host_container_field(host, method, cid) -> str:
+    fn = getattr(host, method, None)
+    if not callable(fn):
+        return ""
+    try:
+        return str(fn(cid) or "").strip()
+    except Exception:
+        return ""
+
+
+def _host_container_files(host, cid) -> list:
+    """容器所属 compose 配置文件（优先可选 host 接口，其次 docker inspect 标签）。"""
+    fn = getattr(host, "docker_container_config_files", None)
+    if callable(fn):
+        try:
+            val = fn(cid)
+        except Exception:
+            return []
+        if isinstance(val, (list, tuple, set)):
+            return [str(p).strip() for p in val if str(p or "").strip()]
+        if isinstance(val, str):
+            return [p.strip() for p in val.split(",") if p.strip()]
+        return []
+    docker_fn = getattr(host, "docker", None)
+    if not callable(docker_fn):
+        return []
+    try:
+        res = docker_fn(
+            "inspect", "--format",
+            '{{index .Config.Labels "com.docker.compose.project.config_files"}}',
+            "--", cid)
+    except Exception:
+        return []
+    try:
+        rc = int(res[0])
+        out = str(res[1] or "")
+    except Exception:
+        return []
+    if rc != 0:
+        return []
+    text = out.strip()
+    if not text or text.startswith("<"):
+        return []
+    return [p.strip() for p in text.split(",") if p.strip()]
+
+
+def _safe_compose_file_path(path) -> str:
+    text = str(path or "").strip()
+    if not text or not text.startswith("/"):
+        return ""
+    if ".." in text.split("/"):
+        return ""
+    if any(ch in text for ch in "$`()|;&<>\n\r"):
+        return ""
+    return text
+
+
+def _host_compose_file_has_cid(host, path, cid) -> bool:
+    safe = _safe_compose_file_path(path)
+    if not safe or not cid:
+        return False
+    docker_fn = getattr(host, "docker", None)
+    if not callable(docker_fn):
+        return False
+    try:
+        res = docker_fn("compose", "-f", safe, "ps", "-q")
+    except Exception:
+        return False
+    try:
+        if int(res[0]) != 0:
+            return False
+        out = str(res[1] or "")
+    except Exception:
+        return False
+    x = str(cid).strip().lower()
+    for item in out.split():
+        y = item.strip().lower()
+        if not y:
+            continue
+        if (x == y or (len(x) >= 12 and len(y) >= 12
+                       and (x.startswith(y) or y.startswith(x)))):
+            return True
+    return False
+
+
 def managed_gpu_pids() -> frozenset[int]:
-    """属于已登记 LLM unit 的 GPU 进程 PID 集合。"""
+    """属于已登记 LLM unit 的 GPU 进程 PID 集合。
+
+    ``unit_containers`` 真实实现返回
+    ``{"containers": [...], "compose_projects": [...], "compose_files": [...]}``；
+    同时兼容旧的列表假对象。容器进程按容器 ID/名称、compose 项目标签与
+    compose 配置文件归属到已登记 unit。
+    """
     rows = _rows()
     if not rows or _units() is None:
         return frozenset()
@@ -1129,18 +1243,37 @@ def managed_gpu_pids() -> frozenset[int]:
     if apps is None or not isinstance(apps, (list, tuple)):
         return frozenset()
     container_owners = {}
+    project_owners = {}
+    file_owners = {}
     units = _units()
     container_fn = getattr(units, "unit_containers", None)
     if callable(container_fn):
         for unit in registered:
             try:
-                containers = container_fn(host, unit)
+                spec = container_fn(host, unit)
             except Exception:
                 continue
-            if isinstance(containers, (list, tuple, set)):
-                for name in containers:
-                    if name:
-                        container_owners[str(name)] = unit
+            names = []
+            projects = []
+            files = []
+            if isinstance(spec, dict):
+                raw_names = spec.get("containers") or []
+                raw_projects = spec.get("compose_projects") or []
+                raw_files = spec.get("compose_files") or []
+                if isinstance(raw_names, (list, tuple, set)):
+                    names = [str(n) for n in raw_names if n]
+                if isinstance(raw_projects, (list, tuple, set)):
+                    projects = [str(p) for p in raw_projects if p]
+                if isinstance(raw_files, (list, tuple, set)):
+                    files = [str(f) for f in raw_files if f]
+            elif isinstance(spec, (list, tuple, set)):
+                names = [str(n) for n in spec if n]
+            for name in names:
+                container_owners[name] = unit
+            for project in projects:
+                project_owners[project] = unit
+            for path in files:
+                file_owners[os.path.normpath(path)] = unit
     proc_unit_fn = getattr(host, "proc_unit", None)
     proc_container_fn = getattr(host, "proc_container", None)
     pids = set()
@@ -1164,14 +1297,44 @@ def managed_gpu_pids() -> frozenset[int]:
         if isinstance(proc_unit, str) and proc_unit in registered:
             pids.add(pid)
             continue
-        container = ""
-        if callable(proc_container_fn):
-            try:
-                container = proc_container_fn(pid) or ""
-            except Exception:
-                container = ""
-        if container and str(container) in container_owners:
+        if not callable(proc_container_fn):
+            continue
+        try:
+            container = proc_container_fn(pid) or ""
+        except Exception:
+            container = ""
+        if not container:
+            continue
+        container = str(container).strip()
+        if container_owners.get(container):
             pids.add(pid)
+            continue
+        if container_owners:
+            name = _host_container_field(
+                host, "docker_container_name", container)
+            if name and container_owners.get(name):
+                pids.add(pid)
+                continue
+        if project_owners:
+            project = _host_container_field(
+                host, "docker_container_project", container)
+            if project and project_owners.get(project):
+                pids.add(pid)
+                continue
+        if file_owners:
+            matched = False
+            for path in _host_container_files(host, container):
+                owner = file_owners.get(os.path.normpath(path))
+                if owner:
+                    matched = True
+                    break
+            if not matched:
+                for path in file_owners:
+                    if _host_compose_file_has_cid(host, path, container):
+                        matched = True
+                        break
+            if matched:
+                pids.add(pid)
     return frozenset(pids)
 
 
@@ -1320,8 +1483,14 @@ def _evict_entry_active(cur: dict) -> bool:
     return False
 
 
-def _evict_rollback_locked(pending: list, token, detail: str = "") -> bool:
-    """恢复仍带本 token 驱逐标记的条目原状态；返回是否发现被激活的条目。"""
+def _evict_rollback_locked(pending: list, token, detail: str = "",
+                           unit_stopped: bool = False) -> bool:
+    """恢复仍带本 token 驱逐标记的条目原状态；返回是否发现被激活的条目。
+
+    unit_stopped=True 表示 stop_and_confirm 已成功（unit 已停），只是后续
+    核验失败：此时不能恢复成 warm（账本会与“unit 已停”不一致），必须降级
+    为冷惰性条目（warm=False、center_released=True），由下一次 adopt 重新启动。
+    """
     active_seen = False
     for item in pending:
         cur = _GROUPS.get(item["key"])
@@ -1338,8 +1507,24 @@ def _evict_rollback_locked(pending: list, token, detail: str = "") -> bool:
             cur.pop("_evict_created", None)
             active_seen = True
             continue
-        cur["accepting"] = item["saved_accepting"]
-        cur["last_error"] = detail if detail else item["saved_last_error"]
+        if unit_stopped:
+            cur["accepting"] = False
+            cur["warm"] = False
+            cur["warm_pending"] = False
+            cur["center_released"] = True
+            cur["stopping"] = False
+            cur["releasing"] = False
+            cur["release_pending"] = False
+            cur["release_reason"] = None
+            cur["idle_since"] = None
+            cur["yielding"] = False
+            cur["yielding_to"] = None
+            cur.pop("_yield_prev_accepting", None)
+            cur["last_error"] = detail or "unit 已停止，核验未通过"
+        else:
+            cur["accepting"] = item["saved_accepting"]
+            cur["last_error"] = (detail if detail
+                                 else item["saved_last_error"])
         cur.pop("_evicting", None)
         cur.pop("_evict_created", None)
     return active_seen
@@ -1531,7 +1716,8 @@ def evict_for_prepare(target_gpus, dom, model=None):
             if v_detail:
                 detail += "：%s" % v_detail
             with _LOCK:
-                active_seen = _evict_rollback_locked(pending, token, detail)
+                active_seen = _evict_rollback_locked(
+                    pending, token, detail, unit_stopped=True)
             if active_seen:
                 return (False, "LLM 驱逐期间出现活跃租约")
             return (False, detail)
@@ -1675,6 +1861,7 @@ def adopt_placement(model, placement_id, request_id, attempt_id,
         expires = 0.0
 
     # 3) 锁内采纳或建条目；复核本地状态（期间可能被驱逐/让路/配置变更）
+    warm_reuse = False
     with _LOCK:
         cur = _GROUPS.get(key)
         denial = _adopt_denial_locked(cur)
@@ -1687,6 +1874,7 @@ def adopt_placement(model, placement_id, request_id, attempt_id,
             if cur is not None:
                 was_warm = bool(cur.get("warm")
                                 and cur.get("center_released"))
+                warm_reuse = was_warm
                 cur["id"] = lid
                 cur["epoch"] = int(ep)
                 cur["expires"] = expires
@@ -1712,12 +1900,10 @@ def adopt_placement(model, placement_id, request_id, attempt_id,
                 cur["last_error"] = ""
                 cur["users"] = int(cur.get("users") or 0) + 1
                 cur["active"] = int(cur.get("active") or 0) + 1
-                if was_warm:
-                    cur.pop("_starting", None)
-                    need_start = False
-                else:
-                    cur["_starting"] = True
-                    need_start = True
+                # 暖组复用也要在锁外核验 unit 存活/就绪；置 _starting 阻止
+                # 并发 adopt 在核验/补启动完成前拿到成功响应。
+                cur["_starting"] = True
+                need_start = True
                 entry = cur
             else:
                 entry = {
@@ -1766,27 +1952,54 @@ def adopt_placement(model, placement_id, request_id, attempt_id,
     if not need_start:
         return view
 
-    # 4) 锁外核实/启动 unit（冷组或活跃组 unit 可能已不在）
+    # 4) 锁外核实/启动 unit（冷组或活跃组 unit 可能已不在；暖组也必须核验）
     units = _units()
     started = True
     if units is None:
         started = False
     else:
         host = _host()
-        try:
-            state = units.unit_state(host, row["unit"])
-        except Exception:
-            state = "unknown"
-        if state != "active":
+        if warm_reuse:
             try:
-                started = bool(units.start(
-                    host, row["unit"], START_TIMEOUT_S,
-                    port=row["port"],
-                    health_path=row["health_path"]))
+                state = units.unit_state(host, row["unit"])
             except Exception:
-                logger.warning("LLM unit 启动异常 unit=%s", row["unit"],
-                               exc_info=True)
-                started = False
+                state = "unknown"
+            ready_ok = (state == "active")
+            if ready_ok:
+                ready_fn = getattr(units, "is_ready", None)
+                if callable(ready_fn):
+                    try:
+                        ready_ok = bool(ready_fn(
+                            host, row["port"], row["health_path"]))
+                    except Exception:
+                        ready_ok = False
+            if ready_ok:
+                started = True
+            else:
+                try:
+                    started = bool(units.start(
+                        host, row["unit"], START_TIMEOUT_S,
+                        port=row["port"],
+                        health_path=row["health_path"]))
+                except Exception:
+                    logger.warning("LLM unit 启动异常 unit=%s",
+                                   row["unit"], exc_info=True)
+                    started = False
+        else:
+            try:
+                state = units.unit_state(host, row["unit"])
+            except Exception:
+                state = "unknown"
+            if state != "active":
+                try:
+                    started = bool(units.start(
+                        host, row["unit"], START_TIMEOUT_S,
+                        port=row["port"],
+                        health_path=row["health_path"]))
+                except Exception:
+                    logger.warning("LLM unit 启动异常 unit=%s",
+                                   row["unit"], exc_info=True)
+                    started = False
     if started:
         release_now = False
         found = False
@@ -1823,9 +2036,9 @@ def adopt_placement(model, placement_id, request_id, attempt_id,
         if found:
             if release_now:
                 try:
-                    _cold_release_key(key)
+                    _start_cold_release(key)
                 except Exception:
-                    logger.warning("LLM 启动后待释放收敛异常 %s:%s",
+                    logger.warning("LLM 启动后待释放收敛启动异常 %s:%s",
                                    lid, ep, exc_info=True)
             return view
         _recover_granted_lease(resp, model_s, row, "adopt_identity_changed")
@@ -2162,11 +2375,76 @@ def _same_release_identity(cur: dict, snap: dict) -> bool:
         return False
 
 
+def _cold_release_thread_alive(key) -> bool:
+    """指定组键是否正在执行冷退租后台线程。"""
+    with _RELEASE_THREADS_LOCK:
+        rec = _RELEASE_THREADS.get(key)
+        if not isinstance(rec, dict):
+            return False
+        thread = rec.get("thread")
+        stop_ev = rec.get("stop")
+        return bool(thread is not None and thread.is_alive()
+                    and not (stop_ev is not None and stop_ev.is_set()))
+
+
+def _cold_release_worker(key, stop_ev) -> None:
+    try:
+        if stop_ev.is_set():
+            return
+        try:
+            _cold_release_key(key)
+        except Exception:
+            logger.warning("LLM 冷退租异常 key=%s", key, exc_info=True)
+    finally:
+        with _RELEASE_THREADS_LOCK:
+            rec = _RELEASE_THREADS.get(key)
+            if rec is not None and rec.get("stop") is stop_ev:
+                _RELEASE_THREADS.pop(key, None)
+
+
+def _start_cold_release(key) -> bool:
+    """启动一次后台冷退租尝试；同 key 已有线程在跑则不重入、不阻塞调用方。"""
+    if _units() is None:
+        return False
+    with _LOCK:
+        cur = _GROUPS.get(key)
+        if (cur is None or not cur.get("releasing") or _inflight(cur)
+                or cur.get("_evicting") or cur.get("_starting")
+                or cur.get("_center_releasing")
+                or cur.get("_cold_releasing")):
+            return False
+    with _RELEASE_THREADS_LOCK:
+        rec = _RELEASE_THREADS.get(key)
+        if isinstance(rec, dict):
+            thread = rec.get("thread")
+            stop_ev = rec.get("stop")
+            if (thread is not None and thread.is_alive()
+                    and not (stop_ev is not None and stop_ev.is_set())):
+                return False
+        stop_ev = threading.Event()
+        thread = threading.Thread(
+            target=_cold_release_worker, args=(key, stop_ev), daemon=True,
+            name="llm-cold-release-%s" % (str(key[0])[:16],))
+        _RELEASE_THREADS[key] = {"thread": thread, "stop": stop_ev}
+    try:
+        thread.start()
+    except Exception:
+        with _RELEASE_THREADS_LOCK:
+            rec = _RELEASE_THREADS.get(key)
+            if rec is not None and rec.get("stop") is stop_ev:
+                _RELEASE_THREADS.pop(key, None)
+        logger.warning("LLM 冷退租线程启动失败 key=%s", key,
+                       exc_info=True)
+        return False
+    return True
+
+
 def _cold_release_key(key) -> bool:
     """按组键冷退租一次：stop -> release_verified -> 中心 release（如有租约）-> 收敛。
 
     支持启动接管产生的 ``id=""`` 已退租暖组：``center_released=True`` 时跳过
-    中心 release，仅本地停 unit 并核验显存。
+    中心 release，仅本地停 unit 并核验显存。入口锁内置 ``_cold_releasing``
+    防重入标记，同一 key 的 sweep/keepalive 并发调用只会有一次真正执行。
     """
     units = _units()
     if units is None:
@@ -2176,86 +2454,97 @@ def _cold_release_key(key) -> bool:
         cur = _GROUPS.get(key)
         if (cur is None or not cur.get("releasing") or _inflight(cur)
                 or cur.get("_evicting") or cur.get("_starting")
-                or cur.get("_center_releasing")):
+                or cur.get("_center_releasing")
+                or cur.get("_cold_releasing")):
             return False
+        cur["_cold_releasing"] = True
         snap = copy.deepcopy(cur)
-    lid = str(snap.get("id") or "")
+        snap.pop("_cold_releasing", None)
     try:
-        ep = int(snap.get("epoch") or 0)
-    except (TypeError, ValueError):
-        ep = 0
-    unit = str(snap.get("unit") or "")
-    gpus = list(snap.get("gpus") or [])
-    try:
-        stop_ok = bool(units.stop_and_confirm(host, unit, STOP_TIMEOUT_S))
-    except Exception:
-        logger.warning("LLM unit 停止异常 unit=%s", unit, exc_info=True)
-        stop_ok = False
-    if not stop_ok:
+        lid = str(snap.get("id") or "")
+        try:
+            ep = int(snap.get("epoch") or 0)
+        except (TypeError, ValueError):
+            ep = 0
+        unit = str(snap.get("unit") or "")
+        gpus = list(snap.get("gpus") or [])
+        try:
+            stop_ok = bool(units.stop_and_confirm(
+                host, unit, STOP_TIMEOUT_S))
+        except Exception:
+            logger.warning("LLM unit 停止异常 unit=%s", unit, exc_info=True)
+            stop_ok = False
+        if not stop_ok:
+            with _LOCK:
+                cur = _GROUPS.get(key)
+                if (cur is not None and cur.get("releasing")
+                        and _same_release_identity(cur, snap)):
+                    cur["last_error"] = "停止失败: %s" % unit
+            return False
+        try:
+            verified = units.release_verified(host, unit, gpus,
+                                              _vram_release_mb())
+        except Exception as exc:
+            verified = (False, str(exc))
+        if not isinstance(verified, (tuple, list)) or len(verified) != 2:
+            verified = (False, "核验返回非法")
+        v_ok = bool(verified[0])
+        v_detail = str(verified[1] or "")
+        if not v_ok:
+            with _LOCK:
+                cur = _GROUPS.get(key)
+                if (cur is not None and cur.get("releasing")
+                        and _same_release_identity(cur, snap)):
+                    cur["last_error"] = v_detail or "核验未通过"
+            return False
+        captured = None
+        if not snap.get("center_released") and lid:
+            # 共享租约（同域同卡集不同模型）仍有其它条目持有时不做中心释放，
+            # 当前条目在锁内原子地本地释放；由最后一个持有者做那一次中心释放。
+            # 锁内置“中心释放进行中”标记，避免并发条目重复调用中心释放、并让
+            # 同卡组 adopt 在释放调用期间拒绝（可重试 503）。
+            with _LOCK:
+                cur = _GROUPS.get(key)
+                if (cur is None or not cur.get("releasing")
+                        or _inflight(cur) or cur.get("_evicting")
+                        or cur.get("_starting")
+                        or not _same_release_identity(cur, snap)):
+                    return False
+                if cur.get("_center_releasing"):
+                    return False
+                if _lease_held_by_other_group_locked(lid, ep, key):
+                    _finalize_cold_release_fields_locked(cur)
+                    return True
+                cur["_center_releasing"] = True
+                captured = cur
+            try:
+                rel = _adapter_release_lease(lid, ep)
+            except Exception as exc:
+                rel = False
+                v_detail = str(exc)[:160]
+            if rel is False:
+                with _LOCK:
+                    captured.pop("_center_releasing", None)
+                    cur = _GROUPS.get(key)
+                    if (cur is captured and cur.get("releasing")
+                            and _same_release_identity(cur, snap)):
+                        cur["last_error"] = "中心释放失败: %s" % v_detail
+                return False
         with _LOCK:
-            cur = _GROUPS.get(key)
-            if (cur is not None and cur.get("releasing")
-                    and _same_release_identity(cur, snap)):
-                cur["last_error"] = "停止失败: %s" % unit
-        return False
-    try:
-        verified = units.release_verified(host, unit, gpus,
-                                          _vram_release_mb())
-    except Exception as exc:
-        verified = (False, str(exc))
-    if not isinstance(verified, (tuple, list)) or len(verified) != 2:
-        verified = (False, "核验返回非法")
-    v_ok = bool(verified[0])
-    v_detail = str(verified[1] or "")
-    if not v_ok:
-        with _LOCK:
-            cur = _GROUPS.get(key)
-            if (cur is not None and cur.get("releasing")
-                    and _same_release_identity(cur, snap)):
-                cur["last_error"] = v_detail or "核验未通过"
-        return False
-    captured = None
-    if not snap.get("center_released") and lid:
-        # 共享租约（同域同卡集不同模型）仍有其它条目持有时不做中心释放，
-        # 当前条目在锁内原子地本地释放；由最后一个持有者做那一次中心释放。
-        # 锁内置“中心释放进行中”标记，避免并发条目重复调用中心释放、并让
-        # 同卡组 adopt 在释放调用期间拒绝（可重试 503）。
-        with _LOCK:
+            if captured is not None:
+                captured.pop("_center_releasing", None)
             cur = _GROUPS.get(key)
             if (cur is None or not cur.get("releasing") or _inflight(cur)
                     or cur.get("_evicting") or cur.get("_starting")
                     or not _same_release_identity(cur, snap)):
                 return False
-            if cur.get("_center_releasing"):
-                return False
-            if _lease_held_by_other_group_locked(lid, ep, key):
-                _finalize_cold_release_fields_locked(cur)
-                return True
-            cur["_center_releasing"] = True
-            captured = cur
-        try:
-            rel = _adapter_release_lease(lid, ep)
-        except Exception as exc:
-            rel = False
-            v_detail = str(exc)[:160]
-        if rel is False:
-            with _LOCK:
-                captured.pop("_center_releasing", None)
-                cur = _GROUPS.get(key)
-                if (cur is captured and cur.get("releasing")
-                        and _same_release_identity(cur, snap)):
-                    cur["last_error"] = "中心释放失败: %s" % v_detail
-            return False
-    with _LOCK:
-        if captured is not None:
-            captured.pop("_center_releasing", None)
-        cur = _GROUPS.get(key)
-        if (cur is None or not cur.get("releasing") or _inflight(cur)
-                or cur.get("_evicting") or cur.get("_starting")
-                or not _same_release_identity(cur, snap)):
-            return False
-        _finalize_cold_release_fields_locked(cur)
-    return True
+            _finalize_cold_release_fields_locked(cur)
+        return True
+    finally:
+        with _LOCK:
+            cur = _GROUPS.get(key)
+            if cur is not None:
+                cur.pop("_cold_releasing", None)
 
 
 def idle_release_sweep(now=None) -> None:
@@ -2345,9 +2634,10 @@ def idle_release_sweep(now=None) -> None:
             logger.warning("LLM 暖退租失败 %s:%s", lid, ep, exc_info=True)
     for key in cold_ready:
         try:
-            _cold_release_key(key)
+            _start_cold_release(key)
         except Exception:
-            logger.warning("LLM 组释放异常 key=%s", key, exc_info=True)
+            logger.warning("LLM 组释放启动异常 key=%s", key,
+                           exc_info=True)
     with _LOCK:
         orphan_keys = list(_ORPHANS.keys())
     for lid, ep in orphan_keys:
@@ -2414,6 +2704,7 @@ def config_changed() -> None:
     if _units() is None:
         return
     rows = _rows()
+    cold_ready = []
     with _LOCK:
         for key, entry in list(_GROUPS.items()):
             if not isinstance(entry, dict):
@@ -2449,6 +2740,7 @@ def config_changed() -> None:
                 continue
             if (entry.get("releasing") or entry.get("stopping")
                     or entry.get("release_pending")):
+                cold_ready.append(key)
                 continue
             if _inflight(entry):
                 # 在途请求跑完后再由 sweep 冷退租
@@ -2462,6 +2754,13 @@ def config_changed() -> None:
             entry["yielding_to"] = None
             entry.pop("_yield_prev_accepting", None)
             _mark_cold_release_locked(entry, "config")
+            cold_ready.append(key)
+    for key in cold_ready:
+        try:
+            _start_cold_release(key)
+        except Exception:
+            logger.warning("LLM 配置收敛冷释放启动异常 key=%s", key,
+                           exc_info=True)
     _adopt_running_units(rows)
     _maybe_start_keepalive(rows)
 

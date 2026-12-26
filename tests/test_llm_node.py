@@ -91,6 +91,8 @@ class _FakeUnits:
         self.start_ok = True
         self.stop_ok = True
         self.verify = (True, "")
+        self.stop_started = threading.Event()
+        self.stop_gate = None
 
     def _rec(self, name, *args):
         self.log.append((name,) + args)
@@ -117,6 +119,9 @@ class _FakeUnits:
 
     def stop_and_confirm(self, host, unit, timeout_s):
         self._rec("stop_and_confirm", host, unit, timeout_s)
+        if self.stop_gate is not None:
+            self.stop_started.set()
+            self.stop_gate.wait(5.0)
         return bool(self.stop_ok)
 
     def release_verified(self, host, unit, gpus, vram_mb):
@@ -133,7 +138,18 @@ class _FakeUnits:
 
     def unit_containers(self, host, unit):
         self._rec("unit_containers", host, unit)
-        return list(self.containers.get(unit, []))
+        spec = self.containers.get(unit) or {}
+        if isinstance(spec, dict):
+            out = {
+                "containers": list(spec.get("containers") or []),
+                "compose_projects": list(
+                    spec.get("compose_projects") or []),
+            }
+            if spec.get("compose_files"):
+                out["compose_files"] = list(
+                    spec.get("compose_files") or [])
+            return out
+        return {"containers": list(spec), "compose_projects": []}
 
 
 class _FakeAdapter:
@@ -424,6 +440,21 @@ def test_observation_adds_llm_domain_when_model_configured(
         "center_placement": 1,
     }]
     assert obs_env == []
+
+
+def test_observation_skips_llm_when_domain_disabled(
+        obs_env, llm_env, monkeypatch):
+    """服务器 LLM 域 enabled=false：节点不再探测/上报 LLM 心跳。"""
+    llm_env.adapter.settings_data = {
+        "llm_models": {"m1": _row(port=8000)},
+        "local_domains": {"LLM": False},
+    }
+    monkeypatch.setitem(imagehub._settings, "local_domains", {"LLM": False})
+    obs = imagehub._node_domain_observation()
+    assert [x["domain"] for x in obs] == [
+        "IMG", "VID", "TTS", "OCR", "PADDLEOCR"]
+    assert llm_env.units.log == []
+    assert llm_env.host.log == []
 
 
 def test_observation_skips_llm_on_observe_exception(
@@ -1392,3 +1423,90 @@ def test_llm_domain_startup_event_registered_not_adapter_class():
     on_startup = imagehub.app.router.on_startup
     assert imagehub._llm_domain_startup in on_startup
     assert imagehub._LlmNodeAdapter not in on_startup
+
+def test_deploy_gate_ignores_old_llm_heartbeat_when_domain_disabled():
+    """LLM 域禁用后，旧的不新鲜/忙碌 LLM 心跳不得卡住部署闸门；启用时仍要求心跳。"""
+    import time as _time
+    now = _time.time()
+    st = {
+        "busy": False, "switching": False,
+        "queue": {"waiting": 0, "targets": {}},
+        "tts_queue": {"waiting": 0, "loading_total": 0, "targets": {}},
+        "tts": {"active": 0, "pending": 0},
+        "pools": {"tela": {}},
+        "domains": {"IMG": "stopped", "VID": "stopped",
+                    "TTS": "stopped", "ASR": "stopped"},
+    }
+    base_hbs = [{
+        "server_id": "srv-a", "domain": dom, "updated": now - 1,
+        "active_jobs": 0, "queue_depth": 0,
+    } for dom in ("IMG", "VID", "TTS", "ASR")]
+    stale_llm_hb = {
+        "server_id": "srv-a", "domain": "LLM", "updated": now - 60,
+        "active_jobs": 1, "queue_depth": 1,
+    }
+    cfg_disabled = [{
+        "id": "srv-a", "enabled": True, "drain": True,
+        "domains": {"LLM": {"enabled": False, "models": {}}},
+    }]
+    res = imagehub._deploy_gate_evaluate(
+        server_time=now, active_forwards=0, leases=[], waiting=[],
+        heartbeat_domains=base_hbs + [stale_llm_hb],
+        servers_cfg=cfg_disabled,
+        node_statuses={"srv-a": st})
+    assert res["idle"] is True, res["reasons"]
+    assert not any("LLM" in r for r in res["reasons"])
+
+    cfg_enabled = [{
+        "id": "srv-a", "enabled": True, "drain": True,
+        "domains": {"LLM": {"enabled": True, "models": {}}},
+    }]
+    res2 = imagehub._deploy_gate_evaluate(
+        server_time=now, active_forwards=0, leases=[], waiting=[],
+        heartbeat_domains=list(base_hbs), servers_cfg=cfg_enabled,
+        node_statuses={"srv-a": st})
+    assert res2["idle"] is False
+    assert "missing_heartbeat:srv-a:LLM" in res2["reasons"]
+
+def test_group_idle_release_sweep_not_blocked_by_llm_stop(
+        monkeypatch, llm_env, clean_gpu_tables):
+    """共享 sweeper 调用 LLM 冷退租时：stop 阻塞不拖住本轮扫描，其它域照常执行，
+    再次扫描/保活不重复 stop 同一 key。"""
+    llm_env.set_models({"m1": _row(gpus=(2, 3), port=8000)})
+    llm_env.adapter.warm = False
+    llm_env.adapter.now_value = 1000.0
+    info = llm_domain.adopt_placement("m1", "plc_1", "req-1", "att-1")
+    llm_domain.end_request(info["lease_id"], info["epoch"])
+    gate = threading.Event()
+    llm_env.units.stop_gate = gate
+    llm_env.units.stop_started.clear()
+    other = []
+    monkeypatch.setattr(imagehub, "_img_idle_release_sweep",
+                        lambda now=None: other.append("IMG") or 0)
+    monkeypatch.setattr(imagehub, "_asr_idle_release_sweep",
+                        lambda now=None: other.append("ASR") or 0)
+    monkeypatch.setattr(imagehub, "_tts_idle_release_sweep",
+                        lambda now=None: other.append("TTS") or 0)
+    try:
+        t0 = time.monotonic()
+        assert imagehub._group_idle_release_sweep_once(now=1015.0) == 0
+        assert time.monotonic() - t0 < 0.5
+        assert other == ["IMG", "ASR", "TTS"]
+        assert llm_env.units.stop_started.wait(3.0)
+        t0 = time.monotonic()
+        assert imagehub._group_idle_release_sweep_once(now=1020.0) == 0
+        assert time.monotonic() - t0 < 0.5
+        time.sleep(0.05)
+        stops = [c for c in llm_env.units.log
+                 if c[0] == "stop_and_confirm"]
+        assert len(stops) == 1
+    finally:
+        gate.set()
+    deadline = time.monotonic() + 3.0
+    while (llm_domain._cold_release_thread_alive(("m1", (2, 3)))
+           and time.monotonic() < deadline):
+        time.sleep(0.005)
+    assert not llm_domain._cold_release_thread_alive(("m1", (2, 3)))
+    g = llm_env.group(model="m1")
+    assert g["center_released"] is True
+    assert g["releasing"] is False

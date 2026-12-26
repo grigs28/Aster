@@ -15,6 +15,7 @@ import copy
 import os
 import tempfile
 import threading
+import time
 
 import pytest
 
@@ -54,6 +55,9 @@ class FakeHost:
         self.apps = []
         self.proc_units = {}
         self.proc_containers = {}
+        self.container_names = {}
+        self.container_projects = {}
+        self.container_files = {}
 
     def gpu_apps(self):
         self.log.append(("host.gpu_apps",))
@@ -70,6 +74,15 @@ class FakeHost:
     def docker_gpus(self, container):
         self.log.append(("host.docker_gpus", container))
         return None
+
+    def docker_container_name(self, container):
+        return self.container_names.get(str(container), "")
+
+    def docker_container_project(self, container):
+        return self.container_projects.get(str(container), "")
+
+    def docker_container_config_files(self, container):
+        return list(self.container_files.get(str(container), []))
 
 
 class FakeUnits:
@@ -117,7 +130,12 @@ class FakeUnits:
         if self.start_gate is not None:
             self.start_started.set()
             self.start_gate.wait(5.0)
-        return bool(self.start_ok)
+        ok = bool(self.start_ok)
+        if ok:
+            self.states[unit] = "active"
+            if port is not None:
+                self.ready[int(port)] = True
+        return ok
 
     def stop_and_confirm(self, host, unit, timeout_s):
         self._rec("stop_and_confirm", host, unit, timeout_s)
@@ -145,7 +163,18 @@ class FakeUnits:
 
     def unit_containers(self, host, unit):
         self._rec("unit_containers", host, unit)
-        return list(self.containers.get(unit, []))
+        spec = self.containers.get(unit) or {}
+        if isinstance(spec, dict):
+            out = {
+                "containers": list(spec.get("containers") or []),
+                "compose_projects": list(
+                    spec.get("compose_projects") or []),
+            }
+            if spec.get("compose_files"):
+                out["compose_files"] = list(
+                    spec.get("compose_files") or [])
+            return out
+        return {"containers": list(spec), "compose_projects": []}
 
 
 class _FakeHttpError(Exception):
@@ -288,6 +317,29 @@ def _unit_calls(log):
 
 def _adopt(env, model="m1"):
     return llm_domain.adopt_placement(model, "plc_1", "req-1", "att-1")
+
+
+def _wait_until(pred, timeout=3.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if pred():
+            return True
+        time.sleep(0.005)
+    return bool(pred())
+
+
+def _release_thread_alive(key):
+    fn = getattr(llm_domain, "_cold_release_thread_alive", None)
+    if not callable(fn):
+        return False
+    try:
+        return bool(fn(key))
+    except Exception:
+        return False
+
+
+def _wait_release_idle(key, timeout=3.0):
+    return _wait_until(lambda: not _release_thread_alive(key), timeout)
 
 
 def _warm_group(env, model="m1"):
@@ -437,6 +489,7 @@ def test_cold_release_stops_verifies_then_releases(env):
     env.adapter.release_calls.clear()
 
     llm_domain.idle_release_sweep(now=2015.0)
+    assert _wait_release_idle(("m1", (2, 3)))
 
     names = [c[0] for c in env.log]
     assert "stop_and_confirm" in names
@@ -472,6 +525,7 @@ def test_cold_release_verify_failure_keeps_releasing_and_retries(env):
     env.adapter.release_calls.clear()
 
     llm_domain.idle_release_sweep(now=3015.0)
+    assert _wait_release_idle(("m1", (2, 3)))
     assert env.adapter.release_calls == []
     g = env.group(model="m1")
     assert g["releasing"] is True
@@ -483,6 +537,7 @@ def test_cold_release_verify_failure_keeps_releasing_and_retries(env):
     env.units.verify = (True, "")
     env.log.clear()
     llm_domain._keepalive_once()
+    assert _wait_release_idle(("m1", (2, 3)))
     assert env.adapter.release_calls == [(lid, ep)]
     g = env.group(model="m1")
     assert g["center_released"] is True
@@ -536,8 +591,12 @@ def test_warm_group_reused_by_same_model_adopt(env):
     assert g["warm"] is False
     assert g["center_released"] is False
     assert g["id"] == info["lease_id"]
-    # 复用已加载的 unit，不重新 start/stop
-    assert _unit_calls(env.log) == []
+    # 复用已加载的 unit：只核验 unit 存活/就绪，不重新 start/stop
+    call_names = [c[0] for c in _unit_calls(env.log)]
+    assert "start" not in call_names
+    assert "stop_and_confirm" not in call_names
+    assert "unit_state" in call_names
+    assert all(n in ("unit_state", "is_ready") for n in call_names)
     assert env.adapter.release_calls == []
 
 
@@ -575,6 +634,7 @@ def test_yield_immediate_cold_release_and_restore(env):
     env.log.clear()
     env.adapter.release_calls.clear()
     llm_domain.idle_release_sweep(now=6000.0)
+    assert _wait_release_idle(("m1", (2, 3)))
     names = [c[0] for c in env.log]
     assert "stop_and_confirm" in names
     assert "release_verified" in names
@@ -655,14 +715,36 @@ def test_evict_for_prepare_fail_closed(env):
     assert ok is False
     assert detail
     assert "显存残留 300MB" in detail or "核验" in detail
-    assert llm_domain.warm_on_gpus([2, 3]) is True
+    # stop 已成功但 verify 失败：不能把条目恢复成 warm（unit 已停），
+    # 必须降级为冷态，等下一次 adopt 重新启动。
+    assert llm_domain.warm_on_gpus([2, 3]) is False
     g = env.group(model="m1")
     assert g["evicting"] is False
-    for field in ("id", "epoch", "unit", "gpus", "users", "active",
-                  "accepting", "stopping", "releasing", "release_pending",
-                  "release_reason", "center_released", "warm",
-                  "warm_pending", "idle_since", "yielding"):
-        assert g[field] == before[field], field
+    assert g["accepting"] is False
+    assert g["warm"] is False
+    assert g["warm_pending"] is False
+    assert g["center_released"] is True
+    assert g["stopping"] is False
+    assert g["releasing"] is False
+    assert "显存残留" in (g.get("last_error") or "")
+    assert g["id"] == before["id"] and g["epoch"] == before["epoch"]
+    assert g["unit"] == before["unit"]
+
+    # 下一次 adopt 看到冷惰性条目会重新启动 unit
+    env.units.states["llm-a.service"] = "inactive"
+    env.units.ready[8000] = False
+    env.units.verify = (True, "")
+    env.log.clear()
+    env.adapter.lease_post_calls.clear()
+    info2 = llm_domain.adopt_placement("m1", "plc_2", "req-2", "att-2")
+    names = [c[0] for c in env.log]
+    assert "unit_state" in names
+    assert "start" in names
+    g = env.group(model="m1")
+    assert g["accepting"] is True
+    assert g["warm"] is False
+    assert g["center_released"] is False
+    assert g["id"] == info2["lease_id"]
 
 
 def test_evict_for_prepare_same_domain_keeps_request_model(env):
@@ -885,6 +967,7 @@ def test_start_failure_with_inflight_users_does_not_release(env):
     env.log.clear()
     env.adapter.release_calls.clear()
     llm_domain.idle_release_sweep(now=env.adapter.now_value + 1.0)
+    assert _wait_release_idle(("m1", (2, 3)))
     assert env.adapter.release_calls == [(lid, ep)]
     g = env.group(model="m1")
     assert g["releasing"] is False
@@ -1085,8 +1168,10 @@ def test_adopt_running_units_does_not_overwrite_releasing(env):
     env.set_models({"m1": _row(unit="llm-b.service")})
     env.units.states["llm-a.service"] = "active"
     env.units.states["llm-b.service"] = "active"
+    env.units.stop_ok = False  # 冻结在 releasing，观察 config_changed 不覆盖旧条目
     env.log.clear()
     llm_domain.config_changed()
+    assert _wait_release_idle(("m1", (2, 3)))
     g = env.group(model="m1")
     assert g["unit"] == "llm-a.service"
     assert g["releasing"] is True
@@ -1127,6 +1212,7 @@ def test_startup_adopted_warm_group_cold_released_without_lease_id(env):
     env.adapter.release_calls.clear()
 
     llm_domain.idle_release_sweep(now=env.adapter.now_value)
+    assert _wait_release_idle(("m1", (2, 3)))
     names = [c[0] for c in env.log]
     assert "stop_and_confirm" in names
     assert "release_verified" in names
@@ -1143,24 +1229,23 @@ def test_startup_adopted_warm_group_config_and_keepalive_release(env):
     env.units.states["llm-a.service"] = "active"
     llm_domain.startup(start_thread=False)
     assert env.group(model="m1")["id"] == ""
-    env.set_models({})
-    llm_domain.config_changed()
-    g = env.group(model="m1")
-    assert g["releasing"] is True
-    assert g["warm"] is False
-
     env.units.verify = (False, "显存残留")
     env.log.clear()
     env.adapter.release_calls.clear()
-    llm_domain.idle_release_sweep(now=env.adapter.now_value)
-    assert "stop_and_confirm" in [c[0] for c in env.log]
-    assert env.adapter.release_calls == []
+    env.set_models({})
+    llm_domain.config_changed()
+    assert _wait_release_idle(("m1", (2, 3)))
     g = env.group(model="m1")
     assert g["releasing"] is True
+    assert g["warm"] is False
+    assert "stop_and_confirm" in [c[0] for c in env.log]
+    assert env.adapter.release_calls == []
+    assert "显存残留" in (g.get("last_error") or "")
 
     env.units.verify = (True, "")
     env.log.clear()
     llm_domain._keepalive_once()
+    assert _wait_release_idle(("m1", (2, 3)))
     names = [c[0] for c in env.log]
     assert "stop_and_confirm" in names
     assert "release_verified" in names
@@ -1198,6 +1283,7 @@ def test_keepalive_renew_4xx_stops_accepting_and_cold_releases(env):
     env.log.clear()
     env.adapter.release_calls.clear()
     llm_domain.idle_release_sweep(now=env.adapter.now_value)
+    assert _wait_release_idle(("m1", (2, 3)))
     assert env.adapter.release_calls == [(lid, ep)]
     g = env.group(model="m1")
     assert g["center_released"] is True
@@ -1247,6 +1333,7 @@ def test_config_removed_during_cold_start_releases_old_unit(env):
     env.log.clear()
     env.adapter.release_calls.clear()
     llm_domain.idle_release_sweep(now=env.adapter.now_value)
+    assert _wait_release_idle(("m1", (2, 3)))
     names = [c[0] for c in env.log]
     assert "stop_and_confirm" in names
     assert "release_verified" in names
@@ -1302,6 +1389,7 @@ def test_unit_renamed_during_cold_start_releases_old_unit(env):
     env.log.clear()
     env.adapter.release_calls.clear()
     llm_domain.idle_release_sweep(now=env.adapter.now_value)
+    assert _wait_release_idle(("m1", (2, 3)))
     stops = [c for c in env.log if c[0] == "stop_and_confirm"]
     assert [c[2] for c in stops] == ["llm-a.service"]
     assert env.adapter.release_calls == [("L1", 1)]
@@ -1334,6 +1422,7 @@ def test_shared_lease_released_once_by_last_holder(env):
     env.log.clear()
     env.adapter.release_calls.clear()
     llm_domain.idle_release_sweep(now=1015.0)
+    assert _wait_release_idle(("m1", (2, 3)))
     assert env.adapter.release_calls == []
     g1 = env.group(model="m1")
     g2 = env.group(model="m2")
@@ -1347,6 +1436,7 @@ def test_shared_lease_released_once_by_last_holder(env):
     env.log.clear()
     env.adapter.release_calls.clear()
     llm_domain.idle_release_sweep(now=1015.0)
+    assert _wait_release_idle(("m2", (2, 3)))
     assert env.adapter.release_calls == [("L1", 1)]
     g2 = env.group(model="m2")
     assert g2["center_released"] is True
@@ -1454,6 +1544,7 @@ def test_keepalive_renews_while_starting_and_revoked_applies_after_start(env):
     env.log.clear()
     env.adapter.release_calls.clear()
     llm_domain.idle_release_sweep(now=env.adapter.now_value)
+    assert _wait_release_idle(("m1", (2, 3)))
     assert env.adapter.release_calls == [("L1", 1)]
     g = env.group(model="m1")
     assert g["center_released"] is True
@@ -1778,6 +1869,7 @@ def test_start_failure_stops_and_verifies_before_center_release(env):
     env.log.clear()
     env.adapter.release_calls.clear()
     llm_domain.idle_release_sweep(now=env.adapter.now_value)
+    assert _wait_release_idle(("m1", (2, 3)))
     assert env.adapter.release_calls == [("L1", 1)]
     g = env.group(model="m1")
     assert g["center_released"] is True
@@ -1831,3 +1923,204 @@ def test_warm_pending_on_gpus_reports_releasing_warm_entries(env):
         llm_domain._GROUPS[("m1", (2, 3))]["warm_pending"] = True
     assert llm_domain.warm_pending_on_gpus([3]) is True
     assert llm_domain.warm_pending_on_gpus([0]) is False
+
+# ── 终审 Important 修复：暖组存活核验 / 冷释放后台化 / 容器归属 / 域禁用 ──
+
+def test_warm_group_with_unit_inactive_restarts_unit(env):
+    """暖组复用前核验 unit；unit 已崩溃/被停时必须重新 start。"""
+    env.set_models({"m1": _row()})
+    _warm_group(env)
+    g = env.group(model="m1")
+    assert g["warm"] is True and g["center_released"] is True
+    env.units.states["llm-a.service"] = "inactive"
+    env.units.ready[8000] = False
+    env.log.clear()
+
+    info = llm_domain.adopt_placement("m1", "plc_2", "req-2", "att-2")
+    names = [c[0] for c in env.log]
+    assert "unit_state" in names
+    assert "start" in names
+    g = env.group(model="m1")
+    assert g["accepting"] is True
+    assert g["warm"] is False
+    assert g["center_released"] is False
+    assert g["starting"] is False
+    assert info["lease_id"] == "L2"
+    assert env.units.states["llm-a.service"] == "active"
+
+
+def test_warm_group_with_unit_active_not_ready_restarts_unit(env):
+    """暖组 unit systemd active 但健康检查未就绪时也走 start 等待就绪。"""
+    env.set_models({"m1": _row()})
+    _warm_group(env)
+    env.units.states["llm-a.service"] = "active"
+    env.units.ready[8000] = False
+    env.log.clear()
+
+    llm_domain.adopt_placement("m1", "plc_2", "req-2", "att-2")
+    names = [c[0] for c in env.log]
+    assert "is_ready" in names
+    assert "start" in names
+    g = env.group(model="m1")
+    assert g["accepting"] is True
+    assert g["starting"] is False
+
+
+def test_cold_release_sweep_nonblocking_and_no_reentrant_stop(env):
+    """stop 阻塞时 sweep/keepalive 立即返回，且同一 key 只调用一次 stop。"""
+    env.set_models({"m1": _row()})
+    env.adapter.warm = False
+    info = _adopt(env)
+    llm_domain.end_request(info["lease_id"], info["epoch"])
+    gate = threading.Event()
+    env.units.stop_gate = gate
+    env.units.stop_started.clear()
+    ret = {}
+    done = threading.Event()
+
+    def run_sweep():
+        try:
+            llm_domain.idle_release_sweep(
+                now=env.adapter.now_value + 15.0)
+        finally:
+            done.set()
+
+    t = threading.Thread(target=run_sweep, daemon=True)
+    t.start()
+    try:
+        assert env.units.stop_started.wait(3.0)
+        assert done.wait(0.5), "冷退租阻塞了共享 sweeper"
+        assert not t.is_alive()
+        t0 = time.monotonic()
+        llm_domain.idle_release_sweep(now=env.adapter.now_value + 20.0)
+        llm_domain._keepalive_once()
+        elapsed = time.monotonic() - t0
+        assert elapsed < 0.5, "重复 sweep/keepalive 被冷退租阻塞"
+        time.sleep(0.05)
+        stops = [c for c in env.log if c[0] == "stop_and_confirm"]
+        assert len(stops) == 1
+    finally:
+        gate.set()
+        t.join(3.0)
+    assert _wait_release_idle(("m1", (2, 3)))
+    g = env.group(model="m1")
+    assert g["center_released"] is True
+    assert g["releasing"] is False
+    assert env.adapter.release_calls == [
+        (info["lease_id"], info["epoch"])]
+
+
+def test_keepalive_renews_all_leases_before_background_release(env):
+    """续租 4xx 触发的冷释放不得阻塞保活线程继续续租其它组。"""
+    env.set_models({
+        "m1": _row(unit="llm-a.service", gpus=[2, 3], port=8000),
+        "m2": _row(unit="llm-b.service", gpus=[0, 1], port=8001),
+    })
+    env.adapter.warm = False
+    env.adapter.now_value = 1000.0
+    info1 = llm_domain.adopt_placement("m1", "plc_1", "req-1", "att-1")
+    llm_domain.end_request(info1["lease_id"], info1["epoch"])
+    info2 = llm_domain.adopt_placement("m2", "plc_2", "req-2", "att-2")
+    gate = threading.Event()
+    env.units.stop_gate = gate
+    env.units.stop_started.clear()
+    renewed = []
+
+    def renew(lid, ep):
+        renewed.append(lid)
+        if lid == info1["lease_id"]:
+            raise _FakeHttpError(404, "revoked")
+        return {"ok": True}
+
+    env.adapter.renew_lease = renew
+    env.adapter.release_calls.clear()
+    env.log.clear()
+    done = threading.Event()
+
+    def run_keepalive():
+        try:
+            llm_domain._keepalive_once()
+        finally:
+            done.set()
+
+    t = threading.Thread(target=run_keepalive, daemon=True)
+    t.start()
+    try:
+        assert env.units.stop_started.wait(3.0)
+        assert done.wait(0.5), "冷释放阻塞了保活续租"
+        assert not t.is_alive()
+        assert info2["lease_id"] in renewed
+        assert env.adapter.release_calls == []
+        stops = [c for c in env.log if c[0] == "stop_and_confirm"]
+        assert len(stops) == 1
+    finally:
+        gate.set()
+        t.join(3.0)
+    assert _wait_release_idle(("m1", (2, 3)))
+    assert env.adapter.release_calls == [
+        (info1["lease_id"], info1["epoch"])]
+
+
+def test_managed_gpu_pids_recognizes_docker_and_compose_units(env):
+    """真实 unit_containers dict 形状：容器名 / compose 项目 / compose 文件均能归属。"""
+    env.set_models({
+        "m1": _row(unit="llm-a.service", gpus=[2, 3], port=8000),
+        "m2": _row(unit="llm-b.service", gpus=[0, 1], port=8001),
+    })
+    env.units.containers = {
+        "llm-a.service": {"containers": ["qwen4"],
+                          "compose_projects": []},
+        "llm-b.service": {"containers": [],
+                          "compose_projects": ["qwenproj"],
+                          "compose_files": ["/opt/qwen/compose.yml"]},
+    }
+    env.host.apps = [(301, 2, 100), (302, 3, 100), (303, 0, 100),
+                     (304, 1, 100), (305, 0, 50)]
+    env.host.proc_units = {301: "", 302: "", 303: "", 304: "", 305: ""}
+    env.host.proc_containers = {
+        301: "aaaa1111bbbb", 302: "cccc2222dddd", 303: "eeee3333ffff",
+        304: "999988887777", 305: "555566667777",
+    }
+    env.host.container_names = {
+        "aaaa1111bbbb": "qwen4", "cccc2222dddd": "other"}
+    env.host.container_projects = {
+        "eeee3333ffff": "qwenproj", "999988887777": "other"}
+    env.host.container_files = {
+        "555566667777": ["/opt/qwen/compose.yml"]}
+    assert llm_domain.managed_gpu_pids() == frozenset({301, 303, 305})
+
+
+def test_domain_disabled_rows_observe_evict_and_config_changed_converge(env):
+    """服务器 LLM 域 enabled=false：不再观测/驱逐，config_changed 收敛老组。"""
+    mapping = {"m1": _row()}
+    env.adapter.settings_data = {
+        "llm_models": copy.deepcopy(mapping),
+        "local_domains": {"LLM": True},
+    }
+    env.adapter.warm = False
+    env.adapter.now_value = 5000.0
+    info = _adopt(env)
+    llm_domain.end_request(info["lease_id"], info["epoch"])
+    env.log.clear()
+    env.adapter.release_calls.clear()
+
+    env.adapter.settings_data["local_domains"] = {"LLM": False}
+    assert llm_domain._rows() == {}
+    assert llm_domain.observe() is None
+    assert llm_domain.evict_for_prepare([2, 3], "IMG") == (True, "")
+    assert _unit_calls(env.log) == []
+    assert env.group(model="m1") is not None
+
+    llm_domain.config_changed()
+    assert _wait_release_idle(("m1", (2, 3)))
+    names = [c[0] for c in env.log]
+    assert "stop_and_confirm" in names
+    assert "release_verified" in names
+    assert env.adapter.release_calls == [
+        (info["lease_id"], info["epoch"])]
+    g = env.group(model="m1")
+    assert g["center_released"] is True
+    assert g["releasing"] is False
+    assert g["warm"] is False
+    assert llm_domain.observe() is None
+    assert llm_domain.evict_for_prepare([2, 3], "IMG") == (True, "")

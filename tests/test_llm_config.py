@@ -279,6 +279,11 @@ class LlmConfigNodeTests(unittest.TestCase):
                 "enabled": False, "models": {}}})
             self.assertEqual(cleaned, {"LLM": {
                 "enabled": False, "models": {}}})
+            # 缺省 enabled 与中心口径一致为 false
+            cleaned = imagehub._cluster_cfg_validate({"LLM": {
+                "models": {}}})
+            self.assertEqual(cleaned, {"LLM": {
+                "enabled": False, "models": {}}})
 
     def test_validate_llm_invalid_unit_raises(self):
         with mock.patch.object(imagehub, "_cluster_cfg_allowed_gpus",

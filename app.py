@@ -25306,14 +25306,30 @@ def _deploy_gate_evaluate(server_time, active_forwards, leases, waiting,
     hb_rows = heartbeat_domains if isinstance(heartbeat_domains, list) else []
     if not isinstance(heartbeat_domains, list):
         _deploy_gate_add_reason(reasons, "heartbeat_domains_invalid")
+    cfg_list = servers_cfg if isinstance(servers_cfg, list) else []
+    # 仅对中心配置中 LLM 域 enabled=true 的服务器认可 LLM 心跳；禁用域后
+    # 节点不再上报，旧心跳不得继续阻塞部署闸门。
+    llm_enabled_sids = set()
+    for cfg in cfg_list:
+        if not isinstance(cfg, dict):
+            continue
+        sid_cfg = str(cfg.get("id") or "")
+        doms_cfg = cfg.get("domains")
+        lcfg = doms_cfg.get("LLM") if isinstance(doms_cfg, dict) else None
+        if isinstance(lcfg, dict) and bool(lcfg.get("enabled")):
+            llm_enabled_sids.add(sid_cfg)
     hb_by_key = {}
+    kept_hb_rows = []
     for row in hb_rows:
         if not isinstance(row, dict):
             _deploy_gate_add_reason(reasons, "heartbeat_domains_invalid")
             continue
         sid = str(row.get("server_id") or "")
         dom = str(row.get("domain") or "")
+        if dom == "LLM" and sid not in llm_enabled_sids:
+            continue
         hb_by_key[(sid, dom)] = row
+        kept_hb_rows.append(row)
         if not _deploy_gate_hb_fresh(row.get("updated"), server_time):
             _deploy_gate_add_reason(
                 reasons, f"stale_heartbeat:{sid}:{dom}")
@@ -25324,7 +25340,6 @@ def _deploy_gate_evaluate(server_time, active_forwards, leases, waiting,
 
     status_map = node_statuses if isinstance(node_statuses, dict) else {}
     servers_summary = {}
-    cfg_list = servers_cfg if isinstance(servers_cfg, list) else []
     for cfg in cfg_list:
         if not isinstance(cfg, dict):
             _deploy_gate_add_reason(reasons, "server_cfg_invalid")
@@ -25367,7 +25382,11 @@ def _deploy_gate_evaluate(server_time, active_forwards, leases, waiting,
         for dom in _DEPLOY_GATE_EXTRA_DOMAINS:
             dcfg = s_domains_cfg.get(dom)
             enabled = isinstance(dcfg, dict) and bool(dcfg.get("enabled"))
-            if enabled or (sid, dom) in hb_by_key:
+            if dom == "LLM":
+                # LLM 域禁用时既不要求心跳，也不因旧心跳继续列为必需域
+                if enabled:
+                    required.append(dom)
+            elif enabled or (sid, dom) in hb_by_key:
                 required.append(dom)
         for dom in required:
             if (sid, dom) not in hb_by_key:
@@ -25388,7 +25407,7 @@ def _deploy_gate_evaluate(server_time, active_forwards, leases, waiting,
         "unresolved_leases": unresolved_leases,
         "waiting": waiting_count,
         "servers": servers_summary,
-        "domains": _deploy_gate_domains_summary(heartbeat_domains),
+        "domains": _deploy_gate_domains_summary(kept_hb_rows),
     }
 
 
@@ -30337,7 +30356,7 @@ def _node_domain_observation(deadline=None, clock=None):
             _cluster_hb_warn(
                 f"节点域观测跳过 {domain}: {type(e).__name__}: "
                 f"{str(e)[:120]}")
-    if "LLM" not in obs_skip:
+    if "LLM" not in obs_skip and _local_domain_on("LLM"):
         try:
             payload = llm_domain.observe()
             if payload is not None:
@@ -30926,7 +30945,8 @@ def _cluster_cfg_validate(domains):
                     models = llm_schema.clean_models(models, allowed)
                 except ValueError as e:
                     raise ValueError(str(e))
-            out[k] = {"enabled": bool(v.get("enabled", True)),
+            # 中心对 LLM 域缺省口径为 false：缺省 enabled 不按启用处理
+            out[k] = {"enabled": bool(v.get("enabled", False)),
                       "models": models}
             continue
         if k not in _CLUSTER_MODEL_DOMAINS:
