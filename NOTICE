@@ -9,6 +9,7 @@ ImageHub
 - 2026-12-26 用户再补充（已写入主文档 §4.4、§4.5、§5.4、§10）：非 vLLM 的 unit 需改 unit 文件和服务代码来回报；unit 文件目录用系统默认 `/etc/systemd/system/`；GPU 按全局可选，非必要不选 GPU2/3（现有 5563 继续常驻、不登记）；接口除 OpenAI 兼容路径外还要 `/v1/rerank`、embeddings 与 Anthropic `/v1/messages`（70 上 vLLM 原生支持 `/v1/messages`；与现有 `/v1/*` 路由只撞 `GET /v1/models`，文档建议不换端口）；LLM 参与 71 GPU0 MinerU 优先让路（中心侧挑中与拦截不分域、无需改；节点侧 `_node_apply_yield_leases` 加 LLM，并把 LLM 的热 unit 纳入 prepare 驱逐）。新增未定项：入口是否换端口、`/v1/rerank` 适配方式、`/v1/models` 对 Anthropic 客户端的格式、是否放开 `/v1/responses` 等。
 - 2026-12-26 用户再决定：LLM 接口走专用端口，Aster 原样转发、不登记路径（`/v1` 后面不好逐条定、Anthropic 可能没有 v1、其它 unit 也可能各不相同）。主文档 §4.5 改为专用端口方案：工作方式、入口规则 E1–E8、不同 unit 按 `kind` 只定义就绪与空闲判定、50 上线前提（nginx 新增 server 块；SELinux 为 Enforcing 且 8444 不在 `http_port_t`，需 `semanage port -a`；firewalld public 区域按来源网段加规则；证书与端口无关）。新增事实：Agent 代理路径不限但只实现 GET/POST。待定项更新为：端口号（建议 8444）、管理类端点处理方式、让路时是否缩短空闲宽限。
 - 2026-12-26 用户再定：LLM 专用端口用 8444；管理类端点默认透传加拒绝名单；让路时在途归零即退租（不等空闲宽限，普通空闲仍为 15 秒）；入口支持 HTTP。主文档 §4.5 补充拒绝名单初始版（按 vLLM 接口约定列出；仅用 GET 探测 70 上 5563，实测只有 `/scale_elastic_ep` 与 `/load` 存在）与 HTTP 入口做法（8444 走 HTTPS，明文 HTTP 需另一个端口，建议 8089；8089 空闲但不在 SELinux 允许列表）。待定项只剩 HTTP 入口端口号。
+- 2026-12-26 用户定：HTTP 入口用 8089（8444 走 HTTPS、8089 走明文 HTTP）。至此 LLM 域的设计决定已齐（主文档 §10.1 共 10 项），待定项清空；仍是研究稿，未实施。
 
 2026-12-24  v0.40.36 中心租约状态优先级（active 未满 → 热缓存 → 固定轮转）：
 - 需求：有域来要租约时，当前没有租约但有域退租未卸载显存（warm）优先；当前有 active 租约未到 work 数优先给它；到了 work 数再看有没有退租未释放的 warm 组优先给它。
