@@ -85,7 +85,7 @@ except ImportError:
     # 中心 50 不部署节点 TTS 包；节点缺失该能力时停止路径必须失败关闭。
     safe_kill = None
 
-APP_VERSION = "0.41.2"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.41.3"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-26"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -2807,7 +2807,9 @@ async def _center_forward(request: Request, call_next):
     try:
         # 2) 廉价身份分类（不读请求体；临时槽已占）
         is_read_only = _forward_is_read_only(path, request.method, entry)
-        real_authed = bool(_forward_auth_ok(request, None))
+        # LLM 专用入口恒按匿名请求准入/计量（不因携带 Key/会话跳过匿名配额）
+        real_authed = (False if entry
+                       else bool(_forward_auth_ok(request, None)))
         client_ip = "" if real_authed else _forward_client_ip(request)
         # 3) 临时槽原子转换为认证槽或匿名/per-IP 槽；转换失败立即释放
         ok, reason = _forward_admit_after_identity(
@@ -6818,8 +6820,21 @@ async def _forward_build_data_clear_response(request, path, cl, spool,
 
 def _forward_principal(request, state=None):
     """统一转发身份 -> (owner, is_admin)；显式 API Key 优先且无效不回退会话，
-    冲突凭据 400；owner/admin 口径与历史/对象权限完全一致。"""
+    冲突凭据 400；owner/admin 口径与历史/对象权限完全一致。
+
+    LLM 专用入口（`X-Aster-Entry: llm`，仅 8444/8089 nginx 注入）不需要
+    API Key：一律使用固定的内部匿名 owner，仍受匿名并发/来源配额约束。
+    """
     state = state if isinstance(state, dict) else {}
+    if request is not None:
+        try:
+            # LLM 专用入口（仅 8444/8089 nginx 注入 X-Aster-Entry: llm）不要求
+            # 调用方 API Key（apikey 可空）；unit 自身的 apikey 在模型行配置里
+            # 配置并在节点转发时注入。仍走匿名并发/来源配额。
+            if llm_entry.is_entry(request):
+                return "llm-entry:anonymous", False
+        except Exception:
+            pass
     try:
         admin_token = _admin_token_ok(request)
     except Exception:
@@ -8156,12 +8171,13 @@ async def _center_forward_inner(request: Request, call_next, path: str,
         # 1) 先做不读请求体的预鉴权（session/Bearer/X-Api-Key/query）
         real_authed = bool(_forward_auth_ok(request, None))
     domain = _path_domain(path, llm_entry.is_entry(request))
+    entry_anon = bool(llm_entry.is_entry(request) and not real_authed)
     budget = _FORWARD_SPOOL_BUDGET
     spool = None
     state = {"transferred": False, "authenticated": bool(real_authed)}
     anon_source = None
     try:
-        pre_ok = True if is_read_only else real_authed
+        pre_ok = True if (is_read_only or entry_anon) else real_authed
         body_auth = False
         anon_readonly_body = False
         _budget_max = int(budget.max_request_bytes)
@@ -8182,6 +8198,20 @@ async def _center_forward_inner(request: Request, call_next, path: str,
             # 留在内存的小请求体不占磁盘额度，不应被来源磁盘额度误拒；声明
             # 很小但实际落盘的由累计判定拦下。声明超过单请求硬上限的仍交给
             # 413 预检
+            anon_source = _forward_client_ip(request)
+            declared = _forward_declared_content_length(request)
+            if (declared is not None
+                    and (_budget_max <= 0 or declared <= _budget_max)
+                    and declared > int(budget.memory_threshold)
+                    and budget.anon_ip_would_exceed(anon_source, declared)):
+                return _forward_spool_quota_response(
+                    forward_spool.SpoolQuotaExceeded(
+                        "per-source anonymous spool bytes exceeded",
+                        reason="anon_ip_disk_quota",
+                        limit=budget.anon_ip_disk_budget))
+        elif entry_anon:
+            # LLM 专用入口允许匿名：仍按匿名配额/来源 IP 磁盘上限计量请求体，
+            # 不做 API Key 校验；owner 由 _forward_principal 统一给内部匿名值。
             anon_source = _forward_client_ip(request)
             declared = _forward_declared_content_length(request)
             if (declared is not None
@@ -8217,7 +8247,8 @@ async def _center_forward_inner(request: Request, call_next, path: str,
                 spool = await forward_spool.spool_request(
                     request, budget=budget, domain=domain,
                     timeout=_FORWARD_BODY_TIMEOUT_S,
-                    anon=body_auth, source=anon_source if body_auth else None)
+                    anon=(body_auth or entry_anon),
+                    source=(anon_source if (body_auth or entry_anon) else None))
         except forward_spool.SpoolTimeout:
             return JSONResponse({"error": "请求体读取超时"}, status_code=408)
         except forward_spool.SpoolTooLarge as e:

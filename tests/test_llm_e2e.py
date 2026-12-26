@@ -12,7 +12,7 @@
 - 同卡组互斥：LLM 活跃租约占卡 [0] 时 IMG 放置等待；LLM 空闲只退租后
   IMG 放置成功，节点 prepare 停掉 LLM unit；
 - 没有任何 LLM 配置时入口请求 400/503，中心下发配置没有 LLM 键；
-- 版本号 0.41.2 / 2026-12-26（0.41.0 LLM 域首发；0.41.1 补卡数列；0.41.2 修正每卡组 worker=1/并发=max num 语义）。
+- 版本号 0.41.3 / 2026-12-26（0.41.0 LLM 域首发；0.41.1 卡数列；0.41.2 worker/并发/卡数语义；0.41.3 入口 apikey 可空 + 模型行可选 unit apikey）。
 """
 
 import asyncio
@@ -192,15 +192,16 @@ class _FakeUnits:
         self._rec("unit_declared_gpus", host, unit)
         return self.declared.get(unit)
 
-    def idle_counts(self, host, kind, unit, port):
+    def idle_counts(self, host, kind, unit, port, apikey=""):
         self._rec("idle_counts", host, kind, unit, port)
         return self.idle.get(unit)
 
-    def is_ready(self, host, port, health_path, timeout=2.0):
+    def is_ready(self, host, port, health_path, timeout=2.0, apikey=""):
         self._rec("is_ready", host, port, health_path, timeout)
         return True
 
-    def start(self, host, unit, timeout_s, port=None, health_path="/health"):
+    def start(self, host, unit, timeout_s, port=None, health_path="/health",
+              apikey=""):
         self._rec("start", host, unit, timeout_s, port, health_path)
         if not self.start_ok:
             return False
@@ -726,9 +727,9 @@ def e2e(monkeypatch, tmp_path):
 # ==================== 测试用例 ====================
 
 
-def test_release_version_0_41_2():
-    """版本号 0.41.2 / 2026-12-26（0.41.0 为 LLM 域首发，0.41.1 卡数列）。"""
-    assert imagehub.APP_VERSION == "0.41.2"
+def test_release_version_0_41_3():
+    """版本号 0.41.3 / 2026-12-26（0.41.0 LLM 域首发）。"""
+    assert imagehub.APP_VERSION == "0.41.3"
     assert imagehub.APP_BUILD == "2026-12-26"
 
 

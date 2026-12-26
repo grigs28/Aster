@@ -137,6 +137,14 @@ def _poll_step(timeout_s):
 
 # ----------------------------------------------------------------- 默认 host
 
+def auth_headers(apikey) -> dict:
+    """配置了 unit apikey 时的内部探测/转发头（空值返回 {}）。"""
+    key = str(apikey or "").strip()
+    if not key:
+        return {}
+    return {"Authorization": "Bearer " + key, "x-api-key": key}
+
+
 class UnitHost:
     """默认 host 实现：systemctl、docker、urllib、/proc 与 nvidia-smi。"""
 
@@ -146,16 +154,20 @@ class UnitHost:
     def docker(self, *args, timeout=10.0):
         return _run_cmd([_docker_bin()] + [str(a) for a in args], timeout)
 
-    def http_get_text(self, url, timeout=3.0):
+    def http_get_text(self, url, timeout=3.0, headers=None):
         try:
-            with urllib.request.urlopen(url, timeout=timeout) as r:
+            req = (urllib.request.Request(url, headers=headers)
+                   if headers else url)
+            with urllib.request.urlopen(req, timeout=timeout) as r:
                 return r.read().decode("utf-8", "ignore")
         except Exception:
             return None
 
-    def http_status(self, url, timeout=2.0):
+    def http_status(self, url, timeout=2.0, headers=None):
         try:
-            with urllib.request.urlopen(url, timeout=timeout) as r:
+            req = (urllib.request.Request(url, headers=headers)
+                   if headers else url)
+            with urllib.request.urlopen(req, timeout=timeout) as r:
                 code = getattr(r, "status", None)
                 if code is None:
                     code = r.getcode()
@@ -790,11 +802,32 @@ _VLLM_RUNNING = "vllm:num_requests_running"
 _VLLM_WAITING = "vllm:num_requests_waiting"
 
 
-def idle_counts(host, kind, unit, port):
+def _host_get_text(host, url, timeout, apikey=""):
+    hdrs = auth_headers(apikey)
+    if hdrs:
+        try:
+            return host.http_get_text(url, timeout=timeout, headers=hdrs)
+        except TypeError:
+            pass
+    return host.http_get_text(url, timeout=timeout)
+
+
+def _host_status(host, url, timeout, apikey=""):
+    hdrs = auth_headers(apikey)
+    if hdrs:
+        try:
+            return host.http_status(url, timeout=timeout, headers=hdrs)
+        except TypeError:
+            pass
+    return host.http_status(url, timeout=timeout)
+
+
+def idle_counts(host, kind, unit, port, apikey=""):
     """空闲信号 (active, queue)；取不到返回 None。
 
     kind=vllm 读 /metrics 的 num_requests_running/waiting（多行求和）；
     kind=other 读 systemd StatusText：IDLE→(0,0)、BUSY→(1,0)、其它 None。
+    apikey 非空时内部探测同样携带鉴权头（鉴权型 unit 可正常判空闲）。
     """
     kind = str(kind or "")
     if kind == "vllm":
@@ -804,7 +837,7 @@ def idle_counts(host, kind, unit, port):
             return None
         url = f"http://127.0.0.1:{port_i}/metrics"
         try:
-            text = host.http_get_text(url, timeout=3.0)
+            text = _host_get_text(host, url, 3.0, apikey=apikey)
         except Exception:
             return None
         if not text:
@@ -844,8 +877,8 @@ def idle_counts(host, kind, unit, port):
     return None
 
 
-def is_ready(host, port, health_path="/health", timeout=2.0):
-    """HTTP 健康检查是否返回 200。"""
+def is_ready(host, port, health_path="/health", timeout=2.0, apikey=""):
+    """HTTP 健康检查是否返回 200（配置 apikey 时携带鉴权头）。"""
     try:
         port_i = int(port)
     except (TypeError, ValueError):
@@ -855,7 +888,7 @@ def is_ready(host, port, health_path="/health", timeout=2.0):
         path = "/" + path
     url = f"http://127.0.0.1:{port_i}{path}"
     try:
-        code = host.http_status(url, timeout=timeout)
+        code = _host_status(host, url, timeout, apikey=apikey)
     except Exception:
         return False
     try:
@@ -874,7 +907,8 @@ def _normalize_timeout(timeout_s):
     return value
 
 
-def start(host, unit, timeout_s, port=None, health_path="/health"):
+def start(host, unit, timeout_s, port=None, health_path="/health",
+          apikey=""):
     """systemctl start 后等待就绪：给了 port 等健康检查 200，否则等 systemd active。
 
     总预算 timeout_s 覆盖 systemctl start 与就绪轮询，避免最坏翻倍。
@@ -890,7 +924,7 @@ def start(host, unit, timeout_s, port=None, health_path="/health"):
         return False
     while True:
         if port is not None:
-            if is_ready(host, port, health_path):
+            if is_ready(host, port, health_path, apikey=apikey):
                 return True
         else:
             if unit_state(host, unit) == "active":

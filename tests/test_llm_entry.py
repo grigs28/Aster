@@ -747,20 +747,30 @@ class LlmEntryCenterTests(_EntryBase):
             "http://192.168.0.70:5578/agent/proxy/5569/v1/chat/completions")
         self.assertEqual(imagehub._forward_active_count(), 0)
 
-    def test_entry_requires_auth_401(self):
+    def test_entry_apikey_optional_empty_allowed(self):
         self._llm_server()
         body = b'{"model":"m1","messages":[]}'
         headers = {**ENTRY, "Content-Type": "application/json"}
+        # apikey 可空：不带任何凭据也允许调用
         r = self.client.post("/v1/messages", content=body, headers=headers)
-        self.assertEqual(r.status_code, 401, r.text)
-        self.assertEqual(self.opener.requests, [])
-        self._assert_nothing_placed()
-        # 模型清单同样需要鉴权
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(len(self.opener.requests), 1)
+        self.assertEqual(imagehub._forward_active_count(), 0)
+        # 模型清单与 /health 同样允许匿名
         r = self.client.get("/v1/models", headers=ENTRY)
-        self.assertEqual(r.status_code, 401, r.text)
-        self.assertEqual(self.opener.requests, [])
-        self._assert_nothing_placed()
-        # API Key 可通过鉴权
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertIn('"object":"list"', r.text)
+        r = self.client.get("/health", headers=ENTRY)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertIn('"ok":true', r.text)
+        self.assertEqual(len(self.opener.requests), 1)
+        # 入口不校验调用方 API Key：任意 Authorization 也放行
+        r = self.client.post(
+            "/v1/messages", content=body,
+            headers={**ENTRY, "Content-Type": "application/json",
+                     "Authorization": "Bearer not-a-valid-key"})
+        self.assertEqual(r.status_code, 200, r.text)
+        # 有效 API Key 也正常
         key = "llm-entry-test-key-2026"
         self._seed_key("llm-user", key)
         r = self.client.post(
@@ -768,12 +778,16 @@ class LlmEntryCenterTests(_EntryBase):
             headers={**ENTRY, "Content-Type": "application/json",
                      "Authorization": "Bearer " + key})
         self.assertEqual(r.status_code, 200, r.text)
-        self.assertEqual(len(self.opener.requests), 1)
+        self.assertEqual(len(self.opener.requests), 3)
         self.assertEqual(imagehub._forward_active_count(), 0)
 
     def test_entry_inflight_deploy_gate_not_idle(self):
         async def go():
             release = asyncio.Event()
+
+            class _QP:
+                def getlist(self, _k):
+                    return []
 
             class SlowBodyRequest:
                 def __init__(self):
@@ -783,6 +797,8 @@ class LlmEntryCenterTests(_EntryBase):
                         "content-type": "application/json",
                         "x-aster-entry": "llm",
                     }
+                    self.session = {}
+                    self.query_params = _QP()
 
                 async def stream(self):
                     await release.wait()
@@ -806,7 +822,7 @@ class LlmEntryCenterTests(_EntryBase):
                 self.assertIs(r_gate.json()["idle"], False)
                 release.set()
                 r = await task
-            self.assertEqual(r.status_code, 401)
+            self.assertIn(r.status_code, (400, 503))
             self.assertEqual(imagehub._forward_active_count(), 0)
 
         asyncio.run(go())

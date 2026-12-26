@@ -396,6 +396,10 @@ class LlmUITests(unittest.TestCase):
         self.assertIn("<th>卡数</th>", html)
         self.assertIn("每卡组 worker 数固定 1", html)
         self.assertIn("max num", html)
+        key_inp = re.search(
+            r'<input\b[^>]*\bdata-llmkey="0"[^>]*>', row)
+        self.assertIsNotNone(key_inp, "缺少 API Key 输入框")
+        self.assertEqual(_attr_value(key_inp.group(0), "value"), "")
         cards = re.search(
             r'data-llmcards="0"[^>]*>\s*(\d+)\s*<', row)
         self.assertIsNotNone(cards, "缺少卡数列")
@@ -437,7 +441,7 @@ class LlmUITests(unittest.TestCase):
         out = self._run(BASE_FUNCS + tuple(self.llm_names), body)
         before = out["result"]["before"]
         self.assertIn("添加", before)
-        self.assertIn('colspan="10"', before)
+        self.assertIn('colspan="11"', before)
         after = out["result"]["after"]
         row = self._row(after, 0)
         kind = re.search(
@@ -455,6 +459,31 @@ class LlmUITests(unittest.TestCase):
         self.assertIsNotNone(enabled)
         self.assertFalse(_has_checked(enabled.group(0)))
 
+    def test_llm_apikey_read_and_clear(self):
+        row = {
+            "enabled": True, "unit": "a.service", "kind": "vllm",
+            "gpus": [3], "port": 8001, "concurrency": 4,
+            "apikey": "sk-existing",
+        }
+        server = self._server(llm={"enabled": True, "models": {"m1": row}})
+        body = self._open_body(server, """
+  calls.result = {pane: pane};
+""")
+        out = self._run(BASE_FUNCS + tuple(self.llm_names), body)
+        row_html = self._row(out["result"]["pane"], 0)
+        key_inp = re.search(
+            r'<input\b[^>]*\bdata-llmkey="0"[^>]*>', row_html)
+        self.assertIsNotNone(key_inp)
+        self.assertEqual(_attr_value(key_inp.group(0), "value"),
+                         "sk-existing")
+        body2 = self._open_body(server, """
+  sandbox.llmDrawerKey({dataset: {llmkey: '0'}, value: ''});
+  calls.result = {body: sandbox.srvDrawerBody()};
+""")
+        out2 = self._run(BASE_FUNCS + tuple(self.llm_names), body2)
+        self.assertNotIn(
+            "apikey", out2["result"]["body"]["domains"]["LLM"]["models"]["m1"])
+
     def test_llm_save_payload_matches_c7_shape(self):
         server = self._llm_server()
         expected = {
@@ -468,6 +497,8 @@ class LlmUITests(unittest.TestCase):
   const body1 = sandbox.srvDrawerBody();
   sandbox.llmDrawerHealth({dataset: {llmhealth: '0'}, value: '/ready'});
   const body2 = sandbox.srvDrawerBody();
+  sandbox.llmDrawerKey({dataset: {llmkey: '0'}, value: ' sk-unit-1 '});
+  const body3 = sandbox.srvDrawerBody();
   sandbox.srvDrawerOpen(%s);
   await new Promise(r => setTimeout(r, 20));
   await sandbox.srvDrawerSave();
@@ -475,6 +506,7 @@ class LlmUITests(unittest.TestCase):
   calls.result = {
     body1: body1.domains.LLM,
     body2: body2.domains.LLM,
+    body3: body3.domains.LLM,
     patch: patch ? JSON.parse(patch.opts.body).domains.LLM : null,
     confirms: calls.confirm,
     toasts: calls.toast,
@@ -488,6 +520,9 @@ class LlmUITests(unittest.TestCase):
         self.assertEqual(
             res["body2"]["models"]["m1"]["health_path"], "/ready")
         self.assertEqual(res["body2"]["models"]["m1"]["port"], 8001)
+        self.assertEqual(res["body2"]["models"]["m1"].get("apikey"), None)
+        self.assertEqual(
+            res["body3"]["models"]["m1"]["apikey"], "sk-unit-1")
         self.assertEqual(res["patch"], expected)
         self.assertNotIn("health_path", res["patch"]["models"]["m1"])
         self.assertEqual(res["confirms"], [])

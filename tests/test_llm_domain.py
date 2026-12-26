@@ -117,15 +117,16 @@ class FakeUnits:
         self._rec("unit_declared_gpus", host, unit)
         return self.declared.get(unit)
 
-    def idle_counts(self, host, kind, unit, port):
+    def idle_counts(self, host, kind, unit, port, apikey=""):
         self._rec("idle_counts", host, kind, unit, port)
         return self.idle.get(unit)
 
-    def is_ready(self, host, port, health_path, timeout=2.0):
+    def is_ready(self, host, port, health_path, timeout=2.0, apikey=""):
         self._rec("is_ready", host, port, health_path, timeout)
         return bool(self.ready.get(port, False))
 
-    def start(self, host, unit, timeout_s, port=None, health_path="/health"):
+    def start(self, host, unit, timeout_s, port=None, health_path="/health",
+              apikey=""):
         self._rec("start", host, unit, timeout_s, port, health_path)
         if self.start_gate is not None:
             self.start_started.set()

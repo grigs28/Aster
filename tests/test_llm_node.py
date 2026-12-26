@@ -105,15 +105,16 @@ class _FakeUnits:
         self._rec("unit_declared_gpus", host, unit)
         return self.declared.get(unit)
 
-    def idle_counts(self, host, kind, unit, port):
+    def idle_counts(self, host, kind, unit, port, apikey=""):
         self._rec("idle_counts", host, kind, unit, port)
         return self.idle.get(unit)
 
-    def is_ready(self, host, port, health_path, timeout=2.0):
+    def is_ready(self, host, port, health_path, timeout=2.0, apikey=""):
         self._rec("is_ready", host, port, health_path, timeout)
         return bool(self.ready.get(port, False))
 
-    def start(self, host, unit, timeout_s, port=None, health_path="/health"):
+    def start(self, host, unit, timeout_s, port=None, health_path="/health",
+              apikey=""):
         self._rec("start", host, unit, timeout_s, port, health_path)
         return bool(self.start_ok)
 
@@ -932,9 +933,29 @@ _HEADERS = [
     ("X-Aster-Attempt-Id", "att-1"),
     ("X-Node-Token", "secret-node-token"),
     ("Authorization", "Bearer client-key"),
+    ("x-api-key", "client-x"),
     ("X-Custom", "keep-me"),
     ("Content-Type", "application/json"),
 ]
+
+
+def test_forward_injects_configured_unit_apikey(
+        monkeypatch, llm_env, upstream):
+    row = dict(_row(port=upstream["port"]), apikey="sk-unit-secret")
+    llm_env.set_models({"m1": row})
+    llm_env.units.states = {"llm-a.service": "active"}
+    req = _make_request("POST", "/anything", "", headers=_HEADERS,
+                        body=b'{"model":"m1"}')
+    resp = asyncio.run(llm_adapter.api_llm_passthrough("anything", req))
+    assert resp.status_code == 201
+    with upstream["state"]["lock"]:
+        reqs = list(upstream["state"]["requests"])
+    assert len(reqs) == 1
+    hdr = {k.lower(): v for k, v in reqs[0]["headers"]}
+    assert hdr.get("authorization") == "Bearer sk-unit-secret"
+    assert hdr.get("x-api-key") == "sk-unit-secret"
+    assert not any(k.lower().startswith("x-aster-")
+                   for k, _ in reqs[0]["headers"])
 
 
 def test_forward_passthrough_preserves_request_and_response(
@@ -968,6 +989,7 @@ def test_forward_passthrough_preserves_request_and_response(
     assert got["body"] == sent
     hdr = {k.lower(): v for k, v in got["headers"]}
     assert hdr.get("authorization") == "Bearer client-key"
+    assert hdr.get("x-api-key") == "client-x"
     assert hdr.get("x-custom") == "keep-me"
     assert hdr.get("content-type") == "application/json"
     assert hdr.get("host") == "127.0.0.1:%d" % upstream["port"]

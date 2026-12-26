@@ -227,6 +227,29 @@ class LlmConfigCenterTests(unittest.TestCase):
         after = imagehub._server_cfg_by_id("srv-a")["domains"]["LLM"]
         self.assertEqual(after, before)
 
+    def test_patch_llm_apikey_optional_and_clear(self):
+        r = self.c.patch("/api/servers/srv-a", headers=ADMIN, json={
+            "domains": {"LLM": {"enabled": True, "models": {
+                "m1": _llm_row(apikey="sk-unit-1")}}}})
+        self.assertEqual(r.status_code, 200, r.text)
+        row = imagehub._server_cfg_by_id("srv-a")["domains"]["LLM"]["models"]["m1"]
+        self.assertEqual(row["apikey"], "sk-unit-1")
+        payload = imagehub._cluster_config_payload(
+            imagehub._server_cfg_by_id("srv-a"))
+        self.assertEqual(
+            payload["domains"]["LLM"]["models"]["m1"]["apikey"], "sk-unit-1")
+        # 再保存空 apikey 表示不需要 Key，配置中清空
+        r = self.c.patch("/api/servers/srv-a", headers=ADMIN, json={
+            "domains": {"LLM": {"enabled": True, "models": {
+                "m1": _llm_row(apikey="")}}}})
+        self.assertEqual(r.status_code, 200, r.text)
+        row = imagehub._server_cfg_by_id("srv-a")["domains"]["LLM"]["models"]["m1"]
+        self.assertNotIn("apikey", row)
+        r = self.c.patch("/api/servers/srv-a", headers=ADMIN, json={
+            "domains": {"LLM": {"enabled": True, "models": {
+                "m1": _llm_row(apikey="bad\nkey")}}}})
+        self.assertEqual(r.status_code, 400, r.text)
+
 
 class LlmConfigNodeTests(unittest.TestCase):
     def setUp(self):

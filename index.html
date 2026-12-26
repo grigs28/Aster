@@ -3529,7 +3529,7 @@ function llmUnitName(raw){
 }
 function llmNewRow(){
   return {model: "", enabled: false, unit: "", kind: "vllm",
-          gpus: [], port: "", concurrency: 1, health_path: ""};
+          gpus: [], port: "", concurrency: 1, health_path: "", apikey: ""};
 }
 function llmRowFromServer(name, cfg){
   cfg = (cfg && typeof cfg === "object") ? cfg : {};
@@ -3545,6 +3545,7 @@ function llmRowFromServer(name, cfg){
     port: (Number.isInteger(port) && port > 0) ? port : "",
     concurrency: Math.max(1, parseInt(cfg.concurrency, 10) || 1),
     health_path: String(cfg.health_path == null ? "" : cfg.health_path),
+    apikey: String(cfg.apikey == null ? "" : cfg.apikey),
   };
 }
 function llmDrawerNewState(s){
@@ -3643,6 +3644,9 @@ function llmRowHtml(r, i, cands){
       min="1" style="width:80px" onchange="llmDrawerConcurrency(this)"></td>
     <td><input class="srvin" data-llmhealth="${idx}" value="${esc(r.health_path)}"
       placeholder="/health（可选）" style="width:120px" onchange="llmDrawerHealth(this)"></td>
+    <td><input class="srvin" type="password" data-llmkey="${idx}" value="${esc(r.apikey)}"
+      placeholder="可空" autocomplete="new-password" style="width:130px"
+      title="unit 需要 API Key 时填写（节点转发时注入 Authorization/x-api-key）；不需要 Key 留空" onchange="llmDrawerKey(this)"></td>
     <td style="text-align:center"><button class="mini" onclick="llmDrawerRemove(${idx})">删除</button></td>
   </tr>`;
 }
@@ -3663,11 +3667,11 @@ function llmDrawerPaneHtml(){
         ? "节点未上报 unit 文件，可直接手动输入"
         : "unit 可从下拉候选选择，也可直接输入文件名");
   const rowsHtml = rows.map((r, i) => llmRowHtml(r, i, cands)).join("");
-  const body = rowsHtml || '<tr data-llmempty="1"><td colspan="10" class="sub" style="padding:10px">暂无 LLM 模型，点下方“+ 添加模型”新增一行</td></tr>';
+  const body = rowsHtml || '<tr data-llmempty="1"><td colspan="11" class="sub" style="padding:10px">暂无 LLM 模型，点下方“+ 添加模型”新增一行</td></tr>';
   const noGpuHint = !cands.length
     ? '<div class="sub" style="color:#f5c451;margin-bottom:6px">该服务器暂无可用 GPU 信息（Agent 未上报/离线，或全部卡为保留卡）；保存时不会改写模型表，后端会保留已有配置。</div>'
     : "";
-  return `<div class="sub" style="margin-bottom:6px">LLM：每个模型对应节点上的一个 systemd unit 文件；模型名即请求里的 <code>model</code>。GPU 只列出可租卡（已排除保留卡）。每卡组 worker 数固定 1（一个卡组加载 1 个模型实例），并发数填模型 max num；退租与显存核验按卡数整组处理。</div>
+  return `<div class="sub" style="margin-bottom:6px">LLM：每个模型对应节点上的一个 systemd unit 文件；模型名即请求里的 <code>model</code>。GPU 只列出可租卡（已排除保留卡）。每卡组 worker 数固定 1（一个卡组加载 1 个模型实例），并发数填模型 max num；退租与显存核验按卡数整组处理。API Key 可空（unit 需要鉴权时填写，由节点转发时注入）。</div>
     <div class="row" style="margin-bottom:6px;gap:8px;align-items:center;flex-wrap:wrap">
       <button class="mini" onclick="llmDrawerAdd()">+ 添加模型</button>
       <span class="sub" data-llmunitshint="1">${unitHint}</span>
@@ -3675,7 +3679,7 @@ function llmDrawerPaneHtml(){
     <datalist id="llmUnits">${opts}</datalist>
     ${noGpuHint}
     <div style="overflow-x:auto"><table class="srv-sched" data-llmtable="1"><thead><tr>
-      <th>启用</th><th>模型名</th><th>unit 文件</th><th>服务类型</th><th>GPU</th><th>卡数</th><th>端口</th><th title="模型最大并发 max num（调度容量/work 数）；每卡组 worker 数固定 1">并发数</th><th>健康路径</th><th></th>
+      <th>启用</th><th>模型名</th><th>unit 文件</th><th>服务类型</th><th>GPU</th><th>卡数</th><th>端口</th><th title="模型最大并发 max num（调度容量/work 数）；每卡组 worker 数固定 1">并发数</th><th>健康路径</th><th>API Key</th><th></th>
     </tr></thead><tbody>${body}</tbody></table></div>`;
 }
 function llmDrawerDirtyRender(){
@@ -3756,6 +3760,12 @@ function llmDrawerHealth(inp){
   r.health_path = String(inp.value == null ? "" : inp.value);
   llmDrawerDirtyRender();
 }
+function llmDrawerKey(inp){
+  const r = llmDrawerRowCfg(inp, "llmkey");
+  if(!r) return;
+  r.apikey = String(inp.value == null ? "" : inp.value).trim();
+  llmDrawerDirtyRender();
+}
 function llmDrawerEnabled(inp){
   const r = llmDrawerRowCfg(inp, "llmen");
   if(!r) return;
@@ -3818,6 +3828,8 @@ function llmRowPayload(r){
   };
   const hp = String(r.health_path == null ? "" : r.health_path).trim();
   if(hp) out.health_path = hp;
+  const ak = String(r.apikey == null ? "" : r.apikey).trim();
+  if(ak) out.apikey = ak;
   return out;
 }
 function llmDrawerDomainBody(){

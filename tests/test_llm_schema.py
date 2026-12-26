@@ -214,7 +214,7 @@ def test_input_row_projects_input_keys():
     assert set(llm_schema.input_row({
         "enabled": True, "unit": "a", "kind": "vllm", "gpus": [0],
         "port": 1, "concurrency": 1, "health_path": "/health",
-        "cards": 99, "extra": 1,
+        "apikey": "sk-1", "cards": 99, "extra": 1,
     })) == set(llm_schema.INPUT_KEYS)
     assert llm_schema.input_row(None) is None
 
@@ -283,3 +283,16 @@ def test_deny_paths_initial_values():
         "/start_profile", "/stop_profile", "/cpu_offload",
     }
     assert llm_schema.DENY_PATHS == frozenset(expected)
+
+def test_clean_row_apikey_optional_and_validation():
+    row = llm_schema.clean_row("m1", _valid(), ALLOWED)
+    assert "apikey" not in row
+    row = llm_schema.clean_row("m1", _valid(apikey=""), ALLOWED)
+    assert "apikey" not in row
+    row = llm_schema.clean_row("m1", _valid(apikey="  sk-unit-1  "), ALLOWED)
+    assert row["apikey"] == "sk-unit-1"
+    assert llm_schema.input_row(row)["apikey"] == "sk-unit-1"
+    for bad in (123, ["x"], "x" * 513, "bad\nkey", "bad\x00key", "密钥"):
+        with pytest.raises(ValueError):
+            llm_schema.clean_row("m1", _valid(apikey=bad), ALLOWED)
+

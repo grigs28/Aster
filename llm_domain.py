@@ -465,6 +465,7 @@ def _row_view(model: str, raw, allowed_gpus=None) -> dict | None:
         "port": int(clean["port"]),
         "concurrency": concurrency,
         "health_path": clean["health_path"],
+        "apikey": str(clean.get("apikey") or ""),
         "workers_total": _group_workers(clean, gpus, concurrency),
         "group_id": placement.make_group_id(DOMAIN, gpus),
     }
@@ -1007,7 +1008,8 @@ def observe():
             counts = None
             try:
                 counts = units.idle_counts(host, row["kind"], unit,
-                                           row["port"])
+                                           row["port"],
+                                           apikey=str(row.get("apikey") or ""))
             except Exception:
                 counts = None
             if isinstance(counts, (tuple, list)) and len(counts) == 2:
@@ -1951,7 +1953,8 @@ def adopt_placement(model, placement_id, request_id, attempt_id,
                 if callable(ready_fn):
                     try:
                         ready_ok = bool(ready_fn(
-                            host, row["port"], row["health_path"]))
+                            host, row["port"], row["health_path"],
+                            apikey=str(row.get("apikey") or "")))
                     except Exception:
                         ready_ok = False
             if ready_ok:
@@ -1961,7 +1964,8 @@ def adopt_placement(model, placement_id, request_id, attempt_id,
                     started = bool(units.start(
                         host, row["unit"], START_TIMEOUT_S,
                         port=row["port"],
-                        health_path=row["health_path"]))
+                        health_path=row["health_path"],
+                        apikey=str(row.get("apikey") or "")))
                 except Exception:
                     logger.warning("LLM unit 启动异常 unit=%s",
                                    row["unit"], exc_info=True)
@@ -1976,7 +1980,8 @@ def adopt_placement(model, placement_id, request_id, attempt_id,
                     started = bool(units.start(
                         host, row["unit"], START_TIMEOUT_S,
                         port=row["port"],
-                        health_path=row["health_path"]))
+                        health_path=row["health_path"],
+                        apikey=str(row.get("apikey") or "")))
                 except Exception:
                     logger.warning("LLM unit 启动异常 unit=%s",
                                    row["unit"], exc_info=True)
@@ -3081,6 +3086,14 @@ async def proxy(request):
 
     target = _proxy_target(request)
     headers = _proxy_request_headers(request)
+    # 调度表配置了该 unit 的 apikey 时由 Aster 注入（覆盖客户端自带的
+    # Authorization/x-api-key）；为空表示 unit 不需要 Key，保持客户端请求头。
+    unit_apikey = str(row.get("apikey") or "")
+    if unit_apikey:
+        headers = [(k, v) for k, v in headers
+                   if str(k).lower() not in ("authorization", "x-api-key")]
+        headers.append(("Authorization", "Bearer " + unit_apikey))
+        headers.append(("x-api-key", unit_apikey))
     conn = None
     upstream = None
     handed_off = False

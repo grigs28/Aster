@@ -37,14 +37,16 @@ class FakeHost:
             return self._docker(*args, timeout=timeout)
         return (0, "", "")
 
-    def http_get_text(self, url, timeout=None):
+    def http_get_text(self, url, timeout=None, headers=None):
         self.calls.append(("http_get_text", (url,), timeout))
+        self.last_http_headers = dict(headers or {})
         if callable(self._http_get_text):
             return self._http_get_text(url, timeout=timeout)
         return self._http_get_text
 
-    def http_status(self, url, timeout=None):
+    def http_status(self, url, timeout=None, headers=None):
         self.calls.append(("http_status", (url,), timeout))
+        self.last_http_headers = dict(headers or {})
         if callable(self._http_status):
             return self._http_status(url, timeout=timeout)
         return self._http_status
@@ -1000,3 +1002,19 @@ def test_unit_host_gpu_apps_parses_valid_output(monkeypatch):
         "11, GPU-b, 1000\n12, GPU-a, 0\n\n",
     )
     assert llm_unit.UnitHost().gpu_apps() == [(11, 1, 1000), (12, 0, 0)]
+
+def test_probe_requests_carry_apikey_when_configured():
+    host = FakeHost()
+    host._http_get_text = "vllm:num_requests_running 1\nvllm:num_requests_waiting 0\n"
+    assert llm_unit.idle_counts(host, "vllm", "u.service", 8000,
+                                apikey="sk-unit") == (1, 0)
+    assert host.last_http_headers == {
+        "Authorization": "Bearer sk-unit", "x-api-key": "sk-unit"}
+    host._http_status = 200
+    assert llm_unit.is_ready(host, 8000, "/health", apikey="sk-unit")
+    assert host.last_http_headers == {
+        "Authorization": "Bearer sk-unit", "x-api-key": "sk-unit"}
+    host.last_http_headers = {}
+    assert llm_unit.is_ready(host, 8000, "/health")
+    assert host.last_http_headers == {}
+

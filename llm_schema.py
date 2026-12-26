@@ -9,7 +9,7 @@ UNIT_DIR = "/etc/systemd/system"
 
 MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 INPUT_KEYS = ("enabled", "unit", "kind", "gpus", "port", "concurrency",
-              "health_path")
+              "health_path", "apikey")
 DERIVED_KEYS = frozenset({"cards", "workers", "workers_map"})
 _ROW_KEYS = frozenset(INPUT_KEYS)
 _MAX_UNIT_LEN = 120
@@ -40,7 +40,7 @@ def normalize_unit(raw):
 
 
 def input_row(row):
-    """投影出输入行允许的 7 个键，丢弃 cards/workers/workers_map 等派生字段。"""
+    """投影出输入行允许的键（INPUT_KEYS，含可选 apikey），丢弃派生字段。"""
     if not isinstance(row, dict):
         return row
     return {k: row[k] for k in INPUT_KEYS if k in row}
@@ -114,13 +114,22 @@ def clean_row(model, raw, allowed_gpus):
     if (not isinstance(health_path, str) or not health_path.startswith("/")
             or any(ch.isspace() or ord(ch) < 32 for ch in health_path)):
         raise ValueError(f"LLM.{model}: health_path 需为以 / 开头的路径")
+    apikey_raw = raw.get("apikey")
+    if apikey_raw is None:
+        apikey_raw = ""
+    if not isinstance(apikey_raw, str):
+        raise ValueError(f"LLM.{model}: apikey 需为字符串")
+    apikey = apikey_raw.strip()
+    if len(apikey) > 512 or any(
+            not (0x21 <= ord(ch) <= 0x7e) for ch in apikey):
+        raise ValueError(f"LLM.{model}: apikey 非法（仅接受可见 ASCII）")
     cards = len(gpus)
     # LLM 域一个卡组（cards 张 GPU）只加载 1 个模型实例：每卡组 worker 数固定 1；
     # 并发数（max num）单独表达模型最大并发，不参与 workers 拆分。workers_map
     # 仍覆盖卡组全部 GPU（placement 逐卡键约束），仅首卡记 1、其余记 0。
     workers = 1
     workers_map = {str(g): (1 if i == 0 else 0) for i, g in enumerate(gpus)}
-    return {
+    out = {
         "enabled": enabled,
         "unit": unit,
         "kind": kind,
@@ -132,6 +141,10 @@ def clean_row(model, raw, allowed_gpus):
         "workers": workers,
         "workers_map": workers_map,
     }
+    if apikey:
+        # 可选：调用该 unit 时附带的 API Key（空/省略表示 unit 不需要 Key）
+        out["apikey"] = apikey
+    return out
 
 
 def clean_models(raw, allowed_gpus):
