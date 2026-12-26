@@ -37,6 +37,7 @@ import queue_sched
 import placement
 import placement_runtime
 import llm_schema
+import llm_entry
 import cluster_objects
 import forward_spool
 try:
@@ -1942,7 +1943,9 @@ _FORWARD_DOMAIN_RULES = (
 )
 
 
-def _path_domain(path):
+def _path_domain(path, is_entry=False):
+    if is_entry:
+        return llm_schema.DOMAIN
     for pre, dom in _FORWARD_DOMAIN_RULES:
         if path == pre or path.startswith(pre.rstrip("/") + "/") or \
                 (pre.endswith("/") and path.startswith(pre)):
@@ -1965,17 +1968,17 @@ def _fwd_tokens():
 _FORWARD_PLACE = "PLACE"
 
 
-def _forward_target(path):
+def _forward_target(path, is_entry=False):
     """路由目标 seam：返回 (url_prefix_or_marker, token, sid)。
 
-    - 受管域（IMG/VID/TTS/ASR/OCR/PADDLEOCR）：一律返回
+    - 受管域（IMG/VID/TTS/ASR/OCR/PADDLEOCR/LLM 入口）：一律返回
       ``(_FORWARD_PLACE, None, "")``，必须由中心放置器按有效模型配置/心跳/
       容量/数据位置自动选择 server/group 并预分配租约；不读取
       ``domain_targets``，也不回退全局 ``IMAGEHUB_DOMAIN_URL`` 单机兜底。
     - 非托管本地/多域状态路径（如 ``/api/status``）：保留原有全局
       ``DOMAIN_URL`` 兜底（未配置时返回 ``(None, None, "")`` 走本地路由）。
     """
-    dom = _path_domain(path)
+    dom = _path_domain(path, is_entry)
     if dom:
         return _FORWARD_PLACE, None, ""
     in_scope = any(
@@ -1987,8 +1990,8 @@ def _forward_target(path):
     return None, None, ""
 
 
-def _forward_is_read_only(path, method):
-    if method not in ("GET", "HEAD"):
+def _forward_is_read_only(path, method, is_entry=False):
+    if is_entry or method not in ("GET", "HEAD"):
         return False
     return any(path == p or path.startswith(p.rstrip("/") + "/")
                or (p.endswith("/") and path.startswith(p))
@@ -2787,7 +2790,8 @@ async def _center_forward(request: Request, call_next):
     if confusion:
         return _forward_target_confusion_response(confusion)
     path = _forward_scope_path(request)
-    if not any(path == p or path.startswith(p.rstrip("/") + "/") or
+    entry = llm_entry.is_entry(request)
+    if not entry and not any(path == p or path.startswith(p.rstrip("/") + "/") or
                (p.endswith("/") and path.startswith(p))
                for p in _FORWARD_PREFIXES):
         return await call_next(request)
@@ -2797,7 +2801,7 @@ async def _center_forward(request: Request, call_next):
         return _forward_admission_reject(reason)
     try:
         # 2) 廉价身份分类（不读请求体；临时槽已占）
-        is_read_only = _forward_is_read_only(path, request.method)
+        is_read_only = _forward_is_read_only(path, request.method, entry)
         real_authed = bool(_forward_auth_ok(request, None))
         client_ip = "" if real_authed else _forward_client_ip(request)
         # 3) 临时槽原子转换为认证槽或匿名/per-IP 槽；转换失败立即释放
@@ -4389,9 +4393,11 @@ _FORWARD_DATA_CLEAR_ROUTES = {
 }
 
 
-def _forward_route_classify(method, path):
+def _forward_route_classify(method, path, is_entry=False):
     """非 OCR/PA 受管路径分类：placement/state/direct_single/data_origin/
     data_list/data_batch/data_clear；未登记路径 fail-closed。"""
+    if is_entry:
+        return llm_entry.route_classify(method, path)
     key = (str(method or "").upper(), str(path or ""))
     if key in _FORWARD_PLACEMENT_ROUTES:
         return {"mode": "placement", "domain": _FORWARD_PLACEMENT_ROUTES[key]}
@@ -4435,6 +4441,8 @@ def _forward_route_classify(method, path):
 
 def _forward_domain_allowed_models(domain):
     dom = str(domain or "").upper()
+    if dom == llm_schema.DOMAIN:
+        return llm_entry.configured_models()
     if dom in _CLUSTER_MODEL_DOMAINS:
         return set(_CLUSTER_MODEL_DOMAINS[dom])
     if dom in _CLUSTER_OCR_MODEL_DOMAINS:
@@ -4447,7 +4455,7 @@ def _forward_validate_domain_model(domain, model):
     if not isinstance(model, str) or not model:
         raise _ForwardRouteError(400, "未知模型", reason="unknown_model")
     allowed = _forward_domain_allowed_models(dom)
-    if allowed and model not in allowed:
+    if (allowed or dom == llm_schema.DOMAIN) and model not in allowed:
         raise _ForwardRouteError(
             400, f"未知模型 {model}", reason="unknown_model")
     return model
@@ -4779,6 +4787,8 @@ def _forward_domain_request_meta(domain, path, method, request, body_scan):
     except Exception:
         q_model = ""
     raw_model = str(body_field or q_model or "").strip()
+    if dom == llm_schema.DOMAIN:
+        return llm_entry.entry_model(body_scan), None
     if dom == "IMG":
         if path in ("/api/edit",):
             return "edit", None
@@ -7049,7 +7059,7 @@ async def _forward_build_plan(request, path, method, spool, state, *,
                               request_id, attempt_id, exclude=None):
     """按路由分类生成转发计划：仅受支持工作入口走中心放置；其余按
     state/data/direct 分类处理（不预分配租约、不注入 placement 要求头）。"""
-    dom = _path_domain(path)
+    dom = _path_domain(path, llm_entry.is_entry(request))
     if not dom:
         raise _ForwardRouteError(503, "域目标不可用", reason="no_domain")
     owner, is_admin = _forward_principal(request, state)
@@ -7113,20 +7123,27 @@ async def _forward_build_plan(request, path, method, spool, state, *,
             "placement": None, "owner": owner, "is_admin": is_admin,
         }
 
+    if dom == llm_schema.DOMAIN:
+        local_resp = llm_entry.handle_local(request)
+        if local_resp is not None:
+            return {"mode": "response", "response": local_resp}
     if (len(str(path or "")) > 1 and str(path).endswith("/")
-            and dom not in ("OCR", "PADDLEOCR")):
+            and dom not in ("OCR", "PADDLEOCR", llm_schema.DOMAIN)):
         raise _ForwardRouteError(
             400, "接口路径不支持尾斜杠", reason="trailing_slash")
-    cl = _forward_route_classify(method_u, path)
+    cl = _forward_route_classify(method_u, path, dom == llm_schema.DOMAIN)
     if cl is None:
         raise _ForwardRouteError(
             503, "该接口尚未支持中心多机路由", reason="unsupported_route")
     mode = cl.get("mode")
+    if mode == "response":
+        return {"mode": "response", "response": cl.get("response")}
     if mode == "placement":
         body_scan = await _forward_body_fields_async(request, spool, state)
         model, _ = _forward_domain_request_meta(
             dom, path, method_u, request, body_scan)
-        fields = _forward_combine_locator_fields(request, body_scan)
+        fields = ({} if dom == llm_schema.DOMAIN
+                  else _forward_combine_locator_fields(request, body_scan))
         input_servers, voice_map = await _forward_resolve_input_servers(
             fields, owner=owner, is_admin=is_admin, request=request,
             domain=dom, state=state, return_map=True)
@@ -8251,10 +8268,11 @@ async def _center_forward_inner(request: Request, call_next, path: str,
     if identity is not None:
         real_authed, is_read_only = identity
     else:
-        is_read_only = _forward_is_read_only(path, request.method)
+        is_read_only = _forward_is_read_only(
+            path, request.method, llm_entry.is_entry(request))
         # 1) 先做不读请求体的预鉴权（session/Bearer/X-Api-Key/query）
         real_authed = bool(_forward_auth_ok(request, None))
-    domain = _path_domain(path)
+    domain = _path_domain(path, llm_entry.is_entry(request))
     budget = _FORWARD_SPOOL_BUDGET
     spool = None
     state = {"transferred": False, "authenticated": bool(real_authed)}
@@ -8524,7 +8542,9 @@ async def _center_forward_authorized(request: Request, call_next, path: str,
                                      spool, lease: _ForwardLease,
                                      state=None):
     state = state if isinstance(state, dict) else {}
-    target, token, tsid = _forward_target(path)
+    target, token, tsid = (
+        _forward_target(path, True) if llm_entry.is_entry(request)
+        else _forward_target(path))
     if target == "ERR":
         return JSONResponse({"error": "域目标不可用",
                              "reason": token, "server_id": tsid},
@@ -26328,6 +26348,7 @@ def api_service_stop(svc_key: str, request: Request):
 
 from stress36 import build_router as _stress36_router
 app.include_router(_stress36_router(require_admin=_require_admin, logger=logger))
+app.include_router(llm_entry.router)
 
 
 class DesignRenderReq(BaseModel):
