@@ -31,20 +31,24 @@ def test_clean_row_output_shape():
         "concurrency": 8,
         "health_path": "/health",
         "cards": 2,
-        "workers": 4,
-        "workers_map": {"2": 4, "3": 4},
+        "workers": 1,
+        "workers_map": {"2": 1, "3": 0},
     }
 
 
-def test_clean_row_gpus_dedupe_and_ceil_workers():
+def test_clean_row_gpus_dedupe_and_group_worker_fixed_one():
     row = llm_schema.clean_row("m1", _valid(gpus=[3, 2, 3]), ALLOWED)
     assert row["gpus"] == [2, 3]
     assert row["cards"] == 2
+    assert row["workers"] == 1
+    assert row["workers_map"] == {"2": 1, "3": 0}
     row = llm_schema.clean_row(
         "m2", _valid(gpus=[0, 1, 2], concurrency=4), ALLOWED)
     assert row["cards"] == 3
-    assert row["workers"] == 2
-    assert row["workers_map"] == {"0": 2, "1": 2, "2": 2}
+    # LLM 每卡组 worker 数固定 1（整组加载 1 个模型实例），并发独立为 max num
+    assert row["workers"] == 1
+    assert row["concurrency"] == 4
+    assert row["workers_map"] == {"0": 1, "1": 0, "2": 0}
 
 
 def test_clean_row_custom_health_path_and_other_kind():
@@ -157,7 +161,7 @@ def test_clean_models_ok_and_empty():
     }, ALLOWED)
     assert set(out) == {"m1", "m2"}
     assert out["m1"]["unit"] == "a.service"
-    assert out["m1"]["workers"] == 4
+    assert out["m1"]["workers"] == 1
     assert out["m2"]["unit"] == "b.service"
     assert out["m2"]["workers_map"] == {"0": 1}
 

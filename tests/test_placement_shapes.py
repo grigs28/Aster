@@ -13,6 +13,7 @@ import re
 import unittest
 
 import placement
+import llm_schema
 
 
 GROUP_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -456,6 +457,49 @@ class GroupShapeTests(unittest.TestCase):
             self.assertEqual(eff["workers"], 2)
             self.assertEqual(
                 placement.group_candidates(srv, domain, model, None), [])
+
+    def test_llm_group_worker_one_capacity_concurrency_cards_group(self):
+        # LLM：每卡组 worker 数固定 1（整组加载 1 个模型实例）；卡数=卡组
+        # GPU 张数；并发数=max num 作为组容量/work 数。
+        row = llm_schema.clean_row("m1", {
+            "enabled": True, "unit": "llm.service", "kind": "vllm",
+            "gpus": [0, 1], "port": 8001, "concurrency": 8}, [0, 1, 2])
+        srv = _server({"LLM": _domain({"m1": row})})
+        eff = placement.effective_models(srv, "LLM")[0]
+        self.assertEqual(eff["cards"], 2)
+        self.assertEqual(eff["workers"], 1)
+        self.assertEqual(eff["concurrency"], 8)
+        groups = placement.group_candidates(srv, "LLM", "m1", [0, 1, 2])
+        self.assertEqual(len(groups), 1)
+        g = groups[0]
+        self.assertEqual(g["gpus"], [0, 1])
+        self.assertEqual(g["cards"], 2)
+        self.assertEqual(g["workers"], 1)
+        self.assertEqual(g["capacity"], 8)
+        self.assertEqual(g["workers_map"], {"0": 1, "1": 0})
+        self.assertEqual(g["lease_shape"],
+                         placement.lease_shape_for_gpus([0, 1]))
+        # 卡组 2 张卡缺任一张都不授予半组
+        self.assertEqual(
+            placement.group_candidates(srv, "LLM", "m1", [0]), [])
+        self.assertEqual(
+            placement.group_candidates(srv, "LLM", "m1", [1]), [])
+        # 旧行（旧 workers=4/map 每卡 4）仍按新 LLM 语义产出；畸形 cards!=卡组
+        # 张数被拒绝，不产生半组
+        old_srv = _server({"LLM": _domain({"m1": {
+            "enabled": True, "gpus": [0, 1], "workers": 4,
+            "workers_map": {"0": 4, "1": 4}, "cards": 2,
+            "concurrency": 8}})})
+        og = placement.group_candidates(old_srv, "LLM", "m1", [0, 1])[0]
+        self.assertEqual(og["workers"], 1)
+        self.assertEqual(og["capacity"], 8)
+        self.assertEqual(og["workers_map"], {"0": 1, "1": 0})
+        bad_srv = _server({"LLM": _domain({"m1": {
+            "enabled": True, "gpus": [0, 1], "workers": 1,
+            "workers_map": {"0": 1, "1": 0}, "cards": 1,
+            "concurrency": 8}})})
+        self.assertEqual(
+            placement.group_candidates(bad_srv, "LLM", "m1", [0, 1]), [])
 
 if __name__ == "__main__":
     unittest.main()

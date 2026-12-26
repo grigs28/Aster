@@ -391,6 +391,11 @@ def group_candidates(server: Any, domain: str, model: str,
     cards = int(effective.get("cards") or 1)
     if cards < 1:
         return []
+    is_llm = dom == "LLM"
+    cfg_gpus = effective.get("gpus", [])
+    if is_llm and cards != len(cfg_gpus):
+        # LLM 卡数必须等于整个卡组 GPU 张数，拒绝手工畸形行产生半组
+        return []
     per = {}
     for key, value in (effective.get("workers_map") or {}).items():
         g = _as_optional_int(key)
@@ -399,8 +404,13 @@ def group_candidates(server: Any, domain: str, model: str,
             continue
         per[g] = n
     reserved = set(_gpu_list(server.get("reserved_gpus") or []))
-    eligible = sorted(g for g in effective.get("gpus", [])
-                      if per.get(g, 0) > 0 and g not in reserved)
+    if is_llm:
+        # LLM：一个卡组（cards 张 GPU）加载 1 个模型实例，资格按完整卡组
+        # 的 gpus 判定，不要求 workers_map 每张卡都记正数。
+        eligible = sorted(g for g in cfg_gpus if g not in reserved)
+    else:
+        eligible = sorted(g for g in cfg_gpus
+                          if per.get(g, 0) > 0 and g not in reserved)
     if not eligible:
         return []
     free = _free_gpu_set(free_gpus)
@@ -415,21 +425,33 @@ def group_candidates(server: Any, domain: str, model: str,
         combos = list(itertools.combinations(pool, cards))
     for combo in combos:
         member = list(combo)
-        total_workers = sum(per[g] for g in member)
-        if cards == 1:
-            capacity = per[member[0]]
-        elif raw_concurrency is not None and raw_concurrency > 0:
-            capacity = min(int(raw_concurrency), total_workers)
+        if is_llm:
+            # LLM 每卡组 worker 数固定 1（整组 1 个模型实例）；并发数即
+            # max num，作为组容量/work 数；租约与显存回收按卡数（gpus）办。
+            group_workers = 1
+            cap_src = raw_concurrency if (raw_concurrency is not None
+                                          and raw_concurrency > 0) else \
+                (_as_optional_int(effective.get("concurrency")) or 0)
+            capacity = max(1, int(cap_src) if cap_src > 0 else 1)
+            workers_map = {str(g): (1 if i == 0 else 0)
+                           for i, g in enumerate(member)}
         else:
-            capacity = max(1, total_workers // cards)
+            group_workers = sum(per[g] for g in member)
+            if cards == 1:
+                capacity = per[member[0]]
+            elif raw_concurrency is not None and raw_concurrency > 0:
+                capacity = min(int(raw_concurrency), int(group_workers))
+            else:
+                capacity = max(1, int(group_workers) // cards)
+            workers_map = {str(g): per[g] for g in member}
         groups.append({
             "group_id": make_group_id(dom, member),
             "gpus": member,
-            "workers": int(total_workers),
+            "workers": int(group_workers),
             "cards": int(cards),
             "mem": _mem_for_group(raw_cfg, member),
             "capacity": int(capacity),
-            "workers_map": {str(g): per[g] for g in member},
+            "workers_map": workers_map,
             "lease_shape": lease_shape_for_gpus(member),
         })
     groups.sort(key=lambda item: (item["gpus"], item["group_id"]))

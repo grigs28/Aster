@@ -12,7 +12,7 @@
 - 同卡组互斥：LLM 活跃租约占卡 [0] 时 IMG 放置等待；LLM 空闲只退租后
   IMG 放置成功，节点 prepare 停掉 LLM unit；
 - 没有任何 LLM 配置时入口请求 400/503，中心下发配置没有 LLM 键；
-- 版本号 0.41.1 / 2026-12-26（0.41.0 之后补 LLM 页签卡数列）。
+- 版本号 0.41.2 / 2026-12-26（0.41.0 LLM 域首发；0.41.1 补卡数列；0.41.2 修正每卡组 worker=1/并发=max num 语义）。
 """
 
 import asyncio
@@ -726,9 +726,9 @@ def e2e(monkeypatch, tmp_path):
 # ==================== 测试用例 ====================
 
 
-def test_release_version_0_41_1():
-    """版本号 0.41.1 / 2026-12-26（0.41.0 为 LLM 域首发）。"""
-    assert imagehub.APP_VERSION == "0.41.1"
+def test_release_version_0_41_2():
+    """版本号 0.41.2 / 2026-12-26（0.41.0 为 LLM 域首发，0.41.1 卡数列）。"""
+    assert imagehub.APP_VERSION == "0.41.2"
     assert imagehub.APP_BUILD == "2026-12-26"
 
 

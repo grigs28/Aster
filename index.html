@@ -3636,7 +3636,7 @@ function llmRowHtml(r, i, cands){
       <option value="vllm" ${kind === "vllm" ? "selected" : ""}>vllm</option>
       <option value="other" ${kind === "other" ? "selected" : ""}>other</option></select>${kind === "other" ? llmOtherNoticeHtml() : ""}</td>
     <td style="min-width:150px">${gpuHtml}</td>
-    <td style="text-align:center" data-llmcards="${idx}" title="${gpus.length ? "卡数 = 已选 GPU 张数（每卡 worker 数 = 并发数 ÷ 卡数，向上取整）" : "尚未选择 GPU；卡数 = 已选 GPU 张数"}">${gpus.length}</td>
+    <td style="text-align:center" data-llmcards="${idx}" title="${gpus.length ? "卡数 = 该卡组 GPU 张数；每卡组 worker 数 = 1（加载 1 个模型实例）" : "尚未选择 GPU；卡数 = 已选 GPU 张数"}">${gpus.length}</td>
     <td><input type="number" class="srvin" data-llmport="${idx}" value="${esc(r.port)}"
       min="1" max="65535" style="width:90px" onchange="llmDrawerPort(this)"></td>
     <td><input type="number" class="srvin" data-llmconc="${idx}" value="${esc(r.concurrency)}"
@@ -3667,7 +3667,7 @@ function llmDrawerPaneHtml(){
   const noGpuHint = !cands.length
     ? '<div class="sub" style="color:#f5c451;margin-bottom:6px">该服务器暂无可用 GPU 信息（Agent 未上报/离线，或全部卡为保留卡）；保存时不会改写模型表，后端会保留已有配置。</div>'
     : "";
-  return `<div class="sub" style="margin-bottom:6px">LLM：每个模型对应节点上的一个 systemd unit 文件；模型名即请求里的 <code>model</code>。GPU 只列出可租卡（已排除保留卡）。</div>
+  return `<div class="sub" style="margin-bottom:6px">LLM：每个模型对应节点上的一个 systemd unit 文件；模型名即请求里的 <code>model</code>。GPU 只列出可租卡（已排除保留卡）。每卡组 worker 数固定 1（一个卡组加载 1 个模型实例），并发数填模型 max num；退租与显存核验按卡数整组处理。</div>
     <div class="row" style="margin-bottom:6px;gap:8px;align-items:center;flex-wrap:wrap">
       <button class="mini" onclick="llmDrawerAdd()">+ 添加模型</button>
       <span class="sub" data-llmunitshint="1">${unitHint}</span>
@@ -3675,7 +3675,7 @@ function llmDrawerPaneHtml(){
     <datalist id="llmUnits">${opts}</datalist>
     ${noGpuHint}
     <div style="overflow-x:auto"><table class="srv-sched" data-llmtable="1"><thead><tr>
-      <th>启用</th><th>模型名</th><th>unit 文件</th><th>服务类型</th><th>GPU</th><th>卡数</th><th>端口</th><th>并发数</th><th>健康路径</th><th></th>
+      <th>启用</th><th>模型名</th><th>unit 文件</th><th>服务类型</th><th>GPU</th><th>卡数</th><th>端口</th><th title="模型最大并发 max num（调度容量/work 数）；每卡组 worker 数固定 1">并发数</th><th>健康路径</th><th></th>
     </tr></thead><tbody>${body}</tbody></table></div>`;
 }
 function llmDrawerDirtyRender(){

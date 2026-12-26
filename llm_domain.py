@@ -412,31 +412,12 @@ def _norm_gpus(raw) -> list[int]:
 
 
 def _group_workers(raw: dict, gpus: list[int], concurrency: int) -> int:
-    """计算 placement 组级总 workers（与 placement.group_candidates 一致）。"""
-    wm = raw.get("workers_map")
-    if isinstance(wm, dict) and wm:
-        total = 0
-        found = False
-        for key, val in wm.items():
-            try:
-                g = int(key)
-            except (TypeError, ValueError):
-                continue
-            if g not in gpus:
-                continue
-            if isinstance(val, bool) or not isinstance(val, int) or val < 0:
-                continue
-            if val > 0:
-                found = True
-            total += val
-        if found:
-            return max(1, total)
-    w = raw.get("workers")
-    if isinstance(w, int) and not isinstance(w, bool) and w > 0:
-        return w * len(gpus)
-    per = max(1, -(-int(concurrency) // len(gpus)))
-    return per * len(gpus)
+    """LLM 每卡组 worker 数固定 1（一个卡组加载 1 个模型实例）。
 
+    与 placement.group_candidates 的 LLM 分支一致；并发数（max num）另作
+    调度容量/work 数，不拆成 workers；租约与显存回收按卡数（gpus）办。
+    """
+    return 1
 
 def _adapter_allowed_gpus():
     """适配器提供的本机实际可租卡；未提供/读取失败返回 None（回退行内卡）。"""

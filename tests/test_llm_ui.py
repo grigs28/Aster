@@ -394,6 +394,8 @@ class LlmUITests(unittest.TestCase):
         self.assertNotIn("disabled", unit_tag)
         self.assertNotIn("readonly", unit_tag)
         self.assertIn("<th>卡数</th>", html)
+        self.assertIn("每卡组 worker 数固定 1", html)
+        self.assertIn("max num", html)
         cards = re.search(
             r'data-llmcards="0"[^>]*>\s*(\d+)\s*<', row)
         self.assertIsNotNone(cards, "缺少卡数列")

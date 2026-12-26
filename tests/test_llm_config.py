@@ -40,8 +40,8 @@ def _cleaned_llm_row(**over):
         "concurrency": 8,
         "health_path": "/health",
         "cards": 2,
-        "workers": 4,
-        "workers_map": {"2": 4, "3": 4},
+        "workers": 1,
+        "workers_map": {"2": 1, "3": 0},
     }
     row.update(over)
     return row
@@ -206,8 +206,8 @@ class LlmConfigCenterTests(unittest.TestCase):
         saved = imagehub._server_cfg_by_id("srv-a")
         got = saved["domains"]["LLM"]["models"]["m1"]
         self.assertEqual(got["cards"], 2)
-        self.assertEqual(got["workers"], 4)
-        self.assertEqual(got["workers_map"], {"2": 4, "3": 4})
+        self.assertEqual(got["workers"], 1)
+        self.assertEqual(got["workers_map"], {"2": 1, "3": 0})
 
     def test_patch_back_get_servers_llm_row(self):
         r = self.c.patch("/api/servers/srv-a", headers=ADMIN, json={

@@ -32,7 +32,6 @@ import llm_domain  # noqa: E402
 def _row(unit="llm-a.service", gpus=(2, 3), concurrency=4, port=8000,
          kind="vllm", enabled=True, health_path="/health"):
     gpus = list(gpus)
-    per = max(1, -(-int(concurrency) // len(gpus)))
     return {
         "enabled": bool(enabled),
         "unit": unit,
@@ -42,8 +41,9 @@ def _row(unit="llm-a.service", gpus=(2, 3), concurrency=4, port=8000,
         "concurrency": int(concurrency),
         "health_path": health_path,
         "cards": len(gpus),
-        "workers": per,
-        "workers_map": {str(g): per for g in gpus},
+        "workers": 1,
+        "workers_map": {str(g): (1 if i == 0 else 0)
+                        for i, g in enumerate(gpus)},
     }
 
 
@@ -995,7 +995,7 @@ def test_adopt_shape_failure_after_grant_releases_lease(env):
     env.adapter.adopt_response_override = {
         "ok": True, "lease_id": "L9", "epoch": 5, "domain": "LLM",
         "model": "m1", "group_id": "bad-group", "gpus": [2, 3],
-        "workers": 4, "mem_budget_mb": 0,
+        "workers": 1, "mem_budget_mb": 0,
     }
     with pytest.raises(llm_domain.LlmDomainError) as ei:
         llm_domain.adopt_placement("m1", "plc_1", "req-1", "att-1")
@@ -1010,7 +1010,7 @@ def test_adopt_shape_failure_after_grant_releases_lease(env):
     env.adapter.adopt_response_override = {
         "ok": True, "lease_id": "L10", "epoch": 6, "domain": "LLM",
         "model": "m1", "group_id": "bad-group", "gpus": [2, 3],
-        "workers": 4, "mem_budget_mb": 0,
+        "workers": 1, "mem_budget_mb": 0,
     }
     with pytest.raises(llm_domain.LlmDomainError) as ei:
         llm_domain.adopt_placement("m1", "plc_2", "req-2", "att-2")
@@ -1702,7 +1702,7 @@ def test_rows_align_with_llm_schema(env):
     assert list(rows) == ["ok"]
     assert rows["ok"]["unit"] == "llm-ok.service"
     assert rows["ok"]["group_id"] == placement.make_group_id("LLM", [2, 3])
-    assert rows["ok"]["workers_total"] == 4
+    assert rows["ok"]["workers_total"] == 1
 
 
 # ── Task 7 追加要求 A/B：归一化、迟到 404、共享租约释放竞态、启动失败清理、end_request ──

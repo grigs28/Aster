@@ -115,7 +115,11 @@ def clean_row(model, raw, allowed_gpus):
             or any(ch.isspace() or ord(ch) < 32 for ch in health_path)):
         raise ValueError(f"LLM.{model}: health_path 需为以 / 开头的路径")
     cards = len(gpus)
-    workers = (concurrency + cards - 1) // cards
+    # LLM 域一个卡组（cards 张 GPU）只加载 1 个模型实例：每卡组 worker 数固定 1；
+    # 并发数（max num）单独表达模型最大并发，不参与 workers 拆分。workers_map
+    # 仍覆盖卡组全部 GPU（placement 逐卡键约束），仅首卡记 1、其余记 0。
+    workers = 1
+    workers_map = {str(g): (1 if i == 0 else 0) for i, g in enumerate(gpus)}
     return {
         "enabled": enabled,
         "unit": unit,
@@ -126,7 +130,7 @@ def clean_row(model, raw, allowed_gpus):
         "health_path": health_path,
         "cards": cards,
         "workers": workers,
-        "workers_map": {str(g): workers for g in gpus},
+        "workers_map": workers_map,
     }
 
 

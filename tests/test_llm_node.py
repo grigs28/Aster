@@ -36,7 +36,6 @@ import app as imagehub
 def _row(unit="llm-a.service", gpus=(2, 3), concurrency=4, port=8000,
          kind="vllm", enabled=True, health_path="/health"):
     gpus = list(gpus)
-    per = max(1, -(-int(concurrency) // len(gpus)))
     return {
         "enabled": bool(enabled),
         "unit": unit,
@@ -46,8 +45,9 @@ def _row(unit="llm-a.service", gpus=(2, 3), concurrency=4, port=8000,
         "concurrency": int(concurrency),
         "health_path": health_path,
         "cards": len(gpus),
-        "workers": per,
-        "workers_map": {str(g): per for g in gpus},
+        "workers": 1,
+        "workers_map": {str(g): (1 if i == 0 else 0)
+                        for i, g in enumerate(gpus)},
     }
 
 
