@@ -1385,3 +1385,10 @@ def test_gpu_warm_pending_includes_llm_warm_pending(llm_env, clean_gpu_tables):
     finally:
         with llm_domain._LOCK:
             llm_domain._GROUPS.clear()
+
+
+def test_llm_domain_startup_event_registered_not_adapter_class():
+    """Critical：startup 事件必须注册 _llm_domain_startup，不得误装饰到适配器类。"""
+    on_startup = imagehub.app.router.on_startup
+    assert imagehub._llm_domain_startup in on_startup
+    assert imagehub._LlmNodeAdapter not in on_startup

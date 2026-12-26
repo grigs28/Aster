@@ -27403,7 +27403,6 @@ def _group_idle_release_startup():
     _group_idle_release_start()
 
 
-@app.on_event("startup")
 class _LlmNodeAdapter(llm_adapter._LlmAdapter):
     """节点 LLM 适配器：补充本机实际可租卡来源（llm_domain._rows 的 allowed_gpus）。"""
 
@@ -27411,6 +27410,7 @@ class _LlmNodeAdapter(llm_adapter._LlmAdapter):
         return list(_gpu_prepare_allowed_gpus())
 
 
+@app.on_event("startup")
 def _llm_domain_startup():
     if APP_ROLE == "node":
         llm_domain.bind(_LlmNodeAdapter())
