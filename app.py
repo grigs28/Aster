@@ -28373,6 +28373,9 @@ async def _unhandled_exception_pre_admit_handler(request, exc):
 async def _http_exception_pre_admit_handler(request, exc):
     """节点所有带 placement 头的 HTTPException 响应都带内部 pre-admit 标记，
     中心据此安全释放新建未 adopt 组（含鉴权/管理员/校验上下文外错误）。"""
+    if (int(getattr(exc, "status_code", 0) or 0) == 404
+            and llm_domain.is_llm_request(request)):
+        return await llm_adapter.api_llm_passthrough("", request)
     headers = {}
     try:
         headers.update(dict(getattr(exc, "headers", None) or {}))
@@ -37159,14 +37162,15 @@ def _gpu_warm_exact_reusable(entries, dom, target, default_domain):
 
 
 def _gpu_evict_warm_for_target(target, dom, allow_keep=True,
-                               include_llm=True):
+                               include_llm=True, model=""):
     """按精确 GPU 集合判断保留同域热组，否则驱逐目标卡上全部热组。
 
     返回 (cleared_tts, cleared_img, cleared_asr, kept_tts, kept_img, kept_asr)；
     清理不依赖 flag/中心标记（flag 只控制是否创建新 warm），避免残留热显存
     在开关失效后变成不可见占用。开关未生效（allow_keep=False）时不保留任何
     warm（adopt 也不会复用，保留会阻塞新租约）。include_llm=False 时由调用方
-    （prepare 的 LLM 驱逐钩子）统一处理 LLM。"""
+    （prepare 的 LLM 驱逐钩子）统一处理 LLM；否则任何 LLM 账本条目/调度表行
+    与目标卡相交都调 llm_domain.evict_for_prepare，失败抛 503。"""
     deadline = time.time() + 300.0
 
     def _left():
@@ -37191,13 +37195,20 @@ def _gpu_evict_warm_for_target(target, dom, allow_keep=True,
     cleared_asr = []
     if warm_asr and not asr_ok:
         cleared_asr = _asr_evict_warm_gpus(target, timeout=_left())
-    if include_llm and dom != "LLM" and llm_domain.warm_on_gpus(target):
+    if include_llm:
         try:
-            ev_ok, ev_detail = llm_domain.evict_for_prepare(target, dom)
-        except Exception as exc:
-            ev_ok, ev_detail = False, str(exc)[:160]
-        if not ev_ok:
-            logger.warning("LLM 热组驱逐失败 gpus=%s: %s", target, ev_detail)
+            llm_active = llm_domain.has_activity_on_gpus(target)
+        except Exception:
+            llm_active = True
+        if llm_active:
+            try:
+                ev_ok, ev_detail = llm_domain.evict_for_prepare(
+                    target, dom, model=model)
+            except Exception as exc:
+                ev_ok, ev_detail = False, str(exc)[:160]
+            if not ev_ok:
+                raise HTTPException(
+                    503, f"LLM 热组清理失败: {ev_detail}")
     return cleared_tts, cleared_img, cleared_asr, tts_ok, img_ok, asr_ok
 
 
@@ -37281,7 +37292,11 @@ def _gpu_prepare_for_lease_locked(target, dom, model=""):
      tts_ok, img_ok, asr_ok) = _gpu_evict_warm_for_target(
         target, dom, allow_keep=_gpu_warm_release_effective(),
         include_llm=False)
-    ev_ok, ev_detail = llm_domain.evict_for_prepare(target, dom, model=model)
+    try:
+        ev_ok, ev_detail = llm_domain.evict_for_prepare(
+            target, dom, model=model)
+    except Exception as exc:
+        ev_ok, ev_detail = False, str(exc)[:160]
     if not ev_ok:
         raise HTTPException(503, f"LLM unit 卸载失败: {ev_detail}")
     with _GPU_LAST_DOMAIN_LOCK:
@@ -49461,5 +49476,5 @@ def index(request: Request):
     })
 
 
-# LLM 节点内部路由与兜底转发（兜底路由最后注册；见 llm_adapter.router）
+# LLM 节点内部路由（原样转发由 _node_gate / 404 异常处理器兜底）
 app.include_router(llm_adapter.router)

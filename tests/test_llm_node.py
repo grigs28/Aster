@@ -200,6 +200,15 @@ class _Env:
         self.adapter.settings_data = {"llm_models": copy.deepcopy(mapping)}
         return self
 
+    def group(self, model=None, lease_id=None):
+        for g in llm_domain.status().get("groups") or []:
+            if model is not None and g.get("model") != model:
+                continue
+            if lease_id is not None and g.get("id") != lease_id:
+                continue
+            return g
+        return None
+
 
 @pytest.fixture
 def llm_env():
@@ -209,12 +218,18 @@ def llm_env():
     adapter = _FakeAdapter(host)
     llm_domain.bind(adapter)
     llm_domain.use_units(units)
+    with llm_domain._LOCK:
+        llm_domain._GROUPS.clear()
+        llm_domain._ORPHANS.clear()
     env = _Env(log, host, units, adapter)
     try:
         yield env
     finally:
         llm_domain._stop_keepalive()
         llm_domain.bind(None)
+        with llm_domain._LOCK:
+            llm_domain._GROUPS.clear()
+            llm_domain._ORPHANS.clear()
         llm_domain.use_units(llm_domain._UNITS_DEFAULT)
 
 
@@ -501,10 +516,11 @@ def test_apply_yield_leases_real_llm_group_yields_and_restores(
     item = {"domain": "LLM", "lease_id": info["lease_id"],
             "epoch": info["epoch"], "yield_to": "OCR/mineru"}
     imagehub._node_apply_yield_leases([item])
-    entry = llm_domain.status()["groups"][0]
+    entry = llm_env.group(model="m1")
+    assert entry["id"] == info["lease_id"]
     assert entry["yielding"] is True and entry["accepting"] is False
     imagehub._node_apply_yield_leases([])
-    entry = llm_domain.status()["groups"][0]
+    entry = llm_env.group(model="m1")
     assert entry["yielding"] is False and entry["accepting"] is True
 
 
@@ -602,6 +618,19 @@ def test_prepare_llm_domain_passes_dom_and_model(
     assert order[1] == ("clear", [3])
 
 
+def test_prepare_endpoint_llm_missing_model_fails_closed(
+        monkeypatch, llm_env, clean_gpu_tables):
+    order, make_evict = _prepare_mocks(monkeypatch, llm_env,
+                                       clean_gpu_tables)
+    llm_env.set_models({"m1": _row(gpus=(3,), port=8000)})
+    req = _FakeReq({"gpus": [3], "domain": "LLM"})
+    with pytest.raises(imagehub.HTTPException) as ei:
+        asyncio.run(imagehub.api_internal_gpu_prepare(req))
+    assert ei.value.status_code == 503
+    assert "LLM" in str(ei.value.detail)
+    assert order == []
+
+
 def test_has_active_same_domain_group_and_active_domains_include_llm(
         llm_env, clean_gpu_tables):
     llm_env.set_models({"m1": _row(port=8000)})
@@ -666,14 +695,23 @@ def test_internal_llm_routes_auth_and_shapes(monkeypatch, llm_env):
     assert st["keepalive_running"] is False
 
 
-def test_node_allows_internal_llm_paths_and_fallback_route_is_last():
+def test_internal_llm_routes_registered_without_catch_all_route():
     assert imagehub._node_allowed("/api/internal/llm/units") is True
     assert imagehub._node_allowed("/api/internal/llm/status") is True
     paths = [getattr(r, "path", "") for r in imagehub.app.routes]
     assert "/api/internal/llm/units" in paths
     assert "/api/internal/llm/status" in paths
-    assert paths[-1] == "/{path:path}"
-    assert paths.index("/{path:path}") > paths.index("/api/internal/llm/status")
+    # 不再注册 7 方法通配路由：不吞既有路径的 405，不改非 LLM 404 语义
+    assert "/{path:path}" not in paths
+
+
+def test_existing_route_wrong_method_keeps_405_and_404_unchanged():
+    from fastapi.testclient import TestClient
+    client = TestClient(imagehub.app)
+    assert client.post("/api/status").status_code == 405
+    resp = client.post("/definitely-missing-path")
+    assert resp.status_code == 404
+    assert resp.headers.get("x-aster-pre-admit-rejected") is None
 
 
 def _make_request(method="POST", path="/anything", query="x=1",
@@ -740,11 +778,45 @@ def test_is_llm_request_requires_model_in_schedule(llm_env):
     req = _make_request("POST", "/anything", "x=1",
                         headers=[("X-Aster-Model", "m1")])
     assert llm_domain.is_llm_request(req) is True
+    req_gid = _make_request(
+        "POST", "/anything", "x=1",
+        headers=[("X-Aster-Model", "m1"),
+                 ("X-Aster-Group-Id",
+                  placement.make_group_id("LLM", [2, 3]))])
+    assert llm_domain.is_llm_request(req_gid) is True
+    req_other_gid = _make_request(
+        "POST", "/anything", "x=1",
+        headers=[("X-Aster-Model", "m1"),
+                 ("X-Aster-Group-Id",
+                  placement.make_group_id("IMG", [0, 1]))])
+    assert llm_domain.is_llm_request(req_other_gid) is False
+    req_empty_gid = _make_request(
+        "POST", "/anything", "x=1",
+        headers=[("X-Aster-Model", "m1"), ("X-Aster-Group-Id", "")])
+    assert llm_domain.is_llm_request(req_empty_gid) is False
     req2 = _make_request("POST", "/anything", "x=1",
                          headers=[("X-Aster-Model", "other")])
     assert llm_domain.is_llm_request(req2) is False
     req3 = _make_request("POST", "/anything", "x=1", headers=[])
     assert llm_domain.is_llm_request(req3) is False
+
+
+def test_cross_domain_same_model_name_not_swallowed(llm_env, upstream):
+    llm_env.set_models({"qwen": _row(unit="llm-q.service", gpus=(2, 3),
+                                     port=upstream["port"])})
+    llm_env.units.states = {"llm-q.service": "active"}
+    img_gid = placement.make_group_id("IMG", [0, 1])
+    headers = [("X-Aster-Model", "qwen"), ("X-Aster-Group-Id", img_gid),
+               ("X-Aster-Placement-Id", "plc_img"),
+               ("X-Aster-Request-Id", "req-1"),
+               ("X-Aster-Attempt-Id", "att-1")]
+    req = _make_request("POST", "/anything", "x=1", headers=headers,
+                        body=b"{}")
+    assert llm_domain.is_llm_request(req) is False
+    resp = asyncio.run(llm_adapter.api_llm_passthrough("anything", req))
+    assert resp.status_code == 404
+    assert upstream["state"]["requests"] == []
+    assert llm_env.adapter.lease_post_calls == []
 
 
 # ── 原样转发 ────────────────────────────────────────────────────────────
@@ -769,6 +841,9 @@ class _UpstreamHandler(BaseHTTPRequestHandler):
                 "headers": [(k, v) for k, v in self.headers.items()],
                 "body": body,
             })
+
+    def do_GET(self):
+        return self.do_POST()
 
     def do_POST(self):
         length = int(self.headers.get("Content-Length") or 0)
@@ -820,6 +895,7 @@ def upstream():
 
 _HEADERS = [
     ("X-Aster-Model", "m1"),
+    ("X-Aster-Group-Id", placement.make_group_id("LLM", [2, 3])),
     ("X-Aster-Placement-Id", "plc_1"),
     ("X-Aster-Request-Id", "req-1"),
     ("X-Aster-Attempt-Id", "att-1"),
@@ -876,8 +952,10 @@ def test_forward_passthrough_preserves_request_and_response(
     assert adopt[0][1]["placement_id"] == "plc_1"
     assert adopt[0][1]["request_id"] == "req-1"
     assert adopt[0][1]["attempt_id"] == "att-1"
+    assert adopt[0][1]["group_id"] == placement.make_group_id("LLM", [2, 3])
     assert calls == [("L1", 1, "m1")]
-    entry = llm_domain.status()["groups"][0]
+    entry = llm_env.group(model="m1", lease_id="L1")
+    assert entry is not None
     assert entry["users"] == 0 and entry["active"] == 0
 
 
@@ -902,7 +980,8 @@ def test_forward_streams_sse_chunks(llm_env, upstream):
     assert b"".join(chunks) == (
         b"data: one\n\ndata: two\n\ndata: three\n\n")
     assert chunks[0] == b"data: one\n\n"
-    entry = llm_domain.status()["groups"][0]
+    entry = llm_env.group(model="m1")
+    assert entry is not None
     assert entry["users"] == 0 and entry["active"] == 0
 
 
@@ -917,7 +996,7 @@ def test_forward_unknown_model_404_no_upstream(llm_env, upstream):
                         body=b"{}")
     resp = asyncio.run(llm_adapter.api_llm_passthrough("anything", req))
     assert resp.status_code == 404
-    assert resp.headers.get("x-aster-pre-admit-rejected") == "1"
+    assert resp.headers.get("x-aster-pre-admit-rejected") is None
     assert upstream["state"]["requests"] == []
     assert llm_env.adapter.lease_post_calls == []
 
@@ -932,6 +1011,162 @@ def test_forward_adopt_failure_maps_status(llm_env, upstream):
     assert "放置标识" in resp.body.decode("utf-8")
     assert resp.headers.get("x-aster-pre-admit-rejected") == "1"
     assert upstream["state"]["requests"] == []
+
+
+def test_forward_denies_blocked_paths_and_disallowed_methods(llm_env, upstream):
+    llm_env.set_models({"m1": _row(port=upstream["port"])})
+    llm_env.units.states = {"llm-a.service": "active"}
+    for path in ("/load", "/sleep", "/reset_prefix_cache",
+                 "/collective_rpc"):
+        req = _make_request("POST", path, "", headers=_HEADERS, body=b"{}")
+        resp = asyncio.run(llm_adapter.api_llm_passthrough(path, req))
+        assert resp.status_code == 404
+        assert "path_denied" in resp.body.decode("utf-8")
+        assert resp.headers.get("x-aster-pre-admit-rejected") is None
+    for method in ("PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"):
+        req = _make_request(method, "/anything", "x=1", headers=_HEADERS,
+                            body=b"")
+        resp = asyncio.run(llm_adapter.api_llm_passthrough("anything", req))
+        assert resp.status_code == 405
+        assert resp.headers.get("x-aster-pre-admit-rejected") is None
+    assert upstream["state"]["requests"] == []
+    assert llm_env.adapter.lease_post_calls == []
+
+
+def test_forward_get_allowed(llm_env, upstream):
+    llm_env.set_models({"m1": _row(port=upstream["port"])})
+    llm_env.units.states = {"llm-a.service": "active"}
+    req = _make_request("GET", "/anything", "x=1", headers=_HEADERS,
+                        body=b"")
+    resp = asyncio.run(llm_adapter.api_llm_passthrough("anything", req))
+    assert resp.status_code == 201
+    assert resp.body == b'{"ok": true, "echo": "yes"}'
+    with upstream["state"]["lock"]:
+        reqs = list(upstream["state"]["requests"])
+    assert len(reqs) == 1
+    assert reqs[0]["method"] == "GET"
+    assert reqs[0]["path"] == "/anything?x=1"
+
+
+def test_forward_request_body_limit_413(monkeypatch, llm_env, upstream):
+    monkeypatch.setattr(llm_domain, "_PROXY_REQUEST_BODY_LIMIT", 16)
+    llm_env.set_models({"m1": _row(port=upstream["port"])})
+    llm_env.units.states = {"llm-a.service": "active"}
+    req = _make_request("POST", "/anything", "x=1", headers=_HEADERS,
+                        body=b"x" * 32)
+    resp = asyncio.run(llm_adapter.api_llm_passthrough("anything", req))
+    assert resp.status_code == 413
+    assert resp.headers.get("x-aster-pre-admit-rejected") == "1"
+    # Content-Length 超限：直接拒绝，不读请求体
+    req2 = _make_request("POST", "/anything", "x=1",
+                         headers=_HEADERS + [("Content-Length", "999")],
+                         body=b"")
+    resp2 = asyncio.run(llm_adapter.api_llm_passthrough("anything", req2))
+    assert resp2.status_code == 413
+    assert resp2.headers.get("x-aster-pre-admit-rejected") == "1"
+    assert upstream["state"]["requests"] == []
+    assert llm_env.adapter.lease_post_calls == []
+
+
+def test_forward_large_response_uses_streaming(monkeypatch, llm_env,
+                                               upstream):
+    monkeypatch.setattr(llm_domain, "_PROXY_RESPONSE_BUFFER_LIMIT", 16)
+    llm_env.set_models({"m1": _row(port=upstream["port"])})
+    llm_env.units.states = {"llm-a.service": "active"}
+    req = _make_request("POST", "/anything", "x=1", headers=_HEADERS,
+                        body=b"{}")
+    resp = asyncio.run(llm_adapter.api_llm_passthrough("anything", req))
+    assert resp.status_code == 201
+    assert hasattr(resp, "body_iterator")
+    chunks = asyncio.run(_collect_stream(resp))
+    assert b"".join(chunks) == b'{"ok": true, "echo": "yes"}'
+    entry = llm_env.group(model="m1")
+    assert entry is not None
+    assert entry["users"] == 0 and entry["active"] == 0
+
+
+def test_forward_stream_background_cleanup_without_iteration(llm_env,
+                                                             upstream):
+    llm_env.set_models({"m1": _row(port=upstream["port"])})
+    llm_env.units.states = {"llm-a.service": "active"}
+    req = _make_request("POST", "/stream", "a=1", headers=_HEADERS,
+                        body=b"{}")
+    resp = asyncio.run(llm_domain.proxy(req))
+    assert resp.status_code == 200
+    entry = llm_env.group(model="m1")
+    assert entry is not None and entry["users"] == 1
+    assert resp.background is not None
+    asyncio.run(resp.background())
+    entry = llm_env.group(model="m1")
+    assert entry["users"] == 0 and entry["active"] == 0
+
+
+def test_forward_cancel_after_adopt_cleans_up(monkeypatch, llm_env,
+                                              upstream):
+    llm_env.set_models({"m1": _row(port=upstream["port"])})
+    llm_env.units.states = {"llm-a.service": "active"}
+    calls = []
+    orig_end = llm_domain.end_request
+
+    def rec_end(lease_id, epoch=None, model=None):
+        calls.append((lease_id, epoch, model))
+        return orig_end(lease_id, epoch, model=model)
+
+    monkeypatch.setattr(llm_domain, "end_request", rec_end)
+    real_rtp = llm_domain.run_in_threadpool
+
+    async def fake_rtp(func, *args):
+        if func is llm_domain._open_upstream:
+            raise asyncio.CancelledError()
+        return await real_rtp(func, *args)
+
+    monkeypatch.setattr(llm_domain, "run_in_threadpool", fake_rtp)
+    req = _make_request("POST", "/anything", "x=1", headers=_HEADERS,
+                        body=b"{}")
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(llm_adapter.api_llm_passthrough("anything", req))
+    assert calls == [("L1", 1, "m1")]
+    entry = llm_env.group(model="m1")
+    assert entry is not None
+    assert entry["users"] == 0 and entry["active"] == 0
+    assert upstream["state"]["requests"] == []
+
+
+def test_gpu_evict_warm_for_target_invokes_llm_evict_without_warm(
+        monkeypatch, llm_env, clean_gpu_tables):
+    llm_env.set_models({"m1": _row(gpus=(2,), port=8000)})
+    assert llm_domain.warm_on_gpus([2]) is False
+    calls = []
+
+    def fake_evict(target, dom, model=None):
+        calls.append((list(target), dom, model))
+        return (True, "")
+
+    monkeypatch.setattr(llm_domain, "evict_for_prepare", fake_evict)
+    imagehub._gpu_evict_warm_for_target([2], "IMG")
+    assert calls == [([2], "IMG", "")]
+
+
+def test_gpu_evict_warm_for_target_and_clear_for_lease_fail_closed(
+        monkeypatch, llm_env, clean_gpu_tables):
+    llm_env.set_models({"m1": _row(gpus=(2,), port=8000)})
+    monkeypatch.setattr(llm_domain, "evict_for_prepare",
+                        lambda target, dom, model=None:
+                        (False, "停止失败: llm-a.service"))
+    cleared = []
+    monkeypatch.setattr(
+        imagehub, "_gpu_clear_unleased_external",
+        lambda gpus, **kw: cleared.append(list(gpus)) or {"ok": True})
+    imagehub._GPU_LAST_DOMAIN.clear()
+    with pytest.raises(imagehub.HTTPException) as ei:
+        imagehub._gpu_evict_warm_for_target([2], "IMG")
+    assert ei.value.status_code == 503
+    assert "LLM" in str(ei.value.detail)
+    with pytest.raises(imagehub.HTTPException) as ei2:
+        imagehub._gpu_clear_for_lease([2], domain="IMG")
+    assert ei2.value.status_code == 503
+    assert "LLM" in str(ei2.value.detail)
+    assert cleared == []
 
 
 # ── _LlmAdapter 委托与 startup 钩子 ────────────────────────────────────
@@ -1075,3 +1310,17 @@ def test_find_for_end_locked_skips_starting_entry(llm_env):
     finally:
         with llm_domain._LOCK:
             llm_domain._GROUPS.clear()
+
+
+def test_has_activity_on_gpus_covers_rows_and_groups(llm_env,
+                                                     clean_gpu_tables):
+    assert llm_domain.has_activity_on_gpus([2, 3]) is False
+    llm_env.set_models({"m1": _row(gpus=(2,), port=8000)})
+    assert llm_domain.has_activity_on_gpus([2]) is True
+    assert llm_domain.has_activity_on_gpus([0]) is False
+    llm_env.units.states = {"llm-a.service": "active"}
+    llm_domain.adopt_placement("m1", "plc_1", "req-1", "att-1")
+    # 模型移出调度表后账本条目仍在：仍算 LLM 活动
+    llm_env.set_models({})
+    assert llm_domain.has_activity_on_gpus([2]) is True
+    assert llm_domain.has_activity_on_gpus([0]) is False

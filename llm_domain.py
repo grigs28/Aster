@@ -26,6 +26,8 @@ import time
 from urllib.parse import quote, quote_from_bytes
 
 import placement
+import llm_schema
+from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import JSONResponse, Response, StreamingResponse
 
@@ -413,6 +415,7 @@ def _group_workers(raw: dict, gpus: list[int], concurrency: int) -> int:
 
 
 def _row_view(model: str, raw) -> dict | None:
+    """调度表行归一化：与 llm_schema 的输入校验/派生字段保持一致。"""
     if not isinstance(model, str) or not model:
         return None
     if not isinstance(raw, dict):
@@ -420,40 +423,26 @@ def _row_view(model: str, raw) -> dict | None:
     # C1：enabled 缺省 false，必须显式 true 才纳入调度
     if raw.get("enabled") is not True:
         return None
-    unit = raw.get("unit")
-    if not isinstance(unit, str):
+    projected = llm_schema.project_input_models({model: raw}).get(model)
+    if not isinstance(projected, dict):
         return None
-    unit = unit.strip()
-    if not unit:
+    raw_gpus = projected.get("gpus")
+    allowed = raw_gpus if isinstance(raw_gpus, list) else []
+    try:
+        clean = llm_schema.clean_row(model, projected, allowed)
+    except ValueError:
         return None
-    if not unit.endswith(".service"):
-        unit += ".service"
-    gpus = _norm_gpus(raw.get("gpus"))
-    if not gpus:
-        return None
-    port = raw.get("port")
-    if (isinstance(port, bool) or not isinstance(port, int)
-            or not 1 <= port <= 65535):
-        return None
-    concurrency = raw.get("concurrency")
-    if (isinstance(concurrency, bool) or not isinstance(concurrency, int)
-            or concurrency < 1):
-        return None
-    kind = raw.get("kind")
-    if kind not in ("vllm", "other"):
-        kind = "vllm"
-    health_path = raw.get("health_path")
-    if not isinstance(health_path, str) or not health_path.startswith("/"):
-        health_path = "/health"
+    gpus = list(clean["gpus"])
+    concurrency = int(clean["concurrency"])
     return {
         "model": model,
-        "unit": unit,
-        "kind": kind,
+        "unit": clean["unit"],
+        "kind": clean["kind"],
         "gpus": gpus,
-        "port": port,
+        "port": int(clean["port"]),
         "concurrency": concurrency,
-        "health_path": health_path,
-        "workers_total": _group_workers(raw, gpus, concurrency),
+        "health_path": clean["health_path"],
+        "workers_total": _group_workers(clean, gpus, concurrency),
         "group_id": placement.make_group_id(DOMAIN, gpus),
     }
 
@@ -1160,6 +1149,24 @@ def active_lease_domains(gpus) -> set[str]:
     return set()
 
 
+def has_activity_on_gpus(gpus) -> bool:
+    """目标卡上是否存在 LLM 账本条目、孤儿租约或调度表行相交。"""
+    target = _target_set(gpus)
+    if not target:
+        return False
+    with _LOCK:
+        for entry in _GROUPS.values():
+            if isinstance(entry, dict) and _gpus_intersect(entry, target):
+                return True
+        for cur in _ORPHANS.values():
+            if isinstance(cur, dict) and _gpus_intersect(cur, target):
+                return True
+    for row in _rows().values():
+        if set(row["gpus"]) & target:
+            return True
+    return False
+
+
 def warm_on_gpus(gpus) -> bool:
     """目标卡上是否存在暖组（中心已释放、unit/显存保留）。"""
     target = _target_set(gpus)
@@ -1269,6 +1276,42 @@ def _evict_rollback_locked(pending: list, token, detail: str = "") -> bool:
         cur.pop("_evicting", None)
         cur.pop("_evict_created", None)
     return active_seen
+
+
+# 驱逐核验时跳过整卡显存总阈值的哨兵值（只看被驱逐 unit 自身的进程/容器）
+_EVICT_VRAM_BYPASS_MB = 1 << 30
+
+
+def _release_verified_for_evict(host, units, unit, gpus, vram_mb):
+    """驱逐核验：只要求被驱逐 unit 自身已退出且无其进程/容器。
+
+    先按正常阈值调用 release_verified；仅当失败原因是整卡显存残留（说明
+    unit 已非 active 且卡上没有该 unit 的进程/容器）时，以无限阈值复核，
+    跳过同卡其它 unit/外部引擎占用的显存总量。unit 仍有自身进程/容器或
+    状态异常时的失败不豁免。
+    """
+    try:
+        verified = units.release_verified(host, unit, gpus, vram_mb)
+    except Exception as exc:
+        verified = (False, str(exc))
+    if not isinstance(verified, (tuple, list)) or len(verified) != 2:
+        verified = (False, "核验返回非法")
+    v_ok = bool(verified[0])
+    v_detail = str(verified[1] or "")
+    if v_ok:
+        return True, ""
+    if "显存残留" not in v_detail:
+        return False, v_detail or "核验未通过"
+    try:
+        again = units.release_verified(host, unit, gpus,
+                                       _EVICT_VRAM_BYPASS_MB)
+    except Exception as exc:
+        return False, str(exc)[:160] or v_detail
+    if not isinstance(again, (tuple, list)) or len(again) != 2:
+        return False, v_detail
+    if bool(again[0]):
+        return True, ""
+    return False, str(again[1] or v_detail)
 
 
 def evict_for_prepare(target_gpus, dom, model=None):
@@ -1414,15 +1457,8 @@ def evict_for_prepare(target_gpus, dom, model=None):
             if active_seen:
                 return (False, "LLM 驱逐期间出现活跃租约")
             return (False, "LLM unit %s 停止失败" % unit)
-        try:
-            verified = units.release_verified(host, unit, gpus,
-                                              _vram_release_mb())
-        except Exception as exc:
-            verified = (False, str(exc))
-        if not isinstance(verified, (tuple, list)) or len(verified) != 2:
-            verified = (False, "核验返回非法")
-        v_ok = bool(verified[0])
-        v_detail = str(verified[1] or "")
+        v_ok, v_detail = _release_verified_for_evict(
+            host, units, unit, gpus, _vram_release_mb())
         if not v_ok:
             detail = "LLM unit %s 卸载核验未通过" % unit
             if v_detail:
@@ -2281,6 +2317,10 @@ def status() -> dict:
 # ==================== 节点侧原样转发 ====================
 
 _PROXY_CHUNK_SIZE = 65536
+# 请求体上限（字节）：超过返回 413，避免无上限缓冲
+_PROXY_REQUEST_BODY_LIMIT = 64 * 1024 * 1024
+# 小响应缓冲上限（字节）：更大或流式响应逐块透传，避免无上限缓冲
+_PROXY_RESPONSE_BUFFER_LIMIT = 1024 * 1024
 # 与 app.py 的 _PRE_ADMIT_REJECT_HEADER 同名：adopt 成功前的失败响应带该头，
 # 中心据此安全释放未接单的预分配租约。
 _PRE_ADMIT_REJECT_HEADER = "X-Aster-Pre-Admit-Rejected"
@@ -2297,6 +2337,14 @@ _PROXY_DROP_RESPONSE_HEADERS = frozenset({
     "proxy-authenticate", "proxy-authorization", "te", "trailer",
     "trailers", "transfer-encoding", "upgrade",
 })
+
+
+class _ProxyBodyTooLarge(Exception):
+    """请求体超过上限。"""
+
+
+class _ProxyBodyReadError(Exception):
+    """请求体读取失败。"""
 
 
 def _request_header_str(request, name) -> str:
@@ -2317,15 +2365,77 @@ def _request_model(request) -> str:
     return _request_header_str(request, "x-aster-model")
 
 
-def is_llm_request(request) -> bool:
-    """带 X-Aster-Model 且该模型在本机 LLM 调度表里才由 LLM 域处理。"""
+def _request_llm_row(request):
+    """匹配本机 LLM 调度表行；X-Aster-Group-Id 存在时必须等于该行 group_id。
+
+    既有 IMG/TTS/ASR/OCR 转发同样带 X-Aster-Model，模型名按域独立；组头
+    不匹配时不当作 LLM 请求（LLM 入口未带组头时仍按模型名匹配）。
+    """
     try:
         model = _request_model(request)
         if not model:
-            return False
-        return model in _rows()
+            return None
+        row = _rows().get(model)
+        if row is None:
+            return None
+        try:
+            raw_gid = request.headers.get("x-aster-group-id")
+        except Exception:
+            raw_gid = None
+        if raw_gid is not None and str(raw_gid).strip() != row["group_id"]:
+            return None
+        return row
     except Exception:
-        return False
+        return None
+
+
+def is_llm_request(request) -> bool:
+    """带 X-Aster-Model 且该模型在本机 LLM 调度表里才由 LLM 域处理。"""
+    return _request_llm_row(request) is not None
+
+
+def _scope_path_only(request) -> str:
+    """请求路径（不含查询串），用于拒绝名单精确匹配。"""
+    try:
+        scope = request.scope
+    except Exception:
+        scope = {}
+    if isinstance(scope, dict):
+        p = scope.get("path")
+        if isinstance(p, str) and p:
+            return p
+    return _proxy_target(request).split("?", 1)[0]
+
+
+async def _read_request_body_limited(request, limit: int) -> bytes:
+    """读取请求体并在超限时拒绝（先看 Content-Length，再边读边计数）。"""
+    raw_cl = None
+    try:
+        raw_cl = request.headers.get("content-length")
+    except Exception:
+        raw_cl = None
+    if raw_cl is not None:
+        try:
+            declared = int(str(raw_cl).strip())
+        except (TypeError, ValueError):
+            declared = None
+        if declared is not None and declared > limit:
+            raise _ProxyBodyTooLarge()
+    chunks = []
+    total = 0
+    try:
+        async for chunk in request.stream():
+            if not isinstance(chunk, (bytes, bytearray)):
+                continue
+            total += len(chunk)
+            if total > limit:
+                raise _ProxyBodyTooLarge()
+            chunks.append(bytes(chunk))
+    except _ProxyBodyTooLarge:
+        raise
+    except Exception as exc:
+        raise _ProxyBodyReadError() from exc
+    return b"".join(chunks)
 
 
 def _proxy_target(request) -> str:
@@ -2399,6 +2509,19 @@ def _upstream_is_streaming(upstream) -> bool:
     return upstream.getheader("content-length") is None
 
 
+def _response_needs_streaming(upstream, buffer_limit: int) -> bool:
+    if _upstream_is_streaming(upstream):
+        return True
+    raw_cl = upstream.getheader("content-length")
+    if isinstance(raw_cl, str):
+        try:
+            if int(raw_cl.strip()) > int(buffer_limit):
+                return True
+        except (TypeError, ValueError):
+            pass
+    return False
+
+
 def _read_upstream_chunk(upstream) -> bytes:
     try:
         return upstream.read1(_PROXY_CHUNK_SIZE)
@@ -2447,17 +2570,30 @@ def _close_upstream(conn, upstream) -> None:
 async def proxy(request):
     """节点侧原样转发：按 X-Aster-Model 找到本机 unit，adopt 后逐字节透传。
 
-    调度表里没有该模型时返回 404（不访问任何端口）。adopt 用与 TTS 相同的
-    受信头（X-Aster-Placement-Id / Request-Id / Attempt-Id）；转发时剥离
+    调度表里没有该模型（或 X-Aster-Group-Id 与 LLM 行不符）时返回普通 404
+    （不访问任何端口、不带 pre-admit 头）。与中心入口一致：拒绝名单路径
+    404、只允许 GET/POST。adopt 用与 TTS 相同的受信头
+    （X-Aster-Placement-Id / Request-Id / Attempt-Id）；转发时剥离
     X-Aster-* 与 X-Node-Token，其余请求头、方法、路径、查询串、请求体不变；
-    响应状态/响应头/响应体原样返回，流式响应逐块透传。
+    响应状态/响应头/响应体原样返回，流式/大响应逐块透传；请求体超限 413。
     """
-    model = _request_model(request)
-    if not model or model not in _rows():
-        return _reject_response("Not Found", 404)
+    row = _request_llm_row(request)
+    if row is None:
+        return JSONResponse({"detail": "Not Found"}, status_code=404)
+    if llm_schema.path_denied(_scope_path_only(request)):
+        return JSONResponse({"error": "not found", "reason": "path_denied"},
+                            status_code=404)
+    model = str(row["model"])
+    method = str(getattr(request, "method", "") or "").upper()
+    if method not in ("GET", "POST"):
+        return JSONResponse({"detail": "LLM 入口只支持 GET 和 POST"},
+                            status_code=405)
     try:
-        body = await request.body()
-    except Exception:
+        body = await _read_request_body_limited(
+            request, _PROXY_REQUEST_BODY_LIMIT)
+    except _ProxyBodyTooLarge:
+        return _reject_response("请求体过大", 413)
+    except _ProxyBodyReadError:
         return _reject_response("读取请求体失败", 400)
     placement_id = _request_header_str(request, "x-aster-placement-id")
     request_id = _request_header_str(request, "x-aster-request-id")
@@ -2491,25 +2627,17 @@ async def proxy(request):
             logger.warning("LLM 请求结束记录异常 model=%s", model,
                            exc_info=True)
 
-    method = str(getattr(request, "method", "") or "GET").upper()
     target = _proxy_target(request)
     headers = _proxy_request_headers(request)
     conn = None
     upstream = None
-    try:
-        conn, upstream = await run_in_threadpool(
-            _open_upstream, port, method, target, body, headers)
-    except Exception as exc:
-        _close_upstream(conn, upstream)
-        _finish()
-        logger.warning("LLM unit 转发失败 model=%s port=%s: %s", model, port,
-                       str(exc)[:160])
-        return JSONResponse({"detail": "LLM unit 转发失败"}, status_code=502)
-    status = int(getattr(upstream, "status", 0) or 0)
-    if _upstream_is_streaming(upstream):
+    handed_off = False
 
-        async def _stream():
+    def _stream_body(first=b""):
+        async def _gen():
             try:
+                if first:
+                    yield first
                 while True:
                     try:
                         chunk = await run_in_threadpool(
@@ -2523,21 +2651,44 @@ async def proxy(request):
             finally:
                 _close_upstream(conn, upstream)
                 _finish()
+        return _gen()
 
-        stream_resp = StreamingResponse(_stream(), status_code=status)
-        _apply_upstream_headers(stream_resp, upstream)
-        return stream_resp
-    try:
-        payload = await run_in_threadpool(upstream.read)
-    except Exception as exc:
+    def _stream_background():
         _close_upstream(conn, upstream)
         _finish()
-        logger.warning("LLM 响应读取失败 model=%s: %s", model,
+
+    try:
+        conn, upstream = await run_in_threadpool(
+            _open_upstream, port, method, target, body, headers)
+        status = int(getattr(upstream, "status", 0) or 0)
+        if _response_needs_streaming(upstream,
+                                     _PROXY_RESPONSE_BUFFER_LIMIT):
+            stream_resp = StreamingResponse(
+                _stream_body(), status_code=status,
+                background=BackgroundTask(_stream_background))
+            _apply_upstream_headers(stream_resp, upstream)
+            handed_off = True
+            return stream_resp
+        payload = await run_in_threadpool(
+            upstream.read, _PROXY_RESPONSE_BUFFER_LIMIT + 1)
+        if len(payload) > _PROXY_RESPONSE_BUFFER_LIMIT:
+            # 声明长度与实发不一致的超大响应：已读部分 + 余下逐块透传
+            stream_resp = StreamingResponse(
+                _stream_body(first=payload), status_code=status,
+                background=BackgroundTask(_stream_background))
+            _apply_upstream_headers(stream_resp, upstream)
+            handed_off = True
+            return stream_resp
+        resp_obj = Response(content=payload, status_code=status)
+        _apply_upstream_headers(resp_obj, upstream)
+        return resp_obj
+    except Exception as exc:
+        if handed_off:
+            raise
+        logger.warning("LLM unit 转发失败 model=%s port=%s: %s", model, port,
                        str(exc)[:160])
-        return JSONResponse({"detail": "LLM unit 响应读取失败"},
-                            status_code=502)
-    resp_obj = Response(content=payload, status_code=status)
-    _apply_upstream_headers(resp_obj, upstream)
-    _close_upstream(conn, upstream)
-    _finish()
-    return resp_obj
+        return JSONResponse({"detail": "LLM unit 转发失败"}, status_code=502)
+    finally:
+        if not handed_off:
+            _close_upstream(conn, upstream)
+            _finish()

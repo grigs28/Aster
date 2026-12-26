@@ -14,6 +14,7 @@ import time
 
 import llm_domain
 from fastapi import APIRouter, Request
+from starlette.responses import JSONResponse
 
 logger = logging.getLogger("imagehub")
 
@@ -103,8 +104,13 @@ def api_internal_llm_status(request: Request):
     return {"ok": True, **llm_domain.status()}
 
 
-@router.api_route("/{path:path}", methods=[
-    "GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"])
 async def api_llm_passthrough(path: str, request: Request):
-    """LLM 兜底路由：模型在本机调度表时原样转发，否则保持 404。"""
+    """LLM 原样转发处理（不注册为通配路由，避免吞掉既有 405/改变 404）。
+
+    node 角色由 ``_node_gate`` 把 is_llm_request 为真的请求交给这里；
+    非 node 角色由 404 异常处理器在 is_llm_request 为真时兜底。为假时返回
+    不带 pre-admit 头的普通 404（不处理）。
+    """
+    if not llm_domain.is_llm_request(request):
+        return JSONResponse({"detail": "Not Found"}, status_code=404)
     return await llm_domain.proxy(request)

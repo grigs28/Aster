@@ -1523,3 +1523,92 @@ def test_evict_marking_exception_rolls_back(env, monkeypatch):
         assert g["warm"] is True
         assert g["accepting"] is False
     assert _unit_calls(env.log) == []
+
+
+def test_evict_for_prepare_skips_whole_gpu_vram_for_inactive_unit(env):
+    """准备驱逐核验：unit 非 active 且无自身进程/容器时，外部显存残留不阻断。"""
+    env.set_models({"m1": _row(gpus=[2, 3])})
+    env.units.states["llm-a.service"] = "inactive"
+    seen = []
+
+    def verify(unit, gpus, vram):
+        seen.append((unit, tuple(gpus), vram))
+        if vram < 1000:
+            return (False, "GPU 2 显存残留 5000 MB 超过阈值 %g MB" % vram)
+        return (True, "")
+
+    env.units.verify = verify
+    env.log.clear()
+    ok, detail = llm_domain.evict_for_prepare([2, 3], "IMG")
+    assert (ok, detail) == (True, "")
+    assert len(seen) == 2
+    assert seen[0] == ("llm-a.service", (2, 3), 200)
+    assert seen[1][0] == "llm-a.service" and seen[1][2] >= 1000
+
+
+def test_evict_for_prepare_unit_process_failure_not_bypassed(env):
+    """非显存残留类核验失败（unit 仍有自身进程）不重试、不放行。"""
+    env.set_models({"m1": _row(gpus=[2, 3])})
+    seen = []
+
+    def verify(unit, gpus, vram):
+        seen.append((unit, tuple(gpus), vram))
+        return (False, "目标卡 2 上仍有 %s 进程 pid=99" % unit)
+
+    env.units.verify = verify
+    env.log.clear()
+    ok, detail = llm_domain.evict_for_prepare([2, 3], "IMG")
+    assert ok is False
+    assert "进程" in detail
+    assert len(seen) == 1
+
+
+def test_evict_for_prepare_same_domain_keep_model_vram_not_blocking(env):
+    """同卡组多模型：被驱逐 unit 的核验忽略 keep_model 占用的整卡显存。"""
+    env.set_models({
+        "m1": _row(unit="llm-a.service", gpus=[2, 3], port=8000),
+        "m2": _row(unit="llm-b.service", gpus=[2, 3], port=8001),
+    })
+    env.units.states["llm-a.service"] = "active"
+    env.units.states["llm-b.service"] = "active"
+    _warm_group(env, model="m1")
+    llm_domain.adopt_placement("m2", "plc_2", "req-2", "att-2")
+
+    def verify(unit, gpus, vram):
+        if unit == "llm-b.service":
+            return (True, "")
+        if vram < 1000:
+            return (False, "GPU 2 显存残留 9000 MB 超过阈值 %g MB" % vram)
+        return (True, "")
+
+    env.units.verify = verify
+    env.log.clear()
+    ok, detail = llm_domain.evict_for_prepare([2, 3], "LLM", model="m2")
+    assert (ok, detail) == (True, "")
+    stops = [c for c in env.log if c[0] == "stop_and_confirm"]
+    assert [c[2] for c in stops] == ["llm-a.service"]
+    verifies = [c for c in env.log if c[0] == "release_verified"]
+    assert [c[2] for c in verifies] == ["llm-a.service",
+                                        "llm-a.service"]
+
+
+def test_rows_align_with_llm_schema(env):
+    """调度表归一化对齐 llm_schema：非法行不进入调度表。"""
+    env.adapter.settings_data = {"llm_models": {
+        "ok": _row(unit="llm-ok.service", gpus=[2, 3], port=8000),
+        "bad-unit": _row(unit="bad/unit.service", gpus=[2, 3], port=8001),
+        "bad-kind": dict(_row(unit="llm-k.service", gpus=[0], port=8002),
+                         kind="weird"),
+        "bad-health": dict(_row(unit="llm-h.service", gpus=[0], port=8003),
+                           health_path="no-slash"),
+        "extra-key": dict(_row(unit="llm-x.service", gpus=[0], port=8004),
+                          unknown=1),
+        "disabled": _row(unit="llm-d.service", gpus=[0], port=8005,
+                         enabled=False),
+    }}
+    assert llm_domain.status()["models"] == ["ok"]
+    rows = llm_domain._rows()
+    assert list(rows) == ["ok"]
+    assert rows["ok"]["unit"] == "llm-ok.service"
+    assert rows["ok"]["group_id"] == placement.make_group_id("LLM", [2, 3])
+    assert rows["ok"]["workers_total"] == 4
