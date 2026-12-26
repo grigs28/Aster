@@ -28,6 +28,9 @@ SOURCE_FILES = {
     "tts_gateway": ROOT / "tts_multi" / "gateway.py",
     "asr_gateway": ROOT / "asr_multi" / "gateway.py",
 }
+ROUTER_FILES = {
+    "bff": (ROOT / "stress36.py",),
+}
 
 
 def _source_tree(source):
@@ -44,10 +47,9 @@ def _literal_assignment(tree, name):
     raise ValueError(f"找不到常量赋值{name}")
 
 
-def fastapi_route_keys(source):
-    """静态提取@app路由；不导入运行时模块，不触发其DB维护。"""
+def _tree_route_keys(tree, owner_ids):
     keys = set()
-    for node in _source_tree(source).body:
+    for node in ast.walk(tree):
         if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
         for decorator in node.decorator_list:
@@ -56,7 +58,7 @@ def fastapi_route_keys(source):
             func = decorator.func
             if not (isinstance(func, ast.Attribute)
                     and isinstance(func.value, ast.Name)
-                    and func.value.id == "app"):
+                    and func.value.id in owner_ids):
                 continue
             verb = func.attr.lower()
             if verb == "api_route":
@@ -75,6 +77,15 @@ def fastapi_route_keys(source):
             if not isinstance(path, str) or path in BUILTIN_DOCS_PATHS:
                 continue
             keys.update((method.upper(), path) for method in methods)
+    return keys
+
+
+def fastapi_route_keys(source):
+    """静态提取@app/@router路由；不导入运行时模块，不触发其DB维护。"""
+    keys = _tree_route_keys(_source_tree(source), {"app"})
+    for path in ROUTER_FILES.get(source, ()):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        keys |= _tree_route_keys(tree, {"router"})
     return sorted(keys)
 
 

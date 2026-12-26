@@ -77,7 +77,7 @@ TERMINAL_STATES = frozenset({
 
 PLACEMENT_ID_RE = re.compile(r"^plc_[A-Za-z0-9._:-]{1,127}$")
 GROUP_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
-DOMAINS = ("IMG", "VID", "TTS", "ASR", "OCR", "PADDLEOCR")
+DOMAINS = ("IMG", "VID", "TTS", "ASR", "OCR", "PADDLEOCR", "LLM")
 ADOPT_STATUS_CODES = (400, 429, 503)
 ADOPT_ALLOWED_KEYS = frozenset({
     "placement_id", "request_id", "attempt_id", "domain", "model",

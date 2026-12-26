@@ -36,6 +36,7 @@ import queue
 import queue_sched
 import placement
 import placement_runtime
+import llm_schema
 import cluster_objects
 import forward_spool
 try:
@@ -381,7 +382,7 @@ OCR_GATEWAY_URL = os.environ.get(
     "IMAGEHUB_OCR_GATEWAY_URL", "http://127.0.0.1:5555").rstrip("/")
 PADDLEOCR_GATEWAY_URL = os.environ.get(
     "IMAGEHUB_PADDLEOCR_GATEWAY_URL", "http://127.0.0.1:5562").rstrip("/")
-_NODE_OBS_DOMAINS = ("IMG", "VID", "TTS", "ASR", "OCR", "PADDLEOCR")
+_NODE_OBS_DOMAINS = ("IMG", "VID", "TTS", "ASR", "OCR", "PADDLEOCR", "LLM")
 
 
 def _node_obs_skip_domains():
@@ -454,6 +455,7 @@ _DEF_SETTINGS = {"backend": "direct", "gate": False, "clocks": False,
                                 "indextts2": {}, "moss": {}},
                  "tts_enabled": True, "img_models": {},
                  "asr_models": {}, "ocr_models": {}, "paddleocr_models": {},
+                 "llm_models": {},
                  "asr_idle_ttl_s": 300, "asr_fallback": "paraformer-zh",
                  "tts_fallback": "", "img_fallback": "",
                  "api_store": {"image": True, "video": True, "voice": True,
@@ -18515,7 +18517,7 @@ def _save_servers(lst):
     _save_settings()
 
 
-_DOMAINS = ("IMG", "VID", "TTS", "ASR", "OCR", "PADDLEOCR")
+_DOMAINS = ("IMG", "VID", "TTS", "ASR", "OCR", "PADDLEOCR", "LLM")
 
 
 def _local_domain_on(k):
@@ -18639,6 +18641,13 @@ def _clean_cluster_models(domain, raw, allowed_gpus, legacy_enabled=None,
     """
     if not isinstance(raw, dict):
         raise HTTPException(400, "models 需为对象")
+    if domain == "LLM":
+        if not raw:
+            return {}
+        try:
+            return llm_schema.clean_models(raw, allowed_gpus)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
     allowed_keys = _CLUSTER_MODEL_DOMAINS.get(domain)
     if allowed_keys is None:
         allowed_keys = _CLUSTER_OCR_MODEL_DOMAINS.get(domain)
@@ -18864,7 +18873,7 @@ def _cluster_config_payload(s):
     for k, v in ((s or {}).get("domains") or {}).items():
         if not isinstance(v, dict):
             continue
-        if k in ("OCR", "PADDLEOCR"):
+        if k in ("OCR", "PADDLEOCR", "LLM"):
             item = {"enabled": bool(v.get("enabled"))}
             if isinstance(v.get("api_store"), bool):
                 item["api_store"] = v["api_store"]
@@ -19712,6 +19721,15 @@ def api_server_patch(sid: str, req: dict, request: Request):
                             changed = True
                     d[k] = cur
                     continue
+                if k == "LLM":
+                    if "models" in v:
+                        cleaned = _clean_cluster_models(
+                            k, v.get("models"), _server_managed_gpus(new))
+                        if cur.get("models") != cleaned:
+                            cur["models"] = cleaned
+                            changed = True
+                    d[k] = cur
+                    continue
                 if k in _CLUSTER_MODEL_DOMAINS:
                     mg = _server_managed_gpus(new)
                     if "managed" in v:
@@ -19883,7 +19901,7 @@ def api_server_drain(sid: str, request: Request):
 # 中心只管资源与域互斥：受管 GPU 账本、租约/epoch、等待队列（FCFS+回填）、TTL。
 # 域实例（server_id, domain）负责收任务、加载、干活、卸载、上报。
 
-_CLUSTER_DOMAINS = ("IMG", "VID", "TTS", "ASR", "OCR", "PADDLEOCR")
+_CLUSTER_DOMAINS = ("IMG", "VID", "TTS", "ASR", "OCR", "PADDLEOCR", "LLM")
 _cluster_cv = threading.Condition()
 _cluster_leases = {}      # lease_id -> dict
 _cluster_lease_shapes = {}  # lease_id -> 域级 canonical 租约形状（旧模型级 shape 仅兼容读取）
@@ -20775,6 +20793,8 @@ def _cluster_local_server_cfg():
     paddleocr_models = _settings.get("paddleocr_models")
     paddleocr_models = (paddleocr_models
                         if isinstance(paddleocr_models, dict) else {})
+    llm_models = _settings.get("llm_models")
+    llm_models = llm_models if isinstance(llm_models, dict) else {}
 
     def _subset(src, domain):
         allowed = _CLUSTER_MODEL_DOMAINS.get(domain, ())
@@ -20803,6 +20823,10 @@ def _cluster_local_server_cfg():
                           "models": copy.deepcopy(paddleocr_models)},
         },
     }
+    if llm_models:
+        cfg["domains"]["LLM"] = {
+            "enabled": _local_domain_on("LLM"), "managed": True,
+            "models": copy.deepcopy(llm_models)}
     return _enrich_comfy_only_img_cfg(cfg)
 
 
@@ -25165,7 +25189,7 @@ def api_cluster_status(request: Request):
 
 # ==================== 部署空闲闸门：只读聚合状态 ====================
 _DEPLOY_GATE_BASE_DOMAINS = ("IMG", "VID", "TTS", "ASR")
-_DEPLOY_GATE_EXTRA_DOMAINS = ("OCR", "PADDLEOCR")
+_DEPLOY_GATE_EXTRA_DOMAINS = ("OCR", "PADDLEOCR", "LLM")
 _DEPLOY_GATE_HB_MAX_AGE_S = 30.0
 _DEPLOY_GATE_HB_FUTURE_SKEW_S = 5.0
 _DEPLOY_GATE_NODE_TIMEOUT_S = 5
@@ -26293,82 +26317,8 @@ def api_service_stop(svc_key: str, request: Request):
             "state": _docker_state(svc["container"])}
 
 
-# ==================== 3.6 压测 ====================
-VLLM_CHAT = os.environ.get("VLLM_CHAT", "http://127.0.0.1:5563/v1/chat/completions")
-VLLM_MODEL = os.environ.get("VLLM_MODEL", "qwen-3")
-_s36 = {"running": False, "ok": 0, "err": 0, "start": 0, "conc": 4, "duration": 0}
-_s36_stop = threading.Event()
-
-
-def _s36_worker():
-    prompt = ("请详细解释大语言模型推理中的 KV 缓存、连续批处理与投机解码，并举例说明。") * 3
-    payload = json.dumps({"model": VLLM_MODEL,
-                          "messages": [{"role": "user", "content": prompt}],
-                          "max_tokens": 256, "temperature": 0.8}).encode()
-    while not _s36_stop.is_set():
-        if _s36["duration"] and time.time() - _s36["start"] > _s36["duration"]:
-            break
-        try:
-            req = urllib.request.Request(VLLM_CHAT, data=payload,
-                                         headers={"Content-Type": "application/json"})
-            with urllib.request.urlopen(req, timeout=300) as r:
-                r.read()
-            with _lock:
-                _s36["ok"] += 1
-        except Exception:
-            with _lock:
-                _s36["err"] += 1
-            time.sleep(1)
-
-
-def _s36_monitor():
-    while not _s36_stop.is_set():
-        if _s36["duration"] and time.time() - _s36["start"] > _s36["duration"]:
-            break
-        time.sleep(1)
-    _s36_stop.set()
-    time.sleep(1)
-    with _lock:
-        _s36["running"] = False
-    logger.info(f"3.6 压测结束 ok={_s36['ok']} err={_s36['err']}")
-
-
-class Stress36Req(BaseModel):
-    conc: int = 4
-    duration: int = 300
-
-
-@app.post("/api/stress36/start")
-def api_stress36_start(req: Stress36Req, request: Request):
-    _require_admin(request)
-    global _s36
-    if _s36["running"]:
-        raise HTTPException(409, "压测正在进行中")
-    _s36_stop.clear()
-    with _lock:
-        _s36 = {"running": True, "ok": 0, "err": 0, "start": time.time(),
-                "conc": max(1, min(req.conc, 32)), "duration": max(0, req.duration)}
-    for _ in range(_s36["conc"]):
-        threading.Thread(target=_s36_worker, daemon=True).start()
-    threading.Thread(target=_s36_monitor, daemon=True).start()
-    logger.info(f"3.6 压测开始 conc={_s36['conc']} duration={_s36['duration']}s")
-    return {"ok": True, **_s36}
-
-
-@app.post("/api/stress36/stop")
-def api_stress36_stop(request: Request):
-    _require_admin(request)
-    _s36_stop.set()
-    with _lock:
-        _s36["running"] = False
-    return {"ok": True, **_s36}
-
-
-@app.get("/api/stress36/status")
-def api_stress36_status():
-    d = dict(_s36)
-    d["elapsed"] = round(time.time() - d["start"], 0) if d["start"] else 0
-    return d
+from stress36 import build_router as _stress36_router
+app.include_router(_stress36_router(require_admin=_require_admin, logger=logger))
 
 
 class DesignRenderReq(BaseModel):
@@ -31020,6 +30970,24 @@ def _cluster_cfg_validate(domains):
                     item["models"] = {}
             out[k] = item
             continue
+        if k == "LLM":
+            if not isinstance(v, dict):
+                raise ValueError(f"{k}: 域配置需为对象")
+            models = v.get("models")
+            if models is None:
+                models = {}
+            if not isinstance(models, dict):
+                raise ValueError(f"{k}: models 需为对象")
+            if models:
+                if allowed is None:
+                    allowed = _cluster_cfg_allowed_gpus()
+                try:
+                    models = llm_schema.clean_models(models, allowed)
+                except ValueError as e:
+                    raise ValueError(str(e))
+            out[k] = {"enabled": bool(v.get("enabled", True)),
+                      "models": models}
+            continue
         if k not in _CLUSTER_MODEL_DOMAINS:
             raise ValueError(f"未知域 {k}")
         if not isinstance(v, dict):
@@ -31157,7 +31125,7 @@ def _cluster_cfg_apply(data):
             shutil.copy2(SETTINGS_FILE, SETTINGS_FILE + ".pullprev")
         old = {k: _settings.get(k) for k in
                ("img_models", "tts_models", "tts_gpu_workers", "asr_models",
-                "ocr_models", "paddleocr_models",
+                "ocr_models", "paddleocr_models", "llm_models",
                 "img_fallback", "tts_fallback", "asr_fallback", "api_store",
                 "video_timeout_s", "domain_timeouts",
                 "domain_retention_days", "video_ttl_days", "model_enabled",
@@ -31224,6 +31192,10 @@ def _cluster_cfg_apply(data):
                         if isinstance(cleaned["PADDLEOCR"].get("models"), dict)
                         else {})
                 changed.append("PADDLEOCR")
+            if "LLM" in cleaned:
+                _settings["llm_models"] = dict(
+                    cleaned["LLM"].get("models") or {})
+                changed.append("LLM")
             for dom, key in (("IMG", "img_fallback"),
                              ("TTS", "tts_fallback"),
                              ("ASR", "asr_fallback")):
@@ -31414,6 +31386,7 @@ def _cluster_config_loop():
 
 _EFFECTIVE_CFG_KEYS = ("img_models", "tts_models", "tts_gpu_workers",
                        "asr_models", "ocr_models", "paddleocr_models",
+                       "llm_models",
                        "img_fallback", "tts_fallback",
                        "asr_fallback", "api_store", "video_timeout_s",
                        "domain_timeouts", "domain_retention_days",

@@ -39,9 +39,9 @@ from fractions import Fraction
 from typing import Any, Iterable
 
 GROUP_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
-_DOMAINS = ("IMG", "VID", "TTS", "ASR", "OCR", "PADDLEOCR")
+_DOMAINS = ("IMG", "VID", "TTS", "ASR", "OCR", "PADDLEOCR", "LLM")
 _WORKER_DEFAULT = {"IMG": 1, "VID": 1, "OCR": 1, "PADDLEOCR": 1,
-                   "TTS": 0, "ASR": 0}
+                   "LLM": 1, "TTS": 0, "ASR": 0}
 _MAX_CARDS = 16
 
 

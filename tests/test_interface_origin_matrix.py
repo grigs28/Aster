@@ -51,42 +51,50 @@ SOURCE_FILES = {
     "tts_gateway": ROOT / "tts_multi" / "gateway.py",
     "asr_gateway": ROOT / "asr_multi" / "gateway.py",
 }
+ROUTER_FILES = {"bff": (ROOT / "stress36.py",)}
 ROWS = load_rows()
 ROW_MAP = {(r["source"], r["method"], r["path"]): r for r in ROWS}
 
 
 def actual_fastapi_keys(source):
     """测试独立AST提取路由，绝不执行网关模块顶层代码。"""
-    tree = ast.parse(SOURCE_FILES[source].read_text(encoding="utf-8"))
+    trees = [(ast.parse(SOURCE_FILES[source].read_text(encoding="utf-8")),
+              {"app"})]
+    for path in ROUTER_FILES.get(source, ()):
+        trees.append((ast.parse(path.read_text(encoding="utf-8")),
+                      {"router"}))
     keys = set()
-    for node in tree.body:
-        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
-        for decorator in node.decorator_list:
-            if not isinstance(decorator, ast.Call):
+    for tree, owners in trees:
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
-            func = decorator.func
-            if not (isinstance(func, ast.Attribute)
-                    and isinstance(func.value, ast.Name)
-                    and func.value.id == "app"):
-                continue
-            verb = func.attr.lower()
-            if verb == "api_route":
-                keyword = next((k.value for k in decorator.keywords
-                                if k.arg == "methods"), None)
-                if keyword is None:
+            for decorator in node.decorator_list:
+                if not isinstance(decorator, ast.Call):
                     continue
-                methods = ast.literal_eval(keyword)
-            elif verb in {"get", "post", "put", "patch", "delete"}:
-                methods = [verb]
-            else:
-                continue
-            if not decorator.args or not isinstance(decorator.args[0], ast.Constant):
-                continue
-            path = decorator.args[0].value
-            if not isinstance(path, str) or path in BUILTIN_DOCS_PATHS:
-                continue
-            keys.update((source, method.upper(), path) for method in methods)
+                func = decorator.func
+                if not (isinstance(func, ast.Attribute)
+                        and isinstance(func.value, ast.Name)
+                        and func.value.id in owners):
+                    continue
+                verb = func.attr.lower()
+                if verb == "api_route":
+                    keyword = next((k.value for k in decorator.keywords
+                                    if k.arg == "methods"), None)
+                    if keyword is None:
+                        continue
+                    methods = ast.literal_eval(keyword)
+                elif verb in {"get", "post", "put", "patch", "delete"}:
+                    methods = [verb]
+                else:
+                    continue
+                if (not decorator.args
+                        or not isinstance(decorator.args[0], ast.Constant)):
+                    continue
+                path = decorator.args[0].value
+                if not isinstance(path, str) or path in BUILTIN_DOCS_PATHS:
+                    continue
+                keys.update((source, method.upper(), path)
+                            for method in methods)
     return keys
 
 
