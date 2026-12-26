@@ -62,7 +62,7 @@ def _read_cgroup(pid):
 
 
 def _parse_gpu_index_map(stdout):
-    """解析 nvidia-smi --query-gpu=index,uuid 输出；任一非空行非法返回 None。"""
+    """解析 nvidia-smi --query-gpu=index,uuid 输出；空输出或任一非空行非法返回 None。"""
     mapping = {}
     for raw in str(stdout or "").splitlines():
         line = raw.strip()
@@ -75,7 +75,7 @@ def _parse_gpu_index_map(stdout):
         if parts[1] in mapping and mapping[parts[1]] != idx:
             return None
         mapping[parts[1]] = idx
-    return mapping
+    return mapping or None
 
 
 def _parse_gpu_apps_output(stdout, uuid_to_idx):
@@ -300,6 +300,22 @@ class UnitHost:
             return ""
         return text
 
+    def docker_container_config_files(self, container):
+        """容器所属 compose 配置文件列表（可选接口）。"""
+        ref = str(container or "").strip()
+        if not ref:
+            return []
+        rc, out, _err = self.docker(
+            "inspect", "--format",
+            '{{index .Config.Labels "com.docker.compose.project.config_files"}}',
+            "--", ref, timeout=5.0)
+        if rc != 0:
+            return []
+        text = (out or "").strip()
+        if not text or text.startswith("<"):
+            return []
+        return [p.strip() for p in text.split(",") if p.strip()]
+
     def proc_start_epoch(self, pid):
         """把 /proc 启动刻度换成 wall-clock；未知返回 None。"""
         try:
@@ -420,6 +436,8 @@ _DOCKER_RUN_RE = re.compile(r"\bdocker\s+run\b([^;\n|&]*)")
 _DOCKER_STOP_RE = re.compile(r"\bdocker\s+stop\b([^;\n|&]*)")
 # compose 要一直看到参数值完整（含 ; | & 等），不能在这些字符处截断后误当静态值
 _DOCKER_COMPOSE_RE = re.compile(r"\bdocker[\s-]+compose\b([^\n}]*)")
+# compose 文件路径：只接受绝对路径与安全字符（无空白、无 shell 元字符、无 ..）
+_COMPOSE_FILE_RE = re.compile(r"^/(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+$")
 
 
 def _strip_quotes(text):
@@ -508,9 +526,29 @@ def _option_values(body, flags):
     return values
 
 
-def _extract_compose_projects(text):
-    """只接受显式静态 -p/--project-name；不从 -f 路径或默认规则推测项目名。"""
-    names = []
+def _compose_file_safe(value):
+    """compose -f 文件路径静态安全校验：绝对路径、无元字符、无 ..；不安全返回 None。"""
+    text = _strip_quotes(value)
+    if not text or not _value_is_safe(value):
+        return None
+    if not text.startswith("/"):
+        return None
+    if ".." in text.split("/"):
+        return None
+    if not _COMPOSE_FILE_RE.match(text):
+        return None
+    return text
+
+
+def _extract_compose_specs(text):
+    """解析 compose 命令：返回 (显式 -p 项目列表, 安全 -f 文件列表)。
+
+    显式 -p 用项目标签查容器；无 -p 时用 -f 文件执行固定的
+    ``docker compose -f <path> ps -q`` 查容器 ID。路径/项目值任一不安全则
+    整条 compose 命令放弃；不从 -f 路径或默认规则猜测项目名。
+    """
+    projects = []
+    files = []
     for m in _DOCKER_COMPOSE_RE.finditer(text):
         body = m.group(1)
         file_values = _option_values(body, ("-f", "--file"))
@@ -520,17 +558,37 @@ def _extract_compose_projects(text):
             continue
         if any(not _value_is_safe(v) for v in proj_values):
             continue
+        parsed_files = []
+        files_ok = True
+        for raw in file_values:
+            path = _compose_file_safe(raw)
+            if path is None:
+                files_ok = False
+                break
+            if path not in parsed_files:
+                parsed_files.append(path)
+        if not files_ok:
+            continue
+        parsed_projects = []
         for raw in proj_values:
             name = _strip_quotes(raw)
             if not name or not _value_is_safe(name):
                 continue
-            if _PROJECT_RE.match(name) and name not in names:
-                names.append(name)
-    return names
+            if _PROJECT_RE.match(name) and name not in parsed_projects:
+                parsed_projects.append(name)
+        for name in parsed_projects:
+            if name not in projects:
+                projects.append(name)
+        if not parsed_projects:
+            # 显式 -p 已有项目标签可查容器；仅无 -p 时保留 -f 文件
+            for path in parsed_files:
+                if path not in files:
+                    files.append(path)
+    return projects, files
 
 
 def unit_containers(host, unit):
-    """从 ExecStart/ExecStop 提取 unit 管理的容器名与 compose 项目名（分开返回）。"""
+    """从 ExecStart/ExecStop 提取 unit 管理的容器名、compose 项目名与 compose 文件（分开返回）。"""
     exec_start = _show_property(host, unit, "ExecStart")
     exec_stop = _show_property(host, unit, "ExecStop")
     text = f"{exec_start}\n{exec_stop}"
@@ -539,11 +597,12 @@ def unit_containers(host, unit):
                  + _extract_docker_stop_names(text)):
         if name and name not in containers:
             containers.append(name)
-    projects = []
-    for name in _extract_compose_projects(text):
-        if name and name not in projects:
-            projects.append(name)
-    return {"containers": containers, "compose_projects": projects}
+    projects, files = _extract_compose_specs(text)
+    out = {"containers": containers,
+           "compose_projects": [n for n in projects if n]}
+    if files:
+        out["compose_files"] = [p for p in files if p]
+    return out
 
 
 def _proc_unit_safe(host, pid):
@@ -581,12 +640,88 @@ def _container_project(host, cid):
         return ""
 
 
+def _normalize_config_files(values):
+    out = set()
+    for item in values or []:
+        text = str(item or "").strip()
+        if not text:
+            continue
+        out.add(os.path.normpath(text))
+    return out
+
+
+def _container_config_files(host, cid):
+    """容器所属 compose 配置文件列表；无法读取返回空列表。"""
+    if not cid:
+        return []
+    fn = getattr(host, "docker_container_config_files", None)
+    if callable(fn):
+        try:
+            val = fn(cid)
+        except Exception:
+            return []
+        if isinstance(val, (list, tuple, set)):
+            return [str(p).strip() for p in val if str(p or "").strip()]
+        if isinstance(val, str):
+            return [p.strip() for p in val.split(",") if p.strip()]
+        return []
+    docker_fn = getattr(host, "docker", None)
+    if not callable(docker_fn):
+        return []
+    try:
+        res = docker_fn(
+            "inspect", "--format",
+            '{{index .Config.Labels "com.docker.compose.project.config_files"}}',
+            "--", cid)
+    except Exception:
+        return []
+    rc, out = _rc_out(res)
+    if rc != 0:
+        return []
+    text = str(out or "").strip()
+    if not text or text.startswith("<"):
+        return []
+    return [p.strip() for p in text.split(",") if p.strip()]
+
+
+def _same_container_id(a, b):
+    x = str(a or "").strip().lower()
+    y = str(b or "").strip().lower()
+    if not x or not y:
+        return False
+    if x == y:
+        return True
+    return len(x) >= 12 and len(y) >= 12 and (x.startswith(y) or y.startswith(x))
+
+
+def _compose_file_has_container(host, path, cid):
+    """回退归属：用固定参数 `docker compose -f <path> ps -q` 查容器 ID 是否包含 cid。"""
+    safe = _compose_file_safe(path)
+    if safe is None or not cid:
+        return False
+    fn = getattr(host, "docker", None)
+    if not callable(fn):
+        return False
+    try:
+        res = fn("compose", "-f", safe, "ps", "-q")
+    except Exception:
+        return False
+    rc, out = _rc_out(res)
+    if rc != 0:
+        return False
+    for item in str(out or "").split():
+        if _CONTAINER_ID_RE.match(item) and _same_container_id(item, cid):
+            return True
+    return False
+
+
 def _container_matches_unit(host, cid, spec):
-    """容器进程归属：只做容器名精确匹配或 compose 项目标签精确匹配。"""
+    """容器进程归属：容器名精确匹配、compose 项目标签或配置文件精确匹配。"""
     if not cid or not isinstance(spec, dict):
         return False
     names = spec.get("containers") or []
     projects = spec.get("compose_projects") or []
+    files = spec.get("compose_files") or []
     if cid in names:
         return True
     resolved = _container_name(host, cid)
@@ -596,6 +731,15 @@ def _container_matches_unit(host, cid, spec):
         project = _container_project(host, cid)
         if project and project in projects:
             return True
+    if files:
+        spec_files = _normalize_config_files(files)
+        cont_files = _normalize_config_files(
+            _container_config_files(host, cid))
+        if spec_files and cont_files & spec_files:
+            return True
+        for path in files:
+            if _compose_file_has_container(host, path, cid):
+                return True
     return False
 
 
@@ -731,8 +875,12 @@ def _normalize_timeout(timeout_s):
 
 
 def start(host, unit, timeout_s, port=None, health_path="/health"):
-    """systemctl start 后等待就绪：给了 port 等健康检查 200，否则等 systemd active。"""
+    """systemctl start 后等待就绪：给了 port 等健康检查 200，否则等 systemd active。
+
+    总预算 timeout_s 覆盖 systemctl start 与就绪轮询，避免最坏翻倍。
+    """
     timeout = _normalize_timeout(timeout_s)
+    deadline = time.monotonic() + timeout
     try:
         rc, _out, _err = host.systemctl(
             "start", unit, timeout=max(1.0, timeout))
@@ -740,7 +888,6 @@ def start(host, unit, timeout_s, port=None, health_path="/health"):
         return False
     if rc not in (0, None):
         return False
-    deadline = time.monotonic() + timeout
     while True:
         if port is not None:
             if is_ready(host, port, health_path):
@@ -748,20 +895,27 @@ def start(host, unit, timeout_s, port=None, health_path="/health"):
         else:
             if unit_state(host, unit) == "active":
                 return True
-        if time.monotonic() >= deadline:
+        now = time.monotonic()
+        if now >= deadline:
             return False
-        time.sleep(_poll_step(timeout))
+        remaining = deadline - now
+        time.sleep(min(_poll_step(remaining), remaining))
+
+
+def _wait_inactive_until(host, unit, deadline):
+    while True:
+        if unit_state(host, unit) == "inactive":
+            return True
+        now = time.monotonic()
+        if now >= deadline:
+            return False
+        remaining = deadline - now
+        time.sleep(min(_poll_step(remaining), remaining))
 
 
 def _wait_inactive(host, unit, timeout_s):
     timeout = _normalize_timeout(timeout_s)
-    deadline = time.monotonic() + timeout
-    while True:
-        if unit_state(host, unit) == "inactive":
-            return True
-        if time.monotonic() >= deadline:
-            return False
-        time.sleep(_poll_step(timeout))
+    return _wait_inactive_until(host, unit, time.monotonic() + timeout)
 
 
 def _rc_out(result):
@@ -771,7 +925,7 @@ def _rc_out(result):
         return 0, ""
 
 
-def _docker_kill_compose_projects(host, projects):
+def _docker_kill_compose_projects(host, projects, seen=None):
     """compose 项目只通过项目标签查容器 ID，再按 ID docker kill；绝不对项目名 kill。"""
     if not projects:
         return
@@ -780,6 +934,8 @@ def _docker_kill_compose_projects(host, projects):
         logger.warning("host 未提供 docker 调用接口，跳过 compose 容器处理: %s",
                        projects)
         return
+    if seen is None:
+        seen = set()
     for project in projects:
         project = str(project or "")
         if not _PROJECT_RE.match(project):
@@ -802,6 +958,50 @@ def _docker_kill_compose_projects(host, projects):
             if not _CONTAINER_ID_RE.match(cid):
                 logger.warning("跳过非容器 ID 的 docker ps 输出: %r", cid)
                 continue
+            if cid in seen:
+                continue
+            seen.add(cid)
+            try:
+                fn("kill", cid)
+            except Exception:
+                logger.warning("docker kill 容器 %s 失败", cid,
+                               exc_info=True)
+
+
+def _docker_kill_compose_files(host, files, seen=None):
+    """compose 文件只执行固定参数 `docker compose -f <path> ps -q` 查容器 ID 再 kill。"""
+    if not files:
+        return
+    fn = getattr(host, "docker", None)
+    if not callable(fn):
+        logger.warning("host 未提供 docker 调用接口，跳过 compose 文件容器处理: %s",
+                       files)
+        return
+    if seen is None:
+        seen = set()
+    for raw_path in files:
+        path = _compose_file_safe(raw_path)
+        if path is None:
+            logger.warning("跳过非法 compose 文件路径: %r", raw_path)
+            continue
+        try:
+            res = fn("compose", "-f", path, "ps", "-q")
+        except Exception:
+            logger.warning("docker compose -f %s ps -q 失败", path,
+                           exc_info=True)
+            continue
+        rc, out = _rc_out(res)
+        if rc != 0:
+            logger.warning("docker compose -f %s ps -q 返回 %s", path, rc)
+            continue
+        for cid in out.split():
+            cid = cid.strip()
+            if not _CONTAINER_ID_RE.match(cid):
+                logger.warning("跳过非容器 ID 的 compose ps 输出: %r", cid)
+                continue
+            if cid in seen:
+                continue
+            seen.add(cid)
             try:
                 fn("kill", cid)
             except Exception:
@@ -834,13 +1034,20 @@ def _docker_stop_unit_containers(host, spec):
         return
     containers = [str(c) for c in (spec.get("containers") or []) if c]
     projects = [str(p) for p in (spec.get("compose_projects") or []) if p]
+    files = [str(p) for p in (spec.get("compose_files") or []) if p]
     _docker_kill_containers(host, containers)
-    _docker_kill_compose_projects(host, projects)
+    seen = set()
+    _docker_kill_compose_projects(host, projects, seen=seen)
+    _docker_kill_compose_files(host, files, seen=seen)
 
 
 def stop_and_confirm(host, unit, timeout_s):
-    """停 unit 并确认：先 systemctl stop；超时后才 systemctl kill；docker 型再处理容器。"""
+    """停 unit 并确认：先 systemctl stop；超时后才 systemctl kill；docker 型再处理容器。
+
+    总预算 timeout_s 覆盖 stop 等待、kill 与再等待，避免最坏翻倍。
+    """
     timeout = _normalize_timeout(timeout_s)
+    deadline = time.monotonic() + timeout
     stop_issued = False
     try:
         host.systemctl("stop", unit, timeout=max(1.0, timeout))
@@ -848,21 +1055,22 @@ def stop_and_confirm(host, unit, timeout_s):
     except Exception:
         logger.warning("systemctl stop %s 调用失败", unit, exc_info=True)
     container_spec = unit_containers(host, unit)
-    if _wait_inactive(host, unit, timeout):
+    if _wait_inactive_until(host, unit, deadline):
         # systemctl stop 可能只杀掉 docker 客户端，容器仍需单独处理
         _docker_stop_unit_containers(host, container_spec)
         return True
     if not stop_issued:
         # stop 没有发出去：不允许 kill（避免带 Restart= 的 unit 被 systemd 拉起）
         return unit_state(host, unit) == "inactive"
+    remaining = deadline - time.monotonic()
     try:
         host.systemctl(
             "kill", "--kill-who=all", "--signal=SIGKILL", unit,
-            timeout=max(1.0, min(30.0, timeout or 10.0)))
+            timeout=max(1.0, min(30.0, remaining if remaining > 0 else 0.0)))
     except Exception:
         logger.warning("systemctl kill %s 调用失败", unit, exc_info=True)
     _docker_stop_unit_containers(host, container_spec)
-    if _wait_inactive(host, unit, timeout):
+    if _wait_inactive_until(host, unit, deadline):
         return True
     return False
 

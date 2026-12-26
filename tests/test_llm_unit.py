@@ -357,6 +357,26 @@ def test_start_without_port_waits_active():
     assert not any(c[0] == "http_status" for c in host.calls)
 
 
+def test_start_timeout_budget_includes_systemctl_start(monkeypatch):
+    clock = {"t": 200.0}
+    monkeypatch.setattr(llm_unit.time, "monotonic", lambda: clock["t"])
+    monkeypatch.setattr(llm_unit.time, "sleep",
+                        lambda s: clock.__setitem__(
+                            "t", clock["t"] + float(s)))
+
+    def sys(*args, **kwargs):
+        if args and args[0] == "start":
+            clock["t"] += 1.0
+            return (0, "", "")
+        return (0, "", "")
+
+    host = FakeHost(systemctl_handler=sys,
+                    http_status=lambda url, timeout=None: 503)
+    assert llm_unit.start(host, "a.service", 1.0, port=8001,
+                          health_path="/health") is False
+    assert clock["t"] - 200.0 <= 1.05
+
+
 def test_start_command_failure():
     host = FakeHost(systemctl_handler=lambda *a, **k: (1, "", "失败"))
     assert llm_unit.start(host, "a.service", 0.2, port=8001,
@@ -409,6 +429,26 @@ def test_stop_and_confirm_kill_only_after_stop_timeout():
     assert kill_idx > stop_idx
     assert kill_args == ("kill", "--kill-who=all", "--signal=SIGKILL",
                          "a.service")
+
+
+def test_stop_and_confirm_timeout_budget_not_doubled(monkeypatch):
+    clock = {"t": 100.0}
+    monkeypatch.setattr(llm_unit.time, "monotonic", lambda: clock["t"])
+    monkeypatch.setattr(llm_unit.time, "sleep",
+                        lambda s: clock.__setitem__(
+                            "t", clock["t"] + float(s)))
+
+    def sys(*args, **kwargs):
+        cmd = args[0] if args else ""
+        if cmd == "is-active":
+            return (0, "active\n", "")
+        if cmd == "show":
+            return (0, "", "")
+        return (0, "", "")
+
+    host = FakeHost(systemctl_handler=sys)
+    assert llm_unit.stop_and_confirm(host, "a.service", 1.0) is False
+    assert clock["t"] - 100.0 <= 1.05
 
 
 def test_stop_and_confirm_still_active_after_kill_returns_false():
@@ -491,6 +531,52 @@ def test_stop_and_confirm_timely_inactive_still_docker_kills():
     kill_calls = [c[1] for c in host.calls
                   if c[0] == "docker" and c[1][:1] == ("kill",)]
     assert ("kill", "c1") in kill_calls
+
+
+def test_stop_and_confirm_compose_file_without_project_kills_containers():
+    state = {"killed": False}
+    exec_cmd = (
+        '{ path=/usr/bin/docker ; argv[]=docker compose -f '
+        '/opt/qwen3.8-flash-next-2x/docker-compose.yml up -d '
+        '; ignore_errors=no }')
+
+    def sys(*args, **kwargs):
+        cmd = args[0] if args else ""
+        if cmd == "show":
+            if "--property=ExecStart" in args:
+                return (0, exec_cmd, "")
+            if "--property=ExecStop" in args:
+                return (0, exec_cmd.replace("up -d", "down"), "")
+            return (0, "", "")
+        if cmd == "is-active":
+            return (0, "inactive\n" if state["killed"] else "active\n", "")
+        if cmd == "kill":
+            state["killed"] = True
+            return (0, "", "")
+        return (0, "", "")
+
+    def docker_fn(*args, **kwargs):
+        if args and args[:1] == ("compose",):
+            assert args == ("compose", "-f",
+                            "/opt/qwen3.8-flash-next-2x/docker-compose.yml",
+                            "ps", "-q")
+            return (0, "aaaaaaaaaaaa1111\nbbbbbbbbbbbb2222\n", "")
+        if args and args[0] == "kill":
+            return (0, "", "")
+        return (1, "", "unexpected")
+
+    host = FakeHost(systemctl_handler=sys, docker=docker_fn)
+    assert llm_unit.stop_and_confirm(host, "compose.service", 0.05) is True
+    docker_calls = [c[1] for c in host.calls if c[0] == "docker"]
+    assert ("compose", "-f",
+            "/opt/qwen3.8-flash-next-2x/docker-compose.yml",
+            "ps", "-q") in docker_calls
+    kill_calls = [c for c in docker_calls if c[:1] == ("kill",)]
+    assert kill_calls == [("kill", "aaaaaaaaaaaa1111"),
+                          ("kill", "bbbbbbbbbbbb2222")]
+    # compose 文件路径绝不能作为 docker kill 的参数
+    assert ("kill", "/opt/qwen3.8-flash-next-2x/docker-compose.yml") not in \
+        docker_calls
 
 
 def test_stop_and_confirm_compose_project_uses_label_filter():
@@ -613,6 +699,60 @@ def test_release_verified_unit_state_unknown():
     assert detail
 
 
+def test_release_verified_compose_file_container_counts_as_unit():
+    exec_start = (
+        '{ path=/usr/bin/docker ; argv[]=docker compose -f '
+        '/opt/qwen3.8-flash-next-2x/docker-compose.yml up -d '
+        '; ignore_errors=no }')
+
+    def sys(*args, **kwargs):
+        if args and args[0] == "is-active":
+            return (0, "inactive\n", "")
+        if args and args[0] == "show" and "--property=ExecStart" in args:
+            return (0, exec_start, "")
+        return (0, "", "")
+
+    host = FakeHost(
+        systemctl_handler=sys,
+        gpu_apps=lambda: [(21, 0, 100)],
+        proc_unit=lambda pid: "",
+        proc_container=lambda pid: "abcdef123456" if pid == 21 else "",
+        docker_gpus=lambda c: None,
+    )
+    host.docker_container_config_files = lambda cid: (
+        ["/opt/qwen3.8-flash-next-2x/docker-compose.yml"]
+        if cid == "abcdef123456" else [])
+    ok, detail = llm_unit.release_verified(
+        host, "compose.service", [0], 4096)
+    assert ok is False
+    assert detail
+
+
+def test_unit_actual_gpus_compose_file_container():
+    exec_start = (
+        '{ path=/usr/bin/docker ; argv[]=docker compose -f '
+        '/opt/qwen3.8-flash-next-2x/docker-compose.yml up -d '
+        '; ignore_errors=no }')
+
+    def sys(*args, **kwargs):
+        if args and args[0] == "show" and "--property=ExecStart" in args:
+            return (0, exec_start, "")
+        return (0, "", "")
+
+    host = FakeHost(
+        systemctl_handler=sys,
+        gpu_apps=lambda: [(41, 2, 1000)],
+        proc_unit=lambda pid: "",
+        proc_container=lambda pid: "abcdef123456" if pid == 41 else "",
+        docker_gpus=lambda c: None,
+    )
+    host.docker_container_config_files = lambda cid: (
+        ["/opt/qwen3.8-flash-next-2x/docker-compose.yml"]
+        if cid == "abcdef123456" else [])
+    assert llm_unit.unit_actual_gpus(host, "compose.service") == \
+        frozenset({2})
+
+
 def test_release_verified_container_process_counts_as_unit():
     exec_start = (
         '{ path=/usr/bin/docker ; argv[]=docker run --gpus "device=2,3" '
@@ -694,7 +834,9 @@ def test_unit_containers_compose_path_not_used_as_project_name():
             '; ignore_errors=no }')
     host = FakeHost(systemctl_handler=_prop_handler({
         "ExecStart": start, "ExecStop": stop}))
-    assert llm_unit.unit_containers(host, "a.service") == _EMPTY_CONTAINERS
+    assert llm_unit.unit_containers(host, "a.service") == {
+        "containers": [], "compose_projects": [],
+        "compose_files": ["/opt/qwen3.8-flash-next-2x/docker-compose.yml"]}
 
 
 def test_unit_containers_compose_explicit_project_name():
@@ -734,6 +876,8 @@ def test_unit_containers_compose_rejects_shell_meta(project_arg):
     '"/opt/`id`/compose.yml"',
     '"/opt/a|b/compose.yml"',
     '"/opt/unterminated',
+    'relative/compose.yml',
+    '/opt/../etc/passwd',
 ])
 def test_unit_containers_compose_rejects_unsafe_file_value(file_arg):
     start = ('{ path=/usr/bin/docker ; argv[]=docker compose -f '
@@ -826,6 +970,7 @@ def _install_nvidia_smi(monkeypatch, gpu_out, app_out):
 
 
 @pytest.mark.parametrize("gpu_out,app_out", [
+    ("", ""),
     ("0, GPU-a\n", "123, GPU-a, [N/A]\n"),
     ("0, GPU-a\n", "123, GPU-a\n"),
     ("0, GPU-a\n", "123, GPU-unknown, 100\n"),
