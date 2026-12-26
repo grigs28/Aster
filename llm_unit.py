@@ -61,6 +61,47 @@ def _read_cgroup(pid):
         return ""
 
 
+def _parse_gpu_index_map(stdout):
+    """解析 nvidia-smi --query-gpu=index,uuid 输出；任一非空行非法返回 None。"""
+    mapping = {}
+    for raw in str(stdout or "").splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) != 2 or not parts[0].isdigit() or not parts[1]:
+            return None
+        idx = int(parts[0])
+        if parts[1] in mapping and mapping[parts[1]] != idx:
+            return None
+        mapping[parts[1]] = idx
+    return mapping
+
+
+def _parse_gpu_apps_output(stdout, uuid_to_idx):
+    """解析 nvidia-smi --query-compute-apps 输出；任一非空行非法返回 None。"""
+    out = []
+    for raw in str(stdout or "").splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) != 3:
+            return None
+        try:
+            pid = int(parts[0])
+            mem_mb = int(float(parts[2]))
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if pid <= 0 or mem_mb < 0:
+            return None
+        gpu_idx = (uuid_to_idx or {}).get(parts[1])
+        if gpu_idx is None:
+            return None
+        out.append((pid, gpu_idx, mem_mb))
+    return out
+
+
 def _gpu_uuid_index_map():
     """nvidia-smi UUID → GPU 索引；不可用返回 None。"""
     try:
@@ -70,12 +111,8 @@ def _gpu_uuid_index_map():
             capture_output=True, text=True, timeout=5)
         if rr.returncode != 0:
             return None
-        out = {}
-        for line in (rr.stdout or "").splitlines():
-            parts = [p.strip() for p in line.split(",")]
-            if len(parts) >= 2 and parts[0].isdigit() and parts[1]:
-                out[parts[1]] = int(parts[0])
-        return out or None
+        mapping = _parse_gpu_index_map(rr.stdout)
+        return mapping or None
     except Exception:
         return None
 
@@ -132,7 +169,7 @@ class UnitHost:
             return None
 
     def gpu_apps(self):
-        """[(pid, gpu_idx, used_mb)]；nvidia-smi 不可用/输出非法返回 None。"""
+        """[(pid, gpu_idx, used_mb)]；nvidia-smi 不可用/任一输出行非法返回 None。"""
         try:
             gpu_out = subprocess.run(
                 ["nvidia-smi", "--query-gpu=index,uuid",
@@ -140,11 +177,9 @@ class UnitHost:
                 capture_output=True, text=True, timeout=5)
             if gpu_out.returncode != 0:
                 return None
-            uuid_to_idx = {}
-            for line in (gpu_out.stdout or "").splitlines():
-                parts = [p.strip() for p in line.split(",")]
-                if len(parts) >= 2 and parts[0].isdigit():
-                    uuid_to_idx[parts[1]] = int(parts[0])
+            uuid_to_idx = _parse_gpu_index_map(gpu_out.stdout)
+            if uuid_to_idx is None:
+                return None
             app_out = subprocess.run(
                 ["nvidia-smi",
                  "--query-compute-apps=pid,gpu_uuid,used_memory",
@@ -152,21 +187,7 @@ class UnitHost:
                 capture_output=True, text=True, timeout=5)
             if app_out.returncode != 0:
                 return None
-            out = []
-            for line in (app_out.stdout or "").splitlines():
-                parts = [p.strip() for p in line.split(",")]
-                if len(parts) < 3:
-                    continue
-                try:
-                    pid = int(parts[0])
-                    mem_mb = int(float(parts[2]))
-                except (TypeError, ValueError):
-                    continue
-                idx = uuid_to_idx.get(parts[1])
-                if idx is None:
-                    continue
-                out.append((pid, idx, mem_mb))
-            return out
+            return _parse_gpu_apps_output(app_out.stdout, uuid_to_idx)
         except Exception:
             return None
 
@@ -391,9 +412,14 @@ def unit_declared_gpus(host, unit):
 
 
 _NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*$")
+_PROJECT_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+_CONTAINER_ID_RE = re.compile(r"^[0-9a-f]{12,64}$")
+# shell 元字符 / 变量引用：出现在参数值里一律失败关闭
+_SHELL_META_RE = re.compile(r"[$`()|;&<>\n\r]")
 _DOCKER_RUN_RE = re.compile(r"\bdocker\s+run\b([^;\n|&]*)")
 _DOCKER_STOP_RE = re.compile(r"\bdocker\s+stop\b([^;\n|&]*)")
-_DOCKER_COMPOSE_RE = re.compile(r"\bdocker[\s-]+compose\b([^;\n|&]*)")
+# compose 要一直看到参数值完整（含 ; | & 等），不能在这些字符处截断后误当静态值
+_DOCKER_COMPOSE_RE = re.compile(r"\bdocker[\s-]+compose\b([^\n}]*)")
 
 
 def _strip_quotes(text):
@@ -403,12 +429,33 @@ def _strip_quotes(text):
     return text
 
 
-def _compose_normalize(name):
-    """docker compose 默认项目名规则：小写、仅保留 [a-z0-9_-]、去前导非字母数字。"""
-    text = str(name or "").strip().lower()
-    text = re.sub(r"[^a-z0-9_-]", "", text)
-    text = re.sub(r"^[^a-z0-9]+", "", text)
-    return text
+def _quotes_balanced(text):
+    """检查单/双引号是否配对；反斜杠转义按 shell 习惯跳过。"""
+    quote = None
+    escaped = False
+    for ch in str(text or ""):
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and quote != "'":
+            escaped = True
+            continue
+        if quote is None:
+            if ch in "\"'":
+                quote = ch
+        elif ch == quote:
+            quote = None
+    return quote is None
+
+
+def _value_is_safe(value):
+    """参数值静态安全校验：拒绝 shell 元字符、变量引用与不配对引号。"""
+    text = str(value or "")
+    if not text:
+        return False
+    if _SHELL_META_RE.search(text):
+        return False
+    return _quotes_balanced(text)
 
 
 def _extract_docker_run_names(text):
@@ -430,13 +477,13 @@ def _extract_docker_stop_names(text):
     names = []
     for m in _DOCKER_STOP_RE.finditer(text):
         body = m.group(1)
-        if "$(" in body or "`" in body:
-            # 动态容器名无法静态确定，不猜
+        if _SHELL_META_RE.search(body) or not _quotes_balanced(body):
+            # 动态容器名/变量引用/引号不配对：不猜
             continue
         tokens = body.split()
         i = 0
         while i < len(tokens):
-            tok = tokens[i].strip("\"'")
+            tok = _strip_quotes(tokens[i])
             if tok.startswith("-"):
                 if tok in ("-t", "--time", "-s", "--signal") and \
                         i + 1 < len(tokens):
@@ -450,44 +497,53 @@ def _extract_docker_stop_names(text):
     return names
 
 
+def _option_values(body, flags):
+    values = []
+    for flag in flags:
+        pattern = re.compile(
+            r"(?:^|\s)" + re.escape(flag) + r"(?:=|\s+)"
+            r"(\"[^\"]*\"|'[^']*'|[^\s]+)")
+        for m in pattern.finditer(body):
+            values.append(m.group(1))
+    return values
+
+
 def _extract_compose_projects(text):
+    """只接受显式静态 -p/--project-name；不从 -f 路径或默认规则推测项目名。"""
     names = []
     for m in _DOCKER_COMPOSE_RE.finditer(text):
         body = m.group(1)
-        pm = re.search(
-            r"(?:^|\s)(?:-p|--project-name)(?:=|\s+)"
-            r"(\"[^\"]*\"|'[^']*'|[^\s]+)", body)
-        name = ""
-        if pm:
-            name = _strip_quotes(pm.group(1))
-        else:
-            fm = re.search(
-                r"(?:^|\s)(?:-f|--file)(?:=|\s+)"
-                r"(\"[^\"]*\"|'[^']*'|[^\s]+)", body)
-            if fm:
-                path = _strip_quotes(fm.group(1)).replace("\\x20", " ")
-                path = path.rstrip("/")
-                directory = os.path.dirname(path)
-                base = os.path.basename(directory) if directory else ""
-                name = base
-        name = _compose_normalize(name)
-        if name and _NAME_RE.match(name):
-            names.append(name)
+        file_values = _option_values(body, ("-f", "--file"))
+        proj_values = _option_values(body, ("-p", "--project-name"))
+        # -f 与 -p 的值都要静态安全；任一不安全则整条 compose 命令放弃
+        if any(not _value_is_safe(v) for v in file_values):
+            continue
+        if any(not _value_is_safe(v) for v in proj_values):
+            continue
+        for raw in proj_values:
+            name = _strip_quotes(raw)
+            if not name or not _value_is_safe(name):
+                continue
+            if _PROJECT_RE.match(name) and name not in names:
+                names.append(name)
     return names
 
 
 def unit_containers(host, unit):
-    """从 ExecStart/ExecStop 提取 unit 管理的 docker 容器名/项目名；取不到给空列表。"""
+    """从 ExecStart/ExecStop 提取 unit 管理的容器名与 compose 项目名（分开返回）。"""
     exec_start = _show_property(host, unit, "ExecStart")
     exec_stop = _show_property(host, unit, "ExecStop")
     text = f"{exec_start}\n{exec_stop}"
-    out = []
+    containers = []
     for name in (_extract_docker_run_names(text)
-                 + _extract_docker_stop_names(text)
-                 + _extract_compose_projects(text)):
-        if name and name not in out:
-            out.append(name)
-    return out
+                 + _extract_docker_stop_names(text)):
+        if name and name not in containers:
+            containers.append(name)
+    projects = []
+    for name in _extract_compose_projects(text):
+        if name and name not in projects:
+            projects.append(name)
+    return {"containers": containers, "compose_projects": projects}
 
 
 def _proc_unit_safe(host, pid):
@@ -525,24 +581,21 @@ def _container_project(host, cid):
         return ""
 
 
-def _container_matches_unit(host, cid, containers):
-    if not cid or not containers:
+def _container_matches_unit(host, cid, spec):
+    """容器进程归属：只做容器名精确匹配或 compose 项目标签精确匹配。"""
+    if not cid or not isinstance(spec, dict):
         return False
-    for name in containers:
-        if not name:
-            continue
-        if cid == name or cid.startswith(name) or name.startswith(cid):
-            return True
-    resolved = _container_name(host, cid)
-    if resolved:
-        for name in containers:
-            if not name:
-                continue
-            if resolved == name or resolved.startswith(name + "-"):
-                return True
-    project = _container_project(host, cid)
-    if project and project in containers:
+    names = spec.get("containers") or []
+    projects = spec.get("compose_projects") or []
+    if cid in names:
         return True
+    resolved = _container_name(host, cid)
+    if resolved and resolved in names:
+        return True
+    if projects:
+        project = _container_project(host, cid)
+        if project and project in projects:
+            return True
     return False
 
 
@@ -555,7 +608,7 @@ def unit_actual_gpus(host, unit):
     if apps is None:
         return None
     unit_norm = _norm_unit(unit)
-    containers = None
+    container_spec = None
     out = set()
     for app in apps or []:
         try:
@@ -569,9 +622,9 @@ def unit_actual_gpus(host, unit):
         cid = _proc_container_safe(host, pid)
         if not cid:
             continue
-        if containers is None:
-            containers = unit_containers(host, unit)
-        if not _container_matches_unit(host, cid, containers):
+        if container_spec is None:
+            container_spec = unit_containers(host, unit)
+        if not _container_matches_unit(host, cid, container_spec):
             continue
         out.add(gpu_i)
         try:
@@ -718,25 +771,46 @@ def _rc_out(result):
         return 0, ""
 
 
-def _docker_kill_compose_project(fn, project):
-    """compose 项目名展开为带项目标签的容器 id 再 kill。"""
-    try:
-        res = fn("ps", "--filter",
-                 f"label=com.docker.compose.project={project}", "-q")
-    except Exception:
+def _docker_kill_compose_projects(host, projects):
+    """compose 项目只通过项目标签查容器 ID，再按 ID docker kill；绝不对项目名 kill。"""
+    if not projects:
         return
-    rc, out = _rc_out(res)
-    if rc != 0:
+    fn = getattr(host, "docker", None)
+    if not callable(fn):
+        logger.warning("host 未提供 docker 调用接口，跳过 compose 容器处理: %s",
+                       projects)
         return
-    for cid in out.split():
+    for project in projects:
+        project = str(project or "")
+        if not _PROJECT_RE.match(project):
+            logger.warning("跳过非法 compose 项目名: %r", project)
+            continue
         try:
-            fn("kill", cid)
+            res = fn("ps", "--filter",
+                     f"label=com.docker.compose.project={project}", "-q")
         except Exception:
-            logger.warning("docker kill compose 容器 %s 失败", cid,
+            logger.warning("docker ps 查询 compose 项目 %s 失败", project,
                            exc_info=True)
+            continue
+        rc, out = _rc_out(res)
+        if rc != 0:
+            logger.warning("docker ps 查询 compose 项目 %s 返回 %s",
+                           project, rc)
+            continue
+        for cid in out.split():
+            cid = cid.strip()
+            if not _CONTAINER_ID_RE.match(cid):
+                logger.warning("跳过非容器 ID 的 docker ps 输出: %r", cid)
+                continue
+            try:
+                fn("kill", cid)
+            except Exception:
+                logger.warning("docker kill 容器 %s 失败", cid,
+                               exc_info=True)
 
 
 def _docker_kill_containers(host, containers):
+    """只对明确的容器名执行 docker kill。"""
     if not containers:
         return
     fn = getattr(host, "docker", None)
@@ -745,18 +819,27 @@ def _docker_kill_containers(host, containers):
                        containers)
         return
     for name in containers:
+        name = str(name or "")
+        if not _NAME_RE.match(name):
+            logger.warning("跳过非法容器名: %r", name)
+            continue
         try:
-            res = fn("kill", name)
+            fn("kill", name)
         except Exception:
             logger.warning("docker kill %s 调用失败", name, exc_info=True)
-            continue
-        rc, _out = _rc_out(res)
-        if rc != 0:
-            _docker_kill_compose_project(fn, name)
+
+
+def _docker_stop_unit_containers(host, spec):
+    if not isinstance(spec, dict):
+        return
+    containers = [str(c) for c in (spec.get("containers") or []) if c]
+    projects = [str(p) for p in (spec.get("compose_projects") or []) if p]
+    _docker_kill_containers(host, containers)
+    _docker_kill_compose_projects(host, projects)
 
 
 def stop_and_confirm(host, unit, timeout_s):
-    """停 unit 并确认：先 systemctl stop；超时后才 systemctl kill；docker 型再 docker kill。"""
+    """停 unit 并确认：先 systemctl stop；超时后才 systemctl kill；docker 型再处理容器。"""
     timeout = _normalize_timeout(timeout_s)
     stop_issued = False
     try:
@@ -764,9 +847,10 @@ def stop_and_confirm(host, unit, timeout_s):
         stop_issued = True
     except Exception:
         logger.warning("systemctl stop %s 调用失败", unit, exc_info=True)
-    containers = unit_containers(host, unit)
+    container_spec = unit_containers(host, unit)
     if _wait_inactive(host, unit, timeout):
-        _docker_kill_containers(host, containers)
+        # systemctl stop 可能只杀掉 docker 客户端，容器仍需单独处理
+        _docker_stop_unit_containers(host, container_spec)
         return True
     if not stop_issued:
         # stop 没有发出去：不允许 kill（避免带 Restart= 的 unit 被 systemd 拉起）
@@ -777,7 +861,7 @@ def stop_and_confirm(host, unit, timeout_s):
             timeout=max(1.0, min(30.0, timeout or 10.0)))
     except Exception:
         logger.warning("systemctl kill %s 调用失败", unit, exc_info=True)
-    _docker_kill_containers(host, containers)
+    _docker_stop_unit_containers(host, container_spec)
     if _wait_inactive(host, unit, timeout):
         return True
     return False
@@ -809,7 +893,7 @@ def release_verified(host, unit, gpus, vram_mb):
     if apps is None:
         return (False, "GPU 探针不可用")
     unit_norm = _norm_unit(unit)
-    containers = None
+    container_spec = None
     totals = {}
     for app in apps or []:
         try:
@@ -825,9 +909,9 @@ def release_verified(host, unit, gpus, vram_mb):
             return (False, f"目标卡 {gpu_i} 上仍有 {unit} 进程 pid={pid}")
         cid = _proc_container_safe(host, pid)
         if cid:
-            if containers is None:
-                containers = unit_containers(host, unit)
-            if _container_matches_unit(host, cid, containers):
+            if container_spec is None:
+                container_spec = unit_containers(host, unit)
+            if _container_matches_unit(host, cid, container_spec):
                 return (False, f"目标卡 {gpu_i} 上仍有 {unit} "
                                f"容器进程 pid={pid} ({cid})")
     for gpu_i in sorted(totals):

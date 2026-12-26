@@ -465,6 +465,74 @@ def test_stop_and_confirm_docker_kills_each_container():
     assert idx_stop < idx_kill < idx_docker
 
 
+def test_stop_and_confirm_timely_inactive_still_docker_kills():
+    state = {"active": True}
+    exec_start = (
+        '{ path=/usr/bin/docker ; argv[]=docker run --gpus "device=2,3" '
+        '--name c1 img ; ignore_errors=no }')
+
+    def sys(*args, **kwargs):
+        cmd = args[0] if args else ""
+        if cmd == "show":
+            if "--property=ExecStart" in args:
+                return (0, exec_start, "")
+            return (0, "", "")
+        if cmd == "stop":
+            state["active"] = False
+            return (0, "", "")
+        if cmd == "is-active":
+            return (0, "active\n" if state["active"] else "inactive\n", "")
+        return (0, "", "")
+
+    host = FakeHost(systemctl_handler=sys)
+    assert llm_unit.stop_and_confirm(host, "docker-x.service", 0.5) is True
+    assert not any(c[0] == "systemctl" and c[1] and c[1][0] == "kill"
+                   for c in host.calls)
+    kill_calls = [c[1] for c in host.calls
+                  if c[0] == "docker" and c[1][:1] == ("kill",)]
+    assert ("kill", "c1") in kill_calls
+
+
+def test_stop_and_confirm_compose_project_uses_label_filter():
+    state = {"killed": False}
+    exec_cmd = (
+        '{ path=/usr/bin/docker ; argv[]=docker compose -f '
+        '/opt/app/compose.yml -p myproj up -d ; ignore_errors=no }')
+
+    def sys(*args, **kwargs):
+        cmd = args[0] if args else ""
+        if cmd == "show":
+            if "--property=ExecStart" in args:
+                return (0, exec_cmd, "")
+            if "--property=ExecStop" in args:
+                return (0, exec_cmd.replace("up -d", "down"), "")
+            return (0, "", "")
+        if cmd == "is-active":
+            return (0, "inactive\n" if state["killed"] else "active\n", "")
+        if cmd == "kill":
+            state["killed"] = True
+            return (0, "", "")
+        return (0, "", "")
+
+    def docker_fn(*args, **kwargs):
+        if args and args[0] == "ps":
+            return (0, "aaaaaaaaaaaa1111\nbbbbbbbbbbbb2222\n", "")
+        if args and args[0] == "kill":
+            return (0, "", "")
+        return (1, "", "unexpected")
+
+    host = FakeHost(systemctl_handler=sys, docker=docker_fn)
+    assert llm_unit.stop_and_confirm(host, "compose.service", 0.05) is True
+    docker_calls = [c[1] for c in host.calls if c[0] == "docker"]
+    assert ("ps", "--filter",
+            "label=com.docker.compose.project=myproj", "-q") in docker_calls
+    kill_calls = [c for c in docker_calls if c[:1] == ("kill",)]
+    assert kill_calls == [("kill", "aaaaaaaaaaaa1111"),
+                          ("kill", "bbbbbbbbbbbb2222")]
+    # 项目名绝不能作为 docker kill 的参数
+    assert ("kill", "myproj") not in docker_calls
+
+
 # ------------------------------------------------------------ release_verified
 
 def _release_host(*, state="inactive", apps=(), proc_unit=None):
@@ -588,6 +656,9 @@ def test_unit_pid_zero_or_error_is_none():
 
 # ------------------------------------------------------------- unit_containers
 
+_EMPTY_CONTAINERS = {"containers": [], "compose_projects": []}
+
+
 def test_unit_containers_run_and_stop_dedupe():
     exec_start = (
         '{ path=/usr/bin/docker ; argv[]=docker run --gpus "device=2,3" '
@@ -597,7 +668,8 @@ def test_unit_containers_run_and_stop_dedupe():
         'qwen4-w4a16 ; ignore_errors=no }')
     host = FakeHost(systemctl_handler=_prop_handler({
         "ExecStart": exec_start, "ExecStop": exec_stop}))
-    assert llm_unit.unit_containers(host, "a.service") == ["qwen4-w4a16"]
+    assert llm_unit.unit_containers(host, "a.service") == {
+        "containers": ["qwen4-w4a16"], "compose_projects": []}
 
 
 def test_unit_containers_stop_multiple_names_and_equals_name():
@@ -609,10 +681,11 @@ def test_unit_containers_stop_multiple_names_and_equals_name():
         '; ignore_errors=no }')
     host = FakeHost(systemctl_handler=_prop_handler({
         "ExecStart": exec_start, "ExecStop": exec_stop}))
-    assert llm_unit.unit_containers(host, "a.service") == ["alpha", "beta"]
+    assert llm_unit.unit_containers(host, "a.service") == {
+        "containers": ["alpha", "beta"], "compose_projects": []}
 
 
-def test_unit_containers_compose_default_project_name():
+def test_unit_containers_compose_path_not_used_as_project_name():
     start = ('{ path=/usr/bin/docker ; argv[]=docker compose -f '
              '/opt/qwen3.8-flash-next-2x/docker-compose.yml up -d '
              '; ignore_errors=no }')
@@ -621,16 +694,53 @@ def test_unit_containers_compose_default_project_name():
             '; ignore_errors=no }')
     host = FakeHost(systemctl_handler=_prop_handler({
         "ExecStart": start, "ExecStop": stop}))
-    assert llm_unit.unit_containers(host, "a.service") == \
-        ["qwen38-flash-next-2x"]
+    assert llm_unit.unit_containers(host, "a.service") == _EMPTY_CONTAINERS
 
 
-def test_unit_containers_compose_project_override():
+def test_unit_containers_compose_explicit_project_name():
     start = ('{ path=/usr/bin/docker ; argv[]=docker compose -f '
              '/opt/app/compose.yml -p my-proj up -d ; ignore_errors=no }')
     host = FakeHost(systemctl_handler=_prop_handler({
         "ExecStart": start, "ExecStop": ""}))
-    assert llm_unit.unit_containers(host, "a.service") == ["my-proj"]
+    assert llm_unit.unit_containers(host, "a.service") == {
+        "containers": [], "compose_projects": ["my-proj"]}
+
+
+@pytest.mark.parametrize("project_arg", [
+    '"$PROJ"',
+    "${PROJ}",
+    "'$(echo x)'",
+    "`id`",
+    "'(proj)'",
+    "'good;bad'",
+    "'a|b'",
+    "'a&b'",
+    '"unterminated',
+    "good;bad",
+])
+def test_unit_containers_compose_rejects_shell_meta(project_arg):
+    start = (
+        '{ path=/usr/bin/docker ; argv[]=docker compose -f '
+        '/opt/app/compose.yml -p ' + project_arg + ' up -d '
+        '; ignore_errors=no }')
+    host = FakeHost(systemctl_handler=_prop_handler({
+        "ExecStart": start, "ExecStop": ""}))
+    assert llm_unit.unit_containers(host, "a.service") == _EMPTY_CONTAINERS
+
+
+@pytest.mark.parametrize("file_arg", [
+    '"/opt/$DIR/compose.yml"',
+    '/opt/a;b/compose.yml',
+    '"/opt/`id`/compose.yml"',
+    '"/opt/a|b/compose.yml"',
+    '"/opt/unterminated',
+])
+def test_unit_containers_compose_rejects_unsafe_file_value(file_arg):
+    start = ('{ path=/usr/bin/docker ; argv[]=docker compose -f '
+             + file_arg + ' -p my-proj up -d ; ignore_errors=no }')
+    host = FakeHost(systemctl_handler=_prop_handler({
+        "ExecStart": start, "ExecStop": ""}))
+    assert llm_unit.unit_containers(host, "a.service") == _EMPTY_CONTAINERS
 
 
 def test_unit_containers_ignores_dynamic_stop_args():
@@ -638,7 +748,7 @@ def test_unit_containers_ignores_dynamic_stop_args():
             '; ignore_errors=no }')
     host = FakeHost(systemctl_handler=_prop_handler({
         "ExecStart": "", "ExecStop": stop}))
-    assert llm_unit.unit_containers(host, "a.service") == []
+    assert llm_unit.unit_containers(host, "a.service") == _EMPTY_CONTAINERS
 
 
 def test_unit_containers_none_or_error():
@@ -647,12 +757,12 @@ def test_unit_containers_none_or_error():
                      "ignore_errors=no }",
         "ExecStop": "",
     }))
-    assert llm_unit.unit_containers(host, "a.service") == []
+    assert llm_unit.unit_containers(host, "a.service") == _EMPTY_CONTAINERS
 
     def boom(*a, **k):
         raise RuntimeError("失败")
     host = FakeHost(systemctl_handler=boom)
-    assert llm_unit.unit_containers(host, "a.service") == []
+    assert llm_unit.unit_containers(host, "a.service") == _EMPTY_CONTAINERS
 
 
 # ------------------------------------------------------------ list_unit_files
@@ -696,3 +806,52 @@ def test_unit_host_defaults():
     assert host.proc_start_epoch(999999999) is None
     started = host.proc_start_epoch(os.getpid())
     assert isinstance(started, float) and started > 0
+
+
+class _NvidiaSmiResult:
+    def __init__(self, stdout, returncode=0):
+        self.stdout = stdout
+        self.stderr = ""
+        self.returncode = returncode
+
+
+def _install_nvidia_smi(monkeypatch, gpu_out, app_out):
+    def fake_run(cmd, *args, **kwargs):
+        if "--query-gpu=index,uuid" in cmd:
+            return _NvidiaSmiResult(gpu_out)
+        if "--query-compute-apps=pid,gpu_uuid,used_memory" in cmd:
+            return _NvidiaSmiResult(app_out)
+        raise AssertionError(f"意外命令: {cmd}")
+    monkeypatch.setattr(llm_unit.subprocess, "run", fake_run)
+
+
+@pytest.mark.parametrize("gpu_out,app_out", [
+    ("0, GPU-a\n", "123, GPU-a, [N/A]\n"),
+    ("0, GPU-a\n", "123, GPU-a\n"),
+    ("0, GPU-a\n", "123, GPU-unknown, 100\n"),
+    ("0, \n", "123, GPU-a, 100\n"),
+    ("x, GPU-a\n", "123, GPU-a, 100\n"),
+])
+def test_unit_host_gpu_apps_strict_returns_none(monkeypatch, gpu_out, app_out):
+    _install_nvidia_smi(monkeypatch, gpu_out, app_out)
+    host = llm_unit.UnitHost()
+    assert host.gpu_apps() is None
+
+    def sys(*args, **kwargs):
+        if args and args[0] == "is-active":
+            return (0, "inactive\n", "")
+        return (0, "", "")
+
+    fake = FakeHost(systemctl_handler=sys, gpu_apps=host.gpu_apps)
+    ok, detail = llm_unit.release_verified(fake, "a.service", [0], 200)
+    assert ok is False
+    assert detail
+
+
+def test_unit_host_gpu_apps_parses_valid_output(monkeypatch):
+    _install_nvidia_smi(
+        monkeypatch,
+        "0, GPU-a\n1, GPU-b\n",
+        "11, GPU-b, 1000\n12, GPU-a, 0\n\n",
+    )
+    assert llm_unit.UnitHost().gpu_apps() == [(11, 1, 1000), (12, 0, 0)]
