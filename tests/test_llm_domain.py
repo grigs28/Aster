@@ -14,6 +14,7 @@
 import copy
 import os
 import tempfile
+import threading
 
 import pytest
 
@@ -86,6 +87,11 @@ class FakeUnits:
         self.start_ok = True
         self.stop_ok = True
         self.verify = (True, "")
+        self.start_started = threading.Event()
+        self.start_gate = None
+        self.stop_started = threading.Event()
+        self.stop_gate = None
+        self.stop_hook = None
 
     def _rec(self, name, *args):
         self.log.append((name,) + args)
@@ -108,10 +114,19 @@ class FakeUnits:
 
     def start(self, host, unit, timeout_s, port=None, health_path="/health"):
         self._rec("start", host, unit, timeout_s, port, health_path)
+        if self.start_gate is not None:
+            self.start_started.set()
+            self.start_gate.wait(5.0)
         return bool(self.start_ok)
 
     def stop_and_confirm(self, host, unit, timeout_s):
         self._rec("stop_and_confirm", host, unit, timeout_s)
+        if self.stop_gate is not None:
+            self.stop_started.set()
+            self.stop_gate.wait(5.0)
+        if self.stop_hook is not None:
+            if self.stop_hook(unit) is False:
+                return False
         return bool(self.stop_ok)
 
     def release_verified(self, host, unit, gpus, vram_mb):
@@ -133,6 +148,12 @@ class FakeUnits:
         return list(self.containers.get(unit, []))
 
 
+class _FakeHttpError(Exception):
+    def __init__(self, code, message=""):
+        super().__init__(message or ("HTTP %d" % code))
+        self.code = int(code)
+
+
 class FakeAdapter:
     """假 adapter：记录中心回调和租约回报。"""
 
@@ -146,7 +167,10 @@ class FakeAdapter:
         self.release_ok = True
         self.release_calls = []
         self.lease_post_calls = []
+        self.errors = {}
+        self.adopt_response_override = None
         self._adopt_seq = 0
+        self._group_leases = {}
         self.unit_host = None
 
     def settings(self):
@@ -158,20 +182,41 @@ class FakeAdapter:
     def release_lease(self, lease_id, epoch):
         self.release_calls.append((lease_id, epoch))
         self.log.append(("release_lease", lease_id, epoch))
-        return bool(self.release_ok)
+        if not self.release_ok:
+            return False
+        for gid, val in list(self._group_leases.items()):
+            if val == (lease_id, epoch):
+                self._group_leases.pop(gid, None)
+        return True
 
     def lease_post(self, path, body, timeout):
         self.lease_post_calls.append((path, copy.deepcopy(body), timeout))
         self.log.append(("lease_post", path))
+        if path in self.errors:
+            err = self.errors[path]
+            if isinstance(err, Exception):
+                raise err
+            if isinstance(err, tuple):
+                raise _FakeHttpError(err[0], err[1])
+            raise _FakeHttpError(int(err))
         if path == "/api/cluster/lease/adopt":
-            self._adopt_seq += 1
+            if self.adopt_response_override is not None:
+                return copy.deepcopy(self.adopt_response_override)
+            gid = body["group_id"]
+            if gid in self._group_leases:
+                lid, ep = self._group_leases[gid]
+            else:
+                self._adopt_seq += 1
+                lid = "L%d" % self._adopt_seq
+                ep = self._adopt_seq
+                self._group_leases[gid] = (lid, ep)
             return {
                 "ok": True,
-                "lease_id": "L%d" % self._adopt_seq,
-                "epoch": self._adopt_seq,
+                "lease_id": lid,
+                "epoch": ep,
                 "domain": "LLM",
                 "model": body["model"],
-                "group_id": body["group_id"],
+                "group_id": gid,
                 "gpus": list(body["gpus"]),
                 "workers": body["workers"],
                 "mem_budget_mb": body["mem_budget_mb"],
@@ -223,9 +268,10 @@ def env():
     llm_domain.use_units(units)
     e = Env(log, host, units, adapter)
     yield e
-    # 收尾：停掉可能启动的保活线程，避免影响后续用例
+    # 收尾：停掉可能启动的保活线程，并恢复默认原语模块哨兵（避免影响后续
+    # 同一 pytest 进程里的其它测试文件）
     llm_domain._stop_keepalive()
-    llm_domain.use_units(None)
+    llm_domain.use_units(llm_domain._UNITS_DEFAULT)
 
 
 def _unit_calls(log):
@@ -583,6 +629,7 @@ def test_evict_for_prepare_cross_domain(env):
 def test_evict_for_prepare_fail_closed(env):
     env.set_models({"m1": _row()})
     _warm_group(env)
+    before = copy.deepcopy(env.group(model="m1"))
 
     env.units.stop_ok = False
     ok, detail = llm_domain.evict_for_prepare([2, 3], "IMG")
@@ -590,6 +637,13 @@ def test_evict_for_prepare_fail_closed(env):
     assert detail and ("llm-a.service" in detail or "停止失败" in detail)
     assert "release_verified" not in [c[0] for c in env.log]
     assert llm_domain.warm_on_gpus([2, 3]) is True
+    g = env.group(model="m1")
+    assert g["evicting"] is False
+    for field in ("id", "epoch", "unit", "gpus", "users", "active",
+                  "accepting", "stopping", "releasing", "release_pending",
+                  "release_reason", "center_released", "warm",
+                  "warm_pending", "idle_since", "yielding"):
+        assert g[field] == before[field], field
 
     env.log.clear()
     env.units.stop_ok = True
@@ -599,6 +653,13 @@ def test_evict_for_prepare_fail_closed(env):
     assert detail
     assert "显存残留 300MB" in detail or "核验" in detail
     assert llm_domain.warm_on_gpus([2, 3]) is True
+    g = env.group(model="m1")
+    assert g["evicting"] is False
+    for field in ("id", "epoch", "unit", "gpus", "users", "active",
+                  "accepting", "stopping", "releasing", "release_pending",
+                  "release_reason", "center_released", "warm",
+                  "warm_pending", "idle_since", "yielding"):
+        assert g[field] == before[field], field
 
 
 def test_evict_for_prepare_same_domain_keeps_request_model(env):
@@ -755,3 +816,386 @@ def test_keepalive_renews_active_lease(env):
     assert body["lease_id"] == info["lease_id"]
     assert body["epoch"] == info["epoch"]
     assert body["domain"] == "LLM"
+
+
+def test_concurrent_adopt_during_start_rejected(env):
+    """S1：并发 adopt 遇到正在启动的条目不会在 unit 就绪前返回成功。"""
+    env.set_models({"m1": _row()})
+    gate = threading.Event()
+    env.units.start_gate = gate
+    env.units.start_started.clear()
+    result = {}
+
+    def run_first():
+        try:
+            result["info"] = llm_domain.adopt_placement(
+                "m1", "plc_1", "req-1", "att-1")
+        except Exception as exc:  # pragma: no cover - 断言失败时输出
+            result["err"] = exc
+
+    t = threading.Thread(target=run_first, daemon=True)
+    t.start()
+    try:
+        assert env.units.start_started.wait(3.0)
+        g = env.group(model="m1")
+        assert g["starting"] is True
+        with pytest.raises(llm_domain.LlmDomainError) as ei:
+            llm_domain.adopt_placement("m1", "plc_2", "req-2", "att-2")
+        assert ei.value.status_code == 503
+        assert "启动" in ei.value.detail
+        assert env.adapter._adopt_seq == 1  # 并发 adopt 未向中心发起
+        assert "info" not in result
+    finally:
+        gate.set()
+        t.join(3.0)
+    assert not t.is_alive()
+    assert result.get("info", {}).get("lease_id") == "L1"
+    g = env.group(model="m1")
+    assert g["starting"] is False
+    assert g["accepting"] is True
+
+
+def test_start_failure_with_inflight_users_does_not_release(env):
+    """S1：启动失败且 users>0 不调用 release_lease；归零后才释放。"""
+    env.set_models({"m1": _row()})
+    info = _adopt(env)
+    lid, ep = info["lease_id"], info["epoch"]
+    assert env.group(model="m1")["users"] == 1
+
+    env.units.states["llm-a.service"] = "inactive"
+    env.units.start_ok = False
+    env.log.clear()
+    env.adapter.release_calls.clear()
+    with pytest.raises(llm_domain.LlmDomainError) as ei:
+        llm_domain.adopt_placement("m1", "plc_2", "req-2", "att-2")
+    assert ei.value.status_code == 503
+    assert env.adapter.release_calls == []  # 仍有在途请求，不释放租约
+    g = env.group(model="m1")
+    assert g["users"] == 1 and g["active"] == 1
+    assert g["accepting"] is False
+    assert g["release_reason"] == "start_failed"
+    assert g["center_released"] is False
+    assert g["starting"] is False
+
+    llm_domain.end_request(lid, ep)
+    assert env.group(model="m1")["users"] == 0
+    env.log.clear()
+    env.adapter.release_calls.clear()
+    llm_domain.idle_release_sweep(now=env.adapter.now_value + 1.0)
+    assert env.adapter.release_calls == [(lid, ep)]
+    g = env.group(model="m1")
+    assert g["releasing"] is False
+    assert g["center_released"] is True
+
+
+def test_start_failure_with_zero_users_releases_lease(env):
+    """S1：users==0 时启动失败才会释放中心租约。"""
+    env.set_models({"m1": _row()})
+    env.units.start_ok = False
+    env.log.clear()
+    with pytest.raises(llm_domain.LlmDomainError) as ei:
+        llm_domain.adopt_placement("m1", "plc_1", "req-1", "att-1")
+    assert ei.value.status_code == 503
+    assert env.adapter.release_calls == [("L1", 1)]
+    g = env.group(model="m1")
+    assert g["users"] == 0 and g["active"] == 0
+    assert g["center_released"] is True
+    assert g["releasing"] is False
+
+
+def test_adopt_shape_failure_after_grant_releases_lease(env):
+    """I5：lease_post 成功后校验失败必须记录并释放租约。"""
+    env.set_models({"m1": _row()})
+    env.adapter.adopt_response_override = {
+        "ok": True, "lease_id": "L9", "epoch": 5, "domain": "LLM",
+        "model": "m1", "group_id": "bad-group", "gpus": [2, 3],
+        "workers": 4, "mem_budget_mb": 0,
+    }
+    with pytest.raises(llm_domain.LlmDomainError) as ei:
+        llm_domain.adopt_placement("m1", "plc_1", "req-1", "att-1")
+    assert ei.value.status_code == 502
+    assert env.adapter.release_calls == [("L9", 5)]
+    assert env.group(model="m1") is None
+    assert llm_domain.status()["pending_releases"] == []
+
+    # 释放失败时保留待释放条目，由保活节拍重试
+    env.adapter.release_calls.clear()
+    env.adapter.release_ok = False
+    env.adapter.adopt_response_override = {
+        "ok": True, "lease_id": "L10", "epoch": 6, "domain": "LLM",
+        "model": "m1", "group_id": "bad-group", "gpus": [2, 3],
+        "workers": 4, "mem_budget_mb": 0,
+    }
+    with pytest.raises(llm_domain.LlmDomainError) as ei:
+        llm_domain.adopt_placement("m1", "plc_2", "req-2", "att-2")
+    assert ei.value.status_code == 502
+    assert env.adapter.release_calls == [("L10", 6)]
+    assert len(llm_domain.status()["pending_releases"]) == 1
+    env.adapter.release_ok = True
+    env.adapter.release_calls.clear()
+    llm_domain._keepalive_once()
+    assert env.adapter.release_calls == [("L10", 6)]
+    assert llm_domain.status()["pending_releases"] == []
+
+
+def test_adopt_maps_center_status_codes(env):
+    """I5：404/409/410 视为未接单（400），其它映射为可重试 503。"""
+    env.set_models({"m1": _row()})
+    env.adapter.errors["/api/cluster/lease/adopt"] = (410, "placement gone")
+    with pytest.raises(llm_domain.LlmDomainError) as ei:
+        llm_domain.adopt_placement("m1", "plc_1", "req-1", "att-1")
+    assert ei.value.status_code == 400
+    assert "未接单" in ei.value.detail
+    env.adapter.errors["/api/cluster/lease/adopt"] = (503, "center down")
+    with pytest.raises(llm_domain.LlmDomainError) as ei:
+        llm_domain.adopt_placement("m1", "plc_1", "req-1", "att-1")
+    assert ei.value.status_code == 503
+    assert env.group(model="m1") is None
+
+
+def test_adopt_rejected_when_config_pending_release(env):
+    """I6：accepting=False 的配置待释放条目拒绝新 adopt（可重试 503）。"""
+    env.set_models({"m1": _row(unit="llm-a.service")})
+    _adopt(env)  # users=1 在途
+    env.set_models({"m1": _row(unit="llm-b.service")})
+    env.units.states["llm-a.service"] = "active"
+    env.units.states["llm-b.service"] = "active"
+    llm_domain.config_changed()
+    g = env.group(model="m1")
+    assert g["accepting"] is False
+    assert g["release_reason"] == "config"
+    assert g["unit"] == "llm-a.service"  # I2：不被接管覆盖
+
+    env.adapter.lease_post_calls.clear()
+    seq = env.adapter._adopt_seq
+    with pytest.raises(llm_domain.LlmDomainError) as ei:
+        llm_domain.adopt_placement("m1", "plc_2", "req-2", "att-2")
+    assert ei.value.status_code == 503
+    assert env.adapter.lease_post_calls == []
+    assert env.adapter._adopt_seq == seq
+
+
+def test_adopt_rejected_when_yielding(env):
+    """I6：正在让路的条目拒绝新 adopt（可重试 503）。"""
+    env.set_models({"m1": _row()})
+    info = _adopt(env)
+    llm_domain.apply_yield_leases([{
+        "domain": "LLM", "lease_id": info["lease_id"],
+        "epoch": info["epoch"], "yield_to": "OCR/mineru"}])
+    g = env.group(model="m1")
+    assert g["yielding"] is True and g["accepting"] is False
+
+    env.adapter.lease_post_calls.clear()
+    seq = env.adapter._adopt_seq
+    with pytest.raises(llm_domain.LlmDomainError) as ei:
+        llm_domain.adopt_placement("m1", "plc_2", "req-2", "att-2")
+    assert ei.value.status_code == 503
+    assert "让路" in ei.value.detail
+    assert env.adapter.lease_post_calls == []
+    assert env.adapter._adopt_seq == seq
+
+
+def test_evict_marks_evicting_and_rejects_adopt_during_stop(env):
+    """I1：驱逐先标驱逐中；期间 adopt 被拒（fail-closed），完成后收敛。"""
+    env.set_models({"m1": _row()})
+    _warm_group(env)
+    gate = threading.Event()
+    env.units.stop_gate = gate
+    env.units.stop_started.clear()
+    result = {}
+
+    def run_evict():
+        result["res"] = llm_domain.evict_for_prepare([2, 3], "IMG")
+
+    t = threading.Thread(target=run_evict, daemon=True)
+    t.start()
+    try:
+        assert env.units.stop_started.wait(3.0)
+        g = env.group(model="m1")
+        assert g["evicting"] is True
+        assert g["accepting"] is False
+        env.adapter.lease_post_calls.clear()
+        with pytest.raises(llm_domain.LlmDomainError) as ei:
+            llm_domain.adopt_placement("m1", "plc_x", "req-x", "att-x")
+        assert ei.value.status_code == 503
+        assert "驱逐" in ei.value.detail
+        assert env.adapter.lease_post_calls == []
+    finally:
+        gate.set()
+        t.join(3.0)
+    assert not t.is_alive()
+    assert result["res"] == (True, "")
+    g = env.group(model="m1")
+    assert g["evicting"] is False
+    assert g["warm"] is False
+    assert g["center_released"] is True
+
+
+def test_evict_fails_closed_if_entry_becomes_active_mid_evict(env):
+    """I1：回锁发现条目变为活跃时失败关闭，不抹掉未退租约记录。"""
+    env.set_models({"m1": _row()})
+    _warm_group(env)
+    env.log.clear()
+
+    def flip_active(unit):
+        with llm_domain._LOCK:
+            for entry in llm_domain._GROUPS.values():
+                if entry.get("unit") == unit:
+                    entry["accepting"] = True
+                    entry["center_released"] = False
+                    entry["warm"] = False
+                    entry["id"] = "L9"
+                    entry["epoch"] = 9
+                    entry["users"] = 1
+                    entry["active"] = 1
+        return True
+
+    env.units.stop_hook = flip_active
+    ok, detail = llm_domain.evict_for_prepare([2, 3], "IMG")
+    assert ok is False
+    assert "活跃" in detail
+    g = env.group(model="m1")
+    assert g["accepting"] is True
+    assert g["center_released"] is False
+    assert g["warm"] is False
+    assert g["id"] == "L9" and g["epoch"] == 9
+    assert g["users"] == 1 and g["active"] == 1
+    assert g["evicting"] is False
+
+
+def test_evict_same_domain_without_model_fails_closed(env):
+    """I4：dom == LLM 且缺失 model 时 fail-closed，不反推请求模型。"""
+    env.set_models({"m1": _row(gpus=[2, 3])})
+    env.units.states["llm-a.service"] = "active"
+    env.log.clear()
+    ok, detail = llm_domain.evict_for_prepare([2, 3], "LLM")
+    assert ok is False
+    assert "需要请求模型" in detail
+    assert _unit_calls(env.log) == []
+
+
+def test_adopt_running_units_does_not_overwrite_releasing(env):
+    """I2：同键旧条目正在释放时，startup/config 接管不得覆盖。"""
+    env.set_models({"m1": _row(unit="llm-a.service")})
+    info = _adopt(env)
+    llm_domain.end_request(info["lease_id"], info["epoch"])
+    env.set_models({"m1": _row(unit="llm-b.service")})
+    env.units.states["llm-a.service"] = "active"
+    env.units.states["llm-b.service"] = "active"
+    env.log.clear()
+    llm_domain.config_changed()
+    g = env.group(model="m1")
+    assert g["unit"] == "llm-a.service"
+    assert g["releasing"] is True
+    assert g["center_released"] is False
+    assert g["warm"] is False
+    assert g["id"] == info["lease_id"]
+
+
+def test_adopt_running_units_does_not_overwrite_inflight(env):
+    """I2：同键旧条目有在途请求/未退租约时，接管不得覆盖。"""
+    env.set_models({"m1": _row(unit="llm-a.service")})
+    info = _adopt(env)
+    assert env.group(model="m1")["users"] == 1
+    env.set_models({"m1": _row(unit="llm-b.service")})
+    env.units.states["llm-a.service"] = "active"
+    env.units.states["llm-b.service"] = "active"
+    llm_domain.config_changed()
+    g = env.group(model="m1")
+    assert g["unit"] == "llm-a.service"
+    assert g["warm"] is False
+    assert g["center_released"] is False
+    assert g["users"] == 1 and g["active"] == 1
+    assert g["accepting"] is False
+    assert g["release_reason"] == "config"
+    assert g["id"] == info["lease_id"]
+
+
+def test_startup_adopted_warm_group_cold_released_without_lease_id(env):
+    """I3：id="" 的已退租暖组在中心关闭 warm 后可本地冷退租。"""
+    env.set_models({"m1": _row(gpus=(2, 3))})
+    env.units.states["llm-a.service"] = "active"
+    llm_domain.startup(start_thread=False)
+    g = env.group(model="m1")
+    assert g["id"] == "" and g["warm"] is True
+    assert g["center_released"] is True
+    env.adapter.warm = False
+    env.log.clear()
+    env.adapter.release_calls.clear()
+
+    llm_domain.idle_release_sweep(now=env.adapter.now_value)
+    names = [c[0] for c in env.log]
+    assert "stop_and_confirm" in names
+    assert "release_verified" in names
+    assert env.adapter.release_calls == []  # 无租约 id，不调用中心释放
+    g = env.group(model="m1")
+    assert g["warm"] is False
+    assert g["releasing"] is False
+    assert g["center_released"] is True
+
+
+def test_startup_adopted_warm_group_config_and_keepalive_release(env):
+    """I3：config_changed 标出的释放与保活重试同样支持 id="" 暖组。"""
+    env.set_models({"m1": _row(gpus=(2, 3))})
+    env.units.states["llm-a.service"] = "active"
+    llm_domain.startup(start_thread=False)
+    assert env.group(model="m1")["id"] == ""
+    env.set_models({})
+    llm_domain.config_changed()
+    g = env.group(model="m1")
+    assert g["releasing"] is True
+    assert g["warm"] is False
+
+    env.units.verify = (False, "显存残留")
+    env.log.clear()
+    env.adapter.release_calls.clear()
+    llm_domain.idle_release_sweep(now=env.adapter.now_value)
+    assert "stop_and_confirm" in [c[0] for c in env.log]
+    assert env.adapter.release_calls == []
+    g = env.group(model="m1")
+    assert g["releasing"] is True
+
+    env.units.verify = (True, "")
+    env.log.clear()
+    llm_domain._keepalive_once()
+    names = [c[0] for c in env.log]
+    assert "stop_and_confirm" in names
+    assert "release_verified" in names
+    assert env.adapter.release_calls == []
+    g = env.group(model="m1")
+    assert g["releasing"] is False
+    assert g["center_released"] is True
+
+
+def test_keepalive_renew_4xx_stops_accepting_and_cold_releases(env):
+    """I6：续租返回 4xx 停止接单并走冷退租（在途归零后释放）。"""
+    env.set_models({"m1": _row()})
+    info = _adopt(env)
+    lid, ep = info["lease_id"], info["epoch"]
+    env.adapter.errors["/api/cluster/lease/renew"] = (404, "lease revoked")
+    env.log.clear()
+    env.adapter.release_calls.clear()
+
+    llm_domain._keepalive_once()
+    g = env.group(model="m1")
+    assert g["accepting"] is False
+    assert g["releasing"] is True
+    assert g["release_reason"] == "revoked"
+
+    env.adapter.lease_post_calls.clear()
+    seq = env.adapter._adopt_seq
+    with pytest.raises(llm_domain.LlmDomainError) as ei:
+        llm_domain.adopt_placement("m1", "plc_2", "req-2", "att-2")
+    assert ei.value.status_code == 503
+    assert env.adapter.lease_post_calls == []
+    assert env.adapter._adopt_seq == seq
+
+    env.adapter.errors.pop("/api/cluster/lease/renew", None)
+    llm_domain.end_request(lid, ep)
+    env.log.clear()
+    env.adapter.release_calls.clear()
+    llm_domain.idle_release_sweep(now=env.adapter.now_value)
+    assert env.adapter.release_calls == [(lid, ep)]
+    g = env.group(model="m1")
+    assert g["center_released"] is True
+    assert g["releasing"] is False

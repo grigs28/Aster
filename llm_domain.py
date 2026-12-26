@@ -42,6 +42,8 @@ _UNITS_DEFAULT = object()
 _UNITS = _UNITS_DEFAULT
 # 组表键：(model, (gpus...))
 _GROUPS: dict = {}
+# 中心已授予但本地未能接管的待释放租约（(lease_id, epoch) -> 待释放条目）
+_ORPHANS: dict = {}
 
 _STARTED = False
 _THREAD_ENABLED = False
@@ -175,6 +177,156 @@ def _adapter_release_lease(lease_id, epoch):
     if not callable(fn):
         return False
     return fn(str(lease_id), int(epoch))
+
+
+def _exc_status_code(exc):
+    """从适配器抛出的异常提取 HTTP 状态码（urllib.HTTPError / LlmDomainError）。"""
+    for attr in ("status_code", "code", "http_status"):
+        val = getattr(exc, attr, None)
+        if isinstance(val, int) and not isinstance(val, bool):
+            return val
+    return None
+
+
+def _resp_status_code(resp) -> int | None:
+    if not isinstance(resp, dict):
+        return None
+    for key in ("status_code", "code", "http_status", "status"):
+        val = resp.get(key)
+        if isinstance(val, int) and not isinstance(val, bool):
+            return val
+    return None
+
+
+def _track_orphan_locked(lease_id, epoch, model, row, reason):
+    """锁内登记一条中心已授予、本地无法接管的待释放租约。"""
+    try:
+        ep = int(epoch)
+    except (TypeError, ValueError):
+        return None
+    if (isinstance(epoch, bool) or not isinstance(lease_id, str)
+            or not lease_id or ep < 0):
+        return None
+    key = (lease_id, ep)
+    cur = _ORPHANS.get(key)
+    if cur is None:
+        cur = {
+            "id": lease_id,
+            "epoch": ep,
+            "model": str(model or ""),
+            "unit": str((row or {}).get("unit") or ""),
+            "gpus": list((row or {}).get("gpus") or []),
+            "reason": str(reason or ""),
+            "last_error": "",
+        }
+        _ORPHANS[key] = cur
+    elif reason:
+        cur["reason"] = str(reason)
+    return key
+
+
+def _release_orphan_once(lease_id, epoch) -> bool:
+    """向中心释放一条待释放租约；成功（或 404）后移除。"""
+    try:
+        key = (str(lease_id), int(epoch))
+    except (TypeError, ValueError):
+        return False
+    with _LOCK:
+        cur = _ORPHANS.get(key)
+        if cur is None:
+            return False
+        snap = copy.deepcopy(cur)
+    try:
+        rel = _adapter_release_lease(snap["id"], snap["epoch"])
+    except Exception as exc:
+        rel = False
+        err = str(exc)[:160]
+    else:
+        err = ""
+    if rel is False:
+        with _LOCK:
+            cur = _ORPHANS.get(key)
+            if cur is not None:
+                cur["last_error"] = "中心释放失败: %s" % err
+        return False
+    with _LOCK:
+        _ORPHANS.pop(key, None)
+    return True
+
+
+def _lease_held_by_group_locked(lease_id, epoch) -> bool:
+    """该租约是否正被账本里的已登记组使用（不得按孤儿释放）。"""
+    lid = str(lease_id or "")
+    if not lid:
+        return False
+    try:
+        ep = int(epoch)
+    except (TypeError, ValueError):
+        return False
+    for entry in _GROUPS.values():
+        if not isinstance(entry, dict):
+            continue
+        if str(entry.get("id") or "") != lid:
+            continue
+        try:
+            if int(entry.get("epoch") or 0) != ep:
+                continue
+        except (TypeError, ValueError):
+            continue
+        # 惰性已释放条目不再持有租约，不算占用
+        if (entry.get("center_released") and not entry.get("warm")
+                and not entry.get("releasing") and not entry.get("stopping")
+                and not entry.get("_starting") and not entry.get("warm_pending")
+                and not _inflight(entry)):
+            continue
+        return True
+    return False
+
+
+def _recover_granted_lease(resp, model, row, reason) -> bool:
+    """中心已授予租约后的失败路径：记录待释放条目并在锁外释放。"""
+    if not isinstance(resp, dict):
+        return False
+    lid = resp.get("lease_id")
+    ep = resp.get("epoch")
+    if (not isinstance(lid, str) or not lid or isinstance(ep, bool)
+            or not isinstance(ep, int) or ep < 0):
+        return False
+    with _LOCK:
+        if _lease_held_by_group_locked(lid, ep):
+            # 同组并发 adopt 共享的租约正被其它请求使用，不能误释放
+            return False
+        _track_orphan_locked(lid, ep, model, row, reason)
+    try:
+        _release_orphan_once(lid, ep)
+    except Exception:
+        logger.warning("LLM 回收租约异常 %s:%s", lid, ep, exc_info=True)
+    return True
+
+
+def _adopt_denial_locked(cur) -> str | None:
+    """本地组当前是否拒绝新 adopt；返回可重试的中文说明，可接纳返回 None。"""
+    if not isinstance(cur, dict):
+        return None
+    if cur.get("_starting"):
+        return "LLM unit 正在启动，请稍后重试"
+    if cur.get("_evicting"):
+        return "LLM 组正在驱逐，暂不受理新请求"
+    if (cur.get("releasing") or cur.get("stopping")
+            or cur.get("release_pending")):
+        return "LLM 组正在释放，暂不受理新请求"
+    if cur.get("yielding"):
+        return "LLM 组正在让路，暂不受理新请求"
+    if cur.get("accepting") is False:
+        if cur.get("warm") and cur.get("center_released"):
+            return None  # 暖组复用
+        if (cur.get("center_released") and not cur.get("warm")
+                and not cur.get("warm_pending")):
+            return None  # 冷惰性条目：重新启动
+        if cur.get("release_reason") == "config":
+            return "LLM 组配置待释放，暂不受理新请求"
+        return "LLM 组暂不受理新请求"
+    return None
 
 
 # ==================== 调度表归一化 ====================
@@ -359,6 +511,8 @@ def _snapshot_group(entry: dict) -> dict:
         if str(key).startswith("_"):
             continue
         out[key] = copy.deepcopy(val) if isinstance(val, (list, dict)) else val
+    out["starting"] = bool(entry.get("_starting"))
+    out["evicting"] = bool(entry.get("_evicting"))
     return out
 
 
@@ -380,6 +534,7 @@ def bind(adapter) -> None:
     _stop_keepalive()
     with _LOCK:
         _GROUPS.clear()
+        _ORPHANS.clear()
     _ADAPTER = adapter
     _STARTED = False
     _THREAD_ENABLED = False
@@ -436,30 +591,66 @@ def _keepalive_loop(stop_ev: threading.Event) -> None:
             logger.warning("LLM 域保活节拍异常", exc_info=True)
 
 
-def _renew_one(adapter, lease_id: str, epoch: int) -> None:
+def _renew_one(adapter, lease_id: str, epoch: int) -> str:
+    """续租一次；返回 "ok" / "revoked"（中心 4xx，撤销租约）/ "error"。"""
     fn = getattr(adapter, "renew_lease", None)
-    if callable(fn):
-        fn(lease_id, epoch)
-        return
     post = getattr(adapter, "lease_post", None)
-    if not callable(post):
-        return
-    post("/api/cluster/lease/renew",
-         {"lease_id": lease_id, "epoch": int(epoch), "domain": DOMAIN,
-          "ttl_s": RENEW_TTL_S},
-         15.0)
+    try:
+        if callable(fn):
+            res = fn(lease_id, epoch)
+        elif callable(post):
+            res = post("/api/cluster/lease/renew",
+                       {"lease_id": lease_id, "epoch": int(epoch),
+                        "domain": DOMAIN, "ttl_s": RENEW_TTL_S},
+                       15.0)
+        else:
+            return "error"
+    except Exception as exc:
+        code = _exc_status_code(exc)
+        if code is not None and 400 <= code < 500:
+            return "revoked"
+        logger.warning("LLM 租约续期失败 %s:%s: %s", lease_id, epoch,
+                       str(exc)[:160])
+        return "error"
+    if isinstance(res, dict):
+        if res.get("ok") is False:
+            code = _resp_status_code(res)
+            if code is not None and 400 <= code < 500:
+                return "revoked"
+            return "error"
+        return "ok"
+    if res is False:
+        return "error"
+    return "ok"
+
+
+def _mark_revoked_cold_release_locked(cur: dict) -> bool:
+    """续租 4xx（租约撤销）：停止接单并准备冷退租；在途归零即可释放。"""
+    cur["accepting"] = False
+    cur["yielding"] = False
+    cur["yielding_to"] = None
+    cur.pop("_yield_prev_accepting", None)
+    cur["stopping"] = True
+    cur["releasing"] = True
+    cur["release_pending"] = True
+    cur["release_reason"] = cur.get("release_reason") or "revoked"
+    cur["idle_since"] = None
+    return not _inflight(cur)
 
 
 def _keepalive_once() -> None:
-    """一个保活节拍：续租活跃组租约，并重试未完成的释放。"""
+    """一个保活节拍：续租活跃组租约，重试未完成的释放与孤儿租约。"""
     adapter = _ADAPTER
     if adapter is None or _units() is None:
         return
     with _LOCK:
         renew = []
         retry = []
-        for entry in _GROUPS.values():
+        orphans = list(_ORPHANS.keys())
+        for key, entry in _GROUPS.items():
             if not isinstance(entry, dict):
+                continue
+            if entry.get("_evicting") or entry.get("_starting"):
                 continue
             lid = str(entry.get("id") or "")
             try:
@@ -467,24 +658,52 @@ def _keepalive_once() -> None:
             except (TypeError, ValueError):
                 continue
             if entry.get("releasing"):
-                if not _inflight(entry) and lid:
-                    retry.append((lid, ep))
+                if not _inflight(entry):
+                    retry.append(key)
                 continue
             if (entry.get("center_released") or entry.get("warm")
                     or entry.get("warm_pending") or entry.get("stopping")):
                 continue
             if lid:
-                renew.append((lid, ep))
-    for lid, ep in renew:
+                renew.append((key, lid, ep))
+    for key, lid, ep in renew:
         try:
-            _renew_one(adapter, lid, ep)
+            status = _renew_one(adapter, lid, ep)
         except Exception:
-            logger.warning("LLM 租约续期失败 %s:%s", lid, ep, exc_info=True)
-    for lid, ep in retry:
+            logger.warning("LLM 租约续期异常 %s:%s", lid, ep, exc_info=True)
+            continue
+        if status != "revoked":
+            continue
+        release_now = False
+        with _LOCK:
+            cur = _GROUPS.get(key)
+            if (cur is None or cur.get("_evicting")
+                    or cur.get("_starting")):
+                continue
+            if (cur.get("center_released") or cur.get("warm")
+                    or cur.get("warm_pending")):
+                continue
+            if (str(cur.get("id") or "") != lid
+                    or int(cur.get("epoch") or 0) != ep):
+                continue
+            release_now = _mark_revoked_cold_release_locked(cur)
+        if release_now:
+            try:
+                _cold_release_key(key)
+            except Exception:
+                logger.warning("LLM 撤销租约冷退租异常 %s:%s", lid, ep,
+                               exc_info=True)
+    for key in retry:
         try:
-            _cold_release_once(lid, ep)
+            _cold_release_key(key)
         except Exception:
-            logger.warning("LLM 释放重试异常 %s:%s", lid, ep, exc_info=True)
+            logger.warning("LLM 释放重试异常 key=%s", key, exc_info=True)
+    for lid, ep in orphans:
+        try:
+            _release_orphan_once(lid, ep)
+        except Exception:
+            logger.warning("LLM 孤儿租约释放异常 %s:%s", lid, ep,
+                           exc_info=True)
 
 
 def _adopt_running_units(rows: dict) -> int:
@@ -509,17 +728,30 @@ def _adopt_running_units(rows: dict) -> int:
             continue
         key = _group_key(model, row["gpus"])
         with _LOCK:
+            cur = _GROUPS.get(key)
+            # 同键旧条目若正在释放/启动/驱逐/让路待释放、仍有未退活跃租约
+            # 或在途请求，一律跳过，绝不覆盖（I2）。
+            if cur is not None and (
+                    cur.get("releasing") or cur.get("stopping")
+                    or cur.get("release_pending")
+                    or cur.get("_evicting") or cur.get("_starting")
+                    or (not cur.get("center_released")
+                        and not cur.get("warm"))
+                    or _inflight(cur)
+                    or (cur.get("accepting") is False
+                        and cur.get("release_reason") == "config")):
+                continue
             same_unit = [
                 e for e in _GROUPS.values()
-                if isinstance(e, dict)
+                if isinstance(e, dict) and e is not cur
                 and str(e.get("unit") or "") == row["unit"]]
             if any(e.get("releasing") or e.get("stopping")
-                   or e.get("release_pending") for e in same_unit):
+                   or e.get("release_pending") or e.get("_evicting")
+                   or e.get("_starting") for e in same_unit):
                 continue
-            if any(not e.get("center_released") and not e.get("warm")
-                   for e in same_unit):
-                continue  # 已有未退的活跃租约，不接管为暖组
-            cur = _GROUPS.get(key)
+            if any((not e.get("center_released") and not e.get("warm"))
+                   or _inflight(e) for e in same_unit):
+                continue  # 已有未退的活跃租约/在途请求，不接管为暖组
             if cur is not None and cur.get("warm") \
                     and cur.get("center_released"):
                 cur["unit"] = row["unit"]
@@ -918,20 +1150,66 @@ def _finalize_evicted_entries_locked(entries: list) -> None:
         cur["last_error"] = ""
 
 
+def _evict_entry_active(cur: dict) -> bool:
+    """驱逐回锁时判定条目是否已变成活跃（被 adopt / 未退租约）。"""
+    if not isinstance(cur, dict):
+        return False
+    if cur.get("_starting") or cur.get("accepting") is True:
+        return True
+    if _inflight(cur):
+        return True
+    if not cur.get("center_released") and not cur.get("warm"):
+        return True
+    return False
+
+
+def _evict_rollback_locked(pending: list, token, detail: str = "") -> bool:
+    """恢复仍带本 token 驱逐标记的条目原状态；返回是否发现被激活的条目。"""
+    active_seen = False
+    for item in pending:
+        cur = _GROUPS.get(item["key"])
+        if item.get("created"):
+            if cur is item["entry"] and cur.get("_evicting") is token:
+                _GROUPS.pop(item["key"], None)
+            continue
+        if cur is not item["entry"] or cur.get("_evicting") is not token:
+            if cur is not None and _evict_entry_active(cur):
+                active_seen = True
+            continue
+        if _evict_entry_active(cur):
+            cur.pop("_evicting", None)
+            cur.pop("_evict_created", None)
+            active_seen = True
+            continue
+        cur["accepting"] = item["saved_accepting"]
+        cur["last_error"] = detail if detail else item["saved_last_error"]
+        cur.pop("_evicting", None)
+        cur.pop("_evict_created", None)
+    return active_seen
+
+
 def evict_for_prepare(target_gpus, dom, model=None):
     """目标卡准备给 dom 使用前卸载相交的 LLM unit，返回 (ok, detail)。
 
     以调度表 + unit 实时动作为准（账本只是加速缓存，BFF 重启后账本为空也要
     能驱逐已登记且仍在运行的 unit）：
-    - 遍历调度表里 gpus 与目标卡相交的模型行；``dom == "LLM"`` 时跳过请求
-      模型自己的 unit（``model`` 给出请求模型；缺省时若交集内账本恰有一个
-      活跃租约组，以该组模型为请求模型）；
+    - 遍历调度表里 gpus 与目标卡相交的模型行；``dom == "LLM"`` 时必须提供
+      请求模型 ``model``，缺失/为空 fail-closed 返回
+      ``(False, "LLM 域驱逐需要请求模型")``；跳过请求模型自己的 unit；
     - 命中 unit 在账本里仍有未退的 active 租约时不停止，返回
       ``(False, "LLM 仍有活跃租约")``；
-    - 否则 `stop_and_confirm` 再 `release_verified`，任一失败返回
+    - 锁内把命中条目置为驱逐中（``_evicting`` 标记 + accepting=False），
+      锁外 `stop_and_confirm` 再 `release_verified`，回锁只对仍带标记且未
+      变成活跃的条目收敛；任一步失败恢复原状态并返回
       ``(False, 中文说明)``，不放行。
     只处理调度表登记的 unit；调度表为空时不探测任何 unit。
     """
+    dom_s = str(dom or "").strip().upper()
+    keep_model = None
+    if dom_s == DOMAIN:
+        if not (isinstance(model, str) and model.strip()):
+            return (False, "LLM 域驱逐需要请求模型")
+        keep_model = model.strip()
     target = _target_set(target_gpus)
     if not target:
         return (True, "")
@@ -941,49 +1219,99 @@ def evict_for_prepare(target_gpus, dom, model=None):
     rows = _rows()
     if not rows:
         return (True, "")
-    dom_s = str(dom or "").strip().upper()
-    keep_model = None
-    if dom_s == DOMAIN:
-        if isinstance(model, str) and model.strip():
-            keep_model = model.strip()
-        else:
-            with _LOCK:
-                active_models = set()
-                for entry in _GROUPS.values():
-                    if not isinstance(entry, dict):
-                        continue
-                    if not _gpus_intersect(entry, target):
-                        continue
-                    if (not entry.get("center_released")
-                            and not entry.get("warm")):
-                        active_models.add(str(entry.get("model") or ""))
-                if len(active_models) == 1:
-                    keep_model = next(iter(active_models))
     candidates = []
     for row_model in sorted(rows):
         row = rows[row_model]
         if not (set(row["gpus"]) & target):
             continue
-        if dom_s == DOMAIN and keep_model is not None \
-                and row_model == keep_model:
+        if dom_s == DOMAIN and row_model == keep_model:
             continue
         candidates.append((row_model, row))
     if not candidates:
         return (True, "")
 
-    # 先整体核对活跃租约（fail-closed）：任一命中 unit 仍有未退 active 租约，
-    # 任何 unit 都不停，直接返回失败。
+    token = object()
+    pending = []
     with _LOCK:
+        # 预检：未退 active 租约 / 启动中 / 已在驱逐 -> fail-closed，不停任何 unit
         for row_model, row in candidates:
             for entry in _matching_ledger_entries_locked(row, row_model):
-                if (not entry.get("center_released")
-                        and not entry.get("warm")):
+                if entry.get("_evicting"):
+                    return (False, "LLM 驱逐进行中，请稍后重试")
+                if entry.get("_starting"):
                     return (False, "LLM 仍有活跃租约")
+                if _evict_entry_active(entry):
+                    return (False, "LLM 仍有活跃租约")
+        # 锁内标记驱逐中（无账本条目的调度表单位也建占位条目以阻止并发 adopt）
+        for row_model, row in candidates:
+            entries = _matching_ledger_entries_locked(row, row_model)
+            if not entries:
+                key = _group_key(row_model, row["gpus"])
+                if key in _GROUPS:
+                    return (False, "LLM 驱逐无法标记同卡组条目")
+                placeholder = {
+                    "id": "",
+                    "epoch": 0,
+                    "expires": 0.0,
+                    "gpus": list(row["gpus"]),
+                    "model": row_model,
+                    "unit": row["unit"],
+                    "users": 0,
+                    "active": 0,
+                    "accepting": False,
+                    "idle_since": None,
+                    "stopping": False,
+                    "releasing": False,
+                    "release_pending": False,
+                    "release_reason": None,
+                    "center_released": True,
+                    "warm": False,
+                    "warm_pending": False,
+                    "yielding": False,
+                    "yielding_to": None,
+                    "group_id": row["group_id"],
+                    "kind": row["kind"],
+                    "port": row["port"],
+                    "health_path": row["health_path"],
+                    "last_error": "",
+                    "_evicting": token,
+                    "_evict_created": True,
+                }
+                _GROUPS[key] = placeholder
+                pending.append({
+                    "key": key,
+                    "entry": placeholder,
+                    "created": True,
+                    "row_model": row_model,
+                    "saved_accepting": False,
+                    "saved_last_error": "",
+                })
+                continue
+            for entry in entries:
+                key = None
+                for k, val in _GROUPS.items():
+                    if val is entry:
+                        key = k
+                        break
+                if key is None:
+                    _evict_rollback_locked(pending, token)
+                    return (False, "LLM 驱逐无法定位账本条目")
+                pending.append({
+                    "key": key,
+                    "entry": entry,
+                    "created": False,
+                    "row_model": row_model,
+                    "saved_accepting": entry.get("accepting", True),
+                    "saved_last_error": entry.get("last_error", ""),
+                })
+                entry["accepting"] = False
+                entry["_evicting"] = token
 
     host = _host()
     for row_model, row in candidates:
         unit = str(row["unit"])
         gpus = list(row["gpus"])
+        row_items = [m for m in pending if m["row_model"] == row_model]
         try:
             stop_ok = bool(units.stop_and_confirm(host, unit,
                                                   STOP_TIMEOUT_S))
@@ -991,9 +1319,11 @@ def evict_for_prepare(target_gpus, dom, model=None):
             logger.warning("LLM unit 停止异常 unit=%s", unit, exc_info=True)
             stop_ok = False
         if not stop_ok:
+            detail = "停止失败: %s" % unit
             with _LOCK:
-                for entry in _matching_ledger_entries_locked(row, row_model):
-                    entry["last_error"] = "停止失败: %s" % unit
+                active_seen = _evict_rollback_locked(pending, token, detail)
+            if active_seen:
+                return (False, "LLM 驱逐期间出现活跃租约")
             return (False, "LLM unit %s 停止失败" % unit)
         try:
             verified = units.release_verified(host, unit, gpus,
@@ -1005,20 +1335,57 @@ def evict_for_prepare(target_gpus, dom, model=None):
         v_ok = bool(verified[0])
         v_detail = str(verified[1] or "")
         if not v_ok:
-            with _LOCK:
-                for entry in _matching_ledger_entries_locked(row, row_model):
-                    entry["last_error"] = v_detail or "核验未通过"
             detail = "LLM unit %s 卸载核验未通过" % unit
             if v_detail:
                 detail += "：%s" % v_detail
+            with _LOCK:
+                active_seen = _evict_rollback_locked(pending, token, detail)
+            if active_seen:
+                return (False, "LLM 驱逐期间出现活跃租约")
             return (False, detail)
+        # 回锁核对并只收敛仍带本 token 标记的条目
         with _LOCK:
-            entries = _matching_ledger_entries_locked(row, row_model)
-            _finalize_evicted_entries_locked(entries)
+            matches = _matching_ledger_entries_locked(row, row_model)
+            if any(_evict_entry_active(e) for e in matches):
+                _evict_rollback_locked(pending, token,
+                                       "LLM 驱逐期间出现活跃租约")
+                return (False, "LLM 驱逐期间出现活跃租约")
+            for item in row_items:
+                cur = _GROUPS.get(item["key"])
+                if cur is not item["entry"] \
+                        or cur.get("_evicting") is not token:
+                    _evict_rollback_locked(pending, token,
+                                           "LLM 驱逐状态已变更")
+                    return (False, "LLM 驱逐状态已变更，放弃收敛")
+            for item in row_items:
+                if item.get("created"):
+                    _GROUPS.pop(item["key"], None)
+                else:
+                    cur = item["entry"]
+                    _finalize_evicted_entries_locked([cur])
+                    cur.pop("_evicting", None)
+                    cur.pop("_evict_created", None)
+            remove_ids = {id(m) for m in row_items}
+            pending = [m for m in pending if id(m) not in remove_ids]
     return (True, "")
 
 
 # ==================== 请求生命周期（adopt / 结束引用） ====================
+
+
+def _map_adopt_exception(exc) -> LlmDomainError:
+    """把中心 adopt 异常映射为节点侧错误（404/409/410 视为未接单）。"""
+    if isinstance(exc, LlmDomainError):
+        code = int(exc.status_code)
+        detail = exc.detail
+    else:
+        code = _exc_status_code(exc)
+        detail = str(exc)[:160]
+    if code in (404, 409, 410):
+        return LlmDomainError(400, "LLM adopt 未接单（HTTP %d）" % code)
+    if code in (400, 429, 503):
+        return LlmDomainError(code, "LLM adopt 失败：%s" % detail)
+    return LlmDomainError(503, "LLM adopt 结果不明：%s" % detail)
 
 
 def adopt_placement(model, placement_id, request_id, attempt_id,
@@ -1039,6 +1406,7 @@ def adopt_placement(model, placement_id, request_id, attempt_id,
     row = rows[model_s]
     gpus = list(row["gpus"])
     gid = row["group_id"]
+    key = _group_key(model_s, gpus)
     payload = {
         "placement_id": placement_id,
         "request_id": request_id,
@@ -1054,14 +1422,27 @@ def adopt_placement(model, placement_id, request_id, attempt_id,
     post = getattr(adapter, "lease_post", None) if adapter is not None else None
     if not callable(post):
         raise LlmDomainError(503, "中心租约回调未配置")
+    # 1) 进入 lease_post 前先锁内检查本地条目可接纳（正在启动/驱逐/释放/
+    #    让路/配置待释放一律可重试 503，不向中心发起 adopt）。
+    with _LOCK:
+        denial = _adopt_denial_locked(_GROUPS.get(key))
+        if denial:
+            raise LlmDomainError(503, denial)
+    # 2) 向中心兑换租约
     try:
         resp = post("/api/cluster/lease/adopt", payload, float(timeout))
-    except LlmDomainError:
-        raise
     except Exception as exc:
-        raise LlmDomainError(503, "LLM adopt 失败：%s"
-                             % str(exc)[:160]) from exc
-    if not isinstance(resp, dict) or resp.get("ok") is not True:
+        raise _map_adopt_exception(exc) from exc
+    if not isinstance(resp, dict):
+        raise LlmDomainError(503, "LLM adopt 未成功")
+    if resp.get("ok") is not True:
+        code = _resp_status_code(resp)
+        if code in (404, 409, 410):
+            raise LlmDomainError(
+                400, "LLM adopt 未接单（HTTP %d）" % code)
+        if code in (400, 429, 503):
+            raise LlmDomainError(
+                code, "LLM adopt 失败（HTTP %d）" % code)
         raise LlmDomainError(503, "LLM adopt 未成功")
     lid = resp.get("lease_id")
     ep = resp.get("epoch")
@@ -1087,6 +1468,8 @@ def adopt_placement(model, placement_id, request_id, attempt_id,
         if isinstance(rm, bool) or rm != 0:
             shape_ok = False
     if not shape_ok:
+        # 中心已授予租约：任何失败路径都必须登记待释放并回收
+        _recover_granted_lease(resp, model_s, row, "adopt_shape")
         raise LlmDomainError(502, "LLM adopt 响应形状不匹配")
     raw_exp = resp.get("expires_at")
     try:
@@ -1096,122 +1479,167 @@ def adopt_placement(model, placement_id, request_id, attempt_id,
     except (TypeError, ValueError):
         expires = 0.0
 
-    key = _group_key(model_s, gpus)
+    # 3) 锁内采纳或建条目；复核本地状态（期间可能被驱逐/让路/配置变更）
     with _LOCK:
         cur = _GROUPS.get(key)
-        if cur is not None and (cur.get("releasing")
-                                or cur.get("stopping")):
-            raise LlmDomainError(503, "LLM 组正在释放，暂不受理新请求")
-        if cur is not None:
-            was_running = bool(
-                (cur.get("warm") and cur.get("center_released"))
-                or (cur.get("accepting") and not cur.get("center_released")
-                    and not cur.get("warm") and cur.get("id")))
-            cur["id"] = lid
-            cur["epoch"] = int(ep)
-            cur["expires"] = expires
-            cur["model"] = model_s
-            cur["unit"] = row["unit"]
-            cur["gpus"] = gpus
-            cur["group_id"] = gid
-            cur["kind"] = row["kind"]
-            cur["port"] = row["port"]
-            cur["health_path"] = row["health_path"]
-            cur["accepting"] = True
-            cur["stopping"] = False
-            cur["releasing"] = False
-            cur["release_pending"] = False
-            cur["release_reason"] = None
-            cur["center_released"] = False
-            cur["warm"] = False
-            cur["warm_pending"] = False
-            cur["yielding"] = False
-            cur["yielding_to"] = None
-            cur.pop("_yield_prev_accepting", None)
-            cur["idle_since"] = None
-            cur["last_error"] = ""
-            cur["users"] = int(cur.get("users") or 0) + 1
-            cur["active"] = int(cur.get("active") or 0) + 1
-            entry = cur
-            need_start = not was_running
+        denial = _adopt_denial_locked(cur)
+        if denial:
+            need_recover = True
         else:
-            entry = {
-                "id": lid,
+            need_recover = False
+            if cur is not None:
+                was_warm = bool(cur.get("warm")
+                                and cur.get("center_released"))
+                cur["id"] = lid
+                cur["epoch"] = int(ep)
+                cur["expires"] = expires
+                cur["model"] = model_s
+                cur["unit"] = row["unit"]
+                cur["gpus"] = gpus
+                cur["group_id"] = gid
+                cur["kind"] = row["kind"]
+                cur["port"] = row["port"]
+                cur["health_path"] = row["health_path"]
+                cur["accepting"] = True
+                cur["stopping"] = False
+                cur["releasing"] = False
+                cur["release_pending"] = False
+                cur["release_reason"] = None
+                cur["center_released"] = False
+                cur["warm"] = False
+                cur["warm_pending"] = False
+                cur["yielding"] = False
+                cur["yielding_to"] = None
+                cur.pop("_yield_prev_accepting", None)
+                cur["idle_since"] = None
+                cur["last_error"] = ""
+                cur["users"] = int(cur.get("users") or 0) + 1
+                cur["active"] = int(cur.get("active") or 0) + 1
+                if was_warm:
+                    cur.pop("_starting", None)
+                    need_start = False
+                else:
+                    cur["_starting"] = True
+                    need_start = True
+                entry = cur
+            else:
+                entry = {
+                    "id": lid,
+                    "epoch": int(ep),
+                    "expires": expires,
+                    "gpus": gpus,
+                    "model": model_s,
+                    "unit": row["unit"],
+                    "users": 1,
+                    "active": 1,
+                    "accepting": True,
+                    "idle_since": None,
+                    "stopping": False,
+                    "releasing": False,
+                    "release_pending": False,
+                    "release_reason": None,
+                    "center_released": False,
+                    "warm": False,
+                    "warm_pending": False,
+                    "yielding": False,
+                    "yielding_to": None,
+                    "group_id": gid,
+                    "kind": row["kind"],
+                    "port": row["port"],
+                    "health_path": row["health_path"],
+                    "last_error": "",
+                    "_starting": True,
+                }
+                _GROUPS[key] = entry
+                need_start = True
+            view = {
+                "lease_id": lid,
                 "epoch": int(ep),
-                "expires": expires,
-                "gpus": gpus,
                 "model": model_s,
                 "unit": row["unit"],
-                "users": 1,
-                "active": 1,
-                "accepting": True,
-                "idle_since": None,
-                "stopping": False,
-                "releasing": False,
-                "release_pending": False,
-                "release_reason": None,
-                "center_released": False,
-                "warm": False,
-                "warm_pending": False,
-                "yielding": False,
-                "yielding_to": None,
+                "gpus": gpus,
                 "group_id": gid,
-                "kind": row["kind"],
                 "port": row["port"],
                 "health_path": row["health_path"],
-                "last_error": "",
+                "users": int(entry["users"]),
             }
-            _GROUPS[key] = entry
-            need_start = True
-        view = {
-            "lease_id": lid,
-            "epoch": int(ep),
-            "model": model_s,
-            "unit": row["unit"],
-            "gpus": gpus,
-            "group_id": gid,
-            "port": row["port"],
-            "health_path": row["health_path"],
-            "users": int(entry["users"]),
-        }
+    if need_recover:
+        _recover_granted_lease(resp, model_s, row, "adopt_state_changed")
+        raise LlmDomainError(503, "LLM 组状态已变化，已回收租约，请重试")
+    if not need_start:
+        return view
 
-    if need_start:
-        units = _units()
-        started = True
-        if units is None:
-            started = False
-        else:
-            host = _host()
+    # 4) 锁外核实/启动 unit（冷组或活跃组 unit 可能已不在）
+    units = _units()
+    started = True
+    if units is None:
+        started = False
+    else:
+        host = _host()
+        try:
+            state = units.unit_state(host, row["unit"])
+        except Exception:
+            state = "unknown"
+        if state != "active":
             try:
-                state = units.unit_state(host, row["unit"])
+                started = bool(units.start(
+                    host, row["unit"], START_TIMEOUT_S,
+                    port=row["port"],
+                    health_path=row["health_path"]))
             except Exception:
-                state = "unknown"
-            if state != "active":
-                try:
-                    started = bool(units.start(
-                        host, row["unit"], START_TIMEOUT_S,
-                        port=row["port"],
-                        health_path=row["health_path"]))
-                except Exception:
-                    logger.warning("LLM unit 启动异常 unit=%s", row["unit"],
-                                   exc_info=True)
-                    started = False
-        if not started:
-            with _LOCK:
-                cur = _GROUPS.get(key)
-                if (cur is not None and str(cur.get("id") or "") == lid
-                        and int(cur.get("epoch") or 0) == int(ep)):
-                    cur["users"] = max(0, int(cur.get("users") or 0) - 1)
-                    cur["active"] = max(0, int(cur.get("active") or 0) - 1)
-                    if cur["users"] == 0:
-                        cur["accepting"] = False
-                        cur["stopping"] = True
-                        cur["releasing"] = True
-                        cur["release_pending"] = True
-                        cur["release_reason"] = "start_failed"
-                        cur["last_error"] = "unit 启动失败: %s" % row["unit"]
-                        cur["idle_since"] = None
-            rel_ok = False
+                logger.warning("LLM unit 启动异常 unit=%s", row["unit"],
+                               exc_info=True)
+                started = False
+    if started:
+        with _LOCK:
+            cur = _GROUPS.get(key)
+            if (cur is not None and str(cur.get("id") or "") == lid
+                    and int(cur.get("epoch") or 0) == int(ep)):
+                cur.pop("_starting", None)
+                cur["accepting"] = True
+                view["users"] = int(cur.get("users") or 0)
+                return view
+        _recover_granted_lease(resp, model_s, row, "adopt_identity_changed")
+        raise LlmDomainError(503, "LLM 组状态已变化，已回收租约，请重试")
+
+    # 5) 启动失败：仅在 users/active 归零且租约身份复核一致时释放租约
+    rel_now = False
+    orphan_now = False
+    with _LOCK:
+        cur = _GROUPS.get(key)
+        if (cur is not None and str(cur.get("id") or "") == lid
+                and int(cur.get("epoch") or 0) == int(ep)):
+            cur.pop("_starting", None)
+            cur["users"] = max(0, int(cur.get("users") or 0) - 1)
+            cur["active"] = max(0, int(cur.get("active") or 0) - 1)
+            cur["last_error"] = "unit 启动失败: %s" % row["unit"]
+            if cur["users"] == 0 and cur["active"] == 0:
+                cur["accepting"] = False
+                cur["stopping"] = True
+                cur["releasing"] = True
+                cur["release_pending"] = True
+                cur["release_reason"] = "start_failed"
+                cur["idle_since"] = None
+                rel_now = True
+            else:
+                # 仍有其它请求引用：不得释放租约；停止接单，归零后由 sweep 释放
+                cur["accepting"] = False
+                cur["release_reason"] = "start_failed"
+                cur["idle_since"] = None
+        else:
+            orphan_now = True
+    if rel_now:
+        # 释放前在锁内复核 users、active 与租约身份
+        with _LOCK:
+            cur = _GROUPS.get(key)
+            can_release = bool(
+                cur is not None and cur.get("releasing")
+                and cur.get("release_reason") == "start_failed"
+                and int(cur.get("users") or 0) == 0
+                and int(cur.get("active") or 0) == 0
+                and str(cur.get("id") or "") == lid
+                and int(cur.get("epoch") or 0) == int(ep))
+        if can_release:
             try:
                 rel_ok = _adapter_release_lease(lid, ep) is not False
             except Exception:
@@ -1219,19 +1647,22 @@ def adopt_placement(model, placement_id, request_id, attempt_id,
             if rel_ok:
                 with _LOCK:
                     cur = _GROUPS.get(key)
-                    if (cur is not None
+                    if (cur is not None and cur.get("releasing")
+                            and cur.get("release_reason") == "start_failed"
+                            and int(cur.get("users") or 0) == 0
+                            and int(cur.get("active") or 0) == 0
                             and str(cur.get("id") or "") == lid
-                            and int(cur.get("epoch") or 0) == int(ep)
-                            and cur.get("releasing")
-                            and int(cur.get("users") or 0) == 0):
+                            and int(cur.get("epoch") or 0) == int(ep)):
                         cur["center_released"] = True
                         cur["warm"] = False
                         cur["stopping"] = False
                         cur["releasing"] = False
                         cur["release_pending"] = False
                         cur["release_reason"] = None
-            raise LlmDomainError(503, "LLM unit 启动失败: %s" % row["unit"])
-    return view
+                        cur["last_error"] = ""
+    elif orphan_now:
+        _recover_granted_lease(resp, model_s, row, "start_failed_orphan")
+    raise LlmDomainError(503, "LLM unit 启动失败: %s" % row["unit"])
 
 
 def end_request(lease_id, epoch=None) -> None:
@@ -1325,17 +1756,37 @@ def _warm_release_current(lid: str, ep: int, idle_at=None, now=None) -> bool:
     return True
 
 
-def _cold_release_once(lid: str, ep: int) -> bool:
-    """冷退租一次：stop_and_confirm -> release_verified -> 中心 release -> 收敛。"""
+def _same_release_identity(cur: dict, snap: dict) -> bool:
+    try:
+        return (str(cur.get("id") or "") == str(snap.get("id") or "")
+                and int(cur.get("epoch") or 0) == int(snap.get("epoch") or 0)
+                and str(cur.get("unit") or "") == str(snap.get("unit") or "")
+                and list(cur.get("gpus") or []) == list(snap.get("gpus") or []))
+    except (TypeError, ValueError):
+        return False
+
+
+def _cold_release_key(key) -> bool:
+    """按组键冷退租一次：stop -> release_verified -> 中心 release（如有租约）-> 收敛。
+
+    支持启动接管产生的 ``id=""`` 已退租暖组：``center_released=True`` 时跳过
+    中心 release，仅本地停 unit 并核验显存。
+    """
     units = _units()
     if units is None:
         return False
     host = _host()
     with _LOCK:
-        cur = _find_locked(lid, ep)
-        if cur is None or not cur.get("releasing") or _inflight(cur):
+        cur = _GROUPS.get(key)
+        if (cur is None or not cur.get("releasing") or _inflight(cur)
+                or cur.get("_evicting") or cur.get("_starting")):
             return False
         snap = copy.deepcopy(cur)
+    lid = str(snap.get("id") or "")
+    try:
+        ep = int(snap.get("epoch") or 0)
+    except (TypeError, ValueError):
+        ep = 0
     unit = str(snap.get("unit") or "")
     gpus = list(snap.get("gpus") or [])
     try:
@@ -1345,8 +1796,9 @@ def _cold_release_once(lid: str, ep: int) -> bool:
         stop_ok = False
     if not stop_ok:
         with _LOCK:
-            cur = _find_locked(lid, ep)
-            if cur is not None and cur.get("releasing"):
+            cur = _GROUPS.get(key)
+            if (cur is not None and cur.get("releasing")
+                    and _same_release_identity(cur, snap)):
                 cur["last_error"] = "停止失败: %s" % unit
         return False
     try:
@@ -1360,11 +1812,12 @@ def _cold_release_once(lid: str, ep: int) -> bool:
     v_detail = str(verified[1] or "")
     if not v_ok:
         with _LOCK:
-            cur = _find_locked(lid, ep)
-            if cur is not None and cur.get("releasing"):
+            cur = _GROUPS.get(key)
+            if (cur is not None and cur.get("releasing")
+                    and _same_release_identity(cur, snap)):
                 cur["last_error"] = v_detail or "核验未通过"
         return False
-    if not snap.get("center_released"):
+    if not snap.get("center_released") and lid:
         try:
             rel = _adapter_release_lease(lid, ep)
         except Exception as exc:
@@ -1372,13 +1825,16 @@ def _cold_release_once(lid: str, ep: int) -> bool:
             v_detail = str(exc)[:160]
         if rel is False:
             with _LOCK:
-                cur = _find_locked(lid, ep)
-                if cur is not None and cur.get("releasing"):
+                cur = _GROUPS.get(key)
+                if (cur is not None and cur.get("releasing")
+                        and _same_release_identity(cur, snap)):
                     cur["last_error"] = "中心释放失败: %s" % v_detail
             return False
     with _LOCK:
-        cur = _find_locked(lid, ep)
-        if cur is None or not cur.get("releasing") or _inflight(cur):
+        cur = _GROUPS.get(key)
+        if (cur is None or not cur.get("releasing") or _inflight(cur)
+                or cur.get("_evicting") or cur.get("_starting")
+                or not _same_release_identity(cur, snap)):
             return False
         cur["center_released"] = True
         cur["warm"] = False
@@ -1409,17 +1865,16 @@ def idle_release_sweep(now=None) -> None:
     cold_ready = []
     seen = set()
     with _LOCK:
-        for entry in list(_GROUPS.values()):
+        for key, entry in list(_GROUPS.items()):
             if not isinstance(entry, dict):
+                continue
+            if entry.get("_evicting") or entry.get("_starting"):
                 continue
             lid = str(entry.get("id") or "")
             try:
                 ep = int(entry.get("epoch") or 0)
             except (TypeError, ValueError):
                 continue
-            if not lid:
-                continue
-            key = (lid, ep)
             if entry.get("center_released") and entry.get("warm"):
                 if (entry.get("releasing") or entry.get("stopping")
                         or entry.get("release_pending")):
@@ -1429,7 +1884,8 @@ def idle_release_sweep(now=None) -> None:
                     continue
                 if warm_enabled or _inflight(entry):
                     continue
-                # 中心关闭 warm：卸载旧暖组（中心租约此前已释放）
+                # 中心关闭 warm：卸载旧暖组（中心租约此前已释放；
+                # 启动接管条目 id 为空也可按组键本地冷释放）
                 entry["warm"] = False
                 entry["warm_pending"] = False
                 _mark_cold_release_locked(entry, "warm_evict")
@@ -1454,11 +1910,14 @@ def idle_release_sweep(now=None) -> None:
                     cold_ready.append(key)
                 continue
             if entry.get("accepting") is False:
-                if entry.get("release_reason") == "config":
-                    _mark_cold_release_locked(entry, "config")
+                reason = entry.get("release_reason")
+                if reason in ("config", "start_failed"):
+                    _mark_cold_release_locked(entry, reason)
                     if key not in seen:
                         seen.add(key)
                         cold_ready.append(key)
+                continue
+            if not lid:
                 continue
             idle_since = entry.get("idle_since")
             if (isinstance(idle_since, bool)
@@ -1468,22 +1927,30 @@ def idle_release_sweep(now=None) -> None:
             if now_v - float(idle_since) < grace:
                 continue
             if warm_enabled:
-                warm_ready.append((lid, ep, float(idle_since)))
+                warm_ready.append((key, lid, ep, float(idle_since)))
             else:
                 _mark_cold_release_locked(entry, "idle")
                 if key not in seen:
                     seen.add(key)
                     cold_ready.append(key)
-    for lid, ep, idle_at in warm_ready:
+    for key, lid, ep, idle_at in warm_ready:
         try:
             _warm_release_current(lid, ep, idle_at=idle_at, now=now_v)
         except Exception:
             logger.warning("LLM 暖退租失败 %s:%s", lid, ep, exc_info=True)
-    for lid, ep in cold_ready:
+    for key in cold_ready:
         try:
-            _cold_release_once(lid, ep)
+            _cold_release_key(key)
         except Exception:
-            logger.warning("LLM 组释放异常 %s:%s", lid, ep, exc_info=True)
+            logger.warning("LLM 组释放异常 key=%s", key, exc_info=True)
+    with _LOCK:
+        orphan_keys = list(_ORPHANS.keys())
+    for lid, ep in orphan_keys:
+        try:
+            _release_orphan_once(lid, ep)
+        except Exception:
+            logger.warning("LLM 孤儿租约释放异常 %s:%s", lid, ep,
+                           exc_info=True)
     return None
 
 
@@ -1510,7 +1977,8 @@ def apply_yield_leases(entries) -> None:
         for entry in _GROUPS.values():
             if not isinstance(entry, dict):
                 continue
-            if (entry.get("stopping") or entry.get("releasing")
+            if (entry.get("_evicting") or entry.get("_starting")
+                    or entry.get("stopping") or entry.get("releasing")
                     or entry.get("release_pending")
                     or entry.get("center_released") or entry.get("warm")
                     or entry.get("warm_pending")):
@@ -1544,6 +2012,8 @@ def config_changed() -> None:
     with _LOCK:
         for key, entry in list(_GROUPS.items()):
             if not isinstance(entry, dict):
+                continue
+            if entry.get("_evicting") or entry.get("_starting"):
                 continue
             model = str(entry.get("model") or "")
             row = rows.get(model)
@@ -1584,10 +2054,13 @@ def status() -> dict:
     with _LOCK:
         groups = [_snapshot_group(entry) for entry in _GROUPS.values()
                   if isinstance(entry, dict)]
+        pending_releases = [copy.deepcopy(item)
+                            for item in _ORPHANS.values()]
     return {
         "domain": DOMAIN,
         "models": sorted(rows.keys()),
         "groups": groups,
+        "pending_releases": pending_releases,
         "keepalive_running": _keepalive_running(),
     }
 
