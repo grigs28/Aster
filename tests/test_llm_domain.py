@@ -650,6 +650,96 @@ def test_managed_gpu_pids_and_unit_files(env):
     ]
 
 
+def test_observe_after_restart_reflects_running_unit(env):
+    """BFF 重启后账本为空：心跳仍按调度表与 unit 实时状态上报。"""
+    env.set_models({"m1": _row(gpus=(2, 3))})
+    unit = "llm-a.service"
+    env.units.files = [{"name": unit, "state": "active"}]
+    env.units.states[unit] = "active"
+    env.units.declared[unit] = frozenset({2, 3})
+    env.units.idle[unit] = (0, 0)
+    env.units.actual[unit] = frozenset({2, 3})
+    assert llm_domain.status()["groups"] == []
+
+    entry = llm_domain.observe()["models"][0]
+    assert entry["loaded"] is True
+    assert entry["actual_gpus"] == [2, 3]
+    assert entry["available"] is True
+    assert entry["active"] == 0
+    assert entry["queue"] == 0
+    assert placement.parse_model_heartbeat(entry) is not None
+
+
+def test_evict_after_restart_stops_scheduled_unit(env):
+    """账本为空但调度表登记的 unit 在跑：按调度表驱逐，不依赖账本。"""
+    env.set_models({"m1": _row(gpus=(3,))})
+    assert llm_domain.status()["groups"] == []
+    env.log.clear()
+
+    ok, detail = llm_domain.evict_for_prepare([3], "IMG")
+    assert (ok, detail) == (True, "")
+    names = [c[0] for c in env.log]
+    assert "stop_and_confirm" in names
+    assert "release_verified" in names
+    assert names.index("stop_and_confirm") < names.index("release_verified")
+    stop = [c for c in env.log if c[0] == "stop_and_confirm"][0]
+    assert stop[2] == "llm-a.service"
+    verify = [c for c in env.log if c[0] == "release_verified"][0]
+    assert verify[2] == "llm-a.service"
+    assert verify[3] == (3,)
+    assert "release_lease" not in names
+
+
+def test_evict_fails_closed_when_llm_lease_active(env):
+    """该组仍有未退的 active 租约时不停止 unit，返回失败。"""
+    env.set_models({"m1": _row(gpus=(3,))})
+    _adopt(env)
+    assert llm_domain.status()["groups"]
+    env.log.clear()
+
+    ok, detail = llm_domain.evict_for_prepare([3], "IMG")
+    assert ok is False
+    assert "活跃租约" in detail
+    assert "stop_and_confirm" not in [c[0] for c in env.log]
+    assert "release_verified" not in [c[0] for c in env.log]
+
+
+def test_startup_adopts_running_unit_as_warm(env):
+    """startup 接管调度表里 active 的 unit 为已退租暖组。"""
+    env.set_models({"m1": _row(gpus=(2, 3))})
+    unit = "llm-a.service"
+    env.units.states[unit] = "active"
+    env.log.clear()
+
+    llm_domain.startup(start_thread=False)
+    g = env.group(model="m1")
+    assert g is not None
+    assert g["center_released"] is True
+    assert g["warm"] is True
+    assert g["accepting"] is False
+    assert llm_domain.warm_on_gpus([2, 3]) is True
+    names = [c[0] for c in env.log]
+    assert "unit_state" in names
+    assert "start" not in names
+    assert "stop_and_confirm" not in names
+
+
+def test_config_changed_adopts_running_unit_as_warm(env):
+    """config_changed 同样接管 active unit 为暖组。"""
+    env.set_models({"m1": _row(gpus=(2, 3))})
+    env.units.states["llm-a.service"] = "active"
+    assert llm_domain.status()["groups"] == []
+    env.log.clear()
+
+    llm_domain.config_changed()
+    g = env.group(model="m1")
+    assert g is not None
+    assert g["center_released"] is True
+    assert g["warm"] is True
+    assert g["accepting"] is False
+    assert "unit_state" in [c[0] for c in env.log]
+
+
 def test_keepalive_renews_active_lease(env):
     env.set_models({"m1": _row()})
     info = _adopt(env)

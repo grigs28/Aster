@@ -353,17 +353,6 @@ def _group_active_like(entry: dict) -> bool:
     return not entry.get("center_released")
 
 
-def _may_hold_unit(entry: dict) -> bool:
-    """条目可能仍占用 GPU unit（用于驱逐前筛选）；惰性已释放条目返回 False。"""
-    if (entry.get("releasing") or entry.get("stopping")
-            or entry.get("release_pending")):
-        return True
-    if (entry.get("center_released") and not entry.get("warm")
-            and not entry.get("warm_pending")):
-        return False
-    return True
-
-
 def _snapshot_group(entry: dict) -> dict:
     out = {}
     for key, val in entry.items():
@@ -498,10 +487,108 @@ def _keepalive_once() -> None:
             logger.warning("LLM 释放重试异常 %s:%s", lid, ep, exc_info=True)
 
 
-def startup(start_thread: bool = True) -> None:
-    """节点启动钩子：保活线程按 5 秒节拍续租与释放重试。
+def _adopt_running_units(rows: dict) -> int:
+    """接管调度表内当前 active 的 unit 为“已退租、warm、accepting=False”。
 
-    没有调度表时不启动线程；测试传 start_thread=False 可完全禁用线程。
+    BFF 重启后账本为空，但 systemd unit 可能仍在运行并占着显存；按调度表
+    逐行探测 unit 实时状态并建立暖组条目，供后续复用/驱逐/退租使用。
+    调度表为空或原语缺失时不探测任何 unit；只探测调度表登记过的 unit。
+    """
+    if not rows or _units() is None:
+        return 0
+    units = _units()
+    host = _host()
+    adopted = 0
+    for model in sorted(rows):
+        row = rows[model]
+        try:
+            state = units.unit_state(host, row["unit"])
+        except Exception:
+            state = "unknown"
+        if state != "active":
+            continue
+        key = _group_key(model, row["gpus"])
+        with _LOCK:
+            same_unit = [
+                e for e in _GROUPS.values()
+                if isinstance(e, dict)
+                and str(e.get("unit") or "") == row["unit"]]
+            if any(e.get("releasing") or e.get("stopping")
+                   or e.get("release_pending") for e in same_unit):
+                continue
+            if any(not e.get("center_released") and not e.get("warm")
+                   for e in same_unit):
+                continue  # 已有未退的活跃租约，不接管为暖组
+            cur = _GROUPS.get(key)
+            if cur is not None and cur.get("warm") \
+                    and cur.get("center_released"):
+                cur["unit"] = row["unit"]
+                cur["kind"] = row["kind"]
+                cur["port"] = row["port"]
+                cur["health_path"] = row["health_path"]
+                cur["group_id"] = row["group_id"]
+                continue
+            if cur is not None:
+                # 惰性/已释放条目：接管为暖组
+                cur["center_released"] = True
+                cur["warm"] = True
+                cur["warm_pending"] = False
+                cur["accepting"] = False
+                cur["stopping"] = False
+                cur["releasing"] = False
+                cur["release_pending"] = False
+                cur["release_reason"] = None
+                cur["yielding"] = False
+                cur["yielding_to"] = None
+                cur.pop("_yield_prev_accepting", None)
+                cur["idle_since"] = None
+                cur["last_error"] = ""
+                cur["users"] = 0
+                cur["active"] = 0
+                cur["unit"] = row["unit"]
+                cur["kind"] = row["kind"]
+                cur["port"] = row["port"]
+                cur["health_path"] = row["health_path"]
+                cur["group_id"] = row["group_id"]
+                adopted += 1
+                continue
+            _GROUPS[key] = {
+                "id": "",
+                "epoch": 0,
+                "expires": 0.0,
+                "gpus": list(row["gpus"]),
+                "model": model,
+                "unit": row["unit"],
+                "users": 0,
+                "active": 0,
+                "accepting": False,
+                "idle_since": None,
+                "stopping": False,
+                "releasing": False,
+                "release_pending": False,
+                "release_reason": None,
+                "center_released": True,
+                "warm": True,
+                "warm_pending": False,
+                "yielding": False,
+                "yielding_to": None,
+                "group_id": row["group_id"],
+                "kind": row["kind"],
+                "port": row["port"],
+                "health_path": row["health_path"],
+                "last_error": "",
+            }
+            adopted += 1
+    if adopted:
+        logger.info("LLM 域接管运行中的 unit %d 个为暖组", adopted)
+    return adopted
+
+
+def startup(start_thread: bool = True) -> None:
+    """节点启动钩子：接管运行中的 unit，并按 5 秒节拍保活续租/释放重试。
+
+    没有调度表时不探测 unit、不启动线程；测试传 start_thread=False 可完全
+    禁用线程。
     """
     global _STARTED, _THREAD_ENABLED
     _STARTED = True
@@ -509,6 +596,7 @@ def startup(start_thread: bool = True) -> None:
     rows = _rows()
     if not rows:
         return
+    _adopt_running_units(rows)
     _maybe_start_keepalive(rows)
 
 
@@ -594,13 +682,9 @@ def observe():
                         and int(g) >= 0})
                 except Exception:
                     actual_list = []
-            ready = False
-            try:
-                ready = bool(units.is_ready(host, row["port"],
-                                            row["health_path"], 2.0))
-            except Exception:
-                ready = False
-            loaded = bool(ready and actual is not None
+            # 以 unit 实时状态判定已加载：active 且实际占用卡恰好等于组卡；
+            # 不依赖账本里是否存在条目（BFF 重启后账本为空仍需如实上报）。
+            loaded = bool(actual is not None
                           and set(actual_list) == set(gpus))
         entries.append({
             "model": model,
@@ -798,14 +882,55 @@ def has_active_same_domain_group(gpus) -> bool:
 # ==================== 驱逐（别的域 prepare 时卸载 LLM unit） ====================
 
 
+def _matching_ledger_entries_locked(row: dict, model: str) -> list:
+    """返回调度表行对应的账本条目（按 unit 或 (model,gpus) 匹配）。"""
+    unit = str(row.get("unit") or "")
+    gpus = list(row.get("gpus") or [])
+    out = []
+    for entry in _GROUPS.values():
+        if not isinstance(entry, dict):
+            continue
+        same_unit = str(entry.get("unit") or "") == unit and unit
+        same_key = (str(entry.get("model") or "") == str(model)
+                    and sorted(int(g) for g in (entry.get("gpus") or [])
+                               if not isinstance(g, bool)) == gpus)
+        if same_unit or same_key:
+            out.append(entry)
+    return out
+
+
+def _finalize_evicted_entries_locked(entries: list) -> None:
+    for cur in entries:
+        cur["users"] = 0
+        cur["active"] = 0
+        cur["accepting"] = False
+        cur["stopping"] = False
+        cur["releasing"] = False
+        cur["release_pending"] = False
+        cur["warm"] = False
+        cur["warm_pending"] = False
+        cur["center_released"] = True
+        cur["idle_since"] = None
+        cur["yielding"] = False
+        cur["yielding_to"] = None
+        cur.pop("_yield_prev_accepting", None)
+        cur["release_reason"] = None
+        cur["last_error"] = ""
+
+
 def evict_for_prepare(target_gpus, dom, model=None):
     """目标卡准备给 dom 使用前卸载相交的 LLM unit，返回 (ok, detail)。
 
-    - dom != "LLM"：停掉与目标卡相交的全部 LLM unit 并核验显存回基线；
-    - dom == "LLM"：只停同卡组上另一个模型的 unit，不停请求模型自己的
-      unit（``model`` 给出请求模型；缺省时若交集内恰有一个活跃租约组，
-      以该组模型为请求模型）。
-    任何一步失败都返回 ``(False, 中文说明)``，不放行。
+    以调度表 + unit 实时动作为准（账本只是加速缓存，BFF 重启后账本为空也要
+    能驱逐已登记且仍在运行的 unit）：
+    - 遍历调度表里 gpus 与目标卡相交的模型行；``dom == "LLM"`` 时跳过请求
+      模型自己的 unit（``model`` 给出请求模型；缺省时若交集内账本恰有一个
+      活跃租约组，以该组模型为请求模型）；
+    - 命中 unit 在账本里仍有未退的 active 租约时不停止，返回
+      ``(False, "LLM 仍有活跃租约")``；
+    - 否则 `stop_and_confirm` 再 `release_verified`，任一失败返回
+      ``(False, 中文说明)``，不放行。
+    只处理调度表登记的 unit；调度表为空时不探测任何 unit。
     """
     target = _target_set(target_gpus)
     if not target:
@@ -813,51 +938,52 @@ def evict_for_prepare(target_gpus, dom, model=None):
     units = _units()
     if units is None:
         return (True, "")
+    rows = _rows()
+    if not rows:
+        return (True, "")
     dom_s = str(dom or "").strip().upper()
-    candidates = []
-    with _LOCK:
-        keep_model = None
+    keep_model = None
+    if dom_s == DOMAIN:
         if isinstance(model, str) and model.strip():
             keep_model = model.strip()
-        if dom_s == DOMAIN and keep_model is None:
-            active_models = set()
-            for entry in _GROUPS.values():
-                if not isinstance(entry, dict) or not _may_hold_unit(entry):
-                    continue
-                if not _gpus_intersect(entry, target):
-                    continue
+        else:
+            with _LOCK:
+                active_models = set()
+                for entry in _GROUPS.values():
+                    if not isinstance(entry, dict):
+                        continue
+                    if not _gpus_intersect(entry, target):
+                        continue
+                    if (not entry.get("center_released")
+                            and not entry.get("warm")):
+                        active_models.add(str(entry.get("model") or ""))
+                if len(active_models) == 1:
+                    keep_model = next(iter(active_models))
+    candidates = []
+    for row_model in sorted(rows):
+        row = rows[row_model]
+        if not (set(row["gpus"]) & target):
+            continue
+        if dom_s == DOMAIN and keep_model is not None \
+                and row_model == keep_model:
+            continue
+        candidates.append((row_model, row))
+    if not candidates:
+        return (True, "")
+
+    # 先整体核对活跃租约（fail-closed）：任一命中 unit 仍有未退 active 租约，
+    # 任何 unit 都不停，直接返回失败。
+    with _LOCK:
+        for row_model, row in candidates:
+            for entry in _matching_ledger_entries_locked(row, row_model):
                 if (not entry.get("center_released")
-                        and not entry.get("warm")
-                        and not entry.get("releasing")
-                        and not entry.get("stopping")):
-                    active_models.add(str(entry.get("model") or ""))
-            if len(active_models) == 1:
-                keep_model = next(iter(active_models))
-        for key, entry in list(_GROUPS.items()):
-            if not isinstance(entry, dict) or not _may_hold_unit(entry):
-                continue
-            if not _gpus_intersect(entry, target):
-                continue
-            if (dom_s == DOMAIN and keep_model is not None
-                    and str(entry.get("model") or "") == keep_model):
-                continue
-            prev_accepting = bool(entry.get("accepting", True))
-            entry["accepting"] = False
-            candidates.append({
-                "key": key,
-                "id": str(entry.get("id") or ""),
-                "epoch": int(entry.get("epoch") or 0),
-                "unit": str(entry.get("unit") or ""),
-                "gpus": list(entry.get("gpus") or []),
-                "prev_accepting": prev_accepting,
-                "center_released": bool(entry.get("center_released")),
-            })
+                        and not entry.get("warm")):
+                    return (False, "LLM 仍有活跃租约")
 
     host = _host()
-    for cand in candidates:
-        key = cand["key"]
-        unit = cand["unit"]
-        gpus = cand["gpus"]
+    for row_model, row in candidates:
+        unit = str(row["unit"])
+        gpus = list(row["gpus"])
         try:
             stop_ok = bool(units.stop_and_confirm(host, unit,
                                                   STOP_TIMEOUT_S))
@@ -866,13 +992,11 @@ def evict_for_prepare(target_gpus, dom, model=None):
             stop_ok = False
         if not stop_ok:
             with _LOCK:
-                cur = _GROUPS.get(key)
-                if cur is not None:
-                    cur["accepting"] = cand["prev_accepting"]
-                    cur["last_error"] = "停止失败: %s" % unit
+                for entry in _matching_ledger_entries_locked(row, row_model):
+                    entry["last_error"] = "停止失败: %s" % unit
             return (False, "LLM unit %s 停止失败" % unit)
         try:
-            verified = units.release_verified(host, unit, list(gpus),
+            verified = units.release_verified(host, unit, gpus,
                                               _vram_release_mb())
         except Exception as exc:
             verified = (False, str(exc))
@@ -882,45 +1006,15 @@ def evict_for_prepare(target_gpus, dom, model=None):
         v_detail = str(verified[1] or "")
         if not v_ok:
             with _LOCK:
-                cur = _GROUPS.get(key)
-                if cur is not None:
-                    cur["accepting"] = cand["prev_accepting"]
-                    cur["last_error"] = v_detail or "核验未通过"
+                for entry in _matching_ledger_entries_locked(row, row_model):
+                    entry["last_error"] = v_detail or "核验未通过"
             detail = "LLM unit %s 卸载核验未通过" % unit
             if v_detail:
                 detail += "：%s" % v_detail
             return (False, detail)
-        if cand["id"] and not cand["center_released"]:
-            try:
-                rel = _adapter_release_lease(cand["id"], cand["epoch"])
-            except Exception as exc:
-                rel = False
-                v_detail = str(exc)[:160]
-            if rel is False:
-                with _LOCK:
-                    cur = _GROUPS.get(key)
-                    if cur is not None:
-                        cur["accepting"] = cand["prev_accepting"]
-                        cur["last_error"] = "中心释放失败: %s" % v_detail
-                return (False, "LLM unit %s 停止后中心租约释放失败" % unit)
         with _LOCK:
-            cur = _GROUPS.get(key)
-            if cur is not None:
-                cur["users"] = 0
-                cur["active"] = 0
-                cur["accepting"] = False
-                cur["stopping"] = False
-                cur["releasing"] = False
-                cur["release_pending"] = False
-                cur["warm"] = False
-                cur["warm_pending"] = False
-                cur["center_released"] = True
-                cur["idle_since"] = None
-                cur["yielding"] = False
-                cur["yielding_to"] = None
-                cur.pop("_yield_prev_accepting", None)
-                cur["release_reason"] = None
-                cur["last_error"] = ""
+            entries = _matching_ledger_entries_locked(row, row_model)
+            _finalize_evicted_entries_locked(entries)
     return (True, "")
 
 
@@ -1477,6 +1571,7 @@ def config_changed() -> None:
             entry["yielding_to"] = None
             entry.pop("_yield_prev_accepting", None)
             _mark_cold_release_locked(entry, "config")
+    _adopt_running_units(rows)
     _maybe_start_keepalive(rows)
 
 
