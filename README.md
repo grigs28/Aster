@@ -1,5 +1,7 @@
 # Aster（原 ImageHub）
 
+> 2026-12-26：**0.41.3 已部署 50/71/70（代码 HEAD `fec7e35`，`APP_VERSION=0.41.3`/`APP_BUILD=2026-12-26`）**：LLM 专用入口（8444/8089）**apikey 可空**——调用方不需要 API Key（含 `/health`、`/v1/models`），仍受匿名并发/来源磁盘配额与部署闸门约束；unit 自身需要的 API Key 在模型行 `apikey` 配置（可空），节点转发与内部探测注入 `Authorization: Bearer` + `x-api-key`；UI 新增 API Key 列；8443/8088 原接口鉴权不变。三机同窗更新 `app.py`/`index.html`/`llm_schema.py`/`llm_unit.py`/`llm_domain.py`（备份 `*.bak-20261226-0.41.2-before-fec7e35`），中心 version=0.41.3、节点 online、drain=false；LLM+放置 361 passed、完整回归 `10 failed / 2555 passed`（既有基线）。详见 NOTICE 与 `docs/LLM域接入实施与部署-2026-12-26.md` §7.7。
+
 > 2026-12-26：**0.41.2 已部署 50/71/70（代码 HEAD `83b2c8b`，`APP_VERSION=0.41.2`/`APP_BUILD=2026-12-26`）**：修正 LLM 域语义——卡数=`len(gpus)`（卡组由几张 GPU 组成）、**每卡组 worker 数固定 1**（该卡组加载 1 个模型实例）、并发数=模型最大并发 max num（调度容量/work 数）、退租与显存核验按卡数整组处理；放置新增 LLM 分支并拒绝半组/畸形行，其它域不变。三机同窗更新 `app.py`/`index.html`/`llm_schema.py`/`placement.py`/`llm_domain.py`（备份 `*.bak-20261226-0.41.1-before-83b2c8b`），中心 version=0.41.2、节点 online、drain=false；LLM 全套 335 passed、完整回归 `10 failed / 2550 passed`（既有基线）。详见 NOTICE 与 `docs/LLM域接入实施与部署-2026-12-26.md` §7.6。
 
 > 2026-12-26：**0.41.1 已部署 50/71/70（代码 HEAD `3909d0f`，`APP_VERSION=0.41.1`/`APP_BUILD=2026-12-26`）**：LLM 服务器抽屉页签补只读“卡数”列（= 已选 GPU 张数，随 GPU 勾选实时联动；空表 colspan 同步），保存 payload 不变；LLM 全套 335 passed。维护窗口同一 `/tmp/aster-win-llm.WSpHsL`，三机仅更新 `app.py`/`index.html`（备份 `*.bak-20261226-0.41.0-before-3909d0f`），中心 version=0.41.1、节点 online、drain=false。详见 NOTICE 与 `docs/LLM域接入实施与部署-2026-12-26.md` §7.5。

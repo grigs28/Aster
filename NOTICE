@@ -1,5 +1,12 @@
 ImageHub
 
+2026-12-26  v0.41.3 LLM 入口 apikey 可空 + 模型行可选 unit API Key：
+- 需求：用户明确“不要 apikey”/“apikey 可空”/“在配置时配置，可空”——调用 LLM 专用入口（8444/8089）不需要调用方 API Key；unit 自身需要的 API Key 在 LLM 模型行配置里填写，可留空。
+- 实现：① LLM 专用入口（`X-Aster-Entry: llm`，仅 nginx 8444/8089 注入）不再校验调用方凭据（空/无/任意 Authorization 均放行，含 `/health`、`GET …/models`），恒按匿名 owner `llm-entry:anonymous` 走匿名并发/来源磁盘配额与部署闸门；8443/8088 原有接口鉴权不变。② 模型行新增可选 `apikey`（空/省略不落键；非空 strip 后仅可见 ASCII、≤512），中心保存/下发/清空，节点 `_row_view` 读取；转发到 unit 时非空则覆盖客户端 `Authorization`/`x-api-key` 并注入 `Authorization: Bearer <apikey>` 与 `x-api-key: <apikey>`，空则保持客户端头；节点内部探测 `idle_counts`（`/metrics`）/`is_ready`（`health_path`）/`start` 同样携带配置的 apikey（非空时），确保鉴权型 unit 可启动、判空闲与退租。③ UI LLM 页签新增 API Key 列（password，占位“可空”），读取/保存/清空；空不写入 payload；页签说明更新。
+- 版本：`APP_VERSION=0.41.3`、`APP_BUILD=2026-12-26`；测试同步（入口匿名/任意 Authorization、apikey 校验/清空/下发、节点注入覆盖与探测携带、UI 读取/清空、e2e/假 units 签名）。
+- 审查/测试：独立审查 Needs fixes（文档口径、内部探测未带 apikey、入口带有效凭据绕过匿名配额、nginx 防伪造核对）→ 已全部修复；LLM+放置 361 passed；完整回归 `10 failed / 2555 passed / 700 subtests`（10 项既有基线）。
+- 部署：2026-12-26 维护窗口 `/tmp/aster-win-llm.WSpHsL`，engage --no-ocr-block → 71/70/50 同窗更新 `app.py`、`index.html`、`llm_schema.py`、`llm_unit.py`、`llm_domain.py`（备份 `*.bak-20261226-0.41.2-before-fec7e35`）→ 重启 → release；三机 5 文件哈希一致（`app.py` `5509587e...` 等，详见部署文档 §7.7）；中心 version=0.41.3/2026-12-26；验收无凭据 `8444 /health` 200、`/v1/models` 200（含已登记 `meta_muse-glimmer-1.5-30b`）、`8089 /health` 200，节点 online、drain=false。
+
 2026-12-26  v0.41.2 修正 LLM 域 workers/并发/卡数语义（用户口径）：
 - 口径：LLM 模型行 `cards=len(gpus)` 为卡数（一个卡组由几张 GPU 组成，如卡数 2=1 个卡组 2 张 GPU）；**每卡组 worker 数固定 1**（该卡组加载 1 个模型实例，不再是 `ceil(并发/卡数)`）；`concurrency` 为用户填写的模型最大并发 **max num**，作为调度容量/work 数（`effective_workers=min(group_capacity, 心跳 workers)=concurrency`）；**退租与显存核验按卡数整组处理**，不按 worker 拆分。
 - 实现：`llm_schema.clean_row` 派生 `workers=1`、`workers_map` 覆盖卡组全部 GPU 且首卡 1 其余 0（满足 placement 逐卡键/总和约束）；`placement.group_candidates` 增加 LLM 分支：资格按完整 `gpus` 卡组，缺任一卡不授予半组，拒绝 `cards != len(gpus)` 畸形行，组 `workers=1`、`capacity=concurrency`、`workers_map` 首卡 1 其余 0；其它域计算逐行不变；`llm_domain._group_workers` 固定返回 1（adopt payload workers=1，与中心 profile 匹配），心跳仍上报 `concurrency`；租约仍为 canonical 域级形状（按卡集），驱逐/显存核验未改仍按 `gpus` 整组。UI 文案更新为“每卡组 worker 数固定 1（加载 1 个模型实例），并发数=max num；退租与显存核验按卡数整组处理”。
