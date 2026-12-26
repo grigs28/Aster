@@ -67,7 +67,7 @@
 
 | 文档 | 内容 |
 |---|---|
-| [LLM域接入方案研究](LLM域接入方案研究-2026-12-26.md) | **研究稿（2026-12-26，未实施，无代码/版本变更）**：把 LLM 做成第 7 个受管域。核心三样：调度表（中心配置里 LLM 域的模型行，一行 = 一个模型 = 一个 systemd unit，`gpus` 就是“这组卡归哪个 unit”的标记）、域级租约同组互斥、节点独立模块按调度表启停 unit；“务必按调度表执行”靠启动前比对加运行后核验；规则为空闲只退租不卸载（调度表 `kind=vllm` 的 unit 由 LLM 域读 `/metrics` 确定空闲，其它类型由 systemd 回报状态）、别的租约要这组卡时才卸载、停不掉就 kill、核验卡组显存回基线；含三种控制方式比较、中心界面要求（选服务器后文本框可选可输 unit 文件名、非 vLLM 的回报要求文案）、接口（LLM 专用端口、Aster 原样转发、不登记路径；入口规则、不同 unit 按 `kind` 处理、50 上 nginx/SELinux/防火墙上线前提）、71 GPU0 MinerU 优先让路、改动规模、风险与已定/待定事项（已定：GPU 全局可选、非必要不选 GPU2/3；LLM 走专用端口原样转发（含 rerank/embeddings/Anthropic）；unit 文件由管理员落盘在 `/etc/systemd/system/`、中心可选可输；非 vLLM 由 systemd 回报且需 unit 侧配合改造；LLM 参与 71 GPU0 让路） |
+| [LLM域接入方案研究](LLM域接入方案研究-2026-12-26.md) | **研究稿（2026-12-26，未实施，无代码/版本变更）**：把 LLM 做成第 7 个受管域。核心三样：调度表（中心配置里 LLM 域的模型行，一行 = 一个模型 = 一个 systemd unit，`gpus` 就是“这组卡归哪个 unit”的标记）、域级租约同组互斥、节点独立模块按调度表启停 unit；“务必按调度表执行”靠启动前比对加运行后核验；规则为空闲只退租不卸载（调度表 `kind=vllm` 的 unit 由 LLM 域读 `/metrics` 确定空闲，其它类型由 systemd 回报状态）、别的租约要这组卡时才卸载、停不掉就 kill、核验卡组显存回基线；含三种控制方式比较、中心界面要求（选服务器后文本框可选可输 unit 文件名、非 vLLM 的回报要求文案）、接口（LLM 专用端口 8444、Aster 原样转发、不登记路径；入口规则、拒绝名单、HTTP 入口、不同 unit 按 `kind` 处理、50 上 nginx/SELinux/防火墙上线前提）、71 GPU0 MinerU 优先让路（在途归零即退租）、改动规模、风险与已定/待定事项（已定：GPU 全局可选、非必要不选 GPU2/3；LLM 走专用端口 8444 原样转发（含 rerank/embeddings/Anthropic）、默认透传加拒绝名单、入口支持 HTTP；unit 文件由管理员落盘在 `/etc/systemd/system/`、中心可选可输；非 vLLM 由 systemd 回报且需 unit 侧配合改造；LLM 参与 71 GPU0 让路） |
 | [LLM域接入调研附录](LLM域接入调研附录-2026-12-26.md) | 两份逐行调研底稿（行号对 0.40.36 HEAD `c5767d6` 核对）：A 中心/节点新增域触碰点清单（域集合常量、模型行 schema、`/api/cluster/config` 下发结构、请求取 model、域级租约与 warm、九类触碰点、模型心跳契约）；B 节点 systemd 控制能力与缺口（Agent `svc.*` 语义与清单签名、comfyui-h3 可复用函数、GPU 进程归属判定链、空闲退租骨架、最小改动路径与风险点） |
 
 ## 视频（H3 / Raylight / Kandinsky）
