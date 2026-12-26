@@ -1199,3 +1199,324 @@ def test_keepalive_renew_4xx_stops_accepting_and_cold_releases(env):
     g = env.group(model="m1")
     assert g["center_released"] is True
     assert g["releasing"] is False
+
+
+def test_config_removed_during_cold_start_releases_old_unit(env):
+    """A：冷启动期间移除模型，启动成功尊重待释放意图并释放旧 unit。"""
+    env.set_models({"m1": _row()})
+    gate = threading.Event()
+    env.units.start_gate = gate
+    env.units.start_started.clear()
+    result = {}
+
+    def run_first():
+        try:
+            result["info"] = llm_domain.adopt_placement(
+                "m1", "plc_1", "req-1", "att-1")
+        except Exception as exc:  # pragma: no cover
+            result["err"] = exc
+
+    t = threading.Thread(target=run_first, daemon=True)
+    t.start()
+    try:
+        assert env.units.start_started.wait(3.0)
+        env.set_models({})
+        llm_domain.config_changed()
+        g = env.group(model="m1")
+        assert g["starting"] is True
+        assert g["accepting"] is False
+        assert g["release_reason"] == "config"
+        assert g["releasing"] is False  # 只登记意图，不提前置 releasing
+    finally:
+        gate.set()
+        t.join(3.0)
+    assert not t.is_alive()
+    info = result.get("info")
+    assert info is not None and info["lease_id"] == "L1"
+    g = env.group(model="m1")
+    assert g["starting"] is False
+    assert g["accepting"] is False  # 不把 accepting 置回 True
+    assert g["release_reason"] == "config"
+    assert g["unit"] == "llm-a.service"
+    assert g["warm"] is False
+
+    llm_domain.end_request(info["lease_id"], info["epoch"])
+    env.log.clear()
+    env.adapter.release_calls.clear()
+    llm_domain.idle_release_sweep(now=env.adapter.now_value)
+    names = [c[0] for c in env.log]
+    assert "stop_and_confirm" in names
+    assert "release_verified" in names
+    stop = [c for c in env.log if c[0] == "stop_and_confirm"][0]
+    assert stop[2] == "llm-a.service"
+    assert env.adapter.release_calls == [("L1", 1)]
+    g = env.group(model="m1")
+    assert g["center_released"] is True
+    assert g["releasing"] is False
+
+
+def test_unit_renamed_during_cold_start_releases_old_unit(env):
+    """A：冷启动期间同键改 unit，旧 unit 被标为待释放而非被新配置覆盖。"""
+    env.set_models({"m1": _row(unit="llm-a.service")})
+    gate = threading.Event()
+    env.units.start_gate = gate
+    env.units.start_started.clear()
+    result = {}
+
+    def run_first():
+        try:
+            result["info"] = llm_domain.adopt_placement(
+                "m1", "plc_1", "req-1", "att-1")
+        except Exception as exc:  # pragma: no cover
+            result["err"] = exc
+
+    t = threading.Thread(target=run_first, daemon=True)
+    t.start()
+    try:
+        assert env.units.start_started.wait(3.0)
+        env.set_models({"m1": _row(unit="llm-b.service")})
+        env.units.states["llm-b.service"] = "active"
+        env.log.clear()
+        llm_domain.config_changed()
+        g = env.group(model="m1")
+        assert g["unit"] == "llm-a.service"
+        assert g["starting"] is True
+        assert g["accepting"] is False
+        assert g["release_reason"] == "config"
+    finally:
+        gate.set()
+        t.join(3.0)
+    assert not t.is_alive()
+    info = result.get("info")
+    assert info is not None and info["lease_id"] == "L1"
+    g = env.group(model="m1")
+    assert g["unit"] == "llm-a.service"
+    assert g["warm"] is False
+    assert g["accepting"] is False
+    assert g["release_reason"] == "config"
+
+    llm_domain.end_request(info["lease_id"], info["epoch"])
+    env.log.clear()
+    env.adapter.release_calls.clear()
+    llm_domain.idle_release_sweep(now=env.adapter.now_value)
+    stops = [c for c in env.log if c[0] == "stop_and_confirm"]
+    assert [c[2] for c in stops] == ["llm-a.service"]
+    assert env.adapter.release_calls == [("L1", 1)]
+    g = env.group(model="m1")
+    assert g["center_released"] is True
+    assert g["releasing"] is False
+
+
+def test_shared_lease_released_once_by_last_holder(env):
+    """B：共享租约（同卡组不同模型）由最后一个持有者做那一次中心释放。"""
+    env.set_models({
+        "m1": _row(unit="llm-a.service", gpus=[2, 3]),
+        "m2": _row(unit="llm-b.service", gpus=[2, 3]),
+    })
+    env.units.states["llm-a.service"] = "active"
+    env.units.states["llm-b.service"] = "active"
+    env.adapter.warm = False
+    env.adapter.grace = 15.0
+    env.adapter.now_value = 1000.0
+
+    info1 = llm_domain.adopt_placement("m1", "plc_1", "req-1", "att-1")
+    info2 = llm_domain.adopt_placement("m2", "plc_2", "req-2", "att-2")
+    assert info1["lease_id"] == info2["lease_id"] == "L1"
+    assert info1["epoch"] == info2["epoch"] == 1
+
+    # 第一个持有者归零并冷退租：另一条目仍持有同租约，不调中心释放
+    llm_domain.end_request("L1", 1)
+    assert env.group(model="m1")["users"] == 0
+    assert env.group(model="m2")["users"] == 1
+    env.log.clear()
+    env.adapter.release_calls.clear()
+    llm_domain.idle_release_sweep(now=1015.0)
+    assert env.adapter.release_calls == []
+    g1 = env.group(model="m1")
+    g2 = env.group(model="m2")
+    assert g1["center_released"] is True
+    assert g1["releasing"] is False
+    assert g2["center_released"] is False
+
+    # 最后一个持有者释放时才调用中心 release 一次
+    llm_domain.end_request("L1", 1)
+    assert env.group(model="m2")["users"] == 0
+    env.log.clear()
+    env.adapter.release_calls.clear()
+    llm_domain.idle_release_sweep(now=1015.0)
+    assert env.adapter.release_calls == [("L1", 1)]
+    g2 = env.group(model="m2")
+    assert g2["center_released"] is True
+    assert g2["releasing"] is False
+
+
+def test_keepalive_renew_non_revoked_errors_do_not_change_state(env):
+    """C：401/429/500/网络错误不改状态，下一拍重试。"""
+    env.set_models({"m1": _row()})
+    info = _adopt(env)
+    for err in ((401, "unauthorized"), (429, "rate limited"),
+                (500, "server error"), TimeoutError("network down")):
+        env.adapter.errors["/api/cluster/lease/renew"] = err
+        env.log.clear()
+        env.adapter.release_calls.clear()
+        llm_domain._keepalive_once()
+        g = env.group(model="m1")
+        assert g["accepting"] is True
+        assert g["releasing"] is False
+        assert g["stopping"] is False
+        assert g["center_released"] is False
+        assert g["users"] == 1 and g["active"] == 1
+        assert g["release_reason"] is None
+        assert g["id"] == info["lease_id"]
+        assert _unit_calls(env.log) == []
+        assert env.adapter.release_calls == []
+
+
+def test_keepalive_renew_409_does_not_tear_unit(env):
+    """C：409 先按当前 epoch 重试确认，不立即拆 unit 或改状态。"""
+    env.set_models({"m1": _row()})
+    info = _adopt(env)
+    env.adapter.errors["/api/cluster/lease/renew"] = (409, "epoch conflict")
+    env.log.clear()
+    env.adapter.lease_post_calls.clear()
+    env.adapter.release_calls.clear()
+    llm_domain._keepalive_once()
+    g = env.group(model="m1")
+    assert g["accepting"] is True
+    assert g["releasing"] is False
+    assert g["center_released"] is False
+    assert g["users"] == 1 and g["active"] == 1
+    assert g["id"] == info["lease_id"]
+    assert _unit_calls(env.log) == []
+    assert env.adapter.release_calls == []
+    renews = [c for c in env.adapter.lease_post_calls
+              if c[0] == "/api/cluster/lease/renew"]
+    assert len(renews) >= 1
+    assert renews[-1][1]["epoch"] == info["epoch"]
+
+
+def test_keepalive_renews_while_starting_and_revoked_applies_after_start(env):
+    """E：启动期间照常续租；撤销只记录，启动收敛后才停止接单并冷退租。"""
+    env.set_models({"m1": _row()})
+    gate = threading.Event()
+    env.units.start_gate = gate
+    env.units.start_started.clear()
+    result = {}
+
+    def run_first():
+        try:
+            result["info"] = llm_domain.adopt_placement(
+                "m1", "plc_1", "req-1", "att-1")
+        except Exception as exc:  # pragma: no cover
+            result["err"] = exc
+
+    t = threading.Thread(target=run_first, daemon=True)
+    t.start()
+    try:
+        assert env.units.start_started.wait(3.0)
+        g = env.group(model="m1")
+        assert g["starting"] is True
+        env.adapter.lease_post_calls.clear()
+        llm_domain._keepalive_once()
+        renews = [c for c in env.adapter.lease_post_calls
+                  if c[0] == "/api/cluster/lease/renew"]
+        assert len(renews) == 1
+        assert renews[0][1]["lease_id"] == "L1"
+        assert renews[0][1]["epoch"] == 1
+
+        # 启动期间续租返回 404：只记录，不立即拆/释放
+        env.adapter.errors["/api/cluster/lease/renew"] = (404, "revoked")
+        env.log.clear()
+        env.adapter.release_calls.clear()
+        llm_domain._keepalive_once()
+        g = env.group(model="m1")
+        assert g["starting"] is True
+        assert g["releasing"] is False
+        assert _unit_calls(env.log) == []
+        assert env.adapter.release_calls == []
+    finally:
+        gate.set()
+        t.join(3.0)
+    assert not t.is_alive()
+    info = result.get("info")
+    assert info is not None and info["lease_id"] == "L1"
+    env.adapter.errors.pop("/api/cluster/lease/renew", None)
+    g = env.group(model="m1")
+    assert g["starting"] is False
+    assert g["accepting"] is False
+    assert g["releasing"] is True
+    assert g["release_reason"] == "revoked"
+
+    llm_domain.end_request(info["lease_id"], info["epoch"])
+    env.log.clear()
+    env.adapter.release_calls.clear()
+    llm_domain.idle_release_sweep(now=env.adapter.now_value)
+    assert env.adapter.release_calls == [("L1", 1)]
+    g = env.group(model="m1")
+    assert g["center_released"] is True
+    assert g["releasing"] is False
+
+
+def test_evict_marking_early_return_rolls_back(env, monkeypatch):
+    """D：标记循环早返回时回滚已置的驱逐标记。"""
+    env.set_models({
+        "m0": _row(unit="llm-a.service", gpus=[0, 1], port=8000),
+        "m1": _row(unit="llm-b.service", gpus=[2, 3], port=8001),
+    })
+    env.units.states["llm-a.service"] = "active"
+    env.units.states["llm-b.service"] = "active"
+    _warm_group(env, model="m0")
+    _warm_group(env, model="m1")
+    orig = llm_domain._matching_ledger_entries_locked
+
+    def fake_match(row, model):
+        if model == "m1":
+            return []
+        return orig(row, model)
+
+    monkeypatch.setattr(llm_domain, "_matching_ledger_entries_locked",
+                        fake_match)
+    env.log.clear()
+    ok, detail = llm_domain.evict_for_prepare([0, 1, 2, 3], "IMG")
+    assert ok is False
+    assert "无法标记" in detail
+    for model in ("m0", "m1"):
+        g = env.group(model=model)
+        assert g["evicting"] is False
+        assert g["warm"] is True
+        assert g["accepting"] is False
+    assert _unit_calls(env.log) == []
+
+
+def test_evict_marking_exception_rolls_back(env, monkeypatch):
+    """D：标记循环意外异常时回滚已置的驱逐标记。"""
+    env.set_models({
+        "m0": _row(unit="llm-a.service", gpus=[0, 1], port=8000),
+        "m1": _row(unit="llm-b.service", gpus=[2, 3], port=8001),
+    })
+    env.units.states["llm-a.service"] = "active"
+    env.units.states["llm-b.service"] = "active"
+    _warm_group(env, model="m0")
+    _warm_group(env, model="m1")
+    orig = llm_domain._matching_ledger_entries_locked
+    calls = {"m1": 0}
+
+    def fake_match(row, model):
+        if model == "m1":
+            calls["m1"] += 1
+            if calls["m1"] >= 2:  # 预检通过后，标记阶段抛异常
+                raise RuntimeError("boom")
+        return orig(row, model)
+
+    monkeypatch.setattr(llm_domain, "_matching_ledger_entries_locked",
+                        fake_match)
+    env.log.clear()
+    ok, detail = llm_domain.evict_for_prepare([0, 1, 2, 3], "IMG")
+    assert ok is False
+    assert "标记异常" in detail
+    for model in ("m0", "m1"):
+        g = env.group(model=model)
+        assert g["evicting"] is False
+        assert g["warm"] is True
+        assert g["accepting"] is False
+    assert _unit_calls(env.log) == []
