@@ -12,7 +12,7 @@
 
 ## Global Constraints
 
-- **新逻辑只进新文件**：`llm_schema.py`、`llm_unit.py`、`llm_domain.py`、`llm_entry.py`、`stress36.py`、`tests/test_llm_*.py`。`app.py` 只做接线；全部任务完成后 `app.py` 行数必须少于基线 **49,406**。
+- **新逻辑只进新文件**：`llm_schema.py`、`llm_unit.py`、`llm_domain.py`、`llm_entry.py`、`stress36.py`、`tests/test_llm_*.py`。`app.py` 只做接线，行数尽量小（用户 2026-12-26 补充：不要求净减少，只要尽可能小）。
 - 不改 `agent.py`、外部控制器（MinerU/PaddleOCR）；`placement.py`、`placement_runtime.py` 只改域集合常量。
 - **未配置 LLM 模型时所有新代码必须是空操作**：`_settings["llm_models"]` 为空且没有服务器配置 LLM 域时，现有行为逐项不变，现有测试全部保持原结果（既有基线 10 项失败除外：library_perf 2、tts_bff 2、tts_history 6）。
 - 不把 LLM unit 注册进 `SERVICES` 字典（会让 `python` 成为图像服务识别标记）。
