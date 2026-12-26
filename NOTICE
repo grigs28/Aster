@@ -1,5 +1,12 @@
 ImageHub
 
+2026-12-26  v0.41.1 LLM 页签补“卡数”列（界面小修）：
+- 需求：用户反馈 LLM 页签表格“少了卡数”。其他受管域模型表有卡数/并发列，LLM 页签此前只有 GPU 勾选与并发数。
+- 实现：`index.html` LLM 抽屉表格在 GPU 列后新增只读“卡数”列，显示已选 GPU 张数（`len(gpus)`，即后端派生的 `cards`），随 GPU 勾选/取消实时重算；未选 GPU 时悬停提示“尚未选择 GPU”，已选时提示“卡数 = 已选 GPU 张数（每卡 worker 数 = 并发数 ÷ 卡数，向上取整）”；空表行 colspan 9→10。保存 payload 形状不变（仍只提交 7 个输入键）。
+- 版本：`APP_VERSION=0.41.1`、`APP_BUILD=2026-12-26`；`tests/test_llm_e2e.py` 版本断言同步（`test_release_version_0_41_1`）；`tests/test_llm_ui.py` 新增表头/卡数列/空表 colspan/GPU 勾选联动（1→2→1）断言。
+- 审查/测试：独立审查代码与测试通过（仅提醒补本 NOTICE 条目，已补）；LLM 全套 335 passed，`tests/test_llm_ui.py tests/test_llm_e2e.py` 18 passed。
+- 部署：2026-12-26 维护窗口（同一 `/tmp/aster-win-llm.WSpHsL`，engage --no-ocr-block → 71/70/50 仅更新 `app.py` 与 `index.html`，备份 `*.bak-20261226-0.41.0-before-3909d0f` → 重启 → release）；三机 `app.py` sha256 `211cd437...`、`index.html` sha256 `2e874f32...` 一致，中心 `/api/version` 为 `0.41.1/2026-12-26`，节点 online、drain=false。详见 `docs/LLM域接入实施与部署-2026-12-26.md` §7.5。
+
 2026-12-26  v0.41.0 LLM 域（第 7 个受管域）：纳管节点 systemd LLM 服务：
 - 规则落地：调度表 = 中心服务器配置 LLM 域模型行（一行 = 一个模型 = 一个 systemd unit；`unit`/`kind`/`gpus`/`port`/`concurrency`/`health_path`，派生 `cards`/`workers`/`workers_map`）；`gpus` 是卡组标记并参与域级租约 `(server_id,"LLM",group_id)`；`kind=vllm` 由 LLM 域读 `/metrics` 判空闲，`kind=other` 由 systemd 回报（unit 需 `NotifyAccess=main` 与 `STATUS=BUSY/IDLE`，界面已写明）；空闲只退租不卸载（普通空闲 15 秒宽限、warm），别的租约要用同卡组才卸载，停不掉 `systemctl kill --kill-who=all --signal=SIGKILL`（docker 型再 `docker kill`），核验显存回基线（`LLM_RELEASE_VRAM_MB=200`，`IMAGEHUB_LLM_RELEASE_VRAM_MB` 可调）；LLM 参与 71 GPU0 MinerU 优先让路（在途归零即冷退租）；目标 `127.0.0.1:<port>`。
 - 入口：专用端口 8444（HTTPS）/8089（HTTP），nginx 注入 `X-Aster-Entry: llm`（仅 center 且值严格等于 `llm` 生效）；Aster 原样转发（不登记路径、不改写请求，只从请求体顶层 `model` 选 unit）；管理类端点默认透传 + 拒绝名单（`/load`、`/unload`、`/sleep`、`/reset_prefix_cache` 等 20 个精确路径）；本地响应 `GET /health` 与 `GET …/models`（调度表启用模型清单，无配置为空）；入口全部要求鉴权（无鉴权 401，含 `/health` 与 `…/models`）；请求体超 64MiB/非流式缓冲超 1MiB 413；支持 OpenAI 兼容、embeddings、`/v1/rerank`、Anthropic `/v1/messages`。未配置 LLM 域时全部新代码空操作。
