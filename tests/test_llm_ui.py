@@ -651,20 +651,28 @@ class LlmUITests(unittest.TestCase):
     servers: calls.html['dbServersBox'] || '',
   };"""
         cases = {
-            "status": {
+            "status_only": {
                 "status": {"domains": {"IMG": "ready", "LLM": "ready"}},
                 "servers": [],
-                "want": True,
+                "want": False,
             },
-            "servers": {
-                "status": {"domains": {}},
+            "servers_enabled": {
+                "status": {"domains": {"IMG": "ready"}},
                 "servers": [{
                     "id": "srv-a", "label": "节点A", "online": True,
                     "gpus": [], "domains": {"LLM": {"enabled": True}},
                 }],
                 "want": True,
             },
-            "disabled": {
+            "servers_disabled": {
+                "status": {"domains": {"IMG": "ready", "LLM": "stopped"}},
+                "servers": [{
+                    "id": "srv-a", "label": "节点A", "online": True,
+                    "gpus": [], "domains": {"LLM": {"enabled": False}},
+                }],
+                "want": False,
+            },
+            "servers_missing": {
                 "status": {"domains": {"IMG": "ready"}},
                 "servers": [{
                     "id": "srv-a", "label": "节点A", "online": True,
@@ -684,6 +692,103 @@ class LlmUITests(unittest.TestCase):
                     self.assertIn("<b>LLM</b>", html)
                 else:
                     self.assertNotIn("LLM", html)
+
+    def test_llm_no_available_gpu_can_save_label_and_disable(self):
+        row = {
+            "enabled": True, "unit": "a.service", "kind": "vllm",
+            "gpus": [0], "port": 8001, "concurrency": 4,
+        }
+        llm = {"enabled": True, "models": {"m1": row}}
+        cases = {
+            "offline_no_cache": {
+                "id": "s1", "label": "节点1", "online": False,
+                "gpus": [], "domains": {"LLM": llm},
+            },
+            "all_reserved": {
+                "id": "s1", "label": "节点1", "online": True,
+                "gpus": [{"index": 0}, {"index": 1}],
+                "reserved_gpus": [0, 1],
+                "domains": {"LLM": llm},
+            },
+        }
+        body = """
+  sandbox.document.getElementById('srvDrvLabel').value = '改名后';
+  const b1 = sandbox.srvDrawerBody();
+  const e1 = sandbox.srvDrawerValidate(b1);
+  await sandbox.srvDrawerSave();
+  sandbox.srvDrawerDom({dataset: {drvdom: 'LLM'}, checked: false});
+  const b2 = sandbox.srvDrawerBody();
+  const e2 = sandbox.srvDrawerValidate(b2);
+  await sandbox.srvDrawerSave();
+  const patches = calls.fetch.filter(c => c.method === 'PATCH')
+    .map(c => JSON.parse(c.opts.body));
+  calls.result = {
+    pane: pane, b1: b1.domains.LLM, e1: e1, b2: b2.domains.LLM, e2: e2,
+    patches: patches, confirms: calls.confirm,
+  };"""
+        for name, server in cases.items():
+            with self.subTest(case=name):
+                out = self._run(
+                    BASE_FUNCS + tuple(self.llm_names),
+                    self._open_body(server, body))
+                res = out["result"]
+                self.assertIn("暂无可用 GPU 信息", res["pane"], name)
+                self.assertNotIn("data-llmgpu", res["pane"], name)
+                self.assertEqual(res["e1"], "", name)
+                self.assertEqual(res["b1"], {"enabled": True}, name)
+                self.assertEqual(res["e2"], "", name)
+                self.assertEqual(res["b2"], {"enabled": False}, name)
+                self.assertEqual(res["confirms"], [], name)
+                self.assertEqual(len(res["patches"]), 2, name)
+                self.assertEqual(
+                    [p.get("label") for p in res["patches"]],
+                    ["改名后", "改名后"], name)
+                self.assertEqual(
+                    res["patches"][0]["domains"]["LLM"],
+                    {"enabled": True}, name)
+                self.assertEqual(
+                    res["patches"][1]["domains"]["LLM"],
+                    {"enabled": False}, name)
+
+    def test_llm_disabled_domain_skips_validation_and_omits_models(self):
+        cases = {
+            "uncheck_existing": (True, """
+  sandbox.srvDrawerOpen(%s);
+  await new Promise(r => setTimeout(r, 20));
+  sandbox.srvDrawerDom({dataset: {drvdom: 'LLM'}, checked: false});
+  const body = sandbox.srvDrawerBody();
+  const err = sandbox.srvDrawerValidate(body);
+  await sandbox.srvDrawerSave();
+  const patch = calls.fetch.find(c => c.method === 'PATCH');
+  calls.result = {llm: body.domains.LLM, err: err,
+                  patch: patch ? JSON.parse(patch.opts.body).domains.LLM : null,
+                  confirms: calls.confirm};
+"""),
+            "already_disabled": (False, """
+  sandbox.srvDrawerOpen(%s);
+  await new Promise(r => setTimeout(r, 20));
+  sandbox.srvDrawerTab('LLM');
+  const body = sandbox.srvDrawerBody();
+  const err = sandbox.srvDrawerValidate(body);
+  await sandbox.srvDrawerSave();
+  const patch = calls.fetch.find(c => c.method === 'PATCH');
+  calls.result = {llm: body.domains.LLM, err: err,
+                  patch: patch ? JSON.parse(patch.opts.body).domains.LLM : null,
+                  confirms: calls.confirm};
+"""),
+        }
+        for name, (enabled, body_tpl) in cases.items():
+            with self.subTest(case=name):
+                server = self._server(llm={
+                    "enabled": enabled, "models": {"m1": {}}})
+                out = self._run(
+                    BASE_FUNCS + tuple(self.llm_names),
+                    body_tpl % json.dumps(server, ensure_ascii=False))
+                res = out["result"]
+                self.assertEqual(res["err"], "", name)
+                self.assertEqual(res["llm"], {"enabled": False}, name)
+                self.assertEqual(res["patch"], {"enabled": False}, name)
+                self.assertEqual(res["confirms"], [], name)
 
     def test_no_llm_config_keeps_other_domains_unchanged(self):
         server = self._server()
