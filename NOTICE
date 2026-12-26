@@ -1,5 +1,16 @@
 ImageHub
 
+2026-12-27  v0.41.5 修复 LLM 自动获取模型列表接口导入：
+- `llm_adapter.py` 顶部补 `import llm_unit`（原仅在 `unit_host` 方法内局部导入，导致节点 `/api/internal/llm/unit-models` 500 NameError）；`APP_VERSION=0.41.5`（`APP_BUILD=2026-12-26`）。
+- 部署：同批维护窗口三机更新 `app.py`（sha256 `996a03bc...`）、`llm_adapter.py`（`7b7daf5e...`），备份 `*.bak-20261227-0.41.4-before-1199b33`；中心 version=0.41.5、drain=false。
+- 验收：自动获取返回 3 个 served 模型名；srv-70 模型 `glimmer-1.5-30b` 配置 `aliases=["muse-glimmer-1.5-30b","gli-1.5"]` 后 `/v1/models` 列出 `gli-1.5`、`glimmer-1.5-30b`、`muse-glimmer-1.5-30b`，三者经 8089 匿名调用均 HTTP 200。详见部署文档 §7.9。
+
+2026-12-27  v0.41.4 LLM 模型别名与自动获取 unit 模型列表：
+- 需求：“`/v1/models` 的模型都要可以调用”+“加自动获取”。
+- 实现：LLM 模型行新增可选 `aliases`（≤16、模型名校验、去重；同表模型名/别名冲突与跨服务器模型/别名冲突返回 400）；中心 `/v1/models` 同时列出启用正式名与别名；入口按别名解析为正式名用于放置/节点匹配，请求体原样转发（unit 需支持该 served 名）；节点新增内部路由 `POST /api/internal/llm/unit-models`（节点 token+本机校验，固定 `127.0.0.1:<port>/v1/models`，512KiB 有界读取、带模型行 apikey），中心新增管理员路由 `POST /api/servers/{sid}/llm/unit-models`；UI 新增“别名”列与“自动获取”按钮（仅 LLM 页签显式点击或改 unit/端口且别名为空时触发，快照校验防过期响应，失败静默，不自动改模型名）。同步修复审查发现的阻塞 I/O（`run_in_threadpool`）、节点侧无响应上限、别名冲突校验与 UI 副作用。
+- 版本：`APP_VERSION=0.41.4`、`APP_BUILD=2026-12-26`；LLM 全套 344 passed。
+- 部署（与 0.41.5 同批维护窗口）：三机同窗更新 `app.py`、`index.html`、`llm_schema.py`、`llm_unit.py`、`llm_adapter.py`、`llm_entry.py`（备份 `*.bak-20261227-0.41.3-before-d14f67b`）；**0.41.3 节点 schema 不含 aliases，禁止混版**。详见部署文档 §7.8。
+
 2026-12-26  v0.41.3 LLM 入口 apikey 可空 + 模型行可选 unit API Key：
 - 需求：用户明确“不要 apikey”/“apikey 可空”/“在配置时配置，可空”——调用 LLM 专用入口（8444/8089）不需要调用方 API Key；unit 自身需要的 API Key 在 LLM 模型行配置里填写，可留空。
 - 实现：① LLM 专用入口（`X-Aster-Entry: llm`，仅 nginx 8444/8089 注入）不再校验调用方凭据（空/无/任意 Authorization 均放行，含 `/health`、`GET …/models`），恒按匿名 owner `llm-entry:anonymous` 走匿名并发/来源磁盘配额与部署闸门；8443/8088 原有接口鉴权不变。② 模型行新增可选 `apikey`（空/省略不落键；非空 strip 后仅可见 ASCII、≤512），中心保存/下发/清空，节点 `_row_view` 读取；转发到 unit 时非空则覆盖客户端 `Authorization`/`x-api-key` 并注入 `Authorization: Bearer <apikey>` 与 `x-api-key: <apikey>`，空则保持客户端头；节点内部探测 `idle_counts`（`/metrics`）/`is_ready`（`health_path`）/`start` 同样携带配置的 apikey（非空时），确保鉴权型 unit 可启动、判空闲与退租。③ UI LLM 页签新增 API Key 列（password，占位“可空”），读取/保存/清空；空不写入 payload；页签说明更新。
