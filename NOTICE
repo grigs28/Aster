@@ -1,5 +1,13 @@
 ImageHub
 
+2026-12-26  v0.41.2 修正 LLM 域 workers/并发/卡数语义（用户口径）：
+- 口径：LLM 模型行 `cards=len(gpus)` 为卡数（一个卡组由几张 GPU 组成，如卡数 2=1 个卡组 2 张 GPU）；**每卡组 worker 数固定 1**（该卡组加载 1 个模型实例，不再是 `ceil(并发/卡数)`）；`concurrency` 为用户填写的模型最大并发 **max num**，作为调度容量/work 数（`effective_workers=min(group_capacity, 心跳 workers)=concurrency`）；**退租与显存核验按卡数整组处理**，不按 worker 拆分。
+- 实现：`llm_schema.clean_row` 派生 `workers=1`、`workers_map` 覆盖卡组全部 GPU 且首卡 1 其余 0（满足 placement 逐卡键/总和约束）；`placement.group_candidates` 增加 LLM 分支：资格按完整 `gpus` 卡组，缺任一卡不授予半组，拒绝 `cards != len(gpus)` 畸形行，组 `workers=1`、`capacity=concurrency`、`workers_map` 首卡 1 其余 0；其它域计算逐行不变；`llm_domain._group_workers` 固定返回 1（adopt payload workers=1，与中心 profile 匹配），心跳仍上报 `concurrency`；租约仍为 canonical 域级形状（按卡集），驱逐/显存核验未改仍按 `gpus` 整组。UI 文案更新为“每卡组 worker 数固定 1（加载 1 个模型实例），并发数=max num；退租与显存核验按卡数整组处理”。
+- 兼容：旧已保存 LLM 行（旧 workers/map）经 `effective_models`/`group_candidates` 按新语义输出；节点下发投影 7 输入键后重算新语义。**三机必须同窗口更新 `app.py`、`index.html`、`llm_schema.py`、`placement.py`、`llm_domain.py`，禁止混版**（混版会导致 adopt workers 匹配失败）。
+- 版本：`APP_VERSION=0.41.2`、`APP_BUILD=2026-12-26`；测试同步（`tests/test_llm_schema.py`、`test_llm_config.py`、`test_llm_domain.py`、`test_llm_node.py`、`test_llm_e2e.py`、`test_llm_ui.py`、`test_placement_shapes.py` 新增 LLM 卡组/容量/旧行/畸形行用例）。
+- 审查/测试：独立审查 Approved（Critical 0；采纳 Minor：`_group_workers` 固定 1、LLM `cards!=len(gpus)` 拒绝、UI 文案断言、旧行用例）；LLM 全套 335 passed、放置 130 passed、完整回归 `10 failed / 2550 passed / 700 subtests`（10 项既有基线）。
+- 部署：2026-12-26 维护窗口（`engage --no-ocr-block` → 71/70/50 更新上述 5 文件，备份 `*.bak-20261226-0.41.1-before-83b2c8b` → 重启 → `release`；闸门仍因 70 OCR/PADDLEOCR 外部控制器停摆缺心跳按既有例外）；三机 `app.py` sha256 `b696dbe7...`、`index.html` `a73407c3...`、`llm_schema.py` `e1466530...`、`placement.py` `ba11a977...`、`llm_domain.py` `2cc67bb4...` 一致；中心 `/api/version=0.41.2/2026-12-26`；节点 online、drain=false。详见 `docs/LLM域接入实施与部署-2026-12-26.md` §7.6。
+
 2026-12-26  v0.41.1 LLM 页签补“卡数”列（界面小修）：
 - 需求：用户反馈 LLM 页签表格“少了卡数”。其他受管域模型表有卡数/并发列，LLM 页签此前只有 GPU 勾选与并发数。
 - 实现：`index.html` LLM 抽屉表格在 GPU 列后新增只读“卡数”列，显示已选 GPU 张数（`len(gpus)`，即后端派生的 `cards`），随 GPU 勾选/取消实时重算；未选 GPU 时悬停提示“尚未选择 GPU”，已选时提示“卡数 = 已选 GPU 张数（每卡 worker 数 = 并发数 ÷ 卡数，向上取整）”；空表行 colspan 9→10。保存 payload 形状不变（仍只提交 7 个输入键）。
