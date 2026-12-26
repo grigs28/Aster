@@ -18645,7 +18645,8 @@ def _clean_cluster_models(domain, raw, allowed_gpus, legacy_enabled=None,
         if not raw:
             return {}
         try:
-            return llm_schema.clean_models(raw, allowed_gpus)
+            return llm_schema.clean_models(
+                llm_schema.project_input_models(raw), allowed_gpus)
         except ValueError as e:
             raise HTTPException(400, str(e))
     allowed_keys = _CLUSTER_MODEL_DOMAINS.get(domain)
@@ -18874,6 +18875,14 @@ def _cluster_config_payload(s):
         if not isinstance(v, dict):
             continue
         if k in ("OCR", "PADDLEOCR", "LLM"):
+            if k == "LLM":
+                models = v.get("models")
+                models = ({m: llm_schema.input_row(cfg)
+                           for m, cfg in models.items()}
+                          if isinstance(models, dict) else {})
+                doms["LLM"] = {"enabled": bool(v.get("enabled")),
+                               "models": models}
+                continue
             item = {"enabled": bool(v.get("enabled"))}
             if isinstance(v.get("api_store"), bool):
                 item["api_store"] = v["api_store"]
@@ -30982,7 +30991,8 @@ def _cluster_cfg_validate(domains):
                 if allowed is None:
                     allowed = _cluster_cfg_allowed_gpus()
                 try:
-                    models = llm_schema.clean_models(models, allowed)
+                    models = llm_schema.clean_models(
+                        llm_schema.project_input_models(models), allowed)
                 except ValueError as e:
                     raise ValueError(str(e))
             out[k] = {"enabled": bool(v.get("enabled", True)),

@@ -8,9 +8,10 @@ KINDS = ("vllm", "other")
 UNIT_DIR = "/etc/systemd/system"
 
 MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
-_ROW_KEYS = frozenset({
-    "enabled", "unit", "kind", "gpus", "port", "concurrency", "health_path",
-})
+INPUT_KEYS = ("enabled", "unit", "kind", "gpus", "port", "concurrency",
+              "health_path")
+DERIVED_KEYS = frozenset({"cards", "workers", "workers_map"})
+_ROW_KEYS = frozenset(INPUT_KEYS)
 _MAX_UNIT_LEN = 120
 
 # 按路径精确匹配的管理类端点，默认透传时屏蔽
@@ -36,6 +37,29 @@ def normalize_unit(raw):
     if any(ch.isspace() or ord(ch) < 32 for ch in unit):
         return None
     return unit
+
+
+def input_row(row):
+    """投影出输入行允许的 7 个键，丢弃 cards/workers/workers_map 等派生字段。"""
+    if not isinstance(row, dict):
+        return row
+    return {k: row[k] for k in INPUT_KEYS if k in row}
+
+
+def project_input_models(raw):
+    """清洗前投影整表：忽略派生键，其余未知键保留给 clean_row 判非法。"""
+    if not isinstance(raw, dict):
+        return raw
+    out = {}
+    for model, row in raw.items():
+        if not isinstance(row, dict):
+            out[model] = row
+            continue
+        projected = input_row(row)
+        projected.update({k: v for k, v in row.items()
+                          if k not in _ROW_KEYS and k not in DERIVED_KEYS})
+        out[model] = projected
+    return out
 
 
 def _allowed_gpu_set(allowed_gpus):
@@ -130,7 +154,7 @@ def clean_models(raw, allowed_gpus):
 
 
 def configured_models(servers):
-    """所有服务器 LLM 域里 enabled 为真的模型名。"""
+    """服务器、LLM 域与模型行都 enabled 为真的模型名。"""
     if isinstance(servers, dict):
         items = [servers] if "domains" in servers else list(servers.values())
     elif servers is None:
@@ -142,13 +166,13 @@ def configured_models(servers):
             items = []
     out = set()
     for srv in items:
-        if not isinstance(srv, dict):
+        if not isinstance(srv, dict) or not srv.get("enabled", True):
             continue
         domains = srv.get("domains")
         if not isinstance(domains, dict):
             continue
         llm = domains.get(DOMAIN)
-        if not isinstance(llm, dict):
+        if not isinstance(llm, dict) or not llm.get("enabled"):
             continue
         models = llm.get("models")
         if not isinstance(models, dict):

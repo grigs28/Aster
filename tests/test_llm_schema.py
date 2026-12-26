@@ -192,22 +192,67 @@ def test_clean_models_invalid_row_raises():
         }, ALLOWED)
 
 
-def test_configured_models_only_enabled_rows():
+def test_input_row_projects_input_keys():
+    cleaned = llm_schema.clean_row(
+        "m1", _valid(gpus=[2, 3]), ALLOWED)
+    assert set(cleaned) - set(llm_schema.INPUT_KEYS) == {
+        "cards", "workers", "workers_map"}
+    row = llm_schema.input_row(cleaned)
+    assert row == {
+        "enabled": True,
+        "unit": "qwen.service",
+        "kind": "vllm",
+        "gpus": [2, 3],
+        "port": 8001,
+        "concurrency": 8,
+        "health_path": "/health",
+    }
+    assert set(llm_schema.input_row({
+        "enabled": True, "unit": "a", "kind": "vllm", "gpus": [0],
+        "port": 1, "concurrency": 1, "health_path": "/health",
+        "cards": 99, "extra": 1,
+    })) == set(llm_schema.INPUT_KEYS)
+    assert llm_schema.input_row(None) is None
+
+
+def test_project_input_models_keeps_other_unknown_keys():
+    raw = {"m1": {
+        "enabled": True, "unit": "a", "kind": "vllm", "gpus": [0],
+        "port": 1, "concurrency": 1, "cards": 99, "workers": 99,
+        "workers_map": {"0": 99}, "bogus": 1,
+    }}
+    out = llm_schema.project_input_models(raw)
+    assert "cards" not in out["m1"]
+    assert "workers" not in out["m1"]
+    assert "workers_map" not in out["m1"]
+    assert out["m1"]["bogus"] == 1
+    with pytest.raises(ValueError):
+        llm_schema.clean_models(out, ALLOWED)
+
+
+def test_configured_models_requires_server_domain_and_row_enabled():
     servers = [
         {"id": "s1", "domains": {"LLM": {"enabled": True, "models": {
             "m1": {"enabled": True, "unit": "a.service"},
             "m2": {"enabled": False, "unit": "b.service"},
         }}}},
-        {"id": "s2", "domains": {"LLM": {"enabled": True, "models": {
-            "m3": {"enabled": True, "unit": "c.service"},
-        }}}},
-        {"id": "s3", "domains": {"IMG": {"enabled": True, "models": {
-            "qwen": {"enabled": True}}}}},
-        {"id": "s4"},
+        {"id": "s2", "enabled": True, "domains": {"LLM": {
+            "enabled": False, "models": {
+                "m3": {"enabled": True, "unit": "c.service"}}}}},
+        {"id": "s3", "enabled": False, "domains": {"LLM": {
+            "enabled": True, "models": {
+                "m4": {"enabled": True, "unit": "d.service"}}}}},
+        {"id": "s4", "enabled": True, "domains": {"LLM": {"models": {
+            "m5": {"enabled": True, "unit": "e.service"}}}}},
+        {"id": "s5", "enabled": True, "domains": {"IMG": {
+            "enabled": True, "models": {"qwen": {"enabled": True}}}}},
         None,
-        {"id": "s5", "domains": {"LLM": {"models": {"m4": {}, "m5": "x"}}}},
+        {"id": "s6", "enabled": True, "domains": {"LLM": {
+            "enabled": True, "models": {"m6": {"enabled": True}}}}},
+        {"id": "s7", "domains": {"LLM": {"enabled": True, "models": {
+            "m7": {}, "m8": "x"}}}},
     ]
-    assert llm_schema.configured_models(servers) == {"m1", "m3"}
+    assert llm_schema.configured_models(servers) == {"m1", "m6"}
 
 
 def test_path_denied_exact_match():
