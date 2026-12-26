@@ -30991,8 +30991,7 @@ def _cluster_cfg_validate(domains):
                 if allowed is None:
                     allowed = _cluster_cfg_allowed_gpus()
                 try:
-                    models = llm_schema.clean_models(
-                        llm_schema.project_input_models(models), allowed)
+                    models = llm_schema.clean_models(models, allowed)
                 except ValueError as e:
                     raise ValueError(str(e))
             out[k] = {"enabled": bool(v.get("enabled", True)),

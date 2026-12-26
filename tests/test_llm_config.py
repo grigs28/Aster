@@ -265,12 +265,12 @@ class LlmConfigNodeTests(unittest.TestCase):
                 "enabled": True, "models": {"m1": _llm_row()}}})
             self.assertEqual(cleaned, {"LLM": {
                 "enabled": True, "models": {"m1": _cleaned_llm_row()}}})
-            forged = {**_llm_row(), "cards": 99, "workers": 99,
-                      "workers_map": {"2": 99}}
-            cleaned = imagehub._cluster_cfg_validate({"LLM": {
-                "enabled": True, "models": {"m1": forged}}})
-            self.assertEqual(cleaned, {"LLM": {
-                "enabled": True, "models": {"m1": _cleaned_llm_row()}}})
+            for key, value in (("cards", 99), ("workers", 99),
+                               ("workers_map", {"2": 99})):
+                with self.subTest(key=key), self.assertRaises(ValueError):
+                    imagehub._cluster_cfg_validate({"LLM": {
+                        "enabled": True, "models": {
+                            "m1": {**_llm_row(), key: value}}}})
             with self.assertRaises(ValueError):
                 imagehub._cluster_cfg_validate({"LLM": {
                     "enabled": True, "models": {
