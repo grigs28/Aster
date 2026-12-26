@@ -1612,3 +1612,222 @@ def test_rows_align_with_llm_schema(env):
     assert rows["ok"]["unit"] == "llm-ok.service"
     assert rows["ok"]["group_id"] == placement.make_group_id("LLM", [2, 3])
     assert rows["ok"]["workers_total"] == 4
+
+
+# ── Task 7 追加要求 A/B：归一化、迟到 404、共享租约释放竞态、启动失败清理、end_request ──
+
+def test_domain_constant_and_rows_allowed_gpus(env):
+    """A：DOMAIN 与 llm_schema 对齐；空表为空操作；allowed_gpus 用适配器提供值。"""
+    import llm_schema
+    assert llm_domain.DOMAIN == llm_schema.DOMAIN == "LLM"
+    env.set_models({})
+    assert llm_domain._rows() == {}
+    env.adapter.allowed_gpus = lambda: [2]
+    env.set_models({
+        "ok": _row(unit="llm-ok.service", gpus=[2], port=8000),
+        "bad": _row(unit="llm-bad.service", gpus=[3], port=8001),
+    })
+    rows = llm_domain._rows()
+    assert list(rows) == ["ok"]
+    assert rows["ok"]["gpus"] == [2]
+
+
+def test_late_revoked_404_does_not_touch_new_lease_same_key(env):
+    """B1：同键新租约启动中收到旧租约迟到 404，不得误写 _revoked_pending。"""
+    key = ("m1", (2, 3))
+    with llm_domain._LOCK:
+        llm_domain._GROUPS[key] = {
+            "id": "L2", "epoch": 2, "users": 1, "active": 1,
+            "model": "m1", "unit": "llm-a.service", "gpus": [2, 3],
+            "_starting": True, "accepting": False,
+        }
+    try:
+        assert llm_domain._apply_revoked_result(key, "L1", 1) is False
+        assert not llm_domain._GROUPS[key].get("_revoked_pending")
+        assert llm_domain._apply_revoked_result(key, "L2", 2) is True
+        assert llm_domain._GROUPS[key].get("_revoked_pending") is True
+    finally:
+        with llm_domain._LOCK:
+            llm_domain._GROUPS.clear()
+
+
+def test_shared_lease_center_release_race_single_call_and_adopt_rejected(env):
+    """B2：共享租约中心释放进行中：并发不重复释放，同卡组 adopt 拒绝。"""
+    env.set_models({
+        "m1": _row(unit="llm-a.service", gpus=[2, 3]),
+        "m2": _row(unit="llm-b.service", gpus=[2, 3]),
+    })
+    env.units.states["llm-a.service"] = "active"
+    env.units.states["llm-b.service"] = "active"
+    env.adapter.warm = False
+    info1 = _adopt(env, "m1")
+    info2 = _adopt(env, "m2")
+    assert info1["lease_id"] == info2["lease_id"] == "L1"
+    llm_domain.end_request("L1", 1, model="m1")
+    llm_domain.end_request("L1", 1, model="m2")
+    k1 = ("m1", (2, 3))
+    k2 = ("m2", (2, 3))
+    with llm_domain._LOCK:
+        for k in (k1, k2):
+            llm_domain._mark_cold_release_locked(llm_domain._GROUPS[k], "idle")
+    entered = threading.Event()
+    gate = threading.Event()
+    calls = []
+    real_release = env.adapter.release_lease
+
+    def blocked_release(lid, ep):
+        calls.append((lid, ep))
+        entered.set()
+        gate.wait(5.0)
+        return real_release(lid, ep)
+
+    env.adapter.release_lease = blocked_release
+    threads = []
+    for k in (k1, k2):
+        t = threading.Thread(
+            target=llm_domain._cold_release_key, args=(k,), daemon=True)
+        threads.append(t)
+        t.start()
+    try:
+        assert entered.wait(3.0)
+        # 只有一个释放调用到达中心；另一个条目只做本地释放
+        assert calls == [("L1", 1)]
+        assert any(t.is_alive() for t in threads)
+        # 同卡组 adopt 遇到正在中心释放的租约：拒绝（503），不向中心发 adopt
+        env.adapter.lease_post_calls.clear()
+        seq = env.adapter._adopt_seq
+        for model, plc in (("m1", "plc_3"), ("m2", "plc_4")):
+            with pytest.raises(llm_domain.LlmDomainError) as ei:
+                llm_domain.adopt_placement(model, plc, "req-" + model,
+                                           "att-" + model)
+            assert ei.value.status_code == 503
+            assert "释放" in ei.value.detail
+        assert env.adapter.lease_post_calls == []
+        assert env.adapter._adopt_seq == seq
+        # 释放进行中重复调用不得再次进入中心释放
+        assert llm_domain._cold_release_key(k1) is False
+        assert llm_domain._cold_release_key(k2) is False
+        assert calls == [("L1", 1)]
+    finally:
+        gate.set()
+        for t in threads:
+            t.join(3.0)
+    assert all(not t.is_alive() for t in threads)
+    assert calls == [("L1", 1)]
+    for model in ("m1", "m2"):
+        g = env.group(model=model)
+        assert g["center_released"] is True
+        assert g["releasing"] is False
+
+
+def test_warm_release_shared_lease_only_last_holder_calls_center(env):
+    """B3：热退租共享租约只有最后一个归零条目向中心释放一次。"""
+    env.set_models({
+        "m1": _row(unit="llm-a.service", gpus=[2, 3]),
+        "m2": _row(unit="llm-b.service", gpus=[2, 3]),
+    })
+    env.units.states["llm-a.service"] = "active"
+    env.units.states["llm-b.service"] = "active"
+    env.adapter.warm = True
+    info1 = _adopt(env, "m1")
+    info2 = _adopt(env, "m2")
+    assert info1["lease_id"] == info2["lease_id"] == "L1"
+    llm_domain.end_request("L1", 1, model="m1")
+    llm_domain.end_request("L1", 1, model="m2")
+    env.adapter.release_calls.clear()
+    # 第一个条目热退租：m2 仍持有共享租约，不调用中心
+    assert llm_domain._warm_release_current(
+        "L1", 1, idle_at=1000.0, now=1015.0, model="m1") is True
+    assert env.adapter.release_calls == []
+    g1 = env.group(model="m1")
+    g2 = env.group(model="m2")
+    assert g1["warm"] is True and g1["center_released"] is True
+    assert g2["warm"] is False and g2["center_released"] is False
+    # 最后一个条目热退租时才调用一次中心释放
+    assert llm_domain._warm_release_current(
+        "L1", 1, idle_at=1000.0, now=1015.0, model="m2") is True
+    assert env.adapter.release_calls == [("L1", 1)]
+    g2 = env.group(model="m2")
+    assert g2["warm"] is True and g2["center_released"] is True
+
+
+def test_start_failure_stops_and_verifies_before_center_release(env):
+    """B4：启动失败后先 stop_and_confirm + release_verified，核验不过不释放。"""
+    env.set_models({"m1": _row(unit="llm-a.service", gpus=[2, 3])})
+    env.units.states["llm-a.service"] = "inactive"
+    env.units.start_ok = False
+    env.units.stop_ok = True
+    env.units.verify = (False, "unit 仍是 active")
+    env.log.clear()
+    env.adapter.release_calls.clear()
+    with pytest.raises(llm_domain.LlmDomainError) as ei:
+        llm_domain.adopt_placement("m1", "plc_1", "req-1", "att-1")
+    assert ei.value.status_code == 503
+    names = [c[0] for c in env.log]
+    assert "stop_and_confirm" in names
+    assert "release_verified" in names
+    assert env.adapter.release_calls == []
+    g = env.group(model="m1")
+    assert g["center_released"] is False
+    assert g["releasing"] is True
+    assert g["release_reason"] == "start_failed"
+
+    # 核验通过后由 sweep 完成冷退租并只调用一次中心释放
+    env.units.stop_ok = True
+    env.units.verify = (True, "")
+    env.log.clear()
+    env.adapter.release_calls.clear()
+    llm_domain.idle_release_sweep(now=env.adapter.now_value)
+    assert env.adapter.release_calls == [("L1", 1)]
+    g = env.group(model="m1")
+    assert g["center_released"] is True
+    assert g["releasing"] is False
+
+
+def test_start_failure_stop_failure_does_not_release(env):
+    """B4：启动失败且 stop_and_confirm 失败时不释放中心租约，留待重试。"""
+    env.set_models({"m1": _row()})
+    env.units.start_ok = False
+    env.units.stop_ok = False
+    env.adapter.release_calls.clear()
+    with pytest.raises(llm_domain.LlmDomainError) as ei:
+        llm_domain.adopt_placement("m1", "plc_1", "req-1", "att-1")
+    assert ei.value.status_code == 503
+    assert env.adapter.release_calls == []
+    g = env.group(model="m1")
+    assert g["center_released"] is False
+    assert g["releasing"] is True
+    assert g["release_reason"] == "start_failed"
+
+
+def test_end_request_shared_lease_decrements_by_model(env):
+    """B5：共享租约下 end_request 按 model 扣减到正确条目。"""
+    env.set_models({
+        "m1": _row(unit="llm-a.service", gpus=[2, 3]),
+        "m2": _row(unit="llm-b.service", gpus=[2, 3]),
+    })
+    env.units.states["llm-a.service"] = "active"
+    env.units.states["llm-b.service"] = "active"
+    info1 = _adopt(env, "m1")
+    info2 = _adopt(env, "m2")
+    assert info1["lease_id"] == info2["lease_id"] == "L1"
+    assert env.group(model="m1")["users"] == 1
+    assert env.group(model="m2")["users"] == 1
+    llm_domain.end_request(info1["lease_id"], info1["epoch"], model="m1")
+    assert env.group(model="m1")["users"] == 0
+    assert env.group(model="m2")["users"] == 1
+    llm_domain.end_request(info2["lease_id"], info2["epoch"], model="m2")
+    assert env.group(model="m2")["users"] == 0
+    assert env.group(model="m1")["users"] == 0
+
+
+def test_warm_pending_on_gpus_reports_releasing_warm_entries(env):
+    """B3/E：热退租中心释放进行中（warm_pending）需对 prepare 可见。"""
+    env.set_models({"m1": _row(gpus=[2, 3])})
+    env.units.states["llm-a.service"] = "active"
+    _adopt(env)
+    assert llm_domain.warm_pending_on_gpus([2]) is False
+    with llm_domain._LOCK:
+        llm_domain._GROUPS[("m1", (2, 3))]["warm_pending"] = True
+    assert llm_domain.warm_pending_on_gpus([3]) is True
+    assert llm_domain.warm_pending_on_gpus([0]) is False

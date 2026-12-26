@@ -85,8 +85,8 @@ except ImportError:
     # 中心 50 不部署节点 TTS 包；节点缺失该能力时停止路径必须失败关闭。
     safe_kill = None
 
-APP_VERSION = "0.40.36"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
-APP_BUILD = "2026-12-24"
+APP_VERSION = "0.41.0"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_BUILD = "2026-12-26"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
 # 域级 GPU 组统一空闲退租宽限期（秒）：整组无在途引用/执行后等待该时长，
@@ -2870,134 +2870,12 @@ def _forward_raw_query(request):
     return ""
 
 
-# ==================== Task10：OCR/PADDLEOCR 命名空间与中心放置路由 ====================
-# 机器契约为 docs/contracts/ocr-paddleocr-routes.json；这里是中心实际映射表，
-# 测试逐条对齐（路径模式/方法/域/模型/kind/端口/object_kind/upstream_path）。
-_OCR_TARGET_PORTS = {"OCR": 5555, "PADDLEOCR": 5562}
-_OCR_NAMESPACE_PREFIX = {"OCR": "/ocr/mineru", "PADDLEOCR": "/paddleocr"}
-_OCR_PADDLE_ROUTE_TABLE = (
-    {"version": 1, "method": "POST", "path": "/ocr/mineru/file_parse",
-     "upstream_path": "/file_parse", "domain": "OCR", "model": "mineru",
-     "kind": "work", "target_port": 5555, "auth": "sso_or_api_key",
-     "object_kind": "task"},
-    {"version": 1, "method": "POST",
-     "path": "/ocr/mineru/api/upload_with_progress",
-     "upstream_path": "/api/upload_with_progress", "domain": "OCR",
-     "model": "mineru", "kind": "work", "target_port": 5555,
-     "auth": "sso_or_api_key", "object_kind": "upload"},
-    {"version": 1, "method": "POST", "path": "/ocr/mineru/api/queue/start",
-     "upstream_path": "/api/queue/start", "domain": "OCR",
-     "model": "mineru", "kind": "work", "target_port": 5555,
-     "auth": "sso_or_api_key", "object_kind": "task"},
-    {"version": 1, "method": "GET", "path": "/ocr/mineru/api/tasks",
-     "upstream_path": "/api/tasks", "domain": "OCR", "model": "mineru",
-     "kind": "aggregate", "target_port": 5555, "auth": "sso_or_api_key",
-     "object_kind": "task_collection"},
-    {"version": 1, "method": "GET", "path": "/ocr/mineru/api/task/{id}",
-     "upstream_path": "/api/task/{id}", "domain": "OCR", "model": "mineru",
-     "kind": "read", "target_port": 5555, "auth": "sso_or_api_key",
-     "object_kind": "task"},
-    {"version": 1, "method": "GET", "path": "/ocr/mineru/api/download_zip",
-     "upstream_path": "/api/download_zip", "domain": "OCR",
-     "model": "mineru", "kind": "read", "target_port": 5555,
-     "auth": "sso_or_api_key", "object_kind": "zip"},
-    {"version": 1, "method": "GET",
-     "path": "/ocr/mineru/api/v1/files/{id}/assets",
-     "upstream_path": "/api/v1/files/{id}/assets", "domain": "OCR",
-     "model": "mineru", "kind": "read", "target_port": 5555,
-     "auth": "sso_or_api_key", "object_kind": "asset"},
-    {"version": 1, "method": "GET", "path": "/ocr/mineru/asset",
-     "upstream_path": "/asset", "domain": "OCR", "model": "mineru",
-     "kind": "read", "target_port": 5555, "auth": "sso_or_api_key",
-     "object_kind": "asset"},
-    {"version": 1, "method": "GET",
-     "path": "/ocr/mineru/output/raw/{path:path}",
-     "upstream_path": "/output/raw/{path:path}", "domain": "OCR",
-     "model": "mineru", "kind": "read", "target_port": 5555,
-     "auth": "sso_or_api_key", "object_kind": "output"},
-    {"version": 1, "method": "GET", "path": "/ocr/mineru/api/version",
-     "upstream_path": "/api/version", "domain": "OCR", "model": "mineru",
-     "kind": "read", "target_port": 5555, "auth": "sso_or_api_key",
-     "object_kind": "none"},
-    {"version": 1, "method": "GET", "path": "/ocr/mineru/health",
-     "upstream_path": "/health", "domain": "OCR", "model": "mineru",
-     "kind": "health", "target_port": 5555, "auth": "sso_or_api_key",
-     "object_kind": "none"},
-    {"version": 1, "method": "GET", "path": "/ocr/mineru/",
-     "upstream_path": "/", "domain": "OCR", "model": "mineru",
-     "kind": "static", "target_port": 5555, "auth": "sso_or_api_key",
-     "object_kind": "none"},
-    {"version": 1, "method": "POST", "path": "/paddleocr/layout-parsing",
-     "upstream_path": "/layout-parsing", "domain": "PADDLEOCR",
-     "model": "vl", "kind": "work", "target_port": 5562,
-     "auth": "sso_or_api_key", "object_kind": "response_file"},
-    {"version": 1, "method": "POST", "path": "/paddleocr/ocr",
-     "upstream_path": "/ocr", "domain": "PADDLEOCR", "model": "v6",
-     "kind": "work", "target_port": 5562, "auth": "sso_or_api_key",
-     "object_kind": "response_file"},
-    {"version": 1, "method": "GET", "path": "/paddleocr/health",
-     "upstream_path": "/health", "domain": "PADDLEOCR", "model": None,
-     "kind": "health", "target_port": 5562, "auth": "sso_or_api_key",
-     "object_kind": "none"},
+# OCR/PADDLEOCR 路由表常量与匹配函数已搬出到 ocr_routes.py（保留同名模块属性供测试/调用方使用）
+from ocr_routes import (  # noqa: E402
+    _OCR_TARGET_PORTS, _OCR_NAMESPACE_PREFIX, _OCR_PADDLE_ROUTE_TABLE,
+    _OCR_ROUTE_REGEX_CACHE, _forward_path_has_bad_segments,
+    _ocr_route_regex, _ocr_route_match,
 )
-_OCR_ROUTE_REGEX_CACHE = {}
-
-
-def _ocr_route_regex(pattern):
-    rx = _OCR_ROUTE_REGEX_CACHE.get(pattern)
-    if rx is not None:
-        return rx
-    out = []
-    pos = 0
-    for m in re.finditer(r"\{([A-Za-z_][A-Za-z0-9_]*)(?::([A-Za-z]+))?\}", pattern):
-        out.append(re.escape(pattern[pos:m.start()]))
-        name, conv = m.group(1), m.group(2)
-        if conv == "path":
-            out.append(f"(?P<{name}>.+)")
-        else:
-            out.append(f"(?P<{name}>[^/]+)")
-        pos = m.end()
-    out.append(re.escape(pattern[pos:]))
-    rx = re.compile("^" + "".join(out) + "$")
-    _OCR_ROUTE_REGEX_CACHE[pattern] = rx
-    return rx
-
-
-def _forward_path_has_bad_segments(decoded_path):
-    if not isinstance(decoded_path, str) or not decoded_path.startswith("/"):
-        return True
-    if "\\" in decoded_path:
-        return True
-    # 只禁止路径穿越/空段；OCR output/raw 的其余编码内容保持原样
-    for seg in decoded_path.split("/"):
-        if seg in (".", ".."):
-            return True
-    return "//" in decoded_path
-
-
-def _ocr_route_match(method, path):
-    """按机器契约精确匹配中心 OCR/PADDLEOCR 路径（未知/未确认删除 fail-closed None）。"""
-    meth = str(method or "").upper()
-    if not isinstance(path, str) or _forward_path_has_bad_segments(path):
-        return None
-    for spec in _OCR_PADDLE_ROUTE_TABLE:
-        if spec["method"] != meth:
-            continue
-        if "{" in spec["path"]:
-            m = _ocr_route_regex(spec["path"]).match(path)
-            if not m:
-                continue
-            params = {k: m.group(k) for k in m.groupdict()}
-            if any(not v for v in params.values()):
-                return None
-            out = dict(spec)
-            out["params"] = params
-            return out
-        if spec["path"] == path:
-            out = dict(spec)
-            out["params"] = {}
-            return out
-    return None
 
 
 class _ForwardRouteError(Exception):
@@ -27526,9 +27404,16 @@ def _group_idle_release_startup():
 
 
 @app.on_event("startup")
+class _LlmNodeAdapter(llm_adapter._LlmAdapter):
+    """节点 LLM 适配器：补充本机实际可租卡来源（llm_domain._rows 的 allowed_gpus）。"""
+
+    def allowed_gpus(self):
+        return list(_gpu_prepare_allowed_gpus())
+
+
 def _llm_domain_startup():
     if APP_ROLE == "node":
-        llm_domain.bind(llm_adapter._LlmAdapter())
+        llm_domain.bind(_LlmNodeAdapter())
         llm_domain.startup()
 
 
@@ -37017,6 +36902,11 @@ def _gpu_warm_pending_on_gpus(gpus):
                     return True
     except Exception:
         pass
+    try:
+        if llm_domain.warm_pending_on_gpus(gpus):
+            return True
+    except Exception:
+        pass
     return False
 
 
@@ -37196,19 +37086,24 @@ def _gpu_evict_warm_for_target(target, dom, allow_keep=True,
     if warm_asr and not asr_ok:
         cleared_asr = _asr_evict_warm_gpus(target, timeout=_left())
     if include_llm:
-        try:
-            llm_active = llm_domain.has_activity_on_gpus(target)
-        except Exception:
-            llm_active = True
-        if llm_active:
+        dom_u = str(dom or "").strip().upper()
+        model_s = str(model or "").strip()
+        # LLM 域未传请求模型时 evict_for_prepare 无法区分自身 unit，恒返回
+        # 失败；此路径跳过 LLM 驱逐（由 prepare 的 LLM 钩子显式带 model 处理）。
+        if not (dom_u == llm_domain.DOMAIN and not model_s):
             try:
-                ev_ok, ev_detail = llm_domain.evict_for_prepare(
-                    target, dom, model=model)
-            except Exception as exc:
-                ev_ok, ev_detail = False, str(exc)[:160]
-            if not ev_ok:
-                raise HTTPException(
-                    503, f"LLM 热组清理失败: {ev_detail}")
+                llm_active = llm_domain.has_activity_on_gpus(target)
+            except Exception:
+                llm_active = True
+            if llm_active:
+                try:
+                    ev_ok, ev_detail = llm_domain.evict_for_prepare(
+                        target, dom, model=model)
+                except Exception as exc:
+                    ev_ok, ev_detail = False, str(exc)[:160]
+                if not ev_ok:
+                    raise HTTPException(
+                        503, f"LLM 热组清理失败: {ev_detail}")
     return cleared_tts, cleared_img, cleared_asr, tts_ok, img_ok, asr_ok
 
 

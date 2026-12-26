@@ -1324,3 +1324,64 @@ def test_has_activity_on_gpus_covers_rows_and_groups(llm_env,
     llm_env.set_models({})
     assert llm_domain.has_activity_on_gpus([2]) is True
     assert llm_domain.has_activity_on_gpus([0]) is False
+
+
+# ── Task 7 追加要求 E：LLM 域驱逐守卫与 allowed_gpus ──────────────────
+
+def test_gpu_evict_warm_for_target_skips_llm_without_model_for_llm_domain(
+        monkeypatch, llm_env, clean_gpu_tables):
+    llm_env.set_models({"m1": _row(gpus=(2,), port=8000)})
+    calls = []
+
+    def fake_evict(target, dom, model=None):
+        calls.append((list(target), dom, model))
+        return (True, "")
+
+    monkeypatch.setattr(llm_domain, "evict_for_prepare", fake_evict)
+    # LLM 域未传 model：跳过 LLM 驱逐，不得因恒失败抛 503
+    imagehub._gpu_evict_warm_for_target([2], "LLM")
+    assert calls == []
+    # 传入 model 时照常调用
+    imagehub._gpu_evict_warm_for_target([2], "LLM", model="m1")
+    assert calls == [([2], "LLM", "m1")]
+    # 其它域不受守卫影响
+    imagehub._gpu_evict_warm_for_target([2], "IMG")
+    assert calls[-1] == ([2], "IMG", "")
+
+
+def test_rows_exclude_gpu_outside_managed_gpus_with_real_adapter(
+        monkeypatch, llm_env, clean_gpu_tables):
+    """E2：_rows 的 allowed_gpus 用本机实际可租卡，非法 GPU 行不进入调度表。"""
+    monkeypatch.setattr(imagehub, "APP_ROLE", "node")
+    monkeypatch.setattr(imagehub, "_gpu_indices", lambda: [0, 1, 2, 3])
+    for key in ("img_models", "tts_models", "asr_models", "ocr_models",
+                "paddleocr_models", "tts_gpu_workers", "reserved_gpus"):
+        monkeypatch.setitem(imagehub._settings, key, {})
+    monkeypatch.setitem(imagehub._settings, "llm_models", {
+        "ok": _row(unit="llm-ok.service", gpus=(2,), port=8000),
+        "bad": _row(unit="llm-bad.service", gpus=(9,), port=8001),
+    })
+    llm_domain.bind(imagehub._LlmNodeAdapter())
+    rows = llm_domain._rows()
+    assert list(rows) == ["ok"]
+    assert rows["ok"]["gpus"] == [2]
+    llm_env.units.files = [
+        {"name": "llm-ok.service", "state": "inactive"},
+        {"name": "llm-bad.service", "state": "inactive"},
+    ]
+    monkeypatch.setattr(llm_domain, "_host", lambda: llm_env.host)
+    obs = llm_domain.observe()
+    assert [m["model"] for m in obs["models"]] == ["ok"]
+
+
+def test_gpu_warm_pending_includes_llm_warm_pending(llm_env, clean_gpu_tables):
+    """E/prepare 等待：LLM 组中心热退租释放进行中时 _gpu_warm_pending_on_gpus 为真。"""
+    with llm_domain._LOCK:
+        llm_domain._GROUPS[("m1", (2,))] = {
+            "gpus": [2], "warm_pending": True}
+    try:
+        assert imagehub._gpu_warm_pending_on_gpus([2]) is True
+        assert imagehub._gpu_warm_pending_on_gpus([0]) is False
+    finally:
+        with llm_domain._LOCK:
+            llm_domain._GROUPS.clear()
