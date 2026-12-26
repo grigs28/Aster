@@ -6,6 +6,7 @@ ImageHub
 - `docs/大文件拆分难度分析-2026-12-26.md`：仓库大文件清单与逐文件难度；中心与节点 BFF 同为 `app.py`（49,406 行）；难拆主因是测试直接改写模块全局（69 个测试文件、930 处）；两条可走的路与推荐顺序；`agent.py`、`ocr_gateway.py` 等不建议拆的理由。
 - `docs/INDEX.md` 同步登记（新增“LLM 域（研究稿，未实施）”小节与快速定位条目）。
 - 2026-12-26 用户补充决定（已写入主文档 §1、§4.4、§4.5、§5.1、§10）：GPU2/3 原本全域可租，只是调度未选（租约可用卡 = Agent 上报卡 − 保留卡）；接口直接用 OpenAI 兼容路径；unit 文件由管理员落盘、中心只登记，选服务器后文本框可选可输文件名；非 vLLM 的 unit 空闲由 systemd 回报，LLM 域指定回报约定（`NotifyAccess` 加 `STATUS=IDLE`/`BUSY`）并写在界面里。主文档同时更正了“70 受管卡只有 0/1”的不准确表述。
+- 2026-12-26 用户再补充（已写入主文档 §4.4、§4.5、§5.4、§10）：非 vLLM 的 unit 需改 unit 文件和服务代码来回报；unit 文件目录用系统默认 `/etc/systemd/system/`；GPU 按全局可选，非必要不选 GPU2/3（现有 5563 继续常驻、不登记）；接口除 OpenAI 兼容路径外还要 `/v1/rerank`、embeddings 与 Anthropic `/v1/messages`（70 上 vLLM 原生支持 `/v1/messages`；与现有 `/v1/*` 路由只撞 `GET /v1/models`，文档建议不换端口）；LLM 参与 71 GPU0 MinerU 优先让路（中心侧挑中与拦截不分域、无需改；节点侧 `_node_apply_yield_leases` 加 LLM，并把 LLM 的热 unit 纳入 prepare 驱逐）。新增未定项：入口是否换端口、`/v1/rerank` 适配方式、`/v1/models` 对 Anthropic 客户端的格式、是否放开 `/v1/responses` 等。
 
 2026-12-24  v0.40.36 中心租约状态优先级（active 未满 → 热缓存 → 固定轮转）：
 - 需求：有域来要租约时，当前没有租约但有域退租未卸载显存（warm）优先；当前有 active 租约未到 work 数优先给它；到了 work 数再看有没有退租未释放的 warm 组优先给它。
