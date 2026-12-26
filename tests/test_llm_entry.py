@@ -747,6 +747,25 @@ class LlmEntryCenterTests(_EntryBase):
             "http://192.168.0.70:5578/agent/proxy/5569/v1/chat/completions")
         self.assertEqual(imagehub._forward_active_count(), 0)
 
+    def test_entry_alias_listed_and_routed_to_canonical(self):
+        row = dict(self._llm_row("m1", gpus=(0, 1)),
+                   aliases=["glimmer-alias"])
+        self._llm_server(models={"m1": row})
+        r = self.client.get("/v1/models", headers=ENTRY)
+        self.assertEqual(r.status_code, 200, r.text)
+        ids = [x["id"] for x in r.json()["data"]]
+        self.assertEqual(ids, ["glimmer-alias", "m1"])
+        body = b'{"model":"glimmer-alias","messages":[]}'
+        r = self.client.post("/v1/chat/completions", content=body,
+                             headers={**ENTRY, "Content-Type":
+                                      "application/json"})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(len(self.opener.requests), 1)
+        # 转发请求带正式模型名，请求体保持原样（别名）
+        got = self.opener.requests[0]
+        self.assertEqual(got.get_header("X-aster-model"), "m1")
+        self.assertEqual(got.data, body)
+
     def test_entry_apikey_optional_empty_allowed(self):
         self._llm_server()
         body = b'{"model":"m1","messages":[]}'

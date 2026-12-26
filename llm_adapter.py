@@ -14,6 +14,7 @@ import time
 
 import llm_domain
 from fastapi import APIRouter, Request
+from starlette.concurrency import run_in_threadpool
 from starlette.responses import JSONResponse
 
 logger = logging.getLogger("imagehub")
@@ -102,6 +103,39 @@ def api_internal_llm_status(request: Request):
     """节点内部：LLM 域状态快照（C6）。"""
     _internal_guard(request)
     return {"ok": True, **llm_domain.status()}
+
+
+@router.post("/api/internal/llm/unit-models")
+async def api_internal_llm_unit_models(request: Request):
+    """节点内部：读取指定端口 unit 的 /v1/models 供中心“自动获取别名”。"""
+    _internal_guard(request)
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"ok": False, "models": [],
+                             "error": "请求体需为 JSON"}, status_code=400)
+    if not isinstance(body, dict):
+        return JSONResponse({"ok": False, "models": [],
+                             "error": "请求体需为 JSON 对象"}, status_code=400)
+    port = body.get("port")
+    apikey = body.get("apikey") or ""
+    if (isinstance(port, bool) or not isinstance(port, int)
+            or not 1 <= port <= 65535):
+        return JSONResponse({"ok": False, "models": [],
+                             "error": "port 需为 1~65535 的整数"},
+                            status_code=400)
+    if not isinstance(apikey, str) or len(apikey) > 512 or any(
+            not (0x21 <= ord(ch) <= 0x7e) for ch in apikey.strip()):
+        return JSONResponse({"ok": False, "models": [],
+                             "error": "apikey 非法"}, status_code=400)
+    host = llm_domain._host()
+    models = await run_in_threadpool(
+        llm_unit.fetch_served_models, host, port,
+        apikey=apikey.strip(), timeout=5.0)
+    if models is None:
+        return {"ok": False, "models": [],
+                "error": "读取 unit /v1/models 失败（unit 未运行/未监听 127.0.0.1 或鉴权失败）"}
+    return {"ok": True, "models": models}
 
 
 async def api_llm_passthrough(path: str, request: Request):

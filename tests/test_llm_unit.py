@@ -1018,3 +1018,19 @@ def test_probe_requests_carry_apikey_when_configured():
     assert llm_unit.is_ready(host, 8000, "/health")
     assert host.last_http_headers == {}
 
+def test_fetch_served_models_parses_and_carries_apikey():
+    host = FakeHost()
+    host._http_get_text = ('{"object":"list","data":['
+                           '{"id":"muse-x"},{"id":"glimmer-x"},'
+                           '{"id":"muse-x"},{"id":""}]}')
+    got = llm_unit.fetch_served_models(host, 5566, apikey="sk-u")
+    assert got == ["muse-x", "glimmer-x"]
+    assert host.last_http_headers == {
+        "Authorization": "Bearer sk-u", "x-api-key": "sk-u"}
+    host._http_get_text = "not json"
+    assert llm_unit.fetch_served_models(host, 5566) is None
+    host._http_get_text = '{"data":"bad"}'
+    assert llm_unit.fetch_served_models(host, 5566) is None
+    assert llm_unit.fetch_served_models(host, 0) is None
+    assert llm_unit.fetch_served_models(host, True) is None
+

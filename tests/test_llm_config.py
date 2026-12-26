@@ -249,6 +249,16 @@ class LlmConfigCenterTests(unittest.TestCase):
             "domains": {"LLM": {"enabled": True, "models": {
                 "m1": _llm_row(apikey="bad\nkey")}}}})
         self.assertEqual(r.status_code, 400, r.text)
+        r = self.c.patch("/api/servers/srv-a", headers=ADMIN, json={
+            "domains": {"LLM": {"enabled": True, "models": {
+                "m1": _llm_row(aliases=["alias-a", "alias-b"])}}}})
+        self.assertEqual(r.status_code, 200, r.text)
+        row = imagehub._server_cfg_by_id("srv-a")["domains"]["LLM"]["models"]["m1"]
+        self.assertEqual(row["aliases"], ["alias-a", "alias-b"])
+        self.assertIn("alias-a", imagehub.llm_entry.configured_models())
+        self.assertEqual(imagehub.llm_entry.resolve_model("alias-a"), "m1")
+        self.assertEqual(imagehub.llm_entry.resolve_model("m1"), "m1")
+        self.assertIsNone(imagehub.llm_entry.resolve_model("no-such"))
 
 
 class LlmConfigNodeTests(unittest.TestCase):

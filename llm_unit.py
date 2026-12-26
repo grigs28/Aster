@@ -154,11 +154,22 @@ class UnitHost:
     def docker(self, *args, timeout=10.0):
         return _run_cmd([_docker_bin()] + [str(a) for a in args], timeout)
 
-    def http_get_text(self, url, timeout=3.0, headers=None):
+    def http_get_text(self, url, timeout=3.0, headers=None, max_bytes=None):
         try:
             req = (urllib.request.Request(url, headers=headers)
                    if headers else url)
             with urllib.request.urlopen(req, timeout=timeout) as r:
+                if max_bytes is not None:
+                    try:
+                        limit = int(max_bytes)
+                    except (TypeError, ValueError):
+                        limit = 0
+                    if limit <= 0:
+                        return None
+                    data = r.read(limit + 1)
+                    if len(data) > limit:
+                        return None
+                    return data.decode("utf-8", "ignore")
                 return r.read().decode("utf-8", "ignore")
         except Exception:
             return None
@@ -802,8 +813,14 @@ _VLLM_RUNNING = "vllm:num_requests_running"
 _VLLM_WAITING = "vllm:num_requests_waiting"
 
 
-def _host_get_text(host, url, timeout, apikey=""):
+def _host_get_text(host, url, timeout, apikey="", max_bytes=None):
     hdrs = auth_headers(apikey)
+    if max_bytes is not None:
+        try:
+            return host.http_get_text(url, timeout=timeout, headers=hdrs,
+                                      max_bytes=max_bytes)
+        except TypeError:
+            pass
     if hdrs:
         try:
             return host.http_get_text(url, timeout=timeout, headers=hdrs)
@@ -905,6 +922,58 @@ def _normalize_timeout(timeout_s):
     if not math.isfinite(value) or value < 0:
         return 0.0
     return value
+
+
+_SERVED_MODEL_MAX_BYTES = 512 * 1024
+_SERVED_MODEL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+_SERVED_MODEL_MAX_COUNT = 64
+
+
+def fetch_served_models(host, port, apikey="", timeout=5.0):
+    """读取 unit 的 GET /v1/models 并返回 served 模型名列表；失败返回 None。
+
+    固定访问 127.0.0.1:<port>（unit 需监听 127.0.0.1 或 0.0.0.0）；配置了
+    apikey 时携带鉴权头。仅接受 JSON object.data[].id 字符串。
+    """
+    try:
+        if isinstance(port, bool):
+            return None
+        port_i = int(port)
+    except (TypeError, ValueError):
+        return None
+    if not 1 <= port_i <= 65535:
+        return None
+    url = f"http://127.0.0.1:{port_i}/v1/models"
+    try:
+        text = _host_get_text(host, url, timeout, apikey=apikey,
+                              max_bytes=_SERVED_MODEL_MAX_BYTES)
+    except Exception:
+        return None
+    if not text:
+        return None
+    try:
+        if len(text.encode("utf-8", "ignore")) > _SERVED_MODEL_MAX_BYTES:
+            return None
+        data = json.loads(text)
+    except Exception:
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("data"), list):
+        return None
+    out = []
+    for item in data["data"]:
+        if not isinstance(item, dict):
+            continue
+        mid = item.get("id")
+        if not isinstance(mid, str):
+            continue
+        mid = mid.strip()
+        if not _SERVED_MODEL_ID_RE.fullmatch(mid):
+            continue
+        if mid not in out:
+            out.append(mid)
+        if len(out) >= _SERVED_MODEL_MAX_COUNT:
+            break
+    return out
 
 
 def start(host, unit, timeout_s, port=None, health_path="/health",

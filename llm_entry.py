@@ -17,6 +17,7 @@ import urllib.request
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
+from starlette.concurrency import run_in_threadpool
 
 import llm_schema
 
@@ -85,18 +86,31 @@ def model_from_scan(body_scan):
     return last.strip()
 
 
-def _configured_models():
-    """所有服务器 LLM 域里启用的模型名（去重排序）。"""
+def _configured_model_map():
+    """所有服务器 LLM 域启用模型的可调用 id（正式名+别名）-> 正式名。"""
     try:
         servers = _app()._servers_cfg()
     except Exception:
         servers = []
-    return sorted(llm_schema.configured_models(servers))
+    return llm_schema.configured_model_map(servers)
+
+
+def _configured_models():
+    """所有服务器 LLM 域里启用的模型名与别名（去重排序）。"""
+    return sorted(_configured_model_map().keys())
 
 
 def configured_models():
-    """所有服务器 LLM 域里启用的模型名集合。"""
+    """所有服务器 LLM 域里启用的可调用模型 id 集合（含别名）。"""
     return set(_configured_models())
+
+
+def resolve_model(name):
+    """把入口请求的 model（正式名或别名）解析为正式模型名；未知返回 None。"""
+    key = str(name or "").strip()
+    if not key:
+        return None
+    return _configured_model_map().get(key)
 
 
 def _request_path(request):
@@ -225,6 +239,83 @@ def _node_units(sid):
                 or not isinstance(item.get("state"), str)):
             return None, "节点 LLM 单元清单条目形状非法"
     return data, ""
+
+
+def _node_unit_models(sid, port, apikey=""):
+    """经 Agent 代理 POST 节点 /api/internal/llm/unit-models；返回 (data, error)。"""
+    imagehub = _app()
+    try:
+        base, token = imagehub._forward_target_base(sid, 5569)
+    except imagehub._ForwardRouteError as exc:
+        return None, str(exc.detail or "节点不可用")
+    except Exception:
+        return None, "节点不可用"
+    payload = json.dumps({"port": int(port), "apikey": str(apikey or "")}
+                         ).encode("utf-8")
+    headers = imagehub._forward_signed_headers(
+        {"Accept": "application/json",
+         "Content-Type": "application/json"}, {}, token)
+    rq = urllib.request.Request(
+        base + "/api/internal/llm/unit-models", data=payload,
+        headers=headers, method="POST")
+    try:
+        with imagehub._AGENT_OPENER.open(rq, timeout=_UNITS_TIMEOUT_S) as r:
+            status = int(getattr(r, "status", 200) or 200)
+            raw = r.read(_UNITS_MAX_BYTES)
+    except urllib.error.HTTPError as exc:
+        try:
+            exc.close()
+        except Exception:
+            pass
+        return None, f"节点 unit 模型接口返回 HTTP {exc.code}"
+    except Exception:
+        return None, "节点不可达"
+    if status != 200:
+        return None, f"节点 unit 模型接口返回 HTTP {status}"
+    try:
+        data = json.loads((raw or b"").decode("utf-8"))
+    except Exception:
+        return None, "节点 unit 模型接口响应不是合法 JSON"
+    if not isinstance(data, dict) or data.get("ok") is not True:
+        err = ""
+        if isinstance(data, dict) and isinstance(data.get("error"), str):
+            err = data["error"].strip()[:200]
+        return None, err or "节点 unit 模型接口响应异常"
+    models = data.get("models")
+    if not isinstance(models, list) or not all(
+            isinstance(m, str) for m in models):
+        return None, "节点 unit 模型接口响应缺少 models"
+    return {"ok": True, "models": models}, ""
+
+
+@router.post("/api/servers/{sid}/llm/unit-models")
+async def api_server_llm_unit_models(sid: str, request: Request):
+    """管理员：自动获取节点某 unit 的 /v1/models 模型/别名列表。"""
+    _app()._require_admin(request)
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"ok": False, "models": [],
+                             "error": "请求体需为 JSON"}, status_code=400)
+    if not isinstance(body, dict):
+        return JSONResponse({"ok": False, "models": [],
+                             "error": "请求体需为 JSON 对象"}, status_code=400)
+    port = body.get("port")
+    apikey = body.get("apikey") or ""
+    if (isinstance(port, bool) or not isinstance(port, int)
+            or not 1 <= port <= 65535):
+        return JSONResponse({"ok": False, "models": [],
+                             "error": "port 需为 1~65535 的整数"},
+                            status_code=400)
+    if not isinstance(apikey, str) or len(apikey) > 512:
+        return JSONResponse({"ok": False, "models": [],
+                             "error": "apikey 非法"}, status_code=400)
+    data, error = await run_in_threadpool(
+        _node_unit_models, str(sid or ""), port, apikey.strip())
+    if data is None:
+        logger.warning("自动获取 LLM unit 模型失败 sid=%s: %s", sid, error)
+        return {"ok": False, "models": [], "error": error or "节点不可用"}
+    return data
 
 
 @router.get("/api/servers/{sid}/llm/units")

@@ -9,7 +9,7 @@ UNIT_DIR = "/etc/systemd/system"
 
 MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 INPUT_KEYS = ("enabled", "unit", "kind", "gpus", "port", "concurrency",
-              "health_path", "apikey")
+              "health_path", "apikey", "aliases")
 DERIVED_KEYS = frozenset({"cards", "workers", "workers_map"})
 _ROW_KEYS = frozenset(INPUT_KEYS)
 _MAX_UNIT_LEN = 120
@@ -123,6 +123,20 @@ def clean_row(model, raw, allowed_gpus):
     if len(apikey) > 512 or any(
             not (0x21 <= ord(ch) <= 0x7e) for ch in apikey):
         raise ValueError(f"LLM.{model}: apikey 非法（仅接受可见 ASCII）")
+    aliases_raw = raw.get("aliases")
+    aliases = []
+    if aliases_raw is not None:
+        if not isinstance(aliases_raw, list):
+            raise ValueError(f"LLM.{model}: aliases 需为字符串数组")
+        for a in aliases_raw:
+            if not isinstance(a, str) or not MODEL_NAME_RE.fullmatch(a):
+                raise ValueError(f"LLM.{model}: 别名非法 {a!r}")
+            if a == model:
+                raise ValueError(f"LLM.{model}: 别名不能与模型名相同")
+            if a not in aliases:
+                aliases.append(a)
+        if len(aliases) > 16:
+            raise ValueError(f"LLM.{model}: 别名过多")
     cards = len(gpus)
     # LLM 域一个卡组（cards 张 GPU）只加载 1 个模型实例：每卡组 worker 数固定 1；
     # 并发数（max num）单独表达模型最大并发，不参与 workers 拆分。workers_map
@@ -144,11 +158,14 @@ def clean_row(model, raw, allowed_gpus):
     if apikey:
         # 可选：调用该 unit 时附带的 API Key（空/省略表示 unit 不需要 Key）
         out["apikey"] = apikey
+    if aliases:
+        # 可选：额外可调用的模型别名（/v1/models 一并列出，入口解析到正式名）
+        out["aliases"] = aliases
     return out
 
 
 def clean_models(raw, allowed_gpus):
-    """校验整张 LLM 模型表；unit 或端口重复抛 ValueError。"""
+    """校验整张 LLM 模型表；unit/端口/别名冲突抛 ValueError。"""
     if not isinstance(raw, dict):
         raise ValueError("models 需为对象")
     out = {}
@@ -167,6 +184,17 @@ def clean_models(raw, allowed_gpus):
         used_units[unit] = model
         used_ports[port] = model
         out[model] = row
+    names = set(out.keys())
+    alias_owner = {}
+    for model, row in out.items():
+        for a in row.get("aliases") or ():
+            if a in names:
+                raise ValueError(
+                    f"LLM: 别名 {a} 与同表模型名冲突（{model}）")
+            if a in alias_owner and alias_owner[a] != model:
+                raise ValueError(
+                    f"LLM: 别名 {a} 重复（{alias_owner[a]} 与 {model}）")
+            alias_owner[a] = model
     return out
 
 
@@ -197,6 +225,49 @@ def configured_models(servers):
         for name, row in models.items():
             if isinstance(row, dict) and row.get("enabled") is True:
                 out.add(str(name))
+    return out
+
+
+def configured_model_map(servers):
+    """可调用模型 id -> 正式模型名映射：所有启用模型名及其别名。
+
+    正式模型名优先（若别名与其它启用正式名冲突，不覆盖正式名）。
+    """
+    if isinstance(servers, dict):
+        items = [servers] if "domains" in servers else list(servers.values())
+    elif servers is None:
+        items = []
+    else:
+        try:
+            items = list(servers)
+        except TypeError:
+            items = []
+    canon = {}
+    rows = []
+    for srv in items:
+        if not isinstance(srv, dict) or not srv.get("enabled", True):
+            continue
+        domains = srv.get("domains")
+        if not isinstance(domains, dict):
+            continue
+        llm = domains.get(DOMAIN)
+        if not isinstance(llm, dict) or not llm.get("enabled"):
+            continue
+        models = llm.get("models")
+        if not isinstance(models, dict):
+            continue
+        for name, row in models.items():
+            if isinstance(row, dict) and row.get("enabled") is True:
+                canon[str(name)] = str(name)
+                rows.append((str(name), row))
+    out = dict(canon)
+    for name, row in rows:
+        aliases = row.get("aliases")
+        if not isinstance(aliases, list):
+            continue
+        for a in aliases:
+            if isinstance(a, str) and a and a not in out:
+                out[a] = name
     return out
 
 

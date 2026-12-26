@@ -214,7 +214,7 @@ def test_input_row_projects_input_keys():
     assert set(llm_schema.input_row({
         "enabled": True, "unit": "a", "kind": "vllm", "gpus": [0],
         "port": 1, "concurrency": 1, "health_path": "/health",
-        "apikey": "sk-1", "cards": 99, "extra": 1,
+        "apikey": "sk-1", "aliases": ["a1"], "cards": 99, "extra": 1,
     })) == set(llm_schema.INPUT_KEYS)
     assert llm_schema.input_row(None) is None
 
@@ -295,4 +295,46 @@ def test_clean_row_apikey_optional_and_validation():
     for bad in (123, ["x"], "x" * 513, "bad\nkey", "bad\x00key", "密钥"):
         with pytest.raises(ValueError):
             llm_schema.clean_row("m1", _valid(apikey=bad), ALLOWED)
+
+def test_clean_row_aliases_and_configured_model_map():
+    row = llm_schema.clean_row(
+        "m1", _valid(aliases=["alias-a", "alias-b", "alias-a"]), ALLOWED)
+    assert row["aliases"] == ["alias-a", "alias-b"]
+    assert llm_schema.input_row(row)["aliases"] == ["alias-a", "alias-b"]
+    row2 = llm_schema.clean_row("m1", _valid(aliases=[]), ALLOWED)
+    assert "aliases" not in row2
+    for bad in ("x", ["m1"], ["bad/alias"], [123],
+                ["a%d" % i for i in range(17)]):
+        with pytest.raises(ValueError):
+            llm_schema.clean_row("m1", _valid(aliases=bad), ALLOWED)
+    servers = [
+        {"id": "s1", "domains": {"LLM": {"enabled": True, "models": {
+            "m1": {"enabled": True, "aliases": ["a1", "a2"]},
+            "m2": {"enabled": True, "aliases": ["a1", "m1"]},
+            "off": {"enabled": False, "aliases": ["a3"]},
+        }}}},
+        {"id": "s2", "enabled": False, "domains": {"LLM": {
+            "enabled": True, "models": {"m3": {"enabled": True,
+                                               "aliases": ["a4"]}}}}},
+    ]
+    mp = llm_schema.configured_model_map(servers)
+    assert mp["m1"] == "m1" and mp["m2"] == "m2"
+    assert mp["a1"] == "m1"
+    assert mp["a2"] == "m1"
+    assert mp["m1"] == "m1" and "a3" not in mp and "a4" not in mp
+
+def test_clean_models_rejects_alias_conflicts():
+    with pytest.raises(ValueError):
+        llm_schema.clean_models({
+            "m1": _valid(unit="a", port=8001, gpus=[0], concurrency=1,
+                         aliases=["m2"]),
+            "m2": _valid(unit="b", port=8002, gpus=[1], concurrency=1),
+        }, ALLOWED)
+    with pytest.raises(ValueError):
+        llm_schema.clean_models({
+            "m1": _valid(unit="a", port=8001, gpus=[0], concurrency=1,
+                         aliases=["same"]),
+            "m2": _valid(unit="b", port=8002, gpus=[1], concurrency=1,
+                         aliases=["same"]),
+        }, ALLOWED)
 

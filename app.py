@@ -85,7 +85,7 @@ except ImportError:
     # 中心 50 不部署节点 TTS 包；节点缺失该能力时停止路径必须失败关闭。
     safe_kill = None
 
-APP_VERSION = "0.41.3"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
+APP_VERSION = "0.41.4"        # 版本规则：主.次.修订，每段 0-99，0.99.99→1.0.0
 APP_BUILD = "2026-12-26"
 _BOOT_TS = time.time()          # 进程启动时间（面板显示运行时长）
 
@@ -7040,6 +7040,11 @@ async def _forward_build_plan(request, path, method, spool, state, *,
         body_scan = await _forward_body_fields_async(request, spool, state)
         model, _ = _forward_domain_request_meta(
             dom, path, method_u, request, body_scan)
+        if dom == llm_schema.DOMAIN and isinstance(model, str) and model:
+            # 别名解析为正式模型名用于放置/节点匹配；请求体保持原样转发
+            resolved = llm_entry.resolve_model(model)
+            if resolved:
+                model = resolved
         fields = ({} if dom == llm_schema.DOMAIN
                   else _forward_combine_locator_fields(request, body_scan))
         input_servers, voice_map = await _forward_resolve_input_servers(
@@ -19668,6 +19673,25 @@ def api_server_patch(sid: str, req: dict, request: Request):
                     if "models" in v:
                         cleaned = _clean_cluster_models(
                             k, v.get("models"), _server_managed_gpus(new))
+                        sid_now = str(new.get("id") or "")
+                        others = [s for s in _servers_cfg()
+                                  if isinstance(s, dict)
+                                  and str(s.get("id") or "") != sid_now]
+                        other_map = llm_schema.configured_model_map(others)
+                        cur_map = llm_schema.configured_model_map([{
+                            "id": sid_now, "enabled": True,
+                            "domains": {"LLM": {
+                                "enabled": True, "models": cleaned}},
+                        }])
+                        for cid, canon in cur_map.items():
+                            if cid not in other_map:
+                                continue
+                            other_canon = other_map[cid]
+                            # 不同服务器允许同一正式模型名；别名/跨正式名冲突拒绝
+                            if cid == canon and other_canon == cid:
+                                continue
+                            raise HTTPException(
+                                400, f"LLM: 模型名/别名 {cid} 与其它服务器冲突")
                         if cur.get("models") != cleaned:
                             cur["models"] = cleaned
                             changed = True

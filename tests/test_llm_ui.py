@@ -400,6 +400,10 @@ class LlmUITests(unittest.TestCase):
             r'<input\b[^>]*\bdata-llmkey="0"[^>]*>', row)
         self.assertIsNotNone(key_inp, "缺少 API Key 输入框")
         self.assertEqual(_attr_value(key_inp.group(0), "value"), "")
+        aliases_inp = re.search(
+            r'<input\b[^>]*\bdata-llmaliases="0"[^>]*>', row)
+        self.assertIsNotNone(aliases_inp, "缺少别名输入框")
+        self.assertIn("<th>别名</th>", html)
         cards = re.search(
             r'data-llmcards="0"[^>]*>\s*(\d+)\s*<', row)
         self.assertIsNotNone(cards, "缺少卡数列")
@@ -441,7 +445,7 @@ class LlmUITests(unittest.TestCase):
         out = self._run(BASE_FUNCS + tuple(self.llm_names), body)
         before = out["result"]["before"]
         self.assertIn("添加", before)
-        self.assertIn('colspan="11"', before)
+        self.assertIn('colspan="12"', before)
         after = out["result"]["after"]
         row = self._row(after, 0)
         kind = re.search(
@@ -483,6 +487,18 @@ class LlmUITests(unittest.TestCase):
         out2 = self._run(BASE_FUNCS + tuple(self.llm_names), body2)
         self.assertNotIn(
             "apikey", out2["result"]["body"]["domains"]["LLM"]["models"]["m1"])
+
+    def test_llm_aliases_parse_and_payload(self):
+        server = self._llm_server()
+        body = self._open_body(server, """
+  sandbox.llmDrawerAliases({dataset: {llmaliases: '0'},
+                           value: 'alias-a, alias-b  alias-a'});
+  calls.result = {body: sandbox.srvDrawerBody()};
+""")
+        out = self._run(BASE_FUNCS + tuple(self.llm_names), body)
+        self.assertEqual(
+            out["result"]["body"]["domains"]["LLM"]["models"]["m1"]["aliases"],
+            ["alias-a", "alias-b"])
 
     def test_llm_save_payload_matches_c7_shape(self):
         server = self._llm_server()
