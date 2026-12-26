@@ -1,5 +1,11 @@
 ImageHub
 
+2026-12-26  文档：新增 LLM 域接入方案研究与大文件拆分难度分析（研究稿，未实施，不改程序、不改 APP_VERSION、不操作生产）：
+- `docs/LLM域接入方案研究-2026-12-26.md`：把 LLM 做成第 7 个受管域的研究结论。核心三样：调度表（中心配置 LLM 域模型行，一行 = 一个模型 = 一个 systemd unit，`gpus` 即“这组卡归哪个 unit”的标记，`kind` 标明服务类型）、域级租约同组互斥、节点独立模块按调度表启停 unit；“务必按调度表执行”靠启动前比对加运行后核验。规则（用户已定）：空闲只退租不卸载；`kind=vllm` 的 unit 由 LLM 域读 `/metrics` 确定空闲，其它类型由 systemd 回报状态；别的租约要用同一卡组时才卸载，停不掉就 kill，核验卡组显存回空载基线。含三种控制方式比较（推荐节点 BFF 加载独立模块，Agent 不改）、改动规模（后端必改约 19 处、前端 8 处、可能 26 处、测试至少 14 个文件）、风险（vLLM 进程“不杀但阻塞”、现有 5563 为共享服务等）与待拍板点。
+- `docs/LLM域接入调研附录-2026-12-26.md`：两份逐行调研底稿（行号对 0.40.36 HEAD `c5767d6` 核对）：中心/节点新增域触碰点清单；节点 systemd 控制能力与缺口。
+- `docs/大文件拆分难度分析-2026-12-26.md`：仓库大文件清单与逐文件难度；中心与节点 BFF 同为 `app.py`（49,406 行）；难拆主因是测试直接改写模块全局（69 个测试文件、930 处）；两条可走的路与推荐顺序；`agent.py`、`ocr_gateway.py` 等不建议拆的理由。
+- `docs/INDEX.md` 同步登记（新增“LLM 域（研究稿，未实施）”小节与快速定位条目）。
+
 2026-12-24  v0.40.36 中心租约状态优先级（active 未满 → 热缓存 → 固定轮转）：
 - 需求：有域来要租约时，当前没有租约但有域退租未卸载显存（warm）优先；当前有 active 租约未到 work 数优先给它；到了 work 数再看有没有退租未释放的 warm 组优先给它。
 - 实现：`_placement_state_priority_order` 在既有硬过滤之后、固定组轮转之前排序：① `active_open`：候选 `hot=True`（同域 active 租约）且为当前 cycle `last` 组、按模型 `used_map < effective_workers`（work 数未满，沿用共享 cycle 口径，不用实时 `remaining_capacity`，避免串行完成后粘滞单组）；② `warm`：`_placement_candidate_is_warm` 要求 `hot` 非 True、`loaded=true`、`available=true`、`active=0`、`queue=0`、`actual_gpus==组卡`；③ 其余保持 `_placement_cycle_order` 固定组顺序/work 循环兜底。active 达 work 数或不存在时进入 warm；warm 多组按 base 顺序轮转；跨域/忙碌/释放中/外部组不会被判 warm；drain/reserved/input_servers/exclude/71 GPU0 优先级仍在排序前过滤。
