@@ -393,6 +393,11 @@ class LlmUITests(unittest.TestCase):
         self.assertEqual(_attr_value(unit_tag, "value"), "a.service")
         self.assertNotIn("disabled", unit_tag)
         self.assertNotIn("readonly", unit_tag)
+        self.assertIn("<th>卡数</th>", html)
+        cards = re.search(
+            r'data-llmcards="0"[^>]*>\s*(\d+)\s*<', row)
+        self.assertIsNotNone(cards, "缺少卡数列")
+        self.assertEqual(cards.group(1), "1")
         gpu3 = re.search(
             r'<input\b[^>]*\bdata-llmgpu="0\|3"[^>]*>', row)
         self.assertIsNotNone(gpu3, "缺少 GPU3 复选框")
@@ -430,6 +435,7 @@ class LlmUITests(unittest.TestCase):
         out = self._run(BASE_FUNCS + tuple(self.llm_names), body)
         before = out["result"]["before"]
         self.assertIn("添加", before)
+        self.assertIn('colspan="10"', before)
         after = out["result"]["after"]
         row = self._row(after, 0)
         kind = re.search(
@@ -608,6 +614,8 @@ class LlmUITests(unittest.TestCase):
         out = self._run(BASE_FUNCS + tuple(self.llm_names), body)
         res = out["result"]
         before_row = self._row(res["before"], 0)
+        cards_re = re.compile(r'data-llmcards="0"[^>]*>\s*(\d+)\s*<')
+        self.assertEqual(cards_re.search(before_row).group(1), "1")
         self.assertIsNotNone(re.search(
             r'<input\b[^>]*\bdata-llmgpu="0\|0"', before_row))
         self.assertIsNotNone(re.search(
@@ -620,13 +628,16 @@ class LlmUITests(unittest.TestCase):
         # 保留卡 GPU2 不能被勾选
         self.assertNotIn("选了可能被它挡住", res["afterBlocked"])
         picked_row = self._row(res["afterPick"], 0)
+        self.assertEqual(cards_re.search(picked_row).group(1), "2")
         gpu3 = re.search(
             r'<input\b[^>]*\bdata-llmgpu="0\|3"[^>]*>', picked_row)
         self.assertTrue(_has_checked(gpu3.group(0)))
         self.assertNotIn("disabled", gpu3.group(0))
         self.assertIn(
             "这两张卡上有未登记的常驻服务，选了可能被它挡住", picked_row)
-        self.assertNotIn("选了可能被它挡住", self._row(res["afterUnpick"], 0))
+        unpick_row = self._row(res["afterUnpick"], 0)
+        self.assertEqual(cards_re.search(unpick_row).group(1), "1")
+        self.assertNotIn("选了可能被它挡住", unpick_row)
 
     def test_dom_chips_and_dashboard_show_llm_when_enabled(self):
         chip_body = """

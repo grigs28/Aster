@@ -3636,6 +3636,7 @@ function llmRowHtml(r, i, cands){
       <option value="vllm" ${kind === "vllm" ? "selected" : ""}>vllm</option>
       <option value="other" ${kind === "other" ? "selected" : ""}>other</option></select>${kind === "other" ? llmOtherNoticeHtml() : ""}</td>
     <td style="min-width:150px">${gpuHtml}</td>
+    <td style="text-align:center" data-llmcards="${idx}" title="${gpus.length ? "卡数 = 已选 GPU 张数（每卡 worker 数 = 并发数 ÷ 卡数，向上取整）" : "尚未选择 GPU；卡数 = 已选 GPU 张数"}">${gpus.length}</td>
     <td><input type="number" class="srvin" data-llmport="${idx}" value="${esc(r.port)}"
       min="1" max="65535" style="width:90px" onchange="llmDrawerPort(this)"></td>
     <td><input type="number" class="srvin" data-llmconc="${idx}" value="${esc(r.concurrency)}"
@@ -3662,7 +3663,7 @@ function llmDrawerPaneHtml(){
         ? "节点未上报 unit 文件，可直接手动输入"
         : "unit 可从下拉候选选择，也可直接输入文件名");
   const rowsHtml = rows.map((r, i) => llmRowHtml(r, i, cands)).join("");
-  const body = rowsHtml || '<tr data-llmempty="1"><td colspan="9" class="sub" style="padding:10px">暂无 LLM 模型，点下方“+ 添加模型”新增一行</td></tr>';
+  const body = rowsHtml || '<tr data-llmempty="1"><td colspan="10" class="sub" style="padding:10px">暂无 LLM 模型，点下方“+ 添加模型”新增一行</td></tr>';
   const noGpuHint = !cands.length
     ? '<div class="sub" style="color:#f5c451;margin-bottom:6px">该服务器暂无可用 GPU 信息（Agent 未上报/离线，或全部卡为保留卡）；保存时不会改写模型表，后端会保留已有配置。</div>'
     : "";
@@ -3674,7 +3675,7 @@ function llmDrawerPaneHtml(){
     <datalist id="llmUnits">${opts}</datalist>
     ${noGpuHint}
     <div style="overflow-x:auto"><table class="srv-sched" data-llmtable="1"><thead><tr>
-      <th>启用</th><th>模型名</th><th>unit 文件</th><th>服务类型</th><th>GPU</th><th>端口</th><th>并发数</th><th>健康路径</th><th></th>
+      <th>启用</th><th>模型名</th><th>unit 文件</th><th>服务类型</th><th>GPU</th><th>卡数</th><th>端口</th><th>并发数</th><th>健康路径</th><th></th>
     </tr></thead><tbody>${body}</tbody></table></div>`;
 }
 function llmDrawerDirtyRender(){
